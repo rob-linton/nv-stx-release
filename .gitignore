@@ -1,0 +1,50 @@
+# Rust build output (the workspace and any nested workspace such as fuzz/).
+# Cargo.lock is committed: nv-stx ships binaries, so builds must be reproducible.
+target/
+
+# cargo-fuzz crash artifacts and coverage (the corpus itself may be committed).
+fuzz/artifacts/
+fuzz/coverage/
+
+# Coverage and profiling output.
+*.profraw
+*.profdata
+lcov.info
+coverage/
+perf.data
+perf.data.old
+flamegraph.svg
+
+# C/C++ native adapter build output.
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+compile_commands.json
+.cache/
+
+# Secrets never live in the repo: they go in AWS SSM (see .claude/skills/SsmSecrets).
+# A test fixture (e.g. a throwaway TLS key) can still be added deliberately with `git add -f`.
+NOTTRACKED/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Claude Code per-user state.
+.claude/settings.local.json
+.claude/.skillgate/
+.claude/worktrees/
+.claude/scheduled_tasks.lock
+
+# OS and editor files.
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
