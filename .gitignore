@@ -48,3 +48,7 @@ NOTTRACKED/
 .vscode/
 *.swp
 *~
+
+# Local nv-stx development sessions, traces and diagnostic captures.
+# This prevents accidental commits; the PDK must also enforce file permissions.
+.nv-stx-dev/
