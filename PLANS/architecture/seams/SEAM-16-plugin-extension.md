@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -52,7 +52,7 @@ Explicit non-goals (owned by the neighbour named):
 
 | Topic | Owner |
 |---|---|
-| ID base type `Id128`, typed-ID text form, generation types, `RequestContext`, `ProviderRef`, `Selection<T>` | SEAM-02 DM (this seam registers ID kinds 0x0040-0x005F and owns the semantics of `BindingGeneration`, `ProviderProfileGeneration` and the EXT side of `PipelineGeneration`/`LeaseGeneration`) |
+| ID base type `Id128`, typed-ID text form, generation types, `RequestContext`, `ProviderRef`, `Selection<T>` | SEAM-02 DM (this seam registers ID kinds 0x0040-0x005F and owns the semantics of `BindingGeneration`, `BindingSetGeneration`, `ProviderProfileGeneration` and the EXT side of `LeaseGeneration`; it reads `PipelineGeneration`, whose semantics are SEAM-05's, OD-EXT-18) |
 | TiKV key bytes and value encodings of extension records (families `0x09`, `0x0A`, `0x0E`, `0x17`, `0x80`-`0x85`; admin `0x07`, `0x08`), outbox envelope, `ScopedCatalog` trait | SEAM-03 MD |
 | `EncodedStore`, `ProtectionProvider`, record framing | SEAM-04 PF |
 | Hook positions inside the PUT/GET sequence, guard set G1..G13, publication transaction, `ReleaseDecision` effects | SEAM-05 IO (this seam owns what a hook may do and what a receipt means) |
@@ -108,7 +108,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
   Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
                seams-consumed = ["SEAM-02","SEAM-04","SEAM-09","SEAM-11","SEAM-14","SEAM-18","SEAM-20"]  # SEAM-18: TraceContext (L1);
                                                                   # SEAM-11: topology trait re-export (SEAM-01 §3.3 L2 edge)
-  src/lib.rs           pub const SEAM_VERSION: &str = "0.1";
+  src/lib.rs           pub const SEAM_VERSION: &str = "0.2";
   src/ids.rs           PackageId, ReleaseId, InstallationId, BindingId, InvocationId, JobId, ReceiptId,
                        DerivedArtifactId, ScheduleId, EgressGrantId (0x0049 `xg`, shared with SEAM-12),
                        WorkerInstanceId, ProviderSelectionId, CorrelationId, RepresentationId, PackageUploadId (§3.3);
@@ -131,7 +131,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
   src/future.rs        FP-01..FP-04 reserved traits (every method returns EXT_UNSUPPORTED)
   src/correlation.rs   HookCorrelation (carried by SEAM-08)
   src/errors.rs        ExtErrorCode registrations (SEAM-20)
-crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.1"),("SEAM-19","0.1")]
+crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.2"),("SEAM-19","0.1")]
   src/manifest.rs      ArtifactManifest core (19)             src/container.rs  artifact layout (SEAM-19)
   src/extension.rs     ExtensionManifest: the `extension` object and the `privileges` schema (16, §3.4.2)
   src/verify.rs        PackageVerifier trait and extension checks V8-V12 (16); steps 1-15, VerificationPolicy<'a>/
@@ -142,7 +142,7 @@ crates/nv-stx-extension/       L4, restricted(`sandbox::spawn`), card
   Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
                seams-consumed includes "SEAM-25" (depends on nv-stx-billing for MeterCounterSet, §3.25)
   src/host.rs          ExtensionHost (installation/binding lifecycle, provider registry)
-  src/resolver.rs      BindingResolver (plan cache keyed by bucket + PipelineGeneration)
+  src/resolver.rs      BindingResolver (plan cache keyed by bucket + BindingSetGeneration + PipelineGeneration)
   src/broker/          ProcessingBroker, session handle tables, output validation, egress broker
   src/jobs/            JobCoordinator, outbox consumers, scheduler, replay
   src/sandbox/         spawn.rs (only unsafe module), policy.rs, supervisor.rs, warm.rs
@@ -273,7 +273,8 @@ Generation semantics owned here (types in SEAM-02 §3.8):
 | Generation | Advances when | Fences |
 |---|---|---|
 | `BindingGeneration` | Disable and re-enable commit a new generation [ARCH] (MVP §20 L1511; MKT §4 L161); [PROPOSED] every other binding change also advances it: release pin, configuration, subscriptions, selectors, order, suspend, revoke | New dispatch, output commits under drain/cancel rules, receipts |
-| `PipelineGeneration` (EXT part) | Any change to the bucket's binding set or ordering, in addition to IO's transform-selection changes [PROPOSED]; SEAM-03's `binding_set_generation` is this value | Plan cache, required-receipt set |
+| `BindingSetGeneration` | Any change to the bucket's enabled binding set or its ordering (enable, disable, suspend, revoke, re-order, subscription or selector change) [PROPOSED]; it is SEAM-03's `ObjectVersion.binding_set_generation` and the "pipeline generation" the release decision records [ARCH] (MKT §6 L226); type in SEAM-02 §3.8, as SEAM-05 OD-IO-22 (a) adopted (OD-EXT-18) | Plan cache, required-receipt set, `HookCorrelation`, receipts |
+| `PipelineGeneration` (read only here) | IO's transform-selection changes (SEAM-02 §3.8; SEAM-03 `BucketTransformConfig` `0xC2`); EXT does not advance it [PROPOSED] (OD-EXT-18) | Plan cache (the plan's worker and provider requirements depend on it), `TransformContext` |
 | `ProviderProfileGeneration` | Change of required provider digests, compatibility/security floor, resource limits or protection/transport profile for a namespace/service role [ARCH] (MVP §6 L486) | Provider-dependent operations, receipts naming the provider |
 | `InstallationGeneration` [PROPOSED name; `ConfigGeneration` type] | Installation pin, configuration, desired state, ceilings, revocation | Bindings under the installation |
 | `LeaseGeneration` (EXT part) | Job lease grant or takeover | Stale worker output and checkpoints [ARCH] (MKT §16 L716) |
@@ -785,7 +786,8 @@ pub enum PlanOperation { Put, CreateMultipart, UploadPart, Complete, Copy, Get, 
                          Delete, MutateMetadata, DeriveOutput, Restore, Import }
 pub struct PipelinePlan {
     pub bucket: BucketId,
-    pub pipeline_generation: PipelineGeneration,
+    pub binding_set_generation: BindingSetGeneration, // hook plan (OD-EXT-18; SEAM-05 OD-IO-22 (a))
+    pub pipeline_generation: PipelineGeneration,      // transform selection (SEAM-05), read only
     pub operation: PlanOperation,
     pub steps: Box<[PlanStep]>,                     // owner order, then hook order within a phase
     pub required_gates: Box<[RequiredGate]>,        // (binding, binding_generation, hook) that must Allow
@@ -803,12 +805,15 @@ pub struct PlanStep {
 pub static EMPTY_PLAN_FLAGS: PlanFlags = PlanFlags::EMPTY;  // shared by every bucket with no binding
 ```
 
-`BindingResolver` cache [PROPOSED]: key `(namespace, bucket, PipelineGeneration, PlanOperation)`; value
+`BindingResolver` cache [PROPOSED]: key `(namespace, bucket, BindingSetGeneration, PipelineGeneration,
+PlanOperation)`, so a change of either generation invalidates the plan (OD-EXT-18); value
 `Arc<PipelinePlan>`; bounded LRU of 4,096 entries per service instance; invalidated by `binding.changed`
 (emitted by this seam's binding lifecycle transactions, §3.18.4) and `bucket.config-changed` outbox events
 (SEAM-03 §3.6.6 event classes) and by any generation mismatch observed at a guard. [ARCH] A stale nv-stx-lb or nv-stx-storage cache refreshes or rejects when its policy generation
 cannot authorize the action and never bypasses a newly enabled gate (MKT §16 L716); [PROPOSED] the
-plan's `PipelineGeneration` is pinned at W1 (SEAM-05 `GenerationPins`) and re-checked at W6 (guard G5).
+plan's `BindingSetGeneration` is pinned at W1 (SEAM-05 `WriteContext.binding_set_generation`) and re-checked at W6
+(guard G5), and its `PipelineGeneration` is pinned at W1 as SEAM-05 `WriteContext.transform_plan.plan_generation`
+(SEAM-02 `GenerationPins.pipeline`).
 
 #### 3.10.2 Bundles and composition
 
@@ -818,7 +823,7 @@ plan's `PipelineGeneration` is pinned at W1 (SEAM-05 `GenerationPins`) and re-ch
 | Enabling validates the complete required hook bundle atomically; optional features only in author-declared valid combinations | [ARCH] (MKT §6 L218) |
 | The owner selects an explicit order between installed plugins; author-declared dependencies and compatibility constraints are validated as a DAG; cycles rejected | [ARCH] (MKT §6 L226) |
 | Multiple bindings of one package may have separate configurations, selectors, identities and state | [ARCH] (MKT §6 L226) |
-| Every required restriction must succeed; the release decision records the required-receipt set and pipeline generation | [ARCH] (MKT §6 L226) |
+| Every required restriction must succeed; the release decision records the required-receipt set and pipeline generation (that generation is the bucket's `BindingSetGeneration`, as in SEAM-05 §3.13; OD-EXT-18) | [ARCH] (MKT §6 L226) |
 | Custom metadata from plugins merges through namespaced fields (`x-nvstx-plugin-<binding>-*` [PROPOSED]) and declared conflict rules, never accidental last-writer-wins | [ARCH] rule (MKT §6 L226); prefix [PROPOSED] |
 | Only one terminal representation producer owns a selected view unless an explicit typed transform chain is configured | [ARCH] (MKT §6 L226) |
 | Independent observers may run in parallel within quota | [ARCH] (MKT §6 L226) |
@@ -868,7 +873,7 @@ pub struct InvocationContext {
     pub release_digest: ArtifactDigest,
     pub job: Option<JobRef>,                       // (JobId, LeaseGeneration, attempt)
     pub source: Option<SourceRef>,                 // (bucket, ObjectKey, InternalGenerationId) when granted
-    pub pipeline_generation: PipelineGeneration,
+    pub binding_set_generation: BindingSetGeneration, // the MKT "pipeline generation" (OD-EXT-18)
     pub processing_revision: u64,
     pub hook: HookId, pub operation: OperationCode,
     pub policy_generation: PolicyGeneration,
@@ -911,7 +916,7 @@ Durable events carry a safe correlation ID and committed references, never live 
 ```rust
 pub struct HookCorrelation {
     pub correlation: CorrelationId,
-    pub pipeline_generation: PipelineGeneration,
+    pub binding_set_generation: BindingSetGeneration, // OD-EXT-18; storage re-checks it (INV-EXT-22)
     pub admitted: Vec<AdmissionReceipt>,          // results of gates already run by nv-stx-lb
 }
 pub struct AdmissionReceipt {
@@ -954,7 +959,7 @@ specification" (MKT §9 L394); this section is that specification for v1 [PROPOS
 | Item | Rule | Tag |
 |---|---|---|
 | Local channel | The supervisor creates a `socketpair(AF_UNIX, SOCK_SEQPACKET \| SOCK_CLOEXEC)` and passes one end to the worker as fd 3; no filesystem socket path or listener exists | [PROPOSED] |
-| Peer check | Broker checks `SO_PEERCRED` pid/uid equals the spawned worker and the `HELLO.spawn_nonce` (32 random bytes written into the worker's environment-free launch descriptor) | [PROPOSED] |
+| Peer check | Three checks, in order. (1) **Identity by construction**: only the spawned child ever holds the worker end; the broker's end is `SOCK_CLOEXEC`, and every other fd is closed before exec (§3.21). (2) **Kernel-attached credentials**: the broker sets `SO_PASSCRED` on its end before spawning, so the kernel attaches the sender's `SCM_CREDENTIALS` to the `HELLO` datagram; the pid, translated into the broker's pid namespace, must equal the pid of the `CLONE_PIDFD` pidfd that `clone3` returned for this worker, and the uid must equal the worker's slot uid as seen from the broker's user namespace. (3) The `HELLO.spawn_nonce` (32 random bytes written into the worker's environment-free launch descriptor). Any mismatch kills the worker's cgroup. `SO_PEERCRED` is not used: on a `socketpair` it reports the credentials in effect when `socketpair()` was called, which are the broker's own, so it proves nothing about the worker | [PROPOSED] (implements the [ARCH] "authenticated Unix sockets", MKT §5 L184) |
 | Remote channel (M2+) | TLS 1.3 mutual authentication with SEAM-13 identities, no 0-RTT; same frames on a byte stream | [ARCH] no-0-RTT for worker control endpoints (MKT §9 L432) |
 | Encoding | 24-byte frame header (same layout as SEAM-08 `nvrpc/1`, magic `4E 56 57 4B` "NVWK") + protobuf body; `DATA` frames carry raw bytes | [PROPOSED] (OD-EXT-06, aligned with OD-RPC-01) |
 | Code generation | `prost` from `schemas/rpc/ext-worker/v1/*.proto` into `nv-stx-plugin-sdk-rt` (worker side) and `nv-stx-extension::rpc` (broker side); the SDK depends on no internal crate | [ARCH] generated shims in a separately reviewed boundary (MKT §5 L178); [PROPOSED] tooling |
@@ -1297,7 +1302,7 @@ pub struct ProcessingReceipt {
     pub content_digest: [u8; 32],                   // SHA-256 of logical bytes (SEAM-05 permit digest)
     pub metadata_digest: [u8; 32],                  // digest of the metadata fields the gate declared relevant
     pub binding: BindingId, pub binding_generation: BindingGeneration,
-    pub hook: HookId, pub pipeline_generation: PipelineGeneration,
+    pub hook: HookId, pub binding_set_generation: BindingSetGeneration, // OD-EXT-18
     pub release_digest: ArtifactDigest, pub config_digest: [u8; 32],
     pub engines: Vec<EngineVersion>,                // ≤ 16 entries
     pub coverage: Coverage,                         // inspected_bytes, total_bytes, formats
@@ -1856,9 +1861,9 @@ shared capacity with no idle process per tenant or namespace (MKT §3 L117; CPD 
 |---|---|---|
 | Identity | Unique ephemeral uid/gid per worker instance from a reserved range via a user namespace map; never root; no supplementary groups | one uid per `WorkerInstanceId` |
 | Namespaces | user, mount, pid, ipc, uts, cgroup, network (loopback only) | all |
-| Filesystem | Private mount namespace: read-only bind of the verified package tree, private tmpfs scratch, `/proc` restricted; Landlock (ABI v1 on 5.15) as a second layer | scratch 64 MiB |
+| Filesystem | Private mount namespace: a read-only bind of the verified package tree; read-only binds of the release's runtime-library set: the dynamic loader and the glibc and `libgcc_s` libraries that an `aarch64-unknown-linux-gnu` Rust binary needs, plus any native dependency the release declares and the system has qualified (INV-EXT-10). A library outside that set is refused at verification as an undeclared native dependency (V8); a private tmpfs scratch; `/proc` restricted. Landlock (ABI v1 on 5.15) is a second layer: read and execute beneath the package tree and the runtime-library set, read and write beneath scratch, nothing else | scratch 64 MiB |
 | Privileges | `PR_SET_NO_NEW_PRIVS`; all capabilities dropped; no setuid binaries visible | - |
-| Syscalls | seccomp-bpf allowlist generated with `nv-stx-plugin-sdk-rt`; violation kills the process | `SECCOMP_RET_KILL_PROCESS` |
+| Syscalls | seccomp-bpf allowlist generated with `nv-stx-plugin-sdk-rt`; violation kills the process. The policy also denies regaining capabilities in a nested user namespace: it kills `unshare`, `setns` and any `clone` whose flags carry a `CLONE_NEW*` bit, plus the mount API (`mount`, `umount2`, `pivot_root`, `open_tree`, `move_mount`, `fsopen`, `fsmount`, `fsconfig`). It answers `clone3` with `ENOSYS`, because seccomp cannot inspect flags behind a pointer, so threads are created through `clone` | `SECCOMP_RET_KILL_PROCESS` |
 | Memory | cgroup v2 `memory.max`, `memory.swap.max = 0` | 256 MiB, max 2 GiB |
 | CPU | cgroup v2 `cpu.max`; `cpu.weight` from SEAM-21 fairness | 1 CPU |
 | Processes/threads | `pids.max` | 32 |
@@ -1886,12 +1891,20 @@ shared capacity with no idle process per tenant or namespace (MKT §3 L117; CPD 
 | Deliberate debugger relaxations are session-scoped, recorded and excluded from production isolation claims | [ARCH] (PDE §5 L109) |
 | Containers are optional packaging for the same binary; the core needs no container or Kubernetes runtime | [ARCH] (MKT §5 L169; DIST §2 L39) |
 
-Spawn sequence [PROPOSED]: (1) broker selects or creates a cgroup leaf under the data service's delegated
-subtree; (2) `sandbox::spawn` (the only `unsafe` module) performs `clone3` with the namespace flags, writes the
-uid/gid maps, mounts the package tree read-only and scratch, applies Landlock and seccomp, closes every fd but
-0-2 (to `/dev/null`) and 3 (the socketpair), then `execveat` on the verified executable fd; (3) the worker
-must send `HELLO` within 2 s. Delegation of the cgroup subtree and the uid range is a SEAM-19 deployment
-setting (OD-EXT-05).
+Spawn sequence [PROPOSED]:
+1. The broker selects or creates a cgroup leaf under the data service's delegated subtree, and sets `SO_PASSCRED`
+   on its end of the worker socketpair.
+2. `sandbox::spawn` (the only `unsafe` module) performs `clone3` with the namespace flags and `CLONE_PIDFD`. The
+   pidfd is the broker's only handle on the worker: signals, waits and `/proc` access go through it, so a recycled
+   pid is never targeted.
+3. The child, after the broker writes its uid/gid maps:
+   - mounts the package tree and the runtime-library set read-only, and scratch;
+   - applies Landlock and seccomp;
+   - closes every fd but 0-2 (to `/dev/null`) and 3 (the socketpair);
+   - calls `execveat` on the verified executable fd.
+4. The worker must send `HELLO` within 2 s. The broker checks it as §3.12.1 "Peer check" says.
+
+Delegation of the cgroup subtree and the uid range is a SEAM-19 deployment setting (OD-EXT-05).
 
 ### 3.22 Configuration descriptors (PCFG): carriage, admission and callbacks
 
@@ -2135,7 +2148,7 @@ sequenceDiagram
     participant W as worker (storage card)
     participant M as CP-019
     C->>L: PUT headers (TLS, SigV4 verified by CP-021)
-    L->>L: plan(bucket, PipelineGeneration) — empty plan => skip all hooks
+    L->>L: plan(bucket, BindingSetGeneration, PipelineGeneration) — empty plan => skip all hooks
     L->>WL: INVOKE put.admit (metadata only, 50 ms)
     WL-->>L: Decision CONTINUE
     L->>S: SEAM-08 request + HookCorrelation{put.admit AdmissionReceipt}
@@ -2172,10 +2185,10 @@ sequenceDiagram
     H->>M: TenantInstallation gen 1 (no bucket activated)
     O->>H: POST binding (installation, digest, subscriptions, selectors, output grant)
     H->>H: validate bundle atomically, DAG, ceilings, config (SEAM-17 PCFG engine)
-    H->>M: PluginBinding gen 1 desired=enabled; bucket PipelineGeneration+1
+    H->>M: PluginBinding gen 1 desired=enabled; bucket BindingSetGeneration+1
     H-->>O: effective Pending -> Active when executors ready
     O->>H: PATCH desired=disabled, disable_mode=drain, If-Match gen 1
-    H->>M: PluginBinding gen 2 (Draining); PipelineGeneration+1; no new dispatch
+    H->>M: PluginBinding gen 2 (Draining); BindingSetGeneration+1; no new dispatch
     H->>H: drain recorded gen-1 jobs; fence remaining; leases expire
     H->>M: effective Disabled; retained outputs, receipts, quarantine state unchanged
 ```
@@ -2526,7 +2539,7 @@ metadata access, placement and repair [ARCH] (MVP §3 L163).
 
 | Item | Version carrier | Evolution rule | Tag |
 |---|---|---|---|
-| This seam | `SEAM_VERSION = "0.1"` in `nv-stx-extension-api`, `nv-stx-extension`, the SDK crates; `SEAM_VERSIONS` in `nv-stx-package` | Bumped with every normative change of this document | [PROPOSED] (brief §4) |
+| This seam | `SEAM_VERSION = "0.2"` in `nv-stx-extension-api`, `nv-stx-extension`, the SDK crates; `SEAM_VERSIONS` in `nv-stx-package` | Bumped with every normative change of this document | [PROPOSED] (brief §4) |
 | Manifest `extension` object | `extension.extension_version: u16` + `required_features` + critical `extensions`; the core `schema` tag (`nv-stx.artifact.v1`) is SEAM-19's (§3.14 there) | Because the `extension` object is `deny_unknown_fields`, a new optional field first ships as a non-critical `extensions` entry and is promoted to a field only with the next `extension_version`; a field a host must understand is introduced behind a `required_features` entry or a critical extension; removal or semantic change is a new `extension_version` | [ARCH] unknown required ⇒ reject (MKT §9 L493) |
 | Worker RPC | `nvwk/<major>`, negotiated `rpc_version`, feature bits | Protobuf fields additive; new required behaviour via required feature bit; a receiver never re-encodes and forwards a message (as SEAM-08) | [ARCH] versioned RPC and negotiation (MVP §4 L300, L304) |
 | Provider C ABI | `NVSTX_PROVIDER_ABI_MAJOR/MINOR`, `nvstx_hdr_t.required_flags`, prefix-size rule | As SEAM-10 §3.3 | [ARCH] versioned C ABI (MVP §4 L304) |
@@ -2736,7 +2749,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-18 | Plugin `Continue` on a request CP-018 denied still fails; plugin success cannot override any denied core operation (CPD §3 L135) | real-card | DEV-2 |
 | CT-EXT-19 | `nvwk/1` frame and body fuzzing: oversize, unknown types, reserved bits, truncated bodies, out-of-order streams; bounded allocation | unit (fuzz) | M0 |
 | CT-EXT-20 | Static ELF/link checks: no tenant library mapped into lb/storage/kms/agent; agent binary contains no extension runtime; runtime check of `/proc/<pid>/maps` | unit + real-card | DEV-1 |
-| CT-EXT-21 | RPC version negotiation and required feature bits; `release_digest` mismatch in `HELLO` kills the worker | golden-fixture + real-card | DEV-1 |
+| CT-EXT-21 | RPC version negotiation and required feature bits; `release_digest` mismatch in `HELLO` kills the worker; peer check (§3.12.1): a `HELLO` whose kernel-attached `SCM_CREDENTIALS` pid differs from the spawn pidfd's pid (for example, sent by a process the worker forked) or whose uid differs from the slot uid is rejected and the worker's cgroup killed, paired with the spawned worker's own `HELLO` being accepted in the same run | golden-fixture + real-card | DEV-1 |
 | CT-EXT-22 | Failpoint inside the publication transaction proves no plugin call occurs while it is open | real-card | DEV-2 |
 | CT-EXT-23 | All-required-receipts: one Allow with another required gate pending/denied/revoked cannot release; exact-candidate binding (M1 initial, M2 complete) | real-card | DEV-2 |
 | CT-EXT-24 | Required hook whose package was removed: requests reject or queue per policy; gate never vanishes | real-card | M1 |
@@ -2751,7 +2764,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-33 | Two-namespace isolation fixture on real shared XFS and TiKV/PD with a compromised worker: multiple tenants and namespaces per tenant, repeated names, private records/keys/allocations, scoped buffers; denial of foreign reads, scans, state and stale handles (MVP §18 test 3, L1250; MKT §11 L586) | real-card | M1 |
 | CT-EXT-34 | Worker reuse: authority change always starts a fresh process; a worker never serves two binding generations; late completions after reuse are rejected | real-card | M1 |
 | CT-EXT-35 | DMA fencing before buffer reuse after worker kill, cancel, timeout and debugger pause (MKT §17 item 8; PDE §8 L166) | real-card | M2 |
-| CT-EXT-36 | Sandbox negative/positive pairs: forbidden syscalls, privilege escalation, filesystem and network escape, foreign memory, CPU loop, memory/pid/fd exhaustion, inherited fds; management stays responsive; terminated workers are replaced and debug relaxations are recorded, not counted as isolation evidence (MKT §17 item 33; CPD §6 L257; PDE §8 L166) | real-card | DEV-1 |
+| CT-EXT-36 | Sandbox negative/positive pairs: forbidden syscalls, privilege escalation (including an attempt to regain capabilities through a nested user namespace via `unshare`, `clone` with `CLONE_NEW*` or `setns`), filesystem and network escape (including writes into the read-only runtime-library set), foreign memory, CPU loop, memory/pid/fd exhaustion, inherited fds; a dynamically linked worker starts and sends `HELLO` with only the runtime-library set visible; management stays responsive; terminated workers are replaced and debug relaxations are recorded, not counted as isolation evidence (MKT §17 item 33; CPD §6 L257; PDE §8 L166) | real-card | DEV-1 |
 | CT-EXT-37 | Forged, foreign, expired and revoked handles fail; metadata hooks get no body handle; no address/rkey visible | real-card | DEV-1 |
 | CT-EXT-38 | Stale worker after cancel, lease expiry and binding change cannot publish (fence in transaction) | real-card | DEV-2 |
 | CT-EXT-39 | Duplicate and out-of-order events converge to one logical output per idempotency key | real-card | DEV-2 |
@@ -2849,7 +2862,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-15 | Home of the PCFG engine | `nv-stx-package::config`; `nv-stx-extension-api::config`; new crate; SEAM-17 `nv-stx-mgmt-api::pcfg` | Resolved: SEAM-17 owns the engine (OD-MGT-06); this seam carries, lints and runs callbacks (§3.22.1) | Resolved 31 October 2026 (cross-seam audit) |
 | OD-EXT-16 | Remote worker transport and stage | `nvwk/1` over mTLS; gRPC adapter | `nvwk/1` over TLS 1.3, no 0-RTT; M2 | M2 |
 | OD-EXT-17 | Names of HEAD/LIST completion observations | `head.completed`/`list.completed`; one `request.completed` | `head.completed`, `list.completed` | M0 |
-| OD-EXT-18 | `PipelineGeneration` vs SEAM-03 `binding_set_generation` | one value; two values | One value advanced by transform-selection and binding-set changes | M0 with SEAM-03 |
+| OD-EXT-18 | `PipelineGeneration` vs SEAM-03 `binding_set_generation` | one value; two values | Two values (changed in 0.2 to align with SEAM-05 OD-IO-22 (a), closed in draft, and SEAM-02 §3.8). `BindingSetGeneration` (SEAM-02 type, EXT semantics, §3.3) advances on binding-set and ordering changes, and is the value recorded in the release decision, `HookCorrelation`, receipts and SEAM-03 `ObjectVersion.binding_set_generation`. `PipelineGeneration` (IO semantics) advances on transform selection, and EXT only reads it. The plan cache is keyed by both. Recorded at Gate B2 (WP-M0-18 task 3), together with the OD-IO-22 confirmation | M0 with SEAM-03 |
 | OD-EXT-19 | Where configuration callback preview workers run, including on a host with no data service. Tracked by its owner SEAM-19 OD-DEP-17 (process placement); this row mirrors its default | storage extension host; CP-023 process; agent-requested transient sandbox unit; report unavailable | SEAM-19's default: the storage extension host, or the CP-023 process when the card has no data service; never the agent and never agent-requested; with neither present the route reports pending validation (ADMIN §1.1 L40) | M0 with SEAM-19 (owner, OD-DEP-17) and SEAM-17 |
 | OD-EXT-20 | Effect of receipt expiry on already released versions | none; opt-in `revalidate-on-expiry` | Opt-in per binding; default none | M2 |
 | OD-EXT-21 | `throttle-source` backlog policy | allowed for required-gate bindings only; never | Required-gate bindings only | M1 with SEAM-21 |
@@ -2955,6 +2968,9 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | Future families and confidential extension points | MKT §9 L460-L473; FPC §1-§7; ADMIN §9.6 L352-L354; CONF preamble, §1, §5, §14, §15; COV §9-§10; MVP §1 L30; MVP §19 L1406 |
 | Outbox consumers, egress and secret references (catalogue gap assignments) | MVP §6 L422, L450, L482; MVP §14 L1005; ADMIN §9.2 L284-L285; MKT §14 L673; CPD §3 L97, L127 |
 | fsp01 limits in stage applicability | brief §6; MVP §1 L22; MVP §21 L1566-L1582 |
+| Worker channel peer authentication: identity by construction, `SCM_CREDENTIALS` against the spawn pidfd, `spawn_nonce` (§3.12.1, 0.2) | MKT §5 L184 (authenticated Unix sockets) |
+| Worker confinement: runtime-library set, no capabilities regained through a nested user namespace (§3.21, 0.2) | MVP §4 L312; MKT §5 L186-L188; INV-EXT-10 (declared, separately qualified native dependencies only) |
+| Hook-plan generation recorded in the release decision is `BindingSetGeneration`; transform selection is `PipelineGeneration` (§3.3, OD-EXT-18, 0.2) | MKT §6 L226; MVP §9 L592; SEAM-05 OD-IO-22 |
 
 ## Changelog
 
@@ -2969,3 +2985,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.1 | 31 October 2026 | The release digest type is SEAM-02's `ArtifactDigest` (declared in `nv-stx-types` §3.7b, re-exported by `nv-stx-package`, SEAM-19 semantics); EXT declares no digest type of its own; §3.3 (kind 0x0041 and the non-ID identity row), §3.4, and the sketches in §3.6 and `nv-stx-extension-api` (plan, invocation, receipts, lineage, provider descriptor) updated; field names unchanged |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: package-verification step 8 code split (§3.6, §3.4.2); nv-stx-agent reaches a `nv-stx.mgmt-handler.v1` provider hosted by nv-stx-lb or nv-stx-storage on its own socket unit `nv-stx-provider-mgmt@<cp>.socket` (`provider-mgmt/<cp>/mgmt.sock`, SEAM-12 listener 0x0063; §3.19.5 intro and session rule, OD-EXT-27 (a) extended and new rejected option (d), CT-EXT-80 appended, §11 SEAM-12/SEAM-17/SEAM-19 rows, guarding skill Parties row); handlers statically linked into nv-stx-storage (CP-018, CP-019) and nv-stx-lb (CP-021) get the `dispatch.proto` bodies over the SEAM-17 SCC pair `ProductDispatch`/`ProductDispatchResult`, never `nvpv/1` (§3.19.2 `nv-stx.mgmt-handler.v1` row, §3.19.5 rule row); §6.1 retry classes aligned with SEAM-20; release digest typed `ArtifactDigest`; cross-seam adjudication: `nv-stx.kms-adapter.v1` trait home is `nv-stx-kms-core::custody` (trait `CustodyProvider`, SEAM-22 §3.17), reached by CP-022 through SEAM-01's `[kms-providers]` edge (§3.19.2); no ID changed by that item |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; §9 M0 row amended to the M0 plan's reading: the zero-plugin host proving package verify/install/configure/restart is built by DEV-0 (WP-D0-04..-12) and M0 proves it on the DEV-0 increment (WP-M0-20 task 1, consuming the WP-D0-12 run records) before the typed provider/SDK/hook freeze (Gate B2), so the M0 exit may rely on that increment (operator decision, 31 October 2026 (D17)); "Provable on the single fsp01 BF3" cell names the DEV-0 increment; guarding skill's plan rule updated to match. Version stays 0.1 (pre-freeze draft); no OD closed or changed; no M0 §11 recommendation is routed to this seam; no ID added, renumbered or removed |
+| 0.2 | 1 November 2026 | WP-M0-15 design deltas D-8 and D-7 (`PLANS/implementation/notes/WP-M0-15-sdk-prototype-design.md` §9). (1) §3.12.1 "Peer check": `SO_PEERCRED` on a `socketpair` reports the broker's own credentials, so the worker is now identified by construction plus kernel-attached `SCM_CREDENTIALS` (`SO_PASSCRED`). The pid is checked against the `CLONE_PIDFD` pidfd and the uid against the slot uid, then the `spawn_nonce`. (2) §3.21 corrections: the private mount namespace binds the runtime-library set read-only (a dynamically linked worker cannot start otherwise), and seccomp denies regaining capabilities through a nested user namespace (`unshare`, `setns`, `clone` with `CLONE_NEW*`, the mount API; `clone3` gets `ENOSYS`). The spawn sequence adds `CLONE_PIDFD` and `SO_PASSCRED`. CT-EXT-21 and CT-EXT-36 gain the matching pairs. (3) OD-EXT-18 default changed to two typed generations, aligning with SEAM-05 OD-IO-22 (a) and SEAM-02 §3.8. `BindingSetGeneration` carries EXT semantics: the hook plan, release decision, `HookCorrelation`, `InvocationContext` and receipts. `PipelineGeneration` carries IO semantics: transform selection, read only here. The plan cache is keyed by both. Edited: §1 non-goals, §3.1, §3.3, §3.10.1, §3.11, §3.16, §3.29, §12. OD-EXT-18 stays open for Gate B2. (4) `SEAM_VERSION` sketches set to "0.2" (§3.1, §5). No ID added, renumbered or retired; OD counts unchanged. Dependent seams: SEAM-02, -03, -05 and -08 already use the two-generation reading, so no edit is needed. Known drift left to the owners: SEAM-19 §5 (the `SEAM_VERSIONS` row) and the SEAM-01 §3.8 example still quote SEAM-16 "0.1". Deferred deltas: D-1 (launch-descriptor wire form, Gate B2 SDK freeze), D-2/D-3 (F47, WP-M0-18 with SEAM-10/-20), D-4 (after the task 2 qualification), D-5 (trust model, WP-M0-23), D-6 (measured values) |
