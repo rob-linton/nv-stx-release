@@ -28,22 +28,23 @@ def tlv(t, flags, value, name):
 def profile(trust=1):
     v = bytes([0x55]*16) + struct.pack("<QHHIQ", 1, trust, 0, 0, 9)
     return tlv(0x0001, 0x0003, v, "PROFILE_CONTEXT (critical, in AAD)")
-def prefix(req=0, comp=0x0101, enc=0x0201, extra_tlvs=(), trust=1):
+def prefix(req=0, comp=0x0101, enc=0x0201, extra_tlvs=(), trust=1, corrupt=False, r158=0, r188=0,
+           stored=len(PAYLOAD), cbs=4096, rid=bytes([0x66]*16)):
     tl = profile(trust) + list(extra_tlvs)
     total = 192 + sum(len(b) for b, _ in tl)
     fixed = [(b"NVSTXREC", "magic"), (struct.pack("<HHI", 1, 192, total), f"header_format_version 1, fixed_header_len 192, total_header_len {total}"),
              (struct.pack("<II", req, 0), f"required_features 0x{req:08X}, optional_features 0"),
              (struct.pack("<HHHH", 1, 1, 0x0301, 1), "record_kind 1 data chunk, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked"),
              (bytes([0x11]*16), "tenant_id"), (bytes([0x22]*16), "namespace_id"), (bytes([0x44]*16), "security_domain_id"),
-             (bytes([0x66]*16), "record_id"), (bytes([0x77]*16), "allocation_id"),
-             (struct.pack("<QQQQ", 3, 4, len(PAYLOAD), len(PAYLOAD)), "allocation_generation 3, segment_generation 4, logical_length 8, stored_length 8"),
+             (rid, "record_id"), (bytes([0x77]*16), "allocation_id"),
+             (struct.pack("<QQQQ", 3, 4, len(PAYLOAD), stored), f"allocation_generation 3, segment_generation 4, logical_length 8, stored_length {stored}"),
              (struct.pack("<HHHH", comp, 1, enc, 1), f"compression_code 0x{comp:04X} v1, encryption_code 0x{enc:04X} v1"),
-             (struct.pack("<IHH", 4096, 1, 0), "check_block_size 4096, chunking_version 1, reserved u16 0"),
+             (struct.pack("<IHH", cbs, 1, r158), f"check_block_size {cbs}, chunking_version 1, reserved u16 {r158}"),
              (struct.pack("<Q", 1), "record_sequence 1"), (bytes([0x88]*16), "staging_lease_id")]
     blocks = [(struct.pack("<I", crc32c(PAYLOAD)) + bytes(4), "block table: CRC32C of block 0 + 4 B pad to 8")]
-    body_wo_crc = b"".join(b for b, _ in fixed) + bytes(8) + b"".join(b for b, _ in tl) + b"".join(b for b, _ in blocks)
-    pcrc = crc32c(body_wo_crc)
-    rows = fixed + [(struct.pack("<II", pcrc, 0), f"prefix_crc32c 0x{pcrc:08X} (over the prefix with this field zeroed), reserved u32 0")] + tl + blocks
+    body_wo_crc = b"".join(b for b, _ in fixed) + bytes(4) + struct.pack("<I", r188) + b"".join(b for b, _ in tl) + b"".join(b for b, _ in blocks)
+    pcrc = crc32c(body_wo_crc) ^ (1 if corrupt else 0)
+    rows = fixed + [(struct.pack("<II", pcrc, r188), f"prefix_crc32c 0x{pcrc:08X} (over the prefix with this field zeroed" + (", deliberately wrong" if corrupt else "") + f"), reserved u32 {r188}")] + tl + blocks
     return rows, pcrc
 pd = os.path.join(out, "record-prefix/v1"); td = os.path.join(out, "record-trailer/v1")
 pl = "payload: " + PAYLOAD.hex()
@@ -53,8 +54,31 @@ write(f"{pd}/unknown-required-bit.hex", ["required_features bit 3 (never set in 
 write(f"{pd}/encryption-code-in-compression-field.hex", ["compression_code holds 0x0201, a family-0x02 code", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(comp=0x0201)[0])
 write(f"{pd}/zero-encryption-code.hex", ["encryption_code 0x0000 is invalid, never none", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(enc=0)[0])
 kc = tlv(0x0002, 0x0003, bytes(40), "KEY_CONTEXT (critical, in AAD)")
-write(f"{pd}/key-context-on-raw-record.hex", ["KEY_CONTEXT on an unencrypted record", "expect: PF_TORN_RECORD", pl], prefix(extra_tlvs=kc)[0])
-write(f"{pd}/confidential-trust-class.hex", ["PROFILE_CONTEXT trust_class 2 (confidential-namespace) in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED", pl], prefix(trust=2)[0])
+write(f"{pd}/key-context-on-raw-record.hex", ["KEY_CONTEXT on an unencrypted record (CRC-valid: malformed, never torn; SEAM-04 0.2, review on #72)", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(extra_tlvs=kc)[0])
+# SEAM-04 0.2 (review on #72): a CRC-valid prefix that breaks a field rule (reserved fields, zero IDs, flag/code
+# consistency, out-of-range values) is PF_FORMAT_UNSUPPORTED, reported and never truncated; the same bytes with the
+# CRC broken are a torn tail (PF_CHECKSUM_MISMATCH, treated as absent).
+for name, kw, what in [("reserved-u16-158-set", {"r158": 1}, "reserved u16 at 158 set to 1"),
+                       ("reserved-u32-188-set", {"r188": 1}, "reserved u32 at 188 set to 1")]:
+    write(f"{pd}/{name}.hex", [f"CRC-valid prefix with {what}", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(**kw)[0])
+    write(f"{pd}/torn-tail-{name}.hex", [f"{name}.hex with its prefix CRC off by one bit (a torn tail)", "expect: PF_CHECKSUM_MISMATCH", pl], prefix(corrupt=True, **kw)[0])
+write(f"{pd}/zero-record-id.hex", ["CRC-valid prefix with an all-zero record_id (a writer defect, INV-PF-34)", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(rid=bytes(16))[0])
+write(f"{pd}/encrypted-bit-without-encryption.hex", ["CRC-valid prefix with required ENCRYPTED (bit 0) and encryption none (INV-PF-25)", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(req=1)[0])
+write(f"{pd}/check-block-size-512.hex", ["CRC-valid prefix with check_block_size 512 (outside 4 KiB..1 MiB; n_blocks still 1)", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(cbs=512)[0])
+# Item 4: before the CRC nothing but the span's own length evidence may fail. 33 TLVs (PROFILE_CONTEXT + 32 empty
+# non-critical ones) inside a valid total_header_len are locatable, so a CRC-valid prefix breaks the 32-TLV rule
+# (PF_LENGTH_OVERFLOW) and the same bytes torn fail the CRC. An overflowing n_blocks cannot locate the span: torn.
+many = [r for i in range(32) for r in tlv(0x1000 + i, 0x0000, b"", f"unknown non-critical #{i + 1}")]
+write(f"{pd}/tlv-count-33.hex", ["CRC-valid prefix with 33 TLVs (MAX_TLVS is 32)", "expect: PF_LENGTH_OVERFLOW", pl], prefix(extra_tlvs=many)[0])
+write(f"{pd}/torn-tail-tlv-count-33.hex", ["tlv-count-33.hex with its prefix CRC off by one bit (a garbage tail that walks past 32 TLVs)", "expect: PF_CHECKSUM_MISMATCH", pl], prefix(extra_tlvs=many, corrupt=True)[0])
+write(f"{pd}/torn-tail-n-blocks-overflow.hex", ["broken-CRC prefix whose stored_length 2^64-1 overflows n_blocks (span not locatable)", "expect: PF_TORN_RECORD", pl], prefix(stored=2**64 - 1, corrupt=True)[0])
+# SEAM-04 0.2 §3.8/§3.9 (rulings on #57): the prefix CRC is verified before any field rule. A CRC-valid prefix with an
+# undefined TLV flag bit was written that way (a newer writer): PF_FORMAT_UNSUPPORTED. The same bytes with the CRC
+# broken are what a torn tail looks like: PF_CHECKSUM_MISMATCH, never "unsupported".
+rf = tlv(0x1000, 0x0004, b"ext", "unknown non-critical, reserved flag bit 2")
+write(f"{pd}/reserved-tlv-flag-bit.hex", ["CRC-valid prefix with a TLV whose reserved flag bit 2 is set", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(extra_tlvs=rf)[0])
+write(f"{pd}/torn-tail-reserved-flag.hex", ["reserved-tlv-flag-bit.hex with its prefix CRC off by one bit (a torn tail)", "expect: PF_CHECKSUM_MISMATCH", pl], prefix(extra_tlvs=rf, corrupt=True)[0])
+write(f"{pd}/confidential-trust-class.hex",["PROFILE_CONTEXT trust_class 2 (confidential-namespace) in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED", pl], prefix(trust=2)[0])
 def trailer(pcrc, corrupt=False):
     body = b"NVXT" + struct.pack("<I", 1) + bytes([0x66]*16) + struct.pack("<QIII", 1, pcrc, crc32c(PAYLOAD), 0)
     tc = crc32c(body) ^ (1 if corrupt else 0)

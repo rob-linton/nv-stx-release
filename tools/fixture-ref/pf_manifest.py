@@ -31,10 +31,11 @@ def write(path, meta, rows):
 
 TEN, NS, MIB = 0x11, 0x22, 1 << 20
 
-def leaf(off, length, rid, roff=0, rlen=None, kind=1):
+def leaf(off, length, rid, roff=0, rlen=None, kind=1, flags=0, reserved=bytes(12)):
     rlen = length if rlen is None else rlen
-    return (struct.pack("<QQ", off, length) + bytes([rid] * 16) + struct.pack("<QQH", roff, rlen, kind) + bytes(14),
-            f"leaf: logical [{off}, +{length}), record 0x{rid:02X}.., record offset {roff}, record length {rlen}, kind {kind}")
+    return (struct.pack("<QQ", off, length) + bytes([rid] * 16) + struct.pack("<QQHH", roff, rlen, kind, flags) + reserved,
+            f"leaf: logical [{off}, +{length}), record 0x{rid:02X}.., record offset {roff}, record length {rlen}, kind {kind}, flags {flags}"
+            + ("" if reserved == bytes(12) else f", reserved {reserved.hex()}"))
 
 def part(pid, start, end, digest):
     return (bytes([pid] * 16) + struct.pack("<QQ", start, end) + digest, f"part: manifest 0x{pid:02X}.., object [{start}, {end}), root SHA-256")
@@ -87,7 +88,11 @@ write(f"{md}/part-2-root.hex", ["root of part manifest 2", "stage: part", "paren
 write(f"{md}/bad-crc.hex", ["leaf-root.hex with its CRC off by one bit", "expect: PF_CHECKSUM_MISMATCH"],
       page(0x30, 0, 0, ROOT, 0, L1 + L2, L1 + L2, [leaf(0, L1, 0x61), leaf(L1, L2, 0x62)], corrupt=True))
 write(f"{md}/unknown-version.hex", ["page_format_version 2", "expect: PF_FORMAT_UNSUPPORTED"], page(0x30, 0, 0, ROOT, 0, L1, L1, [leaf(0, L1, 0x61)], version=2))
-write(f"{md}/flag-bit-3.hex", ["flags bit 3 set (bits 3-7 must be 0)", "expect: PF_TORN_RECORD"], page(0x30, 0, 0, ROOT | 8, 0, L1, L1, [leaf(0, L1, 0x61)]))
+# SEAM-04 0.2 §3.5 (rulings on #57): undefined flag bits in a CRC-valid structure are required bits, never torn
+write(f"{md}/flag-bit-3.hex", ["flags bit 3 set (bits 3-7 are undefined), CRC-valid page", "expect: PF_FORMAT_UNSUPPORTED"], page(0x30, 0, 0, ROOT | 8, 0, L1, L1, [leaf(0, L1, 0x61)]))
+write(f"{md}/leaf-flags-set.hex", ["leaf entry flags 1 (none defined), CRC-valid page", "expect: PF_FORMAT_UNSUPPORTED"], page(0x30, 0, 0, ROOT, 0, L1, L1, [leaf(0, L1, 0x61, flags=1)]))
+# SEAM-04 0.2 (review on #72): reserved bytes set in a digest- and CRC-valid page were written that way: malformed
+write(f"{md}/leaf-reserved-set.hex", ["leaf entry reserved byte 0 set to 1, CRC-valid page", "expect: PF_FORMAT_UNSUPPORTED"], page(0x30, 0, 0, ROOT, 0, L1, L1, [leaf(0, L1, 0x61, reserved=b"\x01" + bytes(11))]))
 write(f"{md}/too-many-entries.hex", ["510 leaf entries: 32,772 bytes, above the 32 KiB page bound", "expect: PF_LENGTH_OVERFLOW"],
       page(0x30, 0, 0, ROOT, 0, 510 * 4096, 510 * 4096, [leaf(i * 4096, 4096, 0x61) for i in range(510)]))
 write(f"{md}/max-entries.hex", ["509 leaf entries: 32,708 bytes, the largest page", "expect: ok"],
@@ -136,7 +141,7 @@ write(f"{ld}/segment-copy.hex", ["first record of segment small-ingest.hex", S, 
 write(f"{ld}/bad-crc.hex", ["segment-copy.hex with its CRC off by one bit", "expect: PF_CHECKSUM_MISMATCH"], loc(corrupt=True))
 write(f"{ld}/unknown-version.hex", ["locator_version 2", "expect: PF_FORMAT_UNSUPPORTED"], loc(version=2))
 write(f"{ld}/stripe-member.hex", ["locator_kind 2 stripe member (M2)", "expect: PF_FORMAT_UNSUPPORTED"], loc(kind=2))
-write(f"{ld}/flags-set.hex", ["flags 1 (no flag is defined in v0.1)", "expect: PF_TORN_RECORD"], loc(flags=1))
+write(f"{ld}/flags-set.hex", ["flags 1 (no flag is defined), CRC-valid locator", "expect: PF_FORMAT_UNSUPPORTED"], loc(flags=1))
 write(f"{ld}/offset-in-header.hex", ["offset 0, inside the segment header block", "expect: PF_TORN_RECORD"], loc(off=0))
 write(f"{ld}/stale-generation.hex", ["segment_generation 3, older than the segment on disk (4)", S, "expect: PF_STALE_GENERATION"], loc(gen=3))
 write(f"{ld}/newer-generation.hex", ["segment_generation 5, newer than the segment on disk (4)", S, "expect: PF_OWNERSHIP_MISMATCH"], loc(gen=5))

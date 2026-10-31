@@ -89,8 +89,9 @@ pub fn decode_locator(buf: &[u8]) -> Result<RecordLocatorV1, FormatError> {
         // SEAM-04 INV-PF-03: kind 0 and unregistered kinds are rejected
         _ => return Err(FormatError::Unsupported("unknown locator_kind")),
     }
+    // SEAM-04 INV-PF-04: no flag is defined in v1, so a set bit is a required bit of a newer writer (CRC verified above)
     if c.u16()? != 0 {
-        return Err(torn("locator flags set"));
+        return Err(FormatError::Unsupported("locator flags set"));
     }
     let l = RecordLocatorV1 {
         span_len: c.u32()?,

@@ -86,7 +86,7 @@ fn load(dir: &str, count: usize) -> Vec<Fx> {
     out
 }
 
-const PAGES: usize = 29;
+const PAGES: usize = 31;
 const LOCATORS: usize = 10;
 
 fn pages() -> Vec<Fx> {
@@ -131,7 +131,7 @@ fn ct_pf_01_04_manifest_pages_decode_reencode_and_reject() {
         });
         tally(r, f, &mut pos, &mut neg);
     }
-    assert_eq!((pos, neg), (10, 10));
+    assert_eq!((pos, neg), (10, 12));
     let max = decode_manifest_page(&page_bytes("max-entries.hex"), AuthTagPolicy::Absent).unwrap();
     assert_eq!(page_bytes("max-entries.hex").len(), 32_708);
     assert!(matches!(max.entries, Entries::Leaf(ref v) if v.len() == MAX_PAGE_ENTRIES));

@@ -259,8 +259,10 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
         return Err(FormatError::LengthOverflow("more than 32 TLVs"));
     }
     for t in &h.tlvs {
+        // SEAM-04 INV-PF-04: undefined TLV flag bits are required bits of a newer writer; on decode this runs only
+        // after the prefix CRC verified, so it is never a torn tail (SEAM-04 0.2 §3.9)
         if t.flags & !(TLV_CRITICAL | TLV_IN_AAD) != 0 {
-            return Err(torn("reserved TLV flag bits set"));
+            return Err(FormatError::Unsupported("reserved TLV flag bits set"));
         }
         let critical = t.flags & TLV_CRITICAL != 0;
         let (want_critical, want_aad, len_ok) = match t.typ {
@@ -309,7 +311,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
     // SEAM-04 INV-PF-05: key and envelope TLVs exactly when the record is encrypted (flag consistency: INV-PF-25)
     for typ in [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK] {
         if find(h, typ).is_empty() == encrypted {
-            return Err(torn(
+            // a flag/code consistency rule on a CRC-valid prefix: unsupported, never torn (review on #72 item 3)
+            return Err(FormatError::Unsupported(
                 "key/envelope TLVs present without encryption, or missing with it",
             ));
         }
@@ -344,11 +347,15 @@ fn validate(
     reg: &dyn ReprRegistry,
     opts: DecodeOptions,
 ) -> Result<(), FormatError> {
+    // On decode every rule below runs only after the prefix CRC verified, so a broken rule was written that way and
+    // is PF_FORMAT_UNSUPPORTED, never torn: recovery must not truncate it (SEAM-04 0.2 §3.8, review on #72)
     let req = h.required_features;
     if req & REQ_CONFIDENTIAL_PROFILE != 0 {
         if h.encryption_code == ENCRYPTION_NONE {
             // a raw record cannot become confidential by a flag ([ARCH] MVP §4 L339)
-            return Err(torn("CONFIDENTIAL_PROFILE on an unencrypted record"));
+            return Err(FormatError::Unsupported(
+                "CONFIDENTIAL_PROFILE on an unencrypted record",
+            ));
         }
         return Err(FormatError::ProfileUnsupported("CONFIDENTIAL_PROFILE"));
     }
@@ -385,11 +392,16 @@ fn validate(
         }
     }
     let encrypted = h.encryption_code != ENCRYPTION_NONE;
+    // SEAM-04 INV-PF-25: flags and codes agree, or the record is rejected (a CRC-valid disagreement is unsupported)
     if (req & REQ_ENCRYPTED != 0) != encrypted {
-        return Err(torn("ENCRYPTED bit disagrees with encryption_code"));
+        return Err(FormatError::Unsupported(
+            "ENCRYPTED bit disagrees with encryption_code",
+        ));
     }
     if (req & REQ_COMPRESSED != 0) != (h.compression_code != COMPRESSION_NONE) {
-        return Err(torn("COMPRESSED bit disagrees with compression_code"));
+        return Err(FormatError::Unsupported(
+            "COMPRESSED bit disagrees with compression_code",
+        ));
     }
     for id in [
         &h.tenant,
@@ -399,8 +411,10 @@ fn validate(
         &h.allocation_id,
         &h.staging_lease_id,
     ] {
+        // SEAM-04 INV-PF-34: no writer of any version issues a zero ID, so a CRC-valid zero is a writer defect,
+        // reported and never truncated (truncation could take valid records after it)
         if zero(id) {
-            return Err(torn("all-zero identity field"));
+            return Err(FormatError::Unsupported("all-zero identity field"));
         }
     }
     if h.stored_length > MAX_RECORD_PAYLOAD {
@@ -408,8 +422,11 @@ fn validate(
             "stored_length above max_record_payload",
         ));
     }
+    // the CRC covered a block table sized from this value, so the layout is self-consistent and the value deliberate
     if !(4096..=1 << 20).contains(&h.check_block_size) {
-        return Err(torn("check_block_size outside 4 KiB..1 MiB"));
+        return Err(FormatError::Unsupported(
+            "check_block_size outside 4 KiB..1 MiB",
+        ));
     }
     check_tlvs(h, encrypted, opts)
 }
@@ -563,7 +580,8 @@ pub fn decode_record_prefix(
     }
     let required_features = c.u32()?;
     let optional_features = c.u32()?;
-    let kind = RecordKind::from_code(c.u16()?)?;
+    // interpreted only after the prefix CRC verifies (below)
+    let kind_code = c.u16()?;
     let representation_version = c.u16()?;
     let chunking_code = c.u16()?;
     let checksum_code = c.u16()?;
@@ -582,34 +600,76 @@ pub fn decode_record_prefix(
     let encryption_version = c.u16()?;
     let check_block_size = c.u32()?;
     let chunking_version = c.u16()?;
-    if c.u16()? != 0 {
-        return Err(torn("reserved u16 at 158 set"));
-    }
+    // reserved fields are read raw and checked after the CRC (below)
+    let reserved_158 = c.u16()?;
     let record_sequence = c.u64()?;
     let staging_lease_id = c.arr::<16>()?;
     let prefix_crc = c.u32()?;
-    if c.u32()? != 0 {
-        return Err(torn("reserved u32 at 188 set"));
-    }
+    let reserved_188 = c.u32()?;
     let mut tlvs = Vec::new();
+    let mut nonzero_tlv_pad = false;
+    // No TLV-count exit here: before the CRC a count is not evidence of anything, and a garbage tail must reach the
+    // CRC check (treated as absent) rather than stall recovery on a length error. The walk is bounded by
+    // total_header_len ≤ 8192 (at most 1000 TLV headers); the 32-TLV rule runs after the CRC in `check_tlvs`
+    // (PF_LENGTH_OVERFLOW). SEAM-04 0.2 §3.8, review on #72 item 4
     while c.at < total_header {
-        if tlvs.len() >= MAX_TLVS {
-            return Err(FormatError::LengthOverflow("more than 32 TLVs"));
-        }
         let typ = c.u16()?;
         let flags = c.u16()?;
-        let len = usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("TLV"))?;
+        let len = usize::try_from(c.u32()?).map_err(|_| torn("TLV length not locatable"))?;
+        // a TLV running past total_header_len is length evidence (torn); checked before the copy, so a garbage
+        // length never allocates more than the 8 KiB header bound
+        if len > total_header.saturating_sub(c.at) {
+            return Err(torn("TLV area overruns total_header_len"));
+        }
         let value = c.take(len)?.to_vec();
         let padded = pad8(len)?;
         let pad = c.take(padded.checked_sub(len).ok_or(torn("pad"))?)?;
-        if pad.iter().any(|b| *b != 0) {
-            return Err(torn("non-zero TLV padding"));
-        }
+        nonzero_tlv_pad |= pad.iter().any(|b| *b != 0);
         tlvs.push(Tlv { typ, flags, value });
     }
     if c.at != total_header {
         return Err(torn("TLV area overruns total_header_len"));
     }
+    // n_blocks locates the end of the CRC'd span: before the CRC an overflow means the span cannot be located, which
+    // is length evidence of an incomplete write (torn), never a length error that would stall recovery (review on
+    // #72 item 4). check_block_size 0 is already torn inside n_blocks
+    let n = n_blocks(stored_length, check_block_size).map_err(|e| match e {
+        FormatError::LengthOverflow(_) => torn("n_blocks overflows: span not locatable"),
+        e => e,
+    })?;
+    let n = usize::try_from(n).map_err(|_| torn("n_blocks overflows: span not locatable"))?;
+    let mut block_crcs = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        block_crcs.push(c.u32()?);
+    }
+    let table_end = pad8(c.at)?;
+    let pad_len = table_end.checked_sub(c.at).ok_or(torn("pad"))?;
+    let nonzero_table_pad = c.take(pad_len)?.iter().any(|b| *b != 0);
+    let prefix = buf.get(..table_end).ok_or(torn("prefix truncated"))?;
+    let mut zeroed = prefix.to_vec();
+    zeroed
+        .get_mut(184..188)
+        .ok_or(torn("prefix"))?
+        .copy_from_slice(&[0; 4]);
+    // SEAM-04 INV-PF-13: a torn or corrupt prefix is detected by its CRC and never returned as a record. The CRC is
+    // checked before any field rule (SEAM-04 0.2 §3.8), so a rule broken below was written on purpose and is
+    // malformed (PF_FORMAT_UNSUPPORTED), while an incomplete write stays a checksum or length failure
+    if crc32c(&zeroed) != prefix_crc {
+        return Err(FormatError::ChecksumMismatch("prefix_crc32c"));
+    }
+    if reserved_158 != 0 {
+        return Err(FormatError::Unsupported("reserved u16 at 158 set"));
+    }
+    if reserved_188 != 0 {
+        return Err(FormatError::Unsupported("reserved u32 at 188 set"));
+    }
+    if nonzero_tlv_pad {
+        return Err(FormatError::Unsupported("non-zero TLV padding"));
+    }
+    if nonzero_table_pad {
+        return Err(FormatError::Unsupported("non-zero block-table padding"));
+    }
+    let kind = RecordKind::from_code(kind_code)?;
     let header = RecordHeaderV1 {
         required_features,
         optional_features,
@@ -637,27 +697,6 @@ pub fn decode_record_prefix(
         tlvs,
     };
     validate(&header, reg, opts)?;
-    let n = usize::try_from(n_blocks(stored_length, check_block_size)?)
-        .map_err(|_| FormatError::LengthOverflow("n"))?;
-    let mut block_crcs = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        block_crcs.push(c.u32()?);
-    }
-    let table_end = pad8(c.at)?;
-    let pad_len = table_end.checked_sub(c.at).ok_or(torn("pad"))?;
-    if c.take(pad_len)?.iter().any(|b| *b != 0) {
-        return Err(torn("non-zero block-table padding"));
-    }
-    let prefix = buf.get(..table_end).ok_or(torn("prefix truncated"))?;
-    let mut zeroed = prefix.to_vec();
-    zeroed
-        .get_mut(184..188)
-        .ok_or(torn("prefix"))?
-        .copy_from_slice(&[0; 4]);
-    // SEAM-04 INV-PF-13: a torn or corrupt prefix is detected by its CRC and never returned as a record
-    if crc32c(&zeroed) != prefix_crc {
-        return Err(FormatError::ChecksumMismatch("prefix_crc32c"));
-    }
     Ok(DecodedPrefix {
         header,
         block_crcs,

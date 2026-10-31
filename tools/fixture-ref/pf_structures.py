@@ -80,7 +80,14 @@ write(f"{pd}/qualification-zero.hex", ["qualification 0 is invalid (INV-PF-03)",
 write(f"{pd}/alignment-not-power-of-two.hex", ["record_alignment 3000", "expect: PF_FORMAT_UNSUPPORTED"], image(pool(align=3000)))
 write(f"{pd}/device-kind-without-identity.hex", ["device_identity_kind 1 with length 0", "expect: PF_TORN_RECORD"], image(pool(dident=b"")))
 write(f"{pd}/flush-99-on-production.hex", ["flush profile 99 on a production-qualified pool", "expect: PF_TORN_RECORD"], image(pool(flush=99, qual=1)))
-write(f"{pd}/stray-byte-after-tlv-area.hex", ["one non-zero byte after the (empty) TLV area", "expect: PF_TORN_RECORD"], image(pool(), stray=4000))
+# SEAM-04 0.2 §3.5 (rulings on #57): the image CRC is valid, so a broken TLV-area rule is malformed, not torn
+write(f"{pd}/stray-byte-after-tlv-area.hex", ["one non-zero byte after the (empty) TLV area, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"], image(pool(), stray=4000))
+write(f"{pd}/tlv-type-zero.hex", ["TLV header with type 0 and length 8, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"],
+      image(pool(tlvs=[[(struct.pack("<HHI", 0, 0, 8), "TLV type 0 (never a TLV), flags 0, length 8"), (bytes([0xEE] * 8), "  value")]])))
+write(f"{pd}/tlv-padding-nonzero.hex", ["unknown non-critical TLV whose zero pad holds 0x07, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"],
+      image(pool(tlvs=[[(struct.pack("<HHI", 0x1000, 0, 3), "TLV 0x1000, flags 0, length 3"), (b"ext" + bytes(4) + b"\x07", "  value 'ext' + pad with a non-zero last byte")]])))
+write(f"{pd}/tlv-reserved-flag.hex", ["unknown non-critical TLV with reserved flag bit 2 set, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"],
+      image(pool(tlvs=[tlv(0x1000, 0x0004, b"ext", "flag bit 2 (undefined)")])))
 write(f"{pd}/unknown-critical-tlv.hex", ["unknown TLV 0x1000 with the CRITICAL flag", "expect: PF_FORMAT_UNSUPPORTED"], image(pool(tlvs=[tlv(0x1000, 0x0001, b"ext", "unknown critical")])))
 write(f"{pd}/confidential-critical-tlv.hex", ["critical confidential-layer TLV 0x8001", "expect: PF_PROFILE_UNSUPPORTED"], image(pool(tlvs=[tlv(0x8001, 0x0001, bytes(8), "confidential-layer context")])))
 

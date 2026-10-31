@@ -1,0 +1,56 @@
+# CRC-valid prefix with 33 TLVs (MAX_TLVS is 32)
+# expect: PF_LENGTH_OVERFLOW
+# payload: 7061796c6f616421
+4E 56 53 54 58 52 45 43                            # magic
+01 00 C0 00 F0 01 00 00                            # header_format_version 1, fixed_header_len 192, total_header_len 496
+00 00 00 00 00 00 00 00                            # required_features 0x00000000, optional_features 0
+01 00 01 00 01 03 01 00                            # record_kind 1 data chunk, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+44 44 44 44 44 44 44 44 44 44 44 44 44 44 44 44    # security_domain_id
+66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 66    # record_id
+77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77    # allocation_id
+03 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # allocation_generation 3, segment_generation 4, logical_length 8, stored_length 8
+08 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00    #   (cont.)
+01 01 01 00 01 02 01 00                            # compression_code 0x0101 v1, encryption_code 0x0201 v1
+00 10 00 00 01 00 00 00                            # check_block_size 4096, chunking_version 1, reserved u16 0
+01 00 00 00 00 00 00 00                            # record_sequence 1
+88 88 88 88 88 88 88 88 88 88 88 88 88 88 88 88    # staging_lease_id
+A3 AE 97 68 00 00 00 00                            # prefix_crc32c 0x6897AEA3 (over the prefix with this field zeroed), reserved u32 0
+01 00 03 00 28 00 00 00                            # TLV PROFILE_CONTEXT (critical, in AAD): type 0x0001, flags 0x0003, length 40
+55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55    #   PROFILE_CONTEXT (critical, in AAD) value (40 B) + 0 B zero pad
+01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00    #   (cont.)
+09 00 00 00 00 00 00 00                            #   (cont.)
+00 10 00 00 00 00 00 00                            # TLV unknown non-critical #1: type 0x1000, flags 0x0000, length 0
+01 10 00 00 00 00 00 00                            # TLV unknown non-critical #2: type 0x1001, flags 0x0000, length 0
+02 10 00 00 00 00 00 00                            # TLV unknown non-critical #3: type 0x1002, flags 0x0000, length 0
+03 10 00 00 00 00 00 00                            # TLV unknown non-critical #4: type 0x1003, flags 0x0000, length 0
+04 10 00 00 00 00 00 00                            # TLV unknown non-critical #5: type 0x1004, flags 0x0000, length 0
+05 10 00 00 00 00 00 00                            # TLV unknown non-critical #6: type 0x1005, flags 0x0000, length 0
+06 10 00 00 00 00 00 00                            # TLV unknown non-critical #7: type 0x1006, flags 0x0000, length 0
+07 10 00 00 00 00 00 00                            # TLV unknown non-critical #8: type 0x1007, flags 0x0000, length 0
+08 10 00 00 00 00 00 00                            # TLV unknown non-critical #9: type 0x1008, flags 0x0000, length 0
+09 10 00 00 00 00 00 00                            # TLV unknown non-critical #10: type 0x1009, flags 0x0000, length 0
+0A 10 00 00 00 00 00 00                            # TLV unknown non-critical #11: type 0x100A, flags 0x0000, length 0
+0B 10 00 00 00 00 00 00                            # TLV unknown non-critical #12: type 0x100B, flags 0x0000, length 0
+0C 10 00 00 00 00 00 00                            # TLV unknown non-critical #13: type 0x100C, flags 0x0000, length 0
+0D 10 00 00 00 00 00 00                            # TLV unknown non-critical #14: type 0x100D, flags 0x0000, length 0
+0E 10 00 00 00 00 00 00                            # TLV unknown non-critical #15: type 0x100E, flags 0x0000, length 0
+0F 10 00 00 00 00 00 00                            # TLV unknown non-critical #16: type 0x100F, flags 0x0000, length 0
+10 10 00 00 00 00 00 00                            # TLV unknown non-critical #17: type 0x1010, flags 0x0000, length 0
+11 10 00 00 00 00 00 00                            # TLV unknown non-critical #18: type 0x1011, flags 0x0000, length 0
+12 10 00 00 00 00 00 00                            # TLV unknown non-critical #19: type 0x1012, flags 0x0000, length 0
+13 10 00 00 00 00 00 00                            # TLV unknown non-critical #20: type 0x1013, flags 0x0000, length 0
+14 10 00 00 00 00 00 00                            # TLV unknown non-critical #21: type 0x1014, flags 0x0000, length 0
+15 10 00 00 00 00 00 00                            # TLV unknown non-critical #22: type 0x1015, flags 0x0000, length 0
+16 10 00 00 00 00 00 00                            # TLV unknown non-critical #23: type 0x1016, flags 0x0000, length 0
+17 10 00 00 00 00 00 00                            # TLV unknown non-critical #24: type 0x1017, flags 0x0000, length 0
+18 10 00 00 00 00 00 00                            # TLV unknown non-critical #25: type 0x1018, flags 0x0000, length 0
+19 10 00 00 00 00 00 00                            # TLV unknown non-critical #26: type 0x1019, flags 0x0000, length 0
+1A 10 00 00 00 00 00 00                            # TLV unknown non-critical #27: type 0x101A, flags 0x0000, length 0
+1B 10 00 00 00 00 00 00                            # TLV unknown non-critical #28: type 0x101B, flags 0x0000, length 0
+1C 10 00 00 00 00 00 00                            # TLV unknown non-critical #29: type 0x101C, flags 0x0000, length 0
+1D 10 00 00 00 00 00 00                            # TLV unknown non-critical #30: type 0x101D, flags 0x0000, length 0
+1E 10 00 00 00 00 00 00                            # TLV unknown non-critical #31: type 0x101E, flags 0x0000, length 0
+1F 10 00 00 00 00 00 00                            # TLV unknown non-critical #32: type 0x101F, flags 0x0000, length 0
+E8 E9 C7 F1 00 00 00 00                            # block table: CRC32C of block 0 + 4 B pad to 8

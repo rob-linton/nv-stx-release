@@ -338,8 +338,9 @@ pub fn decode_manifest_page(
     }
     let [page_level] = c.arr::<1>()?;
     let [flags] = c.arr::<1>()?;
+    // SEAM-04 INV-PF-04: bits 3-7 are undefined, so a set bit is a required bit of a newer writer (CRC verified above)
     if flags & !(FLAG_ROOT | FLAG_AUTH_TAG_PRESENT | FLAG_ASSEMBLY) != 0 {
-        return Err(torn("manifest page flag bits 3-7 set"));
+        return Err(FormatError::Unsupported("manifest page flag bits 3-7 set"));
     }
     let n = usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("entry_count"))?;
     if n > MAX_PAGE_ENTRIES {
@@ -404,9 +405,14 @@ pub fn decode_manifest_page(
                 record_logical_length: c.u64()?,
                 record_kind: c.u16()?,
             };
-            // flags u16 (none defined in v0.1), reserved u32, reserved u64: all zero
-            if c.take(14)?.iter().any(|b| *b != 0) {
-                return Err(torn("leaf entry flags or reserved bytes set"));
+            // SEAM-04 INV-PF-04: leaf `flags` (none defined) carries required bits only, so a set bit is unsupported
+            if c.u16()? != 0 {
+                return Err(FormatError::Unsupported("leaf entry flags set"));
+            }
+            // reserved u32 and u64 stay zero; the digest and CRC verified first, so set bytes were written that way:
+            // unsupported, never torn (SEAM-04 0.2 §3.13, review on #72)
+            if c.take(12)?.iter().any(|b| *b != 0) {
+                return Err(FormatError::Unsupported("leaf entry reserved bytes set"));
             }
             v.push(e);
         }

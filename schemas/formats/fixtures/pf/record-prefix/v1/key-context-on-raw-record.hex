@@ -1,5 +1,5 @@
-# KEY_CONTEXT on an unencrypted record
-# expect: PF_TORN_RECORD
+# KEY_CONTEXT on an unencrypted record (CRC-valid: malformed, never torn; SEAM-04 0.2, review on #72)
+# expect: PF_FORMAT_UNSUPPORTED
 # payload: 7061796c6f616421
 4E 56 53 54 58 52 45 43                            # magic
 01 00 C0 00 20 01 00 00                            # header_format_version 1, fixed_header_len 192, total_header_len 288

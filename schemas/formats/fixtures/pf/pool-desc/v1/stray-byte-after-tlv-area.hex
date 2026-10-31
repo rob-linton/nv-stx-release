@@ -1,5 +1,5 @@
-# one non-zero byte after the (empty) TLV area
-# expect: PF_TORN_RECORD
+# one non-zero byte after the (empty) TLV area, CRC-valid image
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 50 4F 4C                            # magic
 01 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00    # pool_format_version 1, fixed_len 256, required_features 0x00000000, optional_features 0, reserved 0
 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01    # cluster_id

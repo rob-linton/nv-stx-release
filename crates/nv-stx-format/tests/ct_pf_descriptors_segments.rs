@@ -88,7 +88,7 @@ fn one(dir: &str, count: usize, name: &str) -> Vec<u8> {
         .bytes
 }
 
-const POOLS: usize = 12;
+const POOLS: usize = 15;
 const ALLOCS: usize = 4;
 const SEGS: usize = 8;
 const INDEXES: usize = 4;
@@ -165,7 +165,8 @@ fn ct_pf_01_04_pool_descriptor() {
         Some(&|p| encode_pool_descriptor(p).unwrap()),
         |_, _| Ok(()),
     );
-    assert_eq!(r, (3, 9));
+    // 3 valid images; 12 negatives, of which the four CRC-valid TLV-area cases are PF_FORMAT_UNSUPPORTED (SEAM-04 0.2)
+    assert_eq!(r, (3, 12));
     let p = pool();
     assert_eq!(
         (p.media_class, p.qualification, p.flush_profile),
@@ -323,7 +324,8 @@ fn seal_index_truncations_and_entry_rules() {
             "PF_FORMAT_UNSUPPORTED",
         ),
         ("kind 0", |x| x.entries[0].kind = 0, "PF_FORMAT_UNSUPPORTED"),
-        ("flags", |x| x.entries[0].flags = 1, "PF_TORN_RECORD"),
+        // an undefined flag bit is a required bit of a newer writer, never "torn" (SEAM-04 0.2 §3.7, §5)
+        ("flags", |x| x.entries[0].flags = 1, "PF_FORMAT_UNSUPPORTED"),
         (
             "misaligned",
             |x| x.entries[1].offset += 512,

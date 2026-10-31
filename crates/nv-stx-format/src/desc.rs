@@ -124,8 +124,9 @@ pub(crate) fn check_geometry(
 /// Reads the TLV area of a header image from `from` to the end of `body` (byte 4092).
 ///
 /// SEAM-04 gives descriptors and segment headers no TLV-length field, so the end of the area is the first 8-byte
-/// TLV header that is all zero; every byte from there to 4092 must be zero, otherwise the image is torn (working
-/// assumption, fail-closed; recorded in the SEAM-04 implementation notes). Type 0 is never a TLV.
+/// TLV header that is all zero; every byte from there to 4092 must be zero; type 0 is never a TLV and padding is zero
+/// (SEAM-04 0.2 §3.5). The caller verified the image CRC first, so breaking these rules is malformed
+/// (`PF_FORMAT_UNSUPPORTED`); only a TLV that overruns byte 4092 (length evidence) is torn.
 pub(crate) fn decode_tlv_area(body: &[u8], from: usize) -> Result<Vec<Tlv>, FormatError> {
     let mut c = Cur { b: body, at: from };
     let mut tlvs = Vec::new();
@@ -134,8 +135,12 @@ pub(crate) fn decode_tlv_area(body: &[u8], from: usize) -> Result<Vec<Tlv>, Form
         if rest.iter().all(|b| *b == 0) {
             return Ok(tlvs);
         }
+        // SEAM-04 INV-PF-04: the image CRC already verified, so a rule broken here was written on purpose: malformed
+        // (PF_FORMAT_UNSUPPORTED), never torn, which would mean "treat as absent" (SEAM-04 0.2 §3.5, ruling on #57)
         if rest.get(..8).is_none_or(|h| h.iter().all(|b| *b == 0)) {
-            return Err(torn("non-zero bytes after the end of the TLV area"));
+            return Err(FormatError::Unsupported(
+                "non-zero bytes after the end of the TLV area",
+            ));
         }
         if tlvs.len() >= MAX_TLVS {
             return Err(FormatError::LengthOverflow("more than 32 TLVs"));
@@ -144,12 +149,12 @@ pub(crate) fn decode_tlv_area(body: &[u8], from: usize) -> Result<Vec<Tlv>, Form
         let flags = c.u16()?;
         let len = usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("TLV"))?;
         if typ == 0 {
-            return Err(torn("TLV type 0"));
+            return Err(FormatError::Unsupported("TLV type 0"));
         }
         let value = c.take(len)?.to_vec();
         let pad = pad8(len)?.checked_sub(len).ok_or(torn("pad"))?;
         if c.take(pad)?.iter().any(|b| *b != 0) {
-            return Err(torn("non-zero TLV padding"));
+            return Err(FormatError::Unsupported("non-zero TLV padding"));
         }
         tlvs.push(Tlv { typ, flags, value });
     }
@@ -182,10 +187,11 @@ pub(crate) fn check_image_tlvs(
     let mut profiles = 0usize;
     for t in tlvs {
         if t.typ == 0 {
-            return Err(torn("TLV type 0"));
+            return Err(FormatError::Unsupported("TLV type 0"));
         }
+        // SEAM-04 INV-PF-04: undefined TLV flag bits are required bits a newer writer may set; reject explicitly
         if t.flags & !(TLV_CRITICAL | TLV_IN_AAD) != 0 {
-            return Err(torn("reserved TLV flag bits set"));
+            return Err(FormatError::Unsupported("reserved TLV flag bits set"));
         }
         let critical = t.flags & TLV_CRITICAL != 0;
         match t.typ {
@@ -559,12 +565,21 @@ mod tests {
     }
 
     #[test]
-    fn stray_byte_after_terminator_is_torn() {
+    fn stray_byte_after_terminator_is_malformed() {
         let mut b = body_with(&[]);
         b[4000] = 1;
         assert_eq!(
             decode_tlv_area(&b, 256).unwrap_err().code(),
-            "PF_TORN_RECORD"
+            "PF_FORMAT_UNSUPPORTED"
+        );
+    }
+
+    #[test]
+    fn nonzero_tlv_padding_is_malformed() {
+        let tail = [0x00, 0x10, 0, 0, 3, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 7];
+        assert_eq!(
+            decode_tlv_area(&body_with(&tail), 256).unwrap_err().code(),
+            "PF_FORMAT_UNSUPPORTED"
         );
     }
 
@@ -579,11 +594,11 @@ mod tests {
     }
 
     #[test]
-    fn type_zero_with_length_is_torn() {
+    fn type_zero_with_length_is_malformed() {
         let tail = [0, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(
             decode_tlv_area(&body_with(&tail), 256).unwrap_err().code(),
-            "PF_TORN_RECORD"
+            "PF_FORMAT_UNSUPPORTED"
         );
     }
 

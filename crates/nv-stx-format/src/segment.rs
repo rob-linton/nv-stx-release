@@ -503,8 +503,9 @@ pub fn verify_seal(
                 ));
             }
         }
+        // SEAM-04 INV-PF-04: entry `flags` (none defined) carries required bits only; the payload is digest-verified
         if e.flags != 0 {
-            return Err(torn("seal index entry flags set"));
+            return Err(FormatError::Unsupported("seal index entry flags set"));
         }
         if zero(&e.record_id) {
             return Err(torn("seal index entry record_id is zero"));

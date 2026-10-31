@@ -136,7 +136,7 @@ fn ct_pf_01_prefix_and_trailer_match_the_reference() {
 #[test]
 fn ct_pf_04_negative_fixtures_rejected_with_their_code() {
     let fx = load("record-prefix/v1");
-    assert_eq!(fx.len(), 6, "fixture set changed or missing");
+    assert_eq!(fx.len(), 18, "fixture set changed or missing");
     let mut negatives = 0;
     for f in &fx {
         let r = decode_record_prefix(&f.bytes, &V1Codes, DecodeOptions::default());
@@ -148,7 +148,80 @@ fn ct_pf_04_negative_fixtures_rejected_with_their_code() {
             }
         }
     }
-    assert_eq!(negatives, 5);
+    assert_eq!(negatives, 17);
+}
+
+/// SEAM-04 0.2 (nv-stx review on #72), both halves for every reclassified rule: a CRC-valid prefix that breaks a
+/// field rule (reserved fields, a zero ID, flag/code consistency, an out-of-range check_block_size, more than 32 TLVs)
+/// is rejected explicitly and never as torn, so recovery stops and reports instead of truncating it; the same bytes
+/// with a broken CRC (what a torn tail looks like) are a checksum failure, treated as absent; and a tail whose
+/// n_blocks overflows cannot locate its span, so it is torn, never a length error that would stall recovery.
+#[test]
+fn crc_valid_rule_breaks_are_unsupported_and_torn_tails_stay_torn() {
+    let fx = load("record-prefix/v1");
+    let code = |n: &str| {
+        let f = fx.iter().find(|f| f.name == n).unwrap();
+        decode_record_prefix(&f.bytes, &V1Codes, DecodeOptions::default())
+            .err()
+            .map(|e| e.code())
+    };
+    assert_eq!(code("raw-data-chunk.hex"), None, "positive control");
+    for (valid, want) in [
+        ("reserved-u16-158-set", "PF_FORMAT_UNSUPPORTED"),
+        ("reserved-u32-188-set", "PF_FORMAT_UNSUPPORTED"),
+        ("tlv-count-33", "PF_LENGTH_OVERFLOW"),
+    ] {
+        assert_eq!(code(&format!("{valid}.hex")), Some(want), "{valid}");
+        assert_eq!(
+            code(&format!("torn-tail-{valid}.hex")),
+            Some("PF_CHECKSUM_MISMATCH"),
+            "torn-tail-{valid}"
+        );
+    }
+    for valid in [
+        "zero-record-id",
+        "encrypted-bit-without-encryption",
+        "check-block-size-512",
+        "key-context-on-raw-record",
+    ] {
+        assert_eq!(
+            code(&format!("{valid}.hex")),
+            Some("PF_FORMAT_UNSUPPORTED"),
+            "{valid}"
+        );
+    }
+    assert_eq!(
+        code("torn-tail-n-blocks-overflow.hex"),
+        Some("PF_TORN_RECORD")
+    );
+}
+
+/// SEAM-04 0.2 §3.8/§3.9 (rulings on #57), both halves: a CRC-valid prefix carrying an undefined TLV flag bit is
+/// refused as unsupported (a newer writer's record, never "torn", which recovery would treat as absent), while the
+/// same bytes with a broken prefix CRC (what a torn tail looks like) stay a checksum failure. The clean prefix decodes.
+#[test]
+fn undefined_flag_bit_is_unsupported_only_on_a_crc_valid_prefix() {
+    let by = |n: &str| {
+        load("record-prefix/v1")
+            .into_iter()
+            .find(|f| f.name == n)
+            .unwrap()
+            .bytes
+    };
+    let code = |b: &[u8]| {
+        decode_record_prefix(b, &V1Codes, DecodeOptions::default())
+            .err()
+            .map(|e| e.code())
+    };
+    assert_eq!(code(&by("raw-data-chunk.hex")), None, "positive control");
+    assert_eq!(
+        code(&by("reserved-tlv-flag-bit.hex")),
+        Some("PF_FORMAT_UNSUPPORTED")
+    );
+    assert_eq!(
+        code(&by("torn-tail-reserved-flag.hex")),
+        Some("PF_CHECKSUM_MISMATCH")
+    );
 }
 
 #[test]
@@ -203,14 +276,15 @@ fn ct_pf_04_feature_and_tlv_rules() {
         value: vec![],
     });
     assert!(encode_record_prefix(&t, &d.block_crcs, &V1Codes).is_err());
-    // the ENCRYPTED bit must agree with encryption_code; the COMPRESSED bit with compression_code
+    // the ENCRYPTED bit must agree with encryption_code; the COMPRESSED bit with compression_code. These rules run
+    // after the CRC on decode, so a broken one is unsupported, never torn (SEAM-04 0.2 §3.8, review on #72)
     let mut e = d.header.clone();
     e.required_features = REQ_ENCRYPTED;
     assert_eq!(
         encode_record_prefix(&e, &d.block_crcs, &V1Codes)
             .unwrap_err()
             .code(),
-        "PF_TORN_RECORD"
+        "PF_FORMAT_UNSUPPORTED"
     );
     let mut z = d.header.clone();
     z.compression_code = 0x0102;
@@ -218,23 +292,28 @@ fn ct_pf_04_feature_and_tlv_rules() {
         encode_record_prefix(&z, &d.block_crcs, &V1Codes)
             .unwrap_err()
             .code(),
-        "PF_TORN_RECORD"
+        "PF_FORMAT_UNSUPPORTED"
     );
     z.required_features = REQ_COMPRESSED;
     assert!(encode_record_prefix(&z, &d.block_crcs, &V1Codes).is_ok());
-    // CONFIDENTIAL_PROFILE on a raw record is corrupt, not a profile
+    // CONFIDENTIAL_PROFILE on a raw record is malformed, not a profile
     let mut cp = d.header.clone();
     cp.required_features = REQ_CONFIDENTIAL_PROFILE;
     assert_eq!(
         encode_record_prefix(&cp, &d.block_crcs, &V1Codes)
             .unwrap_err()
             .code(),
-        "PF_TORN_RECORD"
+        "PF_FORMAT_UNSUPPORTED"
     );
-    // EC kinds are M2 and unsupported by this reader; zero IDs are rejected
+    // EC kinds are M2 and unsupported by this reader; zero IDs are rejected as malformed (INV-PF-34)
     let mut zid = d.header.clone();
     zid.record_id = [0; 16];
-    assert!(encode_record_prefix(&zid, &d.block_crcs, &V1Codes).is_err());
+    assert_eq!(
+        encode_record_prefix(&zid, &d.block_crcs, &V1Codes)
+            .unwrap_err()
+            .code(),
+        "PF_FORMAT_UNSUPPORTED"
+    );
     assert!(span_len(240, 8, 4096).is_ok());
     assert!(span_len(240, 8, 1000).is_err());
     assert_eq!(span_len(240, 8, 4096).unwrap(), 4096);
