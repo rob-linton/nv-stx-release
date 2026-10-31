@@ -25,7 +25,7 @@ pub mod util;
 pub mod workspace;
 
 use anyhow::{Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: cargo xtask <command>
   check-layers                      layering DAG, forbidden edges, mint grants (SEAM-01 §3.3, §3.5)
@@ -45,17 +45,45 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   ci [--base REF] [-j N]            every gate";
 
-/// Repository root (two levels above this crate).
+/// Repository root (two levels above this crate's directory).
+///
+/// Order: `NV_STX_ROOT` (explicit override); then the runtime `CARGO_MANIFEST_DIR`, which `cargo run` sets to the
+/// running tree's `tools/xtask`; then the compile-time value. The runtime value comes first because a `--target-dir`
+/// shared by two worktrees can hand tree B the binary last built in tree A, and the compile-time path would then make
+/// every gate check tree A while reporting for B (the #71 wrong-tree run; CT-WS-13 `codegen --check` passed on the
+/// wrong tree). A runtime value is used only if it names an xtask crate directory.
 pub fn root() -> PathBuf {
-    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    std::env::var_os("NV_STX_ROOT")
+    resolve_root(
+        std::env::var_os("NV_STX_ROOT").map(PathBuf::from),
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        is_xtask_dir,
+    )
+}
+
+/// Whether `dir` holds this crate's manifest (`name = "xtask"`).
+fn is_xtask_dir(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.toml"))
+        .is_ok_and(|m| m.lines().any(|l| l.trim() == "name = \"xtask\""))
+}
+
+/// The decision behind [`root`], without I/O except through `is_xtask`.
+fn resolve_root(
+    override_root: Option<PathBuf>,
+    runtime_manifest_dir: Option<PathBuf>,
+    compiled_manifest_dir: &Path,
+    is_xtask: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(r) = override_root {
+        return r;
+    }
+    let here = runtime_manifest_dir
+        .filter(|d| is_xtask(d))
+        .unwrap_or_else(|| compiled_manifest_dir.to_path_buf());
+    here.parent()
+        .and_then(Path::parent)
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            here.parent()
-                .and_then(|p| p.parent())
-                .map(PathBuf::from)
-                .unwrap_or(here)
-        })
+        .unwrap_or(here)
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -138,5 +166,67 @@ pub fn run(args: &[String]) -> Result<bool> {
             println!("{USAGE}");
             Ok(args.is_empty() || has("--help") || has("-h"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "/trees/a/tools/xtask";
+    const B: &str = "/trees/b/tools/xtask";
+
+    /// A binary compiled in tree A and run by `cargo run` in tree B checks tree B (the #71 wrong-tree run).
+    /// PRESERVE: the runtime tree wins. DENY: the compile-time tree is never chosen while a valid runtime value exists.
+    /// Fallback: run directly (no runtime value), the binary uses its compile-time tree. `NV_STX_ROOT` overrides both.
+    #[test]
+    fn xtask_root_follows_the_running_tree() {
+        let any = |_: &Path| true;
+        let b = resolve_root(None, Some(PathBuf::from(B)), Path::new(A), any);
+        assert_eq!(b, PathBuf::from("/trees/b"));
+        assert_ne!(b, PathBuf::from("/trees/a"));
+        assert_eq!(
+            resolve_root(None, None, Path::new(A), any),
+            PathBuf::from("/trees/a")
+        );
+        assert_eq!(
+            resolve_root(
+                Some(PathBuf::from("/explicit")),
+                Some(PathBuf::from(B)),
+                Path::new(A),
+                any
+            ),
+            PathBuf::from("/explicit")
+        );
+    }
+
+    /// A runtime `CARGO_MANIFEST_DIR` that is not an xtask crate (inherited from another package's `cargo run`) is
+    /// ignored, so it cannot redirect the root.
+    #[test]
+    fn xtask_root_ignores_a_foreign_manifest_dir() {
+        let only_xtask = |d: &Path| d.ends_with("tools/xtask");
+        assert_eq!(
+            resolve_root(
+                None,
+                Some(PathBuf::from("/trees/b/crates/other")),
+                Path::new(A),
+                only_xtask
+            ),
+            PathBuf::from("/trees/a")
+        );
+        assert_eq!(
+            resolve_root(None, Some(PathBuf::from(B)), Path::new(A), only_xtask),
+            PathBuf::from("/trees/b")
+        );
+    }
+
+    /// The real predicate recognises this crate's own directory and refuses another crate's.
+    #[test]
+    fn is_xtask_dir_reads_the_manifest_name() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(is_xtask_dir(here));
+        let other = here.join("../../crates/nv-stx-errors");
+        assert!(!is_xtask_dir(&other));
+        assert!(!is_xtask_dir(Path::new("/nonexistent/dir")));
     }
 }
