@@ -1,0 +1,52 @@
+{
+  "description": "Golden cases for ClaimClass (SEAM-02 §3.7, §3.16; semantics SEAM-13 §3.7): `valid` gives each class's DM-CBE bytes (the 2-byte big-endian variant code, no payload); every `invalid_codes` entry must be rejected with UnknownRepresentation carrying the same code, never mapped to a class. CT-DM-22.",
+  "generator": "tools/fixture-ref/dm_claims.py (Python struct; shares no code with nv-stx-types)",
+  "seam": "SEAM-02",
+  "valid": [
+    {
+      "name": "HardwareMeasured",
+      "code": 1,
+      "cbe_hex": "0001"
+    },
+    {
+      "name": "AdministratorAuthorized",
+      "code": 2,
+      "cbe_hex": "0002"
+    },
+    {
+      "name": "RuntimeObserved",
+      "code": 3,
+      "cbe_hex": "0003"
+    }
+  ],
+  "invalid_codes": [
+    {
+      "code": 0,
+      "cbe_hex": "0000"
+    },
+    {
+      "code": 4,
+      "cbe_hex": "0004"
+    },
+    {
+      "code": 255,
+      "cbe_hex": "00ff"
+    },
+    {
+      "code": 256,
+      "cbe_hex": "0100"
+    },
+    {
+      "code": 257,
+      "cbe_hex": "0101"
+    },
+    {
+      "code": 32769,
+      "cbe_hex": "8001"
+    },
+    {
+      "code": 65535,
+      "cbe_hex": "ffff"
+    }
+  ]
+}

@@ -12,12 +12,22 @@ use core::fmt;
 pub enum DomainError {
     /// A text form is not the one canonical spelling (SEAM-02 §3.16); SEAM-20 §3.6 `DM_NON_CANONICAL_TEXT`.
     NonCanonicalText,
+    /// An enum or representation code is 0 or not registered (SEAM-02 §6); SEAM-20 §3.6
+    /// `DM_REPRESENTATION_UNKNOWN`, kind `integrity_failure`. Raised by `ClaimClass` for an unknown DM-CBE variant
+    /// code; an RPC decode path maps it to its own code.
+    UnknownRepresentation {
+        /// The rejected code.
+        code: u16,
+    },
 }
 
 impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonCanonicalText => f.write_str("the text is not in its canonical form"),
+            Self::UnknownRepresentation { code } => {
+                write!(f, "unknown representation code {code:#06x}")
+            }
         }
     }
 }
