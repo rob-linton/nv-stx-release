@@ -1,0 +1,7 @@
+# MultipartPart (namespace 0x31), tuple bucket_id:id128, upload_id:id128, part:u16
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 31 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 00 02

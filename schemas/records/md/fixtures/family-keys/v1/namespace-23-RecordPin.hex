@@ -1,0 +1,7 @@
+# RecordPin (namespace 0x23), tuple record_id:id128, pin_kind:u8, holder:id128
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 23 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

@@ -1,0 +1,4 @@
+# AuditEvent (administrative 0x20), tuple partition:u16, seq:u64
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 20 00 02 00 00 00 00 00 00 00 05

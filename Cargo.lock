@@ -675,6 +675,9 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-metadata"
 version = "0.1.0"
+dependencies = [
+ "toml",
+]
 
 [[package]]
 name = "nv-stx-mgmt-api"

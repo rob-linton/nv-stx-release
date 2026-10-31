@@ -1,0 +1,4 @@
+# CompatibilityState (infrastructure 0x0D), tuple component_kind:u8, component_id:id128
+# expect: ok
+01 10 0D 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

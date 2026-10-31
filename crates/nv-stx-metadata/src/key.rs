@@ -178,6 +178,12 @@ impl KeyBuf {
         }
     }
 
+    /// A `u8` tuple component (kinds, states, scope bytes).
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+
     pub fn u16(&mut self, v: u16) -> &mut Self {
         self.0.extend_from_slice(&v.to_be_bytes());
         self
@@ -473,6 +479,7 @@ fn with(h: &[u8], tail: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 /// Prefix `P` within family header `H`: `[H + esc_unterminated(P), strinc(start))`. The empty prefix gives
 /// `[H, strinc(H))`.
 pub fn prefix_range(h: &[u8], prefix: &[u8]) -> Result<KeyRange, MdCodecError> {
+    // SEAM-03 INV-MD-07: both bounds extend the family header H, never an open-ended or cross-family range
     let start = with(h, |v| esc_into(v, prefix, false));
     let end = strinc(&start)?;
     Ok(KeyRange { start, end })

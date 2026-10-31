@@ -1,0 +1,4 @@
+# AggregateHealth (infrastructure 0x0C), tuple subject_kind:u8, subject_id:id128
+# expect: ok
+01 10 0C 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

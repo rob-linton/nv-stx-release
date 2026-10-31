@@ -1,0 +1,4 @@
+# Server (infrastructure 0x1D), tuple server_id:id128
+# expect: ok
+01 10 1D 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

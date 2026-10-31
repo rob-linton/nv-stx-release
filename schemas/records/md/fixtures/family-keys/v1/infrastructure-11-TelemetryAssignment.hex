@@ -1,0 +1,4 @@
+# TelemetryAssignment (infrastructure 0x11), tuple site_rack:esc, shard_id:id128
+# expect: ok
+01 10 11 61 2F 62 00 FF 63 00 01 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A

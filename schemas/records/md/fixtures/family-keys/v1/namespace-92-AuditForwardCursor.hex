@@ -1,0 +1,6 @@
+# AuditForwardCursor (namespace 0x92), tuple node_id:id128, boot_seq:u32
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 92 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 00 00 00 03

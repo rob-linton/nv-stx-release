@@ -13,6 +13,7 @@
 
 pub mod crc32c;
 pub mod error;
+pub mod families;
 pub mod key;
 pub mod value;
 

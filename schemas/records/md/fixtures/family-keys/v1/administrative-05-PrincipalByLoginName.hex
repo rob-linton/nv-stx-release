@@ -1,0 +1,5 @@
+# PrincipalByLoginName (administrative 0x05), tuple realm_id:id128, login_name:esc
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 05 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 61 2F 62 00 FF 63 00 01

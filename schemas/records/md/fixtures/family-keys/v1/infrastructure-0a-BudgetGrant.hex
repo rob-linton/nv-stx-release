@@ -1,0 +1,6 @@
+# BudgetGrant (infrastructure 0x0A), tuple tenant_id:id128, grant_kind:u8, namespace_id:id128, user_id:id128
+# expect: ok
+01 10 0A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 02 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

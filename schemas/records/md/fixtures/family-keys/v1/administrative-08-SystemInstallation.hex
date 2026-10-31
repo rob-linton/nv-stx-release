@@ -1,0 +1,5 @@
+# SystemInstallation (administrative 0x08), tuple install_id:id128
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 08 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

@@ -1,0 +1,4 @@
+# EndpointTombstone (infrastructure 0x05), tuple endpoint_id:id128, generation:inv_u64
+# expect: ok
+01 10 05 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A FF FF FF FF FF FF FF FA

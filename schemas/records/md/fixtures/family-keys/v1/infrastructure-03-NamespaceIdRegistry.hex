@@ -1,0 +1,4 @@
+# NamespaceIdRegistry (infrastructure 0x03), tuple namespace_id:id128
+# expect: ok
+01 10 03 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

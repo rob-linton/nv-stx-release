@@ -1,0 +1,4 @@
+# Rack (infrastructure 0x1C), tuple rack_id:id128
+# expect: ok
+01 10 1C 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

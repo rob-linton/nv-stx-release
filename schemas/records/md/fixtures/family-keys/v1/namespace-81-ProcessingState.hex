@@ -1,0 +1,9 @@
+# ProcessingState (namespace 0x81), tuple binding_id:id128, binding_gen:u64, bucket_id:id128, key:esc, generation:id128
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 81 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 00 00 00 00 00 00 00 05 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 61 2F 62 00 FF
+63 00 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

@@ -1,0 +1,5 @@
+# NamespaceFence (namespace 0x0F), tuple (none)
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 0F

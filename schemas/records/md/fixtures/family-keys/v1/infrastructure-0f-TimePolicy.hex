@@ -1,0 +1,3 @@
+# TimePolicy (infrastructure 0x0F), tuple (none)
+# expect: ok
+01 10 0F

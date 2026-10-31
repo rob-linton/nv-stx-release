@@ -18,3 +18,7 @@ unsafe-policy  = "forbid"
 unsafe-modules = []
 targets        = ["portable"]
 owner          = "identity-metadata"
+
+# Test-only: tests/ct_md_registry.rs reads schemas/records/md/key-layout.v1.toml (tool-class crate, dev only).
+[dev-dependencies]
+toml = { workspace = true }

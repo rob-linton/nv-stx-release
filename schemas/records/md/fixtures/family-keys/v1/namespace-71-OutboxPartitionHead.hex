@@ -1,0 +1,5 @@
+# OutboxPartitionHead (namespace 0x71), tuple partition:u16
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 71 00 02

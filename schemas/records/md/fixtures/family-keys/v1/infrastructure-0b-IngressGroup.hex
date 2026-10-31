@@ -1,0 +1,4 @@
+# IngressGroup (infrastructure 0x0B), tuple group_id:id128
+# expect: ok
+01 10 0B 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

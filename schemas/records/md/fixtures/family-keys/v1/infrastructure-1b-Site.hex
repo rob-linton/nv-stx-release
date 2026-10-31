@@ -1,0 +1,4 @@
+# Site (infrastructure 0x1B), tuple site_id:id128
+# expect: ok
+01 10 1B 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

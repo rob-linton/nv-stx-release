@@ -1,0 +1,6 @@
+# ManifestPage (namespace 0x20), tuple manifest_id:id128, page:u32
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 20 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 00 00 00 03

@@ -1,0 +1,6 @@
+# ServiceAssignment (infrastructure 0x0E), tuple tenant_id:id128, namespace_id:id128, role:u16, member_id:id128
+# expect: ok
+01 10 0E 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 00 02 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A

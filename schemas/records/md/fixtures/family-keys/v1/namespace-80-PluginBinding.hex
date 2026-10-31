@@ -1,0 +1,7 @@
+# PluginBinding (namespace 0x80), tuple scope_id:id128, binding_id:id128, generation:inv_u64
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 80 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A FF FF FF FF FF FF FF FA

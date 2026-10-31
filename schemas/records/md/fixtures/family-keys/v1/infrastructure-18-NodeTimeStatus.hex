@@ -1,0 +1,4 @@
+# NodeTimeStatus (infrastructure 0x18), tuple node_id:id128
+# expect: ok
+01 10 18 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

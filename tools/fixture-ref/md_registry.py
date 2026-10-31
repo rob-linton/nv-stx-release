@@ -1,0 +1,243 @@
+# SEAM-03 record family registry: derive, check and exercise (MASTER_PLAN §9.2.5 F24; SEAM-03 §3.5 rules).
+#
+# The seam document's §3.4.4-§3.4.7 tables are the contract. This tool renders them into
+#   schemas/records/md/key-layout.v1.toml              (the machine-readable registry, SEAM-03 header row)
+#   crates/nv-stx-metadata/src/families_table.rs       (the generated Rust table, never hand-edited)
+# and emits one golden key fixture per family plus negative fixtures under
+#   schemas/records/md/fixtures/family-keys/v1/
+# with its own component encoder (it never calls the Rust codec).
+#
+#   python3 -I tools/fixture-ref/md_registry.py --write   regenerate all three outputs
+#   python3 -I tools/fixture-ref/md_registry.py --check   fail if any committed output differs from the document
+#
+# Irregular rows get a named shape (reviewed by hand, listed in SHAPE below); every other tuple is normalised from
+# the table cell: parenthetical SEAM type notes dropped, bare ID names become id128, `inv_u64(x)` becomes x:inv_u64.
+import os, re, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DOC = os.path.join(ROOT, "PLANS/architecture/seams/SEAM-03-metadata-store.md")
+TOML = os.path.join(ROOT, "schemas/records/md/key-layout.v1.toml")
+RUST = os.path.join(ROOT, "crates/nv-stx-metadata/src/families_table.rs")
+FIX = os.path.join(ROOT, "schemas/records/md/fixtures/family-keys/v1")
+DOMAINS = (("3.4.4", "namespace", 3, 0x30), ("3.4.5", "infrastructure", 3, 0x10),
+           ("3.4.6", "administrative", 4, 0x20), ("3.4.7", "deployment", 3, 0x40))
+SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-mapping",
+         ("namespace", 0x60): "quota-scope", ("namespace", 0x61): "quota-scope", ("namespace", 0x63): "quota-scope",
+         ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
+         ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
+         ("administrative", 0x0C): "account-mapping"}
+TYPES = ("id128", "u8", "u16", "u32", "u64", "inv_u64", "esc", "digest", "typed_value")
+RUST_TY = {"id128": "Id", "u8": "U8", "u16": "U16", "u32": "U32", "u64": "U64", "inv_u64": "InvU64", "esc": "Esc",
+           "digest": "Digest", "typed_value": "Typed"}
+RUST_DOM = {"namespace": "Namespace", "infrastructure": "Infrastructure", "administrative": "Administrative",
+            "deployment": "Deployment"}
+
+
+def strip_parens(cell):
+    out, tick, depth = [], False, 0
+    for ch in cell:
+        if ch == "`":
+            tick = not tick
+        if not tick and ch == "(":
+            depth += 1
+            continue
+        if not tick and ch == ")" and depth:
+            depth -= 1
+            continue
+        if depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def components(cell):
+    if cell.startswith("(none)"):
+        return []
+    comps = []
+    for tok in re.findall(r"`([^`]+)`", strip_parens(cell).split(";")[0]):
+        m = re.fullmatch(r"inv_u64\(([a-z_]+)\)", tok)
+        if m:
+            comps.append(f"{m.group(1)}:inv_u64")
+        elif re.fullmatch(r"[a-z_]+:[a-z0-9_]+", tok):
+            comps.append(tok)
+        elif tok in ("digest", "typed_value"):
+            comps.append(f"{tok}:{tok}")
+        elif re.fullmatch(r"[a-z_]+", tok):
+            comps.append(f"{tok}:id128")
+    for c in comps:
+        assert c.split(":")[1] in TYPES, f"unknown component type in {c!r}"
+    return comps
+
+
+def rows():
+    text = open(DOC, encoding="utf-8").read()
+    out = []
+    for sec, dom, col, _ in DOMAINS:
+        s = text.split(f"#### {sec} ", 1)[1].split("\n#### ", 1)[0]
+        for line in s.split("\n"):
+            c = [x.strip() for x in re.split(r"(?<!\\)\|", line)]
+            if len(c) > col and re.fullmatch(r"`?0x[0-9A-Fa-f]{2}`?", c[1]):
+                name = re.sub(r"\s*\(.*\)\s*$", "", c[2]).strip()
+                shape = SHAPE.get((dom, int(c[1].strip("`"), 16)), "plain")
+                comps = components(c[col])
+                tup, alt = (comps[:2], comps[2:]) if shape == "identity-mapping" else (comps, [])
+                out.append(dict(domain=dom, tag=int(c[1].strip("`"), 16), name=name, tuple=tup, alt=alt,
+                                shape=shape, optional="optional" in c[2]))
+    assert len(out) == 132, f"expected 132 families, the document has {len(out)}"
+    return out
+
+
+def q(xs):
+    return "[" + ", ".join(f'"{x}"' for x in xs) + "]"
+
+
+def render_toml(fams):
+    lines = ["# x-nv-stx-seam: SEAM-03", "# x-nv-stx-seam-version: 0.1",
+             "#", "# SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by",
+             "# tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).",
+             "# NamespaceStaging (domain 0x31) uses the namespace tags verbatim. `schemas` lists the (schema_id,",
+             "# schema_version) pairs a writer may use for the family; it stays empty until the body schema is registered.",
+             "", "format = 1", "", "reserved = [",
+             '  { domain = "administrative", from = 0x10, to = 0x1F, owner = "SEAM-25" },', "]", "", "family = ["]
+    for f in fams:
+        alt = f", alt_tuple = {q(f['alt'])}" if f["alt"] else ""
+        lines.append(f'  {{ domain = "{f["domain"]}", tag = 0x{f["tag"]:02X}, name = "{f["name"]}", '
+                     f'tuple = {q(f["tuple"])}{alt}, shape = "{f["shape"]}", optional = {str(f["optional"]).lower()}, '
+                     f'schemas = [] }},')
+    lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
+def render_rust(fams):
+    head = ["// GENERATED by tools/fixture-ref/md_registry.py --write from SEAM-03 §3.4.4-§3.4.7; never edit by hand.",
+            "// `tests/ct_md_registry.rs` checks this table against schemas/records/md/key-layout.v1.toml.", "",
+            "use crate::families::{Comp::*, Domain, Family, Shape::*};", "",
+            "pub(crate) static FAMILIES: &[Family] = &["]
+    body = []
+    for f in fams:
+        comps = ", ".join(f'("{c.split(":")[0]}", {RUST_TY[c.split(":")[1]]})' for c in f["tuple"])
+        shape = "".join(p.capitalize() for p in f["shape"].split("-"))
+        body.append(f'    f!(Domain::{RUST_DOM[f["domain"]]}, 0x{f["tag"]:02X}, "{f["name"]}", {shape}, '
+                    f'{str(f["optional"]).lower()}, [{comps}]),')
+    return "\n".join(head + body + ["];", ""])
+
+
+# ---- independent key encoder for fixtures (SEAM-03 §3.4.1-§3.4.2) ----
+T, N, R = bytes([0x11] * 16), bytes([0x22] * 16), bytes([0x44] * 16)
+
+
+def esc(b):
+    return b.replace(b"\x00", b"\x00\xff") + b"\x00\x01"
+
+
+def sample(comp):
+    name, ty = comp.split(":")
+    if ty == "id128":
+        return bytes([0x5A] * 16)
+    if ty == "u8":
+        return b"\x01" if name.endswith("kind") or name == "kind" else b"\x07"
+    if ty == "u16":
+        return b"\x00\x02"
+    if ty == "u32":
+        return b"\x00\x00\x00\x03"
+    if ty in ("u64", "inv_u64"):
+        return (5).to_bytes(8, "big") if ty == "u64" else (~5 & (2**64 - 1)).to_bytes(8, "big")
+    if ty == "esc":
+        return esc(b"a/b\x00c")
+    if ty == "digest":
+        return b"\x01" + bytes([0xD1] * 32)
+    if ty == "typed_value":
+        return b"\x03" + (9).to_bytes(8, "big")
+    raise ValueError(ty)
+
+
+def header(dom):
+    code = dict((d, c) for _, d, _, c in DOMAINS)[dom]
+    if dom == "namespace":
+        return bytes([0x01, code]) + T + N
+    if dom == "administrative":
+        return bytes([0x01, code, 0x01]) + T
+    return bytes([0x01, code])
+
+
+def h(b):
+    return " ".join(f"{x:02X}" for x in b)
+
+
+def valid_key(f):
+    k = header(f["domain"]) + bytes([f["tag"]])
+    for c in f["tuple"]:
+        part = sample(c)
+        if f["shape"] == "policy-stripe" and c.startswith("scope_kind"):
+            part = b"\x02"  # Bucket kind: scope_id must be non-zero
+        if f["shape"] == "quota-scope" and c.startswith("scope_kind"):
+            part = b"\x02"  # a non-System scope: scope_id non-zero
+        if f["shape"] == "budget-grant" and c.startswith("grant_kind"):
+            part = b"\x02"  # kind 0x02: every scope ID present
+        if f["shape"] == "backup-record" and c.startswith("kind"):
+            part = b"\x01"  # a kind without the sub:u64 suffix
+        k += part
+    return k
+
+
+def fixtures(fams):
+    out = {}
+    for f in fams:
+        out[f"{f['domain']}-{f['tag']:02x}-{f['name']}.hex"] = (
+            [f"{f['name']} ({f['domain']} 0x{f['tag']:02X}), tuple {', '.join(f['tuple']) or '(none)'}", "expect: ok"],
+            valid_key(f))
+    ns = header("namespace")
+    neg = {
+        "neg-unknown-namespace-tag.hex": ("namespace tag 0x33 is not registered", ns + b"\x33"),
+        "neg-billing-reserved-tag.hex": ("administrative 0x15 is reserved for SEAM-25", header("administrative") + b"\x15"),
+        "neg-zero-bucket-id.hex": ("ObjectHead with an all-zero bucket_id", ns + b"\x10" + bytes(16) + esc(b"k")),
+        "neg-policy-stripe-bucket-zero-scope.hex": ("PolicyStripe Bucket kind with a zero scope_id",
+                                                     ns + b"\x05\x02" + bytes(16) + b"\x00\x01"),
+        "neg-backup-checkpoint-without-sub.hex": ("BackupRecord kind 0x05 without its sub:u64 suffix",
+                                                   ns + b"\xb0\x05" + bytes([0x5A] * 16)),
+        "neg-trailing-byte.hex": ("ObjectHead with one trailing byte", ns + b"\x10" + bytes([0x5A] * 16) + esc(b"k") + b"\x99"),
+        "neg-sid-too-long.hex": ("IdentityMapping SID row with a 69-byte SID", ns + b"\x07\xff" + esc(bytes([0x01] * 69))),
+    }
+    for name, (desc, key) in neg.items():
+        out[name] = ([desc, "expect: MD_KEY_MALFORMED"], key)
+    pos = {
+        "pos-identity-mapping-sid-row.hex": ("IdentityMapping SID lookup row", ns + b"\x07\xff" + esc(bytes([0x01] * 28))),
+        "pos-backup-checkpoint-with-sub.hex": ("BackupRecord kind 0x05 with sub:u64",
+                                               ns + b"\xb0\x05" + bytes([0x5A] * 16) + (3).to_bytes(8, "big")),
+        "pos-policy-stripe-namespace-zero-scope.hex": ("PolicyStripe Namespace kind with the zero scope_id",
+                                                        ns + b"\x05\x01" + bytes(16) + b"\x00\x01"),
+        "pos-staging-object-head.hex": ("ObjectHead in the NamespaceStaging domain 0x31",
+                                        bytes([0x01, 0x31]) + T + N + R + b"\x10" + bytes([0x5A] * 16) + esc(b"k")),
+    }
+    for name, (desc, key) in pos.items():
+        out[name] = ([desc, "expect: ok"], key)
+    return out
+
+
+def render_fixture(meta, key):
+    lines = [f"# {m}" for m in meta] + [h(key[i:i + 16]) for i in range(0, len(key), 16)]
+    return "\n".join(lines) + "\n"
+
+
+def main(mode):
+    fams = rows()
+    want = {TOML: render_toml(fams), RUST: render_rust(fams)}
+    for name, (meta, key) in fixtures(fams).items():
+        want[os.path.join(FIX, name)] = render_fixture(meta, key)
+    if mode == "--write":
+        os.makedirs(FIX, exist_ok=True)
+        for p, text in want.items():
+            open(p, "w", encoding="utf-8").write(text)
+        print(f"wrote {len(want)} files")
+        return 0
+    bad = [p for p, text in want.items() if not os.path.exists(p) or open(p, encoding="utf-8").read() != text]
+    extra = sorted(set(os.listdir(FIX)) - {os.path.basename(p) for p in want if p.startswith(FIX)}) if os.path.isdir(FIX) else []
+    for p in bad:
+        print("DIFFERS:", os.path.relpath(p, ROOT))
+    for p in extra:
+        print("UNEXPECTED fixture:", p)
+    print("check:", "FAIL" if bad or extra else f"ok ({len(want)} files match the document)")
+    return 1 if bad or extra else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "--check"))

@@ -1,0 +1,6 @@
+# JobQueueIndex (namespace 0x83), tuple state:u8, due_ns:u64, job_id:id128
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 83 07 00 00 00 00 00 00 00 05 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A

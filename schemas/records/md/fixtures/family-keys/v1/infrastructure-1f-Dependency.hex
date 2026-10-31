@@ -1,0 +1,4 @@
+# Dependency (infrastructure 0x1F), tuple dependency_id:id128
+# expect: ok
+01 10 1F 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

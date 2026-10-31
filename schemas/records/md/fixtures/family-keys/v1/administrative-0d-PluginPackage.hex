@@ -1,0 +1,7 @@
+# PluginPackage (administrative 0x0D), tuple package_id:id128, release_digest:digest
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 0D 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 01 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1 D1

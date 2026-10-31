@@ -1,0 +1,6 @@
+# PolicyStripe (namespace 0x05), tuple scope_kind:u8, scope_id:id128, stripe:u16
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 05 02 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 00 02

@@ -1,0 +1,5 @@
+# namespace tag 0x33 is not registered
+# expect: MD_KEY_MALFORMED
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 33

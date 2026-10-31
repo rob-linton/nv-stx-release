@@ -1,0 +1,6 @@
+# WriterLockStateIndex (namespace 0x18), tuple state:u8, bucket_id:id128, key:esc
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 18 07 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 61 2F 62 00 FF 63 00 01

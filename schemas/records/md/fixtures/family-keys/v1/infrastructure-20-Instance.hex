@@ -1,0 +1,4 @@
+# Instance (infrastructure 0x20), tuple instance_id:id128
+# expect: ok
+01 10 20 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

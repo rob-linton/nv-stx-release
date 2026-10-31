@@ -1,0 +1,3 @@
+# AuditBatch (infrastructure 0x14), tuple partition:u16, batch_seq:u64
+# expect: ok
+01 10 14 00 02 00 00 00 00 00 00 00 05

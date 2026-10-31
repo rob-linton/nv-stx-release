@@ -1,0 +1,8 @@
+# FingerprintIndex (namespace 0x21), tuple security_domain:id128, digest:digest, encoding_version:u16
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 21 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 01 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1 D1
+D1 D1 D1 D1 00 02

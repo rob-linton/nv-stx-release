@@ -1,0 +1,6 @@
+# LeaseOwnerIndex (deployment 0x06), tuple owner_kind:u8, tenant_id:id128, namespace_id:id128, lease_id:id128
+# expect: ok
+01 40 06 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

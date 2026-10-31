@@ -1,0 +1,4 @@
+# Node (infrastructure 0x07), tuple node_id:id128
+# expect: ok
+01 10 07 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

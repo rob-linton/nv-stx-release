@@ -1,0 +1,3 @@
+# PlatformResourceOwnership (infrastructure 0x10), tuple resource_kind:u16, resource_id:esc
+# expect: ok
+01 10 10 00 02 61 2F 62 00 FF 63 00 01

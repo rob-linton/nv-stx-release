@@ -1,0 +1,5 @@
+# AuditStreamHead (namespace 0x91), tuple stream_kind:u8, partition:u16
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 91 01 00 02

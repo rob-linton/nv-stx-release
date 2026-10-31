@@ -1,0 +1,5 @@
+# LimitsConfig (administrative 0x09), tuple scope_kind:u8, scope_id:id128
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 09 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A

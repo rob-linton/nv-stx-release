@@ -1,0 +1,7 @@
+# AccountMapping (administrative 0x0C), tuple authority_scope:u8, tenant_or_realm:id128, provider_instance_id:id128, issuer:esc, subject:esc
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 0C 07 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 61 2F 62 00 FF 63 00 01 61 2F 62
+00 FF 63 00 01

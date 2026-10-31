@@ -1,0 +1,4 @@
+# administrative 0x15 is reserved for SEAM-25
+# expect: MD_KEY_MALFORMED
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 15

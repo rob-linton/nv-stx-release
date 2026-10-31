@@ -1,0 +1,5 @@
+# ProviderInstance (administrative 0x0E), tuple provider_instance_id:id128
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 0E 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A

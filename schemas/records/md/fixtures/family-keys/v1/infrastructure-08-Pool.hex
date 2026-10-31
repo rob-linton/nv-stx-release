@@ -1,0 +1,4 @@
+# Pool (infrastructure 0x08), tuple pool_id:id128
+# expect: ok
+01 10 08 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

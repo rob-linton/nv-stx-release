@@ -1,0 +1,4 @@
+# PowerDomain (infrastructure 0x1E), tuple power_domain_id:id128
+# expect: ok
+01 10 1E 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

@@ -1,0 +1,5 @@
+# EndpointByNamespace (infrastructure 0x1A), tuple namespace_id:id128, endpoint_id:id128
+# expect: ok
+01 10 1A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

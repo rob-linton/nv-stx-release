@@ -1,0 +1,4 @@
+# TenantOwnership (infrastructure 0x01), tuple tenant_id:id128
+# expect: ok
+01 10 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

@@ -1,0 +1,3 @@
+# EndpointAlias (infrastructure 0x04), tuple reversed_alias:esc
+# expect: ok
+01 10 04 61 2F 62 00 FF 63 00 01

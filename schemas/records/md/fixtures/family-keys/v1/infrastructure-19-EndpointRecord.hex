@@ -1,0 +1,4 @@
+# EndpointRecord (infrastructure 0x19), tuple endpoint_id:id128
+# expect: ok
+01 10 19 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

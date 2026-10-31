@@ -1,0 +1,3 @@
+# TelemetryBaselineLease (infrastructure 0x15), tuple partition:u16
+# expect: ok
+01 10 15 00 02
