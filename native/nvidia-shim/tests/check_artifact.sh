@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Artifact checks for libnvstx_nvidia_shim.so (SEAM-10 §3.13 CI rules; plan §3).
+#   1. exports: the dynamic symbol table defines exactly one symbol, nvstx_shim_query_api;
+#   2. DT_NEEDED is within libc, libm, libstdc++, libgcc_s and the dynamic loader (plus the sanitizer runtime in
+#      sanitizer builds); the null build links no vendor library;
+#   3. no GLIBC_ symbol version above MAX_GLIBC (skipped with "none" off the aarch64 builder);
+#   4. a GNU build-id, a PT_GNU_RELRO segment and BIND_NOW.
+# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER]
+set -euo pipefail
+
+so=${1:?usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER]}
+max_glibc=${2:?missing MAX_GLIBC}
+sanitizer=${3:-}
+checks=0
+failed=0
+ok()   { checks=$((checks + 1)); echo "PASS $*"; }
+bad()  { checks=$((checks + 1)); failed=$((failed + 1)); echo "FAIL $*"; }
+
+[ -f "$so" ] || { echo "NO DATA: $so does not exist"; exit 2; }
+
+# 1. exports (defined dynamic symbols, any type)
+exports=$(nm -D --defined-only --format=posix "$so" | awk '{print $1}' | sort -u)
+if [ "$exports" = "nvstx_shim_query_api" ]; then
+  ok "exports: only nvstx_shim_query_api"
+else
+  bad "exports: expected only nvstx_shim_query_api, got: $(echo "$exports" | tr '\n' ' ')"
+fi
+
+# 2. DT_NEEDED
+allowed='^(libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|ld-linux-aarch64\.so\.1|ld-linux-x86-64\.so\.2)$'
+if [ -n "$sanitizer" ]; then
+  allowed='^(libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|ld-linux-aarch64\.so\.1|ld-linux-x86-64\.so\.2|libasan\.so\.[0-9]+|libubsan\.so\.[0-9]+|libtsan\.so\.[0-9]+)$'
+fi
+needed=$(readelf -dW "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+extra=$(echo "$needed" | grep -vE "$allowed" || true)
+if [ -z "$extra" ] && [ -n "$needed" ]; then
+  ok "NEEDED: $(echo "$needed" | tr '\n' ' ')"
+else
+  bad "NEEDED outside the allowed set: ${extra:-<none read>}"
+fi
+
+# 3. glibc ceiling
+top=$(objdump -T "$so" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)
+if [ "$max_glibc" = "none" ]; then
+  echo "SKIP glibc ceiling (not the aarch64 builder; highest required here: GLIBC_${top:-none})"
+elif [ -z "$top" ]; then
+  bad "glibc: no GLIBC_ version read (objdump output empty?)"
+elif [ "$(printf '%s\n%s\n' "$top" "$max_glibc" | sort -V | tail -1)" = "$max_glibc" ]; then
+  ok "glibc: highest GLIBC_$top <= GLIBC_$max_glibc"
+else
+  bad "glibc: GLIBC_$top > GLIBC_$max_glibc"
+fi
+
+# 4. build-id, RELRO, BIND_NOW
+if readelf -nW "$so" | grep -q 'Build ID'; then ok "GNU build-id present"; else bad "no GNU build-id"; fi
+if readelf -lW "$so" | grep -q 'GNU_RELRO'; then ok "PT_GNU_RELRO present"; else bad "no PT_GNU_RELRO"; fi
+if readelf -dW "$so" | grep -qE '\(FLAGS\).*BIND_NOW|\(FLAGS_1\).*NOW'; then ok "BIND_NOW"; else bad "no BIND_NOW"; fi
+
+echo "checks=$checks failed=$failed"
+[ "$checks" -gt 0 ] || { echo "NO DATA: zero checks ran"; exit 2; }
+[ "$failed" -eq 0 ]

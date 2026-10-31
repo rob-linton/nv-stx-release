@@ -1,0 +1,72 @@
+# Vendor pins for native/nvidia-shim (SEAM-10 §3.13; [PROPOSED format], schema
+# schemas/ffi/vendor-pins.v1.schema.json at the WP-M0-09 task 7 freeze).
+#
+# Header digests: SHA-256 over the lines "<file sha256>  <path relative to root>\n", sorted bytewise by path, for the
+# regular files under `root` (relative to the vendor sysroot) that match `patterns` ("**/<glob>" recursive, any
+# other pattern one level). Computed by cmake/HeaderDigest.cmake at configure time and, independently, by
+# tools/header_digest.py. A mismatch fails the configure (CT-FFI-13 build half).
+# `patterns` is an addition to the §3.13 example, recorded for the SEAM-10 0.2 change (change list S8).
+#
+# Facts are cited: (#30) = evidence/runs/bf3-upgrade-20261101-up1 (measured on the fsp01 card, 1 Nov 2026);
+# (VF x) = PLANS/implementation/notes/WP-M0-09-vendor-facts.md row x. Everything else is "qualify-in-M0".
+
+schema = "nv-stx.ffi.vendor-pins/1"
+
+[profile.dev-bf3-b3220-doca-3_5_0098]
+card            = "BlueField-3 B3220 P-Series FHHL DPU, 900-9D3B6-00CV-A_Ax, PSID MT_0000000884"
+mode            = "DPU"                                   # EMBEDDED_CPU, ETH/ETH (#30)
+firmware        = "32.50.1002"                            # running = stored, both PFs (#30)
+bfb             = "bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod"   # (#30)
+bf_release      = "4.16.0"                                # BSP 4.16.0.14075 (#30; VF L-2)
+os              = "Ubuntu 24.04.4"                        # (#30)
+kernel          = "6.8.0-1030-bluefield"                  # (#30)
+glibc           = "2.39"                                  # card; the shim is built on the 22.04 builders (glibc 2.35) and CI keeps GLIBC_ <= 2.35
+page_size       = 4096                                    # measured getconf PAGESIZE (#30)
+cpu             = "16 x Cortex-A78AE"                     # CPU feature list and exported-symbol check: qualify in M0 (MVP §3 L254)
+data_disk       = "host-exported NVMe-oF/RDMA (nvme1n1 XFS at /mnt/kingston1tb)"  # dev only (D24)
+doca            = "3.5.0098"                              # doca-runtime 1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075 (#30)
+rdma_core       = "2607.0.8"                              # (#30; VF L-2)
+cuobject_server = "2.0.0.109"                             # libcuobjserver 2.0.0.109-1, soname libcuobjserver.so.2 (VF P-3)
+nixl            = "v1.5.2"                                # source tag, built in WP-M0-09 task 4 (VF N-1); immutable commit recorded then (NVI §1 L13)
+ucx             = "1.22.0"                                # XO decision 1 Nov 2026: match DOCA 3.5.0 (VF L-2). Known risk: NIXL v1.5.2 is
+                                                          # tested with UCX 1.23.x, still a release candidate (VF L-11, N-3); revisit at 1.23 GA
+qualification   = "development-only"                      # single card, host-exported data disk (D24)
+build_sysroot   = "Ubuntu 22.04 arm64 packages: DOCA 3.5.0 ubuntu22.04/arm64-dpu SDK + rdma-core, cuObject ubuntu2204 local repo, jammy libnuma/libnl (tools/make-sysroot.sh)"
+
+[profile.dev-bf3-b3220-doca-3_5_0098.headers]
+doca  = { root = "opt/mellanox/doca/include", patterns = ["**/*.h"], files = 41, digest = "sha256:12b679d5daa9b81373544a6ec56ccd33c67ce230a3a21679219c492337193a10" }
+cuobj = { root = "usr/include", patterns = ["cuobj*.h"], files = 5, digest = "sha256:fd983e2b362d66c3002314f75249792efea445991bdeafd2fabb321ed071e343" }
+nixl  = { root = "qualify-in-M0", digest = "qualify-in-M0" }   # WP-M0-09 task 4
+
+[profile.dev-bf3-b3220-doca-3_5_0098.engines]
+DOCA_EC       = { fence_proof = "qualify-in-M0", matrix_kinds = "qualify-in-M0" }
+# DOCA_COMPRESS: LZ4 decompress from prior doca_bench evidence on this card (brief §6), to re-observe on 3.5.0098;
+# DEFLATE decompress documented for BF3 since DOCA 3.0.0 (VF D-7), qualify on 3.5.0098. One line: TOML 1.0 inline
+# tables cannot span lines (the SEAM-10 §3.13 example does; change list S8).
+DOCA_COMPRESS = { fence_proof = "qualify-in-M0", compress = [], decompress = ["LZ4"], decompress_unverified = ["DEFLATE"] }
+DOCA_AES_GCM  = { fence_proof = "qualify-in-M0", vendor_status = "unresolved GA/alpha (MVP §2 L72)" }
+DOCA_DMA      = { fence_proof = "qualify-in-M0" }
+NIXL          = { fence_proof = "qualify-in-M0", backend = "UCX" }
+CUOBJ_SERVER  = { fence_proof = "qualify-in-M0", max_call_bytes = 1073741824, max_sge = 10 }  # documented for server 2.0.0 (MVP §2 L66); confirm for 2.0.0.109
+
+# Superseded on 1 Nov 2026 by the DOCA 3.5.0 reinstall (#30; operator ruling "latest GA BFB/DOCA", superseding D11).
+# Kept for history and for records that cite it; no build selects it.
+[profile.dev-bf3-b3220-doca-3_0_0058]
+status          = "superseded"
+superseded_by   = "dev-bf3-b3220-doca-3_5_0098"
+card            = "BlueField-3 B3220 P-Series FHHL DPU, 900-9D3B6-00CV-A_Ax, PSID MT_0000000884"
+mode            = "DPU"
+firmware        = "32.45.1020"
+bfb             = "bf-bundle-3.0.0-135_25.04_ubuntu-22.04_prod"
+bf_release      = "4.11.0"
+os              = "Ubuntu 22.04.5"
+kernel          = "5.15.0-1065-bluefield"
+glibc           = "2.35"
+page_size       = 4096
+doca            = "3.0.0058"
+qualification   = "development-only"
+
+[profile.dev-bf3-b3220-doca-3_0_0058.headers]
+doca  = { root = "qualify-in-M0", digest = "never-computed" }
+cuobj = { root = "qualify-in-M0", digest = "never-computed" }
+nixl  = { root = "qualify-in-M0", digest = "never-computed" }

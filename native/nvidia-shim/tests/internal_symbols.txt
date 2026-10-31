@@ -1,0 +1,3 @@
+_ZN5nvstx10fill_tableEP12nvstx_api_v1
+_ZN5nvstx11detail_fillEP18nvstx_error_detailijjPKc
+_ZN5nvstx9fail_stopENS_9FailScopeE

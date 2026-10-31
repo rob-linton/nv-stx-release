@@ -1,0 +1,8 @@
+/* SEAM-10 §3.2, §3.13: the shim exports exactly one symbol. Everything else, including the C++ runtime pieces the
+ * shim instantiates, stays local. Checked by tests/check_artifact.sh (nm -D) and tests/dlopen_test.c. */
+{
+  global:
+    nvstx_shim_query_api;
+  local:
+    *;
+};
