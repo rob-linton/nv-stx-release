@@ -10,7 +10,7 @@ publish.workspace = true
 verifier = []
 endpoint = []
 collect-bf3 = []
-verify-bf3 = []
+verify-bf3 = ["verifier"]   # the BF3 parser implements attest::EvidenceParser
 
 [dependencies]
 aws-lc-rs = { workspace = true }

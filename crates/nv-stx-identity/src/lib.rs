@@ -7,4 +7,12 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-13-service-identity.md`).
 pub const SEAM_VERSION: &str = "0.1";
 
+#[cfg(feature = "verifier")]
+pub mod attest;
+#[cfg(feature = "verify-bf3")]
+pub mod bf3;
+pub mod decision;
+pub mod evidence;
+pub mod node;
+pub mod policy;
 pub mod tls;
