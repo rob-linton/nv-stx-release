@@ -33,9 +33,28 @@ constexpr bool compiled_in() noexcept {
 #endif
 }
 
+// Test-only pause points (part B3a, plan E7). `submit` calls pause(SubmitRefsTaken) after taking the region
+// references and before the owner re-check, so a test can hold a task in that window and prove the relabel lock.
+// Compiled to nothing without FAULT_INJECTION (§3.19 build separation).
+// RelabelLocked: inside region_relabel, after the region is locked and before the new tag is stored and the lock
+// released, so a test can submit against a locked region (the B1 residual: the relabel lock itself).
+enum class Pause : uint8_t { SubmitRefsTaken, RelabelLocked, kCount };
+#ifdef NVSTX_FAULT_INJECTION
+void pause(Pause p) noexcept;
+#else
+inline void pause(Pause) noexcept {}
+#endif
+
 #ifdef NVSTX_SHIM_TESTING
 // Unit tests set a plan directly (the same parser as the environment path).
 bool test_set_plan(const char *plan) noexcept;
+#ifdef NVSTX_FAULT_INJECTION
+// One-shot hook: the next pause(p) calls hook(arg) once and clears it. The hook may block. It runs on the submitting
+// thread with that engine's mutex held, so it must not call into the same engine; region calls (relabel, rekey,
+// deregister) take no engine lock and are what the hook's test exercises.
+using PauseHook = void (*)(void *arg) noexcept;
+void test_set_pause_hook(Pause p, PauseHook hook, void *arg) noexcept;
+#endif
 #endif
 
 }  // namespace nvstx::fault

@@ -8,13 +8,17 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <thread>
 #include <vector>
 
+#include <mutex>
+
 #include "api_internal.hpp"
+#include "codec_vectors.inc"  // generated into the build tree (part B3a, plan E8)
 #include "fault.hpp"
 #include "guard.hpp"
 #include "messages.hpp"
@@ -69,12 +73,12 @@ nvstx_engine_config_t ecfg(uint32_t depth) {
 struct Fixture {
   nvstx_handle_t ctx{}, dev{}, eng{};
   bool ok = false;
-  explicit Fixture(uint32_t depth = 16, uint32_t ctx_flags = 0) {
+  explicit Fixture(uint32_t depth = 16, uint32_t ctx_flags = 0, uint32_t kind = NVSTX_ENGINE_DOCA_DMA) {
     nvstx_ctx_config_t c = config(ctx_flags);
     nvstx_name_t n = name("nvstx_null0");
     ok = T.ctx_create(&c, &ctx, nullptr) == NVSTX_OK && T.dev_open(ctx, &n, 0, &dev, nullptr) == NVSTX_OK;
     nvstx_engine_config_t e = ecfg(depth);
-    ok = ok && T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_OK;
+    ok = ok && T.engine_open(dev, kind, &e, &eng, nullptr) == NVSTX_OK;
   }
   ~Fixture() {
     // Drain anything left, then tear down in order; each step is checked by the tests that care.
@@ -170,9 +174,13 @@ void test_discovery() {
   CHECK(T.dev_capabilities(dev, caps, 7, &n, nullptr) == NVSTX_E_LIMIT_EXCEEDED && n == 8);
   CHECK(T.dev_capabilities(dev, caps, 8, &n, nullptr) == NVSTX_OK && n == 8);
   CHECK(caps[NVSTX_ENGINE_DOCA_DMA - 1].support == NVSTX_SUPPORT_SIMULATED);
+  // Part B3a: the software EC and decompression engines exist, so they report SIMULATED (with their algorithms).
+  CHECK(caps[NVSTX_ENGINE_DOCA_EC - 1].support == NVSTX_SUPPORT_SIMULATED);
+  CHECK(caps[NVSTX_ENGINE_DOCA_EC - 1].algorithms == (1ull << 17) && caps[NVSTX_ENGINE_DOCA_EC - 1].max_ec_k == 32 &&
+        caps[NVSTX_ENGINE_DOCA_EC - 1].max_ec_m == 8 && caps[NVSTX_ENGINE_DOCA_EC - 1].limit_source == 0);
+  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].support == NVSTX_SUPPORT_SIMULATED);
+  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].algorithms == 0x3u);  // LZ4 | DEFLATE, decompress only
   // Not implemented engines say so; nothing claims SIMULATED or PRESENT without an implementation.
-  CHECK(caps[NVSTX_ENGINE_DOCA_EC - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
-  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   CHECK(caps[NVSTX_ENGINE_DOCA_AES_GCM - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   CHECK(caps[NVSTX_ENGINE_NIXL - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   CHECK(caps[NVSTX_ENGINE_CUOBJ_SERVER - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
@@ -181,7 +189,7 @@ void test_discovery() {
 
   nvstx_engine_config_t e = ecfg(16);
   nvstx_handle_t eng{};
-  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_EC, &e, &eng, nullptr) == NVSTX_E_UNSUPPORTED);
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_AES_GCM, &e, &eng, nullptr) == NVSTX_E_UNSUPPORTED);  // not implemented
   CHECK(T.engine_open(dev, 0, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
   e.backend_id = 1;
   CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
@@ -695,10 +703,256 @@ void test_fault_injection() {
 }
 #endif
 
+// ---------------------------------------------------------------- part B3a: EC and decompression engines
+nvstx_op_t ec_op(uint32_t kind, const nvstx_range_t *src, uint32_t ns, const nvstx_range_t *dst, uint32_t nd,
+                 uint64_t owner, uint16_t k, uint16_t m, uint32_t block, uint64_t present = 0, uint64_t target = 0) {
+  nvstx_op_t op = dma(src, dst, owner, 7);
+  op.op_kind = kind;
+  op.n_src = ns;
+  op.n_dst = nd;
+  op.params.ec.k = k;
+  op.params.ec.m = m;
+  op.params.ec.block_size = block;
+  op.params.ec.matrix_kind = 1;  // cauchy-gf256-0x11d (null profile)
+  op.params.ec.present_mask = present;
+  op.params.ec.target_mask = target;
+  return op;
+}
+
+nvstx_status_t submit_one(nvstx_handle_t eng, const nvstx_op_t &op, nvstx_completion_t *c) {
+  nvstx_handle_t task{};
+  const nvstx_status_t st = T.submit(eng, &op, &task, nullptr);
+  if (st != NVSTX_OK) return st;
+  std::vector<nvstx_completion_t> all;
+  if (drain(eng, &all) != 1) return NVSTX_E_INTERNAL;
+  *c = all[0];
+  return NVSTX_OK;
+}
+
+void test_ec_engine() {
+  Fixture f(16, 0, NVSTX_ENGINE_DOCA_EC);
+  CHECK(f.ok);
+  constexpr uint32_t B = kEcBlock;  // 64 bytes, the engine's granularity
+  const EcVector &v = kEcVectors[1];  // k=4, m=2
+  CHECK(v.k == 4 && v.m == 2);
+  static uint8_t buf[8 * 64];
+  std::memset(buf, 0, sizeof buf);
+  std::memcpy(buf, v.data, 4 * B);
+  const nvstx_handle_t r = f.reg(buf, sizeof buf, RW, 9);
+  nvstx_range_t blk[8];
+  for (uint32_t i = 0; i < 8; ++i) blk[i] = nvstx_range_t{r, i * B, B};
+
+  // Encode 4 data blocks into blocks 4-5: one completion, QUIESCED, bytes_out = 2 blocks, golden parity.
+  nvstx_completion_t c{};
+  nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 2, B);
+  CHECK(submit_one(f.eng, op, &c) == NVSTX_OK && c.status == NVSTX_OK && (c.flags & NVSTX_CF_QUIESCED) &&
+        c.bytes_out == 2 * B);
+  CHECK(std::memcmp(buf + 4 * B, v.parity, 2 * B) == 0);
+
+  // Decode with data block 1 and parity block 4 lost: present {0,2,3,5}, targets {1,4} into scratch blocks 6-7.
+  const nvstx_range_t present[4] = {blk[0], blk[2], blk[3], blk[5]};
+  op = ec_op(NVSTX_OP_EC_DECODE, present, 4, blk + 6, 2, 9, 4, 2, B, 0x2Du, 0x12u);
+  CHECK(submit_one(f.eng, op, &c) == NVSTX_OK && c.status == NVSTX_OK && (c.flags & NVSTX_CF_QUIESCED) &&
+        c.bytes_out == 2 * B);
+  CHECK(std::memcmp(buf + 6 * B, v.data + B, B) == 0 && std::memcmp(buf + 7 * B, v.parity, B) == 0);
+
+  // Validation, each refused at submit (the two submits above are the paired positives).
+  nvstx_handle_t task{};
+  nvstx_error_detail_t d = det();
+  auto refused = [&](nvstx_op_t o) { return T.submit(f.eng, &o, &task, &d); };
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 2, B);
+  op.params.ec.matrix_kind = 2;
+  CHECK(refused(op) == NVSTX_E_UNSUPPORTED && d.message_id == nvstx::msg::kUnsupportedAlgorithm);
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 33, 2, B);
+  CHECK(refused(op) == NVSTX_E_LIMIT_EXCEEDED);  // k above max_ec_k: refused, never split
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 9, B);
+  CHECK(refused(op) == NVSTX_E_LIMIT_EXCEEDED);  // m above max_ec_m
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 2, B + 1);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // not a multiple of block_size_multiple
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 3, blk + 4, 2, 9, 4, 2, B);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // n_src != k
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 3, 2, 9, 4, 2, B);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // a destination overlaps a source
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 2, B, 1, 0);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // masks on an encode
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 9, 4, 2, B);
+  op.params.ec.reserved = 1;
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT && d.message_id == nvstx::msg::kReservedNonZero);
+  op = ec_op(NVSTX_OP_EC_DECODE, present, 4, blk + 6, 2, 9, 4, 2, B, 0x0Du, 0x12u);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // present names 3 blocks, not k
+  op = ec_op(NVSTX_OP_EC_DECODE, present, 4, blk + 6, 2, 9, 4, 2, B, 0x2Du, 0x03u);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // a target that is present
+  op = ec_op(NVSTX_OP_EC_DECODE, present, 4, blk + 6, 1, 9, 4, 2, B, 0x2Du, 0x12u);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // n_dst != popcount(target)
+  op = ec_op(NVSTX_OP_EC_ENCODE, blk, 4, blk + 4, 2, 10, 4, 2, B);
+  CHECK(refused(op) == NVSTX_E_OWNER_MISMATCH);  // INV-FFI-18 over every range
+  nvstx_range_t shortblk[4] = {blk[0], blk[1], blk[2], nvstx_range_t{r, 3 * B, B - 1}};
+  op = ec_op(NVSTX_OP_EC_ENCODE, shortblk, 4, blk + 4, 2, 9, 4, 2, B);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // a range length != block_size
+  op = dma(blk, blk + 4, 9);
+  CHECK(refused(op) == NVSTX_E_INVALID_ARGUMENT);  // a DMA op on the EC engine
+  // References went back at reap: the region deregisters (paired with the BUSY rule tested in B1).
+  CHECK(T.region_deregister(r, nullptr) == NVSTX_OK);
+  f.forget(r);
+}
+
+nvstx_op_t dec_op(uint32_t codec, const nvstx_range_t *src, const nvstx_range_t *dst, uint64_t owner, uint64_t expect) {
+  nvstx_op_t op = dma(src, dst, owner, 11);
+  op.op_kind = NVSTX_OP_DECOMPRESS;
+  op.params.compress.codec = codec;
+  op.params.compress.expected_out = expect;
+  return op;
+}
+
+const CodecVector *find_vector(const CodecVector *v, size_t n, const char *name) {
+  for (size_t i = 0; i < n; ++i)
+    if (std::strcmp(v[i].name, name) == 0) return &v[i];
+  return nullptr;
+}
+
+void test_decompress_engine() {
+  Fixture f(16, 0, NVSTX_ENGINE_DOCA_COMPRESS);
+  CHECK(f.ok);
+  const CodecVector *dv = find_vector(kDeflateVectors, sizeof kDeflateVectors / sizeof kDeflateVectors[0],
+                                      "deflate_text_l6");
+  const CodecVector *lv = find_vector(kLz4Vectors, sizeof kLz4Vectors / sizeof kLz4Vectors[0], "lz4_multi");
+  CHECK(dv != nullptr && lv != nullptr);
+  if (dv == nullptr || lv == nullptr) return;
+  static std::vector<uint8_t> in, out;
+  in.assign(dv->in, dv->in + dv->in_len);
+  out.assign(dv->out_len + 64, 0);
+  const nvstx_handle_t ri = f.reg(in.data(), in.size(), NVSTX_ACCESS_LOCAL_READ, 3);
+  const nvstx_handle_t ro = f.reg(out.data(), out.size(), RW, 3);
+  nvstx_range_t s{ri, 0, in.size()}, t{ro, 0, out.size()};
+  nvstx_completion_t c{};
+  // DEFLATE: bytes_out == expected_out, content equals Python zlib's input.
+  CHECK(submit_one(f.eng, dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, dv->out_len), &c) == NVSTX_OK &&
+        c.status == NVSTX_OK && (c.flags & NVSTX_CF_QUIESCED) && c.bytes_out == dv->out_len &&
+        std::memcmp(out.data(), dv->out, dv->out_len) == 0);
+  // SEAM-10 INV-FFI-07: a decode producing more or fewer bytes than expected_out is DATA_INTEGRITY, QUIESCED.
+  CHECK(submit_one(f.eng, dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, dv->out_len - 1), &c) == NVSTX_OK &&
+        c.status == NVSTX_E_DATA_INTEGRITY && (c.flags & NVSTX_CF_QUIESCED) && c.bytes_out == 0);
+  nvstx_range_t half{ri, 0, in.size() / 2};  // a truncated stream
+  CHECK(submit_one(f.eng, dec_op(NVSTX_CODEC_DEFLATE, &half, &t, 3, dv->out_len), &c) == NVSTX_OK &&
+        c.status == NVSTX_E_DATA_INTEGRITY && (c.flags & NVSTX_CF_QUIESCED));
+  // LZ4 block through the same engine.
+  static std::vector<uint8_t> lin;
+  lin.assign(lv->in, lv->in + lv->in_len);
+  const nvstx_handle_t rl = f.reg(lin.data(), lin.size(), NVSTX_ACCESS_LOCAL_READ, 3);
+  nvstx_range_t ls{rl, 0, lin.size()};
+  CHECK(submit_one(f.eng, dec_op(NVSTX_CODEC_LZ4, &ls, &t, 3, lv->out_len), &c) == NVSTX_OK && c.status == NVSTX_OK &&
+        c.bytes_out == lv->out_len && std::memcmp(out.data(), lv->out, lv->out_len) == 0);
+
+  nvstx_handle_t task{};
+  nvstx_error_detail_t d = det();
+  auto refused = [&](nvstx_op_t o) { return T.submit(f.eng, &o, &task, &d); };
+  nvstx_op_t op = dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, dv->out_len);
+  op.op_kind = NVSTX_OP_COMPRESS;
+  CHECK(refused(op) == NVSTX_E_UNSUPPORTED);  // BF3 contract: no compression engine
+  CHECK(refused(dec_op(3, &s, &t, 3, dv->out_len)) == NVSTX_E_UNSUPPORTED);  // unknown codec
+  CHECK(refused(dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, 0)) == NVSTX_E_INVALID_ARGUMENT);
+  CHECK(refused(dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, out.size() + 1)) == NVSTX_E_INVALID_ARGUMENT);
+  op = dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 3, dv->out_len);
+  op.n_src = 2;
+  CHECK(refused(op) == NVSTX_E_LIMIT_EXCEEDED);  // more ranges than max_sge, never split
+  nvstx_range_t o1{ro, 0, 64}, o2{ro, 32, 64};
+  CHECK(refused(dec_op(NVSTX_CODEC_LZ4, &o1, &o2, 3, 8)) == NVSTX_E_INVALID_ARGUMENT);  // overlap
+  CHECK(refused(dec_op(NVSTX_CODEC_DEFLATE, &s, &t, 4, dv->out_len)) == NVSTX_E_OWNER_MISMATCH);
+  // Failed decodes released their references too (QUIESCED): every region deregisters.
+  CHECK(T.region_deregister(ri, nullptr) == NVSTX_OK && T.region_deregister(ro, nullptr) == NVSTX_OK &&
+        T.region_deregister(rl, nullptr) == NVSTX_OK);
+  f.forget(ri);
+  f.forget(ro);
+  f.forget(rl);
+}
+
+#ifdef NVSTX_FAULT_INJECTION
+// The relabel lock, deterministically (plan E7; the B1 residual LOW): a submit is held after taking its region
+// references and before the owner re-check; relabel must be BUSY there.
+struct PauseLatch {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool reached = false, release = false;
+};
+void pause_hook(void *arg) noexcept {
+  auto *l = static_cast<PauseLatch *>(arg);
+  std::unique_lock<std::mutex> g(l->mu);
+  l->reached = true;
+  l->cv.notify_all();
+  l->cv.wait(g, [&] { return l->release; });
+}
+
+void test_relabel_lock_deterministic() {
+  Fixture f(16);
+  CHECK(f.ok);
+  static uint8_t a[4096], b[4096];
+  const nvstx_handle_t ra = f.reg(a, sizeof a, RW, 5), rb = f.reg(b, sizeof b, RW, 5);
+  PauseLatch l;
+  nvstx::fault::test_set_pause_hook(nvstx::fault::Pause::SubmitRefsTaken, pause_hook, &l);
+  nvstx_range_t s{ra, 0, 64}, t{rb, 0, 64};
+  const nvstx_op_t op = dma(&s, &t, 5, 77);
+  std::atomic<nvstx_status_t> sub{-999};
+  nvstx_handle_t task{};
+  std::thread th([&] { sub = T.submit(f.eng, &op, &task, nullptr); });
+  {
+    std::unique_lock<std::mutex> g(l.mu);
+    l.cv.wait(g, [&] { return l.reached; });
+  }
+  // The task holds references on both regions and has not re-checked the tags: relabel is refused.
+  CHECK(T.region_relabel(ra, 6, nullptr) == NVSTX_E_BUSY);
+  {
+    std::lock_guard<std::mutex> g(l.mu);
+    l.release = true;
+  }
+  l.cv.notify_all();
+  th.join();
+  CHECK(sub.load() == NVSTX_OK);  // the re-check saw the unchanged tag
+  std::vector<nvstx_completion_t> all;
+  CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_OK && (all[0].flags & NVSTX_CF_QUIESCED));
+  CHECK(T.region_relabel(ra, 6, nullptr) == NVSTX_OK);  // paired positive: idle, the relabel goes through
+
+  // The lock itself (the B1 residual): a relabel is held while it owns the region lock; a submit naming that region
+  // is refused BUSY ("being relabelled"), never accepted under a tag that is about to change.
+  CHECK(T.region_relabel(rb, 6, nullptr) == NVSTX_OK);  // both regions under tag 6, so only the lock can refuse
+  PauseLatch l2;
+  nvstx::fault::test_set_pause_hook(nvstx::fault::Pause::RelabelLocked, pause_hook, &l2);
+  std::atomic<nvstx_status_t> rel{-999};
+  std::thread th2([&] { rel = T.region_relabel(ra, 7, nullptr); });
+  {
+    std::unique_lock<std::mutex> g(l2.mu);
+    l2.cv.wait(g, [&] { return l2.reached; });
+  }
+  nvstx_range_t s6{ra, 0, 64}, t6{rb, 0, 64};
+  nvstx_op_t op6 = dma(&s6, &t6, 6, 78);
+  nvstx_error_detail_t d6 = det();
+  const nvstx_status_t locked_st = T.submit(f.eng, &op6, &task, &d6);
+  if (locked_st != NVSTX_E_BUSY) std::printf("  submit under the relabel lock returned %d (message %u)\n", locked_st, d6.message_id);
+  CHECK(locked_st == NVSTX_E_BUSY && d6.message_id == nvstx::msg::kBusy);
+  {
+    std::lock_guard<std::mutex> g(l2.mu);
+    l2.release = true;
+  }
+  l2.cv.notify_all();
+  th2.join();
+  CHECK(rel.load() == NVSTX_OK);
+  // Paired positive: with the lock released, a submit under the new tag (rb relabelled to match) is accepted.
+  CHECK(T.region_relabel(rb, 7, nullptr) == NVSTX_OK);
+  op6 = dma(&s6, &t6, 7, 79);
+  CHECK(T.submit(f.eng, &op6, &task, nullptr) == NVSTX_OK);
+  all.clear();
+  CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_OK);
+}
+#endif
+
 }  // namespace
 
 int main() {
   CHECK(nvstx_shim_query_api(1, 0, &T, sizeof T) == NVSTX_OK);
+  test_ec_engine();
+  test_decompress_engine();
+#ifdef NVSTX_FAULT_INJECTION
+  test_relabel_lock_deterministic();
+#endif
   test_discovery();
   test_dma_validation_and_copy();
   test_lifecycle();

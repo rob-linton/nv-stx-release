@@ -452,6 +452,7 @@ static nvstx_status_t api_region_relabel(nvstx_handle_t region_h, uint64_t new_o
     // SEAM-10 INV-FFI-17: only when idle (no export exists in B1, so no rekey is owed). The region is locked by
     // compare-and-swap from 0, so no submit can take a reference while the tag changes (INV-FFI-18).
     if (!lock_region_if_idle(*r)) return fail(d, NVSTX_E_BUSY, msg::kBusy, "region in flight");
+    fault::pause(fault::Pause::RelabelLocked);  // FAULT_INJECTION test hook (B3a plan E7); no-op otherwise
     r->owner_tag.store(new_owner_tag, std::memory_order_release);
     unlock_region(*r);
     return NVSTX_OK;

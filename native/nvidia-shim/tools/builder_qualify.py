@@ -67,6 +67,8 @@ def main():
     ap.add_argument("--trust-first-use", action="store_true")
     ap.add_argument("--measure", action="store_true",
                     help="measurement pass only (NVSTX_QUALIFY_MEASURE=1): print UCX digests/pins, check nothing")
+    ap.add_argument("--fuzz-seconds", type=int, default=600,
+                    help="libFuzzer budget per target (part B3a; SEAM-10 §3.19 proposes 10 min per target per change)")
     a = ap.parse_args()
 
     files = upload_files()
@@ -88,7 +90,7 @@ def main():
         prefix, enforced = ob.budget_prefix(a.timeout_s, a.mem_gib, ob.DEFAULTS["tasks_max"], b.user_systemd(),
                                             allow_no_mem_budget=True)
         header.append(f"# budget: {' '.join(prefix)} (memory budget enforced: {enforced})")
-        env = "env NVSTX_QUALIFY_MEASURE=1 " if a.measure else ""
+        env = f"env NVSTX_FUZZ_SECONDS={int(a.fuzz_seconds)} " + ("NVSTX_QUALIFY_MEASURE=1 " if a.measure else "")
         cmd = " ".join(prefix) + f" {env}bash {d}/src/native/nvidia-shim/tools/qualify.sh {d}/src {d}/work {int(a.jobs)}"
         header.append(f"# remote command: {cmd}")
         r = b.ssh(cmd + " 2>&1", check=False, timeout=a.timeout_s + 120)

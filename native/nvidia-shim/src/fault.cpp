@@ -1,6 +1,7 @@
 // Fault injection plan (see fault.hpp).
 #include "fault.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -121,6 +122,23 @@ void throw_if_requested(Action a) {
   }
 }
 
+#ifdef NVSTX_FAULT_INJECTION
+namespace {
+struct PauseSlot {
+  std::atomic<void (*)(void *) noexcept> hook{nullptr};
+  std::atomic<void *> arg{nullptr};
+};
+PauseSlot g_pause[static_cast<size_t>(Pause::kCount)];
+}  // namespace
+
+void pause(Pause p) noexcept {
+  PauseSlot &s = g_pause[static_cast<size_t>(p)];
+  void *arg = s.arg.load(std::memory_order_acquire);
+  auto *h = s.hook.exchange(nullptr, std::memory_order_acq_rel);  // one-shot
+  if (h != nullptr) h(arg);
+}
+#endif
+
 #ifdef NVSTX_SHIM_TESTING
 bool test_set_plan(const char *plan) noexcept {
 #ifdef NVSTX_FAULT_INJECTION
@@ -131,6 +149,13 @@ bool test_set_plan(const char *plan) noexcept {
   return false;
 #endif
 }
+#ifdef NVSTX_FAULT_INJECTION
+void test_set_pause_hook(Pause p, PauseHook hook, void *arg) noexcept {
+  PauseSlot &s = g_pause[static_cast<size_t>(p)];
+  s.arg.store(arg, std::memory_order_release);
+  s.hook.store(hook, std::memory_order_release);
+}
+#endif
 #endif
 
 }  // namespace nvstx::fault

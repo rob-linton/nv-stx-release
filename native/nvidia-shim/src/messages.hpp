@@ -39,4 +39,7 @@ constexpr uint32_t kEngineNotImplemented = 29;
 constexpr uint32_t kInvalidOp = 30;
 constexpr uint32_t kFenceUnproven = 31;      // INV-FFI-08
 constexpr uint32_t kSimulatedVendorError = 32;  // FAULT_INJECTION vendor_error on the null backend
+// Part B3a (append-only):
+constexpr uint32_t kDataIntegrity = 33;   // decoder format error, EC inconsistency or bytes_out != expected_out
+constexpr uint32_t kUnsupportedAlgorithm = 34;  // codec, matrix kind or op the engine does not implement
 }  // namespace nvstx::msg

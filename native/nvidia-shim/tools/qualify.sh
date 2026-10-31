@@ -109,6 +109,8 @@ expect_ok readelf_check "$SHIM/vendor-pins.toml"
 if [ "$on_builder" = 1 ]; then
   section "builder tool inventory (task 4 NIXL build prerequisites) and system libnl"
   run sh -c "command -v meson && meson --version || echo 'meson: absent'; command -v ninja && ninja --version || echo 'ninja: absent'; python3 --version; python3 -m pip --version 2>/dev/null || echo 'pip: absent'"
+  # Part B3a: a reference lz4 CLI would add an LZ4 oracle (plan §2); clang++ builds the fuzz targets.
+  run sh -c "command -v lz4 && lz4 --version 2>&1 | head -1 || echo 'lz4: absent'; command -v clang++ && clang++ --version | head -1 || echo 'clang++: absent'"
   run sh -c "ls -la /lib/aarch64-linux-gnu/libnl-3.so.200 /usr/lib/aarch64-linux-gnu/libnl-route-3.so.200 2>&1 || true"
 fi
 
@@ -121,6 +123,7 @@ build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   expect_ok ctest --test-dir "$b" --output-on-failure
   run "$b/nvstx_unit_tests"
   run "$b/nvstx_backend_tests"
+  run "$b/nvstx_codec_tests"
   run "$b/nvstx_c11_header_test"
 }
 
@@ -224,14 +227,14 @@ fi
 echo "(paired positive: the real pins passed in 'library pins' above)"
 
 section "falsification F5: mutants of the shim sources fail the unit tests"
-mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST]: copy the shim, apply one edit, build and run TEST
-  local name=$1 file=$2 expr=$3 san=${4:-} test=${5:-nvstx_unit_tests}
+mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST] [FI]: copy the shim, apply one edit, build and run TEST
+  local name=$1 file=$2 expr=$3 san=${4:-} test=${5:-nvstx_unit_tests} fi=${6:-OFF}
   local m="$WORK/mutant-$name"
   cp -a "$SHIM" "$m"
   sed -i "$expr" "$m/$file"
   if cmp -s "$SHIM/$file" "$m/$file"; then echo "MUTANT $name did not change $file"; bad=$((bad + 1)); return; fi
   run diff -u "$SHIM/$file" "$m/$file"
-  run cmake -S "$m" -B "$m/build" -DNVSTX_SANITIZER="$san" >/dev/null
+  run cmake -S "$m" -B "$m/build" -DNVSTX_SANITIZER="$san" -DNVSTX_FAULT_INJECTION="$fi" >/dev/null
   # The mutant must BUILD: a compile error would make the run below fail for the wrong reason (vacuous kill).
   expect_ok bash -c "cmake --build '$m/build' -j '$JOBS' --target '$test' >/dev/null 2>'$m/build.err' || { tail -5 '$m/build.err'; exit 1; }"
   # Only the verdict lines: failed CASEs, the case count and sanitizer summaries (full TSan reports are long).
@@ -246,8 +249,33 @@ mutant unlocked-lookup src/handles.hpp '/HandleResult lookup(nvstx_handle_t h, s
 # Part B1 (plan N9): the engine rules, killed by the backend tests.
 mutant no-owner-check src/engine.cpp 's/if (r->owner_tag.load(std::memory_order_acquire) != owner)/if (false \&\& r->owner_tag.load(std::memory_order_acquire) != owner)/' "" nvstx_backend_tests
 mutant bounds-off-by-one src/engine.cpp 's/rg.length > r->len - rg.offset)/rg.length > r->len - rg.offset + 1)/' "" nvstx_backend_tests
-mutant refs-released-at-submit src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_region_ref(*src.region); drop_region_ref(*dst.region);/' "" nvstx_backend_tests
+mutant refs-released-at-submit src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_refs(*t);/' "" nvstx_backend_tests
 mutant cancel-running-allowed src/engine.cpp 's/if (t->state != TaskState::Queued)$/if (false \&\& t->state != TaskState::Queued)/' "" nvstx_backend_tests
+# Part B3a (plan E11): the reference codecs and the relabel lock.
+mutant ec-wrong-poly src/codec_ec.cpp 's/x ^= 0x11Du;/x ^= 0x11Bu;/' "" nvstx_codec_tests
+mutant lz4-no-offset-check src/codec_lz4.cpp 's/if (off == 0 || off > op) return Result::Malformed;/if (false) return Result::Malformed;/' asan-ubsan nvstx_codec_tests
+mutant inflate-no-distance-check src/codec_inflate.cpp 's/if (dist > s.op) return Result::Malformed;/if (false) return Result::Malformed;/' asan-ubsan nvstx_codec_tests
+mutant submit-ignores-relabel-lock src/engine.cpp 's/if ((v \& kRegionFlags) != 0 ||/if ((v \& kRegionDead) != 0 ||/' "" nvstx_backend_tests ON
+
+section "fuzz (part B3a, plan E10): libFuzzer targets under ASan+UBSan"
+FUZZ_S=${NVSTX_FUZZ_SECONDS:-60}
+if command -v clang++ >/dev/null; then
+  FB="$WORK/build-fuzz"
+  expect_ok cmake -S "$SHIM" -B "$FB" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DNVSTX_FUZZ=ON -DBUILD_TESTING=OFF
+  expect_ok bash -c "cmake --build '$FB' -j '$JOBS' >/dev/null 2>'$FB/build.err' || { tail -20 '$FB/build.err'; exit 1; }"
+  # All targets in parallel for FUZZ_S seconds each. Classification (plan §2, plan-check HIGH): an artifact or a
+  # sanitizer report fails; a clean run needs exit 0 and the 'Done N runs' line; anything else is NO DATA.
+  for f in fuzz_decompress fuzz_ec fuzz_op_validate fuzz_handle_table; do
+    mkdir -p "$FB/art-$f"
+    ( cd "$FB" && timeout $((FUZZ_S + 120)) "./$f" -max_total_time="$FUZZ_S" -rss_limit_mb=2048 -artifact_prefix="art-$f/" > "$f.log" 2>&1; echo $? > "$f.rc" ) &
+  done
+  wait
+  for f in fuzz_decompress fuzz_ec fuzz_op_validate fuzz_handle_table; do
+    expect_ok bash -c "rc=\$(cat '$FB/$f.rc'); arts=\$(ls '$FB/art-$f' | wc -l); done_line=\$(grep -E '^Done [0-9]+ runs' '$FB/$f.log'); echo \"$f exit=\$rc artifacts=\$arts \$done_line\"; grep -m3 -E 'ERROR: |SUMMARY: ' '$FB/$f.log'; if [ \"\$arts\" -ne 0 ] || grep -qE 'ERROR: |SUMMARY: ' '$FB/$f.log'; then echo 'FUZZ FAILURE'; exit 1; fi; if [ \"\$rc\" -ne 0 ] || [ -z \"\$done_line\" ]; then echo 'NO DATA (run did not finish cleanly)'; exit 1; fi"
+  done
+else
+  echo "NO DATA: clang++ not found; fuzz targets not built"
+fi
 
 section "Rust: nv-stx-nvidia-sys and nv-stx-nvidia (unit, layout probe, live shim)"
 if [ -f "$REPO/Cargo.toml" ] && command -v cargo >/dev/null; then

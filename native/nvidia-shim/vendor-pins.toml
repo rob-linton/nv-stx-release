@@ -81,6 +81,16 @@ DOCA_DMA      = { fence_proof = "qualify-in-M0" }
 NIXL          = { fence_proof = "qualify-in-M0", backend = "UCX" }
 CUOBJ_SERVER  = { fence_proof = "qualify-in-M0", max_call_bytes = 1073741824, max_sge = 10 }  # documented for server 2.0.0 (MVP §2 L66); confirm for 2.0.0.109
 
+# Null backend (part B3a, plan E12; S15 for the SEAM-10 0.2 PR). What the software engines implement, so a test can
+# name an EC matrix id and a codec framing. Null-backend choices only: never vendor facts, never production. The real
+# profile's matrix_kinds stays "qualify-in-M0" until DOCA's matrices are observed (CT-FFI-23).
+[profile.null]
+status = "null-backend"
+ec_matrix_kinds = { 1 = "cauchy-gf256-0x11d" }   # P[i][j] = 1 / ((k+i) XOR j) over GF(2^8) mod 0x11D (src/codec_ec.cpp)
+lz4_framing = "block"                             # OD-FFI-15 open; the frame format is not implemented
+deflate_wrapper = "raw"                           # RFC 1951 only; zlib/gzip wrappers refused
+aes_gcm = "not-implemented"                       # needs AWS-LC for the shim: new vendored source, SEAM-01 0.4 (B3 plan §0)
+
 # Superseded on 1 Nov 2026 by the DOCA 3.5.0 reinstall (#30; operator ruling "latest GA BFB/DOCA", superseding D11).
 # Kept for history and for records that cite it; no build selects it.
 [profile.dev-bf3-b3220-doca-3_0_0058]

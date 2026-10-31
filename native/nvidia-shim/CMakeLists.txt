@@ -112,7 +112,8 @@ elseif(NVSTX_QUALIFY_PROBE)
 endif()
 
 set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp src/backend_null.cpp
-                 src/debug_snapshot.cpp src/fault.cpp)
+                 src/debug_snapshot.cpp src/fault.cpp
+                 src/codec_ec.cpp src/codec_lz4.cpp src/codec_inflate.cpp)  # part B3a reference codecs
 set(fi_def "")
 if(NVSTX_FAULT_INJECTION)
   set(fi_def NVSTX_FAULT_INJECTION=1)
@@ -158,6 +159,29 @@ if(BUILD_TESTING)
   target_link_options(nvstx_backend_tests PRIVATE ${nvstx_san_ldflags})
   target_link_libraries(nvstx_backend_tests PRIVATE nvstx_shim_testlib Threads::Threads)
   add_test(NAME backend_tests COMMAND nvstx_backend_tests)
+
+  # Part B3a codec tests (plan E8). The vectors come from independent oracles (Python zlib, the LZ4 block spec,
+  # shift-and-add GF(2^8)) and are generated into the build tree, never committed (the file is ~0.6 MB).
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(codec_vectors ${CMAKE_CURRENT_BINARY_DIR}/gen/codec_vectors.inc)
+  add_custom_command(OUTPUT ${codec_vectors}
+                     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/gen
+                     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_codec_vectors.py ${codec_vectors}
+                     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_codec_vectors.py
+                     COMMENT "nvstx: generating codec test vectors")
+  add_custom_target(nvstx_codec_vectors DEPENDS ${codec_vectors})
+  foreach(t nvstx_codec_tests nvstx_backend_tests)
+    if(t STREQUAL nvstx_codec_tests)
+      add_executable(nvstx_codec_tests tests/codec_tests.cpp)
+      target_compile_options(nvstx_codec_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+      target_link_options(nvstx_codec_tests PRIVATE ${nvstx_san_ldflags})
+      target_link_libraries(nvstx_codec_tests PRIVATE nvstx_shim_testlib)
+      target_include_directories(nvstx_codec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+      add_test(NAME codec_tests COMMAND nvstx_codec_tests)
+    endif()
+    add_dependencies(${t} nvstx_codec_vectors)
+    target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+  endforeach()
 
   # The header compiles as strict C11 with -Wpadded (no implicit padding) and its layout holds from C.
   add_executable(nvstx_c11_header_test tests/c11_header_test.c)
@@ -230,4 +254,23 @@ if(NVSTX_QUALIFY_PROBE)
   else()
     message(STATUS "nvstx: no UCX in the sysroot (make-sysroot.sh --with-ucx); UCX/NIXL probe not built")
   endif()
+endif()
+
+# ---- libFuzzer targets (SEAM-10 §3.19; part B3a, plan E10). clang only; ASan+UBSan; never shipped. ----
+option(NVSTX_FUZZ "Build the libFuzzer targets in fuzz/ (clang, -fsanitize=fuzzer,address,undefined)" OFF)
+if(NVSTX_FUZZ)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "nvstx: NVSTX_FUZZ needs clang (libFuzzer); configure with -DCMAKE_CXX_COMPILER=clang++")
+  endif()
+  set(fuzz_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1)
+  add_library(nvstx_shim_fuzzlib STATIC ${shim_sources})
+  nvstx_shim_compile_options(nvstx_shim_fuzzlib)
+  target_compile_options(nvstx_shim_fuzzlib PRIVATE -fsanitize=fuzzer-no-link ${fuzz_flags})
+  foreach(f fuzz_decompress fuzz_ec fuzz_op_validate fuzz_handle_table)
+    add_executable(${f} fuzz/${f}.cpp)
+    target_include_directories(${f} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(${f} PRIVATE ${nvstx_warn} -fsanitize=fuzzer ${fuzz_flags})
+    target_link_options(${f} PRIVATE -fsanitize=fuzzer ${fuzz_flags})
+    target_link_libraries(${f} PRIVATE nvstx_shim_fuzzlib)
+  endforeach()
 endif()

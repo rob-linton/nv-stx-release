@@ -109,7 +109,21 @@ fn live_shim_load_admission_and_discovery() {
         .expect("dma entry");
     assert_eq!(dma.support, Support::Simulated);
     assert!(dma.usable(NodeMode::Development) && !dma.usable(NodeMode::Production));
-    for kind in [1u32, 2, 3, 6, 7] {
+    // Part B3a: the null backend's software EC (1) and decompression (2) engines are SIMULATED, and like DMA they are
+    // usable in development only, never in production (SEAM-10 INV-FFI-14).
+    for kind in [1u32, 2] {
+        let e = devs[0]
+            .engines
+            .iter()
+            .find(|e| e.engine_kind == kind)
+            .expect("entry");
+        assert_eq!(e.support, Support::Simulated, "engine kind {kind}");
+        assert!(
+            e.usable(NodeMode::Development) && !e.usable(NodeMode::Production),
+            "engine kind {kind}"
+        );
+    }
+    for kind in [3u32, 6, 7] {
         let e = devs[0]
             .engines
             .iter()

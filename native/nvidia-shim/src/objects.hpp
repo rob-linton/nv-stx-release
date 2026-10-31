@@ -29,6 +29,9 @@ class Backend {
   virtual bool engine_implemented(uint32_t engine_kind) const noexcept = 0;
   // DMA copy of one range pair (lengths equal, validated). memmove semantics for IN_PLACE overlap.
   virtual void dma_copy(uint8_t *dst, const uint8_t *src, uint64_t len) = 0;
+  // Part B3a: runs one validated EC or DECOMPRESS task over its ranges. Returns NVSTX_OK with *bytes_out, or
+  // NVSTX_E_DATA_INTEGRITY (malformed input, EC inconsistency). The device is done with the memory either way.
+  virtual nvstx_status_t execute(const struct Task &t, uint64_t *bytes_out) noexcept = 0;
 };
 Backend &backend() noexcept;  // backend_null.cpp in part B1
 
@@ -76,8 +79,8 @@ struct Region {
 
 struct RangeRef {
   std::shared_ptr<Region> region;
-  uint64_t offset;
-  uint64_t length;
+  uint64_t offset = 0;
+  uint64_t length = 0;
 };
 
 struct Engine;
@@ -90,7 +93,12 @@ struct Task {
   nvstx_handle_t handle{};
   uint32_t op_kind;
   uint64_t correlation_id;
-  RangeRef src, dst;
+  // Part B3a: any number of ranges (DMA 1/1, EC encode k/m, EC decode k/popcount(target), DECOMPRESS 1/1). Each
+  // range holds one in-flight reference on its region.
+  std::vector<RangeRef> src, dst;
+  nvstx_params_ec_t ec{};             // EC tasks (copied from the op at submit)
+  nvstx_params_compress_t compress{};  // DECOMPRESS tasks
+  uint64_t expected_bytes = 0;         // bytes_out a successful completion must report (INV-FFI-07)
   TaskState state = TaskState::Queued;
 };
 

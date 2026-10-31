@@ -1,8 +1,11 @@
-// Null backend (SEAM-10 §3.19; plan N1). Software stand-in for the vendor stack: one device, a memcpy DMA engine.
-// Every result is SIMULATED and never integration evidence. EC, COMPRESS and AES_GCM report NOT_IMPLEMENTED until
-// part B2 adds pinned software implementations; NIXL and CUOBJ_SERVER until tasks 3-4; RDMA and SHA are reserved.
+// Null backend (SEAM-10 §3.19; plan N1, part B3a E5). Software stand-in for the vendor stack: one device, a memcpy
+// DMA engine, a reference Reed-Solomon EC engine and an LZ4-block/raw-DEFLATE decompression engine. Every result is
+// SIMULATED and never integration evidence. AES_GCM stays NOT_IMPLEMENTED: its software library would be AWS-LC for
+// the shim, new vendored source gated on SEAM-01 0.4 (B3 plan §0); NIXL and CUOBJ_SERVER wait for tasks 3-4; RDMA and
+// SHA are reserved.
 #include <cstring>
 
+#include "codec.hpp"
 #include "objects.hpp"
 
 namespace nvstx {
@@ -34,14 +37,84 @@ class NullBackend final : public Backend {
         c.limit_source = 0;             // not from vendor-pins.toml
         c.plaintext_exposure = NVSTX_EXPOSURE_ORDINARY_DEVICE_MEMORY;
         std::memcpy(c.vendor_lib_version, "null-backend", sizeof("null-backend"));
+      } else if (k == NVSTX_ENGINE_DOCA_EC) {
+        // Part B3a: reference Reed-Solomon (codec_ec.cpp). Every limit is a null-backend choice, not a vendor limit.
+        c.support = NVSTX_SUPPORT_SIMULATED;
+        c.directions = 1;
+        c.algorithms = 1ull << (16 + codec::kEcMatrixCauchyGf256);  // EC_MATRIX_<n> = bit 16+n
+        c.max_task_bytes = 64ull << 20;  // per block
+        c.max_sge = codec::kEcMaxK;
+        c.max_outstanding = 256;
+        c.max_ec_k = codec::kEcMaxK;
+        c.max_ec_m = codec::kEcMaxM;
+        c.min_alignment = 1;
+        c.block_size_multiple = 64;
+        c.limit_source = 0;
+        c.plaintext_exposure = NVSTX_EXPOSURE_ORDINARY_DEVICE_MEMORY;
+        std::memcpy(c.vendor_lib_version, "null-backend", sizeof("null-backend"));
+      } else if (k == NVSTX_ENGINE_DOCA_COMPRESS) {
+        // Part B3a: LZ4 block and raw DEFLATE decompression only (codec_lz4.cpp, codec_inflate.cpp); COMPRESS is
+        // UNSUPPORTED, mirroring the BF3 contract (SEAM-10 §3.7).
+        c.support = NVSTX_SUPPORT_SIMULATED;
+        c.directions = 1;
+        c.algorithms = (1ull << (NVSTX_CODEC_LZ4 - 1)) | (1ull << (NVSTX_CODEC_DEFLATE - 1));  // LZ4=bit0, DEFLATE=bit1
+        c.max_task_bytes = 64ull << 20;
+        c.max_sge = 1;
+        c.max_outstanding = 256;
+        c.min_alignment = 1;
+        c.block_size_multiple = 1;
+        c.limit_source = 0;
+        c.plaintext_exposure = NVSTX_EXPOSURE_ORDINARY_DEVICE_MEMORY;
+        std::memcpy(c.vendor_lib_version, "null-backend", sizeof("null-backend"));
       }
     }
   }
 
-  bool engine_implemented(uint32_t kind) const noexcept override { return kind == NVSTX_ENGINE_DOCA_DMA; }
+  bool engine_implemented(uint32_t kind) const noexcept override {
+    return kind == NVSTX_ENGINE_DOCA_DMA || kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS;
+  }
 
   void dma_copy(uint8_t *dst, const uint8_t *src, uint64_t len) override {
     std::memmove(dst, src, static_cast<size_t>(len));
+  }
+
+  nvstx_status_t execute(const Task &t, uint64_t *bytes_out) noexcept override {
+    *bytes_out = 0;
+    codec::Result r = codec::Result::Malformed;
+    if (t.op_kind == NVSTX_OP_DECOMPRESS) {
+      const RangeRef &s = t.src[0], &d = t.dst[0];
+      const uint8_t *in = s.region->addr + s.offset;
+      uint8_t *out = d.region->addr + d.offset;
+      r = t.compress.codec == NVSTX_CODEC_LZ4 ? codec::lz4_block_decompress(in, s.length, out, d.length, bytes_out)
+                                              : codec::inflate_raw(in, s.length, out, d.length, bytes_out);
+    } else if (t.op_kind == NVSTX_OP_EC_ENCODE || t.op_kind == NVSTX_OP_EC_DECODE) {
+      const uint8_t *in[codec::kEcMaxK];
+      uint8_t *out[codec::kEcMaxM];
+      if (t.src.size() > codec::kEcMaxK || t.dst.size() > codec::kEcMaxM) return NVSTX_E_INTERNAL;  // validated
+      for (size_t i = 0; i < t.src.size(); ++i) in[i] = t.src[i].region->addr + t.src[i].offset;
+      for (size_t i = 0; i < t.dst.size(); ++i) out[i] = t.dst[i].region->addr + t.dst[i].offset;
+      const nvstx_params_ec_t &p = t.ec;
+      if (t.op_kind == NVSTX_OP_EC_ENCODE) {
+        r = codec::ec_encode(p.k, p.m, p.block_size, in, out);
+      } else {
+        // Present and target blocks in index order (SEAM-10 §3.7: "present blocks in index order").
+        uint32_t present[codec::kEcMaxK], target[codec::kEcMaxM], np = 0, nt = 0;
+        for (uint32_t i = 0; i < 64u; ++i) {
+          if ((p.present_mask >> i) & 1u) {
+            if (np == codec::kEcMaxK) return NVSTX_E_INTERNAL;  // validated at submit
+            present[np++] = i;
+          }
+          if ((p.target_mask >> i) & 1u) {
+            if (nt == codec::kEcMaxM) return NVSTX_E_INTERNAL;
+            target[nt++] = i;
+          }
+        }
+        if (np != p.k || nt != t.dst.size()) return NVSTX_E_INTERNAL;  // validated at submit
+        r = codec::ec_decode(p.k, p.m, p.block_size, present, in, nt, target, out);
+      }
+      if (r == codec::Result::Ok) *bytes_out = static_cast<uint64_t>(t.dst.size()) * p.block_size;
+    }
+    return r == codec::Result::Ok ? NVSTX_OK : NVSTX_E_DATA_INTEGRITY;
   }
 };
 

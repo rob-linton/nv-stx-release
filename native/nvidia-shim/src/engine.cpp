@@ -15,6 +15,7 @@
 #include <cstring>
 #include <new>
 
+#include "codec.hpp"
 #include "fault.hpp"
 #include "guard.hpp"
 #include "messages.hpp"
@@ -44,6 +45,9 @@ bool lock_region_if_idle(Region &r) noexcept {
 void unlock_region(Region &r) noexcept { r.inflight.store(0, std::memory_order_release); }
 
 namespace {
+
+void drop_refs(const Task &t) noexcept;
+uint64_t task_range_bytes(const Task &t) noexcept;
 
 nvstx_status_t fail(nvstx_error_detail_t *d, nvstx_status_t st, uint32_t id, const char *text) noexcept {
   return detail_fill(d, st, NVSTX_VC_SHIM, id, text);
@@ -134,24 +138,40 @@ void run_queue_locked(Context &ctx, Engine &e) {
       ctx.log.push(kLogWarn, NVSTX_VC_DOCA, msg::kSimulatedVendorError, "simulated vendor error");
       continue;
     }
-    backend().dma_copy(t->dst.region->addr + t->dst.offset, t->src.region->addr + t->src.offset, t->src.length);
+    nvstx_status_t xs = NVSTX_OK;
+    uint64_t produced = 0;
+    if (t->op_kind == NVSTX_OP_DMA_COPY) {
+      const RangeRef &src = t->src[0], &dst = t->dst[0];
+      backend().dma_copy(dst.region->addr + dst.offset, src.region->addr + src.offset, src.length);
+      produced = src.length;
+    } else {
+      xs = backend().execute(*t, &produced);  // EC or DECOMPRESS (part B3a)
+    }
+    // SEAM-10 INV-FFI-07: success is status 0, QUIESCED and bytes_out equal to the expected length.
+    if (xs == NVSTX_OK && produced != t->expected_bytes) xs = NVSTX_E_DATA_INTEGRITY;
+    if (xs != NVSTX_OK) {
+      // The software device is done with the memory (QUIESCED); no bytes are reported as produced.
+      push_ready_locked(e, t, xs, NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);
+      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kDataIntegrity, "task failed: data integrity");
+      continue;
+    }
     const fault::Action c = fault::hit(fault::Point::Complete);
     if (c == fault::Action::DropCompletion) {
       t->state = TaskState::Lost;
       e.lost.push_back(t);  // stays outstanding until a fence synthesizes FENCE_UNPROVEN
       ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "completion dropped");
     } else if (c == fault::Action::WithholdQuiesced) {
-      push_ready_locked(e, t, NVSTX_OK, 0, t->src.length, 0, NVSTX_VC_SHIM);
+      push_ready_locked(e, t, NVSTX_OK, 0, produced, 0, NVSTX_VC_SHIM);
     } else if (c == fault::Action::Delay) {
       // Visible from the next poll: build it in `ready`, then move it to `delayed`.
-      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, t->src.length, 0, NVSTX_VC_SHIM);
+      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
       e.delayed.push_back(e.ready.back());
       e.delayed_tasks.push_back(e.ready_tasks.back());
       e.ready.pop_back();
       e.ready_tasks.pop_back();
       signal_locked(e);
     } else {
-      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, t->src.length, 0, NVSTX_VC_SHIM);
+      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
     }
   }
 }
@@ -160,8 +180,7 @@ void run_queue_locked(Context &ctx, Engine &e) {
 // pinned (quarantine): the owner can never deregister memory the device might still access.
 void reap_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, uint32_t flags) noexcept {
   if ((flags & NVSTX_CF_QUIESCED) != 0) {
-    drop_region_ref(*t->src.region);
-    drop_region_ref(*t->dst.region);
+    drop_refs(*t);  // SEAM-10 INV-FFI-06: every range's reference, only on a QUIESCED reap
   } else {
     ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kFenceUnproven, "completion without QUIESCED: regions stay pinned");
   }
@@ -189,40 +208,180 @@ nvstx_status_t check_range(Context &ctx, const Engine &e, const nvstx_range_t &r
   return NVSTX_OK;
 }
 
-nvstx_status_t validate_dma(Context &ctx, const Engine &e, const nvstx_op_t *op, RangeRef *src, RangeRef *dst,
-                            nvstx_error_detail_t *d) {
+bool overlaps(const RangeRef &a, const RangeRef &b) noexcept {
+  return a.region == b.region && a.offset < b.offset + b.length && b.offset < a.offset + a.length;
+}
+
+bool params_zero_from(const nvstx_op_t *op, size_t from) noexcept {
+  for (size_t i = from; i < sizeof op->params.raw; ++i)
+    if (op->params.raw[i] != 0) return false;
+  return true;
+}
+
+// Validates and resolves `n` ranges. Callers check `n` against the parameters and limits first (SEAM-10 INV-FFI-05:
+// counts before any array is read).
+nvstx_status_t collect(Context &ctx, const Engine &e, const nvstx_range_t *rs, uint32_t n, uint64_t owner,
+                       uint32_t need, std::vector<RangeRef> *out, nvstx_error_detail_t *d) {
+  out->reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    RangeRef r;
+    const nvstx_status_t st = check_range(ctx, e, rs[i], owner, need, &r, d);
+    if (st != NVSTX_OK) return st;
+    out->push_back(std::move(r));
+  }
+  return NVSTX_OK;
+}
+
+// No destination may alias a source or another destination (the software codecs and DOCA read and write in place).
+nvstx_status_t check_disjoint(const Task &t, nvstx_error_detail_t *d) {
+  for (size_t i = 0; i < t.dst.size(); ++i) {
+    for (const RangeRef &s : t.src)
+      if (overlaps(t.dst[i], s)) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "destination overlaps a source");
+    for (size_t j = i + 1; j < t.dst.size(); ++j)
+      if (overlaps(t.dst[i], t.dst[j])) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "destinations overlap");
+  }
+  return NVSTX_OK;
+}
+
+nvstx_status_t validate_dma(Context &ctx, const Engine &e, const nvstx_op_t *op, const nvstx_engine_caps_t &caps,
+                            Task *t, nvstx_error_detail_t *d) {
+  if (op->op_kind != NVSTX_OP_DMA_COPY) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
+  if ((op->op_flags & ~NVSTX_OPF_IN_PLACE) != 0)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
+  if (!params_zero_from(op, 0)) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "DMA takes no parameters");
+  // max_sge is 1 for the null DMA engine; more ranges are refused, never split (INV-FFI-20).
+  if (op->n_src != 1 || op->n_dst != 1)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "more ranges than max_sge");
+  nvstx_status_t st = collect(ctx, e, op->src, 1, op->owner_tag, NVSTX_ACCESS_LOCAL_READ, &t->src, d);
+  if (st != NVSTX_OK) return st;
+  st = collect(ctx, e, op->dst, 1, op->owner_tag, NVSTX_ACCESS_LOCAL_WRITE, &t->dst, d);
+  if (st != NVSTX_OK) return st;
+  const RangeRef &src = t->src[0], &dst = t->dst[0];
+  if (src.length != dst.length)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "source and destination lengths differ");
+  if (src.length > caps.max_task_bytes)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "task larger than max_task_bytes");
+  if ((op->op_flags & NVSTX_OPF_IN_PLACE) == 0 && overlaps(src, dst))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "overlap without IN_PLACE");
+  t->expected_bytes = src.length;
+  return NVSTX_OK;
+}
+
+uint32_t popcount64(uint64_t v) noexcept { return static_cast<uint32_t>(__builtin_popcountll(v)); }
+
+nvstx_status_t validate_ec(Context &ctx, const Engine &e, const nvstx_op_t *op, const nvstx_engine_caps_t &caps,
+                           Task *t, nvstx_error_detail_t *d) {
+  const bool encode = op->op_kind == NVSTX_OP_EC_ENCODE;
+  if (!encode && op->op_kind != NVSTX_OP_EC_DECODE)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
+  if (op->op_flags != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
+  const nvstx_params_ec_t &p = op->params.ec;
+  if (p.reserved != 0 || !params_zero_from(op, sizeof(nvstx_params_ec_t)))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "reserved EC parameter bytes not zero");
+  if (p.matrix_kind != codec::kEcMatrixCauchyGf256 ||
+      (caps.algorithms & (1ull << (16 + codec::kEcMatrixCauchyGf256))) == 0)
+    return fail(d, NVSTX_E_UNSUPPORTED, msg::kUnsupportedAlgorithm, "EC matrix kind not supported");
+  if (p.k == 0 || p.m == 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "k and m must be nonzero");
+  // SEAM-10 INV-FFI-20: over the engine's limits is refused, never split.
+  if (p.k > caps.max_ec_k || p.m > caps.max_ec_m)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "k or m above the engine limit");
+  if (p.block_size == 0 || caps.block_size_multiple == 0 || p.block_size % caps.block_size_multiple != 0)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "block_size not a positive multiple of the granularity");
+  if (p.block_size > caps.max_task_bytes)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "block larger than max_task_bytes");
+  uint32_t want_dst;
+  if (encode) {
+    if (p.present_mask != 0 || p.target_mask != 0)
+      return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "masks are for EC_DECODE");
+    want_dst = p.m;
+  } else {
+    const uint32_t total = static_cast<uint32_t>(p.k) + p.m;  // <= 40 by the limits above
+    const uint64_t valid = (1ull << total) - 1;
+    if ((p.present_mask & ~valid) != 0 || popcount64(p.present_mask) != p.k)
+      return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "present_mask must name exactly k blocks");
+    if (p.target_mask == 0 || (p.target_mask & ~valid) != 0 || (p.target_mask & p.present_mask) != 0)
+      return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "target_mask must name missing blocks");
+    want_dst = popcount64(p.target_mask);
+  }
+  // SEAM-10 INV-FFI-05: the counts are checked before either range array is read.
+  if (op->n_src != p.k || op->n_dst != want_dst)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "range counts do not match k, m and the masks");
+  nvstx_status_t st = collect(ctx, e, op->src, op->n_src, op->owner_tag, NVSTX_ACCESS_LOCAL_READ, &t->src, d);
+  if (st != NVSTX_OK) return st;
+  st = collect(ctx, e, op->dst, op->n_dst, op->owner_tag, NVSTX_ACCESS_LOCAL_WRITE, &t->dst, d);
+  if (st != NVSTX_OK) return st;
+  for (const RangeRef &r : t->src)
+    if (r.length != p.block_size) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "range length != block_size");
+  for (const RangeRef &r : t->dst)
+    if (r.length != p.block_size) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "range length != block_size");
+  st = check_disjoint(*t, d);
+  if (st != NVSTX_OK) return st;
+  t->ec = p;
+  t->expected_bytes = static_cast<uint64_t>(want_dst) * p.block_size;
+  return NVSTX_OK;
+}
+
+nvstx_status_t validate_compress(Context &ctx, const Engine &e, const nvstx_op_t *op, const nvstx_engine_caps_t &caps,
+                                 Task *t, nvstx_error_detail_t *d) {
+  // BF3 has no compression engine (SEAM-10 §3.7): COMPRESS is UNSUPPORTED; the null backend mirrors that contract.
+  if (op->op_kind == NVSTX_OP_COMPRESS)
+    return fail(d, NVSTX_E_UNSUPPORTED, msg::kUnsupportedAlgorithm, "compression not supported by this engine");
+  if (op->op_kind != NVSTX_OP_DECOMPRESS) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
+  if (op->op_flags != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
+  const nvstx_params_compress_t &p = op->params.compress;
+  if (p.reserved != 0 || !params_zero_from(op, sizeof(nvstx_params_compress_t)))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "reserved compress parameter bytes not zero");
+  const bool known = p.codec == NVSTX_CODEC_LZ4 || p.codec == NVSTX_CODEC_DEFLATE;
+  if (!known || (caps.algorithms & (1ull << (p.codec - 1))) == 0)
+    return fail(d, NVSTX_E_UNSUPPORTED, msg::kUnsupportedAlgorithm, "codec not supported");
+  if (op->n_src != 1 || op->n_dst != 1)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "more ranges than max_sge");
+  nvstx_status_t st = collect(ctx, e, op->src, 1, op->owner_tag, NVSTX_ACCESS_LOCAL_READ, &t->src, d);
+  if (st != NVSTX_OK) return st;
+  st = collect(ctx, e, op->dst, 1, op->owner_tag, NVSTX_ACCESS_LOCAL_WRITE, &t->dst, d);
+  if (st != NVSTX_OK) return st;
+  if (p.expected_out == 0 || p.expected_out > t->dst[0].length)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "expected_out must be in 1..destination length");
+  if (t->src[0].length > caps.max_task_bytes || p.expected_out > caps.max_task_bytes)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "task larger than max_task_bytes");
+  st = check_disjoint(*t, d);
+  if (st != NVSTX_OK) return st;
+  t->compress = p;
+  t->expected_bytes = p.expected_out;  // SEAM-10 INV-FFI-07: success needs bytes_out == expected_out
+  return NVSTX_OK;
+}
+
+nvstx_status_t validate_op(Context &ctx, const Engine &e, const nvstx_op_t *op, Task *t, nvstx_error_detail_t *d) {
   if (op == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null op");
   if (op->hdr.struct_size < sizeof(nvstx_op_t))
     return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kBadStructSize, "struct_size too small");
   if (op->hdr.required_flags != 0)
     return fail(d, NVSTX_E_ABI_MISMATCH, msg::kUnknownRequiredFlag, "unknown required flag");
-  if (op->op_kind != NVSTX_OP_DMA_COPY) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
-  if ((op->op_flags & ~NVSTX_OPF_IN_PLACE) != 0)
-    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
   if (op->key.raw != NVSTX_HANDLE_NULL_RAW || op->peer.raw != NVSTX_HANDLE_NULL_RAW)
-    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "key/peer not used by DMA");
-  for (uint8_t b : op->params.raw)
-    if (b != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "DMA takes no parameters");
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "key/peer not used by this engine");
   if (op->n_src == 0 || op->n_dst == 0 || op->src == nullptr || op->dst == nullptr)
     return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "missing ranges");
-  // max_sge is 1 for the null DMA engine; more ranges are refused, never split (INV-FFI-20).
-  if (op->n_src != 1 || op->n_dst != 1)
-    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "more ranges than max_sge");
-  nvstx_status_t st = check_range(ctx, e, op->src[0], op->owner_tag, NVSTX_ACCESS_LOCAL_READ, src, d);
-  if (st != NVSTX_OK) return st;
-  st = check_range(ctx, e, op->dst[0], op->owner_tag, NVSTX_ACCESS_LOCAL_WRITE, dst, d);
-  if (st != NVSTX_OK) return st;
-  if (src->length != dst->length)
-    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "source and destination lengths differ");
   nvstx_engine_caps_t caps[kEngineKinds];
   backend().capabilities(e.dev->index, caps);
-  if (src->length > caps[NVSTX_ENGINE_DOCA_DMA - 1].max_task_bytes)
-    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "task larger than max_task_bytes");
-  if (src->region == dst->region && (op->op_flags & NVSTX_OPF_IN_PLACE) == 0) {
-    const bool disjoint = src->offset + src->length <= dst->offset || dst->offset + dst->length <= src->offset;
-    if (!disjoint) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "overlap without IN_PLACE");
+  const nvstx_engine_caps_t &c = caps[e.kind - 1];
+  switch (e.kind) {
+    case NVSTX_ENGINE_DOCA_DMA: return validate_dma(ctx, e, op, c, t, d);
+    case NVSTX_ENGINE_DOCA_EC: return validate_ec(ctx, e, op, c, t, d);
+    case NVSTX_ENGINE_DOCA_COMPRESS: return validate_compress(ctx, e, op, c, t, d);
+    default: return fail(d, NVSTX_E_UNSUPPORTED, msg::kEngineNotImplemented, "engine not implemented in this build");
   }
-  return NVSTX_OK;
+}
+
+void drop_refs(const Task &t) noexcept {
+  for (const RangeRef &r : t.src) drop_region_ref(*r.region);
+  for (const RangeRef &r : t.dst) drop_region_ref(*r.region);
+}
+
+uint64_t task_range_bytes(const Task &t) noexcept {
+  uint64_t n = 0;
+  for (const RangeRef &r : t.src) n += r.length;
+  for (const RangeRef &r : t.dst) n += r.length;
+  return n;
 }
 
 }  // namespace
@@ -230,8 +389,11 @@ nvstx_status_t validate_dma(Context &ctx, const Engine &e, const nvstx_op_t *op,
 nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, const nvstx_op_t *op,
                              nvstx_handle_t *out_task, nvstx_error_detail_t *d) {
   if (out_task == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null out_task");
-  RangeRef src, dst;
-  nvstx_status_t st = validate_dma(ctx, *eng, op, &src, &dst, d);
+  auto t = std::make_shared<Task>();  // may throw bad_alloc: no reference is held yet
+  t->engine = eng;
+  t->op_kind = op != nullptr ? op->op_kind : 0;
+  t->correlation_id = op != nullptr ? op->correlation_id : 0;
+  nvstx_status_t st = validate_op(ctx, *eng, op, t.get(), d);
   if (st != NVSTX_OK) return st;
   fault::throw_if_requested(fault::hit(fault::Point::Submit));  // before any reference is taken
 
@@ -241,36 +403,36 @@ nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, c
     return fail(d, NVSTX_E_INTERNAL, msg::kEngineFailed, "engine fail-stopped");
   if (eng->outstanding >= eng->max_outstanding) return fail(d, NVSTX_E_QUEUE_FULL, msg::kQueueFull, "queue full");
 
-  auto t = std::make_shared<Task>();
-  t->engine = eng;
-  t->op_kind = op->op_kind;
-  t->correlation_id = op->correlation_id;
-  t->src = src;
-  t->dst = dst;
   const auto refused = [&](const Region &r) -> nvstx_status_t {
     if ((r.inflight.load(std::memory_order_acquire) & kRegionDead) != 0)
       return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "region deregistered");
     return fail(d, NVSTX_E_BUSY, msg::kBusy, "region being relabelled or rekeyed");
   };
-  if (!take_region_ref(*src.region)) return refused(*src.region);
-  if (!take_region_ref(*dst.region)) {
-    drop_region_ref(*src.region);
-    return refused(*dst.region);
+  // One reference per range, sources then destinations; a refusal gives back the ones already taken.
+  std::vector<RangeRef *> all;
+  all.reserve(t->src.size() + t->dst.size());
+  for (RangeRef &r : t->src) all.push_back(&r);
+  for (RangeRef &r : t->dst) all.push_back(&r);
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (!take_region_ref(*all[i]->region)) {
+      for (size_t j = 0; j < i; ++j) drop_region_ref(*all[j]->region);
+      return refused(*all[i]->region);
+    }
   }
+  fault::pause(fault::Pause::SubmitRefsTaken);  // FAULT_INJECTION test hook (plan E7); no-op otherwise
   // SEAM-10 INV-FFI-18: re-check the owner tags with the references held. A relabel needs an idle region (it locks
   // it by compare-and-swap from 0), so from here on the tags cannot change under this task.
-  if (src.region->owner_tag.load(std::memory_order_acquire) != op->owner_tag ||
-      dst.region->owner_tag.load(std::memory_order_acquire) != op->owner_tag) {
-    drop_region_ref(*src.region);
-    drop_region_ref(*dst.region);
-    return fail(d, NVSTX_E_OWNER_MISMATCH, msg::kOwnerMismatch, "owner tag mismatch");
+  for (const RangeRef *r : all) {
+    if (r->region->owner_tag.load(std::memory_order_acquire) != op->owner_tag) {
+      drop_refs(*t);
+      return fail(d, NVSTX_E_OWNER_MISMATCH, msg::kOwnerMismatch, "owner tag mismatch");
+    }
   }
   // From here a failure must give the references back: a rejected submit holds no reference (INV-FFI-10).
   try {
     const HandleResult hr = ctx.tasks.create(t, &t->handle);
     if (hr.status != NVSTX_OK) {
-      drop_region_ref(*src.region);
-      drop_region_ref(*dst.region);
+      drop_refs(*t);
       return from(d, hr);
     }
     try {
@@ -280,8 +442,7 @@ nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, c
       throw;
     }
   } catch (...) {
-    drop_region_ref(*src.region);
-    drop_region_ref(*dst.region);
+    drop_refs(*t);
     throw;
   }
   ++eng->outstanding;
@@ -361,7 +522,7 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
     push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);
     eng.lost.pop_back();
     ++synthesized;
-    quarantined += t->src.length + t->dst.length;
+    quarantined += task_range_bytes(*t);
   }
   const uint32_t outcome = synthesized > 0 ? NVSTX_FENCE_UNPROVEN : NVSTX_FENCE_FENCED;
   eng.fence_state = outcome;
