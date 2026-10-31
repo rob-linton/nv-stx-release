@@ -119,6 +119,9 @@ argon2        = { version = "=0.6.0", default-features = false, features = ["all
 # test-only certificate generation for in-process TLS tests (dev-dependency only; aws-lc-rs backend, no `ring`):
 # 0.14.10 published 2026-08-28. Keys are generated in memory per test run and never persisted (WP-M0-10 task 1).
 rcgen         = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# secret zeroization for nv-stx-kms-core (SEAM-22 INV-KMS-13/-31); 1.9.1 is already in Cargo.lock through aws-lc-rs
+# and rustls, so this pin adds no new crate (WP-M0-16 task 2a)
+zeroize       = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 # KMS consensus/state store under test (SEAM-22 OD-KMS-02 fallback (b); PLANS/implementation/notes/
 # OD-KMS-02-consensus-library-evidence.md §3): nv-stx-kms-core only; licence allowances land with the PR that adds
 # them to the graph. tokio is held at 1.53.3 until 1.54.1 clears the 14-day quarantine (2026-11-04).

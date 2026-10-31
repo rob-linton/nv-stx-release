@@ -1,0 +1,574 @@
+//! Key hierarchy contexts and KMS-internal wrap constructions (SEAM-22 §3.5, §3.6).
+//!
+//! This slice (WP-M0-16 task 2a) implements:
+//!
+//! * the `NXK1` contexts whose field lists and byte counts agree in SEAM-22 §3.6: [`EscrowContext`] (0x0101, 76 B),
+//!   [`SealContext`] (0x0201, 104 B), [`KekWrapContext`] (0x0301, 104 B) and [`WorkingKeyWrapContext`]
+//!   (0x0302, 120 B). StoreValueContext, BackupSectionContext and TpmBundleContext wait for SEAM-22 OD-KMS-25, and so
+//!   does `kms-store-gcm-v1`, which binds StoreValueContext;
+//! * `kms-kwp-ctx-v1`: `k' = HKDF-SHA-384(salt = "NVSTX-KMS-WRAP-v1", ikm = wrapping key, info = context, L = 32)`,
+//!   then `AES-256-KWP(k', key)` (NIST SP 800-38F with padding), on `aws-lc-rs`;
+//! * commitments: `HMAC-SHA-256(secret, "nvstx-kms-commit-v1" ‖ context)`, compared in constant time.
+//!
+//! Contexts are typed: callers cannot wrap under an arbitrary byte string, and every field of the context is bound
+//! (CT-KMS-05). All integers are big-endian and all IDs 16 bytes.
+
+use core::fmt;
+
+use aws_lc_rs::key_wrap::{AES_256, AesKek, KeyWrapPadded};
+use aws_lc_rs::{hkdf, hmac};
+use zeroize::Zeroizing;
+
+/// `"NXK1"`: the prefix of every KMS-internal context, distinct from SEAM-02's `"NXA1"` AAD prefix.
+pub const NXK1_MAGIC: [u8; 4] = *b"NXK1";
+/// HKDF salt of `kms-kwp-ctx-v1`.
+pub const KWP_CTX_V1_SALT: &[u8] = b"NVSTX-KMS-WRAP-v1";
+/// Prefix of the commitment HMAC input.
+pub const COMMIT_V1_PREFIX: &[u8] = b"nvstx-kms-commit-v1";
+/// Size of every key that wraps or is wrapped by `kms-kwp-ctx-v1` in this hierarchy (32-byte AES-256 / root keys).
+pub const KEY_LEN: usize = 32;
+
+/// A 16-byte identifier (authority, tenant, namespace, hierarchy, key, domain).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Id16(pub [u8; 16]);
+
+impl Id16 {
+    /// The all-zero ID, used where SEAM-22 §3.6 says a field is zero.
+    pub const ZERO: Id16 = Id16([0; 16]);
+}
+
+impl fmt::Debug for Id16 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// `NXK1` context kinds (SEAM-22 §3.6; append-only registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum NxkKind {
+    /// 0x0101 EscrowContext.
+    Escrow = 0x0101,
+    /// 0x0201 SealContext.
+    Seal = 0x0201,
+    /// 0x0301 KekWrapContext.
+    KekWrap = 0x0301,
+    /// 0x0302 WorkingKeyWrapContext.
+    WorkingKeyWrap = 0x0302,
+}
+
+/// A typed `NXK1` context: its canonical bytes are the HKDF `info` of `kms-kwp-ctx-v1`.
+pub trait NxkContext {
+    /// The context kind.
+    const KIND: NxkKind;
+    /// The fixed encoded length (SEAM-22 §3.6 Bytes column).
+    const LEN: usize;
+    /// The canonical big-endian encoding, `LEN` bytes long, starting with `"NXK1"` and the kind.
+    fn encode(&self) -> Vec<u8>;
+}
+
+fn header(kind: NxkKind, len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    v.extend_from_slice(&NXK1_MAGIC);
+    v.extend_from_slice(&(kind as u16).to_be_bytes());
+    v
+}
+
+/// The secret an escrow record protects (`secret_kind` of EscrowContext).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscrowSecret {
+    /// `secret_kind = 1`: the SEK of this `SekGeneration` (never 0). Authority-scoped.
+    Sek {
+        /// The `SekGeneration` (a KMS-private u32, zero-extended into the u64 field).
+        generation: core::num::NonZeroU32,
+    },
+    /// `secret_kind = 2`: a namespace's NSK. `secret_generation` is absent (eight zero bytes).
+    Nsk {
+        /// The namespace's tenant.
+        tenant_id: Id16,
+        /// The namespace.
+        namespace_id: Id16,
+    },
+    /// `secret_kind = 3`: the recovery-test canary. Authority-scoped; `secret_generation` absent.
+    Canary,
+}
+
+impl EscrowSecret {
+    const fn kind_code(self) -> u16 {
+        match self {
+            EscrowSecret::Sek { .. } => 1,
+            EscrowSecret::Nsk { .. } => 2,
+            EscrowSecret::Canary => 3,
+        }
+    }
+}
+
+/// 0x0101 EscrowContext (76 B): `"NXK1"` ‖ kind ‖ authority_id ‖ authority_epoch u32 ‖ secret_kind u16 ‖ tenant_id ‖
+/// namespace_id ‖ recovery_generation u64 ‖ secret_generation u64.
+///
+/// SEK and canary escrows are authority-scoped: their tenant and namespace fields are zero (the authority has no
+/// tenant; SEAM-22 §3.6 states the namespace rule, and the tenant field follows it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscrowContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// `AuthorityEpoch`.
+    pub authority_epoch: u32,
+    /// Which secret is escrowed.
+    pub secret: EscrowSecret,
+    /// `RecoveryGeneration` (SEAM-02 §3.8).
+    pub recovery_generation: u64,
+}
+
+impl NxkContext for EscrowContext {
+    const KIND: NxkKind = NxkKind::Escrow;
+    const LEN: usize = 76;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-41: ARR wraps only escrow material; the secret kind and scope are bound into every escrow.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.authority_epoch.to_be_bytes());
+        v.extend_from_slice(&self.secret.kind_code().to_be_bytes());
+        let (tenant, namespace, secret_generation) = match self.secret {
+            EscrowSecret::Sek { generation } => {
+                (Id16::ZERO, Id16::ZERO, u64::from(generation.get()))
+            }
+            EscrowSecret::Nsk {
+                tenant_id,
+                namespace_id,
+            } => (tenant_id, namespace_id, 0),
+            EscrowSecret::Canary => (Id16::ZERO, Id16::ZERO, 0),
+        };
+        v.extend_from_slice(&tenant.0);
+        v.extend_from_slice(&namespace.0);
+        v.extend_from_slice(&self.recovery_generation.to_be_bytes());
+        v.extend_from_slice(&secret_generation.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0201 SealContext (104 B): `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ hierarchy_id ‖
+/// key_class u16 ‖ key_id ‖ key_version u64 ‖ recovery_generation u64. Used for NSK→NRK/NRSK and SEK→AuSK seals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// The tenant.
+    pub tenant_id: Id16,
+    /// The namespace.
+    pub namespace_id: Id16,
+    /// The hierarchy (object, metadata, fingerprint, audit, backup; SEAM-22 §3.5).
+    pub hierarchy_id: Id16,
+    /// `KeyClass` code.
+    pub key_class: u16,
+    /// The sealed key's ID.
+    pub key_id: Id16,
+    /// The sealed key's version.
+    pub key_version: u64,
+    /// `RecoveryGeneration`.
+    pub recovery_generation: u64,
+}
+
+impl NxkContext for SealContext {
+    const KIND: NxkKind = NxkKind::Seal;
+    const LEN: usize = 104;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-04: tenant and namespace are bound, so no seal opens under another namespace's context.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.tenant_id.0);
+        v.extend_from_slice(&self.namespace_id.0);
+        v.extend_from_slice(&self.hierarchy_id.0);
+        v.extend_from_slice(&self.key_class.to_be_bytes());
+        v.extend_from_slice(&self.key_id.0);
+        v.extend_from_slice(&self.key_version.to_be_bytes());
+        v.extend_from_slice(&self.recovery_generation.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0301 KekWrapContext (104 B): `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ security_domain_id
+/// (zero for namespace-wide purposes) ‖ purpose u16 ‖ kek_key_id ‖ kek_version u64 ‖ nrk_version u64. NRK→KEK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KekWrapContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// The tenant.
+    pub tenant_id: Id16,
+    /// The namespace.
+    pub namespace_id: Id16,
+    /// The security domain, or [`Id16::ZERO`] for namespace-wide purposes.
+    pub security_domain_id: Id16,
+    /// SEAM-15 `KeyPurpose` code.
+    pub purpose: u16,
+    /// The KEK's key ID.
+    pub kek_key_id: Id16,
+    /// The KEK version.
+    pub kek_version: u64,
+    /// The wrapping NRK version.
+    pub nrk_version: u64,
+}
+
+impl NxkContext for KekWrapContext {
+    const KIND: NxkKind = NxkKind::KekWrap;
+    const LEN: usize = 104;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-04: a KEK is bound to one namespace, domain and purpose.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.tenant_id.0);
+        v.extend_from_slice(&self.namespace_id.0);
+        v.extend_from_slice(&self.security_domain_id.0);
+        v.extend_from_slice(&self.purpose.to_be_bytes());
+        v.extend_from_slice(&self.kek_key_id.0);
+        v.extend_from_slice(&self.kek_version.to_be_bytes());
+        v.extend_from_slice(&self.nrk_version.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0302 WorkingKeyWrapContext (120 B): `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖
+/// security_domain_id ‖ purpose u16 ‖ working_key_id ‖ working_version u64 ‖ kek_key_id ‖ kek_version u64. KEK→working
+/// key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkingKeyWrapContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// The tenant.
+    pub tenant_id: Id16,
+    /// The namespace.
+    pub namespace_id: Id16,
+    /// The security domain.
+    pub security_domain_id: Id16,
+    /// SEAM-15 `KeyPurpose` code.
+    pub purpose: u16,
+    /// The working key's ID.
+    pub working_key_id: Id16,
+    /// The working key's version.
+    pub working_version: u64,
+    /// The wrapping KEK's ID.
+    pub kek_key_id: Id16,
+    /// The wrapping KEK's version.
+    pub kek_version: u64,
+}
+
+impl NxkContext for WorkingKeyWrapContext {
+    const KIND: NxkKind = NxkKind::WorkingKeyWrap;
+    const LEN: usize = 120;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-04: a working key is bound to one namespace, domain, purpose and KEK version.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.tenant_id.0);
+        v.extend_from_slice(&self.namespace_id.0);
+        v.extend_from_slice(&self.security_domain_id.0);
+        v.extend_from_slice(&self.purpose.to_be_bytes());
+        v.extend_from_slice(&self.working_key_id.0);
+        v.extend_from_slice(&self.working_version.to_be_bytes());
+        v.extend_from_slice(&self.kek_key_id.0);
+        v.extend_from_slice(&self.kek_version.to_be_bytes());
+        v
+    }
+}
+
+/// Errors of the hierarchy constructions. They carry no key material and no context bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HierarchyError {
+    /// The wrapped bytes did not authenticate under this wrapping key and context (wrong key, wrong context,
+    /// tampered ciphertext).
+    UnwrapFailed,
+    /// The key to wrap has an unsupported length (must be 1..=4096 bytes for KWP; the hierarchy uses 32).
+    BadKeyLength,
+    /// The crypto library refused an operation that should not fail on valid input.
+    Crypto,
+}
+
+impl fmt::Display for HierarchyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HierarchyError::UnwrapFailed => {
+                "kms-kwp-ctx-v1: unwrap failed (wrong key, context or ciphertext)"
+            }
+            HierarchyError::BadKeyLength => "kms-kwp-ctx-v1: unsupported key length",
+            HierarchyError::Crypto => "kms-kwp-ctx-v1: crypto library error",
+        })
+    }
+}
+
+impl std::error::Error for HierarchyError {}
+
+struct Len32;
+
+impl hkdf::KeyType for Len32 {
+    fn len(&self) -> usize {
+        KEY_LEN
+    }
+}
+
+/// `k' = HKDF-SHA-384(salt, ikm = wrapping_key, info = context, L = 32)`.
+fn derive_kwp_key(
+    wrapping_key: &[u8; KEY_LEN],
+    context: &[u8],
+) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT).extract(wrapping_key);
+    let info = [context];
+    let okm = prk
+        .expand(&info, Len32)
+        .map_err(|_| HierarchyError::Crypto)?;
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    okm.fill(k.as_mut_slice())
+        .map_err(|_| HierarchyError::Crypto)?;
+    Ok(k)
+}
+
+fn wrap_raw(
+    wrapping_key: &[u8; KEY_LEN],
+    context: &[u8],
+    key: &[u8],
+) -> Result<Vec<u8>, HierarchyError> {
+    if key.is_empty() || key.len() > 4096 {
+        return Err(HierarchyError::BadKeyLength);
+    }
+    let k = derive_kwp_key(wrapping_key, context)?;
+    let kek = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+    // KWP output: 8-byte header plus the plaintext padded to a multiple of 8.
+    let mut out = vec![0u8; key.len().saturating_add(16)];
+    let n = kek
+        .wrap_with_padding(key, &mut out)
+        .map_err(|_| HierarchyError::Crypto)?
+        .len();
+    out.truncate(n);
+    Ok(out)
+}
+
+fn unwrap_raw(
+    wrapping_key: &[u8; KEY_LEN],
+    context: &[u8],
+    wrapped: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HierarchyError> {
+    let k = derive_kwp_key(wrapping_key, context)?;
+    let kek = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+    let mut out = Zeroizing::new(vec![0u8; wrapped.len()]);
+    let n = kek
+        .unwrap_with_padding(wrapped, out.as_mut_slice())
+        .map_err(|_| HierarchyError::UnwrapFailed)?
+        .len();
+    out.truncate(n);
+    Ok(out)
+}
+
+/// `kms-kwp-ctx-v1` wrap of `key` under `wrapping_key`, bound to the typed context `ctx`.
+pub fn kwp_ctx_v1_wrap<C: NxkContext>(
+    wrapping_key: &[u8; KEY_LEN],
+    ctx: &C,
+    key: &[u8],
+) -> Result<Vec<u8>, HierarchyError> {
+    wrap_raw(wrapping_key, &ctx.encode(), key)
+}
+
+/// `kms-kwp-ctx-v1` unwrap. Fails with [`HierarchyError::UnwrapFailed`] unless the wrapping key, every context field
+/// and the ciphertext are exactly those used to wrap (CT-KMS-05). The result is zeroized on drop.
+pub fn kwp_ctx_v1_unwrap<C: NxkContext>(
+    wrapping_key: &[u8; KEY_LEN],
+    ctx: &C,
+    wrapped: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HierarchyError> {
+    unwrap_raw(wrapping_key, &ctx.encode(), wrapped)
+}
+
+fn commitment_raw(secret: &[u8], context: &[u8]) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let mut c = hmac::Context::with_key(&key);
+    c.update(COMMIT_V1_PREFIX);
+    c.update(context);
+    let tag = c.sign();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Commitment `HMAC-SHA-256(secret, "nvstx-kms-commit-v1" ‖ context)`: detects a wrong reconstruction without
+/// revealing the secret (SEAM-22 §3.6).
+pub fn commitment<C: NxkContext>(secret: &[u8], ctx: &C) -> [u8; 32] {
+    commitment_raw(secret, &ctx.encode())
+}
+
+/// Constant-time check of a commitment.
+pub fn verify_commitment<C: NxkContext>(secret: &[u8], ctx: &C, expected: &[u8; 32]) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let mut msg = Vec::with_capacity(COMMIT_V1_PREFIX.len().saturating_add(C::LEN));
+    msg.extend_from_slice(COMMIT_V1_PREFIX);
+    msg.extend_from_slice(&ctx.encode());
+    hmac::verify(&key, &msg, expected).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses `tests/vectors/kms-kwp-ctx-v1.txt` (written by `tools/fixture-ref/kms_ref.py`).
+    fn vectors() -> Vec<std::collections::BTreeMap<String, Vec<u8>>> {
+        let text = include_str!("../tests/vectors/kms-kwp-ctx-v1.txt");
+        let mut cases = Vec::new();
+        let mut cur: Option<std::collections::BTreeMap<String, Vec<u8>>> = None;
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                if let Some(c) = cur.take() {
+                    cases.push(c);
+                }
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("name".to_string(), name.as_bytes().to_vec());
+                cur = Some(m);
+                continue;
+            }
+            let (k, v) = line.split_once('=').expect("key=value");
+            let bytes = (0..v.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&v[i..i + 2], 16).expect("hex"))
+                .collect();
+            cur.as_mut().expect("section").insert(k.to_string(), bytes);
+        }
+        cases.extend(cur);
+        cases
+    }
+
+    fn key32(v: &[u8]) -> [u8; 32] {
+        v.try_into().expect("32-byte key")
+    }
+
+    /// The field values `kms_ref.py` uses (documented there).
+    fn reference_contexts() -> Vec<(&'static str, Vec<u8>)> {
+        let a = Id16([0xA1; 16]);
+        let t = Id16([0xB2; 16]);
+        let n = Id16([0xC3; 16]);
+        let sek = EscrowContext {
+            authority_id: a,
+            authority_epoch: 7,
+            secret: EscrowSecret::Sek {
+                generation: core::num::NonZeroU32::new(5).expect("non-zero"),
+            },
+            recovery_generation: 3,
+        };
+        let nsk = EscrowContext {
+            secret: EscrowSecret::Nsk {
+                tenant_id: t,
+                namespace_id: n,
+            },
+            ..sek
+        };
+        let canary = EscrowContext {
+            secret: EscrowSecret::Canary,
+            ..sek
+        };
+        let seal = SealContext {
+            authority_id: a,
+            tenant_id: t,
+            namespace_id: n,
+            hierarchy_id: Id16([0xD4; 16]),
+            key_class: 4,
+            key_id: Id16([0xE5; 16]),
+            key_version: 9,
+            recovery_generation: 3,
+        };
+        let kek = KekWrapContext {
+            authority_id: a,
+            tenant_id: t,
+            namespace_id: n,
+            security_domain_id: Id16([0xF6; 16]),
+            purpose: 0x0102,
+            kek_key_id: Id16([0x17; 16]),
+            kek_version: 11,
+            nrk_version: 2,
+        };
+        let wk = WorkingKeyWrapContext {
+            authority_id: a,
+            tenant_id: t,
+            namespace_id: n,
+            security_domain_id: Id16([0xF6; 16]),
+            purpose: 0x0102,
+            working_key_id: Id16([0x28; 16]),
+            working_version: 13,
+            kek_key_id: Id16([0x17; 16]),
+            kek_version: 11,
+        };
+        vec![
+            ("escrow-sek", sek.encode()),
+            ("escrow-nsk", nsk.encode()),
+            ("escrow-canary", canary.encode()),
+            ("seal", seal.encode()),
+            ("kek-wrap", kek.encode()),
+            ("working-key-wrap", wk.encode()),
+        ]
+    }
+
+    #[test]
+    fn kms_kwp_ctx_v1_matches_reference() {
+        let cases = vectors();
+        let ours = reference_contexts();
+        assert_eq!(cases.len(), ours.len(), "one vector per reference context");
+        for (case, (name, ctx)) in cases.iter().zip(ours) {
+            assert_eq!(case["name"], name.as_bytes());
+            // Independent encodings of the same field values agree byte for byte.
+            assert_eq!(case["context"], ctx, "{name}: context bytes");
+            let wk = key32(&case["wrapping_key"]);
+            let key = &case["key"];
+            // KWP is deterministic: the Rust wrap equals the reference wrap.
+            assert_eq!(
+                wrap_raw(&wk, &ctx, key).expect("wrap"),
+                case["wrapped"],
+                "{name}: wrapped"
+            );
+            assert_eq!(
+                unwrap_raw(&wk, &ctx, &case["wrapped"])
+                    .expect("unwrap")
+                    .as_slice(),
+                key.as_slice()
+            );
+            assert_eq!(
+                commitment_raw(key, &ctx).as_slice(),
+                case["commitment"].as_slice(),
+                "{name}: commitment"
+            );
+            // DENY twin: a tampered reference ciphertext fails.
+            let mut bad = case["wrapped"].clone();
+            if let Some(b) = bad.last_mut() {
+                *b ^= 1;
+            }
+            assert_eq!(
+                unwrap_raw(&wk, &ctx, &bad).map(|_| ()),
+                Err(HierarchyError::UnwrapFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn context_ignoring_construction_would_be_caught() {
+        // Falsification of CT-KMS-05: a construction that ignores the context (empty info) unwraps under any
+        // context, which the field-flip tests would then report. Shown here on the raw path.
+        let wk = [7u8; 32];
+        let ctx_a = reference_contexts().remove(0).1;
+        let mut ctx_b = ctx_a.clone();
+        if let Some(b) = ctx_b.last_mut() {
+            *b ^= 1;
+        }
+        let ignoring = wrap_raw(&wk, &[], &[9u8; 32]).expect("wrap");
+        assert!(unwrap_raw(&wk, &[], &ignoring).is_ok());
+        let bound = wrap_raw(&wk, &ctx_a, &[9u8; 32]).expect("wrap");
+        assert!(unwrap_raw(&wk, &ctx_a, &bound).is_ok());
+        assert_eq!(
+            unwrap_raw(&wk, &ctx_b, &bound).map(|_| ()),
+            Err(HierarchyError::UnwrapFailed)
+        );
+    }
+}

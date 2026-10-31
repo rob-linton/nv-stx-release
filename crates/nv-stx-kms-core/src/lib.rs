@@ -7,6 +7,9 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-22-kms-service.md`).
 pub const SEAM_VERSION: &str = "0.1";
 
+pub mod hierarchy;
+pub mod seal;
+
 // SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml).
 #[allow(unsafe_code)]
 pub mod secret_memory;
