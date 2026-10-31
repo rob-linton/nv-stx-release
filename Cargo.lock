@@ -1158,6 +1158,7 @@ name = "nv-stx-scenarios"
 version = "0.1.0"
 dependencies = [
  "nv-stx-testkit",
+ "serde_json",
 ]
 
 [[package]]
@@ -1204,9 +1205,11 @@ version = "0.1.0"
 name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

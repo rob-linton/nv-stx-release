@@ -1,0 +1,1101 @@
+//! Driver-side runner for M0 card runs (WP-M0-03 task 5): copy the prebuilt binaries and `card-guard` to the run's
+//! scratch directory, run the workload under `card-guard` with a heartbeat on its stdin, fetch `result.json`,
+//! `samples.jsonl` and the workload output, remove the scratch directory, and assemble an `nv-stx.evidence.run.v1`
+//! record whose outcome follows SEAM-01 §3.20 (`assemble`). Publication is `crate::publish`.
+//!
+//! The runner never holds credentials: a `Transport` reaches the card (the SSH one in `nv-stx-scenarios` uses an
+//! already-open ControlMaster with BatchMode and no password fallback, LAB-RUNBOOK §2). Every card command is a
+//! script on stdin, never argv through two hops (LAB-RUNBOOK §2.4).
+
+use crate::evidence::{
+    ArtifactRef, AssertionRecord, CardClock, Level, NodeRef, Outcome, Polarity, ProbeRecord,
+    ProbeResult, RUN_RECORD, RunRecord, TargetProfile, Timestamps,
+};
+use crate::guard::{EndReason, GuardResult, RunDefinition};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Schema ID of a run plan (tool-internal; `benchmark.v1`, SEAM-01 0.5, will produce these).
+pub const RUN_PLAN: &str = "nv-stx.m0.runner.plan.v1";
+
+/// Card clock offset bound after the lab clock step (LAB-RUNBOOK §5: "re-measure (≤ 2 s)").
+pub const CLOCK_BOUND_S: f64 = 2.0;
+
+fn default_heartbeat() -> f64 {
+    5.0
+}
+
+/// A prebuilt artifact to copy to the scratch directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanArtifact {
+    /// Local path of the built file (off card, from its build record).
+    pub local: String,
+    /// File name in the scratch directory (`[A-Za-z0-9._-]+`).
+    pub name: String,
+    /// GNU build-id, when known.
+    #[serde(default)]
+    pub build_id: Option<String>,
+}
+
+/// A positive check on the guarded workload's result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AssertionSpec {
+    /// The workload exited by itself with this code.
+    ExitCode {
+        /// Assertion ID.
+        id: String,
+        /// Expected exit code.
+        equals: i32,
+    },
+    /// The workload's stdout contains this text.
+    StdoutContains {
+        /// Assertion ID.
+        id: String,
+        /// Expected substring.
+        text: String,
+    },
+}
+
+impl AssertionSpec {
+    fn id(&self) -> &str {
+        match self {
+            AssertionSpec::ExitCode { id, .. } | AssertionSpec::StdoutContains { id, .. } => id,
+        }
+    }
+}
+
+/// What one card run does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPlan {
+    /// Always [`RUN_PLAN`].
+    pub schema: String,
+    /// Run ID (also the guard definition's `run_id`).
+    pub run_id: String,
+    /// CT IDs the run covers.
+    pub ct_ids: Vec<String>,
+    /// Test level.
+    pub level: Level,
+    /// Registered `dev_limitations`.
+    pub dev_limitations: Vec<String>,
+    /// Cards and roles used.
+    pub topology: Vec<NodeRef>,
+    /// Git commit of the source under test.
+    pub source_revision: String,
+    /// Prebuilt files to copy (must include `card-guard`).
+    pub artifacts: Vec<PlanArtifact>,
+    /// Absolute scratch directory on the card (`[A-Za-z0-9/._-]+`), removed after the run.
+    pub scratch_dir: String,
+    /// The guard definition; its `out_dir` is set to `<scratch_dir>/out` by the runner.
+    pub guard: RunDefinition,
+    /// Checks on the workload result.
+    pub assertions: Vec<AssertionSpec>,
+    /// Heartbeat interval in seconds (well inside the guard's `heartbeat_timeout_s`).
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_every_s: f64,
+    /// Target profile, when known.
+    #[serde(default)]
+    pub target: Option<TargetProfile>,
+}
+
+fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Validates a plan before anything reaches the card. Every value that is interpolated into a card script is
+/// restricted to a safe character set, so a plan can never inject shell.
+pub fn validate_plan(p: &RunPlan) -> Result<(), Vec<String>> {
+    let mut e = Vec::new();
+    if p.schema != RUN_PLAN {
+        e.push(format!("schema `{}` is not {RUN_PLAN}", p.schema));
+    }
+    if !safe_name(&p.run_id) {
+        e.push("run_id must be [A-Za-z0-9._-]+".to_owned());
+    }
+    if p.guard.run_id != p.run_id {
+        e.push("guard.run_id differs from run_id".to_owned());
+    }
+    // The runner removes the scratch directory with `rm -rf` after every run, so it must be a dedicated directory:
+    // absolute, safe components only, and a last component starting with `nv-stx-run-` (never a home or system dir).
+    let comps: Vec<&str> = p.scratch_dir.split('/').skip(1).collect();
+    let dir_ok = p.scratch_dir.starts_with('/')
+        && comps.len() >= 2
+        && comps.iter().all(|c| safe_name(c))
+        && comps
+            .last()
+            .is_some_and(|l| l.starts_with("nv-stx-run-") && l.len() > "nv-stx-run-".len());
+    if !dir_ok {
+        e.push(
+            "scratch_dir must be an absolute path of [A-Za-z0-9._-] components ending in nv-stx-run-<name> \
+             (the runner deletes it after the run)"
+                .to_owned(),
+        );
+    }
+    for a in &p.artifacts {
+        if !safe_name(&a.name) {
+            e.push(format!(
+                "artifact name `{}` must be [A-Za-z0-9._-]+",
+                a.name
+            ));
+        }
+    }
+    if !p.artifacts.iter().any(|a| a.name == "card-guard") {
+        e.push("artifacts must include card-guard".to_owned());
+    }
+    if !(p.heartbeat_every_s > 0.0 && p.heartbeat_every_s < p.guard.heartbeat_timeout_s as f64) {
+        e.push(
+            "heartbeat_every_s must be > 0 and below the guard's heartbeat_timeout_s".to_owned(),
+        );
+    }
+    if p.ct_ids.is_empty() {
+        e.push("ct_ids is empty".to_owned());
+    }
+    if p.assertions.is_empty() {
+        e.push(
+            "assertions is empty: a completed run needs a check to be Pass or ProductFailure"
+                .to_owned(),
+        );
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for a in &p.assertions {
+        if !ids.insert(a.id()) {
+            e.push(format!("assertion id `{}` is not unique", a.id()));
+        }
+    }
+    if e.is_empty() { Ok(()) } else { Err(e) }
+}
+
+/// Output of one card script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptOutput {
+    /// Exit status (`None` when killed by a signal); 255 is an SSH transport failure.
+    pub status: Option<i32>,
+    /// Stdout.
+    pub stdout: Vec<u8>,
+    /// Stderr.
+    pub stderr: Vec<u8>,
+}
+
+/// A streaming card command: its stdin for heartbeats, its stdout, and a wait for its exit status.
+pub struct Session {
+    /// Writes reach the guard's stdin.
+    pub stdin: Box<dyn Write + Send>,
+    /// Lines the guard prints.
+    pub stdout: Box<dyn BufRead + Send>,
+    /// Waits for the command and returns its exit status.
+    pub wait: Box<dyn FnOnce() -> Option<i32> + Send>,
+}
+
+/// How the runner reaches the card.
+pub trait Transport {
+    /// Runs `script` on the card with `bash -s` (script on stdin) and returns its output.
+    fn run_script(&mut self, script: &str) -> std::io::Result<ScriptOutput>;
+    /// Starts `script` on the card with `bash -s` and keeps its stdin open; the script ends in `exec` of the guard,
+    /// so every later stdin line reaches the guard (a piped `bash -s` reads its input byte by byte).
+    fn stream(&mut self, script: &str) -> std::io::Result<Session>;
+}
+
+/// The driver clock.
+pub trait Clock {
+    /// Seconds since the Unix epoch.
+    fn epoch_s(&self) -> f64;
+}
+
+/// The system clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn epoch_s(&self) -> f64 {
+        // The run record's `driver_clock` is the driver host's wall clock by definition (SEAM-01 §3.20) and is never
+        // used to decide anything; trusted time (SEAM-06) is a product runtime concern. Same reasoning as xtask's
+        // `today_utc`.
+        #[allow(clippy::disallowed_methods)]
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+}
+
+/// RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`) for an epoch time (civil-from-days, no time zone database).
+pub fn rfc3339(epoch_s: f64) -> String {
+    let ms = (epoch_s * 1000.0).round() as i64;
+    let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+/// Standard base64 (RFC 4648, with padding), for copying files inside a stdin script.
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4 + data.len() / 57 + 1);
+    for (i, c) in data.chunks(3).enumerate() {
+        if i > 0 && i % 19 == 0 {
+            out.push('\n'); // 76-column lines
+        }
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Decodes standard base64, ignoring whitespace; `None` on any other invalid byte.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for q in clean.chunks(4) {
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &q[..4 - pad] {
+            n = (n << 6) | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
+/// Lower-case hex SHA-256.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What happened, before outcome classification.
+#[derive(Debug, Clone, Default)]
+pub struct Execution {
+    /// Driver clock at start and end.
+    pub started_s: f64,
+    /// End.
+    pub ended_s: f64,
+    /// Probes before the workload (driver and card side).
+    pub pre: Vec<ProbeRecord>,
+    /// Probes after.
+    pub post: Vec<ProbeRecord>,
+    /// The guard's result, when it printed one.
+    pub guard: Option<GuardResult>,
+    /// A transport failure that stopped the run.
+    pub transport_error: Option<String>,
+    /// Card clock offset (card minus driver midpoint), when measured.
+    pub card_offset_s: Option<f64>,
+    /// Copied artifacts with their digests.
+    pub artifacts: Vec<ArtifactRef>,
+    /// Files fetched from the scratch directory (`result.json`, `samples.jsonl`, `workload.stdout`, ...).
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The workload was started.
+    pub workload_started: bool,
+}
+
+fn probe(name: &str, ok: bool, why: String) -> ProbeRecord {
+    ProbeRecord {
+        name: name.to_owned(),
+        result: if ok {
+            ProbeResult::Healthy {}
+        } else {
+            ProbeResult::Unhealthy { reason: why }
+        },
+    }
+}
+
+fn unreachable(name: &str, why: &str) -> ProbeRecord {
+    ProbeRecord {
+        name: name.to_owned(),
+        result: ProbeResult::Unreachable {
+            transport: why.to_owned(),
+        },
+    }
+}
+
+fn ssh_reachable(t: &mut dyn Transport) -> ProbeRecord {
+    match t.run_script("echo nv-stx-reachable\n") {
+        Ok(o) if o.status == Some(0) && o.stdout.starts_with(b"nv-stx-reachable") => {
+            probe("ssh-reachable", true, String::new())
+        }
+        Ok(o) => unreachable("ssh-reachable", &format!("ssh exit {:?}", o.status)),
+        Err(e) => unreachable("ssh-reachable", &format!("ssh: {e}")),
+    }
+}
+
+fn card_probes(t: &mut dyn Transport, scratch: &str) -> Vec<ProbeRecord> {
+    let script = format!("cd {scratch} && ./card-guard probe --def def.json\n");
+    match t.run_script(&script) {
+        Ok(o) if o.status == Some(0) => {
+            match serde_json::from_slice::<Vec<ProbeRecord>>(&o.stdout) {
+                Ok(v) if !v.is_empty() => v,
+                _ => vec![probe(
+                    "card-guard-probe",
+                    false,
+                    "unparsable probe output".into(),
+                )],
+            }
+        }
+        Ok(o) => vec![probe(
+            "card-guard-probe",
+            false,
+            format!("exit {:?}", o.status),
+        )],
+        Err(e) => vec![unreachable("card-guard-probe", &e.to_string())],
+    }
+}
+
+/// Copies one file into the scratch directory and checks its digest on the card.
+fn copy_file(
+    t: &mut dyn Transport,
+    scratch: &str,
+    name: &str,
+    data: &[u8],
+    exec: bool,
+) -> Result<String, String> {
+    let digest = sha256_hex(data);
+    let mode = if exec { "chmod 0755" } else { "chmod 0644" };
+    let script = format!(
+        "set -e\nmkdir -p {scratch}/out\nbase64 -d > {scratch}/{name}.part <<'NVSTX_B64'\n{}\nNVSTX_B64\n{mode} {scratch}/{name}.part\nmv {scratch}/{name}.part {scratch}/{name}\nsha256sum {scratch}/{name}\n",
+        base64(data)
+    );
+    let o = t
+        .run_script(&script)
+        .map_err(|e| format!("copy {name}: {e}"))?;
+    if o.status != Some(0) {
+        return Err(format!("copy {name}: exit {:?}", o.status));
+    }
+    let got = String::from_utf8_lossy(&o.stdout);
+    if got.split_whitespace().next() != Some(digest.as_str()) {
+        return Err(format!("copy {name}: digest mismatch on the card"));
+    }
+    Ok(digest)
+}
+
+fn fetch(t: &mut dyn Transport, scratch: &str, name: &str) -> Option<Vec<u8>> {
+    let o = t
+        .run_script(&format!("base64 -w0 {scratch}/out/{name} && echo\n"))
+        .ok()?;
+    if o.status != Some(0) {
+        return None;
+    }
+    base64_decode(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Runs one plan. `read_local` reads an artifact's local file (injected for tests).
+pub fn execute(
+    plan: &RunPlan,
+    t: &mut dyn Transport,
+    clock: &dyn Clock,
+    read_local: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+) -> Execution {
+    let scratch = plan.scratch_dir.as_str();
+    let mut x = Execution {
+        started_s: clock.epoch_s(),
+        ..Default::default()
+    };
+    // Every value interpolated into a card script was checked by `validate_plan`; refuse anything else, before any
+    // card command (an invalid plan is a harness failure, never a run).
+    if let Err(e) = validate_plan(plan) {
+        x.transport_error = Some(format!("plan: {}", e.join("; ")));
+        x.ended_s = clock.epoch_s();
+        return x;
+    }
+    // Driver-side probes.
+    let reach = ssh_reachable(t);
+    let reached = matches!(reach.result, ProbeResult::Healthy {});
+    x.pre.push(reach);
+    if !reached {
+        x.transport_error = Some("transport: ssh not reachable before the run".into());
+        x.ended_s = clock.epoch_s();
+        return x;
+    }
+    let t0 = clock.epoch_s();
+    let card = t.run_script("date +%s.%N\n");
+    let t1 = clock.epoch_s();
+    let offset = card
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .map(|c| c - (t0 + t1) / 2.0);
+    x.card_offset_s = offset;
+    x.pre.push(match offset {
+        Some(o) => probe(
+            "clock-offset",
+            o.abs() <= CLOCK_BOUND_S,
+            format!("card offset {o:.3} s"),
+        ),
+        None => probe("clock-offset", false, "card date unreadable".into()),
+    });
+    // Copy the artifacts and the guard definition.
+    let mut def = plan.guard.clone();
+    def.out_dir = format!("{scratch}/out");
+    let mut failed = None;
+    for a in &plan.artifacts {
+        match read_local(&a.local)
+            .map_err(|e| format!("read {}: {e}", a.local))
+            .and_then(|d| copy_file(t, scratch, &a.name, &d, true))
+        {
+            Ok(sha) => x.artifacts.push(ArtifactRef {
+                name: a.name.clone(),
+                sha256: sha,
+                build_id: a.build_id.clone(),
+            }),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if failed.is_none() {
+        match serde_json::to_vec_pretty(&def) {
+            Ok(j) => {
+                if let Err(e) = copy_file(t, scratch, "def.json", &j, false) {
+                    failed = Some(e);
+                }
+            }
+            Err(e) => failed = Some(format!("definition: {e}")),
+        }
+    }
+    if let Some(e) = failed {
+        x.transport_error = Some(format!("transport: {e}"));
+        cleanup(t, scratch);
+        x.ended_s = clock.epoch_s();
+        return x;
+    }
+    // Card-side pre-run probes; an unhealthy one means no workload.
+    x.pre.extend(card_probes(t, scratch));
+    if x.pre
+        .iter()
+        .all(|p| matches!(p.result, ProbeResult::Healthy {}))
+    {
+        x.workload_started = true;
+        x.guard = run_guarded(plan, t, scratch);
+        x.post.extend(card_probes(t, scratch));
+        for f in [
+            "result.json",
+            "samples.jsonl",
+            "workload.stdout",
+            "workload.stderr",
+        ] {
+            if let Some(b) = fetch(t, scratch, f) {
+                x.files.push((f.to_owned(), b));
+            }
+        }
+    }
+    x.post.push(ssh_reachable(t));
+    cleanup(t, scratch);
+    x.ended_s = clock.epoch_s();
+    x
+}
+
+fn cleanup(t: &mut dyn Transport, scratch: &str) {
+    let _ = t.run_script(&format!("rm -rf -- {scratch}\n"));
+}
+
+/// Streams `card-guard run` with heartbeats until it prints its result line.
+fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<GuardResult> {
+    let script = format!("cd {scratch} && exec ./card-guard run --def def.json\n");
+    let s = t.stream(&script).ok()?;
+    let Session {
+        mut stdin,
+        stdout,
+        wait,
+    } = s;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_hb = stop.clone();
+    let every = Duration::from_secs_f64(plan.heartbeat_every_s);
+    let hb = std::thread::spawn(move || {
+        while !stop_hb.load(Ordering::SeqCst) {
+            if stdin
+                .write_all(b"hb\n")
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                return;
+            }
+            let t = std::time::Instant::now();
+            while t.elapsed() < every && !stop_hb.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // Dropping stdin here closes the guard's heartbeat stream after its result.
+    });
+    let mut result = None;
+    for line in stdout.lines() {
+        let Ok(l) = line else { break };
+        if let Ok(r) = serde_json::from_str::<GuardResult>(l.trim()) {
+            result = Some(r);
+            break;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = hb.join();
+    let _ = wait();
+    result
+}
+
+fn healthy(v: &[ProbeRecord]) -> bool {
+    v.iter()
+        .all(|p| matches!(p.result, ProbeResult::Healthy {}))
+}
+
+/// SEAM-01 §3.20 outcome for an execution (WP-M0-03 part C plan, table C.2). The record still has
+/// `secrets_removed = false`: only `publish` sets it, after its scan.
+pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
+    let stdout = x
+        .files
+        .iter()
+        .find(|(n, _)| n == "workload.stdout")
+        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let exit = match x.guard.as_ref().map(|g| &g.end) {
+        Some(EndReason::Completed { exit_code }) => *exit_code,
+        _ => None,
+    };
+    let completed = matches!(
+        x.guard.as_ref().map(|g| &g.end),
+        Some(EndReason::Completed { .. })
+    );
+    let assertions: Vec<AssertionRecord> = if x.workload_started {
+        plan.assertions
+            .iter()
+            .map(|a| AssertionRecord {
+                id: a.id().to_owned(),
+                polarity: Polarity::Positive,
+                pairing: None,
+                paired_positive: None,
+                expected_guard: None,
+                observed_guard: None,
+                falsified_by: None,
+                passed: completed
+                    && match a {
+                        AssertionSpec::ExitCode { equals, .. } => exit == Some(*equals),
+                        AssertionSpec::StdoutContains { text, .. } => {
+                            stdout.contains(text.as_str())
+                        }
+                    },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut post = x.post.clone();
+    let mut harness_failure = None;
+    let outcome = if let Some(e) = &x.transport_error {
+        harness_failure = Some(e.clone());
+        Outcome::HarnessFailure
+    } else if !healthy(&x.pre) {
+        Outcome::NoData
+    } else {
+        match x.guard.as_ref().map(|g| &g.end) {
+            None => {
+                post.push(probe(
+                    "card-guard",
+                    false,
+                    "no result line (stream ended)".into(),
+                ));
+                harness_failure =
+                    Some("card-guard stream ended without a result (SSH lost)".into());
+                Outcome::HarnessFailure
+            }
+            Some(EndReason::Completed { .. }) => {
+                if !healthy(&post) {
+                    Outcome::NoData
+                } else if assertions.iter().all(|a| a.passed) && !assertions.is_empty() {
+                    Outcome::Pass
+                } else {
+                    Outcome::ProductFailure
+                }
+            }
+            Some(end @ (EndReason::HeartbeatLost {} | EndReason::StartFailed { .. })) => {
+                let why = format!("{end:?}");
+                post.push(probe("card-guard", false, why.clone()));
+                harness_failure = Some(format!("card-guard: {why}"));
+                Outcome::HarnessFailure
+            }
+            Some(end) => {
+                // PulledBack, Aborted, MaxDuration: NoData through the guard probe (SEAM-01 §3.20 `labels` row).
+                post.push(probe("card-guard", false, format!("{end:?}")));
+                Outcome::NoData
+            }
+        }
+    };
+    RunRecord {
+        schema: RUN_RECORD.to_owned(),
+        run_id: plan.run_id.clone(),
+        ct_ids: plan.ct_ids.clone(),
+        level: plan.level,
+        outcome,
+        source_revision: plan.source_revision.clone(),
+        artifacts: x.artifacts.clone(),
+        target: plan.target.clone(),
+        dev_limitations: plan.dev_limitations.clone(),
+        labels: x
+            .guard
+            .as_ref()
+            .map(|g| g.labels.clone())
+            .unwrap_or_default(),
+        topology: plan.topology.clone(),
+        health_pre: x.pre.clone(),
+        health_post: post,
+        fixtures: Vec::new(),
+        fault_injection: None,
+        assertions,
+        raw_results: Vec::new(),
+        secrets_removed: false,
+        driver_clock: Timestamps {
+            started_utc: rfc3339(x.started_s),
+            ended_utc: rfc3339(x.ended_s.max(x.started_s)),
+        },
+        card_clock: x.card_offset_s.map(|o| CardClock {
+            offset_s: o,
+            sync: "set-from-host".into(),
+        }),
+        harness_failure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::validate;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    pub(crate) fn plan() -> RunPlan {
+        serde_json::from_value(serde_json::json!({
+            "schema": RUN_PLAN, "run_id": "m0-ws-version-1", "ct_ids": ["CT-WS-09"], "level": "real-card",
+            "dev_limitations": ["single-card", "doca-3.5.0098-dev-only"],
+            "topology": [{"card": "fsp01-bf3", "role": "combined"}],
+            "source_revision": "ec61958444a706acdff8439b87792cfbe792bdf3",
+            "artifacts": [{"local": "/x/card-guard", "name": "card-guard"}, {"local": "/x/nv-stx-agent", "name": "nv-stx-agent"}],
+            "scratch_dir": "/home/ubuntu/nv-stx-run-m0-ws-version-1",
+            "guard": {"schema": crate::guard::RUN_DEFINITION, "run_id": "m0-ws-version-1",
+                      "workload": ["./nv-stx-agent", "--version"], "out_dir": "unused", "max_duration_s": 60,
+                      "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label"},
+            "assertions": [{"kind": "exit-code", "id": "a-exit", "equals": 0},
+                           {"kind": "stdout-contains", "id": "a-version", "text": "nv-stx-agent"}],
+            "heartbeat_every_s": 0.05
+        }))
+        .unwrap()
+    }
+
+    fn healthy_probes() -> Vec<u8> {
+        br#"[{"name":"boot-nvme-present","result":{"status":"Healthy"}}]"#.to_vec()
+    }
+
+    fn guard_line(end: &str, labels: &[&str]) -> String {
+        format!(
+            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"m0-ws-version-1","end":{end},"labels":{},"duration_s":1.0,"sources":{{}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
+            serde_json::to_string(labels).unwrap()
+        )
+    }
+
+    /// Scripted card: answers by matching the script text; records every script it was sent.
+    #[derive(Clone, Default)]
+    struct Fake {
+        log: Arc<Mutex<Vec<String>>>,
+        reachable: bool,
+        card_probe: Vec<u8>,
+        guard_lines: Vec<String>,
+        stdout_file: String,
+        corrupt_copy: bool,
+        heartbeats: Arc<Mutex<usize>>,
+    }
+
+    impl Transport for Fake {
+        fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
+            self.log.lock().unwrap().push(s.to_owned());
+            let ok = |out: Vec<u8>| {
+                Ok(ScriptOutput {
+                    status: Some(0),
+                    stdout: out,
+                    stderr: vec![],
+                })
+            };
+            if !self.reachable {
+                return Ok(ScriptOutput {
+                    status: Some(255),
+                    ..Default::default()
+                });
+            }
+            if s.starts_with("echo nv-stx-reachable") {
+                return ok(b"nv-stx-reachable\n".to_vec());
+            }
+            if s.starts_with("date +%s.%N") {
+                return ok(b"1000.0\n".to_vec());
+            }
+            if s.contains("base64 -d >") {
+                // Return the digest of what was sent (or a wrong one).
+                let b64 = s
+                    .split("<<'NVSTX_B64'\n")
+                    .nth(1)
+                    .unwrap()
+                    .split("\nNVSTX_B64")
+                    .next()
+                    .unwrap();
+                let d = sha256_hex(&base64_decode(b64).unwrap());
+                let d = if self.corrupt_copy { "0".repeat(64) } else { d };
+                return ok(format!("{d}  /x\n").into_bytes());
+            }
+            if s.contains("card-guard probe") {
+                return ok(self.card_probe.clone());
+            }
+            if s.starts_with("base64 -w0") {
+                let name = s.split("/out/").nth(1).unwrap().split(' ').next().unwrap();
+                let body = match name {
+                    "workload.stdout" => self.stdout_file.clone().into_bytes(),
+                    "result.json" => self
+                        .guard_lines
+                        .last()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_bytes(),
+                    _ => b"{}".to_vec(),
+                };
+                return ok(format!("{}\n", base64(&body).replace('\n', "")).into_bytes());
+            }
+            ok(Vec::new())
+        }
+        fn stream(&mut self, s: &str) -> std::io::Result<Session> {
+            self.log.lock().unwrap().push(s.to_owned());
+            let hb = self.heartbeats.clone();
+            struct Counter(Arc<Mutex<usize>>);
+            impl Write for Counter {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    *self.0.lock().unwrap() += b.iter().filter(|&&c| c == b'\n').count();
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            // Let a few heartbeats through before the result line appears.
+            let lines: VecDeque<String> = self.guard_lines.iter().cloned().collect();
+            struct Slow(VecDeque<String>, Vec<u8>);
+            impl std::io::Read for Slow {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.1.is_empty() {
+                        match self.0.pop_front() {
+                            Some(l) => {
+                                std::thread::sleep(Duration::from_millis(200));
+                                self.1 = format!("{l}\n").into_bytes();
+                            }
+                            None => return Ok(0),
+                        }
+                    }
+                    let n = self.1.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.1[..n]);
+                    self.1.drain(..n);
+                    Ok(n)
+                }
+            }
+            Ok(Session {
+                stdin: Box::new(Counter(hb)),
+                stdout: Box::new(std::io::BufReader::new(Slow(lines, Vec::new()))),
+                wait: Box::new(|| Some(0)),
+            })
+        }
+    }
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn epoch_s(&self) -> f64 {
+            1000.0
+        }
+    }
+
+    fn fake(end: &str) -> Fake {
+        Fake {
+            reachable: true,
+            card_probe: healthy_probes(),
+            guard_lines: vec!["card-guard: starting".into(), guard_line(end, &[])],
+            stdout_file: "nv-stx-agent 0.1.0 (build ab12)\n".into(),
+            ..Default::default()
+        }
+    }
+
+    fn go(f: &mut Fake) -> RunRecord {
+        let x = execute(&plan(), f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        let mut r = assemble(&plan(), &x);
+        r.secrets_removed = true; // publish sets it after its scan
+        let v = validate(&r);
+        assert!(v.is_valid(), "assemble output must validate: {v:?} {r:?}");
+        r
+    }
+
+    #[test]
+    fn completed_and_asserted_is_pass_paired_with_failed_assertion() {
+        let r = go(&mut fake(r#"{"kind":"Completed","exit_code":0}"#));
+        assert_eq!(r.outcome, Outcome::Pass, "PRESERVE");
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.stdout_file = "something else\n".into();
+        assert_eq!(
+            go(&mut f).outcome,
+            Outcome::ProductFailure,
+            "DENY: a failed assertion is a product failure"
+        );
+        assert_eq!(
+            go(&mut fake(r#"{"kind":"Completed","exit_code":3}"#)).outcome,
+            Outcome::ProductFailure
+        );
+    }
+
+    #[test]
+    fn guard_stops_are_nodata_or_harness_failure() {
+        for end in [
+            r#"{"kind":"PulledBack","trigger":"nvme-t2-transition","source":"nvme-smart-log"}"#,
+            r#"{"kind":"Aborted","trigger":"nvme0-missing","source":"sysfs"}"#,
+            r#"{"kind":"MaxDuration"}"#,
+        ] {
+            let r = go(&mut fake(end));
+            assert_eq!(r.outcome, Outcome::NoData, "{end}");
+            assert!(
+                r.health_post.iter().any(|p| p.name == "card-guard"),
+                "the guard probe is the reason"
+            );
+        }
+        for end in [
+            r#"{"kind":"HeartbeatLost"}"#,
+            r#"{"kind":"StartFailed","reason":"x"}"#,
+        ] {
+            let r = go(&mut fake(end));
+            assert_eq!(r.outcome, Outcome::HarnessFailure, "M0 F09 (f): {end}");
+            assert!(r.harness_failure.is_some());
+        }
+        let mut f = fake("{}");
+        f.guard_lines = vec!["card-guard: starting".into()]; // the stream ends without a result
+        assert_eq!(
+            go(&mut f).outcome,
+            Outcome::HarnessFailure,
+            "never ProductFailure for a lost stream"
+        );
+    }
+
+    #[test]
+    fn throttled_label_keeps_a_functional_pass() {
+        let mut f = fake("{}");
+        f.guard_lines = vec![guard_line(
+            r#"{"kind":"Completed","exit_code":0}"#,
+            &["throttled"],
+        )];
+        let r = go(&mut f);
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
+        assert!(
+            !crate::evidence::statistics_eligible(&r),
+            "but it is excluded from statistics"
+        );
+    }
+
+    #[test]
+    fn unhealthy_pre_probe_never_starts_the_workload() {
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.card_probe =
+            br#"[{"name":"boot-nvme-present","result":{"status":"Unhealthy","reason":"gone"}}]"#
+                .to_vec();
+        let r = go(&mut f);
+        assert_eq!(r.outcome, Outcome::NoData);
+        let log = f.log.lock().unwrap();
+        assert!(
+            !log.iter().any(|s| s.contains("card-guard run")),
+            "DENY: no workload after an unhealthy probe"
+        );
+        assert!(
+            log.last().unwrap().starts_with("rm -rf -- /home/ubuntu/"),
+            "cleanup still runs"
+        );
+    }
+
+    #[test]
+    fn unreachable_card_is_harness_failure_without_card_commands() {
+        let mut f = fake("{}");
+        f.reachable = false;
+        let r = go(&mut f);
+        assert_eq!(r.outcome, Outcome::HarnessFailure);
+        assert_eq!(
+            f.log.lock().unwrap().len(),
+            1,
+            "only the reachability probe was sent"
+        );
+    }
+
+    #[test]
+    fn copy_digest_mismatch_is_a_transport_failure_and_cleans_up() {
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.corrupt_copy = true;
+        let r = go(&mut f);
+        assert_eq!(r.outcome, Outcome::HarnessFailure);
+        assert!(r.harness_failure.unwrap().contains("digest mismatch"));
+        assert!(
+            f.log
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .starts_with("rm -rf -- ")
+        );
+    }
+
+    #[test]
+    fn heartbeats_flow_while_streaming_and_every_script_ends_in_cleanup() {
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        go(&mut f);
+        assert!(
+            *f.heartbeats.lock().unwrap() >= 2,
+            "heartbeats were written while the guard ran"
+        );
+        let log = f.log.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|s| s.contains("exec ./card-guard run --def def.json")),
+            "the guard owns stdin"
+        );
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("rm -rf -- /home/ubuntu/nv-stx-run-m0-ws-version-1")
+        );
+    }
+
+    #[test]
+    fn forged_pass_is_rejected_by_validate() {
+        let mut f = fake(r#"{"kind":"PulledBack","trigger":"t","source":"s"}"#);
+        let x = execute(&plan(), &mut f, &FixedClock, &|_| Ok(vec![1, 2, 3]));
+        let mut r = assemble(&plan(), &x);
+        r.secrets_removed = true;
+        r.outcome = Outcome::Pass; // what a laundering mapping would produce
+        assert!(
+            !validate(&r).is_valid(),
+            "the guard probe makes a forged Pass invalid"
+        );
+    }
+
+    #[test]
+    fn plan_validation_blocks_shell_injection() {
+        assert!(validate_plan(&plan()).is_ok());
+        for bad in [
+            "/tmp/x; rm -rf /",
+            "/home/ubuntu",
+            "/",
+            "/nv-stx-run-x",
+            "/tmp/nv-stx-run-",
+            "/tmp/../nv-stx-run-x",
+        ] {
+            let mut p = plan();
+            p.scratch_dir = bad.into();
+            assert!(
+                validate_plan(&p).is_err(),
+                "DENY scratch_dir {bad}: the runner rm -rf's it"
+            );
+        }
+        // execute() refuses an invalid plan before sending any card command.
+        let mut p = plan();
+        p.scratch_dir = "/home/ubuntu".into();
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(vec![1]));
+        assert!(x.transport_error.unwrap().starts_with("plan:"));
+        assert!(
+            f.log.lock().unwrap().is_empty(),
+            "no card command for an invalid plan"
+        );
+        let mut p = plan();
+        p.artifacts[1].name = "a b".into();
+        assert!(validate_plan(&p).is_err());
+        let mut p = plan();
+        p.run_id = "../x".into();
+        assert!(validate_plan(&p).is_err());
+        let mut p = plan();
+        p.artifacts.remove(0);
+        assert!(validate_plan(&p).is_err(), "card-guard is required");
+    }
+
+    #[test]
+    fn base64_roundtrip_and_rfc3339() {
+        for n in [0usize, 1, 2, 3, 57, 58, 1000] {
+            let d: Vec<u8> = (0..n).map(|i| (i * 31 % 256) as u8).collect();
+            assert_eq!(base64_decode(&base64(&d)).unwrap(), d, "{n}");
+        }
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert!(base64_decode("TW!u").is_none());
+        assert_eq!(rfc3339(0.0), "1970-01-01T00:00:00.000Z");
+        // `date -u -d @1793451074` = 2026-10-31T12:51:14Z.
+        assert_eq!(rfc3339(1_793_451_074.5), "2026-10-31T12:51:14.500Z");
+    }
+
+    /// LocalTransport: `bash -s` on the host, proving that the heartbeat lines reach the program the script
+    /// `exec`s (bash reads a piped script byte by byte) and that EOF reaches it after the result.
+    #[test]
+    fn local_bash_stream_delivers_heartbeats_to_the_execd_program() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("bash")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("bash is part of the test harness (V0)");
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        // The stub guard counts heartbeat lines until EOF, then prints its count.
+        stdin
+            .write_all(b"exec sh -c 'n=0; while read l; do n=$((n+1)); [ $n -eq 3 ] && echo got3; done; echo eof-after-$n'\n")
+            .unwrap();
+        for _ in 0..3 {
+            stdin.write_all(b"hb\n").unwrap();
+        }
+        drop(stdin);
+        let out: Vec<String> = stdout.lines().map(|l| l.unwrap()).collect();
+        assert_eq!(out, vec!["got3".to_owned(), "eof-after-3".to_owned()]);
+        assert!(child.wait().unwrap().success());
+    }
+}

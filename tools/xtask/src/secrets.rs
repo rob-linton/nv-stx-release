@@ -7,48 +7,12 @@ use anyhow::Result;
 use regex::Regex;
 use std::path::Path;
 
-/// The deny patterns (name, regex): PEM private keys, kubeconfig `*-data:` and `token:` fields, `client-key-data`,
-/// `password=`, `Authorization` headers, AWS access keys and secret keys, enrollment `device_code`/`user_code`, KMS
-/// officer shares.
-pub const PATTERNS: &[(&str, &str)] = &[
-    ("pem-private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    (
-        "kubeconfig-data",
-        r"(?i)\b[a-z-]*-data:\s*[A-Za-z0-9+/=]{20,}",
-    ),
-    ("token-field", r"(?i)\btoken:\s*\S{8,}"),
-    ("password-assignment", r"(?i)\bpassword\s*[=:]\s*\S+"),
-    ("authorization-header", r"(?i)\bauthorization:\s*\S+"),
-    ("aws-access-key", r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
-    ("aws-secret-key", r"(?i)aws_secret_access_key\s*[=:]"),
-    ("device-code", r"(?i)\bdevice_code\b\s*[=:\x22]"),
-    ("user-code", r"(?i)\buser_code\b\s*[=:\x22]"),
-    ("officer-share", r"(?i)\bofficer[_ -]?share\b\s*[=:\x22]"),
-];
+/// The deny patterns live in `nv-stx-testkit::secrets`, shared with the run publisher (WP-M0-03 part C).
+pub use nv_stx_testkit::secrets::{PATTERNS, scan, scan_with};
 
 /// Compiles every deny pattern; a pattern that does not compile is an error, never a silently skipped check.
 pub fn compiled() -> Result<Vec<(&'static str, Regex)>> {
-    PATTERNS
-        .iter()
-        .map(|(n, p)| Ok((*n, Regex::new(p)?)))
-        .collect()
-}
-
-/// Scans one text; returns (pattern name, line number) hits.
-pub fn scan(text: &str) -> Vec<(&'static str, usize)> {
-    scan_with(&compiled().unwrap_or_default(), text)
-}
-
-fn scan_with(res: &[(&'static str, Regex)], text: &str) -> Vec<(&'static str, usize)> {
-    let mut hits = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        for (n, r) in res {
-            if r.is_match(line) {
-                hits.push((*n, i + 1));
-            }
-        }
-    }
-    hits
+    Ok(nv_stx_testkit::secrets::compiled()?)
 }
 
 /// Entry point: scans `path` (default `evidence/`).

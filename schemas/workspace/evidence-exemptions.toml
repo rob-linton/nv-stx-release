@@ -11,4 +11,4 @@
 path   = "evidence/runs/m0-fsp01-probe-20261101-s1/probe-record.v0.json"
 schema = "nv-stx.m0.fsp01-probe-record.v0"
 reason = "WP-M0-01 read-only fsp01 probe record v0, written before the run-record contract existed (MASTER_PLAN §9.2.6 deliverables, F76)"
-until  = "WP-M0-03 task 1 emits it as an nv-stx.evidence.run.v1 record"
+until  = "permanent: the F76 alternative (WP-M0-03 task 1). A committed record is never rewritten, and the v0 read-only probe had no guarded workload or assertions to re-emit as a v1 run; WP-M0-05 binds the BOM to its digest"
