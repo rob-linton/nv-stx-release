@@ -22,6 +22,7 @@ import sys
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.keywrap import aes_key_wrap_with_padding
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -40,6 +41,8 @@ def ctx(kind, *parts):
 # Field values (the Rust in-module test uses the same documented values).
 A, T, N = b"\xa1" * 16, b"\xb2" * 16, b"\xc3" * 16
 HIER, KEYID, DOM, KEK, WKID = b"\xd4" * 16, b"\xe5" * 16, b"\xf6" * 16, b"\x17" * 16, b"\x28" * 16
+BKID, MEMB, NODE = b"\x39" * 16, b"\x4a" * 16, b"\x5b" * 16
+SKH = hashlib.sha256(b"kms_ref storage key").digest()
 Z = b"\x00" * 16
 u16 = lambda v: struct.pack(">H", v)
 u32 = lambda v: struct.pack(">I", v)
@@ -62,7 +65,24 @@ CONTEXTS = [
     # WorkingKeyWrapContext: authority_id, tenant_id, namespace_id, security_domain_id, purpose u16, working_key_id,
     # working_version u64, kek_key_id, kek_version u64.
     ("working-key-wrap", ctx(0x0302, A, T, N, DOM, u16(0x0102), WKID, u64(13), KEK, u64(11)), 120),
+    # StoreValueContext: authority_id, family u8, reserved u8 (0), storage_key_sha256[32], record_struct_code u16,
+    # record_schema_version u16 (60 B, SEAM-22 OD-KMS-25 closed (a)).
+    ("store-value", ctx(0x0401, A, bytes([0x15, 0]), SKH, u16(0x2205), u16(1)), 60),
+    # BackupSectionContext: authority_id, backup_id, section_kind u16, tenant_id, namespace_id, recovery_generation u64.
+    ("backup-section", ctx(0x0501, A, BKID, u16(2), T, N, u64(3)), 80),
+    # TpmBundleContext: authority_id, member_id, node_id, recovery_generation u64, sek_generation u32.
+    ("tpm-bundle", ctx(0x0601, A, MEMB, NODE, u64(3), u32(5)), 66),
 ]
+
+STORE_SALT = bytes(range(16))
+STORE_NONCE = bytes(range(0xA0, 0xAC))
+
+
+def store_gcm_v1_seal(sek, gen, context, plaintext, salt, nonce):
+    # SEAM-22 §3.6: k = HKDF-SHA-384(ikm = SEK of generation gen, salt, info = StoreValueContext, 32);
+    # AES-256-GCM with AAD = StoreValueContext; 0x01 || gen u32 || salt || nonce || ct || tag.
+    k = HKDF(algorithm=hashes.SHA384(), length=32, salt=salt, info=context).derive(sek)
+    return bytes([1]) + u32(gen) + salt + nonce + AESGCM(k).encrypt(nonce, plaintext, context)
 
 
 def kwp_ctx_v1_wrap(wrapping_key, context, key):
@@ -123,7 +143,17 @@ def render():
         shares = shamir_shares(secret, coeffs, n)
         sh += ["", f"[{name}]", f"k={k}", f"n={n}", f"secret={secret.hex()}",
                f"coefficients={b''.join(coeffs).hex()}", f"shares={','.join(s.hex() for s in shares)}"]
-    return {"kms-kwp-ctx-v1.txt": "\n".join(kwp) + "\n", "shamir-gf256-v1.txt": "\n".join(sh) + "\n"}
+    sv = dict((n, c) for n, c, _ in CONTEXTS)["store-value"]
+    gcm = ["# kms-store-gcm-v1 reference vectors (SEAM-22 §3.6), written by tools/fixture-ref/kms_ref.py.",
+           "# Test inputs only: sek = SHA-256(\"kms_ref sek <name>\"); salt = 00..0f and nonce = a0..ab are fixed here",
+           "# (production draws both at random); plaintext = SHA-256(\"kms_ref store value <name>\") || name."]
+    for name, gen, pt_extra in [("gen1", 1, b"record"), ("gen7-empty", 7, b""), ("gen1-long", 1, bytes(range(256)) * 3)]:
+        sek = h("kms_ref sek " + name)
+        pt = h("kms_ref store value " + name) + pt_extra
+        gcm += ["", f"[{name}]", f"sek={sek.hex()}", f"generation={gen}", f"context={sv.hex()}", f"plaintext={pt.hex()}",
+                f"sealed={store_gcm_v1_seal(sek, gen, sv, pt, STORE_SALT, STORE_NONCE).hex()}"]
+    return {"kms-kwp-ctx-v1.txt": "\n".join(kwp) + "\n", "shamir-gf256-v1.txt": "\n".join(sh) + "\n",
+            "kms-store-gcm-v1.txt": "\n".join(gcm) + "\n"}
 
 
 def main(argv):

@@ -1,13 +1,16 @@
 //! Key hierarchy contexts and KMS-internal wrap constructions (SEAM-22 §3.5, §3.6).
 //!
-//! This slice (WP-M0-16 task 2a) implements:
+//! This module (WP-M0-16 tasks 2a and 2b) implements:
 //!
-//! * the `NXK1` contexts whose field lists and byte counts agree in SEAM-22 §3.6: [`EscrowContext`] (0x0101, 76 B),
-//!   [`SealContext`] (0x0201, 104 B), [`KekWrapContext`] (0x0301, 104 B) and [`WorkingKeyWrapContext`]
-//!   (0x0302, 120 B). StoreValueContext, BackupSectionContext and TpmBundleContext wait for SEAM-22 OD-KMS-25, and so
-//!   does `kms-store-gcm-v1`, which binds StoreValueContext;
+//! * every `NXK1` context of SEAM-22 §3.6: [`EscrowContext`] (0x0101, 76 B), [`SealContext`] (0x0201, 104 B),
+//!   [`KekWrapContext`] (0x0301, 104 B), [`WorkingKeyWrapContext`] (0x0302, 120 B), [`StoreValueContext`] (0x0401,
+//!   60 B), [`BackupSectionContext`] (0x0501, 80 B) and [`TpmBundleContext`] (0x0601, 66 B) (sizes per SEAM-22
+//!   OD-KMS-25, closed (a));
 //! * `kms-kwp-ctx-v1`: `k' = HKDF-SHA-384(salt = "NVSTX-KMS-WRAP-v1", ikm = wrapping key, info = context, L = 32)`,
 //!   then `AES-256-KWP(k', key)` (NIST SP 800-38F with padding), on `aws-lc-rs`;
+//! * `kms-store-gcm-v1` ([`store_seal`], [`store_open`]): per value a random `salt[16]`,
+//!   `k = HKDF-SHA-384(ikm = SEK of generation g, salt, info = StoreValueContext, 32)`, a random `nonce[12]`,
+//!   AES-256-GCM with AAD = StoreValueContext; bytes `0x01 ‖ g u32 ‖ salt ‖ nonce ‖ ct ‖ tag[16]` (49 B overhead);
 //! * commitments: `HMAC-SHA-256(secret, "nvstx-kms-commit-v1" ‖ context)`, compared in constant time.
 //!
 //! Contexts are typed: callers cannot wrap under an arbitrary byte string, and every field of the context is bound
@@ -58,6 +61,12 @@ pub enum NxkKind {
     KekWrap = 0x0301,
     /// 0x0302 WorkingKeyWrapContext.
     WorkingKeyWrap = 0x0302,
+    /// 0x0401 StoreValueContext.
+    StoreValue = 0x0401,
+    /// 0x0501 BackupSectionContext.
+    BackupSection = 0x0501,
+    /// 0x0601 TpmBundleContext.
+    TpmBundle = 0x0601,
 }
 
 /// A typed `NXK1` context: its canonical bytes are the HKDF `info` of `kms-kwp-ctx-v1`.
@@ -278,6 +287,260 @@ impl NxkContext for WorkingKeyWrapContext {
     }
 }
 
+/// 0x0401 StoreValueContext (60 B): `"NXK1"` ‖ kind ‖ authority_id ‖ family u8 ‖ reserved u8 (0) ‖
+/// storage_key_sha256[32] ‖ record_struct_code u16 ‖ record_schema_version u16. Binds one state-store value to its
+/// family, key, record type and schema version (`kms-store-gcm-v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreValueContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// State-store family (SEAM-22 §3.12).
+    pub family: u8,
+    /// SHA-256 of the value's full storage key.
+    pub storage_key_sha256: [u8; 32],
+    /// DM-CBE struct code of the record (`0x22xx`).
+    pub record_struct_code: u16,
+    /// Record schema version.
+    pub record_schema_version: u16,
+}
+
+impl NxkContext for StoreValueContext {
+    const KIND: NxkKind = NxkKind::StoreValue;
+    const LEN: usize = 60;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.push(self.family);
+        // SEAM-22 OD-KMS-25: the reserved byte is always zero.
+        v.push(0);
+        v.extend_from_slice(&self.storage_key_sha256);
+        v.extend_from_slice(&self.record_struct_code.to_be_bytes());
+        v.extend_from_slice(&self.record_schema_version.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0501 BackupSectionContext (80 B): `"NXK1"` ‖ kind ‖ authority_id ‖ backup_id ‖ section_kind u16 ‖ tenant_id ‖
+/// namespace_id ‖ recovery_generation u64 (zero tenant/namespace for authority-level sections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupSectionContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// The KMS backup bundle.
+    pub backup_id: Id16,
+    /// Section kind code (SEAM-22 §3.21).
+    pub section_kind: u16,
+    /// The tenant, or [`Id16::ZERO`].
+    pub tenant_id: Id16,
+    /// The namespace, or [`Id16::ZERO`].
+    pub namespace_id: Id16,
+    /// `RecoveryGeneration`.
+    pub recovery_generation: u64,
+}
+
+impl NxkContext for BackupSectionContext {
+    const KIND: NxkKind = NxkKind::BackupSection;
+    const LEN: usize = 80;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-41: ARR also wraps backup section keys; each is bound to one bundle, section and scope.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.backup_id.0);
+        v.extend_from_slice(&self.section_kind.to_be_bytes());
+        v.extend_from_slice(&self.tenant_id.0);
+        v.extend_from_slice(&self.namespace_id.0);
+        v.extend_from_slice(&self.recovery_generation.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0601 TpmBundleContext (66 B): `"NXK1"` ‖ kind ‖ authority_id ‖ member_id ‖ node_id ‖ recovery_generation u64 ‖
+/// sek_generation u32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpmBundleContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// The KMS member.
+    pub member_id: Id16,
+    /// The card.
+    pub node_id: Id16,
+    /// `RecoveryGeneration`.
+    pub recovery_generation: u64,
+    /// `SekGeneration`.
+    pub sek_generation: u32,
+}
+
+impl NxkContext for TpmBundleContext {
+    const KIND: NxkKind = NxkKind::TpmBundle;
+    const LEN: usize = 66;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.member_id.0);
+        v.extend_from_slice(&self.node_id.0);
+        v.extend_from_slice(&self.recovery_generation.to_be_bytes());
+        v.extend_from_slice(&self.sek_generation.to_be_bytes());
+        v
+    }
+}
+
+/// Version byte of `kms-store-gcm-v1` values.
+pub const STORE_GCM_V1: u8 = 0x01;
+/// Fixed overhead of a `kms-store-gcm-v1` value: version, generation, salt, nonce and tag.
+pub const STORE_GCM_V1_OVERHEAD: usize = 1 + 4 + 16 + 12 + 16;
+
+/// Errors of `kms-store-gcm-v1`. They carry no key material and no plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreGcmError {
+    /// The value's version byte is not `0x01` (rejected, never guessed; SEAM-22 INV-KMS-34).
+    UnknownVersion(u8),
+    /// Shorter than the fixed overhead.
+    Truncated,
+    /// No SEK of the value's generation is available to this member.
+    UnknownSekGeneration(u32),
+    /// The value does not authenticate under this SEK and context.
+    OpenFailed,
+    /// The crypto library or random generator failed.
+    Crypto,
+}
+
+impl fmt::Display for StoreGcmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreGcmError::UnknownVersion(v) => {
+                write!(f, "kms-store-gcm-v1: unknown version {v:#04x}")
+            }
+            StoreGcmError::Truncated => f.write_str("kms-store-gcm-v1: truncated value"),
+            StoreGcmError::UnknownSekGeneration(g) => {
+                write!(f, "kms-store-gcm-v1: no SEK of generation {g}")
+            }
+            StoreGcmError::OpenFailed => f.write_str("kms-store-gcm-v1: authentication failed"),
+            StoreGcmError::Crypto => f.write_str("kms-store-gcm-v1: crypto library error"),
+        }
+    }
+}
+
+impl std::error::Error for StoreGcmError {}
+
+fn store_key(
+    sek: &[u8; KEY_LEN],
+    salt: &[u8; 16],
+    ctx: &[u8],
+) -> Result<Zeroizing<[u8; KEY_LEN]>, StoreGcmError> {
+    // Reading of the seam's §3.6 formula: HKDF-SHA-384(ikm = SEK of the generation, salt = per-value salt,
+    // info = context, L = 32), the argument order kms-kwp-ctx-v1 names explicitly.
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt).extract(sek);
+    let info = [ctx];
+    let okm = prk
+        .expand(&info, Len32)
+        .map_err(|_| StoreGcmError::Crypto)?;
+    let mut k = Zeroizing::new([0u8; KEY_LEN]);
+    okm.fill(k.as_mut_slice())
+        .map_err(|_| StoreGcmError::Crypto)?;
+    Ok(k)
+}
+
+fn store_seal_with(
+    sek: &[u8; KEY_LEN],
+    sek_generation: u32,
+    ctx: &[u8],
+    plaintext: &[u8],
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>, StoreGcmError> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let k = store_key(sek, &salt, ctx)?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, k.as_slice()).map_err(|_| StoreGcmError::Crypto)?,
+    );
+    let mut body = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(ctx),
+        &mut body,
+    )
+    .map_err(|_| StoreGcmError::Crypto)?;
+    let mut out = Vec::with_capacity(STORE_GCM_V1_OVERHEAD.saturating_add(plaintext.len()));
+    out.push(STORE_GCM_V1);
+    out.extend_from_slice(&sek_generation.to_be_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// `kms-store-gcm-v1` seal of one state-store value under the SEK of generation `sek_generation`, bound to `ctx`.
+/// Salt and nonce are fresh from `rng` (the OS-backed `SystemRandom` in production).
+pub fn store_seal(
+    sek: &[u8; KEY_LEN],
+    sek_generation: u32,
+    ctx: &StoreValueContext,
+    plaintext: &[u8],
+    rng: &dyn aws_lc_rs::rand::SecureRandom,
+) -> Result<Vec<u8>, StoreGcmError> {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    rng.fill(&mut salt).map_err(|_| StoreGcmError::Crypto)?;
+    rng.fill(&mut nonce).map_err(|_| StoreGcmError::Crypto)?;
+    store_seal_with(sek, sek_generation, &ctx.encode(), plaintext, salt, nonce)
+}
+
+fn store_open_raw<'a>(
+    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
+    ctx: &[u8],
+    value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let (&version, rest) = value.split_first().ok_or(StoreGcmError::Truncated)?;
+    // SEAM-22 INV-KMS-34: an unknown value version is rejected, never reinterpreted.
+    if version != STORE_GCM_V1 {
+        return Err(StoreGcmError::UnknownVersion(version));
+    }
+    if value.len() < STORE_GCM_V1_OVERHEAD {
+        return Err(StoreGcmError::Truncated);
+    }
+    let (gen_bytes, rest) = rest.split_at(4);
+    let (salt, rest) = rest.split_at(16);
+    let (nonce, sealed) = rest.split_at(12);
+    let mut g = [0u8; 4];
+    g.copy_from_slice(gen_bytes);
+    let generation = u32::from_be_bytes(g);
+    let sek = sek_for(generation).ok_or(StoreGcmError::UnknownSekGeneration(generation))?;
+    let mut s = [0u8; 16];
+    s.copy_from_slice(salt);
+    let mut n = [0u8; 12];
+    n.copy_from_slice(nonce);
+    let k = store_key(sek, &s, ctx)?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, k.as_slice()).map_err(|_| StoreGcmError::Crypto)?,
+    );
+    let mut buf = Zeroizing::new(sealed.to_vec());
+    let len = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(n),
+            Aad::from(ctx),
+            buf.as_mut_slice(),
+        )
+        .map_err(|_| StoreGcmError::OpenFailed)?
+        .len();
+    buf.truncate(len);
+    Ok(buf)
+}
+
+/// `kms-store-gcm-v1` open. `sek_for` returns the SEK of a generation this member holds. Fails unless the version,
+/// generation, SEK, context and every byte of salt, nonce, ciphertext and tag are exactly those sealed.
+pub fn store_open<'a>(
+    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
+    ctx: &StoreValueContext,
+    value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
+    store_open_raw(sek_for, &ctx.encode(), value)
+}
+
 /// Errors of the hierarchy constructions. They carry no key material and no context bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -416,7 +679,11 @@ mod tests {
 
     /// Parses `tests/vectors/kms-kwp-ctx-v1.txt` (written by `tools/fixture-ref/kms_ref.py`).
     fn vectors() -> Vec<std::collections::BTreeMap<String, Vec<u8>>> {
-        let text = include_str!("../tests/vectors/kms-kwp-ctx-v1.txt");
+        parse_vectors(include_str!("../tests/vectors/kms-kwp-ctx-v1.txt"))
+    }
+
+    /// Line-format parser: `[name]` sections of `key=hex` lines; a `generation` value is decimal, stored as u32 BE.
+    fn parse_vectors(text: &str) -> Vec<std::collections::BTreeMap<String, Vec<u8>>> {
         let mut cases = Vec::new();
         let mut cur: Option<std::collections::BTreeMap<String, Vec<u8>>> = None;
         for line in text.lines().map(str::trim) {
@@ -433,6 +700,13 @@ mod tests {
                 continue;
             }
             let (k, v) = line.split_once('=').expect("key=value");
+            if k == "generation" {
+                let g: u32 = v.parse().expect("decimal generation");
+                cur.as_mut()
+                    .expect("section")
+                    .insert(k.to_string(), g.to_be_bytes().to_vec());
+                continue;
+            }
             let bytes = (0..v.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&v[i..i + 2], 16).expect("hex"))
@@ -509,7 +783,106 @@ mod tests {
             ("seal", seal.encode()),
             ("kek-wrap", kek.encode()),
             ("working-key-wrap", wk.encode()),
+            ("store-value", reference_store_value().encode()),
+            (
+                "backup-section",
+                BackupSectionContext {
+                    authority_id: a,
+                    backup_id: Id16([0x39; 16]),
+                    section_kind: 2,
+                    tenant_id: t,
+                    namespace_id: n,
+                    recovery_generation: 3,
+                }
+                .encode(),
+            ),
+            (
+                "tpm-bundle",
+                TpmBundleContext {
+                    authority_id: a,
+                    member_id: Id16([0x4A; 16]),
+                    node_id: Id16([0x5B; 16]),
+                    recovery_generation: 3,
+                    sek_generation: 5,
+                }
+                .encode(),
+            ),
         ]
+    }
+
+    /// The StoreValueContext `kms_ref.py` uses: family 0x15, struct 0x2205, schema 1,
+    /// storage key hash SHA-256("kms_ref storage key").
+    fn reference_store_value() -> StoreValueContext {
+        let mut skh = [0u8; 32];
+        skh.copy_from_slice(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"kms_ref storage key").as_ref(),
+        );
+        StoreValueContext {
+            authority_id: Id16([0xA1; 16]),
+            family: 0x15,
+            storage_key_sha256: skh,
+            record_struct_code: 0x2205,
+            record_schema_version: 1,
+        }
+    }
+
+    #[test]
+    fn kms_store_gcm_v1_matches_reference() {
+        let cases = parse_vectors(include_str!("../tests/vectors/kms-store-gcm-v1.txt"));
+        assert_eq!(cases.len(), 3);
+        let ctx = reference_store_value();
+        let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let nonce: [u8; 12] = core::array::from_fn(|i| 0xA0 + i as u8);
+        for c in &cases {
+            assert_eq!(c["context"], ctx.encode(), "context bytes agree");
+            let sek = key32(&c["sek"]);
+            let generation =
+                u32::from_be_bytes(c["generation"].as_slice().try_into().expect("u32"));
+            // The Rust seal with the reference's fixed salt/nonce equals the reference value byte for byte.
+            let ours = store_seal_with(
+                &sek,
+                generation,
+                &ctx.encode(),
+                &c["plaintext"],
+                salt,
+                nonce,
+            )
+            .expect("seal");
+            assert_eq!(ours, c["sealed"]);
+            // The Rust open recovers the reference plaintext.
+            let opened = store_open(|g| (g == generation).then_some(&sek), &ctx, &c["sealed"])
+                .expect("open");
+            assert_eq!(opened.as_slice(), c["plaintext"].as_slice());
+            // DENY twin: a tampered tag fails.
+            let mut bad = c["sealed"].clone();
+            if let Some(b) = bad.last_mut() {
+                *b ^= 1;
+            }
+            assert_eq!(
+                store_open(|g| (g == generation).then_some(&sek), &ctx, &bad).map(|_| ()),
+                Err(StoreGcmError::OpenFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn aad_ignoring_store_seal_would_be_caught() {
+        // Falsification of the CT-KMS-05 store-gcm flips: with an empty AAD/info the value opens under any context;
+        // bound to the context it does not.
+        let sek = [3u8; 32];
+        let a = reference_store_value().encode();
+        let mut b = a.clone();
+        if let Some(x) = b.last_mut() {
+            *x ^= 1;
+        }
+        let loose = store_seal_with(&sek, 1, &[], b"v", [0; 16], [0; 12]).expect("seal");
+        assert!(store_open_raw(|_| Some(&sek), &[], &loose).is_ok());
+        let bound = store_seal_with(&sek, 1, &a, b"v", [0; 16], [0; 12]).expect("seal");
+        assert!(store_open_raw(|_| Some(&sek), &a, &bound).is_ok());
+        assert_eq!(
+            store_open_raw(|_| Some(&sek), &b, &bound).map(|_| ()),
+            Err(StoreGcmError::OpenFailed)
+        );
     }
 
     #[test]

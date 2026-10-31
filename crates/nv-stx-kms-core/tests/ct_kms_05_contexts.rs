@@ -1,14 +1,17 @@
-//! CT-KMS-05 (partial, WP-M0-16 task 2a): every field of the four implemented `NXK1` contexts binds a
-//! `kms-kwp-ctx-v1` wrap. Each DENY (a changed field, a wrong wrapping key) is paired with the unchanged unwrap
-//! returning the original key bytes. Not covered here: the SEAM-15 `WrapContext v1` pool-DEK construction (SEAM-15)
-//! and `kms-store-gcm-v1` / the three contexts waiting for SEAM-22 OD-KMS-25.
+//! CT-KMS-05 (WP-M0-16 tasks 2a, 2b): every field of every `NXK1` context binds a `kms-kwp-ctx-v1` wrap, and every
+//! field of StoreValueContext plus every byte of a `kms-store-gcm-v1` value binds the store value. Each DENY (a changed
+//! field, a wrong key or generation, a tampered byte, an unknown version) is paired with the unchanged open returning
+//! the original bytes. Not covered here: the SEAM-15 `WrapContext v1` pool-DEK construction (SEAM-15's crate).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::num::NonZeroU32;
 
+use aws_lc_rs::rand::SystemRandom;
 use nv_stx_kms_core::hierarchy::{
-    EscrowContext, EscrowSecret, HierarchyError, Id16, KekWrapContext, NxkContext, SealContext,
-    WorkingKeyWrapContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap, verify_commitment,
+    BackupSectionContext, EscrowContext, EscrowSecret, HierarchyError, Id16, KekWrapContext,
+    NxkContext, STORE_GCM_V1_OVERHEAD, SealContext, StoreGcmError, StoreValueContext,
+    TpmBundleContext, WorkingKeyWrapContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+    store_open, store_seal, verify_commitment,
 };
 
 const WK: [u8; 32] = [0x5A; 32];
@@ -513,4 +516,299 @@ fn ct_kms_05_commitment_detects_wrong_secret() {
         ..c
     };
     assert!(!verify_commitment(&KEY, &other, &com));
+}
+
+fn store_ctx() -> StoreValueContext {
+    StoreValueContext {
+        authority_id: id(1),
+        family: 0x15,
+        storage_key_sha256: [0x77; 32],
+        record_struct_code: 0x2205,
+        record_schema_version: 1,
+    }
+}
+
+#[test]
+fn ct_kms_05_new_context_sizes_and_reserved_byte() {
+    let s = store_ctx().encode();
+    assert_eq!(s.len(), 60);
+    assert_eq!(StoreValueContext::LEN, 60);
+    assert_eq!(&s[..6], b"NXK1\x04\x01");
+    assert_eq!(s[22], 0x15, "family");
+    assert_eq!(s[23], 0, "reserved byte is zero");
+    let b = BackupSectionContext {
+        authority_id: id(1),
+        backup_id: id(2),
+        section_kind: 3,
+        tenant_id: id(4),
+        namespace_id: id(5),
+        recovery_generation: 6,
+    }
+    .encode();
+    assert_eq!((b.len(), BackupSectionContext::LEN), (80, 80));
+    assert_eq!(&b[4..6], &[0x05, 0x01]);
+    let t = TpmBundleContext {
+        authority_id: id(1),
+        member_id: id(2),
+        node_id: id(3),
+        recovery_generation: 4,
+        sek_generation: 5,
+    }
+    .encode();
+    assert_eq!((t.len(), TpmBundleContext::LEN), (66, 66));
+    assert_eq!(&t[4..6], &[0x06, 0x01]);
+}
+
+#[test]
+fn ct_kms_05_store_value_context_fields_bind_the_wrap() {
+    let b = store_ctx();
+    assert_binds(
+        &b,
+        &[
+            (
+                "authority_id",
+                StoreValueContext {
+                    authority_id: id(9),
+                    ..b
+                },
+            ),
+            ("family", StoreValueContext { family: 0x16, ..b }),
+            (
+                "storage_key_sha256",
+                StoreValueContext {
+                    storage_key_sha256: [0x78; 32],
+                    ..b
+                },
+            ),
+            (
+                "record_struct_code",
+                StoreValueContext {
+                    record_struct_code: 0x2206,
+                    ..b
+                },
+            ),
+            (
+                "record_schema_version",
+                StoreValueContext {
+                    record_schema_version: 2,
+                    ..b
+                },
+            ),
+        ],
+    );
+}
+
+#[test]
+fn ct_kms_05_backup_and_tpm_context_fields_bind() {
+    let b = BackupSectionContext {
+        authority_id: id(1),
+        backup_id: id(2),
+        section_kind: 3,
+        tenant_id: id(4),
+        namespace_id: id(5),
+        recovery_generation: 6,
+    };
+    assert_binds(
+        &b,
+        &[
+            (
+                "authority_id",
+                BackupSectionContext {
+                    authority_id: id(9),
+                    ..b
+                },
+            ),
+            (
+                "backup_id",
+                BackupSectionContext {
+                    backup_id: id(9),
+                    ..b
+                },
+            ),
+            (
+                "section_kind",
+                BackupSectionContext {
+                    section_kind: 4,
+                    ..b
+                },
+            ),
+            (
+                "tenant_id",
+                BackupSectionContext {
+                    tenant_id: Id16::ZERO,
+                    ..b
+                },
+            ),
+            (
+                "namespace_id",
+                BackupSectionContext {
+                    namespace_id: Id16::ZERO,
+                    ..b
+                },
+            ),
+            (
+                "recovery_generation",
+                BackupSectionContext {
+                    recovery_generation: 7,
+                    ..b
+                },
+            ),
+        ],
+    );
+    let t = TpmBundleContext {
+        authority_id: id(1),
+        member_id: id(2),
+        node_id: id(3),
+        recovery_generation: 4,
+        sek_generation: 5,
+    };
+    assert_binds(
+        &t,
+        &[
+            (
+                "authority_id",
+                TpmBundleContext {
+                    authority_id: id(9),
+                    ..t
+                },
+            ),
+            (
+                "member_id",
+                TpmBundleContext {
+                    member_id: id(9),
+                    ..t
+                },
+            ),
+            (
+                "node_id",
+                TpmBundleContext {
+                    node_id: id(9),
+                    ..t
+                },
+            ),
+            (
+                "recovery_generation",
+                TpmBundleContext {
+                    recovery_generation: 5,
+                    ..t
+                },
+            ),
+            (
+                "sek_generation",
+                TpmBundleContext {
+                    sek_generation: 6,
+                    ..t
+                },
+            ),
+        ],
+    );
+}
+
+#[test]
+fn ct_kms_05_store_gcm_v1_binds_context_sek_generation_and_every_byte() {
+    let rng = SystemRandom::new();
+    let sek1 = [0x11u8; 32];
+    let sek2 = [0x22u8; 32];
+    let ctx = store_ctx();
+    let pt = b"NamespaceKeyDomainRecord bytes";
+    let v = store_seal(&sek1, 1, &ctx, pt, &rng).unwrap();
+    assert_eq!(v.len(), STORE_GCM_V1_OVERHEAD + pt.len());
+    assert_eq!(v[0], 0x01);
+    assert_eq!(&v[1..5], &1u32.to_be_bytes());
+    let sek_for = |g: u32| match g {
+        1 => Some(&sek1),
+        2 => Some(&sek2),
+        _ => None,
+    };
+    // PRESERVE: the right SEK generation and context open the value.
+    assert_eq!(store_open(sek_for, &ctx, &v).unwrap().as_slice(), pt);
+    // Fresh salt and nonce per value: sealing the same plaintext twice gives different bytes.
+    assert_ne!(store_seal(&sek1, 1, &ctx, pt, &rng).unwrap(), v);
+    // DENY: every context field.
+    for (field, other) in [
+        (
+            "authority_id",
+            StoreValueContext {
+                authority_id: id(9),
+                ..ctx
+            },
+        ),
+        (
+            "family",
+            StoreValueContext {
+                family: 0x16,
+                ..ctx
+            },
+        ),
+        (
+            "storage_key_sha256",
+            StoreValueContext {
+                storage_key_sha256: [0x78; 32],
+                ..ctx
+            },
+        ),
+        (
+            "record_struct_code",
+            StoreValueContext {
+                record_struct_code: 0x2206,
+                ..ctx
+            },
+        ),
+        (
+            "record_schema_version",
+            StoreValueContext {
+                record_schema_version: 2,
+                ..ctx
+            },
+        ),
+    ] {
+        assert_eq!(
+            store_open(sek_for, &other, &v).map(|_| ()),
+            Err(StoreGcmError::OpenFailed),
+            "{field}"
+        );
+    }
+    // DENY: the wrong SEK for the generation, and an unknown generation.
+    assert_eq!(
+        store_open(|_| Some(&sek2), &ctx, &v).map(|_| ()),
+        Err(StoreGcmError::OpenFailed)
+    );
+    let mut gen9 = v.clone();
+    gen9[1..5].copy_from_slice(&9u32.to_be_bytes());
+    assert_eq!(
+        store_open(sek_for, &ctx, &gen9).map(|_| ()),
+        Err(StoreGcmError::UnknownSekGeneration(9))
+    );
+    // A value relabelled to another generation whose SEK exists fails authentication.
+    let mut gen2 = v.clone();
+    gen2[1..5].copy_from_slice(&2u32.to_be_bytes());
+    assert_eq!(
+        store_open(sek_for, &ctx, &gen2).map(|_| ()),
+        Err(StoreGcmError::OpenFailed)
+    );
+    // DENY: one flipped byte anywhere in salt, nonce, ciphertext or tag.
+    for i in 5..v.len() {
+        let mut t = v.clone();
+        t[i] ^= 0x01;
+        assert_eq!(
+            store_open(sek_for, &ctx, &t).map(|_| ()),
+            Err(StoreGcmError::OpenFailed),
+            "byte {i}"
+        );
+    }
+    // DENY: unknown version and truncation (INV-KMS-34).
+    let mut v2 = v.clone();
+    v2[0] = 0x02;
+    assert_eq!(
+        store_open(sek_for, &ctx, &v2).map(|_| ()),
+        Err(StoreGcmError::UnknownVersion(2))
+    );
+    assert_eq!(
+        store_open(sek_for, &ctx, &v[..STORE_GCM_V1_OVERHEAD - 1]).map(|_| ()),
+        Err(StoreGcmError::Truncated)
+    );
+    assert_eq!(
+        store_open(sek_for, &ctx, &[]).map(|_| ()),
+        Err(StoreGcmError::Truncated)
+    );
 }
