@@ -1,0 +1,22 @@
+[package]
+name = "nv-stx-cp-013-placement"
+description = "CP-013 provider (static); implements SEAM-11"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-11"]
+layer          = "provider"
+role           = "provider"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "storage-transport"
+cp             = "CP-013"
+link-mode      = "static"

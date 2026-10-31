@@ -1,0 +1,4 @@
+# SEAM-01 §3.11
+edition      = "2024"
+max_width    = 100
+newline_style = "Unix"

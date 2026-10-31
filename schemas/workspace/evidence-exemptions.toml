@@ -1,0 +1,14 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.2
+#
+# Named `cargo xtask evidence validate` exemptions (SEAM-01 §3.21). Each entry names one committed record by exact
+# path and exact in-band `schema` ID, why it cannot be validated yet and which work package removes the exemption.
+# An exempt record is reported on every run, never silently skipped; a record whose path or schema differs from
+# its entry is validated (and rejected) as usual. Unversioned append-only registry (SEAM-01 §3.18 case (c)); an entry
+# is retired by deleting it in the change that makes the record valid.
+
+[[exempt]]
+path   = "evidence/runs/m0-fsp01-probe-20261101-s1/probe-record.v0.json"
+schema = "nv-stx.m0.fsp01-probe-record.v0"
+reason = "WP-M0-01 read-only fsp01 probe record v0, written before the run-record contract existed (MASTER_PLAN §9.2.6 deliverables, F76)"
+until  = "WP-M0-03 task 1 emits it as an nv-stx.evidence.run.v1 record"

@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-net"
+description = "listener binding, port registry and endpoint resolution (SEAM-12)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-12"]
+seams-consumed = ["SEAM-02", "SEAM-11", "SEAM-13", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-26"]
+layer          = "contract"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

@@ -1,0 +1,200 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.2
+#
+# Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
+# Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
+# Any change here is a SEAM-01 document change in the same commit (SEAM-01 §5, §13).
+
+[layers]                  # every first-party package and its layer (SEAM-01 §3.2)
+L0  = ["nv-stx-errors", "nv-stx-types"]
+L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
+       "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing"]
+L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
+       "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
+       "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk"]
+L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia"]
+L3  = ["nv-stx-kernel"]
+L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
+L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-dedup",
+       "nv-stx-cp-010-compression", "nv-stx-cp-011-crypto-at-rest", "nv-stx-cp-012-ec", "nv-stx-cp-013-placement",
+       "nv-stx-cp-014-xfs-store", "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc",
+       "nv-stx-cp-018-authz", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-cp-021-s3",
+       "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference"]
+L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
+L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
+       "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
+L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
+L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp"]
+T   = ["nv-stx-testkit", "xtask", "nv-stx-scenarios"]
+
+[conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
+"nv-stx-secret-mem"   = { layer = "L1", decision = "SEAM-15 OD-KEY-07 (b)" }
+"nv-stx-provider-abi" = { layer = "L2", decision = "SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 (cdylib)" }
+
+[same-layer]              # complete allowlist [from, to]; check-layers rejects any other edge and any cycle
+L0 = [["nv-stx-types", "nv-stx-errors"]]
+L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
+      ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
+      ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-mgmt-api", "nv-stx-config"]]       # NodeMode, readiness projections (SEAM-17 §3.18.3)
+L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
+      ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # TrustedTime, MonotonicClock
+      ["nv-stx-identity", "nv-stx-net"],
+      ["nv-stx-topology", "nv-stx-identity"], ["nv-stx-topology", "nv-stx-net"],
+      ["nv-stx-admission", "nv-stx-topology"],
+      ["nv-stx-extension-api", "nv-stx-encoded-store"], ["nv-stx-extension-api", "nv-stx-transport"],
+      ["nv-stx-extension-api", "nv-stx-auth"], ["nv-stx-extension-api", "nv-stx-topology"],
+      ["nv-stx-backup", "nv-stx-metadata"], ["nv-stx-backup", "nv-stx-locks"],
+      ["nv-stx-backup", "nv-stx-extension-api"],
+      ["nv-stx-platform", "nv-stx-auth"],
+      ["nv-stx-provider-sdk", "*"], ["nv-stx-provider-abi", "*"]]   # facades: any other L2 contract crate
+# Deliberately absent (SEAM-01 §3.3 "Edges deliberately not listed"; operator decision, 31 October 2026 (D20) working
+# assumptions, open until their co-owners record them):
+#   nv-stx-net -> nv-stx-admission                         SEAM-01 OD-WS-19 default (a) (with SEAM-11/12/21)
+#   nv-stx-net / -transport / -locks -> nv-stx-platform    SEAM-01 OD-WS-20 default (b) = SEAM-26 OD-NVP-19 (b)
+#   nv-stx-metadata -> s3 / auth / locks / admission       SEAM-03 OD-MD-25
+L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"]]
+L5p = [["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt"], ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"]]
+
+[native-providers]        # L5 packages that may depend on L2n nv-stx-nvidia (never on nv-stx-nvidia-sys)
+"nv-stx-cp-015-nvidia-transport" = "device contexts, transport, RegistrableMemory in native_mem (SEAM-10 §3.1)"
+"nv-stx-cp-010-compression"      = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+"nv-stx-cp-011-crypto-at-rest"   = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+"nv-stx-cp-012-ec"               = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+
+[kms-providers]           # L5 packages that may depend on L4 nv-stx-kms-core, and only through the listed modules
+"nv-stx-cp-022-kms-adapters" = { modules = ["custody"], reason = "implements CustodyProvider/ProviderOperation (SEAM-22 §3.17); linked only into nv-stx-kms (INV-WS-19)" }
+
+[mint]                    # SEAM-01 §3.5, INV-WS-40: the only dependency edges that may enable a mint feature
+"nv-stx-types/mint-context" = ["nv-stx-kernel"]
+"nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console"]   # never nv-stx-metadata, CP-019 or a provider
+"*/mint"                    = ["nv-stx-kernel"]   # capabilities, buffer leases, fencing tokens
+
+[mint.kinds]              # SEAM-02 OD-DM-17 default (c) (open; D20 working assumption): call-site restriction for
+                          # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes
+"nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]
+"nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
+
+[mint.kind-codes]         # names used at TypedId::generate call sites -> SEAM-02 §3.2 kind code (registry excerpt)
+TenantId = "0x0001"
+NamespaceId = "0x0002"
+BucketId = "0x0003"
+InternalGenerationId = "0x0004"
+UploadId = "0x0005"
+CommitId = "0x0006"
+NodeId = "0x0010"
+RequestId = "0x0016"
+OperationId = "0x0017"
+CredentialId = "0x0018"
+AdmissionId = "0x0019"
+ConsoleBindingId = "0x001A"
+EnrollmentClaimId = "0x001B"
+DevSessionId = "0x001D"
+DebugGrantId = "0x001E"
+InstanceId = "0x002B"
+ConsoleId = "0x00C0"
+DeviceAuthorizationId = "0x00C1"
+DeploymentJobId = "0x00C2"
+DeviceGroupId = "0x00C3"
+PackageSourceId = "0x00C4"
+ChannelSessionId = "0x00C5"
+TransferAuthorizationId = "0x00C6"
+ChallengeId = "0x00E0"
+EvidenceId = "0x00E1"
+ReferenceSetId = "0x00E2"
+AdmissionPolicyId = "0x00E3"
+IssuedCertId = "0x00E4"
+VerifierMemberId = "0x00E5"
+RevocationId = "0x00E6"
+TrustBundleId = "0x00E7"
+EnrollmentGrantId = "0x00E8"
+
+[artifacts]               # first-party edges allowed per L7/L8 artifact: the SEAM-01 §3.6 linkage plan
+"nv-stx-agent"  = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-auth", "nv-stx-identity", "nv-stx-package",
+                   "nv-stx-mgmt-api", "nv-stx-console-proto", "nv-stx-extension-api",  # provider_channel only
+                   "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
+                   "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
+                   "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors"]
+"nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors"]
+                  # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
+"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
+                   "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
+                   "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
+                   "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport"]
+"nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
+                   "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
+                   "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
+                   "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
+                   "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
+                   "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz"]
+"nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
+                   "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
+                   "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]
+"nv-stx-console" = ["nv-stx-runtime", "nv-stx-console-proto", "nv-stx-package", "nv-stx-mgmt-api", "nv-stx-auth",
+                   "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
+"nv-stx-verifier" = ["nv-stx-runtime", "nv-stx-identity", "nv-stx-mgmt-api", "nv-stx-net", "nv-stx-telemetry",
+                   "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
+"nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
+"nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config"]
+"nv-stx-pdk-mcp" = ["nv-stx-mgmt-api", "nv-stx-config"]
+
+[kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable
+"nv-stx-agent"   = []                      # default only (authority, audit, admission)
+"nv-stx-kms"     = []
+"nv-stx-lb"      = ["keys", "buffers"]
+"nv-stx-storage" = ["object", "keys", "buffers"]
+
+[core-only]               # INV-WS-09: artifacts of the core-only package
+packages = ["nv-stx-agent", "nv-stxctl"]
+bins     = ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"]
+
+# The forbidden-edge table of SEAM-01 §3.3 in machine form. `to` entries are package names (first-party or
+# third-party); a trailing `*` matches a prefix. `transitive = true` checks the first-party normal-dependency closure
+# and the direct third-party dependencies of every crate in it (cargo-deny `wrappers` cover the full third-party graph).
+[[forbidden]]
+rule = "INV-WS-08"
+from = ["nv-stx-kernel"]
+to = ["nv-stx-cp-*", "nv-stx-authn-reference", "tikv-client", "hyper", "http", "quick-xml", "xml-rs", "roxmltree",
+      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-object-io", "nv-stx-extension"]
+transitive = true
+
+[[forbidden]]
+rule = "INV-WS-09"
+from = ["nv-stx-agent", "nv-stxctl"]
+to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-kms-core", "tikv-client",
+      "nv-stx-object-io", "nv-stx-extension"]
+transitive = true
+
+[[forbidden]]
+rule = "INV-WS-19"
+from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-verifier"]
+to = ["nv-stx-kms-core", "nv-stx-cp-022-kms-adapters", "cryptoki"]
+transitive = true
+
+[[forbidden]]
+rule = "INV-WS-07"
+from = ["nv-stx-auth"]
+to = ["nv-stx-identity", "nv-stx-net", "nv-stx-transport", "nv-stx-locks"]
+transitive = true
+
+[[forbidden]]
+rule = "INV-WS-18"
+from = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
+to = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
+transitive = false
+
+[[forbidden]]
+rule = "INV-WS-07"         # L0-L1 crates: no async runtime or sockets (CT-WS-24)
+from = ["@L0", "@L1"]
+to = ["tokio", "tokio-*", "hyper", "hyper-*", "mio", "socket2", "async-std", "reqwest", "axum", "tonic"]
+transitive = false
+except = ["nv-stx-mgmt-api"]   # feature `client` is the listed I/O exception (SEAM-01 §3.2)
+
+[[forbidden]]
+rule = "INV-WS-35/INV-WS-42"   # baseline artifacts: no mandatory AI/vector/GPU/TEE stack (also banned in deny.toml)
+from = ["@L7", "@L8"]
+to = ["qdrant-client", "faiss", "hnsw_rs", "candle-core", "ort", "tch", "cudarc", "llama-cpp-2",
+      "sgx_tstd", "sev", "tdx-guest"]
+transitive = true

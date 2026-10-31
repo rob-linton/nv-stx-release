@@ -1,0 +1,53 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.2
+#
+# Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
+# every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
+# script is in [build-scripts]; every proc-macro is in [proc-macros]; every package with a `links` key or a bundled
+# native library is in [native]; a [tool] crate is never a direct dependency of a crate outside L8/T, and an L0 crate
+# depends only on serde, thiserror, bytes and [pure]. Adopted versions are at least 14 days old. Unversioned
+# append-only registry (SEAM-01 §3.18 case (c)); a new entry is reviewed with the PR that adds the dependency.
+
+[pure]          # no build script, no unsafe, no I/O: allowed in L0 (besides serde, thiserror, bytes)
+crates = []
+
+[library]       # general dependencies of L1-L7 product crates (and their transitive dependencies)
+crates = [
+  "aws-lc-rs", "aws-lc-sys", "zeroize",
+  # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact)
+  "cc", "cmake", "dunce", "find-msvc-tools", "fs_extra", "jobserver", "libc", "pkg-config", "shlex",
+  "getrandom", "r-efi", "cfg-if",
+  # pinned in [workspace.dependencies], not yet in Cargo.lock: nv-stx-kms-core consensus/state (OD-KMS-02) and the
+  # async runtime (OD-WS-11); their transitive crates are classified by the PR that adds them to the graph
+  "openraft", "redb", "tokio",
+]
+
+[service]       # HTTP server, supervision and signal-handling crates of the L7 services
+crates = []
+
+[tool]          # tools/xtask and L8 workstation tools only (never a direct dependency of a product crate)
+crates = [
+  "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr",
+  "serde_json", "itoa", "zmij", "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
+  "const-oid", "cpufeatures", "toml", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
+  "indexmap", "hashbrown", "equivalent",
+  # serde and its derive are used by tools today; L0 may also use them (SEAM-01 §3.3 L0 row)
+  "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
+]
+
+[build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
+crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "serde", "serde_core",
+          "serde_json", "zmij"]
+
+[proc-macros]
+crates = ["serde_derive"]
+
+[native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
+"aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }
+"aws-lc-rs"  = { library = "Rust bindings over aws-lc-sys (no separate native library)", links = "aws_lc_rs_1_18_2_sys", source = "crates.io aws-lc-rs 1.18.2" }
+
+[first-party]   # crates no first-party manifest or source may name directly (they may still arrive transitively)
+banned-direct = [
+  # operator ruling, 1 November 2026: "only allow ring in third party packages, dont use it yourself" (OD-WS-15)
+  "ring",
+]

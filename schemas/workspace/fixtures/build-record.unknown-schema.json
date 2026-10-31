@@ -1,0 +1,5 @@
+{
+  "schema": "nv-stx.workspace.build-record.v9",
+  "artifact": "nv-stx-agent",
+  "package": "nv-stx-agent"
+}

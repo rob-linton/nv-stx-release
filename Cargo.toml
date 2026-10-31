@@ -1,0 +1,176 @@
+# nv-stx workspace root (SEAM-01 §3.7). Contract: PLANS/architecture/seams/SEAM-01-workspace-crates.md.
+# Adding, splitting or retiring a crate is a reviewed root change that also updates
+# schemas/workspace/layers.toml and SEAM-01 §3.1-§3.2 (SEAM-01 §13).
+[workspace]
+resolver = "3"
+members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are nested workspaces
+  # L0 base
+  "crates/nv-stx-errors", "crates/nv-stx-types",
+  # L1 codecs and schemas
+  "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
+  "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
+  # L2 contracts (nv-stx-secret-mem and nv-stx-provider-abi are conditional and not created: SEAM-15 OD-KEY-07,
+  # SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03)
+  "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
+  "crates/nv-stx-transport", "crates/nv-stx-topology", "crates/nv-stx-net", "crates/nv-stx-identity",
+  "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission", "crates/nv-stx-extension-api",
+  "crates/nv-stx-package", "crates/nv-stx-backup", "crates/nv-stx-platform", "crates/nv-stx-provider-sdk",
+  # L2n native
+  "crates/nv-stx-nvidia-sys", "crates/nv-stx-nvidia",
+  # L3 kernel, L4 engines and hosts
+  "crates/nv-stx-kernel",
+  "crates/nv-stx-object-io", "crates/nv-stx-extension", "crates/nv-stx-runtime", "crates/nv-stx-kms-core",
+  # L5p plugin SDK
+  "crates/nv-stx-plugin-sdk", "crates/nv-stx-plugin-sdk-rt", "crates/nv-stx-plugin-sdk-macros",
+  # T
+  "crates/nv-stx-testkit",
+  # L7 services
+  "services/nv-stx-agent", "services/nv-stx-lb", "services/nv-stx-storage", "services/nv-stx-kms",
+  "services/nv-stx-console", "services/nv-stx-verifier",
+  # L5 providers
+  "providers/cp-005-backup", "providers/cp-006-telemetry-export", "providers/cp-009-dedup",
+  "providers/cp-010-compression", "providers/cp-011-crypto-at-rest", "providers/cp-012-ec",
+  "providers/cp-013-placement", "providers/cp-014-xfs-store", "providers/cp-015-nvidia-transport",
+  "providers/cp-016-repair", "providers/cp-017-gc", "providers/cp-018-authz", "providers/cp-019-tikv-metadata",
+  "providers/cp-020-rack-telemetry", "providers/cp-021-s3", "providers/cp-022-kms-adapters",
+  "providers/cp-023-admin", "providers/authn-reference",
+  # L8 tools, T build/test tools
+  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask",
+  "tests/scenarios",
+]
+exclude = ["plugins", "fuzz"]          # nested workspaces (OD-WS-05 default (a); cargo-fuzz needs nightly)
+
+[workspace.package]
+version      = "0.1.0"                 # internal crates share one version; SDK crates override (SEAM-01 §5)
+edition      = "2024"
+rust-version = "1.98"                  # equal to rust-toolchain.toml 1.98.1 (OD-WS-01, closed)
+publish      = false
+
+[workspace.dependencies]
+# first-party (exact pins: internal crates are only ever consumed by a matching build, SEAM-01 §5)
+nv-stx-errors                  = { path = "crates/nv-stx-errors", version = "=0.1.0" }
+nv-stx-types                   = { path = "crates/nv-stx-types", version = "=0.1.0" }
+nv-stx-format                  = { path = "crates/nv-stx-format", version = "=0.1.0" }
+nv-stx-rpc                     = { path = "crates/nv-stx-rpc", version = "=0.1.0" }
+nv-stx-kms-proto               = { path = "crates/nv-stx-kms-proto", version = "=0.1.0" }
+nv-stx-console-proto           = { path = "crates/nv-stx-console-proto", version = "=0.1.0" }
+nv-stx-telemetry               = { path = "crates/nv-stx-telemetry", version = "=0.1.0" }
+nv-stx-config                  = { path = "crates/nv-stx-config", version = "=0.1.0" }
+nv-stx-billing                 = { path = "crates/nv-stx-billing", version = "=0.1.0" }
+nv-stx-mgmt-api                = { path = "crates/nv-stx-mgmt-api", version = "=0.1.0" }
+nv-stx-metadata                = { path = "crates/nv-stx-metadata", version = "=0.1.0" }
+nv-stx-encoded-store           = { path = "crates/nv-stx-encoded-store", version = "=0.1.0" }
+nv-stx-locks                   = { path = "crates/nv-stx-locks", version = "=0.1.0" }
+nv-stx-s3                      = { path = "crates/nv-stx-s3", version = "=0.1.0" }
+nv-stx-topology                = { path = "crates/nv-stx-topology", version = "=0.1.0" }
+nv-stx-net                     = { path = "crates/nv-stx-net", version = "=0.1.0" }
+nv-stx-auth                    = { path = "crates/nv-stx-auth", version = "=0.1.0" }
+nv-stx-kms-client              = { path = "crates/nv-stx-kms-client", version = "=0.1.0" }
+nv-stx-admission               = { path = "crates/nv-stx-admission", version = "=0.1.0" }
+nv-stx-extension-api           = { path = "crates/nv-stx-extension-api", version = "=0.1.0" }
+nv-stx-backup                  = { path = "crates/nv-stx-backup", version = "=0.1.0" }
+nv-stx-platform                = { path = "crates/nv-stx-platform", version = "=0.1.0" }
+nv-stx-transport               = { path = "crates/nv-stx-transport", version = "=0.1.0" }
+nv-stx-identity                = { path = "crates/nv-stx-identity", version = "=0.1.0" }
+nv-stx-package                 = { path = "crates/nv-stx-package", version = "=0.1.0" }
+nv-stx-provider-sdk            = { path = "crates/nv-stx-provider-sdk", version = "=0.1.0" }
+nv-stx-nvidia-sys              = { path = "crates/nv-stx-nvidia-sys", version = "=0.1.0" }
+nv-stx-nvidia                  = { path = "crates/nv-stx-nvidia", version = "=0.1.0" }
+nv-stx-kernel                  = { path = "crates/nv-stx-kernel", version = "=0.1.0" }
+nv-stx-object-io               = { path = "crates/nv-stx-object-io", version = "=0.1.0" }
+nv-stx-extension               = { path = "crates/nv-stx-extension", version = "=0.1.0" }
+nv-stx-runtime                 = { path = "crates/nv-stx-runtime", version = "=0.1.0" }
+nv-stx-kms-core                = { path = "crates/nv-stx-kms-core", version = "=0.1.0" }
+nv-stx-plugin-sdk              = { path = "crates/nv-stx-plugin-sdk", version = "=0.1.0" }
+nv-stx-plugin-sdk-rt           = { path = "crates/nv-stx-plugin-sdk-rt", version = "=0.1.0" }
+nv-stx-plugin-sdk-macros       = { path = "crates/nv-stx-plugin-sdk-macros", version = "=0.1.0" }
+nv-stx-testkit                 = { path = "crates/nv-stx-testkit", version = "=0.1.0" }
+nv-stx-cp-005-backup           = { path = "providers/cp-005-backup", version = "=0.1.0" }
+nv-stx-cp-006-telemetry-export = { path = "providers/cp-006-telemetry-export", version = "=0.1.0" }
+nv-stx-cp-009-dedup            = { path = "providers/cp-009-dedup", version = "=0.1.0" }
+nv-stx-cp-010-compression      = { path = "providers/cp-010-compression", version = "=0.1.0" }
+nv-stx-cp-011-crypto-at-rest   = { path = "providers/cp-011-crypto-at-rest", version = "=0.1.0" }
+nv-stx-cp-012-ec               = { path = "providers/cp-012-ec", version = "=0.1.0" }
+nv-stx-cp-013-placement        = { path = "providers/cp-013-placement", version = "=0.1.0" }
+nv-stx-cp-014-xfs-store        = { path = "providers/cp-014-xfs-store", version = "=0.1.0" }
+nv-stx-cp-015-nvidia-transport = { path = "providers/cp-015-nvidia-transport", version = "=0.1.0" }
+nv-stx-cp-016-repair           = { path = "providers/cp-016-repair", version = "=0.1.0" }
+nv-stx-cp-017-gc               = { path = "providers/cp-017-gc", version = "=0.1.0" }
+nv-stx-cp-018-authz            = { path = "providers/cp-018-authz", version = "=0.1.0" }
+nv-stx-cp-019-tikv-metadata    = { path = "providers/cp-019-tikv-metadata", version = "=0.1.0" }
+nv-stx-cp-020-rack-telemetry   = { path = "providers/cp-020-rack-telemetry", version = "=0.1.0" }
+nv-stx-cp-021-s3               = { path = "providers/cp-021-s3", version = "=0.1.0" }
+nv-stx-cp-022-kms-adapters     = { path = "providers/cp-022-kms-adapters", version = "=0.1.0" }
+nv-stx-cp-023-admin            = { path = "providers/cp-023-admin", version = "=0.1.0" }
+nv-stx-authn-reference         = { path = "providers/authn-reference", version = "=0.1.0" }
+
+# third-party. Every adopted version is at least 14 days old (INV-WS-38, `cargo xtask check-deps`) and classified
+# in schemas/workspace/dependency-policy.toml. Security-critical crates use exact "=" pins.
+# Crypto and TLS pins and feature sets from the WP-M0-10 notes (PLANS/implementation/notes/
+# WP-M0-10-crypto-tls-pins-and-test-plan.md §1, §1.1). aws-lc-rs is the primary crypto provider and rustls uses it
+# (MVP §10 L720); `ring` is allowed (operator ruling, 1 November 2026: not a FIPS-certified project; SEAM-01
+# OD-WS-15 closed) but no nv-stx crate selects it. Crates not used by any member yet do not enter Cargo.lock.
+aws-lc-rs     = { version = "=1.18.2", default-features = false, features = ["aws-lc-sys", "alloc"] }
+rustls        = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }   # security floor (RUSTSEC-2026-0349)
+rustls-webpki = { version = "=0.103.15", default-features = false, features = ["std", "aws-lc-rs"] }  # -> =0.103.16 on/after 2026-11-03 (RUSTSEC-2026-0382)
+tokio-rustls  = { version = "=0.26.6", default-features = false }
+cryptoki      = { version = "=0.12.1" }                                                               # CP-022 only (deny.toml wrappers; MVP §10 L734)
+argon2        = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+# KMS consensus/state store under test (SEAM-22 OD-KMS-02 fallback (b); PLANS/implementation/notes/
+# OD-KMS-02-consensus-library-evidence.md §3): nv-stx-kms-core only; licence allowances land with the PR that adds
+# them to the graph. tokio is held at 1.53.3 until 1.54.1 clears the 14-day quarantine (2026-11-04).
+openraft      = { version = "=0.9.25" }
+redb          = { version = "=4.4.0" }
+tokio         = { version = "=1.53.3", default-features = false }
+# tool-only (xtask, never shipped; SEAM-01 §3.3 T row)
+anyhow      = "1.0.104"
+regex       = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+serde       = { version = "1.0.229", features = ["derive"] }
+serde_json  = "1.0.154"
+sha2        = "0.11.1"
+toml        = "1.1.8"
+object      = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+
+[workspace.lints.rust]
+unsafe_code            = "deny"        # crate roots add #![forbid(unsafe_code)] unless allowlisted (SEAM-01 §3.10)
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms       = { level = "deny", priority = -1 }
+unreachable_pub        = "warn"
+unused_must_use        = "deny"
+unexpected_cfgs        = { level = "deny", check-cfg = ["cfg(fuzzing)"] }   # set by cargo-fuzz for fuzz/ targets
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks    = "deny"   # every unsafe block has // SAFETY: (MVP §4 L292)
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc            = "deny"
+unwrap_used                   = "deny"   # allowed in tests via clippy.toml
+expect_used                   = "deny"
+panic                         = "deny"
+todo                          = "deny"
+unimplemented                 = "deny"
+dbg_macro                     = "deny"
+print_stdout                  = "deny"   # libraries log through nv-stx-telemetry; tools allow locally
+print_stderr                  = "deny"
+await_holding_lock            = "deny"
+mem_forget                    = "deny"
+large_futures                 = "warn"
+
+[profile.dev]
+opt-level = 0
+debug     = "full"
+panic     = "unwind"
+[profile.dev.package."*"]
+opt-level = 2                          # third-party crates (crypto, codecs) stay usable in card debug builds
+
+[profile.release]
+opt-level        = 3
+lto              = "thin"
+codegen-units    = 1                   # determinism and size (OD-WS-13, measured by WP-M0-03 task 7)
+debug            = "full"              # extracted to .debug files by xtask dist (SEAM-01 §3.16)
+strip            = "none"
+panic            = "unwind"            # SEAM-01 OD-WS-07 (a), closed: unwind + fail-stop scopes (§3.12)
+overflow-checks  = true                # untrusted lengths (OD-WS-13)
+incremental      = false
+
+[profile.bench]
+inherits = "release"

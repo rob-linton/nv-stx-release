@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-transport"
+description = "local IPC, TCP/TLS, typed buffers, RegisteredBufferLease and TransferBroker (SEAM-09)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-09"]
+seams-consumed = ["SEAM-02", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
+layer          = "contract"
+role           = "library"
+unsafe-policy  = "restricted"
+unsafe-modules = ["buffer::raw"]
+targets        = ["portable"]
+owner          = "storage-transport"

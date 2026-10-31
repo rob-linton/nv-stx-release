@@ -1,0 +1,24 @@
+[package]
+name = "nv-stx-mgmt-api"
+description = "management and /dev/v1 API types, OpenAPI generation and the generated client (SEAM-17)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+client = []
+dev = []
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-17"]
+seams-consumed = []
+layer          = "codec"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

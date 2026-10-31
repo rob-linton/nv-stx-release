@@ -1,0 +1,221 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.2
+#
+# Seam catalogue (SEAM-01 §3.8; INV-WS-30). `version` equals the seam document's Version row and every owning
+# crate's SEAM_VERSION; a seam version bump changes this entry, the owning crates' constants and every schema header
+# (`x-nv-stx-seam-version`) of that seam in the same commit (SEAM-01 §3.18, §5, §13). Append-only: a new seam is
+# SEAM-27 onwards, never a reused number. Checked by `cargo xtask check-seams` and `check-schemas`.
+
+[[seam]]
+id      = "SEAM-01"
+slug    = "workspace-crates"
+code    = "WS"
+version = "0.2"
+doc     = "PLANS/architecture/seams/SEAM-01-workspace-crates.md"
+skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
+
+[[seam]]
+id      = "SEAM-02"
+slug    = "domain-model"
+code    = "DM"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-02-domain-model.md"
+skill   = ".claude/skills/nv-stx-seam-domain-model/SKILL.md"
+
+[[seam]]
+id      = "SEAM-03"
+slug    = "metadata-store"
+code    = "MD"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-03-metadata-store.md"
+skill   = ".claude/skills/nv-stx-seam-metadata-store/SKILL.md"
+
+[[seam]]
+id      = "SEAM-04"
+slug    = "persistence-format"
+code    = "PF"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-04-persistence-format.md"
+skill   = ".claude/skills/nv-stx-seam-persistence-format/SKILL.md"
+
+[[seam]]
+id      = "SEAM-05"
+slug    = "object-io-protocol"
+code    = "IO"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-05-object-io-protocol.md"
+skill   = ".claude/skills/nv-stx-seam-object-io-protocol/SKILL.md"
+
+[[seam]]
+id      = "SEAM-06"
+slug    = "locking-fencing"
+code    = "LK"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-06-locking-fencing.md"
+skill   = ".claude/skills/nv-stx-seam-locking-fencing/SKILL.md"
+
+[[seam]]
+id      = "SEAM-07"
+slug    = "s3-api"
+code    = "S3"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-07-s3-api.md"
+skill   = ".claude/skills/nv-stx-seam-s3-api/SKILL.md"
+
+[[seam]]
+id      = "SEAM-08"
+slug    = "lb-storage-rpc"
+code    = "RPC"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md"
+skill   = ".claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md"
+
+[[seam]]
+id      = "SEAM-09"
+slug    = "data-transport"
+code    = "TR"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-09-data-transport.md"
+skill   = ".claude/skills/nv-stx-seam-data-transport/SKILL.md"
+
+[[seam]]
+id      = "SEAM-10"
+slug    = "native-ffi"
+code    = "FFI"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-10-native-ffi.md"
+skill   = ".claude/skills/nv-stx-seam-native-ffi/SKILL.md"
+
+[[seam]]
+id      = "SEAM-11"
+slug    = "cluster-topology"
+code    = "TOP"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-11-cluster-topology.md"
+skill   = ".claude/skills/nv-stx-seam-cluster-topology/SKILL.md"
+
+[[seam]]
+id      = "SEAM-12"
+slug    = "network-topology"
+code    = "NET"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-12-network-topology.md"
+skill   = ".claude/skills/nv-stx-seam-network-topology/SKILL.md"
+
+[[seam]]
+id      = "SEAM-13"
+slug    = "service-identity"
+code    = "ID"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-13-service-identity.md"
+skill   = ".claude/skills/nv-stx-seam-service-identity/SKILL.md"
+
+[[seam]]
+id      = "SEAM-14"
+slug    = "authn-authz"
+code    = "AUZ"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-14-authn-authz.md"
+skill   = ".claude/skills/nv-stx-seam-authn-authz/SKILL.md"
+
+[[seam]]
+id      = "SEAM-15"
+slug    = "key-provider"
+code    = "KEY"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-15-key-provider.md"
+skill   = ".claude/skills/nv-stx-seam-key-provider/SKILL.md"
+
+[[seam]]
+id      = "SEAM-16"
+slug    = "plugin-extension"
+code    = "EXT"
+version = "0.2"
+doc     = "PLANS/architecture/seams/SEAM-16-plugin-extension.md"
+skill   = ".claude/skills/nv-stx-seam-plugin-extension/SKILL.md"
+
+[[seam]]
+id      = "SEAM-17"
+slug    = "management-api"
+code    = "MGT"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-17-management-api.md"
+skill   = ".claude/skills/nv-stx-seam-management-api/SKILL.md"
+
+[[seam]]
+id      = "SEAM-18"
+slug    = "telemetry-audit"
+code    = "TEL"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-18-telemetry-audit.md"
+skill   = ".claude/skills/nv-stx-seam-telemetry-audit/SKILL.md"
+
+[[seam]]
+id      = "SEAM-19"
+slug    = "deployment-runtime"
+code    = "DEP"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-19-deployment-runtime.md"
+skill   = ".claude/skills/nv-stx-seam-deployment-runtime/SKILL.md"
+
+[[seam]]
+id      = "SEAM-20"
+slug    = "errors-retries"
+code    = "ERR"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-20-errors-retries.md"
+skill   = ".claude/skills/nv-stx-seam-errors-retries/SKILL.md"
+
+[[seam]]
+id      = "SEAM-21"
+slug    = "admission-quotas"
+code    = "ADM"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-21-admission-quotas.md"
+skill   = ".claude/skills/nv-stx-seam-admission-quotas/SKILL.md"
+
+[[seam]]
+id      = "SEAM-22"
+slug    = "kms-service"
+code    = "KMS"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-22-kms-service.md"
+skill   = ".claude/skills/nv-stx-seam-kms-service/SKILL.md"
+
+[[seam]]
+id      = "SEAM-23"
+slug    = "console-distribution"
+code    = "CON"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-23-console-distribution.md"
+skill   = ".claude/skills/nv-stx-seam-console-distribution/SKILL.md"
+
+[[seam]]
+id      = "SEAM-24"
+slug    = "backup-recovery"
+code    = "BAK"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-24-backup-recovery.md"
+skill   = ".claude/skills/nv-stx-seam-backup-recovery/SKILL.md"
+
+[[seam]]
+id      = "SEAM-25"
+slug    = "billing-metering"
+code    = "BIL"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-25-billing-metering.md"
+skill   = ".claude/skills/nv-stx-seam-billing-metering/SKILL.md"
+
+[[seam]]
+id      = "SEAM-26"
+slug    = "nvidia-platform"
+code    = "NVP"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-26-nvidia-platform.md"
+skill   = ".claude/skills/nv-stx-seam-nvidia-platform/SKILL.md"
+
+# Seam-version constants outside an owning crate's SEAM_VERSION (they bump with their seam document).
+[[version-const]]
+seam = "SEAM-22"
+file = "crates/nv-stx-kms-proto/src/admin.rs"
+name = "ADMIN_SEAM_VERSION"     # SEAM-22 §3.1, §5

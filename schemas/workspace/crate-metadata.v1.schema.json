@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/workspace/crate-metadata.v1.schema.json",
+  "title": "[package.metadata.nv-stx] of every first-party crate (SEAM-01 §3.8)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.2",
+  "description": "Unknown keys are rejected. seams-owned is empty for services, providers, plugins, tools and nv-stx-kernel. Checked by `cargo xtask check-seams` (CT-WS-02, CT-WS-34).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seams-owned", "seams-consumed", "layer", "role", "unsafe-policy", "targets", "owner"],
+  "$defs": { "seam": { "type": "string", "pattern": "^SEAM-[0-9]{2}$" } },
+  "properties": {
+    "seams-owned": { "type": "array", "items": { "$ref": "#/$defs/seam" }, "uniqueItems": true },
+    "seams-consumed": { "type": "array", "items": { "$ref": "#/$defs/seam" }, "uniqueItems": true },
+    "layer": { "enum": ["base", "codec", "contract", "native", "kernel", "engine", "provider", "plugin-sdk", "plugin", "service", "tool", "test"] },
+    "role": { "enum": ["library", "service", "provider", "plugin", "tool", "proc-macro", "test-harness", "build-tool"] },
+    "unsafe-policy": { "enum": ["forbid", "restricted", "native"] },
+    "unsafe-modules": { "type": "array", "items": { "type": "string" }, "description": "Non-empty exactly when unsafe-policy is not forbid; equals schemas/workspace/unsafe-allowlist.toml" },
+    "targets": { "type": "array", "minItems": 1, "items": { "enum": ["card", "portable", "ws"] } },
+    "owner": { "enum": ["framework", "processing", "backup", "observability", "codecs", "storage-transport", "identity-metadata", "protocol-key", "admin-billing"] },
+    "cp": { "type": "string", "pattern": "^CP-0(0[1-9]|1[0-9]|2[0-3])$" },
+    "link-mode": { "enum": ["static", "cdylib", "process"] }
+  }
+}

@@ -1,0 +1,12 @@
+# SEAM-01 §3.16. `RUSTFLAGS` in the environment overrides target rustflags; `cargo xtask dist` therefore passes
+# `--config` overrides and never sets RUSTFLAGS.
+[alias]
+xtask = "run --locked --package xtask --"
+
+[target.aarch64-unknown-linux-gnu]
+linker    = "aarch64-linux-gnu-gcc"          # present on both builder images (native jammy arm64 and the x86_64 cross box)
+rustflags = [
+  "-C", "force-frame-pointers=yes",           # perf is present on the card; cost measured in M0 (OD-WS-13)
+  "-C", "link-arg=-Wl,--build-id=sha1",       # symbol matching by build-id (INV-WS-32)
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+]

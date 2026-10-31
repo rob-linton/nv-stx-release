@@ -1,0 +1,38 @@
+# Nested workspace for first-party bucket plugins (SEAM-01 §3.1; OD-WS-05 default (a), decided at DEV-2).
+# Same shape as an independent author's workspace: its own lockfile and toolchain pin, no feature unification with
+# internal crates, and plugins depend only on nv-stx-plugin-sdk and nv-stx-plugin-sdk-macros (INV-WS-17).
+[workspace]
+resolver = "3"
+members = [
+  "cp-001-notifications", "cp-002-inventory", "cp-003-bulk-jobs", "cp-004-lifecycle",
+  "cp-007-validator", "cp-008-derived-output",
+]
+
+[workspace.package]
+edition      = "2024"
+rust-version = "1.98"
+
+[workspace.lints.rust]
+unsafe_code       = "forbid"      # first-party plugins take no unsafe exception (INV-WS-03)
+rust_2018_idioms  = { level = "deny", priority = -1 }
+unused_must_use   = "deny"
+
+[workspace.lints.clippy]
+unwrap_used    = "deny"
+expect_used    = "deny"
+panic          = "deny"
+todo           = "deny"
+unimplemented  = "deny"
+dbg_macro      = "deny"
+print_stdout   = "deny"
+print_stderr   = "deny"
+
+[profile.release]
+opt-level       = 3
+lto             = "thin"
+codegen-units   = 1
+debug           = "full"
+strip           = "none"
+panic           = "unwind"
+overflow-checks = true
+incremental     = false

@@ -3,10 +3,10 @@
 | Field | Value |
 |---|---|
 | What this is | The index of the nv-stx seam documents: which seams exist, who owns them, which nv-stx services and tools take part in each, how they depend on each other, how they change, and which decisions are still open |
-| Date | 31 October 2026 |
-| Seams | 26 (SEAM-01 to SEAM-26), all drafts for the M0 freeze: SEAM-16 at version 0.2, every other seam at 0.1 (section 3) |
+| Date | 1 November 2026 |
+| Seams | 26 (SEAM-01 to SEAM-26), all drafts for the M0 freeze: SEAM-01 (WP-M0-02) and SEAM-16 (WP-M0-15) at version 0.2, every other seam at 0.1 (section 3) |
 | Router skill | [`.claude/skills/nv-stx-seams/SKILL.md`](../../../.claude/skills/nv-stx-seams/SKILL.md) |
-| Open decisions | 618 recorded across the seams: 565 open, 52 closed in draft, 1 retired (section 9; 447 of the open ones decide by M0, 118 later; recounted from every document's §12 after the operator decisions of 31 October 2026, which closed 17) |
+| Open decisions | 618 recorded across the seams: 555 open, 62 closed in draft, 1 retired (section 9; 437 of the open ones decide by M0, 118 later; recounted from every document's §12 on 1 November 2026, after the operator decisions of 31 October 2026 closed 17 and WP-M0-02 closed 10 SEAM-01 decisions, OD-WS-15 by operator ruling of 1 November 2026) |
 | Operator decisions | D1-D24 of 31 October 2026 in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) are authoritative; how D24 (one card, 1 TB NVMe development storage) reads in every seam is in section 1 |
 | Authority | Each seam document is the contract for its seam. This README summarises them; where it disagrees with a seam document, the seam document wins, and the architecture (`PLANS/architecture/*.md`) wins over both |
 
@@ -159,7 +159,7 @@ another seam owns, or only contributes rows to, is listed under its owner. All s
 
 | ID | Title | Owning crates | Main schemas (header "Machine-readable schemas") | Main consumers | Guarding skill | Version | Status | Open decisions |
 |---|---|---|---|---|---|---|---|---|
-| [SEAM-01](SEAM-01-workspace-crates.md) (WS) | Rust workspace and crate boundaries | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask`; conventions of `crates/nv-stx-testkit`, `tests/scenarios`, `tests/benchmarks`; `fuzz/` and `plugins/` nested-workspace roots (layout only); `evidence/` | `schemas/workspace/`, `schemas/evidence/` | Every crate, service and tool (manifests, lints, layering, evidence); SEAM-19 packaging (build records) | [`nv-stx-seam-workspace-crates`](../../../.claude/skills/nv-stx-seam-workspace-crates/SKILL.md) | 0.1 | Draft for M0 freeze | 20 (20 open) |
+| [SEAM-01](SEAM-01-workspace-crates.md) (WS) | Rust workspace and crate boundaries | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask`; conventions of `crates/nv-stx-testkit`, `tests/scenarios`, `tests/benchmarks`; `fuzz/` and `plugins/` nested-workspace roots (layout only); `evidence/` | `schemas/workspace/`, `schemas/evidence/` | Every crate, service and tool (manifests, lints, layering, evidence); SEAM-19 packaging (build records) | [`nv-stx-seam-workspace-crates`](../../../.claude/skills/nv-stx-seam-workspace-crates/SKILL.md) | 0.2 | Draft for M0 freeze | 20 (10 open) |
 | [SEAM-02](SEAM-02-domain-model.md) (DM) | Domain identities and core data model | `nv-stx-types` | `schemas/records/dm/`, `schemas/openapi/components/dm.v1.json` | Every crate; kernel mints IDs and `RequestContext`; nv-stx-lb, nv-stx-storage, nv-stx-kms, nv-stx-agent, nv-stx-console, nv-stx-verifier | [`nv-stx-seam-domain-model`](../../../.claude/skills/nv-stx-seam-domain-model/SKILL.md) | 0.1 | Draft for M0 freeze | 21 (20 open) |
 | [SEAM-03](SEAM-03-metadata-store.md) (MD) | Metadata database (TiKV/PD) and MetadataAuthority | `nv-stx-metadata`; implementing: `providers/cp-019-tikv-metadata` | `schemas/records/md/`, `schemas/rpc/md-lb-adapter.v1.proto`, `schemas/errors/md.v1.toml` | nv-stx-storage kernel; nv-stx-lb (adapter); nv-stx-agent routes and CP-023 (broker reached through `storage.broker.local` with SEAM-03's broker protocol, OD-NET-23, OD-MD-09; not `nvrpc/1`, OD-RPC-18 (b)); extension host (`ScopedCatalog`); CP-005, CP-006 outbox consumers | [`nv-stx-seam-metadata-store`](../../../.claude/skills/nv-stx-seam-metadata-store/SKILL.md) | 0.1 | Draft for M0 freeze | 26 (22 open) |
 | [SEAM-04](SEAM-04-persistence-format.md) (PF) | On-disk XFS layout, record framing and EncodedStore | `nv-stx-format`, `nv-stx-encoded-store`; implementing: `providers/cp-014-xfs-store` | `schemas/formats/pf-*`, `schemas/formats/fixtures/pf/`, `schemas/records/pf-durability-receipt.v1.toml` | nv-stx-storage kernel and CP-009..CP-017 providers; nv-stx-agent (pools); CP-005; MD (locators, manifest pages) | [`nv-stx-seam-persistence-format`](../../../.claude/skills/nv-stx-seam-persistence-format/SKILL.md) | 0.1 | Draft for M0 freeze | 21 (17 open, 1 retired) |
@@ -186,9 +186,10 @@ another seam owns, or only contributes rows to, is listed under its owner. All s
 | [SEAM-25](SEAM-25-billing-metering.md) (BIL) | Billing, metering and rating ledger (CP-023) | `nv-stx-billing`; implementing: `providers/cp-023-admin/src/billing` | `schemas/records/bil/`, `schemas/errors/bil.v1.toml` | CP-023 (billing domain); nv-stx-storage kernel (evidence); nv-stx-lb (request and byte counters); extension broker (plugin-work counters); nv-stx-agent (routing) | [`nv-stx-seam-billing-metering`](../../../.claude/skills/nv-stx-seam-billing-metering/SKILL.md) | 0.1 | Draft for M0 freeze | 24 (22 open) |
 | [SEAM-26](SEAM-26-nvidia-platform.md) (NVP) | NVIDIA platform software integration and resource ownership | `nv-stx-platform`; `services/nv-stx-agent/src/platform`; implementing: `providers/nvi-NN-<name>`. The shared types `ResourceOwnerRef` and `ClockQualityObservation` are declared in `nv-stx-types` (SEAM-02 §3.7a; OD-NVP-19 (b) = OD-WS-20 (b)) | `schemas/records/nvp/`, `schemas/rpc/nvp/`, `schemas/formats/nvp/`, `schemas/openapi/nvp-*.json`, `schemas/errors/nvp.v1.toml` | nv-stx-agent (ownership registry, adapter supervision); `nv-stx-provider@nvi-*`; nv-stx-helper/updater; nv-stx-storage (CP-014/CP-015 claims, trusted time); nv-stx-lb; nv-stx-kms; nv-stx-verifier; CP-006, CP-020, CP-023; L0-L2 crates (`nv-stx-net`, `-transport`, `-locks`, `-config`) through the `nv-stx-types` declarations | [`nv-stx-seam-nvidia-platform`](../../../.claude/skills/nv-stx-seam-nvidia-platform/SKILL.md) | 0.1 | Draft for M0 freeze | 20 (20 open) |
 
-A machine-readable mirror of this table is proposed as `schemas/workspace/seam-catalogue.toml` (SEAM-01
-§3.8), checked by `cargo xtask check-seams` (SEAM-01 §3.21). Neither exists yet. When they do, the catalogue,
-this table and each document's header must agree.
+A machine-readable mirror of this table is `schemas/workspace/seam-catalogue.toml` (SEAM-01 §3.8), checked by
+`cargo xtask check-seams` (SEAM-01 §3.21); both exist since WP-M0-02 (1 November 2026). The catalogue, this table
+and each document's header must agree: `check-seams` fails when a catalogue version differs from its document's
+Version row or from an owning crate's `SEAM_VERSION`.
 
 ## 4 Seam dependency graph
 
@@ -482,8 +483,9 @@ document gives. The M0 freeze must do one of two things for each decision:
 - close it; or
 - confirm that its recommended default stands as the interim contract until the stated later stage.
 
-"Closed in draft" rows were settled by the cross-seam audit, the cross-seam reconciliation or an operator
-decision of 31 October 2026 (section 1; 17 rows cite D7, D13-D16 or D24) and need only confirmation. A row is counted as closed when its recommended default in the seam document starts
+"Closed in draft" rows were settled by the cross-seam audit, the cross-seam reconciliation, an operator
+decision of 31 October 2026 (section 1; 17 rows cite D7, D13-D16 or D24), WP-M0-02 (9 SEAM-01 rows, with evidence,
+1 November 2026) or the operator ruling of 1 November 2026 on `ring` (OD-WS-15), and need only confirmation. A row is counted as closed when its recommended default in the seam document starts
 with "Closed", "Resolved" or "Decided"; a row whose default closes only part of the question (for example
 OD-PF-01, OD-DM-17, OD-TEL-20) stays open. "Retired" rows were merged into another decision and keep their ID.
 "Open, decide by M0" counts open rows whose decide-by names M0 or the freeze, including "DEV-0 start (operator
@@ -494,7 +496,7 @@ is long, so read the summary table and then only the seams you need.
 
 | Seam | Decisions | Open | Closed in draft | Retired | Open, decide by M0 | Open, decide later (DEV-n, M1-M3, other) |
 |---|---|---|---|---|---|---|
-| [SEAM-01 WS](SEAM-01-workspace-crates.md#12-open-decisions) | 20 | 20 | 0 | 0 | 18 | 2 |
+| [SEAM-01 WS](SEAM-01-workspace-crates.md#12-open-decisions) | 20 | 10 | 10 | 0 | 8 | 2 |
 | [SEAM-02 DM](SEAM-02-domain-model.md#12-open-decisions) | 21 | 20 | 1 | 0 | 18 | 2 |
 | [SEAM-03 MD](SEAM-03-metadata-store.md#12-open-decisions) | 26 | 22 | 4 | 0 | 17 | 5 |
 | [SEAM-04 PF](SEAM-04-persistence-format.md#12-open-decisions) | 21 | 17 | 3 | 1 | 11 | 6 |
@@ -520,7 +522,7 @@ is long, so read the summary table and then only the seams you need.
 | [SEAM-24 BAK](SEAM-24-backup-recovery.md#12-open-decisions) | 24 | 21 | 3 | 0 | 10 | 11 |
 | [SEAM-25 BIL](SEAM-25-billing-metering.md#12-open-decisions) | 24 | 22 | 2 | 0 | 18 | 4 |
 | [SEAM-26 NVP](SEAM-26-nvidia-platform.md#12-open-decisions) | 20 | 20 | 0 | 0 | 19 | 1 |
-| **All** | **618** | **565** | **52** | **1** | **447** | **118** |
+| **All** | **618** | **555** | **62** | **1** | **437** | **118** |
 
 ### SEAM-01 WS: Rust workspace and crate boundaries
 
@@ -528,22 +530,22 @@ Source: [SEAM-01 §12](SEAM-01-workspace-crates.md#12-open-decisions). Skill: `n
 
 | ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
 |---|---|---|---|---|
-| OD-WS-01 | Exact Rust toolchain pin (the architecture leaves precise Rust SDK/ABI and OS dependency versions to M0, MKT §17 L776; MVP §23 L1690) | (b), and the pin must also satisfy the 14-day quarantine; record it in the compatibility BOM | M0 freeze | open |
+| OD-WS-01 | Exact Rust toolchain pin (the architecture leaves precise Rust SDK/ABI and OS dependency versions to M0, MKT §17 L776; MVP §23 L1690) | Closed (1 Nov 2026, WP-M0-02): (b), Rust 1.98.1 (released 2026-09-03), pinned in `rust-toolchain.toml` and `plugins/` | M0 freeze | closed |
 | OD-WS-02 | CPU feature baseline and glibc floor for BF3 and BF4 | (a) until the BF4 SKU is selected and measured; keep GLIBC ≤ 2.35 unless the qualified BF4 OS … | M0 (BF4 SKU selection) | open |
-| OD-WS-03 | Kernel versus object engine split; should the kernel get its own seam | (a), no separate seam; each kernel module cites its owning seam | M0 | open |
+| OD-WS-03 | Kernel versus object engine split; should the kernel get its own seam | Closed (1 Nov 2026, WP-M0-02): (a), no separate seam; kernel L3 and object-io L4 are separate crates | M0 | closed |
 | OD-WS-04 | Provider artifact form, given the requirement that unselected transform packages be "physically absent" (MVP §18 L1342). Tension: option (a) builds … | Mandatory DEV-0 slice (CP-013/014/015/018/019/021) static; optional CP-009..CP-012 as (b), as … | M0 (SEAM-16 measurement) | open |
 | OD-WS-05 | Where first-party plugins live | (a): same shape as an independent author's workspace, no feature unification with internal crates | DEV-2 | open |
-| OD-WS-06 | May `nv-stx-plugin-sdk` depend on internal crates (`nv-stx-types`, `nv-stx-errors`) | (a): SDK semver must not follow internal type churn | M0 | open |
-| OD-WS-07 | Panic strategy | (a) | M0 | open |
-| OD-WS-08 | Crate homes for SEAM-24/25/26 contracts | §3.1 names; if a seam document chose another name, align in the second-merged change | M0 | open |
+| OD-WS-06 | May `nv-stx-plugin-sdk` depend on internal crates (`nv-stx-types`, `nv-stx-errors`) | Closed (1 Nov 2026, WP-M0-02): (a); the SDK depends only on `-rt`/`-macros`, enforced by `check-layers` | M0 | closed |
+| OD-WS-07 | Panic strategy | Closed (1 Nov 2026, WP-M0-02): (a); `nv-stx-runtime` panic policy implemented, CT-WS-22 passing | M0 | closed |
+| OD-WS-08 | Crate homes for SEAM-24/25/26 contracts | Closed (1 Nov 2026, WP-M0-02): §3.1 names `nv-stx-backup`, `nv-stx-billing`, `nv-stx-platform` | M0 | closed |
 | OD-WS-09 | Production platform of `nv-stx-console` and `nv-stx-verifier` | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console … | M0 (SEAM-19, SEAM-23) | open |
 | OD-WS-10 | Evidence storage, given "keep raw benchmark inputs, software versions and results in the repository" (MVP §18 L1366) | (c): keeps raw results in the repository as MVP §18 L1366 requires; (b) would keep results outside … | DEV-0 | open |
-| OD-WS-11 | Async runtime | (b): L0-L1 runtime-agnostic, tokio pinned for shipped artifacts | M0 | open |
-| OD-WS-12 | Code generation mechanism | (a) | M0 | open |
+| OD-WS-11 | Async runtime | Closed (1 Nov 2026, WP-M0-02): (b); L0-L1 runtime-agnostic (enforced by `check-layers`, CT-WS-24) | M0 | closed |
+| OD-WS-12 | Code generation mechanism | Closed (1 Nov 2026, WP-M0-02): (a); `cargo xtask codegen [--check]` (CT-WS-13) | M0 | closed |
 | OD-WS-13 | Release `overflow-checks`, frame pointers, `codegen-units = 1` | Keep all three unless the M0 measurement shows a cost the performance owners reject | M0 | open |
-| OD-WS-14 | Keep `nv-stx-runtime` as a separate crate | (a) | M0 (SEAM-19) | open |
-| OD-WS-15 | Ban `ring` (and `openssl`) in release graphs | (a), falling back to (b) only with a recorded exception confined by cargo-deny `wrappers` to the … | M0 (with the MVP §6 L395 client pin) | open |
-| OD-WS-16 | Release builder | (b) (ARCH allows both, PDE §5 L105), with native preferred for production releases | M0 | open |
+| OD-WS-14 | Keep `nv-stx-runtime` as a separate crate | Closed (1 Nov 2026, WP-M0-02): (a); `crates/nv-stx-runtime` L4, SEAM-19 | M0 (SEAM-19) | closed |
+| OD-WS-15 | Ban `ring` (and `openssl`) in release graphs | Closed: operator ruling, 1 Nov 2026: `ring` only as a transitive dependency of third-party crates (`deny.toml` wrappers), never named by first-party code; aws-lc-rs the only crypto API; openssl/native-tls banned; INV-WS-11 amended | M0 (with the MVP §6 L395 client pin) | closed |
+| OD-WS-16 | Release builder | Closed (1 Nov 2026, WP-M0-02): (b), native preferred for production; both builders gave the same declared aarch64 payload (CT-WS-29) | M0 | closed |
 | OD-WS-17 | Harness failure versus NO DATA. MVP §18 L1289 classes an unavailable test driver or missing fixture as NO DATA; PDE §6 L133 lists … | (a): satisfies PDE §6 L133's separate reporting and MVP §18 L1289's NO DATA weight; (c) contradicts … | M0 (with SEAM-17 `D/runs`) | open |
 | OD-WS-18 | Build model of `nv-stx-nvidia-sys` (raised by SEAM-10 OD-FFI-18) | (a), adopted in this revision: lb/storage start for raw storage with no NVIDIA library present (PDE … | M0 ABI freeze (with SEAM-10) | open |
 | OD-WS-19 | Pre-authentication budget types and an `nv-stx-net` → `nv-stx-admission` edge. SEAM-21 §3.16 homes `PreAuthBudgets`/`SourceKey` in … | (a): it matches SEAM-11, SEAM-12 §3.19 and SEAM-21 OD-ADM-12 (a) as written and adds no edge … | M0 with SEAM-11, SEAM-12, SEAM-21 | open |
@@ -1333,4 +1335,5 @@ Source: [SEAM-26 §12](SEAM-26-nvidia-platform.md#12-open-decisions). Skill: `nv
 | 0.1 | 31 October 2026 | Cross-seam adjudication (round 3, `ProducerKind` integer encoding): SEAM-18 §3.18 no longer cites SEAM-25 `CounterCheckpoint` as a crate without an `nv-stx-telemetry` edge. `uint32` is the protobuf encoding of the code, and `nv-stx-billing` keeps the SEAM-01 §3.3 L1 edge to `nv-stx-telemetry` for its `ProducerKind` re-export. SEAM-18 §3.3/§11 and SEAM-25 §3.2 now state the edge as listed, and the SEAM-25 skill's drift note is removed. No OD, matrix or graph change; section 9 counts unchanged. |
 | 0.1 | 31 October 2026 | Final resync after the cross-seam convergence (rounds 1-3). Section 9 recounted from every §12 by state: unchanged at 618 decisions (582 open, 35 closed in draft, 1 retired; 464 open decide by M0, 118 later), and every per-seam summary row and section 3 count still matches; the header row now also states the M0/later split. Every section 9 row was compared with its §12 row (same IDs, order and states); abridged cells refreshed where §12 carries more: OD-IO-06 (the 10 s supersession moved into the question; revocation stops windows and terminates), OD-RPC-19 (SEAM-25 still to confirm that a split checkpoint keeps its evidence semantics), OD-MD-26 (count duration measured in M1), OD-KEY-19 and OD-KEY-21 (decide-by names the co-deciding seams), OD-EXT-19 (decide-by adds SEAM-17). Section 3 header facts rechecked against every document header (owning crates, schemas, guarding skill, version, status): the SEAM-16 row now lists its tagged kernel modules and `nv-stx-types::processing` (OD-EXT-02); the SEAM-25 implementing module stays a non-owner (`providers/cp-023-admin` keeps `seams-owned = []`, SEAM-25 §3.2). No ID added, renumbered or reused. |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decision D24 recorded (single card, 1 TB NVMe development storage); header row and section 1 note "Operator decisions of 31 October 2026" link `PLANS/implementation/OPERATOR-DECISIONS.md` (D1-D24) and state the D24 reading for every seam (a §9 stage row, CT or OD needing more than one card, a BF4, a fabric or card-owned drives for a DEV stage is M0-M3 release-gate evidence on operator-provided hardware and never blocks development; development storage is `/mnt/kingston1tb`; its results are development storage evidence only); section 9 recounted from every §12: 618 decisions, 565 open (447 by M0, 118 later), 52 closed in draft, 1 retired; 17 closed by operator decision: OD-MD-20 and OD-PF-19 (D15), OD-MD-21, OD-PF-20 and OD-DEP-20 (D7, D24, superseding D5), OD-TR-10 and OD-FFI-14 (D13), OD-KMS-03 (D14), OD-RPC-03, OD-TOP-01, OD-NET-04, OD-ID-20, OD-ID-22, OD-MGT-30, OD-DEP-18, OD-DEP-28 and OD-KMS-17 (D16); section 3 counts and the section 9 summary rows for SEAM-03, -04, -08, -09, -10, -11, -12, -13, -17, -19 and -22 updated; abridged defaults refreshed for OD-FFI-04 (D11 development pin) and OD-DEP-29 (D20 working assumption). No ID added, renumbered or reused |
+| 0.1 | 1 November 2026 | WP-M0-02: SEAM-01 at 0.2. Ten SEAM-01 decisions closed: OD-WS-01, -03, -06, -07, -08, -11, -12, -14 and -16 by WP-M0-02 with evidence, and OD-WS-15 by operator ruling of 1 November 2026 (`ring` only as a transitive dependency of third-party crates; INV-WS-11 amended). Recount 618 (555 open, 62 closed in draft, 1 retired; 437 decide by M0, 118 later). Section 3: `seam-catalogue.toml` and `cargo xtask check-seams` now exist. No ID added, renumbered or reused |
 | 0.1 | 1 November 2026 | SEAM-16 moved to version 0.2 (WP-M0-15 deltas D-8 and D-7): the header "Seams" row and the section 3 version cell are updated, and the section 9 OD-EXT-18 abridged default now reads two typed generations, aligned with SEAM-05 OD-IO-22 (a). No OD opened, closed or retired; counts unchanged (618; SEAM-16 29, 28 open). The matrix, graph and owning crates are unchanged |

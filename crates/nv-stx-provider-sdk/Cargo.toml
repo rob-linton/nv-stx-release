@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-provider-sdk"
+description = "published facade for privileged providers and deterministic doubles (SEAM-16)"
+version = "0.1.0"                 # SDK crates follow their own semver (SEAM-01 §5)
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-16"]
+seams-consumed = []
+layer          = "contract"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

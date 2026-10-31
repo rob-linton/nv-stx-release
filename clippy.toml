@@ -1,0 +1,9 @@
+# SEAM-01 §3.11
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests  = true
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "SEAM-06: use the trusted time source" },
+  { path = "std::process::exit", reason = "services exit through nv-stx-runtime" },
+  { path = "rand::thread_rng", reason = "use OS-backed CSPRNG via aws-lc-rs (MVP §10 L724)" },
+]

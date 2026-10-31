@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-rpc"
+description = "nv-stx-lb <-> nv-stx-storage and storage <-> storage message schemas and codecs, nvrpc/1 (SEAM-08)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-08"]
+seams-consumed = ["SEAM-02", "SEAM-20"]
+layer          = "codec"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

@@ -1,0 +1,11 @@
+{
+  "schema": "nv-stx.evidence.verification-manifest.v1",
+  "change_id": "fixture",
+  "seams_touched": ["SEAM-01"],
+  "modified_files": ["Cargo.toml"],
+  "new_tests": ["ct_ws_40_unknown_or_missing_schema_rejected"],
+  "existing_consumers": [{ "symbol": "SEAM_VERSION", "command": "cargo xtask consumers SEAM_VERSION", "files": [] }],
+  "consumer_runs": [{ "test": "cargo test -p xtask", "run_id": "fixture-run", "outcome": "Pass" }],
+  "harness_health": { "pre": "Healthy", "post": "Healthy" },
+  "falsification": [{ "assertion": "check-layers rejects a forbidden edge", "method": "KnownInvalid", "detected": true }]
+}

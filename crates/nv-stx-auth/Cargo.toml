@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-auth"
+description = "broker, principals, LocalAccountAuthenticator, AuthenticationProvider, AuthorizationEvaluator and scoped capabilities (SEAM-14)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-14"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-06", "SEAM-13", "SEAM-18", "SEAM-20"]
+layer          = "contract"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "identity-metadata"

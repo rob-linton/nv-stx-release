@@ -1,0 +1,62 @@
+[package]
+name = "nv-stx-storage"
+description = "nv-stx-storage service binary (skeleton); first-party edges per SEAM-01 §3.6"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+provider-cp-013 = ["dep:nv-stx-cp-013-placement"]
+provider-cp-014 = ["dep:nv-stx-cp-014-xfs-store"]
+provider-cp-015 = ["dep:nv-stx-cp-015-nvidia-transport"]
+provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
+provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
+provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019"]
+
+[dependencies]
+nv-stx-runtime = { workspace = true }
+nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
+nv-stx-object-io = { workspace = true }
+nv-stx-extension = { workspace = true, features = ["full"] }
+nv-stx-extension-api = { workspace = true }
+nv-stx-rpc = { workspace = true }
+nv-stx-mgmt-api = { workspace = true }
+nv-stx-transport = { workspace = true }
+nv-stx-metadata = { workspace = true }
+nv-stx-encoded-store = { workspace = true }
+nv-stx-locks = { workspace = true }
+nv-stx-topology = { workspace = true }
+nv-stx-admission = { workspace = true }
+nv-stx-kms-client = { workspace = true }
+nv-stx-backup = { workspace = true }
+nv-stx-billing = { workspace = true }
+nv-stx-telemetry = { workspace = true }
+nv-stx-config = { workspace = true }
+nv-stx-auth = { workspace = true }
+nv-stx-identity = { workspace = true }
+nv-stx-net = { workspace = true }
+nv-stx-types = { workspace = true }
+nv-stx-errors = { workspace = true }
+nv-stx-cp-013-placement = { workspace = true, optional = true }
+nv-stx-cp-014-xfs-store = { workspace = true, optional = true }
+nv-stx-cp-015-nvidia-transport = { workspace = true, optional = true }
+nv-stx-cp-016-repair = { workspace = true, optional = true }
+nv-stx-cp-017-gc = { workspace = true, optional = true }
+nv-stx-cp-018-authz = { workspace = true, optional = true }
+nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-04", "SEAM-05", "SEAM-06", "SEAM-08", "SEAM-09", "SEAM-11", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-24", "SEAM-25"]
+layer          = "service"
+role           = "service"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "framework"

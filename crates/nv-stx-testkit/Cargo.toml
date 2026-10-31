@@ -1,0 +1,20 @@
+[package]
+name = "nv-stx-testkit"
+description = "evidence records, health gates, pairing helpers and golden loaders (SEAM-01)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-01"]
+seams-consumed = []
+layer          = "test"
+role           = "test-harness"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

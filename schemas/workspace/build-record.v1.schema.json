@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/workspace/build-record.v1.schema.json",
+  "title": "nv-stx build record v1 (SEAM-01 §3.16)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.2",
+  "description": "Written last by `cargo xtask dist` (atomic rename), so its presence implies every output exists. Readers reject a missing or unknown `schema` (SEAM-01 §5, CT-WS-40). Validated by `cargo xtask evidence validate`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "artifact", "package", "version", "artifact_class", "profile", "target", "cpu_baseline", "features",
+               "source", "lockfile_sha256", "dependency_closure_sha256", "toolchain", "builder", "native_sdk", "binary",
+               "debug", "sbom", "unsafe_inventory", "checks"],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "digest": { "type": "object", "additionalProperties": false, "required": ["sha256"], "properties": { "sha256": { "$ref": "#/$defs/sha256" } } }
+  },
+  "properties": {
+    "schema": { "const": "nv-stx.workspace.build-record.v1" },
+    "artifact": { "type": "string", "description": "Binary name (e.g. nv-stx-agent, nv-stx-helper)" },
+    "package": { "type": "string" },
+    "version": { "type": "string" },
+    "artifact_class": { "enum": ["card", "ws"], "description": "SEAM-01 §3.2 runs-on class the artifact was built for" },
+    "profile": { "enum": ["release", "dev"], "description": "Debug and optimized builds are reported separately (PDE §5 L111)" },
+    "target": { "type": "string" },
+    "cpu_baseline": { "type": "string", "description": "target_feature set from `rustc --print cfg --target <target>`" },
+    "features": { "type": "array", "items": { "type": "string" } },
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["revision", "dirty", "tree_sha256"],
+      "properties": {
+        "revision": { "type": "string" },
+        "dirty": { "type": "boolean", "description": "true is rejected for release" },
+        "tree_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "lockfile_sha256": { "$ref": "#/$defs/sha256" },
+    "dependency_closure_sha256": { "$ref": "#/$defs/sha256", "description": "SHA-256 of the sorted `name version source` lines of the artifact's resolved dependency closure (CT-WS-29)" },
+    "toolchain": {
+      "type": "object", "additionalProperties": false, "required": ["rustc", "cargo", "host", "linker"],
+      "properties": { "rustc": { "type": "string" }, "cargo": { "type": "string" }, "host": { "type": "string" }, "linker": { "type": "string" } }
+    },
+    "builder": {
+      "type": "object", "additionalProperties": false, "required": ["image", "network", "kind"],
+      "properties": {
+        "image": { "type": "string", "description": "Builder image identity: AMI ID, OS release and dpkg package-list digest for the EC2 builders" },
+        "network": { "enum": ["offline", "cargo-offline"], "description": "offline = network namespace without interfaces plus cargo --offline (required for release); cargo-offline = cargo only" },
+        "kind": { "enum": ["native-aarch64", "x86_64-cross", "x86_64-native"] }
+      }
+    },
+    "native_sdk": { "type": ["object", "null"], "description": "Shim artifacts only (SEAM-10); null for Rust artifacts" },
+    "binary": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sha256", "size_bytes", "build_id", "elf_machine", "glibc_max", "needed"],
+      "properties": {
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "build_id": { "type": "string", "pattern": "^[0-9a-f]{8,}$" },
+        "elf_machine": { "type": "string" },
+        "glibc_max": { "type": "string" },
+        "needed": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "debug": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+      "properties": { "path": { "type": "string", "pattern": "^\\.build-id/[0-9a-f]{2}/[0-9a-f]+\\.debug$" }, "sha256": { "$ref": "#/$defs/sha256" } }
+    },
+    "sbom": { "$ref": "#/$defs/digest" },
+    "unsafe_inventory": { "$ref": "#/$defs/digest" },
+    "checks": { "type": "object", "additionalProperties": { "enum": ["pass", "fail"] } }
+  }
+}

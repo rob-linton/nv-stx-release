@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/evidence/verification-manifest.v1.schema.json",
+  "title": "nv-stx verification manifest v1 (SEAM-01 §3.20)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.2",
+  "description": "One per change that touches Rust, native code, schemas or contracts, committed under evidence/verification/<yyyy>/<change-id>.json: modified files, tests and dependent consumers, which are rerun (MVP §18 L1270; INV-WS-27; CT-WS-16). Validated by `cargo xtask evidence validate`; a missing or unknown `schema` is rejected (CT-WS-40).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "change_id", "seams_touched", "modified_files", "new_tests", "existing_consumers", "consumer_runs", "harness_health", "falsification"],
+  "$defs": {
+    "outcome": { "enum": ["Pass", "ProductFailure", "HarnessFailure", "Unsupported", "NoData"] },
+    "health": { "enum": ["Healthy", "Unhealthy", "Unreachable"] }
+  },
+  "properties": {
+    "schema": { "const": "nv-stx.evidence.verification-manifest.v1" },
+    "change_id": { "type": "string" },
+    "seams_touched": { "type": "array", "items": { "type": "string", "pattern": "^SEAM-[0-9]{2}$" } },
+    "modified_files": { "type": "array", "items": { "type": "string" } },
+    "new_tests": { "type": "array", "items": { "type": "string" } },
+    "existing_consumers": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["symbol", "command", "files"],
+                 "properties": { "symbol": { "type": "string" }, "command": { "type": "string" }, "files": { "type": "array", "items": { "type": "string" } } } }
+    },
+    "consumer_runs": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["test", "run_id", "outcome"],
+                 "properties": { "test": { "type": "string" }, "run_id": { "type": "string" }, "outcome": { "$ref": "#/$defs/outcome" } } }
+    },
+    "harness_health": {
+      "type": "object", "additionalProperties": false, "required": ["pre", "post"],
+      "properties": { "pre": { "$ref": "#/$defs/health" }, "post": { "$ref": "#/$defs/health" } },
+      "description": "Anything but Healthy before and after makes the runs NO DATA (INV-WS-24)"
+    },
+    "falsification": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["assertion", "method", "detected"],
+                 "properties": { "assertion": { "type": "string" },
+                                 "method": { "enum": ["BrokenDouble", "DeliberateOmission", "KnownInvalid"] },
+                                 "detected": { "type": "boolean" } } }
+    }
+  }
+}

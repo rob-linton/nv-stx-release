@@ -1,0 +1,48 @@
+[package]
+name = "nv-stx-agent"
+description = "nv-stx-agent service binary (skeleton); first-party edges per SEAM-01 §3.6"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nv-stx-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "nv-stx-helper"
+path = "src/bin/nv-stx-helper.rs"
+
+[dependencies]
+nv-stx-runtime = { workspace = true }
+nv-stx-kernel = { workspace = true }
+nv-stx-auth = { workspace = true }
+nv-stx-identity = { workspace = true }
+nv-stx-package = { workspace = true }
+nv-stx-mgmt-api = { workspace = true }
+nv-stx-console-proto = { workspace = true }
+nv-stx-extension-api = { workspace = true }
+nv-stx-kms-proto = { workspace = true }
+nv-stx-metadata = { workspace = true }
+nv-stx-platform = { workspace = true }
+nv-stx-config = { workspace = true }
+nv-stx-telemetry = { workspace = true }
+nv-stx-topology = { workspace = true }
+nv-stx-net = { workspace = true }
+nv-stx-admission = { workspace = true }
+nv-stx-types = { workspace = true }
+nv-stx-errors = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-11", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-23", "SEAM-26"]
+layer          = "service"
+role           = "service"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "framework"

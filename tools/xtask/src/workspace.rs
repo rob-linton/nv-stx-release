@@ -1,0 +1,298 @@
+//! The first-party package model read from `cargo metadata` (root workspace and the nested `plugins/` workspace).
+
+use crate::util::run_capture;
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Dependency kind as Cargo reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepKind {
+    /// `[dependencies]`
+    Normal,
+    /// `[dev-dependencies]`
+    Dev,
+    /// `[build-dependencies]`
+    Build,
+}
+
+/// One declared dependency of a package.
+#[derive(Debug, Clone)]
+pub struct Dep {
+    /// Package name of the dependency.
+    pub name: String,
+    /// Kind.
+    pub kind: DepKind,
+    /// `optional = true`.
+    pub optional: bool,
+    /// Features the edge enables directly.
+    pub features: Vec<String>,
+    /// A path dependency inside the repository (first-party).
+    pub first_party: bool,
+}
+
+/// A build target of a package.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// Target kinds (`lib`, `bin`, `proc-macro`, `custom-build`, `test`, ...).
+    pub kind: Vec<String>,
+    /// Target name.
+    pub name: String,
+    /// Root source file.
+    pub src_path: PathBuf,
+}
+
+/// A first-party package.
+#[derive(Debug, Clone)]
+pub struct Pkg {
+    /// Package name.
+    pub name: String,
+    /// Package version.
+    pub version: String,
+    /// Directory of its Cargo.toml.
+    pub dir: PathBuf,
+    /// Raw `[package.metadata.nv-stx]` table, if any.
+    pub meta: Option<Value>,
+    /// Declared dependencies.
+    pub deps: Vec<Dep>,
+    /// `[features]` table.
+    pub features: BTreeMap<String, Vec<String>>,
+    /// Build targets.
+    pub targets: Vec<Target>,
+    /// `links` key.
+    pub links: Option<String>,
+}
+
+impl Pkg {
+    /// Value of a string metadata key.
+    pub fn meta_str(&self, key: &str) -> Option<&str> {
+        self.meta.as_ref()?.get(key)?.as_str()
+    }
+    /// Values of a string-list metadata key.
+    pub fn meta_list(&self, key: &str) -> Vec<String> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Normal (non-dev, non-build) first-party dependency names.
+    pub fn fp_normal_deps(&self) -> impl Iterator<Item = &Dep> {
+        self.deps
+            .iter()
+            .filter(|d| d.first_party && d.kind == DepKind::Normal)
+    }
+    /// Root source files of the lib/bin/proc-macro targets.
+    pub fn roots(&self) -> Vec<&Path> {
+        self.targets
+            .iter()
+            .filter(|t| {
+                t.kind
+                    .iter()
+                    .any(|k| k == "lib" || k == "bin" || k == "proc-macro")
+            })
+            .map(|t| t.src_path.as_path())
+            .collect()
+    }
+    /// True when the package has a build script.
+    pub fn has_build_script(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+    }
+}
+
+/// Third-party package facts needed by check-deps and dist (from the same metadata call).
+#[derive(Debug, Clone)]
+pub struct ThirdParty {
+    /// Name.
+    pub name: String,
+    /// Version.
+    pub version: String,
+    /// Has a build script.
+    pub build_script: bool,
+    /// Is a proc-macro.
+    pub proc_macro: bool,
+    /// `links` key (native library it builds or links).
+    pub links: Option<String>,
+    /// Manifest directory (registry source).
+    pub dir: PathBuf,
+}
+
+/// The repository's first-party packages and the third-party packages they resolve to.
+#[derive(Debug, Clone, Default)]
+pub struct Workspace {
+    /// Repository root.
+    pub root: PathBuf,
+    /// First-party packages by name (root workspace and `plugins/`).
+    pub pkgs: BTreeMap<String, Pkg>,
+    /// Third-party packages by `name version`.
+    pub third_party: BTreeMap<String, ThirdParty>,
+}
+
+impl Workspace {
+    /// Loads the root workspace and, when present, the nested `plugins/` workspace.
+    pub fn load(root: &Path) -> Result<Workspace> {
+        let mut ws = Workspace {
+            root: root.to_path_buf(),
+            ..Workspace::default()
+        };
+        ws.add_metadata(&root.join("Cargo.toml"))?;
+        let plugins = root.join("plugins/Cargo.toml");
+        if plugins.exists() {
+            ws.add_metadata(&plugins)?;
+        }
+        Ok(ws)
+    }
+
+    fn add_metadata(&mut self, manifest: &Path) -> Result<()> {
+        let out = run_capture(
+            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--locked",
+                    "--manifest-path",
+                ])
+                .arg(manifest),
+        )
+        .with_context(|| format!("cargo metadata for {}", manifest.display()))?;
+        let v: Value = serde_json::from_str(&out).context("parsing cargo metadata")?;
+        for p in v["packages"].as_array().into_iter().flatten() {
+            let name = p["name"].as_str().unwrap_or_default().to_owned();
+            let version = p["version"].as_str().unwrap_or_default().to_owned();
+            let manifest = PathBuf::from(p["manifest_path"].as_str().unwrap_or_default());
+            let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+            let targets: Vec<Target> = p["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| Target {
+                    kind: strs(&t["kind"]),
+                    name: t["name"].as_str().unwrap_or_default().to_owned(),
+                    src_path: PathBuf::from(t["src_path"].as_str().unwrap_or_default()),
+                })
+                .collect();
+            let links = p["links"].as_str().map(str::to_owned);
+            if p["source"].is_null() && dir.starts_with(&self.root) {
+                let deps = p["dependencies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|d| Dep {
+                        name: d["name"].as_str().unwrap_or_default().to_owned(),
+                        kind: match d["kind"].as_str() {
+                            Some("dev") => DepKind::Dev,
+                            Some("build") => DepKind::Build,
+                            _ => DepKind::Normal,
+                        },
+                        optional: d["optional"].as_bool().unwrap_or(false),
+                        features: strs(&d["features"]),
+                        first_party: d["path"]
+                            .as_str()
+                            .is_some_and(|x| Path::new(x).starts_with(&self.root)),
+                    })
+                    .collect();
+                let features = p["features"]
+                    .as_object()
+                    .map(|o| o.iter().map(|(k, v)| (k.clone(), strs(v))).collect())
+                    .unwrap_or_default();
+                let meta = p["metadata"].get("nv-stx").cloned();
+                self.pkgs.insert(
+                    name.clone(),
+                    Pkg {
+                        name,
+                        version,
+                        dir,
+                        meta,
+                        deps,
+                        features,
+                        targets,
+                        links,
+                    },
+                );
+            } else {
+                let tp = ThirdParty {
+                    build_script: targets
+                        .iter()
+                        .any(|t| t.kind.iter().any(|k| k == "custom-build")),
+                    proc_macro: targets
+                        .iter()
+                        .any(|t| t.kind.iter().any(|k| k == "proc-macro")),
+                    name: name.clone(),
+                    version: version.clone(),
+                    links,
+                    dir,
+                };
+                self.third_party.insert(format!("{name} {version}"), tp);
+            }
+        }
+        Ok(())
+    }
+
+    /// Transitive first-party closure of `start` over normal dependencies (including `start`).
+    pub fn fp_closure(&self, start: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start.to_owned()];
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if let Some(p) = self.pkgs.get(&n) {
+                for d in p.fp_normal_deps() {
+                    stack.push(d.name.clone());
+                }
+            }
+        }
+        seen
+    }
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Test helper: a package with metadata and first-party normal dependencies.
+#[cfg(test)]
+pub fn test_pkg(name: &str, meta: Value, deps: &[&str]) -> Pkg {
+    Pkg {
+        name: name.to_owned(),
+        version: "0.1.0".into(),
+        dir: PathBuf::from(format!("/nonexistent/{name}")),
+        meta: Some(meta),
+        deps: deps
+            .iter()
+            .map(|d| {
+                let (n, f) = d.split_once('/').unwrap_or((d, ""));
+                Dep {
+                    name: n.to_owned(),
+                    kind: DepKind::Normal,
+                    optional: false,
+                    features: f
+                        .split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    first_party: n.starts_with("nv-stx") || n == "xtask",
+                }
+            })
+            .collect(),
+        features: BTreeMap::new(),
+        targets: vec![],
+        links: None,
+    }
+}

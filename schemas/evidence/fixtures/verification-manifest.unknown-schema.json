@@ -1,0 +1,11 @@
+{
+  "schema": "nv-stx.evidence.verification-manifest.v9",
+  "change_id": "fixture",
+  "seams_touched": ["SEAM-01"],
+  "modified_files": [],
+  "new_tests": [],
+  "existing_consumers": [],
+  "consumer_runs": [],
+  "harness_health": { "pre": "Healthy", "post": "Healthy" },
+  "falsification": []
+}

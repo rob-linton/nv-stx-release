@@ -1,0 +1,858 @@
+//! `cargo xtask check-seams [--od-report]` (SEAM-01 §3.8, §3.21; INV-WS-12, -30; CT-WS-02, -14, -34, -38).
+
+use crate::layers::Layers;
+use crate::util::{Findings, read, rel, walk};
+use crate::workspace::{Pkg, Workspace};
+use anyhow::{Context, Result};
+use regex::Regex;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// One `[[seam]]` of `schemas/workspace/seam-catalogue.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeamEntry {
+    /// `SEAM-NN`.
+    pub id: String,
+    /// Document slug.
+    pub slug: String,
+    /// Short code (`WS`, `S3`, ...).
+    pub code: String,
+    /// Current document Version.
+    pub version: String,
+    /// Document path.
+    pub doc: String,
+    /// Guarding skill path.
+    pub skill: String,
+}
+
+/// An extra seam-version constant outside an owning crate's `SEAM_VERSION` (e.g. SEAM-22 `ADMIN_SEAM_VERSION`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionConst {
+    /// Seam whose version the constant carries.
+    pub seam: String,
+    /// File that declares it.
+    pub file: String,
+    /// Constant name.
+    pub name: String,
+}
+
+/// `schemas/workspace/seam-catalogue.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalogue {
+    /// Seams, append-only.
+    pub seam: Vec<SeamEntry>,
+    /// Extra version constants.
+    #[serde(rename = "version-const", default)]
+    pub version_const: Vec<VersionConst>,
+}
+
+impl Catalogue {
+    /// Parses catalogue text.
+    pub fn parse(text: &str) -> Result<Catalogue> {
+        toml::from_str(text).context("parsing seam-catalogue.toml")
+    }
+    /// Loads the committed catalogue.
+    pub fn load(root: &Path) -> Result<Catalogue> {
+        Catalogue::parse(&read(&root.join("schemas/workspace/seam-catalogue.toml"))?)
+    }
+    /// Entry by ID.
+    pub fn get(&self, id: &str) -> Option<&SeamEntry> {
+        self.seam.iter().find(|s| s.id == id)
+    }
+}
+
+/// State of an open decision, by the router skill's registry-count rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OdState {
+    /// Still open.
+    Open,
+    /// Recommended default cell starts with Closed, Resolved or Decided.
+    Closed,
+    /// Retired ID.
+    Retired,
+}
+
+/// The facts check-seams reads from one seam document.
+#[derive(Debug, Clone, Default)]
+pub struct SeamDoc {
+    /// Version row (first token).
+    pub version: String,
+    /// Code from the header row `SEAM-NN / slug / CODE`.
+    pub code: String,
+    /// INV IDs of §4 → retired?
+    pub invs: BTreeMap<String, bool>,
+    /// OD IDs of §12 → state and decision text.
+    pub ods: BTreeMap<String, (OdState, String)>,
+}
+
+fn section<'a>(text: &'a str, num: &str) -> &'a str {
+    let marker = format!("\n## {num} ");
+    text.split_once(&marker)
+        .map(|(_, s)| s.split_once("\n## ").map_or(s, |(a, _)| a))
+        .unwrap_or("")
+}
+
+fn cells(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev = ' ';
+    for ch in line.chars() {
+        if ch == '|' && prev != '\\' {
+            out.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        prev = ch;
+    }
+    out.push(cur.trim().to_owned());
+    // drop the empty edges before the first and after the last pipe
+    if out.first().is_some_and(String::is_empty) {
+        out.remove(0);
+    }
+    if out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
+}
+
+impl SeamDoc {
+    /// Parses a seam document.
+    pub fn parse(text: &str) -> SeamDoc {
+        let mut d = SeamDoc::default();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("| Version |") {
+                d.version = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            if line.starts_with("| Seam ID / slug / code |") {
+                d.code = cells(line)
+                    .get(1)
+                    .and_then(|c| c.rsplit('/').next())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+            }
+            if !d.version.is_empty() && !d.code.is_empty() {
+                break;
+            }
+        }
+        let inv = Regex::new(r"^\| (INV-[A-Z0-9]+-\d{2,}) \|").ok();
+        for line in section(text, "4").lines() {
+            if let Some(c) = inv.as_ref().and_then(|r| r.captures(line)) {
+                let cs = cells(line);
+                let retired = cs
+                    .get(1)
+                    .is_some_and(|x| x.trim_start_matches('*').starts_with("Retired"));
+                d.invs.insert(c[1].to_owned(), retired);
+            }
+        }
+        let od = Regex::new(r"^\| (OD-[A-Z0-9]+-\d{2,}) \|").ok();
+        let closed = Regex::new(r"^\**(Closed|Resolved|Decided)").ok();
+        for line in section(text, "12").lines() {
+            if let Some(c) = od.as_ref().and_then(|r| r.captures(line)) {
+                let cs = cells(line);
+                let get = |i: usize| cs.get(i).cloned().unwrap_or_default();
+                let state = if get(1).starts_with("Retired") || get(4).starts_with("Retired") {
+                    OdState::Retired
+                } else if closed.as_ref().is_some_and(|r| r.is_match(&get(3))) {
+                    OdState::Closed
+                } else {
+                    OdState::Open
+                };
+                d.ods.insert(c[1].to_owned(), (state, get(3)));
+            }
+        }
+        d
+    }
+}
+
+/// The §3.8 tag regex (code class admits digits: SEAM-07's code is `S3`).
+pub const TAG_RE: &str = r"^//\s*SEAM-(\d{2})\s+(?:(INV-[A-Z0-9]+-\d{2})(?:\s+(OD-[A-Z0-9]+-\d{2}))?|(OD-[A-Z0-9]+-\d{2})):\s+\S";
+
+/// A tagged site found in source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagSite {
+    /// `path:line`.
+    pub at: String,
+    /// `SEAM-NN`.
+    pub seam: String,
+    /// Invariant ID, if any.
+    pub inv: Option<String>,
+    /// Open-decision ID, if any.
+    pub od: Option<String>,
+}
+
+/// Finds every `// SEAM-NN` comment in one source text and checks it against the §3.8 grammar and the documents.
+pub fn check_tags(
+    path: &str,
+    text: &str,
+    cat: &Catalogue,
+    docs: &BTreeMap<String, SeamDoc>,
+    f: &mut Findings,
+) -> Vec<TagSite> {
+    let mut sites = Vec::new();
+    let Ok(start) = Regex::new(r"(^|[^/])(//\s*SEAM-\d{2}\b.*)$") else {
+        return sites;
+    };
+    let Ok(tag) = Regex::new(TAG_RE) else {
+        return sites;
+    };
+    for (i, line) in text.lines().enumerate() {
+        let Some(c) = start.captures(line) else {
+            continue;
+        };
+        let m = c.get(2).map_or("", |m| m.as_str());
+        let before = &line[..line.len() - m.len()];
+        let unescaped_quotes = before
+            .char_indices()
+            .filter(|(i, c)| *c == '"' && !before[..*i].ends_with('\\'))
+            .count();
+        if unescaped_quotes % 2 == 1 {
+            continue; // inside a string literal (fixtures in tests)
+        }
+        let at = format!("{path}:{}", i + 1);
+        let Some(t) = tag.captures(m) else {
+            f.err(format!("INV-WS-30: {at}: tag does not match `// SEAM-NN [INV-<CODE>-NN ][OD-<CODE>-NN]: text`"));
+            continue;
+        };
+        let seam = format!("SEAM-{}", &t[1]);
+        let inv = t.get(2).map(|x| x.as_str().to_owned());
+        let od = t.get(3).or(t.get(4)).map(|x| x.as_str().to_owned());
+        let Some(entry) = cat.get(&seam) else {
+            f.err(format!(
+                "INV-WS-30: {at}: {seam} is not in seam-catalogue.toml"
+            ));
+            continue;
+        };
+        let doc = docs.get(&seam);
+        for id in inv.iter().chain(od.iter()) {
+            let code = id.split('-').nth(1).unwrap_or_default();
+            if code != entry.code {
+                f.err(format!(
+                    "INV-WS-30: {at}: {id} does not belong to {seam} (code {})",
+                    entry.code
+                ));
+            }
+        }
+        if let (Some(i), Some(d)) = (&inv, doc) {
+            match d.invs.get(i) {
+                None => f.err(format!("INV-WS-30: {at}: {i} is not in {seam} §4")),
+                Some(true) => f.err(format!("INV-WS-30: {at}: {i} is Retired")),
+                Some(false) => {}
+            }
+        }
+        if let (Some(o), Some(d)) = (&od, doc) {
+            match d.ods.get(o) {
+                None => f.err(format!("INV-WS-30: {at}: {o} is not in {seam} §12")),
+                Some((OdState::Retired, _)) => f.err(format!("INV-WS-30: {at}: {o} is Retired")),
+                Some(_) => {}
+            }
+        }
+        sites.push(TagSite { at, seam, inv, od });
+    }
+    sites
+}
+
+const ROLES: &[&str] = &[
+    "library",
+    "service",
+    "provider",
+    "plugin",
+    "tool",
+    "proc-macro",
+    "test-harness",
+    "build-tool",
+];
+const LAYERS: &[&str] = &[
+    "base",
+    "codec",
+    "contract",
+    "native",
+    "kernel",
+    "engine",
+    "provider",
+    "plugin-sdk",
+    "plugin",
+    "service",
+    "tool",
+    "test",
+];
+const OWNERS: &[&str] = &[
+    "framework",
+    "processing",
+    "backup",
+    "observability",
+    "codecs",
+    "storage-transport",
+    "identity-metadata",
+    "protocol-key",
+    "admin-billing",
+];
+const KEYS: &[&str] = &[
+    "seams-owned",
+    "seams-consumed",
+    "layer",
+    "role",
+    "unsafe-policy",
+    "unsafe-modules",
+    "targets",
+    "owner",
+    "cp",
+    "link-mode",
+];
+
+fn layer_name(l: &str) -> &'static str {
+    match l {
+        "L0" => "base",
+        "L1" => "codec",
+        "L2" => "contract",
+        "L2n" => "native",
+        "L3" => "kernel",
+        "L4" => "engine",
+        "L5" => "provider",
+        "L5p" => "plugin-sdk",
+        "L6" => "plugin",
+        "L7" => "service",
+        "L8" => "tool",
+        _ => "test",
+    }
+}
+
+/// Validates one crate's `[package.metadata.nv-stx]` (crate-metadata.v1; unknown keys rejected).
+pub fn check_metadata(p: &Pkg, cat: &Catalogue, layers: &Layers, f: &mut Findings) {
+    let n = &p.name;
+    let Some(m) = p.meta.as_ref().and_then(|m| m.as_object()) else {
+        f.err(format!("INV-WS-30: {n} has no [package.metadata.nv-stx]"));
+        return;
+    };
+    for k in m.keys() {
+        if !KEYS.contains(&k.as_str()) {
+            f.err(format!("INV-WS-30: {n}: unknown metadata key `{k}`"));
+        }
+    }
+    for k in [
+        "seams-owned",
+        "seams-consumed",
+        "layer",
+        "role",
+        "unsafe-policy",
+        "targets",
+        "owner",
+    ] {
+        if !m.contains_key(k) {
+            f.err(format!("INV-WS-30: {n}: missing metadata key `{k}`"));
+        }
+    }
+    let one_of = |key: &str, allowed: &[&str], f: &mut Findings| {
+        if let Some(v) = p.meta_str(key)
+            && !allowed.contains(&v)
+        {
+            f.err(format!(
+                "INV-WS-30: {n}: {key} = \"{v}\" is not one of {allowed:?}"
+            ));
+        }
+    };
+    one_of("layer", LAYERS, f);
+    one_of("role", ROLES, f);
+    one_of("owner", OWNERS, f);
+    one_of("unsafe-policy", &["forbid", "restricted", "native"], f);
+    one_of("link-mode", &["static", "cdylib", "process"], f);
+    for t in p.meta_list("targets") {
+        if !["card", "portable", "ws"].contains(&t.as_str()) {
+            f.err(format!("INV-WS-30: {n}: target class `{t}` unknown"));
+        }
+    }
+    for s in p
+        .meta_list("seams-owned")
+        .iter()
+        .chain(p.meta_list("seams-consumed").iter())
+    {
+        if cat.get(s).is_none() {
+            f.err(format!("INV-WS-30: {n}: {s} is not in seam-catalogue.toml"));
+        }
+    }
+    let role = p.meta_str("role").unwrap_or_default();
+    if (["service", "provider", "plugin", "tool"].contains(&role) || n == "nv-stx-kernel")
+        && !p.meta_list("seams-owned").is_empty()
+    {
+        f.err(format!(
+            "INV-WS-30: {n}: seams-owned must be empty for a {role} crate (SEAM-01 §3.8)"
+        ));
+    }
+    if (role == "provider" || role == "plugin") && p.meta_str("link-mode").is_none() {
+        f.err(format!(
+            "INV-WS-30: {n}: providers and plugins declare link-mode"
+        ));
+    }
+    if let Some(cp) = p.meta_str("cp")
+        && !Regex::new(r"^CP-0(0[1-9]|1\d|2[0-3])$").is_ok_and(|r| r.is_match(cp))
+    {
+        f.err(format!(
+            "INV-WS-30: {n}: cp = \"{cp}\" is not CP-001..CP-023"
+        ));
+    }
+    let policy = p.meta_str("unsafe-policy").unwrap_or_default();
+    let mods = p.meta_list("unsafe-modules");
+    if (policy == "forbid") != mods.is_empty() {
+        f.err(format!(
+            "INV-WS-30: {n}: unsafe-modules must be empty iff unsafe-policy is forbid"
+        ));
+    }
+    if let (Some(l), Some(ml)) = (layers.layer_of(n), p.meta_str("layer"))
+        && layer_name(l) != ml
+    {
+        f.err(format!(
+            "INV-WS-30: {n}: metadata layer \"{ml}\" disagrees with layers.toml {l}"
+        ));
+    }
+}
+
+/// Reads `const NAME: &str = "v"` and `SEAM_VERSIONS` pairs from crate sources.
+pub fn version_consts(sources: &[(String, String)], name: &str) -> Vec<String> {
+    let re = Regex::new(&format!(r#"const\s+{name}\s*:\s*&str\s*=\s*"([^"]*)""#)).ok();
+    sources
+        .iter()
+        .flat_map(|(_, t)| {
+            re.iter().flat_map(|r| {
+                r.captures_iter(t)
+                    .map(|c| c[1].to_owned())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+fn seam_versions_pairs(sources: &[(String, String)]) -> Option<BTreeMap<String, String>> {
+    let re = Regex::new(r#"SEAM_VERSIONS\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[([^\]]*)\]"#).ok()?;
+    let pair = Regex::new(r#"\(\s*"(SEAM-\d{2})"\s*,\s*"([^"]*)"\s*\)"#).ok()?;
+    for (_, t) in sources {
+        if let Some(c) = re.captures(t) {
+            return Some(
+                pair.captures_iter(&c[1])
+                    .map(|p| (p[1].to_owned(), p[2].to_owned()))
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+/// `SEAM_VERSION`/`SEAM_VERSIONS` of an owning crate equal the catalogue (CT-WS-02; F54 seeded fixtures).
+pub fn check_seam_version(
+    p: &Pkg,
+    sources: &[(String, String)],
+    cat: &Catalogue,
+    f: &mut Findings,
+) {
+    let owned = p.meta_list("seams-owned");
+    let Some(first) = owned.first() else { return };
+    let Some(entry) = cat.get(first) else { return };
+    let v = version_consts(sources, "SEAM_VERSION");
+    match v.as_slice() {
+        [x] if *x == entry.version => {}
+        [x] => f.err(format!(
+            "INV-WS-30: {}: SEAM_VERSION = \"{x}\" but {first} is {}",
+            p.name, entry.version
+        )),
+        [] => f.err(format!(
+            "INV-WS-30: {}: owns {first} but declares no SEAM_VERSION",
+            p.name
+        )),
+        _ => f.err(format!("INV-WS-30: {}: more than one SEAM_VERSION", p.name)),
+    }
+    if owned.len() > 1 {
+        let expect: BTreeMap<String, String> = owned
+            .iter()
+            .filter_map(|s| Some((s.clone(), cat.get(s)?.version.clone())))
+            .collect();
+        match seam_versions_pairs(sources) {
+            Some(got) if got == expect => {}
+            Some(got) => f.err(format!(
+                "INV-WS-30: {}: SEAM_VERSIONS {got:?} != catalogue {expect:?}",
+                p.name
+            )),
+            None => f.err(format!(
+                "INV-WS-30: {}: owns several seams but declares no SEAM_VERSIONS",
+                p.name
+            )),
+        }
+    }
+}
+
+/// Catalogue entries agree with their documents, and every document is catalogued.
+pub fn check_catalogue(
+    root: &Path,
+    cat: &Catalogue,
+    docs: &BTreeMap<String, SeamDoc>,
+    f: &mut Findings,
+) {
+    let mut seen = BTreeSet::new();
+    for s in &cat.seam {
+        if !seen.insert(&s.id) {
+            f.err(format!("INV-WS-30: {} catalogued twice", s.id));
+        }
+        match docs.get(&s.id) {
+            None => f.err(format!("INV-WS-30: {}: document {} missing", s.id, s.doc)),
+            Some(d) => {
+                if d.version != s.version {
+                    f.err(format!(
+                        "INV-WS-30: {}: seam-catalogue.toml version {} != document Version {}",
+                        s.id, s.version, d.version
+                    ));
+                }
+                if d.code != s.code {
+                    f.err(format!(
+                        "INV-WS-30: {}: catalogue code {} != document code {}",
+                        s.id, s.code, d.code
+                    ));
+                }
+            }
+        }
+        if !root.join(&s.skill).exists() {
+            f.err(format!(
+                "INV-WS-30: {}: guarding skill {} missing",
+                s.id, s.skill
+            ));
+        }
+    }
+    for p in walk(&root.join("PLANS/architecture/seams")) {
+        let name = p
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(id) = name.get(..7).filter(|x| x.starts_with("SEAM-"))
+            && cat.get(id).is_none()
+        {
+            f.err(format!("INV-WS-30: {name} is not in seam-catalogue.toml"));
+        }
+    }
+}
+
+/// Every stable `rust-toolchain.toml` carries the root pin; root `rust-version` matches it (CT-WS-14).
+pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
+    let channel = |p: &Path| -> Result<String> {
+        let v: toml::Value = toml::from_str(&read(p)?)?;
+        Ok(v.get("toolchain")
+            .and_then(|t| t.get("channel"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_owned())
+    };
+    let pin = channel(&root.join("rust-toolchain.toml"))?;
+    for p in walk(root)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "rust-toolchain.toml"))
+    {
+        let r = rel(root, &p);
+        if r.starts_with("fuzz/") {
+            continue; // pinned nightly by design (SEAM-01 §3.19)
+        }
+        let c = channel(&p)?;
+        if c != pin {
+            f.err(format!("INV-WS-12: {r} pins {c}, root pins {pin}"));
+        }
+    }
+    let mm: String = pin.split('.').take(2).collect::<Vec<_>>().join(".");
+    for manifest in ["Cargo.toml", "plugins/Cargo.toml"] {
+        let path = root.join(manifest);
+        if !path.exists() {
+            continue;
+        }
+        let v: toml::Value = toml::from_str(&read(&path)?)?;
+        let rv = v
+            .get("workspace")
+            .and_then(|w| w.get("package"))
+            .and_then(|p| p.get("rust-version"));
+        if rv.and_then(|x| x.as_str()) != Some(mm.as_str()) {
+            f.err(format!(
+                "INV-WS-12: {manifest} workspace rust-version {rv:?} != toolchain {mm}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Loads every catalogued document.
+pub fn load_docs(root: &Path, cat: &Catalogue) -> BTreeMap<String, SeamDoc> {
+    cat.seam
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.id.clone(),
+                SeamDoc::parse(&read(&root.join(&s.doc)).ok()?),
+            ))
+        })
+        .collect()
+}
+
+fn tag_files(root: &Path) -> Vec<PathBuf> {
+    [
+        "crates",
+        "services",
+        "providers",
+        "plugins",
+        "tools",
+        "tests",
+        "native",
+        "fuzz",
+    ]
+    .iter()
+    .flat_map(|d| walk(&root.join(d)))
+    .filter(|p| {
+        p.extension().is_some_and(|e| {
+            ["rs", "c", "cc", "cpp", "h", "hpp"].contains(&e.to_string_lossy().as_ref())
+        })
+    })
+    .collect()
+}
+
+/// Entry point.
+pub fn run(root: &Path, od_report: bool) -> Result<bool> {
+    let ws = Workspace::load(root)?;
+    let layers = Layers::load(root)?;
+    let cat = Catalogue::load(root)?;
+    let docs = load_docs(root, &cat);
+    let mut f = Findings::default();
+    check_catalogue(root, &cat, &docs, &mut f);
+    for p in ws.pkgs.values() {
+        check_metadata(p, &cat, &layers, &mut f);
+        let srcs = crate::layers::rust_sources(&p.dir.join("src"));
+        check_seam_version(p, &srcs, &cat, &mut f);
+    }
+    for vc in &cat.version_const {
+        let path = root.join(&vc.file);
+        let srcs = vec![(vc.file.clone(), read(&path).unwrap_or_default())];
+        let want = cat
+            .get(&vc.seam)
+            .map(|s| s.version.clone())
+            .unwrap_or_default();
+        if version_consts(&srcs, &vc.name) != vec![want.clone()] {
+            f.err(format!(
+                "INV-WS-30: {}: {} must equal {} version {want}",
+                vc.file, vc.name, vc.seam
+            ));
+        }
+    }
+    check_pins(root, &mut f)?;
+    let mut sites = Vec::new();
+    for p in tag_files(root) {
+        let text = read(&p).unwrap_or_default();
+        sites.extend(check_tags(&rel(root, &p), &text, &cat, &docs, &mut f));
+    }
+    if od_report {
+        print_od_report(&sites, &docs);
+    }
+    Ok(f.report("check-seams"))
+}
+
+/// Prints every OD-tagged site with its OD's state (operator decision, 31 October 2026 (D20)).
+#[allow(clippy::print_stdout)] // CLI report
+pub fn print_od_report(sites: &[TagSite], docs: &BTreeMap<String, SeamDoc>) {
+    println!(
+        "od-report: {} OD-tagged site(s)",
+        sites.iter().filter(|s| s.od.is_some()).count()
+    );
+    for s in sites {
+        if let Some(od) = &s.od {
+            let (state, text) = docs
+                .get(&s.seam)
+                .and_then(|d| d.ods.get(od))
+                .map(|(st, t)| {
+                    (
+                        format!("{st:?}").to_lowercase(),
+                        t.chars().take(80).collect::<String>(),
+                    )
+                })
+                .unwrap_or(("unknown".into(), String::new()));
+            println!("  {}  {} {od}  {state}  {text}", s.at, s.seam);
+        }
+    }
+}
+
+/// Collects the OD report rows (for tests).
+pub fn od_report_rows(
+    sites: &[TagSite],
+    docs: &BTreeMap<String, SeamDoc>,
+) -> Vec<(String, String, OdState)> {
+    sites
+        .iter()
+        .filter_map(|s| {
+            let od = s.od.clone()?;
+            let st = docs.get(&s.seam)?.ods.get(&od)?.0;
+            Some((s.at.clone(), od, st))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::test_pkg;
+    use serde_json::json;
+
+    const DOC01: &str = "# SEAM-01 fixture\n\n| Field | Value |\n|---|---|\n| Seam ID / slug / code | SEAM-01 / workspace-crates / WS |\n| Version | 0.1 (draft) |\n\n## 4 Invariants\n\n| ID | Invariant | Tag |\n|---|---|---|\n| INV-WS-26 | Five outcomes | [ARCH] |\n| INV-WS-27 | Retired: was something | - |\n\n## 12 Open decisions\n\n| ID | Question | Options | Recommended default | Decide by |\n|---|---|---|---|---|\n| OD-WS-07 | Panic | (a) | **Closed: (a)** (WP-M0-02) | M0 |\n| OD-WS-17 | Harness | (a) | (a) | M0 |\n| OD-WS-18 | Old | (a) | Retired | Retired |\n\n## 13 Change\n";
+    const DOC07: &str = "| Seam ID / slug / code | SEAM-07 / s3-api / S3 |\n| Version | 0.1 |\n\n## 4 Invariants\n\n| INV-S3-01 | x | y |\n\n## 12 Open decisions\n\n## 13 x\n";
+
+    fn fixture() -> (Catalogue, BTreeMap<String, SeamDoc>) {
+        let cat = Catalogue::parse(
+            "[[seam]]\nid=\"SEAM-01\"\nslug=\"workspace-crates\"\ncode=\"WS\"\nversion=\"0.1\"\ndoc=\"d\"\nskill=\"s\"\n[[seam]]\nid=\"SEAM-07\"\nslug=\"s3-api\"\ncode=\"S3\"\nversion=\"0.1\"\ndoc=\"d\"\nskill=\"s\"\n",
+        )
+        .unwrap();
+        let docs = [
+            ("SEAM-01".to_owned(), SeamDoc::parse(DOC01)),
+            ("SEAM-07".to_owned(), SeamDoc::parse(DOC07)),
+        ]
+        .into_iter()
+        .collect();
+        (cat, docs)
+    }
+    fn tag_errs(line: &str) -> Findings {
+        let (cat, docs) = fixture();
+        let mut f = Findings::default();
+        check_tags("x.rs", line, &cat, &docs, &mut f);
+        f
+    }
+
+    #[test]
+    fn doc_parse_reads_version_code_invs_ods() {
+        let d = SeamDoc::parse(DOC01);
+        assert_eq!(d.version, "0.1");
+        assert_eq!(d.code, "WS");
+        assert_eq!(d.invs.get("INV-WS-27"), Some(&true));
+        assert_eq!(d.ods["OD-WS-07"].0, OdState::Closed);
+        assert_eq!(d.ods["OD-WS-17"].0, OdState::Open);
+        assert_eq!(d.ods["OD-WS-18"].0, OdState::Retired);
+    }
+
+    #[test]
+    fn ct_ws_02_unknown_seam_and_retired_inv_rejected() {
+        assert!(!tag_errs("// SEAM-99 INV-WS-26: x").ok());
+        assert!(!tag_errs("// SEAM-01 INV-WS-27: x").ok());
+        assert!(tag_errs("// SEAM-01 INV-WS-26: x").ok());
+    }
+
+    #[test]
+    fn ct_ws_34_digit_code_and_mismatch() {
+        assert!(tag_errs("// SEAM-07 INV-S3-01: x").ok());
+        assert!(!tag_errs("// SEAM-06 INV-S3-01: x").ok());
+        let (cat, _) = fixture();
+        let layers = Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap();
+        let mut f = Findings::default();
+        let p = test_pkg(
+            "nv-stx-cp-021-s3",
+            json!({"seams-owned":["SEAM-07"],"seams-consumed":[],"layer":"provider","role":"provider","unsafe-policy":"forbid","unsafe-modules":[],"targets":["card"],"owner":"protocol-key","cp":"CP-021","link-mode":"static"}),
+            &[],
+        );
+        check_metadata(&p, &cat, &layers, &mut f);
+        assert!(f.has("seams-owned must be empty"), "{f:?}");
+    }
+
+    #[test]
+    fn ct_ws_38_od_tags_and_report() {
+        assert!(tag_errs("// SEAM-01 OD-WS-07: x").ok());
+        assert!(tag_errs("// SEAM-01 INV-WS-26 OD-WS-17: x").ok());
+        assert!(!tag_errs("// SEAM-01 OD-WS-99: x").ok());
+        assert!(!tag_errs("// SEAM-01 OD-WS-18: x").ok());
+        assert!(!tag_errs("// SEAM-01 OD-DM-17: x").ok());
+        assert!(!tag_errs("// SEAM-01 OD-WS-17 INV-WS-26: x").ok());
+        assert!(!tag_errs("// SEAM-01: x").ok());
+        // doc comments and string literals are not tags
+        assert!(tag_errs("/// SEAM-01 is the contract\nlet s = \"// SEAM-01: x\";").ok());
+        let (cat, docs) = fixture();
+        let mut f = Findings::default();
+        let mut sites = check_tags(
+            "a.rs",
+            "fn a() {} // SEAM-01 OD-WS-07: closed default",
+            &cat,
+            &docs,
+            &mut f,
+        );
+        sites.extend(check_tags(
+            "b.rs",
+            "// SEAM-01 INV-WS-26 OD-WS-17: open default",
+            &cat,
+            &docs,
+            &mut f,
+        ));
+        sites.extend(check_tags(
+            "c.rs",
+            "// SEAM-01 INV-WS-26: no od",
+            &cat,
+            &docs,
+            &mut f,
+        ));
+        let rows = od_report_rows(&sites, &docs);
+        assert_eq!(
+            rows,
+            vec![
+                ("a.rs:1".to_owned(), "OD-WS-07".to_owned(), OdState::Closed),
+                ("b.rs:1".to_owned(), "OD-WS-17".to_owned(), OdState::Open)
+            ]
+        );
+    }
+
+    #[test]
+    fn f54_seeded_version_mismatches() {
+        let (cat, _) = fixture();
+        let owner = test_pkg("nv-stx-x", json!({"seams-owned":["SEAM-01"]}), &[]);
+        let mut f = Findings::default();
+        check_seam_version(
+            &owner,
+            &[(
+                "l.rs".into(),
+                "pub const SEAM_VERSION: &str = \"0.2\";".into(),
+            )],
+            &cat,
+            &mut f,
+        );
+        assert!(f.has("SEAM_VERSION = \"0.2\""));
+        let mut f = Findings::default();
+        check_seam_version(
+            &owner,
+            &[(
+                "l.rs".into(),
+                "pub const SEAM_VERSION: &str = \"0.1\";".into(),
+            )],
+            &cat,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let two = test_pkg(
+            "nv-stx-package",
+            json!({"seams-owned":["SEAM-07","SEAM-01"]}),
+            &[],
+        );
+        let src = |v: &str| {
+            vec![(
+                "l.rs".to_owned(),
+                format!(
+                    "pub const SEAM_VERSION: &str = \"0.1\";\npub const SEAM_VERSIONS: &[(&str, &str)] = &[(\"SEAM-01\", \"0.1\"), (\"SEAM-07\", \"{v}\")];"
+                ),
+            )]
+        };
+        let mut f = Findings::default();
+        check_seam_version(&two, &src("0.2"), &cat, &mut f);
+        assert!(f.has("SEAM_VERSIONS"));
+        let mut f = Findings::default();
+        check_seam_version(&two, &src("0.1"), &cat, &mut f);
+        assert!(f.ok(), "{f:?}");
+        // catalogue version != document version
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "SEAM-01".to_owned(),
+            SeamDoc::parse(&DOC01.replace("| Version | 0.1", "| Version | 0.2")),
+        );
+        docs.insert("SEAM-07".to_owned(), SeamDoc::parse(DOC07));
+        let mut f = Findings::default();
+        check_catalogue(Path::new("/nonexistent"), &cat, &docs, &mut f);
+        assert!(f.has("seam-catalogue.toml version 0.1 != document Version 0.2"));
+    }
+}

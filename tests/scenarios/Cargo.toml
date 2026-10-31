@@ -1,0 +1,23 @@
+[package]
+name = "nv-stx-scenarios"
+description = "real-card and multi-card scenario driver conventions (SEAM-01 §3.19)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nv-stx-testkit = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-01"]
+seams-consumed = []
+layer          = "test"
+role           = "test-harness"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["ws"]
+owner          = "framework"

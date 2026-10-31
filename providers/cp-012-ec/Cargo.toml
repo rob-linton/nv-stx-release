@@ -1,0 +1,25 @@
+[package]
+name = "nv-stx-cp-012-ec"
+description = "CP-012 provider (cdylib); implements SEAM-16"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nv-stx-nvidia = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-10", "SEAM-16"]
+layer          = "provider"
+role           = "provider"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "codecs"
+cp             = "CP-012"
+link-mode      = "cdylib"
