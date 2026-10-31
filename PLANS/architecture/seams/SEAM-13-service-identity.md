@@ -648,7 +648,7 @@ pub trait AttestationProvider: Send + Sync {
 ```
 
 Verification checklist for `Bf3SpdmRedfishV1` [ARCH items cited; vendor details qualify in M0 on the dev
-card's firmware 32.45.1020 and BMC, brief §6]:
+card's firmware 32.50.1002 (since 1 November 2026, operator decision D26) and BMC]:
 
 | # | Check | Failure | Tag |
 |---|---|---|---|
@@ -676,7 +676,7 @@ Vendor-library and platform limits [ARCH as cited; consequences PROPOSED]:
 
 | Fact from the plans | Consequence for the BF3 provider |
 |---|---|
-| Official NVIDIA Rust attestation bindings document GPU and NVSwitch as their normal device types, and their CoRIM verifier is experimental (CONF §3.1 L114) | the `bf3-spdm-redfish` provider does not assume those bindings parse or verify BF3 SPDM evidence; which library (if any) is reused is qualified in M0 against firmware 32.45.1020 and the BMC on fsp01 (brief §6) |
+| Official NVIDIA Rust attestation bindings document GPU and NVSwitch as their normal device types, and their CoRIM verifier is experimental (CONF §3.1 L114) | the `bf3-spdm-redfish` provider does not assume those bindings parse or verify BF3 SPDM evidence; which library (if any) is reused is qualified in M0 against firmware 32.50.1002 (D26) and the BMC on fsp01 |
 | Public OP-TEE documentation gives no supported route for the Rust/Linux/TiKV stack; fTPM is the documented trusted application (CONF §3.1 L112) | no custom trusted application is proposed; an fTPM-backed key store is only an option under OD-ID-14 after NVIDIA confirms it |
 | BF3 SPDM measurements cover firmware and security configuration, not an nv-stx execution instance (CONF §3.1 L110; CHECK L245) | claims about processes are never `HardwareMeasured` (INV-ID-04) |
 | Development admission never manufactures successful production device evidence; mocks never satisfy attestation integration acceptance (MKT L553) | `DevelopmentNone` yields no `HardwareMeasured` claim and no `prod` decision; fixtures are captured from real cards |
@@ -1925,7 +1925,7 @@ Proposed budgets (to be measured in M0/M3; not achieved numbers):
 | M3 | | admission at 8-64 nodes; rolling-upgrade re-admission; verifier HA at scale; BF4 separate, combined and mixed-placement production profiles at measured scale (MVP §21 L1573); optional embedded-BF4 admission when selected | "measured refresh/restart load at 64 storage nodes plus KMS/LB roles" (MVP §18 L1323); M3 scale (COV L48) | [ARCH] |
 | C0-C8 | C1: `kind = 3` confidential decisions and contract freeze | next phase (§3.26); C0 exploration may run alongside M0 and adds no confidential-runtime requirement to baseline deployments (MKT L735; MVP §21 L1576) | "C1 handoff freezes ... `AttestationProvider`, `AdmissionPolicy`, `EndpointIdentity`" (COV L240) | [ARCH] |
 
-**What the single fsp01 BF3 (B3220, firmware 32.45.1020, DOCA 3.0.0058, Ubuntu 22.04, Secure Boot enabled, DPU mode) can and cannot prove**
+**What the single fsp01 BF3 (B3220, firmware 32.50.1002, DOCA 3.5.0098, Ubuntu 24.04.4 since 1 November 2026 (D26), Secure Boot enabled, DPU mode) can and cannot prove**
 
 | Provable on fsp01 (label as single-card development evidence) | Needs more hardware |
 |---|---|
@@ -1996,7 +1996,7 @@ actions.
 | CT-ID-41 | Verifier self-identity: a member's signer refuses its own card's device decision and its own listener leaf; the first member's root-signed bootstrap artefacts expire unless the second member issues replacements (INV-ID-41) | unit / multi-card |
 | CT-ID-42 | Pre-admission verifier access: an `MK`-authenticated session may open challenges and submit evidence only for its own `NodeId`; an unassociated fingerprint, another node's `NodeId` or any other method is refused (INV-ID-44) | unit / real-card |
 | CT-ID-43 | KMS profile resumption: resumption without a fresh admitted hybrid exchange is refused; tickets stop resuming after a trust-bundle, revocation or admission-generation change (MVP §10 L730) | real-card |
-| CT-ID-44 | Post-change re-admission: a `FirmwareChange`/`PostUpdate` trigger forces fresh device evidence; a restored provider or recovery-installed artifact stays data-not-ready until current admission; the owner's task ID survives retries; stale security signals never admit (MVP §3 L212; §18 L1360; NVI §4 L146; MKT L712). On fsp01 the trigger is policy-driven only, because firmware updates need the operator's go | real-card / multi-card |
+| CT-ID-44 | Post-change re-admission: a `FirmwareChange`/`PostUpdate` trigger forces fresh device evidence; a restored provider or recovery-installed artifact stays data-not-ready until current admission; the owner's task ID survives retries; stale security signals never admit (MVP §3 L212; §18 L1360; NVI §4 L146; MKT L712). On fsp01 a firmware change happens only as a recorded upgrade the operator authorised (operator decision, 1 November 2026 (D26)), which then provides a real `FirmwareChange` trigger; otherwise the trigger is policy-driven | real-card / multi-card |
 | CT-ID-45 | CP-020 publisher identities: certificate, origin and revocation failures and reconnect storms leave no unauthenticated feed and revoke promptly (MVP §16 L1189; §18 L1315) | real-card / multi-card |
 | CT-ID-46 | Embedded/compute-tray profile (when selected): admission needs the exact SKU/execution-mode row; DPU/tray/host resets and takeover on a different tray re-admit before serving; GPU workloads obtain no infrastructure credentials (MVP §18 L1316; §19 L1394) | multi-card (embedded hardware) |
 | CT-ID-47 | Hardware-class matching: a product-family name, BF3 mapping or GPU SDK result never admits a BF4 or Vera row (CONF §1 L23; MVP §3 L272) | unit |
@@ -2296,3 +2296,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | Cross-seam adjudication (version unchanged, pre-freeze): new §3.19.1 defines `authz-assertion` (requested by SEAM-14 OD-AUZ-27) as signing SEAM-14 `KmsAdminAssertion`s with the minter's existing `svc` leaf (`agent` on the KMS card for node authority, `storage` hosting CP-018 for cluster authority; chain in COSE `x5chain`), plus the signer check nv-stx-kms runs. No ring, key or certificate added. Updated to match: §1 row 16, §3.2 `src/signing.rs`, the §3.13 `svc-mtls-v1` Used-by cell, a §3.19 pointer, the §3.20 agent, storage and nv-stx-kms rows, `ID_KEY_POSSESSION_FAILED`, INV-ID-49, CT-ID-52 and the §11 SEAM-14/SEAM-22 rows |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: `RolePolicy.approved_releases` as `Vec<ArtifactDigest>`; §11 SEAM-09 interface is `AdmittedPeer`; `console.api` → `console-tls-v1` via SEAM-12 `tls.console`, E-21/E-23 dialled by `nv-stx-provider@cp-023`, §13 item 5 request closed; 0x00E8 `EnrollmentGrantId` minted by `nv-stx-console`; `authz-assertion` signing use (§3.19.1, INV-ID-49, CT-ID-52); no ID renumbered, no OD changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze); §12 OD-ID-20 closed at (a), one process `services/nv-stx-agent` for the agent and its built-in management host, and OD-ID-22 closed at (a), a single console owner per card is absolute for M0-M3, both by operator decision, 31 October 2026 (D16), as interpretations with the MVP text unchanged; the INV-ID-38 note now says single ownership is absolute for M0-M3 (OD-ID-22 closed, D16) instead of "see OD-ID-22". D16 is the only decision routed to this seam; no M0 §11 recommendation applies here; no ID renumbered |
+| 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): SPDM/Redfish qualification and the §9 fsp01 heading name the D26 pin (firmware 32.50.1002, DOCA 3.5.0098, Ubuntu 24.04.4); CT-ID-44 notes that a D26 recorded upgrade gives a real firmware-change trigger on fsp01; version unchanged (editorial, no contract change) |

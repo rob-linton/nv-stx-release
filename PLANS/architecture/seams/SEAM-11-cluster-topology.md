@@ -1594,12 +1594,12 @@ change without infrastructure quorum fails with SEAM-03 `MD_CATALOG_UNAVAILABLE`
 | M2 | catalogue adds EC entries in use | rack-aware DOCA 4+2 EC placement; EC-aware routing; automatic shared pools with private logical allocations; advanced CP-013/CP-016 (CPD L250) | "rack-loss/repair and quorum tests" (MVP §21 L1572) | Deliverables and evidence [ARCH]; catalogue rule [PROPOSED] |
 | M3 | | 8-64 nodes, rack ingress scale-out, mixed placement, optional embedded-BF4 profile, published namespace counts and topology per SKU (CPD L251) | whole-rack/ToR/uplink ingress loss, surviving ingress/storage/quorum capacity, combined-role DPU loss (MVP §21 L1573; §18 L1364) | [ARCH] |
 
-**What the single fsp01 BF3 can and cannot prove** (B3220, PSID MT_0000000884, DOCA 3.0.0058, Ubuntu 22.04,
-32 GB; brief §6)
+**What the single fsp01 BF3 can and cannot prove** (B3220, PSID MT_0000000884, DOCA 3.5.0098, Ubuntu 24.04.4,
+32 GB; operator decision, 1 November 2026 (D26))
 
 | Provable on fsp01 (label as single-card development evidence) | Needs more hardware |
 |---|---|
-| Agent inventory report from a real card: DPU class, part number/PSID, firmware 32.45.1020, BSP, execution mode, NICs (`p0`/`p1`, `oob_net0`, SF) counted as NICs not nodes; claim classes; no probing from the empty core (CT-TOP-42, -43) | Any independent failure domain, replica, EC domain or voter claim (MVP §3 L232; PDE L41) |
+| Agent inventory report from a real card: DPU class, part number/PSID, firmware 32.50.1002 (D26), BSP, execution mode, NICs (`p0`/`p1`, `oob_net0`, SF) counted as NICs not nodes; claim classes; no probing from the empty core (CT-TOP-42, -43) | Any independent failure domain, replica, EC domain or voter claim (MVP §3 L232; PDE L41) |
 | Tag validation with a lab operator inventory (`site: lab-fsp`, `rack: lab-rack-01`, `server: fsp01`) and conflicting-source detection | Rack, ToR, uplink, power or whole-rack loss (MVP §18 tests 8, 15) |
 | `OneNodeDevelopment` shape with `HaClaim::None` shown by API and CLI (CT-TOP-33) | `1+N` ingress behind HAProxy, cross-rack routing, surviving-capacity validation under real load (MVP §21 L1580) |
 | Per-role readiness of combined lb + storage (+ dev KMS) on one card; restart gives a new instance generation; stale-generation rejection (CT-TOP-44, -15 local half) | Remote RDMA, remote candidates, cross-node protection writes (PDE L42) |
@@ -1611,7 +1611,8 @@ change without infrastructure quorum fails with SEAM-03 `MD_CATALOG_UNAVAILABLE`
 | Inventory records the card-owned boot NVMe (behind the BF3 SoC's own PCIe bridges) as DPU-accessible, and the pre-existing resident services (kubelet, OVS, DMS, XLIO) in `resident_baseline` | A DPU-owned *data* pool: the only data disk is the fsp01 host's NVMe exported over NVMe-oF/RDMA, which fails MVP §1 constraint 3 and the M0 local-disk stop/go check (MVP §21 L1582); qualification needs DPU-owned NVMe/HDD |
 | One-card storage/processing scenarios on real XFS and TiKV/PD with restarts (they qualify only those single-card scenarios) | Anything a VM, emulated service, host-side metadata or synthetic hardware run would claim: those never satisfy integration (MKT L767; MVP §1 L22) |
 
-Thermal note: keep fsp01 scenarios short and behind the thermal guard (brief §6); a run interrupted by the
+Thermal note: fsp01 scenarios carry a `card-guard` heartbeat timeout and pull back only on a throttle signal, with
+temperatures recorded and no run-length cap (operator decision, 1 November 2026 (D25)); a run interrupted by the
 card's SSD dropping off the bus is reported as a harness/platform outcome, not a topology result.
 
 ## 10 Conformance tests
@@ -1975,3 +1976,4 @@ skill `.claude/skills/nv-stx-seam-cluster-topology/SKILL.md`):
 | 0.1 | 31 October 2026 | Ingress drain diagram names the SCC answer `DrainProgress {Drained, dma_fenced=true, unresolved=[]}` (SEAM-17 §3.21.1); no ID renumbered |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: LB placement-cache gap detection uses SEAM-03 `InvalidationDelivery::Batch` `from`/`reached` and `ResetRequired { resume_from }` (also sent for `MD_FEED_GAP`), resubscribe point named (§3.23); ingress drain answer is SEAM-17 `DrainProgress` (§3.16 diagram); `ClusterManagement` nodes serve CP-018/CP-019 cluster routes only with nv-stx-storage and `S3Adapter` routes only with nv-stx-lb until SEAM-17 OD-MGT-19 settles cross-card reach (SEAM-17 §3.2.1 card-local SCC dispatch; §3.8); no ID renumbered |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-TOP-01 closed at (b) by operator decision, 31 October 2026 (D16): nv-stx-lb is a pooled service with namespace-bound contexts, caches and buffers, identical to SEAM-08 OD-RPC-03 (MVP §9 L611 read as namespace-bound context, architecture text unchanged); §14 trace row for MVP §9 L611 notes the reading. OD-TOP-25 stays open; its default (a) is the working assumption under operator decision, 31 October 2026 (D20). Version unchanged (0.1, pre-freeze draft); no ID renumbered |
+| 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §9 fsp01 facts follow D26 (DOCA 3.5.0098, Ubuntu 24.04.4, firmware 32.50.1002); the thermal note follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |

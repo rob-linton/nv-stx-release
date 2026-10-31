@@ -483,7 +483,7 @@ below is [PROPOSED]; the set of bound attributes is [ARCH].
 | `window_size`, `window_count` | `u32`, `u16` | bytes, count | Relay legs |
 | `ttl_ms` | `u32` | ms | Relative; receiver computes a local monotonic deadline at receipt (OD-TR-11) |
 | `profile` | `TransportKind`, `FabricProtection`, `FabricSuiteId` | — | Selected at dispatch |
-| `peer_blob` | `bytes` (≤ 4 KiB, proposed bound) | — | Provider-private remote addressing material whose content is defined by the pinned vendor stack (qualify in M0 on DOCA 3.0.0058 / the pinned NIXL/UCX release; the plans do not specify it). Opaque to every crate except CP-015; redacted from logs and traces (MVP §16 L1089); never cached as a placement hint (MVP §12 L882) |
+| `peer_blob` | `bytes` (≤ 4 KiB, proposed bound) | — | Provider-private remote addressing material whose content is defined by the pinned vendor stack (qualify in M0 on DOCA 3.5.0098, D26 / the pinned NIXL/UCX release; the plans do not specify it). Opaque to every crate except CP-015; redacted from logs and traces (MVP §16 L1089); never cached as a placement hint (MVP §12 L882) |
 
 Rules [ARCH unless marked]: every remote range stays inside its authorised descriptor (MVP §8 L582); possession of a
 descriptor, chunk location or RDMA token is not authorisation to disclose (MVP §9 L613); the receiver validates
@@ -507,7 +507,7 @@ pub enum ExposureMode {
 | Pool the allocator and completion machinery, but expose actively only through exact-range windows or qualified isolated registrations/device contexts | [ARCH] (MVP §6 L430) |
 | Where the NIC/provider cannot enforce that granularity, use brokered transfer or an enforceably scoped resource loan and budget it honestly | [ARCH] (MVP §6 L430) |
 | A registration wider than the capability is rejected or replaced by an isolated bounded staging region | [ARCH] (MKT §9 L440, §12 L612) |
-| Which of modes 1 and 2 the pinned DOCA/NIXL/UCX stack supports on BF3/BF4, and at what granularity, is not stated in the plans: qualify in M0 (dev card: DOCA 3.0.0058, firmware 32.45.1020) | [PROPOSED] (OD-TR-06) |
+| Which of modes 1 and 2 the pinned DOCA/NIXL/UCX stack supports on BF3/BF4, and at what granularity, is not stated in the plans: qualify in M0 (dev card: DOCA 3.5.0098, firmware 32.50.1002 since 1 November 2026, operator decision D26) | [PROPOSED] (OD-TR-06) |
 | On SEAM-10 ABI v1, `ExactRangeWindow` is realised as one shim region per pool slot, registered when the pool is created and rekeyed (`region_rekey`: deregister/reregister unless OD-FFI-08 qualifies a cheaper vendor invalidation) before relabel whenever the slot was exported since its last rekey (SEAM-10 INV-FFI-17). Sub-range export of a larger registration does not exist in ABI v1 (`region_export` is whole region only; INV-FFI-16: one registration exposes one granted window) and needs a SEAM-10 minor version. A remotely exposed lease in this mode therefore covers its whole slot (`range = [0, slot_len)`), and relay pools size slots to the window; a grant smaller than its slot uses mode 2 or 3. The relabel rekey is a registration cost per cross-owner reuse of an exported slot, measured in M0 and reported (MVP §18 L1229 asks to avoid per-object registration); same-scope reuse needs none | [PROPOSED] |
 | Separate protection domains alone are not proof of isolation; a compromised tenant worker must be unable to register, read or DMA into foreign memory | [ARCH] (MVP §6 L428) |
 | No permanent VF/PD/registered-memory pool per inactive namespace; active isolation resources are allocated on demand | [ARCH] (MVP §6 L430; MKT §3 L123; CPD L63) |
@@ -1036,7 +1036,7 @@ and bounded delegation depth prevent loops and duplicates (MVP §12 L971). Deadl
 expiry is a cancel request, not completion (INV-TR-04). Crash recovery: the broker ledger is volatile per service
 instance; after an unclean exit nv-stx-agent reports "DMA cleanup unresolved" for that service until the OS/driver
 cleanup is observed, and shared memory exposed by the dead process is not reused before then (PDE §5 L119;
-ADMIN §9.5 L336). The observation method on DOCA 3.0 / kernel 5.15 is "qualify in M0". [PROPOSED]
+ADMIN §9.5 L336). The observation method on DOCA 3.5 / kernel 6.8 (the D26 pin) is "qualify in M0". [PROPOSED]
 
 Failpoints: this seam confirms the SEAM-20 §3.28 names `tr.peer.unreachable` (RDMA path unreachable before
 dispatch), `tr.permit.drop` (permit lost: staged data only) and `tr.descriptor.expire` (descriptor TTL expiry),
@@ -1135,7 +1135,7 @@ formats without implying BF3 production storage/ingress support or BF4-equivalen
 
 **What fsp01 can and cannot prove for this seam** (brief §6 facts; all results labelled development evidence):
 
-| Capability | fsp01 (BF3 B3220, DOCA 3.0.0058, fw 32.45.1020, kernel 5.15.0-1065-bluefield) | Needs |
+| Capability | fsp01 (BF3 B3220, DOCA 3.5.0098, fw 32.50.1002, kernel 6.8.0-1030-bluefield; D26) | Needs |
 |---|---|---|
 | Typed buffers, ledger, state machine, permit matcher, segmentation planner | Yes (unit and golden fixtures off card; on-card runs for real processes) | — |
 | Empty-core no-RDMA/no-pinned check | Yes | — |
@@ -1154,7 +1154,8 @@ hugepages; resident OVS, XLIO/VMA daemons and the DOCA telemetry pod may hold co
 (`mlx5_0..mlx5_3`); this is unverified and is confirmed read-only at M0 (SEAM-26 §3.28) before CP-015 receives
 `Use`/`Allocate` delegations; CP-015 claims devices and queues only through the SEAM-26 ownership registry and
 changes no OVS/eSwitch state; RDMA loopback
-runs are short and behind the thermal guard; the card clock is unreliable after reboot, hence relative TTLs
+runs carry a `card-guard` heartbeat timeout and pull back only on a throttle signal (operator decision,
+1 November 2026 (D25)); the card clock is unreliable after reboot, hence relative TTLs
 (OD-TR-11).
 
 ## 10 Conformance tests
@@ -1445,3 +1446,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.1 | 31 October 2026 | Cross-seam adjudication (no ID renumbered): lease field `endpoint` typed `AdmittedPeer` (formerly `EndpointBinding`, a name reserved for SEAM-02's `(EndpointId, EndpointGeneration)` pair), the same type `DeviceTransferProvider::open_peer` takes; declared in `src/lease.rs` (§3.6, §3.18, §11) |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: compat-relay `PayloadChannelToken` binding sourced per leg from SEAM-08 C1/C4 `Accepted.payload_bind` (§3.15, CT-TR-51, §11); lease `endpoint` type renamed `AdmittedPeer` (§3.6, §3.18, §11); no OD changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-TR-10 closed by operator decision, 31 October 2026 (D13): option (a), cuObject client-facing only and NIXL internal, "cuStorage" means cuObject, and the supporting-protocol exception list is recorded as the M0 resolution (interpretation, MVP §22 L1593 text unchanged; same ruling closes SEAM-10 OD-FFI-14); §9 M0 row moves the mapping from the feasibility list into the frozen contract; §14 trace row added for MVP §22 L1593 and §23 L1682; no ID renumbered; version stays 0.1 (pre-freeze draft) |
+| 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA/firmware/kernel facts in §3 and the §9 capability table name the D26 pin (DOCA 3.5.0098, firmware 32.50.1002, kernel 6.8.0-1030-bluefield); RDMA loopback runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |

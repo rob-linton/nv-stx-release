@@ -996,7 +996,7 @@ never routed through the CP-020 publisher or the console.
 | `health` | `Ready`, `Degraded`, `Draining`, `Fenced` | | [ARCH] distinguish failed/draining from momentary saturation; readiness covers authority and transport capacity (MVP §12 L858); state names [PROPOSED] |
 | `source_disk_queue` | ≤ 16 x `{ pool: OpaquePoolRef, depth: u32, p99_us: u32 }` | ops, µs | [ARCH] source disk queues (MVP §12 L898) |
 | `cpu_busy_permille` | u16 | 0..1000 | [ARCH] CPU (MVP §12 L898) |
-| `doca_queue_depth` | u32 | ops | [ARCH] DOCA queues (MVP §12 L898); which DOCA counter supplies it: qualify in M0 against DOCA 3.0.0058 on the dev card |
+| `doca_queue_depth` | u32 | ops | [ARCH] DOCA queues (MVP §12 L898); which DOCA counter supplies it: qualify in M0 against DOCA 3.5.0098 on the dev card (D26) |
 | `transform_rate` | `{ class, bytes_per_s: u64 }` per class (compress, decompress, encrypt, decrypt, ec) | B/s | [ARCH] transform throughput (MVP §12 L898) |
 | `memory_free`, `staging_free` | u64 | bytes | [ARCH] memory/buffer availability (MVP §12 L898) |
 | `relay_windows_free` | u32 | windows | [ARCH] memory/buffer availability (MVP §12 L898) |
@@ -1352,7 +1352,7 @@ descriptors or client tokens inside hints [ARCH] (MVP §12 L882, L952); another 
 | M3 | | 8-64 node operation, rack ingress scale-out, rolling upgrades across minors | routing-mode comparisons at 8-64 nodes, rack-local PUT tests, whole-rack/ToR ingress loss (MVP §21 L1573; MVP §18 tests 10, 15, 16); BF3 development results reported separately (MVP §21 L1573) | stage scope [ARCH] (MVP §21 L1573); feature mapping [PROPOSED] |
 | C1 | `conf.ext-context` defined | confidential claims in `ExtensionContext` | baseline API/format versions and extension interfaces recorded at M3-to-C1 handoff (CONF §15.4 L641); the `ext` field reservation itself ships from M0/M1 because baseline M1 delivers the seams the confidential layer needs, and C0 exploration may run alongside M0 (CONF §1.4 L80) | [ARCH] (CONF §1.4 L80; CONF §15.4 L641); bit 64 [PROPOSED] |
 
-**What the single fsp01 BF3 (B3220, DOCA 3.0.0058, Ubuntu 22.04, 32 GB) can and cannot prove**
+**What the single fsp01 BF3 (B3220, DOCA 3.5.0098, Ubuntu 24.04.4, 32 GB since 1 November 2026, operator decision D26) can and cannot prove**
 
 | Provable on fsp01 (label as single-card development evidence) | Needs more hardware |
 |---|---|
@@ -1368,7 +1368,8 @@ descriptors or client tokens inside hints [ARCH] (MVP §12 L882, L952); another 
 [ARCH] Local-only success never passes multi-node/RDMA qualification; separate-role deployments and
 local-versus-remote scheduling must stay functional (MVP §18 L1317), and extra processes on one card never stand
 in for independent replicas, EC domains or voters (MVP §3 L232). Every fsp01 result for this seam is reported as
-"single BF3 B3220, DOCA 3.0.0058, host-exported NVMe-oF data disk, development evidence only".
+"single BF3 B3220, DOCA 3.5.0098, host-exported NVMe-oF data disk, development evidence only" (the DOCA the run
+used: 3.5.0098 since 1 November 2026, D26; earlier records keep 3.0.0058).
 
 Thermal note: the card idles at 84-91 °C and its SSD dropped off the bus on 29 October 2026; run short,
 thermally guarded scenarios. Performance numbers from fsp01 are not representative.
@@ -1687,3 +1688,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | Cross-seam adjudication (round 2; no method ID or code changed): the C2 method 7 `AppendMeterCheckpoint` request carries `producer_kind: u8`, the SEAM-18 `ProducerKind` code (must be 1 = `LbRelay`), mirroring SEAM-03 §3.16. Neither `nv-stx-metadata` nor `nv-stx-rpc` needs an `nv-stx-telemetry` edge. The §3.20 prose and CT-RPC-48 now say "1 (`LbRelay`)". |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 2: C2 `AppendMeterCheckpoint` `producer_kind` is a plain `u8` SEAM-18 code (1 = `LbRelay`) mirroring SEAM-03 §3.16, `producer_id` noted as SEAM-02 TypedId 0x00A0; §3.20 prose and CT-RPC-48 aligned; no OD, method ID or crate edge changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze draft); §12 OD-RPC-03 closed at (b), a pooled nv-stx-lb with namespace-bound contexts, keys, caches and buffers, with MVP §9 L611 "namespace-private load balancer" read as namespace-bound context, an interpretation with the MVP text unchanged (operator decision, 31 October 2026 (D16); SEAM-11 OD-TOP-01 is the same decision); the §9 M0 row and the §14 source-trace row for MVP §19 L1392 now cite the closure. D16 is the only decision routed to this seam; no M0 §11 recommendation applies here; no ID added, renumbered or removed |
+| 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the `doca_queue_depth` qualification, the §9 fsp01 heading and the evidence label name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); records from before 1 November 2026 keep 3.0.0058; version unchanged (editorial, no contract change) |

@@ -2,9 +2,9 @@ x-nv-stx-seam = "SEAM-03"
 x-nv-stx-seam-version = "0.1"
 
 # SEAM-03 metadata-store codes, domain 0x03 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
-# Meanings and table order: SEAM-03 §6 (ordinals 1-20 in that order). Kind, retry and effect: SEAM-20 §3.6 MD table;
-# MD_VALUE_MALFORMED has no §3.6 row yet, so SEAM-03 §6's proposal (integrity_failure / no) stands (§3.4 rule row:
-# owner proposals are accepted unless §3.6 overrides them). Names, ordinals and kinds are append-only (INV-ERR-03).
+# Meanings and table order: SEAM-03 §6 (ordinals 1-20 in that order). Kind, retry and effect: SEAM-20 §3.6 MD table
+# (MD_VALUE_MALFORMED on the MD_OWNERSHIP_MISMATCH / MD_KEY_MALFORMED row: integrity_failure / no / none, accepting
+# SEAM-03 §6's proposal). Names, ordinals and kinds are append-only (INV-ERR-03).
 # Concealed rendering of MD_SCOPE_VIOLATION and MD_OWNERSHIP_MISMATCH is the renderers' job (SEAM-20 §3.9).
 # `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/md.rs; never edit the generated file by hand.

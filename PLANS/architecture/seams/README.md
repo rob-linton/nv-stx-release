@@ -7,7 +7,7 @@
 | Seams | 26 (SEAM-01 to SEAM-26), all drafts for the M0 freeze: SEAM-01 at version 0.3 (WP-M0-02, then WP-M0-03) and SEAM-17 at version 0.3 (WP-D1-11, then WP-M0-14); SEAM-02 and SEAM-20 (WP-M0-07), SEAM-16 (WP-M0-15) and SEAM-19 (WP-D1-11) at version 0.2; every other seam at 0.1 (section 3) |
 | Router skill | [`.claude/skills/nv-stx-seams/SKILL.md`](../../../.claude/skills/nv-stx-seams/SKILL.md) |
 | Open decisions | 620 recorded across the seams: 554 open, 65 closed in draft, 1 retired (section 9; 436 of the open ones decide by M0, 118 later; recounted from every document's §12 on 1 November 2026, after the operator decisions of 31 October 2026 closed 17, WP-M0-02 closed 10 SEAM-01 decisions, OD-WS-15 by operator ruling of 1 November 2026, SEAM-22 OD-KMS-25/26 were added by WP-M0-16 task 2a, and WP-M0-07 closed OD-ERR-01, OD-ERR-02 and OD-DM-17) |
-| Operator decisions | D1-D24 of 31 October 2026 in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) are authoritative; how D24 (one card, 1 TB NVMe development storage) reads in every seam is in section 1 |
+| Operator decisions | D1-D24 of 31 October 2026 and D25-D29 of 1 November 2026 in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (v1.1) are authoritative; how D24 (one card, 1 TB NVMe development storage) and D25-D28 read in every seam is in section 1 |
 | Authority | Each seam document is the contract for its seam. This README summarises them; where it disagrees with a seam document, the seam document wins, and the architecture (`PLANS/architecture/*.md`) wins over both |
 
 ## 1 Purpose
@@ -63,8 +63,20 @@ How to use this folder:
 [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (D1-D24). The decisions
 are authoritative for every seam document and are cited as "operator decision, 31 October 2026 (Dn)". D7,
 D13-D16 and D24 closed 17 open decisions (section 9, IDs kept); under D20 every other open decision due by M0 runs on its
-recommended default, tagged with its OD ID in code, until the M0 freeze confirms it. D24 is read the same way in
-every seam, so it is recorded here once rather than in each seam's §9:
+recommended default, tagged with its OD ID in code, until the M0 freeze confirms it.
+
+**Operator decisions of 1 November 2026 (D25-D29, OPERATOR-DECISIONS.md v1.1)** are cited as "operator decision,
+1 November 2026 (Dn)". D25: thermal run control is throttle-only (pull back on a throttle signal, never on a
+temperature threshold; temperatures recorded) and there is no run-length cap; every run keeps a `card-guard`
+heartbeat timeout and the non-thermal aborts; it supersedes D2 and D3's abort. D26: the fsp01 pin is DOCA 3.5.0098,
+BSP 4.16.0, NIC firmware 32.50.1002, Ubuntu 24.04.4, kernel 6.8.0-1030-bluefield, glibc 2.39, 4 KiB pages (BFB
+`bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod`); it supersedes D11, and the off-card builders stay Ubuntu 22.04 /
+glibc 2.35. D27: `ring` only inside third-party crates (SEAM-01 0.2). D28 (a): the development KMS state lives at
+`/var/lib/nv-stx/dev/kms` on the boot SSD. D29: stage answers (GDB via the console channel; DEV-4 Q5/Q12). Seam text
+not yet swept is read through OPERATOR-DECISIONS.md "Reading rule for D25-D29"; the seam documents were swept on
+1 November 2026 (SEAM-10, owned by another lane, excepted).
+
+D24 is read the same way in every seam, so it is recorded here once rather than in each seam's §9:
 
 - **Development needs exactly one card.** DEV-0..DEV-4 and the PDK must all be completable on the single fsp01
   BF3. Where a seam's §9 stage table, a CT or an OD requires more than one card, a BlueField-4, a fabric (a
@@ -77,8 +89,9 @@ every seam, so it is recorded here once rather than in each seam's §9:
 - **Development storage is the 1 TB NVMe `/mnt/kingston1tb`** (the host's NVMe, reached by the BF3 as an
   NVMe-oF/RDMA export): the XFS object pool and the TiKV/PD state both live there (SEAM-04 OD-PF-20, SEAM-03
   OD-MD-21, SEAM-19 OD-DEP-20). The card's boot SSD carries only the OS and the installed nv-stx software,
-  packages, configuration and host journal; the eMMC is never wiped as part of the plan. D24 supersedes D5 for
-  development data.
+  packages, configuration and host journal, plus the colocated development KMS state at `/var/lib/nv-stx/dev/kms`
+  (operator decision, 1 November 2026 (D28 (a))); the eMMC is never wiped as part of the plan. D24 supersedes D5
+  for development data.
 - **Results from `/mnt/kingston1tb` are development storage evidence only**, never durability, card-owned-disk
   or qualification evidence.
 
@@ -338,8 +351,8 @@ Rules that every seam document and skill follows:
   inconsistent, the seam records an open decision (`OD-<CODE>-NN`) with its options, a recommended default
   and a "decide by" stage.
 - NVIDIA, TiKV, HAProxy and cuObject API facts are never invented. A vendor detail the plans do not give is
-  marked "qualify in M0", with the development card's versions (DOCA 3.0.0058, BF3 B3220, Ubuntu 22.04,
-  glibc 2.35).
+  marked "qualify in M0", with the development card's versions (DOCA 3.5.0098, BSP 4.16.0, BF3 B3220,
+  Ubuntu 24.04.4, kernel 6.8.0-1030-bluefield, glibc 2.39; operator decision, 1 November 2026 (D26)).
 - Numbers in the architecture are "proposed engineering acceptance criteria, not achieved benchmarks" (MVP §1
   L50). Seam documents keep that framing, and they label their own numbers [PROPOSED].
 - The names `nv-stx-console` and `nv-stx-verifier` are always labelled "[PROPOSED] decision, named by product
@@ -606,7 +619,7 @@ Source: [SEAM-03 §12](SEAM-03-metadata-store.md#12-open-decisions). Skill: `nv-
 | OD-MD-18 | Continuation-token key custody | Service credential root (raw profile must not need KMS): the per-namespace key is HKDF-derived from … | M0 with SEAM-13 | open |
 | OD-MD-19 | No seam explicitly owns the `POST /v1/search` query/keyset-paging/explain contract or the FP-01..FP-04 provider families (ADMIN §9.2 L279; §9.6 … | (a), as written in §1 and §3.11; revisit (b) when FF-004/FF-012 start | M0 freeze, with SEAM-16 and SEAM-17 | open |
 | OD-MD-20 | MVP §6 L477 still keys the "Chunk directory" by `(security-domain, strong-content-digest, encoding-version)`, while MVP §23 L1764 recommends a … | Closed: operator decision, 31 October 2026 (D15): (a); MVP §6 L477 now splits the record directory (keyed by record ID) from the optional CP-009 fingerprint index, so the §6 table no longer blocks the CP-019 schema freeze | M0 freeze; closed 31 October 2026 (D15) | closed in draft |
-| OD-MD-21 | fsp01 development: TiKV/PD data on the root ext4 filesystem of the 128 GB boot NVMe, or a dedicated partition/filesystem on it (the eMMC is unused … | Closed: operator decision, 31 October 2026 (D24), superseding D5 for development data: (c) TiKV/PD state on the 1 TB NVMe `/mnt/kingston1tb` beside the XFS pool, with the free-space floor alarm; development storage evidence only; the boot SSD holds only OS, software, config and host journal | M0; closed 31 October 2026 (D5), outcome replaced by D24 | closed in draft |
+| OD-MD-21 | fsp01 development: TiKV/PD data on the root ext4 filesystem of the 128 GB boot NVMe, or a dedicated partition/filesystem on it (the eMMC is unused … | Closed: operator decision, 31 October 2026 (D24), superseding D5 for development data: (c) TiKV/PD state on the 1 TB NVMe `/mnt/kingston1tb` beside the XFS pool, with the free-space floor alarm; development storage evidence only; the boot SSD holds only OS, software, config, host journal and the dev KMS state (D28 (a)) | M0; closed 31 October 2026 (D5), outcome replaced by D24 | closed in draft |
 | OD-MD-22 | Write-only meter checkpoint on the nv-stx-lb adapter (SEAM-25 OD-BIL-02) | (a); read-only is [PROPOSED], MVP §12 L880 forbids only raw credentials and arbitrary queries | M0 with SEAM-25, SEAM-08 | open |
 | OD-MD-23 | How nv-stx-lb reads the guard values and bucket context its CP-018 evaluation needs (SEAM-14 §3.8 `PolicyState`) | (a): `ReadPolicyState`, a fixed-shape point read for nv-stx-lb, keeping "no arbitrary query interface" (MVP §12 L880); carried as SEAM-08 C2 method 8 | M0 with SEAM-14, SEAM-08 | open |
 | OD-MD-24 | How a namespace-scope publication guards SEAM-14's cross-domain guard kinds `Principal`, `Tenant` and `System` | (a): namespace-domain mirror rows in PolicyStripe `0x05` kinds `0x03`-`0x05`; (b) contradicts [ARCH] MVP §6 L498; decided with SEAM-14 §3.12 | M0 with SEAM-14 | open |
@@ -731,7 +744,7 @@ Source: [SEAM-07 §12](SEAM-07-s3-api.md#12-open-decisions). Skill: `nv-stx-seam
 | OD-S3-21 | Exact Object Lock error codes and messages | Follow the pinned Cloudian release where it differs, documented as deviations | M0 / M2 | open |
 | OD-S3-22 | Response to a request whose bucket is unknown in this namespace vs exists without permission | `404` for absent, `403` for present without permission (names are namespace-local, so no … | M0 | open |
 | OD-S3-23 | Trusted-time unavailability at the S3 listener, and placement of the TrustedTime service on nv-stx-lb per SEAM-06 OD-LK-08 (SigV4 skew and presigned … | Not ready + `503` (`TrustedTime::now()` = `Err(TimeUnavailable)`, kind `freshness_unavailable`) … | M0 with SEAM-06 | open |
-| OD-S3-24 | cuObject header mapping, signing and lifetime; multi-registration part sequencing (MVP §22 L1593) | Qualify the server side with `libcuobjserver` 2.0 on fsp01 (DOCA 3.0.0058) in M0, then on BF4 … | M0 / M2 | open |
+| OD-S3-24 | cuObject header mapping, signing and lifetime; multi-registration part sequencing (MVP §22 L1593) | Qualify the server side with `libcuobjserver` 2.0 on fsp01 (DOCA 3.5.0098, D26) in M0, then on BF4 … | M0 / M2 | open |
 | OD-S3-25 | Object tag limits | AWS-compatible | M0 | open |
 | OD-S3-26 | Error code for an oversize header block | `400 RequestHeaderSectionTooLarge`; confirm in M0 that the pinned AWS error-code list and client … | M0 | open |
 | OD-S3-27 | ListObjects v1 / ListObjectVersions when the scan budget is exhausted before any visible entry (markers are client-visible keys) | Continue scanning up to a hard budget of 100,000 examined keys or 2 s (10 x the SEAM-03 per-page … | DEV-3 | open |
@@ -970,7 +983,7 @@ Source: [SEAM-15 §12](SEAM-15-key-provider.md#12-open-decisions). Skill: `nv-st
 | OD-KEY-19 | Which processes host the non-storage key roles, and is nv-stx-agent a `nvkms/1` client? | Decided (a): every working key stays in storage processes; nv-stx-agent is never a `nvkms/1` client (SEAM-13 §3.13, SEAM-22 §3.16, SEAM-12 E-03); `BackupWorker` host stays SEAM-24 OD-BAK-21 | Decided 31 Oct 2026 (with SEAM-12, SEAM-13, SEAM-22; SEAM-24 OD-BAK-21 open) | closed in draft |
 | OD-KEY-20 | Error envelope on the KMS wire: SEAM-20 §3 says the KMS protocol carries `ErrorStatus`, and seeds only some `KEY_*`/`KMS_*` codes | (a): `KeyStatus` keeps exhaustive client matching, SEAM-20 stays the single taxonomy; wire `DEVELOPMENT_MODE_CONFLICT` uses SEAM-22 `KMS_DEV_MODE_CONFLICT` | M0 (with SEAM-20) | open |
 | OD-KEY-21 | Where KMS administration (member/quorum/sealed state, unseal/recovery, `/v1/system/key-providers`, `N/keys`) is served: COV §2 L46 lists it as … | Closed (a), by SEAM-22 OD-KMS-01 and SEAM-17 OD-MGT-08 (a): `KmsAdmin` reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the SCC; nothing on `kms.client` | Closed (owner SEAM-22 OD-KMS-01, with SEAM-17 OD-MGT-08) | closed in draft |
-| OD-KEY-22 | Exact `aws-lc-rs`/`rustls` releases, the hybrid group wire specification and the APIs used for group restriction, negotiated-group readout, KWP and … | Pin at M0 in the compatibility manifest after qualifying on the fsp01 BF3 (glibc 2.35, aarch64) and … | M0 | open |
+| OD-KEY-22 | Exact `aws-lc-rs`/`rustls` releases, the hybrid group wire specification and the APIs used for group restriction, negotiated-group readout, KWP and … | Pin at M0 in the compatibility manifest after qualifying on the fsp01 BF3 (glibc 2.39 since D26, aarch64) and … | M0 | open |
 
 ### SEAM-16 EXT: Extension host, hooks, providers and packages
 
@@ -982,7 +995,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-02 | Home of `EvidenceState`, `ReleaseState`, `PublicationProfile`, `ReceiptRef` needed by MD (L2), IO (L4) and EXT | (a), adopting SEAM-05's six `ReleaseState` values plus the separate per-gate `EvidenceState` of MKT … | M0 with SEAM-02/03/05 | open |
 | OD-EXT-03 | Provider artifact form (resolves OD-WS-04) given "unselected packages physically absent" (MVP §18 L1342) | Foundation static; CP-009..CP-012 (b) with a generated native shim crate `nv-stx-provider-abi` … | M0 measurement | open |
 | OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive … | M0 with SEAM-01/SEAM-08/SEAM-19 | open |
-| OD-EXT-05 | Worker spawn and confinement mechanism | (a), qualified on kernel 5.15, for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 … | M0 with SEAM-19 | open |
+| OD-EXT-05 | Worker spawn and confinement mechanism | (a), qualified on kernel 6.8 (the D26 pin), for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 … | M0 with SEAM-19 | open |
 | OD-EXT-06 | Worker RPC encoding | (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 | open |
 | OD-EXT-07 | Provider C ABI conventions | Adopt (answers OD-FFI-11 yes) | M0 with SEAM-10 | open |
 | OD-EXT-08 | Package container, signature and provenance envelope: DIST fixes the bound fields and one immutable format for unsigned development and signed … | = SEAM-19 OD-DEP-07/08 (owner): `.nvx` v1 with embedded DSSE and an OCI projection; `artifact_digest` = sha256(JCS(`manifest.json`)); OCI mapping per SEAM-23 OD-CON-26 | M0 with SEAM-19 (owner), SEAM-23 | open |
@@ -1002,7 +1015,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-22 | CP-001 HTTPS destination protocol/security profile (CPD §3 L97 says decide in M0) | Egress profile `https-webhook-v1`: TLS 1.3, broker-injected HMAC-SHA256 signature header, no … | M0 with CP-001 | open |
 | OD-EXT-23 | Licence/entitlement expiry contract (MKT §13 L669 requires an explicit contract) | Binding `Suspended(entitlement)` for new work; required gates follow their failure policy … | M1 | open |
 | OD-EXT-24 | Deduplication across mutually distrustful principals inside one namespace creates an existence oracle (CONF §5.2 L202 asks for an assessment; MVP §10 … | (b): baseline keeps (a) semantics, CP-009 accepts a `reduction_domain` narrowing that bucket owners … | M1 with SEAM-04/SEAM-15 | open |
-| OD-EXT-25 | CP-011 implementation used for M0 measurements and the first BF3 profile, given that DOCA AES-GCM status is inconsistent (GA vs alpha) between the … | (a) as the baseline; add (b) only after it is qualified in M0 on DOCA 3.0.0058 (fsp01) and … | M0 | open |
+| OD-EXT-25 | CP-011 implementation used for M0 measurements and the first BF3 profile, given that DOCA AES-GCM status is inconsistent (GA vs alpha) between the … | (a) as the baseline; add (b) only after it is qualified in M0 on DOCA 3.5.0098 (fsp01, D26) and … | M0 | open |
 | OD-EXT-26 | NVIDIA adapters whose vendor contracts do not exist yet (Sentry/Tower: announced, no public versioned SDK/wire schema; DOCA Memos: no public … | (a): families and manifest `integration` slot reserved, every method `EXT_UNSUPPORTED`, no endpoint … | each adapter's profile gate | open |
 | OD-EXT-27 | Channel between a systemd provider unit and its host (agent or data service) for `nvpv/1`, and between nv-stx-agent and a provider hosted by a data service that declares `nv-stx.mgmt-handler.v1` | (a): `nv-stx-provider@<cp>.socket` at `providers/<cp>/nvpv.sock` for the host, plus `nv-stx-provider-mgmt@<cp>.socket` at `provider-mgmt/<cp>/mgmt.sock` (group `nvstx-agent`, SEAM-12 0x0063, `nv-stx.mgmt-handler.v1` only) for a provider hosted by nv-stx-lb or nv-stx-storage; (c) loopback TCP and (d) relay through the data service are rejected | M0 with SEAM-19/SEAM-12 | open |
 | OD-EXT-28 | Home of the `ProcessingAuthority` trait (SEAM-01 §3.4 places it in `nv-stx-extension`, but the kernel publication guards and `nv-stx-object-io` must … | (a), consistent with OD-EXT-01; update SEAM-01 §3.4 in the same change | M0 with SEAM-01/SEAM-05 | open |
@@ -1104,7 +1117,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-17 | Where configuration preview workers run (PCFG §3 L81) | storage extension host (or CP-023 process when no data service), never the agent; absent ⇒ "pending … | M0 (SEAM-16/17) | open |
 | OD-DEP-18 | `nv-stx-agent` and the built-in management host as one process and binary | Closed: operator decision, 31 October 2026 (D16): one process and binary (MVP §3 L187 "one supervised resident host process"); interpretation, MVP text unchanged; same decision as SEAM-17 OD-MGT-30 | M0; closed 31 October 2026 | closed in draft |
 | OD-DEP-19 | Top-level `packaging/` directory | add (SEAM-01 to confirm) | M0 (SEAM-01) | open |
-| OD-DEP-20 | Pointer: fsp01 development storage (host-exported NVMe-oF XFS disk), owned by SEAM-04 OD-PF-20 | Closed with SEAM-04 OD-PF-20 (operator decisions, 31 October 2026, D5, D7, D24): the XFS pool and the TiKV/PD state (`nv-stx-meta/` beside the pool root) on `/mnt/kingston1tb`, labelled development-only, BOM `qualification_eligible = false`; the boot SSD holds only OS, software, config and host journal; DPU-owned-disk evidence is release-gate evidence on operator-provided hardware | DEV-0 (operator and M0 review, with SEAM-04); closed 31 October 2026 (D5, D7, D24) | closed in draft |
+| OD-DEP-20 | Pointer: fsp01 development storage (host-exported NVMe-oF XFS disk), owned by SEAM-04 OD-PF-20 | Closed with SEAM-04 OD-PF-20 (operator decisions, 31 October 2026, D5, D7, D24): the XFS pool and the TiKV/PD state (`nv-stx-meta/` beside the pool root) on `/mnt/kingston1tb`, labelled development-only, BOM `qualification_eligible = false`; the boot SSD holds only OS, software, config, host journal and the dev KMS state (D28 (a)); DPU-owned-disk evidence is release-gate evidence on operator-provided hardware | DEV-0 (operator and M0 review, with SEAM-04); closed 31 October 2026 (D5, D7, D24) | closed in draft |
 | OD-DEP-21 | Agent `WatchdogSec` vs idle wakeups | 60 s (one ping per 30 s), measured against the wakeup target | M0 | open |
 | OD-DEP-22 | Revoking development SSH access on disable | runbook plus recorded fingerprints; helper verb only if M0 qualifies a safe edit of … | DEV-1 | open |
 | OD-DEP-23 | Minimum systemd/cgroup for qualified OSes | require unified v2; preflight fails with `DEP_PLATFORM_UNSUPPORTED` otherwise | M0 | open |
@@ -1344,3 +1357,4 @@ Source: [SEAM-26 §12](SEAM-26-nvidia-platform.md#12-open-decisions). Skill: `nv
 | 0.1 | 1 November 2026 | SEAM-17 moved to version 0.3 (lane nv-stx3, WP-M0-14 Gate A/B default record R-1; rebased onto WP-D1-11's 0.2): OD-MGT-27's recommended default is now (b), an authenticated `/v1/health` (MVP §3 L185), with CT-MGT-70 appended. The header "Seams" row, the section 3 version cell and the section 9 OD-MGT-27 abridged default are updated; `seam-catalogue.toml` and `nv-stx-mgmt-api` `SEAM_VERSION` move to 0.3 in the same change. No OD opened, closed or retired, so section 9 counts are unchanged by this change |
 | 0.1 | 1 November 2026 | WP-M0-07 slice 1: SEAM-20 and SEAM-02 at 0.2. OD-ERR-01 (a), OD-ERR-02 (a) and OD-DM-17 (crate edge (a), minting (c)) closed; header "Seams" and "Open decisions" rows, section 3 version and count cells, the section 9 summary rows and the three section 9 rows updated, and OD-DM-17 removed from the "closes only part of the question" examples. Recount after rebasing onto SEAM-17 0.3 and WP-M0-16's OD-KMS-25/26: 620 (554 open, 436 by M0, 118 later; 65 closed in draft; 1 retired). SEAM-20 §3.4 gains `effect_allowed` and `[[reserved]]` in the fragment format; main schemas unchanged (`schemas/errors/`). Matrix, graph and owning crates unchanged |
 | 0.1 | 1 November 2026 | SEAM-01 0.3 (WP-M0-03 task 1, evidence contract; rebased onto SEAM-17 0.3 and WP-M0-07's SEAM-02/-20 0.2): §3.20 defines the run record `nv-stx.evidence.run.v1` (helper types, `ProbeRecord`, `observed_guard`, `harness_failure`, optional `labels` with `throttled` per operator decision D25), registers the shared `dev_limitations` vocabulary and states that a product failure is never relabelled (SEAM-01 owner review of #47); `cargo xtask evidence validate` now validates run records. Header and section 3 Version cells updated; `seam-catalogue.toml`, the SEAM-01 schema headers and the owning crates' `SEAM_VERSION` moved to 0.3 in the same change. No OD added, closed or renumbered, so section 9 counts are unchanged by this change (620; 554 open, 436 by M0, 118 later; 65 closed in draft; 1 retired) |
+| 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): header "Operator decisions" row and section 1 cite D1-D29 (OPERATOR-DECISIONS.md v1.1) with the D25-D29 reading and the reading-rule pointer; section 1's boot-SSD sentence and the OD-MD-21 / OD-DEP-20 cells add the development KMS state (D28 (a)); section 5's card versions and the OD-S3-24 / OD-KEY-22 / OD-EXT-05 / OD-EXT-25 cells follow the D26 pin. SEAM-10's OD-FFI-04 and OD-FFI-15 cells are left to SEAM-10's owner. No OD opened, closed or retired; counts unchanged |
