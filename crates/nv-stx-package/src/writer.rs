@@ -6,7 +6,7 @@
 //! [`crate::dsse::pae`] give the signer its input, and the finished envelopes are passed to
 //! [`ArtifactWriter::write_to`]. No key ever enters the writer.
 
-use crate::digest::{Hasher, Sha256Bytes, digest_text, hex, sha256};
+use crate::digest::{ArtifactDigest, Hasher, Sha256Bytes, artifact_digest, hex};
 use crate::dsse::{RELEASE_STATEMENT_SCHEMA, ReleaseStatement};
 use crate::json::jcs;
 use crate::manifest::{
@@ -91,7 +91,7 @@ fn hash_source(src: &dyn FileSource) -> io::Result<(u64, Sha256Bytes)> {
 pub struct ArtifactWriter<'a> {
     manifest: ArtifactManifest,
     manifest_bytes: Vec<u8>,
-    digest: Sha256Bytes,
+    digest: ArtifactDigest,
     files: Vec<WriterFile<'a>>,
 }
 
@@ -161,7 +161,7 @@ impl<'a> ArtifactWriter<'a> {
         if u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
             return invalid("manifest.json larger than 1 MiB");
         }
-        let digest = sha256(&manifest_bytes);
+        let digest = artifact_digest(&manifest_bytes);
         Ok(ArtifactWriter {
             manifest: template,
             manifest_bytes,
@@ -171,7 +171,7 @@ impl<'a> ArtifactWriter<'a> {
     }
 
     /// The artifact digest (SHA-256 of the `manifest.json` bytes).
-    pub fn artifact_digest(&self) -> Sha256Bytes {
+    pub fn artifact_digest(&self) -> ArtifactDigest {
         self.digest
     }
 
@@ -190,7 +190,7 @@ impl<'a> ArtifactWriter<'a> {
         let m = &self.manifest;
         let st = ReleaseStatement {
             schema: RELEASE_STATEMENT_SCHEMA.into(),
-            artifact_digest: digest_text(&self.digest),
+            artifact_digest: self.digest.to_string(),
             artifact_kind: m.artifact_kind,
             name: m.name.clone(),
             version: m.version.clone(),

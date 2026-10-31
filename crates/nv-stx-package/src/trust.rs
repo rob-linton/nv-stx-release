@@ -1,6 +1,6 @@
 //! The package trust policy (SEAM-19 §3.15, host journal record 0x8011; `schemas/formats/trust-policy.v1.schema.json`).
 
-use crate::digest::{parse_digest_text, sha256};
+use crate::digest::{ArtifactDigest, parse_artifact_digest, sha256};
 use crate::dsse::b64_decode;
 use crate::manifest::{ArtifactKind, ExecutionClass, key_id_ok, name_ok, publisher_id_ok};
 use serde::Deserialize;
@@ -69,7 +69,7 @@ pub struct FreshnessState {
     pub sequence: u64,
     pub issued_at_s: u64,
     pub expires_at_s: u64,
-    pub revoked_digests: Vec<[u8; 32]>,
+    pub revoked_digests: Vec<ArtifactDigest>,
     pub revoked_keys: Vec<String>,
     pub min_security_version: BTreeMap<String, u32>,
 }
@@ -241,7 +241,8 @@ impl TrustPolicy {
             .revoked_digests
             .iter()
             .map(|d| {
-                parse_digest_text(d).ok_or_else(|| PolicyInvalid(format!("revoked digest {d:?}")))
+                parse_artifact_digest(d)
+                    .ok_or_else(|| PolicyInvalid(format!("revoked digest {d:?}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if !f.revoked_keys.iter().all(|k| key_id_ok(k))

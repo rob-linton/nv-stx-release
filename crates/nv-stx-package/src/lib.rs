@@ -11,8 +11,8 @@
 //! Golden fixtures (`schemas/formats/fixtures/artifact/`) come from the independent reference
 //! `tools/fixture-ref/nvx.py`; `tests/ct_dep_11_nvx_golden.rs` requires this crate to reproduce every verdict.
 //!
-//! Interim (WP-M0-07): `ArtifactDigest` (SEAM-02 §3.7b) and the `DEP_*` registry fragment do not exist yet, so
-//! digests are `[u8; 32]` and errors carry [`DepCode`]; see `digest` and `error`.
+//! The artifact identity is [`ArtifactDigest`] from `nv-stx-types` (SEAM-02 §3.7b), re-exported here. Errors carry
+//! [`DepCode`], whose names are the `schemas/errors/dep.v1.toml` codes.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -31,7 +31,7 @@ pub mod trust;
 pub mod verify;
 pub mod writer;
 
-pub use digest::{Sha256Bytes, digest_text, parse_digest_text, sha256};
+pub use digest::{ArtifactDigest, Sha256Bytes, artifact_digest, sha256};
 pub use error::{DepCode, Rejection, VerifyError};
 pub use manifest::ArtifactManifest;
 pub use trust::{PolicyClass, PolicyInvalid, TrustPolicy};

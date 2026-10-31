@@ -51,11 +51,15 @@ crates = [
   "core-foundation-sys", "windows-core", "windows-implement", "windows-interface", "windows-result",
   "windows-strings", "js-sys", "wasm-bindgen", "wasm-bindgen-macro", "wasm-bindgen-macro-support",
   "wasm-bindgen-shared", "bumpalo", "wasip2", "wit-bindgen",
-  # nv-stx-package (L2) `.nvx` verifier and writer (WP-M0-08 task 2, Rust part): JSON (serde, serde_json and the
-  # serde derive chain, moved here from [tool]; tools keep using them, this class only adds product use) and the
-  # pure-Rust zstd decoder ruzstd 0.9.1 (no dependency with default features off)
-  "serde", "serde_core", "serde_derive", "serde_json", "itoa", "memchr", "zmij", "proc-macro2", "quote", "syn",
-  "unicode-ident", "ruzstd",
+  # serde: the optional `serde` feature of the L0 crate nv-stx-types (SEAM-02 §3.18; the JSON form of
+  # `ArtifactDigest`, §3.7b), which the SEAM-01 §3.3 L0 row allows by name, and nv-stx-package's manifest types;
+  # serde_core is its core half. The derive chain (serde_derive, proc-macro2, quote, syn, unicode-ident) stays [tool]:
+  # no product crate names it directly (check-deps classifies direct dependencies only).
+  "serde", "serde_core",
+  # nv-stx-package (L2) `.nvx` verifier and writer (WP-M0-08 task 2, Rust part): serde_json for the manifest,
+  # envelopes and trust policy, and the pure-Rust zstd decoder ruzstd 0.9.1 (no dependency with default features
+  # off). Their own dependencies (itoa, memchr, zmij) stay [tool] like the derive chain.
+  "serde_json", "ruzstd",
   # WP-M0-14 task 1: QUIC / WebTransport stack of CP-020's `quic` feature (SEAM-18 OD-TEL-06, XO option (B); note
   # PLANS/implementation/notes/WP-M0-14-quic-stack-selection.md). rustls on aws-lc-rs; no ring or openssl on any Linux
   # target. quinn core and UDP:
@@ -86,10 +90,12 @@ crates = []
 
 [tool]          # tools/xtask and L8 workstation tools only (never a direct dependency of a product crate)
 crates = [
-  "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick",
-  "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
+  "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr",
+  "itoa", "zmij", "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
   "const-oid", "cpufeatures", "toml", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
   "indexmap", "hashbrown", "equivalent",
+  # the serde derive chain, used by tools (serde itself is [library] since nv-stx-types uses it, SEAM-02 §3.18)
+  "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
   # test-only (layer T): rcgen is a dev-dependency of nv-stx-identity for ephemeral in-memory test certificates
   # (WP-M0-10 task 1), never a normal dependency; its chain (x509-parser and asn1 crates are optional features that
   # Cargo.lock resolves but the build does not enable)

@@ -4,7 +4,7 @@
 //! Every pattern of the JSON schema is checked by hand-written code (the `regex` crate is tool-class, SEAM-01 §3.14),
 //! with the same accept/refuse sets; `tests/ct_dep_11_nvx_golden.rs` holds the two to the same fixtures.
 
-use crate::digest::{parse_digest_text, parse_hex64};
+use crate::digest::{parse_artifact_digest, parse_hex64};
 use crate::json::MAX_SAFE_INTEGER;
 use crate::tar::path_ok;
 use serde::{Deserialize, Serialize};
@@ -473,7 +473,7 @@ impl ArtifactManifest {
             )?;
         }
         items(&self.dependencies, 256, "dependencies", |d| {
-            name_ok(&d.name) && parse_digest_text(&d.artifact_digest).is_some()
+            name_ok(&d.name) && parse_artifact_digest(&d.artifact_digest).is_some()
         })?;
         let r = &self.resources;
         for v in [
@@ -520,7 +520,7 @@ impl ArtifactManifest {
         )?;
         items(&self.qualification_refs, 64, "qualification_refs", |q| {
             (1..=512).contains(&q.reference.chars().count())
-                && parse_digest_text(&q.digest).is_some()
+                && parse_artifact_digest(&q.digest).is_some()
         })?;
         check(
             (1..=256).contains(&self.license.spdx.chars().count()),

@@ -9,8 +9,14 @@
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests (the run counts go to stderr)
 
 use nv_stx_package::{
-    AdmissionMode, PlatformFacts, TrustPolicy, VerificationPolicy, parse_digest_text, verify_slice,
+    AdmissionMode, ArtifactDigest, PlatformFacts, TrustPolicy, VerificationPolicy, verify_slice,
 };
+
+/// Strict artifact-digest text parse (`ArtifactDigest`'s `FromStr`, SEAM-02 §3.7b).
+fn digest(s: &str) -> ArtifactDigest {
+    s.parse()
+        .unwrap_or_else(|e| panic!("non-canonical expected digest {s:?}: {e:?}"))
+}
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -64,7 +70,7 @@ fn platform(d: &Path) -> PlatformFacts {
             .collect::<BTreeMap<_, _>>(),
         installed_dependencies: strs("installed_dependencies")
             .iter()
-            .map(|d| parse_digest_text(d).unwrap())
+            .map(|d| digest(d))
             .collect(),
     }
 }
@@ -93,10 +99,7 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
         trust: policy.as_ref(),
         platform: pf,
         staging_budget_bytes: budget,
-        expected_digest: r
-            .get("expected_digest")
-            .and_then(Value::as_str)
-            .map(|x| parse_digest_text(x).unwrap()),
+        expected_digest: r.get("expected_digest").and_then(Value::as_str).map(digest),
         now_unix_s: Some(r.get("now").and_then(Value::as_u64).unwrap_or(NOW)),
     };
     match verify_slice(blob, &vp) {

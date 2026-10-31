@@ -1,11 +1,12 @@
-//! SHA-256 (through `aws-lc-rs`) and the artifact-digest text form.
+//! SHA-256 (through `aws-lc-rs`) and the artifact identity.
 //!
-//! Interim (SEAM-02 §3.7b): `ArtifactDigest` is to be declared in `nv-stx-types` and re-exported here; it does not exist
-//! yet (WP-M0-07). This crate must never declare its own digest type, so until then digests are plain `[u8; 32]` and the
-//! text form (`"sha256:"` + 64 lowercase hex) lives in the two functions below. Replace them with the type's `Display`
-//! and `FromStr` when it lands.
+//! The artifact identity is `nv_stx_types::ArtifactDigest` (SEAM-02 §3.7b), declared there and re-exported here; this
+//! crate never declares a second artifact or release digest type. Its text form (`"sha256:"` + 64 lowercase hex,
+//! SEAM-19 §3.14) is the type's strict `Display`/`FromStr`. [`Sha256Bytes`] stays for digests that are not artifact
+//! identities: file contents, build-record binaries and key fingerprints.
 
 use aws_lc_rs::digest;
+pub use nv_stx_types::ArtifactDigest;
 
 /// A raw SHA-256 value (an artifact digest is the SHA-256 of the `manifest.json` entry bytes).
 pub type Sha256Bytes = [u8; 32];
@@ -72,14 +73,14 @@ fn nibble(c: u8) -> Option<u8> {
     }
 }
 
-/// `"sha256:" + 64 lowercase hex` (SEAM-19 §3.14 artifact identity text form; interim, see the module doc).
-pub fn digest_text(d: &Sha256Bytes) -> String {
-    format!("sha256:{}", hex(d))
+/// The artifact digest of a `manifest.json` entry: SHA-256 of its JCS bytes (SEAM-19 §3.14).
+pub fn artifact_digest(manifest_bytes: &[u8]) -> ArtifactDigest {
+    ArtifactDigest(sha256(manifest_bytes))
 }
 
-/// Parses the artifact-digest text form strictly (interim, see the module doc).
-pub fn parse_digest_text(s: &str) -> Option<Sha256Bytes> {
-    parse_hex64(s.strip_prefix("sha256:")?)
+/// Strict parse of the artifact-digest text form (`ArtifactDigest`'s `FromStr`; any other spelling is refused).
+pub(crate) fn parse_artifact_digest(s: &str) -> Option<ArtifactDigest> {
+    s.parse().ok()
 }
 
 #[cfg(test)]
@@ -101,12 +102,16 @@ mod tests {
 
     #[test]
     fn text_form_is_strict() {
-        let d = sha256(b"x");
-        let t = digest_text(&d);
-        assert_eq!(parse_digest_text(&t), Some(d));
-        assert_eq!(parse_digest_text(&t.to_uppercase()), None);
-        assert_eq!(parse_digest_text(&t.replace("sha256:", "sha512:")), None);
-        assert_eq!(parse_digest_text(&t[..t.len() - 1]), None);
+        let d = artifact_digest(b"x");
+        let t = d.to_string();
+        assert_eq!(t, format!("sha256:{}", hex(&sha256(b"x"))));
+        assert_eq!(parse_artifact_digest(&t), Some(d));
+        assert_eq!(parse_artifact_digest(&t.to_uppercase()), None);
+        assert_eq!(
+            parse_artifact_digest(&t.replace("sha256:", "sha512:")),
+            None
+        );
+        assert_eq!(parse_artifact_digest(&t[..t.len() - 1]), None);
         assert_eq!(parse_hex64(&"AB".repeat(32)), None);
     }
 }

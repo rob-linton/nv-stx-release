@@ -10,9 +10,9 @@ use nv_stx_package::dsse::{
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::trust::{SigAlg, TrustKeyRef};
 use nv_stx_package::{
-    AdmissionMode, ArtifactManifest, ArtifactWriter, DepCode, DiscardSink, PlatformFacts,
-    ProvenanceStatus, SignatureStatus, TrustPolicy, VerificationPolicy, WriterFile, sha256,
-    verify_slice, verify_stream,
+    AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, DepCode, DiscardSink,
+    PlatformFacts, ProvenanceStatus, SignatureStatus, TrustPolicy, VerificationPolicy, WriterFile,
+    sha256, verify_slice, verify_stream,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -108,7 +108,7 @@ fn template(development_only: bool) -> ArtifactManifest {
 
 struct Built {
     bytes: Vec<u8>,
-    digest: [u8; 32],
+    digest: ArtifactDigest,
 }
 
 fn build(
@@ -169,7 +169,7 @@ fn platform() -> PlatformFacts {
     }
 }
 
-fn dev(pf: &PlatformFacts, expected: [u8; 32]) -> VerificationPolicy<'_> {
+fn dev(pf: &PlatformFacts, expected: ArtifactDigest) -> VerificationPolicy<'_> {
     VerificationPolicy {
         mode: AdmissionMode::Development {
             epoch: NonZeroU64::new(3).unwrap(),
@@ -195,7 +195,7 @@ fn keys() -> Keys {
 }
 
 fn key_json(id: &str, pk: &[u8], alg: &str) -> Value {
-    json!({"key_id": id, "alg": alg, "public_key": b64_encode(pk), "fingerprint": nv_stx_package::digest_text(&sha256(pk))})
+    json!({"key_id": id, "alg": alg, "public_key": b64_encode(pk), "fingerprint": format!("sha256:{}", nv_stx_package::digest::hex(&sha256(pk)))})
 }
 
 fn policy(k: &Keys, class: &str) -> TrustPolicy {
@@ -223,7 +223,7 @@ fn signed(k: &Keys) -> impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>> + '_ {
         let rel = w.release_statement_payload().unwrap();
         let prov = serde_json::to_vec(&json!({
             "_type": "https://in-toto.io/Statement/v1",
-            "subject": [{"name": "writer-test", "digest": {"sha256": nv_stx_package::digest::hex(&w.artifact_digest())}}],
+            "subject": [{"name": "writer-test", "digest": {"sha256": nv_stx_package::digest::hex(w.artifact_digest().as_bytes())}}],
             "predicateType": "https://slsa.dev/provenance/v1",
             "predicate": {"buildDefinition": {"buildType": "https://nv-stx.invalid/build/xtask-dist/v1",
                                               "externalParameters": {"source_repository": REPO, "source_revision": REV}},
@@ -245,7 +245,7 @@ fn signed(k: &Keys) -> impl FnOnce(&ArtifactWriter<'_>) -> Vec<Vec<u8>> + '_ {
 fn prod<'a>(
     pf: &'a PlatformFacts,
     t: &'a TrustPolicy,
-    expected: [u8; 32],
+    expected: ArtifactDigest,
 ) -> VerificationPolicy<'a> {
     VerificationPolicy {
         mode: AdmissionMode::Production,
@@ -285,7 +285,10 @@ fn unsigned_development_round_trip() {
     assert!(v.platform_match.contains(&"elf_machine"));
     // paired negative: the same artifact under a reservation for another digest
     assert_eq!(
-        code(verify_slice(&a.bytes, &dev(&pf, sha256(b"other")))),
+        code(verify_slice(
+            &a.bytes,
+            &dev(&pf, ArtifactDigest(sha256(b"other")))
+        )),
         DepCode::ArtifactDigestMismatch
     );
     // and in production it needs a signature
@@ -490,7 +493,7 @@ fn streaming_is_independent_of_read_sizes() {
     ];
     pf2.installed_abis
         .insert("mgmt_api".into(), vec!["1.0".into()]); // as in platform-fixture.json
-    let mut p = dev(&pf2, [0; 32]);
+    let mut p = dev(&pf2, ArtifactDigest([0; 32]));
     p.expected_digest = None;
     let whole = verify_slice(&fx, &p).unwrap().artifact_digest;
     assert_eq!(
@@ -510,7 +513,7 @@ fn hostile_bytes_never_panic() {
     let pf = platform();
     let p = VerificationPolicy {
         expected_digest: None,
-        ..dev(&pf, [0; 32])
+        ..dev(&pf, ArtifactDigest([0; 32]))
     };
     let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = move || {

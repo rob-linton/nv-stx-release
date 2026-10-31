@@ -11,7 +11,7 @@
 //! so the reported step is the first that fails, as in `tools/fixture-ref/nvx.py`.
 
 use crate::digest::{
-    Hasher, Sha256Bytes, digest_text, hex, parse_digest_text, parse_hex64, sha256,
+    ArtifactDigest, Hasher, Sha256Bytes, artifact_digest, hex, parse_artifact_digest, parse_hex64,
 };
 use crate::dsse::{
     Envelope, PROVENANCE_TYPE, RELEASE_STATEMENT_SCHEMA, RELEASE_STATEMENT_TYPE, ReleaseStatement,
@@ -65,7 +65,7 @@ pub struct PlatformFacts {
     /// Installed ABI versions by manifest `abi` key (`sdk`, `mgmt_api`, ...).
     pub installed_abis: BTreeMap<String, Vec<String>>,
     /// Admitted dependency artifact digests.
-    pub installed_dependencies: Vec<Sha256Bytes>,
+    pub installed_dependencies: Vec<ArtifactDigest>,
 }
 
 /// Everything one verification uses; never accepted from a request.
@@ -77,7 +77,7 @@ pub struct VerificationPolicy<'a> {
     pub platform: &'a PlatformFacts,
     pub staging_budget_bytes: u64,
     /// The digest the upload reservation expects (step 4).
-    pub expected_digest: Option<Sha256Bytes>,
+    pub expected_digest: Option<ArtifactDigest>,
     /// Trusted time (SEAM-06), seconds since the Unix epoch; this crate never reads a clock. Absent in production ⇒
     /// step 12 fails closed.
     pub now_unix_s: Option<u64>,
@@ -133,7 +133,7 @@ pub struct VerifiedSigner {
 /// A verified artifact: the content of the `VerificationRecord` (journal record 0x8030) minus the journal fields.
 #[derive(Clone, Debug)]
 pub struct Verified {
-    pub artifact_digest: Sha256Bytes,
+    pub artifact_digest: ArtifactDigest,
     pub manifest: ArtifactManifest,
     pub mode: AdmissionMode,
     pub signature_status: SignatureStatus,
@@ -146,9 +146,9 @@ pub struct Verified {
 }
 
 impl Verified {
-    /// `"sha256:"` + hex (interim text form, see `digest`).
+    /// The canonical text form, `"sha256:"` + 64 lowercase hex (`ArtifactDigest`'s `Display`).
     pub fn artifact_digest_text(&self) -> String {
-        digest_text(&self.artifact_digest)
+        self.artifact_digest.to_string()
     }
 }
 
@@ -271,7 +271,7 @@ impl Collect<'_> {
 
 struct Streamed {
     manifest_value: Value,
-    digest: Sha256Bytes,
+    digest: ArtifactDigest,
     files: HashMap<String, FileSeen>,
     envelopes: HashMap<String, Envelope>,
 }
@@ -305,7 +305,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
     if jcs(&mv).map_err(layout)? != mb {
         return Err(layout("manifest bytes are not JCS-canonical"));
     }
-    let digest = sha256(&mb);
+    let digest = artifact_digest(&mb);
     let shapes = file_shapes(&mv).ok_or_else(|| layout("files table malformed"))?;
     let (record_paths, ep_paths) = buffered_paths(&mv);
     let mut files: HashMap<String, FileSeen> = HashMap::new();
@@ -785,7 +785,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     for d in &m.dependencies {
-        if !parse_digest_text(&d.artifact_digest)
+        if !parse_artifact_digest(&d.artifact_digest)
             .is_some_and(|x| pf.installed_dependencies.contains(&x))
         {
             return reject(DepCode::DependencyMissing, d.name.clone());
@@ -884,7 +884,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                     })?;
                 let want = ReleaseStatement {
                     schema: RELEASE_STATEMENT_SCHEMA.into(),
-                    artifact_digest: digest_text(&s.digest),
+                    artifact_digest: s.digest.to_string(),
                     artifact_kind: m.artifact_kind,
                     name: m.name.clone(),
                     version: m.version.clone(),
@@ -979,7 +979,7 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 fn check_provenance(
     env: Option<&Envelope>,
     trust: Option<&TrustPolicy>,
-    digest: &Sha256Bytes,
+    digest: &ArtifactDigest,
     m: &ArtifactManifest,
 ) -> Result<String, String> {
     let env = env.ok_or("no provenance envelope")?;
@@ -1052,7 +1052,8 @@ fn check_provenance(
     if !signed {
         return Err("no valid builder signature".into());
     }
-    if subject_sha != *digest {
+    // in-toto subjects carry the bare hex SHA-256 (no "sha256:" prefix), so compare the raw bytes
+    if subject_sha != digest.0 {
         return Err(format!(
             "subject is another artifact ({})",
             hex(&subject_sha)

@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# `ArtifactDigest` (SEAM-02 §3.7b): declared there, computed and re-exported here
+nv-stx-types = { workspace = true }
 # SHA-256, Ed25519 and ECDSA P-256 verification (SEAM-01: aws-lc-rs is the only crypto provider)
 aws-lc-rs  = { workspace = true }
 # manifest, envelopes and trust policy (SEAM-19 §3.14 sketch: serde_json::Value for `privileges`/`extension`)
@@ -20,7 +22,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19", "SEAM-16"]
-seams-consumed = []
+seams-consumed = ["SEAM-02"]
 layer          = "contract"
 role           = "library"
 unsafe-policy  = "forbid"
