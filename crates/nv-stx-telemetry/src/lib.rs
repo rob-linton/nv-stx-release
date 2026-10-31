@@ -11,4 +11,4 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-18-telemetry-audit.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";

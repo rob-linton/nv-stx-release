@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -226,14 +226,14 @@ package) and from role releases' `sysusers` fragments installed by the helper [P
 | Account | Used by | Supplementary groups | Notes |
 |---|---|---|---|
 | `nvstx-agent` | `nv-stx-agent` | `nvstx-admin`, `nvstx-recovery` (only so the agent can give `mgmt.sock` and `recovery.sock` their group without `CAP_CHOWN`; grants nothing else); `nvstx-mdadmin` (only to reach the CP-019 broker socket `mdbroker/broker.sock`, SEAM-12 0x0026) | Owns `/var/lib/nv-stx/agent`, `/var/lib/nv-stx/packages`; never owns release trees; never traverses `/run/nv-stx/storage/` |
-| `nvstx-lb` | `nv-stx-lb` | `nvstx-kmsclient` (only if ingress key purposes are configured); `nvstx-telemetry` | Owns `/var/lib/nv-stx/keys/lb` (service and endpoint keys); owns the lb worker UID range only if SEAM-16 OD-EXT-04 (a) stands |
-| `nvstx-storage` | `nv-stx-storage` | `nvstx-kmsclient` (only when selected features need keys); `nvstx-telemetry` | Owns pool roots (SEAM-04 §3.4), `/var/lib/nv-stx/keys/storage` and the worker UID range |
+| `nvstx-lb` | `nv-stx-lb` | `nvstx-kmsclient` (only if ingress key purposes are configured); `nvstx-telemetry` | Owns `/var/lib/nv-stx/keys/lb` (service and endpoint keys) and `/var/lib/nv-stx/producers/nvstx-lb` (producer epoch counter, §3.9); owns the lb worker UID range only if SEAM-16 OD-EXT-04 (a) stands |
+| `nvstx-storage` | `nv-stx-storage` | `nvstx-kmsclient` (only when selected features need keys); `nvstx-telemetry` | Owns pool roots (SEAM-04 §3.4), `/var/lib/nv-stx/keys/storage`, `/var/lib/nv-stx/producers/nvstx-storage` (producer epoch counter, §3.9) and the worker UID range |
 | `nvstx-tikv` | TiKV, PD | – | Owns metadata data directories and `/var/lib/nv-stx/keys/tikv` |
 | `nvstx-kms` | `nv-stx-kms` | – | Owns `/var/lib/nv-stx/kms` and `/var/lib/nv-stx/keys/kms` |
 | `nvstx-verifier` | `nv-stx-verifier` signer process | – | Owns `/var/lib/nv-stx/verifier/{journal,signer}`; never shares its uid with the worker (SEAM-13 §3.17) |
 | `nvstx-verifier-worker` | `nv-stx-verifier worker` child process | none | Unprivileged; no writable state directory; no access to `verifier/` key or journal directories [PROPOSED] (SEAM-13 §3.17) |
 | `nvstx-console`, `nvstx-frontend` | their services | – | `nvstx-frontend` owns `/var/lib/nv-stx/keys/frontend` (readiness client key, SEAM-13 §3.12) |
-| `nvstx-cp023`, `nvstx-cp020`, `nvstx-cp005`, `nvstx-cp006`, and one `nvstx-<instance>` account per NVIDIA adapter or authentication provider instance (§3.2 account rule) | provider processes | – (`nvstx-cp023`: `nvstx-mdadmin`, only to reach the CP-019 broker socket, SEAM-12 0x0026) | One account per provider process; `nvstx-cp020` owns `/run/nv-stx/cp020/` |
+| `nvstx-cp023`, `nvstx-cp020`, `nvstx-cp005`, `nvstx-cp006`, and one `nvstx-<instance>` account per NVIDIA adapter or authentication provider instance (§3.2 account rule) | provider processes | – (`nvstx-cp023`: `nvstx-mdadmin`, only to reach the CP-019 broker socket, SEAM-12 0x0026) | One account per provider process; `nvstx-cp020` owns `/run/nv-stx/cp020/`; a provider that produces telemetry (CP-020's collector) owns `/var/lib/nv-stx/producers/<its account>` (producer epoch counter, §3.9) |
 | Worker UIDs | plugin and preview workers | none | Subordinate range of `nvstx-storage`: base 1 000 000, 65 536 slots; a slot UID is not reused until its previous process has exited and its files are removed; no login, no home (OD-DEP-06). If SEAM-16 OD-EXT-04 (a) stands, `nvstx-lb` gets its own range, base 1 065 536, 4 096 slots, with the same rules |
 | Group `nvstx-admin` | Operators allowed to use the local management socket | – | Membership does not authenticate; local login still applies [ARCH] (MVP §15 L1071) |
 | Group `nvstx-recovery` | Operators allowed to reach `agent/recovery.sock` | – | Membership does not authenticate; a recovery session with the independently provisioned recovery identity is still required [ARCH] (ADMIN §9.4 L320); group [PROPOSED] |
@@ -362,7 +362,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID              # worker spawner only; exact set decided with SEAM-16 (OD-DEP-06)
 AmbientCapabilities=CAP_SETUID CAP_SETGID                # a non-root User= gets no capability from the bounding set alone
 ProtectSystem=strict
-ReadWritePaths=/srv/nv-stx/pools /var/lib/nv-stx/storage /var/lib/nv-stx/keys/storage /var/lib/nv-stx/spool/storage
+ReadWritePaths=/srv/nv-stx/pools /var/lib/nv-stx/storage /var/lib/nv-stx/keys/storage /var/lib/nv-stx/spool/storage /var/lib/nv-stx/producers/nvstx-storage
 ReadWritePaths=/run/nv-stx/storage /run/nv-stx/mdbroker /run/nv-stx/supervisor/storage   # its sockets (§3.9); ProtectSystem=strict leaves /run read-only
 ProtectHome=yes
 PrivateTmp=yes
@@ -395,7 +395,7 @@ Slice=nvstx-data.slice
 ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx/services/lb/current.json
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE              # lb.s3 binds 443 as non-root (SEAM-12 0x0010, SEAM-12 §11)
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/spool/lb /run/nv-stx/supervisor/lb
+ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/spool/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
 # If SEAM-16 OD-EXT-04 (a) stands (metadata-gate workers in nv-stx-lb): Delegate=cpu cpuset memory pids,
 # the lb worker UID range of §3.4 (base 1 065 536, 4 096 slots) with the same per-worker rules as storage,
 # and CAP_SETUID CAP_SETGID added to both capability sets.
@@ -808,6 +808,9 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
   spool/                                       root:root 0755
     lb/  storage/                              <role account> 0700 (role release tmpfiles.d): SEAM-18 S1 node protected audit spool (§3.7 there),
                                                `fdatasync`ed; bounded by the unit's `disk_budget_bytes` (SEAM-18 §8: 256 MiB, ≥ 64 MiB)
+  producers/                                   root:root 0755
+    <account>/                                 <producer process account> 0700 (its release tmpfiles.d): `boot-seq` (text u32), the SEAM-18
+                                               §3.18 producer epoch counter of that process (OD-TEL-11); never authority, loss = recorded reset
   tikv/  pd/                                   nvstx-tikv 0700 (production: on a DPU-accessible NVMe metadata device; a development card keeps
                                                no TiKV/PD state on its boot SSD: fsp01 puts it on the 1 TB NVMe beside the pool root, D24, §3.26)
   kms/                                         nvstx-kms 0700 (kms-card: independent filesystem; never beside the unseal secret)
@@ -863,6 +866,7 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
 | Nothing under `/var/lib/nv-stx/` holds customer objects, namespace catalogues or billing ledgers outside the data pools and TiKV directories | [ARCH] (ADMIN §1.1 L36) |
 | `/var/lib/nv-stx/dev/` exists only in development mode and is removed at production re-entry | [ARCH] removal of development artifacts (ADMIN §9.5 L344); path [PROPOSED] |
 | `spool/<role>/` holds only audit events awaiting forwarding into the namespace T1 stream (SEAM-18 §3.7 S1); it is never storage, lock, multipart, plugin or job authority, so an lb restart or replacement still reconstructs without copying local state; its budget is the role unit's `disk_budget_bytes` | [ARCH] bounded spools (MVP §16 L1195); lb holds no durable authority (MVP §12 L852); path and budget [PROPOSED] (SEAM-18 §3.7, §8) |
+| `producers/<account>/boot-seq` holds only the SEAM-18 §3.18 producer epoch counter of one producer process (written temp file, `fdatasync`, rename, directory `fsync`). It is never authority: a replacement card or a lost file starts again at 1 with `reset_seen`, so nv-stx-lb still reconstructs without copying local state. Each producer unit's `ReadWritePaths` names its own `producers/<account>/` directory (lb and storage above; CP-020 and other producer providers in their release units) | [PROPOSED] (SEAM-18 OD-TEL-11; lb holds no durable authority, MVP §12 L852) |
 | The CP-019 broker socket lives in `mdbroker/`, never under `storage/`: `nvstx-mdadmin` grants the agent and CP-023 only that socket, and `storage/` traversal stays limited to the lb group | [PROPOSED] (SEAM-12 0x0026, OD-NET-23 (a); SEAM-03 OD-MD-09) |
 | Node-local account verifiers live in the host journal; tenant/product local-account records live only in the shared product metadata authority (CP-019 under CP-023) once installed and are never written to `/var/lib/nv-stx/agent` as a fallback | [ARCH] (MVP §1 L18; CPD §1 L41; COV §3 L89) |
 | Source and ARM64 symbol files stay on the workstation by default; when on-card symbols are needed they are deployed as development-only data under `/var/lib/nv-stx/dev/tools/`, matched to the executable digest | [ARCH] symbols may stay on the workstation; matched by digest (PDE §5 L111; DIST §2.1 L61); path [PROPOSED] |
@@ -2684,3 +2688,9 @@ When this seam changes, the following change together in one commit or pull requ
   give `NO DATA`, `throttled` runs excluded from statistics, no run-length cap, 24 h drift in scope); the boot-SSD
   rule (§3.9), the §3.26 TiKV/PD note and OD-DEP-20 add the development KMS state at `/var/lib/nv-stx/dev/kms`
   (D28 (a)); §9 notes GDB via the console channel (D29). Builder facts (Ubuntu 22.04/glibc 2.35) unchanged.
+- 0.3, 1 November 2026: dependent change for SEAM-18 0.2 (OD-TEL-11, lane nv-stx3), on top of the 0.2 above. §3.9 adds the
+  `producers/<account>/boot-seq` layout row and a rule (the producer epoch counter is never authority, and loss gives
+  a recorded reset); the nv-stx-lb and nv-stx-storage unit texts add their `producers/` directory to
+  `ReadWritePaths`; and the §3.3 account table lists the directory for `nvstx-lb`, `nvstx-storage` and
+  telemetry-producing providers. No ID added, renumbered or retired. `seam-catalogue.toml` and the `SEAM_VERSION`
+  constants of `nv-stx-config`, `nv-stx-runtime` and `nv-stx-package` (and its `SEAM_VERSIONS` entry) move to 0.3.

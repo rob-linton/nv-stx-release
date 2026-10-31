@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-25 / billing-metering / BIL |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-billing-metering/SKILL.md` |
@@ -582,7 +582,8 @@ for each I/O (MVP §16 L1163, stated for the 30 Hz fast view).
 // crates/nv-stx-billing/src/producer.rs   [PROPOSED]
 pub use nv_stx_telemetry::{ProducerId, ProducerKind, ProducerEpoch};  // SEAM-18 §3.18: ProducerId is a random SEAM-02
         // TypedId (0x00A0 `tp`) minted through the kernel when the producer (node_id, kind, index) is first recorded;
-        // ProducerEpoch { boot_seq: u32 (persisted per-node counter), boot_nonce: u32 (random) } (OD-TEL-11)
+        // ProducerEpoch { boot_seq: u32 (per-producer-process counter persisted on the node, SEAM-18 §3.18),
+        //                 boot_nonce: u32 (random) } (OD-TEL-11)
 
 /// Billing wire form of a SEAM-18 ProducerEpoch: (boot_seq << 32) | boot_nonce, so epochs order by boot_seq and
 /// SEAM-03's `boot_epoch: u64` (§3.16 there) stays unchanged.
@@ -2011,3 +2012,4 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.1 | 31 October 2026 | Cross-seam adjudication (round 3, same version): `providers/cp-023-admin` owns no seam. Its `Cargo.toml` keeps `seams-owned = []` and lists "SEAM-25" in `seams-consumed` with SEAM-02, -03, -14, -17, -18, -20 and -21, as SEAM-01 §3.2, §3.8 and CT-WS-34 require for every `provider`-role crate (README §6). The §3.2 rule formerly put "SEAM-25" in its `seams-owned`, which `check-seams` rejects. `crates/nv-stx-billing` stays the only crate with `seams-owned = ["SEAM-25"]`. Updated: the header 'Owning crates' row, the §3.2 rule and the §11 SEAM-01 row; the guarding skill and its checklist follow. No ID added, renumbered or reused; no OD added.
 - 0.1 | 31 October 2026 | Cross-seam convergence round 3: §3.2 telemetry-edge rule states the edge as listed in SEAM-01 §3.3, `layers.toml` and SEAM-18 §3.3 (no longer a request) and `CounterCheckpoint.producer_kind` `uint32` as protobuf encoding only; §11 SEAM-01 row calls the edge listed; `providers/cp-023-admin` keeps `seams-owned = []` and lists SEAM-25 in `seams-consumed` (header 'Owning crates' row, §3.2 rule, §11 SEAM-01 row; SEAM-01 §3.2, §3.8, CT-WS-34). No ID, OD, code, wire field or crate edge changed.
 - 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the §9 DEV-3 interval-override note follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); the off-card glibc 2.35 build target is unchanged; version unchanged (editorial, no contract change) |
+- 0.2 | 1 November 2026 | Dependent change for SEAM-18 0.2 (OD-TEL-11, lane nv-stx3): the §3.9 `ProducerEpoch` sketch comment now calls `boot_seq` a per-producer-process counter persisted on the node (SEAM-18 §3.18), not a per-node counter. `boot_epoch` packing, gap rules and wire fields are unchanged. No ID, OD, code or crate edge changed.
