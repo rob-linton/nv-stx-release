@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -951,11 +951,19 @@ state are kept per role (MVP §3 L236).
 
 | Route | Auth | Content | Tag |
 |---|---|---|---|
-| `GET /v1/health` | none for `{"status":"pass"\|"fail"}`; session for component detail | Liveness of the serving host only; the harness checks it before and after each run | [ARCH] health endpoint checked by the harness (MVP §18 L1282); [PROPOSED] unauthenticated minimal form |
+| `GET /v1/health` | session (any session valid for this listener's authority); `{"status":"pass"\|"fail"}` for every session, component detail only with the read permission for it; a run harness uses a read-only service account (SEAM-14 `system.read-only`, credentials outside the repository) | Liveness of the serving host only; the harness checks it before and after each run | [ARCH] health endpoint checked by the harness (MVP §18 L1282); [ARCH] TLS and authentication still apply on a private management interface (MVP §3 L185); [PROPOSED] authenticated form (OD-MGT-27 (b)) |
 | `GET /v1/readiness` | session | `Readiness` (below) | [ARCH] (ADMIN §1.1 L26, L42) |
 | `GET /v1/capabilities` | session | `Capabilities` (below), caller-visible only | [ARCH] (ADMIN §3 L95) |
 | `GET /v1/openapi.json` | session | OpenAPI 3.1 document for this authority and release (§3.25) | [ARCH] (ADMIN §3 L95); [PROPOSED] auth |
 | `GET /v1/system/health` | session | Health inventory: node authority = this card's roles/services/dependencies; cluster authority = per-node aggregate with staleness | [ARCH] route (ADMIN §4 L138); [PROPOSED] split (OD-MGT-04) |
+
+[PROPOSED] (OD-MGT-27 (b)) Every discovery and health route above needs a session, `/v1/health` included. The only
+management requests accepted without a session are the §3.10.1 authentication entry points, each under its own
+pre-authentication budget. Before any local account exists (an enabled, unclaimed core), a run harness gates on the
+agent unit's service state, read over its existing operator session, and on a completed TLS handshake with
+`agent.mgmt`; it never relies on an unauthenticated route. An unauthenticated `GET /v1/health` gets the §3.8
+`authentication_required` problem (kind `unauthenticated`, 401, `AUZ_TOKEN_INVALID`) and no pass/fail body
+(CT-MGT-70).
 
 ```json
 {
@@ -3128,6 +3136,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-67 | Local sockets: `agent.admin.local` accepts only uid 0 and only development enable/disable; `agent.mgmt.local` serves an `nvstx-admin` member only after local login and has no development enable/disable route; `agent.recovery.local` accepts only a recovery session | real-card |
 | CT-MGT-68 | KMS administration: a cluster key route reaches `nv-stx-kms` only as CP-023 → `POST /v1/system/kms/admin-requests` on a KMS card's `agent.mgmt` → SCC `KmsAdmin`; a request without a valid SEAM-14 assertion, or from any identity other than CP-023's provider identity, is rejected; `KMS_NOT_LEADER` is retried at the leader; `kms.client` carries no administration | real-card (development KMS) + multi-card |
 | CT-MGT-69 | Node trust route: `PUT /v1/system/trust` without `If-Match` → 428, with a stale revision → 412; a committed change writes record `0x8011` and its audit record in one batch; the same `PUT` over the console channel is refused while `GET` succeeds in group `observe` | real-card |
+| CT-MGT-70 | Authenticated health (OD-MGT-27 (b)): an unauthenticated `GET /v1/health` on `agent.mgmt` gets the §3.8 `authentication_required` problem (kind `unauthenticated`, 401) with no pass/fail body, while the same request with a `system.read-only` session gets `{"status":"pass"}`; an expired session is refused like no session | unit + real-card |
 
 ## 11 Related seams
 
@@ -3189,7 +3198,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | OD-MGT-24 | Catalogue on cards versus the console | (a) card serves admitted local/bundled catalogue; console serves registry-backed catalogue (CON) with the same schema | (a) | M1 with SEAM-23 |
 | OD-MGT-25 | Arbitrary-precision arithmetic for exact numbers | (a) `num-bigint` with a 64-character token cap; (b) fixed `i128` with scale cap | (a), subject to SEAM-01 dependency policy | M0 with SEAM-01 |
 | OD-MGT-26 | Must node desired configuration be signed when applied by an authenticated node administrator? | (a) signature required only for console- or cluster-issued documents; (b) always | (a); the session is the authentication for direct applies | M0 with SEAM-13, SEAM-23 |
-| OD-MGT-27 | Unauthenticated `/v1/health` minimal form; tension with "TLS/authentication and bounded pre-authentication queues still apply on a private management interface" (MVP §3 L185) | (a) allowed over TLS only, returns pass/fail only, within the pre-auth budget; (b) always authenticated | (a) so the harness can gate runs before login (MVP §18 L1282); if the M0 review reads MVP §3 L185 as forbidding any unauthenticated route, (b) with a harness service account | M0 |
+| OD-MGT-27 | Unauthenticated `/v1/health` minimal form; tension with "TLS/authentication and bounded pre-authentication queues still apply on a private management interface" (MVP §3 L185) | (a) allowed over TLS only, returns pass/fail only, within the pre-auth budget; (b) always authenticated | (b) (changed in 0.2 from (a)): `/v1/health` needs a session; a run harness uses a read-only service account (SEAM-14 `system.read-only`), and before any local account exists it gates on the agent unit's state and a completed TLS handshake, never on an unauthenticated route (§3.11; CT-MGT-70). Reason: MVP §3 L185 says TLS and authentication "still apply on a private management interface", and MVP §18 L1282 needs only that the health endpoint answers before a run, which an authenticated read satisfies. (a) only if the M0 review records why MVP §3 L185 permits an unauthenticated route | M0 |
 | OD-MGT-28 | Browser sessions for the later graphical console: "an authenticated same-origin session or authorized fetch stream" (MVP §16 L1157) | (a) card endpoints never accept cookies; the console origin holds the browser session and calls cards/cluster with bearer tokens or fetch streams; (b) the cluster endpoint accepts a same-origin cookie session with CSRF tokens | (a); the graphical console is later work (MVP §21 L1574) and (a) keeps CSRF surface off cards | Before the graphical console design |
 | OD-MGT-29 | Dispatch bodies larger than one control frame | (a) `BodyChunk` `EVENT` frames on an `nvrpc/1` stream; (b) a separate `SOCK_STREAM` socket; (c) cap management bodies at 1 MiB; (d) `nvpv/1` `DATA` frames under `CREDIT` flow control | **Resolved** (d), 31 Oct 2026: product dispatch runs on `nvpv/1`; bodies up to the `HELLO_ACK` `max_body` (default 256 KiB) travel whole; larger bodies, up to the family `body_bound` (1 MiB request / 4 MiB response for `nv-stx.mgmt-handler.v1`, SEAM-16 §3.19.2), travel as `BODY_FOLLOWS` plus `nvpv/1` `0x13 DATA` frames under `CREDIT`, with `body_total` in the dispatch header (SEAM-16 §3.19.5, CT-EXT-78); above `body_bound` the receiver answers `limit_exceeded` (`ERR_LIMIT_EXCEEDED`); `max_control_body` belongs to `nvwk/1` and is not used (§3.2.1) | Closed |
 | OD-MGT-30 | Are `nv-stx-agent` (MVP §3 service table L170) and the "built-in management host"/"small resident management agent" (MVP §3 L181, §20 L1416) one binary and one process? | (a) one process `services/nv-stx-agent` (brief §4), with product handlers and native providers in separate processes; (b) two processes, host and agent | **Closed: operator decision, 31 October 2026 (D16)**, the architecture-owner ruling on M0 Q-14: (a) one process `services/nv-stx-agent` with its built-in management host, product handlers and native providers in separate processes; interpretation, MVP text unchanged. Basis of the default: MVP §3 L187 requires one supervised resident host process when enabled and idle, and ADMIN §1.1 L44 only separates loadable native providers. SEAM-19 OD-DEP-18 records the same decision | M0 with SEAM-19; closed 31 October 2026 (D16) |
@@ -3241,6 +3250,7 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | Management supervisor separate from provider processes | ADMIN §1.1 L44; MVP §20 L1416; COV §3 L83 |
 | Plugin listeners cannot replace host routes; bounded typed dispatch | ADMIN §1.1 L40; MKT §3 L74; CPD §1 L45; FPC §3 L48 |
 | Bind configured interface only; TLS/auth and pre-auth queues; no 0-RTT | MVP §3 L185; MVP §12 L868; CHECK L86 |
+| `/v1/health` authenticated; harness health gate before and after each run (OD-MGT-27 (b), CT-MGT-70) | MVP §3 L185; MVP §18 L1282 |
 | Footprint targets and fields | MVP §3 L195-L206; ADMIN §1.2 L52-L54; COV §3 L85; MVP §18 L1358 |
 | Common API conventions: OpenAPI, capabilities, sessions, IDs, revisions, cursors, idempotency, operations, errors, desired/effective, audit | ADMIN §3 L95-L106; MVP §15 L1047; MKT §9 L298-L304 |
 | Authentication facade, local users, providers | ADMIN §3.1 L110-L130; MVP §20 L1424-L1428; MKT §9 L285, L422-L436; PCFG §3 L62-L64 |
@@ -3395,3 +3405,9 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   the existing `dev.debug.attached`/`detached` kinds; `attach` needs the `Attach` capability; the live-core-stepping
   paragraph names GDB `gdbserver` from the same `debug-tool` artifact. SEAM-17 owner review (nv-stx3, #22) R1-R3
   applied. No ID added, renumbered or retired; no route changed.
+- 0.3 (1 November 2026, lane nv-stx3, from the WP-M0-14 Gate A/B default record R-1; rebased onto the 0.2 above):
+  OD-MGT-27's recommended default changes from (a) to (b). `/v1/health` now needs a session (§3.11 table row and a new §3.11 rule for the window
+  before any local account exists), because MVP §3 L185 keeps TLS and authentication on a private management
+  interface and MVP §18 L1282 needs only an answering health endpoint. CT-MGT-70 is appended (both halves); a §14
+  trace row is added. OD-MGT-27 stays open (WP-M0-07 records it). No ID renumbered or removed. `seam-catalogue.toml`
+  and the `nv-stx-mgmt-api` `SEAM_VERSION` constant move to 0.3 with this version; no schema file of SEAM-17 exists yet.
