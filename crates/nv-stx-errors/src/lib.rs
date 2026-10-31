@@ -1,8 +1,114 @@
 //! `nv-stx-errors`: error taxonomy, retry classes and mappings (SEAM-20).
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-20-errors-retries.md`.
-//! Bodies arrive with the work packages that own this crate.
+//! Contract: `PLANS/architecture/seams/SEAM-20-errors-retries.md`. L0 leaf with no internal dependencies
+//! (SEAM-01 §3.3; OD-ERR-01 (a)); no I/O, no async runtime. Implemented so far (WP-M0-07 slice 1): the error model
+//! of §3.2-§3.8 (`ErrorKind`, `ErrorCode`, `RetryClass`, `Effect`, `NvStxError`), `ReconcileRef` (§3.17) and the
+//! registry generated from `schemas/errors/` (OD-ERR-02 (a)). Detail, retry decision, backoff, deadlines,
+//! idempotency, partial outcomes and the surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
+mod code;
+mod effect;
+mod error;
+mod generated;
+mod reconcile;
+pub mod registry;
+mod retry;
+
+pub use code::ErrorCode;
+pub use effect::{Effect, ErrorDelivery, ResponsePhase};
+pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
+pub use generated::err;
+pub use generated::kinds::{ErrorFamily, ErrorKind};
+pub use reconcile::{ReconcileRef, Reconciled};
+pub use retry::RetryClass;
+
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-20-errors-retries.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Golden wire values hand-written in schemas/errors/fixtures/err/kinds.v1.json (independent of the generator).
+    #[test]
+    fn kinds_match_golden_fixture() {
+        let fixture = include_str!("../../../schemas/errors/fixtures/err/kinds.v1.json");
+        let body = fixture
+            .split("\"kinds\": {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("kinds object");
+        let mut seen = 0;
+        for pair in body.split(',') {
+            let Some((k, v)) = pair.split_once(':') else {
+                continue;
+            };
+            let code = k.trim().trim_matches('"');
+            let value: u16 = v.trim().parse().expect("number");
+            let kind =
+                ErrorKind::from_wire(value).unwrap_or_else(|| panic!("{code}={value} unknown"));
+            assert_eq!(kind.public_code(), code, "value {value}");
+            assert_eq!(kind.to_wire(), value);
+            seen += 1;
+        }
+        assert_eq!(seen, 44);
+        assert_eq!(ErrorKind::ALL.len(), 44);
+        let invalid = fixture
+            .split("\"invalid\": [")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("invalid list");
+        for v in invalid.split(',') {
+            let v: u16 = v.trim().parse().expect("number");
+            assert_eq!(ErrorKind::from_wire(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn kind_table_properties() {
+        let mut codes = std::collections::BTreeSet::new();
+        for k in ErrorKind::ALL {
+            assert!(
+                codes.insert(k.public_code()),
+                "duplicate {}",
+                k.public_code()
+            );
+            assert_eq!(ErrorKind::from_wire(k.to_wire()), Some(k));
+        }
+        // §3.3 fixed names (ADMIN §1.1 L42) and the rows with two effects.
+        assert_eq!(
+            ErrorKind::FeatureNotInstalled.public_code(),
+            "feature_not_installed"
+        );
+        assert_eq!(
+            ErrorKind::ProviderUnavailable.public_code(),
+            "provider_unavailable"
+        );
+        assert_eq!(
+            ErrorKind::DependencyUnavailable.public_code(),
+            "dependency_unavailable"
+        );
+        assert_eq!(
+            ErrorKind::DeadlineExceeded.effect_allowed(),
+            &[Effect::Unknown]
+        );
+        assert_eq!(ErrorKind::Cancelled.effect_allowed(), &[Effect::Committed]);
+        assert_eq!(ErrorKind::OutcomeUnknown.default_effect(), Effect::Unknown);
+        assert_eq!(
+            ErrorKind::OutcomeUnknown.default_retry(),
+            RetryClass::Reconcile
+        );
+        assert_eq!(ErrorKind::Overloaded.family(), ErrorFamily::Availability);
+        assert_eq!(ErrorFamily::Availability.name(), "availability");
+    }
+
+    #[test]
+    fn outcome_unknown_codes_default_to_unknown_effect() {
+        for e in registry::entries() {
+            if e.kind() == ErrorKind::OutcomeUnknown {
+                assert_eq!(e.effect(), Effect::Unknown, "{}", e.name());
+            }
+        }
+    }
+}

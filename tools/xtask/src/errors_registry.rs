@@ -1,0 +1,1186 @@
+//! Generator `errors-registry` (SEAM-20 §3.1, §3.3-§3.5; OD-ERR-02 (a); CT-ERR-01, CT-ERR-02).
+//!
+//! Reads `schemas/errors/kinds.v1.toml` and every registry fragment `schemas/errors/<code>.v1.toml` (a TOML file with
+//! a `domain` key), validates them (CT-ERR-01) and renders `crates/nv-stx-errors/src/generated/kinds.rs` and one
+//! `generated/<code>.rs` per fragment. Every lint failure is reported; nothing is written unless all pass.
+
+use crate::codegen::header_for;
+use crate::seams::Catalogue;
+use crate::util::{read, sha256_hex};
+use anyhow::{Result, bail};
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use toml::Value;
+
+/// Generator name in the `@generated` header.
+pub const NAME: &str = "errors-registry";
+/// Generator version in the `@generated` header.
+pub const VERSION: &str = "1";
+/// Directory the generator owns (every file in it is a generator output).
+pub const OUT_DIR: &str = "crates/nv-stx-errors/src/generated";
+/// Hand-written module file that declares the generated modules and the domain table.
+pub const WIRING: &str = "crates/nv-stx-errors/src/generated.rs";
+const KINDS: &str = "schemas/errors/kinds.v1.toml";
+
+/// SEAM-20 §3.10 `RetryClass` names, in wire order (1-7).
+pub const RETRY: [&str; 7] = [
+    "no",
+    "after_change",
+    "backoff",
+    "reselect",
+    "refresh",
+    "reconcile",
+    "client_restart",
+];
+/// SEAM-20 §3.8 `Effect` names, in wire order (1-4).
+pub const EFFECT: [&str; 4] = ["none", "unknown", "partial", "committed"];
+
+/// One validated `ErrorKind` row.
+#[derive(Debug, Clone)]
+pub struct Kind {
+    value: i64,
+    code: String,
+    family: String,
+    retry: String,
+    effect: String,
+    effect_allowed: Vec<String>,
+}
+
+/// The validated kind table.
+#[derive(Debug, Clone, Default)]
+pub struct Kinds {
+    families: Vec<String>,
+    rows: Vec<Kind>,
+}
+
+impl Kinds {
+    fn has(&self, code: &str) -> bool {
+        self.rows.iter().any(|k| k.code == code)
+    }
+}
+
+/// One validated code entry of a fragment.
+#[derive(Debug, Clone)]
+struct Code {
+    name: String,
+    ordinal: i64,
+    kind: String,
+    retry: String,
+    retry_allowed: Vec<String>,
+    effect: String,
+    effect_allowed: Vec<String>,
+    message_id: String,
+    message: String,
+    status: String,
+    source: String,
+}
+
+/// One validated fragment.
+#[derive(Debug, Clone)]
+struct Fragment {
+    path: String,
+    sha: String,
+    module: String,
+    domain: i64,
+    codes: Vec<Code>,
+    reserved: Vec<i64>,
+}
+
+fn camel(snake: &str) -> String {
+    snake
+        .split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Escapes text for a `///` doc comment (no intra-doc links from `[PROPOSED]`-style tags).
+fn doc(text: &str) -> String {
+    text.replace('[', "\\[").replace(']', "\\]")
+}
+
+fn str_list(v: Option<&Value>, what: &str, errs: &mut Vec<String>) -> Vec<String> {
+    match v {
+        None => vec![],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| match x.as_str() {
+                Some(s) => Some(s.to_owned()),
+                None => {
+                    errs.push(format!("{what}: list items must be strings"));
+                    None
+                }
+            })
+            .collect(),
+        Some(_) => {
+            errs.push(format!("{what}: must be a list"));
+            vec![]
+        }
+    }
+}
+
+fn get_str(t: &toml::Table, key: &str, what: &str, errs: &mut Vec<String>) -> String {
+    match t.get(key).map(Value::as_str) {
+        Some(Some(s)) => s.to_owned(),
+        Some(None) => {
+            errs.push(format!("{what}: `{key}` must be a string"));
+            String::new()
+        }
+        None => {
+            errs.push(format!("{what}: `{key}` is required"));
+            String::new()
+        }
+    }
+}
+
+fn get_int(t: &toml::Table, key: &str, what: &str, errs: &mut Vec<String>) -> i64 {
+    match t.get(key).map(Value::as_integer) {
+        Some(Some(i)) => i,
+        Some(None) => {
+            errs.push(format!("{what}: `{key}` must be an integer"));
+            0
+        }
+        None => {
+            errs.push(format!("{what}: `{key}` is required"));
+            0
+        }
+    }
+}
+
+fn unknown_keys(t: &toml::Table, allowed: &[&str], what: &str, errs: &mut Vec<String>) {
+    for k in t.keys() {
+        if !allowed.contains(&k.as_str()) {
+            errs.push(format!("{what}: unknown key `{k}`"));
+        }
+    }
+}
+
+fn header_keys(t: &toml::Table, what: &str, errs: &mut Vec<String>) -> (String, String) {
+    (
+        get_str(t, "x-nv-stx-seam", what, errs),
+        get_str(t, "x-nv-stx-seam-version", what, errs),
+    )
+}
+
+/// Parses and validates `kinds.v1.toml` (CT-ERR-01, kind table half).
+pub fn parse_kinds(path: &str, text: &str, errs: &mut Vec<String>) -> Kinds {
+    let t: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{path}: not valid TOML: {e}"));
+            return Kinds::default();
+        }
+    };
+    unknown_keys(
+        &t,
+        &[
+            "x-nv-stx-seam",
+            "x-nv-stx-seam-version",
+            "families",
+            "kind",
+            "reserved",
+        ],
+        path,
+        errs,
+    );
+    let (seam, _) = header_keys(&t, path, errs);
+    if !seam.is_empty() && seam != "SEAM-20" {
+        errs.push(format!("{path}: kinds belong to SEAM-20, not {seam}"));
+    }
+    let families = str_list(t.get("families"), &format!("{path}: families"), errs);
+    if families.is_empty() {
+        errs.push(format!("{path}: `families` must list at least one family"));
+    }
+    let fam_set: BTreeSet<&String> = families.iter().collect();
+    if fam_set.len() != families.len() {
+        errs.push(format!("{path}: duplicate family"));
+    }
+    let snake = Regex::new(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$").ok();
+    let mut ranges: Vec<(i64, i64)> = vec![];
+    if let Some(r) = t.get("reserved") {
+        for (i, row) in r.as_array().into_iter().flatten().enumerate() {
+            let what = format!("{path}: reserved[{i}]");
+            let Some(row) = row.as_table() else {
+                errs.push(format!("{what}: must be a table"));
+                continue;
+            };
+            unknown_keys(row, &["from", "to", "note"], &what, errs);
+            let (from, to) = (
+                get_int(row, "from", &what, errs),
+                get_int(row, "to", &what, errs),
+            );
+            get_str(row, "note", &what, errs);
+            if from < 1 || to < from || to > i64::from(u16::MAX) {
+                errs.push(format!("{what}: invalid range {from}..={to}"));
+            }
+            ranges.push((from, to));
+        }
+    }
+    let mut rows = vec![];
+    let mut values = BTreeSet::new();
+    let mut codes = BTreeSet::new();
+    for (i, row) in t
+        .get("kind")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let what = format!("{path}: kind[{i}]");
+        let Some(row) = row.as_table() else {
+            errs.push(format!("{what}: must be a table"));
+            continue;
+        };
+        unknown_keys(
+            row,
+            &[
+                "value",
+                "code",
+                "family",
+                "retry",
+                "effect",
+                "effect_allowed",
+            ],
+            &what,
+            errs,
+        );
+        let k = Kind {
+            value: get_int(row, "value", &what, errs),
+            code: get_str(row, "code", &what, errs),
+            family: get_str(row, "family", &what, errs),
+            retry: get_str(row, "retry", &what, errs),
+            effect: get_str(row, "effect", &what, errs),
+            effect_allowed: str_list(row.get("effect_allowed"), &what, errs),
+        };
+        let what = format!("{path}: kind `{}`", k.code);
+        if !(1..=1023).contains(&k.value) {
+            errs.push(format!("{what}: value {} outside 1..=1023", k.value));
+        }
+        if ranges.iter().any(|(a, b)| (*a..=*b).contains(&k.value)) {
+            errs.push(format!("{what}: value {} is reserved", k.value));
+        }
+        if !values.insert(k.value) {
+            errs.push(format!("{what}: duplicate value {}", k.value));
+        }
+        if !codes.insert(k.code.clone()) {
+            errs.push(format!("{what}: duplicate code"));
+        }
+        if !snake.as_ref().is_some_and(|r| r.is_match(&k.code)) {
+            errs.push(format!("{what}: code must be snake_case"));
+        }
+        if !fam_set.contains(&k.family) {
+            errs.push(format!("{what}: unknown family `{}`", k.family));
+        }
+        if !RETRY.contains(&k.retry.as_str()) {
+            errs.push(format!("{what}: unknown retry class `{}`", k.retry));
+        }
+        check_effects(&k.effect, &k.effect_allowed, &what, errs);
+        rows.push(k);
+    }
+    if rows.is_empty() {
+        errs.push(format!("{path}: no kinds"));
+    }
+    rows.sort_by_key(|k| k.value);
+    Kinds { families, rows }
+}
+
+fn check_effects(effect: &str, allowed: &[String], what: &str, errs: &mut Vec<String>) {
+    if !EFFECT.contains(&effect) {
+        errs.push(format!("{what}: unknown effect `{effect}`"));
+    }
+    if effect == "partial" {
+        errs.push(format!(
+            "{what}: default effect `partial` needs a PartialOutcome (SEAM-20 §3.18); not registrable as a default"
+        ));
+    }
+    let set: BTreeSet<&String> = allowed.iter().collect();
+    if set.len() != allowed.len() {
+        errs.push(format!("{what}: duplicate effect_allowed entry"));
+    }
+    for e in allowed {
+        if !EFFECT.contains(&e.as_str()) {
+            errs.push(format!("{what}: unknown effect `{e}` in effect_allowed"));
+        }
+        if e == effect {
+            errs.push(format!(
+                "{what}: effect_allowed repeats the default effect `{e}`"
+            ));
+        }
+    }
+}
+
+/// Parses and validates one fragment (CT-ERR-01). `catalogue_code` is the owning seam's code from
+/// `seam-catalogue.toml`, used as the independent check of `prefix`.
+fn parse_fragment(
+    path: &str,
+    text: &str,
+    kinds: &Kinds,
+    catalogue_code: &dyn Fn(&str) -> Option<String>,
+    errs: &mut Vec<String>,
+) -> Option<Fragment> {
+    let t: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{path}: not valid TOML: {e}"));
+            return None;
+        }
+    };
+    t.get("domain")?;
+    unknown_keys(
+        &t,
+        &[
+            "x-nv-stx-seam",
+            "x-nv-stx-seam-version",
+            "domain",
+            "prefix",
+            "code",
+            "reserved",
+        ],
+        path,
+        errs,
+    );
+    let (seam, _) = header_keys(&t, path, errs);
+    let domain = get_int(&t, "domain", path, errs);
+    let prefix = get_str(&t, "prefix", path, errs);
+    if !(1..=0x7E).contains(&domain) {
+        errs.push(format!(
+            "{path}: domain {domain:#04x} outside 0x01..=0x7E (0x7F is plugin-local, 0x80+ invalid; §3.4)"
+        ));
+    }
+    let seam_no = seam
+        .strip_prefix("SEAM-")
+        .and_then(|n| n.parse::<i64>().ok());
+    if domain <= 0x6F && seam_no != Some(domain) {
+        errs.push(format!(
+            "{path}: domain {domain:#04x} is not the seam number of {seam} (§3.4: domain byte = seam number)"
+        ));
+    }
+    match catalogue_code(&seam) {
+        Some(c) if c == prefix => {}
+        Some(c) => errs.push(format!(
+            "{path}: prefix `{prefix}` is not {seam}'s catalogue code `{c}`"
+        )),
+        None => errs.push(format!("{path}: {seam} is not in seam-catalogue.toml")),
+    }
+    let module = prefix.to_ascii_lowercase();
+    let expect = format!("schemas/errors/{module}.v1.toml");
+    if path != expect {
+        errs.push(format!(
+            "{path}: a {prefix} fragment must be named {expect} (OD-ERR-02 (a))"
+        ));
+    }
+    let mut reserved = vec![];
+    for (i, row) in t
+        .get("reserved")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let what = format!("{path}: reserved[{i}]");
+        let Some(row) = row.as_table() else {
+            errs.push(format!("{what}: must be a table"));
+            continue;
+        };
+        unknown_keys(row, &["ordinal", "note"], &what, errs);
+        let o = get_int(row, "ordinal", &what, errs);
+        if get_str(row, "note", &what, errs).is_empty() {
+            errs.push(format!("{what}: note must not be empty"));
+        }
+        if !(1..=65535).contains(&o) {
+            errs.push(format!("{what}: ordinal {o} outside 1..=65535"));
+        }
+        if reserved.contains(&o) {
+            errs.push(format!("{what}: ordinal {o} reserved twice"));
+        }
+        reserved.push(o);
+    }
+    let name_re = Regex::new(r"^[A-Z][A-Z0-9]{1,3}_[A-Z0-9_]{2,60}$").ok();
+    let msgid_re = Regex::new(r"^[a-z0-9]+(\.[a-z0-9_]+)+$").ok();
+    let guard_re = Regex::new(r"^[a-z0-9]{2,4}\.[a-z0-9_.]{1,58}$").ok();
+    let since_re = Regex::new(r"^[0-9]+\.[0-9]+$").ok();
+    let mut codes = vec![];
+    let mut names = BTreeSet::new();
+    let mut ordinals = BTreeSet::new();
+    for (i, row) in t
+        .get("code")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let what = format!("{path}: code[{i}]");
+        let Some(row) = row.as_table() else {
+            errs.push(format!("{what}: must be a table"));
+            continue;
+        };
+        unknown_keys(
+            row,
+            &[
+                "name",
+                "ordinal",
+                "kind",
+                "retry",
+                "retry_allowed",
+                "effect",
+                "effect_allowed",
+                "message_id",
+                "message",
+                "params",
+                "guards",
+                "s3",
+                "http",
+                "sdk",
+                "status",
+                "since",
+                "source",
+            ],
+            &what,
+            errs,
+        );
+        let c = Code {
+            name: get_str(row, "name", &what, errs),
+            ordinal: get_int(row, "ordinal", &what, errs),
+            kind: get_str(row, "kind", &what, errs),
+            retry: get_str(row, "retry", &what, errs),
+            retry_allowed: str_list(row.get("retry_allowed"), &what, errs),
+            effect: get_str(row, "effect", &what, errs),
+            effect_allowed: str_list(row.get("effect_allowed"), &what, errs),
+            message_id: get_str(row, "message_id", &what, errs),
+            message: get_str(row, "message", &what, errs),
+            status: get_str(row, "status", &what, errs),
+            source: get_str(row, "source", &what, errs),
+        };
+        if row.get("retry_allowed").is_none() {
+            errs.push(format!("{what}: `retry_allowed` is required"));
+        }
+        let what = format!("{path}: {}", c.name);
+        if !name_re.as_ref().is_some_and(|r| r.is_match(&c.name)) {
+            errs.push(format!(
+                "{what}: name does not match ^[A-Z][A-Z0-9]{{1,3}}_[A-Z0-9_]{{2,60}}$"
+            ));
+        }
+        if !c.name.starts_with(&format!("{prefix}_")) {
+            errs.push(format!("{what}: name must start with `{prefix}_`"));
+        }
+        if !names.insert(c.name.clone()) {
+            errs.push(format!("{what}: duplicate name"));
+        }
+        if !(1..=65535).contains(&c.ordinal) {
+            errs.push(format!("{what}: ordinal {} outside 1..=65535", c.ordinal));
+        }
+        if !ordinals.insert(c.ordinal) {
+            errs.push(format!("{what}: duplicate ordinal {}", c.ordinal));
+        }
+        if reserved.contains(&c.ordinal) {
+            errs.push(format!(
+                "{what}: ordinal {} is reserved and never reused",
+                c.ordinal
+            ));
+        }
+        if !kinds.has(&c.kind) {
+            errs.push(format!("{what}: kind `{}` is not in kinds.v1.toml", c.kind));
+        }
+        if !RETRY.contains(&c.retry.as_str()) {
+            errs.push(format!("{what}: unknown retry class `{}`", c.retry));
+        }
+        let ra: BTreeSet<&String> = c.retry_allowed.iter().collect();
+        if ra.len() != c.retry_allowed.len() {
+            errs.push(format!("{what}: duplicate retry_allowed entry"));
+        }
+        for r in &c.retry_allowed {
+            if !RETRY.contains(&r.as_str()) {
+                errs.push(format!(
+                    "{what}: unknown retry class `{r}` in retry_allowed"
+                ));
+            }
+        }
+        if !c.retry_allowed.contains(&c.retry) {
+            errs.push(format!(
+                "{what}: default retry `{}` is not in retry_allowed",
+                c.retry
+            ));
+        }
+        check_effects(&c.effect, &c.effect_allowed, &what, errs);
+        if !msgid_re.as_ref().is_some_and(|r| r.is_match(&c.message_id)) {
+            errs.push(format!(
+                "{what}: message_id `{}` is not a dotted lowercase ID",
+                c.message_id
+            ));
+        }
+        if c.message.is_empty() || c.message.len() > 512 {
+            errs.push(format!("{what}: message must be 1..=512 bytes"));
+        }
+        let params = str_list(row.get("params"), &what, errs);
+        if !params.is_empty() {
+            errs.push(format!(
+                "{what}: params need schemas/errors/detail-keys.v1.toml (SEAM-20 §3.9), which is not registered yet"
+            ));
+        }
+        if c.message.contains('{') || c.message.contains('}') {
+            errs.push(format!(
+                "{what}: message placeholders must name a declared param"
+            ));
+        }
+        for g in str_list(row.get("guards"), &what, errs) {
+            if !guard_re.as_ref().is_some_and(|r| r.is_match(&g)) {
+                errs.push(format!(
+                    "{what}: guard `{g}` is not `<seam-code-lower>.<guard>`"
+                ));
+            }
+        }
+        match row.get("s3") {
+            None => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(_) => errs.push(format!(
+                "{what}: a per-code s3 override needs the §3.20 mapping table, which is not registered yet"
+            )),
+        }
+        match row.get("http") {
+            None => {}
+            Some(Value::Integer(0)) => {}
+            Some(_) => errs.push(format!(
+                "{what}: a per-code http override must be on the §3.21 approved list (none approved in this registry version)"
+            )),
+        }
+        if row.get("sdk").is_some_and(|v| !v.is_bool()) {
+            errs.push(format!("{what}: sdk must be a boolean"));
+        }
+        if !["active", "retired"].contains(&c.status.as_str()) {
+            errs.push(format!("{what}: status must be active or retired"));
+        }
+        let since = get_str(row, "since", &what, errs);
+        if !since_re.as_ref().is_some_and(|r| r.is_match(&since)) {
+            errs.push(format!("{what}: since `{since}` is not a document version"));
+        }
+        if c.source.is_empty() {
+            errs.push(format!("{what}: source must cite [ARCH] or say [PROPOSED]"));
+        }
+        codes.push(c);
+    }
+    if codes.is_empty() {
+        errs.push(format!("{path}: no codes"));
+    }
+    codes.sort_by_key(|c| c.ordinal);
+    Some(Fragment {
+        path: path.to_owned(),
+        sha: sha256_hex(text.as_bytes()),
+        module,
+        domain,
+        codes,
+        reserved,
+    })
+}
+
+fn variant_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("{}::{}", "RetryClass", camel(n)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn effect_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("Effect::{}", camel(n)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn wrap(header: String, body: String) -> String {
+    format!("{header}\n{body}")
+}
+
+/// Renders `generated/kinds.rs`.
+fn render_kinds(k: &Kinds, source_rel: &str, source_sha: &str) -> Result<String> {
+    let mut b = String::new();
+    writeln!(
+        b,
+        "//! `ErrorKind` and `ErrorFamily` (SEAM-20 §3.3), generated from `{source_rel}`."
+    )?;
+    writeln!(b)?;
+    writeln!(b, "use crate::effect::Effect;")?;
+    writeln!(b, "use crate::retry::RetryClass;")?;
+    writeln!(b)?;
+    writeln!(b, "/// Family of an [`ErrorKind`] (SEAM-20 §3.3).")?;
+    writeln!(b, "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]")?;
+    writeln!(b, "pub enum ErrorFamily {{")?;
+    for f in &k.families {
+        writeln!(b, "    /// `{f}`")?;
+        writeln!(b, "    {},", camel(f))?;
+    }
+    writeln!(b, "}}")?;
+    writeln!(b)?;
+    writeln!(b, "impl ErrorFamily {{")?;
+    writeln!(b, "    /// Stable snake-case name.")?;
+    writeln!(b, "    pub const fn name(self) -> &'static str {{")?;
+    writeln!(b, "        match self {{")?;
+    for f in &k.families {
+        writeln!(b, "            Self::{} => {f:?},", camel(f))?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b, "}}")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "/// The closed error class vocabulary (SEAM-20 §3.3). The wire value is the discriminant; `0` and"
+    )?;
+    writeln!(
+        b,
+        "/// unknown values decode to `None` ([`ErrorKind::from_wire`]). Non-exhaustive towards later minor versions."
+    )?;
+    writeln!(b, "#[repr(u16)]")?;
+    writeln!(b, "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]")?;
+    writeln!(b, "#[non_exhaustive]")?;
+    writeln!(b, "pub enum ErrorKind {{")?;
+    for r in &k.rows {
+        writeln!(b, "    /// `{}` ({} family)", r.code, r.family)?;
+        writeln!(b, "    {} = {},", camel(&r.code), r.value)?;
+    }
+    writeln!(b, "}}")?;
+    writeln!(b)?;
+    writeln!(b, "impl ErrorKind {{")?;
+    writeln!(b, "    /// Every kind, in wire order.")?;
+    writeln!(b, "    pub const ALL: [ErrorKind; {}] = [", k.rows.len())?;
+    for r in &k.rows {
+        writeln!(b, "        Self::{},", camel(&r.code))?;
+    }
+    writeln!(b, "    ];")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "    /// Stable public management `code` (SEAM-20 §3.21), for example `provider_unavailable`."
+    )?;
+    writeln!(b, "    pub const fn public_code(self) -> &'static str {{")?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(b, "            Self::{} => {:?},", camel(&r.code), r.code)?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(b, "    /// The kind's family.")?;
+    writeln!(b, "    pub const fn family(self) -> ErrorFamily {{")?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(
+            b,
+            "            Self::{} => ErrorFamily::{},",
+            camel(&r.code),
+            camel(&r.family)
+        )?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(b, "    /// Default retry class of the kind (§3.3).")?;
+    writeln!(b, "    pub const fn default_retry(self) -> RetryClass {{")?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(
+            b,
+            "            Self::{} => RetryClass::{},",
+            camel(&r.code),
+            camel(&r.retry)
+        )?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(b, "    /// Default effect of the kind (§3.3).")?;
+    writeln!(b, "    pub const fn default_effect(self) -> Effect {{")?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(
+            b,
+            "            Self::{} => Effect::{},",
+            camel(&r.code),
+            camel(&r.effect)
+        )?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "    /// Further effects the kind's §3.3 row names besides the default."
+    )?;
+    writeln!(
+        b,
+        "    pub const fn effect_allowed(self) -> &'static [Effect] {{"
+    )?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(
+            b,
+            "            Self::{} => &[{}],",
+            camel(&r.code),
+            effect_list(&r.effect_allowed)
+        )?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "    /// Decodes a wire value; `0`, reserved and unknown values give `None`."
+    )?;
+    writeln!(b, "    pub const fn from_wire(v: u16) -> Option<Self> {{")?;
+    writeln!(b, "        match v {{")?;
+    for r in &k.rows {
+        writeln!(
+            b,
+            "            {} => Some(Self::{}),",
+            r.value,
+            camel(&r.code)
+        )?;
+    }
+    writeln!(b, "            _ => None,")?;
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
+    writeln!(b, "    /// Wire value (never 0).")?;
+    writeln!(b, "    pub const fn to_wire(self) -> u16 {{")?;
+    writeln!(b, "        self as u16")?;
+    writeln!(b, "    }}")?;
+    writeln!(b, "}}")?;
+    let h = header_for(NAME, VERSION, source_rel, source_sha, &b);
+    Ok(wrap(h, b))
+}
+
+/// Renders `generated/<code>.rs` for one fragment.
+fn render_fragment(fr: &Fragment) -> Result<String> {
+    let mut b = String::new();
+    writeln!(
+        b,
+        "//! Registered codes of domain {:#04x}, generated from `{}` (SEAM-20 §3.4).",
+        fr.domain, fr.path
+    )?;
+    writeln!(b)?;
+    writeln!(b, "use crate::code::ErrorCode;")?;
+    writeln!(b, "use crate::effect::Effect;")?;
+    writeln!(b, "use crate::generated::kinds::ErrorKind;")?;
+    writeln!(b, "use crate::registry::{{CodeEntry, CodeStatus}};")?;
+    writeln!(b, "use crate::retry::RetryClass;")?;
+    writeln!(b)?;
+    writeln!(b, "/// Domain byte of this fragment.")?;
+    writeln!(b, "pub const DOMAIN: u8 = {:#04x};", fr.domain)?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "/// Ordinals reserved in this domain: never raised and never reused."
+    )?;
+    writeln!(
+        b,
+        "pub const RESERVED: &[u16] = &[{}];",
+        fr.reserved
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )?;
+    for c in fr.codes.iter().filter(|c| c.status == "active") {
+        writeln!(b)?;
+        writeln!(b, "/// {} Kind `{}`.", doc(&c.message), c.kind)?;
+        writeln!(b, "///")?;
+        writeln!(b, "/// Source: {}", doc(&c.source))?;
+        writeln!(
+            b,
+            "pub const {}: ErrorCode = ErrorCode::registered(DOMAIN, {});",
+            c.name, c.ordinal
+        )?;
+    }
+    writeln!(b)?;
+    writeln!(
+        b,
+        "/// Registry entries of this domain, sorted by ordinal (active and retired)."
+    )?;
+    writeln!(
+        b,
+        "pub(crate) static ENTRIES: [CodeEntry; {}] = [",
+        fr.codes.len()
+    )?;
+    for c in &fr.codes {
+        let code = if c.status == "active" {
+            c.name.clone()
+        } else {
+            format!("ErrorCode::registered(DOMAIN, {})", c.ordinal)
+        };
+        writeln!(b, "    CodeEntry::new(")?;
+        writeln!(b, "        {code},")?;
+        writeln!(b, "        {:?},", c.name)?;
+        writeln!(b, "        ErrorKind::{},", camel(&c.kind))?;
+        writeln!(b, "        RetryClass::{},", camel(&c.retry))?;
+        writeln!(b, "        &[{}],", variant_list(&c.retry_allowed))?;
+        writeln!(b, "        Effect::{},", camel(&c.effect))?;
+        writeln!(b, "        &[{}],", effect_list(&c.effect_allowed))?;
+        writeln!(b, "        {:?},", c.message_id)?;
+        writeln!(b, "        {:?},", c.message)?;
+        writeln!(b, "        CodeStatus::{},", camel(&c.status))?;
+        writeln!(b, "    ),")?;
+    }
+    writeln!(b, "];")?;
+    let h = header_for(NAME, VERSION, &fr.path, &fr.sha, &b);
+    Ok(wrap(h, b))
+}
+
+/// Checks that the hand-written wiring module declares every generated module and lists its entries.
+fn check_wiring(wiring: &str, modules: &[String], errs: &mut Vec<String>) {
+    if !wiring.contains("mod kinds;") {
+        errs.push(format!("{WIRING}: does not declare `mod kinds;`"));
+    }
+    for m in modules {
+        if !wiring.contains(&format!("mod {m};")) || !wiring.contains(&format!("{m}::ENTRIES")) {
+            errs.push(format!(
+                "{WIRING}: fragment schemas/errors/{m}.v1.toml is not wired (`mod {m};` and `{m}::ENTRIES` in DOMAINS)"
+            ));
+        }
+    }
+}
+
+/// Validates `kinds` plus fragments given as `(path, text)` and renders every output as `(path, text)`.
+/// `wiring` is the text of [`WIRING`]. Errors carry every lint finding.
+pub fn generate_from(
+    kinds_text: &str,
+    fragments: &[(String, String)],
+    wiring: &str,
+    catalogue_code: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut errs = vec![];
+    let kinds = parse_kinds(KINDS, kinds_text, &mut errs);
+    let mut frags = vec![];
+    let mut domains = BTreeMap::new();
+    for (p, t) in fragments {
+        if let Some(f) = parse_fragment(p, t, &kinds, catalogue_code, &mut errs) {
+            if let Some(prev) = domains.insert(f.domain, p.clone()) {
+                errs.push(format!(
+                    "{p}: domain {:#04x} already used by {prev}",
+                    f.domain
+                ));
+            }
+            frags.push(f);
+        }
+    }
+    let modules: Vec<String> = frags.iter().map(|f| f.module.clone()).collect();
+    check_wiring(wiring, &modules, &mut errs);
+    if !errs.is_empty() {
+        bail!("CT-ERR-01: {}", errs.join("\n  "));
+    }
+    let mut out = vec![(
+        format!("{OUT_DIR}/kinds.rs"),
+        render_kinds(&kinds, KINDS, &sha256_hex(kinds_text.as_bytes()))?,
+    )];
+    for f in &frags {
+        out.push((format!("{OUT_DIR}/{}.rs", f.module), render_fragment(f)?));
+    }
+    Ok(out)
+}
+
+/// Whether `schemas/errors/<name>` is a registry fragment (`Ok(true)`), a side file such as a status mapping
+/// (`Ok(false)`), or a fragment named after a seam code that forgot `domain` (`Err`: it would otherwise be
+/// skipped silently, leaving its codes unregistered, INV-ERR-02).
+pub fn classify(name: &str, text: &str, seam_codes: &[String]) -> Result<bool, String> {
+    let Ok(t) = toml::from_str::<toml::Table>(text) else {
+        return Ok(true); // invalid TOML: let the fragment parser report it
+    };
+    if t.contains_key("domain") {
+        return Ok(true);
+    }
+    let stem = name.strip_suffix(".v1.toml").unwrap_or(name);
+    if seam_codes.iter().any(|c| c.to_ascii_lowercase() == stem) {
+        return Err(format!(
+            "CT-ERR-01: schemas/errors/{name}: a registry fragment must declare `domain` and `prefix` (SEAM-20 §3.4)"
+        ));
+    }
+    Ok(false)
+}
+
+/// Reads the inputs from the workspace and renders every output (paths relative to `root`).
+pub fn generate(root: &Path) -> Result<Vec<(String, String)>> {
+    let cat = Catalogue::load(root)?;
+    let kinds_text = read(&root.join(KINDS))?;
+    let mut fragments = vec![];
+    let dir = root.join("schemas/errors");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.ends_with(".v1.toml") && n != "kinds.v1.toml")
+        .collect();
+    names.sort();
+    let codes: Vec<String> = cat.seam.iter().map(|s| s.code.clone()).collect();
+    for n in names {
+        let rel = format!("schemas/errors/{n}");
+        let text = read(&root.join(&rel))?;
+        // Only registry fragments carry `domain`; side files (status mappings) are skipped.
+        match classify(&n, &text, &codes) {
+            Ok(true) => fragments.push((rel, text)),
+            Ok(false) => {}
+            Err(e) => bail!(e),
+        }
+    }
+    let wiring = read(&root.join(WIRING)).unwrap_or_default();
+    generate_from(&kinds_text, &fragments, &wiring, &|seam| {
+        cat.get(seam).map(|e| e.code.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KINDS_OK: &str = r#"x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.2"
+families = ["internal", "lifecycle"]
+kind = [
+  { value = 1, code = "internal", family = "internal", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 2, code = "outcome_unknown", family = "lifecycle", retry = "reconcile", effect = "unknown" },
+]
+reserved = [{ from = 45, to = 511, note = "later" }]
+"#;
+
+    const FRAG_OK: &str = r#"x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.2"
+domain = 0x14
+prefix = "ERR"
+
+[[code]]
+name = "ERR_INTERNAL"
+ordinal = 1
+kind = "internal"
+retry = "no"
+retry_allowed = ["no"]
+effect = "none"
+message_id = "err.internal"
+message = "Internal error."
+status = "active"
+since = "0.1"
+source = "[PROPOSED]"
+
+[[code]]
+name = "ERR_OUTCOME_UNKNOWN"
+ordinal = 3
+kind = "outcome_unknown"
+retry = "reconcile"
+retry_allowed = ["reconcile"]
+effect = "unknown"
+message_id = "err.outcome_unknown"
+message = "Unknown."
+status = "active"
+since = "0.1"
+source = "(MVP §9 L597)"
+
+[[reserved]]
+ordinal = 2
+note = "never used"
+"#;
+
+    const WIRING_OK: &str = "mod kinds;\nmod err;\nstatic DOMAINS = &[&err::ENTRIES];\n";
+
+    fn cat(seam: &str) -> Option<String> {
+        match seam {
+            "SEAM-20" => Some("ERR".into()),
+            "SEAM-03" => Some("MD".into()),
+            _ => None,
+        }
+    }
+
+    fn run(kinds: &str, frag: &str, wiring: &str) -> Result<Vec<(String, String)>> {
+        generate_from(
+            kinds,
+            &[("schemas/errors/err.v1.toml".to_owned(), frag.to_owned())],
+            wiring,
+            &cat,
+        )
+    }
+
+    #[test]
+    fn ct_err_01_fragment_without_domain_is_not_skipped_silently() {
+        let codes = vec!["ERR".to_owned(), "KEY".to_owned()];
+        let no_domain = "x-nv-stx-seam = \"SEAM-20\"\nx-nv-stx-seam-version = \"0.2\"\n[[code]]\nname = \"ERR_X\"\n";
+        let e = classify("err.v1.toml", no_domain, &codes).expect_err("must not be skipped");
+        assert!(e.contains("must declare `domain`"), "{e}");
+        // Paired positives: a real fragment is kept; a side file named after no seam code is skipped.
+        assert_eq!(classify("err.v1.toml", FRAG_OK, &codes), Ok(true));
+        assert_eq!(classify("key-status.v1.toml", "x = 1\n", &codes), Ok(false));
+    }
+
+    fn fails_with(frag: &str, needle: &str) {
+        let e = run(KINDS_OK, frag, WIRING_OK).expect_err("lint must fail");
+        assert!(e.to_string().contains(needle), "{needle} not in: {e}");
+    }
+
+    #[test]
+    fn ct_err_01_valid_fragment_generates() {
+        let out = run(KINDS_OK, FRAG_OK, WIRING_OK).expect("valid input");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "crates/nv-stx-errors/src/generated/kinds.rs");
+        assert_eq!(out[1].0, "crates/nv-stx-errors/src/generated/err.rs");
+        assert!(out[0].1.starts_with(
+            "// @generated by errors-registry 1; source: schemas/errors/kinds.v1.toml sha256:"
+        ));
+        assert!(
+            out[1]
+                .1
+                .contains("pub const ERR_INTERNAL: ErrorCode = ErrorCode::registered(DOMAIN, 1);")
+        );
+        assert!(out[1].1.contains("pub const RESERVED: &[u16] = &[2];"));
+        assert!(out[0].1.contains("2 => Some(Self::OutcomeUnknown),"));
+        // Deterministic: same input, same bytes.
+        assert_eq!(out, run(KINDS_OK, FRAG_OK, WIRING_OK).expect("valid input"));
+    }
+
+    #[test]
+    fn ct_err_01_duplicate_ordinal_rejected() {
+        fails_with(
+            &FRAG_OK.replace("ordinal = 3", "ordinal = 1"),
+            "duplicate ordinal 1",
+        );
+    }
+
+    #[test]
+    fn ct_err_01_reserved_ordinal_never_reused() {
+        fails_with(
+            &FRAG_OK.replace("ordinal = 3", "ordinal = 2"),
+            "is reserved and never reused",
+        );
+    }
+
+    #[test]
+    fn ct_err_01_prefix_and_domain_rules() {
+        fails_with(
+            &FRAG_OK.replace("ERR_OUTCOME_UNKNOWN", "MD_OUTCOME_UNKNOWN"),
+            "must start with `ERR_`",
+        );
+        fails_with(
+            &FRAG_OK.replace("domain = 0x14", "domain = 0x03"),
+            "not the seam number of SEAM-20",
+        );
+        fails_with(
+            &FRAG_OK.replace("prefix = \"ERR\"", "prefix = \"ERX\""),
+            "not SEAM-20's catalogue code `ERR`",
+        );
+        fails_with(
+            &FRAG_OK.replace("domain = 0x14", "domain = 0x7F"),
+            "outside 0x01..=0x7E",
+        );
+        fails_with(
+            &FRAG_OK.replace("ERR_INTERNAL", "ERR_internal"),
+            "name does not match",
+        );
+    }
+
+    #[test]
+    fn ct_err_01_kind_retry_effect_rules() {
+        fails_with(
+            &FRAG_OK.replace("kind = \"internal\"", "kind = \"internal_error\""),
+            "not in kinds.v1.toml",
+        );
+        fails_with(
+            &FRAG_OK.replace("retry = \"no\"", "retry = \"backoff\""),
+            "default retry `backoff` is not in retry_allowed",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "retry_allowed = [\"no\"]",
+                "retry_allowed = [\"no\", \"sometimes\"]",
+            ),
+            "unknown retry class `sometimes`",
+        );
+        fails_with(
+            &FRAG_OK.replace("effect = \"none\"", "effect = \"partial\""),
+            "needs a PartialOutcome",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "effect = \"none\"",
+                "effect = \"none\"\neffect_allowed = [\"none\"]",
+            ),
+            "repeats the default effect",
+        );
+    }
+
+    #[test]
+    fn ct_err_01_overrides_params_and_keys() {
+        fails_with(
+            &FRAG_OK.replace(
+                "status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"",
+                "status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"\nhttp = 418",
+            ),
+            "http override",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "message = \"Internal error.\"",
+                "message = \"Internal error.\"\nparams = [\"limit\"]",
+            ),
+            "detail-keys.v1.toml",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "message = \"Internal error.\"",
+                "message = \"Internal {x}.\"",
+            ),
+            "placeholders",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "message = \"Internal error.\"",
+                "message = \"Internal error.\"\ncolour = 1",
+            ),
+            "unknown key `colour`",
+        );
+        fails_with(
+            &FRAG_OK.replace(
+                "status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"",
+                "status = \"gone\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"",
+            ),
+            "status must be active or retired",
+        );
+    }
+
+    #[test]
+    fn ct_err_01_kind_table_rules() {
+        let e = run(
+            &KINDS_OK.replace("value = 2,", "value = 1,"),
+            FRAG_OK,
+            WIRING_OK,
+        )
+        .expect_err("dup");
+        assert!(e.to_string().contains("duplicate value 1"), "{e}");
+        let e = run(
+            &KINDS_OK.replace("value = 2,", "value = 45,"),
+            FRAG_OK,
+            WIRING_OK,
+        )
+        .expect_err("reserved");
+        assert!(e.to_string().contains("value 45 is reserved"), "{e}");
+        let e = run(
+            &KINDS_OK.replace("family = \"lifecycle\"", "family = \"weather\""),
+            FRAG_OK,
+            WIRING_OK,
+        )
+        .expect_err("family");
+        assert!(e.to_string().contains("unknown family `weather`"), "{e}");
+    }
+
+    #[test]
+    fn ct_err_01_unwired_fragment_rejected() {
+        let e = run(KINDS_OK, FRAG_OK, "mod kinds;\n").expect_err("unwired");
+        assert!(e.to_string().contains("is not wired"), "{e}");
+    }
+
+    #[test]
+    fn camel_case() {
+        assert_eq!(camel("after_change"), "AfterChange");
+        assert_eq!(camel("no"), "No");
+    }
+}

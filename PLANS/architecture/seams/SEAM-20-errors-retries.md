@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component raises, carries, maps or renders errors under this seam. **`nv-stx-lb`** (deadline origin for S3 requests, worker reselection, the single alternate candidate, S3 error rendering through CP-021, `Retry-After`, ambiguous-write reconciliation); **`nv-stx-storage`** (kernel, object I/O, metadata broker, persistence and native adapters raise most data-path codes; reconciliation and abandonment; FFI status translation); **`nv-stx-kms`** (key, lease and policy failures, fail-closed outage behaviour, no profile weakening on retry); **`nv-stx-agent` with its built-in management host** (management problem documents, `feature_not_installed` / `provider_unavailable` / `dependency_unavailable`, idempotency records in the host journal, `202` operations, persistence-failure rejection, reconnect reconciliation); **`nv-stx-console`** (headless console and PDK console backend: channel request identity, idempotent resume by digest and operation ID, rollout partial states, `NOT_AVAILABLE`; [PROPOSED] decision, named by product owner 31 Oct 2026); **`nv-stx-verifier`** (device verifier and service-admission workers: admission and evidence errors, no self-approval, expiry never extended by timeout; [PROPOSED] decision, named by product owner 31 Oct 2026); the **extension host** (`nv-stx-extension`) and **isolated plugin workers** (hook outcomes, plugin-declared errors, job retry/dead-letter/indeterminate, idempotent outputs); **trusted providers** CP-013/014/015/018/019/021/023 and others (map their internal errors into registered codes; CP-021 renders S3 XML errors, CP-019 classifies TiKV/PD client errors, CP-015 maps native status); the **native adapter pool** (`native/nvidia-shim` status codes); **`nv-stxctl`** (problem rendering, exit codes, automatic idempotency keys, never reports a missing response as success); **`nv-stx-plugin`** and the **PDK MCP adapter** (stable SDK errors, run-outcome classes, prerequisite failures, `NOT_AVAILABLE`) |
 | Owning crates | `crates/nv-stx-errors/` (L0, no internal dependencies; SEAM-01 §3.2) |
@@ -117,7 +117,7 @@ cannot drift [PROPOSED].
 name = "nv-stx-errors"
 [package.metadata.nv-stx]
 seams-owned = ["SEAM-20"]
-seams-consumed = []                 # leaf crate (SEAM-01 §3.3; see OD-ERR-01)
+seams-consumed = []                 # leaf crate (SEAM-01 §3.3; OD-ERR-01 (a), closed)
 [features]
 default = []
 serde = ["dep:serde"]              # JSON forms for nv-stx-mgmt-api, nv-stxctl and the PDK
@@ -129,9 +129,10 @@ rand_core = { version = "<pinned by SEAM-01>", default-features = false }   # Rn
 
 ```text
 crates/nv-stx-errors/src/
-  lib.rs           pub const SEAM_VERSION: &str = "0.1";  re-exports
-  kind.rs          ErrorKind, ErrorFamily (§3.3)
-  code.rs          ErrorCode, Domain, generated consts per domain (§3.4-§3.6)
+  lib.rs           pub const SEAM_VERSION (= this document's Version); re-exports
+  generated.rs     declares the generated modules and the domain table (hand-written; the generator checks it)
+  code.rs          ErrorCode layout (§3.4); ErrorKind/ErrorFamily (§3.3) and the per-domain consts are generated
+  registry.rs      CodeEntry, lookup over the generated tables (§3.4-§3.6)
   error.rs         NvStxError, Repr, builders (§3.7)
   effect.rs        Effect, ResponsePhase, ErrorDelivery (§3.8)
   detail.rs        DetailKey, Sensitivity, SafeDetail, Audience, ScopeTag (§3.9)
@@ -321,6 +322,8 @@ kind          = "quorum_unavailable"            # one ErrorKind public code; nev
 retry         = "backoff"                       # default RetryClass
 retry_allowed = ["backoff", "after_change"]     # classes a raising site may choose
 effect        = "none"                          # default Effect
+effect_allowed = []                             # further Effects a raising site may set (e.g. ["committed"] for a
+                                                # cancel after commit, ["unknown"] where the row allows it); [PROPOSED, 0.2]
 message_id    = "md.quorum_unavailable"         # stable message template ID (English text below)
 message       = "Metadata quorum is unavailable."
 params        = []                              # detail keys from detail-keys.v1.toml
@@ -331,7 +334,15 @@ sdk           = false                           # exported to the plugin SDK (§
 status        = "active"                        # active | retired (retired codes stay listed forever)
 since         = "0.1"
 source        = "MVP §6 L500"
+
+[[reserved]]                                    # an ordinal that is never raised and never reused [PROPOSED, 0.2]
+ordinal = 19
+note    = "formerly ERR_IDEMPOTENCY_IN_PROGRESS"
 ```
+
+The kind table of §3.3 is `schemas/errors/kinds.v1.toml` (one row per kind: `value`, `code`, `family`, `retry`,
+`effect`). `cargo xtask codegen` (generator `errors-registry`) validates every fragment against it and against the
+rules below (CT-ERR-01) and emits `crates/nv-stx-errors/src/generated/` [PROPOSED, 0.2].
 
 Registry rules:
 
@@ -640,7 +651,8 @@ owner's table matches:
 
 ```rust
 // crates/nv-stx-errors/src/error.rs (sketch)
-/// One pointer wide. Static errors (overload, deadline, unsupported) need no allocation, so an overload
+/// Two words (a tag and a pointer; one word would need a tagged pointer, i.e. `unsafe`, which the crate
+/// forbids). Static errors (overload, deadline, unsupported) need no allocation, so an overload
 /// storm cannot turn error construction into memory pressure (MVP §18 L1237).
 #[must_use]
 pub struct NvStxError(Repr);
@@ -648,7 +660,8 @@ enum Repr {
     Static(&'static StaticError),        // code + kind + retry + effect fixed at compile time
     Boxed(Box<Inner>),
 }
-pub struct StaticError { pub code: ErrorCode, pub retry: RetryClass, pub effect: Effect }
+pub struct StaticError { code: ErrorCode, retry: RetryClass, effect: Effect } // only from the registry
+                                         // (CodeEntry::static_error), so it always holds registry defaults
 struct Inner {
     code: ErrorCode,                     // registered; kind derived from the registry, never stored separately
     retry: RetryClass,                   // ∈ registry retry_allowed
@@ -670,7 +683,7 @@ pub struct GuardId(&'static str);        // "<seam-code-lower>.<guard>", e.g. "i
 pub struct RetryAfter(core::num::NonZeroU32); // milliseconds
 
 impl NvStxError {
-    pub fn new(code: ErrorCode) -> Builder;          // registry defaults applied
+    pub fn builder(code: ErrorCode) -> Builder;      // registry defaults applied
     pub const fn from_static(e: &'static StaticError) -> Self;
     pub fn code(&self) -> ErrorCode;
     pub fn kind(&self) -> ErrorKind;                 // registry lookup by code
@@ -683,7 +696,7 @@ impl NvStxError {
 pub struct Builder { /* ... */ }
 impl Builder {
     pub fn retry(self, r: RetryClass) -> Self;        // debug_assert!(registry allows r); release: clamps to default
-    pub fn effect(self, e: Effect) -> Self;
+    pub fn effect(self, e: Effect) -> Self;           // default or effect_allowed; same debug/release rule as retry
     pub fn guard(self, g: GuardId) -> Self;
     pub fn retry_after(self, ms: u32) -> Self;
     pub fn reconcile(self, r: ReconcileRef) -> Self;
@@ -692,7 +705,9 @@ impl Builder {
     pub fn partial(self, p: PartialOutcome) -> Self;
     pub fn origin(self, o: &'static str) -> Self;
     pub fn source(self, e: impl std::error::Error + Send + Sync + 'static) -> Self;
-    pub fn build(self) -> NvStxError;                 // panics in debug if effect == Unknown without reconcile
+    pub fn build(self) -> NvStxError;                 // panics in debug if effect == Unknown without reconcile;
+                                                      // release: ERR_INTERNAL, effect Unknown, retry `no` (§3.17)
+                                                      // registry defaults and no extra field: Repr::Static
 }
 ```
 
@@ -1997,8 +2012,8 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 
 | ID | Question | Options | Recommended default | Decide by |
 |---|---|---|---|---|
-| OD-ERR-01 | Dependency direction between `nv-stx-types` and `nv-stx-errors`: SEAM-01 says `nv-stx-errors` has no internal deps and the L0 edge is `nv-stx-types → nv-stx-errors`; SEAM-02 §3.18 declares `nv-stx-types` a leaf with "nv-stx-errors maps DomainError" | (a) errors is the leaf; types depends on errors and implements `From<DomainError> for NvStxError`; `Deadline` lives in errors; (b) errors depends on types; (c) neither, mapping in `nv-stx-kernel` | (a), matching SEAM-01; SEAM-02 updates `seams-consumed = ["SEAM-20"]` | M0 |
-| OD-ERR-02 | Registry fragment format and names. Before the 31 October 2026 cross-seam audit the neighbours proposed: SEAM-03 `md.toml`; SEAM-05 `io-errors.v0.1.json`; SEAM-06 `lk.json`; SEAM-09 `transport.v1.yaml` (dotted `transport.*` names); SEAM-11 dotted `topology.*` names, no file; SEAM-12 `net.v1.yaml` (dotted `net.*` names); SEAM-13 `id-codes.toml`; SEAM-14 `auz-errors.v1.json`; SEAM-15 `key-status.toml`; SEAM-16 `ext-errors.v1.json`; SEAM-17 `mgmt-error-codes.v1.json`; SEAM-18 `telemetry.v1.yaml`; SEAM-19 `dep.toml`; SEAM-21 `adm.toml` (all under `schemas/errors/`) | (a) TOML `schemas/errors/<code>.v1.toml` (`<code>` = lowercase seam code), upper-snake names; (b) keep per-seam formats | (a); every listed neighbour renames to its target name (§3.4), applied in the 31 October 2026 cross-seam audit; only the side files `s3-error-codes.v1.json` (SEAM-07 S3 wire catalogue), `rpc-status.toml` (SEAM-08 status mapping), `nvstx-shim-status.v1.json` (SEAM-10 C status table) and `key-status.v1.toml` (SEAM-15 status mapping) stay | M0 |
+| OD-ERR-01 | Dependency direction between `nv-stx-types` and `nv-stx-errors`: SEAM-01 says `nv-stx-errors` has no internal deps and the L0 edge is `nv-stx-types → nv-stx-errors`; SEAM-02 §3.18 declares `nv-stx-types` a leaf with "nv-stx-errors maps DomainError" | (a) errors is the leaf; types depends on errors and implements `From<DomainError> for NvStxError`; `Deadline` lives in errors; (b) errors depends on types; (c) neither, mapping in `nv-stx-kernel` | **Closed (1 November 2026, WP-M0-07): (a)**, matching SEAM-01: `nv-stx-errors` is the L0 leaf (`seams-consumed = []`, no internal dependency); `crates/nv-stx-types` depends on it (SEAM-01 `layers.toml` `[same-layer] L0`, enforced by `check-layers` since WP-M0-02) and implements `From<DomainError> for NvStxError` when `DomainError` lands; `Deadline` lives in `nv-stx-errors`. SEAM-02 OD-DM-17's crate-edge part was already closed on this decision | M0 |
+| OD-ERR-02 | Registry fragment format and names. Before the 31 October 2026 cross-seam audit the neighbours proposed: SEAM-03 `md.toml`; SEAM-05 `io-errors.v0.1.json`; SEAM-06 `lk.json`; SEAM-09 `transport.v1.yaml` (dotted `transport.*` names); SEAM-11 dotted `topology.*` names, no file; SEAM-12 `net.v1.yaml` (dotted `net.*` names); SEAM-13 `id-codes.toml`; SEAM-14 `auz-errors.v1.json`; SEAM-15 `key-status.toml`; SEAM-16 `ext-errors.v1.json`; SEAM-17 `mgmt-error-codes.v1.json`; SEAM-18 `telemetry.v1.yaml`; SEAM-19 `dep.toml`; SEAM-21 `adm.toml` (all under `schemas/errors/`) | (a) TOML `schemas/errors/<code>.v1.toml` (`<code>` = lowercase seam code), upper-snake names; (b) keep per-seam formats | **Closed (1 November 2026, WP-M0-07): (a)**; every listed neighbour renames to its target name (§3.4), applied in the 31 October 2026 cross-seam audit; only the side files `s3-error-codes.v1.json` (SEAM-07 S3 wire catalogue), `rpc-status.toml` (SEAM-08 status mapping), `nvstx-shim-status.v1.json` (SEAM-10 C status table) and `key-status.v1.toml` (SEAM-15 status mapping) stay. `schemas/errors/err.v1.toml` and `kinds.v1.toml` exist in this format; `cargo xtask codegen` (generator `errors-registry`) validates every `schemas/errors/<code>.v1.toml` and emits `crates/nv-stx-errors/src/generated/` | M0 |
 | OD-ERR-03 | Management error document format | (a) RFC 9457 `application/problem+json` with extension members; (b) custom envelope | (a) | M0 with SEAM-17 |
 | OD-ERR-04 | HTTP status for validation failures and revision conflicts | 400 vs 422; 409 vs 412 | 422 `validation_failed`, 412 `revision_conflict` (`If-Match`), 409 for state conflicts | M0 with SEAM-17 |
 | OD-ERR-05 | S3 status for a missing selected provider or failed provider (SEAM-05 left 500/503 open) | `500 InternalError`; `503 ServiceUnavailable` | `503 ServiceUnavailable`, no `Retry-After` unless the provider is restarting | M0 with SEAM-07 |
@@ -2147,3 +2162,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.1 | 31 October 2026 | SEAM-16 mirror: §3.6 retires `EXT_PACKAGE_UNTRUSTED` and `EXT_ARTIFACT_INCOMPATIBLE` before first use (SEAM-16 §3.6 V5-V7 failures are SEAM-19 `DEP_*` codes from steps 5-6 and 10-14); the `EXT_PACKAGE_REJECTED` basis is narrowed to V8 (extension part), V9, V10, V11 and V12 inside SEAM-19 step 8; `EXT_PROVIDER_MISSING` is defined by SEAM-16 §6.1, so the seed note no longer lists owed names; DEP seeds added for the §3.15 verification codes of steps 1-6 and 9-14 (`validation_failed`, `runtime_abi_incompatible`, `permission_denied`, and `freshness_unavailable` for `DEP_REVOCATION_STALE`) |
 | 0.1 | 31 October 2026 | Cross-seam adjudication (`RpcStatus` 4): §3.6 seeds SEAM-14 `AUZ_CAPABILITY_INVALID` as `permission_denied`/`refresh` (SEAM-14 §6: the issuing kernel re-issues once before execution, then `403 AccessDenied`); §3.22 row 4 takes retry from `ErrorStatus.retry` and names both codes, and its 'none' retry, which MVP §9 L613 never supported, is withdrawn; `RPC_CAPABILITY_INVALID` (`no`) is only the missing-capability case (SEAM-08 §6.1); §3.10 gains a retry-ownership row for capability re-issue; CT-ERR-15 gains a named case; §3.15 uses SEAM-08 `PermitNonce` |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: SEAM-16 package-verification mirror (EXT seeds retired, `EXT_PACKAGE_REJECTED` narrowed, DEP verification seeds); `RpcStatus` 4 / `AUZ_CAPABILITY_INVALID` one re-issue (§3.6, §3.10, §3.15, §3.22, CT-ERR-15); `PreAuthGate` exhaustion is SEAM-21 `ADM_PREAUTH_BUDGET`, SEAM-12 `NET_PREAUTH_EXHAUSTED` retired and not registered (§3.6 ADM table, §3.21 `AUZ_RATE_LIMITED` reason narrowed to login-attempt throttles, §11 SEAM-12 row) |
+| 0.2 | 1 November 2026 | WP-M0-07 slice 1. Closed OD-ERR-01 (a) and OD-ERR-02 (a). §3.4 fragment format gains `effect_allowed` (further Effects a raising site may set; the §3.5 rows listing two effects record the first as `effect` and the rest here) and `[[reserved]]` ordinals (never raised, never reused: ERR 19 and 25); `schemas/errors/kinds.v1.toml` is the machine form of the §3.3 table. `crates/nv-stx-errors` implements `ErrorKind`, `ErrorFamily`, `ErrorCode` (§3.4 layout), `RetryClass`, `Effect`, `ResponsePhase`/`ErrorDelivery`, `ReconcileRef`/`Reconciled`, `NvStxError` (static and boxed) and the registry tables generated from the fragments. §3.7 sketch: the constructor is `NvStxError::builder(code)` (was `new`, which returned a `Builder`); the value is two words, not one (a single word needs a tagged pointer, which `forbid(unsafe_code)` rules out); `StaticError` fields are private (only the registry creates one); `Builder::effect` follows the same debug-assert/release-clamp rule as `retry`; `build()` in release turns an `Unknown` effect without `ReconcileRef` into `ERR_INTERNAL` with effect `Unknown` and retry `no`, the "logged internal defect" of §3.17. §3.5 rows with "per site" or "—" effects use default `none`. No code, kind or ordinal renumbered |

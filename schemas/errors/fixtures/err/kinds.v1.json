@@ -1,0 +1,17 @@
+{
+  "description": "Hand-written golden ErrorKind wire values (SEAM-20 §3.3 table and kind.rs sketch). Independent of kinds.v1.toml and the generator; 0 and 45-1023 are not kinds.",
+  "invalid": [0, 45, 511, 512, 1023, 1024, 65535],
+  "kinds": {
+    "invalid_argument": 1, "validation_failed": 2, "limit_exceeded": 3, "payload_invalid": 4,
+    "protocol_violation": 5, "misdirected": 6, "unauthenticated": 7, "permission_denied": 8, "not_found": 9,
+    "already_exists": 10, "revision_conflict": 11, "precondition_required": 12, "state_conflict": 13,
+    "lock_conflict": 14, "idempotency_conflict": 15, "retention_protected": 16, "fenced": 17,
+    "stale_generation": 18, "quota_exceeded": 19, "parent_limit_exceeded": 20, "insufficient_capacity": 21,
+    "gate_rejected": 22, "gate_indeterminate": 23, "not_released": 24, "unsupported_feature": 25,
+    "feature_not_installed": 26, "plugin_missing": 27, "runtime_abi_incompatible": 28,
+    "provider_unavailable": 29, "dependency_unavailable": 30, "authority_unavailable": 31,
+    "quorum_unavailable": 32, "key_unavailable": 33, "freshness_unavailable": 34, "device_lost": 35,
+    "not_ready": 36, "overloaded": 37, "resource_exhausted": 38, "deadline_exceeded": 39, "cancelled": 40,
+    "outcome_unknown": 41, "transport_failure": 42, "integrity_failure": 43, "internal": 44
+  }
+}

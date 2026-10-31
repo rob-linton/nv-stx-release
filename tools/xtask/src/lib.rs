@@ -14,6 +14,7 @@ pub mod consumers;
 pub mod coverage;
 pub mod deps;
 pub mod dist;
+pub mod errors_registry;
 pub mod evidence;
 pub mod layers;
 pub mod schemas;

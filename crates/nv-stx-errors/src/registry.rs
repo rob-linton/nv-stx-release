@@ -1,0 +1,217 @@
+//! The code registry (SEAM-20 §3.4): one [`CodeEntry`] per registered code, generated from
+//! `schemas/errors/<code>.v1.toml` by `cargo xtask codegen` (generator `errors-registry`).
+
+use crate::code::ErrorCode;
+use crate::effect::Effect;
+use crate::error::StaticError;
+use crate::generated::{DOMAINS, kinds::ErrorKind};
+use crate::retry::RetryClass;
+
+/// Lifecycle of a registered code. Retired codes stay listed forever and are never reused (INV-ERR-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeStatus {
+    /// May be raised.
+    Active,
+    /// Kept for decoding only; never raised.
+    Retired,
+}
+
+/// One registered code: the registry fixes its kind and defaults; raise sites choose only within
+/// `retry_allowed` and `effect_allowed` (SEAM-20 §3.2, §3.4).
+#[derive(Debug)]
+pub struct CodeEntry {
+    base: StaticError,
+    name: &'static str,
+    kind: ErrorKind,
+    retry_allowed: &'static [RetryClass],
+    effect_allowed: &'static [Effect],
+    message_id: &'static str,
+    message: &'static str,
+    status: CodeStatus,
+}
+
+impl CodeEntry {
+    /// Used by the generated tables only.
+    #[allow(clippy::too_many_arguments)] // mirrors the fragment entry, one argument per key
+    pub(crate) const fn new(
+        code: ErrorCode,
+        name: &'static str,
+        kind: ErrorKind,
+        retry: RetryClass,
+        retry_allowed: &'static [RetryClass],
+        effect: Effect,
+        effect_allowed: &'static [Effect],
+        message_id: &'static str,
+        message: &'static str,
+        status: CodeStatus,
+    ) -> Self {
+        Self {
+            base: StaticError::new(code, retry, effect),
+            name,
+            kind,
+            retry_allowed,
+            effect_allowed,
+            message_id,
+            message,
+            status,
+        }
+    }
+
+    /// The code.
+    pub const fn code(&self) -> ErrorCode {
+        self.base.code()
+    }
+    /// Registered name (`ERR_INTERNAL`).
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+    /// Kind fixed by the registry (never chosen by a raise site).
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+    /// Default retry class.
+    pub const fn retry(&self) -> RetryClass {
+        self.base.retry()
+    }
+    /// Retry classes a raise site may choose.
+    pub const fn retry_allowed(&self) -> &'static [RetryClass] {
+        self.retry_allowed
+    }
+    /// Default effect.
+    pub const fn effect(&self) -> Effect {
+        self.base.effect()
+    }
+    /// Further effects a raise site may set.
+    pub const fn effect_allowed(&self) -> &'static [Effect] {
+        self.effect_allowed
+    }
+    /// Stable message template ID.
+    pub const fn message_id(&self) -> &'static str {
+        self.message_id
+    }
+    /// English message template.
+    pub const fn message(&self) -> &'static str {
+        self.message
+    }
+    /// Active or retired.
+    pub const fn status(&self) -> CodeStatus {
+        self.status
+    }
+
+    /// Whether a raise site may choose `r`.
+    pub fn allows_retry(&self, r: RetryClass) -> bool {
+        self.retry_allowed.contains(&r)
+    }
+
+    /// Whether a raise site may set `e` (the default or one of `effect_allowed`).
+    pub fn allows_effect(&self, e: Effect) -> bool {
+        e == self.effect() || self.effect_allowed.contains(&e)
+    }
+
+    /// The allocation-free error with the registry defaults, or `None` when the default effect needs a
+    /// `ReconcileRef` or `PartialOutcome` (INV-ERR-13) or the code is retired.
+    pub fn static_error(&'static self) -> Option<&'static StaticError> {
+        match (self.status, self.effect()) {
+            (CodeStatus::Active, Effect::None | Effect::Committed) => Some(&self.base),
+            _ => None,
+        }
+    }
+}
+
+/// Looks up a code in every registered domain.
+pub fn lookup(code: ErrorCode) -> Option<&'static CodeEntry> {
+    let table = DOMAINS.iter().find(|t| {
+        t.first()
+            .is_some_and(|e| e.code().domain() == code.domain())
+    })?;
+    table
+        .binary_search_by_key(&code.ordinal(), |e| e.code().ordinal())
+        .ok()
+        .and_then(|i| table.get(i))
+}
+
+/// Looks up a code by its registered name.
+pub fn lookup_name(name: &str) -> Option<&'static CodeEntry> {
+    entries().find(|e| e.name == name)
+}
+
+/// Every registered entry, domain by domain, in ordinal order.
+pub fn entries() -> impl Iterator<Item = &'static CodeEntry> {
+    DOMAINS.iter().flat_map(|t| t.iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::err;
+
+    #[test]
+    fn every_err_constant_is_registered() {
+        let n = entries().filter(|e| e.code().domain() == 0x14).count();
+        assert_eq!(n, 35, "35 active ERR codes (§3.5 minus reserved 19 and 25)");
+        for e in entries() {
+            assert_eq!(lookup(e.code()).map(CodeEntry::name), Some(e.name()));
+            assert_eq!(lookup_name(e.name()).map(CodeEntry::code), Some(e.code()));
+            assert!(e.allows_retry(e.retry()), "{}", e.name());
+            assert!(
+                ErrorCode::from_wire(e.code().get()).is_some(),
+                "{}",
+                e.name()
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_ordinals_are_not_registered() {
+        assert_eq!(err::RESERVED, &[19, 25]);
+        for o in err::RESERVED {
+            let c = ErrorCode::from_wire(0x1400_0000 | u32::from(*o)).expect("valid layout");
+            assert!(lookup(c).is_none(), "ordinal {o} must stay unused");
+        }
+        assert!(lookup_name("ERR_IDEMPOTENCY_IN_PROGRESS").is_none());
+    }
+
+    #[test]
+    fn unknown_domain_and_ordinal_miss() {
+        assert!(lookup(ErrorCode::from_wire(0x7F00_0001).expect("valid")).is_none());
+        assert!(lookup(ErrorCode::from_wire(0x1400_FFFF).expect("valid")).is_none());
+        assert!(lookup(err::ERR_LIMIT_EXCEEDED).is_some());
+    }
+
+    #[test]
+    fn static_errors_only_for_none_or_committed_defaults() {
+        let e = lookup(err::ERR_OUTCOME_UNKNOWN).expect("registered");
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert!(e.static_error().is_none());
+        let e = lookup(err::ERR_DEADLINE_EXCEEDED).expect("registered");
+        assert!(e.static_error().is_some());
+    }
+
+    /// Golden values hand-written in schemas/errors/fixtures/err/codes.v1.json (independent of the generator).
+    #[test]
+    fn ct_err_02_constants_match_golden_fixture() {
+        let fixture = include_str!("../../../schemas/errors/fixtures/err/codes.v1.json");
+        let mut seen = 0;
+        for line in fixture.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(": ") else {
+                continue;
+            };
+            let k = k.trim_matches('"');
+            if !k.starts_with("ERR_") {
+                continue;
+            }
+            let hex = v.trim_matches('"').trim_start_matches("0x");
+            let want = u32::from_str_radix(hex, 16).expect("hex in fixture");
+            let e = lookup_name(k).unwrap_or_else(|| panic!("{k} in fixture but not registered"));
+            assert_eq!(e.code().get(), want, "{k}");
+            seen += 1;
+        }
+        assert_eq!(seen, 35, "fixture lists every active ERR code");
+        assert_eq!(
+            entries().filter(|e| e.code().domain() == 0x14).count(),
+            seen,
+            "no registered ERR code missing from the fixture"
+        );
+    }
+}

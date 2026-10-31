@@ -1,0 +1,65 @@
+x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.2"
+
+# SEAM-20 §3.3: the closed ErrorKind vocabulary, machine form of the §3.3 table [PROPOSED].
+# `value` is the wire number (u16; 0 invalid on every wire), `code` the stable public management `code` (§3.21),
+# `family` one of `families`, `retry` the default RetryClass, `effect` the default Effect and `effect_allowed` the
+# further Effects the §3.3 row names ("none or unknown" -> effect = "none", effect_allowed = ["unknown"]).
+# Append-only: values and codes never change or get reused (INV-ERR-03, §5). A new kind adds a row to every
+# mapping table (S3, problem, RPC, CLI) in the same change. `cargo xtask codegen` (generator `errors-registry`)
+# turns this file into crates/nv-stx-errors/src/generated/kinds.rs.
+
+families = ["client", "access", "conflict", "limits", "gate", "capability", "availability", "lifecycle", "integrity", "internal"]
+
+kind = [
+  { value = 1, code = "invalid_argument", family = "client", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 2, code = "validation_failed", family = "client", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 3, code = "limit_exceeded", family = "client", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 4, code = "payload_invalid", family = "client", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 5, code = "protocol_violation", family = "client", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 6, code = "misdirected", family = "client", retry = "client_restart", effect = "none", effect_allowed = [] },
+  { value = 7, code = "unauthenticated", family = "access", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 8, code = "permission_denied", family = "access", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 9, code = "not_found", family = "access", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 10, code = "already_exists", family = "conflict", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 11, code = "revision_conflict", family = "conflict", retry = "refresh", effect = "none", effect_allowed = [] },
+  { value = 12, code = "precondition_required", family = "conflict", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 13, code = "state_conflict", family = "conflict", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 14, code = "lock_conflict", family = "conflict", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 15, code = "idempotency_conflict", family = "conflict", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 16, code = "retention_protected", family = "conflict", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 17, code = "fenced", family = "conflict", retry = "refresh", effect = "none", effect_allowed = [] },
+  { value = 18, code = "stale_generation", family = "conflict", retry = "refresh", effect = "none", effect_allowed = [] },
+  { value = 19, code = "quota_exceeded", family = "limits", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 20, code = "parent_limit_exceeded", family = "limits", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 21, code = "insufficient_capacity", family = "limits", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 22, code = "gate_rejected", family = "gate", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 23, code = "gate_indeterminate", family = "gate", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 24, code = "not_released", family = "gate", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 25, code = "unsupported_feature", family = "capability", retry = "no", effect = "none", effect_allowed = [] },
+  { value = 26, code = "feature_not_installed", family = "capability", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 27, code = "plugin_missing", family = "capability", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 28, code = "runtime_abi_incompatible", family = "capability", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 29, code = "provider_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 30, code = "dependency_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 31, code = "authority_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 32, code = "quorum_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 33, code = "key_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 34, code = "freshness_unavailable", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 35, code = "device_lost", family = "availability", retry = "reselect", effect = "none", effect_allowed = [] },
+  { value = 36, code = "not_ready", family = "availability", retry = "reselect", effect = "none", effect_allowed = [] },
+  { value = 37, code = "overloaded", family = "availability", retry = "backoff", effect = "none", effect_allowed = [] },
+  { value = 38, code = "resource_exhausted", family = "availability", retry = "after_change", effect = "none", effect_allowed = [] },
+  { value = 39, code = "deadline_exceeded", family = "lifecycle", retry = "backoff", effect = "none", effect_allowed = ["unknown"] },
+  { value = 40, code = "cancelled", family = "lifecycle", retry = "no", effect = "none", effect_allowed = ["committed"] },
+  { value = 41, code = "outcome_unknown", family = "lifecycle", retry = "reconcile", effect = "unknown", effect_allowed = [] },
+  { value = 42, code = "transport_failure", family = "lifecycle", retry = "client_restart", effect = "none", effect_allowed = [] },
+  { value = 43, code = "integrity_failure", family = "integrity", retry = "reselect", effect = "none", effect_allowed = [] },
+  { value = 44, code = "internal", family = "internal", retry = "no", effect = "none", effect_allowed = [] },
+]
+
+# Values reserved for later use; never emitted, decoded as unknown (None).
+reserved = [
+  { from = 45, to = 511, note = "later minor versions (§5)" },
+  { from = 512, to = 1023, note = "confidential layer C0-C8" },
+]

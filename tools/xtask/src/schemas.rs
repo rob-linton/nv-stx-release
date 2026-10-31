@@ -15,10 +15,18 @@ pub fn header(path: &str, text: &str) -> Option<(String, String)> {
         let ver = v.get("x-nv-stx-seam-version")?.as_str()?.to_owned();
         return Some((s, ver));
     }
+    let head: String = text.lines().take(15).collect::<Vec<_>>().join("\n");
+    if path.ends_with(".toml") {
+        // TOML key form (SEAM-20 §3.4 fragments): top-level `x-nv-stx-seam = "SEAM-NN"` keys.
+        let seam = Regex::new(r#"(?m)^x-nv-stx-seam\s*=\s*"(SEAM-\d{2})"\s*$"#).ok()?;
+        let ver = Regex::new(r#"(?m)^x-nv-stx-seam-version\s*=\s*"([0-9][0-9.]*)"\s*$"#).ok()?;
+        if let (Some(s), Some(v)) = (seam.captures(&head), ver.captures(&head)) {
+            return Some((s[1].to_owned(), v[1].to_owned()));
+        }
+    }
     let seam = Regex::new(r"(?m)^\s*(#|//|<!--|\*|--)?\s*x-nv-stx-seam:\s*(SEAM-\d{2})").ok()?;
     let ver =
         Regex::new(r"(?m)^\s*(#|//|<!--|\*|--)?\s*x-nv-stx-seam-version:\s*([0-9][0-9.]*)").ok()?;
-    let head: String = text.lines().take(15).collect::<Vec<_>>().join("\n");
     Some((
         seam.captures(&head)?[2].to_owned(),
         ver.captures(&head)?[2].to_owned(),
@@ -271,6 +279,33 @@ mod tests {
                 "# x-nv-stx-seam: SEAM-01\n# x-nv-stx-seam-version: 0.2\n"
             ),
             Some(("SEAM-01".into(), "0.2".into()))
+        );
+        // TOML key form (SEAM-20 §3.4 fragments) is accepted for .toml files ...
+        assert_eq!(
+            header(
+                "schemas/errors/err.v1.toml",
+                "x-nv-stx-seam = \"SEAM-20\"\nx-nv-stx-seam-version = \"0.2\"\n\ndomain = 0x14\n"
+            ),
+            Some(("SEAM-20".into(), "0.2".into()))
+        );
+        // ... but needs both keys, and is not read from non-TOML files.
+        assert_eq!(
+            header(
+                "schemas/errors/err.v1.toml",
+                "x-nv-stx-seam = \"SEAM-20\"\ndomain = 0x14\n"
+            ),
+            None
+        );
+        assert_eq!(
+            header(
+                "schemas/errors/x.v1.yaml",
+                "x-nv-stx-seam = \"SEAM-20\"\nx-nv-stx-seam-version = \"0.2\"\n"
+            ),
+            None
+        );
+        assert_eq!(
+            header("schemas/errors/err.v1.toml", "domain = 0x14\n"),
+            None
         );
         assert_eq!(
             expand_braces("schemas/x/{a,b}.v1.json"),

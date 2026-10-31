@@ -1,0 +1,480 @@
+x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.2"
+
+# SEAM-20 §3.5: ERR-owned codes, domain 0x14 (registry fragment, §3.4 format; OD-ERR-02 (a)).
+# Names, ordinals and kinds are append-only (INV-ERR-03): a reclassification adds a new code and retires the old
+# one; a reserved ordinal is never raised and never reused. `effect` is the default Effect; `effect_allowed` lists
+# the further Effects the §3.5 row names (a raising site may set them; `unknown` always with a ReconcileRef).
+# Optional keys left at their defaults here: params = [], guards = [], s3 = "", http = 0, sdk = false.
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/err.rs; never edit the generated file by hand.
+
+domain = 0x14
+prefix = "ERR"
+
+[[code]]
+name           = "ERR_INTERNAL"
+ordinal        = 1
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.internal"
+message        = "Internal error."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §4 L292)"
+
+[[code]]
+name           = "ERR_PANIC_CONTAINED"
+ordinal        = 2
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "err.panic_contained"
+message        = "Internal error."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §4 L292)"
+
+[[code]]
+name           = "ERR_DEADLINE_EXCEEDED"
+ordinal        = 3
+kind           = "deadline_exceeded"
+retry          = "backoff"
+retry_allowed  = ["backoff", "no", "reconcile"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "err.deadline_exceeded"
+message        = "The request deadline expired."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §3 L278)"
+
+[[code]]
+name           = "ERR_DEADLINE_TOO_SHORT"
+ordinal        = 4
+kind           = "deadline_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.deadline_too_short"
+message        = "The remaining request deadline is too short to continue."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]"
+
+[[code]]
+name           = "ERR_CANCELLED"
+ordinal        = 5
+kind           = "cancelled"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = ["committed"]
+message_id     = "err.cancelled"
+message        = "The request was cancelled."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L101)"
+
+[[code]]
+name           = "ERR_OUTCOME_UNKNOWN"
+ordinal        = 6
+kind           = "outcome_unknown"
+retry          = "reconcile"
+retry_allowed  = ["reconcile"]
+effect         = "unknown"
+message_id     = "err.outcome_unknown"
+message        = "The outcome of the request is unknown; it must be reconciled before any retry."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §9 L597)"
+
+[[code]]
+name           = "ERR_FEATURE_NOT_INSTALLED"
+ordinal        = 7
+kind           = "feature_not_installed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.feature_not_installed"
+message        = "The feature is not installed."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §1.1 L42)"
+
+[[code]]
+name           = "ERR_PROVIDER_UNAVAILABLE"
+ordinal        = 8
+kind           = "provider_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff", "after_change"]
+effect         = "none"
+message_id     = "err.provider_unavailable"
+message        = "The configured provider is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §1.1 L42)"
+
+[[code]]
+name           = "ERR_DEPENDENCY_UNAVAILABLE"
+ordinal        = 9
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff", "after_change"]
+effect         = "none"
+message_id     = "err.dependency_unavailable"
+message        = "A required dependency is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §1.1 L42)"
+
+[[code]]
+name           = "ERR_UNSUPPORTED"
+ordinal        = 10
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.unsupported"
+message        = "The operation is not supported."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §20 L1420)"
+
+[[code]]
+name           = "ERR_FEATURE_PLANNED"
+ordinal        = 11
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.feature_planned"
+message        = "The feature is planned and not available in this release."
+status         = "active"
+since          = "0.1"
+source         = "(MKT §9 L469; COV §3 L75; CPD §7 L294)"
+
+[[code]]
+name           = "ERR_FEATURE_UNQUALIFIED"
+ordinal        = 12
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.feature_unqualified"
+message        = "The feature is not qualified for use outside development mode."
+status         = "active"
+since          = "0.1"
+source         = "(COV §3 L75; MVP §6 L395)"
+
+[[code]]
+name           = "ERR_FEATURE_DISABLED"
+ordinal        = 13
+kind           = "unsupported_feature"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.feature_disabled"
+message        = "The feature is disabled."
+status         = "active"
+since          = "0.1"
+source         = "(COV §3 L75)"
+
+[[code]]
+name           = "ERR_NOT_AVAILABLE"
+ordinal        = 14
+kind           = "feature_not_installed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.not_available"
+message        = "The requested interface is not available in this implementation."
+status         = "active"
+since          = "0.1"
+source         = "(DIST §3 L94)"
+
+[[code]]
+name           = "ERR_UNKNOWN_REQUIRED_CAPABILITY"
+ordinal        = 15
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no", "reselect"]
+effect         = "none"
+message_id     = "err.unknown_required_capability"
+message        = "A required profile, capability, field or feature is not recognised."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §4 L333)"
+
+[[code]]
+name           = "ERR_IDEMPOTENCY_KEY_REQUIRED"
+ordinal        = 16
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.idempotency_key_required"
+message        = "An Idempotency-Key is required for this request."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L100)"
+
+[[code]]
+name           = "ERR_IDEMPOTENCY_KEY_INVALID"
+ordinal        = 17
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.idempotency_key_invalid"
+message        = "The Idempotency-Key is not valid."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]"
+
+[[code]]
+name           = "ERR_IDEMPOTENCY_KEY_REUSED"
+ordinal        = 18
+kind           = "idempotency_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.idempotency_key_reused"
+message        = "The Idempotency-Key was already used for a different request."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L100; MKT §9 L302)"
+
+[[reserved]]
+ordinal = 19
+note    = "formerly ERR_IDEMPOTENCY_IN_PROGRESS; concurrent duplicates replay the winner (§3.16)"
+
+[[code]]
+name           = "ERR_IDEMPOTENCY_STORE_UNAVAILABLE"
+ordinal        = 20
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "err.idempotency_store_unavailable"
+message        = "The idempotency record cannot be stored; the request was not executed."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §1.1 L36; §3 L100)"
+
+[[code]]
+name           = "ERR_REVISION_CONFLICT"
+ordinal        = 21
+kind           = "revision_conflict"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "err.revision_conflict"
+message        = "The expected revision does not match."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L100)"
+
+[[code]]
+name           = "ERR_PRECONDITION_REQUIRED"
+ordinal        = 22
+kind           = "precondition_required"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.precondition_required"
+message        = "An expected revision (If-Match) is required."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L100)"
+
+[[code]]
+name           = "ERR_PERSISTENCE_FAILED"
+ordinal        = 23
+kind           = "resource_exhausted"
+retry          = "after_change"
+retry_allowed  = ["after_change", "backoff"]
+effect         = "none"
+message_id     = "err.persistence_failed"
+message        = "The change could not be stored; it was not applied."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]; never raised by the management host, which uses MGT_LOCAL_PERSIST_FAILED (ADMIN §1.1 L36; MVP §20 L1418)"
+
+[[code]]
+name           = "ERR_RESERVE_EXHAUSTED"
+ordinal        = 24
+kind           = "resource_exhausted"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.reserve_exhausted"
+message        = "A reserved resource is exhausted; the request was rejected."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §3 L204-L206)"
+
+[[reserved]]
+ordinal = 25
+note    = "retry-budget exhaustion is the original error with detail retry_budget_exhausted (§3.12)"
+
+[[code]]
+name           = "ERR_RESPONSE_TERMINATED"
+ordinal        = 26
+kind           = "transport_failure"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "err.response_terminated"
+message        = "The response was terminated."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §12 L971)"
+
+[[code]]
+name           = "ERR_TRANSPORT_LOST"
+ordinal        = 27
+kind           = "transport_failure"
+retry          = "client_restart"
+retry_allowed  = ["client_restart", "reselect"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "err.transport_lost"
+message        = "The connection was lost."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §12 L854)"
+
+[[code]]
+name           = "ERR_MALFORMED_MESSAGE"
+ordinal        = 28
+kind           = "protocol_violation"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.malformed_message"
+message        = "A message could not be decoded."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]"
+
+[[code]]
+name           = "ERR_UNKNOWN_CODE"
+ordinal        = 29
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.unknown_code"
+message        = "Internal error."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]"
+
+[[code]]
+name           = "ERR_CONCEALED_NOT_FOUND"
+ordinal        = 30
+kind           = "not_found"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.concealed_not_found"
+message        = "The resource does not exist."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §18 L1298)"
+
+[[code]]
+name           = "ERR_CLUSTER_AUTHORITY_UNAVAILABLE"
+ordinal        = 31
+kind           = "authority_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "err.cluster_authority_unavailable"
+message        = "The cluster authority is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §1.1 L34; PDE §2 L33; COV §3 L79)"
+
+[[code]]
+name           = "ERR_FAILED_PREREQUISITE"
+ordinal        = 32
+kind           = "unsupported_feature"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.failed_prerequisite"
+message        = "A required prerequisite is missing."
+status         = "active"
+since          = "0.1"
+source         = "(PDE §2 L25; PDE §4 L93)"
+
+[[code]]
+name           = "ERR_SNAPSHOT_EXPIRED"
+ordinal        = 33
+kind           = "fenced"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "err.snapshot_expired"
+message        = "The snapshot expired."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §6 L405; §18 L1339; CPD §3 L105)"
+
+[[code]]
+name           = "ERR_LIMIT_EXCEEDED"
+ordinal        = 34
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.limit_exceeded"
+message        = "A documented limit was exceeded."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §8 L584)"
+
+[[code]]
+name           = "ERR_OPERATION_NOT_CANCELLABLE"
+ordinal        = 35
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.operation_not_cancellable"
+message        = "The operation cannot be cancelled."
+status         = "active"
+since          = "0.1"
+source         = "(ADMIN §3 L101)"
+
+[[code]]
+name           = "ERR_CONCEALED_DENIED"
+ordinal        = 36
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.concealed_denied"
+message        = "Access denied."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §18 L1298)"
+
+[[code]]
+name           = "ERR_PLUGIN_CODE_UNDECLARED"
+ordinal        = 37
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "err.plugin_code_undeclared"
+message        = "Internal error."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED]"
