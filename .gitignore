@@ -6,6 +6,10 @@ target/
 fuzz/artifacts/
 fuzz/coverage/
 
+# Python bytecode from interim test tooling (python3 -I ignores PYTHONDONTWRITEBYTECODE).
+__pycache__/
+*.pyc
+
 # Coverage and profiling output.
 *.profraw
 *.profdata
