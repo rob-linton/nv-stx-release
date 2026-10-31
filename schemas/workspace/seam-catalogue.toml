@@ -162,7 +162,7 @@ skill   = ".claude/skills/nv-stx-seam-deployment-runtime/SKILL.md"
 id      = "SEAM-20"
 slug    = "errors-retries"
 code    = "ERR"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-20-errors-retries.md"
 skill   = ".claude/skills/nv-stx-seam-errors-retries/SKILL.md"
 

@@ -1,0 +1,140 @@
+{
+  "description": "Golden cases for ArtifactDigest (SEAM-02 §3.7b, §3.16; text form SEAM-19 §3.14): `valid` gives the canonical text and the DM-CBE bytes (exactly the 32 raw bytes, no length prefix, no struct header); `invalid_text` must be rejected by FromStr; `invalid_json` must be rejected by the serde Deserialize (only a JSON string is accepted). CT-DM-22, CT-DM-28.",
+  "generator": "/var/tmp/nvstx-nv-stx/gen/artifact_digest_fixture.py (Python hashlib; shares no code with nv-stx-types)",
+  "seam": "SEAM-02",
+  "valid": [
+    {
+      "name": "sha256-of-empty",
+      "text": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "cbe_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "sha256-of-fixture-string",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52",
+      "cbe_hex": "6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "all-zero",
+      "text": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "cbe_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "all-ff",
+      "text": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "cbe_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "name": "ascending-00-1f",
+      "text": "sha256:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "cbe_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    }
+  ],
+  "invalid_text": [
+    {
+      "name": "uppercase-hex-digit",
+      "text": "sha256:6360c216f9Ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "all-uppercase-hex",
+      "text": "sha256:6360C216F9EC024757AD73AD448096B650150BBAF8D335BC958F366F81BEFD52"
+    },
+    {
+      "name": "uppercase-prefix",
+      "text": "SHA256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "mixed-case-prefix",
+      "text": "Sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "no-prefix",
+      "text": "6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "other-algorithm-sha512",
+      "text": "sha512:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "other-algorithm-sha384",
+      "text": "sha384:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "dash-separator",
+      "text": "sha256-6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "63-hex-digits",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd5"
+    },
+    {
+      "name": "65-hex-digits",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd520"
+    },
+    {
+      "name": "128-hex-digits",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd526360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "non-hex-digit",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd5g"
+    },
+    {
+      "name": "multibyte-char-in-digits",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd5é"
+    },
+    {
+      "name": "trailing-newline",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52\n"
+    },
+    {
+      "name": "leading-space",
+      "text": " sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+    },
+    {
+      "name": "trailing-space",
+      "text": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52 "
+    },
+    {
+      "name": "prefix-only",
+      "text": "sha256:"
+    },
+    {
+      "name": "empty",
+      "text": ""
+    },
+    {
+      "name": "0x-prefixed-hex",
+      "text": "sha256:0x6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd"
+    }
+  ],
+  "invalid_json": [
+    {
+      "name": "number",
+      "json": 1
+    },
+    {
+      "name": "null",
+      "json": null
+    },
+    {
+      "name": "bool",
+      "json": true
+    },
+    {
+      "name": "array-of-text",
+      "json": [
+        "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+      ]
+    },
+    {
+      "name": "object",
+      "json": {
+        "digest": "sha256:6360c216f9ec024757ad73ad448096b650150bbaf8d335bc958f366f81befd52"
+      }
+    },
+    {
+      "name": "byte-array",
+      "json": [99, 96, 194, 22, 249, 236, 2, 71, 87, 173, 115, 173, 68, 128, 150, 182, 80, 21, 11, 186, 248, 211, 53, 188, 149, 143, 54, 111, 129, 190, 253, 82]
+    }
+  ]
+}

@@ -187,9 +187,10 @@ mod tests {
         assert!(e.static_error().is_some());
     }
 
-    /// MD and PF: the generated constants, kinds, default retry classes and default effects equal the values
-    /// hand-copied from the SEAM-20 §3.6 tables into schemas/errors/fixtures/{md,pf}/codes.v1.json, and every
-    /// registered code of the domain is in the fixture (CT-ERR-02).
+    /// MD, PF and DEP: the generated constants, kinds, default retry classes and default effects equal the values
+    /// hand-copied from the SEAM-20 §3.6 tables into schemas/errors/fixtures/{md,pf,dep}/codes.v1.json, and every
+    /// registered code of the domain is in the fixture (CT-ERR-02). The name predates DEP and is kept because
+    /// committed verification manifests cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
         for (fixture, prefix, domain, count) in [
@@ -204,6 +205,12 @@ mod tests {
                 "PF_",
                 0x04,
                 13,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
+                "DEP_",
+                0x13,
+                19,
             ),
         ] {
             let mut seen = 0;

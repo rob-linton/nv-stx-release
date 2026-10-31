@@ -9,9 +9,18 @@ publish.workspace = true
 [features]
 mint-context = []
 mint-ids = []
+# JSON and text forms for nv-stx-mgmt-api, nv-stxctl and the SDK (SEAM-02 §3.18)
+serde = ["dep:serde"]
 
 [dependencies]
 nv-stx-errors = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# enables the `serde` feature for this crate's own tests, so `cargo test --workspace` and clippy `--all-targets`
+# (xtask ci passes no --features) build and run the JSON paths
+nv-stx-types = { path = ".", features = ["serde"] }
 
 [lints]
 workspace = true

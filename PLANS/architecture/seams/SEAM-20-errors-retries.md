@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
@@ -413,7 +413,10 @@ name) for every code; CT-ERR-01 rejects an entry without them. The §6 tables of
 SEAM-13 (ID), SEAM-14 (AUZ), SEAM-18 (TEL) and SEAM-19 (DEP) give free-text retry and no kind; their codes are
 not registrable until the owner adds both, and until then only the rows below classify them. Effect defaults to
 `none` unless the kind's default effect (§3.3) or a row here says otherwise. Ordinals are assigned by the owning
-fragment, in the owner's table order unless the owner numbers them.
+fragment, in the owner's table order unless the owner numbers them. A fragment may register only the codes this
+section classifies; it numbers them in the owner's table order, and a code classified later takes the next free
+ordinal (append-only, INV-ERR-03). `schemas/errors/dep.v1.toml` registers the 19 DEP codes the rows below classify
+(ordinals 1-19); the other SEAM-19 §6 codes stay unregistered until classified [PROPOSED].
 
 **DM (`DomainError`, SEAM-02 §6)** — `impl From<DomainError> for NvStxError` (location per OD-ERR-01):
 
@@ -635,6 +638,9 @@ owner's table matches:
 | `DEP_TARGET_MISMATCH`, `DEP_ABI_INCOMPATIBLE` | `runtime_abi_incompatible` | `after_change` | SEAM-19 §3.15 steps 5-6 (SEAM-16 §3.6 V6-V7): explicit failure, never an on-card rebuild (MKT §5 L182); incompatible runtime ABI kept distinguishable (ADMIN §3 L102; SEAM-17 §3.8 `incompatible_runtime_abi`); replaces the retired `EXT_ARTIFACT_INCOMPATIBLE` |
 | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_ARTIFACT_REVOKED`, `DEP_ROLLBACK_REFUSED`, `DEP_DEV_ONLY_ARTIFACT` | `permission_denied` | `no` | SEAM-19 §3.15 steps 10-14 (SEAM-16 §3.6 V5): unauthorised packages are rejected (CPD §6 L253); production rejects unsigned and development-only artifacts (ADMIN §9.5 L344); replaces the retired `EXT_PACKAGE_UNTRUSTED` |
 | `DEP_REVOCATION_STALE` | `freshness_unavailable` | `after_change` | SEAM-19 §3.15 step 12: revocation evidence is older than `freshness_max_age_s`; new admissions are rejected until a trust refresh (SEAM-19 §6; MVP §3 L278) |
+| `DEP_DEPENDENCY_MISSING` | `state_conflict` | `after_change` | SEAM-19 §3.15 step 7: a declared dependency is not installed at its exact digest; retry only after installing or admitting that dependency (XO decision, 1 November 2026; SEAM-19 §6 states the same since SEAM-19 0.4); explicit failure, never an on-card rebuild (MKT §5 L182; DIST §2 L39) [PROPOSED] |
+| `DEP_PRIVILEGE_EXCEEDED` | `validation_failed` | `no` | SEAM-19 §3.15 step 8 for an artifact without an `extension` object: requested privileges exceed the `execution_class` ceiling; the same kind as `EXT_PACKAGE_REJECTED` for the extension half of step 8 (malformed or over-ceiling packages are rejected, CPD §6 L253) [PROPOSED] |
+| `DEP_PRESET_UNFIT` | `insufficient_capacity` | `after_change` | SEAM-19 §3.8 fit check and the end of §3.15 step 8: the request does not fit the preset; retry only after a profile change (SEAM-19 §6); the same kind and retry as SEAM-26's `NVP_INTEGRATION_UNFIT` in the same fit sum (NVI §4 L144) [PROPOSED] |
 | `CON_BINDING_STALE`, `CON_CREDENTIAL_REVOKED` | `fenced` | `no` | (ADMIN §1.3 L74; DIST §4 L115) |
 | `CON_CHANNEL_DISCONNECTED` | `transport_failure` | `reconcile` | Durable bounded progress (ADMIN §1.3 L74) |
 | `CON_AUTHORIZATION_CONSUMED` | `state_conflict` | `no` | Single-use enrollment authorization (MVP §15 L1023) |
@@ -2165,3 +2171,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.2 | 1 November 2026 | WP-M0-07 slice 1. Closed OD-ERR-01 (a) and OD-ERR-02 (a). §3.4 fragment format gains `effect_allowed` (further Effects a raising site may set; the §3.5 rows listing two effects record the first as `effect` and the rest here) and `[[reserved]]` ordinals (never raised, never reused: ERR 19 and 25); `schemas/errors/kinds.v1.toml` is the machine form of the §3.3 table. `crates/nv-stx-errors` implements `ErrorKind`, `ErrorFamily`, `ErrorCode` (§3.4 layout), `RetryClass`, `Effect`, `ResponsePhase`/`ErrorDelivery`, `ReconcileRef`/`Reconciled`, `NvStxError` (static and boxed) and the registry tables generated from the fragments. §3.7 sketch: the constructor is `NvStxError::builder(code)` (was `new`, which returned a `Builder`); the value is two words, not one (a single word needs a tagged pointer, which `forbid(unsafe_code)` rules out); `StaticError` fields are private (only the registry creates one); `Builder::effect` follows the same debug-assert/release-clamp rule as `retry`; `build()` in release turns an `Unknown` effect without `ReconcileRef` into `ERR_INTERNAL` with effect `Unknown` and retry `no`, the "logged internal defect" of §3.17. §3.5 rows with "per site" or "—" effects use default `none`. No code, kind or ordinal renumbered |
 | 0.2 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the vendor-code row names the D26 pin (DOCA 3.5.0098); the §9 DEV-0 fault-run note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); console job deadlines and the off-card glibc 2.35 build target unchanged; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | §3.6 MD table records `MD_VALUE_MALFORMED` (registered in `schemas/errors/md.v1.toml` by #60 under the §3.4 owner-proposal rule) on the `MD_OWNERSHIP_MISMATCH`/`MD_KEY_MALFORMED` row: `integrity_failure`, `no`, `none`, accepting SEAM-03 §6's proposal unchanged. The effective classification does not change, so the version is unchanged (editorial); the fragment's "no §3.6 row yet" comment is corrected and `generated/md.rs` regenerated |
+| 0.3 | 1 November 2026 | WP-M0-07 (DEP registration, for the `.nvx` verifier of WP-M0-08). §3.6 classifies three SEAM-19 §6 codes the owner's table gives without a kind: `DEP_DEPENDENCY_MISSING` (`state_conflict`, `after_change`: retry after installing the dependency, an XO decision of 1 November 2026 that SEAM-19 0.4 §6 also records), `DEP_PRIVILEGE_EXCEEDED` (`validation_failed`, `no`) and `DEP_PRESET_UNFIT` (`insufficient_capacity`, `after_change`), the last two as SEAM-19 §6 already says. §3.6 states the partial-registration rule (classified codes in owner order, later codes appended). New fragment `schemas/errors/dep.v1.toml` (domain `0x13`, 19 codes) with golden values in `schemas/errors/fixtures/dep/codes.v1.json` (CT-ERR-02) and `generated/dep.rs`. No existing code, kind or ordinal changes |

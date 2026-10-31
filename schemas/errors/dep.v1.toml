@@ -1,0 +1,262 @@
+x-nv-stx-seam = "SEAM-19"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-19 deployment-runtime codes, domain 0x13 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
+# free-text retry and no kind, so only the codes §3.6 classifies are registered here). Ordinals 1-19 follow SEAM-19 §6
+# table order of the classified codes; a code classified later takes the next free ordinal (SEAM-20 §3.6). The
+# retired-before-first-use DEP_JOURNAL_UNAVAILABLE and DEP_STATE_BUDGET_EXHAUSTED are never registered (host-journal
+# persistence failures are SEAM-17's MGT_LOCAL_PERSIST_FAILED). Effect `none` for every code: a verification or
+# readiness refusal happens before any side effect (SEAM-19 INV-DEP-13). Names, ordinals and kinds are append-only
+# (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/dep.rs; never edit the generated file by hand.
+
+domain = 0x13
+prefix = "DEP"
+
+[[code]]
+name           = "DEP_PRESET_UNFIT"
+ordinal        = 1
+kind           = "insufficient_capacity"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.preset_unfit"
+message        = "The request does not fit the node's resource preset."
+status         = "active"
+since          = "0.4"
+source         = "(NVI §4 L144); SEAM-19 §6, §3.8 fit check, §3.15 step 8; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_UPLOAD_UNBOUND"
+ordinal        = 2
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.upload_unbound"
+message        = "The artifact upload is not bound to a reservation."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §5.2 L202); SEAM-19 §6, §3.15 step 1; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ARTIFACT_LAYOUT_INVALID"
+ordinal        = 3
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.artifact_layout_invalid"
+message        = "The artifact container layout is invalid."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §5.2 L202; DIST §4 L117); SEAM-19 §6, §3.15 step 2; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_MANIFEST_UNKNOWN_REQUIRED"
+ordinal        = 4
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.manifest_unknown_required"
+message        = "The artifact manifest is invalid or requires an unknown feature."
+status         = "active"
+since          = "0.4"
+source         = "(CPD §6 L253); SEAM-19 §6, §3.15 step 3; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ARTIFACT_DIGEST_MISMATCH"
+ordinal        = 5
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.artifact_digest_mismatch"
+message        = "An artifact, file or build-record digest does not match."
+status         = "active"
+since          = "0.4"
+source         = "(DIST §4 L113, L117); SEAM-19 §6, §3.15 step 4 (INV-DEP-51); SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_SOURCE_ARTIFACT_REJECTED"
+ordinal        = 6
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.source_artifact_rejected"
+message        = "The artifact carries source content or build scripts; cards never build."
+status         = "active"
+since          = "0.4"
+source         = "(MKT §5 L182; DIST §2 L39); SEAM-19 §6, §3.15 step 9; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_TARGET_MISMATCH"
+ordinal        = 7
+kind           = "runtime_abi_incompatible"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.target_mismatch"
+message        = "The artifact target does not match this card."
+status         = "active"
+since          = "0.4"
+source         = "(MKT §5 L182); SEAM-19 §6, §3.15 step 5; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ABI_INCOMPATIBLE"
+ordinal        = 8
+kind           = "runtime_abi_incompatible"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.abi_incompatible"
+message        = "The artifact needs a runtime ABI that is not installed."
+status         = "active"
+since          = "0.4"
+source         = "(MKT §5 L182; ADMIN §3 L102); SEAM-19 §6, §3.15 step 6; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_DEPENDENCY_MISSING"
+ordinal        = 9
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.dependency_missing"
+message        = "A declared dependency is not installed at its exact digest; install it, then retry."
+status         = "active"
+since          = "0.4"
+source         = "(MKT §5 L182; DIST §2 L39); SEAM-19 §6, §3.15 step 7; SEAM-20 §3.6 (after_change, XO decision 1 Nov 2026; SEAM-19 0.4 §6 agrees)"
+
+[[code]]
+name           = "DEP_PRIVILEGE_EXCEEDED"
+ordinal        = 10
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.privilege_exceeded"
+message        = "The artifact requests privileges above its execution class ceiling."
+status         = "active"
+since          = "0.4"
+source         = "(CPD §6 L253); SEAM-19 §6, §3.15 step 8 (artifacts without an extension object); SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_SIGNATURE_REQUIRED"
+ordinal        = 11
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.signature_required"
+message        = "A release signature is required."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 10; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_SIGNER_NOT_TRUSTED"
+ordinal        = 12
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.signer_not_trusted"
+message        = "The artifact signature is not from a trusted signer."
+status         = "active"
+since          = "0.4"
+source         = "(CPD §6 L253); SEAM-19 §6, §3.15 step 10; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_PROVENANCE_INVALID"
+ordinal        = 13
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.provenance_invalid"
+message        = "The artifact provenance is missing or invalid."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 11; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ARTIFACT_REVOKED"
+ordinal        = 14
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.artifact_revoked"
+message        = "The artifact or its signing key is revoked."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 12; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_DEV_ONLY_ARTIFACT"
+ordinal        = 15
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.dev_only_artifact"
+message        = "A development-only artifact is refused in production."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 14; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_REVOCATION_STALE"
+ordinal        = 16
+kind           = "freshness_unavailable"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "dep.revocation_stale"
+message        = "Trust and revocation evidence is too old; refresh trust and retry."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §3 L278); SEAM-19 §6, §3.15 step 12; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ROLLBACK_REFUSED"
+ordinal        = 17
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.rollback_refused"
+message        = "The artifact security version is below the anti-rollback floor."
+status         = "active"
+since          = "0.4"
+source         = "(MKT §13 L667; ADMIN §1.1 L38); SEAM-19 §6, §3.15 step 13; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_NOT_READY"
+ordinal        = 18
+kind           = "not_ready"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "dep.not_ready"
+message        = "The role is not ready for data requests."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §12 L858; ADMIN §1.1 L42); SEAM-19 §6, §3.11; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_DRAINING"
+ordinal        = 19
+kind           = "not_ready"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "dep.draining"
+message        = "The role is draining and takes no new work."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §12 L860); SEAM-19 §6, §3.13; SEAM-20 §3.6"
