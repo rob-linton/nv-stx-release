@@ -295,6 +295,33 @@ pub fn check_banned_direct(
     }
 }
 
+/// CT-WS-14: a lockfile that changed against the base ref without any manifest change of its workspace is rejected
+/// (a lock-only `cargo update`, including a `--precise` quarantine downgrade, must be pinned in the manifest that
+/// adopts the version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
+/// SDK crate manifests, because the nested workspace resolves the SDK crates by path.
+pub fn lock_without_manifest(changed: &[String]) -> Vec<String> {
+    let mut v = Vec::new();
+    let manifest = |p: &String| p.ends_with("Cargo.toml");
+    if changed.iter().any(|p| p == "Cargo.lock")
+        && !changed
+            .iter()
+            .any(|p| manifest(p) && !p.starts_with("plugins/") && !p.starts_with("fuzz/"))
+    {
+        v.push("Cargo.lock".to_owned());
+    }
+    if changed.iter().any(|p| p == "plugins/Cargo.lock")
+        && !changed.iter().any(|p| {
+            manifest(p)
+                && (p.starts_with("plugins/")
+                    || p == "Cargo.toml"
+                    || p.starts_with("crates/nv-stx-plugin-sdk"))
+        })
+    {
+        v.push("plugins/Cargo.lock".to_owned());
+    }
+    v
+}
+
 /// CT-WS-26: no first-party C/C++ source outside `native/`.
 pub fn check_native_sources(root: &Path, files: &[String], f: &mut Findings) {
     let _ = root;
@@ -347,6 +374,21 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     let policy = Policy::load(root)?;
     let mut f = Findings::default();
     let base = opts.base.clone().unwrap_or_else(|| "origin/main".into());
+    // the quarantine and CT-WS-14 lockfile rules compare against the base; an unresolvable base fails the gate
+    // instead of silently comparing against nothing
+    if run_capture(Command::new("git").current_dir(root).args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{base}^{{commit}}"),
+    ]))
+    .is_err()
+    {
+        f.err(format!(
+            "INV-WS-38: base ref `{base}` does not resolve (fetch it, or pass --base REF)"
+        ));
+        return Ok(f.report("check-deps"));
+    }
     let mut new = Vec::new();
     let mut lock_names = BTreeSet::new();
     for lock in ["Cargo.lock", "plugins/Cargo.lock"] {
@@ -402,6 +444,11 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
+    for lock in lock_without_manifest(&crate::ci::changed_files(root, &base)) {
+        f.err(format!(
+            "INV-WS-12: {lock} changed against {base} without a manifest change (CT-WS-14); pin the adopted version in the manifest"
+        ));
+    }
     Ok(f.report("check-deps"))
 }
 
@@ -457,6 +504,46 @@ mod tests {
                 .zip(days("2024-02-28"))
                 .map(|(a, b)| a - b),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn ct_ws_14_lockfile_without_manifest_change_rejected() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            lock_without_manifest(&s(&["Cargo.lock"])),
+            vec!["Cargo.lock"]
+        );
+        assert_eq!(
+            lock_without_manifest(&s(&["Cargo.lock", "plugins/Cargo.toml"])),
+            vec!["Cargo.lock"]
+        );
+        assert!(
+            lock_without_manifest(&s(&["Cargo.lock", "crates/nv-stx-identity/Cargo.toml"]))
+                .is_empty()
+        );
+        assert!(lock_without_manifest(&s(&["Cargo.lock", "Cargo.toml"])).is_empty());
+        assert_eq!(
+            lock_without_manifest(&s(&["plugins/Cargo.lock"])),
+            vec!["plugins/Cargo.lock"]
+        );
+        assert!(
+            lock_without_manifest(&s(&[
+                "plugins/Cargo.lock",
+                "plugins/cp-007-validator/Cargo.toml"
+            ]))
+            .is_empty()
+        );
+        assert!(
+            lock_without_manifest(&s(&[
+                "plugins/Cargo.lock",
+                "crates/nv-stx-plugin-sdk/Cargo.toml"
+            ]))
+            .is_empty()
+        );
+        assert!(
+            lock_without_manifest(&s(&["crates/nv-stx-types/src/lib.rs"])).is_empty(),
+            "no lockfile change"
         );
     }
 

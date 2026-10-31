@@ -175,6 +175,16 @@ pub fn check_elf(f: &ElfFacts, target: &str, findings: &mut Findings) {
     }
 }
 
+/// True when the first line of `rustc -V`/`-vV` is exactly release `channel` (`rustc 1.98.1 (…)`, not `1.98.10`).
+pub fn rustc_matches_pin(rustc_v: &str, channel: &str) -> bool {
+    rustc_v
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("rustc "))
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|v| v == channel)
+}
+
 /// Feature names that may never be resolved in a release artifact (SEAM-01 §3.9; INV-WS-15, -16).
 pub fn forbidden_feature(name: &str) -> bool {
     [
@@ -412,6 +422,14 @@ fn cmd_out(args: &[&str]) -> String {
     run_capture(Command::new(c).args(rest)).unwrap_or_default()
 }
 
+/// Like `cmd_out`, run in `dir`, so rustup resolves the same `rust-toolchain.toml` as the build itself.
+fn cmd_out_in(dir: &Path, args: &[&str]) -> String {
+    let Some((c, rest)) = args.split_first() else {
+        return String::new();
+    };
+    run_capture(Command::new(c).current_dir(dir).args(rest)).unwrap_or_default()
+}
+
 /// Digest of the tracked source tree: `git ls-files` when `.git` exists, otherwise every file except `target/`
 /// (a `git archive` tree), as sorted `path\0sha256\n` lines; identical for a checkout and its archive.
 pub fn tree_digest(root: &Path) -> Result<String> {
@@ -539,6 +557,21 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     let mut audit = Findings::default();
     audit_graph(&o.package, class, &nodes, &layers, &mut audit);
     ok &= gate("release-feature-audit", audit.report("dist: feature audit"));
+    // CT-WS-14: the toolchain that builds is the pinned one, so the record's toolchain.rustc equals the pin of its
+    // own revision (checked here at build time, never against a later pin)
+    let mut pin_f = Findings::default();
+    let pin = crate::seams::parse_pin(
+        "rust-toolchain.toml",
+        &read(&root.join("rust-toolchain.toml"))?,
+        &mut pin_f,
+    )?;
+    if !rustc_matches_pin(&cmd_out_in(root, &["rustc", "-V"]), &pin.channel) {
+        pin_f.err(format!(
+            "INV-WS-12: `rustc -V` is not the pinned {} (CT-WS-14)",
+            pin.channel
+        ));
+    }
+    ok &= gate("toolchain-pin", pin_f.report("dist: toolchain pin"));
     if !ok {
         return Ok(false);
     }
@@ -557,7 +590,7 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
         bail!("cargo fetch --locked failed");
     }
     let lock_sha = sha256_file(&root.join("Cargo.lock"))?;
-    let rustc_vv = cmd_out(&["rustc", "-vV"]);
+    let rustc_vv = cmd_out_in(root, &["rustc", "-vV"]);
     let rustc_v = rustc_vv.lines().next().unwrap_or_default().to_owned();
     let host = rustc_vv
         .lines()
@@ -760,7 +793,7 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     }
     let inv_path = out.join("unsafe-inventory.json");
     std::fs::write(&inv_path, serde_json::to_vec_pretty(&inventory)?)?;
-    let cpu = cmd_out(&["rustc", "--print", "cfg", "--target", &o.target])
+    let cpu = cmd_out_in(root, &["rustc", "--print", "cfg", "--target", &o.target])
         .lines()
         .filter_map(|l| {
             l.strip_prefix("target_feature=")
@@ -1025,6 +1058,23 @@ mod tests {
             compare(&a, &b).has("cpu_baseline"),
             "an extra target feature is flagged"
         );
+    }
+
+    #[test]
+    fn ct_ws_14_build_toolchain_equals_pin() {
+        assert!(rustc_matches_pin(
+            "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc",
+            "1.98.1"
+        ));
+        assert!(!rustc_matches_pin(
+            "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+            "1.98.1"
+        ));
+        assert!(
+            !rustc_matches_pin("rustc 1.98.10 (x 2027-01-01)", "1.98.1"),
+            "no prefix match"
+        );
+        assert!(!rustc_matches_pin("", "1.98.1"));
     }
 
     #[test]

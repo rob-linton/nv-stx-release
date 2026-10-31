@@ -536,30 +536,107 @@ pub fn check_catalogue(
     }
 }
 
-/// Every stable `rust-toolchain.toml` carries the root pin; root `rust-version` matches it (CT-WS-14).
-pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
-    let channel = |p: &Path| -> Result<String> {
-        let v: toml::Value = toml::from_str(&read(p)?)?;
-        Ok(v.get("toolchain")
-            .and_then(|t| t.get("channel"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_owned())
-    };
-    let pin = channel(&root.join("rust-toolchain.toml"))?;
-    for p in walk(root)
-        .into_iter()
-        .filter(|p| p.file_name().is_some_and(|n| n == "rust-toolchain.toml"))
-    {
-        let r = rel(root, &p);
-        if r.starts_with("fuzz/") {
-            continue; // pinned nightly by design (SEAM-01 §3.19)
-        }
-        let c = channel(&p)?;
-        if c != pin {
-            f.err(format!("INV-WS-12: {r} pins {c}, root pins {pin}"));
+/// The `[toolchain]` table of a `rust-toolchain.toml`, normalised for comparison: lists become sorted sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainPin {
+    /// `channel`.
+    pub channel: String,
+    /// `profile`.
+    pub profile: Option<String>,
+    /// `components`, sorted and deduplicated.
+    pub components: BTreeSet<String>,
+    /// `targets`, sorted and deduplicated.
+    pub targets: BTreeSet<String>,
+}
+
+const TOOLCHAIN_KEYS: &[&str] = &["channel", "profile", "components", "targets"];
+
+/// Parses a `rust-toolchain.toml`; unknown `[toolchain]` keys are reported, because a key the comparison does not
+/// read could make two files differ unseen.
+pub fn parse_pin(path: &str, text: &str, f: &mut Findings) -> Result<ToolchainPin> {
+    let v: toml::Value = toml::from_str(text).with_context(|| format!("parsing {path}"))?;
+    let t = v.get("toolchain").and_then(|t| t.as_table());
+    for k in t.into_iter().flat_map(|t| t.keys()) {
+        if !TOOLCHAIN_KEYS.contains(&k.as_str()) {
+            f.err(format!("INV-WS-12: {path}: [toolchain] key `{k}` is not compared by check-seams; remove it or extend the check"));
         }
     }
+    let s = |k: &str| {
+        t.and_then(|t| t.get(k))
+            .and_then(|x| x.as_str())
+            .map(str::to_owned)
+    };
+    let set = |k: &str| -> BTreeSet<String> {
+        t.and_then(|t| t.get(k))
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(ToolchainPin {
+        channel: s("channel").unwrap_or_default(),
+        profile: s("profile"),
+        components: set("components"),
+        targets: set("targets"),
+    })
+}
+
+/// CT-WS-14: every stable `rust-toolchain.toml` (`plugins/`, the `nv-stx-plugin` templates, ...) carries exactly the
+/// root pin: same channel, profile, components and targets. `files` are (repository path, text); the root is
+/// `rust-toolchain.toml`; `fuzz/` is exempt (pinned nightly by design, SEAM-01 §3.19).
+pub fn compare_pins(files: &[(String, String)], f: &mut Findings) -> Result<Option<ToolchainPin>> {
+    let Some((_, root_text)) = files.iter().find(|(p, _)| p == "rust-toolchain.toml") else {
+        f.err("INV-WS-12: no root rust-toolchain.toml");
+        return Ok(None);
+    };
+    let root = parse_pin("rust-toolchain.toml", root_text, f)?;
+    for (path, text) in files {
+        if path == "rust-toolchain.toml" || path.starts_with("fuzz/") {
+            continue;
+        }
+        let p = parse_pin(path, text, f)?;
+        if p.channel != root.channel {
+            f.err(format!(
+                "INV-WS-12: {path} pins channel {}, root pins {}",
+                p.channel, root.channel
+            ));
+        }
+        if p.profile != root.profile {
+            f.err(format!(
+                "INV-WS-12: {path} profile {:?} != root {:?}",
+                p.profile, root.profile
+            ));
+        }
+        if p.components != root.components {
+            f.err(format!(
+                "INV-WS-12: {path} components {:?} != root {:?}",
+                p.components, root.components
+            ));
+        }
+        if p.targets != root.targets {
+            f.err(format!(
+                "INV-WS-12: {path} targets {:?} != root {:?}",
+                p.targets, root.targets
+            ));
+        }
+    }
+    Ok(Some(root))
+}
+
+/// Every stable `rust-toolchain.toml` carries the root pin; the workspaces' `rust-version` matches it (CT-WS-14).
+pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
+    let files: Vec<(String, String)> = walk(root)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "rust-toolchain.toml"))
+        .map(|p| Ok((rel(root, &p), read(&p)?)))
+        .collect::<Result<_>>()?;
+    let Some(pin) = compare_pins(&files, f)? else {
+        return Ok(());
+    };
+    let pin = pin.channel;
     let mm: String = pin.split('.').take(2).collect::<Vec<_>>().join(".");
     for manifest in ["Cargo.toml", "plugins/Cargo.toml"] {
         let path = root.join(manifest);
@@ -797,6 +874,50 @@ mod tests {
                 ("b.rs:1".to_owned(), "OD-WS-17".to_owned(), OdState::Open)
             ]
         );
+    }
+
+    const ROOT_PIN: &str = "[toolchain]\nchannel = \"1.98.1\"\nprofile = \"minimal\"\ncomponents = [\"rustfmt\", \"clippy\", \"rust-src\", \"llvm-tools\"]\ntargets = [\"aarch64-unknown-linux-gnu\"]\n";
+
+    fn pins(template: &str) -> Findings {
+        let mut f = Findings::default();
+        let files = vec![
+            ("rust-toolchain.toml".to_owned(), ROOT_PIN.to_owned()),
+            (
+                "plugins/rust-toolchain.toml".to_owned(),
+                ROOT_PIN.to_owned(),
+            ),
+            (
+                "tools/nv-stx-plugin/templates/x/rust-toolchain.toml".to_owned(),
+                template.to_owned(),
+            ),
+            (
+                "fuzz/rust-toolchain.toml".to_owned(),
+                "[toolchain]\nchannel = \"nightly-2026-09-03\"\n".to_owned(),
+            ),
+        ];
+        compare_pins(&files, &mut f).unwrap();
+        f
+    }
+
+    #[test]
+    fn ct_ws_14_template_with_another_pin_rejected() {
+        // the same pin, with lists in another order, passes (positive control); fuzz/ nightly is exempt
+        let reordered = ROOT_PIN.replace(
+            "[\"rustfmt\", \"clippy\", \"rust-src\", \"llvm-tools\"]",
+            "[\"llvm-tools\", \"rust-src\", \"clippy\", \"rustfmt\"]",
+        );
+        assert!(pins(&reordered).ok(), "{:?}", pins(&reordered));
+        assert!(pins(&ROOT_PIN.replace("1.98.1", "1.99.1")).has("pins channel 1.99.1"));
+        assert!(pins(&ROOT_PIN.replace("\"minimal\"", "\"default\"")).has("profile"));
+        assert!(pins(&ROOT_PIN.replace(", \"llvm-tools\"", "")).has("components"));
+        assert!(
+            pins(&ROOT_PIN.replace(
+                "\"aarch64-unknown-linux-gnu\"]",
+                "\"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-musl\"]"
+            ))
+            .has("targets")
+        );
+        assert!(pins(&format!("{ROOT_PIN}path = \"/opt/rust\"\n")).has("key `path`"));
     }
 
     #[test]

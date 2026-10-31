@@ -112,6 +112,27 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
                 .args(["deny", "--locked", "check"]),
         )?,
     );
+    // the nested workspaces have their own lockfiles; they are checked against the same root policy (SEAM-01 §3.14)
+    let deny_nested = |manifest: &str| -> Result<bool> {
+        run_status(Command::new("cargo").current_dir(root).args([
+            "deny",
+            "--locked",
+            "--manifest-path",
+            manifest,
+            "--config",
+            "deny.toml",
+            "check",
+        ]))
+    };
+    if root.join("plugins/Cargo.toml").exists() {
+        step("cargo deny (plugins)", deny_nested("plugins/Cargo.toml")?);
+    }
+    let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
+    if fuzz_targets > 0 {
+        step("cargo deny (fuzz)", deny_nested("fuzz/Cargo.toml")?);
+    } else {
+        println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
+    }
     if root.join("plugins/Cargo.toml").exists() {
         step(
             "plugins (build)",
@@ -122,7 +143,6 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             ))?,
         );
     }
-    let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
     if fuzz_targets == 0 {
         println!("== ci: fuzz (build): no fuzz targets yet");
     } else {
