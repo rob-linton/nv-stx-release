@@ -51,6 +51,11 @@ crates = [
   "core-foundation-sys", "windows-core", "windows-implement", "windows-interface", "windows-result",
   "windows-strings", "js-sys", "wasm-bindgen", "wasm-bindgen-macro", "wasm-bindgen-macro-support",
   "wasm-bindgen-shared", "bumpalo", "wasip2", "wit-bindgen",
+  # nv-stx-package (L2) `.nvx` verifier and writer (WP-M0-08 task 2, Rust part): JSON (serde, serde_json and the
+  # serde derive chain, moved here from [tool]; tools keep using them, this class only adds product use) and the
+  # pure-Rust zstd decoder ruzstd 0.9.1 (no dependency with default features off)
+  "serde", "serde_core", "serde_derive", "serde_json", "itoa", "memchr", "zmij", "proc-macro2", "quote", "syn",
+  "unicode-ident", "ruzstd",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -58,12 +63,10 @@ crates = []
 
 [tool]          # tools/xtask and L8 workstation tools only (never a direct dependency of a product crate)
 crates = [
-  "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr",
-  "serde_json", "itoa", "zmij", "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
+  "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick",
+  "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
   "const-oid", "cpufeatures", "toml", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
   "indexmap", "hashbrown", "equivalent",
-  # serde and its derive are used by tools today; L0 may also use them (SEAM-01 §3.3 L0 row)
-  "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
   # test-only (layer T): rcgen is a dev-dependency of nv-stx-identity for ephemeral in-memory test certificates
   # (WP-M0-10 task 1), never a normal dependency; its chain (x509-parser and asn1 crates are optional features that
   # Cargo.lock resolves but the build does not enable)

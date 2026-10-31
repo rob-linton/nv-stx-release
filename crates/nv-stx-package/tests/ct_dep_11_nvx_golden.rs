@@ -1,0 +1,257 @@
+//! CT-DEP-11, -12, -39/-48 (golden parts), -60, -61, -62: the Rust verifier reproduces every verdict of the
+//! independent reference `tools/fixture-ref/nvx.py` on `schemas/formats/fixtures/artifact/` (MASTER_PLAN F24), and one
+//! flipped byte in each region of every positive changes the outcome.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)] // an integration-test file; SEAM-01 §3.11 allows these in tests (the run counts go to stderr)
+
+use nv_stx_package::{
+    AdmissionMode, PlatformFacts, TrustPolicy, VerificationPolicy, parse_digest_text, verify_slice,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+
+const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
+const CASES: usize = 47;
+const POLICIES: usize = 3;
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact")
+}
+
+fn json(p: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+fn platform(d: &Path) -> PlatformFacts {
+    let v = json(&d.join("platform-fixture.json"));
+    let strs = |k: &str| {
+        v[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let s = |k: &str| v[k].as_str().unwrap().to_owned();
+    PlatformFacts {
+        triple: s("triple"),
+        cpu_features: strs("cpu_features"),
+        glibc: s("glibc"),
+        kernel: s("kernel"),
+        os: s("os"),
+        bsp: s("bsp"),
+        doca: v.get("doca").and_then(Value::as_str).map(str::to_owned),
+        card: s("card"),
+        installed_abis: v["installed_abis"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, vs)| {
+                (
+                    k.clone(),
+                    vs.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>(),
+        installed_dependencies: strs("installed_dependencies")
+            .iter()
+            .map(|d| parse_digest_text(d).unwrap())
+            .collect(),
+    }
+}
+
+struct Outcome {
+    expect: String,
+    step: Option<u8>,
+    signature_status: Option<&'static str>,
+    provenance_status: Option<&'static str>,
+    digest: Option<String>,
+}
+
+fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Outcome {
+    let policy = r
+        .get("policy")
+        .and_then(Value::as_str)
+        .map(|p| TrustPolicy::from_json(&std::fs::read(d.join(p)).unwrap()).unwrap());
+    let mode = match r["mode"].as_str().unwrap() {
+        "production" => AdmissionMode::Production,
+        _ => AdmissionMode::Development {
+            epoch: NonZeroU64::new(2).unwrap(),
+        },
+    };
+    let vp = VerificationPolicy {
+        mode,
+        trust: policy.as_ref(),
+        platform: pf,
+        staging_budget_bytes: budget,
+        expected_digest: r
+            .get("expected_digest")
+            .and_then(Value::as_str)
+            .map(|x| parse_digest_text(x).unwrap()),
+        now_unix_s: Some(r.get("now").and_then(Value::as_u64).unwrap_or(NOW)),
+    };
+    match verify_slice(blob, &vp) {
+        Ok(v) => Outcome {
+            expect: "ok".into(),
+            step: None,
+            signature_status: Some(v.signature_status.as_str()),
+            provenance_status: Some(v.provenance_status.as_str()),
+            digest: Some(v.artifact_digest_text()),
+        },
+        Err(e) => {
+            let r = e
+                .rejection()
+                .unwrap_or_else(|| panic!("expected a verdict, got a stream or sink error: {e}"));
+            Outcome {
+                expect: r.code.as_str().into(),
+                step: Some(r.step()),
+                signature_status: None,
+                provenance_status: None,
+                digest: None,
+            }
+        }
+    }
+}
+
+/// The reference's regions: the first header's checksum, a manifest byte, the first listed file's last byte, and the
+/// middle of every signature entry.
+fn flip_points(blob: &[u8]) -> Vec<(&'static str, usize)> {
+    let mut pts = vec![("tar header checksum", 148)];
+    let (mut off, mut idx) = (0usize, 0usize);
+    while off + 512 <= blob.len() && blob[off..off + 512].iter().any(|&c| c != 0) {
+        let h = &blob[off..off + 512];
+        let size_txt = std::str::from_utf8(&h[124..136])
+            .unwrap()
+            .trim_matches(|c| c == '\0' || c == ' ');
+        let size = usize::from_str_radix(size_txt, 8).unwrap_or(0);
+        let name = std::str::from_utf8(h[..100].split(|&c| c == 0).next().unwrap()).unwrap();
+        let data = off + 512;
+        if name == "manifest.json" {
+            pts.push(("manifest", data + size / 2));
+        } else if idx == 2 && size > 0 {
+            pts.push(("file payload", data + size - 1));
+        } else if name.starts_with("signatures/") && size > 0 {
+            pts.push(("signature", data + size / 2));
+        }
+        off = data + size.div_ceil(512) * 512;
+        idx += 1;
+    }
+    pts
+}
+
+#[test]
+fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
+    let d = dir();
+    let pf = platform(&d);
+    let budget = json(&d.join("platform-fixture.json"))["staging_budget_bytes"]
+        .as_u64()
+        .unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+        .map(|n| n.trim_end_matches(".expect.json").to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names.len(),
+        CASES,
+        "fixture set changed: regenerate with tools/fixture-ref/nvx.py and update CASES"
+    );
+    let (mut runs, mut flips, mut failures) = (0usize, 0usize, Vec::new());
+    for name in &names {
+        let blob = std::fs::read(d.join(format!("{name}.nvx"))).unwrap();
+        let meta = json(&d.join(format!("{name}.expect.json")));
+        for r in meta["runs"].as_array().unwrap() {
+            runs += 1;
+            let got = run(&blob, r, &d, &pf, budget);
+            let want = r["expect"].as_str().unwrap();
+            let ctx = format!(
+                "{name} [{} / {}]",
+                r["mode"],
+                r.get("policy").and_then(Value::as_str).unwrap_or("-")
+            );
+            if got.expect != want {
+                failures.push(format!("{ctx}: got {}, want {want}", got.expect));
+                continue;
+            }
+            if let Some(step) = r.get("step").and_then(Value::as_u64)
+                && got.step.map(u64::from) != Some(step)
+            {
+                failures.push(format!("{ctx}: step {:?}, want {step}", got.step));
+            }
+            for (k, g) in [
+                ("signature_status", got.signature_status),
+                ("provenance_status", got.provenance_status),
+            ] {
+                if let Some(w) = r.get(k).and_then(Value::as_str)
+                    && g != Some(w)
+                {
+                    failures.push(format!("{ctx}: {k} {g:?}, want {w}"));
+                }
+            }
+            if want == "ok" {
+                if let Some(w) = r.get("expected_digest").and_then(Value::as_str)
+                    && got.digest.as_deref() != Some(w)
+                {
+                    failures.push(format!("{ctx}: digest {:?}", got.digest));
+                }
+                for (label, off) in flip_points(&blob) {
+                    if label == "signature" && r.get("policy").is_none() {
+                        continue; // signatures carry no evidence without a trust policy (reference rule)
+                    }
+                    let mut m = blob.clone();
+                    m[off] ^= 1;
+                    flips += 1;
+                    let o = run(&m, r, &d, &pf, budget);
+                    if o.expect == "ok"
+                        && o.signature_status == got.signature_status
+                        && o.provenance_status == got.provenance_status
+                    {
+                        failures.push(format!(
+                            "{ctx}: flipping the {label} byte {off} changed nothing"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("ct_dep_11: {CASES} cases, {runs} runs, {flips} byte flips");
+    assert!(runs >= CASES && flips > 0);
+    assert!(
+        failures.is_empty(),
+        "{} disagreements:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn ct_dep_61_policy_loads_match_the_reference() {
+    let d = dir();
+    let exp = json(&d.join("policies.expect.json"));
+    let map = exp["policies"].as_object().unwrap();
+    assert_eq!(map.len(), POLICIES);
+    for (name, want) in map {
+        let got = match TrustPolicy::from_json(&std::fs::read(d.join(name)).unwrap()) {
+            Ok(p) => {
+                assert_eq!(
+                    p.acceptable_on_card(),
+                    p.policy_class != nv_stx_package::PolicyClass::Fixture
+                );
+                "ok"
+            }
+            Err(_) => "policy_invalid",
+        };
+        assert_eq!(got, want.as_str().unwrap(), "{name}");
+    }
+}

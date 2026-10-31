@@ -1,0 +1,1073 @@
+//! Streaming `.nvx` verification, SEAM-19 §3.15 steps 2-14 (steps 1 and 15, upload binding and the journal append,
+//! belong to the agent).
+//!
+//! Memory is bounded: the container is read block by block; file payloads are hashed incrementally and handed to the
+//! caller's [`StagingSink`] in 64 KiB chunks; `zstd` payloads are decoded with a capped window and an output limit of
+//! `size + 1`. Only bounded items are buffered: `manifest.json` (≤ 1 MiB), each envelope (≤ 64 KiB), each build-record
+//! file (≤ 64 KiB, at most 64 records) and the first 64 bytes of each entrypoint. Peak heap is at most about
+//! 1 MiB + 16 × 64 KiB + 64 × 64 KiB + the zstd window (≤ 8 MiB) + 128 KiB of buffers, i.e. under 15 MiB.
+//!
+//! Step 2 fails at the first layout fault in stream order; steps 3-14 are evaluated after the stream ends, in order,
+//! so the reported step is the first that fails, as in `tools/fixture-ref/nvx.py`.
+
+use crate::digest::{
+    Hasher, Sha256Bytes, digest_text, hex, parse_digest_text, parse_hex64, sha256,
+};
+use crate::dsse::{
+    Envelope, PROVENANCE_TYPE, RELEASE_STATEMENT_SCHEMA, RELEASE_STATEMENT_TYPE, ReleaseStatement,
+    pae, verify_signature,
+};
+use crate::error::{DepCode, Rejection, VerifyError, reject};
+use crate::json::{jcs, parse_strict};
+use crate::manifest::{
+    ArtifactKind, ArtifactManifest, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES, buffered_paths,
+    file_shapes,
+};
+use crate::tar::{TarError, TarReader};
+use crate::trust::{SigAlg, TrustKeyRef, TrustPolicy};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+
+/// Largest `manifest.json` entry.
+pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// Largest signature envelope entry.
+pub const MAX_ENVELOPE_BYTES: u64 = 64 << 10;
+/// Largest number of signature envelopes.
+pub const MAX_ENVELOPES: usize = 16;
+/// Largest build-record file (container spec §5; a SEAM-01 record is about 2 KiB).
+pub const MAX_BUILD_RECORD_BYTES: u64 = 64 << 10;
+/// Largest zstd window the decoder accepts (bounded memory on the card).
+pub const MAX_ZSTD_WINDOW: u64 = 8 << 20;
+const CHUNK: usize = 64 << 10;
+const ELF_HEAD: usize = 64;
+
+/// The admission mode, computed from the card's persisted mode record, never from a request (SEAM-19 §3.15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionMode {
+    Production,
+    Development { epoch: NonZeroU64 },
+}
+
+/// Facts of the card the artifact is verified for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlatformFacts {
+    pub triple: String,
+    pub cpu_features: Vec<String>,
+    pub glibc: String,
+    pub kernel: String,
+    pub os: String,
+    pub bsp: String,
+    pub doca: Option<String>,
+    pub card: String,
+    /// Installed ABI versions by manifest `abi` key (`sdk`, `mgmt_api`, ...).
+    pub installed_abis: BTreeMap<String, Vec<String>>,
+    /// Admitted dependency artifact digests.
+    pub installed_dependencies: Vec<Sha256Bytes>,
+}
+
+/// Everything one verification uses; never accepted from a request.
+#[derive(Clone, Copy, Debug)]
+pub struct VerificationPolicy<'a> {
+    pub mode: AdmissionMode,
+    /// The card's trust policy (required in production).
+    pub trust: Option<&'a TrustPolicy>,
+    pub platform: &'a PlatformFacts,
+    pub staging_budget_bytes: u64,
+    /// The digest the upload reservation expects (step 4).
+    pub expected_digest: Option<Sha256Bytes>,
+    /// Trusted time (SEAM-06), seconds since the Unix epoch; this crate never reads a clock. Absent in production ⇒
+    /// step 12 fails closed.
+    pub now_unix_s: Option<u64>,
+}
+
+impl VerificationPolicy<'_> {
+    /// `allow_unsigned` is derived from the mode, never stored or settable (ADMIN §9.5 L344).
+    pub fn allow_unsigned(&self) -> bool {
+        matches!(self.mode, AdmissionMode::Development { .. })
+    }
+}
+
+/// Signature status (PDE §3 L62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Verified,
+    NotRequiredDevelopment,
+}
+
+impl SignatureStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignatureStatus::Verified => "verified",
+            SignatureStatus::NotRequiredDevelopment => "not_required_development",
+        }
+    }
+}
+
+/// Provenance status (PDE §3 L62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProvenanceStatus {
+    Verified,
+    Unverified,
+}
+
+impl ProvenanceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProvenanceStatus::Verified => "verified",
+            ProvenanceStatus::Unverified => "unverified",
+        }
+    }
+}
+
+/// An admitted signer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSigner {
+    pub key_id: String,
+    pub alg: SigAlg,
+    pub publisher_id: String,
+}
+
+/// A verified artifact: the content of the `VerificationRecord` (journal record 0x8030) minus the journal fields.
+#[derive(Clone, Debug)]
+pub struct Verified {
+    pub artifact_digest: Sha256Bytes,
+    pub manifest: ArtifactManifest,
+    pub mode: AdmissionMode,
+    pub signature_status: SignatureStatus,
+    pub provenance_status: ProvenanceStatus,
+    pub signers: Vec<VerifiedSigner>,
+    pub builder: Option<String>,
+    pub trust_generation: u64,
+    pub trust_timestamp_sequence: Option<u64>,
+    pub platform_match: Vec<&'static str>,
+}
+
+impl Verified {
+    /// `"sha256:"` + hex (interim text form, see `digest`).
+    pub fn artifact_digest_text(&self) -> String {
+        digest_text(&self.artifact_digest)
+    }
+}
+
+/// Where verified file bytes go while streaming. The agent stages them and discards everything on any error, so a
+/// partial package never becomes executable (SEAM-19 INV-DEP-13).
+// SEAM-19 INV-DEP-13: verification only streams bytes to the sink; the caller makes nothing executable unless
+// verify_stream returns Ok, and the whole-artifact digest is checked (step 4) before it does
+pub trait StagingSink {
+    fn begin_file(&mut self, path: &str, size: u64) -> io::Result<()>;
+    fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    fn end_file(&mut self) -> io::Result<()>;
+}
+
+/// A sink that keeps nothing (hash-only verification, tests, off-card tools).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscardSink;
+
+impl StagingSink for DiscardSink {
+    fn begin_file(&mut self, _: &str, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn write(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn end_file(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Verifies an in-memory artifact with a [`DiscardSink`].
+pub fn verify_slice(
+    bytes: &[u8],
+    policy: &VerificationPolicy<'_>,
+) -> Result<Verified, VerifyError> {
+    verify_stream(bytes, policy, &mut DiscardSink)
+}
+
+// ------------------------------------------------------------------------------------------------- streaming (step 2)
+
+fn layout(detail: impl Into<String>) -> VerifyError {
+    VerifyError::Rejected(Rejection::new(DepCode::ArtifactLayoutInvalid, detail))
+}
+
+fn tar_err(e: TarError) -> VerifyError {
+    match e {
+        TarError::Layout(r) => VerifyError::Rejected(r),
+        TarError::Io(e) => VerifyError::Io(e),
+    }
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Hasher,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(buf.get(..n).unwrap_or(&[]));
+        Ok(n)
+    }
+}
+
+#[derive(Default)]
+struct FileSeen {
+    decoded_sha: Sha256Bytes,
+    stored_sha: Sha256Bytes,
+    full: Option<Vec<u8>>,
+    head: Vec<u8>,
+}
+
+fn read_small<R: Read>(
+    tr: &mut TarReader<R>,
+    size: u64,
+    max: u64,
+    what: &str,
+) -> Result<Vec<u8>, VerifyError> {
+    if size > max {
+        return Err(layout(format!("{what} larger than {max} bytes")));
+    }
+    let mut v = Vec::new();
+    let n = tr.data(size).read_to_end(&mut v).map_err(VerifyError::Io)?;
+    if u64::try_from(n).ok() != Some(size) {
+        return Err(layout(format!("{what} runs past the end")));
+    }
+    tr.finish_data(0, size).map_err(tar_err)?;
+    Ok(v)
+}
+
+struct Collect<'a> {
+    sink: &'a mut dyn StagingSink,
+    decoded: Hasher,
+    full: Option<Vec<u8>>,
+    head: Vec<u8>,
+    keep_head: bool,
+    out: u64,
+    limit: u64,
+}
+
+impl Collect<'_> {
+    fn push(&mut self, data: &[u8]) -> Result<(), VerifyError> {
+        let n = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        self.out = self.out.saturating_add(n);
+        if self.out > self.limit {
+            return Err(layout(
+                "decoded size exceeds the declared size (expansion defence)",
+            ));
+        }
+        self.decoded.update(data);
+        if let Some(f) = self.full.as_mut() {
+            f.extend_from_slice(data);
+        }
+        if self.keep_head && self.head.len() < ELF_HEAD {
+            let want = ELF_HEAD.saturating_sub(self.head.len()).min(data.len());
+            self.head.extend_from_slice(data.get(..want).unwrap_or(&[]));
+        }
+        self.sink.write(data).map_err(VerifyError::Sink)
+    }
+}
+
+struct Streamed {
+    manifest_value: Value,
+    digest: Sha256Bytes,
+    files: HashMap<String, FileSeen>,
+    envelopes: HashMap<String, Envelope>,
+}
+
+fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, VerifyError> {
+    // SEAM-19 INV-DEP-10: tar of regular files only, normalized names, listed order, bounded sizes
+    let mut tr = TarReader::new(
+        reader,
+        MAX_FILES.saturating_add(2).saturating_add(MAX_ENVELOPES),
+    );
+    let first = tr
+        .next_entry()
+        .map_err(tar_err)?
+        .ok_or_else(|| layout("empty archive"))?;
+    if first.path != "nvx-layout" {
+        return Err(layout("first entry is not nvx-layout"));
+    }
+    if read_small(&mut tr, first.size, 16, "nvx-layout")? != b"nvx 1\n" {
+        return Err(layout("unsupported nvx-layout"));
+    }
+    let second = tr
+        .next_entry()
+        .map_err(tar_err)?
+        .ok_or_else(|| layout("no manifest.json"))?;
+    if second.path != "manifest.json" {
+        return Err(layout("second entry is not manifest.json"));
+    }
+    let mb = read_small(&mut tr, second.size, MAX_MANIFEST_BYTES, "manifest.json")?;
+    let mv =
+        parse_strict(&mb, false).map_err(|e| layout(format!("manifest is not I-JSON: {e}")))?;
+    if jcs(&mv).map_err(layout)? != mb {
+        return Err(layout("manifest bytes are not JCS-canonical"));
+    }
+    let digest = sha256(&mb);
+    let shapes = file_shapes(&mv).ok_or_else(|| layout("files table malformed"))?;
+    let (record_paths, ep_paths) = buffered_paths(&mv);
+    let mut files: HashMap<String, FileSeen> = HashMap::new();
+    let mut stored_total: u64 = 0;
+    let mut buf = vec![0u8; CHUNK];
+    for shape in &shapes {
+        let e = tr
+            .next_entry()
+            .map_err(tar_err)?
+            .ok_or_else(|| layout("fewer entries than listed files"))?;
+        if e.path != shape.path {
+            return Err(layout(format!(
+                "entry {:?} where {:?} is listed",
+                e.path, shape.path
+            )));
+        }
+        if files.contains_key(&e.path) {
+            return Err(layout(format!("duplicate {:?}", e.path)));
+        }
+        if e.size != shape.stored_size {
+            return Err(layout(format!(
+                "{}: tar size {} differs from the manifest",
+                e.path, e.size
+            )));
+        }
+        stored_total = stored_total
+            .checked_add(e.size)
+            .ok_or_else(|| layout("total size overflow"))?;
+        let keep_full = record_paths.contains(&e.path) && shape.size <= MAX_BUILD_RECORD_BYTES;
+        sink.begin_file(&e.path, shape.size)
+            .map_err(VerifyError::Sink)?;
+        let mut col = Collect {
+            sink: &mut *sink,
+            decoded: Hasher::new(),
+            full: keep_full.then(Vec::new),
+            head: Vec::new(),
+            keep_head: ep_paths.contains(&e.path),
+            out: 0,
+            limit: shape.size,
+        };
+        let mut hashing = HashingReader {
+            inner: tr.data(e.size),
+            hasher: Hasher::new(),
+        };
+        if shape.zstd {
+            let mut dec = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                &mut hashing,
+                MAX_ZSTD_WINDOW,
+            )
+            .map_err(|err| layout(format!("{}: zstd frame: {err}", e.path)))?;
+            loop {
+                let n = dec
+                    .read(&mut buf)
+                    .map_err(|err| layout(format!("{}: zstd: {err}", e.path)))?;
+                if n == 0 {
+                    break;
+                }
+                col.push(buf.get(..n).unwrap_or(&[]))?;
+            }
+        } else {
+            loop {
+                let n = hashing.read(&mut buf).map_err(VerifyError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                col.push(buf.get(..n).unwrap_or(&[]))?;
+            }
+        }
+        if col.out != shape.size {
+            return Err(layout(format!(
+                "{}: decoded {} bytes, declared {}",
+                e.path, col.out, shape.size
+            )));
+        }
+        let remaining = hashing.inner.limit();
+        if remaining != 0 {
+            return Err(layout(format!(
+                "{}: {} bytes after the end of the payload",
+                e.path, remaining
+            )));
+        }
+        let stored_sha = hashing.hasher.finish();
+        tr.finish_data(0, e.size).map_err(tar_err)?;
+        let Collect {
+            decoded,
+            full,
+            head,
+            ..
+        } = col;
+        sink.end_file().map_err(VerifyError::Sink)?;
+        files.insert(
+            e.path,
+            FileSeen {
+                decoded_sha: decoded.finish(),
+                stored_sha,
+                full,
+                head,
+            },
+        );
+    }
+    let mut envelopes: HashMap<String, Envelope> = HashMap::new();
+    let mut j: usize = 0;
+    while let Some(e) = tr.next_entry().map_err(tar_err)? {
+        if j >= MAX_ENVELOPES {
+            return Err(layout("too many signatures"));
+        }
+        if e.path != format!("signatures/{j:03}.dsse.json") {
+            return Err(layout(format!("unexpected entry {:?}", e.path)));
+        }
+        let bytes = read_small(&mut tr, e.size, MAX_ENVELOPE_BYTES, "envelope")?;
+        let v = parse_strict(&bytes, false).map_err(|err| layout(format!("{}: {err}", e.path)))?;
+        let env: Envelope =
+            serde_json::from_value(v).map_err(|err| layout(format!("{}: {err}", e.path)))?;
+        env.validate_shape()
+            .map_err(|err| layout(format!("{}: {err}", e.path)))?;
+        if envelopes.contains_key(&env.payload_type) {
+            return Err(layout(format!(
+                "second envelope of type {}",
+                env.payload_type
+            )));
+        }
+        envelopes.insert(env.payload_type.clone(), env);
+        j = j.saturating_add(1);
+    }
+    let declared_total = mv.get("total_size_bytes").and_then(Value::as_u64);
+    if declared_total != Some(stored_total) || stored_total > MAX_ARTIFACT_BYTES {
+        return Err(layout(format!(
+            "total_size_bytes {declared_total:?} differs from the stored total {stored_total}"
+        )));
+    }
+    Ok(Streamed {
+        manifest_value: mv,
+        digest,
+        files,
+        envelopes,
+    })
+}
+
+// --------------------------------------------------------------------------------------------- build-record binding
+
+// A typed mirror of SEAM-01 `schemas/workspace/build-record.v1.schema.json`: every object the schema closes is
+// `deny_unknown_fields`, every enum is an enum, and `BuildRecord::conforms` checks the remaining patterns, so a record
+// the schema refuses is refused here too (the reference validates against the schema file itself).
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordSource {
+    revision: String,
+    dirty: bool,
+    tree_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // fields are schema-checked by deserialization; only rustc is compared
+struct RecordToolchain {
+    rustc: String,
+    cargo: String,
+    host: String,
+    linker: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RecordNetwork {
+    Offline,
+    CargoOffline,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RecordBuilderKind {
+    NativeAarch64,
+    #[serde(rename = "x86_64-cross")]
+    X8664Cross,
+    #[serde(rename = "x86_64-native")]
+    X8664Native,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RecordBuilder {
+    image: String,
+    network: RecordNetwork,
+    kind: RecordBuilderKind,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RecordBinary {
+    sha256: String,
+    size_bytes: u64,
+    build_id: String,
+    elf_machine: String,
+    glibc_max: String,
+    needed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordDebug {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordDigest {
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordClass {
+    Card,
+    Ws,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordProfile {
+    Release,
+    Dev,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordCheck {
+    Pass,
+    Fail,
+}
+
+/// SEAM-01 `nv-stx.workspace.build-record.v1`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct BuildRecord {
+    schema: String,
+    artifact: String,
+    package: String,
+    version: String,
+    artifact_class: RecordClass,
+    profile: RecordProfile,
+    target: String,
+    cpu_baseline: String,
+    features: Vec<String>,
+    source: RecordSource,
+    lockfile_sha256: String,
+    dependency_closure_sha256: String,
+    toolchain: RecordToolchain,
+    builder: RecordBuilder,
+    native_sdk: Option<serde_json::Map<String, Value>>,
+    binary: RecordBinary,
+    debug: RecordDebug,
+    sbom: RecordDigest,
+    unsafe_inventory: RecordDigest,
+    checks: BTreeMap<String, RecordCheck>,
+}
+
+impl BuildRecord {
+    /// The schema's patterns that the types above do not express.
+    fn conforms(&self) -> Result<(), &'static str> {
+        let hex = |s: &str| parse_hex64(s).is_some();
+        let lower_hex = |s: &str| {
+            s.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        };
+        if self.schema != "nv-stx.workspace.build-record.v1" {
+            return Err("schema");
+        }
+        if ![
+            &self.source.tree_sha256,
+            &self.lockfile_sha256,
+            &self.dependency_closure_sha256,
+            &self.binary.sha256,
+            &self.debug.sha256,
+            &self.sbom.sha256,
+            &self.unsafe_inventory.sha256,
+        ]
+        .iter()
+        .all(|s| hex(s))
+        {
+            return Err("a sha256 field is not 64 lowercase hex");
+        }
+        if self.binary.build_id.len() < 8 || !lower_hex(&self.binary.build_id) {
+            return Err("binary.build_id");
+        }
+        // ^\.build-id/[0-9a-f]{2}/[0-9a-f]+\.debug$
+        let ok_debug = self
+            .debug
+            .path
+            .strip_prefix(".build-id/")
+            .and_then(|r| r.strip_suffix(".debug"))
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(d, f)| d.len() == 2 && lower_hex(d) && !f.is_empty() && lower_hex(f));
+        if !ok_debug {
+            return Err("debug.path");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- steps 3-14
+
+/// Verifies an artifact stream (SEAM-19 §3.15 steps 2-14).
+pub fn verify_stream<R: Read>(
+    reader: R,
+    policy: &VerificationPolicy<'_>,
+    sink: &mut dyn StagingSink,
+) -> Result<Verified, VerifyError> {
+    let s = stream(reader, sink)?;
+    Ok(evaluate(s, policy)?)
+}
+
+fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejection> {
+    let prod = p.mode == AdmissionMode::Production;
+    if prod && p.trust.is_none() {
+        return reject(
+            DepCode::SignatureRequired,
+            "production verification without a trust policy",
+        );
+    }
+    // ---- step 3
+    // SEAM-19 INV-DEP-12: the manifest core is deny_unknown_fields; unknown critical extensions are refused
+    let m: ArtifactManifest = serde_json::from_value(s.manifest_value)
+        .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e.to_string()))?;
+    m.validate_schema()
+        .and_then(|()| m.validate_references())
+        .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
+    let eps: HashMap<&str, &crate::manifest::Entrypoint> =
+        m.entrypoints.iter().map(|e| (e.name.as_str(), e)).collect();
+    // ---- step 4
+    if p.expected_digest.is_some_and(|want| want != s.digest) {
+        return reject(
+            DepCode::ArtifactDigestMismatch,
+            "artifact digest differs from the reserved digest",
+        );
+    }
+    let seen = |path: &str| s.files.get(path);
+    for f in &m.files {
+        let Some(got) = seen(&f.path) else {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{} not streamed", f.path),
+            );
+        };
+        if parse_hex64(&f.sha256) != Some(got.decoded_sha) {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{}: sha256", f.path),
+            );
+        }
+        if f.encoding == Encoding::Zstd
+            && f.stored_sha256.as_deref().and_then(parse_hex64) != Some(got.stored_sha)
+        {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{}: stored_sha256", f.path),
+            );
+        }
+    }
+    for u in &m.units {
+        if seen(&u.path).map(|f| f.decoded_sha) != parse_hex64(&u.sha256) {
+            return reject(DepCode::ArtifactDigestMismatch, format!("unit {}", u.unit));
+        }
+    }
+    // SEAM-19 INV-DEP-51: each first-party Rust entrypoint is bound to its build record
+    let mut dirty = false;
+    for r in &m.build.records {
+        let Some(bytes) = seen(&r.path).and_then(|f| f.full.as_ref()) else {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{}: build record missing or larger than the bound", r.path),
+            );
+        };
+        let v = parse_strict(bytes, true).map_err(|e| {
+            Rejection::new(DepCode::ArtifactDigestMismatch, format!("{}: {e}", r.path))
+        })?;
+        let rec: BuildRecord = serde_json::from_value(v).map_err(|e| {
+            Rejection::new(
+                DepCode::ArtifactDigestMismatch,
+                format!("{} is not a build record: {e}", r.path),
+            )
+        })?;
+        if let Err(what) = rec.conforms() {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{} is not a build-record.v1: {what}", r.path),
+            );
+        }
+        let ep_sha = eps
+            .get(r.entrypoint.as_str())
+            .and_then(|e| seen(&e.path))
+            .map(|f| f.decoded_sha);
+        if parse_hex64(&rec.binary.sha256).is_none() || parse_hex64(&rec.binary.sha256) != ep_sha {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!(
+                    "{}: binary digest differs from entrypoint {}",
+                    r.path, r.entrypoint
+                ),
+            );
+        }
+        let b = &m.build;
+        if rec.source.revision != b.source_revision
+            || rec.source.tree_sha256 != b.source_tree_sha256
+            || rec.lockfile_sha256 != b.lockfile_sha256
+            || Some(&rec.toolchain.rustc) != b.toolchain_rustc.as_ref()
+        {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!("{}: differs from the manifest build projection", r.path),
+            );
+        }
+        dirty |= rec.source.dirty;
+    }
+    // ---- step 5
+    let (t, pf) = (&m.target, p.platform);
+    let ver = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|x| x.parse::<u64>().unwrap_or(u64::MAX))
+            .collect()
+    };
+    let mut matched = vec![
+        "triple",
+        "cpu_features",
+        "glibc",
+        "kernel",
+        "os",
+        "bsp",
+        "card",
+    ];
+    if t.triple != pf.triple
+        || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
+        || ver(&t.glibc_max) > ver(&pf.glibc)
+        || ver(&t.kernel_min) > ver(&pf.kernel)
+        || (!t.os.is_empty() && !t.os.contains(&pf.os))
+        || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
+        || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
+        || t.doca.as_ref().is_some_and(|d| Some(d) != pf.doca.as_ref())
+    {
+        return reject(DepCode::TargetMismatch, "target does not match the card");
+    }
+    if t.doca.is_some() {
+        matched.push("doca");
+    }
+    for e in &m.entrypoints {
+        let head = seen(&e.path).map(|f| f.head.as_slice()).unwrap_or(&[]);
+        if head.starts_with(b"\x7fELF") && head.len() >= 20 {
+            if !matched.contains(&"elf_machine") {
+                matched.push("elf_machine");
+            }
+            let machine = head.get(18..20).map(|b| {
+                u16::from_le_bytes([
+                    b.first().copied().unwrap_or(0),
+                    b.get(1).copied().unwrap_or(0),
+                ])
+            });
+            if head.get(4) != Some(&2) || head.get(5) != Some(&1) || machine != Some(183) {
+                return reject(
+                    DepCode::TargetMismatch,
+                    format!("{} is not an AArch64 ELF64 LE executable", e.path),
+                );
+            }
+        }
+    }
+    // ---- steps 6, 7
+    for (k, v) in m.abi.declared() {
+        if !pf
+            .installed_abis
+            .get(k)
+            .is_some_and(|vs| vs.iter().any(|x| x == v))
+        {
+            return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
+        }
+    }
+    for d in &m.dependencies {
+        if !parse_digest_text(&d.artifact_digest)
+            .is_some_and(|x| pf.installed_dependencies.contains(&x))
+        {
+            return reject(DepCode::DependencyMissing, d.name.clone());
+        }
+    }
+    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider are not implemented here: refused, never passed)
+    if matches!(
+        m.artifact_kind,
+        ArtifactKind::Plugin | ArtifactKind::Provider
+    ) {
+        return reject(
+            DepCode::ExtensionChecksNotImplemented,
+            "SEAM-16 V8-V12 are not implemented by this verifier",
+        );
+    }
+    if !m.privileges.is_empty() {
+        return reject(
+            DepCode::PrivilegeExceeded,
+            "privileges above the class ceiling (the ceiling table is not defined yet)",
+        );
+    }
+    if m.total_size_bytes > p.staging_budget_bytes {
+        return reject(DepCode::PresetUnfit, "staging budget");
+    }
+    // ---- step 9: SEAM-19 INV-DEP-10 no source, scripts or interpreters
+    for f in &m.files {
+        let base = f.path.rsplit('/').next().unwrap_or(&f.path);
+        if base.ends_with(".crate") || base.ends_with(".rs") || base == "Cargo.toml" {
+            return reject(
+                DepCode::SourceArtifactRejected,
+                format!("source content {}", f.path),
+            );
+        }
+    }
+    for e in &m.entrypoints {
+        if !seen(&e.path).is_some_and(|f| f.head.starts_with(b"\x7fELF")) {
+            return reject(
+                DepCode::SourceArtifactRejected,
+                format!("{} is not ELF", e.path),
+            );
+        }
+    }
+    // ---- step 10
+    // SEAM-19 INV-DEP-11: production requires the admitted publisher signature (and, below, builder provenance, fresh
+    // revocation state and development_only == false)
+    let mut signature_status = SignatureStatus::NotRequiredDevelopment;
+    let mut signers = Vec::new();
+    let mut pubs: HashMap<&str, (&TrustKeyRef, &crate::trust::PublisherRule)> = HashMap::new();
+    for rule in p.trust.map(|t| t.publishers.as_slice()).unwrap_or(&[]) {
+        for k in &rule.keys {
+            pubs.insert(k.key_id.as_str(), (k, rule));
+        }
+    }
+    match s.envelopes.get(RELEASE_STATEMENT_TYPE) {
+        None if prod => return reject(DepCode::SignatureRequired, "no release envelope"),
+        None => {}
+        Some(env) => {
+            let body = env.payload_bytes().unwrap_or_default();
+            let msg = pae(RELEASE_STATEMENT_TYPE, &body);
+            for sig in &env.signatures {
+                let Some((k, rule)) = pubs.get(sig.keyid.as_str()) else {
+                    continue;
+                };
+                let raw = crate::dsse::b64_decode(&sig.sig).unwrap_or_default();
+                match verify_signature(k, &msg, &raw) {
+                    None => continue,
+                    Some(false) => {
+                        return reject(
+                            DepCode::SignerNotTrusted,
+                            format!("invalid signature by listed key {}", sig.keyid),
+                        );
+                    }
+                    Some(true) => {}
+                }
+                // SEAM-19 INV-DEP-52: a fixture- key is never admitted outside a fixture policy
+                if !p.trust.is_some_and(|t| t.admits_key_id(&sig.keyid)) {
+                    continue;
+                }
+                if rule.publisher_id == m.publisher.id
+                    && rule.allowed_kinds.contains(&m.artifact_kind)
+                    && rule.allowed_classes.contains(&m.execution_class)
+                {
+                    signers.push(VerifiedSigner {
+                        key_id: sig.keyid.clone(),
+                        alg: k.alg,
+                        publisher_id: rule.publisher_id.clone(),
+                    });
+                }
+            }
+            if !signers.is_empty() {
+                let st: ReleaseStatement = parse_strict(&body, false)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .ok_or_else(|| {
+                        Rejection::new(DepCode::SignerNotTrusted, "release statement invalid")
+                    })?;
+                let want = ReleaseStatement {
+                    schema: RELEASE_STATEMENT_SCHEMA.into(),
+                    artifact_digest: digest_text(&s.digest),
+                    artifact_kind: m.artifact_kind,
+                    name: m.name.clone(),
+                    version: m.version.clone(),
+                    security_version: m.security_version,
+                    release_id: m.release_id.clone(),
+                };
+                if st != want {
+                    return reject(
+                        DepCode::SignerNotTrusted,
+                        "release statement is for another artifact",
+                    );
+                }
+                signature_status = SignatureStatus::Verified;
+            } else if prod {
+                return reject(
+                    DepCode::SignerNotTrusted,
+                    "no signature by an admitted publisher key",
+                );
+            }
+        }
+    }
+    // ---- step 11
+    let prov = check_provenance(s.envelopes.get(PROVENANCE_TYPE), p.trust, &s.digest, &m);
+    let (provenance_status, builder) = match prov {
+        Ok(b) => (ProvenanceStatus::Verified, Some(b)),
+        Err(e) if prod => return reject(DepCode::ProvenanceInvalid, e),
+        Err(_) => (ProvenanceStatus::Unverified, None),
+    };
+    if prod && dirty {
+        return reject(DepCode::ProvenanceInvalid, "build record from a dirty tree");
+    }
+    // ---- steps 12, 13
+    // SEAM-19 INV-DEP-22: security_version below the anti-rollback floor is refused in both modes
+    if let Some(t) = p.trust {
+        let f = &t.freshness;
+        if prod {
+            let Some(now) = p.now_unix_s else {
+                return reject(DepCode::RevocationStale, "no trusted time");
+            };
+            if now < f.issued_at_s
+                || now > f.expires_at_s
+                || now.saturating_sub(f.issued_at_s) > u64::from(t.freshness_max_age_s)
+            {
+                return reject(
+                    DepCode::RevocationStale,
+                    "trust timestamp outside its validity window",
+                );
+            }
+        }
+        if f.revoked_digests.contains(&s.digest)
+            || signers.iter().any(|x| f.revoked_keys.contains(&x.key_id))
+        {
+            return reject(DepCode::ArtifactRevoked, "revoked");
+        }
+        let floor = t
+            .anti_rollback
+            .get(&m.name)
+            .copied()
+            .unwrap_or(0)
+            .max(f.min_security_version.get(&m.name).copied().unwrap_or(0));
+        if m.security_version < floor {
+            return reject(
+                DepCode::RollbackRefused,
+                format!("security_version below {floor}"),
+            );
+        }
+    }
+    // ---- step 14
+    if prod && m.development_only {
+        return reject(DepCode::DevOnlyArtifact, "development_only artifact");
+    }
+    matched.sort_unstable();
+    Ok(Verified {
+        artifact_digest: s.digest,
+        manifest: m,
+        mode: p.mode,
+        signature_status,
+        provenance_status,
+        signers,
+        builder,
+        trust_generation: p.trust.map_or(0, |t| t.generation),
+        trust_timestamp_sequence: p.trust.map(|t| t.freshness.sequence),
+        platform_match: matched,
+    })
+}
+
+fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(v, |acc, k| acc.get(*k))?.as_str()
+}
+
+/// Step 11: the in-toto envelope, signed by an admitted builder, naming this artifact and an allowed repository.
+fn check_provenance(
+    env: Option<&Envelope>,
+    trust: Option<&TrustPolicy>,
+    digest: &Sha256Bytes,
+    m: &ArtifactManifest,
+) -> Result<String, String> {
+    let env = env.ok_or("no provenance envelope")?;
+    let body = env.payload_bytes().ok_or("payload")?;
+    let st = parse_strict(&body, false)?;
+    let subjects = st
+        .get("subject")
+        .and_then(Value::as_array)
+        .ok_or("subject")?;
+    let ok_len =
+        |s: Option<&str>, max: usize| s.is_some_and(|x| (1..=max).contains(&x.chars().count()));
+    let [subject] = subjects.as_slice() else {
+        return Err("exactly one subject required".into());
+    };
+    if str_at(&st, &["_type"]) != Some("https://in-toto.io/Statement/v1")
+        || str_at(&st, &["predicateType"]) != Some("https://slsa.dev/provenance/v1")
+        || str_at(&st, &["predicate", "buildDefinition", "buildType"])
+            != Some("https://nv-stx.invalid/build/xtask-dist/v1")
+        || !ok_len(str_at(subject, &["name"]), 256)
+    {
+        return Err("provenance statement does not match the schema".into());
+    }
+    let subject_sha = str_at(subject, &["digest", "sha256"])
+        .and_then(parse_hex64)
+        .ok_or("subject digest")?;
+    let repo = str_at(
+        &st,
+        &[
+            "predicate",
+            "buildDefinition",
+            "externalParameters",
+            "source_repository",
+        ],
+    )
+    .filter(|s| ok_len(Some(s), 512))
+    .ok_or("source_repository")?;
+    let rev = str_at(
+        &st,
+        &[
+            "predicate",
+            "buildDefinition",
+            "externalParameters",
+            "source_revision",
+        ],
+    )
+    .ok_or("source_revision")?;
+    let bid = str_at(&st, &["predicate", "runDetails", "builder", "id"])
+        .filter(|s| ok_len(Some(s), 256))
+        .ok_or("builder id")?;
+    let t = trust.ok_or("no trust policy")?;
+    let rule = t
+        .builders
+        .iter()
+        .find(|b| b.builder_id == bid)
+        .ok_or_else(|| format!("builder {bid} not admitted"))?;
+    let msg = pae(PROVENANCE_TYPE, &body);
+    let signed = env.signatures.iter().any(|sig| {
+        rule.keys
+            .iter()
+            .find(|k| k.key_id == sig.keyid)
+            .is_some_and(|k| {
+                t.admits_key_id(&k.key_id)
+                    && verify_signature(
+                        k,
+                        &msg,
+                        &crate::dsse::b64_decode(&sig.sig).unwrap_or_default(),
+                    ) == Some(true)
+            })
+    });
+    if !signed {
+        return Err("no valid builder signature".into());
+    }
+    if subject_sha != *digest {
+        return Err(format!(
+            "subject is another artifact ({})",
+            hex(&subject_sha)
+        ));
+    }
+    if !rule.allowed_source_repos.iter().any(|r| r == repo) {
+        return Err(format!("source repository {repo} not allowed"));
+    }
+    if rev != m.build.source_revision {
+        return Err("provenance revision differs from the manifest".into());
+    }
+    Ok(bid.to_owned())
+}
+
+/// Lets callers check that the set of staged paths equals the manifest's (used by tests and the agent).
+pub fn listed_paths(m: &ArtifactManifest) -> HashSet<&str> {
+    m.files.iter().map(|f| f.path.as_str()).collect()
+}
