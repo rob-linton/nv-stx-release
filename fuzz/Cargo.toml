@@ -1,7 +1,64 @@
 # Nested workspace for cargo-fuzz targets (SEAM-01 §3.1, §3.19; MVP §4 L294). It uses the pinned nightly in
-# fuzz/rust-toolchain.toml and is excluded from the root workspace. No fuzz target exists yet: the first ones
-# arrive with the codec and native-shim work (SEAM-04, -08, -10); `cargo xtask ci` builds this workspace once
-# fuzz/fuzz_targets/ contains a target and reports "no fuzz targets" until then.
+# fuzz/rust-toolchain.toml and is excluded from the root workspace (`[workspace]` below keeps it its own root, with
+# its own Cargo.lock). `cargo xtask ci` runs `cargo deny` on this graph and `cargo fuzz build` here; every build host
+# has the toolchain and cargo-fuzz from tools/builder/bootstrap.sh (#59). Fuzz runs are local smoke runs only
+# (XO decision, 1 November 2026: no nightly job); `fuzz/seeds.py` builds a seed corpus from the golden fixtures.
+#
+# Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
+# (sources in fuzz_targets/<name with underscores>.rs).
+# Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
+# their 14-day quarantine is checked by hand in each PR that adopts one (evidence/builds/wp-m0-11-12-fuzz/).
 [workspace]
 resolver = "3"
 members  = []
+
+[package]
+name    = "nv-stx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys   = "=0.4.13"   # crates.io 2026-06-04 (past the 14-day quarantine)
+nv-stx-format   = { path = "../crates/nv-stx-format" }
+nv-stx-metadata = { path = "../crates/nv-stx-metadata" }
+
+# Quarantine (SEAM-01 INV-WS-38): libfuzzer-sys's build chain resolved to releases under 14 days old on 1 Nov 2026
+# (cc 1.10.0 of 23 Oct, find-msvc-tools 0.1.15 of 19 Oct). fuzz/Cargo.lock holds them at the root lockfile's
+# versions instead (`cargo update --precise`: cc 1.8.0 of 11 Oct, find-msvc-tools 0.1.14 of 25 Sep). They are
+# transitive, so the pin lives in the committed lockfile (a pin-only [build-dependencies] entry trips nightly
+# cargo's unused-dependency lint); `cargo fuzz build` keeps an existing lockfile. Re-check ages on any re-lock.
+
+[lints.rust]
+unsafe_code = "deny"   # our target code takes no unsafe; the fuzz_target! entry point is libfuzzer-sys's
+
+[[bin]]
+name  = "pf-record"
+path  = "fuzz_targets/pf_record.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "pf-images"
+path  = "fuzz_targets/pf_images.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "pf-manifest-locator"
+path  = "fuzz_targets/pf_manifest_locator.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "md-key-value"
+path  = "fuzz_targets/md_key_value.rs"
+test  = false
+doc   = false
+bench = false

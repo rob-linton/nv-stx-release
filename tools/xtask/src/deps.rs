@@ -15,6 +15,122 @@ use std::process::Command;
 /// Minimum age of an adopted third-party release (INV-WS-38).
 pub const MIN_AGE_DAYS: i64 = 14;
 
+/// The dev-only fuzz workspace's cargo-deny config (SEAM-01 §3.14; its CT ID is assigned by SEAM-01 0.4, lane nv-stx).
+pub const FUZZ_DENY: &str = "fuzz/deny.toml";
+/// The only crate fuzz/deny.toml may grant a licence exception beyond the root policy, and that licence.
+const FUZZ_ONLY_CRATE: &str = "libfuzzer-sys";
+const FUZZ_ONLY_LICENCE: &str = "NCSA";
+
+/// Lockfiles of the graphs nv-stx ships (release artifacts and first-party plugins).
+pub const SHIPPED_LOCKS: [&str; 2] = ["Cargo.lock", "plugins/Cargo.lock"];
+
+fn is_fuzz_only_exception(v: &toml::Value) -> bool {
+    v.as_table().is_some_and(|t| {
+        t.len() == 2
+            && t.get("crate").and_then(toml::Value::as_str) == Some(FUZZ_ONLY_CRATE)
+            && t.get("allow")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|a| {
+                    a.len() == 1
+                        && a.first().and_then(toml::Value::as_str) == Some(FUZZ_ONLY_LICENCE)
+                })
+    })
+}
+
+fn names_fuzz_only_crate(v: &toml::Value) -> bool {
+    v.as_table()
+        .and_then(|t| t.get("crate"))
+        .and_then(toml::Value::as_str)
+        == Some(FUZZ_ONLY_CRATE)
+}
+
+/// The libfuzzer-sys licence exception stays in the dev-only fuzz graph (SEAM-01 0.4 assigns the CT ID).
+///
+/// - `fuzz/deny.toml` equals the root `deny.toml` after removing exactly one exception
+///   `{ crate = "libfuzzer-sys", allow = ["NCSA"] }`, so it can loosen nothing else and cannot drift from the root.
+/// - The root `deny.toml` neither grants that exception nor allows NCSA.
+/// - libfuzzer-sys is in no shipped lockfile (`shipped` = (path, contents)).
+/// - With fuzz targets present, `fuzz/deny.toml` must exist.
+pub fn check_fuzz_deny_scope(
+    root_deny: &str,
+    fuzz_deny: Option<&str>,
+    shipped: &[(String, String)],
+    fuzz_has_targets: bool,
+    f: &mut Findings,
+) {
+    // SEAM-01 INV-WS-44: libfuzzer-sys bundles native libFuzzer; it and its licence exception never reach a release graph
+    let root: toml::Value = match toml::from_str(root_deny) {
+        Ok(v) => v,
+        Err(e) => return f.err(format!("fuzz-deny scope:deny.toml is not valid TOML: {e}")),
+    };
+    let lic = root.get("licenses");
+    if lic
+        .and_then(|l| l.get("exceptions"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|a| a.iter().any(names_fuzz_only_crate))
+    {
+        f.err(format!(
+            "fuzz-deny scope:deny.toml grants {FUZZ_ONLY_CRATE} an exception; it belongs only in {FUZZ_DENY} (dev-only graph)"
+        ));
+    }
+    if lic
+        .and_then(|l| l.get("allow"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(FUZZ_ONLY_LICENCE)))
+    {
+        f.err(format!(
+            "fuzz-deny scope:deny.toml allows {FUZZ_ONLY_LICENCE} for shipped graphs; the M0 legal review has not approved it"
+        ));
+    }
+    for (path, text) in shipped {
+        match parse_lock(text) {
+            Ok(l) if l.iter().any(|e| e.name == FUZZ_ONLY_CRATE) => f.err(format!(
+                "fuzz-deny scope: {FUZZ_ONLY_CRATE} is in the shipped graph {path}; it is a dev-only fuzz dependency"
+            )),
+            Ok(_) => {}
+            Err(e) => f.err(format!("fuzz-deny scope: {path} does not parse: {e}")),
+        }
+    }
+    let Some(fuzz_text) = fuzz_deny else {
+        if fuzz_has_targets {
+            f.err(format!(
+                "fuzz-deny scope:fuzz targets exist but {FUZZ_DENY} is missing"
+            ));
+        }
+        return;
+    };
+    let mut fuzz: toml::Value = match toml::from_str(fuzz_text) {
+        Ok(v) => v,
+        Err(e) => {
+            return f.err(format!(
+                "fuzz-deny scope: {FUZZ_DENY} is not valid TOML: {e}"
+            ));
+        }
+    };
+    let removed = match fuzz
+        .get_mut("licenses")
+        .and_then(|l| l.get_mut("exceptions"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        Some(a) => {
+            let before = a.len();
+            a.retain(|x| !is_fuzz_only_exception(x));
+            before.saturating_sub(a.len())
+        }
+        None => 0,
+    };
+    if removed != 1 {
+        f.err(format!(
+            "fuzz-deny scope: {FUZZ_DENY} must hold exactly one exception {{ crate = \"{FUZZ_ONLY_CRATE}\", allow = [\"{FUZZ_ONLY_LICENCE}\"] }} (found {removed})"
+        ));
+    }
+    if fuzz != root {
+        f.err(format!(
+            "fuzz-deny scope: {FUZZ_DENY} differs from deny.toml beyond the {FUZZ_ONLY_CRATE} exception; keep it the root policy verbatim"
+        ));
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Class {
@@ -391,7 +507,10 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     }
     let mut new = Vec::new();
     let mut lock_names = BTreeSet::new();
-    for lock in ["Cargo.lock", "plugins/Cargo.lock"] {
+    // Known INV-WS-38 gap (noted for SEAM-01 0.4, not closed here): the quarantine and class checks read the shipped
+    // lockfiles only. fuzz/Cargo.lock (the dev-only cargo-fuzz graph) is not checked here, so a PR that adopts a fuzz
+    // dependency verifies its crates.io publish dates by hand and records them (fuzz/Cargo.toml header).
+    for lock in SHIPPED_LOCKS {
         let path = root.join(lock);
         if !path.exists() {
             continue;
@@ -444,6 +563,25 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
+    let mut shipped = Vec::new();
+    for lock in SHIPPED_LOCKS {
+        if root.join(lock).exists() {
+            shipped.push((lock.to_owned(), read(&root.join(lock))?));
+        }
+    }
+    let fuzz_deny = root.join(FUZZ_DENY);
+    let fuzz_deny = if fuzz_deny.exists() {
+        Some(read(&fuzz_deny)?)
+    } else {
+        None
+    };
+    check_fuzz_deny_scope(
+        &read(&root.join("deny.toml"))?,
+        fuzz_deny.as_deref(),
+        &shipped,
+        !walk(&root.join("fuzz/fuzz_targets")).is_empty(),
+        &mut f,
+    );
     for lock in lock_without_manifest(&crate::ci::changed_files(root, &base)) {
         f.err(format!(
             "INV-WS-12: {lock} changed against {base} without a manifest change (CT-WS-14); pin the adopted version in the manifest"
@@ -625,5 +763,80 @@ mod tests {
             &mut f,
         );
         assert!(f.ok(), "{f:?}");
+    }
+
+    const ROOT_DENY: &str = include_str!("../../../deny.toml");
+    const FUZZ_DENY_FILE: &str = include_str!("../../../fuzz/deny.toml");
+    const EXCEPTION: &str = "  { crate = \"libfuzzer-sys\", allow = [\"NCSA\"] },\n";
+    const LIBFUZZER_LOCK: &str = "version = 4\n\n[[package]]\nname = \"libfuzzer-sys\"\nversion = \"0.4.13\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    const PLAIN_LOCK: &str = "version = 4\n\n[[package]]\nname = \"shlex\"\nversion = \"2.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+    fn scope(root: &str, fuzz: Option<&str>, shipped: &[(&str, &str)], targets: bool) -> Findings {
+        let shipped: Vec<(String, String)> = shipped
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect();
+        let mut f = Findings::default();
+        check_fuzz_deny_scope(root, fuzz, &shipped, targets, &mut f);
+        f
+    }
+
+    #[test]
+    fn fuzz_deny_scope_committed_config_is_root_plus_the_one_exception() {
+        assert!(FUZZ_DENY_FILE.contains(EXCEPTION), "fixture assumption");
+        let f = scope(
+            ROOT_DENY,
+            Some(FUZZ_DENY_FILE),
+            &[("Cargo.lock", PLAIN_LOCK)],
+            true,
+        );
+        assert!(f.ok(), "{f:?}");
+        // no fuzz config is fine only while no fuzz target exists
+        assert!(scope(ROOT_DENY, None, &[], false).ok());
+        assert!(scope(ROOT_DENY, None, &[], true).has("is missing"));
+    }
+
+    #[test]
+    fn fuzz_deny_scope_cannot_loosen_anything_else() {
+        // a second exception
+        let extra = FUZZ_DENY_FILE.replace(
+            EXCEPTION,
+            &format!("{EXCEPTION}  {{ crate = \"ring\", allow = [\"NCSA\"] }},\n"),
+        );
+        assert!(scope(ROOT_DENY, Some(&extra), &[], true).has("differs from deny.toml"));
+        // the exception widened to another licence
+        let wide = FUZZ_DENY_FILE.replace("allow = [\"NCSA\"]", "allow = [\"NCSA\", \"GPL-3.0\"]");
+        assert!(scope(ROOT_DENY, Some(&wide), &[], true).has("exactly one exception"));
+        // a loosened ban
+        let bans = FUZZ_DENY_FILE.replace("{ crate = \"openssl\" }, ", "");
+        assert!(scope(ROOT_DENY, Some(&bans), &[], true).has("differs from deny.toml"));
+        // the exception missing altogether
+        let none = FUZZ_DENY_FILE.replace(EXCEPTION, "");
+        assert!(scope(ROOT_DENY, Some(&none), &[], true).has("found 0"));
+    }
+
+    #[test]
+    fn fuzz_deny_scope_exception_never_reaches_a_shipped_graph() {
+        // the root (shipped) policy gaining the exception
+        let root = ROOT_DENY.replace(
+            "  { crate = \"aws-lc-sys\", allow = [\"OpenSSL\"] },\n",
+            &format!("  {{ crate = \"aws-lc-sys\", allow = [\"OpenSSL\"] }},\n{EXCEPTION}"),
+        );
+        assert!(
+            scope(&root, Some(FUZZ_DENY_FILE), &[], true).has("deny.toml grants libfuzzer-sys")
+        );
+        // the root allow-list gaining NCSA
+        let root = ROOT_DENY.replace("\"Zlib\"]", "\"Zlib\", \"NCSA\"]");
+        assert!(scope(&root, Some(FUZZ_DENY_FILE), &[], true).has("allows NCSA"));
+        // libfuzzer-sys in a shipped lockfile
+        for lock in SHIPPED_LOCKS {
+            let f = scope(
+                ROOT_DENY,
+                Some(FUZZ_DENY_FILE),
+                &[(lock, LIBFUZZER_LOCK)],
+                true,
+            );
+            assert!(f.has("is in the shipped graph"), "{lock}: {f:?}");
+        }
     }
 }

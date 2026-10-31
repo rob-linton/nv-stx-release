@@ -1,0 +1,60 @@
+# cargo-deny policy of the nested fuzz workspace (SEAM-01 §3.14; CT-WS-05; the confinement check's CT ID is
+# assigned by SEAM-01 0.4, lane nv-stx). Used only by
+# `cargo xtask ci`'s `cargo deny (fuzz)` step on fuzz/Cargo.toml. It is the root deny.toml verbatim plus ONE
+# licence exception for libfuzzer-sys; `cargo xtask check-deps` fails when anything else differs from the root
+# policy, when the root policy gains the exception, or when libfuzzer-sys appears in a shipped lockfile
+# (Cargo.lock, plugins/Cargo.lock), so the exception can never reach a release graph (INV-WS-44).
+[graph]
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+all-features = false
+
+[advisories]
+version = 2
+yanked  = "deny"
+# each entry needs evidence/advisories/<RUSTSEC-ID>.md with disposition and expiry
+ignore  = [
+  # rustls-webpki 0.103.15: fixed in 0.103.16 (published 2026-10-20), which clears the 14-day quarantine on 2026-11-03.
+  # EXPIRES 2026-11-03: adopt =0.103.16 and delete this entry (WP-M0-10 T1.4).
+  { id = "RUSTSEC-2026-0382", reason = "distrusted public emSign intermediates; kms-mtls-v1 trusts only private nv-stx CAs, no public root store in the graph; see evidence/advisories/RUSTSEC-2026-0382.md" },
+]
+
+[licenses]
+version = 2
+allow   = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]  # M0 legal review
+confidence-threshold = 0.93
+# AWS-LC carries OpenSSL-licensed and ISC code; the exact SPDX expression of aws-lc-sys is confirmed by WP-M0-10
+# together with the aws-lc-rs pin (OD-WS-15).
+# libfuzzer-sys 0.4.13 is "(MIT OR Apache-2.0) AND NCSA": it bundles LLVM libFuzzer (NCSA, a permissive BSD-style
+# licence). Dev-only, not distributed; confirm at M0 legal review (XO decision, 1 November 2026). The fuzz crate
+# is never shipped or packaged; this exception exists only in this file.
+exceptions = [
+  { crate = "aws-lc-sys", allow = ["OpenSSL"] },
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+[licenses.private]
+ignore = true       # first-party crates are publish = false
+
+[bans]
+wildcards         = "deny"
+allow-wildcard-paths = true   # first-party path dependencies inside this repository
+multiple-versions = "warn"
+deny = [
+  { crate = "openssl" }, { crate = "openssl-sys" }, { crate = "native-tls" },
+  # `ring` only as a transitive dependency of third-party crates (operator ruling, 1 November 2026: "only allow ring in
+  # third party packages, dont use it yourself"; SEAM-01 OD-WS-15 closed, INV-WS-11). `wrappers` lists the third-party
+  # crates allowed to depend on it directly: rustls 0.23.46 and rustls-webpki 0.103.x, the only direct parents in the
+  # CP-019 TiKV client stack (tikv-client master 547a216fa1 -> tonic 0.12.3 -> tokio-rustls 0.26.6 -> rustls; WP-M0-11
+  # notes, nv-stx5, #24). No nv-stx crate may name ring or enable a `ring` feature (`cargo xtask check-deps`); aws-lc-rs
+  # stays the only crypto API nv-stx code uses (MVP §10 L720).
+  { crate = "ring", wrappers = ["rustls", "rustls-webpki"] },
+  { crate = "tikv-client", wrappers = ["nv-stx-cp-019-tikv-metadata"] },
+  { crate = "cryptoki",    wrappers = ["nv-stx-cp-022-kms-adapters"] },
+  { crate = "ml-kem",      wrappers = ["nv-stx-cp-022-kms-adapters"] },   # feature rustcrypto-pqc only
+  { crate = "ml-dsa",      wrappers = ["nv-stx-cp-022-kms-adapters"] },
+  { crate = "nv-stx-nvidia-sys", wrappers = ["nv-stx-nvidia"] },
+  { crate = "nv-stx-kms-core",   wrappers = ["nv-stx-kms", "nv-stx-cp-022-kms-adapters"] },   # CP-022: [kms-providers], module custody only
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"

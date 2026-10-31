@@ -1,6 +1,7 @@
 //! `cargo xtask ci` (SEAM-01 §3.21): fmt, clippy, unit tests, every check, cargo-deny, check-secrets, the
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
 
+use crate::deps::FUZZ_DENY;
 use crate::evidence::{has_manifest, manifest_required};
 use crate::util::{run_capture, run_status, walk};
 use anyhow::Result;
@@ -112,24 +113,32 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
                 .args(["deny", "--locked", "check"]),
         )?,
     );
-    // the nested workspaces have their own lockfiles; they are checked against the same root policy (SEAM-01 §3.14)
-    let deny_nested = |manifest: &str| -> Result<bool> {
+    // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
+    // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
+    // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
+    let deny_nested = |manifest: &str, config: &str| -> Result<bool> {
         run_status(Command::new("cargo").current_dir(root).args([
             "deny",
             "--locked",
             "--manifest-path",
             manifest,
             "--config",
-            "deny.toml",
+            config,
             "check",
         ]))
     };
     if root.join("plugins/Cargo.toml").exists() {
-        step("cargo deny (plugins)", deny_nested("plugins/Cargo.toml")?);
+        step(
+            "cargo deny (plugins)",
+            deny_nested("plugins/Cargo.toml", "deny.toml")?,
+        );
     }
     let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
     if fuzz_targets > 0 {
-        step("cargo deny (fuzz)", deny_nested("fuzz/Cargo.toml")?);
+        step(
+            "cargo deny (fuzz)",
+            deny_nested("fuzz/Cargo.toml", FUZZ_DENY)?,
+        );
     } else {
         println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
     }
@@ -146,11 +155,15 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     if fuzz_targets == 0 {
         println!("== ci: fuzz (build): no fuzz targets yet");
     } else {
+        // SEAM-01 INV-WS-12: `cargo xtask` runs under the root pin, and rustup passes it on as RUSTUP_TOOLCHAIN,
+        // which would override fuzz/rust-toolchain.toml and build the sanitizer targets with stable rustc
+        // ("the option `Z` is only accepted on the nightly compiler"); the fuzz build must use the pinned nightly.
         step(
             "fuzz (build)",
             run_status(
                 Command::new("cargo")
                     .current_dir(root.join("fuzz"))
+                    .env_remove("RUSTUP_TOOLCHAIN")
                     .args(["fuzz", "build"]),
             )?,
         );
