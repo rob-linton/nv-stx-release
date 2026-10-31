@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 aws-lc-rs = { workspace = true }
 zeroize   = { workspace = true }
+# SEAM-22 OD-KMS-02 candidate (b) under test (WP-M0-16 task 1); tokio features are the ones openraft 0.9 requires
+openraft  = { workspace = true, features = ["storage-v2"] }   # v2 log/state-machine traits are sealed without it
+redb      = { workspace = true }
+tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]
 workspace = true

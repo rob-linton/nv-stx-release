@@ -33,6 +33,21 @@ crates = [
   "ring", "wasi", "windows-targets", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
   "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu", "windows_x86_64_gnullvm",
   "windows_x86_64_msvc",
+  # nv-stx-kms-core consensus engine, SEAM-22 OD-KMS-02 candidate (b) under test (WP-M0-16 task 1): the transitive
+  # graph of openraft 0.9.25 (mandatory clap/chrono/byte-unit, the evidence note's "footprint flag", measured in task
+  # 3), redb 4.4.0 and tokio 1.53.3. The android/windows/wasm/haiku/macOS crates are lockfile-only on our targets.
+  "anyerror", "arrayvec", "borsh", "borsh-derive", "byte-unit", "bytes", "cfg_aliases", "chrono", "clap",
+  "clap_builder", "clap_derive", "clap_lex", "anstream", "anstyle", "anstyle-parse", "anstyle-query", "anstyle-wincon",
+  "colorchoice", "is_terminal_polyfill", "once_cell_polyfill", "strsim", "utf8parse", "heck", "derive_more",
+  "derive_more-impl", "dyn-clone", "futures", "futures-channel", "futures-core", "futures-executor", "futures-io",
+  "futures-macro", "futures-sink", "futures-task", "futures-util", "pin-project", "pin-project-internal",
+  "pin-project-lite", "slab", "maplit", "openraft-macros", "validit", "rand", "rand_chacha", "rand_core", "ppv-lite86",
+  "zerocopy", "zerocopy-derive", "ref-cast", "ref-cast-impl", "rust_decimal", "rustversion", "schemars", "semver",
+  "proc-macro-crate", "toml_edit", "tokio-macros", "tracing", "tracing-attributes", "tracing-core", "tracing-futures",
+  "unicode-xid", "utf8-width", "log", "iana-time-zone", "iana-time-zone-haiku", "android_system_properties",
+  "core-foundation-sys", "windows-core", "windows-implement", "windows-interface", "windows-result",
+  "windows-strings", "js-sys", "wasm-bindgen", "wasm-bindgen-macro", "wasm-bindgen-macro-support",
+  "wasm-bindgen-shared", "bumpalo", "wasip2", "wit-bindgen",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -61,14 +76,23 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           # WP-M0-10 task 1 (rustls, thiserror: rustc cfg probes; the rest lockfile-only or test-only, see above)
           "rustls", "thiserror", "num-traits", "oid-registry", "ring", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
           "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu",
-          "windows_x86_64_gnullvm", "windows_x86_64_msvc"]
+          "windows_x86_64_gnullvm", "windows_x86_64_msvc",
+          # WP-M0-16 task 1 (consensus engine graph): cfg probes and version checks; redb emits only cfg flags; the
+          # wasm/haiku crates are lockfile-only on our targets
+          "borsh", "iana-time-zone-haiku", "redb", "ref-cast", "rust_decimal", "rustversion", "wasm-bindgen",
+          "wasm-bindgen-shared", "wit-bindgen", "zerocopy"]
 
 [proc-macros]
-crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc"]
+crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",
+          # WP-M0-16 task 1 (consensus engine graph)
+          "borsh-derive", "clap_derive", "derive_more-impl", "futures-macro", "openraft-macros", "pin-project-internal",
+          "ref-cast-impl", "rustversion", "tokio-macros", "tracing-attributes", "wasm-bindgen-macro",
+          "windows-implement", "windows-interface", "zerocopy-derive"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }
 "aws-lc-rs"  = { library = "Rust bindings over aws-lc-sys (no separate native library)", links = "aws_lc_rs_1_18_2_sys", source = "crates.io aws-lc-rs 1.18.2" }
+"wasm-bindgen-shared" = { library = "none on our targets: `links = \"wasm_bindgen\"` only coordinates wasm-bindgen versions for wasm32; lockfile-only (chrono/iana-time-zone wasm dependency), built for no nv-stx target", links = "wasm_bindgen", source = "crates.io wasm-bindgen-shared 0.2.129 (immutable registry release)" }
 "ring"       = { library = "ring's C/assembly core; lockfile-only (optional dependency of rustls-webpki, feature not enabled, compiled into no artifact today; deny.toml wrappers rustls/rustls-webpki)", links = "ring_core_0_17_14_", source = "crates.io ring 0.17.14 (immutable registry release)" }
 
 [first-party]   # crates no first-party manifest or source may name directly (they may still arrive transitively)
