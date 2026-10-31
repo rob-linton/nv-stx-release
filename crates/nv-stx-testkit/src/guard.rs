@@ -1,0 +1,746 @@
+//! `card-guard` contract and rules (WP-M0-03 tasks 2-3; M0 plan §6.5; operator decision, 1 November 2026 (D25)).
+//!
+//! Tool-internal types shared by the card-side wrapper (`examples/card-guard`) and the driver-side runner: the run
+//! definition the wrapper is started with, one sample per second, and the result it writes. The rules here are pure,
+//! so every trigger is unit-tested against fixture values; the example only gathers samples and acts on them.
+//!
+//! Thermal run control is throttle-only (D25): temperatures are recorded as information and never stop a run; a
+//! throttle signal pulls the run back (`PulledBack`, label `throttled`, NoData). The non-thermal aborts of M0 §6.5
+//! (NVMe loss or reset, mlx5 fatal, the F32 memory/disk/service triggers, a stale source, a missed heartbeat, the
+//! definition's maximum duration) are unchanged.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Schema ID of a run definition (tool-internal, not a SEAM-01 record).
+pub const RUN_DEFINITION: &str = "nv-stx.m0.card-guard.run-definition.v1";
+/// Schema ID of a guard result (tool-internal).
+pub const GUARD_RESULT: &str = "nv-stx.m0.card-guard.result.v1";
+
+/// Platform units whose restart aborts a run (M0 F32), sampled for `NRestarts` and `ActiveEnterTimestamp`.
+pub const PLATFORM_UNITS: &[&str] = &["kubelet", "containerd", "ovs-vswitchd", "dmsd", "ssh"];
+
+/// Default kernel-log throttle patterns: the XO rule's "kernel or mlx5 thermal or throttle messages"
+/// (case-insensitive substrings). Read from run start only. Measured on fsp01 at idle on 1 November 2026: no mlx5
+/// `temp_warn` in 3 h 35 min since boot (the only matches are boot-time zone registrations, before any run). The
+/// rate is re-measured before each counted campaign (M0 WP-M0-03 task 3).
+pub const DEFAULT_KLOG_THROTTLE_PATTERNS: &[&str] = &[
+    "thermal",
+    "throttl",
+    "temp_warn",
+    "high temperature",
+    "overheat",
+];
+
+fn default_heartbeat() -> u64 {
+    15
+}
+fn default_grace() -> u64 {
+    5
+}
+fn default_psi_full() -> f64 {
+    10.0
+}
+fn default_patterns() -> Vec<String> {
+    DEFAULT_KLOG_THROTTLE_PATTERNS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+fn default_units() -> Vec<String> {
+    PLATFORM_UNITS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The definition `card-guard run` is started with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunDefinition {
+    /// Always [`RUN_DEFINITION`].
+    pub schema: String,
+    /// Run identifier (copied into the result and the run record).
+    pub run_id: String,
+    /// Workload argv; `argv[0]` is a path in the scratch directory or an absolute path.
+    pub workload: Vec<String>,
+    /// Scratch directory for `samples.jsonl` and `result.json`.
+    pub out_dir: String,
+    /// Maximum duration in seconds (no fixed cap on fsp01, D25; each definition names its own).
+    pub max_duration_s: u64,
+    /// Heartbeat timeout in seconds; no stdin line within it (or EOF) kills the run (M0 §11 V05).
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_timeout_s: u64,
+    /// SIGTERM-to-SIGKILL grace in seconds.
+    #[serde(default = "default_grace")]
+    pub grace_s: u64,
+    /// systemd units to stop after the process group is killed; each must be `nv-stx-*` or in `created_units`.
+    #[serde(default)]
+    pub stop_units: Vec<String>,
+    /// Units the run itself created (and may therefore stop).
+    #[serde(default)]
+    pub created_units: Vec<String>,
+    /// The run uses the NVMe-oF data disk; its controller must stay present.
+    #[serde(default)]
+    pub uses_data_disk: bool,
+    /// Subsystem NQN of the NVMe-oF data disk, required when `uses_data_disk`.
+    #[serde(default)]
+    pub data_nqn: Option<String>,
+    /// Mount point of the data disk, for the free-space floor.
+    #[serde(default)]
+    pub data_mount: Option<String>,
+    /// MemAvailable floor in KiB (kubelet `memory.available` plus the preset reserve, WP-M0-04 task 4).
+    pub mem_floor_kib: u64,
+    /// `/proc/pressure/memory` `full avg10` abort threshold ([PROPOSED] 10 %).
+    #[serde(default = "default_psi_full")]
+    pub psi_full_avg10_max: f64,
+    /// Root free-space floor in percent (kubelet nodefs floor).
+    pub root_free_floor_pct: f64,
+    /// Data-disk free-space floor in percent (OD-MD-21), when `uses_data_disk`.
+    #[serde(default)]
+    pub data_free_floor_pct: Option<f64>,
+    /// Allowed growth of the boot-NVMe T1 thermal-management time per second of run (the idle baseline; 0 = any
+    /// growth is a throttle signal, the XO rule of 1 November 2026).
+    #[serde(default)]
+    pub nvme_t1_idle_rate: f64,
+    /// What a throttle signal does: `stop` pulls the run back (D25 pull-back; the run is NoData through its guard
+    /// probe), `label` keeps going and labels the run `throttled` (a functional CT keeps its outcome and the run is
+    /// excluded from statistics only, SEAM-01 §3.20 `labels`; SEAM-01 owner re-review of #47).
+    #[serde(default)]
+    pub on_throttle: OnThrottle,
+    /// Kernel-log throttle patterns (case-insensitive substrings).
+    #[serde(default = "default_patterns")]
+    pub klog_throttle_patterns: Vec<String>,
+    /// Platform units watched for restarts.
+    #[serde(default = "default_units")]
+    pub platform_units: Vec<String>,
+    /// Test only: prefix for every `/sys`, `/proc` and `/dev` path. Recorded in the result, so a fixture run can
+    /// never pass as a card run. The driver-side runner never sets it.
+    #[serde(default)]
+    pub fixture_root: Option<String>,
+}
+
+/// What a throttle signal does to the run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnThrottle {
+    /// Pull the run back: stop the workload (performance, fit and footprint runs).
+    #[default]
+    Stop,
+    /// Keep going and label the run `throttled` (functional CTs).
+    Label,
+}
+
+/// Validates a definition before anything starts. Errors name the field.
+pub fn validate_definition(d: &RunDefinition) -> Result<(), Vec<String>> {
+    let mut e = Vec::new();
+    if d.schema != RUN_DEFINITION {
+        e.push(format!("schema `{}` is not {RUN_DEFINITION}", d.schema));
+    }
+    if d.run_id.trim().is_empty() {
+        e.push("run_id is empty".to_owned());
+    }
+    if d.workload.is_empty() || d.workload[0].trim().is_empty() {
+        e.push("workload is empty".to_owned());
+    }
+    if d.out_dir.trim().is_empty() {
+        e.push("out_dir is empty".to_owned());
+    }
+    if d.max_duration_s == 0 {
+        e.push("max_duration_s is 0: every run names its maximum duration".to_owned());
+    }
+    if d.heartbeat_timeout_s == 0 {
+        e.push("heartbeat_timeout_s is 0".to_owned());
+    }
+    // M0 §6.4, V09: a run may stop only nv-stx units or units it created; never ovs-vswitchd, kubelet or the NVMe-oF
+    // path.
+    for u in &d.stop_units {
+        let allowed = (u.starts_with("nv-stx-") || d.created_units.contains(u))
+            && !u.contains('/')
+            && !u.starts_with('-');
+        if !allowed {
+            e.push(format!(
+                "stop_units: `{u}` is neither nv-stx-* nor created by this run"
+            ));
+        }
+    }
+    // Allow-list, not deny-list: a unit the run created carries the run's own prefix (the runner starts it with
+    // `systemd-run --unit=run-<run_id>-<name>`), so no definition can claim a platform unit as its own.
+    let own = format!("run-{}-", d.run_id);
+    for u in &d.created_units {
+        let named = u.strip_prefix(&own).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+        });
+        if !named {
+            e.push(format!(
+                "created_units: `{u}` is not named `{own}<name>` (only units this run started may be stopped)"
+            ));
+        }
+    }
+    if d.uses_data_disk && d.data_nqn.as_deref().is_none_or(str::is_empty) {
+        e.push("uses_data_disk without data_nqn".to_owned());
+    }
+    if d.mem_floor_kib == 0 {
+        e.push("mem_floor_kib is 0".to_owned());
+    }
+    if !(0.0..100.0).contains(&d.root_free_floor_pct) {
+        e.push("root_free_floor_pct is not in [0, 100)".to_owned());
+    }
+    if d.nvme_t1_idle_rate < 0.0 || !d.nvme_t1_idle_rate.is_finite() {
+        e.push("nvme_t1_idle_rate is negative or not finite".to_owned());
+    }
+    if d.klog_throttle_patterns.iter().any(|p| p.trim().is_empty()) {
+        e.push("klog_throttle_patterns has an empty pattern".to_owned());
+    }
+    if e.is_empty() { Ok(()) } else { Err(e) }
+}
+
+/// Boot-NVMe thermal-management counters from `nvme smart-log -o json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmeThermal {
+    /// Thermal Management T1 transition count.
+    pub t1_count: u64,
+    /// Thermal Management T2 transition count.
+    pub t2_count: u64,
+    /// T1 total time (seconds).
+    pub t1_time: u64,
+    /// T2 total time (seconds).
+    pub t2_time: u64,
+    /// Warning composite temperature time (minutes).
+    pub warning_time: u64,
+    /// Critical composite temperature time (minutes).
+    pub critical_time: u64,
+    /// critical_warning bit field.
+    pub critical_warning: u64,
+}
+
+/// Parses `nvme smart-log -o json` (nvme-cli field names); `None` when a counter is missing.
+pub fn parse_smart_log(json: &str) -> Option<NvmeThermal> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let u = |k: &str| v.get(k).and_then(serde_json::Value::as_u64);
+    Some(NvmeThermal {
+        t1_count: u("thm_temp1_trans_count")?,
+        t2_count: u("thm_temp2_trans_count")?,
+        t1_time: u("thm_temp1_total_time")?,
+        t2_time: u("thm_temp2_total_time")?,
+        warning_time: u("warning_temp_time")?,
+        critical_time: u("critical_comp_time")?,
+        critical_warning: u("critical_warning")?,
+    })
+}
+
+/// D25 boot-NVMe throttle rule (XO, 1 November 2026): a new T1 or T2 transition, growth of the T2, warning or
+/// critical time, or T1 time growing faster than the idle baseline. Returns the counter that fired.
+pub fn nvme_throttled(
+    start: &NvmeThermal,
+    now: &NvmeThermal,
+    elapsed_s: f64,
+    t1_idle_rate: f64,
+) -> Option<&'static str> {
+    if now.t1_count > start.t1_count {
+        return Some("nvme-t1-transition");
+    }
+    if now.t2_count > start.t2_count {
+        return Some("nvme-t2-transition");
+    }
+    if now.t2_time > start.t2_time {
+        return Some("nvme-t2-time");
+    }
+    if now.warning_time > start.warning_time {
+        return Some("nvme-warning-temperature-time");
+    }
+    if now.critical_time > start.critical_time {
+        return Some("nvme-critical-temperature-time");
+    }
+    let grown = now.t1_time.saturating_sub(start.t1_time) as f64;
+    // One second of slack for counter granularity.
+    if grown > t1_idle_rate * elapsed_s + 1.0 {
+        return Some("nvme-t1-time-above-idle-baseline");
+    }
+    None
+}
+
+/// Class of one kernel-log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KlogClass {
+    /// A thermal or throttle message (pull back, D25).
+    Throttle,
+    /// An NVMe reset, timeout or removal (abort).
+    NvmeReset,
+    /// An mlx5 syndrome or fatal error (abort, F10).
+    Mlx5Fatal,
+    /// An OOM kill (abort, F32).
+    Oom,
+    /// Anything else.
+    Other,
+}
+
+/// Classifies a kernel-log line. Abort classes win over throttle when both match.
+pub fn klog_class(line: &str, throttle_patterns: &[String]) -> KlogClass {
+    let l = line.to_ascii_lowercase();
+    let nvme = l.contains("nvme nvme")
+        && (l.contains("reset")
+            || l.contains("timeout")
+            || l.contains("removing")
+            || l.contains("controller is down")
+            || l.contains("device not ready"));
+    if nvme {
+        return KlogClass::NvmeReset;
+    }
+    if l.contains("mlx5")
+        && (l.contains("syndrome")
+            || l.contains("fatal")
+            || l.contains("internal error")
+            || l.contains("health compromised"))
+    {
+        return KlogClass::Mlx5Fatal;
+    }
+    if l.contains("out of memory") || l.contains("oom-kill") || l.contains("oom_reaper") {
+        return KlogClass::Oom;
+    }
+    if throttle_patterns
+        .iter()
+        .any(|p| l.contains(&p.to_ascii_lowercase()))
+    {
+        return KlogClass::Throttle;
+    }
+    KlogClass::Other
+}
+
+/// One cooling device: a device with `max_state == 0` cannot signal and is reported as such, never as a pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cooling {
+    /// `cooling_deviceN`.
+    pub name: String,
+    /// `type`.
+    pub kind: String,
+    /// `cur_state`.
+    pub cur: u64,
+    /// `max_state`.
+    pub max: u64,
+}
+
+/// D25: a cooling device that can signal and is active.
+pub fn cooling_signal(c: &[Cooling]) -> Option<&Cooling> {
+    c.iter().find(|d| d.max > 0 && d.cur > 0)
+}
+
+/// One CPU's cpufreq state with its busy fraction over the last interval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuFreq {
+    /// `cpuN`.
+    pub cpu: String,
+    /// `scaling_cur_freq` (kHz).
+    pub cur_khz: u64,
+    /// `scaling_max_freq` (kHz).
+    pub max_khz: u64,
+    /// Busy fraction 0..1 over the last interval (`/proc/stat`).
+    pub busy: f64,
+}
+
+/// D25: a CPU under load (busy over 50 %) running below its maximum frequency.
+pub fn cpufreq_signal(c: &[CpuFreq]) -> Option<&CpuFreq> {
+    c.iter().find(|f| f.busy > 0.5 && f.cur_khz < f.max_khz)
+}
+
+/// F32 memory and disk state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pressure {
+    /// MemAvailable (KiB).
+    pub mem_available_kib: u64,
+    /// PSI memory `full avg10`.
+    pub psi_full_avg10: f64,
+    /// Root free space (percent).
+    pub root_free_pct: f64,
+    /// Data-disk free space (percent), when sampled.
+    pub data_free_pct: Option<f64>,
+}
+
+/// F32 aborts on memory and disk; returns the trigger name.
+pub fn f32_abort(d: &RunDefinition, p: &Pressure) -> Option<&'static str> {
+    if p.mem_available_kib < d.mem_floor_kib {
+        return Some("mem-available-below-floor");
+    }
+    if p.psi_full_avg10 > d.psi_full_avg10_max {
+        return Some("psi-memory-full-above-threshold");
+    }
+    if p.root_free_pct < d.root_free_floor_pct {
+        return Some("root-free-below-floor");
+    }
+    if let (Some(f), Some(floor)) = (p.data_free_pct, d.data_free_floor_pct)
+        && f < floor
+    {
+        return Some("data-free-below-floor");
+    }
+    None
+}
+
+/// One sample, written once per second to `samples.jsonl`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sample {
+    /// Seconds since run start (card monotonic clock).
+    pub t_s: f64,
+    /// Temperatures in milli-degrees C by source (`hwmonN/<name>/<label>`, `thermal_zoneN`): information only (D25).
+    pub temps_mc: BTreeMap<String, i64>,
+    /// Boot-NVMe counters, when read this second.
+    pub nvme: Option<NvmeThermal>,
+    /// Cooling devices.
+    pub cooling: Vec<Cooling>,
+    /// cpufreq, where exposed.
+    pub cpufreq: Vec<CpuFreq>,
+    /// F32 state.
+    pub pressure: Option<Pressure>,
+    /// Boot NVMe present.
+    pub nvme0_present: bool,
+    /// NVMe-oF controller present (when the run uses it).
+    pub data_disk_present: Option<bool>,
+    /// mlx5 `fw_fatal` error counts by device.
+    pub mlx5_fw_fatal: BTreeMap<String, u64>,
+    /// `NRestarts`/`ActiveEnterTimestamp` per watched unit.
+    pub units: BTreeMap<String, String>,
+}
+
+/// Why the run ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum EndReason {
+    /// The workload exited by itself.
+    Completed {
+        /// Exit code (`None` when killed by a signal).
+        exit_code: Option<i32>,
+    },
+    /// A D25 throttle signal pulled the run back.
+    PulledBack {
+        /// The trigger.
+        trigger: String,
+        /// The source that showed it.
+        source: String,
+    },
+    /// A non-thermal abort (M0 §6.5).
+    Aborted {
+        /// The trigger.
+        trigger: String,
+        /// The source that showed it.
+        source: String,
+    },
+    /// No heartbeat within the timeout, or stdin EOF.
+    HeartbeatLost {},
+    /// The definition's maximum duration was reached.
+    MaxDuration {},
+    /// The guard could not start (bad definition, workload spawn failure).
+    StartFailed {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// `result.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardResult {
+    /// Always [`GUARD_RESULT`].
+    pub schema: String,
+    /// From the definition.
+    pub run_id: String,
+    /// Why the run ended.
+    pub end: EndReason,
+    /// Run labels for the run record (`throttled` after a pull-back).
+    pub labels: Vec<String>,
+    /// Seconds from workload start to end (card monotonic clock).
+    pub duration_s: f64,
+    /// Sources sampled, with their state at start (`ok`, `not-exposed`, `cannot-signal`, `unreadable`).
+    pub sources: BTreeMap<String, String>,
+    /// Processes left in the workload's process group after the stop sequence (must be empty).
+    pub survivors: Vec<u32>,
+    /// Units stopped by the stop sequence, with the `systemctl` result.
+    pub units_stopped: BTreeMap<String, String>,
+    /// Whether `mlockall` succeeded (the guard keeps running if the boot SSD disappears).
+    pub memory_locked: bool,
+    /// The privileged NVMe sampler loop ended by itself after the guard closed its pipe (`None` when it never
+    /// started). The guard runs unprivileged and cannot signal it, so this is the proof it left no root process.
+    pub privileged_sampler_exited: Option<bool>,
+    /// Throttle signals seen while `on_throttle = label` kept the run going (`trigger@source`, first of each).
+    #[serde(default)]
+    pub throttle_signals: Vec<String>,
+    /// The fixture root, when the run was a host fixture run (never set on a card run).
+    pub fixture_root: Option<String>,
+    /// The last samples before the end (at most 5).
+    pub last_samples: Vec<Sample>,
+}
+
+impl GuardResult {
+    /// Labels implied by an end reason.
+    pub fn labels_for(end: &EndReason, throttle_signals: &[String]) -> Vec<String> {
+        if matches!(end, EndReason::PulledBack { .. }) || !throttle_signals.is_empty() {
+            vec!["throttled".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// A source that was readable at start and has not produced a fresh sample for more than 2 s aborts the run
+/// (M0 F09 rule (e)): a missing sample never counts as below a limit.
+pub fn stale(last_ok_s: f64, now_s: f64) -> bool {
+    now_s - last_ok_s > 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def() -> RunDefinition {
+        serde_json::from_value(serde_json::json!({
+            "schema": RUN_DEFINITION, "run_id": "r1", "workload": ["/bin/true"], "out_dir": "/tmp/x",
+            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn definition_defaults_and_validation() {
+        let d = def();
+        assert_eq!(d.heartbeat_timeout_s, 15);
+        assert_eq!(d.klog_throttle_patterns.len(), 5);
+        assert!(validate_definition(&d).is_ok());
+        let mut bad = d.clone();
+        bad.max_duration_s = 0;
+        assert!(
+            validate_definition(&bad).is_err(),
+            "every run names its maximum duration"
+        );
+    }
+
+    #[test]
+    fn stop_units_only_nv_stx_or_created() {
+        let mut d = def();
+        d.stop_units = vec!["nv-stx-agent.service".into()];
+        assert!(validate_definition(&d).is_ok(), "PRESERVE: an nv-stx unit");
+        for u in ["ovs-vswitchd.service", "kubelet.service", "nvmet.service"] {
+            let mut d = def();
+            d.stop_units = vec![u.into()];
+            assert!(validate_definition(&d).is_err(), "DENY: {u}");
+        }
+        let mut d = def();
+        d.created_units = vec!["run-r1-fio.service".into()];
+        d.stop_units = vec!["run-r1-fio.service".into()];
+        assert!(
+            validate_definition(&d).is_ok(),
+            "PRESERVE: a unit the run created"
+        );
+        for u in [
+            "kubelet.service",
+            "systemd-networkd.service",
+            "nvmf-connect@x.service",
+            "run-other-fio.service",
+            "run-r1-",
+            "run-r1-../x",
+        ] {
+            let mut d = def();
+            d.created_units = vec![u.into()];
+            d.stop_units = vec![u.into()];
+            assert!(
+                validate_definition(&d).is_err(),
+                "DENY: `{u}` claimed as created by run r1"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_definition_fields_rejected() {
+        let mut v = serde_json::to_value(def()).unwrap();
+        v["thermal_abort_c"] = serde_json::json!(95);
+        assert!(
+            serde_json::from_value::<RunDefinition>(v).is_err(),
+            "no temperature limit field exists (D25)"
+        );
+    }
+
+    #[test]
+    fn smart_log_parse() {
+        let j = r#"{"critical_warning":0,"temperature":347,"warning_temp_time":578,"critical_comp_time":0,
+                    "thm_temp1_trans_count":86774,"thm_temp2_trans_count":20922,
+                    "thm_temp1_total_time":1056803,"thm_temp2_total_time":292610}"#;
+        let t = parse_smart_log(j).unwrap();
+        assert_eq!(
+            (t.t1_count, t.t2_count, t.warning_time),
+            (86774, 20922, 578)
+        );
+        assert!(
+            parse_smart_log(r#"{"critical_warning":0}"#).is_none(),
+            "a missing counter is not zero"
+        );
+    }
+
+    #[test]
+    fn nvme_rule_each_counter() {
+        let s = NvmeThermal {
+            t1_count: 10,
+            t2_count: 5,
+            t1_time: 100,
+            t2_time: 50,
+            warning_time: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            nvme_throttled(&s, &s, 30.0, 0.0),
+            None,
+            "unchanged counters are not a signal"
+        );
+        type Bump = fn(&mut NvmeThermal);
+        let cases: [(Bump, &str); 5] = [
+            (|t| t.t1_count += 1, "nvme-t1-transition"),
+            (|t| t.t2_count += 1, "nvme-t2-transition"),
+            (|t| t.t2_time += 1, "nvme-t2-time"),
+            (|t| t.warning_time += 1, "nvme-warning-temperature-time"),
+            (|t| t.critical_time += 1, "nvme-critical-temperature-time"),
+        ];
+        for (bump, name) in cases {
+            let mut n = s;
+            bump(&mut n);
+            assert_eq!(nvme_throttled(&s, &n, 30.0, 0.0), Some(name));
+        }
+        let mut n = s;
+        n.t1_time += 10;
+        assert_eq!(
+            nvme_throttled(&s, &n, 30.0, 0.0),
+            Some("nvme-t1-time-above-idle-baseline")
+        );
+        assert_eq!(
+            nvme_throttled(&s, &n, 30.0, 0.5),
+            None,
+            "within the idle baseline (0.5 s/s over 30 s)"
+        );
+    }
+
+    #[test]
+    fn klog_classes() {
+        let p = default_patterns();
+        assert_eq!(
+            klog_class(
+                "mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors with bit set 0 1",
+                &p
+            ),
+            KlogClass::Throttle
+        );
+        assert_eq!(
+            klog_class("nvme nvme0: I/O 12 QID 3 timeout, reset controller", &p),
+            KlogClass::NvmeReset
+        );
+        assert_eq!(
+            klog_class(
+                "mlx5_core 0000:03:00.0: print_health_info: syndrome 0x8",
+                &p
+            ),
+            KlogClass::Mlx5Fatal
+        );
+        assert_eq!(
+            klog_class("Out of memory: Killed process 1234 (fio)", &p),
+            KlogClass::Oom
+        );
+        assert_eq!(
+            klog_class("EXT4-fs (nvme0n1p2): mounted filesystem", &p),
+            KlogClass::Other
+        );
+        assert_eq!(
+            klog_class("mlx5_core: temp_warn", &[]),
+            KlogClass::Other,
+            "patterns come from the definition"
+        );
+    }
+
+    #[test]
+    fn cooling_and_cpufreq_signals() {
+        let none = vec![Cooling {
+            name: "cooling_device0".into(),
+            kind: "Processor".into(),
+            cur: 0,
+            max: 0,
+        }];
+        assert!(
+            cooling_signal(&none).is_none(),
+            "fsp01's max_state 0 devices cannot signal"
+        );
+        let on = vec![Cooling {
+            name: "cooling_device1".into(),
+            kind: "fan".into(),
+            cur: 1,
+            max: 3,
+        }];
+        assert!(cooling_signal(&on).is_some());
+        let idle_low = vec![CpuFreq {
+            cpu: "cpu0".into(),
+            cur_khz: 1_000,
+            max_khz: 2_000,
+            busy: 0.1,
+        }];
+        assert!(
+            cpufreq_signal(&idle_low).is_none(),
+            "a low clock at idle is not throttling"
+        );
+        let loaded_low = vec![CpuFreq {
+            cpu: "cpu0".into(),
+            cur_khz: 1_000,
+            max_khz: 2_000,
+            busy: 0.9,
+        }];
+        assert!(cpufreq_signal(&loaded_low).is_some());
+    }
+
+    #[test]
+    fn f32_thresholds() {
+        let mut d = def();
+        d.data_free_floor_pct = Some(5.0);
+        let ok = Pressure {
+            mem_available_kib: 2048,
+            psi_full_avg10: 0.0,
+            root_free_pct: 50.0,
+            data_free_pct: Some(50.0),
+        };
+        assert_eq!(f32_abort(&d, &ok), None);
+        let mut p = ok;
+        p.mem_available_kib = 10;
+        assert_eq!(f32_abort(&d, &p), Some("mem-available-below-floor"));
+        let mut p = ok;
+        p.psi_full_avg10 = 10.5;
+        assert_eq!(f32_abort(&d, &p), Some("psi-memory-full-above-threshold"));
+        let mut p = ok;
+        p.root_free_pct = 5.0;
+        assert_eq!(f32_abort(&d, &p), Some("root-free-below-floor"));
+        let mut p = ok;
+        p.data_free_pct = Some(4.0);
+        assert_eq!(f32_abort(&d, &p), Some("data-free-below-floor"));
+    }
+
+    #[test]
+    fn stale_after_two_seconds() {
+        assert!(!stale(10.0, 12.0));
+        assert!(stale(10.0, 12.1));
+    }
+
+    #[test]
+    fn pulled_back_is_labelled_throttled() {
+        let e = EndReason::PulledBack {
+            trigger: "nvme-t2-transition".into(),
+            source: "nvme-smart-log".into(),
+        };
+        assert_eq!(
+            GuardResult::labels_for(&e, &[]),
+            vec!["throttled".to_owned()]
+        );
+        assert!(GuardResult::labels_for(&EndReason::MaxDuration {}, &[]).is_empty());
+        let done = EndReason::Completed { exit_code: Some(0) };
+        assert_eq!(
+            GuardResult::labels_for(&done, &["kernel-thermal-message@kernel-log".to_owned()]),
+            vec!["throttled".to_owned()],
+            "on_throttle = label: a completed run that saw a signal is labelled"
+        );
+        assert!(GuardResult::labels_for(&done, &[]).is_empty());
+    }
+}

@@ -10,6 +10,16 @@ publish.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# Dev-dependencies only: the card-guard example (WP-M0-03 task 3, test tooling). `process` for the process-group
+# kill (a syscall, no exec, M0 V09), `mm` for mlockall, `fs` (workspace default) for statvfs.
+[dev-dependencies]
+rustix = { workspace = true, features = ["process", "mm"] }
+
+[[example]]
+name = "card-guard"
+path = "examples/card-guard/main.rs"
+test = true
+
 [lints]
 workspace = true
 

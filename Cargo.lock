@@ -1204,6 +1204,7 @@ version = "0.1.0"
 name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
 ]

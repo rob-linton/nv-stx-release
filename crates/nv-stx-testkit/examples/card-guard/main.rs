@@ -1,0 +1,1281 @@
+//! `card-guard`: the card-side run wrapper of WP-M0-03 task 3 (M0 plan §6.5; operator decision, 1 November 2026
+//! (D25)). Test tooling, built off card for aarch64 and copied to the run's scratch directory; never a product
+//! binary.
+//!
+//! `card-guard run --def <run.json>` spawns the workload in its own process group and samples once per second.
+//! Thermal run control is throttle-only: temperatures are recorded, a throttle signal pulls the run back (label
+//! `throttled`). NVMe loss or reset, mlx5 fatal errors, the F32 memory/disk/service triggers, a source stale for
+//! more than 2 s, a missed heartbeat on stdin and the definition's maximum duration stop the run. The process group
+//! is killed with a syscall (no exec, V09) before any unit is stopped. `result.json` and `samples.jsonl` go to the
+//! scratch directory; the result is also printed on stdout.
+//!
+//! `card-guard probe --def <run.json>` prints the card-side pre/post health probes (SEAM-01 §3.20 `ProbeRecord`).
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
+
+mod sys;
+
+use nv_stx_testkit::evidence::{ProbeRecord, ProbeResult};
+use nv_stx_testkit::guard::{
+    self, EndReason, GUARD_RESULT, GuardResult, KlogClass, NvmeThermal, OnThrottle, RunDefinition,
+    Sample,
+};
+use rustix::process::{Pid, Signal};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use sys::Root;
+
+/// Commands and filesystem root the guard uses; the defaults are the card's.
+#[derive(Debug, Clone)]
+struct Env {
+    root: Root,
+    journalctl: Vec<String>,
+    nvme_loop: Vec<String>,
+    devlink: Vec<String>,
+    systemctl_show: Vec<String>,
+    systemctl_stop: Vec<String>,
+    lock_memory: bool,
+}
+
+/// The privileged smart-log loop: `card-guard` cannot signal a root process, so the loop ends itself when the
+/// guard's read end of its stdout closes (the next write fails).
+const NVME_LOOP: &str =
+    "while :; do nvme smart-log -o json /dev/nvme0 || exit 3; echo -- || exit 4; sleep 1; done";
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+impl Env {
+    fn card(def: &RunDefinition) -> Self {
+        Env {
+            root: Root(PathBuf::from(def.fixture_root.as_deref().unwrap_or("/"))),
+            journalctl: strs(&[
+                "journalctl",
+                "-k",
+                "-f",
+                "-n",
+                "0",
+                "-o",
+                "cat",
+                "--no-pager",
+            ]),
+            nvme_loop: vec![
+                "sudo".into(),
+                "-n".into(),
+                "sh".into(),
+                "-c".into(),
+                NVME_LOOP.into(),
+            ],
+            devlink: strs(&["devlink", "-j", "health", "show"]),
+            systemctl_show: strs(&["systemctl", "show", "-p", "NRestarts,ActiveEnterTimestamp"]),
+            systemctl_stop: strs(&["sudo", "-n", "systemctl", "stop"]),
+            lock_memory: true,
+        }
+    }
+}
+
+enum Ev {
+    Klog(String),
+    KlogEnded,
+    Smart(Option<NvmeThermal>),
+    SmartEnded,
+    Heartbeat,
+    HeartbeatEof,
+}
+
+fn spawn_piped(cmd: &[String]) -> Option<Child> {
+    let (prog, args) = cmd.split_first()?;
+    Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn capture(cmd: &[String], extra: &[String]) -> Option<String> {
+    let (prog, args) = cmd.split_first()?;
+    let out = Command::new(prog)
+        .args(args)
+        .args(extra)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Kernel-log reader: one event per line, `KlogEnded` when journalctl exits.
+fn klog_thread(child: &mut Child, tx: Sender<Ev>, stop: Arc<AtomicBool>) {
+    let Some(out) = child.stdout.take() else {
+        let _ = tx.send(Ev::KlogEnded);
+        return;
+    };
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            match line {
+                Ok(l) => {
+                    if tx.send(Ev::Klog(l)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !stop.load(Ordering::SeqCst) {
+            let _ = tx.send(Ev::KlogEnded);
+        }
+    });
+}
+
+/// Smart-log reader. On `stop` it returns and drops the pipe, so the privileged loop's next write fails and it exits.
+fn smart_thread(child: &mut Child, tx: Sender<Ev>, stop: Arc<AtomicBool>) {
+    let Some(out) = child.stdout.take() else {
+        let _ = tx.send(Ev::SmartEnded);
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(out);
+        let mut buf = String::new();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => buf.push_str(&line),
+            }
+            while let Some(doc) = sys::take_smart_doc(&mut buf) {
+                if tx.send(Ev::Smart(doc)).is_err() {
+                    return;
+                }
+            }
+        }
+        if !stop.load(Ordering::SeqCst) {
+            let _ = tx.send(Ev::SmartEnded);
+        }
+    });
+}
+
+fn heartbeat_thread(hb: Box<dyn BufRead + Send>, tx: Sender<Ev>) {
+    std::thread::spawn(move || {
+        for line in hb.lines() {
+            if line.is_err() || tx.send(Ev::Heartbeat).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send(Ev::HeartbeatEof);
+    });
+}
+
+/// A D25 throttle signal. `Stop` pulls the run back; `Label` records the first occurrence of each trigger and keeps
+/// going, so a functional CT keeps its outcome and the run is only excluded from statistics.
+fn on_signal(
+    mode: OnThrottle,
+    seen: &mut Vec<String>,
+    trigger: String,
+    source: &str,
+) -> Option<EndReason> {
+    match mode {
+        OnThrottle::Stop => Some(EndReason::PulledBack {
+            trigger,
+            source: source.to_owned(),
+        }),
+        OnThrottle::Label => {
+            let k = format!("{trigger}@{source}");
+            if !seen.contains(&k) {
+                seen.push(k);
+            }
+            None
+        }
+    }
+}
+
+fn group_alive(pgid: Pid) -> bool {
+    !sys::group_members(pgid.as_raw_pid()).is_empty()
+}
+
+/// SIGTERM to the group, wait `grace`, SIGKILL; syscalls only, no exec (V09). Returns the survivors.
+fn stop_group(child: &mut Child, pgid: Pid, grace: Duration) -> Vec<u32> {
+    let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+    let wait = |d: Duration, child: &mut Child| {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            let _ = child.try_wait();
+            if !group_alive(pgid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    if !wait(grace, child) {
+        let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        wait(Duration::from_secs(2), child);
+    }
+    let _ = child.try_wait();
+    sys::group_members(pgid.as_raw_pid())
+}
+
+fn write_atomic(dir: &Path, name: &str, body: &str) -> std::io::Result<()> {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, dir.join(name))
+}
+
+struct Watch {
+    last_ok: f64,
+}
+
+/// Runs one guarded workload. `hb` is the heartbeat stream (stdin on the card).
+fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResult {
+    let out_dir = PathBuf::from(&def.out_dir);
+    let t0 = Instant::now();
+    let now = || t0.elapsed().as_secs_f64();
+    let mut result = GuardResult {
+        schema: GUARD_RESULT.to_owned(),
+        run_id: def.run_id.clone(),
+        end: EndReason::StartFailed {
+            reason: String::new(),
+        },
+        labels: Vec::new(),
+        duration_s: 0.0,
+        sources: BTreeMap::new(),
+        survivors: Vec::new(),
+        units_stopped: BTreeMap::new(),
+        memory_locked: false,
+        privileged_sampler_exited: None,
+        throttle_signals: Vec::new(),
+        fixture_root: def.fixture_root.clone(),
+        last_samples: Vec::new(),
+    };
+    let finish = |mut r: GuardResult, end: EndReason, d: f64| {
+        r.labels = GuardResult::labels_for(&end, &r.throttle_signals);
+        r.end = end;
+        r.duration_s = d;
+        if let Ok(body) = serde_json::to_string_pretty(&r) {
+            let _ = std::fs::create_dir_all(&out_dir);
+            let _ = write_atomic(&out_dir, "result.json", &body);
+        }
+        r
+    };
+    if let Err(e) = guard::validate_definition(def) {
+        return finish(
+            result,
+            EndReason::StartFailed {
+                reason: e.join("; "),
+            },
+            0.0,
+        );
+    }
+    if std::fs::create_dir_all(&out_dir).is_err() {
+        return finish(
+            result,
+            EndReason::StartFailed {
+                reason: "cannot create out_dir".into(),
+            },
+            0.0,
+        );
+    }
+    if env.lock_memory {
+        let lim = rustix::process::getrlimit(rustix::process::Resource::Memlock);
+        // Lock only with headroom: MCL_FUTURE under a small limit would make later allocations fail.
+        if lim.current.is_none_or(|c| c >= 256 << 20) {
+            result.memory_locked = rustix::mm::mlockall(
+                rustix::mm::MlockAllFlags::CURRENT | rustix::mm::MlockAllFlags::FUTURE,
+            )
+            .is_ok();
+        }
+    }
+    let r = &env.root;
+    // Abort before the workload starts when a required device is already missing (F09 (d)).
+    if !sys::nvme0_present(r) {
+        return finish(
+            result,
+            EndReason::Aborted {
+                trigger: "nvme0-missing".into(),
+                source: "sysfs".into(),
+            },
+            0.0,
+        );
+    }
+    if def.uses_data_disk && !sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default())
+    {
+        return finish(
+            result,
+            EndReason::Aborted {
+                trigger: "data-disk-missing".into(),
+                source: "sysfs".into(),
+            },
+            0.0,
+        );
+    }
+    let Some(_) = sys::pressure(r, def.data_mount.as_deref()) else {
+        return finish(
+            result,
+            EndReason::Aborted {
+                trigger: "source-unreadable".into(),
+                source: "pressure".into(),
+            },
+            0.0,
+        );
+    };
+    let src = &mut result.sources;
+    let cool0 = sys::cooling(r);
+    src.insert(
+        "cooling".into(),
+        match &cool0 {
+            None => "unreadable".into(),
+            Some(c) if c.is_empty() => "not-exposed".into(),
+            Some(c) if c.iter().all(|d| d.max == 0) => "cannot-signal".into(),
+            Some(_) => "ok".into(),
+        },
+    );
+    let mut cpu_prev = sys::cpu_times(r);
+    src.insert(
+        "cpufreq".into(),
+        if sys::cpufreq(r, &cpu_prev, &cpu_prev).is_empty() {
+            "not-exposed".into()
+        } else {
+            "ok".into()
+        },
+    );
+    src.insert(
+        "temperatures".into(),
+        if sys::temps(r).is_empty() {
+            "not-exposed".into()
+        } else {
+            "ok".into()
+        },
+    );
+    src.insert("pressure".into(), "ok".into());
+    let fw0 = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j));
+    src.insert(
+        "devlink".into(),
+        if fw0.is_some() {
+            "ok".into()
+        } else {
+            "unreadable".into()
+        },
+    );
+    let units0 = capture(&env.systemctl_show, &def.platform_units)
+        .and_then(|o| sys::unit_states(&o, &def.platform_units));
+    src.insert(
+        "units".into(),
+        if units0.is_some() {
+            "ok".into()
+        } else {
+            "unreadable".into()
+        },
+    );
+
+    let (tx, rx): (Sender<Ev>, Receiver<Ev>) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut klog = spawn_piped(&env.journalctl);
+    match &mut klog {
+        Some(c) => klog_thread(c, tx.clone(), stop.clone()),
+        None => {
+            return finish(
+                result,
+                EndReason::Aborted {
+                    trigger: "source-unreadable".into(),
+                    source: "kernel-log".into(),
+                },
+                0.0,
+            );
+        }
+    }
+    result.sources.insert("kernel-log".into(), "ok".into());
+    let mut smart = spawn_piped(&env.nvme_loop);
+    if let Some(c) = &mut smart {
+        smart_thread(c, tx.clone(), stop.clone());
+    }
+    // Wait up to 3 s for the first smart-log document: the throttle baseline.
+    let mut smart0: Option<NvmeThermal> = None;
+    let mut early = Vec::new();
+    let tw = Instant::now();
+    while smart.is_some() && smart0.is_none() && tw.elapsed() < Duration::from_secs(3) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ev::Smart(Some(t))) => smart0 = Some(t),
+            Ok(Ev::SmartEnded) => break,
+            Ok(e) => early.push(e),
+            Err(_) => {}
+        }
+    }
+    let smart_required = smart0.is_some();
+    result.sources.insert(
+        "nvme-smart-log".into(),
+        if smart_required {
+            "ok".into()
+        } else {
+            "unreadable".into()
+        },
+    );
+    heartbeat_thread(hb, tx.clone());
+    drop(tx);
+
+    // The workload, in its own process group.
+    let spawned = def.workload.split_first().and_then(|(p, a)| {
+        let so = std::fs::File::create(out_dir.join("workload.stdout")).ok()?;
+        let se = std::fs::File::create(out_dir.join("workload.stderr")).ok()?;
+        Command::new(p)
+            .args(a)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(so)
+            .stderr(se)
+            .spawn()
+            .ok()
+    });
+    let Some(mut child) = spawned else {
+        stop.store(true, Ordering::SeqCst);
+        return finish(
+            result,
+            EndReason::StartFailed {
+                reason: "workload spawn failed".into(),
+            },
+            0.0,
+        );
+    };
+    let pgid = Pid::from_child(&child);
+    let w0 = Instant::now();
+    let mut samples = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_dir.join("samples.jsonl"))
+        .ok();
+    let mut last: Vec<Sample> = Vec::new();
+    let mut last_hb = 0.0f64;
+    let mut smart_watch = Watch { last_ok: now() };
+    let mut dev_watch = Watch { last_ok: now() };
+    let mut unit_watch = Watch { last_ok: now() };
+    let mut pres_watch = Watch { last_ok: now() };
+    let mut smart_now = smart0;
+    let mut next_tick = 0.0f64;
+    let mut pending = early;
+    let mut throttle_signals: Vec<String> = Vec::new();
+    let end: EndReason = 'run: loop {
+        // Events first: aborts and throttle signals as they arrive.
+        let mut evs: Vec<Ev> = std::mem::take(&mut pending);
+        if let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
+            evs.push(e);
+            while let Ok(e) = rx.try_recv() {
+                evs.push(e);
+            }
+        }
+        for e in evs {
+            match e {
+                Ev::Klog(l) => match guard::klog_class(&l, &def.klog_throttle_patterns) {
+                    KlogClass::NvmeReset => {
+                        break 'run EndReason::Aborted {
+                            trigger: "nvme-reset-or-timeout".into(),
+                            source: "kernel-log".into(),
+                        };
+                    }
+                    KlogClass::Mlx5Fatal => {
+                        break 'run EndReason::Aborted {
+                            trigger: "mlx5-fatal".into(),
+                            source: "kernel-log".into(),
+                        };
+                    }
+                    KlogClass::Oom => {
+                        break 'run EndReason::Aborted {
+                            trigger: "oom-kill".into(),
+                            source: "kernel-log".into(),
+                        };
+                    }
+                    KlogClass::Throttle => {
+                        if let Some(e) = on_signal(
+                            def.on_throttle,
+                            &mut throttle_signals,
+                            "kernel-thermal-message".into(),
+                            "kernel-log",
+                        ) {
+                            break 'run e;
+                        }
+                    }
+                    KlogClass::Other => {}
+                },
+                Ev::KlogEnded => {
+                    break 'run EndReason::Aborted {
+                        trigger: "source-lost".into(),
+                        source: "kernel-log".into(),
+                    };
+                }
+                Ev::Smart(Some(t)) => {
+                    smart_watch.last_ok = now();
+                    smart_now = Some(t);
+                    if let (Some(s0), Some(t1)) = (&smart0, &smart_now)
+                        && let Some(trig) = guard::nvme_throttled(
+                            s0,
+                            t1,
+                            w0.elapsed().as_secs_f64(),
+                            def.nvme_t1_idle_rate,
+                        )
+                        && let Some(e) = on_signal(
+                            def.on_throttle,
+                            &mut throttle_signals,
+                            trig.into(),
+                            "nvme-smart-log",
+                        )
+                    {
+                        break 'run e;
+                    }
+                }
+                Ev::Smart(None) => {}
+                Ev::SmartEnded if smart_required => {
+                    break 'run EndReason::Aborted {
+                        trigger: "source-lost".into(),
+                        source: "nvme-smart-log".into(),
+                    };
+                }
+                Ev::SmartEnded => {}
+                Ev::Heartbeat => last_hb = w0.elapsed().as_secs_f64(),
+                Ev::HeartbeatEof => break 'run EndReason::HeartbeatLost {},
+            }
+        }
+        let t = w0.elapsed().as_secs_f64();
+        if t - last_hb > def.heartbeat_timeout_s as f64 {
+            break 'run EndReason::HeartbeatLost {};
+        }
+        if t >= def.max_duration_s as f64 {
+            break 'run EndReason::MaxDuration {};
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            break 'run EndReason::Completed {
+                exit_code: st.code(),
+            };
+        }
+        if t < next_tick {
+            continue;
+        }
+        next_tick = t + 1.0;
+        // One sample per second.
+        let tnow = now();
+        let mut s = Sample {
+            t_s: t,
+            temps_mc: sys::temps(r),
+            nvme: smart_now,
+            ..Default::default()
+        };
+        s.nvme0_present = sys::nvme0_present(r);
+        if !s.nvme0_present {
+            break 'run EndReason::Aborted {
+                trigger: "nvme0-missing".into(),
+                source: "sysfs".into(),
+            };
+        }
+        if def.uses_data_disk {
+            let p = sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default());
+            s.data_disk_present = Some(p);
+            if !p {
+                break 'run EndReason::Aborted {
+                    trigger: "data-disk-missing".into(),
+                    source: "sysfs".into(),
+                };
+            }
+        }
+        if let Some(p) = sys::pressure(r, def.data_mount.as_deref()) {
+            pres_watch.last_ok = tnow;
+            s.pressure = Some(p);
+            if let Some(trig) = guard::f32_abort(def, &p) {
+                break 'run EndReason::Aborted {
+                    trigger: trig.into(),
+                    source: "pressure".into(),
+                };
+            }
+        }
+        if let Some(c) = sys::cooling(r) {
+            if let Some(d) = guard::cooling_signal(&c)
+                && let Some(e) = on_signal(
+                    def.on_throttle,
+                    &mut throttle_signals,
+                    format!("cooling-device-active:{}", d.name),
+                    "cooling",
+                )
+            {
+                break 'run e;
+            }
+            s.cooling = c;
+        }
+        let cpu_now = sys::cpu_times(r);
+        s.cpufreq = sys::cpufreq(r, &cpu_prev, &cpu_now);
+        cpu_prev = cpu_now;
+        if let Some(f) = guard::cpufreq_signal(&s.cpufreq)
+            && let Some(e) = on_signal(
+                def.on_throttle,
+                &mut throttle_signals,
+                format!("cpufreq-below-max-under-load:{}", f.cpu),
+                "cpufreq",
+            )
+        {
+            break 'run e;
+        }
+        if let Some(fw) = fw0.as_ref()
+            && let Some(now_fw) = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j))
+        {
+            dev_watch.last_ok = tnow;
+            if now_fw.iter().any(|(k, v)| fw.get(k).is_some_and(|b| v > b)) {
+                break 'run EndReason::Aborted {
+                    trigger: "mlx5-fw-fatal-error".into(),
+                    source: "devlink".into(),
+                };
+            }
+            s.mlx5_fw_fatal = now_fw;
+        }
+        if let Some(u0) = units0.as_ref()
+            && let Some(u) = capture(&env.systemctl_show, &def.platform_units)
+                .and_then(|o| sys::unit_states(&o, &def.platform_units))
+        {
+            unit_watch.last_ok = tnow;
+            if let Some(k) = u
+                .iter()
+                .find(|(k, v)| u0.get(*k) != Some(*v))
+                .map(|(k, _)| k.clone())
+            {
+                break 'run EndReason::Aborted {
+                    trigger: format!("platform-unit-restarted:{k}"),
+                    source: "units".into(),
+                };
+            }
+            s.units = u;
+        }
+        // M0 F09 (e): a source readable at start and unsampled for more than 2 s aborts the run.
+        for (name, w, req) in [
+            ("nvme-smart-log", &smart_watch, smart_required),
+            ("devlink", &dev_watch, fw0.is_some()),
+            ("units", &unit_watch, units0.is_some()),
+            ("pressure", &pres_watch, true),
+        ] {
+            if req && guard::stale(w.last_ok, tnow) {
+                break 'run EndReason::Aborted {
+                    trigger: "source-stale".into(),
+                    source: name.into(),
+                };
+            }
+        }
+        if let Some(f) = samples.as_mut()
+            && let Ok(line) = serde_json::to_string(&s)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        last.push(s);
+        if last.len() > 5 {
+            last.remove(0);
+        }
+    };
+    let duration = w0.elapsed().as_secs_f64();
+    result.survivors = stop_group(&mut child, pgid, Duration::from_secs(def.grace_s));
+    for u in &def.stop_units {
+        let ok = env
+            .systemctl_stop
+            .split_first()
+            .and_then(|(p, a)| {
+                Command::new(p)
+                    .args(a)
+                    .arg(u)
+                    .stdin(Stdio::null())
+                    .status()
+                    .ok()
+            })
+            .map(|s| {
+                if s.success() {
+                    "stopped".to_owned()
+                } else {
+                    format!("failed:{s}")
+                }
+            })
+            .unwrap_or_else(|| "not-run".to_owned());
+        result.units_stopped.insert(u.clone(), ok);
+    }
+    // Stop the samplers: the kernel-log reader is ours to kill; the privileged loop must end by itself.
+    stop.store(true, Ordering::SeqCst);
+    if let Some(mut k) = klog {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+    if let Some(mut c) = smart {
+        drop(rx);
+        let t = Instant::now();
+        let mut exited = false;
+        while t.elapsed() < Duration::from_secs(4) {
+            if let Ok(Some(_)) = c.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        result.privileged_sampler_exited = Some(exited);
+    }
+    result.last_samples = last;
+    result.throttle_signals = throttle_signals;
+    finish(result, end, duration)
+}
+
+/// Card-side pre/post health probes (WP-M0-03 task 2). Temperature is not a probe any more (D25).
+fn probes(def: &RunDefinition, env: &Env) -> Vec<ProbeRecord> {
+    let r = &env.root;
+    let mut v = Vec::new();
+    let mut add = |name: &str, ok: bool, why: String| {
+        v.push(ProbeRecord {
+            name: name.to_owned(),
+            result: if ok {
+                ProbeResult::Healthy {}
+            } else {
+                ProbeResult::Unhealthy { reason: why }
+            },
+        });
+    };
+    add(
+        "boot-nvme-present",
+        sys::nvme0_present(r),
+        "nvme0 or nvme0n1 missing".into(),
+    );
+    if def.uses_data_disk {
+        add(
+            "data-disk-present",
+            sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default()),
+            "NVMe-oF controller with the run's NQN missing".into(),
+        );
+    }
+    match sys::pressure(r, def.data_mount.as_deref()) {
+        Some(p) => {
+            add(
+                "mem-headroom",
+                p.mem_available_kib >= def.mem_floor_kib,
+                format!("MemAvailable {} KiB", p.mem_available_kib),
+            );
+            add(
+                "psi-memory",
+                p.psi_full_avg10 <= def.psi_full_avg10_max,
+                format!("full avg10 {}", p.psi_full_avg10),
+            );
+            add(
+                "root-free",
+                p.root_free_pct >= def.root_free_floor_pct,
+                format!("{:.1} % free", p.root_free_pct),
+            );
+            if let (Some(f), Some(floor)) = (p.data_free_pct, def.data_free_floor_pct) {
+                add("data-free", f >= floor, format!("{f:.1} % free"));
+            }
+        }
+        None => add(
+            "pressure-readable",
+            false,
+            "meminfo or PSI unreadable".into(),
+        ),
+    }
+    let units = capture(&env.systemctl_show, &def.platform_units)
+        .and_then(|o| sys::unit_states(&o, &def.platform_units));
+    add(
+        "platform-units",
+        units.is_some(),
+        "systemctl show failed".into(),
+    );
+    let klog_ok = env.journalctl.split_first().is_some_and(|(p, _)| {
+        Command::new(p)
+            .args(["-k", "-n", "1", "--no-pager", "-q"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    add(
+        "kernel-log-readable",
+        klog_ok,
+        "journalctl -k failed".into(),
+    );
+    let smart_ok = spawn_piped(&env.nvme_loop).is_some_and(|mut c| {
+        let mut buf = String::new();
+        let got = c.stdout.take().map(|o| {
+            let mut r = BufReader::new(o);
+            let mut doc = None;
+            let t = Instant::now();
+            while doc.is_none() && t.elapsed() < Duration::from_secs(3) {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 {
+                    break;
+                }
+                buf.push_str(&l);
+                doc = sys::take_smart_doc(&mut buf);
+            }
+            doc.flatten().is_some()
+        });
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(4) && !matches!(c.try_wait(), Ok(Some(_))) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        got.unwrap_or(false)
+    });
+    add(
+        "nvme-smart-readable",
+        smart_ok,
+        "nvme smart-log unreadable".into(),
+    );
+    let strays: Vec<u32> = sys::procs_matching("nvme smart-log -o json /dev/nvme0")
+        .into_iter()
+        .chain(sys::procs_matching(&def.out_dir))
+        .collect();
+    add(
+        "no-stray-processes",
+        strays.is_empty(),
+        format!("stray PIDs {strays:?}"),
+    );
+    v
+}
+
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let usage = || {
+        eprintln!("usage: card-guard run|probe --def <run.json>");
+        ExitCode::from(2)
+    };
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(cmd), Some(flag), Some(path)) = (args.get(1), args.get(2), args.get(3)) else {
+        return usage();
+    };
+    if flag != "--def" {
+        return usage();
+    }
+    let def: RunDefinition = match std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+    {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("card-guard: definition: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let env = Env::card(&def);
+    let out = match cmd.as_str() {
+        "run" => {
+            serde_json::to_string(&run(&def, &env, Box::new(BufReader::new(std::io::stdin()))))
+        }
+        "probe" => serde_json::to_string(&probes(&def, &env)),
+        _ => return usage(),
+    };
+    match out {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("card-guard: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// A heartbeat stream for tests: a line every `every`, then EOF after `count` lines (`None` = never ends).
+#[cfg(test)]
+struct Ticker {
+    every: Duration,
+    count: Option<usize>,
+    pending: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Read for Ticker {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.count {
+                Some(0) => return Ok(0),
+                Some(ref mut n) => *n -= 1,
+                None => {}
+            }
+            std::thread::sleep(self.every);
+            self.pending = b"hb\n".to_vec();
+        }
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const SMART: &str = r#"{"critical_warning":0,"warning_temp_time":578,"critical_comp_time":0,"thm_temp1_trans_count":86774,"thm_temp2_trans_count":20922,"thm_temp1_total_time":1056803,"thm_temp2_total_time":292610}"#;
+
+    struct Fx {
+        dir: PathBuf,
+    }
+
+    impl Fx {
+        /// A fixture card: nvme0, meminfo, PSI, one hwmon sensor at `temp_mc`, one cooling device that cannot signal.
+        fn new(name: &str, temp_mc: i64) -> Fx {
+            let dir =
+                std::env::temp_dir().join(format!("card-guard-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let w = |p: &str, s: &str| {
+                let f = dir.join(p);
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(f, s).unwrap();
+            };
+            w("sys/class/nvme/nvme0/subsysnqn", "nqn.local.boot\n");
+            w("dev/nvme0n1", "");
+            w(
+                "sys/class/nvme/nvme1/subsysnqn",
+                "nqn.2026-07.example.invalid.bf3:kingston1tb\n",
+            );
+            w("sys/class/nvme/nvme1/state", "live\n");
+            w(
+                "proc/meminfo",
+                "MemTotal: 32000000 kB\nMemAvailable: 20000000 kB\n",
+            );
+            w(
+                "proc/pressure/memory",
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+            );
+            w("sys/class/hwmon/hwmon2/name", "mlx5\n");
+            w("sys/class/hwmon/hwmon2/temp1_label", "asic\n");
+            w(
+                "sys/class/hwmon/hwmon2/temp1_input",
+                &format!("{temp_mc}\n"),
+            );
+            w("sys/class/thermal/cooling_device0/type", "Processor\n");
+            w("sys/class/thermal/cooling_device0/cur_state", "0\n");
+            w("sys/class/thermal/cooling_device0/max_state", "0\n");
+            fs::create_dir_all(dir.join("out")).unwrap();
+            Fx { dir }
+        }
+        fn script(&self, name: &str, body: &str) -> Vec<String> {
+            let p = self.dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            vec!["/bin/sh".into(), p.to_string_lossy().into_owned()]
+        }
+        fn def(&self, workload: &[&str], max: u64) -> RunDefinition {
+            serde_json::from_value(serde_json::json!({
+                "schema": guard::RUN_DEFINITION, "run_id": "fx", "workload": workload,
+                "out_dir": self.dir.join("out"), "max_duration_s": max, "heartbeat_timeout_s": 5, "grace_s": 1,
+                "mem_floor_kib": 1024, "root_free_floor_pct": 0.0, "fixture_root": self.dir,
+                "platform_units": ["ssh"]
+            }))
+            .unwrap()
+        }
+        /// Env with quiet fake sources: an empty kernel log, steady smart-log counters, healthy devlink and units.
+        fn env(&self) -> Env {
+            Env {
+                root: Root(self.dir.clone()),
+                journalctl: self.script("klog", "exec sleep 600"),
+                nvme_loop: self.script(
+                    "smart",
+                    &format!(
+                        "while :; do echo '{SMART}' || exit 3; echo -- || exit 4; sleep 0.3; done"
+                    ),
+                ),
+                devlink: self.script(
+                    "devlink",
+                    r#"echo '{"health":{"pci/0000:03:00.0":[{"reporter":"fw_fatal","error":0}]}}'"#,
+                ),
+                systemctl_show: self
+                    .script("sysshow", "echo NRestarts=0; echo ActiveEnterTimestamp=t0"),
+                systemctl_stop: self.script("sysstop", "exit 0"),
+                lock_memory: false,
+            }
+        }
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn hb() -> Box<dyn BufRead + Send> {
+        Box::new(BufReader::new(Ticker {
+            every: Duration::from_millis(300),
+            count: None,
+            pending: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn f09_a_kernel_thermal_message_pulls_back_paired_with_clean_run() {
+        let fx = Fx::new("a", 88_000);
+        let mut env = fx.env();
+        env.journalctl = fx.script("klog-hot", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors with bit set 0 1'; exec sleep 600");
+        let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::PulledBack {
+                trigger: "kernel-thermal-message".into(),
+                source: "kernel-log".into()
+            },
+            "{r:?}"
+        );
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
+        assert!(r.survivors.is_empty());
+        let r = run(&fx.def(&["sleep", "2"], 30), &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert!(r.labels.is_empty());
+    }
+
+    #[test]
+    fn on_throttle_label_keeps_a_functional_run_going_and_labels_it() {
+        // The #47 owner re-review: a throttled functional run keeps going and keeps its outcome.
+        let fx = Fx::new("l", 88_000);
+        let mut env = fx.env();
+        env.journalctl = fx.script("klog-hot-l", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors'; exec sleep 600");
+        let mut d = fx.def(&["sleep", "3"], 30);
+        d.on_throttle = OnThrottle::Label;
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: keeps going: {r:?}"
+        );
+        assert_eq!(
+            r.labels,
+            vec!["throttled".to_owned()],
+            "and is labelled for the statistics exclusion"
+        );
+        assert_eq!(
+            r.throttle_signals,
+            vec!["kernel-thermal-message@kernel-log".to_owned()]
+        );
+        // DENY: the default (stop) pulls the same run back.
+        let r = run(&fx.def(&["sleep", "3"], 30), &env, hb());
+        assert!(matches!(r.end, EndReason::PulledBack { .. }), "{r:?}");
+    }
+
+    #[test]
+    fn f09_b_nvme_counter_pulls_back_and_temperature_alone_never_does() {
+        let fx = Fx::new("b", 99_000); // above every old limit (BMC 96/91 °C, D3 interim 95 °C)
+        let mut env = fx.env();
+        let hot = SMART.replace("20922", "20923");
+        env.nvme_loop = fx.script("smart-t2", &format!("echo '{SMART}'; echo --; sleep 1; while :; do echo '{hot}' || exit 3; echo -- || exit 4; sleep 0.3; done"));
+        let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::PulledBack {
+                trigger: "nvme-t2-transition".into(),
+                source: "nvme-smart-log".into()
+            },
+            "{r:?}"
+        );
+        let r = run(&fx.def(&["sleep", "3"], 30), &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE, 99 °C with no throttle signal (D25): {r:?}"
+        );
+        assert!(
+            r.last_samples
+                .iter()
+                .any(|s| s.temps_mc.values().any(|t| *t == 99_000)),
+            "temperatures are recorded"
+        );
+    }
+
+    #[test]
+    fn f09_c_kernel_nvme_reset_aborts() {
+        let fx = Fx::new("c", 80_000);
+        let mut env = fx.env();
+        env.journalctl = fx.script(
+            "klog-reset",
+            "sleep 1; echo 'nvme nvme0: I/O 12 QID 3 timeout, reset controller'; exec sleep 600",
+        );
+        let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "nvme-reset-or-timeout".into(),
+                source: "kernel-log".into()
+            },
+            "{r:?}"
+        );
+        assert!(r.labels.is_empty(), "an abort is not a pull-back");
+    }
+
+    #[test]
+    fn f09_d_missing_devices_abort() {
+        let fx = Fx::new("d", 80_000);
+        let mut d = fx.def(&["sleep", "2"], 30);
+        d.uses_data_disk = true;
+        d.data_nqn = Some("nqn.2026-07.example.invalid.bf3:kingston1tb".into());
+        let r = run(&d, &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: both devices present: {r:?}"
+        );
+        d.data_nqn = Some("nqn.other".into());
+        let r = run(&d, &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "data-disk-missing".into(),
+                source: "sysfs".into()
+            }
+        );
+        fs::remove_dir_all(fx.dir.join("sys/class/nvme/nvme0")).unwrap();
+        let r = run(&fx.def(&["sleep", "2"], 30), &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "nvme0-missing".into(),
+                source: "sysfs".into()
+            }
+        );
+    }
+
+    #[test]
+    fn f09_e_stale_source_aborts_within_four_seconds() {
+        let fx = Fx::new("e", 80_000);
+        let mut env = fx.env();
+        env.nvme_loop = fx.script("smart-once", &format!("echo '{SMART}'; echo --; sleep 8"));
+        let t = Instant::now();
+        let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-stale".into(),
+                source: "nvme-smart-log".into()
+            },
+            "{r:?}"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(8),
+            "stale after > 2 s, well before the 30 s workload"
+        );
+    }
+
+    #[test]
+    fn f08_max_duration_kills_the_whole_group() {
+        let fx = Fx::new("f", 80_000);
+        let r = run(
+            &fx.def(&["/bin/sh", "-c", "sleep 100 & sleep 100"], 2),
+            &fx.env(),
+            hb(),
+        );
+        assert_eq!(r.end, EndReason::MaxDuration {}, "{r:?}");
+        assert!(
+            r.survivors.is_empty(),
+            "no process of the group survives: {:?}",
+            r.survivors
+        );
+        assert!((2.0..6.0).contains(&r.duration_s), "{}", r.duration_s);
+    }
+
+    #[test]
+    fn f08_heartbeat_eof_kills_and_heartbeats_keep_it_running() {
+        let fx = Fx::new("h", 80_000);
+        let eof: Box<dyn BufRead + Send> = Box::new(BufReader::new(Ticker {
+            every: Duration::from_millis(10),
+            count: Some(0),
+            pending: Vec::new(),
+        }));
+        let r = run(&fx.def(&["sleep", "30"], 30), &fx.env(), eof);
+        assert_eq!(r.end, EndReason::HeartbeatLost {}, "{r:?}");
+        let r = run(&fx.def(&["sleep", "2"], 30), &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+    }
+
+    #[test]
+    fn privileged_sampler_ends_itself_after_the_guard() {
+        let fx = Fx::new("p", 80_000);
+        let r = run(&fx.def(&["sleep", "1"], 30), &fx.env(), hb());
+        assert_eq!(
+            r.privileged_sampler_exited,
+            Some(true),
+            "the loop exits on its broken pipe: {r:?}"
+        );
+    }
+
+    #[test]
+    fn result_and_samples_written_and_fixture_marked() {
+        let fx = Fx::new("w", 80_000);
+        let r = run(&fx.def(&["sleep", "2"], 30), &fx.env(), hb());
+        let body = fs::read_to_string(fx.dir.join("out/result.json")).unwrap();
+        let back: GuardResult = serde_json::from_str(&body).unwrap();
+        // Field-wise: f64 samples may differ in the last bit through JSON.
+        assert_eq!(
+            (&back.end, &back.labels, &back.sources, &back.survivors),
+            (&r.end, &r.labels, &r.sources, &r.survivors)
+        );
+        assert_eq!(back.last_samples.len(), r.last_samples.len());
+        assert!(back.fixture_root.is_some(), "a fixture run is marked");
+        assert_eq!(
+            back.sources.get("cooling").map(String::as_str),
+            Some("cannot-signal")
+        );
+        assert_eq!(
+            back.sources.get("cpufreq").map(String::as_str),
+            Some("not-exposed")
+        );
+        assert!(
+            fs::read_to_string(fx.dir.join("out/samples.jsonl"))
+                .unwrap()
+                .lines()
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn bad_definition_never_starts() {
+        let fx = Fx::new("x", 80_000);
+        let mut d = fx.def(&["sleep", "1"], 30);
+        d.stop_units = vec!["ovs-vswitchd.service".into()];
+        let r = run(&d, &fx.env(), hb());
+        assert!(matches!(r.end, EndReason::StartFailed { .. }), "{r:?}");
+    }
+
+    #[test]
+    fn probes_report_each_check() {
+        let fx = Fx::new("q", 80_000);
+        let mut env = fx.env();
+        env.journalctl = vec!["/bin/true".into()];
+        let p = probes(&fx.def(&["sleep", "1"], 30), &env);
+        let get = |n: &str| p.iter().find(|x| x.name == n).map(|x| x.result.clone());
+        assert_eq!(get("boot-nvme-present"), Some(ProbeResult::Healthy {}));
+        assert_eq!(
+            get("nvme-smart-readable"),
+            Some(ProbeResult::Healthy {}),
+            "{p:?}"
+        );
+        assert_eq!(get("kernel-log-readable"), Some(ProbeResult::Healthy {}));
+        assert!(
+            p.iter().all(|x| x.name != "thermal-below-limit"),
+            "no temperature probe (D25)"
+        );
+        fs::remove_file(fx.dir.join("dev/nvme0n1")).unwrap();
+        let p = probes(&fx.def(&["sleep", "1"], 30), &env);
+        assert!(
+            matches!(p[0].result, ProbeResult::Unhealthy { .. }),
+            "DENY: nvme0 namespace gone"
+        );
+    }
+}
