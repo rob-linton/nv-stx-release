@@ -20,6 +20,10 @@ crates = [
   # pinned in [workspace.dependencies], not yet in Cargo.lock: nv-stx-kms-core consensus/state (OD-KMS-02) and the
   # async runtime (OD-WS-11); their transitive crates are classified by the PR that adds them to the graph
   "openraft", "redb", "tokio",
+  # safe Linux syscall wrappers (fallocate, pwritev2/RWF_DSYNC, O_DIRECT, statvfs): WP-M0-11/-12 test tooling today
+  # (dev-dependencies of CP-014 and CP-019), CP-014 itself later; linux_raw backend on Linux, so `libc` and `errno`
+  # are not linked there; the windows crates are lockfile-only on our targets
+  "rustix", "bitflags", "linux-raw-sys", "errno", "windows-sys", "windows-link",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -36,8 +40,8 @@ crates = [
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
-crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "serde", "serde_core",
-          "serde_json", "zmij"]
+crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "rustix", "serde",
+          "serde_core", "serde_json", "zmij"]
 
 [proc-macros]
 crates = ["serde_derive"]

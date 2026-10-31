@@ -1,0 +1,253 @@
+//! Single-member TiKV/PD configuration rendering with every capacity set explicitly
+//! (`tests/benchmarks/m0/tikv-pd-METHOD.md` §3.3; SEAM-03 §8 starting preset; SEAM-19 presets own the values).
+
+use std::fmt::Write as _;
+
+/// Starting values [PROPOSED] from the method §3.3; tuned by the WP-M0-11 task 2 measurements.
+#[derive(Clone, Debug)]
+pub(crate) struct FitConfig {
+    /// Directory that holds `nv-stx-meta/{pd,tikv}` (on fsp01: `/mnt/kingston1tb`, SEAM-19 §3.26).
+    pub(crate) data_root: String,
+    pub(crate) pd_client_port: u16,
+    pub(crate) pd_peer_port: u16,
+    pub(crate) tikv_port: u16,
+    pub(crate) tikv_status_port: u16,
+    pub(crate) memory_usage_limit: String,
+    pub(crate) block_cache: String,
+    pub(crate) reserve_space: String,
+    pub(crate) reserve_raft_space: String,
+    pub(crate) raft_engine_memory_limit: String,
+    pub(crate) end_point_memory_quota: String,
+    pub(crate) grpc_concurrency: u32,
+    pub(crate) readpool_max_threads: u32,
+    pub(crate) scheduler_pool: u32,
+    pub(crate) max_open_files: u32,
+    pub(crate) max_total_wal: String,
+    pub(crate) pd_quota_backend: String,
+}
+
+impl FitConfig {
+    pub(crate) fn starting(data_root: &str) -> Self {
+        Self {
+            data_root: data_root.trim_end_matches('/').to_string(),
+            pd_client_port: 2379,
+            pd_peer_port: 2380,
+            tikv_port: 20160,
+            tikv_status_port: 20180,
+            memory_usage_limit: "6GiB".into(),
+            block_cache: "2GiB".into(),
+            reserve_space: "5GiB".into(),
+            reserve_raft_space: "1GiB".into(),
+            raft_engine_memory_limit: "512MiB".into(),
+            end_point_memory_quota: "256MiB".into(),
+            grpc_concurrency: 2,
+            readpool_max_threads: 4,
+            scheduler_pool: 2,
+            max_open_files: 4096,
+            max_total_wal: "1GiB".into(),
+            pd_quota_backend: "8GiB".into(),
+        }
+    }
+
+    pub(crate) fn pd_dir(&self) -> String {
+        format!("{}/nv-stx-meta/pd", self.data_root)
+    }
+
+    pub(crate) fn tikv_dir(&self) -> String {
+        format!("{}/nv-stx-meta/tikv", self.data_root)
+    }
+
+    /// Sum of the RocksDB file-handle budgets; the unit's `LimitNOFILE` must exceed it (method §3.1 item 8).
+    pub(crate) fn open_files_needed(&self) -> u64 {
+        u64::from(self.max_open_files) * 2 + 1024
+    }
+
+    /// PD configuration. Every listener on 127.0.0.1 (SEAM-12 port table check is the caller's).
+    pub(crate) fn render_pd(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "name = \"pd-m0\"");
+        let _ = writeln!(s, "data-dir = \"{}\"", self.pd_dir());
+        let _ = writeln!(
+            s,
+            "client-urls = \"http://127.0.0.1:{}\"",
+            self.pd_client_port
+        );
+        let _ = writeln!(s, "peer-urls = \"http://127.0.0.1:{}\"", self.pd_peer_port);
+        let _ = writeln!(
+            s,
+            "initial-cluster = \"pd-m0=http://127.0.0.1:{}\"",
+            self.pd_peer_port
+        );
+        let _ = writeln!(s, "quota-backend-bytes = \"{}\"", self.pd_quota_backend);
+        let _ = writeln!(s, "\n[replication]\nmax-replicas = 1");
+        s
+    }
+
+    /// TiKV configuration with the host-derived defaults pinned (method §3.3).
+    pub(crate) fn render_tikv(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "memory-usage-limit = \"{}\"", self.memory_usage_limit);
+        let _ = writeln!(s, "\n[server]");
+        let _ = writeln!(s, "addr = \"127.0.0.1:{}\"", self.tikv_port);
+        let _ = writeln!(s, "status-addr = \"127.0.0.1:{}\"", self.tikv_status_port);
+        let _ = writeln!(s, "grpc-concurrency = {}", self.grpc_concurrency);
+        let _ = writeln!(
+            s,
+            "end-point-memory-quota = \"{}\"",
+            self.end_point_memory_quota
+        );
+        let _ = writeln!(
+            s,
+            "\n[pd]\nendpoints = [\"127.0.0.1:{}\"]",
+            self.pd_client_port
+        );
+        let _ = writeln!(s, "\n[storage]");
+        let _ = writeln!(s, "data-dir = \"{}\"", self.tikv_dir());
+        let _ = writeln!(s, "reserve-space = \"{}\"", self.reserve_space);
+        let _ = writeln!(s, "reserve-raft-space = \"{}\"", self.reserve_raft_space);
+        let _ = writeln!(s, "scheduler-worker-pool-size = {}", self.scheduler_pool);
+        let _ = writeln!(
+            s,
+            "\n[storage.block-cache]\ncapacity = \"{}\"",
+            self.block_cache
+        );
+        let _ = writeln!(
+            s,
+            "\n[readpool.unified]\nmax-thread-count = {}",
+            self.readpool_max_threads
+        );
+        let _ = writeln!(s, "\n[rocksdb]\nmax-open-files = {}", self.max_open_files);
+        let _ = writeln!(s, "max-total-wal-size = \"{}\"", self.max_total_wal);
+        let _ = writeln!(s, "\n[raftdb]\nmax-open-files = {}", self.max_open_files);
+        let _ = writeln!(s, "\n[raft-engine]\nenable = true");
+        let _ = writeln!(s, "memory-limit = \"{}\"", self.raft_engine_memory_limit);
+        let _ = writeln!(s, "\n[log-backup]\nenable = false");
+        s
+    }
+}
+
+/// Every key the card configuration must set explicitly, as `(table, key)`; `""` is the root table.
+pub(crate) const TIKV_REQUIRED: &[(&str, &str)] = &[
+    ("", "memory-usage-limit"),
+    ("server", "addr"),
+    ("server", "status-addr"),
+    ("server", "grpc-concurrency"),
+    ("server", "end-point-memory-quota"),
+    ("pd", "endpoints"),
+    ("storage", "data-dir"),
+    ("storage", "reserve-space"),
+    ("storage", "reserve-raft-space"),
+    ("storage", "scheduler-worker-pool-size"),
+    ("storage.block-cache", "capacity"),
+    ("readpool.unified", "max-thread-count"),
+    ("rocksdb", "max-open-files"),
+    ("rocksdb", "max-total-wal-size"),
+    ("raftdb", "max-open-files"),
+    ("raft-engine", "memory-limit"),
+    ("log-backup", "enable"),
+];
+
+pub(crate) const PD_REQUIRED: &[(&str, &str)] = &[
+    ("", "data-dir"),
+    ("", "client-urls"),
+    ("", "peer-urls"),
+    ("", "quota-backend-bytes"),
+    ("replication", "max-replicas"),
+];
+
+/// Returns the `(table, key)` pairs from `required` that `toml_text` does not set (fail closed: any missing key).
+pub(crate) fn missing_keys(toml_text: &str, required: &[(&str, &str)]) -> Vec<String> {
+    let mut table = String::new();
+    let mut present: Vec<(String, String)> = Vec::new();
+    for line in toml_text.lines().map(str::trim) {
+        if let Some(t) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            table = t.trim().to_string();
+        } else if let Some((k, _)) = line.split_once('=') {
+            present.push((table.clone(), k.trim().to_string()));
+        }
+    }
+    required
+        .iter()
+        .filter(|(t, k)| !present.iter().any(|(pt, pk)| pt == t && pk == k))
+        .map(|(t, k)| {
+            if t.is_empty() {
+                (*k).to_string()
+            } else {
+                format!("{t}.{k}")
+            }
+        })
+        .collect()
+}
+
+/// Judges `--config-check` output. TiKV rejects unknown keys itself (non-zero exit); PD exits 0 and only logs
+/// `Config contains undefined item`, so any such line is a failure (method §2.1 step 4).
+pub(crate) fn config_check_ok(exit_ok: bool, output: &str) -> Result<(), String> {
+    if !exit_ok {
+        return Err(format!(
+            "config check exited non-zero: {}",
+            first_line(output)
+        ));
+    }
+    if let Some(l) = output
+        .lines()
+        .find(|l| l.contains("undefined item") || l.contains("unknown configuration"))
+    {
+        return Err(format!("config check reported an unknown key: {l}"));
+    }
+    if !output.contains("config check successful") {
+        return Err("config check did not report success".into());
+    }
+    Ok(())
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendered_configs_set_every_required_key() {
+        let c = FitConfig::starting("/mnt/kingston1tb/");
+        assert!(missing_keys(&c.render_tikv(), TIKV_REQUIRED).is_empty());
+        assert!(missing_keys(&c.render_pd(), PD_REQUIRED).is_empty());
+        assert_eq!(c.tikv_dir(), "/mnt/kingston1tb/nv-stx-meta/tikv");
+        assert!(c.render_pd().contains("127.0.0.1:2379"));
+    }
+
+    #[test]
+    fn completeness_check_can_fail() {
+        let c = FitConfig::starting("/x");
+        let without = c
+            .render_tikv()
+            .lines()
+            .filter(|l| !l.starts_with("memory-limit"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            missing_keys(&without, TIKV_REQUIRED),
+            vec!["raft-engine.memory-limit".to_string()]
+        );
+        // the same key name under another table does not count
+        assert_eq!(
+            missing_keys("[server]\ndata-dir = 1\n", &[("storage", "data-dir")]),
+            vec!["storage.data-dir"]
+        );
+    }
+
+    #[test]
+    fn config_check_judgement() {
+        assert!(config_check_ok(true, "config check successful\n").is_ok());
+        assert!(
+            config_check_ok(
+                true,
+                "Config contains undefined item: x\nconfig check successful"
+            )
+            .is_err()
+        );
+        assert!(config_check_ok(false, "unknown configuration options: storage.x").is_err());
+        assert!(config_check_ok(true, "").is_err());
+    }
+}

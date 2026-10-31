@@ -1,0 +1,713 @@
+//! `xfs-durability-probe`: WP-M0-12 task 1 durable-I/O probe (test tooling, never a product binary; §9.2.5).
+//! Method: `tests/benchmarks/m0/xfs-METHOD.md` §2. One invocation measures one matrix cell.
+//!
+//! Every variant runs the SEAM-04 §3.15 write path: store-owned aligned buffer, CRC32C over the payload, prefix and
+//! trailer (a **stand-in** of the right sizes until the `nv-stx-format` v1 codecs land), `fallocate` preallocation
+//! (4 MiB doubling to 64 MiB), whole-span writes, group commit, receipt. A durable latency is taken only after the
+//! covering barrier returned success. Output is JSON, not a SEAM-01 `RunRecord` (WP-M0-03). Results from
+//! `/mnt/kingston1tb` are development storage evidence only (D24); `--allow-offcard-dir` results are off-card.
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on its own streams
+
+mod logic;
+
+use logic::{Aligned, Commit, Crc32c, percentile, round_up};
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::IoSlice;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const CARD_DATA_MOUNT: &str = "/mnt/kingston1tb";
+const BLOCK: u64 = 4096;
+const PREFIX: u64 = 64; // stand-in for the SEAM-04 §3.8 record prefix
+const TRAILER: u64 = 32; // stand-in for the SEAM-04 §3.8 trailer
+const PREALLOC_MIN: u64 = 4 << 20;
+const PREALLOC_MAX: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variant {
+    BufPool,
+    DirectPool,
+    DsyncWrite,
+    NosyncReference,
+}
+
+impl Variant {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "buf-pool" => Self::BufPool,
+            "direct-pool" => Self::DirectPool,
+            "dsync-write" => Self::DsyncWrite,
+            "nosync-reference" => Self::NosyncReference,
+            _ => return None,
+        })
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::BufPool => "buf-pool",
+            Self::DirectPool => "direct-pool",
+            Self::DsyncWrite => "dsync-write",
+            Self::NosyncReference => "nosync-reference",
+        }
+    }
+    fn barrier(self) -> &'static str {
+        match self {
+            Self::BufPool | Self::DirectPool => {
+                "fdatasync(segment) per group; header fdatasync + fsync(lane dir) per new segment"
+            }
+            Self::DsyncWrite => {
+                "pwritev2(RWF_DSYNC) per span; header fdatasync + fsync(lane dir) per new segment"
+            }
+            Self::NosyncReference => "none (non-durable reference, never a durable result)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Opts {
+    dir: PathBuf,
+    expected_source: String,
+    variant: Variant,
+    lanes: u32,
+    record_bytes: u64,
+    window: Duration,
+    batch_bytes: u64,
+    seconds: u64,
+    warmup: u64,
+    segment_bytes: u64,
+    space_cap: u64,
+    fail_sync_at: Option<u64>,
+    allow_offcard: bool,
+    keep: bool,
+}
+
+const USAGE: &str = "usage: xfs-durability-probe --dir <dir> --expected-source <dev> --variant \
+buf-pool|direct-pool|dsync-write|nosync-reference [--lanes 4] [--record-bytes 1048576] [--window-ms 2] \
+[--batch-bytes 8388608] [--seconds 60] [--warmup-seconds 10] [--segment-bytes 268435456] \
+[--space-cap-bytes 68719476736] [--fail-sync-at N] [--allow-offcard-dir] [--keep]";
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        dir: PathBuf::new(),
+        expected_source: String::new(),
+        variant: Variant::BufPool,
+        lanes: 4,
+        record_bytes: 1 << 20,
+        window: Duration::from_millis(2),
+        batch_bytes: 8 << 20,
+        seconds: 60,
+        warmup: 10,
+        segment_bytes: 256 << 20,
+        space_cap: 64 << 30,
+        fail_sync_at: None,
+        allow_offcard: false,
+        keep: false,
+    };
+    let mut variant_set = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        let num = |v: String| v.parse::<u64>().map_err(|_| format!("{a}: not a number"));
+        match a.as_str() {
+            "--dir" => o.dir = PathBuf::from(val()?),
+            "--expected-source" => o.expected_source = val()?,
+            "--variant" => {
+                o.variant = Variant::parse(&val()?).ok_or("unknown variant")?;
+                variant_set = true;
+            }
+            "--lanes" => o.lanes = u32::try_from(num(val()?)?).map_err(|_| "lanes too large")?,
+            "--record-bytes" => o.record_bytes = num(val()?)?,
+            "--window-ms" => o.window = Duration::from_millis(num(val()?)?),
+            "--batch-bytes" => o.batch_bytes = num(val()?)?,
+            "--seconds" => o.seconds = num(val()?)?,
+            "--warmup-seconds" => o.warmup = num(val()?)?,
+            "--segment-bytes" => o.segment_bytes = num(val()?)?,
+            "--space-cap-bytes" => o.space_cap = num(val()?)?,
+            "--fail-sync-at" => o.fail_sync_at = Some(num(val()?)?),
+            "--allow-offcard-dir" => o.allow_offcard = true,
+            "--keep" => o.keep = true,
+            _ => return Err(format!("unknown argument {a}")),
+        }
+    }
+    if o.dir.as_os_str().is_empty()
+        || !variant_set
+        || (!o.allow_offcard && o.expected_source.is_empty())
+    {
+        return Err(USAGE.into());
+    }
+    if o.lanes == 0 || o.lanes > 64 || o.record_bytes == 0 || o.record_bytes > (16 << 20) {
+        return Err("lanes must be 1..=64 and record-bytes 1..=16 MiB (SEAM-04 §3.22 max_record_payload bound)".into());
+    }
+    if o.segment_bytes < 2 * round_up(PREFIX + o.record_bytes + TRAILER, BLOCK) + BLOCK {
+        return Err("segment-bytes too small for two records".into());
+    }
+    Ok(o)
+}
+
+/// Mount gate (method §2.2): XFS from the expected device, or an off-card dry run on a host without the card mount.
+fn mount_gate(o: &Opts) -> Result<String, String> {
+    if o.allow_offcard {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return Err(format!(
+                "--allow-offcard-dir is refused on a host with {CARD_DATA_MOUNT}"
+            ));
+        }
+        return Ok("offcard".into());
+    }
+    let mi = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+    let dir = o.dir.to_string_lossy();
+    let mut best: Option<(String, String, String)> = None;
+    for line in mi.lines() {
+        let Some((l, r)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mp) = l.split(' ').nth(4) else {
+            continue;
+        };
+        let mut rr = r.split(' ');
+        let (Some(fs), Some(src)) = (rr.next(), rr.next()) else {
+            continue;
+        };
+        let inside = dir == mp || mp == "/" || dir.starts_with(&format!("{mp}/"));
+        if inside && best.as_ref().is_none_or(|b| mp.len() >= b.0.len()) {
+            best = Some((mp.to_string(), fs.to_string(), src.to_string()));
+        }
+    }
+    let (mp, fs, src) = best.ok_or("no mount for --dir")?;
+    if fs != "xfs" || src != o.expected_source {
+        return Err(format!(
+            "--dir is on {mp} ({fs} from {src}); need xfs from {}",
+            o.expected_source
+        ));
+    }
+    Ok(mp)
+}
+
+fn sync_dir(p: &Path) -> Result<(), String> {
+    File::open(p)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("fsync dir {}: {e}", p.display()))
+}
+
+fn write_full(f: &File, mut buf: &[u8], mut off: u64, dsync: bool) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = if dsync {
+            rustix::io::pwritev2(
+                f,
+                &[IoSlice::new(buf)],
+                off,
+                rustix::io::ReadWriteFlags::DSYNC,
+            )?
+        } else {
+            rustix::io::pwrite(f, buf, off)?
+        };
+        if n == 0 {
+            return Err(std::io::Error::other("short write"));
+        }
+        buf = &buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct LaneResult {
+    durable_us: Vec<f64>,
+    nondurable_us: Vec<f64>,
+    sync_us: Vec<f64>,
+    receipted_records: u64,
+    receipted_payload: u64,
+    measured_payload: u64,
+    bytes_written: u64,
+    flush_failed_records: u64,
+    poisoned_segments: u64,
+    segments_created: u64,
+    segments_deleted: u64,
+    alloc_bytes_live: u64,
+    payload_live: u64,
+}
+
+struct Shared {
+    syncs: AtomicU64,
+    live: AtomicU64,
+}
+
+struct Segment {
+    file: File,
+    path: PathBuf,
+    offset: u64,
+    prealloc: u64,
+    step: u64,
+    commit: Commit,
+    submitted: VecDeque<Instant>,
+    pending_bytes: u64,
+    payload: u64,
+}
+
+fn open_segment(o: &Opts, dir: &Path, idx: u64, lane: u32) -> Result<Segment, String> {
+    let path = dir.join(format!("seg-{idx:06}.dat"));
+    let mut oo = OpenOptions::new();
+    oo.write(true).create_new(true);
+    if o.variant == Variant::DirectPool {
+        oo.custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32);
+    }
+    let file = oo
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hdr = Aligned::new(BLOCK as usize, BLOCK as usize);
+    hdr.as_mut()[..8].copy_from_slice(b"NVSTXSEG"); // stand-in header, never a SEAM-04 v1 segment
+    hdr.as_mut()[8..12].copy_from_slice(&lane.to_le_bytes());
+    write_full(&file, hdr.as_slice(), 0, false).map_err(|e| format!("header write: {e}"))?;
+    file.sync_data()
+        .map_err(|e| format!("header fdatasync: {e}"))?;
+    sync_dir(dir)?;
+    Ok(Segment {
+        file,
+        path,
+        offset: BLOCK,
+        prealloc: BLOCK,
+        step: PREALLOC_MIN / 2,
+        commit: Commit::new(BLOCK),
+        submitted: VecDeque::new(),
+        pending_bytes: 0,
+        payload: 0,
+    })
+}
+
+fn run_lane(
+    o: &Opts,
+    run_dir: &Path,
+    lane: u32,
+    sh: &Shared,
+    deadline: Instant,
+    warm: Instant,
+) -> Result<LaneResult, String> {
+    let dir = run_dir.join(format!("lane-{lane:03}"));
+    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    sync_dir(run_dir)?;
+    let crc = Crc32c::new();
+    let rec = round_up(PREFIX + o.record_bytes + TRAILER, BLOCK);
+    let rec_us = usize::try_from(rec).map_err(|_| "record too large")?;
+    let payload_len = usize::try_from(o.record_bytes).map_err(|_| "record too large")?;
+    let mut buf = Aligned::new(rec_us, BLOCK as usize);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(lane);
+    for chunk in buf.as_mut().chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let b = x.to_le_bytes();
+        chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+    let mut r = LaneResult::default();
+    let mut idx = 0u64;
+    let mut seg = open_segment(o, &dir, idx, lane)?;
+    r.segments_created += 1;
+    let mut sealed: VecDeque<(PathBuf, u64, u64)> = VecDeque::new(); // path, allocated bytes, payload
+    let mut seq: u64 = 0;
+    let do_sync = |seg: &mut Segment, r: &mut LaneResult| -> Result<bool, String> {
+        let n = sh.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail = o.fail_sync_at == Some(n);
+        let t = Instant::now();
+        let file = &seg.file;
+        let res = seg.commit.commit(|| {
+            if fail {
+                Err(std::io::Error::other("injected fdatasync failure"))
+            } else {
+                file.sync_data()
+            }
+        });
+        r.sync_us.push(t.elapsed().as_secs_f64() * 1e6);
+        match res {
+            Ok(k) => {
+                let now = Instant::now();
+                for st in seg.submitted.drain(..k) {
+                    if st >= warm {
+                        r.durable_us
+                            .push(now.duration_since(st).as_secs_f64() * 1e6);
+                        r.measured_payload += o.record_bytes; // throughput counts post-warm-up submissions only
+                    }
+                    r.receipted_records += 1;
+                    r.receipted_payload += o.record_bytes;
+                    seg.payload += o.record_bytes;
+                }
+                seg.pending_bytes = 0;
+                Ok(true)
+            }
+            Err(k) => {
+                // poison: no receipt, no retry; truncate to the synced prefix and seal (SEAM-04 §3.15 step 8)
+                r.flush_failed_records += k as u64;
+                r.poisoned_segments += 1;
+                seg.file
+                    .set_len(seg.commit.synced_len)
+                    .map_err(|e| format!("truncate poisoned: {e}"))?;
+                Ok(false)
+            }
+        }
+    };
+    while Instant::now() < deadline {
+        if seg.offset + rec > o.segment_bytes || seg.commit.poisoned {
+            if !seg.commit.poisoned
+                && !seg.commit.pending.is_empty()
+                && o.variant != Variant::NosyncReference
+            {
+                do_sync(&mut seg, &mut r)?;
+            }
+            if !seg.commit.poisoned {
+                seg.file
+                    .set_len(seg.offset)
+                    .map_err(|e| format!("seal truncate: {e}"))?; // release preallocation
+                seg.file
+                    .sync_data()
+                    .map_err(|e| format!("seal fdatasync: {e}"))?;
+            }
+            let alloc = seg.file.metadata().map(|m| m.blocks() * 512).unwrap_or(0);
+            sealed.push_back((seg.path.clone(), alloc, seg.payload));
+            idx += 1;
+            seg = open_segment(o, &dir, idx, lane)?;
+            r.segments_created += 1;
+        }
+        if seg.offset + rec > seg.prealloc {
+            seg.step = (seg.step * 2).clamp(PREALLOC_MIN, PREALLOC_MAX);
+            let len = seg
+                .step
+                .min(o.segment_bytes.saturating_sub(seg.prealloc))
+                .max(rec);
+            rustix::fs::fallocate(
+                &seg.file,
+                rustix::fs::FallocateFlags::empty(),
+                seg.prealloc,
+                len,
+            )
+            .map_err(|e| format!("fallocate: {e}"))?;
+            seg.prealloc += len;
+        }
+        seq += 1;
+        {
+            let b = buf.as_mut();
+            let pl = PREFIX as usize;
+            b[pl..pl + 8].copy_from_slice(&seq.to_le_bytes()); // every record's payload differs
+            let c = crc.checksum(&b[pl..pl + payload_len]);
+            b[..8].copy_from_slice(b"NVSTXREC");
+            b[8..16].copy_from_slice(&seq.to_le_bytes());
+            b[16..24].copy_from_slice(&o.record_bytes.to_le_bytes());
+            b[24..28].copy_from_slice(&c.to_le_bytes());
+            let t0 = pl + payload_len;
+            b[t0..t0 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        let t = Instant::now();
+        write_full(
+            &seg.file,
+            buf.as_slice(),
+            seg.offset,
+            o.variant == Variant::DsyncWrite,
+        )
+        .map_err(|e| format!("write: {e}"))?;
+        r.bytes_written += rec;
+        let (from, to) = (seg.offset, seg.offset + rec);
+        seg.offset = to;
+        match o.variant {
+            Variant::DsyncWrite => {
+                // the RWF_DSYNC write returned the full span: it is its own barrier
+                if t >= warm {
+                    r.durable_us.push(t.elapsed().as_secs_f64() * 1e6);
+                    r.measured_payload += o.record_bytes;
+                }
+                r.receipted_records += 1;
+                r.receipted_payload += o.record_bytes;
+                seg.payload += o.record_bytes;
+            }
+            Variant::NosyncReference => r.nondurable_us.push(t.elapsed().as_secs_f64() * 1e6),
+            Variant::BufPool | Variant::DirectPool => {
+                seg.commit.completed(from, to);
+                seg.submitted.push_back(t);
+                seg.pending_bytes += rec;
+                let first = seg.submitted.front().copied().unwrap_or(t);
+                if seg.pending_bytes >= o.batch_bytes || first.elapsed() >= o.window {
+                    do_sync(&mut seg, &mut r)?;
+                }
+            }
+        }
+        // space cap: delete this lane's oldest sealed segment, whole-file only (mirrors CP-014 reclaim)
+        if sh.live.fetch_add(rec, Ordering::SeqCst) + rec > o.space_cap
+            && let Some((p, alloc, _)) = sealed.pop_front()
+        {
+            std::fs::remove_file(&p).map_err(|e| format!("unlink {}: {e}", p.display()))?;
+            sync_dir(&dir)?;
+            sh.live
+                .fetch_sub(alloc.min(sh.live.load(Ordering::SeqCst)), Ordering::SeqCst);
+            r.segments_deleted += 1;
+        }
+    }
+    if matches!(o.variant, Variant::BufPool | Variant::DirectPool)
+        && !seg.commit.pending.is_empty()
+        && !seg.commit.poisoned
+    {
+        do_sync(&mut seg, &mut r)?;
+    }
+    let alloc = seg.file.metadata().map(|m| m.blocks() * 512).unwrap_or(0);
+    sealed.push_back((seg.path.clone(), alloc, seg.payload));
+    r.alloc_bytes_live = sealed.iter().map(|s| s.1).sum();
+    r.payload_live = sealed.iter().map(|s| s.2).sum();
+    Ok(r)
+}
+
+fn next_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+fn cpu_ticks_self() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
+    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+}
+
+fn run(o: &Opts) -> Result<serde_json::Value, String> {
+    let mount = mount_gate(o)?;
+    let st = rustix::fs::statvfs(&o.dir).map_err(|e| format!("statvfs: {e}"))?;
+    let (total, avail) = (
+        st.f_blocks.saturating_mul(st.f_frsize),
+        st.f_bavail.saturating_mul(st.f_frsize),
+    );
+    if u128::from(avail) * 100 < u128::from(total) * 5 {
+        return Err("free space below the 5 % floor (method §3.6)".into());
+    }
+    // unique per invocation: process id plus a per-process counter (no wall clock; create_dir also refuses reuse)
+    let run_dir = o.dir.join(format!(
+        "nv-stx-m0-xfs-{}-{}",
+        std::process::id(),
+        next_seq()
+    ));
+    std::fs::create_dir(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
+    sync_dir(&o.dir)?;
+    let sh = Arc::new(Shared {
+        syncs: AtomicU64::new(0),
+        live: AtomicU64::new(0),
+    });
+    let start = Instant::now();
+    let warm = start + Duration::from_secs(o.warmup);
+    let deadline = warm + Duration::from_secs(o.seconds);
+    let cpu0 = cpu_ticks_self();
+    let results: Vec<Result<LaneResult, String>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..o.lanes)
+            .map(|lane| {
+                let (sh, rd) = (Arc::clone(&sh), run_dir.clone());
+                s.spawn(move || run_lane(o, &rd, lane, &sh, deadline, warm))
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("lane panicked".into())))
+            .collect()
+    });
+    let elapsed = start.elapsed().as_secs_f64();
+    let cpu1 = cpu_ticks_self();
+    if !o.keep {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = sync_dir(&o.dir);
+    }
+    let mut all = LaneResult::default();
+    for r in results {
+        let r = r?;
+        all.durable_us.extend(r.durable_us);
+        all.nondurable_us.extend(r.nondurable_us);
+        all.sync_us.extend(r.sync_us);
+        all.receipted_records += r.receipted_records;
+        all.receipted_payload += r.receipted_payload;
+        all.measured_payload += r.measured_payload;
+        all.bytes_written += r.bytes_written;
+        all.flush_failed_records += r.flush_failed_records;
+        all.poisoned_segments += r.poisoned_segments;
+        all.segments_created += r.segments_created;
+        all.segments_deleted += r.segments_deleted;
+        all.alloc_bytes_live += r.alloc_bytes_live;
+        all.payload_live += r.payload_live;
+    }
+    for v in [
+        &mut all.durable_us,
+        &mut all.nondurable_us,
+        &mut all.sync_us,
+    ] {
+        v.sort_by(f64::total_cmp);
+    }
+    let pct = |v: &[f64]| serde_json::json!({"n": v.len(), "p50": percentile(v, 50.0), "p99": percentile(v, 99.0), "p999": percentile(v, 99.9)});
+    let measured_s = o.seconds.max(1) as f64;
+    let durable = o.variant != Variant::NosyncReference;
+    Ok(serde_json::json!({
+        "tool": "xfs-durability-probe", "method": "tests/benchmarks/m0/xfs-METHOD.md",
+        "labels": if o.allow_offcard { vec!["offcard"] } else { vec!["single-card", "data-disk-nvme-of-host-exported"] },
+        "offcard": o.allow_offcard, "mount": mount, "durable": durable,
+        "framing": "stand-in prefix/trailer and software CRC32C until nv-stx-format v1 (SEAM-04 Gate B)",
+        "cell": {"variant": o.variant.name(), "barrier_set": o.variant.barrier(), "lanes": o.lanes,
+                 "record_payload_bytes": o.record_bytes, "record_on_disk_bytes": round_up(PREFIX + o.record_bytes + TRAILER, BLOCK),
+                 "window_ms": o.window.as_millis() as u64, "batch_bytes": o.batch_bytes, "seconds": o.seconds,
+                 "warmup_seconds": o.warmup, "segment_bytes": o.segment_bytes, "space_cap_bytes": o.space_cap,
+                 "fail_sync_at": o.fail_sync_at},
+        "durable_latency_us": if durable { pct(&all.durable_us) } else { serde_json::Value::Null },
+        "nondurable_latency_us": if durable { serde_json::Value::Null } else { pct(&all.nondurable_us) },
+        "fdatasync_us": pct(&all.sync_us),
+        "receipted_records": all.receipted_records,
+        // receipted payload of records submitted after warm-up, over the measured seconds
+        "durable_mib_per_s": if durable { all.measured_payload as f64 / measured_s / f64::from(1u32 << 20) } else { 0.0 },
+        "receipted_payload_bytes": all.receipted_payload,
+        "bytes_written": all.bytes_written, "flush_failed_records": all.flush_failed_records,
+        "poisoned_segments": all.poisoned_segments, "segments_created": all.segments_created,
+        "segments_deleted": all.segments_deleted,
+        "amplification": if all.payload_live > 0 { Some(all.alloc_bytes_live as f64 / all.payload_live as f64) } else { None },
+        "cpu_ticks": cpu0.zip(cpu1).map(|(a, b)| b.saturating_sub(a)), "elapsed_s": elapsed,
+    }))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse(&args).and_then(|o| run(&o)) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("xfs-durability-probe: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(extra: &[&str]) -> Result<Opts, String> {
+        let mut a: Vec<String> = [
+            "--dir",
+            "/tmp",
+            "--variant",
+            "buf-pool",
+            "--expected-source",
+            "/dev/x",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        a.extend(extra.iter().map(|s| (*s).to_string()));
+        parse(&a)
+    }
+
+    #[test]
+    fn argument_bounds() {
+        assert!(opts(&[]).is_ok());
+        assert!(opts(&["--lanes", "0"]).is_err());
+        assert!(opts(&["--lanes", "65"]).is_err());
+        assert!(opts(&["--record-bytes", "17000000"]).is_err());
+        assert!(opts(&["--segment-bytes", "4096"]).is_err());
+        assert!(parse(&["--dir".into(), "/tmp".into()]).is_err());
+        assert!(opts(&["--variant", "fast"]).is_err());
+    }
+
+    #[test]
+    fn mount_gate_refuses_a_non_xfs_dir() {
+        // /proc is never xfs from /dev/x: the gate must refuse (falsification of the mount gate)
+        let o = Opts {
+            dir: PathBuf::from("/proc"),
+            ..opts(&[]).unwrap()
+        };
+        assert!(mount_gate(&o).is_err());
+    }
+
+    fn tmp_run(variant: &str, extra: &[&str]) -> serde_json::Value {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return serde_json::json!({"skipped": "card host"});
+        }
+        // one directory per call: tests run in parallel and must never share or delete each other's run
+        let d = std::env::temp_dir().join(format!(
+            "xfs-probe-test-{}-{variant}-{}",
+            std::process::id(),
+            next_seq()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut a: Vec<String> = [
+            "--dir",
+            d.to_str().unwrap(),
+            "--variant",
+            variant,
+            "--allow-offcard-dir",
+            "--lanes",
+            "2",
+            "--record-bytes",
+            "65536",
+            "--seconds",
+            "1",
+            "--warmup-seconds",
+            "0",
+            "--segment-bytes",
+            "1048576",
+            "--batch-bytes",
+            "262144",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        a.extend(extra.iter().map(|s| (*s).to_string()));
+        let v = run(&parse(&a).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        v
+    }
+
+    #[test]
+    fn fault_hook_suppresses_receipts_and_the_paired_run_receipts() {
+        let ok = tmp_run("buf-pool", &[]);
+        if ok.get("skipped").is_some() {
+            return;
+        }
+        assert!(ok["receipted_records"].as_u64().unwrap() > 0);
+        assert_eq!(ok["flush_failed_records"], 0);
+        assert!(
+            ok["segments_created"].as_u64().unwrap() > 2,
+            "segment roll exercised"
+        );
+        let bad = tmp_run("buf-pool", &["--fail-sync-at", "1", "--lanes", "1"]);
+        assert!(bad["flush_failed_records"].as_u64().unwrap() > 0);
+        assert_eq!(bad["poisoned_segments"], 1);
+        // records lost to the poisoned segment were never receipted; later segments still receipt normally
+        let written = bad["bytes_written"].as_u64().unwrap()
+            / bad["cell"]["record_on_disk_bytes"].as_u64().unwrap();
+        assert_eq!(
+            bad["receipted_records"].as_u64().unwrap()
+                + bad["flush_failed_records"].as_u64().unwrap(),
+            written
+        );
+    }
+
+    #[test]
+    fn throughput_excludes_warm_up_receipts() {
+        let v = tmp_run("buf-pool", &["--warmup-seconds", "1", "--lanes", "1"]);
+        if v.get("skipped").is_some() {
+            return;
+        }
+        let measured = v["durable_mib_per_s"].as_f64().unwrap() * f64::from(1u32 << 20); // over 1 measured second
+        let all = v["receipted_payload_bytes"].as_u64().unwrap() as f64;
+        assert!(measured > 0.0);
+        assert!(
+            measured < all,
+            "warm-up receipts must not count: {measured} vs {all}"
+        );
+    }
+
+    #[test]
+    fn nosync_reference_is_never_durable() {
+        let v = tmp_run("nosync-reference", &[]);
+        if v.get("skipped").is_some() {
+            return;
+        }
+        assert_eq!(v["durable"], false);
+        assert!(v["durable_latency_us"].is_null());
+        assert_eq!(v["receipted_records"], 0);
+    }
+}

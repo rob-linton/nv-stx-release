@@ -1,0 +1,344 @@
+//! `tikv-pd-fit`: WP-M0-11 TiKV/PD fit harness (test tooling, never a product binary; MASTER_PLAN §9.2.5).
+//! Method: `tests/benchmarks/m0/tikv-pd-METHOD.md` (§2.1 verify, §3 fit and measurement, §4 harness health).
+//!
+//! Output is a JSON result on stdout, **not** a SEAM-01 `RunRecord` (WP-M0-03 owns that schema); results from a
+//! non-card host carry `"offcard": true` and are never card evidence. Card state only on `/mnt/kingston1tb` (D24).
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on its own streams
+
+mod config;
+mod health;
+mod sys;
+mod verify;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+const CARD_DATA_MOUNT: &str = "/mnt/kingston1tb";
+
+const USAGE: &str = "usage:
+  tikv-pd-fit verify <download-dir> <bin-dir>
+  tikv-pd-fit render <data-root> <out-dir>
+  tikv-pd-fit check-config <bin-dir> <cfg-dir>
+  tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir]
+  tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("verify") if args.len() == 3 => cmd_verify(Path::new(&args[1]), Path::new(&args[2])),
+        Some("render") if args.len() == 3 => cmd_render(&args[1], Path::new(&args[2])),
+        Some("check-config") if args.len() == 3 => {
+            cmd_check_config(Path::new(&args[1]), Path::new(&args[2]))
+        }
+        Some("preflight") if args.len() >= 3 => {
+            preflight(&args[1], &args[2], offcard(&args)).map(|j| emit(&j))
+        }
+        Some("fit") if args.len() >= 5 => match args[4].parse::<u64>() {
+            Ok(secs) => cmd_fit(
+                Path::new(&args[1]),
+                &args[2],
+                &args[3],
+                secs,
+                offcard(&args),
+            ),
+            Err(_) => Err(format!("idle-seconds must be an integer\n{USAGE}")),
+        },
+        _ => Err(USAGE.to_string()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("tikv-pd-fit: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn offcard(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--allow-offcard-dir")
+}
+
+fn emit(v: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    );
+}
+
+fn read(p: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn cmd_verify(dl: &Path, bin: &Path) -> Result<(), String> {
+    let ts = read(&dl.join("timestamp.json"))?;
+    let sn = read(&dl.join("snapshot.json"))?;
+    let mut out = Vec::new();
+    for pin in verify::PINS {
+        let manifest = read(&dl.join(format!("{}.{}.json", pin.manifest_version, pin.component)))?;
+        let tar = read(&dl.join(format!(
+            "{}-{}-linux-arm64.tar.gz",
+            pin.component, pin.version
+        )))?;
+        verify::check_chain(pin, &ts, &sn, &manifest, &tar)?;
+        let exe = read(&bin.join(pin.binary))?;
+        let facts = verify::elf_facts(&exe)?;
+        verify::check_elf(pin, &facts)?;
+        out.push(serde_json::json!({
+            "component": pin.component, "version": pin.version, "tar_sha256": pin.tar_sha256,
+            "binary_sha256": verify::sha256_hex(&exe), "max_glibc": facts.max_glibc.map(|(a, b)| format!("{a}.{b}")),
+            "needed": facts.needed, "aarch64": facts.aarch64,
+        }));
+    }
+    emit(
+        &serde_json::json!({"tool": "tikv-pd-fit", "step": "verify", "verdict": "pass", "artifacts": out,
+        "note": "ed25519 manifest signatures not verified yet (method §2.1 step 2)"}),
+    );
+    Ok(())
+}
+
+fn write_configs(c: &config::FitConfig, out: &Path) -> Result<(PathBuf, PathBuf), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let (pd, tikv) = (c.render_pd(), c.render_tikv());
+    for (text, req) in [(&pd, config::PD_REQUIRED), (&tikv, config::TIKV_REQUIRED)] {
+        let missing = config::missing_keys(text, req);
+        if !missing.is_empty() {
+            return Err(format!("rendered config misses {missing:?}"));
+        }
+    }
+    let (pp, tp) = (out.join("pd.toml"), out.join("tikv.toml"));
+    std::fs::write(&pp, pd).map_err(|e| e.to_string())?;
+    std::fs::write(&tp, tikv).map_err(|e| e.to_string())?;
+    Ok((pp, tp))
+}
+
+fn cmd_render(root: &str, out: &Path) -> Result<(), String> {
+    let (pd, tikv) = write_configs(&config::FitConfig::starting(root), out)?;
+    emit(&serde_json::json!({"step": "render", "pd": pd, "tikv": tikv}));
+    Ok(())
+}
+
+fn run_check(bin: &Path, cfg: &Path) -> Result<(), String> {
+    let o = Command::new(bin)
+        .arg("--config")
+        .arg(cfg)
+        .arg("--config-check")
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    config::config_check_ok(o.status.success(), &text)
+        .map_err(|e| format!("{}: {e}", bin.display()))
+}
+
+fn cmd_check_config(bin: &Path, cfg: &Path) -> Result<(), String> {
+    run_check(&bin.join("pd-server"), &cfg.join("pd.toml"))?;
+    run_check(&bin.join("tikv-server"), &cfg.join("tikv.toml"))?;
+    emit(&serde_json::json!({"step": "check-config", "verdict": "pass"}));
+    Ok(())
+}
+
+/// Method §3.1 items 4, 5, 8. `allow_offcard` skips the mount identity check for a builder dry run, is refused on
+/// any host that has the card's data mount (so it can never place state on the card's boot SSD, D24), and stamps
+/// the result off-card.
+fn preflight(
+    root: &str,
+    expected_source: &str,
+    allow_offcard: bool,
+) -> Result<serde_json::Value, String> {
+    let mountinfo = String::from_utf8_lossy(&read(Path::new("/proc/self/mountinfo"))?).into_owned();
+    if allow_offcard {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return Err(format!(
+                "--allow-offcard-dir is refused on a host with {CARD_DATA_MOUNT}"
+            ));
+        }
+    } else {
+        sys::check_mount(&mountinfo, root, expected_source)?;
+    }
+    let (total, avail) = sys::space(Path::new(root))?;
+    let floor = sys::floor(total, avail);
+    if floor == sys::Floor::Refuse {
+        return Err(format!(
+            "free space {avail} of {total} bytes is below the 5 % floor"
+        ));
+    }
+    let limits = String::from_utf8_lossy(&read(Path::new("/proc/self/limits"))?).into_owned();
+    let need = config::FitConfig::starting(root).open_files_needed();
+    let soft = sys::open_files_soft(&limits).unwrap_or(0);
+    Ok(
+        serde_json::json!({"step": "preflight", "offcard": allow_offcard, "data_root": root,
+        "fs_total_bytes": total, "fs_available_bytes": avail, "floor": format!("{floor:?}"),
+        "open_files_soft": soft, "open_files_needed": need,
+        "open_files_note": if soft < need { "unit must set LimitNOFILE (or the harness raises it for its children)" } else { "ok" }}),
+    )
+}
+
+/// Children this run spawned; dropped on every exit path: SIGTERM, a grace period, then SIGKILL. Never touches
+/// a process it did not spawn.
+struct Spawned(Vec<(&'static str, Child)>);
+
+impl Spawned {
+    fn stop(&mut self, grace: Duration) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        while let Some((name, mut c)) = self.0.pop() {
+            let t = Instant::now();
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(c.id().to_string())
+                .status();
+            while t.elapsed() < grace && matches!(c.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+            out.push((name.to_string(), t.elapsed().as_secs_f64()));
+        }
+        out
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        let _ = self.stop(Duration::from_secs(30));
+    }
+}
+
+fn foreign_running() -> Option<String> {
+    for name in ["pd-server", "tikv-server"] {
+        if Command::new("pgrep")
+            .arg("-x")
+            .arg(name)
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(format!("a {name} process is already running"));
+        }
+    }
+    for port in [2379, 2380, 20160, 20180] {
+        if health::http_get(port, "/").is_some()
+            || std::net::TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                .is_ok()
+        {
+            return Some(format!("something already listens on 127.0.0.1:{port}"));
+        }
+    }
+    None
+}
+
+fn wait_until(limit: Duration, mut ok: impl FnMut() -> bool) -> Option<f64> {
+    let t = Instant::now();
+    while t.elapsed() < limit {
+        if ok() {
+            return Some(t.elapsed().as_secs_f64());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+fn sample(pid: u32) -> (Option<u64>, Option<u64>) {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    (sys::rss_kib(&status), sys::cpu_ticks(&stat))
+}
+
+fn cmd_fit(
+    bin: &Path,
+    root: &str,
+    source: &str,
+    idle_secs: u64,
+    allow_offcard: bool,
+) -> Result<(), String> {
+    let pre = preflight(root, source, allow_offcard)?;
+    if let Some(why) = foreign_running() {
+        return Err(format!(
+            "refusing to start: {why} (the harness never adopts or stops a foreign process)"
+        ));
+    }
+    let c = config::FitConfig::starting(root);
+    let cfg_dir = PathBuf::from(format!("{root}/nv-stx-meta/cfg"));
+    let (pd_cfg, tikv_cfg) = write_configs(&c, &cfg_dir)?;
+    for d in [c.pd_dir(), c.tikv_dir()] {
+        std::fs::create_dir_all(&d).map_err(|e| format!("{d}: {e}"))?;
+    }
+    run_check(&bin.join("pd-server"), &pd_cfg)?;
+    run_check(&bin.join("tikv-server"), &tikv_cfg)?;
+
+    // harness-health falsification: with nothing started the probe must report unhealthy, else NO DATA
+    if health::probe(c.pd_client_port).is_ok() {
+        emit(
+            &serde_json::json!({"step": "fit", "verdict": "no-data", "reason": "pre-probe healthy with nothing started"}),
+        );
+        return Ok(());
+    }
+    let mut kids = Spawned(Vec::new());
+    let spawn = |name: &str, cfg: &Path| {
+        Command::new(bin.join(name))
+            .arg("--config")
+            .arg(cfg)
+            .arg("--log-file")
+            .arg(format!("{root}/nv-stx-meta/{name}.log"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn {name}: {e}"))
+    };
+    let t0 = Instant::now();
+    kids.0.push(("pd-server", spawn("pd-server", &pd_cfg)?));
+    let pd_ready = wait_until(Duration::from_secs(60), || {
+        health::pd_healthy(c.pd_client_port)
+    });
+    let pd_ready_s = pd_ready.ok_or("PD did not become healthy within 60 s")?;
+    kids.0
+        .push(("tikv-server", spawn("tikv-server", &tikv_cfg)?));
+    let tikv_up = wait_until(Duration::from_secs(120), || {
+        health::probe(c.pd_client_port).is_ok()
+    });
+    let tikv_up_s = tikv_up.ok_or("TiKV store did not become Up with a leader within 120 s")?;
+    let post_start = health::probe(c.pd_client_port);
+
+    let pids: Vec<(String, u32)> = kids
+        .0
+        .iter()
+        .map(|(n, ch)| (n.to_string(), ch.id()))
+        .collect();
+    let mut samples = Vec::new();
+    let end = Instant::now() + Duration::from_secs(idle_secs);
+    while Instant::now() < end {
+        let mut row = serde_json::json!({"t_s": t0.elapsed().as_secs_f64()});
+        for (n, pid) in &pids {
+            let (rss, ticks) = sample(*pid);
+            row[format!("{n}_rss_kib")] = serde_json::json!(rss);
+            row[format!("{n}_cpu_ticks")] = serde_json::json!(ticks);
+        }
+        samples.push(row);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let pre_stop = health::probe(c.pd_client_port);
+    let stop_s = kids.stop(Duration::from_secs(30));
+    let healthy = post_start.is_ok() && pre_stop.is_ok();
+    let clk = Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    emit(&serde_json::json!({
+        "tool": "tikv-pd-fit", "step": "fit", "pins": verify::PINS.iter().map(|p| format!("{} {}", p.component, p.version)).collect::<Vec<_>>(),
+        "verdict": if healthy { "ok" } else { "no-data" },
+        "labels": if allow_offcard { vec!["offcard"] } else { vec!["single-card", "colocated-processes", "data-disk-nvme-of-host-exported"] },
+        "offcard": allow_offcard, "preflight": pre,
+        "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
+                  "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
+        "pd_ready_s": pd_ready_s, "tikv_up_after_pd_s": tikv_up_s, "clk_tck": clk.map(|s| s.trim().to_string()),
+        "stop_s": stop_s, "samples": samples,
+    }));
+    Ok(())
+}

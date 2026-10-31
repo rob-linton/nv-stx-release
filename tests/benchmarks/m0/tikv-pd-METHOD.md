@@ -305,10 +305,31 @@ stops both units; the data directories stay unless an approval-register wipe row
 
 ## 6. Dependencies and next steps
 
+**Tooling on main:** the fit harness `providers/cp-019-tikv-metadata/examples/tikv-pd-fit/` (test tooling, never a
+product binary) implements §2.1 steps 2-4 (`verify`: chain by length and sha256, ELF AArch64, highest GLIBC ≤ 2.35,
+`NEEDED` allowlist; `check-config`: TiKV rc and PD `undefined item` lines), §3.3 (`render`: every key explicit, with a
+completeness check), §3.1 items 4, 5, 8 (`preflight`: mount identity from `/proc/self/mountinfo`, the 10 %/5 % floor,
+open-file limit) and §3.4/§4 harness health (`fit`: the pre-probe must be unhealthy, PD healthy then the store `Up` with
+a leader, 1 s RSS/CPU samples, pre-stop probe, SIGTERM to its own children only). `--allow-offcard-dir` is refused on
+any host with `/mnt/kingston1tb`. Off-card dry run on the D12 builder, 1 November 2026, against the pinned PingCAP
+binaries:
+- `verify` passed: both binaries AArch64 with GLIBC 2.17. A tarball with one changed byte failed: "pd tarball does
+  not match the pin".
+- Every rendered key passed both binaries' `--config-check`. An unknown PD key was rejected (rc 1).
+- `fit`, with 60 s of idle sampling:
+  - PD was healthy after 0.55 s, and the TiKV store was Up with a leader 10.55 s later.
+  - Idle CPU over 59 s: PD 85 ticks and TiKV 45 ticks at `CLK_TCK` 100.
+  - RSS: PD 109-126 MiB (111 668 → 128 892 KiB); TiKV 2.40 GiB, flat from the first sample, so the 2 GiB block cache is resident at once.
+  - Shutdown: TiKV took 20.8 s (its graceful-shutdown timeout) and PD 0.2 s; no process was left behind.
+  
+  These Graviton figures are not card evidence. The same 23 unit tests pass on x86_64 and aarch64.
+
 | Next step | Waits for |
 |---|---|
-| Client fork and CP-019 prototype code (`crates/nv-stx-metadata`, `providers/cp-019-tikv-metadata`) | WP-M0-02 workspace merge; lane nv-stx's call on the vendoring location and the `deny.toml` `ring` wrappers |
+| Vendored client (`tikv/client-rust` 547a216fa1), CP-019's explicit `aws-lc-rs` process provider install (rustls then has both providers compiled in), task 1 client round trip | SEAM-01 rule for a vendored third-party source crate (lane nv-stx): an in-repo path crate is treated as first-party by `cargo xtask check-layers`/`check-seams`/`check-deps` today |
+| `nv-stx-metadata` key/value codecs, broker (task 3) and LB adapter (task 7) prototypes, key sizes (task 8) | SEAM-03 Gate B defaults (D20), then the vendored client for real-cluster runs |
 | tiup root signature verification step in §2.1 | WP-M0-02 build-record schema (folded into the build record) |
+| Run records and benchmark definitions for the harness output | WP-M0-03 (`RunRecord`, benchmark `.toml` format) |
 | Card tasks 1-8 | WP-M0-03 `card-guard`; approval-register row; card window |
 | Task 4a | A post-reboot card window (reboot row in the register under the standing approval; window from the orchestrator) |
 | Task 9 | Operator-provided second card and fabric (release gate) |
