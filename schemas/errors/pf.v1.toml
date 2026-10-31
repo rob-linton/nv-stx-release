@@ -1,0 +1,180 @@
+x-nv-stx-seam = "SEAM-04"
+x-nv-stx-seam-version = "0.1"
+
+# SEAM-04 persistence-format codes, domain 0x04 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Meanings and table order: SEAM-04 §6 (ordinals 1-13 in that order). Kind and retry: SEAM-20 §3.6 PF table; effect
+# `none` for every code (§3.6: a poisoned segment is not referenced). Names, ordinals and kinds are append-only
+# (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/pf.rs; never edit the generated file by hand.
+
+domain = 0x04
+prefix = "PF"
+
+[[code]]
+name           = "PF_FORMAT_UNSUPPORTED"
+ordinal        = 1
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.format_unsupported"
+message        = "The stored format, feature or code is not supported by this reader."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §9 L605); SEAM-04 §6 (never treated as raw, INV-PF-04); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_PROFILE_UNSUPPORTED"
+ordinal        = 2
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.profile_unsupported"
+message        = "The stored record requires a profile this reader does not support."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §18 L1325); SEAM-04 §6 (INV-PF-26); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_CHECKSUM_MISMATCH"
+ordinal        = 3
+kind           = "integrity_failure"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.checksum_mismatch"
+message        = "A stored checksum did not verify."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (read another replica or fragments; INV-PF-13); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_TORN_RECORD"
+ordinal        = 4
+kind           = "integrity_failure"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.torn_record"
+message        = "A stored record is incomplete or corrupt."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (treated as absent; INV-PF-13); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_OWNERSHIP_MISMATCH"
+ordinal        = 5
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.ownership_mismatch"
+message        = "Stored ownership does not match the scope."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (isolation alarm, quarantine; INV-PF-09); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_STALE_GENERATION"
+ordinal        = 6
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "pf.stale_generation"
+message        = "The locator or scope generation is older than the stored one."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (re-resolve through SEAM-03); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_CAPABILITY_INVALID"
+ordinal        = 7
+kind           = "fenced"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "pf.capability_invalid"
+message        = "The store scope is expired, fenced or does not permit this operation."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (kernel re-issues the scope or fails); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_POOL_UNAVAILABLE"
+ordinal        = 8
+kind           = "device_lost"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.pool_unavailable"
+message        = "The storage pool is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (place on another pool or node); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_POOL_READ_ONLY"
+ordinal        = 9
+kind           = "insufficient_capacity"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.pool_read_only"
+message        = "The storage pool is not accepting writes."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §5 L369); SEAM-04 §6; SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_NO_CAPACITY"
+ordinal        = 10
+kind           = "insufficient_capacity"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "pf.no_capacity"
+message        = "No eligible storage pool has capacity for this policy."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §11 L770); SEAM-04 §6 (never reduce protection); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_FLUSH_FAILED"
+ordinal        = 11
+kind           = "device_lost"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.flush_failed"
+message        = "A storage write or flush failed."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (segment poisoned, records rewritten in a new segment; INV-PF-12); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_LENGTH_OVERFLOW"
+ordinal        = 12
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "pf.length_overflow"
+message        = "A stored length exceeds its bound."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §8 L584); SEAM-04 §6 (INV-PF-17); SEAM-20 §3.6"
+
+[[code]]
+name           = "PF_IO"
+ordinal        = 13
+kind           = "device_lost"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "pf.io"
+message        = "A storage I/O error occurred."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-04 §6 (pool may go degraded); SEAM-20 §3.6"

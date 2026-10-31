@@ -187,6 +187,58 @@ mod tests {
         assert!(e.static_error().is_some());
     }
 
+    /// MD and PF: the generated constants, kinds, default retry classes and default effects equal the values
+    /// hand-copied from the SEAM-20 §3.6 tables into schemas/errors/fixtures/{md,pf}/codes.v1.json, and every
+    /// registered code of the domain is in the fixture (CT-ERR-02).
+    #[test]
+    fn ct_err_02_md_pf_constants_match_golden_fixtures() {
+        for (fixture, prefix, domain, count) in [
+            (
+                include_str!("../../../schemas/errors/fixtures/md/codes.v1.json"),
+                "MD_",
+                0x03u8,
+                20usize,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),
+                "PF_",
+                0x04,
+                13,
+            ),
+        ] {
+            let mut seen = 0;
+            for line in fixture.lines() {
+                let l = line.trim().trim_end_matches(',');
+                let Some((k, v)) = l.split_once(": ") else {
+                    continue;
+                };
+                let k = k.trim_matches('"');
+                if !k.starts_with(prefix) {
+                    continue;
+                }
+                let f: Vec<&str> = v.trim_matches('"').split(' ').collect();
+                let [hex, kind, retry, effect] = f[..] else {
+                    panic!("{k}: want \"<hex> <kind> <retry> <effect>\"");
+                };
+                let want = u32::from_str_radix(hex.trim_start_matches("0x"), 16).expect("hex");
+                let e =
+                    lookup_name(k).unwrap_or_else(|| panic!("{k} in fixture but not registered"));
+                assert_eq!(e.code().get(), want, "{k} value");
+                assert_eq!(e.kind().public_code(), kind, "{k} kind");
+                assert_eq!(e.retry().name(), retry, "{k} retry");
+                assert_eq!(e.effect().name(), effect, "{k} effect");
+                assert_eq!(lookup(e.code()).map(CodeEntry::name), Some(k));
+                seen += 1;
+            }
+            assert_eq!(seen, count, "{prefix} fixture count");
+            assert_eq!(
+                entries().filter(|e| e.code().domain() == domain).count(),
+                seen,
+                "no registered {prefix} code missing from the fixture"
+            );
+        }
+    }
+
     /// Golden values hand-written in schemas/errors/fixtures/err/codes.v1.json (independent of the generator).
     #[test]
     fn ct_err_02_constants_match_golden_fixture() {

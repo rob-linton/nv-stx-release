@@ -965,6 +965,7 @@ name = "nv-stx-format"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-errors",
 ]
 
 [[package]]
@@ -1061,6 +1062,7 @@ version = "0.1.0"
 name = "nv-stx-metadata"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-errors",
  "toml",
 ]
 

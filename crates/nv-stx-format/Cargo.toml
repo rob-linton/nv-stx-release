@@ -19,6 +19,10 @@ unsafe-modules = []
 targets        = ["portable"]
 owner          = "storage-transport"
 
+# SEAM-20 error core (L0): `FormatError` converts into `NvStxError` at the public API (INV-ERR-02).
+[dependencies]
+nv-stx-errors = { workspace = true }
+
 # Test-only: tests/ct_pf_descriptors_segments.rs hashes the seal index with SHA-256 (OD-PF-02). The library itself
 # takes the hash as a caller-supplied function and has no crypto dependency; aws-lc-rs is the workspace crypto
 # provider (SEAM-01 INV-WS-10; never ring in first-party code).

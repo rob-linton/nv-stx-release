@@ -1,0 +1,19 @@
+{
+  "description": "Hand-written golden values for the PF domain (SEAM-20 §3.4 layout: domain 0x04 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-04 §6 table order). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 PF table (effect none throughout). Independent of the generator and of schemas/errors/pf.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x04",
+  "codes": {
+    "PF_FORMAT_UNSUPPORTED": "0x04000001 unsupported_feature no none",
+    "PF_PROFILE_UNSUPPORTED": "0x04000002 unsupported_feature no none",
+    "PF_CHECKSUM_MISMATCH": "0x04000003 integrity_failure reselect none",
+    "PF_TORN_RECORD": "0x04000004 integrity_failure reselect none",
+    "PF_OWNERSHIP_MISMATCH": "0x04000005 integrity_failure no none",
+    "PF_STALE_GENERATION": "0x04000006 stale_generation refresh none",
+    "PF_CAPABILITY_INVALID": "0x04000007 fenced refresh none",
+    "PF_POOL_UNAVAILABLE": "0x04000008 device_lost reselect none",
+    "PF_POOL_READ_ONLY": "0x04000009 insufficient_capacity reselect none",
+    "PF_NO_CAPACITY": "0x0400000A insufficient_capacity after_change none",
+    "PF_FLUSH_FAILED": "0x0400000B device_lost reselect none",
+    "PF_LENGTH_OVERFLOW": "0x0400000C limit_exceeded no none",
+    "PF_IO": "0x0400000D device_lost reselect none"
+  }
+}

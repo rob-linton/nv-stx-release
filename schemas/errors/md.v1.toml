@@ -1,0 +1,273 @@
+x-nv-stx-seam = "SEAM-03"
+x-nv-stx-seam-version = "0.1"
+
+# SEAM-03 metadata-store codes, domain 0x03 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Meanings and table order: SEAM-03 §6 (ordinals 1-20 in that order). Kind, retry and effect: SEAM-20 §3.6 MD table;
+# MD_VALUE_MALFORMED has no §3.6 row yet, so SEAM-03 §6's proposal (integrity_failure / no) stands (§3.4 rule row:
+# owner proposals are accepted unless §3.6 overrides them). Names, ordinals and kinds are append-only (INV-ERR-03).
+# Concealed rendering of MD_SCOPE_VIOLATION and MD_OWNERSHIP_MISMATCH is the renderers' job (SEAM-20 §3.9).
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/md.rs; never edit the generated file by hand.
+
+domain = 0x03
+prefix = "MD"
+
+[[code]]
+name           = "MD_CONFLICT"
+ordinal        = 1
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.conflict"
+message        = "Metadata write conflict; retry later."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.8 (md.txn_conflict, raised after the broker's own bounded retries); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_AMBIGUOUS_COMMIT"
+ordinal        = 2
+kind           = "outcome_unknown"
+retry          = "reconcile"
+retry_allowed  = ["reconcile"]
+effect         = "unknown"
+message_id     = "md.ambiguous_commit"
+message        = "The metadata commit outcome is unknown."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.8 (carries the CommitId, ReconcileRef::Commit; INV-MD-60); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_QUORUM_UNAVAILABLE"
+ordinal        = 3
+kind           = "quorum_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff", "after_change"]
+effect         = "none"
+message_id     = "md.quorum_unavailable"
+message        = "Metadata quorum is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §6 L500); SEAM-03 §6; SEAM-20 §3.4 example, §3.6"
+
+[[code]]
+name           = "MD_AUTHORITY_UNAVAILABLE"
+ordinal        = 4
+kind           = "authority_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.authority_unavailable"
+message        = "Metadata authority is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6 (never empty success, INV-MD-19); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_CATALOG_UNAVAILABLE"
+ordinal        = 5
+kind           = "authority_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.catalog_unavailable"
+message        = "The infrastructure catalog is unavailable."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §6 L426); SEAM-03 §6; SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_SCOPE_VIOLATION"
+ordinal        = 6
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.scope_violation"
+message        = "Access denied."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6 (concealed, audited; INV-MD-02, INV-MD-07); SEAM-20 §3.6, §3.9"
+
+[[code]]
+name           = "MD_OWNERSHIP_MISMATCH"
+ordinal        = 7
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.ownership_mismatch"
+message        = "Metadata record ownership check failed."
+status         = "active"
+since          = "0.1"
+source         = "(MVP §6 L413); SEAM-03 §6 (INV-MD-03, INV-MD-05); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_BOUND_EXCEEDED"
+ordinal        = 8
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.bound_exceeded"
+message        = "A metadata transaction, scan, key or value bound was exceeded."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.23 (INV-MD-08); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_KEY_MALFORMED"
+ordinal        = 9
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.key_malformed"
+message        = "A metadata key could not be decoded."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.4 (INV-MD-09); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_VALUE_MALFORMED"
+ordinal        = 10
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.value_malformed"
+message        = "A metadata value header could not be decoded."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.5 (INV-MD-38; owner proposal, no SEAM-20 §3.6 override)"
+
+[[code]]
+name           = "MD_UNKNOWN_REQUIRED_CAPABILITY"
+ordinal        = 11
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.unknown_required_capability"
+message        = "The record requires a capability this broker does not support."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.5 (INV-MD-39); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_SCHEMA_TOO_NEW"
+ordinal        = 12
+kind           = "unsupported_feature"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "md.schema_too_new"
+message        = "The record schema is newer than this broker supports."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6 (INV-MD-39; an upgraded broker instance); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_SNAPSHOT_TOO_OLD"
+ordinal        = 13
+kind           = "fenced"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "md.snapshot_too_old"
+message        = "The requested snapshot is no longer retained."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.14 (INV-MD-21); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_LEASE_FENCED"
+ordinal        = 14
+kind           = "fenced"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "md.lease_fenced"
+message        = "The snapshot lease expired and was fenced."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.14 (INV-MD-24); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_INSTANCE_FENCED"
+ordinal        = 15
+kind           = "fenced"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "md.instance_fenced"
+message        = "The metadata broker instance was fenced."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6; SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_TOKEN_INVALID"
+ordinal        = 16
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.token_invalid"
+message        = "The continuation token is invalid."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.10 (one code for every token failure; INV-MD-27); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_INDEX_NOT_READY"
+ordinal        = 17
+kind           = "not_ready"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.index_not_ready"
+message        = "The requested index is not ready."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.11 (INV-MD-28); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_FEED_GAP"
+ordinal        = 18
+kind           = "stale_generation"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "md.feed_gap"
+message        = "The consumer is behind the retained outbox history."
+status         = "active"
+since          = "0.1"
+source         = "(FPC §4.1 L64); SEAM-03 §6, §3.12; SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_OUTBOX_BACKPRESSURE"
+ordinal        = 19
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.outbox_backpressure"
+message        = "The namespace outbox budget is full; retry later."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6, §3.12 (INV-MD-32); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_DEADLINE"
+ordinal        = 20
+kind           = "deadline_exceeded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.deadline"
+message        = "The metadata operation deadline expired."
+status         = "active"
+since          = "0.1"
+source         = "SEAM-03 §6 (after the commit request was sent, MD_AMBIGUOUS_COMMIT is raised instead); SEAM-20 §3.6"

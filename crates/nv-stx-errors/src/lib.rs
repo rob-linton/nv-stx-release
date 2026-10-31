@@ -18,8 +18,8 @@ mod retry;
 pub use code::ErrorCode;
 pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
-pub use generated::err;
 pub use generated::kinds::{ErrorFamily, ErrorKind};
+pub use generated::{err, md, pf};
 pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 

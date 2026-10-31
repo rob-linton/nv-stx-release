@@ -1,0 +1,26 @@
+{
+  "description": "Hand-written golden values for the MD domain (SEAM-20 §3.4 layout: domain 0x03 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-03 §6 table order). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 MD table (MD_VALUE_MALFORMED from SEAM-03 §6, which §3.6 does not override). Independent of the generator and of schemas/errors/md.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x03",
+  "codes": {
+    "MD_CONFLICT": "0x03000001 overloaded backoff none",
+    "MD_AMBIGUOUS_COMMIT": "0x03000002 outcome_unknown reconcile unknown",
+    "MD_QUORUM_UNAVAILABLE": "0x03000003 quorum_unavailable backoff none",
+    "MD_AUTHORITY_UNAVAILABLE": "0x03000004 authority_unavailable backoff none",
+    "MD_CATALOG_UNAVAILABLE": "0x03000005 authority_unavailable backoff none",
+    "MD_SCOPE_VIOLATION": "0x03000006 permission_denied no none",
+    "MD_OWNERSHIP_MISMATCH": "0x03000007 integrity_failure no none",
+    "MD_BOUND_EXCEEDED": "0x03000008 limit_exceeded no none",
+    "MD_KEY_MALFORMED": "0x03000009 integrity_failure no none",
+    "MD_VALUE_MALFORMED": "0x0300000A integrity_failure no none",
+    "MD_UNKNOWN_REQUIRED_CAPABILITY": "0x0300000B unsupported_feature no none",
+    "MD_SCHEMA_TOO_NEW": "0x0300000C unsupported_feature reselect none",
+    "MD_SNAPSHOT_TOO_OLD": "0x0300000D fenced after_change none",
+    "MD_LEASE_FENCED": "0x0300000E fenced after_change none",
+    "MD_INSTANCE_FENCED": "0x0300000F fenced reselect none",
+    "MD_TOKEN_INVALID": "0x03000010 invalid_argument no none",
+    "MD_INDEX_NOT_READY": "0x03000011 not_ready backoff none",
+    "MD_FEED_GAP": "0x03000012 stale_generation after_change none",
+    "MD_OUTBOX_BACKPRESSURE": "0x03000013 overloaded backoff none",
+    "MD_DEADLINE": "0x03000014 deadline_exceeded backoff none"
+  }
+}
