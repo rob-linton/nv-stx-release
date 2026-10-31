@@ -16,6 +16,32 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# QUIC / WebTransport stack (SEAM-18 OD-TEL-06, XO option (B); WP-M0-14 task 1). The moq-dev crates are listed
+# directly only so their exact workspace pins bind even though web-transport-quinn is what uses them.
+quinn               = { workspace = true, optional = true }
+web-transport-quinn = { workspace = true, optional = true }
+web-transport-proto = { workspace = true, optional = true }
+web-transport-trait = { workspace = true, optional = true }
+kio                 = { workspace = true, optional = true }
+http                = { workspace = true, optional = true }
+bytes               = { workspace = true, optional = true }
+url                 = { workspace = true, optional = true }
+rustls              = { workspace = true, optional = true }
+tokio               = { workspace = true, optional = true, features = ["rt", "macros", "net", "time"] }
+
+[features]
+# The QUIC/WebTransport publisher stack. Off by default: CI and the empty core never build it (SEAM-18 OD-TEL-06).
+quic = ["dep:quinn", "dep:web-transport-quinn", "dep:web-transport-proto", "dep:web-transport-trait", "dep:kio",
+        "dep:http", "dep:bytes", "dep:url", "dep:rustls", "dep:tokio"]
+
+[dev-dependencies]
+# test-only certificate for the loopback prototype, generated in memory per run (aws-lc-rs backend, no `ring`)
+rcgen = { workspace = true }
+
+[[example]]
+# WP-M0-14 task 1 smoke prototype: loopback QUIC + WebTransport on the pinned stack (test tooling, MASTER_PLAN §9.2.19)
+name = "quic_loopback"
+required-features = ["quic"]
 
 [lints]
 workspace = true

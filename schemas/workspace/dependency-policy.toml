@@ -56,6 +56,29 @@ crates = [
   # pure-Rust zstd decoder ruzstd 0.9.1 (no dependency with default features off)
   "serde", "serde_core", "serde_derive", "serde_json", "itoa", "memchr", "zmij", "proc-macro2", "quote", "syn",
   "unicode-ident", "ruzstd",
+  # WP-M0-14 task 1: QUIC / WebTransport stack of CP-020's `quic` feature (SEAM-18 OD-TEL-06, XO option (B); note
+  # PLANS/implementation/notes/WP-M0-14-quic-stack-selection.md). rustls on aws-lc-rs; no ring or openssl on any Linux
+  # target. quinn core and UDP:
+  "quinn", "quinn-proto", "quinn-udp", "socket2", "mio", "rustc-hash", "lru-slab", "tinyvec", "fastbloom", "foldhash",
+  "siphasher", "libm", "rand_pcg", "chacha20", "web-time", "portable-atomic",
+  # web-transport-quinn and its moq-dev crates (exact pins in the root manifest), HTTP and URL types:
+  "web-transport-quinn", "web-transport-proto", "web-transport-trait", "kio", "http", "sfv", "base64", "url",
+  "form_urlencoded", "percent-encoding", "pin-utils", "smallvec",
+  # url -> idna -> ICU (the largest part of the graph; pinned at releases at least 14 days old):
+  "idna", "idna_adapter", "icu_collections", "icu_locale_core", "icu_normalizer", "icu_normalizer_data",
+  "icu_properties", "icu_properties_data", "icu_provider", "litemap", "potential_utf", "stable_deref_trait",
+  "tinystr", "utf8_iter", "writeable", "yoke", "yoke-derive", "zerofrom", "zerofrom-derive", "zerotrie", "zerovec",
+  "zerovec-derive",
+  # certificate verification forced by web-transport-quinn (quinn `platform-verifier`); openssl-probe is a pure-Rust
+  # certificate-path finder, not OpenSSL. jni, security-framework, schannel and winapi-util are other-OS entries of
+  # the lockfile only (Android, macOS, Windows) and compile into no Linux artifact:
+  "rustls-native-certs", "rustls-platform-verifier", "rustls-platform-verifier-android", "openssl-probe",
+  "webpki-root-certs", "jni", "jni-macros", "jni-sys", "jni-sys-macros", "simd_cesu8", "simdutf8", "combine",
+  "rustc_version", "walkdir", "same-file", "core-foundation", "security-framework", "security-framework-sys",
+  "schannel", "winapi-util",
+  # tracing and loom entries pulled in by the stack's optional/cfg(loom) dependencies (lockfile resolution):
+  "tracing-subscriber", "tracing-log", "sharded-slab", "thread_local", "matchers", "nu-ansi-term", "valuable",
+  "loom", "generator", "scoped-tls",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -86,14 +109,21 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           # WP-M0-16 task 1 (consensus engine graph): cfg probes and version checks; redb emits only cfg flags; the
           # wasm/haiku crates are lockfile-only on our targets
           "borsh", "iana-time-zone-haiku", "redb", "ref-cast", "rust_decimal", "rustversion", "wasm-bindgen",
-          "wasm-bindgen-shared", "wit-bindgen", "zerocopy"]
+          "wasm-bindgen-shared", "wit-bindgen", "zerocopy",
+          # WP-M0-14 task 1 (CP-020 `quic` feature graph; found with `cargo metadata --all-features`, because
+          # check-deps reads build-script facts from the default-feature graph): cfg probes and generated data tables;
+          # jni and generator are other-OS / cfg(loom) lockfile entries
+          "generator", "icu_normalizer_data", "icu_properties_data", "jni", "jni-macros", "libm", "portable-atomic",
+          "quinn", "quinn-udp", "valuable"]
 
 [proc-macros]
 crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",
           # WP-M0-16 task 1 (consensus engine graph)
           "borsh-derive", "clap_derive", "derive_more-impl", "futures-macro", "openraft-macros", "pin-project-internal",
           "ref-cast-impl", "rustversion", "tokio-macros", "tracing-attributes", "wasm-bindgen-macro",
-          "windows-implement", "windows-interface", "zerocopy-derive"]
+          "windows-implement", "windows-interface", "zerocopy-derive",
+          # WP-M0-14 task 1 (CP-020 `quic` feature graph, from `cargo metadata --all-features`)
+          "jni-macros", "jni-sys-macros", "yoke-derive", "zerofrom-derive", "zerovec-derive"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }

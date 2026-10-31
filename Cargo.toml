@@ -135,6 +135,21 @@ tracing       = { version = "=0.1.44", default-features = false, features = ["st
 openraft      = { version = "=0.9.25" }
 redb          = { version = "=4.4.0" }
 tokio         = { version = "=1.53.3", default-features = false }
+# QUIC / WebTransport stack for CP-020 (publisher, internal QUIC datagrams) and later the nv-stxctl native fast client:
+# SEAM-18 OD-TEL-06 "one stack, exact pins", XO decision of 1 November 2026, option (B) (WP-M0-14 task 1;
+# PLANS/implementation/notes/WP-M0-14-quic-stack-selection.md). rustls on the aws-lc-rs provider only; no `ring` or
+# `openssl` in the graph. web-transport-quinn turns on quinn's `platform-verifier`, `bloom` and `runtime-tokio` itself.
+# The moq-dev crates release several times a month, so every one is pinned exactly at a release at least 14 days old
+# (INV-WS-38). Used only behind CP-020's `quic` feature.
+quinn               = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+web-transport-quinn = { version = "=0.13.2", default-features = false, features = ["aws-lc-rs"] }   # 2026-10-07
+web-transport-proto = { version = "=0.6.2", default-features = false }   # 2026-09-02 (0.6.3 of 2026-10-23 is < 14 days)
+web-transport-trait = { version = "=0.5.0", default-features = false }   # 2026-09-27 (0.5.1, 0.5.2 are < 14 days)
+kio                 = { version = "=0.5.9", default-features = false }   # 2026-09-14 (web-transport-quinn needs ^0.5.4)
+# request and buffer types of the WebTransport API (bytes 1.12.1 is already in Cargo.lock)
+http                = { version = "=1.5.0", default-features = false, features = ["std"] }
+bytes               = { version = "=1.12.1", default-features = false, features = ["std"] }
+url                 = { version = "=2.5.8", default-features = false, features = ["std"] }
 # Safe Linux syscall wrappers (fallocate, pwritev2 with RWF_DSYNC, O_DIRECT, statvfs) for the WP-M0-12 durability
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
 # 1.1.5 (2026-09-16): 1.1.6 (2026-10-27) is inside the 14-day quarantine (INV-WS-38).
