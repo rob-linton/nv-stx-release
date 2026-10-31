@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
-| nv-stx services and tools involved | Every nv-stx runtime component is deployed, supervised, configured and budgeted under this seam. **Producers/enforcers:** `nv-stx-agent` with its built-in management host (the one resident core process; owner of the host installation journal, development-mode state machine, role lifecycle, footprint reporting, and the lazily launched privileged helper/updater oneshots); the off-card builder (`cargo xtask dist`, SEAM-01) and `nv-stx-plugin pack` (artifact producers). **Supervised processes:** `nv-stx-lb`, `nv-stx-storage` (with the extension host and its isolated plugin workers and configuration preview workers), `nv-stx-kms` (dedicated KMS cards, or a separate development process), `nv-stx-verifier` (device verifier and service-admission workers; name confirmed by the product owner 31 Oct 2026, not named by the architecture), `nv-stx-console` (headless console and PDK console backend; name confirmed by the product owner 31 Oct 2026, not named by the architecture), trusted provider processes (CP-023 administration, CP-020 rack telemetry publisher and 1 Hz baseline, CP-005 backup, CP-006 telemetry export, authentication providers, SEAM-26 NVIDIA adapters `nv-stx-provider@nvi-NN-<name>`). **Tools:** `nv-stxctl` (local enable/disable, `development enable/disable`, `console register`, footprint and status inspection), `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (deploy through the production path, read mode/epoch and supervision state), the Claude Code `nv-stx-dev-*` skills (SSH/OS recovery that must discover the published supervision profile). **Third parties under this seam's process model:** systemd and the OS package manager, TiKV and PD (shared metadata), HAProxy when it runs on a BlueField, on-demand GDB/LLDB (development only), and the pre-existing NVIDIA/OEM platform services (OVS, DOCA Telemetry Service, DMS, kubelet) as the protected platform baseline |
+| nv-stx services and tools involved | Every nv-stx runtime component is deployed, supervised, configured and budgeted under this seam. **Producers/enforcers:** `nv-stx-agent` with its built-in management host (the one resident core process; owner of the host installation journal, development-mode state machine, role lifecycle, footprint reporting, and the lazily launched privileged helper/updater oneshots); the off-card builder (`cargo xtask dist`, SEAM-01) and `nv-stx-plugin pack` (artifact producers). **Supervised processes:** `nv-stx-lb`, `nv-stx-storage` (with the extension host and its isolated plugin workers and configuration preview workers), `nv-stx-kms` (dedicated KMS cards, or a separate development process), `nv-stx-verifier` (device verifier and service-admission workers; name confirmed by the product owner 31 Oct 2026, not named by the architecture), `nv-stx-console` (headless console and PDK console backend; name confirmed by the product owner 31 Oct 2026, not named by the architecture), trusted provider processes (CP-023 administration, CP-020 rack telemetry publisher and 1 Hz baseline, CP-005 backup, CP-006 telemetry export, authentication providers, SEAM-26 NVIDIA adapters `nv-stx-provider@nvi-NN-<name>`). **Tools:** `nv-stxctl` (local enable/disable, `development enable/disable`, `console register`, footprint and status inspection), `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (deploy through the production path, read mode/epoch and supervision state), the Claude Code `nv-stx-dev-*` skills (SSH/OS recovery that must discover the published supervision profile). **Third parties under this seam's process model:** systemd and the OS package manager, TiKV and PD (shared metadata), HAProxy when it runs on a BlueField, on-demand GDB `gdbserver` from a `debug-tool` artifact (development only), and the pre-existing NVIDIA/OEM platform services (OVS, DOCA Telemetry Service, DMS, kubelet) as the protected platform baseline |
 | Owning crates | `crates/nv-stx-config/` (L1: config schema, layering, paths, resource presets, helper request, BOM record; `devmode::NodeMode` and the readiness record types `readiness::{NodeReadiness, RoleReadiness, RoleDesired, ProcessState, DataReady, AdmissionView, FootprintState}`, homed at L1 so L1/L2 consumers can use them: SEAM-13 §3.3, SEAM-17 §3.18.3, SEAM-11 OD-TOP-25 (a); brief §4); `crates/nv-stx-runtime/` (L4: shared service main, panic policy, signals, `sd_notify`, supervisor channel, readiness behaviour, re-exporting the `nv-stx-config` readiness types; proposed by SEAM-01 §3.1); `crates/nv-stx-package/` (artifact container, digests, signature envelope, trust policy, verification policy and records; co-owned with SEAM-16, which owns the extension sections of the manifest, SEAM-01 §3.4); agent modules `services/nv-stx-agent/src/{journal,devmode,lifecycle,supervisor,footprint,upgrade,hardening,bom}/` and the helper binary `services/nv-stx-agent/src/bin/nv-stx-helper.rs` (proposed); `packaging/` (systemd units, `sysusers.d`/`tmpfiles.d`, core-only `.deb` recipe; proposed top-level directory, OD-DEP-19) |
 | Consuming crates/services | `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`; `crates/nv-stx-extension/` (worker spawn placement, cgroup and UID rules, `PackageVerifier` use), `crates/nv-stx-mgmt-api/` (upgrade, footprint, readiness, mode status resources; `NodeMode` through the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`, SEAM-01 §3.3), `crates/nv-stx-console-proto/` (artifact digests and kinds in transfer), `crates/nv-stx-identity/` (identity key location, credential rotation at re-entry, `NodeMode`), `crates/nv-stx-telemetry/` (log/audit locations and budgets), `crates/nv-stx-admission/` (preset budgets, rendered `ResourceEnvelope` values), `crates/nv-stx-topology/` (instance tags from bootstrap config, per-role readiness record), `crates/nv-stx-net/` (bind addresses), `crates/nv-stx-kms-core/` (state directory), `crates/nv-stx-transport/` and `crates/nv-stx-rpc/` (socket paths), `crates/nv-stx-nvidia/` (memlock/hugepage limits); `providers/cp-0xx-*`; `plugins/*` (artifact format); `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tools/xtask/`; `tests/scenarios/` |
 | Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/effective-config.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json`, `schemas/config/presets/*.toml`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created). The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
@@ -80,7 +80,7 @@ The repository has no Rust code yet; every path below is a contract for code to 
 | Third party: TiKV and PD | Shared metadata processes on admitted cards | Run pinned ARM64 releases with explicit resource settings [ARCH] (MVP §6 L395; PDE §8 L176) | Run off-DPU or per namespace [ARCH] (MVP §6 L391; MVP §22 L1601) |
 | Third party: HAProxy | Frontend tier, optionally on BlueFields | Run as a separately sized tier when DPU-hosted [ARCH] (MVP §3 L80) | Receive TLS keys or object metadata [ARCH] (MVP §3 L155) |
 | Third party: NVIDIA/OEM platform services (OVS, DTS, DMS, kubelet) | Platform baseline | Stay in the declared baseline and keep their resources [ARCH] (MVP §3 L214; NVI §2 NVI-06 L55) | Be disabled to meet nv-stx footprint targets [ARCH] (MVP §3 L214) |
-| Third party: GDB/LLDB | On-demand development debugger | Launch on demand over authenticated SSH with private IPC [ARCH] (PDE §5 L117) | Run resident or expose a public port [ARCH] (ADMIN §9.5 L342; DIST §2.1 L61) |
+| Third party: GDB (`gdbserver` `debug-tool`; `rust-gdb` on the workstation) | On-demand development debugger | Launch on demand with private IPC: over the console channel through the helper's `LaunchDebugger` (§3.6), or over authenticated SSH for live core stepping (§3.22) [ARCH] (PDE §5 L117); debugger choice and launch verb [PROPOSED] (operator answer, 1 November 2026, DEV-1 OQ-D1-05) | Run resident, expose a public port or a socket of any kind, or be installed by an OS package manager [ARCH] (ADMIN §9.5 L342; DIST §2.1 L61); no package-manager install [PROPOSED] (same operator answer) |
 | Third party: NVIDIA native libraries (DOCA, cuObject, NIXL) | Declared native dependencies of data services and providers | Ship as pinned `native-dependency` artifacts behind the `native/nvidia-shim` boundary and load only in admitted data services/providers [ARCH] declared versioned dependencies (DIST §1 L13; MVP §4 L300); artifact kind [PROPOSED] | Be installed, initialized or discovered by the empty core [ARCH] (MVP §3 L183, L189); turn an NVIDIA container into a tenant plugin [ARCH] (NVI §1 L9) |
 | Third party: external HSM/KMS, identity providers, telemetry and backup destinations | Permitted integration endpoints | Be reached only by admitted providers/adapters with explicit configuration [ARCH] (MVP §3 L80, L177; CPD §1 L59) | Become a host-startup, storage or lb runtime dependency or need an x86 host-side shim [ARCH] (MVP §3 L80; MVP §10 L734; COV §2 L64) |
 
@@ -140,7 +140,8 @@ preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207;
 | Console | `bin/nv-stx-console` | `nv-stx-console.service` (production); user process (PDK) | `nvstx-console` | On its host only | mgmt-host; workstation or mgmt-host (PDK) | [ARCH] (DIST §4 L113; PDE §4 L72); name: [PROPOSED] decision, named by product owner 31 Oct 2026 (the architecture does not name it) |
 | HAProxy (optional on BF) | `bin/haproxy` (third-party runtime artifact) | `nv-stx-frontend.service` | `nvstx-frontend` | When the DPU-hosted frontend profile is selected | frontend-card | [ARCH] (MVP §3 L80); unit [PROPOSED]; configuration semantics SEAM-12 |
 | `nv-stxctl` | `bin/nv-stxctl` (core-only package) | none | invoking user (root for local mode and enable verbs) | No | every nv-stx card; workstation | [ARCH] (MVP §3 L173, L183) |
-| GDB/LLDB | `artifact_kind = debug-tool` | none (`systemd-run --slice=nvstx-dev.slice` by the operator over SSH) | root (SSH session) | No | dev-card in development mode only | [ARCH] (PDE §5 L117; ADMIN §9.5 L342); artifact kind [PROPOSED] |
+| GDB `gdbserver` (channel path: plugin, provider and data-service processes) | `artifact_kind = debug-tool` (`dev/tools/<digest>/`) | transient unit in `nvstx-dev.slice` started by `nv-stx-helper` for a `LaunchDebugger` request (§3.6); stdio over a FIFO pair, never a socket | root (helper-launched) | No | dev-card in development mode only | [ARCH] on demand, private IPC (PDE §5 L117; ADMIN §9.5 L342); launch verb, FIFO stdio [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
+| GDB `gdbserver` (live core stepping) | the same `debug-tool` artifact | none (`systemd-run --slice=nvstx-dev.slice` over authenticated SSH, stdio only, §3.22) | root (SSH session) | No | dev-card in development mode only | [ARCH] (PDE §5 L117; ADMIN §9.5 L342); artifact kind [PROPOSED] |
 | `nv-stx-plugin`, `nv-stx-pdk-mcp` | workstation binaries | none | developer | No | workstation | [ARCH] (PDE §4 L72) |
 
 Rules:
@@ -528,6 +529,20 @@ pub enum HelperAction {
     UnmountPool { pool_id: PoolId },
     /// Development only; refused unless expected_development_epoch is a current development epoch.
     ResetDevWorkspace { workspace: WorkspaceId },
+    /// Development only (operator answer, 1 November 2026, DEV-1 OQ-D1-05). Starts the installed `debug-tool`
+    /// (`gdbserver`) as a transient unit in nvstx-dev.slice attached to `target_pid`, with its stdio on the FIFO pair
+    /// /run/nv-stx/agent/dev/debug/<io>/{in,out}. Argument vector fixed by the helper; no free path, argument or
+    /// environment. Rules in the table below.
+    LaunchDebugger {
+        debug_tool: ArtifactDigest,        // an installed, verified `debug-tool` artifact under dev/tools/<digest>/
+        target_pid: u32,                   // inside nvstx.slice; never nv-stx-agent, nv-stx-helper or nv-stx-updater
+        target_build: ArtifactDigest,      // the installed release the target executes from: /proc/<pid>/exe must
+                                           // resolve inside /var/lib/nv-stx/releases/<target_build>/ (§3.9) and the
+                                           // file must be listed in that release's verified manifest
+        grant_id: DebugGrantId,            // SEAM-02 0x001E; current-epoch grant in record 0x0051 carrying `Attach`
+        io: DebugIoId,                     // names the FIFO pair; local string newtype [a-z0-9]{1,32} in
+                                           // nv_stx_config::helper, chosen by the agent; not a SEAM-02 ID kind
+    },
     StopDebugger { pids: Vec<u32> },       // only processes in nvstx-dev.slice
     RemoveRelease { artifact: ArtifactDigest }, // refused while any process maps it (§3.17)
 }
@@ -561,6 +576,9 @@ OD-NVP-19 (b)), so neither `nv-stx-config` nor `nv-stx-helper` gains an edge to 
 | Never formats or reclaims an occupied device without an explicit remotely supplied provisioning policy; never erases an existing filesystem silently | [ARCH] (MVP §5 L367; ADMIN §9.3 L296) |
 | Never flashes firmware/BFB, changes NIC/eSwitch/OVS state, routes, firewall or clock | [ARCH] (MVP §3 L189; NVI §2 NVI-11 L85; NVI §2 NVI-08 L67) |
 | Refuses `UnitControl` on units outside the nv-stx set and `StopDebugger` on processes outside `nvstx-dev.slice` | [PROPOSED]; never kill unrelated processes [ARCH] (PDE §5 L113) |
+| `LaunchDebugger` is refused (`DEP_HELPER_REFUSED`, audited `dep.helper.refused` with the cause) unless all hold: mode is `Development` and `expected_development_epoch` is the persisted epoch; `debug_tool` names an installed, verified, `development_only` `debug-tool` artifact under `/var/lib/nv-stx/dev/tools/<digest>/`; `target_pid` is alive, its cgroup is inside `nvstx.slice`, and it is not `nv-stx-agent`, `nv-stx-helper` or `nv-stx-updater` (attaching the agent would sever the channel; live core stepping uses the §3.22 SSH path); the target's executable (`/proc/<pid>/exe`) resolves inside `/var/lib/nv-stx/releases/<target_build>/` and is listed in that release's verified manifest; `grant_id` names a current-epoch, unexpired grant in record `0x0051` that carries `Attach` and names `target_build`; no debugger is already attached to `target_pid` (one tracer per target). The colocated development KMS is a permitted target in development mode: its keys are development keys that re-entry rotates (§7, INV-DEP-46) | [ARCH] grant per process and epoch binding (ADMIN §9.5 L336, L338, L342); checks [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
+| `LaunchDebugger` runs the debugger as a transient unit in `nvstx-dev.slice` under that slice's envelope (§3.8), with an argument vector the helper builds (attach to `target_pid`, communicate over stdio, single client, exit on detach; exact `gdbserver` flags qualified in DEV-1 WP-D1-11, not asserted here); stdio is a FIFO pair `/run/nv-stx/agent/dev/debug/<io>/{in,out}` the helper creates mode 0600 owned by `nvstx-agent` in a 0700 directory, which the agent relays as `DATA` frames on the attach's channel `REQUEST` stream (SEAM-17 §3.18.4, SEAM-23 §3.9.2) only for that stream's lifetime: the relay binds no socket, holds no credential and is not a resident debug relay (INV-DEP-29, SEAM-23 INV-CON-38); no socket of any kind is created (SEAM-12 INV-NET-20); outcome audited `dep.helper.executed`, and the agent records `dev.debug.attached`/`detached` (SEAM-18 §3.6) | [ARCH] private IPC, no public port (PDE §5 L117; DIST §2.1 L61); mechanism [PROPOSED] |
+| Debugger lifetime: the agent issues `StopDebugger` when the attach stream ends (`detach`, `END_STREAM`/`CANCEL`, channel loss), when the grant expires (monotonic clock, SEAM-17 §3.18.4), on session stop, on an epoch change and on disable; on start, before accepting any `dev.*` frame, the agent lists debugger units in `nvstx-dev.slice` and stops every one not bound to a current-epoch, unexpired grant, audited as a reconciliation; detaching resumes a paused target. Attaching or pausing never counts as DMA completion or lease release: buffers and mappings stay pinned or quarantined (INV-DEP-24) and leases that expire while paused are reported | [ARCH] DMA continues through pauses (PDE §5 L119); lifetime and orphan rule [PROPOSED] |
 | Refuses any action whose `expected_development_epoch` differs from the persisted epoch | [ARCH] mode change invalidates stale work (DIST §2.1 L55); check [PROPOSED] |
 | `ProvisionPool`/`MountPool` refuse a device whose writable ownership is recorded for another engine (for example an SPDK/SNAP service) or another owner in the SEAM-26 ownership registry, and never mount a boot/cache drive that was not explicitly enrolled | [ARCH] one owner per writable disk/controller (MVP §3 L212; NVI §2 NVI-09 L73); no implicit cache/boot drive enrollment (MVP §3 L82; MVP §18 L1316) |
 | `ProvisionPool`/`MountPool` are refused (`DEP_HELPER_REFUSED`) with cause `NVP_NOT_DELEGATED` in any of these cases: `ownership` is empty; no entry's `owner_ref.resource` names the target `WritableDisk` (the device named by `device` for `ProvisionPool`, the device holding `fs_uuid` for `MountPool`) or, where the registry records one, its `StorageController`; the latest `ResourceOwnership` record (`0x80A0`) for an entry's resource in the host journal up to and including `journal_seq` is missing or not `Assigned`, or does not hold the entry's delegation as `Active`; or the entry's `owner_ref.owner` differs from that record. They are refused with cause `NVP_OWNERSHIP_STALE` when the entry's `owner_ref.generation` or delegation version differs from that record. `registry_generation` is copied into the result and audit and is never compared. The helper reads the journal read-only and never writes it | [ARCH] explicit, versioned delegation (NVI §4 L142); claim field and match rule [PROPOSED] (SEAM-26 §3.8, INV-NVP-02, CT-NVP-08) |
@@ -1141,15 +1159,28 @@ proposes it (OD-DEP-07).
 `artifact_kind` values [PROPOSED] (OD-DEP-09): `core` (core-only package release), `data-service`
 (`nv-stx-lb`/`nv-stx-storage` releases), `kms-service`, `management-service` (`nv-stx-verifier`,
 `nv-stx-console`), `provider`, `plugin`, `native-dependency` (for example the `native/nvidia-shim`
-library, SEAM-10), `third-party-runtime` (TiKV, PD, HAProxy), `debug-tool` (development-only GDB/LLDB build),
+library, SEAM-10), `third-party-runtime` (TiKV, PD, HAProxy), `debug-tool` (development-only GDB `gdbserver` build),
 `profile` (signed release/profile manifest pinning exact digests per role for one deployment profile
 [ARCH] MVP §3 L175).
 
 Content rules for every kind [ARCH] unless tagged: entrypoints are prebuilt native ARM64 Linux executables
-built from Rust (or, for `third-party-runtime` and `native-dependency`, the declared vendor/third-party binaries);
+built from Rust (or, for `third-party-runtime` and `native-dependency`, the declared vendor/third-party binaries,
+and for `debug-tool` the third-party GDB `gdbserver` binary under the rule below);
 interpreters, embedded scripting engines, arbitrary scripts, Python/C/C++ worker implementations and install
 scripts are rejected as a way around the Rust-only rule; schemas, rules and model data are non-executable package
-data (MKT §5 L178; DIST §1 L11; MKT §5 L169). A manifest self-claim such as `language=rust` is never evidence of
+data (MKT §5 L178; DIST §1 L11; MKT §5 L169).
+
+`debug-tool` content rule [PROPOSED] (operator answer, 1 November 2026: the on-card debugger is GDB via the
+channel; settles DEV-1 OQ-D1-05 and DEV-2 Q3): the only entrypoint is the GDB `gdbserver` binary, built off card
+from pinned upstream source on the off-card builder with a build record (never built on the card, INV-DEP-10, and
+never taken from an OS package or installed by a package manager); the build carries no embedded scripting
+engine (the configure options that guarantee this are qualified in DEV-1 WP-D1-05, not asserted here);
+`development_only = true` is mandatory, so production admission rejects it (`DEP_DEV_ONLY_ARTIFACT`); it is accepted
+only in development mode under the current epoch (upload reserve action
+`mgmt:system.plugin_packages.uploads.create.debug_tool`, SEAM-17 §3.14.2) and delivered only through the console
+channel (SEAM-23), never copied over SSH; it is installed only under `/var/lib/nv-stx/dev/tools/<debug-tool-digest>/`,
+never on `PATH`, and removed on disable (§3.21); it runs only as §3.6 `LaunchDebugger` or the §3.22 SSH stepping path
+starts it. The workstation client is `rust-gdb`, which never runs on the card. A manifest self-claim such as `language=rust` is never evidence of
 the build inputs; only verified provenance is (DIST §2 L37). Additional models, signature feeds and dynamic
 dependencies are pinned by digest in `dependencies`; arbitrary runtime downloads are prohibited (MKT §9 L493).
 Debug and failpoint-enabled builds (named development failpoints, MVP §20 L1536) set `development_only = true`
@@ -1700,7 +1731,7 @@ a reset or unclaim [ARCH] (PDE §3 L58). Firmware/device settings are not change
 
 Disable sequence [ARCH] (ADMIN §9.5 L336, L344; PDE §3 L68; DIST §2.1 L65): persist `Disabling` with epoch+1 →
 `FenceEpoch` to every role → stop console and SSH debug attachments, on-demand debuggers (`StopDebugger`) and
-test jobs → revoke development session/channel capabilities and credentials (SEAM-23/13) → drain or fence active
+test jobs, and remove installed `debug-tool` artifacts from `/var/lib/nv-stx/dev/tools/` → revoke development session/channel capabilities and credentials (SEAM-23/13) → drain or fence active
 transfers; keep mappings while DMA is uncertain → mark unsigned and `development_only` installations ineligible
 (`failed: DEP_DEV_ONLY_ARTIFACT`) → detach the disposable dataset and key context → `ProductionIneligible`.
 Development SSH sessions are closed and scoped development access is revoked through the existing OS access
@@ -1756,7 +1787,7 @@ Recovery tooling rules:
 |---|---|
 | Before acting over SSH, verify the SSH host key and that the card's `node_id`/fingerprint and local mode match the assigned development session; a dead console is not permission to pick another target | [ARCH] (DIST §2.1 L59; PDE §4 L76) |
 | Inspect/restart only within the already granted development session; no new approval per routine restart and no dependency on the dead core API | [ARCH] (MVP §3 L252; ADMIN §9.5 L340; COV §3 L81) |
-| Attaching, pausing or changing a process with an on-demand debugger requires that process's current-epoch development grant (`DevelopmentGrant`, journal `0x0051`), checked by the tooling against `supervision-state.json`; root SSH itself stays governed by the OS access policy | [ARCH] grant per process (ADMIN §9.5 L338, L342); check mechanism [PROPOSED] |
+| Attaching, pausing or changing a process with an on-demand debugger requires that process's current-epoch development grant (`DevelopmentGrant`, journal `0x0051`): on the channel path the helper checks it for every `LaunchDebugger` (§3.6); on the SSH live-core-stepping path the tooling checks it against `supervision-state.json`; root SSH itself stays governed by the OS access policy | [ARCH] grant per process (ADMIN §9.5 L338, L342); check mechanism [PROPOSED] |
 | SSH recovery never installs, copies or replaces packages, and never edits `/var/lib/nv-stx`; plugin delivery and configuration resume through the recovered core channel | [ARCH] (PDE §2 L27; PCFG §7 L199; DIST §2.2 L73) |
 | A restart is a new process: volatile debugger context is lost and reported; ambiguous operations are not repeated until reconciled | [ARCH] (PDE §5 L115; MKT §11 L547) |
 | `/v1/recovery` in the running core may reinstall an operator-supplied admitted management provider; physical replacement, power, initial flashing and out-of-band access stay environmental prerequisites, and runbooks name the actual BMC/hardware dependencies because no API acts on an unpowered or failed card | [ARCH] (ADMIN §9.4 L322; MVP §15 L1029) |
@@ -1919,7 +1950,7 @@ Facts from brief §6; decisions [PROPOSED] unless tagged.
 | Registered memory | memlock ≈ 4 GB; preset total 580 MiB (§3.8: storage 320, lb 196, development KMS 64); no hugepages (none configured) |
 | Platform baseline | containerd + kubelet (DTS pod), OVS, DMS (`dmsd`), `mlx_ipmid`, XLIO/VMA daemons, rasdaemon, watchdog, dnsmasq, NetworkManager, systemd-networkd: all left running and counted [ARCH] (MVP §3 L214) |
 | Time | No time sync, clock > 1 year behind after reboot: `servo_owner = "platform"` with no admitted source ⇒ SEAM-06 evaluator `Unqualified`; operators set the clock from the host before runs; nv-stx never sets it |
-| Debugger | No gdb/lldb on card: a `debug-tool` artifact (development-only) is deployed under `/var/lib/nv-stx/dev/tools/` when live core stepping is requested [ARCH] (PDE §5 L111, L117) |
+| Debugger | No gdb/lldb on card, and none installed by apt: GDB's `gdbserver`, built off card, arrives as a development-only `debug-tool` artifact through the console channel into `/var/lib/nv-stx/dev/tools/` and runs only through `LaunchDebugger` (§3.6) or the SSH core-stepping path (§3.22); `rust-gdb` runs on the workstation [ARCH] (PDE §5 L111, L117); choice [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
 | Builds | Off-card warm-build box (Ubuntu 22.04/glibc 2.35); nothing is built on the card [ARCH] (MVP §4 L310) |
 | Thermal | Card idles 84-91 °C: footprint and workload runs are short and behind a thermal guard; the 24-hour drift run is scheduled only with operator approval and a guard that aborts on temperature |
 | Firmware/BFB | No BFB reinstall or firmware update without the operator's go; nv-stx never flashes [ARCH] (NVI §2 NVI-11 L85) |
@@ -1953,7 +1984,7 @@ pub struct PlatformBom {
     pub nv_stx_revision: String,           // source revision of the qualified core/providers
     pub toolchain: ToolchainFacts,         // Rust toolchain, Cargo.lock digest, SDK/RPC/ABI versions
     pub third_party: Vec<PinnedRelease>,   // TiKV, PD, HAProxy, vendor libraries: exact release and artifact digest
-    pub debugger: Option<PinnedRelease>,   // qualified GDB/LLDB build when offered
+    pub debugger: Option<PinnedRelease>,   // qualified GDB `gdbserver` `debug-tool` build when offered
     pub providers: Vec<ArtifactDigest>,    // provider packages in the profile
     pub limits: BomLimits,                 // thermal limit for measurement guards, other declared operating limits
 }
@@ -2019,6 +2050,7 @@ pub struct PlatformBom {
 | INV-DEP-47 | A storage attachment that is not owned or accessed by the DPU without a host storage service (for example host-exported NVMe-oF) is never recorded as qualification evidence for DPU-owned storage | [ARCH] (MVP §1 L48; MVP §5 L355); label [PROPOSED] |
 | INV-DEP-48 | A core or role that fails after an authorized activation is reported with explicit failure/recovery status; nothing reverts it automatically | [ARCH] (DIST §5 L140; CPD §6 L255) |
 | INV-DEP-49 | No package installs cron jobs, systemd timers, shell access, administrator permissions or a per-plugin listener | [ARCH] (CPD §5 L238; MKT intro L9; PCFG §1 L13) |
+| INV-DEP-50 | An on-card debugger runs only from a verified, `development_only` `debug-tool` artifact delivered through the console channel, only in development mode under the current epoch, only in `nvstx-dev.slice`, started only by `LaunchDebugger` (§3.6) or the §3.22 SSH stepping path, attached only to a grant-matched process inside `nvstx.slice`, one tracer per target, with stdio-only transport and no socket; it never outlives its grant, and none is installed by an OS package manager | [ARCH] on demand, private IPC, no public port, grant per process (PDE §5 L117; ADMIN §9.5 L338, L342; DIST §2.1 L61); rule [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
 
 ## 5 Versioning and compatibility
 
@@ -2110,7 +2142,9 @@ during stop restarts into `FencePending`.
   authorization, digests, target/ABI and resource limits stay enforced in development (MVP §3 L250;
   MVP §20 L1536).
 - [ARCH] GDB server has no built-in authentication; native debugger transport is private (SSH, local IPC) and
-  never a public port (PDE §5 L117; DIST §2.1 L61).
+  never a public port (PDE §5 L117; DIST §2.1 L61). [PROPOSED] On the card `gdbserver` speaks only over stdio: a
+  FIFO pair owned by `nvstx-agent` (mode 0600, directory 0700) on the channel path, the SSH session's stdio on the
+  stepping path; it never opens a TCP, UDP or Unix socket (INV-DEP-50).
 - [ARCH] The console's deployment credential is neither a publisher signing key nor a grant to read tenant
   objects (DIST §4 L121); the card verifies independently of the console's precheck (MVP §15 L1033).
 - [ARCH] Node recovery may restore artifacts but cannot approve a new global issuer, bypass cluster admission
@@ -2230,6 +2264,7 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-56 | Helper ownership claims: these `ProvisionPool`/`MountPool` requests are refused and audited: an empty `ownership`; no claim for the target `WritableDisk` (or, where recorded, its `StorageController`); a claim whose `owner_ref` owner, generation or delegation differs from the latest `0x80A0` record for that resource up to `journal_seq`; a claim whose record is not `Assigned`. A request whose claims all match succeeds whatever its `registry_generation`. `MountPool` mounts only at `/srv/nv-stx/pools/<pool-id>/` | unit + real-card |
 | CT-DEP-57 | Socket and directory access: `nvstx-agent` and `nvstx-cp023` reach `mdbroker/broker.sock` but cannot traverse `/run/nv-stx/storage/`; `admin.sock` serves only the development verbs and `mgmt.sock` serves node claim and the other `LocalOnly` routes to uid 0; lb and storage write their audit spool under `spool/<role>/` within their unit sandbox | real-card |
 | CT-DEP-58 | Step 3 and step 8 codes and order: an unknown field in the `extension` object ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED` (step 3); a `plugin` package whose capability exceeds the installing authority's ceiling ⇒ `EXT_PACKAGE_REJECTED` (`capability_ceiling`), and a tenant-installed privileged class ⇒ `EXT_PACKAGE_REJECTED` (`class_not_permitted`), never `DEP_PRIVILEGE_EXCEEDED`; a non-extension artifact (for example `data-service`) whose `privileges` exceed its `execution_class` ceiling ⇒ `DEP_PRIVILEGE_EXCEEDED`; a package that passes V8-V12 but does not fit the preset ⇒ `DEP_PRESET_UNFIT` | unit + golden-fixture |
+| CT-DEP-59 | `LaunchDebugger`: each of these is refused with `DEP_HELPER_REFUSED` and audited `dep.helper.refused` with its cause, and nothing is started: mode not `Development`; stale `expected_development_epoch`; `debug_tool` not an installed `debug-tool` artifact; `target_pid` outside `nvstx.slice`; the `nv-stx-agent` PID; missing, expired or other-epoch grant; grant without `Attach`; `target_build` not the release the target executes from; a second debugger on an already traced PID. Paired positive: a grant-matched attach to a `pdk-probe` worker succeeds, stops at a breakpoint, inspects state through `rust-gdb` and detaches, and the target resumes. Grant expiry and an agent restart each end the attached debugger (orphan reconciliation) and resume the target. Socket inventory before, during and after shows no new socket (with CT-DEP-32); a production-mode card rejects the `debug-tool` artifact (`DEP_DEV_ONLY_ARTIFACT`) | unit + real-card |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2468,6 +2503,7 @@ When this seam changes, the following change together in one commit or pull requ
 | Development mode commands, entry, persistence, unsigned admission, debug builds, disable | PDE §3 L52-L68 |
 | PDK console; no relay; SSH exception; session grant | PDE §4 L72-L76, L87 |
 | Builds pinned; packages by digest; worker isolation; symbols; core channel; GDB rules; DMA during pauses | PDE §5 L105-L119 |
+| Debugger is GDB via the channel: off-card `gdbserver` as a dev-only `debug-tool`, typed `LaunchDebugger`, stdio only, `rust-gdb` on the workstation, no apt install on the card (§3.2, §3.6, §3.14, §3.26, INV-DEP-50, CT-DEP-59) | Operator answer, 1 November 2026 (/blockers; DEV-1 OQ-D1-05, DEV-2 Q3) [PROPOSED until recorded in `PLANS/implementation/OPERATOR-DECISIONS.md`] |
 | DEV milestones | PDE §7 L141-L151 |
 | Qualification, acceptance and footprint measurement | PDE §8 L157-L171 |
 | TiKV/PD ARM64 artifacts need qualification | PDE §8 L176 |
@@ -2625,3 +2661,17 @@ When this seam changes, the following change together in one commit or pull requ
   `nv-stx-meta/{tikv,pd}/` subtree beside the pool root, updates the TiKV placement rule and adds the boot-SSD rule.
   §3.26 TiKV/PD and data-pool rows, §9 M0 and DEV-0 rows (card-owned-disk evidence is release-gate evidence that never
   gates DEV-0), and §11 SEAM-03 and SEAM-04 rows updated. Version kept at 0.1; no ID added, renumbered or retired.
+- 0.2, 1 November 2026: the on-card debugger is GDB via the channel (operator answer, 1 November 2026, /blockers;
+  settles DEV-1 OQ-D1-05 and DEV-2 Q3). §3.14 admits `debug-tool` as a development-only third-party binary (GDB
+  `gdbserver` built off card from pinned source, never on the card or from an OS package, `development_only = true`,
+  development mode only, channel delivery only, installed under `dev/tools/<digest>/`, removed on disable). §3.6 adds
+  `HelperAction::LaunchDebugger { debug_tool, target_pid, target_build, grant_id, io }` with its refusal rules
+  (epoch, installed artifact, target inside `nvstx.slice` and never the agent/helper/updater, grant with `Attach`
+  matching the loaded build, one tracer per target), stdio over an agent-owned FIFO pair (no socket), lifetime bound
+  to the grant and orphan reconciliation at agent start. §2 and §3.2 rows split the channel path and the SSH
+  core-stepping path; §3.21 disable removes `dev/tools/`; §3.22 names the channel-path grant check; §3.26 and §3.27
+  name `gdbserver`; §7 adds the stdio-only rule. New INV-DEP-50 and CT-DEP-59; no OD added, closed or renumbered.
+  Ripple: SEAM-17 §3.18.4 (`dev.processes.attach` queues `LaunchDebugger`), version 0.2. After the SEAM-17 owner
+  review (nv-stx3, #22): the FIFO relay carries `DATA` frames on the attach's SEAM-23 `REQUEST` stream only for that
+  stream's lifetime and is not a resident debug relay (INV-CON-38); the debugger also stops when the attach stream
+  ends, including on channel loss.
