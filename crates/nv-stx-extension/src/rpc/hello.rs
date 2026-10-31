@@ -67,7 +67,9 @@ pub enum HelloRefusal {
 }
 
 impl HelloRefusal {
-    /// The EXT code the refusal maps to.
+    /// The EXT code the refusal maps to. Digest and nonce failures map to `EXT_WORKER_CRASHED` (gate-indeterminate,
+    /// fail closed) because SEAM-16 0.2 §6.1 has no authentication code; a dedicated code is proposed for SEAM-16
+    /// 0.3 (review of #34, N4).
     pub fn ext_error(self) -> ExtError {
         match self {
             HelloRefusal::NoCommonVersion
@@ -78,9 +80,27 @@ impl HelloRefusal {
     }
 }
 
+/// Compares two 32-byte values without an early exit. Best effort: `black_box` keeps the optimiser from turning the
+/// fold into a short-circuit, but no constant-time guarantee is claimed for every target.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
 /// Negotiates a worker session. Peer identity (kernel-attached `SCM_CREDENTIALS` against the spawn pidfd,
 /// SEAM-16 §3.12.1) is checked by the supervisor before this runs.
 pub fn negotiate(w: &HelloOffer, b: &BrokerOffer) -> Result<Agreed, HelloRefusal> {
+    // The nonce authenticates the peer (SEAM-16 §3.12.1 check 3), so it is checked before anything the worker
+    // reports, and both 32-byte values are compared without an early exit.
+    if !ct_eq_32(&w.spawn_nonce, &b.spawn_nonce) {
+        return Err(HelloRefusal::NonceMismatch);
+    }
+    // SEAM-16 INV-EXT-59: a session is bound to the release digest of the executable the supervisor launched.
+    let pinned = ct_eq_32(&w.release_digest, &b.pinned_digest);
+    let launched = ct_eq_32(&w.release_digest, &b.launched_digest);
+    if !(pinned & launched) {
+        return Err(HelloRefusal::DigestMismatch);
+    }
     let lo = w.rpc_min.max(b.rpc_min);
     let hi = w.rpc_max.min(b.rpc_max);
     if lo > hi || w.rpc_min > w.rpc_max {
@@ -92,13 +112,6 @@ pub fn negotiate(w: &HelloOffer, b: &BrokerOffer) -> Result<Agreed, HelloRefusal
     }
     if b.required_features & !(w.required_features | w.optional_features) != 0 {
         return Err(HelloRefusal::MissingRequiredFeature);
-    }
-    // SEAM-16 INV-EXT-59: a session is bound to the release digest of the executable the supervisor launched.
-    if w.release_digest != b.pinned_digest || w.release_digest != b.launched_digest {
-        return Err(HelloRefusal::DigestMismatch);
-    }
-    if w.spawn_nonce != b.spawn_nonce {
-        return Err(HelloRefusal::NonceMismatch);
     }
     Ok(Agreed {
         rpc_version: hi,
@@ -184,5 +197,29 @@ mod tests {
         let mut b7 = b;
         b7.spawn_nonce = [0; 32];
         assert_eq!(negotiate(&w, &b7), Err(HelloRefusal::NonceMismatch));
+    }
+
+    #[test]
+    fn nonce_checked_before_digest_and_version() {
+        let (w, mut b) = pair();
+        b.spawn_nonce = [0; 32];
+        b.pinned_digest = [8; 32];
+        b.rpc_min = 9;
+        b.rpc_max = 9;
+        assert_eq!(negotiate(&w, &b), Err(HelloRefusal::NonceMismatch));
+        // with the nonce right, the digest is reported next
+        b.spawn_nonce = w.spawn_nonce;
+        assert_eq!(negotiate(&w, &b), Err(HelloRefusal::DigestMismatch));
+    }
+
+    #[test]
+    fn ct_eq_32_pairs() {
+        let a = [5u8; 32];
+        assert!(ct_eq_32(&a, &a.clone()));
+        for i in [0usize, 15, 31] {
+            let mut d = a;
+            d[i] ^= 1;
+            assert!(!ct_eq_32(&a, &d), "difference at byte {i} not seen");
+        }
     }
 }

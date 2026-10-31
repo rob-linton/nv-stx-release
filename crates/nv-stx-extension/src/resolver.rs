@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use nv_stx_extension_api::hooks::{FailurePolicy, HookId};
+use nv_stx_extension_api::hooks::{DispatchMode, FailurePolicy, HookId};
 
 /// One step of a pipeline plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub enum PlanError {
     RequiredGateFailsOpen,
     /// A step subscribes a hook packages cannot subscribe (`object.commit-check`).
     NotSubscribable,
+    /// A required gate on an asynchronous hook, which can never veto an acknowledged operation (INV-EXT-24).
+    AsyncHookCannotBeRequired,
 }
 
 /// Bounded plan cache (SEAM-16 §3.10.1: 4 096 entries per service instance).
@@ -92,6 +94,12 @@ impl<K: Hash + Eq + Clone, B: Clone> PlanCache<K, B> {
         }
         let steps = build();
         for s in &steps {
+            // SEAM-16 INV-EXT-24: an asynchronous hook never vetoes or reverses an acknowledged operation, so it can
+            // never be a required gate. A `Declared` hook subscribed in its asynchronous form needs the same refusal
+            // once the manifest declaration reaches the plan (dispatcher, WP-D1-07).
+            if s.required && s.hook.descriptor().mode == DispatchMode::Async {
+                return Err(PlanError::AsyncHookCannotBeRequired);
+            }
             // SEAM-16 INV-EXT-18: a required gate never fails open, so a plan that would let it is refused.
             if s.required && !s.failure.permitted_for_required_gate() {
                 return Err(PlanError::RequiredGateFailsOpen);
@@ -203,6 +211,48 @@ mod tests {
         assert_eq!(
             c.get_or_build(&2, || vec![cc]),
             Err(PlanError::NotSubscribable)
+        );
+    }
+
+    #[test]
+    fn async_hook_cannot_be_required() {
+        use nv_stx_extension_api::hooks::CATALOGUE;
+        let asyncs: Vec<HookId> = CATALOGUE
+            .iter()
+            .filter(|d| d.mode == DispatchMode::Async)
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(asyncs.len(), 12, "SEAM-16 §3.9 lists 12 async hooks");
+        let mut c: PlanCache<u16, u32> = PlanCache::new(64);
+        for h in asyncs {
+            let required = PlanStep {
+                binding: 1,
+                hook: h,
+                required: true,
+                failure: FailurePolicy::Deny,
+            };
+            assert_eq!(
+                c.get_or_build(&h.code(), || vec![required]),
+                Err(PlanError::AsyncHookCannotBeRequired),
+                "{} accepted as a required gate",
+                h.name()
+            );
+            assert!(c.is_empty(), "a refused plan is not cached");
+            // positive pair: the same hook as an optional subscription builds
+            let optional = PlanStep {
+                binding: 1,
+                hook: h,
+                required: false,
+                failure: FailurePolicy::RetryThenDeadLetter,
+            };
+            let plan = c.get_or_build(&h.code(), || vec![optional]).unwrap();
+            assert_eq!(plan.steps().len(), 1);
+            c.invalidate(&h.code());
+        }
+        // a synchronous gate may still be required
+        assert!(
+            c.get_or_build(&0, || vec![step(true, FailurePolicy::Deny)])
+                .is_ok()
         );
     }
 

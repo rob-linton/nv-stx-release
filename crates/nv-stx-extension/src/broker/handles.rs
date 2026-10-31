@@ -62,45 +62,80 @@ impl HandleTable {
         }
     }
 
-    /// Issues a handle of `kind` for `invocation`, valid until `expires`. Fails when the table is full.
+    /// Issues a handle of `kind` for `invocation`, valid until `expires`; `now` is the caller's monotonic instant.
+    /// When the table is full, handles that have expired by `now` are reclaimed first; it fails only when every slot
+    /// holds a live handle (or is retired).
     pub fn issue(
         &mut self,
         kind: HandleKind,
         invocation: u64,
         expires: Instant,
+        now: Instant,
     ) -> Result<Handle, ExtError> {
-        let entry = Some(Entry {
+        let entry = Entry {
             kind,
             invocation,
             expires,
-        });
-        if let Some((i, s)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| s.entry.is_none())
-        {
-            s.generation = s.generation.wrapping_add(1);
-            s.entry = entry;
+        };
+        if let Some(i) = self.free_slot() {
+            return self.fill(i, entry);
+        }
+        if self.slots.len() < self.max_slots {
+            let slot =
+                u32::try_from(self.slots.len()).map_err(|_| ExtError::WorkerResourceExceeded)?;
+            self.slots.push(Slot {
+                generation: 1,
+                entry: Some(entry),
+            });
             return Ok(Handle {
-                slot: u32::try_from(i).map_err(|_| ExtError::WorkerResourceExceeded)?,
-                generation: s.generation,
+                slot,
+                generation: 1,
                 kind,
             });
         }
-        if self.slots.len() >= self.max_slots {
-            return Err(ExtError::WorkerResourceExceeded);
+        // An expired handle no longer resolves, so its slot can be reclaimed; the generation bump on reuse keeps the
+        // expired handle dead.
+        for s in &mut self.slots {
+            if s.entry.as_ref().is_some_and(|e| now >= e.expires) {
+                s.entry = None;
+            }
         }
-        let slot = u32::try_from(self.slots.len()).map_err(|_| ExtError::WorkerResourceExceeded)?;
-        self.slots.push(Slot {
-            generation: 1,
-            entry,
-        });
+        match self.free_slot() {
+            Some(i) => self.fill(i, entry),
+            None => Err(ExtError::WorkerResourceExceeded),
+        }
+    }
+
+    /// A free slot that can still be reissued. A slot whose generation reached `u32::MAX` is retired: reusing it
+    /// would wrap the generation and let a stale handle resolve again.
+    fn free_slot(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.entry.is_none() && s.generation < u32::MAX)
+    }
+
+    fn fill(&mut self, i: usize, entry: Entry) -> Result<Handle, ExtError> {
+        let slot = u32::try_from(i).map_err(|_| ExtError::WorkerResourceExceeded)?;
+        let s = self
+            .slots
+            .get_mut(i)
+            .ok_or(ExtError::WorkerResourceExceeded)?;
+        // SEAM-16 INV-EXT-32: the slot generation increments on every reuse and never wraps.
+        s.generation = s.generation.saturating_add(1);
+        let kind = entry.kind;
+        s.entry = Some(entry);
         Ok(Handle {
             slot,
-            generation: 1,
+            generation: s.generation,
             kind,
         })
+    }
+
+    #[cfg(test)]
+    fn set_generation(&mut self, slot: usize, generation: u32) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.generation = generation;
+        }
     }
 
     /// Resolves a handle presented by the worker in `invocation` at `now`. Any mismatch is `EXT_HANDLE_INVALID`.
@@ -165,7 +200,7 @@ mod tests {
         let t0 = Instant::now();
         let later = t0 + Duration::from_secs(5);
         let mut t = HandleTable::new(4);
-        let h = t.issue(HandleKind::Source, 1, later).unwrap();
+        let h = t.issue(HandleKind::Source, 1, later, t0).unwrap();
         // positive: the valid handle in its own invocation resolves
         assert_eq!(t.resolve(h, HandleKind::Source, 1, t0), Ok(()));
         // forged slot, forged generation, wrong kind, wrong invocation, expired
@@ -215,8 +250,8 @@ mod tests {
         let t0 = Instant::now();
         let exp = t0 + Duration::from_secs(5);
         let mut t = HandleTable::new(4);
-        let a = t.issue(HandleKind::Source, 1, exp).unwrap();
-        let keep = t.issue(HandleKind::Job, 2, exp).unwrap();
+        let a = t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        let keep = t.issue(HandleKind::Job, 2, exp, t0).unwrap();
         t.end_invocation(1);
         assert_eq!(
             t.resolve(a, HandleKind::Source, 1, t0),
@@ -228,7 +263,7 @@ mod tests {
             "other invocation untouched"
         );
         // the slot is reused with a new generation; the old handle stays dead
-        let b = t.issue(HandleKind::Source, 3, exp).unwrap();
+        let b = t.issue(HandleKind::Source, 3, exp, t0).unwrap();
         assert_eq!(b.slot, a.slot);
         assert_ne!(b.generation, a.generation);
         assert_eq!(
@@ -245,14 +280,70 @@ mod tests {
 
     #[test]
     fn table_is_bounded() {
-        let exp = Instant::now() + Duration::from_secs(1);
+        let t0 = Instant::now();
+        let exp = t0 + Duration::from_secs(1);
         let mut t = HandleTable::new(2);
-        t.issue(HandleKind::Source, 1, exp).unwrap();
-        t.issue(HandleKind::Source, 1, exp).unwrap();
+        t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        t.issue(HandleKind::Source, 1, exp, t0).unwrap();
         assert_eq!(
-            t.issue(HandleKind::Source, 1, exp),
-            Err(ExtError::WorkerResourceExceeded)
+            t.issue(HandleKind::Source, 1, exp, t0),
+            Err(ExtError::WorkerResourceExceeded),
+            "a full table of live handles refuses"
         );
         assert_eq!(t.live(), 2);
+    }
+
+    #[test]
+    fn expired_handles_are_reclaimed_when_full() {
+        let t0 = Instant::now();
+        let exp = t0 + Duration::from_secs(1);
+        let after = exp + Duration::from_millis(1);
+        let mut t = HandleTable::new(2);
+        let old = t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        // paired refusal: before expiry the full table refuses
+        assert_eq!(
+            t.issue(HandleKind::Source, 1, exp, t0),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        // after expiry the slots are reclaimed and a new handle issues
+        let fresh = t
+            .issue(HandleKind::Source, 1, after + Duration::from_secs(5), after)
+            .unwrap();
+        assert_eq!(t.resolve(fresh, HandleKind::Source, 1, after), Ok(()));
+        assert_eq!(
+            t.resolve(old, HandleKind::Source, 1, t0),
+            Err(ExtError::HandleInvalid),
+            "the reclaimed handle stays dead even at an earlier instant"
+        );
+    }
+
+    #[test]
+    fn generation_saturates_and_retires_slot() {
+        let t0 = Instant::now();
+        let exp = t0 + Duration::from_secs(5);
+        let mut t = HandleTable::new(4);
+        let first = t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        t.release(first);
+        t.set_generation(0, u32::MAX - 1);
+        let last = t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        assert_eq!((last.slot, last.generation), (0, u32::MAX));
+        assert_eq!(t.resolve(last, HandleKind::Source, 1, t0), Ok(()));
+        t.release(last);
+        // the slot is retired: the next handle uses a new slot, and the old generation never resolves again
+        let next = t.issue(HandleKind::Source, 1, exp, t0).unwrap();
+        assert_eq!(next.slot, 1);
+        assert_eq!(
+            t.resolve(last, HandleKind::Source, 1, t0),
+            Err(ExtError::HandleInvalid)
+        );
+        let stale = Handle {
+            generation: 1,
+            ..last
+        };
+        assert_eq!(
+            t.resolve(stale, HandleKind::Source, 1, t0),
+            Err(ExtError::HandleInvalid)
+        );
     }
 }

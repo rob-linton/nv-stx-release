@@ -85,6 +85,60 @@ impl CapabilitySet {
         }
         CapabilitySet(s)
     }
+
+    /// The members for which `keep` holds.
+    pub fn filter(&self, keep: impl Fn(&CapabilityName) -> bool) -> CapabilitySet {
+        CapabilitySet(self.0.iter().filter(|c| keep(c)).cloned().collect())
+    }
+}
+
+/// Whether a capability reaches object bytes or the buffers that hold them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyClass {
+    /// Reads, maps or moves object bytes or buffers; never given to a hook without byte access.
+    Body,
+    /// Reaches no object bytes.
+    NonBody,
+}
+
+/// The SEAM-16 §3.14.1 capability registry, each name classified for the hook mask. A row ending in `:` is the
+/// prefix of a parameterised name (`egress:<destination-profile>`, `native.op:<operation>`,
+/// `mutation.propose:{copy,tag,delete}`).
+///
+/// [DESIGN] The body class is derived from the "Grants" column. `native.op:`, `native.map-window` and
+/// `transfer.remote` are `Body` because they act on buffers that hold object bytes. A test keeps this table equal to
+/// the seam table, so a capability added to the seam and not classified here fails the build.
+pub const CAPABILITY_REGISTRY: [(&str, BodyClass); 17] = [
+    ("metadata.read", BodyClass::NonBody),
+    ("source.read", BodyClass::Body),
+    ("source.range", BodyClass::Body),
+    ("source.inspect-quarantined", BodyClass::Body),
+    ("derived.create", BodyClass::NonBody),
+    ("metadata.propose", BodyClass::NonBody),
+    ("mutation.propose:", BodyClass::NonBody),
+    ("state.private", BodyClass::NonBody),
+    ("catalog.list", BodyClass::NonBody),
+    ("catalog.snapshot", BodyClass::NonBody),
+    ("job.submit", BodyClass::NonBody),
+    ("egress:", BodyClass::NonBody),
+    ("native.op:", BodyClass::Body),
+    ("native.map-window", BodyClass::Body),
+    ("transfer.remote", BodyClass::Body),
+    ("metric.emit", BodyClass::NonBody),
+    ("log.emit", BodyClass::NonBody),
+];
+
+/// The registry class of `name`; `None` for a name the registry does not list (a bare prefix such as `egress:` is
+/// not a capability either).
+pub fn body_class(name: &str) -> Option<BodyClass> {
+    CAPABILITY_REGISTRY.iter().find_map(|(entry, class)| {
+        let hit = if entry.ends_with(':') {
+            name.len() > entry.len() && name.starts_with(entry)
+        } else {
+            name == *entry
+        };
+        hit.then_some(*class)
+    })
 }
 
 /// The inputs whose intersection is the effective capability set of one `(binding generation, hook)`.
@@ -232,6 +286,55 @@ mod tests {
         assert!(admit.is_some_and(|s| s.contains("metadata.read")));
         let inspect = HookId::from_name("put.inspect").map(|h| effective(&inp, h));
         assert!(inspect.is_some_and(|s| s.contains("source.read")));
+    }
+
+    /// The capability names of the SEAM-16 §3.14.1 table (first column only), parameterised names as prefixes.
+    fn seam_registry_names() -> BTreeSet<String> {
+        let doc = include_str!("../../../PLANS/architecture/seams/SEAM-16-plugin-extension.md");
+        let section = doc
+            .split("#### 3.14.1 Capability registry")
+            .nth(1)
+            .and_then(|s| s.split("#### 3.14.2").next())
+            .unwrap_or("");
+        let mut out = BTreeSet::new();
+        for line in section.lines().filter(|l| l.starts_with("| `")) {
+            let first = line.split('|').nth(1).unwrap_or("");
+            for tok in first.split('`').skip(1).step_by(2) {
+                let name = match tok.find(['<', '{']) {
+                    Some(i) => &tok[..i],
+                    None => tok,
+                };
+                out.insert(name.to_owned());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn registry_matches_seam_table() {
+        let seam = seam_registry_names();
+        assert!(
+            seam.len() >= 15,
+            "parsed only {} names: {seam:?}",
+            seam.len()
+        );
+        let ours: BTreeSet<String> = CAPABILITY_REGISTRY
+            .iter()
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        assert_eq!(ours.len(), CAPABILITY_REGISTRY.len(), "duplicate row");
+        assert_eq!(ours, seam, "registry and SEAM-16 §3.14.1 differ");
+    }
+
+    #[test]
+    fn body_class_lookup() {
+        assert_eq!(body_class("source.read"), Some(BodyClass::Body));
+        assert_eq!(body_class("native.op:lz4"), Some(BodyClass::Body));
+        assert_eq!(body_class("egress:hook-v1"), Some(BodyClass::NonBody));
+        assert_eq!(body_class("metadata.read"), Some(BodyClass::NonBody));
+        // a bare prefix and an unregistered name are unclassified
+        assert_eq!(body_class("egress:"), None);
+        assert_eq!(body_class("source.peek"), None);
     }
 
     #[test]

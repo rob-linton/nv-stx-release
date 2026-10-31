@@ -3,7 +3,7 @@
 //! Codes and names are [PROPOSED] in SEAM-16 0.2 and are interim until the Gate B2 freeze. Default and maximum
 //! deadlines are not coded here: they are [PROPOSED] defaults owned by OD-EXT-14 and measured by WP-M0-15 task 5.
 
-use crate::capability::{CapabilityName, CapabilitySet};
+use crate::capability::{BodyClass, CapabilitySet, body_class};
 
 /// How a hook is dispatched (SEAM-16 §3.9 "Mode" column, grouped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +57,11 @@ impl HookId {
     /// The descriptor of this hook.
     pub fn descriptor(self) -> &'static HookDescriptor {
         // Every HookId is constructed from the catalogue, so the lookup always succeeds; the fallback keeps the
-        // function total without a panic path.
+        // function total without a panic path and is a non-subscribable sentinel, never a real gate.
         CATALOGUE
             .iter()
             .find(|d| d.id == self)
-            .unwrap_or(&CATALOGUE[0])
+            .unwrap_or(&UNKNOWN_HOOK)
     }
 
     /// The canonical hook name, for example `put.admit`.
@@ -96,26 +96,29 @@ pub struct HookDescriptor {
     pub subscribable: bool,
 }
 
-/// Capabilities that reach object bytes; removed by the hook mask of every hook whose byte access is `None`.
-pub const BODY_CAPABILITIES: [&str; 3] =
-    ["source.read", "source.range", "source.inspect-quarantined"];
-
 impl HookDescriptor {
     /// The capability mask of this hook (§3.14.2 `HookDescriptor::of(hook).capability_mask()`), applied to the
     /// requested capabilities: a metadata hook never receives a body capability.
     pub fn mask(&self, requested: &CapabilitySet) -> CapabilitySet {
-        // SEAM-16 INV-EXT-32: a metadata hook receives no body handle, even if the same worker reads bytes for
-        // another hook ([DESIGN] mask derived from the §3.9 byte-access column).
         if self.byte_access.may_read_bytes() {
             return requested.clone();
         }
-        requested.without(
-            BODY_CAPABILITIES
-                .iter()
-                .filter_map(|c| CapabilityName::new(c).ok()),
-        )
+        // SEAM-16 INV-EXT-32: a metadata hook receives no body handle, even if the same worker reads bytes for
+        // another hook. The mask is an allow list ([DESIGN] from the §3.9 byte-access column): only names the
+        // registry classifies as non-body survive, so an unclassified or future body capability fails closed.
+        requested.filter(|c| body_class(c.as_str()) == Some(BodyClass::NonBody))
     }
 }
+
+/// Descriptor returned for a code outside the catalogue: not subscribable and without byte access, so nothing can
+/// inherit a gate's descriptor through it.
+static UNKNOWN_HOOK: HookDescriptor = HookDescriptor {
+    id: HookId(0),
+    name: "unknown",
+    mode: DispatchMode::CoreOnly,
+    byte_access: ByteAccess::None,
+    subscribable: false,
+};
 
 const fn row(
     code: u16,
@@ -272,6 +275,44 @@ mod tests {
         let cc = HookId::from_name("object.commit-check").map(HookId::descriptor);
         assert!(cc.is_some_and(|d| !d.subscribable));
         assert!(CATALOGUE.iter().filter(|d| !d.subscribable).count() == 1);
+    }
+
+    #[test]
+    fn unknown_code_gets_a_non_subscribable_sentinel() {
+        let d = HookId(0).descriptor();
+        assert!(!d.subscribable);
+        assert_eq!(d.byte_access, ByteAccess::None);
+        assert_ne!(d.name, "put.admit");
+        // positive pair: a catalogued id returns its own row
+        let admit = HookId::from_name("put.admit").map(HookId::descriptor);
+        assert!(admit.is_some_and(|d| d.subscribable && d.name == "put.admit"));
+    }
+
+    #[test]
+    fn metadata_hook_mask_is_an_allow_list() {
+        let names = [
+            "metadata.read",
+            "source.peek",
+            "native.op:x",
+            "native.map-window",
+            "egress:hook-v1",
+        ];
+        let req = CapabilitySet::from_names(
+            names
+                .iter()
+                .filter_map(|n| crate::capability::CapabilityName::new(n).ok()),
+        );
+        assert_eq!(req.len(), names.len());
+        let admit = HookId::from_name("put.admit").map(|h| h.descriptor().mask(&req));
+        let kept: Vec<String> = admit
+            .iter()
+            .flat_map(|s| s.iter().map(|c| c.as_str().to_owned()))
+            .collect();
+        // an unregistered name and every body capability are dropped; non-body names survive
+        assert_eq!(kept, vec!["egress:hook-v1", "metadata.read"]);
+        // positive pair: a byte-reading hook keeps the request unchanged
+        let inspect = HookId::from_name("put.inspect").map(|h| h.descriptor().mask(&req));
+        assert_eq!(inspect, Some(req));
     }
 
     #[test]
