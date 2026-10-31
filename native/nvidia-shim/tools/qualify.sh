@@ -45,14 +45,72 @@ run sh -c "cd '$REPO' && git rev-parse HEAD && git status --porcelain -- native 
 
 section "sysroot (dpkg-deb -x, no apt, no root)"
 SR="$WORK/sysroot"
-expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR"
+PROFILE=dev-bf3-b3220-doca-3_5_0098
+if [ "$on_builder" = 1 ]; then
+  # Part B2: UCX 1.22.0 from the vendored release tarball (aarch64 builder only; configure output is host-specific).
+  expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR" --with-ucx "$JOBS"
+  run sh -c "grep -E '^configure: +(UCT|IB|MLX5|UCM) modules:' '$SR/opt/ucx/share/nvstx/configure.log'"
+else
+  expect_ok bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR"
+  echo "NO DATA: UCX build skipped off the aarch64 builder"
+fi
+
+if [ "${NVSTX_QUALIFY_MEASURE:-0}" = 1 ]; then
+  # Measurement pass (part B2): the values the builder produces, to be recorded in vendor-pins.toml. Nothing is
+  # checked here; the following full run checks them.
+  section "MEASURE: UCX header digest and library pins"
+  run python3 -I "$SHIM/tools/header_digest.py" --root "$SR/opt/ucx/include" --pattern '**/*.h'
+  run python3 -I "$SHIM/tools/lib_pins.py" emit --sysroot "$SR" libucp=opt/ucx/lib/libucp.so.0 \
+    libucs=opt/ucx/lib/libucs.so.0 libuct=opt/ucx/lib/libuct.so.0 libucm=opt/ucx/lib/libucm.so.0
+  run sh -c "for f in libucp libucs libuct libucm; do readelf -dW '$SR/opt/ucx/lib/'\$f.so.0 | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p'; done"
+  echo "measurement pass done"
+  exit 0
+fi
 
 section "header digests: oracle 1 (tools/header_digest.py) vs vendor-pins.toml"
 run python3 -I "$SHIM/tools/header_digest.py" --root "$SR/opt/mellanox/doca/include" --pattern '**/*.h'
 run python3 -I "$SHIM/tools/header_digest.py" --root "$SR/usr/include" --pattern 'cuobj*.h'
-run grep -E '^(doca|cuobj) *= ' "$SHIM/vendor-pins.toml"
+run python3 -I "$SHIM/tools/header_digest.py" --root "$SR/opt/nixl-src/src/api/cpp" --pattern '**/*.h'
+[ "$on_builder" = 1 ] && run python3 -I "$SHIM/tools/header_digest.py" --root "$SR/opt/ucx/include" --pattern '**/*.h'
+run grep -E '^(doca|cuobj|nixl|ucx) *= ' "$SHIM/vendor-pins.toml"
 # oracle 3 (coreutils pipeline, no shared code with either implementation)
-run sh -c "cd '$SR/opt/mellanox/doca/include' && find . -type f -name '*.h' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '%s  %s\n' \"\$(sha256sum \"\$f\" | cut -d' ' -f1)\" \"\$f\"; done | sha256sum"
+oracle3_roots="opt/mellanox/doca/include opt/nixl-src/src/api/cpp"
+[ "$on_builder" = 1 ] && oracle3_roots="$oracle3_roots opt/ucx/include"
+for root in $oracle3_roots; do
+  run sh -c "cd '$SR/$root' && find . -type f -name '*.h' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '%s  %s\n' \"\$(sha256sum \"\$f\" | cut -d' ' -f1)\" \"\$f\"; done | sha256sum"
+done
+
+section "library pins (part B2): soname and file digest of every pinned vendor library"
+# lib_pins.py reads DT_SONAME with its own ELF parser; readelf below is the independent second oracle.
+if [ "$on_builder" = 1 ]; then
+  expect_ok python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$SR" --pins "$SHIM/vendor-pins.toml" --profile "$PROFILE" --require-ucx
+else
+  expect_ok python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$SR" --pins "$SHIM/vendor-pins.toml" --profile "$PROFILE"
+  # The minimal pins reader against tomllib (Python >= 3.11 here; the builder's 3.10 has no tomllib).
+  expect_ok python3 -I "$SHIM/tools/lib_pins.py" selftest --pins "$SHIM/vendor-pins.toml" --profile "$PROFILE"
+fi
+# Oracle 2 decides too: any disagreement, or an absent library (UCX ones excepted off the builder), fails the step.
+# A subshell function, so its counters never touch this script's steps/bad.
+readelf_check() (  # readelf_check PINS_FILE: readelf -d SONAME of every libs entry against the pinned soname
+  n=0; diff_n=0
+  while read -r p s; do
+    n=$((n + 1))
+    if [ ! -e "$SR/$p" ]; then
+      case "$p" in opt/ucx/*) [ "$on_builder" = 1 ] || { echo "absent off the builder (no UCX build): $p"; continue; } ;; esac
+      echo "ABSENT $p"; diff_n=$((diff_n + 1)); continue
+    fi
+    r=$(readelf -dW "$SR/$p" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+    if [ "$r" = "$s" ]; then echo "readelf agrees: $s"; else echo "READELF DIFFERS: $p pinned $s readelf $r"; diff_n=$((diff_n + 1)); fi
+  done < <(grep -E '^lib[a-z0-9_-]+ = \{ path = ' "$1" | sed -E 's/^([^ ]+) = \{ path = "([^"]+)", soname = "([^"]+)".*/\2 \3/')
+  echo "readelf entries=$n disagreements=$diff_n"
+  [ "$n" -gt 0 ] && [ "$diff_n" -eq 0 ]
+)
+expect_ok readelf_check "$SHIM/vendor-pins.toml"
+if [ "$on_builder" = 1 ]; then
+  section "builder tool inventory (task 4 NIXL build prerequisites) and system libnl"
+  run sh -c "command -v meson && meson --version || echo 'meson: absent'; command -v ninja && ninja --version || echo 'ninja: absent'; python3 --version; python3 -m pip --version 2>/dev/null || echo 'pip: absent'"
+  run sh -c "ls -la /lib/aarch64-linux-gnu/libnl-3.so.200 /usr/lib/aarch64-linux-gnu/libnl-route-3.so.200 2>&1 || true"
+fi
 
 build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   local name=$1 san=$2; shift 2
@@ -102,6 +160,13 @@ if [ "$on_builder" = 1 ]; then
   for l in common dma erasure_coding compress aes_gcm rdma; do
     run sh -c "objdump -T '$SR/opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_$l.so.2' | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1"
   done
+
+  section "UCX/NIXL probe (part B2, plan P5: UCX 1.22.0 linked with --no-undefined, nixl.h compiled; never executed)"
+  UPROBE="$WORK/build-plain/libnvstx_ucx_probe.so"
+  # CMake skips the target when the sysroot has no UCX, so its existence and its NEEDED entries are asserted here.
+  expect_ok sh -c "test -f '$UPROBE' && readelf -dW '$UPROBE' | grep -E 'NEEDED|RUNPATH' && readelf -dW '$UPROBE' | grep -q 'NEEDED.*\[libucp.so.0\]' && readelf -dW '$UPROBE' | grep -q 'NEEDED.*\[libucs.so.0\]'"
+  run sh -c "nm -D --undefined-only '$UPROBE' | grep -E ' (ucp|ucs)_'"
+  run sh -c "nm -D --defined-only '$UPROBE' | grep -E 'nvstx_(ucx|nixl)_probe'"
 else
   section "qualification probe: SKIPPED here ($arch); it runs on the aarch64 builder"
 fi
@@ -139,6 +204,25 @@ cp "$SHIM/tests/internal_symbols.txt" "$WORK/internal_symbols_typo.txt"
 echo "_ZN5nvstx10fill_tableEP13nvstx_api_v1" >> "$WORK/internal_symbols_typo.txt"   # the 13 should be 12
 expect_fail bash -c "while read -r s; do [ -n \"\$s\" ] || continue; nm --defined-only '$WORK/build-plain/libnvstx_shim_testlib.a' | grep -qE \" T \$s\$\" || { echo \"not defined: \$s\"; exit 1; }; done < '$WORK/internal_symbols_typo.txt'"
 
+section "falsification F7/F8: a changed library byte and a wrong pinned soname fail lib_pins.py"
+cp -a "$SR" "$WORK/sysroot-libtamper"
+printf 'x' >> "$WORK/sysroot-libtamper/opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_dma.so.3.5.0098"
+expect_fail python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$WORK/sysroot-libtamper" --pins "$SHIM/vendor-pins.toml" --profile "$PROFILE"
+rm -rf "$WORK/sysroot-libtamper"
+sed 's/soname = "libnuma.so.1"/soname = "libnuma.so.2"/' "$SHIM/vendor-pins.toml" > "$WORK/pins-wrong-soname.toml"
+expect_fail python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$SR" --pins "$WORK/pins-wrong-soname.toml" --profile "$PROFILE"
+expect_fail readelf_check "$WORK/pins-wrong-soname.toml"   # F8 against oracle 2 as well
+section "falsification F9: a vendor .deb library may not be marked not-pinned (only the UCX build may)"
+sed -E '/^libdoca_dma /s/sha256 = "[0-9a-f]{64}"/sha256 = "not-pinned:built-from-source"/' "$SHIM/vendor-pins.toml" > "$WORK/pins-unpinned-vendor.toml"
+run grep -c 'libdoca_dma .*not-pinned' "$WORK/pins-unpinned-vendor.toml"
+expect_fail python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$SR" --pins "$WORK/pins-unpinned-vendor.toml" --profile "$PROFILE"
+if [ -f "$SR/opt/ucx/lib/libucp.so.0" ]; then
+  section "falsification F10: a wrong pinned UCX soname fails (the unpinned sha256 does not hide the soname check)"
+  sed 's/soname = "libucp.so.0"/soname = "libucp.so.1"/' "$SHIM/vendor-pins.toml" > "$WORK/pins-wrong-ucx.toml"
+  expect_fail python3 -I "$SHIM/tools/lib_pins.py" check --sysroot "$SR" --pins "$WORK/pins-wrong-ucx.toml" --profile "$PROFILE" --require-ucx
+fi
+echo "(paired positive: the real pins passed in 'library pins' above)"
+
 section "falsification F5: mutants of the shim sources fail the unit tests"
 mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST]: copy the shim, apply one edit, build and run TEST
   local name=$1 file=$2 expr=$3 san=${4:-} test=${5:-nvstx_unit_tests}
@@ -167,9 +251,10 @@ mutant cancel-running-allowed src/engine.cpp 's/if (t->state != TaskState::Queue
 
 section "Rust: nv-stx-nvidia-sys and nv-stx-nvidia (unit, layout probe, live shim)"
 if [ -f "$REPO/Cargo.toml" ] && command -v cargo >/dev/null; then
-  expect_ok bash -c "cd '$REPO' && flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia-sys -p nv-stx-nvidia -j '$JOBS' 2>&1 | grep -E '^test |test result'"
+  # CARGO_INCREMENTAL=0: no incremental caches (disk); pipefail so cargo's exit status, not grep's, decides.
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia-sys -p nv-stx-nvidia -j '$JOBS' 2>&1 | grep -E '^test |test result'"
   # The live test needs the CMake-built shim; zero tests run is NO DATA, not a pass.
-  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_shim -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live.log'"
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_shim -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live.log'"
 else
   echo "NO DATA: no Cargo workspace or cargo here (the builder upload carries native/ only); Rust runs locally"
 fi

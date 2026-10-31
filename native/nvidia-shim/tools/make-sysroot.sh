@@ -8,13 +8,21 @@
 #   OUT/usr/include/cuobj*.h, OUT/usr/lib/aarch64-linux-gnu/libcuobjserver.so*   cuObject server 2.0.0.109
 #   OUT/usr/include/{infiniband,rdma}, libibverbs/librdmacm/libmlx5                rdma-core 2607.0.8 (DOCA repo)
 #   OUT/usr/lib/aarch64-linux-gnu/libnuma.so*, libnl-3/libnl-route-3              Ubuntu 22.04 (jammy) arm64
+#   OUT/opt/nixl-src/src/api/cpp/*.h                                               NIXL 1.5.2 public headers (part B2)
+#   OUT/opt/ucx (with --with-ucx: UCX 1.22.0 built from the vendored release tarball, part B2)
 #
-# Usage: make-sysroot.sh REPO_ROOT OUT_DIR
+# Usage: make-sysroot.sh REPO_ROOT OUT_DIR [--with-ucx [JOBS]]
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: $0 REPO_ROOT OUT_DIR" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
+  echo "usage: $0 REPO_ROOT OUT_DIR [--with-ucx [JOBS]]" >&2
   exit 64
+fi
+WITH_UCX=0
+UCX_JOBS=${4:-8}
+if [ "$#" -ge 3 ]; then
+  [ "$3" = "--with-ucx" ] || { echo "make-sysroot: unknown option $3" >&2; exit 64; }
+  WITH_UCX=1
 fi
 REPO=$(cd "$1" && pwd)
 OUT=$2
@@ -95,5 +103,46 @@ for f in "${JAMMY_DEBS[@]}"; do
   [ "$want" = "$(sha256sum "$JAMMY/$f" | cut -d' ' -f1)" ] || die "$f does not match Packages.excerpt"
   extract "$JAMMY/$f"
 done
+
+# --- Part B2: NIXL 1.5.2 and UCX 1.22.0 source tarballs (vendor/nvidia/upstream, #35) -----------------------------
+# Each tarball's SHA-256 must equal its row in vendor/nvidia/INDEX.md (the capture record); no new vendor file.
+UPSTREAM="$REPO/vendor/nvidia/upstream/github.com"
+NIXL_TGZ=ai-dynamo/nixl/archive/refs/tags/v1.5.2.tar.gz
+UCX_TGZ=openucx/ucx/releases/download/v1.22.0/ucx-1.22.0.tar.gz
+check_index_row() {  # check_index_row REL_PATH_UNDER_UPSTREAM
+  local rel=$1 want have
+  want=$(grep -F "| \`upstream/github.com/$rel\` |" "$REPO/vendor/nvidia/INDEX.md" | grep -oE '`[0-9a-f]{64}`' | tr -d '`' | head -1)
+  [ -n "$want" ] || die "no INDEX.md row for upstream/github.com/$rel"
+  have=$(sha256sum "$UPSTREAM/$rel" | cut -d' ' -f1)
+  [ "$want" = "$have" ] || die "upstream/github.com/$rel does not match its INDEX.md row"
+}
+check_index_row "$NIXL_TGZ"
+mkdir -p "$OUT/opt/nixl-src"
+tar -xzf "$UPSTREAM/$NIXL_TGZ" -C "$OUT/opt/nixl-src" --strip-components=1 nixl-1.5.2/src/api/cpp
+echo "extracted NIXL 1.5.2 public headers (src/api/cpp)"
+
+if [ "$WITH_UCX" = 1 ]; then
+  check_index_row "$UCX_TGZ"
+  tar -xzf "$UPSTREAM/$UCX_TGZ" -C "$WORK"
+  mkdir -p "$WORK/ucx-build"
+  LIBDIR="$OUT/usr/lib/aarch64-linux-gnu"
+  # UCX looks for verbs/rdmacm libraries under DIR/lib or DIR/lib64 only (config/m4/ib.m4); the sysroot is Debian
+  # multiarch, so the library directory is given explicitly (plan P1 amendment). No network is used.
+  ( cd "$WORK/ucx-build" && "$WORK/ucx-1.22.0/configure" --prefix="$OUT/opt/ucx" \
+      --without-cuda --without-rocm --without-java --without-go --disable-doxygen-doc \
+      --with-verbs="$OUT/usr" --with-rdmacm="$OUT/usr" \
+      CPPFLAGS="-I$OUT/usr/include" LDFLAGS="-L$LIBDIR -Wl,-rpath-link,$LIBDIR" ) > "$WORK/ucx-configure.log" 2>&1 \
+    || { tail -30 "$WORK/ucx-configure.log"; die "UCX configure failed"; }
+  mkdir -p "$OUT/opt/ucx/share/nvstx"
+  cp "$WORK/ucx-configure.log" "$OUT/opt/ucx/share/nvstx/configure.log"
+  grep -E '^configure: +(UCT|IB|MLX5|UCM) modules:' "$WORK/ucx-configure.log" || true
+  uct=$(grep -E '^configure: +UCT modules:' "$WORK/ucx-configure.log" || true)
+  # Fail closed: a UCX without the verbs (ib) and rdmacm transports is not the UCX this profile pins.
+  echo "$uct" | grep -qE '[< ]ib[ >]' || die "UCX configure found no ib (verbs) transport"
+  echo "$uct" | grep -qE '[< ]rdmacm[ >]' || die "UCX configure found no rdmacm transport"
+  ( cd "$WORK/ucx-build" && make -j "$UCX_JOBS" >/dev/null && make install >/dev/null ) 2> "$WORK/ucx-make.err" \
+    || { tail -30 "$WORK/ucx-make.err"; die "UCX build failed"; }
+  echo "built UCX 1.22.0 into $OUT/opt/ucx"
+fi
 
 echo "sysroot ready: $OUT"

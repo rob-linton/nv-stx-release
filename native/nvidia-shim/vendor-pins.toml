@@ -36,7 +36,39 @@ build_sysroot   = "Ubuntu 22.04 arm64 packages: DOCA 3.5.0 ubuntu22.04/arm64-dpu
 [profile.dev-bf3-b3220-doca-3_5_0098.headers]
 doca  = { root = "opt/mellanox/doca/include", patterns = ["**/*.h"], files = 41, digest = "sha256:12b679d5daa9b81373544a6ec56ccd33c67ce230a3a21679219c492337193a10" }
 cuobj = { root = "usr/include", patterns = ["cuobj*.h"], files = 5, digest = "sha256:fd983e2b362d66c3002314f75249792efea445991bdeafd2fabb321ed071e343" }
-nixl  = { root = "qualify-in-M0", digest = "qualify-in-M0" }   # WP-M0-09 task 4
+# NIXL 1.5.2 public C++ API headers, extracted from the vendored tag tarball into opt/nixl-src by make-sysroot.sh
+# (part B2). The NIXL library is built in task 4 (its meson subprojects download at configure time).
+nixl  = { root = "opt/nixl-src/src/api/cpp", patterns = ["**/*.h"], files = 9, digest = "sha256:266f3fc8cb1014a7c212be183ac1c007487cd4b6bcc8fbdd2e95c3e47eeee68c" }
+# UCX 1.22.0 installed headers (make-sysroot.sh --with-ucx on the aarch64 builder; configure-generated headers make
+# this an aarch64 build-host measurement).
+ucx   = { root = "opt/ucx/include", patterns = ["**/*.h"], files = 82, digest = "sha256:7939dcf7edb79c989c4a07526e9498150ec036ef5ecd6960dd017f0e522930ac" }
+
+# Part B2 (plan P3; S14 for SEAM-10 0.2): every vendor library the shim and probes link. `path` is the soname link
+# in the scratch sysroot, `file` the real file it resolves to, `sha256` that file's digest. Measured with
+# `tools/lib_pins.py emit` (stdlib ELF reader), cross-checked against readelf, checked by `lib_pins.py check`.
+[profile.dev-bf3-b3220-doca-3_5_0098.libs]
+libdoca_common = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_common.so.2", soname = "libdoca_common.so.2", file = "libdoca_common.so.3.5.0098", sha256 = "9564356e9336d8420e1f24423d9b917a338cfe8f24bb4de14a52de4abf6f496d" }
+libdoca_dma = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_dma.so.2", soname = "libdoca_dma.so.2", file = "libdoca_dma.so.3.5.0098", sha256 = "d9a67efd6940268950ebb550224e0a6e8595fddf4c5996f338b1db08f933a35d" }
+libdoca_erasure_coding = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_erasure_coding.so.2", soname = "libdoca_erasure_coding.so.2", file = "libdoca_erasure_coding.so.3.5.0098", sha256 = "aaa1b2ea3f77614dd41e51e0f4ef3a363fd8c975af6971ab4de6f7f44d9874f4" }
+libdoca_compress = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_compress.so.2", soname = "libdoca_compress.so.2", file = "libdoca_compress.so.3.5.0098", sha256 = "241fba0eeaa23ed866ce5783dd7d8fab5ec50a54af2968406d1c2716d7f042f5" }
+libdoca_aes_gcm = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_aes_gcm.so.2", soname = "libdoca_aes_gcm.so.2", file = "libdoca_aes_gcm.so.3.5.0098", sha256 = "3bedd39f9c1923a40be3a218c9d8ba37e6f15e2b8e7e9b1df852fd366d224eaf" }
+libdoca_rdma = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_rdma.so.2", soname = "libdoca_rdma.so.2", file = "libdoca_rdma.so.3.5.0098", sha256 = "8e901b6dca2d78b0bd97cf33a5771e6a0d547427c3b6848f03d387bf1021d729" }
+libcuobjserver = { path = "usr/lib/aarch64-linux-gnu/libcuobjserver.so.2", soname = "libcuobjserver.so.2", file = "libcuobjserver.so.2.0.0", sha256 = "5a1a35eb8988e7f48ab1550447da546a176f075b09ff9103b6adfa73fe078f36" }
+libibverbs = { path = "usr/lib/aarch64-linux-gnu/libibverbs.so.1", soname = "libibverbs.so.1", file = "libibverbs.so.1.17.64.0", sha256 = "8f8983e6cdc85a3057e833dfd12f7b7c42af3c1815080ee9018314e3486fa043" }
+librdmacm = { path = "usr/lib/aarch64-linux-gnu/librdmacm.so.1", soname = "librdmacm.so.1", file = "librdmacm.so.1.4.64.0", sha256 = "ca176d27ea12b4190545991e35dfa12478963d18bf7b6349ccc56dbcbc18eea5" }
+libmlx5 = { path = "usr/lib/aarch64-linux-gnu/libmlx5.so.1", soname = "libmlx5.so.1", file = "libmlx5.so.1.27.64.0", sha256 = "71b30cef27b397e4b2b88b9b83cbdbe284235a03526895cf81c63017142ff7a9" }
+libnuma = { path = "usr/lib/aarch64-linux-gnu/libnuma.so.1", soname = "libnuma.so.1", file = "libnuma.so.1.0.0", sha256 = "acd112e50323e9306fb58844cc8d5c4cd89042ef6135a58e459161e5df0955f8" }
+libnl-3 = { path = "lib/aarch64-linux-gnu/libnl-3.so.200", soname = "libnl-3.so.200", file = "libnl-3.so.200.26.0", sha256 = "4d90b397e7d559bf2afee9fd7e95aa169abfcf4c19db14fcf27b4c5c656764f4" }
+libnl-route-3 = { path = "usr/lib/aarch64-linux-gnu/libnl-route-3.so.200", soname = "libnl-route-3.so.200", file = "libnl-route-3.so.200.26.0", sha256 = "077eda34d5d2b7a4bd4ab988a651b7ffb258d48a0477a3f5e41bf24fb6f2b58f" }
+# UCX 1.22.0, built from the vendored release tarball (pinned by its INDEX.md SHA-256) by make-sysroot.sh --with-ucx
+# on the aarch64 builder (measurement pass 20261031T185712Z). configure found UCT < ib rdmacm cma >, IB < mlx5 efa >.
+# Two builds of the same source in different build directories gave different library bytes (libucp sha256
+# 8355f08b... in 20261031T185712Z, ff2f2573... in 20261031T190229Z; vendor facts Q2-3), so only soname and file name
+# are pinned here; lib_pins.py reports each build's sha256 and accepts "not-pinned" only under opt/ucx/lib/ (F9).
+libucp = { path = "opt/ucx/lib/libucp.so.0", soname = "libucp.so.0", file = "libucp.so.0.0.0", sha256 = "not-pinned:built-from-source" }
+libucs = { path = "opt/ucx/lib/libucs.so.0", soname = "libucs.so.0", file = "libucs.so.0.0.0", sha256 = "not-pinned:built-from-source" }
+libuct = { path = "opt/ucx/lib/libuct.so.0", soname = "libuct.so.0", file = "libuct.so.0.0.0", sha256 = "not-pinned:built-from-source" }
+libucm = { path = "opt/ucx/lib/libucm.so.0", soname = "libucm.so.0", file = "libucm.so.0.0.0", sha256 = "not-pinned:built-from-source" }
 
 [profile.dev-bf3-b3220-doca-3_5_0098.engines]
 DOCA_EC       = { fence_proof = "qualify-in-M0", matrix_kinds = "qualify-in-M0" }

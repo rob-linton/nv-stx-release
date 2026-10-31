@@ -29,7 +29,11 @@ VENDOR_DIRS = [
 ]
 VENDOR_FILES = ["vendor/nvidia/packages/cuobjserver/2.0.0/local_installers/SHA256SUMS",
                 "vendor/nvidia/packages/cuobjserver/2.0.0/local_installers/"
-                "cuobjserver-local-repo-ubuntu2204-2.0.0_2.0.0-1_arm64.deb"]
+                "cuobjserver-local-repo-ubuntu2204-2.0.0_2.0.0-1_arm64.deb",
+                # part B2: the source tarballs and the capture index make-sysroot.sh checks them against
+                "vendor/nvidia/INDEX.md",
+                "vendor/nvidia/upstream/github.com/openucx/ucx/releases/download/v1.22.0/ucx-1.22.0.tar.gz",
+                "vendor/nvidia/upstream/github.com/ai-dynamo/nixl/archive/refs/tags/v1.5.2.tar.gz"]
 
 
 def upload_files():
@@ -61,6 +65,8 @@ def main():
     ap.add_argument("--mem-gib", type=int, default=24)
     ap.add_argument("--keep-running", action="store_true")
     ap.add_argument("--trust-first-use", action="store_true")
+    ap.add_argument("--measure", action="store_true",
+                    help="measurement pass only (NVSTX_QUALIFY_MEASURE=1): print UCX digests/pins, check nothing")
     a = ap.parse_args()
 
     files = upload_files()
@@ -82,7 +88,8 @@ def main():
         prefix, enforced = ob.budget_prefix(a.timeout_s, a.mem_gib, ob.DEFAULTS["tasks_max"], b.user_systemd(),
                                             allow_no_mem_budget=True)
         header.append(f"# budget: {' '.join(prefix)} (memory budget enforced: {enforced})")
-        cmd = " ".join(prefix) + f" bash {d}/src/native/nvidia-shim/tools/qualify.sh {d}/src {d}/work {int(a.jobs)}"
+        env = "env NVSTX_QUALIFY_MEASURE=1 " if a.measure else ""
+        cmd = " ".join(prefix) + f" {env}bash {d}/src/native/nvidia-shim/tools/qualify.sh {d}/src {d}/work {int(a.jobs)}"
         header.append(f"# remote command: {cmd}")
         r = b.ssh(cmd + " 2>&1", check=False, timeout=a.timeout_s + 120)
         header.append(f"# remote exit status: {r.returncode}")

@@ -99,7 +99,11 @@ message(STATUS "nvstx: vendor-pins digest sha256:${vendor_pins_digest}; build_fl
 
 # ---- vendor header pins (CT-FFI-13 build half) ----
 if(NOT NVSTX_VENDOR_SYSROOT STREQUAL "")
-  foreach(key doca cuobj)
+  set(pin_keys doca cuobj nixl)  # nixl: public headers extracted by make-sysroot.sh (part B2)
+  if(EXISTS "${NVSTX_VENDOR_SYSROOT}/opt/ucx/include")
+    list(APPEND pin_keys ucx)    # only in sysroots built with --with-ucx (aarch64 builder)
+  endif()
+  foreach(key IN LISTS pin_keys)
     nvstx_check_header_pin("${CMAKE_CURRENT_SOURCE_DIR}/vendor-pins.toml" "${NVSTX_VENDOR_PROFILE}" ${key}
                            "${NVSTX_VENDOR_SYSROOT}")
   endforeach()
@@ -194,6 +198,9 @@ if(NVSTX_QUALIFY_PROBE)
   set(sr "${NVSTX_VENDOR_SYSROOT}")
   set(doca_lib "${sr}/opt/mellanox/doca/lib/aarch64-linux-gnu")
   set(sys_lib "${sr}/usr/lib/aarch64-linux-gnu")
+  # Part B2: Ubuntu's libnl-3 lives in lib/ (not usr/lib); without this the linker could resolve libdoca_common's
+  # NEEDED libnl-3.so.200 from the builder's own system instead of the pinned sysroot copy.
+  set(root_lib "${sr}/lib/aarch64-linux-gnu")
   add_library(nvstx_vendor_probe SHARED tests/qualify/probe_vendor.cpp)
   # The vendor headers are not ours: no -Werror on their warnings (-isystem), but our own code stays strict.
   # DOCA_ALLOW_EXPERIMENTAL_API is deliberately not defined: DOCA marks experimental functions deprecated
@@ -209,5 +216,18 @@ if(NVSTX_QUALIFY_PROBE)
   list(APPEND probe_libs "${sys_lib}/libcuobjserver.so.2")
   target_link_libraries(nvstx_vendor_probe PRIVATE ${probe_libs})
   target_link_options(nvstx_vendor_probe PRIVATE ${nvstx_ldflags} -Wl,--no-undefined
-                      "-Wl,-rpath-link,${doca_lib}" "-Wl,-rpath-link,${sys_lib}")
+                      "-Wl,-rpath-link,${doca_lib}" "-Wl,-rpath-link,${sys_lib}" "-Wl,-rpath-link,${root_lib}")
+
+  # Part B2 (plan P5): UCX 1.22.0 (built into the sysroot) linked, NIXL 1.5.2 public headers compiled. Never executed.
+  if(EXISTS "${sr}/opt/ucx/lib/libucp.so.0")
+    add_library(nvstx_ucx_probe SHARED tests/qualify/probe_ucx.cpp)
+    set_target_properties(nvstx_ucx_probe PROPERTIES CXX_STANDARD 20)
+    target_include_directories(nvstx_ucx_probe SYSTEM PRIVATE "${sr}/opt/ucx/include" "${sr}/opt/nixl-src/src/api/cpp")
+    target_compile_options(nvstx_ucx_probe PRIVATE -Wall -Wextra -Werror ${nvstx_cflags})
+    target_link_libraries(nvstx_ucx_probe PRIVATE "${sr}/opt/ucx/lib/libucp.so.0" "${sr}/opt/ucx/lib/libucs.so.0")
+    target_link_options(nvstx_ucx_probe PRIVATE ${nvstx_ldflags} -Wl,--no-undefined "-Wl,-rpath-link,${sr}/opt/ucx/lib"
+                        "-Wl,-rpath-link,${sys_lib}" "-Wl,-rpath-link,${root_lib}")
+  else()
+    message(STATUS "nvstx: no UCX in the sysroot (make-sysroot.sh --with-ucx); UCX/NIXL probe not built")
+  endif()
 endif()
