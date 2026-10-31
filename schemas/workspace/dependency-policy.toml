@@ -24,6 +24,15 @@ crates = [
   # (dev-dependencies of CP-014 and CP-019), CP-014 itself later; linux_raw backend on Linux, so `libc` and `errno`
   # are not linked there; the windows crates are lockfile-only on our targets
   "rustix", "bitflags", "linux-raw-sys", "errno", "windows-sys", "windows-link",
+  # TLS stack of nv-stx-identity (WP-M0-10 task 1; rustls on the aws-lc-rs provider, SEAM-13 §3.13, SEAM-15 §3.12.2)
+  "rustls", "rustls-webpki", "rustls-pki-types", "untrusted", "subtle", "once_cell", "thiserror", "thiserror-impl",
+  # in Cargo.lock only because the lockfile resolves every optional feature: `ring` is an optional dependency of
+  # rustls-webpki (feature `ring`, not enabled; `cargo tree -e normal,dev,build -i ring --target all` prints nothing)
+  # and is confined by deny.toml `wrappers`; the windows/wasi crates are its target-specific dependencies
+  # (windows-sys is listed once, above)
+  "ring", "wasi", "windows-targets", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
+  "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu", "windows_x86_64_gnullvm",
+  "windows_x86_64_msvc",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -37,18 +46,30 @@ crates = [
   "indexmap", "hashbrown", "equivalent",
   # serde and its derive are used by tools today; L0 may also use them (SEAM-01 §3.3 L0 row)
   "serde", "serde_core", "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
+  # test-only (layer T): rcgen is a dev-dependency of nv-stx-identity for ephemeral in-memory test certificates
+  # (WP-M0-10 task 1), never a normal dependency; its chain (x509-parser and asn1 crates are optional features that
+  # Cargo.lock resolves but the build does not enable)
+  "rcgen", "yasna", "bit-vec", "time", "time-core", "time-macros", "deranged", "num-conv", "powerfmt",
+  "x509-parser", "asn1-rs", "asn1-rs-derive", "asn1-rs-impl", "der-parser", "oid-registry", "nom", "minimal-lexical",
+  "rusticata-macros", "data-encoding", "lazy_static", "num-bigint", "num-integer", "num-traits", "autocfg",
+  "displaydoc", "synstructure",
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
 crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "rustix", "serde",
-          "serde_core", "serde_json", "zmij"]
+          "serde_core", "serde_json", "zmij",
+          # WP-M0-10 task 1 (rustls, thiserror: rustc cfg probes; the rest lockfile-only or test-only, see above)
+          "rustls", "thiserror", "num-traits", "oid-registry", "ring", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
+          "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu",
+          "windows_x86_64_gnullvm", "windows_x86_64_msvc"]
 
 [proc-macros]
-crates = ["serde_derive"]
+crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }
 "aws-lc-rs"  = { library = "Rust bindings over aws-lc-sys (no separate native library)", links = "aws_lc_rs_1_18_2_sys", source = "crates.io aws-lc-rs 1.18.2" }
+"ring"       = { library = "ring's C/assembly core; lockfile-only (optional dependency of rustls-webpki, feature not enabled, compiled into no artifact today; deny.toml wrappers rustls/rustls-webpki)", links = "ring_core_0_17_14_", source = "crates.io ring 0.17.14 (immutable registry release)" }
 
 [first-party]   # crates no first-party manifest or source may name directly (they may still arrive transitively)
 banned-direct = [

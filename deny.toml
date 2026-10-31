@@ -6,7 +6,12 @@ all-features = false
 [advisories]
 version = 2
 yanked  = "deny"
-ignore  = []        # each entry needs evidence/advisories/<RUSTSEC-ID>.md with disposition and expiry
+# each entry needs evidence/advisories/<RUSTSEC-ID>.md with disposition and expiry
+ignore  = [
+  # rustls-webpki 0.103.15: fixed in 0.103.16 (published 2026-10-20), which clears the 14-day quarantine on 2026-11-03.
+  # EXPIRES 2026-11-03: adopt =0.103.16 and delete this entry (WP-M0-10 T1.4).
+  { id = "RUSTSEC-2026-0382", reason = "distrusted public emSign intermediates; kms-mtls-v1 trusts only private nv-stx CAs, no public root store in the graph; see evidence/advisories/RUSTSEC-2026-0382.md" },
+]
 
 [licenses]
 version = 2
