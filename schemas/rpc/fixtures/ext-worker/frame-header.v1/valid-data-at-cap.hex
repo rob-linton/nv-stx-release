@@ -1,0 +1,10 @@
+# DATA frame exactly at the 1 MiB hard cap; accepted even when the caller passes a larger max_body
+# expect: ok
+# max_body: 4294967295
+4E 56 57 4B              # magic "NVWK"
+01                       # frame_version 1
+13                       # frame_type 0x13 DATA
+00 00                    # flags
+00 00 00 00 00 00 00 03  # stream_id 3 (broker-initiated, odd)
+00 10 00 00              # body_len 1048576 = hard cap
+00 00 00 00              # reserved

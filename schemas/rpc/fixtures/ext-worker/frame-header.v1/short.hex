@@ -1,0 +1,10 @@
+# 23 bytes: one byte short of a header
+# expect: Short
+# max_body: 65536
+4E 56 57 4B              # magic
+01                       # frame_version
+31                       # frame_type 0x31 PONG
+00 00                    # flags
+00 00 00 00 00 00 00 00  # stream_id
+00 00 00 08              # body_len
+00 00 00                 # reserved, truncated

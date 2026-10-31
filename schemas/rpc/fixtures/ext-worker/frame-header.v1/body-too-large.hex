@@ -1,0 +1,10 @@
+# body_len one byte over the 1 MiB hard cap; rejected before any allocation even with max_body = u32::MAX
+# expect: BodyTooLarge
+# max_body: 4294967295
+4E 56 57 4B              # magic
+01                       # frame_version
+13                       # frame_type DATA
+00 00                    # flags
+00 00 00 00 00 00 00 03  # stream_id
+00 10 00 01              # body_len 1048577
+00 00 00 00              # reserved

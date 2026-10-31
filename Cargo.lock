@@ -382,6 +382,9 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-extension"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-extension-api",
+]
 
 [[package]]
 name = "nv-stx-extension-api"

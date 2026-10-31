@@ -1,0 +1,10 @@
+# frame_type 0x14 is an nvpv/1 REQUEST, not an nvwk/1 type
+# expect: UnknownType
+# max_body: 65536
+4E 56 57 4B              # magic
+01                       # frame_version
+14                       # frame_type 0x14 (undefined in nvwk/1)
+00 00                    # flags
+00 00 00 00 00 00 00 02  # stream_id
+00 00 00 10              # body_len
+00 00 00 00              # reserved

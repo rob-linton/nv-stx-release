@@ -1,0 +1,10 @@
+# nvrpc/1 magic on the worker channel: rejected, close without reply
+# expect: BadMagic
+# max_body: 65536
+4E 56 52 50              # magic "NVRP" (SEAM-08), not "NVWK"
+01                       # frame_version
+01                       # frame_type HELLO
+00 00                    # flags
+00 00 00 00 00 00 00 00  # stream_id
+00 00 00 40              # body_len
+00 00 00 00              # reserved

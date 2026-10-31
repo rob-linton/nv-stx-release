@@ -6,3 +6,10 @@
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
 pub const SEAM_VERSION: &str = "0.2";
+
+pub mod decision;
+
+/// What plugin authors import.
+pub mod prelude {
+    pub use crate::decision::{Decision, Reason};
+}

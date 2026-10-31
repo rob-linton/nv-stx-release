@@ -10,12 +10,15 @@ publish.workspace = true
 gate = []
 full = ["gate"]
 
+[dependencies]
+nv-stx-extension-api = { workspace = true }
+
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-16"]
-seams-consumed = ["SEAM-25"]
+seams-consumed = ["SEAM-02", "SEAM-05", "SEAM-09", "SEAM-14", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-25"]
 layer          = "engine"
 role           = "library"
 unsafe-policy  = "restricted"

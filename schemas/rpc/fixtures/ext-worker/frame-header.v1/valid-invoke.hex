@@ -1,0 +1,10 @@
+# INVOKE opening broker stream 0x0102030405060707 with a 512-byte body
+# expect: ok
+# max_body: 65536
+4E 56 57 4B              # magic "NVWK"
+01                       # frame_version 1
+10                       # frame_type 0x10 INVOKE (broker -> worker)
+00 00                    # flags
+01 02 03 04 05 06 07 07  # stream_id (big-endian u64)
+00 00 02 00              # body_len 512
+00 00 00 00              # reserved

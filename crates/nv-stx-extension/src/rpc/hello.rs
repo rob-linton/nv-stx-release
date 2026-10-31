@@ -1,0 +1,188 @@
+//! `HELLO` negotiation (SEAM-16 §3.12.3 steps 2-4).
+//!
+//! [DESIGN] The offers carry required and optional feature bits as two masks. SEAM-16 0.2 §3.12.2 names a single
+//! `features: u64`; how "required" is marked on the wire is fixed with the generated protobuf bodies (WP-M0-15
+//! slice 2) and recorded in SEAM-16 then.
+
+use nv_stx_extension_api::errors::ExtError;
+
+/// What the worker's `HELLO` offers.
+#[derive(Clone, Debug)]
+pub struct HelloOffer {
+    /// Lowest `nvwk` version the worker speaks.
+    pub rpc_min: u16,
+    /// Highest `nvwk` version the worker speaks.
+    pub rpc_max: u16,
+    /// Feature bits the worker cannot work without.
+    pub required_features: u64,
+    /// Feature bits the worker can use if offered.
+    pub optional_features: u64,
+    /// Release digest the worker reports.
+    pub release_digest: [u8; 32],
+    /// Nonce echoed from the launch descriptor.
+    pub spawn_nonce: [u8; 32],
+}
+
+/// What the broker accepts for this worker session.
+#[derive(Clone, Debug)]
+pub struct BrokerOffer {
+    /// Lowest `nvwk` version the broker speaks.
+    pub rpc_min: u16,
+    /// Highest `nvwk` version the broker speaks.
+    pub rpc_max: u16,
+    /// Feature bits the broker implements.
+    pub known_features: u64,
+    /// Feature bits the broker requires of the worker.
+    pub required_features: u64,
+    /// The binding's pinned release digest.
+    pub pinned_digest: [u8; 32],
+    /// Digest of the executable the supervisor actually launched.
+    pub launched_digest: [u8; 32],
+    /// Nonce the supervisor delivered to this spawn.
+    pub spawn_nonce: [u8; 32],
+}
+
+/// The agreed session parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Agreed {
+    /// Highest common version.
+    pub rpc_version: u16,
+    /// Features both sides use.
+    pub features: u64,
+}
+
+/// Why a `HELLO` was refused; the broker answers `SESSION_ERROR` and kills the worker's cgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelloRefusal {
+    /// No common version (`EXT_RPC_VERSION_UNSUPPORTED`).
+    NoCommonVersion,
+    /// The worker requires a feature the broker does not know.
+    UnknownRequiredFeature,
+    /// The broker requires a feature the worker does not offer.
+    MissingRequiredFeature,
+    /// Reported digest ≠ binding pin or ≠ launched executable.
+    DigestMismatch,
+    /// Nonce does not match the spawn.
+    NonceMismatch,
+}
+
+impl HelloRefusal {
+    /// The EXT code the refusal maps to.
+    pub fn ext_error(self) -> ExtError {
+        match self {
+            HelloRefusal::NoCommonVersion
+            | HelloRefusal::UnknownRequiredFeature
+            | HelloRefusal::MissingRequiredFeature => ExtError::RpcVersionUnsupported,
+            HelloRefusal::DigestMismatch | HelloRefusal::NonceMismatch => ExtError::WorkerCrashed,
+        }
+    }
+}
+
+/// Negotiates a worker session. Peer identity (kernel-attached `SCM_CREDENTIALS` against the spawn pidfd,
+/// SEAM-16 §3.12.1) is checked by the supervisor before this runs.
+pub fn negotiate(w: &HelloOffer, b: &BrokerOffer) -> Result<Agreed, HelloRefusal> {
+    let lo = w.rpc_min.max(b.rpc_min);
+    let hi = w.rpc_max.min(b.rpc_max);
+    if lo > hi || w.rpc_min > w.rpc_max {
+        return Err(HelloRefusal::NoCommonVersion);
+    }
+    // SEAM-16 INV-EXT-05: an unknown required feature bit is rejected, never ignored.
+    if w.required_features & !b.known_features != 0 {
+        return Err(HelloRefusal::UnknownRequiredFeature);
+    }
+    if b.required_features & !(w.required_features | w.optional_features) != 0 {
+        return Err(HelloRefusal::MissingRequiredFeature);
+    }
+    // SEAM-16 INV-EXT-59: a session is bound to the release digest of the executable the supervisor launched.
+    if w.release_digest != b.pinned_digest || w.release_digest != b.launched_digest {
+        return Err(HelloRefusal::DigestMismatch);
+    }
+    if w.spawn_nonce != b.spawn_nonce {
+        return Err(HelloRefusal::NonceMismatch);
+    }
+    Ok(Agreed {
+        rpc_version: hi,
+        features: (w.required_features | w.optional_features) & b.known_features,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (HelloOffer, BrokerOffer) {
+        (
+            HelloOffer {
+                rpc_min: 1,
+                rpc_max: 3,
+                required_features: 0b0001,
+                optional_features: 0b0110,
+                release_digest: [7; 32],
+                spawn_nonce: [9; 32],
+            },
+            BrokerOffer {
+                rpc_min: 1,
+                rpc_max: 2,
+                known_features: 0b0011,
+                required_features: 0b0001,
+                pinned_digest: [7; 32],
+                launched_digest: [7; 32],
+                spawn_nonce: [9; 32],
+            },
+        )
+    }
+
+    #[test]
+    fn ct_ext_21_hello_negotiation() {
+        let (w, b) = pair();
+        assert_eq!(
+            negotiate(&w, &b),
+            Ok(Agreed {
+                rpc_version: 2,
+                features: 0b0011
+            }),
+            "positive: highest common version, optional bit 0b0100 ignored"
+        );
+
+        let mut w2 = w.clone();
+        w2.rpc_min = 3;
+        assert_eq!(negotiate(&w2, &b), Err(HelloRefusal::NoCommonVersion));
+        assert_eq!(
+            HelloRefusal::NoCommonVersion.ext_error(),
+            ExtError::RpcVersionUnsupported
+        );
+
+        let mut w3 = w.clone();
+        w3.required_features = 0b1000;
+        assert_eq!(
+            negotiate(&w3, &b),
+            Err(HelloRefusal::UnknownRequiredFeature)
+        );
+
+        let mut b4 = b.clone();
+        b4.required_features = 0b0010;
+        b4.known_features = 0b0011;
+        let mut w4 = w.clone();
+        w4.optional_features = 0;
+        assert_eq!(
+            negotiate(&w4, &b4),
+            Err(HelloRefusal::MissingRequiredFeature)
+        );
+        w4.optional_features = 0b0010;
+        assert!(
+            negotiate(&w4, &b4).is_ok(),
+            "positive pair: offering the required bit succeeds"
+        );
+
+        let mut b5 = b.clone();
+        b5.launched_digest = [8; 32];
+        assert_eq!(negotiate(&w, &b5), Err(HelloRefusal::DigestMismatch));
+        let mut b6 = b.clone();
+        b6.pinned_digest = [8; 32];
+        assert_eq!(negotiate(&w, &b6), Err(HelloRefusal::DigestMismatch));
+
+        let mut b7 = b;
+        b7.spawn_nonce = [0; 32];
+        assert_eq!(negotiate(&w, &b7), Err(HelloRefusal::NonceMismatch));
+    }
+}

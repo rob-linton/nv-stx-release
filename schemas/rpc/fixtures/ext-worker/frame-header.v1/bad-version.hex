@@ -1,0 +1,10 @@
+# frame_version 2: unknown version is rejected, never reinterpreted
+# expect: VersionUnsupported
+# max_body: 65536
+4E 56 57 4B              # magic
+02                       # frame_version 2 (unknown)
+01                       # frame_type HELLO
+00 00                    # flags
+00 00 00 00 00 00 00 00  # stream_id
+00 00 00 40              # body_len
+00 00 00 00              # reserved
