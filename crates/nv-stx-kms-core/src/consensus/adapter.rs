@@ -139,6 +139,13 @@ impl RedbLogStore {
         Ok(RedbLogStore { db: Arc::new(db) })
     }
 
+    /// A weak handle to the database: the harness waits for it to die before reopening the file (openraft's
+    /// background tasks may still hold reader clones after `shutdown()` returns).
+    #[cfg(test)]
+    pub(crate) fn db_handle(&self) -> std::sync::Weak<Database> {
+        Arc::downgrade(&self.db)
+    }
+
     /// Appends entries in one durable transaction. Returns only after `commit()` (fsync) succeeded.
     pub(crate) fn append_durable(
         &self,
@@ -372,6 +379,12 @@ impl RedbStateMachine {
         Ok(sm)
     }
 
+    /// A weak handle to the database (see [`RedbLogStore::db_handle`]).
+    #[cfg(test)]
+    pub(crate) fn db_handle(&self) -> std::sync::Weak<Database> {
+        Arc::downgrade(&self.db)
+    }
+
     fn last_applied(&self) -> Result<Option<LogId<u64>>, StoreError> {
         match read_meta(&self.db, SM_META, KEY_LAST_APPLIED)? {
             None => Ok(None),
@@ -561,12 +574,15 @@ impl RaftStateMachine<KmsRaftConfig> for RedbStateMachine {
     }
 }
 
+/// Election timing of the harness (milliseconds). Production values are measured in WP-M0-16 task 3 (OD-KMS-22).
+pub const ELECTION_TIMEOUT_MIN_MS: u64 = 500;
 /// Election timing of the harness (milliseconds).
-pub const ELECTION_TIMEOUT_MIN_MS: u64 = 150;
-/// Election timing of the harness (milliseconds).
-pub const ELECTION_TIMEOUT_MAX_MS: u64 = 300;
-/// Heartbeat interval of the harness (milliseconds).
-pub const HEARTBEAT_MS: u64 = 50;
+pub const ELECTION_TIMEOUT_MAX_MS: u64 = 1000;
+/// Heartbeat interval of the harness (milliseconds). openraft 0.9 also uses it as the deadline of every
+/// append-entries RPC (`replication/mod.rs`: `timeout(heartbeat_interval, append_entries)`), and a follower's append
+/// includes a redb `fsync`; 50 ms let fsync latency under build load time out replication (the WP-M0-16 flake), so the
+/// harness uses 150 ms.
+pub const HEARTBEAT_MS: u64 = 150;
 
 /// openraft configuration for a member. A sealed member does not campaign (`enable_elect = false`) until it is
 /// unsealed and `runtime_config().elect(true)` is called (SEAM-22 OD-KMS-16 (a)).

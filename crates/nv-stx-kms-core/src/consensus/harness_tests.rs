@@ -41,13 +41,68 @@ use super::adapter::{
     SNAPSHOT_TMP, StoreError, epoch_term, kms_config, seed_initial_vote,
 };
 use super::codec::SnapshotImage;
-use super::engine::{ConsensusEngine, OpenraftEngine};
+use super::engine::{ConsensusEngine, EngineError, OpenraftEngine};
 
 type C = KmsRaftConfig;
 
 const CHILD_ENV: &str = "NVSTX_KMS_HARNESS_CHILD";
-/// Generous deadline for anything that should happen within a few election timeouts.
-const DEADLINE: Duration = Duration::from_secs(20);
+/// A wait is NoData only after this long with no progress (no change in any member's term, state, leader, last log
+/// index or last applied index), so a slow but advancing group under workspace load is never cut off by a fixed
+/// budget.
+const STALL: Duration = Duration::from_secs(30);
+/// Hard cap on any one wait (endless election churn counts as progress and ends here, as NoData).
+const CAP: Duration = Duration::from_secs(300);
+const POLL: Duration = Duration::from_millis(20);
+/// Injected per-RPC latency of the load-proxy cases (milliseconds; 2× the heartbeat interval).
+const PROXY_LATENCY_MS: u64 = 100;
+
+type Metrics = openraft::RaftMetrics<u64, EmptyNode>;
+type Signature = Vec<(u64, u64, Option<u64>, Option<u64>, Option<u64>, ServerState)>;
+
+/// Polls the members' metrics every 20 ms until `done` returns a value. Fails as NoData after [`STALL`] without
+/// progress or at [`CAP`]; never fails a case on a fixed deadline.
+async fn wait_progress<T>(
+    rafts: &[(u64, Raft<C>)],
+    what: &str,
+    mut done: impl FnMut(&[(u64, Metrics)]) -> Option<T>,
+) -> T {
+    let start = std::time::Instant::now();
+    let mut last_change = start;
+    let mut last_sig: Option<Signature> = None;
+    loop {
+        let ms: Vec<(u64, Metrics)> = rafts
+            .iter()
+            .map(|(i, r)| (*i, r.metrics().borrow().clone()))
+            .collect();
+        if let Some(t) = done(&ms) {
+            return t;
+        }
+        let sig: Signature = ms
+            .iter()
+            .map(|(i, m)| {
+                (
+                    *i,
+                    m.current_term,
+                    m.current_leader,
+                    m.last_log_index,
+                    m.last_applied.map(|l| l.index),
+                    m.state,
+                )
+            })
+            .collect();
+        if last_sig.as_ref() != Some(&sig) {
+            last_sig = Some(sig);
+            last_change = std::time::Instant::now();
+        }
+        if last_change.elapsed() > STALL {
+            panic!("harness unhealthy (NoData): {what}: no progress for {STALL:?}: {last_sig:?}");
+        }
+        if start.elapsed() > CAP {
+            panic!("harness unhealthy (NoData): {what}: not reached within {CAP:?}: {last_sig:?}");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // temporary directories
@@ -89,9 +144,20 @@ struct Router {
 struct RouterInner {
     nodes: BTreeMap<u64, Raft<C>>,
     isolated: HashSet<u64>,
+    /// Test-only latency added before every RPC (load proxy; 0 by default).
+    delay_ms: u64,
 }
 
 impl Router {
+    fn set_delay_ms(&self, ms: u64) {
+        self.inner.lock().unwrap().delay_ms = ms;
+    }
+    async fn delay(&self) {
+        let ms = self.inner.lock().unwrap().delay_ms;
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
     fn add(&self, id: u64, raft: Raft<C>) {
         self.inner.lock().unwrap().nodes.insert(id, raft);
     }
@@ -141,6 +207,7 @@ impl RaftNetwork<C> for Net {
         rpc: AppendEntriesRequest<C>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
+        self.router.delay().await;
         let raft = self
             .router
             .target(self.from, self.to)
@@ -158,6 +225,7 @@ impl RaftNetwork<C> for Net {
         InstallSnapshotResponse<u64>,
         RPCError<u64, EmptyNode, RaftError<u64, InstallSnapshotError>>,
     > {
+        self.router.delay().await;
         let raft = self
             .router
             .target(self.from, self.to)
@@ -172,6 +240,7 @@ impl RaftNetwork<C> for Net {
         rpc: VoteRequest<u64>,
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
+        self.router.delay().await;
         let raft = self
             .router
             .target(self.from, self.to)
@@ -188,6 +257,8 @@ impl RaftNetwork<C> for Net {
 struct Member {
     raft: Raft<C>,
     sm: RedbStateMachine,
+    /// Weak handles to the member's two databases; `stop` waits until both are gone.
+    dbs: [std::sync::Weak<redb::Database>; 2],
 }
 
 struct Cluster {
@@ -220,15 +291,29 @@ impl Cluster {
             from: id,
             router: self.router.clone(),
         };
+        let dbs = [log.db_handle(), sm.db_handle()];
         let raft = Raft::new(id, cfg, net, log, sm.clone()).await.unwrap();
         self.router.add(id, raft.clone());
-        self.members.insert(id, Member { raft, sm });
+        self.members.insert(id, Member { raft, sm, dbs });
     }
 
+    /// Shuts the member down and waits until every handle to its databases is dropped, so the files can be reopened
+    /// (openraft's replication tasks may hold log-reader clones after `shutdown()` returns, longer under load).
     async fn stop(&mut self, id: u64) {
         if let Some(m) = self.members.remove(&id) {
             self.router.remove(id);
             m.raft.shutdown().await.unwrap();
+            let dbs = m.dbs.clone();
+            drop(m);
+            let start = std::time::Instant::now();
+            while dbs.iter().any(|w| w.strong_count() > 0) {
+                if start.elapsed() > STALL {
+                    panic!(
+                        "harness unhealthy (NoData): member {id}'s databases still open {STALL:?} after shutdown"
+                    );
+                }
+                tokio::time::sleep(POLL).await;
+            }
         }
     }
 
@@ -254,38 +339,64 @@ impl Cluster {
         self.raft(id).initialize(ids).await.unwrap();
     }
 
-    /// Harness-health gate: every running member reports the same leader and has applied the leader's log.
+    fn handles(&self) -> Vec<(u64, Raft<C>)> {
+        self.members
+            .iter()
+            .map(|(i, m)| (*i, m.raft.clone()))
+            .collect()
+    }
+
+    /// Harness-health gate: converged when every running member reports the same leader `L`, `L` is a running member
+    /// in state `Leader`, and every member has applied `L`'s last log index. The leader is re-read on every poll, so
+    /// a leader deposed under load is never waited for; a stall is NoData ([`wait_progress`]).
     async fn healthy_leader(&self) -> u64 {
-        let first = *self.members.keys().next().unwrap();
-        let m = self
-            .raft(first)
-            .wait(Some(DEADLINE))
-            .metrics(|m| m.current_leader.is_some(), "leader known")
-            .await
-            .unwrap_or_else(|e| panic!("harness unhealthy (NoData): no leader: {e}"));
-        let leader = m.current_leader.unwrap();
-        let last = self
-            .raft(leader)
-            .wait(Some(DEADLINE))
-            .metrics(|m| m.last_applied.is_some(), "leader applied")
-            .await
-            .unwrap_or_else(|e| panic!("harness unhealthy (NoData): leader idle: {e}"))
-            .last_log_index
-            .unwrap();
-        for (id, mem) in &self.members {
-            mem.raft
-                .wait(Some(DEADLINE))
-                .metrics(
-                    |m| {
-                        m.current_leader == Some(leader)
-                            && m.last_applied.map(|l| l.index) >= Some(last)
-                    },
-                    format!("member {id} caught up"),
-                )
-                .await
-                .unwrap_or_else(|e| panic!("harness unhealthy (NoData): member {id}: {e}"));
+        wait_progress(&self.handles(), "converged leader", |ms| {
+            let l = ms.first()?.1.current_leader?;
+            if !ms.iter().all(|(_, m)| m.current_leader == Some(l)) {
+                return None;
+            }
+            let lm = &ms.iter().find(|(i, _)| *i == l)?.1;
+            if lm.state != ServerState::Leader {
+                return None;
+            }
+            let last = lm.last_log_index?;
+            ms.iter()
+                .all(|(_, m)| m.last_applied.map(|a| a.index) >= Some(last))
+                .then_some(l)
+        })
+        .await
+    }
+
+    /// Waits until member `id`'s metrics satisfy `pred` (NoData on stall or cap).
+    async fn wait_member(&self, id: u64, what: &str, pred: impl Fn(&Metrics) -> bool) -> Metrics {
+        wait_progress(&[(id, self.raft(id).clone())], what, |ms| {
+            ms.first().filter(|(_, m)| pred(m)).map(|(_, m)| m.clone())
+        })
+        .await
+    }
+
+    /// Waits until member `id` has applied `cmd` (NoData on stall or cap).
+    async fn wait_applied(&self, id: u64, cmd: &[u8]) {
+        let what = format!("member {id} applies {:?}", String::from_utf8_lossy(cmd));
+        wait_progress(&self.handles(), &what, |_| {
+            contains(&self.applied(id), cmd).then_some(())
+        })
+        .await;
+    }
+
+    /// Proposes `cmd` on the converged leader and returns its committed index; on `NotLeader` (leadership moved under
+    /// load) re-converges and retries, as a SEAM-15 client does on `KMS_NOT_LEADER`. Not used where a case asserts
+    /// on a specific member's acknowledgement.
+    async fn propose(&self, cmd: &[u8]) -> u64 {
+        for _ in 0..100 {
+            let l = self.healthy_leader().await;
+            match self.engine(l).propose(cmd.to_vec()).await {
+                Ok(i) => return i,
+                Err(EngineError::NotLeader(_)) => continue,
+                Err(e) => panic!("proposal failed on leader {l}: {e}"),
+            }
         }
-        leader
+        panic!("harness unhealthy (NoData): leadership moved on 100 consecutive proposals");
     }
 }
 
@@ -303,16 +414,11 @@ async fn ct_kms_08_uncommitted_proposal_is_never_acknowledged_or_applied() {
         c.start(id, false).await;
     }
     c.initialize(1).await;
+    // Control: with all links up the proposal commits and is acknowledged with its index.
+    let idx = c.propose(b"committed-before-kill").await;
+    assert!(idx > 0);
     let leader = c.healthy_leader().await;
     let followers: Vec<u64> = [1, 2, 3].into_iter().filter(|&i| i != leader).collect();
-
-    // Control: with all links up the proposal commits and is acknowledged with its index.
-    let idx = c
-        .engine(leader)
-        .propose(b"committed-before-kill".to_vec())
-        .await
-        .unwrap();
-    assert!(idx > 0);
 
     // Case: the leader is cut off after accepting a proposal; it cannot reach a quorum.
     c.router.isolate(leader);
@@ -338,33 +444,11 @@ async fn ct_kms_08_uncommitted_proposal_is_never_acknowledged_or_applied() {
         outcome.is_err(),
         "the killed leader never acknowledged the uncommitted proposal"
     );
-    let new = c
-        .raft(followers[0])
-        .wait(Some(DEADLINE))
-        .metrics(
-            |m| m.current_leader.is_some_and(|l| l != leader),
-            "new leader",
-        )
-        .await
-        .unwrap()
-        .current_leader
-        .unwrap();
-    c.engine(new).propose(b"after-kill".to_vec()).await.unwrap();
+    let new = c.healthy_leader().await;
+    assert_ne!(new, leader);
+    c.propose(b"after-kill").await;
     for f in &followers {
-        c.raft(*f)
-            .wait(Some(DEADLINE))
-            .metrics(|m| m.last_applied.is_some(), "applied")
-            .await
-            .unwrap();
-        let mut ok = false;
-        for _ in 0..200 {
-            if contains(&c.applied(*f), b"after-kill") {
-                ok = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(ok, "member {f} did not apply the post-kill entry");
+        c.wait_applied(*f, b"after-kill").await;
         let applied = c.applied(*f);
         // Control survives the leader's death; the uncommitted entry is applied nowhere.
         assert!(
@@ -415,12 +499,12 @@ async fn c5_sealed_members_never_campaign_until_enabled() {
 
     // Control: after unseal, campaigning is enabled and the member wins and commits.
     c.engine(2).set_campaign(true);
-    c.raft(2)
-        .wait(Some(DEADLINE))
-        .state(ServerState::Leader, "unsealed member leads")
-        .await
-        .unwrap();
+    c.wait_member(2, "unsealed member leads", |m| {
+        m.state == ServerState::Leader
+    })
+    .await;
     assert!(c.engine(2).current_term() > terms[0]);
+    // Member 3 is still sealed, so member 2 stays the only possible leader; its own acknowledgement is asserted.
     c.engine(2).propose(b"after-unseal".to_vec()).await.unwrap();
     for id in [2, 3] {
         c.stop(id).await;
@@ -429,16 +513,25 @@ async fn c5_sealed_members_never_campaign_until_enabled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c5_seeded_vote_lifts_every_later_term_above_the_epoch() {
+    seeded_vote_case(0).await;
+}
+
+/// The same case with [`PROXY_LATENCY_MS`] injected into every RPC: a load proxy under which the previous
+/// fixed-deadline gate failed 9 of 9 runs (WP-M0-16 de-flake evidence).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c5_seeded_vote_holds_under_injected_latency() {
+    seeded_vote_case(PROXY_LATENCY_MS).await;
+}
+
+async fn seeded_vote_case(delay_ms: u64) {
     let mut c = Cluster::new(&[1, 2, 3]);
+    c.router.set_delay_ms(delay_ms);
     for id in [1, 2, 3] {
         c.start(id, false).await;
     }
     c.initialize(1).await;
+    c.propose(b"before-restore").await;
     let leader = c.healthy_leader().await;
-    c.engine(leader)
-        .propose(b"before-restore".to_vec())
-        .await
-        .unwrap();
     // Control: an unseeded group runs at small terms.
     let unseeded_term = c.engine(leader).current_term();
     assert!(unseeded_term < (1 << 40), "unseeded term {unseeded_term}");
@@ -474,15 +567,18 @@ async fn c5_seeded_vote_lifts_every_later_term_above_the_epoch() {
             u64::from(MAX_EPOCH) << 40
         );
     }
-    for id in [1, 2, 3] {
-        c.start(id, false).await;
-    }
+    // Restart with members 2 and 3 sealed so member 1 is the only candidate at the seeded term (every member holds
+    // `Vote(T0, self)`, so simultaneous candidates would split the vote); campaigning is enabled after the gate.
+    c.start(1, false).await;
+    c.start(2, true).await;
+    c.start(3, true).await;
     let leader = c.healthy_leader().await;
-    let idx = c
-        .engine(leader)
-        .propose(b"after-restore".to_vec())
-        .await
-        .unwrap();
+    assert_eq!(leader, 1);
+    for id in [2, 3] {
+        c.engine(id).set_campaign(true);
+    }
+    let idx = c.propose(b"after-restore").await;
+    let leader = c.healthy_leader().await;
     let t = c.engine(leader).current_term();
     assert!(
         Some(t) > epoch_term(epoch),
