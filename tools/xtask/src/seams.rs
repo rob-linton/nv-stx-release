@@ -626,6 +626,34 @@ pub fn compare_pins(files: &[(String, String)], f: &mut Findings) -> Result<Opti
     Ok(Some(root))
 }
 
+/// The build-host bootstrap script (SEAM-01 §3.16; #49).
+pub const BOOTSTRAP: &str = "tools/builder/bootstrap.sh";
+
+/// CT-WS-14: the bootstrap script installs exactly the fuzz nightly that `fuzz/rust-toolchain.toml` pins, so
+/// `cargo xtask ci`'s `cargo fuzz build` finds its toolchain on every bootstrapped host.
+pub fn compare_bootstrap_fuzz_pin(fuzz_toolchain: &str, bootstrap: &str, f: &mut Findings) {
+    let channel = toml::from_str::<toml::Value>(fuzz_toolchain)
+        .ok()
+        .and_then(|v| {
+            v.get("toolchain")
+                .and_then(|t| t.get("channel"))
+                .and_then(|c| c.as_str().map(str::to_owned))
+        });
+    let installed = Regex::new(r#"(?m)^FUZZ_TOOLCHAIN="\$\{FUZZ_TOOLCHAIN:-([^}"]+)\}""#)
+        .ok()
+        .and_then(|r| r.captures(bootstrap).map(|c| c[1].to_owned()));
+    match (channel, installed) {
+        (Some(c), Some(i)) if c == i => {}
+        (Some(c), Some(i)) => f.err(format!(
+            "INV-WS-12: {BOOTSTRAP} installs fuzz toolchain {i}, but fuzz/rust-toolchain.toml pins {c}"
+        )),
+        (None, _) => f.err("INV-WS-12: fuzz/rust-toolchain.toml has no [toolchain] channel"),
+        (Some(c), None) => f.err(format!(
+            "INV-WS-12: {BOOTSTRAP} does not install the fuzz toolchain {c} (FUZZ_TOOLCHAIN default missing)"
+        )),
+    }
+}
+
 /// Every stable `rust-toolchain.toml` carries the root pin; the workspaces' `rust-version` matches it (CT-WS-14).
 pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
     let files: Vec<(String, String)> = walk(root)
@@ -633,6 +661,11 @@ pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
         .filter(|p| p.file_name().is_some_and(|n| n == "rust-toolchain.toml"))
         .map(|p| Ok((rel(root, &p), read(&p)?)))
         .collect::<Result<_>>()?;
+    let fuzz_pin = root.join("fuzz/rust-toolchain.toml");
+    if fuzz_pin.exists() {
+        let script = read(&root.join(BOOTSTRAP)).unwrap_or_default();
+        compare_bootstrap_fuzz_pin(&read(&fuzz_pin)?, &script, f);
+    }
     let Some(pin) = compare_pins(&files, f)? else {
         return Ok(());
     };
@@ -897,6 +930,36 @@ mod tests {
         ];
         compare_pins(&files, &mut f).unwrap();
         f
+    }
+
+    #[test]
+    fn ct_ws_14_bootstrap_installs_the_fuzz_pin() {
+        let pin = "[toolchain]\nchannel = \"nightly-2026-09-03\"\nprofile = \"minimal\"\n";
+        let script = |v: &str| format!("set -e\nFUZZ_TOOLCHAIN=\"${{FUZZ_TOOLCHAIN:-{v}}}\"\n");
+        let mut f = Findings::default();
+        compare_bootstrap_fuzz_pin(pin, &script("nightly-2026-09-03"), &mut f);
+        assert!(f.ok(), "PRESERVE: same pin passes: {f:?}");
+        let mut f = Findings::default();
+        compare_bootstrap_fuzz_pin(pin, &script("nightly-2026-08-01"), &mut f);
+        assert!(
+            f.has("installs fuzz toolchain nightly-2026-08-01"),
+            "DENY: drift: {f:?}"
+        );
+        let mut f = Findings::default();
+        compare_bootstrap_fuzz_pin(pin, "set -e\n", &mut f);
+        assert!(
+            f.has("does not install the fuzz toolchain"),
+            "DENY: missing: {f:?}"
+        );
+        // The real files in the repository agree (the shipped state, not only fixtures).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut f = Findings::default();
+        compare_bootstrap_fuzz_pin(
+            &read(&root.join("fuzz/rust-toolchain.toml")).expect("fuzz pin"),
+            &read(&root.join(BOOTSTRAP)).expect("bootstrap"),
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]
