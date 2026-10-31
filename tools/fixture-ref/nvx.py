@@ -1,0 +1,1107 @@
+# Independent reference for the SEAM-19 `.nvx` v1 golden fixtures (MASTER_PLAN §9.2.5 F24): tar bytes, JCS, I-JSON,
+# DSSE PAE, Ed25519 (RFC 8032 §6 algorithm) and the §3.15 verification steps 2-14, written from
+# schemas/formats/artifact-container.v1.md and the SEAM-19 §3.14/§3.15 tables, never from the Rust codec under test.
+# Standard library only (zstd from Python 3.14 `compression.zstd`). Run with -I:
+#   python3 -I tools/fixture-ref/nvx.py selftest
+#   python3 -I tools/fixture-ref/nvx.py generate schemas/formats/fixtures/artifact
+#   python3 -I tools/fixture-ref/nvx.py check schemas/formats/fixtures/artifact
+# A fixture rewritten together with its codec is rejected unless the SEAM-19 document version changes too (F24).
+# The fixture keys are derived from public seed strings: they are test data, never trusted outside a `fixture` policy.
+import base64, hashlib, json, os, re, struct, sys
+from compression import zstd
+
+REFERENCE_VERSION = "1"
+SEAM_VERSION = "0.4"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
+INTOTO_TYPE = "application/vnd.in-toto+json"
+LAYOUT, MANIFEST, DIGEST = "DEP_ARTIFACT_LAYOUT_INVALID", "DEP_MANIFEST_UNKNOWN_REQUIRED", "DEP_ARTIFACT_DIGEST_MISMATCH"
+MAX_MANIFEST, MAX_ENVELOPE, MAX_SIGS, MAX_FILES, MAX_TOTAL = 1 << 20, 64 << 10, 16, 4096, 2 << 30
+MAX_RECORD = 64 << 10  # a build-record file listed in build.records (container spec §5)
+NOW = 1793491200  # 2026-11-01T00:00:00Z
+FIXTURE_REPO = "https://nv-stx.invalid/fixture/source.git"
+FIXTURE_BUILDER = "fixture-builder"
+
+
+class Reject(Exception):
+    def __init__(self, code, step, msg):
+        super().__init__(f"{code} (step {step}): {msg}")
+        self.code, self.step = code, step
+
+
+MAX_ZSTD_WINDOW = 1 << 23  # container spec §4: 8 MiB
+
+
+def zstd_window(path, frame):
+    """Window size of one zstd frame from its header (RFC 8878 §3.1.1.1), decided here rather than inherited from the
+    decoder: the Window_Descriptor, or for a single-segment frame the Frame_Content_Size."""
+    if len(frame) < 6 or frame[:4] != bytes.fromhex("28b52ffd"):
+        raise Reject(LAYOUT, 2, f"{path}: not a zstd frame")
+    fhd = frame[4]
+    if fhd & 0x08: raise Reject(LAYOUT, 2, f"{path}: zstd reserved header bit set")
+    single, did, fcs_flag = bool(fhd & 0x20), fhd & 0x03, fhd >> 6
+    pos = 5
+    if single:
+        window = None
+    else:
+        wd = frame[pos]; pos += 1
+        base = 1 << (10 + (wd >> 3))
+        window = base + (base >> 3) * (wd & 7)
+    pos += (0, 1, 2, 4)[did]
+    fcs_len = (1 if single else 0, 2, 4, 8)[fcs_flag]
+    if len(frame) < pos + fcs_len: raise Reject(LAYOUT, 2, f"{path}: zstd frame header truncated")
+    if single:
+        window = int.from_bytes(frame[pos:pos + fcs_len], "little") + (256 if fcs_len == 2 else 0)
+    if window > MAX_ZSTD_WINDOW:
+        raise Reject(LAYOUT, 2, f"{path}: zstd window {window} exceeds {MAX_ZSTD_WINDOW}")
+    return window
+
+
+class PolicyInvalid(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- RFC 8785 JCS (restricted to the I-JSON profile)
+def _jcs_str(s):
+    out = ['"']
+    for ch in s:
+        c = ord(ch)
+        if ch == '"': out.append('\\"')
+        elif ch == '\\': out.append('\\\\')
+        elif ch == '\b': out.append('\\b')
+        elif ch == '\f': out.append('\\f')
+        elif ch == '\n': out.append('\\n')
+        elif ch == '\r': out.append('\\r')
+        elif ch == '\t': out.append('\\t')
+        elif c < 0x20: out.append('\\u%04x' % c)
+        else: out.append(ch)
+    out.append('"')
+    return ''.join(out)
+
+
+def jcs(v):
+    """RFC 8785 for values without floats: keys sorted by UTF-16 code units, minimal escaping, UTF-8 output."""
+    def enc(x):
+        if x is True: return 'true'
+        if x is False: return 'false'
+        if x is None: return 'null'
+        if isinstance(x, int): return str(x)
+        if isinstance(x, str): return _jcs_str(x)
+        if isinstance(x, list): return '[' + ','.join(enc(i) for i in x) + ']'
+        if isinstance(x, dict):
+            ks = sorted(x, key=lambda k: k.encode('utf-16-be'))
+            return '{' + ','.join(_jcs_str(k) + ':' + enc(x[k]) for k in ks) + '}'
+        raise TypeError(f"JCS profile has no {type(x).__name__}")
+    return enc(v).encode('utf-8')
+
+
+def ijson_loads(b, allow_null=False):
+    """Parse I-JSON as profiled by artifact-container.v1.md §3: no duplicate keys, integers 0..2^53-1, no float, and no
+    null unless allow_null (SEAM-01 build records carry `native_sdk: null`; the manifest profile forbids null)."""
+    def pairs(ps):
+        d = {}
+        for k, v in ps:
+            if k in d: raise ValueError(f"duplicate key {k!r}")
+            d[k] = v
+        return d
+    def bad_float(s): raise ValueError(f"number {s} is not an integer")
+    def bad_const(s): raise ValueError(f"constant {s}")
+    v = json.loads(b.decode('utf-8'), object_pairs_hook=pairs, parse_float=bad_float, parse_constant=bad_const)
+    def walk(x):
+        if x is None and not allow_null: raise ValueError("null")
+        if isinstance(x, bool): return
+        if isinstance(x, int) and not (0 <= x <= 2 ** 53 - 1): raise ValueError(f"integer {x} out of range")
+        if isinstance(x, list):
+            for i in x: walk(i)
+        if isinstance(x, dict):
+            for i in x.values(): walk(i)
+    walk(v)
+    return v
+
+
+# ---------------------------------------------------------------- a JSON Schema subset (the keywords our schemas use)
+class SchemaError(Exception):
+    pass
+
+
+_IGNORED = {"$schema", "$id", "title", "description", "$defs"}
+
+
+def validate(inst, schema, root, path="$"):
+    for k, s in schema.items():
+        if k in _IGNORED or k.startswith("x-"):
+            continue
+        if k == "$ref":
+            if not s.startswith("#/$defs/"): raise SchemaError(f"unsupported $ref {s}")
+            validate(inst, root["$defs"][s[len("#/$defs/"):]], root, path)
+        elif k == "type":
+            types = s if isinstance(s, list) else [s]
+            ok = any({"object": isinstance(inst, dict), "array": isinstance(inst, list), "string": isinstance(inst, str),
+                      "boolean": isinstance(inst, bool), "null": inst is None,
+                      "integer": isinstance(inst, int) and not isinstance(inst, bool)}[t] for t in types)
+            if not ok: raise SchemaError(f"{path}: type {types}")
+        elif k == "const":
+            if inst != s or type(inst) is not type(s): raise SchemaError(f"{path}: const {s!r}")
+        elif k == "enum":
+            if not any(inst == e and type(inst) is type(e) for e in s): raise SchemaError(f"{path}: not in enum")
+        elif k == "pattern":
+            if isinstance(inst, str) and not re.search(s, inst): raise SchemaError(f"{path}: pattern {s}")
+        elif k in ("minLength", "maxLength"):
+            if isinstance(inst, str) and (len(inst) < s if k == "minLength" else len(inst) > s): raise SchemaError(f"{path}: {k}")
+        elif k in ("minimum", "maximum"):
+            if isinstance(inst, int) and not isinstance(inst, bool) and (inst < s if k == "minimum" else inst > s):
+                raise SchemaError(f"{path}: {k} {s}")
+        elif k in ("minItems", "maxItems"):
+            if isinstance(inst, list) and (len(inst) < s if k == "minItems" else len(inst) > s): raise SchemaError(f"{path}: {k}")
+        elif k == "uniqueItems":
+            if s and isinstance(inst, list) and len({json.dumps(i, sort_keys=True) for i in inst}) != len(inst):
+                raise SchemaError(f"{path}: uniqueItems")
+        elif k == "items":
+            if isinstance(inst, list):
+                for i, v in enumerate(inst): validate(v, s, root, f"{path}[{i}]")
+        elif k == "required":
+            if isinstance(inst, dict):
+                for r in s:
+                    if r not in inst: raise SchemaError(f"{path}: missing {r}")
+        elif k == "properties":
+            if isinstance(inst, dict):
+                for p, ps in s.items():
+                    if p in inst: validate(inst[p], ps, root, f"{path}.{p}")
+        elif k == "additionalProperties":
+            if isinstance(inst, dict):
+                known = set(schema.get("properties", {}))
+                for p, v in inst.items():
+                    if p in known: continue
+                    if s is False: raise SchemaError(f"{path}: unknown field {p}")
+                    if isinstance(s, dict): validate(v, s, root, f"{path}.{p}")
+        elif k == "propertyNames":
+            if isinstance(inst, dict):
+                for p in inst: validate(p, s, root, f"{path}<{p}>")
+        elif k == "maxProperties":
+            if isinstance(inst, dict) and len(inst) > s: raise SchemaError(f"{path}: maxProperties")
+        else:
+            raise SchemaError(f"schema keyword {k} is outside the reference subset")
+
+
+def load_schema(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------- Ed25519, RFC 8032 §5.1 / §6
+_p = 2 ** 255 - 19
+_q = 2 ** 252 + 27742317777372353535851937790883648493
+_d = -121665 * pow(121666, _p - 2, _p) % _p
+_sqrt_m1 = pow(2, (_p - 1) // 4, _p)
+
+
+def _inv(x): return pow(x, _p - 2, _p)
+
+
+def _add(P, Q):
+    A = (P[1] - P[0]) * (Q[1] - Q[0]) % _p
+    B = (P[1] + P[0]) * (Q[1] + Q[0]) % _p
+    C = 2 * P[3] * Q[3] * _d % _p
+    D = 2 * P[2] * Q[2] % _p
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return (E * F % _p, G * H % _p, F * G % _p, E * H % _p)
+
+
+def _mul(s, P):
+    Q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1: Q = _add(Q, P)
+        P = _add(P, P)
+        s >>= 1
+    return Q
+
+
+def _eq(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % _p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % _p == 0
+
+
+def _recover_x(y, sign):
+    if y >= _p: return None
+    x2 = (y * y - 1) * _inv(_d * y * y + 1)
+    if x2 == 0: return None if sign else 0
+    x = pow(x2, (_p + 3) // 8, _p)
+    if (x * x - x2) % _p != 0: x = x * _sqrt_m1 % _p
+    if (x * x - x2) % _p != 0: return None
+    if (x & 1) != sign: x = _p - x
+    return x
+
+
+_gy = 4 * _inv(5) % _p
+_gx = _recover_x(_gy, 0)
+_G = (_gx, _gy, 1, _gx * _gy % _p)
+
+
+def _compress(P):
+    zi = _inv(P[2]); x = P[0] * zi % _p; y = P[1] * zi % _p
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _decompress(s):
+    if len(s) != 32: return None
+    y = int.from_bytes(s, "little"); sign = y >> 255; y &= (1 << 255) - 1
+    x = _recover_x(y, sign)
+    return None if x is None else (x, y, 1, x * y % _p)
+
+
+def _h(m): return int.from_bytes(hashlib.sha512(m).digest(), "little") % _q
+
+
+def _expand(secret):
+    h = hashlib.sha512(secret).digest()
+    a = int.from_bytes(h[:32], "little"); a &= (1 << 254) - 8; a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(secret):
+    return _compress(_mul(_expand(secret)[0], _G))
+
+
+def ed25519_sign(secret, msg):
+    a, prefix = _expand(secret)
+    A = _compress(_mul(a, _G))
+    r = _h(prefix + msg)
+    R = _compress(_mul(r, _G))
+    s = (r + _h(R + A + msg) * a) % _q
+    return R + int.to_bytes(s, 32, "little")
+
+
+def ed25519_verify(public, msg, sig):
+    if len(public) != 32 or len(sig) != 64: return False
+    A = _decompress(public); R = _decompress(sig[:32])
+    if A is None or R is None: return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _q: return False
+    return _eq(_mul(s, _G), _add(R, _mul(_h(sig[:32] + public + msg), A)))
+
+
+# ---------------------------------------------------------------- DSSE v1
+def pae(payload_type, body):
+    t = payload_type.encode()
+    return b"DSSEv1 %d %s %d %s" % (len(t), t, len(body), body)
+
+
+def b64(b): return base64.b64encode(b).decode()
+
+
+def b64d(s):
+    return base64.b64decode(s.encode(), validate=True)
+
+
+def envelope(payload_type, body, signers):
+    sigs = [{"keyid": kid, "sig": b64(ed25519_sign(sk, pae(payload_type, body)))} for kid, sk in signers]
+    return jcs({"payloadType": payload_type, "payload": b64(body), "signatures": sigs})
+
+
+# ---------------------------------------------------------------- tar: writer (fixtures only) and hand parser
+def _octal(n, width):
+    return ("%0*o" % (width - 1, n)).encode() + b"\0"
+
+
+def tar_header(path, size, typeflag=b"0", linkname="", prefix=""):
+    h = bytearray(512)
+    def put(off, val): h[off:off + len(val)] = val
+    put(0, path.encode()[:100]); put(100, _octal(0o644, 8)); put(108, _octal(0, 8)); put(116, _octal(0, 8))
+    put(124, _octal(size, 12)); put(136, _octal(0, 12)); h[156:157] = typeflag; put(157, linkname.encode()[:100])
+    put(257, b"ustar\0"); put(263, b"00"); put(345, prefix.encode()[:155])
+    h[148:156] = b" " * 8
+    put(148, ("%06o" % sum(h)).encode() + b"\0 ")
+    return bytes(h)
+
+
+def _pad(b): return b + bytes((-len(b)) % 512)
+
+
+def tar_entry(path, data, typeflag=b"0", linkname=""):
+    return tar_header(path, len(data), typeflag, linkname) + _pad(data)
+
+
+def pax_entry(records, typeflag=b"x"):
+    body = b""
+    for k, v in records:
+        rec = f" {k}={v}\n".encode()
+        n = len(rec) + 1
+        while len(str(n).encode()) + len(rec) != n: n += 1
+        body += str(n).encode() + rec
+    return tar_header("PaxHeader", len(body), typeflag) + _pad(body)
+
+
+def tar_end(): return bytes(1024)
+
+
+_SEG = r"(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\.\.[A-Za-z0-9._+-]+)"
+PATH_RE = re.compile(rf"^{_SEG}(?:/{_SEG})*$")  # same rule as the manifest schema's lookaround-free `path` pattern
+
+
+def _parse_octal(field):
+    s = field.rstrip(b"\0 ").lstrip(b" ")
+    if not s: return 0
+    if any(c not in b"01234567" for c in s): raise Reject(LAYOUT, 2, f"non-octal numeric field {field!r}")
+    return int(s, 8)
+
+
+def read_tar(blob):
+    """Hand parser for artifact-container.v1.md §1; returns [(path, bytes)]. Never touches the filesystem."""
+    entries, off, pax, n = [], 0, None, len(blob)
+    if n % 512: raise Reject(LAYOUT, 2, "length is not a multiple of 512")
+    while True:
+        if off + 512 > n: raise Reject(LAYOUT, 2, "truncated archive (no end-of-archive blocks)")
+        h = blob[off:off + 512]
+        if h == bytes(512):
+            if off + 1024 > n or blob[off + 512:off + 1024] != bytes(512): raise Reject(LAYOUT, 2, "single zero block")
+            if any(blob[off + 1024:]): raise Reject(LAYOUT, 2, "non-zero bytes after end of archive")
+            if pax is not None: raise Reject(LAYOUT, 2, "pax header without a following entry")
+            return entries
+        if h[257:263] != b"ustar\0" or h[263:265] != b"00": raise Reject(LAYOUT, 2, "not a ustar header")
+        chk = _parse_octal(h[148:156])
+        if chk != sum(h[:148]) + 8 * 32 + sum(h[156:]): raise Reject(LAYOUT, 2, "header checksum mismatch")
+        if h[124] & 0x80: raise Reject(LAYOUT, 2, "base-256 size")
+        size = _parse_octal(h[124:136])
+        tf = h[156:157]
+        name, prefix = h[0:100].split(b"\0")[0], h[345:500].split(b"\0")[0]
+        path = (prefix + b"/" + name if prefix else name).decode("utf-8", "strict")
+        data_end = off + 512 + size + ((-size) % 512)
+        if data_end > n: raise Reject(LAYOUT, 2, "entry runs past the end")
+        data = blob[off + 512:off + 512 + size]
+        off = data_end
+        if tf == b"x":
+            if pax is not None: raise Reject(LAYOUT, 2, "two pax headers in a row")
+            pax = {}
+            body = data
+            while body:
+                sp = body.find(b" ")
+                if sp <= 0: raise Reject(LAYOUT, 2, "malformed pax record")
+                ln = int(body[:sp]) if body[:sp].isdigit() else -1
+                if ln <= sp or ln > len(body) or body[ln - 1:ln] != b"\n": raise Reject(LAYOUT, 2, "bad pax record length")
+                k, _, v = body[sp + 1:ln - 1].partition(b"=")
+                if k not in (b"path", b"size"): raise Reject(LAYOUT, 2, f"pax key {k!r} not allowed")
+                pax[k.decode()] = v.decode("utf-8", "strict")
+                body = body[ln:]
+            continue
+        if tf not in (b"0", b"\0"): raise Reject(LAYOUT, 2, f"entry type {tf!r} not allowed ({path!r})")
+        if any(h[157:257]): raise Reject(LAYOUT, 2, "linkname on a regular file")
+        if pax is not None:
+            if "path" in pax: path = pax["path"]
+            if "size" in pax and int(pax["size"]) != size: raise Reject(LAYOUT, 2, "pax size differs from header size")
+            pax = None
+        if not PATH_RE.match(path) or len(path.encode()) > 255: raise Reject(LAYOUT, 2, f"entry path {path!r} not allowed")
+        entries.append((path, data))
+        if len(entries) > MAX_FILES + 2 + MAX_SIGS: raise Reject(LAYOUT, 2, "too many entries")
+
+
+# ---------------------------------------------------------------- verification, SEAM-19 §3.15 steps 2-14
+def ver_tuple(s): return tuple(int(x) for x in s.split("."))
+
+
+def load_policy(p):
+    """Validate a trust policy; F83: production and pre-release policies never list a `fixture-` key."""
+    try:
+        validate(p, TRUST_SCHEMA, TRUST_SCHEMA)
+    except SchemaError as e:
+        raise PolicyInvalid(str(e))
+    keys = list(p["roots"]) + [k for pub in p["publishers"] for k in pub["keys"]] + [k for b in p["builders"] for k in b["keys"]]
+    for k in keys:
+        if p["policy_class"] != "fixture" and k["key_id"].startswith("fixture-"):
+            raise PolicyInvalid(f"{p['policy_class']} policy lists reserved fixture key {k['key_id']}")
+        pk = b64d(k["public_key"])
+        if k["fingerprint"] != "sha256:" + hashlib.sha256(pk).hexdigest(): raise PolicyInvalid(f"fingerprint of {k['key_id']}")
+        if k["alg"] == "ed25519" and len(pk) != 32: raise PolicyInvalid(f"{k['key_id']}: Ed25519 key length")
+    return p
+
+
+def _sig_ok(key, msg, sig):
+    if key["alg"] != "ed25519":
+        raise Reject("REFERENCE_UNSUPPORTED", 10, f"reference verifies only ed25519, not {key['alg']}")
+    return ed25519_verify(b64d(key["public_key"]), msg, sig)
+
+
+def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None):
+    prod = mode == "production"
+    if prod and policy is None: raise ValueError("production needs a policy")
+    # ---- step 2: container layout, manifest bytes, payload bounds
+    try:
+        entries = read_tar(blob)
+    except (UnicodeDecodeError, ValueError) as e:  # non-UTF-8 names, malformed pax numbers: a layout error, never a crash
+        raise Reject(LAYOUT, 2, f"malformed archive: {e}")
+    if len(entries) < 2 or entries[0][0] != "nvx-layout": raise Reject(LAYOUT, 2, "first entry is not nvx-layout")
+    if entries[0][1] != b"nvx 1\n": raise Reject(LAYOUT, 2, "unsupported nvx-layout")
+    if entries[1][0] != "manifest.json": raise Reject(LAYOUT, 2, "second entry is not manifest.json")
+    mb = entries[1][1]
+    if len(mb) > MAX_MANIFEST: raise Reject(LAYOUT, 2, "manifest too large")
+    try:
+        m = ijson_loads(mb)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Reject(LAYOUT, 2, f"manifest is not I-JSON: {e}")
+    if jcs(m) != mb: raise Reject(LAYOUT, 2, "manifest bytes are not JCS-canonical")
+    digest = "sha256:" + hashlib.sha256(mb).hexdigest()
+    files = m.get("files") if isinstance(m, dict) else None
+    if not isinstance(files, list) or not files or len(files) > MAX_FILES or not all(
+            isinstance(f, dict) and isinstance(f.get("path"), str) and isinstance(f.get("size"), int)
+            and f.get("encoding") in ("none", "zstd") and (f["encoding"] == "none" or isinstance(f.get("stored_size"), int))
+            for f in files):
+        raise Reject(LAYOUT, 2, "files table malformed")
+    rest = entries[2:]
+    if len(rest) < len(files): raise Reject(LAYOUT, 2, "fewer entries than listed files")
+    decoded, stored_total = {}, 0
+    for i, f in enumerate(files):
+        path, data = rest[i]
+        if path != f["path"]: raise Reject(LAYOUT, 2, f"entry {path!r} where {f['path']!r} is listed")
+        if path in decoded: raise Reject(LAYOUT, 2, f"duplicate {path!r}")
+        stored_total += len(data)
+        if f["encoding"] == "none":
+            if len(data) != f["size"]: raise Reject(LAYOUT, 2, f"{path}: size {len(data)} != {f['size']}")
+            decoded[path] = (data, data)
+        else:
+            if len(data) != f["stored_size"]: raise Reject(LAYOUT, 2, f"{path}: stored size mismatch")
+            # window capped at 2^23 = 8 MiB (container spec §4; bounded verifier memory on the card): decided from the
+            # frame header first, then enforced again by the decoder's window_log_max
+            zstd_window(path, data)
+            dec = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 23})
+            try:
+                out = dec.decompress(data, max_length=f["size"] + 1)
+            except zstd.ZstdError as e:
+                raise Reject(LAYOUT, 2, f"{path}: zstd: {e}")
+            if len(out) != f["size"] or not dec.eof or dec.unused_data:
+                raise Reject(LAYOUT, 2, f"{path}: decoded size differs from {f['size']} (expansion defence)")
+            decoded[path] = (data, out)
+    sig_entries = rest[len(files):]
+    if len(sig_entries) > MAX_SIGS: raise Reject(LAYOUT, 2, "too many signatures")
+    envs = {}
+    for j, (path, data) in enumerate(sig_entries):
+        if path != "signatures/%03d.dsse.json" % j: raise Reject(LAYOUT, 2, f"unexpected entry {path!r}")
+        if len(data) > MAX_ENVELOPE: raise Reject(LAYOUT, 2, "envelope too large")
+        try:
+            env = ijson_loads(data)
+            validate(env, DSSE_SCHEMA, DSSE_SCHEMA)
+        except (ValueError, UnicodeDecodeError, SchemaError) as e:
+            raise Reject(LAYOUT, 2, f"{path}: not a DSSE envelope: {e}")
+        if env["payloadType"] in envs: raise Reject(LAYOUT, 2, f"second envelope of type {env['payloadType']}")
+        envs[env["payloadType"]] = env
+    if m.get("total_size_bytes") != stored_total or stored_total > MAX_TOTAL:
+        raise Reject(LAYOUT, 2, f"total_size_bytes {m.get('total_size_bytes')} != stored {stored_total}")
+    # ---- step 3: manifest core schema and cross-references
+    try:
+        validate(m, MANIFEST_SCHEMA, MANIFEST_SCHEMA)
+    except SchemaError as e:
+        raise Reject(MANIFEST, 3, str(e))
+    for name, ext in m.get("extensions", {}).items():
+        if ext["critical"]: raise Reject(MANIFEST, 3, f"unknown critical extension {name}")
+    if "extension" in m and m["artifact_kind"] not in ("plugin", "provider"):
+        raise Reject(MANIFEST, 3, "extension object on a non-extension artifact")
+    listed = {f["path"]: f for f in files}
+    eps = {e["name"]: e for e in m.get("entrypoints", [])}
+    refs = [e["path"] for e in eps.values()] + [r["path"] for r in m["build"]["records"]] + [m["sbom"]["path"], m["config"]["descriptor_path"]]
+    refs += [u["path"] for u in m.get("units", [])] + ([m["vex"]["path"]] if "vex" in m else [])
+    for r in refs:
+        if r not in listed: raise Reject(MANIFEST, 3, f"{r} is not listed in files")
+    for e in eps.values():
+        if listed[e["path"]]["mode"] != "0555": raise Reject(MANIFEST, 3, f"entrypoint {e['path']} is not 0555")
+    if m["build"]["records"] and "toolchain_rustc" not in m["build"]: raise Reject(MANIFEST, 3, "toolchain_rustc missing")
+    for r in m["build"]["records"]:
+        if r["entrypoint"] not in eps: raise Reject(MANIFEST, 3, f"record for unknown entrypoint {r['entrypoint']}")
+    # ---- step 4: digests and the build-record binding
+    if expected_digest is not None and digest != expected_digest: raise Reject(DIGEST, 4, "artifact digest != reserved digest")
+    for f in files:
+        stored, out = decoded[f["path"]]
+        if hashlib.sha256(out).hexdigest() != f["sha256"]: raise Reject(DIGEST, 4, f"{f['path']}: sha256")
+        if f["encoding"] == "zstd" and hashlib.sha256(stored).hexdigest() != f.get("stored_sha256"):
+            raise Reject(DIGEST, 4, f"{f['path']}: stored_sha256")
+    for u in m.get("units", []):
+        if hashlib.sha256(decoded[u["path"]][1]).hexdigest() != u["sha256"]: raise Reject(DIGEST, 4, f"unit {u['unit']}")
+    records = []
+    for r in m["build"]["records"]:
+        if len(decoded[r["path"]][1]) > MAX_RECORD:  # container spec §5: bounded verifier memory
+            raise Reject(DIGEST, 4, f"{r['path']}: build record larger than 64 KiB")
+        try:
+            rec = ijson_loads(decoded[r["path"]][1], allow_null=True)
+            validate(rec, BUILD_RECORD_SCHEMA, BUILD_RECORD_SCHEMA)
+        except (ValueError, UnicodeDecodeError, SchemaError) as e:
+            raise Reject(DIGEST, 4, f"{r['path']} is not a build record: {e}")
+        ep = decoded[eps[r["entrypoint"]]["path"]][1]
+        b = m["build"]
+        if rec["binary"]["sha256"] != hashlib.sha256(ep).hexdigest(): raise Reject(DIGEST, 4, "build record binary digest")
+        if (rec["source"]["revision"], rec["source"]["tree_sha256"], rec["lockfile_sha256"], rec["toolchain"]["rustc"]) != \
+                (b["source_revision"], b["source_tree_sha256"], b["lockfile_sha256"], b["toolchain_rustc"]):
+            raise Reject(DIGEST, 4, "build record differs from the manifest build projection")
+        records.append(rec)
+    # ---- step 5: target
+    t, pf = m["target"], platform
+    matched = ["triple", "cpu_features", "glibc", "kernel", "os", "bsp", "card"]
+    if t["triple"] != pf["triple"] or not set(t["cpu_features"]) <= set(pf["cpu_features"]) \
+            or ver_tuple(t["glibc_max"]) > ver_tuple(pf["glibc"]) or ver_tuple(t["kernel_min"]) > ver_tuple(pf["kernel"]) \
+            or (t["os"] and pf["os"] not in t["os"]) or (t["bsp"] and pf["bsp"] not in t["bsp"]) \
+            or (t["cards"] and pf["card"] not in t["cards"]) or ("doca" in t and t["doca"] != pf.get("doca")):
+        raise Reject("DEP_TARGET_MISMATCH", 5, "target does not match the card")
+    if "doca" in t: matched.append("doca")
+    for e in eps.values():
+        b = decoded[e["path"]][1]
+        if b[:4] == b"\x7fELF" and len(b) >= 20:
+            matched.append("elf_machine")
+            if b[4] != 2 or b[5] != 1 or struct.unpack_from("<H", b, 18)[0] != 183:
+                raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} is not an AArch64 ELF64 LE executable")
+    # ---- step 6: ABI; step 7: dependencies
+    for k, v in m["abi"].items():
+        if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
+    for d in m["dependencies"]:
+        if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
+    # ---- step 8 (reference subset): non-extension privileges and the staging budget
+    if m["artifact_kind"] in ("plugin", "provider"):
+        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8-V12 are not implemented by this reference")
+    if m["privileges"] != {}: raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
+    if m["total_size_bytes"] > pf["staging_budget_bytes"]: raise Reject("DEP_PRESET_UNFIT", 8, "staging budget")
+    # ---- step 9: source-only content and scripts
+    for f in files:
+        base = f["path"].rsplit("/", 1)[-1]
+        if base.endswith(".crate") or base.endswith(".rs") or base == "Cargo.toml":
+            raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"source content {f['path']}")
+    for e in eps.values():
+        if decoded[e["path"]][1][:4] != b"\x7fELF": raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"{e['path']} is not ELF")
+    # ---- step 10: release signature
+    sig_status, signers = "not_required_development", []
+    pubs = {}
+    for pub in (policy or {}).get("publishers", []):
+        for k in pub["keys"]: pubs[k["key_id"]] = (k, pub)
+    rel = envs.get(REL_TYPE)
+    if rel is None:
+        if prod: raise Reject("DEP_SIGNATURE_REQUIRED", 10, "no release envelope")
+    else:
+        body = b64d(rel["payload"])
+        admitted = []
+        for s in rel["signatures"]:
+            if s["keyid"] not in pubs: continue
+            k, pub = pubs[s["keyid"]]
+            if not _sig_ok(k, pae(REL_TYPE, body), b64d(s["sig"])):
+                raise Reject("DEP_SIGNER_NOT_TRUSTED", 10, f"invalid signature by listed key {s['keyid']}")
+            if policy["policy_class"] != "fixture" and s["keyid"].startswith("fixture-"): continue
+            if pub["publisher_id"] == m["publisher"]["id"] and m["artifact_kind"] in pub["allowed_kinds"] \
+                    and m["execution_class"] in pub["allowed_classes"]:
+                admitted.append({"key_id": s["keyid"], "alg": k["alg"], "publisher_id": pub["publisher_id"]})
+        if admitted:
+            try:
+                st = ijson_loads(body)
+                validate(st, DSSE_SCHEMA["$defs"]["release_statement"], DSSE_SCHEMA)
+            except (ValueError, UnicodeDecodeError, SchemaError) as e:
+                raise Reject("DEP_SIGNER_NOT_TRUSTED", 10, f"release statement invalid: {e}")
+            want = {"schema": "nv-stx.release-statement.v1", "artifact_digest": digest, "artifact_kind": m["artifact_kind"],
+                    "name": m["name"], "version": m["version"], "security_version": m["security_version"],
+                    "release_id": m["release_id"]}
+            if st != want: raise Reject("DEP_SIGNER_NOT_TRUSTED", 10, "release statement is for another artifact")
+            sig_status, signers = "verified", admitted
+        elif prod:
+            raise Reject("DEP_SIGNER_NOT_TRUSTED", 10, "no signature by an admitted publisher key")
+    # ---- step 11: provenance
+    prov_status, builder = "unverified", None
+    prov = envs.get(INTOTO_TYPE)
+    def check_prov():
+        if prov is None: return "no provenance envelope"
+        body = b64d(prov["payload"])
+        try:
+            st = ijson_loads(body)
+            validate(st, DSSE_SCHEMA["$defs"]["provenance_statement"], DSSE_SCHEMA)
+        except (ValueError, UnicodeDecodeError, SchemaError) as e:
+            return f"provenance statement invalid: {e}"
+        bid = st["predicate"]["runDetails"]["builder"]["id"]
+        repo = st["predicate"]["buildDefinition"]["externalParameters"]["source_repository"]
+        rules = [b for b in (policy or {}).get("builders", []) if b["builder_id"] == bid]
+        if not rules: return f"builder {bid} not admitted"
+        keys = {k["key_id"]: k for k in rules[0]["keys"]}
+        if not any(s["keyid"] in keys and not (policy["policy_class"] != "fixture" and s["keyid"].startswith("fixture-"))
+                   and _sig_ok(keys[s["keyid"]], pae(INTOTO_TYPE, body), b64d(s["sig"])) for s in prov["signatures"]):
+            return "no valid builder signature"
+        if st["subject"][0]["digest"]["sha256"] != digest[len("sha256:"):]: return "subject is another artifact"
+        if repo not in rules[0]["allowed_source_repos"]: return f"source repository {repo} not allowed"
+        if st["predicate"]["buildDefinition"]["externalParameters"]["source_revision"] != m["build"]["source_revision"]:
+            return "provenance revision differs from the manifest"
+        return bid
+    res = check_prov()
+    if res in [b["builder_id"] for b in (policy or {}).get("builders", [])]:
+        prov_status, builder = "verified", res
+    elif prod:
+        raise Reject("DEP_PROVENANCE_INVALID", 11, res)
+    if prod and any(r["source"]["dirty"] for r in records):
+        raise Reject("DEP_PROVENANCE_INVALID", 11, "build record from a dirty tree")
+    # ---- step 12: freshness and revocation
+    if policy is not None:
+        fr = policy["freshness"]
+        if prod and not (fr["issued_at_s"] <= now <= fr["expires_at_s"] and now - fr["issued_at_s"] <= policy["freshness_max_age_s"]):
+            raise Reject("DEP_REVOCATION_STALE", 12, "trust timestamp stale")
+        if digest in fr["revoked_digests"] or any(s["key_id"] in fr["revoked_keys"] for s in signers):
+            raise Reject("DEP_ARTIFACT_REVOKED", 12, "revoked")
+        # ---- step 13: anti-rollback
+        floor = max(policy["anti_rollback"].get(m["name"], 0), fr["min_security_version"].get(m["name"], 0))
+        if m["security_version"] < floor: raise Reject("DEP_ROLLBACK_REFUSED", 13, f"security_version below {floor}")
+    # ---- step 14: development-only artifacts
+    if prod and m["development_only"]: raise Reject("DEP_DEV_ONLY_ARTIFACT", 14, "development_only artifact")
+    return {"expect": "ok", "artifact_digest": digest, "signature_status": sig_status, "provenance_status": prov_status,
+            "signers": signers, "builder": builder, "platform_match": sorted(set(matched))}
+
+
+MANIFEST_SCHEMA = load_schema("schemas/formats/artifact-manifest.v1.schema.json")
+DSSE_SCHEMA = load_schema("schemas/formats/dsse-artifact-statement.v1.schema.json")
+TRUST_SCHEMA = load_schema("schemas/formats/trust-policy.v1.schema.json")
+BUILD_RECORD_SCHEMA = load_schema("schemas/workspace/build-record.v1.schema.json")
+
+
+# ---------------------------------------------------------------- fixture construction
+def seed_key(label):
+    sk = hashlib.sha256(label.encode()).digest()
+    return sk, ed25519_public(sk)
+
+
+PUB_SK, PUB_PK = seed_key("nv-stx fixture publisher key 1")
+BLD_SK, BLD_PK = seed_key("nv-stx fixture builder key 1")
+PUB_KID, BLD_KID = "fixture-publisher-1", "fixture-builder-1"
+REV, TREE, LOCK = "0123456789abcdef0123456789abcdef01234567", "11" * 32, "22" * 32
+RUSTC = "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\nhost: aarch64-unknown-linux-gnu\nrelease: 1.98.1"
+
+
+def key_entry(kid, pk):
+    return {"key_id": kid, "alg": "ed25519", "public_key": b64(pk), "fingerprint": "sha256:" + hashlib.sha256(pk).hexdigest()}
+
+
+def policy(cls, keys=True, fixture_key_in_pre_release=False):
+    pub_keys = [key_entry(PUB_KID, PUB_PK)] if keys or fixture_key_in_pre_release else []
+    return {"schema": "nv-stx.trust-policy.v1", "policy_class": cls, "generation": 1, "roots": [],
+            "publishers": [{"publisher_id": "fixture-publisher", "keys": pub_keys,
+                            "allowed_kinds": ["core", "debug-tool"], "allowed_classes": ["core", "debug-tool"]}] if pub_keys else [],
+            "builders": [{"builder_id": FIXTURE_BUILDER, "keys": [key_entry(BLD_KID, BLD_PK)],
+                          "allowed_source_repos": [FIXTURE_REPO]}] if keys else [],
+            "freshness": {"sequence": 1, "issued_at_s": NOW - 3600, "expires_at_s": NOW + 7 * 86400, "revoked_digests": [],
+                          "revoked_keys": [], "min_security_version": {}},
+            "freshness_max_age_s": 86400, "anti_rollback": {}}
+
+
+PLATFORM = {"note": "fixture card facts modelled on fsp01 (BF3 B3220, Ubuntu 24.04, glibc 2.39); not a measurement",
+            "triple": "aarch64-unknown-linux-gnu", "cpu_features": ["aes", "crc", "lse", "neon", "sha2"],
+            "glibc": "2.39", "kernel": "6.8", "os": "ubuntu-24.04", "bsp": "BF-BSP-4.16.0", "doca": "3.5.0",
+            "card": "bf3-b3220", "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]},
+            "installed_dependencies": [], "staging_budget_bytes": 2147483648}
+
+
+def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
+    h = bytearray(64)
+    h[0:4] = b"\x7fELF"; h[4] = 2; h[5] = 1; h[6] = 1
+    struct.pack_into("<HHI", h, 16, 2, machine, 1)
+    return bytes(h) + text
+
+
+def build_record(ep_bytes, dirty=False, revision=REV):
+    return jcs({"schema": "nv-stx.workspace.build-record.v1", "artifact": "nv-stxctl-fixture", "package": "nv-stxctl-fixture",
+                "version": "0.3.0", "artifact_class": "card", "profile": "release", "target": "aarch64-unknown-linux-gnu",
+                "cpu_baseline": "neon", "features": [],
+                "source": {"revision": revision, "dirty": dirty, "tree_sha256": TREE},
+                "lockfile_sha256": LOCK, "dependency_closure_sha256": "33" * 32,
+                "toolchain": {"rustc": RUSTC, "cargo": "cargo 1.98.1", "host": "aarch64-unknown-linux-gnu",
+                              "linker": "aarch64-linux-gnu-gcc 11.4.0"},
+                "builder": {"image": "fixture", "network": "offline", "kind": "native-aarch64"},
+                "native_sdk": None,
+                "binary": {"sha256": hashlib.sha256(ep_bytes).hexdigest(), "size_bytes": len(ep_bytes),
+                           "build_id": "44" * 20, "elf_machine": "AArch64", "glibc_max": "GLIBC_2.34",
+                           "needed": ["libc.so.6", "libgcc_s.so.1"]},
+                "debug": {"path": ".build-id/44/" + "44" * 19 + ".debug", "sha256": "55" * 32},
+                "sbom": {"sha256": "66" * 32}, "unsafe_inventory": {"sha256": "77" * 32},
+                "checks": {"cargo-deny": "pass", "elf": "pass"}})
+
+
+class Art:
+    """A fixture artifact; every knob is one property so each negative differs from its positive in one place."""
+    def __init__(self, **kw):
+        self.ep = kw.get("ep", elf_stub())
+        self.ep_zstd = kw.get("ep_zstd", True)
+        self.record = kw.get("record", None)
+        self.files_extra = kw.get("files_extra", [])
+        self.manifest_patch = kw.get("manifest_patch", {})
+        self.sign = kw.get("sign", False)
+        self.provenance = kw.get("provenance", False)
+        self.release_mutator = kw.get("release_mutator", None)
+
+    def files(self):
+        rec = self.record if self.record is not None else build_record(self.ep)
+        out = [("bin/nv-stxctl-fixture", self.ep, "0555", self.ep_zstd),
+               ("share/build-record.nv-stxctl-fixture.json", rec, "0444", False),
+               ("share/sbom.cdx.json", jcs({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}), "0444", False),
+               ("share/config.schema.json", jcs({"type": "object", "additionalProperties": False}), "0444", False)]
+        return out + self.files_extra
+
+    def manifest(self, stored):
+        files = []
+        for path, data, mode, z in self.files():
+            st = stored[path]
+            e = {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode,
+                 "encoding": "zstd" if z else "none"}
+            if z: e.update(stored_size=len(st), stored_sha256=hashlib.sha256(st).hexdigest())
+            files.append(e)
+        m = {"schema": "nv-stx.artifact.v1", "artifact_kind": "core", "name": "nv-stx-fixture", "version": "0.3.0",
+             "release_id": "fixture-0.3.0", "publisher": {"id": "fixture-publisher", "display": "nv-stx golden fixtures"},
+             "execution_class": "core",
+             "target": {"triple": "aarch64-unknown-linux-gnu", "cpu_features": ["neon"], "glibc_max": "2.35",
+                        "kernel_min": "5.15", "os": [], "bsp": [], "cards": []},
+             "abi": {"mgmt_api": "1.0"},
+             "entrypoints": [{"name": "nv-stxctl-fixture", "path": "bin/nv-stxctl-fixture", "kind": "tool"}],
+             "files": files, "dependencies": [], "privileges": {},
+             "resources": {"memory_bytes": 16 << 20, "memlock_bytes": 0, "cpu_milli": 100, "hugepages_2m": 0, "disk_bytes": 0},
+             "config": {"descriptor_path": "share/config.schema.json",
+                        "schema_sha256": hashlib.sha256(jcs({"type": "object", "additionalProperties": False})).hexdigest()},
+             "build": {"source_revision": REV, "source_tree_sha256": TREE, "lockfile_sha256": LOCK, "toolchain_rustc": RUSTC,
+                       "records": [{"entrypoint": "nv-stxctl-fixture", "path": "share/build-record.nv-stxctl-fixture.json"}]},
+             "sbom": {"path": "share/sbom.cdx.json", "format": "cyclonedx-json"},
+             "license": {"spdx": "LicenseRef-nv-stx-fixture", "redistribution": False},
+             "development_only": False, "security_version": 1,
+             "total_size_bytes": sum(len(stored[p]) for p, *_ in self.files())}
+        for k, v in self.manifest_patch.items():
+            if v is DEL: m.pop(k, None)
+            elif callable(v): m[k] = v(m.get(k))
+            else: m[k] = v
+        return m
+
+    def build(self):
+        stored = {}
+        for path, data, mode, z in self.files():
+            stored[path] = zstd.compress(data, level=19) if z else data
+        m = self.manifest(stored)
+        mb = jcs(m)
+        digest = "sha256:" + hashlib.sha256(mb).hexdigest()
+        entries = [("nvx-layout", b"nvx 1\n"), ("manifest.json", mb)] + [(p, stored[p]) for p, *_ in self.files()]
+        envs = []
+        if self.sign:
+            st = {"schema": "nv-stx.release-statement.v1", "artifact_digest": digest, "artifact_kind": m["artifact_kind"],
+                  "name": m["name"], "version": m["version"], "security_version": m["security_version"], "release_id": m["release_id"]}
+            if self.release_mutator: st = self.release_mutator(st)
+            body = jcs(st)
+            env = json.loads(envelope(REL_TYPE, body, [(PUB_KID, PUB_SK)]))
+            if self.sign == "tamper":
+                env["payload"] = b64(body.replace(b"fixture-0.3.0", b"fixture-0.3.9"))
+            envs.append(jcs(env))
+        if self.provenance:
+            st = {"_type": "https://in-toto.io/Statement/v1",
+                  "subject": [{"name": m["name"], "digest": {"sha256": digest[len("sha256:"):]}}],
+                  "predicateType": "https://slsa.dev/provenance/v1",
+                  "predicate": {"buildDefinition": {"buildType": "https://nv-stx.invalid/build/xtask-dist/v1",
+                                                    "externalParameters": {"source_repository": FIXTURE_REPO, "source_revision": REV}},
+                                "runDetails": {"builder": {"id": FIXTURE_BUILDER}}}}
+            envs.append(envelope(INTOTO_TYPE, jcs(st), [(BLD_KID, BLD_SK)]))
+        entries += [("signatures/%03d.dsse.json" % i, e) for i, e in enumerate(envs)]
+        return entries, digest
+
+
+DEL = object()
+
+
+def assemble(entries, end=None):
+    return b"".join(tar_entry(p, d) for p, d in entries) + (tar_end() if end is None else end)
+
+
+def cases():
+    """(name, description, bytes, runs) for every golden case; runs give mode, policy, now and expectation."""
+    out = []
+    def add(name, desc, blob, runs, digest=None):
+        out.append((name, desc, blob, [dict(r, expected_digest=r.get("expected_digest", digest)) for r in runs]))
+    dev = {"mode": "development", "policy": None}
+    prod = {"mode": "production", "policy": "policy-fixture.json"}
+    base_entries, base_digest = Art().build()
+    add("valid-unsigned-development", "core artifact, zstd entrypoint, one build record, no signatures",
+        assemble(base_entries), [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")],
+        base_digest)
+    se, sd = Art(sign=True, provenance=True).build()
+    add("valid-signed-fixture", "release + provenance envelopes by the fixture publisher and builder keys", assemble(se), [
+        dict(prod, expect="ok", signature_status="verified", provenance_status="verified"),
+        dict(mode="development", policy="policy-fixture.json", expect="ok", signature_status="verified", provenance_status="verified"),
+        dict(mode="development", policy=None, expect="ok", signature_status="not_required_development", provenance_status="unverified"),
+        dict(mode="production", policy="policy-pre-release-empty.json", expect="DEP_SIGNER_NOT_TRUSTED", step=10,
+             note="F83: a fixture-signed artifact under a pre-release policy")], sd)
+    ue, ud = Art(provenance=True).build()
+    add("unsigned-production", "provenance only, no release envelope", assemble(ue),
+        [dict(prod, expect="DEP_SIGNATURE_REQUIRED", step=10), dict(dev, expect="ok", signature_status="not_required_development",
+                                                                      provenance_status="unverified")], ud)
+    te, td = Art(sign="tamper", provenance=True).build()
+    add("tampered-release-statement", "release payload changed after signing", assemble(te),
+        [dict(prod, expect="DEP_SIGNER_NOT_TRUSTED", step=10),
+         dict(mode="development", policy="policy-fixture.json", expect="DEP_SIGNER_NOT_TRUSTED", step=10)], td)
+    oe, od = Art(sign=True, provenance=True, release_mutator=lambda s: dict(s, artifact_digest="sha256:" + "ab" * 32)).build()
+    add("statement-for-other-artifact", "validly signed statement naming another digest", assemble(oe),
+        [dict(prod, expect="DEP_SIGNER_NOT_TRUSTED", step=10)], od)
+    me, md = Art(sign=True).build()
+    add("missing-provenance", "release envelope only", assemble(me), [dict(prod, expect="DEP_PROVENANCE_INVALID", step=11)], md)
+    add("stale-trust-timestamp", "valid-signed-fixture bytes at a time after the trust timestamp expired", assemble(se),
+        [dict(prod, now=NOW + 8 * 86400, expect="DEP_REVOCATION_STALE", step=12)], sd)
+    two = se[:-1] + [("signatures/001.dsse.json", se[-2][1])]
+    add("two-release-envelopes", "two envelopes of the release payload type", assemble(two),
+        [dict(dev, expect=LAYOUT, step=2)], sd)
+    # ---- container layout negatives (all derived from valid-unsigned-development)
+    L = dict(dev, expect=LAYOUT, step=2)
+    hdr = lambda e: assemble(base_entries[:2] + [e] + base_entries[2:])
+    add("traversal-name", "an extra entry named ../escape", hdr(("../escape", b"x")), [L])
+    add("absolute-name", "an extra entry named /etc/escape", hdr(("/etc/escape", b"x")), [L])
+    def special(tf, link=""):
+        return (b"".join(tar_entry(p, d) for p, d in base_entries[:2]) + tar_entry("bin/odd", b"", tf, link)
+                + b"".join(tar_entry(p, d) for p, d in base_entries[2:]) + tar_end())
+    add("symlink-entry", "a symbolic link entry", special(b"2", "/etc/passwd"), [L])
+    add("hardlink-entry", "a hard link entry", special(b"1", "manifest.json"), [L])
+    add("chardev-entry", "a character device entry", special(b"3"), [L])
+    add("fifo-entry", "a FIFO entry", special(b"6"), [L])
+    add("directory-entry", "a directory entry", special(b"5"), [L])
+    add("gnu-longname", "a GNU long-name record", special(b"L"), [L])
+    pg = b"".join(tar_entry(p, d) for p, d in base_entries[:2]) + pax_entry([("comment", "x")], b"g") + \
+        b"".join(tar_entry(p, d) for p, d in base_entries[2:]) + tar_end()
+    add("pax-global", "a pax global header", pg, [L])
+    add("unlisted-file", "a regular file not listed in the manifest", hdr(("share/extra.txt", b"x")), [L])
+    add("duplicate-file", "a listed file twice", assemble(base_entries[:3] + [base_entries[2]] + base_entries[3:]), [L])
+    add("reordered-files", "two listed files swapped", assemble(base_entries[:2] + [base_entries[3], base_entries[2]] + base_entries[4:]), [L])
+    add("missing-layout", "no nvx-layout entry", assemble(base_entries[1:]), [L])
+    add("wrong-layout-version", "nvx-layout says nvx 2", assemble([("nvx-layout", b"nvx 2\n")] + base_entries[1:]), [L])
+    add("trailing-garbage", "a non-zero byte after the end-of-archive blocks", assemble(base_entries, tar_end() + b"\x01" + bytes(511)), [L])
+    re_ = Art(manifest_patch={"files": lambda fs: [dict(f, size=f["size"] + 1) if f["path"] == "share/sbom.cdx.json" else f for f in fs]}).build()
+    add("size-mismatch", "a listed size one byte larger than the tar entry", assemble(re_[0]), [L], re_[1])
+    tw = Art(manifest_patch={"total_size_bytes": lambda t: t + 1}).build()
+    add("wrong-total-size", "total_size_bytes one larger than the stored sizes", assemble(tw[0]), [L], tw[1])
+    bomb = zstd.compress(bytes(1 << 20), level=19)
+    be = Art(files_extra=[("share/bomb.bin", bytes(16), "0444", True)]).build()
+    bomb_entries = [(p, bomb) if p == "share/bomb.bin" else (p, d) for p, d in be[0]]
+    bm = json.loads(bomb_entries[1][1])
+    for f in bm["files"]:
+        if f["path"] == "share/bomb.bin":
+            f.update(stored_size=len(bomb), stored_sha256=hashlib.sha256(bomb).hexdigest())
+    bm["total_size_bytes"] = sum(len(d) for p, d in bomb_entries[2:])
+    bomb_entries[1] = ("manifest.json", jcs(bm))
+    add("zstd-expansion-bomb", "1 MiB of zeros compressed, declared size 16", assemble(bomb_entries), [L],
+        "sha256:" + hashlib.sha256(jcs(bm)).hexdigest())
+    # zstd window cap (container spec §4: at most 8 MiB, 2^23): hand-assembled frames, one raw block, no content size,
+    # so the Window_Descriptor alone sets the window (0x68 = 2^23, 0x70 = 2^24)
+    def window_case(name, desc, wd, runs):
+        data = b"hello zstd window\n"
+        frame = bytes.fromhex("28b52ffd") + bytes([0x00, wd]) + ((len(data) << 3) | 1).to_bytes(3, "little") + data
+        frame_case(name, desc, data, frame, runs)
+
+    def frame_case(name, desc, data, frame, runs):
+        e, _ = Art(files_extra=[("share/window.bin", data, "0444", True)]).build()
+        e = [(p, frame) if p == "share/window.bin" else (p, d) for p, d in e]
+        m = json.loads(e[1][1])
+        for f in m["files"]:
+            if f["path"] == "share/window.bin":
+                f.update(stored_size=len(frame), stored_sha256=hashlib.sha256(frame).hexdigest())
+        m["total_size_bytes"] = sum(len(d) for p, d in e[2:])
+        e[1] = ("manifest.json", jcs(m))
+        add(name, desc, assemble(e), runs, "sha256:" + hashlib.sha256(jcs(m)).hexdigest())
+    window_case("zstd-window-at-cap", "a zstd frame whose window is exactly 8 MiB (accepted)", 0x68,
+                [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")])
+    window_case("zstd-window-too-large", "a zstd frame whose window is 16 MiB (bounded verifier memory)", 0x70, [L])
+
+    # Single-segment frames (RFC 8878 §3.1.1.1.2) have no Window_Descriptor: the window is the frame content size.
+    # Hand-assembled: FHD 0xA0 (4-byte Frame_Content_Size, Single_Segment_flag), then RLE blocks of at most 128 KiB,
+    # so the content, the declared size and the FCS agree and the window is the only fault.
+    def single_segment_frame(n):
+        out, left = bytearray(bytes.fromhex("28b52ffd") + bytes([0xA0]) + n.to_bytes(4, "little")), n
+        while left:
+            k = min(left, 128 << 10)
+            left -= k
+            out += ((k << 3) | (1 << 1) | (0 if left else 1)).to_bytes(3, "little") + b"a"
+        return bytes(out)
+    frame_case("zstd-single-segment-at-cap", "a single-segment zstd frame whose content (its window) is exactly 8 MiB "
+               "(accepted)", b"a" * (8 << 20), single_segment_frame(8 << 20),
+               [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")])
+    frame_case("zstd-single-segment-too-large", "a single-segment zstd frame whose content (its window) is 8 MiB + 1 "
+               "(bounded verifier memory)", b"a" * ((8 << 20) + 1), single_segment_frame((8 << 20) + 1), [L])
+    nc = json.dumps(json.loads(base_entries[1][1]), indent=1).encode()
+    add("non-canonical-manifest", "the same manifest pretty-printed (not JCS)", assemble([base_entries[0], ("manifest.json", nc)] + base_entries[2:]), [L])
+    # ---- step 3
+    M = dict(dev, expect=MANIFEST, step=3)
+    for name, patch, desc in [
+            ("unknown-top-level-field", {"x_new_field": 1}, "an unknown top-level field"),
+            ("unknown-critical-extension", {"extensions": {"x-future": {"critical": True, "value": 1}}}, "an unknown critical extension"),
+            ("uppercase-dependency-digest", {"dependencies": [{"name": "nv-stx-shim", "artifact_kind": "native-dependency",
+                                                               "artifact_digest": "sha256:" + "AB" * 32}]}, "an uppercase dependency digest")]:
+        a = Art(manifest_patch=patch).build()
+        add(name, desc, assemble(a[0]), [M], a[1])
+    a = Art(manifest_patch={"extensions": {"x-future": {"critical": False, "value": {"note": "ignored"}}}}).build()
+    add("unknown-noncritical-extension", "an unknown non-critical extension (accepted, preserved)", assemble(a[0]),
+        [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], a[1])
+    # ---- step 4
+    D = dict(dev, expect=DIGEST, step=4)
+    a = Art(manifest_patch={"files": lambda fs: [dict(f, sha256="00" * 32) if f["path"] == "share/sbom.cdx.json" else f for f in fs]}).build()
+    add("file-digest-mismatch", "a listed sha256 that does not match the payload", assemble(a[0]), [D], a[1])
+    a = Art(record=build_record(elf_stub(text=b"another binary\n"))).build()
+    add("build-record-binary-mismatch", "the build record names another binary digest", assemble(a[0]), [D], a[1])
+    a = Art(record=build_record(elf_stub(), revision="f" * 40)).build()
+    add("build-record-revision-mismatch", "the build record's source revision differs from the manifest", assemble(a[0]), [D], a[1])
+    # added with the Rust verifier (WP-M0-08 task 2, Rust part): the F24 cross-check found that a record must conform to
+    # the whole SEAM-01 build-record.v1 schema, not only carry its top-level fields
+    bad_rec = json.loads(build_record(elf_stub()))
+    bad_rec["debug"]["path"] = "x.debug"
+    a = Art(record=jcs(bad_rec)).build()
+    add("build-record-schema-invalid", "the build record's debug.path violates the SEAM-01 build-record.v1 pattern", assemble(a[0]), [D], a[1])
+    big_rec = json.loads(build_record(elf_stub()))
+    big_rec["builder"]["image"] = "x" * (64 << 10)
+    a = Art(record=jcs(big_rec)).build()
+    add("build-record-too-large", "a schema-valid build record larger than 64 KiB", assemble(a[0]), [D], a[1])
+    add("artifact-digest-not-reserved", "valid bytes under a reservation for another digest", assemble(base_entries),
+        [dict(D, expected_digest="sha256:" + "cd" * 32)], base_digest)
+    # ---- steps 5, 9, 11, 14
+    a = Art(sign=True, provenance=True, record=build_record(elf_stub(), dirty=True)).build()
+    add("dirty-build-production", "signed with provenance; only the build record says dirty", assemble(a[0]),
+        [dict(prod, expect="DEP_PROVENANCE_INVALID", step=11),
+         dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], a[1])
+    a = Art(sign=True, provenance=True, manifest_patch={"development_only": True}).build()
+    add("dev-only-production", "signed with provenance, development_only true", assemble(a[0]),
+        [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14),
+         dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, glibc_max="2.40")}).build()
+    add("target-glibc-too-new", "glibc_max 2.40 on a 2.39 card", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
+    x86 = elf_stub(machine=62)
+    a = Art(ep=x86, record=build_record(x86)).build()
+    add("x86-64-entrypoint", "the entrypoint is an x86-64 ELF", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
+    a = Art(files_extra=[("share/vendor.crate", b"crate bytes", "0444", False)]).build()
+    add("crate-file", "a .crate file in the payload", assemble(a[0]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)], a[1])
+    sh = b"#!/bin/sh\necho installed\n"
+    a = Art(ep=sh, ep_zstd=False, record=build_record(sh)).build()
+    add("install-script", "the entrypoint is a shell script", assemble(a[0]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)], a[1])
+    return out
+
+
+def policies():
+    return {"policy-fixture.json": (policy("fixture"), "ok"),
+            "policy-pre-release-empty.json": (policy("pre-release", keys=False), "ok"),
+            "policy-pre-release-with-fixture-key.json": (policy("pre-release", keys=False, fixture_key_in_pre_release=True), "policy_invalid")}
+
+
+# ---------------------------------------------------------------- commands
+def run_case(blob, run, d):
+    pol = None
+    if run.get("policy"):
+        with open(os.path.join(d, run["policy"]), "rb") as f:
+            pol = load_policy(ijson_loads(f.read()))
+    with open(os.path.join(d, "platform-fixture.json"), "rb") as f:
+        pf = ijson_loads(f.read())
+    try:
+        return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"))
+    except Reject as e:
+        return {"expect": e.code, "step": e.step, "detail": str(e)}
+
+
+def generate(d):
+    os.makedirs(d, exist_ok=True)
+    for name, (p, _) in policies().items():
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
+    with open(os.path.join(d, "platform-fixture.json"), "wb") as f: f.write(jcs(PLATFORM) + b"\n")
+    with open(os.path.join(d, "policies.expect.json"), "wb") as f:
+        f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
+    for name, desc, blob, runs in cases():
+        with open(os.path.join(d, name + ".nvx"), "wb") as f: f.write(blob)
+        meta = {"schema": "nv-stx.fixture.nvx-expect.v1", "reference": f"tools/fixture-ref/nvx.py v{REFERENCE_VERSION}",
+                "seam": "SEAM-19", "seam_version": SEAM_VERSION, "description": desc,
+                "runs": [{k: v for k, v in r.items() if v is not None} for r in runs]}
+        with open(os.path.join(d, name + ".expect.json"), "wb") as f: f.write(jcs(meta) + b"\n")
+    print(f"wrote {len(cases())} cases and {len(policies())} policies to {d}")
+
+
+def check(d):
+    fails, runs = [], 0
+    with open(os.path.join(d, "policies.expect.json"), "rb") as f:
+        pexp = ijson_loads(f.read())["policies"]
+    for name, want in pexp.items():
+        with open(os.path.join(d, name), "rb") as f:
+            raw = ijson_loads(f.read())
+        try:
+            load_policy(raw); got = "ok"
+        except PolicyInvalid:
+            got = "policy_invalid"
+        runs += 1
+        if got != want: fails.append(f"{name}: policy load {got}, want {want}")
+    names = sorted(n[:-len(".expect.json")] for n in os.listdir(d) if n.endswith(".expect.json") and n != "policies.expect.json")
+    for name in names:
+        with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()
+        with open(os.path.join(d, name + ".expect.json"), "rb") as f: meta = ijson_loads(f.read())
+        for run in meta["runs"]:
+            runs += 1
+            got = run_case(blob, run, d)
+            for k in ("expect", "step", "signature_status", "provenance_status"):
+                if k in run and got.get(k) != run[k]:
+                    fails.append(f"{name} [{run['mode']}/{run.get('policy')}]: {k}={got.get(k)!r}, want {run[k]!r} ({got.get('detail', '')})")
+            if run["expect"] == "ok" and run.get("expected_digest") and got.get("artifact_digest") != run["expected_digest"]:
+                fails.append(f"{name}: digest {got.get('artifact_digest')} != {run['expected_digest']}")
+            # falsification: one flipped byte in each region of a positive must change the outcome (a rejection, or a
+            # signature/provenance status that is no longer `verified`). Signature bytes carry no evidence in a run
+            # without a trust policy (development ignores them by design), so that region is skipped there.
+            if run["expect"] == "ok":
+                for label, off in flip_points(blob):
+                    if label == "signature" and not run.get("policy"): continue
+                    mutated = bytearray(blob); mutated[off] ^= 0x01
+                    r2 = run_case(bytes(mutated), run, d)
+                    runs += 1
+                    same = all(r2.get(k) == got.get(k) for k in ("expect", "signature_status", "provenance_status"))
+                    if same: fails.append(f"{name} [{run['mode']}/{run.get('policy')}]: flipping {label} byte {off} changed nothing")
+    print(f"checked {len(names)} cases, {runs} runs (incl. falsification), {len(fails)} failures")
+    for f in fails: print("FAIL", f)
+    return 1 if fails else 0
+
+
+def flip_points(blob):
+    """Offsets of: the first header's checksum field, a manifest byte, a file payload byte, and a signature byte."""
+    pts, off, idx = [("tar header checksum", 148)], 0, 0
+    while off + 512 <= len(blob) and blob[off:off + 512] != bytes(512):
+        size = int(blob[off + 124:off + 136].rstrip(b"\0 ") or b"0", 8)
+        name = blob[off:off + 100].split(b"\0")[0].decode()
+        data = off + 512
+        if name == "manifest.json": pts.append(("manifest", data + size // 2))
+        elif idx == 2 and size: pts.append(("file payload", data + size - 1))
+        elif name.startswith("signatures/") and size: pts.append(("signature", data + size // 2))
+        off = data + size + ((-size) % 512); idx += 1
+    return pts
+
+
+def selftest():
+    errs = []
+    # RFC 8032 §7.1 TEST 1 and TEST 2
+    for sk, pk, msg, sig in [
+            ("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            ("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")]:
+        sk, pk, msg, sig = (bytes.fromhex(x) for x in (sk, pk, msg, sig))
+        if ed25519_public(sk) != pk: errs.append("ed25519 public key")
+        if ed25519_sign(sk, msg) != sig: errs.append("ed25519 signature")
+        if not ed25519_verify(pk, msg, sig): errs.append("ed25519 verify")
+        if ed25519_verify(pk, msg + b"x", sig): errs.append("ed25519 accepted a wrong message")
+    # DSSE v1 protocol example
+    if pae("http://example.com/HelloWorld", b"hello world") != b"DSSEv1 29 http://example.com/HelloWorld 11 hello world":
+        errs.append("DSSE PAE")
+    # RFC 8785 rules: keys by UTF-16 code units (so U+1F600, 0xD83D..., sorts before U+FB33, the reverse of code-point
+    # order), short escapes, \u00XX lowercase, raw non-ASCII
+    want = '{"a":"x\\u000f\\n\\"\\\\é","b":[true,false,0],"\U0001f600":1,"דּ":2}'.encode()
+    if jcs({"b": [True, False, 0], "a": "x\x0f\n\"\\é", "דּ": 2, "\U0001f600": 1}) != want: errs.append("JCS")
+    for bad in (b'{"a":1,"a":2}', b'{"a":1.5}', b'{"a":null}', b'{"a":-1}'):
+        try:
+            ijson_loads(bad); errs.append(f"I-JSON accepted {bad!r}")
+        except ValueError:
+            pass
+    if zstd.decompress(zstd.compress(b"nv-stx" * 100)) != b"nv-stx" * 100: errs.append("zstd round trip")
+    # RFC 8878 §3.1.1.1.2 window arithmetic: 0x68 = 2^23; 0x69 = 2^23 + 2^20 (mantissa 1); single-segment 2-byte FCS +256
+    magic = bytes.fromhex("28b52ffd")
+    try:
+        if zstd_window("t", magic + bytes([0x00, 0x68])) != 1 << 23: errs.append("zstd window descriptor")
+        if zstd_window("t", magic + bytes([0x60]) + (1000).to_bytes(2, "little")) != 1256: errs.append("zstd fcs +256")
+        if zstd_window("t", zstd.compress(b"x" * 1000, level=19)) > 1 << 23: errs.append("zstd encoder window")
+    except Reject as e:
+        errs.append(f"zstd window parse: {e}")
+    try:
+        zstd_window("t", magic + bytes([0x00, 0x69])); errs.append("zstd window above cap accepted")
+    except Reject:
+        pass
+    if read_tar(assemble([("a", b"1")])) != [("a", b"1")]: errs.append("tar round trip")
+    print("selftest:", "ok" if not errs else "FAILED " + ", ".join(errs))
+    return 1 if errs else 0
+
+
+def main(argv):
+    if len(argv) == 2 and argv[1] == "selftest": return selftest()
+    if len(argv) == 3 and argv[1] == "generate": generate(argv[2]); return 0
+    if len(argv) == 3 and argv[1] == "check": return check(argv[2])
+    print(__doc__ or "usage: nvx.py selftest | generate DIR | check DIR", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

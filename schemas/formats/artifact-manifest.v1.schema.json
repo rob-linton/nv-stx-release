@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/formats/artifact-manifest.v1.schema.json",
+  "title": "nv-stx artifact manifest v1, core (SEAM-19 §3.14)",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.4",
+  "description": "The `manifest.json` entry of an `.nvx` v1 container. Stored as its RFC 8785 (JCS) canonical bytes; artifact_digest = \"sha256:\" + lowercase hex SHA-256 of those bytes. I-JSON profile: integers 0..2^53-1, no floats, no null, no duplicate keys, at most 1 MiB. Unknown top-level fields are rejected; new optional data travels as `extensions` entries (critical entries an older verifier does not know are rejected). The `extension` object and the schema of `privileges` belong to SEAM-16 (schemas/records/ext-package-manifest.v1.schema.json) and are validated there.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "artifact_kind", "name", "version", "release_id", "publisher", "execution_class", "target", "abi",
+               "files", "dependencies", "privileges", "resources", "config", "build", "sbom", "license",
+               "development_only", "security_version", "total_size_bytes"],
+  "properties": {
+    "schema": {"const": "nv-stx.artifact.v1"},
+    "artifact_kind": {"$ref": "#/$defs/artifact_kind"},
+    "name": {"$ref": "#/$defs/name"},
+    "version": {"type": "string", "maxLength": 128,
+                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\\+([0-9a-zA-Z-]+(\\.[0-9a-zA-Z-]+)*))?$",
+                "description": "SemVer 2.0"},
+    "release_id": {"type": "string", "pattern": "^[A-Za-z0-9._:+-]{1,128}$"},
+    "publisher": {
+      "type": "object", "additionalProperties": false, "required": ["id", "display"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$", "description": "\"dev-local\" for unsigned development builds"},
+        "display": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "execution_class": {"enum": ["core", "data-service", "kms-service", "management-service", "product-service-provider",
+                                 "data-path-provider", "processing-worker", "auth-provider", "integration-adapter",
+                                 "third-party-runtime", "debug-tool", "profile"]},
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["triple", "cpu_features", "glibc_max", "kernel_min", "os", "bsp", "cards"],
+      "properties": {
+        "triple": {"const": "aarch64-unknown-linux-gnu"},
+        "cpu_features": {"type": "array", "maxItems": 64, "items": {"type": "string", "pattern": "^[a-z0-9_+.-]{1,32}$"}},
+        "glibc_max": {"type": "string", "pattern": "^2\\.[0-9]{1,3}$", "description": "highest GLIBC symbol version needed; must be <= the card's glibc"},
+        "kernel_min": {"type": "string", "pattern": "^[0-9]{1,3}\\.[0-9]{1,3}$"},
+        "os": {"type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.+-]{0,63}$"}, "description": "empty = every qualified OS"},
+        "bsp": {"type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$"}, "description": "empty = every qualified BSP"},
+        "doca": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "cards": {"type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$"}, "description": "empty = every qualified card"}
+      }
+    },
+    "abi": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "sdk": {"$ref": "#/$defs/abi_version"},
+        "worker_rpc": {"$ref": "#/$defs/abi_version"},
+        "provider_abi": {"$ref": "#/$defs/abi_version"},
+        "mgmt_api": {"$ref": "#/$defs/abi_version"},
+        "supervisor": {"$ref": "#/$defs/abi_version"}
+      }
+    },
+    "entrypoints": {
+      "type": "array", "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "path", "kind"],
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "path": {"$ref": "#/$defs/path"},
+          "kind": {"enum": ["service", "worker", "tool"]}
+        }
+      }
+    },
+    "units": {
+      "type": "array", "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["unit", "path", "sha256"],
+        "properties": {
+          "unit": {"type": "string", "pattern": "^[A-Za-z0-9@._-]{1,128}\\.(service|socket|slice|path)$"},
+          "path": {"$ref": "#/$defs/path"},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "files": {
+      "type": "array", "minItems": 1, "maxItems": 4096,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["path", "size", "sha256", "mode", "encoding"],
+        "properties": {
+          "path": {"$ref": "#/$defs/path"},
+          "size": {"type": "integer", "minimum": 0, "maximum": 2147483648},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "mode": {"enum": ["0444", "0555"]},
+          "encoding": {"enum": ["none", "zstd"]},
+          "stored_size": {"type": "integer", "minimum": 0, "maximum": 2147483648},
+          "stored_sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "artifact_kind", "artifact_digest"],
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "artifact_kind": {"$ref": "#/$defs/artifact_kind"},
+          "artifact_digest": {"$ref": "#/$defs/artifact_digest"}
+        }
+      }
+    },
+    "privileges": {"type": "object", "description": "class ceiling request; schema owned by SEAM-16"},
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "required": ["memory_bytes", "memlock_bytes", "cpu_milli", "hugepages_2m", "disk_bytes"],
+      "properties": {
+        "memory_bytes": {"$ref": "#/$defs/u53"},
+        "memlock_bytes": {"$ref": "#/$defs/u53"},
+        "cpu_milli": {"$ref": "#/$defs/u53"},
+        "hugepages_2m": {"$ref": "#/$defs/u53"},
+        "disk_bytes": {"$ref": "#/$defs/u53"},
+        "workers": {"$ref": "#/$defs/u53"}
+      }
+    },
+    "config": {
+      "type": "object", "additionalProperties": false, "required": ["descriptor_path", "schema_sha256"],
+      "properties": {
+        "descriptor_path": {"$ref": "#/$defs/path"},
+        "schema_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "build": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_revision", "source_tree_sha256", "lockfile_sha256", "records"],
+      "description": "Projection of the SEAM-01 §3.16 build records. Every entrypoint built from first-party Rust has exactly one record; each record file is listed in `files` and must agree with this projection and with the entrypoint's bytes (SEAM-19 §3.15 build-record binding, INV-DEP-51).",
+      "properties": {
+        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "source_tree_sha256": {"$ref": "#/$defs/sha256"},
+        "lockfile_sha256": {"$ref": "#/$defs/sha256"},
+        "toolchain_rustc": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "full `rustc -vV` output; required when `records` is non-empty"},
+        "records": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["entrypoint", "path"],
+            "properties": {
+              "entrypoint": {"$ref": "#/$defs/name"},
+              "path": {"$ref": "#/$defs/path"}
+            }
+          }
+        }
+      }
+    },
+    "sbom": {"$ref": "#/$defs/inventory_ref"},
+    "vex": {"$ref": "#/$defs/inventory_ref"},
+    "qualification_refs": {
+      "type": "array", "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["kind", "ref", "digest"],
+        "properties": {
+          "kind": {"enum": ["test", "qualification", "benchmark"]},
+          "ref": {"type": "string", "minLength": 1, "maxLength": 512},
+          "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "license": {
+      "type": "object", "additionalProperties": false, "required": ["spdx", "redistribution"],
+      "properties": {
+        "spdx": {"type": "string", "minLength": 1, "maxLength": 256},
+        "redistribution": {"type": "boolean"}
+      }
+    },
+    "development_only": {"type": "boolean"},
+    "security_version": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "total_size_bytes": {"type": "integer", "minimum": 0, "maximum": 2147483648},
+    "extension": {"type": "object", "description": "SEAM-16 extension object; present only for artifact_kind plugin or provider"},
+    "extensions": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["critical", "value"],
+        "properties": {"critical": {"type": "boolean"}, "value": {}}
+      },
+      "description": "Forward-compatible additions (same shape as SEAM-16 INV-EXT-75). An entry this verifier does not know: critical ⇒ DEP_MANIFEST_UNKNOWN_REQUIRED, non-critical ⇒ ignored and preserved. Manifest v1 defines no entries."
+    }
+  },
+  "$defs": {
+    "artifact_kind": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin",
+                               "native-dependency", "third-party-runtime", "debug-tool", "profile"]},
+    "name": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+    "path": {"type": "string", "maxLength": 255,
+             "pattern": "^(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+)(?:/(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+))*$",
+             "description": "relative, normalized, [A-Za-z0-9._+/-], no `.` or `..` segment, no `//`, no leading or trailing `/`, at most 255 bytes. The pattern uses no lookaround, so it compiles in the Rust `regex` crate as well as ECMA-262: each segment is non-empty and is neither `.` nor `..`"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "artifact_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "SEAM-19 §3.14 text form; uppercase, another prefix or another length is rejected"},
+    "abi_version": {"type": "string", "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}$"},
+    "u53": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "inventory_ref": {
+      "type": "object", "additionalProperties": false, "required": ["path", "format"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "format": {"enum": ["cyclonedx-json", "spdx-json"]}
+      }
+    }
+  }
+}

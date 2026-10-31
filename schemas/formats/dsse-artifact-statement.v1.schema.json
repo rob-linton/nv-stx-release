@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/formats/dsse-artifact-statement.v1.schema.json",
+  "title": "nv-stx DSSE envelopes and statements for artifacts v1 (SEAM-19 §3.15)",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.4",
+  "description": "A `signatures/NNN.dsse.json` entry of an `.nvx` v1 container is one DSSE v1 envelope (this top-level schema). Signatures are computed over the DSSE v1 pre-authentication encoding PAE(type, body) = \"DSSEv1\" SP LEN(type) SP type SP LEN(body) SP body, with LEN the decimal ASCII byte length. `payload` and `sig` are standard base64 with padding. Ed25519 signatures are the raw 64 bytes; ECDSA P-256/SHA-256 signatures are ASN.1 DER (Cosign-compatible); ML-DSA-65 is reserved and rejected until a trust-policy generation admits it. The decoded payload is validated against the $defs entry for its payloadType. At most one envelope per payloadType in one container.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["payloadType", "payload", "signatures"],
+  "properties": {
+    "payloadType": {"enum": ["application/vnd.nv-stx.release-statement.v1+json", "application/vnd.in-toto+json"]},
+    "payload": {"$ref": "#/$defs/base64"},
+    "signatures": {
+      "type": "array", "minItems": 1, "maxItems": 8,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["keyid", "sig"],
+        "properties": {
+          "keyid": {"$ref": "#/$defs/key_id"},
+          "sig": {"$ref": "#/$defs/base64"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "base64": {"type": "string", "maxLength": 65536, "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"},
+    "key_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+               "description": "Trust-policy key ID. The prefix `fixture-` is reserved for test fixtures (F83): never trusted under a production or pre-release policy."},
+    "sha256_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "release_statement": {
+      "description": "payloadType application/vnd.nv-stx.release-statement.v1+json; the payload bytes are the JCS form of this object and every field must equal the manifest's (SEAM-19 §3.15 step 10).",
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "artifact_digest", "artifact_kind", "name", "version", "security_version", "release_id"],
+      "properties": {
+        "schema": {"const": "nv-stx.release-statement.v1"},
+        "artifact_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "artifact_kind": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin",
+                                   "native-dependency", "third-party-runtime", "debug-tool", "profile"]},
+        "name": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+        "version": {"type": "string", "minLength": 5, "maxLength": 128},
+        "security_version": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "release_id": {"type": "string", "pattern": "^[A-Za-z0-9._:+-]{1,128}$"}
+      }
+    },
+    "provenance_statement": {
+      "description": "payloadType application/vnd.in-toto+json: an in-toto Statement v1 with a SLSA provenance v1 predicate. Only the fields below are interpreted by nv-stx (step 11); other predicate fields are allowed and ignored.",
+      "type": "object",
+      "required": ["_type", "subject", "predicateType", "predicate"],
+      "properties": {
+        "_type": {"const": "https://in-toto.io/Statement/v1"},
+        "subject": {
+          "type": "array", "minItems": 1, "maxItems": 1,
+          "items": {
+            "type": "object", "required": ["name", "digest"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 256},
+              "digest": {"type": "object", "required": ["sha256"], "properties": {"sha256": {"$ref": "#/$defs/sha256_hex"}}}
+            }
+          }
+        },
+        "predicateType": {"const": "https://slsa.dev/provenance/v1"},
+        "predicate": {
+          "type": "object", "required": ["buildDefinition", "runDetails"],
+          "properties": {
+            "buildDefinition": {
+              "type": "object", "required": ["buildType", "externalParameters"],
+              "properties": {
+                "buildType": {"const": "https://nv-stx.invalid/build/xtask-dist/v1"},
+                "externalParameters": {
+                  "type": "object", "required": ["source_repository", "source_revision"],
+                  "properties": {
+                    "source_repository": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+                  }
+                }
+              }
+            },
+            "runDetails": {
+              "type": "object", "required": ["builder"],
+              "properties": {
+                "builder": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 256}}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "trust_timestamp": {
+      "description": "payloadType application/vnd.nv-stx.trust-timestamp.v1+json, signed by a trust-root key and accepted through /v1/system/trust (never shipped inside an .nvx). Times are seconds since the Unix epoch (UTC).",
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "sequence", "issued_at_s", "expires_at_s", "revoked_digests", "revoked_keys", "min_security_version"],
+      "properties": {
+        "schema": {"const": "nv-stx.trust-timestamp.v1"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "issued_at_s": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "expires_at_s": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "revoked_digests": {"type": "array", "maxItems": 4096, "items": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}},
+        "revoked_keys": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/key_id"}},
+        "min_security_version": {"type": "object", "maxProperties": 4096,
+                                 "propertyNames": {"pattern": "^[a-z0-9-]{1,64}$"},
+                                 "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}}
+      }
+    }
+  }
+}

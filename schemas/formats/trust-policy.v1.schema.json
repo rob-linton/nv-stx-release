@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/formats/trust-policy.v1.schema.json",
+  "title": "nv-stx package trust policy v1 (SEAM-19 §3.15, host journal record 0x8011)",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.4",
+  "description": "JSON form of TrustPolicy (the journal stores it as deterministic CBOR, SEAM-19 §3.20). Changed only through the separately authorized and audited /v1/system/trust route; `generation` is monotonic. `policy_class` fixture exists only for golden fixtures and tests: a card never accepts it, and a production or pre-release policy listing any key whose key_id starts with `fixture-` is invalid (F83, INV-DEP-52). A key is matched by key_id; `fingerprint` = \"sha256:\" + hex(SHA-256(public_key bytes)) and must agree with `public_key`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "policy_class", "generation", "roots", "publishers", "builders", "freshness", "freshness_max_age_s", "anti_rollback"],
+  "properties": {
+    "schema": {"const": "nv-stx.trust-policy.v1"},
+    "policy_class": {"enum": ["production", "pre-release", "fixture"]},
+    "generation": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "roots": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/key"}},
+    "publishers": {
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["publisher_id", "keys", "allowed_kinds", "allowed_classes"],
+        "properties": {
+          "publisher_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"},
+          "keys": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/key"}},
+          "allowed_kinds": {"type": "array", "minItems": 1, "items": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"]}},
+          "allowed_classes": {"type": "array", "minItems": 1, "items": {"enum": ["core", "data-service", "kms-service", "management-service", "product-service-provider", "data-path-provider", "processing-worker", "auth-provider", "integration-adapter", "third-party-runtime", "debug-tool", "profile"]}}
+        }
+      }
+    },
+    "builders": {
+      "type": "array", "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["builder_id", "keys", "allowed_source_repos"],
+        "properties": {
+          "builder_id": {"type": "string", "minLength": 1, "maxLength": 256},
+          "keys": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/key"}},
+          "allowed_source_repos": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "string", "minLength": 1, "maxLength": 512}}
+        }
+      }
+    },
+    "freshness": {
+      "description": "The last accepted trust timestamp (schemas/formats/dsse-artifact-statement.v1.schema.json $defs/trust_timestamp), after its trust-root signature was verified by the trust route.",
+      "type": "object", "additionalProperties": false,
+      "required": ["sequence", "issued_at_s", "expires_at_s", "revoked_digests", "revoked_keys", "min_security_version"],
+      "properties": {
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "issued_at_s": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "expires_at_s": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "revoked_digests": {"type": "array", "maxItems": 4096, "items": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}},
+        "revoked_keys": {"type": "array", "maxItems": 1024, "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}},
+        "min_security_version": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}}
+      }
+    },
+    "freshness_max_age_s": {"type": "integer", "minimum": 1, "maximum": 31536000},
+    "anti_rollback": {"type": "object", "maxProperties": 4096, "propertyNames": {"pattern": "^[a-z0-9-]{1,64}$"},
+                      "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}}
+  },
+  "$defs": {
+    "key": {
+      "type": "object", "additionalProperties": false, "required": ["key_id", "alg", "public_key", "fingerprint"],
+      "properties": {
+        "key_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "alg": {"enum": ["ed25519", "ecdsa-p256-sha256", "ml-dsa-65"]},
+        "public_key": {"type": "string", "maxLength": 4096, "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+                       "description": "base64 of the raw key: Ed25519 32 bytes; P-256 SEC1 uncompressed 65 bytes; ML-DSA-65 1952 bytes"},
+        "fingerprint": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      }
+    }
+  }
+}

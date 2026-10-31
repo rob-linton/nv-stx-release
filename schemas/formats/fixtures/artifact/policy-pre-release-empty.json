@@ -1,0 +1,1 @@
+{"anti_rollback":{},"builders":[],"freshness":{"expires_at_s":1794096000,"issued_at_s":1793487600,"min_security_version":{},"revoked_digests":[],"revoked_keys":[],"sequence":1},"freshness_max_age_s":86400,"generation":1,"policy_class":"pre-release","publishers":[],"roots":[],"schema":"nv-stx.trust-policy.v1"}

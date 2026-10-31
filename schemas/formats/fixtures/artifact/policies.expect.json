@@ -1,0 +1,1 @@
+{"policies":{"policy-fixture.json":"ok","policy-pre-release-empty.json":"ok","policy-pre-release-with-fixture-key.json":"policy_invalid"},"schema":"nv-stx.fixture.policy-expect.v1"}

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1114,18 +1114,21 @@ One immutable package format serves unsigned development iteration and signed pr
 [ARCH] (DIST §2 L27; MKT §13 L628). The concrete container is not chosen by the architecture; this section
 proposes it (OD-DEP-07).
 
-**Container `.nvx` v1** [PROPOSED]:
+**Container `.nvx` v1** [PROPOSED] (OD-DEP-07 (a), closed in draft 0.4); the byte-level rules are normative in
+`schemas/formats/artifact-container.v1.md`, with golden fixtures in `schemas/formats/fixtures/artifact/` written by
+the independent reference `tools/fixture-ref/nvx.py`:
 
 | Property | Value |
 |---|---|
-| Outer format | POSIX pax/ustar tar, not compressed as a whole; streamable |
-| Entry order | `nvx-layout` (text `nvx 1\n`), `manifest.json`, then every file listed in `manifest.files` in listed order, then zero or more `signatures/<nnn>.dsse.json` |
-| Allowed entry types | regular files and directories only; symlinks, hard links, devices, FIFOs, sparse entries and pax `linkpath` are rejected |
-| Names | relative, normalized, `[A-Za-z0-9._+/-]`, no `.`/`..` segments, no `//`, ≤ 255 bytes; every file entry must appear in `manifest.files` exactly once |
+| Outer format | POSIX ustar tar of 512-byte blocks, not compressed as a whole; streamable. Every header has magic `ustar\0`, version `00` and a valid checksum; a pax extended header (`x`) is allowed only immediately before its entry and only with the keys `path` and `size`; after the last entry at least two zero blocks and nothing but zero bytes |
+| Entry order | `nvx-layout` (exactly the 6 bytes `nvx 1\n`), `manifest.json`, then every file listed in `manifest.files` in listed order, then zero to 16 `signatures/NNN.dsse.json` (`NNN` = `000`, `001`, ... contiguous; each ≤ 64 KiB; at most one envelope per `payloadType`) |
+| Allowed entry types | regular files only (type `0` or NUL). Directories, symlinks, hard links, devices, FIFOs, contiguous files, pax global headers and every GNU record (`L`, `K`, `S`, ...) are rejected; directory entries carry no meaning (modes come from the manifest, parents are implied), so 0.4 drops them from the allowed set |
+| Names | relative, normalized, `[A-Za-z0-9._+/-]`, no `.`/`..` segments, no `//`, no leading or trailing `/`, ≤ 255 bytes; every file entry must appear in `manifest.files` exactly once |
+| Manifest bytes | the `manifest.json` entry is I-JSON (RFC 7493: UTF-8, no duplicate keys, integers only in `0..=2^53-1`, no `null`), at most 1 MiB, and its bytes equal the JCS (RFC 8785) serialization of the parsed value; a non-canonical manifest is `DEP_ARTIFACT_LAYOUT_INVALID`, so a verifier never canonicalizes |
 | Metadata from tar headers | ignored (uid, gid, mtime, mode); modes come only from the manifest (`0444` or `0555`) |
 | Limits | `files` ≤ 4 096 entries; `total_size_bytes` ≤ 2 GiB (2 147 483 648) and never above the card's `staging_budget_bytes`, the single artifact maximum that SEAM-16 (package size), SEAM-17 §3.27 (upload size) and SEAM-23 (`source.max_artifact_bytes`) cite; `total_size_bytes` and per-file sizes declared in the manifest and checked while streaming; the reservation's expected size bounds the stream [ARCH] bounded size, safe extraction (ADMIN §5.2 L202); 2 GiB [PROPOSED] |
-| Per-file encoding | `none` or `zstd`; for `zstd` the manifest declares `stored_size`/`stored_sha256` and decoded `size`/`sha256`; decoding stops at the declared size (expansion defence) [ARCH] resist expansion attacks (DIST §4 L117) |
-| Artifact identity | `artifact_digest = "sha256:" + lowercase hex(SHA-256(JCS(manifest.json)))`; JCS = RFC 8785 canonical JSON. The manifest binds every file digest, so the digest identifies all bytes. Exactly 64 lowercase hex digits; uppercase, another prefix or another length is rejected [PROPOSED]. Rust type `ArtifactDigest`, declared in `nv-stx-types` (SEAM-02 §3.7b) and re-exported by `nv-stx-package` |
+| Per-file encoding | `none` or `zstd`; for `zstd` the manifest declares `stored_size`/`stored_sha256` and decoded `size`/`sha256`; decoding stops at the declared size (expansion defence) [ARCH] resist expansion attacks (DIST §4 L117). The tar size equals `stored_size` (`zstd`, exactly one frame, window ≤ 8 MiB so decoder memory on the card stays bounded) or `size` (`none`); output beyond `size` or short of it is `DEP_ARTIFACT_LAYOUT_INVALID`; `total_size_bytes` equals the sum of the stored sizes [PROPOSED] |
+| Artifact identity | `artifact_digest = "sha256:" + lowercase hex(SHA-256(JCS(manifest.json)))`, which (manifest bytes row) is the SHA-256 of the `manifest.json` entry bytes; JCS = RFC 8785 canonical JSON. The manifest binds every file digest, so the digest identifies all bytes. Exactly 64 lowercase hex digits; uppercase, another prefix or another length is rejected [PROPOSED]. Rust type `ArtifactDigest`, declared in `nv-stx-types` (SEAM-02 §3.7b) and re-exported by `nv-stx-package` |
 | Install hooks | none: installation is data-driven; no file is executed during staging or installation [ARCH] (DIST §4 L117; PDE §3 L62) |
 | OCI projection | an OCI image manifest with `artifactType = application/vnd.nv-stx.artifact.v1`, config blob = `manifest.json` (`application/vnd.nv-stx.manifest.v1+json`), one layer per file (title annotation = path), signatures attached as referrers; the identity remains `artifact_digest`, the OCI digest is only a transport handle |
 
@@ -1149,16 +1152,17 @@ proposes it (OD-DEP-07).
 | `privileges` | object (class ceiling request; detail SEAM-16) | yes | Requests are not permissions | [ARCH] (MKT §9 L493) |
 | `resources` | `{ memory_bytes, memlock_bytes, cpu_milli, hugepages_2m, disk_bytes, workers? }` | yes | Input to preset fit (§3.8) and SEAM-21 | [ARCH] declared resource requirements (DIST §2 L32) |
 | `config` | `{ descriptor_path, schema_sha256 }` | yes (empty schema allowed) | Configuration descriptor | [ARCH] (PCFG §1 L13) |
-| `build` | `{ source_revision, source_tree_sha256, lockfile_sha256, toolchain_rustc, build_record_path }` | yes | Projection of the SEAM-01 §3.16 build record with its field meanings: `source_revision` = `source.revision` (git commit; a dirty tree is rejected for release), `source_tree_sha256` = `source.tree_sha256`, `lockfile_sha256` = digest of `Cargo.lock`, `toolchain_rustc` = `toolchain.rustc` (full `rustc -vV` output); `build_record_path` names the build record file listed in `files` | [ARCH] (DIST §2 L31; PDE §5 L105); field names [PROPOSED] (SEAM-01 §3.16) |
+| `build` | `{ source_revision, source_tree_sha256, lockfile_sha256, toolchain_rustc?, records: [{ entrypoint, path }] }` | yes | Projection of the SEAM-01 §3.16 build records with their field meanings: `source_revision` = `source.revision` (git commit; a dirty tree is rejected for release), `source_tree_sha256` = `source.tree_sha256`, `lockfile_sha256` = digest of `Cargo.lock`, `toolchain_rustc` = `toolchain.rustc` (full `rustc -vV` output; required when `records` is non-empty). `records` (0.4, replacing the single `build_record_path`, because one build record covers one binary and the core release has several) has exactly one entry per entrypoint built from first-party Rust, naming the record file listed in `files`; the §3.15 build-record binding checks each one. Entrypoints that are not first-party Rust (`debug-tool`, `third-party-runtime`, `native-dependency`) will carry SEAM-01's sibling upstream-build record (own schema ID, OD-DEP-30 closed in draft) under the same binding; until SEAM-01 defines it they carry no record | [ARCH] (DIST §2 L31; PDE §5 L105); field names and `records` [PROPOSED] (SEAM-01 §3.16) |
 | `sbom` | `{ path, format }` | yes | CycloneDX or SPDX inventory | [ARCH] (MVP §10 L724; ADMIN §5.2 L196; MKT §13 L661) |
 | `vex` | `{ path, format }` | no | Vulnerability disposition for the SBOM (CycloneDX VEX) | [ARCH] vulnerability disposition (MKT §13 L661); field [PROPOSED] |
-| `provenance` | `{ path, format }` | production | Build provenance; format in-toto statement with SLSA provenance predicate | [ARCH] build provenance required (MKT §2 L66; MKT §13 L661); format [PROPOSED] (OD-DEP-08) |
+| `provenance` | Retired before first use (0.4) | - | Build provenance travels only as the in-toto DSSE envelope in `signatures/` (§3.15): its subject is `artifact_digest`, so a provenance file listed in `files` would be inside the bytes it names, which is circular | [ARCH] build provenance required (MKT §2 L66; MKT §13 L661); placement [PROPOSED] (OD-DEP-08) |
 | `qualification_refs` | `[{ kind: test\|qualification\|benchmark, ref, digest }]` | no (empty for development builds) | Test/qualification references bound by the release | [ARCH] (DIST §2 L34); shape [PROPOSED] |
 | `license` | `{ spdx, redistribution }` | yes | | [ARCH] (DIST §2 L34) |
 | `development_only` | bool | yes | `true` for debug builds and debug tools; production rejects | [ARCH] (ADMIN §9.5 L344) |
 | `security_version` | u32 | yes | Anti-rollback counter per `name` | [ARCH] rollback/freeze protection for releases (MKT §13 L667); revocation floors kept across core upgrade (ADMIN §1.1 L38); counter [PROPOSED] |
 | `total_size_bytes` | u64 | yes | Sum of stored sizes | [PROPOSED] |
-| `extension` | object | per kind | SEAM-16 owned | - |
+| `extension` | object | per kind | SEAM-16 owned; present only for `artifact_kind` `plugin` or `provider` | - |
+| `extensions` | map name → `{ critical: bool, value }` | no | Forward-compatible additions to the core, the same shape as SEAM-16's (INV-EXT-75). Unknown top-level fields are rejected (`deny_unknown_fields`); an entry this verifier does not know is rejected when `critical` (`DEP_MANIFEST_UNKNOWN_REQUIRED`) and ignored and preserved otherwise. This is how a later minor adds an optional field without a new major (§5); manifest v1 defines no entries | [ARCH] unknown required ⇒ reject, optional may be added (MKT §9 L493); map [PROPOSED] |
 
 `artifact_kind` values [PROPOSED] (OD-DEP-09): `core` (core-only package release), `data-service`
 (`nv-stx-lb`/`nv-stx-storage` releases), `kms-service`, `management-service` (`nv-stx-verifier`,
@@ -1172,7 +1176,10 @@ built from Rust (or, for `third-party-runtime` and `native-dependency`, the decl
 and for `debug-tool` the third-party GDB `gdbserver` binary under the rule below);
 interpreters, embedded scripting engines, arbitrary scripts, Python/C/C++ worker implementations and install
 scripts are rejected as a way around the Rust-only rule; schemas, rules and model data are non-executable package
-data (MKT §5 L178; DIST §1 L11; MKT §5 L169).
+data (MKT §5 L178; DIST §1 L11; MKT §5 L169). Mechanically [PROPOSED] (0.4): every `entrypoints[].path` file is
+`0555` and starts with an ELF64 little-endian header, otherwise `DEP_SOURCE_ARTIFACT_REJECTED` (step 9); its
+`e_machine` must be AArch64 (183), otherwise `DEP_TARGET_MISMATCH` (step 5); a `.crate`, `.rs` or `Cargo.toml` file
+anywhere in `files` is `DEP_SOURCE_ARTIFACT_REJECTED`.
 
 `debug-tool` content rule [PROPOSED] (operator answer, 1 November 2026: the on-card debugger is GDB via the
 channel; settles DEV-1 OQ-D1-05 and DEV-2 Q3): the only entrypoint is the GDB `gdbserver` binary, built off card
@@ -1215,14 +1222,17 @@ pub struct ArtifactManifest {
     pub build: BuildRef,
     pub sbom: InventoryRef,
     #[serde(default)] pub vex: Option<InventoryRef>,
-    #[serde(default)] pub provenance: Option<InventoryRef>,
     #[serde(default)] pub qualification_refs: Vec<QualificationRef>,
     pub license: LicenseInfo,
     pub development_only: bool,
     pub security_version: u32,
     pub total_size_bytes: u64,
     #[serde(default)] pub extension: Option<serde_json::Value>,
+    #[serde(default)] pub extensions: BTreeMap<String, ManifestExtension>, // { critical, value }; unknown critical ⇒ reject
 }
+pub struct BuildRef { pub source_revision: GitRevision, pub source_tree_sha256: [u8; 32], pub lockfile_sha256: [u8; 32],
+                      pub toolchain_rustc: Option<String>, pub records: Vec<BuildRecordRef> }
+pub struct BuildRecordRef { pub entrypoint: EntrypointName, pub path: RelPath }
 pub use nv_stx_types::ArtifactDigest;          // declared in nv-stx-types (SEAM-02 §3.7b), re-exported here; text "sha256:" + 64 lowercase hex
 pub struct FileEntry { pub path: RelPath, pub size: u64, pub sha256: [u8; 32], pub mode: FileMode,
                        pub encoding: Encoding, pub stored_size: Option<u64>, pub stored_sha256: Option<[u8; 32]> }
@@ -1249,8 +1259,23 @@ keys; a separate signing step signs finalized digests after policy checks [ARCH]
 | Build provenance | `application/vnd.in-toto+json` | in-toto Statement, subject = `artifact_digest`, predicate = SLSA provenance (builder id, source revision, lockfile digest, toolchain) | Admitted builder identity |
 | Revocation/freshness metadata | `application/vnd.nv-stx.trust-timestamp.v1+json` | `{ sequence, issued_at, expires_at, revoked_digests[], revoked_keys[], min_security_version{name→u32} }` | Trust-root key |
 
+Envelope encoding [PROPOSED] (OD-DEP-08 (a), closed in draft 0.4; `schemas/formats/dsse-artifact-statement.v1.schema.json`):
+each `signatures/NNN.dsse.json` is `{ payloadType, payload, signatures: [{ keyid, sig }] }` with standard base64
+(padded) `payload` and `sig`; signatures are over the DSSE v1 pre-authentication encoding
+`PAE(type, body) = "DSSEv1" SP LEN(type) SP type SP LEN(body) SP body` (decimal byte lengths). The release-statement
+payload is the JCS form of `{ schema: "nv-stx.release-statement.v1", artifact_digest, artifact_kind, name, version,
+security_version, release_id }`, and every field must equal the manifest's. The provenance payload is an in-toto
+Statement v1 with one subject whose `digest.sha256` is the artifact digest's hex and a SLSA provenance v1 predicate
+naming `runDetails.builder.id` and `buildDefinition.externalParameters.{source_repository, source_revision}`. The
+trust timestamp is never shipped inside an `.nvx`; the trust route accepts it into `TrustPolicy.freshness`.
+
 Algorithms: ECDSA P-256/SHA-256 and Ed25519 through `aws-lc-rs`; ML-DSA-65 reserved as an optional second
-signature [PROPOSED] (OD-DEP-08). The actual algorithm of every accepted signature is recorded in the
+signature [PROPOSED] (OD-DEP-08). Signature bytes: Ed25519 the raw 64 bytes; ECDSA P-256 ASN.1 DER (Cosign-compatible);
+ML-DSA-65 rejected until a trust-policy generation admits it. Public keys in the trust policy: Ed25519 raw 32 bytes,
+P-256 SEC1 uncompressed 65 bytes, with `fingerprint = "sha256:" + hex(SHA-256(public key bytes))`. Key IDs match
+`[a-z0-9][a-z0-9._-]{0,63}`; the prefix `fixture-` is reserved for golden fixtures and tests (MASTER_PLAN F83,
+INV-DEP-52): a `production` or `pre-release` trust policy listing such a key is invalid, a card never accepts a
+`fixture`-class policy, and `xtask dist` refuses an artifact that names a `fixture-` key (SEAM-01 CT-WS-06, requested). The actual algorithm of every accepted signature is recorded in the
 `VerificationRecord` [PROPOSED], by analogy with the architecture's rule that actual hardware-signature algorithms
 are recorded independently of PQ transport (MVP §3 L280, which concerns device evidence, not artifact signatures).
 
@@ -1270,6 +1295,7 @@ audited trust route of SEAM-17, `/v1/system/trust` [ARCH] (DIST §4 L121; ADMIN 
 ```rust
 // crates/nv-stx-package/src/trust.rs (sketch; schemas/formats/trust-policy.v1.schema.json)
 pub struct TrustPolicy {
+    pub policy_class: PolicyClass,                  // Production | PreRelease | Fixture (F83; a card never accepts Fixture)
     pub generation: u64,
     pub roots: Vec<TrustKeyRef>,                    // sign revocation/freshness metadata
     pub publishers: Vec<PublisherRule>,             // { publisher_id, keys: Vec<TrustKeyRef>, allowed_kinds, allowed_classes }
@@ -1279,7 +1305,7 @@ pub struct TrustPolicy {
     pub anti_rollback: BTreeMap<ArtifactName, u32>, // minimum security_version per artifact name
 }
 /// Package-trust signing key (publisher, builder or trust-root key). Not SEAM-15's `KeyRef`, the KMS key reference.
-pub struct TrustKeyRef { pub key_id: String, pub alg: SigAlg, pub public_key: Vec<u8> }
+pub struct TrustKeyRef { pub key_id: String, pub alg: SigAlg, pub public_key: Vec<u8>, pub fingerprint: [u8; 32] }
 pub enum SigAlg { EcdsaP256Sha256, Ed25519, MlDsa65 }
 ```
 
@@ -1337,18 +1363,37 @@ Verification steps, in order; each failure stops verification with the listed co
 | 1 | Upload bound to authenticated authority, target node, expected digest and generation (SEAM-17/23) | ✔ | ✔ | `DEP_UPLOAD_UNBOUND` |
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
 | 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
-| 4 | Every file digest; whole-artifact digest equals the reserved expected digest | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
-| 5 | Target: triple, CPU features ⊆ card features, `glibc_max` ≤ card glibc, kernel, OS/BSP, SKU, DOCA | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
+| 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
+| 5 | Target: triple, CPU features ⊆ card features, `glibc_max` ≤ card glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint is AArch64 | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
 | 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
-| 9 | Source-only content (`.crate`, source tree), build hooks, install scripts | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
-| 10 | Release signature by an admitted publisher key for this kind/class | required | optional (verified and recorded if present) | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED` |
-| 11 | Builder provenance: subject = digest, builder admitted, source repo allowed | required | not required (`unverified`) | `DEP_PROVENANCE_INVALID` |
-| 12 | Revocation freshness within `freshness_max_age_s`; digest and keys not revoked | required | revocations still enforced when known | `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED` |
+| 9 | Source-only content (`.crate`, `.rs`, `Cargo.toml`, source tree), build hooks, install scripts, an entrypoint that is not an ELF | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
+| 10 | Release signature by an admitted publisher key for this kind/class (outcome rules below) | required | optional (verified and recorded if present) | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED` |
+| 11 | Builder provenance: subject = digest, builder admitted, source repo allowed, every bound build record clean (`source.dirty = false`) | required | not required (`unverified`; `verified` when a present envelope passes) | `DEP_PROVENANCE_INVALID` |
+| 12 | Revocation freshness: `issued_at_s ≤ now ≤ expires_at_s` and `now - issued_at_s ≤ freshness_max_age_s`; digest and keys not revoked | required | revocations still enforced when known | `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED` |
 | 13 | `security_version ≥ anti_rollback[name]` | required | required | `DEP_ROLLBACK_REFUSED` |
 | 14 | `development_only == false` | required | allowed | `DEP_DEV_ONLY_ARTIFACT` |
 | 15 | Persist `VerificationRecord` and the staged state in one journal append | ✔ | ✔ | `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8; §6) |
+
+Step 2 needs only the shape of `files` (string `path`, integer `size`, `encoding`, and `stored_size` for `zstd`); a
+malformed `files` table is `DEP_ARTIFACT_LAYOUT_INVALID`, and the full manifest schema is step 3 [PROPOSED].
+
+**Build-record binding** (step 4, INV-DEP-51) [PROPOSED]: for every `build.records[i]` the record file is listed in
+`files` (so `artifact_digest` binds its bytes), is at most 64 KiB, is a SEAM-01 `nv-stx.workspace.build-record.v1` document conforming to that whole schema, and its
+`binary.sha256` equals the decoded SHA-256 of the named entrypoint's file; its `source.revision`,
+`source.tree_sha256`, `lockfile_sha256` and `toolchain.rustc` equal the manifest `build` projection. A mismatch is
+`DEP_ARTIFACT_DIGEST_MISMATCH`. A dirty-tree record is accepted in development and refused in production at step 11.
+The release signature binds `artifact_digest`, the manifest binds each record's bytes, and each record binds its
+binary's digest and source, so a signed release names exactly the binaries the admitted builder produced.
+
+**Step 10 outcome rules** [PROPOSED], in order: (1) no release envelope ⇒ `DEP_SIGNATURE_REQUIRED` in production,
+`signature_status = not_required_development` in development; (2) a cryptographically invalid signature by a key the
+policy lists ⇒ `DEP_SIGNER_NOT_TRUSTED` in both modes (tamper evidence); (3) no valid signature by a key admitted for
+this `publisher.id`, `artifact_kind` and `execution_class` ⇒ `DEP_SIGNER_NOT_TRUSTED` in production and
+`not_required_development` in development (a signature by a key absent from the policy is never recorded as
+verified; under a `production` or `pre-release` policy a `fixture-` key is never admitted, F83); (4) a validly signed
+statement whose fields differ from the manifest ⇒ `DEP_SIGNER_NOT_TRUSTED` (the signer did not sign this artifact).
 
 Before activation the agent re-checks that the current `AdmissionMode` equals the one recorded at
 verification; a development acceptance from an older epoch, or any development acceptance after the card has
@@ -2055,14 +2100,16 @@ pub struct PlatformBom {
 | INV-DEP-48 | A core or role that fails after an authorized activation is reported with explicit failure/recovery status; nothing reverts it automatically | [ARCH] (DIST §5 L140; CPD §6 L255) |
 | INV-DEP-49 | No package installs cron jobs, systemd timers, shell access, administrator permissions or a per-plugin listener | [ARCH] (CPD §5 L238; MKT intro L9; PCFG §1 L13) |
 | INV-DEP-50 | An on-card debugger runs only from a verified, `development_only` `debug-tool` artifact delivered through the console channel, only in development mode under the current epoch, only in `nvstx-dev.slice`, started only by `LaunchDebugger` (§3.6) or the §3.22 SSH stepping path, attached only to a grant-matched process inside `nvstx.slice`, one tracer per target, with stdio-only transport and no socket; it never outlives its grant, and none is installed by an OS package manager | [ARCH] on demand, private IPC, no public port, grant per process (PDE §5 L117; ADMIN §9.5 L338, L342; DIST §2.1 L61); rule [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
+| INV-DEP-51 | Every entrypoint built from first-party Rust is bound to exactly one SEAM-01 build record inside the artifact whose binary digest equals the entrypoint's bytes and whose source revision, tree, lockfile and toolchain equal the manifest `build` projection; production refuses a record from a dirty tree | [ARCH] the release binds source revision, dependencies, toolchain and build provenance (DIST §2 L31; PDE §5 L105); binding [PROPOSED] (§3.15, 0.4) |
+| INV-DEP-52 | A key whose key ID starts with `fixture-` is never trusted outside a `fixture`-class trust policy: production and pre-release policies listing one are invalid, verification under them never admits one, no card accepts a `fixture` policy, and no dist artifact names one | [ARCH] the expected signer is checked, not mere validity (DIST §2 L37); prefix rule [PROPOSED] (MASTER_PLAN F83, §3.15, 0.4) |
 
 ## 5 Versioning and compatibility
 
 | Versioned item | Identifier | Evolution rule | Tag |
 |---|---|---|---|
-| Seam document and owning crates | `SEAM_VERSION = "0.1"` in `nv-stx-config`, `nv-stx-runtime`; `nv-stx-package` exposes `SEAM_VERSIONS = [("SEAM-16","0.1"),("SEAM-19","0.1")]` | Bumped with this document (§13) | [PROPOSED] (brief §4; SEAM-01 §3.8) |
-| Artifact container | `nvx-layout` = `nvx 1` | A new major is rejected by older verifiers (`DEP_ARTIFACT_LAYOUT_INVALID`); minor changes only add optional manifest fields | [PROPOSED] |
-| Artifact manifest | `schema = "nv-stx.artifact.v1"` | Unknown required fields or capabilities ⇒ reject; optional fields may be added | [ARCH] (MKT §9 L493) |
+| Seam document and owning crates | `SEAM_VERSION` equal to this document's Version in `nv-stx-config`, `nv-stx-runtime`; `nv-stx-package` exposes `SEAM_VERSIONS` with the SEAM-16 and SEAM-19 document versions; `schemas/workspace/seam-catalogue.toml` and every SEAM-19 schema header carry the same value | Bumped with this document (§13); `cargo xtask check-seams` and `check-schemas` enforce it | [PROPOSED] (brief §4; SEAM-01 §3.8) |
+| Artifact container | `nvx-layout` = `nvx 1` | A new major is rejected by older verifiers (`DEP_ARTIFACT_LAYOUT_INVALID`); minor changes only add optional manifest data, as non-critical `extensions` entries | [PROPOSED] |
+| Artifact manifest | `schema = "nv-stx.artifact.v1"` | Unknown required fields or capabilities ⇒ reject; optional fields may be added, and because the core is `deny_unknown_fields` an optional addition first ships as a non-critical `extensions` entry, then becomes a field only in a new major; an unknown critical entry ⇒ reject | [ARCH] (MKT §9 L493); mechanism [PROPOSED] (0.4) |
 | Signature payload types | `application/vnd.nv-stx.release-statement.v1+json`, in-toto statement | New algorithms are added to `SigAlg` and admitted per trust-policy generation; actual algorithms recorded | [PROPOSED] (recording mirrors MVP §3 L280, which concerns hardware-evidence algorithms) |
 | Trust policy | `generation: u64` | Monotonic; changed only by the separately authorized trust route | [ARCH] (DIST §4 L121) |
 | Host journal | `JournalHeader.format = 1`; per-record `payload_version`; record-type registry of §3.20 (append-only) | Unknown non-critical record types skipped; unknown critical types ⇒ `ReadOnly`; a core upgrade that changes a critical payload writes the new version only after commit, and keeps a reader for the previous version for one release. Payload owners (SEAM-13/14/17/18/23/26) version their payloads; only this seam changes framing, batch flags, encoding or codes | [PROPOSED] |
@@ -2099,7 +2146,8 @@ SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persiste
 | `DEP_STAGING_BUDGET_EXHAUSTED` | Upload would exceed staging budget | retry after cleanup | Reservation refused [ARCH] (ADMIN §5.2 L202) |
 | `DEP_UPLOAD_UNBOUND`, `DEP_ARTIFACT_LAYOUT_INVALID`, `DEP_MANIFEST_UNKNOWN_REQUIRED`, `DEP_ARTIFACT_DIGEST_MISMATCH`, `DEP_SOURCE_ARTIFACT_REJECTED` | §3.15 steps 1-4, 9 | not retryable (re-upload a different artifact) | Staging discarded; partial package never executable [ARCH] (ADMIN §5.2 L202) |
 | `DEP_TARGET_MISMATCH`, `DEP_ABI_INCOMPATIBLE` | §3.15 steps 5-6 | `after_change`: a compatible release must be supplied (kind `runtime_abi_incompatible`, SEAM-20 §3.6) | Explicit failure; never an on-card rebuild [ARCH] (MKT §5 L182; DIST §2 L39) |
-| `DEP_DEPENDENCY_MISSING`, `DEP_PRIVILEGE_EXCEEDED` | §3.15 steps 7-8; `DEP_PRIVILEGE_EXCEEDED` only for an artifact without an `extension` object (for `plugin`/`provider` artifacts step 8 raises SEAM-16's `EXT_PACKAGE_REJECTED`) | not retryable | Explicit failure; never an on-card rebuild [ARCH] (MKT §5 L182; DIST §2 L39) |
+| `DEP_DEPENDENCY_MISSING` | §3.15 step 7: a declared dependency is neither admitted on the card nor supplied, at its exact digest | `after_change`: install or admit the dependency at that digest, then retry the same artifact (XO decision, 1 November 2026; registered in `schemas/errors/dep.v1.toml`) [PROPOSED] | Explicit failure; never an on-card rebuild or a substitute version [ARCH] (MKT §5 L182; DIST §2 L39) |
+| `DEP_PRIVILEGE_EXCEEDED` | §3.15 step 8, only for an artifact without an `extension` object (for `plugin`/`provider` artifacts step 8 raises SEAM-16's `EXT_PACKAGE_REJECTED`) | not retryable | Explicit failure; never an on-card rebuild [ARCH] (MKT §5 L182; DIST §2 L39) |
 | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_ARTIFACT_REVOKED`, `DEP_DEV_ONLY_ARTIFACT` | Production policy failures | not retryable | Reject [ARCH] (ADMIN §9.5 L344) |
 | `DEP_REVOCATION_STALE` | Trust freshness older than `freshness_max_age_s` | retry after trust refresh | Reject new admissions; running workloads follow their lease rules [ARCH] (MVP §3 L278) |
 | `DEP_ROLLBACK_REFUSED` | `security_version` below floor | not retryable | Reject [ARCH] (MKT §13 L667; ADMIN §1.1 L38) |
@@ -2222,8 +2270,8 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture | golden-fixture |
 | CT-DEP-09 | `kill -9` of the agent at every journal step of install, config commit and mode transition; restart recovers; no undurable install acknowledged | unit + real-card |
 | CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour | unit + real-card |
-| CT-DEP-11 | `.nvx` golden fixtures: valid; traversal names; symlink/hardlink/device entries; unlisted, duplicate or reordered files; oversize; zstd expansion bomb; wrong total size | golden-fixture |
-| CT-DEP-12 | Manifest unknown required field and unknown capability ⇒ reject; unknown optional field accepted | golden-fixture |
+| CT-DEP-11 | `.nvx` golden fixtures (`schemas/formats/fixtures/artifact/`): valid; traversal and absolute names; symlink/hardlink/device/FIFO/directory entries; GNU and pax-global records; unlisted, duplicate or reordered files; missing or later-major `nvx-layout`; trailing bytes; size and total-size mismatches; zstd expansion bomb; zstd window at the 8 MiB cap (accepted) and above it, for both the `Window_Descriptor` and a single-segment frame (window = content size); a build record that violates SEAM-01 `build-record.v1`; non-canonical manifest bytes; file and artifact digest mismatches; target and ELF-machine mismatches; development-only artifact in production. Oversize file count and 2 GiB limits are unit tests (a fixture would be too large to commit) | golden-fixture + unit |
+| CT-DEP-12 | Manifest unknown top-level field, unknown critical `extensions` entry and malformed digest text ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED`; an unknown non-critical `extensions` entry is accepted and preserved | golden-fixture |
 | CT-DEP-13 | Production policy: unsigned, wrong signer, wrong kind for signer, revoked digest/key, stale freshness, missing/mismatched provenance, `development_only = true`, lower `security_version` all rejected; valid signed artifact accepted | unit + real-card |
 | CT-DEP-14 | Development policy: unsigned accepted only with the current epoch; `signature_status = not_required_development`, `provenance_status = unverified` recorded; digest, target, ABI, dependency, privilege and resource checks still reject bad artifacts | real-card |
 | CT-DEP-15 | Upload verified in epoch n, activation attempted in epoch n+1 or after disable ⇒ `DEP_MODE_EPOCH_STALE` | real-card |
@@ -2271,6 +2319,9 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-57 | Socket and directory access: `nvstx-agent` and `nvstx-cp023` reach `mdbroker/broker.sock` but cannot traverse `/run/nv-stx/storage/`; `admin.sock` serves only the development verbs and `mgmt.sock` serves node claim and the other `LocalOnly` routes to uid 0; lb and storage write their audit spool under `spool/<role>/` within their unit sandbox | real-card |
 | CT-DEP-58 | Step 3 and step 8 codes and order: an unknown field in the `extension` object ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED` (step 3); a `plugin` package whose capability exceeds the installing authority's ceiling ⇒ `EXT_PACKAGE_REJECTED` (`capability_ceiling`), and a tenant-installed privileged class ⇒ `EXT_PACKAGE_REJECTED` (`class_not_permitted`), never `DEP_PRIVILEGE_EXCEEDED`; a non-extension artifact (for example `data-service`) whose `privileges` exceed its `execution_class` ceiling ⇒ `DEP_PRIVILEGE_EXCEEDED`; a package that passes V8-V12 but does not fit the preset ⇒ `DEP_PRESET_UNFIT` | unit + golden-fixture |
 | CT-DEP-59 | `LaunchDebugger`: each of these is refused with `DEP_HELPER_REFUSED` and audited `dep.helper.refused` with its cause, and nothing is started: mode not `Development`; stale `expected_development_epoch`; `debug_tool` not an installed `debug-tool` artifact; `target_pid` outside `nvstx.slice`; the `nv-stx-agent` PID; missing, expired or other-epoch grant; grant without `Attach`; `target_build` not the release the target executes from; a second debugger on an already traced PID. Paired positive: a grant-matched attach to a `pdk-probe` worker succeeds, stops at a breakpoint, inspects state through `rust-gdb` and detaches, and the target resumes. Grant expiry and an agent restart each end the attached debugger (orphan reconciliation) and resume the target. Socket inventory before, during and after shows no new socket (with CT-DEP-32); a production-mode card rejects the `debug-tool` artifact (`DEP_DEV_ONLY_ARTIFACT`) | unit + real-card |
+| CT-DEP-60 | Build-record binding (INV-DEP-51): a record whose binary digest or source revision differs from the manifest, that violates the SEAM-01 schema, or that is larger than 64 KiB ⇒ `DEP_ARTIFACT_DIGEST_MISMATCH` (step 4), paired with the matching record accepted; a signed artifact with valid provenance whose only defect is a dirty-tree record ⇒ `DEP_PROVENANCE_INVALID` in production and accepted in development; provenance absent in production ⇒ `DEP_PROVENANCE_INVALID` | golden-fixture |
+| CT-DEP-61 | Fixture keys (INV-DEP-52, F83): an artifact signed by `fixture-publisher-1` is accepted under the `fixture` policy and refused with `DEP_SIGNER_NOT_TRUSTED` under a pre-release policy; a pre-release policy listing a `fixture-` key fails to load; `xtask dist` refuses an artifact naming a `fixture-` key (CT-WS-06 part, with SEAM-01) | golden-fixture + unit |
+| CT-DEP-62 | DSSE (§3.15): PAE bytes; Ed25519 accept, and a payload changed after signing ⇒ `DEP_SIGNER_NOT_TRUSTED` in both modes; a validly signed statement for another digest ⇒ `DEP_SIGNER_NOT_TRUSTED`; no release envelope in production ⇒ `DEP_SIGNATURE_REQUIRED`; two envelopes of one `payloadType` ⇒ `DEP_ARTIFACT_LAYOUT_INVALID`; a trust timestamp past `expires_at_s` ⇒ `DEP_REVOCATION_STALE`; the recorded statuses `verified`/`not_required_development` and `verified`/`unverified`; ECDSA P-256 DER cases join when the Rust verifier lands | golden-fixture |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2316,9 +2367,9 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-04 | Agent privilege model | (a) unprivileged agent + path-activated typed root helper/updater; (b) agent as root with reduced capabilities; (c) polkit-mediated D-Bus | (a) | M0 |
 | OD-DEP-05 | Role unit lifecycle | (a) agent-started, units not enabled, agent adopts running units; (b) units enabled at boot with persistent drop-ins | (a) (single lifecycle owner, MVP §3 L170) | M0 |
 | OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp | (a), measured launch latency; decide with SEAM-16 | M0 (SEAM-16) |
-| OD-DEP-07 | Artifact container | (a) `.nvx` tar with OCI projection; (b) OCI image layout directory as the native form | (a) | M0 freeze |
-| OD-DEP-08 | Signature envelope and algorithms | (a) DSSE, ECDSA P-256 and Ed25519, optional ML-DSA-65 co-signature; (b) Cosign bundle only | (a), Cosign-compatible ECDSA P-256 default; ML-DSA-65 reserved | M0 freeze |
-| OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list vs fewer kinds with class flags | §3.14 list | M0 (with SEAM-16/17/23) |
+| OD-DEP-07 | Artifact container | (a) `.nvx` tar with OCI projection; (b) OCI image layout directory as the native form | Closed in draft (0.4, WP-M0-08 task 2 draft by nv-stx4, for nv-stx review): (a), byte rules in `schemas/formats/artifact-container.v1.md` with golden fixtures | M0 freeze |
+| OD-DEP-08 | Signature envelope and algorithms | (a) DSSE, ECDSA P-256 and Ed25519, optional ML-DSA-65 co-signature; (b) Cosign bundle only | Closed in draft (0.4, WP-M0-08 task 2 draft, for nv-stx review): (a) DSSE v1 PAE; Ed25519 raw and Cosign-compatible ECDSA P-256 DER; ML-DSA-65 reserved; provenance only as an in-toto envelope; `fixture-` key prefix reserved (§3.15) | M0 freeze |
+| OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list vs fewer kinds with class flags | Closed in draft (0.4, WP-M0-08 task 2 draft, for nv-stx review): the §3.14 list of ten kinds, fixed in `schemas/formats/artifact-manifest.v1.schema.json` (SEAM-16/17/23 consume it unchanged) | M0 (with SEAM-16/17/23) |
 | OD-DEP-10 | Journal payload encoding | deterministic CBOR; canonical JSON | deterministic CBOR (compact, bounded state budget) | M0 |
 | OD-DEP-11 | Bootstrap file format | TOML; YAML (the MVP §11 L782-L789 example is a YAML block) | TOML with the same key names; `nv-stxctl` may accept YAML for authoring desired state | M0 |
 | OD-DEP-12 | Name of the mode counter (PDE "transition generation" vs DIST "mode epoch") | `development_epoch`; `mode_generation` | `development_epoch` (`DevelopmentEpoch`, SEAM-02) everywhere; no alias | M0 |
@@ -2339,6 +2390,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-27 | Do `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms` expose their own management listeners, or are they managed only through the agent (COV §2 L33 lists only node `/roles`, `/services`, start/drain/restart on the agent's router; SEAM-08 OD-RPC-13) | (a) agent-only via the local supervisor channel (§3.7), roles expose only their data/KMS listeners; (b) each role exposes its own management HTTPS listener | **Resolved** (31 Oct 2026) by SEAM-17 OD-MGT-14 (a) and SEAM-12 OD-NET-21 (1a): (a), one management surface through the supervisor channel, no management listener per role; the only role-side probe is nv-stx-lb's `lb.readiness` (SEAM-12 0x0012) for HAProxy | Closed |
 | OD-DEP-28 | Is KMS colocated on a production LB/storage card a supported profile in M1? MVP §3 L218 says production KMS placement is dedicated by default and "combined LB/storage placement remains supported"; MVP §10 L682 calls KMS on a production storage/LB card "a separate, explicitly weaker trust-boundary profile"; M1 requires the dedicated KMS production topology (MVP §21 L1571) | (a) offer a labelled `prod-kms-colocated` profile from M1; (b) reserve the profile id, qualify it after M1, dedicated KMS only in M1 | **Closed: operator decision, 31 October 2026 (D16): (b)**, reserve the profile id; dedicated KMS only in M1; colocated production profile qualified after M1. The colocated KMS is not a production profile in the first release: M1 exit evidence names only the dedicated topology, and the weaker profile needs its own qualification and labelling; an interpretation of the architecture, MVP text unchanged | M0; closed 31 October 2026 |
 | OD-DEP-29 | Cross-reference (31 Oct 2026): crate home of the per-role readiness record types and `NodeMode`, which L1/L2 consumers need (SEAM-11 OD-TOP-25, owned there; SEAM-13 §3.3 request; SEAM-17 §3.18.3) | SEAM-11 OD-TOP-25: (a) L1 `nv-stx-config`, re-exported by `nv-stx-runtime`; (b) generic report instantiated by the agent; (c) report in the agent | (a), the same default as OD-TOP-25, adopted by this seam as the type owner in §3.11 and §3.21: `nv_stx_config::readiness` and `nv_stx_config::devmode::NodeMode`; values, wire tags and transitions stay SEAM-19's. Still open: (a) is the working assumption until the M0 freeze (operator decision, 31 October 2026 (D20)), so WP-D0-04 proceeds on (a), tagged with the OD ID in code, and WP-M0-23 confirms it | M0 (SEAM-11 closes OD-TOP-25 with SEAM-01, SEAM-19) |
+| OD-DEP-30 | Build record for entrypoints that are not first-party Rust (`debug-tool` GDB `gdbserver`, `third-party-runtime` TiKV/PD/HAProxy, `native-dependency` such as the NVIDIA shim), which the SEAM-01 `build-record.v1` (cargo-shaped: `toolchain.rustc`, `lockfile_sha256`) cannot describe (opened 0.4) | (a) SEAM-01 adds an upstream-source build record (upstream URL, tarball SHA-256, signer fingerprint, recipe digest, configure flags, toolchain), bound by INV-DEP-51 like a Rust record; (b) a separate SEAM-19 `third-party-build.v1` record; (c) no record: production relies on provenance alone | Closed in draft (nv-stx review of #55, 1 November 2026, SEAM-01 owner): (a) as a **sibling** SEAM-01 record with its own schema ID, never by widening `build-record.v1`; SEAM-01 defines that schema (WP-D1-05's `gdbserver_recipe.json` and build note are the worked example), and `build.records[]` then names such records under the same INV-DEP-51 binding (binary digest equal to the entrypoint's). Until the sibling schema exists these entrypoints carry no record and production needs provenance | M0 (with SEAM-01) |
 
 ## 13 Change protocol
 
@@ -2694,3 +2746,29 @@ When this seam changes, the following change together in one commit or pull requ
   `ReadWritePaths`; and the §3.3 account table lists the directory for `nvstx-lb`, `nvstx-storage` and
   telemetry-producing providers. No ID added, renumbered or retired. `seam-catalogue.toml` and the `SEAM_VERSION`
   constants of `nv-stx-config`, `nv-stx-runtime` and `nv-stx-package` (and its `SEAM_VERSIONS` entry) move to 0.3.
+- 0.4, 1 November 2026: WP-M0-08 task 2, artifact-container part (E-03), drafted by lane nv-stx4 for nv-stx review,
+  on top of the 0.3 above (drafted as 0.3 and renumbered when #29 took 0.3; content unchanged by the renumbering).
+  §3.14: the `.nvx` v1 byte rules are made exact and normative in `schemas/formats/artifact-container.v1.md` (ustar
+  with checksums, pax `x` only with `path`/`size`, directory entries now rejected, zero-only tail, `nvx-layout`
+  exactly `nvx 1\n`, numbered signature entries, at most one envelope per type, zstd single frame and bounded
+  decode, `total_size_bytes` = stored sizes); `manifest.json` must be I-JSON in its JCS bytes, so the digest is the
+  SHA-256 of the entry. Manifest core: the `extensions` map (critical flag) resolves the conflict between
+  `deny_unknown_fields` and "unknown optional field accepted" (§5, CT-DEP-12); `build.records[]` replaces
+  `build_record_path`; the `provenance` field is retired before first use (provenance is the in-toto envelope);
+  entrypoints must be AArch64 ELF. §3.15: envelope encoding, PAE, statement payloads, signature and key encodings,
+  key IDs, the reserved `fixture-` prefix and `TrustPolicy.policy_class` (F83), the build-record binding, step 10
+  outcome rules, step 11 dirty-record rule and the step 12 time window. New INV-DEP-51, INV-DEP-52 and CT-DEP-60..62;
+  CT-DEP-11 and CT-DEP-12 reworded. OD-DEP-07, -08 and -09 closed in draft (recommended defaults, made exact); OD-DEP-30
+  opened and, after nv-stx's review of #55, closed in draft as a sibling SEAM-01 upstream-build record with its own
+  schema ID (not a wider `build-record.v1`). nv-stx's review also confirmed: directory entries rejected, a
+  non-canonical manifest is a step 2 layout error, and development rejects a bad signature by a listed key. Added after
+  the approval, found while building the Rust verifier: a zstd window cap of 8 MiB (bounded card memory) and a
+  build record must conform to the whole SEAM-01 `build-record.v1` schema and be at most 64 KiB, each with golden
+  cases. Added with the 0.4 renumbering: nv-stx's re-ack condition, a single-segment zstd frame whose content size
+  (its window, RFC 8878 §3.1.1.1.2) is above 8 MiB is rejected, with the at-cap twin accepted; and the XO decision
+  of 1 November 2026 that `DEP_DEPENDENCY_MISSING` is retry class `after_change` (§6; nv-stx registers it in
+  `schemas/errors/dep.v1.toml`, which is not yet on main). Schemas `artifact-container.v1.md`, `artifact-manifest.v1.schema.json`, `dsse-artifact-statement.v1.schema.json`,
+  `trust-policy.v1.schema.json`, `verification-record.v1.schema.json`; 47 golden cases in
+  `schemas/formats/fixtures/artifact/` from `tools/fixture-ref/nvx.py` (F24). No Rust verifier in this change: it needs
+  `ArtifactDigest` in `nv-stx-types` (WP-M0-07). Requests, not edits: SEAM-01 (the sibling upstream-build record
+  schema of OD-DEP-30; `xtask dist` refuses a `fixture-` key, CT-WS-06) and SEAM-16 (OD-EXT-08 pointer follows these closures after PR #44).

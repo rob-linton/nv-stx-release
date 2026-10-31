@@ -1,0 +1,1 @@
+{"description":"a FIFO entry","reference":"tools/fixture-ref/nvx.py v1","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.4"}
