@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-01 / workspace-crates / WS |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` |
@@ -1102,8 +1102,15 @@ three hardened checks of MVP §18 L1274-L1287 apply verbatim to every implementa
 conventions and the result taxonomy that every CT-* in every seam, the PDK `D/runs` results, `nv-stx-plugin`,
 `tools/pdk-mcp` and the `/nv-dev-*` skills use [PROPOSED].
 
+The record definition below is implemented by `crates/nv-stx-testkit/src/evidence.rs` and serialised to
+`schemas/evidence/run-record.v1.schema.json` (schema ID `nv-stx.evidence.run.v1`); `cargo xtask evidence validate`
+is the normative checker, and the JSON Schema documents the same shape for other tools [PROPOSED; WP-M0-03 task 1,
+SEAM-01 0.3]. Every object rejects unknown fields; `Option` fields may be absent or `null`; enums serialise by
+variant name except `Level` (`unit`, `golden-fixture`, `real-card`, `multi-card`) and `Polarity` (`positive`,
+`negative`).
+
 ```rust
-// crates/nv-stx-testkit/src/evidence.rs (sketch; serialised to schemas/evidence/run-record.v1.schema.json)
+// crates/nv-stx-testkit/src/evidence.rs (serialised to schemas/evidence/run-record.v1.schema.json)
 pub enum Outcome {
     Pass,
     ProductFailure,   // the system under test violated its contract, including its specified recovery or
@@ -1127,11 +1134,13 @@ pub struct RunRecord {
     pub artifacts: Vec<ArtifactRef>,           // name, sha256, build_id from the build record
     pub target: Option<TargetProfile>,         // card model/part, firmware, BSP, DOCA, kernel, glibc,
                                                // node_id, mode, mode_epoch
-    pub dev_limitations: Vec<String>,          // e.g. "data-disk-nvme-of-host-exported", "single-card",
-                                               // "no-bf4", "colocated-processes"
+    pub dev_limitations: Vec<String>,          // registered vocabulary below, exact strings, e.g.
+                                               // "data-disk-nvme-of-host-exported", "single-card"
+    pub labels: Vec<String>,                   // run labels, registered vocabulary below ("throttled"); optional,
+                                               // absent = empty [PROPOSED; SEAM-01 0.3]
     pub topology: Vec<NodeRef>,                // cards, roles and fabric actually used (CPD §6 L267)
-    pub health_pre: Vec<ProbeResult>,          // driver, control channel, authenticated readiness, required
-    pub health_post: Vec<ProbeResult>,         // quorum/key/transport dependencies (MVP §18 L1289)
+    pub health_pre: Vec<ProbeRecord>,          // driver, control channel, authenticated readiness, required
+    pub health_post: Vec<ProbeRecord>,         // quorum/key/transport dependencies (MVP §18 L1289)
     pub fixtures: Vec<FixtureRef>,             // fixture identities and seeds (MVP §18 L1289; PDE §4 L85)
     pub fault_injection: Option<FaultRecord>,  // when Some, `positive_precheck` must name a passing assertion
                                                // that reached the intended path first (MVP §18 L1289)
@@ -1140,6 +1149,8 @@ pub struct RunRecord {
     pub secrets_removed: bool,                 // exported bundles carry no secrets (CPD §6 L267)
     pub driver_clock: Timestamps,              // taken on the driver host
     pub card_clock: Option<CardClock>,         // recorded with its sync state; never trusted for ordering
+    pub harness_failure: Option<String>,       // the driver or fixture failure behind a HarnessFailure outcome;
+                                               // set only on HarnessFailure records [PROPOSED; SEAM-01 0.3]
 }
 
 pub struct FaultRecord { pub fault: String, pub positive_precheck: String }
@@ -1152,10 +1163,27 @@ pub struct AssertionRecord {
                                                // InjectedFailureVsIntactRoundTrip
     pub paired_positive: Option<String>,       // id of the positive assertion; required when Negative
     pub expected_guard: Option<String>,        // the guard that must reject; taken from the SEAM-20 error detail
+    pub observed_guard: Option<String>,        // the guard that actually rejected, from the response; None for
+                                               // an empty response [PROPOSED; SEAM-01 0.3]
     pub falsified_by: Option<Falsification>,   // BrokenDouble | DeliberateOmission | KnownInvalid; never by
                                                // disabling production security (MVP §18 L1291)
     pub passed: bool,
 }
+
+// Helper types [PROPOSED; SEAM-01 0.3]
+pub struct ArtifactRef { pub name: String, pub sha256: String, pub build_id: Option<String> }
+pub struct TargetProfile {                     // every field optional: record only what was observed
+    pub card_model: Option<String>, pub part: Option<String>, pub firmware: Option<String>,
+    pub bsp: Option<String>, pub doca: Option<String>, pub kernel: Option<String>, pub glibc: Option<String>,
+    pub page_size: Option<u32>, pub node_id: Option<String>, pub mode: Option<String>,
+    pub mode_epoch: Option<u64>,
+}
+pub struct NodeRef { pub card: String, pub role: String, pub fabric: Option<String> }
+pub struct ProbeRecord { pub name: String, pub result: ProbeResult }
+pub struct FixtureRef { pub id: String, pub seed: Option<String> }
+pub struct BlobRef { pub path: String, pub sha256: String, pub bytes: u64 }   // repository path
+pub struct Timestamps { pub started_utc: String, pub ended_utc: String }     // RFC 3339 UTC, driver clock
+pub struct CardClock { pub offset_s: f64, pub sync: String }                 // offset card minus driver
 
 pub trait HealthProbe: Send + Sync {
     fn name(&self) -> &'static str;
@@ -1163,6 +1191,14 @@ pub trait HealthProbe: Send + Sync {
 }
 pub enum ProbeResult { Healthy, Unhealthy { reason: String }, Unreachable { transport: String } }
 ```
+
+Registered vocabularies, exact strings, append-only (a string is retired by marking it, never reused) [PROPOSED;
+SEAM-01 0.3, the M0 plan's shared list]:
+
+| Field | Strings |
+|---|---|
+| `dev_limitations` | `single-card`, `no-bf4`, `data-disk-nvme-of-host-exported`, `port-to-port-loopback`, `clock-set-from-host`, `thermal-guarded`, `colocated-processes`, `unsigned-development`, `debug-build`, `doca-3.0.0058-dev-only` (records of runs before 1 November 2026), `doca-3.5.0098-dev-only` (the development pin since 1 November 2026, operator decision D26), `host-attached-unqualified-client`, `emmc-dev-flush-smoke`, `development-mode`, `bf3-profile-unqualified`, `kms-custody-colocated-dev`, `single-member-tikv` |
+| `labels` | `throttled`: a throttle signal was observed during the run (thermal run control is throttle-only, operator decision, 1 November 2026 (D25)); the run is excluded from fit, footprint and performance statistics (M0 F90), whatever its outcome. The label is not a NoData reason: a throttled functional run keeps its outcome (D25, "otherwise keep going"), and a throttled `Pass` still satisfies its CT. `nv_stx_testkit::evidence::statistics_eligible` (a valid `Pass` without `throttled`) is the one filter every statistic uses. A run that a pull-back stopped is `NoData` through its post-run guard probe, not through the label |
 
 Classification rules enforced by `cargo xtask evidence validate` [PROPOSED]:
 
@@ -1179,6 +1215,11 @@ Classification rules enforced by `cargo xtask evidence validate` [PROPOSED]:
 | The system under test fails its recovery or availability contract during a fault test | `ProductFailure` [ARCH] (MVP §18 L1289) |
 | A product failure reproduced on rerun | Stays `ProductFailure`; cannot be reclassified `HarnessFailure` [ARCH] (MVP §18 L1289; CHECK L78) |
 | `NoData` and `HarnessFailure` runs | Published separately; rerun only after harness repair [ARCH] (MVP §18 L1291) |
+| An empty `health_pre` or `health_post` | `NoData`: a missing probe is not a healthy one [ARCH] (MVP §18 L1282-L1284), [PROPOSED] class |
+| A recorded outcome the rows above do not permit (for example `Pass` with an unhealthy probe; `Pass` with no assertion or with a failed one; `ProductFailure` with no failed assertion and no fault injection) | Record invalid (rejected); the harness records the outcome the rules require [PROPOSED; SEAM-01 0.3] |
+| A run with no NoData reason (healthy probes, every expected guard reached, any fault precheck passed) and a failed assertion, recorded as anything but `ProductFailure` | Record invalid (rejected): a product failure is never relabelled `HarnessFailure`, `Unsupported` or `NoData` [ARCH] (MVP §18 L1289; CHECK L78), [PROPOSED] rejection |
+| `NoData` with no NoData reason; `HarnessFailure` with neither a NoData reason nor a non-empty `harness_failure`; `harness_failure` set on another outcome; `Unsupported` with a failed assertion | Record invalid (rejected) [PROPOSED; SEAM-01 0.3] |
+| A `dev_limitations` or `labels` string outside the registered vocabulary, `secrets_removed = false`, or a malformed ID, digest, revision or time | Record invalid (rejected) [PROPOSED; SEAM-01 0.3] |
 
 Standard probes for the fsp01 development card [PROPOSED; the probe categories are ARCH (MVP §18 L1289)]:
 driver host health, console control-channel health, authenticated agent readiness (an authenticated request,
@@ -1251,7 +1292,7 @@ All commands are [PROPOSED]; they implement the invariants of §4.
 | `check-unsafe` | `#![forbid(unsafe_code)]` present where required; allowlist matches `unsafe-modules` | CI, every PR |
 | `codegen [--check]` | Regenerate or verify committed generated code | CI, every PR |
 | `consumers <symbol>` | Lists dependent tests and reverse dependencies for a verification manifest | Developer, PR template |
-| `evidence validate <path>` | Validates run records and manifests (§3.20), dispatched on the in-band `schema` ID (a missing or unknown ID is rejected, CT-WS-40); build records and verification manifests from WP-M0-02, run records from WP-M0-03 task 1, which until then are rejected, never passed. A record that cannot be validated yet is exempt only by a named entry in `schemas/workspace/evidence-exemptions.toml` (exact path, exact `schema` ID, reason, removing WP), which every run reports [PROPOSED; WP-M0-02, M0 F76] | CI on `evidence/` changes |
+| `evidence validate <path>` | Validates run records and manifests (§3.20), dispatched on the in-band `schema` ID (a missing or unknown ID is rejected, CT-WS-40); build records and verification manifests from WP-M0-02, run records (`nv-stx.evidence.run.v1`) from WP-M0-03 task 1 by the `nv-stx-testkit::evidence` classification rules (§3.20). A record that cannot be validated yet is exempt only by a named entry in `schemas/workspace/evidence-exemptions.toml` (exact path, exact `schema` ID, reason, removing WP), which every run reports [PROPOSED; WP-M0-02, M0 F76] | CI on `evidence/` changes |
 | `check-deps` | 14-day age of newly adopted versions (lockfile entries new against the base ref, publish dates from crates.io, failing closed when a date is unknown), `dependency-policy.toml` classes (`[pure]`, `[library]`, `[service]`, `[tool]`, `[build-scripts]`, `[proc-macros]`, `[native]`), no first-party manifest, feature or source naming a `[first-party] banned-direct` crate (`ring`, OD-WS-15), no C/C++ source outside `native/` | CI, every PR |
 | `check-secrets [path]` | The §6.2 deny-pattern scan (PEM private keys, kubeconfig `*-data:`/`token:` fields, `password=`, `Authorization`, AWS keys, `device_code`/`user_code`, officer shares) over smudged Git LFS content under `evidence/`; reports file and line, never the match [PROPOSED; WP-M0-02 task 3, M0 F40] | Part of `ci` |
 | `dist-compare <a> <b>` | Compares two build records of one revision: artifact, target, CPU baseline, glibc maximum, `NEEDED`, features, dependency closure, lockfile, source tree and profile must match; binary digests may differ (CT-WS-29, INV-WS-46) [PROPOSED; WP-M0-02] | Builder pair, per release |
@@ -1689,3 +1730,4 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; (1) §9 M0 row, fsp01 column: "zero-plugin `nv-stx-agent` boots" now reads "boots on the DEV-0 increment (WP-D0-12), proven by WP-M0-20 task 1" (operator decision, 31 October 2026 (D17)); (2) M0 §11 F73 applied (operator decision, 31 October 2026 (D20, D22)): §3.8 tag grammar `// SEAM-NN [INV-<CODE>-NN ][OD-<CODE>-NN]: text` with a new regex, OD IDs resolved against §12 rows (retired ones rejected), new `cargo xtask check-seams --od-report` listing every OD-tagged site with its OD's state (§3.21), new §13 row: a change that closes an OD runs the report and changes or retags every listed site; INV-WS-30 amended; CT-WS-38 added; (3) M0 §11 F74 applied (D22): `x-nv-stx-seam-version` defined as the seam document's current Version (§3.18, INV-WS-20), so a version bump rewrites every schema header of that seam and then runs `cargo xtask codegen` (§5 `SEAM_VERSION` row, §13 version row); `check-schemas` compares each header with `seam-catalogue.toml` and fails on a missing header-row schema path from the seam's 1.0 (a warning before it, because 0.x rows name files still to be created) (§3.21, CT-WS-39); every in-band-versioned format needs a §5 rule and a negative unknown-version golden fixture (§3.18), with SEAM-01's own build, run and verification-manifest records covered by a new §5 row and CT-WS-40; new §13 row for changes to the tag grammar or the `check-seams`/`check-schemas` rules; §14 rows for D17, D20 and MVP §4 L339; guarding skill updated to match. No OD of this seam closed or changed; no ID renumbered or removed; version stays 0.1 (pre-freeze draft) |
 | 0.2 | 1 November 2026 | WP-M0-02 (workspace, toolchain pin, builders, xtask gates). The workspace exists: the root manifest, the nested `plugins/` and `fuzz/` roots, a skeleton of every §3.1 crate (the conditional `nv-stx-secret-mem` and `nv-stx-provider-abi` are not created), `schemas/workspace/*` (`seam-catalogue`, `layers`, `unsafe-allowlist`, `dependency-policy`, `crate-metadata.v1`, `build-record.v1`, `evidence-exemptions`), `schemas/evidence/verification-manifest.v1` with its CT-WS-40 fixtures, and every §3.21 `cargo xtask` command. Closed: OD-WS-01 (Rust 1.98.1), -03, -06, -07 (CT-WS-22 passing), -08, -11, -12, -14, -16 (both builders, CT-WS-29) and -15 (operator ruling, 1 November 2026). The ruling: `ring` is allowed only as a transitive dependency of third-party crates and is never named by first-party code; INV-WS-11 is amended accordingly; §3.14 has a new `ring` row and the `deny.toml` sketch now uses `wrappers`. Additions [PROPOSED]: the §3.6 lb, storage and kms rows list the `types` and `errors` edges the binaries use; §3.7 records the WP-M0-10 crypto pins and feature sets; §3.14 describes the `dependency-policy.toml` classes (`[library]`, `[native]` and `[first-party] banned-direct` are new); §3.16 adds the build-record fields `artifact_class` and `dependency_closure_sha256` and defines the builder-image identity and the network modes `offline`/`cargo-offline`; §3.21 adds `check-secrets`, `dist-compare`, the verification-manifest rule of `ci` and named `evidence validate` exemptions. The tagged working assumptions of operator decision, 31 October 2026 (D20) stay open for their co-owners: OD-WS-09 (WP-M0-08), OD-WS-13 (WP-M0-03 task 7), OD-WS-18 (WP-M0-09), OD-WS-19 (SEAM-11/12/21), OD-WS-20 (SEAM-02/06/14/26). OD-WS-02, OD-WS-10 and OD-WS-17 are recorded when WP-M0-05 and WP-M0-03 report. No ID renumbered or removed |
 | 0.2 | 1 November 2026 | Review follow-ups on #26 (nv-stx6). No contract change, so the version stays 0.2. Editorial: the §3.8 `SEAM_VERSIONS` sketch shows SEAM-16 at 0.2. Implementation now matches the existing CT-WS-14 and §3.15/§3.14 text: `check-seams` compares the whole `[toolchain]` table (channel, profile, components, targets) of every stable `rust-toolchain.toml` with the root and reports unknown keys; `check-deps` rejects a `Cargo.lock` change without a manifest change of its workspace (so a lock-only `--precise` downgrade is pinned in a manifest); `dist` refuses a build whose `rustc -V` differs from the pin (gate `toolchain-pin`); `ci` runs `cargo deny` over `plugins/` (and `fuzz/` once it has a target) with the root `deny.toml` |
+| 0.3 | 1 November 2026 | WP-M0-03 task 1 (evidence contract). §3.20 now defines the run record (`nv-stx.evidence.run.v1`, `schemas/evidence/run-record.v1.schema.json`), implemented by `nv-stx-testkit::evidence` and checked by `cargo xtask evidence validate`, which validates run records instead of rejecting them (§3.21 row). Additions: the helper types the sketch named without fields (`ArtifactRef`, `TargetProfile` with `page_size`, `NodeRef`, `FixtureRef`, `BlobRef`, `Timestamps`, `CardClock`); `ProbeRecord` (probe name with its result) in `health_pre`/`health_post`; `AssertionRecord.observed_guard`, so "rejection did not come from `expected_guard`" is checkable; an optional `labels` list with `throttled` (operator decision, 1 November 2026 (D25); M0 F90); the shared `dev_limitations` vocabulary of the M0 plan, registered with `doca-3.5.0098-dev-only` (D26) added and `doca-3.0.0058-dev-only` kept for older records. Five classification rows: an empty health list is `NoData`; a recorded outcome the rules do not permit is rejected; a healthy run with every guard reached and a failed assertion may only be `ProductFailure` (never relabelled `HarnessFailure`, `Unsupported` or `NoData`; SEAM-01 owner review of #47); `NoData` needs a NoData reason, `HarnessFailure` a reason or the new optional `harness_failure` cause, `Unsupported` no failed assertion; an unregistered string, `secrets_removed = false` or a malformed field is rejected. `throttled` is not a NoData reason: a throttled run keeps its functional outcome and is only excluded from statistics through `statistics_eligible` (M0 F90; SEAM-01 owner re-review of #47). No INV, CT or OD ID added, renumbered or retired; OD-WS-17 stays open, with its default (a) implemented |

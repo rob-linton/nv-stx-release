@@ -1196,6 +1196,10 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-testkit"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-topology"

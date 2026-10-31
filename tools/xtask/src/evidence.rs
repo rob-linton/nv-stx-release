@@ -2,8 +2,8 @@
 //! type `xtask dist` writes (SEAM-01 §3.16, `schemas/workspace/build-record.v1.schema.json`).
 //!
 //! Every record is dispatched on its in-band `schema` ID; a missing or unknown ID is rejected and never read as
-//! another major. Run records (`nv-stx.evidence.run.v1`) are validated by the evidence contract that WP-M0-03 task 1
-//! delivers in `nv-stx-testkit`; until then they are rejected, never passed.
+//! another major. Run records (`nv-stx.evidence.run.v1`) are validated by `nv-stx-testkit::evidence` (SEAM-01
+//! §3.20 classification rules, WP-M0-03 task 1).
 
 use crate::util::{Findings, read, rel, walk};
 use anyhow::Result;
@@ -15,8 +15,8 @@ use std::path::Path;
 pub const BUILD_RECORD: &str = "nv-stx.workspace.build-record.v1";
 /// Schema ID of the verification manifest.
 pub const VERIFICATION_MANIFEST: &str = "nv-stx.evidence.verification-manifest.v1";
-/// Schema ID of a run record (validator owned by WP-M0-03).
-pub const RUN_RECORD: &str = "nv-stx.evidence.run.v1";
+/// Schema ID of a run record (validator in `nv-stx-testkit::evidence`).
+pub const RUN_RECORD: &str = nv_stx_testkit::evidence::RUN_RECORD;
 
 /// `source` of a build record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -287,39 +287,58 @@ pub fn validate_value(at: &str, v: &serde_json::Value, f: &mut Findings) {
             Ok(r) => check_build_record(&r, f, at),
             Err(e) => f.err(format!("{at}: not a valid {BUILD_RECORD}: {e}")),
         },
-        Some(VERIFICATION_MANIFEST) => match serde_json::from_value::<VerificationManifest>(v.clone()) {
-            Ok(m) => {
-                for r in &m.consumer_runs {
-                    if !OUTCOMES.contains(&r.outcome.as_str()) {
-                        f.err(format!("{at}: consumer run {} outcome {} is not one of {OUTCOMES:?}", r.test, r.outcome));
+        Some(VERIFICATION_MANIFEST) => {
+            match serde_json::from_value::<VerificationManifest>(v.clone()) {
+                Ok(m) => {
+                    for r in &m.consumer_runs {
+                        if !OUTCOMES.contains(&r.outcome.as_str()) {
+                            f.err(format!(
+                                "{at}: consumer run {} outcome {} is not one of {OUTCOMES:?}",
+                                r.test, r.outcome
+                            ));
+                        }
+                    }
+                    for h in [&m.harness_health.pre, &m.harness_health.post] {
+                        if !HEALTH.contains(&h.as_str()) {
+                            f.err(format!("{at}: harness health {h} is not one of {HEALTH:?}"));
+                        }
+                    }
+                    if m.harness_health.pre != "Healthy" || m.harness_health.post != "Healthy" {
+                        f.warn(format!("{at}: harness not healthy before and after: its runs are NO DATA (INV-WS-24)"));
+                    }
+                    for x in &m.falsification {
+                        if !["BrokenDouble", "DeliberateOmission", "KnownInvalid"]
+                            .contains(&x.method.as_str())
+                        {
+                            f.err(format!("{at}: falsification method {}", x.method));
+                        }
+                        if !x.detected {
+                            f.err(format!(
+                                "{at}: falsification of {} was not detected: the check cannot fail",
+                                x.assertion
+                            ));
+                        }
+                    }
+                    if m.seams_touched.iter().any(|s| !s.starts_with("SEAM-")) {
+                        f.err(format!("{at}: seams_touched must be SEAM-NN IDs"));
                     }
                 }
-                for h in [&m.harness_health.pre, &m.harness_health.post] {
-                    if !HEALTH.contains(&h.as_str()) {
-                        f.err(format!("{at}: harness health {h} is not one of {HEALTH:?}"));
-                    }
-                }
-                if m.harness_health.pre != "Healthy" || m.harness_health.post != "Healthy" {
-                    f.warn(format!("{at}: harness not healthy before and after: its runs are NO DATA (INV-WS-24)"));
-                }
-                for x in &m.falsification {
-                    if !["BrokenDouble", "DeliberateOmission", "KnownInvalid"].contains(&x.method.as_str()) {
-                        f.err(format!("{at}: falsification method {}", x.method));
-                    }
-                    if !x.detected {
-                        f.err(format!("{at}: falsification of {} was not detected: the check cannot fail", x.assertion));
-                    }
-                }
-                if m.seams_touched.iter().any(|s| !s.starts_with("SEAM-")) {
-                    f.err(format!("{at}: seams_touched must be SEAM-NN IDs"));
+                Err(e) => f.err(format!("{at}: not a valid {VERIFICATION_MANIFEST}: {e}")),
+            }
+        }
+        // SEAM-01 INV-WS-26: the §3.20 classification rules (nv-stx-testkit::evidence) decide whether a run record is valid.
+        Some(RUN_RECORD) => match nv_stx_testkit::evidence::parse(v) {
+            Ok(r) => {
+                let verdict = nv_stx_testkit::evidence::validate(&r);
+                for e in verdict.errors {
+                    f.err(format!("{at}: {e}"));
                 }
             }
-            Err(e) => f.err(format!("{at}: not a valid {VERIFICATION_MANIFEST}: {e}")),
+            Err(e) => f.err(format!("{at}: {e}")),
         },
-        Some(RUN_RECORD) => f.err(format!(
-            "{at}: {RUN_RECORD} records are validated by the WP-M0-03 task 1 evidence contract, which has not landed; rejected"
+        Some(other) => f.err(format!(
+            "CT-WS-40: {at}: unknown schema `{other}`; rejected, never read as another major"
         )),
-        Some(other) => f.err(format!("CT-WS-40: {at}: unknown schema `{other}`; rejected, never read as another major")),
     }
 }
 
@@ -456,6 +475,13 @@ mod tests {
             errs(&ws_fixture("build-record.valid.json"))
         );
         assert!(errs(&ws_fixture("build-record.unknown-schema.json")).has("unknown schema"));
+        assert!(
+            errs(&fixture("run-record.valid.json")).ok(),
+            "{:?}",
+            errs(&fixture("run-record.valid.json"))
+        );
+        assert!(errs(&fixture("run-record.unknown-schema.json")).has("unknown schema"));
+        assert!(errs(&fixture("run-record.missing-schema.json")).has("no `schema`"));
     }
 
     #[test]
@@ -502,9 +528,41 @@ mod tests {
         assert!(!f.ok(), "another schema ID is not covered");
     }
 
+    /// The SEAM-01 owner's #47 reproduction through `evidence validate`: healthy probes, the expected guard reached and
+    /// one failed positive assertion. ProductFailure is accepted; HarnessFailure and Unsupported are rejected.
     #[test]
-    fn run_records_fail_closed_until_wp_m0_03() {
-        assert!(errs(&serde_json::json!({"schema": RUN_RECORD})).has("WP-M0-03"));
+    fn ct_ws_15_product_failure_not_relabelled_through_xtask() {
+        let rec = |outcome: &str| {
+            let mut v = fixture("run-record.valid.json");
+            v["assertions"].as_array_mut().unwrap().push(
+                serde_json::json!({"id": "a-extra", "polarity": "positive", "passed": false}),
+            );
+            v["outcome"] = serde_json::json!(outcome);
+            v
+        };
+        assert!(
+            errs(&rec("ProductFailure")).ok(),
+            "{:?}",
+            errs(&rec("ProductFailure"))
+        );
+        assert!(errs(&rec("HarnessFailure")).has("never relabelled"));
+        assert!(errs(&rec("Unsupported")).has("absent capability"));
+    }
+
+    #[test]
+    fn ct_ws_15_run_record_validated_by_testkit() {
+        assert!(
+            errs(&serde_json::json!({"schema": RUN_RECORD})).has("not a valid"),
+            "a bare ID is rejected"
+        );
+        let mut v = fixture("run-record.valid.json");
+        v["health_post"] = serde_json::json!([]);
+        assert!(
+            errs(&v).has("NoData"),
+            "Pass without post-health is rejected through xtask"
+        );
+        v["outcome"] = serde_json::json!("NoData");
+        assert!(errs(&v).ok(), "the same record as NoData is accepted");
     }
 
     #[test]

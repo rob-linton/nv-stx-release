@@ -1,0 +1,17 @@
+{
+  "run_id": "fixture-missing-schema",
+  "ct_ids": ["CT-WS-40"],
+  "level": "unit",
+  "outcome": "Pass",
+  "source_revision": "ec61958444a706acdff8439b87792cfbe792bdf3",
+  "artifacts": [],
+  "dev_limitations": [],
+  "topology": [],
+  "health_pre": [{ "name": "builder", "result": { "status": "Healthy" } }],
+  "health_post": [{ "name": "builder", "result": { "status": "Healthy" } }],
+  "fixtures": [],
+  "assertions": [{ "id": "a-1", "polarity": "positive", "passed": true }],
+  "raw_results": [],
+  "secrets_removed": true,
+  "driver_clock": { "started_utc": "2026-11-01T10:00:00Z", "ended_utc": "2026-11-01T10:00:01Z" }
+}

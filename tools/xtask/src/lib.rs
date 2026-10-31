@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.3";
 
 pub mod ci;
 pub mod codegen;

@@ -1,0 +1,1235 @@
+//! Evidence contract: the run record `nv-stx.evidence.run.v1`, the five outcomes and the classification rules of
+//! SEAM-01 §3.20 (WP-M0-03 task 1). `schemas/evidence/run-record.v1.schema.json` documents the same shape;
+//! [`validate`] is the normative checker that `cargo xtask evidence validate` runs on every committed record.
+//!
+//! A record states the outcome the harness recorded. [`validate`] rejects a record whose outcome the rules do not
+//! permit (for example `Pass` with an unhealthy probe), so a contaminated run can never be committed as evidence.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::future::Future;
+
+/// Schema ID of a run record.
+pub const RUN_RECORD: &str = "nv-stx.evidence.run.v1";
+
+/// Registered `dev_limitations` strings (SEAM-01 §3.20 vocabulary; append-only).
+pub const DEV_LIMITATIONS: &[&str] = &[
+    "single-card",
+    "no-bf4",
+    "data-disk-nvme-of-host-exported",
+    "port-to-port-loopback",
+    "clock-set-from-host",
+    "thermal-guarded",
+    "colocated-processes",
+    "unsigned-development",
+    "debug-build",
+    "doca-3.0.0058-dev-only",
+    "doca-3.5.0098-dev-only",
+    "host-attached-unqualified-client",
+    "emmc-dev-flush-smoke",
+    "development-mode",
+    "bf3-profile-unqualified",
+    "kms-custody-colocated-dev",
+    "single-member-tikv",
+];
+
+/// Registered run `labels` (SEAM-01 §3.20 vocabulary; append-only).
+pub const LABELS: &[&str] = &["throttled"];
+
+/// The five reported outcome classes (SEAM-01 §3.20; INV-WS-26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Outcome {
+    /// Every assertion held on a healthy harness.
+    Pass,
+    /// The system under test violated its contract; never relabelled (MVP §18 L1289).
+    ProductFailure,
+    /// The driver, a fixture or the harness environment failed; NO DATA weight (OD-WS-17 default (a)).
+    HarnessFailure,
+    /// The capability or hardware is not present; never a pass.
+    Unsupported,
+    /// A pre/post health gate failed, or the intended guard or path was not reached.
+    NoData,
+}
+
+impl Outcome {
+    /// True for the two classes with NO DATA weight (SEAM-01 OD-WS-17 default (a)).
+    pub fn is_no_data_weight(self) -> bool {
+        matches!(self, Outcome::NoData | Outcome::HarnessFailure)
+    }
+}
+
+/// Test level (brief §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Level {
+    /// Host unit test.
+    Unit,
+    /// Byte-level golden fixture.
+    GoldenFixture,
+    /// One physical card.
+    RealCard,
+    /// More than one physical card.
+    MultiCard,
+}
+
+/// Assertion polarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Polarity {
+    /// The operation must succeed with real content.
+    Positive,
+    /// The operation must be refused by its guard.
+    Negative,
+}
+
+/// Pairing of a negative assertion with its positive (MVP §18 L1286, L1291; INV-WS-43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pairing {
+    /// Denied versus permitted on the same fixture.
+    DeniedVsPermittedSameFixture,
+    /// Expired or revoked versus valid credential or lease.
+    ExpiredOrRevokedVsValid,
+    /// Injected corruption or failure versus an intact round trip.
+    InjectedFailureVsIntactRoundTrip,
+}
+
+/// How a negative assertion was shown able to fail (never by disabling production security).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Falsification {
+    /// A deliberately broken test double.
+    BrokenDouble,
+    /// A deliberate omission of the guarded input.
+    DeliberateOmission,
+    /// A known-invalid input.
+    KnownInvalid,
+}
+
+/// Result of one health probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", deny_unknown_fields)]
+pub enum ProbeResult {
+    /// The probe passed. An empty struct variant, not a unit variant, so `deny_unknown_fields` also rejects
+    /// `{"status": "Healthy", "reason": ...}` (serde does not check extra fields on internally tagged unit variants).
+    Healthy {},
+    /// The probe ran and found a problem.
+    Unhealthy {
+        /// What was wrong.
+        reason: String,
+    },
+    /// The probe could not reach its target.
+    Unreachable {
+        /// The transport that failed.
+        transport: String,
+    },
+}
+
+/// A named probe result in `health_pre` / `health_post`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeRecord {
+    /// Probe name (for example `card-ssh`, `clock-offset`, `boot-nvme-present`).
+    pub name: String,
+    /// Its result.
+    pub result: ProbeResult,
+}
+
+/// A health probe run before and after every trusted run (INV-WS-24).
+pub trait HealthProbe: Send + Sync {
+    /// Stable probe name, recorded in [`ProbeRecord::name`].
+    fn name(&self) -> &'static str;
+    /// Runs the probe.
+    fn probe(&self) -> impl Future<Output = ProbeResult> + Send;
+}
+
+/// An artifact the run used, from its build record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRef {
+    /// Artifact name.
+    pub name: String,
+    /// SHA-256 of the artifact.
+    pub sha256: String,
+    /// GNU build-id, when the artifact is an ELF file.
+    #[serde(default)]
+    pub build_id: Option<String>,
+}
+
+/// The target the run executed on; only observed values are recorded.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetProfile {
+    /// Card model (for example `BF3 B3220`).
+    #[serde(default)]
+    pub card_model: Option<String>,
+    /// Part number.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// NIC firmware.
+    #[serde(default)]
+    pub firmware: Option<String>,
+    /// BSP version.
+    #[serde(default)]
+    pub bsp: Option<String>,
+    /// DOCA version.
+    #[serde(default)]
+    pub doca: Option<String>,
+    /// Kernel release.
+    #[serde(default)]
+    pub kernel: Option<String>,
+    /// glibc version.
+    #[serde(default)]
+    pub glibc: Option<String>,
+    /// Page size in bytes.
+    #[serde(default)]
+    pub page_size: Option<u32>,
+    /// Node ID, once enrolled.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Mode (`production`, `development`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Mode epoch.
+    #[serde(default)]
+    pub mode_epoch: Option<u64>,
+}
+
+/// One card or node actually used (CPD §6 L267).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRef {
+    /// Card identity (for example `fsp01-bf3`).
+    pub card: String,
+    /// Role it played.
+    pub role: String,
+    /// Fabric or link used, when any.
+    #[serde(default)]
+    pub fabric: Option<String>,
+}
+
+/// A fixture identity and seed (MVP §18 L1289).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureRef {
+    /// Fixture identity.
+    pub id: String,
+    /// Seed, when the fixture is generated.
+    #[serde(default)]
+    pub seed: Option<String>,
+}
+
+/// A raw result kept in the repository (Git LFS above 1 MiB, OD-WS-10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobRef {
+    /// Repository path.
+    pub path: String,
+    /// SHA-256 of the file.
+    pub sha256: String,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// Run start and end on the driver host, RFC 3339 UTC (`...Z`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timestamps {
+    /// Start.
+    pub started_utc: String,
+    /// End.
+    pub ended_utc: String,
+}
+
+/// The card clock, recorded with its sync state and never trusted for ordering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardClock {
+    /// Card minus driver, in seconds.
+    pub offset_s: f64,
+    /// Sync state (for example `set-from-host`, `ntp`, `unsynchronised`).
+    pub sync: String,
+}
+
+/// A fault-injection run (MVP §18 L1289; INV-WS-43).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultRecord {
+    /// The injected fault.
+    pub fault: String,
+    /// ID of the passing positive assertion that reached the intended path before the fault.
+    pub positive_precheck: String,
+}
+
+/// One assertion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionRecord {
+    /// Assertion ID, unique in the record.
+    pub id: String,
+    /// Positive or negative.
+    pub polarity: Polarity,
+    /// Required when negative.
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
+    /// ID of the paired positive; required when negative.
+    #[serde(default)]
+    pub paired_positive: Option<String>,
+    /// The guard that must reject (SEAM-20 error detail); required when negative.
+    #[serde(default)]
+    pub expected_guard: Option<String>,
+    /// The guard that actually rejected; `None` for an empty response.
+    #[serde(default)]
+    pub observed_guard: Option<String>,
+    /// Falsification step; required when negative.
+    #[serde(default)]
+    pub falsified_by: Option<Falsification>,
+    /// The assertion held.
+    pub passed: bool,
+}
+
+/// `nv-stx.evidence.run.v1` (SEAM-01 §3.20).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRecord {
+    /// Schema ID, always [`RUN_RECORD`].
+    pub schema: String,
+    /// Run identifier.
+    pub run_id: String,
+    /// CT IDs this run covers.
+    pub ct_ids: Vec<String>,
+    /// Test level.
+    pub level: Level,
+    /// Recorded outcome.
+    pub outcome: Outcome,
+    /// Git commit of the source under test (40 lower-case hex).
+    pub source_revision: String,
+    /// Artifacts used.
+    pub artifacts: Vec<ArtifactRef>,
+    /// Target profile, for card runs.
+    #[serde(default)]
+    pub target: Option<TargetProfile>,
+    /// Registered development limitations.
+    pub dev_limitations: Vec<String>,
+    /// Registered run labels (`throttled`).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Cards, roles and fabric actually used.
+    pub topology: Vec<NodeRef>,
+    /// Probes before the run.
+    pub health_pre: Vec<ProbeRecord>,
+    /// Probes after the run.
+    pub health_post: Vec<ProbeRecord>,
+    /// Fixture identities and seeds.
+    pub fixtures: Vec<FixtureRef>,
+    /// Fault injection, when the run is a fault test.
+    #[serde(default)]
+    pub fault_injection: Option<FaultRecord>,
+    /// Assertions.
+    pub assertions: Vec<AssertionRecord>,
+    /// Raw results in the repository.
+    pub raw_results: Vec<BlobRef>,
+    /// The record and its blobs carry no secrets.
+    pub secrets_removed: bool,
+    /// Start and end on the driver clock.
+    pub driver_clock: Timestamps,
+    /// Card clock, for card runs.
+    #[serde(default)]
+    pub card_clock: Option<CardClock>,
+    /// The driver or fixture failure behind a `HarnessFailure` outcome (§3.20 "Unavailable test driver or missing
+    /// fixture"); required for `HarnessFailure` unless a probe or guard already makes the run NoData.
+    #[serde(default)]
+    pub harness_failure: Option<String>,
+}
+
+/// Result of [`validate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// Reasons the record is invalid. Empty means it may be committed.
+    pub errors: Vec<String>,
+    /// Rules that make the run NO DATA whatever its assertions say.
+    pub no_data_reasons: Vec<String>,
+}
+
+impl Verdict {
+    /// True when the record has no errors.
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Parses a JSON value as a run record; the `schema` ID must be [`RUN_RECORD`].
+pub fn parse(v: &serde_json::Value) -> Result<RunRecord, String> {
+    match v.get("schema").and_then(|s| s.as_str()) {
+        Some(RUN_RECORD) => {}
+        Some(other) => return Err(format!("schema `{other}` is not {RUN_RECORD}")),
+        None => return Err("no `schema` ID".to_owned()),
+    }
+    serde_json::from_value::<RunRecord>(v.clone())
+        .map_err(|e| format!("not a valid {RUN_RECORD}: {e}"))
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `CT-<CODE>-<NN>`: an upper-case alphanumeric code and at least two digits.
+fn is_ct_id(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let (Some("CT"), Some(code), Some(num), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && num.len() >= 2
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// RFC 3339 UTC in the form `YYYY-MM-DDTHH:MM:SS[.frac]Z`, so lexical order is time order.
+fn is_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[b.len() - 1] != b'Z' {
+        return false;
+    }
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let frac_ok = b.len() == 20 || (b[19] == b'.' && b.len() > 21 && digits(20..b.len() - 1));
+    digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'T'
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19)
+        && frac_ok
+}
+
+/// Applies the SEAM-01 §3.20 classification rules to a parsed record.
+pub fn validate(r: &RunRecord) -> Verdict {
+    let mut v = Verdict::default();
+    let mut err = |m: String| v.errors.push(m);
+    let mut no_data = Vec::new();
+
+    // Field syntax.
+    if r.schema != RUN_RECORD {
+        err(format!("schema `{}` is not {RUN_RECORD}", r.schema));
+    }
+    if r.run_id.trim().is_empty() {
+        err("run_id is empty".to_owned());
+    }
+    if r.ct_ids.is_empty() {
+        err("ct_ids is empty: a run record names the CTs it covers".to_owned());
+    }
+    for id in &r.ct_ids {
+        if !is_ct_id(id) {
+            err(format!("ct_id `{id}` is not CT-<CODE>-<NN>"));
+        }
+    }
+    if !is_hex(&r.source_revision, 40) {
+        err("source_revision is not a 40-character lower-case git SHA".to_owned());
+    }
+    for a in &r.artifacts {
+        if !is_hex(&a.sha256, 64) {
+            err(format!(
+                "artifact {}: sha256 is not lower-case SHA-256",
+                a.name
+            ));
+        }
+    }
+    for b in &r.raw_results {
+        if !is_hex(&b.sha256, 64) {
+            err(format!(
+                "raw_result {}: sha256 is not lower-case SHA-256",
+                b.path
+            ));
+        }
+        if b.path.starts_with('/') || b.path.split('/').any(|c| c == "..") {
+            err(format!(
+                "raw_result {}: not a repository-relative path",
+                b.path
+            ));
+        }
+    }
+    if !is_utc(&r.driver_clock.started_utc) || !is_utc(&r.driver_clock.ended_utc) {
+        err("driver_clock times are not RFC 3339 UTC (YYYY-MM-DDTHH:MM:SS[.frac]Z)".to_owned());
+    } else if r.driver_clock.started_utc > r.driver_clock.ended_utc {
+        err("driver_clock.started_utc is after ended_utc".to_owned());
+    }
+
+    // Vocabularies, exact strings (SEAM-01 §3.20 registered vocabularies).
+    for d in &r.dev_limitations {
+        if !DEV_LIMITATIONS.contains(&d.as_str()) {
+            err(format!(
+                "dev_limitation `{d}` is not in the registered vocabulary"
+            ));
+        }
+    }
+    for l in &r.labels {
+        if !LABELS.contains(&l.as_str()) {
+            err(format!("label `{l}` is not in the registered vocabulary"));
+        }
+    }
+
+    // A committed record carries no secrets (CPD §6 L267).
+    if !r.secrets_removed {
+        err("secrets_removed is false: a record with secrets is never evidence".to_owned());
+    }
+
+    // SEAM-01 INV-WS-24: health before and after; a missing or unhealthy probe makes the run NoData.
+    if r.health_pre.is_empty() {
+        no_data.push("no pre-run health probe was recorded".to_owned());
+    }
+    if r.health_post.is_empty() {
+        no_data.push("no post-run health probe was recorded".to_owned());
+    }
+    for (when, list) in [("pre", &r.health_pre), ("post", &r.health_post)] {
+        for p in list {
+            if !matches!(p.result, ProbeResult::Healthy {}) {
+                no_data.push(format!("{when}-run probe {} is not Healthy", p.name));
+            }
+        }
+    }
+
+    // Assertions.
+    let mut ids = BTreeSet::new();
+    for a in &r.assertions {
+        if !ids.insert(a.id.as_str()) {
+            err(format!("assertion id {} is not unique", a.id));
+        }
+    }
+    let find = |id: &str| r.assertions.iter().find(|a| a.id == id);
+    for a in r
+        .assertions
+        .iter()
+        .filter(|a| a.polarity == Polarity::Negative)
+    {
+        // SEAM-01 INV-WS-25: paired positive, expected guard and falsification for every negative.
+        match (&a.pairing, &a.paired_positive) {
+            (Some(_), Some(p)) => match find(p) {
+                Some(pos) if pos.polarity == Polarity::Positive && pos.passed => {}
+                Some(pos) if pos.polarity != Polarity::Positive => {
+                    err(format!(
+                        "negative {}: paired_positive {p} is not a positive assertion",
+                        a.id
+                    ));
+                }
+                Some(_) => err(format!(
+                    "negative {}: paired positive {p} did not pass",
+                    a.id
+                )),
+                None => err(format!(
+                    "negative {}: paired_positive {p} names no assertion",
+                    a.id
+                )),
+            },
+            _ => err(format!(
+                "negative {}: no pairing or paired_positive (INV-WS-25)",
+                a.id
+            )),
+        }
+        // SEAM-01 INV-WS-43: an injected-failure pairing belongs to a fault-injection run.
+        if a.pairing == Some(Pairing::InjectedFailureVsIntactRoundTrip)
+            && r.fault_injection.is_none()
+        {
+            err(format!(
+                "negative {}: InjectedFailureVsIntactRoundTrip pairing on a run without fault_injection",
+                a.id
+            ));
+        }
+        if a.falsified_by.is_none() {
+            err(format!(
+                "negative {}: no falsified_by step (INV-WS-25)",
+                a.id
+            ));
+        }
+        match (&a.expected_guard, &a.observed_guard) {
+            (None, _) => no_data.push(format!(
+                "negative {}: no expected_guard, so the guard is unproven",
+                a.id
+            )),
+            (Some(_), None) => {
+                no_data.push(format!(
+                    "negative {}: empty response, the expected guard was not reached",
+                    a.id
+                ));
+            }
+            (Some(e), Some(o)) if e != o => {
+                no_data.push(format!(
+                    "negative {}: rejected by {o}, not by the expected guard {e}",
+                    a.id
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // SEAM-01 INV-WS-43: a fault run needs a passing positive precheck on the intended path first.
+    if let Some(f) = &r.fault_injection {
+        match find(&f.positive_precheck) {
+            Some(a) if a.polarity == Polarity::Positive && a.passed => {}
+            _ => no_data.push(format!(
+                "fault run without a passing positive precheck ({} is absent, negative or failed)",
+                f.positive_precheck
+            )),
+        }
+    }
+
+    // The `throttled` label is not a NoData reason: a throttled run keeps whatever outcome its assertions give (D25,
+    // "otherwise keep going"); it is only excluded from statistics (`statistics_eligible`, M0 F90). A run that a
+    // pull-back stopped is NoData through its post-run guard probe, not through the label.
+    if let Some(h) = &r.harness_failure {
+        if h.trim().is_empty() {
+            err("harness_failure is empty: name the driver or fixture failure".to_owned());
+        }
+        if r.outcome != Outcome::HarnessFailure {
+            err(format!(
+                "harness_failure is set but the outcome is {:?}, not HarnessFailure",
+                r.outcome
+            ));
+        }
+    }
+
+    // SEAM-01 INV-WS-26 OD-WS-17: the recorded outcome must be one the rules permit.
+    if !no_data.is_empty() && !r.outcome.is_no_data_weight() {
+        err(format!(
+            "outcome {:?} is not permitted: the run is NoData because {}",
+            r.outcome,
+            no_data.join("; ")
+        ));
+    }
+    match r.outcome {
+        Outcome::Pass if r.assertions.is_empty() => {
+            err("Pass with no assertion is vacuous".to_owned())
+        }
+        Outcome::Pass if r.assertions.iter().any(|a| !a.passed) => {
+            err("Pass with a failed assertion".to_owned());
+        }
+        Outcome::ProductFailure
+            if r.fault_injection.is_none() && r.assertions.iter().all(|a| a.passed) =>
+        {
+            err("ProductFailure with no failed assertion and no fault injection".to_owned());
+        }
+        _ => {}
+    }
+    // SEAM-01 INV-WS-26: a product failure is never relabelled (MVP §18 L1289; CHECK L78). On a healthy run with
+    // every guard reached, a failed assertion permits only ProductFailure; NO DATA weight needs a recorded reason.
+    let failed = r.assertions.iter().any(|a| !a.passed);
+    match r.outcome {
+        Outcome::NoData if no_data.is_empty() => err(
+            "NoData with no NoData reason: the probes were healthy and every guard was reached, so the run is \
+             Pass, ProductFailure, HarnessFailure (with harness_failure) or Unsupported"
+                .to_owned(),
+        ),
+        Outcome::HarnessFailure if no_data.is_empty() && failed => err(
+            "HarnessFailure on a healthy run with a failed assertion: a product failure is never relabelled"
+                .to_owned(),
+        ),
+        Outcome::HarnessFailure if no_data.is_empty() && r.harness_failure.is_none() => err(
+            "HarnessFailure with no recorded cause: set harness_failure or record the unhealthy probe".to_owned(),
+        ),
+        Outcome::Unsupported if failed => err(
+            "Unsupported with a failed assertion: an absent capability never fails an assertion; this is a \
+             ProductFailure"
+                .to_owned(),
+        ),
+        _ => {}
+    }
+    v.no_data_reasons = no_data;
+    v
+}
+
+/// SEAM-01 §3.20 rows 7-8: whether a valid record satisfies a CT of `required` level. Only a `Pass` satisfies; a
+/// real-card CT needs a real-card or multi-card record, and a multi-card CT needs a multi-card record over at least
+/// two distinct cards.
+pub fn satisfies(r: &RunRecord, required: Level) -> bool {
+    if r.outcome != Outcome::Pass || !validate(r).is_valid() {
+        return false;
+    }
+    let cards: BTreeSet<&str> = r.topology.iter().map(|n| n.card.as_str()).collect();
+    match required {
+        Level::Unit => true,
+        Level::GoldenFixture => r.level != Level::Unit,
+        Level::RealCard => {
+            matches!(r.level, Level::RealCard | Level::MultiCard) && !cards.is_empty()
+        }
+        Level::MultiCard => r.level == Level::MultiCard && cards.len() >= 2,
+    }
+}
+
+/// SEAM-01 §3.20 `labels` row (M0 F90): whether a record may contribute to a fit, footprint or performance
+/// statistic. Only a valid `Pass` without the `throttled` label qualifies. A throttled run keeps its functional
+/// outcome (a throttled `Pass` still satisfies its CT) but never enters a statistic. Every statistic producer (the
+/// `benchmark.v1` tooling, WP-M0-03 part C) filters through this function.
+pub fn statistics_eligible(r: &RunRecord) -> bool {
+    r.outcome == Outcome::Pass
+        && !r.labels.iter().any(|l| l == "throttled")
+        && validate(r).is_valid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    fn fixture(name: &str) -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/evidence/fixtures")
+            .join(name);
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+    fn valid() -> Value {
+        fixture("run-record.valid.json")
+    }
+    fn verdict(v: &Value) -> Verdict {
+        validate(&parse(v).unwrap())
+    }
+    fn has(v: &Verdict, needle: &str) -> bool {
+        v.errors.iter().any(|e| e.contains(needle))
+    }
+
+    #[test]
+    fn ct_ws_15_valid_record_is_pass() {
+        let v = verdict(&valid());
+        assert!(v.is_valid(), "{v:?}");
+        assert!(v.no_data_reasons.is_empty(), "{v:?}");
+        assert_eq!(parse(&valid()).unwrap().outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn ct_ws_15_missing_post_health_is_nodata() {
+        let mut r = valid();
+        r["health_post"] = json!([]);
+        assert!(
+            has(&verdict(&r), "no post-run health probe"),
+            "Pass without post-health is rejected"
+        );
+        r["outcome"] = json!("NoData");
+        assert!(
+            verdict(&r).is_valid(),
+            "the same record recorded as NoData is accepted"
+        );
+    }
+
+    #[test]
+    fn ct_ws_15_unhealthy_probe_forces_nodata() {
+        let mut r = valid();
+        r["health_pre"][0]["result"] = json!({"status": "Unhealthy", "reason": "clock offset 9 s"});
+        assert!(has(&verdict(&r), "is not Healthy"));
+        for o in ["ProductFailure", "Unsupported"] {
+            r["outcome"] = json!(o);
+            assert!(
+                !verdict(&r).is_valid(),
+                "{o} is not permitted on an unhealthy harness"
+            );
+        }
+        for o in ["NoData", "HarnessFailure"] {
+            r["outcome"] = json!(o);
+            assert!(
+                verdict(&r).is_valid(),
+                "{o} carries NO DATA weight and is accepted"
+            );
+        }
+        let mut r = valid();
+        r["health_post"][0]["result"] = json!({"status": "Unreachable", "transport": "ssh"});
+        assert!(has(&verdict(&r), "post-run probe"));
+    }
+
+    #[test]
+    fn ct_ws_15_negative_without_pair_rejected() {
+        for field in ["pairing", "paired_positive"] {
+            let mut r = valid();
+            r["assertions"][1][field] = Value::Null;
+            assert!(
+                has(&verdict(&r), "no pairing or paired_positive"),
+                "{field}"
+            );
+        }
+        let mut r = valid();
+        r["assertions"][1]["paired_positive"] = json!("nope");
+        assert!(has(&verdict(&r), "names no assertion"));
+        let mut r = valid();
+        r["assertions"][0]["passed"] = json!(false);
+        r["outcome"] = json!("ProductFailure");
+        assert!(
+            has(&verdict(&r), "did not pass"),
+            "a negative whose positive failed is rejected"
+        );
+        let mut r = valid();
+        r["assertions"][1]["paired_positive"] = json!("a-denied");
+        assert!(has(&verdict(&r), "is not a positive assertion"));
+    }
+
+    #[test]
+    fn ct_ws_15_wrong_guard_is_nodata() {
+        let mut r = valid();
+        r["assertions"][1]["observed_guard"] = json!("AUZ_TOKEN_EXPIRED");
+        assert!(has(&verdict(&r), "not by the expected guard"));
+        r["outcome"] = json!("NoData");
+        assert!(verdict(&r).is_valid());
+        let mut r = valid();
+        r["assertions"][1]["observed_guard"] = Value::Null;
+        assert!(has(&verdict(&r), "empty response"));
+        let mut r = valid();
+        r["assertions"][1]["expected_guard"] = Value::Null;
+        assert!(has(&verdict(&r), "no expected_guard"));
+    }
+
+    #[test]
+    fn ct_ws_15_negative_without_falsification_rejected() {
+        let mut r = valid();
+        r["assertions"][1]["falsified_by"] = Value::Null;
+        assert!(has(&verdict(&r), "no falsified_by"));
+        r["outcome"] = json!("NoData");
+        assert!(
+            has(&verdict(&r), "no falsified_by"),
+            "invalid whatever the outcome"
+        );
+    }
+
+    #[test]
+    fn ct_ws_15_vacuous_pass_rejected() {
+        let mut r = valid();
+        r["assertions"] = json!([]);
+        assert!(has(&verdict(&r), "vacuous"));
+        let mut r = valid();
+        r["assertions"][1]["passed"] = json!(false);
+        assert!(has(&verdict(&r), "Pass with a failed assertion"));
+        r["outcome"] = json!("ProductFailure");
+        assert!(
+            verdict(&r).is_valid(),
+            "a failed assertion is a ProductFailure"
+        );
+        let mut r = valid();
+        r["outcome"] = json!("ProductFailure");
+        assert!(has(&verdict(&r), "ProductFailure with no failed assertion"));
+    }
+
+    #[test]
+    fn ct_ws_15_unknown_dev_limitation_rejected() {
+        assert!(
+            verdict(&valid()).is_valid(),
+            "the registered strings in the fixture are accepted"
+        );
+        let mut r = valid();
+        r["dev_limitations"] = json!(["single-card", "single_card"]);
+        assert!(has(
+            &verdict(&r),
+            "`single_card` is not in the registered vocabulary"
+        ));
+    }
+
+    #[test]
+    fn ct_ws_15_unknown_label_rejected() {
+        let mut r = valid();
+        r["labels"] = json!(["throttled"]);
+        assert!(verdict(&r).is_valid(), "{:?}", verdict(&r));
+        r["labels"] = json!(["hot"]);
+        assert!(has(&verdict(&r), "label `hot`"));
+    }
+
+    #[test]
+    fn ct_ws_15_throttled_functional_pass_stays_pass() {
+        // PRESERVE: a throttled functional run keeps its Pass and the label (D25 "otherwise keep going"; M0 F90).
+        let mut r = valid();
+        r["labels"] = json!(["throttled"]);
+        let v = verdict(&r);
+        assert!(v.is_valid() && v.no_data_reasons.is_empty(), "{v:?}");
+        let rec = parse(&r).unwrap();
+        assert_eq!(rec.outcome, Outcome::Pass);
+        assert_eq!(rec.labels, vec!["throttled".to_owned()]);
+        assert!(
+            satisfies(&rec, Level::RealCard),
+            "a throttled Pass still satisfies its CT"
+        );
+        // DENY: the label is not a NoData reason, so NoData on this otherwise healthy record is rejected.
+        r["outcome"] = json!("NoData");
+        assert!(has(&verdict(&r), "NoData with no NoData reason"));
+    }
+
+    #[test]
+    fn ct_ws_15_throttled_run_excluded_from_statistics() {
+        let clean = parse(&valid()).unwrap();
+        assert!(
+            statistics_eligible(&clean),
+            "PRESERVE: an unthrottled Pass enters statistics"
+        );
+        let mut t = valid();
+        t["labels"] = json!(["throttled"]);
+        assert!(
+            !statistics_eligible(&parse(&t).unwrap()),
+            "DENY: a throttled sample is excluded"
+        );
+        let pf = parse(&healthy_with_failed_assertion("ProductFailure")).unwrap();
+        assert!(
+            !statistics_eligible(&pf),
+            "a ProductFailure is not a sample"
+        );
+        let mut nd = valid();
+        nd["outcome"] = json!("NoData");
+        nd["health_post"][0]["result"] = json!({"status": "Unreachable", "transport": "ssh"});
+        assert!(
+            !statistics_eligible(&parse(&nd).unwrap()),
+            "NoData is not a sample"
+        );
+        let mut bad = valid();
+        bad["secrets_removed"] = json!(false);
+        assert!(
+            !statistics_eligible(&parse(&bad).unwrap()),
+            "an invalid record is not a sample"
+        );
+    }
+
+    /// The valid fixture plus one failed positive assertion: healthy probes, the expected guard reached and the
+    /// paired positive still passing, so only the relabelling rule decides (the SEAM-01 owner's reproduction on #47).
+    fn healthy_with_failed_assertion(outcome: &str) -> Value {
+        let mut r = valid();
+        r["assertions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "a-extra", "polarity": "positive", "passed": false}));
+        r["outcome"] = json!(outcome);
+        r
+    }
+
+    #[test]
+    fn ct_ws_15_failed_assertion_never_relabelled() {
+        // PRESERVE: the product failure is accepted as ProductFailure.
+        let v = verdict(&healthy_with_failed_assertion("ProductFailure"));
+        assert!(v.is_valid(), "{v:?}");
+        // DENY: the same record under any other outcome is rejected.
+        assert!(has(
+            &verdict(&healthy_with_failed_assertion("HarnessFailure")),
+            "never relabelled"
+        ));
+        assert!(has(
+            &verdict(&healthy_with_failed_assertion("Unsupported")),
+            "an absent capability never fails an assertion"
+        ));
+        assert!(has(
+            &verdict(&healthy_with_failed_assertion("NoData")),
+            "NoData with no NoData reason"
+        ));
+        assert!(has(
+            &verdict(&healthy_with_failed_assertion("Pass")),
+            "Pass with a failed assertion"
+        ));
+        // A harness_failure string does not launder it either.
+        let mut r = healthy_with_failed_assertion("HarnessFailure");
+        r["harness_failure"] = json!("driver lost its SSH channel");
+        assert!(has(&verdict(&r), "never relabelled"));
+    }
+
+    #[test]
+    fn ct_ws_15_harness_failure_needs_cause() {
+        let mut r = valid();
+        r["outcome"] = json!("HarnessFailure");
+        assert!(has(&verdict(&r), "no recorded cause"), "DENY: no cause");
+        r["harness_failure"] = json!("driver lost its SSH channel");
+        assert!(verdict(&r).is_valid(), "PRESERVE: named cause");
+        r["harness_failure"] = json!("  ");
+        assert!(has(&verdict(&r), "harness_failure is empty"));
+        let mut r = valid();
+        r["outcome"] = json!("HarnessFailure");
+        r["health_post"][0]["result"] = json!({"status": "Unreachable", "transport": "ssh"});
+        assert!(
+            verdict(&r).is_valid(),
+            "PRESERVE: the unhealthy probe is the cause"
+        );
+        let mut r = valid();
+        r["harness_failure"] = json!("fixture missing");
+        assert!(
+            has(&verdict(&r), "not HarnessFailure"),
+            "DENY: cause with outcome Pass"
+        );
+    }
+
+    #[test]
+    fn ct_ws_15_nodata_needs_reason() {
+        let mut r = valid();
+        r["outcome"] = json!("NoData");
+        assert!(has(&verdict(&r), "NoData with no NoData reason"), "DENY");
+        r["health_post"][0]["result"] =
+            json!({"status": "Unhealthy", "reason": "card-guard: PulledBack"});
+        assert!(
+            verdict(&r).is_valid(),
+            "PRESERVE: a run a pull-back stopped is NoData through its post-run guard probe"
+        );
+    }
+
+    fn fault_run() -> Value {
+        let mut r = valid();
+        r["fault_injection"] = json!({"fault": "nvme0 write error on segment flush", "positive_precheck": "a-permitted"});
+        r["assertions"][1]["pairing"] = json!("InjectedFailureVsIntactRoundTrip");
+        r
+    }
+
+    #[test]
+    fn ct_ws_30_fault_without_precheck_is_nodata() {
+        assert!(
+            verdict(&fault_run()).is_valid(),
+            "{:?}",
+            verdict(&fault_run())
+        );
+        let mut r = fault_run();
+        r["fault_injection"]["positive_precheck"] = json!("a-missing");
+        assert!(has(&verdict(&r), "positive precheck"));
+        r["outcome"] = json!("NoData");
+        assert!(verdict(&r).is_valid());
+        let mut r = fault_run();
+        r["fault_injection"]["positive_precheck"] = json!("a-denied");
+        assert!(
+            has(&verdict(&r), "positive precheck"),
+            "a negative assertion is not a precheck"
+        );
+    }
+
+    #[test]
+    fn ct_ws_30_pairing_kind_required() {
+        let mut r = valid();
+        r["assertions"][1]["pairing"] = json!("InjectedFailureVsIntactRoundTrip");
+        assert!(has(&verdict(&r), "without fault_injection"));
+        let mut r = valid();
+        r["assertions"][1]["pairing"] = json!("SomethingElse");
+        assert!(parse(&r).is_err(), "an unknown pairing kind is rejected");
+    }
+
+    #[test]
+    fn secrets_removed_required() {
+        let mut r = valid();
+        r["secrets_removed"] = json!(false);
+        assert!(has(&verdict(&r), "secrets_removed"));
+    }
+
+    #[test]
+    fn field_syntax_rules() {
+        for (ptr, bad, needle) in [
+            ("/source_revision", json!("abc"), "source_revision"),
+            ("/ct_ids", json!(["WS-15"]), "is not CT-"),
+            ("/ct_ids", json!([]), "ct_ids is empty"),
+            ("/run_id", json!(" "), "run_id is empty"),
+            ("/artifacts/0/sha256", json!("ABC"), "sha256"),
+            (
+                "/raw_results/0/path",
+                json!("../outside.json"),
+                "repository-relative",
+            ),
+            (
+                "/driver_clock/ended_utc",
+                json!("2026-11-01 10:00:00"),
+                "RFC 3339",
+            ),
+            (
+                "/driver_clock/ended_utc",
+                json!("2026-10-01T00:00:00Z"),
+                "after ended_utc",
+            ),
+        ] {
+            let mut r = valid();
+            *r.pointer_mut(ptr).unwrap() = bad;
+            assert!(has(&verdict(&r), needle), "{ptr}: {:?}", verdict(&r));
+        }
+    }
+
+    #[test]
+    fn unknown_fields_and_schema_ids_rejected() {
+        let mut r = valid();
+        r["surprise"] = json!(1);
+        assert!(parse(&r).is_err());
+        let mut r = valid();
+        r["assertions"][0]["surprise"] = json!(1);
+        assert!(parse(&r).is_err());
+        let mut r = valid();
+        r["health_pre"][0]["result"] = json!({"status": "Healthy", "reason": "x"});
+        assert!(
+            parse(&r).is_err(),
+            "a Healthy probe carrying extra fields is rejected"
+        );
+        let mut r = valid();
+        r["health_pre"][0]["result"] = json!({"status": "Unhealthy", "reason": "x", "extra": 1});
+        assert!(parse(&r).is_err());
+        assert!(
+            parse(&fixture("run-record.unknown-schema.json"))
+                .unwrap_err()
+                .contains("is not")
+        );
+        assert!(
+            parse(&fixture("run-record.missing-schema.json"))
+                .unwrap_err()
+                .contains("no `schema`")
+        );
+    }
+
+    #[test]
+    fn satisfies_real_and_multi_card_levels() {
+        let r = parse(&valid()).unwrap();
+        assert!(satisfies(&r, Level::RealCard));
+        assert!(
+            !satisfies(&r, Level::MultiCard),
+            "one card never satisfies a multi-card CT"
+        );
+        let mut u = r.clone();
+        u.level = Level::Unit;
+        assert!(
+            !satisfies(&u, Level::RealCard),
+            "a unit record never satisfies a real-card CT"
+        );
+        let mut m = r.clone();
+        m.level = Level::MultiCard;
+        assert!(
+            !satisfies(&m, Level::MultiCard),
+            "multi-card level on one card is not enough"
+        );
+        m.topology.push(NodeRef {
+            card: "lab-bf3-2".into(),
+            role: "storage".into(),
+            fabric: None,
+        });
+        assert!(satisfies(&m, Level::MultiCard));
+        let mut n = r;
+        n.outcome = Outcome::NoData;
+        n.health_post.clear();
+        assert!(!satisfies(&n, Level::RealCard), "only Pass satisfies");
+    }
+
+    /// Collects every object key path of `v` (arrays descend into every element).
+    fn keys(v: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    let p = format!("{at}/{k}");
+                    out.insert(p.clone());
+                    keys(x, &p, out);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    keys(x, &format!("{at}[]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collects every property path the JSON Schema declares, resolving local `$ref`s and the probe-result `oneOf`.
+    fn schema_keys(s: &Value, root: &Value, at: &str, out: &mut BTreeSet<String>) {
+        if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+            let target = root.pointer(r.trim_start_matches('#')).unwrap();
+            return schema_keys(target, root, at, out);
+        }
+        for alt in ["oneOf", "anyOf"] {
+            if let Some(a) = s.get(alt).and_then(Value::as_array) {
+                for x in a {
+                    schema_keys(x, root, at, out);
+                }
+            }
+        }
+        if let Some(p) = s.get("properties").and_then(Value::as_object) {
+            for (k, x) in p {
+                let path = format!("{at}/{k}");
+                out.insert(path.clone());
+                schema_keys(x, root, &path, out);
+            }
+        }
+        if let Some(i) = s.get("items") {
+            schema_keys(i, root, &format!("{at}[]"), out);
+        }
+    }
+
+    fn full_record() -> RunRecord {
+        let mut r = parse(&fault_run()).unwrap();
+        r.labels = vec!["throttled".into()];
+        r.harness_failure = Some("h".into());
+        r.target = Some(TargetProfile {
+            card_model: Some("m".into()),
+            part: Some("p".into()),
+            firmware: Some("f".into()),
+            bsp: Some("b".into()),
+            doca: Some("d".into()),
+            kernel: Some("k".into()),
+            glibc: Some("g".into()),
+            page_size: Some(4096),
+            node_id: Some("n".into()),
+            mode: Some("development".into()),
+            mode_epoch: Some(1),
+        });
+        r.card_clock = Some(CardClock {
+            offset_s: 0.2,
+            sync: "set-from-host".into(),
+        });
+        r.artifacts[0].build_id = Some("ab".into());
+        r.topology[0].fabric = Some("p0-p1".into());
+        r.fixtures[0].seed = Some("1".into());
+        for list in [&mut r.health_pre, &mut r.health_post] {
+            list.push(ProbeRecord {
+                name: "x".into(),
+                result: ProbeResult::Unhealthy { reason: "r".into() },
+            });
+            list.push(ProbeRecord {
+                name: "y".into(),
+                result: ProbeResult::Unreachable {
+                    transport: "t".into(),
+                },
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn schema_file_matches_types() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/evidence/run-record.v1.schema.json");
+        let schema: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let mut from_types = BTreeSet::new();
+        keys(
+            &serde_json::to_value(full_record()).unwrap(),
+            "",
+            &mut from_types,
+        );
+        let mut from_schema = BTreeSet::new();
+        schema_keys(&schema, &schema, "", &mut from_schema);
+        assert_eq!(
+            from_types, from_schema,
+            "the schema's properties equal the serialised record's keys"
+        );
+        let req: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        let optional = [
+            "target",
+            "labels",
+            "fault_injection",
+            "card_clock",
+            "harness_failure",
+        ];
+        let top: BTreeSet<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expect: BTreeSet<&str> = top.into_iter().filter(|k| !optional.contains(k)).collect();
+        assert_eq!(req, expect, "required = every non-optional top-level field");
+        let vocab = |k: &str| -> Vec<String> {
+            schema["properties"][k]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(vocab("dev_limitations"), DEV_LIMITATIONS);
+        assert_eq!(vocab("labels"), LABELS);
+        assert_eq!(schema["properties"]["schema"]["const"], RUN_RECORD);
+    }
+}

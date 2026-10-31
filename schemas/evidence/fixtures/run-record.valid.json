@@ -1,0 +1,37 @@
+{
+  "schema": "nv-stx.evidence.run.v1",
+  "run_id": "fixture-real-card-denied-vs-permitted",
+  "ct_ids": ["CT-AUZ-01"],
+  "level": "real-card",
+  "outcome": "Pass",
+  "source_revision": "ec61958444a706acdff8439b87792cfbe792bdf3",
+  "artifacts": [
+    { "name": "nv-stx-agent", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "build_id": null }
+  ],
+  "target": {
+    "card_model": "BF3 B3220", "firmware": "32.50.1002", "bsp": "4.16.0", "doca": "3.5.0098",
+    "kernel": "6.8.0-1030-bluefield", "glibc": "2.39", "page_size": 4096, "mode": "development"
+  },
+  "dev_limitations": ["single-card", "doca-3.5.0098-dev-only"],
+  "topology": [{ "card": "fsp01-bf3", "role": "combined", "fabric": null }],
+  "health_pre": [
+    { "name": "card-ssh", "result": { "status": "Healthy" } },
+    { "name": "clock-offset", "result": { "status": "Healthy" } }
+  ],
+  "health_post": [{ "name": "card-ssh", "result": { "status": "Healthy" } }],
+  "fixtures": [{ "id": "bucket-pair-a", "seed": "42" }],
+  "assertions": [
+    { "id": "a-permitted", "polarity": "positive", "passed": true },
+    {
+      "id": "a-denied", "polarity": "negative", "pairing": "DeniedVsPermittedSameFixture",
+      "paired_positive": "a-permitted", "expected_guard": "AUZ_ACCESS_DENIED",
+      "observed_guard": "AUZ_ACCESS_DENIED", "falsified_by": "KnownInvalid", "passed": true
+    }
+  ],
+  "raw_results": [
+    { "path": "evidence/runs/fixture/raw.json", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "bytes": 0 }
+  ],
+  "secrets_removed": true,
+  "driver_clock": { "started_utc": "2026-11-01T10:00:00Z", "ended_utc": "2026-11-01T10:05:00.250Z" },
+  "card_clock": { "offset_s": 0.286, "sync": "set-from-host" }
+}

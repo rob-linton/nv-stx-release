@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/evidence/run-record.v1.schema.json",
+  "title": "nv-stx run record v1 (SEAM-01 §3.20)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.3",
+  "description": "One record per trusted test or benchmark run, committed under evidence/runs/ or evidence/benchmarks/. Implemented by nv-stx-testkit::evidence; `cargo xtask evidence validate` is the normative checker and also applies the SEAM-01 §3.20 classification rules, which JSON Schema cannot express: a missing or unhealthy pre/post probe, a negative assertion whose rejection did not come from its expected guard (or an empty response), or a fault run without a passing positive precheck make the run NoData (the `throttled` label does not: a throttled run keeps its outcome and is only excluded from statistics), and a recorded Pass, ProductFailure or Unsupported is then rejected; NoData needs at least one such reason; a failed assertion on a run with none of them permits only ProductFailure (a product failure is never relabelled HarnessFailure, Unsupported or NoData); HarnessFailure needs such a reason or a non-empty `harness_failure`, and `harness_failure` is set only on HarnessFailure records; Unsupported never carries a failed assertion; every negative assertion needs a pairing, a passing paired positive and a falsification step; Pass needs at least one assertion and all passed; ProductFailure needs a failed assertion or a fault injection; secrets_removed must be true. A missing or unknown `schema` ID is rejected (CT-WS-40). Changes to v1 are additive only (optional fields, append-only vocabularies); a breaking change creates run-record.v2 and v1 records stay valid; a committed record is never rewritten (M0 F76).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "ct_ids", "level", "outcome", "source_revision", "artifacts", "dev_limitations", "topology", "health_pre", "health_post", "fixtures", "assertions", "raw_results", "secrets_removed", "driver_clock"],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "opt_string": { "type": ["string", "null"] },
+    "utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
+    "probe": {
+      "type": "object", "additionalProperties": false, "required": ["name", "result"],
+      "properties": {
+        "name": { "type": "string" },
+        "result": {
+          "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["status"],
+              "properties": { "status": { "const": "Healthy" } } },
+            { "type": "object", "additionalProperties": false, "required": ["status", "reason"],
+              "properties": { "status": { "const": "Unhealthy" }, "reason": { "type": "string" } } },
+            { "type": "object", "additionalProperties": false, "required": ["status", "transport"],
+              "properties": { "status": { "const": "Unreachable" }, "transport": { "type": "string" } } }
+          ]
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema": { "const": "nv-stx.evidence.run.v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "ct_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^CT-[A-Z0-9]+-[0-9]{2,}$" } },
+    "level": { "enum": ["unit", "golden-fixture", "real-card", "multi-card"] },
+    "outcome": { "enum": ["Pass", "ProductFailure", "HarnessFailure", "Unsupported", "NoData"] },
+    "source_revision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "artifacts": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["name", "sha256"],
+                 "properties": { "name": { "type": "string" }, "sha256": { "$ref": "#/$defs/sha256" },
+                                 "build_id": { "$ref": "#/$defs/opt_string" } } }
+    },
+    "target": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "description": "Only observed values are recorded.",
+      "properties": {
+        "card_model": { "$ref": "#/$defs/opt_string" }, "part": { "$ref": "#/$defs/opt_string" },
+        "firmware": { "$ref": "#/$defs/opt_string" }, "bsp": { "$ref": "#/$defs/opt_string" },
+        "doca": { "$ref": "#/$defs/opt_string" }, "kernel": { "$ref": "#/$defs/opt_string" },
+        "glibc": { "$ref": "#/$defs/opt_string" }, "page_size": { "type": ["integer", "null"], "minimum": 0 },
+        "node_id": { "$ref": "#/$defs/opt_string" }, "mode": { "$ref": "#/$defs/opt_string" },
+        "mode_epoch": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "dev_limitations": {
+      "type": "array",
+      "description": "Registered vocabulary, exact strings, append-only (SEAM-01 §3.20).",
+      "items": { "enum": ["single-card", "no-bf4", "data-disk-nvme-of-host-exported", "port-to-port-loopback", "clock-set-from-host", "thermal-guarded", "colocated-processes", "unsigned-development", "debug-build", "doca-3.0.0058-dev-only", "doca-3.5.0098-dev-only", "host-attached-unqualified-client", "emmc-dev-flush-smoke", "development-mode", "bf3-profile-unqualified", "kms-custody-colocated-dev", "single-member-tikv"] }
+    },
+    "labels": {
+      "type": "array",
+      "description": "Optional (absent = empty). `throttled`: a throttle signal was observed (operator decision D25); the run is excluded from fit, footprint and performance statistics (M0 F90).",
+      "items": { "enum": ["throttled"] }
+    },
+    "topology": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["card", "role"],
+                 "properties": { "card": { "type": "string" }, "role": { "type": "string" },
+                                 "fabric": { "$ref": "#/$defs/opt_string" } } }
+    },
+    "health_pre": { "type": "array", "items": { "$ref": "#/$defs/probe" } },
+    "health_post": { "type": "array", "items": { "$ref": "#/$defs/probe" } },
+    "fixtures": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["id"],
+                 "properties": { "id": { "type": "string" }, "seed": { "$ref": "#/$defs/opt_string" } } }
+    },
+    "fault_injection": {
+      "type": ["object", "null"], "additionalProperties": false, "required": ["fault", "positive_precheck"],
+      "properties": { "fault": { "type": "string" }, "positive_precheck": { "type": "string" } }
+    },
+    "assertions": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "polarity", "passed"],
+        "properties": {
+          "id": { "type": "string" },
+          "polarity": { "enum": ["positive", "negative"] },
+          "pairing": { "enum": ["DeniedVsPermittedSameFixture", "ExpiredOrRevokedVsValid", "InjectedFailureVsIntactRoundTrip", null] },
+          "paired_positive": { "$ref": "#/$defs/opt_string" },
+          "expected_guard": { "$ref": "#/$defs/opt_string" },
+          "observed_guard": { "$ref": "#/$defs/opt_string" },
+          "falsified_by": { "enum": ["BrokenDouble", "DeliberateOmission", "KnownInvalid", null] },
+          "passed": { "type": "boolean" }
+        }
+      }
+    },
+    "raw_results": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "required": ["path", "sha256", "bytes"],
+                 "properties": { "path": { "type": "string" }, "sha256": { "$ref": "#/$defs/sha256" },
+                                 "bytes": { "type": "integer", "minimum": 0 } } }
+    },
+    "secrets_removed": { "type": "boolean" },
+    "driver_clock": {
+      "type": "object", "additionalProperties": false, "required": ["started_utc", "ended_utc"],
+      "properties": { "started_utc": { "$ref": "#/$defs/utc" }, "ended_utc": { "$ref": "#/$defs/utc" } }
+    },
+    "card_clock": {
+      "type": ["object", "null"], "additionalProperties": false, "required": ["offset_s", "sync"],
+      "properties": { "offset_s": { "type": "number" }, "sync": { "type": "string" } }
+    },
+    "harness_failure": {
+      "type": ["string", "null"],
+      "description": "The driver or fixture failure behind a HarnessFailure outcome (SEAM-01 §3.20); only on HarnessFailure records."
+    }
+  }
+}
