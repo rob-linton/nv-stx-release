@@ -9,7 +9,7 @@
 
 use crate::crc32c::crc32c;
 use crate::error::FormatError;
-use crate::record::{Cur, torn, zero};
+use crate::record::{Cur, malformed, torn, zero};
 use crate::segment::Sha256;
 
 pub const PAGE_MAGIC: [u8; 8] = *b"NVSTXMPG";
@@ -137,23 +137,27 @@ fn encoded_len(p: &ManifestPageV1) -> Result<usize, FormatError> {
 
 fn validate(p: &ManifestPageV1, policy: AuthTagPolicy) -> Result<(), FormatError> {
     // SEAM-04 INV-PF-06: a page names its one tenant and namespace; manifest identity is explicit
+    // On decode every rule here runs after the page CRC (and, through verify_*, the digest): a broken rule was written
+    // that way, so it is unsupported and never torn (SEAM-04 0.3 §3.13)
     if zero(&p.manifest_id) || zero(&p.tenant_id) || zero(&p.namespace_id) {
-        return Err(torn("manifest page identity field is zero"));
+        return Err(malformed("manifest page identity field is zero"));
     }
     if p.root != (p.page_number == 0) {
-        return Err(torn("ROOT flag set exactly on page 0"));
+        return Err(malformed("ROOT flag set exactly on page 0"));
     }
     let form_ok = matches!(
         (&p.entries, p.page_level, p.assembly),
         (Entries::Interior(_), 1.., _) | (Entries::Leaf(_), 0, false) | (Entries::Part(_), 0, true)
     );
     if !form_ok {
-        return Err(torn("entry form does not match page_level and ASSEMBLY"));
+        return Err(malformed(
+            "entry form does not match page_level and ASSEMBLY",
+        ));
     }
     match (&p.auth_tag, policy) {
         (Some(t), AuthTagPolicy::Required) if !t.is_empty() => {}
         (None, AuthTagPolicy::Absent) => {}
-        (Some(_), AuthTagPolicy::Required) => return Err(torn("empty auth_tag")),
+        (Some(_), AuthTagPolicy::Required) => return Err(malformed("empty auth_tag")),
         (None, AuthTagPolicy::Required) => {
             return Err(FormatError::Unsupported(
                 "auth_tag missing in a domain that requires authenticated manifests",
@@ -175,15 +179,17 @@ fn validate(p: &ManifestPageV1, policy: AuthTagPolicy) -> Result<(), FormatError
         return Err(FormatError::LengthOverflow("manifest page above 32 KiB"));
     }
     if p.logical_start > p.logical_end || p.logical_end > p.object_logical_length {
-        return Err(torn("page range outside the object"));
+        return Err(malformed("page range outside the object"));
     }
     if p.root && (p.logical_start != 0 || p.logical_end != p.object_logical_length) {
-        return Err(torn("root page does not cover the whole object"));
+        return Err(malformed("root page does not cover the whole object"));
     }
     if p.entries.len() == 0 {
         // the only empty page is the root leaf of an empty object
         if !(p.root && matches!(p.entries, Entries::Leaf(_)) && p.logical_end == 0) {
-            return Err(torn("empty page that is not the root of an empty object"));
+            return Err(malformed(
+                "empty page that is not the root of an empty object",
+            ));
         }
         return Ok(());
     }
@@ -191,12 +197,12 @@ fn validate(p: &ManifestPageV1, policy: AuthTagPolicy) -> Result<(), FormatError
     let mut next = p.logical_start;
     for (s, e) in p.entries.ranges()? {
         if s != next || e <= s {
-            return Err(torn("entries do not tile the page range"));
+            return Err(malformed("entries do not tile the page range"));
         }
         next = e;
     }
     if next != p.logical_end {
-        return Err(torn("entries do not reach logical_end"));
+        return Err(malformed("entries do not reach logical_end"));
     }
     match &p.entries {
         Entries::Leaf(v) => {
@@ -211,25 +217,25 @@ fn validate(p: &ManifestPageV1, policy: AuthTagPolicy) -> Result<(), FormatError
                     _ => return Err(FormatError::Unsupported("leaf record_kind")),
                 }
                 if zero(&e.record_id) {
-                    return Err(torn("leaf record_id is zero"));
+                    return Err(malformed("leaf record_id is zero"));
                 }
                 let used = e
                     .record_logical_offset
                     .checked_add(e.logical_length)
                     .ok_or(FormatError::LengthOverflow("leaf record extent"))?;
                 if used > e.record_logical_length {
-                    return Err(torn("leaf extent beyond the record's logical length"));
+                    return Err(malformed("leaf extent beyond the record's logical length"));
                 }
             }
         }
         Entries::Part(v) => {
             if v.iter().any(|e| zero(&e.part_manifest_id)) {
-                return Err(torn("part_manifest_id is zero"));
+                return Err(malformed("part_manifest_id is zero"));
             }
         }
         Entries::Interior(v) => {
             if v.iter().any(|e| e.child_page_number == 0) {
-                return Err(torn("interior entry points at the root page"));
+                return Err(malformed("interior entry points at the root page"));
             }
         }
     }
@@ -351,7 +357,7 @@ pub fn decode_manifest_page(
     let manifest_id = c.arr::<16>()?;
     let page_number = c.u32()?;
     if c.u32()? != 0 {
-        return Err(torn("manifest page reserved u32 set"));
+        return Err(malformed("manifest page reserved u32 set"));
     }
     let logical_start = c.u64()?;
     let logical_end = c.u64()?;
@@ -359,7 +365,7 @@ pub fn decode_manifest_page(
     let tenant_id = c.arr::<16>()?;
     let namespace_id = c.arr::<16>()?;
     if c.take(32)?.iter().any(|b| *b != 0) {
-        return Err(torn("manifest page reserved bytes set"));
+        return Err(malformed("manifest page reserved bytes set"));
     }
     let assembly = flags & FLAG_ASSEMBLY != 0;
     let entries = if page_level >= 1 {
@@ -367,13 +373,13 @@ pub fn decode_manifest_page(
         for _ in 0..n {
             let child_page_number = c.u32()?;
             if c.u32()? != 0 {
-                return Err(torn("interior entry reserved u32 set"));
+                return Err(malformed("interior entry reserved u32 set"));
             }
             let logical_start = c.u64()?;
             let logical_end = c.u64()?;
             let child_sha256 = c.arr::<32>()?;
             if c.u64()? != 0 {
-                return Err(torn("interior entry reserved u64 set"));
+                return Err(malformed("interior entry reserved u64 set"));
             }
             v.push(InteriorEntry {
                 child_page_number,
@@ -425,7 +431,9 @@ pub fn decode_manifest_page(
         None
     };
     if c.at != body.len() {
-        return Err(torn("trailing bytes after the manifest page body"));
+        // the CRC covers the whole buffer, so extra bytes after the entries were written that way (cf. the ruled
+        // "bytes after a TLV-area terminator"); entries overrunning the body stay torn (length evidence)
+        return Err(malformed("trailing bytes after the manifest page body"));
     }
     let p = ManifestPageV1 {
         page_level,
@@ -473,7 +481,7 @@ pub fn verify_root(
     check_digest(root_bytes, manifest_root_digest, sha256)?;
     let p = decode_manifest_page(root_bytes, policy)?;
     if !p.root {
-        return Err(torn("manifest root digest names a non-root page"));
+        return Err(malformed("manifest root digest names a non-root page"));
     }
     Ok(p)
 }
@@ -505,7 +513,7 @@ pub fn verify_child(
         || child.object_logical_length != parent.object_logical_length
         || (child.logical_start, child.logical_end) != (e.logical_start, e.logical_end)
     {
-        return Err(torn("child page does not match its interior entry"));
+        return Err(malformed("child page does not match its interior entry"));
     }
     Ok(child)
 }
@@ -528,17 +536,17 @@ pub fn verify_part(
     let part = decode_manifest_page(part_root_bytes, policy)?;
     same_owner(assembly, &part)?;
     if !part.root || part.manifest_id != e.part_manifest_id {
-        return Err(torn("part entry does not name a part manifest root"));
+        return Err(malformed("part entry does not name a part manifest root"));
     }
     if part.assembly {
-        return Err(torn("nested assembly manifests are not allowed"));
+        return Err(malformed("nested assembly manifests are not allowed"));
     }
     let len = e
         .logical_end
         .checked_sub(e.logical_start)
-        .ok_or(torn("part range"))?;
+        .ok_or(malformed("part range"))?;
     if part.object_logical_length != len {
-        return Err(torn(
+        return Err(malformed(
             "part manifest length differs from the part entry range",
         ));
     }

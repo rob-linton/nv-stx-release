@@ -5,7 +5,7 @@
 
 use crate::crc32c::crc32c;
 use crate::error::FormatError;
-use crate::record::{Cur, torn, zero};
+use crate::record::{Cur, malformed, torn, zero};
 use crate::segment::{FIRST_RECORD_OFFSET, SegmentHeaderV1};
 
 pub const LOCATOR_LEN: usize = 80;
@@ -28,14 +28,15 @@ pub struct RecordLocatorV1 {
 }
 
 fn validate(l: &RecordLocatorV1) -> Result<(), FormatError> {
+    // on decode these run after the locator CRC, so a broken rule was written that way (SEAM-04 0.3 §3.14)
     if zero(&l.pool_id) || zero(&l.allocation_id) || zero(&l.segment_id) {
-        return Err(torn("locator identity field is zero"));
+        return Err(malformed("locator identity field is zero"));
     }
     if l.span_len == 0 {
-        return Err(torn("locator span_len is zero"));
+        return Err(malformed("locator span_len is zero"));
     }
     if l.offset < FIRST_RECORD_OFFSET {
-        return Err(torn("locator offset inside the segment header block"));
+        return Err(malformed("locator offset inside the segment header block"));
     }
     l.offset
         .checked_add(u64::from(l.span_len))
@@ -133,7 +134,10 @@ impl RecordLocatorV1 {
         if self.offset.checked_rem(align) != Some(0)
             || u64::from(self.span_len).checked_rem(align) != Some(0)
         {
-            return Err(torn("locator offset or span not aligned to the segment"));
+            // a verified locator against a verified header: a disagreement is malformed, never a torn record
+            return Err(malformed(
+                "locator offset or span not aligned to the segment",
+            ));
         }
         Ok(())
     }

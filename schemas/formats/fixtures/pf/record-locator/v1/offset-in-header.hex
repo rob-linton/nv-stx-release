@@ -1,5 +1,5 @@
-# offset 0, inside the segment header block
-# expect: PF_TORN_RECORD
+# offset 0, inside the segment header block, CRC-valid locator
+# expect: PF_FORMAT_UNSUPPORTED
 01 01 00 00 00 10 00 00                            # locator_version 1, locator_kind 1, flags 0, span_len 4096
 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # offset 0, segment_generation 4
 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03    # pool_id

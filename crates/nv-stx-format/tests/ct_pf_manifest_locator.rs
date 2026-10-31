@@ -86,8 +86,8 @@ fn load(dir: &str, count: usize) -> Vec<Fx> {
     out
 }
 
-const PAGES: usize = 31;
-const LOCATORS: usize = 10;
+const PAGES: usize = 70;
+const LOCATORS: usize = 16;
 
 fn pages() -> Vec<Fx> {
     load("manifest-page/v1", PAGES)
@@ -96,7 +96,7 @@ fn page_bytes(name: &str) -> Vec<u8> {
     pages().into_iter().find(|f| f.name == name).unwrap().bytes
 }
 fn seg() -> SegmentHeaderV1 {
-    let f = load("segment-header/v1", 8)
+    let f = load("segment-header/v1", 31)
         .into_iter()
         .find(|f| f.name == "small-ingest.hex")
         .unwrap();
@@ -131,7 +131,7 @@ fn ct_pf_01_04_manifest_pages_decode_reencode_and_reject() {
         });
         tally(r, f, &mut pos, &mut neg);
     }
-    assert_eq!((pos, neg), (10, 12));
+    assert_eq!((pos, neg), (12, 47));
     let max = decode_manifest_page(&page_bytes("max-entries.hex"), AuthTagPolicy::Absent).unwrap();
     assert_eq!(page_bytes("max-entries.hex").len(), 32_708);
     assert!(matches!(max.entries, Entries::Leaf(ref v) if v.len() == MAX_PAGE_ENTRIES));
@@ -155,7 +155,7 @@ fn ct_pf_14_digest_chain_children_and_parts() {
         };
         tally(r, f, &mut pos, &mut neg);
     }
-    assert_eq!((pos, neg), (4, 5));
+    assert_eq!((pos, neg), (4, 7));
     // the descended pages carry the translated ranges the reader needs
     let root = decode_manifest_page(&by("tree-root.hex").bytes, AuthTagPolicy::Absent).unwrap();
     let c = verify_child(
@@ -196,13 +196,61 @@ fn ct_pf_14_root_anchored_in_metadata_digest() {
             .code(),
         "PF_CHECKSUM_MISMATCH"
     );
-    // a non-root page offered as the root fails even with its own (correct) digest
+    // a non-root page offered as the root fails even with its own (correct) digest; both are verified, so the
+    // disagreement is unsupported, never torn (SEAM-04 0.3 §3.13); the same page with its CRC broken stays a checksum
+    // failure (the torn half)
     let leaf1 = page_bytes("tree-leaf-1.hex");
     assert_eq!(
         verify_root(&leaf1, &sha256(&leaf1), AuthTagPolicy::Absent, &sha256)
             .unwrap_err()
             .code(),
-        "PF_TORN_RECORD"
+        "PF_FORMAT_UNSUPPORTED"
+    );
+    let mut torn = leaf1.clone();
+    *torn.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_root(&torn, &sha256(&torn), AuthTagPolicy::Absent, &sha256)
+            .unwrap_err()
+            .code(),
+        "PF_CHECKSUM_MISMATCH"
+    );
+}
+
+/// SEAM-04 0.3, the two manifest rules no decoded fixture can reach (the mutation run found them): decode derives
+/// the entry form from `page_level` and ASSEMBLY, and a decoded parent always tiles with end > start. Both are still
+/// enforced, as unsupported: a writer cannot encode a mismatched form, and `verify_part` refuses an inverted part range
+/// in a parent it did not validate itself. Each is paired with the valid case.
+#[test]
+fn encoder_entry_form_and_inverted_part_range_are_unsupported() {
+    // PRESERVE: a valid leaf root re-encodes; DENY: the same leaf entries claimed at level 1 cannot be written
+    let b = page_bytes("leaf-root.hex");
+    let p = decode_manifest_page(&b, AuthTagPolicy::Absent).unwrap();
+    assert_eq!(encode_manifest_page(&p, AuthTagPolicy::Absent).unwrap(), b);
+    let mut wrong = p.clone();
+    wrong.page_level = 1;
+    assert_eq!(
+        encode_manifest_page(&wrong, AuthTagPolicy::Absent)
+            .unwrap_err()
+            .code(),
+        "PF_FORMAT_UNSUPPORTED"
+    );
+    // PRESERVE: the decoded assembly verifies its part; DENY: the same part under an entry whose range is inverted
+    let asm =
+        decode_manifest_page(&page_bytes("assembly-root.hex"), AuthTagPolicy::Absent).unwrap();
+    let part = page_bytes("part-1-root.hex");
+    verify_part(&asm, 0, &part, AuthTagPolicy::Absent, &sha256).unwrap();
+    let mut inverted = asm.clone();
+    if let Entries::Part(ref mut es) = inverted.entries {
+        let e = &mut es[0];
+        std::mem::swap(&mut e.logical_start, &mut e.logical_end);
+    } else {
+        panic!("assembly-root.hex holds part entries");
+    }
+    assert_eq!(
+        verify_part(&inverted, 0, &part, AuthTagPolicy::Absent, &sha256)
+            .unwrap_err()
+            .code(),
+        "PF_FORMAT_UNSUPPORTED"
     );
 }
 
@@ -276,7 +324,7 @@ fn ct_pf_01_04_14_record_locators() {
         });
         tally(r, &f, &mut pos, &mut neg);
     }
-    assert_eq!((pos, neg), (1, 9));
+    assert_eq!((pos, neg), (1, 15));
     let l = decode_locator(
         &load("record-locator/v1", LOCATORS)
             .into_iter()

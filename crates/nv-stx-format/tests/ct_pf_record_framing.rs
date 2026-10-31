@@ -136,7 +136,7 @@ fn ct_pf_01_prefix_and_trailer_match_the_reference() {
 #[test]
 fn ct_pf_04_negative_fixtures_rejected_with_their_code() {
     let fx = load("record-prefix/v1");
-    assert_eq!(fx.len(), 18, "fixture set changed or missing");
+    assert_eq!(fx.len(), 36, "fixture set changed or missing");
     let mut negatives = 0;
     for f in &fx {
         let r = decode_record_prefix(&f.bytes, &V1Codes, DecodeOptions::default());
@@ -148,7 +148,7 @@ fn ct_pf_04_negative_fixtures_rejected_with_their_code() {
             }
         }
     }
-    assert_eq!(negatives, 17);
+    assert_eq!(negatives, 35);
 }
 
 /// SEAM-04 0.2 (nv-stx review on #72), both halves for every reclassified rule: a CRC-valid prefix that breaks a

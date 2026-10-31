@@ -1,5 +1,5 @@
-# reserved u16 at 106 is 1
-# expect: PF_TORN_RECORD
+# reserved u16 at 106 is 1, CRC-valid image
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 41 4C 43                            # magic
 01 00 A0 00 00 00 00 00 00 00 00 00 00 00 00 00    # alloc_format_version 1, fixed_len 160, required_features 0, optional_features 0, xfs_project_id 0
 07 07 07 07 07 07 07 07 07 07 07 07 07 07 07 07    # allocation_id

@@ -1,0 +1,35 @@
+# CRC-valid prefix: encrypted record whose AEAD_PARAMS reserved bytes 28..32 are set
+# expect: PF_FORMAT_UNSUPPORTED
+# payload: 7061796c6f616421
+4E 56 53 54 58 52 45 43                            # magic
+01 00 C0 00 78 01 00 00                            # header_format_version 1, fixed_header_len 192, total_header_len 376
+01 00 00 00 00 00 00 00                            # required_features 0x00000001, optional_features 0
+01 00 01 00 01 03 01 00                            # record_kind 1 data chunk, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+44 44 44 44 44 44 44 44 44 44 44 44 44 44 44 44    # security_domain_id
+66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 66    # record_id
+77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77    # allocation_id
+03 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # allocation_generation 3, segment_generation 4, logical_length 8, stored_length 8
+08 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00    #   (cont.)
+01 01 01 00 02 02 01 00                            # compression_code 0x0101 v1, encryption_code 0x0202 v1
+00 10 00 00 01 00 00 00                            # check_block_size 4096, chunking_version 1, reserved u16 0
+01 00 00 00 00 00 00 00                            # record_sequence 1
+88 88 88 88 88 88 88 88 88 88 88 88 88 88 88 88    # staging_lease_id
+CA 0E 25 72 00 00 00 00                            # prefix_crc32c 0x72250ECA (over the prefix with this field zeroed), reserved u32 0
+01 00 03 00 28 00 00 00                            # TLV PROFILE_CONTEXT (critical, in AAD): type 0x0001, flags 0x0003, length 40
+55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55    #   PROFILE_CONTEXT (critical, in AAD) value (40 B) + 0 B zero pad
+01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00    #   (cont.)
+09 00 00 00 00 00 00 00                            #   (cont.)
+02 00 03 00 28 00 00 00                            # TLV KEY_CONTEXT (critical, in AAD): type 0x0002, flags 0x0003, length 40
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A    #   KEY_CONTEXT (critical, in AAD) value (40 B) + 0 B zero pad
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A    #   (cont.)
+5A 5A 5A 5A 5A 5A 5A 5A                            #   (cont.)
+03 00 01 00 20 00 00 00                            # TLV AEAD_PARAMS (critical): type 0x0003, flags 0x0001, length 32
+3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C    #   AEAD_PARAMS (critical) value (32 B) + 0 B zero pad
+3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 3C 01 00 00 00    #   (cont.)
+07 00 01 00 28 00 00 00                            # TLV WRAPPED_DEK (critical): type 0x0007, flags 0x0001, length 40
+7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E    #   WRAPPED_DEK (critical) value (40 B) + 0 B zero pad
+7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E 7E    #   (cont.)
+7E 7E 7E 7E 7E 7E 7E 7E                            #   (cont.)
+E8 E9 C7 F1 00 00 00 00                            # block table: CRC32C of block 0 + 4 B pad to 8

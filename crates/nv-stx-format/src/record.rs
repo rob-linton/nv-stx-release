@@ -151,8 +151,16 @@ pub struct DecodedPrefix {
     pub prefix_crc: u32,
 }
 
+/// Evidence of an incomplete write only: a CRC, length or trailer mismatch. Recovery treats the bytes as absent.
 pub(crate) fn torn(w: &'static str) -> FormatError {
     FormatError::Torn(w)
+}
+
+/// A field rule broken in a structure whose CRC or digest verified: the bytes were written that way, so they are
+/// rejected explicitly (`PF_FORMAT_UNSUPPORTED`) and never discarded or truncated (SEAM-04 0.3 §3.8, the principle
+/// lane nv-stx ruled on #72).
+pub(crate) fn malformed(w: &'static str) -> FormatError {
+    FormatError::Unsupported(w)
 }
 
 pub(crate) fn zero(id: &[u8; 16]) -> bool {
@@ -232,11 +240,13 @@ pub(crate) fn all_zero(b: &[u8], from: usize, to: usize) -> Result<bool, FormatE
 /// PROFILE_CONTEXT value rules (§3.9): non-zero profile_id, baseline trust class 1, reserved bytes zero. Shared by
 /// record headers and segment headers.
 pub(crate) fn check_profile_context(v: &[u8]) -> Result<(), FormatError> {
+    // Both callers verified their structure's CRC first (record prefix, segment header image), so every rule broken
+    // here was written that way: unsupported, never torn (SEAM-04 0.3 §3.9)
     if v.len() != 40 {
-        return Err(torn("PROFILE_CONTEXT length is not 40"));
+        return Err(malformed("PROFILE_CONTEXT length is not 40"));
     }
     if all_zero(v, 0, 16)? {
-        return Err(torn("PROFILE_CONTEXT profile_id is zero"));
+        return Err(malformed("PROFILE_CONTEXT profile_id is zero"));
     }
     match le_u16(v, 24)? {
         1 => {}
@@ -245,10 +255,10 @@ pub(crate) fn check_profile_context(v: &[u8]) -> Result<(), FormatError> {
                 "trust_class confidential-namespace in a baseline reader",
             ));
         }
-        _ => return Err(torn("PROFILE_CONTEXT trust_class invalid")),
+        _ => return Err(malformed("PROFILE_CONTEXT trust_class invalid")),
     }
     if !all_zero(v, 26, 32)? {
-        return Err(torn("PROFILE_CONTEXT reserved bytes set"));
+        return Err(malformed("PROFILE_CONTEXT reserved bytes set"));
     }
     Ok(())
 }
@@ -289,8 +299,10 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             _ if critical => return Err(FormatError::Unsupported("unknown critical TLV")),
             _ => continue, // unknown non-critical TLV: ignored (INV-PF-04)
         };
+        // SEAM-04 INV-PF-04: the TLV area was located and CRC-verified before these rules, so a known TLV with the
+        // wrong flags or value length, or a duplicate, was written that way (SEAM-04 0.3 §3.9)
         if critical != want_critical || (t.flags & TLV_IN_AAD != 0) != want_aad || !len_ok {
-            return Err(torn("known TLV with wrong flags or length"));
+            return Err(malformed("known TLV with wrong flags or length"));
         }
         if [
             TLV_PROFILE_CONTEXT,
@@ -302,17 +314,18 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
         .contains(&t.typ)
             && find(h, t.typ).len() > 1
         {
-            return Err(torn("duplicate TLV"));
+            return Err(malformed("duplicate TLV"));
         }
     }
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
     let pc = find(h, TLV_PROFILE_CONTEXT);
-    check_profile_context(&pc.first().ok_or(torn("PROFILE_CONTEXT missing"))?.value)?;
+    let pc = pc.first().ok_or(malformed("PROFILE_CONTEXT missing"))?;
+    check_profile_context(&pc.value)?;
     // SEAM-04 INV-PF-05: key and envelope TLVs exactly when the record is encrypted (flag consistency: INV-PF-25)
     for typ in [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK] {
         if find(h, typ).is_empty() == encrypted {
             // a flag/code consistency rule on a CRC-valid prefix: unsupported, never torn (review on #72 item 3)
-            return Err(FormatError::Unsupported(
+            return Err(malformed(
                 "key/envelope TLVs present without encryption, or missing with it",
             ));
         }
@@ -320,11 +333,11 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
     if let Some(a) = find(h, TLV_AEAD_PARAMS).first()
         && !all_zero(&a.value, 28, 32)?
     {
-        return Err(torn("AEAD_PARAMS reserved bytes set"));
+        return Err(malformed("AEAD_PARAMS reserved bytes set"));
     }
     let mb = find(h, TLV_MANIFEST_BINDING);
     if mb.is_empty() == (h.kind == RecordKind::ManifestPage) {
-        return Err(torn(
+        return Err(malformed(
             "MANIFEST_BINDING present exactly for manifest-page records",
         ));
     }
@@ -333,7 +346,7 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             || !all_zero(&m.value, 20, 24)?
             || !all_zero(&m.value, 25, 32)?)
     {
-        return Err(torn(
+        return Err(malformed(
             "MANIFEST_BINDING manifest_id zero or reserved bytes set",
         ));
     }

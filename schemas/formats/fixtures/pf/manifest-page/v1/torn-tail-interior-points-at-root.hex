@@ -1,0 +1,17 @@
+# interior-points-at-root.hex with its CRC off by one bit (a torn write)
+# expect: PF_CHECKSUM_MISMATCH
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 01 01 01 00 00 00                            # page_format_version 1, page_level 1, flags 0x01, entry_count 1
+31 31 31 31 31 31 31 31 31 31 31 31 31 31 31 31    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # interior: child page 0, [0, 1048576), child SHA-256
+00 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+0F 08 4C F9                                        # crc32c over all preceding bytes (deliberately wrong)

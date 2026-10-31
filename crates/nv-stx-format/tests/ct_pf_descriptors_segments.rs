@@ -88,11 +88,11 @@ fn one(dir: &str, count: usize, name: &str) -> Vec<u8> {
         .bytes
 }
 
-const POOLS: usize = 15;
-const ALLOCS: usize = 4;
-const SEGS: usize = 8;
-const INDEXES: usize = 4;
-const BLOCKS: usize = 4;
+const POOLS: usize = 25;
+const ALLOCS: usize = 9;
+const SEGS: usize = 31;
+const INDEXES: usize = 12;
+const BLOCKS: usize = 18;
 
 fn opts() -> DecodeOptions {
     DecodeOptions::default()
@@ -165,8 +165,9 @@ fn ct_pf_01_04_pool_descriptor() {
         Some(&|p| encode_pool_descriptor(p).unwrap()),
         |_, _| Ok(()),
     );
-    // 3 valid images; 12 negatives, of which the four CRC-valid TLV-area cases are PF_FORMAT_UNSUPPORTED (SEAM-04 0.2)
-    assert_eq!(r, (3, 12));
+    // 3 valid images; 22 negatives. Every CRC-valid rule break is PF_FORMAT_UNSUPPORTED, each paired with its torn
+    // copy (CRC broken: PF_CHECKSUM_MISMATCH) (SEAM-04 0.3)
+    assert_eq!(r, (3, 22));
     let p = pool();
     assert_eq!(
         (p.media_class, p.qualification, p.flush_profile),
@@ -189,7 +190,7 @@ fn ct_pf_01_04_allocation_descriptor_and_pool_ownership() {
         Some(&|a| encode_allocation_descriptor(a).unwrap()),
         |_, a| a.check_pool(&p),
     );
-    assert_eq!(r, (1, 3));
+    assert_eq!(r, (1, 8));
     // the valid allocation passes the same ownership check its negative fails
     alloc().check_pool(&p).unwrap();
 }
@@ -204,7 +205,7 @@ fn ct_pf_01_04_14_segment_header_and_ownership() {
         Some(&|s| encode_segment_header(s).unwrap()),
         |_, s| s.check_owner(&p, &a),
     );
-    assert_eq!(r, (1, 7));
+    assert_eq!(r, (1, 30));
     let s = seg();
     s.check_owner(&p, &a).unwrap();
     assert_eq!(s.lane_class, LaneClass::SmallActiveIngest);
@@ -253,7 +254,7 @@ fn ct_pf_01_04_seal_index() {
         }),
         |_, ix| verify_seal(&s, &b, ix, 24576),
     );
-    assert_eq!(r, (1, 3));
+    assert_eq!(r, (1, 11));
     assert_eq!(index().entries.len(), 2);
 }
 
@@ -270,7 +271,7 @@ fn ct_pf_01_04_seal_block_and_verify_seal() {
             verify_seal(&s, b, &ix, len)
         },
     );
-    assert_eq!(r, (1, 3));
+    assert_eq!(r, (1, 17));
     verify_seal(&s, &block(), &ix, 24576).unwrap();
 }
 
@@ -326,15 +327,16 @@ fn seal_index_truncations_and_entry_rules() {
         ("kind 0", |x| x.entries[0].kind = 0, "PF_FORMAT_UNSUPPORTED"),
         // an undefined flag bit is a required bit of a newer writer, never "torn" (SEAM-04 0.2 §3.7, §5)
         ("flags", |x| x.entries[0].flags = 1, "PF_FORMAT_UNSUPPORTED"),
+        // header, seal block and index each verified, so a disagreement is unsupported, never torn (SEAM-04 0.3 §3.7)
         (
             "misaligned",
             |x| x.entries[1].offset += 512,
-            "PF_TORN_RECORD",
+            "PF_FORMAT_UNSUPPORTED",
         ),
         (
             "beyond sealed_length",
             |x| x.entries[1].span = 12288,
-            "PF_TORN_RECORD",
+            "PF_FORMAT_UNSUPPORTED",
         ),
     ];
     for (what, m, code) in cases {
@@ -350,7 +352,7 @@ fn seal_index_truncations_and_entry_rules() {
     other.segment_generation += 1;
     assert_eq!(
         verify_seal(&s, &other, &ix, 24576).unwrap_err().code(),
-        "PF_TORN_RECORD"
+        "PF_FORMAT_UNSUPPORTED"
     );
 }
 

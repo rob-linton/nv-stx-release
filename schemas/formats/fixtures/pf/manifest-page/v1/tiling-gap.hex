@@ -1,5 +1,5 @@
-# second extent starts 4096 bytes after the first ends
-# expect: PF_TORN_RECORD
+# second extent starts 4096 bytes after the first ends, CRC-valid page
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 4D 50 47                            # magic
 01 00 00 01 02 00 00 00                            # page_format_version 1, page_level 0, flags 0x01, entry_count 2
 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id

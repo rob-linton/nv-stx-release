@@ -1,5 +1,5 @@
-# segment header without PROFILE_CONTEXT
-# expect: PF_TORN_RECORD
+# segment header without PROFILE_CONTEXT, CRC-valid image
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 53 45 47                            # magic
 01 00 C0 00 00 00 00 00 00 00 00 00                # segment_format_version 1, fixed_len 192, required_features 0x00000000, optional_features 0
 00 10 00 00 00 00 01 00 00 00 00 00                # record_alignment 4096, check_block_size 65536, reserved 0
