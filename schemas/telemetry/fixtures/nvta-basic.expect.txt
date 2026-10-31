@@ -1,0 +1,7 @@
+magic=NVTA
+version=1
+flags=0
+collector_id=c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1
+boot_seq=3
+boot_nonce=3735928559
+acked_checkpoint_seq=61
