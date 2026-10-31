@@ -120,6 +120,74 @@ pub fn publish(root: &Path, mut rec: RunRecord, blobs: &[Blob]) -> Result<PathBu
     Ok(dir)
 }
 
+/// Publishes a qualification bundle: raw files that are not run records (for example the WP-M0-03 `card-guard`
+/// qualification's guard results and build provenance) under `evidence/runs/<name>/`, with the same deny-pattern scan,
+/// LFS routing, staging and never-rewrite rules as `publish`. A `.json` name is refused: `cargo xtask evidence validate`
+/// reads every `.json` under `evidence/` by its `schema` ID, and raw tool output is not a SEAM-01 record, so raw JSON is
+/// published byte-exact as `<name>.json.raw`. Returns the bundle directory and each file's repository path and digest.
+pub fn publish_bundle(
+    root: &Path,
+    name: &str,
+    blobs: &[Blob],
+) -> Result<(PathBuf, Vec<BlobRef>), Vec<String>> {
+    let mut e = Vec::new();
+    if !safe_name(name) {
+        e.push(format!("bundle name `{name}` is not [A-Za-z0-9._-]+"));
+    }
+    for b in blobs {
+        if !safe_name(&b.name) || b.name.ends_with(".json") {
+            e.push(format!(
+                "blob name `{}` is invalid, or ends in .json (publish raw JSON as .json.raw)",
+                b.name
+            ));
+        }
+        for (pat, line) in crate::secrets::scan(&String::from_utf8_lossy(&b.bytes)) {
+            e.push(format!("{}:{line}: deny pattern `{pat}`", b.name));
+        }
+    }
+    if !e.is_empty() {
+        return Err(e);
+    }
+    let runs = root.join("evidence/runs");
+    let dir = runs.join(name);
+    if dir.exists() {
+        return Err(vec![format!(
+            "{} exists: a published bundle is never rewritten (M0 F76)",
+            dir.display()
+        )]);
+    }
+    let refs: Vec<BlobRef> = blobs
+        .iter()
+        .map(|b| BlobRef {
+            path: blob_path(name, b),
+            sha256: sha256_hex(&b.bytes),
+            bytes: b.bytes.len() as u64,
+        })
+        .collect();
+    let stage = runs.join(format!(".{name}.staging"));
+    let write = || -> std::io::Result<()> {
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        for (b, r) in blobs.iter().zip(&refs) {
+            let rel = r
+                .path
+                .strip_prefix(&format!("evidence/runs/{name}/"))
+                .unwrap_or(&b.name);
+            let p = stage.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(p, &b.bytes)?;
+        }
+        std::fs::rename(&stage, &dir)
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(vec![format!("write: {err}")]);
+    }
+    Ok((dir, refs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +299,53 @@ mod tests {
             publish(&r, record(), &[good]).is_ok(),
             "PRESERVE: the clean blob publishes"
         );
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn bundle_publishes_raw_files_with_the_same_rules() {
+        let r = root("bundle");
+        let raw = Blob {
+            name: "r1-result.json.raw".into(),
+            bytes: br#"{"end":{"kind":"Completed"}}"#.to_vec(),
+        };
+        let big = Blob {
+            name: "r1-samples.jsonl".into(),
+            bytes: vec![b'{'; 2 << 20],
+        };
+        let (dir, refs) = publish_bundle(&r, "fx-qual", &[raw.clone(), big]).unwrap();
+        assert!(
+            dir.join("r1-result.json.raw").is_file(),
+            "PRESERVE: raw file published byte-exact"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("r1-result.json.raw")).unwrap(),
+            raw.bytes
+        );
+        assert!(
+            dir.join("lfs/r1-samples.jsonl").is_file(),
+            "over 1 MiB goes to lfs/"
+        );
+        assert_eq!(refs[0].sha256, sha256_hex(&raw.bytes));
+        assert!(publish_bundle(&r, "fx-qual", &[]).unwrap_err()[0].contains("never rewritten"));
+        let json = Blob {
+            name: "result.json".into(),
+            bytes: b"{}".to_vec(),
+        };
+        assert!(
+            publish_bundle(&r, "fx-qual-2", &[json]).is_err(),
+            "DENY: raw .json would be read as a record"
+        );
+        let secret = Blob {
+            name: "x.txt".into(),
+            bytes: b"password=hunter2\n".to_vec(),
+        };
+        let err = publish_bundle(&r, "fx-qual-3", &[secret]).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("deny pattern"))
+                && err.iter().all(|e| !e.contains("hunter2"))
+        );
+        assert!(!r.join("evidence/runs/fx-qual-3").exists());
         let _ = std::fs::remove_dir_all(r);
     }
 

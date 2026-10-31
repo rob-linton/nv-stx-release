@@ -101,6 +101,40 @@ pub struct RunPlan {
     /// Target profile, when known.
     #[serde(default)]
     pub target: Option<TargetProfile>,
+    /// Build provenance of the artifacts. Before SEAM-01 0.5 (`xtask dist --example`) this is the XO's interim
+    /// record: binary sha256, builder host, `rustc -V`, git SHA, status `interim-pre-0.5`.
+    #[serde(default)]
+    pub provenance: Option<BuildProvenance>,
+    /// Qualification only (M0 F08): cut the driver's own SSH client this many seconds into the guarded run, never
+    /// `sshd`. A plan that sets it is always recorded as a harness failure, so it can never pass as a product run.
+    #[serde(default)]
+    pub cut_stream_after_s: Option<f64>,
+}
+
+/// One built binary's digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryDigest {
+    /// Artifact name (matches `PlanArtifact.name`).
+    pub name: String,
+    /// SHA-256 of the built file.
+    pub sha256: String,
+}
+
+/// Where and how the artifacts were built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildProvenance {
+    /// `interim-pre-0.5` until build records come from `xtask dist --example` (SEAM-01 0.5).
+    pub status: String,
+    /// Builder host (`uname -n`), for example the native aarch64 builder.
+    pub builder_host: String,
+    /// `rustc -V` on the builder.
+    pub rustc_v: String,
+    /// Git commit built (equals the plan's `source_revision`).
+    pub git_sha: String,
+    /// Built binaries.
+    pub binaries: Vec<BinaryDigest>,
 }
 
 fn safe_name(s: &str) -> bool {
@@ -157,6 +191,25 @@ pub fn validate_plan(p: &RunPlan) -> Result<(), Vec<String>> {
             "heartbeat_every_s must be > 0 and below the guard's heartbeat_timeout_s".to_owned(),
         );
     }
+    if let Some(c) = p.cut_stream_after_s
+        && !(c.is_finite() && c > 0.0 && c < p.guard.max_duration_s as f64)
+    {
+        e.push("cut_stream_after_s must be > 0 and below the guard's max_duration_s".to_owned());
+    }
+    // After a lost stream the runner sleeps heartbeat_timeout + grace + 5 s (settle_after_lost_stream): keep it short.
+    if p.guard.heartbeat_timeout_s > MAX_SETTLE_PART_S || p.guard.grace_s > MAX_SETTLE_PART_S {
+        e.push(format!(
+            "guard heartbeat_timeout_s and grace_s must each be at most {MAX_SETTLE_PART_S} s"
+        ));
+    }
+    if let Some(pv) = &p.provenance
+        && pv.status != PROVENANCE_INTERIM
+    {
+        e.push(format!(
+            "provenance status `{}` is not {PROVENANCE_INTERIM} (SEAM-01 0.5 build records replace it)",
+            pv.status
+        ));
+    }
     if p.ct_ids.is_empty() {
         e.push("ct_ids is empty".to_owned());
     }
@@ -194,6 +247,8 @@ pub struct Session {
     pub stdout: Box<dyn BufRead + Send>,
     /// Waits for the command and returns its exit status.
     pub wait: Box<dyn FnOnce() -> Option<i32> + Send>,
+    /// Kills the driver's own transport client (qualification of the M0 F08 SSH cut); never the remote side.
+    pub cut: Box<dyn FnOnce() + Send>,
 }
 
 /// How the runner reaches the card.
@@ -445,6 +500,43 @@ pub fn execute(
         x.ended_s = clock.epoch_s();
         return x;
     }
+    // Read every artifact first and bind it to its provenance, before any card command: a binary whose digest is not
+    // the one recorded for the build is never copied.
+    let mut locals = Vec::new();
+    for a in &plan.artifacts {
+        match read_local(&a.local) {
+            Ok(d) => locals.push((a, d)),
+            Err(e) => {
+                x.transport_error = Some(format!("read {}: {e}", a.local));
+                x.ended_s = clock.epoch_s();
+                return x;
+            }
+        }
+    }
+    if let Some(p) = &plan.provenance {
+        let mut bad = Vec::new();
+        if p.git_sha != plan.source_revision {
+            bad.push("git_sha differs from source_revision".to_owned());
+        }
+        for (a, d) in &locals {
+            let sha = sha256_hex(d);
+            if !p
+                .binaries
+                .iter()
+                .any(|b| b.name == a.name && b.sha256 == sha)
+            {
+                bad.push(format!(
+                    "{}: sha256 {sha} is not the recorded build",
+                    a.name
+                ));
+            }
+        }
+        if !bad.is_empty() {
+            x.transport_error = Some(format!("provenance: {}", bad.join("; ")));
+            x.ended_s = clock.epoch_s();
+            return x;
+        }
+    }
     // Driver-side probes.
     let reach = ssh_reachable(t);
     let reached = matches!(reach.result, ProbeResult::Healthy {});
@@ -479,11 +571,8 @@ pub fn execute(
     let mut def = plan.guard.clone();
     def.out_dir = format!("{scratch}/out");
     let mut failed = None;
-    for a in &plan.artifacts {
-        match read_local(&a.local)
-            .map_err(|e| format!("read {}: {e}", a.local))
-            .and_then(|d| copy_file(t, scratch, &a.name, &d, true))
-        {
+    for (a, d) in &locals {
+        match copy_file(t, scratch, &a.name, d, true) {
             Ok(sha) => x.artifacts.push(ArtifactRef {
                 name: a.name.clone(),
                 sha256: sha,
@@ -519,6 +608,12 @@ pub fn execute(
     {
         x.workload_started = true;
         x.guard = run_guarded(plan, t, scratch);
+        if x.guard.is_none() {
+            // The stream ended without a result (SSH lost or cut). The guard on the card may still be running until
+            // its heartbeat timeout and grace; touching the scratch directory earlier would race it (and the cleanup
+            // would delete its result). Wait it out before the post-run probes, fetch and cleanup.
+            std::thread::sleep(settle_after_lost_stream(&plan.guard));
+        }
         x.post.extend(card_probes(t, scratch));
         for f in [
             "result.json",
@@ -537,6 +632,23 @@ pub fn execute(
     x
 }
 
+/// How long the runner waits after a guarded stream ended without a result before it touches the scratch directory:
+/// the guard's heartbeat timeout plus its SIGTERM grace plus 5 s of slack, by which time the guard has stopped the
+/// workload and written `result.json` (found during the D1 card window, 1 November 2026).
+pub fn settle_after_lost_stream(def: &RunDefinition) -> Duration {
+    Duration::from_secs(
+        def.heartbeat_timeout_s
+            .saturating_add(def.grace_s)
+            .saturating_add(5),
+    )
+}
+
+/// Upper bound on each part of [`settle_after_lost_stream`], enforced by [`validate_plan`].
+pub const MAX_SETTLE_PART_S: u64 = 600;
+
+/// The only build-provenance status before SEAM-01 0.5 build records exist (XO interim rule, WP-M0-03 part D).
+pub const PROVENANCE_INTERIM: &str = "interim-pre-0.5";
+
 fn cleanup(t: &mut dyn Transport, scratch: &str) {
     let _ = t.run_script(&format!("rm -rf -- {scratch}\n"));
 }
@@ -549,7 +661,16 @@ fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<G
         mut stdin,
         stdout,
         wait,
+        cut,
     } = s;
+    if let Some(after) = plan.cut_stream_after_s {
+        // Qualification (M0 F08): kill our own SSH client mid-run; the card must end the workload on its own.
+        let d = Duration::from_secs_f64(after.max(0.0));
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            cut();
+        });
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_hb = stop.clone();
     let every = Duration::from_secs_f64(plan.heartbeat_every_s);
@@ -669,6 +790,22 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
             }
         }
     };
+    // Qualification runs with a deliberate SSH cut are harness tests, never product evidence: always HarnessFailure,
+    // with the cut as an explicit unhealthy post-run probe (the NoData reason) and the cause recorded.
+    let outcome = match (plan.cut_stream_after_s, &x.transport_error) {
+        (Some(after), None) => {
+            post.push(probe(
+                "qualification-cut",
+                false,
+                format!("driver SSH client cut after {after} s (M0 F08)"),
+            ));
+            harness_failure = Some(format!(
+                "qualification: driver SSH client cut after {after} s (M0 F08)"
+            ));
+            Outcome::HarnessFailure
+        }
+        _ => outcome,
+    };
     RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id: plan.run_id.clone(),
@@ -721,7 +858,8 @@ mod tests {
             "scratch_dir": "/home/ubuntu/nv-stx-run-m0-ws-version-1",
             "guard": {"schema": crate::guard::RUN_DEFINITION, "run_id": "m0-ws-version-1",
                       "workload": ["./nv-stx-agent", "--version"], "out_dir": "unused", "max_duration_s": 60,
-                      "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label"},
+                      "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label",
+                      "heartbeat_timeout_s": 2, "grace_s": 0},
             "assertions": [{"kind": "exit-code", "id": "a-exit", "equals": 0},
                            {"kind": "stdout-contains", "id": "a-version", "text": "nv-stx-agent"}],
             "heartbeat_every_s": 0.05
@@ -750,11 +888,24 @@ mod tests {
         stdout_file: String,
         corrupt_copy: bool,
         heartbeats: Arc<Mutex<usize>>,
+        cuts: Arc<Mutex<usize>>,
+        /// Simulated card: the guard keeps running (and owns the scratch directory) until this instant after its
+        /// stream was opened, as a real guard does until its heartbeat timeout after an SSH loss.
+        guard_alive_for: Option<Duration>,
+        guard_alive_until: Arc<Mutex<Option<std::time::Instant>>>,
+        touched_live_guard: Arc<Mutex<usize>>,
     }
 
     impl Transport for Fake {
         fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
             self.log.lock().unwrap().push(s.to_owned());
+            if let Some(until) = *self.guard_alive_until.lock().unwrap()
+                && std::time::Instant::now() < until
+                && s.contains("/home/ubuntu/")
+            {
+                // A probe, fetch or `rm -rf` of the scratch directory while the guard still runs in it.
+                *self.touched_live_guard.lock().unwrap() += 1;
+            }
             let ok = |out: Vec<u8>| {
                 Ok(ScriptOutput {
                     status: Some(0),
@@ -808,6 +959,9 @@ mod tests {
         }
         fn stream(&mut self, s: &str) -> std::io::Result<Session> {
             self.log.lock().unwrap().push(s.to_owned());
+            if let Some(d) = self.guard_alive_for {
+                *self.guard_alive_until.lock().unwrap() = Some(std::time::Instant::now() + d);
+            }
             let hb = self.heartbeats.clone();
             struct Counter(Arc<Mutex<usize>>);
             impl Write for Counter {
@@ -843,6 +997,10 @@ mod tests {
                 stdin: Box::new(Counter(hb)),
                 stdout: Box::new(std::io::BufReader::new(Slow(lines, Vec::new()))),
                 wait: Box::new(|| Some(0)),
+                cut: {
+                    let cuts = self.cuts.clone();
+                    Box::new(move || *cuts.lock().unwrap() += 1)
+                },
             })
         }
     }
@@ -1057,6 +1215,159 @@ mod tests {
         let mut p = plan();
         p.artifacts.remove(0);
         assert!(validate_plan(&p).is_err(), "card-guard is required");
+    }
+
+    fn with_provenance(binary: &[u8], git: &str) -> RunPlan {
+        let mut p = plan();
+        p.provenance = Some(BuildProvenance {
+            status: "interim-pre-0.5".into(),
+            builder_host: "securedrop3-warm-build".into(),
+            rustc_v: "rustc 1.98.1".into(),
+            git_sha: git.into(),
+            binaries: p
+                .artifacts
+                .iter()
+                .map(|a| BinaryDigest {
+                    name: a.name.clone(),
+                    sha256: sha256_hex(binary),
+                })
+                .collect(),
+        });
+        p
+    }
+
+    #[test]
+    fn provenance_mismatch_refused_before_any_card_command() {
+        let bin = b"\x7fELF-binary".to_vec();
+        let rev = "ec61958444a706acdff8439b87792cfbe792bdf3";
+        // PRESERVE: matching digests and git SHA proceed to a Pass.
+        let p = with_provenance(&bin, rev);
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        assert_eq!(assemble(&p, &x).outcome, Outcome::Pass);
+        // DENY: a binary that is not the recorded build is never copied.
+        let p = with_provenance(b"another build", rev);
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(
+            x.transport_error
+                .as_deref()
+                .unwrap()
+                .starts_with("provenance:")
+        );
+        assert!(f.log.lock().unwrap().is_empty(), "no card command");
+        // DENY: provenance for another commit.
+        let p = with_provenance(&bin, "0000000000000000000000000000000000000000");
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(x.transport_error.unwrap().contains("git_sha differs"));
+    }
+
+    #[test]
+    fn lost_stream_waits_for_the_guard_before_touching_the_scratch_dir() {
+        // The D1 card-window finding: after an SSH loss the guard keeps running until its heartbeat timeout; probing,
+        // fetching or `rm -rf` before then races it and deletes its result.
+        let mut p = plan();
+        p.guard.heartbeat_timeout_s = 1;
+        p.guard.grace_s = 0;
+        p.heartbeat_every_s = 0.2;
+        let mut f = fake("{}");
+        f.guard_lines = vec!["card-guard: starting".into()]; // the stream ends without a result
+        f.guard_alive_for = Some(Duration::from_millis(1500)); // the simulated guard lives 1.5 s after the stream opens
+        let t = std::time::Instant::now();
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(vec![1, 2]));
+        assert_eq!(
+            *f.touched_live_guard.lock().unwrap(),
+            0,
+            "DENY: no probe, fetch or rm -rf of the scratch dir while the guard still runs in it"
+        );
+        assert!(
+            t.elapsed() >= settle_after_lost_stream(&p.guard),
+            "the runner waited it out"
+        );
+        let log = f.log.lock().unwrap();
+        assert!(
+            log.iter().any(|s| s.contains("card-guard probe"))
+                && log.last().unwrap().starts_with("rm -rf -- "),
+            "PRESERVE: the post-run probes, fetch and cleanup still run afterwards"
+        );
+        assert_eq!(assemble(&p, &x).outcome, Outcome::HarnessFailure);
+    }
+
+    #[test]
+    fn plan_bounds_the_cut_the_settle_wait_and_the_provenance_status() {
+        // PRESERVE: the in-range forms the D1 plans use are accepted.
+        let mut ok = plan();
+        ok.cut_stream_after_s = Some(10.0);
+        ok.provenance = Some(BuildProvenance {
+            status: PROVENANCE_INTERIM.into(),
+            builder_host: "b".into(),
+            rustc_v: "r".into(),
+            git_sha: ok.source_revision.clone(),
+            binaries: vec![],
+        });
+        ok.guard.heartbeat_timeout_s = MAX_SETTLE_PART_S;
+        ok.heartbeat_every_s = 5.0;
+        assert!(validate_plan(&ok).is_ok(), "{:?}", validate_plan(&ok));
+        // DENY: a cut that would panic Duration::from_secs_f64, never fire, or fire at once.
+        for c in [1e300, f64::NAN, 0.0, -1.0, 60.0] {
+            let mut p = ok.clone();
+            p.cut_stream_after_s = Some(c);
+            assert!(validate_plan(&p).is_err(), "cut {c} accepted");
+        }
+        // DENY: an unbounded settle wait, and a provenance status other than the interim one.
+        let mut p = ok.clone();
+        p.guard.grace_s = MAX_SETTLE_PART_S + 1;
+        assert!(validate_plan(&p).is_err());
+        let mut p = ok.clone();
+        p.guard.heartbeat_timeout_s = u64::MAX;
+        assert!(validate_plan(&p).is_err());
+        assert_eq!(
+            settle_after_lost_stream(&p.guard),
+            Duration::from_secs(u64::MAX),
+            "saturates, never wraps"
+        );
+        let mut p = ok;
+        if let Some(pv) = p.provenance.as_mut() {
+            pv.status = "release".into();
+        }
+        assert!(validate_plan(&p).is_err());
+    }
+
+    #[test]
+    fn qualification_cut_is_always_harness_failure_never_pass() {
+        let mut p = plan();
+        p.cut_stream_after_s = Some(0.01);
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(vec![1, 2]));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            *f.cuts.lock().unwrap(),
+            1,
+            "the driver cut its own client once"
+        );
+        let mut r = assemble(&p, &x);
+        r.secrets_removed = true;
+        assert_eq!(
+            r.outcome,
+            Outcome::HarnessFailure,
+            "even though the guard completed"
+        );
+        assert!(r.harness_failure.unwrap().starts_with("qualification:"));
+        assert!(
+            validate(&{
+                let mut r2 = assemble(&p, &x);
+                r2.secrets_removed = true;
+                r2
+            })
+            .is_valid()
+        );
+        // Without the cut, the same execution is a Pass (paired positive).
+        assert_eq!(
+            go(&mut fake(r#"{"kind":"Completed","exit_code":0}"#)).outcome,
+            Outcome::Pass
+        );
     }
 
     #[test]
