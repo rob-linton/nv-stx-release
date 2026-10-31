@@ -1,0 +1,2608 @@
+# SEAM-19 Process model, packaging, configuration and on-card layout
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
+| nv-stx services and tools involved | Every nv-stx runtime component is deployed, supervised, configured and budgeted under this seam. **Producers/enforcers:** `nv-stx-agent` with its built-in management host (the one resident core process; owner of the host installation journal, development-mode state machine, role lifecycle, footprint reporting, and the lazily launched privileged helper/updater oneshots); the off-card builder (`cargo xtask dist`, SEAM-01) and `nv-stx-plugin pack` (artifact producers). **Supervised processes:** `nv-stx-lb`, `nv-stx-storage` (with the extension host and its isolated plugin workers and configuration preview workers), `nv-stx-kms` (dedicated KMS cards, or a separate development process), `nv-stx-verifier` (device verifier and service-admission workers; name confirmed by the product owner 31 Oct 2026, not named by the architecture), `nv-stx-console` (headless console and PDK console backend; name confirmed by the product owner 31 Oct 2026, not named by the architecture), trusted provider processes (CP-023 administration, CP-020 rack telemetry publisher and 1 Hz baseline, CP-005 backup, CP-006 telemetry export, authentication providers, SEAM-26 NVIDIA adapters `nv-stx-provider@nvi-NN-<name>`). **Tools:** `nv-stxctl` (local enable/disable, `development enable/disable`, `console register`, footprint and status inspection), `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (deploy through the production path, read mode/epoch and supervision state), the Claude Code `nv-stx-dev-*` skills (SSH/OS recovery that must discover the published supervision profile). **Third parties under this seam's process model:** systemd and the OS package manager, TiKV and PD (shared metadata), HAProxy when it runs on a BlueField, on-demand GDB/LLDB (development only), and the pre-existing NVIDIA/OEM platform services (OVS, DOCA Telemetry Service, DMS, kubelet) as the protected platform baseline |
+| Owning crates | `crates/nv-stx-config/` (L1: config schema, layering, paths, resource presets, helper request, BOM record; `devmode::NodeMode` and the readiness record types `readiness::{NodeReadiness, RoleReadiness, RoleDesired, ProcessState, DataReady, AdmissionView, FootprintState}`, homed at L1 so L1/L2 consumers can use them: SEAM-13 §3.3, SEAM-17 §3.18.3, SEAM-11 OD-TOP-25 (a); brief §4); `crates/nv-stx-runtime/` (L4: shared service main, panic policy, signals, `sd_notify`, supervisor channel, readiness behaviour, re-exporting the `nv-stx-config` readiness types; proposed by SEAM-01 §3.1); `crates/nv-stx-package/` (artifact container, digests, signature envelope, trust policy, verification policy and records; co-owned with SEAM-16, which owns the extension sections of the manifest, SEAM-01 §3.4); agent modules `services/nv-stx-agent/src/{journal,devmode,lifecycle,supervisor,footprint,upgrade,hardening,bom}/` and the helper binary `services/nv-stx-agent/src/bin/nv-stx-helper.rs` (proposed); `packaging/` (systemd units, `sysusers.d`/`tmpfiles.d`, core-only `.deb` recipe; proposed top-level directory, OD-DEP-19) |
+| Consuming crates/services | `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`; `crates/nv-stx-extension/` (worker spawn placement, cgroup and UID rules, `PackageVerifier` use), `crates/nv-stx-mgmt-api/` (upgrade, footprint, readiness, mode status resources; `NodeMode` through the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`, SEAM-01 §3.3), `crates/nv-stx-console-proto/` (artifact digests and kinds in transfer), `crates/nv-stx-identity/` (identity key location, credential rotation at re-entry, `NodeMode`), `crates/nv-stx-telemetry/` (log/audit locations and budgets), `crates/nv-stx-admission/` (preset budgets, rendered `ResourceEnvelope` values), `crates/nv-stx-topology/` (instance tags from bootstrap config, per-role readiness record), `crates/nv-stx-net/` (bind addresses), `crates/nv-stx-kms-core/` (state directory), `crates/nv-stx-transport/` and `crates/nv-stx-rpc/` (socket paths), `crates/nv-stx-nvidia/` (memlock/hugepage limits); `providers/cp-0xx-*`; `plugins/*` (artifact format); `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tools/xtask/`; `tests/scenarios/` |
+| Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/effective-config.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json`, `schemas/config/presets/*.toml`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created). The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
+| Architecture sources | MVP §1 (L6-L22, L36-L40, L48-L50), §2 (L56-L57), §3 (L80-L82, L155-L283), §4 (L288-L314, L343), §5 (L355-L367), §6 (L391-L397, L428-L440), §10 (L663-L682, L720-L724), §11 (L762, L783-L788, L814), §12 (L822-L866, L908, L934-L938, L956), §15 (L1017-L1081), §16 (L1141-L1195), §17 (L1199-L1208), §18 (L1221, L1230-L1237, L1243-L1249, L1282-L1291, L1299, L1309-L1310, L1316-L1364), §19 (L1370-L1408), §20 (L1416-L1420, L1448, L1530-L1546), §21 (L1556-L1584), §22 (L1592-L1674), §23 (L1678-L1756); ADMIN §1 (L17), §1.1 (L21-L46), §1.2 (L50-L54), §1.3 (L58-L74), §3 (L95-L106), §4 (L140), §5.2 (L196-L202), §8 (L256), §9.3 (L295-L307), §9.4 (L313-L322), §9.5 (L328-L346), §9.7 (L360-L368); PDE §1-§8 (L11-L176); DIST §1-§6 (L9-L155); CPD intro (L9-L31), §1 (L35-L61), §4 (L162-L183), §6 (L249-L277); MKT §1 (L21-L35), §2 (L65-L66), §3 (L74-L129), §5 (L169-L188), §13 (L628, L661), §16 (L712-L724), §17 (L741-L776); PCFG §1 (L13-L15), §2 (L38), §3 (L56-L81), §7 (L193-L213); COV §2 (L33-L62), §3 (L75-L91), §5 (L136-L148); NVI §1-§6 (L9-L179); CONF §1 (L15-L23), §5.6 (L247), §12 (L465), §15.1 (L621); CHECK (L98, L218, L228); FUTURE-FEATURES (L207); FUTURE-AI-DATA-CENTER-PLAN §3 (L45); brief §6 (dev-card facts) |
+
+## 1 Purpose and boundary
+
+SEAM-19 is the contract between the nv-stx binaries and the card they run on. It fixes **which processes
+exist, where they run, as whom, under which supervisor and resource limits, from which files, with which
+configuration, how they are packaged, signed, verified, installed, upgraded and recovered, and what the
+development mode changes**. It is the M0 draft of the "native Rust artifact/signature" contract and the
+"core-bootstrap procedure and measured on-card resource presets" that M0 must freeze and deliver
+[ARCH] (MVP §21 L1566).
+
+What crosses this seam:
+
+| Crossing item | Producer | Consumer |
+|---|---|---|
+| Process catalogue, units, users, slices and supervision rules (§3.2-§3.7) | This seam (`packaging/`, `nv-stx-runtime`) | systemd, `nv-stx-agent` lifecycle, every service main, SSH/OS recovery tooling |
+| Resource presets and the whole-stack fit check (§3.8) | This seam (`nv-stx-config`) | `nv-stx-agent` (renders limits), SEAM-21 admission, SEAM-26 platform budgets, M0 measurement |
+| On-card filesystem layout, ownership and modes (§3.9) | This seam | Every service, SEAM-04 pool roots, SEAM-22 KMS state, SEAM-18 log/audit files, SEAM-08/09 sockets |
+| Configuration files, layers, precedence, effective config (§3.10) | This seam (schema), SEAM-17 (desired-state delivery) | Every service; `nv-stxctl` |
+| Node lifecycle states, per-role readiness model (§3.11) | `nv-stx-config` (types), `nv-stx-runtime`, `nv-stx-agent` | SEAM-17 `/v1/health`, `/v1/readiness`; SEAM-12 HAProxy readiness; SEAM-11 node inventory report |
+| Artifact container, manifest core, signature envelope, trust policy, verification records (§3.14-§3.15) | Builder (`xtask dist`, `nv-stx-plugin pack`), signer, `nv-stx-agent` | SEAM-23 console import/transfer, SEAM-16 package manifest sections, SEAM-17 upload/install routes |
+| Core-only package, installation store, activation, core and role upgrade mechanics (§3.16-§3.19) | This seam | `nv-stx-agent`, helper/updater, SEAM-17 `/v1/system/upgrades` and `/v1/system/service-upgrades`, SEAM-23 rollout |
+| Host installation journal format (§3.20) | `nv-stx-agent` | SEAM-17 (local operation evidence, configuration), SEAM-23 (bindings, claims), SEAM-14 (local account verifiers), SEAM-18 (local audit) |
+| Development-mode state machine and `DevelopmentEpoch` (§3.21) | `nv-stx-agent` (only via the local privileged path) | SEAM-17, SEAM-23, SEAM-13, SEAM-16, PCFG previews, `nv-stx-plugin`/MCP (read-only) |
+| Supervision profile for SSH/OS recovery (§3.22) | Core-only package | Operators, Claude Code `nv-stx-dev-*` skills |
+| Footprint measurements and measurement protocol (§3.23) | `nv-stx-agent`, qualification harness | SEAM-17 node inventory/config/health/operations, SEAM-18 metrics, qualification evidence |
+| Platform bill of materials record (§3.27) | M0 qualification, operators | Agent preflight, presets, SEAM-17 qualification manifests, SEAM-26 |
+
+Explicit non-goals (owned elsewhere; this seam states only the interface):
+
+| Topic | Owner |
+|---|---|
+| Management routes, OpenAPI, `nv-stxctl` verb grammar, problem documents | SEAM-17 MGT |
+| Console registry, enrollment ceremony, outbound channel framing, resumable transfer protocol, rollout records | SEAM-23 CON |
+| Identity keys, certificates, mTLS, device evidence, admission results | SEAM-13 ID |
+| Port numbers, interface planes, listener registry, HAProxy semantics | SEAM-12 NET |
+| Log and audit record formats, metric names, trace context | SEAM-18 TEL |
+| Quota and admission algorithms (this seam supplies the budgets) | SEAM-21 ADM |
+| Hook/provider/capability sections of the package manifest, worker RPC, sandbox policy content | SEAM-16 EXT |
+| KMS state store format, unseal protocol, key hierarchy | SEAM-22 KMS |
+| TiKV/PD key layout, transactions, GC | SEAM-03 MD |
+| XFS pool format, pool verification before writes | SEAM-04 PF |
+| NVIDIA/OEM resource-ownership registry and adapter contracts (this seam supplies core footprint budgets and the per-card hardening record) | SEAM-26 NVP |
+| Workspace, toolchain, build record, ELF checks | SEAM-01 WS |
+| Error code catalogue and retry classes (this seam proposes `DEP_*` names) | SEAM-20 ERR |
+
+The repository has no Rust code yet; every path below is a contract for code to be written.
+
+## 2 Parties and responsibilities
+
+| Party | Role in this seam | Must | Must not |
+|---|---|---|---|
+| `nv-stx-agent` + built-in management host | The one resident core process when enabled; lifecycle owner of every other nv-stx role on the card; owner of the host journal, mode state machine, verification policy and footprint report | Be the only resident nv-stx process when enabled and idle [ARCH] (MVP §3 L187); start with zero plugins, no TiKV, data disk, KMS, RDMA, marketplace or console [ARCH] (MVP §20 L1418; ADMIN §1.1 L21, §1.3 L58); bind only configured management addresses [ARCH] (MVP §3 L185; ADMIN §1.2 L50); persist mutations and audit before acknowledging [ARCH] (ADMIN §1.1 L36); keep management readiness separate from data readiness [ARCH] (MVP §20 L1420); need only the qualified OS, networking and writable host state storage [ARCH] (ADMIN §1.1 L21) | Load provider or plugin code [ARCH] (MVP §20 L1416; CPD §1 L45); approve its own attestation [ARCH] (MVP §3 L170); create hugepages, pinned buffers, RDMA queues, device contexts, collectors or storage services in the empty profile [ARCH] (MVP §3 L189); load NVIDIA integration providers or poll NVIDIA, Kubernetes or external fleet services while empty [ARCH] (ADMIN §9.7 L368; NVI §3 L138); store customer catalogues, tenant local-account records or act as a quorum fallback [ARCH] (MVP §20 L1418; MVP §1 L18) |
+| `nv-stx-helper` / updater (oneshots launched by systemd path units for the agent) | Typed privileged actions: unit control, release installation and activation, preset drop-ins, pool mount/provision under policy, core update | Accept only typed requests from the agent's queue with a fixed schema [PROPOSED]; persist its own step journal before replacing the core [ARCH] (ADMIN §1.1 L38) | Stay resident [ARCH] lazily launched updater (ADMIN §1.1 L38); run shell commands, fetch from the network or compile [ARCH] (DIST §4 L119; PDE §5 L105) |
+| `nv-stx-lb` | Supervised ingress role (and host card of the CP-020 publisher) | Run as its own supervised service separate from storage [ARCH] (MVP §3 L218); drain in the MVP §12 order [ARCH] (MVP §12 L860); keep only disposable state, so a replacement member reconstructs its configuration and warms its caches without copying a predecessor's local filesystem [ARCH] (MVP §12 L852) | Depend on storage's process lifetime or assume storage DMA stopped [ARCH] (MVP §12 L938); hold durable authority, so an lb restart can never erase storage/lock/multipart or plugin/job state or revive a cancelled job [ARCH] (MVP §12 L852; MVP §3 L236; MVP §17 L1199) |
+| `nv-stx-storage` (with the extension host) | Supervised object-execution role; spawner of plugin workers in its delegated cgroup subtree | Place each worker in its own cgroup leaf with its own UID [PROPOSED] (OD-DEP-06); allocate workers lazily from shared capacity [ARCH] (MKT §16 L714) | Run tenant code in its own address space [ARCH] (MKT §5 L184); reserve a process or VF per inactive namespace [ARCH] (MVP §6 L430) |
+| `nv-stx-kms` | Supervised key service on dedicated BF3/BF4 cards, or a separate development process | Keep state on independent DPU-local storage with the unseal secret elsewhere [ARCH] (MVP §10 L678); run only where selected features need keys [ARCH] (MVP §10 L663) | Run on production storage/LB cards in the enterprise profile [ARCH] (MVP §10 L682); exist per namespace [ARCH] (MVP §10 L667) |
+| `nv-stx-verifier` | Supervised verifier/admission pool in trusted shared management services | Run on admitted BlueField cards, like the other ordinary management processes (MVP §3 L260 lists the verifier among processes "running on an admitted card"; all server services on BlueField, MVP §22 L1592, L1606) [ARCH]; run separate from requesters and key-custody credentials [ARCH] (MVP §3 L274); bootstrap through the built-in restricted host-maintenance path [ARCH] (MVP §3 L274) | Decide admission for the card it runs on [ARCH] no self-approval (MVP §3 L169; ADMIN §1.1 L46); run on an x86 or other non-BlueField host [ARCH] (MVP §3 L80; MVP §22 L1606) |
+| `nv-stx-console` | Headless console backend on approved management infrastructure; the PDK console backend on the workstation or approved management infrastructure | Run off the cards' tiny core [ARCH] (DIST §4 L113; PDE §4 L72); share one logical identity across HA replicas [ARCH] (MVP §15 L1025) | Be a dependency of empty-host boot [ARCH] (ADMIN §1.3 L58); become a runtime dependency of storage, lb or KMS: the remote admin console is a permitted integration endpoint and the cluster keeps serving authorized work during console loss [ARCH] (MVP §3 L80) |
+| Extension host and plugin workers; configuration preview workers | Confined native ARM64 Rust processes | Run under per-worker CPU/memory/process/fd/output limits and default-deny OS capabilities [ARCH] (MVP §4 L312; MKT §5 L186-L188) | Share a UID or process with trusted services [ARCH] (DIST §1 L19); be reused across bindings without a fresh process [ARCH] (MVP §4 L312) |
+| Trusted provider processes (CP-023, CP-020, CP-005, CP-006, authentication providers such as `providers/authn-reference`, SEAM-26 NVIDIA adapters `nvi-NN-<name>`) | Supervised `nv-stx-provider@<instance>` units (§3.2) | Run outside the management host's failure boundary with their own budget [ARCH] (CPD §1 L45; MVP §16 L1141; NVI §4 L144) | Be started by an empty-host boot or by package installation [ARCH] (MVP §20 L1418; ADMIN §9.7 L368) |
+| `nv-stxctl` | Local and remote CLI; the only path for `development enable/disable`; local `core enable/disable` | Send `development enable/disable` only to the agent's root-only `admin.sock` [ARCH] local privileged path (ADMIN §9.5 L332); [PROPOSED] socket; run `core enable/disable` as a direct root systemd action, never an agent route (§3.16: `core enable` runs while no agent socket exists); use `mgmt.sock` for node routes and the other `LocalOnly` routes (SEAM-17 §3.10.4) [PROPOSED] | Offer a remote mode change [ARCH] (ADMIN §9.5 L332) |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | Workstation PDK CLI and MCP adapter | Produce compiled digest-bound bundles with provenance off card [ARCH] (MKT §11 L543), in the `.nvx` container [PROPOSED] (OD-DEP-07); read mode/epoch, readiness and supervision state [ARCH] (ADMIN §9.5 L332) | Enable development mode or install through SSH [ARCH] (PDE §3 L56; PDE §4 L74) |
+| Off-card builder (`cargo xtask dist`, release CI) and signer | Artifact producers | Build without signing keys; sign only finalized digests after checks [ARCH] (DIST §2 L27) | Run on the card [ARCH] (MVP §4 L310) |
+| Claude Code `nv-stx-dev-*` skills, operators over SSH | Development-card recovery | Discover the actual unit, executable and supervision profile before acting [ARCH] (ADMIN §9.5 L340) | Guess unit names, kill unrelated processes or copy packages over SSH [ARCH] (PDE §5 L113) |
+| Third party: systemd and the OS package manager | Supervisor and core-package installer | Supervise every nv-stx process in production [ARCH] (MVP §3 L175); install the core in one supported operation [ARCH] (MVP §3 L183) | Be replaced by Kubernetes as a mandatory dependency [ARCH] (MVP §3 L175; MVP §19 L1396) |
+| Third party: TiKV and PD | Shared metadata processes on admitted cards | Run pinned ARM64 releases with explicit resource settings [ARCH] (MVP §6 L395; PDE §8 L176) | Run off-DPU or per namespace [ARCH] (MVP §6 L391; MVP §22 L1601) |
+| Third party: HAProxy | Frontend tier, optionally on BlueFields | Run as a separately sized tier when DPU-hosted [ARCH] (MVP §3 L80) | Receive TLS keys or object metadata [ARCH] (MVP §3 L155) |
+| Third party: NVIDIA/OEM platform services (OVS, DTS, DMS, kubelet) | Platform baseline | Stay in the declared baseline and keep their resources [ARCH] (MVP §3 L214; NVI §2 NVI-06 L55) | Be disabled to meet nv-stx footprint targets [ARCH] (MVP §3 L214) |
+| Third party: GDB/LLDB | On-demand development debugger | Launch on demand over authenticated SSH with private IPC [ARCH] (PDE §5 L117) | Run resident or expose a public port [ARCH] (ADMIN §9.5 L342; DIST §2.1 L61) |
+| Third party: NVIDIA native libraries (DOCA, cuObject, NIXL) | Declared native dependencies of data services and providers | Ship as pinned `native-dependency` artifacts behind the `native/nvidia-shim` boundary and load only in admitted data services/providers [ARCH] declared versioned dependencies (DIST §1 L13; MVP §4 L300); artifact kind [PROPOSED] | Be installed, initialized or discovered by the empty core [ARCH] (MVP §3 L183, L189); turn an NVIDIA container into a tenant plugin [ARCH] (NVI §1 L9) |
+| Third party: external HSM/KMS, identity providers, telemetry and backup destinations | Permitted integration endpoints | Be reached only by admitted providers/adapters with explicit configuration [ARCH] (MVP §3 L80, L177; CPD §1 L59) | Become a host-startup, storage or lb runtime dependency or need an x86 host-side shim [ARCH] (MVP §3 L80; MVP §10 L734; COV §2 L64) |
+
+## 3 Contract
+
+### 3.1 Card classes and forbidden runtime locations
+
+| Card class (config id) | Definition | nv-stx roles permitted | Source |
+|---|---|---|---|
+| `dev-card` | Dedicated qualified BF3 or BF4 in a development profile | All roles as separate processes, including a development KMS process; single-member TiKV/PD | [ARCH] (MVP §3 L222-L224, L230) |
+| `storage-card` | Qualified BF4 with storage the DPU owns or accesses without a host storage service; no Rubin GPU needed | storage, metadata members (TiKV, PD), optionally lb (combined), optionally verifier members when no KMS fleet exists (OD-DEP-15) | [ARCH] (MVP §3 L225-L227; MVP §1 L48; MVP §19 L1370, L1408); verifier placement [PROPOSED] |
+| `ingress-card` | Qualified BF4 without enrolled data storage | lb and the CP-020 publisher; not an execution candidate | [ARCH] (MVP §12 L908; MVP §3 L82) |
+| `embedded-ingress` | Operator-controlled BF4 in a Rubin compute tray or infrastructure node, after §19 qualification | lb and CP-020 publisher only, on the DPU Arm domain; no cache/boot drive enrollment, no metadata voters | [ARCH] (MVP §3 L82; MVP §19 L1392-L1394) |
+| `frontend-card` | Qualified BlueField hosting the HAProxy frontend tier in a complete DPU-hosted deployment (the tier may instead be customer infrastructure) | HAProxy only, sized and qualified as its own tier; never holds TLS keys or object metadata | [ARCH] (MVP §3 L80, L155) |
+| `kms-card` | Qualified BF3 or BF4 running only KMS, its state store and required platform/management services; BF3 KMS support is qualified separately for the key-service workload and never implies BF3 storage support | kms, optionally verifier | [ARCH] (MVP §3 L228; MVP §3 L274; MVP §19 L1408) |
+| `mgmt-card` | Qualified BF3/BF4 in the trusted shared management pool, used only when verifier members are not placed on KMS or storage cards | verifier (and optionally CP-023) | [ARCH] verifier runs on admitted cards (MVP §3 L260, L274); class [PROPOSED] (OD-DEP-15) |
+| `mgmt-host` | Approved management infrastructure outside the appliance data path (the remote admin console is a permitted integration endpoint) | headless console backend only; never verifier, lb, storage, KMS or TiKV/PD | [ARCH] console on management infrastructure (DIST §4 L113); lb/storage/KMS never on an x86 host (MVP §3 L80); TiKV/PD never off DPU (MVP §6 L391); verifier only on admitted BlueField cards (MVP §3 L260; MVP §22 L1592, L1606; INV-DEP-45); host platform OD-DEP-16 |
+| `workstation` | Developer or build machine, any supported architecture | PDK console backend, CLI/MCP, builds; never a product runtime | [ARCH] (PDE §1 L13; MVP §3 L240) |
+| `network-services-node` | A network-services node explicitly fitted with an operator-accessible BlueField | none until its bill of materials is established and qualified; then at most the `embedded-ingress` role set | [ARCH] conditional option (MVP §19 L1388, L1392) |
+
+Forbidden runtime locations for every nv-stx server process (lb, storage, KMS, agent, verifier, providers,
+workers, TiKV/PD; the console backend on `mgmt-host` is the only off-card nv-stx service, as a permitted
+integration endpoint) [ARCH]: x86 host processes, host-mounted filesystems, external metadata databases and
+external orchestration clusters (MVP §3 L80; MVP §22 L1592, L1606); the host Vera CPU and switch management CPUs
+(MVP §3 L82); NVLink/Spectrum switch control CPUs (MVP §12 L826; MVP §19 L1388). Ordinary BF4 DPUs, the
+Vera BlueField-4 STX Storage Processor, compute trays and switch CPUs are distinct classes and are never
+conflated in inventory or presets [ARCH] (CHECK L98; MVP §19 L1386, L1404). BF3 storage/ingress production
+support remains a separate, undecided decision and is not a supported card class here; initial storage/ingress
+production pools are BF4 and BF3 development uses the same formats without implying BF3 production support or
+BF4-equivalent throughput [ARCH] (MVP §2 L56; MVP §19 L1408). Mixed-generation lab clusters need their own codec,
+capability, resource and scheduling qualification [ARCH] (MVP §19 L1408). Specifications of a different STX
+processor are never imported into a BF4 preset [ARCH] (MVP §2 L57). The exact OEM bill of materials, rack counts
+and placement are pinned per deployment [ARCH] (MVP §19 L1374). Independent backup systems and telemetry or
+notification destinations are permitted external endpoints; no external workflow engine, CPU processing service,
+GPU, Kubernetes cluster or undisclosed host helper is ever a mandatory runtime [ARCH] (CPD §1 L59;
+FUTURE-AI-DATA-CENTER-PLAN §3 L45). A server-side component that does not fit a qualified BlueField needs an
+explicit architecture decision, and every new server-side process needs an explicit row in §3.2, a card class, a
+preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45).
+
+### 3.2 Process catalogue
+
+| Process | Binary (in its release tree) | systemd unit | Runs as | Resident | Card classes | Source |
+|---|---|---|---|---|---|---|
+| Management host + node agent | `bin/nv-stx-agent` (core-only package) | `nv-stx-agent.service` | `nvstx-agent` | Yes, the only one in the empty core | every nv-stx card | [ARCH] one resident host process (MVP §3 L187); agent duties (MVP §3 L170); one process and binary for both [PROPOSED] (OD-DEP-18; brief §4 `services/nv-stx-agent`) |
+| Privileged helper | `bin/nv-stx-helper` (core-only package) | `nv-stx-helper.path` → `nv-stx-helper.service` (oneshot) | root, bounded capability set | No | every nv-stx card | [PROPOSED] (OD-DEP-04) |
+| Core updater | `bin/nv-stx-helper core-update` | `nv-stx-updater.path` → `nv-stx-updater.service` (oneshot) | root | No | every nv-stx card | [ARCH] lazily launched trusted host updater (ADMIN §1.1 L38); unit [PROPOSED] |
+| Ingress | `bin/nv-stx-lb` (data-service release) | `nv-stx-lb.service` | `nvstx-lb` | When role assigned | dev-card, ingress-card, storage-card (combined), embedded-ingress | [ARCH] (MVP §3 L162, L218) |
+| Storage + extension host | `bin/nv-stx-storage` (data-service release) | `nv-stx-storage.service` | `nvstx-storage` | When role assigned | dev-card, storage-card | [ARCH] (MVP §3 L163-L164, L177) |
+| Plugin workers, configuration preview workers | `entrypoints[kind=worker]` of the plugin/provider package | none (spawned into `nv-stx-storage.service`'s delegated subtree) | per-worker UID from the storage worker range | No, lazy, bounded warm pool | where storage runs | [ARCH] lazy workers (MKT §16 L714; PCFG §3 L81); placement [PROPOSED] (OD-DEP-06, OD-DEP-17) |
+| Provider processes | `entrypoint` of the provider package | `nv-stx-provider@cp-023.service`, `@cp-020`, `@cp-005`, `@cp-006`, each with its `nv-stx-provider@<cp>.socket` (the `nvpv/1` channel to its host, §3.5, §3.9) and, for `@cp-005` and `@cp-020` (hosted by nv-stx-storage and nv-stx-lb, handlers of `nv-stx.mgmt-handler.v1`), `nv-stx-provider-mgmt@<cp>.socket` (the `nvpv/1` management-dispatch channel to nv-stx-agent, §3.5, §3.9) | `nvstx-cp023`, `nvstx-cp020`, ... | When installed and configured | per provider | [ARCH] CP-023 across the host process boundary (CPD §1 L45); CP-020 companion (MVP §16 L1141); process link mode [PROPOSED] (SEAM-01 §3.6; OD-DEP-26); socket units [PROPOSED] (SEAM-16 OD-EXT-27 (a), §3.19.5; SEAM-12 0x0062, 0x0063) |
+| NVIDIA adapter providers | `entrypoint` of the `nv-stx-nvi-NN-<name>` package (`providers/nvi-NN-<name>/`, SEAM-26 OD-NVP-04) | `nv-stx-provider@nvi-NN-<name>.service` with its `.socket`, in `nvstx-prov.slice` | per the account rule below, for example `nvstx-nvi06dts` | When installed, explicitly configured and admitted; never on package installation | per the descriptor's `placement` (SEAM-26 §3.11, §3.14) | [ARCH] install and configure before discovery/subscriptions run (ADMIN §9.7 L368); no second integration daemon (NVI §3 L123); separate measured budgets (NVI §4 L144); unit, slice and account [PROPOSED] (SEAM-26 §3.14, OD-NVP-18) |
+| Authentication providers | `entrypoint` of the provider package (first: `providers/authn-reference`, SEAM-01 §3.6) | `nv-stx-provider@authn-<name>.service` with its `.socket`, in `nvstx-prov.slice` | per the account rule below, for example `nvstx-authnreference` | When installed and configured | cards whose host (nv-stx-agent, or nv-stx-lb) uses it | [ARCH] one real developer reference integration in M1 (CPD §2 L91); providers outside the host's failure boundary (CPD §1 L45); instance name, process link mode and account [PROPOSED] (SEAM-01 §3.6; SEAM-12 0x0062) |
+| TiKV | server binary of the pinned TiKV release (third-party runtime artifact; executable name and flags qualified in M0) | `nv-stx-tikv.service` | `nvstx-tikv` | When metadata member | dev-card, storage-card | [ARCH] (MVP §3 L167; MVP §6 L395) |
+| PD | server binary of the pinned PD release (third-party runtime artifact; qualified in M0) | `nv-stx-pd.service` | `nvstx-tikv` | When PD member | dev-card, three (or five) storage cards | [ARCH] (MVP §3 L168) |
+| KMS (state store embedded) | `bin/nv-stx-kms` (KMS release) | `nv-stx-kms.service` | `nvstx-kms` | When role assigned and selected features need keys | kms-card; dev-card (development profile only) | [ARCH] (MVP §3 L165; MVP §10 L663, L674); embedded store [PROPOSED] (OD-DEP-14) |
+| Verifier: admission signer + verifier worker (two processes under one unit, SEAM-13 §3.17) | `bin/nv-stx-verifier` (management-service release): the signer process (decision-signing and issuing keys, replicated verifier journal, API listener) spawns `bin/nv-stx-verifier worker` as a child (parses untrusted evidence and CSRs; seccomp; no network except the signer channel and the collateral mirror SEAM-13 §3.17 allows; never holds a signing key) | `nv-stx-verifier.service` (`CAP_SETUID CAP_SETGID` in its bounding and ambient sets only to start the worker under its own uid) | signer `nvstx-verifier`; worker `nvstx-verifier-worker` | When role assigned | kms-card when a KMS fleet exists; otherwise storage-card or mgmt-card; dev-card for functional tests only (never admits its own card) | [ARCH] runs on admitted cards, may colocate with KMS (MVP §3 L169, L260, L274); placement [PROPOSED] (OD-DEP-15, aligned with SEAM-13 OD-ID-07); signer/worker split and uids [PROPOSED] (SEAM-13 §3.17); name: [PROPOSED] decision, named by product owner 31 Oct 2026 (the architecture does not name it) |
+| Console | `bin/nv-stx-console` | `nv-stx-console.service` (production); user process (PDK) | `nvstx-console` | On its host only | mgmt-host; workstation or mgmt-host (PDK) | [ARCH] (DIST §4 L113; PDE §4 L72); name: [PROPOSED] decision, named by product owner 31 Oct 2026 (the architecture does not name it) |
+| HAProxy (optional on BF) | `bin/haproxy` (third-party runtime artifact) | `nv-stx-frontend.service` | `nvstx-frontend` | When the DPU-hosted frontend profile is selected | frontend-card | [ARCH] (MVP §3 L80); unit [PROPOSED]; configuration semantics SEAM-12 |
+| `nv-stxctl` | `bin/nv-stxctl` (core-only package) | none | invoking user (root for local mode and enable verbs) | No | every nv-stx card; workstation | [ARCH] (MVP §3 L173, L183) |
+| GDB/LLDB | `artifact_kind = debug-tool` | none (`systemd-run --slice=nvstx-dev.slice` by the operator over SSH) | root (SSH session) | No | dev-card in development mode only | [ARCH] (PDE §5 L117; ADMIN §9.5 L342); artifact kind [PROPOSED] |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | workstation binaries | none | developer | No | workstation | [ARCH] (PDE §4 L72) |
+
+Rules:
+
+- [ARCH] The extension host is shared code inside the existing services, not a fourth global authority or
+  a resident daemon per installed package (MVP §3 L177). There is no per-namespace daemon, timer or service
+  instance (MVP §5 L361; MVP §16 L1171; ADMIN §1 L17).
+- [ARCH] `nv-stx-lb` and `nv-stx-storage` are separate supervised services sharing libraries and versioned
+  schemas; a same-process implementation is not required (MVP §3 L218; MVP §4 L288).
+- [ARCH] No dedicated nv-stx debug relay, debug daemon, second listener or channel-preservation process
+  exists (MVP §3 L252; ADMIN §9.5 L340; MVP §23 L1752, L1756).
+- [ARCH] Vendor containers, inspection engines and collectors stay outside the minimal empty-core resident
+  budget (CPD §4 L183); NVIDIA adapters add no integration daemon (MVP §20 L1542; NVI §3 L123).
+- [PROPOSED] Process names (`comm`) equal the binary names above so `pgrep -x` and the supervision profile
+  agree.
+- [PROPOSED] Provider unit instance names are `cp-NNN`, `nvi-NN-<name>` (SEAM-26) or `authn-<name>`, all
+  `[a-z0-9-]`. Each instance's service account is `nvstx-` followed by the instance name with its dashes removed
+  (`cp-023` → `nvstx-cp023`, `nvi-06-dts` → `nvstx-nvi06dts`, `authn-reference` → `nvstx-authnreference`), at most
+  31 characters (a conservative OS user-name limit, qualified per OS in M0); an instance whose account name would
+  be longer is refused at installation. Every provider unit runs in `nvstx-prov.slice` with the per-unit budget of
+  §3.8.
+- [ARCH] No plugin gets its own web server or listener; configuration and status go through the shared
+  management API (MKT intro L9; PCFG §1 L13; MVP §23 L1716). [PROPOSED] Plugin and provider packages may ship
+  `units` only for the execution classes in §3.14 that own a service process; no package may install cron jobs,
+  systemd timers, shell access or administrator permissions [ARCH] (CPD §5 L238).
+- [ARCH] No unimplemented future service runs as a placeholder process or becomes an MVP runtime prerequisite
+  (MVP §18 L1352); no vector database, inference engine, tenant-specific service, GPU scheduler, CUDA model runtime,
+  TEE runtime or workflow engine is a mandatory core dependency or resident in the tiny host (MVP §20 L1546;
+  NVI §2 NVI-14 L107; CONF §12 L465; MKT §10 L505).
+- [ARCH] The confidential-phase contracts are internal Rust/API boundaries; they add no daemon, network hop or
+  confidential hardware to MVP deployments (MVP §4 L318).
+- [ARCH] The built-in core contains the development capability gates and dispatch hooks; debug workers, symbols
+  and analysis tooling load only for explicit development sessions (ADMIN §9.5 L338).
+
+### 3.3 Placement profiles
+
+Profile identifiers are configuration values (`deployment.profile`) [PROPOSED]; the role sets are [ARCH]
+(MVP §3 L220-L234).
+
+| Process ↓ / profile → | `empty-core` | `dev-combined` | `dev-combined-kms` | `prod-storage` | `prod-ingress` | `prod-combined` | `prod-embedded-ingress` | `kms-dedicated` | `mgmt-services` | `prod-frontend` | `console-host` |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Card class | any nv-stx card | dev-card | dev-card | storage-card | ingress-card | storage-card | embedded-ingress | kms-card | mgmt-card | frontend-card | mgmt-host (not an nv-stx card) |
+| nv-stx-agent | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | – |
+| nv-stx-lb | – | ● | ● | – | ● | ● | ● | – | – | – | – |
+| nv-stx-storage + workers | – | ● | ● | ● | – | ● | – | – | – | – | – |
+| TiKV | – | ● (1 member) | ● (1 member) | ○ member | – | ○ member | – | – | – | – | – |
+| PD | – | ● (1 member) | ● (1 member) | ○ (3 or 5 cards) | – | ○ | – | – | – | – | – |
+| CP-020 publisher | – | ● (one, no successor) | ● | – | ● | ● | ● | – | – | – | – |
+| CP-020 1 Hz baseline | – | ● (local) | ● | ○ | ○ | ○ | – | – | – | – | – |
+| CP-023 provider | – | ● | ● | ○ | ○ | ○ | – | – | ○ | – | – |
+| nv-stx-kms | – | – | ● (separate process) | – | – | – (OD-DEP-28) | – | ● | – | – | – |
+| nv-stx-verifier | – | ○ (functional tests only; a decision for its own card is refused) | ○ (same) | ○ (no KMS fleet, OD-DEP-15) | – | ○ (no KMS fleet, OD-DEP-15) | – | ○ | ● | – | – |
+| HAProxy (`nv-stx-frontend`) | – | – (direct development ingress, MVP §3 L232) | – | – | – | – | – | – | – | ● | – |
+| nv-stx-console | – | – (PDK on workstation or mgmt-host) | – | – | – | – | – | – | – | – | ● |
+
+● required · ○ optional (placement policy) · – absent. Profile identifiers and the card-class row are [PROPOSED];
+the role sets per profile are [ARCH] as cited in the rules below.
+
+| Rule | Tag |
+|---|---|
+| Single-card development uses explicitly configured single-member TiKV/PD (and KMS) groups and never fabricates replicas, EC domains or voters with extra processes | [ARCH] (MVP §3 L230, L232) |
+| The key-using development profile adds a separate `nv-stx-kms` process with independent local key state; it never qualifies as a dedicated production key boundary | [ARCH] (MVP §3 L230, L236; MVP §10 L674) |
+| Production KMS placement is dedicated by default; KMS on a production storage/LB card is a separate, explicitly weaker trust-boundary profile not covered by the enterprise profile; whether that profile is offered in M1 is OD-DEP-28 (MVP §3 L218 also says "combined LB/storage placement remains supported") | [ARCH] (MVP §3 L218; MVP §10 L682); M1 scope open (OD-DEP-28) |
+| A deployment without key-using features runs no `nv-stx-kms` unit at all | [ARCH] (MVP §10 L663; MKT §3 L86; MVP §18 L1342) |
+| PD runs on three approved DPUs initially, five for a two-failure control-plane target; KMS normally three independent members | [ARCH] (MVP §3 L168, L228; MVP §10 L676) |
+| An ingress-only card is not an execution candidate, enrolls no cache/boot drives and hosts no metadata voters | [ARCH] (MVP §12 L908; MVP §3 L82) |
+| Co-hosting roles counts as one storage node and at most one ingress failure domain | [ARCH] (MVP §3 L234) |
+| The 1 Hz baseline service may colocate with an LB node under its own budget but must not depend solely on one fast publisher | [ARCH] (MVP §16 L1151) |
+| Co-hosting storage with ingress on a compute-tray DPU needs explicitly enrolled DPU-accessible storage and the complete resource gate | [ARCH] (MVP §19 L1370) |
+| Moving roles between approved DPUs never changes S3 behaviour, object formats, namespace identity or metadata authority; removing the storage role first drains/migrates its responsibilities | [ARCH] (MVP §3 L218) |
+| Kubernetes and DPF are optional deployment choices; the default is the signed systemd bundle | [ARCH] (MVP §19 L1396; NVI §2 NVI-04 L43) |
+| Where an existing DPF, network or fleet owner manages the card, nv-stx integrates with it (readiness/drain and resource requirements through `PlatformLifecycleAdapter`, SEAM-26) and never edits that controller's generated objects or competes with its reconciliation; bare-package installation and empty-host recovery stay independent of any controller; an OEM-managed DPU never makes an external orchestration runtime mandatory | [ARCH] (MVP §3 L212; NVI §2 NVI-04 L43; MVP §19 L1394) |
+| Production ingress uses `1+N` active lb members per participating rack (`G_r = 1 + N_r`, `N_r ≥ 1`), shared across namespace endpoints; replicas on one physical server add no server-failure tolerance; adding an ingress role adds no database voter, storage replica or EC fragment | [ARCH] (MVP §12 L822) |
+| The embedded-BF4 ingress profile is admitted only after the exact SKU and Arm execution mode, the OEM/operator-supported install/upgrade path, approved OS/BSP/firmware/DOCA/certificates and reserved resources for the card's mandatory networking/security/management functions are documented; nv-stx runs there with bounded CPU, RAM, pinned buffers, accelerator/RDMA queues and network bandwidth; owners of flow rules, port configuration and device lifecycle are identified first (SEAM-26); failure of any coexistence gate leaves the shared ingress-only DPU profile as the supported option | [ARCH] (MVP §19 L1394; MVP §18 L1316) |
+| Separate-role and local-versus-remote scheduling stay functional in every profile; a single-card or local-only success never qualifies multi-node, remote RDMA or independent-failure claims | [ARCH] (MVP §18 L1317; MVP §3 L223; PDE §8 L169) |
+
+### 3.4 Users, groups and permissions
+
+All accounts are system accounts created declaratively from `/usr/lib/sysusers.d/nv-stx.conf` (core-only
+package) and from role releases' `sysusers` fragments installed by the helper [PROPOSED].
+
+| Account | Used by | Supplementary groups | Notes |
+|---|---|---|---|
+| `nvstx-agent` | `nv-stx-agent` | `nvstx-admin`, `nvstx-recovery` (only so the agent can give `mgmt.sock` and `recovery.sock` their group without `CAP_CHOWN`; grants nothing else); `nvstx-mdadmin` (only to reach the CP-019 broker socket `mdbroker/broker.sock`, SEAM-12 0x0026) | Owns `/var/lib/nv-stx/agent`, `/var/lib/nv-stx/packages`; never owns release trees; never traverses `/run/nv-stx/storage/` |
+| `nvstx-lb` | `nv-stx-lb` | `nvstx-kmsclient` (only if ingress key purposes are configured); `nvstx-telemetry` | Owns `/var/lib/nv-stx/keys/lb` (service and endpoint keys); owns the lb worker UID range only if SEAM-16 OD-EXT-04 (a) stands |
+| `nvstx-storage` | `nv-stx-storage` | `nvstx-kmsclient` (only when selected features need keys); `nvstx-telemetry` | Owns pool roots (SEAM-04 §3.4), `/var/lib/nv-stx/keys/storage` and the worker UID range |
+| `nvstx-tikv` | TiKV, PD | – | Owns metadata data directories and `/var/lib/nv-stx/keys/tikv` |
+| `nvstx-kms` | `nv-stx-kms` | – | Owns `/var/lib/nv-stx/kms` and `/var/lib/nv-stx/keys/kms` |
+| `nvstx-verifier` | `nv-stx-verifier` signer process | – | Owns `/var/lib/nv-stx/verifier/{journal,signer}`; never shares its uid with the worker (SEAM-13 §3.17) |
+| `nvstx-verifier-worker` | `nv-stx-verifier worker` child process | none | Unprivileged; no writable state directory; no access to `verifier/` key or journal directories [PROPOSED] (SEAM-13 §3.17) |
+| `nvstx-console`, `nvstx-frontend` | their services | – | `nvstx-frontend` owns `/var/lib/nv-stx/keys/frontend` (readiness client key, SEAM-13 §3.12) |
+| `nvstx-cp023`, `nvstx-cp020`, `nvstx-cp005`, `nvstx-cp006`, and one `nvstx-<instance>` account per NVIDIA adapter or authentication provider instance (§3.2 account rule) | provider processes | – (`nvstx-cp023`: `nvstx-mdadmin`, only to reach the CP-019 broker socket, SEAM-12 0x0026) | One account per provider process; `nvstx-cp020` owns `/run/nv-stx/cp020/` |
+| Worker UIDs | plugin and preview workers | none | Subordinate range of `nvstx-storage`: base 1 000 000, 65 536 slots; a slot UID is not reused until its previous process has exited and its files are removed; no login, no home (OD-DEP-06). If SEAM-16 OD-EXT-04 (a) stands, `nvstx-lb` gets its own range, base 1 065 536, 4 096 slots, with the same rules |
+| Group `nvstx-admin` | Operators allowed to use the local management socket | – | Membership does not authenticate; local login still applies [ARCH] (MVP §15 L1071) |
+| Group `nvstx-recovery` | Operators allowed to reach `agent/recovery.sock` | – | Membership does not authenticate; a recovery session with the independently provisioned recovery identity is still required [ARCH] (ADMIN §9.4 L320); group [PROPOSED] |
+| Group `nvstx-telemetry` | Supervised telemetry producers (`nvstx-lb`, `nvstx-storage`, and `nvstx-kms` where it produces samples) reaching the CP-020 local sockets | – | [PROPOSED] (SEAM-12 0x0015, 0x00A0) |
+| Group `nvstx-kmsclient` | Access to the development KMS local socket | – | Only on `dev-combined-kms` |
+| Group `nvstx-mdadmin` | `nvstx-agent` and `nvstx-cp023` reaching the CP-019 broker socket `/run/nv-stx/mdbroker/broker.sock` for `InfraCatalog`/`AdminDomain` operations and metadata health (E-22) | – | Grants no traversal of `/run/nv-stx/storage/` (data-path sockets stay lb-only) [PROPOSED] (SEAM-12 0x0026, OD-NET-23 (a); SEAM-03 OD-MD-09) |
+
+Permission rules [PROPOSED] unless tagged:
+
+| Rule | Tag |
+|---|---|
+| Release trees, binaries, unit files and manifests are `root:root`, directories 0755, files 0444/0555; no service account can modify code it executes | [PROPOSED] (INV-DEP-36) |
+| Each service account can write only its own state, cache and runtime directories | [PROPOSED] |
+| Worker UIDs cannot traverse agent state, pool roots, KMS state, other workers' directories or the storage service's sockets; their only data path is the broker | [ARCH] brokered reads/writes are the only customer-data paths (MKT §5 L186) |
+| Pool roots: owner `nvstx-storage`, mode 0700, files 0600 | per SEAM-04 §3.4 |
+| No nv-stx service uses `setuid` binaries; the helper and updater are the only root nv-stx code and run only on request | [PROPOSED] |
+
+### 3.5 systemd units, slices and supervision
+
+Production supervision is systemd [ARCH] (MVP §3 L175). Unit text ships inside the release that owns the
+binary; the helper installs it, digest-checked, into `/usr/local/lib/systemd/system/` (role and provider
+units) or dpkg installs it into `/usr/lib/systemd/system/` (core-only package) [PROPOSED].
+
+**Slice tree** [PROPOSED]. Slice names avoid the `nv-stx` prefix because systemd treats every dash in a slice
+name as a hierarchy separator (`nv-stx-core.slice` would be a child of `nv-stx.slice` and of `nv.slice`):
+
+```text
+-.slice
+├─ system.slice, kubepods..., ...      platform baseline: untouched by nv-stx (MVP §3 L214)
+└─ nvstx.slice                         all nv-stx processes
+   ├─ nvstx-core.slice                 nv-stx-agent, nv-stx-helper, nv-stx-updater
+   ├─ nvstx-meta.slice                 nv-stx-tikv, nv-stx-pd
+   ├─ nvstx-data.slice                 nv-stx-lb, nv-stx-storage (Delegate: storage/main, storage/workers/<worker-id>;
+   │                                   lb/main, lb/workers/<worker-id> only if SEAM-16 OD-EXT-04 (a) stands)
+   ├─ nvstx-prov.slice                 nv-stx-provider@*.service (their nv-stx-provider@*.socket units hold no process)
+   ├─ nvstx-kms.slice                  nv-stx-kms
+   ├─ nvstx-mgmt.slice                 nv-stx-verifier, nv-stx-console, nv-stx-frontend
+   └─ nvstx-dev.slice                  development-only on-demand debugger, dump writers (absent outside development)
+```
+
+**Core unit** (core-only package; installed disabled, so the package is dormant until enabled):
+
+```ini
+# /usr/lib/systemd/system/nv-stx-agent.service  (sketch; directive set qualified per OS in M0, OD-DEP-23)
+[Unit]
+Description=nv-stx built-in management host and node agent
+Documentation=file:/usr/lib/nv-stx/core/share/supervision-profile.json
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=nvstx-agent
+Group=nvstx-agent
+Slice=nvstx-core.slice
+ExecStartPre=+/usr/lib/nv-stx/core/bin/nv-stx-helper prepare      # idempotent: sysusers/tmpfiles, directory modes
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-agent --config /etc/nv-stx/node.toml
+Restart=on-failure
+RestartSec=2s
+RestartPreventExitStatus=64 69 78       # usage, platform unsupported, config invalid: explicit failure, no loop
+WatchdogSec=60s                         # one ping per 30 s (OD-DEP-21)
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+RuntimeDirectory=nv-stx/agent
+RuntimeDirectoryMode=0755                 # admin.sock is 0600 itself; supervision-state.json is world-readable
+RuntimeDirectoryPreserve=no
+StateDirectory=nv-stx/agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nv-stx/packages /var/lib/nv-stx/services -/var/lib/nv-stx/dev /var/cache/nv-stx /run/nv-stx/helper/queue /run/nv-stx/updater/queue
+# "-" prefix: /var/lib/nv-stx/dev exists only in development mode; without it the unit would fail to start in production
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LimitNOFILE=4096
+TasksMax=64
+CPUWeight=20
+MemoryHigh=112M
+MemoryMax=256M                          # active-profile cap; idle targets in §3.23
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**Role unit** (data-service release; rendered limits come from a drop-in, never from edits to the unit):
+
+```ini
+# /usr/local/lib/systemd/system/nv-stx-storage.service  (sketch)
+[Unit]
+Description=nv-stx storage role
+After=nv-stx-agent.service nv-stx-tikv.service       # ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=nvstx-storage
+Group=nvstx-storage
+Slice=nvstx-data.slice
+Delegate=cpu cpuset memory pids io                      # worker sub-cgroups (OD-DEP-06)
+ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=64 69 78
+TimeoutStopSec=180s                                     # >= drain bound + DMA fence bound (§3.13)
+KillMode=mixed
+# /run/nv-stx/storage is created by the release's tmpfiles.d fragment "d /run/nv-stx/storage 0750 nvstx-storage nvstx-lb -"
+# so nv-stx-lb can reach rpc.sock (SEAM-08); RuntimeDirectory= cannot assign a foreign group. The same fragment creates
+# "d /run/nv-stx/mdbroker 0750 nvstx-storage nvstx-mdadmin -" for the CP-019 broker socket (SEAM-12 0x0026, §3.9)
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID              # worker spawner only; exact set decided with SEAM-16 (OD-DEP-06)
+AmbientCapabilities=CAP_SETUID CAP_SETGID                # a non-root User= gets no capability from the bounding set alone
+ProtectSystem=strict
+ReadWritePaths=/srv/nv-stx/pools /var/lib/nv-stx/storage /var/lib/nv-stx/keys/storage /var/lib/nv-stx/spool/storage
+ReadWritePaths=/run/nv-stx/storage /run/nv-stx/mdbroker /run/nv-stx/supervisor/storage   # its sockets (§3.9); ProtectSystem=strict leaves /run read-only
+ProtectHome=yes
+PrivateTmp=yes
+SystemCallArchitectures=native
+LimitNOFILE=262144
+LimitCORE=0                                             # production: no core dumps of key-holding roles (§3.5 rules)
+# 50-nv-stx-preset.conf drop-in supplies AllowedCPUs, MemoryHigh, MemoryMax, LimitMEMLOCK, TasksMax, IOWeight
+```
+
+```ini
+# /usr/local/lib/systemd/system/nv-stx-storage.service.d/50-nv-stx-preset.conf  (rendered; generation-stamped)
+# nv-stx preset=dev-combined-bf3-b3220@1 generation=12 digest=sha256:...
+[Service]
+AllowedCPUs=7-10
+MemoryHigh=3584M
+MemoryMax=4G
+LimitMEMLOCK=320M
+TasksMax=4096
+IOWeight=200
+```
+
+**Other role and provider units** (sketches; only the lines that differ from the storage sketch) [PROPOSED]:
+
+```ini
+# /usr/local/lib/systemd/system/nv-stx-lb.service
+[Service]
+User=nvstx-lb
+Group=nvstx-lb
+Slice=nvstx-data.slice
+ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx/services/lb/current.json
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE              # lb.s3 binds 443 as non-root (SEAM-12 0x0010, SEAM-12 §11)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/spool/lb /run/nv-stx/supervisor/lb
+# If SEAM-16 OD-EXT-04 (a) stands (metadata-gate workers in nv-stx-lb): Delegate=cpu cpuset memory pids,
+# the lb worker UID range of §3.4 (base 1 065 536, 4 096 slots) with the same per-worker rules as storage,
+# and CAP_SETUID CAP_SETGID added to both capability sets.
+
+# /usr/local/lib/systemd/system/nv-stx-frontend.service  (HAProxy on a frontend-card)
+[Service]
+User=nvstx-frontend
+Group=nvstx-frontend
+Slice=nvstx-mgmt.slice
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE              # VIP:443 (SEAM-12 0x0080)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecReload=<graceful reload of the pinned HAProxy release, qualified in M0>   # helper UnitOp::Reload (§3.6; SEAM-12 §3.10.4)
+
+# /usr/local/lib/systemd/system/nv-stx-provider@.socket  (SEAM-16 OD-EXT-27 (a); SEAM-12 0x0062)
+[Socket]
+ListenStream=/run/nv-stx/providers/%i/nvpv.sock
+FileDescriptorName=nvpv
+SocketMode=0660
+# SocketUser=nvstx-<instance> and SocketGroup=<host group> come from a helper-rendered drop-in
+# nv-stx-provider@<instance>.socket.d/50-nv-stx.conf, because the instance name (cp-023, nvi-06-dts) is not the account
+# name (nvstx-cp023, nvstx-nvi06dts; §3.2 account rule); the host group is nvstx-agent for CP-023, NVIDIA adapters and
+# authentication providers hosted by the agent, nvstx-lb or nvstx-storage for providers they host.
+# nv-stx-provider@<instance>.service is socket-activated from this unit; the host connects (nv-stx-agent never does
+# when the host is nv-stx-lb or nv-stx-storage; it uses nv-stx-provider-mgmt@.socket below). No provider opens a TCP
+# listener for nvpv/1; a provider binds only the SEAM-12 registry rows assigned to it, through nv_stx_net::bind::Binder
+# (today only CP-020: 0x0004 and 0x00A1 TCP, 0x0013 and 0x0014 UDP, plus its local sockets 0x0015 and 0x00A0).
+
+# /usr/local/lib/systemd/system/nv-stx-provider-mgmt@.socket  (SEAM-16 §3.19.5, OD-EXT-27 (a); SEAM-12 0x0063)
+[Socket]
+ListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock
+FileDescriptorName=mgmt
+Service=nv-stx-provider@%i.service
+SocketMode=0660
+SocketGroup=nvstx-agent
+# Present only when the provider's host is nv-stx-lb or nv-stx-storage and its admitted manifest declares
+# nv-stx.mgmt-handler.v1 (today cp-005, cp-020); the helper renders it and the agent starts it with the provider's units.
+# SocketUser=nvstx-<instance> comes from the drop-in nv-stx-provider-mgmt@<instance>.socket.d/50-nv-stx.conf; the drop-in
+# nv-stx-provider@<instance>.service.d/50-nv-stx.conf sets Sockets=nv-stx-provider@<instance>.socket
+# nv-stx-provider-mgmt@<instance>.socket, so either socket activates the service, which receives both descriptors and
+# tells them apart by LISTEN_FDNAMES (nvpv, mgmt). A separate unit is needed because SocketUser/SocketGroup/SocketMode
+# apply to every socket of one unit. Only nv-stx-agent connects here (SO_PEERCRED), never the host.
+```
+
+Supervision rules:
+
+| Rule | Tag |
+|---|---|
+| Role and provider units are **not** enabled at boot; the agent starts them according to its persisted desired role state after rendering presets, and on agent restart it adopts running role units instead of restarting them | [PROPOSED] (OD-DEP-05); agent owns service lifecycle [ARCH] (MVP §3 L170) |
+| Readiness and restart state are kept per role; restarting one role never restarts another | [ARCH] (MVP §3 L236; MVP §12 L938) |
+| Missing optional product capabilities never cause restart loops; a role that cannot start for a configuration or platform reason exits with 78/69 and stays failed with an explicit reason | [ARCH] (ADMIN §1.1 L42, §1.2 L50); exit codes [PROPOSED] |
+| `Type=notify` `READY=1` means the process finished local startup; data readiness is reported separately over the supervisor channel (§3.7, §3.11) | [PROPOSED] |
+| Unit names are stable and published in the supervision profile (§3.22); nothing renames a unit across upgrades | [ARCH] discover actual unit (ADMIN §9.5 L340); stability [PROPOSED] |
+| Process exit, `SIGKILL` after `TimeoutStopSec` or supervisor restart is never treated as DMA completion | [ARCH] (PDE §5 L119; MKT §5 L188) |
+| Processes that cache intermediate keys or unwrapped DEKs (`nv-stx-kms`, `nv-stx-storage`, `nv-stx-lb` with ingress key purposes) keep them in locked, non-dumpable memory (`mlock` plus `MADV_DONTDUMP`, zeroized on eviction) inside their unit's `LimitMEMLOCK`; production units set `LimitCORE=0`; development mode may raise core-dump limits only for the disposable workload inside `nvstx-dev.slice` budgets | [ARCH] locked, non-dumpable key caches (MVP §10 L643); dumps only in development (PDE §3 L66; DIST §2.1 L63); unit settings [PROPOSED] |
+| Every role's readiness/health is answerable before a qualification run starts (through the agent's `/v1/readiness` projection of §3.11); a run that never reached the service is reported as a transport/harness failure, `NO DATA`, never as a product result | [ARCH] (MVP §18 L1282-L1284, L1291); projection [PROPOSED] |
+
+Exit codes for every nv-stx service [PROPOSED]: `0` clean stop; `64` usage; `69` platform unsupported
+(actionable failure, ADMIN §1.2 L50); `70` internal error; `75` temporary failure (restart allowed);
+`78` configuration invalid; abort (SIGABRT) for fail-stop scopes of SEAM-01 §3.12.
+
+### 3.6 Privileged helper and updater
+
+The agent runs unprivileged. Every action that needs root goes through a typed request that systemd
+delivers to a short-lived oneshot [PROPOSED] (OD-DEP-04). This keeps the resident footprint at one process
+[ARCH] (MVP §3 L187) and matches the "lazily launched trusted host updater" [ARCH] (ADMIN §1.1 L38).
+
+```ini
+# /usr/lib/systemd/system/nv-stx-helper.path
+[Path]
+DirectoryNotEmpty=/run/nv-stx/helper/queue
+Unit=nv-stx-helper.service
+[Install]
+WantedBy=nv-stx-agent.service            # enabled together with the agent; absent while dormant
+
+# /usr/lib/systemd/system/nv-stx-helper.service
+[Service]
+Type=oneshot
+Slice=nvstx-core.slice
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper drain-queue --queue /run/nv-stx/helper/queue
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN CAP_KILL
+NoNewPrivileges=yes
+PrivateNetwork=yes                       # the helper never uses the network
+TimeoutStartSec=300s
+```
+
+`nv-stx-updater.path`/`.service` are identical except for the queue `/run/nv-stx/updater/queue`, the verb
+`core-update`, and the broader privileges required by the OS package manager (OD-DEP-02).
+
+Queue protocol [PROPOSED]:
+
+1. The agent first persists the authorizing journal record (§3.20), then writes
+   `/run/nv-stx/helper/queue/<request_id>.json.tmp`, `fsync`s it and renames it to `<request_id>.json`.
+2. The helper accepts a file only if it is a regular file owned by `nvstx-agent`, mode 0600, in a directory
+   `root:nvstx-agent 0770`; it validates against `schemas/config/helper-request.v1.schema.json`, rejects
+   unknown fields, executes, writes `/run/nv-stx/helper/results/<request_id>.json` and removes the request.
+3. Requests are idempotent by `request_id`; the helper keeps a 256-entry completed-ID ring in
+   `/run/nv-stx/helper/done` so a duplicate returns the recorded result.
+
+```rust
+// crates/nv-stx-config/src/helper.rs (sketch; serialised to schemas/config/helper-request.v1.schema.json)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperRequest {
+    pub schema: SchemaTag,                 // "nv-stx.helper-request.v1"
+    pub request_id: OperationId,           // equals the management operation ID where one exists
+    pub node_id: NodeId,                   // SEAM-02
+    pub journal_seq: u64,                  // agent journal record that authorized this action
+    pub expected_development_epoch: DevelopmentEpoch,   // OD-DEP-12: one name everywhere
+    pub action: HelperAction,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperAction {
+    /// Control only units listed in an installed, verified release manifest; name must match `nv-stx-[a-z0-9@-]+\.(service|socket)`.
+    /// `instance_token`: on start/restart of a role unit, the per-launch supervisor-channel token (§3.7) placed in that
+    /// launch's unit environment through a runtime drop-in only root can write; absent for every other unit.
+    UnitControl { unit: UnitName, op: UnitOp, expected_release: ArtifactDigest, instance_token: Option<InstanceToken> },
+    /// Copy a verified staged tree into /var/lib/nv-stx/releases/<digest>/ as root:root read-only, re-hashing every file.
+    InstallRelease { artifact: ArtifactDigest, staged_dir: StagedDirId },
+    /// Atomic symlink switch of roles/<role>/active or installations/<id>/active (rename of a prepared link).
+    ActivateGeneration { target: ActivationTarget, artifact: ArtifactDigest, generation: u64 },
+    /// Install unit text whose digest is listed in the release manifest, plus a rendered preset drop-in.
+    InstallUnit { unit: UnitName, artifact: ArtifactDigest, dropin: Option<PresetDropIn> },
+    /// SEAM-04 pool provisioning: only with an explicit provisioning policy and verified device identity (MVP §5 L367).
+    /// `ownership`: one `OwnershipClaim` per resource the agent's SEAM-26 `OwnershipGuard::check` passed for `Provision`:
+    /// the `WritableDisk` and, where the registry records one, its `StorageController` (SEAM-26 §3.8).
+    ProvisionPool { policy: ProvisioningPolicyRef, device: DeviceIdentity, mkfs: MkfsProfileId, ownership: Vec<OwnershipClaim> },
+    /// Mounts by fs UUID at /srv/nv-stx/pools/<pool_id>/ only; `ownership` as above, checked for `Use`.
+    MountPool { fs_uuid: FsUuid, pool_id: PoolId, ownership: Vec<OwnershipClaim> },
+    UnmountPool { pool_id: PoolId },
+    /// Development only; refused unless expected_development_epoch is a current development epoch.
+    ResetDevWorkspace { workspace: WorkspaceId },
+    StopDebugger { pids: Vec<u32> },       // only processes in nvstx-dev.slice
+    RemoveRelease { artifact: ArtifactDigest }, // refused while any process maps it (§3.17)
+}
+
+/// SEAM-26 §3.8 ownership claim: meaning SEAM-26, Rust declaration and JSON schema this seam. It is built only from L0
+/// types, so neither `nv-stx-config` (L1) nor `nv-stx-helper` links `nv-stx-platform` (SEAM-01 §3.3, §3.6).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipClaim {
+    pub owner_ref: nv_stx_types::platform::ResourceOwnerRef, // SEAM-02 §3.7a (SEAM-01 OD-WS-20 (b), SEAM-26 OD-NVP-19 (b))
+    pub registry_generation: u64,  // agent registry generation at the check (SEAM-26 §3.6); copied to result and audit, never compared
+}
+
+pub enum UnitOp {
+    Start, Stop, Restart,
+    Reload,          // `systemctl reload`: the unit's graceful ExecReload= (HAProxy frontend, SEAM-12 §3.10.4); refused for a unit without ExecReload=
+    ReloadDropins,   // `systemctl daemon-reload` after a drop-in change
+}
+```
+
+`OwnershipClaim` is declared by this seam in `crates/nv-stx-config/src/helper.rs`
+(`nv_stx_config::helper::OwnershipClaim`). `schemas/config/helper-request.v1.schema.json` serialises it as the
+`ownership` array (1-2 items, each `{owner_ref, registry_generation}`, unknown fields rejected). SEAM-26 §3.8 owns
+what it means. It uses only `ResourceOwnerRef` from L0 `nv-stx-types` (SEAM-02 §3.7a; SEAM-01 OD-WS-20 (b); SEAM-26
+OD-NVP-19 (b)), so neither `nv-stx-config` nor `nv-stx-helper` gains an edge to `nv-stx-platform`. SEAM-26's
+`OwnershipProof` (L2) stays inside the agent and never crosses to the helper [PROPOSED].
+
+| Helper rule | Tag |
+|---|---|
+| No shell, no `system()`, no arbitrary path or argument; every value is typed and range-checked | [PROPOSED] |
+| Never formats or reclaims an occupied device without an explicit remotely supplied provisioning policy; never erases an existing filesystem silently | [ARCH] (MVP §5 L367; ADMIN §9.3 L296) |
+| Never flashes firmware/BFB, changes NIC/eSwitch/OVS state, routes, firewall or clock | [ARCH] (MVP §3 L189; NVI §2 NVI-11 L85; NVI §2 NVI-08 L67) |
+| Refuses `UnitControl` on units outside the nv-stx set and `StopDebugger` on processes outside `nvstx-dev.slice` | [PROPOSED]; never kill unrelated processes [ARCH] (PDE §5 L113) |
+| Refuses any action whose `expected_development_epoch` differs from the persisted epoch | [ARCH] mode change invalidates stale work (DIST §2.1 L55); check [PROPOSED] |
+| `ProvisionPool`/`MountPool` refuse a device whose writable ownership is recorded for another engine (for example an SPDK/SNAP service) or another owner in the SEAM-26 ownership registry, and never mount a boot/cache drive that was not explicitly enrolled | [ARCH] one owner per writable disk/controller (MVP §3 L212; NVI §2 NVI-09 L73); no implicit cache/boot drive enrollment (MVP §3 L82; MVP §18 L1316) |
+| `ProvisionPool`/`MountPool` are refused (`DEP_HELPER_REFUSED`) with cause `NVP_NOT_DELEGATED` in any of these cases: `ownership` is empty; no entry's `owner_ref.resource` names the target `WritableDisk` (the device named by `device` for `ProvisionPool`, the device holding `fs_uuid` for `MountPool`) or, where the registry records one, its `StorageController`; the latest `ResourceOwnership` record (`0x80A0`) for an entry's resource in the host journal up to and including `journal_seq` is missing or not `Assigned`, or does not hold the entry's delegation as `Active`; or the entry's `owner_ref.owner` differs from that record. They are refused with cause `NVP_OWNERSHIP_STALE` when the entry's `owner_ref.generation` or delegation version differs from that record. `registry_generation` is copied into the result and audit and is never compared. The helper reads the journal read-only and never writes it | [ARCH] explicit, versioned delegation (NVI §4 L142); claim field and match rule [PROPOSED] (SEAM-26 §3.8, INV-NVP-02, CT-NVP-08) |
+| Never edits `authorized_keys`, sudoers or other OS access policy unless OD-DEP-22 qualifies a typed verb | [PROPOSED] (OD-DEP-22) |
+| `MkfsProfileId` values come from a fixed list owned by SEAM-04; none enables a lower-layer content-deduplication or clone mechanism that could create cross-namespace shared customer extents | [ARCH] (MVP §5 L375); list ownership [PROPOSED] (SEAM-04 OD-PF-06) |
+
+### 3.7 Supervisor channel (agent ⇄ role services)
+
+The agent drives drain, configuration apply and readiness of every role over a local channel; this is the
+"local supervisor channel" assumed by SEAM-08 OD-RPC-13 [PROPOSED]. Roles do not expose their own
+management listeners; the public surface stays on the agent's router [PROPOSED] (SEAM-17 owns the routes).
+
+This is SEAM-17's service control channel (SCC, SEAM-17 §3.21.1) and SEAM-12 listener `svc.supervisor`
+(0x0005). SEAM-17 owns the complete message set and its versioning (`schemas/rpc/mgmt/v1/service-control.proto`,
+generated types in `nv-stx-mgmt-api`); this seam owns the socket path, the direction (role binds, agent connects;
+SEAM-12 OD-NET-21 (1a)), the peer check and the packetization [PROPOSED].
+
+| Property | Value |
+|---|---|
+| Socket | `/run/nv-stx/supervisor/<role>/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`; the role binds, the agent connects; directory `<role account>:nvstx-agent 0750` created by the role release's `tmpfiles.d` fragment; socket owner role account, group `nvstx-agent`, mode 0660. Kept apart from `/run/nv-stx/<role>/` so the agent never gains traversal of data-path sockets (SEAM-08/09) |
+| Peer check | `SO_PEERCRED` uid must equal `nvstx-agent` (role side) or the role account (agent side), plus the per-launch `instance_token` placed in the unit environment (SEAM-17 §3.21.1): the agent generates a fresh token for every start/restart and passes it with the helper's `UnitControl` (§3.6); after the agent's `Hello`, the role returns that token in `HelloAck`, and the agent manages the role only when it matches, so a stale or foreign process with the right uid is never managed as the current launch |
+| Messages and versioning | SEAM-17 §3.21.1 (`schemas/rpc/mgmt/v1/service-control.proto`); the major of `Hello.protocol` must match (§5) |
+| Packetization | (this seam) exactly one protobuf message per `SOCK_SEQPACKET` packet, ≤ 64 KiB, with no `nvrpc/1` frame or header (SEAM-17 §3.21.1, OD-MGT-02) |
+| Library | `nv-stx-runtime::supervisor` implements both ends; it has no `nv-stx-rpc` dependency, so `nv-stx-agent` links no `nv-stx-rpc` (SEAM-01 §3.3 `[artifacts]`, §3.6; SEAM-17 OD-MGT-02) |
+
+Messages this seam's procedures depend on (names and fields are SEAM-17 §3.21.1's): `Hello`/`HelloAck` (role start
+and launch proof, §3.11-§3.12), `Readiness` (readiness, drain and development preconditions, with `lease_count`,
+`outstanding_registered_buffers` and `in_flight_work`), `ApplyConfig`/`ConfigApplied` (§3.17 step 5),
+`Drain` (`kind`; `stage` `StopAdmissions` or `Full`)/`Resume`/`DrainProgress` (`state` `Draining` or `Drained`,
+`dma_fenced`, `unresolved`; `Drained` only with `dma_fenced = true` and nothing `unresolved`) (§3.13, §3.19),
+`PrepareStop`/`StopReady` (`dma_fenced`, `unresolved`, never empty-claimed; §3.13), `FenceEpoch`
+(`development_epoch`: reject work bound to older epochs; §3.21 disable sequence), `StatusQuery`/`FootprintReport`
+(on-request per-role resource sample for §3.23). The management additions `CapabilityReport`,
+`StorageDiscoveryReport`, `DiagnosticsQuery`/`DiagnosticsResult`, `KmsAdmin`/`KmsAdminResult`,
+`ProductDispatch`/`ProductDispatchResult` and `DevControl` are SEAM-17's. `ProductDispatch`/`ProductDispatchResult`
+carry product dispatch to CP-018/CP-019 in nv-stx-storage and CP-021 in nv-stx-lb, split into parts that each fit one
+packet (SEAM-17 §3.2.1), and SEAM-26 §3.6 adds `OwnershipView`, `OwnershipRelease`, `AdviceSetUpdate`,
+`ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute` and `ProposalOutcome` to the same schema through
+SEAM-17's change protocol (listed in SEAM-17 §3.21.1).
+
+Rules: a role sends `Readiness` only on change (event-driven, no polling) [ARCH] event-driven waits
+(MVP §3 L187); `StopReady`, and `DrainProgress` with `state = Drained`, are sent only after capabilities are
+revoked and DMA is drained or fenced [ARCH] (MVP §12 L860); if the `PrepareStop` deadline or the drain bound passes
+first, the role reports `unresolved` (in `StopReady`, or in `DrainProgress` with `state = Draining`) and stays alive
+unless systemd kills it [PROPOSED].
+
+### 3.8 cgroups and resource presets
+
+Resource admission covers the sum of every colocated role and dependency, including development KMS when
+selected, with reserved CPU/memory, bounded caches, registered/local buffers, accelerator queues, disk I/O,
+NIC bandwidth and telemetry subscribers [ARCH] (MVP §3 L234). A preset is the machine-readable form of that
+budget. M0 measures and publishes the presets [ARCH] (MVP §21 L1566); every number in a preset is
+`status = proposed` until measured [ARCH] (MVP §1 L50).
+
+```rust
+// crates/nv-stx-config/src/preset.rs (sketch; schemas/config/resource-preset.v1.schema.json)
+pub struct ResourcePreset {
+    pub id: PresetId,                       // "dev-combined-bf3-b3220@1": name@revision
+    pub schema: SchemaTag,                  // "nv-stx.resource-preset.v1"
+    pub profile: DeploymentProfile,         // §3.3 profile id
+    pub card: CardMatch,                    // part/PSID patterns, min_cores, min_ram_bytes, os, bsp, kernel
+    pub bom: PlatformBomRef,                // §3.27 bill of materials the preset was measured on (digest)
+    pub platform_baseline: PlatformBaseline,// measured non-nv-stx usage kept untouched (MVP §3 L214)
+    pub slices: Vec<SliceBudget>,
+    pub reserves: Reserves,
+    pub status: PresetStatus,               // Proposed | Measured { evidence } | Qualified { evidence }
+}
+
+pub struct SliceBudget {
+    pub slice: SliceName,                   // nvstx-core.slice, nvstx-data.slice, ...
+    pub units: Vec<UnitBudget>,             // per-unit limits rendered as drop-ins
+}
+
+pub struct UnitBudget {
+    pub unit: UnitName,
+    pub allowed_cpus: Option<CpuSet>,       // AllowedCPUs; follows actual device topology (MVP §18 L1230)
+    pub cpu_weight: u16,                    // 1..=10000
+    pub cpu_quota_milli: Option<u32>,       // CPUQuota in thousandths of one core
+    pub memory_high_bytes: u64,
+    pub memory_max_bytes: u64,
+    pub memlock_bytes: u64,                 // LimitMEMLOCK: registered/pinned memory ceiling
+    pub hugepages_2m: u32,                  // 0 unless the profile qualifies hugepages
+    pub tasks_max: u32,
+    pub nofile_max: u32,
+    pub io_weight: u16,
+    pub disk_budget_bytes: Option<u64>,     // state/spool/data directory budget (accounted, not a filesystem quota)
+    pub worker_pool: Option<WorkerPoolBudget>,
+    pub irq_cpus: Option<CpuSet>,           // IRQ placement the role expects; applied only by the NIC owner (SEAM-26)
+    pub nic_queues: Option<u16>,            // NIC queue/steering-table entries reserved from the owner's allocation
+    pub accelerators: Vec<AcceleratorBudget>, // { kind: crypto|compress|ec|dma|rdma_qp, units, owner_ref }; budgets only,
+                                            // no device allocation by DEP (MVP §3 L212; NVI §4 L144)
+}
+
+pub struct WorkerPoolBudget {               // storage's delegated subtree (OD-DEP-06)
+    pub max_workers: u16,
+    pub warm_workers: u16,                  // bounded warm pool (MVP §6 L428)
+    pub per_worker: WorkerLimits,           // memory_max_bytes, cpu_quota_milli, pids_max, nofile_max, output_bytes, wall_ms
+    pub aggregate_memory_max_bytes: u64,
+}
+
+pub struct PlatformBaseline {
+    pub memory_bytes: u64,                  // measured idle + headroom for OVS, kubelet/DTS, DMS, ...
+    pub reserved_cpus: CpuSet,              // cores nv-stx slices never pin to
+    pub services: Vec<String>,              // names recorded for the coexistence report (MVP §3 L214)
+}
+
+pub struct Reserves {
+    pub kernel_and_page_cache_bytes: u64,
+    pub management_recovery_bytes: u64,     // never consumed by data roles (ADMIN §1.2 L54)
+    pub audit_reserve_bytes: u64,           // (MVP §16 L1195)
+}
+```
+
+Fit check (`nv-stx-config::preset::check_fit`) [PROPOSED]; any failure rejects the profile with
+`DEP_PRESET_UNFIT` rather than consuming another service's reserve [ARCH] (NVI §4 L144; MVP §6 L391). SEAM-26 adds
+adapter and activated-vendor budgets to the same sums; a failure caused by adding an NVIDIA adapter or an
+activated vendor service is reported as `NVP_INTEGRATION_UNFIT` and any other failure as `DEP_PRESET_UNFIT`
+(SEAM-26 §3.10, INV-NVP-09) [PROPOSED]. "Vendor services" below are the services an installed
+`SoftwareIntegrationDescriptor` activates for an nv-stx profile (for example SNAP, Firefly or Flow Inspector
+containers): neither nv-stx units nor the pre-existing platform baseline; each counts with its descriptor's
+`budget.per_instance` (`PlatformResourceVector`, SEAM-26 §3.10-§3.11) [ARCH] separate measured budgets plus an
+aggregate card total (NVI §4 L144):
+
+1. `Σ memory_max(nv-stx units, provider units included) + Σ aggregate worker memory + Σ vendor-service
+   memory_bytes + platform_baseline.memory + reserves ≤ card RAM`.
+2. `Σ memlock_bytes + Σ vendor-service pinned_bytes ≤ card registered-memory ceiling`; each unit's
+   `memlock_bytes` = its registered pool ceiling + its locked secret arena (SEAM-15 §8: storage 64 MiB, lb 4 MiB)
+   and is `≥` the registered pool it declares (SEAM-09/SEAM-10 budgets); the registered ceilings of nv-stx-lb and
+   nv-stx-storage together stay within the SEAM-09 §8 hard cap (512 MiB in the starting profile; SEAM-21 §8);
+   `memlock_bytes` never exceeds the OS limit recorded in the BOM. The declared registered pool itself satisfies
+   `registered memory budget ≥ concurrent windows × bytes per window + transformation scratch + repair reserve`
+   [ARCH] (MVP §18 L1221).
+3. `allowed_cpus` of nv-stx units never intersect `platform_baseline.reserved_cpus`; completion-worker cores
+   for lb/storage do not overlap metadata, compression, administration and repair cores where the preset
+   declares separation [ARCH] (MVP §18 L1230); `Σ cpu` of nv-stx units and vendor services fits the cores outside
+   the platform reservation, and `Σ nic_queues` of nv-stx units and vendor services stays within the NIC owner's
+   allocation (SEAM-26).
+4. `hugepages_2m > 0` only in a profile whose evidence qualifies hugepages; the empty core always has 0
+   [ARCH] (MVP §3 L189); `Σ hugepages_2m` of nv-stx units and vendor services ≤ the hugepages the BOM records.
+5. The management/recovery reserve and audit reserve stay outside every data-role budget [ARCH]
+   (MVP §18 L1237; ADMIN §1.2 L54).
+6. A local limit change through the node API cannot allocate cluster capacity or cut below the minimum
+   needed for secure login, durable state and recovery [ARCH] (ADMIN §1.2 L54).
+7. The combined-development fit includes the OS, native adapters, selected encryption/compression/deduplication
+   providers, disk buffers, audit reserve, reliable 1 Hz service, local 30 Hz publisher, required product
+   plugins, isolated workers, on-demand development instrumentation, bounded job queues and enabled
+   representative bundled packages; a fit measured on an empty plugin host is not evidence for the profile
+   [ARCH] (MVP §3 L230; CPD §6 L277).
+8. A fit failure is an actionable failed prerequisite naming the missing capacity or hardware; it never selects
+   a simulated, off-card or host-resident runtime and never moves metadata off the DPU [ARCH] (PDE §2 L25;
+   MKT §11 L513; MVP §6 L391).
+
+Provider unit budgets [PROPOSED]: the `UnitBudget` of a `nv-stx-provider@<instance>` unit is rendered from its
+descriptor's `budget.per_instance` for an NVIDIA adapter (SEAM-26 §3.11, OD-NVP-18) and from the manifest
+`resources` (§3.14) for every other provider; it counts in the fit check like any other unit and outside the core
+budget [ARCH] (NVI §4 L144; CPD §4 L183).
+
+Render outputs [PROPOSED]: for each admitted unit the agent renders (1) its `50-nv-stx-preset.conf` drop-in (§3.5)
+and (2) the process's `ResourceEnvelope` (type owned by SEAM-21 §3.12, §3.17.5; values from the admitted preset:
+cgroup memory, CPU, `LimitMEMLOCK`, queue counts and the `WorkerPoolBudget` values), delivered to the role inside
+its effective configuration generation (§3.10). SEAM-21 uses the envelope as its pool capacities and never raises
+it [ARCH] (MVP §3 L204); the split of static fit (DEP) and runtime admission (ADM) is SEAM-21 OD-ADM-18 (a).
+
+Preset status rules: `Measured` and `Qualified` presets reference their evidence through the qualification
+manifests of SEAM-17 (`S/qualification-manifests`); user-submitted results cannot self-admit an unsupported card
+or profile, and a missing test result is never presented as passed [ARCH] (ADMIN §9.3 L306; COV §3 L75).
+Minimum/recommended card profiles are published only after the complete selected stack has been exercised
+[ARCH] (PDE §8 L157). Supported namespace counts and topology are published per DPU SKU next to throughput
+[ARCH] (MVP §18 L1364).
+
+Starting preset for the single fsp01 card, BF3 B3220 (16 × Cortex-A78AE, 32 GB, memlock ≈ 4 GB, no
+hugepages, baseline ≈ 2.0 GB used at idle; brief §6). **These are starting values to measure in M0, not
+commitments** [PROPOSED]:
+
+| Unit / reserve | CPUs | MemoryMax | memlock | Notes |
+|---|---|---|---|---|
+| Platform baseline (OVS, kubelet + DTS pod, DMS, XLIO/VMA, OS) | 0-1 reserved for nv-stx placement; platform keeps its own placement | 4 GiB (≈2.0 GB measured + headroom) | – | Never disabled or capped by nv-stx [ARCH] (MVP §3 L214) |
+| `nv-stx-agent` (+ helper oneshots) | any, `CPUWeight=20` | 256 MiB (idle target 128 MiB cgroup) | 0 | §3.23 |
+| `nv-stx-tikv` | 2-5 | 6 GiB (block cache 2 GiB) | 0 | SEAM-03 §8 starting preset (4 cores) |
+| `nv-stx-pd` | 6 | 1 GiB | 0 | SEAM-03 §8 (1 core) |
+| `nv-stx-storage` (incl. CP-019 broker 1 GiB) | 7-10 | 4 GiB | 320 MiB | registered ceiling 256 MiB (transform scratch 128 MiB + repair reserve 64 MiB + relay share 64 MiB, SEAM-09 §8) + secret arena 64 MiB (SEAM-15 §8) |
+| `nv-stx-lb` | 11-12 | 2 GiB | 196 MiB | registered ceiling 192 MiB (relay windows 128 MiB + margin, SEAM-09 §8) + secret arena 4 MiB (SEAM-15 §8); network completion cores kept apart from worker/metadata cores (MVP §18 L1230). lb + storage registered ceilings 448 MiB ≤ the 512 MiB hard cap, steady target ≤ 320 MiB (SEAM-09 §8; SEAM-21 §8) |
+| Plugin/preview worker pool | 13-14 shared | 2 GiB aggregate, 256 MiB per worker, max 8 | 0 (64 MiB only for qualified native workers) | lazy, warm ≤ 2 |
+| `nv-stx-provider@cp-020` (publisher + 1 Hz baseline) | 15 | 256 MiB | 0 | resource-bounded companion [ARCH] (MVP §16 L1141) |
+| `nv-stx-provider@cp-023` | any, low weight | 512 MiB | 0 | |
+| `nv-stx-kms` (only `dev-combined-kms`) | 15 | 512 MiB | 64 MiB | locked non-dumpable key memory (MVP §10 L643) |
+| `nvstx-dev.slice` (debugger, dumps, instrumentation) | any | 2 GiB | 0 | separately disclosed development envelope [ARCH] (PDE §8 L171; DIST §2.1 L63) |
+| Kernel, page cache, XFS buffers, reserve | – | remainder of the RAM the OS reports (≈ 7-9 GiB; the usable total is recorded in the M0 BOM, §3.27) | – | |
+
+TiKV upstream guidance warns below 8 cores or 32 GiB for production [ARCH] (CHECK L228); the dev preset
+is explicitly a development profile and its fit is evidence only for that profile [ARCH] (MVP §3 L230).
+
+### 3.9 On-card filesystem layout
+
+[ARCH] The built-in host uses ordinary OS state storage, never the customer XFS/TiKV stack (MVP §1 L14;
+ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identities (MVP §5 L357). Layout
+[PROPOSED]:
+
+```text
+/usr/lib/nv-stx/core/                          core-only package payload (dpkg-owned; root:root 0755, files 0555/0444)
+  bin/nv-stx-agent  bin/nv-stx-helper  bin/nv-stxctl
+  share/release.json  share/release.dsse.json  share/sbom.cdx.json  share/build-record.v1.json
+  share/supervision-profile.json  share/node.toml.example
+/usr/bin/nv-stxctl -> /usr/lib/nv-stx/core/bin/nv-stxctl
+/usr/lib/systemd/system/                       nv-stx-agent.service, nv-stx-helper.{path,service},
+                                               nv-stx-updater.{path,service}, nvstx*.slice
+/usr/lib/sysusers.d/nv-stx.conf  /usr/lib/tmpfiles.d/nv-stx.conf
+/usr/local/lib/systemd/system/                 role/provider/third-party units + <unit>.d/50-nv-stx-preset.conf (helper-written)
+/etc/nv-stx/node.toml                          node bootstrap configuration (root:nvstx-agent 0640)
+/etc/nv-stx/trust/                             operator-provisioned bootstrap trust anchors (root 0644)
+/var/lib/nv-stx/                               root:root 0755
+  agent/                                       nvstx-agent 0700
+    journal/                                   host installation journal (§3.20)
+    audit/                                     bounded local audit segments (format SEAM-18, framing §3.20)
+    log/                                       bounded operational log ring (format SEAM-18)
+    identity/                                  node identity and management key material (format SEAM-13), 0700
+    recovery/                                  independently provisioned recovery identity/policy (SEAM-17/13)
+  core/                                        root 0700: verified core artifacts kept until commit, updater step journal
+  packages/                                    nvstx-agent 0750
+    uploads/<upload-id>/                       resumable upload staging (separate bounded budget)
+    staged/<artifact-digest>/                  verified, inert, unpacked trees awaiting installation
+  releases/<artifact-digest>/                  root:root 0755, files 0444/0555: installed immutable release trees
+  roles/<role>/active -> ../../releases/<d>    root-owned symlink; roles/<role>/generation (text, u64)
+  installations/<installation-id>/active -> ../../releases/<d>   providers, plugins, third-party runtimes
+  services/<role>/                             nvstx-agent:nvstx-<role> 0750: effective-<gen>.json (0440), current.json -> effective-<gen>.json
+  storage/                                     nvstx-storage 0700: worker scratch roots, quarantine bookkeeping (not authoritative)
+  spool/                                       root:root 0755
+    lb/  storage/                              <role account> 0700 (role release tmpfiles.d): SEAM-18 S1 node protected audit spool (§3.7 there),
+                                               `fdatasync`ed; bounded by the unit's `disk_budget_bytes` (SEAM-18 §8: 256 MiB, ≥ 64 MiB)
+  tikv/  pd/                                   nvstx-tikv 0700 (production: on a DPU-accessible NVMe metadata device, §3.26)
+  kms/                                         nvstx-kms 0700 (kms-card: independent filesystem; never beside the unseal secret)
+  keys/                                        root:root 0755: role key stores (SEAM-13 §3.12 "role key store under the role's uid, mode 0600")
+    lb/                                        nvstx-lb 0700, files 0600: lb service keys and namespace endpoint keys
+    storage/                                   nvstx-storage 0700, files 0600: storage service keys incl. the CP-019 `meta` key
+    kms/                                       nvstx-kms 0700, files 0600: KMS service identity keys (KMS key state stays in kms/)
+    tikv/                                      nvstx-tikv 0700, files 0600: TiKV and PD keys, in the form the pinned build accepts (SEAM-13 §3.12, OD-ID-16)
+    frontend/                                  nvstx-frontend 0700, files 0600: HAProxy readiness client key (frontend-card only)
+  verifier/                                    root:root 0755 (cards running nv-stx-verifier; SEAM-13 §3.17)
+    journal/                                   nvstx-verifier 0700: replicated verifier journal
+    signer/                                    nvstx-verifier 0700, files 0600: decision-signing, issuing CA and feed-signing keys
+  dev/                                         nvstx-agent 0750, present only in development mode
+    workspace/  dumps/  tools/<debug-tool-digest>/  kms/
+/var/cache/nv-stx/code/                        globally admitted immutable code cache only (bounded) [ARCH] (DIST §4 L119)
+/srv/nv-stx/pools/<pool-id>/                   data pool mountpoints: root:root 0000 + immutable attribute (SEAM-04 owns content)
+/srv/nv-stx/meta/<media-id>/                   metadata device mountpoints (same protection)
+/run/nv-stx/                                   root 0755 (tmpfs; recreated each boot)
+  agent/                                       nvstx-agent 0755 (RuntimeDirectory)
+    admin.sock                                 root-only: `POST /local/v1/development/enable|disable` only (SEAM-17 §3.10.4, §3.18.2; OD-DEP-13), 0600 (SEAM-12 0x0006)
+    mgmt.sock                                  local management API for nv-stxctl, nvstx-agent:nvstx-admin 0660 (SEAM-12 0x0002): node routes, and the
+                                               other `/local/v1/*` `LocalOnly` routes (node claim, claim-info, development status, external evidence,
+                                               recovery policy) for a uid-0 peer mapped to `node-root` (SEAM-17 §3.10.4)
+    recovery.sock                              recovery identity only (SEAM-12 0x0003), nvstx-agent:nvstx-recovery 0660
+    supervision-state.json                     actual installed units, active digests, mode/epoch (0644, §3.22)
+  helper/{queue,results}/  updater/{queue,results}/    root:nvstx-agent 0770
+  storage/{rpc.sock,payload.sock}              dir nvstx-storage:nvstx-lb 0750, sockets 0660 (SEAM-08/09; SEAM-12 0x0021): nv-stx-lb only
+  mdbroker/broker.sock                         CP-019 broker in nv-stx-storage for nv-stx-agent and nvstx-cp023 (`InfraCatalog`/`AdminDomain`, metadata
+                                               health; E-22): dir nvstx-storage:nvstx-mdadmin 0750 (storage release tmpfiles.d), socket
+                                               nvstx-storage:nvstx-mdadmin 0660; present with the storage role and CP-019 (SEAM-12 0x0026, OD-NET-23 (a))
+  kms/local.sock                               dev-combined-kms only, dir nvstx-kms:nvstx-kmsclient 0750
+  supervisor/<role>/supervisor.sock            dir <role account>:nvstx-agent 0750, socket 0660 (§3.7; SEAM-12 0x0005)
+  cp020/telemetry.sock  cp020/collector.sock   CP-020 local ingest and collector sockets (SEAM-12 0x0015, 0x00A0); dir nvstx-cp020:nvstx-telemetry 0750, sockets 0660
+  providers/<instance>/nvpv.sock               created by nv-stx-provider@<instance>.socket (<instance> = cp-NNN, nvi-NN-<name> or authn-<name>, §3.2);
+                                               dir <account>:<host group> 0750 (provider release tmpfiles.d), socket <account>:<host group> 0660,
+                                               <account> per the §3.2 rule (nvstx-cp023, nvstx-nvi06dts) (SEAM-16 OD-EXT-27 (a), SEAM-12 0x0062)
+  provider-mgmt/<instance>/mgmt.sock           created by nv-stx-provider-mgmt@<instance>.socket only for a provider hosted by nv-stx-lb or nv-stx-storage
+                                               whose admitted manifest declares nv-stx.mgmt-handler.v1 (today cp-005, cp-020); dir <account>:nvstx-agent 0750
+                                               (rendered by the helper with the socket unit), socket <account>:nvstx-agent 0660; nv-stx-agent only, never the host
+                                               (SEAM-16 §3.19.5, OD-EXT-27 (a); SEAM-12 0x0063)
+  (no workers/ entry)                          plugin workers use an inherited socketpair on fd 3, no filesystem socket (SEAM-16 §3.12.1; SEAM-12 0x0060)
+```
+
+| Rule | Tag |
+|---|---|
+| A missing mount never causes writes into its empty mountpoint: mountpoint directories are `0000` and immutable, and SEAM-04 verifies fs UUID and descriptor before any write | [ARCH] (MVP §5 L357); mechanism [PROPOSED] |
+| TiKV WAL/SST files never live under a pool root; in production they sit on a DPU-accessible NVMe metadata device kept apart from bulk object writes | [PROPOSED] (consistent with SEAM-04 §3.4 and MVP §5 L359, "shared database files are governed by Section 6, not exposed through namespace segment access"); NVMe metadata isolated from bulk writes [ARCH] (MVP §18 L1232) |
+| Any directly exposed subtree (worker scratch, broker-served paths) is resolved race-safely (`openat2`-style confined resolution) under filesystem permissions/MAC | [ARCH] (MVP §5 L359) |
+| The host journal, audit and logs live only under `/var/lib/nv-stx/agent/`; package staging and cache use separately bounded budgets | [ARCH] (MVP §3 L197; DIST §4 L119) |
+| Nothing under `/var/lib/nv-stx/` holds customer objects, namespace catalogues or billing ledgers outside the data pools and TiKV directories | [ARCH] (ADMIN §1.1 L36) |
+| `/var/lib/nv-stx/dev/` exists only in development mode and is removed at production re-entry | [ARCH] removal of development artifacts (ADMIN §9.5 L344); path [PROPOSED] |
+| `spool/<role>/` holds only audit events awaiting forwarding into the namespace T1 stream (SEAM-18 §3.7 S1); it is never storage, lock, multipart, plugin or job authority, so an lb restart or replacement still reconstructs without copying local state; its budget is the role unit's `disk_budget_bytes` | [ARCH] bounded spools (MVP §16 L1195); lb holds no durable authority (MVP §12 L852); path and budget [PROPOSED] (SEAM-18 §3.7, §8) |
+| The CP-019 broker socket lives in `mdbroker/`, never under `storage/`: `nvstx-mdadmin` grants the agent and CP-023 only that socket, and `storage/` traversal stays limited to the lb group | [PROPOSED] (SEAM-12 0x0026, OD-NET-23 (a); SEAM-03 OD-MD-09) |
+| Node-local account verifiers live in the host journal; tenant/product local-account records live only in the shared product metadata authority (CP-019 under CP-023) once installed and are never written to `/var/lib/nv-stx/agent` as a fallback | [ARCH] (MVP §1 L18; CPD §1 L41; COV §3 L89) |
+| Source and ARM64 symbol files stay on the workstation by default; when on-card symbols are needed they are deployed as development-only data under `/var/lib/nv-stx/dev/tools/`, matched to the executable digest | [ARCH] symbols may stay on the workstation; matched by digest (PDE §5 L111; DIST §2.1 L61); path [PROPOSED] |
+| Card identity, console association, revocation floors and production recovery state live outside `dev/` and survive a workspace reset | [ARCH] (PDE §2 L37) |
+| KMS bootstrap credentials, trust anchors, encrypted key state and recovery records stay on independent DPU-local storage with protected independent backups; the automatic unseal secret is never placed beside the encrypted database | [ARCH] (MVP §10 L678) |
+| Each `keys/<role>/` store is writable and readable only by its role account (nv-stx roles generate their own keys and the agent relays CSRs only; TiKV/PD and frontend keys are delivered as SEAM-13 §3.12 states); the verifier worker uid has no access to `verifier/`; development exit destroys every role key store's contents (SEAM-13 §3.12) | [PROPOSED] (SEAM-13 §3.12, §3.17) |
+
+### 3.10 Configuration: files, layers and precedence
+
+Kinds of configuration [PROPOSED]:
+
+| Kind | Format | Location | Writer | Reader |
+|---|---|---|---|---|
+| Node bootstrap | TOML (OD-DEP-11) | `/etc/nv-stx/node.toml` | Operator or provisioning image | `nv-stx-agent`, `nv-stxctl` |
+| Desired state (signed, versioned) | JSON over the management API | Host journal (node-local scope) or the installed product backend (cluster scope) | SEAM-17/SEAM-23 delivery | `nv-stx-agent` |
+| Effective role configuration | Canonical JSON (RFC 8785), schema per role release | `/var/lib/nv-stx/services/<role>/effective-<gen>.json` | `nv-stx-agent` | the role process |
+| Resource preset | TOML | `schemas/config/presets/*.toml` in releases | Release pipeline | agent fit check |
+| Third-party config (TiKV, PD, HAProxy) | Native format rendered from typed config | `/var/lib/nv-stx/services/<svc>/` | agent | third-party process |
+
+Bootstrap file (keys from the [ARCH] example configuration shape, MVP §11 L783-L788):
+
+```toml
+# /etc/nv-stx/node.toml
+schema = "nv-stx.node-bootstrap.v1"
+instance_id = "bf-instance-017"
+
+[topology]                       # MVP §11 L783-L788; SEAM-11 owns semantics
+site = "melbourne-dc1"
+rack = "rack-07"
+server = "storage-server-012"
+power-domain = "feed-a-b"        # MVP example key kept verbatim (the one exception to snake_case, rules below)
+
+[management]                     # SEAM-12 owns planes and the port registry
+bind = ["10.9.1.2:7443"]         # SEAM-12 agent.mgmt default port; explicit address:port only, no wildcard
+interface = "oob_net0"           # wait for this interface/address; never fall back to another
+local_socket = true
+
+# No [enrollment] table: the console URL and expected trust are set only by `sudo nv-stxctl console register --url U
+# [--ca-file F]` and persist in the ConsoleBinding record 0x8021 (SEAM-17 §3.17.3; SEAM-23 §3.5.1). Without a binding
+# the agent opens no outbound channel (MVP §3 L200).
+
+[resources]
+preset = "empty-core@1"
+state_budget_bytes = 16777216            # 16 MiB core-owned mutable state (MVP §3 L197)
+staging_budget_bytes = 2147483648        # separately bounded package staging (DIST §4 L119)
+
+[development]
+dedicated_card = false           # operator declaration required before `development enable` (§3.21)
+
+[time]
+servo_owner = "platform"         # nv-stx never runs a clock servo; must match SEAM-26 clock/system owner (§3.25)
+```
+
+Layering (lowest to highest precedence) [PROPOSED]:
+
+| Layer | Source | May set | Audited |
+|---|---|---|---|
+| L0 | Compiled defaults in `nv-stx-config` | everything with a default | no |
+| L1 | Signed release descriptor defaults (PCFG) | keys the release declares | release digest recorded |
+| L2 | Admitted resource preset | resource keys only | preset id + revision |
+| L3 | `/etc/nv-stx/node.toml` | keys with scope `node-bootstrap` only (identity tags, management bind, preset choice, dedicated-card declaration, time servo owner); never the console URL or trust, which live only in `ConsoleBinding` `0x8021` | file digest recorded at load |
+| L4 | Signed desired-state generation (cluster or node authority) | keys with scope `desired` | yes, revision + redacted diff [ARCH] (MVP §15 L1027) |
+| L5 | Local node override through the node API | keys flagged `local_override` | yes [ARCH] (ADMIN §1.2 L54) |
+| Floors | Security floors applied after the merge (signature policy, TLS minimums, audit retention, enrollment/revocation floors) | cannot be lowered by any layer | violations rejected |
+
+| Rule | Tag |
+|---|---|
+| Mode and development epoch are read-only host control metadata, never configuration keys, schema fields or plugin settings | [ARCH] (PCFG §3 L58) |
+| No layer, alias, dynamic option or console-generated form can enable unsigned policy or debugging | [ARCH] (PCFG §3 L58; MVP §3 L250) |
+| Security floors (password hashing, TLS/evidence/signature validation, audit persistence, revocation floors) cannot be weakened to meet footprint targets | [ARCH] (MVP §3 L206; ADMIN §1.2 L54) |
+| Unknown keys are rejected (`DEP_CONFIG_UNKNOWN_KEY`); the agent never renders a key the role release's schema does not declare | [PROPOSED]; unknown required ⇒ reject [ARCH] (MKT §9 L493) |
+| Environment variables are not a configuration layer; only `NOTIFY_SOCKET`, `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`, `WATCHDOG_USEC` from systemd and the per-launch supervisor-channel `instance_token` (§3.7) are read | [PROPOSED] |
+| Keys are `snake_case` dotted paths; quantities carry units in the name (`_bytes`, `_ms`, `_s`, `_milli`, `_count`); limits are integers, never floats. The one exception is the MVP §11 example key `topology.power-domain`, kept verbatim as SEAM-11's desired-state form also keeps it (OD-DEP-11: same key names as the MVP example) | [PROPOSED]; exact decimal handling [ARCH] (MVP §15 L1059); `power-domain` [ARCH] example key (MVP §11 L783-L788) |
+| Cluster-derived keys other seams name are ordinary scope-`desired` keys delivered as configuration generations: `billing.metering_enabled: bool` (default `false`; source CP-023 `S/billing/settings`, `BillingSystem` kind 2; reaches nv-stx-lb and nv-stx-storage, whose reported effective generation SEAM-25 uses before writing `MeteringBoundary::Enabled`), apply `hot_reload` | [PROPOSED] (SEAM-25 §3.22.4); raw storage need not wait for billing [ARCH] (MVP §21 L1566; PDE §7 L151) |
+| Each key declares `apply`: `hot_reload`, `worker_restart`, `service_restart` or `creation_only`; framework rules may narrow a release's declaration | [ARCH] (PCFG §2 L38) |
+| An authorised reapplication of earlier settings is a new generation, never an automatic rollback, and cannot weaken retention or revive fenced ownership | [ARCH] (MVP §15 L1027) |
+
+```rust
+// crates/nv-stx-config/src/effective.rs (sketch)
+pub struct EffectiveConfig<T> {
+    pub schema: SchemaTag,              // "nv-stx.effective-config.v1"
+    pub role: ServiceRole,              // SEAM-02
+    pub generation: ConfigGeneration,   // SEAM-02, +1 per rendered change
+    pub release: ArtifactDigest,        // the role release whose schema validated it
+    pub preset: PresetId,
+    pub values: T,                      // typed per-role struct, deny_unknown_fields
+    pub provenance: BTreeMap<KeyPath, Layer>,   // which layer set each key
+    pub digest: Sha256,                 // over the canonical JSON without this field
+}
+pub enum Layer { Default, Release, Preset, Bootstrap, Desired { revision: u64 }, LocalOverride { revision: u64 } }
+```
+
+### 3.11 Node lifecycle states and readiness
+
+Footprint states [ARCH] (MVP §18 L1358): `absent` (package not installed), `dormant` (installed, unit
+disabled: no process, listener, background job or traffic [ARCH] MVP §3 L185), `enabled-empty`
+(management ready, zero installations), `active-management` (serving administration, installs, logins),
+`enrolled-maintenance` (enrolled: bounded channel and credential/evidence refresh). The three node states
+of COV — dormant factory staging, enabled zero-plugin host, installed product roles — are exposed through
+existing config/status/operations [ARCH] (COV §2 L33).
+
+The readiness record types live in L1 `nv-stx-config` so that L1 `nv-stx-mgmt-api` and L2 `nv-stx-topology`
+(SEAM-11 §3.5, §3.9 embed `RoleReadiness` in `NodeInventoryReport`) can use them; `nv-stx-runtime::readiness` (L4)
+re-exports them and keeps only the behaviour (`sd_notify`, transitions, reporting) [PROPOSED]. This adopts
+SEAM-11 OD-TOP-25 option (a), as the type owner (OD-DEP-29; SEAM-01 §3.4).
+
+```rust
+// crates/nv-stx-config/src/readiness.rs (sketch; re-exported by nv-stx-runtime::readiness;
+// projected by SEAM-17 into /v1/health, /v1/readiness; embedded by SEAM-11 node inventory)
+pub struct NodeReadiness {
+    pub host_live: bool,
+    pub management_ready: bool,               // true on a healthy empty host (ADMIN §1.1 L42)
+    pub journal: JournalState,                // Writable | ReadOnly { reason } (mutations refused)
+    pub mode: NodeMode,                       // nv_stx_config::devmode::NodeMode (§3.21)
+    pub development_epoch: DevelopmentEpoch,  // read-only (PCFG §3 L58)
+    pub footprint_state: FootprintState,      // EnabledEmpty | ActiveManagement | EnrolledMaintenance
+    pub roles: Vec<RoleReadiness>,
+}
+
+pub enum FootprintState { EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // also used by FootprintReport (§3.23)
+
+pub struct RoleReadiness {
+    pub role: ServiceRole,                    // SEAM-02: Lb, Storage, Kms, Verifier, Console, MetadataTikv, MetadataPd, ...
+    pub desired: RoleDesired,                 // Absent | Present { artifact, config_generation }
+    pub process: ProcessState,
+    pub data_ready: DataReady,
+    pub admission: AdmissionView,             // projection of SEAM-13 results: Admitted{gen} | NotAdmitted | Expired | DevelopmentOnly
+    pub effective_generation: Option<ConfigGeneration>,
+    pub loaded_artifact: Option<ArtifactDigest>,
+    pub restarts: u32,
+    pub last_exit: Option<ExitInfo>,          // code/signal, timestamp
+}
+
+pub enum ProcessState { NotInstalled, Stopped, Starting, Running, Draining, Stopping, FencePending, Failed { code: DepCode } }
+pub enum DataReady { Unconfigured, NotReady { reasons: Vec<ReasonCode> }, Ready, Unavailable { dependency: DependencyRef } }
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> NotInstalled
+  NotInstalled --> Stopped: release installed and activated
+  Stopped --> Starting: agent UnitControl start (desired present)
+  Starting --> Running: READY=1 + SCC Hello/HelloAck (instance token matches)
+  Starting --> Failed: exit 64/69/78 or start limit
+  Running --> Draining: Drain (Upgrade, Maintenance, ScaleIn, ModeChange, Enforcement)
+  Draining --> Running: Resume
+  Draining --> Stopping: PrepareStop
+  Running --> Stopping: PrepareStop
+  Stopping --> Stopped: StopReady with dma_fenced
+  Stopping --> FencePending: deadline passed or killed with unresolved resources
+  Running --> FencePending: crash with outstanding device work
+  FencePending --> Stopped: device completion or qualified fencing observed (SEAM-09/10)
+  Failed --> Stopped: operator or desired-state retry
+```
+
+| Rule | Tag |
+|---|---|
+| An empty healthy host reports `management_ready = true` and data readiness `Unconfigured`; it never appears ready to HAProxy | [ARCH] (ADMIN §1.1 L42; MVP §20 L1420) |
+| Unused transforms or an absent data-KMS are not unhealthy; a missing selected provider is an error | [ARCH] (MVP §15 L1027; COV §4 L125) |
+| HAProxy readiness of an lb member = lb `data_ready == Ready` and not draining and admitted (probe semantics SEAM-12) | [ARCH] readiness/drain integration (MVP §3 L161); composition [PROPOSED] |
+| Single-node development status shows its limitations (no successor, no failure tolerance, no production durability) | [ARCH] (MVP §3 L232) |
+| `FencePending` holds registered memory, code mappings and buffers until completion or fencing is observed; production readiness stays closed meanwhile | [ARCH] (ADMIN §9.5 L336; PDE §5 L119) |
+
+### 3.12 Startup sequences
+
+**Agent startup** [PROPOSED] (target ≤ 3 s from launch to local management readiness [ARCH] MVP §3 L201):
+
+| Step | Action | Must not | Failure behaviour |
+|---|---|---|---|
+| 1 | `helper prepare` (ExecStartPre): users, directories, modes | create devices, mounts, hugepages | exit 70 |
+| 2 | Parse `node.toml`, validate against `node-bootstrap.v1` | read env as config | exit 78, no restart loop |
+| 3 | Open journal, replay, truncate torn tail (§3.20) | discard records silently | corruption ⇒ `JournalState::ReadOnly`, continue for diagnosis [ARCH] (ADMIN §1.1 L36) |
+| 4 | Load node identity; on **first** activation generate it (SEAM-13) | ship or reuse factory credentials | – [ARCH] unique identity on first enabled start, not while dormant (MVP §15 L1017; MVP §3 L185) |
+| 5 | Load trust policy and `DevelopmentModeRecord` | infer mode from anything else | – |
+| 6 | Bind the configured management address(es) and local sockets through the SEAM-12 Binder (the only listen path, INV-NET-05); if the address is absent, wait on netlink events | bind wildcard, change routes/firewall | report `NET_BIND_ADDRESS_ABSENT` (SEAM-12 Binder), stay up and retry on netlink events [ARCH] (MVP §3 L185; ADMIN §1.2 L50) |
+| 7 | `sd_notify(READY=1)`; management readiness true | load providers, start collectors, probe storage | – |
+| 8 | Lazily: adopt running role units (read-only systemd query), connect to each role's supervisor socket, send `Hello` and wait for its `HelloAck` (§3.7) | restart running roles | per-role status |
+| 9 | If an active `ConsoleBinding` (`0x8021`) exists: open the outbound console channel with backoff (SEAM-23) | open any channel without a binding | channel status [ARCH] (ADMIN §1.3 L74) |
+| 10 | Reconcile uncertain operations from the journal (core upgrade, installs, mode transitions) | repeat ambiguous mutations blindly | operation status [ARCH] (PDE §5 L115) |
+
+**Role startup on a storage card** (the agent sequences roles; systemd ordering is advisory only):
+
+```mermaid
+sequenceDiagram
+  participant A as nv-stx-agent
+  participant H as nv-stx-helper (oneshot)
+  participant M as nv-stx-tikv / nv-stx-pd
+  participant S as nv-stx-storage
+  participant L as nv-stx-lb
+  participant P as nv-stx-provider@cp-020
+  A->>A: desired roles + preset fit check (DEP_PRESET_UNFIT stops here)
+  A->>H: InstallUnit + preset drop-ins; MountPool (verified UUIDs, SEAM-04)
+  A->>H: UnitControl start nv-stx-pd, nv-stx-tikv (metadata members only)
+  M-->>A: process up; quorum health via SEAM-03 status
+  A->>H: UnitControl start nv-stx-storage
+  S-->>A: READY=1 (sd_notify)
+  A->>S: Hello(protocol)
+  S-->>A: HelloAck(loaded artifact digest, instance token)
+  S-->>A: Readiness(not ready: admission, metadata, pools, time policy)
+  Note over S: admission (SEAM-13), metadata reachable (SEAM-03), pools verified (SEAM-04), time evaluator (SEAM-06)
+  S-->>A: Readiness(ready)
+  A->>H: UnitControl start nv-stx-lb
+  L-->>A: Readiness(ready) → eligible for HAProxy (SEAM-12)
+  A->>H: UnitControl start nv-stx-provider@cp-020
+```
+
+Role startup rules: each role selects its codec/crypto/provider implementations once at service
+initialization where practical, not per request [ARCH] (MVP §4 L343); `nv-stx-lb` and `nv-stx-storage` run
+versioned compatibility checks against each other before the lb routes to a storage instance (SEAM-08 owns the
+handshake) [ARCH] (MVP §4 L288); a service launch or configuration change still requires the software and role
+checks of SEAM-13, while a device/firmware change requires fresh hardware evidence before the role starts
+[ARCH] (MVP §3 L267, L276).
+
+**KMS card** (sequence [PROPOSED]; prerequisites [ARCH] MVP §10 L665, L676-L678): agent → preflight of the
+card-hardening record (§3.25) → `nv-stx-kms` start → sealed state → independent unseal path (SEAM-22) → peer
+admission before replication or unseal [ARCH] (MVP §3 L269) → ready. Rebooting all members together requires the
+independent unseal path [ARCH] (MVP §10 L678).
+
+**Card replacement** [ARCH] (MVP §17 L1202; MVP §12 L852): a replacement BlueField is enrolled as a new card
+identity, its hardware/software capabilities and fresh NVIDIA evidence are validated against approved
+references/policy (SEAM-13), and only then is its desired configuration recovered from the surviving quorum and
+its roles started; nothing is copied from the failed card's local state, and operational identity/key leases
+are issued only after role admission.
+
+### 3.13 Drain, stop and restart ordering
+
+| Role | Ordered steps | Source |
+|---|---|---|
+| `nv-stx-lb` | (1) desired state marks the member draining after rack/group capacity checks; (2) HAProxy stops selecting it; (3) graceful shutdown per protocol: close HTTP/1.1 keep-alive after completed responses, HTTP/2 `GOAWAY` if supported; (4) finish admitted work within the bounded drain interval; reconcile/cancel the rest; (5) revoke capabilities; (6) drain/fence DMA; (7) release TLS/NIC buffer references; (8) destroy registrations and service identity; (9) `StopReady`; exit | Steps 1-8 [ARCH] (MVP §12 L860); step 9 [PROPOSED] |
+| `nv-stx-storage` | (1) stop admitting new executions; (2) cancel workers with deadline, then terminate unresponsive ones; (3) complete or abandon staging per SEAM-05 (never publish on error); (4) drain/fence DMA and registered buffers; (5) flush and release pools (`LOCK`, SEAM-04); (6) `StopReady`; exit | [ARCH] worker deadlines (MKT §5 L188); DMA before reuse (MVP §4 L312); order [PROPOSED] |
+| Storage role removal | Drain/migrate data and metadata responsibilities first | [ARCH] (MVP §3 L218) |
+| `nv-stx-kms` | Stop issuing new leases; existing leases run to their documented expiry; persist; exit | Step order [PROPOSED]; issued leases stay usable only until their documented revocation/expiry deadline [ARCH] (MVP §10 L676) |
+| TiKV/PD | The database's supported rolling procedure (SEAM-03); never more members than quorum allows | [ARCH] (MVP §15 L1081) |
+| Plugin worker | Cooperative cancel with deadline → terminate → fence grants/DMA → clear buffers → slot relabel; reassignment needs a fresh process | [ARCH] (MKT §16 L714; MVP §4 L312) |
+
+`TimeoutStopSec` for a role is rendered as `drain_deadline_ms + fence_deadline_ms + 10 s` [PROPOSED]. A role
+killed by systemd restarts into `FencePending` and reports unresolved resources [ARCH] (ADMIN §9.5 L336).
+Restarting or draining one role never assumes the other role's work or DMA stopped [ARCH] (MVP §12 L938).
+
+### 3.14 Artifact container and manifest
+
+One immutable package format serves unsigned development iteration and signed production release
+[ARCH] (DIST §2 L27); the sole executable target is native ARM64 Linux Rust, compiled off card
+[ARCH] (MVP §4 L310; DIST §1 L17); OCI-compatible distribution and offline export preserve package identity
+[ARCH] (DIST §2 L27; MKT §13 L628). The concrete container is not chosen by the architecture; this section
+proposes it (OD-DEP-07).
+
+**Container `.nvx` v1** [PROPOSED]:
+
+| Property | Value |
+|---|---|
+| Outer format | POSIX pax/ustar tar, not compressed as a whole; streamable |
+| Entry order | `nvx-layout` (text `nvx 1\n`), `manifest.json`, then every file listed in `manifest.files` in listed order, then zero or more `signatures/<nnn>.dsse.json` |
+| Allowed entry types | regular files and directories only; symlinks, hard links, devices, FIFOs, sparse entries and pax `linkpath` are rejected |
+| Names | relative, normalized, `[A-Za-z0-9._+/-]`, no `.`/`..` segments, no `//`, ≤ 255 bytes; every file entry must appear in `manifest.files` exactly once |
+| Metadata from tar headers | ignored (uid, gid, mtime, mode); modes come only from the manifest (`0444` or `0555`) |
+| Limits | `files` ≤ 4 096 entries; `total_size_bytes` ≤ 2 GiB (2 147 483 648) and never above the card's `staging_budget_bytes`, the single artifact maximum that SEAM-16 (package size), SEAM-17 §3.27 (upload size) and SEAM-23 (`source.max_artifact_bytes`) cite; `total_size_bytes` and per-file sizes declared in the manifest and checked while streaming; the reservation's expected size bounds the stream [ARCH] bounded size, safe extraction (ADMIN §5.2 L202); 2 GiB [PROPOSED] |
+| Per-file encoding | `none` or `zstd`; for `zstd` the manifest declares `stored_size`/`stored_sha256` and decoded `size`/`sha256`; decoding stops at the declared size (expansion defence) [ARCH] resist expansion attacks (DIST §4 L117) |
+| Artifact identity | `artifact_digest = "sha256:" + lowercase hex(SHA-256(JCS(manifest.json)))`; JCS = RFC 8785 canonical JSON. The manifest binds every file digest, so the digest identifies all bytes. Exactly 64 lowercase hex digits; uppercase, another prefix or another length is rejected [PROPOSED]. Rust type `ArtifactDigest`, declared in `nv-stx-types` (SEAM-02 §3.7b) and re-exported by `nv-stx-package` |
+| Install hooks | none: installation is data-driven; no file is executed during staging or installation [ARCH] (DIST §4 L117; PDE §3 L62) |
+| OCI projection | an OCI image manifest with `artifactType = application/vnd.nv-stx.artifact.v1`, config blob = `manifest.json` (`application/vnd.nv-stx.manifest.v1+json`), one layer per file (title annotation = path), signatures attached as referrers; the identity remains `artifact_digest`, the OCI digest is only a transport handle |
+
+**Manifest core** (`schemas/formats/artifact-manifest.v1.schema.json`); SEAM-16 owns the `extension` object
+(hooks, provider ABI details, capabilities); PCFG/SEAM-16 own the configuration descriptor it references:
+
+| Field | Type | Req. | Meaning | Tag |
+|---|---|---|---|---|
+| `schema` | `"nv-stx.artifact.v1"` | yes | Manifest schema; unknown major ⇒ reject | [PROPOSED] |
+| `artifact_kind` | enum (below) | yes | Selects install path; `core` never uses plugin installation routes | [ARCH] `artifact_kind=core` (ADMIN §1.1 L30); enum [PROPOSED] (OD-DEP-09) |
+| `name`, `version` | `[a-z0-9-]{1,64}`, SemVer 2.0 | yes | Release name and version | [PROPOSED] |
+| `release_id` | string ≤ 128 | yes | Publisher-scoped immutable release identity | [ARCH] (DIST §2 L31) |
+| `publisher` | `{ id, display }` | yes | `id = "dev-local"` for unsigned development builds; never a fabricated publisher identity | [ARCH] publisher identity (DIST §2 L31); no fabricated publisher evidence (ADMIN §5.2 L196); `dev-local` value [PROPOSED] |
+| `execution_class` | enum `core`, `data-service`, `kms-service`, `management-service`, `product-service-provider`, `data-path-provider`, `processing-worker`, `auth-provider`, `integration-adapter`, `third-party-runtime`, `debug-tool`, `profile` | yes | Privilege class of the same native target | [ARCH] classes are privilege classes, not formats (MVP §4 L312; DIST §1 L21); enum values [PROPOSED] |
+| `target` | `{ triple, cpu_features[], glibc_max, kernel_min, os[], bsp[], doca?, cards[] }` | yes | `triple = "aarch64-unknown-linux-gnu"`; checked against the card | [ARCH] CPU/Linux/BSP/ABI checks (MVP §4 L310; ADMIN §1.3 L72) |
+| `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked against the installed host/services | [ARCH] (ADMIN §5.2 L196) |
+| `entrypoints` | `[{ name, path, kind: service\|worker\|tool }]` | per kind | Executables; `path` must be a `0555` file | [PROPOSED] |
+| `units` | `[{ unit, path, sha256 }]` | data-service, third-party | Unit text shipped with the release (§3.5) | [PROPOSED] |
+| `files` | `[{ path, size, sha256, mode, encoding, stored_size?, stored_sha256? }]` | yes | Complete file inventory | [ARCH] payload digests (DIST §2 L32) |
+| `dependencies` | `[{ name, artifact_kind, artifact_digest }]` | yes (may be empty) | Exact digests only; no ranges, tags or "latest" | [ARCH] exact compatible versions (DIST §4 L119; MVP §15 L1079) |
+| `privileges` | object (class ceiling request; detail SEAM-16) | yes | Requests are not permissions | [ARCH] (MKT §9 L493) |
+| `resources` | `{ memory_bytes, memlock_bytes, cpu_milli, hugepages_2m, disk_bytes, workers? }` | yes | Input to preset fit (§3.8) and SEAM-21 | [ARCH] declared resource requirements (DIST §2 L32) |
+| `config` | `{ descriptor_path, schema_sha256 }` | yes (empty schema allowed) | Configuration descriptor | [ARCH] (PCFG §1 L13) |
+| `build` | `{ source_revision, source_tree_sha256, lockfile_sha256, toolchain_rustc, build_record_path }` | yes | Projection of the SEAM-01 §3.16 build record with its field meanings: `source_revision` = `source.revision` (git commit; a dirty tree is rejected for release), `source_tree_sha256` = `source.tree_sha256`, `lockfile_sha256` = digest of `Cargo.lock`, `toolchain_rustc` = `toolchain.rustc` (full `rustc -vV` output); `build_record_path` names the build record file listed in `files` | [ARCH] (DIST §2 L31; PDE §5 L105); field names [PROPOSED] (SEAM-01 §3.16) |
+| `sbom` | `{ path, format }` | yes | CycloneDX or SPDX inventory | [ARCH] (MVP §10 L724; ADMIN §5.2 L196; MKT §13 L661) |
+| `vex` | `{ path, format }` | no | Vulnerability disposition for the SBOM (CycloneDX VEX) | [ARCH] vulnerability disposition (MKT §13 L661); field [PROPOSED] |
+| `provenance` | `{ path, format }` | production | Build provenance; format in-toto statement with SLSA provenance predicate | [ARCH] build provenance required (MKT §2 L66; MKT §13 L661); format [PROPOSED] (OD-DEP-08) |
+| `qualification_refs` | `[{ kind: test\|qualification\|benchmark, ref, digest }]` | no (empty for development builds) | Test/qualification references bound by the release | [ARCH] (DIST §2 L34); shape [PROPOSED] |
+| `license` | `{ spdx, redistribution }` | yes | | [ARCH] (DIST §2 L34) |
+| `development_only` | bool | yes | `true` for debug builds and debug tools; production rejects | [ARCH] (ADMIN §9.5 L344) |
+| `security_version` | u32 | yes | Anti-rollback counter per `name` | [ARCH] rollback/freeze protection for releases (MKT §13 L667); revocation floors kept across core upgrade (ADMIN §1.1 L38); counter [PROPOSED] |
+| `total_size_bytes` | u64 | yes | Sum of stored sizes | [PROPOSED] |
+| `extension` | object | per kind | SEAM-16 owned | - |
+
+`artifact_kind` values [PROPOSED] (OD-DEP-09): `core` (core-only package release), `data-service`
+(`nv-stx-lb`/`nv-stx-storage` releases), `kms-service`, `management-service` (`nv-stx-verifier`,
+`nv-stx-console`), `provider`, `plugin`, `native-dependency` (for example the `native/nvidia-shim`
+library, SEAM-10), `third-party-runtime` (TiKV, PD, HAProxy), `debug-tool` (development-only GDB/LLDB build),
+`profile` (signed release/profile manifest pinning exact digests per role for one deployment profile
+[ARCH] MVP §3 L175).
+
+Content rules for every kind [ARCH] unless tagged: entrypoints are prebuilt native ARM64 Linux executables
+built from Rust (or, for `third-party-runtime` and `native-dependency`, the declared vendor/third-party binaries);
+interpreters, embedded scripting engines, arbitrary scripts, Python/C/C++ worker implementations and install
+scripts are rejected as a way around the Rust-only rule; schemas, rules and model data are non-executable package
+data (MKT §5 L178; DIST §1 L11; MKT §5 L169). A manifest self-claim such as `language=rust` is never evidence of
+the build inputs; only verified provenance is (DIST §2 L37). Additional models, signature feeds and dynamic
+dependencies are pinned by digest in `dependencies`; arbitrary runtime downloads are prohibited (MKT §9 L493).
+Debug and failpoint-enabled builds (named development failpoints, MVP §20 L1536) set `development_only = true`
+so production admission rejects them; fault injection runs only in controlled environments through a documented
+test API (COV §3 L91) [PROPOSED] binding of failpoints to `development_only`.
+
+```rust
+// crates/nv-stx-package/src/manifest.rs (sketch; DEP-owned core; SEAM-16 adds `extension`)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactManifest {
+    pub schema: SchemaTag,
+    pub artifact_kind: ArtifactKind,
+    pub name: ArtifactName,
+    pub version: semver::Version,
+    pub release_id: ReleaseId,
+    pub publisher: Publisher,
+    pub execution_class: ExecutionClass,
+    pub target: TargetSpec,
+    pub abi: AbiSpec,
+    #[serde(default)] pub entrypoints: Vec<Entrypoint>,
+    #[serde(default)] pub units: Vec<UnitFile>,
+    pub files: Vec<FileEntry>,
+    pub dependencies: Vec<Dependency>,
+    pub privileges: serde_json::Value,     // validated by SEAM-16 schema
+    pub resources: ResourceRequest,
+    pub config: ConfigRef,
+    pub build: BuildRef,
+    pub sbom: InventoryRef,
+    #[serde(default)] pub vex: Option<InventoryRef>,
+    #[serde(default)] pub provenance: Option<InventoryRef>,
+    #[serde(default)] pub qualification_refs: Vec<QualificationRef>,
+    pub license: LicenseInfo,
+    pub development_only: bool,
+    pub security_version: u32,
+    pub total_size_bytes: u64,
+    #[serde(default)] pub extension: Option<serde_json::Value>,
+}
+pub use nv_stx_types::ArtifactDigest;          // declared in nv-stx-types (SEAM-02 §3.7b), re-exported here; text "sha256:" + 64 lowercase hex
+pub struct FileEntry { pub path: RelPath, pub size: u64, pub sha256: [u8; 32], pub mode: FileMode,
+                       pub encoding: Encoding, pub stored_size: Option<u64>, pub stored_sha256: Option<[u8; 32]> }
+```
+
+`ArtifactDigest` is declared in `nv-stx-types` (L0) and re-exported here. SEAM-02 §3.7b owns the Rust declaration and
+its DM-CBE and JSON encodings; this seam owns its meaning and text form (the Artifact identity row above). L1
+`nv-stx-config` (`HelperRequest`, `EffectiveConfig`, the §3.11 readiness record, `PlatformBom`) and
+`nv-stx-console-proto` (SEAM-23) can therefore use it without an L1 → L2 edge. SEAM-16's release digest
+(`nv-stx-extension-api`), SEAM-24, SEAM-26 and SEAM-13 use the same type. SEAM-01 §3.4 records the home [PROPOSED].
+
+### 3.15 Signatures, trust policy and verification
+
+A digest identifies bytes, a signature identifies an authorized signer and provenance describes the admitted
+build; all applicable checks are required and the expected signer/issuer and builder are checked, not mere
+mathematical validity [ARCH] (DIST §2 L37; MKT §2 L66; MKT §13 L661). Build scripts never receive signing
+keys; a separate signing step signs finalized digests after policy checks [ARCH] (DIST §2 L27).
+
+**Signature envelope** [PROPOSED] (OD-DEP-08): DSSE envelopes in `signatures/*.dsse.json`.
+
+| Envelope | `payloadType` | Payload | Signer |
+|---|---|---|---|
+| Release signature | `application/vnd.nv-stx.release-statement.v1+json` | `{ artifact_digest, artifact_kind, name, version, security_version, release_id }` (JCS) | Publisher key admitted in the trust policy |
+| Build provenance | `application/vnd.in-toto+json` | in-toto Statement, subject = `artifact_digest`, predicate = SLSA provenance (builder id, source revision, lockfile digest, toolchain) | Admitted builder identity |
+| Revocation/freshness metadata | `application/vnd.nv-stx.trust-timestamp.v1+json` | `{ sequence, issued_at, expires_at, revoked_digests[], revoked_keys[], min_security_version{name→u32} }` | Trust-root key |
+
+Algorithms: ECDSA P-256/SHA-256 and Ed25519 through `aws-lc-rs`; ML-DSA-65 reserved as an optional second
+signature [PROPOSED] (OD-DEP-08). The actual algorithm of every accepted signature is recorded in the
+`VerificationRecord` [PROPOSED], by analogy with the architecture's rule that actual hardware-signature algorithms
+are recorded independently of PQ transport (MVP §3 L280, which concerns device evidence, not artifact signatures).
+
+**Signing step contract** [PROPOSED] (the architecture fixes the rules; no seam defines the signer interface, so
+DEP does): the signer is a separate service from the builder and accepts only `{ artifact_digest, manifest,
+provenance envelope }`. It verifies that the provenance subject equals `artifact_digest`, that the builder is
+admitted for the source repository and that the required release checks passed, then emits the release DSSE
+envelope; it never receives build inputs, never runs build scripts and its keys never reach the build
+environment [ARCH] (DIST §2 L27; PDE §5 L105). Development success never promotes an artifact's trust: a build
+that ran unsigned enters the normal release test/review/signing pipeline as a new signing request, and a
+console or tenant can never turn an untrusted binary into an approved release by wrapping or re-signing it
+[ARCH] (PDE §5 L107; DIST §2 L37).
+
+**Trust policy record** (host journal record type `0x8011`, §3.20; changed only through the separately authorized and
+audited trust route of SEAM-17, `/v1/system/trust` [ARCH] (DIST §4 L121; ADMIN §4 L140)):
+
+```rust
+// crates/nv-stx-package/src/trust.rs (sketch; schemas/formats/trust-policy.v1.schema.json)
+pub struct TrustPolicy {
+    pub generation: u64,
+    pub roots: Vec<TrustKeyRef>,                    // sign revocation/freshness metadata
+    pub publishers: Vec<PublisherRule>,             // { publisher_id, keys: Vec<TrustKeyRef>, allowed_kinds, allowed_classes }
+    pub builders: Vec<BuilderRule>,                 // { builder_id, keys: Vec<TrustKeyRef>, allowed_source_repos }
+    pub freshness: FreshnessState,                  // last accepted trust timestamp
+    pub freshness_max_age_s: u32,                   // production revocation freshness bound (M0 value)
+    pub anti_rollback: BTreeMap<ArtifactName, u32>, // minimum security_version per artifact name
+}
+/// Package-trust signing key (publisher, builder or trust-root key). Not SEAM-15's `KeyRef`, the KMS key reference.
+pub struct TrustKeyRef { pub key_id: String, pub alg: SigAlg, pub public_key: Vec<u8> }
+pub enum SigAlg { EcdsaP256Sha256, Ed25519, MlDsa65 }
+```
+
+Initial trust for the very first core bootstrap comes from operator-provisioned anchors
+(`/etc/nv-stx/trust/` or the PDK bootstrap tool's trust store), never from inside the package being verified
+[PROPOSED]; the bootstrap package is verified through the normal trust policy before it is enabled
+[ARCH] (PDE §2 L27; DIST §2.2 L69).
+
+**Verification policy** is computed per verification and never accepted from a request:
+
+```rust
+// crates/nv-stx-package/src/verify.rs (sketch)
+pub enum AdmissionMode {
+    Production,
+    Development { epoch: DevelopmentEpoch },     // only from the persisted DevelopmentModeRecord (§3.21)
+}
+pub struct VerificationPolicy<'a> {
+    pub mode: AdmissionMode,
+    pub trust: &'a TrustPolicy,
+    pub platform: &'a PlatformFacts,              // card triple, CPU features, glibc, kernel, OS/BSP, DOCA, SKU
+    pub installed_abis: &'a AbiInventory,
+    pub budgets: &'a StagingBudgets,
+}
+impl VerificationPolicy<'_> {
+    /// allow_unsigned is derived, never stored or settable (ADMIN §9.5 L344).
+    pub fn allow_unsigned(&self) -> bool { matches!(self.mode, AdmissionMode::Development { .. }) }
+}
+
+pub struct VerificationRecord {                  // journal record 0x8030 (§3.20); schemas/formats/verification-record.v1.schema.json
+    pub artifact: ArtifactDigest,
+    pub kind: ArtifactKind,
+    pub name: ArtifactName,
+    pub version: semver::Version,
+    pub mode: AdmissionModeTag,                  // "production" | "development"
+    pub development_epoch: Option<DevelopmentEpoch>,
+    pub signature_status: SignatureStatus,
+    pub provenance_status: ProvenanceStatus,
+    pub signers: Vec<VerifiedSigner>,            // key_id, alg, publisher_id
+    pub builder: Option<String>,
+    pub trust_generation: u64,
+    pub trust_timestamp_sequence: Option<u64>,
+    pub platform_match: PlatformMatch,           // which facts were compared
+    pub verified_at_journal_seq: u64,
+    pub verifier_version: String,
+}
+pub enum SignatureStatus { Verified, NotRequiredDevelopment }      // "verified" | "not_required_development" (PDE §3 L62)
+pub enum ProvenanceStatus { Verified, Unverified }                 // "verified" | "unverified" (PDE §3 L62)
+```
+
+Verification steps, in order; each failure stops verification with the listed code [ARCH] for the checks
+(ADMIN §1.3 L72; DIST §2.1 L53; DIST §4 L117-L123; PDE §3 L62), order and codes [PROPOSED]:
+
+| # | Check | Production | Development | Code on failure |
+|---|---|---|---|---|
+| 1 | Upload bound to authenticated authority, target node, expected digest and generation (SEAM-17/23) | ✔ | ✔ | `DEP_UPLOAD_UNBOUND` |
+| 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
+| 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
+| 4 | Every file digest; whole-artifact digest equals the reserved expected digest | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
+| 5 | Target: triple, CPU features ⊆ card features, `glibc_max` ≤ card glibc, kernel, OS/BSP, SKU, DOCA | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
+| 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
+| 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
+| 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
+| 9 | Source-only content (`.crate`, source tree), build hooks, install scripts | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
+| 10 | Release signature by an admitted publisher key for this kind/class | required | optional (verified and recorded if present) | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED` |
+| 11 | Builder provenance: subject = digest, builder admitted, source repo allowed | required | not required (`unverified`) | `DEP_PROVENANCE_INVALID` |
+| 12 | Revocation freshness within `freshness_max_age_s`; digest and keys not revoked | required | revocations still enforced when known | `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED` |
+| 13 | `security_version ≥ anti_rollback[name]` | required | required | `DEP_ROLLBACK_REFUSED` |
+| 14 | `development_only == false` | required | allowed | `DEP_DEV_ONLY_ARTIFACT` |
+| 15 | Persist `VerificationRecord` and the staged state in one journal append | ✔ | ✔ | `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8; §6) |
+
+Before activation the agent re-checks that the current `AdmissionMode` equals the one recorded at
+verification; a development acceptance from an older epoch, or any development acceptance after the card has
+left development mode, is refused with `DEP_MODE_EPOCH_STALE` [ARCH] (ADMIN §5.2 L200; DIST §4 L123).
+Offline export/import uses this same mode-aware verification path and preserves the artifact digest and the
+available trust evidence; an unsigned offline bundle is admissible only in development mode [ARCH] (DIST §4 L123;
+ADMIN §1.3 L74). An artifact installed or restored during node recovery still needs current cluster admission
+before it serves product requests [ARCH] (MKT §16 L712; CPD §1 L49).
+
+### 3.16 Core-only package
+
+[ARCH] One signed ARM64 core-only package contains the minimal Rust host, the small CLI, mandatory runtime
+dependencies and the service/configuration manifest; one supported package-manager/provisioning operation
+installs it on an already qualified OS; offline verification/install and inventory/removal use normal host
+tooling; it needs no firmware/BSP flash, container/Kubernetes stack, data volume, TiKV/PD, DOCA, Python/Node,
+compiler, SDK, VM image or browser console (MVP §3 L183; CPD §1 L37; MKT §1 L29; PDE §2 L29).
+
+| Content | Path | Size budget [PROPOSED] |
+|---|---|---|
+| `nv-stx-agent` (management host + node agent, built-in TLS/local authentication/signature verification) | `/usr/lib/nv-stx/core/bin/` | ≤ 36 MiB |
+| `nv-stxctl` | same | ≤ 14 MiB |
+| `nv-stx-helper` (prepare, typed actions, `core-update`) | same | ≤ 8 MiB |
+| Units, slices, `sysusers.d`, `tmpfiles.d`, release manifest, signatures, SBOM, build record, supervision profile, example config | `/usr/lib/systemd/system/`, `/usr/lib/sysusers.d/`, `/usr/lib/tmpfiles.d/`, `/usr/lib/nv-stx/core/share/` (§3.9) | ≤ 2 MiB |
+| Newly required shared libraries beyond the pinned base OS | none targeted; any `NEEDED` entry outside the base-OS manifest counts against the budget | ≤ 4 MiB |
+| **Total uncompressed incremental installed bytes** | | **≤ 64 MiB** [ARCH] (MVP §3 L195) |
+
+Excluded from the core-only package [ARCH] (MVP §3 L175, L195; MVP §23 L1736; PDE §2 L29; MKT §3 L119;
+NVI §2 NVI-14 L107): plugins, providers, data-service releases, TiKV/PD, DOCA, the native shim, debug symbols,
+source, the debugger, the PDK and SDK, model assets, heavy AI libraries, inference schedulers or CUDA runtimes,
+an embedded console, and any data-plane initialization code path that runs at install or enable.
+
+Prerequisites outside the package [ARCH]: bootstrap networking and firmware come from a prepared qualified OS
+image or a supported out-of-band provisioning path, never from the management API or the package (MVP §15
+L1029; ADMIN §9.4 L322). Vendor/OEM preinstallation on BF3/BF4 needs an authorized vendor/OEM image and exact
+platform/support qualification; the OEM support policy itself is business qualification outside this seam, and
+DEP owns only its technical consequences (dormant state, package contents, no resource commandeering) (MVP §3
+L181; MKT §1 L31; CPD §1 L39). Disk or platform changes a provider needs are explicit later operations, never
+side effects of installing or enabling the empty core (MVP §3 L183).
+
+Container [PROPOSED] (OD-DEP-01): on Ubuntu-based BlueField OS images (the dev card runs Ubuntu 22.04.5), the
+core-only release is published as one `.nvx` artifact whose payload is a Debian package
+`nv-stx-core_<version>_arm64.deb` **with no maintainer scripts**; users and directories are declared in
+`sysusers.d`/`tmpfiles.d` and materialized by `nv-stx-helper prepare` at first enable. The bootstrap tool
+verifies the `.nvx` (§3.15) and then installs the extracted `.deb` from a local file with the OS package
+manager and no network sources. Other OS images are qualified per OS in M0.
+
+Lifecycle of the package itself [PROPOSED] (local CLI verbs owned by SEAM-17; actions owned here):
+
+| Action | Command (proposed) | Effect |
+|---|---|---|
+| Install (dormant) | `apt install ./nv-stx-core_<v>_arm64.deb` after verification | Files installed; units disabled; no process, listener, timer or traffic [ARCH] (MVP §3 L185) |
+| Enable | `sudo nv-stxctl core enable` | Validates `node.toml`, enables `nv-stx-agent.service` and the helper/updater path units, starts the agent; first start creates identity [ARCH] explicit enable/claim (MVP §3 L183; MVP §15 L1017) |
+| Disable (back to dormant) | `sudo nv-stxctl core disable` | Requires no running roles (or drains them first through the agent); stops and disables units; keeps state |
+| Remove | `apt remove nv-stx-core` | Allowed only after `core disable` (no running role, provider or helper unit; `nv-stxctl` refuses otherwise and the package's absence of maintainer scripts means nothing stops roles implicitly); removes code; keeps `/var/lib/nv-stx` (identity, journal, floors) and the role release trees, which stay inert without the agent |
+| Purge | `apt purge nv-stx-core` plus an explicit state-removal confirmation | Destroys local identity; console-side binding and revocation floors remain, so the card can only re-enroll as a new identity [ARCH] cannot silently reset to unclaimed (ADMIN §1.1 L36) |
+
+### 3.17 Installation store and activation
+
+Applies to every artifact kind except `core` [ARCH] core never uses `/plugin-installations` (ADMIN §1.1 L30).
+
+| Local state (ADMIN §1.1 L36) | Per-card rollout state (DIST §5 L138) | Meaning on the card |
+|---|---|---|
+| – | `desired`, `downloading` | Console-side; card has an upload reservation |
+| `staged` | `verified/staged` | `VerificationRecord` persisted; tree unpacked inert under `packages/staged/<digest>/` |
+| `waiting-for-dependencies` | `waiting` | Exact dependency digests not yet installed/admitted |
+| – | `installing` | Helper `InstallRelease` copying into `releases/<digest>/` |
+| `active` | `active` | `active` link points at the release; generation persisted |
+| `failed` | `failed` | Explicit reason code; previous active generation unchanged if failure preceded the switch |
+| `removed` | `cancelled` / removed | Link removed; release tree eligible for deletion when unreferenced |
+
+Activation [ARCH] is an atomic local generation transition after valid staging and safety checks
+(DIST §5 L138). Mechanism [PROPOSED]:
+
+1. Journal append `InstallationRecord { state: Activating, generation: n+1, artifact }`.
+2. Helper `InstallRelease` (idempotent; re-hashes every file into `releases/<digest>/`).
+3. Helper `ActivateGeneration` with the expected current generation `n` (a mismatch is refused, as every node
+   mutation checks the local installation/configuration generation [ARCH] ADMIN §1.1 L34): create
+   `active.tmp` → `rename(active.tmp, active)`; `fsync` the directory.
+4. Journal append `InstallationRecord { state: Active, generation: n+1 }`.
+5. Apply per the release's declared `apply` behaviour (framework rules may narrow it) [ARCH] (PCFG §2 L38;
+   MKT §11 L543 drain/restart or qualified reload, never native hot-swap); mapping [PROPOSED]:
+   `hot_reload` → supervisor `ApplyConfig` with no drain; `worker_restart` → cancel affected workers with their
+   deadline, fence their grants/DMA, launch fresh workers from the new release; `service_restart` → `Drain`,
+   `PrepareStop`, `UnitControl restart`, readiness gate (§3.19 step 6), `Resume`; `creation_only` → refused for
+   existing instances (`DEP_APPLY_REQUIRES_RECREATE`). Code and memory of the previous release are reclaimed only
+   after in-flight DMA has drained or been fenced [ARCH] (DIST §5 L140).
+
+Crash recovery: on restart the agent compares the journal with the `active` link. Link at `n` and journal
+`Activating n+1` ⇒ state `failed(before switch)`, nothing changed [ARCH] a failed transfer leaves the current
+installation unchanged (DIST §5 L140). Link at `n+1` and journal `Activating n+1` ⇒ complete step 4 and
+report `activation reconciled`. A failure after an authorized activation is reported as explicit
+failure/recovery status, never an invented rollback [ARCH] (DIST §5 L140).
+
+Retention [PROPOSED]: a release tree stays while any running process maps it, any in-flight transfer references
+it, or any `active` link names it; then it is removed under the staging/cache capacity policy. Cache eviction
+never frees an active executable mapping or in-flight transfer [ARCH] (DIST §4 L119). The framework retains no
+obsolete versions for historical data [ARCH] (MKT §16 L718; MVP §20 L1448).
+
+### 3.18 Core upgrade
+
+[ARCH] Node-scoped `/v1/system/upgrades` with `artifact_kind=core`, a staged artifact digest, the expected
+core/mode generation and operation status; built-in host function with zero providers; `POST` plans against an
+already staged immutable core artifact, `/start` begins, `/cancel` only before an unsafe boundary; checks
+target identity, CPU/BSP/ABI, expected core/configuration/mode generations, signature policy, resources and
+required drain; a lazily launched trusted updater persists its journal and replaces/restarts the core through
+OS supervision; node/console identity, revocation floors and durable development mode are preserved; interrupted
+operations reconcile by stable IDs and the digests actually loaded (ADMIN §1.1 L30, L38; COV §2 L60).
+
+```rust
+// services/nv-stx-agent/src/upgrade.rs (sketch; journal record 0x8041, §3.20)
+pub struct CoreUpgrade {
+    pub upgrade_id: OperationId,
+    pub artifact: ArtifactDigest,               // staged, verified core artifact
+    pub from_artifact: ArtifactDigest,          // currently loaded core
+    pub expected_core_generation: u64,
+    pub expected_config_generation: ConfigGeneration,
+    pub expected_development_epoch: DevelopmentEpoch,   // OD-DEP-12
+    pub state: CoreUpgradeState,
+    pub unsafe_boundary_passed: bool,
+}
+pub enum CoreUpgradeState {
+    Planned, Started, Draining, Installing /* unsafe boundary */, Restarting,
+    Committing, Completed, Cancelled, FailedBeforeBoundary { code: DepCode },
+    ActivationUncertain, FailedAfterBoundary { code: DepCode }, RevertedUncommitted,
+}
+```
+
+```mermaid
+sequenceDiagram
+  participant C as Console / nv-stxctl
+  participant A as nv-stx-agent (old)
+  participant U as nv-stx-updater (oneshot, root)
+  participant N as nv-stx-agent (new)
+  C->>A: POST /v1/system/upgrades {artifact_kind: core, digest, expected generations}
+  A->>A: re-verify (§3.15) + generation/mode/resource checks → Planned
+  C->>A: POST /{id}/start
+  A->>A: journal Started; drain roles if the plan requires it
+  A->>U: updater request core-update (journal_seq, expected epoch)
+  U->>U: re-verify digest + epoch; updater step journal "installing" (unsafe boundary)
+  U->>U: install payload with the OS package manager from the local file
+  U->>A: systemctl restart nv-stx-agent
+  N->>N: startup; compute SHA-256 of /proc/self/exe; compare with manifest
+  N->>N: journal Committing → Completed (core_generation+1) once management-ready
+  N-->>C: channel reconnect; operation status Completed with loaded digest
+  Note over U,N: no readiness within health_gate_s and not committed ⇒ ActivationUncertain / FailedAfterBoundary reported; reinstalling from_artifact only on an explicit operator request (RevertedUncommitted, OD-DEP-03)
+```
+
+| Rule | Tag |
+|---|---|
+| Upload or restart success is never reported as completed activation; completion requires the new process to report the expected loaded digest | [ARCH] (DIST §2.2 L71; ADMIN §1.1 L38) |
+| `cancel` is refused once `unsafe_boundary_passed` (`DEP_UNSAFE_BOUNDARY_PASSED`) | [ARCH] (ADMIN §1.1 L38) |
+| Development unsigned core debug builds use this same operation, only after local development enablement and bound to the current epoch | [ARCH] (ADMIN §9.5 L330; DIST §2.2 L69) |
+| Older `security_version` is refused (anti-rollback). A new core that never reaches readiness is reported as explicit failure/recovery status; it is never reverted automatically. Reinstalling the uncommitted `from_artifact` is a separate, explicitly requested and audited recovery operation, refused if that digest is below the current anti-rollback floor; because the failed core's APIs may be unavailable, it runs through the supported bootstrap/provisioning path (operator-authorized SSH or out-of-band provisioning installing the previously verified core package, §3.16), and the restarted core reconciles the updater step journal (§6) | [ARCH] rollback/freeze protection (MKT §13 L667) and revocation floors preserved across core upgrade (ADMIN §1.1 L38); failure after an authorized activation follows explicit failure/recovery status, not an invented rollback (DIST §5 L140; CPD §6 L255); explicit revert operation [PROPOSED] (OD-DEP-03) |
+| The built-in core-upgrade path is separate from CP-023 cluster rollout | [ARCH] (ADMIN §1.1 L38) |
+| Console interruption during a core update is expected; reconcile the same operation and loaded digest after reconnect | [ARCH] (DIST §2.2 L71) |
+
+### 3.19 Role, provider and third-party upgrades
+
+[ARCH] Appliance updates drain one node at a time, check spare capacity/quorum, install a signed release,
+validate health and resume service; supported platform release combinations are qualified with clients active
+(MVP §15 L1081). CP-023 adds coordinated cluster rollout using bounded rolling groups with rack/EC/quorum checks
+(ADMIN §9.3 L305; DIST §5 L138). Package/provider upgrades are pinned and audited; no silent latest-version
+changes (MVP §15 L1079). Plugin changes carry the warning-only policy with no automatic migration or rollback
+(MVP §15 L1081; MKT §9 L418).
+
+Route and authority [PROPOSED]: on one node these mechanics run as the built-in node operation
+`/v1/system/service-upgrades` (plan with `POST`, then `/start`, `/cancel` only before the unsafe boundary; node
+authority, zero providers; SEAM-17 §3.12) for staged `data-service`, `kms-service`, `management-service`,
+`native-dependency`, `third-party-runtime` and `profile` artifacts (SEAM-17 §3.14.2); `core` uses §3.18 and
+`plugin`/`provider` use the installation routes. A CP-023 cluster rollout (`S/upgrades`, ADMIN §9.3 L305; SEAM-17
+§3.20) drives the same per-node operation on each node of a bounded rolling group; it adds no second per-node path.
+
+Per-node mechanics [PROPOSED], steps of that operation: (1) staged + verified (§3.15); (2) capacity/quorum check
+from SEAM-11/SEAM-03 answers "safe"; (3) `Drain` over the supervisor channel; (4) `InstallRelease` + `InstallUnit` +
+`ActivateGeneration`; (5) `UnitControl restart`; (6) readiness gate (`Readiness` ready within
+`role_upgrade.health_gate_s`, default 120 s); (7) `Resume`; (8) report per-card effective generation. A readiness-gate failure leaves the role failed
+with reason and the rollout paused; no automatic rollback of plugins or providers [ARCH] (DIST §5 L140).
+TiKV/PD upgrades follow the database's supported rolling procedure (qualified in M0 for the pinned release) and
+rerun SEAM-03 conformance [PROPOSED]; the releases themselves are pinned in M0 [ARCH] (MVP §6 L395). lb rolling
+upgrades, scale-in and slow start work with persistent/multiplexed connections and slow clients [ARCH]
+(MVP §18 L1310).
+
+Platform maintenance (firmware, BFB/BSP, OS) [ARCH] (MVP §3 L212; NVI §4 L146; ADMIN §9.7 L366; NVI §2 NVI-11
+L85, NVI-16 L119): nv-stx never executes it itself. The order is: stop new admissions, check replica/EC/quorum
+and rack-survival constraints, drain or fence in-flight work through §3.13, checkpoint necessary progress, then
+the admitted platform owner (DPF, DMS, BMC/fleet controller through `PlatformLifecycleAdapter`, SEAM-26) runs the
+update while nv-stx tracks the owner's task ID across retries and distinguishes staging, activation, reboot and
+post-update admission. A timeout or lost connection is an uncertain outcome reconciled with the owner, never
+permission to repeat a flash/reset or take over the controller; a controller outage never transfers ownership to
+nv-stx. Data service resumes only after fresh device evidence, identity and resource ownership are re-verified
+and the ordinary admission, durability and readiness checks pass. Emergency external containment is handled as a
+node failure under the durability model, not as a successful drain. Whenever any component of the tested platform
+matrix (client system, GPU/NIC, CUDA/cuObject/NIXL, BlueField SKU, DOCA/BSP/firmware, switch configuration,
+component placement, storage topology) changes, data-integrity and throughput qualification are rerun before the
+combination is reported supported [ARCH] (MVP §19 L1408).
+
+### 3.20 Host installation journal format
+
+This section is the only definition of the host-journal file layout, frame format, payload encoding and
+record-type registry; SEAM-17 §3.13 and other seams define payload contents only [PROPOSED] (one owner of the
+bytes; payloads come from SEAM-13 §3.3, SEAM-14 §3.19, SEAM-17 §3.13, SEAM-18 §3.5, SEAM-23 §3.5.1 and
+SEAM-26 §3.6, each through this registry).
+
+[ARCH] Bounded, crash-safe local journal for package artifacts/digests, trust and node credentials, consumed
+claims, cluster association, installation/configuration generations, local operations and audit, in the ordinary
+OS state area with atomic persistence and resource bounds; no customer objects, namespace catalogue, billing ledger
+or substitute TiKV quorum; never merged into customer metadata; an undurable install is never acknowledged
+(ADMIN §1.1 L36; MVP §20 L1418; PCFG §1 L15; COV §3 L79). Format [PROPOSED]:
+
+```text
+/var/lib/nv-stx/agent/journal/
+  snapshot-<seq:016x>.nvj      compacted state up to and including seq (at most two kept)
+  log-<seq:016x>.nvj           append segments starting at seq; rolled at 1 MiB, only between batches
+/var/lib/nv-stx/agent/audit/
+  audit-<seq:016x>.nvj         same framing, record type 0x0100 only: audit records moved out of log- segments by
+                               compaction, and audit events not tied to a state mutation (payload SEAM-18 §3.5)
+```
+
+Record frame (little-endian; every segment starts with a `JournalHeader` record):
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `magic` | `0x314A564E` ("NVJ1" in byte order) |
+| 4 | 2 | `header_len` | 32 |
+| 6 | 2 | `flags` | bit0 snapshot record; bit1 audit; bit2 compaction tombstone; bit3 `batch_start`; bit4 `batch_end`; others 0 |
+| 8 | 8 | `seq` | strictly increasing by 1 across all segments |
+| 16 | 2 | `record_type` | bit 15 = critical: an unknown critical type makes the journal read-only for this version |
+| 18 | 2 | `payload_version` | per record type |
+| 20 | 4 | `payload_len` | ≤ 65 536 |
+| 24 | 4 | `payload_crc32c` | CRC-32C of the payload |
+| 28 | 4 | `header_crc32c` | CRC-32C of bytes 0..28 |
+| 32 | n | `payload` | deterministic CBOR (RFC 8949 §4.2.1 core deterministic encoding) (OD-DEP-10); type `0x0100` excepted (below) |
+
+Payload encoding [PROPOSED]: deterministic CBOR (OD-DEP-10) is the only body encoding for every state record type;
+no record has a protobuf variant. Payload owners publish CDDL for their payloads (for example SEAM-23
+`host-journal-con.v1.cddl`; SEAM-17 publishes its MGT payloads as `schemas/records/mgmt/host-journal-mgt.v1.cddl`). The one
+exception is record type `0x0100`: it carries the exact `nvstx.audit.v1` protobuf bytes of SEAM-18 §3.5, because
+the SEAM-18 §3.8 batch digests cover the exact stored event bytes and a re-encoding would break them.
+
+Batches [PROPOSED]: the records of one mutation (its state records, its `OperationRecord`, its `IdempotencyRecord`
+and its `AuditRecord`) form one batch: the first frame sets `batch_start`, the last sets `batch_end`, a one-frame
+batch sets both, and frames written outside a mutation (`JournalHeader`, snapshot records, compaction tombstones)
+set neither. A mutation is one batch; it is acknowledged only after `fdatasync`; a batch without `batch_end` at
+replay is discarded as a whole (SEAM-17 §3.13.1). Group commit may cover batches arriving within 5 ms with one
+`fdatasync` (SEAM-17 §3.13.1). Example: console registration is two batches. `POST /v1/system/console-bindings`
+writes `ConsoleBinding` `0x8021` in state `pending` together with its `console_pairing` `EnrollmentClaim` `0x8023`
+(SEAM-17 §3.17.2; SEAM-23 §3.5.1); enrollment completion (redeem) is then one batch that moves that same `0x8021`
+record from `pending` to `active`, with `ConsumedClaim` `0x8020`, the `IdentityFloors` `0x8013` update and the
+audit record (SEAM-23 §3.5.1; SEAM-17 §3.6, §3.17.1). Ordering of audit before acknowledgment is [ARCH] (MVP §3
+L206; ADMIN §3 L100). Revocation floors have no record of their own: identity and admission floors are in `0x8013`,
+the console credential floor in `0x8021` and installation floors in `0x8032` (SEAM-17 §3.13.1).
+
+Record types (append-only registry; a seam needing a new type requests it through §13):
+
+| Type | Name and content | Payload owner | Critical | Name or source elsewhere |
+|---|---|---|---|---|
+| `0x8001` | `JournalHeader` (format version, node_id, created seq; first record of every segment, snapshots included) | DEP | yes | |
+| `0x8010` | `NodeIdentityRef` (key id, public fingerprint; private key stays in `identity/`) | ID | yes | SEAM-17 `NodeIdentity` |
+| `0x8011` | `TrustPolicy` (§3.15) | DEP | yes | SEAM-17 `TrustAnchor` |
+| `0x8012` | `RecoveryPolicy` (recovery public keys, policy generation, allowed operations) | MGT / AUZ | yes | SEAM-17 §3.19, SEAM-14 §3.19 (formerly listed here as `RecoveryIdentityRef`; code unchanged) |
+| `0x8013` | `IdentityFloors` (key epoch, MK fingerprint, mode/epoch at last floor advance, trust and revocation-feed generations, per-role admission generations) | ID | yes | SEAM-13 §3.3; SEAM-17 §3.13.1 (identity/admission revocation floors) |
+| `0x8020` | `ConsumedClaim` | CON | yes | SEAM-23 §3.5.1 |
+| `0x8021` | `ConsoleBinding` (binding and credential generation, `revoked_credential_floor`) | CON | yes | SEAM-23 §3.5.1 |
+| `0x0022` | `ClusterAssociation` | TOP / CON | no | SEAM-17 `ClusterAssociation` |
+| `0x8023` | `EnrollmentClaim` (pending claims of every kind: kind, secret hash, expiry, state, consumer identity; for console claims the sealed `device_code`, `request_nonce` and request ID; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020`) | MGT / CON | yes | SEAM-17 §3.13.1, §3.17.1; SEAM-23 §3.4.2 pending claim record |
+| `0x8030` | `VerificationRecord` + staged state | DEP | yes | SEAM-17 `StagedArtifact` |
+| `0x0031` | `UploadProgress` (verified ranges, expected size/digest, deadline) | DEP / CON | no | SEAM-17 `UploadSession` |
+| `0x8032` | `InstallationRecord` (including `Revoked { floor }`) | DEP / EXT | yes | SEAM-17 `Installation` |
+| `0x8033` | `LocalConfigGeneration` (node-local installation configuration) | DEP / MGT | yes | SEAM-17 `InstallationConfig` |
+| `0x0040` | `OperationRecord` | MGT | no | SEAM-17 `Operation` |
+| `0x8041` | `CoreUpgrade` (§3.18) | DEP | yes | SEAM-17 `CoreUpgrade` |
+| `0x0042` | `IdempotencyRecord` (fields of SEAM-20 §3.16) | MGT / ERR | no | SEAM-17 §3.6, §3.13.1 |
+| `0x0043` | `ExternalEvidence` (SSH/OS evidence reconciled after a core outage, with original source and timestamps) | MGT / TEL | no | SEAM-17 §3.13.1 [ARCH] (ADMIN §3 L106) |
+| `0x8050` | `DevelopmentModeTransition` (§3.21) | DEP | yes | SEAM-17 `DevelopmentMode` |
+| `0x0051` | `DevelopmentGrant` (session/debug grant bound to epoch) | MGT / CON | no | |
+| `0x8060` | `LocalAccountVerifier` | AUZ | yes | SEAM-17 `LocalAccount` |
+| `0x0061` | `SessionRevocation` (node-scope sessions: token hashes, principal, issuer, audience, expiries, generation, and their revocations) | AUZ | no | SEAM-17 `Session` (§3.13.1) |
+| `0x8070` | `ResourcePolicy` (local limits, revision) | DEP / ADM | yes | SEAM-17 `LocalResourcePolicy` |
+| `0x8080` | `RoleDesiredState` (node-local projection of role assignments, generation) | DEP | yes | |
+| `0x8081` | `NodeDesiredConfig` (node-scope desired configuration document digest and body) | MGT | yes | SEAM-17 §3.13.1, §3.22 |
+| `0x8090` | `CardHardeningRecord` (§3.25) | DEP | yes | |
+| `0x80A0` | `ResourceOwnership` | NVP | yes | SEAM-26 §3.6 |
+| `0x80A1` | `OwnerCatalogEntry` | NVP | yes | SEAM-26 §3.6 |
+| `0x80A2` | `ControllerTask` | NVP | yes | SEAM-26 §3.6 |
+| `0x80A3` | `EnforcementProposalState` | NVP | yes | SEAM-26 §3.6 |
+| `0x00A4` | `PlatformBaselineDeclaration` | NVP | no | SEAM-26 §3.6 |
+| `0x00A5` | `MatrixBinding` | NVP | no | SEAM-26 §3.6 |
+| `0x0100` | `AuditRecord` (exact `nvstx.audit.v1` protobuf bytes, SEAM-18 §3.5; inside a mutation's batch in `log-` segments, moved to `audit-` segments by compaction) | TEL | no | SEAM-17 `AuditRecord` |
+
+| Rule | Tag |
+|---|---|
+| Append: write the batch's frames, `fdatasync` once, then acknowledge; a new segment is created as a temp file, `fsync`ed, renamed, then the directory is `fsync`ed; a batch never spans two segments | [PROPOSED]; never acknowledge undurable mutations [ARCH] (ADMIN §1.1 L36) |
+| A mutation is one batch (`batch_start` ... `batch_end`) holding its state records, its `OperationRecord`, its `IdempotencyRecord` and its `AuditRecord`; it is acknowledged only after `fdatasync`; a batch without `batch_end` at replay is discarded as a whole (SEAM-17 §3.13.1); if the append or `fdatasync` fails, or the journal is `ReadOnly`, the mutation is rejected with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, the one management-host persistence code) and nothing is acknowledged | [ARCH] audit before acknowledgment (MVP §3 L206; ADMIN §3 L100); batch mechanism [PROPOSED] |
+| Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available) | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
+| Compaction writes a snapshot of live state, moves audit records from covered `log-` segments into `audit-` segments, then deletes covered segments; security records (trust, claims, bindings, identity and revocation floors, mode transitions, revocations, recovery policy, NVP controller tasks) and their history floors are never dropped; an unexported audit record is never dropped | [ARCH] compaction cannot discard required security records (MVP §3 L206) |
+| Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9) |
+| Missing or corrupt host state never silently resets an enrolled node to unclaimed; recovery follows independently held policy and identity | [ARCH] (ADMIN §1.1 L36) |
+| The journal is never replayed or imported as tenant or cluster authority | [ARCH] (CPD §1 L45; MKT §16 L712) |
+
+### 3.21 Development-mode state machine
+
+This seam owns the mode state machine and `DevelopmentEpoch` persistence; SEAM-17 exposes them read-only,
+SEAM-23 binds channel work and uploads to the epoch, SEAM-13 withdraws and rotates credentials, SEAM-16 and
+PCFG bind grants and previews to the epoch [PROPOSED] (the architecture spreads these duties; one owner avoids
+divergent semantics).
+
+`NodeMode` lives in L1 `nv-stx-config` (module `devmode`) because L1 `nv-stx-mgmt-api` (SEAM-17 §3.18.3), L2
+`nv-stx-identity` (SEAM-13 §3.3) and other consumers (SEAM-10, SEAM-22, SEAM-23) cannot depend on the agent
+service crate (SEAM-01 §3.3); this seam keeps ownership of its values, wire tags and transitions, and the agent keeps
+the state machine, `DevelopmentModeRecord` and journal record `0x8050` [PROPOSED] (answers SEAM-13 §3.3).
+
+```rust
+// crates/nv-stx-config/src/devmode.rs (sketch; values and transitions owned here)
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]          // SEAM-17 wire values; SEAM-23 channel status field 12 uses the u8 tag
+pub enum NodeMode {
+    Production = 0,              // production verification policy in force (not a claim of production readiness)
+    EnteringDevelopment = 1,     // preconditions passed; production admission denied; not yet accepting unsigned code
+    Development = 2,             // unsigned admission and development capabilities allowed under `epoch`
+    Disabling = 3,               // stopping debug/test work, fencing, revoking
+    ProductionIneligible = 4,    // requalification pending; management/recovery only, data readiness false
+}
+```
+
+```rust
+// services/nv-stx-agent/src/devmode.rs (sketch; journal record 0x8050; schemas/records/dep/devmode.v1.schema.json)
+use nv_stx_config::devmode::NodeMode;
+pub struct DevelopmentModeRecord {
+    pub mode: NodeMode,
+    pub epoch: DevelopmentEpoch,             // SEAM-02 Generation (NonZeroU64): 1 = never entered; +1 at every enable and every disable
+    pub transition_step: Option<TransitionStep>,
+    pub actor: LocalActor,                   // uid, login/SSH session id when available, tty
+    pub workspace: Option<WorkspaceId>,      // disposable development data area
+    pub requalification: Option<Requalification>,
+}
+pub struct Requalification {                 // all must be true before Production (MVP §3 L256; ADMIN §9.5 L344)
+    pub dev_artifacts_removed: bool,
+    pub verified_core_restored: bool,        // signed core, VerificationRecord.signature_status == Verified
+    pub verified_providers_and_config_restored: bool,
+    pub state_sanitized_or_reprovisioned: bool,
+    pub credentials_rotated: CredentialGeneration,   // SEAM-13
+    pub fresh_admission: Option<AdmissionRef>,       // SEAM-13 result from nv-stx-verifier, never self-issued
+}
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> Production
+  Production --> EnteringDevelopment: local root CLI "development enable" + preconditions
+  EnteringDevelopment --> Development: production admission/key release denied, epoch+1 persisted
+  EnteringDevelopment --> Production: precondition re-check failed (nothing erased)
+  Development --> Disabling: local root CLI "development disable" (epoch+1 persisted first)
+  Disabling --> ProductionIneligible: debug/test stopped, sessions revoked, transfers fenced, unsigned ineligible
+  ProductionIneligible --> Production: requalification complete + fresh independent admission
+  ProductionIneligible --> EnteringDevelopment: local root CLI "development enable"
+```
+
+Local control path [PROPOSED] (OD-DEP-13): `sudo nv-stxctl development enable|disable` connects to
+`/run/nv-stx/agent/admin.sock` (mode 0600, owner `nvstx-agent`), which carries only `POST
+/local/v1/development/enable|disable` (SEAM-17 §3.10.4, §3.18.2); the agent accepts the verbs only when
+`SO_PEERCRED.uid == 0`; the verbs do not exist on the management listener, the console channel, the PDK
+`/dev/v1` surface or MCP. If the agent is down, the mode cannot change (fail closed). An explicit `/nv-dev-core`
+invocation may run `sudo nv-stxctl development enable` over authenticated SSH on its named dedicated card after
+the nonproduction prerequisites pass; this is the same local command, not a remote API, and it never bypasses
+SSH host-key or console TLS verification or takes over a different console binding [ARCH] (ADMIN §9.5 L334;
+DIST §3 L94). Ordinary session setup never implies a mode change [ARCH] (ADMIN §9.5 L334).
+
+Enable preconditions, all checked by the agent and re-checked inside the transition [ARCH] unless tagged:
+
+| Check | Source |
+|---|---|
+| `node.toml [development] dedicated_card = true` (local operator declaration) | [PROPOSED] for "dedicated card" (ADMIN §9.5 L336) |
+| No production or customer role assigned in `RoleDesiredState`; no production cluster membership | ADMIN §9.5 L336; DIST §2.1 L51 |
+| No production service credentials or key leases held; none renewable | MVP §3 L252; PDE §3 L58 |
+| No attached customer data: no pool or namespace whose trust record is production | PDE §3 L58; MVP §3 L252 |
+| No active work and no unsafe outstanding DMA (`FencePending` roles block entry) | PDE §3 L58; ADMIN §9.5 L336 |
+
+Ordering [ARCH] (ADMIN §9.5 L336): deny production service admission and key release, persist the transition
+and a fresh epoch, and only then accept unsigned code or debug capabilities. Entry preserves logical node
+identity, consumed claims, console ownership, credential/revocation generations and security floors; it is not
+a reset or unclaim [ARCH] (PDE §3 L58). Firmware/device settings are not changed by the mode [ARCH]
+(DIST §2.1 L51).
+
+Disable sequence [ARCH] (ADMIN §9.5 L336, L344; PDE §3 L68; DIST §2.1 L65): persist `Disabling` with epoch+1 →
+`FenceEpoch` to every role → stop console and SSH debug attachments, on-demand debuggers (`StopDebugger`) and
+test jobs → revoke development session/channel capabilities and credentials (SEAM-23/13) → drain or fence active
+transfers; keep mappings while DMA is uncertain → mark unsigned and `development_only` installations ineligible
+(`failed: DEP_DEV_ONLY_ARTIFACT`) → detach the disposable dataset and key context → `ProductionIneligible`.
+Development SSH sessions are closed and scoped development access is revoked through the existing OS access
+policy; ordinary administrative recovery access is controlled separately (OD-DEP-22).
+
+| Rule | Tag |
+|---|---|
+| Every development session, command, artifact acceptance, queued operation and debug grant binds node identity, console binding, principal, epoch, target process/build and expiry; a mismatch fails with `DEP_MODE_EPOCH_STALE` | [ARCH] (ADMIN §9.5 L336; DIST §2.1 L55) |
+| Mode, epoch and mode history survive reboot, core restart/upgrade, package removal, lost console connection and workspace reset | [ARCH] (PDE §3 L60; PDE §5 L119) |
+| A flag toggle cannot report production-ready; interrupted restoration stays fail-closed and recoverable | [ARCH] (PDE §8 L168) |
+| Development results never count as production evidence; production gates use production trust and non-debug optimized builds | [ARCH] (PDE §2 L43; PDE §8 L169; CPD intro L23) |
+| Development mode cannot satisfy the confidential profile; owner key release and production admission reject it | [ARCH] (CONF §15.1 L621) |
+
+### 3.22 SSH/OS recovery and the supervision profile
+
+[ARCH] When the core stops or is unreachable on a development card, authenticated SSH and existing OS
+supervision inspect and restart it, then state is reconciled through the reconnected console; recovery
+discovers the actual installed unit, executable and supervision profile and never invents names; it is not a
+plugin installer; restart is a new process (MVP §3 L242, L252; ADMIN §9.5 L340; PDE §2 L27; PDE §5 L113-L115).
+
+The core-only package ships a static profile and the agent maintains a runtime state file [PROPOSED]:
+
+```json
+{
+  "schema": "nv-stx.supervision-profile.v1",
+  "core": {
+    "unit": "nv-stx-agent.service",
+    "executable": "/usr/lib/nv-stx/core/bin/nv-stx-agent",
+    "user": "nvstx-agent",
+    "readiness": { "local_socket": "/run/nv-stx/agent/mgmt.sock", "route": "GET /v1/readiness" },
+    "logs": { "journald_unit": "nv-stx-agent.service", "dir": "/var/lib/nv-stx/agent/log" },
+    "restart": ["systemctl", "restart", "nv-stx-agent.service"],
+    "start_limit": { "interval_s": 300, "burst": 10 }
+  },
+  "role_units": ["nv-stx-lb.service", "nv-stx-storage.service", "nv-stx-kms.service", "nv-stx-verifier.service",
+                 "nv-stx-tikv.service", "nv-stx-pd.service", "nv-stx-provider@.service", "nv-stx-provider@.socket",
+                 "nv-stx-provider-mgmt@.socket", "nv-stx-frontend.service"],
+  "state_file": "/run/nv-stx/agent/supervision-state.json",
+  "forbidden": ["kill processes outside nvstx.slice", "copy or install packages over SSH",
+                "edit files under /var/lib/nv-stx", "change development mode except through nv-stxctl"]
+}
+```
+
+`/run/nv-stx/agent/supervision-state.json` (0644) lists the `node_id`, the card management-key fingerprint, the
+installed role units, their active artifact digests, current mode and epoch, and the agent PID; it is rewritten
+atomically on change so it stays readable when the agent is down [PROPOSED]. Because `/run` is tmpfs, after a
+reboot without a running agent the tooling falls back to the static profile plus `systemctl list-units
+'nv-stx-*'` [PROPOSED].
+
+Recovery tooling rules:
+
+| Rule | Tag |
+|---|---|
+| Before acting over SSH, verify the SSH host key and that the card's `node_id`/fingerprint and local mode match the assigned development session; a dead console is not permission to pick another target | [ARCH] (DIST §2.1 L59; PDE §4 L76) |
+| Inspect/restart only within the already granted development session; no new approval per routine restart and no dependency on the dead core API | [ARCH] (MVP §3 L252; ADMIN §9.5 L340; COV §3 L81) |
+| Attaching, pausing or changing a process with an on-demand debugger requires that process's current-epoch development grant (`DevelopmentGrant`, journal `0x0051`), checked by the tooling against `supervision-state.json`; root SSH itself stays governed by the OS access policy | [ARCH] grant per process (ADMIN §9.5 L338, L342); check mechanism [PROPOSED] |
+| SSH recovery never installs, copies or replaces packages, and never edits `/var/lib/nv-stx`; plugin delivery and configuration resume through the recovered core channel | [ARCH] (PDE §2 L27; PCFG §7 L199; DIST §2.2 L73) |
+| A restart is a new process: volatile debugger context is lost and reported; ambiguous operations are not repeated until reconciled | [ARCH] (PDE §5 L115; MKT §11 L547) |
+| `/v1/recovery` in the running core may reinstall an operator-supplied admitted management provider; physical replacement, power, initial flashing and out-of-band access stay environmental prerequisites, and runbooks name the actual BMC/hardware dependencies because no API acts on an unpowered or failed card | [ARCH] (ADMIN §9.4 L322; MVP §15 L1029) |
+| Runbooks cover loss of PD leadership, database corruption and loss of all local state on a card (re-enrollment as a new identity, §3.16 purge row); a successful fragment repair alone is not proof of full-cluster recoverability | [ARCH] (MVP §17 L1208) |
+
+After an SSH/OS recovery the restarted agent records one `mgt.recovery.reconciled` audit event (SEAM-18 §3.6
+`mgt.recovery.*`, block `0x0007xxxx`, node scope, path J1) with the previous exit (from its unclean-shutdown marker
+and the unit's restart count), the original timestamps and the session context supplied by the operator or tool,
+then reconciles operation IDs, loaded digests, effective configuration and mode epoch before accepting further
+mutations. SSH/OS actions taken while the core was unavailable are imported separately as `dev.os_action.reconciled`
+events (SEAM-18 §3.6 block `0x000Axxxx`) through `POST /local/v1/audit/external-evidence`, with bulky bodies in record
+`0x0043` (SEAM-17 §3.18.7) [ARCH] (ADMIN §3 L106; ADMIN §9.5 L342; PCFG §7 L199); kinds and mechanism [PROPOSED].
+
+### 3.23 Idle footprint budgets and measurement
+
+Targets are proposed engineering acceptance criteria, not measurements; M0 freezes the qualified profile and
+the measurement method, M1 requires evidence [ARCH] (MVP §3 L191). Every mandatory incremental library,
+helper process and memory charge counts; nothing is hidden in another process or package [ARCH] (MVP §3 L191).
+
+| Measure | Target [ARCH] | Measurement on the card [PROPOSED] |
+|---|---|---|
+| Installed core runtime | ≤ 64 MiB uncompressed incremental bytes over the pinned base OS; compressed download reported separately (MVP §3 L195) | Sum of package file sizes plus `NEEDED` libraries absent from the base-OS manifest |
+| Enabled-empty memory | ≤ 64 MiB steady process RSS and ≤ 128 MiB total cgroup charge incl. file cache, socket/kernel charges and helpers; report PSS, anon/file and peaks (MVP §3 L196) | `/proc/<pid>/smaps_rollup`; `nvstx-core.slice` `memory.current`, `memory.stat`; peaks from `memory.peak` where the kernel provides it, otherwise by sampling `memory.current` at a declared rate and reporting the sampled maximum as `Measured { value, interval_s, method, as_of }` with `method` naming the sampling rate (a lower bound, never labelled as `memory.peak`) (fsp01's 5.15 kernel is expected to lack `memory.peak`; confirm in the M0 BOM) |
+| Core-owned mutable state | ≤ 16 MiB default (identity/config, journal, audit, logs) with reserves/compaction (MVP §3 L197) | Directory accounting of `/var/lib/nv-stx/agent` |
+| Idle CPU | ≤ 0.1 % of one Arm core over 30 min, CPU-seconds / elapsed (MVP §3 L198) | `cpu.stat usage_usec` delta of `nvstx-core.slice` |
+| Idle wakeups and writes | ≤ 1 wakeup/s average; ≤ 1 MiB/day core-attributable writes over 24 h (MVP §3 L199) | Scheduler wakeup counting for the slice (method qualified in M0 with `perf`, present on the card); `io.stat` write bytes plus journal amplification |
+| Idle network | Zero unsolicited external traffic unenrolled (MVP §3 L200) | 24 h packet capture of every card interface (`oob_net0`, `tmfifo_net0`, uplinks, SFs) filtered to the agent's cgroup or UID, taken either at the upstream switch/host port or by an on-card capture process in its own measurement slice whose cost is reported separately; listener inventory with `ss -tulpn` at start and end |
+| Startup | ≤ 3 s launch to secure local management readiness; first activation and restart reported separately (MVP §3 L201) | Unit `ExecMainStartTimestampMonotonic` to the agent's logged `READY=1` monotonic timestamp |
+| Existing workload impact | ≤ 1 % regression in declared forwarding/storage throughput and tail latency, enabled-empty vs absent, with confidence bounds, power/temperature deltas; unresolvable ⇒ "inconclusive" (MVP §3 L202, L208) | Paired repeated runs on physical BF3 and BF4 (§9) |
+
+Idle wake-up sources allowed in `enabled-empty` unenrolled [PROPOSED]: the systemd watchdog ping (one per 30 s,
+OD-DEP-21) and nothing else (no timers, no polling, no periodic scans [ARCH] MVP §3 L187). In
+`enrolled-maintenance`, the console channel keepalive, credential refresh and trust-freshness refresh run under
+declared intervals and are counted in the enrolled profile [ARCH] (ADMIN §1.2 L54; ADMIN §1.3 L74).
+
+Active profiles M0 must publish (login, install, recovery, enrolled maintenance) [ARCH] (MVP §3 L204); starting
+proposals: package verification streams with ≤ 4 MiB of buffers and never buffers a whole artifact [ARCH]
+(MVP §3 L204); one expensive operation at a time by default (installs, core upgrade, schema materialization);
+helper and verification work at `CPUWeight=20`; an install burst may use the `MemoryMax=256M` cap of
+`nvstx-core.slice` and is rejected or deferred with `DEP_BUDGET_UNAVAILABLE` when the budget is unavailable
+[ARCH] (CPD §1 L37).
+
+```rust
+// services/nv-stx-agent/src/footprint.rs (sketch; schemas/telemetry/footprint-report.v1.schema.json, shared with SEAM-18)
+pub struct FootprintReport {
+    pub core_version: String,
+    pub core_artifact: ArtifactDigest,
+    pub platform: PlatformFacts,
+    pub state: FootprintState,                  // EnabledEmpty | ActiveManagement | EnrolledMaintenance
+    pub interval: MeasurementInterval,          // start/end monotonic, wall clock with quality flag
+    pub installed_delta_bytes: Measured<u64>,
+    pub rss_bytes: Measured<u64>, pub pss_bytes: Measured<u64>,
+    pub cgroup_memory_bytes: Measured<u64>, pub cgroup_memory_peak_bytes: Measured<u64>,
+    pub cpu_usec: Measured<u64>, pub wakeups: Measured<u64>,
+    pub write_bytes: Measured<u64>, pub network_bytes: Measured<u64>,
+    pub state_bytes: Measured<u64>, pub log_bytes: Measured<u64>, pub package_cache_bytes: Measured<u64>,
+    pub limits: ResourceLimitsView,             // configured limits and reservations
+    pub active_peaks: Vec<OperationPeak>,       // per declared operation class
+}
+// Measured<T> is SEAM-17's wire shape (Measured { value, interval_s, method, as_of } | Unavailable { reason }); never report unavailable as zero (COV §3 L85)
+```
+
+Footprint endpoints are read on demand or through an explicitly configured low-rate subscription; they need no
+CP-020, 30 Hz collectors, DOCA or monitoring database [ARCH] (ADMIN §1.2 L52; COV §3 L85). Every helper and
+scheduled-maintenance cost stays attributed to the core, including work caused by management polling of these
+endpoints [ARCH] (ADMIN §1.2 L52). The tiny core is measured separately from providers, on-demand debuggers,
+captures, package staging and the off-card PDK backend; existing SSH and OS supervision count in the platform
+baseline [ARCH] (PDE §8 L171). A missed budget is answered by tuning or an explicitly revised qualified target,
+never by disabling authentication or audit or by counting burst work as idle [ARCH] (CPD §6 L261; MVP §3 L208).
+
+**Measurement protocol** [PROPOSED] for the absent / dormant / enabled-empty comparison (targets and the
+inconclusive rule are [ARCH] MVP §3 L202, L208; PDE §8 L171; COV §3 L87):
+
+| Step | Rule |
+|---|---|
+| States | `absent` (package not installed), `dormant` (installed, units disabled), `enabled-empty` (agent running, zero installations, unenrolled), then `active-management` and `enrolled-maintenance` as separate profiles (MVP §18 L1358) |
+| Order | At least 10 paired runs per state, in randomized interleaved order on the same card, same BOM digest and same independent workload; a reboot between state changes when the state change requires one |
+| Workload | The declared forwarding and storage workloads of the card's existing platform services (for example OVS forwarding and the data-disk path), generated off card; nv-stx traffic is absent |
+| Windows | Each run: warm-up, then ≥ 30 min measured idle window; one 24 h drift run per state for writes/state growth |
+| Metrics | Throughput and p50/p99 latency of the workload; card power and temperature where a sensor exists; the §3.23 core counters |
+| Statistic | Report mean difference enabled-empty minus absent with a 95 % confidence interval; the 1 % target is met only if the whole interval is within ±1 %; if the interval half-width exceeds 1 %, the result is `inconclusive`, never `passed` |
+| Guards | A thermal guard aborts and discards a run above the BOM's declared temperature limit; aborted runs are reported as `NO DATA`, not failures (MVP §18 L1284) |
+| Evidence | Results bind to the BOM digest, preset id, core artifact digest and measurement tool versions, and are registered through `S/qualification-manifests`; VM or host-unit timings never qualify (MKT §17 L771) |
+
+### 3.24 KMS card, verifier and console deployment
+
+| Item | Statement | Tag |
+|---|---|---|
+| KMS card process set | `nv-stx-agent`, `nv-stx-kms` (with its embedded state store, OD-DEP-14) and optionally `nv-stx-verifier`; no lb, storage, TiKV or PD | [ARCH] "running only KMS, its state store and required platform/management services" (MVP §3 L228); verifier may colocate (MVP §3 L274) |
+| KMS admission prerequisites | Supported restricted/host-isolation mode, IOMMU/DMA restrictions, management-network separation, signed boot/update policy and controlled debug/RShim/BMC access configured before the card is admitted; recorded in `CardHardeningRecord` and checked by the agent before it starts `nv-stx-kms` in a production profile | [ARCH] (MVP §10 L665); preflight [PROPOSED] |
+| KMS state location | `/var/lib/nv-stx/kms` on independent DPU-local storage; protected independent backups; recoverable without S3, storage TiKV/PD, the console or the key it protects; unseal material never beside it | [ARCH] (MVP §10 L678) |
+| KMS members | Normally three, across three racks where they exist; five for two failures; one voter per physical card regardless of process count | [ARCH] (MVP §10 L676) |
+| Optional TPM | Only after verified production support; never the only recovery copy | [ARCH] (MVP §10 L673, L678) |
+| Development KMS | Separate process on the dev card, state under `/var/lib/nv-stx/dev/kms`, authenticated local transport `/run/nv-stx/kms/local.sock` (group `nvstx-kmsclient`); labelled `kms-custody-colocated-dev` | [ARCH] (MVP §10 L674; MVP §3 L276); paths [PROPOSED]; label SEAM-02 |
+| Verifier pool | Bounded trusted shared management pool, separate from requesters and key-custody credentials; bootstrap through the restricted host-maintenance path with no CP-018/019/021/022/023 dependency | [ARCH] (MVP §3 L274) |
+| Verifier placement | On admitted BlueField cards only: co-located on the KMS cards (separate unit, UID and keys) when a KMS fleet exists; otherwise at least two members on different storage/PD cards, or on dedicated `mgmt-card`s; a member never decides for its own card | [ARCH] admitted cards, KMS colocation allowed (MVP §3 L260, L274); counts and fallback placement [PROPOSED] (OD-DEP-15, aligned with SEAM-13 OD-ID-07) |
+| Direct HSM client on a KMS card | Only qualified Linux Arm64 vendor libraries with the card's OS/BSP, ABI and threading/session behaviour, packaged as a pinned `native-dependency` inside the KMS trust boundary; never an x86 host-side shim | [ARCH] (MVP §10 L734; MVP §4 L290) |
+| BF3 KMS cards | A BF3 KMS profile is qualified separately for the key-service workload and trust boundary and never implies BF3 storage/ingress support | [ARCH] (MVP §19 L1408; MVP §2 L56) |
+| Console | Headless backend on approved management infrastructure, not on every card; HA replicas share one logical identity; the PDK console backend runs on the workstation or approved management infrastructure | [ARCH] (DIST §4 L113; MVP §15 L1025; PDE §4 L72); production host platform OD-DEP-16 |
+| Console stores | Management associations, rollout records and a bounded artifact cache; no customer data | [ARCH] (DIST §6 L151) |
+
+### 3.25 Per-card hardening record and time ownership
+
+The baseline trusts the approved DPU OS, firmware and security administrators [ARCH] (MVP §3 L260); signed
+boot/update and service-release policies and controlled BMC/debug access are enforced [ARCH] (MVP §3 L262).
+These are administrator-authorized claims, never presented as hardware measurements [ARCH] (MVP §3 L262, L274).
+
+```rust
+// services/nv-stx-agent/src/hardening.rs (sketch; journal 0x8090; schemas/records/dep/card-hardening.v1.schema.json)
+pub struct CardHardeningRecord {
+    pub revision: u64,
+    pub card_class: CardClass,
+    pub items: Vec<HardeningItem>,
+}
+pub struct HardeningItem {
+    pub id: HardeningItemId,           // see table
+    pub state: ItemState,              // AdministratorAttested | Observed | NotApplicable | Unknown
+    pub evidence_ref: Option<String>,  // document/qualification artifact
+    pub claim_class: ClaimClass,       // SEAM-13: AdministratorAuthorized | RuntimeObserved (never HardwareMeasured here)
+}
+```
+
+The controls in the Source column are [ARCH]; the requirement level per card class (required / recommended /
+profile-dependent / restricted) and the item identifiers are [PROPOSED], except the five KMS admission
+prerequisites in the `kms-card` column (restricted host mode, IOMMU/DMA restrictions, management-network
+separation, signed boot/update policy, controlled debug/RShim/BMC access), which MVP §10 L665 requires before a
+KMS card is admitted.
+
+| Item id | storage/ingress card | kms-card | Strict retention (M2) | Source |
+|---|---|---|---|---|
+| `secure-boot` (state observed; UEFI Secure Boot is enabled on fsp01); boot integrity alone is never claimed to protect a running trusted OS | required | required | required | [ARCH] (MVP §3 L262; MVP §10 L665, L692) |
+| `signed-update-policy` | required | required | required | [ARCH] (MVP §3 L262) |
+| `restricted-host-mode` / `iommu-dma` | profile-dependent | required | – | [ARCH] (MVP §10 L665) |
+| `mgmt-network-separation` | recommended | required | – | [ARCH] (MVP §10 L665) |
+| `bmc-rshim-debug-access` (who can use BMC, RShim, debug) | required | required | required | [ARCH] (MVP §3 L262; NVI §2 NVI-11 L85 RShim never seized) |
+| `shell-access-policy` (operators, SSH keys, sudo for `nv-stxctl`) | required | required | restricted | [ARCH] (MVP §7 L554) |
+| `clock-control` (who may set time; servo owner) | required | required | restricted | [ARCH] (MVP §7 L554; NVI §2 NVI-08 L67) |
+| `disk-format-tools` | required | required | restricted | [ARCH] (MVP §7 L554) |
+| `key-destruction-path` | – | required | restricted | [ARCH] (MVP §7 L554) |
+
+Time: nv-stx never runs a clock servo or changes time; exactly one admitted owner holds the clock servo
+[ARCH] (NVI §2 NVI-08 L67; NVI §4 L142). `[time] servo_owner` is a bootstrap configuration key that names that
+owner; the authoritative ownership record is SEAM-26's `ClockServo` record for `clock/system`, and the agent
+validates the key against it (`"platform"` maps to SEAM-26 `OwnerId(3)` `platform-os`; a mismatch makes the record
+`Disputed`, SEAM-26 §3.22) [PROPOSED]; the time evaluator of SEAM-06 only reads. A card without qualified time keeps expiry-based deletion blocked [ARCH] (MVP §7 L552).
+
+### 3.26 Development card mapping (fsp01, BF3 B3220)
+
+Facts from brief §6; decisions [PROPOSED] unless tagged.
+
+| Item | Mapping |
+|---|---|
+| Card class / profile | `dev-card`; `dev-combined` first, `dev-combined-kms` when key tests need it [ARCH] (MVP §3 L230) |
+| OS / supervisor | Ubuntu 22.04.5, kernel 5.15.0-1065-bluefield, glibc 2.35; systemd and cgroup version recorded in the M0 BOM (OD-DEP-23) |
+| Management bind | `oob_net0` 10.9.1.2 (management plane per SEAM-12); never `p0`/`p1`/SF or wildcard |
+| Core package | `.deb` route on Ubuntu (OD-DEP-01); installed by the PDK bootstrap over authenticated SSH/SFTP [ARCH] (PDE §2 L27) |
+| TiKV/PD data | Boot NVMe (ext4, ≈101 GB free) under `/var/lib/nv-stx/tikv` and `/pd`, development only |
+| Data pool | `/mnt/kingston1tb` (XFS) is the host's NVMe exported over NVMe-oF/RDMA, so a host storage service sits in the path; like a host-owned HBA behind a host-side proxy it fails the all-on-BlueField condition [ARCH] (MVP §1 L48; MVP §5 L355). Under SEAM-04 OD-PF-20 (referenced by OD-DEP-20) it is used for development only: its pool record carries SEAM-04's `attachment = host-exported` (transport NVMe-oF) and `qualification = development-only` (flush profile 99), its BOM attachment `qualification_eligible = false` (SEAM-26), and it is never evidence for MVP §1 L48, the M0 "DPU-owned shared XFS pools" deliverable or the M1 "no host storage process" exit evidence. Its mount follows the unit contract: with the operator's go, the existing `/mnt/kingston1tb` mount is removed and the helper's `MountPool` mounts the filesystem by fs UUID at `/srv/nv-stx/pools/<pool-id>/` (0000/immutable mountpoint guard, §3.9), which is its `mount_ref`; no drop-in widens `nv-stx-storage`'s `ReadWritePaths` to `/mnt`. The card's own unused 38.8 GB eMMC is the only DPU-owned candidate for a small functional pool (formatting needs an explicit provisioning policy and the operator's go, MVP §5 L367) |
+| Fabric | `p0`/`p1` are cabled port-to-port (no switch): same-card loopback never qualifies remote RDMA, which needs at least two real cards and a qualified fabric [ARCH] (PDE §8 L169) |
+| Registered memory | memlock ≈ 4 GB; preset total 580 MiB (§3.8: storage 320, lb 196, development KMS 64); no hugepages (none configured) |
+| Platform baseline | containerd + kubelet (DTS pod), OVS, DMS (`dmsd`), `mlx_ipmid`, XLIO/VMA daemons, rasdaemon, watchdog, dnsmasq, NetworkManager, systemd-networkd: all left running and counted [ARCH] (MVP §3 L214) |
+| Time | No time sync, clock > 1 year behind after reboot: `servo_owner = "platform"` with no admitted source ⇒ SEAM-06 evaluator `Unqualified`; operators set the clock from the host before runs; nv-stx never sets it |
+| Debugger | No gdb/lldb on card: a `debug-tool` artifact (development-only) is deployed under `/var/lib/nv-stx/dev/tools/` when live core stepping is requested [ARCH] (PDE §5 L111, L117) |
+| Builds | Off-card warm-build box (Ubuntu 22.04/glibc 2.35); nothing is built on the card [ARCH] (MVP §4 L310) |
+| Thermal | Card idles 84-91 °C: footprint and workload runs are short and behind a thermal guard; the 24-hour drift run is scheduled only with operator approval and a guard that aborts on temperature |
+| Firmware/BFB | No BFB reinstall or firmware update without the operator's go; nv-stx never flashes [ARCH] (NVI §2 NVI-11 L85) |
+| DOCA Telemetry Service | Runs as a kubelet-managed pod: it is the pre-existing DTS of MVP §3 L214, part of the baseline and never stopped to meet footprint [ARCH] (MVP §3 L214; NVI §2 NVI-06 L53-L55) |
+
+### 3.27 Platform bill of materials (BOM) record
+
+M0 delivers the actual BF3/BF4 SKU/storage/fabric/firmware/BSP/dependency/debugger bill of materials [ARCH]
+(MVP §21 L1566), and each supported development profile publishes a compatibility BOM checked before
+installation [ARCH] (PDE §2 L23). Capability use follows the published support matrix for the exact card, BSP/DOCA
+release and operation, never inference from the BlueField generation, and ARM64 availability alone never
+establishes BlueField compatibility [ARCH] (MVP §10 L686; NVI §1 L11). Record shape [PROPOSED]
+(`schemas/config/platform-bom.v1.schema.json`):
+
+```rust
+// crates/nv-stx-config/src/bom.rs (sketch)
+pub struct PlatformBom {
+    pub schema: SchemaTag,                 // "nv-stx.platform-bom.v1"
+    pub bom_digest: Sha256,                // over the canonical JSON without this field
+    pub card: CardFacts,                   // model, part number, PSID, generation (BF3|BF4), operating/execution mode,
+                                           // Arm core count and model, usable RAM bytes as reported by the OS
+    pub firmware: String,                  // NIC/DPU firmware version
+    pub os: OsFacts,                       // BFB/BSP bundle, distribution release, kernel, glibc, page size,
+                                           // systemd version, cgroup mode (OD-DEP-23), memlock limit, hugepages, THP
+    pub doca: Option<String>,              // DOCA release and enabled libraries actually present
+    pub storage: Vec<StorageAttachment>,   // device, bus path, owner: SEAM-04 attachment vocabulary
+                                           // (dpu-pcie | dpu-hba | host-exported { transport } | unknown),
+                                           // qualification_eligible: bool (SEAM-26 field)
+    pub fabric: Vec<FabricLink>,           // ports, link type, peer (switch | loopback | host), RDMA devices
+    pub platform_services: Vec<String>,    // baseline services left running (OVS, kubelet + DTS, DMS, ...)
+    pub nv_stx_revision: String,           // source revision of the qualified core/providers
+    pub toolchain: ToolchainFacts,         // Rust toolchain, Cargo.lock digest, SDK/RPC/ABI versions
+    pub third_party: Vec<PinnedRelease>,   // TiKV, PD, HAProxy, vendor libraries: exact release and artifact digest
+    pub debugger: Option<PinnedRelease>,   // qualified GDB/LLDB build when offered
+    pub providers: Vec<ArtifactDigest>,    // provider packages in the profile
+    pub limits: BomLimits,                 // thermal limit for measurement guards, other declared operating limits
+}
+```
+
+| Rule | Tag |
+|---|---|
+| The agent's preflight compares `PlatformFacts` with the BOM bound to the selected preset; a mismatch on card, mode, firmware, BSP/DOCA, kernel, glibc, systemd or cgroup mode fails with `DEP_PLATFORM_UNSUPPORTED` before any role starts | [ARCH] check before installation (PDE §2 L23); check point [PROPOSED] |
+| Standalone and DPF-managed support are separate BOM dimensions; the ordinary BF4 DPU and the Vera BlueField-4 STX Storage Processor are separate BOMs | [ARCH] (NVI §1 L11; MVP §19 L1404) |
+| A storage attachment whose `owner` is not DPU-owned (`dpu-pcie` or `dpu-hba`, SEAM-04) has `qualification_eligible = false` | [ARCH] (MVP §1 L48; MVP §5 L355) |
+| The exact Rust SDK/ABI, OS dependency versions, BSP support, resource ceilings and performance thresholds are selected in M0 (P0) against maintained releases and actual hardware; until then every BOM is `status = proposed` | [ARCH] (MKT §17 L776; MVP §1 L50) |
+
+## 4 Invariants
+
+| ID | Invariant | Tag |
+|---|---|---|
+| INV-DEP-01 | A dormant package has no running nv-stx process, listener, timer, path unit, background job or network traffic | [ARCH] no process, listener, background job or traffic (MVP §3 L185; ADMIN §1.2 L50); timer and path unit are this seam's reading of "background job" [PROPOSED] |
+| INV-DEP-02 | An enabled-empty host (no role, provider or plugin installed) runs exactly one resident nv-stx process, `nv-stx-agent`; helpers and the updater run only on request | [ARCH] (MVP §3 L187; CPD §1 L37; MVP §23 L1736) |
+| INV-DEP-03 | Empty-core startup creates no hugepages, pinned/DMA buffers, RDMA queues, device or GPU contexts; changes no NIC/eSwitch forwarding, routing, offloads or host connectivity; probes, formats or mounts no customer storage; starts no packet capture, DOCA discovery, 1 Hz/30 Hz collectors or storage services | [ARCH] (MVP §3 L189; MKT §1 L31) |
+| INV-DEP-04 | The agent binds only explicitly configured management addresses and local sockets; no wildcard fallback, no firewall change | [ARCH] (MVP §3 L185; ADMIN §1.2 L50) |
+| INV-DEP-05 | Agent startup requires none of CP-014/018/019/021/022/023, a data disk, TiKV, data-KMS, RDMA, a marketplace or the console | [ARCH] (MVP §20 L1418; ADMIN §1.1 L21; ADMIN §1.3 L58) |
+| INV-DEP-06 | No provider or plugin code executes in the agent process; providers run outside its failure boundary | [ARCH] (MVP §20 L1416; CPD §1 L45; MKT §5 L184) |
+| INV-DEP-07 | A zero-plugin boot reports zero installations; offline bundles are never auto-installed; no dummy provider exists | [ARCH] (MVP §20 L1418; ADMIN §1.1 L21) |
+| INV-DEP-08 | The host journal holds only the record families of §3.20; never customer objects, catalogues, tenant records, billing ledgers or quorum state | [ARCH] (ADMIN §1.1 L36; PCFG §1 L15; COV §3 L79) |
+| INV-DEP-09 | A mutation whose state or audit record cannot be durably persisted is rejected; read-only diagnosis remains | [ARCH] (ADMIN §1.1 L36; MVP §20 L1418) |
+| INV-DEP-10 | The card never runs Cargo, rustc, a compiler, build hooks or install scripts; every executable is a prebuilt `aarch64-unknown-linux-gnu` artifact | [ARCH] (MVP §4 L310; PDE §3 L62; PDE §5 L105) |
+| INV-DEP-11 | Production admission requires the expected publisher signature, admitted builder provenance, fresh revocation state and `development_only == false` | [ARCH] (DIST §4 L121; MKT §13 L661; ADMIN §9.5 L344) |
+| INV-DEP-12 | Both modes enforce authenticated transfer, digest, layout, target/CPU/ABI/dependency, privilege, resource and quota checks | [ARCH] (ADMIN §1.3 L72; DIST §2.1 L53; PDE §3 L62) |
+| INV-DEP-13 | Partial, corrupt, stale-mode or unauthorized artifacts are never executable; the whole-artifact digest is verified before staging completes | [ARCH] (DIST §4 L117, L123; ADMIN §5.2 L202) |
+| INV-DEP-14 | `allow_unsigned` derives only from the persisted local mode; no request field, package flag, configuration key or console command can set it | [ARCH] (ADMIN §9.5 L344; PCFG §3 L58) |
+| INV-DEP-15 | Development mode changes only through the privileged card-local CLI; every remote surface is read-only for mode | [ARCH] (ADMIN §9.5 L332; PDE §3 L56; COV §3 L81) |
+| INV-DEP-16 | Development entry is refused while production roles, credentials, key leases, customer data or unsafe DMA remain; nothing is erased or converted | [ARCH] (ADMIN §9.5 L336; PDE §3 L58; DIST §2.1 L51) |
+| INV-DEP-17 | On entry, production admission and key release are denied and the transition and fresh epoch are persisted before unsigned code or debug capability is accepted | [ARCH] (ADMIN §9.5 L336) |
+| INV-DEP-18 | Disable advances the epoch, revokes development sessions and grants, fences stale work and leaves the card production-ineligible until restoration, credential rotation and fresh independent admission | [ARCH] (ADMIN §9.5 L336, L344; MVP §3 L256; PDE §3 L68) |
+| INV-DEP-19 | Node identity, consumed claims, console binding, revocation floors, mode, epoch and the operation journal survive restart, core upgrade, package removal, workspace reset and lost connections | [ARCH] (PDE §3 L58-L60; PDE §5 L119; ADMIN §1.1 L38) |
+| INV-DEP-20 | Core artifacts are upgraded only through `/v1/system/upgrades` with `artifact_kind=core`, never through plugin installation routes | [ARCH] (ADMIN §1.1 L30; PDE §2 L27) |
+| INV-DEP-21 | Upload, transfer or restart success is never reported as activation; completion requires the loaded digest to match | [ARCH] (DIST §2.2 L71; ADMIN §1.1 L38) |
+| INV-DEP-22 | An artifact with `security_version` below the anti-rollback floor is refused | [ARCH] rollback/freeze protection for releases (MKT §13 L667), revocation floors kept across core upgrade (ADMIN §1.1 L38), KMS old-image rollback refused (MVP §18 L1321); the `security_version` floor applied to every artifact kind [PROPOSED] |
+| INV-DEP-23 | `nv-stx-lb` and `nv-stx-storage` are separately supervised; no unit dependency stops or restarts one because of the other; neither assumes the other's work or DMA stopped | [ARCH] (MVP §3 L218; MVP §12 L938) |
+| INV-DEP-24 | Process exit, timeout, kill or supervisor restart is never DMA completion; resources stay quarantined (`FencePending`) until completion or qualified fencing | [ARCH] (PDE §5 L119; ADMIN §9.5 L336; MKT §5 L188) |
+| INV-DEP-25 | No process, volume, database, service instance, VF or device context is allocated per namespace; workers are lazy from shared capacity with bounded warm pools | [ARCH] (MVP §5 L361; MVP §6 L428-L430; MKT §16 L714) |
+| INV-DEP-26 | Tenant workers never share a UID, process or address space with trusted services, and a worker is never reused across bindings without a fresh process | [ARCH] (DIST §1 L19; MVP §4 L312; MKT §16 L714) |
+| INV-DEP-27 | A profile whose summed budgets (roles, workers, reserves, platform baseline) do not fit the card is rejected; nv-stx never consumes another service's reserve | [ARCH] (MVP §3 L234; NVI §4 L144; MVP §6 L391) |
+| INV-DEP-28 | Pre-existing platform services stay running and inside the declared baseline; nv-stx never disables them to meet its footprint | [ARCH] (MVP §3 L214; NVI §2 NVI-06 L55) |
+| INV-DEP-29 | No resident debug relay, debug daemon, second listener or public debugger port exists in any mode | [ARCH] (ADMIN §9.5 L340-L342; DIST §2.1 L61) |
+| INV-DEP-30 | A missing optional capability never causes a restart loop or makes a node appear S3-ready | [ARCH] (ADMIN §1.1 L42) |
+| INV-DEP-31 | Management readiness and data readiness are separate signals, kept per role | [ARCH] (MVP §3 L236; MVP §20 L1420) |
+| INV-DEP-32 | The default unenrolled empty core produces zero unsolicited external traffic | [ARCH] (MVP §3 L200; ADMIN §1.2 L54) |
+| INV-DEP-33 | Footprint targets are never met by weakening authentication, audit persistence, signature checks, crash safety or enrollment floors | [ARCH] (MVP §3 L206; ADMIN §1.2 L54; COV §3 L87) |
+| INV-DEP-34 | nv-stx runs no clock servo and never sets the system clock | [ARCH] (NVI §2 NVI-08 L67; NVI §4 L142) |
+| INV-DEP-35 | KMS state lives on independent DPU-local storage; the automatic unseal secret is never stored beside it | [ARCH] (MVP §10 L678) |
+| INV-DEP-36 | No service account can modify executables, unit files or manifests it runs from | [PROPOSED] |
+| INV-DEP-37 | The core-only package publishes a supervision profile; recovery tooling uses it and never guesses unit names | [ARCH] discover actual unit (ADMIN §9.5 L340); profile [PROPOSED] |
+| INV-DEP-38 | Neither core installation nor any helper action flashes firmware/BFB, reconfigures the NIC or formats a device without an explicit provisioning policy | [ARCH] (MVP §3 L183; NVI §2 NVI-11 L85; MVP §5 L367; PDE §2 L27) |
+| INV-DEP-39 | nv-stx services execute only on the DPU Arm domain, never on a host CPU, Vera host CPU or switch control CPU | [ARCH] (MVP §3 L82; MVP §12 L826; MVP §19 L1388) |
+| INV-DEP-40 | A deployment without key-using features has no `nv-stx-kms` unit or process, and raw-object I/O is unaffected by its absence | [ARCH] (MVP §10 L663; MKT §3 L86; MVP §18 L1342) |
+| INV-DEP-41 | Unknown configuration keys and unknown required manifest fields are rejected | [ARCH] unknown required ⇒ reject (MKT §9 L493); config [PROPOSED] |
+| INV-DEP-42 | Activation is atomic: after any crash the active generation is either the old or the new release, never a mix | [ARCH] (DIST §5 L138); mechanism [PROPOSED] |
+| INV-DEP-43 | The empty core loads no NVIDIA integration provider and performs no autonomous network scan, vendor/Kubernetes/fleet polling or SDK initialization | [ARCH] (ADMIN §9.7 L368; NVI §3 L138) |
+| INV-DEP-44 | Local node management and recovery stay available when any optional adapter or native provider crashes or is removed, without reporting the data service healthy when its hardware/network owner has failed | [ARCH] (ADMIN §1.1 L44; ADMIN §9.7 L368; NVI §3 L138) |
+| INV-DEP-45 | `nv-stx-verifier` runs only on admitted BlueField cards and never decides admission for the card it runs on | [ARCH] (MVP §3 L169, L260, L274; MVP §22 L1592, L1606) |
+| INV-DEP-46 | Processes holding intermediate keys or unwrapped DEKs keep them only in locked, non-dumpable memory; production units of those roles produce no core dumps | [ARCH] non-dumpable key memory (MVP §10 L643); `LimitCORE=0` [PROPOSED] |
+| INV-DEP-47 | A storage attachment that is not owned or accessed by the DPU without a host storage service (for example host-exported NVMe-oF) is never recorded as qualification evidence for DPU-owned storage | [ARCH] (MVP §1 L48; MVP §5 L355); label [PROPOSED] |
+| INV-DEP-48 | A core or role that fails after an authorized activation is reported with explicit failure/recovery status; nothing reverts it automatically | [ARCH] (DIST §5 L140; CPD §6 L255) |
+| INV-DEP-49 | No package installs cron jobs, systemd timers, shell access, administrator permissions or a per-plugin listener | [ARCH] (CPD §5 L238; MKT intro L9; PCFG §1 L13) |
+
+## 5 Versioning and compatibility
+
+| Versioned item | Identifier | Evolution rule | Tag |
+|---|---|---|---|
+| Seam document and owning crates | `SEAM_VERSION = "0.1"` in `nv-stx-config`, `nv-stx-runtime`; `nv-stx-package` exposes `SEAM_VERSIONS = [("SEAM-16","0.1"),("SEAM-19","0.1")]` | Bumped with this document (§13) | [PROPOSED] (brief §4; SEAM-01 §3.8) |
+| Artifact container | `nvx-layout` = `nvx 1` | A new major is rejected by older verifiers (`DEP_ARTIFACT_LAYOUT_INVALID`); minor changes only add optional manifest fields | [PROPOSED] |
+| Artifact manifest | `schema = "nv-stx.artifact.v1"` | Unknown required fields or capabilities ⇒ reject; optional fields may be added | [ARCH] (MKT §9 L493) |
+| Signature payload types | `application/vnd.nv-stx.release-statement.v1+json`, in-toto statement | New algorithms are added to `SigAlg` and admitted per trust-policy generation; actual algorithms recorded | [PROPOSED] (recording mirrors MVP §3 L280, which concerns hardware-evidence algorithms) |
+| Trust policy | `generation: u64` | Monotonic; changed only by the separately authorized trust route | [ARCH] (DIST §4 L121) |
+| Host journal | `JournalHeader.format = 1`; per-record `payload_version`; record-type registry of §3.20 (append-only) | Unknown non-critical record types skipped; unknown critical types ⇒ `ReadOnly`; a core upgrade that changes a critical payload writes the new version only after commit, and keeps a reader for the previous version for one release. Payload owners (SEAM-13/14/17/18/23/26) version their payloads; only this seam changes framing, batch flags, encoding or codes | [PROPOSED] |
+| Bootstrap and effective config | `nv-stx.node-bootstrap.v1`, `nv-stx.effective-config.v1`, per-role release schema | Unknown keys rejected; new keys need defaults; renames are add-new + deprecate-old over one release | [PROPOSED] |
+| Resource presets | `name@revision` | A revision is immutable; changing a value creates a new revision with new evidence | [PROPOSED] |
+| Supervisor channel | Socket path, direction, peer check and packetization (one protobuf message per packet, no `nvrpc/1`) here; message set and SCC versions (`Hello.protocol`) per SEAM-17 §3.21.1 (`service-control.proto`) | No common SCC version ⇒ the agent refuses to manage that role (`DEP_SUPERVISOR_INCOMPATIBLE`) and reports it; a path or direction change is a rename (row below) | [PROPOSED] |
+| Unit names, paths, users | This document | Never renamed in place; a rename is a new name plus a migration step in a core upgrade | [PROPOSED] |
+| Core generation | `core_generation: u64` in the journal | +1 per committed core upgrade; expected value checked by `/v1/system/upgrades` | [ARCH] expected core/mode generation (ADMIN §1.1 L30) |
+| Platform BOM | `nv-stx.platform-bom.v1`, `bom_digest` (§3.27) | Any change to card, firmware, BSP/DOCA, kernel, OS, systemd/cgroup or pinned third-party release is a new BOM digest; presets and qualification evidence bind to one digest and rerun qualification when it changes | [ARCH] rerun on matrix change (MVP §19 L1408); record [PROPOSED] |
+| Development epoch | `DevelopmentEpoch` (SEAM-02 §3.8 `Generation`, `NonZeroU64`) | First value 1 (never entered); +1 at every enable and disable; never decreases; never reset by workspace reset or reinstall without purge | Advanced at enable and at disable [ARCH] (ADMIN §9.5 L336; DIST §2.1 L51, L65); survives restarts, upgrades, package removal and workspace reset [ARCH] (PDE §3 L60); type and first value per SEAM-02 §3.8; purge behaviour [PROPOSED] |
+
+No historical compatibility machinery: the framework keeps no old plugin versions, scans no historical data and
+performs no automatic migration or rollback of plugins or providers [ARCH] (MVP §20 L1448; MKT §9 L418;
+CPD §1 L57). Formats of customer data are versioned by their owning seams (SEAM-04, SEAM-03), not here.
+
+## 6 Failure semantics
+
+Proposed codes for SEAM-20 (final names, HTTP/problem mapping and retry classes are SEAM-20's). SEAM-20 §3.6 seeds
+the kinds of the §3.15 verification codes of steps 1-6 and 9-14; step 8's extension-artifact failures use SEAM-16's
+`EXT_PACKAGE_REJECTED` (`validation_failed`). Management
+responses keep the ADMIN-level classes: `feature_not_installed`, `provider_unavailable`,
+`dependency_unavailable` [ARCH] (ADMIN §1.1 L42). An absent configured management address is reported with
+SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persistence failure with SEAM-17's
+`MGT_LOCAL_PERSIST_FAILED` (one code, as `TEL_AUDIT_RESERVE_FULL` is the one audit-reserve code), not DEP codes. Fragment: `schemas/errors/dep.v1.toml`
+(SEAM-20 §3.4).
+
+| Proposed code | Raised when | Retry class (SEAM-20) | Behaviour |
+|---|---|---|---|
+| `DEP_CONFIG_INVALID` | Bootstrap or effective config fails schema validation | not retryable | Service exits 78; no restart loop; explicit status [ARCH] (ADMIN §1.2 L50) |
+| `DEP_CONFIG_UNKNOWN_KEY` | Unknown key in any layer | not retryable | Reject the layer; previous generation stays effective |
+| `DEP_PLATFORM_UNSUPPORTED` | OS/BSP/kernel/SKU/systemd/cgroup not in the qualified BOM | not retryable | Exit 69; card workloads untouched [ARCH] (ADMIN §1.2 L50) |
+| `DEP_PRESET_UNFIT` | Fit check fails (§3.8) | not retryable without a profile change | Reject profile/role assignment [ARCH] (NVI §4 L144) |
+| `DEP_BUDGET_UNAVAILABLE` | Active-operation budget exhausted | retry later | Defer or reject before exhaustion [ARCH] (MVP §3 L204) |
+| `DEP_STAGING_BUDGET_EXHAUSTED` | Upload would exceed staging budget | retry after cleanup | Reservation refused [ARCH] (ADMIN §5.2 L202) |
+| `DEP_UPLOAD_UNBOUND`, `DEP_ARTIFACT_LAYOUT_INVALID`, `DEP_MANIFEST_UNKNOWN_REQUIRED`, `DEP_ARTIFACT_DIGEST_MISMATCH`, `DEP_SOURCE_ARTIFACT_REJECTED` | §3.15 steps 1-4, 9 | not retryable (re-upload a different artifact) | Staging discarded; partial package never executable [ARCH] (ADMIN §5.2 L202) |
+| `DEP_TARGET_MISMATCH`, `DEP_ABI_INCOMPATIBLE` | §3.15 steps 5-6 | `after_change`: a compatible release must be supplied (kind `runtime_abi_incompatible`, SEAM-20 §3.6) | Explicit failure; never an on-card rebuild [ARCH] (MKT §5 L182; DIST §2 L39) |
+| `DEP_DEPENDENCY_MISSING`, `DEP_PRIVILEGE_EXCEEDED` | §3.15 steps 7-8; `DEP_PRIVILEGE_EXCEEDED` only for an artifact without an `extension` object (for `plugin`/`provider` artifacts step 8 raises SEAM-16's `EXT_PACKAGE_REJECTED`) | not retryable | Explicit failure; never an on-card rebuild [ARCH] (MKT §5 L182; DIST §2 L39) |
+| `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_ARTIFACT_REVOKED`, `DEP_DEV_ONLY_ARTIFACT` | Production policy failures | not retryable | Reject [ARCH] (ADMIN §9.5 L344) |
+| `DEP_REVOCATION_STALE` | Trust freshness older than `freshness_max_age_s` | retry after trust refresh | Reject new admissions; running workloads follow their lease rules [ARCH] (MVP §3 L278) |
+| `DEP_ROLLBACK_REFUSED` | `security_version` below floor | not retryable | Reject [ARCH] (MKT §13 L667; ADMIN §1.1 L38) |
+| `DEP_MODE_EPOCH_STALE` | Work, upload, grant or preview bound to an older epoch | not retryable in that epoch | Fence and reject [ARCH] (DIST §2.1 L55; PCFG §7 L201) |
+| `DEP_MODE_TRANSITION_REFUSED` | Enable/disable preconditions fail | retry after operator remediation | No state change; nothing erased [ARCH] (ADMIN §9.5 L336) |
+| `DEP_REMOTE_MODE_CHANGE_REFUSED` | Any non-local attempt to change mode | not retryable | Audit and reject [ARCH] (ADMIN §9.5 L332) |
+| `DEP_JOURNAL_UNAVAILABLE` | Retired before first use (31 Oct 2026): the cause is reported with `MGT_LOCAL_PERSIST_FAILED` (row below) | – | – |
+| `DEP_STATE_BUDGET_EXHAUSTED` | Retired before first use (31 Oct 2026): the cause is reported with `MGT_LOCAL_PERSIST_FAILED` (row below) | – | – |
+| `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 code, listed for completeness) | Journal `ReadOnly`, write or `fdatasync` failure, or the state budget (outside the audit share) reached | `after_change` (SEAM-20) | Mutation rejected, nothing acknowledged; reads, diagnostics and recovery stay available (§3.20) [ARCH] (ADMIN §1.1 L36; MVP §16 L1195; MVP §3 L206) |
+| `TEL_AUDIT_RESERVE_FULL` (SEAM-18 code, listed for completeness) | Journal audit share at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` tier | `after_change` (SEAM-20) | Audited mutations rejected before any side effect; reads and recovery stay available (§3.20) [ARCH] (MVP §16 L1195; MVP §3 L206) |
+| `DEP_UNSAFE_BOUNDARY_PASSED` | Cancel after the core upgrade's unsafe boundary | not retryable | Continue to completion or explicit failure [ARCH] (ADMIN §1.1 L38) |
+| `DEP_ACTIVATION_UNCERTAIN` | Restart/timeout leaves activation state unknown | retry only after reconciliation | Reconcile by operation ID and loaded digest; never repeat blindly [ARCH] (PDE §5 L115) |
+| `DEP_SERVICE_START_FAILED`, `DEP_START_LIMIT` | Role exits during start or hits the start limit | operator/desired-state retry | Role `Failed` with reason; other roles untouched |
+| `DEP_NOT_READY` | A role's data readiness is false (§3.11 `DataReady` not `Ready`; includes a healthy empty host asked for data function) | `not_ready` / `reselect` (SEAM-20) | Not routed to; management readiness unaffected [ARCH] (MVP §12 L858; ADMIN §1.1 L42) |
+| `DEP_DRAINING` | A role is draining (§3.13; `ProcessState::Draining`) | `not_ready` / `reselect` (SEAM-20) | Not selected for new work; admitted work completes within the drain bound [ARCH] (MVP §12 L860) |
+| `DEP_DRAIN_TIMEOUT` | Drain deadline passed with in-flight work | retry drain or accept fencing | Report remaining work; never claim drained [ARCH] (MVP §12 L860) |
+| `DEP_DMA_CLEANUP_INCOMPLETE` | Stop/restart with unresolved device resources | retry after device cleanup | `FencePending`; production readiness closed [ARCH] (ADMIN §9.5 L336) |
+| `DEP_HELPER_REFUSED` | Helper request failed validation or ownership checks | not retryable | Audit; agent reports internal fault |
+| `DEP_SUPERVISOR_INCOMPATIBLE` | Supervisor protocol major mismatch | not retryable | Role left running but unmanaged; explicit status |
+| `DEP_APPLY_REQUIRES_RECREATE` | A `creation_only` setting changed on an existing instance | not retryable | Change refused; previous generation stays effective [ARCH] (PCFG §2 L38) |
+| `DEP_GENERATION_CONFLICT` | `ActivateGeneration` or a local configuration commit names a stale expected generation | retry after re-reading state | Refused; nothing changed [ARCH] (ADMIN §1.1 L34) |
+
+Crash recovery summary [PROPOSED]: the agent reconciles from the journal at start (§3.12 step 10); the helper
+and updater are idempotent by `request_id`; activation links are atomic (§3.17); the core updater keeps its own
+step journal under `/var/lib/nv-stx/core/` and either completes or reports `ActivationUncertain` /
+`FailedAfterBoundary` for explicit recovery; it never reverts on its own (INV-DEP-48, OD-DEP-03); a role killed
+during stop restarts into `FencePending`.
+
+## 7 Security and isolation
+
+- [ARCH] Tenant code never runs in the management host, `nv-stx-lb`, `nv-stx-storage` or `nv-stx-kms` address
+  spaces; arbitrary tenant `dlopen` is forbidden (MVP §4 L302; MVP §20 L1448; MKT §5 L173, L184).
+- [ARCH] Ordinary workers have process/user isolation, least-privilege credentials, restricted filesystem
+  visibility, syscall filtering, default-deny egress and CPU/memory/process/fd/output/time limits; Rust and
+  signatures do not replace these (MKT §5 L186-L188; CPD intro L31). [PROPOSED] DEP supplies the UID range,
+  cgroup leaf and resource limits; SEAM-16 supplies the sandbox policy.
+- [ARCH] Workers receive no raw XFS paths, TiKV sessions, root keys, unrestricted devices, container sockets,
+  arbitrary shell, metadata-service access or unfiltered egress (MKT §14 L675).
+- [ARCH] A public code cache never contains customer state; private artifacts stay scoped (MVP §6 L490;
+  DIST §4 L119).
+- [ARCH] Development mode never coexists with production credentials, customer data or key leases; full
+  debugging may expose software-held keys, so re-entry rotates them (MVP §3 L252; ADMIN §9.5 L344).
+- [ARCH] Development transport remains authenticated and isolated from production; TLS, endpoint identity,
+  authorization, digests, target/ABI and resource limits stay enforced in development (MVP §3 L250;
+  MVP §20 L1536).
+- [ARCH] GDB server has no built-in authentication; native debugger transport is private (SSH, local IPC) and
+  never a public port (PDE §5 L117; DIST §2.1 L61).
+- [ARCH] The console's deployment credential is neither a publisher signing key nor a grant to read tenant
+  objects (DIST §4 L121); the card verifies independently of the console's precheck (MVP §15 L1033).
+- [ARCH] Node recovery may restore artifacts but cannot approve a new global issuer, bypass cluster admission
+  or turn local state into tenant/cluster authority (MKT §9 L436; CPD §1 L49; MKT §16 L712).
+- [ARCH] Agent-reported executable hashes are never presented as hardware measurements (MVP §3 L262).
+- [PROPOSED] Code and units are root-owned and read-only to service accounts (INV-DEP-36); the helper accepts
+  only typed requests from `nvstx-agent`-owned files; the agent has an empty capability bounding set.
+- [PROPOSED] The root-only `admin.sock` is the single entry point for mode changes and is never forwarded by
+  the console channel or the management listener.
+- [ARCH] Strict retention hardening closes OS-level escape paths (shell, clock, format, key destruction) through
+  the hardening record of §3.25 (MVP §7 L554); the attestation mechanism is [PROPOSED] (SEAM-06 OD-LK-17).
+- [ARCH] Process, UID and cgroup separation protect tenants from tenant workers only; a compromised trusted
+  multi-namespace service (lb, storage, KMS, agent) is a baseline TCB failure, not a sandbox guarantee, and any
+  isolation failure rejects the affected pooled profile rather than introducing per-namespace infrastructure
+  (MVP §18 L1299; MKT §3 L84).
+- [ARCH] Performance tuning of units, presets or pinning never bypasses the isolation, admission, key, lock or
+  provider tests (MVP §18 L1364).
+
+## 8 Performance and resource budgets
+
+| Item | Value | Tag |
+|---|---|---|
+| Core installed size, memory, state, idle CPU, wakeups, writes, network, startup, workload impact | §3.23 table | [ARCH] targets (MVP §3 L195-L202), unmeasured |
+| Active management/install profiles | Published in M0: CPU, memory, concurrency, write/network bytes, peak duration | [ARCH] (MVP §3 L204) |
+| Package verification memory | ≤ 4 MiB of streaming buffers per verification; no whole-artifact buffering | [ARCH] streaming (MVP §3 L204); number [PROPOSED] |
+| Concurrent expensive core operations | 1 by default (install, upgrade, schema materialization), others queued at low priority | [ARCH] serialize expensive work (MVP §3 L204); default [PROPOSED] |
+| Upload chunk and staging | Chunk default 8 MiB, bounds per SEAM-17 §3.27 (`max_chunk_bytes`); artifact ≤ 2 GiB (§3.14); staging budget separate from the 16 MiB state budget (default 2 GiB on dev cards) | [ARCH] separate staging budget (DIST §4 L119); numbers [PROPOSED] |
+| Management work isolation | Separate bounded management queues; quorum, audit, repair and recovery progress keep reserved resources under foreground S3 load | [ARCH] (ADMIN §8 L256; MVP §18 L1237) |
+| Worker launch | Lazy; warm pool bounded per preset; launch latency measured in M0 (target to be set from evidence) | [ARCH] lazy, bounded warm (MKT §16 L714) |
+| Whole-stack fit | Measured for both development targets (one BF3 SKU, one BF4 SKU) including OS, adapters, providers, buffers, audit reserve, 1 Hz/30 Hz, workers, instrumentation, job queues and representative enabled packages | [ARCH] (MVP §3 L230; MVP §21 L1570) |
+| Empty/metadata-hook overhead | Measured in M0 | [ARCH] (MVP §21 L1570) |
+| Development debugging | Separately disclosed envelope (`nvstx-dev.slice`); never production overhead evidence | [ARCH] (PDE §8 L171) |
+| Namespace density | Published per DPU SKU alongside throughput | [ARCH] (MVP §18 L1364) |
+
+## 9 Stage applicability
+
+Stages per MVP §21 (L1556-L1584) and PDE §7 (L139-L153). DEV-0..DEV-4 are internal M0/M1 dependency
+milestones, not replacements for the public M0-M3 gates, and real BF3/BF4 hardware is required from DEV-0
+[ARCH] (PDE §7 L141; MVP §21 L1556). "fsp01" is the single BF3 B3220 development card (brief §6): Ubuntu 22.04.5,
+kernel 5.15.0-1065-bluefield, 16 × A78AE, 32 GB, memlock ≈ 4 GB, no hugepages, UEFI Secure Boot enabled, uplinks
+cabled port-to-port (no switch), data disk host-exported over NVMe-oF, an unused 38.8 GB eMMC, no time sync,
+no gdb/lldb, thermal guard required. What fsp01 cannot prove, at any stage: DPU-owned data storage (MVP §1 L48),
+remote RDMA (PDE §8 L169), independent failure domains or quorum survival (MVP §3 L223; PDE §2 L41), anything
+about BF4, and a production KMS or verifier boundary that needs other cards.
+
+| Stage | Frozen | Built | Qualified / evidence | On fsp01 (single BF3) | Needs more hardware |
+|---|---|---|---|---|---|
+| **M0** (stop/go) | [ARCH] native Rust artifact/signature/ABI contract (MVP §21 L1566; DIST §6 L153): `.nvx` v1, manifest v1, DSSE envelopes, signing-step contract, trust policy, verification steps and status fields; process catalogue, units, users, slices, paths; config layering and bootstrap schema; host journal v1 (framing, batch flags, encoding, record registry); supervisor socket path, direction, peer check and packetization (message set frozen by SEAM-17); mode state machine and `DevelopmentEpoch`; `artifact_kind` set; BOM record v1; footprint measurement protocol (MVP §3 L191); OD-DEP-01..29 decided or pointed to their owning decisions | `nv-stx-config`, `nv-stx-package` verifier with golden fixtures; `xtask dist` producing `.nvx` + `.deb`; agent prototype with journal and readiness; core-bootstrap procedure | [ARCH] core-bootstrap procedure, **measured on-card resource presets** and BOM including debugger (MVP §21 L1566); whole-stack CPU/RAM/pinned-buffer/accelerator budgets for **both** development targets, local transport ownership, whole-stack plugin resource fit and measured empty/metadata-hook overhead (MVP §21 L1570); DPU-accessible development storage and full ARM64 dependency/resource fit with no non-BlueField fallback (PDE §8 L157); active profiles published (MVP §3 L204). Stop/go: failure to fit the database, data path, required providers and representative packages on the BlueField, to access local disks without host services, or to obtain a supported cuObject/DOCA package forces an architecture revision, never external compute or an unqualified substitute (MVP §21 L1582) | Yes for the BF3 management foundation: dormant/enabled-empty measurements, startup, 30-min idle, journal crash tests, BF3 `dev-combined` preset measurement and BOM (thermal guard; the 24 h drift run only with operator approval and may end `inconclusive`). **Not** on fsp01: the DPU-owned shared XFS pool deliverable and the "local disks without host services" stop/go check (the data disk is host-exported; at most an eMMC-backed functional pool, OD-DEP-20), remote RDMA, dedicated KMS trust-boundary/recovery feasibility, BF4 anything | A BF4 SKU for the second development target and the BF4 presets [ARCH] (MVP §3 L230; MVP §21 L1570); a BF3/BF4 with a DPU-owned data device; a second card and fabric for remote RDMA; dedicated KMS cards |
+| **DEV-0** | – | On a dedicated card: bootstrap the verified core; dormant and enabled-empty TLS management; PDK registration over the actual channel; local development enable only after production drain/separation, preserving identity/revocation floors; an unsigned valid plugin transferred through the package API and **rejected outside the mode**; then real CP-014/019/021/013/018/023 slices installed through the production framework; instrumentation from the empty host [ARCH] (PDE §7 L145; MVP §21 L1560) | Full-stack resource fit measured [ARCH] (PDE §7 L145); restart recovery of role processes and journal | Yes for the core, channel, mode and package steps. The storage slices run only on a development area OD-DEP-20 accepts (host-exported NVMe-oF labelled `qualification_eligible = false`, or an eMMC-backed pool); their evidence is development-only | A DPU-owned data device for any MVP §1 L48 claim |
+| **DEV-1** | – | Off-card builds, unsigned iterative core/provider/plugin deployment after local enablement, core updates through `/v1/system/upgrades`, console/CLI/MCP sessions, traces, plugin/provider source debugging, core trace/dump/SSH restart recovery using the supervision profile, bounded faults; on-demand native core debugging qualified when offered (debugger artifact, since the card has no gdb/lldb) [ARCH] (PDE §7 L146; MVP §21 L1561) | No custom debug relay, alternate installer/listener or workstation product runtime demonstrated [ARCH] (PDE §7 L146); core restart reconciliation; mode persistence across restart/reset | Yes, single-card scenarios only | – |
+| **DEV-2** | – | CP-007/CP-008 workers in the storage worker subtree with per-worker limits; an agent builds, deploys, configures, runs, diagnoses, edits and reruns through published tooling without manual signing or direct database edits [ARCH] (PDE §7 L147; MVP §21 L1562) | Worker crash containment, limit enforcement, management responsiveness under worker abuse | Yes, with the DEV-0 storage caveat | – |
+| **DEV-3** | – | Remaining providers as `nv-stx-provider@` units or static providers; KMS development process (`dev-combined-kms`); contract changes rerun real consumers and isolation checks [ARCH] (PDE §7 L148) | Presets updated with real enabled packages (an empty plugin host is insufficient evidence [ARCH] MVP §3 L230); capabilities fsp01 lacks are reported unavailable, never passed [ARCH] (PDE §7 L148; CPD §5 L200) | Yes (development KMS only; no production KMS boundary) | Dedicated KMS cards for the production KMS profile |
+| **DEV-4** | – | Production restoration path: restore verified production state, disable debug access, rotate potentially exposed credentials, re-admit identities/roles [ARCH] (PDE §7 L149; MVP §3 L256) | Signed admission, durability, isolation, coexistence, performance and scale qualification on independent nodes with production trust and non-debug optimized builds [ARCH] (PDE §7 L149; PDE §8 L169) | Partial: disable/`ProductionIneligible` mechanics and production-policy rejection of development artifacts. Full re-entry needs a fresh admission from an `nv-stx-verifier` on another admitted card, so it cannot complete on fsp01 alone | Independent nodes, BF4, fabric, KMS cards, verifier pool |
+| **M1** | Core-only package and footprint evidence required [ARCH] (MVP §3 L191); headless console distribution [ARCH] (MVP §21 L1566) | Independently managed `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`; dedicated KMS production topology; combined BF3/BF4 single-node development; 3-4-node BF4 replicated storage with separate/combined roles [ARCH] (MVP §21 L1571) | Separate-role and combined operation/restart tests; crash recovery; fresh/stale/revoked device-admission and service-authorization tests; **no host storage process** (MVP §21 L1571); zero-plugin boot (MVP §18 L1354); development loop acceptance (ADMIN §9.5 L346); combined BF3 **and** BF4 development with the real metadata stack is mandatory [ARCH] (MVP §21 L1580); the same first-party artifacts also pass production signing/admission as a separate release test [ARCH] (DIST §6 L153) | Zero-plugin, mode, upgrade, recovery and footprint tests; combined BF3 development functions. The combined BF3 qualification is **not** complete on fsp01 while its only data disk is host-exported (the "no host storage process" evidence fails); it needs a DPU-owned data device | A BF3 with DPU-owned storage; BF4 card(s) for the combined BF4 profile; 3-4 BF4 nodes; three KMS cards; verifier members; multi-card rolling upgrade |
+| **M2** | Strict retention hardening attestation [PROPOSED] (SEAM-06 OD-LK-17) | Hardened OS paths per §3.25; `pqc-authenticated-kms` deployment on dedicated DPUs [ARCH] (MVP §21 L1572) | Dedicated KMS boundary/recovery evidence [ARCH] (MVP §21 L1572) | Hardening checklist mechanics only (Secure Boot state observed) | Dedicated KMS cards, HSM if advertised |
+| **M3** | Supported compatibility manifest and runbooks [ARCH] (MVP §21 L1573) | Rolling upgrades at 8-64 nodes across the 1, 3, 4, 8, 16, 32, 64-node qualification sizes (MVP §18 L1249); signed offline updates; operator-supplied plugin restore; embedded-BF4 profile when selected | Combined-role DPU-loss tests; footprint and coexistence published with confidence bounds per SKU; BF3 development results reported separately [ARCH] (MVP §21 L1573; MVP §18 L1358) | No | 8-64 BF4 nodes, racks, Rubin clients |
+
+## 10 Conformance tests
+
+| ID | What | Level |
+|---|---|---|
+| CT-DEP-01 | After package install (dormant): no nv-stx process, listener, timer, path unit or outbound packet over 30 min | real-card |
+| CT-DEP-02 | Enabled-empty: exactly one resident nv-stx process; listeners only on configured addresses and local sockets; helper absent when idle | real-card |
+| CT-DEP-03 | Enable leaves hugepages, locked memory, RDMA resources, DOCA contexts, mounts, routes, NIC/eSwitch/OVS configuration and firewall unchanged (before/after diff) | real-card |
+| CT-DEP-04 | Zero-plugin boot with no TiKV, data disk, KMS, RDMA, marketplace or console: management ready, data `Unconfigured`, zero installations, no dummy providers | real-card |
+| CT-DEP-05 | Startup ≤ 3 s target measured for first activation and restart (reported, not asserted as achieved) | real-card |
+| CT-DEP-06 | 30-minute idle CPU, RSS/PSS, cgroup charge, wakeups; 24-hour write and state drift; unavailable counters reported as unavailable | real-card |
+| CT-DEP-07 | Paired absent/dormant/enabled-empty workload regression with confidence intervals; "inconclusive" when 1 % is unresolvable | real-card (BF3), real-card (BF4) |
+| CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture | golden-fixture |
+| CT-DEP-09 | `kill -9` of the agent at every journal step of install, config commit and mode transition; restart recovers; no undurable install acknowledged | unit + real-card |
+| CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour | unit + real-card |
+| CT-DEP-11 | `.nvx` golden fixtures: valid; traversal names; symlink/hardlink/device entries; unlisted, duplicate or reordered files; oversize; zstd expansion bomb; wrong total size | golden-fixture |
+| CT-DEP-12 | Manifest unknown required field and unknown capability ⇒ reject; unknown optional field accepted | golden-fixture |
+| CT-DEP-13 | Production policy: unsigned, wrong signer, wrong kind for signer, revoked digest/key, stale freshness, missing/mismatched provenance, `development_only = true`, lower `security_version` all rejected; valid signed artifact accepted | unit + real-card |
+| CT-DEP-14 | Development policy: unsigned accepted only with the current epoch; `signature_status = not_required_development`, `provenance_status = unverified` recorded; digest, target, ABI, dependency, privilege and resource checks still reject bad artifacts | real-card |
+| CT-DEP-15 | Upload verified in epoch n, activation attempted in epoch n+1 or after disable ⇒ `DEP_MODE_EPOCH_STALE` | real-card |
+| CT-DEP-16 | Mode change attempts through the management API, PATCH config, console channel, `/dev/v1`, MCP and a non-root local user are all rejected and audited | real-card |
+| CT-DEP-17 | Enable refused with a production role assigned, a key lease, a production-trust pool or `FencePending` role; nothing erased | real-card |
+| CT-DEP-18 | Disable ⇒ `ProductionIneligible`; unsigned installations ineligible; a flag-only toggle never reports production-ready; re-entry requires the full requalification record and a verifier admission | real-card (+ verifier on a second card for full re-entry) |
+| CT-DEP-19 | Identity, binding, floors, mode, epoch and journal preserved across reboot, core upgrade, package remove/reinstall (without purge) and workspace reset | real-card |
+| CT-DEP-20 | Core upgrade: happy path; cancel before boundary; refused cancel after boundary; crash at every updater step; reconcile by loaded digest; console disconnect during update | real-card |
+| CT-DEP-21 | Core upgrade with an uncommitted new core that never becomes ready ⇒ explicit `ActivationUncertain`/`FailedAfterBoundary`, no automatic revert; an operator-requested reinstall of the previous verified core through the bootstrap path ⇒ `RevertedUncommitted` and reconciled journal (per OD-DEP-03 outcome); a committed generation is never reverted | real-card |
+| CT-DEP-22 | `artifact_kind = core` through `/v1/system/plugin-installations` rejected; plugin artifact through `/v1/system/upgrades` rejected | unit |
+| CT-DEP-23 | Provider process crash and removal (including CP-023 and CP-019): agent stays management-ready and can reinstall through the API | real-card |
+| CT-DEP-24 | Restart storage while lb runs and vice versa: the other role is not restarted; DMA is not assumed stopped (FencePending observed when induced) | real-card |
+| CT-DEP-25 | lb drain order: keep-alive close / GOAWAY, bounded interval, capability revocation and DMA fence before identity destruction, `StopReady` content | real-card (HAProxy on the host for functional forwarding) |
+| CT-DEP-26 | Preset fit: unfit combinations rejected with `DEP_PRESET_UNFIT`; platform reserve CPUs never assigned; rendered drop-ins match the preset | unit + real-card |
+| CT-DEP-27 | Worker memory/pid/fd/CPU exhaustion contained in its cgroup leaf; management responsive; slot UID not reused until clean | real-card |
+| CT-DEP-28 | Missing provider ⇒ no restart loop; config error exit 78 not restarted; start limit leads to explicit `Failed` | real-card |
+| CT-DEP-29 | Management address absent at start ⇒ `NET_BIND_ADDRESS_ABSENT` reported, wait without wildcard bind; appears later ⇒ bind; no firewall/route change | real-card |
+| CT-DEP-30 | File permissions: service accounts cannot write their binaries/units; worker UIDs cannot read agent state, pool roots, KMS state, role key stores or other workers; each `keys/<role>/` is unreadable to every other account; the `nvstx-verifier-worker` uid cannot read `verifier/` | real-card |
+| CT-DEP-31 | SSH/OS recovery path: stop/crash agent, tool reads supervision profile and state file, restarts the discovered unit, reconnect and reconcile; no guessed names | real-card |
+| CT-DEP-32 | Socket and listener inventory in development mode shows no debug relay, extra listener or public debugger port; on-demand debugger runs only in `nvstx-dev.slice` and is removed on disable | real-card |
+| CT-DEP-33 | Config layering: precedence, floors clamp, unknown key rejection, local override audit, provenance map | unit + golden-fixture |
+| CT-DEP-34 | Crash during activation link swap: active generation is old or new, never mixed; journal reconciled | real-card |
+| CT-DEP-35 | No-KMS deployment: no `nv-stx-kms` unit or process; enrollment, TLS, metadata, audit and raw I/O work | real-card |
+| CT-DEP-36 | KMS role refused on a card without a complete `CardHardeningRecord`; unseal path not co-located with state | unit; multi-card (dedicated KMS cards) |
+| CT-DEP-37 | Rolling role upgrade one node at a time with capacity/quorum checks, readiness gate and pause on failure | multi-card |
+| CT-DEP-38 | 24-hour unenrolled capture: zero unsolicited outbound traffic | real-card |
+| CT-DEP-39 | `.crate`, source trees, install scripts and build hooks rejected in both modes; no compiler present or invoked on the card | golden-fixture + real-card |
+| CT-DEP-40 | Helper: forged file owner, wrong mode, unknown verb, unit outside the nv-stx set, path traversal, stale epoch all refused and audited | unit + real-card |
+| CT-DEP-41 | Installed size of the core-only package against 64 MiB with the `NEEDED` allowlist | golden-fixture (build) + real-card |
+| CT-DEP-42 | Purge then reinstall: card re-enrolls only as a new identity; the console keeps the old binding revoked/stale | real-card + console |
+| CT-DEP-43 | BOM preflight: a card, firmware, BSP/DOCA, kernel, glibc, systemd or cgroup-mode mismatch against the preset's BOM fails with `DEP_PLATFORM_UNSUPPORTED` before any role starts and leaves platform services untouched | unit + real-card |
+| CT-DEP-44 | Verifier placement: a verifier asked to admit its own card refuses; a verifier unit cannot be started on a non-BlueField host profile | unit; multi-card (independent admission) |
+| CT-DEP-45 | Key-holding units in production: `LimitCORE=0` effective, key-cache pages excluded from dumps (inspect `/proc/<pid>/smaps` `dd` flag), induced crash leaves no core file; development mode dumps only inside `nvstx-dev.slice` | real-card |
+| CT-DEP-46 | Restart an lb member with empty caches and replace it without copying local state: committed objects, quotas, audit evidence, writer locks, multipart and plugin/job state stay correct; a cancelled job stays cancelled | real-card (single-card functional); multi-card (replacement) |
+| CT-DEP-47 | A host-exported NVMe-oF attachment is recorded `qualification_eligible = false` and cannot be cited by M0/M1 storage evidence; an unenrolled boot/cache drive is refused by `MountPool` | unit + real-card |
+| CT-DEP-48 | Packages carrying a systemd timer, cron entry, interpreter, script entrypoint, Python/C/C++ worker or per-plugin listener are rejected in both modes | golden-fixture |
+| CT-DEP-49 | Crash and remove an optional NVIDIA adapter and a native provider: local management and recovery stay available, data readiness reports the failed dependency, nothing is reported healthy | real-card |
+| CT-DEP-50 | 24 h enabled-empty run shows no NVIDIA/Kubernetes/fleet polling, network scan or SDK initialization (capture plus process/library inventory) | real-card |
+| CT-DEP-51 | Footprint measurement protocol: randomized paired runs, 95 % confidence intervals, `inconclusive` when the interval half-width exceeds 1 %, thermal-guard aborts reported `NO DATA` | real-card (BF3); real-card (BF4) |
+| CT-DEP-52 | Platform maintenance through a test platform owner: drain/fence before the owner's update, task ID tracked across retries, timeout reported uncertain with no repeated flash/reset, readiness only after re-admission | multi-card (or real-card with a test owner double for ordering only) |
+| CT-DEP-53 | Card replacement: the new card enrolls as a new identity, fresh evidence and admission precede configuration recovery and role start, nothing is copied from the failed card | multi-card |
+| CT-DEP-54 | Supervisor channel: the agent refuses a role process whose uid matches but whose `HelloAck` carries a stale or missing `instance_token`; a restart issues a fresh token; the agent only connects, the role only binds; every packet holds exactly one protobuf message ≤ 64 KiB with no `nvrpc/1` header, and `nv-stx-agent` links no `nv-stx-rpc` | unit + real-card |
+| CT-DEP-55 | nv-stx-lb (and nv-stx-frontend on a frontend card) bind 443 as non-root with only `CAP_NET_BIND_SERVICE` effective; `UnitOp::Reload` reloads HAProxy without dropping established connections (qualified with the pinned release); `providers/<instance>/nvpv.sock` accepts only the host account (nv-stx-agent is refused there when the host is nv-stx-lb or nv-stx-storage), and `provider-mgmt/<instance>/mgmt.sock` exists only for a provider hosted by nv-stx-lb or nv-stx-storage whose admitted manifest declares `nv-stx.mgmt-handler.v1`, accepts only `nvstx-agent` (the host is refused), and nv-stx-agent can traverse `provider-mgmt/<instance>/` but not that provider's `providers/<instance>/`; no provider opens a TCP listener for `nvpv/1`, and the sockets each provider binds equal the SEAM-12 registry rows assigned to it (today only CP-020: 0x0004, 0x0013, 0x0014, 0x00A1 plus its local sockets) | real-card |
+| CT-DEP-56 | Helper ownership claims: these `ProvisionPool`/`MountPool` requests are refused and audited: an empty `ownership`; no claim for the target `WritableDisk` (or, where recorded, its `StorageController`); a claim whose `owner_ref` owner, generation or delegation differs from the latest `0x80A0` record for that resource up to `journal_seq`; a claim whose record is not `Assigned`. A request whose claims all match succeeds whatever its `registry_generation`. `MountPool` mounts only at `/srv/nv-stx/pools/<pool-id>/` | unit + real-card |
+| CT-DEP-57 | Socket and directory access: `nvstx-agent` and `nvstx-cp023` reach `mdbroker/broker.sock` but cannot traverse `/run/nv-stx/storage/`; `admin.sock` serves only the development verbs and `mgmt.sock` serves node claim and the other `LocalOnly` routes to uid 0; lb and storage write their audit spool under `spool/<role>/` within their unit sandbox | real-card |
+| CT-DEP-58 | Step 3 and step 8 codes and order: an unknown field in the `extension` object ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED` (step 3); a `plugin` package whose capability exceeds the installing authority's ceiling ⇒ `EXT_PACKAGE_REJECTED` (`capability_ceiling`), and a tenant-installed privileged class ⇒ `EXT_PACKAGE_REJECTED` (`class_not_permitted`), never `DEP_PRIVILEGE_EXCEEDED`; a non-extension artifact (for example `data-service`) whose `privileges` exceed its `execution_class` ceiling ⇒ `DEP_PRIVILEGE_EXCEEDED`; a package that passes V8-V12 but does not fit the preset ⇒ `DEP_PRESET_UNFIT` | unit + golden-fixture |
+
+Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
+storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
+target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L200; MVP §18 L1282-L1291).
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types/rules |
+|---|---|---|
+| SEAM-01 workspace-crates (WS) | WS builds; DEP packages. WS proposes `nv-stx-runtime`, `nv-stx-package` and the panic policy installer used by every service main; WS homes `devmode::NodeMode` and the readiness record types in L1 `nv-stx-config` and lists the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`; `nv-stx-agent` links no `nv-stx-rpc` | Build record bound into `manifest.build` (field meanings of SEAM-01 §3.16); ELF/glibc checks; OD-WS-09, OD-WS-14; `nv-stx-helper` links only runtime, config, package, types and errors (§3.6 there), so `HelperRequest` carries no `nv-stx-platform` type: `OwnershipClaim` uses `ResourceOwnerRef` from `nv-stx-types` (OD-WS-20 (b)); `ArtifactDigest` home `nv-stx-types` (SEAM-01 §3.4; SEAM-02 §3.7b) |
+| SEAM-02 domain-model (DM) | Base types; declares and encodes `ArtifactDigest` in `nv-stx-types` (SEAM-02 §3.7b; DEP owns its meaning and text form, §3.14); the `HelperRequest` `OwnershipClaim` (§3.6) embeds `ResourceOwnerRef` (§3.7a there) | `NodeId`, `ServiceRole`, `DevelopmentEpoch` (`Generation`, `NonZeroU64`, first value 1), `ConfigGeneration`, `CredentialGeneration`, custody labels; `ArtifactDigest` (SEAM-02 §3.7b), `ResourceOwnerRef` (§3.7a) |
+| SEAM-03 metadata-store (MD) | DEP runs TiKV/PD processes, data dirs, presets, startup order; MD owns content and the rolling procedure | Starting TiKV/PD preset; host journal is not MD |
+| SEAM-04 persistence-format (PF) | DEP owns mountpoints, service UID, provisioning helper; PF owns pool format, verification and the pool record vocabulary (`attachment`, `qualification`) that DEP's BOM and fsp01 mapping use | `ProvisionPool`/`MountPool` helper verbs; OD-PF-06; fsp01 development storage OD-PF-20 (OD-DEP-20 points to it) |
+| SEAM-05 object-io-protocol (IO) | IO defaults are DEP config keys; storage drain completes/abandons staging per IO | Drain step 3 of §3.13 |
+| SEAM-06 locking-fencing (LK) | DEP owns the `[time] servo_owner` configuration key and strict OS hardening; the clock-servo ownership record is SEAM-26's registry, and `servo_owner` must match it (SEAM-26 §3.22) | `servo_owner`; OD-LK-17; SEAM-26 `ClockServo` record for `clock/system` |
+| SEAM-07 s3-api (S3) | DEP configures budgets and packages CP-021 | Config keys |
+| SEAM-08 lb-storage-rpc (RPC) | DEP owns socket paths, users/groups, supervisor channel (OD-RPC-13); `nvrpc/1` carries lb ⇄ storage only, never the supervisor channel or the CP-019 broker hop of the agent or CP-023 (`mdbroker/broker.sock`; SEAM-08 OD-RPC-18 default (b)) | `/run/nv-stx/storage/rpc.sock` (lb group only) |
+| SEAM-09 data-transport (TR) | DEP owns memlock/registered budgets and socket directories; TR sets the registered/pinned target and hard cap across lb and storage that the preset respects (SEAM-09 §8) | `memlock_bytes`; `FencePending`; 320 MiB target, 512 MiB cap |
+| SEAM-10 native-ffi (FFI) | DEP packages the shim as `native-dependency`, sets memlock, restarts after fail-stop | Abort ⇒ supervisor restart into `FencePending` |
+| SEAM-11 cluster-topology (TOP) | Bootstrap tags; capacity/quorum checks before drain; TOP embeds DEP's per-role readiness record in `NodeInventoryReport`, so DEP homes the record types in L1 `nv-stx-config` (SEAM-11 OD-TOP-25 (a), adopted by OD-DEP-29) | `instance_id`, `topology.*` (`power-domain` key as in MVP §11); `RoleReadiness`, `RoleDesired`, `ProcessState`, `DataReady`, `AdmissionView` |
+| SEAM-12 network-topology (NET) | Bind addresses, ports, planes, HAProxy readiness/drain and graceful reload, the `frontend-card` HAProxy tier; NET registers the local sockets whose paths, owners and modes DEP lays out (§3.9: `agent.mgmt.local` with the `LocalOnly` routes, `agent.admin.local` with only the development verbs, `agent.recovery.local`, `svc.supervisor`, `storage.rpc.local` for the lb group only, `storage.broker.local` in `mdbroker/`, CP-020 local sockets, `ext.provider.local`, `ext.provider.mgmt.local` (`provider-mgmt/<cp>/mgmt.sock`, agent only); the worker channel has no socket); DEP grants `CAP_NET_BIND_SERVICE` to lb and frontend units; providers bind only their registry rows (CP-020); bind failures use the NET Binder code | `management.bind` (default port 7443); readiness composition (only nv-stx-lb has a readiness probe, `lb.readiness` 0x0012); listeners 0x0002-0x0006, 0x0015, 0x0021, 0x0026, 0x0060, 0x0062, 0x0063, 0x00A0; CP-020 0x0004, 0x0013, 0x0014, 0x00A1; `NET_BIND_ADDRESS_ABSENT`; OD-NET-05, OD-NET-21, OD-NET-23; OD-DEP-13, OD-DEP-25 |
+| SEAM-13 service-identity (ID) | Identity key location and role key stores; credential rotation and fresh admission at re-entry; verifier admission; verifier placement (DEP follows SEAM-13 OD-ID-07) and its signer/worker process split; `IdentityFloors` journal record; ID reads `NodeMode` from L1 `nv-stx-config` as SEAM-13 §3.3 requested | `identity/`, `keys/<role>/`, `verifier/` dirs; `nvstx-verifier-worker`; record `0x8013`; `ClaimClass` (`RuntimeObserved`); `Requalification`; `nv_stx_config::devmode::NodeMode`; OD-DEP-15 |
+| SEAM-14 authn-authz (AUZ) | Local account verifiers stored in the host journal | Record `0x8060` |
+| SEAM-15 key-provider (KEY) | Development KMS local socket; no KMS calls when unselected; SEAM-15 owns the name `KeyRef` (KMS key reference), so DEP's package-trust key is `TrustKeyRef`; KEY's locked secret arenas count in the units' `LimitMEMLOCK` | `nvstx-kmsclient` group; secret arenas (storage 64 MiB, lb 4 MiB, SEAM-15 §8) |
+| SEAM-16 plugin-extension (EXT) | Co-owns `nv-stx-package`; owns manifest `extension`, worker RPC (inherited socketpair on fd 3), sandbox; DEP owns worker cgroup/UID placement (storage, and lb if OD-EXT-04 (a) stands) and the `nv-stx-provider@<cp>.socket` and `nv-stx-provider-mgmt@<cp>.socket` units for `nvpv/1` | `ArtifactManifest`, `PackageVerifier`, OD-DEP-06, OD-EXT-04, OD-EXT-27 |
+| SEAM-17 management-api (MGT) | Routes over DEP state: core upgrades (`/v1/system/upgrades`), role/service upgrades (`/v1/system/service-upgrades`, §3.19), readiness, footprint, mode (read-only), trust, local limits, qualification manifests, uploads (one route with immutable `artifact_kind`, OD-MGT-05); `nv-stxctl` verbs; local socket route placement (§3.10.4 there: `LocalOnly` on `mgmt.sock`, development verbs only on `admin.sock`); roles expose no management listener (OD-MGT-14, closed); MGT owns the complete SCC message set and versioning that run over DEP's supervisor socket, the MGT host-journal payloads that DEP frames (§3.20) and the one host persistence code | `NodeReadiness`, `FootprintReport`, `Measured<T>` (MGT wire shape), `CoreUpgrade`, `PlatformBom`, `NodeMode`; `service-control.proto` (`Hello`/`HelloAck`, `Readiness`, `PrepareStop`/`StopReady`, `FenceEpoch`, `StatusQuery`/`FootprintReport`); `host-journal-mgt.v1.cddl`; `MGT_LOCAL_PERSIST_FAILED`; journal records of §3.20 |
+| SEAM-18 telemetry-audit (TEL) | Log/audit formats inside DEP-owned files and budgets; footprint metrics; audit reserve tiers and the one reserve-full code; the S1 node protected spool that DEP places under `spool/<role>/` with its budget | Audit segments, record `0x0100` (exact `nvstx.audit.v1` bytes), `TEL_AUDIT_RESERVE_FULL`, audit kinds `mgt.recovery.reconciled` and `dev.os_action.reconciled` (§3.22), node audit spool budget (SEAM-18 §8) |
+| SEAM-20 errors-retries (ERR) | Final codes for `DEP_*` (including `DEP_NOT_READY`, `DEP_DRAINING`); `DEP_JOURNAL_UNAVAILABLE` and `DEP_STATE_BUDGET_EXHAUSTED` retired before first use in favour of `MGT_LOCAL_PERSIST_FAILED` | `schemas/errors/dep.v1.toml` |
+| SEAM-21 admission-quotas (ADM) | Uses preset budgets for admission and backpressure; consumes the per-process `ResourceEnvelope` (type ADM's, values rendered by DEP from the admitted preset, §3.8); static fit DEP, runtime admission ADM (OD-ADM-18 (a)) | `ResourcePreset`, `WorkerPoolBudget`, `ResourceEnvelope`; registered/pinned cap shared with SEAM-09 §8 |
+| SEAM-22 kms-service (KMS) | KMS card process set, state location, hardening prerequisites | `/var/lib/nv-stx/kms`, OD-DEP-14 |
+| SEAM-23 console-distribution (CON) | Transfers `.nvx` artifacts, binds uploads to authority and epoch, development sessions | `artifact_digest`, upload reservation, epoch binding |
+| SEAM-24 backup-recovery (BAK) | KMS state backups and recovery bundles imported through `/v1/recovery`; backups reference package digests | Artifact identity |
+| SEAM-25 billing-metering (BIL) | CP-023 process placement and budget; the `billing.metering_enabled` desired key delivered to lb and storage as a configuration generation (§3.10) | `nv-stx-provider@cp-023`; `billing.metering_enabled` |
+| SEAM-26 nvidia-platform (NVP) | NVP owns the ownership registry (including the `ClockServo` record that `[time] servo_owner` must match), vendor budgets, `SoftwareIntegrationDescriptor` and `PlatformLifecycleAdapter`; DEP owns the core footprint budget, platform baseline in presets, the fit arithmetic to which NVP adds adapter and activated-vendor budgets (§3.8), the adapter units, slice and accounts (§3.2), the BOM record, the hardening record and the drain/fence half of platform maintenance (§3.19) | `PlatformBaseline`, `PlatformBom`, `CardHardeningRecord`, `AcceleratorBudget`; `nv-stx-provider@nvi-NN-<name>` in `nvstx-prov.slice` (OD-NVP-18); `HelperRequest` `ownership: Vec<OwnershipClaim>` (declared here in `nv_stx_config::helper`, meaning §3.8 there); `NVP_INTEGRATION_UNFIT`; journal records `0x80A0`-`0x80A3`, `0x00A4`-`0x00A5`; SCC `OwnershipView`/`OwnershipRelease` |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-DEP-01 | Container of the core-only package for "one package-manager operation", and whether "offline verification/install and inventory/removal through normal host tooling" (MVP §3 L183) requires a host-native signature in addition to the DSSE envelope | (a) `.nvx` carrying a script-free `.deb` on Ubuntu-based BF OS, verified only by nv-stx tooling; (a') as (a) plus a signed offline apt repository (signed `Release`/`InRelease` metadata) so the OS package manager verifies the same `.deb` with a configured keyring; (b) signed tarball + nv-stx installer; (c) OCI image | (a'): the package manager can verify, install, inventory and remove offline with normal host tooling, and the `.nvx` DSSE verification stays mandatory for nv-stx trust policy; the exact apt signing mechanism and other OS images are qualified per OS in M0 | M0 |
+| OD-DEP-02 | Core upgrade mechanism | (a) updater installs the verified `.deb` with the OS package manager (host inventory always exact); (b) A/B release store with an `active` link (atomic, but host tooling shows only the bootstrap version) | (a) | M0 |
+| OD-DEP-03 | New core never reaches readiness before commit | (a) updater automatically reinstalls the previous verified core (generation never committed); (b) report explicit failure/recovery status and leave recovery to an explicit operator action (bootstrap/provisioning path, SSH/OS supervision on a development card), which may reinstall the previous verified core | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized activation follows explicit failure/recovery status, not an invented rollback promise") and CPD §6 L255 ("deployment failure does not trigger automatic rollback") exclude; the explicit reinstall is refused below the current anti-rollback floor | M0 |
+| OD-DEP-04 | Agent privilege model | (a) unprivileged agent + path-activated typed root helper/updater; (b) agent as root with reduced capabilities; (c) polkit-mediated D-Bus | (a) | M0 |
+| OD-DEP-05 | Role unit lifecycle | (a) agent-started, units not enabled, agent adopts running units; (b) units enabled at boot with persistent drop-ins | (a) (single lifecycle owner, MVP §3 L170) | M0 |
+| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp | (a), measured launch latency; decide with SEAM-16 | M0 (SEAM-16) |
+| OD-DEP-07 | Artifact container | (a) `.nvx` tar with OCI projection; (b) OCI image layout directory as the native form | (a) | M0 freeze |
+| OD-DEP-08 | Signature envelope and algorithms | (a) DSSE, ECDSA P-256 and Ed25519, optional ML-DSA-65 co-signature; (b) Cosign bundle only | (a), Cosign-compatible ECDSA P-256 default; ML-DSA-65 reserved | M0 freeze |
+| OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list vs fewer kinds with class flags | §3.14 list | M0 (with SEAM-16/17/23) |
+| OD-DEP-10 | Journal payload encoding | deterministic CBOR; canonical JSON | deterministic CBOR (compact, bounded state budget) | M0 |
+| OD-DEP-11 | Bootstrap file format | TOML; YAML (the MVP §11 L782-L789 example is a YAML block) | TOML with the same key names; `nv-stxctl` may accept YAML for authoring desired state | M0 |
+| OD-DEP-12 | Name of the mode counter (PDE "transition generation" vs DIST "mode epoch") | `development_epoch`; `mode_generation` | `development_epoch` (`DevelopmentEpoch`, SEAM-02) everywhere; no alias | M0 |
+| OD-DEP-13 | Local privileged path for `development enable/disable` | (a) root-only Unix socket checked with `SO_PEERCRED`; (b) CLI writes the journal directly | (a); fail closed when the agent is down | M0 |
+| OD-DEP-14 | KMS state store process model | (a) embedded maintained consensus/storage library inside `nv-stx-kms`; (b) separate store process | (a), library chosen by SEAM-22 at M0 (MVP §10 L676) | M0 (SEAM-22) |
+| OD-DEP-15 | Verifier placement and member count (the architecture places the pool in "trusted shared management services" on admitted cards, MVP §3 L169, L260, L274, but names neither the service nor the hosting cards when no KMS fleet exists) | (a) co-located on KMS cards when a fleet exists, else ≥ 2 members on different storage/PD cards; (b) dedicated `mgmt-card` BlueFields; (c) colocated with the console on non-BlueField management hosts | (a), with (b) allowed; (c) is excluded because it would put a server service off BlueField (MVP §22 L1592, L1606); a member never admits its own card; follows SEAM-13 OD-ID-07 | M0 (SEAM-13) |
+| OD-DEP-16 | Production platform, process identity and HA model of the headless console backend (OD-WS-09; the verifier is fixed to admitted BlueField cards by OD-DEP-15). The architecture only says "approved management infrastructure" (DIST §4 L113) and one logical identity shared by HA replicas (MVP §15 L1025) | (a) aarch64 Linux only; (b) aarch64 and x86_64 Linux; replicas: single active replica first or active/standby from M1 | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console backend; HA model per SEAM-23 OD-CON-01 (single active replica with journal in M0-M1) | M0 |
+| OD-DEP-17 | Where configuration preview workers run (PCFG §3 L81) | storage extension host; CP-023 process; agent | storage extension host (or CP-023 process when no data service), never the agent; absent ⇒ "pending validation" (ADMIN §1.1 L40) | M0 (SEAM-16/17) |
+| OD-DEP-18 | `nv-stx-agent` and the built-in management host as one process and binary | one; two | one (MVP §3 L187 "one supervised resident host process") | M0 |
+| OD-DEP-19 | Top-level `packaging/` directory | add; keep under `crates/nv-stx-config/` | add (SEAM-01 to confirm) | M0 (SEAM-01) |
+| OD-DEP-20 | Pointer (31 Oct 2026): tracked by SEAM-04 OD-PF-20, the single owning decision for fsp01 development storage (whether the host-exported NVMe-oF XFS disk satisfies PDE §2 L25 for DEV-0, and how its evidence is labelled) | see SEAM-04 OD-PF-20: (a) NVMe-oF for DEV-0 functional work only; (b) DPU-attached media even for DEV-0; (c) both | SEAM-04's default, (c) with (a)'s labelling: the NVMe-oF disk for functional and bulk development runs, a small eMMC XFS pool (explicit provisioning policy, operator's go) for any test whose evidence claims DPU-owned storage; pools labelled `attachment = host-exported` / `qualification = development-only` (SEAM-04), BOM `qualification_eligible = false`; neither satisfies M0 "DPU-owned shared XFS pools" or M1 "no host storage process" | DEV-0 (operator and M0 review, with SEAM-04) |
+| OD-DEP-21 | Agent `WatchdogSec` vs idle wakeups | 60 s; none | 60 s (one ping per 30 s), measured against the wakeup target | M0 |
+| OD-DEP-22 | Revoking development SSH access on disable | runbook only; helper verb removing recorded key fingerprints | runbook plus recorded fingerprints; helper verb only if M0 qualifies a safe edit of `authorized_keys` | DEV-1 |
+| OD-DEP-23 | Minimum systemd/cgroup for qualified OSes | require unified cgroup v2 and a recorded systemd version; support hybrid | require unified v2; preflight fails with `DEP_PLATFORM_UNSUPPORTED` otherwise | M0 |
+| OD-DEP-24 | Pointer (31 Oct 2026): upload route for core artifacts (ADMIN names only `/v1/system/plugin-packages/uploads`), tracked by SEAM-17 OD-MGT-05 (also SEAM-23 OD-CON-21) | see SEAM-17 OD-MGT-05 | SEAM-17's default (a): the same uploads route with immutable `artifact_kind` (OD-DEP-09) and a per-kind permission action; a `core` upload is never usable for plugin installation | M0 (SEAM-17, with SEAM-19, SEAM-23) |
+| OD-DEP-25 | Pointer (31 Oct 2026): "explicitly configured recovery HTTPS access" (ADMIN §9.4 L320), same or separate listener, owned by SEAM-12 OD-NET-05 (listener owner; also SEAM-17 OD-MGT-07) | see SEAM-12 OD-NET-05 | SEAM-12's default (a): a route family on `agent.mgmt`, disabled unless configured, no second listener; the local recovery socket is always present | M0 (SEAM-12, with SEAM-17) |
+| OD-DEP-26 | CP-020 publisher and 1 Hz baseline process model | separate `nv-stx-provider@cp-020` process; in-process in `nv-stx-lb` | separate process with its own budget ("resource-bounded companion", MVP §16 L1141) | M0 (SEAM-18) |
+| OD-DEP-27 | Do `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms` expose their own management listeners, or are they managed only through the agent (COV §2 L33 lists only node `/roles`, `/services`, start/drain/restart on the agent's router; SEAM-08 OD-RPC-13) | (a) agent-only via the local supervisor channel (§3.7), roles expose only their data/KMS listeners; (b) each role exposes its own management HTTPS listener | **Resolved** (31 Oct 2026) by SEAM-17 OD-MGT-14 (a) and SEAM-12 OD-NET-21 (1a): (a), one management surface through the supervisor channel, no management listener per role; the only role-side probe is nv-stx-lb's `lb.readiness` (SEAM-12 0x0012) for HAProxy | Closed |
+| OD-DEP-28 | Is KMS colocated on a production LB/storage card a supported profile in M1? MVP §3 L218 says production KMS placement is dedicated by default and "combined LB/storage placement remains supported"; MVP §10 L682 calls KMS on a production storage/LB card "a separate, explicitly weaker trust-boundary profile"; M1 requires the dedicated KMS production topology (MVP §21 L1571) | (a) offer a labelled `prod-kms-colocated` profile from M1; (b) reserve the profile id, qualify it after M1, dedicated KMS only in M1 | (b): M1 exit evidence names only the dedicated topology; the weaker profile needs its own qualification and labelling | M0 |
+| OD-DEP-29 | Cross-reference (31 Oct 2026): crate home of the per-role readiness record types and `NodeMode`, which L1/L2 consumers need (SEAM-11 OD-TOP-25, owned there; SEAM-13 §3.3 request; SEAM-17 §3.18.3) | SEAM-11 OD-TOP-25: (a) L1 `nv-stx-config`, re-exported by `nv-stx-runtime`; (b) generic report instantiated by the agent; (c) report in the agent | (a), the same default as OD-TOP-25, adopted by this seam as the type owner in §3.11 and §3.21: `nv_stx_config::readiness` and `nv_stx_config::devmode::NodeMode`; values, wire tags and transitions stay SEAM-19's | M0 (SEAM-11 closes OD-TOP-25 with SEAM-01, SEAM-19) |
+
+## 13 Change protocol
+
+When this seam changes, the following change together in one commit or pull request (router skill
+`nv-stx-seams`, guarding skill `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md`):
+
+1. This document: bump **Version**, add a Changelog line, update affected INV/CT/OD rows (IDs are append-only;
+   retired IDs are marked "Retired").
+2. `crates/nv-stx-config/` (`SEAM_VERSION`, bootstrap/effective schemas, presets, BOM record, helper request
+   types, `devmode::NodeMode`, the `readiness` record types), `crates/nv-stx-runtime/` (`SEAM_VERSION`, supervisor
+   channel, readiness behaviour and the re-export of the `nv-stx-config` readiness types, exit codes),
+   `crates/nv-stx-package/` (`SEAM_VERSIONS`, container, manifest core, DSSE, trust policy, verifier). Seam tagging
+   convention (brief §4): `nv-stx-config` and `nv-stx-runtime` declare `[package.metadata.nv-stx] seams-owned =
+   ["SEAM-19"]`; `nv-stx-package` declares `seams-owned = ["SEAM-19", "SEAM-16"]`; every consuming crate listed in
+   the header adds `"SEAM-19"` to `seams-consumed`.
+3. `services/nv-stx-agent/src/{journal,devmode,lifecycle,supervisor,footprint,upgrade,hardening,bom}/`, the helper
+   binary, and every enforcement point carrying `// SEAM-19 INV-DEP-NN: <short reason>` (find with
+   `grep -rn "SEAM-19"`).
+4. `packaging/**` (units, slices, `sysusers.d`, `tmpfiles.d`, `.deb` recipe, supervision profile), and the
+   `units` sections of role releases.
+5. `schemas/config/**` (including `platform-bom.v1.schema.json`), `schemas/formats/artifact-*`, `schemas/formats/trust-policy*`,
+   `schemas/formats/verification-record*`, `schemas/formats/host-journal*` with fixtures,
+   `schemas/records/dep/**`, `schemas/telemetry/footprint-report*`, `schemas/errors/dep.v1.toml`.
+6. `tools/xtask` (`dist` packaging), `tools/nv-stx-plugin` (`pack`), `tools/nv-stxctl` (local verbs),
+   `tools/pdk-mcp` (read-only mode/supervision views), and the Claude Code `nv-stx-dev-*` skills when unit
+   names, paths or the supervision profile change.
+7. Neighbour seam documents when a shared item changes: SEAM-16 (manifest, worker placement, provider socket
+   units), SEAM-17 (routes, SCC message set, MGT journal payloads), SEAM-23 (artifact kinds, epoch binding, CON
+   journal payloads), SEAM-13 (re-entry, key stores, verifier processes, `IdentityFloors`), SEAM-14 (AUZ journal
+   payloads), SEAM-18 (audit record bytes, reserve tiers), SEAM-08/09 (socket paths), SEAM-03/04 (data
+   directories, provisioning), SEAM-26 (baseline, BOM, platform maintenance, NVP journal records), SEAM-01
+   (crates, packaging directory, build record, `NodeMode` and readiness type homes), SEAM-12 (frontend-card, local
+   sockets including `storage.broker.local`, listener registry rows), SEAM-11 (readiness record in node inventory,
+   OD-TOP-25), SEAM-20 (`DEP_*` codes), SEAM-21 (`ResourceEnvelope` render), SEAM-22 (KMS card profile), SEAM-25
+   (`billing.metering_enabled`). Any change to the §3.20 registry or framing updates every
+   payload owner's citation of it.
+8. Rerun CT-DEP tests at the listed levels; contract changes rerun real consumers [ARCH] (PDE §7 L148).
+9. This document never edits `PLANS/architecture/*.md`; a needed architecture change is recorded as an open
+   decision until the architecture owner makes it.
+
+## 14 Source trace
+
+| Requirement or statement | Citation |
+|---|---|
+| BF4 production LB/storage; one-card BF3/BF4 development; 64 storage nodes; shared KMS on dedicated cards | MVP header L6; MVP §1 L10 |
+| Built-in host uses ordinary host state storage; empty host management-ready, storage unavailable | MVP §1 L14 |
+| Small signed core-only package, one enabled process, no data-plane init or unsolicited traffic before enrollment | MVP §1 L16 |
+| Card-local development mode; SSH/OS supervision recovery; no debug service | MVP §1 L22 |
+| BlueField must own or access disks without a host storage service | MVP §1 L48 |
+| Numbers are proposed acceptance criteria | MVP §1 L50 |
+| BF3/BF4 roles and qualification | MVP §2 L56-L57 |
+| No x86/host/external DB/orchestration dependency; HAProxy tier; embedded ingress on DPU Arm only | MVP §3 L80-L82 |
+| Shared trusted processes, isolated tenant execution | MVP §3 L155 |
+| Service table (lb, storage, extension host, kms, adapters, TiKV, PD, verifier, agent, telemetry, CP-020, nv-stxctl) | MVP §3 L161-L173 |
+| Signed Arm64 packages, systemd, no mandatory Kubernetes, separate core-only package, release/profile manifest | MVP §3 L175 |
+| Extension host is shared code; baseline packages on the BlueField | MVP §3 L177 |
+| Preinstallation goal, no resource commandeering, qualification | MVP §3 L181 |
+| Core-only package contents and installation constraints | MVP §3 L183 |
+| Dormant vs enabled-empty; bind only configured interface; identity on activation | MVP §3 L185 |
+| One resident process, lazy runtimes, event-driven idle | MVP §3 L187 |
+| Empty-core forbidden actions | MVP §3 L189 |
+| Footprint targets and measurement framing | MVP §3 L191-L202 |
+| Active profiles; streamed verification; serialize expensive work | MVP §3 L204 |
+| Never weaken security to meet targets | MVP §3 L206 |
+| Absent/dormant/enabled measurements; inconclusive rule | MVP §3 L208 |
+| NVIDIA coexistence: one owner per resource; DTS in the baseline | MVP §3 L212-L214 |
+| Separate supervised lb/storage; dedicated KMS default; development colocation | MVP §3 L218 |
+| Deployment profiles table | MVP §3 L220-L228 |
+| Single-DPU development qualification and budget contents | MVP §3 L230-L234 |
+| Per-role readiness and restart state | MVP §3 L236 |
+| Physical PDK card; bootstrap over SSH/SFTP; SSH/OS recovery | MVP §3 L240-L242 |
+| `sudo nv-stxctl development enable`; development state rules; disable and re-entry | MVP §3 L244-L256 |
+| Device admission baseline; three claim types; signed boot/update; verifier placement | MVP §3 L260-L282 |
+| Common libraries, independent entry points, versioned compatibility | MVP §4 L288 |
+| Tenant libraries never in LB/storage/KMS; matching-build linking; versioned C ABI | MVP §4 L302-L304 |
+| Kit supplies core installation/update and deployment machinery | MVP §4 L306 |
+| Immutable compiled bundles, production verification, development bypass recorded, no on-card compilation | MVP §4 L310 |
+| Confined worker processes and lazy allocation; privilege classes | MVP §4 L312-L314 |
+| DPU-owned storage qualification; host HBA fails | MVP §5 L355 |
+| Paths are references; missing mount never written | MVP §5 L357 |
+| Filesystem permissions/MAC, race-safe resolution | MVP §5 L359 |
+| No per-namespace volume/database/service instance/node/device | MVP §5 L361 |
+| Formatting needs explicit policy; filesystems never silently erased | MVP §5 L367 |
+| TiKV resource gate; pin releases in M0; TCP/gRPC exception | MVP §6 L391-L397 |
+| Lazy workers; no permanent VF per inactive namespace | MVP §6 L428-L430 |
+| Public code cache never holds customer state | MVP §6 L490 |
+| Strict retention restricts admin, boot/update, clock, key destruction | MVP §7 L554 |
+| Clock rollback/uncertainty blocks expiry | MVP §7 L552 |
+| Locked non-dumpable key caches | MVP §10 L643 |
+| KMS only when needed; dedicated cards; boundary; sharing; custody profiles | MVP §10 L663-L674 |
+| KMS state, members, independent recovery and unseal | MVP §10 L676-L680 |
+| Colocated KMS on production cards is a weaker profile | MVP §10 L682 |
+| Rust crypto providers; SBOM and advisory checks | MVP §10 L720-L724 |
+| One-node development profile | MVP §11 L762 |
+| Example management configuration keys | MVP §11 L783-L788 |
+| 1+N lb pools; publisher on lb nodes; embedded reuse; no switch CPUs | MVP §12 L822-L826 |
+| Stateless lb members; replacement without copying state | MVP §12 L852 |
+| Drain ordering | MVP §12 L860 |
+| Pooled lb service; same-DPU or separate BF4 | MVP §12 L866 |
+| Ingress-only node not an execution candidate | MVP §12 L908 |
+| Local IPC between independently supervised services; restart/drain independence | MVP §12 L934-L938 |
+| Unique card identity key on first enabled start; registration command | MVP §15 L1017-L1023 |
+| One logical console owner; console loss never unclaims | MVP §15 L1025 |
+| Signed versioned desired state; previewable diff; reapplication is a new change | MVP §15 L1027 |
+| Built-in host always supplies login, package lifecycle, diagnostics and `/v1/recovery`; bootstrap needs a prepared image | MVP §15 L1029 |
+| Console delivery and independent card verification; no core registry client | MVP §15 L1033-L1035 |
+| Pinned audited upgrades; drain-one-node appliance updates; operator-owned plugin consequences | MVP §15 L1079-L1081 |
+| Rack publisher as a resource-bounded companion; single-DPU publisher; 1 Hz baseline placement | MVP §16 L1141-L1151 |
+| No daemon per dormant namespace | MVP §16 L1171 |
+| Bounded spools; audit reserve behaviour | MVP §16 L1195 |
+| Replacement card enrollment and fresh evidence before configuration recovery | MVP §17 L1202 |
+| Worker separation and topology-aware pinning; reserves under overload | MVP §18 L1230-L1237 |
+| Embedded profile tests; combined profile tests | MVP §18 L1316-L1317 |
+| Dedicated-KMS test: old-image/policy rollback refused; development KMS a different boundary | MVP §18 L1321 |
+| Rollback/freeze protections for releases depend on trusted metadata/time/state | MKT §13 L667 |
+| Development acceptance tests | MVP §18 L1335, L1350 |
+| Optional-transform matrix; KMS removal | MVP §18 L1342 |
+| Zero-plugin boot acceptance | MVP §18 L1354 |
+| Core-only footprint qualification | MVP §18 L1358 |
+| NVIDIA integration qualification | MVP §18 L1360 |
+| Package/enrollment contract acceptance | MVP §18 L1362 |
+| Namespace count per SKU | MVP §18 L1364 |
+| BF4 production; no GPU needed; co-hosting gates | MVP §19 L1370 |
+| Inventory distinctions; switch CPUs excluded | MVP §19 L1386-L1388 |
+| Embedded-BF4 profile admission; no mandatory orchestration | MVP §19 L1392-L1394 |
+| Signed systemd bundle by default; DPF/Kubernetes optional | MVP §19 L1396 |
+| Tested matrix; BF4-only initial production pools; BF3 KMS separately qualified | MVP §19 L1408 |
+| Built-in host duties, separation from providers | MVP §20 L1416 |
+| No CP/disk/TiKV/KMS/RDMA/marketplace dependency; journal contents | MVP §20 L1418 |
+| Management healthy while S3 false | MVP §20 L1420 |
+| Signed compatibility manifest; no tenant dlopen | MVP §20 L1448 |
+| Build order: zero-plugin host first | MVP §20 L1530 |
+| Development tooling, SSH/OS recovery, failpoints, signed distribution | MVP §20 L1532-L1536 |
+| NVIDIA adapters optional, no daemon | MVP §20 L1540-L1542 |
+| DEV-0..DEV-4 | MVP §21 L1560-L1564 |
+| M0 BOM, bootstrap, presets; freeze artifact/signature/ABI and enrollment | MVP §21 L1566 |
+| M0, M1, M2, M3 deliverables and evidence | MVP §21 L1570-L1573 |
+| M1 mandatory combined BF3 and BF4 development | MVP §21 L1580 |
+| M0 stop/go | MVP §21 L1582 |
+| All server services on Arm | MVP §22 L1592 |
+| Lightweight core; zero-plugin operation; Rust-only plugins | MVP §22 L1667-L1674 |
+| Core-only package for OEM staging; optional runtimes outside | MVP §23 L1736 |
+| Compiled signed bundles; no compiler on production cards | MVP §23 L1744 |
+| No debug daemon; SSH/OS restart preserves identity and mode | MVP §23 L1752-L1756 |
+| No database/filesystem/daemon/deployment per tenant | ADMIN §1 L17 |
+| Zero-plugin operation; host dependencies; always-available functions | ADMIN §1.1 L21-L32 |
+| Node authority scope; local generation checks | ADMIN §1.1 L34 |
+| Host journal contents, persistence and failure | ADMIN §1.1 L36 |
+| Core upgrade operation | ADMIN §1.1 L30, L38 |
+| Static schema inspection without providers | ADMIN §1.1 L40 |
+| Management vs data readiness; no restart loops; error classes | ADMIN §1.1 L42 |
+| Management supervisor separate from providers | ADMIN §1.1 L44 |
+| Restricted host-maintenance session | ADMIN §1.1 L46 |
+| Dormant staging; bind rules; actionable unsupported platform failure | ADMIN §1.2 L50 |
+| Footprint inspection endpoints | ADMIN §1.2 L52 |
+| Local resource policy; explicit network activity | ADMIN §1.2 L54 |
+| Console registration and delivery; card verifies independently | ADMIN §1.3 L58-L74 |
+| OpenAPI, desired vs effective state, audit, SSH evidence reconciliation | ADMIN §3 L95-L106 |
+| System security routes incl. trust and upgrades | ADMIN §4 L140 |
+| Rust-only precompiled packages; upload contract; limits | ADMIN §5.2 L196-L202 |
+| Separate bounded management queues | ADMIN §8 L256 |
+| Storage provisioning needs policy; upgrades and qualification manifests | ADMIN §9.3 L296, L305-L306 |
+| `/v1/recovery` in the built-in host | ADMIN §9.4 L320-L322 |
+| PDK on real cards; bootstrap; local-only mode change; preconditions; grants; recovery; re-entry; M1 acceptance | ADMIN §9.5 L328-L346 |
+| Integration reports; lifecycle adapter; empty core polls nothing | ADMIN §9.7 L360-L368 |
+| PDK requires real BF3/BF4; workstation builds | PDE §1 L11-L17 |
+| BOM; empty-host needs; bootstrap; core-only artifact; registration; real stack; reset scope | PDE §2 L23-L43 |
+| Development mode commands, entry, persistence, unsigned admission, debug builds, disable | PDE §3 L52-L68 |
+| PDK console; no relay; SSH exception; session grant | PDE §4 L72-L76, L87 |
+| Builds pinned; packages by digest; worker isolation; symbols; core channel; GDB rules; DMA during pauses | PDE §5 L105-L119 |
+| DEV milestones | PDE §7 L141-L151 |
+| Qualification, acceptance and footprint measurement | PDE §8 L157-L171 |
+| TiKV/PD ARM64 artifacts need qualification | PDE §8 L176 |
+| `.crate` is source; Rust-only; no install scripts | DIST §1 L9-L11 |
+| Single target; worker confinement; failure outside the management host | DIST §1 L17-L23 |
+| Build, sign, bundle bindings, signer/builder checks, no on-card fallback | DIST §2 L27-L41 |
+| Development mode semantics, core-owned debug channel, debugger privacy, disable | DIST §2.1 L51-L65 |
+| Core bootstrap and iterative deployment | DIST §2.2 L69-L73 |
+| `/nv-dev-core` key authorization | DIST §3 L92-L94 |
+| Console download, channel, chunks, staging rules, policy, offline bundles | DIST §4 L113-L123 |
+| Deployment states; atomic activation; no invented rollback | DIST §5 L127-L140 |
+| Routes; built-in host scope; M0 freeze; acceptance | DIST §6 L146-L155 |
+| Built-in host owns descriptors; physical target; NVIDIA profiles add no dependency | CPD intro L9-L15 |
+| Single target; off-card builds; development enablement; production tests not via development trust | CPD intro L19-L23 |
+| Bootstrap path; recovery; debugging exposure; worker confinement | CPD intro L25-L31 |
+| Zero-plugin host; minimal package; dormant vs enabled; local accounts | CPD §1 L35-L41 |
+| Empty host dependencies and storage; providers outside the host boundary; profile installation | CPD §1 L43-L49 |
+| Optional transforms; placement; pooled infrastructure | CPD §1 L55-L61 |
+| KMS separate trust boundary; CP-023 not a host prerequisite | CPD §4 L162-L163 |
+| Integration descriptors; vendor services outside the empty-core budget | CPD §4 L173-L183 |
+| M1 and footprint acceptance | CPD §6 L249-L277 |
+| Zero-plugin host; core-only package; dormant preload | MKT §1 L27-L31 |
+| OCI/ORAS; Cosign/SLSA/TUF are distinct checks | MKT §2 L65-L66 |
+| Built-in host outside extension classes; providers outside its failure boundary | MKT §3 L74, L82 |
+| No KMS fleet without KMS features | MKT §3 L86 |
+| Executor, lazy workers, no compile on production cards | MKT §3 L117-L123 |
+| One target; containers optional; sandbox; resource bounds | MKT §5 L169-L188 |
+| Manifest requests are not permissions; unknown required rejected | MKT §9 L493 |
+| Registry distribution; signer/builder verification | MKT §13 L628, L661 |
+| Host journal scope; lazy workers; restore behaviour | MKT §16 L712-L718 |
+| Acceptance items 29, 31-34 | MKT §17 L769-L774 |
+| Descriptor in the artifact; zero-plugin configuration API; journal contents | PCFG §1 L13-L15 |
+| Application behaviour values | PCFG §2 L38 |
+| Host routes; record scopes; mode/epoch read-only | PCFG §3 L56-L58 |
+| Card verification policy; preview workers | PCFG §3 L81 |
+| SDK/packaging; development; recovery; re-entry | PCFG §7 L193-L201 |
+| Node roles/services/capabilities; footprint evidence; core upgrades | COV §2 L33, L56, L60, L62 |
+| Zero-plugin state; local state contents; development mode; providers outside the host; footprint exposure and qualification | COV §3 L77-L91 |
+| PDK on a dedicated drained card; adapters not core dependencies | COV §5 L136-L148 |
+| One owner per resource; profile budgets; maintenance ordering | NVI §4 L142-L146 |
+| DTS in the baseline; no clock servo; RShim never seized; no BFB flash at core install | NVI §2 NVI-06 L55; NVI-08 L67; NVI-11 L85 |
+| Adapters without a second daemon; no autonomous discovery; preserve local recovery | NVI §3 L123, L138 |
+| Baseline deployments without TEE/KMS dependencies; development mode excluded from confidential profile | CONF §1 L15; CONF §12 L465; CONF §15.1 L621 |
+| TiKV production sizing warning | CHECK L228 |
+| Node classes not conflated | CHECK L98 |
+| Development card facts (BF3 B3220, OS, memlock, disks, services, clock, thermal) | brief §6 |
+| Tenant local accounts never in the host journal | MVP §1 L18; CPD §1 L41; COV §3 L89 |
+| Ingress may reuse embedded BF4; pooled backend infrastructure without shared authority | MVP §1 L36, L40 |
+| Confidential contracts add no daemons in the MVP; implementations chosen at initialization | MVP §4 L318, L343 |
+| Support matrix per exact card/BSP; secure boot limits; direct HSM on Arm64 without host shim | MVP §10 L686, L692, L734 |
+| Card replacement order; runbooks for PD loss, DB corruption, total local-state loss | MVP §17 L1202, L1208 |
+| Registered-memory formula; NVMe metadata isolation; cluster sizes | MVP §18 L1221, L1232, L1249 |
+| Harness health gate, NO DATA, falsification without disabling security | MVP §18 L1282-L1291 |
+| Compromised trusted service is a TCB failure; lb restart/replacement and rolling upgrade tests | MVP §18 L1299, L1309-L1310 |
+| OEM BOM pinned per deployment; network-services node conditional | MVP §19 L1374, L1388 |
+| No per-plugin web servers | MVP §23 L1716; MKT intro L9 |
+| Qualification manifests cannot self-admit hardware | ADMIN §9.3 L306 |
+| Missing hardware reported unavailable; no cron/shell/admin permissions for packages | CPD §5 L200, L238 |
+| No interpreters/scripts as plugin runtimes; no workflow product on every BlueField | MKT §5 L178; MKT §10 L505 |
+| One writable-device owner; no inference runtime in the tiny host; controller outage never transfers ownership | NVI §2 NVI-09 L73, NVI-14 L107, NVI-16 L119 |
+| Qualification records never present a missing result as passed | COV §3 L75 |
+| New server-side components need placement and resource qualification; no undisclosed host helper | FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45 |
+
+## Changelog
+
+- 0.1, 31 October 2026: initial draft for the M0 freeze.
+- 0.1, 31 October 2026 (verification pass): corrected misattributed [ARCH] citations (BF3 production status,
+  artifact-signature algorithm recording, TiKV file placement, KMS stop order, epoch citations, PDK console
+  host); fixed journal record type numbers in §3.15/§3.18; moved `nv-stx-verifier` onto admitted BlueField cards
+  (new `mgmt-card` class, `frontend-card`, `console-host`, `prod-frontend` profiles); changed OD-DEP-03's default
+  to explicit recovery (no automatic core revert); fixed unit sketches (`-` prefix on optional
+  `ReadWritePaths`, `AmbientCapabilities` for the worker spawner, `LimitCORE=0`); removed overlapping CPU sets
+  in the fsp01 preset; added §3.27 BOM record, the footprint measurement protocol, platform maintenance,
+  card replacement, signing-step contract, INV-DEP-43..49, CT-DEP-43..53, OD-DEP-27..28; made the stage table
+  explicit about what one BF3 with host-exported storage cannot prove.
+- 0.1 31 October 2026: cross-seam audit fixes (same draft version; no ID renumbered). §3.20 is now the only
+  definition of the host-journal layout, frame, encoding and registry (SEAM-17 §3.13 and others define payloads
+  only): frame flags bit3 `batch_start`/bit4 `batch_end` with one-batch-per-mutation atomicity replacing the
+  audit-first rule; deterministic CBOR for every state record, with `0x0100` carrying the exact SEAM-18
+  `nvstx.audit.v1` bytes; new records `0x8013 IdentityFloors`, `0x8023 EnrollmentClaim`, `0x8081
+  NodeDesiredConfig`, `0x0042 IdempotencyRecord`, `0x0043 ExternalEvidence` and SEAM-26 `0x80A0`-`0x80A3`,
+  `0x00A4`-`0x00A5`; `0x8012` renamed `RecoveryPolicy`; `0x0061` covers node-scope sessions; revocation floors
+  stay in `0x8013`/`0x8021`/`0x8032` as SEAM-17 §3.13.1 maps them; `TEL_AUDIT_RESERVE_FULL` with the SEAM-18 §3.9
+  tiers. §3.7 keeps the socket path, direction, `SO_PEERCRED` check and packetization, adds the per-launch
+  `instance_token`, and defers messages, framing and versioning to SEAM-17 §3.21.1 (`service-control.proto`;
+  the `supervisor.v1.proto` sketch is removed; `StopReady` and `FenceEpoch` requested there); message names in
+  §3.11-§3.13, §3.17, §3.19 follow SEAM-17. §3.9 adds `agent/recovery.sock`, CP-020 local sockets,
+  `providers/<cp>/nvpv.sock`, `keys/<role>/` stores and `verifier/{journal,signer}`; the per-worker
+  `broker.sock` is removed (inherited socketpair on fd 3). Verifier split into signer and worker uids
+  (`nvstx-verifier-worker`); groups `nvstx-recovery`, `nvstx-telemetry`; lb and frontend units get
+  `CAP_NET_BIND_SERVICE`; `nv-stx-provider@.socket` units; `UnitOp::Reload`; conditional lb worker subtree and UID
+  range (SEAM-16 OD-EXT-04 (a)). `DevelopmentEpoch` first value 1 (SEAM-02 §3.8); bootstrap example port 7443;
+  step 6 reports `NET_BIND_ADDRESS_ABSENT` (`DEP_BIND_ADDRESS_UNAVAILABLE` removed); `DEP_NOT_READY`,
+  `DEP_DRAINING` added; `schemas/errors/dep.v1.toml`; `ClaimClass::RuntimeObserved`; manifest `build` fields
+  follow the SEAM-01 §3.16 build record; `expected_development_epoch` (OD-DEP-12); `Measured<T>` deferred to
+  SEAM-17's wire shape; package-trust key renamed `TrustKeyRef`; CT-DEP-08/29/30 extended, CT-DEP-54..55 added.
+- 0.1 | 31 October 2026 | Cross-seam reconciliation: supervisor channel follows SEAM-17 §3.21.1 (one protobuf
+  message per packet, no `nvrpc/1`, no `nv-stx-rpc` in the agent; `Hello`/`HelloAck` carrying the `instance_token`,
+  `Readiness`, `PrepareStop`/`StopReady`, `FenceEpoch`, `StatusQuery`/`FootprintReport`) in §3.7, §3.11-§3.12, §3.17,
+  §3.19, §5, CT-DEP-54; `NodeMode` moved to `nv_stx_config::devmode` and the readiness record types to
+  `nv_stx_config::readiness` (SEAM-13 §3.3; SEAM-11 OD-TOP-25 (a), new cross-reference OD-DEP-29), with an L0 home for
+  `ArtifactDigest` requested from SEAM-02;
+  `DEP_JOURNAL_UNAVAILABLE` and `DEP_STATE_BUDGET_EXHAUSTED` retired before first use for `MGT_LOCAL_PERSIST_FAILED`;
+  `admin.sock` carries only the development verbs and `mgmt.sock` the other `LocalOnly` routes; `core enable/disable`
+  is a direct systemd action; CP-019 broker socket `mdbroker/broker.sock` with group `nvstx-mdadmin` (SEAM-12
+  0x0026); provider rows, slice and account rule for NVIDIA adapters and authentication providers; providers bind
+  only their SEAM-12 rows (CT-DEP-55); `HelperRequest` ownership field (SEAM-26 §3.8, CT-DEP-56); fit check adds
+  activated vendor budgets and `NVP_INTEGRATION_UNFIT`; `ResourceEnvelope` render output; memlock = registered
+  ceiling + SEAM-15 secret arena within the SEAM-09 §8 cap (lb 196 MiB, total 580 MiB); audit spool
+  `spool/<role>/`; `[enrollment]` removed from `node.toml`; `empty-core@1` (`power-domain` kept as the MVP key);
+  `billing.metering_enabled`; 2 GiB artifact maximum and SEAM-17 chunk bounds; SEAM-04 pool vocabulary and the
+  fsp01 pool mounted under `/srv/nv-stx/pools`; `/v1/system/service-upgrades` for role upgrades;
+  `mgt.recovery.reconciled` and `dev.os_action.reconciled` audit kinds; `servo_owner` validated against SEAM-26;
+  rollback citations (INV-DEP-22); OD-DEP-20, -24, -25 made pointers, OD-DEP-27 closed; CT-DEP-57 added;
+  `nv-stx-verifier`/`nv-stx-console` tagged as product-owner decisions.
+- 0.1 | 31 October 2026 | SEAM-16 mirror: §3.15 step 3 validates SEAM-16's `extension` object and `privileges`
+  schema; step 8 runs SEAM-16's V8 (extension part) to V12 for `plugin`/`provider` artifacts (`EXT_PACKAGE_REJECTED`
+  with subcode) and raises `DEP_PRIVILEGE_EXCEEDED` only for other kinds, before the preset fit; §6 splits the steps
+  5-6 row (`after_change`; kinds seeded in SEAM-20 §3.6); CT-DEP-58 appended.
+- 0.1 | 31 October 2026 | §3.7 and §3.11 mirror SEAM-17 §3.21.1: `Drain` `kind`/`stage`, `DrainProgress`
+  `state`/`dma_fenced`/`unresolved` (`Drained` never empty-claimed, like `StopReady`), and the seven SEAM-26 §3.6 SCC
+  additions; no ID renumbered.
+- 0.1 | 31 October 2026 | Cross-seam adjudication (helper ownership field): `ProvisionPool`/`MountPool` carry
+  `ownership: Vec<OwnershipClaim>` (formerly `ownership_proof: OwnershipProof`), as SEAM-26 §3.8 defines it.
+  `OwnershipClaim { owner_ref, registry_generation }` is declared in `nv_stx_config::helper` from L0 types only, so
+  there is no L1 → L2 edge. The request for an `nv-stx-types` home for `OwnershipProof` is withdrawn (§3.6; §11
+  SEAM-01, SEAM-02 and SEAM-26 rows). The helper rule and CT-DEP-56 now match each claim's `owner_ref` against the
+  latest `0x80A0` record up to `journal_seq`; `registry_generation` is carried and never compared. No ID renumbered.
+- 0.1, 31 October 2026 (ArtifactDigest home): `ArtifactDigest` is declared in `nv-stx-types` (SEAM-02 §3.7b) and
+  re-exported by `nv-stx-package` (`pub use`), recorded in SEAM-01 §3.4; the text form is fixed as `"sha256:"` + 64
+  lowercase hex; SEAM-16's release digest, SEAM-24, SEAM-26 and SEAM-13 use the same type; §3.14 and §11 updated.
+- 0.1 | 31 October 2026 | Cross-seam convergence round 1: SEAM-16 package-verification mirror (§3.15 steps 3 and 8,
+  §6, CT-DEP-58); agent-only `nv-stx-provider-mgmt@.socket` (`provider-mgmt/<cp>/mgmt.sock`, SEAM-12 0x0063) for
+  `nv-stx.mgmt-handler.v1` providers hosted by nv-stx-lb or nv-stx-storage (§3.2, §3.5, §3.9, §3.10 `LISTEN_FDNAMES`,
+  §3.22, CT-DEP-55, §11); SCC `Drain`/`DrainProgress` fields, `ProductDispatch`/`ProductDispatchResult` and the
+  SEAM-26 additions (§3.7, §3.11); helper `ownership: Vec<OwnershipClaim>` (§3.6, CT-DEP-56, §11); `ArtifactDigest`
+  in `nv-stx-types` (§3.14, §11); SEAM-08 OD-RPC-18 default (b) cited in the §11 SEAM-08 row. No OD-DEP added,
+  changed or closed; no ID renumbered.
+- 0.1 | 31 October 2026 | Cross-seam convergence round 2: the §3.20 batch example now mirrors SEAM-23 §3.5.1 and
+  SEAM-17 §3.17.2. `POST /v1/system/console-bindings` journals `ConsoleBinding` `0x8021` as `pending` with its
+  `console_pairing` `0x8023` claim, and redeem moves that same record to `active` in one batch with `0x8020`, the
+  `0x8013` update and audit. No record type, OD-DEP or ID changed.

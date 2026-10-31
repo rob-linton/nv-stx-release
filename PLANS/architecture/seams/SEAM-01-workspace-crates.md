@@ -1,0 +1,1655 @@
+# SEAM-01 Rust workspace and crate boundaries
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-01 / workspace-crates / WS |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` |
+| nv-stx services and tools involved | Every nv-stx component is a party, because every first-party crate is built in this workspace under these rules: `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-agent` (with its built-in management host, plus `nv-stx-helper`, the privileged oneshot helper and core updater built as a second bin target of `services/nv-stx-agent`, SEAM-19 §3.2), `nv-stx-console` (headless console and PDK console backend), `nv-stx-verifier` (device verifier and service-admission workers; both service names are a [PROPOSED] decision, named by product owner 31 Oct 2026, because the architecture describes the components without naming them), the extension host (`nv-stx-extension`) and its isolated plugin workers (`plugins/*`), trusted providers (`providers/cp-*`, including provider processes such as CP-023), `nv-stxctl`, `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (`tools/pdk-mcp/`). Enforcers: `cargo xtask` checks, clippy, cargo-deny and the off-card builder. Consumers of WS outputs: SEAM-19 packaging (build records), the PDK `D/builds` flow, and every seam's conformance tests (evidence contract) |
+| Owning crates | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask/` (package `xtask`); `crates/nv-stx-testkit/` (evidence, health-gate and golden-fixture conventions only; it owns no runtime seam); `tests/scenarios/` (package `nv-stx-scenarios`, layout and driver conventions only); `fuzz/` and `plugins/` nested-workspace roots (layout only) |
+| Consuming crates/services | All workspace members (each declares `[package.metadata.nv-stx]` and inherits workspace lints, profiles and dependency policy); `services/*`; `tools/*`; nested workspaces `plugins/` and `fuzz/` |
+| Machine-readable schemas | `schemas/workspace/seam-catalogue.toml`, `schemas/workspace/layers.toml`, `schemas/workspace/crate-metadata.v1.schema.json`, `schemas/workspace/unsafe-allowlist.toml`, `schemas/workspace/dependency-policy.toml`, `schemas/workspace/build-record.v1.schema.json`, `schemas/evidence/run-record.v1.schema.json`, `schemas/evidence/verification-manifest.v1.schema.json`, `schemas/evidence/scenario.v1.schema.json`, `schemas/evidence/benchmark.v1.schema.json`, `schemas/evidence/bundle.v1.schema.json`, `schemas/evidence/fixtures/` (all to be created) |
+| Architecture sources | MVP §1 (L10-L22, L48-L50), §3 (L159-L177, L183-L201, L206, L218, L230, L240, L254), §4 (L286-L349), §5 (L353), §6 (L395), §10 (L676, L691, L720-L734), §15 (L1035), §16 (L1085), §18 (L1268-L1291, L1325, L1333, L1342, L1354-L1366), §20 (L1412-L1552), §21 (L1556-L1584), §22 (L1592, L1620, L1646, L1671-L1673), §23 (L1682-L1692, L1708, L1736-L1748); CPD intro (L5-L31), §1 (L35-L55), §2 (L69-L91), §3 (L129), §4 (L155-L159), §5 (L187-L234), §6 (L242-L275), §7 (L281, L296); MKT §1 (L21-L35), §3 (L123-L129), §5 (L169-L188), §9 (L304, L337, L388-L432, L491-L493), §11 (L511-L592), §12 (L620-L624), §13 (L661), §17 (L741, L771, L776); PDE §1 (L13), §2 (L23-L45), §4 (L72-L97), §5 (L103-L111), §6 (L133), §7 (L139-L153); DIST §1 (L5, L9-L23), §2 (L27-L39), §2.1 (L53, L61); PCFG §1 (L13), §2 (L21), §7 (L193-L203); ADMIN §1 (L17), §1.1 (L21), §1.3 (L72), §3 (L95), §5.2 (L196), §8 (L245), §10 (L374); COV §2 (L63, L66), §3 (L77, L85), §5 (L137); CHECK (L35, L74-L78, L87-L88, L248-L259); CONF preamble (L7), §1 (L15, L42, L60, L74, L80), §5.2 (L187), §7 (L314-L320), §14-§15 (L533, L641); NVI §1 (L9-L13), §2 (L107), §3 (L138), §6 (L164); FPC (L9, L17, L82, L158); FUTURE-AI-DATA-CENTER-PLAN §3 (L46) |
+
+## 1 Purpose and boundary
+
+SEAM-01 is the contract every first-party Rust crate obeys so that more than twenty seams, nine CP workstreams
+and the physical-card developer loop can be built in parallel without the dependency graph turning into a
+monolith. It fixes **where code lives, what it may depend on, how it is built and how its tests produce
+evidence**.
+
+What crosses this seam:
+
+| Crossing item | Producer | Consumer |
+|---|---|---|
+| Crate manifests, `[package.metadata.nv-stx]` seam tags, `SEAM_VERSION` constants | Every crate owner | `cargo xtask` checks, seam skills, the router skill `nv-stx-seams` |
+| Dependency edges (the layering DAG) | Every crate owner | `cargo xtask check-layers`, cargo-deny |
+| Trait and type homes (which crate owns which contract) | Seam documents | Every implementer |
+| Toolchain, target triple, CPU baseline, profiles, lints | This seam | Every crate, the off-card builder, `nv-stx-plugin` templates |
+| Build record per artifact (digests, toolchain, lockfile, target, features, glibc floor, build-id) | `cargo xtask dist` on the builder | SEAM-19 packaging and signing, PDK `D/builds` and `D/artifacts`, `nv-stx-agent` build-info reporting |
+| `schemas/` layout, naming and golden-fixture convention | This seam | Every seam that publishes a machine-readable contract |
+| Test levels, evidence records, outcome taxonomy, verification manifests | This seam (`nv-stx-testkit`) | Every seam's CT-* tests, the PDK `D/runs` and `D/bundles` |
+
+Non-goals (owned elsewhere): runtime packaging, artifact/signature format, systemd units and on-card
+layout (SEAM-19 DEP); the C ABI content of `native/nvidia-shim` (SEAM-10 FFI); the choice between linked
+Rust and C ABI provider loading (SEAM-16 EXT, constrained by §3.6 here); every wire, record and on-disk
+format (their owning seams); error codes (SEAM-20 ERR); the process model (SEAM-19 DEP).
+
+The repository is greenfield: no Rust/native source, Cargo manifest or service tests exist, and every
+name below describes work to create [ARCH] (CHECK L35; MVP §18 L1270).
+
+## 2 Parties and responsibilities
+
+| Party | Role in this seam | Must | Must not |
+|---|---|---|---|
+| `nv-stx-agent` (built-in management host + node agent) and `nv-stx-helper` | Core-only artifacts built from `services/nv-stx-agent` (bin targets `nv-stx-agent` and `nv-stx-helper`, §3.6) | Build from the zero-plugin subset of crates (§3.6); embed its build record; stay pure safe Rust in first-party code [PROPOSED]. Link the built-in TLS, local-authentication (`LocalAccountAuthenticator`, session broker) and signature-verification substrate as compiled dependencies so it works with no optional runtime download [ARCH] (MVP §3 L187; MVP §20 L1418, L1424) | Link or load any `providers/*` crate, a TiKV client, any NVIDIA/DOCA library, an SDK/developer asset, or an external-identity, Windows ACL or second tenant-database implementation [ARCH] (MVP §20 L1416-L1418, L1424; MVP §3 L183; MVP §23 L1736; CPD L31; PDE §2 L29; COV §3 L77). Link the object engine or the extension host runtime [PROPOSED] |
+| `nv-stx-lb` | Data-service binary with its own entry point | Share libraries and versioned schemas with storage; link only its declared providers [ARCH] (MVP §3 L218; MVP §4 L288). Link `nv-stx-extension` with feature `gate` only, for the metadata gates (SEAM-16 OD-EXT-04) [PROPOSED] | Share a process requirement with storage; link KMS server code [ARCH] (MVP §3 L218; MVP §4 L290) |
+| `nv-stx-storage` | Data-service binary with its own entry point | Build the object engine and extension host from the shared kernel [ARCH] (MVP §1 L12) | Link KMS server code or `cryptoki` [ARCH] (MVP §4 L290) |
+| `nv-stx-kms` | KMS service binary for dedicated cards | Link `nv-stx-kms-core` and CP-022 only inside its own binary [ARCH] (MVP §1 L10; MVP §20 L1477) | Be linked into, or link, lb/storage data-path crates [PROPOSED] |
+| `nv-stx-console` | Headless console and PDK console backend | Build for the card architecture and workstation tiers (§3.15) [PROPOSED]; enable `nv-stx-types/mint-ids` only for the kinds it issues: 0x0016 `RequestId`, 0x0017 `OperationId`, 0x001D `DevSessionId` (PDK role), the CON kinds 0x00C0-0x00CF and 0x00E8 `EnrollmentGrantId` (§3.5; SEAM-02 §3.2, OD-DM-17) [PROPOSED] | Depend on the kernel, engines or providers [PROPOSED] |
+| `nv-stx-verifier` | Device verifier and admission workers | Build only from the identity/attestation crate (including the `nvid/1` verifier RPC codec), management-API, network, telemetry, config, runtime and base crates and the verifier journal consensus library listed in §3.6 [PROPOSED]; enable `nv-stx-types/mint-ids` only for `AdmissionId` (0x0019) and the SEAM-13 ID kinds 0x00E0-0x00E7 (0x00E8 `EnrollmentGrantId` is the console's) (§3.5; SEAM-02 §3.2) [PROPOSED] | Link key custody code (`nv-stx-kms-core`, CP-022) [ARCH] (MVP §3 L169: separate credentials/state from key custody) |
+| Extension host (`nv-stx-extension`) | Host-side runtime inside the data services | Depend on the kernel and `nv-stx-extension-api`; confine its sandbox-spawn `unsafe` to one allowlisted module [PROPOSED] | Become a fourth service or a resident daemon per package [ARCH] (MVP §3 L177) |
+| Plugin workers (`plugins/*`) | Bucket/tenant packages, e.g. CP-001..004, CP-007, CP-008 | Depend only on the public SDK [ARCH] (MKT §1 L25; PDE §7 L153). Default to `#![forbid(unsafe_code)]`; any unsafe exception is explicit, bounded and system-qualified, and tenant installation or bucket binding cannot grant it [ARCH] (MVP §4 L300; MKT §5 L178-L180; CPD L19; CPD §6 L242). First-party plugins in `plugins/` take no exception [PROPOSED] | Use a private SDK, undocumented host functions or C/C++ code [ARCH] (PDE §7 L153; MKT §9 L390; MVP §20 L1521); use internal crates [PROPOSED] |
+| Trusted providers (`providers/cp-*`) | Product-provider crates, one per CP | Implement contract traits from contract crates (the one exception: CP-022 implements SEAM-22's `CustodyProvider`/`ProviderOperation` from `nv-stx-kms-core::custody` through the `layers.toml` `[kms-providers]` edge, §3.3); declare `link-mode` [PROPOSED]. First-party NVIDIA adapter providers use the same public SDK and tools as independent developers [ARCH] (NVI §6 L164) | Depend on services or other providers [PROPOSED]; load tenant code [ARCH] (MKT §5 L184) |
+| `nv-stxctl` | CLI on the card (core-only package) and on workstations | Use the generated management client only [ARCH] (ADMIN §3 L95) | Link kernel, engine or provider crates [PROPOSED]; enable `nv-stx-identity/verifier` in the card build (§3.6) [PROPOSED] |
+| `nv-stx-plugin` | PDK CLI `new/test/dev/pack` | Build plugins off card with the pinned toolchain and lockfile; scaffold `#![forbid(unsafe_code)]` crates [ARCH] (PDE §5 L103-L105; PCFG §7 L193-L195) | Run Cargo, rustc or any build on a card [ARCH] (PCFG §7 L195) |
+| `nv-stx-pdk-mcp` (`tools/pdk-mcp/`) | Thin MCP adapter over the PDK API | Call the same versioned PDK APIs as the CLI [ARCH] (PDE §4 L72; MVP §20 L1534); depend only on generated `/dev/v1` client types [PROPOSED] | Contain product logic, an alternate installer or a second control plane [ARCH] (PDE §4 L72-L74, L97) |
+| `xtask` (`tools/xtask/`) | Workspace checks, codegen, per-artifact `dist` | Enforce §3 rules and emit build records [PROPOSED] | Ship in any package [PROPOSED] |
+| Off-card builder (warm-build box, Ubuntu 22.04/glibc 2.35) | Produces card artifacts | Build from the locked graph without production credentials and with constrained dependency fetching [ARCH] (PDE §5 L105; DIST §2 L27); fetch once from a vendored mirror, then build with the network off [PROPOSED] | Receive signing keys, SSH agents, PDK/channel credentials or the user's home [ARCH] (PDE §5 L105) |
+| Claude Code seam skills | Guard edits | Load this seam's skill for any file in §13 [PROPOSED] | Treat skills as a runtime or control plane [ARCH] (PDE §4 L97) |
+| Third party: Rust toolchain and crates.io | Compiler and dependency source | Pinned exact toolchain; crates.io only; 14-day quarantine for new versions [PROPOSED] | Git or unknown registries in release graphs [PROPOSED] |
+| Third party: AWS-LC (`aws-lc-rs`) and `rustls` | Crypto provider and TLS | Default provider and TLS layer of the Rust KMS [ARCH] (MVP §10 L720-L722; MVP §22 L1646; CONF §7 L320), used as the single provider workspace-wide [PROPOSED] (INV-WS-11, OD-WS-15); linked as ordinary core dependencies [ARCH] (MVP §20 L1418); `aws-lc-rs` reaches native AWS-LC through FFI, so that native code is declared in the dependency policy and unsafe/FFI inventory [ARCH] Rust-owned integration with a native build dependency (MVP §10 L722; CONF §7 L320), [PROPOSED] inventory | Be treated as plugins [ARCH] (CPD §1 L35) |
+| Third party: TiKV Rust client (TiKV/PD servers are separate pinned releases, not built here) | Metadata client | Exact pin at M0 and qualification through M0-M3 [ARCH] (MVP §6 L395; CPD §4 L159; CHECK L87, L250: the upstream 0.4 README warns against assuming production readiness); crate name and version confirmed at the M0 pin (SEAM-03 OD-MD-02); confined to CP-019 [PROPOSED] | Appear in the kernel [ARCH] (MVP §20 L1440) |
+| Third party: NVIDIA DOCA/NIXL/cuObject SDKs | Native libraries and headers | Reached only through the small isolated C/C++ adapter compiled against pinned vendor headers [ARCH] (MVP §1 L10; MVP §4 L292); that adapter is `native/nvidia-shim`, built by its own CMake build and loaded at run time through `nv-stx-nvidia-sys` → `nv-stx-nvidia` [PROPOSED] (brief §4 layout; SEAM-10 OD-FFI-01, OD-FFI-18; OD-WS-18). Vendor API details are qualified in M0 against the dev-card versions (DOCA 3.0.0058, brief §6) | Appear in the core-only package [ARCH] (MVP §3 L183) |
+| Third party: HSM PKCS#11 (`cryptoki`) | KMS HSM adapter | `>= 0.12.1` on the 0.12 line, with fresh advisory review at release, vendor code behind bounded namespace-private execution [ARCH] (MVP §10 L734; CHECK L248); confined to CP-022 [PROPOSED] | Be linked outside the KMS [PROPOSED] |
+| Third party: HAProxy | Frontend tier | Nothing: no crate links or builds HAProxy [PROPOSED]; its integration is SEAM-12 | - |
+
+## 3 Contract
+
+### 3.1 Repository layout
+
+This elaborates brief section 4. Every path in the brief is kept unchanged. Additions are marked (proposed
+here) with a rationale; nothing is renamed.
+
+```
+Cargo.toml  Cargo.lock  rust-toolchain.toml  .cargo/config.toml  deny.toml  clippy.toml  rustfmt.toml
+crates/
+  nv-stx-errors/            SEAM-20  taxonomy, mappings (L0)
+  nv-stx-types/             SEAM-02  identities, RequestContext, profiles, generations, representation tags (L0)
+  nv-stx-format/            SEAM-04  on-disk record/segment/manifest codecs, pure, no I/O (L1)
+  nv-stx-rpc/               SEAM-08  lb<->storage and storage<->storage message schemas/codecs (L1)
+  nv-stx-kms-proto/         SEAM-15  client<->KMS wire messages (L1)
+  nv-stx-console-proto/     SEAM-23  card<->console channel, registration, distribution messages (L1)
+  nv-stx-mgmt-api/          SEAM-17  management and /dev/v1 API types, OpenAPI generation, generated client (L1)
+  nv-stx-telemetry/         SEAM-18  log/audit/metric/trace types, TelemetrySource/Publisher/ExportSink (L1)
+  nv-stx-config/            SEAM-19  config schema, paths, resource presets (L1)
+  nv-stx-billing/           SEAM-25  meter definitions, metering-evidence records, ledger/rating identities (L1) (proposed here)
+  nv-stx-secret-mem/        SEAM-15  locked, zeroised secret arena shared by kms-client and kms-core; exists only if
+                                     SEAM-15 OD-KEY-07 (b) is confirmed (L1) (proposed by SEAM-15 OD-KEY-07)
+  nv-stx-metadata/          SEAM-03  MetadataAuthority, MetadataBackend, ScopedCatalog, key codec, record schemas (L2)
+  nv-stx-encoded-store/     SEAM-04  EncodedStore, ProtectionProvider (L2)
+  nv-stx-locks/             SEAM-06  writer locks, retention, fencing, FreshnessProvider (L2)
+  nv-stx-s3/                SEAM-07  normalized S3 operation model, ProtocolAdapter, error codes, headers (L2)
+  nv-stx-transport/         SEAM-09  local IPC, TCP/TLS, typed buffers, RegisteredBufferLease, TransferBroker (L2)
+  nv-stx-topology/          SEAM-11  inventory, rack tags, membership, PlacementPolicy, MaintenancePlanner (L2)
+  nv-stx-net/               SEAM-12  listener binding, port registry, endpoint resolution (L2)
+  nv-stx-identity/          SEAM-13  service identity, mTLS, AttestationProvider, AdmissionPolicy, EndpointIdentity (L2)
+  nv-stx-auth/              SEAM-14  broker, principals, LocalAccountAuthenticator, AuthenticationProvider,
+                                     AuthorizationEvaluator, scoped capabilities (L2)
+  nv-stx-kms-client/        SEAM-15  KeyProvider trait and nv-stx-kms client (L2)
+  nv-stx-admission/         SEAM-21  quotas, admission, backpressure (L2)
+  nv-stx-extension-api/     SEAM-16  provider descriptors, hook catalogue, TransformProvider/CodecProvider/CryptoProvider,
+                                     ObjectReader/OutputWriter/MutationProposal, HookDispatcher, PublicationSink,
+                                     ProcessingAuthority (trait), FP-01..FP-04 (L2) (proposed here)
+  nv-stx-package/           SEAM-19 + SEAM-16  artifact container, digests, signature envelope, manifest types,
+                                     PackageVerifier (L2) (proposed here)
+  nv-stx-backup/            SEAM-24  RecoveryProvider, CheckpointProposal, backup manifest schema (L2) (proposed here)
+  nv-stx-platform/          SEAM-26  SoftwareIntegrationDescriptor, ownership registry, NVIDIA adapter traits (L2) (proposed here)
+  nv-stx-provider-sdk/      SEAM-16  published facade for privileged providers + deterministic doubles (L2) (proposed here)
+  nv-stx-provider-abi/      SEAM-16  generated C ABI export shim for `cdylib` providers; exists only if OD-WS-04 /
+                                     OD-EXT-03 selects `cdylib` (L2) (proposed by SEAM-16 OD-EXT-03)
+  nv-stx-nvidia-sys/        SEAM-10  checked-in raw bindings and runtime loader for native/nvidia-shim (L2n)
+  nv-stx-nvidia/            SEAM-10  safe wrappers, capability discovery (L2n)
+  nv-stx-kernel/            (none)   authority, scoped capabilities, publication guards, protection guards, fencing,
+                                     buffer/resource lifetimes (L3)
+  nv-stx-object-io/         SEAM-05  write/read/publication protocol engine (L4)
+  nv-stx-extension/         SEAM-16  ExtensionHost, BindingResolver, ProcessingBroker, JobCoordinator, sandbox (L4)
+  nv-stx-runtime/           SEAM-19  shared service main: runtime builder, panic policy, signals, readiness (L4) (proposed here)
+  nv-stx-kms-core/          SEAM-22  key hierarchy, state store, policy, recovery, ProviderOperation (L4)
+  nv-stx-plugin-sdk/        SEAM-16  author-facing safe SDK, #![forbid(unsafe_code)] (L5p)
+  nv-stx-plugin-sdk-rt/     SEAM-16  generated RPC/ABI shims, the separately reviewed boundary (L5p) (proposed here)
+  nv-stx-plugin-sdk-macros/ SEAM-16  #[hook(...)] and registration proc macros (L5p) (proposed here)
+  nv-stx-testkit/           SEAM-01  evidence records, health gates, pairing helpers, golden loaders (T)
+services/  nv-stx-agent/ (bins nv-stx-agent, nv-stx-helper)  nv-stx-lb/  nv-stx-storage/  nv-stx-kms/
+           nv-stx-console/  nv-stx-verifier/                                                             (L7)
+providers/ cp-005-backup/  cp-006-telemetry-export/  cp-009-dedup/  cp-010-compression/  cp-011-crypto-at-rest/
+           cp-012-ec/  cp-013-placement/  cp-014-xfs-store/  cp-015-nvidia-transport/  cp-016-repair/  cp-017-gc/
+           cp-018-authz/  cp-019-tikv-metadata/  cp-020-rack-telemetry/  cp-021-s3/  cp-022-kms-adapters/
+           cp-023-admin/  authn-reference/                                                               (L5)
+plugins/   Cargo.toml (nested workspace, OD-WS-05)  cp-001-notifications/  cp-002-inventory/  cp-003-bulk-jobs/
+           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/                                  (L6)
+native/nvidia-shim/         C/C++ noexcept wrappers + C header (SEAM-10)
+packaging/  systemd units, sysusers.d/tmpfiles.d, core-only .deb recipe (SEAM-19) (proposed here)
+tools/     nv-stxctl/  nv-stx-plugin/ (templates/ inside)  pdk-mcp/ (package nv-stx-pdk-mcp)            (L8)
+           xtask/ (package xtask, never shipped) (proposed here)                                          (T)
+schemas/   rpc/ records/ formats/ openapi/ config/ telemetry/ errors/  workspace/ evidence/ (last two proposed here)
+tests/     scenarios/ (package nv-stx-scenarios)  benchmarks/ (hardware benchmark definitions)
+fuzz/      Cargo.toml (nested workspace, pinned nightly for cargo-fuzz) (proposed here)
+evidence/  verification/  runs/  benchmarks/  advisories/ (committed evidence, §3.20) (proposed here)
+```
+
+Rationale for the additions [PROPOSED]:
+
+| Addition | Why it is needed |
+|---|---|
+| `nv-stx-extension-api` | Provider crates must implement EXT-owned traits without linking the host runtime, and the kernel needs provider-admission types; putting both in `nv-stx-extension` would create a kernel ⇄ extension cycle |
+| `nv-stx-package` | The zero-plugin host must verify, stage and install packages (MVP §20 L1416) without linking the extension host, broker or object engine; the console and `nv-stx-plugin pack` need the same code |
+| `nv-stx-plugin-sdk-rt` | The architecture requires generated low-level RPC/ABI shims in a separately reviewed SDK crate boundary qualified once per profile (MKT §5 L178; CPD L19; DIST §1 L11) |
+| `nv-stx-plugin-sdk-macros` | Rust requires proc macros in their own crate; `#[hook("put.admit")]` is the documented authoring shape (MKT §11 L555-L570) |
+| `nv-stx-provider-sdk` | The architecture requires a companion provider SDK with typed interfaces, default implementations and deterministic doubles (MKT §9 L418) |
+| `nv-stx-secret-mem` (conditional) | SEAM-15 OD-KEY-07 (b): the `nv-stx-kms-client` locked key arena needs `mlock`/`madvise`, and one reviewed implementation should serve both `nv-stx-kms-client` and `nv-stx-kms-core`, so the client stays `forbid` and `nv-stx-kms-core::secret_memory` moves into this crate. Created only if OD-KEY-07 (b) is confirmed |
+| `nv-stx-provider-abi` (conditional) | Independently loaded providers need an explicitly versioned C ABI with no unwind across it (MVP §4 L292, L304; MKT §5 L184); SEAM-16 OD-EXT-03 proposes a generated export shim so provider authors write no `unsafe`. Created only if `cdylib` is selected |
+| `nv-stx-runtime` | Six service binaries need one panic policy, runtime builder, signal and readiness handling (§3.12); divergence would break the fail-stop rules |
+| `nv-stx-backup`, `nv-stx-billing`, `nv-stx-platform` | Homes for the contracts of SEAM-24, SEAM-25 and SEAM-26, which were added to the catalogue after brief section 4 (OD-WS-08) |
+| `providers/authn-reference/` | M1 requires one real developer reference `AuthenticationProvider` integration (CPD §2 L91), and the provider family needs no new mandatory CP identifier (CPD §2 L83) |
+| `tools/xtask/`, `fuzz/`, `evidence/`, `schemas/workspace/`, `schemas/evidence/` | Enforcement, fuzzing (MVP §4 L294) and committed evidence (MVP §18 L1270, L1366) |
+| `packaging/` | Unit files and the .deb recipe are not Rust crates; SEAM-19 OD-DEP-19 recommends a top-level directory (this row confirms it for WS); SEAM-19 owns its content |
+
+### 3.2 Crate catalogue
+
+`unsafe` column: `forbid` = `#![forbid(unsafe_code)]` at the crate root; `restricted(m)` = unsafe allowed
+only in the named modules; `native` = native boundary crate (§3.10). Runs-on: `card` = only shipped to
+`aarch64-unknown-linux-gnu` cards; `portable` = must also build and pass unit tests on workstation tiers;
+`ws` = workstation or builder only. Workstreams are the CPD §5 parallel streams [ARCH] (CPD §5 L234).
+Every row (layer, unsafe class, platform, workstream) is [PROPOSED]; the rules those columns implement
+carry their own [ARCH] citations in §3.3, §3.10 and §3.15.
+
+| Package | Kind | Layer | Seams owned | unsafe | Runs on | Workstream |
+|---|---|---|---|---|---|---|
+| nv-stx-errors | lib | L0 | SEAM-20 | forbid | portable | framework |
+| nv-stx-types | lib | L0 | SEAM-02 | forbid | portable | framework |
+| nv-stx-format | lib | L1 | SEAM-04 | forbid | portable | storage-transport |
+| nv-stx-rpc | lib | L1 | SEAM-08 | forbid | portable | framework |
+| nv-stx-kms-proto | lib | L1 | SEAM-15 | forbid | portable | protocol-key |
+| nv-stx-console-proto | lib | L1 | SEAM-23 | forbid | portable | framework |
+| nv-stx-mgmt-api | lib | L1 (feature `client` is an I/O exception) | SEAM-17 | forbid | portable | framework |
+| nv-stx-telemetry | lib | L1 | SEAM-18 | forbid | portable | observability |
+| nv-stx-config | lib | L1 (sync file loading is an I/O exception) | SEAM-19 | forbid | portable | framework |
+| nv-stx-billing | lib | L1 | SEAM-25 | forbid | portable | admin-billing |
+| nv-stx-secret-mem (conditional, SEAM-15 OD-KEY-07 (b)) | lib | L1 (exception: memory-locking syscalls `mlock`/`madvise`; no file or socket I/O, no async runtime) | SEAM-15 | restricted(`arena`) | portable (Linux-only calls cfg-gated) | protocol-key |
+| nv-stx-metadata | lib | L2 | SEAM-03 | forbid | portable | identity-metadata |
+| nv-stx-encoded-store | lib | L2 | SEAM-04 | forbid | portable | storage-transport |
+| nv-stx-locks | lib | L2 | SEAM-06 | forbid | portable | framework |
+| nv-stx-s3 | lib | L2 | SEAM-07 | forbid | portable | protocol-key |
+| nv-stx-transport | lib | L2 | SEAM-09 | restricted(`buffer::raw`) | portable (Linux-only modules cfg-gated) | storage-transport |
+| nv-stx-topology | lib | L2 | SEAM-11 | forbid | portable | storage-transport |
+| nv-stx-net | lib | L2 | SEAM-12 | forbid | portable | framework |
+| nv-stx-identity | lib | L2 | SEAM-13 | forbid | portable | identity-metadata |
+| nv-stx-auth | lib | L2 | SEAM-14 | forbid | portable | identity-metadata |
+| nv-stx-kms-client | lib | L2 | SEAM-15 | forbid (stays `forbid`: the locked arena it needs lives in `nv-stx-secret-mem` under SEAM-15 OD-KEY-07 (b)) | portable | protocol-key |
+| nv-stx-admission | lib | L2 | SEAM-21 | forbid | portable | framework |
+| nv-stx-extension-api | lib | L2 | SEAM-16 | forbid | portable | framework |
+| nv-stx-package | lib | L2 | SEAM-19, SEAM-16 | forbid | portable | framework |
+| nv-stx-backup | lib | L2 | SEAM-24 | forbid | portable | backup |
+| nv-stx-platform | lib | L2 | SEAM-26 | forbid | portable | framework |
+| nv-stx-provider-sdk | lib (facade) | L2 | SEAM-16 | forbid | portable | framework |
+| nv-stx-provider-abi (conditional, OD-WS-04) | lib (generated export shim) | L2 | SEAM-16 | native (generated shims only) | portable | framework |
+| nv-stx-nvidia-sys | lib (checked-in bindgen output and loader; no `links`, no vendor headers needed to build, SEAM-10 OD-FFI-18) | L2n | SEAM-10 | native | portable build; loads the shim only on a card, reports unavailable elsewhere | storage-transport |
+| nv-stx-nvidia | lib | L2n | SEAM-10 | restricted(`ffi`) | portable build; capabilities unavailable off card | storage-transport |
+| nv-stx-kernel | lib | L3 | none (see §3.5) | forbid | portable | framework |
+| nv-stx-object-io | lib | L4 | SEAM-05 | forbid | portable | framework |
+| nv-stx-extension | lib | L4 | SEAM-16 | restricted(`sandbox::spawn`) | card (Linux-only modules cfg-gated) | framework |
+| nv-stx-runtime | lib | L4 | SEAM-19 | forbid | portable | framework |
+| nv-stx-kms-core | lib | L4 | SEAM-22 | restricted(`secret_memory`); `forbid` once SEAM-15 OD-KEY-07 (b) moves the module into `nv-stx-secret-mem` | card | protocol-key |
+| nv-stx-plugin-sdk | lib | L5p | SEAM-16 | forbid | portable | framework |
+| nv-stx-plugin-sdk-rt | lib | L5p | SEAM-16 | native (generated shims only) | portable | framework |
+| nv-stx-plugin-sdk-macros | proc-macro | L5p | SEAM-16 | forbid | ws | framework |
+| nv-stx-testkit | lib (dev-dependency only) | T | SEAM-01 (evidence module) | forbid | portable | framework |
+| nv-stx-agent (bin targets `nv-stx-agent` and `nv-stx-helper`), nv-stx-lb, nv-stx-storage, nv-stx-kms, nv-stx-verifier | bin | L7 | none | forbid | card | framework (lb/storage/agent/verifier), protocol-key (kms) |
+| nv-stx-console | bin | L7 | none | forbid | card + ws (PDK backend) | framework |
+| nv-stx-cp-NNN-* (providers) | lib, plus bin when `link-mode = "process"` | L5 | none (they implement) | forbid (exceptions via allowlist only; the one M0 exception is `nv-stx-cp-015-nvidia-transport` = restricted(`native_mem`), §3.10) | card | per CP (CPD §5 L234) |
+| nv-stx-authn-reference | lib/bin | L5 | none | forbid | card | identity-metadata |
+| nv-stx-cp-NNN-* (plugins, nested workspace) | bin (worker) | L6 | none | forbid (no exception for first-party plugins; the architecture's default-forbid rule is in §3.10) | card | processing (CP-001..004), framework (CP-007, CP-008) |
+| nv-stxctl | bin | L8 | none | forbid | card + ws | framework |
+| nv-stx-plugin, nv-stx-pdk-mcp | bin | L8 | none | forbid | ws | framework |
+| xtask, nv-stx-scenarios | bin | T | SEAM-01 (layout) | forbid | ws (scenario driver may also run on a driver host) | framework |
+
+Package naming [PROPOSED]: crates under `crates/`, `services/` and `tools/` use the directory name;
+crates under `providers/` and `plugins/` use `nv-stx-` + directory name (for example `nv-stx-cp-014-xfs-store`).
+
+Workstream values (the `owner` metadata key, §3.8) are the nine parallel streams of CPD §5 L234 [ARCH], with
+these slugs [PROPOSED]: `framework` (framework and developer tooling), `processing` (CP-001..CP-004), `backup`
+(CP-005), `observability` (CP-006, CP-020), `codecs` (CP-009..CP-012), `storage-transport` (CP-013..CP-017),
+`identity-metadata` (CP-018, CP-019), `protocol-key` (CP-021, CP-022) and `admin-billing` (CP-023). The 23 CP
+identifiers are required first-party deliverables, one package/provider crate each [ARCH] (CPD L5); CP-005,
+CP-006 and CP-009..CP-023 are privileged product providers under `providers/`, CP-001..CP-004, CP-007 and
+CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129).
+
+### 3.3 Layering DAG
+
+Arrows mean "depends on". A crate may depend only on crates in a lower layer, plus the same-layer edges
+listed in `schemas/workspace/layers.toml` [PROPOSED]. Cargo already rejects cycles. The layering implements
+the architecture's rule to package shared domain logic, schemas and codec/crypto selection separately from
+Linux/device, runtime, evidence and provider adapters [ARCH] (MVP §4 L343).
+
+This compile-time DAG is not the delivery order. Delivery follows CPD §5 L206-L231 [ARCH]: zero-plugin host and
+management API first, then the authority kernel and versioned provider contracts, then the real
+CP-014/019/021/013/018/023 foundation, then the physical PDK/SDK/CLI/MCP, with the remaining providers joining
+as the foundation supplies each executable contract (CPD §5 L234). Crates join the root `members` list in that
+order (§3.7) [PROPOSED].
+
+```mermaid
+flowchart TB
+  T8["L8 tools: nv-stxctl, nv-stx-plugin, nv-stx-pdk-mcp"]
+  S7["L7 services: agent, lb, storage, kms, console, verifier"]
+  P6["L6 plugins (nested workspace)"]
+  P5["L5 providers/cp-*, authn-reference"]
+  SDK["L5p plugin SDK: plugin-sdk, -rt, -macros"]
+  E4["L4 engines/hosts: object-io, extension, runtime, kms-core"]
+  K3["L3 nv-stx-kernel"]
+  C2["L2 contracts: metadata, encoded-store, locks, s3, transport, topology, net, identity, auth, kms-client, admission, extension-api, package, backup, platform, provider-sdk, provider-abi (conditional)"]
+  N2["L2n native: nvidia-sys, nvidia"]
+  C1["L1 codecs/schemas: format, rpc, kms-proto, console-proto, mgmt-api, telemetry, config, billing, secret-mem (conditional)"]
+  B0["L0 base: errors, types"]
+  T8 --> C2
+  T8 --> C1
+  S7 --> E4
+  S7 --> K3
+  S7 --> P5
+  P6 --> SDK
+  P5 --> C2
+  P5 --> N2
+  P5 -.->|"CP-022 only: kms-core::custody"| E4
+  E4 --> K3
+  K3 --> C2
+  C2 --> C1
+  N2 --> B0
+  C1 --> B0
+```
+
+| Layer | May depend on (first-party) | External dependencies allowed | I/O and runtime | Tag |
+|---|---|---|---|---|
+| L0 base | `nv-stx-types` → `nv-stx-errors` only | `serde`, `thiserror`, `bytes`, plus crates listed in `dependency-policy.toml` `[pure]` (no build script, no `unsafe`, no I/O) | No I/O, no async runtime | [PROPOSED] |
+| L1 codecs/schemas | L0; same-layer edges, complete list (mirrored in `layers.toml`): `nv-stx-mgmt-api` → `nv-stx-telemetry`; `nv-stx-console-proto` → `nv-stx-mgmt-api`; `nv-stx-console-proto` → `nv-stx-telemetry` (SEAM-23 OD-CON-20); `nv-stx-billing` → `nv-stx-telemetry` (re-export of SEAM-18 `ProducerId`/`ProducerKind`, SEAM-25 §3.2, §3.9; SEAM-18 §3.3); `nv-stx-mgmt-api` → `nv-stx-config` (`DevelopmentModeView.mode` uses SEAM-19 `NodeMode` from `nv_stx_config::devmode`, SEAM-17 §3.18.3, SEAM-13 §3.3; readiness projections under SEAM-11 OD-TOP-25 (a)). These stay acyclic because `nv-stx-telemetry` and `nv-stx-config` depend only on L0 and have no same-layer edge of their own; `nv-stx-config` must never depend on `nv-stx-mgmt-api` | Pure encoders, checksums, `serde_json`, `tracing` facade; `libc` and `zeroize` for the conditional `nv-stx-secret-mem` only | No I/O, no async runtime; exceptions: `nv-stx-config` sync file loading, `nv-stx-mgmt-api` feature `client`, `nv-stx-secret-mem` memory-locking syscalls (SEAM-15 OD-KEY-07 (b)) | [PROPOSED]; "pure, no I/O" for `nv-stx-format` is brief §4 |
+| L2 contracts | L0-L1; same-layer edges, complete list (mirrored in `layers.toml`): `nv-stx-locks` → `nv-stx-metadata`; `nv-stx-kms-client` → `nv-stx-identity`; `nv-stx-s3` → `nv-stx-locks` (`ProtocolAdapter::verify` takes `&dyn TrustedTime`, SEAM-07 §3.6.3, §3.9; SEAM-06 §3.15.4) and `nv-stx-kms-client` → `nv-stx-locks` (lease deadlines from SEAM-06 `MonotonicClock`, SEAM-15 §3.11.1), both acyclic because `nv-stx-locks` depends at L2 only on `nv-stx-metadata`, which has no same-layer edge; `nv-stx-identity` → `nv-stx-net` (SEAM-13 implements SEAM-12's `CertResolver` and uses `ListenerId`, SEAM-12 §3.19); `nv-stx-topology` → `nv-stx-identity` and `nv-stx-topology` → `nv-stx-net` (SEAM-11 OD-TOP-05); `nv-stx-admission` → `nv-stx-topology` (SEAM-21 OD-ADM-12); `nv-stx-extension-api` → {`nv-stx-encoded-store`, `nv-stx-transport`, `nv-stx-auth`, `nv-stx-topology`} (topology for the re-export of `PlacementPolicy`/`MaintenancePlanner`/`RequestScorer`, SEAM-11 OD-TOP-05); `nv-stx-backup` → {`nv-stx-metadata`, `nv-stx-locks`, `nv-stx-extension-api`} (SEAM-24 §3.1); `nv-stx-platform` → `nv-stx-auth` (SEAM-26 OD-NVP-19); the facades `nv-stx-provider-sdk` and (if created) `nv-stx-provider-abi` → any other L2 contract crate (nothing at L2 depends on them). Edges deliberately not listed are below the forbidden-edge table | `tokio` (sync and net), `rustls`, `aws-lc-rs` per §3.14 | Async allowed; trait definitions plus shared implementations (local IPC, TCP/TLS, KMS client) | [PROPOSED] |
+| L2n native | `nv-stx-nvidia` → `nv-stx-nvidia-sys`; both → L0 | `cc` as a build-dependency of `-sys` for the layout probe only; `bindgen` runs in `xtask codegen`, never at build time; `libc` and the loader crate (§3.14) | FFI | [ARCH] small isolated native adapter (MVP §1 L10; MVP §4 L292; CPD L19), [PROPOSED] crate chain and layer |
+| L3 kernel | L0-L2 except L2n | `tokio` sync primitives | Async allowed | [PROPOSED]; no product algorithms [ARCH] (MVP §20 L1440) |
+| L4 engines/hosts | L0-L3; no same-layer edges (object-io reaches the extension host through `HookDispatcher` in `nv-stx-extension-api`) | `tokio`, Linux sandbox crates (`nv-stx-extension` only) | Async | [PROPOSED] |
+| L5 providers | L0-L2, `nv-stx-provider-sdk`; `nv-stx-runtime` only for the `bin` target of a `process`-mode provider; L2n `nv-stx-nvidia` (never `nv-stx-nvidia-sys`) only for the providers allowlisted in `layers.toml` `[native-providers]`: CP-015 (device contexts, transport and the single `unsafe impl RegistrableMemory` in `native_mem`, SEAM-10 §3.1, §3.15) and CP-010, CP-011, CP-012 (engine access lent by CP-015, SEAM-10 OD-FFI-17); a future SEAM-26 NVIDIA adapter provider is added by name in the change that creates it; L4 `nv-stx-kms-core`, module `custody` only (`CustodyProvider`, `ProviderOperation`, `CustodyCapabilities` and the types `custody` re-exports, SEAM-22 §3.1, §3.17), and only for the one package listed in `layers.toml` `[kms-providers]`, `nv-stx-cp-022-kms-adapters`, which like `nv-stx-kms-core` is linked only into `nv-stx-kms` (INV-WS-19); the edge is acyclic because the L4 row admits no L5 dependency, and `check-layers` rejects any other `nv_stx_kms_core::` path in that package (CT-WS-37) | Confined dependencies per §3.14 | Async | [PROPOSED]; the `[kms-providers]` module limit keeps CP-022 inside the KMS boundary and away from retained key-release authority [ARCH] (MVP §20 L1477, L1501) |
+| L5p plugin SDK | `-rt` and `-macros` only (OD-WS-06) | `serde`, `tokio`, `syn`/`quote` (macros) | Async | [PROPOSED] |
+| L6 plugins | L5p only | Author's choice within `deny.toml` | Worker process | [ARCH] same public SDK (MKT §1 L25; PDE §7 L153) |
+| L7 services | L0-L4, L5 providers per the linkage plan (§3.6); each artifact's allowed first-party edges are listed in `layers.toml` `[artifacts]` | HTTP server, supervision and signal-handling crates listed in `dependency-policy.toml` `[service]` | Process entry points | [PROPOSED] |
+| L8 tools | L0-L1, `nv-stx-package`, `nv-stx-identity` (TLS client) | Argument-parsing and MCP stdio crates listed in `dependency-policy.toml` `[tool]` | Workstation/card CLI | [PROPOSED] |
+| T test/build | Anything, as dev-dependency only; `xtask` depends only on `nv-stx-testkit` | `cargo_metadata`, `toml`, `jsonschema` | Never shipped | [PROPOSED] |
+
+Forbidden edges (checked by `cargo xtask check-layers` and cargo-deny `wrappers`, §3.14):
+
+| From | Must never depend on | Tag and source |
+|---|---|---|
+| `nv-stx-kernel` | `providers/*`, `tikv-client`, HTTP/XML parser crates, `nv-stx-nvidia*`, `nv-stx-object-io`, `nv-stx-extension` | [ARCH] kernel consumes a metadata provider and evaluator and duplicates no TiKV or ACE logic (MVP §20 L1440, L1466-L1469) |
+| `nv-stx-agent`, `nv-stx-helper`, `nv-stxctl` | `providers/*` (including CP-018 and every `AuthenticationProvider`), `nv-stx-nvidia*`, `nv-stx-kms-core`, `tikv-client` [ARCH]; `nv-stx-object-io`, `nv-stx-extension` and kernel features `object`/`buffers` [PROPOSED] (trait-only contract crates such as `nv-stx-metadata` are allowed if SEAM-14/SEAM-17 need their types; the binary checks of INV-WS-09 still apply) | [ARCH] zero-plugin host needs no CP provider, TiKV, RDMA or DOCA, never hosts provider code, and embeds no external identity integration, Windows ACL interpretation or second tenant database (MVP §20 L1416-L1418, L1424; MVP §3 L183; CPD L31; COV §3 L77) |
+| `nv-stx-lb`, `nv-stx-storage` | `nv-stx-kms-core`, `nv-stx-cp-022-kms-adapters`, `cryptoki` | [ARCH] LB/storage carry no root-provider credentials (MVP §4 L290) |
+| `nv-stx-verifier` | `nv-stx-kms-core`, `nv-stx-cp-022-kms-adapters` | [ARCH] separate from key custody (MVP §3 L169) |
+| `nv-stx-auth` | `nv-stx-identity`, `nv-stx-net`, `nv-stx-transport`, `nv-stx-locks`; auth takes `AdmissionRef`/`ServiceInstanceRef` from `nv-stx-types` (SEAM-02) | [PROPOSED]: with `nv-stx-identity` → `nv-stx-net`, `nv-stx-platform` → `nv-stx-auth` and `nv-stx-extension-api` → `nv-stx-auth` listed, any of these edges could close a cycle (for example identity → net → platform → auth → identity under SEAM-26 OD-NVP-19 (a)) |
+| any `services/*` | any other `services/*` | [ARCH] independent entry points (MVP §4 L288) |
+| any `providers/*` | other `providers/*`, `services/*`, `nv-stx-kernel`, `nv-stx-extension`, `nv-stx-object-io`, `nv-stx-kms-core` (except the `layers.toml` `[kms-providers]` entry: `nv-stx-cp-022-kms-adapters`, module `custody` only) | [PROPOSED]: providers implement contracts and never become a second coordinator; CP-022 never reaches KMS policy, state, seal, admin or revocation code, because adapters create no release policy and key-release authority stays retained [ARCH] (MVP §20 L1477, L1501) |
+| any `plugins/*` | any first-party crate other than `nv-stx-plugin-sdk` and `nv-stx-plugin-sdk-macros` | [ARCH] (MKT §1 L25; PDE §7 L153) |
+| L0-L1 crates | `tokio`, `hyper`, sockets, `std::fs` (except listed exceptions) | [PROPOSED]; pure codecs must be identical on Arm64 and x86_64 (CONF §7 L316) |
+| any crate | vector database, ANN, embedding/LLM, inference engine, inference scheduler, CUDA model runtime or GPU scheduler crates as non-optional dependencies of a core artifact; any crate that embeds a whole NVIDIA security, networking or orchestration stack in the core | [ARCH] (MVP §20 L1546; FPC L82; NVI §1 L9; NVI §2 L107) |
+| any baseline (M0-M3) artifact | a CPU TEE, GPU, confidential-runtime, customer-verifier or freshness-witness crate as a mandatory dependency | [ARCH] (CONF §1.1 L42; CONF §1.3 L74) |
+| any crate | a second object engine, a second S3 semantics crate or a confidential fork of `nv-stx-object-io`/`nv-stx-s3` | [ARCH] one engine extended, not forked; no temporary monolith or second execution engine (MVP §4 L318; MVP §21 L1584; MVP §23 L1748; CONF §1.3 L74; CONF §5.2 L187) |
+
+Acyclicity [PROPOSED]: Cargo rejects a cycle only once two manifests form it; `cargo xtask check-layers`
+additionally rejects any cycle in the first-party graph and in the same-layer allowlist of `layers.toml`
+itself, and reports the full cycle path, so an edge that would close a cycle is refused when it is proposed,
+not when a manifest first uses it (INV-WS-07, CT-WS-35). An edge not listed above is rejected until it is
+added to this section and to `layers.toml` in the same change (§13); a type-only need is first met through
+`nv-stx-types` or a plain input struct.
+
+Edges deliberately not listed [PROPOSED]:
+
+| Requested edge | Why it is not listed | Record |
+|---|---|---|
+| `nv-stx-net` → `nv-stx-platform`, `nv-stx-transport` → `nv-stx-platform`, `nv-stx-locks` → `nv-stx-platform` (for `ResourceOwnerRef` and `ClockQualityObservation`; SEAM-26 §3.1, OD-NVP-19 (a), OD-NVP-14) | WS default is SEAM-26 OD-NVP-19 option (b): `ResourceOwnerRef` and `ClockQualityObservation` move into `nv-stx-types` (SEAM-02); `nv-stx-platform` and `nv-stx-locks` re-export them from there, so no net/transport/locks → platform edge exists. If M0 selects (a), the three edges are added together; they stay acyclic only because of the `nv-stx-auth` row above | OD-WS-20 |
+| `nv-stx-net` → `nv-stx-admission` (pre-authentication budget types, SEAM-21 §3.16) | With `nv-stx-admission` → `nv-stx-topology` → `nv-stx-net` and `nv-stx-topology` → `nv-stx-identity` → `nv-stx-net` listed, it closes the cycles net → admission → topology → net and net → admission → topology → identity → net | OD-WS-19 |
+| `nv-stx-metadata` → `nv-stx-s3`, `nv-stx-auth`, `nv-stx-locks` or `nv-stx-admission`, and `nv-stx-auth` → `nv-stx-s3` (SigV4 date/region/grant, guard-key, time-record and limit-term types on the CP-019 LB adapter, the SEAM-03 §3.8 guard and SEAM-14 `CredentialAuthority::derive`) | metadata → locks reverses the listed locks → metadata; metadata → s3 closes metadata → s3 → locks → metadata; any same-layer edge out of `nv-stx-metadata` voids the acyclicity argument for s3 → locks and kms-client → locks above. SEAM-03 §3.16 carries these values as `nv-stx-types` types, as plain values with the owner's bounds, or as SEAM-03 §3.5 record bytes, and nv-stx-lb (L7) converts them; SEAM-14 §3.8 passes SigV4 values to `derive` as plain values (SEAM-07 §3.6.4); `PolicyGuardKey`/`PolicyGuardSet` reach `nv-stx-metadata` through `nv-stx-types` | SEAM-03 OD-MD-25 |
+
+`schemas/workspace/layers.toml` (sketch) [PROPOSED]; an unversioned append-only registry (§3.18 case (c)):
+
+```toml
+[layers]                  # every first-party package and its layer (§3.2)
+L0 = ["nv-stx-errors", "nv-stx-types"]
+L1 = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
+      "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
+      "nv-stx-secret-mem"]   # conditional: only if SEAM-15 OD-KEY-07 (b) is confirmed
+# ... L2, L2n, L3, L4, L5, L5p, L6, L7, L8, T as in §3.2
+
+[same-layer]              # complete allowlist [from, to]; check-layers rejects any other edge and any cycle
+L0 = [["nv-stx-types", "nv-stx-errors"]]
+L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
+      ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
+      ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-mgmt-api", "nv-stx-config"]]       # NodeMode, readiness projections (SEAM-17 §3.18.3)
+L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
+      ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # TrustedTime, MonotonicClock
+      ["nv-stx-identity", "nv-stx-net"],
+      ["nv-stx-topology", "nv-stx-identity"], ["nv-stx-topology", "nv-stx-net"],
+      ["nv-stx-admission", "nv-stx-topology"],
+      ["nv-stx-extension-api", "nv-stx-encoded-store"], ["nv-stx-extension-api", "nv-stx-transport"],
+      ["nv-stx-extension-api", "nv-stx-auth"], ["nv-stx-extension-api", "nv-stx-topology"],
+      ["nv-stx-backup", "nv-stx-metadata"], ["nv-stx-backup", "nv-stx-locks"],
+      ["nv-stx-backup", "nv-stx-extension-api"],
+      ["nv-stx-platform", "nv-stx-auth"],
+      ["nv-stx-provider-sdk", "*"], ["nv-stx-provider-abi", "*"]]   # facades: any other L2 contract crate
+
+[native-providers]        # L5 packages that may depend on L2n nv-stx-nvidia (never on nv-stx-nvidia-sys)
+"nv-stx-cp-015-nvidia-transport" = "device contexts, transport, RegistrableMemory in native_mem (SEAM-10 §3.1)"
+"nv-stx-cp-010-compression"      = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+"nv-stx-cp-011-crypto-at-rest"   = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+"nv-stx-cp-012-ec"               = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+# a future SEAM-26 NVIDIA adapter provider is added by name, one entry each
+
+[kms-providers]           # L5 packages that may depend on L4 nv-stx-kms-core, and only through the listed modules
+"nv-stx-cp-022-kms-adapters" = { modules = ["custody"], reason = "implements CustodyProvider/ProviderOperation (SEAM-22 §3.17); linked only into nv-stx-kms (INV-WS-19)" }
+
+[mint]                    # §3.5, INV-WS-40: the only dependency edges that may enable a mint feature
+"nv-stx-types/mint-context" = ["nv-stx-kernel"]
+"nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console"]   # never nv-stx-metadata,
+                                                                                    # CP-019 or a provider
+"*/mint"                    = ["nv-stx-kernel"]   # capabilities, buffer leases, fencing tokens
+[mint.kinds]              # call-site restriction for non-kernel minters of mint-ids: TypedId::generate only for
+                          # these SEAM-02 §3.2 kind codes; never a ResolvedVersion/ObjectVersionIdentity constructor
+"nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]   # AdmissionId; SEAM-13 ChallengeId..TrustBundleId (OD-ID-12); 0x00E8 is the console's
+"nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
+                  # RequestId (console /v1 and /dev/v1 requests, each ChannelRequest it originates); OperationId
+                  # (console-side operations); DevSessionId (PDK role, POST /dev/v1/sessions); ConsoleId and the CON
+                  # kinds 0x00C1-0x00C6 (SEAM-23 §3.3); EnrollmentGrantId (console-issued, SEAM-13 §3.6 rule 7)
+
+[artifacts]               # first-party edges allowed per L7/L8 artifact: the §3.6 linkage plan
+"nv-stx-agent"  = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-auth", "nv-stx-identity", "nv-stx-package",
+                   "nv-stx-mgmt-api", "nv-stx-console-proto", "nv-stx-extension-api",  # provider_channel only
+                   "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
+                   "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
+                   "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors"]
+"nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors"]
+                  # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
+# ... one entry per artifact row of §3.6
+
+[forbidden]               # the forbidden-edge table above, in machine form
+```
+
+### 3.4 Contract-to-crate ownership map
+
+Principle [PROPOSED]: a contract trait lives in the contract crate of the seam that defines its semantics;
+`nv-stx-extension-api` holds only the generic provider machinery and the EXT-owned families; providers
+depend on contract crates, never on the host runtime. The one exception is CP-022, which reaches SEAM-22's KMS-internal custody contract in `nv-stx-kms-core::custody` through the `layers.toml` `[kms-providers]` edge (§3.3): both are linked only into `nv-stx-kms` (INV-WS-19), and the contract has no consumer outside it. Contract names are [ARCH] (MVP §4 L320-L333;
+MVP §20 L1491-L1501, L1540, L1546; MKT §3 L125), except `HookDispatcher` (and SEAM-16's `PublicationSink`,
+OD-EXT-01) and the type name `RequestContext` for the trusted context of MVP §4 L333, which are [PROPOSED]
+names; every crate home is [PROPOSED].
+
+Rules that bind the homes [ARCH]: each contract family is a versioned logical contract defined in M0, not a
+requirement for another service or network protocol (MVP §20 L1487; MVP §4 L318); baseline adapters stay in
+process on the fast path, with no extra network hop where both ends share a trust boundary (CONF §1.3 L60);
+there is one S3/object engine with replaceable execution, persistence and trust implementations, and the
+confidential phase adds implementations of these same traits rather than a fork (MVP §4 L318; CONF §5.2
+L187); FP-01..FP-04 extend existing provider interfaces and add no mandatory kernel service, CP identifier or
+ordinary-S3 dependency (FPC L17).
+
+| Contract (architecture name) | Crate::module | Owning seam |
+|---|---|---|
+| `NamespaceSecurityProfile`, `BucketEncryptionProfile`, trusted `RequestContext`, generation and fencing-token types | `nv-stx-types` | SEAM-02 |
+| `ResourceOwnerRef`, `ClockQualityObservation` (re-exported by `nv-stx-platform`; `ClockQualityObservation` also by `nv-stx-locks`) | `nv-stx-types` under the WS default of OD-WS-20 (SEAM-26 OD-NVP-19 (b)) | SEAM-26 semantics, SEAM-02 encoding |
+| `ArtifactDigest` (SEAM-19 `artifact_digest`; also SEAM-16's release digest; carried by L1 `nv-stx-config` and `nv-stx-console-proto` and by L2 `nv-stx-extension-api`, `nv-stx-backup`, `nv-stx-platform` and `nv-stx-identity`; re-exported by `nv-stx-package`) | `nv-stx-types::artifact` | SEAM-19 semantics and text form (§3.14 there), SEAM-02 declaration and encoding (§3.7b there) |
+| Error taxonomy, retryability, mappings | `nv-stx-errors` | SEAM-20 |
+| `MetadataAuthority`, `MetadataBackend`, `ScopedCatalog`, key codec | `nv-stx-metadata` | SEAM-03 |
+| `EncodedStore`, `ProtectionProvider` | `nv-stx-encoded-store` | SEAM-04 (protection semantics SEAM-05) |
+| Record/segment/manifest codecs | `nv-stx-format` | SEAM-04 |
+| Write/read/publication engine | `nv-stx-object-io` | SEAM-05 |
+| `FreshnessProvider`, writer locks, retention guards, `TrustedTime`/`QualifiedNow`/`MonotonicClock` and the trusted-time evaluator | `nv-stx-locks` | SEAM-06 |
+| `ProtocolAdapter`, normalized S3 operations | `nv-stx-s3` | SEAM-07 |
+| LB⇄storage messages | `nv-stx-rpc` | SEAM-08 |
+| `RegisteredBufferLease`, `TransferBroker`, typed buffers | `nv-stx-transport` | SEAM-09 |
+| Native shim bindings and safe wrappers | `nv-stx-nvidia-sys`, `nv-stx-nvidia` | SEAM-10 |
+| `PlacementPolicy`, `MaintenancePlanner`, inventory | `nv-stx-topology` | SEAM-11 |
+| Listener and port registry | `nv-stx-net` | SEAM-12 |
+| Endpoint registry `EndpointRecord`, `project()` and the per-alias projection `EndpointAliasBinding` it returns | `nv-stx-net::endpoint` (CP-021 and nv-stx-lb consume it there; no `nv-stx-s3` ↔ `nv-stx-net` edge, §3.3) | SEAM-12 (record, producer); SEAM-07 (projection name, field list and semantics, SEAM-07 §3.5) |
+| `AttestationProvider`, `AdmissionPolicy`, `EndpointIdentity` | `nv-stx-identity` | SEAM-13 |
+| Verifier RPC (`nvid/1`, `schemas/rpc/id/v1/`) messages and client/server codec, linked by the verifier and its callers (agent, lb, storage, kms) | `nv-stx-identity` (recommended module `verifier_rpc`; never `nv-stx-rpc`, which carries only SEAM-08 `nvrpc/1`) | SEAM-13 |
+| `AuthenticationProvider`, `LocalAccountAuthenticator`, `AuthorizationEvaluator`, scoped capabilities | `nv-stx-auth` | SEAM-14 |
+| `KeyProvider` | `nv-stx-kms-client::provider` | SEAM-15 |
+| KMS wire messages | `nv-stx-kms-proto` (module `admin`: `KmsAdmin` types, SEAM-22 OD-KMS-01) | SEAM-15 (`admin` module SEAM-22) |
+| Locked, zeroised secret arena | `nv-stx-secret-mem::arena` if SEAM-15 OD-KEY-07 (b) is confirmed; until then `nv-stx-kms-core::secret_memory` | SEAM-15 (shared with SEAM-22) |
+| `CustodyProvider`, `ProviderOperation` (KMS adapter operations), `CustodyCapabilities` | `nv-stx-kms-core::custody` (implemented by CP-022 through the `[kms-providers]` edge, §3.3) | SEAM-22 |
+| `ExtensionHost`, `BindingResolver`, `ProcessingBroker`, `JobCoordinator`; the `ProcessingAuthority` implementation | `nv-stx-extension` | SEAM-16 |
+| `PackageVerifier`, package manifest types (except `ArtifactDigest`, which is declared in `nv-stx-types` and re-exported here, see the `ArtifactDigest` row above) | `nv-stx-package` | SEAM-19: artifact container, manifest core, signature envelope, trust policy, verification steps (SEAM-19 §3.14); SEAM-16: the `extension` section of the manifest, the `PackageVerifier` trait and the extension-specific checks |
+| `TransformProvider`, `CodecProvider`, `CryptoProvider`, `ObjectReader`, `OutputWriter`, `MutationProposal`, `HookDispatcher`, `PublicationSink` (implemented by `nv-stx-object-io`, SEAM-16 OD-EXT-01 (a)), the `ProcessingAuthority` trait (implemented by `nv-stx-extension`, called by kernel publication guards and `nv-stx-object-io`, SEAM-16 OD-EXT-28 (a)), provider descriptors, FP-01 `ServiceOperationProvider`, FP-02 `DerivedIndexProvider`/`RetrievalPipeline`, FP-03 `ContextCacheProvider`, FP-04 `DatasetPreparationProvider` (reserved) | `nv-stx-extension-api` | SEAM-16 |
+| Management API, `/dev/v1` types, OpenAPI | `nv-stx-mgmt-api` (`dev` module for `/dev/v1`) | SEAM-17 |
+| `TelemetrySource`, `Publisher`, `ExportSink`, trace context | `nv-stx-telemetry` | SEAM-18 |
+| Config schema, paths, presets; `devmode::NodeMode` (requested by SEAM-13 §3.3, used by SEAM-17 §3.18.3) | `nv-stx-config` | SEAM-19 |
+| Per-role readiness record: `RoleReadiness`, `RoleDesired`, `ProcessState`, `DataReady`, `AdmissionView` (used by L2 `nv-stx-topology`, SEAM-11 §3.5, §3.9) | `nv-stx-config` (L1), re-exported by `nv-stx-runtime`, under SEAM-11 OD-TOP-25 (a) (open; SEAM-19 §3.11 still sketches them in `nv-stx-runtime::readiness`, which L2 cannot reach) | SEAM-19 |
+| Quota, admission, backpressure types | `nv-stx-admission` | SEAM-21 |
+| Console channel and registration messages | `nv-stx-console-proto` | SEAM-23 |
+| `RecoveryProvider`, `CheckpointProposal`, backup manifest | `nv-stx-backup` | SEAM-24 |
+| Meter definitions, metering evidence, ledger/rating identities | `nv-stx-billing` | SEAM-25 |
+| `SoftwareIntegrationDescriptor`, `PlatformLifecycleAdapter`, `SecuritySignalSource`, `RuntimePolicyAdvisor`, `EnforcementProposal`, `ClockQualitySource`, ownership registry | `nv-stx-platform` | SEAM-26 |
+| Evidence records, outcomes, health gates, verification manifest | `nv-stx-testkit::evidence` | SEAM-01 |
+
+### 3.5 Kernel boundary and feature partition
+
+The kernel keeps exactly the five functions of MVP §20 [ARCH] (MVP §20 L1434-L1438). The same set is restated,
+with the extra items folded into the rows below, by ADMIN §1 L17, MVP §5 L353, MVP §16 L1085, MKT §1 L35,
+MKT §3 L129, CPD §2 L79, CPD §3 L129, CPD §5 L218-L220 and CPD §7 L296 [ARCH]. The module split and features
+are [PROPOSED]:
+
+| Module | Kernel function (MVP §20 and restatements) | Contract owners | Cargo feature |
+|---|---|---|---|
+| `kernel::authority` | Namespace/service identity binding, scoped capability minting, admission of configured trusted providers, capability ceilings, generation checks (MVP §20 L1434; ADMIN §1 L17); exclusive logical namespace ownership and scoped allocation capabilities (MVP §5 L353); durable administrative transitions (ADMIN §1 L17) | SEAM-13, SEAM-14, SEAM-16 | always on |
+| `kernel::publication` | Canonical operation/publication coordination, policy-generation guards, conditional writes, writer fencing, validation/release decisions (MVP §20 L1435); validates provider results and enforces the final state transition (MKT §1 L35) | SEAM-05, SEAM-06, SEAM-16 | `object` |
+| `kernel::protection` | Retention/protection/reachability guards, source/read/upload/backup pins, accepted recovery checkpoints and epochs (MVP §20 L1436); final retention/deletion rules and destructive-operation guards (MKT §1 L35; MKT §3 L129); core backup barriers and protection protocol consumed by CP-005 (CPD §5 L218) | SEAM-06, SEAM-24, SEAM-05 | `object` |
+| `kernel::keys` | Key-release authority through the KMS when selected; security/transport profile enforcement (MVP §20 L1437) | SEAM-15, SEAM-02 | `keys` |
+| `kernel::resources` | Buffer/operation lifetimes, resource admission, bounded task/lease primitives, transactional event/audit capture, output lineage (MVP §20 L1438); no buffer reuse while DMA is live (CPD §4 L155); budget reservations and audit/outbox ordering (ADMIN §1 L17); scoped event/counter emission, mandatory audit creation/admission/ordering and protected spool ownership, consumed by CP-006, CP-020 and CP-023 (MVP §16 L1085; CPD §3 L129; CPD §5 L220) | SEAM-09, SEAM-21, SEAM-18, SEAM-16 | `buffers` (buffer broker); audit/admission always on |
+
+Kernel growth rules [ARCH]: product behaviour of MVP §§5-19 is implemented by providers and the kernel keeps no
+duplicate implementation (MVP §20 L1412; CPD §7 L296); a feature that does not fit extends the appropriate
+typed capability/proposal API in its contract crate, with tests, rather than hardwiring the feature into
+`nv-stx-kernel` (MVP §20 L1503); a core contract is extended only for a missing invariant, never to add a
+second metadata database, authorization authority or job engine (FUTURE-AI-DATA-CENTER-PLAN §3 L46). A PR that
+adds a product algorithm to `nv-stx-kernel` fails review under INV-WS-08 [PROPOSED].
+
+The kernel crate owns no seam of its own: each function's contract belongs to the listed seams, while
+SEAM-01 owns the crate's boundary rules (what may not enter it, §3.3) [PROPOSED] (OD-WS-03). Feature use
+per binary [PROPOSED]: `nv-stx-agent` and `nv-stx-kms` use the default (authority, audit, admission);
+`nv-stx-lb` adds `keys`, `buffers`; `nv-stx-storage` enables all. `nv-stx-object-io` is the object
+engine that sequences staging, protection and commit and calls `kernel::publication` for every
+authoritative decision; it can never publish without a kernel guard [PROPOSED] (MVP §20 L1435).
+
+Authority types that only an authority may create (the trusted `RequestContext`, authority-issued IDs,
+capabilities, buffer leases, fencing tokens) are **mint-sealed** [PROPOSED]: the owning contract crate exposes
+the constructor only behind a `mint*` feature, and `cargo xtask check-layers` fails if a dependency edge (read
+from `cargo metadata`) enables a mint feature that the per-feature allowlist `[mint]` in
+`schemas/workspace/layers.toml` (§3.3) does not grant to the depending crate:
+
+| Feature | May be enabled by | Tag |
+|---|---|---|
+| `nv-stx-types/mint-context` (`RequestContext` constructors) | `nv-stx-kernel` only | [PROPOSED], matches SEAM-02 INV-DM-32 |
+| `nv-stx-types/mint-ids` (`TypedId::generate`, `ResolvedVersion`, `ObjectVersionIdentity`) | `nv-stx-kernel` (every kind and the `ResolvedVersion`/`ObjectVersionIdentity` constructors); `services/nv-stx-verifier` for `AdmissionId` (0x0019) and the SEAM-13 kinds 0x00E0-0x00E7 only; `services/nv-stx-console` for 0x0016 `RequestId`, 0x0017 `OperationId`, 0x001D `DevSessionId`, the CON kinds 0x00C0-0x00CF and 0x00E8 `EnrollmentGrantId` only (issuer column of the SEAM-02 §3.2 ID registry). The two services call only `TypedId::generate`, enforced by `check-layers` against `[mint.kinds]` at its call sites. Never `nv-stx-metadata`, CP-019 or any provider (SEAM-02 INV-DM-32; SEAM-03 INV-MD-59) | [PROPOSED], matches SEAM-02 INV-DM-32 |
+| Every other `mint` feature (capabilities, buffer leases, fencing tokens) | `nv-stx-kernel` only | [PROPOSED] |
+
+Other ID issuers (agent `NodeId`/`OperationId`, lb `RequestId`) mint through `nv-stx-kernel` APIs, as do
+`nv-stx-storage` and `nv-stx-kms`, which also link the kernel (§3.6). `nv-stx-console`, which links no kernel, draws the IDs it issues itself through its `[mint.kinds]` entry: shared kinds (`RequestId` 0x0016 for its own requests and channel requests, `OperationId` 0x0017 for console-side operations, `DevSessionId` 0x001D in its PDK role) and SEAM-13's `EnrollmentGrantId` 0x00E8, besides the CON range. Providers named as issuers in the SEAM-02
+registry (for example CP-012, CP-013, CP-014, CP-023) cannot depend on the kernel (§3.3), so they receive IDs
+only through a kernel allocation capability and never enable a mint feature; `nv-stx-metadata` and CP-019 store
+kernel-minted IDs and never draw one (SEAM-03 INV-MD-59) [PROPOSED]. This allowlist applies the mint-feature
+part of SEAM-02 OD-DM-17 at its recommended default (c), the per-kind allowlist: `nv-stx-kernel` for every
+kind, and `nv-stx-verifier` and `nv-stx-console`, which link no kernel (§3.6), only for the kinds the SEAM-02
+registry names them as issuer of. In every OD-DM-17 option SEAM-03 returns an unminted `VersionRecordView`
+that the kernel mints after the ownership check. Mint sealing is defence in depth inside the trusted computing
+base, not a substitute for process isolation of untrusted plugins [ARCH] (MVP §4 L312).
+
+### 3.6 Artifacts and linkage plan
+
+`link-mode` values [PROPOSED]: `static` (linked into the matching-build service binary), `cdylib` (an
+independently loaded module behind the versioned C ABI) and `process` (its own supervised binary using
+typed dispatch). Static linking of trusted Rust providers is permitted only into a release built with the
+matching toolchain and lockfile [ARCH] (MVP §4 L304; MKT §5 L184; DIST §1 L23). Independently loaded native
+modules require the explicitly versioned C ABI [ARCH] (MVP §4 L304). The per-provider choice is SEAM-16's
+decision (OD-WS-04); the defaults below are this seam's proposal.
+
+| Artifact (binary) | Built from | First-party crates linked | Default linked providers | Ships in (SEAM-19) |
+|---|---|---|---|---|
+| `nv-stx-agent` | `services/nv-stx-agent` | runtime, kernel (default), auth, identity, package, mgmt-api, console-proto, extension-api (module `provider_channel` only: the `nvpv/1` codec for provider processes such as CP-023, authentication providers and SEAM-26 adapters; SEAM-16 §3.1; the binary-content checks of INV-WS-09 still apply), metadata (`InfraCatalog`/`AdminDomain` client types only, SEAM-03 §3.2; no `tikv-client`), kms-proto (module `admin` types only, for the SCC `KmsAdmin` relay on a KMS card; SEAM-22 §3.1, OD-KMS-01; never `nv-stx-kms-core`), platform (SEAM-26 §3.1), config, telemetry, topology, net, admission, types, errors | none, ever [ARCH] (MVP §20 L1416; CPD L31; CPD §1 L45; DIST §1 L23) | Core-only package [ARCH] (MVP §3 L183) |
+| `nv-stx-helper` | bin target of `services/nv-stx-agent` (`src/bin/nv-stx-helper.rs`, SEAM-19 §3.2) | runtime, config, package, types, errors | none, ever [ARCH] (MVP §20 L1416) | Core-only package; lazily launched trusted host updater [ARCH] (ADMIN §1.1 L38), binary and units [PROPOSED] (SEAM-19 OD-DEP-04) |
+| `nv-stxctl` | `tools/nv-stxctl` | mgmt-api (`client`), identity (TLS client), config, types, errors | none | Core-only package and workstation PDK [ARCH] small CLI in the core-only package, local console and remote CLI (MVP §3 L183; MVP §3 L173) |
+| `nv-stx-lb` | `services/nv-stx-lb` | runtime, kernel (`keys`, `buffers`), extension (feature `gate` only, SEAM-16 OD-EXT-04), extension-api, rpc, mgmt-api (SCC message types and the `nv-stx.mgmt-handler.v1` `dispatch` bodies, to answer SEAM-17 §3.2.1 `ProductDispatch(S3Adapter)` for the linked CP-021), s3, auth, identity, net, transport, topology, metadata (read-only adapter trait, SEAM-03), locks (trusted-time evaluator and `TrustedTime` for SigV4 skew and presigned expiry, SEAM-06 OD-LK-08, SEAM-07 OD-S3-23), admission, kms-client, billing (request counting and counter checkpoints through kernel `resources` and CP-021 classification, SEAM-25), telemetry, config | `static`: CP-021, CP-018, CP-013, CP-015 | Data-service release |
+| `nv-stx-storage` | `services/nv-stx-storage` | runtime, kernel (all), object-io, extension, extension-api, rpc, mgmt-api (SCC message types and `dispatch` bodies, to answer SEAM-17 §3.2.1 `ProductDispatch(Authorization)`/`(Metadata)`, including SEAM-14 `internal.auz.evaluate`, for the linked CP-018 and CP-019), transport, metadata, encoded-store, locks, topology, admission, kms-client, backup, billing (lifecycle evidence capture in kernel `resources` and broker `MeterCounterSet` in `nv-stx-extension`, SEAM-25; SEAM-16 §3.25), telemetry, config, auth, identity, net | `static`: CP-014, CP-019, CP-013, CP-015, CP-016, CP-017, CP-018 (authorization re-evaluated at publication, SEAM-14 §3.8, §3.11; `static` per SEAM-16 §3.19.3); CP-009..CP-012 per OD-WS-04 (SEAM-16 OD-EXT-03 recommends `cdylib`, loaded only when selected) | Data-service release |
+| `nv-stx-kms` | `services/nv-stx-kms` | runtime, kms-core, kms-proto, identity, net, admission, telemetry, config, kernel (default) | `static`: CP-022 | KMS release |
+| `nv-stx-console` | `services/nv-stx-console` | runtime, console-proto, package, mgmt-api (incl. `dev`), auth (the console runs its own broker instance for console administrators, SEAM-14), identity, net, telemetry, config, types (feature `mint-ids` for 0x0016, 0x0017, 0x001D, the CON kinds 0x00C0-0x00CF and 0x00E8 only, §3.5), errors | none | Console release and PDK |
+| `nv-stx-verifier` | `services/nv-stx-verifier` | runtime, identity (feature `verifier`, SEAM-13 §3.2, and the `nvid/1` verifier RPC codec, §3.4), mgmt-api, net, telemetry, config, types (feature `mint-ids` for 0x0019 and 0x00E0-0x00E7 only, §3.5), errors; the verifier journal consensus library (SEAM-13 OD-ID-03, §3.14); no `nv-stx-rpc` (SEAM-08 `nvrpc/1` only) | none | Verifier release |
+| Provider processes | `providers/cp-023-admin` (`process`, [ARCH] typed dispatch across the host process boundary, CPD §1 L45), `cp-005`, `cp-006`, `cp-020`, `authn-reference` and future NVIDIA adapter providers (`process`, [PROPOSED], aligned with SEAM-16 §3.19.3) | the provider crate, runtime, provider-sdk | - | Provider packages |
+| Plugin workers | `plugins/*` | `nv-stx-plugin-sdk` (+ `-rt`, `-macros`) | - | Plugin packages [ARCH] (MKT §5 L169) |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72) |
+
+Release builds of each artifact are separate Cargo invocations (`cargo build --locked --release -p <pkg>
+--target aarch64-unknown-linux-gnu`, with `--bin nv-stx-helper` for the helper), never `--workspace`, because
+Cargo unifies features across all packages built in one invocation and would otherwise compile kernel
+`object`/`buffers` code into the core-only binaries [PROPOSED]. The helper shares the `nv-stx-agent` package
+manifest, so its own linked artifact, not the manifest, is what INV-WS-09 and CT-WS-07 check [PROPOSED].
+
+Core-only binaries and provider channels [PROPOSED]:
+
+- The card build of `nv-stxctl` never enables `nv-stx-identity/verifier`; the bootstrap-verification CLI is a
+  separate workstation artifact. `xtask dist` refuses a core-only-package build of `nv-stxctl` whose resolved
+  features include `nv-stx-identity/verifier` (CT-WS-36).
+- The agent's `nv-stx-extension-api` edge exists for the `provider_channel` module only. If the agent artifact's
+  unsafe/FFI inventory then lists first-party unsafe (for example `nv-stx-transport::buffer::raw` reached through
+  `nv-stx-extension-api` → `nv-stx-transport`), which §3.10 does not permit in core-only artifacts, the module
+  moves to `nv-stx-package`, as SEAM-16 §3.1 already provides.
+- `nv-stx-lb` links `nv-stx-extension` with feature `gate` only; `nv-stx-storage` links feature `full`. Both
+  artifacts therefore carry the `sandbox::spawn` allowlisted module (§3.10).
+
+Packaging inputs [ARCH]: `xtask dist` hands SEAM-19 only compiled executables, schemas and declared
+dependencies by digest; it never packages a checkout, a Cargo `.crate`, an `.rlib`, a mutable build command or
+a runtime package-manager fetch (PDE §5 L105; ADMIN §5.2 L196; DIST §1 L9, L23; MVP §4 L310). Console
+delivery requires no new core registry client, source compiler or permanent deployment worker on the card, and
+cards need no marketplace access, Cargo, build scripts or registry credentials (MVP §15 L1035; ADMIN §1.3 L72);
+therefore no card artifact links a registry client or compiler [PROPOSED].
+
+### 3.7 Root workspace manifest
+
+Every setting in this sketch is [PROPOSED] unless its comment cites the architecture.
+
+```toml
+# Cargo.toml (workspace root) - sketch; exact third-party versions are pinned at M0 (OD-WS-01, §3.14)
+[workspace]
+resolver = "3"
+members = [            # explicit list: adding a crate is a reviewed root change (§13)
+  "crates/nv-stx-errors", "crates/nv-stx-types", "crates/nv-stx-format", "crates/nv-stx-rpc",
+  "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto", "crates/nv-stx-mgmt-api",
+  "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
+  "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
+  "crates/nv-stx-transport", "crates/nv-stx-topology", "crates/nv-stx-net", "crates/nv-stx-identity",
+  "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission",
+  "crates/nv-stx-extension-api", "crates/nv-stx-package", "crates/nv-stx-backup", "crates/nv-stx-platform",
+  "crates/nv-stx-provider-sdk", "crates/nv-stx-nvidia-sys", "crates/nv-stx-nvidia", "crates/nv-stx-kernel",
+  "crates/nv-stx-object-io", "crates/nv-stx-extension", "crates/nv-stx-runtime", "crates/nv-stx-kms-core",
+  "crates/nv-stx-plugin-sdk", "crates/nv-stx-plugin-sdk-rt", "crates/nv-stx-plugin-sdk-macros",
+  "crates/nv-stx-testkit",
+  "services/nv-stx-agent", "services/nv-stx-lb", "services/nv-stx-storage", "services/nv-stx-kms",
+  "services/nv-stx-console", "services/nv-stx-verifier",
+  # providers are added as their workstreams start (DEV-0: 013, 014, 018, 019, 021, 023)
+  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask",
+  "tests/scenarios",
+]
+exclude = ["plugins", "fuzz"]          # nested workspaces (OD-WS-05; cargo-fuzz needs nightly)
+
+[workspace.package]
+version      = "0.1.0"                 # internal crates share one version; SDK crates override (§5)
+edition      = "2024"
+rust-version = "1.NN"                  # equal to rust-toolchain.toml (OD-WS-01)
+publish      = false
+
+[workspace.dependencies]
+nv-stx-errors = { path = "crates/nv-stx-errors", version = "=0.1.0" }
+nv-stx-types  = { path = "crates/nv-stx-types",  version = "=0.1.0" }
+# ... one line per first-party crate ...
+# security-critical third-party crates use exact "=" pins so `cargo update` cannot move them silently:
+aws-lc-rs    = { version = "=<M0>", default-features = false }   # MVP §10 L720
+rustls       = { version = "=<M0>", default-features = false }   # aws-lc-rs provider only (§3.14)
+tikv-client  = { version = "=<M0>" }                              # MVP §6 L395; CP-019 only
+cryptoki     = { version = "=<M0, >= 0.12.1>" }                   # MVP §10 L734; CP-022 only
+tokio        = { version = "1", default-features = false }
+serde        = { version = "1", features = ["derive"] }
+thiserror    = "2"
+tracing      = "0.1"
+
+[workspace.lints.rust]
+unsafe_code            = "deny"        # crate roots add #![forbid(unsafe_code)] unless allowlisted (§3.10)
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms       = { level = "deny", priority = -1 }
+unreachable_pub        = "warn"
+unused_must_use        = "deny"
+unexpected_cfgs        = { level = "deny", check-cfg = ["cfg(fuzzing)"] }   # set by cargo-fuzz for fuzz/ targets
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks    = "deny"   # every unsafe block has // SAFETY: (MVP §4 L292)
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc            = "deny"
+unwrap_used                   = "deny"   # allowed in tests via clippy.toml
+expect_used                   = "deny"
+panic                         = "deny"
+todo                          = "deny"
+unimplemented                 = "deny"
+dbg_macro                     = "deny"
+print_stdout                  = "deny"   # libraries log through nv-stx-telemetry; tools allow locally
+print_stderr                  = "deny"
+await_holding_lock            = "deny"
+mem_forget                    = "deny"
+large_futures                 = "warn"
+
+[profile.dev]
+opt-level = 0
+debug     = "full"
+panic     = "unwind"
+[profile.dev.package."*"]
+opt-level = 2                          # third-party crates (crypto, codecs) stay usable in card debug builds
+
+[profile.release]
+opt-level        = 3
+lto              = "thin"
+codegen-units    = 1                   # determinism and size; measured in M0
+debug            = "full"              # extracted to .debug files by xtask dist (§3.16)
+strip            = "none"
+panic            = "unwind"            # policy in §3.12 (OD-WS-07)
+overflow-checks  = true                # untrusted lengths; cost measured in M0 (OD-WS-13)
+incremental      = false
+
+[profile.bench]
+inherits = "release"
+```
+
+Every member manifest uses `version.workspace = true` (except SDK crates, §5), `edition.workspace = true`,
+`rust-version.workspace = true`, `[lints] workspace = true` and `[package.metadata.nv-stx]` [PROPOSED].
+`[patch]` sections, git dependencies and path dependencies outside the repository are forbidden in the root
+and nested workspaces [PROPOSED].
+
+### 3.8 Crate metadata and seam tags
+
+Every crate declares (brief section 4 convention, extended here) [PROPOSED]:
+
+```toml
+# crates/nv-stx-metadata/Cargo.toml
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-03"]                  # must be [] for services, providers, plugins, tools and nv-stx-kernel (§3.2); they list the seams they implement in seams-consumed
+seams-consumed = ["SEAM-02", "SEAM-20"]
+layer          = "contract"                   # base|codec|contract|native|kernel|engine|provider|plugin-sdk|plugin|service|tool|test
+role           = "library"                    # library|service|provider|plugin|tool|proc-macro|test-harness|build-tool
+unsafe-policy  = "forbid"                     # forbid|restricted|native
+unsafe-modules = []                           # required and non-empty when restricted; must match unsafe-allowlist.toml
+targets        = ["portable"]                 # card|portable|ws
+owner          = "identity-metadata"          # CPD §5 workstream
+# providers and plugins only:
+# cp        = "CP-019"
+# link-mode = "static"                        # static|cdylib|process (OD-WS-04)
+```
+
+```rust
+// tools/xtask/src/metadata.rs - deserialised from `cargo metadata`; unknown keys are rejected
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NvStxCrateMetadata {
+    pub seams_owned: Vec<SeamId>,          // "SEAM-NN", must exist in schemas/workspace/seam-catalogue.toml
+    pub seams_consumed: Vec<SeamId>,
+    pub layer: Layer,
+    pub role: Role,
+    pub unsafe_policy: UnsafePolicy,
+    #[serde(default)] pub unsafe_modules: Vec<String>,
+    pub targets: Vec<TargetClass>,
+    pub owner: Workstream,                 // framework|processing|backup|observability|codecs|
+                                           // storage-transport|identity-metadata|protocol-key|admin-billing (§3.2)
+    #[serde(default)] pub cp: Option<CpId>,          // "CP-001".."CP-023"
+    #[serde(default)] pub link_mode: Option<LinkMode>,
+}
+pub enum Layer { Base, Codec, Contract, Native, Kernel, Engine, Provider, PluginSdk, Plugin, Service, Tool, Test }
+pub enum UnsafePolicy { Forbid, Restricted, Native }
+pub enum TargetClass { Card, Portable, Ws }
+pub enum LinkMode { Static, Cdylib, Process }
+```
+
+Version constant in every owning crate [PROPOSED, brief §4]:
+
+```rust
+/// Version of the seam document this crate implements (PLANS/architecture/seams/SEAM-03-metadata-store.md).
+pub const SEAM_VERSION: &str = "0.1";
+// A crate owning two seams (nv-stx-package) keeps the brief §4 constant for the first seam in its
+// `seams-owned` list and additionally lists every owned seam:
+pub const SEAM_VERSIONS: &[(&str, &str)] = &[("SEAM-16", "0.1"), ("SEAM-19", "0.1")];
+```
+
+Enforcement-point comment, one line, grep-able [PROPOSED, brief §4]:
+
+```rust
+// SEAM-03 INV-MD-04: namespace prefix derived from authenticated context, never from the request
+```
+
+Regex checked by `cargo xtask check-seams`: `//\s*SEAM-(\d{2})\s+INV-([A-Z0-9]+)-(\d{2}):\s+\S` (the code
+class admits digits because SEAM-07's code is `S3`; CT-WS-34). The seam number and code must agree with the
+catalogue, and the invariant ID must exist (and not be "Retired") in the seam document. `check-seams` also
+rejects a non-empty `seams-owned` on a crate whose `role` is `service`, `provider`, `plugin` or `tool`, or on
+`nv-stx-kernel`; the `build-tool` and `test-harness` packages (`xtask`, `nv-stx-scenarios`,
+`nv-stx-testkit`) carry SEAM-01 as §3.2 lists [PROPOSED]. Conformance tests are named `ct_<code>_<nn>_<slug>` (for example
+`ct_ws_07_core_binaries_exclude_providers`) and their evidence records carry the CT ID [PROPOSED].
+
+`schemas/workspace/seam-catalogue.toml` [PROPOSED]:
+
+```toml
+[[seam]]
+id      = "SEAM-01"
+slug    = "workspace-crates"
+code    = "WS"
+version = "0.1"
+doc     = "PLANS/architecture/seams/SEAM-01-workspace-crates.md"
+skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
+# ... SEAM-02 .. SEAM-26, append-only
+```
+
+### 3.9 Feature flag policy
+
+| Rule | Tag |
+|---|---|
+| Features are additive; enabling a feature never removes a check or changes a security outcome | [PROPOSED] |
+| Development mode is a runtime, card-local state of one artifact format, never a Cargo feature; signature status is an admission policy | [ARCH] (DIST §1 L17; PDE §5 L107; MVP §23 L1748) |
+| Forbidden feature names anywhere: `insecure*`, `no-verify*`, `skip-*`, `allow-unsigned*`, `dev-mode`, `disable-auth*`, `fake-*` | [PROPOSED] |
+| `test-doubles`: deterministic doubles and test adapters, only reachable through `[dev-dependencies]`; never in a release artifact's resolved feature set; a test adapter is never named or labelled a TEE and claims no confidential assurance | [ARCH] doubles confined to unit fixtures (MKT §11 L553; MKT §9 L418; CPD §5 L187), test adapters not labelled TEEs (MVP §4 L349), [PROPOSED] mechanism |
+| `hazmat`, `deterministic-rng` and test-vector modes of crypto crates are never enabled in release graphs; zeroisation features are enabled and verified; randomness is OS-backed | [ARCH] (MVP §10 L724) |
+| `rustcrypto-pqc` (RustCrypto `ml-kem`/`ml-dsa` behind the optional provider interface) is default off and is not a prerequisite of the default `aws-lc-rs` path; it may enter a release graph only after production admission evidence for the exact release: conformance vectors, side-channel/constant-time evaluation and independent security review | [ARCH] (MVP §10 L724); KMS crypto/PQ protocol is a CP-022 responsibility within the KMS boundary, while root custody policy and key-release authority stay on the kernel side [ARCH] (MVP §20 L1477), so the feature lives in `nv-stx-cp-022-kms-adapters` only [PROPOSED] (SEAM-22 OD-KMS-19 (b)) |
+| No confidential-runtime, TEE, GPU or freshness-witness feature is enabled by default, or required, in a baseline artifact | [ARCH] (CONF §1.1 L42; CONF §1.3 L74) |
+| `mint*` features are enabled only on the dependency edges that the per-feature allowlist `layers.toml` `[mint]` grants (§3.5): `nv-stx-types/mint-context` by `nv-stx-kernel` only; `nv-stx-types/mint-ids` by `nv-stx-kernel`, `services/nv-stx-verifier` (0x0019 and 0x00E0-0x00E7 only) and `services/nv-stx-console` (0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8 only), never by `nv-stx-metadata`, CP-019 or a provider; every other `mint` feature (capabilities, buffer leases, fencing tokens) by `nv-stx-kernel` only | [PROPOSED]; matches SEAM-02 INV-DM-32 and applies SEAM-02 OD-DM-17 default (c), the per-kind allowlist |
+| `nv-stx-identity` feature `verifier` (evidence parsing, reference evaluation) is enabled only by `services/nv-stx-verifier` and the workstation bootstrap-verification artifact, never by the card build of `nv-stxctl` or by a data service | [PROPOSED] (SEAM-13 §3.2; §3.6) |
+| `nv-stx-extension` features `gate` (nv-stx-lb) and `full` (nv-stx-storage) | [PROPOSED] (SEAM-16 OD-EXT-04) |
+| Kernel features `object`, `keys`, `buffers` (§3.5) | [PROPOSED] |
+| Service features `provider-cp-NNN` enable statically linked providers (optional dependencies) | [PROPOSED] |
+| `nv-stx-nvidia-sys` has no vendor feature: it carries checked-in bindgen output and a loader, never compiles the shim and needs no vendor headers. The shim `.so` is built by its own CMake build and loaded at run time from an admitted, digest-verified artifact (SEAM-10 OD-FFI-01, OD-FFI-18; OD-WS-18). When the shim is absent or rejected, every capability reports unavailable, never success, and lb/storage still start for raw storage | [PROPOSED]; never fake success [ARCH] (PDE §2 L45); core package carries no DOCA runtime [ARCH] (MVP §3 L183); signed-manifest loading, never tenant `dlopen` [ARCH] (MVP §20 L1448) |
+| `nv-stx-mgmt-api` feature `client` adds the HTTP client; feature `dev` adds `/dev/v1` types | [PROPOSED] |
+
+### 3.10 `unsafe` policy
+
+Ordinary plugin author code uses `#![forbid(unsafe_code)]` by default [ARCH] (MVP §4 L300; MKT §5 L178;
+CPD L19; PDE §5 L103; PCFG §7 L193); ordinary first-party library crates do too [PROPOSED]. Every `unsafe`
+block carries a reviewed `// SAFETY:` comment recording ownership, bounds, aliasing and lifetime [ARCH]
+(MVP §4 L292). Unsafe and FFI live only in system-qualified platform/native adapters and audited SDK ABI shims
+[ARCH] (MKT §5 L180; PCFG §7 L193; DIST §1 L13). Any other exception is explicit, bounded and independently
+system-qualified with dependency, ownership/lifetime and fault evidence, and no tenant installation, bucket
+binding or bucket setting can grant it [ARCH] (MKT §5 L180; CPD L19; CPD §6 L242). The crate-level lint does
+not cover transitive dependencies, so the dependency/build graph, proc macros, build scripts, native
+dependencies and generated code are audited through the per-artifact inventory [ARCH] (DIST §1 L13; MKT §5
+L180).
+
+`schemas/workspace/unsafe-allowlist.toml` [PROPOSED]:
+
+```toml
+# qualification names the evidence the owning seam requires (sanitizers, fuzzing, panic/exception
+# boundary tests for native code, MVP §4 L294); reviewer is a role, never a person
+crate = [
+  { name = "nv-stx-nvidia-sys",    policy = "native",     modules = ["*"],              owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
+  { name = "nv-stx-nvidia",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
+  { name = "nv-stx-transport",     policy = "restricted", modules = ["buffer::raw"],    owner-seam = "SEAM-09", qualification = "CT-TR-*" },
+  # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04):
+  { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
+  # removed when SEAM-15 OD-KEY-07 (b) moves secret_memory into nv-stx-secret-mem:
+  { name = "nv-stx-kms-core",      policy = "restricted", modules = ["secret_memory"],  owner-seam = "SEAM-22", qualification = "CT-KMS-*" },
+  # only if SEAM-15 OD-KEY-07 (b) is confirmed; nv-stx-kms-client itself stays forbid:
+  { name = "nv-stx-secret-mem",    policy = "restricted", modules = ["arena"],          owner-seam = "SEAM-15", qualification = "CT-KEY-*, CT-KMS-*" },
+  { name = "nv-stx-plugin-sdk-rt", policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
+  # the single `unsafe impl RegistrableMemory` (SEAM-10 §3.1, §3.15):
+  { name = "nv-stx-cp-015-nvidia-transport", policy = "restricted", modules = ["native_mem"], owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
+  # only if OD-WS-04 / OD-EXT-03 selects cdylib:
+  { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
+]
+```
+
+Rules [PROPOSED]: a `restricted` crate sets
+`#![deny(unsafe_code)]` at the root and `#[allow(unsafe_code)]` only on the listed modules; providers are
+`forbid` at M0 and an exception needs an allowlist entry, the owning seam's review and qualification
+evidence; the one provider exception at M0 is CP-015's `native_mem` module, which holds the single
+`unsafe impl RegistrableMemory` that SEAM-10 requires (the orphan rule forbids implementing SEAM-10's
+`unsafe trait` directly on the SEAM-09 allocation type, SEAM-10 §3.1, §3.15); `unsafe` in first-party code of
+the core-only artifacts (`nv-stx-agent`, `nv-stx-helper`, `nv-stxctl`) is not permitted. `xtask dist` emits an unsafe/FFI inventory per artifact (first-party allowlisted modules plus
+third-party crates containing `unsafe` or `links`, naming each native library they build or load, for example
+AWS-LC under `aws-lc-rs` and the vendor PKCS#11 module under `cryptoki`), feeding the dependency/unsafe
+inventories required by MVP §4 L314 and MKT §13 L661; production rejects undeclared unsafe/FFI (MKT §17 L741).
+
+### 3.11 Lints and formatting
+
+| File | Content | Tag |
+|---|---|---|
+| `[workspace.lints]` | §3.7 | [PROPOSED] |
+| `clippy.toml` | `allow-unwrap-in-tests = true`, `allow-expect-in-tests = true`, `allow-panic-in-tests = true`; `disallowed-methods`: `std::time::SystemTime::now` ("SEAM-06: use the trusted time source"), `std::process::exit` ("services exit through nv-stx-runtime"), `rand::thread_rng` ("use OS-backed CSPRNG via aws-lc-rs", MVP §10 L724) | [PROPOSED] |
+| `rustfmt.toml` | `edition = "2024"`, `max_width = 100`, `newline_style = "Unix"` | [PROPOSED] |
+| Codec crates (L1, `nv-stx-s3`) crate root | `#![deny(clippy::indexing_slicing, clippy::cast_possible_truncation, clippy::arithmetic_side_effects)]`: parsers of untrusted bytes must not panic | [PROPOSED] |
+| Tools and xtask | may `#![allow(clippy::print_stdout, clippy::print_stderr)]` | [PROPOSED] |
+
+The repository's existing `/test` command already runs `cargo fmt --all -- --check`, `cargo clippy --workspace
+--all-targets -- -D warnings` and `cargo test --workspace --lib`; this seam keeps those commands valid [PROPOSED].
+
+### 3.12 Panic policy
+
+No Rust panic may unwind into native code, and no C++ exception may cross the ABI; `catch_unwind` is used
+only where unwinding and safe recovery are supported, otherwise qualified fail-stop applies; error
+translation never publishes success or reclaims device-owned buffers [ARCH] (MVP §4 L292). Native providers
+and helpers inherit these unsafe invariants, declared vendor-FFI error/exception translation, an explicit Rust
+panic policy and the DMA-safe fail-stop contract, tested with boundary failure injection [ARCH] (MKT §9 L432;
+CPD §6 L242; CHECK L88). Workspace mechanism [PROPOSED] (OD-WS-07):
+
+- One profile (`panic = "unwind"`) for every artifact. `nv-stx-runtime::install_panic_policy(Policy)` is
+  the only panic hook installer in service and provider binaries; plugin workers receive the equivalent
+  aborting hook from `nv-stx-plugin-sdk-rt`, because the SDK depends on no internal crate (OD-WS-06).
+- `Policy::Service`: a panic inside a request task is contained by the runtime and becomes a SEAM-20
+  internal error with no success response; a panic while a thread-local **fail-stop scope** is active
+  (`kernel::publication` decisions, buffer broker and DMA bookkeeping, FFI callback trampolines) calls
+  `std::process::abort()` from the hook before any unwinding.
+- `Policy::Worker` (provider worker processes; plugin workers get the same behaviour from `nv-stx-plugin-sdk-rt`): every panic aborts;
+  the supervisor restarts the process and the broker still fences outstanding grants and DMA [ARCH]
+  (MKT §5 L188).
+
+```rust
+// crates/nv-stx-runtime/src/panic.rs (sketch)
+pub enum Policy { Service, Worker }
+pub fn install_panic_policy(policy: Policy);
+/// Marks the current thread as fail-stop until the guard drops.
+pub fn fail_stop_scope(reason: &'static str) -> FailStopGuard;
+```
+
+### 3.13 Async and trait style
+
+| Rule | Tag |
+|---|---|
+| Contract traits declare `fn op(&self, ...) -> impl Future<Output = Result<T, E>> + Send` so futures are `Send` | [PROPOSED] |
+| Runtime selection at service initialisation uses one boxed adapter per trait (`Dyn<Trait>` with `BoxFuture`) per operation; data-path byte loops use generics or batch methods, never per-byte or per-chunk dynamic dispatch | [ARCH] choose at initialisation, avoid per-byte virtual dispatch (MVP §4 L343), [PROPOSED] mechanism |
+| Rust trait objects never cross an unmatched binary build | [ARCH] (MVP §4 L304) |
+| `tokio` is the only async runtime in shipped artifacts; L0-L1 crates are runtime-agnostic | [PROPOSED] (OD-WS-11) |
+| Library crates return typed errors (`thiserror`) convertible to `nv_stx_errors::Error`; `anyhow` only in tools, xtask and tests | [PROPOSED] |
+| Libraries never install a global tracing subscriber; only `nv-stx-runtime` does | [PROPOSED] |
+
+### 3.14 Third-party dependency policy
+
+| Dependency | Allowed in (direct dependents) | Tag and source |
+|---|---|---|
+| `aws-lc-rs` | `nv-stx-identity`, `nv-stx-package`, `nv-stx-transport`, `nv-stx-kms-core`, `nv-stx-kms-client`, CP-011, CP-021, CP-022 | [ARCH] default provider (MVP §10 L720; MVP §22 L1646), [PROPOSED] list |
+| `aws-lc-rs` native build (AWS-LC through FFI, its `-sys` crate's build script) | Wherever `aws-lc-rs` is allowed; listed in `dependency-policy.toml` `[build-scripts]` and in each artifact's unsafe/FFI inventory; the C toolchain it needs on both builders is qualified in M0 | [ARCH] Rust-owned integration with a native build dependency (MVP §10 L722; CONF §7 L320), [PROPOSED] handling |
+| `rustls` (aws-lc-rs provider only) | `nv-stx-identity`, `nv-stx-transport`, `nv-stx-net`, `nv-stx-kms-client`, `nv-stx-kms-core`, `nv-stx-mgmt-api` (`client`) | [ARCH] `rustls` with the `aws-lc-rs` provider for the KMS (MVP §10 L720-L722; CONF §7 L320), [PROPOSED] list |
+| `openssl`, `openssl-sys`, `native-tls` | nowhere | [PROPOSED] single crypto provider |
+| `ring` | nowhere in release graphs, unless OD-WS-15 records an exception | [PROPOSED] |
+| BlueField PKA libraries | No crate depends on PKA for ML-KEM/ML-DSA; PQC is qualified on the Arm CPUs | [ARCH] (MVP §10 L691) |
+| `tikv-client` (exact pin) | CP-019 only | [ARCH] pin in M0 and qualification through M0-M3 (MVP §6 L395; CPD §4 L159; MKT §9 L432), [PROPOSED] confinement |
+| KMS consensus/state-store library (selected at M0) | `nv-stx-kms-core` and `services/nv-stx-verifier` only, as separate store instances with separate keys (SEAM-13 OD-ID-03) | [ARCH] maintained implementation selected at M0, no bespoke consensus (MVP §10 L676; MVP §23 L1682), [PROPOSED] confinement; sharing the library never shares state or key custody, which stay separate from admission [ARCH] (MVP §3 L169) |
+| `cryptoki` (`>= 0.12.1`) | CP-022 only | [ARCH] version floor and fresh advisory review at release (MVP §10 L734; CHECK L248), [PROPOSED] confinement |
+| `ml-kem`, `ml-dsa` | `nv-stx-cp-022-kms-adapters` behind its `rustcrypto-pqc` feature (default off) | [ARCH] optional provider interface, admission evidence (MVP §10 L724); KMS crypto/PQ protocol in CP-022 (MVP §20 L1477); [PROPOSED] placement (SEAM-22 OD-KMS-19 (b)) |
+| `nv-stx-nvidia-sys` | `nv-stx-nvidia` only | [ARCH] small isolated adapter (MVP §1 L10; MVP §4 L292), [PROPOSED] crate chain |
+| `nv-stx-nvidia` | CP-010, CP-011, CP-012, CP-015 (and future NVI adapter providers, each added by name), exactly the `layers.toml` `[native-providers]` list (§3.3); device contexts owned by CP-015 per SEAM-10 OD-FFI-17 | [PROPOSED] |
+| `nv-stx-kms-core` | `nv-stx-kms`; and `nv-stx-cp-022-kms-adapters`, module `custody` only, exactly the `layers.toml` `[kms-providers]` list (§3.3) | [ARCH] KMS server and adapter code only inside the KMS boundary (MVP §4 L290; MVP §20 L1477), [PROPOSED] confinement |
+| `libloading` (or `libc::dlopen`) | `nv-stx-nvidia-sys` loader (SEAM-10 OD-FFI-01) and `nv-stx-extension`, the latter only if OD-WS-04 selects `cdylib` | [PROPOSED]; load only an admitted, digest-verified artifact through a signed compatibility manifest, never arbitrary tenant `dlopen` [ARCH] (MVP §20 L1448) |
+| `nv-stx-testkit`, `nv-stx-provider-sdk/test-doubles` | `[dev-dependencies]` only | [PROPOSED] |
+
+`deny.toml` sketch [PROPOSED]:
+
+```toml
+[graph]
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+[advisories]
+version = 2
+yanked  = "deny"
+ignore  = []        # each entry needs evidence/advisories/<RUSTSEC-ID>.md with disposition and expiry
+
+[licenses]
+version = 2
+allow   = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]  # M0 legal review
+# exceptions = [{ crate = "aws-lc-sys", allow = ["OpenSSL"] }]   # confirm the exact SPDX expression at M0
+
+[bans]
+wildcards          = "deny"
+multiple-versions  = "warn"
+deny = [
+  { crate = "openssl" }, { crate = "openssl-sys" }, { crate = "native-tls" },
+  { crate = "ring", reason = "single crypto provider aws-lc-rs (MVP §10 L720); OD-WS-15" },
+  { crate = "tikv-client", wrappers = ["nv-stx-cp-019-tikv-metadata"] },
+  { crate = "cryptoki",    wrappers = ["nv-stx-cp-022-kms-adapters"] },
+  { crate = "ml-kem",      wrappers = ["nv-stx-cp-022-kms-adapters"] },   # feature rustcrypto-pqc only
+  { crate = "ml-dsa",      wrappers = ["nv-stx-cp-022-kms-adapters"] },
+  { crate = "nv-stx-nvidia-sys", wrappers = ["nv-stx-nvidia"] },
+  { crate = "nv-stx-kms-core",   wrappers = ["nv-stx-kms", "nv-stx-cp-022-kms-adapters"] },   # CP-022: [kms-providers], module custody only
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"
+```
+
+Supply-chain rules [PROPOSED unless tagged]:
+
+- New third-party crate versions must be at least 14 days old when adopted, matching the repository's
+  existing quarantine rule (`.claude/commands/dependabot-safe-update.md`).
+- Dependencies and native libraries are pinned with an SBOM and advisory checks [ARCH] (MVP §10 L724);
+  `xtask dist` emits a CycloneDX SBOM per artifact (SPDX/CycloneDX named in MKT §13 L661).
+- Build scripts and proc macros are allowlisted in `schemas/workspace/dependency-policy.toml`
+  (`[build-scripts]`, `[proc-macros]`); among first-party crates only `nv-stx-nvidia-sys` has a `build.rs`,
+  and it only compiles the SEAM-10 layout probe used by tests (no vendor headers, no shim build).
+  A new build-script or proc-macro dependency needs review [PROPOSED]; build scripts run isolated, budgeted,
+  with explicit mounts and no credentials [ARCH] (PDE §5 L105).
+- A signature or SBOM alone is not provenance; the admitted builder's source, locked-dependency and
+  toolchain evidence is required [ARCH] (MKT §13 L661); the build record (§3.16) carries it.
+- Release records for vendor and native dependencies (NVIDIA headers and libraries, AWS-LC, PKCS#11 modules)
+  reference immutable versions or commits; moving branches are discovery references only [ARCH] (NVI §1 L13).
+  `deny.toml` `unknown-git = "deny"` enforces this for Rust crates; the shim's vendor pins (SEAM-10) do for
+  native code [PROPOSED].
+
+### 3.15 Toolchain, target and platforms
+
+```toml
+# rust-toolchain.toml (root, plugins/ and nv-stx-plugin templates carry the same pin)
+[toolchain]
+channel    = "1.NN.P"              # exact stable release chosen at M0 (OD-WS-01)
+profile    = "minimal"
+components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
+targets    = ["aarch64-unknown-linux-gnu"]
+```
+
+| Item | Value | Tag |
+|---|---|---|
+| Card target triple | `aarch64-unknown-linux-gnu` for every service, provider and plugin executable | [ARCH] single native ARM64 Linux target (MVP §3 L240; CPD L19; MKT §5 L169), triple from brief §3 |
+| glibc floor | Binaries require at most GLIBC 2.35 (the dev card: Ubuntu 22.04.5, kernel 5.15.0-1065-bluefield, glibc 2.35, brief §6) | [PROPOSED]; BF4 and production OS floor qualified in M0 (OD-WS-02) |
+| CPU baseline | The target's default feature set, no `-C target-cpu`; extra features only after both BF3 (16 × Cortex-A78AE on the dev card) and the selected BF4 SKU qualify them; verify with `rustc --print cfg --target aarch64-unknown-linux-gnu`. Crypto instructions are not assumed in the baseline: the dev card is a crypto-enabled SKU, but any library that uses them must detect them at run time, which is qualified in M0 | [ARCH] pin target CPU features; device capability differences are qualification metadata, not alternative targets; packages declare and cards enforce exact CPU features (DIST §1 L17; ADMIN §1.3 L72; MVP §3 L254), [PROPOSED] values |
+| Toolchain observed on the authoring workstation | `rustc 1.95.0 (2026-04-14)` on 31 October 2026; informational only, not the pin | fact |
+| Edition | 2024 for every crate | [PROPOSED] |
+| On-card toolchain | None; the card never runs Cargo, rustc or a build hook | [ARCH] (MVP §4 L310; PCFG §7 L195; ADMIN §1.3 L72) |
+| Workstation tier 1 (check, clippy, unit tests, tools) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`; Linux-only modules are `#[cfg(target_os = "linux")]` and report unsupported elsewhere | [PROPOSED]; workstations may be any supported architecture, and host-side helpers and tests are not another service deployment platform [ARCH] (MVP §3 L240; PDE §1 L13; MKT §11 L551) |
+| Console and verifier production platform | `aarch64-unknown-linux-gnu` | [PROPOSED] (OD-WS-09); "all server services on Arm" (MVP §22 L1592) |
+| Portable codecs | `nv-stx-types`, `-format`, `-metadata` key codec, `-rpc`, `-kms-proto`, `-console-proto`, `-backup` manifest produce identical bytes on aarch64 and x86_64 | [ARCH] formats preserved across Arm64 and x86_64 (CONF §7 L316) |
+
+### 3.16 Off-card build pipeline
+
+Compilation happens off card on a supported workstation or build host (x86 cross build or ARM64 machine);
+both produce the same declared ARM64 payload; builds pin toolchain, `Cargo.lock`, CPU baseline, Linux/BSP
+ABI, SDK/protocol and native dependencies [ARCH] (PDE §1 L13; PDE §5 L105; DIST §2 L27).
+
+Builders [PROPOSED]: `builder-jammy-aarch64` (native Ubuntu 22.04 arm64) and `builder-jammy-x86_64-cross`
+(Ubuntu 22.04 with `gcc-aarch64-linux-gnu` and the jammy arm64 cross libc, glibc 2.35). Rust builds on either
+need no NVIDIA headers or libraries (§3.9). The separate CMake build of `native/nvidia-shim` (SEAM-10) runs on
+the native aarch64 builder with the pinned vendor headers matching the card (DOCA 3.0.0058 on the dev card);
+its exact vendor packages and their availability on the builder are qualified in M0, and it emits its own
+build record with the `native_sdk` field filled. The C toolchain that `aws-lc-rs` needs for AWS-LC is
+qualified on both builders in M0.
+
+```toml
+# .cargo/config.toml
+[alias]
+xtask = "run --locked --package xtask --"
+
+[target.aarch64-unknown-linux-gnu]
+linker    = "aarch64-linux-gnu-gcc"          # triplet name expected on both builder images; verify in M0
+rustflags = [
+  "-C", "force-frame-pointers=yes",           # perf is present on the card; cost measured in M0
+  "-C", "link-arg=-Wl,--build-id=sha1",       # symbol matching by build-id
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+]
+```
+
+(`RUSTFLAGS` in the environment overrides these; `xtask dist` passes `--config` overrides instead and
+never sets `RUSTFLAGS` [PROPOSED].)
+
+```mermaid
+sequenceDiagram
+  participant Dev as Workstation (edit, unit tests)
+  participant B as Off-card builder
+  participant X as cargo xtask dist
+  participant P as SEAM-19 packaging / PDK D/builds
+  participant C as Card (nv-stx-agent)
+  Dev->>B: source revision (clean tree)
+  B->>B: cargo fetch --locked (vendored mirror), then network off
+  B->>X: dist -p nv-stx-agent --target aarch64-unknown-linux-gnu
+  X->>X: check-layers, check-seams, check-unsafe, cargo deny, release-feature audit
+  X->>X: cargo build --locked --offline --release -p <pkg>
+  X->>X: ELF checks (AArch64, GLIBC <= 2.35, NEEDED allowlist, build-id)
+  X->>X: objcopy --only-keep-debug -> .build-id/xx/yyyy.debug; strip; SBOM; unsafe inventory
+  X-->>P: binary + debug file + build-record.v1.json
+  P->>C: signed (production) or unsigned (dev mode) package via console channel
+  C-->>Dev: /v1 build info equals build record (CT-WS-09)
+```
+
+Build record `schemas/workspace/build-record.v1.schema.json` [PROPOSED]; SEAM-19 binds it into the bundle
+fields of DIST §2 L29-L35:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | string | `nv-stx.workspace.build-record.v1` |
+| `artifact`, `package`, `version` | string | Binary name, Cargo package, package version |
+| `profile` | `"release"` \| `"dev"` | Debug and optimized builds are reported separately [ARCH] (PDE §5 L111) |
+| `target` | string | `aarch64-unknown-linux-gnu` |
+| `cpu_baseline` | string | Feature set string from `rustc --print cfg` |
+| `features` | string[] | Resolved features of the artifact package |
+| `source.revision`, `source.dirty` | string, bool | Git commit; `dirty = true` is rejected for release |
+| `source.tree_sha256` | hex | Digest of the tracked source tree |
+| `lockfile_sha256` | hex | Digest of `Cargo.lock` |
+| `toolchain.rustc`, `toolchain.cargo`, `toolchain.host`, `toolchain.linker` | string | Full `rustc -vV` output; `cargo -V` output; host triple; first line of the linker's `--version` |
+| `builder.image`, `builder.network`, `builder.kind` | string | Builder image digest; `offline` required (after the locked fetch); `native-aarch64` or `x86_64-cross` |
+| `native_sdk` | object \| null | Shim artifacts only (SEAM-10): e.g. `{ "doca": "3.0.0058", "headers_sha256": "..." }`; `null` for Rust artifacts |
+| `binary.sha256`, `binary.size_bytes`, `binary.build_id` | hex, u64, hex | Stripped executable identity |
+| `binary.elf_machine`, `binary.glibc_max`, `binary.needed` | string, string, string[] | ELF checks |
+| `debug.path`, `debug.sha256` | string, hex | `.build-id/<2>/<38>.debug` layout used by GDB/LLDB |
+| `sbom.sha256`, `unsafe_inventory.sha256` | hex | Inventories (§3.10, §3.14) |
+| `checks` | map string → `pass`/`fail` | Results of every xtask gate |
+
+Binaries embed `NV_STX_SOURCE_REVISION`, `NV_STX_BUILD_PROFILE`, `NV_STX_LOCK_SHA256` and
+`NV_STX_TOOLCHAIN` through `option_env!` set by `xtask dist` (no `build.rs`); `nv-stx-agent` reports them
+with the core version/build that the node status, `/v1/health` and `/v1/readiness` APIs already expose
+[ARCH] exposure (COV §3 L85), [PROPOSED] mechanism.
+
+Scope of provenance [ARCH]: every card artifact, including qualified native/RDMA providers and remote plugin
+workers, carries Rust source/build provenance (MVP §18 L1362). Cross-compilation and the ARM64 builder must
+produce the same declared ARM64 payload (PDE §5 L105): same target, CPU baseline, glibc maximum, `NEEDED` set,
+features and dependency closure; byte-identical binaries across builder kinds are not required [PROPOSED]
+(CT-WS-29). `nv-stx-plugin pack` reuses this logic, so the SDK generates release digests, defaults and
+evidence wherever possible [ARCH] (MKT §9 L491; MKT §11 L543), [PROPOSED] reuse.
+
+### 3.17 Generated code
+
+Clients and CLI bindings are generated from the OpenAPI specification [ARCH] (ADMIN §3 L95); SDK interfaces
+are generated [ARCH] (MVP §4 L300; MKT §11 L592). Workspace rule [PROPOSED] (OD-WS-12): generated Rust is
+committed under `src/generated/` with a header naming generator, generator version and source-schema
+SHA-256; `cargo xtask codegen` regenerates and `cargo xtask codegen --check` fails on drift; schema-derived
+code is not generated in `build.rs`. SEAM-10 runs a pinned `bindgen` over the shim header and commits its
+output in `nv-stx-nvidia-sys` under the same `--check` rule.
+
+Generated outputs the architecture requires [ARCH], with their generator owner:
+
+| Output | Requirement | Owner seam |
+|---|---|---|
+| Management clients and `nv-stxctl` bindings from the OpenAPI document; CLI parity and generated management SDKs published in M1 | ADMIN §3 L95; MKT §9 L304 | SEAM-17 |
+| CLI and generated-client coverage as part of acceptance; API-COVERAGE verified against OpenAPI, RPC/provider schemas and the local tooling machine contract, with generated SDK/CLI/UI consumers using those same interfaces | ADMIN §8 L245; ADMIN §10 L374; CPD §6 L244 | SEAM-17 (`xtask coverage-check`) |
+| SDK interfaces for `ExtensionHost`/broker/jobs; generated RPC/ABI bindings; method allowlists per admitted worker RPC profile | MVP §4 L300; MKT §9 L412; MKT §11 L592 | SEAM-16 |
+| Scaffold output of `nv-stx-plugin new`: minimal descriptor, schema, typed Rust configuration structure, valid/invalid fixtures, scenario drivers and capability declarations; scaffolds pin the toolchain and `Cargo.lock` | PCFG §7 L193-L195; FPC L158; MKT §11 L533 | SEAM-16 (templates), SEAM-01 (pins) |
+
+### 3.18 `schemas/` layout
+
+| Rule | Tag |
+|---|---|
+| Directories: `rpc/`, `records/`, `formats/`, `openapi/`, `config/`, `telemetry/`, `errors/` (brief) plus `workspace/`, `evidence/` (this seam); a seam may add a subdirectory and must name it in its header | [PROPOSED] |
+| File naming, three cases: (a) every schema, layout and fixture file is `<name>.v<major>.<ext>`; (b) protobuf/CDDL packages may version by directory instead, `schemas/rpc/<area>/v<major>/<name>.<ext>`, because the package name carries the major (as SEAM-13, -15, -16, -17, -19, -22 and -23 use); one exception: `schemas/rpc/v<major>/` with no `<area>` directory is the area root of SEAM-08's `nvrpc/1` package, kept because SEAM-02, -05 and -09 already cite `schemas/rpc/v1/exec.proto`, and no other package may use the bare root; (c) append-only registries with no wire shape of their own are unversioned: `schemas/workspace/*.toml`, `schemas/rpc/**/features.toml`, `frame-types.toml`, `peer-features.toml`. In cases (a) and (b) a breaking change creates a new major file or directory; old majors stay until their seam retires them | [PROPOSED] |
+| Each file declares owning seam and seam version (`x-nv-stx-seam`, `x-nv-stx-seam-version` in JSON Schema; header comment otherwise) | [PROPOSED] |
+| JSON payloads use JSON Schema 2020-12; plugin configuration descriptors use the pinned 2020-12 dialect with the nv-stx descriptor profile | [ARCH] for configuration (PCFG §2 L21), [PROPOSED] elsewhere |
+| Golden fixtures live in a `fixtures/` directory in one of two accepted placements: under the area, `schemas/<area>/fixtures/<seam-code or name>/...` (for example `schemas/records/fixtures/io/`, `schemas/formats/fixtures/pf/`, `schemas/rpc/fixtures/ext-worker/`), or beside the schemas they exercise, `<schema-dir>/fixtures/...` (for example `schemas/records/bil/fixtures/`, `schemas/rpc/kms/v1/fixtures/`, `schemas/rpc/v1/fixtures/`). The major is named by a `v<major>` directory or by the file name of the schema they exercise; each case is `<case>.<ext>` (`.bin`, `.json`, `.hex`, ...) plus `<case>.expect.json` where an expected result is needed; binary fixtures are byte-exact and shared by Rust and C tests; `check-schemas` rejects any other placement | [PROPOSED] |
+| Formats, provider ABI, hook semantics and package-state schemas are versioned from the first prototype | [ARCH] (MVP §21 L1584) |
+| Every CP owner maintains its executable contract fixtures (external operations, internal typed methods, actor/scope, schema/version, phase, error/state semantics) next to the schema they exercise | [ARCH] fixtures (CPD §5 L202), [PROPOSED] location |
+
+### 3.19 Test layout and levels
+
+The locations below are [PROPOSED]; the levels are the brief §5 levels.
+
+| Location | Level (brief §5) | Runs where | Counts as |
+|---|---|---|---|
+| `#[cfg(test)]` modules in `src/` | unit | Workstation tier 1 and builder | Host unit evidence only |
+| `crates/<c>/tests/*.rs` | unit or golden-fixture | Workstation tier 1 and builder (both architectures for portable codecs) | Contract evidence for pure code |
+| `schemas/<area>/fixtures/` | golden-fixture | Loaded through `nv-stx-testkit::golden` | Byte-level contract evidence |
+| `tests/scenarios/<seam-code>/<scenario>/scenario.toml` + driver steps in `tests/scenarios/src/` | real-card or multi-card | Driven through the PDK `D/runs` against a registered physical card | Integration evidence |
+| `tests/benchmarks/<profile>/` | real-card or multi-card | Physical cards only | Benchmark evidence (§3.20) |
+| `fuzz/fuzz_targets/` | unit (fuzz) | Builder, nightly toolchain pinned in `fuzz/rust-toolchain.toml` | Robustness evidence [ARCH] fuzzing (MVP §4 L294) |
+| `native/nvidia-shim/tests/` | unit (sanitizers) | Builder | SEAM-10 evidence [ARCH] sanitizers on native components (MVP §4 L294) |
+| `crates/<c>/tests/concurrency_*.rs` | unit (concurrency) | Builder | Cancellation and timeout paths under a model checker or stress driver chosen by the owning seam [ARCH] concurrency testing of cancellation/timeout paths (MVP §4 L294), [PROPOSED] location |
+
+Rules: host unit results never satisfy physical-card integration, and a VM, emulator or hardware-free run
+cannot satisfy integration acceptance [ARCH] (MVP §4 L306; MKT §9 L337; MKT §11 L511). The SDK/test runner is
+built against the actual production implementations deployed on a physical card, and synthetic workloads
+exercise real XFS/TiKV, S3, authorization, configuration, registered-buffer and publication paths [ARCH]
+(MVP §4 L306). `cargo test` covers host-side unit fixtures; `nv-stx-plugin test` builds off card and reports
+unit and physical-target suites as separate results [ARCH] (MKT §11 L533, L543). A single card or colocated
+processes never prove independent failure domains, remote RDMA, multi-node quorum or rack-failure claims
+[ARCH] (CPD §6 L267; MVP §3 L254). SDK conformance failures name the field, the constraint and the fix [ARCH]
+(PCFG §7 L201). Real-card scenarios are not `#[test]` functions, so `cargo test --workspace` never reports a
+vacuous pass for a missing card [PROPOSED]. Every CT ID in every seam document maps to exactly one test or
+scenario [PROPOSED].
+
+### 3.20 Evidence contract
+
+All M0-M3 exit evidence and every package/provider release inherit the MVP §18 gates [ARCH] (MVP §18 L1291;
+CPD §6 L242; CHECK L76): consumer re-runs, pre/post harness health, paired positives and falsification. The
+three hardened checks of MVP §18 L1274-L1287 apply verbatim to every implementation verification plan [ARCH]
+(MVP §18 L1272), and every seam skill quotes them unchanged [PROPOSED]. Outcomes are reported separately as
+`PASS`, product assertion failure, harness/environment failure, unsupported capability and `NO DATA`
+[ARCH] (PDE §6 L133). WS owns this shared evidence schema (`schemas/evidence/`), the `nv-stx-testkit`
+conventions and the result taxonomy that every CT-* in every seam, the PDK `D/runs` results, `nv-stx-plugin`,
+`tools/pdk-mcp` and the `/nv-dev-*` skills use [PROPOSED].
+
+```rust
+// crates/nv-stx-testkit/src/evidence.rs (sketch; serialised to schemas/evidence/run-record.v1.schema.json)
+pub enum Outcome {
+    Pass,
+    ProductFailure,   // the system under test violated its contract, including its specified recovery or
+                      // availability contract during a fault test; never relabelled (MVP §18 L1289)
+    HarnessFailure,   // the test driver, fixture or harness environment failed or was unavailable (PDE §6
+                      // L133). MVP §18 L1289 classes this as NO DATA: it is never product evidence, it is
+                      // published with the NoData runs and rerun only after repair (OD-WS-17)
+    Unsupported,      // the capability or hardware is not present; never a pass (PDE §2 L45; MKT §11 L553)
+    NoData,           // a pre/post health gate failed, or the intended guard was not reached (MVP §18
+                      // L1283-L1284, L1291)
+}
+pub enum Level { Unit, GoldenFixture, RealCard, MultiCard }
+
+pub struct RunRecord {
+    pub schema: &'static str,                  // "nv-stx.evidence.run.v1"
+    pub run_id: String,
+    pub ct_ids: Vec<String>,                   // e.g. ["CT-WS-09"]
+    pub level: Level,
+    pub outcome: Outcome,
+    pub source_revision: String,
+    pub artifacts: Vec<ArtifactRef>,           // name, sha256, build_id from the build record
+    pub target: Option<TargetProfile>,         // card model/part, firmware, BSP, DOCA, kernel, glibc,
+                                               // node_id, mode, mode_epoch
+    pub dev_limitations: Vec<String>,          // e.g. "data-disk-nvme-of-host-exported", "single-card",
+                                               // "no-bf4", "colocated-processes"
+    pub topology: Vec<NodeRef>,                // cards, roles and fabric actually used (CPD §6 L267)
+    pub health_pre: Vec<ProbeResult>,          // driver, control channel, authenticated readiness, required
+    pub health_post: Vec<ProbeResult>,         // quorum/key/transport dependencies (MVP §18 L1289)
+    pub fixtures: Vec<FixtureRef>,             // fixture identities and seeds (MVP §18 L1289; PDE §4 L85)
+    pub fault_injection: Option<FaultRecord>,  // when Some, `positive_precheck` must name a passing assertion
+                                               // that reached the intended path first (MVP §18 L1289)
+    pub assertions: Vec<AssertionRecord>,
+    pub raw_results: Vec<BlobRef>,             // repository path (Git LFS when over 1 MiB, OD-WS-10)
+    pub secrets_removed: bool,                 // exported bundles carry no secrets (CPD §6 L267)
+    pub driver_clock: Timestamps,              // taken on the driver host
+    pub card_clock: Option<CardClock>,         // recorded with its sync state; never trusted for ordering
+}
+
+pub struct FaultRecord { pub fault: String, pub positive_precheck: String }
+
+pub struct AssertionRecord {
+    pub id: String,
+    pub polarity: Polarity,                    // Positive | Negative
+    pub pairing: Option<Pairing>,              // required when Negative (MVP §18 L1286, L1291):
+                                               // DeniedVsPermittedSameFixture | ExpiredOrRevokedVsValid |
+                                               // InjectedFailureVsIntactRoundTrip
+    pub paired_positive: Option<String>,       // id of the positive assertion; required when Negative
+    pub expected_guard: Option<String>,        // the guard that must reject; taken from the SEAM-20 error detail
+    pub falsified_by: Option<Falsification>,   // BrokenDouble | DeliberateOmission | KnownInvalid; never by
+                                               // disabling production security (MVP §18 L1291)
+    pub passed: bool,
+}
+
+pub trait HealthProbe: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn probe(&self) -> impl std::future::Future<Output = ProbeResult> + Send;
+}
+pub enum ProbeResult { Healthy, Unhealthy { reason: String }, Unreachable { transport: String } }
+```
+
+Classification rules enforced by `cargo xtask evidence validate` [PROPOSED]:
+
+| Condition | Outcome |
+|---|---|
+| Any pre-run or post-run probe not `Healthy` | `NoData` (whatever the assertions say) [ARCH] (MVP §18 L1282-L1284) |
+| Unavailable test driver or missing fixture | `HarnessFailure`, with the `NoData` evidence weight [ARCH] NO DATA (MVP §18 L1289), [PROPOSED] class name (OD-WS-17) |
+| A negative assertion without `pairing`/`paired_positive`, or whose paired positive did not pass | Record invalid (rejected) [ARCH] paired positive required (MVP §18 L1286, L1291), [PROPOSED] rejection |
+| A negative assertion whose rejection did not come from `expected_guard`, or an empty response | `NoData` for that assertion [ARCH] cannot prove the guard (MVP §18 L1291), [PROPOSED] class |
+| A fault-injection run without a passing `positive_precheck` on the intended path | `NoData` [ARCH] positive first (MVP §18 L1289), [PROPOSED] class |
+| A negative assertion with no `falsified_by` | Record invalid (rejected) [ARCH] falsification step (MVP §18 L1285, L1291), [PROPOSED] rejection |
+| A `real-card` CT with a record of level `unit` or `golden-fixture` | Does not satisfy the CT [ARCH] (MVP §4 L306) |
+| A `multi-card` CT, or any independent-failure-domain, remote-RDMA or quorum claim, with a single-card record | Does not satisfy the CT [ARCH] (MVP §3 L254; CPD §6 L267) |
+| The system under test fails its recovery or availability contract during a fault test | `ProductFailure` [ARCH] (MVP §18 L1289) |
+| A product failure reproduced on rerun | Stays `ProductFailure`; cannot be reclassified `HarnessFailure` [ARCH] (MVP §18 L1289; CHECK L78) |
+| `NoData` and `HarnessFailure` runs | Published separately; rerun only after harness repair [ARCH] (MVP §18 L1291) |
+
+Standard probes for the fsp01 development card [PROPOSED; the probe categories are ARCH (MVP §18 L1289)]:
+driver host health, console control-channel health, authenticated agent readiness (an authenticated request,
+not only a TCP connect), required quorum/key/transport dependencies of the scenario (TiKV/PD members, KMS when a
+key-using feature is selected, the transport the scenario claims), data-disk presence when the scenario needs
+XFS (`/mnt/kingston1tb`, host-exported NVMe-oF, labelled development-only because it does not meet MVP §1
+constraint 3, MVP §1 L48), card temperature against an operator-configured thermal guard, and clock offset
+(recorded, because the card clock can be more than a year behind after reboot). A thermal-guard trip or a
+missing data disk yields `NoData`.
+
+Regression consumers [ARCH] (MVP §18 L1270): CP-007/CP-008 and the ordinary S3, metadata, protection and
+native-adapter conformance suites become explicit consumers in every verification manifest once they exist;
+`xtask consumers` lists them for any change to a contract they import.
+
+Verification manifest `schemas/evidence/verification-manifest.v1.schema.json`, committed under
+`evidence/verification/<yyyy>/<change-id>.json` [ARCH] record modified files, tests and dependent consumers
+(MVP §18 L1270, L1276), [PROPOSED] format:
+
+```json
+{
+  "schema": "nv-stx.evidence.verification-manifest.v1",
+  "change_id": "<commit or PR>",
+  "seams_touched": ["SEAM-01"],
+  "modified_files": ["Cargo.toml", "crates/nv-stx-kernel/src/authority.rs"],
+  "new_tests": ["ct_ws_07_core_binaries_exclude_providers"],
+  "existing_consumers": [
+    { "symbol": "CapabilityToken", "command": "grep -rl CapabilityToken crates/*/tests tests/scenarios",
+      "files": ["crates/nv-stx-extension/tests/broker.rs"] }
+  ],
+  "consumer_runs": [ { "test": "nv-stx-extension::broker", "run_id": "r-0192", "outcome": "Pass" } ],
+  "harness_health": { "pre": "Healthy", "post": "Healthy" },
+  "falsification": [ { "assertion": "a-17", "method": "BrokenDouble", "detected": true } ]
+}
+```
+
+Benchmark evidence: raw benchmark inputs, software versions and results are kept in the repository [ARCH]
+(MVP §18 L1366); M0 delivers a reproducible hardware benchmark harness [ARCH] (MVP §23 L1692). Layout
+[PROPOSED]: definitions in `tests/benchmarks/<profile>/benchmark.toml`, results in
+`evidence/benchmarks/<date>-<run-id>/` with the run record, build records and raw files (files over 1 MiB
+through Git LFS in this repository, OD-WS-10). Criterion micro-benchmarks in crate `benches/` are host-only and
+never qualify a hardware claim [PROPOSED]; host unit timing does not qualify core-only footprint claims [ARCH]
+(MKT §17 L771).
+
+Benchmark methodology owned here (definition fields and acceptance rules) [ARCH] unless marked:
+
+| Field or rule | Content | Source |
+|---|---|---|
+| `profile` | `disabled`, `metadata-only`, `streaming`, `full-validation`, `async-ocr-vector`, `derived-get` for plugin profiles; the eight dedup/compression/encryption combinations with unselected packages physically absent for transform profiles; `core-only` states absent/dormant/enabled-empty/active-management/enrolled-maintenance | MKT §12 L624; MVP §18 L1342, L1358; CPD §6 L275 |
+| `cards`, `nodes` | Card SKUs (BF3 and BF4 reported separately), 1 node up to 64 storage nodes across representative multi-rack configurations; combined LB/storage development mode as its own profile | MKT §12 L624; MVP §21 L1573 |
+| Metrics | Throughput, p50/p95/p99 latency, CPU/RSS, memory copies, pinned bytes, cache-cold behaviour, small-object/list rates, cross-rack traffic, impact on repair and foreground S3 | MKT §12 L624 |
+| Speedup claims | Must include frontend capacity, rack uplinks, connection skew, TLS termination and relay traffic; owner locality alone earns no claim | MVP §23 L1684 |
+| Line-rate claims | Never from a laptop or host-only run | MKT §12 L624 |
+| Adapter overhead | The ordinary adapter path is measured against its direct path, with added copies, allocations and remote calls accounted | MVP §4 L343; MVP §18 L1325 |
+| Thresholds | Release thresholds are set from the measured baseline after M0; numbers in the architecture are proposed acceptance criteria, not achieved results | MKT §12 L624; MVP §1 L50 |
+
+Counting rules for each metric are SEAM-18's; resource-fit numbers and size budgets are SEAM-19's [PROPOSED].
+
+Evidence bundles: a repeatable bundle exports source, build records, card profile, topology, seeds and results
+with secrets removed [ARCH] (CPD §6 L267); its manifest is `schemas/evidence/bundle.v1.schema.json` [PROPOSED].
+
+### 3.21 `cargo xtask` command surface
+
+All commands are [PROPOSED]; they implement the invariants of §4.
+
+| Command | Purpose | Gate |
+|---|---|---|
+| `check-layers` | Layer table, forbidden edges, same-layer allowlist, acyclicity of the graph and of the allowlist, `[native-providers]`, `[kms-providers]` (the edge and its permitted module paths), per-artifact `[artifacts]` edges, per-feature `[mint]` allowlist and `[mint.kinds]` call sites, plugin purity | CI, every PR |
+| `check-seams` | Metadata schema, catalogue IDs, `SEAM_VERSION` vs document version, `// SEAM-NN INV-*` tags resolve (code class `[A-Z0-9]+`), empty `seams-owned` where §3.8 requires it | CI, every PR |
+| `check-unsafe` | `#![forbid(unsafe_code)]` present where required; allowlist matches `unsafe-modules` | CI, every PR |
+| `codegen [--check]` | Regenerate or verify committed generated code | CI, every PR |
+| `consumers <symbol>` | Lists dependent tests and reverse dependencies for a verification manifest | Developer, PR template |
+| `evidence validate <path>` | Validates run records and manifests (§3.20) | CI on `evidence/` changes |
+| `check-deps` | 14-day age of newly adopted versions, `dependency-policy.toml` classes (`[pure]`, `[service]`, `[tool]`, `[build-scripts]`, `[proc-macros]`), no C/C++ source outside `native/` | CI, every PR |
+| `check-schemas` | Every file under `schemas/` declares owning seam and version and follows one of the three naming cases of §3.18; every binary format has golden fixtures | CI, every PR |
+| `coverage-check` | API coverage manifest drift check (rules owned by SEAM-17) | CI, every PR |
+| `dist -p <pkg> [--profile release\|dev]` | Per-artifact build, ELF checks, debug split, SBOM, unsafe inventory, build record | Builder only |
+| `ci` | fmt, clippy, unit tests, all checks, `cargo deny`, nested workspaces `plugins/` and `fuzz/` (build only) | CI |
+
+## 4 Invariants
+
+| ID | Invariant | Tag |
+|---|---|---|
+| INV-WS-01 | Every service, provider and plugin executable deployed to a card is built for `aarch64-unknown-linux-gnu`, off card; no card ever runs Cargo, rustc or a build hook | [ARCH] (MVP §3 L240; MVP §4 L310; CPD L19-L21; PCFG §7 L195) |
+| INV-WS-02 | All plugin-owned and provider executable code is Rust [ARCH] (MVP §20 L1521; DIST §1 L11; MKT §5 L178; NVI §3 L138). First-party C/C++ exists only under `native/nvidia-shim` and reaches Rust only through `nv-stx-nvidia-sys` [PROPOSED] (implements MVP §1 L10). Third-party native code (AWS-LC under `aws-lc-rs`, the vendor PKCS#11 module under `cryptoki`, the C runtime) is allowed only as declared, versioned dependencies behind reviewed Rust interfaces (INV-WS-44) [ARCH] (MVP §10 L722; DIST §1 L13; MKT §5 L180) | mixed, as marked |
+| INV-WS-03 | Every plugin author crate defaults to `#![forbid(unsafe_code)]` and every `nv-stx-plugin` template generates it; an unsafe exception exists only when explicit, bounded and system-qualified, and no tenant installation, bucket binding or bucket setting can grant one; first-party plugins in `plugins/` take no exception | [ARCH] (MVP §4 L300; MKT §5 L178-L180; CPD L19; CPD §6 L242; PDE §5 L103), [PROPOSED] for the first-party no-exception rule |
+| INV-WS-04 | Every `unsafe` block carries a `// SAFETY:` comment covering ownership, bounds, aliasing and lifetime | [ARCH] (MVP §4 L292) |
+| INV-WS-05 | `unsafe` appears only in crates and modules listed in `unsafe-allowlist.toml`; every other crate root has `#![forbid(unsafe_code)]` | [PROPOSED] (implements MKT §5 L180) |
+| INV-WS-06 | Generated low-level RPC/ABI shims live only in separately reviewed SDK crates qualified once per profile: `nv-stx-plugin-sdk-rt` for plugin workers and, if `cdylib` is selected, `nv-stx-provider-abi` for providers | [ARCH] separate reviewed boundary (MKT §5 L178; DIST §1 L11; CPD L19), [PROPOSED] crate names |
+| INV-WS-07 | The dependency graph satisfies `schemas/workspace/layers.toml` and the forbidden-edge table of §3.3; the graph and the same-layer allowlist itself contain no cycle | [PROPOSED] |
+| INV-WS-08 | `nv-stx-kernel` depends on no provider, TiKV client, S3/XML parser or NVIDIA crate | [ARCH] (MVP §20 L1440, L1466-L1469) |
+| INV-WS-09 | The core-only binaries (`nv-stx-agent`, `nv-stx-helper`, `nv-stxctl`) contain no provider crate, TiKV client, NVIDIA library or SDK/developer asset [ARCH] (MVP §20 L1416-L1418; MVP §3 L183; MVP §23 L1736; PDE §2 L29); they contain no object engine or extension host runtime, and their ELF `NEEDED` entries are limited to an allowlist of glibc libraries plus the GCC unwinder runtime (`libgcc_s`) that Rust's `-gnu` targets use, the exact list recorded from the real artifacts at M0 [PROPOSED] | mixed, as marked |
+| INV-WS-10 | TLS, crypto and schema libraries are ordinary compiled dependencies of the binaries that use them, never provider packages | [ARCH] (MVP §20 L1418; CPD §1 L35; MKT §1 L27; ADMIN §1.1 L21) |
+| INV-WS-11 | `aws-lc-rs` is the only crypto provider in release graphs and `rustls` uses it; `openssl`, `native-tls` and (absent an OD-WS-15 exception) `ring` are absent | [ARCH] `aws-lc-rs` default provider and `rustls` TLS for the Rust KMS (MVP §10 L720-L722; MVP §22 L1646; CONF §7 L320), [PROPOSED] extension to every release graph and the bans |
+| INV-WS-12 | The Rust toolchain is pinned and `Cargo.lock` is committed [ARCH] (PDE §5 L105; DIST §2 L27; PCFG §7 L195; MVP §23 L1690); the pin lives in `rust-toolchain.toml` and every build uses `--locked` [PROPOSED] | mixed, as marked |
+| INV-WS-13 | `tikv-client` is pinned exactly and is a direct dependency only of CP-019 | [ARCH] pin (MVP §6 L395), [PROPOSED] confinement |
+| INV-WS-14 | `cryptoki`, when present, is `>= 0.12.1` and a direct dependency only of CP-022 | [ARCH] (MVP §10 L734), [PROPOSED] confinement |
+| INV-WS-15 | Release artifacts' resolved features contain no `test-doubles`, `hazmat`, `deterministic-rng` or forbidden feature names; zeroisation features are on | [ARCH] (MVP §10 L724), [PROPOSED] check |
+| INV-WS-16 | No Cargo feature or build variant implements development mode [ARCH] (DIST §1 L17; MVP §23 L1748; PDE §5 L107); no feature bypasses signature, TLS or authentication checks [PROPOSED] (implements DIST L5 and MVP §3 L206) | mixed, as marked |
+| INV-WS-17 | `plugins/*` depend on no first-party crate other than `nv-stx-plugin-sdk` and `nv-stx-plugin-sdk-macros` | [ARCH] (MKT §1 L25; PDE §7 L153; MVP §20 L1530) |
+| INV-WS-18 | `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms` are separate binaries with independent entry points; no service depends on another service | [ARCH] (MVP §1 L10; MVP §3 L218; MVP §4 L288) |
+| INV-WS-19 | `nv-stx-kms-core` and CP-022 are linked only into `nv-stx-kms`; lb and storage link only the client and protocol crates | [ARCH] (MVP §1 L10; MVP §4 L290) |
+| INV-WS-20 | Every file under `schemas/` names its owning seam and version, and every binary format has golden fixtures | [ARCH] versioned from the first prototype (MVP §21 L1584; MVP §4 L339), [PROPOSED] mechanism |
+| INV-WS-21 | Portable codec crates produce byte-identical golden fixtures on aarch64 and x86_64 | [ARCH] (CONF §7 L316) |
+| INV-WS-22 | NVIDIA libraries are reached only through the small isolated C/C++ adapter built against pinned vendor headers [ARCH] (MVP §1 L10; MVP §4 L292; CPD L19); that adapter is `native/nvidia-shim`, loaded at run time through `nv-stx-nvidia-sys` → `nv-stx-nvidia` [PROPOSED] (brief §4; SEAM-10 OD-FFI-01) | mixed, as marked |
+| INV-WS-23 | Deterministic doubles and mocks are confined to unit/fault fixtures and no unit or golden-fixture record satisfies a real-card CT [ARCH] (MKT §11 L553; MVP §4 L306; CPD §5 L187); they are reachable only through dev-dependencies [PROPOSED] | mixed, as marked |
+| INV-WS-24 | Every trusted run records pre-run and post-run health; any unhealthy probe makes the run `NoData` | [ARCH] (MVP §18 L1280-L1284, L1289) |
+| INV-WS-25 | Every negative assertion has a passing paired positive, an expected guard and a falsification step | [ARCH] (MVP §18 L1286, L1291) |
+| INV-WS-26 | Outcomes are reported as five separate classes and a reproducible product fault is never relabelled a harness failure | [ARCH] (PDE §6 L133; MVP §18 L1289) |
+| INV-WS-27 | Each change records modified files, tests and dependent consumers in a versioned verification manifest, and the consumers are re-run | [ARCH] (MVP §18 L1270, L1276) |
+| INV-WS-28 | Every release artifact has an SBOM, a dependency/unsafe inventory and a passing advisory check (or a recorded disposition) | [ARCH] (MVP §4 L314; MVP §10 L724; MKT §13 L661) |
+| INV-WS-29 | Builds use the locked graph with constrained dependency fetching, in isolated budgeted workspaces with explicit mounts, without production credentials, signing keys, SSH agents, PDK/channel credentials or the user's home [ARCH] (PDE §5 L105; DIST §2 L27); the build itself runs offline after one locked fetch, and only allowlisted build scripts and proc macros run [PROPOSED] | mixed, as marked |
+| INV-WS-30 | Every crate has valid `[package.metadata.nv-stx]`; every `SEAM_VERSION` equals its document's version; every `// SEAM-NN INV-*` tag resolves | [PROPOSED] (brief §4) |
+| INV-WS-31 | One CPU baseline serves BF3 and BF4; there are no per-SKU binaries | [PROPOSED] (OD-WS-02); consistent with [ARCH] pinned target CPU features and device differences as qualification metadata, not alternative targets (DIST §1 L17; ADMIN §1.3 L72) |
+| INV-WS-32 | Each artifact has a GNU build-id and a separate debug file matched to the executable digest; debug and release builds are reported separately | [ARCH] (PDE §5 L111; DIST §2.1 L61), [PROPOSED] mechanism |
+| INV-WS-33 | No provider code runs in, or is loaded by, the `nv-stx-agent` process | [ARCH] (MVP §20 L1416; CPD L31; CPD §1 L45; DIST §1 L23) |
+| INV-WS-34 | No `.rlib` or Rust trait object is distributed as a runtime plugin ABI; statically linked providers come from the same build invocation, toolchain and lockfile as their service | [ARCH] (DIST §1 L23; MVP §4 L304) |
+| INV-WS-35 | No vector database, ANN, embedding model/LLM, inference engine or scheduler, CUDA model runtime, GPU scheduler or tenant-specific service is a mandatory dependency of a core artifact | [ARCH] (MVP §20 L1546; FPC L82; NVI §2 L107) |
+| INV-WS-36 | Release artifacts are built one package per Cargo invocation, never with `--workspace` | [PROPOSED] |
+| INV-WS-37 | Extension points add no per-byte or per-chunk dynamic dispatch on the data path | [ARCH] (MVP §4 L343), [PROPOSED] style rule §3.13 |
+| INV-WS-38 | Third-party crate versions adopted are at least 14 days old | [PROPOSED] (repository quarantine rule) |
+| INV-WS-39 | Raw benchmark inputs, software versions and results are kept in the repository (large files through Git LFS in the same repository, OD-WS-10) | [ARCH] (MVP §18 L1366), [PROPOSED] LFS mechanism |
+| INV-WS-40 | A `mint*` feature is enabled only on a dependency edge that `layers.toml` `[mint]` grants: `nv-stx-types/mint-context` by `nv-stx-kernel`; `nv-stx-types/mint-ids` by `nv-stx-kernel`, `services/nv-stx-verifier` (`TypedId::generate` for `AdmissionId` 0x0019 and the SEAM-13 kinds 0x00E0-0x00E7 only) and `services/nv-stx-console` (`TypedId::generate` for `RequestId` 0x0016, `OperationId` 0x0017, `DevSessionId` 0x001D, the CON kinds 0x00C0-0x00CF and `EnrollmentGrantId` 0x00E8 only), never by `nv-stx-metadata`, CP-019 or a provider; only the kernel calls the `ResolvedVersion`/`ObjectVersionIdentity` constructors; every other `mint` feature by `nv-stx-kernel` | [PROPOSED] (matches SEAM-02 INV-DM-32; applies SEAM-02 OD-DM-17 default (c), the per-kind allowlist) |
+| INV-WS-41 | The workspace has one object engine (`nv-stx-object-io`) and one S3 semantics crate (`nv-stx-s3` with CP-021); no temporary monolithic engine, second execution engine or confidential fork crate exists; confidential adapters implement the same contract traits | [ARCH] (MVP §4 L318; MVP §21 L1584; MVP §23 L1748; CONF §1.3 L74; CONF §5.2 L187) |
+| INV-WS-42 | No baseline (M0-M3) artifact has a CPU TEE, GPU, confidential-runtime, customer-verifier or freshness-witness crate as a mandatory dependency | [ARCH] (CONF §1 L15; CONF §1.1 L42; CONF §1.3 L74) |
+| INV-WS-43 | A fault-injection run records a passing authorised positive operation on the intended path before the fault; each negative assertion uses the matching pairing (denied ↔ permitted on the same fixture; expired/revoked ↔ valid credential or lease; injected corruption/failure ↔ intact round trip); falsification never disables production security | [ARCH] (MVP §18 L1289, L1291) |
+| INV-WS-44 | Every third-party native library in a release graph (AWS-LC, PKCS#11 modules, the NVIDIA shim and vendor libraries) is declared and versioned in `dependency-policy.toml`, appears in that artifact's unsafe/FFI inventory, and its release record names an immutable version or commit | [ARCH] (MVP §10 L722; DIST §1 L13; NVI §1 L13; MKT §13 L661), [PROPOSED] files |
+| INV-WS-45 | Native components are fuzzed and run under sanitizers, and cancellation and timeout paths have concurrency tests | [ARCH] (MVP §4 L294) |
+| INV-WS-46 | The x86 cross builder and the native ARM64 builder produce the same declared ARM64 payload for one source revision (target, CPU baseline, glibc maximum, `NEEDED` set, features, dependency closure) | [ARCH] (PDE §5 L105), [PROPOSED] comparison fields |
+
+## 5 Versioning and compatibility
+
+| Item | Rule | Tag |
+|---|---|---|
+| This document | 0.x while drafting; 1.0 at the M0 freeze; IDs (INV/OD/CT) are append-only, retired IDs are marked "Retired" | [PROPOSED] (brief §3) |
+| `SEAM_VERSION` constants | Equal to the owning seam document's version; a document version bump and the constant change in one commit | [PROPOSED] |
+| Internal crates | Share `workspace.package.version`; they are never consumed outside a matching build | [PROPOSED]; matching-build linking (MVP §4 L304) |
+| SDK crates (`nv-stx-plugin-sdk`, `-rt`, `-macros`, `nv-stx-provider-sdk`, generated management client) | Independent semver under the SDK version policy; published to the PDK's registry, not crates.io; a breaking change is a major bump and is negotiated through the ABI/RPC versions owned by SEAM-16/SEAM-17 | [ARCH] SDK version policy exists (MKT §11 L592), [PROPOSED] mechanism |
+| Toolchain bump | Changes `rust-toolchain.toml`, `rust-version`, the `plugins/` pin and the templates together; every artifact is rebuilt; statically linked providers are rebuilt with their service; the PDK compatibility BOM records it | [ARCH] BOM includes toolchain and lockfile (PDE §2 L23), [PROPOSED] procedure |
+| Edition | 2024; an edition change is a toolchain-class change | [PROPOSED] |
+| `schemas/` | Major in the file name, or in the directory for protobuf/CDDL packages; append-only registries are unversioned (§3.18); unknown required fields or capabilities are rejected by the owning seam's decoder, never stripped or read as `none` | [ARCH] (MVP §4 L333, L339; MKT §9 L493) |
+| Layer table, allowlists, catalogue | Changes require a WS document change in the same commit | [PROPOSED] |
+| Crate splits and renames | Append-only: a renamed crate is listed as retired in this document's changelog | [PROPOSED] |
+| Provider/service compatibility | No compatibility guarantee across plugin changes; operators own consequences | [ARCH] (MVP §20 L1452-L1460) |
+
+## 6 Failure semantics
+
+| Failure | Behaviour | Tag |
+|---|---|---|
+| Layer, metadata, unsafe, codegen, deny or feature check fails | CI fails with the rule ID (INV-WS-NN) and the offending edge or file; no artifact is produced | [PROPOSED] |
+| ELF check fails (wrong machine, GLIBC above the floor, `NEEDED` outside the allowlist, missing build-id) | `xtask dist` fails; nothing reaches packaging | [PROPOSED] |
+| A changed CPU/BSP/ABI requirement | An off-card rebuild and a new artifact; never a card-side compile fallback | [ARCH] (DIST §2 L39; MKT §5 L182) |
+| NVIDIA shim artifact absent, digest-mismatched or rejected at run time | `nv-stx-nvidia` capability discovery reports unavailable (SEAM-20 class "unsupported"); lb/storage still start for raw storage; any operation that requires the capability fails explicitly | [PROPOSED] (SEAM-10 OD-FFI-01); never fake success [ARCH] (PDE §2 L45; MVP §3 L254) |
+| Shim build (CMake, SEAM-10) cannot find its pinned vendor headers | The shim artifact is not produced; Rust artifacts are unaffected | [PROPOSED] |
+| Selected optional provider missing at run time | Explicit operation failure, never a silent `none` | [ARCH] (CPD §1 L55; MKT §9 L418; MVP §20 L1460) |
+| Panic in a request task | Contained; SEAM-20 internal error; no success published | [ARCH] (MVP §4 L292), [PROPOSED] mechanism §3.12 |
+| Panic inside a fail-stop scope or a worker | Process aborts; supervisor restarts; buffers stay fenced until completion or qualified fencing | [ARCH] (MVP §4 L292; MKT §5 L188) |
+| Harness unhealthy before or after a run | `NoData`, published separately, rerun after repair | [ARCH] (MVP §18 L1284, L1291) |
+| Test driver unavailable or fixture missing | `HarnessFailure` with NO DATA weight; published separately; rerun after repair | [ARCH] NO DATA (MVP §18 L1289), [PROPOSED] class (OD-WS-17) |
+| System under test fails its recovery/availability contract during a fault test | `ProductFailure`; never relabelled as harness breakage | [ARCH] (MVP §18 L1289) |
+| Advisory against a pinned dependency | Release blocked until upgraded (respecting the 14-day quarantine) or a disposition with expiry is recorded in `evidence/advisories/` | [PROPOSED]; vulnerability disposition [ARCH] (MKT §13 L661) |
+| Interrupted `xtask dist` | Partial outputs are deleted; the build record is written last, so its presence implies all outputs exist | [PROPOSED] |
+
+## 7 Security and isolation
+
+| Topic | Rule | Tag |
+|---|---|---|
+| Build isolation | Off-card builds run in isolated, budgeted workspaces with explicit mounts and constrained dependency fetching; build scripts and proc macros receive no PDK/channel credentials, signing keys, SSH agents, host home or unrestricted target mounts; workstation cloud profiles and customer datasets are not inherited; compiler output and provenance are untrusted data [ARCH] (PDE §5 L105; PDE §4 L76; DIST §2 L27). Concretely: one locked fetch from a vendored, digest-pinned mirror, then the build runs with the network off [PROPOSED] | mixed, as marked |
+| Signing separation | Signing is a separate step on finalized digests after checks (SEAM-19); nothing in this workspace holds signing keys | [ARCH] (DIST §2 L27) |
+| Provenance | Build records bind source revision, lockfile digest, toolchain and builder identity; a signature or SBOM alone is not provenance | [ARCH] (MKT §13 L661; DIST §2 L37) |
+| Plugin reach | Plugins see only the public SDK, so no internal kernel, metadata or transport type is constructible from plugin code; process isolation remains the real boundary | [ARCH] SDK only and sandbox (MKT §5 L184-L186; PDE §5 L109) |
+| Authority minting | `mint`-sealed constructors for `RequestContext`, authority-issued IDs, capabilities, buffer leases and fencing tokens; only the edges in `layers.toml` `[mint]` enable them (kernel for all; `nv-stx-verifier` and `nv-stx-console` for `mint-ids` `TypedId::generate` of the kinds the SEAM-02 registry names them as issuer of (their `[mint.kinds]` entries) only; never `nv-stx-metadata` or a provider, §3.5) | [PROPOSED] |
+| KMS separation | Key custody code is linked only into `nv-stx-kms`; the verifier never links it | [ARCH] (MVP §4 L290; MVP §3 L169) |
+| Core-only surface | The zero-plugin host is pure safe Rust in first-party code and links no NVIDIA, TiKV or provider code | [ARCH] for the dependency set (MVP §20 L1418), [PROPOSED] for "no first-party unsafe" |
+| Crypto hygiene | OS-backed randomness, zeroisation verified, no hazmat/deterministic test modes in production, dependencies and native libraries pinned with an SBOM and advisory checks; a crate `fips` feature or FIPS-specified algorithm does not change the declared software trust boundary, and only tested conformance is claimed [ARCH] (MVP §10 L724). `aws-lc-rs` is the KMS default provider [ARCH] (MVP §10 L720); making it the single provider workspace-wide is [PROPOSED] (INV-WS-11) | mixed, as marked |
+| Secrets in the repository | Secret scanning in CI; `.gitignore` already excludes keys and `NOTTRACKED/`; secrets live in AWS SSM | [ARCH] secret scanning in the SDK CI recipe (MKT §13 L661), [PROPOSED] for this repository |
+| Development artifacts | Development and production use one artifact format; development status (`signature_status=not_required_development`) is recorded by the card's admission policy, not by a build flag | [ARCH] (DIST §2.1 L53; CPD L21) |
+| What must never cross | Signing keys into builds; test doubles into release artifacts; provider code into the agent; tenant code into lb/storage/kms/agent processes | [ARCH] (MKT §5 L184; MVP §4 L302), [PROPOSED] for doubles |
+
+## 8 Performance and resource budgets
+
+| Item | Statement | Tag |
+|---|---|---|
+| Data-path dispatch | No mandatory copies, remote calls or per-byte virtual dispatch to provide an extension point; benchmark the ordinary implementation against its direct path | [ARCH] (MVP §4 L343) |
+| Core-only installed size | At most 64 MiB uncompressed incremental bytes for the core runtime (target owned by SEAM-19, unmeasured) | [ARCH] (MVP §3 L195) |
+| WS contribution | `xtask dist` reports stripped size, debug-file size and `NEEDED` list per artifact and enforces SEAM-19 §3.16's per-binary budgets: `nv-stx-agent` ≤ 36 MiB, `nv-stxctl` ≤ 14 MiB, `nv-stx-helper` ≤ 8 MiB (58 MiB combined), inside the 64 MiB total that also counts ≤ 2 MiB of units, manifests and records and ≤ 4 MiB of newly required shared libraries (core-owned mutable state has its own 16 MiB budget, MVP §3 L197, owned by SEAM-19). SEAM-19 owns the numbers; WS adopts any change it makes; measured in M0 | [PROPOSED] |
+| Debug symbols | Never part of the core-only runtime bytes; separate explicitly selected download | [ARCH] (MVP §3 L195) |
+| Release profile costs | `overflow-checks = true`, frame pointers and `codegen-units = 1` costs are measured on the BF3 in M0 against the alternatives; the decision is recorded in OD-WS-13 | [PROPOSED] |
+| On-card build cost | Zero: no compiler on the card | [ARCH] (MVP §4 L310) |
+| Benchmark evidence | Numbers are proposed acceptance criteria, not achieved results, until measured on physical cards | [ARCH] (MVP §1 L50) |
+
+## 9 Stage applicability
+
+Stages are defined in MVP §21 (L1556-L1584) and PDE §7 (L139-L153); DEV-0..DEV-4 are internal M0/M1 dependency
+milestones, not replacements for the public release criteria (PDE §7 L141), and M0 is a stop/go milestone
+(MVP §21 L1582). The single development card is the fsp01 BF3 B3220 (16 × Cortex-A78AE, 32 GB, DOCA 3.0.0058,
+Ubuntu 22.04.5, glibc 2.35, no toolchain or debugger on the card, unsynchronised clock, thermal guard required;
+brief §6). Its data disk `/mnt/kingston1tb` is the host's NVMe exported over NVMe-oF/RDMA: it does not meet MVP
+§1 constraint 3 ("A BlueField must actually own or access the disks without a host storage service", MVP §1
+L48), so it is usable for development only and every run record that touches it carries
+`dev_limitations = ["data-disk-nvme-of-host-exported"]`. One card proves only its supported local path: remote
+RDMA, multi-node quorum, independent failure domains and rack-failure claims need more cards and fabric (MVP §3
+L254; CPD §6 L267), and there is no BF4. The "Provable on fsp01" column below is limited to what this card can
+show for SEAM-01.
+
+| Stage | Frozen, built or qualified for SEAM-01 | Provable on fsp01 (single BF3) | Cannot be proven on fsp01 / needs more hardware |
+|---|---|---|---|
+| M0 | [ARCH] M0 delivers the Section 4 extension contracts, initial versioned record/RPC/profile schemas, mandatory Section 20 kernel/provider and multi-hook API contracts, a local SDK prototype and parallel CP-001..CP-023 workstream setup, with reviewed interface/schema ownership as exit evidence; it freezes the native Rust artifact/signature/ABI and console-enrollment contracts (MVP §21 L1566, L1570). M0 first proves the zero-plugin host/API, then freezes typed provider and SDK/hook contracts (CPD §6 L248). It pins the Section 20 hook/provider contracts, the single native ARM64 Linux target, the Rust toolchain/SDK versions and the native ABI/loading policy (MVP §23 L1690), the AWS Rust crypto releases (MVP §23 L1682), the CP-019 client/TiKV/PD releases (MVP §6 L395), the KMS consensus/state library (MVP §10 L676) and `cryptoki >= 0.12.1` (MVP §10 L734); `aws-lc-rs` is qualified for ML-KEM-768 and ML-DSA-65 on the selected Arm64 build (MVP §10 L720; algorithm qualification itself is SEAM-22). First deliverable: feasibility report, versioned interface prototypes and a reproducible hardware benchmark harness (MVP §23 L1692). WS supplies the toolchain/lockfile/native-dependency rows of the compatibility BOM (PDE §2 L23). [PROPOSED] for WS: freeze this document at 1.0 (layout, crate list, layering, contract homes, unsafe allowlist, feature policy, toolchain pin, target, CPU baseline, lints, `deny.toml`, seam tags, `schemas/` and evidence schemas); a skeleton workspace where every crate compiles with metadata and `SEAM_VERSION`; every xtask check in CI; both builders; verification manifests blocking from the first Rust commit | aarch64 artifacts from both builders start on the card; GLIBC 2.35 floor; `NEEDED` sets; no compiler needed on the card; zero-plugin `nv-stx-agent` boots; build-id symbolization of an on-card backtrace off card; M0 cost measurements of release-profile options on BF3 | BF4 CPU baseline and BF4 OS/glibc floor (OD-WS-02); the "selected BF3 and BF4 SKUs" stack of MVP §21 L1570; any DPU-owned-disk evidence for the M0 stop/go (MVP §21 L1582) because the fsp01 disk is host-exported; cross-architecture byte parity of codecs runs on builders, not cards |
+| DEV-0 | [ARCH] Actual core on a physical card with zero plugins, management verified, development enabled locally, PDK registered; an unsigned valid development plugin is transferred through the same package API and rejected outside the mode; real CP-014/019/021/013/018/023 slices for raw object operations and restart recovery; instrumentation from the empty host; full-stack resource fit measured (MVP §21 L1560; PDE §7 L145). [PROPOSED] for WS: `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl` built by per-artifact `dist`; zero-plugin dependency checks enforced; DEV-0 provider crates added under the layering rules; first real-card run records use the five-outcome taxonomy and probes of §3.20 | CT-WS-09 and CT-WS-10 on the card (CT-WS-07/08 run on the builder); the agent maps no DOCA library although DOCA is installed on the card; raw storage starts with no NVIDIA shim present | XFS on a DPU-owned disk (fsp01 runs XFS on the host-exported NVMe-oF disk, development-only); full-stack fit is measured with fsp01's resident software (kubelet, OVS, DMS, XLIO) charged to the budget, which is a different baseline from a production card |
+| DEV-1 | [ARCH] Off-card Rust builds, pack/deploy without required signing, console/CLI/MCP sessions, real S3 scenarios, traces, plugin/provider source debugging, core trace/dump/SSH restart recovery; no custom debug relay, alternate card installer/listener or workstation product runtime (MVP §21 L1561; PDE §7 L146). [PROPOSED] for WS: `nv-stx-plugin` builds and packs from the pinned toolchain and lockfile; templates carry the pin and `#![forbid(unsafe_code)]`; PDK `D/builds` uses `xtask dist` logic; debug files published by build-id | Off-card build to card deploy of an unsigned debug artifact; symbol matching with a debugger launched on demand over SSH (the card has none installed, DIST §2.1 L61) | Nothing for WS |
+| DEV-2 | [ARCH] CP-007 validator and CP-008 derived-output prototype through the public SDK; an agent builds, deploys, diagnoses an injected failure, fixes and emits repeatable evidence (MVP §21 L1562; PDE §7 L147, L153). [PROPOSED] for WS: `plugins/` nested workspace with CP-007 and CP-008 depending only on the public SDK; evidence bundles validate under `xtask evidence validate` | The full DEV-2 loop on the card, labelled with the fsp01 `dev_limitations` | Nothing for WS |
+| DEV-3 | [ARCH] Remaining first-party providers/packages on the same environment at their M1/M2 scope; contract changes rerun real consumers (MVP §21 L1563; PDE §7 L148). [PROPOSED] for WS: providers join under the same rules; consumer reruns are already blocking from M0 | Single-card provider integration | Multi-card scenarios of the providers' own seams; unavailable capabilities need suitable hardware (PDE §7 L148) |
+| DEV-4 | [ARCH] Multi-card failure tests and BF3/BF4/DOCA/RDMA/resource/attestation/durability qualification, restored production state, debug access disabled, signed admission (MVP §21 L1564; PDE §7 L149). [PROPOSED] for WS: `multi-card` evidence level in use; BF4 baseline qualification; production-profile builds of the same artifacts, signed by SEAM-19 | Nothing new | At least two cards and fabric; a BF4 SKU |
+| M1 | [ARCH] Plugin/extension subsystem mandatory from M1 (MVP §20 L1412); baseline Section 4 contract implementations and the interface seams the confidential layer needs (MVP §21 L1571; CONF §1.4 L80); local SDK/runner; full OpenAPI/CLI administration and coverage manifest; CLI parity and generated management SDKs (MKT §9 L304); production rejects unsigned/development-only builds, undeclared unsafe/FFI and artifacts without Rust build provenance (MKT §17 L741); completed DEV-1/DEV-2 tooling evidence (MVP §21 L1566). [PROPOSED] for WS: all M1 crates at seam version 1.x; SDK crates published with semver; SBOM and unsafe/FFI inventory per artifact feeding the production check | M1 single-node development profile builds on BF3, labelled development-only | The M1 combined single-node profile on BF4 and the 3-4-node BF4 profile (MVP §21 L1571, L1580) |
+| M2 | [ARCH] Qualified RDMA-compatible plugins and native buffer-lifetime tests (MVP §21 L1572); unsafe-block invariants of exercised adapters reviewed (MVP §18 L1333). [PROPOSED] for WS: review driven from `unsafe-allowlist.toml`; fuzz and sanitizer jobs for native components | Native adapters on BF3, local path only | Multi-card RDMA; BF4 |
+| M3 | [ARCH] Rolling upgrades, supported compatibility manifest and provider compatibility matrix, BF3 development results reported separately (MVP §21 L1573); the M3-to-C1 handoff records baseline API/format versions and conformance fixtures (CONF §15.4 L641). [PROPOSED] for WS: toolchain-upgrade procedure exercised under rolling upgrades; provider compatibility matrix built from build records; `schemas/` majors and golden fixtures handed to C1 | - | 8-64-node profiles |
+
+## 10 Conformance tests
+
+| ID | What | Level | Paired positive / falsification | Stage |
+|---|---|---|---|---|
+| CT-WS-01 | `check-layers` passes on the workspace | unit (static) | A fixture crate with a forbidden edge (provider → kernel) is rejected | M0 |
+| CT-WS-02 | `check-seams`: metadata valid, IDs exist, `SEAM_VERSION` matches, tags resolve | unit (static) | A fixture with `SEAM-99` or a retired INV ID is rejected | M0 |
+| CT-WS-03 | `check-unsafe`: forbid present; allowlisted modules only; clippy SAFETY lint active | unit (static) | Fixture `unsafe` in a forbid crate fails to compile; allowlisted module with `// SAFETY:` passes | M0 |
+| CT-WS-04 | `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check` | unit (static) | A fixture `unwrap()` in library code fails | M0 |
+| CT-WS-05 | Dependency confinement via `cargo deny check bans` (`tikv-client`, `cryptoki >= 0.12.1`, NVIDIA chain, KMS core, no openssl) | unit (static) | Fixture adds `tikv-client` to a non-CP-019 crate and is rejected | M0 |
+| CT-WS-06 | Release feature audit: no `test-doubles`, `hazmat`, forbidden names in any `dist` artifact | unit (static) | `dist` with `test-doubles` forced on refuses to emit a build record | M0 |
+| CT-WS-07 | Core-only binaries (`nv-stx-agent`, `nv-stx-helper`, `nv-stxctl`) exclude providers, engines, TiKV, NVIDIA (dependency tree and `NEEDED`) | unit (artifact) | `nv-stx-storage` artifact does include CP-014 (positive control) | M0/DEV-0 |
+| CT-WS-08 | ELF checks: AArch64, GLIBC ≤ 2.35, build-id present, debug file matches | unit (artifact) | A deliberately host-built (x86_64) binary is rejected | M0 |
+| CT-WS-09 | After sanctioned bootstrap, the agent's reported build info equals the build record | real-card (fsp01) | Pre/post agent readiness; a mismatching record is detected | DEV-0 |
+| CT-WS-10 | No compiler invoked during install, configure or worker restart (process-exec audit on the card) | real-card (fsp01) | Install succeeds in the same run; a fixture package with an install script is rejected | DEV-0 |
+| CT-WS-11 | Portable codecs: golden fixtures byte-identical on aarch64 and x86_64 builders | golden-fixture | A fixture with a deliberately host-endian field fails on one architecture | M0 |
+| CT-WS-12 | Plugin purity: `plugins/*` depend only on SDK crates | unit (static) | Fixture plugin with a path dependency on `nv-stx-kernel` is rejected | DEV-2 |
+| CT-WS-13 | `codegen --check` reports no drift | unit (static) | A hand edit to `src/generated/` is detected | M0 |
+| CT-WS-14 | Pins: `--locked` builds succeed; toolchain in the build record equals `rust-toolchain.toml`; templates and `plugins/` carry the same pin | unit (static) | A modified lockfile without manifest change, or a template with another pin, is rejected | M0/DEV-1 |
+| CT-WS-15 | Evidence validator classifications (§3.20) | unit | Records without post-health become `NoData`; a negative without paired positive is rejected; a rejection by the wrong guard becomes `NoData`; a fully healthy, correctly paired record is accepted as `Pass` (positive control) | M0 |
+| CT-WS-16 | Verification manifest present and consumers rerun for every change that touches Rust, native code, schemas or contracts | unit (static) | A PR touching a public contract without a manifest fails; a PR with a manifest whose consumer runs all pass is accepted. Blocking from the first Rust commit, because MVP §18 L1270 applies to each change | M0 |
+| CT-WS-17 | Build isolation: offline build with scrubbed environment; non-allowlisted build script fails | unit (builder) | Fixture build script that reads `SSH_AUTH_SOCK`/`HOME` sees nothing; allowlisted `nv-stx-nvidia-sys` build succeeds | M0 |
+| CT-WS-18 | Reproducibility: two builds on the same builder image give identical binary digests (or documented differences) | unit (builder) | A build with a different lockfile digest is flagged | M0 |
+| CT-WS-19 | Symbol matching: an on-card backtrace or core dump symbolizes off card through the build-id debug file | real-card (fsp01) | A debug file from another build is rejected by build-id | DEV-1 |
+| CT-WS-20 | The same artifact runs on BF3 and BF4 (CPU baseline, glibc floor) | multi-card | BF3 run as positive control | DEV-4 |
+| CT-WS-21 | SBOM and advisory check per artifact | unit (artifact) | An injected advisory fixture blocks release unless a disposition exists | M1 |
+| CT-WS-22 | Panic policy: request-task panic yields an internal error without success; fail-stop scope panic aborts; worker panic aborts | unit | Same request without the injected panic succeeds | M0 |
+| CT-WS-23 | `check-layers` enforces the per-feature `[mint]` allowlist (§3.5): kernel may enable every mint feature; `nv-stx-verifier` and `nv-stx-console` only `nv-stx-types/mint-ids`, with `TypedId::generate` call sites only for their `[mint.kinds]` and no `ResolvedVersion`/`ObjectVersionIdentity` constructor call; no other crate (including `nv-stx-metadata` and CP-019) enables any mint feature | unit (static) | Fixture provider enabling `nv-stx-auth/mint` is rejected; fixture `nv-stx-metadata` enabling `mint-ids` is rejected; fixture verifier generating a `BucketId` is rejected; fixture verifier generating an `EnrollmentGrantId` is rejected; fixture console generating an `AdmissionId` is rejected; the verifier generating an `AdmissionId`, and the console generating a `DeploymentJobId`, an `EnrollmentGrantId`, a `RequestId`, an `OperationId` and a `DevSessionId`, pass (positive controls) | M0 |
+| CT-WS-24 | L0-L1 crates have no async runtime or socket dependencies (except listed exceptions) | unit (static) | Fixture adds `tokio` to `nv-stx-format` and is rejected | M0 |
+| CT-WS-25 | Provider `link-mode` metadata matches service dependencies, and no provider is linked into `nv-stx-agent` | unit (static) | Fixture `link-mode = "process"` provider listed as a service dependency is rejected | DEV-0 |
+| CT-WS-26 | Language purity: no C/C++ source outside `native/`; no first-party crate other than `nv-stx-nvidia-sys` loads the shim | unit (static) | A fixture `.c` file under `providers/` is rejected; the same file under `native/nvidia-shim/` passes. The card-side pairing (C/C++ plugin-owned worker package rejected, valid Rust worker with declared native dependencies admitted, MVP §18 L1362) is SEAM-16/SEAM-19's | M0 |
+| CT-WS-27 | `check-schemas`: every `schemas/` file names owning seam and version; every binary format has golden fixtures | unit (static) | A fixture schema without `x-nv-stx-seam` is rejected; a compliant one passes | M0 |
+| CT-WS-28 | `check-deps`: newly adopted third-party versions are at least 14 days old and classified in `dependency-policy.toml` | unit (static) | A fixture lockfile entry published 3 days earlier is rejected; one published 20 days earlier passes | M0 |
+| CT-WS-29 | Native ARM64 builder and x86 cross builder give the same declared payload for one revision (target, CPU baseline, glibc maximum, `NEEDED`, features, dependency closure) | unit (builder) | A cross build with an extra `-C target-feature` is flagged; identical declarations pass | M0 |
+| CT-WS-30 | Fault-injection and pairing rules of §3.20: a fault run without a passing positive precheck is `NoData`; each negative carries the matching pairing kind | unit | A fixture fault run with a passing precheck and paired intact round trip is accepted; the same run without the precheck becomes `NoData` | M0 |
+| CT-WS-31 | Baseline artifact graphs contain no confidential-runtime, TEE, GPU, inference or vector-database crate and exactly one object engine | unit (static) | A fixture adding a TEE crate as a non-optional dependency of `nv-stx-storage` is rejected; the unmodified graph passes | M0 |
+| CT-WS-32 | Unsafe/FFI inventory names every third-party native library in each artifact (AWS-LC via `aws-lc-rs`; `cryptoki` for `nv-stx-kms`) | unit (artifact) | Removing `aws-lc-sys` from the inventory fixture of `nv-stx-agent` fails; the generated inventory passes | M0 |
+| CT-WS-33 | Concurrency tests exist and run for cancellation and timeout paths of every crate that owns one (`nv-stx-transport`, `nv-stx-extension`, `nv-stx-object-io`, `nv-stx-kms-client`) | unit (concurrency) | A fixture that drops a buffer lease before its completion is reported by the test; the correct ordering passes | M1 |
+| CT-WS-34 | `check-seams` accepts `// SEAM-07 INV-S3-01: x` (digit-bearing code); rejects a non-empty `seams-owned` on a service, provider, plugin or tool crate | unit (static) | The S3 tag passes against a fixture SEAM-07 document; `// SEAM-06 INV-S3-01: x` (seam/code mismatch) and `seams-owned = ["SEAM-07"]` on a fixture provider are rejected | M0 |
+| CT-WS-35 | `check-layers` rejects any cycle in the first-party graph or in the same-layer allowlist, and the `nv-stx-auth` forbidden edges (§3.3) | unit (static) | A fixture allowlist adding `nv-stx-net` → `nv-stx-admission` is rejected with the path net → admission → topology → net; a fixture `nv-stx-auth` → `nv-stx-identity` edge is rejected; the committed allowlist passes | M0 |
+| CT-WS-36 | The core-only-package build of `nv-stxctl` has no `nv-stx-identity/verifier` in its resolved features; CP-015 is the only provider with an unsafe allowlist entry and only `[native-providers]` depend on `nv-stx-nvidia` | unit (artifact) | A fixture card build of `nv-stxctl` with `verifier` forced on is refused by `xtask dist`; the workstation bootstrap-verification artifact with the feature builds; a fixture CP-013 → `nv-stx-nvidia` edge is rejected while CP-015 → `nv-stx-nvidia` passes | M0 |
+| CT-WS-37 | `check-layers` and cargo-deny admit a provider → `nv-stx-kms-core` edge only for the `[kms-providers]` entry and only through its listed modules | unit (static) | A fixture `nv-stx-cp-022-kms-adapters` → `nv-stx-kms-core` edge that uses only `nv_stx_kms_core::custody` passes; the same package importing `nv_stx_kms_core::policy` is rejected; a fixture CP-019 → `nv-stx-kms-core` edge is rejected by `check-layers` and by the `deny.toml` `wrappers` entry | M0 |
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types and rules |
+|---|---|---|
+| SEAM-02 domain-model (DM) | Owns `nv-stx-types` (L0) | Portable codec rule, mint-sealed fencing tokens; `mint-context`/`mint-ids` per-feature allowlist (§3.5): SEAM-02 OD-DM-17, mint-feature part, is applied by §3.5/§3.9/INV-WS-40 as SEAM-02 records it (recommended default (c), the per-kind allowlist: `nv-stx-kernel` every kind; `nv-stx-verifier` 0x0019 and 0x00E0-0x00E7; `nv-stx-console` 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8; never `nv-stx-metadata`, CP-019 or a provider; in every option MD returns an unminted `VersionRecordView` that the kernel mints; matching INV-DM-32 and CT-DM-12); the L0 edge direction part stays with SEAM-20 OD-ERR-01 and the SDK re-export part with OD-WS-06; homes `ResourceOwnerRef`/`ClockQualityObservation` under OD-WS-20 (b); homes `ArtifactDigest` (SEAM-19 semantics) in `nv-stx-types` (§3.4; SEAM-02 §3.7b) |
+| SEAM-03 metadata-store (MD) | Owns `nv-stx-metadata`; CP-019 sole TiKV dependent | `tikv-client` pin and confinement; `nv-stx-metadata` and CP-019 enable no mint feature and store kernel-minted IDs (INV-MD-59, CT-MD-58) |
+| SEAM-04 persistence-format (PF) | Owns `nv-stx-format` (L1, no I/O) and `nv-stx-encoded-store` | Golden fixtures, cross-arch parity |
+| SEAM-05 object-io-protocol (IO) | Owns `nv-stx-object-io` (L4) | Kernel/object-io split (OD-WS-03), `HookDispatcher` |
+| SEAM-06 locking-fencing (LK) | Owns `nv-stx-locks` | `SystemTime::now` disallowed outside trusted time; `mint` for fencing tokens; `nv-stx-locks` → `nv-stx-metadata` edge; `ClockQualityObservation` re-exported from `nv-stx-types` with no locks → platform edge (OD-WS-20); `TrustedTime`/`MonotonicClock` consumers reach them through the L2 edges s3 → locks and kms-client → locks; `nv-stx-lb` links `nv-stx-locks` for its trusted-time evaluator (OD-LK-08) |
+| SEAM-07 s3-api (S3) | Owns `nv-stx-s3`; CP-021 parser | Kernel never depends on parsers; s3 → locks edge for `TrustedTime` in `ProtocolAdapter::verify` (§3.9 there; OD-S3-23) |
+| SEAM-08 lb-storage-rpc (RPC) | Owns `nv-stx-rpc` | Separate lb/storage binaries share schemas; `nv-stx-rpc` carries only `nvrpc/1` (the verifier's `nvid/1` codec is in `nv-stx-identity`); `schemas/rpc/v1/` is the `nvrpc/1` area root, the one exception to §3.18 case (b) |
+| SEAM-09 data-transport (TR) | Owns `nv-stx-transport` (restricted unsafe) | Buffer leases mint-sealed; no NVIDIA dependency in `nv-stx-transport` (CP-015 holds it) |
+| SEAM-10 native-ffi (FFI) | Owns `native/nvidia-shim`, `nv-stx-nvidia-sys`, `nv-stx-nvidia` | Shim built by CMake and loaded at run time; `-sys` holds checked-in bindings, loader and layout probe (its `build.rs` compiles only the probe); panic policy at callbacks; device contexts owned by CP-015 (OD-FFI-01, OD-FFI-17, OD-FFI-18; OD-WS-18); CP-015 `native_mem` unsafe allowlist entry (single `unsafe impl RegistrableMemory`, SEAM-10 §3.1, §3.15); `[native-providers]` CP-010/011/012/015 → `nv-stx-nvidia` |
+| SEAM-11 cluster-topology (TOP) | Owns `nv-stx-topology` | Agent links topology for inventory; same-layer edges topology → identity, topology → net, and extension-api → topology for the trait re-export (OD-TOP-05); per-role readiness types homed in L1 `nv-stx-config` so L2 topology can use them (OD-TOP-25 (a), §3.4) |
+| SEAM-12 network-topology (NET) | Owns `nv-stx-net` | HAProxy is not built or linked; identity → net edge (`CertResolver`, `ListenerId`, SEAM-12 §3.19); no net → admission edge (OD-WS-19) |
+| SEAM-13 service-identity (ID) | Owns `nv-stx-identity` | `rustls`/`aws-lc-rs` confinement; verifier dependency set (the `nvid/1` verifier RPC codec in `nv-stx-identity`, recommended module `verifier_rpc`, never `nv-stx-rpc`; journal consensus library shared with the KMS as separate stores, OD-ID-03); verifier `mint-ids` for `AdmissionId` (0x0019) and SEAM-13 kinds 0x00E0-0x00E7 (0x00E8 `EnrollmentGrantId` is minted by `nv-stx-console`); feature `verifier` never in the card build of `nv-stxctl`; kms-client → identity edge |
+| SEAM-14 authn-authz (AUZ) | Owns `nv-stx-auth` | Capability `mint` feature; `LocalAccountAuthenticator` linked into the agent; console links `nv-stx-auth` for its own broker; storage links CP-018 statically; auth must not depend on identity, net, transport or locks (§3.3) |
+| SEAM-15 key-provider (KEY) | Owns `nv-stx-kms-client`, `nv-stx-kms-proto`; conditional `nv-stx-secret-mem` (OD-KEY-07 (b)) | lb/storage link only client and proto; kms-client stays `forbid` and its locked arena goes to `nv-stx-secret-mem` (shared with `nv-stx-kms-core`) if OD-KEY-07 (b) is confirmed; kms-client → identity and kms-client → locks (`MonotonicClock`, §3.11.1 there) edges |
+| SEAM-16 plugin-extension (EXT) | Owns `nv-stx-extension`, `-extension-api`, `-provider-sdk`, `-plugin-sdk*`, conditional `nv-stx-provider-abi`; in `nv-stx-package` the `extension` section of the manifest, the `PackageVerifier` trait and the extension-specific checks | Decides `link-mode` (OD-WS-04 via OD-EXT-03); `HookDispatcher`/`PublicationSink` placement (OD-EXT-01 (a)); `ProcessingAuthority` trait in `nv-stx-extension-api`, implemented by `nv-stx-extension` (OD-EXT-28 (a)); SDK semver; `-rt` and `-abi` boundaries; lb links `nv-stx-extension` feature `gate` (OD-EXT-04); agent links `nv-stx-extension-api::provider_channel` (`nvpv/1`, SEAM-16 §3.1) |
+| SEAM-17 management-api (MGT) | Owns `nv-stx-mgmt-api` | Generated client for `nv-stxctl`, `nv-stx-plugin`, `nv-stx-pdk-mcp`; build info exposure; `xtask coverage-check`; the agent drives provider processes over `nv-stx-extension-api::provider_channel` (SEAM-16 §3.1), not an `nv-stx-rpc` edge, so SEAM-17 OD-MGT-02 and its §3.2.1 dispatch framing align with SEAM-16; L1 edge mgmt-api → config for `NodeMode` in `DevelopmentModeView` (§3.18.3 there) and readiness projections |
+| SEAM-18 telemetry-audit (TEL) | Owns `nv-stx-telemetry` | Libraries never install subscribers; owns metric counting rules used by WS benchmark evidence; L1 same-layer consumers mgmt-api, console-proto and billing (§3.3 there) |
+| SEAM-19 deployment-runtime (DEP) | Owns `nv-stx-config`, `nv-stx-runtime`; in `nv-stx-package` the artifact container, manifest core, signature envelope, trust policy and verification steps (§3.14 there) | Consumes the build record; owns size budgets (§3.16 there: agent ≤ 36 MiB, `nv-stxctl` ≤ 14 MiB, helper ≤ 8 MiB, total ≤ 64 MiB, enforced by `xtask dist`, §8) and resource-fit budgets and packaging; `devmode::NodeMode` (SEAM-13 §3.3) and the per-role readiness types (SEAM-11 OD-TOP-25 (a)) homed in `nv-stx-config`; `nv-stx-helper` is a core-only artifact (§3.6, INV-WS-09); top-level `packaging/` confirmed (OD-DEP-19); `ArtifactDigest` is declared in `nv-stx-types` (SEAM-02 §3.7b) and re-exported by `nv-stx-package`, so L1 `nv-stx-config` and `nv-stx-console-proto` need no L2 edge (§3.4) |
+| SEAM-20 errors-retries (ERR) | Owns `nv-stx-errors` (L0, no internal deps) | Errors must carry the rejecting guard ID so negative tests can prove the intended guard fired |
+| SEAM-21 admission-quotas (ADM) | Owns `nv-stx-admission` | Kernel `resources` module consumes it; admission → topology edge (OD-ADM-12 (a)); pre-auth budget types and the rejected net → admission edge (OD-WS-19) |
+| SEAM-22 kms-service (KMS) | Owns `nv-stx-kms-core` (restricted unsafe), module `nv-stx-kms-proto::admin` | KMS state-store library confinement (shared with the verifier as separate stores and keys, SEAM-13 OD-ID-03); `rustcrypto-pqc` feature and `ml-kem`/`ml-dsa` confined to `nv-stx-cp-022-kms-adapters`, default off (MVP §20 L1477; OD-KMS-19 (b)); `nv-stx-agent` links `nv-stx-kms-proto` (`admin` types) for the SCC `KmsAdmin` relay (OD-KMS-01, closed); `secret_memory` moves to `nv-stx-secret-mem` if SEAM-15 OD-KEY-07 (b) is confirmed; `[kms-providers]`: CP-022 → `nv-stx-kms-core`, module `custody` only, to implement `CustodyProvider`/`ProviderOperation` (SEAM-22 §3.1, §3.17; CT-WS-37) |
+| SEAM-23 console-distribution (CON) | Owns `nv-stx-console-proto`; `nv-stx-console` builds for card and workstation | PDK console backend targets (OD-WS-09); L1 edges console-proto → mgmt-api and console-proto → telemetry (OD-CON-20); `nv-stx-console` enables `mint-ids` only for the CON kinds 0x00C0-0x00CF and the kinds it issues outside that range: 0x0016 `RequestId`, 0x0017 `OperationId`, 0x001D `DevSessionId` and 0x00E8 `EnrollmentGrantId` (OD-CON-19; SEAM-02 OD-DM-17; §3.5) |
+| SEAM-24 backup-recovery (BAK) | Owns `nv-stx-backup` (proposed here, OD-WS-08) | Portable backup manifest codec; backup → metadata, locks, extension-api edges (SEAM-24 §3.1) |
+| SEAM-25 billing-metering (BIL) | Owns `nv-stx-billing` (proposed here, OD-WS-08) | CP-023 runs as a `process` provider; L1 edge billing → telemetry for the `ProducerId`/`ProducerKind` re-export (§3.2, §3.9 there); `nv-stx-lb` and `nv-stx-storage` link `nv-stx-billing` through kernel `resources`, CP-021 request classification and the `nv-stx-extension` broker counters (SEAM-16 §3.25) |
+| SEAM-26 nvidia-platform (NVP) | Owns `nv-stx-platform` (proposed here, OD-WS-08) | NVI adapter providers may depend on `nv-stx-nvidia` once listed in `[native-providers]`; agent → platform; platform → auth; OD-NVP-19 (b) is the WS default (OD-WS-20), so no net/transport/locks → platform edge |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-WS-01 | Exact Rust toolchain pin (the architecture leaves precise Rust SDK/ABI and OS dependency versions to M0, MKT §17 L776; MVP §23 L1690) | (a) newest stable at freeze; (b) newest stable that is at least 6 weeks old; (c) an older release matching a dependency's MSRV | (b), and the pin must also satisfy the 14-day quarantine; record it in the compatibility BOM | M0 freeze |
+| OD-WS-02 | CPU feature baseline and glibc floor for BF3 and BF4 | (a) target defaults only; (b) add features common to both SKUs (for example LSE, CRC) after measurement | (a) until the BF4 SKU is selected and measured; keep GLIBC ≤ 2.35 unless the qualified BF4 OS forces a change | M0 (BF4 SKU selection) |
+| OD-WS-03 | Kernel versus object engine split; should the kernel get its own seam | (a) as §3.5 (kernel = guards and authority, object-io = sequencing); (b) object engine inside the kernel; (c) a dedicated kernel seam | (a), no separate seam; each kernel module cites its owning seam | M0 |
+| OD-WS-04 | Provider artifact form, given the requirement that unselected transform packages be "physically absent" (MVP §18 L1342). Tension: option (a) builds data-service variants per transform set, while MVP §23 L1748 says to "remove ... build variants" (in the context of plugin execution targets); whether L1748 forbids profile-specific service builds is ambiguous | (a) static link into profile-specific data-service releases; (b) `cdylib` modules behind the versioned C ABI (adds `nv-stx-provider-abi`); (c) separate provider processes with batched IPC | Mandatory DEV-0 slice (CP-013/014/015/018/019/021) static; optional CP-009..CP-012 as (b), as SEAM-16 OD-EXT-03 recommends, so one service build serves every profile; (a) only as SEAM-16's measured fallback and only after the L1748 reading is confirmed by the architecture owner; CP-023 `process` [ARCH] (CPD §1 L45); final choice belongs to SEAM-16 | M0 (SEAM-16 measurement) |
+| OD-WS-05 | Where first-party plugins live | (a) nested workspace `plugins/` with its own lockfile; (b) root workspace members; (c) one standalone workspace per plugin | (a): same shape as an independent author's workspace, no feature unification with internal crates | DEV-2 |
+| OD-WS-06 | May `nv-stx-plugin-sdk` depend on internal crates (`nv-stx-types`, `nv-stx-errors`) | (a) no, generated types only; (b) yes, publishing those crates as SDK surface | (a): SDK semver must not follow internal type churn | M0 |
+| OD-WS-07 | Panic strategy | (a) unwind + panic hook with fail-stop scopes and aborting workers (§3.12); (b) `panic = "abort"` everywhere | (a) | M0 |
+| OD-WS-08 | Crate homes for SEAM-24/25/26 contracts | Names in §3.1 or names chosen by those seam documents | §3.1 names; if a seam document chose another name, align in the second-merged change | M0 |
+| OD-WS-09 | Production platform of `nv-stx-console` and `nv-stx-verifier` | (a) aarch64 Linux only; (b) aarch64 and x86_64 Linux | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console backend | M0 (SEAM-19, SEAM-23) |
+| OD-WS-10 | Evidence storage, given "keep raw benchmark inputs, software versions and results in the repository" (MVP §18 L1366) | (a) everything in plain git; (b) small files in git, large by SHA-256 in the PDK artifact store; (c) small files in git, files over 1 MiB in Git LFS of the same repository | (c): keeps raw results in the repository as MVP §18 L1366 requires; (b) would keep results outside the repository and needs an architecture change first (the PDK keeps builds and diagnostic artifacts, PDE §4 L72, but is not named as the evidence store) | DEV-0 |
+| OD-WS-11 | Async runtime | (a) tokio everywhere; (b) runtime-agnostic contracts with tokio in services | (b): L0-L1 runtime-agnostic, tokio pinned for shipped artifacts | M0 |
+| OD-WS-12 | Code generation mechanism | (a) committed output via `cargo xtask codegen`; (b) `build.rs` generation | (a) | M0 |
+| OD-WS-13 | Release `overflow-checks`, frame pointers, `codegen-units = 1` | Keep or drop each after BF3 measurement | Keep all three unless the M0 measurement shows a cost the performance owners reject | M0 |
+| OD-WS-14 | Keep `nv-stx-runtime` as a separate crate | (a) separate (SEAM-19); (b) fold into `nv-stx-config` | (a) | M0 (SEAM-19) |
+| OD-WS-15 | Ban `ring` (and `openssl`) in release graphs | (a) ban with no exceptions; (b) ban with recorded exceptions where a required crate cannot use aws-lc-rs, for example if the pinned TiKV client or the QUIC stack brings its own TLS/crypto backend | (a), falling back to (b) only with a recorded exception confined by cargo-deny `wrappers` to the one crate that needs it (for example CP-019) | M0 (with the MVP §6 L395 client pin) |
+| OD-WS-16 | Release builder | (a) native aarch64 builder only; (b) native or x86 cross, both producing the same declared payload | (b) (ARCH allows both, PDE §5 L105), with native preferred for production releases | M0 |
+| OD-WS-17 | Harness failure versus NO DATA. MVP §18 L1289 classes an unavailable test driver or missing fixture as NO DATA; PDE §6 L133 lists "harness/environment failure" and `NO DATA` as separate reported classes | (a) keep five classes; `HarnessFailure` (driver/fixture/environment broken) and `NoData` (health gate failed or intended guard not reached) are reported separately but carry identical evidence weight and publication rules; (b) merge `HarnessFailure` into `NoData` with a `cause` field; (c) treat `HarnessFailure` as a failure | (a): satisfies PDE §6 L133's separate reporting and MVP §18 L1289's NO DATA weight; (c) contradicts MVP §18 L1284/L1289 | M0 (with SEAM-17 `D/runs`) |
+| OD-WS-18 | Build model of `nv-stx-nvidia-sys` (raised by SEAM-10 OD-FFI-18) | (a) SEAM-10 model: CMake builds the shim separately; `-sys` holds checked-in bindings, a runtime loader and a layout probe; Rust builders need no vendor headers; (b) earlier WS model: `-sys` compiles the shim in `build.rs` behind a `native` feature with `links` and vendor headers on both Rust builders | (a), adopted in this revision: lb/storage start for raw storage with no NVIDIA library present (PDE §7 L151; MVP §3 L183), and the x86 cross builder needs no aarch64 vendor headers. Final ABI/loading policy is pinned at M0 (MVP §23 L1690) | M0 ABI freeze (with SEAM-10) |
+| OD-WS-19 | Pre-authentication budget types and an `nv-stx-net` → `nv-stx-admission` edge. SEAM-21 §3.16 homes `PreAuthBudgets`/`SourceKey` in `nv-stx-admission`; SEAM-12 §3.19 gives `nv-stx-net` its own `preauth.rs` gate. With the listed edges admission → topology (SEAM-21 OD-ADM-12), topology → net and topology → identity (SEAM-11 OD-TOP-05) and identity → net (SEAM-12 §3.19), a net → admission edge closes two cycles | (a) no net → admission edge: `nv-stx-net` keeps gate-side plain limit types, the service binaries map SEAM-21's budget values into them at configuration time (the plain-input pattern SEAM-11 uses), and SEAM-12 and SEAM-21 share one `SourceKey` encoding (SEAM-21 OD-ADM-16) checked by a common golden fixture; (b) SEAM-21 OD-ADM-12 (b): move `CapacityVector`/`AdmittedDemand` into `nv-stx-types`, drop admission → topology, then list net → admission; (c) `nv-stx-net` defines the gate trait and `SourceKey`, and `nv-stx-admission` implements it through an `nv-stx-admission` → `nv-stx-net` edge (acyclic, the `CertResolver` pattern) | (a): it matches SEAM-11, SEAM-12 §3.19 and SEAM-21 OD-ADM-12 (a) as written and adds no edge; SEAM-21 keeps ownership of the budget model and values. (b) is the fallback if SEAM-12 must import SEAM-21's types directly | M0 with SEAM-11, SEAM-12, SEAM-21 |
+| OD-WS-20 | Home of `ResourceOwnerRef` and `ClockQualityObservation` (SEAM-26 OD-NVP-19 and OD-NVP-14; SEAM-06 §3.15.4 sketches the observation inside `nv-stx-locks`) | (a) SEAM-26's sketch: types in `nv-stx-platform`, edges net/transport/locks → platform, `nv-stx-locks` re-exports the observation; (b) SEAM-26 OD-NVP-19 option (b): types in `nv-stx-types` (SEAM-02 encoding, SEAM-26 semantics), re-exported by `nv-stx-platform` and `nv-stx-locks`, no net/transport/locks → platform edge | (b), recorded as the WS default in §3.3: fewer same-layer edges and no path through `nv-stx-platform` → `nv-stx-auth` that a later auth edge could close into a cycle. (a) is acceptable only with the `nv-stx-auth` forbidden edges of §3.3 in force; the three edges are then added together | M0 with SEAM-02, SEAM-06, SEAM-14, SEAM-26 |
+
+## 13 Change protocol
+
+Load `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` (and the router skill `nv-stx-seams`) before
+editing any file below. The seam document and the referenced code change in the same commit, with a
+verification manifest (§3.20). Every rule in this section is [PROPOSED]; the verification manifest itself is
+[ARCH] (MVP §18 L1270).
+
+| Change | Files that must change together |
+|---|---|
+| Add, split or retire a crate | Root `Cargo.toml` members and `[workspace.dependencies]`; the crate's `[package.metadata.nv-stx]`; `schemas/workspace/layers.toml`; §3.1-§3.2 here; the owning seam document's "Owning crates" row; `SEAM_VERSION` constant |
+| Add a dependency edge between first-party crates | The crate manifest; `layers.toml` if same-layer; §3.3 if a new allowed or forbidden edge |
+| Add `unsafe` or FFI | `schemas/workspace/unsafe-allowlist.toml`; the crate's `unsafe-modules`; §3.10 here; the owning seam's review (SEAM-10 for FFI) and qualification evidence |
+| Let a provider depend on `nv-stx-nvidia` | `layers.toml` `[native-providers]`; the §3.3 L5 row; §3.14 `nv-stx-nvidia` row; SEAM-10 (and SEAM-26 for an NVIDIA adapter provider) |
+| Let a provider depend on `nv-stx-kms-core`, or widen its modules | `layers.toml` `[kms-providers]` (package and `modules`); the §3.3 L5 row and `providers/*` forbidden-edge row; §3.4 custody row; §3.14 `nv-stx-kms-core` row and `deny.toml` wrappers; CT-WS-37; SEAM-22 §3.1 and §3.17 |
+| Change who may enable a `mint*` feature or mint an ID kind | `layers.toml` `[mint]` and `[mint.kinds]`; §3.5, §3.9, INV-WS-40, CT-WS-23 here; SEAM-02 INV-DM-32 and its ID registry issuer column |
+| Add or upgrade a third-party dependency | `[workspace.dependencies]`; `Cargo.lock`; `dependency-policy.toml` class (`[pure]`, `[service]`, `[tool]`, `[build-scripts]`, `[proc-macros]`); `deny.toml` if it brings a licence or confinement; native libraries it builds or loads in the unsafe/FFI inventory; 14-day age check; SBOM diff |
+| Select `cdylib` for providers (OD-WS-04) | Add `crates/nv-stx-provider-abi` to members, `layers.toml`, `unsafe-allowlist.toml` and §3.1-§3.2 here, together with SEAM-16 |
+| Change the NVIDIA shim build or loading model | `crates/nv-stx-nvidia-sys`, §3.9, §3.14, §3.16 here and SEAM-10 together (OD-WS-18) |
+| Change benchmark methodology or evidence bundle format | `schemas/evidence/*`, `tests/benchmarks/*`, §3.20 here; SEAM-18 if a counting rule changes |
+| Change toolchain, edition or target settings | `rust-toolchain.toml`, `rust-version`, `plugins/rust-toolchain.toml`, `tools/nv-stx-plugin/templates/*/rust-toolchain.toml`, `.cargo/config.toml`, §3.15-§3.16 here; rebuild every artifact; PDK compatibility BOM |
+| Change lints, profiles or features policy | Root `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, §3.7-§3.12 here |
+| Change evidence schemas or outcome rules | `schemas/evidence/*`, `nv-stx-testkit::evidence`, `xtask evidence validate`, §3.20 here, and every seam skill that quotes the outcome taxonomy |
+| Change a seam's version | That seam document, its owning crates' `SEAM_VERSION`, `schemas/workspace/seam-catalogue.toml` |
+| Guard the files above with the skill gate | Proposed entries for `.claude/hooks/skillgate-map.json` (`Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/*`, `deny.toml`, `clippy.toml`, `rustfmt.toml`, `schemas/workspace/*`, `schemas/evidence/*`, `tools/xtask/*`, `crates/nv-stx-testkit/*`, `tests/benchmarks/*`, `evidence/*`) are added by the skill-writing workflow, not by this document |
+
+## 14 Source trace
+
+| Requirement or statement | Citation |
+|---|---|
+| Three independently managed Rust components; small isolated C/C++ adapter for NVIDIA; KMS client library stays in other services | MVP §1 L10 |
+| Services built around a small shared Rust kernel and versioned extension contracts; kernel responsibilities; product plugins | MVP §1 L12 |
+| Workstations supply editing, off-card builds, PDK console/API/CLI/MCP | MVP §1 L22 |
+| Extension host is shared code, not a fourth authority or a daemon per package | MVP §3 L177 |
+| One signed ARM64 core-only package; no DOCA, TiKV, compiler, SDK in installation | MVP §3 L183 |
+| Built-in TLS/local-auth/signature substrate always available | MVP §3 L187 |
+| 64 MiB incremental installed core runtime target; symbols are separate downloads | MVP §3 L195 |
+| lb and storage separate supervised services sharing libraries and schemas | MVP §3 L218 |
+| Source compilation stays off card; every executable is native ARM64 Linux on the card | MVP §3 L230, L240 |
+| Rust primary language; common libraries, independent entry points | MVP §4 L286-L288 |
+| Shared Rust KMS client through versioned `KeyProvider`; LB/storage carry no root-provider credentials | MVP §4 L290 |
+| Pinned vendor headers, no unwind across FFI, `// SAFETY:` comments, fail-stop | MVP §4 L292 |
+| Fuzzing, sanitizers, concurrency testing | MVP §4 L294 |
+| Extension subsystem contracts; single native ARM64 Linux Rust target; safe author crates forbid unsafe | MVP §4 L300 |
+| Logical package versus process boundaries; no tenant native library in LB/storage/KMS | MVP §4 L302 |
+| Matching-build linking; versioned C ABI for independently loaded modules; no trait objects across unmatched builds | MVP §4 L304 |
+| SDK built against real implementations on a physical card; VM/hardware-free runs cannot qualify | MVP §4 L306 |
+| Dependency/unsafe inventories retained | MVP §4 L314 |
+| Shared domain logic separate from adapters; no per-byte virtual dispatch | MVP §4 L343 |
+| Trusted context; reject unknown required profiles; versioned formats from the first object | MVP §4 L333, L339 |
+| Pin CP-019 Rust client, TiKV, PD in M0 | MVP §6 L395 |
+| `aws-lc-rs` default provider, `rustls` TLS, ML-KEM/ML-DSA qualification, zeroisation, SBOM, advisory checks | MVP §10 L720-L724 |
+| `cryptoki` ≥ 0.12.1 (RUSTSEC-2026-0286) | MVP §10 L734; CHECK L248 |
+| Greenfield; versioned verification manifest; consumers re-run | MVP §18 L1270 |
+| Hardened checks: consumers, harness health before and after, NO DATA, paired positives | MVP §18 L1272-L1291 |
+| Review unsafe-block invariants of exercised adapters | MVP §18 L1333 |
+| Unselected transform packages physically absent in the eight-profile matrix | MVP §18 L1342 |
+| Rust package and console enrollment contract; provenance checks; C/C++ worker rejection | MVP §18 L1362 |
+| Raw benchmark inputs, versions and results kept in the repository | MVP §18 L1366 |
+| Plugin subsystem mandatory from M1; no duplicate kernel implementations | MVP §20 L1412 |
+| Management host built in, separate from loadable native provider processes | MVP §20 L1416 |
+| Linked TLS/crypto/schema libraries are built-in dependencies | MVP §20 L1418 |
+| Five kernel functions | MVP §20 L1434-L1438 |
+| Kernel consumes evaluator and metadata provider; no TiKV/ACE duplication | MVP §20 L1440 |
+| No arbitrary tenant `dlopen`; signed compatibility manifest | MVP §20 L1448 |
+| Extraction table (CP-021, CP-019, CP-014, CP-022 ...) | MVP §20 L1466-L1481 |
+| KMS crypto/PQ protocol and external/hardware integration belong to CP-022 within the KMS boundary; the kernel keeps root custody policy and key-release authority | MVP §20 L1477 |
+| Do not weaken TLS/evidence/signature validation; authenticated remote debug through the existing core channel | MVP §3 L206; DIST L5 |
+| Contract families defined in M0 | MVP §20 L1487-L1501 |
+| Native dependencies never permit a C/C++ plugin-owned worker | MVP §20 L1521 |
+| No vector DB, inference engine, GPU scheduler as core dependency | MVP §20 L1546 |
+| DEV-0..DEV-4 and M0-M3 definitions | MVP §21 L1560-L1573; PDE §7 L145-L149 |
+| Formats, provider ABI, hook semantics, package-state schemas versioned; no temporary monolith | MVP §21 L1584 |
+| All server services on Arm | MVP §22 L1592 |
+| Pin Rust toolchain/SDK versions, native ABI/loading policy, signing roots | MVP §23 L1690 |
+| First deliverable: M0 feasibility report, interface prototypes, hardware benchmark harness | MVP §23 L1692 |
+| Compiled signed bundles from Cargo workspaces; one deployment target; no build variants | MVP §23 L1744-L1748 |
+| Kernel identity binding, capability ceilings, generation checks, budgets, audit ordering | ADMIN §1 L17 |
+| Cards need no Cargo, compilation, build scripts | ADMIN §1.3 L72 |
+| Clients and CLI bindings generated from OpenAPI | ADMIN §3 L95 |
+| Rust-only precompiled packages; `.crate` is source; C ABI binds vendor libraries only | ADMIN §5.2 L196 |
+| One target, safe SDK, forbid unsafe, SDK shim boundary, declared FFI, no card toolchain | CPD L19-L21 |
+| Native providers outside the host failure boundary; CP-023 typed dispatch across the process boundary | CPD §1 L45 |
+| Host TLS/crypto/schema libraries are compiled dependencies | CPD §1 L35 |
+| Parallel workstreams | CPD §5 L234 |
+| Release gates inherit §18; native providers follow §4 unsafe rules | CPD §6 L242 |
+| First-party package set uses the public SDK | MKT §1 L25 |
+| Native ARM64 Linux Rust only; roles are authority boundaries | MKT §5 L169 |
+| Rust exclusive; `#![forbid(unsafe_code)]`; generated shims in a separate SDK crate | MKT §5 L178 |
+| Declared FFI only in qualified adapters; unsafe exceptions qualified; audit unsafe | MKT §5 L180 |
+| Crate is build unit; pipeline binds provenance, digests, target/CPU, ABI | MKT §5 L182 |
+| Versioned ABI for loaded providers; matching-build Rust crates link directly | MKT §5 L184 |
+| Companion provider SDK with doubles | MKT §9 L418 |
+| Native providers inherit §4 unsafe, FFI, panic and DMA rules | MKT §9 L432 |
+| `cargo test` for host fixtures; PDK reports card evidence separately; doubles never satisfy integration | MKT §11 L533, L553 |
+| SDK version policy, generated RPC/ABI bindings | MKT §11 L592 |
+| SDK CI recipe: dependency policy, unsafe/FFI checks, SBOM, secret scanning; provenance needs builder evidence | MKT §13 L661 |
+| Production rejects unsigned builds, undeclared unsafe/FFI, missing provenance | MKT §17 L741 |
+| Off-card compilation on any workstation architecture; unit results separate | PDE §1 L13 |
+| Compatibility BOM includes Rust toolchain and lockfile | PDE §2 L23 |
+| Core-only artifact contents | PDE §2 L29 |
+| Pinned toolchain, lockfile, CPU baseline; isolated build scripts without credentials | PDE §5 L105 |
+| Debug and optimized builds reported separately; matched symbols | PDE §5 L111 |
+| PASS / product failure / harness failure / unsupported / NO DATA | PDE §6 L133 |
+| Same SDK for first-party teams | PDE §7 L153 |
+| Dependency/build graph audit; crate lint does not cover transitive deps | DIST §1 L13 |
+| Sole target; capability differences are qualification metadata | DIST §1 L17 |
+| No `.rlib`/trait object runtime ABI; native failure outside the host | DIST §1 L23 |
+| Builds pin toolchain, lockfile, features, CPU/OS; no credentials in builds | DIST §2 L27 |
+| No card-side compilation fallback | DIST §2 L39 |
+| Symbols matched to executable digest | DIST §2.1 L61 |
+| JSON Schema 2020-12 dialect for configuration | PCFG §2 L21 |
+| Scaffold, forbid unsafe, pinned toolchain and lockfile, no card build | PCFG §7 L193-L195 |
+| Versioned persisted schemas and capability negotiation frozen at M0 | COV §2 L63 |
+| Zero-plugin host requires no CP-018/019/021/022/023, TiKV, RDMA | COV §3 L77 |
+| Formats identical across Arm64 and x86_64 | CONF §7 L316 |
+| Native C/C++ behind reviewed Rust boundaries; adapters in Rust | NVI §3 L138 |
+| Greenfield: no Rust source or Cargo manifest exists | CHECK L35 |
+| BlueField must own or access the disks without a host storage service (fsp01 data disk does not) | MVP §1 L48 |
+| Empty-core startup creates no DMA/RDMA/device state | MVP §3 L189 |
+| Single-card testing proves only its local path; qualify SKU, CPU features and symbols | MVP §3 L254 |
+| One S3/object engine; internal Rust/API boundaries, no extra daemons | MVP §4 L318 |
+| Kernel retains exclusive namespace ownership, scoped allocation capabilities, generation checks, guards | MVP §5 L353 |
+| No ML-KEM/ML-DSA PKA acceleration; qualify Rust PQC on Arm CPUs | MVP §10 L691 |
+| `aws-lc-rs` calls native AWS-LC through FFI | MVP §10 L722 |
+| No core registry client, source compiler or permanent deployment worker for console delivery | MVP §15 L1035 |
+| Kernel keeps event/counter emission, audit admission/ordering, protected spool | MVP §16 L1085 |
+| Hardened checks verbatim; pre/post health record contents; positive before fault; pairing rules | MVP §18 L1272-L1291 |
+| Regression consumers CP-007/CP-008 and conformance suites | MVP §18 L1270 |
+| Core-only footprint states compared | MVP §18 L1358 |
+| Extend typed capability APIs rather than hardwire features into the kernel | MVP §20 L1503 |
+| Contract families are logical contracts, not services | MVP §20 L1487 |
+| M0 deliverables and exit evidence; M0 stop/go | MVP §21 L1566-L1570, L1582 |
+| Speedup claims must include frontend, uplinks, skew, TLS and relay | MVP §23 L1684 |
+| AWS Rust crypto releases and KMS consensus/state selected | MVP §23 L1682 |
+| Optional runtimes, SDK/developer assets outside the empty core | MVP §23 L1736 |
+| Kernel: durable admin transitions, budget reservations, audit/outbox ordering | ADMIN §1 L17 |
+| CLI and generated-client coverage in acceptance; coverage manifest drift check | ADMIN §8 L245; ADMIN §10 L374 |
+| Ordinary tenant plugins in confined workers; no provider code in the recovery host | CPD L31 |
+| CP-005, CP-006, CP-009..CP-023 privileged providers | CPD §1 L53 |
+| Reference AuthenticationProvider, no new CP identifier | CPD §2 L83, L91 |
+| Mandatory audit creation, spool admission, security decisions kernel-controlled | CPD §3 L129 |
+| Kernel lifetime ownership prevents reuse while DMA is live; TiKV client pinned and qualified | CPD §4 L155, L159 |
+| CP owners maintain executable contract fixtures | CPD §5 L202 |
+| Delivery DAG: host, kernel contracts, foundation, PDK, providers | CPD §5 L206-L231 |
+| API completeness gate; generated consumers use the same interfaces | CPD §6 L244 |
+| M0: zero-plugin host first, then frozen provider/SDK/hook contracts | CPD §6 L248 |
+| Repeatable evidence export; single card does not prove failure domains | CPD §6 L267 |
+| Eight transform combinations with unselected packages absent | CPD §6 L275 |
+| Kernel is small; algorithms in providers | CPD §7 L296; MKT §1 L35; MKT §3 L129 |
+| Generated management SDKs and CLI parity in M1 | MKT §9 L304 |
+| Undocumented host functions cannot substitute the runtime API | MKT §9 L390 |
+| Method allowlists per RPC profile | MKT §9 L412 |
+| SDK generates release digests, defaults and evidence | MKT §9 L491 |
+| `nv-stx-plugin test` reports unit and physical suites separately | MKT §11 L543 |
+| Workstation host helpers are not a deployment platform | MKT §11 L551 |
+| Benchmark profiles, scale, metrics, thresholds; no laptop line-rate claim | MKT §12 L624 |
+| Core-only footprint measured on cards; host timing does not qualify | MKT §17 L771 |
+| Precise Rust SDK/ABI and OS dependency versions chosen in P0/M0 | MKT §17 L776 |
+| Empty host performs no vendor SDK initialization | NVI §3 L138 |
+| Configuration never compiles or fetches a crate on a card | PCFG §1 L13; PCFG §7 L195 |
+| SDK conformance names field, constraint and fix | PCFG §7 L201 |
+| Core version/build exposed by node status and health APIs | COV §3 L85 |
+| Confidential layer optional for baseline; no implicit M0-M3 TEE/GPU dependency | CONF §1 L15; CONF §1.1 L42 |
+| Baseline adapters in process; no second S3 semantics or mandatory TEE runtime | CONF §1.3 L60, L74 |
+| Shared object-engine code retained for the confidential layer | CONF §5.2 L187 |
+| M3-to-C1 handoff of formats and fixtures | CONF §15.4 L641 |
+| No whole NVIDIA stack in the core; release records use immutable commits | NVI §1 L9, L13 |
+| No inference scheduler or CUDA runtime in the host | NVI §2 L107 |
+| FP families add no mandatory kernel services; no AI dependency in the kernel | FPC L17, L82 |
+| Extend a core contract only for a missing invariant | FUTURE-AI-DATA-CENTER-PLAN §3 L46 |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial draft |
+| 0.1 | 31 October 2026 | Verification pass (IDs unchanged, new IDs appended): corrected [ARCH] tags that overstated the architecture (workspace-wide `aws-lc-rs`, offline builds, one CPU baseline, mandatory plugin `forbid`, C/C++ location, crate chain names, `HookDispatcher`/`RequestContext` names); fixed citations (CPD §2 L83, COV §3 L85, CPD §4 L159, MKT §11 L555-L570); aligned `nv-stx-nvidia-sys` with SEAM-10 (OD-WS-18), added conditional `nv-stx-provider-abi` (SEAM-16 OD-EXT-03) and the agent's `nv-stx-rpc` edge (SEAM-17 OD-MGT-02); made verification manifests blocking from M0 (CT-WS-16); resolved the HarnessFailure/NO DATA wording (OD-WS-17) and the evidence-storage conflict with MVP §18 L1366 (OD-WS-10); allowed `libgcc_s` in the `NEEDED` allowlist; added kernel restatements, benchmark methodology, evidence pairing and fault prechecks; rewrote the stage table against MVP §21 / PDE §7 with fsp01 limits; added INV-WS-41..46, CT-WS-26..33, OD-WS-17..18 |
+| 0.1 | 31 October 2026 | Cross-seam audit fixes (IDs unchanged, new IDs appended): CP-015 `native_mem` unsafe allowlist entry and the `[native-providers]` L2n allowlist (CP-010/011/012/015; SEAM-10 §3.1, §3.15, OD-FFI-17); complete L1/L2 same-layer allowlist with a `layers.toml` sketch, `nv-stx-auth` forbidden edges, acyclicity check (CT-WS-35) and SEAM-26 OD-NVP-19 (b) as WS default (OD-WS-20); not listed: net/transport/locks → platform (OD-WS-20) and net → admission, which would close net → admission → topology → net (OD-WS-19); linkage plan: CP-018 static in storage, lb links `nv-stx-extension` (`gate`) and `extension-api`, agent links `metadata` client types, `platform` and `extension-api::provider_channel` instead of `nv-stx-rpc` (SEAM-16 §3.1), console links `auth`, verifier links `errors`, `rpc` and the journal consensus library (§3.14 shared with `nv-stx-kms-core` as separate stores, SEAM-13 OD-ID-03); new core-only artifact `nv-stx-helper` in INV-WS-09, CT-WS-07 and the 32 MiB ceiling; card `nv-stxctl` never enables `nv-stx-identity/verifier` (CT-WS-36); per-feature mint allowlist replacing kernel-only minting (INV-WS-40, CT-WS-23; resolves the mint part of SEAM-02 OD-DM-17); `check-seams` regex admits digit-bearing codes such as `S3` (CT-WS-34); `seams-owned` must be empty for services, providers, plugins, tools and the kernel; top-level `packaging/` (SEAM-19 OD-DEP-19); three-case `schemas/` naming rule (§3.18) |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: `mint-ids` allowlist aligned with SEAM-02 OD-DM-17 (a) and INV-DM-32 (kernel; verifier 0x0019 and 0x00E0-0x00EF; console 0x00C0-0x00CF; never `nv-stx-metadata`) in `[mint]`/`[mint.kinds]`, §2, §3.5, §3.6, §3.9, §7, INV-WS-40, CT-WS-23 and §11; L1 edges billing → telemetry and mgmt-api → config, L2 edges s3 → locks and kms-client → locks; `ProcessingAuthority` trait and `PublicationSink` homed in `nv-stx-extension-api` (SEAM-16 OD-EXT-28 (a), OD-EXT-01 (a)); `rustcrypto-pqc` and `ml-kem`/`ml-dsa` moved to CP-022 (MVP §20 L1477; SEAM-22 OD-KMS-19 (b)); conditional `nv-stx-secret-mem` (SEAM-15 OD-KEY-07 (b)); linkage plan: agent links `kms-proto` (`admin`, OD-KMS-01), lb links `locks` and `billing`, storage links `billing`, console enables `mint-ids`, verifier drops `nv-stx-rpc` for the `nvid/1` codec in `nv-stx-identity`; `nv-stx-package` split SEAM-19 manifest core / SEAM-16 `extension` section; per-role readiness types and `NodeMode` homed in `nv-stx-config` (SEAM-11 OD-TOP-25 (a)); size budgets taken from SEAM-19 §3.16 (36/14/8 MiB) instead of the 32 MiB ceiling; `schemas/rpc/v1/` exception and accepted fixture placements (§3.18); INV-WS-16 and INV-WS-23 retagged mixed; console/verifier names marked as product-owner decision |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: (1) §3.3 edges deliberately not listed: no same-layer edge out of `nv-stx-metadata` (to s3, auth, locks or admission) and no auth → s3 edge for the CP-019 LB adapter, SEAM-03 §3.8 guard and `CredentialAuthority::derive` types, which travel as `nv-stx-types` types, plain values or record bytes (SEAM-03 §3.16, OD-MD-25); (2) Cross-seam adjudication (IDs unchanged, CT-WS-37 appended): named provider → L4 exception `layers.toml` `[kms-providers]` lets `nv-stx-cp-022-kms-adapters` depend on `nv-stx-kms-core`, module `custody` only, to implement SEAM-22's `CustodyProvider`/`ProviderOperation` (§2 trusted-providers row, §3.3 diagram, L5 row, `providers/*` forbidden-edge row and sketch, §3.4 principle and custody row, §3.14 row and `deny.toml` wrappers, §3.21, §11, §13; SEAM-22 §3.1, §3.17; SEAM-16 §3.19.2); (3) `ArtifactDigest` home: `nv-stx-types::artifact` (SEAM-02 §3.7b), re-exported by `nv-stx-package`; SEAM-19 semantics, SEAM-02 encoding; new §3.4 row, `PackageVerifier` row amended, §11 SEAM-02 and SEAM-19 rows updated; no new crate edge; (4) Cross-seam adjudication (no edge added, no ID renumbered): §3.4 records `EndpointRecord`, `project()` and SEAM-07's per-alias projection `EndpointAliasBinding` in `nv-stx-net::endpoint` (SEAM-12 §3.8.6; SEAM-07 §3.5); (5) §3.6 linkage: `nv-stx-lb` and `nv-stx-storage` link `nv-stx-mgmt-api` (SCC message types and the `nv-stx.mgmt-handler.v1` `dispatch` bodies) to answer SEAM-17 §3.2.1 `ProductDispatch` for the statically linked CP-021, and CP-018 and CP-019 (including SEAM-14 `internal.auz.evaluate`); (6) Cross-seam adjudication (IDs unchanged): `[mint.kinds]` follows the SEAM-02 issuer column (OD-DM-17 (c)). The console now has 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8; the verifier has 0x0019 and 0x00E0-0x00E7. Edits in §2, §3.3, §3.5, §3.6, §3.9, INV-WS-40, §7, CT-WS-23 (new positive and negative fixtures) and §11 |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 2: (1) IDs unchanged: SEAM-02 OD-DM-17 is now cited at its recommended default (c), the per-kind allowlist, in §3.5, the §3.9 `mint*` row, the INV-WS-40 tag and the §11 SEAM-02 row. These were formerly cited as option (a), kernel-only minting, which would forbid the verifier and console grants this seam lists. `[mint]`, `[mint.kinds]`, INV-WS-40 and CT-WS-23 are unchanged; (2) Cross-seam adjudication (no edge added, no ID renumbered): the §3.8 `nv-stx-metadata` manifest sketch now lists `seams-consumed = ["SEAM-02", "SEAM-20"]`, as SEAM-03 §3.2 does. The CP-019 LB adapter carries SEAM-18 `ProducerKind` as a `u8` code (SEAM-03 §3.16), so `nv-stx-metadata` has no `nv-stx-telemetry` dependency |
+| 0.1 | 31 October 2026 | Citation correction (no contract change): the INV-WS-16 and §13 citations of DIST line 5 no longer name §1, because that line is the document preamble and §1 starts at L7 |

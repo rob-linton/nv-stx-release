@@ -1,0 +1,2079 @@
+# SEAM-03 Metadata database (TiKV/PD) and MetadataAuthority
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-03 / metadata-store / MD |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
+| nv-stx services and tools involved | **nv-stx-storage** (hosts the kernel that coordinates publication, and the CP-019 namespace-enforcing broker that alone holds TiKV/PD credentials, runs the per-deployment MVCC GC coordinator and serves the nv-stx-lb metadata adapter); **nv-stx-lb** (client of the private placement-hint/metadata adapter, read-only except the write-only `AppendMeterCheckpoint` of OD-MD-22; no TiKV credentials); **nv-stx-agent** and its built-in management host (routes `S/metadata/*`, `/v1/search` and other metadata-backed requests; routes CP-023 handlers, which run as a separate provider process outside the host's failure boundary (CPD §1 L45) and whose product, tenant and billing records live in the administrative domain; the host journal is never MD); **extension host and plugin workers** (`ScopedCatalog` facade, binding-private state, durable jobs, receipts, outbox consumers; never raw TiKV); **nv-stx-kms** (never stores its state in the storage TiKV/PD; MD stores namespace-scoped key references and envelopes, and optional metadata-value encryption uses KMS metadata key hierarchies); **nv-stx-verifier** (admits the service identities of TiKV/PD members, CP-019 broker instances and restore targets; stores no MD records in v0.1); **nv-stx-console** (stores no MD records, never polls the storage database, reads status only through the management API); **nv-stxctl** (metadata health, GC status, search, locks, backups through the management API only); **nv-stx-plugin** and the **PDK MCP adapter** (`tools/pdk-mcp/`) (no direct database control plane; fixtures through real APIs; diagnostics through scoped APIs); third parties **TiKV** and **PD** (the database); **HAProxy** (must never hold TiKV credentials, object keys or chunk placement). The service names `nv-stx-console` and `nv-stx-verifier` are a [PROPOSED] decision, named by product owner 31 Oct 2026; the architecture does not name them |
+| Owning crates | `crates/nv-stx-metadata/` (contract traits, key codec, value codec, record schemas, search query/page types; pure, no I/O); `providers/cp-019-tikv-metadata/` (CP-019 broker, pinned TiKV client, GC coordinator, nv-stx-lb adapter server; links `crates/nv-stx-kms-client/` only for the optional metadata-value encryption of §3.22) |
+| Consuming crates/services | `crates/nv-stx-kernel/`, `crates/nv-stx-object-io/`, `crates/nv-stx-locks/`, `crates/nv-stx-s3/`, `crates/nv-stx-rpc/` (adapter envelope), `crates/nv-stx-topology/`, `crates/nv-stx-auth/`, `crates/nv-stx-admission/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/` (facade types only), `crates/nv-stx-mgmt-api/`, `crates/nv-stx-telemetry/`, `crates/nv-stx-testkit/`; providers `cp-013-placement`, `cp-018-authz`, `cp-021-s3`, `cp-023-admin`, the CP-005, CP-016 and CP-017 provider crates under `providers/`, and the CP-001..CP-004 plugin crates under `plugins/` (through the SDK only, SEAM-01 §3.1-§3.3); services `services/nv-stx-storage/`, `services/nv-stx-lb/`, `services/nv-stx-agent/`; `tools/nv-stxctl/` (through MGT only) |
+| Machine-readable schemas | `schemas/records/md/key-layout.v1.toml` (family registry), `schemas/records/md/value-header.v1.md` (header byte layout), `schemas/records/md/*.proto` (value bodies), `schemas/records/md/golden/` (hex fixtures for every family), `schemas/rpc/md-lb-adapter.v1.proto` (logical adapter messages; envelope is SEAM-08), `schemas/records/md/search.v1.schema.json` (`POST /v1/search` request/response bodies, §3.11; route, authentication and HTTP envelope are SEAM-17), `schemas/errors/md.v1.toml`, and the `nvstx_md_*` rows (`owner_seam = SEAM-03`) of SEAM-18's `schemas/telemetry/metrics.v1.yaml` (no per-seam metric file, SEAM-18 §3.11) (all to be created; file names follow SEAM-01 §3.18 `<name>.v<major>.<ext>` and SEAM-20 §3.4) |
+| Architecture sources | MVP §1 (L10-L48), §3 (L80-L283), §4 (L318-L349), §5 (L359-L375), §6 (L381-L501), §7 (L504-L572), §8 (L576-L582), §9 (L586-L614), §10 (L633-L752), §11 (L758-L812), §12 (L822-L973), §13 (L979-L993), §14 (L997-L1013), §15 (L1029-L1067), §16 (L1093-L1163), §17 (L1199-L1208), §18 (L1232-L1354), §20 (L1418-L1550), §21 (L1554-L1585), §23 (L1680-L1764); ADMIN §1-§9; MKT §1-§17; CPD §1-§7; PDE §1-§8; COV §1-§10; CONF §1-§14; CHECK H1; FPC §2-§8; NVI §3-§5; DIST §2, §5, §6; PCFG §1-§7; FUTURE-AI-DATA-CENTER-PLAN §3-§9; FUTURE-FEATURES FF-006; AI-DATA-FACTORY-FEATURE-GAPS §3, §5 |
+
+## 1 Purpose and boundary
+
+This seam is the contract between every nv-stx component that reads or writes durable logical metadata and the one shared TiKV/PD deployment behind the CP-019 broker. It owns the bytes in TiKV and the typed operations that produce them.
+
+What crosses this seam:
+
+| Crossing | From | To | Carried |
+|---|---|---|---|
+| Kernel to MetadataAuthority | `nv-stx-kernel` in nv-stx-storage | CP-019 (`MetadataAuthority` implementation) | Guarded transactions, point reads, ordered LIST, search, snapshot leases, outbox reads, health |
+| CP-019 to TiKV/PD | `cp-019-tikv-metadata` | TiKV stores and PD members | Encoded keys and values through the pinned TiKV client over authenticated TCP/gRPC |
+| nv-stx-lb to metadata adapter | nv-stx-lb | CP-019 adapter in nv-stx-storage (local IPC or mTLS RPC) | Read plans, page windows, hint and limits invalidations, signing-key derivation, policy-state, limits and time-state point reads, and one write-only meter-checkpoint append (closed operation set, §3.16) |
+| Extension host to ScopedCatalog | `nv-stx-extension` broker serving plugin workers | CP-019 | Bounded catalog reads, snapshot cursors, change batches, binding-private state |
+| Management host to MetadataAuthority | nv-stx-agent (MGT routes, CP-023) | CP-019 | Admin-domain records, infra catalog operations, metadata health, search; for CP-023 under `ScopePurpose::MeteringReconcile`, usage-counter reads and per-bucket version counts (`count_bucket_versions`, OD-MD-26) |
+| Backup/GC planners to MetadataAuthority | CP-005, CP-016/CP-017 in nv-stx-storage | CP-019 + kernel | Snapshot leases, outbox frontiers, recovery barriers, record-directory candidates |
+
+Explicit non-goals (owned by a neighbour; this document states only the interface):
+
+- Identity types and their semantics (tenant, namespace, bucket, generation, principal): SEAM-02 DM. MD owns only their byte encoding inside keys.
+- Writer-lock and Object Lock semantics, epochs, FreshnessProvider hooks, time policy: SEAM-06 LK. MD stores the lock and retention record bytes.
+- S3 wire semantics of LIST, versioning, versionId strings, error XML: SEAM-07 S3. MD executes ordered queries.
+- Publication and crash protocol ordering: SEAM-05 IO. MD supplies transactions, guards and markers.
+- On-disk XFS record and manifest framing: SEAM-04 PF. MD stores manifest pages and record-directory entries that reference PF handles.
+- Quota semantics and backpressure: SEAM-21 ADM. MD stores the records.
+- Backup protocol, destinations, RPO and restore authority: SEAM-24 BAK. MD supplies snapshot leases, outbox, barriers, export/import of logical records and the staging domain.
+- Billing semantics: SEAM-25 BIL. MD stores the administrative-domain record bytes.
+- TiKV/PD process placement, data directories, presets and upgrades: SEAM-19 DEP. Ports and planes: SEAM-12 NET. mTLS identities: SEAM-13 ID.
+- The node-local host installation journal of nv-stx-agent: SEAM-17 MGT and SEAM-19 DEP. It is not part of MD and never substitutes for it. [ARCH] The built-in management host uses ordinary host state storage, not the customer XFS/TiKV stack (MVP §1 L14).
+- HTTP routes, authentication and problem documents of `POST /v1/search`, `B/metadata-indexes`, `N/objects/{object_ref}/metadata` and the reserved `N/vector-*`, `N/rag-queries`, `N/context-caches`, `N/datasets` families: SEAM-17 MGT. MD owns the search request/response body contract (query model, keyset cursor, counts/facets, explain, watermark) because CP-019 implements typed search [ARCH] (MVP §7 L504, L524) [PROPOSED] ownership split (OD-MD-19).
+- FP-01..FP-04 provider traits (`DerivedIndexProvider`, `RetrievalPipeline`, `DatasetPreparationProvider` and the KV-cache family): SEAM-16 EXT. MD supplies only the snapshot, changefeed-frontier and catalog primitives they wrap (§3.11) (OD-MD-19).
+- FF-016 tables/queries and any external SQL/Arrow query protocol: [ARCH] not part of the M1 metadata-store API (COV §6 L178), and a query protocol is published per adapter, never inferred from the TiKV layout (COV §6 L168).
+
+## 2 Parties and responsibilities
+
+| Party | Role | Must | Must not |
+|---|---|---|---|
+| nv-stx-storage: kernel (`crates/nv-stx-kernel/`) | Coordinator of canonical state transitions | [ARCH] Coordinate publication, capability/policy generations and commit guards through CP-019 (MVP §6 L383); build `MetadataScope` only from verified context (MVP §6 L387); recheck authority, conditional head, locks/fences, receipts and durability under CP-019 guards (MVP §9 L596) | [ARCH] Duplicate TiKV/query logic (MVP §20 L1440; CPD §4 L159); run plugin callbacks inside a metadata transaction (MVP §9 L596) |
+| nv-stx-storage: CP-019 broker (`providers/cp-019-tikv-metadata/`) | Sole constructor of TiKV requests; namespace enforcement | [ARCH] Hold TiKV/PD credentials inside the trusted provider (MVP §6 L385); centralize key encoding; enforce bounds; reject cross-namespace requests before submission; validate returned ownership before release (MVP §6 L387); own MVCC safe-point coordination (MVP §6 L401; CPD §4 L159) | [ARCH] Expose raw range/admin APIs, reverse/boundary scans, forged transaction members or foreign continuations (MVP §18 L1295); return TiKV pages to tenant code (MVP §6 L440) |
+| nv-stx-storage: GC coordinator role (inside CP-019) | One fenced MVCC GC coordinator per deployment | [ARCH] Advance the safe point monotonically below every protected timestamp across all namespaces, the infrastructure catalog and backup retention; pause on uncertainty (MVP §6 L403-L405) | [ARCH] Let any namespace advance the shared safe point (MVP §6 L403) |
+| nv-stx-lb | Consumer of the private metadata adapter | [ARCH] Call the CP-019 adapter over narrow authenticated local IPC or mTLS RPC; keep a bounded namespace-private in-memory hint cache keyed by exact identity and internal generation (MVP §12 L880-L882) | [ARCH] Hold any TiKV/PD credential or arbitrary query interface (MVP §12 L880); be the sole authority for uploads, locks, quotas or publication outcomes (MVP §12 L852) |
+| nv-stx-agent and built-in management host | Serves metadata-backed management routes; routes CP-023 handlers across a process boundary | [ARCH] Serve `S/metadata/health`, `/topology`, `/gc-status`, `N/reclamation-status` (ADMIN §9.3 L300) and `/v1/search` (ADMIN §9.2 L279); CP-023 stores authoritative records through CP-019 (COV §3 L79) | [ARCH] Depend on CP-019/TiKV to boot or serve host APIs (ADMIN §1.1 L21; MVP §20 L1418); load CP-023 or other native providers into the host process (CPD §1 L45); store customer catalogues or act as a fallback cluster database in its journal (MVP §20 L1418; ADMIN §1.1 L36); expose an API that advances safe points or executes raw TiKV ranges (ADMIN §9.3 L300) |
+| CP-023 product administration (provider process outside the nv-stx-agent host failure boundary, reached by bounded typed dispatch from the agent's router) | Producer/consumer of administrative-domain records | [ARCH] Keep tenant billing records in protected administrative metadata domains of the shared engine (MVP §15 L1065); product local accounts in CP-019 (ADMIN §3.1 L110); run outside the host supervisor's failure boundary (CPD §1 L45); use the same scoped authority, metadata and job interfaces as other providers (CPD §5 L234) | [ARCH] Introduce a second authority or database (MKT §3 L129); import users into the host journal on metadata loss (CPD §6 L263); acquire undocumented database or namespace privileges (CPD §5 L234) |
+| Extension host (`crates/nv-stx-extension/`) and plugin workers | Consumers of `ScopedCatalog` | [ARCH] Use the bounded catalog facade (MVP §20 L1493); keep binding state through `host.state_get` / `state_compare_exchange` (MKT §9 L406); persist installations, bindings, jobs, receipts and lineage through CP-019 (MKT §16 L712) | [ARCH] Receive raw TiKV sessions, credentials or caller-selected prefixes (MKT §14 L675; CONF §5.3 L206); run inside a metadata commit transaction (CPD §2 L79) |
+| CP-005 backup, CP-002 inventory, CP-001 notifications | Long readers and outbox consumers | [ARCH] Register protected timestamps before reads (MVP §6 L403); consume the namespace-private transactional outbox at least once with idempotent application (MVP §14 L1005) | [ARCH] Silently continue from a newer snapshot after lease expiry (MVP §6 L405); export another namespace's records (MVP §14 L1005) |
+| CP-016/CP-017 planners | Reclamation and repair proposals | [ARCH] Propose; the kernel rechecks reachability, retention and pins in the authoritative transaction (MVP §10 L746) | [ARCH] Hold deletion authority (MVP §10 L746) |
+| CP-018 policy evaluator | Producer/consumer of descriptor and identity-mapping records | [ARCH] Evaluate inside the trusted boundary; decisions bound to policy generation (MVP §13 L977) | [ARCH] Keep authoritative authorization state anywhere other than the metadata database, which is authoritative for authorization state (MVP §6 L500); [PROPOSED] cache decisions beyond the policy generation they were bound to |
+| nv-stx-kms | Key authority referenced by MD records | [ARCH] Keep its state recoverable without the storage TiKV/PD deployment (MVP §10 L678) | [ARCH] Store state needed for its own recovery in the storage TiKV/PD (MVP §10 L678); [PROPOSED] hold any TiKV/PD client or credential at all |
+| nv-stx-verifier ([PROPOSED] decision, named by product owner 31 Oct 2026) | Admits service identities that MD relies on | [ARCH] Associate approved service identities with devices and namespace/role policy (MVP §3 L169) | [ARCH] Grant hardware attestation to TiKV/PD processes merely because they run on an admitted card (MVP §3 L260) |
+| nv-stx-console ([PROPOSED] decision, named by product owner 31 Oct 2026) | Remote observer; also the PDK console backend | [ARCH] Consume management/telemetry APIs (MVP §15 L1029) | [ARCH] Poll the storage database (MVP §15 L1029); hold a duplicate customer database (DIST §6 L151); act as a customer database or off-card storage/metadata service in its PDK role (PDE §4 L72) |
+| nv-stxctl | CLI over MGT | [ARCH] Use the documented API (ADMIN §1 L15) | [ARCH] Require direct TiKV edits (ADMIN §1 L15) |
+| nv-stx-plugin and PDK MCP adapter | Developer tooling | [ARCH] Provision fixtures through real product APIs on shared infrastructure (PDE §2 L37) | [ARCH] Provide a direct database control plane (PDE §1 L15); use database edits to make tests pass (PDE §6 L131; §7 L153) |
+| TiKV | Shared transactional KV store | [ARCH] Serve namespace and infrastructure domains on shared WAL/SST/Raft resources (MVP §6 L385); hold namespace-enforced logical metadata, manifests, indexes, uploads, locks, policy and recovery state with broker-only raw access (MVP §3 L167) | [ARCH] Be treated as an authorization or encryption boundary through keyspaces or prefixes (MVP §6 L387) |
+| PD | Placement driver and timestamp oracle | [ARCH] Three members on approved DPUs initially, five for the two-failure target (MVP §3 L168) | [ARCH] Be deployed per namespace (MVP §6 L385) |
+| HAProxy | TCP frontend | [ARCH] Know only endpoint membership and minimal health (MVP §12 L828) | [ARCH] Hold TiKV credentials, object keys or chunk placement (MVP §12 L828) |
+
+## 3 Contract
+
+### 3.1 Deployment model
+
+| Statement | Tag |
+|---|---|
+| Metadata uses TiKV transactional KV with PD, without TiDB SQL or TiFlash. | [ARCH] (MVP §6 L385; AI-DATA-FACTORY-FEATURE-GAPS §3.6 L107) |
+| One qualified shared TiKV/PD deployment serves many namespace domains through CP-019. Namespace creation starts no database or PD quorum; no per-namespace database or PD instance exists, including as a fallback or premium option. | [ARCH] (MVP §6 L385; §5 L361; §18 L1297; MKT §3 L84) |
+| WALs, SST files, region/Raft resources, storage encryption, connection pools and maintenance may be shared. Record separation does not require separate SST/WAL files. | [ARCH] (MVP §6 L385, L387) |
+| The protected infrastructure catalog occupies its own domain in the same deployment, with authority distinct from customer metadata; correlated loss of both is accounted for. | [ARCH] (MVP §6 L426) |
+| Administrative product records (CP-023: tenants, product local accounts, installations, billing) occupy protected administrative domains of the same engine. | [ARCH] billing records in protected administrative domains (MVP §15 L1065), installation approvals through CP-019 (MKT §16 L712), product local accounts in CP-019 (ADMIN §3.1 L110); [PROPOSED] tenant records, accounts and installations share the administrative domain class |
+| Exactly one TiKV/PD deployment per nv-stx cluster in M1. Records carry `md_deployment_id` (SEAM-02 `MetadataDeploymentId`, kind `0x002C`, minted at metadata-deployment bootstrap and recorded in DeploymentDescriptor `0x40`/`0x01`) so a later multi-deployment profile can bind each namespace to one deployment. | [PROPOSED] (OD-MD-11) |
+| TiKV/PD run only on approved BlueField DPUs; ingress-only nodes own no metadata members, and adding an ingress role creates no database voter. | [ARCH] (MVP §1 L10; §3 L82, L168; §12 L822) |
+| Each record has a small replica group, not 64 copies. | [ARCH] (MVP §6 L385) |
+| Metadata WAL/SST files live on NVMe, isolated from bulk object writes. | [ARCH] (MVP §5 L365; §18 L1232) |
+| TiKV's authenticated TCP/gRPC transport is used (a proposed exception to RDMA-only networking); metadata traffic is bounded and kept off the payload path. | [ARCH] (MVP §6 L397) |
+| The transaction and query contract does not depend on where TiKV/PD runs. | [ARCH] (MVP §4 L341) |
+| Metadata replicas are restored only through the database's supported recovery process. | [ARCH] (MVP §17 L1203) |
+| nv-stx-storage, nv-stx-lb and nv-stx-kms have no runtime dependency on an external metadata database; all metadata execution stays on BlueField with no host CPU dependency. | [ARCH] (MVP §3 L80; §22 L1606) |
+| Moving LB/storage/metadata roles between approved DPUs never changes S3 behaviour, immutable record formats, namespace identity or the metadata authority. | [ARCH] (MVP §3 L218) |
+| If the TiKV resource/isolation gate fails, the hardware requirement or the database decision is revised explicitly; a custom RocksDB/Raft database is a separate engineering project, never a fallback. | [ARCH] (MVP §6 L393) |
+| Development cards run the real shared TiKV/PD on the card: explicitly configured single-member groups with qualified small resource settings and separate logical customer and infrastructure domains, in both the no-transform/no-data-KMS and the key-using configuration; never a host-side database, mock store or VM/emulator. | [ARCH] (MVP §3 L222, L230, L254) |
+
+Member counts per profile (counted per physical member, never per namespace):
+
+| Profile | TiKV replicas | PD members | Source |
+|---|---|---|---|
+| Single-DPU development | 1 (explicit single-member group; both logical domains) | 1 | [ARCH] (MVP §3 L230; §11 L762) |
+| Two nodes | Experimental only; no ordinary three-member independent quorum | - | [ARCH] (MVP §11 L763) |
+| Three nodes | 3 | 3 | [ARCH] (MVP §11 L764) |
+| Four or more nodes | 3 initially | 3 initially | [ARCH] (MVP §11 L765) |
+| Two-node control-plane failure target (EC tier) | 5 | 5 | [ARCH] (MVP §11 L766; §3 L168) |
+| Five voters, one-rack-loss tolerance | No rack holds more than 2 voters | same | [ARCH] (MVP §11 L806) |
+| Five voters, two-rack tolerance | Any two racks together hold at most 2 voters | same | [ARCH] (MVP §11 L806) |
+| Three replicas with one-rack tolerance | Metadata/PD topology also survives any one rack loss (3 voters in 3 racks) | same | [ARCH] (MVP §11 L799) |
+
+[ARCH] Data redundancy and metadata quorum are separate conditions; policies must leave both surviving data and the metadata/PD quorum after the advertised failure (MVP §11 L768, L795). [ARCH] Single-card development must not fabricate independent replicas or voters by starting extra processes (MVP §3 L232). Voter placement mechanics are SEAM-11 TOP; process layout is SEAM-19 DEP.
+
+### 3.2 Layering, crates and contract names
+
+```mermaid
+flowchart LR
+  K[nv-stx-kernel] -->|MetadataAuthority| C19
+  EH[nv-stx-extension broker] -->|ScopedCatalog| C19
+  AG[nv-stx-agent: MGT routes and CP-023] -->|AdminDomain, InfraCatalog, health via RPC| C19
+  LB[nv-stx-lb] -->|lb adapter: local IPC or mTLS RPC| AD[CP-019 adapter server]
+  AD --> C19
+  C19[cp-019-tikv-metadata broker] -->|pinned TiKV client, mTLS gRPC| TK[(TiKV stores)]
+  C19 --> PD[(PD quorum)]
+  W[plugin workers] -->|worker RPC, SEAM-16| EH
+```
+
+| Contract | Kind | Crate | Implemented by | Used by | Tag |
+|---|---|---|---|---|---|
+| `MetadataAuthority` | Rust trait, kernel-facing, complete trusted contract | `nv-stx-metadata::authority` | CP-019 | kernel, object-io, locks, admission, CP-005, CP-017 | [ARCH] name (MVP §4 L325); [PROPOSED] shape |
+| `MetadataBackend` | Provider contract-family ID under which CP-019 is admitted (`nv-stx.metadata-backend`) | provider manifest (SEAM-16) | CP-019 | ExtensionHost provider admission | [ARCH] name (MVP §20 L1493); [PROPOSED] it denotes the same contract as `MetadataAuthority` (OD-MD-01) |
+| `ScopedCatalog` | Bounded facade for bucket plugins and jobs | `nv-stx-metadata::catalog` | CP-019, wrapped by the extension broker | plugin workers via SEAM-16 | [ARCH] (MVP §20 L1493) |
+| `InfraCatalog` | Privileged infrastructure-domain operations | `nv-stx-metadata::infra` | CP-019 | kernel namespace lifecycle, topology, admission, CP-023 | [PROPOSED] (MVP §6 L424-L426) |
+| `AdminDomain` | Administrative-domain typed records | `nv-stx-metadata::admin` | CP-019 | CP-023 (BIL, AUZ semantics) | [PROPOSED] (MVP §15 L1065) |
+| `LbMetadataAdapter` | Closed operation set for nv-stx-lb, read-only except the write-only `AppendMeterCheckpoint` (OD-MD-22) | `nv-stx-metadata::lb_adapter` (logical messages); envelope in `nv-stx-rpc` | CP-019 adapter server | nv-stx-lb | [ARCH] adapter (MVP §12 L880); [PROPOSED] name and closed operation set |
+| `MvccRetention` | Protected-timestamp leases and safe point | `nv-stx-metadata::retention` | CP-019 GC coordinator | every long reader | [ARCH] coordination duty (MVP §6 L401-L407); [PROPOSED] name and shape |
+
+`crates/nv-stx-metadata/` module map [PROPOSED]:
+
+```text
+crates/nv-stx-metadata/
+  Cargo.toml        # [package.metadata.nv-stx] seams-owned = ["SEAM-03"]
+                    # seams-consumed = ["SEAM-02", "SEAM-20"]
+  src/lib.rs        # pub const SEAM_VERSION: &str = "0.1";
+  src/key.rs        # canonical key codec (INV-MD-06): escape, ints, typed values, ranges, family builders
+  src/value.rs      # value header codec, required capabilities, CRC32C
+  src/records/      # generated from schemas/records/md/*.proto; one module per family
+  src/scope.rs      # MetadataScope, DomainClass, AuthorityKind
+  src/authority.rs  # MetadataAuthority, GuardedTxn, Guard, CommitOutcome
+  src/query.rs      # ListObjectsQuery, ListVersionsQuery, SearchQuery, ListPage, tokens
+  src/outbox.rs     # OutboxEventDraft, Frontier, RecoveryBarrier, ConsumerId
+  src/retention.rs  # ProtectedTimestampLease, SnapshotLease, SafePoint
+  src/catalog.rs    # ScopedCatalog
+  src/infra.rs      # InfraCatalog
+  src/admin.rs      # AdminDomain
+  src/lb_adapter.rs # LbMetadataAdapter request/response types
+  src/error.rs      # MdError -> nv-stx-errors mapping
+```
+
+Dependency rules:
+
+- [PROPOSED] `nv-stx-metadata` depends only on `nv-stx-types` and `nv-stx-errors` plus pure serialization/hash crates; it has no I/O and no TiKV client dependency. No same-layer (L2) edge leaves `nv-stx-metadata`; SEAM-01 §3.3's acyclicity argument for `nv-stx-s3` → `nv-stx-locks` and `nv-stx-kms-client` → `nv-stx-locks` relies on this. Its public types, including the §3.8 `Guard` and the §3.16 LB adapter messages, name no type of `nv-stx-s3`, `nv-stx-auth`, `nv-stx-locks`, `nv-stx-admission` or any other L2 crate. Such values cross as `nv-stx-types` types, as plain values with the owning seam's bounds, or as stored values with their §3.5 header (§3.16), and nv-stx-storage and nv-stx-lb convert them. `PolicyGuardKey`/`PolicyGuardSet` are named through `nv-stx-types` (OD-MD-25). SEAM-18's `ProducerKind` (declared in `nv-stx-telemetry`) crosses the §3.16 adapter as its `u8` code, and `ProducerId` crosses as the `nv-stx-types` `TypedId` that SEAM-18 re-exports. `nv-stx-metadata` therefore has no `nv-stx-telemetry` dependency, and its `seams-consumed` stays `["SEAM-02", "SEAM-20"]`.
+- [PROPOSED] `providers/cp-019-tikv-metadata/` is the only crate in the workspace that may depend on the TiKV client crate; a SEAM-01 workspace lint enforces this (INV-MD-01, CT-MD-45).
+- [PROPOSED] The kernel is generic over `M: MetadataAuthority` and `nv-stx-storage` instantiates it with CP-019 at service initialization (static dispatch), following [ARCH] "choose implementations at service initialization where practical" and no per-byte virtual dispatch (MVP §4 L343).
+
+### 3.3 Metadata scope and domains
+
+[ARCH] Database scope derives from the kernel-verified principal, endpoint and capability, never a caller-supplied prefix or namespace selector alone (MVP §6 L387). [ARCH] Native TiKV keyspaces or prefixes are partitioning, not an authorization or encryption boundary (MVP §6 L387).
+
+```rust
+// nv-stx-metadata::scope   [PROPOSED]
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DomainClass {
+    Infrastructure   = 0x10, // protected catalog (MVP §6 L424-L426)
+    Administrative   = 0x20, // CP-023 product/tenant/billing records (MVP §15 L1065)
+    Namespace        = 0x30, // customer records of exactly one namespace
+    NamespaceStaging = 0x31, // fenced restore staging (MVP §14 L1011)
+    Deployment       = 0x40, // broker-internal: safe point, leases, schema registry
+}
+
+pub enum AuthorityKind {
+    Kernel,                                    // canonical object operations
+    LbAdapter { member: NodeId },              // nv-stx-lb, closed set (read-only except AppendMeterCheckpoint)
+    Binding { binding: BindingId, generation: BindingGeneration }, // ScopedCatalog for a plugin binding (SEAM-02 §3.8)
+    Job { job: JobId, fence: u64 },            // durable job (CP-001..CP-005)
+    Admin { role: AdminRole },                 // CP-023
+    Infra { role: InfraRole },                 // infrastructure authority
+    GcCoordinator { epoch: u64 },
+}
+
+/// Fields are private. Constructed only from a kernel-minted SEAM-02 `RequestContext`
+/// (never from the unverified `ContextClaim`) or, inside CP-019, from an authenticated
+/// peer identity plus a kernel-issued capability. Never from a namespace field in a request body.
+pub struct MetadataScope {
+    domain: DomainClass,
+    tenant: Option<TenantId>,          // None only for Infrastructure/Deployment and system-scope Administrative
+    namespace: Option<NamespaceId>,    // Some iff Namespace or NamespaceStaging
+    restore_id: Option<RestoreId>,     // Some iff NamespaceStaging
+    principal: PrincipalRef,           // SEAM-02
+    authority: AuthorityKind,
+    policy_generation: PolicyGeneration,
+    namespace_epoch: NamespaceEpoch,
+    capability: CapabilityRef,         // SEAM-02 / SEAM-14
+    budget: QueryBudget,               // §3.23 limits
+    deadline: Deadline,
+    trace: TraceContext,               // SEAM-18
+}
+
+impl MetadataScope {
+    pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError>; // SEAM-02 §3.13
+    pub fn infra(token: &InfraAuthorityToken, purpose: ScopePurpose) -> Result<Self, MdError>;
+    pub fn namespace_id(&self) -> Option<NamespaceId>;
+    pub fn tenant_id(&self) -> Option<TenantId>;
+}
+
+/// Why a scope was built; CP-019 narrows the families a scope may touch by purpose. [PROPOSED]
+#[repr(u8)]
+pub enum ScopePurpose {
+    ObjectIo          = 1, // kernel object operations (AuthorityKind::Kernel)
+    LbAdapter         = 2, // the closed §3.16 operation set (AuthorityKind::LbAdapter)
+    Catalog           = 3, // ScopedCatalog for a binding or job (§3.17)
+    Management        = 4, // MGT routes and CP-023 administration (Admin / Infra)
+    BackupRead        = 5, // CP-005 under a BackupReader lease (§3.21)
+    Export            = 6, // SEAM-24 namespace export under an Export lease (§3.21)
+    Restore           = 7, // staging writes into 0x31 and promotion (§3.21)
+    GcPlanning        = 8, // CP-016/CP-017 proposals under a GcSnapshot lease (§3.15)
+    MeteringReconcile = 9, // CP-023 usage reconciliation (SEAM-25 OD-BIL-11, OD-BIL-23): read-only; 0x61, 0x63 and count_bucket_versions (OD-MD-26) only
+}
+```
+
+Scope rules:
+
+| Rule | Tag |
+|---|---|
+| A namespace-domain scope can address only keys whose header carries exactly its `(tenant, namespace)`; every key the broker builds for that scope is derived from the scope, never from request fields. | [PROPOSED] implementing [ARCH] (MVP §6 L387) |
+| A transaction carries exactly one scope. A transaction touching two namespaces is rejected before submission. | [ARCH] (MVP §6 L387) |
+| Infrastructure-domain and namespace-domain writes are never assumed atomic together; cross-authority effects use a two-step fenced protocol (§3.13). | [ARCH] (FUTURE-AI-DATA-CENTER-PLAN §6 L91; MVP §6 L458) |
+| Remote callers (nv-stx-lb, nv-stx-agent, the CP-023 provider process, extension broker in another process) never send a scope. CP-019 derives it from the mTLS/local peer identity admitted by SEAM-13 plus a kernel-issued capability bound to tenant, namespace, operation and generation. | [PROPOSED] implementing [ARCH] (MVP §12 L880; MVP §9 L613) |
+| A service key is associated with its enrolled device and authorized namespace/role, and CP-019 requires proof of possession and current authorization on every metadata/control request. | [ARCH] (MVP §3 L268) |
+| Customer catalog records stay logically separate from infrastructure routing metadata even though both live in the shared deployment. | [ARCH] (FUTURE-FEATURES §FF-006 L90; MVP §6 L426) |
+| A namespace-domain scope with `AuthorityKind::Admin` exists only for `ScopePurpose::MeteringReconcile`: it names exactly one namespace taken from the CP-023 capability, may read (never write) only UsageCounterShard `0x61` and UsageReconciliation `0x63` of that namespace, and may call `count_bucket_versions` (§3.7) for a bucket of that namespace, which returns per-bucket counts of ObjectVersionOrder `0x19` entries by kind and never an entry, key or version ID (OD-MD-26). Any other family, any `0x11` or `0x19` read by key or range, any write and any second namespace fails with `MD_SCOPE_VIOLATION`. | [PROPOSED] (SEAM-25 OD-BIL-11, OD-BIL-23, §3.13; OD-MD-26) |
+
+### 3.4 Key encoding (byte level)
+
+The key codec in `nv-stx-metadata::key` is the only code that builds TiKV keys [ARCH] (MVP §6 L387). Any keyspace prefix that the pinned TiKV client adds is outside this layout [PROPOSED] (OD-MD-08).
+
+#### 3.4.1 Common key header
+
+| Offset | Size | Field | Value | Tag |
+|---|---|---|---|---|
+| 0 | 1 | `key_format` | `0x01` for this version | [PROPOSED] |
+| 1 | 1 | `domain_class` | `0x10`, `0x20`, `0x30`, `0x31`, `0x40` (§3.3) | [PROPOSED] |
+
+Per domain, after the two header bytes:
+
+| Domain | Following bytes | Tag |
+|---|---|---|
+| Namespace `0x30` | `tenant_id[16]`, `namespace_id[16]`, `family[1]`, family tuple | [ARCH] tenant and namespace lead every customer key (MVP §6 L470-L488); [PROPOSED] byte form |
+| NamespaceStaging `0x31` | `tenant_id[16]`, `namespace_id[16]`, `restore_id[16]`, `family[1]`, family tuple (same family tags as `0x30`) | [PROPOSED] |
+| Infrastructure `0x10` | `family[1]`, family tuple | [PROPOSED] |
+| Administrative `0x20` | `scope[1]` (`0x00` system, `0x01` tenant), `tenant_id[16]` only when scope is `0x01`, `family[1]`, family tuple | [PROPOSED] |
+| Deployment `0x40` | `family[1]`, family tuple | [PROPOSED] |
+
+#### 3.4.2 Component encodings
+
+| Component | Encoding | Order property | Tag |
+|---|---|---|---|
+| `id128` (every ID type in the table below) | 16 raw bytes in SEAM-02's canonical binary form (SEAM-02 §3.2; all-zero is invalid and rejected except in fields this document marks zero-when-absent) | Byte order of the ID | [PROPOSED]; SEAM-02 §3.2 fixes entity IDs at 128 bits (OD-DM-01); if SEAM-02 changes, the codec changes in the same change |
+| `u16`, `u32`, `u64` | Fixed-width big-endian | Numeric ascending | [PROPOSED] |
+| `inv_u64` | Bitwise NOT of the value, big-endian | Numeric descending | [PROPOSED] |
+| `esc` (object key, bucket name, prefix, endpoint alias, binding key, idempotency key, consumer ID, user name) | Each `0x00` byte becomes `0x00 0xFF`; terminator `0x00 0x01` | Byte-lexicographic order of the raw bytes, including when one is a prefix of another | [ARCH] exact S3 byte order with unambiguous tuple encoding (MVP §6 L492); [PROPOSED] scheme |
+| `generation` (internal generation) | `id128` of the SEAM-02 `InternalGenerationId` (kind `0x0004`), 16 bytes; never combined with a sequence number | Byte order of the random ID (no time meaning); newest-first order comes from `inv_u64(version_seq)` in ObjectVersionOrder `0x19`, never from these bytes | [PROPOSED] per SEAM-02 OD-DM-02 and OD-DM-15 (a), which keep the [ARCH] version key `(…, object-key, internal-generation-id)` (MVP §6 L474) (closes OD-MD-04) |
+| `digest` | `alg[1]` then fixed-length digest (`0x01` = SHA-256, 32 bytes); algorithm registry shared with SEAM-04 | Byte order | [PROPOSED] |
+| `typed_value` | `type[1]` then order-preserving payload (table below) | Ascending per type | [PROPOSED] |
+
+`id128` types used in MD keys and values [PROPOSED]. Every type is a SEAM-02 `TypedId`; MD encodes the bytes and never generates the value (§3.18 rule "MD inserts kernel-minted IDs"):
+
+| Type | SEAM-02 ID kind | Used in |
+|---|---|---|
+| `TenantId`, `NamespaceId`, `BucketId` | `0x0001`, `0x0002`, `0x0003` | Key headers and tuples everywhere |
+| `InternalGenerationId` | `0x0004` | `generation` component (0x11, 0x14, 0x15, 0x17, 0x19 value, 0x50, 0x81, 0xA0) |
+| `UploadId`, `CommitId`, `ManifestId`, `RecordId` | `0x0005`, `0x0006`, `0x0007`, `0x0008` | Multipart families; PublicationMarker `0x16`; ManifestPage `0x20`; RecordDirectory/RecordPin/SupersedingEnvelope |
+| `SegmentId`, `AllocationId`, `EcGroupId` (stripe ID) | `0x0009`, `0x000A`, `0x000B` | SegmentInventory `0x28`, Allocation `0x27`, StripeDescriptor `0x25` |
+| `SecurityDomainId`, `NamespaceProfileId`, `BucketEncryptionProfileId`, `PrincipalId` | `0x000C`, `0x000D`, `0x000E`, `0x000F` | FingerprintIndex, profile families `0xC0`-`0xC2`, principal fields |
+| `NodeId`, `PoolId` | `0x0010`, `0x0012` | Infrastructure families, NodeTimeStatus, AuditForwardCursor |
+| `RackId`, `EndpointId`, `CredentialId` | `0x0014`, `0x0015`, `0x0018` | Rack `0x1C`; EndpointRecord `0x19` and endpoint index/tombstone values; administrative credential families (SEAM-14 `CredentialKind` inside the value) |
+| `ServerId`, `SiteId`, `PowerDomainId`, `DependencyId`, `InstanceId` | `0x0027`, `0x0028`, `0x0029`, `0x002A`, `0x002B` | Topology families `0x1B`-`0x20`; `InstanceId` (in SEAM-02 `InstanceRef { id, generation }` where a fenced instance is meant, SEAM-02 §3.7) also in BrokerInstance `0x07`, GcCoordinatorLease and ProtectedTimestampLease holders, RoutingHint `0xA0` and `CandidateHolder` (§3.16) |
+| `MetadataDeploymentId` | `0x002C` | `md_deployment_id` fields; DeploymentDescriptor (OD-MD-11) |
+| `BindingId`, `JobId` and other EXT IDs (`DerivedArtifactId`, `ReceiptId`) | SEAM-16 range `0x0040`-`0x005F` (`BindingId` `0x0043`, `JobId` `0x0045`) | Extension families `0x80`-`0x85`, `0x17` |
+| `KeyId`, `KeyHierarchyId` | SEAM-15 `0x0060`, `0x0064` | SupersedingEnvelope `0x26` tuple, NamespaceDescriptor references |
+| `RepositoryId`, `RestoreId` | SEAM-24 `0x0081`, `0x0083` | `0xB0` (kind `0x05`, `0x0B`); NamespaceStaging header |
+| `ShardId` | SEAM-18 `0x00A2` | TelemetryAssignment `0x11` (SEAM-18 OD-TEL-20) |
+| `ReservationId`, `GrantId` | SEAM-21 range (`0x00B0`-`0x00BF` per SEAM-02 OD-DM-20) | `0x60`, `0x62`, guards |
+| `RealmId`, `ProviderInstanceId`, `GroupId`, `RoleId`, `RoleBindingId`, `LoginTransactionId`, `DescriptorId`, `DestinationGrantId`, `AccountMappingId` | SEAM-14 `0x00D0`, `0x00D1`, `0x00D2`, `0x00D3`, `0x00D4`, `0x00D5`, `0x00D7`, `0x00D8`, `0x00D9` | Administrative AUZ families (§3.4.6), SecurityDescriptor `0x41`, FolderSecurity `0x40`, namespace AUZ families `0x42`-`0x44` |
+| `MvccLeaseId` (MVCC protected-timestamp and snapshot lease; renamed from `LeaseId` so it cannot be confused with SEAM-15 `LeaseId` `0x0061`, a KMS lease) | `0x0021` (`mv`) | Deployment families `0x05`/`0x06`/`0x07`, RecordPin `Snapshot`, continuation payload `snapshot_lease_id` |
+| `OutboxEventId` (renamed from `EventId`) | `0x0022` (`oe`) | OutboxEvent `0x70` |
+| `StagingLeaseId` (renamed from `StagingId`) | `0x0020` (`sl`) | StagingLease `0x24`, MultipartUpload |
+
+Zero-when-absent fields [PROPOSED]: the only `id128` fields in which an all-zero value is valid, each meaning "not applicable". Everywhere else all-zero is rejected (`MD_KEY_MALFORMED` in a key, `MD_VALUE_MALFORMED` in a value).
+
+| Field | Zero means |
+|---|---|
+| PluginBinding `0x80` `scope_id` | Namespace-level binding (no bucket) |
+| ProcessingState `0x81` `binding_id` (with `binding_gen = 0`) | The version-level release row (§3.6.7) |
+| BudgetGrant infrastructure `0x0A` `tenant_id` | Grant kind `0x00` `SystemGuaranteeLedger` only (SEAM-21 §3.8.1, OD-ADM-10) |
+| BudgetGrant `0x0A` `namespace_id` | Grant kinds `0x00`, `0x03` `TenantEnvelope`, `0x04` `PrincipalEnvelope` only (SEAM-21 OD-ADM-10) |
+| BudgetGrant `0x0A` `user_id` | Grant kinds `0x00`, `0x01` `NamespaceGrant`, `0x03` only |
+| Quota families `0x60`-`0x63` `scope_id` | `scope_kind` `0x01` System only (SEAM-21 §3.9.1) |
+| PolicyStripe `0x05` `scope_id` | `scope_kind` Namespace and System only (§3.8) |
+| RecordDirectory `0x22` placement `node_id`, `pool_id` | Kind-2 (stripe member) locator (§3.6.3) |
+
+Escaping is applied byte by byte, so `esc(A + B)` without the terminator equals `esc(A)` without terminator followed by `esc(B)`. Decoding rejects any `0x00` not followed by `0xFF` or `0x01` (`MD_KEY_MALFORMED`) [PROPOSED]. Object keys are never normalized: case, Unicode encoding, repeated and trailing slashes are preserved byte for byte [ARCH] (MVP §7 L528; ADMIN §9.1 L271).
+
+Typed index values:
+
+| Tag | Type | Payload | Tag |
+|---|---|---|---|
+| `0x01` | bool | 1 byte `0x00`/`0x01` | [PROPOSED] |
+| `0x02` | i64 | `(v as u64) ^ 0x8000_0000_0000_0000`, big-endian | [PROPOSED] |
+| `0x03` | u64 | big-endian | [PROPOSED] |
+| `0x04` | f64 | IEEE bits; if sign bit set, bitwise NOT, else XOR `0x8000_0000_0000_0000`; NaN rejected; `-0.0` canonicalized to `+0.0` before encoding so equal values have one key | [PROPOSED] |
+| `0x05` | timestamp | i64 nanoseconds since Unix epoch UTC, encoded as `0x02` payload | [PROPOSED] |
+| `0x06` | string | `esc` of exact UTF-8 bytes, at most 512 bytes before escaping | [PROPOSED] |
+| `0x07` | bytes | `esc`, at most 512 bytes before escaping | [PROPOSED] |
+
+#### 3.4.3 Range construction
+
+| Operation | Range (half-open `[start, end)`) | Tag |
+|---|---|---|
+| Prefix `P` within family header `H` | `start = H + esc_unterminated(P)`; `end = strinc(start)` | [PROPOSED] |
+| Empty prefix | `start = H`; `end = strinc(H)` | [PROPOSED]; [ARCH] empty-prefix and range-end broker paths are tested (MVP §6 L387) |
+| `strinc(b)` | Drop trailing `0xFF` bytes, increment the last remaining byte; an empty or all-`0xFF` input is an error, never an open-ended range | [PROPOSED] |
+| Exclusive start after key `K` (StartAfter, token resume) when `K` is the last tuple component (ObjectHead) | `start = H + esc(K) + 0x00` | [PROPOSED] |
+| Skip every entry of key `K` when more tuple components follow (ObjectVersion, ObjectVersionOrder, RichMetadataPage, UploadByKey) | `start = strinc(H + esc(K))`; resuming inside `K` uses the full encoded key of the last returned entry plus `0x00` | [PROPOSED] |
+| Delimiter skip after common prefix `CP` | Emit `CP` once, seek to `strinc(H + esc_unterminated(CP))` | [PROPOSED]; [ARCH] prefix range skipping instead of enumerating descendants (MVP §13 L993) |
+
+[PROPOSED] Every scan the broker issues has both bounds inside the scope's family header; no scan ever crosses into another family, namespace or domain (INV-MD-07). Reverse scans are available only to trusted kernel code within the same bounds; facades reject them [ARCH] (MVP §18 L1295).
+
+#### 3.4.4 Namespace-domain family registry
+
+Key = `01 30 tenant_id namespace_id family` followed by the tuple below. "Semantics" names the seam that owns field meaning; MD owns the bytes. The key order follows the [ARCH] identity hierarchy `tenant -> namespace -> bucket -> object key -> version` (MVP §1 L40). [ARCH] Bucket-name uniqueness is local to a namespace, so `prod/acme`, `test/acme` and `prod/other-tenant` may each hold a bucket named `models` (MVP §6 L446); BucketNameCatalog therefore sits under the namespace header, never in the infrastructure domain.
+
+| Tag | Family | Tuple after family byte | Semantics | Source and tag |
+|---|---|---|---|---|
+| `0x01` | NamespaceDescriptor | (none) | MD, DM | [ARCH] (MVP §6 L411); [PROPOSED] layout |
+| `0x02` | BucketNameCatalog | `bucket_name:esc` | MD, S3 | [ARCH] `(tenant, namespace, bucket-name)` (MVP §6 L472) |
+| `0x03` | BucketRecord | `bucket_id` | MD, S3, LK | [PROPOSED] (MVP §6 L411, L472; §7 L548) |
+| `0x04` | BucketIdTombstone | `bucket_id` | MD | [ARCH] retired IDs tombstoned (MVP §6 L464) |
+| `0x05` | PolicyStripe | `scope_kind:u8`, `scope_id:id128`, `stripe:u16` | MD (generations from AUZ) | [PROPOSED] physical form of the SEAM-14 §3.12 guard keys (§3.8): `scope_kind` `0x01` Namespace (`NsPolicy`, `scope_id` zero), `0x02` Bucket (`BucketPolicy`, `scope_id` = `bucket_id`); kinds `0x03`-`0x05` (Principal, Tenant, System mirrors) reserved for OD-MD-24 (MVP §6 L498; OD-MD-07) |
+| `0x06` | PolicyDocument | `scope_kind:u8`, `scope_id:id128`, `doc_kind:u8` | AUZ | [PROPOSED] |
+| `0x07` | IdentityMapping | Subject row: `subject_kind:u8` (`0x01` Principal, `0x02` Group; `0x00` invalid; `0x03`-`0xFE` reserved), `subject_id:id128` (SEAM-02 `PrincipalId` or `GroupId`). SID lookup row: leading byte `0xFF`, then `sid:esc` (the SID's MS-DTYP binary form, the bytes a self-relative descriptor carries; ≤ 68 bytes before escaping, since SEAM-14 `Sid` has at most 15 sub-authorities) | AUZ (CP-018) | [ARCH] SID/group mappings are bound to the namespace and its trusted identity realm (MVP §6 L452) and map principals to SID/group tokens within the namespace's identity realm (MVP §13 L979). [PROPOSED] key and lookup form (SEAM-14 §3.3, §3.14; OD-AUZ-17): the namespace header carries the realm binding because SEAM-14 §3.14 (OD-AUZ-10) gives each namespace one SID realm, separate from login realms. The subject-row value is SEAM-14 `identity-mapping.v1`. The SID-row value is `{subject_kind:u8, subject_id:id128, mapping_generation:u64, state:u8}` (`state` `0x01` Active, `0x02` Retired, `0x00` invalid), told apart from subject rows by the leading key byte. CP-018 writes both rows and the `NsPolicy` guard bump (§3.8) in one namespace transaction. A lookup by subject is one point read; a lookup by SID is a point read on the SID row, then on the subject row at the same snapshot. Listings scan subject rows only (`subject_kind` `0x01`-`0x02`). SID rows are kept `Retired`, never deleted or re-pointed (SEAM-14 §3.14). The external-identity key `(authority_scope, tenant_or_realm, provider_instance_id, issuer, subject)` is stored only in administrative AccountMapping `0x0C` (§3.4.6), never here |
+| `0x08` | S3Credential | `access_key_id:esc` | AUZ | [ARCH] namespace-bound S3 credentials (MVP §6 L448) |
+| `0x09` | ProviderProfile | `service_role:u16`, `generation:inv_u64` | EXT, DM | [ARCH] (MVP §6 L486) |
+| `0x0A` | BucketConfigDocument | `bucket_id`, `config_kind:u16` | S3, EXT, ADM | [ARCH] canonical bucket configuration (MVP §7 L530); [PROPOSED] `config_kind` registry: `0x0000` invalid; `0x0001`-`0x00FF` S3 bucket configuration documents, codes assigned by SEAM-07; `0x0100` bucket limits document (SEAM-21 §3.8.3, OD-ADM-10); `0x0200`-`0x02FF` EXT bucket configuration, codes assigned by SEAM-16; the rest reserved. The list lives in `schemas/records/md/key-layout.v1.toml` |
+| `0x0B` | Idempotency | `actor_id:id128`, `idem_key:esc` | MGT | [ARCH] (ADMIN §3 L100) |
+| `0x0C` | LockPolicy | `scope_kind:u8`, `scope_id:id128`, `prefix:esc` | LK | [ARCH] (MVP §7 L566) |
+| `0x0D` | SecretReference | `ref_id:id128` | KEY, MGT (metadata only; never secret values) | [ARCH] `N/secret-references` with metadata-only readback (ADMIN §9.2 L284); [PROPOSED] stored here |
+| `0x0E` | Destination | `dest_id:id128` | EXT, BAK | [ARCH] `N/destinations`, `N/delivery-policies` (ADMIN §9.2 L285); [PROPOSED] stored here |
+| `0x0F` | NamespaceFence | (none) | LK | [ARCH] restore/DR promotion advance the namespace fencing epoch before writes (MVP §14 L1013; §7 L572); [PROPOSED] value = SEAM-06 `schemas/records/lk/namespace-fence.v1` (SEAM-06 §3.17), bytes only |
+| `0x10` | ObjectHead | `bucket_id`, `key:esc` | MD | [ARCH] (MVP §6 L473) |
+| `0x11` | ObjectVersion | `bucket_id`, `key:esc`, `generation:id128` | MD, LK | [ARCH] key `(…, bucket-id, object-key, internal-generation-id)` (MVP §6 L474) |
+| `0x12` | WriterLock | `bucket_id`, `key:esc` | LK | [ARCH] distinct family from head (MVP §6 L475; §7 L562) |
+| `0x13` | ChildPrefixIndex (optional) | `bucket_id`, `parent:esc`, `child_segment:esc` | MD | [ARCH] optional child-prefix index (MVP §13 L993); [PROPOSED] layout |
+| `0x14` | RichMetadataPage | `bucket_id`, `key:esc`, `generation:id128`, `page:u32` | MD | [ARCH] (MVP §7 L526) |
+| `0x15` | ObjectTags | `bucket_id`, `key:esc`, `generation:id128` | MD, S3 | [PROPOSED] (MVP §7 L513) |
+| `0x16` | PublicationMarker | `commit_id:id128` (SEAM-02 `CommitId`) | MD, IO | [PROPOSED] (MVP §9 L597); exclusion key of SEAM-05 §3.7 |
+| `0x17` | DerivedArtifact | `bucket_id`, `key:esc`, `generation:id128`, `artifact_id` | EXT | [ARCH] (MKT §8 L269) |
+| `0x18` | WriterLockStateIndex | `state:u8`, `bucket_id`, `key:esc` | LK | [PROPOSED]: written in the same transaction as every WriterLock state change so the SEAM-06 orphan sweeper pages active locks without scanning heads; never a lock authority itself |
+| `0x19` | ObjectVersionOrder | `bucket_id`, `key:esc`, `inv_u64(version_seq)` | MD | [PROPOSED] MD-owned ordering index per SEAM-02 OD-DM-15 (a); value `{generation: InternalGenerationId, kind: Object \| DeleteMarker}`; written in the publication transaction together with `0x11`; never an authority (the `0x11` record is) |
+| `0x20` | ManifestPage | `manifest_id`, `page:u32` | MD, PF | [ARCH] (MVP §6 L476) |
+| `0x21` | FingerprintIndex (optional, CP-009) | `security_domain:id128`, `digest`, `encoding_version:u16` | MD | [ARCH] key shape of the "Chunk directory" row (MVP §6 L477); [PROPOSED] reduced to an optional candidate index per the §23 recommendation (MVP §23 L1764; OD-MD-20) |
+| `0x22` | RecordDirectory (mandatory) | `record_id` | MD, PF, IO | [ARCH] recommendation to adopt before the CP-019 schema freeze: immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); the §6 L477 table is not yet updated (OD-MD-20) |
+| `0x23` | RecordPin | `record_id`, `pin_kind:u8`, `holder:id128` | IO | [PROPOSED] (MVP §10 L748-L750) |
+| `0x24` | StagingLease | `staging_id:id128` (SEAM-02 `StagingLeaseId`) | IO | [ARCH] staged under upload leases (MVP §6 L496); [PROPOSED] value schema §3.6.3 |
+| `0x25` | StripeDescriptor (M2) | `stripe_id:id128` (SEAM-02 `EcGroupId`) | PF, IO | [ARCH] EC layouts persist coding matrix/version, fragment order, lengths, checksums and encryption descriptors (MVP §11 L772); [PROPOSED] value = SEAM-04 §3.12 stripe descriptor bytes verbatim; written from M2 |
+| `0x26` | SupersedingEnvelope | `record_id`, `key_id:id128` (SEAM-15 `KeyId`), `inv_u64(key_version)` | PF, KEY | [ARCH] same-provider rotation may rewrap DEKs without rewriting object data (MVP §10 L643); [PROPOSED] SEAM-04 OD-PF-18 (b); newest key version first |
+| `0x27` | Allocation | `allocation_id` | PF, TOP | [ARCH] namespace-owned allocation descriptors carry immutable tenant/namespace, allocation ID and generation (MVP §5 L357); [PROPOSED] authoritative allocation state per SEAM-04 OD-PF-17 (`ALLOC.desc` holds identity) |
+| `0x28` | SegmentInventory | `allocation_id`, `segment_id` | PF | [PROPOSED] (SEAM-04 §11): authoritative segment inventory used by CP-017 and recovery |
+| `0x30` | MultipartUpload | `bucket_id`, `upload_id` | MD, S3 | [PROPOSED] header for (MVP §6 L478) |
+| `0x31` | MultipartPart | `bucket_id`, `upload_id`, `part:u16` (SEAM-02 `PartNumber`) | MD, S3 | [ARCH] (MVP §6 L478) |
+| `0x32` | UploadByKey | `bucket_id`, `key:esc`, `initiated_ns:u64`, `upload_id` | MD | [PROPOSED] |
+| `0x40` | FolderSecurity | `bucket_id`, `exact_prefix:esc` | AUZ (CP-018) | [ARCH] (MVP §6 L479; §13 L985) |
+| `0x41` | SecurityDescriptor | `descriptor_id` | AUZ | [ARCH] (MVP §13 L979) |
+| `0x42` | NamespaceMembership | `principal_id` | AUZ | [PROPOSED] SEAM-14 §3.3 stores it in the namespace's policy domain so data-plane checks stay namespace-local; value = SEAM-14 `namespace-membership.v1` |
+| `0x43` | NamespaceRoleBinding | `binding_id` (`RoleBindingId`) | AUZ | [PROPOSED] SEAM-14 `role-binding.v1` whose scope is `Namespace`, `Bucket` or `Prefix`, stored here so the binding change and the `NsPolicy`/`BucketPolicy` guard bump (§3.8) commit in one namespace transaction; System- and Tenant-scope bindings are administrative `0x06` |
+| `0x44` | DestinationGrant | `grant_id` (`DestinationGrantId`) | AUZ, EXT | [ARCH] destination grants persist through CP-019 (MKT §16 L712; MKT §4 L151); [PROPOSED] value = SEAM-14 §3.16 `destination-grant.v1` (the family SEAM-16 §3.8 asks for) |
+| `0x50` | IndexEntry | `bucket_id`, `field_id:u32`, `typed_value`, `key:esc`, `generation:id128` | MD | [ARCH] field order (MVP §6 L480); [PROPOSED] the last component is the internal generation (`generation:id128`) in place of the table's `version-id`, because public `versionId` can be `null` and is not a unique identity (MVP §6 L494) |
+| `0x51` | IndexDefinition | `bucket_id`, `field_id:u32` | MD | [ARCH] (ADMIN §9.2 L279) |
+| `0x60` | QuotaReservation | `scope_kind:u8`, `scope_id:id128`, `reservation_id` | ADM | [ARCH] (MVP §6 L481) |
+| `0x61` | UsageCounterShard | `scope_kind:u8`, `scope_id:id128`, `dimension:u16`, `shard:u16` | ADM | [ARCH] (MVP §6 L481); [PROPOSED] sharding |
+| `0x62` | GrantInstance | `grant_kind:u8`, `grant_id` | ADM | [ARCH] (MVP §6 L458) |
+| `0x63` | UsageReconciliation | `scope_kind:u8`, `scope_id:id128` | ADM | [ARCH] (MVP §6 L481) |
+| `0x70` | OutboxEvent | `partition:u16`, `commit_order:u64`, `event_id:id128` (`OutboxEventId`) | MD | [ARCH] (MVP §6 L482) |
+| `0x71` | OutboxPartitionHead | `partition:u16` | MD | [PROPOSED] (OD-MD-06) |
+| `0x72` | OutboxConsumer | `consumer_id:esc`, `partition:u16` | MD | [PROPOSED] |
+| `0x80` | PluginBinding | `scope_id:id128` (bucket ID or all-zero for namespace), `binding_id`, `generation:inv_u64` | EXT | [ARCH] (MVP §6 L483) |
+| `0x81` | ProcessingState | `binding_id`, `binding_gen:u64`, `bucket_id`, `key:esc`, `generation:id128` | EXT, IO | [ARCH] (MVP §6 L484); [PROPOSED] the row with all-zero `binding_id` and `binding_gen = 0` is the version-level release row (§3.6.7) |
+| `0x82` | Job | `job_id` | EXT | [ARCH] (MVP §6 L485) |
+| `0x83` | JobQueueIndex | `state:u8`, `due_ns:u64`, `job_id` | EXT | [PROPOSED] |
+| `0x84` | Schedule | `schedule_id` | EXT | [ARCH] `N/schedules` with timezone/trigger state (ADMIN §9.2 L286); durable job and schedule family (MVP §6 L485) |
+| `0x85` | BindingState | `binding_id`, `binding_key:esc` | EXT | [ARCH] (MKT §9 L406) |
+| `0x90` | AuditBatch | `stream_kind:u8`, `partition:u16`, `batch_seq:u64` | TEL | [PROPOSED] requested by SEAM-18 §13 (R1 sealed batches, OD-TEL-04) |
+| `0x91` | AuditStreamHead | `stream_kind:u8`, `partition:u16` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x92` | AuditForwardCursor | `node_id`, `boot_seq:u32` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x93` | AuditExportCursor | `sink_id:id128`, `stream_kind:u8`, `partition:u16` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0xA0` | RoutingHint | `bucket_id`, `key:esc`, `generation:id128`, `page:u32` | MD, TOP | [ARCH] (MVP §6 L487) |
+| `0xB0` | BackupRecord | `kind:u8`, `id:id128`; kind `0x05` (`CheckpointBySeq`) only: an additional `sub:u64` suffix; kind `0x0B` (`BackupKeyDependency`) only: `id` = `key_id` (SEAM-15 `KeyId`) and the same `sub:u64` suffix carrying `key_version`; the repositories that depend on that key version are in the value (SEAM-24 §3.12.1) | BAK | [ARCH] namespace backup records (MVP §14 L1003); key versions retained while backups depend on them (MVP §10 L680); [PROPOSED] `sub:u64` suffix for ordered checkpoint listing (SEAM-24 OD-BAK-07 (a)) and for the SEAM-24 key-dependency index that SEAM-06 §3.18 and SEAM-22 §3.20 guard 3 read, frozen at M0 with the other SEAM-24 additions |
+| `0xC0` | NamespaceSecurityProfile | `profile_version:u64` (SEAM-02 `ProfileVersion`) | DM | [ARCH] versioned profile persisted at namespace creation, immutable identity (MVP §4 L322; CONF §1.2 L46); [PROPOSED] every version retained; value = SEAM-02 `namespace-security-profile.v1` |
+| `0xC1` | BucketEncryptionProfile | `bucket_id` | DM, KEY | [ARCH] selected at bucket creation, explicit `none` or an approved suite (MVP §10 L653); [PROPOSED] value = SEAM-02 `bucket-encryption-profile.v1`; written in the bucket-create transaction and never updated (SEAM-02 §3.10: every bucket has exactly one, `none` included) |
+| `0xC2` | BucketTransformConfig | `bucket_id`, `inv_u64(pipeline_generation)` | DM, EXT, IO | [ARCH] pipeline generation pinned at write (MVP §9 L592); [PROPOSED] value = SEAM-02 `bucket-transform-config.v1`; newest generation first |
+
+[ARCH] The writer-lock family shares the `(bucket_id, key)` tuple with the head but is a distinct family, so lock identity exists for keys not yet created (MVP §6 L475; §7 L562). [ARCH] Ordered object records are range-sharded within each namespace so prefix LIST scans only relevant ranges; hash-oriented chunk records (`0x21`, `0x22`) distribute independently (MVP §6 L492). [PROPOSED] Hot-range splitting and leader redistribution use the database's own scheduling as qualified in M0 (no nv-stx rebalancer); the listing families `0x10`/`0x11`/`0x19` are never hashed.
+
+[PROPOSED] Tag allocation: MD owns every family tag. The audit tags `0x90`-`0x93` (namespace), `0x12`-`0x15` (infrastructure) and `0x20`-`0x22` (administrative) are allocated as SEAM-18 §13 requested them. The DM profile families, proposed for `0x90`-`0x92` in the cross-seam audit, would collide with SEAM-18's earlier request and are allocated `0xC0`-`0xC2` instead; likewise the LK time records proposed for infrastructure `0x12`-`0x14` are allocated `0x16`-`0x18` (§3.4.5). The namespace AUZ families `0x42`-`0x44`, the infrastructure endpoint and topology families `0x19`-`0x20` and the administrative AUZ families `0x0E`, `0x0F` and `0x23`-`0x2A` were allocated in the cross-seam reconciliation for SEAM-12, SEAM-11 and SEAM-14 (AUZ owns the logical schemas and MD the bytes, SEAM-14 OD-AUZ-17). Neighbour documents cite these tags from this registry, and every new namespace-domain family also needs a SEAM-24 §3.7.4 backup row (§13 item 5).
+
+#### 3.4.5 Infrastructure-domain family registry
+
+Key = `01 10 family` followed by the tuple. [ARCH] The catalog contains only protected tenant/namespace ownership, endpoint routing, placement, opaque budget allocations and aggregate health; never object names, user metadata, ACLs, key material or object-lock state (MVP §6 L424).
+
+| Tag | Family | Tuple | Semantics | Source and tag |
+|---|---|---|---|---|
+| `0x01` | TenantOwnership | `tenant_id` | MD, MGT | [ARCH] (MVP §6 L424) |
+| `0x02` | NamespaceOwnership | `tenant_id`, `namespace_id` | MD, DM | [ARCH] (MVP §6 L424) |
+| `0x03` | NamespaceIdRegistry | `namespace_id` | MD | [ARCH] nonrecycled IDs (MVP §6 L413) |
+| `0x04` | EndpointAlias | `reversed_alias:esc` (the alias's DNS labels in reverse order joined by `.`, e.g. `com.example.s3.acme.prod`, so suffixes are contiguous for longest-suffix virtual-host lookup) | NET | [ARCH] endpoint registry (MVP §6 L446); [PROPOSED] key and value per SEAM-12 §3.8.5: value `{endpoint_id, generation, state}` |
+| `0x05` | EndpointTombstone | `endpoint_id`, `generation:inv_u64` | NET | [ARCH] retired endpoint generations stay tombstoned (MVP §6 L464); [PROPOSED] per SEAM-12 §3.8.5, value `{retired_at_ms, aliases}`, never deleted |
+| `0x06` | RoutingGeneration | (none) | NET, TOP | [ARCH] signed routing/configuration generation (MVP §6 L426) |
+| `0x07` | Node | `node_id` | TOP | [ARCH] (MVP §6 L488; §12 L973) |
+| `0x08` | Pool | `pool_id` | PF, TOP | [ARCH] (MVP §6 L488) |
+| `0x09` | PlacementGeneration | (none) | TOP | [ARCH] (MVP §12 L973) |
+| `0x0A` | BudgetGrant | `tenant_id`, `grant_kind:u8`, `namespace_id`, `user_id:id128`; `tenant_id`, `namespace_id` and `user_id` are zero-when-absent per grant kind (§3.4.2; SEAM-21 §3.8.1 kinds `0x00`-`0x04`) | ADM | [ARCH] (MVP §6 L458; ADMIN §6 L214); [PROPOSED] per-kind zero fields (SEAM-21 OD-ADM-10) |
+| `0x0B` | IngressGroup | `group_id` | TOP, NET | [ARCH] (MVP §12 L856) |
+| `0x0C` | AggregateHealth | `subject_kind:u8`, `subject_id:id128` | TOP, TEL | [ARCH] (MVP §6 L424) |
+| `0x0D` | CompatibilityState | `component_kind:u8`, `component_id:id128` | DEP, EXT | [ARCH] (MVP §6 L488) |
+| `0x0E` | ServiceAssignment | `tenant_id`, `namespace_id`, `role:u16`, `member_id` | TOP, ID | [ARCH] (MVP §12 L856) |
+| `0x0F` | TimePolicy | (none) | LK | [ARCH] persisted quorum-backed time policy (MVP §7 L552) |
+| `0x10` | PlatformResourceOwnership | `resource_kind:u16`, `resource_id:esc`; `resource_kind` `0xFF00`-`0xFFFF` = NVP registry metadata (`0xFF01` OwnerCatalogEntry, `resource_id` = `esc(owner_id:u16 BE)`), told apart from desired-ownership records by `schema_id` (`0x1A01` desired record, `0x1A02` OwnerCatalogEntry; SEAM-26 §3.6, §3.5 allocation) | NVP | [PROPOSED] (SEAM-26 OD-NVP-01; reserved pending M0 acceptance under MVP §6 L424, which does not name platform ownership; fallback (d) needs no family); no second database (NVI §3 L123); values are SEAM-26 `ResourceOwnershipRecord` and `OwnerRecord` under the §3.5 neighbour-schema rule, with NVP golden fixtures |
+| `0x11` | TelemetryAssignment | `site_rack:esc`, `shard_id:id128` (SEAM-02 `ShardId`, kind `0x00A2`; width per SEAM-18 OD-TEL-20) | TEL, TOP | [ARCH] desired telemetry assignments stay in the existing management authority and change only on membership, failure, drain or topology events, never per sample (MVP §12 L824; §16 L1145); [PROPOSED] stored here |
+| `0x12` | AuditEvent | `partition:u16`, `seq:u64` | TEL | [PROPOSED] infrastructure-domain R1 audit (SEAM-18 §13, OD-TEL-04 (a)) |
+| `0x13` | AuditHead | `partition:u16` | TEL | [PROPOSED] gap-free head per partition, the outbox head pattern of §3.12 (SEAM-18 §13) |
+| `0x14` | AuditBatch | `partition:u16`, `batch_seq:u64` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x15` | TelemetryBaselineLease | `partition:u16` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x16` | TimeFrontier | (none) | LK | [ARCH] persisted quorum-backed time policy; rollback detection (MVP §7 L552); [PROPOSED] value = SEAM-06 §3.15.2 `TimeFrontier` |
+| `0x17` | RetentionExpiryBlock | (none) | LK | [ARCH] uncertain time prevents expiry-based deletion until resolved (MVP §7 L552); [PROPOSED] value = SEAM-06 §3.15.2 `RetentionExpiryBlock` |
+| `0x18` | NodeTimeStatus | `node_id` | LK | [PROPOSED] value = SEAM-06 §3.15.2 `NodeTimeStatus` |
+| `0x19` | EndpointRecord | `endpoint_id` (SEAM-02 `EndpointId`) | NET | [ARCH] endpoint routing records in the catalog (MVP §6 L424, L446); [PROPOSED] primary record per SEAM-12 §3.8.5, value = SEAM-12 `endpoint.v1` (`EndpointRecord`, §3.8.1 there) |
+| `0x1A` | EndpointByNamespace | `namespace_id`, `endpoint_id` | NET | [PROPOSED] per-namespace listing for `N/endpoints` (SEAM-12 §3.8.5); header-only value |
+| `0x1B` | Site | `site_id` (SEAM-02 `SiteId`) | TOP | [ARCH] cluster routing state (MVP §6 L488; §11 L776); [PROPOSED] value = SEAM-11 §3.4 `Site` |
+| `0x1C` | Rack | `rack_id` (SEAM-02 `RackId`) | TOP | [ARCH] rack tags in quorum-controlled state (MVP §12 L973; §11 L791); [PROPOSED] value = SEAM-11 §3.4 `Rack` |
+| `0x1D` | Server | `server_id` (SEAM-02 `ServerId`) | TOP | [ARCH] (MVP §11 L776); [PROPOSED] value = SEAM-11 §3.4 `Server` |
+| `0x1E` | PowerDomain | `power_domain_id` (SEAM-02 `PowerDomainId`) | TOP | [ARCH] common power domains recorded (MVP §11 L791); [PROPOSED] value = SEAM-11 `PowerDomain`, used while SEAM-11 keeps it a record of its own |
+| `0x1F` | Dependency | `dependency_id` (SEAM-02 `DependencyId`) | TOP | [ARCH] actual rack/tray/power dependencies recorded (MVP §3 L82; §12 L846); [PROPOSED] value = SEAM-11 §3.4 `Dependency` |
+| `0x20` | Instance | `instance_id` (SEAM-02 `InstanceId`) | TOP | [ARCH] immutable instance identity (MVP §11 L776); [PROPOSED] value = SEAM-11 §3.4 `Instance` (`node_id`, role, `InstanceGeneration`, membership, admission reference, listener refs) |
+
+[PROPOSED] The endpoint (`0x04`, `0x05`, `0x19`, `0x1A`) and topology (`0x07`-`0x09`, `0x0B`, `0x0E`, `0x1B`-`0x20`) families carry SEAM-12 and SEAM-11 logical records; MD owns only their bytes. None holds object names, user metadata, ACLs, key material or lock state (INV-MD-11; CT-MD-31 lints them). Infrastructure records have no outbox (outboxes are namespace-private, §3.12): every infrastructure transaction that changes an endpoint, ingress group, service assignment, membership, inventory or placement record also advances RoutingGeneration `0x06` in the same transaction, and members learn of the change through the SEAM-11 §3.26 management event stream, which carries revision numbers only, then fetch the new signed snapshot through the management host; namespace-scoped hint invalidations still travel through the affected namespaces' outboxes (`routing.invalidate`). SEAM-12 §3.8.4 cites this path.
+
+[PROPOSED] `0x0F`, `0x10` and `0x12`-`0x18` are protected infrastructure-domain records outside the minimal routing catalog that MVP §6 L424 describes (`0x10` only if SEAM-26 OD-NVP-01 accepts it at M0): SEAM-06 OD-LK-08 recommends "a separate record family in the protected infrastructure metadata domain, not inside the minimal catalog" for the time records (`0x0F`, `0x16`-`0x18`, the record home OD-LK-08 asks for), and SEAM-18 OD-TEL-04 (a) gives infrastructure audit per-domain families. They carry no object names, user metadata, ACLs, key material or per-object lock state, so INV-MD-11 holds and CT-MD-31 lints them like the catalog families.
+
+#### 3.4.6 Administrative-domain family registry
+
+Key = `01 20 scope [tenant_id] family` followed by the tuple. [ARCH] Separate from the routing catalogue and object namespace state (MVP §15 L1065).
+
+| Tag | Family | Scope | Tuple | Semantics | Tag |
+|---|---|---|---|---|---|
+| `0x01` | TenantRecord | tenant | (none) | MGT | [PROPOSED] |
+| `0x02` | TenantNameIndex | system | `name:esc` | MGT | [PROPOSED] |
+| `0x03` | ProductRealm | tenant or system | `realm_id` (SEAM-02 `RealmId`) | AUZ | [ARCH] (MVP §20 L1424); [PROPOSED] value = SEAM-14 `realm.v1`, every product login realm |
+| `0x04` | Principal (renamed from LocalAccount) | tenant or system (the principal's `home`) | `principal_id` (SEAM-02 `PrincipalId` `0x000F`) | AUZ | [ARCH] product local accounts in CP-019 (MVP §1 L18; ADMIN §3.1 L110); [PROPOSED] value = SEAM-14 §3.3 `principal.v1` |
+| `0x05` | PrincipalByLoginName (renamed from LocalAccountByName) | tenant or system | `realm_id`, `login_name:esc` | AUZ | [PROPOSED] value `{principal_id}`; `login_name` is unique within its realm only (SEAM-14 §3.3) |
+| `0x06` | RoleBinding (renamed from RoleAssignment) | tenant or system | `binding_id` (SEAM-02 `RoleBindingId` `0x00D4`) | AUZ | [PROPOSED] value = SEAM-14 §3.9 `role-binding.v1` with scope `System` or `Tenant`; subjects are principals or groups; Namespace-, Bucket- and Prefix-scope bindings are namespace family `0x43` |
+| `0x07` | TenantInstallation | tenant | `install_id` | EXT | [ARCH] approved software identities and capability ceilings only, never a tenant-wide object catalog, processing identity or namespace secret (MVP §6 L490; MKT §3 L120, L125) |
+| `0x08` | SystemInstallation | system | `install_id` | EXT | [ARCH] (MKT §16 L712) |
+| `0x09` | LimitsConfig | tenant or system | `scope_kind:u8`, `scope_id` | ADM | [ARCH] (ADMIN §6 L210) |
+| `0x0A` | Operation | tenant or system | `operation_id` | MGT | [ARCH] cluster/product operation outcomes are persisted before durable acceptance is acknowledged (ADMIN §3 L100); [PROPOSED] stored here. Node-scoped `/v1/operations` records stay in the host journal (ADMIN §1.1 L31) |
+| `0x0B` | AdminIdempotency | tenant or system | `actor_id`, `idem_key:esc` | MGT | [ARCH] (ADMIN §3 L100) |
+| `0x0C` | AccountMapping (renamed from IdentityBinding) | tenant or system | SEAM-02 `ExternalIdentityKey`: `authority_scope:u8`, `tenant_or_realm:id128`, `provider_instance_id`, `issuer:esc` (≤ 512 bytes), `subject:esc` (≤ 512 bytes) | AUZ | [ARCH] identity bound to `(authority_scope, tenant_or_realm, provider_instance_id, issuer, subject)` plus explicit account mappings (ADMIN §3.1 L116); [PROPOSED] byte form; value = SEAM-14 §3.3 `account-mapping.v1` (`mapping_id: AccountMappingId`, `principal_id`, validity, generation, state) |
+| `0x0D` | PluginPackage | system | `package_id`, `release_digest:digest` | EXT | [ARCH] versioned `PluginPackage` records behind existing contracts (MKT §3 L125); release and approval references only (MKT §3 L120); [PROPOSED] stored here |
+| `0x0E` | ProviderInstance | tenant or system | `provider_instance_id` (SEAM-02 `ProviderInstanceId` `0x00D1`) | AUZ | [PROPOSED] value = SEAM-14 `provider-instance.v1` |
+| `0x0F` | Role | tenant or system | `role_id` (SEAM-02 `RoleId` `0x00D3`) | AUZ | [PROPOSED] value = SEAM-14 §3.9 `role.v1` (custom roles; built-in roles are code, `roles-builtin.v1`) |
+| `0x10`-`0x1F` | Billing families (accounts, rate-plan versions, meter definitions, usage ledger, invoices, adjustments, watermarks) | tenant or system | defined by SEAM-25 | BIL | [ARCH] (MVP §15 L1065; CPD §4 L163) |
+| `0x20` | AuditEvent | tenant or system | `partition:u16`, `seq:u64` | TEL | [PROPOSED] administrative-domain R1 audit (SEAM-18 §13, OD-TEL-04 (a)); tuples as the infrastructure-domain families |
+| `0x21` | AuditHead | tenant or system | `partition:u16` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x22` | AuditBatch | tenant or system | `partition:u16`, `batch_seq:u64` | TEL | [PROPOSED] (SEAM-18 §13) |
+| `0x23` | Group | tenant or system | `group_id` (SEAM-02 `GroupId` `0x00D2`) | AUZ | [PROPOSED] value = SEAM-14 §3.3 `Group` (`group.v1`) |
+| `0x24` | GroupMembership | tenant or system | `group_id`, `principal_id` | AUZ | [ARCH] group membership has explicit validity periods (MVP §13 L979); [PROPOSED] value = SEAM-14 §3.3 `GroupMembership` |
+| `0x25` | LocalCredential | tenant or system | `principal_id`, `credential_id` (SEAM-02 `CredentialId`) | AUZ | [ARCH] product local accounts in CP-019 (ADMIN §3.1 L110); [PROPOSED] value = SEAM-14 §3.4 `local-credential.v1` (verifier hash only, never a password) |
+| `0x26` | ApiKey | tenant or system | `credential_id` | AUZ | [PROPOSED] value = SEAM-14 §3.7 `api-key.v1` (`secret_sha256`, never the secret) |
+| `0x27` | CredentialReset | tenant or system | `credential_id` | AUZ | [PROPOSED] value = SEAM-14 §3.4 `credential-reset.v1` (single-use, expiring) |
+| `0x28` | Session | tenant or system | `session_id` (`CredentialId` of kind `Session`) | AUZ | [PROPOSED] value = SEAM-14 §3.7 `session.v1` for cluster-scope sessions; node-scope sessions stay in the host journal (SEAM-14 §3.3) |
+| `0x29` | CredentialHashIndex | tenant or system | `credential_kind:u8`, `token_hash:digest` | AUZ | [PROPOSED] value `{credential_id, principal_id}`; the SHA-256 lookup SEAM-14 §3.7 uses for access tokens and API keys |
+| `0x2A` | LoginTransaction | tenant or system | `login_transaction_id` (SEAM-02 `LoginTransactionId` `0x00D5`) | AUZ | [PROPOSED] only if SEAM-14 OD-AUZ-15 keeps option (a) for multi-step logins; TTL-bounded, removed by metadata GC |
+
+[PROPOSED] AUZ owns the logical schemas of the AUZ families above and MD owns their bytes (SEAM-14 OD-AUZ-17). Records whose policy guard is read on the data path (memberships, namespace-scope role bindings, S3 credentials, identity mappings, descriptors, destination grants) live in the namespace domain (§3.4.4) so that a change and its guard bump commit in one namespace transaction (§3.3, §3.8).
+
+#### 3.4.7 Deployment-domain family registry
+
+Key = `01 40 family` followed by the tuple. Only CP-019 reads or writes these [PROPOSED].
+
+| Tag | Family | Tuple | Purpose | Tag |
+|---|---|---|---|---|
+| `0x01` | DeploymentDescriptor | (none) | Deployment ID, schema write ceilings, active required capabilities, defaults | [PROPOSED] |
+| `0x02` | SafePoint | (none) | Current recorded MVCC safe point and coordinator epoch | [ARCH] (MVP §6 L403); [PROPOSED] layout |
+| `0x03` | RegistrationEpoch | (none) | Conflict key shared by lease registration and safe-point advancement | [PROPOSED] |
+| `0x04` | GcCoordinatorLease | (none) | Fenced coordinator lease | [ARCH] (MVP §6 L403) |
+| `0x05` | ProtectedTimestampLease | `lease_id:id128` (`MvccLeaseId`) | One protected reader | [ARCH] (MVP §6 L403) |
+| `0x06` | LeaseOwnerIndex | `owner_kind:u8`, `tenant_id`, `namespace_id`, `lease_id:id128` (`MvccLeaseId`) | Scoped pin summaries for `N/reclamation-status` | [PROPOSED] (ADMIN §9.3 L300) |
+| `0x07` | BrokerInstance | `instance_id` (SEAM-02 `InstanceId` of the hosting nv-stx-storage role instance) | Broker instance registration, supported capabilities, short-transaction floor lease | [PROPOSED] |
+| `0x08` | SchemaRegistry | `schema_id:u16`, `version:u16` | Schema digests | [PROPOSED] (MKT §9 L316) |
+
+#### 3.4.8 Worked example
+
+Object head for tenant `11..11`, namespace `22..22`, bucket `33..33`, key bytes `a/b<NUL>c`:
+
+```text
+01 30                                              key_format, Namespace domain
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    namespace_id
+10                                                 family ObjectHead
+33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33    bucket_id
+61 2F 62 00 FF 63                                  esc("a/b\0c")
+00 01                                              terminator
+```
+
+LIST with prefix `a/` scans `[01 30 <t> <ns> 10 <b> 61 2F, 01 30 <t> <ns> 10 <b> 61 30)`. Maximum encoded key length for the largest family (IndexEntry with a 1,024-byte S3 key and a 512-byte typed value, all bytes `0x00`) is about 3.1 KiB; [PROPOSED] the codec rejects any key above 4,096 bytes, subject to the pinned TiKV key-size limit qualified in M0.
+
+### 3.5 Value encoding
+
+Every value starts with a fixed header [PROPOSED]:
+
+| Offset | Size | Field | Rule |
+|---|---|---|---|
+| 0 | 2 | `magic` | `0x4D 0x44` ("MD") |
+| 2 | 1 | `header_version` | `1` |
+| 3 | 1 | `domain_class` | Must equal key byte 1 |
+| 4 | 1 | `family` | Must equal the key family byte |
+| 5 | 1 | `value_protection` | `0x00` = invalid (rejected with `MD_VALUE_MALFORMED`, so a zeroed or truncated byte never decodes as none); `0x01` = explicit none; `0x02` = sealed by a selected metadata-value provider. Missing or unknown values are rejected, never read as none [ARCH] (MVP §4 L339); [PROPOSED] code values, following the SEAM-02 §3.11 rule that a zero code is invalid and `none` has a non-zero code |
+| 6 | 2 | `schema_id` | u16 BE; high byte = the number of the seam that owns the body's logical schema, written in binary as in the SEAM-20 §3.4 error domain (`0x03` for MD-owned bodies, `0x19` for SEAM-25, `0x1A` for SEAM-26), low byte assigned by that seam (rule below) |
+| 8 | 2 | `schema_version` | u16 BE |
+| 10 | 2 | `flags` | bit 0 tombstone; bit 1 rebuildable (routing hints); bit 2 external body (ManifestPage `0x20` only: the body is a SEAM-04 record locator, §3.6.3); other bits reserved, must be zero |
+| 12 | 16 | `owner_tenant` | All-zero only in Infrastructure/Deployment and system-scope Administrative records |
+| 28 | 16 | `owner_namespace` | Non-zero exactly in Namespace and NamespaceStaging records. Together with `owner_tenant` this is the SEAM-02 §3.1 ownership stamp (`NamespaceScope`, the field SEAM-02 calls `owner`); where a neighbour's logical schema carries `owner` (for example the SEAM-02 profile records), the codec checks it against these bytes and rejects a mismatch with `MD_OWNERSHIP_MISMATCH`. Principal fields in MD bodies are named `owner_principal`, never `owner` |
+| 44 | 8 | `record_revision` | u64 BE, incremented on every rewrite; used for compare-and-swap |
+| 52 | 2 | `required_caps_count` | `n` |
+| 54 | 2n | `required_caps` | u16 BE SEAM-02 §3.12 capability `compact_code` values (`0` invalid). SEAM-02's `CapabilityId` is a string; SEAM-02 §3.12 assigns each capability its u16 `compact_code`; any unknown or zero code makes the record unreadable to that broker [ARCH] (MVP §4 L333; CONF §1.3 L74) |
+| 54+2n | 4 | `ext_len` | u32 BE |
+| 58+2n | `ext_len` | `ext` | Extension TLVs: `type:u16`, `len:u16`, `value`. Reserved for the authenticated extension context of the confidential layer [ARCH] (CONF §1.3 L74); baseline writes none |
+| ... | 4 | `body_len` | u32 BE |
+| ... | `body_len` | `body` | Protobuf message (plain), a neighbour's canonical bytes for the two verbatim families (rules below), or provider-sealed bytes when `value_protection = 0x02` |
+| ... | 4 | `crc32c` | Over every preceding byte of the value |
+
+Rules:
+
+- [ARCH] Every logical record carries explicit tenant/namespace ownership, enforced on lookup, RPC, recovery and import (MVP §6 L492). [PROPOSED] The broker compares `owner_tenant`/`owner_namespace` with the key header on every read and rejects mismatches with `MD_OWNERSHIP_MISMATCH` before releasing the record (INV-MD-05).
+- [PROPOSED] Body encoding is protobuf (proto3 via `prost`) generated from `schemas/records/md/*.proto`; schemas must not use `map` fields so encodings are deterministic; field numbers are never reused (OD-MD-03). Two exceptions store another seam's canonical binary body verbatim, with `schema_id`/`schema_version` naming that seam's format: ManifestPage `0x20` (SEAM-04 §3.13 page body) and StripeDescriptor `0x25` (SEAM-04 §3.12 descriptor). Where a neighbour owns the logical schema (SEAM-02 profile records; SEAM-06 writer-lock, namespace-fence, version-protection and time records; SEAM-11 inventory; SEAM-12 endpoint; SEAM-14 AUZ; SEAM-18 audit; SEAM-21 quota; SEAM-24 backup; SEAM-25 billing; SEAM-26 ownership records), the owner's machine-readable schema is the single source of the record's fields: when the owner publishes it as `.proto` (for example SEAM-12 `schemas/records/endpoint.v1.proto`, SEAM-25 `schemas/records/bil/*.proto`), MD's codec imports that file and keeps no copy; when the owner publishes it in another notation (SEAM-14 JSON Schema, SEAM-26 CBOR), `schemas/records/md/<code>/*.proto` is MD's storage mapping, kept field for field with the owner's schema and checked against the owner's golden fixtures.
+- [PROPOSED] `schema_id` allocation (adopts SEAM-25 OD-BIL-12 (a) for every seam): the high byte is the owning seam's number in binary (the SEAM-20 §3.4 domain byte; not the hex-digit spelling that SEAM-02 §3.16a uses for DM-CBE struct codes) and the low byte is assigned by that seam in its own document, so `0x0300`-`0x03FF` are MD's, `0x1900`-`0x19FF` SEAM-25's and `0x1A00`-`0x1AFF` SEAM-26's (`0x1A01` PlatformResourceOwnership, `0x1A02` OwnerCatalogEntry, family `0x10`, SEAM-26 §3.6); the two verbatim SEAM-04 bodies use `0x04xx`. `schemas/records/md/key-layout.v1.toml` is the registry: it lists, per family, every `(schema_id, schema_version)` a writer may use and the owner's schema file, and `cargo xtask codegen --check` (SEAM-01) fails on a duplicate or unlisted `schema_id`, or on a high byte that is not a catalogued seam number (`0x00`, or `0x1B` and above until a seam is catalogued).
+- [PROPOSED] Maximum value size is 64 KiB including the header, subject to M0 qualification against the pinned TiKV limits. Larger logical data (manifest pages, rich metadata, descriptors) is paged or stored as namespace-owned protected records through SEAM-04 [ARCH] (MVP §6 L476; §7 L526).
+- [ARCH] Formats are identical across Arm64 and x86_64 (CONF §7 L316); [PROPOSED] the codec uses only explicit big-endian integers and never native layout.
+
+### 3.6 Record schemas
+
+Field types reference SEAM-02 identity types. Units are explicit. Only fields MD needs are listed; neighbouring seams may add optional fields through §5.
+
+#### 3.6.1 Namespace and bucket records
+
+NamespaceDescriptor (`0x30`/`0x01`) [PROPOSED layout; fields from MVP §6 L411, CONF §1.2 L46-L48]:
+
+| Field | Type | Notes |
+|---|---|---|
+| `tenant_id`, `namespace_id` | id128 | Immutable |
+| `trust_class` | enum `TrustedInfrastructure`, `ConfidentialNamespace` | [ARCH] immutable for the namespace lifetime (CONF §1.2 L46); a baseline broker rejects `ConfidentialNamespace` as an unsupported required profile [ARCH] (MVP §4 L333) |
+| `security_profile` | `{profile_id: NamespaceProfileId, profile_version: ProfileVersion (u64)}` | Current version of the NamespaceSecurityProfile record `0xC0` (semantics DM, SEAM-02 §3.9) |
+| `namespace_epoch` | u64 | Fencing epoch; advanced on restore promotion and DR promotion [ARCH] (MVP §7 L572; §14 L1013) |
+| `policy_generation` | u64 | Namespace policy-root generation |
+| `policy_root_descriptor` | id128 | Root security descriptor (AUZ) |
+| `outbox_partitions` | u16 | Fixed at creation; default 16 [PROPOSED] |
+| `policy_stripes` | u16 | Fixed at creation; default 16 [PROPOSED] |
+| `state` | enum (mirror of infra NamespaceOwnership.state, SEAM-02 §3.15 values) | Authoritative copy is in the infrastructure domain |
+| `suspension_reason` | optional enum `operator`, `dr_fenced` (mirror of infra NamespaceOwnership.suspension_reason, SEAM-02 §3.15 `NamespaceSuspensionReason`) | Present exactly when `state` is `Suspended`; written with the `state` mirror; authoritative copy is in the infrastructure domain |
+| `encryption_hierarchy_ref` | optional `KeyHierarchyId` (SEAM-15 kind `0x0064`) | Present only when selected [ARCH] (MVP §6 L411) |
+| `dedup_secret_ref` | optional `KeyId` (SEAM-15 kind `0x0060`) of the namespace's `fingerprint`-purpose key lineage | Present only when CP-009 is selected |
+| `md_deployment_id` | `MetadataDeploymentId` (SEAM-02 kind `0x002C`) | The deployment holding the namespace; one per cluster in M1 (OD-MD-11) |
+
+Backup policies and repositories are not descriptor fields: a namespace has up to 4 policies, each with its own repository, held in BackupRecord `0xB0` kinds `0x01`/`0x02` (SEAM-24 §3.3, §3.20) [PROPOSED].
+
+BucketNameCatalog (`0x02`) [ARCH] fields from MVP §6 L472:
+
+| Field | Type | Notes |
+|---|---|---|
+| `bucket_id` | id128 | Immutable; names are scoped aliases [ARCH] (MVP §6 L411) |
+| `owner_principal` | PrincipalRef | Bucket creator becomes owner [ARCH] (ADMIN §4 L146) |
+| `generation` | u64 | Name binding generation; a recreated name gets a new ID and generation |
+| `encryption_profile` | `BucketEncryptionProfileId` (always present) | Creation-time profile; mode `none` lives in the `0xC1` record, never as an absent field [ARCH] (MVP §6 L472; §10 L653; §4 L339) |
+
+No state field [PROPOSED]: a catalog entry exists only while its bucket is `Active`. The transaction that sets BucketRecord to `Deleting` deletes the entry, which releases the name as SEAM-02 §3.15 requires; a new bucket with the same name gets a new `BucketId`.
+
+BucketRecord (`0x03`) [PROPOSED]:
+
+| Field | Type | Notes |
+|---|---|---|
+| `bucket_id`, `name` | id128, bytes | Current alias |
+| `owner_principal`, `created_at_ns` | PrincipalRef, i64 | |
+| `versioning` | enum `Unversioned`, `Enabled`, `Suspended` | [ARCH] Object Lock buckets are versioned and cannot suspend versioning (MVP §7 L548) |
+| `object_lock` | `{enabled: bool, default_mode: None/Governance/Compliance, default_days: u32, default_years: u32, config_generation: u64}` | LK semantics |
+| `encryption_profile` | `BucketEncryptionProfileId` | Equals the catalog entry; the `0xC1` record is immutable after creation |
+| `protection_policy_ref`, `pipeline_generation`, `lock_policy_generation` | ref, u64, u64 | TOP, EXT/IO, LK; `pipeline_generation` names the current BucketTransformConfig `0xC2` |
+| `bucket_policy_generation` | u64 | Also written to every bucket PolicyStripe |
+| `quota_scope_id` | id128 | ADM |
+| `state` | enum `Active`, `Deleting`, `Tombstoned` | SEAM-02 §3.15 bucket lifecycle; MD effects in §3.20 |
+
+Profile records (bytes only; logical schemas and rules SEAM-02 §3.9-§3.10) [PROPOSED]:
+
+| Family | Value | Write rule |
+|---|---|---|
+| NamespaceSecurityProfile `0xC0` | SEAM-02 `namespace-security-profile.v1` | Version 1 written in the transaction that moves the namespace out of `Provisioning`; each later change writes a new `profile_version` row and updates `NamespaceDescriptor.security_profile` in the same transaction; no version is rewritten or deleted while the namespace exists [ARCH] immutable profile identity prevents silent downgrade (MVP §4 L322) |
+| BucketEncryptionProfile `0xC1` | SEAM-02 `bucket-encryption-profile.v1`, including mode `none` | Written in the bucket-create transaction together with BucketNameCatalog and BucketRecord; never updated [ARCH] changing encryption means a new bucket (MVP §10 L655) |
+| BucketTransformConfig `0xC2` | SEAM-02 `bucket-transform-config.v1` | A transform-selection change writes a new `pipeline_generation` row and updates `BucketRecord.pipeline_generation` in one guarded transaction; earlier generations stay readable for versions that pinned them [ARCH] (MVP §9 L592) |
+
+#### 3.6.2 Object head and version records
+
+ObjectHead (`0x10`) [ARCH] "current version, deletion state and manifest root" (MVP §6 L473); [PROPOSED] remaining fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `current` | optional `InternalGenerationId` | Absent only before the first publication or after permanent removal of all versions |
+| `current_kind` | enum `Object`, `DeleteMarker` | Deletion state |
+| `last_version_seq` | `VersionSeq` (u64) | Last allocated SEAM-02 `VersionSeq` for this key; the publication transaction assigns `last_version_seq + 1` (SEAM-02 §3.4) |
+| `null_version` | optional `InternalGenerationId` | Generation currently answering S3 `versionId=null` (SEAM-02 §3.4; OD-MD-05 closed) |
+| `manifest_root` | optional `ManifestRootRef` (§3.6.3) | Of the current object version |
+| `summary` | `{logical_length: u64 bytes, etag: bytes ≤ 64, last_modified_ns: i64, storage_class: u8}` | Lets LIST and HEAD answer from one record; the version record stays authoritative |
+| `head_revision` | u64 | Equals `record_revision`; conditional-write guard input |
+| `last_commit_id` | `CommitId` | SEAM-02 kind `0x0006` |
+
+ObjectVersion (`0x11`) [ARCH] fields from MVP §6 L474 and §7 L550; [PROPOSED] split into an immutable section and a protection section whose fields are SEAM-06 `schemas/records/lk/version-protection.v1` (SEAM-06 §3.14.1):
+
+| Section | Field | Type | Notes |
+|---|---|---|---|
+| Immutable | `generation`, `version_seq` | `InternalGenerationId` (16 B), `VersionSeq` (u64) | SEAM-02 §3.4; `generation` is the key tuple's last component and is fresh for every publication including unversioned overwrites [ARCH] (MVP §6 L494); `version_seq` is also the key of ObjectVersionOrder `0x19` |
+| Immutable | `public_version` | SEAM-02 `PublicVersionId` (`Null` \| `Versioned`) | Stored as the variant only: the `Versioned` text (`1` + base32 of `generation`, SEAM-02 §3.4, OD-DM-02) is derived from `generation`, never stored or keyed separately; never a cache or pin identity [ARCH] (MVP §6 L494) |
+| Immutable | `kind` | `Object`, `DeleteMarker` | |
+| Immutable | `commit_id`, `committed_at_ns` | `CommitId`, i64 | Time from the bounded time policy (SEAM-06), advisory for ordering |
+| Immutable | `logical_length` | u64 bytes | Checked 64-bit arithmetic [ARCH] (MVP §8 L582) |
+| Immutable | `etag`, `checksums` | bytes, list of `{alg: u8, scope: Full/Composite, value: bytes}` | Separate from internal chunk digests [ARCH] (MVP §7 L528) |
+| Immutable | `content_type`, `system_metadata`, `user_metadata` | bytes, list, list | User metadata ≤ 2 KiB, copy-to-replace [ARCH] (MVP §7 L526) |
+| Immutable | `manifest_root` | `ManifestRootRef` (§3.6.3) | `root_digest` anchors the SEAM-04 page digest chain (SEAM-04 `manifest_root_digest`) |
+| Immutable | `representation` | `{encryption_profile: BucketEncryptionProfileId, pipeline_digest: digest, record_format_version: u16}` | Always present; explicit `none` is the mode of the referenced `0xC1` record, never an absent field [ARCH] (MVP §4 L339) |
+| Immutable | `policy_generation`, `pipeline_generation`, `placement_generation`, `binding_set_generation` | u64 | Generations pinned at publication [ARCH] (MVP §9 L592) |
+| Immutable | `owner_principal` | PrincipalRef | Charge target (ADM) |
+| Protection | `retention` | `Option<{mode: Governance \| Compliance, retain_until_ms: UnixMillis (i64), source: BucketDefault{config_generation: u64} \| Explicit}>` | Absolute date; survives backup/restore unchanged [ARCH] (MVP §7 L540, L556) |
+| Protection | `legal_hold` | `{status: On \| Off, changed_at: UnixMillis, change_audit_ref}` | No expiry [ARCH] (MVP §7 L546) |
+| Protection | `protection_generation` | u64 | +1 per retention or hold change (SEAM-06) |
+| Protection | `published_under` | `Option<WriterFenceRef>` | The version's "lock generation" (MVP §6 L474): fence of the workflow lock that authorized the publication, `None` when unlocked (SEAM-06 OD-LK-03); set at publication, never changed |
+| Protection | `bucket_lock_config_generation` | `Option<u64>` | Bucket Object Lock configuration generation applied at publication |
+| Protection | `protective_hold` | bool | Set by restore when protection state is uncertain [ARCH] (MVP §14 L1013) |
+
+[ARCH] Retention and hold state live beside the immutable version in the namespace's private metadata authority; publication applies defaults atomically (MVP §7 L550).
+
+ObjectVersionOrder (`0x19`) [PROPOSED] (SEAM-02 OD-DM-15 (a)): value `{generation: InternalGenerationId, kind: Object | DeleteMarker}`. The publication transaction writes it with the ObjectVersion and the head; permanent version deletion removes both in one transaction. Newest-first version LIST is one range scan of `0x19` per key; an exact-version read (`versionId` decoded to its generation, or `null` through `ObjectHead.null_version`) is one point read of `0x11` under the request's own `(bucket, key)`, so a `versionId` copied from another key resolves to `NoSuchVersion` (SEAM-02 §3.4).
+
+WriterLock (`0x12`): value body = SEAM-06 `schemas/records/lk/writer-lock.v1` (SEAM-06 §3.6), bytes only; semantics are SEAM-06's [ARCH] fields (MVP §6 L475; §7 L562). MD encodes exactly these fields:
+
+| Field | Type (SEAM-06 §3.6) |
+|---|---|
+| `format_version` | u16 |
+| `kind` | enum u8: `1` workflow, `2` operation |
+| `operation_id` | `OperationId` (only for `kind = operation`) |
+| `state` | enum u8 + payload: `1` active, `2` orphaned, `3` recovery-blocked, `4` released (tombstone) |
+| `owner_principal`, `owner_session` | `PrincipalId`, `LockSessionId` |
+| `client_session_label` | UTF-8 ≤ 128 B |
+| `fencing_counter` | u64 |
+| `acquired_epoch` | `NamespaceEpoch` u64 |
+| `base_generation`, `last_published_generation` | `Option<InternalGenerationId>` each |
+| `lock_policy_generation` | u64 |
+| `token_key_generation` | u32 |
+| `heartbeat_seq`, `heartbeat_interval_ms`, `orphan_after_ms` | u64, u32, u32 |
+| `acquired_at`, `last_heartbeat_at`, `state_changed_at` | `UnixMillis` i64 + `TimeQuality` u8 each |
+| `orphan_reason` | enum u8 |
+| `recovery` | `Option<{restore_id, restored_at_epoch}>` |
+| `release` | `Option<{kind, actor, audit_event_id}>` |
+| `idempotency` | ≤ 4 `{key_digest: [u8;32], op: u8, result_ref}` |
+| `record_revision` | u64; carried by the MD value header `record_revision` (§3.5), which is the SEAM-06 CAS token (OD-LK-03) |
+| `extensions` | `Vec<{tag: u16, required: bool, bytes}>` ≤ 1 KiB |
+
+There is no separate lock generation, heartbeat timestamp or lease TTL field: SEAM-06 OD-LK-03 uses `record_revision`, and orphan detection uses `heartbeat_seq` with `orphan_after_ms`.
+
+NamespaceFence (`0x0F`, namespace domain, no tuple) [PROPOSED]: value body = SEAM-06 `schemas/records/lk/namespace-fence.v1` (SEAM-06 §3.17: `namespace_epoch`, `fence_state`, `protection_state`, `lock_token_key_generation`, `lock_counter_floor`, `epoch_history`, `revision`), bytes only. `NamespaceDescriptor.namespace_epoch` mirrors `namespace_epoch` and is written in the same transaction.
+
+PublicationMarker (`0x16`) [PROPOSED] (SEAM-05 §3.7 exclusion key; OD-IO-19 closed with (a)):
+
+| Field | Type | Notes |
+|---|---|---|
+| `commit_id` | `CommitId` | Key tuple; the SEAM-05 candidate identity |
+| `outcome` | enum `Committed` \| `Abandoned` | `Committed` is written only by the publication transaction; `Abandoned` only by a transaction that read the key absent (CAS on absence). Both write the same key, so CP-019 conflict detection admits exactly one (SEAM-05 INV-IO-44) |
+| `bucket_id`, `key`, `generation` | id128, bytes, `InternalGenerationId` | |
+| `expires_after_ns` | i64 | Removed by metadata GC after the retry window (default 7 days) |
+
+#### 3.6.3 Manifest, record directory and pins
+
+ManifestPage (`0x20`) [ARCH] bounded logical extent references; larger pages may be namespace-owned protected records (MVP §6 L476); [PROPOSED] (SEAM-04 OD-PF-07, closed): key tuple `(manifest_id, page:u32)`, where page 0 is the root page (SEAM-04 §3.13). Value body = the SEAM-04 §3.13 page body bytes verbatim (`schema_id` = the SEAM-04 manifest page format; `schema_version` = `page_format_version`). MD adds no fields of its own and never re-encodes the body; the one exception is `external_page`: when the page is stored as a SEAM-04 kind-2 record, the value header sets `flags` bit 2 and the body is that record's 80-byte SEAM-04 `RecordLocatorV1` (§3.14 there) instead of the page bytes. Bound: SEAM-04 page body ≤ 32 KiB (≤ 509 64-byte entries), which fits the 64 KiB value bound (§3.5).
+
+Page authentication [ARCH] manifest pages are independently authenticated (MVP §10 L639) and the object/version/range-to-record mapping is authenticated separately from the reusable records (MVP §4 L339); [PROPOSED] per SEAM-04 §3.13: child digests are the SEAM-04 interior-entry `child_sha256` values, and the root digest is `ObjectVersion.manifest_root.root_digest`, the SHA-256 of the root page body as stored. Verifiers hash the bytes read (inline or fetched through `external_page`) and compare them with the parent's digest.
+
+`ManifestRootRef` [PROPOSED] (used by ObjectVersion, ObjectHead, StagingLease and `read_manifest_window`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `manifest_id` | `ManifestId` | SEAM-02 kind `0x0007` |
+| `page_count` | u32 | Number of `0x20` pages of this manifest |
+| `root_digest` | `[u8; 32]` SHA-256 | Of the root page (page 0) body bytes; SEAM-04 `manifest_root_digest` |
+| `page_format_version` | u16 | SEAM-04 `page_format_version` of every page in the manifest |
+
+[ARCH] No manifest must fit in one database value or transaction (MVP §5 L375).
+
+RecordDirectory (`0x22`) [ARCH] immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); [PROPOSED] layout:
+
+| Field | Type | Notes |
+|---|---|---|
+| `record_id`, `security_domain` | id128, id128 | |
+| `representation` | `{compression: ReprTag, encryption: ReprTag, chunking: ReprTag}` | SEAM-02 §3.11 `RecordRepresentation` (code `0x0000` invalid; `none` is an explicit non-zero code); planning copy, the record header is authoritative (SEAM-04) |
+| `logical_length`, `stored_length` | u64 bytes | |
+| `placements` | list of `{node_id: NodeId, pool_id: PoolId, locator: [u8; 80], placement_generation: u64}` | `locator` is the SEAM-04 §3.14 `RecordLocatorV1`; allocation and segment identity are inside it and only CP-014 interprets them; for a kind-2 (stripe member) locator `node_id` and `pool_id` are zero and the fragments are found through StripeDescriptor `0x25`; locators never leave trusted processes (SEAM-04 §3.14) |
+| `protection_state` | enum `Staged`, `Protected`, `UnderProtected`, `Retiring`, `Retired` | |
+| `live_generation` | u64 | Reuse pins are conditional on this [ARCH] (MVP §10 L750) |
+| `retiring_since_ts` | optional u64 (TiKV timestamp) | Set by the retire transaction (§3.15) to the `GcSnapshot` lease timestamp at which CP-017 found the record unreachable, an upper bound of the commit at which it last became unreachable, so it is conservative for SEAM-24 INV-BAK-05 (`retiring_since_ts ≤ reclaim_floor`) [PROPOSED] (SEAM-24 OD-BAK-07 (a)) |
+| `pin_count_hint` | u32 | Acceleration only; never proof of reclaimability [ARCH] (MVP §10 L748) |
+| `key_ref` | optional SEAM-15 `KeyRef v1` (96 B) | Only for encrypted records; the creation envelope's key; later rewraps are SupersedingEnvelope `0x26` rows |
+| `fingerprint` | optional digest | Only when CP-009 recorded one |
+| `stripe` | `Option<{stripe_id: EcGroupId, member_index: u8}>` | Present only for EC-protected records; the layout itself is the StripeDescriptor `0x25`, which locator kind 2 resolves through. [ARCH] EC layouts persist the coding matrix/version, fragment order, lengths, checksums and encryption descriptors; replication-to-EC conversion validates the new protection and atomically publishes the new layout before releasing replicas (MVP §11 L772); [PROPOSED] reference form, semantics SEAM-04/SEAM-05 |
+| `protection_receipt_generation` | u64 | Topology/placement generation recorded with the protection receipt [ARCH] (MVP §11 L810) |
+
+StripeDescriptor (`0x25`, M2) [PROPOSED]: value body = the SEAM-04 §3.12 stripe descriptor bytes verbatim (`b"NVSTXSTR"` …, including the optional authentication tag); MD adds nothing. Replication-to-EC conversion writes the descriptor and switches every member's `RecordDirectory.stripe` and placements in one guarded transaction before replicas are released [ARCH] (MVP §11 L772).
+
+SupersedingEnvelope (`0x26`) [PROPOSED] (SEAM-04 OD-PF-18 (b); semantics SEAM-15): tuple `(record_id, key_id, inv_u64(key_version))`; value `{key_context: [u8; 40] (SEAM-04 KEY_CONTEXT TLV value), wrapped_dek_value: bytes (SEAM-04 WRAPPED_DEK TLV value), key_ref: SEAM-15 KeyRef v1, created_stamp: {commit_ts: u64, at_ms: UnixMillis}}`. A same-provider rewrap writes only this row; the record and its segment stay untouched [ARCH] (MVP §10 L643). Readers take the newest row whose key version is still valid, else the in-record creation envelope.
+
+Allocation (`0x27`) [PROPOSED] (authoritative per SEAM-04 OD-PF-17; `ALLOC.desc` holds identity): value `{pool_id: PoolId, allocation_generation: u64, state: Active | Draining | Retiring (the SEAM-04 §3.6 `ALLOC.desc` state codes 1-3), xfs_project_id: u32 (0 = none)}`. [ARCH] Allocations are created lazily and never per namespace filesystem (MVP §5 L357, L361; §6 L440).
+
+SegmentInventory (`0x28`) [PROPOSED] (SEAM-04 §11): value `{security_domain: SecurityDomainId, segment_generation: u64, state: the SEAM-04 §3.7 segment state (creating, open, sealing, sealed, poisoned, compaction_source, retiring, deleted, quarantined), live_bytes: u64, dead_bytes: u64}`; updated by the transactions that seal, relocate or retire segments, never per I/O [ARCH] (MVP §16 L1137).
+
+StagingLease (`0x24`) [PROPOSED] (SEAM-05 §3.7 persisted evidence; key `staging_id: StagingLeaseId`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `commit_id` | `CommitId` | Links the SEAM-04 receipt's `staging_lease_id` to the SEAM-05 candidate |
+| `generation` | `InternalGenerationId` | Candidate generation |
+| `bucket_id`, `key` | id128, bytes ≤ 1,024 | |
+| `part` | `Option<{upload_id: UploadId, part_number: u16, part_generation: u64}>` | Present for multipart parts |
+| `lease_generation` | u64 | SEAM-02 `LeaseGeneration`; only the holder of the current value moves the candidate forward |
+| `state` | enum `Reserved`, `DataDurable`, `ManifestStaged`, `Abandoned` | SEAM-05 §3.7 durable states; `Committed` is never stored here (the PublicationMarker and version record prove it) |
+| `manifest_root` | `Option<ManifestRootRef>` | Present from `ManifestStaged` on |
+| `inline_pages` | list of SEAM-04 leaf entries, ≤ 16 extents | Inline manifest path (SEAM-05 OD-IO-03, OD-IO-08) |
+| `receipt_refs` | list of `ReceiptId` | Durability/protection receipts |
+| `reservation_id` | `ReservationId` | SEAM-21 reservation |
+| `permit_digest` | `Option<[u8; 32]>` | Digest of the LB final-validation permit persisted with the staged candidate (SEAM-08) |
+
+FingerprintIndex (`0x21`) value: up to 8 candidate `record_id`s with `encoding_version`. [ARCH] Ordinary GET, repair and reclamation resolve record IDs without this optional index (MVP §23 L1764; MKT §1 L48).
+
+RecordPin (`0x23`) [PROPOSED]: `pin_kind` ∈ {`Version` (holder = `InternalGenerationId`), `Upload` (holder = `UploadId`), `Staging` (holder = `StagingLeaseId`), `Backup` (holder = checkpoint ID), `Snapshot` (holder = `MvccLeaseId`)}; value `{live_generation_at_pin: u64, created_ns: i64, expires_ns: optional i64}`. [ARCH] Read protection uses read epochs and a conservative reclamation delay, not a TiKV mutation per I/O (MVP §10 L748-L750; §16 L1137); per-GET pins are therefore not written [PROPOSED].
+
+#### 3.6.4 Multipart records
+
+MultipartUpload (`0x30`) [PROPOSED; fields from MVP §9 L592]: `upload_id`, `key`, `initiated_ns`, `initiator`, `owner_principal`, `state` (`Initiated`, `Completing`, `Completed`, `Aborted`, `Expired`), pinned generations `{pipeline, provider_profile, policy, placement, encryption_profile: BucketEncryptionProfileId, writer_fence}`, requested headers snapshot (bounded), `checksum_alg`, `staging_id: StagingLeaseId`, `quota_reservation_id: ReservationId`.
+
+MultipartPart (`0x31`) [ARCH] private staged part manifest and checksum (MVP §6 L478): `part_number: u16` (SEAM-02 `PartNumber`, 1..=10,000 [ARCH] MVP §8 L578), `part_generation: u64`, `attempt: u32`, `size: u64`, `etag`, `checksum`, `staged_manifest_id: id128`, `receipt_set_ref`, `uploaded_ns`.
+
+[ARCH] All multipart state lives in the metadata authority, so any nv-stx-lb member can handle any step (MVP §7 L511; §12 L830).
+
+#### 3.6.5 Indexes
+
+IndexDefinition (`0x51`) [ARCH] states and watermark (ADMIN §9.2 L279); [PROPOSED] fields: `field_id: u32`, `source` (`SystemField(u16)`, `UserMetadata(name)`, `RichPath(bytes)`), `value_type` (typed tag), `required: bool` (transactional with visibility), `state` (`Building`, `Ready`, `Failed`, `Dropping`), `definition_generation: u64`, `watermark: {snapshot_ts: u64, frontier: Frontier}`, `failure_reason`.
+
+IndexEntry (`0x50`) value [PROPOSED]: header only plus an optional projection of at most 8 small fields used for residual filters. Entries exist only for current versions in M1; the publication transaction deletes the previous generation's entries [PROPOSED].
+
+RichMetadataPage (`0x14`) [ARCH] richer editable JSON metadata is stored separately, referenced by object version, indexed selectively, and large values are paged or stored as protected blobs (MVP §7 L526); `PATCH N/objects/{object_ref}/metadata` authorizes the exact object version and coordinates required indexes transactionally, while standard S3 user metadata keeps copy-to-replace (ADMIN §9.2 L278). [PROPOSED] value: `{schema_ref: id128, schema_version: u32, page: u32, page_count: u32, json_bytes: bytes ≤ 60 KiB, metadata_revision: u64}`; a PATCH rewrites the affected pages, the required IndexEntry rows and bumps `metadata_revision` in one guarded transaction (≤ 256 mutations, §3.8); larger documents go through SEAM-04 protected records (OD-MD-15). [ARCH] Plugin-proposed custom metadata is merged through namespaced fields and declared conflict rules, never accidental last-writer-wins (MKT §6 L226); [PROPOSED] each plugin writes only fields under its binding's namespace prefix and the `metadata_revision` compare-and-swap rejects a stale merge.
+
+#### 3.6.6 Outbox records
+
+OutboxEvent (`0x70`) [ARCH] CloudEvents-compatible envelope with private source identifiers and stable IDs (MKT §10 L497); [PROPOSED] fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `specversion` | string | `"1.0"` |
+| `id` | `OutboxEventId` (SEAM-02 kind `0x0022`, rendered in its canonical text form `oe_` + 26 base32 characters, SEAM-02 §3.2) | Stable event ID; `source` + `id` gives duplicate recognition, not exactly-once effects [ARCH] (MKT §10 L497) |
+| `source` | string | `nvstx:md/<deployment>/<tenant>/<namespace>/<partition>` with opaque IDs |
+| `type` | string | `nvstx.<class>.v1`, class list below |
+| `time` | i64 ns | Advisory; ordering uses `commit_order` [ARCH] (MVP §14 L1007) |
+| `partition`, `commit_order` | u16, u64 | Gap-free per partition |
+| `commit_id`, `policy_generation`, `trace_id` | `Option<CommitId>`, u64, bytes | `commit_id` present for events of publication-class transactions |
+| `touched_keys` | list of `{family: u8, tuple_digest: [u8; 32], tuple: bytes ≤ 1,100}` | Every transaction that mutates a family SEAM-24 §3.7.4 marks as backed up carries the complete list of its touched backed-up keys across its events (SEAM-24 asks for at least one event listing every key); the broker fills it from the transaction's write set, never the producer, so no backed-up key is missed; `tuple_digest` is SHA-256 of the encoded tuple. When the list would push an event past 16 KiB, the transaction emits further events of the same class carrying the rest [PROPOSED] (SEAM-24 OD-BAK-07 (a)) |
+| `data` | protobuf, ≤ 16 KiB | Namespace-private; may carry exact keys because only that namespace's authorized consumers read it |
+
+Event classes [PROPOSED; triggers from MKT §6 L202-L209, MVP §7 L572, §12 L886, §14 L1005, L1013, §15 L1067]: `object.committed`, `object.delete-marker`, `object.version-deleted`, `object.metadata-changed`, `object.acl-changed`, `object.tags-changed`, `object.retention-changed`, `object.legal-hold-changed`, `object.release-changed`, `upload.initiated`, `upload.completed`, `upload.aborted`, `bucket.config-changed`, `binding.changed`, `lock.changed`, `routing.invalidate`, `limits.changed`, `metering.evidence`, `audit.required`, `index.changed`, `namespace.fence-changed`.
+
+Emitters [PROPOSED]: this list is the registry of class names, and SEAM-05 §3.28 uses these names directly. The earlier SEAM-05 labels `release.changed` and `placement.changed` (and `object.version-committed`, `object.delete-marker-committed`, `multipart.completed`, `multipart.aborted`) are retired and never emitted. Each class is emitted inside the transaction that commits its change:
+
+| Class | Emitter (owning seam) | Emitted when |
+|---|---|---|
+| `object.committed` | SEAM-05 | W6 publication (payload SEAM-05 §3.28) |
+| `object.delete-marker`, `object.version-deleted` | SEAM-05 | Delete-marker commit; permanent version deletion |
+| `object.metadata-changed` | SEAM-05 | Rich or system metadata mutation (§3.6.5 PATCH included) |
+| `object.tags-changed` | SEAM-05 | Tag mutation |
+| `object.acl-changed` | SEAM-14 (CP-018) | ACL or descriptor change of an object |
+| `object.retention-changed`, `object.legal-hold-changed` | SEAM-06 `ProtectionChangeEvent` | Retention or legal-hold change |
+| `lock.changed` | SEAM-06 `LockChangeEvent` (SEAM-06 §3.18) | Writer-lock state or ownership change: acquire, sweeper orphaning, reconcile, release, administrative break, transfer, restore recovery-blocking; a heartbeat that only advances `heartbeat_seq` and tombstone GC emit none |
+| `namespace.fence-changed` | SEAM-06: `ProtectionChangeEvent` (kind `protective_state_changed`) for a `protection_state` change, otherwise the SEAM-06 §3.18 fence-change body `{namespace_epoch: {old, new}, fence_state: {old, new}, reason, restore_id?}` | Every NamespaceFence `0x0F` write: `namespace_epoch` advance, `fence_state`, `protection_state` or `lock_token_key_generation` change, `lock_counter_floor` raise (SEAM-06 §3.12 tombstone GC, §3.17 step 2); namespace-level, so partition 0 (§3.12); its broker-filled `touched_keys` cover the `0x0F` key and the `0x01` `namespace_epoch` mirror; [ARCH] restore and DR promotion advance the namespace epoch before accepting writes (MVP §7 L572; §14 L1013) |
+| `object.release-changed` | SEAM-05 | Release transition of a version (payload: bucket, key, generation, new SEAM-16 `ReleaseState`; §3.6.7) |
+| `upload.initiated`, `upload.completed`, `upload.aborted` | SEAM-05 | Multipart initiate, complete, abort |
+| `bucket.config-changed` | The bucket-configuration writer: SEAM-07 (CP-021) for S3 configuration other than Object Lock; SEAM-06 for the Object Lock configuration (`BucketRecord.object_lock`, payload `ProtectionChangeEvent` kind `object_lock_config_changed`, SEAM-06 §3.18); SEAM-21 for bucket limits (`config_kind` `0x0100`) | BucketConfigDocument `0x0A` or BucketRecord `0x03` configuration change |
+| `binding.changed` | SEAM-16 | PluginBinding `0x80` change |
+| `routing.invalidate` | SEAM-05 (W6, delete commits, MT5 maintenance apply with old and new protection generation); the kernel on SEAM-11 membership or placement changes that affect the namespace (SEAM-11 §3.26) | [ARCH] publication, relocation, repair and membership invalidation (MVP §12 L886); no separate placement class exists |
+| `limits.changed` | SEAM-21 | Enforced limits of a namespace, bucket or principal-in-namespace scope commit there (payload: scope, `limits_generation`; SEAM-21 §3.8.3, §3.11) |
+| `metering.evidence` | SEAM-05 (lifecycle evidence); the SEAM-25 counter-checkpoint producers: nv-stx-storage (kernel, extension broker, CP-015 counters) through the in-process broker, nv-stx-lb through `AppendMeterCheckpoint` (§3.16); payload SEAM-25 | Lifecycle evidence in the metered change's transaction; checkpoints in their own append transaction (SEAM-25 §3.9-§3.10) |
+| `audit.required` | The kernel on the SEAM-18 T1 path, inside any of the transactions above when the namespace audit policy requires it | SEAM-18 §3.8 |
+| `index.changed` | MD index administration (§3.11) | IndexDefinition `0x51` state change |
+
+OutboxPartitionHead (`0x71`) [PROPOSED]: `next_order: u64`, `last_event_id: OutboxEventId`. OutboxConsumer (`0x72`): `consumer_id`, `mandatory: bool`, `class_filter: list<EventClass>` (empty = all classes the consumer is authorized for), `max_evidence_version: u16` (highest SEAM-25 `MeteringEvidence.schema_version` the consumer accepts; `0` = not applicable; a producer emits evidence v2 only after every registered metering consumer reports ≥ 2, SEAM-25 §5, OD-BIL-11), `acked_order: u64`, `consumer_fence: u64`, `updated_ns: i64`.
+
+[ARCH] Event delivery is at least once and unordered across partitions; an after-commit event cannot veto a completed PUT (MKT §2 L60; §6 L202). [ARCH] `object.metadata-changed` and `object.acl-changed` fire on authoritative committed changes; core permissions change immediately and asynchronous indexes never authorize access (MKT §6 L208).
+
+#### 3.6.7 Extension records (bytes only; semantics SEAM-16)
+
+| Family | Fields (from the architecture) | Source |
+|---|---|---|
+| PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316) |
+| ProcessingState `0x81` | private checkpoints, required-receipt set, coverage/result, release state, derived-output lineage; receipt fields per MKT §7 L263; evidence state ∈ `pending`, `clean`, `malicious`, `indeterminate`, `error`, `expired`, stored separately from the access/release decision; the release decision records the required-receipt set and pipeline generation | [ARCH] (MVP §6 L484; MKT §7 L259; MKT §6 L226) |
+| Job `0x82` | lease/fence, idempotency identity `(namespace, binding generation, source version, processing revision, output action)`, dependencies, progress, retry/dead-letter, cancellation; state ∈ queued, leased, running, staged-output, succeeded, retryable, indeterminate, dead-letter, cancelled | [ARCH] (MVP §6 L485; MKT §10 L499) |
+| Version release row (ProcessingState `0x81` with all-zero `binding_id`, `binding_gen = 0`) | The version-level SEAM-16 §3.16.3 `ReleaseState` (`Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired`), the required-receipt set, the pipeline generation (`binding_set_generation`) and `changed_at`. Written in the publication transaction (W6) and in every kernel release transition; `ResolveRead` (§3.16) and `resolve` read it at the same snapshot timestamp as the version record (SEAM-05 R1) | [ARCH] processing release state is a processing-state record keyed by candidate/version identity (MVP §6 L484); the release decision records the required-receipt set and pipeline generation (MKT §6 L226); [PROPOSED] reserved row |
+| BindingState `0x85` | `version: u64`, `value: bytes ≤ 64 KiB` [PROPOSED] | [ARCH] (MKT §9 L406) |
+| Invocation (no family of its own) | An invocation's durable identity and outcome are fields of the owning Job or ProcessingState record; synchronous hook invocations persist only their receipts | [ARCH] `Invocation` is one of the versioned records behind existing contracts (MKT §3 L125); [PROPOSED] no separate family |
+
+[ARCH] The job coordinator uses the namespace-owned outbox and durable job records through CP-019 and adds no tenant-visible global queue or new mandatory global database (MKT §3 L118); job list/detail and replay/cancel operate on the same durable records as worker leases, with no separate plugin-only queue authority (MKT §9 L346). JobQueueIndex (`0x83`) is therefore a per-namespace index under the namespace header, never a cluster-wide queue key [PROPOSED]. [ARCH] Explicit checkpoints live in the owning binding's durable records, so an inactive catalogue costs metadata and package-cache capacity, not DPU processes, VFs or device protection domains (MKT §16 L714).
+
+#### 3.6.8 Infrastructure records
+
+NamespaceOwnership (`0x10`/`0x02`) [PROPOSED; ARCH content limits MVP §6 L424]:
+
+| Field | Type | Notes |
+|---|---|---|
+| `state` | enum `Provisioning`, `Unavailable`, `Active`, `Suspended`, `Restoring`, `Deleting`, `Tombstoned` | SEAM-02 §3.15 owns the enum and its transitions; MD effects in §3.20 |
+| `suspension_reason` | optional enum `operator` (1), `dr_fenced` (2) (SEAM-02 §3.15 `NamespaceSuspensionReason`) | Present exactly when `state` is `Suspended`; SEAM-02 owns the values and the transitions that set and clear them (OD-DM-21); MD effects in §3.20 |
+| `trust_class`, `security_profile` | as NamespaceDescriptor | |
+| `namespace_epoch` | u64 | Infrastructure copy used for routing validity |
+| `created_ns`, `state_generation` | i64, u64 | `state_generation` is SEAM-02 `NamespaceStateGeneration` |
+| `md_deployment_id` | `MetadataDeploymentId` (`0x002C`) | OD-MD-11 |
+
+No display names, bucket names, object names, ACLs, key material or lock state appear in any infrastructure record [ARCH] (MVP §6 L424).
+
+Endpoint records (bytes only; logical content and lifecycle SEAM-12 §3.8) [PROPOSED]: EndpointRecord `0x19` holds SEAM-12 `EndpointRecord` (`endpoint_id`, `generation`, immutable `tenant_id`/`namespace_id`, 4-state `EndpointState` `Pending`/`Active`/`Suspended`/`Retired`, 1..=16 `AliasEntry` with the `PATH`/`VIRTUAL` style bitset, `signing_region`, `tls_identity`, `security_profile`, `exposure`, `exposure_revision`, `port`). Each alias has one EndpointAlias `0x04` row `{endpoint_id, generation, state}` under its reversed labels, so an exact lookup is one point read and a virtual-host lookup is a bounded longest-suffix scan; EndpointByNamespace `0x1A` lists a namespace's endpoints; a generation bump or retirement writes EndpointTombstone `0x05` `(endpoint_id, generation)` rows that are never deleted. One infrastructure transaction writes the record, its alias and listing rows, any tombstone and RoutingGeneration `0x06`. [ARCH] The endpoint registry binds aliases to immutable tenant/namespace IDs (MVP §6 L446); retired endpoint generations stay tombstoned (MVP §6 L464).
+
+BudgetGrant (`0x0A`) [PROPOSED]: `limit_bytes/ops` per dimension, `grant_generation: u64`, `fence: u64`, `state` (`Issued`, `Accepted`, `Reclaiming`, `Reclaimed`). Semantics SEAM-21.
+
+#### 3.6.9 Deployment records
+
+| Family | Fields [PROPOSED] |
+|---|---|
+| SafePoint `0x02` | `safe_point_ts: u64` (TiKV timestamp), `coordinator_epoch: u64`, `advanced_at_ns: i64`, `last_gc_call_outcome: enum` |
+| RegistrationEpoch `0x03` | `counter: u64` |
+| GcCoordinatorLease `0x04` | `holder_instance: InstanceRef` (SEAM-02 §3.7: the hosting nv-stx-storage `InstanceId` + `InstanceGeneration`), `epoch: u64`, `expires_at_tso_ms: u64` |
+| ProtectedTimestampLease `0x05` | `lease_id: MvccLeaseId`, `owner_scope` (`Namespace{tenant, namespace}`, `Infrastructure`, `Administrative{tenant?}`, `Deployment`), `kind` (`BrokerInstance`, `SnapshotInventory`, `BackupReader`, `IndexBuild`, `GcSnapshot`, `Changefeed`, `Export`, `Restore`), `protected_ts: u64`, `registered_ts: u64`, `expires_at_tso_ms: u64`, `max_until_tso_ms: u64`, `holder_instance: InstanceRef`, `holder_epoch: u64`, `state` (`Active`, `Expired`, `Fenced`, `Released`), `job_id: Option<JobId>` |
+| BrokerInstance `0x07` | `instance_id: InstanceId` (key), `instance_generation: InstanceGeneration` (a restart re-registers under the new generation; the old one is fenced), `node_id`, `broker_version`, `supported_caps: list<u16>` (SEAM-02 §3.12 capability `compact_code` values, `0` invalid, as in the value header §3.5), `max_known_schema: list<{schema_id, version}>`, `lease_id: MvccLeaseId` |
+
+#### 3.6.10 Security descriptor records (bytes only; semantics SEAM-14 and CP-018)
+
+SecurityDescriptor (`0x41`) [ARCH] stores owner and group SIDs, ordered DACLs and SACLs, access masks, inheritance/protection flags, descriptor versions and a lossless serialization; neither a grant nor inheritance crosses a namespace boundary (MVP §13 L979). [ARCH] ACE order, explicit versus inherited entries and the null-DACL versus empty-DACL distinction are preserved (MVP §13 L981); inheritance materializes entries in the child's descriptor (MVP §13 L983); unsupported descriptor forms are rejected losslessly, never stripped (MVP §13 L991). [PROPOSED] value: `{descriptor_id: id128, descriptor_version: u32, generation: u64, inherited_from: optional id128, inherited_generation: optional u64, sddl_lossless: bytes ≤ 60 KiB, materialization_state: enum {Current, Stale}}`; a larger descriptor is stored as a namespace-owned protected record through SEAM-04 and referenced here. MD never interprets ACEs [ARCH] (MVP §20 L1440).
+
+FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records, each a separate namespace entity (MVP §13 L985); [PROPOSED] value: `{descriptor_id, descriptor_generation: u64, policy_generation: u64}`.
+
+[ARCH] Large inherited changes use descriptor generations and durable propagation jobs; until a child's materialized descriptor is current, the descriptor for the required generation is calculated from the inheritance rules or the request is rejected/refreshed, and a stale cached allow is never valid (MVP §13 L989). [PROPOSED] A propagation job is an ordinary `Job` record (`0x82`). Following SEAM-14 §3.12, a folder change bumps only that folder's guard (its FolderSecurity `0x40` record) before the job starts; descendants depend on it because every decision lists each explicit ancestor folder guard it used in its `PolicyGuardSet`, so publications decided under the old generation conflict on that key instead of slipping through (§3.8).
+
+### 3.7 MetadataAuthority trait
+
+Sketch [PROPOSED]; names follow [ARCH] MVP §4 L325 and §20 L1493. Methods use `async fn` in traits with static dispatch.
+
+```rust
+// nv-stx-metadata::authority
+pub trait Record: Sized {
+    const DOMAIN: DomainClass;
+    const FAMILY: u8;
+    const SCHEMA_ID: u16;
+    const SCHEMA_VERSION: u16;
+    type Key: RecordKey;                       // built only by nv-stx-metadata::key
+    fn encode_body(&self, out: &mut Vec<u8>);
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError>;
+}
+
+pub struct Versioned<R> { pub record: R, pub revision: u64 }
+
+pub trait MetadataAuthority: Send + Sync + 'static {
+    type Txn<'a>: GuardedTxn + 'a where Self: 'a;
+
+    // Transactions (namespace, infrastructure or administrative scope; never mixed)
+    async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<Self::Txn<'_>, MdError>;
+
+    // Snapshot reads at a fresh read timestamp
+    // Returns an unminted view; the kernel verifies ownership and mints SEAM-02 `ResolvedVersion`
+    // (SEAM-02 OD-DM-17 (c); nv-stx-metadata and CP-019 enable no mint feature, SEAM-01 INV-WS-40).
+    async fn resolve(&self, scope: &MetadataScope, sel: &ObjectSelector) -> Result<VersionRecordView, MdError>;
+    async fn read_manifest_window(&self, scope: &MetadataScope, root: &ManifestRootRef, w: PageWindow)
+        -> Result<Vec<ManifestPage>, MdError>;
+    async fn records(&self, scope: &MetadataScope, ids: &[RecordId]) -> Result<Vec<RecordDirectoryEntry>, MdError>;
+
+    // Ordered queries (§3.10, §3.11)
+    async fn list_objects(&self, scope: &MetadataScope, q: &ListObjectsQuery) -> Result<ListPage, MdError>;
+    async fn list_versions(&self, scope: &MetadataScope, q: &ListVersionsQuery) -> Result<VersionPage, MdError>;
+    async fn list_uploads(&self, scope: &MetadataScope, q: &ListUploadsQuery) -> Result<UploadPage, MdError>;
+    async fn list_parts(&self, scope: &MetadataScope, q: &ListPartsQuery) -> Result<PartPage, MdError>;
+    async fn search(&self, scope: &MetadataScope, q: &SearchQuery) -> Result<SearchPage, MdError>;
+
+    // MVCC retention (§3.14)
+    async fn open_snapshot(&self, scope: &MetadataScope, req: SnapshotRequest) -> Result<SnapshotLease, MdError>;
+    async fn renew_snapshot(&self, lease: &SnapshotLease) -> Result<SnapshotLease, MdError>;
+    async fn release_snapshot(&self, lease: SnapshotLease) -> Result<(), MdError>;
+    async fn scan_snapshot(&self, lease: &SnapshotLease, cursor: &SnapshotCursor, limit: u32)
+        -> Result<SnapshotPage, MdError>;
+
+    // Outbox (§3.12). Only events whose class is in `class_filter` (a subset of the consumer's
+    // registered filter; empty = the registered filter) are returned, plus the frontier reached.
+    async fn read_outbox(&self, scope: &MetadataScope, consumer: &ConsumerId, from: &Frontier,
+                         class_filter: &[EventClass], limit: u32) -> Result<OutboxBatch, MdError>;
+    async fn ack_outbox(&self, scope: &MetadataScope, consumer: &ConsumerId, upto: &Frontier, fence: u64)
+        -> Result<(), MdError>;
+    async fn recovery_barrier(&self, scope: &MetadataScope, lease: &SnapshotLease) -> Result<RecoveryBarrier, MdError>;
+    // Metering baseline count (§3.3 `MeteringReconcile` scopes only; OD-MD-26 (a), SEAM-25 OD-BIL-23 (a))
+    async fn count_bucket_versions(&self, scope: &MetadataScope, lease: &SnapshotLease, bucket: BucketId)
+        -> Result<BucketVersionCount, MdError>;
+
+    // Health (S/metadata/* and N/reclamation-status via SEAM-17)
+    async fn health(&self, scope: &MetadataScope) -> Result<MetadataHealth, MdError>;
+}
+
+pub trait GuardedTxn {
+    fn start_ts(&self) -> u64;
+    async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError>;
+    async fn get_for_update<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError>;
+    async fn scan<R: Record>(&mut self, r: &ScopedRange<R>, limit: u32) -> Result<Vec<(R::Key, Versioned<R>)>, MdError>;
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError>;
+    fn put_if_revision<R: Record>(&mut self, k: &R::Key, v: &R, expected: Option<u64>) -> Result<(), MdError>;
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
+    async fn guard(&mut self, g: Guard) -> Result<(), MdError>;
+    fn emit(&mut self, ev: OutboxEventDraft) -> Result<(), MdError>;   // §3.12
+    async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError>;
+    async fn rollback(self) -> Result<(), MdError>;
+}
+
+pub struct TxnOptions {
+    pub mode: TxnMode,              // Optimistic | Pessimistic (qualified in M1, MVP §6 L395)
+    pub max_mutations: u16,         // default 256
+    pub max_write_bytes: u32,       // default 1 MiB
+    pub deadline: Deadline,         // ≤ 30 s short-transaction lifetime
+    pub idempotency: Option<IdempotencyRef>,
+}
+
+pub enum CommitOutcome { Committed { commit_ts: u64 } }
+// Conflict -> MdError::Conflict (retryable)
+// Undetermined commit -> MdError::AmbiguousCommit { marker: Option<CommitId> } (§3.8)
+
+/// Plain nv-stx-metadata struct (no SEAM-02 mint feature needed). The kernel checks
+/// `owner_tenant`/`owner_namespace` against the scope and only then mints `ResolvedVersion`.
+pub struct VersionRecordView {
+    pub bucket_id: BucketId,
+    pub key: Vec<u8>,                      // exact key bytes, ≤ 1,024
+    pub generation: [u8; 16],              // InternalGenerationId bytes, not yet a minted identity
+    pub version_seq: u64,                  // VersionSeq
+    pub public_version: PublicVersionKind, // Null | Versioned (text derived from `generation`)
+    pub kind: VersionKind,                 // Object | DeleteMarker
+    pub manifest_root: Option<ManifestRootRef>, // None for delete markers
+    pub logical_length: Option<u64>,
+    pub owner_tenant: TenantId,            // from the value header (§3.5)
+    pub owner_namespace: NamespaceId,
+}
+
+/// Result of `count_bucket_versions` (§3.3 `MeteringReconcile` only; OD-MD-26 (a)). Counts only:
+/// no key, version ID, generation or resume position.
+pub struct BucketVersionCount {
+    pub bucket_id: BucketId,
+    pub snapshot_ts: u64,      // the lease's protected timestamp
+    pub versions: u64,         // ObjectVersionOrder 0x19 entries with kind Object
+    pub delete_markers: u64,   // ObjectVersionOrder 0x19 entries with kind DeleteMarker
+}
+```
+
+[PROPOSED] Rule: the kernel verifies ownership and mints `ResolvedVersion` from a `VersionRecordView` (SEAM-02 OD-DM-17 (c)); neither `nv-stx-metadata` nor CP-019 enables `mint-ids` or `mint-context`.
+
+[PROPOSED] Rule (OD-MD-26 (a); SEAM-25 OD-BIL-23 (a)): `count_bucket_versions` is accepted only for a `ScopePurpose::MeteringReconcile` scope (§3.3) and a snapshot lease whose `owner_scope` is that scope's namespace; any other purpose fails with `MD_SCOPE_VIOLATION`. The broker range-scans ObjectVersionOrder `0x19` of `bucket` inside the scope's namespace header (the range the §3.10 version listing scans) at the lease's protected timestamp, in successive reads of at most 10,000 examined keys (§3.23), checks each entry's header owner against the scope (INV-MD-05) and counts entries by the value's `kind`. It reads no ObjectVersion `0x11` body, because `0x19` is written and removed in the same transactions as `0x11` (§3.6). Only `BucketVersionCount` leaves the broker: no key, version ID, generation or resume position. A bucket with no `0x19` entries in the scope's namespace, including a foreign or non-existent bucket ID, returns zero counts, so the answer discloses nothing about other namespaces. The call returns the whole bucket's count or an error, never a partial count: expiry of the scope's `deadline` returns `MD_DEADLINE`, and a fenced lease returns `MD_LEASE_FENCED`. CP-023 calls it with the lease it passed to `recovery_barrier`, so the counts are at the barrier's timestamp (SEAM-25 §3.13). [ARCH] Counts are bounded broker operations, with scope derived by the broker and ownership validated before release (MVP §6 L387; INV-MD-08); administrative rights are not object-data rights (ADMIN §2 L87); CP-023 uses documented administrative contracts, not undocumented database privileges (CPD §5 L234).
+
+### 3.8 Transactions and guards
+
+| Statement | Tag |
+|---|---|
+| Authorization and conditional-write validation participate in a shared locking or compare-and-swap guard with concurrent policy/head updates; reading a generation under snapshot isolation is insufficient. | [ARCH] (MVP §6 L498) |
+| Coordination is scoped narrowly, accounts for inherited policy changes and is benchmarked, not serialized on one cluster key. | [ARCH] (MVP §6 L498) |
+| Every guard key enters the transaction's write set (a write or a lock-only mutation through the pinned client's facility), so a concurrent writer of that key conflicts. The exact client facility is qualified in M0. | [PROPOSED] (MVP §6 L387, L395) |
+| No arbitrary plugin callback or remote policy RPC runs while a transaction is open; the admitted backend never invokes callbacks while holding it. | [ARCH] (MVP §9 L596; MKT §9 L432) |
+| Transaction mutation bound: 256 keys and 1 MiB written; short-transaction lifetime: 30 s. The broker aborts anything older. | [PROPOSED] (MVP §6 L387 bounds) |
+| The commit path exposes explicit before-commit/acknowledgment and read-authorization hooks to `FreshnessProvider`, carrying object, lock and key-policy generations. The baseline implementation uses the existing metadata quorum, writer epochs, fencing and conservative clock rules with no external witness; a later provider adds stronger freshness without bypassing atomic publication or adding a second commit protocol. | [ARCH] (MVP §4 L329, L341) |
+| Hook placement: the kernel calls `FreshnessProvider::before_commit` after every guard of the open `GuardedTxn` has been recorded and immediately before `GuardedTxn::commit`, `before_acknowledge` with the `CommitOutcome` before the client acknowledgement, and `authorize_read` after `resolve`/`open_snapshot` and before issuing read or transfer authority. MD never calls the provider itself; it supplies the inputs: `GuardedTxn` reports the generations it guarded (namespace epoch, object generation, lock fencing counter, policy and key-policy generations) and `CommitOutcome` carries `commit_ts`. The trait, context types and baseline implementation are SEAM-06 (`crates/nv-stx-locks/`). | [PROPOSED] (aligned with SEAM-06 §3.16) |
+| Policy stripes are write-set guards, so publishers that hash to the same stripe of a bucket serialize with each other: `S` bounds per-bucket publication parallelism as well as the cost of a policy change. M1 benchmarks `S` (§8); a different guard is an OD-MD-07 decision, not a silent change. | [PROPOSED] |
+| The logical guard keys and what bumps them are SEAM-14's (§3.12 there); MD maps each to bytes and supplies the conflict mechanism. The input is the decision's SEAM-14 `PolicyGuardSet` (the SEAM-05 G2 `policy_guard_keys`). | [PROPOSED] (SEAM-14 §3.12; SEAM-05 G2) |
+
+SEAM-14 guard kinds and their MD keys [PROPOSED]:
+
+| SEAM-14 guard kind | MD key | A publication writes | A change writes |
+|---|---|---|---|
+| `NsPolicy(ns, stripe)` | PolicyStripe `0x05` (`scope_kind` `0x01`, `scope_id` zero, `stripe` = SEAM-14 stripe, K = S = 16) | Its one stripe | All K stripes, same new generation |
+| `BucketPolicy(ns, bucket)` | One logical generation per bucket, stored as PolicyStripe `0x05` (`scope_kind` `0x02`, `scope_id` = `bucket_id`) in S physical stripes so publishers in one bucket do not serialize on one key (OD-MD-07) | Stripe `h(bucket_id ‖ key) mod S` | All S stripes, same new generation |
+| `Folder(ns, bucket, prefix)` | FolderSecurity `0x40` record of that exact prefix | Every explicit ancestor folder listed in the set | That one record (descendants are covered because they list it) |
+| `ObjectSecurity` | The ObjectHead/ObjectVersion already guarded by `HeadCondition` | (covered by the head guard) | The version or head record |
+| `Credential(c)` | S3Credential `0x08` record (`credential_generation`) | That record | That record |
+| `Principal(p)`, `Tenant(t)`, `System` | Administrative-domain generations, outside the namespace transaction's single scope (§3.3) | Per OD-MD-24 (default: a namespace-domain mirror row in PolicyStripe `0x05` kinds `0x03`-`0x05`) | Per OD-MD-24 |
+
+Guard catalogue [PROPOSED]:
+
+```rust
+pub enum Guard {
+    NamespaceEpoch { expected: NamespaceEpoch },
+    // Every key of the decision's SEAM-14 PolicyGuardSet enters the write set, mapped by the table
+    // above: NsPolicy -> 1 namespace stripe, BucketPolicy -> 1 bucket stripe h(bucket_id, key) mod S,
+    // Folder -> each listed FolderSecurity record, Credential -> the S3Credential record.
+    // A namespace or bucket policy change writes all stripes of its scope; a folder change writes
+    // only its FolderSecurity record (SEAM-14 §3.12).
+    PolicyGuards { set: PolicyGuardSet /* SEAM-14 §3.12; declared in nv-stx-types per OD-MD-25 (a), no nv-stx-auth edge */, expected_digest: [u8; 16] },
+    HeadCondition { bucket: BucketId, key: ObjectKeyBytes, cond: HeadCondition }, // IfMatch/IfNoneMatch/Revision
+    WriterLock { bucket: BucketId, key: ObjectKeyBytes, owner: LockOwnerRef, fencing: u64 }, // semantics SEAM-06
+    BindingGeneration { binding: BindingId, expected: u64 },
+    ProviderProfile { role: u16, expected: u64 },
+    QuotaReservation { reservation: ReservationId },                               // semantics SEAM-21
+    RecordLive { record: RecordId, live_generation: u64 },                         // reuse pins, §3.15
+    UploadState { bucket: BucketId, upload: UploadId, expected: UploadState },
+}
+```
+
+Stripe selection: `stripe = u16::from_be_bytes(SHA-256(bucket_id ‖ esc(key))[0..2]) mod S` [PROPOSED]; SEAM-14's `h(bucket_id ‖ key) mod K` is this function. A namespace or bucket policy-generation writer writes `{namespace_epoch, policy_generation}` into all `S` stripes of the scope in one transaction; with `S = 16` that is 16 small writes (OD-MD-07).
+
+Retries and ambiguity:
+
+| Situation | Behaviour | Tag |
+|---|---|---|
+| Write conflict | The broker retries transaction builders marked idempotent up to 3 times with jittered backoff 5-50 ms within the deadline, then returns `MD_CONFLICT` (retryable). | [PROPOSED] |
+| Commit outcome unknown (timeout after commit request) | Never treated as failure. For publication-class transactions the broker reads `PublicationMarker(commit_id)` at a fresh timestamp: outcome `Committed` ⇒ committed; outcome `Abandoned` ⇒ not committed; absent after all locks of the transaction resolve ⇒ the SEAM-05 reconciler writes `Abandoned` by CAS on absence (SEAM-05 §3.25), and whichever of commit and abandonment holds the key is the outcome. MD itself never infers commit from absence. If unresolved by the deadline, return `MD_AMBIGUOUS_COMMIT` with the `CommitId` for SEAM-05 reconciliation. | [ARCH] recover using upload/commit ID and version state (MVP §9 L597; §12 L971); [PROPOSED] marker (SEAM-05 OD-IO-19 (a)) |
+| Other mutation classes | Carry an idempotency record (`0x0B` or the job's idempotency identity) written in the same transaction; replay checks it. | [ARCH] (ADMIN §3 L100; MKT §10 L499) |
+| Pessimistic lock left by a crashed broker | Cleaned up by the pinned client/server lock-resolution facility; behaviour qualified in M1. | [ARCH] (MVP §6 L395; §18 L1339) |
+
+### 3.9 Publication transaction
+
+[ARCH] Publication commits one small transaction with the new head, immutable version reference, required inline indexes and mutation event (MVP §6 L496), and atomically publishes version/head, retention, permitted metadata and scoped outbox events after the kernel rechecks authority, conditional head, locks/fences, package/pipeline validity, receipts, release state and durability (MVP §9 L596). The ordering of the surrounding steps is SEAM-05.
+
+```mermaid
+sequenceDiagram
+  participant K as kernel (nv-stx-storage)
+  participant B as CP-019 broker
+  participant T as TiKV/PD
+  Note over K: outside the transaction: data durable, manifest staged,<br/>required hooks finished, receipts collected (SEAM-05, SEAM-16)
+  K->>B: begin(scope, Pessimistic)
+  B->>T: obtain start timestamp
+  K->>B: guard NamespaceEpoch, PolicyGuards (ns stripe, bucket stripe, folders, credential)
+  K->>B: get_for_update ObjectHead (HeadCondition)
+  K->>B: guard WriterLock (if lock policy applies), BindingGeneration, ProviderProfile
+  K->>B: guard QuotaReservation
+  K->>B: put ObjectVersion (immutable + protection defaults)
+  K->>B: put ObjectVersionOrder (inv_u64(version_seq) -> generation)
+  K->>B: put version release row (ProcessingState 0x81, zero binding)
+  K->>B: put ObjectHead (last_version_seq+1, current, summary)
+  K->>B: put/delete IndexEntry for required indexes (old gen removed)
+  K->>B: put ObjectTags / RichMetadataPage (if supplied)
+  K->>B: emit object.committed (+ routing.invalidate, metering.evidence, audit.required)
+  K->>B: consume reservation, update UsageCounterShard
+  K->>B: commit(PublicationMarker{commit_id, Committed})
+  B->>T: commit (OutboxPartitionHead locked last)
+  T-->>B: commit_ts
+  B-->>K: Committed{commit_ts}
+```
+
+Key count for a simple PUT with two required indexes: head, version, version-order entry, marker, 2 index puts, up to 2 index deletes, 1 to 3 outbox events, partition head, reservation, usage shard, version release row, 2 stripe guards and the credential guard, epoch guard: at most about 19 keys, plus one per explicit ancestor folder in a Windows-ACL bucket [PROPOSED]. [ARCH] Large manifests and chunk references are staged incrementally beforehand; publication never needs a transaction with millions of keys (MVP §6 L496). [ARCH] Concurrent writes to one key serialize at the publication point (MVP §9 L601); here the ObjectHead write is that point [PROPOSED]. [ARCH] A fresh 4+2 stripe is acknowledged at its intended protection only after all six fragments are durable on independent nodes and metadata publication succeeds (MVP §11 L770); the publication transaction is that metadata step and its `RecordLive`/RecordDirectory guards fail if any referenced record is not `Protected` [PROPOSED].
+
+### 3.10 Ordered listing and continuation tokens
+
+| Statement | Tag |
+|---|---|
+| CP-019 implements ordered listing and typed search. | [ARCH] (MVP §7 L504) |
+| ListObjectsV2 returns at most 1,000 results per request, ordered by key, with prefix and delimiter semantics; tokens are authenticated, opaque and carry a query fingerprint and resume position. | [ARCH] (MVP §7 L520) |
+| Each page is consistent; successive pages are not a frozen snapshot. | [ARCH] (MVP §7 L520) |
+| Delimiter listing uses prefix range skipping or a transactionally maintained child-prefix index, never enumerating every descendant. | [ARCH] (MVP §13 L993) |
+| Tokens are bound to principal and query and the current authorization generation is revalidated on use. | [ARCH] (MVP §13 L993; ADMIN §3 L99) |
+| Tokens, upload IDs, lock tokens and restore handles cannot be replayed in another namespace. | [ARCH] (MVP §6 L450) |
+| Ordinary `ListObjectsV2`, delimiter listing and typed search run on CP-019 (with CP-021 for the S3 wire) and never require the CP-002 inventory package or any other unrelated bucket package. | [ARCH] (CPD §3 L105; MVP §20 L1483) |
+| Bounded HEAD/LIST admission and observation hooks never add a per-object plugin call to a listing; listing/search results, HEAD validators and pagination stay in the authorized metadata engine. | [ARCH] (MVP §20 L1507; MKT §6 L214) |
+| Supported listing calls: ListObjectsV2, compatibility ListObjects (v1), version and delete-marker listing, multipart upload and part listing; DeleteObjects takes up to 1,000 keys and is not atomic across keys. | [ARCH] (MVP §7 L511-L512, L522); [PROPOSED] one guarded transaction per key |
+
+ListObjectsV2 execution [PROPOSED]:
+
+1. Open and verify the token (below) if present and derive `start = max(prefix_start, token.resume)`; `start-after` is ignored when a valid token is present (SEAM-07 §3.13). Without a token, `start = max(prefix_start, start_after + 0x00)`. In both cases `end = strinc(prefix_start)`.
+2. Read at one fresh snapshot timestamp for the whole page.
+3. Scan ObjectHead in batches of 256 keys. Skip heads whose `current_kind` is `DeleteMarker`.
+4. With a delimiter, compute the common prefix; emit it once and seek past it (§3.4.3).
+5. Filter by authorization (bucket-level decision plus CP-018 folder decisions where Windows ACLs apply) in batches; denied names are skipped without counting them anywhere visible.
+6. Stop at 1,000 emitted entries or when the scan budget (10,000 examined keys or 200 ms) is spent; in the second case return `IsTruncated = true` with fewer entries and a token whose resume position is the last examined key. [ARCH] restricted ACL distributions may scan more than the page size and are measured separately (MVP §13 L993; §18 L1264).
+
+[PROPOSED] Version listing scans ObjectVersionOrder `0x19` (newest first per key through `inv_u64(version_seq)`, delete markers included) and reads the matching ObjectVersion `0x11` records by batched point reads; resuming inside a key uses the last returned `0x19` entry (§3.4.3). An exact-version request (SEAM-02 `PublicVersionId` decoded to its generation, or `null` through `ObjectHead.null_version`) is one point read on `0x11`. Upload listing scans UploadByKey. Part listing scans MultipartPart by part number.
+
+Continuation payload v1 (carried in the SEAM-02 §3.14 scoped-token envelope) [PROPOSED] (SEAM-07 §3.13 and OD-S3-30 (a); SEAM-02 OD-DM-08):
+
+The token is the SEAM-02 §3.14 envelope; MD defines only its payload. Envelope fields MD sets: `token_kind` = 1 (list continuation: every S3 listing below), 6 (search cursor, §3.11) or 7 (ScopedCatalog snapshot cursor, §3.17; allocated by SEAM-02 §3.14); `flags` bit 0 (bucket) set whenever the cursor is bucket-scoped, which every kind-1 token is; `tenant_id`, `namespace_id`, `bucket_id` from the scope; `scope_generation` = the `EndpointGeneration` at issue for kind 1 (S3 data path) and the generation SEAM-02 §3.14 prescribes for kinds 6 and 7 (`PolicyGeneration` when issued on a management route); `expires_at_ms` = issue + 24 h; `sealing_key_id`. The table below is the payload (≤ 2,048 bytes). Management cursors (`token_kind` 5) carry SEAM-17 payloads, restore handles (`token_kind` 4) SEAM-24 payloads; MD defines neither.
+
+| Field | Size | Notes |
+|---|---|---|
+| `sub_kind` | 1 | `token_kind` 1 only: `1` list-objects-v2, `2` list-objects-v1, `3` list-versions, `4` list-uploads, `5` list-parts; `0` for kinds 6 and 7 |
+| `principal_hash` | 32 | SHA-256 of the SEAM-02 canonical principal encoding |
+| `query_fingerprint` | 32 | SHA-256 over the canonical query parameters except `continuation-token`, `max-keys` and `start-after` (SEAM-07 §3.13; some SDK paginators drop `start-after` on later pages); includes the list kind |
+| `resume_len`, `resume` | 2 + n | Encoded key suffix after the family header |
+| `resume_flags` | 1 | exclusive / after-common-prefix |
+| `policy_generation` | 8 | At issue; a change triggers revalidation, not rejection |
+| `snapshot_lease_id` | 16 | `token_kind` 7 only (`MvccLeaseId`); absent otherwise |
+
+Tenant, namespace, bucket, issue and expiry times are not repeated in the payload: they are envelope header fields. Issue time is `expires_at_ms - 24 h`.
+
+Sealing and custody (OD-MD-18; SEAM-02 OD-DM-08): the envelope header (bytes `0..93`, every field from `envelope_version` to `payload_len`, including `tenant_id`, `namespace_id`, `bucket_id`, `expires_at_ms` and `sealing_key_id`) is the AEAD associated data and the payload is the AEAD plaintext, as SEAM-02 §3.14 defines; text form is base64url without padding. `sealing_key_id` names the per-namespace key, which is HKDF-SHA-256 of the SEAM-13 §3.19 ring key of purpose `cp019-token-root` (delivered only to the CP-019 identity; never to nv-stx-lb) with info `tenant_id ‖ namespace_id ‖ "list-token"`. Ring rotation is SEAM-13's (a new `Active` key every 7 days, the previous one `VerifyOnly` for at least one token lifetime). Nonces are 96-bit random values; CP-019 keeps a per-derived-key seal counter and raises an alarm at 2^31 seals so the ring can be rotated early, well below the 2^32 random-nonce bound. Verification checks the envelope (`token_kind` against the route, scope fields against the current scope, expiry, `scope_generation`) and then `sub_kind`, `principal_hash` and `query_fingerprint`; any mismatch returns `MD_TOKEN_INVALID` without saying which check failed.
+
+### 3.11 Typed indexes and search
+
+| Statement | Tag |
+|---|---|
+| Arbitrary metadata search is `POST /v1/search` in exactly one verified namespace context, using declared typed indexes, keyset pagination and resource budgets. The route is SEAM-17; execution is this seam. | [ARCH] (MVP §7 L524; ADMIN §9.2 L279) |
+| Indexed queries are answered from indexes, never by scanning object contents or issuing millions of HEADs. | [ARCH] (MVP §7 L524) |
+| Required MVP indexes update transactionally with visibility; later extraction/text/vector indexes are eventually consistent and expose a watermark. | [ARCH] (MVP §7 L524) |
+| Index create/change/rebuild never yields false-complete results; indexes expose ready/building/failed and a watermark; index administration uses CP-019, never raw TiKV. | [ARCH] (ADMIN §9.2 L279; COV §2 L41) |
+| Authorization is rechecked before results, counts or facets; errors never disclose inaccessible names, values or counts. | [ARCH] (MVP §7 L524; ADMIN §9.2 L289) |
+| `/v1/search` remains the metadata-search API; vector/RAG routes do not replace it. | [ARCH] (MVP §20 L1548; ADMIN §9.6 L352) |
+
+Query model [PROPOSED]:
+
+```rust
+pub struct SearchQuery {
+    pub buckets: BucketSelector,          // One(BucketId) | Permitted (all buckets the principal may list)
+    pub filters: Vec<Filter>,             // conjunctive; ≤ 8
+    pub order: SearchOrder,               // DrivingIndexAsc | DrivingIndexDesc (desc only within trusted code)
+    pub page_size: u16,                   // 1..=1000
+    pub cursor: Option<ContinuationToken>,
+    pub want_count: bool,
+    pub facets: Vec<FieldId>,             // ≤ 4, ≤ 100 buckets each
+    pub explain: bool,
+}
+pub enum Filter {
+    Eq { field: FieldId, value: TypedValue },
+    Range { field: FieldId, lower: Bound<TypedValue>, upper: Bound<TypedValue> },
+    Prefix { field: FieldId, value: TypedValue },  // string/bytes only
+    In { field: FieldId, values: Vec<TypedValue> }, // ≤ 32
+    KeyPrefix { prefix: Vec<u8> },                  // object key prefix
+}
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,              // bucket_id, key, generation, public version, projected fields
+    pub next: Option<ContinuationToken>,
+    pub count: Option<CountResult>,        // { value: u64, exact: bool } over authorized hits only
+    pub facets: Vec<FacetResult>,
+    pub explain: Option<ExplainPlan>,      // driving index, estimated scan, residual filters
+    pub watermark: IndexWatermark,
+}
+```
+
+Execution: choose one driving index (an `Eq` or `Range` on a `Ready` index; else `KeyPrefix` over heads); scan it within budget (50,000 examined entries or 500 ms); evaluate residual filters from the entry projection or batched version reads; recheck authorization in batches; return keyset pages. A query on a `Building` or `Failed` index returns `MD_INDEX_NOT_READY` [PROPOSED]. Counts and facets are over authorized hits; when the budget ends early `exact = false` [PROPOSED].
+
+Index build [PROPOSED]: creating an index writes `IndexDefinition{state: Building}`; from that commit onward every publication writes entries for it; a durable job (SEAM-16) opens a snapshot lease at `T`, backfills from the snapshot, then catches up from the outbox frontier captured at `T`, and finally flips to `Ready` with `watermark = {T, frontier}` in a guarded transaction. This follows [ARCH] the coherent snapshot plus matching changefeed frontier rule (FPC §4.1 L62-L64; MVP §20 L1548).
+
+Search body contract [PROPOSED] (OD-MD-19): MD owns `SearchQuery`, `SearchPage`, `ExplainPlan`, `IndexWatermark`, the keyset continuation payload (SEAM-02 `token_kind` 6, §3.10) and their JSON rendering in `schemas/records/md/search.v1.schema.json`; SEAM-17 owns the `POST /v1/search` route, authentication, request ID, problem documents and OpenAPI inclusion, and references this schema by version. Explain output names the driving index, the estimated and actual examined-entry counts and the residual filters, never inaccessible names, values or counts [ARCH] (ADMIN §9.2 L279, L289).
+
+Reserved future facades [ARCH] FP-01..FP-04 are broker facades over existing catalog/snapshot/changefeed and jobs, not new databases, vector engines or schedulers (MKT §9 L473; CPD §7 L288-L290); route reservations create no namespace databases or service instances and rebuild is operator-requested (ADMIN §9.6 L354). [ARCH] Each future feature later runs its own contract suite for index snapshot/changefeed recovery, current-authority retrieval, private/session KV reuse, qualified transfer fencing and dataset/reservation publication (MVP §18 L1352). [ARCH] Dataset revisions use manifests and bounded transactions, keep publication records small and page membership (FPC §6 L104; FUTURE-AI-DATA-CENTER-PLAN §5 L68); no TiKV transaction per cache byte (FPC §2 L42). [PROPOSED] MD provides them only `open_snapshot` + `recovery_barrier`/`Frontier` + `read_outbox` + `ScopedCatalog`; their routes are SEAM-17 and their provider traits SEAM-16 (OD-MD-19).
+
+### 3.12 Mutation outbox
+
+| Statement | Tag |
+|---|---|
+| Namespace-scoped mutations are published into the namespace's private transactional outbox. | [ARCH] (MVP §14 L1005) |
+| Delivery is at least once; consumers use stable scoped IDs and idempotent application. | [ARCH] (MVP §14 L1005; §20 L1509) |
+| Recovery ordering derives from committed database timestamp/changefeed semantics or a verified serialized partition sequence, never arrival order or precommit wall-clock time. | [ARCH] (MVP §14 L1007) |
+| A namespace recovery point is a verified barrier across stream partitions, accounting for multi-partition and unresolved earlier transactions. | [ARCH] (MVP §14 L1007) |
+| Source data or log ranges needed by an unfinished backup checkpoint are never discarded. | [ARCH] (MVP §14 L1007) |
+| Outbox growth is bounded per binding and namespace. | [ARCH] (MKT §12 L622) |
+
+Partitioning and ordering [PROPOSED]:
+
+- `partition = first two bytes of SHA-256(bucket_id ‖ esc(key)) mod P` for object events; namespace-level events use partition 0; `P` is fixed at namespace creation (default 16, range 1..=256). Per-key order is preserved because one key always maps to one partition.
+- `commit_order` is taken from `OutboxPartitionHead.next_order` inside the same transaction that writes the event. Aborted transactions consume no number, so each partition's sequence is gap-free and monotonic; consumers treat a gap as an error, not as loss. The head key is locked as late as possible in the transaction to keep the per-partition serialization window short (OD-MD-06).
+- Recovery barrier: a snapshot read at a protected timestamp `T` of all `P` partition heads yields `{partition → last order}`. Because every event and its partition head are written in one transaction, the snapshot contains exactly the events committed at or before `T`, including transactions that wrote several partitions. The pinned client's snapshot read must not return until locks with start timestamps at or below `T` are resolved; this is qualified in M0.
+
+Consumer contract [PROPOSED] following [ARCH] namespace-bound subscriptions over the existing outbox with defined offsets, retry/backoff, duplicate handling, dead-letter inspection, replay, source version and delivery lag (AI-DATA-FACTORY-FEATURE-GAPS §3.4 L91): the offset is `(partition, commit_order)` and is acknowledged per partition with `ack_outbox` under the consumer's fence; duplicates are recognised by `(source, id)`; retry/backoff, dead letters and replay are Job states (`0x82`) of the consuming binding; delivery lag is `head.next_order - consumer.acked_order` per partition, exposed as `nvstx_md_outbox_lag_events`.
+
+Class filter [PROPOSED] (SEAM-25 OD-BIL-11): a consumer registers a `class_filter` in its OutboxConsumer record, and `read_outbox` takes a `class_filter` that must be a subset of it (empty = the registered set). The broker returns only events of those classes plus the frontier reached, so the consumer acknowledges the whole range it was shown without ever receiving other classes; for example CP-023 registers `cp023.metering` with `["metering.evidence"]` and never sees object events that may carry keys.
+
+Backed-up mutations [PROPOSED] (SEAM-24 OD-BAK-07 (a)): every transaction that mutates a backed-up family carries its `touched_keys` in its outbox events (§3.6.6), so CP-005 can copy exactly the changed records between barriers without scanning.
+
+Mandatory consumers [PROPOSED]: active backup policies (CP-005), `audit-sealer` (SEAM-18 §3.8 R1 sealing; registered at namespace creation) and metering (`cp023.metering`, SEAM-25 §3.10). Audit export is not an outbox consumer: CP-006 reads the sealed R1 batches (`0x90`) through AuditExportCursor `0x93` (SEAM-18 §3.8).
+
+Retention [PROPOSED]: an event is trimmed when every mandatory consumer whose class filter includes it has acknowledged it and the replay window (default 24 h) has passed. A lagging optional consumer beyond the window receives `MD_FEED_GAP` and must perform an explicit reset or rebuild [ARCH] (FPC §4.1 L64). When the namespace outbox byte budget is full, new mutations get `MD_OUTBOX_BACKPRESSURE` (mapped by SEAM-21/SEAM-20 to a retryable overload response); mandatory events are never dropped [ARCH] (MVP §6 L405; ADMIN §7 L239). Headroom for capacity-reducing work follows SEAM-25 OD-BIL-08 (recommended: 10% of the namespace outbox byte budget is reserved for deletes, aborts and management events, so capacity can still be reduced when the rest is full) [PROPOSED].
+
+### 3.13 Quota and usage records (bytes only; semantics SEAM-21)
+
+| Statement | Tag |
+|---|---|
+| Quota is reserved before work is accepted, using transactional reservations or bounded fenced per-node allocations. | [ARCH] (MVP §6 L458) |
+| The infrastructure authority allocates fenced namespace budgets whose sum cannot exceed the tenant limit; increasing or transferring grants requires infrastructure quorum. | [ARCH] (MVP §6 L458) |
+| A namespace transaction consumes the local user grant together with bucket/namespace reservations; no cross-namespace customer transaction is used; layers are never debited independently and no partial grant survives a crash. | [ARCH] (MVP §6 L458; ADMIN §6 L214) |
+| Usage counters are sharded (default 8 shards per scope and dimension, summed on read) so concurrent reservations through different nodes do not serialize on one key. | [PROPOSED] (MVP §18 L1301) |
+| Grant delivery is two-step: (1) infrastructure transaction writes BudgetGrant `Issued` with fence `f`; (2) namespace transaction writes GrantInstance `(grant_id, f)` and the infrastructure record moves to `Accepted` only after the namespace commit is observed; reclaim first fences the namespace instance. | [PROPOSED] implementing [ARCH] (MVP §6 L458; FUTURE-AI-DATA-CENTER-PLAN §6 L91) |
+| Bucket ownership transfer and user-account reassignment reserve the target budget and reconcile outstanding work before attribution changes atomically; data is never temporarily uncharged or double-billed. | [ARCH] (ADMIN §6 L218; MVP §6 L458) |
+| Quorum, audit and repair reserves are protected from tenant load. | [ARCH] (MVP §6 L460) |
+| Future resource reservations (`N/resource-reservations`) are granted by canonical shared authority with generation, expiry, renew/release and degradation status, persisted through namespace authority, never in nv-stx-lb, scheduler-adapter memory or telemetry. | [ARCH] (FPC §6 L108; FUTURE-AI-DATA-CENTER-PLAN §6 L91) |
+
+### 3.14 Snapshot leases and MVCC GC coordination
+
+[ARCH] Without TiDB, CP-019 owns MVCC GC coordination for each shared deployment; the TiKV Rust client's GC API (the `TransactionClient` GC method linked from MVP §6 L401) requires the caller to choose a safe point below active transaction timestamps, and creating a snapshot does not establish retention (MVP §6 L401; CHECK H1 L54). Premature collection invalidates an admitted snapshot, while leaving GC disabled grows retained history without bound (CHECK H1 L54). The exact client/server/PD GC calls are qualified in M0; nothing below assumes their behaviour beyond that architecture statement. The protocol below is the [PROPOSED] concrete form of the [ARCH] rules in MVP §6 L403-L407.
+
+Two kinds of protection:
+
+| Kind | Who | Protected timestamp | Tag |
+|---|---|---|---|
+| Broker instance lease | Every CP-019 broker instance, one lease each | Minimum start timestamp of the instance's active short transactions, or the TSO at the start of the renewal when none are active. An instance adds a transaction to its active set before requesting its start timestamp. | [PROPOSED] covers [ARCH] "every active transaction" (MVP §6 L403) |
+| Snapshot lease | Snapshot inventory (CP-002), backup readers (CP-005), index builds, GC snapshots (CP-017), exports, restores, changefeed catch-up | The snapshot timestamp | [ARCH] (MVP §6 L403) |
+
+Defaults [PROPOSED]: broker lease TTL 30 s, renew every 5 s; snapshot lease TTL 60 s, renew every 10 s, maximum duration 24 h for every kind except `BackupReader`, whose maximum follows SEAM-24 OD-BAK-12 (recommended 7 d with retention-cost reporting, qualified in M2 against MVCC growth) (policy may lower either); `min_mvcc_history` 10 min (an nv-stx coordinator parameter, not a TiKV/PD configuration key); GC cycle 60 s; coordinator lease TTL 30 s, renew every 10 s; at most 65,536 leases per deployment.
+
+Lease state machine:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Registering
+  Registering --> Active: registration txn commits (protected_ts > SafePoint)
+  Registering --> Rejected: protected_ts <= SafePoint (MD_SNAPSHOT_TOO_OLD)
+  Active --> Active: renew (holder writes lease key)
+  Active --> Released: holder releases
+  Active --> Expired: coordinator observes tso > expires_at + grace
+  Expired --> Fenced: coordinator txn writes state=Fenced
+  Fenced --> [*]: next advancement may pass protected_ts
+  Released --> [*]
+```
+
+Protocol:
+
+1. **Registration** [PROPOSED]: one transaction reads `SafePoint`; if `protected_ts <= safe_point_ts` it fails with `MD_SNAPSHOT_TOO_OLD`; otherwise it writes the lease, its `LeaseOwnerIndex` entry and increments `RegistrationEpoch`. Advancement also writes `RegistrationEpoch`, so registration and advancement always conflict and serialize. Reads under the lease are admitted only after this commit [ARCH] (MVP §6 L403).
+2. **Renewal** [PROPOSED]: writes only the lease key (`expires_at`, and for broker leases a non-decreasing `protected_ts`). It conflicts with the coordinator's fencing write on the same key. The holder stops using a lease once local monotonic time since the renewal request was sent exceeds `TTL - 10 s`, so the holder stops before the coordinator can treat it as expired.
+3. **Advancement** [PROPOSED]: the coordinator, holding a valid `GcCoordinatorLease` epoch, runs one transaction that guards its epoch, scans all leases, computes `candidate = min(min(protected_ts of leases in Active or Expired state) - 1, ts(now - min_mvcc_history), backup/replay retention floor)`, where `ts(t)` is the database timestamp corresponding to wall time `t` (the timestamp layout and its relation to PD time are qualified in M0, OD-MD-16), writes `SafePoint = max(old, candidate)` and increments `RegistrationEpoch`. The `- 1` keeps the safe point strictly below every protected timestamp, matching the registration rule that rejects `protected_ts <= safe_point_ts`. Only after commit does it call the pinned client's GC facility with a value at or below the recorded safe point. [ARCH] Monotonic and below every protected timestamp across all members, all namespaces and the infrastructure catalog, accounting for unresolved transactions and required backup/replay retention (MVP §6 L403; CHECK H1 L56). [PROPOSED] The same rule covers the administrative and deployment domains, which share the deployment.
+4. **Expiry** [ARCH] expired readers are fenced before protection is released (MVP §6 L405): the coordinator first writes `state = Fenced` in its own transaction; only a later advancement excludes the lease. A holder that renews a fenced lease gets `MD_LEASE_FENCED` and fails every operation under it; a resumed job validates its durable lease and fails explicitly, never continuing from a newer snapshot [ARCH] (MVP §6 L405).
+5. **Coordinator** [ARCH] one fenced coordinator per deployment; uncertainty or loss pauses advancement (MVP §6 L403-L405). [PROPOSED] Any broker instance may campaign by writing `GcCoordinatorLease` with `epoch + 1` after expiry; a coordinator that cannot renew stops advancing immediately.
+6. **Per-keyspace GC** only where the pinned client/server explicitly supports and qualifies it [ARCH] (MVP §6 L403).
+
+```mermaid
+sequenceDiagram
+  participant R as Reader (CP-005 job)
+  participant B as CP-019 broker
+  participant C as GC coordinator (CP-019)
+  participant T as TiKV/PD
+  R->>B: open_snapshot(scope, BackupReader)
+  B->>T: txn: read SafePoint, write Lease + RegistrationEpoch
+  T-->>B: commit ok
+  B-->>R: SnapshotLease(ts, expires)
+  par renewals
+    R->>B: renew_snapshot
+    B->>T: write Lease.expires_at
+  and GC cycle
+    C->>T: txn: guard coordinator epoch, scan leases, write SafePoint<min, RegistrationEpoch
+    T-->>C: commit ok
+    C->>T: GC(safe_point) via pinned client facility
+  end
+  Note over C,T: if R stops renewing: Expired -> Fenced (txn) -> excluded at next cycle
+  R->>B: scan_snapshot after fencing
+  B-->>R: MD_LEASE_FENCED (explicit failure)
+```
+
+[ARCH] Object/chunk pins and MVCC retention are separate obligations; both must cover a valid inventory or recovery point (MVP §6 L405). Required backup protection may throttle new work under the RPO policy but is never dropped to free space (MVP §6 L405). The GC metrics in §3.24 are [ARCH] (MVP §6 L407).
+
+Metadata GC of nv-stx records (distinct from MVCC GC) [PROPOSED]: CP-017 proposes, the kernel removes expired PublicationMarkers, trimmed outbox events, aborted/expired upload records, released leases, and superseded generations whose reads, recovery and retention no longer need them [ARCH] (MVP §6 L494; §10 L748). [ARCH] Metadata garbage collection, staged leases and immutable-root reachability form one recovery protocol (MVP §6 L496): a StagingLease, its staged ManifestPages and their RecordPins are removed in one guarded transaction only after the lease expired, the candidate's PublicationMarker holds `Abandoned` (written by CAS on absence, §3.8) or the candidate committed, and the kernel confirmed no committed version references the removed pages [PROPOSED]. Routing hints are rebuildable and may be deleted at any time.
+
+### 3.15 Record directory, pins and the reclamation handshake
+
+[ARCH] A writer acquires a reuse pin conditionally against the record's live generation; GC changes the same coordination record to retiring before deletion, which prevents new reuse pins; reclamation waits for existing pins, read epochs and retention barriers; a writer losing the race creates a fresh record (MVP §10 L750). [PROPOSED] The RecordDirectory entry is that coordination record and the conflict key: a pin transaction writes the entry (`pin_count_hint + 1`) and the RecordPin key under `Guard::RecordLive`; the retire transaction writes the entry (`protection_state = Retiring`, `live_generation + 1`, `retiring_since_ts` = the `GcSnapshot` timestamp at which the record was found unreachable, for SEAM-24's reclaim-floor check). Both write the same key, so exactly one wins. Protocol ordering and the destructive call to CP-014 are SEAM-05 and SEAM-04.
+
+| Rule | Tag |
+|---|---|
+| A retained manifest and every record it references stay pinned, including records shared with other versions in the namespace. | [ARCH] (MVP §7 L550) |
+| A metadata-only COPY reuses protected records only inside the same namespace and only when security domain, retention and key policy allow it; otherwise the destination gets new records. | [ARCH] (MVP §7 L528; §10 L633) |
+| GC runs against a defined metadata snapshot (a `GcSnapshot` lease, §3.14) plus the active lease/pin set and never reclaims records published after that snapshot. | [ARCH] (MVP §10 L750) |
+| Compaction and repair write new durable segments, verify them and persist the required protection, then switch RecordDirectory placements transactionally; the kernel fences replaced identities and commits new generations before CP-017 may reclaim old segments, which happens only after readers, backups and recovery have moved past them. | [ARCH] (MVP §10 L752; §17 L1199, L1205) |
+| Placement, repair and GC planners (`PlacementPolicy`/`MaintenancePlanner`, CP-016/CP-017) only propose; the kernel revalidates topology, leases, protection, reachability and pins in the authoritative transaction. | [ARCH] (MVP §20 L1497; CPD §4 L157) |
+
+### 3.16 nv-stx-lb placement-hint and metadata adapter
+
+[ARCH] nv-stx-lb calls the CP-019 adapter over narrow authenticated local IPC or mutually authenticated RPC; the adapter derives namespace scope from verified authority, resolves the authorized version and returns a minimal placement plan; the LB has no raw database/PD credential or arbitrary query interface; this reuses the metadata authority instead of a separate location store (MVP §12 L880).
+
+Closed operation set [PROPOSED] (logical messages in `schemas/rpc/md-lb-adapter.v1.proto`; envelope, deadlines and encoding SEAM-08). The set is read-only except `AppendMeterCheckpoint`, the single write the adapter accepts (OD-MD-22). [ARCH] MVP §12 L880 forbids the LB a raw database/PD credential or an arbitrary query interface; "read-only" beyond that is this document's proposal.
+
+```rust
+pub enum LbAdapterRequest {
+    /// Authoritative resolution for a GET/HEAD; the same lookup the GET needs (MVP §12 L884).
+    ResolveRead {
+        ctx: LbVerifiedContext,       // endpoint-bound tenant/namespace, principal, CP-018 decision ref + policy generation
+        bucket: BucketId,
+        key: Vec<u8>,                 // exact, ≤ 1024 bytes
+        version: PublicVersionSelector, // SEAM-02 §3.4: Current | Null | Id(PublicVersionId)
+        range: Option<ByteRange>,     // SEAM-02 half-open byte range; S3 inclusive `bytes=a-b` is converted by SEAM-07
+        window_pages: u16,            // ≤ 16
+    },
+    /// Next bounded streaming window for a pinned generation.
+    PageWindow { plan: ReadPlanToken, from_page: u32, count: u16 },
+    /// Invalidation stream for the namespaces assigned to this LB member: `routing.invalidate`
+    /// (hints) and `limits.changed { scope, limits_generation }` (rate/concurrency terms).
+    SubscribeInvalidations { namespace: NamespaceId, from: Frontier },
+    /// Date- and region-scoped SigV4 signing key (OD-MD-12; SEAM-14 OD-AUZ-01 (d)). Served by the SEAM-14
+    /// `CredentialAuthority` beside the broker, which alone reads the sealed credential; the secret never leaves it. Response: `CredentialAnswer`.
+    LookupCredential {
+        endpoint: EndpointId,                 // SEAM-02 0x0015: the namespace endpoint (SEAM-12 §3.8), never a listener
+        endpoint_generation: EndpointGeneration,
+        access_key_id: Vec<u8>,               // ASCII, ≤ 128 bytes, as received (SEAM-07 §3.6.4 `AccessKeyId`)
+        date: [u8; 8],                        // ASCII yyyymmdd from the credential scope (SEAM-07 §3.6.4 `SigV4Date`)
+        region: String,                       // ASCII, ≤ 32 bytes (SEAM-07 §3.6.4 `SigningRegion`); plain values, no nv-stx-s3 edge (§3.2)
+    },
+    /// Fixed-shape point read of guard values and bucket context for the LB's CP-018 evaluation (OD-MD-23;
+    /// SEAM-14 §3.8). No ranges, no filters, no other families.
+    ReadPolicyState {
+        endpoint: EndpointId, endpoint_generation: EndpointGeneration,
+        credential: CredentialRef,            // from the verified SigningKeyGrant (SEAM-07 §3.6.4)
+        guard_keys: Vec<PolicyGuardKey>,      // SEAM-14 §3.12 kinds, ≤ 32; declared in nv-stx-types per OD-MD-25 (a)
+        bucket: Option<Vec<u8>>,              // bucket name from the request, ≤ 63 bytes
+    },
+    /// Effective rate/concurrency terms (read-only; semantics SEAM-21 §3.11).
+    LookupLimits { ctx: LbVerifiedContext, scopes: Vec<QuotaScopeRef> }, // namespace | bucket | principal-in-namespace
+    /// Read-only: the infrastructure time records the nv-stx-lb `time::Evaluator` needs (SEAM-06 §3.15.1, OD-LK-08).
+    ReadTimeState {},
+    /// Write-only: append one counter checkpoint for one namespace (SEAM-25 §3.10, OD-MD-22).
+    AppendMeterCheckpoint {
+        namespace: NamespaceId,
+        producer_id: ProducerId,      // nv-stx-types TypedId (SEAM-02 kind 0x00A0; SEAM-18 §3.18)
+        producer_kind: u8,            // SEAM-18 §3.18 `ProducerKind` code; must be 1 (LbRelay); plain value, no
+                                      // nv-stx-telemetry edge (§3.2); nv-stx-lb and nv-stx-storage convert
+        producer_index: u16, boot_epoch: u64, seq: u64,
+        parts: Vec<Vec<u8>>,          // encoded SEAM-25 MeteringEvidence, ≤ 52 parts of ≤ 16 KiB each
+    },
+}
+
+pub struct PolicyStateAnswer {        // response to ReadPolicyState, all values at one read timestamp
+    pub guards: Vec<(PolicyGuardKey, u64 /* generation */)>,
+    pub bucket: Option<BucketContext>, // bucket_id, owner, versioning, object lock, encryption profile ref, generations
+}
+pub struct TimeStateAnswer {          // response to ReadTimeState: stored values, no tenant data
+    pub time_policy: Vec<u8>,            // infrastructure 0x0F TimePolicy value: §3.5 header + SEAM-06 §3.15.2 body
+    pub time_frontier: Vec<u8>,          // infrastructure 0x16 TimeFrontier value, same form
+    pub retention_expiry_block: Vec<u8>, // infrastructure 0x17 RetentionExpiryBlock value, same form
+}   // byte-exact as stored (schema_id, schema_version, record_revision in the §3.5 header); nv-stx-lb decodes with nv-stx-locks
+
+/// LookupLimits scope inside the ctx's namespace: SEAM-21 `QuotaScope` kinds Namespace, Bucket and
+/// PrincipalInNamespace with nv-stx-types IDs only (no nv-stx-admission edge, §3.2).
+pub enum QuotaScopeRef { Namespace, Bucket(BucketId), PrincipalInNamespace(PrincipalId) }
+pub struct LimitsAnswer {             // response to LookupLimits
+    pub terms: Vec<(QuotaScopeRef,
+                    u16,              // SEAM-21 §3.4 `DimensionCode` value, 0x0010-0x0013
+                    Vec<u8>)>,        // one SEAM-21 `LimitTerms` in its §3.5 record-body encoding (SEAM-21 limits records,
+                                      // schemas/records/md); nv-stx-lb converts it to nv_stx_admission::LimitTerms
+    pub limits_generation: LimitsGeneration,   // SEAM-02 §3.8
+}
+pub enum AppendMeterCheckpointResult { Committed { commit_order: u64 }, Duplicate { commit_order: u64 } }
+
+pub struct LbReadPlan {
+    pub plan: ReadPlanToken,          // sealed; binds (tenant, ns, bucket, exact key, generation, range)
+    pub generation: InternalGenerationId,  // SEAM-02
+    pub version_seq: VersionSeq,           // SEAM-02
+    pub kind: VersionKind, pub logical_length: u64, pub etag: Vec<u8>,
+    pub release_state: ReleaseState,  // SEAM-16 §3.16.3, from the version release row (§3.6.7) at the version's snapshot
+    pub pages: Vec<PageSummary>,
+    pub placement_generation: u64,
+    pub ttl_ms: u32,                  // validity relative to the response; never an absolute time (SEAM-08 INV-RPC-27, SEAM-20 INV-ERR-19)
+    pub confidence: u8,               // 0..=100
+}
+pub struct PageSummary {
+    pub page: u32, pub logical_start: u64, pub logical_len: u64,
+    pub candidates: Vec<CandidateHolder>, // ≤ 4 useful holders
+    pub layout: LayoutTag,                // codec/EC summary, opaque
+}
+pub struct CandidateHolder { pub worker: InstanceRef /* SEAM-02 §3.7, SEAM-11 §3.3 */, pub local_encoded_bytes: u64 }
+/// Response to LookupCredential: exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as nv-stx-types and plain
+/// values (§3.2). nv-stx-storage fills it from the SEAM-14 `DerivedSigningKey`; nv-stx-lb maps it field for field
+/// into the grant. Never the client secret.
+pub struct CredentialAnswer {
+    pub k_signing: [u8; 32],          // HMAC-SHA256 kSigning; never logged; zeroised by both ends after use
+    pub credential: CredentialRef,    // SEAM-02: CredentialId + CredentialGeneration
+    pub principal: PrincipalId,
+    pub namespace_id: NamespaceId,    // equals the endpoint's namespace
+    pub restriction: Option<(Vec<BucketId> /* ≤ 64 */, Vec<String> /* ≤ 64 SEAM-14 ActionId texts */)>,
+    pub not_after_ms: u64,            // calendar validity bound (rule below), not a deadline or TTL
+}
+/// Stream items of SubscribeInvalidations.
+pub enum InvalidationDelivery {
+    Batch {
+        from: Frontier,                 // per-partition position this batch starts after (= the previous `reached`)
+        events: Vec<InvalidationEvent>, // class-filtered, so commit orders within a partition may skip
+        reached: Frontier,              // per-partition commit_order the read reached (§3.12)
+    },
+    /// Subscription backlog overflow (SEAM-08 `hints.invalidation_backlog`) or `from` behind the retained
+    /// outbox (the §3.12 `MD_FEED_GAP` condition).
+    ResetRequired { resume_from: Frontier },
+}
+pub struct InvalidationEvent {
+    pub partition: u16, pub commit_order: u64,  // the event's §3.12 outbox position
+    pub class: EventClass,                      // `routing.invalidate` or `limits.changed` only
+    pub data: Vec<u8>,                          // the OutboxEvent `data` (§3.12), ≤ 16 KiB
+}
+```
+
+| Rule | Tag |
+|---|---|
+| The adapter accepts a namespace-scoped request only if the LB member's admitted service identity is assigned to the request's namespace (ServiceAssignment; for `LookupCredential` and `ReadPolicyState` the namespace of the named endpoint at its current generation) and, for requests carrying an `LbVerifiedContext`, the context's policy generation equals the current stripe value at the read timestamp. | [PROPOSED] implementing [ARCH] (MVP §12 L856, L880) |
+| `LookupCredential` always carries all five request fields. It returns only a `CredentialAnswer`: the date- and region-scoped signing key and the other SEAM-07 §3.6.4 `SigningKeyGrant` fields, computed by the SEAM-14 `CredentialAuthority` beside the broker (`DerivedSigningKey`, SEAM-14 §3.8) and mapped field for field into the grant by nv-stx-lb. The sealed secret and the credential sealing key never leave nv-stx-storage. The credential is looked up only under the endpoint's `(tenant, namespace)`, and "not found" is the same answer whether the access key exists elsewhere or nowhere. The answer's `not_after_ms` is a calendar validity bound of the SigV4 scope date and the credential's expiry, which the LB evaluates with its SEAM-06 trusted time like a presigned `X-Amz-Expires`; it is not a deadline or TTL. | [ARCH] no raw client secret key is distributed (MVP §12 L874); [PROPOSED] (OD-MD-12; SEAM-14 OD-AUZ-01 (d); SEAM-07 §3.6.4) |
+| `ReadPolicyState` is a fixed-shape point read: at most 32 SEAM-14 guard keys plus one BucketNameCatalog lookup and the bucket's BucketRecord, all inside the endpoint's namespace and all at one read timestamp; it accepts no range, prefix, filter or family selector and returns guard generations and bucket context only. | [ARCH] no arbitrary query interface (MVP §12 L880); [PROPOSED] (OD-MD-23; SEAM-14 §3.8) |
+| `ReadTimeState` is read-only and accepted from any admitted nv-stx-lb member identity, including ingress-only nodes. It has no namespace scope (SEAM-08 C2 method 9 carries no `EnvelopeScope`). It returns the stored values of infrastructure TimePolicy `0x0F`, TimeFrontier `0x16` and RetentionExpiryBlock `0x17` byte-exact with their §3.5 headers, so `schema_id`, `schema_version` and `record_revision` arrive unchanged; the adapter never decodes or re-encodes them. nv-stx-lb decodes them with the §3.5 value codec and `nv-stx-locks` (listed edge `nv-stx-locks` → `nv-stx-metadata`, SEAM-01 §3.3). The answer carries no tenant data, and the LB never writes these records. This confirms the SEAM-06 OD-LK-08 default. | [ARCH] persisted quorum-backed time policy (MVP §7 L552); [PROPOSED] (SEAM-06 §3.15.1, OD-LK-08) |
+| A route hint or user-supplied prefix can never select a foreign namespace. | [ARCH] (MVP §12 L880) |
+| Hints carry no key material, plaintext, ACL grants or raw RDMA descriptors and never appear in the shared catalog, public responses or another namespace's cache. | [ARCH] (MVP §12 L882) |
+| The LB cache is bounded, namespace-private, in memory and keyed by `(tenant, namespace, bucket, exact key, internal generation, range/page)`, never by public `versionId` alone; a hit never substitutes for authorization or head resolution; a miss never proves `NoSuchKey`. | [ARCH] (MVP §12 L882); cache mechanics SEAM-11 |
+| Chunk-location resolution is batched per streaming window; summaries are top candidates per page, never an object-by-64-node table or full manifest scan before the first byte. | [ARCH] (MVP §12 L884) |
+| Publication, relocation, repair and membership changes emit `routing.invalidate` events through the outbox; updates are coalesced and refreshed lazily; sequence gaps, reconnects and expiry invalidate hints. | [ARCH] (MVP §12 L886) |
+| `SubscribeInvalidations` streams only the `routing.invalidate` and `limits.changed` events of the subscribed namespace, each with its §3.12 `(partition, commit_order)`. Every `InvalidationDelivery::Batch` names the `Frontier` it starts from (`from`) and the one it reached (`reached`), so nv-stx-lb detects a gap per partition even though class filtering skips commit orders (SEAM-11 §3.23). A subscription backlog overflow (SEAM-08 `hints.invalidation_backlog`), or a `from` behind the retained outbox (the §3.12 `MD_FEED_GAP` condition), yields `ResetRequired { resume_from }`. The LB then drops that namespace's hints and cached limit terms and resubscribes from `resume_from`. | [ARCH] sequence gaps, reconnects and expiry invalidate hints (MVP §12 L886); [PROPOSED] shape |
+| RoutingHint records (`0xA0`) are written only by a background refresher consuming the outbox, never on the GET path. | [PROPOSED] ([ARCH] no TiKV mutation per I/O, MVP §16 L1137) |
+| RoutingHint (`0xA0`) value: `{candidates: list ≤ 4 of {worker: InstanceRef, local_encoded_bytes: u64}, layout: LayoutTag, placement_generation: u64, topology_generation: u64, expires_at_ms: u64, confidence: u8}`; flag bit 1 (rebuildable) is always set; the record has no authority over authorization, object heads or durability. `expires_at_ms` is an advisory absolute time used only inside CP-019; the adapter exposes it to nv-stx-lb only as a relative `ttl_ms: u32` computed at response time, like `LbReadPlan.ttl_ms`. | [ARCH] fields and no-authority rule (MVP §6 L487; §12 L882), topology generations stored with routing hints (MVP §12 L840); [PROPOSED] encoding and relative TTL (SEAM-08 INV-RPC-27; SEAM-20 INV-ERR-19) |
+| `LookupLimits` is read-only and returns terms only for scopes inside a namespace assigned to the LB member (ServiceAssignment), with the `limits_generation` they belong to; the LB caches them per SEAM-21 §3.11 and refreshes on `limits.changed` or a generation mismatch. | [PROPOSED] (SEAM-21 §3.11) |
+| `AppendMeterCheckpoint` is the single write the adapter accepts: the namespace must be in the LB member's ServiceAssignment, the checkpoint's `producer_kind` must be 1, the SEAM-18 §3.18 `LbRelay` code (a plain `u8`, carried in `md-lb-adapter.v1.proto` as `uint32` like SEAM-25 `CounterCheckpoint.producer_kind`; 0, any other kind and any unassigned code are rejected), and its `producer_id` must equal the SEAM-18 `ProducerId` recorded for (the authenticated peer's `NodeId`, `LbRelay`, `producer_index`) (SEAM-18 §3.18; SEAM-25 §3.9-§3.10, INV-BIL-30), otherwise SEAM-25 `BIL_EVIDENCE_REJECTED`; it appends `metering.evidence` events to partition 0 of that namespace in one transaction bounded by the §3.8 limits (≤ 256 keys, ≤ 1 MiB; 52 × 16 KiB = 832 KiB); a resend with the same `(producer_id, boot_epoch, seq)` returns `Duplicate { commit_order }`; it has no read path and returns nothing but the commit order. | [PROPOSED] (SEAM-25 §3.10, OD-BIL-02; OD-MD-22); keeps [ARCH] "no raw database/PD credential or arbitrary query interface" (MVP §12 L880) |
+| Placement-hint or load-estimator failure (missing or stale hints, hint refresher down, invalidation stream gap) is loss of an optimization: a healthy LB keeps serving authorized requests using the underlying metadata and health/load-aware round-robin fallback. | [ARCH] (MVP §12 L886, L969) |
+| If the adapter cannot perform `ResolveRead` at all, the LB does not invent a placement: it forwards to an eligible worker by the fallback policy and the storage kernel performs the authoritative resolution through CP-019; if that also fails, the request fails. | [PROPOSED] implementing [ARCH] fallback cannot bypass unavailable authorization/quorum or invent a placement (MVP §12 L886) |
+| Metadata quorum loss, expired key leases or loss of namespace authority are security/consistency failures, never fallback triggers. | [ARCH] (MVP §12 L969) |
+| Scheduling is local and needs no consensus transaction per route; HEAD, LIST, search, retention and lock operations go to a healthy low-queue namespace metadata service path, where chunk ownership gives no benefit, and preserve ordered listing and authoritative locks. | [ARCH] (MVP §12 L898, L965) |
+| In the confidential profile, hints leaving the protected boundary contain only opaque storage references and bounded capabilities, never names, ACLs or a globally readable TiKV index. | [ARCH] (CONF §5.1 L179; §1.3 L66) |
+
+### 3.17 ScopedCatalog facade for plugins
+
+[ARCH] Bucket plugins use the bounded catalog facade, never raw TiKV (MVP §20 L1493); connectors get no raw queries or credentials (MKT §9 L473); generic `state.private` never permits raw disk/SQL operations (FPC §7 L152).
+
+```rust
+// nv-stx-metadata::catalog   [PROPOSED]; exposed to workers only through the SEAM-16 broker
+pub trait ScopedCatalog: Send + Sync {
+    async fn object_summary(&self, obj: &ObjectRef) -> Result<ObjectSummary, MdError>;   // exact authorized version
+    async fn list(&self, bucket: BucketId, q: &CatalogListQuery) -> Result<CatalogPage, MdError>; // ≤ 1000, authz-filtered
+    async fn snapshot_open(&self, purpose: SnapshotPurpose, max: Duration) -> Result<CatalogSnapshot, MdError>;
+    async fn snapshot_scan(&self, s: &CatalogSnapshot, c: &CatalogCursor, limit: u32) -> Result<CatalogPage, MdError>;
+    async fn changes(&self, from: &Frontier, classes: &[EventClass], limit: u32) -> Result<ChangeBatch, MdError>;
+    async fn state_get(&self, key: &BindingKey) -> Result<Option<(u64, Bytes)>, MdError>;
+    async fn state_compare_exchange(&self, key: &BindingKey, expected: Option<u64>, value: Bytes)
+        -> Result<u64, MdError>;
+}
+```
+
+Restrictions [PROPOSED]: the scope is the binding's `(tenant, namespace, bucket, binding, generation)`; no reverse scans, no raw ranges, no transactions, no writes except binding state (all object mutations go through `MutationProposal`, SEAM-16); every call is budgeted; snapshot leases are bounded by the job's lease; `CatalogCursor` is a SEAM-02 scoped-token envelope of `token_kind` 7 carrying the §3.10 payload with `snapshot_lease_id`. [ARCH] Namespace identity is part of every key, index and cursor and is checked in transactions, scans and recovery (MKT §4 L157).
+
+### 3.18 Infrastructure catalog contract
+
+```rust
+// nv-stx-metadata::infra   [PROPOSED]; callers hold an InfraAuthorityToken (SEAM-13/SEAM-14)
+pub trait InfraCatalog: Send + Sync {
+    async fn create_tenant(&self, t: &InfraScope, req: CreateTenant /* carries a kernel-minted TenantId */) -> Result<TenantOwnership, MdError>;
+    /// Insert-if-absent against NamespaceIdRegistry (live and tombstoned entries); state `Provisioning`.
+    async fn insert_namespace(&self, t: &InfraScope, tenant: TenantId, id: NamespaceId /* kernel-minted */,
+                              profile: ProfileRef) -> Result<(), MdError>;
+    async fn set_namespace_state(&self, t: &InfraScope, ns: NsRef, to: NamespaceState, expected_gen: u64) -> Result<u64, MdError>;
+    async fn advance_namespace_epoch(&self, t: &InfraScope, ns: NsRef, expected: u64) -> Result<u64, MdError>;
+    /// Writes EndpointRecord 0x19, one EndpointAlias 0x04 row per alias, EndpointByNamespace 0x1A, a tombstone
+    /// 0x05 for a superseded generation and RoutingGeneration 0x06 in one transaction (SEAM-12 §3.8, §3.8.5).
+    async fn put_endpoint(&self, t: &InfraScope, rec: &EndpointRecord /* SEAM-12 §3.8.1 */,
+                          expected: Option<EndpointGeneration>) -> Result<EndpointGeneration, MdError>;
+    async fn retire_endpoint(&self, t: &InfraScope, id: EndpointId, generation: EndpointGeneration) -> Result<(), MdError>;
+    async fn routing_generation(&self, t: &InfraScope) -> Result<SignedRoutingGeneration, MdError>;
+    async fn issue_grant(&self, t: &InfraScope, g: GrantRequest) -> Result<BudgetGrant, MdError>;   // SEAM-21
+    async fn reclaim_grant(&self, t: &InfraScope, id: GrantId, fence: u64) -> Result<(), MdError>;
+    // Typed CRUD, semantics SEAM-11/SEAM-12: Node, Pool, PlacementGeneration, IngressGroup, ServiceAssignment,
+    // Site, Rack, Server, PowerDomain, Dependency, Instance; each write also advances RoutingGeneration 0x06.
+}
+```
+
+| Rule | Tag |
+|---|---|
+| A kernel-minted namespace ID is inserted into NamespaceIdRegistry with insert-if-absent against live and tombstoned entries; the entry is never deleted, so IDs are never reassigned. A collision fails the insert and the kernel mints a new ID. | [PROPOSED] implementing [ARCH] (MVP §6 L413) |
+| MD inserts kernel-minted IDs (tenant, namespace, bucket, upload, record, manifest; other SEAM-02 entity IDs arrive from the issuer the SEAM-02 §3.2 registry names) and never generates them; neither `nv-stx-metadata` nor CP-019 enables a SEAM-02 mint feature (SEAM-01 INV-WS-40, CT-WS-23; SEAM-02 OD-DM-17 (c)). | [PROPOSED] |
+| Catalog access is privileged and provides no tenant-visible namespace enumeration. | [ARCH] (MVP §6 L424) |
+| Membership, budget allocation and placement changes require the infrastructure quorum; during catalog unavailability only operations with a still-valid signed routing/configuration generation and a healthy namespace authority continue; a cached route never grants object access. | [ARCH] (MVP §6 L426; §11 L806) |
+| Cluster membership, rack tags and placement generations are stored in this quorum-controlled state. | [ARCH] (MVP §12 L973) |
+| The signed routing generation is signed by the infrastructure authority identity (SEAM-13); MD stores the signed bytes and validity window. | [PROPOSED] |
+
+### 3.19 Administrative product domain
+
+| Rule | Tag |
+|---|---|
+| CP-023 extends the built-in management router and stores authoritative product/tenant/billing records through CP-019. | [ARCH] (MVP §20 L1478; COV §3 L79; PCFG §1 L15) |
+| Product/tenant local users live in CP-019 metadata under CP-023 administration, never in the node installation journal; missing product metadata never redirects login to the local user store. | [ARCH] (MKT §1 L33; ADMIN §3.1 L110; CPD §1 L41) |
+| Losing CP-019 never promotes local host state to tenant or cluster authority; a cluster request never becomes a node-journal write; no successful empty inventory is returned. | [ARCH] (CPD §1 L49; PDE §2 L33; ADMIN §1.1 L42) |
+| CP-023 runs as a native provider process outside the nv-stx-agent host failure boundary, reached by bounded typed dispatch from the host router; it is never loaded into the host process. | [ARCH] (CPD §1 L45) |
+| The CP-023 provider process and the agent's metadata-backed routes reach CP-019 over authenticated RPC to a broker in nv-stx-storage; neither holds TiKV credentials. The hop is SEAM-12 `storage.broker.local` (0x0026), and it carries this seam's broker protocol, not `nvrpc/1`. | [PROPOSED] (OD-MD-09; SEAM-12 OD-NET-23 (a); SEAM-08 OD-RPC-18 (b)) |
+| One schema engine covers system and tenant installations, namespace provider selections, bucket bindings and namespace-owned key/backup/metadata/telemetry settings; namespace configuration never provisions a separate service or configuration database, and a plugin needs no administrative database of its own. | [ARCH] (MKT §9 L312; PCFG §3 L60; PCFG §1 L13) |
+| No database, filesystem, daemon or deployment is created per tenant, namespace, user or billing account. | [ARCH] (ADMIN §1 L17) |
+| A product-scope `PATCH P/config` persists the desired generation and its audit/outbox record atomically in this administrative or namespace domain; local installation commits go to the host journal. The two are distinct record scopes, and an unavailable cluster request never silently becomes a node-local write. | [ARCH] (PCFG §3 L56, L74) |
+| Route aliases never create another state store; existing canonical paths take precedence. | [ARCH] (COV §1 L27) |
+| The `AdminDomain` trait exposes typed CRUD per administrative family with `If-Match` revisions and idempotency records; append-only families (usage ledger, finalized invoices) reject updates. | [PROPOSED] (ADMIN §3 L100; MVP §15 L1067) |
+
+### 3.20 Namespace lifecycle, deletion and tombstones
+
+The namespace state enum, the `suspension_reason` that `Suspended` carries (`operator`, `dr_fenced`) and the allowed transitions are SEAM-02 §3.15's (`Provisioning`, `Unavailable`, `Active`, `Suspended`, `Restoring`, `Deleting`, `Tombstoned`). MD stores the record (NamespaceOwnership `0x10`/`0x02`, mirrored in NamespaceDescriptor) with its `state_generation`. It writes `suspension_reason` with every transition into `Suspended` and clears it with every transition out, and performs these effects in the transaction of each transition [PROPOSED]:
+
+| Transition (SEAM-02 §3.15) | MD effect |
+|---|---|
+| (none) → `Provisioning` | `insert_namespace`: one infrastructure transaction inserts the kernel-minted ID into NamespaceIdRegistry `0x10`/`0x03` (insert-if-absent against live and tombstoned entries) and writes NamespaceOwnership in `Provisioning` |
+| `Provisioning` → `Unavailable` | Namespace-domain records committed: NamespaceDescriptor, NamespaceSecurityProfile `0xC0` version 1, NamespaceFence `0x0F`, policy root and stripes, scoped credentials, mandatory outbox consumers (§3.12); infrastructure ServiceAssignment rows; no runtime or data resources |
+| `Provisioning` → `Tombstoned` | Records written so far are removed in bounded batches; the NamespaceIdRegistry entry stays, so the ID is retired |
+| `Unavailable` → `Active` | State change only after NET has published the endpoint (EndpointRecord `0x10`/`0x19` `Active`, with its EndpointAlias `0x10`/`0x04` rows) |
+| `Active` → `Suspended` (`operator`), `Suspended` (`operator`) → `Active` | `set_namespace_state` changes NamespaceOwnership: it sets `suspension_reason = operator` on suspend and clears it on reactivate, and it refuses `Suspended` → `Active` while the stored reason is `dr_fenced` (SEAM-02 OD-DM-21). LK advances the epoch in NamespaceFence and the NamespaceDescriptor mirror in a separate namespace transaction, because infrastructure and namespace writes are never atomic together (§3.3) |
+| `Unavailable`, `Active` or `Suspended` (`operator`) → `Suspended` (`dr_fenced`) (SEAM-02 §3.15 DR fence) | `set_namespace_state` writes `state = Suspended` and `suspension_reason = dr_fenced` in NamespaceOwnership. In a separate namespace transaction (§3.3), LK writes NamespaceFence `fence_state = fenced{successor_ref}` with the advanced epoch, and the NamespaceDescriptor mirror (`state`, `suspension_reason`, `namespace_epoch`) |
+| `Active`, `Suspended` or `Unavailable` → `Restoring` | Entered when staged-record promotion begins (the timing SEAM-02 adopts with SEAM-24 OD-BAK-13 (a)); `Unavailable` → `Restoring` is the DR-target path (a namespace registered `Unavailable` with the same `NamespaceId`, requested by SEAM-24 OD-BAK-13). While `Restoring`, every customer operation is rejected and promotion moves `0x31` staged records into `0x30` in bounded, resumable batches (§3.21); refused from `Suspended` while `suspension_reason = dr_fenced` (SEAM-02 OD-DM-21) |
+| `Restoring` → `Active` or `Suspended` | Promotion complete: NamespaceFence epoch advanced and `fence_state` set by LK, unresolved writer locks `RecoveryBlocked` (§3.21) |
+| `Unavailable`, `Active` or `Suspended` → `Deleting` | Endpoint aliases retired (EndpointTombstone), credentials expired, work drained; batched logical removal of namespace records begins once retention, recovery and key obligations allow it |
+| `Deleting` → `Tombstoned` | Logical removal complete; NamespaceIdRegistry entry, EndpointTombstone and BucketIdTombstone rows are retained for the cluster lifetime; NamespaceOwnership keeps the `Tombstoned` state |
+
+Buckets [PROPOSED] (SEAM-02 §3.15 bucket lifecycle `Active` → `Deleting` → `Tombstoned`): the transaction that sets BucketRecord to `Deleting` also deletes the bucket's BucketNameCatalog `0x02` entry, which releases the name; a new bucket with the same name gets a new `BucketId`, and tokens bound to the old ID fail. When the bucket's records are removed it reaches `Tombstoned` and BucketIdTombstone `0x04` is written; the tombstone is never deleted, even after metadata GC removes the BucketRecord.
+
+| Rule | Tag |
+|---|---|
+| Logical namespace, policy, credentials and scoped service assignments exist before an endpoint is published; runtime/data resources are allocated on demand. | [ARCH] (MVP §6 L464) |
+| Namespace creation writes records only; it allocates no database, volume or service instance. | [ARCH] (MVP §18 L1297; MKT §17 L758) |
+| Deletion drains work, expires credentials, schedules retention-aware reclamation; locked versions, required recovery records and key versions block teardown. | [ARCH] (MVP §6 L464) |
+| Logical removal deletes the namespace's records in bounded broker batches (≤ 256 keys per transaction) inside the namespace header range; the broker never issues an unscoped or unqualified bulk range deletion. | [PROPOSED] (MVP §6 L387) |
+| Retired namespace IDs, bucket IDs and endpoint generations stay tombstoned. | [ARCH] (MVP §6 L464) |
+| Deletion, revocation, GC and restore of one namespace leave every other namespace unchanged. | [ARCH] (MVP §6 L466) |
+
+### 3.21 Backup, export and restore interface (MD side; protocol SEAM-24)
+
+| Rule | Tag |
+|---|---|
+| Namespace backup/export/restore uses scoped logical records; a whole shared-database snapshot is infrastructure recovery material, never a tenant backup, and stays privileged; its encryption setting is reported explicitly. | [ARCH] (MVP §6 L434; §14 L1001) |
+| Backup checkpoint reads (`scan_snapshot` under a `BackupReader` lease, `ScopePurpose::BackupRead`) iterate only the families SEAM-24 §3.7.4 marks as backed up, inside the namespace header range, and return `(family, tuple, value bytes including the §3.5 header)`, the SEAM-24 §3.10.3 SnapshotPart content. Every record's header owner is checked against the scope before it leaves the broker; values are never decoded or unsealed, so `schema_id`, `schema_version`, owner and `value_protection` survive verbatim and sealed metadata stays sealed. For a family SEAM-24 marks "metadata only" the broker omits the secret-bearing fields before release (S3Credential `sealed_secret`; `0x0D`/`0x0E` store no secret values). Never SST files or raw TiKV pairs. | [PROPOSED] implementing [ARCH] scoped logical records (MVP §6 L434; §14 L1005; MKT §3 L86) |
+| Namespace export (SEAM-24 §3.16, `Export` lease, `ScopePurpose::Export`) reads, through the kernel, only what SEAM-24 needs to build logical objects (bucket names, keys, version IDs, sizes, checksums, user metadata, tags, selected rich metadata and the decoded payload); no MD record bytes, RecordIds, key envelopes, `key_ref`s or secret references leave the broker on that path. | [ARCH] no shared chunks or keys across namespaces (CONF §15.3 L633); exports never contain another namespace's data (MVP §14 L1005); [PROPOSED] read set |
+| Restore writes into the NamespaceStaging domain `0x31` under a `restore_id`; nothing outside that range is touched. | [PROPOSED] implementing [ARCH] fenced staging domain (MVP §14 L1011); OD-MD-13 |
+| Promotion, in the SEAM-06 §3.17 order (SEAM-24 §3.15.1): set namespace `Restoring` (customer operations rejected; LK `fence_state = promoting`); move staged records into `0x30` in bounded, resumable batches; set every unresolved writer lock to `RecoveryBlocked` with raised counters (SEAM-06); restore retention, holds and lock-policy generations unchanged and set `protective_hold`/`protection_state = uncertain` where protection is uncertain; issue the new lock-token key generation and access generations; advance the namespace epoch; then `fence_state = active` and `Active`. Customers see only the promoted checkpoint, never a partial move, because all customer operations are rejected while `Restoring`. | [ARCH] new access/fencing generation, unresolved workflow locks stay blocked for recovery (MVP §6 L466); one coherent checkpoint published after checksum/ACL verification (MVP §14 L1011); protective hold (MVP §14 L1013); [PROPOSED] batching |
+| Rebuild, backup and restore preserve namespace ownership, retention dates, holds, lock-policy generations and necessary key envelopes; a restored protected version is never less protected and its timer never restarts from the restore date. | [ARCH] (MVP §7 L556) |
+| Namespace backups include the private bindings, package/provider references, checkpoints, processing receipts, source lineage and stored schema identifiers; backup iterates the families SEAM-24 §3.7.4 lists as backed up, not only object records, and a namespace family that table does not name is excluded until it does. | [ARCH] (MVP §14 L999; MKT §16 L718); [PROPOSED] backup selection (SEAM-24 §3.7.4) |
+| Independent whole-deployment database snapshots are preserved for infrastructure recovery; reconstructing policy, ACL and deletion state from raw fragments is not a guaranteed recovery method. | [ARCH] (MVP §11 L812) |
+| A shared database is never rewound to restore one namespace. | [ARCH] (MVP §14 L1011) |
+| Qualifying the supported transactional TiKV backup/restore path is part of the backup gate. | [ARCH] (MVP §14 L1007) |
+| That vendor path is used only as privileged whole-deployment infrastructure recovery, never to restore or export one namespace. | [PROPOSED] following [ARCH] (MVP §6 L434) |
+| A completed import creates independent records under the destination's selected profile and never becomes a permanent alias to another namespace's records. | [ARCH] (AI-DATA-FACTORY-FEATURE-GAPS §3.8 L123; MVP §6 L466) |
+
+### 3.22 Metadata-at-rest protection
+
+| Rule | Tag |
+|---|---|
+| Shared database storage encryption (TiKV media encryption) protects infrastructure media only and never becomes a customer wrapping key. | [ARCH] (MVP §6 L389) |
+| Metadata-value encryption applies only through an installed and selected provider or a profile that requires it; it is independent of payload encryption and tested independently. | [ARCH] (MVP §4 L341; §10 L649; §18 L1342) |
+| With value encryption selected, `value_protection = 0x02` and the body is sealed with a namespace-scoped metadata key from the KMS metadata key hierarchy (SEAM-15); keys, typed index values and object names remain plaintext in TiKV in the baseline, because opaque keys are not assumed to preserve LIST/search. | [PROPOSED] following [ARCH] (MVP §4 L341; §10 L708) |
+| When metadata-value encryption is not selected, CP-019 makes no KMS call and metadata keeps working with the data-KMS service removed. | [ARCH] (MVP §18 L1342 test 34; CPD §6 L275) |
+| The deployment records and reports which metadata material is encrypted and which is plaintext (TiKV media encryption on/off, value protection per namespace); without encryption the product claims no at-rest confidentiality or cryptographic erasure for those bytes, and neither a checksum nor transport TLS counts as encryption at rest. LIST/search index visibility is qualified within the trusted metadata boundary. | [ARCH] (MVP §10 L649; CPD §6 L275) |
+| The confidential profile runs TiKV/CP-019 inside protected execution, encrypting before pages or traffic reach provider-visible buffers; value-only encryption is rejected for that profile. | [ARCH] (CONF §5.3 L206-L208) |
+
+### 3.23 Defaults and limits
+
+| Item | Value | Tag |
+|---|---|---|
+| ListObjectsV2 page | ≤ 1,000 entries | [ARCH] (MVP §7 L520) |
+| S3 object key | ≤ 1,024 bytes; prefixes count | [ARCH] (MVP §8 L580) |
+| S3 user metadata | 2 KiB | [ARCH] (MVP §7 L526) |
+| DeleteObjects | ≤ 1,000 keys, not atomic across keys; one guarded transaction per key | [ARCH] (MVP §7 L522); [PROPOSED] per-key transaction |
+| Multipart parts | ≤ 10,000 | [ARCH] (MVP §8 L578) |
+| Encoded key | ≤ 4,096 bytes | [PROPOSED] |
+| Value | ≤ 64 KiB | [PROPOSED] |
+| Transaction | ≤ 256 mutations, ≤ 1 MiB, ≤ 30 s | [PROPOSED] |
+| Manifest page | SEAM-04 page body ≤ 32 KiB (≤ 509 entries), stored verbatim | [PROPOSED] (SEAM-04 §3.13, OD-PF-07) |
+| Typed index value | ≤ 512 bytes | [PROPOSED] |
+| Required inline indexes per bucket | ≤ 16 | [PROPOSED] |
+| LIST scan budget per page | 10,000 examined keys or 200 ms | [PROPOSED] |
+| Search budget per page | 50,000 examined entries or 500 ms | [PROPOSED] |
+| `count_bucket_versions` (`MeteringReconcile`) | One bucket per call; successive reads of ≤ 10,000 examined `0x19` keys at the lease timestamp; a whole-bucket count or an error (`MD_DEADLINE`, `MD_LEASE_FENCED`), never a partial count; duration for the largest qualified bucket measured in M1 (OD-MD-26) | [PROPOSED]; [ARCH] bounded counts (MVP §6 L387) |
+| Outbox partitions | 16 (1..=256), fixed per namespace | [PROPOSED] |
+| Outbox event | ≤ 16 KiB (including `touched_keys`; a longer list continues in further events of the same transaction); replay window 24 h | [PROPOSED] |
+| Policy stripes | 16 | [PROPOSED] |
+| Usage counter shards | 8 | [PROPOSED] |
+| Continuation token lifetime | SEAM-02 envelope `expires_at_ms` = issue + 24 h (`token_kind` 1, 6 and 7) | [PROPOSED] (SEAM-07 OD-S3-30) |
+| LB adapter meter checkpoint | ≤ 52 parts of ≤ 16 KiB in one transaction | [PROPOSED] (SEAM-25 §3.10) |
+| Snapshot lease | TTL 60 s, renew 10 s; max 24 h, except `BackupReader` per SEAM-24 OD-BAK-12 (recommended 7 d, qualified in M2 against MVCC growth) | [PROPOSED] |
+| Broker instance lease | TTL 30 s, renew 5 s | [PROPOSED] |
+| `min_mvcc_history` (nv-stx coordinator parameter), GC cycle | 10 min, 60 s | [PROPOSED] |
+| Binding state value | ≤ 64 KiB | [PROPOSED] |
+| Adapter page window | ≤ 16 pages; ≤ 4 candidates per page | [PROPOSED]; [ARCH] up to four useful data holders in candidate sets (MVP §12 L893) |
+| Objects and logical folders per namespace or bucket | No application limit; capacity is bounded by provisioned storage, database resources, protocol fields and configured quotas | [ARCH] (MVP §8 L576; §22 L1624) |
+| Effect of MD limits on objects | Encoded-key, value, transaction and page limits above never become object-size, object-count or folder-count limits: manifests are paged, publication stays small and object keys are database keys, not XFS filenames | [ARCH] (MVP §8 L580, L582; §5 L375) |
+
+### 3.24 Observability
+
+[ARCH] Expose safe-point age, protected-reader count, lease expiry and retained metadata size (MVP §6 L407); required metrics include database stalls/replication lag (MVP §16 L1093). Proposed names (final naming SEAM-18) [PROPOSED]:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `nvstx_md_txn_total` | counter | `outcome` (committed, conflict, ambiguous, aborted), `class` |
+| `nvstx_md_txn_seconds` | histogram | `class` |
+| `nvstx_md_list_page_seconds`, `nvstx_md_search_seconds` | histogram | `cache` (cold/warm), `acl` (restricted/open) |
+| `nvstx_md_scan_keys_total` | counter | `family` |
+| `nvstx_md_safe_point_age_seconds` | gauge | none |
+| `nvstx_md_protected_readers` | gauge | `kind` |
+| `nvstx_md_lease_min_ttl_seconds` | gauge | `kind` |
+| `nvstx_md_retained_mvcc_bytes` | gauge | none (only if the pinned stack exposes it; qualify in M0) |
+| `nvstx_md_outbox_lag_events` | gauge | `consumer` (namespace-scoped views only to authorized callers) |
+| `nvstx_md_outbox_bytes` | gauge | scoped |
+| `nvstx_md_quorum_available` | gauge | none |
+| `nvstx_md_store_stall_seconds_total`, `nvstx_md_replication_lag_seconds` | counter, gauge | `store` |
+
+[ARCH] Per-worker counters are batched and no TiKV mutation is added per I/O; the fast telemetry view never polls TiKV (MVP §16 L1137, L1163). [ARCH] Causal traces correlate metadata transactions with request/job IDs (CPD §6 L267). [ARCH] The "Data protection placement" live view includes metadata/PD placement (MVP §16 L1116); placement aggregates are maintained from committed allocation/publication/reclamation/migration events (the outbox) plus periodic reconciliation against namespace-private authoritative metadata and physical inventory, never by scanning millions of manifests per refresh (MVP §16 L1123). [PROPOSED] CP-019 exposes `nvstx_md_member_placement{store, site, rack, role}` (TiKV store or PD member to rack) for that view and SEAM-11/SEAM-18 own the aggregate.
+
+### 3.25 Confidential-profile extension points (reserved, not built in M0-M3)
+
+| Statement | Tag |
+|---|---|
+| The next phase moves the same schema and query/transaction logic into protected execution; stronger persistence checks remain behind `MetadataAuthority`. The baseline must therefore keep all schema, codec and query logic in `nv-stx-metadata`/CP-019, never in S3 handlers or the kernel. | [ARCH] (MVP §4 L325; CONF §1.3 L66); [PROPOSED] placement rule |
+| A confidential namespace may share physical infrastructure with ordinary namespaces but never their keys, data, indexes, caches or recovery state; a trust-class change is a migration to a new namespace ID, never a flag flip on existing records. | [ARCH] (MVP §4 L339, L347; CONF §1.2 L46) |
+| The confidential implementation keeps the CP-019 broker and runs TiKV/PD inside protected execution, protecting ordered keys, values, secondary indexes, WALs, snapshots, compaction output, ACL/SID maps and caches before they reach provider-visible buffers. | [ARCH] (CONF §5.3 L206-L208) |
+| AEAD and Raft do not establish the newest state against replay or forks; a customer-trusted freshness authority anchors writer epochs, policy generations and commit checkpoints, so baseline `namespace_epoch`, `policy_generation`, lock fencing counters and `commit_ts` must be exportable as one consistent tuple per commit (the `FreshnessProvider` inputs of §3.8). The witness never replaces TiKV consensus. | [ARCH] (CONF §8 L328-L335); [PROPOSED] tuple export |
+| Version, retention, legal-hold and fencing authority live inside the namespace's (protected) metadata service; Windows ACL evaluation, SID/group maps and folder indexes stay inside it. | [ARCH] (CONF §8 L326; §12 L423) |
+| The `ext` TLV area of the value header (§3.5) is the reserved authenticated extension context; baseline writers leave it empty and readers reject unknown required TLVs through `required_caps`. | [ARCH] (CONF §1.3 L74); [PROPOSED] mechanism |
+| Placement-catalog entries outside protected execution expose only opaque identifiers, physical placement and approved operational information; the confidential namespace authority maps opaque allocation handles to objects. The infrastructure-domain families of §3.4.5 already hold no object names, so they need no change. | [ARCH] (CONF §1.2 L56; §5.3 L212); [PROPOSED] observation |
+| Confidential milestones: C3 implements protected scratch/WAL/database I/O and scoped export/recovery; C4 integrates object heads, ACLs, legal holds, retention, key policy and delete intent into one authenticated history. | [ARCH] (CONF §14 C3 L555; C4 L565) |
+
+## 4 Invariants
+
+| ID | Invariant | Tag |
+|---|---|---|
+| INV-MD-01 | Only CP-019 broker code in `providers/cp-019-tikv-metadata/` holds TiKV/PD credentials and constructs database requests; nv-stx-lb, nv-stx-agent, extension host, plugin workers (first-party included), nv-stx-console, nv-stxctl, PDK tools, HAProxy and tenants never do. | [ARCH] (MVP §6 L385, L387; §12 L828, L880; §20 L1530; COV §2 L39) |
+| INV-MD-02 | Database scope is derived from kernel-verified principal, endpoint and capability, never from a caller-supplied prefix or namespace selector alone. | [ARCH] (MVP §6 L387) |
+| INV-MD-03 | Every logical record carries an immutable tenant/namespace owner; missing, inconsistent or stale ownership causes rejection. | [ARCH] (MVP §6 L413, L492) |
+| INV-MD-04 | Cross-namespace customer transactions and identifiers are rejected before submission. | [ARCH] (MVP §6 L387) |
+| INV-MD-05 | Returned ownership is validated before release; value header owner equals key owner. | [ARCH] (MVP §6 L387); [PROPOSED] header check |
+| INV-MD-06 | Only `nv-stx-metadata::key` encodes keys. | [ARCH] (MVP §6 L387) |
+| INV-MD-07 | Every scan has both bounds inside the scope's family header; empty prefix yields `strinc(header)`; facades reject reverse/boundary scans, raw range/admin APIs, forged transaction members and foreign continuations. | [ARCH] (MVP §6 L387; §18 L1295); [PROPOSED] bound rule |
+| INV-MD-08 | Point operations, scans, indexes, counts, transactions, lock resolution, jobs, exports and restore are bounded. | [ARCH] (MVP §6 L387) |
+| INV-MD-09 | Object keys are stored in exact S3 byte order with unambiguous tuple encoding; no normalization. | [ARCH] (MVP §6 L492; §7 L528) |
+| INV-MD-10 | No per-namespace database or PD deployment; namespace creation allocates no database resource. | [ARCH] (MVP §6 L385; §18 L1297; MKT §3 L84) |
+| INV-MD-11 | The infrastructure catalog never contains object names, user metadata, ACLs, key material or object-lock state, and offers no tenant-visible enumeration. | [ARCH] (MVP §6 L424) |
+| INV-MD-12 | Namespace IDs are never reassigned; retired IDs and endpoint generations stay tombstoned. | [ARCH] (MVP §6 L413, L464) |
+| INV-MD-13 | Every publication gets a fresh immutable internal generation; public `versionId` is never a cache, pin or capability identity. | [ARCH] (MVP §6 L494) |
+| INV-MD-14 | Publication is one small transaction containing head, version, retention, required inline indexes and outbox events; no plugin callback runs while it is open. | [ARCH] (MVP §6 L496; §9 L596) |
+| INV-MD-15 | No publication requires a transaction with millions of keys or a manifest in one value. | [ARCH] (MVP §6 L496; §5 L375) |
+| INV-MD-16 | Authorization and conditional checks conflict with concurrent policy/head updates (no write skew). | [ARCH] (MVP §6 L498); [PROPOSED] stripes |
+| INV-MD-17 | A successful mutation is visible to subsequent GET/HEAD/LIST on any node. | [ARCH] (MVP §6 L500) |
+| INV-MD-18 | On quorum loss mutations stop and fresh-authorization reads fail unless an explicit lease policy establishes validity; absent quorum never redirects operations into local state. | [ARCH] (MVP §6 L500; §18 L1354) |
+| INV-MD-19 | Unavailable authority never yields success, an empty tenant list or an empty object list. | [ARCH] (ADMIN §1.1 L42; PDE §2 L33) |
+| INV-MD-20 | Exactly one fenced GC coordinator per deployment; uncertainty pauses advancement. | [ARCH] (MVP §6 L403, L405) |
+| INV-MD-21 | A reader's protected timestamp is registered before its reads; no reader receives a usable lease after GC passed its timestamp. | [ARCH] (MVP §6 L403) |
+| INV-MD-22 | The safe point is monotonic and strictly below every protected timestamp of every member, every namespace, the infrastructure catalog, unresolved transactions and required backup/replay retention; the same rule covers the administrative and deployment domains. | [ARCH] (MVP §6 L403; CHECK H1 L56); [PROPOSED] administrative/deployment domains and the strict bound |
+| INV-MD-23 | No namespace, client or management API can advance the shared safe point, discard foreign pins or execute raw TiKV ranges. | [ARCH] (MVP §6 L403; ADMIN §9.3 L300; COV §1 L25) |
+| INV-MD-24 | Expired readers are fenced before their protection is released; resumed jobs fail explicitly if their lease expired. | [ARCH] (MVP §6 L405) |
+| INV-MD-25 | MVCC retention and object/chunk pins are separate obligations. | [ARCH] (MVP §6 L405; CHECK H1 L54) |
+| INV-MD-26 | Ordered object records are range-sharded within the namespace; the listing index is never hashed. | [ARCH] (MVP §6 L492) |
+| INV-MD-27 | LIST pages hold at most 1,000 entries in key order; continuation tokens are authenticated, opaque and bound to scope, principal and query. | [ARCH] (MVP §7 L520; §6 L450; §13 L993) |
+| INV-MD-28 | Required indexes update transactionally with visibility; no false-complete search; index state and watermark are exposed. | [ARCH] (MVP §7 L524; ADMIN §9.2 L279) |
+| INV-MD-29 | Authorization is rechecked before results, counts and facets; errors never reveal inaccessible names, values or counts. | [ARCH] (MVP §7 L524; ADMIN §9.2 L289) |
+| INV-MD-30 | Outbox delivery is at least once with stable scoped event IDs. | [ARCH] (MVP §14 L1005; §20 L1509) |
+| INV-MD-31 | Per-partition `commit_order` is gap-free and monotonic and is allocated in the event's own transaction. | [PROPOSED] |
+| INV-MD-32 | Mandatory outbox and backup retention is never dropped to free space; producers are throttled instead. | [ARCH] (MVP §6 L405; §14 L1007) |
+| INV-MD-33 | Placement hints are namespace-private, keyed by exact identity and internal generation, carry no keys/plaintext/ACL grants/RDMA descriptors and never authorize. | [ARCH] (MVP §12 L882) |
+| INV-MD-34 | The LB adapter exposes only its closed operation set (§3.16: `ResolveRead`, `PageWindow`, `SubscribeInvalidations`, `LookupCredential`, `ReadPolicyState`, `LookupLimits`, `ReadTimeState`, `AppendMeterCheckpoint`), each a fixed-shape operation with no range, filter or family selector, and reuses the GET's authoritative lookup. | [ARCH] (MVP §12 L880, L884); [PROPOSED] operation list |
+| INV-MD-35 | The nv-stx-agent host journal stores no MD records, is never replayed into MD and is never a fallback quorum. | [ARCH] (MVP §20 L1418; ADMIN §1.1 L36; CPD §1 L45) |
+| INV-MD-36 | Product local accounts live only in the administrative domain. | [ARCH] (MVP §1 L18; MKT §1 L33) |
+| INV-MD-37 | Namespace export contains only that namespace's logical records; restore never rewinds the shared database or touches another namespace. | [ARCH] (MVP §6 L434; §14 L1011) |
+| INV-MD-38 | Missing or unknown format metadata is never read as `none`; `value_protection` is always explicit, and its zero code is invalid. | [ARCH] (MVP §4 L339); [PROPOSED] zero code |
+| INV-MD-39 | A record with an unknown required capability is rejected, never stripped or downgraded. | [ARCH] (MVP §4 L333; CONF §1.3 L74) |
+| INV-MD-40 | Shared database media encryption is infrastructure protection, never a customer wrapping key. | [ARCH] (MVP §6 L389) |
+| INV-MD-41 | TiKV page/block caches are never returned or mapped to tenant code; CP-019 authorizes every released result. | [ARCH] (MVP §6 L440) |
+| INV-MD-42 | GET, repair and reclamation resolve record IDs without the optional fingerprint index. | [ARCH] (MVP §23 L1764; MKT §1 L48) |
+| INV-MD-43 | Reuse pins are conditional on the record's live generation and conflict with retirement on the RecordDirectory key. | [ARCH] (MVP §10 L750); [PROPOSED] conflict key |
+| INV-MD-44 | Retention/hold state lives beside the version; every destructive path checks it through the same concurrency protocol as retention updates. | [ARCH] (MVP §7 L550) |
+| INV-MD-45 | Locks are per object; identical names in different namespaces never contend. | [ARCH] (MVP §7 L562) |
+| INV-MD-46 | Mandatory metadata execution never moves off-DPU and integration never uses a mock store, SQLite, a VM or host-side metadata; load is rejected rather than isolation waived. | [ARCH] (MVP §6 L391; §3 L230; PDE §2 L25; MKT §17 L767) |
+| INV-MD-47 | Per-namespace work and database background pressure are bounded; quorum, audit and repair reserves are protected. | [ARCH] (MVP §6 L391, L460) |
+| INV-MD-48 | Infrastructure and namespace writes are never assumed atomic together. | [ARCH] (FUTURE-AI-DATA-CENTER-PLAN §6 L91) |
+| INV-MD-49 | The kernel does not duplicate TiKV/query logic. | [ARCH] (MVP §20 L1440; CPD §4 L159) |
+| INV-MD-50 | The TiKV key layout is internal and is never published as an external query protocol. | [ARCH] (COV §6 L168) |
+| INV-MD-51 | Moving roles between approved DPUs never changes record formats, namespace identity or the metadata authority. | [ARCH] (MVP §3 L218) |
+| INV-MD-52 | Core S3 operations, ordinary LIST and transactional typed search never depend on an optional bucket package (CP-002, CP-009 or any unrelated binding). | [ARCH] (MVP §20 L1483; CPD §3 L105; MKT §1 L48) |
+| INV-MD-53 | MD key, value, transaction and page limits never become object-size, object-count or folder-count limits. | [ARCH] (MVP §8 L576, L582) |
+| INV-MD-54 | Shared database files (WAL/SST, snapshots) are never exposed through namespace segment access, a tenant export or a plugin capability. | [ARCH] (MVP §5 L359; §6 L434) |
+| INV-MD-55 | Product, namespace and plugin configuration uses the one schema engine and the existing authorities; no separate configuration or administrative database is created, and no database, filesystem, daemon or deployment exists per tenant, namespace, user or billing account. | [ARCH] (MKT §9 L312; PCFG §1 L13; ADMIN §1 L17) |
+| INV-MD-56 | CP-023 and other native product providers never run inside the nv-stx-agent host process, and none of them holds TiKV credentials outside CP-019. | [ARCH] (CPD §1 L45; MVP §6 L385); [PROPOSED] credential placement (OD-MD-09) |
+| INV-MD-57 | An external identity binding includes provider instance and issuer; identities are never merged by matching user names or e-mail. | [ARCH] (ADMIN §3.1 L116) |
+| INV-MD-58 | Unresolved writer locks become `RecoveryBlocked` on restore promotion and are never silently freed or reactivated. | [ARCH] (MVP §6 L466; §14 L1013) |
+| INV-MD-59 | `nv-stx-metadata` and CP-019 never generate a SEAM-02 entity ID or mint `ResolvedVersion`; they insert IDs minted by the kernel or the registered issuer and return unminted views. | [PROPOSED] (SEAM-01 INV-WS-40; SEAM-02 OD-DM-17 (c)) |
+| INV-MD-60 | For one `CommitId` the PublicationMarker holds at most one outcome: `Committed` only from the publication transaction, `Abandoned` only by CAS on absence; absence is never read as commit. | [PROPOSED] (SEAM-05 INV-IO-44, OD-IO-19 (a)) |
+| INV-MD-61 | The nv-stx-lb adapter accepts exactly one write, `AppendMeterCheckpoint`, scoped by ServiceAssignment and the `LbRelay` producer identity recorded for the authenticated peer's node, and no deadline or TTL crosses it as an absolute time (TTLs are relative); time-record contents (`ReadTimeState`) and a signing-key grant's calendar validity bound are data, not deadlines. | [PROPOSED] (OD-MD-22; SEAM-08 INV-RPC-27); keeps [ARCH] no raw credential or arbitrary query interface (MVP §12 L880) |
+
+## 5 Versioning and compatibility
+
+| Rule | Tag |
+|---|---|
+| Records, manifests, namespace descriptors, backup manifests and RPC schemas carry format/representation versions and authenticated namespace/security-domain context from the first stored object. | [ARCH] (MVP §4 L339) |
+| Unknown required profiles or capabilities are rejected, never stripped or replaced with a weaker implementation. | [ARCH] (MVP §4 L333) |
+| Shared record and RPC versions permit staged rollout; unsupported required format/security capabilities fail explicitly. | [ARCH] (CONF §1.3 L74) |
+| Baseline formats reserve an authenticated extension context (the `ext` TLV area) so the confidential layer can add claims without rewriting core logic. | [ARCH] (CONF §1.3 L74) |
+| Schema extensions follow the compatibility protocol rather than a second object engine. | [ARCH] (MVP §21 L1578) |
+| `key_format` changes create a new key range; no automatic conversion. | [PROPOSED] |
+| Optional fields are added under new protobuf field numbers; old readers ignore them. | [PROPOSED] |
+| A broker never rewrites a record whose `schema_version` is newer than it knows (protobuf would drop unknown fields); such writes fail with `MD_SCHEMA_TOO_NEW` (retry on an upgraded instance). | [PROPOSED] |
+| Write ceilings: `DeploymentDescriptor` records the highest schema version per family that writers may use; it is raised only after every live `BrokerInstance` reports support. A new required capability becomes writable the same way. | [PROPOSED] |
+| Plugin-owned records (BindingState, ProcessingState, plugin job payloads) carry no compatibility guarantee across plugin changes; no historical scans, conversion or rollback. | [ARCH] (MVP §20 L1458; COV §4 L125) |
+| TiKV, PD and client versions are pinned in M0; upgrades follow the database's supported rolling procedure (SEAM-19) and rerun CT-MD-38. | [ARCH] (MVP §6 L395); [PROPOSED] procedure link |
+| Changes that affect active metadata members roll out in bounded rolling groups with declared minimum availability and quorum checks; at most one TiKV store or PD member per rolling group in a three-member deployment. | [ARCH] (DIST §5 L138); [PROPOSED] group size |
+| The §4 contract and format work of this seam completes before broad feature growth; later changes to those decisions update the architecture plan and affected companion contracts in the same change. | [ARCH] (MVP §4 L349) |
+| `MetadataAuthority`, the broker contract and the MD record schemas are part of the versioned baseline-to-confidential (C1) handoff, proven during M0/M1 and maintained through M2/M3; a later schema extension follows this compatibility protocol rather than a second object engine. | [ARCH] (COV §10 L240; MVP §21 L1578) |
+| `crates/nv-stx-metadata` exports `pub const SEAM_VERSION: &str = "0.1";` and golden fixtures pin every family's bytes. | [PROPOSED] (brief §4) |
+
+## 6 Failure semantics
+
+Error codes [PROPOSED]: meanings are this seam's; `ErrorKind` and `RetryClass` are SEAM-20 §3.6 (MD table), and the S3 and management HTTP renderings follow from the kind through SEAM-20 §3.20/§3.21 (S3 code names from SEAM-07). A different external rendering for one code is a per-code override requested from SEAM-20, never stated here.
+
+| Code | Meaning | Kind (SEAM-20 §3.6) | RetryClass | S3 / HTTP rendering (SEAM-20 §3.20, §3.21) |
+|---|---|---|---|---|
+| `MD_CONFLICT` | Write-write conflict after the broker's bounded retries | `overloaded` | `backoff` | `SlowDown` 503 / 503 |
+| `MD_AMBIGUOUS_COMMIT` | Commit outcome unknown; carries the `CommitId` | `outcome_unknown` (effect `unknown`) | `reconcile`, never blind replay | `InternalError` 500 / 500, after IO reconciliation fails |
+| `MD_QUORUM_UNAVAILABLE` | TiKV region or PD/TSO quorum unavailable | `quorum_unavailable` | `backoff` | `ServiceUnavailable` 503 / 503 |
+| `MD_AUTHORITY_UNAVAILABLE` | Fresh authorization or namespace state unreadable | `authority_unavailable` | `backoff` | `ServiceUnavailable` 503 / 503; never empty success |
+| `MD_CATALOG_UNAVAILABLE` | Infrastructure domain unavailable and no valid signed routing generation | `authority_unavailable` | `backoff` | `ServiceUnavailable` 503 / 503 |
+| `MD_SCOPE_VIOLATION` | Request outside scope (foreign namespace, forged prefix, family outside the scope's purpose) | `permission_denied` (concealed) | `no` | Concealment table (SEAM-20 §3.9): the same response as a missing resource; audited |
+| `MD_OWNERSHIP_MISMATCH` | Header owner differs from key or scope | `integrity_failure` | `no` | `InternalError` 500 / 500 through the concealment table; alert, audit |
+| `MD_BOUND_EXCEEDED` | Transaction, scan, value or key bound exceeded | `limit_exceeded` | `no` | `InvalidArgument` 400 / 400 |
+| `MD_KEY_MALFORMED` | Key decode failure | `integrity_failure` | `no` | `InternalError` 500 / 500; alert |
+| `MD_VALUE_MALFORMED` | Value header decode failure: bad magic, header/key mismatch, invalid or unknown `value_protection`, CRC mismatch | `integrity_failure` (to be registered in SEAM-20 §3.6) | `no` | `InternalError` 500 / 500; alert |
+| `MD_UNKNOWN_REQUIRED_CAPABILITY` | Unknown required capability or profile | `unsupported_feature` | `no` | `NotImplemented` 501 / 501 |
+| `MD_SCHEMA_TOO_NEW` | Record newer than this broker can rewrite | `unsupported_feature` | `reselect` (an upgraded broker instance) | If surfaced after reselection: `NotImplemented` 501 / 501 |
+| `MD_SNAPSHOT_TOO_OLD` | Requested timestamp at or below safe point | `fenced` | `after_change` | Job fails explicitly; HTTP 409 |
+| `MD_LEASE_FENCED` | Lease expired and fenced | `fenced` | `after_change`; job restarts from a new explicit snapshot | Job fails explicitly; HTTP 409 |
+| `MD_INSTANCE_FENCED` | Broker instance lease lost | `fenced` | `reselect` | `ServiceUnavailable` 503 (server-instance override of `fenced`, SEAM-20 §3.20) / 409 |
+| `MD_TOKEN_INVALID` | Continuation token rejected | `invalid_argument` | `no` | `InvalidArgument` 400 / 400 |
+| `MD_INDEX_NOT_READY` | Index building or failed | `not_ready` | `backoff` | `ServiceUnavailable` 503 / 503 |
+| `MD_FEED_GAP` | Consumer behind retained outbox history | `stale_generation` | `after_change` (explicit reset or rebuild) | Job state `incomplete`; HTTP 409 |
+| `MD_OUTBOX_BACKPRESSURE` | Namespace outbox budget full | `overloaded` | `backoff` | `SlowDown` 503 / 503 |
+| `MD_DEADLINE` | Deadline expired before completion | `deadline_exceeded` | `backoff` | `ServiceUnavailable` 503 / 504 |
+
+| Situation | Behaviour | Tag |
+|---|---|---|
+| Metadata quorum loss | Mutations stop; fresh-authorization reads fail; no fallback to local state, other nodes' caches or the host journal. | [ARCH] (MVP §6 L500; §12 L969; §18 L1354) |
+| Explicit read lease policy under quorum loss | Not offered in M1; reads fail closed. | [PROPOSED] (OD-MD-10) |
+| Catalog unavailable | Operations with a still-valid signed routing generation and healthy namespace authority continue; membership, budget and placement changes wait. | [ARCH] (MVP §6 L426) |
+| PD/TSO unavailable | No new transactions or snapshot leases; existing leases expire normally; GC pauses. | [PROPOSED] |
+| GC coordinator lost | Advancement pauses; alert when safe-point age exceeds 30 min. | [ARCH] pause (MVP §6 L405); [PROPOSED] threshold |
+| Broker instance hang beyond lease TTL | Coordinator expires then fences its lease; the instance aborts all transactions and snapshots on recovery and re-registers. | [PROPOSED] |
+| Crash during publication | Crash states reserved, data durable, manifest staged, committed, abandoned are reconciled from StagingLease `state`, the PublicationMarker `outcome` (`Committed` or `Abandoned`) and head state; no partial object is exposed. | [ARCH] (MVP §9 L601); [PROPOSED] record mapping |
+| Probe or evidence-collector timeout | Never deletes data or rewrites database membership. | [ARCH] (MVP §3 L278; CONF §5.7 L276) |
+| Shared database failure | Reports correlated impact across all resident namespaces; recovery preserves all owners. | [ARCH] (MVP §18 L1297; FUTURE-AI-DATA-CENTER-PLAN §9 L147) |
+| Combined-production DPU or server loss | Removes ingress, storage, its telemetry publisher and any TiKV/PD members at once; surviving-capacity, quorum and recovery budgets model that joint event, and voter placement (SEAM-11) never puts more members on one server than the quorum can lose. | [ARCH] (MVP §3 L236; §11 L758; §18 L1317) |
+| PD leadership loss, database corruption, loss of all local state | Each has a runbook (SEAM-19); successful fragment repair alone is not proof of full-cluster recoverability. | [ARCH] (MVP §17 L1208) |
+| TiKV/CP-023 unavailable for normal service | The host's independently authenticated `/v1/recovery` interface can inspect evidence, import signed bundles and restore qualified control/KMS state; its specification lists exactly which operations work without quorum. It never substitutes for MD records. | [ARCH] (ADMIN §9.4 L320-L322; MVP §15 L1029) |
+| Recovery error reporting | Distinguishes no quorum, provider unavailable, lost device and unavailable external dependency. | [ARCH] (COV §3 L91) |
+
+## 7 Security and isolation
+
+- [ARCH] A namespace is an enforced authority and data domain, not a key prefix (MVP §6 L411); random IDs and optional database filtering alone are insufficient (MVP §6 L413).
+- [ARCH] TiKV keyspaces/prefixes are partitioning only (MVP §6 L387); isolation is enforced by the broker deriving scope from verified authority (INV-MD-02) and checking ownership in both key and value (INV-MD-05).
+- [ARCH] The baseline trusted metadata provider may process several namespaces' sensitive indexes inside its trusted boundary; protection from the provider or infrastructure administrator requires the confidential profile (MVP §6 L389).
+- [ARCH] A compromised tenant worker cannot obtain raw pooled DB/PD authority or request foreign records through the broker (MVP §18 L1299); `ScopedCatalog` has no raw ranges or transactions (§3.17).
+- [ARCH] Super administration does not expose raw database access or bypass Object Lock/retention (ADMIN §2 L87; CONF §5.6 L243).
+- [ARCH] Invocations never contain raw database connections (MKT §9 L392); settings resolvers expose no direct TiKV access (PCFG §5 L101).
+- [ARCH] TiKV/PD processes gain no hardware attestation by running on an admitted card (MVP §3 L260); their peers are authenticated with service identities from SEAM-13, and TiKV traffic is authenticated TCP/gRPC (MVP §6 L397).
+- [ARCH] Errors from object and index APIs never disclose inaccessible names, values or counts (ADMIN §9.2 L289); [PROPOSED] `MD_SCOPE_VIOLATION` is mapped to the same external response as a missing resource.
+- [ARCH] Replayed recovery state cannot revive old credentials or writer ownership, reduce retention or map data into another namespace (MVP §18 L1300).
+- [ARCH] Dedup reuse is limited to one namespace and one encryption-profile/domain; FingerprintIndex keys include `security_domain` (MVP §10 L633; MVP §6 L477).
+- [PROPOSED] The continuation-token root (SEAM-13 §3.19 ring purpose `cp019-token-root`), like TiKV client certificates, lives with CP-019's service credentials and is never written to TiKV, the infrastructure catalog or the host journal, nor delivered to nv-stx-lb.
+- [PROPOSED] The only write nv-stx-lb can cause through the adapter is `AppendMeterCheckpoint` into partition 0 of an assigned namespace's outbox; it cannot read what it wrote, name another namespace or impersonate another node (§3.16).
+- [PROPOSED] Vendor TiKV/PD administration tools (which ones exist and their behaviour on the pinned release are qualified in M0) are break-glass infrastructure tools under SEAM-19 runbooks; no supported product function requires them [ARCH] (ADMIN §1 L15; COV §1 L11).
+- [ARCH] Internal safety-critical algorithms expose scoped proposals and inspected outcomes, never public raw database authority (MVP §4 L318); APIs exposing arbitrary database transactions to tenant code are rejected and no untrusted code runs inside the metadata commit transaction (MVP §20 L1503).
+- [ARCH] Shared database files are governed by MVP §6 and never exposed through namespace segment access (MVP §5 L359).
+- [ARCH] A metadata-only COPY reuses protected records only inside the same namespace when security domain, retention and key policy allow; cross-namespace source identifiers are rejected (MVP §7 L528).
+- [ARCH] A future confidential namespace never shares keys, data, indexes, caches or recovery state with ordinary namespaces (MVP §4 L347).
+- [ARCH] Customer datasets and production key stores are never attached to a development workspace (PDE §3 L58); development namespaces on fsp01 hold disposable synthetic data only (DIST §2.1 L45).
+
+## 8 Performance and resource budgets
+
+| Item | Value | Tag |
+|---|---|---|
+| Indexed LIST page of 1,000 results and selective indexed query | Provisional p99 < 100 ms on the NVMe metadata profile at declared concurrency; cold-cache and restricted-ACL cases reported separately | [ARCH] (MVP §18 L1264) |
+| Namespace qualification scale | ≥ 10 million real object records with hot/deep prefixes and mixed ACL visibility | [ARCH] (MVP §18 L1248) |
+| TiKV resource gate | Measure fixed deployment cost, incremental records/traffic and compaction/recovery load at admitted concurrency; reject load rather than move metadata off-DPU | [ARCH] (MVP §6 L391) |
+| TiKV production sizing warning | Upstream guidance warns below 8 cores or 32 GiB; the B3220 dev card has 16 cores and 32 GB shared with the whole stack | [ARCH] (CHECK External Anchor L228); card facts brief §6 |
+| Per-I/O cost | No TiKV mutation, network message or contended global counter per I/O | [ARCH] (MVP §16 L1137) |
+| GET routing | No second TiKV lookup solely for routing | [ARCH] (MVP §12 L884) |
+| Publication transaction | One pessimistic transaction of ≤ ~19 keys for a simple PUT (§3.9); one commit round trip after the guarded reads (the pinned client's commit round trips are measured in M0) | [PROPOSED] |
+| Policy stripe contention | Benchmark publications per bucket with S ∈ {4, 16, 64} in M1 | [PROPOSED] (MVP §6 L498) |
+| Outbox partition throughput | Benchmark per-partition commit rate; raise default `P` if the head key limits throughput | [PROPOSED] (OD-MD-06) |
+| Starting dev preset on BF3 B3220 (to be measured, not a commitment) | TiKV memory cap 6 GiB with an explicit block-cache size of 2 GiB, 4 cores; PD 1 GiB, 1 core; CP-019 broker 1 GiB | [PROPOSED]; presets are owned by SEAM-19 and set every cache and memory capacity explicitly rather than relying on vendor defaults; the configuration keys and how the pinned TiKV/PD release honours them are qualified in M0 (MVP §3 L230 "qualified small resource settings") |
+| Small-object read path | Benchmark batched metadata lookup for small objects against per-request lookups | [ARCH] (MVP §18 L1233) |
+| Management load | Management work (inventory lists, billing close, plugin changes) runs in separate bounded queues on the shared metadata service and cannot stall quorum, audit, repair or recovery progress under foreground S3 load | [ARCH] (ADMIN §8 L256) |
+| Huge manifests | Metadata lookups/retries and time to first byte are bounded: `ResolveRead` returns at most 16 pages and later windows are fetched while streaming | [ARCH] (MVP §18 L1307); [PROPOSED] window |
+
+## 9 Stage applicability
+
+Stage definitions follow MVP §21 L1554-L1585 and PDE §7 L139-L154. Cells or clauses without a tag are [PROPOSED] staging of this seam's work; every M0-M3 exit claim inherits the test-evidence gates of MVP §18 L1289-L1291 [ARCH], and a plan-review PASS is not evidence that any gate has passed [ARCH] (CHECK L23).
+
+| Stage | Frozen | Built | Qualified / evidence | On fsp01 BF3 (B3220, single card) | Needs more hardware |
+|---|---|---|---|---|---|
+| M0 | Key format v1, family registry, value header, `MetadataAuthority`/`ScopedCatalog`/`InfraCatalog`/`AdminDomain`/LB adapter signatures, search body schema, MVCC lease protocol, error codes; continuation payload v1 in the SEAM-02 envelope; cross-seam additions frozen with their requesters: audit families (namespace `0x90`-`0x93`, infrastructure `0x12`-`0x15`, administrative `0x20`-`0x22`) and the mandatory `audit-sealer` consumer (SEAM-18), outbox `class_filter` on consumer reads and the LB adapter `AppendMeterCheckpoint` (SEAM-25 §9, OD-MD-22), the `MeteringReconcile` per-bucket version count `count_bucket_versions` (SEAM-25 OD-BIL-23, OD-MD-26), `LookupLimits` and `limits.changed` (SEAM-21), `touched_keys` in outbox events, `retiring_since_ts` on RecordDirectory reclamation candidates, the `0xB0` kind `0x05` and `0x0B` `sub:u64` suffix (SEAM-24 OD-BAK-07, §3.12.1), and the recovery-barrier and partition-frontier formats (`RecoveryBarrier`, `Frontier`) that SEAM-24 `BarrierVector` and its M1 scheduled Full/Incremental checkpoints use (SEAM-24 §3.7.2, §9 M0), PF families `0x25`-`0x28` (`0x25` written from M2) and the RecordDirectory locator form (SEAM-04), LK families `0x0F` (namespace) and `0x16`-`0x18` (infrastructure) (SEAM-06), profile families `0xC0`-`0xC2` (SEAM-02), ObjectVersionOrder `0x19`, PublicationMarker outcomes, the StagingLease value and the version release row (SEAM-05, SEAM-16); endpoint families `0x04`, `0x05`, `0x19`, `0x1A` (SEAM-12) and topology families `0x1B`-`0x20` (SEAM-11); AUZ families (administrative `0x03`-`0x06`, `0x0C`, `0x0E`, `0x0F`, `0x23`-`0x2A`; namespace `0x07` subject and `0xFF` SID lookup rows, `0x42`-`0x44`) and the guard-key mapping (SEAM-14); LB adapter `LookupCredential`, `ReadPolicyState` and `ReadTimeState` (SEAM-14, SEAM-06; OD-MD-12, OD-MD-23); `schema_id` allocation (SEAM-25 OD-BIL-12); [ARCH] Section 4 contracts and initial versioned record schemas with interface/schema ownership, completed before broad feature growth (MVP §21 L1570; §4 L349); schema digests qualified (CPD §6 L248) | Codec + golden fixtures; prototype broker on real single-member TiKV/PD | [ARCH] Pin exact Rust client, TiKV, PD, native deps, Arm64/BSP build and record the client's support position and qualification route (MVP §6 L395); record the TiKV/PD release in the development bill of materials (PDE §2 L23); qualify GC APIs and the registration/fencing protocol (MVP §6 L407); test every broker path including empty-prefix, range-end and admin operations (MVP §6 L387); whole-stack resource fit and metadata-adapter contracts (MVP §21 L1570); actual BF3/BF4 access, DPU-accessible development storage and full ARM64 dependency fit with no non-BlueField fallback (PDE §8 L157); qualify the nv-stx-lb metadata adapter (MVP §23 L1684) | Partly. Yes for: single-member TiKV/PD on the card-owned boot NVMe, broker paths, codec on Arm64, GC protocol logic with several broker processes (protocol evidence only, not failure-domain evidence), BF3 combined-target resource fit, local-IPC adapter. No for: the "DPU-owned shared XFS pools" deliverable, because `/mnt/kingston1tb` is host-exported NVMe-oF (MVP §1 L48 constraint 3 not met; label every object-data result development-only); remote adapter over a real inter-DPU fabric | BF4 SKU for the second combined target (MVP §21 L1570; §3 L230); a BF3/BF4 with DPU-owned data NVMe for the XFS deliverable; a second card for the remote adapter |
+| DEV-0 | - | [ARCH] Real CP-019 TiKV/PD slice installed through the production framework; on-card XFS/TiKV/S3 and restart recovery (PDE §7 L145; MVP §21 L1560): codec, namespace + infrastructure + administrative domains, publication, LIST, DELETE, multipart, quotas records, outbox | Restart/kill TiKV, PD, broker and storage mid-publication; reconcile; full-stack fit | Yes, single-member; object data on the host-exported NVMe-oF disk is labelled development-only; requires the clock preflight below | - |
+| DEV-1 | - | Metadata transactions in causal traces (CPD §6 L267); `S/metadata/health` and `/gc-status` through MGT/CLI/MCP; fixtures through product APIs | No direct DB edits or DB control plane in tools [ARCH] (PDE §1 L15; §7 L153) | Yes | - |
+| DEV-2 | - | ProcessingState, Job, BindingState, outbox `object.committed` and `ScopedCatalog` used by CP-007/CP-008 | Real receipts/jobs/publication [ARCH] (PDE §7 L147) | Yes | - |
+| DEV-3 | - | CP-001..CP-005 outbox/snapshot consumers, CP-017 record-directory handshake, CP-018 descriptors, CP-023 administrative domain, typed indexes and search, GC coordinator with CP-002/CP-005 readers | [ARCH] Deployment-wide MVCC retention coordination exists before snapshot inventory or backup is accepted (CPD §6 L242) | Functional single-member only | Multi-member behaviour |
+| DEV-4 | - | 3-member TiKV/PD on independent cards, then 5 | Node failover, PD leader loss, voter placement per rack, combined-DPU loss with its metadata members (MVP §18 L1317), CT-MD-24 multi-node | No | ≥ 3 independent cards (5 for the two-failure target), BF4, real fabric |
+| M1 | Record schemas used by M1 features, including the NamespaceStaging (`0x31`) format and BackupRecord family needed for initial backup/restore | CP-019 delivered with MVCC GC coordination (MVP §6 L407); core S3/multipart/list/search; 3-4 node BF4 replicated storage; initial backup/restore: snapshot-lease export and staged restore with promotion (MVP §21 L1571; COV §2 L53; §4 L105), with deployment-wide MVCC retention in place before backup is accepted (CPD §6 L242) | [ARCH] Conflicts/retries, ambiguous commit resolution, pessimistic locking, snapshot/GC coordination, TLS and node failover on Arm (MVP §6 L395); same-name namespace isolation (MVP §21 L1571); combined BF3 and BF4 single-DPU development with the real metadata stack (MVP §21 L1580); [PROPOSED] recovery ordering and the transactional TiKV backup/restore path qualified at M1 (SEAM-24 OD-BAK-22 (a), re-run at M2 under the continuous profile), as part of the [ARCH] backup gate (MVP §14 L1007) | BF3 combined single-node evidence only (labelled development, not production durability) | 3-4 BF4 nodes; BF4 combined card |
+| M2 | - (barrier and frontier formats are frozen at M0) | Continuous backup/PITR on the M0 barrier formats, qualified under the continuous profile with the OD-BAK-22 re-run (MVP §21 L1572; COV §2 L53), full Windows descriptor records and propagation jobs, 5-voter EC control plane | Rack-loss and quorum tests with metadata/PD quorum checked separately (MVP §18 L1304); isolated restore; PITR/RPO qualification (COV §4 L105) | Functional checks only | Multi-rack topology, 5+ cards |
+| M3 | - | 8-64 node operation; BF4 separate, combined and mixed-placement profiles with measured namespace counts; rolling upgrades of TiKV/PD/CP-019 [ARCH] (MVP §21 L1573) | [ARCH] Sustained scale/fault evidence before production support is advertised; test 32 under the M3 sustained-load profile (MVP §6 L395; §18 L1339); p99 targets; 10M-object namespaces | No | Production BF4 cluster |
+
+fsp01 notes [PROPOSED unless marked]:
+
+- Metadata data directory: place TiKV/PD data on the card-owned boot NVMe (128 GB KIOXIA BG4 / Toshiba KBG40ZPZ128G behind the BF3's own PCIe bridges), which keeps WAL/SST on DPU-owned NVMe as [ARCH] MVP §5 L365 asks. That device is also the OS root (ext4, about 101 GB free), so metadata I/O shares it with the OS and logs; whether TiKV/PD data may live on the root ext4 filesystem or needs its own partition/filesystem is qualified in M0 (OD-MD-21). The object XFS pool uses `/mnt/kingston1tb`, which is the host's NVMe exported over NVMe-oF/RDMA and must be labelled development-only because it does not meet [ARCH] MVP §1 L48 constraint 3; MD evidence that depends on object data (publication, GC handshake, backup) inherits that label. The card's SSD dropped off the bus on 29 October 2026 (recovered via BMC), so runs stay short behind a thermal guard; losing the boot NVMe loses the OS and the single metadata member together, and there is no second replica to recover from.
+- Clock: the card has no time sync and boots more than a year behind. PD timestamps, lease expiry, TLS validity and retention time policy all depend on time. The DEV-0 preflight must set and verify time from the host before starting PD/TiKV and refuse to start the metadata stack while time status is uncertain (time policy SEAM-06). PD behaviour after a backwards clock step is qualified in M0, not assumed.
+- Binaries: no Rust toolchain on the card; CP-019 is built off-card for `aarch64-unknown-linux-gnu`/glibc 2.35; TiKV/PD ARM64 artifacts are taken from PingCAP releases and qualified for the exact card OS and resource profile [ARCH] (PDE §8 L176).
+- Resource baseline: about 2.0 GB of 32 GB is used at idle by resident software (OVS, kubelet, DMS); the fit budget counts it.
+- What fsp01 cannot prove: independent quorum, node or rack failover, voter placement, PD leader loss across nodes, remote adapter over a real inter-DPU fabric (the `p0`/`p1` port-to-port loopback is one card, not a fabric), BF4 fit, DPU-owned data storage, sustained M3 scale [ARCH] (PDE §2 L41; MVP §3 L232, L254; DIST §2.2 L73). Starting extra TiKV or PD processes on the card to imitate replicas or voters is forbidden [ARCH] (MVP §3 L232).
+- Consistent metadata snapshots of the development workspace use real quiescing/checkpoints; other captures are labelled crash-consistent and recovered through normal product startup [ARCH] (PDE §6 L135).
+
+## 10 Conformance tests
+
+| ID | What | Level |
+|---|---|---|
+| CT-MD-01 | Escape codec round-trip; property test `a < b` iff `enc(a) < enc(b)` over random byte strings including `0x00`/`0xFF` | unit |
+| CT-MD-02 | Decoder rejects malformed escapes and trailing bytes | unit |
+| CT-MD-03 | `strinc`/prefix ranges cover exactly the prefix set; empty prefix; prefixes ending in `0xFF` or containing `0x00`; all-`0xFF` input errors | unit |
+| CT-MD-04 | Hex golden fixture for one key and one value of every family in every domain, including: ObjectVersion keyed by the 16-byte `generation` with `version_seq` and `PublicVersionId` variant in the value; ObjectVersionOrder `0x19`; ManifestPage `0x20` whose body is a SEAM-04 page-body fixture byte for byte, plus the `external_page` form (flag bit 2, 80-byte locator); `ManifestRootRef`; RecordDirectory with 80-byte locators, `ReprTag` triple and `stripe` reference; `0x24`-`0x28`; NamespaceFence `0x0F`; profile families `0xC0`-`0xC2` (BucketEncryptionProfile with mode `none`); MultipartPart with `part:u16`; infrastructure `0x12`-`0x20` (EndpointAlias keyed by reversed labels, EndpointTombstone keyed `(endpoint_id, inv_u64(generation))`, TelemetryAssignment with a 16-byte `ShardId`, PlatformResourceOwnership including the `0xFF01` OwnerCatalogEntry key); administrative `0x03`-`0x06`, `0x0C`, `0x0E`, `0x0F`, `0x20`-`0x2A`; namespace IdentityMapping `0x07` (a Principal subject row, a Group subject row, and an `0xFF` SID lookup row in state Active and in state Retired), `0x42`-`0x44`, audit `0x90`-`0x93`; the ProcessingState version release row with zero `binding_id`; BudgetGrant kinds `0x00`-`0x04` with their zero-when-absent fields; `0xB0` kinds `0x05` and `0x0B` with `sub:u64`. Neighbour-owned bodies use the owning seam's fixtures | golden-fixture |
+| CT-MD-05 | Value header fixtures; unknown required capability rejected; missing/unknown `value_protection` rejected, and a value whose `value_protection` byte is `0x00` (zeroed or truncated) is rejected with `MD_VALUE_MALFORMED`, never read as none, paired with valid `0x01` none and `0x02` sealed fixtures; CRC mismatch rejected | golden-fixture |
+| CT-MD-06 | Identical key/value bytes on Arm64 and x86_64 | golden-fixture |
+| CT-MD-07 | Header-owner versus key-owner mismatch rejected before release (controlled broken test double, paired with an intact read) | unit, real-card |
+| CT-MD-08 | Broker rejects raw range/admin APIs, reverse/boundary scans, forged transaction members and foreign continuations (MVP §18 L1295) | real-card |
+| CT-MD-09 | Two tenants x two namespaces with identical bucket/key/user names: independent IDs and records; cross-namespace attempts fail without disclosure (MVP §18 tests 1-2) | real-card |
+| CT-MD-10 | Namespace creation adds records only (no new stores, PD members or processes) | real-card |
+| CT-MD-11 | Publication atomicity: kill broker/TiKV between every step; never a partial head/version/index/outbox | real-card |
+| CT-MD-12 | Ambiguous commit: inject commit timeout; the marker `outcome` resolves it (`Committed` or `Abandoned`); racing the publication transaction against an abandonment CAS on the same `CommitId` admits exactly one; absence alone is never read as commit; no duplicate publication | real-card |
+| CT-MD-13 | Revocation-versus-publication race through the SEAM-14 guard keys: namespace and bucket stripes, a folder change that bumps only its FolderSecurity record while a descendant publication that listed it conflicts, and credential revocation | real-card |
+| CT-MD-14 | Conditional overwrite races (If-Match, If-None-Match) | real-card |
+| CT-MD-15 | Read-after-write from another broker instance (single card) and another node (cluster) | real-card, multi-card |
+| CT-MD-16 | LIST semantics: order, prefix/delimiter, StartAfter, 1,000 cap, delete markers, exact keys with repeated/trailing slashes and different Unicode forms | real-card |
+| CT-MD-17 | Continuation token = SEAM-02 envelope + §3.10 payload: tamper of any envelope header byte (AAD) or payload byte, wrong `token_kind` for the route, cross-namespace, cross-bucket, cross-principal, query mismatch, expiry from `expires_at_ms`, `cp019-token-root` ring rotation (`VerifyOnly` key still opens, retired key fails); a later page request that omits `start-after` still succeeds because the fingerprint excludes it; every failure is the single `MD_TOKEN_INVALID` | unit, real-card |
+| CT-MD-18 | Delimiter LIST over a folder with 1M descendants examines a bounded number of keys | real-card |
+| CT-MD-19 | Restricted-ACL LIST returns truncated pages within budget without leaking names or counts | real-card |
+| CT-MD-20 | Index build: `Building` returns `MD_INDEX_NOT_READY`; backfill + catch-up reaches `Ready` with correct watermark; no false completeness | real-card |
+| CT-MD-21 | Search rechecks authorization for hits, counts and facets | real-card |
+| CT-MD-22 | Outbox: gap-free per partition, at-least-once with idempotent consumer, barrier consistent across a multi-partition transaction | real-card |
+| CT-MD-23 | Outbox budget full produces backpressure; mandatory consumer events never dropped | real-card |
+| CT-MD-24 | MVCC GC (MVP §18 test 32): registration and renewal racing advancement, coordinator loss, lease expiry and resume on another node, each paired with a successful valid-snapshot read under active GC | real-card (protocol), multi-card (failover) |
+| CT-MD-25 | Safe point monotonic; no management or catalog API can advance it | real-card |
+| CT-MD-26 | Broker instance paused beyond TTL is fenced; its transactions abort | real-card |
+| CT-MD-27 | LB adapter rejects forged scope, unassigned namespace, stale policy generation and foreign route hints; exactly one authoritative lookup per GET | real-card |
+| CT-MD-28 | Hint invalidation on gaps/reconnect/expiry; null-version overwrite race keeps generations distinct | real-card |
+| CT-MD-29 | Compromised plugin worker cannot reach raw DB or foreign records through `ScopedCatalog` (MVP §18 test 3) | real-card |
+| CT-MD-30 | Binding state compare-exchange semantics and size bounds | unit, real-card |
+| CT-MD-31 | Schema lint: infrastructure-domain schemas (catalog families, the endpoint and topology families `0x19`-`0x20`, and the protected ownership, time and audit families `0x0F`, `0x10`, `0x12`-`0x18`) contain no object-name, user-metadata, ACL, key-material or per-object lock fields | unit |
+| CT-MD-32 | Namespace ID never reused; endpoint generation tombstone blocks old tokens | real-card |
+| CT-MD-33 | Quorum loss: mutations fail, fresh-authorization reads fail, no local fallback, no empty list | real-card (stop PD/TiKV), multi-card |
+| CT-MD-34 | Catalog unavailable with a valid signed routing generation | multi-card |
+| CT-MD-35 | Export contains only own records; restore into staging; promotion advances epoch and leaves neighbours byte-identical | real-card |
+| CT-MD-36 | Namespace deletion blocked by retained versions; other namespaces unchanged | real-card |
+| CT-MD-37 | TiKV/CP-019 down: nv-stx-agent host APIs work, product APIs report unavailable, no host-journal writes of tenant data (CPD §6 L253; PCFG §7 L212) | real-card |
+| CT-MD-38 | Pinned client qualification: conflict retry, pessimistic lock cleanup, TLS, node failover on Arm | multi-card |
+| CT-MD-39 | TiKV/PD/CP-019 fixed and incremental cost per namespace on BF3 and BF4, with many dormant plus several active namespaces, shared compaction/GC retention running (MVP §18 L1295; §23 L1680) | real-card per SKU |
+| CT-MD-40 | 10M-object LIST/search profile with cold-cache and restricted-ACL cases separate | real-card (development), multi-card (production) |
+| CT-MD-41 | Metadata-value encryption on and off independently; raw profile makes no KMS call | real-card |
+| CT-MD-42 | Fingerprint index absent: GET, repair and reclamation work (MVP §18 test 34) | real-card |
+| CT-MD-43 | Reuse pin versus retirement race on one RecordDirectory entry | real-card |
+| CT-MD-44 | Rolling upgrade: newer-schema record not rewritten by an older broker; required-capability write ceiling | real-card |
+| CT-MD-45 | Workspace lint: only `cp-019-tikv-metadata` depends on the TiKV client; no other crate builds keys | unit |
+| CT-MD-46 | Adapter substitution: a boundary-failure test adapter implementing `MetadataAuthority` passes the same conformance suite as CP-019 for scope, ownership, guard and error semantics, and persistent-format round trips survive a broker restart (MVP §4 L349); the test adapter never satisfies integration acceptance (MKT §11 L553) | unit, real-card |
+| CT-MD-47 | Huge manifest (≥ 100,000 pages): bounded `ResolveRead` window, bounded metadata lookups/retries and measured time to first byte (MVP §18 L1307) | real-card |
+| CT-MD-48 | Placement aggregates reconciled against RecordDirectory and physical inventory, including dedup, staging and migration copies, without a full manifest scan (MVP §18 L1313; §16 L1123) | real-card (development), multi-card |
+| CT-MD-49 | Combined-role DPU loss: remove one card with its TiKV/PD members; surviving quorum serves, mutations resume, no record lost (MVP §18 L1317; §3 L236) | multi-card |
+| CT-MD-50 | Safe-point strict bound: a registration at `protected_ts == safe_point_ts` is rejected; advancement never records a safe point equal to an active lease's `protected_ts`; paired with a successful registration just above it | unit, real-card |
+| CT-MD-51 | Account mappings (`0x0C`): identical subject strings from two issuers or provider instances in one realm map to distinct records and grant nothing to each other (ADMIN §3.1 L116) | real-card |
+| CT-MD-52 | Restore promotion sets unresolved writer locks `RecoveryBlocked`; heartbeat or reconnect of the old owner cannot reactivate them (MVP §6 L466; §7 L570) | real-card |
+| CT-MD-53 | `FreshnessProvider` hook order: the kernel calls `before_commit` before `GuardedTxn::commit`, `before_acknowledge` before the client acknowledgement and `authorize_read` before read authority; a failing hook blocks the ack or read (MVP §4 L341) | unit, real-card |
+| CT-MD-54 | Concurrent quota reservations for one scope through different broker instances (single card) and nodes (cluster) never overspend; overloading one namespace's uploads/search/compaction keeps memory bounded and other namespaces within their qualified targets (MVP §18 L1301; §6 L458) | real-card, multi-card |
+| CT-MD-55 | Version listing: newest-first through ObjectVersionOrder, including delete markers and successive `null` versions; an exact-version read is one point read on `0x11`; a `versionId` copied from another key, bucket or namespace returns `NoSuchVersion` without disclosure | real-card |
+| CT-MD-56 | LB adapter: `AppendMeterCheckpoint` rejects an unassigned namespace, a `producer_kind` other than 1 (`LbRelay`), including 0 and an unassigned code, a `producer_id` other than the one recorded for the authenticated peer's node and `producer_index`, and oversized parts, returns `Duplicate` on resend and offers no read; `LookupLimits` returns terms only for assigned scopes with their `limits_generation`; `limits.changed` arrives on `SubscribeInvalidations`; `LbReadPlan.ttl_ms` is relative and no absolute time crosses the adapter (paired with permitted controls) | real-card |
+| CT-MD-57 | Outbox `class_filter`: a consumer filtered to `metering.evidence` receives only those events plus the frontier and never an object event; `touched_keys` lists every backed-up key the transaction wrote, split across events when it exceeds 16 KiB | real-card |
+| CT-MD-58 | No ID minting in MD: static check that `nv-stx-metadata` and CP-019 enable no SEAM-02 mint feature; `resolve` returns `VersionRecordView` and only the kernel mints `ResolvedVersion`; `insert_namespace` rejects an ID present live or tombstoned | unit, real-card |
+| CT-MD-59 | Lifecycle effects: each SEAM-02 §3.15 namespace transition performs the §3.20 MD effect and rejects transitions SEAM-02 does not allow (including `Suspended` → `Active` and `Suspended` → `Restoring` while `suspension_reason = dr_fenced`); the DR fence stores `suspension_reason = dr_fenced` in NamespaceOwnership and the NamespaceDescriptor mirror, and every transition out of `Suspended` clears it; a bucket entering `Deleting` releases its name in the same transaction and its `BucketId` stays tombstoned | real-card |
+| CT-MD-60 | LB adapter reads: `LookupCredential` returns only a date- and region-scoped `CredentialAnswer` (no secret bytes on the wire), rejects a request missing `endpoint_generation`, `date` or `region`, answers identically for a foreign and a non-existent access key, and rejects an unassigned endpoint; `ReadPolicyState` returns guard generations and bucket context at one read timestamp and rejects more than 32 keys or any range/prefix input; `ReadTimeState` returns the three stored time-record values byte-exact with their §3.5 headers (revisions included) to an ingress-only LB member and carries no tenant data; each paired with a permitted control | real-card |
+| CT-MD-61 | Scope purposes: a `MeteringReconcile` Admin scope reads `0x61` and `0x63` of its one namespace and gets `MD_SCOPE_VIOLATION` for any other family, any `0x11`/`0x19` read by key or range, any write and any second namespace; its `count_bucket_versions` under a lease of that namespace returns, at the lease timestamp, exactly the number of `0x19` entries of kind Object and of kind DeleteMarker in the bucket (fixture with noncurrent versions, successive `null` versions and delete markers, plus a version published after the lease timestamp that is not counted), carries no key, version ID or resume position, returns zeros for a foreign and a non-existent bucket alike, never returns a partial count, and gets `MD_SCOPE_VIOLATION` under any other purpose (OD-MD-26); an evidence v2 event is not emitted while a registered metering consumer reports `max_evidence_version` 1 | unit, real-card |
+| CT-MD-62 | Backup and export reads: `scan_snapshot` under a `BackupReader` lease returns only the families SEAM-24 §3.7.4 backs up, with value bytes and §3.5 header byte-identical to the stored value (sealed values stay sealed) and S3Credential without `sealed_secret`; the export path releases no MD record bytes, RecordIds, key envelopes or secret references | real-card |
+| CT-MD-63 | Endpoint registry bytes: exact and longest-suffix virtual-host lookup over reversed-label EndpointAlias keys, an alias bound to at most one non-retired endpoint, generation bump writes an EndpointTombstone that is never deleted, and every endpoint or topology write advances RoutingGeneration `0x06` in the same transaction | real-card |
+| CT-MD-64 | Version release row: written in the publication transaction and every release transition, and `ResolveRead` returns the release state read at the same snapshot timestamp as the version record (racing a release transition) | real-card |
+| CT-MD-65 | LB adapter typing and invalidation stream. `cargo xtask check-layers` (SEAM-01 CT-WS-35) accepts `nv-stx-metadata` while `lb_adapter` and `Guard` are complete, with `nv-stx-types` and `nv-stx-errors` as its only first-party dependencies. That means no same-layer edge (no `nv-stx-s3`, `nv-stx-auth`, `nv-stx-locks` or `nv-stx-admission`) and no `nv-stx-telemetry` (`AppendMeterCheckpoint.producer_kind` is a `u8` code, §3.16). `ReadTimeState` values are byte-identical to the stored values, §3.5 header included. A `SubscribeInvalidations` batch carries a per-event `(partition, commit_order)` and `from`/`reached` frontiers, and a class-filtered skip in `commit_order` is not reported as a gap. Backlog overflow, or a `from` behind the retained outbox, yields `ResetRequired { resume_from }`. Each case is paired with a permitted control. | unit (static) + real-card |
+
+[ARCH] Every denied-access test is paired with a permitted control on the same fixture; NO DATA is reported separately from product failure (MVP §18 L1289-L1291; PDE §6 L133). [ARCH] Mocks never satisfy metadata integration acceptance (MKT §11 L553).
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types/rules |
+|---|---|---|
+| SEAM-01 WS | Crate placement and lint | Only CP-019 depends on the TiKV client; `seams-owned`/`seams-consumed` metadata; `nv-stx-metadata` and CP-019 enable no mint feature; `mint-context` is kernel-only and `mint-ids` is limited to the kernel, `nv-stx-verifier` and `nv-stx-console` per `[mint]`/`[mint.kinds]` (INV-WS-40, CT-WS-23; SEAM-02 OD-DM-17 (c)), so MD returns `VersionRecordView` and inserts IDs minted by the kernel or the registered issuer (INV-MD-59); schema file names `<name>.v<major>.<ext>` (§3.18); no same-layer edge leaves `nv-stx-metadata` (§3.2), as SEAM-01 §3.3's acyclicity argument for `nv-stx-s3`/`nv-stx-kms-client` → `nv-stx-locks` requires; the rejected edges are recorded in SEAM-01's edges-not-listed table (OD-MD-25) |
+| SEAM-02 DM | Identity types, profiles, lifecycle and token envelope MD stores | 128-bit IDs (§3.4.2 table); `InternalGenerationId` as the version-key component, `VersionSeq` in ObjectVersionOrder `0x19`, `PublicVersionId` derived from the generation (OD-DM-02 and OD-DM-15 (a); OD-MD-04/05 closed); `CommitId`; `RequestContext` (never `ContextClaim`); `BindingGeneration`, `PartNumber` (u16), `ByteRange`; profile records `0xC0`-`0xC2` (`namespace-security-profile.v1`, `bucket-encryption-profile.v1`, `bucket-transform-config.v1`; `ProfileVersion` u64); namespace and bucket lifecycle enums (§3.15) whose MD effects are §3.20; scoped-token envelope (§3.14) with `token_kind` 1, 6 and 7 carrying the §3.10 payload; `ResolvedVersion` minted by the kernel (OD-DM-17 (c)); allocated for MD: `StagingLeaseId` `0x0020`, `MvccLeaseId` `0x0021`, `OutboxEventId` `0x0022`, `MetadataDeploymentId` `0x002C`, `token_kind` 7 (§3.14), capability `compact_code` (§3.12); topology kinds `SiteId`, `PowerDomainId`, `DependencyId`, `InstanceId` (`0x0028`-`0x002B`) and `InstanceRef` (§3.7) used by the infrastructure families; `ExternalIdentityKey` as the AccountMapping `0x0C` key; zero codes invalid (§3.11), as in `value_protection`; `PolicyGuardKey`/`PolicyGuardSet` declared in `nv-stx-types` (DM-CBE encoding there, semantics SEAM-14) under OD-MD-25 (a); `CredentialRef`, `LimitsGeneration`, `BucketContext` in the §3.16 answers |
+| SEAM-04 PF | Records referenced by MD; PF bodies MD stores | ManifestPage `0x20` = §3.13 page body verbatim (≤ 32 KiB, OD-PF-07 closed), `external_page` = 80-byte `RecordLocatorV1`; `ManifestRootRef.root_digest` = `manifest_root_digest`; RecordDirectory placements carry `RecordLocatorV1` (§3.14) and the SEAM-02 `ReprTag` triple; StripeDescriptor `0x25` (§3.12, M2), SupersedingEnvelope `0x26` (OD-PF-18 (b)), Allocation `0x27` (authoritative, OD-PF-17), SegmentInventory `0x28`; StagingLease links `staging_lease_id` to `CommitId` |
+| SEAM-05 IO | Uses MD transactions | Publication order, crash states, reuse-pin handshake; PublicationMarker `0x16` keyed by `CommitId` with outcomes `Committed`/`Abandoned` (OD-IO-19 closed with (a)); StagingLease `0x24` value (§3.6.3); SEAM-05 §3.28 uses the §3.6.6 class names directly (`object.release-changed`, and on MT5 apply `routing.invalidate` with old/new protection generation); its earlier labels `release.changed` and `placement.changed` are retired and never emitted; R1 reads the version release row (ProcessingState `0x81`, zero binding, §3.6.7) at the version's snapshot, not a version-record field; G2 `policy_guard_keys` is the SEAM-14 `PolicyGuardSet` mapped by §3.8 |
+| SEAM-06 LK | Lock, retention, fence and time record bytes here | WriterLock `0x12` = `writer-lock.v1` (§3.6 there); ObjectVersion protection fields = `version-protection.v1` (§3.14.1); NamespaceFence `0x0F` = `namespace-fence.v1` (§3.17); infrastructure TimePolicy `0x0F`, TimeFrontier `0x16`, RetentionExpiryBlock `0x17`, NodeTimeStatus `0x18` are the record home OD-LK-08 asks for, readable by nv-stx-lb through the LB adapter's `ReadTimeState` (§3.16, SEAM-08 C2 method 9; stored values with their §3.5 headers, decoded by `nv-stx-locks`; SEAM-03 confirms the OD-LK-08 default); outbox classes `lock.changed` (`LockChangeEvent`), `object.retention-changed`, `object.legal-hold-changed`, `bucket.config-changed` (Object Lock configuration) and `namespace.fence-changed` (every NamespaceFence `0x0F` write, partition 0) (§3.18 there; §3.6.6 here); restore promotion in the §3.17 order (§3.21); WriterLockStateIndex for the orphan sweeper; `ProtectionChangeEvent` is the payload of the retention, legal-hold, Object Lock configuration and `protection_state` events; FreshnessProvider hook inputs (kernel calls the hooks, §3.8) |
+| SEAM-07 S3 | LIST and version semantics | Page limits, versionId string form (SEAM-02 `PublicVersionId`), key validation, error mapping; continuation token = SEAM-02 envelope + §3.10 payload whose fingerprint excludes `start-after` (OD-S3-30); `MD_TOKEN_INVALID` → `400 InvalidArgument`; S3 inclusive ranges converted to `ByteRange` by SEAM-07; the LB adapter's `LookupCredential` carries the §3.6.4 `AccessKeyId`, `SigV4Date` and `SigningRegion` values and returns the `SigningKeyGrant` fields (`CredentialAnswer`), all as plain values with SEAM-07's bounds; nv-stx-lb maps the answer into the grant, and no `nv-stx-metadata` → `nv-stx-s3` edge exists (§3.2; SEAM-07 §3.6.4); BucketConfigDocument `config_kind` codes `0x0001`-`0x00FF` assigned by SEAM-07; CP-021 emits `bucket.config-changed` for S3 bucket configuration other than Object Lock (SEAM-06 emits it for PutObjectLockConfiguration, §3.6.6) |
+| SEAM-08 RPC | Envelope for the LB adapter (C2) only; nv-stx-agent and CP-023 broker calls do not use `nvrpc/1` (SEAM-08 OD-RPC-18 default (b); OD-MD-09) | `md-lb-adapter.v1.proto` logical messages (`LbReadPlan`, distinct from SEAM-05's IO `ReadPlan`); relative `ttl_ms` only (INV-RPC-27); C2 carries the whole §3.16 closed set with SEAM-08's method IDs: `ResolveRead` 1, `PageWindow` 2, `SubscribeInvalidations` 3 (response `InvalidationDelivery`), `LookupCredential` 4 with the OD-MD-12 fields (`endpoint`, `endpoint_generation`, `access_key_id`, `date`, `region`; response `CredentialAnswer`), `LookupLimits` 6, `AppendMeterCheckpoint` 7 (OD-MD-22, with `producer_id`/`producer_kind`/`producer_index`), `ReadPolicyState` 8 (OD-MD-23) and `ReadTimeState` 9 (no `EnvelopeScope`); ID 5 stays reserved and the next new operation takes 10; `CandidateHolder.worker` is `InstanceRef` |
+| SEAM-11 TOP | Infrastructure records and hint consumers | Node/Pool/PlacementGeneration/IngressGroup/ServiceAssignment families and the inventory families Site `0x1B`, Rack `0x1C`, Server `0x1D`, PowerDomain `0x1E`, Dependency `0x1F`, Instance `0x20` (SEAM-11 §3.4 values); `InstanceRef` for hint holders and broker instances; RoutingGeneration `0x06` advanced with every infrastructure change and announced on the §3.26 management event stream; voter placement, LB cache fed by `SubscribeInvalidations` batches with per-partition `from`/`reached` `Frontier`s and `ResetRequired { resume_from }` (§3.16; SEAM-11 §3.23) |
+| SEAM-12 NET | TiKV/PD/adapter listeners and planes; the broker socket `storage.broker.local` (0x0026, E-22, OD-NET-23 (a)), which carries this seam's broker protocol (OD-MD-09); endpoint registry bytes | EndpointRecord `0x19`, EndpointAlias `0x04` (reversed labels), EndpointTombstone `0x05` `(endpoint_id, generation)`, EndpointByNamespace `0x1A` per §3.8.5 there; members learn of endpoint changes through RoutingGeneration and the SEAM-11 §3.26 event stream (§3.4.5), not an outbox; the LB adapter names a namespace endpoint as `(EndpointId, EndpointGeneration)`, never `EndpointRef` (which SEAM-12 §3.3 defines as `ListenerRef`); ports |
+| SEAM-13 ID | Service identities | TiKV/PD/CP-019 mTLS, continuation-token root as ring purpose `cp019-token-root` (§3.19 there; OD-MD-18), infra authority signing key |
+| SEAM-14 AUZ | Policy record bytes here (AUZ owns the logical schemas, OD-AUZ-17) | Guard keys of §3.12 there mapped to MD keys by §3.8 (`NsPolicy`/`BucketPolicy` stripes, OD-AUZ-06 deferring to OD-MD-07; `Folder` = FolderSecurity; `Credential` = S3Credential; `Principal`/`Tenant`/`System` per OD-MD-24); administrative families Principal `0x04`, PrincipalByLoginName `0x05`, RoleBinding `0x06`, AccountMapping `0x0C`, ProviderInstance `0x0E`, Role `0x0F`, Group/GroupMembership/LocalCredential/ApiKey/CredentialReset/Session/CredentialHashIndex/LoginTransaction `0x23`-`0x2A` (OD-AUZ-15); namespace families IdentityMapping `0x07` (subject rows keyed `(subject_kind, subject_id)` and `0xFF` SID lookup rows; the external-identity key stays in `0x0C`), NamespaceMembership `0x42`, NamespaceRoleBinding `0x43`, DestinationGrant `0x44`; descriptors (`DescriptorId` `0x00D7`), S3 credentials; LB adapter `LookupCredential` served by the `CredentialAuthority` (OD-AUZ-01 (d), OD-MD-12; `derive` takes plain access key ID, date and region, and its `DerivedSigningKey` fills `CredentialAnswer`) and `ReadPolicyState` (§3.8 there, OD-MD-23); `PolicyGuardKey`/`PolicyGuardSet` named through `nv-stx-types` (OD-MD-25 (a)); CP-018 emits `object.acl-changed` |
+| SEAM-15 KEY | Key references in records; metadata-value keys | `key_ref` and SupersedingEnvelope `key_ref` as `KeyRef v1`; `encryption_hierarchy_ref` = `KeyHierarchyId` (`0x0064`); `dedup_secret_ref` = `KeyId` of the `fingerprint` lineage; envelope semantics; metadata key hierarchy |
+| SEAM-16 EXT | ScopedCatalog consumers | Bindings (`BindingGeneration`), receipts, jobs, binding state, MutationProposal, PluginPackage records, FP-01..FP-04 provider traits (OD-MD-19); `CatalogCursor` = `token_kind` 7; the version-level `ReleaseState` (§3.16.3 there) in the ProcessingState release row (§3.6.7) and in `object.release-changed`; DestinationGrant family `0x44`; `binding.changed` emitted by EXT; no callbacks in transactions |
+| SEAM-17 MGT | Routes over MD | `S/metadata/*`, `N/reclamation-status`, `/v1/search` route (body schema `search.v1` owned here, OD-MD-19), `N/objects/resolve`, idempotency semantics, CP-023 dispatch from the host router; management cursors are `token_kind` 5 SEAM-17 payloads |
+| SEAM-18 TEL | Metrics and audit | `nvstx_md_*` metrics as `owner_seam = SEAM-03` rows of `schemas/telemetry/metrics.v1.yaml` (§3.11 there; no per-seam file), `audit.required` outbox events, causal trace IDs; audit families namespace `0x90`-`0x93`, infrastructure `0x12`-`0x15`, administrative `0x20`-`0x22` as requested in SEAM-18 §13 (OD-TEL-04); mandatory consumer `audit-sealer` (CP-006 export reads R1 batches, not the outbox); TelemetryAssignment `0x11` keyed by the 16-byte `ShardId` and holding the `ProducerId` mapping (OD-TEL-20); outbox event-class names are registered here; the LB adapter's `AppendMeterCheckpoint` carries `producer_id` as the `nv-stx-types` `ProducerId` and `producer_kind` as the `u8` SEAM-18 §3.18 `ProducerKind` code (must be 1, `LbRelay`), with no `nv-stx-metadata` → `nv-stx-telemetry` edge (§3.2) |
+| SEAM-19 DEP | TiKV/PD processes; the CP-019 broker socket path | Data directories, presets, startup order (time preflight), upgrades; `/run/nv-stx/mdbroker/broker.sock` with group `nvstx-mdadmin` for nv-stx-agent and `nvstx-cp023` (§3.9 there; SEAM-12 0x0026) |
+| SEAM-20 ERR | Error codes | `MD_*` codes, kinds and retry classes in `schemas/errors/md.v1.toml` (§3.4, §3.6 there) with renderings derived by §3.20/§3.21; `MD_VALUE_MALFORMED` (`integrity_failure`, `no`) to be registered; relative deadlines and TTLs only (INV-ERR-19) |
+| SEAM-21 ADM | Quota record bytes here | Reservations, grants, usage shards, backpressure; BudgetGrant kinds `0x00`-`0x04` with zero-when-absent `tenant_id`/`namespace_id`/`user_id` per kind (§3.4.2, OD-ADM-10); bucket limits as BucketConfigDocument `config_kind` `0x0100`; LB adapter `LookupLimits` (SEAM-08 C2 method 6; local `QuotaScopeRef`, `u16` dimension codes and record-body-encoded `LimitTerms`, which nv-stx-lb converts to SEAM-21 types; no `nv-stx-metadata` → `nv-stx-admission` edge) and the `limits.changed` invalidation (§3.11 there) |
+| SEAM-22 KMS | Independence | KMS state never in the storage TiKV/PD |
+| SEAM-23 CON | Independence | Console stores no MD data and never polls TiKV |
+| SEAM-24 BAK | Snapshot leases, outbox, barrier, export/import, staging | BackupRecord family (`0xB0` kinds `0x05` and `0x0B` with the `sub:u64` suffix), `touched_keys` in outbox events, `retiring_since_ts` on RecordDirectory (OD-BAK-07 (a)), protective hold, epoch advance; checkpoint reads return the §3.7.4 families as `(family, tuple, value bytes with header)` for SnapshotPart (§3.10.3 there), export reads logical objects only (§3.16 there); barrier formats frozen at M0; `BackupReader` lease maximum (OD-BAK-12); TiKV backup/restore path stage (OD-BAK-22); promotion order of §3.15.1; repositories live only in `0xB0`; `Restoring` entered at promotion and `Unavailable` → `Restoring` for DR targets (OD-BAK-13); `RestoreId` `0x0083`; restore handles are `token_kind` 4 SEAM-24 payloads |
+| SEAM-25 BIL | Administrative-domain billing families | Usage ledger, metering evidence from outbox; LB adapter `AppendMeterCheckpoint` checked against the `LbRelay` `ProducerId` of the peer's node (OD-BIL-02, OD-MD-22, INV-BIL-30); `class_filter` consumer `cp023.metering`, `max_evidence_version` and `ScopePurpose::MeteringReconcile` (OD-BIL-11); `count_bucket_versions` under `MeteringReconcile` for the `storage.versions` baseline (OD-MD-26, paired with SEAM-25 OD-BIL-23, both default (a)); `schema_id` high byte = seam number (OD-BIL-12); outbox headroom for capacity-reducing work (OD-BIL-08) |
+| SEAM-26 NVP | Conditional infrastructure family | PlatformResourceOwnership `0x10` reserved pending OD-NVP-01, including the `0xFF00`-`0xFFFF` registry-metadata kinds (`0xFF01` OwnerCatalogEntry); values `ResourceOwnershipRecord`/`OwnerRecord` as MD protobuf mirrors with `schema_id` `0x1A01`/`0x1A02` (high byte `0x1A` = seam 26, §3.5); no namespace database for adapters |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-MD-01 | MVP §4 and COV API-C06/C1 say `MetadataAuthority`; MVP §20 and COV API-B07 say `MetadataBackend`/`ScopedCatalog`. Which names? | (a) one trait `MetadataAuthority`, `MetadataBackend` = provider contract-family ID, `ScopedCatalog` = plugin facade; (b) two traits | (a) | M0 freeze (C1 handoff) |
+| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a) pin upstream Rust client and maintain a vendored fork; (b) other-language client behind FFI; (c) revise the database decision | (a), with the M0 support/maintenance record; no extra daemon | M0 |
+| OD-MD-03 | Value body encoding | protobuf (prost, no maps) / deterministic CBOR / custom TLV | protobuf, aligned with SEAM-08 | M0 |
+| OD-MD-04 | Internal generation identity shape (SEAM-02) | `inv_u64(per-key seq) + uid128` / uid only / TiKV timestamp | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): the version key ends in the 16-byte `InternalGenerationId` (MVP §6 L474 unchanged) and newest-first order comes from the MD ordering index ObjectVersionOrder `0x19` keyed by `inv_u64(VersionSeq)` | M0 with SEAM-02 |
+| OD-MD-05 | Public S3 versionId mapping | Reversible encoding of the generation with `null` via `ObjectHead.null_version` / separate alias index | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): `PublicVersionId` is SEAM-02's (`1` + base32 of the generation), decoded for one point read on `0x11`; no alias index | M0 with SEAM-07 |
+| OD-MD-06 | Outbox commit order | Per-partition counter in the same transaction / a qualified commit-timestamp facility of the pinned stack | Counter in M1; evaluate commit-timestamp facility in M0 only if it needs no TiDB/TiCDC daemon | M0 |
+| OD-MD-07 | Write-skew guard mechanism for the SEAM-14 §3.12 guard keys (SEAM-14 OD-AUZ-06 defers the mechanism and K to this OD) | Striped lock keys / single generation key per bucket / pessimistic read locks | Stripes, S = K = 16, benchmark S in M1. `NsPolicy` is striped by SEAM-14 itself; the one logical `BucketPolicy` generation per bucket is stored as S physical stripes, because a single key would serialize every publication in a bucket while [ARCH] coordination must be scoped narrowly and benchmarked, not serialized on one key (MVP §6 L498); `Folder` and `Credential` guards are their single records (write-set entries) until the M1 benchmark shows contention | M1 benchmark |
+| OD-MD-08 | TiKV API/keyspace mode (whether and how the pinned client/server keyspace facility is used; qualify in M0) | (a) no keyspace; (b) one keyspace for all nv-stx records; (c) keyspace per domain class; (d) keyspace per namespace, which the architecture permits only as partitioning, never as an authorization boundary, with per-keyspace GC only where the pinned client/server qualifies it (MVP §6 L387, L403) | (a) or (b) per pinned client support: (d) adds per-namespace keyspace lifecycle work (any per-keyspace cost is measured in M0, not assumed) and no isolation gain, because the broker enforces isolation regardless | M0 |
+| OD-MD-09 | How the CP-023 provider process (outside the nv-stx-agent host failure boundary, CPD §1 L45) and the agent's metadata-backed routes reach CP-019 | (a) authenticated RPC to the broker in nv-stx-storage; (b) a CP-019 client library linked into the CP-023 provider process with its own TiKV credentials. Loading CP-019 into the host process is excluded by CPD §1 L45 | (a); keeps TiKV credentials in one service class and the host bootable without TiKV. The broker protocol (the `InfraCatalog`/`AdminDomain`/metadata-health messages, their schema and framing) is this seam's, carried on SEAM-12 `storage.broker.local` (0x0026, OD-NET-23 (a); a remote listener is appended there when cards without the storage role need it) and never on `nvrpc/1` (SEAM-08 OD-RPC-18 default (b)). Its client types live in `nv-stx-metadata`, which nv-stx-agent links (SEAM-01 §3.6), and its schema and framing are fixed with this decision at M0 | M0 |
+| OD-MD-10 | Explicit read-lease policy during quorum loss (MVP §6 L500) | None / bounded read lease for authorization state | None in M1 (fail closed) | M2 |
+| OD-MD-11 | More than one TiKV/PD deployment per cluster | One / namespace-to-deployment binding | One in M1; every record carries the one deployment's `md_deployment_id` (SEAM-02 `MetadataDeploymentId` `0x002C`) | M3 |
+| OD-MD-12 | How nv-stx-lb gets SigV4 verification material (SEAM-14 OD-AUZ-01) | (a) adapter `LookupCredential { endpoint: EndpointId, endpoint_generation, access_key_id, date, region }` (date ASCII yyyymmdd, region ASCII ≤ 32 bytes: plain values with SEAM-07 §3.6.4 bounds) returning a `CredentialAnswer` with exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields, computed by the SEAM-14 `CredentialAuthority` beside the broker (OD-AUZ-01 (d)) and mapped into the grant by nv-stx-lb; (b) the first-draft `LookupCredential { endpoint, access_key_id }` returning verification material (a date-scoped key cannot be derived without date and region, so the secret would reach nv-stx-lb, against MVP §12 L874); (c) pushed provisioning to LB members | (a), with the LB's bounded generation-checked cache per (namespace, akid, date, region) (SEAM-14 §3.8); C2 method ID 4 (SEAM-08 §3.20) | M0 with SEAM-14, SEAM-07, SEAM-08 |
+| OD-MD-13 | Restore staging representation | `0x31` staging domain + promotion / restore into a new namespace ID | `0x31` (ownership retained per MVP §6 L466) | M1 with SEAM-24 (initial backup/restore is an M1 deliverable, MVP §21 L1571) |
+| OD-MD-14 | Where nv-stx-verifier keeps its state | Own store / MD infrastructure domain | Own store (avoids circular dependency on TiKV admission); MD stores references only | M0 with SEAM-13 |
+| OD-MD-15 | Rich-metadata page size and protected-blob threshold | 16/64 KiB | 64 KiB pages; larger via SEAM-04 protected records | M1 |
+| OD-MD-16 | Lease clock | PD TSO physical part / wall clock under time policy | PD TSO physical part with conservative margins; qualify in M0 | M0 |
+| OD-MD-17 | Value CRC32C on top of TiKV checksums | keep / drop | Keep (catches broker serialization and memory faults cheaply) | M0 |
+| OD-MD-18 | Continuation-token key custody | CP-019 service credential root + HKDF / KMS key | Service credential root (raw profile must not need KMS): the per-namespace key is HKDF-derived from the SEAM-13 §3.19 ring purpose `cp019-token-root`, delivered only to the CP-019 identity, and named by the SEAM-02 envelope's `sealing_key_id` (SEAM-02 OD-DM-08 (a)) | M0 with SEAM-13 |
+| OD-MD-19 | No seam explicitly owns the `POST /v1/search` query/keyset-paging/explain contract or the FP-01..FP-04 provider families (ADMIN §9.2 L279; §9.6 L350-L354; COV §2 L41); the architecture records them only as routes and extension points | (a) MD owns the search body contract and the snapshot/changefeed/catalog primitives, MGT the routes, EXT the FP provider traits; (b) a new search/retrieval seam; (c) MGT owns the search body | (a), as written in §1 and §3.11; revisit (b) when FF-004/FF-012 start | M0 freeze, with SEAM-16 and SEAM-17 |
+| OD-MD-20 | MVP §6 L477 still keys the "Chunk directory" by `(security-domain, strong-content-digest, encoding-version)`, while MVP §23 L1764 recommends a mandatory record directory keyed by record ID plus an optional CP-009 fingerprint index before the CP-019 schema freeze | (a) adopt the §23 split (`0x22` RecordDirectory + optional `0x21` FingerprintIndex) and have the architecture owner update the §6 table in the same change (MVP §4 L349); (b) keep the digest-keyed directory | (a); this document already uses it, so the freeze is blocked until the §6 table is updated | M0 freeze |
+| OD-MD-21 | fsp01 development: TiKV/PD data on the root ext4 filesystem of the 128 GB boot NVMe, or a dedicated partition/filesystem on it (the eMMC is unused and slow) | (a) root ext4 directory with a disk-space guard; (b) a separate partition, which needs repartitioning the boot device (operator approval; no BFB reinstall without the operator's go) | (a) for DEV-0 with a free-space floor alarm; (b) only if M0 qualification shows a filesystem requirement | M0 |
+| OD-MD-22 | Write-only meter checkpoint on the nv-stx-lb adapter (SEAM-25 OD-BIL-02) | (a) add `AppendMeterCheckpoint { namespace, producer_id, producer_kind, producer_index, boot_epoch, seq, parts }` (SEAM-18 `ProducerId` from `nv-stx-types`; `producer_kind` is the `u8` SEAM-18 `ProducerKind` code, 1 = `LbRelay`, §3.2) to the closed set, bounded by the 1 MiB / 256-key transaction limit and scoped by ServiceAssignment and the peer's `LbRelay` producer identity; (b) keep the adapter read-only and relay through nv-stx-storage | (a); read-only is [PROPOSED], MVP §12 L880 forbids only raw credentials and arbitrary queries | M0 with SEAM-25, SEAM-08 |
+| OD-MD-23 | How nv-stx-lb reads the guard values and bucket context its CP-018 evaluation needs (SEAM-14 §3.8 `PolicyState`) | (a) `ReadPolicyState` in the closed set: a fixed-shape point read of ≤ 32 SEAM-14 guard keys plus the bucket's catalog entry and record, scoped by the endpoint's namespace, at one read timestamp; (b) no LB read: the LB evaluates without guard values and nv-stx-storage alone rechecks at publication and read authority; (c) a general metadata read on C2 (excluded by MVP §12 L880) | (a): it keeps "no arbitrary query interface" (MVP §12 L880) and lets the LB deny early; SEAM-14 references this OD with the same default; carried as SEAM-08 C2 method 8 (feature bit 15 `meta.policy-state`); the guard-key type home is OD-MD-25 | M0 with SEAM-14, SEAM-08 |
+| OD-MD-24 | How a namespace-scope publication guards the SEAM-14 cross-domain guard kinds `Principal(p)`, `Tenant(t)` and `System`, whose generations live in the administrative domain while a transaction has exactly one scope (§3.3) | (a) a namespace-domain mirror row per kind (PolicyStripe `0x05` `scope_kind` `0x03` Principal with `scope_id` = `principal_id`, `0x04` Tenant, `0x05` System with zero `scope_id`), written by the two-step fenced protocol (§3.13) into every namespace where the principal or tenant is active, with the change taking effect in a namespace only once its mirror commits; (b) read the administrative generation at the transaction's start timestamp and recheck after commit (a snapshot read, which MVP §6 L498 calls insufficient); (c) allow administrative and namespace scopes in one transaction | (a); (b) contradicts [ARCH] MVP §6 L498, and (c) breaks the one-scope rule. Decided jointly with SEAM-14 §3.12 | M0 with SEAM-14 |
+| OD-MD-25 | How `nv-stx-metadata` (L2) names SEAM-14's `PolicyGuardKey` and `PolicyGuardSet` (in `Guard::PolicyGuards`, §3.8, and in `ReadPolicyState`/`PolicyStateAnswer`, §3.16) without a same-layer edge to `nv-stx-auth`, which SEAM-01 §3.3 does not list | (a) SEAM-02 declares both types in `nv-stx-types` with their DM-CBE encoding; SEAM-14 keeps the guard kinds, stripe function, digest and semantics, and `nv-stx-auth::guard` re-exports the types (as SEAM-16 OD-EXT-02 (a) and SEAM-01 OD-WS-20 (b) do for their types). (b) `nv-stx-metadata` takes guard keys as SEAM-14 DM-CBE bytes and decodes kind and identifiers itself for the §3.8 key mapping. (c) a field-for-field mirror type in `nv-stx-metadata`, converted by the kernel and nv-stx-lb | (a): one declaration and one DM-CBE encoding for the value that the evaluator emits, the kernel hands to the publication guard, nv-stx-lb sends on C2 method 8 and the capability digest covers (SEAM-14 §3.12). It adds no crate edge (SEAM-01 §3.3 meets a type-only need through `nv-stx-types` or a plain input struct). (b) and (c) duplicate SEAM-14's codec or type inside MD | M0 with SEAM-14, SEAM-02, SEAM-01 |
+| OD-MD-26 | Per-bucket version and delete-marker count for CP-023 metering baselines (SEAM-25 OD-BIL-23). ADM keeps no counter that includes delete markers (SEAM-21 `object_count` is opt-in and excludes them, OD-ADM-13), so the `storage.versions` opening level at metering enable, and at the SEAM-25 OD-BIL-24 rebaseline, needs a broker count, while `MeteringReconcile` otherwise reads only `0x61`/`0x63` | (a) `MetadataAuthority::count_bucket_versions(scope, lease, bucket) -> BucketVersionCount { bucket_id, snapshot_ts, versions, delete_markers }`, allowed only under `ScopePurpose::MeteringReconcile`: a whole-bucket count of ObjectVersionOrder `0x19` entries by `kind` at the lease timestamp, in successive reads of ≤ 10,000 examined keys, counts only and never keys (§3.3, §3.7, §3.23); (b) no MD count: SEAM-21 adds a non-opt-in stock dimension (SEAM-25 OD-BIL-23 (b)) and `MeteringReconcile` stays `0x61`/`0x63` only; (c) as (a) but resumable across calls through a sealed cursor, which needs a new SEAM-02 §3.14 `token_kind` | (a), matching SEAM-25 OD-BIL-23 (a): no new per-commit counter, a bounded count is an [ARCH] broker operation (MVP §6 L387), and no key leaves the broker (ADMIN §2 L87). Choose (c) only if M1 measurement shows that one call cannot count the largest qualified bucket within its deadline. If SEAM-25 closes OD-BIL-23 as (b), this OD closes as (b) and the operation is removed in the same change | M0 (with SEAM-25, SEAM-21); count duration measured in M1 |
+
+## 13 Change protocol
+
+When this seam changes, the following change together in one commit or pull request (router skill `nv-stx-seams`, guarding skill `.claude/skills/nv-stx-seam-metadata-store/SKILL.md`):
+
+1. This document: bump **Version**, add a Changelog line, update affected INV/CT/OD rows (IDs are append-only; retired IDs are marked "Retired").
+2. `crates/nv-stx-metadata/`: `SEAM_VERSION`, `key.rs`, `value.rs`, `records/`, trait files.
+3. `schemas/records/md/` (`key-layout.v1.toml`, `value-header.v1.md`, `search.v1.schema.json`, `*.proto`, `golden/`), `schemas/rpc/md-lb-adapter.v1.proto`, `schemas/errors/md.v1.toml`, and the `nvstx_md_*` rows (`owner_seam = SEAM-03`) of SEAM-18's `schemas/telemetry/metrics.v1.yaml`.
+4. `providers/cp-019-tikv-metadata/` and every enforcement point carrying `// SEAM-03 INV-MD-NN:` comments (find them with `grep -rn "SEAM-03"`).
+5. Neighbour seam documents when a family they own semantically changes (LK, AUZ, ADM, BAK, BIL, EXT, TOP, NET, NVP, PF, TEL, DM profiles), and SEAM-02 when an identity encoding, lifecycle enum or the token envelope changes. A neighbour-owned body stored verbatim (SEAM-04 page and stripe bodies) changes only with that neighbour's format version. Every new namespace-domain family also needs a SEAM-24 §3.7.4 row (backed up or not, and its restore treatment) in the same change, because SEAM-24 excludes an unlisted family; every new `schema_id` needs a `key-layout.v1.toml` row (§3.5); a change to the LB adapter's closed set also changes SEAM-08 §3.20 (C2 method IDs).
+6. Real consumers rerun: CT-MD tests at the levels listed, plus the reference consumers named in [ARCH] DEV-3 (contract changes rerun real consumers, PDE §7 L148); CP-007/CP-008 and the S3, metadata, protection and native-adapter conformance suites are explicit regression consumers once they exist, and each change records its modified files, tests and dependent consumers in the versioned verification manifest [ARCH] (MVP §18 L1270).
+7. [ARCH] Changes to §4-level contract decisions also update the architecture plan and affected companion contracts in the same change (MVP §4 L349). This seam document does not edit `PLANS/architecture/*.md`; it records the need in Open decisions until the architecture owner makes that edit.
+
+## 14 Source trace
+
+| Requirement or statement | Citation |
+|---|---|
+| CP-019 supplies the namespace-enforcing TiKV/PD adapter, ordered queries, typed indexes and transactions; kernel coordinates without duplicating | MVP §6 L383 |
+| TiKV transactional KV with PD, no TiDB/TiFlash; shared deployment; no per-namespace DB/PD | MVP §6 L385 |
+| Scope from verified authority; central key codec; bounds; reject cross-namespace; broker-only requests; keyspaces are partitioning | MVP §6 L387 |
+| Shared media encryption is infrastructure only | MVP §6 L389 |
+| Resource and isolation gate; reject load rather than move off-DPU | MVP §6 L391-L393 |
+| Pin client/TiKV/PD in M0; M1 and M3 qualification | MVP §6 L395 |
+| TiKV TCP/gRPC exception | MVP §6 L397 |
+| MVCC GC coordination owned by CP-019; protocol rules; metrics | MVP §6 L401-L407; CHECK H1 L54-L58 |
+| Namespace contract, nonrecycled IDs, ownership everywhere | MVP §6 L411-L413 |
+| Infrastructure catalog contents and availability rules | MVP §6 L424-L426 |
+| Scoped backup/export/restore; shared snapshots privileged | MVP §6 L434 |
+| Trusted engine caches never exposed | MVP §6 L440 |
+| Endpoint registry; namespace-local bucket names; replay protection | MVP §6 L446-L450 |
+| Quota reservations and fenced grants | MVP §6 L458; ADMIN §6 L214 |
+| Namespace lifecycle and restore | MVP §6 L464-L466 |
+| Key layout table | MVP §6 L470-L488 |
+| Exact key encoding, range sharding | MVP §6 L492 |
+| Fresh internal generation per publication | MVP §6 L494 |
+| Small publication transaction; staged manifests | MVP §6 L496 |
+| Write-skew guards | MVP §6 L498 |
+| Database authoritative; read-after-write; quorum loss | MVP §6 L500 |
+| `MetadataAuthority` and `FreshnessProvider` baseline | MVP §4 L325, L329 |
+| Trusted request context; unknown required capability rejected | MVP §4 L333 |
+| Versioned formats; never read missing metadata as none | MVP §4 L339 |
+| DB contract independent of TiKV location; metadata-at-rest encryption rule | MVP §4 L341 |
+| LIST semantics, tokens, CP-002 snapshot inventory | MVP §7 L520 |
+| `/v1/search`, typed indexes, authorization recheck | MVP §7 L524; ADMIN §9.2 L279, L289 |
+| Exact object names; same-namespace COPY reuse | MVP §7 L528 |
+| Retention beside version; destructive paths | MVP §7 L550 |
+| Lock identity and authority | MVP §7 L562-L572 |
+| Publication under CP-019 guards; crash states | MVP §9 L596, L601 |
+| GC, reuse pins, retiring handshake | MVP §10 L746-L752 |
+| Metadata quorum counts and voter placement | MVP §3 L168; §11 L762-L806 |
+| Statelessness of nv-stx-lb; group desired state in catalog | MVP §12 L852-L856 |
+| LB metadata adapter and hint rules | MVP §12 L880-L886 |
+| Metadata quorum loss is not a fallback trigger | MVP §12 L969 |
+| Membership and placement generations in quorum state | MVP §12 L973 |
+| Delimiter listing and token binding | MVP §13 L993 |
+| Outbox, ordering, barrier, restore staging, protective hold | MVP §14 L1005-L1013 |
+| Billing records in administrative domains | MVP §15 L1065-L1067 |
+| No TiKV mutation per I/O; no polling | MVP §16 L1137, L1163 |
+| Metadata replica restore via supported process | MVP §17 L1203 |
+| Performance targets and scale | MVP §18 L1248, L1264 |
+| Broker rejection tests; isolation tests; test 32 | MVP §18 L1295-L1339 |
+| Host independence from CP-019/TiKV; journal limits | MVP §20 L1418; ADMIN §1.1 L21, L36, L42 |
+| `MetadataBackend`/`ScopedCatalog`; reject raw DB APIs | MVP §20 L1493, L1503 |
+| Record directory versus optional fingerprint index | MVP §23 L1764 |
+| Metadata/index backend provider contract | MKT §9 L425, L432 |
+| Outbox envelope and job states | MKT §10 L497-L499 |
+| Binding state API | MKT §9 L406 |
+| CP-019 workstream definition | CPD §4 L159 |
+| No direct DB control plane; no DB edits | PDE §1 L15; §6 L131; §7 L153 |
+| Confidential metadata authority and freshness | CONF §1.3 L66-L74; §5.3 L206-L212 |
+| Coherent snapshot plus changefeed frontier | FPC §4.1 L62-L64 |
+| API coverage for metadata and MVCC | COV §2 L39; §4 L119 |
+| Host uses ordinary host state, not XFS/TiKV; no external metadata DB; all on BlueField | MVP §1 L14; §3 L80; §22 L1606 |
+| Shared TiKV contents; PD on approved DPUs; roles movable without changing the authority | MVP §3 L167-L168, L218 |
+| Development cards run real on-card TiKV/PD in single-member groups; no extra processes as voters | MVP §3 L222, L230, L232, L254 |
+| Joint loss of a combined DPU's roles and metadata members | MVP §3 L236; §18 L1317 |
+| Service identity bound to device and namespace/role at metadata requests | MVP §3 L268 |
+| Scoped proposals, no raw database authority | MVP §4 L318; §20 L1503 |
+| FreshnessProvider hooks and baseline | MVP §4 L329, L341 |
+| Confidential layer shares no keys/data/indexes/caches/recovery state | MVP §4 L347; CONF §8 L326-L335 |
+| Shared DB files never exposed through segment access | MVP §5 L359 |
+| Gate failure is an explicit revision, no RocksDB/Raft fallback | MVP §6 L393 |
+| Namespace-local bucket names; identity hierarchy | MVP §6 L446; §1 L40 |
+| GC, staged leases and reachability form one recovery protocol | MVP §6 L496 |
+| Listing contract, DeleteObjects | MVP §7 L511-L512, L522 |
+| Rich metadata storage and PATCH | MVP §7 L526; ADMIN §9.2 L278 |
+| Rebuild/backup preserve retention, holds, lock-policy generations | MVP §7 L556 |
+| No application object/folder limit; MD limits are never object limits | MVP §8 L576-L582 |
+| 4+2 acknowledgement needs metadata publication; EC layout persistence | MVP §11 L770, L772 |
+| One-rack-tolerant metadata/PD topology | MVP §11 L799 |
+| Independent database snapshots preserved | MVP §11 L812 |
+| Telemetry assignments in the management authority | MVP §12 L824; §16 L1145 |
+| Local scheduling; metadata operations on a healthy metadata path | MVP §12 L898, L965 |
+| Placement aggregates and metadata/PD placement view | MVP §16 L1116, L1123 |
+| Compaction/repair ordering before reclamation; PD-loss runbooks | MVP §10 L752; §17 L1199-L1208 |
+| Batched metadata lookup benchmark; bounded lookups for huge manifests | MVP §18 L1233, L1307 |
+| Regression consumers and verification manifest | MVP §18 L1270 |
+| Core S3 and typed search independent of bucket packages | MVP §20 L1483; CPD §3 L105 |
+| CP-023 outside the host failure boundary | CPD §1 L45; §5 L234 |
+| Identity binding tuple | ADMIN §3.1 L116 |
+| Secret references, destinations, schedules | ADMIN §9.2 L284-L286 |
+| Separate bounded management queues | ADMIN §8 L256 |
+| `/v1/recovery` without quorum | ADMIN §9.4 L320-L322 |
+| Job coordinator and queues; checkpoints in binding records | MKT §3 L118; §9 L346; §16 L714 |
+| Evidence states and release decision | MKT §7 L259; §6 L226 |
+| One schema engine, no configuration database | MKT §9 L312; PCFG §1 L13; §3 L60 |
+| Rolling upgrades with quorum checks | DIST §5 L138 |
+| Search body ownership gap; FP families | ADMIN §9.2 L279; §9.6 L350-L354; COV §2 L41 (OD-MD-19) |
+| Version key ends in the internal generation; version listing order | MVP §6 L474; SEAM-02 OD-DM-15 |
+| Same-provider rewrap without rewriting object data (SupersedingEnvelope) | MVP §10 L643 |
+| EC layout persistence and conversion (StripeDescriptor) | MVP §11 L770-L772 |
+| Namespace-owned allocation descriptors (Allocation) | MVP §5 L357, L361 |
+| Restore/DR promotion advance the fencing epoch (NamespaceFence) | MVP §14 L1013; §7 L572 |
+| Persisted quorum-backed time policy and expiry blocking (time records) | MVP §7 L552 |
+| LB adapter forbids raw credentials and arbitrary queries only | MVP §12 L880 |
+| No raw client secret key is distributed (LookupCredential) | MVP §12 L874 |
+| Processing release state lives in the processing-state record (version release row) | MVP §6 L484; MKT §6 L226 |
+| Endpoint registry binds aliases to immutable IDs; retired generations tombstoned | MVP §6 L446, L464 |
+| Cluster routing state: nodes, approved volumes, placement, compatibility (topology families) | MVP §6 L488; §11 L776, L791; §12 L973 |
+| Destination grants persist through CP-019 | MKT §16 L712; MKT §4 L151 |
+| No shared chunks or keys in a namespace export | CONF §15.3 L633 |
+| Key versions retained while backups depend on them (`0xB0` kind `0x0B`) | MVP §10 L680 |
+| Event triggers `object.deleted` / `object.retention-changed` | MKT §6 L209 |
+
+## Changelog
+
+- 0.1, 31 October 2026: initial draft for the M0 freeze.
+- 0.1, 31 October 2026 (verification pass, same version): citations re-checked against the architecture; CP-023 placed outside the agent process (CPD §1 L45) and OD-MD-09 options corrected; WriterLock states aligned with SEAM-06 (`RecoveryBlocked`); safe-point bound made strict and the administrative-domain claim retagged [PROPOSED]; placement-hint failure semantics corrected; FreshnessProvider hook placement, EC layout, identity binding, PluginPackage, TelemetryAssignment and WriterLockStateIndex added; stage table corrected (initial backup/restore in M1, fsp01 limits); security-descriptor and routing-hint value layouts added; INV-MD-51..58, CT-MD-46..54 and OD-MD-19..21 appended.
+- 0.1 31 October 2026: cross-seam audit fixes (same version). Continuation token is now the SEAM-02 §3.14 envelope (`token_kind` 1, 6 and requested 7) carrying an MD payload whose fingerprint excludes `start-after`; own sealing layout and `management-collection` removed; key from SEAM-13 ring `cp019-token-root`. Version keys use the 16-byte `InternalGenerationId`; ObjectVersionOrder `0x19` added; `VersionSeq`, `PublicVersionId`, `CommitId` adopted; OD-MD-04/05 closed. ManifestPage stores the SEAM-04 page body verbatim (≤ 32 KiB, ≤ 509 entries) with `ManifestRootRef`. RecordDirectory uses 80-byte locators, the `ReprTag` triple, a stripe reference and `retiring_since_ts`; families `0x25`-`0x28` added. PublicationMarker keyed by `CommitId` with `Committed`/`Abandoned`; StagingLease value schema added (OD-IO-19 (a)). WriterLock, version protection and NamespaceFence `0x0F` follow SEAM-06; time records at infrastructure `0x16`-`0x18`. Profile families `0xC0`-`0xC2` and their references. Lifecycle enums and effects aligned with SEAM-02 §3.15. `resolve` returns `VersionRecordView`; `insert_namespace` replaces `allocate_namespace`. LB adapter: `LbReadPlan`, `ByteRange`, relative `ttl_ms`, `LookupLimits`, `AppendMeterCheckpoint` (OD-MD-22), `limits.changed`. Outbox: `object.release-changed`, `limits.changed`, emitters, `class_filter`, `touched_keys`, `audit-sealer`; audit families from SEAM-18 §13; `0xB0` `sub:u64`. Type names aligned (`RequestContext`, `BindingGeneration`, `MvccLeaseId`, `StagingLeaseId`, `OutboxEventId`, `PartNumber` u16, `KeyHierarchyId`, `owner_principal`); schema files renamed to `<name>.v1.<ext>`. CT-MD-04/12/17/31 updated; INV-MD-59..61, CT-MD-55..59 and OD-MD-22 appended. Family tags requested for DM profiles (`0x90`-`0x92`) and LK time records (infrastructure `0x12`-`0x14`) collided with SEAM-18's earlier audit requests and were allocated `0xC0`-`0xC2` and `0x16`-`0x18`.
+- 0.1 | 31 October 2026 | Cross-seam reconciliation: SEAM-02 kinds adopted (`0x0020`-`0x0022`, `MetadataDeploymentId` `0x002C`, topology kinds and `InstanceRef` for broker, lease and hint holders; outbox `id` in `oe_` text form; zero-when-absent field list, including BudgetGrant per kind for OD-ADM-10); `value_protection` codes `0x01` none / `0x02` sealed with `0x00` invalid and new `MD_VALUE_MALFORMED`; §6 error table uses SEAM-20 kinds, retry classes and renderings; endpoint families rebuilt to SEAM-12 §3.8.5 (`0x04` reversed-label alias, `0x05` tombstone by endpoint, new `0x19` EndpointRecord, `0x1A` EndpointByNamespace; `put_endpoint`/`retire_endpoint` take SEAM-12 types; infrastructure changes announced through RoutingGeneration and the SEAM-11 event stream); topology families `0x1B`-`0x20` for SEAM-11; guard catalogue takes the SEAM-14 `PolicyGuardSet` with per-kind key mapping (folder change bumps only its record; OD-MD-07 extended, OD-MD-24 added); AUZ families re-keyed and added (administrative `0x03`-`0x06`, `0x0C`, `0x0E`, `0x0F`, `0x23`-`0x2A`; namespace `0x42`-`0x44`); LB adapter: `LookupCredential` keyed by `(EndpointId, EndpointGeneration)` (no `EndpointRef`) with SigV4 date and region, returning a SEAM-07 `SigningKeyGrant` (OD-MD-12 changed, SEAM-14 OD-AUZ-01 (d)), `ReadPolicyState` (OD-MD-23 added), `ReadTimeState` (confirms SEAM-06 OD-LK-08), producer check by SEAM-18 `ProducerId`/`LbRelay`, `CandidateHolder.worker` = `InstanceRef`; version release row in ProcessingState `0x81`; emitter table, retired SEAM-05 labels and mandatory consumers without audit export; OutboxConsumer `max_evidence_version`, `ScopePurpose` with `MeteringReconcile`, OD-BIL-08 headroom, `schema_id` = seam-number high byte (OD-BIL-12) with one schema source per record; §3.21 backup reads return header-bearing value bytes for SEAM-24 §3.7.4 families and export reads logical objects only; promotion in SEAM-06 order; `backup_repository_ref` removed; `0xB0` kind `0x0B` suffix; `BackupReader` lease maximum per OD-BAK-12; barrier formats frozen at M0 and the TiKV backup path stage per OD-BAK-22; `config_kind` registry; TelemetryAssignment `shard_id` 16 bytes (OD-TEL-20); `0x10` conditional on OD-NVP-01 with `0xFF01`; IndexEntry tag split; metrics as SEAM-18 `metrics.v1.yaml` rows; consuming crates corrected for `plugins/`; citation order fixed; CT-MD-04/05/13/31/51/56 updated, CT-MD-60..64 appended; console and verifier names marked as product-owner decisions.
+- 0.1, 31 October 2026 (cross-seam adjudication): NamespaceOwnership and the NamespaceDescriptor mirror gain `suspension_reason` (SEAM-02 §3.15 `NamespaceSuspensionReason`: `operator`, `dr_fenced`). §3.20 adds the DR-fence transition and refuses `Suspended` → `Active` or `Restoring` while the reason is `dr_fenced` (SEAM-02 OD-DM-21); CT-MD-59 extended.
+- 0.1 | 31 October 2026 | Cross-seam adjudication, CP-019 LB adapter on C2. Changes:
+  - No same-layer edge leaves `nv-stx-metadata` (§3.2).
+  - `LookupCredential` takes plain `date`/`region` and returns the new `CredentialAnswer` (the SEAM-07 grant fields, mapped in nv-stx-lb).
+  - `TimeStateAnswer` returns the stored values with their §3.5 headers.
+  - `QuotaScopeRef` is defined locally and `LimitsAnswer` is plain-typed.
+  - `SubscribeInvalidations` returns `InvalidationDelivery`: `Batch { from, events, reached }` with a per-event `(partition, commit_order)`, or `ResetRequired { resume_from }`.
+  - C2 IDs recorded: `ReadPolicyState` 8, `ReadTimeState` 9.
+  - OD-MD-12, OD-MD-23 and CT-MD-60 updated.
+  - OD-MD-25 (guard-key type home, default `nv-stx-types`) and CT-MD-65 appended.
+- 0.1 | 31 October 2026 | Cross-seam adjudication (round 1, same version): added OD-MD-26 (paired with SEAM-25 OD-BIL-23, default (a); numbered 26 because OD-MD-25 went to the guard-key type home in the same round) and `MetadataAuthority::count_bucket_versions` / `BucketVersionCount` for the `storage.versions` baseline; the §3.3 `MeteringReconcile` comment and scope rule now allow exactly that operation; §1 crossing row, §3.7 rule, §3.23 limit row, §9 M0 row, CT-MD-61 and §11 SEAM-25 row updated. No ID renumbered; no new error code, family or token kind.
+- 0.1 | 31 October 2026 | Cross-seam adjudication with SEAM-06: class `namespace.fence-changed` added to the §3.6.6 registry, with an emitter row (SEAM-06; every NamespaceFence `0x0F` write; partition 0; payloads from SEAM-06 §3.18); the `lock.changed` row names `LockChangeEvent`; SEAM-06 added as the `bucket.config-changed` emitter for the Object Lock configuration (`ProtectionChangeEvent` kind `object_lock_config_changed`); §11 SEAM-06 and SEAM-07 rows aligned
+- 0.1 | 31 October 2026 | Cross-seam adjudication (no ID renumbered): §3.5 states the `schema_id` high byte as the seam number in binary (the SEAM-20 domain byte, not the SEAM-02 §3.16a struct-code spelling); SEAM-26 range `0x1A00`-`0x1AFF` with `0x1A01` PlatformResourceOwnership / `0x1A02` OwnerCatalogEntry recorded for family `0x10` (§3.4.5 row, §11 SEAM-26 row); codegen check rejects a high byte that is not a catalogued seam number.
+- 0.1 | 31 October 2026 | Cross-seam adjudication with SEAM-14 (IdentityMapping key): namespace `0x07` IdentityMapping re-keyed from the external-identity tuple to the SEAM-14 subject (`subject_kind:u8` `0x01` Principal / `0x02` Group, `subject_id:id128`), plus an `0xFF`, `sid:esc` SID lookup row (value `{subject_kind, subject_id, mapping_generation, state}`), written with the `NsPolicy` bump in one namespace transaction; the external-identity key lives only in administrative AccountMapping `0x0C`; §9 M0 row, §11 SEAM-14 row and CT-MD-04 updated.
+- 0.1 | 31 October 2026 | Cross-seam convergence round 1: namespace `suspension_reason` / `dr_fenced` mirrored (SEAM-02 OD-DM-21); CP-019 LB adapter typing on C2 (`CredentialAnswer`, stored-value `TimeStateAnswer`, local `QuotaScopeRef`, `InvalidationDelivery`, C2 IDs 8/9, OD-MD-25, CT-MD-65); `count_bucket_versions` under `MeteringReconcile` (OD-MD-26, SEAM-25 OD-BIL-23); `namespace.fence-changed` registered (SEAM-06); `schema_id` high byte in binary, SEAM-26 `0x1A01`/`0x1A02`; IdentityMapping `0x07` re-keyed by subject with SID lookup rows (SEAM-14); CP-019 broker hop on SEAM-12 `storage.broker.local` (0x0026), not `nvrpc/1` (SEAM-08 OD-RPC-18 (b), OD-MD-09 default text).
+- 0.1 | 31 October 2026 | Cross-seam convergence round 2 (IDs unchanged): SEAM-02 OD-DM-17 is now cited at its default (c), the per-kind allowlist, in the §3.7 `resolve` comment and rule, §3.18, the INV-MD-59 tag and the §11 SEAM-01 and SEAM-02 rows. The §11 SEAM-01 row no longer says that only `nv-stx-kernel` enables a mint feature: `nv-stx-verifier` and `nv-stx-console` hold `mint-ids` for their own kinds (SEAM-01 INV-WS-40; SEAM-02 INV-DM-32). The MD rule is unchanged: `nv-stx-metadata` and CP-019 enable no mint feature and return unminted `VersionRecordView`s that the kernel mints.
+- 0.1 | 31 October 2026 | Cross-seam adjudication (round 2; no ID renumbered or reused): §3.16 `AppendMeterCheckpoint.producer_kind` is a `u8`, the SEAM-18 §3.18 `ProducerKind` code (must be 1, `LbRelay`). It was formerly typed `ProducerKind`, which needed an undeclared `nv-stx-telemetry` dependency. `nv-stx-metadata` keeps only `nv-stx-types` and `nv-stx-errors`, with `seams-consumed = ["SEAM-02", "SEAM-20"]`. Updated: the §3.2 rule, the §3.16 rule, CT-MD-56, CT-MD-65, the §11 SEAM-18 row and the OD-MD-22 text. The wire is `uint32` in `md-lb-adapter.v1.proto`. SEAM-08 C2 method 7, SEAM-25 §3.10, SEAM-18 §3.18 and SEAM-01 §3.8 mirror this change.

@@ -1,0 +1,1782 @@
+# SEAM-22 nv-stx-kms key authority, state and recovery
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-22 / kms-service / KMS |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
+| nv-stx services and tools involved | **nv-stx-kms** (owner: the key authority on dedicated BF3/BF4 cards; serves `nvkms/1` to clients, `nvkms-peer/1` to its peers and `KmsAdmin` only over the local SCC from its card's nv-stx-agent (no administration listener); holds the state store, seal state, escrow, custody providers and the K1 audit stream). **nv-stx-storage** (main lease client through SEAM-15; source of `KeyRetentionClearance` through the kernel (SEAM-06); runs rewrap jobs and reports their progress; never holds roots). **nv-stx-lb** (lease client only for configured ingress key purposes, default none; never receives storage DEKs). **nv-stx-agent** with its built-in management host (on a KMS card: hardening preflight, supervision, the service control channel (SCC) that relays `KmsAdmin`, member-local routes for status and unseal shares; on the cluster-authority card: CP-023 dispatch of `S/key-providers`, `N/keys`, `N/key-policies`; renders the key-authority descriptor for clients; never holds key material and never depends on the KMS to run). **nv-stx-verifier** (admits KMS cards and members, issues `kms`-plane certificates and each member's `svc` leaf (role `kms`) used only as a `verifier.api` client, signs admission decisions the KMS checks at every grant, publishes the revocation feed the KMS ingests, receives peer evidence; holds no key-custody credential; never approves its own requester). **nv-stx-console** (distributes the signed KMS release; registers KMS cards; never relays unseal shares or recovery secrets and never receives keys). **Extension host and trusted providers** (CP-022 adapters are linked statically into nv-stx-kms only; CP-011, CP-009, CP-019, CP-005 consume keys only through SEAM-15 handles). **Isolated plugin workers** (no route to the KMS, no key, handle or lease). **nv-stxctl** (the `keys` command group, generated from the SEAM-17 routes plus the hand-written `keys unseal-share submit` and `keys officer receive-share` (SEAM-17 §3.24.2); it reaches KMS administration only through SEAM-17 management routes with the generated client: fleet status, member join/remove, officer share receipt and submission from a file descriptor or TTY, approvals, backups, recovery tests; never prints secrets). **nv-stx-plugin** and **pdk-mcp** (deploy a colocated development KMS only when a selected test needs it, hold the development officer share in the workstation session, run named KMS faults, strip secrets from bundles). Third parties: external HSM/KMS (optional custody behind CP-022), TPM (optional bootstrap), NVIDIA platform (secure boot, restricted host mode, BMC/RShim controls, SPDM evidence; DOCA crypto is not used by the KMS in M1), TiKV/PD (explicitly not a KMS dependency), independent backup destination for KMS bundles |
+| Owning crates | `crates/nv-stx-kms-core` (L4, `restricted(secret_memory)`: authority, hierarchy, lineages, policy and lease decisions, revocation, state store, consensus adapter and `nvkms-peer/1`, seal/escrow/unseal, bootstrap, custody trait `CustodyProvider`/`ProviderOperation`, admin handlers, approvals, destruction guards, backup/restore, audit, status); `services/nv-stx-kms` (binary: listeners, SCC client, configuration); `providers/cp-022-kms-adapters` (custody provider implementations, static into nv-stx-kms only; depends on `nv-stx-kms-core` through module `custody` only, the SEAM-01 §3.3 `layers.toml` `[kms-providers]` edge); module `crates/nv-stx-kms-proto/src/admin.rs` (`KmsAdmin` message types; crate owned by SEAM-15, module owned by this seam, OD-KMS-01) |
+| Consuming crates/services | `services/nv-stx-agent` (SCC relay, member-local routes, hardening preflight, status), `providers/cp-023-admin` (cluster key routes), `tools/nv-stxctl`, `crates/nv-stx-kms-client` (relies on the server obligations of §3.10), `services/nv-stx-storage`, `services/nv-stx-lb` (through SEAM-15), `services/nv-stx-verifier` (peer evidence, feed), `crates/nv-stx-kernel` (`keys` module; `KeyRetentionClearance` issue; `resources::audit` sealer and forwarder run for the K1 stream, §3.23), `crates/nv-stx-locks` (clearance types), `crates/nv-stx-backup` (key-version dependencies of data backups, SEAM-24), `crates/nv-stx-identity` (decision verification, `kms`-plane certificates), `crates/nv-stx-auth` (authorization assertions, roles), `crates/nv-stx-telemetry` (K1 audit envelope, `AuditBatch` v1 layout, metrics), `crates/nv-stx-config` (service config schema), `crates/nv-stx-topology` (voter placement), `crates/nv-stx-mgmt-api` (route types), `tools/nv-stx-plugin`, `tools/pdk-mcp`, `crates/nv-stx-testkit` |
+| Machine-readable schemas | `schemas/records/kms/families.v1.toml` (state-store family registry and key layouts), `schemas/records/kms/records.v1.md` (DM-CBE struct codes and fields of every record), `schemas/records/kms/contexts.v1.md` (`NXK1` wrap/seal/escrow/store contexts), `schemas/records/kms/escrow.v1.md` (`shamir-gf256-v1`), `schemas/records/kms/unseal-manifest.v1.md`, `schemas/records/kms/backup-bundle.v1.md`, `schemas/records/kms/fixtures/` (golden records, contexts, bundles), `schemas/rpc/kms/v1/admin.proto` (`KmsAdmin`), `schemas/rpc/kms/v1/peer.proto` (`nvkms-peer/1`), `schemas/rpc/kms/peer-features.toml`, `schemas/errors/kms.v1.toml` (SEAM-20 domain `0x16`), `schemas/telemetry/kms-audit-details.v1.json` (the `details_schema` of the KMS kinds), the `kms.*` rows (codes `0x0004xxxx`, `owner_seam = SEAM-22`) that this seam contributes to SEAM-18's `schemas/telemetry/audit-kinds.v1.yaml` (no per-seam kind file, SEAM-18 §3.6), `schemas/config/kms-service.v1.schema.json` (all to be created) |
+| Architecture sources | MVP header L6; §1 (L10, L26, L30, L40, L42, L48); §2 (L56); §3 (L80, L135-L145, L165, L169, L187, L218, L224-L236, L252, L258-L282); §4 (L290, L302, L326, L333, L339, L347, L349); §6 (L389, L411-L419, L428, L464); §7 (L545, L554, L556); §10 (L617, L631, L637-L657, L661-L743); §12 (L868); §14 (L1001-L1013); §15 (L1023, L1027, L1067, L1073, L1075); §16 (L1091, L1095, L1097, L1195); §17 (L1197-L1209); §18 (L1261, L1266, L1291, L1297, L1302, L1319-L1325, L1342, L1364); §19 (L1408); §20 (L1418, L1437, L1477, L1483, L1501); §21 (L1554-L1580); §22 (L1610, L1642-L1646); §23 (L1682, L1700, L1704). ADMIN L21, L46, L87, L150, L239, L315-L320, L336, L344. COV L46, L47, L54, L64, L91, L122, L140, L223, L228. CPD L25, L59, L61, L162, L178, L249, L250, L275. CONF L17, L38, L50, L54, L67, L163, L216-L227, L264-L282, L320, L326, L459-L460, L505. MKT L48, L84-L86, L125, L173, L244, L247, L392, L483-L485, L529, L549, L669, L681-L685, L735, L754, L760. PDE L31, L35, L58, L64, L68, L139-L155. DIST L51, L57. NVI L91, L99, L129. CHECK L9, L100, L139, L243-L248. FUTURE-FEATURES L205-L206. FUTURE-AI-DATA-CENTER-PLAN L195 |
+
+## 1 Purpose and boundary
+
+This seam is the **server side of `nv-stx-kms`**: what the key authority is, what it stores, how its members agree,
+how it is sealed and recovered, how it is administered and what it promises every client. SEAM-15 owns the client
+contract (`KeyProvider`) and the `nvkms/1` wire format; this seam owns the implementation behind the wire and every
+other contract the KMS has: its peers, its administrators, its officers, its custody providers, its backups and its
+audit stream.
+
+[ARCH] Namespace key authority, algorithm policy, provider adapters, rotation and revocation live in the
+independently supervised Rust `nv-stx-kms` service (MVP §4 L290). It is a stateful key authority with PQ
+connections, policy/lease enforcement, key generation/wrapping/rotation/revocation and independent recovery, on
+dedicated BF3/BF4 production cards, with an optional external HSM/KMS provider (MVP §3 L165). It runs as a shared
+fleet on separate production cards, never a card or service instance per namespace (MVP §1 L10; §10 L667; CONF §5.4
+L225).
+
+**The first property of this seam is that it is optional.** [ARCH] The KMS runs only for deployments selecting
+key-using features; a configuration with no data-key dependency runs no KMS, and device admission and service/TLS
+identity stay in the independent control plane (MVP §3 L218; §10 L663; MKT L86; CPD L61, L162; MVP §18 L1342). A
+key-service outage affects only operations that need unavailable keys, never unrelated raw-object I/O (MVP §10 L663).
+
+**What crosses this seam**
+
+| # | Item | Direction | Detail |
+|---|---|---|---|
+| 1 | Key-release decisions and leased material answering `nvkms/1` (the obligations SEAM-15 §3.13 lists) | KMS → lb/storage | §3.10 |
+| 2 | State-store commands, snapshots and peer unseal transfers (`nvkms-peer/1`) | KMS member ↔ KMS member | §3.12-§3.14 |
+| 3 | Signed admission decisions, trust bundle, revocation feed; KMS peer evidence | verifier → KMS; KMS → verifier | §3.10, §3.13 |
+| 4 | `KmsAdmin` requests and results, approvals | KMS card's nv-stx-agent (`agent.mgmt`, then the local SCC) ↔ KMS; routes via SEAM-17 | §3.19 |
+| 5 | Officer recovery shares, unseal ceremonies, recovery tests | officer (nv-stxctl) → agent on the KMS card → KMS | §3.14 |
+| 6 | `ProviderOperation` calls to custody providers and the KMS-to-HSM hop | nv-stx-kms-core ↔ CP-022 ↔ external HSM/KMS | §3.17 |
+| 7 | `KeyRetentionClearance` and backup-dependency facts | kernel (SEAM-06) and SEAM-24 → KMS | §3.20 |
+| 8 | KMS backup bundles and their restore | KMS → operator / independent destination → KMS | §3.21 |
+| 9 | K1 audit events (exact `nvstx.audit.v1` bytes) and sealed SEAM-18 `AuditBatch` v1 batches, namespace-private metrics, fleet/member status | KMS → SEAM-18 kernel forwarder, agent | §3.23 |
+| 10 | Card hardening record, readiness, drain | agent ↔ KMS | §3.3, §3.16 |
+
+**Explicit non-goals (owned elsewhere)**
+
+| Topic | Owner |
+|---|---|
+| `KeyProvider` trait, `nvkms/1` frames, `HELLO`, method codes, `KeyStatus`, `KeyRef v1`, `WrapContext v1`, wrap-alg/purpose/sig-alg registries, client cache and lease state machine | SEAM-15 KEY |
+| ID kind table, `ProfileRef` registry (custody and transport profile IDs), DM-CBE/1, AAD prefix `NXA1` | SEAM-02 DM |
+| Device evidence, admission decisions, `kms`/`svc` certificate profiles, revocation feed, trust domains (`prod`/`dev-<id>`) | SEAM-13 ID |
+| Listener IDs/ports (`kms.client` 7460, `kms.peer` 7461, `kms.local`), network planes, management separation on KMS cards | SEAM-12 NET |
+| Route spellings, SCC framing, OpenAPI, `nv-stxctl` flag conventions | SEAM-17 MGT |
+| Role catalogue (`namespace.key-admin`, `system.security-admin`, ...) and authorization assertions | SEAM-14 AUZ |
+| KMS member voter placement evaluation (`VoterGroupKind::KmsMembers`) | SEAM-11 TOP |
+| Process model, systemd units, uids, on-card paths, resource presets, card hardening record format | SEAM-19 DEP |
+| Audit envelope, stream classes, metric naming rules | SEAM-18 TEL |
+| Retention, Object Lock, `KeyRetentionClearance` issue rules, trusted time | SEAM-06 LK |
+| Data backups and their key envelopes, restore staging, protection ledger | SEAM-24 BAK |
+| Envelope bytes in records | SEAM-04 PF |
+| Error taxonomy and surface mapping | SEAM-20 ERR |
+| DOCA crypto shim conventions (if ever used by the KMS) | SEAM-10 FFI (OD-FFI-12) |
+| Ownership of NVIDIA platform resources on the KMS card (BMC, firmware lifecycle) | SEAM-26 NVP |
+
+## 2 Parties and responsibilities
+
+| Party | Role | Must | Must not |
+|---|---|---|---|
+| `nv-stx-kms` | Key authority on dedicated BF3/BF4 cards | Authorize key use, issue bounded namespace/purpose leases, manage wrapping/signing keys and rotation, record durable audit [ARCH] (MVP §10 L663); apply the §3 admission/identity/authorization contract to every unseal and key-release decision, including peer admission [ARCH] (MVP §10 L663; §3 L269); commit key-version changes, authorization/revocation generations and destruction intent through quorum before acknowledgment [ARCH] (MVP §10 L676); keep state recoverable without S3, TiKV/PD, the console or its own key [ARCH] (MVP §10 L678) | Carry object bytes or join the RDMA fabric [ARCH] (MVP §10 L663, L682); release roots to lb/storage [ARCH] (MVP §3 L276; §10 L643); renew from a minority or stale leader [ARCH] (MVP §10 L676); load tenant native code [ARCH] (MVP §4 L302); issue service identities [ARCH] (MVP §10 L663) |
+| `nv-stx-storage` | Lease client; kernel clearance issuer | Request keys only for selected features through SEAM-15 [ARCH] (ADMIN §9.4 L316); issue `KeyRetentionClearance` only when no retained, held or backup-pinned record depends on a key version (SEAM-06 §3.18) [PROPOSED]; report rewrap progress [PROPOSED] | Hold root-provider credentials or bypass KMS policy [ARCH] (MVP §4 L290); call the KMS on the raw path [ARCH] (MVP §10 L631) |
+| `nv-stx-lb` | Lease client for configured ingress purposes only | Use the same SEAM-15 client and transport profile | Acquire storage DEKs [ARCH] (MVP §10 L708); hold root credentials [ARCH] (MVP §18 L1321) |
+| `nv-stx-agent` + management host | Supervisor and management router on KMS cards; CP-023 host on the cluster authority | Preflight the card hardening record before starting `nv-stx-kms` (SEAM-19) [PROPOSED]; relay `KmsAdmin` over the SCC with the authenticated principal [PROPOSED]; serve member-local status and unseal routes without TiKV/CP-023 [ARCH basis] (ADMIN §9.4 L320); never report an absent or unused data-KMS as unhealthy [ARCH] (MVP §15 L1027), using the status value `not_used` [PROPOSED] | Depend on the data-KMS to run [ARCH] (ADMIN §1.1 L21; MVP §20 L1418); log, store or echo unseal shares [ARCH] (MVP §10 L678); return secret key bytes [ARCH] (MVP §15 L1075) |
+| `nv-stx-verifier` | Admission authority for KMS cards, members and clients | Validate device evidence and associate service identities with devices and roles [ARCH] (MVP §3 L169); receive KMS peer evidence and bootstrap checks and return signed scoped admission results [ARCH] (MVP §3 L144-L145); admit KMS members together with already trusted peers and an independently authorized security-administrator bootstrap [ARCH] (MVP §3 L274) | Hold key-custody credentials or state [ARCH] (MVP §3 L169, L274); approve its own requester [ARCH] (MVP §3 L274; NVI L91) |
+| `nv-stx-console` | Registry and package distribution | Ship signed `nv-stx-kms` releases and CP-022 (SEAM-23); register KMS cards | Grant data keys through registration [ARCH] (PDE L31); relay recovery secrets or show them in responses [ARCH] (MVP §10 L678); be required for KMS recovery [ARCH] (MVP §10 L678) |
+| Extension host, CP-022 adapters | Custody providers inside the KMS boundary | Run inside nv-stx-kms only [ARCH] (MVP §4 L290; §20 L1477); enumerate capabilities at enrollment/startup [ARCH] (MVP §10 L732); keep per-namespace credentials, sessions, handles, trust state and caches [ARCH] (MVP §10 L732) | Create new release policy or expose root material [ARCH] (MVP §20 L1501; CPD L162) |
+| Trusted providers CP-009, CP-011, CP-019, CP-005 | Indirect consumers through SEAM-15 typed handles | Use keys only through the kernel `keys` module (SEAM-15) | Talk to the KMS admin path or hold a lease of their own [PROPOSED] |
+| Isolated plugin workers | None | — | Receive keys, handles, leases, KMS sockets or root KMS credentials [ARCH] (MKT §9 L392; MKT §5 L173) |
+| `nv-stxctl` | Operator tool for the `keys` group; reaches KMS administration only through SEAM-17 management routes with the generated client | Read shares and secrets only from a TTY without echo or a file descriptor [ARCH] (MVP §10 L678); show negotiated transport and hardware custody separately [ARCH] (MVP §15 L1075) | Accept a secret as an argument; print or log shares [ARCH] (MVP §10 L678) |
+| `nv-stx-plugin`, `pdk-mcp` | Development tooling | Start a data KMS only when a selected test needs it, with dedicated development keys [ARCH] (PDE §2 L35); strip secrets from bundles [ARCH] (MKT L549) | Attach production key stores to a development workspace [ARCH] (PDE §3 L58) |
+| Security administrator (human) | Independent bootstrap and approval authority | Authorize authority genesis and member admission [ARCH] (MVP §3 L274); authorize reference/policy changes [ARCH] (MVP §15 L1073) | Bypass admission through local login or break-glass [ARCH] (MVP §15 L1073) |
+| KMS administrator, unseal officers, namespace key administrators (humans) | Fleet operation, recovery quorum, namespace key policy | Operate within the trusted-administrator boundary [ARCH] (MVP §10 L665); form the configured approval quorum for recovery/unseal [ARCH] (MVP §10 L678) | Combine key and storage administration [ARCH] (MVP §10 L667; §18 L1321); approve their own destructive requests [PROPOSED] |
+| External HSM/KMS | Optional custody | Keep roots inside the HSM; use its protected HA/backup process [ARCH] (MVP §10 L643, L680); stay a declared integration behind CP-022, never a hidden replacement for nv-stx-kms [ARCH] (PDE §2 L35; MVP §10 L686) | Be contacted by lb/storage [ARCH] (MVP §4 L290); have keys extracted into a Raft log [ARCH] (MVP §10 L680) |
+| TPM | Optional bootstrap assist | Protect a member-local bootstrap secret only after verified production support, a measured unseal policy, independent replacement-card recovery and a pinned supported release and recovery behaviour [ARCH] (MVP §10 L673, L694) | Hold the only recovery copy [ARCH] (MVP §10 L678); be presented as isolating running keys from the trusted OS [ARCH] (MVP §10 L673) |
+| NVIDIA platform | Card integrity controls | Provide secure boot, restricted host mode, BMC/RShim/debug controls and SPDM evidence, each qualified in M0 for the exact SKU, BSP/DOCA release and firmware (mode names, settings and evidence formats are not specified here) [ARCH] (MVP §10 L665, L686, L692, L693) | Be treated as key custody (DOCA AES-GCM/PKA) [ARCH] (MVP §10 L690-L691) |
+| TiKV/PD | Not a party | — | Store KMS state or be needed for KMS recovery [ARCH] (MVP §10 L678) |
+| HAProxy, identity providers, S3 clients | Not parties | — | Reach any KMS listener [PROPOSED] |
+
+## 3 Contract
+
+### 3.1 Crate layout and code tagging
+
+```text
+crates/nv-stx-kms-core/                # L4, card target, unsafe policy restricted(secret_memory) (SEAM-01)
+  Cargo.toml                           # [package.metadata.nv-stx] seams-owned = ["SEAM-22"]
+                                       #   seams-consumed = ["SEAM-02","SEAM-06","SEAM-11","SEAM-13","SEAM-14",
+                                       #                     "SEAM-15","SEAM-18","SEAM-20","SEAM-24"]
+  src/lib.rs                           # pub const SEAM_VERSION: &str = "0.1";
+  src/authority.rs                     # AuthorityRecord, AuthorityEpoch, AuthorityPolicy (§3.8, §3.11)
+  src/hierarchy.rs                     # KeyClass, generation, NXK1 contexts, internal wrap/seal (§3.5, §3.6)
+  src/lineage.rs                       # KeyLineage, KeyVersion state machine (§3.7)
+  src/domain.rs                        # NamespaceKeyDomain lifecycle (§3.8)
+  src/policy.rs                        # KeyPolicy, decide_lease() (§3.9, §3.10)
+  src/revocation.rs                    # revocation sequence, notices, admission floors (§3.11)
+  src/state/{codec,families,records,machine,snapshot}.rs   # state store (§3.12)
+  src/consensus/{engine,adapter,peer}.rs                   # library adapter and nvkms-peer/1 (§3.13)
+  src/seal/{state,escrow,shamir,ceremony,peer_unseal,tpm}.rs   # §3.14
+  src/bootstrap.rs                     # genesis and member join (§3.15)
+  src/session.rs                       # server half of nvkms/1 session checks (§3.16)
+  src/custody.rs                       # CustodyProvider, ProviderOperation, capabilities (§3.17); the only kms-core module CP-022 may use (SEAM-01 [kms-providers])
+  src/records.rs                       # signed key/trust records (§3.18)
+  src/admin/{handlers,approvals}.rs    # KmsAdmin handlers (§3.19)
+  src/destroy.rs                       # destruction guards and teardown (§3.20)
+  src/backup.rs                        # bundles, verify, restore (§3.21)
+  src/dev.rs                           # colocated development profile (§3.22)
+  src/audit.rs  src/status.rs          # §3.23
+  src/secret_memory.rs                 # the only unsafe module: mlock, MADV_DONTDUMP, zeroize (OD-KEY-07)
+services/nv-stx-kms/                   # L7 binary, #![forbid(unsafe_code)]
+  src/main.rs  src/config.rs  src/scc.rs
+  src/listeners/{client.rs,peer.rs,local.rs}   # no administration listener; KmsAdmin arrives over scc.rs (SEAM-12 INV-NET-36)
+providers/cp-022-kms-adapters/         # static into nv-stx-kms only (SEAM-16 §3.19.3); depends on nv-stx-kms-core::custody only (SEAM-01 §3.3 [kms-providers])
+  src/software.rs                      # local software custody on aws-lc-rs (default provider)
+  src/tls.rs                           # rustls CryptoProvider restricted to admitted groups/suites
+  src/pkcs11.rs                        # cryptoki >= 0.12.1, feature "pkcs11" (M2 qualification)
+  src/kmip.rs  src/vendor_api.rs       # feature-gated, reserved until a provider is selected
+crates/nv-stx-kms-proto/src/admin.rs   # KmsAdmin messages; SEAM-22-owned module (OD-KMS-01)
+```
+
+[ARCH] `nv-stx-kms-core` and CP-022 are linked only into `nv-stx-kms`; lb/storage link only the client and protocol
+crates; the verifier never links key custody code (SEAM-01 INV-WS-19; MVP §4 L290; §3 L169). [PROPOSED] CP-022
+implements `CustodyProvider` through the one provider → L4 edge SEAM-01 allows, `nv-stx-cp-022-kms-adapters` →
+`nv-stx-kms-core`, listed in `schemas/workspace/layers.toml` `[kms-providers]` with `modules = ["custody"]` (SEAM-01
+§3.3, CT-WS-37). `custody` re-exports every other kms-core type its signatures name (for example `KeyClass` from
+`hierarchy`). It also re-exports the safe locked-memory types the `local-software` provider needs to hold roots in
+locked, non-dumpable memory: from `secret_memory`, or from `nv-stx-secret-mem` once SEAM-15 OD-KEY-07 (b) is
+confirmed. CP-022 therefore stays `forbid(unsafe_code)`, and its import paths do not change with OD-KEY-07.
+`nv-stx-kms-core` never depends on a provider (SEAM-01 §3.3 L4 row), so the edge is acyclic. [PROPOSED]
+nv-stx-agent links `nv-stx-kms-proto` (module `admin`, to relay `KmsAdmin` over the SCC) but never
+`nv-stx-kms-core` (SEAM-01 §3.3 layering bans); nv-stxctl reaches KMS administration only through SEAM-17 management
+routes with the generated client and links neither `nv-stx-kms-proto` nor `nv-stx-kms-core` [ARCH] generated
+management client only (ADMIN §3 L95; SEAM-01 §2, §3.6). Cryptography uses
+`aws-lc-rs` and `rustls` with the `aws-lc-rs` provider by default [ARCH] (MVP §10 L720; §22 L1646); the optional
+RustCrypto provider stays off by default (§3.17). Native code is limited to narrow NVIDIA/HSM adapters where required
+[ARCH] (MVP §4 L290). The consensus/state library is a maintained implementation selected at M0 [ARCH] (MVP §10 L676)
+and is confined to `nv-stx-kms-core` [PROPOSED] (SEAM-01 §3.14).
+
+[PROPOSED] Enforcement points carry `// SEAM-22 INV-KMS-NN: <reason>`, for example in `policy.rs`
+(`decide_lease`), `state/machine.rs` (apply-time checks), `seal/ceremony.rs`, `destroy.rs`, `session.rs` and
+`cp-022-kms-adapters/src/pkcs11.rs`. `nv-stx-kms-core` exposes `SEAM_VERSION = "0.1"`; `nv-stx-kms-proto::admin`
+exposes `ADMIN_SEAM_VERSION = "0.1"`. `services/nv-stx-kms/Cargo.toml` and `providers/cp-022-kms-adapters/Cargo.toml`
+declare `seams-consumed = ["SEAM-22", "SEAM-15", "SEAM-12", "SEAM-13", "SEAM-19", "SEAM-20"]` (the service) and
+`["SEAM-22", "SEAM-16", "SEAM-20"]` (CP-022); consumers listed in the header declare `"SEAM-22"` in `seams-consumed`.
+
+### 3.2 Activation and deployment profiles
+
+[ARCH] A deployment whose selected features need no data-key service omits the KMS (MVP §3 L218; MKT L86). When
+a selected feature requires KMS, production placement is dedicated by default (MVP §3 L218). The dedicated
+enterprise profile runs only KMS, its state store and required platform/management services on qualified BF3/BF4
+cards, normally three members (MVP §3 L228). Single-DPU development adds a separate `nv-stx-kms` process with
+independent local key state and an explicitly configured single-member group (MVP §3 L230). Colocating the KMS on a
+production storage/LB card is a separate, explicitly weaker profile (MVP §10 L682).
+
+| Deployment | Members | Custody `ProfileRef` (SEAM-02 §3.12) | Transport | Status |
+|---|---|---|---|---|
+| No key consumer | 0 | — | — | No unit installed [ARCH] (MVP §18 L1342); the unused data-KMS is never reported unhealthy [ARCH] (MVP §15 L1027); status value `not_used` [PROPOSED] |
+| Dedicated enterprise KMS | 3 (one-member loss), 5 (two losses) | `kms-custody-dedicated-dpu` v1 | `hybrid-kms` (M1), `pqc-authenticated-kms` (M2) | Production [ARCH] (MVP §10 L671, L676) |
+| Dedicated + external HSM | 3 or 5 | `kms-custody-external-hsm` v1 | as above, plus a documented KMS-to-HSM hop | Optional; advertised only after its own qualification [ARCH] (MVP §10 L672; §21 L1572) |
+| Dedicated + TPM-assisted bootstrap | 3 or 5 | `kms-custody-tpm-bootstrap` v1 (modifier of dedicated) | as above | Optional after qualification [ARCH] (MVP §10 L673) |
+| Colocated development | 1 (single-member group) | `kms-custody-colocated-dev` v1 | `kms.local` UDS plus loopback `kms.client` for PQ interop | Development only; never a production label [ARCH] (MVP §10 L674; §3 L230, L236) |
+| Colocated production (weaker) | — | `kms-custody-colocated-production` v1, reserved and rejected (`ProfileNotImplemented`) by the SEAM-02 §3.12 registry row | — | Explicitly weaker, not covered by the dedicated enterprise profile [ARCH] (MVP §10 L682); whether it is offered in M1 is open (OD-KMS-17, SEAM-19 OD-DEP-28); recommended: not in M1 [PROPOSED] |
+
+[ARCH] One shared consensus group holds all admitted namespace key domains by default; no per-namespace card,
+process, volume or quorum (MVP §10 L667, L676). [PROPOSED] M1-M3 run exactly one group per authority; a later
+multi-group split for scale is reserved, and no group is ever bound to one namespace (OD-KMS-21).
+
+### 3.3 Trust boundary, card admission and administrative roles
+
+**Boundary** [ARCH] (MVP §10 L665):
+
+| Inside the KMS trust boundary | Outside it |
+|---|---|
+| The dedicated card's Arm processors, RAM, boot media, crypto devices, firmware, kernel | nv-stx-storage and nv-stx-lb processes |
+| `nv-stx-kms` processes and private state (state store, unseal manifest, TPM bundle) | Client workloads, tenants, S3 clients |
+| Authorized KMS administrators and officers | The hosting server OS (x86 host) |
+| BMC/firmware-management authority | Ordinary storage administrators |
+| CP-022 adapters linked into nv-stx-kms [ARCH] (MVP §4 L290) | TiKV/PD, console, HAProxy |
+
+[ARCH] Compromise of the trusted KMS OS/firmware can expose software-held keys; this is a declared property of the
+default profile (MVP §10 L665). A card whose host can still read its memory or replace its firmware does not
+establish the boundary; host power/reset denial of service is a modeled availability risk (MVP §10 L665). Excluding
+the KMS OS/administrator requires the confidential layer (MVP §10 L667; CONF §5.4 L216-L227). Key custody requires
+qualified NVIDIA device admission, approved signed software, authenticated service identities and authorized key
+release within this trusted-administrator boundary; no FIPS 140 certification, certified HSM or confidential computing
+is required (MVP §1 L26). The baseline trusts the approved DPU OS, firmware and security administrators (MVP §3 L260).
+
+**Card admission preflight.** [ARCH] Before admitting a KMS card, configure the exact supported restricted/host-
+isolation mode, IOMMU/DMA restrictions, management-network separation, signed boot/update policy and controlled
+debug/RShim/BMC access (MVP §10 L665). [PROPOSED] The agent evaluates a hardening record (format SEAM-19, claim
+classes SEAM-13) and the KMS refuses `InitAuthority`, `AddMember` and unseal on a card whose record fails:
+
+```rust
+// crates/nv-stx-kms-core/src/authority.rs (consumed from SEAM-19's record type)
+pub struct KmsCardHardening {
+    pub node_id: NodeId,
+    pub host_isolation: MemberClaim<HostIsolationMode>,      // exact mode name and values: qualify in M0 per SKU/BSP
+    pub iommu_dma_restricted: MemberClaim<bool>,
+    pub management_separated: MemberClaim<bool>,             // Management interface != Control/KmsPeer (SEAM-12 OD-NET-10)
+    pub signed_boot_update: MemberClaim<SignedBootPolicyRef>,
+    pub debug_controls: MemberClaim<DebugControls>,          // RShim, BMC console, debugger access; fields qualified in M0 per SKU/BSP
+    pub kms_only_roles: MemberClaim<bool>,                   // only KMS, its store, required platform/management services
+    pub state_device: MemberClaim<StateDeviceRef>,           // independent DPU-local storage (MVP §10 L678)
+    pub tpm: Option<MemberClaim<TpmRef>>,                    // only for kms-custody-tpm-bootstrap
+    pub record_digest: [u8; 32],                             // SHA-256 of the canonical record; stored in MemberRecord
+}
+// Named MemberClaim so it does not collide with SEAM-13's `Claim` (registry claim) or SEAM-11's `Claimed<T>` (inventory).
+pub struct MemberClaim<T> {
+    pub value: T, pub class: ClaimClass, pub evidence: Option<EvidenceRef>,
+    pub observed_at: (UnixMillis, TimeQuality),              // SEAM-06; informational, never a safety input
+}
+// ClaimClass: nv_stx_types::ClaimClass (semantics SEAM-13; [ARCH] three claim types, MVP §3 L262)
+```
+
+[ARCH] Vendor details of these modes are not invented here; they are qualified in M0 against the exact SKU, BSP
+and firmware (MVP §10 L686, L692; §23 L1682). On fsp01 (B3220, firmware 32.45.1020, BFB 3.0.0-135, DOCA 3.0.0058)
+UEFI Secure Boot is enabled and the card is in DPU mode (`INTERNAL_CPU_MODEL=EMBEDDED_CPU`), but it **cannot**
+establish the dedicated KMS boundary: its restricted/host-isolation, IOMMU/DMA and RShim/BMC settings have not been
+probed and may not be changed without the operator's go (no firmware or BFB change); it sits in a shared lab host;
+and it runs resident non-KMS software (kubelet with doca-telemetry-service, OVS, DMS, XLIO/VMA) and would also host
+lb/storage, so "running only KMS, its state store and required platform/management services" (MVP §3 L228) fails.
+It can only *exercise* the colocated development profile, labelled single-card development evidence. Its data disk
+`/mnt/kingston1tb` is the host's NVMe exported over NVMe-oF, which fails MVP §1 constraint 3 (MVP §1 L48); KMS state is
+never placed on it, because it is not independent DPU-local storage (MVP §10 L678) [PROPOSED rule].
+
+**Administrative roles** [ARCH separation (MVP §10 L667; §18 L1321; ADMIN §4 L150)]; role names are SEAM-14's, the
+two marked are [PROPOSED] additions (OD-KMS-15):
+
+| Role | Scope | May | Approval rules |
+|---|---|---|---|
+| `system.security-admin` | System | Approve authority genesis, member admission, officer-set changes, transport-profile admission | Independent of the requester [ARCH] (MVP §3 L274) |
+| `system.super-admin` | System | Admit custody adapters [ARCH] (ADMIN §4 L150) | Cannot read keys or bypass retention [ARCH] (ADMIN §2 L87) |
+| `system.kms-admin` [PROPOSED] | System | Fleet operations: member add/remove request, leadership transfer, backups, SEK rotation, status | Never combined with storage/platform admin roles in presets |
+| `node.kms-officer` [PROPOSED] | Node: bound on each KMS card and evaluated at that card's node authority (SEAM-14 §3.9 node-scope form; named `system.kms-officer` before 31 Oct 2026) | Receive and submit recovery shares, run recovery tests | Officers are listed in the unseal manifest; k distinct officers needed [ARCH] approval quorum (MVP §10 L678) |
+| `namespace.key-admin` | Namespace | Key policies and key actions (generate, rotate, revoke, retire, reinstate, destroy request, recover) | Never combined with `namespace.admin` in presets (SEAM-14); destructive actions need approvals (§3.19) |
+| Storage/platform administrators | — | Nothing on the KMS | [ARCH] separate from key administrators (MVP §18 L1321) |
+
+### 3.4 Identifiers
+
+[PROPOSED] ID kinds in the KMS range `0x0070-0x007F` (SEAM-15 uses `0x0060-0x006F`). SEAM-02 §3.2 records these
+rows (OD-DM-20), so OD-KMS-18 is closed. All are 16-byte random, non-zero, never reused (SEAM-02 §3.2 rules).
+
+| Code | Prefix | Rust type | Entity | Issued by |
+|---|---|---|---|---|
+| 0x0070 | `km` | `KmsMemberId` | One member (one card) of an authority | nv-stx-kms at `AddMember`/genesis |
+| 0x0071 | `kv` | `CustodyProviderId` | One admitted custody-provider instance | nv-stx-kms at `AdmitCustodyProvider` |
+| 0x0072 | `ko` | `OfficerId` | One enrolled recovery officer | nv-stx-kms at genesis/officer-set change |
+| 0x0073 | `kb` | `KmsBackupId` | One KMS backup bundle | nv-stx-kms |
+| 0x0074 | `kx` | `KmsApprovalId` | One approval request | nv-stx-kms |
+| 0x0075 | `kc` | `CeremonyId` | One unseal, share-delivery or recovery-test ceremony | nv-stx-kms (in memory only) |
+| 0x0076 | `kz` | `RewrapCampaignId` | One rewrap campaign after rotation | nv-stx-kms |
+| 0x0077-0x007F | — | — | Reserved for KMS | — |
+
+Reused from SEAM-15: `KeyId` (0x0060), `LeaseId` (0x0061), `KeyAuthorityId` (0x0062), `KeyRequestId` (0x0063),
+`KeyHierarchyId` (0x0064), `KeyVersion` (u64 ≥ 1), `KeyRef v1`, `AuthorityStamp`, `KmsClientRole` (§3.4 there).
+Reused from SEAM-02: `KeyPolicyGeneration` (SEAM-02 §3.8 generation type, one per (namespace, security domain,
+purpose); u64 on the wire), distinct from SEAM-02's namespace authorization `PolicyGeneration`. Time values use
+SEAM-06 types: `UnixMillis` with `TimeQuality` for recorded instants, `QualifiedNow` where an uncertainty interval
+is needed; none of them ever extends a lease (SEAM-06 §3.15). `RecoveryGeneration` is a SEAM-02 §3.8 generation
+(`NonZeroU64` newtype: first value 1, checked `next()`, never 0), incremented on every officer-set or recovery-root
+change. KMS-private scalars of `nv-stx-kms-core` [PROPOSED], which SEAM-02 §3.8 records as not DM generations and
+which cross no seam: `AuthorityEpoch` (u32, starts at 1, incremented only by authority restore §3.21),
+`SekGeneration` (u32, starts at 1, so 0 is never a valid value), `RevocationSeq` (u64, authority-wide), `AuditIndex`
+(u64, K1 stream). One that later crosses a seam becomes a SEAM-02 §3.8 row first.
+
+### 3.5 Key classes and the namespace hierarchy
+
+[ARCH] Serve many namespaces from one fleet with independent namespace key roots, scoped identities/handles,
+key-cache entries, audit records and recovery material; there is no tenant-wide or cluster-wide root that unwraps
+every namespace (MVP §10 L667). Persistent roots are encrypted under independent namespace seal/recovery keys with
+protected operator-held recovery material or another explicitly independent unseal authority (MVP §10 L678).
+Roots stay inside the custody boundary and are never leased to lb/storage; HSM roots stay in the HSM (MVP §10
+L643). The KMS contract covers object, metadata, fingerprint, audit and backup hierarchies (MVP §10 L708).
+
+```mermaid
+flowchart TB
+    subgraph OFF[Officers - offline, k of n]
+        S1[share 1] --- S2[share 2] --- SN[share n]
+    end
+    subgraph AUTH[Authority level - unseal authority and media protection, never wraps a KEK]
+        ARR[ARR authority recovery root, memory only]
+        SEK[SEK state encryption key]
+        AUSK[AuSK authority signing key]
+    end
+    subgraph NS[One namespace - independent of every other namespace]
+        NSK[NSK namespace seal key]
+        NRK[NRK namespace root - never leaves custody]
+        NRSK[NRSK namespace record signing key]
+        KEK[KEK per domain and purpose, versioned - never leaves]
+        WK[Working key per domain and purpose, versioned: IWK, MAC, fingerprint, seal, backup IWK]
+    end
+    OFF -->|reconstruct| ARR
+    ARR -->|escrow wrap| SEK
+    ARR -->|escrow wrap, per-namespace context| NSK
+    SEK -->|encrypts store values and log entries| STORE[(state store)]
+    SEK -->|seals| AUSK
+    NSK -->|seals| NRK
+    NSK -->|seals| NRSK
+    NRK -->|wraps| KEK
+    KEK -->|wraps| WK
+    WK -->|leased under policy, SEAM-15 mode 1| CLIENT[nv-stx-storage worker]
+    KEK -->|wraps pool DEKs, SEAM-15 mode 2| CLIENT
+```
+
+| Class | Scope | Size / algorithm | Generated | Persisted as | Leaves the KMS? | Tag |
+|---|---|---|---|---|---|---|
+| ARR authority recovery root | Authority, per `RecoveryGeneration` | 32 B | `SystemRandom` at genesis or officer-set change | Never persisted; only officer shares (§3.14) and, in the TPM profile, a TPM-sealed bundle | Never; reconstructed only from k shares or received by peer unseal | [PROPOSED] form of the "independent unseal authority" [ARCH] (MVP §10 L678); because ARR escrows every namespace's NSK it is in tension with "no tenant-wide or cluster-wide root that unwraps every namespace" (MVP §10 L667): conditional on OD-KMS-03 |
+| SEK state encryption key | Authority, per `SekGeneration` | 32 B | random | Escrowed under ARR in the unseal manifest and state | Never (peer unseal only) | [PROPOSED]; media protection analogous to [ARCH] (MVP §6 L389) and shared encrypted journals/snapshots (MVP §10 L667) |
+| AuSK authority signing key | Authority | ECDSA P-384 (M1); plus ML-DSA-65 (M2) | random | Private part sealed under SEK | Public part only | [PROPOSED]; ML-DSA-65 [ARCH] (MVP §10 L715) |
+| NSK namespace seal key | Namespace, per `RecoveryGeneration` | 32 B | random, independent per namespace | Escrowed under ARR with the namespace context (family 0x15) | Never | [ARCH] independent namespace seal/recovery keys (MVP §10 L678) |
+| NRK namespace root key | Namespace | 32 B (software) or HSM object | random / inside HSM [ARCH] (MVP §10 L736) | Sealed under NSK (software); HSM handle reference (HSM) | Never [ARCH] (MVP §10 L643) | [ARCH] independent namespace roots (MVP §10 L667) |
+| NRSK namespace record signing key | Namespace | ECDSA P-384 (M1); plus ML-DSA-65 (M2) | random | Private part sealed under NSK | Public part only | [ARCH] namespace-authorized trust keys (MVP §10 L715); ECDSA P-384 [PROPOSED] (OD-KEY-08) |
+| KEK | (namespace, security domain, purpose), versioned lineage | 32 B AES-256 | random, never derived [ARCH] (MVP §10 L637, L713) | Wrapped under NRK (software) or HSM object | Never | [ARCH] namespace KEKs (MVP §10 L641, L713) |
+| Working key | (namespace, domain, purpose), versioned lineage | IWK 32 B; MAC 48 B; fingerprint 32 B; seal 32 B (sizes SEAM-15 §3.4) | random | Wrapped under the purpose KEK | Only as a bounded lease when policy permits export [ARCH] (MVP §10 L641, L736) | [ARCH] |
+| Pool DEK | One record | 32 B | random by the KMS in `prewrapped-pool` mode | Not retained; returned plain + wrapped once (`IssueDekBatch`) | Yes, single use, to the authorized worker | [ARCH] (MVP §10 L641) |
+| LBK local bootstrap key | One member | 32 B | random | Sealed by the TPM | Never | [ARCH] TPM-assisted bootstrap (MVP §10 L673) |
+
+[ARCH] Identical content in two namespaces is separately encrypted with independent key material (MVP §6 L417;
+§18 L1297); keys are never derived from content fingerprints (MVP §10 L637). [PROPOSED] Every namespace-level key
+is generated independently with `aws_lc_rs::rand::SystemRandom` (OS-backed [ARCH] (MVP §10 L724)); no namespace key
+is derived from ARR, SEK or another namespace's key. ARR and SEK never wrap an NRK, KEK or working key: an attacker
+holding the state store and SEK still needs the namespace's NSK, which exists only in memory of unsealed members,
+in ARR-wrapped escrow and (TPM profile only) in the TPM-sealed bundle. **Honesty note:** ARR plus the escrow records
+can recover every namespace's NSK, so k officers acting together can recover every namespace. The draft reads MVP §10
+L678 ("operator-held recovery material or another explicitly independent unseal authority") as permitting this and
+L667 as forbidding an *operational* cross-namespace root; that reading is not confirmed by the architecture owner.
+The ARR design (§3.5, §3.14, §3.21) is therefore conditional on OD-KMS-03; if the owner rules ARR out, option (c) of
+OD-KMS-03 (per-namespace NSK shares sealed to officer public keys) replaces the escrow block without changing the
+operational hierarchy below NSK.
+
+Member TLS keys are not KMS keys. Each KMS member holds `kms`-plane certificates issued by the verifier for
+`kms.peer` (SEAM-13 §3), and also an `svc` leaf with role `kms` used only as a `verifier.api` client (SEAM-12
+listener 0x0040 and egress E-19: `WatchRevocations`, `GetRevocationSnapshot`, `GetTrustBundle`, `GetStatus`,
+`ReportPeerEvidence`) [PROPOSED] (SEAM-13 §3.20); the `svc` leaf is never presented on
+`kms.client` or `kms.peer`, and, for TLS, `svc` CAs are trusted only for `kms.client` callers (§3.16); the same `svc`
+CAs also anchor the signer chains of `KmsAdminAssertion`s, which the KMS checks without presenting a leaf of its own
+(§3.19; SEAM-13 §3.19.1). The KMS issues no
+identity [ARCH] (MVP §10 L663; SEAM-13 INV-ID-27).
+
+### 3.6 Internal wrap, seal and store constructions
+
+[ARCH] Envelopes authenticate namespace, purpose, key/version and suite with an established authenticated wrapping
+construction; no invented hybrid combiner; no raw KEM secrets in an application envelope; KEM-based wrapping needs a
+separately reviewed specification (MVP §10 L713, L718). [PROPOSED] KMS-internal constructions reuse the SEAM-15
+`aes256-kwp-ctx-v1` family so one reviewed implementation serves both seams (OD-KEY-02); contexts use a distinct
+prefix `"NXK1"` so no KMS-internal context can collide with a SEAM-02 `"NXA1"` AAD.
+
+| Construction | Definition | Used for |
+|---|---|---|
+| `kms-kwp-ctx-v1` | `k' = HKDF-SHA-384(salt = "NVSTX-KMS-WRAP-v1", ikm = wrapping key, info = context bytes, L = 32)`; output `AES-256-KWP(k', key)` (NIST SP 800-38F, with padding) | ARR→SEK, ARR→NSK escrow, NSK→NRK/NRSK/AuSK seals, NRK→KEK, KEK→working key, LBK→bootstrap bundle |
+| SEAM-15 `aes256-kwp-ctx-v1` with `WrapContext v1` | exactly as SEAM-15 §3.7.2-§3.7.3 | KEK→pool DEK (mode 2), so clients persist a standard WRAPPED_DEK |
+| `kms-store-gcm-v1` | per value: `salt[16]` random; `k = HKDF-SHA-384(SEK_gen, salt, info = StoreValueContext, 32)`; `nonce[12]` random; AES-256-GCM with AAD = StoreValueContext; bytes `0x01 ‖ sek_gen u32 ‖ salt ‖ nonce ‖ ct ‖ tag[16]` (overhead 49 B) | State values, encrypted log-entry payloads, snapshot chunks |
+| `shamir-gf256-v1` | Shamir secret sharing over GF(2^8), byte-wise, secret 32 B, share = `x u8 ‖ y[32]`, `x ∈ 1..=n`, `2 ≤ k ≤ n ≤ 16` and `n ≥ 3` in production; `k = n = 1` only in development | ARR shares (§3.14) |
+| Commitments | `HMAC-SHA-256(secret, "nvstx-kms-commit-v1" ‖ context)` | Detect a wrong reconstruction without revealing the secret |
+
+The exact `aws-lc-rs` APIs for KWP, HKDF, AES-GCM, ECDSA P-384 and ML-DSA-65 on the pinned release are qualified in
+M0 [PROPOSED]; the algorithm choice never depends on DOCA [ARCH] (MVP §10 L696). Shamir uses a reviewed
+implementation selected at M0 with conformance vectors and a constant-time review (OD-KMS-04) [PROPOSED; ARCH
+review requirement for unaudited crates (MVP §10 L724)].
+
+**`NXK1` contexts** (`schemas/records/kms/contexts.v1.md`), big-endian, all IDs 16 B [PROPOSED]:
+
+| Kind | Name | Layout | Bytes |
+|---|---|---|---|
+| 0x0101 | EscrowContext | `"NXK1"` ‖ kind ‖ authority_id ‖ authority_epoch u32 ‖ secret_kind u16 (1 SEK, 2 NSK, 3 canary) ‖ tenant_id ‖ namespace_id (zero for SEK/canary) ‖ recovery_generation u64 ‖ secret_generation u64 (the `SekGeneration`, zero-extended, when secret_kind = 1; for secret_kind 2 and 3 the field is absent, encoded as eight zero bytes; presence is fixed by secret_kind, and 0 is never a `SekGeneration`) | 76 |
+| 0x0201 | SealContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ hierarchy_id ‖ key_class u16 ‖ key_id ‖ key_version u64 ‖ recovery_generation u64 | 104 |
+| 0x0301 | KekWrapContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ security_domain_id (zero for namespace-wide purposes) ‖ purpose u16 ‖ kek_key_id ‖ kek_version u64 ‖ nrk_version u64 | 104 |
+| 0x0302 | WorkingKeyWrapContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ security_domain_id ‖ purpose u16 ‖ working_key_id ‖ working_version u64 ‖ kek_key_id ‖ kek_version u64 | 120 |
+| 0x0401 | StoreValueContext | `"NXK1"` ‖ kind ‖ authority_id ‖ family u8 ‖ reserved u8 ‖ storage_key_sha256[32] ‖ record_struct_code u16 ‖ record_schema_version u16 | 62 |
+| 0x0501 | BackupSectionContext | `"NXK1"` ‖ kind ‖ authority_id ‖ backup_id ‖ section_kind u16 ‖ tenant_id ‖ namespace_id ‖ recovery_generation u64 | 92 |
+| 0x0601 | TpmBundleContext | `"NXK1"` ‖ kind ‖ authority_id ‖ member_id ‖ node_id ‖ recovery_generation u64 ‖ sek_generation u32 | 74 |
+
+Changing a single context byte makes unwrap fail; CT-KMS-05 flips every field.
+
+### 3.7 Key lineages, versions and their state machine
+
+[ARCH] Key-version changes are committed through quorum before acknowledgment (MVP §10 L676). Old key versions stay
+independently recoverable while objects, WORM versions or backups depend on them (MVP §10 L680; §18 L1319). Same-
+provider rotation may rewrap DEKs without rewriting object data (MVP §10 L643). Root deletion or software rollback
+cannot bypass retention (MVP §10 L742). [PROPOSED] Record shapes, struct codes, states and transitions below:
+
+```rust
+// crates/nv-stx-kms-core/src/lineage.rs
+pub enum KeyClass { Kek = 1, WorkingKey = 2, NamespaceRoot = 3, NamespaceSeal = 4, RecordSigning = 5 }
+pub struct KeyLineageRecord {                    // struct code 0x2213 (family 0x13)
+    pub key_id: KeyId, pub domain: KeyDomain,    // SEAM-15 KeyDomain {scope, security_domain, purpose}
+    pub class: KeyClass,
+    pub parent: Option<KeyId>,                   // KEK lineage for a working key; None for KEKs (parent is NRK)
+    pub provider: CustodyProviderId,
+    pub current_active: Option<KeyVersion>,      // at most one Active version per lineage
+    pub next_version: KeyVersion,
+    pub rotation: Option<RotationSchedule>,      // optional automatic rotation period
+    pub created: AuditIndex,
+}
+#[repr(u8)]
+pub enum KeyVersionState { Active = 1, DecryptOnly = 2, Retired = 3, Revoked = 4, DestroyPending = 5, Destroyed = 6 }
+pub struct KeyVersionRecord {                    // struct code 0x2214 (family 0x14)
+    pub key: KeyRef,                             // SEAM-15 KeyRef v1
+    pub state: KeyVersionState,
+    pub state_generation: u64,                   // +1 on every transition; never decreases
+    pub material: KeyMaterialRef,
+    pub wrap_alg: u16,                           // kms-kwp-ctx-v1 = 0x0101 (KMS-internal registry)
+    pub wrapped_under: Option<KeyRef>,           // KEK version for a working key; NRK version for a KEK
+    pub created_stamp: AuthorityStamp, pub state_stamp: AuthorityStamp,
+    pub export_permitted: bool,                  // may be leased as a working key (mode 1)
+    pub backup_coverage: Option<KmsBackupId>,    // first completed KMS backup containing this version (§3.21)
+    pub destroy: Option<DestroyIntent>,          // §3.20
+}
+pub enum KeyMaterialRef {
+    Software { blob: Vec<u8> },                                   // kms-kwp-ctx-v1 output
+    Provider { provider: CustodyProviderId, handle: ProviderHandleRef }, // never key bytes (HSM profile)
+    Destroyed { commitment: [u8; 32] },                           // tombstone after destruction
+}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: GenerateKey or RotateKey (quorum commit)
+    Active --> DecryptOnly: RotateKey (new version becomes Active)
+    Active --> Revoked: RevokeKey (security)
+    DecryptOnly --> Revoked: RevokeKey
+    DecryptOnly --> Retired: RetireKey (needs rewrap campaign complete or explicit approval)
+    Retired --> DecryptOnly: RecoverKey (approval; e.g. restoring a backup)
+    Revoked --> DecryptOnly: ReinstateKey (dual approval, new revocation_seq, never a rollback)
+    Retired --> DestroyPending: RequestKeyDestruction (clearance + approvals + no backup dependency)
+    Revoked --> DestroyPending: RequestKeyDestruction (same guards)
+    DestroyPending --> Retired: CancelKeyDestruction (within cooling period)
+    DestroyPending --> Destroyed: cooling period elapsed, guards re-checked at apply
+    Destroyed --> [*]
+```
+
+Operations permitted per state [PROPOSED; Revoked semantics follow ARCH "revocation stops new grants" (MVP §3 L278)]:
+
+| State | Lease with `WRAP`/`SEAL`/`MAC`/`FINGERPRINT` | Lease with `UNWRAP`/`OPEN`/`MAC_VERIFY` | `IssueDekBatch` | `UnwrapDeks` | Rewrap source | Rewrap target | In KMS backups |
+|---|---|---|---|---|---|---|---|
+| Active | yes | yes | yes | yes | — | yes | yes |
+| DecryptOnly | no | yes | no | yes | yes | no | yes |
+| Retired | no | no | no | no | no | no | yes |
+| Revoked | no | no | no | no | no | no | yes |
+| DestroyPending | no | no | no | no | no | no | yes |
+| Destroyed | no | no | no | no | no | no | tombstone only |
+
+| Transition | Initiator role | Approvals (default) | Quorum commit | Notice to clients | Audit kind |
+|---|---|---|---|---|---|
+| Generate / Rotate | `namespace.key-admin` or rotation schedule | none | yes | `RotationAvailable` (SEAM-15 §3.14) | `kms.key.created`, `kms.key.rotated` |
+| Revoke | `namespace.key-admin`, `system.kms-admin` | none (revocation is never delayed) | yes, then `RevocationSeq + 1` | `RevocationNotice` | `kms.key.revoked` |
+| Retire | `namespace.key-admin` | 1 other key admin if the rewrap campaign is not complete | yes | `PolicyChanged` | `kms.key.retired` |
+| Recover (Retired→DecryptOnly) | `namespace.key-admin` | 1 other key admin | yes | `PolicyChanged` | `kms.key.recovered` |
+| Reinstate (Revoked→DecryptOnly) | `namespace.key-admin` | 2 other key admins + `system.security-admin` | yes, new `RevocationSeq` | `PolicyChanged` | `kms.key.reinstated` |
+| Destroy request / cancel / complete | `namespace.key-admin` | 2 other key admins (§3.20) | yes (intent, cancel, completion) | none | `kms.key.destroy_intent`, `kms.key.destroy_cancelled`, `kms.key.destroyed` |
+
+[ARCH] Changing the encryption provider or algorithm is a new bucket and copy, never an in-place re-encryption; the
+KMS implements only same-profile rewrapping (MVP §10 L643, L657, L742; MKT L485). [PROPOSED] A lineage never
+changes provider, purpose, domain or wrap construction; a different provider is a different lineage in a new
+security domain.
+
+### 3.8 Authority record and namespace key domains
+
+[PROPOSED] Record shapes and struct codes:
+
+```rust
+// crates/nv-stx-kms-core/src/authority.rs
+pub struct AuthorityRecord {                              // struct 0x2201, family 0x01
+    pub authority_id: KeyAuthorityId, pub epoch: AuthorityEpoch,
+    pub trust_domain: TrustDomain,                        // prod | dev-<id> (SEAM-13)
+    pub custody: ProfileRef,                              // §3.2
+    pub admitted_transport: BTreeSet<ProfileRef>,         // hybrid-kms, pqc-authenticated-kms, legacy-classical-only
+    pub officers: OfficerPolicy,                          // n, k, recovery_generation
+    pub sek_generation: SekGeneration,
+    pub min_software: ReleaseFloor,                       // refuse unseal on an older signed release
+    pub defaults: AuthorityPolicy,                        // §3.9 defaults, limits
+    pub backup: KmsBackupPolicy,                          // §3.21
+    pub ausk_public: Vec<PublicKeyInfo>,                  // pinned trust anchors for clients (SEAM-15 descriptor)
+    pub genesis_approval: KmsApprovalId,
+}
+// crates/nv-stx-kms-core/src/domain.rs
+pub struct NamespaceKeyDomainRecord {                     // struct 0x2210, family 0x10
+    pub scope: NamespaceScope,                            // tenant + namespace
+    pub hierarchy_id: KeyHierarchyId,                     // SEAM-03 encryption_hierarchy_ref
+    pub state: DomainState,
+    pub custody: ProfileRef, pub required_transport: ProfileRef,   // from NamespaceSecurityProfile.key_profiles (SEAM-02)
+    pub revocation_class: RevocationClass,                // standard | strict (SEAM-15 §3.11.3)
+    pub recovery_generation: RecoveryGeneration,
+    pub nrk: KeyRef, pub nrsk: KeyRef,
+    pub security_domains: BTreeSet<SecurityDomainId>,
+    pub provider: CustodyProviderId,
+    pub restore: Option<(RestoreId, RestorePhase)>,       // SEAM-24 restore; Some only while Restoring (table below)
+    pub created: AuditIndex, pub state_stamp: AuthorityStamp,
+}
+#[repr(u8)] pub enum DomainState { Active = 1, Suspended = 2, Deleting = 3, Restoring = 4, Tombstoned = 5 }
+#[repr(u8)] pub enum RestorePhase { Staging = 1, Promoting = 2 }
+```
+
+| Transition | Trigger | KMS behaviour | Tag |
+|---|---|---|---|
+| (none) → Active | `EnsureKeyDomain` from CP-023 when the namespace first selects a key-using feature, idempotent by request ID | Generate NSK, NRK, NRSK; escrow NSK under ARR; commit; publish `NamespaceTrustKeyRecord` | [ARCH] KMS used only when a selected feature needs it (MVP §10 L617); lazy activation measured (CONF §5.4 L225); [PROPOSED] trigger |
+| Active → Suspended | namespace suspension (SEAM-17/CP-023) | Deny new leases (`NAMESPACE_INACTIVE`); revoke active leases of the namespace (reason `namespace_suspended`); keep every key version | [ARCH] suspension denies new access and fences capabilities (MVP §6 L464) |
+| Suspended → Active | resume | Leases may be acquired again | [ARCH] (MVP §6 L464) |
+| Active/Suspended → Deleting | namespace deletion | No new leases; schedule destruction of versions only as clearances arrive | [ARCH] key versions block destructive teardown until protection ends (MVP §6 L464) |
+| (none) → Restoring (`Staging`) | R4 namespace section import for DR or a replacement authority (§3.21), carrying the SEAM-24 `restore_id` | Only restore-scoped staging leases, and only after nv-stx-verifier admission of the target nv-stx-storage identity (SEAM-24 V6): `backup-wrap` `UNWRAP` (role `BackupWorker`) and `metadata-value` `OPEN` (role `Storage`), both held inside nv-stx-storage, bound to the domain's `restore_id` and revoked when promotion begins or the restore is aborted; every data-path grant (`WRAP`, `SEAL`, `MAC`, `FINGERPRINT`, `IssueDekBatch`, other purposes) stays refused | [PROPOSED] following [ARCH] restore into a fenced staging domain, recover required keys, then publish after checksum/ACL verification (MVP §14 L1011); consumer SEAM-24 §3.14.3 |
+| Active/Suspended or Restoring (`Staging`) → Restoring (`Promoting`) → Active/Suspended | SEAM-24 restore or DR promotion begins and completes (`SetKeyDomainState`; SEAM-02 §3.15) | No leases while `Promoting`; on completion the domain returns to `Active` or `Suspended` to match the namespace and `restore` is cleared | [PROPOSED] (SEAM-02 §3.15; SEAM-24 §3.14.4) |
+| Deleting → Tombstoned | last version and roots destroyed | IDs never reused; escrow deleted; tombstone kept | [ARCH] retired IDs stay tombstoned (MVP §6 L464) |
+
+Billing or license state never moves a domain: [ARCH] billing suspension never revokes decryption keys merely for
+license expiry; license expiry cannot revoke object encryption keys (ADMIN §7 L239; MKT L669). [PROPOSED] The KMS
+rejects any revocation, suspension or destruction whose stated reason is billing or licensing (`KMS_REASON_REJECTED`).
+
+### 3.9 Key policy
+
+[ARCH] Profile changes use the same signed, versioned policy and audit path as other security changes (MVP §15
+L1075). Signed records bind namespace, issuer/key version, purpose, policy generation and validity; replay and
+rollback are rejected (MVP §10 L728). [PROPOSED] One `KeyPolicyRecord` per (namespace, security domain, purpose),
+signed by the namespace NRSK and delivered to clients as SEAM-15 `SignedKeyRecord` type 1:
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `domain` | `KeyDomain` | — | (scope, security domain or none, purpose) |
+| `policy_generation` | `KeyPolicyGeneration` (SEAM-02 §3.8; u64 on the wire) | 1 | strictly increasing; clients reject lower [ARCH] (MVP §10 L728) |
+| `allowed_roles` | set of `KmsClientRole` with `KeyOps` per role | purpose table of SEAM-15 §3.4 | the KMS enforces this authoritatively [ARCH] (MVP §10 L708) |
+| `modes` | set of `ReleaseMode` | `{leased-working-key}` (software); `{prewrapped-pool}` (HSM without export) | `leased-working-key` only if `export_permitted` [ARCH] (MVP §10 L736) |
+| `export_permitted` | bool | true (software); false (HSM) | HSM intermediate leaves the HSM only when deliberately permitted [ARCH] (MVP §10 L736) |
+| `all_secrets_in_hsm` | bool | false | true ⇒ local-decryption profiles are rejected at bucket-profile admission [ARCH] (MVP §10 L736) |
+| `max_ttl_ms` | u32 | 900 000 (`standard`), 300 000 (`strict`) | SEAM-15 §3.11.3; final values in M0 [ARCH] (MVP §3 L278) |
+| `revocation_class`, `confirm_within_ms` | enum, u32 | `standard`, 0 | `strict` requires `confirm_within_ms` > 0 |
+| `rate` | `{leases_per_s u32, unwraps_per_s u32, burst u32}` | 200, 2 000, 4× | per namespace [ARCH] per-namespace rate limits (CONF §5.4 L225) |
+| `pool` | `{target u16, refill_at u16, max_batch u16}` | 64, 16, 256 | mode 2 only [ARCH] bounded pool (MVP §10 L641) |
+| `required_transport` | `ProfileRef` | namespace profile | a session below it is refused [ARCH] (MVP §10 L730) |
+| `wrap_algs` | set of u16 | `{aes256-kwp-ctx-v1}` | SEAM-15 registry |
+| `destroy_approvals` | u8 | 2 | §3.20 |
+| `not_before`, `not_after` | SEAM-06 `UnixMillis` each | signing leader's `QualifiedNow.lower`, +365 d | KMS re-signs before expiry |
+| `signatures` | list | ECDSA P-384 (M1) [PROPOSED] (OD-KEY-08); + ML-DSA-65 (M2) [ARCH] (MVP §10 L715; §21 L1572) | both required when the migration profile names both [ARCH] (MVP §10 L715) |
+
+### 3.10 Lease decisions (server side of SEAM-15 §3.13)
+
+[ARCH] At every key acquisition or renewal check current authorization/revocation and issue only the permitted
+bounded lease over the qualified PQ channel or authenticated development IPC (MVP §3 L276). Check recipient
+identity, device admission, current namespace/purpose policy and bounded lease validity (MVP §3 L269). Key
+issuance/renewal needs a current quorum-authorized policy decision; a stale leader or minority cannot extend leases
+(MVP §10 L676). Validate namespace/purpose/current authority on every pooled operation and completion, including HSM
+sessions (MVP §10 L667). Mandatory release fields: actor/namespace/purpose, key version, recipient evidence, lease
+expiry and revocation (ADMIN §9.4 L316). An admission result is never treated as a transferable bearer decryption key,
+and roots are never released to lb/storage (MVP §3 L276). Production service credentials, namespace grants and data
+keys stay unavailable until the independently authorized admission path succeeds (ADMIN §1.1 L46); no new
+credentials, keys or capabilities are issued before admission, and existing leases stay bounded after an admission
+failure (MVP §18 L1323).
+
+[PROPOSED] **Decision at apply time.** A lease (or renewal, pool batch, remote unwrap) is a log entry. The leader
+does cheap session-level checks, proposes `IssueLease`, and the state machine evaluates the policy-dependent checks
+deterministically at the entry's log position on every member. The grant exists only if the entry commits and its
+apply result is `Granted`. Because a minority or deposed leader cannot commit, it cannot grant or renew; because a
+revocation committed earlier in the log is visible at apply, a known revocation stops every later grant. The lease
+record and its K1 audit record are written by the same entry, so the audit is durable before material is released.
+
+```rust
+// crates/nv-stx-kms-core/src/policy.rs
+pub struct SessionFacts {                         // fixed at HELLO, re-verified on certificate/admission change
+    pub recipient: Recipient,                     // node_id, role (KmsClientRole, SEAM-15 §3.4), instance_id, instance_generation, admission_id, client_spki_sha256
+    pub admission_expires: UnixMillis,            // SEAM-13 decision not_after_ms; compared with a QualifiedNow.upper, so uncertainty only shortens
+    pub admission_feed_generation: u64,
+    pub scope: SessionScope, pub node_mode: NodeMode, pub development_epoch: u64,
+    pub transport: KeyTransportReport,            // SEAM-15 §3.19, as observed by this member
+}
+pub struct LeaseProposal {                        // log entry payload (encrypted under SEK)
+    pub request_id: KeyRequestId, pub body_digest: [u8; 32],
+    pub session: SessionFacts,
+    pub kind: LeaseKind,                          // Acquire | Renew(LeaseId) | DekBatch{count} | Unwrap{items} | Rewrap{to}
+    pub domain: KeyDomain, pub selector: KeySelector, pub ops: KeyOps, pub mode: ReleaseMode,
+    pub requested_ttl_ms: u32,
+    pub leader_received_at: QualifiedNow,         // SEAM-06 interval at the leader; audit, and rows 2 and 9 use its upper bound
+                                                  // so every member decides alike; it can only deny or shorten, never extend a lease
+}
+pub enum LeaseDecision { Granted(LeaseRecord), Denied(KeyStatus, DenyDetail) }
+pub fn decide_lease(view: &StateView, p: &LeaseProposal) -> LeaseDecision; // pure; identical on every member
+```
+
+| # | Check (SEAM-15 §3.13 row) | Where | Failure (`KeyStatus`) | Tag |
+|---|---|---|---|---|
+| 1 | Negotiated TLS version/suite/group meets the scope's required transport profile | session (at HELLO) and apply (policy may have tightened) | `TRANSPORT_PROFILE_MISMATCH` | [ARCH] (MVP §10 L714, L730) |
+| 2 | Admission decision: verifier signature, audience `kms`, subject SPKI = client certificate, role and scope covered, not expired | session; expiry re-checked at apply: `leader_received_at.upper < admission_expires` | `DENIED_ADMISSION` | [ARCH] (MVP §3 L269, L276; §18 L1323) |
+| 2a | Admission not in the replicated `AdmissionFloor` family; verifier feed not older than `max_feed_staleness` (SEAM-13 default 120 s) | apply / leader pre-check | `DENIED_ADMISSION` | [ARCH] known revocation stops new grants (MVP §3 L278); staleness bound SEAM-13 |
+| 2b | `node_mode` and trust domain match the authority (`prod` authority refuses `development`) | session | `DEVELOPMENT_MODE_CONFLICT` | [ARCH] (PDE §3 L64; ADMIN §9.5 L336) |
+| 3 | Domain state `Active`, or `Restoring` (`Staging`) for a restore-scoped staging lease only (§3.8) | apply | `NAMESPACE_INACTIVE` | [ARCH] (MVP §6 L464); staging exception [PROPOSED] (MVP §14 L1011) |
+| 4 | Declared `KmsClientRole` is permitted for the admitted SEAM-02 `ServiceRole` (SEAM-15 §3.4) and listed in `allowed_roles` for the purpose and ops; instance assigned to the namespace (assignment set delivered by the agent descriptor) | apply | `DENIED_ROLE` | [ARCH] (MVP §10 L708) |
+| 5 | Security domain and BEP belong to the namespace and name this authority | apply | `NAMESPACE_MISMATCH` | [ARCH] (MVP §10 L732) |
+| 6 | Selected key version belongs to (namespace, domain, purpose); its state permits the ops (§3.7 table) | apply | `NAMESPACE_MISMATCH` / `KEY_REVOKED` / `KEY_UNAVAILABLE` | [ARCH] (MVP §10 L732; §18 L1319) |
+| 7 | Entry committed by the current quorum | consensus | `NOT_AUTHORITATIVE {leader_hint}` | [ARCH] (MVP §10 L676) |
+| 8 | Mode permitted by the policy (`export_permitted`) | apply | `MODE_NOT_PERMITTED` | [ARCH] (MVP §10 L736) |
+| 9 | `ttl = min(requested, policy.max_ttl, admission remaining, evidence/collateral age remaining)`, remaining times measured from `leader_received_at.upper`; `renew_after = ttl × U(0.5, 0.7)` seeded by `(node_id, lease_id)` | apply | clamp | [ARCH] bounded lease (MVP §3 L269); stagger (MVP §10 L740) |
+| 10 | Namespace token bucket and provider/HSM budget | leader pre-check (token bucket state is leader-local; HSM budget is provider-local) | `RATE_LIMITED` / `OVERLOADED` + `retry_after_ms` | [ARCH] (MVP §10 L641, L740; CONF §5.4 L225) |
+| 11 | `RuntimePolicyAdvisor` / `SecuritySignalSource` denial (SEAM-26) | leader pre-check, committed as an advisory denial fact | `DENIED_POLICY` | [ARCH] advice may only add denial, never release keys (CPD §4 L178; NVI L129) |
+| 12 | Audit record in the same entry; K1 audit family not at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` tier (§3.23) | apply | `UNAVAILABLE` with `TEL_AUDIT_RESERVE_FULL` in its `ErrorStatus` | [ARCH] durable audit (MVP §10 L663); fields (ADMIN §9.4 L316); reserve behaviour (MVP §16 L1195) |
+| 13 | Respond: `LeaseGrant` with `AuthorityStamp` of the entry; material unwrapped by the responding member and sent only in a `SECRET_BODY` frame | leader after commit | — | [PROPOSED] |
+
+**Idempotency** [PROPOSED; matches SEAM-15 §3.13 and SEAM-20 §3.15]: `RequestDedup` (family 0x22) maps
+`(scope, request_id)` to `(lease_id, body_digest)` for 10 minutes. A retry with the same digest returns the
+committed lease (material re-sent by whichever member answers); a different digest returns `REPLAY_REJECTED`. A
+leader that loses leadership between commit and response causes a retry that the new leader answers from the
+record, so a crash never yields two leases for one request.
+
+**Remote operations.** `UnwrapDeks` items are validated individually: the KMS re-derives `WrapContext v1` from
+the item's KEY_CONTEXT and the session scope and never trusts the client's key ID [ARCH] (MVP §10 L667, L732).
+`RewrapEnvelopes` runs only within an unchanged provider/profile [ARCH] (MVP §10 L643, L742). `IssueDekBatch`
+generates fresh random DEKs each call; a retried call yields a new batch [PROPOSED] (SEAM-15 §3.13).
+
+**Lease bookkeeping** [PROPOSED]:
+
+```rust
+pub struct LeaseRecord {                       // struct 0x2220, family 0x20
+    pub lease_id: LeaseId, pub key: KeyRef, pub ops: KeyOps, pub mode: ReleaseMode,
+    pub recipient: Recipient, pub request_id: KeyRequestId,
+    pub issued: AuthorityStamp,
+    pub issued_at: QualifiedNow,                // SEAM-06 interval copied from the proposal; audit and bookkeeping only, never extends a lease
+    pub ttl_ms: u32, pub renewals: u32,
+    pub state: LeaseState,                      // Active | Released | Revoked | Expired
+    pub revocation_seq_at_issue: RevocationSeq, pub policy_generation: KeyPolicyGeneration,   // SEAM-02 §3.8
+    pub transport_digest: [u8; 32],             // SHA-256 of the canonical KeyTransportReport
+    pub pool: Option<PoolInfo>,                 // {count, wrapped_digest} for DEK batches
+    pub audit: AuditIndex,
+}
+```
+
+[PROPOSED] The client enforces its own deadline from its monotonic clock (SEAM-15 INV-KEY-30); the KMS never needs to expire
+a lease to make it unusable. For its own decisions (destruction, retirement, status counts) the KMS treats a lease
+as possibly live until its current `QualifiedNow.lower` passes `issued_at.upper + ttl` (the interval replaces a
+separate clock-uncertainty margin; SEAM-06 §3.15). While its own trusted time is unavailable, it treats every
+lease as possibly live. After any leader change, it treats every lease as possibly live until at least `max_ttl`
+after the new leader's election (conservative). Records are removed 1 hour after that bound.
+
+### 3.11 Revocation, authority stamps and epochs
+
+[ARCH] Known revocation stops new grants immediately and a timeout never extends existing leases (MVP §3 L278).
+Minorities must not renew leases or roll back revocation; valid cached worker leases obey the documented deadline
+(MVP §18 L1321). Revocation invalidates caches and active capabilities within a documented deadline (MVP §10 L645).
+
+| Item | Rule | Tag |
+|---|---|---|
+| `RevocationSeq` | authority-wide u64; each `RevocationRecord` (family 0x30) commits `seq + 1` with items `{scope?, lease_ids?, key_ref?, purpose?, admission_id?, recipient?, reason}` | [PROPOSED] |
+| Reasons | `security_incident`, `key_compromised`, `admission_revoked`, `namespace_suspended`, `member_removed`, `policy_change`, `operator_request`; never `billing`/`license` | [ARCH] for the exclusion (ADMIN §7 L239; MKT L669) |
+| Verifier feed | the KMS leader ingests `RevocationFeed` deltas (SEAM-13 `WatchRevocations`) as `IngestAdmissionRevocations` entries; the affected admissions enter `AdmissionFloor` (family 0x31) and get a `RevocationRecord` | [ARCH] admission revocation stops new grants (MVP §3 L278); [PROPOSED] ingestion |
+| Notice fan-out | after apply, every member pushes `RevocationNotice` (SEAM-15 §3.14) to the sessions it hosts within 1 s; unacked notices are retried until the session closes | [PROPOSED] target; deadline formula SEAM-15 §3.11.3 |
+| `AuthorityStamp` | `{term u64, commit_index u64, member_id}` (SEAM-15); `term = (authority_epoch << 40) \| raft_term` so a restored authority (§3.21) always compares higher than any stamp a client saw before; requires `authority_epoch < 2^24` and `raft_term < 2^40` (a member that would exceed either refuses to campaign and raises `KMS_STATE_CONFLICT`; restore refuses an epoch that would overflow) | [PROPOSED] (OD-KMS-07) |
+| Restore jump | a restored authority sets `RevocationSeq = backup_seq + 2^32` and answers every reconnect with `resync = true` | [PROPOSED]; serves [ARCH] no rollback of revocation (MVP §18 L1321) |
+| `ConfirmLeases` | answered from applied state; a member whose applied index lags the leader's commit index by more than 5 s answers `NOT_AUTHORITATIVE` | [PROPOSED] |
+
+### 3.12 State store: families, key encoding, values
+
+[ARCH] KMS bootstrap credentials, trust anchors, encrypted key state and recovery records live on independent
+DPU-local storage with protected independent backups, recoverable without S3, the storage TiKV/PD deployment, the
+console or the same KMS key that is needed to open them (MVP §10 L678). A maintained consensus/storage
+implementation is selected at M0 for the scoped policy/key-reference journal and snapshots (MVP §10 L676).
+[PROPOSED] The state store is an embedded replicated KV under the selected library (OD-KMS-02), on the member's own
+state device under `/var/lib/nv-stx/kms/` (development profile: `/var/lib/nv-stx/dev/kms`; paths owned by SEAM-19;
+never on a CP-014 pool (SEAM-04), a TiKV device or a host-exported disk).
+
+```rust
+// crates/nv-stx-kms-core/src/state/machine.rs
+pub enum Command {                                   // the only things that change KMS state
+    InitAuthority(Genesis), SetAuthorityPolicy(AuthorityPolicy), RotateSek { gen: SekGeneration },
+    AddMember(MemberJoin), PromoteMember(KmsMemberId), RemoveMember(KmsMemberId),
+    ChangeOfficerSet(OfficerSetChange), RecordRecoveryTest(RecoveryTestResult),
+    AdmitProvider(ProviderAdmission), DisableProvider(CustodyProviderId),
+    EnsureDomain(DomainCreate), SetDomainState(DomainStateChange), RegisterSecurityDomain(SdCreate),
+    PutPolicy(SignedKeyPolicy),
+    CreateLineage(LineageCreate), AddVersion(VersionCreate), TransitionVersion(VersionTransition),
+    IssueLease(LeaseProposal), ReleaseLeases(Vec<LeaseId>), Revoke(RevocationRecord),
+    IngestAdmissionRevocations(FeedDelta),
+    CreateApproval(ApprovalRequest), Decide(ApprovalDecision),
+    RecordBackup(BackupRecord), RewrapProgress(RewrapReport),
+    AuditOnly(AuditRecord),                           // e.g. downgrade rejected, unseal ceremony events
+    SealAuditBatch(SealedAuditBatch),                 // SEAM-18 AuditBatch v1 over an AuditIndex range (§3.23)
+    AckAuditBatch { sink: ExportSinkId, batch_seq: u64, batch_digest: [u8; 32] },   // SEAM-18 sink ID; AuditAck::Durable only (§3.23)
+}
+pub struct Entry { pub commands: Vec<Command>, pub audit: Vec<AuditRecord> } // applied atomically
+```
+
+**Key encoding** (`schemas/records/kms/families.v1.toml`) [PROPOSED]: `family u8 ‖ fields`, IDs 16 B,
+integers big-endian, so byte order is the iteration order and one namespace is one contiguous prefix range
+(`family ‖ tenant ‖ namespace`), which makes a namespace-scoped export or restore a prefix scan [ARCH basis: scoped
+restore per namespace, never rewinding others (MVP §14 L1011)].
+
+| Family | Name | Key layout | Value (struct code) | Encrypted |
+|---|---|---|---|---|
+| 0x01 | Authority | `01` | `AuthorityRecord` 0x2201 | SEK |
+| 0x02 | Member | `02 ‖ member_id` | `MemberRecord` 0x2202 | SEK |
+| 0x03 | Officer | `03 ‖ officer_id` | `OfficerRecord` 0x2203 | SEK |
+| 0x04 | Provider | `04 ‖ provider_id` | `CustodyProviderRecord` 0x2204 | SEK |
+| 0x05 | AuthorityEscrow | `05 ‖ recovery_generation u64 ‖ secret_kind u16 ‖ secret_generation u64` | `EscrowRecord` 0x2205 | plaintext structure, wrapped secret (also in the unseal manifest) |
+| 0x10 | Domain | `10 ‖ tenant ‖ namespace` | `NamespaceKeyDomainRecord` 0x2210 | SEK |
+| 0x11 | SecurityDomain | `11 ‖ tenant ‖ namespace ‖ security_domain` | `SecurityDomainRecord` 0x2211 | SEK |
+| 0x12 | Policy | `12 ‖ tenant ‖ namespace ‖ security_domain ‖ purpose u16` | `SignedKeyPolicy` 0x2212 | SEK |
+| 0x13 | Lineage | `13 ‖ tenant ‖ namespace ‖ key_id` | `KeyLineageRecord` 0x2213 | SEK |
+| 0x14 | Version | `14 ‖ tenant ‖ namespace ‖ key_id ‖ version u64` | `KeyVersionRecord` 0x2214 | SEK (material additionally wrapped) |
+| 0x15 | NamespaceEscrow | `15 ‖ tenant ‖ namespace ‖ recovery_generation u64` | `EscrowRecord` 0x2205 | SEK (NSK additionally ARR-wrapped) |
+| 0x16 | RewrapCampaign | `16 ‖ tenant ‖ namespace ‖ campaign_id` | `RewrapCampaign` 0x2216 | SEK |
+| 0x17 | TrustKey | `17 ‖ tenant ‖ namespace ‖ signer_key_id` | `NamespaceTrustKeyRecord` 0x2217 | SEK |
+| 0x20 | Lease | `20 ‖ tenant ‖ namespace ‖ lease_id` | `LeaseRecord` 0x2220 | SEK |
+| 0x21 | LeaseByRecipient | `21 ‖ node_id ‖ instance_id ‖ lease_id` | empty (index) | — |
+| 0x22 | RequestDedup | `22 ‖ tenant ‖ namespace ‖ request_id` | `{lease_id, body_digest, until}` 0x2222 | SEK |
+| 0x30 | Revocation | `30 ‖ revocation_seq u64` | `RevocationRecord` 0x2230 | SEK |
+| 0x31 | AdmissionFloor | `31 ‖ admission_id` | `{reason, feed_generation}` 0x2231 | SEK |
+| 0x40 | Approval | `40 ‖ approval_id` | `ApprovalRecord` 0x2240 | SEK |
+| 0x50 | Backup | `50 ‖ backup_id` | `BackupRecord` 0x2250 | SEK |
+| 0x60 | Audit | `60 ‖ audit_index u64` | `AuditRecord` 0x2260 `{scope, event: bytes}`: `event` is the exact `nvstx.audit.v1` protobuf event (SEAM-18 §3.5) as an opaque byte field, never re-encoded | SEK |
+| 0x61 | AuditCursor | `61 ‖ sink_id` (SEAM-18 `ExportSinkId`, SEAM-02 0x00A5; the K1 stream is the only audit stream in this store, so the SEAM-18 key `(sink, stream)` reduces to `sink_id`) | `AuditCursorRecord` 0x2261 `{last_durable_batch_seq u64, batch_digest[32]}`: the SEAM-18 §3.8 R2 cursor, advanced only by `AckAuditBatch` on `AuditAck::Durable` for that exact `batch_digest` | SEK |
+| 0x62 | AuditBatch | `62 ‖ batch_seq u64` | `AuditBatchRecord` 0x2262: every SEAM-18 `AuditBatch` v1 field except `events`, whose exact bytes are the family 0x60 events of the batch's `AuditIndex` range (R1 copy, SEAM-18 §3.8) | SEK |
+| 0x7F | Meta | `7F ‖ name` | format version, registry digests, `min_software` | plaintext, signed by AuSK |
+
+**Values** [PROPOSED]: DM-CBE/1 struct (SEAM-02 §3.16: struct code + schema version + fields) then
+`kms-store-gcm-v1` under the current SEK generation. A value whose struct code or schema version is unknown makes
+the member refuse to unseal (`KMS_STATE_FORMAT_UNKNOWN`) [ARCH] unknown required ⇒ reject (MVP §4 L333, L339).
+Consensus metadata kept by the library (term, vote, commit index, membership) stays plaintext so sealed members can
+vote and store entries; every entry payload (`Entry`) is encrypted under SEK; snapshot chunks (≤ 1 MiB) likewise.
+Snapshots are taken every 10 000 entries or 64 MiB of log, whichever first [PROPOSED; measured in M0].
+
+`MemberRecord` (0x2202) [PROPOSED]: `member_id, node_id, role (Learner|Voter), state (Joining|Active|Removing|
+Removed), site/rack/server/power (SEAM-11 inventory at join), admission_id, kms_cert_spki_sha256, listeners
+{client, peer} (SEAM-12 IDs), software_digest, hardening_digest, joined_stamp`. Removed member IDs are never reused.
+
+`OfficerRecord` (0x2203) [PROPOSED]: `officer_id, principal_id (SEAM-14), share_index u8 (1..=n), recovery_generation,
+state (Active|Removed), enrolled_audit`. No officer secret is ever stored.
+
+### 3.13 Consensus, membership and `nvkms-peer/1`
+
+[ARCH] Three independent members for a one-member-loss target across three racks for a one-rack-loss target where
+those racks exist; five members for two losses; placement and backend survival are separate checks; one physical
+card/server is one voter regardless of process or namespace count; no bespoke consensus protocol (MVP §10 L676).
+Admit KMS peers before replication/unseal (MVP §3 L269). Software-profile keys replicate only to admitted members
+over the required PQ channel (MVP §10 L680).
+
+```rust
+// crates/nv-stx-kms-core/src/consensus/engine.rs: the adapter boundary over the M0-selected library
+pub trait ConsensusEngine: Send + Sync {
+    async fn propose(&self, sealed_entry: Vec<u8>) -> Result<Committed, KmsError>;     // returns (term, index)
+    async fn read_index(&self) -> Result<LogPosition, KmsError>;                        // linearizable reads
+    fn status(&self) -> ConsensusStatus;          // role, term, commit/applied index, voters, leader, lag per peer
+    async fn change_membership(&self, c: MembershipChange) -> Result<Committed, KmsError>; // learner→voter, remove
+    async fn transfer_leadership(&self, to: KmsMemberId) -> Result<(), KmsError>;
+    fn set_campaign_allowed(&self, allowed: bool); // false while sealed (OD-KMS-16)
+}
+```
+
+**Peer protocol `nvkms-peer/1`** (`schemas/rpc/kms/v1/peer.proto`) [PROPOSED]: listener `kms.peer` 7461 on the
+`KmsPeer` plane (SEAM-12), TLS 1.3 with the authority's transport profile, mTLS with `kms`-plane certificates
+(SEAM-13 `kms-mtls-v1`), ALPN `nvkms-peer/1`. Frame header identical in shape to SEAM-15 §3.12.3 (24 bytes,
+big-endian) with magic `4E 56 4B 50` ("NVKP"); `SECRET_BODY` (flag `0x0002`) rules of SEAM-15 apply.
+
+| `frame_type` | Name | Body | Notes |
+|---|---|---|---|
+| 0x01 / 0x02 | `PEER_HELLO` / `PEER_HELLO_ACK` | `{authority_id, epoch, member_id, node_id, admission_result, software_digest, store_format, engine_id+version, features, sealed: bool, last_applied: (term, index), trust_domain}` | Nothing else flows before both sides accept |
+| 0x10 | `CONSENSUS` | opaque library message bytes | after admission only |
+| 0x11 / 0x12 | `SNAPSHOT_CHUNK` / `SNAPSHOT_ACK` | `{snapshot_id, offset u64, last bool, bytes ≤ 1 MiB (already SEK-encrypted)}` | resumable |
+| 0x20 | `UNSEAL_REQUEST` | `{member_id, recovery_generation_known, sek_generation_known, nonce[32]}` | sent by a sealed member |
+| 0x21 | `UNSEAL_TRANSFER` | `{arr, recovery_generation, sek[] by generation, nonce echo}` | `SECRET_BODY`; only to an admitted voter/learner in committed membership |
+| 0x30 | `MEMBERSHIP_NOTICE` | `{change, stamp}` | closes sessions of removed members |
+| 0x40 / 0x41 | `GOAWAY` / `SESSION_ERROR` | as SEAM-15 | |
+| 0x50 / 0x51 | `PING` / `PONG` | `{nonce u64}` | |
+
+Peer admission checks before any `CONSENSUS` frame [ARCH] (MVP §3 L269, L274) [PROPOSED list]: `kms`-plane chain
+valid; admission decision for role `kms` current and not in `AdmissionFloor`; `member_id` present in committed
+membership (or an approved pending join); not a removed ID; same `authority_id` and `epoch`; same trust domain;
+negotiated TLS profile verified; hardening digest equal to the committed `MemberRecord`.
+
+**Member join** [ARCH] (MVP §3 L274; §17 L1202) [PROPOSED sequence]:
+
+```mermaid
+sequenceDiagram
+    participant SA as Security admin + KMS admin (nv-stxctl)
+    participant AG as nv-stx-agent on new KMS card
+    participant V as nv-stx-verifier
+    participant L as KMS leader
+    participant N as nv-stx-kms on new card
+    AG->>AG: hardening preflight (SEAM-19 record)
+    AG->>V: device evidence, kms service CSR (SEAM-13)
+    V-->>AG: device + service admission (role kms), kms-plane certificate, svc leaf (role kms) for verifier.api
+    SA->>L: AddMember request (kms-admin) via KmsAdmin
+    L->>L: create approval; placement check (SEAM-11 KmsMembers)
+    SA->>L: Approve (security-admin, not the requester)
+    L->>L: commit AddMember as learner
+    N->>L: PEER_HELLO (admission_result, sealed=true)
+    L->>L: peer admission checks
+    L-->>N: snapshot chunks, log (SEK-encrypted)
+    N->>L: UNSEAL_REQUEST
+    L-->>N: UNSEAL_TRANSFER (ARR, SEK) over hybrid TLS
+    N->>N: open store, unseal NSKs, verify commitments, catch up
+    L->>L: commit PromoteMember (voter)
+```
+
+[ARCH] A replacement card receives fresh admission and never inherits the failed card's authority from copied
+state; restoring data keys never needs the old card's private key (ADMIN §9.4 L319; MVP §17 L1202). [PROPOSED] A
+replacement is a new `KmsMemberId`; the failed member is removed first (or concurrently when quorum allows) and
+its ID tombstoned; no state copied from the failed card is trusted (`KMS_MEMBER_NOT_ADMITTED`).
+
+[PROPOSED] Placement claims follow SEAM-11: three voters in three racks ⇒ `rack-level`; fewer racks ⇒
+`server-level` with an explicit label (OD-TOP-19); one card ⇒ `single-failure-domain` (development only).
+
+### 3.14 Seal states, unseal and escrow
+
+[ARCH] Do not place the automatic unseal secret beside the encrypted database; a TPM may assist local unseal but a
+device-bound blob is never the only recovery copy; support remote authenticated recovery/unseal with the configured
+administrator approval quorum; never expose recovery secrets in CLI arguments, logs or console responses; rebooting
+all members together requires this independent unseal path (MVP §10 L678).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Uninitialized
+    Uninitialized --> Sealed: InitAuthority (genesis, then immediately Unsealed) or joined as learner
+    Sealed --> Unsealing: officer ceremony started / UNSEAL_REQUEST sent / TPM bundle opened
+    Unsealing --> Unsealed: ARR reconstructed, commitments match, store opens, NSKs unwrap, floors pass
+    Unsealing --> Sealed: ceremony expired or failed (shares zeroized)
+    Unsealed --> Sealed: SealMember, admission lost, process restart, quarantine
+    Sealed --> Quarantined: rollback detected, format unknown, hardening failed, admission revoked
+    Quarantined --> Sealed: security-admin clears after investigation
+    Unsealed --> Decommissioned: RemoveMember completed (state zeroized)
+    Decommissioned --> [*]
+```
+
+| Seal state | Votes / stores log | Leads | Serves `nvkms/1` | Serves admin | Secrets in memory |
+|---|---|---|---|---|---|
+| Uninitialized | no | no | no | `InitAuthority` (local) and status only | none |
+| Sealed | yes, after peer admission | no | `HELLO` answered with `KMS_SEALED` → client sees `KEY_UNAVAILABLE` | member status, unseal shares, recovery test refused | none |
+| Unsealing | yes | no | as Sealed | ceremony progress | submitted shares (locked memory) |
+| Unsealed | yes | yes | yes | all | ARR, SEK generations, NSKs, NRKs, KEK/working-key cache |
+| Quarantined | no | no | no | status only | none |
+
+**Escrow** (`schemas/records/kms/escrow.v1.md`) [PROPOSED]:
+
+```rust
+pub struct EscrowRecord {                       // struct 0x2205
+    pub scope: EscrowScope,                     // Authority | Namespace(NamespaceScope)
+    pub secret_kind: SecretKind,                // Sek | Nsk | Canary
+    pub recovery_generation: RecoveryGeneration,
+    pub secret_generation: Option<SekGeneration>,   // Some only for Sek; u64 in contexts and keys, absent = 0 (§3.6)
+    pub wrapped: Vec<u8>,                       // kms-kwp-ctx-v1(ARR, EscrowContext, secret)
+    pub commitment: [u8; 32],                   // HMAC-SHA-256(secret, "nvstx-kms-commit-v1" ‖ EscrowContext)
+}
+pub struct UnsealManifest {                     // /var/lib/nv-stx/kms/unseal/manifest.v1 (+ family 0x05 copy)
+    pub authority_id: KeyAuthorityId, pub epoch: AuthorityEpoch,
+    pub recovery_generation: RecoveryGeneration, pub threshold: u8, pub share_count: u8,
+    pub officers: Vec<(OfficerId, PrincipalId, u8 /* share x */)>,
+    pub arr_commitment: [u8; 32],               // HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ authority ‖ epoch ‖ gen)
+    pub sek_escrows: Vec<EscrowRecord>, pub canary_escrow: EscrowRecord,
+    pub min_software: ReleaseFloor, pub store_format: u16,
+    pub signature: Signature,                   // AuSK over the canonical bytes (checked after unseal)
+}
+```
+
+The manifest is non-secret: it holds only wrapped material and commitments, so a sealed member can run the ceremony
+without reading SEK-encrypted state. It lives on the KMS state device in a directory separate from the store files
+[PROPOSED]; it is not an unseal secret [ARCH distinction (MVP §10 L678)].
+
+**Unseal paths** [PROPOSED]:
+
+| Path | When | Steps | Authority |
+|---|---|---|---|
+| U1 peer unseal | one member restarts while an unsealed admitted peer exists | `UNSEAL_REQUEST` → peer admission checks → `UNSEAL_TRANSFER` (ARR + SEK generations) → open store → unwrap NSKs from escrow → catch up | already-trusted peers [ARCH] (MVP §3 L274); PQ channel [ARCH] (MVP §10 L680) |
+| U2 officer ceremony | all members sealed (full restart), or policy `peer_unseal = false` | k officers submit shares (below) → reconstruct ARR → verify `arr_commitment` → unwrap SEK → open store → verify manifest signature and `min_software` → unwrap NSKs; the first unsealed member then serves U1 to the others | configured approval quorum [ARCH] (MVP §10 L678) |
+| U3 TPM-assisted | `kms-custody-tpm-bootstrap` only, after qualification | TPM unseals LBK under the measured policy → unwrap the member's bundle (ARR) → as U2 from "verify"; TPM commands, PCR selection and sealing APIs: qualify in M0 against the exact BSP (TPM presence on fsp01 not probed) | [ARCH] optional, measured unseal policy, pinned release, never isolates running keys from the trusted OS (MVP §10 L673, L694, L698) |
+| U4 development auto-submit | `kms-custody-colocated-dev` only | the PDK session submits the single development share (k = n = 1) after each restart through the same ceremony API | [ARCH] real implementation in development (PDE §2 L35) |
+
+**Officer ceremony** [PROPOSED; ARCH rules cited]:
+
+```mermaid
+sequenceDiagram
+    participant O as Officer i (nv-stxctl, share from fd/TTY)
+    participant AG as nv-stx-agent on KMS card (node authority, mgmt TLS)
+    participant K as nv-stx-kms (Sealed)
+    O->>AG: authenticate (local principal or recovery identity; hybrid TLS group verified)
+    O->>AG: POST S/kms/members/{id}/unseal-shares {ceremony_id?, share}
+    AG->>K: SCC KmsAdmin SubmitUnsealShare (principal, officer_id, share in locked buffer)
+    K->>K: officer in manifest, share x matches officer, not already submitted
+    K-->>AG: {ceremony_id, received k_so_far of k, expires_at} (never echoes share)
+    Note over K: when k shares held: Lagrange-combine, check arr_commitment; on mismatch try subsets to name the bad share
+    K->>K: unwrap SEK, open store, verify manifest signature, min_software floor, epoch
+    K->>K: unwrap every current NSK escrow; zeroize shares; state Unsealed
+    K-->>AG: Readiness (ready) (SEAM-17 §3.21.1 SCC)
+```
+
+| Rule | Tag |
+|---|---|
+| Shares are read by `nv-stxctl keys unseal-share submit` from a TTY without echo or `--share-fd N`; a secret-looking argument is rejected | [ARCH] (MVP §10 L678); command and flag spellings are SEAM-17's (SEAM-17 §3.21.3, §3.24.1) |
+| Every network hop carrying a share uses TLS 1.3 with the authority's admitted hybrid group, verified after the handshake; the agent-to-KMS hop is the local SCC socket | [ARCH] every key-bearing hop protected (MVP §10 L730); [PROPOSED] application to shares |
+| Shares are submitted only to the KMS card's own management endpoint; the console channel and the cluster router never carry them | [ARCH] no recovery secrets in console responses (MVP §10 L678); [PROPOSED] routing rule |
+| Submitted shares live only in locked, non-dumpable memory, expire after 30 min, and are zeroized on completion, expiry, abort or process exit; they are never persisted, logged, traced or audited (audit records only officer ID, ceremony ID, outcome) | [ARCH] (MVP §10 L678; §16 L1097); [PROPOSED] window |
+| An officer's management session alone cannot unseal; the share is the second factor, and k distinct officers are required | [ARCH] approval quorum (MVP §10 L678) |
+| A member refuses to unseal when its binary is older than `min_software` or its store epoch/term is older than a peer's committed state | [ARCH] refuse old-image/policy rollback (MVP §18 L1321) |
+| Production requires `k ≥ 2`, `n ≥ 3`, `k ≤ n ≤ 16`; development allows `k = n = 1` | [PROPOSED] |
+
+**Share delivery and officer-set change** [PROPOSED]: at genesis and on every officer-set change the KMS generates a
+new ARR (new `RecoveryGeneration`), re-wraps SEK and every NSK under it, writes a new manifest, and opens a
+delivery ceremony in which each officer fetches their share exactly once (`nv-stxctl keys officer receive-share
+--out-fd N`, a hand-written command in SEAM-17 §3.24.2, written only to a descriptor or a 0600 file, never to the
+terminal). The new generation becomes current only after a recovery test with k officers passes and a KMS
+backup under the new generation completes; until then the previous generation stays valid. Old generations are
+deleted from the live state after that, but officers keep old shares while any retained KMS backup still uses
+that generation (status lists them).
+
+**Protected recovery test** [ARCH] (MVP §15 L1075) [PROPOSED mechanism]: an unsealed member opens a test ceremony;
+k officers submit shares; the KMS reconstructs a candidate ARR, unwraps only the canary escrow, compares its
+commitment, zeroizes everything and records `RecordRecoveryTest {generation, officers, outcome, at}`. It never
+changes seal state or keys. A failed share is attributed to its officer without revealing the share.
+
+### 3.15 Authority genesis
+
+[ARCH] Already trusted peers and an independently authorized security-administrator bootstrap admit KMS/verifier
+members; a requester cannot approve itself (MVP §3 L274). Register KMS site/rack/server/power identities through
+enrollment (MVP §10 L667). Pin trust roots through authenticated enrollment (MVP §10 L728).
+
+[PROPOSED] Genesis sequence:
+
+1. The first KMS card is enrolled (SEAM-23), passes the hardening preflight, and the verifier admits the device and
+   the `kms` service identity (SEAM-13). The verifier already exists; it does not depend on the KMS [ARCH] (MVP §3 L274).
+2. A security administrator signs an `AuthorityGenesis` document (canonical DM-CBE, SEAM-13 security-admin
+   signature): `{trust_domain, custody ProfileRef, admitted transport profiles, officer principals (n) and
+   threshold (k), expected member placement, default AuthorityPolicy, backup destinations, approved release floor}`.
+3. A KMS administrator submits `InitAuthority(genesis)` to the card's agent; the agent relays it over the SCC. The
+   KMS verifies the signature, the hardening record and its own admission, then generates `KeyAuthorityId`, ARR,
+   SEK, AuSK and the canary, commits the genesis entry in a single-member group and writes the manifest.
+4. Share delivery ceremony (§3.14). The authority stays `Provisioning`: it answers `HELLO` with `KMS_PROVISIONING`
+   and issues no lease until the recovery test passes and the first KMS backup is exported.
+5. Members 2 and 3 join (§3.13). The authority descriptor (authority ID, member client endpoints, AuSK public keys,
+   `kms` CA reference, admitted profiles) is published into signed desired state for clients (SEAM-15 §3.2,
+   SEAM-17 §3.22).
+
+### 3.16 Transport, listeners and sessions (server side)
+
+[ARCH] Authenticated PQ TLS for key/control exchanges; RDMA never used and key memory never exposed to the storage
+fabric (MVP §10 L682). TLS 1.3 with hybrid `X25519MLKEM768`, initially `TLS_AES_256_GCM_SHA384`; require an
+admitted negotiated group and cipher before credentials or key material are sent (MVP §10 L714). Restrict groups
+and verify the negotiated result; preference alone is insufficient (MVP §10 L722). Disable 0-RTT; require an
+admitted fresh hybrid exchange on resumption; invalidate tickets on relevant policy/identity changes (MVP §10 L730;
+§12 L868).
+
+| Listener (SEAM-12) | Plane | Peers | ALPN | Client auth |
+|---|---|---|---|---|
+| `kms.client` 7460/tcp | Control | nv-stx-lb (configured ingress purposes), nv-stx-storage (including the `BackupWorker` and `AuditReader` roles inside storage per SEAM-15 OD-KEY-19) | `nvkms/1` | `svc`-plane certificate (SEAM-13) |
+| `kms.peer` 7461/tcp | KmsPeer | admitted KMS members only | `nvkms-peer/1` | `kms`-plane certificate |
+| `kms.local` (UDS) | Local | colocated development clients | `nvkms/1` | `SO_PEERCRED` + the same TLS contract (SEAM-15 §3.12.1) |
+| SCC socket (SEAM-17/19) | Local | the card's nv-stx-agent (the only `KmsAdmin` path) | SCC framing | `SO_PEERCRED` + instance token |
+
+[PROPOSED] (OD-KMS-01, resolved) `KmsAdmin` reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the local
+SCC (SEAM-12 §3.14; SEAM-17 §3.21.3). nv-stx-kms binds no administration listener (SEAM-12 INV-NET-36, CT-NET-45),
+`kms.client` offers no ALPN other than `nvkms/1`, and nv-stx-agent never opens a `kms.client` session (SEAM-15
+OD-KEY-19). Administration therefore stays on the KMS card's management network, apart from the Control-plane key
+listener [ARCH] (management-network separation, MVP §10 L665).
+
+[ARCH] `nv-stx-kms` has no `Fabric` or `ClientRdma` binding (SEAM-12 INV-NET-21; MVP §10 L682). [PROPOSED] Server
+TLS configuration, built by `cp-022-kms-adapters::tls` and enforced by `nv-stx-kms-core::session` (exact `rustls`
+API names verified against the pinned release in M0):
+
+| Setting | Value |
+|---|---|
+| Protocol versions | TLS 1.3 only |
+| Key-exchange groups | exactly the profile's group: `X25519MLKEM768` for `hybrid-kms@1` and `pqc-authenticated-kms@1` |
+| Cipher suites | exactly `TLS_AES_256_GCM_SHA384` |
+| Client certificate | required; separate verifiers per listener (`svc` CAs for `kms.client`, `kms` CAs for `kms.peer`) |
+| Early data | `max_early_data_size = 0` |
+| Resumption | the server issues no session tickets and keeps no session cache in M1, so every connection performs a fresh hybrid exchange (OD-KMS-13) |
+| Post-handshake check | read negotiated version, suite and group from the TLS library; on mismatch close without application data and commit an `AuditOnly(kms.downgrade.rejected)` entry |
+| `pqc-authenticated-kms` (M2) | additionally requires the qualified interoperable PQ (or reviewed composite) certificate path in both directions; `rustls` hybrid key exchange is not assumed to supply ML-DSA certificates; protocol, certificate/trust-chain support and provider signatures are qualified first; no ad hoc signed-JSON handshake [ARCH] (MVP §10 L728) |
+| Wire pin | the exact TLS group/wire specification (codepoint and hybrid encoding) is pinned in the compatibility manifest and verified against the pinned `rustls`/`aws-lc-rs` release in M0 [ARCH] (MVP §10 L722) |
+| `legacy-classical-only` | only when explicitly selected and audited for an authority as a migration/development profile; never a fallback, never reported as PQ evidence [ARCH] (MVP §10 L730) |
+
+[ARCH] These PQ claims cover key management only; they do not upgrade S3 clients, device boot trust, RDMA fabric
+encryption or telemetry to end-to-end PQ security (MVP §10 L730), and PQC-capable KMS software does not make package
+signatures, certificates or evidence PQ-compliant (MKT §14 L685). The negotiated key exchange/cipher and
+authentication class must be proven through the complete key-bearing path, including proxy/HSM hops, resumption and
+provider failover (MVP §18 L1319). Acceptance of the full PQ key-management capability requires a qualified path
+using `nv-stx-kms` on dedicated DPUs; an external HSM is optional and needs its own interoperability evidence
+(MVP §10 L728).
+
+**HELLO handling** (server half of SEAM-15 §3.12.4) [PROPOSED]: verify the admission result (signature, audience,
+SPKI equals the client certificate, role, scope, expiry, `AdmissionFloor`), the trust domain and `node_mode`, the
+scope's required transport profile, the protocol version and required features; then answer `HELLO_ACK` with
+`authority_id`, the member's current `AuthorityStamp`, the transport report as observed by the server, the custody
+profile, limits, `revocation_seq` and catch-up items (or `resync = true`). A sealed member answers
+`SESSION_ERROR(KEY_UNAVAILABLE)` with `detail = "kms_sealed"`; a non-leader answers lease methods with
+`NOT_AUTHORITATIVE {leader_hint}` (OD-KEY-10).
+
+### 3.17 Custody providers (CP-022) and external HSM/KMS
+
+[ARCH] KMS crypto/PQ protocol and external/hardware integration are CP-022 within the KMS boundary; root custody
+policy, key-release authority, quorum/revocation and recovery rules stay retained authority (MVP §20 L1477).
+Adapters use an authenticated vendor KMS API, an exact qualified KMIP profile, or PKCS#11 through `cryptoki`;
+capabilities are enumerated at enrollment/startup and insufficient providers rejected; each namespace has separate
+credentials, token/partition authorization, connection/session pools, handles, trust state and caches; a
+caller-supplied key ID is never trusted without the namespace/purpose check (MVP §10 L732). Native adapters cannot
+create new release policy or expose root material (MVP §20 L1501).
+
+[PROPOSED] Trait and operation shapes (names verified against SEAM-16 `nv-stx.kms-adapter.v1` at M0):
+
+```rust
+// crates/nv-stx-kms-core/src/custody.rs   (implemented by providers/cp-022-kms-adapters; its only kms-core module, SEAM-01 §3.3 [kms-providers])
+pub trait CustodyProvider: Send + Sync + 'static {
+    fn descriptor(&self) -> &CustodyDescriptor;            // id, class, version, qualified profiles, Arm64 build
+    fn capabilities(&self) -> &CustodyCapabilities;        // enumerated at admission and every start
+    async fn open_namespace(&self, scope: &NamespaceScope, creds: &ProviderCredentialRef)
+        -> Result<NamespaceSession, CustodyError>;         // one session set per namespace, never shared
+    async fn execute(&self, s: &NamespaceSession, op: ProviderOperation) -> Result<ProviderResult, CustodyError>;
+    async fn health(&self) -> ProviderHealth;              // availability, queue depth, downstream hop protection
+}
+pub enum ProviderOperation {                               // every variant carries the KeyRef it acts on
+    GenerateRoot { key: KeyRef, attrs: RootAttrs },        // HSM: sensitive + non-extractable verified
+    GenerateKek { key: KeyRef, parent: KeyRef },
+    GenerateWorkingKey { key: KeyRef, kek: KeyRef, exportable: bool },
+    Wrap { wrapping: KeyRef, ctx: ContextBytes, secret: SecretRef },
+    Unwrap { wrapping: KeyRef, ctx: ContextBytes, blob: Vec<u8> },   // result lands in locked memory
+    IssuePoolDeks { kek: KeyRef, wrap_ctx: WrapContextV1, count: u16 },
+    UnwrapPoolDek { kek: KeyRef, wrap_ctx: WrapContextV1, wrapped: Vec<u8> },
+    Sign { key: KeyRef, alg: SigAlg, msg: Vec<u8> }, PublicKey { key: KeyRef },
+    Destroy { key: KeyRef, authorization: DestructionAuthorization },  // §3.20 proof, checked again here
+}
+pub struct CustodyCapabilities {
+    pub key_classes: Vec<KeyClass>, pub wrap_algs: Vec<u16>, pub sig_algs: Vec<u16>,
+    pub non_exportable_roots: bool, pub exportable_intermediate: bool,
+    pub native_pq: Vec<NativePqMechanism>,                 // ML-KEM-768 / ML-DSA-65 only where the HSM implements them
+    pub max_inflight: u32, pub max_sessions_per_namespace: u16, pub unwrap_rate_per_s: u32,   // qualified budget
+    pub downstream_hop: Option<HopProtection>,             // KMS-to-HSM protocol, TLS profile, auth class
+}
+```
+
+| Provider class | Crate/module | Status | Rules |
+|---|---|---|---|
+| `local-software` | `cp-022-kms-adapters::software` (`aws-lc-rs`) | default, M1 | Roots in locked, non-dumpable memory; encrypted private persistence [ARCH] (MVP §10 L671) |
+| `rustcrypto-pqc` | optional, default off (SEAM-01 §3.14; home OD-KMS-19) | development interop only | Not production without reviewed release, vectors, constant-time review, independent review [ARCH] (MVP §10 L724) |
+| `pkcs11` | `cp-022-kms-adapters::pkcs11` (`cryptoki ≥ 0.12.1`) | M2 qualification when selected | Arm64 vendor library/ABI/threading/session behaviour and BSP qualified; no x86 host shim [ARCH] (MVP §10 L734) |
+| `kmip`, `vendor-api` | feature-gated modules | reserved | Exact qualified profile; labels prove neither PQ mechanisms nor PQ transport [ARCH] (MVP §10 L732) |
+
+| Rule | Tag |
+|---|---|
+| Every `execute` re-checks that the `KeyRef`'s namespace, domain and purpose belong to the session's namespace before and after the provider call | [ARCH] (MVP §10 L667, L732) |
+| HSM roots and native PQ private keys are generated inside the HSM; sensitive/non-extractable attributes and operation permissions are verified at generation and at every start | [ARCH] (MVP §10 L736) |
+| HSM keys are represented in state only as `ProviderHandleRef`; key bytes never enter a log entry | [ARCH] (MVP §10 L680) |
+| On HSM outage: `KEY_UNAVAILABLE`; never classical negotiation, software root export or indefinite caching | [ARCH] (MVP §10 L740) |
+| The KMS-to-HSM hop is reported in `GetCapabilities.downstream_hops`; a hop weaker than a namespace's required profile makes that namespace's provider ineligible | [ARCH] (MVP §10 L730) |
+| Network connections to an HSM appliance may be pooled only where the protocol authenticates per-namespace sessions over them; logins, partitions, PKCS#11 sessions and handles are per namespace | [PROPOSED] reconciling MVP §10 L667 (pools may be shared) with L732 (per-namespace pools) (OD-KMS-20) |
+| Queues, in-flight requests, sessions and reconnect rates are bounded per namespace and per provider | [ARCH] (MVP §10 L740; §18 L1319) |
+| The local software provider makes no hardware non-exportability claim against the trusted OS, and software KMS recovery never pretends an HSM protects its roots | [ARCH] (MVP §10 L680, L736) |
+| A shared physical HSM is used only within the existing qualified isolation boundary; a shared external HSM enforces separate per-namespace authorization, and no tenant-wide exported key may unwrap every namespace | [ARCH] (MVP §10 L641, L732) |
+| Portable hybrid hardware support or FIPS approval is never inferred from a mechanism name; vendor code runs behind bounded, namespace-private execution with a pinned patched wrapper; vendor mechanism names, attributes and session semantics are qualified in M0/M2 against the exact HSM firmware and Arm64 client, never assumed here | [ARCH] (MVP §10 L734; §23 L1682) |
+| Provider credentials (HSM PINs, client keys, API tokens) are held only as protected secret references with create, metadata-only inspect, replace and revoke; they are never read back, logged or placed in a log entry | [ARCH] secret references and no readback (COV §2 L64; MVP §15 L1027); [PROPOSED] application to CP-022 |
+| Production builds enable and verify secret zeroization and the required feature set, use OS-backed randomness, exclude deterministic test/hazmat modes, and pin dependencies and native libraries with an SBOM and advisory checks | [ARCH] (MVP §10 L724) |
+| HSM-backed custody still needs independent KMS policy-state recovery (§3.21) | [ARCH] (MVP §10 L680) |
+| CP-022 depends on `nv-stx-kms-core` only through module `custody` (SEAM-01 §3.3 `[kms-providers]`, CT-WS-37). `custody` holds the types of the sketch above and the re-exports of §3.1, and exposes nothing from `policy`, `revocation`, `state`, `consensus`, `seal`, `admin`, `destroy` or `backup` | [ARCH] adapters create no release policy, and root custody policy, key-release authority, quorum/revocation and recovery rules stay retained authority (MVP §20 L1477, L1501); [PROPOSED] module boundary |
+
+**Algorithm profile** [ARCH] (MVP §10 L710-L724) except where a cell is tagged [PROPOSED]:
+
+| Purpose | Algorithm | Where | Notes |
+|---|---|---|---|
+| Persistent key wrapping | AES-256 authenticated wrapping under independently generated namespace KEKs | `kms-kwp-ctx-v1`, SEAM-15 `aes256-kwp-ctx-v1` | [PROPOSED] construction (OD-KEY-02) |
+| Key establishment | TLS 1.3 `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` | all listeners | §3.16 |
+| Policy/version/recovery record signatures | ML-DSA-65 [ARCH] (MVP §10 L715), delivered with `pqc-authenticated-kms` at M2 [ARCH] (MVP §21 L1572); ECDSA P-384 as the M1 classical signature [PROPOSED] (SEAM-15 OD-KEY-08) | AuSK, NRSK | pure mode and context string per OD-KEY-08; L715 calls ML-DSA-65 the "initial" algorithm while §21 schedules ML-DSA records at M2, so the M1 classical signature is a gap-fill, recorded in OD-KEY-08 |
+| Native HSM PQ | ML-KEM-768, ML-DSA-65 where the HSM implements them | `pkcs11` | non-exportable handles; no software fallback |
+| Bulk object encryption | AES-256-GCM | never in the KMS | object bytes never traverse the KMS [ARCH] (MVP §10 L663) |
+
+### 3.18 Signed records and trust keys
+
+[ARCH] ML-DSA-65 for key policy and recovery records, verified under namespace-authorized trust keys, with both
+classical and PQ signatures when the migration profile specifies both (MVP §10 L715); `pqc-authenticated-kms`
+includes ML-DSA verification of key-policy, key-version and recovery records (MVP §10 L728; §21 L1572).
+[PROPOSED] chain (envelope and `SigAlg` registry are SEAM-15 §3.18):
+
+| Record | Signed by | Content | Delivered by |
+|---|---|---|---|
+| Authority trust anchor | — (pinned) | AuSK public keys, `kms` CA reference | signed desired state (SEAM-15 descriptor) |
+| `NamespaceTrustKeyRecord` | AuSK | `{scope, signer_key_id, sig_alg, public_key, not_before, not_after, generation}` | `GetVerificationKeys` |
+| `KeyPolicyRecord` (type 1) | NRSK | §3.9 | `GetKeyPolicy` |
+| `KeyVersionRecord` (type 2) | NRSK | `{KeyRef, state, state_generation, wrap_alg, export_permitted, stamp}` | grant attachment, `GetKey` |
+| `RecoveryRecord` (type 3) | NRSK | `{scope, recovery_generation, escrow scheme, k, n, last_recovery_test, last_backup_id}` | `keys` API (display) |
+
+### 3.19 Administration protocol (`KmsAdmin`) and approvals
+
+[ARCH] Remote console and CLI clients perform scoped KMS administration (MVP §3 L140). The `keys` API/CLI exposes
+member enrollment/placement, quorum/readiness, independent unseal/recovery status, trust/custody profile,
+namespace-scoped provider enrollment and capability checks, KMS/HSM references, PQ profiles, trust roots,
+algorithm/key versions, cache leases, rotation/rewrap status, revocation and protected recovery tests; it shows
+negotiated transport and actual hardware custody separately and never returns secret key bytes or an unrestricted
+HSM handle (MVP §15 L1075). Routes: `/v1/system/key-providers`, `N/key-policies`, `N/keys` with
+generate/rotate/revoke/retire/recover actions and audit, KMS member/status/quorum views (ADMIN §4 L150; §9.4
+L315; COV §2 L46). The super administrator admits custody adapters; list/get never returns root material (ADMIN §4
+L150).
+
+**Envelope** (`schemas/rpc/kms/v1/admin.proto`, Rust in `nv-stx-kms-proto::admin`) [PROPOSED]:
+
+```proto
+message KmsAdminRequest {
+  uint32 admin_version = 1;                 // 1
+  bytes request_id = 2;                     // 16 B, idempotency key (SEAM-20)
+  PrincipalContext principal = 3;           // SEAM-02 `PrincipalContext` (semantics SEAM-14): principal_id, roles, session_id, authority (node|cluster)
+  bytes authorization_assertion = 4;        // SEAM-14 §3.20.1 `KmsAdminAssertion` (OD-AUZ-27, OD-KMS-15): COSE_Sign1 ES256 by the minter's `svc` leaf (SEAM-13 §3.19.1 `authz-assertion`), audience "kms:<authority_id>", bound to op digest
+  oneof scope { Fleet fleet = 5; bytes member_id = 6; NamespaceScope namespace = 7; }
+  uint32 op = 8;                            // table below
+  bytes op_body = 9;                        // DM-CBE body for the op
+  bytes approval_id = 10;                   // when executing an approved request
+  bytes trace_context = 11;                 // SEAM-18
+}
+message KmsAdminResult { uint32 status = 1; bytes body = 2; bytes approval_id = 3; uint64 audit_index = 4; string detail = 5; }
+```
+
+Transport [PROPOSED] (OD-KMS-01, resolved): every `KmsAdmin` request reaches nv-stx-kms only through the KMS card's
+`agent.mgmt` and the local SCC as `KmsAdmin`/`KmsAdminResult` (SEAM-12 §3.14; SEAM-17 §3.21.1, §3.21.3).
+Member-local ops are served by the agent on that card at node authority. Cluster ops dispatched by CP-023 on the
+cluster-authority card travel as `ProductDispatch(KmsAdmin)` to a KMS card's `agent.mgmt` (route SEAM-17 §3.21.3,
+connection SEAM-12 E-23, client identity the `svc` leaf `plugin-worker/q/cp-023` of SEAM-13 §3.13.1), whose agent relays them over its SCC; a mutating op that
+reaches a member which is not the leader is answered `KMS_NOT_LEADER` with a leader hint (§6) and the dispatcher
+retries at the leader card's `agent.mgmt`. There is no `nvkms-admin/1` ALPN and no administration traffic on
+`kms.client` (§3.16). The KMS verifies the SEAM-14 authorization assertion itself and never accepts a
+role from the relay alone. It accepts the signer only as SEAM-13 §3.19.1 defines: an `svc` leaf carried in the COSE
+`x5chain` that chains to its current trust bundle and is unrevoked at its feed generation, with role `agent` and this
+card's `node_id` for node-authority (member-local) ops, or role `storage` (the process hosting CP-018) for
+cluster-authority ops [PROPOSED] (SEAM-14 OD-AUZ-27); this serves [ARCH] "no integration may approve its own identity or key release"
+(NVI NVI-12 L91) and "a requester cannot approve itself" (MVP §3 L274). Unseal shares and recovery-test shares use only
+the member-local path (§3.14). Routes in the table below follow the SEAM-17 §3.21.3 route registry, in which actions
+are path segments (`/rotate`), never a `:rotate` suffix; command-group and flag spellings are SEAM-17's (§3.24), and
+SEAM-17 wins on any difference (for example `nv-stxctl keys unseal-share submit --share-fd N`).
+
+| Code | Op | Scope | Role | Approvals (default) | Commit | Route (SEAM-17 §3.21.3 registry) | Stage |
+|---|---|---|---|---|---|---|---|
+| 0x0101 | `InitAuthority` | member | kms-admin + signed genesis | security-admin genesis signature | yes | `POST S/kms/authority` | M0 proto, DEV-3 |
+| 0x0102 | `GetFleetStatus` | fleet | kms-admin, security-admin, read-only | — | no | `GET S/kms/members`, `GET S/kms/quorum` | DEV-3 |
+| 0x0103 | `AddMember` | fleet | kms-admin | 1 security-admin | yes | `POST S/kms/members` | DEV-4 |
+| 0x0104 | `RemoveMember` | fleet | kms-admin | 1 security-admin | yes | `DELETE S/kms/members/{id}` | DEV-4 |
+| 0x0105 | `TransferLeadership` | fleet | kms-admin | — | consensus | `POST S/kms/quorum/transfer` | DEV-4 |
+| 0x0106 | `SetAuthorityPolicy` | fleet | security-admin | 1 other security-admin | yes | `PUT S/kms/policy` | M1 |
+| 0x0107 | `RotateStateKey` | fleet | kms-admin | — | yes | `POST S/kms/state-key/rotate` | M1 |
+| 0x0110 | `ChangeOfficerSet` | fleet | security-admin | k current officers (shares in a test ceremony) | yes | `PUT S/kms/officers` | M1 |
+| 0x0111 | `ReceiveOfficerShare` | member | kms-officer (named) | — | audit | `POST S/kms/members/{id}/share-delivery` | DEV-3 |
+| 0x0112 | `RunRecoveryTest` / `SubmitRecoveryTestShare` | member | kms-officer | k officers | audit | `POST S/kms/members/{id}/recovery-tests` | DEV-3 |
+| 0x0120 | `GetMemberStatus` | member | kms-admin, kms-officer, read-only | — | no | `GET S/kms/members/{id}/status` | DEV-3 |
+| 0x0121 | `SubmitUnsealShare` | member | kms-officer | k officers | no (memory) | `POST S/kms/members/{id}/unseal-shares` | DEV-3 |
+| 0x0122 | `AbortCeremony` | member | kms-officer, kms-admin | — | no | `DELETE .../unseal-shares` | DEV-3 |
+| 0x0123 | `SealMember` | member | kms-admin | — | no | `POST S/kms/members/{id}/seal` | DEV-3 |
+| 0x0130 | `AdmitCustodyProvider` | fleet | super-admin | 1 security-admin | yes | `POST S/key-providers` | M1 (software), M2 (HSM) |
+| 0x0131 | `GetProviderCapabilities` | fleet | kms-admin, read-only | — | no | `GET S/key-providers/{id}` | M1 |
+| 0x0132 | `DisableCustodyProvider` | fleet | super-admin | 1 security-admin; refused while domains depend on it | yes | `DELETE S/key-providers/{id}` | M1 |
+| 0x0133 | `EnrollNamespaceProvider` | namespace | key-admin | — | yes | `POST N/key-providers` | M2 |
+| 0x0140 | `CreateBackup` / `ListBackups` / `VerifyBackup` | fleet | kms-admin | — | yes | `S/kms/backups` | DEV-3 |
+| 0x0141 | `ExportBackup` (stream) | fleet | kms-admin | — | audit | `GET S/kms/backups/{id}/content` | DEV-3 |
+| 0x0142 | `RestoreAuthority` | member | kms-admin + security-admin + k officers | as listed | genesis-like | `/v1/recovery` (SEAM-17 §3.19) | DEV-4 |
+| 0x0143 | `ImportNamespaceSection` | namespace | key-admin + security-admin | k officers of the source | yes | via SEAM-24 restore | M2 |
+| 0x0201 | `EnsureKeyDomain` / `RegisterSecurityDomain` | namespace | CP-023 service principal under namespace key policy, or key-admin | — | yes | internal (namespace/bucket creation) | DEV-3 |
+| 0x0202 | `GetKeyDomain` | namespace | key-admin, read-only | — | no | `GET N/keys` | DEV-3 |
+| 0x0203 | `SetKeyDomainState` | namespace | CP-023 (suspend/resume/delete; restore promotion start and end, SEAM-24 §3.14.4) | — | yes | namespace lifecycle | M1 |
+| 0x0210 | `PutKeyPolicy` / `GetKeyPolicy` | namespace | key-admin | 1 other key-admin when weakening (higher TTL, export on) | yes | `N/key-policies` | DEV-3 |
+| 0x0220 | `GenerateKey` / `RotateKey` | namespace | key-admin | — | yes | `POST N/keys`, `POST N/keys/{key_id}/rotate` | DEV-3 |
+| 0x0222 | `RevokeKey` | namespace | key-admin, kms-admin | — | yes | `POST N/keys/{key_id}/revoke` | DEV-3 |
+| 0x0223 | `RetireKey` / `RecoverKey` / `ReinstateKey` | namespace | key-admin | §3.7 | yes | `POST N/keys/{key_id}/retire`, `/recover`, `/reinstate` | M1 |
+| 0x0225 | `RequestKeyDestruction` / `CancelKeyDestruction` | namespace | key-admin | §3.20 | yes | `POST N/keys/{key_id}/destroy`, `/cancel-destroy` | M1 |
+| 0x0228 | `ListKeys` / `GetKey` | namespace | key-admin, read-only | — | no | `GET N/keys` | DEV-3 |
+| 0x0230 | `ListLeases` / `RevokeLeases` | namespace | key-admin, kms-admin | — | read / yes | `GET N/keys/leases`, `POST N/keys/leases/revoke` | DEV-3 |
+| 0x0240 | `StartRewrapCampaign` / `ReportRewrapProgress` / `GetRewrapStatus` | namespace | key-admin / storage service principal / read | — | yes | `N/keys/{key_id}/rewrap` | M1 |
+| 0x0301 | `ListApprovals` / `Approve` / `Reject` | any | role named by the approval | — | yes | `S/kms/approvals`, `N/keys/approvals` | DEV-3 |
+| 0x0401 | `GetTransportReport` | fleet/namespace | read-only | — | no | `S/key-providers/{id}/transport` | M1 |
+| 0x0402 | `ReadAudit` | fleet | SEAM-18 kernel forwarder (`resources::audit::forwarder`) service principal | — | no (reads sealed batches from a `batch_seq`) | internal | DEV-3 |
+| 0x0403 | `AckAuditBatch` | fleet | SEAM-18 kernel forwarder service principal | — | yes (`AckAuditBatch`, only for `AuditAck::Durable`) | internal | DEV-3 |
+
+**Approvals** [ARCH] destructive root operations need scoped authorization, audit, retained-data/backup dependency
+checks and protected administrative approval (MVP §10 L667); no requester self-approval (MVP §3 L274) [PROPOSED
+record]:
+
+```rust
+pub struct ApprovalRecord {                        // struct 0x2240
+    pub approval_id: KmsApprovalId, pub op: u16, pub op_digest: [u8; 32],   // SHA-256 of canonical request
+    pub scope: AdminScope, pub requester: PrincipalId,
+    pub required: Vec<ApproverRule>,               // e.g. {role: namespace.key-admin, count: 2, exclude_requester: true}
+    pub decisions: Vec<(PrincipalId, Decision, AuditIndex)>,
+    pub expires_at: UnixMillis,                    // SEAM-06; default creation + 24 h; expired once QualifiedNow.upper ≥ expires_at
+    pub state: ApprovalState,                      // Pending | Approved | Rejected | Expired | Executed
+}
+```
+
+An approver must hold the named role at decision time, must differ from the requester and from every other approver,
+and approves the exact `op_digest`; execution re-checks every guard at apply time.
+
+### 3.20 Destruction, retention clearance and namespace teardown
+
+[ARCH] Locked versions, required recovery records and key versions block destructive teardown until their lawful
+protection ends (MVP §6 L464). Test key deletion refusal for retained data (MVP §18 L1302); attempt destructive key
+operations against retained data (MVP §18 L1321). The strict retention profile restricts key-destruction
+operations so an API bypass cannot be replaced by a key-delete shortcut (MVP §7 L554). COMPLIANCE protection cannot be
+removed by any API, CLI, administrator or break-glass action (MVP §7 L545). Old key versions stay independently
+recoverable while objects, WORM versions or backups depend on them, and root deletion or software rollback cannot
+bypass retention (MVP §10 L680, L742); retention must hold under forward, backward and uncertain clocks (MVP §18
+L1302), which the kernel clearance (SEAM-06) supplies. The confidential plan states the matching test "key loss cannot
+silently destroy retained objects" for its own phase (CONF §13.3 L505).
+
+`RequestKeyDestruction` commits a `DestroyIntent` only when every guard passes; the same guards are re-evaluated
+when the cooling period ends and in `ProviderOperation::Destroy` [PROPOSED]:
+
+| # | Guard | Source | Failure |
+|---|---|---|---|
+| 1 | Version state is `Retired` or `Revoked` | §3.7 | `KMS_STATE_CONFLICT` |
+| 2 | A current `KeyRetentionClearance {namespace, key_version, checked_protection_generation_watermark}` from the kernel covers this `KeyRef` | SEAM-06 §3.18 | `KMS_RETENTION_BLOCKED` |
+| 3 | No data backup (a SEAM-24 `BackupKeyDependency` entry) and no retained KMS backup that must stay restorable depends on the version. There is no operator override: a data-backup dependency ends only when SEAM-24 retires the dependent checkpoints (audited repository thinning after retention ends, including after a policy deletion), which removes the key-dependency index entry; the operator path is to retire those backups first | SEAM-24 §3.12.1; §3.21; [ARCH] keep key versions while backups depend on them (MVP §10 L645, L680) | `KMS_BACKUP_DEPENDENCY` |
+| 4 | No lease possibly live (§3.10 bound) | Lease family | `KMS_LIVE_LEASES` |
+| 5 | Approvals: `destroy_approvals` (default 2) distinct key admins other than the requester | §3.19 | `KMS_APPROVAL_REQUIRED` |
+| 6 | Not restricted by the strict retention profile for this namespace | SEAM-06 `retention-strict` | `KMS_RETENTION_BLOCKED` |
+| 7 | Cooling period elapsed (default 7 days; 1-90 configurable; cancellable) | §3.7 | — |
+| 8 | Reason is not billing/licensing | §3.8 | `KMS_REASON_REJECTED` |
+
+[PROPOSED] On completion the software blob is replaced by `KeyMaterialRef::Destroyed {commitment}`, every cached copy on every
+member is zeroized, and HSM objects are destroyed through the provider. [PROPOSED] Erasure is reported honestly as
+`erasure_state = live_destroyed | pending_backup_expiry {kms_backup_ids} | complete`: KMS backups made before
+destruction still hold the escrowed version until they are deleted.
+
+**Namespace teardown** [PROPOSED order]: `Deleting` domains destroy versions as clearances arrive; NRK, NRSK and NSK are destroyed
+last, then the namespace escrow is deleted and the domain is `Tombstoned` forever [ARCH] (MVP §6 L464).
+
+### 3.21 Backup, restore and independent recovery
+
+[ARCH] Keep KMS state on independent DPU-local storage with protected independent backups; recoverable without S3,
+TiKV/PD, the console or the same KMS key needed to open them (MVP §10 L678). Test total KMS-card loss and rebuild on
+a fresh card without the original hardware key (MVP §10 L680). Recover software keys and policy from independent
+protected backups without S3/TiKV or the original card; separately test any HSM/TPM recovery path (MVP §18 L1321).
+Preserve recoverable key versions for retained backups (MVP §10 L645). Test key-server recovery and restoration
+without the original BlueField card (MVP §14 L1011). `/v1/recovery` restores qualified control/KMS state when
+ordinary TiKV/CP-023 service is unavailable (ADMIN §9.4 L320).
+
+**`KmsBackupBundle v1`** (`schemas/records/kms/backup-bundle.v1.md`) [PROPOSED]:
+
+| Part | Content | Protection |
+|---|---|---|
+| Header | magic `"NVKMSBK1"`, `format_version u16 = 1`, `authority_id`, `epoch`, `backup_id`, snapshot `(term, index)`, `created_at` (SEAM-06 `UnixMillis` + `TimeQuality`), `recovery_generation`, `sek_generation`, `min_software`, section table `{kind, scope, offset u64, len u64, sha256}` | plaintext, signed |
+| Escrow block | the unseal manifest of that recovery generation (ARR-wrapped SEK, canary) | ARR (officers) |
+| Infrastructure section | authority, members (history only), officers, providers, policies of infrastructure scope, revocation floor, `AdmissionFloor` | section key `BK_infra` (random), wrapped under ARR with `BackupSectionContext` |
+| One section per namespace | domain, security domains, policies, lineages, versions (wrapped material), trust keys, namespace escrow (ARR-wrapped NSK), rewrap campaigns | own random section key `BK_ns`, wrapped under ARR with that namespace's context |
+| Audit anchor | last `AuditIndex`, and the last sealed `batch_seq` with its `batch_digest` of the K1 stream (events and batches themselves are exported through SEAM-18) | in header |
+| Excluded | leases, request dedup, sessions, in-memory caches, any unwrapped key | — |
+| Signatures | AuSK ECDSA P-384 (M1); plus ML-DSA-65 (M2) over header ‖ section digests | [ARCH] ML-DSA for recovery records (MVP §10 L728); ECDSA P-384 at M1 [PROPOSED] (OD-KEY-08) |
+
+[PROPOSED] Opening any bundle requires k officer shares of its `recovery_generation`; the live KMS, its SEK alone, S3, TiKV and
+the console are not needed. Sections are independently decryptable so one namespace can be restored without
+touching another [ARCH] (MVP §14 L1011; COV §9 L228).
+
+**Destinations** [PROPOSED] (OD-KMS-09): (a) mandatory in M1: export to the operator through `ExportBackup`
+(`nv-stxctl keys backup export --out <file>`, a generated verb of the SEAM-17 `keys` group for `GET S/kms/backups/{backup_id}/content`; spelling SEAM-17's), stored by the operator on independent media; (b) optional: push over
+the `External` plane to a configured destination that is not this cluster's S3, TiKV or console (SFTP or HTTPS
+object endpoint, credentials by protected reference). Retention of bundles: keep every bundle needed to restore a
+key version still referenced by retained data or backups.
+
+**Coverage rule** [PROPOSED] (OD-KMS-08): a new key version or namespace domain is `unprotected` until a completed
+backup contains it (`backup_coverage`). With `require_backup_before_active = true` (production default), a new
+version is committed as `Active` but `WRAP`/`SEAL`/`MAC` leases for it are refused (`KMS_BACKUP_PENDING`) until
+coverage exists; the previous version keeps serving writes. The KMS triggers an incremental bundle automatically
+(debounced 60 s) when a destination of type (b) is configured.
+
+**Recovery modes** [PROPOSED]:
+
+| Mode | Situation | Procedure | Data-key effect |
+|---|---|---|---|
+| R1 member replacement | one member lost, quorum alive | remove, join a new card (§3.13) | none; no backup used [ARCH] old card's key never needed (MVP §17 L1202) |
+| R2 full restart | all members rebooted with intact state | officer ceremony (U2) on one member, U1 to the rest | none |
+| R3 authority rebuild | quorum permanently lost | fresh admitted cards; `RestoreAuthority(bundle)` with kms-admin + security-admin + k officers; `epoch + 1`; stamps and `RevocationSeq` jump (§3.11); ingest the verifier revocation feed; re-apply revocations, retirements and destruction intents recorded in the exported K1 audit tail after the snapshot; report `lost_versions` (versions created after the bundle without coverage) | versions covered by the bundle restored; uncovered versions reported, never silently dropped [PROPOSED], serving [ARCH] retain recoverable old versions while data depends on them (MVP §10 L680) |
+| R4 namespace section import | DR into another authority or cluster (SEAM-24 restore staging) | `ImportNamespaceSection` with source officers and the SEAM-24 `restore_id`; domain enters `Restoring` (`Staging`): only the restore-scoped staging leases of §3.8, after target admission; data-path leases only after SEAM-24 promotion completes | per namespace; never overwrites another namespace [ARCH] (MVP §14 L1011; COV §9 L228 for the confidential phase); never revives a destroyed version [PROPOSED] |
+| R5 HSM-backed | HSM roots lost or HSM replaced | the vendor's protected backup/HA procedure for HSM objects, plus R3 for KMS policy state | [ARCH] (MVP §10 L680, L736) |
+
+### 3.22 Development profile
+
+| Item | Rule | Tag |
+|---|---|---|
+| When | a separate `nv-stx-kms` process on the same BF3/BF4 only when a selected test needs keys, with dedicated development keys | [ARCH] (PDE §2 L35; MVP §3 L224, L230) |
+| Custody | `kms-custody-colocated-dev`, single-member group, `development_boundary = true` in every report; no HA or separation claim | [ARCH] (MVP §10 L674; §18 L1321) |
+| Authority | own `KeyAuthorityId`, trust domain `dev-<id>` (SEAM-13), refuses `prod` identities; a production KMS refuses `dev-*` identities | [ARCH] development key services never release production keys (PDE §3 L64); mechanism [PROPOSED] (OD-KEY-13) |
+| Officers | `k = n = 1`; the share is delivered to the PDK session (`pdk-mcp`/`nv-stx-plugin`), stored on the workstation (0600), auto-submitted after each KMS restart through the normal ceremony API; never on the card | [PROPOSED]; keeps [ARCH] "no unseal secret beside the database" (MVP §10 L678) |
+| Transport | `kms.local` UDS plus loopback `kms.client` with the real hybrid TLS for interop tests | [ARCH] (MVP §10 L682) |
+| Debugging | full core debugging may expose software-held keys; no key-secrecy claim; bundles strip secrets | [ARCH] (MKT L549; DIST §2.1 L57) |
+| Mode entry on a production KMS card | refused while the card is a production member: remove the member and zeroize its state first; residual production credentials, service-role grants and KMS leases are withdrawn and fenced before unsigned admission | [ARCH] refuse while production key leases/responsibilities remain (DIST §2.1 L51; ADMIN §9.5 L336); fence leases first (PDE §3 L58; CPD L25) |
+| Leaving development mode | the development authority and its state are destroyed; software credentials or keys that debugging could have exposed are rotated; stable logical node identity and revocation floors are preserved; the card needs fresh production admission | [ARCH] (ADMIN §9.5 L344; PDE §3 L68; MKT §11 L529) |
+| State location | `/var/lib/nv-stx/dev/kms` on the card's own boot NVMe (path SEAM-19); never on a host-exported disk such as fsp01's `/mnt/kingston1tb`; production key stores and customer datasets are never attached | [ARCH] (PDE §3 L58; MVP §10 L678); [PROPOSED] placement |
+| Card failure | the colocated development KMS is lost with its card; no HA claim and never a dedicated production key boundary | [ARCH] (MVP §3 L236) |
+| Consensus tests | multi-member consensus behaviour is tested in the off-card engine harness (unit evidence only) or with multiple cards; extra processes on one card are never reported as voters or HA evidence | [ARCH] no fabricated voters by extra processes on one card (MVP §3 L232); no VM substitute for integration (MVP §21 L1564) |
+
+### 3.23 Audit, metrics and status
+
+[ARCH] The KMS records durable audit (MVP §10 L663). Audit key-release decisions, renewals, revocations and
+quarantine/recovery events in namespace-private records; store no keys (MVP §16 L1095). KMS/HSM metrics cover
+member/quorum and sealed/unsealed state, independent recovery readiness, negotiated PQ profile and authentication
+class, rejected downgrades, handshake latency/failures, key-operation latency/queue saturation, cache hit rate,
+lease expiry/revocation lag, rotation/rewrap progress and provider availability, with bounded labels and key IDs
+only in access-controlled audit; decisions are recorded without keys, PINs, session tickets or KEM shared secrets;
+streamed through the reliable path, no PQ operation per 30 Hz frame (MVP §16 L1097).
+
+**K1 stream** (SEAM-18 path K1, kinds `0x0004xxxx`) [PROPOSED details]:
+
+| Rule | Detail |
+|---|---|
+| Atomicity | audit records are part of the `Entry` that changes state (§3.12); a state change without its audit cannot commit |
+| Ordering | `AuditIndex` = order of application = the SEAM-18 `audit_seq` of the single K1 stream of the authority; there is no per-record hash chain, integrity is the SEAM-18 batch chain below |
+| Event bytes | each record is one `nvstx.audit.v1` event (SEAM-18 §3.5), stored in family 0x60 as an opaque byte field of `AuditRecord` 0x2260 and never re-encoded, so SEAM-18 digests cover the exact stored bytes (inside the `kms-store-gcm-v1` value) |
+| Sealer | the SEAM-18 kernel sealer (`nv-stx-kernel::resources::audit::sealer`, SEAM-18 §3.3, §3.8) runs inside nv-stx-kms on the unsealed leader and closes `AuditBatch` v1 batches over the `AuditIndex` order at the SEAM-18 cadence (256 events, 256 KiB or 200 ms, never later than 1 s after the first event): `batch_seq` contiguous from 1, `first_audit_seq`/`last_audit_seq` and `source_range` = the `AuditIndex` range, `prev_batch_digest` chained, `sealed_by` and `signature` from the sealing member's service identity key (algorithm SEAM-13, OD-TEL-14). The batch commits as a `SealAuditBatch` entry into family 0x62 (the R1 copy); every member recomputes `events_digest` from its own family 0x60 bytes and checks continuity at apply, and a new leader resumes from the last committed `batch_seq` |
+| Scope | every record carries `scope = infrastructure \| namespace(tenant, ns)`; the SEAM-18 forwarder splits per namespace |
+| Kinds | `kms.key.{created,rotated,revoked,retired,recovered,reinstated,destroy_intent,destroy_cancelled,destroyed}`, `kms.lease.{issued,renewed,released,revoked}`, `kms.release.denied` (key-release denial, MVP §16 L1095; SEAM-18 §3.6, SEAM-15 §3.25), `kms.unwrap.remote`, `kms.dek_batch.issued`, `kms.policy.changed`, `kms.profile.changed`, `kms.downgrade.rejected`, `kms.member.{joined,promoted,removed,quarantined}`, `kms.unseal.{started,share_received,completed,failed,expired}`, `kms.recovery.{test,restore,import}`, `kms.officers.changed`, `kms.backup.{created,exported}`, `kms.provider.{admitted,disabled,unavailable}`, `kms.approval.{requested,decided,executed}`, `kms.admission.floor_ingested`. The full list is contributed as `kms.*` rows of SEAM-18's `schemas/telemetry/audit-kinds.v1.yaml` with codes `0x0004xxxx`, `owner_seam = SEAM-22` and `details_schema` = `schemas/telemetry/kms-audit-details.v1.json` (SEAM-18 §3.6: no per-seam kind file) |
+| Details | actor/principal, namespace, purpose, `KeyRef` text form, recipient evidence (node, role, instance, admission ID, SPKI digest), TTL and expiry, `revocation_seq`, negotiated profile and auth class, outcome and status; never key bytes, shares, PINs, tickets or KEM secrets [ARCH] (MVP §16 L1097; ADMIN §9.4 L316) |
+| Export | the SEAM-18 kernel forwarder (`nv-stx-kernel::resources::audit::forwarder`; its hosting process is SEAM-18's) reads sealed batches with `ReadAudit` from the R2 cursor and delivers them to the CP-006 R2 sinks; family 0x61 holds the SEAM-18 R2 cursor `(sink, stream) → last durable batch_seq`, advanced (`AckAuditBatch`) only on `AuditAck::Durable` for that exact `batch_digest`; events and batches stay until every required sink acknowledged them and past the local retention window (default 30 days) |
+| Reserve | the K1 audit family (events and batches; budget default 4 GiB) follows the SEAM-18 §3.9 tiers: `warn` at ≤ 25 % free (alert, export priority raised); `mutation-floor` at ≤ 10 % free, where new leases, renewals, DEK batches, remote unwraps and admin mutations fail with `UNAVAILABLE` carrying SEAM-18's `TEL_AUDIT_RESERVE_FULL` (kind `resource_exhausted`, retry `after_change`) in the `ErrorStatus` (`KmsAdminResult` carries the same code); `recovery-floor` at ≤ 2 % free, where only recovery (unseal, `RestoreAuthority`), break-glass and reserve relief (`ReadAudit` export, `AckAuditBatch`, retention-approved compaction) are admitted. KMS exemptions, recorded here as SEAM-18 §3.9 requires: revocation (`Revoke`, `IngestAdmissionRevocations`) and lease release always commit, and status reads stay available, at both floors. The tier is computed from the replicated family size at apply, so every member decides alike. A failed quorum commit is `KMS_QUORUM_UNAVAILABLE`, never a reserve code. [ARCH] an explicit behaviour when the audit reserve fills is required, the architecture's example being to reject audited mutations while preserving permitted reads and administrator recovery access (MVP §16 L1195); [PROPOSED] the tiers (SEAM-18 OD-TEL-03), the KMS exemptions and the budget |
+
+**Metrics** are the SEAM-18 `nvstx_kms_*` set (SEAM-18 §3.12): `nvstx_kms_members{state}`, `nvstx_kms_sealed{state}`,
+`nvstx_kms_recovery_ready`, `nvstx_kms_pq_profile{profile,auth_class}`, `nvstx_kms_downgrades_rejected_total`,
+`nvstx_kms_handshake_duration_seconds`, `nvstx_kms_handshake_failures_total`, `nvstx_kms_op_duration_seconds{op}`,
+`nvstx_kms_queue_saturation_ratio`, `nvstx_kms_cache_lookups_total{result}`,
+`nvstx_kms_lease_revocation_lag_seconds`, `nvstx_kms_rewrap_progress_ratio`, `nvstx_kms_provider_available{provider}`.
+[PROPOSED] additions: `nvstx_kms_commit_duration_seconds`, `nvstx_kms_audit_reserve_ratio`,
+`nvstx_kms_backup_coverage_pending` (count of uncovered versions), `nvstx_kms_unseal_ceremony_active`.
+Namespace-scoped series follow SEAM-18 namespace-private rules; labels never contain key IDs.
+
+**Status** for the `keys`/`kms` APIs [PROPOSED]:
+
+```rust
+pub struct KmsFleetStatus {
+    pub authority: KeyAuthorityId, pub epoch: AuthorityEpoch, pub trust_domain: TrustDomain,
+    pub custody: ProfileReport,                 // SEAM-02 report: custody property separate from transport
+    pub development_boundary: bool,
+    pub members: Vec<MemberStatus>,             // id, node, site/rack/server, role, seal state, admitted_until, applied index, software digest
+    pub quorum: QuorumStatus,                   // healthy, voters, unsealed voters, leader, term, commit index, placement claim
+    pub recovery: RecoveryStatus,               // n, k, generation, last recovery test, last backup, uncovered versions, TPM state
+    pub transport: Vec<ProfileReport>,          // per admitted profile: kx class, auth class, conformance IDs, downstream hops
+    pub providers: Vec<ProviderStatus>,
+    pub leases: LeaseCounts,                    // by purpose and role; never per key ID
+    pub revocation_seq: RevocationSeq,
+    pub audit: AuditStatus,                     // export lag, reserve ratio
+}
+```
+
+### 3.24 Defaults and limits
+
+All values [PROPOSED] engineering starting points for M0 measurement, not achieved results [ARCH framing] (MVP §1),
+except where tagged.
+
+| Item | Default | Limit |
+|---|---|---|
+| Members per authority | 3 | 5 [ARCH] (MVP §10 L676); placeholder max 5 (SEAM-11 OD-TOP-10) |
+| Officers | n = 5, k = 3 | 2 ≤ k ≤ n ≤ 16 and n ≥ 3 (production); k = n = 1 (development) |
+| Unseal ceremony window | 30 min | 2 h |
+| Approval expiry | 24 h | 7 d |
+| Destruction cooling period | 7 d | 1-90 d |
+| Namespaces per authority | — | 10 000 (placeholder, measured M0/M3) (OD-KMS-22) |
+| Security domains per namespace | — | 256 |
+| Lineages per (namespace, domain, purpose) | 1 KEK + 1 working-key lineage | — |
+| Lease TTLs and revocation classes | SEAM-15 §3.11.3 | [ARCH] defined in M0 qualification (MVP §3 L278) |
+| Entry batch | 2 ms group-commit window, ≤ 256 commands, ≤ 1 MiB | — |
+| Snapshot | every 10 000 entries or 64 MiB | — |
+| Sessions per member | — | 32 768 (SEAM-15 OD-KEY-06 makes sessions per namespace scope) |
+| In-flight per session / per member | 64 / 8 192 | 256 / 16 384 |
+| `max_feed_staleness` | 120 s (SEAM-13) | 30-600 s |
+| Revocation notice push after apply | ≤ 1 s | — |
+| K1 audit budget | 4 GiB; SEAM-18 §3.9 tiers: `warn` at 25 % free, `mutation-floor` at 10 % free, `recovery-floor` at 2 % free (§3.23) | — |
+| Locked secret memory | 256 MiB (`kms-dedicated`); 64 MiB (`dev-combined-kms`, SEAM-19 preset) | card memlock limit (about 4 GB on fsp01) |
+| KEK/working-key cache | 65 536 entries LRU, zeroized on evict | locked budget |
+| Request dedup retention | 10 min | — |
+| KMS backup auto-push debounce | 60 s | — |
+
+## 4 Invariants
+
+| ID | Invariant | Tag | Test |
+|---|---|---|---|
+| INV-KMS-01 | A deployment with no configured key consumer runs no `nv-stx-kms`; enrollment, admission, TLS, metadata, audit and raw I/O work without it and status never reports it unhealthy (value `not_used` [PROPOSED]) | [ARCH] (MVP §3 L218; §10 L663; §15 L1027; §18 L1342; MKT L760) | CT-KMS-01 |
+| INV-KMS-02 | Object bytes never traverse the KMS; it has no Fabric/ClientRdma binding and registers no memory on the storage fabric | [ARCH] (MVP §10 L663, L682) | CT-KMS-02 |
+| INV-KMS-03 | Roots (NRK, NSK, ARR, SEK, KEKs, signing private keys) never leave the KMS custody boundary and are never leased to lb/storage; HSM roots never leave the HSM | [ARCH] (MVP §3 L276; §10 L643; CONF §5.7 L274) | CT-KMS-03 |
+| INV-KMS-04 | Every namespace has independently generated NSK, NRK, NRSK, KEKs and working keys; no key in the operational hierarchy (NSK, NRK, NRSK, KEK, working key) wraps material of more than one namespace; no key is derived from another namespace's key, from ARR/SEK or from content. The authority recovery root's escrow of every NSK is outside this invariant and is OD-KMS-03 | [ARCH] (MVP §6 L419; §10 L637, L667); [PROPOSED] operational/escrow split (OD-KMS-03) | CT-KMS-04 |
+| INV-KMS-05 | Every lease, renewal, DEK batch and remote unwrap is granted only by a committed log entry whose apply-time decision passed every check of §3.10; a minority or stale leader cannot grant or renew | [ARCH] (MVP §3 L269, L276; §10 L676); [PROPOSED] apply-time mechanism | CT-KMS-06, CT-KMS-20 |
+| INV-KMS-06 | A revocation committed at log index i denies every grant whose entry has index > i; revocation is never rolled back by a minority, a restart or a restore | [ARCH] (MVP §3 L278; §18 L1321) | CT-KMS-07, CT-KMS-21, CT-KMS-33 |
+| INV-KMS-07 | Key-version changes, authorization/revocation generations and destruction intent are acknowledged only after quorum commit | [ARCH] (MVP §10 L676) | CT-KMS-08 |
+| INV-KMS-08 | Each grant's K1 audit record commits in the same entry as the grant; no material is released for an uncommitted or unaudited decision | [ARCH] durable audit (MVP §10 L663); [PROPOSED] same-entry rule | CT-KMS-09 |
+| INV-KMS-09 | A KMS member exchanges no consensus, snapshot or unseal traffic with a peer before peer admission (current `kms` admission, committed membership, same authority/epoch/trust domain) | [ARCH] (MVP §3 L269; §10 L680) | CT-KMS-10 |
+| INV-KMS-10 | Unseal material (ARR, SEK) moves between members only inside `UNSEAL_TRANSFER` over the admitted hybrid TLS channel | [ARCH] (MVP §10 L680) | CT-KMS-10 |
+| INV-KMS-11 | No automatic unseal secret is stored on the KMS card beside the store; the TPM bundle (optional) is never the only recovery copy | [ARCH] (MVP §10 L678) | CT-KMS-11 |
+| INV-KMS-12 | KMS state is recoverable from a bundle plus k officer shares on fresh cards without S3, TiKV/PD, the console, the original card or the live SEK | [ARCH] (MVP §10 L678, L680; §18 L1321) | CT-KMS-12 |
+| INV-KMS-13 | Recovery shares and secrets never appear in CLI arguments, logs, traces, audit, metrics, console responses or bundles; they are held only in locked memory for the ceremony window | [ARCH] (MVP §10 L678; §16 L1097) | CT-KMS-13 |
+| INV-KMS-14 | Unsealing needs k distinct enrolled officers (or an admitted unsealed peer, or the qualified TPM path); no single principal can unseal a production authority | [ARCH] approval quorum (MVP §10 L678); [PROPOSED] thresholds | CT-KMS-14 |
+| INV-KMS-15 | A KMS member and its KMS-to-client sessions accept only TLS 1.3 with the admitted group and suite; negotiated values are verified before any application frame; 0-RTT is never accepted | [ARCH] (MVP §10 L714, L722, L730; §12 L868) | CT-KMS-15 |
+| INV-KMS-16 | No retry, failover, member change or provider outage weakens a namespace's required profile; an HSM outage never triggers classical negotiation, software root export or indefinite caching | [ARCH] (MVP §10 L730, L740) | CT-KMS-16 |
+| INV-KMS-17 | Custody providers run only inside nv-stx-kms, hold per-namespace credentials/sessions/handles/caches, check namespace and purpose on every operation and completion, and cannot create release policy | [ARCH] (MVP §4 L290; §10 L667, L732; §20 L1501) | CT-KMS-17 |
+| INV-KMS-18 | HSM roots and native PQ private keys are generated in the HSM with verified non-extractable attributes; HSM key bytes never enter a log entry | [ARCH] (MVP §10 L680, L736) | CT-KMS-18 |
+| INV-KMS-19 | A key version referenced by retained, held or backup-pinned data is never destroyed: destruction requires a kernel `KeyRetentionClearance`, no backup dependency, no live lease, approvals and the cooling period, re-checked at completion | [ARCH] (MVP §6 L464; §10 L680; §18 L1302, L1319); [PROPOSED] guard list | CT-KMS-19 |
+| INV-KMS-20 | Rotation never orphans retained data: old versions stay `DecryptOnly` (or recoverable from `Retired`) while protected references need them | [ARCH] (MVP §18 L1319; §10 L680) | CT-KMS-22 |
+| INV-KMS-21 | Billing, licensing or console state never causes a key revocation, destruction or domain suspension | [ARCH] (ADMIN §7 L239; MKT L669; MVP §15 L1067) | CT-KMS-23 |
+| INV-KMS-22 | Storage/platform administrators cannot perform key administration, and a key administrator cannot perform storage administration; a requester never approves its own request | [ARCH] (MVP §10 L667; §18 L1321; §3 L274) | CT-KMS-24 |
+| INV-KMS-23 | No management or admin response contains secret key bytes, shares or an unrestricted HSM handle; list/get return metadata only | [ARCH] (MVP §15 L1075; ADMIN §4 L150; COV §9 L223) | CT-KMS-13 |
+| INV-KMS-24 | A replacement member is a new `KmsMemberId` admitted afresh; copied state confers no authority; data-key recovery never needs the old card's private key | [ARCH] (MVP §17 L1202; ADMIN §9.4 L319) | CT-KMS-25 |
+| INV-KMS-25 | One physical card supplies at most one voter; extra processes on one card never count as members or HA evidence | [ARCH] (MVP §10 L676; §3 L232) | CT-KMS-26 |
+| INV-KMS-26 | A production authority refuses `dev-*` identities and `node_mode = development`; a development authority never holds production keys | [ARCH] (PDE §3 L64; ADMIN §9.5 L336) | CT-KMS-27 |
+| INV-KMS-27 | The colocated development profile is always reported as a development boundary and never satisfies dedicated-card separation | [ARCH] (MVP §10 L674, L736; §18 L1321) | CT-KMS-27 |
+| INV-KMS-28 | Transport class, authentication class, custody, algorithm conformance and hardware-evidence algorithms are reported as separate properties; `hybrid-kms` is never reported as PQ-authenticated | [ARCH] (MVP §10 L726-L728; §3 L280; §21 L1580) | CT-KMS-28 |
+| INV-KMS-29 | A member refuses to unseal on unknown store formats, on a binary below `min_software`, or on a store older than committed peer state | [ARCH] (MVP §4 L333; §18 L1321) | CT-KMS-29 |
+| INV-KMS-30 | Key IDs never appear as metric labels; keys, shares, PINs, tickets and KEM secrets never appear in any telemetry | [ARCH] (MVP §16 L1097) | CT-KMS-13 |
+| INV-KMS-31 | Every secret in KMS memory lives in the locked, non-dumpable arena, is bounded, and is zeroized on evict, seal, removal, process exit and before slot reuse | [ARCH] (MVP §10 L643, L738; CONF §5.4 L225) | CT-KMS-30 |
+| INV-KMS-32 | A restored authority has a higher epoch; its stamps and revocation sequence dominate every value issued before the loss | [PROPOSED] serving [ARCH] (MVP §18 L1321) | CT-KMS-33 |
+| INV-KMS-33 | A namespace-scoped restore or import never changes another namespace's domain, keys or leases and never revives a destroyed version | [ARCH] for other namespaces (MVP §14 L1011; MVP §18 L1297; COV §9 L228); [PROPOSED] no revival of destroyed versions | CT-KMS-34 |
+| INV-KMS-34 | Unknown required features, struct codes, schema versions, profiles or purposes are rejected before any key is issued | [ARCH] (MVP §4 L333; §18 L1325) | CT-KMS-35 |
+| INV-KMS-35 | PQ handshakes and signatures occur only at connection, lease, policy and recovery boundaries, never per chunk or telemetry frame | [ARCH] (MVP §10 L740; §16 L1097) | CT-KMS-36 |
+| INV-KMS-36 | Under the default profile, the persisted state plus SEK cannot open any namespace root without NSK, which exists only in memory of unsealed members, in ARR-wrapped escrow and (TPM profile) in the TPM bundle | [PROPOSED] (OD-KMS-03) | CT-KMS-37 |
+| INV-KMS-37 | Leases for writes under a version without backup coverage are refused when `require_backup_before_active` is set | [PROPOSED] (OD-KMS-08) | CT-KMS-38 |
+| INV-KMS-38 | A KMS card is admitted as a production member only with a passing hardening record and a current verifier admission | [ARCH] (MVP §10 L665; §3 L269) | CT-KMS-39 |
+| INV-KMS-39 | No lease, key, credential or capability is issued to a recipient before its admission succeeds; an admission result is honoured only on a session whose client certificate SPKI it names, never as a transferable bearer decryption key; existing leases stay bounded by their deadline after an admission failure | [ARCH] (MVP §3 L276; §18 L1323; ADMIN §1.1 L46) | CT-KMS-41 |
+| INV-KMS-40 | Custody-provider credentials (PINs, client keys, API tokens) exist only as protected secret references and are never returned by any API, log, audit record, bundle or log entry | [ARCH] (COV §2 L64; MVP §16 L1097); [PROPOSED] application to CP-022 | CT-KMS-42 |
+
+## 5 Versioning and compatibility
+
+| Item | Rule | Tag |
+|---|---|---|
+| Seam version | `SEAM_VERSION` in `nv-stx-kms-core` and `ADMIN_SEAM_VERSION` in `nv-stx-kms-proto::admin`; both bump with this document | [PROPOSED] (brief §4) |
+| Store format | `Meta/store_format u16 = 1`; every record is a DM-CBE struct with code and schema version; an unknown struct code or newer schema version ⇒ refuse to unseal; additive optional fields only in minor schema versions | [ARCH] unknown ⇒ reject (MVP §4 L333, L339); [PROPOSED] rules |
+| Format upgrade | a new store format is written only after every member advertises it in `PEER_HELLO.store_format`; the upgrade is a committed `SetAuthorityPolicy` step; downgrade after the switch is refused | [PROPOSED] |
+| Rolling KMS upgrade | members upgrade one at a time (drain: transfer leadership, seal, restart, U1); mixed versions accept the current and previous minor of `nvkms/1`, `nvkms-peer/1` and `KmsAdmin`; mixed versions never negotiate a weaker transport profile | [ARCH] no weaker profile (MVP §10 L730); rolling upgrades at M3 (MVP §21 L1573) |
+| Release floor | `min_software` rises with each admitted release; an older binary refuses to unseal | [ARCH] reject old-image rollback (MVP §18 L1321) |
+| Consensus library | the selected library and its on-disk format are pinned (SEAM-01); changing the library is a store-format migration through backup/restore (R3) | [ARCH] maintained implementation (MVP §10 L676); [PROPOSED] migration path |
+| Escrow scheme | `shamir-gf256-v1`; a new scheme is added as a new recovery generation; old generations stay readable while referenced by retained bundles | [PROPOSED] |
+| Signature migration | M1 ECDSA P-384 only; M2 adds ML-DSA-65; records carry both while the migration profile requires both; verifiers require all signatures the profile names | [ARCH] ML-DSA-65 and the dual-signature rule (MVP §10 L715); ML-DSA records at M2 (MVP §21 L1572); ECDSA P-384 at M1 [PROPOSED] (SEAM-15 OD-KEY-08) |
+| Registries | ID kinds, families, struct codes, `NXK1` kinds, admin op codes, `KMS_*` codes, audit kinds are append-only; retired entries are marked "Retired", never reused | [PROPOSED] (brief §3) |
+| Confidential layer | reserved: namespace-scoped officer sets (customer-held recovery authority), confidential custody placements, `SEALED_TO_RECIPIENT` material (SEAM-15); baseline builds reject them | [ARCH] extension points (MVP §10 L704; CONF §5.4 L216-L227) |
+
+## 6 Failure semantics
+
+The KMS answers `nvkms/1` with SEAM-15 `KeyStatus` codes and `KmsAdmin`/internal paths with `KMS_*` codes in SEAM-20
+domain `0x16` (`schemas/errors/kms.v1.toml`). Mappings are [PROPOSED]; behaviour cites [ARCH] where it applies.
+
+| Code | SEAM-20 kind | Retry | Wire `KeyStatus` (clients) | Meaning / behaviour | Tag |
+|---|---|---|---|---|---|
+| `KMS_SEALED` | `dependency_unavailable` | `backoff` | `KEY_UNAVAILABLE` | Member sealed or unsealing | [PROPOSED] (seeded in SEAM-20 §3.6) |
+| `KMS_PROVISIONING` | `not_ready` | `backoff` | `KEY_UNAVAILABLE` | Genesis incomplete (no recovery test or backup yet) | [PROPOSED] |
+| `KMS_QUORUM_UNAVAILABLE` | `quorum_unavailable` | `backoff` | `UNAVAILABLE` | No quorum, or the quorum commit of an entry (with its audit) failed; minority cannot extend leases | [ARCH] (MVP §10 L676; COV §3 L91) |
+| `KMS_NOT_LEADER` | `stale_generation` | `refresh` | `NOT_AUTHORITATIVE` | Follow `leader_hint` with the same profile | [ARCH] (MVP §10 L676, L730) |
+| `KMS_HSM_UNAVAILABLE` | `dependency_unavailable` | `backoff` | `KEY_UNAVAILABLE` | Provider down; no classical fallback | [ARCH] (MVP §10 L740) |
+| `KMS_PROVIDER_INSUFFICIENT` | `unsupported_feature` | `after_change` | `PROFILE_UNSUPPORTED` | Capability enumeration failed | [ARCH] (MVP §10 L732) |
+| `KMS_PROFILE_DOWNGRADE` | `permission_denied` | `no` | `TRANSPORT_PROFILE_MISMATCH` | Negotiated profile below requirement | [ARCH] (MVP §10 L730) |
+| `KMS_AUDIT_UNAVAILABLE` (Retired) | — | — | — | Retired before first use (31 Oct 2026): a full K1 reserve raises SEAM-18's `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17, SEAM-20 §3.6: the only audit-reserve code) and a failed commit is `KMS_QUORUM_UNAVAILABLE`; never registered or reused | [PROPOSED] |
+| `TEL_AUDIT_RESERVE_FULL` (SEAM-18 code, listed for completeness) | `resource_exhausted` | `after_change` | `UNAVAILABLE` | K1 audit family at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` (§3.23); revocation and lease release still commit | [ARCH] explicit behaviour required (MVP §16 L1195); [PROPOSED] tiers (SEAM-18 OD-TEL-03) |
+| `KMS_APPROVAL_REQUIRED`, `KMS_APPROVAL_SELF` | `precondition_required` / `permission_denied` | `after_change` / `no` | — | Approvals missing or self-approval attempted | [ARCH] (MVP §3 L274; §10 L667) |
+| `KMS_RETENTION_BLOCKED` | `retention_protected` | `no` | — | No clearance, retained data depends, strict profile | [ARCH] (MVP §18 L1302) |
+| `KMS_BACKUP_DEPENDENCY` | `state_conflict` | `after_change` | — | Retained backups depend on the version | [ARCH] (MVP §10 L667, L680) |
+| `KMS_LIVE_LEASES` | `state_conflict` | `backoff` | — | Leases possibly live | [PROPOSED] |
+| `KMS_BACKUP_PENDING` | `not_ready` | `backoff` | `KEY_UNAVAILABLE` (write ops only) | Version not yet covered by a backup | [PROPOSED] |
+| `KMS_STATE_CONFLICT` | `state_conflict` | `no` | — | Illegal version/domain transition | [PROPOSED] |
+| `KMS_REASON_REJECTED` | `invalid_argument` | `no` | — | Billing/licensing reason for a destructive or revoking action | [ARCH] (ADMIN §7 L239) |
+| `KMS_MEMBER_NOT_ADMITTED` | `fenced` | `no` | — | Peer or joining card lacks current admission/membership | [ARCH] (MVP §3 L269) |
+| `KMS_CARD_NOT_HARDENED` | `precondition_required` | `after_change` | — | Hardening record failed | [ARCH] (MVP §10 L665) |
+| `KMS_SHARE_INVALID` | `validation_failed` | `no` | — | Share not from an enrolled officer, wrong index, or commitment mismatch attributed to it | [PROPOSED] |
+| `KMS_CEREMONY_EXPIRED` | `deadline_exceeded` | `after_change` | — | Window elapsed; shares zeroized | [PROPOSED] |
+| `KMS_ROLLBACK_DETECTED` | `fenced` | `no` | — | Older epoch/term/index or binary below floor; member quarantined | [ARCH] (MVP §18 L1321) |
+| `KMS_STATE_FORMAT_UNKNOWN` | `unsupported_feature` | `no` | — | Unknown struct/schema/store format | [ARCH] (MVP §4 L333) |
+| `KMS_STATE_CORRUPT` | `integrity_failure` | `reselect` | `UNAVAILABLE` | AEAD/commitment/signature failure in store or bundle; member quarantined, recover by R1/R3 | [PROPOSED] |
+| `KMS_DEV_MODE_CONFLICT` | `fenced` | `no` | `DEVELOPMENT_MODE_CONFLICT` | Development identity at a production authority or the reverse | [ARCH] (PDE §3 L64) |
+
+| Situation | Behaviour | Tag |
+|---|---|---|
+| Leader crash between commit and response | Client retries the same `request_id`; any leader returns the committed lease (§3.10) | [PROPOSED] |
+| Leader crash before commit | No grant exists; the client retries; no material was released | [PROPOSED] |
+| Member crash | Secrets vanish with the process; on restart the member is Sealed and uses U1 or U2 | [ARCH] rebooted nodes hold no keys (MVP §10 L645) applied to the KMS |
+| Quorum loss | No grants or renewals; issued leases expire on their client deadline; status distinguishes "no quorum" from "provider unavailable", "lost device" and "external dependency unavailable" | [ARCH] (MVP §10 L676; COV §3 L91) |
+| Partition | Minority side answers `NOT_AUTHORITATIVE`/`UNAVAILABLE`; on heal, a deposed leader's uncommitted proposals are discarded | [ARCH] (MVP §18 L1321) |
+| Verifier unavailable | Existing admissions are honoured until expiry; after `max_feed_staleness` no new grants | [ARCH] timeout never extends leases (MVP §3 L278); SEAM-13 |
+| Provider (HSM) outage | Affected namespaces fail closed for new operations; other namespaces and software-custody domains continue | [ARCH] (MVP §10 L663, L740) |
+| Store corruption on one member | Quarantine; remove and re-join (R1); never repair by copying another member's files | [PROPOSED] |
+| Ceremony interrupted | Shares zeroized; officers resubmit; nothing is persisted | [PROPOSED] |
+| Destruction interrupted | Intent is committed; completion re-runs guards; a provider destroy failure leaves `DestroyPending` and retries with backoff | [PROPOSED] |
+| Restore with lost versions | `lost_versions` reported and alerted; never silently treated as destroyed | [PROPOSED], serving [ARCH] retain recoverable old versions (MVP §10 L680) |
+| Failure injection | KMS partition, stale leader, full restart, rack loss, card replacement, HSM loss, revocation during operations | [ARCH] (MVP §18 L1266, L1319, L1321) |
+
+## 7 Security and isolation
+
+| Topic | Rule | Tag |
+|---|---|---|
+| Declared boundary | Dedicated card hardware/OS/firmware/admins/BMC authority inside; lb/storage, tenants, host OS, storage admins outside; trusted-OS compromise can expose software keys | [ARCH] (MVP §10 L665) |
+| Namespace isolation | Independent roots, scoped identities/handles, cache entries, audit records and recovery material; validation on every pooled operation | [ARCH] (MVP §10 L667) |
+| No cross-namespace root | No key in the operational hierarchy covers two namespaces; ARR is an unseal authority secret that never wraps a KEK or working key and never leaves the memory of unsealed members except as officer shares; because it escrows every NSK, its compatibility with L667 is unconfirmed (OD-KMS-03) | [ARCH] (MVP §10 L667); [PROPOSED] reading, pending OD-KMS-03 |
+| Media protection | SEK protects store media only, like shared database media encryption, and never becomes a customer wrapping key | [ARCH] analogue (MVP §6 L389) |
+| What never leaves | Roots, KEKs, ARR, SEK, NSK, signing private keys, officer shares, HSM handles | [ARCH] (MVP §3 L276; §10 L643; §15 L1075) |
+| Separation of duties | Key admins separate from storage/platform admins; verifier separate from custody; no self-approval; officers separate from the requester of a destructive op | [ARCH] (MVP §10 L667; §3 L169, L274; §18 L1321) |
+| Tenant code | No tenant native library in nv-stx-kms; plugin workers have no route to KMS listeners | [ARCH] (MVP §4 L302; MKT §5 L173) |
+| Separate authorities | Marketplace signing roots, license authority and customer KMS roots are separate; signed offline entitlement bundles keep licensing authority separate from KMS/signing authorities; the KMS issues no identity; verifier roots are a fourth independent root (SEAM-13) | [ARCH] (MKT §13 L669; COV §5 L140; MVP §10 L663) |
+| Plugin framework | Creates no second key authority; plugin invocations never carry root KMS credentials | [ARCH] (MKT §3 L125; MKT §9 L392) |
+| Card hardening | Restricted host mode, IOMMU/DMA, management separation, signed boot/update, controlled debug/RShim/BMC before admission | [ARCH] (MVP §10 L665) |
+| DOCA crypto | Not used by the KMS in M1 [PROPOSED] (SEAM-10 OD-FFI-12); acceleration would not establish non-exportable custody, and DOCA AES-GCM availability (GA in the 3.4 table, alpha in its guide; the fsp01 card runs DOCA 3.0.0058) is not promised until resolved for the chosen release; Arm software crypto is the qualified KMS implementation | [ARCH] (MVP §10 L690, L696) |
+| NVIDIA services | No NVIDIA service (including DOCA Vault) replaces nv-stx-kms; nv-stx supplies KMS policy, namespace lifecycle, protocol, persistence and recovery | [ARCH] (MVP §10 L686, L700) |
+| PKA | Classical only; Rust PQC qualified on Arm without PKA | [ARCH] (MVP §10 L691; NVI L99) |
+| FIPS | No FIPS 140 certification claim or gate; a crate `fips` feature changes no boundary claim | [ARCH] (MVP §10 L663, L724; §23 L1682) |
+| Software custody honesty | Dedicated software provider claims no hardware non-exportability against the trusted OS; a simulator proves no HSM custody | [ARCH] (MVP §10 L736; §18 L1319) |
+| Development | Full debug exposes software keys; development authorities are separate trust domains | [ARCH] (MKT L549; PDE §3 L64) |
+| Confidential layer | A provider-administered ordinary BF KMS does not satisfy the confidential profile; the baseline never receives confidential keys; the future layer may share physical infrastructure but never keys, caches or recovery state with ordinary namespaces | [ARCH] (CONF §5.4 L221; CONF §1.2 L50; MVP §4 L347) |
+| Time | Lease validity never depends on wall time; audit uses SEAM-06 trusted time (fsp01's clock is more than a year behind after reboot); recorded instants are SEAM-06 `UnixMillis` + `TimeQuality`, comparisons use a `QualifiedNow` interval on the side that denies or shortens, never the side that extends | [ARCH] timeout never extends (MVP §3 L278); [PROPOSED] time source and types |
+
+## 8 Performance and resource budgets
+
+| Item | Statement | Tag |
+|---|---|---|
+| Off the warm path | Reused connections, bounded intermediate leases, staggered renewal and worker caches keep KMS latency off warm object I/O | [ARCH] (MVP §10 L682) |
+| No per-chunk KMS work | Release per admitted worker/key lease, not per chunk; pool mode unwraps per record only on cold reads within a qualified budget | [ARCH] (CONF §5.4 L223; MVP §10 L641) |
+| Measurements | Key preparation, cold start, cold-read and warm-cache throughput on BF3 and BF4; handshake storms, key operations and whole-stack memory under 64-node renewal pressure | [ARCH] (MVP §10 L643, L740; §18 L1319) |
+| Bounded resources | HSM queues, in-flight requests, secret memory, lease prefetch and reconnect rates bounded | [ARCH] (MVP §10 L740) |
+| Lease decision throughput | ≥ 2 000 committed decisions/s per authority, p99 commit ≤ 25 ms with three members in one rack (acceptance criteria to measure) | [PROPOSED] |
+| Renewal load | SEAM-15 estimate ≈ 30 renewals/s steady per authority (64 nodes × 200 leases / ~420 s); full-restart storm bounded by client handshake buckets (≈ 130 handshakes/s) | [PROPOSED] (SEAM-15 §8) |
+| Session memory risk | Per-namespace sessions (OD-KEY-06) to the leader could reach tens of thousands; measure rustls per-session memory on A78AE and revisit OD-KEY-06 with evidence | [PROPOSED] |
+| Secret memory | Per namespace about 20 keys × 64 B; 10 000 namespaces ≈ 13 MB; 256 MiB locked arena on dedicated cards | [PROPOSED] |
+| Dedicated card fit | Only KMS, its store and required platform/management services (agent, optionally verifier) | [ARCH] (MVP §3 L228, L274) |
+| Development fit | `dev-combined-kms` preset: 512 MiB memory, 64 MiB locked (SEAM-19), counted in the whole-stack budget with resident OVS/kubelet/DMS on fsp01 | [ARCH] whole-stack budget includes development KMS (MVP §3 L234) |
+| Idle | Event-driven; no polling loops; sealed members idle except consensus heartbeats | [ARCH] (MVP §3 L187) |
+
+## 9 Stage applicability
+
+| Stage | Frozen | Built | Qualified / evidence | Tag |
+|---|---|---|---|---|
+| M0 | This document at 1.0: key classes, `NXK1` contexts, store families/struct codes, record schemas, seal state machine, escrow scheme, `nvkms-peer/1` frame, `KmsAdmin` envelope and op codes, `KMS_*` codes, audit kinds, bundle v1; consensus/storage library selected (OD-KMS-02); OD-KMS-01..09 decided | `nv-stx-kms-core` skeleton with codecs and golden fixtures; single-member prototype: genesis, seal/unseal with officer shares, lease decision at apply, backup export, wipe and restore | "dedicated BF3/BF4 `nv-stx-kms` trust-boundary, state/unseal, AWS Rust PQ and device-evidence/verifier feasibility"; "exact Arm64 crypto/provider compatibility", "KMS host-isolation and independent recovery evidence", "hybrid-key negotiation evidence"; optional HSM adapter feasibility (MVP §21 L1570); consensus/state and unseal mechanism selected; AWS Rust crypto/provider releases, required KMS authentication/confidentiality profile, hybrid wire version, permitted intermediate export, trust/bootstrap and protected key-backup procedure pinned (MVP §23 L1682); lease/failure deadlines defined (MVP §3 L278). **Honesty:** the single fsp01 BF3 supplies only the BF3 crypto/PQ-compatibility and single-card state/unseal/recovery rehearsal parts; "KMS host-isolation evidence" needs a dedicated card configured in the qualified restricted/host-isolation mode, and every BF4 item needs a BF4, so those M0 exit items stay open until that hardware exists | [ARCH] evidence list; [PROPOSED] frozen/built contents and the 1.0 freeze |
+| DEV-0 | — | No KMS deployed; raw CP-014/CP-019/CP-021 slices; agent never reports the absent data-KMS unhealthy (`not_used`) | CT-KMS-01 on the physical card (fsp01: development-labelled, its data disk is host-exported NVMe-oF) | [ARCH] initial raw/no-data-KMS storage (PDE §7 L151; MVP §21 L1560) |
+| DEV-1 | — | PDK can deploy the colocated development KMS through the console channel when a test selects it; development share held by the PDK session; named faults `kms.down`, `kms.seal`, `kms.revoke`, `kms.partition-local`; KMS spans in causal traces without key material | CT-KMS-13 canary scans of logs/traces/bundles | [ARCH] (MVP §21 L1561; PDE §2 L35) |
+| DEV-2 | — | CP-007/CP-008 with no KMS dependency (raw buckets [PROPOSED]) | CT-KMS-01 rerun | [ARCH] (MVP §21 L1562; PDE §7 L147) |
+| DEV-3 | minor additions only | Full single-member authority at M1 scope: CP-022 software provider, domains, policies, lineages, rotation/revocation/retire/destroy with SEAM-06 clearance, pool mode logic, admin ops over SCC, approvals, officer ceremony (k = n = 1 and a 2-of-3 test set), recovery test, bundle export/verify/restore on the same card; three-member consensus exercised only in the off-card engine harness (unit evidence, never integration or HA evidence) | CT-KMS-02..09, -11, -13..15, -17, -19, -21..24, -27..31, -35..38, -40..42 on one card, labelled single-card development evidence | [ARCH] optional transform/KMS packages at their M1/M2 gates; unavailable capabilities need suitable actual hardware (PDE §7 L148; MVP §21 L1563, L1564) |
+| DEV-4 | — | Three dedicated KMS cards (BF3 or BF4) with hardening, verifier admission, peer admission, U1/U2, partitions, stale leader, full restart, rack loss, card replacement, R3 restore on fresh cards. **Not available in the current lab** (one shared BF3, no BF4, no independent failure domains): this row is blocked until cards are procured | CT-KMS-10, -12, -16 (non-HSM part), -20, -25, -26, -32..34, -39 multi-card | [ARCH] (MVP §21 L1564; MVP §18 L1321; PDE §7 L149) |
+| M1 | minor bumps only | Independently managed nv-stx-kms; dedicated KMS production topology on the BF3/BF4 SKU(s) selected at M0, with cold-start, cold-read and warm-cache measurements on both BF3 and BF4 (MVP §10 L740); `hybrid-kms`; software custody; scoped leases; independent recovery; full `keys` admin surface; no-data-KMS configuration | "enforced hybrid negotiation, key-isolation/outage/rotation/restore ... tests" (MVP §21 L1571); "selected `nv-stx-kms`/Rust `hybrid-kms` integration with independent recovery" (MVP §21 L1580); eight-combination matrix (MVP §18 L1342); isolation before customer data (MVP §18 L1364) | [ARCH] |
+| M2 | adds ML-DSA-65 record signatures, `pqc-authenticated-kms@1` server path, `pkcs11` provider, TPM bootstrap if selected, namespace section import | PQ authentication in both directions on dedicated DPUs; native HSM PQ adapter when selected; R4 with SEAM-24 PITR | "dedicated KMS boundary/recovery and both-direction PQ-authentication interoperability with no downgrade; real HSM custody only for an advertised HSM profile" (MVP §21 L1572); MVP §18 test 22 conformance and malformed-input tests (L1319) | [ARCH] |
+| M3 | — | Five-member profile [PROPOSED timing], rolling KMS upgrades, 64-node renewal pressure, published runbooks | Measured key operations and whole-stack memory under 64-node renewal pressure (MVP §18 L1319); rolling upgrades and supported compatibility manifest (MVP §21 L1573) | [ARCH] evidence; [PROPOSED] five-member timing |
+| C-phase | `KmsAdmin` and escrow schemas frozen at handoff | Customer-held namespace officer sets, confidential KMS placements | Customer-controlled bootstrap and recovery (CONF §5.4 L227; §5.7 L278); C1-C8 is the next phase, C0 exploration may run alongside M0, no confidential-runtime requirement on the baseline (MKT §16 L735); a confidential package with an unapproved model/runtime/config/recipient/path gets no key grant (MKT §17 L754) | [ARCH] |
+
+**What the single fsp01 BF3 (B3220, 16 × A78AE, 32 GB, DOCA 3.0.0058, Ubuntu 22.04, glibc 2.35, Secure Boot on) can
+and cannot prove**
+
+| Provable on fsp01 (label as single-card development evidence) | Needs more hardware or a dedicated card |
+|---|---|
+| `aws-lc-rs`/`rustls` server with only `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384`, negotiated-group verification, 0-RTT refusal, no tickets; ML-KEM-768/ML-DSA-65 vectors and ECDSA P-384 on the card's Arm64 cores: BF3 part of "exact Arm64 crypto/provider compatibility" and "hybrid-key negotiation evidence" | The same on BF4 (no BF4 available) (MVP §10 L740; §21 L1570) |
+| Colocated development profile: single-member authority, independent local key state, real protocol, `development_boundary = true` (MVP §3 L230) | Dedicated KMS trust boundary and "KMS host-isolation evidence": fsp01 is a shared lab card that also runs kubelet, OVS, DMS and XLIO/VMA and would host lb/storage; its restricted/host-isolation, IOMMU/DMA and BMC/RShim settings were not probed and must not be changed without the operator's go; the boundary cannot be claimed (MVP §3 L228; §10 L665) |
+| Genesis, officer ceremony (2-of-3 with three test officers), recovery test, peer-less restart unseal, `min_software` refusal, store-format refusal, apply-time lease decisions, revocation before/after ordering, destruction guards with SEAM-06 clearance, audit atomicity and reserve | Quorum behaviour: partitions, stale leader, minority refusal, rack loss, one-voter-per-card placement (MVP §10 L676; §18 L1321) |
+| Bundle export, wipe of the KMS state directory, restore with officer shares on the same card with a new member ID and no card-bound secret (no TPM used): a rehearsal of "without the original card" | True fresh-card rebuild and replacement-card restore on separate hardware (MVP §10 L680; §17 L1202) |
+| Locked arena against the memlock limit (about 4 GB), `MADV_DONTDUMP` check by induced core dump, canary scans; no hugepages needed | 64-node renewal pressure and handshake storms (M3); session-count memory at scale |
+| Monotonic lease handling with the card clock more than a year behind (set the clock from the host for certificate validity, test skew separately) | External HSM custody (needs a qualified Arm64 HSM client); TPM bootstrap (TPM presence on this card not probed; qualify) |
+| KMS state on the card-owned boot NVMe (or optionally the unused 38.8 GB eMMC to rehearse "independent DPU-local storage", development only); never on `/mnt/kingston1tb`, the host's NVMe exported over NVMe-oF, which is neither DPU-owned (MVP §1 L48) nor independent DPU-local storage (MVP §10 L678) | Production independence of the state device from other roles |
+| Thermal note: card idles 84-91 °C; keep KMS benchmarks short and behind the thermal guard; numbers are development-only, and the resident kubelet/OVS/DMS/XLIO footprint (about 2 GB idle) is counted in the whole-stack budget (MVP §3 L234) | BF4 KMS qualification; dedicated BF3 KMS production qualification (MVP §19 L1408); formal qualification of the combined development profile, which needs real DPU-accessible XFS (MVP §3 L224; §1 L48) |
+
+## 10 Conformance tests
+
+Every denial test pairs with a permitted case on the same fixture, and every expiry/revocation test with a valid
+lease [ARCH] (MVP §18 L1291).
+
+| ID | What | Level |
+|---|---|---|
+| CT-KMS-01 | No key consumer: no `nv-stx-kms` unit; enrollment, admission, TLS, metadata, audit, management and raw I/O pass; status `not_used` (MVP §18 test 34) | real-card |
+| CT-KMS-02 | KMS process has no Fabric/ClientRdma binding and no RDMA registrations; KMS traffic does not scale with payload bytes | real-card |
+| CT-KMS-03 | Admin, status, audit, metrics and bundles scanned for canary root/KEK/ARR/SEK bytes: none; lb/storage process memory dumps contain no NRK/KEK canaries | real-card |
+| CT-KMS-04 | Two tenants × two namespaces with identical names: distinct NSK/NRK/KEK/working keys (commitments differ); revoking or destroying in one leaves the other unchanged | unit, real-card |
+| CT-KMS-05 | Flip each field of every `NXK1` context and of `WrapContext v1` for pool DEKs: unwrap fails; golden vectors for `kms-kwp-ctx-v1` and `kms-store-gcm-v1` | unit, golden-fixture |
+| CT-KMS-06 | `decide_lease` table tests for every row of §3.10 (paired grant/deny) and determinism across members (same log ⇒ same decisions) | unit |
+| CT-KMS-07 | Revocation at index i; proposals at i-1 and i+1: earlier granted, later denied; notices pushed within 1 s | unit, real-card |
+| CT-KMS-08 | Kill the leader after propose, before commit: no acknowledgment and no grant; after commit: acknowledgment survives | unit (engine harness), real-card |
+| CT-KMS-09 | Every committed grant has its K1 record in the same entry; sealed `AuditBatch` v1 batches verify under SEAM-18 §3.8 (`events_digest` over the stored event bytes, `prev_batch_digest` continuity, contiguous `AuditIndex`, signature) and the R2 cursor advances only on `AuditAck::Durable`; drive the K1 family to each SEAM-18 §3.9 tier: at `mutation-floor` leases and admin mutations fail `UNAVAILABLE`/`TEL_AUDIT_RESERVE_FULL`, at `recovery-floor` only recovery, break-glass and export are admitted, revocation still commits and status reads continue at both; a failed quorum commit reports `KMS_QUORUM_UNAVAILABLE` | unit, real-card |
+| CT-KMS-10 | Peer without current admission, removed member ID, other epoch or dev trust domain: no consensus/snapshot/unseal frames exchanged | multi-card (single-card smoke with a dev peer process, not HA evidence) |
+| CT-KMS-11 | No unseal secret on the card: filesystem scan of the KMS card after shutdown finds only wrapped material; TPM profile keeps officer escrow | real-card |
+| CT-KMS-12 | Destroy all members' state; rebuild on fresh cards from a bundle with k shares; no S3, TiKV, console or original card reachable | multi-card |
+| CT-KMS-13 | Shares supplied by argument rejected; shares from fd never appear in logs, traces, audit, metrics, bundles, core dumps or console responses | real-card |
+| CT-KMS-14 | k-1 officers cannot unseal; k succeed; duplicate officer submission ignored; a wrong share is attributed to its officer | unit, real-card |
+| CT-KMS-15 | Client offering only classical groups, another suite, or early data: refused before any application frame; downgrade audited | real-card |
+| CT-KMS-16 | Leader failover to a member configured with a weaker profile, HSM outage: no weaker negotiation, no software root export, fail closed | multi-card; HSM at M2 |
+| CT-KMS-17 | Provider called with a foreign-namespace `KeyRef` or completion for another namespace: rejected before and after the provider call | unit |
+| CT-KMS-18 | HSM root generated with wrong attributes rejected; log entries contain only handle references | HSM (M2) |
+| CT-KMS-19 | Destruction attempts without clearance, with backup dependency, with live leases, with too few approvals, under strict retention, with billing reason: all refused; full guard set passes after cooling period | real-card |
+| CT-KMS-20 | Partition: minority refuses grants; resumed stale leader cannot commit; clients reject its stamps | multi-card |
+| CT-KMS-21 | Verifier revokes a client admission: KMS ingests the feed, denies new grants immediately, pushes notices; feed staler than 120 s blocks new grants | real-card |
+| CT-KMS-22 | Rotate with Object Lock-retained data: old version `DecryptOnly`, readable; retire blocked until rewrap campaign or approval; recover from `Retired` | real-card |
+| CT-KMS-23 | Billing suspension/license expiry/console loss: no revocation, destruction or suspension of key domains; leases renew | real-card |
+| CT-KMS-24 | Storage admin attempts key ops and key admin attempts storage ops: rejected; self-approval rejected | real-card |
+| CT-KMS-25 | Replace a KMS card: new member ID, fresh admission, old identity rejected, data keys intact without the old card | multi-card |
+| CT-KMS-26 | Placement: three cards in three racks ⇒ rack-level claim; two racks ⇒ server-level label; two processes on one card refused as two voters | unit, multi-card |
+| CT-KMS-27 | Production KMS refuses `dev-*` identities and development node mode; development KMS reports `development_boundary = true` | real-card |
+| CT-KMS-28 | Status and `keys` API report kx class, auth class, custody, conformance IDs and device-evidence algorithms separately; `hybrid-kms` shows `auth_class = classical` | real-card |
+| CT-KMS-29 | Older binary, unknown struct code, older store image: member refuses to unseal and quarantines | unit, real-card |
+| CT-KMS-30 | Secret arena: pages locked and excluded from dumps; zeroized after evict, seal and removal | real-card |
+| CT-KMS-31 | Lease clock independence: card wall clock skewed by more than a year; lease bookkeeping and client deadlines unaffected; audit times from trusted time | real-card |
+| CT-KMS-32 | Full restart of all three members: officer ceremony on one member, peer unseal to the others, service resumes, issued leases expired on schedule | multi-card |
+| CT-KMS-33 | Restore from an older bundle: epoch + 1, stamps and revocation sequence dominate, clients resync, post-bundle revocations re-applied from the audit tail, uncovered versions reported | multi-card |
+| CT-KMS-34 | Namespace section import into another authority: other namespaces unchanged; destroyed versions not revived; while `Staging`, only `backup-wrap` `UNWRAP` and `metadata-value` `OPEN` for the admitted target storage identity and the domain's `restore_id` are granted (paired with a refused data-path `WRAP` and a refused unadmitted recipient); no lease while `Promoting`; data-path leases after promotion completes | multi-card (M2) |
+| CT-KMS-35 | Unknown required feature bit, admin op, purpose, profile or struct version: rejected before any key is issued | golden-fixture |
+| CT-KMS-36 | No PQ handshake or signature per chunk or telemetry frame: count handshakes during a sustained encrypted workload | real-card |
+| CT-KMS-37 | Copy of the state store plus SEK (test hook) cannot open any NRK without the namespace escrow and ARR | unit |
+| CT-KMS-38 | New version without backup coverage: write leases refused with `require_backup_before_active`; allowed after export | real-card |
+| CT-KMS-39 | Card with a failing hardening record or missing admission cannot become a production member | real-card (record logic), multi-card (dedicated cards) |
+| CT-KMS-40 | ML-KEM-768/ML-DSA-65 conformance vectors and malformed signature/key encodings, decapsulation failure handling on each admitted BF3/BF4 profile | unit, real-card (MVP §18 test 22) |
+| CT-KMS-41 | Admission result replayed on a session with a different client certificate: `DENIED_ADMISSION`; recipient with no admission gets no lease or key; after the verifier revokes an admission, existing leases expire on their deadline and no renewal succeeds; paired with a valid admitted recipient | unit, real-card |
+| CT-KMS-42 | Admit a provider with canary PIN/token values; scan API responses, logs, audit, metrics, bundles and state-store entries: canaries absent; metadata-only inspect shows the reference only | unit, real-card |
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types/rules |
+|---|---|---|
+| SEAM-01 WS | Crate placement and confinement of `nv-stx-kms-core`, CP-022, `cryptoki`, consensus library; `secret_memory` unsafe module; home of `rustcrypto-pqc`; nv-stx-agent links `nv-stx-kms-proto` (module `admin`) for the SCC relay, nv-stxctl links neither KMS crate (§3.6 binary rows there); the CP-022 → `nv-stx-kms-core` edge, module `custody` only, through `layers.toml` `[kms-providers]` (§3.3 there) | INV-WS-19; OD-KMS-19; CT-WS-37 |
+| SEAM-02 DM | ID kinds `0x0070-0x0076` (recorded in §3.2 there, OD-DM-20); custody/transport `ProfileRef`s including the reserved, rejected `kms-custody-colocated-production` (§3.12 there); `RecoveryGeneration` (§3.8 there; `AuthorityEpoch`, `SekGeneration`, `RevocationSeq`, `AuditIndex` are KMS-private scalars); struct codes `0x22xx` (§3.16a there); DM-CBE/1; `NamespaceSecurityProfile.key_profiles`; `KeyPolicyGeneration` (§3.8 there, distinct from the namespace `PolicyGeneration`); `ClaimClass` declared in `nv-stx-types`; base `ServiceRole` mapped to `KmsClientRole` | OD-KMS-18 (closed), OD-DM-20 |
+| SEAM-03 MD | `encryption_hierarchy_ref` = `KeyHierarchyId`; KMS state never in TiKV | INV-KMS-12 |
+| SEAM-04 PF | KMS state never on CP-014 pools; WRAPPED_DEK bytes produced by pool mode | §3.6 |
+| SEAM-06 LK | `KeyRetentionClearance`, strict retention profile, trusted time for audit; `UnixMillis`, `TimeQuality` and `QualifiedNow` for every KMS timestamp | §3.20, §3.4 |
+| SEAM-11 TOP | `VoterGroupKind::KmsMembers` placement, site/rack/server/power at join, KMS cards not counted against 64 storage nodes | OD-TOP-19, OD-KMS-21 |
+| SEAM-12 NET | `kms.client` 7460 (`nvkms/1` only), `kms.peer` 7461, `kms.local`, `tls.kms`, management separation on KMS cards, no KMS administration listener (`KmsAdmin` via `agent.mgmt` and the SCC, §3.14 there), External plane for HSM and backup push | OD-NET-10, OD-KMS-01, OD-KMS-14, INV-NET-36 |
+| SEAM-13 ID | `kms`-plane certificates for `kms.peer`; each member's `svc` leaf (role `kms`) used only as a `verifier.api` client (SEAM-12 E-19; SEAM-13 §3.20); the `authz-assertion` signer check on every `KmsAdminAssertion` (SEAM-13 §3.19.1, INV-ID-49); admission decisions (`not_after_ms` → `SessionFacts.admission_expires`), revocation feed, `ReportPeerEvidence`, trust domains, security-admin bootstrap, `ClaimClass` semantics (the KMS's `MemberClaim<T>` is not SEAM-13's `Claim`); verifier journal may reuse the selected consensus library | OD-ID-03, OD-KMS-02, OD-AUZ-27 |
+| SEAM-14 AUZ | Roles (`namespace.key-admin`, proposed `system.kms-admin` and node-scope `node.kms-officer`); the `KmsAdminAssertion` type (SEAM-14 §3.20.1: audience `kms:<authority_id>`, bound to the op digest, signed by the minter's `svc` leaf); `PrincipalContext` semantics (type SEAM-02) | OD-KMS-15, OD-AUZ-27 |
+| SEAM-15 KEY | Wire format, `KeyStatus`, `KeyRef`, `WrapContext v1`, `AuthorityStamp`, lease fields, `KmsClientRole` (`KeyPolicyRecord.allowed_roles`); this seam implements the §3.13 obligations; `UNAVAILABLE` carries `TEL_AUDIT_RESERVE_FULL` for a full K1 reserve and `KMS_QUORUM_UNAVAILABLE` for a failed commit; `kms.release.denied` (§3.25 there); the agent is never a `nvkms/1` client | OD-KEY-01, OD-KEY-06, OD-KEY-10, OD-KEY-19, OD-KMS-07 |
+| SEAM-16 EXT | CP-022 hosted statically in nv-stx-kms (`nv-stx.kms-adapter.v1`) | §3.17 |
+| SEAM-17 MGT | Route registry for `S/kms/*`, `S/key-providers`, `N/keys`, `N/key-policies` (§3.21.3 there, path-segment actions); SCC `KmsAdmin` and `Readiness` (§3.21.1 there); `/v1/recovery` (§3.19 there); the `keys` CLI group with the hand-written `keys unseal-share submit` and `keys officer receive-share` (§3.24.2 there); secret input flags | OD-MGT-08, OD-KMS-01 |
+| SEAM-18 TEL | K1 path; `kms.*` rows (codes `0x0004xxxx`, `owner_seam = SEAM-22`) of `audit-kinds.v1.yaml`; exact `nvstx.audit.v1` event bytes; kernel `resources::audit` sealer and forwarder, `AuditBatch` v1 and the R2 cursor; §3.9 reserve tiers and `TEL_AUDIT_RESERVE_FULL` with the KMS exemptions recorded in §3.23; `nvstx_kms_*` metrics; trace context | §3.23, OD-TEL-03, OD-TEL-17 |
+| SEAM-19 DEP | `kms-card` and `dev-combined-kms` profiles, unit `nv-stx-kms.service`, uid `nvstx-kms`, `/var/lib/nv-stx/kms`, presets, hardening record, startup order | OD-KMS-14 |
+| SEAM-20 ERR | Domain `0x16` `KMS_*` codes and kinds; `KMS_AUDIT_UNAVAILABLE` retired before first use, the audit-reserve code is SEAM-18's `TEL_AUDIT_RESERVE_FULL` (§3.6 there) | §6 |
+| SEAM-21 ADM | Per-namespace KMS rate limits and backpressure (`RATE_LIMITED` → `SlowDown`) | §3.9 |
+| SEAM-23 CON | Distribution of KMS releases, KMS card registration; never relays shares | §3.14 |
+| SEAM-24 BAK | Data-backup key dependencies (guard 3 has no operator override; a dependency ends only by SEAM-24 thinning, §3.12.1 there), restore staging (restore-scoped `backup-wrap` `UNWRAP` and `metadata-value` `OPEN` in a `Restoring` domain, §3.14.3 there), promotion moves of the key domain (§3.14.4 there), namespace section import, KMS backups as the independent key recovery path | §3.8, §3.20, §3.21 |
+| SEAM-25 BIL | Billing never revokes keys or suspends key domains | INV-KMS-21 |
+| SEAM-26 NVP | Platform ownership on KMS cards (BMC, firmware), `RuntimePolicyAdvisor`/`SecuritySignalSource` may only deny | §3.10 row 11 |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-KMS-01 | Where do `KmsAdmin` types live and how do cluster key routes (CP-023 on another card) reach the KMS? COV §2 L46 lists KMS administration as management API without saying who serves it; SEAM-17 OD-MGT-08 proposes member-local routes via the SCC | (a) `nv-stx-kms-proto::admin` module; local via SCC, remote via `kms.client` ALPN `nvkms-admin/1` from nv-stx-agent; (b) a separate `nv-stx-kms-admin-proto` crate; (c) remote via the KMS card's agent only (agent-to-agent relay) | **Resolved (31 October 2026 cross-seam audit) to the SCC-only path:** types stay in the `nv-stx-kms-proto::admin` module; every `KmsAdmin` request reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the local SCC (the transport of (c)); `kms.client` carries `nvkms/1` only and there is no `nvkms-admin/1`. Reasons: SEAM-12 §3.14, INV-NET-36 and CT-NET-45 (nv-stx-kms binds no administration listener); SEAM-17 §3.21.3 (OD-MGT-08) and SEAM-15 OD-KEY-19 (the agent is never on `kms.client`); admin traffic on the Control-plane key listener would undercut KMS-card management-network separation (MVP §10 L665). No new HTTP authority is created and the KMS still verifies AUZ assertions itself (§3.19) | closed |
+| OD-KMS-02 | Consensus/state library (MVP §10 L676 leaves the choice to M0) | (a) `raft-rs` with `raft-engine` (the Raft libraries the TiKV project maintains); (b) `openraft` with an embedded KV such as `redb`; (c) another maintained library | (a) if its aarch64 build, snapshot API, initial-term control (OD-KMS-07), campaign control (OD-KMS-16) and memory fit qualify on BF3 in M0; the shared lineage with TiKV is a convenience only, since TiKV/PD on BF3/BF4 is itself an M0 qualification item and nothing here assumes it has passed; otherwise (b). Library APIs and on-disk formats: qualify in M0. Also offered to SEAM-13 for the verifier journal | M0 |
+| OD-KMS-03 | Does an authority recovery root (ARR) that unwraps every NSK escrow conflict with "no tenant-wide or cluster-wide root that unwraps every namespace" (MVP §10 L667), given that L678 allows "operator-held recovery material or another explicitly independent unseal authority"? | (a) ARR as the unseal authority, never part of the operational hierarchy (this draft); (b) per-namespace share sets (each NSK split separately to officers; impractical at thousands of namespaces); (c) per-namespace NSK Shamir shares, each sealed to one officer's public key (HPKE, OD-KMS-04), so no single secret unwraps every namespace although k officers together still can | (a), with the honest statement that k officers can recover every namespace in the trusted-administrator baseline, **only if the architecture owner confirms that L667 targets operational roots and L678 permits operator-held recovery material across namespaces**; otherwise (c), which changes only the escrow block (§3.14, §3.21). (b) is the confidential-phase form with customer-held shares. Until decided, every ARR-dependent statement in this document is conditional | M0 (architecture owner) |
+| OD-KMS-04 | Escrow and share format | (a) direct Shamir shares held by officers offline; (b) shares sealed to officer public keys with HPKE (RFC 9180, classical KEM); (c) shares sealed with an ML-KEM HPKE variant once a reviewed specification is final (MVP §10 L718) | (a) for M1 with a reviewed GF(256) implementation and test vectors; revisit (c) at M2 | M0 (M2 for PQ escrow) |
+| OD-KMS-05 | Automatic peer unseal on member restart | (a) allowed for admitted members in committed membership; (b) always require officers | (a) by default with policy switch `peer_unseal = false` for stricter sites | M0 |
+| OD-KMS-06 | Commit every lease issuance/renewal through quorum (with audit) versus leader-local decisions under a leader lease with asynchronous audit | (a) quorum commit per decision with group commit; (b) leader lease + async audit | (a): it gives the "current quorum-authorized decision" and durable audit by construction; measure throughput in M0 | M0 |
+| OD-KMS-07 | How a restored authority dominates stamps clients saw before the loss | (a) epoch in the high 24 bits of `AuthorityStamp.term`; (b) add an `epoch` field to SEAM-15 `AuthorityStamp` | (a): no wire change; confirm the selected library accepts an initial term | M0 (with SEAM-15) |
+| OD-KMS-08 | Backup-before-use for new key versions/domains | (a) `require_backup_before_active` on in production; (b) off with a status warning | (a) with automatic incremental push when a destination is configured | M0 |
+| OD-KMS-09 | KMS backup destinations | (a) operator export only; (b) plus push to an independent SFTP/HTTPS destination; (c) another nv-stx cluster's S3 | (a) mandatory and (b) optional for M1; (c) only if that cluster is independent of this one and recovery does not need it to run (MVP §10 L678) | M0 |
+| OD-KMS-10 | Reinstating revoked versions | (a) allowed with dual approval plus security admin as a forward transition; (b) never; data must be recovered from backups | (a): old versions must stay recoverable while objects, WORM versions or backups depend on them (MVP §10 L680; CONF §13.3 L505 for the confidential phase) and the new revocation sequence keeps "never roll back" (MVP §18 L1321) | M0 |
+| OD-KMS-11 | Destruction approvals and cooling period | counts 1-3; cooling 0-90 days | 2 approvers excluding the requester; 7 days | M0 |
+| OD-KMS-12 | Store value construction | (a) HKDF-salted AES-256-GCM (`kms-store-gcm-v1`); (b) AES-256-GCM-SIV if the pinned `aws-lc-rs` offers it | (a) pending crypto review | M0 |
+| OD-KMS-13 | TLS resumption on KMS listeners | (a) server issues no tickets in M1; (b) tickets with `psk_dhe_ke` only and rotation on policy/identity change | (a): connections are long-lived; revisit only with handshake-cost evidence. Compatible with SEAM-15 §3.12.2 (clients may offer `psk_dhe_ke` resumption; a server that issues no tickets forces a full hybrid handshake); if (b) is chosen, the server must invalidate tickets on the SEAM-15 ticket-invalidation triggers (MVP §10 L730) | M0 (with SEAM-15) |
+| OD-KMS-14 | Development local socket path: SEAM-12 lists `kms/kms.sock`, SEAM-19 lists `/run/nv-stx/kms/local.sock` | either | **Resolved (31 October 2026 verification):** SEAM-12 §3.3 (`kms.local`) now names `kms/local.sock` under the SEAM-19 layout and SEAM-19 §3.9 and §3.24 name `/run/nv-stx/kms/local.sock`; development state is `/var/lib/nv-stx/dev/kms` (SEAM-19) | closed |
+| OD-KMS-15 | Role names for fleet KMS administration and officers, officer authentication when TiKV/CP-023 are down, and the signed authorization assertion type the KMS verifies (`KmsAdminRequest.authorization_assertion`, §3.19) | (a) `system.kms-admin` (System scope) and `node.kms-officer` (Node scope, bound on each KMS card and evaluated at its node authority, the SEAM-14 §3.9 node-scope form; named `system.kms-officer` before 31 Oct 2026) plus the `/v1/recovery` identity, with the assertion type `KmsAdminAssertion`; (b) reuse `system.security-admin` for both | (a): separation of key and platform duties (MVP §10 L667). The role catalogue and the assertion type are SEAM-14's (§1 non-goals there), so SEAM-14 records the decision and `KmsAdminAssertion` section, and this row follows it with the same default, including the signing key: the minter's `svc` leaf (`agent` on the KMS card for node authority, `storage` hosting CP-018 for cluster authority) under the SEAM-13 §3.19.1 signing use `authz-assertion` (SEAM-14 OD-AUZ-27) | M0 (owned by SEAM-14; with SEAM-17) |
+| OD-KMS-16 | May sealed members campaign for leadership? | (a) no (campaign disabled while sealed); (b) yes and answer `KMS_SEALED` | (a) if the selected library supports it; otherwise (b) with immediate leadership transfer after unseal | M0 |
+| OD-KMS-17 | The "explicitly weaker" colocated production profile (MVP §10 L682). MVP §3 L218 says "production KMS placement is dedicated by default; combined LB/storage placement remains supported", which can be read either as LB+storage colocation or as KMS colocation on a production LB/storage card; SEAM-19 OD-DEP-28 holds the same question | offer in M1; offer at M3; never | not in M1; decide at M3 with separate qualification and labels, never reported as the dedicated enterprise profile; confirm the L218 reading with the architecture owner at M0 | M0 (reading), M3 (offer) |
+| OD-KMS-18 | Register ID kinds `0x0070-0x0076` in SEAM-02 | now; at implementation | **Resolved (31 October 2026 cross-seam reconciliation):** SEAM-02 §3.2 records `0x0070`-`0x0076` (`km`, `kv`, `ko`, `kb`, `kx`, `kc`, `kz`) with `0x0077`-`0x007F` reserved for KMS (OD-DM-20) | closed |
+| OD-KMS-19 | Home of the optional RustCrypto provider: SEAM-01 puts `rustcrypto-pqc` in `nv-stx-kms-core`, MVP §20 L1477 puts KMS crypto in CP-022 | (a) keep in kms-core; (b) move to CP-022 | (b) with SEAM-01 updated in the same change | M0 (with SEAM-01) |
+| OD-KMS-20 | Provider connection pools: MVP §10 L667 allows shared pools, L732 requires per-namespace connection/session pools | (a) shared network connections only where the protocol authenticates per-namespace sessions over them, all sessions/logins per namespace; (b) everything per namespace | (a) | M0 / M2 per provider |
+| OD-KMS-21 | Multiple consensus groups per authority for scale ("shared group ... by default", MVP §10 L676) | (a) one group through M3; (b) sharded groups (never per namespace) | (a); revisit with M3 measurements | M3 |
+| OD-KMS-22 | Limits: namespaces per authority, sessions per member, audit budget | placeholders of §3.24 | measure in M0 on BF3, publish at M3 | M0 / M3 |
+| OD-KMS-23 | Verifier co-located on KMS cards (MVP §3 L274 allows it) | (a) allowed as a separate process/uid with no shared credentials; (b) never | (a) per SEAM-19 `kms-card` profile, with hardening record covering both | M0 (with SEAM-13, SEAM-19) |
+| OD-KMS-24 | `EnsureKeyDomain` authorization: may CP-023 create a domain automatically when a namespace first selects a key-using feature? | (a) yes, under a namespace key policy grant; (b) only a key admin | (a) for creation; destruction always needs key admins and approvals | M0 (with SEAM-14) |
+
+## 13 Change protocol
+
+A change to this seam updates, in the same change set (router skill `nv-stx-seams`; guarding skill
+`.claude/skills/nv-stx-seam-kms-service/SKILL.md`):
+
+1. This document: version, changelog, affected INV/CT/OD rows (IDs are append-only; retired IDs marked "Retired").
+2. `crates/nv-stx-kms-core` (`SEAM_VERSION`), `services/nv-stx-kms`, `providers/cp-022-kms-adapters`, and
+   `crates/nv-stx-kms-proto/src/admin.rs` (`ADMIN_SEAM_VERSION`) together.
+3. `schemas/records/kms/*` (families, records, contexts, escrow, manifest, bundle) with regenerated golden fixtures
+   in `schemas/records/kms/fixtures/`; `schemas/rpc/kms/v1/admin.proto`, `schemas/rpc/kms/v1/peer.proto`,
+   `schemas/rpc/kms/peer-features.toml`; `schemas/errors/kms.v1.toml`; `schemas/telemetry/kms-audit-details.v1.json`
+   and the `kms.*` rows (codes `0x0004xxxx`, `owner_seam = SEAM-22`, `details_schema` = that file) of SEAM-18's
+   `schemas/telemetry/audit-kinds.v1.yaml` (no per-seam kind file, SEAM-18 §3.6);
+   `schemas/config/kms-service.v1.schema.json`.
+4. SEAM-15 when any server obligation, `KeyStatus` use, `AuthorityStamp` meaning, notice or wire behaviour changes;
+   SEAM-02 for ID kinds and profile IDs; SEAM-13 for admission/peer-evidence use; SEAM-14 for roles; SEAM-17 for
+   routes and SCC messages; SEAM-18 for audit kinds, sealing, reserve tiers or metrics; SEAM-19 for paths, units, presets or the hardening
+   record; SEAM-20 for codes; SEAM-06 for clearance semantics; SEAM-24 for backup interplay; SEAM-11 for placement.
+5. Every enforcement point tagged `// SEAM-22 INV-KMS-NN` that the change affects, plus the real consumers
+   (nv-stx-storage, nv-stx-lb, nv-stx-agent, nv-stxctl, the PDK tools) rerun on the development card [ARCH] (PDE §7
+   L148; MVP §21 L1563).
+6. The architecture plans when a Section 4 contract or a §10 KMS decision changes [ARCH] (MVP §4 L349).
+
+## 14 Source trace
+
+| Requirement / statement | Citation |
+|---|---|
+| Shared `nv-stx-kms` on qualified dedicated BF3/BF4 cards when selected features need it | MVP header L6 |
+| Three independently managed components; KMS shared fleet on separate cards, never per namespace | MVP §1 L10 |
+| Default custody: dedicated DPU software KMS, trusted hardware/OS/firmware/admin boundary, qualified PQC; no FIPS/HSM/CC prerequisite | MVP §1 L26 |
+| Confidential layer is a separate phase gate | MVP §1 L30; §10 L704 |
+| Keys keep exclusive namespace ownership | MVP §1 L40; MKT L84 |
+| BF3 eligible for dedicated KMS; qualified separately | MVP §2 L56; §19 L1408 |
+| Optional external HSM/KMS; scoped KMS administration; verifier edges | MVP §3 L139-L145 |
+| KMS service responsibilities | MVP §3 L165 |
+| Verifier separate from key custody; no self-approval | MVP §3 L169, L274 |
+| Dedicated placement by default; KMS omitted when unneeded | MVP §3 L218 |
+| Dedicated enterprise KMS profile, three members | MVP §3 L228 |
+| Single-DPU development with separate KMS process and single-member groups | MVP §3 L230, L236 |
+| Baseline trusts DPU OS, firmware, security admins; three claim types | MVP §3 L260, L262 |
+| Key release checks; peer admission before replication/unseal | MVP §3 L269 |
+| Admission works without data-KMS; members admitted by trusted peers and security-admin bootstrap | MVP §3 L274 |
+| Check authorization at every acquisition/renewal; no roots to lb/storage; admission not a bearer key | MVP §3 L276 |
+| Lease/failure deadlines in M0; revocation stops grants; timeout never extends | MVP §3 L278 |
+| Hardware-signature algorithms recorded separately from PQ transport | MVP §3 L280 |
+| KMS owns namespace authority, policy, adapters, rotation, revocation; adapters inside boundary | MVP §4 L290 |
+| No tenant native library in LB, storage or KMS | MVP §4 L302 |
+| `KeyProvider` baseline and next-phase extension | MVP §4 L326; CONF L67 |
+| Unknown required profiles/capabilities rejected | MVP §4 L333, L339; §18 L1325 |
+| Shared database media encryption is not a customer wrapping key | MVP §6 L389 |
+| Crypto isolation per namespace; shared KMS does not mix authority | MVP §6 L419 |
+| Shared trusted KMS in the TCB; tenant code cannot join | MVP §6 L428 |
+| Key versions block teardown; suspension denies new access; IDs tombstoned | MVP §6 L464 |
+| COMPLIANCE protection irremovable; strict profile restricts key destruction | MVP §7 L545, L554 |
+| Key envelopes preserved through rebuild and backup | MVP §7 L556 |
+| KMS used only when a selected feature needs it | MVP §10 L617; §20 L1483; CPD L162 |
+| Envelope encryption, random DEK, independent namespace hierarchy | MVP §10 L637 |
+| Leased intermediate; pool mode; per-namespace HSM authorization | MVP §10 L641 |
+| Roots stay in custody; same-provider rewrap; new bucket for provider change | MVP §10 L643, L657; MKT L485 |
+| Outage, revocation deadline, recoverable versions for backups | MVP §10 L645 |
+| Dedicated KMS: optional, independent of lb/storage, durable audit, no object bytes, no FIPS gate | MVP §10 L663 |
+| Trust boundary and card hardening | MVP §10 L665 |
+| One fleet, independent namespace roots and recovery material, no cluster-wide root, separate key administration, destructive-op approvals | MVP §10 L667 |
+| Custody profiles table | MVP §10 L671-L674 |
+| Stateful, 3/5 members, one voter per card, shared group, maintained consensus, quorum commit, no minority renewal | MVP §10 L676 |
+| Independent local storage, recovery without S3/TiKV/console/own key, seal keys, no unseal secret beside DB, TPM never sole copy, remote unseal quorum, no secrets in CLI/logs/console | MVP §10 L678 |
+| Replication only to admitted members over PQ; HSM keys never in Raft; old versions retained; fresh-card rebuild test | MVP §10 L680 |
+| PQ TLS; no RDMA; development local transport; weaker colocated production profile | MVP §10 L682 |
+| nv-stx supplies KMS policy, protocol, persistence, recovery; NVIDIA component limits; DOCA status mismatch; no NVIDIA KMS replacement | MVP §10 L686-L700 |
+| PQC required when selected; KMS owns authority/provider/leases; hierarchies covered | MVP §10 L708 |
+| Algorithm table; ML-KEM/ML-DSA rules; no invented combiner | MVP §10 L710-L718 |
+| `aws-lc-rs` and `rustls`; restrict groups; RustCrypto optional; crate review; zeroization and randomness | MVP §10 L720-L724; §22 L1646; CONF L320 |
+| `hybrid-kms` and `pqc-authenticated-kms`; separate properties; no ad hoc handshake | MVP §10 L726-L728; §21 L1580 |
+| No weakening retry/failover; every hop protected; no 0-RTT; legacy classical explicit | MVP §10 L730; §12 L868 |
+| Adapter rules, capability enumeration, per-namespace sessions, caller key IDs checked | MVP §10 L732 |
+| Arm64 HSM qualification; `cryptoki ≥ 0.12.1` | MVP §10 L734; CHECK L247-L248 |
+| HSM-backed profile rules; reject local decryption when all secrets must stay in HSM | MVP §10 L736 |
+| Envelope fields; no cross-namespace reuse; zeroization covers KEM secrets and handles | MVP §10 L738 |
+| PQ at boundaries only; bounded queues; stagger; fail closed; BF3/BF4 measurements | MVP §10 L740 |
+| Same-profile rotation; root deletion cannot bypass retention; recovery without failed card | MVP §10 L742 |
+| Restore with key recovery; key-server recovery test | MVP §14 L1011; COV §2 L54 |
+| `keys` API/CLI contents and rules | MVP §15 L1075; ADMIN §4 L150; ADMIN §9.4 L315 |
+| Unused data-KMS not unhealthy | MVP §15 L1027 |
+| Audit and metrics rules | MVP §16 L1091, L1095, L1097 |
+| Replacement card: fresh admission, no old card key | MVP §17 L1202; ADMIN §9.4 L319 |
+| Acceptance tests 22-24 and 34 | MVP §18 L1319, L1321, L1323, L1342 |
+| Key deletion refusal for retained data | MVP §18 L1302 |
+| CP-022 inside KMS boundary; retained authority split | MVP §20 L1477, L1501; COV §4 L122 |
+| Stage deliverables and exit evidence | MVP §21 L1570-L1573, L1580; PDE §7 L139-L154; CPD L249-L250 |
+| Requirement coverage rows 20 and follow-ups 18-22 | MVP §22 L1610, L1642-L1646 |
+| Pin crypto, profiles, trust/bootstrap, backup procedure, consensus, unseal, placement | MVP §23 L1682 |
+| KMS role is a trust boundary, not per-namespace infrastructure; all transforms absent with no data-KMS | MVP §23 L1700, L1704 |
+| Data keys unavailable before admission | ADMIN L46 |
+| Billing never revokes keys | ADMIN §7 L239; MKT L669 |
+| `/v1/recovery` restores KMS state | ADMIN §9.4 L320; COV §9 L228 |
+| Development ordering and re-entry | ADMIN §9.5 L336, L344; DIST §2.1 L51, L57; PDE §3 L58, L64, L68 |
+| KMS admin API coverage and PQC coverage | COV §2 L46-L47 |
+| Recovery tests distinguish failure kinds | COV §3 L91 |
+| Development data KMS only when tests need it | PDE §2 L35 |
+| Registration grants no data keys | PDE L31 |
+| Raw path makes no payload KMS call | MKT L48, L760; CPD L275; FUTURE-AI-DATA-CENTER-PLAN L195 |
+| Shared KMS fleet as a role-level boundary | MKT L86; CPD L61; FUTURE-FEATURES L206; CONF L38, L50 |
+| No second key authority from the plugin framework | MKT L125 |
+| No tenant injection into KMS; no root KMS credentials in invocations | MKT L173, L392 |
+| Confidential KMS placements and customer bootstrap | CONF §5.4 L216-L227; §5.7 L270-L278; L459-L460 |
+| Key loss cannot silently destroy retained data (confidential-phase test; baseline basis is retained old versions and no retention bypass) | CONF §13.3 L505; MVP §10 L680, L742 |
+| First MVP proves Rust PQ key-service integration when selected | MVP §1 L42 |
+| Constraint 3: the BlueField owns or accesses the disks without a host storage service (fsp01 data disk fails it) | MVP §1 L48 |
+| Development colocation loses its sole KMS on card failure | MVP §3 L236 |
+| Baseline trusts approved DPU OS, firmware and security administrators; custody prerequisites | MVP §1 L26; §3 L260 |
+| Admission result is never a bearer decryption key; no keys before admission | MVP §3 L276; §18 L1323; ADMIN §1.1 L46 |
+| TPM release and recovery behaviour pinned | MVP §10 L694 |
+| DOCA AES-GCM status unresolved; Arm software crypto qualified; no NVIDIA service replaces the KMS | MVP §10 L696, L700 |
+| PQ key-management qualification axis | MVP §18 L1261 |
+| Kernel function 4: key-release authority through the separate KMS when selected | MVP §20 L1437 |
+| Future confidential layer never shares keys or recovery state with ordinary namespaces | MVP §4 L347 |
+| Withdraw production credentials and KMS leases before unsigned admission | CPD L25; PDE §3 L58 |
+| BF3/BF4 for selected KMS roles under their qualification | CPD §1 L59 |
+| Raw records need no envelope, DEK or payload KMS call; unencrypted buckets are a supported baseline | MKT §6 L244, L247 |
+| Leaving development mode rotates exposed keys and preserves identity/revocation floors | MKT §11 L529 |
+| PQC KMS does not make package signatures, certificates or evidence PQ-compliant | MKT §14 L685 |
+| Confidential C-phase timing and key-grant acceptance | MKT §16 L735; §17 L754 |
+| Secret references with no readback (provider credentials) | COV §2 L64 |
+| Licensing authority separate from KMS/signing authorities | COV §5 L140 |
+| Raw storage creates no payload keys or key-revocation dependencies | FUTURE-FEATURES L205 |
+| External HSM stays a declared integration, never a hidden replacement | PDE §2 L35 |
+| No integration approves its own identity or key release; PKA classical only | NVI L91, L99 |
+| `KeyProvider` is a proposed greenfield contract | CHECK L139 |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial draft for the M0 freeze |
+| 0.1 | 31 October 2026 | Verification pass: corrected citations (INV-KMS-25 to MVP §3 L232; stale sibling-seam line references replaced by section references (SEAM-01 §3.3, §3.14; SEAM-17 §3.24.1; SEAM-18 §3.12; SEAM-20 §3.6, §3.15; SEAM-19 OD-DEP-28), because sibling documents are still changing); retagged statements the architecture does not make (status value `not_used`, ECDSA P-384 in M1, DOCA unused in M1, destroyed-version non-revival, lost-version reporting, assertion verification, audit-reserve choice); marked the ARR escrow design conditional on OD-KMS-03 and narrowed INV-KMS-04; removed the claim that TiKV is already qualified on the platform; made the fsp01 and stage rows honest (no host-isolation evidence, no BF4, no multi-card, host-exported disk excluded from KMS state); added coverage for custody prerequisites, bearer-key rule, TPM pinning, legacy-classical profile, PQ-claim scope, end-to-end proof, shared-HSM and mechanism-name rules, provider-credential references, development-mode transitions and the C-phase gates; added INV-KMS-39/40 and CT-KMS-41/42; closed OD-KMS-14 |
+| 0.1 | 31 October 2026 | cross-seam audit fixes: per-key-policy generation is SEAM-02 `KeyPolicyGeneration` (§3.4, §3.9 `policy_generation`, `LeaseRecord.policy_generation`), no longer a local `PolicyGeneration`; `KeyPolicyRecord.allowed_roles` is a set of SEAM-15 `KmsClientRole` and §3.10 check 4 maps it from the admitted SEAM-02 `ServiceRole`; timestamps typed with SEAM-06 types (`MemberClaim.observed_at` and bundle `created_at` as `UnixMillis` + `TimeQuality`; `admission_expires`, `ApprovalRecord.expires_at`, policy `not_before`/`not_after` as `UnixMillis`; `LeaseProposal.leader_received_at` and `LeaseRecord.issued_at` as `QualifiedNow`, used only on the denying or shortening side), replacing the trait name `TrustedTime` as a value type; hardening `Claim<T>` renamed `MemberClaim<T>` and the local `ClaimClass` declaration removed in favour of `nv_stx_types::ClaimClass`; `kms.client` serves `nvkms/1` only to nv-stx-lb and nv-stx-storage, `nvkms-admin/1` and the remote agent path removed, `KmsAdmin` only via the KMS card's `agent.mgmt` and SCC (§1, §3.1, §3.16, §3.19, §11), OD-KMS-01 closed; no IDs renumbered |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: `RecoveryGeneration` is a SEAM-02 §3.8 generation and `AuthorityEpoch`/`SekGeneration`/`RevocationSeq`/`AuditIndex` are KMS-private scalars; `EscrowContext.secret_generation` absence fixed by `secret_kind`; `kms-custody-colocated-production` cited as the SEAM-02 §3.12 row; OD-KMS-18 closed (SEAM-02 §3.2, OD-DM-20); nv-stx-agent links `nv-stx-kms-proto` (module `admin`), nv-stxctl links neither KMS crate and uses only the `keys` group; SCC `StatusReport` → `Readiness`; §3.19 routes use SEAM-17 path-segment actions, `/v1/recovery` cites SEAM-17 §3.19, `nv-stxctl keys backup export` and `keys officer receive-share` (SEAM-17 §3.24.2); `kms.lease.denied` → `kms.release.denied` and the `kms.*` kinds contributed as rows of `audit-kinds.v1.yaml`; K1 audit stores exact `nvstx.audit.v1` bytes (0x2260), is sealed by the SEAM-18 kernel sealer into `AuditBatch` v1 (new family 0x62, struct 0x2262; `SealAuditBatch`), uses the SEAM-18 R2 cursor (family 0x61, struct 0x2261; `AckAuditBatch`, op 0x0403) and no per-record hash chain; K1 reserve follows the SEAM-18 §3.9 tiers with `TEL_AUDIT_RESERVE_FULL` and recorded exemptions, `KMS_AUDIT_UNAVAILABLE` retired before first use, failed commits are `KMS_QUORUM_UNAVAILABLE` (§3.10 row 12, §3.24, §6, CT-KMS-09); KMS members also hold an `svc` leaf (role `kms`) only as a `verifier.api` client; `KmsAdminRequest` field 3 is SEAM-02 `PrincipalContext`, field 4 the SEAM-14 `KmsAdminAssertion`, officer role renamed `node.kms-officer` and OD-KMS-15 deferred to SEAM-14; `Restoring` domain admits restore-scoped `backup-wrap` `UNWRAP` and `metadata-value` `OPEN` staging leases after target admission and none while promoting (§3.8 `RestorePhase`, §3.10 row 3, R4, CT-KMS-34); destruction guard 3 has no operator override; ECDSA P-384 at M1 retagged [PROPOSED] (OD-KEY-08) in §3.5, §3.9, §3.21 and §5; no ID renumbered |
+| 0.1 | 31 October 2026 | Cross-seam adjudication: CP-022 reaches `nv-stx-kms-core` only through module `custody`, via SEAM-01's new `layers.toml` `[kms-providers]` edge (SEAM-01 §3.3, CT-WS-37); `custody` re-exports the types its signatures name and the safe locked-memory types and exposes no policy, state, seal, admin, revocation, destruction or backup API (§1, §3.1, §3.17 rule row, §11); no ID renumbered |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (version unchanged, pre-freeze): nv-stx-kms verifies the `KmsAdminAssertion` signer per SEAM-13 §3.19.1 (an `svc` leaf `agent` of its own card for node authority, or `storage` for cluster authority, with the chain in COSE `x5chain`). `svc` CAs now anchor those signer chains as well as `kms.client` TLS (§3.5). Stale 'being added' references to SEAM-13 §3.20 and SEAM-14 §3.20.1 removed (§3.5, the §3.19 proto comment, §11). The OD-KMS-15 default mirrors SEAM-14 OD-AUZ-27 |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: CP-022 → `nv-stx-kms-core` edge, module `custody` only, through SEAM-01 `[kms-providers]` with `custody` re-exports and no policy/state/seal/admin/revocation/destruction/backup API (§1, §3.1, §3.17, §11, CT-WS-37); `KmsAdminAssertion` signer is the minter's `svc` leaf (`agent` of this card for node authority, `storage` for cluster authority) under SEAM-13 §3.19.1 `authz-assertion`, and `svc` CAs anchor those signer chains (§3.5, §3.19 proto comment and transport, §11, OD-KMS-15 default mirroring SEAM-14 OD-AUZ-27); the CP-023 → KMS card `agent.mgmt` hop cites SEAM-17 §3.21.3, SEAM-12 E-23 and the SEAM-13 §3.13.1 `plugin-worker/q/cp-023` leaf (§3.19); no ID renumbered |

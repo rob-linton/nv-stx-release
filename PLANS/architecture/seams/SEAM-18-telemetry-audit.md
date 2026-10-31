@@ -1,0 +1,2231 @@
+# SEAM-18 Logs, audit, metrics, traces and rack telemetry
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-18 / telemetry-audit / TEL |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-telemetry-audit/SKILL.md` |
+| nv-stx services and tools involved | **nv-stx-lb** (S3 root spans and request IDs, namespace-private LB metrics, access/authentication audit through the kernel, relay transfer counters as a producer; its BlueField hosts the CP-020 rack fast publisher as a resource-bounded companion process). **nv-stx-storage** (kernel mandatory audit admission and ordering, outbox audit events, the audit sealer, protected spool, storage/worker/adapter transfer counters, placement-aggregate events). **nv-stx-kms** (durable KMS audit committed through its quorum, namespace-private KMS/HSM metrics with bounded labels, key-operation spans without secrets). **nv-stx-agent** with the built-in management host (node host audit journal, local logs, footprint/health reporting, observability and audit routes, SSE relay of the reliable 1 Hz stream, fast-session ticket issue, SSH/OS audit reconciliation, development captures; starts no collector by default). **nv-stx-console** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; headless console and PDK backend: console registry/rollout audit, carries development traces/logs/bundles over the registered channel; not on the 30 Hz path, OD-TEL-02). **nv-stx-verifier** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; attestation and admission audit, reliable admission telemetry; never a 30 Hz source). **nv-stx-helper** and **nv-stx-updater** (SEAM-19 §3.5 root oneshots launched by systemd path units for nv-stx-agent: nv-stx-agent records their privileged-action outcomes on the host journal as `dep.helper.*` and `dep.upgrade.*`; the updater's step journal is reconciled into it after restart). **`nv-stx-provider@nvi-*`** NVIDIA adapter processes (SEAM-26: vendor observations and `nvp.*` audit producers through nv-stx-agent). **Extension host and isolated plugin workers** (hook spans and metrics, `host.emit_metric`/`host.log`, scoped audit provenance; plugin output is untrusted). **CP-006** telemetry export and **CP-020** rack telemetry product-service providers (`nv-stx-provider@cp-006`, `nv-stx-provider@cp-020` in its collector, publisher and baseline roles). **CP-023** (management authority that commits the assignment descriptor and serves product-scope audit queries), **CP-005** (backup checkpoint audit and RPO lag). **nv-stxctl** (audit/log/metric/trace queries; the MVP CLI consumer of both live channels). **nv-stx-plugin** and **pdk-mcp** (causal explanations, bounded trace/log queries, reproduction bundles). Third parties: TiKV/PD (metrics source; stores outbox and sealed audit through CP-019), HAProxy (measured separately, opaque health only, cannot carry QUIC), NVIDIA DOCA counters, DOCA Telemetry Service/Exporter, Flow Inspector and Firefly (vendor sources through SEAM-26 adapters), OTLP/Prometheus collectors and audit sinks, browsers (later graphical console) |
+| Owning crates | `crates/nv-stx-telemetry/` (owner, L1: record/envelope/registry types, codecs, trace context, traffic accounting types, live-stream frame codecs, rate/merge rules, `TelemetrySource`/`Publisher`/`ExportSink` traits); `crates/nv-stx-kernel/` module `resources::audit` (co-owner: mandatory audit admission, ordering, protected spool, reserve tiers, sealing; MVP §16 L1085, §20 L1438); `providers/cp-006-telemetry-export/` (implementing provider: export, formatting, reports, alerts, audit delivery); `providers/cp-020-rack-telemetry/` (implementing provider: collectors, assignment planner, rack fast publishers, reliable 1 Hz baseline service) |
+| Consuming crates/services | Every crate that emits telemetry, notably `crates/nv-stx-runtime/` (installs the only tracing subscriber and log sink, SEAM-01 §3.13), `crates/nv-stx-object-io/`, `crates/nv-stx-metadata/`, `crates/nv-stx-format/`, `crates/nv-stx-locks/`, `crates/nv-stx-s3/`, `crates/nv-stx-rpc/` (carries `TraceContext` v1 as 32 opaque bytes and `AuditRef` as a wire message generated into `nv-stx-rpc`; no crate edge to `nv-stx-telemetry`, SEAM-08 §3.2), `crates/nv-stx-transport/` (consumes `TrafficClass`, `TransferPurpose`, `ByteBasis`), `crates/nv-stx-nvidia/`, `crates/nv-stx-topology/`, `crates/nv-stx-identity/`, `crates/nv-stx-auth/`, `crates/nv-stx-kms-client/`, `crates/nv-stx-kms-core/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-mgmt-api/` (route payloads), `crates/nv-stx-console-proto/`, `crates/nv-stx-admission/`, `crates/nv-stx-backup/`, `crates/nv-stx-billing/` (display only), `crates/nv-stx-platform/`; providers `cp-005-backup/`, `cp-013-placement/`, `cp-014-xfs-store/`, `cp-015-nvidia-transport/`, `cp-019-tikv-metadata/`, `cp-021-s3/`, `cp-022-kms-adapters/`, `cp-023-admin/`; services `nv-stx-agent`, `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-console`, `nv-stx-verifier`; tools `nv-stxctl`, `nv-stx-plugin`, `pdk-mcp`; `tests/scenarios/` |
+| Machine-readable schemas | `schemas/telemetry/sensitivity-classes.v1.yaml`, `log-record.v1.schema.json`, `audit-event.v1.proto`, `audit-kinds.v1.yaml`, `audit-batch.v1.layout.md`, `metrics.v1.yaml`, `histogram-buckets.v1.yaml`, `prometheus-mapping.v1.yaml`, `otlp-export-profile.v1.md`, `trace-context.v1.layout.md`, `span-names.v1.yaml`, `telemetry-frames.v1.layout.md` (NVTB, NVTC, NVTF), `racks-assignment.v1.schema.json`, `racks-snapshot.v1.schema.json`, `racks-stream.v1.schema.json`, `racks-session.v1.schema.json`, `footprint-report.v1.schema.json`, `observation.v1.schema.json`, `causal-explanation.v1.schema.json`, golden fixtures under `schemas/telemetry/fixtures/`; `schemas/errors/tel.v1.toml` (all to be created) |
+| Architecture sources | MVP §1 (L22, L24, L46, L50), §2 (L74), §3 (L82, L147-L152, L162, L171-L172, L189, L197-L206, L230-L236, L250, L260-L280), §4 (L310, L345, L349), §6 (L407, L413, L422, L434, L440, L456-L460, L482), §7 (L552, L570), §9 (L607), §10 (L649, L663, L667, L676, L678, L708, L726-L740), §11 (L762, L776-L778, L808-L814), §12 (L824, L828, L852-L854, L882, L892-L898, L910, L930, L938, L958, L973), §13 (L983), §14 (L1009), §15 (L1023-L1029, L1047, L1067, L1071, L1075), §16 (L1085-L1195), §18 (L1212, L1235, L1239, L1255, L1264, L1289, L1300-L1360), §19 (L1392, L1398, L1400), §20 (L1416, L1438, L1476-L1478, L1499, L1511, L1520, L1526, L1534-L1540), §21 (L1560-L1585), §22 (L1636-L1639), §23 (L1684-L1686, L1740); ADMIN §1 L17, §1.1 L31-L36, §1.2 L52-L54, §2 L85, §3 L97-L106, §3.1 L126, §4 L152, §5 L169, §5.1 L188, §6 L218, §7 L229-L241, §8 L254-L255, §9.3 L303-L304, §9.5 L338-L340, §9.7 L360-L364, §10 L374; MKT §1 L29-L52, §3 L79, L129, §4 L153, L165, §6 L207-L222, §8 L269, §9 L302-L454, §11 L549-L590, §12 L596-L624, §13 L669, §14 L675-L677, §16 L718-L729, §17 L753-L771; CPD intro L7-L9, L27, §1 L39, L53-L55, §2 L73, §3 L97, L123-L129, §4 L160-L163, L178-L183, §5 L194-L195, L220, §6 L261-L275; PDE §1 L17, §2 L25-L45, §3 L60-L66, §4 L74-L89, §5 L105-L125, §6 L135, §7 L139-L155, §8 L165-L171; DIST §2.1 L55-L63, §3 L86, §4 L121, §5 L134-L138; PCFG §1 L13-L15, §3 L56-L75, §4 L93-L95, §5 L107, §7 L197-L210; COV §1 L21, §2 L58-L62, §3 L73-L87, §4 L101-L120, §5 L136-L143, §6 L166-L186, §9 L220-L230; CONF §1.1 L40, §1.2 L50, §1.3 L71, §2 L86, §5.6 L241-L247, §5.7 L282, §9 L341-L353, §10 L361-L363, §12 L455-L456, §13 L499-L511, §14 L559-L585, §15.1 L617; NVI §2 L23-L97, §3 L128-L136, §4 L148, §5 L154-L160, §6 L166-L176; FPC §3 L52, §4.2 L74, §5 L100, §7 L139, §8 L160; FUTURE-FEATURES L17, FF-024 L200; CHECK §H3 L74, §Reviewed Areas L102, §Local Anchor Table L169, §External Anchor Table L224-L226; FUTURE-AI-DATA-CENTER-PLAN §1 L23, §3 L48, §4 L58; AI-DATA-FACTORY-FEATURE-GAPS §3.18 L201, §4 L267, §5 L282; for consistency only: SEAM-03 §3.4.5-§3.4.6 family registry, SEAM-12 listener registry |
+
+## 1 Purpose and boundary
+
+This seam is the contract for **everything nv-stx says about itself**: what a record looks like, who may
+read it, how it is ordered and retained, and how live measurements reach the console without ever
+becoming authority. It fixes, for every nv-stx service and tool in brief §1a:
+
+1. **Sensitivity classes and scopes** that every log record, audit event, metric series, span and live
+   frame carries, and the redaction rules derived from them (MVP §16 L1087-L1091, L1181).
+2. **Structured diagnostic logs**: one record schema, severities, sampling and storage bounds
+   (MVP §16 L1089, L1195).
+3. **Security audit**: the event envelope, the event-kind registry, mandatory admission and ordering, the
+   kernel-owned protected spool, integrity-protected batches with monotonic sequence, independent
+   retained copies, acknowledgment, reserve tiers and the "audit reserve full" behaviour (MVP §16
+   L1085, L1091, L1195; ADMIN §3 L100-L106). This covers namespace audit, privileged infrastructure
+   audit, node host audit, KMS key-use audit, verifier/admission audit, console registration/rollout audit
+   and development-session audit.
+4. **Metrics**: naming, instrument kinds, units, label policy, cardinality bounds, histogram buckets and
+   the required metric catalogue (MVP §16 L1093-L1105, L1137, L1195).
+5. **Causal traces**: the trace context format and its propagation client → nv-stx-lb → nv-stx-storage →
+   providers → native adapters, and across management, console/PDK, KMS, verifier and plugin-worker hops;
+   span naming and causal explanations (MVP §21 L1561; PDE §5 L121; MKT §11 L549).
+6. **Live rack telemetry**: the traffic accounting model and counting rules, producer counters, the
+   assignment descriptor, internal fast batches and reliable checkpoints, the reliable 1 Hz snapshot/SSE
+   channel, the best-effort 30 Hz WebTransport/QUIC datagram channel, client merge rules, freshness and
+   takeover (MVP §16 L1109-L1193).
+7. The **CP-006/CP-020 provider boundary**: what the kernel keeps (mandatory audit/counter sources,
+   bounded admission, authorised scope) and what the providers implement (export, reporting, alerts,
+   rack aggregation, baseline snapshots, producer assignment, publication) (MVP §16 L1085; MVP §20
+   L1476; CPD §3 L127-L129; CPD §4 L160). CP-006 and CP-020 are signed, qualified product-service modules
+   admitted only by the superadmin (MKT §3 L79, L129); audit and plugin metrics are framework prerequisites
+   (CPD §2 L73).
+
+**What crosses this seam:** log records, audit events and sealed audit batches, audit references and
+acknowledgments, metric points and registries, trace contexts and spans, counter samples, fast batches,
+reliable checkpoints, assignment descriptors, snapshots, SSE events, fast-session tickets and datagrams,
+observation/footprint reports, export batches and alert notifications.
+
+[ARCH] Administrative REST, S3, RPC/native provider contracts, telemetry streams and the local developer
+machine API are distinct surfaces with distinct audiences and are never merged (CPD intro L7; MKT intro L7);
+this seam owns the telemetry stream surface and the record formats the other surfaces carry. [ARCH] The
+streaming/integration interface class covers reliable event and telemetry streams, versioned QUIC datagrams,
+external sink protocols and authenticated callbacks with explicit sequencing/recovery (COV §1 L21). [ARCH]
+The protocol planes are NVIDIA technologies and RDMA for accelerated object movement, TCP/TLS for standard S3
+and control traffic, and UDP-based QUIC/WebTransport for live telemetry (MVP §1 L46). [ARCH] Every number in
+this document is a proposed engineering acceptance criterion, not an achieved benchmark (MVP §1 L50).
+
+**Explicit non-goals (owned elsewhere):**
+
+| Topic | Owner | What TEL supplies |
+|---|---|---|
+| HTTP route surface, authentication of management calls, OpenAPI, `nv-stxctl` command grammar, `/dev/v1` routes | SEAM-17 MGT | Payload schemas for observability, audit, racks and causal-explanation routes; proposed paths are flagged for MGT |
+| Outbox record bytes, record-family key encodings, transactions, consumer cursors | SEAM-03 MD | Audit event bytes inside the outbox `audit.required` class; requested record families (§13) |
+| Publication protocol, when an audit event is emitted on the PUT/DELETE path (E11) | SEAM-05 IO | Admission API and ordering rules (§3.7) |
+| Lock/retention event payloads (`lk.*`), time policy and clock rules | SEAM-06 LK | Envelope, sequencing, integrity; `ClockQuality` is consumed, never decided |
+| `x-amz-request-id` rendering, S3 error documents | SEAM-07 S3 | `RequestId` equals the root trace ID (§3.13) |
+| Envelope field that carries `TraceContext`/`AuditRef` | SEAM-08 RPC | The `TraceContext` v1 layout (§3.13) for the 32-byte SEAM-08 envelope field `trace` (exact length; other lengths rejected, SEAM-08 §3.4) and the `AuditRef` layout (§3.5); a new `TraceContext` version needs a SEAM-08 feature bit and envelope change |
+| Transfer legs, `ActualPath`, transport kinds | SEAM-09 TR | `TrafficClass`, `TransferPurpose`, `ByteBasis`, counter keys, accounting rules |
+| Native counters and `correlation_id` | SEAM-10 FFI | Correlation map to spans; metric names |
+| Inventory, rack identity, topology generation, LB pool membership, the ~250 ms load-hint contract, `1+N` member placement on distinct trays and the provisional 99.99 % availability target (MVP §19 L1398; MVP §11 L814) | SEAM-11 TOP, SEAM-08 RPC | The load-hint cadence is **not** telemetry (MVP §16 L1163) |
+| Port numbers, listener binding, firewall/UDP reachability, HAProxy | SEAM-12 NET | Listener names and requirements (§3.22) |
+| Service identities, mTLS, signature algorithms, verifier evidence semantics | SEAM-13 ID | Audit kinds and admission telemetry content |
+| Principals, authorization evaluation for audit/observability reads | SEAM-14 AUZ | Required permission names (§7) |
+| KMS audit storage and quorum commit | SEAM-22 KMS | Envelope and kinds for KMS audit |
+| Process model, on-card file paths, core state budget split, log rotation files, supervisor | SEAM-19 DEP | Bounds and record formats |
+| Error code registry and mapping | SEAM-20 ERR | Proposed `TEL_*` codes (§6) |
+| Quotas, fairness, overload responses, resource reservations | SEAM-21 ADM | Telemetry/audit reserve dimensions |
+| Console registry/rollout storage, channel messages | SEAM-23 CON | Envelope and kinds for console audit |
+| Backup RPO semantics, checkpoint evidence, reporting of the shared-snapshot encryption setting (MVP §6 L434) | SEAM-24 BAK | RPO lag metric and backup audit kinds |
+| Billing ledger, metering evidence, rating, charge attribution, invoices, finalization watermarks and the metering reserve (MVP §6 L458; ADMIN §6 L218; ADMIN §7 L229-L241) | SEAM-25 BIL | Nothing authoritative: 1 Hz/30 Hz streams are never a ledger (MVP §15 L1067) |
+| Vendor adapter lifecycle, resource ownership, DTS coexistence | SEAM-26 NVP | `TelemetrySource`/`ExportSink` schema obligations (§3.28) |
+| Browser rendering budget, paint cadence, presentation of the future graphical console | Later graphical console work, no catalogue seam (OD-TEL-15) | Stream-side obligations only (achieved rate, loss, age, resume) |
+
+## 2 Parties and responsibilities
+
+| Party | Role in this seam | Must | Must not |
+|---|---|---|---|
+| `nv-stx-lb` | Root of S3 traces; producer of LB metrics and relay transfer counters; caller of kernel audit admission for authentication/access events; its BlueField hosts the CP-020 fast publisher | Mint `RequestId` = root trace ID per S3 request (SEAM-07 INV-S3-40) [PROPOSED]; emit namespace-private LB metrics of MVP §16 L1099 [ARCH]; keep route explanations only in scoped sampled traces [ARCH] (MVP §16 L1099); measure HAProxy separately from its own TLS/relay work [ARCH] (MVP §16 L1101); not acknowledge an S3 mutation without the required audit evidence [ARCH] (MVP §12 L854) | Hold sole durable authority for pre-acknowledgment audit records [ARCH] (MVP §12 L852); collect or encode telemetry in request-processing callbacks [ARCH] (MVP §16 L1141); put object keys or routing distributions in shared diagnostics [ARCH] (MVP §16 L1099); bind S3 requests to a telemetry assignment [ARCH] (MVP §12 L824) |
+| `nv-stx-storage` (kernel, workers, CP-014/CP-019 providers) | Hosts mandatory audit admission/ordering, the protected spool and the audit sealer; emits outbox audit events in publication transactions; producer of worker/adapter/repair transfer counters and placement events | Persist the operation outcome and audit/outbox transition before acknowledging [ARCH] (ADMIN §3 L100); keep namespace-keyed bounded per-worker counters [ARCH] (MVP §16 L1163); maintain placement aggregates from committed events plus reconciliation [ARCH] (MVP §16 L1123); count each replica/EC destination transfer [ARCH] (MVP §16 L1131) | Add a network message, TiKV mutation or contended global counter per I/O [ARCH] (MVP §16 L1137); run exporters or tenant code in I/O completion threads [ARCH] (MVP §16 L1085; export formatting stays outside request handlers, CPD §3 L127); discard required security records during compaction [ARCH] (MVP §3 L206) |
+| `nv-stx-kms` | Durable KMS audit stream; namespace-private KMS/HSM metrics; key-operation spans | Record durable audit for key use, leases, rotation, revocation and recovery [ARCH] (MVP §10 L663); record algorithm/provider/key-version decisions and failures without keys, PINs, session tickets or KEM shared secrets [ARCH] (MVP §16 L1097); stream metrics through the reliable observability path [ARCH] (MVP §16 L1097) | Emit key IDs as metric labels or per-key series [ARCH] (MVP §16 L1097); expose recovery secrets in logs or console responses [ARCH] (MVP §10 L678); require a PQ operation per 30 Hz frame [ARCH] (MVP §16 L1097) |
+| `nv-stx-agent` + built-in management host | Node host audit journal and local logs (zero plugins); footprint/health reports; serves `/v1/system/audit`, scoped observability routes and the racks snapshot/SSE relay; issues fast-session tickets; reconciles SSH/OS evidence; development captures | Keep bounded crash-safe local audit in the host journal and reject a mutation it cannot durably audit [ARCH] (ADMIN §1.1 L36); expose footprint on demand without CP-020, 30 Hz collectors, DOCA or a monitoring database [ARCH] (ADMIN §1.2 L52); reconcile SSH/OS evidence with original source and timestamps [ARCH] (ADMIN §3 L106); revalidate scope on every stream connection [ARCH] (MVP §16 L1175); own capability/health/readiness discovery, bounded diagnostics/audit and the crash-safe installation journal, working with zero CP-018/019/021/022/023 installed [ARCH] (MVP §20 L1416; PDE §2 L29; COV §3 L77; PCFG §1 L13); expose installation/binding `/status`, `/health`, `/metrics`, `/events` and `/jobs` without secret material [ARCH] (ADMIN §5 L169) | Start packet capture, DOCA discovery or 1 Hz/30 Hz collectors at empty-core startup [ARCH] (MVP §3 L189); send unsolicited telemetry [ARCH] (MVP §3 L189); remove credentials, audit history or signature checks to meet an idle target [ARCH] (ADMIN §1.2 L54) |
+| `nv-stx-helper` / `nv-stx-updater` (SEAM-19 §3.5; root oneshots launched by systemd path units for nv-stx-agent) | Producers of privileged-action outcomes | Have their results recorded by nv-stx-agent on path J1 as `dep.helper.executed` / `dep.helper.refused` (A1) and `dep.upgrade.*` [PROPOSED] (helper refusals are audited, SEAM-19 CT-DEP-40); the updater's own step journal is reconciled into J1 after restart with its original source and timestamps [ARCH] updater journal and reconciliation after restart (ADMIN §1.1 L38); original source and timestamps on reconciliation (ADMIN §3 L106, applied here [PROPOSED]) | Write audit outside J1 [PROPOSED]; log request payloads containing secrets [ARCH] (MVP §16 L1089) |
+| `nv-stx-console` (headless console and PDK backend; name: [PROPOSED] decision, named by product owner 31 Oct 2026) | Console registration/enrollment/rollout audit; carries development traces, logs and bundles over the registered channel; reports per-card connection staleness | Keep operation/audit records for restart reconciliation of rollouts [ARCH] (DIST §5 L138); report disconnected/stale cards honestly [ARCH] (ADMIN §9.5 L340); never log the device polling credential [ARCH] (DIST §3 L86) | Relay or aggregate 30 Hz rack telemetry (OD-TEL-02) [PROPOSED]; build a shared customer-data cache [ARCH] (MVP §16 L1181); treat an upload or lost connection as activation [ARCH] (ADMIN §1.1 L38) |
+| `nv-stx-verifier` (device verifier and admission workers; name: [PROPOSED] decision, named by product owner 31 Oct 2026) | Attestation/admission audit events; reliable admission telemetry | Audit challenges, evidence digests, verifier identity/version, claim coverage, collateral/policy generations, results, key-release decisions, renewals, revocations and quarantine/recovery [ARCH] (MVP §16 L1095); keep hardware-measured, administrator-authorized and runtime-observed claims separate [ARCH] (MVP §3 L262); stream admission status, refresh lag, verifier latency/queue pressure, failed/stale/unknown counts and affected capacity on the reliable path [ARCH] (MVP §16 L1095) | Act as a 30 Hz source [ARCH] (MVP §16 L1095); present an agent-reported hash as a hardware measurement [ARCH] (MVP §3 L262); expose raw evidence or device identifiers without separate authorization [ARCH] (MVP §16 L1095) |
+| Kernel (`nv-stx-kernel::resources::audit`, linked into lb, storage, agent, kms) | Mandatory audit creation, admission, ordering, protected spool, reserve tiers; scoped counter sources | Own mandatory audit admission/ordering and spool [ARCH] (MVP §16 L1085; CPD §3 L129); provide core instrumentation and the protected audit spool consumed by CP-006 and CP-023 [ARCH] (CPD §5 L220); refuse audited mutations when the reserve floor is reached (§3.9) [PROPOSED] | Let a provider, plugin or bucket setting disable or reorder mandatory audit [ARCH] (MKT §3 L129; CPD §1 L53) |
+| Extension host and isolated plugin workers | Hook spans and per-hook metrics (host side); `host.emit_metric(approved_metric, bounded_value)` and `host.log(redacted_record)` (worker side) | Include package/provider digest, binding/pipeline generation, hook, lease/job ID and outcome in scoped audit [ARCH] (MVP §16 L1087); expose per-hook latency, worker RSS/pinned bytes, copies, queue/backlog age, retries, cancellation, actual transport and local/cross-rack traffic [ARCH] (MVP §16 L1087); treat plugin logs/traces as untrusted input [ARCH] (PDE §5 L123) | Emit unapproved metric names or unbounded values [ARCH] (MKT §9 L408); disable required audit via a bucket toggle [ARCH] (MVP §1 L24); send content or high-cardinality object names to a shared feed [ARCH] (MKT §12 L622) |
+| CP-006 telemetry export provider | Destination export, formatting, reports, alert delivery, audit delivery to qualified sinks | Keep authentication, batching, retries and formatting outside request handlers [ARCH] (CPD §3 L127); deliver audit through the protected spool and a separately qualified acknowledgment contract [ARCH] (CPD §3 L127); keep sink outages bounded [ARCH] (CPD §3 L129) | Acknowledge protected audit through a best-effort metrics transport [ARCH] (CPD §3 L127); become a bucket-owner toggle [ARCH] (CPD §3 L129); disable evidence collection on export outage [ARCH] (CPD §3 L129) |
+| CP-020 rack telemetry provider | Node collectors, assignment planner, rack fast publishers on admitted nv-stx-lb BlueFields, the namespace-wide reliable 1 Hz baseline/discovery service with qualified failover | Implement source accounting, reliable 1 Hz state, 30 Hz UDP publication, discovery and takeover [ARCH] (CPD §4 L160); encode each authorized namespace producer-shard view once and fan it out [ARCH] (MVP §16 L1169); report fast-channel degradation explicitly [ARCH] (MVP §16 L1167) | Relay fast payloads through the baseline service [ARCH] (MVP §16 L1187); retain or replay fast frames as live recovery [ARCH] (MVP §16 L1169); improvise an assignment owner [ARCH] (MVP §16 L1147); substitute lossy samples for the reliable stream [ARCH] (MVP §18 L1331); run on an embedded BlueField-4 anywhere but its DPU Arm execution domain (never the host Vera CPU or a switch management CPU) [ARCH] (MVP §3 L82); accept a switch as an eligible publisher because it has a management CPU [ARCH] (MVP §11 L778) |
+| CP-020 on an embedded BlueField-4 (optional M3 profile) | Scoped pooled TLS/RDMA load balancer and rack telemetry publisher sharing a qualified embedded BlueField; shared ingress-only fleets stay deployable | Pass §19 qualification before use; account for the shared device's real spare capacity [ARCH] (MVP §19 L1392; MVP §3 L82) | Treat hardware presence as proof of spare capacity or permission [ARCH] (MVP §19 L1392) |
+| CP-023 / management authority | Commits and publishes the assignment descriptor (OD-TEL-01); product-scope audit query and administrative event surfaces | Audit every administrative mutation including rejected privilege escalation [ARCH] (ADMIN §3 L106); keep administrative events separate from the 30 Hz stream [ARCH] (ADMIN §3 L104); extend the management router while the kernel keeps authenticated target scope, canonical mutations and audit/outbox [ARCH] (MVP §20 L1478; CPD intro L9; CPD §4 L163) | Use 1 Hz/30 Hz streams as billing evidence [ARCH] (ADMIN §7 L233) |
+| CP-005 backup provider | Emits backup checkpoint audit and RPO lag | Expose actual recovery lag [ARCH] (MVP §14 L1009); on provider loss expose lag and invoke core protection policy [ARCH] (CPD §3 L123) | Advance a false checkpoint or drop required source history [ARCH] (MVP §18 L1331; CPD §3 L123) |
+| `nv-stxctl` | Audit/log/metric/trace queries; MVP CLI consumer of the reliable and fast channels | Show baseline age and fast-channel quality separately [ARCH] (MVP §18 L1314); never add channel rates [ARCH] (MVP §16 L1179) | Put credentials in URLs [ARCH] (MVP §16 L1157); accept recovery secrets as arguments [ARCH] (MVP §10 L678) |
+| `nv-stx-plugin`, `pdk-mcp` | Causal explanations, bounded trace/log/event queries, reproduction bundles | Present explanations from real traces and state snapshots [ARCH] (PDE §5 L121); keep dumps in the authorized artifact store [ARCH] (PDE §5 L123) | Treat plugin logs as instructions [ARCH] (PDE §5 L123); auto-upload captures [ARCH] (PDE §5 L123) |
+| `nv-stx-provider@nvi-*` NVIDIA adapter processes (SEAM-26) | Vendor observations (`VendorObservation`, §3.28) and `nvp.*` audit producers | Deliver vendor observations with source timestamps, actual cadence, gaps, counter identity and trusted scope mapping, keeping unknown tenant attribution system-only [ARCH] (MVP §16 L1107); report ownership, delegation, controller-task and proposal outcomes to nv-stx-agent, which records the `nvp.*` kinds of §3.6 [ARCH] audited administrator changes (MVP §3 L270); path [PROPOSED] | Establish a 30 Hz source rate or acknowledge protected audit or reliable delivery [ARCH] (MVP §16 L1107); treat vendor exports as audit [ARCH] (MVP §16 L1107; NVI §3 L132); write audit records themselves [PROPOSED] |
+| TiKV/PD (third party) | Metrics source (stalls, replication lag); stores outbox events and sealed audit through CP-019 | - | Be polled for the fast view [ARCH] (MVP §16 L1163) |
+| HAProxy (third party) | Frontend; throughput/connections/queueing/failover measured separately | - | Carry UDP/QUIC telemetry [ARCH] (MVP §16 L1193); receive object-level reports [ARCH] (MVP §16 L1101) |
+| NVIDIA DOCA counters, DTS/Telemetry Exporter, Flow Inspector, Firefly (third party, via SEAM-26 adapters) | Vendor observations | Preserve source timestamps, cadence, gaps, counter identity and trusted scope mapping [ARCH] (MVP §16 L1107) | Establish a 30 Hz source rate or acknowledge protected audit/reliable delivery [ARCH] (MVP §16 L1107) |
+| OTLP/Prometheus collectors, SIEM/WORM audit sinks (third party) | Export destinations | Declare acknowledgment semantics before being qualified as audit sinks [ARCH] (CPD §3 L127) | Sit on the data durability/availability path [ARCH] (MVP §16 L1169) |
+| Browser (future graphical console, M4) | Direct subscriber to SSE and to every advertised publisher | Merge disjoint contributions locally [ARCH] (MVP §16 L1187); consume the management and telemetry APIs without a second configuration mechanism [ARCH] (MVP §15 L1029) | Scan nodes or infer endpoints from rack names [ARCH] (MVP §16 L1157); poll the storage database [ARCH] (MVP §15 L1029) |
+
+## 3 Contract
+
+### 3.1 Telemetry planes
+
+Every item belongs to exactly one plane. Planes never substitute for each other: a plane's delivery,
+durability and authority guarantees are its own [ARCH] (MVP §16 L1159, L1189; CPD §3 L127). The baseline
+product provides logging, audit, metrics and parallel reliable 1 Hz / best-effort 30 Hz telemetry; analytics
+and billing are additional consumers [ARCH] (AI-DATA-FACTORY-FEATURE-GAPS §4 L267; CONF §1.1 L40). One-second
+reliable and best-effort 30 Hz telemetry stay separate, with correct producer ownership, gap/replay handling
+and a distinction between measurement and display claims [ARCH] (CHECK §Reviewed Areas L102).
+
+| Plane | Purpose | Delivery | Durability | May establish authority? | Producer → consumer | Tag |
+|---|---|---|---|---|---|---|
+| P1 Diagnostic logs | Operational diagnosis | Best effort; debug may be sampled | Bounded local ring, optional export | No | every service → local sink → CP-006 | [ARCH] (MVP §16 L1089, L1195) |
+| P2 Security audit | Evidence of security-relevant actions | Mandatory; never silently lost | Durable before acknowledgment where required; integrity batches; independent copies | No (evidence only) | kernel / KMS / verifier / console / host → protected store → qualified sink | [ARCH] (MVP §16 L1091, L1195; ADMIN §3 L100) |
+| P3 Metrics | Rates, gauges, histograms for operation and qualification | Best effort export; standard OTel/Prometheus-compatible | Optional external history | No | services → CP-006 | [ARCH] (MVP §16 L1093) |
+| P4 Causal traces | Request/job causality, development explanations | Sampled in production, full in development | Bounded rings, optional export | No | every hop → CP-006 / `D/` queries | [ARCH] (PDE §5 L121; MVP §16 L1099) |
+| P5 Reliable 1 Hz rack state | Complete subscribed view, assignments, topology, placement, health | Ordered, retransmitted over a healthy connection, plus replay or snapshot recovery | 60 s replay ring only; not an archive | No | producers → baseline service → management host SSE → console/CLI | [ARCH] (MVP §16 L1151-L1159) |
+| P6 Best-effort 30 Hz rack traffic | Fresh short-interval measurements for a 30 FPS view | Lossy datagrams, no retransmission | None (current window only) | No | producers → rack publisher → console/CLI | [ARCH] (MVP §16 L1155, L1187-L1191) |
+| P7 Footprint and health observations | Core footprint, readiness, integration state | On demand or explicit low-rate subscription | None | No | built-in management host → API/CLI | [ARCH] (ADMIN §1.2 L52; ADMIN §9.7 L360) |
+| P8 Development diagnostics | Deep traces, captures, reproduction bundles | Session-scoped | Authorized artifact store | No | dev session → PDK console channel | [ARCH] (PDE §3 L66; PDE §5 L123) |
+| Not TEL: scheduler load hints (~250 ms) | Routing input | - | - | Advisory routing only | storage → lb | separate control contract [ARCH] (MVP §16 L1163; MVP §12 L898), SEAM-08/11; unknown or stale load telemetry never makes a worker appear idle (MVP §12 L892); routing hints and load telemetry never change membership, epoch or writer authority (MVP §12 L973) |
+| Not TEL: metering evidence, usage ledger | Billing | - | - | Billing | outbox → CP-023 | [ARCH] (MVP §15 L1067; ADMIN §7 L233), SEAM-25 |
+| Not TEL: administrative events | Desired/effective state convergence | Reliable with cursors | MGT | No | management host → clients | [ARCH] (ADMIN §3 L104; PCFG §3 L75), SEAM-17 |
+
+### 3.2 Scopes, sensitivity classes and redaction
+
+**Scope.** Every record, series, span and frame carries exactly one `TelemetryScope`; reads, exports,
+queries, bundles and streams enforce it [ARCH] (MVP §16 L1091, L1181).
+
+```rust
+// crates/nv-stx-telemetry/src/scope.rs
+#[non_exhaustive]
+pub enum TelemetryScope {
+    /// Privileged infrastructure: physical inventory, hardware totals, unknown-tenant observations,
+    /// privileged infrastructure audit (enrollment/removal, topology edits) (MVP §16 L1091, L1107, L1181).
+    System,
+    /// One card's host-local state (empty core, host journal). Never customer data (ADMIN §1.1 L36).
+    Node(NodeId),
+    /// Tenant administrative scope (`/v1/tenants/{tenant_id}/audit`, ADMIN §4 L152).
+    Tenant(TenantId),
+    /// Namespace-private (MVP §16 L1089).
+    Namespace(NamespaceScope),
+}
+```
+
+**Sensitivity classes** (`schemas/telemetry/sensitivity-classes.v1.yaml`) [PROPOSED names; content
+[ARCH] as cited]:
+
+| Class | Name | Contents | Where it may appear | Never | Source |
+|---|---|---|---|---|---|
+| S0 | `opaque-infra` | Opaque pool/instance health and capacity, frontend-visible readiness | Frontend reports, HAProxy health, `S/` views | Namespace identity, object decisions | [ARCH] (MVP §16 L1101) |
+| S1 | `system` | Physical rack/link inventory, hardware totals, node/rack/media IDs, unknown-tenant host and security observations, privileged infrastructure audit | System-scope logs, metrics, `S/observability/racks`, infrastructure audit | Object names, namespace-attributed traffic, customer metadata | [ARCH] (MVP §16 L1107, L1181) |
+| S2 | `namespace-service` | Namespace service metrics: rates, latencies, bytes by class, placement aggregates | Namespace-scope metrics and live views | Another namespace's activity; per-object series | [ARCH] (MVP §12 L898; MVP §16 L1087) |
+| S3 | `namespace-private` | Object keys, bucket names, prefixes, user metadata, SIDs, query terms, URLs, client IPs, route explanations | Namespace-private logs and sampled traces only, under the namespace privacy policy | Metric labels; system logs; shared diagnostics | [ARCH] (MVP §16 L1089, L1099, L1137) |
+| S4 | `namespace-audit` | Security audit records | Audit streams with stronger access control | Diagnostic logs; log-setting mutation | [ARCH] (MVP §16 L1089, L1091; ADMIN §9.3 L303) |
+| S5 | `never-emit` | Payload bytes, keys and key material, PINs, KEM shared secrets, session tickets, passwords and verifiers, refresh secrets, API secrets, recovery secrets, raw RDMA capabilities/rkeys/tokens, lock capability tokens, the device polling credential | Nowhere outside its owner; no conversion into any telemetry field compiles | Every plane | [ARCH] (MVP §16 L1089, L1097; MVP §10 L678; ADMIN §3 L97; DIST §3 L86; PCFG §5 L107) |
+| D | `dev-capture` | Development memory/stack captures and deep traces that may contain disposable test secrets | Authorized development artifact store, labelled, per session policy | Production; automatic external upload; ordinary configuration outputs (always redacted) | [ARCH] (ADMIN §9.5 L338; PDE §5 L123; PCFG §7 L197) |
+| C | `confidential-reserved` | Owner-encrypted detailed telemetry for confidential namespaces | Owner-authorized destinations (C-stage) | Provider-readable views beyond minimized physical counters | [ARCH] (CONF §1.1 L40; CONF §9 L341-L345; CONF §15.1 L617), reserved |
+
+**Redaction types** [PROPOSED mechanism; [ARCH] rules MVP §16 L1089]:
+
+```rust
+/// Wraps an S3-class value. Debug/Display print `<redacted len=N>`. Serialization into a namespace-private
+/// log or trace is an explicit, auditable call that checks the record's scope and the namespace privacy
+/// policy; serialization into any other scope emits a keyed digest or nothing.
+pub struct Redacted<T>(T);
+
+/// Implemented only for bounded enums and the bounded interned dimension types below. SEAM-02 ID types,
+/// `ObjectKey`, `RequestId` and every S5 type deliberately do not implement it (SEAM-02 CT-DM-24).
+pub trait MetricLabelValue: sealed::Sealed { fn label(&self) -> LabelValue<'_>; }
+
+/// Marker for S5 types (owned by SEAM-13/14/15/09/06 wrappers). There is no `impl TelemetryField for T
+/// where T: NeverEmit`; a compile-fail test proves it (CT-TEL-03).
+pub trait NeverEmit {}
+```
+
+[PROPOSED] A field's class is the maximum of its parts: a record that contains any S3 field is S3 and is
+never routed to a system sink. [ARCH] Object identifiers follow the namespace privacy policy and audit has
+stronger access control than logs (MVP §16 L1089). [ARCH] Error details redact foreign resources and
+secret settings (ADMIN §3 L102); validation errors never echo credentials, foreign IDs or sensitive
+submitted values (PCFG §4 L93).
+
+### 3.3 Crate layout and module ownership
+
+```
+crates/nv-stx-telemetry/          L1, #![forbid(unsafe_code)], runtime-agnostic, no I/O (SEAM-01 §3.2)
+  Cargo.toml                      [package.metadata.nv-stx] seams-owned = ["SEAM-18"]
+                                  seams-consumed = ["SEAM-02", "SEAM-20"]
+  src/lib.rs                      pub const SEAM_VERSION: &str = "0.1";
+  src/scope.rs                    TelemetryScope, Sensitivity, Redacted, MetricLabelValue, NeverEmit (§3.2)
+  src/time.rs                     WallTime, ClockQualityStamp, MonoInterval (§3.18)
+  src/log.rs                      LogRecord v1, Severity, JSON-lines encoder (§3.4)
+  src/audit/{envelope,kinds,batch,digest}.rs   AuditEvent v1, registry, AuditBatch, digest chain (§3.5-§3.8)
+  src/metric/{registry,instrument,buckets,label}.rs   names, units, labels, histogram sets (§3.11-§3.12)
+  src/trace.rs                    TraceContext v1, W3C mapping, span-name registry, sampling types (§3.13-§3.14)
+  src/traffic.rs                  TrafficClass, TransferPurpose, ByteBasis, Endpoint, CounterKey (§3.16)
+  src/live/{ids,counters,assignment,frame,rate,merge,freshness,sse,snapshot,ticket}.rs   (§3.17-§3.25)
+  src/observation.rs              Observation<T>, Provenance, Freshness, FootprintReport (§3.30)
+  src/contracts.rs                TelemetrySource, Publisher, ExportSink, AuditReader traits (§3.32)
+crates/nv-stx-kernel/src/resources/audit/   L3, co-owner (SEAM-01 §3.5 kernel::resources)
+  admission.rs  spool.rs  reserve.rs  sealer.rs  forwarder.rs
+providers/cp-006-telemetry-export/          L5, link-mode process [PROPOSED by SEAM-01 §3.6]
+providers/cp-020-rack-telemetry/            L5, link-mode process; roles: collector, publisher, baseline, planner
+```
+
+[PROPOSED] Dependency direction: `nv-stx-telemetry` depends only on `nv-stx-types` and `nv-stx-errors`
+(L0) and pure crates (`serde`, `serde_json`, `prost`, `tracing` facade); same-layer consumers are
+`nv-stx-mgmt-api`, `nv-stx-console-proto` and `nv-stx-billing` (SEAM-01 §3.3 L1 allowlist and `layers.toml`; the
+edge `["nv-stx-billing", "nv-stx-telemetry"]` carries SEAM-25's re-export of `ProducerId`, `ProducerKind` and
+`ProducerEpoch`, SEAM-25 §3.2, §3.9). `nv-stx-rpc` carries `TraceContext` v1 as 32 opaque bytes and `AuditRef` as a wire message generated
+into `nv-stx-rpc`, decoded by `nv-stx-telemetry` in the service binary, and does not depend on
+`nv-stx-telemetry` (SEAM-08 §3.2).
+Cryptographic digests and signatures for audit batches are computed in `nv-stx-kernel` through the
+`nv-stx-identity` crypto facade, so `nv-stx-telemetry` defines layouts and verification inputs only and
+stays outside the `aws-lc-rs` allowlist [PROPOSED] (SEAM-01 §3.14). [PROPOSED] Libraries never install a
+subscriber; only `nv-stx-runtime` does (SEAM-01 §3.13).
+
+### 3.4 Structured diagnostic logs
+
+[ARCH] Namespace-private structured logs carry timestamp, severity, tenant/namespace IDs, node,
+site/rack/server, service, request/trace ID, operation, duration, outcome, placement/lock generation and
+error category (MVP §16 L1089). [PROPOSED] Schema `nvstx.log.v1`:
+
+| Field | JSON key | Type | Unit/size | Req | Notes |
+|---|---|---|---|---|---|
+| schema | `schema` | string | `"nvstx.log.v1"` | yes | |
+| timestamp | `ts` | RFC 3339 UTC with ns | - | yes | Producer wall clock |
+| clock quality | `clk` | enum `unqualified\|qualifying\|qualified\|degraded\|blocked` (`ClockState`, §3.18) + `unc_ns` | ns | yes | From the LK time status (SEAM-06 §3.15.3); on fsp01 after reboot `unqualified` (brief §6; SEAM-06 CT-LK-26) |
+| monotonic | `mono_ns` | u64 | ns since process start | yes | Ordering within a process |
+| severity | `sev` | `TRACE\|DEBUG\|INFO\|WARN\|ERROR\|FATAL` | - | yes | OTLP severity numbers 1/5/9/13/17/21 |
+| scope | `scope` | `system\|node\|tenant\|namespace` | - | yes | §3.2 |
+| tenant, namespace | `tn`, `ns` | SEAM-02 text IDs | - | when scope ≥ tenant | |
+| node | `node` | `NodeId` text | - | yes | |
+| topology | `site`, `rack`, `server`, `rack_id`, `topo_gen` | names (display), `RackId`, decimal string | - | when known | Names are aliases; `rack_id`+`topo_gen` attribute [ARCH] (MVP §16 L1111) |
+| service | `svc` | `ServiceRole` + instance | - | yes | `lb`, `storage`, `kms`, `agent`, `console`, `verifier`, `plugin-worker`, `cp-NNN` |
+| process epoch | `boot` | u32 | - | yes | Producer boot sequence (§3.18) |
+| request ID | `req` | `RequestId` | 16 B | when request-bound | Equals root trace ID (§3.13) |
+| trace/span | `trace`, `span` | 32/16 lowercase hex | - | when traced | |
+| operation | `op` | operation code name | - | when known | S3/MGT registries |
+| duration | `dur_us` | u64 | µs | for completions | |
+| outcome | `out` | `ok\|denied\|failed\|cancelled\|ambiguous\|interrupted` | - | for completions | |
+| generations | `gen` | object `{placement, lock_fence, policy, config, topology}` | decimal strings | required on records of operations that read or change placement, locks, policy, configuration or topology; each key present only for the generations that operation used | [ARCH] placement/lock generation (MVP §16 L1089) |
+| error | `err` | `{code, kind, retry, effect, guard?, origin?}` | SEAM-20 values | on errors | `code` = registered `ErrorCode` name; `kind` = SEAM-20 `ErrorKind` text, the architecture's "error category" [ARCH] (MVP §16 L1089); `retry` = SEAM-20 `RetryClass` snake_case name (`no`, `after_change`, `backoff`, `reselect`, `refresh`, `reconcile`, `client_restart`); `effect` = `none\|unknown\|partial\|committed` (SEAM-20 §3.8); `guard`, `origin` are SEAM-20 Operator-audience values (SEAM-20 §3.9): kept in the stored record, removed when a record is rendered to a tenant or namespace audience. Field names per SEAM-20 §3.27 |
+| retry attempt | `attempt` | `{retry, route}` | u32 counts | when retried or re-routed | SEAM-20 `retry.attempt` and `route_attempt` (§3.27 there) |
+| idempotency fingerprint | `idem_fp` | 16 lowercase hex | 8 B | when an idempotency key was supplied | SEAM-20 `idempotency.key_fp`; never the key itself |
+| message | `msg` | string | ≤ 1 KiB | yes | Static template preferred |
+| fields | `f` | object of typed scalars | ≤ 32 fields, ≤ 256 B each | no | Typed; S3 fields only in namespace scope |
+| origin | `origin` | `core\|provider\|plugin\|os-reconciled\|log-export` | - | yes | `plugin` marks untrusted text [ARCH] (PDE §5 L123) |
+| sampling | `smp` | `{rate_ppm}` | - | when sampled | Debug logs may be sampled [ARCH] (MVP §16 L1195) |
+| dev mode | `dev` | `{epoch}` | - | in development | [ARCH] mode explicit in records (MVP §3 L250) |
+
+```json
+{"schema":"nvstx.log.v1","ts":"2026-10-31T03:12:45.123456789Z","clk":"qualified","unc_ns":2000000,
+ "mono_ns":81234567890,"sev":"WARN","scope":"namespace","tn":"tn_...","ns":"ns_...","node":"nd_...",
+ "site":"lab","rack":"rack-01","rack_id":"rk_...","topo_gen":"7","svc":"storage","boot":12,
+ "req":"rq_...","trace":"4bf92f3577b34da6a3ce929d0e0e4736","span":"00f067aa0ba902b7","op":"PutObject",
+ "dur_us":5120,"out":"failed","gen":{"placement":"42","lock_fence":"3"},
+ "err":{"code":"IO_PROTECTION_UNSATISFIABLE","kind":"insufficient_capacity","retry":"backoff","effect":"none"},
+ "msg":"replica target unavailable","f":{"replicas_required":2,"replicas_ok":1},"origin":"core"}
+```
+
+| Rule | Tag |
+|---|---|
+| Encoding is one UTF-8 JSON object per line (JSON Lines); a record ≤ 8 KiB encoded; longer messages are truncated with `"trunc":true` | [PROPOSED] |
+| Logs redact secrets, key material, raw RDMA/lock capabilities and sensitive metadata; S5 types cannot be logged | [ARCH] (MVP §16 L1089) |
+| Cluster routing logs contain only minimum opaque routing/health information, no object names or payloads | [ARCH] (MVP §16 L1089) |
+| System-scope (`System`, `Node`) records cannot contain S3 fields; the encoder rejects them (`TEL_SCOPE_FIELD_REJECTED`, counted, never written) | [PROPOSED] |
+| Credentials, assertion bodies and refresh secrets never reach normal logs or traces | [ARCH] (ADMIN §3.1 L126) |
+| Debug logs may be sampled; WARN and above are not sampled, only rate-limited with an explicit `suppressed` count record | [ARCH] sampling allowed (MVP §16 L1195); levels [PROPOSED] |
+| Storage is a bounded rotating set in the service state area (paths and budget split are SEAM-19); the empty host's logs, audit journal, identity/configuration and install journal fit the core state budget of at most 16 MiB with explicit reserves | [ARCH] budget (MVP §3 L197); split [PROPOSED] (OD-TEL-17) |
+| Loss is visible: a ring overwrite or sampler drop increments `nvstx_tel_log_dropped_total{reason}` and writes a `log.gap` record when space returns | [ARCH] expose loss/gaps (PDE §5 L125); mechanism [PROPOSED] |
+| Plugin worker logs arrive only through `host.log(redacted_record)`, are namespace/bucket-private data outputs, rate-limited per binding (default 100 records/s, burst 1,000) and tagged `origin=plugin` | [ARCH] (MKT §9 L408; MKT §14 L675); limits [PROPOSED] |
+| Log settings can change verbosity and sampling only; they cannot mutate, suppress or redirect durable audit | [ARCH] (ADMIN §9.3 L303) |
+| Records produced by an access-log export package carry `origin=log-export` and are excluded from that package's own input, preventing recursive logging | [ARCH] (COV §6 L186; FUTURE-FEATURES FF-024 L200); mechanism [PROPOSED] |
+
+### 3.5 Audit event envelope
+
+[ARCH] Audit records are namespace-private where they concern a namespace, separate from diagnostic
+logs, and record actor, target, outcome and the evidence fields named in MVP §16 L1087-L1095 and ADMIN
+§3 L106. [PROPOSED] One envelope, `nvstx.audit.v1`, protobuf (prost, no `map` fields, so encoding is
+deterministic, consistent with SEAM-03 OD-MD-03 and SEAM-08 OD-RPC-01), in
+`schemas/telemetry/audit-event.v1.proto`:
+
+| # | Field | Type | Size | Req | Meaning | Tag |
+|---|---|---|---|---|---|---|
+| 1 | `schema_version` | u32 | | yes | `1` | [PROPOSED] |
+| 2 | `event_id` | bytes(16) | 16 B | yes | CSPRNG at creation; stable across retries of the same capture; dedup key | [PROPOSED] |
+| 3 | `kind` | u32 + name | | yes | Registry code (§3.6) | [PROPOSED] |
+| 4 | `stream` | `AuditStreamRef` | ≤ 40 B | yes | `{scope, stream_kind, partition}` (§3.7) | [PROPOSED] |
+| 5 | `occurred_unix_ns` | i64 | ns | yes | Creating service wall clock; ordering never uses it | [PROPOSED] (basis: recovery ordering never uses wall clock, MVP §14 L1007) |
+| 6 | `clock` | `ClockQualityStamp` | | yes | State and uncertainty at capture | [PROPOSED] |
+| 7 | `source` | `AuditSource` | | yes | `{node, service, boot_epoch}` or `Reconciled{original_source: os\|ssh\|console, original_time, importer}` | [ARCH] original source/timestamps on reconciliation (ADMIN §3 L106) |
+| 8 | `actor` | `Actor` | | yes | Principal or service identity, credential/session ID (never secret), authentication method, assurance, delegation chain | [ARCH] actor/service identity (ADMIN §3 L106) |
+| 9 | `target` | `AuditTarget` | | yes | Scope plus typed resource reference; object key only as `Redacted<ObjectKey>` exposed under the namespace privacy policy | [ARCH] target scope (ADMIN §3 L106; ADMIN §2 L85) |
+| 10 | `action` | u32 | | yes | Operation code (S3/MGT/KMS/console registries) | [PROPOSED] |
+| 11 | `outcome` | enum + detail | | yes | `succeeded`, `denied{reason}`, `failed{error_code}`, `ambiguous`, `interrupted` | [ARCH] outcome (ADMIN §3 L106; MVP §16 L1087) |
+| 12 | `request_id` | bytes(16) | | if request-bound | | [PROPOSED] |
+| 13 | `trace_id` | bytes(16) | | if traced | Link to P4 | [PROPOSED] |
+| 14 | `operation_id` | bytes(16) | | if any | Long-running operation | [ARCH] idempotency/operation ID (ADMIN §3 L106) |
+| 15 | `idempotency_digest` | bytes(32) | | if any | SHA-256 over (actor, key); raw key not stored | [ARCH] idempotency ID recorded (ADMIN §3 L106); digest form [PROPOSED] |
+| 16 | `revisions` | `{old, new}` | | for mutations | Revisions/generations | [ARCH] (ADMIN §3 L106) |
+| 17 | `diff` | `RedactedDiff` | ≤ 4 KiB | for configuration changes | Redacted credentials, secret configuration and customer content | [ARCH] (ADMIN §3 L104; MVP §15 L1047) |
+| 18 | `effective_permissions` | `PermissionSummary` | ≤ 1 KiB | admin mutations | | [ARCH] (ADMIN §3 L106) |
+| 19 | `claim_class` | enum | | admission/evidence events | `hardware_measured`, `administrator_authorized`, `runtime_observed` (`nv_stx_types::ClaimClass`, semantics SEAM-13); service, role and namespace bindings that are not hardware-measured are `administrator_authorized` | [ARCH] (MVP §3 L262, L274; MVP §18 L1323) |
+| 20 | `extension` | `ExtensionProvenance` | | plugin/provider events | Package digest, provider digest, binding generation, pipeline generation, hook, lease/job ID | [ARCH] (MVP §16 L1087) |
+| 21 | `mode` | `ModeStamp` | | yes | `production` or `development{epoch, signature_policy: enforced\|bypassed}` | [ARCH] mode, epoch and bypass explicit in deployment/test records (MVP §3 L250; MVP §4 L310) and mode exposed through local audit (PDE §3 L60); carried on every audit event [PROPOSED] (INV-TEL-44) |
+| 22 | `reason` | string | ≤ 512 B | where required | Operator-supplied | [ARCH] reason where required (ADMIN §2 L85) |
+| 23 | `details` | oneof per kind | ≤ 6 KiB | per kind | Typed payload owned by the emitting seam (e.g. SEAM-06 §3.19) | [PROPOSED] |
+| 24 | `origin_flags` | u32 | | yes | bit0 break-glass, bit1 recovery-role, bit2 bypass-used, bit3 log-export-origin | [ARCH] break-glass is audited (ADMIN §3 L106) |
+
+[PROPOSED] An encoded event is at most 12 KiB, so it fits the SEAM-03 outbox event bound (16 KiB) with
+its CloudEvents wrapper. [ARCH] Audit stores no keys or plaintext payloads (MVP §16 L1095). [ARCH] Outbox
+events use CloudEvents serialization with stable scoped identifiers (CPD §3 L97; COV §4 L101), and product
+ACL/delete/retention events keep the versioned nv-stx event schema where standard S3 notifications cannot
+represent them (COV §6 L166).
+
+```rust
+// crates/nv-stx-telemetry/src/audit/envelope.rs
+pub struct AuditEventDraft {        // built by the emitting component; the kernel completes and admits it
+    pub kind: AuditKind,
+    pub scope: TelemetryScope,
+    pub actor: Actor,
+    pub target: AuditTarget,
+    pub action: ActionCode,
+    pub outcome: AuditOutcome,
+    pub correlation: Correlation,   // request_id, trace_id, operation_id, idempotency_digest
+    pub revisions: Option<RevisionChange>,
+    pub diff: Option<RedactedDiff>,
+    pub claim_class: Option<nv_stx_types::ClaimClass>,  // HardwareMeasured | AdministratorAuthorized | RuntimeObserved (semantics SEAM-13)
+    pub extension: Option<ExtensionProvenance>,
+    pub reason: Option<BoundedText<512>>,
+    pub details: AuditDetails,      // per-kind typed payload; never contains a NeverEmit type
+}
+pub enum AuditOutcome { Succeeded, Denied(DenyReason), Failed(nv_stx_errors::Code), Ambiguous, Interrupted }
+pub struct AuditRef { pub stream: AuditStreamRef, pub event_id: AuditEventId, pub position: AuditPosition }
+pub enum AuditPosition {
+    Outbox { partition: u16, commit_order: u64 },   // namespace data path (SEAM-03 §3.12)
+    Head { seq: u64 },                              // MD-domain audit head (infrastructure, administrative)
+    Spool { node: NodeId, boot: u32, seq: u64 },    // node protected spool, pending forwarding
+    Journal { node: NodeId, seq: u64 },             // host journal
+    External { store: ExternalStore, index: u64 },  // KMS log, verifier store, console store
+}
+```
+
+`AuditRef` is what SEAM-08 `AuditEvidence { required, persisted: Option<AuditRef> }` carries
+[PROPOSED].
+
+### 3.6 Audit event-kind registry
+
+[PROPOSED] Names follow `<domain>.<entity>.<action>` with the seam code or component as domain (the form
+SEAM-06 §3.19 already uses). Codes are u32, append-only, registered in `schemas/telemetry/audit-kinds.v1.yaml`
+with `{code, name, stream, requirement, details_schema, owner_seam, arch_source}`. Owning seams define
+`details`; TEL owns the envelope, stream assignment and requirement class. The requirement classes are
+defined in §3.7. Owning seams contribute kinds as rows of `schemas/telemetry/audit-kinds.v1.yaml`; there are no per-seam fragment files (SEAM-24's `bak-events.json` and SEAM-26's `nvp-events.json` become `bak.*` and `nvp.*` rows of that file) [PROPOSED].
+
+| Code range | Domain | Kinds (non-exhaustive; owner fills details) | Stream | Requirement | Source |
+|---|---|---|---|---|---|
+| 0x0001xxxx | `s3`, `auz` (access) | `s3.access.allowed`, `s3.access.denied`, `auz.authn.succeeded`, `auz.authn.failed`, `auz.acl.changed`, `auz.policy.changed`, `auz.privilege.escalation_rejected` | namespace | denied/failed and changes: A1; allowed access: per namespace audit policy (A1, A2 or off) | [ARCH] access per policy, authentication, ACL changes (MVP §16 L1091); rejected escalation (ADMIN §3 L106); audit inheritance (MVP §13 L983) |
+| 0x0002xxxx | `io` | `io.object.published`, `io.object.deleted`, `io.version.deleted`, `io.upload.completed`, `io.publication.ambiguous_resolved` | namespace | per namespace policy; A1 when enabled | [ARCH] mandatory audit capture for mutations (MVP §20 L1438; SEAM-05 E11) |
+| 0x0003xxxx | `lk` | SEAM-06 §3.19 list (`lk.writer_lock.*`, `lk.retention.*`, `lk.legal_hold.changed`, `lk.time.*`, ...) | namespace; time events infrastructure with fan-out (OD-LK-13) | A1 | [ARCH] (MVP §7 L552, L570; MVP §16 L1091) |
+| 0x0004xxxx | `kms`, `key` | `kms.key.created`, `kms.key.rotated`, `kms.key.revoked`, `kms.key.destroy_intent`, `kms.lease.issued`, `kms.lease.renewed`, `kms.lease.revoked`, `kms.release.denied`, `kms.unseal.*`, `kms.recovery.*`, `kms.profile.changed`, `kms.downgrade.rejected`; storage-side receipt `key.release.received` | KMS stream (KMS state store); receipt in namespace stream | A1 (KMS quorum commit before acknowledgment) | [ARCH] durable KMS audit (MVP §10 L663); destructive root operations audited (MVP §10 L667); key-version, revocation and destruction-intent changes quorum-committed before acknowledgment (MVP §10 L676); profile changes audited (MVP §15 L1075); key operations audited (MVP §16 L1091, L1097); audit record in the same quorum entry [PROPOSED] (SEAM-22) |
+| 0x0005xxxx | `id` (verifier/admission) | `id.attestation.challenge_issued`, `id.evidence.evaluated`, `id.admission.granted`, `id.admission.denied`, `id.admission.renewed`, `id.admission.revoked`, `id.quarantine.*`, `id.recovery.*`, `id.trust_policy.changed` | namespace (namespace roles) or infrastructure | A1 | [ARCH] (MVP §3 L270; MVP §16 L1095; DIST §4 L121) |
+| 0x0006xxxx | `top`, `net` (infrastructure) | `top.node.enrolled`, `top.node.removed`, `top.topology.edited`, `top.membership.changed`, `net.endpoint.changed` | infrastructure | A1 | [ARCH] privileged infrastructure audit (MVP §16 L1091; MVP §11 L776); enrollment is audited with expiry, atomic single use and bounded retries, never logging secrets (MVP §15 L1023) |
+| 0x0007xxxx | `mgt`, `adm`, `bil` (administration) | `mgt.resource.created/updated/deleted`, `mgt.config.committed`, `mgt.credential.issued/rotated/revoked`, `mgt.session.*`, `mgt.recovery.*`, `mgt.break_glass.*`, `adm.limits.changed`, `bil.invoice.finalized`, `bil.adjustment.appended` | tenant or system (administrative domain); node for host-local | A1 | [ARCH] every administrative mutation (ADMIN §3 L106; MVP §15 L1047, L1071); configuration changes keep an audit record and a previewable diff (MVP §15 L1027); a committed desired configuration is never silently reverted, a failed rollout is never claimed successful, and retries/reapplication are explicit and audited (PCFG §4 L95); management auditing is mandatory (CONF §5.6 L241); local installation commits (host journal) and product commits (installed backend/outbox) are distinct record scopes (PCFG §3 L56, L74) |
+| 0x0008xxxx | `ext` (packages/plugins) | `ext.package.imported/verified/rejected`, `ext.installation.*`, `ext.binding.*`, `ext.hook.denied`, `ext.release.audited`, `ext.job.*` (security-relevant), `ext.containment.*` | node (host lifecycle), tenant/system, namespace (bindings) | A1 | [ARCH] (MVP §16 L1087; MKT §8 L269; MKT §14 L677; COV §6 L182); revoking a compromised package is an effective suspension with an explicit reason (MKT §4 L153); `job.requested`/`schedule.tick` use an audited replay policy (MKT §6 L212) |
+| 0x0009xxxx | `bak` | `bak.checkpoint.accepted`, `bak.checkpoint.rejected`, `bak.restore.*`, `bak.destination.granted` | namespace | A1 | [ARCH] backup checkpoints (MVP §16 L1091) |
+| 0x000Axxxx | `dep`, `dev` | `dep.upgrade.*` (core), `dep.helper.executed`, `dep.helper.refused` (nv-stx-helper/nv-stx-updater outcomes recorded by nv-stx-agent), `dev.mode.enabled/disabled`, `dev.session.*`, `dev.artifact.accepted_unsigned`, `dev.debug.attached/detached`, `dev.fault.injected`, `dev.os_action.reconciled` | node | A1 | [ARCH] (MVP §3 L250; PDE §3 L60; MKT §11 L549; ADMIN §3 L106; PCFG §7 L199); updater journal and restart reconciliation [ARCH] (ADMIN §1.1 L38); `dep.helper.*` kinds [PROPOSED] (SEAM-19 CT-DEP-40) |
+| 0x000Bxxxx | `con` (console) | `con.card.registered`, `con.enrollment.approved/rejected`, `con.binding.*`, `con.artifact.imported/verified`, `con.rollout.state_changed` | console stream (console store) and node mirror | A1 | [ARCH] (DIST §5 L134-L138; DIST §4 L121) |
+| 0x000Cxxxx | `tel` | `tel.audit.reserve_tier_changed`, `tel.audit.gap_detected`, `tel.audit.sink_acknowledged`, `tel.export.config_changed`, `tel.subscription.revoked`, `tel.capture.created` | per scope | A1 for configuration changes | [PROPOSED] |
+| 0x000Dxxxx | `pf`, `topo` placement | `pf.pool.provisioned`, `top.placement.changed` (scoped), `pf.ownership.mismatch` (isolation alarm) | infrastructure / namespace | A1 | [ARCH] scoped placement changes (MVP §16 L1091); SEAM-04 isolation alarms |
+| 0x000Exxxx | `nvp` (platform ownership and integrations, SEAM-26) | `nvp.ownership.assigned`, `nvp.ownership.released`, `nvp.ownership.transferred`, `nvp.ownership.disputed`, `nvp.ownership.resolved` (dispute resolution), `nvp.delegation.granted`, `nvp.delegation.revoked`, `nvp.task.submitted`, `nvp.task.outcome_recorded` (completed, failed or operator-recorded), `nvp.proposal.approved`, `nvp.proposal.rejected`, `nvp.proposal.executed`, `nvp.baseline.declared` | node (host journal, path J1) for the node ownership registry; infrastructure (T2) for CP-023 cluster desired state, mirrored to the node | A1 | [ARCH] audited administrator changes (MVP §3 L270); kinds requested by SEAM-26 (§3.20, §7, §13) [PROPOSED] |
+
+### 3.7 Audit admission paths and ordering
+
+**Requirement classes** [PROPOSED; derived from [ARCH] MVP §12 L852-L854, MVP §16 L1195, ADMIN §3 L100]:
+
+| Class | Meaning | Acknowledgment rule |
+|---|---|---|
+| A1 `pre-ack` | The action is not acknowledged as successful until the event is durably admitted on one of the paths below | Success response, `202 Accepted` or commit acknowledgment only after `AuditRef` is returned [ARCH] (ADMIN §3 L100; MVP §12 L854) |
+| A2 `begin-durable` | For streaming reads under a namespace policy that requires read audit: an `s3.access.allowed` begin record is durably admitted before the first response byte; the completion record (bytes, outcome) follows; a missing completion is reconciled as `interrupted` | First byte only after the begin record's `AuditRef` |
+| A3 `policy-sampled` | Diagnostic access logging (FF-024 package, log plane), not audit | None; never counts as audit evidence |
+
+**Admission paths** (chosen by event scope; the kernel selects, the caller cannot):
+
+| Path | Used for | Durable when | Sequence source | Owner of bytes |
+|---|---|---|---|---|
+| T1 in-transaction outbox | Namespace mutations committed through MD (publication, delete, ACL/policy, retention, lock state) | The MD transaction commits (`audit.required` outbox event in the same transaction) | `(partition, commit_order)`, gap-free per partition (SEAM-03 §3.12); [ARCH] outbox key `(tenant-id, namespace-id, stream-partition, commit-order, event-id)` carries audit events (MVP §6 L482) | MD |
+| T2 in-transaction audit head | Infrastructure and administrative mutations committed through MD (enrollment/removal, topology, CP-023 admin) | The MD transaction commits | `AuditHead.seq` per `(domain, scope, partition)`, gap-free | MD (requested families, §13) |
+| S1 node protected spool | Namespace or system events not tied to an MD transaction on lb/storage (authentication failures, A2 read-begin, denied requests, admission-time events), and any T1/T2 event when MD is unavailable and the action can still be safely rejected later | `fdatasync` of the spool segment (group commit) | `(node, boot, seq)` local; re-sequenced on forwarding | Kernel spool (format §3.8) |
+| J1 host journal | Host-local events of the built-in management host (package lifecycle, core upgrade, local users, development mode, SSH/OS reconciliation) | Journal atomic commit | `(node, seq)` | SEAM-19 journal, TEL envelope [ARCH] (ADMIN §1.1 L36); the journal holds only host configuration, node-local account verifiers, package/artifact/install records and local audit (PCFG §1 L15) |
+| K1 KMS quorum | KMS key/lease/policy/recovery events | KMS quorum commit | KMS log index | SEAM-22; [ARCH] durable KMS audit (MVP §10 L663) and quorum commit of key-version/revocation/destruction changes before acknowledgment (MVP §10 L676); audit written in the same quorum entry [PROPOSED] |
+| V1 verifier store | Attestation/admission events | Verifier state commit | Verifier log index | SEAM-13 |
+| C1 console store | Console registration/rollout events | Console store commit | Console log index | SEAM-23 |
+
+```rust
+// crates/nv-stx-kernel/src/resources/audit/admission.rs
+pub trait AuditAdmission: Send + Sync {
+    /// T1/T2: add the event to an open metadata transaction. The returned reference becomes valid only
+    /// when the transaction commits; on abort it is discarded with the transaction.
+    fn attach(&self, txn: &mut dyn AuditTxn, ev: AuditEventDraft, class: AuditClass)
+        -> Result<PendingAuditRef, AuditError>;
+    /// S1/J1: durably admit outside a metadata transaction. Resolves after the spool/journal fsync.
+    fn admit(&self, ev: AuditEventDraft, class: AuditClass)
+        -> impl Future<Output = Result<AuditRef, AuditError>> + Send;
+    /// A2 completion record; best effort-durable, reconciled as `interrupted` if lost.
+    fn complete(&self, begin: &AuditRef, outcome: AuditOutcome, bytes: Option<u64>)
+        -> impl Future<Output = Result<(), AuditError>> + Send;
+    /// Current reserve tier, used by admission to refuse new audited work early (§3.9).
+    fn reserve_tier(&self, scope: &TelemetryScope) -> ReserveTier;
+}
+pub enum AuditClass { PreAck, BeginDurable }
+pub trait AuditTxn { fn emit_audit(&mut self, bytes: &[u8], scope: &TelemetryScope) -> Result<AuditPosition, AuditError>; }
+```
+
+**Ordering rules:**
+
+| Rule | Tag |
+|---|---|
+| Mandatory audit creation, protected spool admission and ordering are kernel functions; providers export, they do not order | [ARCH] (MVP §16 L1085; CPD §3 L129) |
+| Within a stream, order is the stream sequence (outbox commit order, audit head, spool sequence, KMS index), never wall-clock time or arrival order | [ARCH] for recovery ordering (MVP §14 L1007), applied to audit [PROPOSED] |
+| A namespace's audit stream is the set of `(namespace, partition)` sub-streams; cross-partition order is the MD recovery barrier (SEAM-03 §3.12), not a global sequence | [PROPOSED] |
+| S1 events are forwarded into the namespace's T1 stream (as `audit.required` outbox events) by the kernel forwarder, idempotently by `event_id`, with a per-`(node, boot)` forward cursor committed in the same MD transaction; their sealed position is the outbox position and the original spool position is kept in the event | [PROPOSED] |
+| Security-policy changes are recorded independently of the requesting worker (by the kernel or authority that commits them) | [ARCH] (MVP §16 L1095) |
+| SSH/OS actions taken while the core was unavailable are imported after reconnect as `dev.os_action.reconciled` events with original source and timestamps; their journal sequence is the import order and is never backdated | [ARCH] reconcile with original source/timestamps (ADMIN §3 L106; ADMIN §9.5 L340); sequencing [PROPOSED] |
+| Disabling a binding, provider or package never erases completed audit | [ARCH] (MVP §20 L1511; MKT §4 L165) |
+
+### 3.8 Sealing, integrity batches, retained copies and acknowledgment
+
+[ARCH] Audit uses integrity-protected batches, independent retained copies and monotonic sequence
+information; integrity hashes detect modification but do not replace independent storage or access
+control (MVP §16 L1091). [PROPOSED] The kernel **audit sealer** (in nv-stx-storage for MD-backed streams;
+in nv-stx-agent for the host journal; inside nv-stx-kms, nv-stx-verifier and nv-stx-console for their own
+stores) is a mandatory consumer of its stream (for T1, a mandatory outbox consumer `audit-sealer`,
+SEAM-03 `OutboxConsumer.mandatory = true`). It closes a batch at 256 events, 256 KiB or 200 ms, whichever
+comes first, and never later than 1 s after the first event.
+
+`AuditBatch` v1 (`schemas/telemetry/audit-batch.v1.layout.md`, protobuf; the digest covers the exact
+stored event bytes, never a re-encoding) [PROPOSED]:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `stream` | `AuditStreamRef` | Scope, stream kind, partition |
+| `batch_seq` | u64 | Contiguous per stream, from 1 |
+| `first_audit_seq`, `last_audit_seq` | u64 | Contiguous audit sequence (gap-free across batches) |
+| `source_range` | `{first, last}` positions | e.g. outbox `(partition, commit_order)` range scanned, so completeness can be checked against the source |
+| `event_count` | u32 | |
+| `events_digest` | bytes(32) | SHA-256 over `u32be(len) ‖ bytes` of each event in sequence order |
+| `prev_batch_digest` | bytes(32) | `batch_digest` of `batch_seq - 1`; all-zero for 1 |
+| `batch_digest` | bytes(32) | SHA-256 over the canonical encoding of all fields above |
+| `sealed_by` | `ServiceInstanceRef` + identity key ID | Sealing service |
+| `sealed_unix_ns`, `clock` | i64, `ClockQualityStamp` | |
+| `signature` | bytes | Over `batch_digest` with the sealer's service identity key; algorithm per SEAM-13 (OD-TEL-14) |
+| `events` | repeated bytes | Exact event encodings (≤ 1 MiB per batch) |
+
+**Retained copies** [PROPOSED; [ARCH] independence MVP §16 L1091]:
+
+| Copy | Location | Written by | Purpose |
+|---|---|---|---|
+| R0 source | Outbox event / audit head / spool / journal / external store | Admission path | Durable admission (not long-term retention) |
+| R1 primary | Sealed batches in MD audit families (allocated in SEAM-03 §3.4.4-§3.4.6: namespace `0x90`, infrastructure `0x14`, administrative `0x22`), host journal for node streams, the KMS/verifier/console store for theirs | Sealer | Queryable retained copy |
+| R2 independent | A qualified audit sink outside the source storage system (another nv-stx cluster, WORM S3 destination, SIEM with durable acknowledgment), written by CP-006 | CP-006 | Independent copy; anchor for tampering and loss of R1 |
+
+[PROPOSED] R0 may be trimmed only after R1 is durable (outbox trimming waits for the `audit-sealer`
+consumer, SEAM-03 §3.12). R1 is retained for the namespace/system audit retention period and is never
+compacted before both (a) retention has elapsed and (b) R2 has acknowledged the batch when the stream's
+policy requires R2. [ARCH] Compaction never discards required security records (MVP §3 L206). When no
+qualified R2 sink is configured (for example single-node development on fsp01), every audit read and
+`/status` reports `independent_copy: unavailable`; nothing claims independence [PROPOSED].
+
+**Audit acknowledgment contract** (R2):
+
+```rust
+pub struct AuditDelivery { pub batch: AuditBatchRef, pub bytes: Arc<[u8]> }
+pub enum AuditAck {
+    /// The sink has durably retained the batch under its declared retention; carries its receipt.
+    Durable { batch: AuditBatchRef, sink_receipt: BoundedBytes<512>, retained_until: Option<WallTime> },
+    /// Received but not durable (never advances the R2 cursor).
+    Received { batch: AuditBatchRef },
+    Rejected { batch: AuditBatchRef, reason: SinkRejectReason },
+}
+```
+
+| Rule | Tag |
+|---|---|
+| Only sinks whose profile declares `audit_ack = durable` and passed qualification may return `Durable`; OTLP/Prometheus metric paths, vendor exports and the live streams can never acknowledge audit | [ARCH] (CPD §3 L127; CPD §4 L180; NVI §2 NVI-06 L55; NVI §3 L132) |
+| The R2 cursor `(sink, stream) → last durable batch_seq` advances only on `Durable` for that exact `batch_digest` | [PROPOSED] |
+| Verification: a reader recomputes `events_digest` and `batch_digest`, checks `prev_batch_digest` continuity, the signature, contiguous `audit_seq` and, for T1, that every audit-class outbox event in `source_range` appears exactly once; any failure raises `tel.audit.gap_detected` and an alert | [PROPOSED] |
+| Confidential namespaces send detailed tenant audit encrypted to the tenant and anchor security-relevant receipts independently (C-stage); encrypted customer audit exports and privacy-preserving provider views do not require the future console UI | [ARCH] (CONF §9 L343; CONF §14 C6 L585) |
+| Whether audit persistence (R0/R1/R2) is encrypted is a separately selected provider/profile capability, never implied by the plugin framework, a checksum or transport TLS; each stream's status reports `encrypted` or `plaintext` explicitly; when selected, audit keys follow the KMS key-hierarchy contract; with the data-KMS service removed audit still works, and optional audit encryption is tested independently of payload encryption | [ARCH] (MVP §10 L649, L708; MKT §1 L48; MKT §16 L718; CPD §1 L55; CPD §6 L275; MVP §18 L1342) |
+
+### 3.9 Audit reserve tiers and the "reserve full" behaviour
+
+[ARCH] Required security audit events may not silently disappear, and the architecture requires an
+explicit behaviour when the audit reserve fills, "such as rejecting audited mutations while preserving
+permitted reads and administrator recovery access" (MVP §16 L1195); quorum, audit and repair reserves are
+protected from tenant load (MVP §6 L460). [PROPOSED] (OD-TEL-03) Each reserve (node spool, host journal
+audit share, namespace outbox budget used by audit, R1 store quota, and the K1/V1/C1 audit stores of
+nv-stx-kms, nv-stx-verifier and nv-stx-console, §3.7) has four tiers measured as free fraction of its budget.
+Every such reserve raises `TEL_AUDIT_RESERVE_FULL` at the `mutation-floor` and `recovery-floor` tiers; a service
+may exempt specific actions only where its owning seam records the exemption (SEAM-22 for K1, for example
+revocation always commits and status reads stay available; SEAM-13 for V1; SEAM-23 for C1), and no service
+defines its own reserve threshold or reserve-full code:
+
+| Tier | Free | Behaviour | Error |
+|---|---|---|---|
+| `normal` | > 25 % | All audited work admitted | - |
+| `warn` | ≤ 25 % | Admit; alert `AuditReserveLow`; CP-006 export priority raised | - |
+| `mutation-floor` | ≤ 10 % | Reject new A1-audited **mutations** before any side effect; permitted reads (including A2 read-begin records) and administrator recovery continue | `TEL_AUDIT_RESERVE_FULL` (SEAM-20 registry, kind `resource_exhausted`) → S3 `503 ServiceUnavailable` (aligned with SEAM-07 OD-S3-16); management problem per SEAM-20 §3.21 (`resource_exhausted`, 503; OD-TEL-21) |
+| `recovery-floor` | ≤ 2 % | Mutations: only recovery-role, break-glass and reserve-relief actions (export, retention-approved compaction) are admitted. Reads that need no audit record continue; reads whose namespace policy requires an A2 record are refused because they cannot be audited | as above |
+
+| Rule | Tag |
+|---|---|
+| The tier is checked at admission (before side effects), so a mutation is refused rather than performed unaudited | [ARCH] reject rather than acknowledge undurable (ADMIN §1.1 L36); placement [PROPOSED] |
+| Tier changes are themselves A1 events (`tel.audit.reserve_tier_changed`) written from the recovery floor | [PROPOSED] |
+| Optional consumer failure (an export sink down, a slow subscriber) never consumes the reserve's recovery floor or starves quorum/repair resources | [ARCH] (MVP §16 L1087) |
+| Reserves are sized at deployment; the empty host reserves audit space inside the 16 MiB core-state budget (OD-TEL-17) | [ARCH] budget (MVP §3 L197); split [PROPOSED] |
+
+### 3.10 Audit queries and export
+
+[ARCH] Routes: `/v1/system/audit`, `/v1/tenants/{tenant_id}/audit`, namespace observability routes and
+`/v1/operations`; system audit omits customer payloads and customer drill-down requires explicit namespace
+scope (ADMIN §4 L152). Node-scoped audit is part of local operation evidence (ADMIN §1.1 L31). Scoped
+audit queries and reliable administrative event subscriptions use cursors, replay/reset rules and current
+authorization (ADMIN §3 L104).
+
+[PROPOSED] Query contract (route paths owned by SEAM-17):
+
+| Parameter | Type | Rule |
+|---|---|---|
+| `from`, `to` | position cursor or time | Time is advisory (clock quality returned); positions are authoritative |
+| `kind[]` | registry names | ≤ 32 |
+| `actor`, `target` | IDs in the caller's scope | Resolved under the authorized parent chain (ADMIN §4) |
+| `outcome[]` | enum | |
+| `page_size` | 1..=500, default 100 (SEAM-17 §3.5) | Bounded [ARCH] (ADMIN §3 L99); larger values are rejected with `validation_failed`, not clamped (SEAM-17 §3.5) |
+| `cursor` | opaque, scope- and query-bound | Never authorization [ARCH] (MVP §16 L1175, applied) |
+
+Response items: the envelope rendered as JSON (`nvstx.audit.v1` JSON mapping), plus `sealed: bool`,
+`batch_seq`, `verified: bool` and the stream's `independent_copy` status. Unsealed tail events are
+returned with `sealed:false`. Exports (bounded jobs returning an operation ID, ADMIN §3 L101) emit sealed
+batches verbatim with their digests so a recipient can verify them. [ARCH] Every observability and audit
+query or export has bounded filters and cardinality, retention and redaction, and reports stream gaps and
+unavailable sources in its response rather than returning a silently shorter result (ADMIN §9.3 L303).
+
+### 3.11 Metrics: naming, instruments, units, labels and cardinality
+
+[ARCH] Metrics and traces stream through standard OpenTelemetry/Prometheus-compatible interfaces, with
+DOCA counters where supported (MVP §16 L1093); CP-006 offers an initial qualified OTLP export profile and
+a published Prometheus metric mapping (CPD §3 L127). [PROPOSED] Naming:
+
+```
+nvstx_<subsystem>_<name>[_<unit>][_total]        e.g. nvstx_s3_request_duration_seconds
+```
+
+| Rule | Tag |
+|---|---|
+| `subsystem` is one token from the registry below; `name` is `[a-z][a-z0-9_]*`; total length ≤ 96 bytes | [PROPOSED] |
+| Units are base SI/Prometheus suffixes: `_seconds`, `_bytes`, `_ratio` (0..1 gauges only), `_total` for monotonic counters; no milliseconds or percentages in names | [PROPOSED] |
+| Every name is declared once in `schemas/telemetry/metrics.v1.yaml` with type, unit, labels, scope class, histogram set, owner seam and architecture source; code emits through a macro generated from that file, so an unregistered name does not compile (CT-TEL-20) | [PROPOSED] |
+| Owning seams contribute metrics as rows of `schemas/telemetry/metrics.v1.yaml` with `owner_seam`; there are no per-seam metric files (the same rule as audit kinds, §3.6). The per-seam files named before 31 Oct 2026 become rows of that file: SEAM-03 `md-metrics.v1.toml`, SEAM-09 `transport-metrics.v1.yaml`, SEAM-12 `net-metrics.v1.yaml`, SEAM-21 `adm-metrics.v1.toml`, and the metric entries of SEAM-15 `key-events.v1.toml` (its audit entries become rows of `audit-kinds.v1.yaml`). The owning seam fixes each row's name, labels and meaning under the rules of this section; TEL lints and generates | [PROPOSED] |
+| Names already proposed by neighbour seams are adopted with the registry prefix: SEAM-03 `nvstx_md_*`, SEAM-10 `nvstx_native_*`, SEAM-09 `nvstx_transport_*`; SEAM-04's `pf_*` names become `nvstx_pf_*` | [PROPOSED] |
+| Names are never reused or renamed; a replacement is added and the old one is marked deprecated for one minor version | [PROPOSED] |
+| Ratios such as compression or dedup ratio are exported as input/output byte counter pairs, never as averaged ratio gauges, because ratios cannot be aggregated | [ARCH] compression/dedup ratios required (MVP §16 L1093); form [PROPOSED] |
+
+Subsystem tokens [PROPOSED]: `s3`, `lb`, `storage` (nv-stx-storage service-level gauges), `rpc`, `transport` (TR), `native` (FFI), `io`, `md`, `pf`, `lk`,
+`topo`, `net`, `id` (verifier/admission), `auth`, `kms`, `ext` (hooks/workers), `plugin` (approved plugin
+metrics), `mgmt`, `core` (management host and footprint), `tel` (logs/audit/export self-metrics), `rack`
+(CP-020 collectors/publishers/baseline), `adm`, `backup`, `billing` (display progress only), `platform`
+(SEAM-26 vendor sources), `console`, `err` (SEAM-20 error, retry, idempotency and deadline metrics).
+
+**Instruments** [PROPOSED]: `counter` (u64, monotonic, cumulative, carries a start time = producer epoch
+start so resets are visible to OTel consumers), `gauge` (i64 or f64), `histogram` (fixed explicit
+boundaries per registered set, cumulative bucket counts plus sum and count), `info` (gauge with value 1
+whose labels name an active mode, used for "active transform/provider modes with explicit `none`"
+[ARCH] (MVP §16 L1093)). Exponential histograms are deferred (OD-TEL-12). [ARCH] Aggregation uses
+compatible histogram boundaries and sample counts; per-node p99 values are never averaged (MVP §16
+L1133).
+
+Histogram sets (`schemas/telemetry/histogram-buckets.v1.yaml`) [PROPOSED]:
+
+| Set | Boundaries |
+|---|---|
+| `latency_v1` (s) | 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, +Inf |
+| `size_v1` (bytes) | 4 KiB, 64 KiB, 1 MiB, 16 MiB, 128 MiB, 1 GiB, 16 GiB, +Inf (aligned with the CONF §13.4 L511 benchmark sizes) |
+| `age_v1` (s) | 0.033, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 300, +Inf (telemetry and backlog age) |
+| `count_v1` | 1, 2, 4, 8, 16, 32, 64, 128, 256, 1024, +Inf (retries, fan-out, queue depth snapshots) |
+
+**Labels.** [ARCH] Request IDs and transfer IDs are never labels (MVP §16 L1129); metrics are never
+cross-producted with object keys, chunk IDs, upload IDs, client IPs or arbitrary user metadata (MVP §16
+L1137); key IDs never form per-key series (MVP §16 L1097); no series per object (MVP §16 L1195);
+customer identifiers stay out of shared metrics (MVP §16 L1087). [PROPOSED] A label key is legal on a metric
+only when that metric's `metrics.v1.yaml` row declares it with a bounded enum (≤ 32 values, unless the row
+justifies a larger closed registry, as `op` ≤ 64 does) or a bounded interned domain; the values forbidden by
+INV-TEL-08 are never label values. The keys below have registry-wide domains and scope restrictions: a metric
+that needs a different domain uses a different key, never the same key with other values:
+
+| Key | Values | Scope classes |
+|---|---|---|
+| `service` | `ServiceRole` enum | all |
+| `node` | interned `NodeId` (bounded by admitted nodes) | S1; S2 only in authorized per-node drill-down |
+| `site`, `rack` | interned `RackId` text (bounded by admitted racks) | S1, S2 |
+| `op` | S3/MGT operation class enum (≤ 64 values) | all |
+| `outcome` | `ok, denied, failed, cancelled, ambiguous, interrupted` | all |
+| `class` | `TrafficClass` (§3.16) | S1, S2 |
+| `purpose` | `TransferPurpose` | S1, S2 |
+| `transport` | SEAM-09 `TransportKind` | S1, S2 |
+| `basis` | `ByteBasis` | S1, S2 |
+| Per-metric keys | enums or interned domains declared on the metric's row (≤ 32 values each unless justified there). In use in §3.12: `stage`, `queue`, `reason`, `mode`, `provider`, `engine`, `tier`, `state`, `kind`, `locality`, `pool`, `media`, `store`, `frontend`, `policy`, `sink`, `result`, `profile`, `auth_class`, `metric`; in neighbour rows: SEAM-03 `family`, `consumer`, `cache`, `acl`, `role`; SEAM-09 `direction`, `leg`; SEAM-10 `device`, `component` | per row |
+| `hook` | SEAM-16 hook catalogue enum | S2 |
+| `binding` | interned binding ID, only in namespace scope, bounded by the namespace's binding limit | S2 |
+| `bucket` | interned bucket ID, only in namespace scope and only when the namespace observability config enables it, bounded by the bucket limit | S2 (OD-TEL-13) |
+| `le` | histogram bound | all |
+
+[PROPOSED] Namespace-scoped series carry their scope implicitly (the export stream is per scope); the
+`namespace` and `tenant` IDs are added as OTel resource attributes only on that scope's own export and
+never appear on system-scope series. Cardinality budgets: ≤ 20,000 active series per namespace, ≤ 50,000
+system-scope series per node; label values ≤ 64 bytes. Overflow maps the excess dimension value to
+`__overflow__` and increments `nvstx_tel_label_overflow_total{metric}`; it never drops the point or
+widens scope.
+
+### 3.12 Required metric catalogue
+
+[ARCH] content per the cited lines; [PROPOSED] names, types and labels. `ns` = namespace-private (S2), `sys`
+= system (S1), `opq` = opaque (S0). The full list lives in `metrics.v1.yaml`; this table is the M0 floor.
+
+| Metric | Type | Labels | Scope | Source service | Architecture basis |
+|---|---|---|---|---|---|
+| `nvstx_storage_logical_bytes`, `nvstx_storage_physical_bytes` | gauge | `state` (committed, staging, migration, reclaimable) | ns / sys | storage | Logical/physical bytes; physical published separately (MVP §16 L1093; MVP §6 L456; MVP §16 L1123) |
+| `nvstx_s3_request_duration_seconds` | histogram latency_v1 | `op`, `outcome` | ns | lb | GET/PUT/list/search latency percentiles (MVP §16 L1093) |
+| `nvstx_io_durable_ack_duration_seconds` | histogram | `op` | ns | storage | Durable-write latency; time to durable acknowledgment (MVP §16 L1093, L1103) |
+| `nvstx_transport_errors_total`, `nvstx_transport_congestion_events_total` | counter | `transport`, `reason` | ns / sys | lb, storage, CP-015 | Network/RDMA errors and congestion (MVP §16 L1093) |
+| `nvstx_lb_stage_queue_depth`, `nvstx_storage_queue_depth` | gauge | `stage` / `queue` | ns | lb, storage | Queue depth; per-stage queues (MVP §16 L1093, L1099) |
+| `nvstx_transport_registered_bytes` | gauge | `service`, `pool` | sys | lb, storage | Registered memory (MVP §16 L1093; SEAM-09 §3.17) |
+| `nvstx_core_cpu_seconds_total`, `nvstx_core_memory_bytes` | counter / gauge | `service`, `kind` (rss, pss, cgroup, anon, file) | sys | every service | CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52) |
+| `nvstx_io_transform_mode` | info | `stage` (dedup, compression, encryption), `provider` (incl. `none`) | ns | storage | Active transform/provider modes with explicit `none` (MVP §16 L1093) |
+| `nvstx_io_reduction_input_bytes_total`, `nvstx_io_reduction_output_bytes_total` | counter | `stage` | ns | storage | Compression/dedup ratios when applicable (MVP §16 L1093) |
+| `nvstx_io_ec_bytes_total`, `nvstx_io_ec_duration_seconds` | counter / histogram | `op` (encode, decode, reconstruct) | ns | storage | EC cost (MVP §16 L1093) |
+| `nvstx_pf_disk_io_duration_seconds`, `nvstx_pf_media_wear_ratio` | histogram / gauge | `op` / `media` | sys | storage | Disk latency/wear (MVP §16 L1093) |
+| `nvstx_md_store_stall_seconds_total`, `nvstx_md_replication_lag_seconds` | counter / gauge | `store` | sys (ns view filtered) | storage (CP-019) | Database stalls/replication lag (MVP §16 L1093); names and labels from SEAM-03 §3.24 |
+| `nvstx_md_safe_point_age_seconds`, `nvstx_md_protected_readers{kind}`, `nvstx_md_lease_min_ttl_seconds{kind}`, `nvstx_md_retained_mvcc_bytes` | gauge | `kind` where shown | sys | storage (CP-019) | GC metrics: safe-point age, protected readers, lease expiry, retained metadata size (MVP §6 L407); `nvstx_md_retained_mvcc_bytes` only if the pinned stack exposes it (SEAM-03 §3.24) |
+| SEAM-03 §3.24 rows `nvstx_md_txn_total`, `nvstx_md_txn_seconds`, `nvstx_md_list_page_seconds`, `nvstx_md_search_seconds`, `nvstx_md_scan_keys_total`, `nvstx_md_outbox_lag_events`, `nvstx_md_outbox_bytes`, `nvstx_md_quorum_available`, `nvstx_md_member_placement` | per SEAM-03 §3.24 | per SEAM-03 §3.24 | sys; outbox lag namespace-scoped to authorized callers | storage (CP-019) | Registered rows owned by SEAM-03 (§3.11 contribution rule) |
+| `nvstx_storage_repair_backlog_bytes`, `nvstx_storage_underprotected_bytes`, `nvstx_storage_underprotected_stripes` | gauge | `rack` | ns / sys | storage | Repair backlog, under-protection; data on fallback placement is reported under-protected, never as fully protected (MVP §16 L1093; MVP §11 L808, L810) |
+| `nvstx_backup_rpo_lag_seconds` | gauge | `policy` | ns | storage (CP-005) | Backup RPO, actual recovery lag (MVP §16 L1093; MVP §14 L1009) |
+| `nvstx_tel_audit_spool_lag_seconds`, `nvstx_tel_audit_reserve_bytes`, `nvstx_tel_audit_export_lag_batches` | gauge | `tier`, `sink` | ns / sys | kernel, CP-006 | Audit spool lag (MVP §16 L1093) |
+| `nvstx_ext_hook_duration_seconds`, `nvstx_ext_worker_rss_bytes`, `nvstx_ext_worker_pinned_bytes`, `nvstx_ext_copies_total`, `nvstx_ext_backlog_age_seconds`, `nvstx_ext_retries_total`, `nvstx_ext_cancellations_total`, `nvstx_ext_output_expansion_bytes_total` | mixed | `hook`, `binding`, `transport` | ns | extension host | Per-hook latency, RSS/pinned, copies, backlog age, retries, cancellation, actual transport (MVP §16 L1087; MKT §12 L622); actual transport, copied bytes, registered bytes and measured performance reported (MVP §20 L1520, L1526; MVP §18 L1333; MKT §12 L596; MKT §17 L753) |
+| `nvstx_plugin_<approved_name>` | per registry entry | `binding` | ns | plugin workers via `host.emit_metric(approved_metric, bounded_value)` (SDK `ctx.emit_metric`) | Approved plugin metrics only (MKT §9 L408; MKT §11 L569) |
+| `nvstx_lb_tls_handshakes_total`, `nvstx_lb_tls_cpu_seconds_total`, `nvstx_lb_relay_buffer_pressure_ratio`, `nvstx_lb_placement_cache_lookups_total{result}`, `nvstx_lb_placement_cache_staleness_seconds`, `nvstx_lb_route_decision_duration_seconds`, `nvstx_lb_completion_prediction_error_seconds`, `nvstx_lb_local_bytes_total`, `nvstx_lb_worker_selections_total{reason}`, `nvstx_lb_compute_offload_total{reason}`, `nvstx_lb_backend_encoded_fetch_bytes_total`, `nvstx_lb_rdma_relay_bytes_total`, `nvstx_lb_direct_client_rdma_bytes_total`, `nvstx_lb_transport_fallback_total{reason}`, `nvstx_lb_worker_admission_refusals_total`, `nvstx_lb_retries_total` | mixed | bounded enums | ns | lb | LB metric list (MVP §16 L1099); locality preference and PUT selection reason observable (MVP §12 L895, L910); encoded backend fetch and expanded relay bytes both counted (MVP §12 L930; MVP §18 L1306); visible degraded-transport metrics (MVP §12 L958); actual transport and fallback reason (FUTURE-AI-DATA-CENTER-PLAN §4 L58) |
+| `nvstx_lb_pool_members{state}`, `nvstx_lb_pool_topology_generation`, `nvstx_lb_connection_skew_ratio`, `nvstx_lb_byte_rate_skew_ratio`, `nvstx_lb_surviving_capacity_bytes_per_second`, `nvstx_lb_reserve_shortfall_bytes_per_second`, `nvstx_lb_join_drain_duration_seconds`, `nvstx_lb_cold_cache_recovery_seconds` | mixed | `rack`, `tier` | sys | lb, agent | Pool/tier metrics (MVP §16 L1101) |
+| `nvstx_lb_worker_choices_total{locality}` (`local_rack`, `remote_rack`), `nvstx_lb_inter_rack_fetch_bytes_total` (encoded), `nvstx_lb_inter_rack_relay_bytes_total` (expanded), `nvstx_transport_uplink_congestion_events_total{rack}`, `nvstx_lb_rack_failure_events_total{kind}` | counter | bounded enums, `rack` | sys (ns view filtered to own traffic) | lb, CP-015 | Local versus remote-rack worker choices, encoded inter-rack fetch bytes, expanded inter-rack relay bytes, uplink congestion and rack/fabric failure effects (MVP §16 L1101) |
+| `nvstx_lb_frontend_bytes_total`, `nvstx_lb_frontend_connections`, `nvstx_lb_frontend_queue_depth`, `nvstx_lb_frontend_failovers_total` | counter / gauge / gauge / counter | `frontend` (opaque frontend instance ID, bounded by the approved frontends) | opq | HAProxy integration; the HAProxy-side source is qualified in M0, never inferred from nv-stx counters | Measured separately from nv-stx TLS/relay work (MVP §16 L1101) |
+| `nvstx_io_put_relay_bytes_total`, `nvstx_io_put_protection_bytes_total`, `nvstx_io_staging_admission_pressure_ratio`, `nvstx_io_transform_duration_seconds`, `nvstx_io_put_selection_total{reason}` | mixed | `transport` (HTTPS vs direct cuObject split) | ns | lb, storage | PUT split (MVP §16 L1103; MVP §18 L1312) |
+| `nvstx_id_admission_state{state}`, `nvstx_id_refresh_lag_seconds`, `nvstx_id_verifier_duration_seconds`, `nvstx_id_verifier_queue_depth`, `nvstx_id_results_total{result}` (failed, stale, unknown), `nvstx_id_affected_capacity_bytes` | mixed | bounded | ns / sys | verifier, agent | Admission telemetry (MVP §16 L1095) |
+| `nvstx_kms_members{state}`, `nvstx_kms_sealed{state}`, `nvstx_kms_recovery_ready`, `nvstx_kms_pq_profile{profile,auth_class}`, `nvstx_kms_downgrades_rejected_total`, `nvstx_kms_handshake_duration_seconds`, `nvstx_kms_handshake_failures_total`, `nvstx_kms_op_duration_seconds{op}`, `nvstx_kms_queue_saturation_ratio`, `nvstx_kms_cache_lookups_total{result}`, `nvstx_kms_lease_revocation_lag_seconds`, `nvstx_kms_rewrap_progress_ratio`, `nvstx_kms_provider_available{provider}` | mixed | bounded, never key IDs | ns | kms | KMS/HSM metrics (MVP §16 L1097) |
+| `nvstx_rack_*` publisher and baseline self-metrics | mixed | §3.27 | sys / ns | CP-020 | (MVP §16 L1105) |
+| `nvstx_ext_cache_*` (hit/miss/compatibility, evictions, leased/physical bytes, pin pressure, amplification, fill/read latency, fallback, transport, rack/cross-rack bytes) | mixed | `profile` | ns | FP-03 provider | Cache telemetry (FPC §5 L100), reserved |
+| `nvstx_core_*` footprint fields (§3.30) | gauge | - | sys (node) | agent | Footprint (ADMIN §1.2 L52; COV §3 L85) |
+
+[ARCH] Per-rack capacity, fragment counts, under-protected stripes, quorum risk and rebuild progress are
+exposed through console, CLI and telemetry (MVP §11 L810). [ARCH] Provisioned versus used/reserved/burst
+capacity, idle overhead, per-namespace costs, fragmentation, noisy-neighbour effects and correlated
+recovery cost are tracked and reported (MVP §6 L440); [PROPOSED] SEAM-21 contributes `nvstx_adm_*` rows (names
+and labels fixed in SEAM-21 §3.23 under the naming rules of §3.11).
+
+### 3.13 Trace context format and propagation
+
+[ARCH] Development timelines include request/job, auth/quota, package/configuration, database commit,
+persistence, outbox and device completion (MVP §20 L1534); causal traces connect S3 requests, jobs,
+bindings, hook calls, authorization, metadata transactions, persistence and publication (MKT §11 L549;
+CPD §6 L267) using OpenTelemetry-compatible spans/events (PDE §5 L121). [PROPOSED] Binary
+`TraceContext` v1 (exactly 32 bytes; it fills the 32-byte SEAM-08 envelope field `trace`, whose length is exact
+and any other length is rejected, SEAM-08 §3.4; a longer context or a new `TraceContext` version needs a SEAM-08
+feature bit and envelope change first):
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 1 | `version` | `0x01` |
+| 1 | 1 | `flags` | bit0 `sampled`; bit1 `dev_forced` (development mode traces everything); bit2 `parent_untrusted` (the parent came from outside the receiving service's trust boundary and is used only as a span link); bits 3-7 zero |
+| 2 | 1 | `scope_kind` | 0 system, 1 node, 2 tenant, 3 namespace (spans inherit the scope; the namespace itself comes from the authenticated `RequestContext`, never from this byte) |
+| 3 | 1 | reserved | 0 |
+| 4 | 16 | `trace_id` | |
+| 20 | 8 | `parent_span_id` | Span ID of the sender's current span |
+| 28 | 4 | `sample_rate_ppm` | u32 BE; root decision, for count correction |
+
+Text form for HTTP and OTLP: W3C `traceparent` `00-<trace_id hex>-<parent_span_id hex>-<01|00>`.
+
+| Rule | Tag |
+|---|---|
+| For an external request, `trace_id` = the `RequestId` bytes minted by the receiving service (nv-stx-lb for S3, the card's management host for its `/v1`, nv-stx-console for console-authority `/v1` and the PDK console's `/dev/v1`, which is not a card listener, PDE §4 L78; issuers per SEAM-02 §3.2 row 0x0016); `x-amz-request-id` carries the canonical SEAM-02 text form of that `RequestId` (`rq_` + 26 base32 characters, SEAM-02 §3.2; rendering owned by SEAM-07), the same spelling as the log `req` field; W3C and OTLP carry the same 16 bytes as 32 lowercase hex | [PROPOSED]; aligned with SEAM-07 INV-S3-40 and SEAM-08 §3.5 |
+| A client-supplied `traceparent` (S3 or management) never becomes the trace ID; when the namespace observability policy allows, it is recorded as a span link attribute in the namespace-private trace | [PROPOSED] (forged IDs must not correlate into foreign traces) |
+| No W3C baggage or free-form context crosses a service boundary; only the typed fields above | [PROPOSED] (keeps customer metadata out of propagation, [ARCH] MVP §16 L1137) |
+| nv-stx-lb → nv-stx-storage: SEAM-08 envelope `trace`; storage → storage peer messages: same | [ARCH] causal tracing (MVP §21 L1561); field per SEAM-08 §3.4 |
+| Within a process (kernel, providers, CP-014/CP-019/CP-013): `tracing` span context; no serialization | [PROPOSED] |
+| Storage → TiKV/PD: not propagated into the third party; CP-019 wraps each client call in a span (`md.txn`, `md.scan`) | [PROPOSED] |
+| Storage/LB → nv-stx-kms: KEY protocol carries `TraceContext` (field requested from SEAM-15, §13); KMS spans are namespace-private and carry no key IDs or key material (key IDs only in access-controlled audit) | [ARCH] key IDs only in audit (MVP §16 L1097); propagation [PROPOSED] |
+| Kernel/broker → plugin worker: worker RPC carries `TraceContext` (field requested from SEAM-16, §13); plugin-created spans and attributes are untrusted, length-bounded and namespace-private | [ARCH] untrusted plugin traces (PDE §5 L123); propagation [PROPOSED] |
+| Rust → native adapter: SEAM-10 `correlation_id: u64` is a per-process counter; `nv-stx-nvidia` keeps a bounded map `correlation_id → (trace_id, span_id, op)` (default 65,536 entries, LRU of completed) and turns completions into span events; native code never sees trace IDs | [PROPOSED] (SEAM-10 §3.18; the shim echoes `correlation_id` in completions) |
+| nv-stx-console ⇄ nv-stx-agent channel and PDK `/dev/v1` calls: SEAM-23 messages carry `TraceContext` with `parent_untrusted = 1`; the card starts its own root span (trace ID = its `RequestId`) linked to the console span | [PROPOSED] (the console is a separate party reached over the card-initiated mutually authenticated channel, MVP §15 L1033; treating its context as untrusted is this seam's choice) |
+| nv-stx-agent → nv-stx-verifier admission calls: `TraceContext` propagated as a trusted parent between admitted management services | [PROPOSED] |
+| Durable jobs record the originating `trace_id` (SEAM-16 job record); each resumed attempt, including after a restart, starts a new span linked to it, so retries and background work are traceable through restarts; durable events carry a safe correlation ID and committed references, never live handles | [ARCH] (PDE §5 L121; FPC §8 L160; MKT §6 L222) |
+
+### 3.14 Span model, sampling and causal explanations
+
+[PROPOSED] Span names (`schemas/telemetry/span-names.v1.yaml`) are `<subsystem>.<operation>`:
+
+| Span | Service | Required attributes (typed references; S3-class values only in namespace scope) |
+|---|---|---|
+| `s3.request` (root) | lb | `op`, scope, bucket ID, `http.status`, `outcome`, bytes in/out, actual transport, route attempt count |
+| `lb.authenticate`, `lb.authorize` | lb | auth method, `policy_generation`, decision, deciding guard |
+| `lb.route` | lb | candidate count, chosen worker class, `reason`, predicted completion (route explanation: sampled traces only [ARCH] MVP §16 L1099) |
+| `rpc.exec` (client and server) | lb, storage | `execution_generation`, `route_attempt` |
+| `kernel.admit`, `kernel.quota.reserve`, `kernel.publish`, `kernel.guard` | storage | guard ID, generations, reservation ID, outcome |
+| `io.admit` (W1), `io.ingest` (W2), `io.transform` (W3), `io.protect` (W4), `io.validate` (W5), `io.publish` (W6) | lb, storage (per SEAM-05 §3.7 phase owner) | `phase` = SEAM-05 `IoStep` (`W1`..`W7`, `R1`..`R7`; enum requested from SEAM-05, §13), `CommitId`; replicas/fragments on `io.protect`; `io.publish` carries `publication` = `uncommitted\|ambiguous\|confirmed` [ARCH] (PDE §5 L121). W7 Acknowledge is recorded on `rpc.exec`/`s3.request` |
+| `io.read.resolve` (R1-R3), `io.read.fetch` (R5-R7) | lb, storage (per SEAM-05 §3.21 phase owner) | `phase` = `IoStep`; resolved generation, pin outcome, sources/fragments read, verification outcome. R4 Schedule is recorded on `lb.route` |
+| `md.txn`, `md.scan` | storage (CP-019) | domain, family set, retries, commit outcome |
+| `pf.append`, `pf.fsync`, `pf.read` | storage (CP-014) | bytes, representation tag |
+| `tr.transfer` | lb, storage | SEAM-09 `ActualPath` (transport, copies, registered bytes, class, purpose, locality) |
+| `native.call` | storage, lb | engine, op, status (from correlation map) |
+| `ext.hook`, `ext.job` | extension host | hook, package digest, binding generation, mode, outcome, receipt ID |
+| `key.lease`, `kms.op` | lb/storage, kms | key purpose, profile, outcome (no key IDs) |
+| `mgmt.request`, `mgmt.operation` | agent (+ CP-023) | route, operation ID, revisions, outcome |
+| `agent.install`, `agent.upgrade`, `agent.enroll` | agent | artifact digest, generation, outcome |
+| `con.channel.request` | agent, console | channel message type |
+| `id.evaluate` | verifier | claim coverage, result |
+| `dev.session.*` | agent | session, grant, effects |
+
+| Rule | Tag |
+|---|---|
+| Traces distinguish uncommitted work, ambiguous responses and confirmed publication | [ARCH] (PDE §5 L121) |
+| Instrumentation never creates a second authority or alters outcomes; a span failing to export never fails the request | [ARCH] (PDE §5 L121) |
+| Production head sampling per namespace policy, default 1,000 ppm, capped at 50 sampled roots/s per service; errors and requests slower than the operation's p99 budget are additionally captured up to 10 traces/s per service | [PROPOSED] |
+| Development mode sets `dev_forced` and records all spans, bounded by the session's trace buffer | [ARCH] causal tracing in development (MVP §1 L22); bounds [PROPOSED] |
+| Spans: ≤ 64 attributes, values ≤ 256 B, ≤ 128 events; per-service span ring 8 MiB in production, configurable up to 64 MiB in development; ring overwrite is counted (`nvstx_tel_spans_dropped_total`) and reported as a coverage gap | [ARCH] bound trace buffers and expose loss (PDE §5 L125); numbers [PROPOSED] |
+| Debug timing is never optimized performance evidence; trace records the instrumentation settings | [ARCH] (PDE §5 L125) |
+
+**Causal explanation** payload for `D/requests/{request_id}/explanation` and `D/jobs/{job_id}/explanation`
+(routes [ARCH] PDE §4 L86, owned by SEAM-17; payload `causal-explanation.v1.schema.json` [PROPOSED]):
+
+```rust
+pub struct CausalExplanation {
+    pub request_id: RequestId, pub trace_id: TraceId,
+    pub coverage: TraceCoverage,            // Complete | Partial { missing: Vec<(ServiceInstanceRef, GapReason)> }
+    pub steps: Vec<ExplainStep>,            // ordered by causal edges, then monotonic time per service
+    pub final_response: Option<FinalResponse>,   // S3 status/code or management result
+    pub instrumentation: InstrumentationSettings, // sampling, buffer sizes, dev epoch
+}
+pub struct ExplainStep {
+    pub span: SpanRef, pub kind: StepKind,  // Authn, Scope, Authz, ConfigGeneration, QuotaReservation, Hook,
+                                            // Persistence, Receipt, Publication, Outbox, Job, Lease, DeviceCompletion
+    pub refs: Vec<TypedRef>,                // generation, digest, receipt, operation, job IDs
+    pub outcome: StepOutcome, pub state_snapshot: Option<SnapshotRef>,
+}
+```
+
+[ARCH] Explanations connect authentication/scope, authorization/configuration generations, quota
+reservation, hook order/digests, inputs/results, persistence, receipts, publication, outbox/jobs/leases
+and the final S3 response (PDE §5 L121).
+
+### 3.15 Live rack telemetry: roles and data flow
+
+[ARCH] Core produces scoped events/counters; CP-020 assembles topology/baseline state, publisher
+discovery and reliable 1 Hz publication with qualified failover, and its rack publisher on each nv-stx-lb
+node collects assigned producers in its own rack and publishes 30 Hz UDP traffic directly to console/CLI
+clients (MVP §3 L171-L172). The 30 Hz path is producer → rack-local publisher → console with no
+cluster-wide fast aggregation hop (MVP §16 L1141). Producers send independent reliable checkpoints to the
+baseline service without depending on the fast publisher (MVP §16 L1151). The MVP §3 data-flow diagram has
+storage services send rack-local samples to the rack's nv-stx-lb node, that node publish per-rack 30 Hz UDP
+traffic to console/CLI, nodes send reliable 1 Hz state and publisher discovery, and nodes export to telemetry
+and independent backup destinations (MVP §3 L147-L152). Collection covers every eligible local execution
+worker, storage/accelerator adapter and ingress role, including direct client RDMA and background repair that
+bypass the load balancer's S3 relay; an LB's own interface counters alone cannot describe its rack (MVP §16
+L1141). These are requirement-coverage rows 12-15 (MVP §22 L1636-L1639) and the live-observability row of the
+performance plan (MVP §18 L1255).
+
+| Role (CP-020 unless noted) | Runs on | Started when | Duties | Tag |
+|---|---|---|---|---|
+| Counter owner | Inside nv-stx-lb, nv-stx-storage, CP-015 adapters, extension host (aggregated per binding) | Data service start | Namespace-keyed per-worker/per-core counters; no I/O per update | [ARCH] (MVP §16 L1163, L1137) |
+| In-process sampler | Each data-service process | CP-020 configured | Snapshot own counters at 30 Hz on an absolute monotonic schedule; one local message per tick to the node collector | [PROPOSED] (no shared memory, so no `unsafe`) |
+| Node collector | One CP-020 collector process per node with producers (`nv-stx-provider@cp-020`, collector role; binds SEAM-12 `tel.collector.local`, 0x00A0) | CP-020 configured | Merge per-node samples, batch per tick (NVTB) to the assigned publisher, send one reliable checkpoint per second (NVTC) to the baseline service, keep the replay window | [ARCH] batch per node, independent checkpoints (MVP §16 L1163); process split [PROPOSED] |
+| Rack fast publisher | Companion process on each admitted nv-stx-lb BlueField, isolated resource budget | CP-020 configured and the LB member admitted | Accept only installed-assignment batches, encode each authorized namespace producer-shard view once, fan out NVTF datagrams over WebTransport sessions | [ARCH] (MVP §3 L162, L172; MVP §16 L1141, L1169) |
+| Baseline service | A separate `nv-stx-provider@cp-020` process in its baseline role on approved BlueFields assigned the SEAM-11 `TelemetryBaseline` role, active/standby with qualified failover (may be colocated with an LB node under its own budget); never inside nv-stx-agent | CP-020 configured and the node assigned `TelemetryBaseline` | Build the one-second scoped view from checkpoints (received on `cp020.telemetry.checkpoint`), keep the replay ring, serve snapshots/streams to management hosts (on `tel.baseline.view`) | [ARCH] (MVP §16 L1151, L1169); process [PROPOSED], decided with SEAM-11 §3.8 and SEAM-12 0x0004/0x00A1 (OD-TEL-08) |
+| Assignment planner | Inside the baseline role | CP-020 configured | Compute shard assignments from approved pool membership and topology; propose descriptors to the management authority | [PROPOSED] (OD-TEL-01) |
+| Management host relay | nv-stx-agent on any healthy management endpoint | First subscription | Serve snapshot and SSE, revalidate scope on every connection, issue fast-session tickets | [ARCH] any healthy endpoint, no sticky sessions (MVP §16 L1175) |
+
+```mermaid
+flowchart LR
+  subgraph RackA["rack A (site S)"]
+    LA[nv-stx-lb A1 counters] --> SA((sampler))
+    ST[nv-stx-storage A2 + CP-015] --> SB((sampler))
+    SA --> CA[collector A1]
+    SB --> CB[collector A2]
+    CA -- NVTB fast, 30 Hz --> PA1[CP-020 publisher on A1]
+    CB -- NVTB fast, 30 Hz --> PA1
+    PA2[CP-020 publisher on A3, preselected successor]
+  end
+  CA -- NVTC reliable 1 Hz --> BS[CP-020 baseline service, active]
+  CB -- NVTC reliable 1 Hz --> BS
+  BS -. standby .- BS2[baseline standby]
+  BS -- scoped view, assignment, topology --> MH[nv-stx-agent management hosts]
+  MH -- snapshot + SSE 1 Hz --> UI[console / nv-stxctl]
+  PA1 -- WebTransport datagrams NVTF, 30 Hz --> UI
+  PL[planner] -- proposed descriptor --> MA[management authority CP-023 / MD]
+  MA -- committed descriptor --> PA1 & PA2 & CA & CB & MH
+```
+
+[ARCH] All pool members remain active S3 servers; telemetry assignments do not bind S3 requests,
+multipart operations or object ownership to a load balancer (MVP §16 L1143; MVP §12 L824). [ARCH] The
+fast publisher runs as a resource-bounded companion to the TLS/S3 role, never inside request callbacks
+(MVP §16 L1141). [PROPOSED] It is a separate supervised CP-020 process (SEAM-01 §3.6 `link-mode =
+process`), so an encoding stall cannot block TLS/S3 work.
+
+### 3.16 Traffic accounting model
+
+[ARCH] (MVP §16 L1109-L1137) Exactly one primary traffic class per actual transfer leg; purpose is a
+separate bounded dimension; class and purpose rollups are alternative views and never summed; direction is
+explicit; node-local memory/IPC is a separate local-execution measure excluded from within-rack totals;
+three byte bases are kept separate; one canonical accounting point per transfer.
+
+```rust
+// crates/nv-stx-telemetry/src/traffic.rs   (codes are wire values; append-only)
+#[repr(u8)] #[non_exhaustive]
+pub enum TrafficClass {            // MVP §16 L1121, fixed set
+    UploadRelay = 1, GetResultRelay = 2, EncodedChunkFetch = 3, ReplicaWrite = 4,
+    EcFragment = 5,               // EC fragment writes and reconstruction
+    MetadataControl = 6, ExternalBackupExport = 7, ClientIngressEgress = 8,
+}
+#[repr(u8)] #[non_exhaustive]
+pub enum TransferPurpose { Unspecified = 0, Foreground = 1, Repair = 2, Rebalance = 3, Backup = 4, Export = 5 }
+#[repr(u8)]
+pub enum ByteBasis { Logical = 1, Payload = 2, Link = 3 }  // object, encoded/application-transfer, hardware link
+pub enum Endpoint {
+    Rack { site: SiteName, rack: RackId, topology_generation: TopologyGeneration },
+    Node { node: NodeId, rack: RackId, topology_generation: TopologyGeneration }, // drill-down only
+    External,                     // client, backup destination, HAProxy peer outside inventory
+    UnknownTopology,              // not identified by trusted inventory (MVP §16 L1119)
+    NodeLocal,                    // local execution measure, never network (MVP §16 L1121)
+}
+```
+
+`CounterKey` (8 bytes, big-endian; shared by NVTB, NVTC and NVTF) [PROPOSED]:
+
+| Offset | Size | Field | Values |
+|---|---|---|---|
+| 0 | 2 | `src_ix` | Index in the frame's topology dictionary; `0xFFFF` External, `0xFFFE` UnknownTopology, `0xFFFD` NodeLocal |
+| 2 | 2 | `dst_ix` | As `src_ix` |
+| 4 | 1 | `class` | `TrafficClass` |
+| 5 | 1 | `purpose` | `TransferPurpose` |
+| 6 | 1 | `transport` | SEAM-09 `TransportKind` code (`0x01` LocalIpc ... `0x07` InProcess) |
+| 7 | 1 | `basis_level` | high nibble `ByteBasis`; low nibble level: `0` rack edge, `1` node edge (drill-down), `2` named measure (bytes 0-3 are then a `measure_ix: u32` from the schema dictionary, e.g. relay pressure, local-link health, transform pressure) |
+
+| Counting rule | Tag |
+|---|---|
+| The accounting point is the sender for a push, or the designated completing receiver for an RDMA pull when the passive source cannot report; bytes are attributed to the actual data source/destination, not the machine that issued the RDMA command | [ARCH] (MVP §16 L1129) |
+| Receiver/sender reconciliation counters are separate series (`nvstx_rack_reconcile_*`) and never added to the canonical counters | [ARCH] (MVP §16 L1129) |
+| A chunk fetch followed by a result relay is two legs in two classes; replica/EC fan-out counts every destination transfer | [ARCH] (MVP §16 L1131) |
+| Completed retried attempts count again; failed/partial bytes only when measurable, otherwise a gap left to the hardware view | [ARCH] (MVP §16 L1131) |
+| Wire retransmissions and protocol/encryption overhead are never derived from payload counters; link bytes are never summed with payload bytes | [ARCH] (MVP §16 L1131) |
+| A completed-transfer counter is incremented at completion; bytes of a large completion are never spread over earlier frames; sub-transfer progress is a separate `basis_level=2` measure, emitted only when the transport reports bounded partial progress or a qualified hardware counter exists, otherwise absent (never estimated) | [ARCH] (MVP §16 L1165) |
+| HTTPS and direct cuObject results are separate `transport` values, so a control-rack label cannot hide a different payload path | [ARCH] (MVP §16 L1103) |
+| Local IPC bytes use `src_ix = dst_ix = 0xFFFD` and are reported separately from network/RDMA traffic | [ARCH] (MVP §12 L938; MVP §16 L1121) |
+| Missing hardware visibility is `unavailable`/`unattributed`, never an estimate or zero; application payload rates never prove link utilization or switch path | [ARCH] (MVP §16 L1127) |
+| NIC/port and supported RDMA/DOCA counters come only from the qualified hardware interface; switch/uplink counters only from an explicitly configured supported integration; GPU/switch metrics never assume a 30 Hz source | [ARCH] (MVP §16 L1127; MVP §19 L1400) |
+| A rack-pair matrix describes endpoint traffic; physical link utilization is a separate mapped-link view; redundant paths are never inferred from rack names | [ARCH] (MVP §16 L1135) |
+| Cardinality per view: at most `R * R` directed rack pairs per fixed dimension set (diagonal included); sparse active edges plus explicit idle/stale/removal changes on the reliable channel | [ARCH] (MVP §16 L1137) |
+| The transport actually used is proven by NIC/library counters and transfer traces, never by a successful API call (a successful NIXL request does not prove RDMA); counters carry the actual `transport`, not the requested one | [ARCH] (MVP §2 L74; MVP §18 L1308; MKT §12 L614) |
+| Completion counters and `get.completed` events report observed transfer outcomes, not proof that a client application consumed the data | [ARCH] (MVP §9 L607; MKT §6 L207) |
+
+### 3.17 Producer counters and sampling
+
+[ARCH] BlueField services keep namespace-keyed bounded per-worker/per-core transfer counters and
+collectors snapshot them at 30 Hz with monotonic scheduling; batch per node; never poll TiKV, run
+Prometheus scrapes or send a message per I/O for the fast view (MVP §16 L1163).
+
+```rust
+// crates/nv-stx-telemetry/src/live/counters.rs (pure types; atomics only, no unsafe)
+pub struct CounterShard {                 // one per worker thread / core; single writer
+    slots: Box<[CounterSlot]>,            // fixed capacity, allocated at start (default 4,096)
+    len: AtomicU32,                       // published with Release after a slot is initialised
+}
+pub struct CounterSlot { pub ns: NamespaceSlot, pub key: CounterKey, pub value: AtomicU64 }
+pub struct NamespaceSlot(u32);            // process-local interning of admitted NamespaceScope
+// Hot path: shard.add(ns, key, bytes) → value.fetch_add(bytes, Relaxed). No allocation, lock or I/O.
+// Overflow (slot table full): add to a per-shard overflow slot keyed (ns, class) and count it.
+```
+
+| Rule | Tag |
+|---|---|
+| Tick schedule: `t_n = t_0 + n × 33,333,333 ns` on `CLOCK_MONOTONIC` (absolute deadlines, never accumulated sleeps); when the clock is qualified, `t_0` is phase-aligned to a wall-clock second | [ARCH] 1000/30 ms period, monotonic scheduling (MVP §16 L1161, L1163); mechanism [PROPOSED] |
+| Sampler reads every shard with `Relaxed` loads and sums per `(ns, key)`; jitter `actual - scheduled` is recorded (`nvstx_rack_sample_jitter_seconds`) | [ARCH] measure source jitter separately (MVP §16 L1167) |
+| A missed tick is not back-filled; the next sample's interval covers the gap and carries the gap count | [ARCH] missing samples are not idle (MVP §16 L1161) |
+| A sampled, unchanged counter is reported as freshly sampled idle (sparse-complete coverage) | [ARCH] (MVP §16 L1161) |
+| Repeating 1 Hz values or interpolating to 30 Hz never counts as sampling; a source that cannot be read at 30 Hz is flagged slower (`hardware_fields_slower`) with its real cadence | [ARCH] (MVP §16 L1161, L1165; NVI §2 NVI-06 L55) |
+| Dormant namespaces get no timer, daemon or stream; only namespaces with counter slots appear | [ARCH] (MVP §16 L1171) |
+| Sampler → collector on the same node: `AF_UNIX` seqpacket socket (SEAM-12 listener `tel.collector.local`, 0x00A0, §3.22), one message per process per tick (≤ 64 KiB, split if larger) | [PROPOSED] |
+
+### 3.18 Producer identity, epochs, sequences and time
+
+```rust
+// SEAM-02 TypedIds (§3.2 there): 16 CSPRNG bytes, canonical text `<prefix>_` + 26 base32 characters
+pub use nv_stx_types::{ProducerId,      // kind 0x00A0 `tp`
+                       PublisherId,     // kind 0x00A1 `pb`
+                       ShardId,         // kind 0x00A2 `hd`; kept across takeover (OD-TEL-20)
+                       TelemetrySessionTicketId}; // kind 0x00A4 `ts`
+#[repr(u8)] pub enum ProducerKind { LbRelay = 1, StorageWorker = 2, NvidiaAdapter = 3, NicPort = 4,
+                                    IngressRole = 5, ExtensionHost = 6, VendorSource = 7 }
+pub struct ProducerEpoch { pub boot_seq: u32, pub boot_nonce: u32 }
+pub use nv_stx_types::AssignmentGeneration;  // SEAM-02 §3.8 generation (requested, §13): infrastructure
+                                   // telemetry assignment, monotonic; rendered unchanged in every namespace descriptor
+pub struct BaselineEpoch(u64);     // TEL-local incarnation tag, not a SEAM-02 generation: random 64-bit per
+                                   // baseline-service incarnation, never reused, compared only for equality
+pub struct WallTime { pub unix_ns: i64, pub clock: ClockQualityStamp }
+pub struct ClockQualityStamp { pub state: ClockState, pub uncertainty_ns: Option<u64>, pub policy_generation: u64 }
+#[repr(u8)]
+pub enum ClockState { Unqualified = 1, Qualifying = 2, Qualified = 3, Degraded = 4, Blocked = 5 }
+                                   // SEAM-06 §3.15.3 states; 0 is invalid on the wire
+```
+
+| Rule | Tag |
+|---|---|
+| `ProducerId`, `PublisherId` and `ShardId` are never derived from names, inventory or counters (SEAM-02 §3.2). The management authority (§3.19) mints them through the kernel (SEAM-02 `mint-ids`) when it writes the inventory or assignment records: a `ProducerId` when it first records the producer `(node_id, ProducerKind, index)` from TOP inventory, a `PublisherId` when it first admits an LB member as a publisher, a `ShardId` when a committed plan creates a shard. The mapping is stored in the assignment records (SEAM-03 `0x11`), so the descriptor lists expected producers before they report, collectors learn their producers' IDs from the installed assignment, and a shard keeps its ID across takeover | [PROPOSED] |
+| `ProducerKind` discriminants are its stable codes: append-only, never renumbered or reused, and 0 is invalid. A crate with no `nv-stx-telemetry` edge carries the code as a plain integer: SEAM-03 §3.16 `AppendMeterCheckpoint.producer_kind: u8` (so `nv-stx-metadata` keeps only `nv-stx-types` and `nv-stx-errors`, SEAM-03 §3.2). On a protobuf wire the code is a `uint32`, because protobuf has no 8-bit scalar (SEAM-03 `md-lb-adapter.v1.proto`; SEAM-25 `CounterCheckpoint.producer_kind`). That encoding says nothing about crate edges: `nv-stx-billing` has the L1 edge to `nv-stx-telemetry` and re-exports `ProducerKind` (SEAM-01 §3.3; SEAM-25 §3.2, §3.9). `ProducerId` crosses as the `nv-stx-types` `TypedId` | [PROPOSED] |
+| `boot_seq` is a persisted per-node counter incremented at each producer process start; `boot_nonce` is random; equal `boot_seq` with a different nonce means lost state and is treated as a reset with `reset_seen` | [PROPOSED] (OD-TEL-11) |
+| Published cumulative counters carry producer ID, boot epoch, sequence and interval bounds | [ARCH] (MVP §16 L1133) |
+| A producer's epoch and sequence continue across a publisher handoff; a publisher restart has its own epoch and cannot reset producer counters | [ARCH] (MVP §16 L1147) |
+| Baseline epoch, each fast publisher's identity/epoch, assignment generation and producer boot epoch are tracked separately | [ARCH] (MVP §16 L1175) |
+| Rates use counter deltas over monotonic elapsed time; wall-clock and clock quality are retained for cross-node alignment and published with any cross-machine age | [ARCH] (MVP §16 L1133, L1167) |
+| Cross-machine age is reported `unknown` unless the state is `Qualified`; it is never computed from the raw wall difference | [PROPOSED] (fsp01 boots more than a year behind, brief §6; states from SEAM-06 §3.15.3) |
+| `ClockState` is the SEAM-06 §3.15.3 state of the node's LK time evaluator, copied, never derived locally; a process that has no LK time status reports `Unqualified`; the discriminants above are the byte encoding in `clock_state` (§3.20) | [PROPOSED] |
+| `ClockQualitySource` observations (for example Firefly) feed the LK time policy only; TEL records the resulting state and never treats it as authority | [ARCH] (MVP §16 L1107; ADMIN §9.7 L364) |
+
+### 3.19 Assignment descriptor and shard planning
+
+[ARCH] The existing namespace management authority publishes a reliable versioned descriptor containing
+namespace scope, site/rack IDs and topology generation, shard IDs, expected producer membership, current
+publisher identity/endpoint, assignment generation, permitted successor endpoints and schema revision;
+changes occur on membership, failure, drain or topology events, not per sample; no per-frame TiKV
+operation or new consensus service (MVP §16 L1145). One logical producer shard per active rack-local LB,
+disjoint producers, whole producer streams assigned by a stable capacity-aware mapping from approved pool
+membership; every expected producer has exactly one active assignment; an empty shard reports explicit
+empty coverage (MVP §16 L1143).
+
+**Planner** [PROPOSED]: for each rack with at least one active qualified LB member, weighted rendezvous
+hashing over that rack's members:
+
+```
+score(p, m) = -w_m / ln(U(h(p, m)))      h = SHA-256("nvstx-hrw-v1" ‖ producer_id ‖ member node_id),
+                                         U = first 8 bytes / 2^64 mapped to (0,1); w_m = declared telemetry capacity
+owner(p)     = argmax_m score(p, m)       shard(m) = { p : owner(p) = m }   (one shard per active member)
+successor(S) = argmax_{m' ≠ owner(S)} score(shard_id(S), m')   (same rack; preselected per shard)
+```
+
+Adding or removing a member moves only the producers that rank it highest (stable); weights make it
+capacity-aware [PROPOSED]. [ARCH] In production another qualified member in the same rack is preselected for
+takeover of each shard, and a member takes over local producer shards on another member's failure (MVP §16
+L1143, L1147; MVP §3 L172). [PROPOSED] Takeover moves the whole shard, keeping its `ShardId`, to its
+designated successor under a new generation, so the successor may host two shards until the next planned
+rebalance; rebalancing to the rendezvous distribution is an ordinary membership-change descriptor, never a
+per-sample action. This reads "one logical producer shard per active rack-local load balancer" (MVP §16 L1143)
+as the steady-state plan and "takes over local producer shards" (MVP §3 L172) as the transient state. The successor's capacity for the extra shard is part of the rack pool's surviving-capacity
+budget [ARCH] (MVP §12 L824; MVP §16 L1173). A rack with no active member leaves its producers `unassigned`
+and listed as missing [PROPOSED]; producers are never assigned to another rack's publisher [ARCH] (MVP §16
+L1141). The single-DPU development profile declares one publisher and no successor [ARCH] (MVP §16 L1143;
+MVP §3 L232); there, local collection may use scoped IPC and must not duplicate storage and ingress
+observations, so the LB relay counter and the storage worker counter of one transfer leg keep a single
+canonical accounting point (§3.16) [ARCH] (MVP §16 L1143). Rack measurements are not sent to every load
+balancer by default [ARCH] (MVP §16 L1143).
+
+`racks-assignment.v1` (JSON on the reliable channel; protobuf internally) [PROPOSED fields; [ARCH]
+content L1145]:
+
+| Field | Type | Notes |
+|---|---|---|
+| `schema_revision` | u16 | `1` |
+| `scope` | `{tenant_id, namespace_id}` | |
+| `assignment_generation` | decimal string | The infrastructure assignment generation of the rendered records (OD-TEL-20); monotonic in every namespace view |
+| `topology_generation` | decimal string | TOP generation the plan used |
+| `profile` | `production\|single-node-development` | Development has no successor |
+| `issued_at`, `valid_until` | RFC 3339 | Discovery validity; default `issued_at + 90 s`, refreshed every 30 s while healthy |
+| `racks[]` | `{site, rack_id, rack_ix, shards[], missing_expected[]}` | `rack_ix` indexes the topology dictionary |
+| `shards[].shard_id` | `hd_` + 26 base32 characters | Canonical SEAM-02 text form of the 16-byte `ShardId` (kind 0x00A2, §3.18) |
+| `shards[].installed_generation` | decimal string | Generation at which this shard's current owner was installed; datagrams must carry it |
+| `shards[].state` | `active\|draining\|empty\|unassigned` | |
+| `shards[].publisher` | `{publisher_id, node_id, endpoint:{url, cert_names[], alpn:"h3"}, session_issuer}` | Individually discoverable endpoint [ARCH] (MVP §16 L1193) |
+| `shards[].expected_producers[]` | `ProducerId` texts (`tp_…`) | Disjoint across shards |
+| `shards[].successors[]` | publisher endpoint refs, same rack | Permitted successors [ARCH] (MVP §16 L1145) |
+| `shards[].warm_mirror` | optional endpoint, `duplicate:true` | Never added to totals [ARCH] (MVP §16 L1143) |
+
+[PROPOSED] (OD-TEL-01, OD-TEL-20) The planner proposes; the management authority (nv-stx-agent management
+host with CP-023 over CP-019 in product scope) validates against current TOP membership and commits one record
+per `(site/rack, shard)` in SEAM-03's existing infrastructure family `0x11 TelemetryAssignment` (SEAM-03
+§3.4.5); publishers, collectors and management hosts receive each change over their reliable control
+connections. A namespace descriptor (`racks-assignment.v1`) is a scoped rendering of those records restricted
+to the racks and producers in that namespace's authorized view; its `assignment_generation` is the
+infrastructure assignment generation, so it is monotonic for every namespace. [ARCH] Desired telemetry
+assignments remain in the existing management authority (MVP §12 L824). [ARCH] Discovery alone grants no
+access (MVP §16 L1145). [ARCH] The console subscribes directly to every active advertised publisher needed for
+its authorized view, including several members within one rack, and combines their disjoint contributions
+(MVP §16 L1145).
+
+### 3.20 Internal frames: NVTB fast batches and NVTC reliable checkpoints
+
+All binary frames are big-endian, carry a magic and version, and are defined once in
+`schemas/telemetry/telemetry-frames.v1.layout.md` with golden fixtures [PROPOSED]. Common blocks:
+
+**ProducerBlock** (64-byte header followed by `entry_count` entries):
+
+| Off | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 16 | `producer_id` | |
+| 16 | 4 | `boot_seq` | |
+| 20 | 4 | `boot_nonce` | |
+| 24 | 8 | `sample_seq` | Fast: per-tick; checkpoint: per-second `checkpoint_seq` |
+| 32 | 8 | `interval_start_wall_ns` | i64; `i64::MIN` unknown |
+| 40 | 8 | `interval_end_wall_ns` | |
+| 48 | 4 | `interval_len_us` | Producer monotonic length |
+| 52 | 4 | `clock_uncert_us` | `0xFFFFFFFF` unqualified |
+| 56 | 1 | `coverage` | 0 complete, 1 partial, 2 empty, 3 sparse-complete (unlisted keys sampled and unchanged) |
+| 57 | 1 | `clock_state` | `ClockState` discriminant (§3.18; 0 invalid) |
+| 58 | 2 | `entry_count` | |
+| 60 | 1 | `flags` | bit0 ambiguous attribution (topology moved within interval), bit1 mirror duplicate, bit2 reset seen, bit3 slower-than-30 Hz fields present, bit4 missed ticks before this sample |
+| 61 | 1 | `missed_ticks` | Saturating count since the previous sample |
+| 62 | 2 | reserved | 0 |
+
+**Entry** (32 bytes): `key: CounterKey (8)`, `kind: u8` (0 counter start/end pair, 1 counter end + delta, 2
+gauge, 3 sub-transfer progress, 4 histogram bucket), `unit: u8` (0 bytes, 1 count, 2 ns, 3 ppm), `aux:
+u16` (histogram bucket index or gauge scale), `reserved: u32`, `v1: u64` (end value / gauge value /
+cumulative bucket count), `v2: u64` (start value / delta / 0).
+
+**NVTB** fast batch, collector → publisher (QUIC datagrams over service-identity mTLS between BlueFields on
+SEAM-12 listener `lb.telemetry.ingest`; `AF_UNIX` seqpacket `lb.telemetry.local` on the same card)
+[PROPOSED transport, OD-TEL-07, aligned with SEAM-12 OD-NET-07]:
+
+| Off | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `NVTB` |
+| 4 | 1 | version `1` |
+| 5 | 1 | flags (bit0 mirror copy, bit1 last subset of tick) |
+| 6 | 2 | header_len (`88`) |
+| 8 | 16 | collector producer ID |
+| 24 | 4 | collector boot_seq |
+| 28 | 4 | collector boot_nonce |
+| 32 | 8 | batch_seq |
+| 40 | 16 | shard_id (SEAM-02 kind 0x00A2 bytes, OD-TEL-20) |
+| 56 | 8 | installed assignment generation |
+| 64 | 8 | infrastructure topology revision |
+| 72 | 8 | tick_wall_ns |
+| 80 | 2 | subset_index |
+| 82 | 2 | subset_count |
+| 84 | 2 | section_count |
+| 86 | 2 | reserved |
+
+Followed by `section_count` sections: `tenant_id[16]`, `namespace_id[16]` (both zero = system scope),
+`block_count: u16`, `reserved[6]`, then producer blocks. A publisher accepts a batch only if the
+collector's producers belong to the installed shard and `installed generation` matches; otherwise it
+drops and counts it (`nvstx_rack_batches_rejected_total{reason}`) [ARCH] (MVP §16 L1147). [ARCH] A
+producer sends each fast batch once to its assigned publisher; warm-mirror copies count in the budget and
+carry the mirror flag (MVP §16 L1143). [ARCH] Internal fast batches are namespace-authenticated (MVP §16
+L1193). [PROPOSED] The mTLS peer identity (or `SO_PEERCRED` on `lb.telemetry.local`) authenticates the
+collector's admitted service identity (SEAM-13); a section is accepted only if that identity's admission
+result covers the section's namespace on that node and every producer in the section is in that namespace's
+installed descriptor for this shard. Any other section is dropped and counted (`reason = scope`), never
+relabelled into another namespace or into system scope (CT-TEL-54).
+
+**NVTC** reliable checkpoint, collector → baseline service (length-prefixed records over TCP with TLS 1.3
+mTLS, ALPN `nvtel-ckpt/1`, on SEAM-12 listener `cp020.telemetry.checkpoint` (0x0004; named `agent.telemetry.checkpoint` before 31 Oct 2026); sections are namespace-
+authenticated as for NVTB) [PROPOSED, aligned with SEAM-12 OD-NET-07 and OD-NET-08]: header as NVTB but magic `NVTC`, `checkpoint_seq` instead of `batch_seq`,
+no shard fields, plus `interval_start_wall_ns`, `interval_end_wall_ns`, `interval_len_us`,
+`clock_uncert_us`; sections carry **complete** cumulative counters (coverage never sparse), gauges and
+histogram buckets for the one-second interval. The baseline service replies `NVTA {collector_id,
+boot_seq, boot_nonce, acked_checkpoint_seq}`.
+
+| Rule | Tag |
+|---|---|
+| Producers send an independent reliable one-second checkpoint with actual interval bounds, epoch and sequence and keep a bounded acknowledged/replay window | [ARCH] (MVP §16 L1163) |
+| Replay window: last 60 unacknowledged checkpoints; beyond it the baseline records an explicit producer gap | [PROPOSED] |
+| Checkpoints never route through a fast publisher; the baseline's failover placement avoids sole dependency on any one fast publisher | [ARCH] (MVP §16 L1151) |
+| An unavailable producer makes its baseline contribution incomplete (listed in `coverage.missing`); reliable transport never invents its measurements | [ARCH] (MVP §16 L1163) |
+| Topology/assignment updates are reliable versioned deltas; a full inventory is never resent per fast frame | [ARCH] (MVP §16 L1169) |
+
+### 3.21 Reliable 1 Hz channel: baseline, snapshot, SSE, cursors
+
+[ARCH] Provisional read-only endpoints `GET /v1/namespaces/{id}/observability/racks/snapshot` and
+`GET /v1/namespaces/{id}/observability/racks/stream` (Server-Sent Events over authenticated HTTPS); SSE
+supplies event IDs and reconnect; nv-stx defines scope, retained replay and reset behaviour; no
+credentials in URLs (MVP §16 L1157); `S/observability/racks` for permitted physical inventory/health
+(ADMIN §9.3 L304).
+
+**Baseline service** [ARCH content MVP §16 L1151-L1163; [PROPOSED] mechanism]: holds the active lease
+(MD record, renewed every 5 s, expiry 15 s; no new consensus service), consumes NVTC from every collector,
+and for each subscribed namespace view closes one-second interval `k` at `interval_end + 400 ms`
+(collection deadline, no cluster-wide barrier). Late producers are listed `missing` for that update and
+repair cumulative state in a later one; old counters are never relabelled current [ARCH] (MVP §16 L1163,
+L1179). Replay ring per subscribed scope: capped at 60 s **and** 4 MiB by default, advertising the actual
+retained interval [ARCH] cap by bytes and 60 s (MVP §16 L1169); 4 MiB [PROPOSED].
+
+**Snapshot** `racks-snapshot.v1` [PROPOSED shape]:
+
+```json
+{"schema":"nvstx.racks.snapshot.v1","scope":{"tenant_id":"tn_...","namespace_id":"ns_..."},
+ "baseline_epoch":"9f2c...","cursor":"c1.AAAA...","generated_at":"2026-10-31T03:12:46Z",
+ "clock":{"state":"qualified","uncertainty_ms":2},
+ "retained":{"seconds":60,"from_seq":"1201","to_seq":"1260"},
+ "topology":{"revision":"14","generation":"7","sites":[...],
+   "racks":[{"ix":0,"rack_id":"rk_...","site":"lab","display":"rack-01"}],
+   "nodes":[{"ix":0,"node_id":"nd_...","rack_ix":0,"roles":["lb","storage"],"state":"ready"}]},
+ "dictionary":{"revision":"3","measures":[{"ix":1,"name":"relay_pressure","unit":"ppm"}]},
+ "assignment":{ "...": "racks-assignment.v1" },
+ "view":{"seq":"1260","interval":{"start":"...","end":"...","len_ms":1000},
+   "coverage":{"expected":12,"reporting":11,"missing":["<producer_id>"]},
+   "edges":[{"src":0,"dst":1,"class":"encoded_chunk_fetch","purpose":"foreground","transport":"rdma_nixl",
+             "basis":"payload","bytes_per_s":"1234567","cumulative":"98765432","measured":true,
+             "completeness":"complete"}],
+   "local_execution":[{"rack":0,"bytes_per_s":"..."}],
+   "hardware":[{"link":"...","basis":"link","state":"unavailable","reason":"no_supported_integration"}]},
+ "placement":{"revision":"88","as_of":"...","state":"reconciling","racks":[...]},
+ "publishers":[{"publisher_id":"...","state":"active","coverage":"...","age_ms":40}]}
+```
+
+[ARCH] The snapshot captures the baseline publisher's scoped view, assignment descriptor and reliable
+cursor at one logical boundary; components keep their own as-of times; it is not an atomic
+storage-cluster snapshot (MVP §16 L1175).
+
+**SSE stream** `racks-stream.v1` [PROPOSED event types; [ARCH] obligations as cited]:
+
+| `event:` | `data:` JSON | When | Basis |
+|---|---|---|---|
+| `hello` | `{schema, baseline_epoch, scope, retained, period_ms:1000}` | First event of every connection | [PROPOSED] |
+| `baseline` | Complete one-second view (same shape as `view`) | Every second in healthy operation | [ARCH] complete update every second (MVP §16 L1159) |
+| `baseline-delta` | `{base_seq, seq, changes[]}` reconstructing the complete view | Instead of `baseline` when the complete view exceeds 256 KiB; a complete `baseline` at least every 10 s | [ARCH] versioned snapshot/delta allowed (MVP §16 L1159); thresholds [PROPOSED] |
+| `assignment` | Full `racks-assignment.v1` | On change | [ARCH] (MVP §16 L1155) |
+| `topology` | Dictionary/topology revision delta | On change, promptly | [ARCH] prompt topology/reset/critical health (MVP §16 L1159) |
+| `placement` | Placement view (§3.26) | On revision | [ARCH] (MVP §16 L1123) |
+| `health` | Critical health change | Promptly | [ARCH] (MVP §16 L1159) |
+| `publisher` | Per-publisher status (§3.27) | Every second | [ARCH] (MVP §16 L1105) |
+| `edge-removed` | `{key, reason: idle\|stale\|removed}` | When an edge leaves the active set | [ARCH] explicit removal changes (MVP §16 L1137) |
+| `gap` | `{from_seq, to_seq, reason}` | Missing updates that cannot be replayed | [ARCH] (MVP §16 L1177) |
+| `reset` | `{reason, new_baseline_epoch, snapshot_required:true}` | Expired/mismatched/unavailable cursor, baseline replaced | [ARCH] (MVP §16 L1175) |
+| comment `: ka` | - | Every 15 s without events | [PROPOSED] |
+
+**Cursor** (SSE `id:`): `c1.` + base64url(`baseline_epoch: u64 ‖ seq: u64 ‖ scope_tag: 8 bytes`),
+`scope_tag` = first 8 bytes of HMAC-SHA-256(baseline key, tenant ‖ namespace ‖ epoch) [PROPOSED]. It
+detects mismatch only; scope is revalidated from the caller's credential on every connection and a cursor
+is never authorization [ARCH] (MVP §16 L1175).
+
+| Rule | Tag |
+|---|---|
+| Within one baseline epoch, replay is ordered and at least once; clients deduplicate by `seq` before applying versioned updates | [ARCH] (MVP §16 L1175) |
+| An expired, mismatched or unavailable cursor produces `reset` (or `gap`) and requires a new snapshot before further deltas | [ARCH] (MVP §16 L1175) |
+| A resumed stream may arrive through any healthy management endpoint without sticky sessions; a predecessor's in-memory ring is never claimed to survive | [ARCH] (MVP §16 L1175) |
+| Each reliable update is flushed promptly; HTTP/proxy buffering, timeouts and reconnect are qualified (`Cache-Control: no-store`, `X-Accel-Buffering: no` equivalents, no compression buffering) | [ARCH] flush and qualify (MVP §16 L1177); headers [PROPOSED] |
+| A reliable update is never silently discarded while claiming uninterrupted delivery; slow consumers get bounded replay or `gap`/`reset` | [ARCH] (MVP §16 L1159, L1177) |
+| Historical replay is a catch-up phase and is never animated as live samples; baseline history is never silently coalesced away | [ARCH] (MVP §16 L1177) |
+| "Reliable" is ordered retransmitted delivery over a healthy connection plus replay/snapshot recovery, not a one-second deadline through a partition | [ARCH] (MVP §16 L1159) |
+| Reconnect backoff: exponential with full jitter, 0.5 s to 30 s | [ARCH] bounded backoff (MVP §16 L1173); numbers [PROPOSED] |
+| Durable audit/export keep their own persistence rules; this stream is not their archive | [ARCH] (MVP §16 L1159) |
+| The 1 Hz replay/reset schema, the 30 Hz schema, session authorization/expiry/revocation, producer assignments and coverage are documented; telemetry configuration stays on the reliable management API and display controls are client-side | [ARCH] (ADMIN §9.3 L304) |
+| Telemetry discovery (snapshot, SSE, assignment, session tickets) uses only public documented API actions, with no private console or undocumented shell dependency | [ARCH] (MVP §18 L1346; ADMIN §8 L254) |
+
+### 3.22 Best-effort 30 Hz channel: endpoints, tickets, sessions and NVTF datagrams
+
+[ARCH] Each rack-local LB's browser-facing 30 Hz stream uses WebTransport over HTTP/3 with QUIC DATAGRAM,
+concurrently with the reliable HTTPS/SSE channel; the console opens multiple authorized sessions to the
+advertised publisher endpoints and merges locally; the baseline service never relays fast payloads (MVP
+§16 L1187). No unauthenticated raw-UDP feed: WebTransport with verified unreliable-datagram support,
+authenticated namespace authorization, origin validation, bounded sessions and prompt revocation (MVP §16
+L1189). The TCP-mode HAProxy cannot carry these flows; prefer direct, individually discoverable endpoints
+on the rack-local LB BlueFields with matching certificates; any UDP/QUIC-aware frontend must keep
+connection-ID continuity to the assigned publisher, which is not an S3 sticky session (MVP §16 L1193).
+QUIC DATAGRAM supplies unreliable, encrypted, congestion-controlled datagrams and WebTransport supplies both
+reliable and unreliable transport (CHECK §External Anchor Table L224; MVP §16 L1187).
+
+**Listeners.** Names, ports, planes, interface binding and firewall rules belong to the SEAM-12 listener
+registry; this table states only what TEL carries on each [PROPOSED use; registry rows are SEAM-12's]:
+
+| SEAM-12 listener | Service | Protocol | Clients | TEL payload |
+|---|---|---|---|---|
+| `lb.telemetry.wt` (0x0013) | CP-020 publisher on nv-stx-lb | UDP, QUIC + HTTP/3 + WebTransport, `h3` | Browser console, `nv-stxctl` | Session hello/refresh on a bidirectional stream; NVTF datagrams |
+| `lb.telemetry.ingest` (0x0014) | CP-020 publisher on nv-stx-lb | UDP, QUIC datagrams, mTLS, `nvtel/1` | Collectors on other nodes of the same rack | NVTB |
+| `lb.telemetry.local` (0x0015) | CP-020 publisher on nv-stx-lb | `AF_UNIX` seqpacket | Collectors on the same card | NVTB |
+| `cp020.telemetry.checkpoint` (0x0004; named `agent.telemetry.checkpoint` before 31 Oct 2026) | `nv-stx-provider@cp-020` in its baseline role on `TelemetryBaseline` nodes, never nv-stx-agent | TCP, TLS 1.3 mTLS, `nvtel-ckpt/1` | Collectors | NVTC, NVTA |
+| `agent.mgmt.cluster` (0x0007) | nv-stx-agent management host, cluster authority (SEAM-17 §3.1) | HTTPS (existing management API) | Console, `nv-stxctl` | `GET N/observability/racks/snapshot`, `/stream`, `S/observability/racks` and `POST N/observability/racks/sessions` (SEAM-17 §3.1: the accepting listener fixes the authority; these are cluster-authority routes). `agent.mgmt` (0x0001, node authority) carries none of them |
+| `tel.collector.local` (0x00A0) | `nv-stx-provider@cp-020` (node collector role) | `AF_UNIX` seqpacket (`cp020/collector.sock`) | In-process samplers of supervised data-service processes on the same node | Per-tick samples (§3.17) |
+| `tel.baseline.view` (0x00A1) | `nv-stx-provider@cp-020` (baseline role) | TCP, TLS 1.3 mTLS, `nvtel-view/1` | Management hosts (nv-stx-agent), which dial it | Scoped one-second view and assignment descriptor |
+
+**Fast-session ticket** `racks-session.v1` [PROPOSED; [ARCH] short-lived, namespace- and endpoint/shard-
+scoped, independent authorization and revocation at every publisher (MVP §16 L1145)]: issued by the
+management host after an authorization check (SEAM-14 action `mgmt:namespaces.observability.racks.read` on the
+namespace, plus `mgmt:namespaces.observability.racks.drilldown` for node views; names requested for SEAM-14
+`actions.v1.json`, §7) through a route such as `POST /v1/namespaces/{id}/observability/racks/sessions` on
+`agent.mgmt.cluster` (path for SEAM-17).
+
+| Field | Type | Notes |
+|---|---|---|
+| `ticket_id` | `TelemetrySessionTicketId` (SEAM-02 kind 0x00A4, 16 B) | Revocation handle |
+| `issuer` | `ServiceInstanceRef` + key ID | Management host identity (SEAM-13) |
+| `principal` | `PrincipalId` | |
+| `scope` | `NamespaceScope` | One namespace; no cross-namespace views [ARCH] (CONF §9 L345) |
+| `view` | `rack_rollup \| node_drilldown{racks[] ≤ 8}` | |
+| `publisher_id`, `endpoint_digest` | 16 B, 32 B | SHA-256 of URL + certificate names |
+| `shards[]` | ≤ 16 `ShardId` with `installed_generation` | |
+| `client_kind` | `browser{origin}` \| `native` | |
+| `not_before`, `expires` | i64 ns | Lifetime 300 s; refresh at 200 s |
+| `signature` | bytes | Issuer service key (algorithm per SEAM-13) |
+
+**Session protocol** (WebTransport session at the advertised `url`; this seam does not assume that browser
+WebTransport APIs can attach custom request headers (qualify the browser matrix in M0, OD-TEL-06), so
+credentials go on the first bidirectional stream, never in the URL, [ARCH] no credentials in URLs (MVP §16
+L1157)) [PROPOSED]:
+
+```mermaid
+sequenceDiagram
+  participant C as console / nv-stxctl
+  participant M as nv-stx-agent management host
+  participant P as CP-020 publisher (rack A)
+  C->>M: GET snapshot and GET stream (SSE) over authenticated HTTPS
+  M-->>C: snapshot with assignment (endpoints, shards, generations)
+  C->>M: POST .../racks/sessions {publisher_id, shards}
+  M->>M: authorize mgmt:namespaces.observability.racks.read on namespace
+  M-->>C: signed ticket (expires in 300 s)
+  C->>P: WebTransport CONNECT url (Origin header checked against namespace allowlist)
+  C->>P: bidi stream: {"type":"hello","ticket":"...","schemas":["nvtf.1"],"require_unreliable":true}
+  P->>P: verify signature, expiry, revocation list, endpoint digest, shard generations, then re-check the AUZ grant
+  P-->>C: {"type":"hello-ack","view_id":"...","max_datagram":1100,"period_us":33333,"publisher_boot":..}
+  loop every 33.333 ms
+    P--)C: QUIC DATAGRAM NVTF (sparse active entries, coverage per producer)
+  end
+  C->>P: {"type":"refresh","ticket":"..."} before expiry
+  P--xC: close(0x0103 revoked) within the revocation deadline when revoked
+```
+
+Close codes (WebTransport application error, u32) [PROPOSED]: `0x0101` ticket invalid, `0x0102` expired,
+`0x0103` revoked, `0x0104` scope denied, `0x0105` origin rejected, `0x0106` assignment superseded
+(reconnect to successor), `0x0107` publisher draining, `0x0108` session ceiling reached, `0x0109` schema
+unsupported, `0x010A` unreliable datagrams unavailable.
+
+| Rule | Tag |
+|---|---|
+| A session that cannot carry unreliable datagrams (for example an HTTP/2 fallback) is closed with `0x010A` and is never advertised as the fast channel; the client keeps the 1 Hz view and shows the fast channel unavailable | [ARCH] (MVP §16 L1189) |
+| A session that presents no valid `hello` ticket within 5 s of establishment is closed with `0x0101` before any datagram is sent to it (SEAM-12 OD-NET-22) | [PROPOSED] |
+| Revocation: publishers receive revocations over their reliable control connection; revoked sessions close within the configured deadline (default 10 s); authorization is rechecked on every ticket refresh | [ARCH] recheck and deadline (MVP §16 L1181); 10 s [PROPOSED] |
+| Snapshots, dictionaries, gap/reset notices and subscription control stay on reliable streams; only disposable current samples use datagrams | [ARCH] (MVP §16 L1189) |
+| Fast sessions bind to namespace/subscription authorization and installed shard assignments, not the baseline epoch | [ARCH] (MVP §16 L1175) |
+| QUIC is not assumed to lower CPU cost or latency, so the complete implementation is qualified; these streams never replace the S3 payload RDMA design | [ARCH] (MVP §16 L1187) |
+| The Origin allowlist lives in the namespace observability configuration; it is a separate API from S3 CORS and S3 CORS rules never admit a telemetry origin | [ARCH] separate API (AI-DATA-FACTORY-FEATURE-GAPS §3.18 L201); location [PROPOSED] |
+| `nv-stxctl` uses the same protocol with `client_kind = native` (no Origin); if its build lacks the QUIC stack it reports the fast channel unavailable | [ARCH] CLI consumer required in MVP (MVP §16 L1183); build option [PROPOSED] (OD-TEL-16) |
+
+**NVTF datagram** (publisher → console; header 120 bytes, then producer blocks of §3.20) [PROPOSED;
+[ARCH] contents MVP §16 L1111, L1161, L1191]:
+
+| Off | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | magic `NVTF` | |
+| 4 | 1 | version `1` | Unknown version: discard and count |
+| 5 | 1 | flags | bit0 last subset of frame, bit1 node drill-down view, bit2 publisher degraded, bit3 contains warm-mirror data (must be ignored for totals) |
+| 6 | 2 | header_len | `120` |
+| 8 | 8 | `view_id` | Scope binding from `hello-ack` |
+| 16 | 16 | `publisher_id` | SEAM-02 kind 0x00A1 bytes |
+| 32 | 4 | `publisher_boot_seq` | Publisher epoch |
+| 36 | 4 | `publisher_boot_nonce` | |
+| 40 | 8 | `frame_seq` | Per publisher and view |
+| 48 | 16 | `shard_id` | SEAM-02 kind 0x00A2 bytes (OD-TEL-20) |
+| 64 | 8 | `assignment_generation` | Must equal the shard's `installed_generation` |
+| 72 | 8 | `topology_revision` | Namespace view dictionary revision |
+| 80 | 8 | `dictionary_revision` | Measure dictionary revision |
+| 88 | 4 | `reporting_rack_ix` | Reporting rack, distinct from source/destination racks [ARCH] (MVP §16 L1149) |
+| 92 | 2 | `subset_index` | |
+| 94 | 2 | `subset_count` | 0 unknown |
+| 96 | 8 | `publish_wall_ns` | |
+| 104 | 4 | `publish_clock_uncert_us` | |
+| 108 | 2 | `producer_block_count` | |
+| 110 | 2 | `pub_rate_chz` | Measured publication rate over the last second, centi-hertz |
+| 112 | 8 | reserved | 0 |
+
+[PROPOSED] Default maximum datagram payload 1,100 bytes so a record fits the QUIC minimum 1,200-byte
+UDP payload after QUIC, HTTP/3 and WebTransport framing; larger only when the negotiated
+`max_datagram_frame_size` and the path MTU allow (qualify in M0). One frame tick may span several
+self-contained subsets; there is no frame-wide reassembly barrier and no IP fragmentation [ARCH] (MVP §16
+L1191). Each producer block carries its own interval start/end and cumulative pair, so a short-window rate
+never depends on the previous packet [ARCH] (MVP §16 L1191). A complete rack view is not assumed to fit
+one datagram [ARCH] (MVP §16 L1191).
+
+### 3.23 Client merge and rate rules
+
+These rules bind every consumer (nv-stxctl now, the graphical console later) and the baseline service.
+[ARCH] (MVP §16 L1133, L1149, L1179, L1191) unless marked.
+
+```rust
+// crates/nv-stx-telemetry/src/live/rate.rs   (pure; shared by baseline, nv-stxctl and test oracles)
+pub enum SampleVerdict {
+    Accept,
+    DuplicateOrOld,          // (producer, epoch, sample_seq) already applied, or older: discard
+    StaleAssignment,         // shard/generation not installed: discard, count
+    UnknownRevision,         // topology/dictionary/assignment revision unknown: queue bounded, then expire
+    Mirror,                  // warm-mirror data: never contributes to totals
+}
+pub enum RateOutcome {
+    Rate { bytes_per_s: u64, interval_ns: u64 },        // from the block's own start/end pair
+    GapAverage { bytes_per_s: u64, interval_ns: u64, missed: u32 }, // average over a longer interval
+    Reset,                                               // new boot_seq / reset_seen: start new series
+    Unavailable,                                         // no measurable basis; never zero
+}
+pub fn classify(installed: &AssignmentView, seen: &SeenTable, b: &BlockHeader, f: &FrameHeader) -> SampleVerdict;
+pub fn rate(prev: Option<&CounterPoint>, cur: &CounterPoint) -> RateOutcome;
+```
+
+| # | Rule |
+|---|---|
+| R1 | Correlate per producer and counter using scope, producer boot epoch, topology revision and measurement watermarks; validate the reporting publisher/shard against the installed assignment generation; a publisher frame sequence alone is insufficient |
+| R2 | A new `boot_seq` (or `reset_seen`) starts a new series; within a series a lower cumulative value is a reset, never a negative rate; no false spike, false zero or negative value after restart, wrap, duplicate, missing interval or reordering |
+| R3 | After a gap, a cumulative delta yields an average over the longer interval (`GapAverage`) and cannot reconstruct missing 33.333 ms peaks |
+| R4 | Rack edges are built from disjoint canonical producer contributions over compatible actual intervals, with coverage and clock uncertainty attached; contributions to one directed edge from several shards are merged once by producer/counter/epoch/interval; never overwritten by the last subtotal; never wait for a global synchronized frame |
+| R5 | Fast-channel and reliable-channel rates or byte counts are never added together; one-second averages are labelled separately from short-window rates |
+| R6 | A late baseline fills missing producers and repairs cumulative state without rolling back newer fast values |
+| R7 | When a shard loses fast updates, its newest valid samples are kept only until their age limit, then the reliable one-second average is shown with an explicit 1 Hz/degraded-fast indicator; a mixed-cadence aggregate is never labelled fully fresh 30 Hz |
+| R8 | Unknown topology/schema/assignment revisions wait in bounded queues (default 32 datagrams per publisher, 2 s) for reliable control or expire; reliable removals and assignment fencing stop delayed packets resurrecting deleted edges or old publishers' authority [PROPOSED bounds] |
+| R9 | If discovery validity or authorization expires, stop applying affected fast samples until reliable control is restored |
+| R10 | Losing the baseline service refreshes its cursor/snapshot and discovery without discarding still-authorized fresh samples from unrelated publishers |
+| R11 | Interpolation may improve presentation but never counts as a measured frame and never hides loss |
+| R12 | Achieved-rate indicators account for loss, queue expiry and missing coverage; a 30 Hz sender is not proof of 30 fresh complete frames per second at the console |
+| R13 | Display obligations of any rendering consumer (the later graphical console, and `nv-stxctl` where it animates): a presentation buffer of at most two frames with its added latency reported; parsing/aggregation never blocks drawing; unavailable or slower data labelled with sample times and reconnect gaps; background suspension shown as paused/degraded and resynchronized on resume, never claimed background frame rates. Paint budgets themselves stay with the M4 console design (OD-TEL-15) [ARCH] (MVP §16 L1183) |
+
+### 3.24 Freshness, lateness and quality reporting
+
+| Channel | Nominal period | Late | Stale | Latency target (qualified network) | Tag |
+|---|---|---|---|---|---|
+| Fast (per producer) | 1000/30 ms ≈ 33.333 ms | 3 expected intervals without a new sample | measurement age > 500 ms | interval end → console receipt p95 ≤ 100 ms, p99 ≤ 200 ms, reported with loss/coverage | [ARCH] proposed targets (MVP §16 L1161, L1167) |
+| Baseline (per producer contribution and per view) | 1 s | 2 missed expected updates | 5 s without fresh measurement | p95 interval end → receipt ≤ 1 s | [ARCH] (MVP §16 L1167) |
+
+```rust
+pub enum Freshness { Fresh, Late, Stale, Missing, Unavailable }  // Missing ≠ idle; Unavailable ≠ zero
+pub struct ChannelQuality {
+    pub achieved_rate_hz: f32, pub loss_ratio: f32, pub expired_frames: u32, pub coalesced_frames: u32,
+    pub age_p50_ms: Option<u32>, pub age_p95_ms: Option<u32>,   // None when clocks are unqualified
+    pub jitter_ms: f32, pub coverage: Coverage, pub reconnect: ReconnectState,
+}
+```
+
+[ARCH] Heartbeats prove connection liveness only; a publisher heartbeat does not prove every server in its
+shard is reporting; aggregate rack health identifies which producers lack fresh data (MVP §16 L1105,
+L1167). [ARCH] Source jitter, publication and arrival intervals and age are measured separately; 30 frames
+per second seconds behind reality is a failure (MVP §16 L1167). [ARCH] Every live-view frame carries schema
+version, scope, topology generation, measurement interval, observation source, completeness/freshness and
+publication time (MVP §16 L1111). [ARCH] The console distinguishes physical placement, measured traffic
+and scheduling estimates (MVP §16 L1111). [ARCH] Source sampling/encoding and wire delivery are qualified
+separately from 30 FPS foreground rendering, and achieved fast rate and loss are exposed alongside age with
+baseline age kept separate (MVP §18 L1314).
+
+### 3.25 Publisher failure, takeover and rack moves
+
+```mermaid
+sequenceDiagram
+  participant P1 as publisher A1 (fails)
+  participant PL as planner (baseline role)
+  participant MA as management authority
+  participant P2 as successor A3 (same rack)
+  participant CL as collectors in rack A
+  participant C as console
+  P1--xCL: stops, in-flight datagrams lost
+  Note over C: shard S late after 3 intervals, stale after 500 ms → 1 Hz + degraded indicator (R7)
+  PL->>PL: TOP reports A1 failed/draining (membership event, not a sample)
+  PL->>MA: propose descriptor G+1: shard S (same ShardId) owner A3, installed_generation G+1
+  MA->>MA: validate against current membership, commit (MD) + outbox event
+  MA-->>P2: install assignment G+1 (reliable control)
+  MA-->>CL: redirect: send S producers to A3 under G+1
+  MA-->>C: SSE event "assignment" (G+1)
+  CL->>P2: NVTB under installed generation G+1, producer epochs and sequences unchanged
+  C->>P2: new session (ticket for A3, shard S, G+1)
+  P2--)C: NVTF with assignment_generation G+1
+  Note over C: datagrams for S with generation G are rejected (StaleAssignment)
+```
+
+| Rule | Tag |
+|---|---|
+| On failure or drain, publish the replacement assignment and generation through reliable control, then redirect producers and console subscriptions to the designated same-rack successor | [ARCH] (MVP §16 L1147) |
+| A replacement's payload is accepted only under the installed assignment; old-generation packets and overlapping mirrors cannot contribute again | [ARCH] (MVP §16 L1147) |
+| A replacement publisher uses its own epoch and does not reset unrelated rack sessions or the baseline stream; a failed rack publisher resets only its own coverage | [ARCH] (MVP §16 L1175, L1193) |
+| If the assignment authority or all publishers in a rack are unavailable, fast coverage for that rack is marked incomplete and the one-second baseline is used where its sources are reachable; no new owner is improvised and healthy racks are not blocked | [ARCH] (MVP §16 L1147) |
+| A whole-rack loss removes those measurements rather than creating zero traffic | [ARCH] (MVP §16 L1147) |
+| Rack moves split/fence measurements at the topology/assignment boundary; samples are tagged with source and destination topology generations at measurement time; an interval that cannot be split carries `ambiguous attribution`; history is never rewritten into the new rack and locality is never inferred from an unvalidated label | [ARCH] (MVP §16 L1135, L1147) |
+| Collector/fan-out work and local shard takeover are included in each rack pool's surviving-capacity budget | [ARCH] (MVP §12 L824; MVP §16 L1173) |
+| Baseline service failover: the standby acquires the MD lease, starts a new `BaselineEpoch`, rebuilds views from producer replay windows, and every stream reconnect receives `reset` + snapshot | [ARCH] reset on unavailable cursor (MVP §16 L1175); lease mechanism [PROPOSED] |
+
+### 3.26 Placement and protection view
+
+[ARCH] (MVP §16 L1115-L1123) The reliable channel carries rack topology and service placement (sites/racks,
+node roles, storage mounts/media, LB pool membership, ready/draining state, configured fabric/power
+dependencies) and data protection placement (per-rack stored physical bytes, capacity/reserve, replica
+and data/parity fragment counts, under-protected bytes/stripes, metadata/PD placement, repair/rebalance
+progress, surviving ingress capacity). Aggregates are maintained from committed allocation/publication/
+reclamation/migration events plus periodic reconciliation against namespace-private authoritative
+metadata and physical inventory, never by scanning manifests per refresh; committed protected data is
+distinguished from staging, temporary migration copies and reclaimable bytes; deduplicated logical bytes
+are never summed as physical rack usage; placement revisions carry an as-of time and incomplete or
+reconciling totals are marked; placement and traffic samples collected from many nodes are not a single
+atomic cluster snapshot.
+
+Live-view panels and where each is carried [ARCH] contents (MVP §16 L1115-L1119); [PROPOSED] field mapping:
+
+| Panel | Contents | Carried in | Source |
+|---|---|---|---|
+| Rack topology and service placement | Sites/racks, node roles, storage mounts/media, LB pool membership, ready/draining state, configured fabric/power dependencies | Reliable `topology` and `placement` events | MVP §16 L1115 |
+| Data protection placement | Per-rack stored physical bytes, capacity/reserve, replica and data/parity fragment counts, under-protected bytes/stripes, metadata/PD placement, repair/rebalance progress, surviving ingress capacity | Reliable `placement` record (below) | MVP §16 L1116 |
+| Within-rack traffic | Directed local node/role flows and rack aggregates, completed payload bytes/s, transfer rate, transform/relay pressure, measured local-link health | `view.edges` with `src = dst` (reliable); NVTF entries (fast); named measures at `basis_level = 2` | MVP §16 L1117 |
+| Between-rack traffic | Directed rack-pair bytes/s by traffic class/transport, link capacity/utilization where measurable, RTT/queue/congestion/error indicators, unknown/unattributed traffic | `view.edges` and `view.hardware` (reliable); NVTF entries (fast) | MVP §16 L1118 |
+| Client and external edges | HTTPS ingress/egress, direct client RDMA, HAProxy forwarding, backup/export traffic, marked `External` or `UnknownTopology` unless trusted inventory identifies the remote rack | Edges with `Endpoint::External` / `Endpoint::UnknownTopology` | MVP §16 L1119 |
+
+[PROPOSED] The baseline role is a non-mandatory MD outbox consumer of placement-relevant event classes
+(`object.committed`, `object.version-deleted`, `routing.invalidate`, reclamation and migration events,
+SEAM-03 §3.6.6) and of TOP inventory events; reconciliation jobs run at most hourly per namespace through
+the CP-019 broker under a snapshot lease. Placement record: `{revision, as_of, state: exact | reconciling
+| incomplete, racks: [{rack_ix, committed_physical_bytes, staging_bytes, migration_bytes,
+reclaimable_bytes, capacity_bytes, reserve_bytes, replicas, data_fragments, parity_fragments,
+underprotected_bytes, underprotected_stripes, repair_progress_ratio}], metadata: [{rack_ix, tikv_voters,
+pd_members}], surviving_ingress_bytes_per_second}`. Namespace views include only that namespace's
+placement and permitted topology [ARCH] (MVP §16 L1181).
+
+### 3.27 Self-observability of the telemetry system
+
+[ARCH] Each rack publisher exposes assigned/observed producer counts, shard/assignment generation, sample
+coverage and age, datagram publication rate, dropped/expired batches, subscribers, queue bytes,
+CPU/memory, egress and takeover time; the console reports received rate/loss and reconnect state per
+publisher alongside baseline freshness (MVP §16 L1105). [PROPOSED] names (scope `sys`; per-namespace
+coverage fields additionally appear in that namespace's `publisher` SSE event):
+
+`nvstx_rack_assigned_producers`, `nvstx_rack_observed_producers`, `nvstx_rack_assignment_generation`,
+`nvstx_rack_coverage_ratio`, `nvstx_rack_sample_age_seconds` (age_v1), `nvstx_rack_sample_jitter_seconds`,
+`nvstx_rack_datagrams_published_total`, `nvstx_rack_batches_rejected_total{reason}`,
+`nvstx_rack_frames_expired_total`, `nvstx_rack_subscribers`, `nvstx_rack_queue_bytes`,
+`nvstx_rack_egress_bytes_total`, `nvstx_rack_takeover_duration_seconds`,
+`nvstx_rack_baseline_lag_seconds`, `nvstx_rack_baseline_missing_producers`,
+`nvstx_rack_replay_ring_bytes`, `nvstx_rack_replay_ring_seconds`, `nvstx_rack_sessions_rejected_total{reason}`,
+`nvstx_rack_revocation_lag_seconds`, plus `nvstx_core_cpu_seconds_total` and `nvstx_core_memory_bytes`
+for the CP-020 processes. [ARCH] Source/publisher drops, baseline lag, fast loss/jitter and resource usage
+are reported independently (MVP §16 L1177).
+
+### 3.28 Vendor sources and adapters
+
+[ARCH] Selected DTS/Telemetry Exporter, Flow Inspector and external fabric adapters feed CP-006/CP-020
+through versioned NVIDIA integration profiles, preserving source timestamps, actual cadence, gaps,
+counter identity and trusted scope mapping; vendor metrics never establish a 30 Hz source rate or
+acknowledge protected audit/reliable delivery; host/security observations with unknown tenant attribution
+remain system-only (MVP §16 L1107; NVI §2 NVI-06 L53-L55; CPD §4 L180). Adapter lifecycle and resource
+ownership are SEAM-26.
+
+```rust
+/// Implemented by SEAM-26 adapters (DTS, Flow Inspector, fabric) and by CP-015 for DOCA/NIC counters.
+pub struct VendorObservation {
+    pub source: VendorSourceRef,          // integration descriptor, device/rack provenance
+    pub counter: VendorCounterId,         // stable identity; mapped to a metric or CounterKey by profile
+    pub source_time: WallTime,            // vendor timestamp, not arrival time
+    pub declared_cadence_ms: u32, pub measured_cadence_ms: u32,
+    pub gap: Option<GapInfo>, pub reset: bool,
+    pub scope: ScopeMapping,              // Trusted(TelemetryScope) | Unknown => System only
+    pub provenance: Provenance,           // VendorReported{integration} | DeviceAttested | ...
+    pub value: ObservationValue,
+}
+```
+
+| Rule | Tag |
+|---|---|
+| Slower measurements are reported as slower; 30 Hz evidence is never manufactured by repeating a one-second sample | [ARCH] (NVI §2 NVI-06 L55) |
+| Duplicate counter accounting and high-cardinality leaks are prevented when merging vendor telemetry; a Prometheus scrape is not a durable audit acknowledgment | [ARCH] (NVI §2 NVI-06 L55) |
+| Security signals are deduplicated, stale/replayed events rejected; tenant association requires a trusted binding, never a process name, IP or log field | [ARCH] (NVI §3 L128; NVI §2 NVI-03 L35) |
+| A hardware field advertised as 30 Hz must have a verified 30 Hz source update rate | [ARCH] (MVP §16 L1165) |
+| GPU/switch metrics need supported integrations and declared cadence, never an assumed 30 Hz source | [ARCH] (MVP §19 L1400) |
+| Inspection coverage is reported separately for HTTP control, HTTPS plaintext, RDMA payload, local IPC and host-memory observations | [ARCH] (NVI §5 L154; ADMIN §9.7 L364) |
+| A tenant sees filtered coverage/status for its own service only, never another tenant's object names, traffic identity or inspection records | [ARCH] (NVI §3 L136) |
+| Flow Inspector capture defaults to metadata/counters; payload capture needs the configured data-access policy and a protected destination; its visibility neither identifies a tenant, decrypts TLS nor proves RDMA coverage | [ARCH] (NVI §2 NVI-07 L61) |
+| `SecuritySignalSource` observations are sensitive scoped data, never principals, roles or grants, and are not tenant-visible merely because they originated on shared hardware | [ARCH] (MKT §9 L448, L454) |
+| Existing vendor collectors (for example the DOCA Telemetry Service pod already running on the fsp01 card) stay in the declared platform baseline and are not silently disabled | [ARCH] (NVI §2 NVI-06 L55); fsp01 fact (brief §6) |
+| Each selected NVIDIA integration is qualified for scoped/stale security signals, real telemetry cadence and trusted-time behaviour; announced interfaces are never reported implemented or qualified | [ARCH] (MVP §18 L1360) |
+| A profile is enabled only with explicit resource ownership and truthful TLS/RDMA/telemetry coverage | [ARCH] (MVP §23 L1740) |
+| `PlatformLifecycleAdapter` joins readiness/drain/recovery to the existing controller; `ClockQualitySource` and the telemetry/transport contracts supply bounded observations; `TelemetrySource`/`ExportSink` translate vendor streams through selected provider profiles while CP-006/CP-020 own export/aggregation | [ARCH] (MVP §20 L1540; MKT §9 L451; COV §5 L143) |
+| `SecuritySignalSource`/`RuntimePolicyAdvisor` observations may support only an additional denial or an authorized containment proposal; they never issue identities, roles, namespace grants or key releases, and containment needs a separate authorized management action | [ARCH] (CPD §4 L178; NVI §2 NVI-01 L23; COV §6 L182) |
+| Optional observability may degrade, with visible gaps | [ARCH] (NVI §4 L148) |
+| Vendor containers and collectors stay outside the empty-core resident budget; a service the OEM image already runs is preserved and identified in footprint/coexistence measurements; physical BF3/BF4 tests cover stale observations and namespace-sensitive logs | [ARCH] (CPD §4 L183) |
+| Adapter order: inventory/compatibility and ownership contracts; DTS plus device-admission observations; a selected lifecycle/network profile; accelerator coexistence and scoped containment; then security and AI adapters | [ARCH] (NVI §6 L166) |
+| Provider TLS inspection, DMA introspection and content-rich telemetry are metadata-only/pass-through, an owner-admitted protected inspector with composite evidence, or declared incompatible with the confidential layer; protected memory/IOMMU isolation is never weakened for introspection; HTTPS inspection does not cover RDMA payloads, which need their own visibility and fencing contract | [ARCH] (NVI §5 L160; CONF §9.1 L351-L353) |
+| For the NIXL OBJ `accelerated=true` profile, unavailable acceleration is a hard error, not an HTTP fallback; a permitted standard-S3 alternative is explicitly selected, reported in telemetry and never satisfies an accelerated-path claim | [ARCH] (NVI §2 NVI-13 L97) |
+| Future AI workstreams (ADC-003/007/008) consume selected topology, telemetry and fleet/lifecycle profiles; none is a core dependency | [ARCH] (FUTURE-AI-DATA-CENTER-PLAN §1 L23) |
+
+### 3.29 Export (CP-006): OTLP profile, Prometheus mapping, sinks, alerts and bundles
+
+[ARCH] CP-006 provides scoped adapters with an initial qualified OTLP export profile and a published
+Prometheus mapping; destination authentication, batching, retries and formatting stay outside request
+handlers; sink outages and reconnects stay bounded; sensitive fields and metric cardinality follow
+namespace policy (CPD §3 L127-L129). Use bounded disk spools and resumable export when collectors are
+unavailable (MVP §16 L1195). Long-term history uses the authorized export path (MVP §16 L1169).
+
+| Item | Contract | Tag |
+|---|---|---|
+| Sink configuration | `S/observability/config`, `N/observability/config` and export/sink resources (routes SEAM-17); one sink is bound to exactly one scope; secrets are references only; namespace-owned telemetry settings use the shared schema engine on their canonical resource, never a second configuration database | [ARCH] routes (ADMIN §9.3 L303); secrets as references (ADMIN §5.1 L188); schema engine (MKT §9 L312; PCFG §3 L60) |
+| OTLP profile v1 | OTLP over HTTPS (protobuf), TLS 1.3; metrics with cumulative temporality and `start_time` = producer epoch start (resets visible); resource attributes `service.name`, `service.instance.id` = producer ID, `nvstx.scope`; logs and spans mapped field by field from §3.4/§3.13 | [ARCH] OTLP (CPD §3 L127); details [PROPOSED]; temporality/reset/overlap concerns (CHECK §External Anchor Table L226) |
+| Prometheus mapping | `prometheus-mapping.v1.yaml`: names unchanged (already Prometheus form), `_total` counters, histogram `_bucket/_sum/_count`; served by the scoped `/metrics` route of the management host in text exposition format for that scope only | [ARCH] mapping published (CPD §3 L127); route (ADMIN §9.3 L303); format [PROPOSED] |
+| Spool | Per sink, bounded bytes (default 64 MiB per node, 4 MiB per namespace sink), oldest-first drop for P1/P3/P4 with a counted gap; P2 audit is never dropped (cursor-based, R1 stays until acknowledged) | [ARCH] audit never discarded (CPD §3 L129); numbers [PROPOSED] |
+| Reconnect | Exponential backoff with jitter, 1 s to 5 min | [ARCH] bounded (CPD §3 L129); numbers [PROPOSED] |
+| Alerts | Rule sets per scope; built-in rules: `IngressFailureReserveLow` (before a tier or rack pool exhausts its qualified failure reserve), `BackupRpoExceeded`, `UnderProtectedData`, `AuditReserveLow`, `AuditExportLag`, `TelemetryCoverageIncomplete`, `ClockUnqualified`, `KmsQuorumAtRisk`, `AdmissionExpiring` | [ARCH] reserve alert (MVP §16 L1101); RPO alert or throttle (MVP §14 L1009); others [PROPOSED] |
+| Support bundles | Scoped, bounded, secrets removed; contents listed in a manifest with sensitivity class per file; customer data only under explicit namespace scope | [ARCH] (MVP §16 L1091; CPD §6 L267; ADMIN §9.3 L303) |
+| Bucket access-log package (FF-024) | Owner-controlled export; mandatory CP-006 audit remains independent | [ARCH] (FPC §7 L139; FUTURE-FEATURES FF-024 L200) |
+| Export jobs | Asynchronous operations return stable resource IDs, request/audit IDs, progress and explicit terminal results | [ARCH] (MKT §9 L302; ADMIN §3 L101) |
+
+### 3.30 Observations, footprint and health reporting
+
+[ARCH] Unknown, stale, unsupported and unqualified remain distinct from absent or healthy; live state
+carries its source, observation time and freshness and never triggers unrequested discovery (ADMIN §9.7
+L360). [PROPOSED] generic wrapper (`observation.v1.schema.json`):
+
+```rust
+pub struct Observation<T> {
+    pub value: ObservedValue<T>,          // Known(T) | Unknown | Unavailable{reason} | Unsupported | Unqualified
+    pub source: SourceRef,                // node/service/adapter that measured it
+    pub observed_at: WallTime,
+    pub freshness: Freshness,
+    pub provenance: Provenance,
+    pub basis: ValueBasis,                // Measured | Estimated | SchedulingEstimate | Target
+}
+#[non_exhaustive]
+pub enum Provenance {                     // MVP §3 L262 and CONF §9 L347 classes, kept separate
+    HardwareMeasured, DeviceAttested, TrustedServiceMeasured,
+    AdministratorAuthorized, RuntimeObserved, VendorReported { integration: IntegrationId },
+}
+```
+
+**Footprint report** (`footprint-report.v1.schema.json`) exposed through node inventory, `/v1/system/config`,
+`/v1/health`, `/v1/readiness` and `/v1/operations` [ARCH] (ADMIN §1.2 L52; COV §3 L85):
+
+| Field | Unit | Notes |
+|---|---|---|
+| `core_version`, `build`, `platform`, `activation`, `profile` | - | |
+| `installed_delta_bytes` | bytes | Uncompressed incremental installed bytes |
+| `rss_bytes`, `pss_bytes`, `cgroup_bytes` (incl. file cache), `anon_bytes`, `file_bytes`, peaks | bytes | |
+| `cpu_seconds`, `cpu_ratio_of_one_core` | s, ratio | CPU-seconds divided by elapsed seconds, not percentage of all cores [ARCH] (MVP §3 L198) |
+| `wakeups_per_second` | 1/s | |
+| `write_bytes`, `network_bytes` | bytes | Attributed, including management polling [ARCH] (ADMIN §1.2 L52) |
+| `state_bytes`, `log_bytes`, `audit_bytes`, `package_cache_bytes` | bytes | Against configured limits |
+| `interval`, `instrumentation`, `observed_state` | - | Measurements bound to profile, interval, instrumentation, platform and observed state [ARCH] (COV §3 L85) |
+| each field | `Measured{value} \| Unavailable{reason} \| Target{value}` | Reported measurements, unavailable counters and proposed targets kept distinct; unavailable is never zero [ARCH] (ADMIN §1.2 L52; COV §3 L85) |
+
+[ARCH] These endpoints are read on demand or through an explicitly configured low-rate subscription and do
+not require CP-020, 30 Hz collectors, DOCA or a monitoring database (ADMIN §1.2 L52). [ARCH] Idle limits
+are distinguished from installation/authentication/update bursts (COV §3 L85).
+
+| Health rule | Tag |
+|---|---|
+| An unused transform or data-KMS service is not reported unhealthy; a missing selected provider is an error | [ARCH] (MVP §15 L1027) |
+| An empty healthy host reports management readiness true and data-service readiness false/unconfigured; known uninstalled functions report `feature_not_installed` | [ARCH] (ADMIN §1.1 L42) |
+| Footprint results publish confidence bounds and inconclusive/failed targets; a VM result is never a hardware claim | [ARCH] (MVP §18 L1358) |
+| Effective rollout reports each executor's exact digest/configuration generation and status; cluster-wide availability is never advertised from one node | [ARCH] (DIST §5 L134) |
+| Idle footprint and active management/install bursts have separate acceptance measurements | [ARCH] (MKT §1 L29; COV §3 L85) |
+| The selected execution path, measured costs, limits and failure behaviour are exposed before activation | [ARCH] (MKT §1 L52) |
+| Physical BF3/BF4 comparisons with the core absent, dormant and enabled-empty under the same workload report latency/throughput regression, measurement confidence and power; host unit timing does not qualify | [ARCH] (MKT §17 L771; PDE §8 L171) |
+| The resource profiler reports actual card SKU/BSP, service placement, CPU/memory, per-hook latency, copies and queues, and states unavailable hardware prerequisites | [ARCH] (MKT §11 L588) |
+| Production keeps restricted diagnostics; a development result never claims production confidentiality, trust or durability; authorization and audit are never disabled to fit development resources | [ARCH] (PDE §1 L17; PDE §2 L25) |
+
+### 3.31 Development-mode diagnostics and reproduction bundles
+
+[ARCH] Explicit card-local development mode permits causal tracing, source debugging and controlled
+failures (MVP §1 L22); development state enables remote source debugging, detailed tracing, runtime logs,
+state inspection and analysis through authenticated development operations on the same console channel
+(MVP §3 L250; DIST §2.1 L55). [ARCH] Ordinary responses stay redacted; privileged debug captures may
+contain disposable test secrets and are access-controlled development artifacts; TLS, authentication,
+resource budgets and audit remain mandatory (ADMIN §9.5 L338). [ARCH] Logs, trace buffers, profiler CPU
+and dumps are bounded and loss is exposed (PDE §5 L125).
+
+| Item | Contract | Tag |
+|---|---|---|
+| Capture label | Every capture carries `{capture_id, class: dev-capture, session, development_epoch, target process/build/symbol digests, contents: [memory, stack, registers, logs, traces], may_contain_secrets: bool}` (`capture_id` is a `CaptureId`, text form `cp_…`, SEAM-02 kind 0x00A8; `development_epoch` is the only name of the mode counter, SEAM-19 OD-DEP-12) and an A1 `tel.capture.created` event | [ARCH] capture labels and access control (PDE §5 L123); fields [PROPOSED] |
+| Bounded queries | `D/` trace/log/event queries: ≤ 10,000 records per page, ≤ 64 MiB per bundle export by default | [ARCH] bounded (PDE §4 L86); numbers [PROPOSED] |
+| Reproduction bundle trace coverage | Source/artifact/symbol digests, physical inventory, workloads/seeds, `development_epoch`, fault schedule, trace coverage, capture permissions; secrets stripped; private inputs only by authorized selection | [ARCH] (MVP §20 L1536; PDE §6 L135; MKT §11 L549) |
+| Test outcome classes | Bundles and evidence records distinguish product failure, harness failure, unsupported and no-data; runners report `valid`, `failed`, `NO DATA`; a missing result is never presented as passed; evidence records pre-run and post-run driver/control-channel health, authenticated readiness, required quorum/key/transport dependencies, fixture identities and raw results [ARCH] (MVP §18 L1289) | [ARCH] (MVP §20 L1536; COV §2 L62; COV §3 L75); record type owned by SEAM-01 `nv-stx-testkit::evidence` |
+| Core outage | Console disconnection and diagnostic gaps are reported honestly; no relay keeps the channel alive; SSH/OS actions are recorded in OS audit and reconciled after reconnect | [ARCH] (PDE §4 L74, L78; ADMIN §9.5 L340) |
+| Deliberate debugger relaxations | Session-scoped, recorded (A1 `dev.debug.*`), excluded from production isolation claims | [ARCH] (PDE §5 L109) |
+| Debugging fidelity | Debugging never fabricates DMA completion, extends leases or qualifies production performance; instrumentation cost and paused-state effects are recorded | [ARCH] (MVP §20 L1534) |
+| Development loop evidence | Verify CPU/BSP/artifact/symbol identities, remote tracing and the diagnose/fix/rerun loop; CI bundles drive the card through the PDK API and record source/build/profile/topology/seed/results with explicit test status | [ARCH] (MVP §18 L1335; MKT §11 L590) |
+| PDK debugging path | Debugging uses the registered console connection with matched sources/symbols and recorded scopes/actions; existing SSH/OS supervision supplies inspection/restart with OS audit; causal instrumentation is built together with the first developer API and consumer | [ARCH] (CPD intro L27; COV §5 L136; CPD §5 L195) |
+| Health honesty | After a core pause or crash: report console loss/not-ready and diagnostic gaps, recover through the discovered service path, verify preserved identity/mode, revalidate session identity and reconcile operation IDs before retries; never forge health | [ARCH] (PDE §8 L165; COV §3 L81) |
+| Debug stalls | Buffers stay pinned until actual completion or fencing; expired leases and paused/unhealthy services are reported; debug-session lifetime is bounded | [ARCH] (DIST §2.1 L63) |
+| Checkpoints and bundles | `D/checkpoints` and `D/bundles` preserve physical topology, artifacts, faults, capture classification and consistent/crash-consistent status | [ARCH] (PDE §4 L89) |
+| Future package operations | FP operations use scoped cursors, bounded pages/streams and stable operation IDs for reconnect, cancel and tracing | [ARCH] (FPC §3 L52) |
+
+### 3.32 Contract traits
+
+```rust
+// crates/nv-stx-telemetry/src/contracts.rs  (runtime-agnostic: impl Future, no tokio types; SEAM-01 §3.13)
+
+/// MVP §20 L1499: scoped counter/event subscriptions, bounded publication and qualified retained-audit
+/// acknowledgements; no object-read or arbitrary database grant implied.
+pub trait TelemetrySource: Send + Sync {
+    fn descriptor(&self) -> &SourceDescriptor;   // producer kind, cadence, scope mapping, provenance
+    /// Bounded: at most `max` items, never blocks the caller's I/O path.
+    fn poll_batch(&self, max: usize) -> impl Future<Output = Result<SourceBatch, TelError>> + Send;
+}
+
+pub trait Publisher: Send + Sync {
+    fn install_assignment(&self, d: &AssignmentDescriptor) -> Result<(), TelError>;  // generation-checked
+    fn accept(&self, batch: FastBatchRef<'_>) -> SampleVerdict;                       // NVTB intake
+    fn open_session(&self, hello: &SessionHello) -> impl Future<Output = Result<SessionAck, TelError>> + Send;
+    fn revoke(&self, ticket: TelemetrySessionTicketId, deadline: Duration);
+    fn status(&self) -> PublisherStatus;                                              // §3.27
+}
+
+pub trait ExportSink: Send + Sync {
+    fn profile(&self) -> &SinkProfile;          // scope, planes, audit_ack: Durable | None, limits
+    fn export(&self, b: ExportBatch) -> impl Future<Output = Result<ExportResult, TelError>> + Send;
+    /// Only callable when `profile().audit_ack == Durable` (checked at configuration and at call).
+    fn deliver_audit(&self, d: AuditDelivery) -> impl Future<Output = Result<AuditAck, TelError>> + Send;
+}
+
+/// Read side used by CP-006 and the audit query routes; scope-checked by the caller's capability.
+pub trait AuditReader: Send + Sync {
+    fn read_batches(&self, s: &AuditStreamRef, after: u64, max: u32)
+        -> impl Future<Output = Result<Vec<SealedBatch>, TelError>> + Send;
+}
+```
+
+[ARCH] `TelemetrySource`, `Publisher` and `ExportSink` are proposed greenfield contracts, not existing
+implementations (CHECK §Local Anchor Table L169). [ARCH] Exporters and publishers never execute arbitrary tenant code in I/O
+completion threads; source callbacks and queue admission stay bounded (MVP §16 L1085). [ARCH] The trusted
+provider API and the untrusted bucket-worker RPC share the authenticated namespace/profile context,
+cancellation, versioning and telemetry conventions (MKT §9 L418).
+
+### 3.33 Defaults and limits
+
+All numbers are engineering proposals, not measurements (MVP §1 L50), except where tagged [ARCH].
+
+| Parameter | Default | Bound | Tag |
+|---|---|---|---|
+| Fast period | 33.333 ms | fixed | [ARCH] (MVP §16 L1161) |
+| Fast backlog per session | 2 frames, oldest expired | fixed in M1 | [ARCH] initial cap (MVP §16 L1177) |
+| Fast late / stale | 3 intervals / 500 ms | - | [ARCH] (MVP §16 L1167) |
+| Baseline period / late / stale | 1 s / 2 missed / 5 s | - | [ARCH] (MVP §16 L1167) |
+| Baseline replay ring | 60 s and 4 MiB per subscribed scope | 60 s max | [ARCH] 60 s (MVP §16 L1169); bytes [PROPOSED] |
+| Baseline collection deadline | interval end + 400 ms | 100-900 ms | [PROPOSED] |
+| Producer checkpoint replay window | 60 checkpoints | 10-300 | [PROPOSED] |
+| Datagram payload | ≤ 1,100 bytes | negotiated | [PROPOSED] |
+| Unknown-revision queue | 32 datagrams / 2 s per publisher | - | [PROPOSED] |
+| Session ticket lifetime / refresh | 300 s / at 200 s | 60-900 s | [PROPOSED] |
+| Revocation deadline | 10 s | 1-60 s | [PROPOSED] |
+| Session hello deadline | 5 s after session establishment | - | [PROPOSED] (SEAM-12 OD-NET-22) |
+| Descriptor validity / refresh | 90 s / 30 s | - | [PROPOSED] |
+| Baseline lease renew / expiry | 5 s / 15 s | - | [PROPOSED] |
+| SSE keepalive / reconnect backoff | 15 s / 0.5-30 s jittered | - | [PROPOSED] |
+| Log record / message / fields | 8 KiB / 1 KiB / 32 | - | [PROPOSED] |
+| Plugin log rate | 100/s, burst 1,000 per binding | - | [PROPOSED] |
+| Audit event / batch | 12 KiB / 256 events, 256 KiB, 200 ms, ≤ 1 MiB | - | [PROPOSED] |
+| Audit reserve tiers | warn 25 %, mutation floor 10 %, recovery floor 2 % free | - | [PROPOSED] |
+| Node audit spool (data services) | 256 MiB | ≥ 64 MiB | [PROPOSED] |
+| Trace sampling | 1,000 ppm, ≤ 50 roots/s; errors/slow ≤ 10/s per service | - | [PROPOSED] |
+| Span ring | 8 MiB production, ≤ 64 MiB development | - | [PROPOSED] |
+| Native correlation map | 65,536 entries | - | [PROPOSED] |
+| Series budget | 20,000 per namespace, 50,000 system per node | - | [PROPOSED] |
+| Export spool | 64 MiB per node, 4 MiB per namespace sink | - | [PROPOSED] |
+| Empty-host core state (identity, config, journals, audit, logs) | ≤ 16 MiB total | - | [ARCH] (MVP §3 L197) |
+
+## 4 Invariants
+
+Code enforcing an invariant carries `// SEAM-18 INV-TEL-NN: <reason>` (brief §4).
+
+| ID | Invariant | Tag | Test |
+|---|---|---|---|
+| INV-TEL-01 | Mandatory audit creation, admission, ordering and protected spool ownership are kernel functions; CP-006/CP-020, plugins, bucket settings and log settings cannot disable, reorder or mutate them | [ARCH] (MVP §16 L1085; CPD §3 L129; MKT §3 L129; MKT §9 L430; MKT §16 L729; ADMIN §1 L17; ADMIN §9.3 L303; CONF §14 C5 L577; FUTURE-FEATURES L17) | CT-TEL-07, CT-TEL-12 |
+| INV-TEL-02 | An action whose required (A1) audit event is not durably admitted is never acknowledged as successful; the mutation is rejected before side effects | [ARCH] (MVP §12 L854; ADMIN §1.1 L36; ADMIN §3 L100) | CT-TEL-08 |
+| INV-TEL-03 | Required security audit events never silently disappear; only debug logs may be sampled | [ARCH] (MVP §16 L1195) | CT-TEL-09 |
+| INV-TEL-04 | Security audit is a separate plane from diagnostic logs, with stronger access control | [ARCH] (MVP §16 L1089, L1091) | CT-TEL-12 |
+| INV-TEL-05 | Each audit stream has contiguous sequence numbers, hash-chained integrity batches signed by the sealer, and (when policy requires) an independent retained copy; verification detects any gap, reorder or modification | [ARCH] (MVP §16 L1091); mechanism [PROPOSED] | CT-TEL-10 |
+| INV-TEL-06 | Only a sink qualified with durable audit acknowledgment can advance the independent-copy cursor; metrics transports, vendor exports and live streams never acknowledge audit | [ARCH] (CPD §3 L127; CPD §4 L180; NVI §2 NVI-06 L55) | CT-TEL-11 |
+| INV-TEL-07 | No S5 value (keys, PINs, KEM secrets, session tickets, passwords, API/refresh/recovery secrets, raw RDMA or lock capabilities, device polling credential, payload bytes) is representable in any log, audit, metric, trace, diagnostic, error or bundle field | [ARCH] (MVP §16 L1089, L1095, L1097; MVP §10 L678; ADMIN §3 L97; ADMIN §5.1 L188; PCFG §5 L107; DIST §3 L86) | CT-TEL-03, CT-TEL-04 |
+| INV-TEL-08 | Request IDs, transfer IDs, object keys, chunk IDs, upload IDs, client IPs, user metadata and key IDs are never metric labels; no series per object | [ARCH] (MVP §16 L1097, L1129, L1137, L1195) | CT-TEL-21 |
+| INV-TEL-09 | Every export, query, diagnostic, metric, support bundle and stream enforces its scope; an administrator of one namespace cannot read another's records, counters or aggregate port counters that reveal other namespaces | [ARCH] (MVP §16 L1091, L1181; MVP §18 L1300) | CT-TEL-13, CT-TEL-36 |
+| INV-TEL-10 | System-scope and shared telemetry carries no customer payloads or sensitive identifiers; cluster routing logs are opaque | [ARCH] (MVP §16 L1087, L1089; MKT §14 L675) | CT-TEL-05 |
+| INV-TEL-11 | Every transfer leg has exactly one primary traffic class; purpose is a separate dimension; class and purpose rollups are never summed; direction is explicit | [ARCH] (MVP §16 L1121) | CT-TEL-24 |
+| INV-TEL-12 | Logical, payload and link byte bases are never summed; link bytes are never derived from payload counters | [ARCH] (MVP §16 L1129, L1131) | CT-TEL-25 |
+| INV-TEL-13 | One canonical accounting point per transfer; sender and receiver views are never added; matching TX/RX are never double counted | [ARCH] (MVP §16 L1129; MVP §18 L1313) | CT-TEL-25 |
+| INV-TEL-14 | Node-local IPC/memory work is a local-execution measure excluded from within-rack network totals | [ARCH] (MVP §16 L1121; MVP §12 L938) | CT-TEL-24 |
+| INV-TEL-15 | Missing visibility is reported unavailable/unattributed, never zero or an invented estimate; unavailable footprint counters are explicit | [ARCH] (MVP §16 L1127; COV §3 L85; MVP §18 L1313) | CT-TEL-26 |
+| INV-TEL-16 | No negative rate, false spike or false zero results from restart, reset, wrap, duplicate, gap or reordering | [ARCH] (MVP §16 L1133) | CT-TEL-27 |
+| INV-TEL-17 | Percentiles are aggregated only from compatible histograms; per-node p99 values are never averaged | [ARCH] (MVP §16 L1133) | CT-TEL-22 |
+| INV-TEL-18 | Topology generations are attached at measurement time; history is never rewritten into a node's new rack; ambiguous intervals are flagged | [ARCH] (MVP §16 L1135) | CT-TEL-33 |
+| INV-TEL-19 | Every expected producer has exactly one active assignment within its own rack; empty shards report explicit empty coverage; missing producers are listed | [ARCH] (MVP §16 L1141-L1145) | CT-TEL-29 |
+| INV-TEL-20 | Only payloads under the installed assignment contribute; old-generation packets and warm mirrors never add to totals | [ARCH] (MVP §16 L1143, L1147) | CT-TEL-30 |
+| INV-TEL-21 | Producer epochs and sequences survive publisher handoff; a publisher restart cannot reset producer counters | [ARCH] (MVP §16 L1147) | CT-TEL-30 |
+| INV-TEL-22 | Without assignment authority no owner is improvised; coverage falls back to the 1 Hz baseline; whole-rack loss removes measurements rather than reporting zero | [ARCH] (MVP §16 L1147) | CT-TEL-31 |
+| INV-TEL-23 | Baseline rates derive only from reliable checkpoints; fast and reliable channel values are never added | [ARCH] (MVP §16 L1163, L1179) | CT-TEL-28 |
+| INV-TEL-24 | A value advertised as 30 Hz has a genuine 30 Hz source; repeated, interpolated or slower values are labelled as such; large completions are not spread over earlier frames | [ARCH] (MVP §16 L1161, L1165; NVI §2 NVI-06 L55) | CT-TEL-32 |
+| INV-TEL-25 | No fast frame or live stream can change storage authority, configuration, audit history, billing or authorization | [ARCH] (MVP §16 L1155; COV §9 L230; ADMIN §7 L233; ADMIN §8 L255; MVP §15 L1067) | CT-TEL-34 |
+| INV-TEL-26 | Reliable updates are never silently discarded while claiming continuity; expired/mismatched cursors yield explicit `reset`/`gap` and a new snapshot | [ARCH] (MVP §16 L1159, L1175, L1177) | CT-TEL-35 |
+| INV-TEL-27 | Scope is revalidated on every connection and ticket refresh; cursors and discovery are never authorization | [ARCH] (MVP §16 L1145, L1175, L1181) | CT-TEL-36 |
+| INV-TEL-28 | No unauthenticated raw-UDP feed; fast sessions require authenticated tickets, origin validation, bounded sessions, prompt revocation and verified unreliable-datagram support | [ARCH] (MVP §16 L1189) | CT-TEL-37 |
+| INV-TEL-29 | Only disposable current samples travel as datagrams; snapshots, dictionaries, resets, assignments and control stay reliable | [ARCH] (MVP §16 L1189) | CT-TEL-38 |
+| INV-TEL-30 | Fast-channel loss or overload never starves reliable delivery or S3; channels have separate queues and reservations | [ARCH] (MVP §16 L1173, L1177; MVP §18 L1314) | CT-TEL-39 |
+| INV-TEL-31 | Telemetry collection and encoding never run in request-processing or I/O completion callbacks; no per-I/O network message, TiKV mutation or contended global counter | [ARCH] (MVP §16 L1085, L1137, L1141) | CT-TEL-40 |
+| INV-TEL-32 | The empty core starts no collector, capture or discovery and sends no unsolicited telemetry; footprint reporting needs no CP-006/CP-020/30 Hz/DOCA | [ARCH] (MVP §3 L189; ADMIN §1.2 L52; MKT §1 L31; CPD §1 L39) | CT-TEL-41 |
+| INV-TEL-33 | Attestation/admission state travels only on the reliable path and is never a 30 Hz source; claim classes stay separate in audit and telemetry | [ARCH] (MVP §16 L1095; MVP §3 L262, L280) | CT-TEL-15 |
+| INV-TEL-34 | KMS metrics use bounded labels without key IDs; key IDs appear only in access-controlled audit | [ARCH] (MVP §16 L1097) | CT-TEL-16 |
+| INV-TEL-35 | Vendor observations keep source timestamps, cadence, gaps and counter identity; unknown tenant attribution stays system-only | [ARCH] (MVP §16 L1107; NVI §2 NVI-03 L35) | CT-TEL-42 |
+| INV-TEL-36 | Instrumentation never creates a second authority or changes an outcome; export failure never fails the request | [ARCH] (PDE §5 L121) | CT-TEL-19 |
+| INV-TEL-37 | Plugin logs, traces and metrics are untrusted, bounded, namespace/bucket-private outputs restricted to approved metric names | [ARCH] (PDE §5 L123; MKT §9 L408; MKT §14 L675) | CT-TEL-14 |
+| INV-TEL-38 | Development captures are labelled, stay in the authorized artifact store and are never uploaded automatically | [ARCH] (PDE §5 L123; ADMIN §9.5 L338) | CT-TEL-43 |
+| INV-TEL-39 | SSH/OS actions during a core outage are reconciled into host audit with original source and timestamps and an import-order sequence | [ARCH] (ADMIN §3 L106; ADMIN §9.5 L340; PCFG §7 L199) | CT-TEL-44 |
+| INV-TEL-40 | Optional consumer failure never discards mandatory audit or starves quorum/repair; CP-006/CP-020 failures never substitute lossy samples for the reliable stream | [ARCH] (MVP §16 L1087; MVP §18 L1331) | CT-TEL-11, CT-TEL-39 |
+| INV-TEL-41 | Compaction and footprint tuning never discard required security records or acknowledge unaudited mutations | [ARCH] (MVP §3 L206; ADMIN §1.2 L54; COV §3 L87; CPD §6 L261) | CT-TEL-09 |
+| INV-TEL-42 | Disabling a binding, provider or package never erases completed audit | [ARCH] (MVP §20 L1511; MKT §4 L165) | CT-TEL-12 |
+| INV-TEL-43 | Every administrative mutation, including rejected privilege escalation, is audited with old/new revisions, actor/service identity, target scope, effective permissions, idempotency/operation ID and outcome | [ARCH] (ADMIN §3 L106) | CT-TEL-17 |
+| INV-TEL-44 | Development mode, its epoch and any signature bypass are explicit in every deployment and test record [ARCH] (MVP §3 L250; MVP §4 L310); every audit event produced in that mode also carries mode and epoch [PROPOSED] | [ARCH] / [PROPOSED] as marked | CT-TEL-18 |
+| INV-TEL-45 | The root trace ID of an external request equals its `RequestId`; a client-supplied `traceparent` is never adopted as the trace ID | [PROPOSED] (SEAM-07 INV-S3-40) | CT-TEL-01 |
+| INV-TEL-46 | No baggage or free-form context crosses a service boundary in `TraceContext` | [PROPOSED] | CT-TEL-02 |
+| INV-TEL-47 | Every emitted metric name is registered in `metrics.v1.yaml` with type, unit, labels and scope; unregistered names do not compile | [PROPOSED] | CT-TEL-20 |
+| INV-TEL-48 | Every live frame carries schema version, scope binding, topology revision, measurement interval, observation source, coverage/freshness and publication time | [ARCH] (MVP §16 L1111, L1161, L1191) | CT-TEL-23 |
+| INV-TEL-49 | A partition produces visible stale/gap state and snapshot recovery, never a claimed delivery guarantee | [ARCH] (MVP §18 L1314; MVP §16 L1159) | CT-TEL-35 |
+| INV-TEL-50 | Access-log export output is excluded from its own input (no recursive logging), and mandatory audit is independent of owner-controlled export | [ARCH] (COV §6 L186; FPC §7 L139; FUTURE-FEATURES FF-024 L200) | CT-TEL-45 |
+| INV-TEL-51 | Internal fast batches and checkpoints are namespace-authenticated: a section is accepted only for a namespace covered by the sender's admitted identity and only for producers in that namespace's installed descriptor | [ARCH] namespace-authenticated (MVP §16 L1193); mechanism [PROPOSED] | CT-TEL-54 |
+| INV-TEL-52 | Load reports, routing hints and telemetry never change membership, epoch or writer authority; unknown or stale load telemetry never makes a worker appear idle | [ARCH] (MVP §12 L892, L973) | CT-TEL-34 |
+
+## 5 Versioning and compatibility
+
+| Artifact | Version carrier | Compatible change | Incompatible change | Unknown handling | Tag |
+|---|---|---|---|---|---|
+| Log record | `schema: nvstx.log.v1` | Add optional fields | Rename/remove/retype fields | Readers ignore unknown optional keys | [PROPOSED] |
+| Audit envelope | `schema_version`, protobuf field numbers | Add optional fields with new numbers; add kinds | Reuse field numbers; change digest input | A reader that meets an unknown **required** feature flag in `details` rejects verification of that event and reports it, never strips it; unknown kinds are kept verbatim | [ARCH] reject unknown required (MVP §4 L333, MVP §4 L349); mechanism [PROPOSED] |
+| Audit kinds | registry code | Append | Reuse a code | Unknown code rendered as `unknown(<code>)`, retained | [PROPOSED] |
+| Audit batch | layout version in stream head | New layout version for new streams; old batches stay verifiable forever | Changing an existing batch | Verifier refuses unknown layout versions (alarm) | [PROPOSED] |
+| Metric registry | `metrics.v1.yaml` version + names | Add metrics, add enum label values | Rename, change type/unit/labels | New metric names never reuse old ones; deprecated names kept one minor version | [PROPOSED] |
+| Trace context | `version` byte | Use reserved flag bits with a negotiated feature | Layout change | Unknown version: start a new root with a link to nothing; count `nvstx_tel_trace_context_rejected_total` | [PROPOSED] |
+| NVTB/NVTC/NVTF frames | magic + `version` byte | New entry kinds/levels (receivers skip unknown kinds via fixed 32-byte entry size), new flag bits | Header layout change (new version) | Unknown version or entry kind: discard that frame/entry and count it; never guess | [PROPOSED] |
+| Snapshot/SSE/assignment/session JSON | `schema` / `schema_revision` | Add optional fields and event types | Removing fields; changing semantics | Clients ignore unknown event types; unknown **required** `schema_revision` → client resets and reports `TEL_SCHEMA_UNSUPPORTED` | [PROPOSED] |
+| Fast session | `hello.schemas[]` negotiation | Publisher picks the highest common | - | No common schema → close `0x0109` | [PROPOSED] |
+
+[ARCH] Profile identity, claim coverage and capability negotiation are exposed in telemetry from M1, and
+namespace/profile/generation propagate through telemetry paths (MVP §4 L345, L349; CONF §1.3 L71).
+[ARCH] The coverage manifest maps stable feature IDs to event schemas and tests (ADMIN §10 L374; COV §3
+L73); every TEL schema gets a coverage-manifest entry [PROPOSED]. `SEAM_VERSION` in
+`nv-stx-telemetry` tracks this document's version; any change to §3 layouts, the registries or an
+invariant bumps it (§13).
+
+Migration [PROPOSED]: a new frame version is deployed publisher-first (publishers accept both versions
+from collectors for one release), then collectors; consoles negotiate per session. Audit layouts never
+migrate in place: a stream rolls to a new layout at a sealed batch boundary and records the switch as a
+`tel.audit.layout_changed` event.
+
+## 6 Failure semantics
+
+Proposed SEAM-20 codes (`schemas/errors/tel.v1.toml`, SEAM-20 §3.4 domain `0x12`) [PROPOSED]:
+
+| Code | Meaning | Retryable | S3 mapping | Management / stream mapping |
+|---|---|---|---|---|
+| `TEL_AUDIT_RESERVE_FULL` | Audit reserve at mutation or recovery floor (name as already seeded in the SEAM-20 registry) | `after_change` (export, retention-approved compaction or operator action relieves the reserve) | `503 ServiceUnavailable` (SEAM-07 OD-S3-16) | SEAM-20 §3.21 (`resource_exhausted` / `TEL_AUDIT_RESERVE_FULL`), HTTP 503 (OD-TEL-21) |
+| `TEL_AUDIT_UNAVAILABLE` | Required audit cannot be durably admitted (spool/journal I/O error, MD unavailable and spool unusable) | yes | `503 ServiceUnavailable` | `503` |
+| `TEL_AUDIT_SINK_UNQUALIFIED` | Configuring audit delivery to a sink without durable acknowledgment | no | - | `422` |
+| `TEL_AUDIT_VERIFY_FAILED` | Digest/signature/sequence check failed | no | - | query item `verified:false` + alert |
+| `TEL_SCOPE_DENIED` | Caller lacks scope (rendered per AUZ non-disclosure rules) | no | - | `403`/`404` per SEAM-14 |
+| `TEL_SCOPE_FIELD_REJECTED` | S3 field in a system-scope record | no (bug) | - | record dropped, counted, alert |
+| `TEL_CURSOR_INVALID` | Malformed cursor | no | - | `400` |
+| `TEL_CURSOR_RESET` | Cursor outside the replay ring or epoch changed (name as already seeded in the SEAM-20 registry, class `stale_generation`) | `refresh` (new snapshot) | - | SSE `reset` |
+| `TEL_TICKET_INVALID`, `TEL_TICKET_EXPIRED`, `TEL_TICKET_REVOKED` | Fast-session ticket problems | refresh | - | close `0x0101`/`0x0102`/`0x0103` |
+| `TEL_ASSIGNMENT_STALE` | Batch/datagram under a non-installed generation | no | - | dropped, counted |
+| `TEL_SCHEMA_UNSUPPORTED` | Unknown required schema/frame version | no | - | close `0x0109` / client reset |
+| `TEL_FAST_CHANNEL_UNAVAILABLE` | UDP blocked, no unreliable datagram support, no QUIC stack | no | - | 1 Hz continues; status shows fast unavailable |
+| `TEL_CARDINALITY_LIMIT` | Series budget exhausted | no | - | `__overflow__` label, counted |
+| `TEL_EXPORT_BACKPRESSURE` | Export spool full for P1/P3/P4 | yes | - | gap counted; never affects P2 |
+| `TEL_FEATURE_NOT_INSTALLED` | CP-006/CP-020 not installed | no | - | ADMIN `feature_not_installed` [ARCH] (ADMIN §1.1 L42) |
+
+| Failure | Behaviour | Tag |
+|---|---|---|
+| MD unavailable during a namespace mutation | The mutation cannot commit, so its T1 audit cannot either; the mutation fails (MD quorum rule). Events not tied to MD (authentication failures) go to the S1 spool and are forwarded later | [ARCH] stop mutations on quorum loss (MVP §6 L500); spool [PROPOSED] |
+| Node spool disk failure | A1 events that need the spool fail with `TEL_AUDIT_UNAVAILABLE`; the node reports not-ready for audited mutations; reads that need no A2 audit continue | [ARCH] no undurable acknowledgment (ADMIN §1.1 L36); readiness [PROPOSED] |
+| Crash after spool fsync, before forwarding | Forwarder resumes from its MD cursor; `event_id` dedup prevents duplicates | [PROPOSED] |
+| Crash between A2 begin and completion | Sealer marks the begin record `interrupted` after the request's maximum lifetime | [PROPOSED] |
+| Sealer crash | R0 retained until sealed (outbox consumer not acknowledged); restart resumes from the last sealed batch; batch sequence and chain continue | [PROPOSED] |
+| R2 sink outage | CP-006 retries with bounded backoff; R1 retained; reserve tiers apply if retention pressure grows; evidence collection continues | [ARCH] (CPD §3 L129; MVP §16 L1195) |
+| Audit reserve at floor | §3.9 tiers | [ARCH] explicit behaviour required (MVP §16 L1195); tiers [PROPOSED] |
+| Core unavailable (development) | Console reports disconnected/stale; SSH/OS actions recorded in OS audit, reconciled later | [ARCH] (ADMIN §9.5 L340; PDE §4 L74) |
+| Fast publisher failure | §3.25 takeover; 1 Hz continues; affected shard shown degraded | [ARCH] (MVP §16 L1147; MVP §18 L1315) |
+| Baseline service failure | Standby takes the lease, new epoch, `reset` + snapshot; fast sessions continue until their authorization/discovery validity expires | [ARCH] (MVP §16 L1151, L1175; MVP §18 L1315) |
+| Assignment authority unavailable | No new owners; fast coverage for changed racks incomplete; baseline continues | [ARCH] (MVP §16 L1147) |
+| All fast traffic dropped | Complete one-second state continues independently; reliable recovery is complete when every fast packet or a rack publisher is lost, subject to source reachability | [ARCH] (MVP §18 L1314; MVP §23 L1686) |
+| Combined-profile DPU loss | Ingress, storage/transform capacity, the telemetry publisher and any metadata members are lost together; surviving-capacity and recovery budgets model the joint event (CT-TEL-48) | [ARCH] (MVP §3 L236; MVP §18 L1317) |
+| Optional observability degraded (vendor adapter, export sink) | Gaps visible; mandatory audit, reliable delivery and billing contracts unaffected | [ARCH] (NVI §4 L148; NVI §6 L176) |
+| Management failover | Audit, idempotency and convergence hold; billing reconciliation tolerates lossy telemetry | [ARCH] (MVP §18 L1344) |
+| UDP blocked or browser lacks datagrams | 1 Hz view continues; fast channel shown unavailable; reliable-only session never advertised as fast | [ARCH] (MVP §16 L1189) |
+| Network partition | Visible stale/gap state and snapshot recovery, not a delivery guarantee | [ARCH] (MVP §18 L1314) |
+| Collector restart | New `boot_seq`; counters restart as a new series; replay window lost beyond acknowledged checkpoints → explicit gap | [ARCH] reset handling (MVP §16 L1133); [PROPOSED] window |
+| Counter slot table full | Overflow slot per `(ns, class)`; `nvstx_rack_counter_overflow_total` | [PROPOSED] |
+| Export sink outage | Bounded spool and resumable export; P1/P3/P4 gaps counted, P2 never dropped | [ARCH] (MVP §16 L1195; CPD §3 L129) |
+| Clock unqualified (fsp01 after reboot) | Ordering unaffected (sequences); cross-machine age `unknown`; tickets may appear expired, so the lab rule "set the card clock from the host after reboot" is a precondition | [PROPOSED]; fact (brief §6) |
+
+[ARCH] Tests never accept a connection failure or empty response as authorization or correctness
+evidence (CHECK §H3 L74): a telemetry or audit test that receives nothing reports `NO DATA`, not a pass
+(COV §2 L62).
+
+## 7 Security and isolation
+
+| Rule | Tag |
+|---|---|
+| Namespace views, publisher caches, replay rings, credentials and streams are isolated per scope; no shared customer-data cache, no inference of foreign activity by subtraction; cross-namespace live views are not permitted | [ARCH] (MVP §16 L1181; CONF §9 L345) |
+| The platform infrastructure role may use a separate privileged endpoint (`S/observability/racks`) for physical inventory and hardware totals, with no object names, namespace-attributed traffic or customer metadata; shared NIC totals are never apportioned to namespaces by guesswork | [ARCH] (MVP §16 L1181; ADMIN §9.3 L304) |
+| Customer placement/traffic drill-down requires explicit per-namespace authorization (`mgmt:namespaces.observability.racks.drilldown`, separate from `mgmt:namespaces.observability.racks.read`; the physical view `S/observability/racks` is `mgmt:system.observability.racks.read`) | [ARCH] (MVP §16 L1181); action names [PROPOSED], requested for SEAM-14 `actions.v1.json` in the SEAM-14 §3.9 grammar `mgmt:<resource-path>.<verb>` |
+| Audit read actions: `mgmt:system.audit.list` and `mgmt:system.audit.export` (`/v1/system/audit`, SEAM-17 operation family `system.audit.*`), `mgmt:tenants.audit.list` and `mgmt:tenants.audit.export` (`/v1/tenants/{tenant_id}/audit`), `mgmt:namespaces.observability.audit.list` and `mgmt:namespaces.observability.audit.export` (namespace observability audit route, path for SEAM-17); system audit omits customer payloads and customer drill-down requires explicit namespace scope; raw evidence and device identifiers need a separate grant (`mgmt:system.admission.evidence.read`, or the name SEAM-14 registers) | [ARCH] (ADMIN §4 L152; MVP §16 L1095); action names [PROPOSED], requested for SEAM-14 `actions.v1.json` in the SEAM-14 §3.9 grammar |
+| Every multi-tenant data structure in this seam (counter slots, publisher views, replay rings, spools, export queues, span rings) carries its scope; any cross-scope read is a bug caught by namespace-separation conformance tests | [ARCH] (MVP §6 L413; CONF §13.2 L499) |
+| Recovery/integration isolation: namespace-scoped audit and export streams; no tenant access to another namespace's retained records | [ARCH] (MVP §6 L422; MVP §18 L1300) |
+| Source-address audit data may come from a trusted PROXY protocol listener of approved frontends only and never selects namespace or authentication authority | [ARCH] (MVP §12 L828) |
+| Sensitive tenant diagnostics are kept separate from physical health counters | [ARCH] (MVP §4 L345) |
+| Telemetry, audit, metrics, traces and stream frames are protected in transit: SSE over the authenticated management TLS listener; WebTransport (TLS 1.3 inside QUIC); internal NVTB/NVTC over mTLS with admitted service identities (SEAM-13); reliability never overrides trust or expiry | [ARCH] authenticated encrypted streams (CONF §12 L455); internal transport [PROPOSED] |
+| KMS PQ claims cover key management only and never upgrade telemetry to PQ; no PQ operation per telemetry frame | [ARCH] (MVP §10 L730, L740; MVP §16 L1097) |
+| TLS-session evidence is kept in scoped audit; transient session identifiers are never a storage decryption dependency | [ARCH] (MVP §10 L738) |
+| Classical authentication and hybrid confidentiality are reported as separate properties in telemetry and audit | [ARCH] (MVP §10 L726-L728) |
+| Device evidence, software authorization and service identity are exposed as separate items | [ARCH] (MVP §3 L280) |
+| NVIDIA evidence covers only documented device claims; TiKV/PD, management, telemetry, backup and verifier processes gain no hardware attestation by running on an admitted card, and telemetry never reports them as attested | [ARCH] (MVP §3 L260) |
+| Telemetry distinguishes trusted confidential-service measurements, device-attested measurements and ordinary infrastructure observations; console telemetry carries source coverage and a confidentiality class | [ARCH] (CONF §9 L347; CONF §12 L456) |
+| Confidential production allows no configurable plaintext log destination, unrestricted debugger, profiler or memory dump; sensitive aggregation runs in a confidential LB or customer-authorized consumer, and an ordinary publisher never assembles readable object-level tenant views (C-stage) | [ARCH] (CONF §5.6 L247; CONF §9 L341) |
+| Names, URLs, credentials, SIDs, query terms, content samples and sensitive key references are kept out of provider logs | [ARCH] (CONF §9 L343) |
+| Prompt/query text, sensitive embeddings and denied source identities stay out of general telemetry (future FP packages) | [ARCH] (FPC §4.2 L74) |
+| Plugin self-reported usage and metrics are advisory; billable usage never comes from telemetry | [ARCH] (ADMIN §7 L233) |
+| Captured build provenance, compiler output, plugin logs and traces are untrusted data even when phrased as instructions (applies to pdk-mcp and agent tooling) | [ARCH] (PDE §5 L105, L123) |
+| A development target makes no production integrity or private-key-secrecy claim; reproduction bundles strip secrets | [ARCH] (MKT §11 L549; PDE §3 L66) |
+| Debug/fault controls need explicit development authority and record target and effects; tools and agents receive no hidden database, key or namespace privileges | [ARCH] (MKT §17 L768) |
+| Both trust classes keep per-namespace audit and backup exports private; sensitive audit records are a confidential protected-asset class | [ARCH] (CONF §1.2 L50; CONF §2 L86) |
+| Evidence, policy decisions, issued-credential/key-reference and revocation receipts stay in namespace-private audit; secret keys, confidential query parameters, plaintext key material and unnecessary identifying evidence never go to provider or public telemetry | [ARCH] (CONF §5.7 L282; COV §9 L220) |
+| Provider-accessible logs, crash artifacts and snapshots contain no test plaintext or key canaries outside the declared boundary (C3 exit; CT-TEL-04 uses the same canary method from DEV-1) | [ARCH] (CONF §14 C3 L559) |
+| Placement hints are sensitive namespace metadata and never appear in the shared catalog, public responses, shared diagnostics or another namespace's cache | [ARCH] (MVP §12 L882) |
+| Authentication-provider credentials and evidence are redacted from diagnostics | [ARCH] (MKT §9 L438) |
+| Billing and usage exports never include object names or content by default; CP-023 billing reuse never discloses contents, names or private query/index state; no list count, cursor, error, log or billing export leaks another scope's data | [ARCH] (MKT §13 L669; CONF §5.6 L245; CPD §6 L269) |
+| Global routing and metering use opaque or permitted aggregates | [ARCH] (AI-DATA-FACTORY-FEATURE-GAPS §5 L282) |
+| Management actions require authenticated TLS, explicit target scope and audit; administrative authority gives no raw cross-namespace data access | [ARCH] (CONF §5.6 L241; FUTURE-AI-DATA-CENTER-PLAN §3 L48) |
+
+What must never cross this seam: S5 values (§3.2), customer content in shared or system telemetry,
+foreign-namespace identifiers, authority (no telemetry value grants, revokes, bills or configures), and
+unlabelled development captures.
+
+## 8 Performance and resource budgets
+
+| Budget | Value | Tag |
+|---|---|---|
+| Idle empty host | ≤ 1 wakeup/s average and ≤ 1 MiB/day core-attributable writes over 24 h, including logs and audit; ≤ 0.1 % of one core; zero unsolicited external traffic unenrolled | [ARCH] (MVP §3 L198-L200) |
+| Empty-host state | ≤ 16 MiB for identity/configuration, installation journal, audit and logs with explicit reserves/compaction | [ARCH] (MVP §3 L197) |
+| Fast channel | 30 Hz sampling and publication, p95 ≤ 100 ms and p99 ≤ 200 ms interval-end to receipt on the qualified management network, late after 3 intervals, stale > 500 ms | [ARCH] proposed targets (MVP §16 L1161, L1167) |
+| Baseline | 1 Hz, p95 ≤ 1 s, late after 2 missed, stale after 5 s | [ARCH] (MVP §16 L1167) |
+| Example load | One namespace active on 64 storage nodes: up to 1,920 fast source samples and 64 reliable checkpoints per second unbatched, before ingress, mirrors and fan-out | [ARCH] (MVP §16 L1171) |
+| Egress | ≈ `C × (30 × Σ F_i + B)` bytes/s plus control/per-datagram/protocol overhead, for `P` publishers, mean fast-frame bytes `F_i`, baseline size `B`, `C` consoles; ≈ `P` WebTransport sessions plus one reliable connection per namespace and console, counting real ingress nodes | [ARCH] (MVP §16 L1171) |
+| Reliable replay storage | ≤ `60 × B` plus indexes and control events per scope; fast sessions keep only a bounded current window | [ARCH] (MVP §16 L1171) |
+| Ceilings | Per-publisher and per-console frame-byte, session, private-memory and network ceilings, with storage/quorum and reliable-delivery reserves intact; reconnect backoff bounded | [ARCH] (MVP §16 L1173) |
+| Shared collectors | Batch scoped records; no daemon, timer or node-wide stream per dormant namespace; sharding distributes rather than multiplies collection work | [ARCH] (MVP §16 L1171) |
+| Development budget | Includes audit reserve, reliable 1 Hz service and local 30 Hz publisher in the whole-stack fit | [ARCH] (MVP §3 L230) |
+| Progress under load | Metadata/commit/audit progress stays available under TLS bursts, transforms or console fan-out through per-service limits and bounded backpressure | [ARCH] (MVP §3 L234) |
+| Proposed per-process ceilings (measured in M0, then frozen) | CP-020 publisher ≤ 1 core-equivalent and ≤ 256 MiB RSS per LB BlueField at the declared M1 view size; collector ≤ 5 % of one core per node; sampler ≤ 1 % of one core per data-service process; CP-006 ≤ 0.5 core and ≤ 256 MiB | [PROPOSED] (measure in M0, "telemetry/session budgets" are M0 exit evidence, MVP §21 L1570) |
+| Hook overhead | Measured empty/metadata-hook overhead is M0 exit evidence; span/metric emission per hook call stays bounded and batched | [ARCH] (MVP §21 L1570) |
+
+[ARCH] Telemetry and session budgets must be measured with worst-case rack pairs/classes, per-producer
+provenance and node drill-down rather than assuming sparse frames (MVP §16 L1173), and the 64-node
+telemetry/session/coverage budgets are M3 exit evidence (MVP §21 L1573).
+
+**Measurement and reporting rules.** Performance and qualification evidence built from this seam's counters
+follows these rules [ARCH] as cited; they fix which byte basis and which counters a published number may use:
+
+| Rule | Source |
+|---|---|
+| The primary write metric is acknowledged durable logical bytes/s and the primary read metric is verified logical bytes delivered to the client; physical disk bytes, network bytes, data reduction, CPU and memory are reported alongside | MVP §18 L1212 |
+| Throughput is measured with the selected encryption, reduction, authorization and redundancy policy enabled | MVP §18 L1212 |
+| A path with required decrypt/decompress buffers is never reported as universally zero-copy; native execution alone does not establish zero-copy | MVP §18 L1235; MKT §12 L596 |
+| The first tuning target is at least 80 % of the independently measured narrowest-stage throughput for a declared large-object workload (a diagnostic target); per-stage measurements, remaining bottlenecks and total application overhead are published | MVP §18 L1239 |
+| Useful throughput ≤ min(media, network, protected transform, memory-traffic, metadata/commit, frontend/client budgets); budgets are normalized to useful client bytes; raw wire, compressed physical and logical deduplicated bytes are different quantities (the `ByteBasis` split, §3.16) | CONF §10 L361-L363 |
+| Cold-cache and highly restricted ACL LIST/query cases are reported separately, never averaged away | MVP §18 L1264 |
+| Routing comparisons report end-to-end throughput/p99, scheduler and TLS costs, encoded fetch versus logical relay bytes, source disk work and fairness | MVP §18 L1306 |
+| Aggregate load-balancer NIC/DRAM/TLS saturation, aggregate scaling with many connections and the single-connection ceiling are measured explicitly | MVP §18 L1308, L1310 |
+| No speedup claim from owner locality alone or from a benchmark that omits frontend capacity, rack uplinks, connection skew, TLS termination and relay traffic | MVP §23 L1684 |
+| The raw/no-transform baseline is measured separately and needs no payload KMS | CONF §13.4 L509 |
+| Plugin profiles (disabled, metadata-only, streaming, full-validation, async OCR/vector, derived-GET) are benchmarked separately on BF3/BF4 from one node to 64 storage nodes | MKT §12 L624 |
+| Per-idle-namespace overhead, active-worker density, shared-service load, namespace fairness and foreground/repair reserves are measured under many small tenants plus one noisy tenant | MKT §17 L758 |
+| BF3 development results are reported separately from BF4 production evidence; a VM result is never a hardware claim | MVP §21 L1573; MVP §18 L1358 |
+
+## 9 Stage applicability
+
+Stages per MVP §21 L1554-L1585 and PDE §7 L139-L154 (brief §7). "fsp01" is the single development BF3
+B3220 in lab host fsp01 (brief §6): one card, DOCA 3.0, no BF4, no second failure domain, host-exported
+NVMe-oF data disk (development only), a DOCA Telemetry Service pod already running under kubelet, and no
+time sync (the clock boots more than a year behind until set from the host).
+
+| Stage | Frozen / built / qualified for this seam | Provable on fsp01 | Needs more hardware |
+|---|---|---|---|
+| **M0** Hardware and SDK feasibility | Freeze v1 of: sensitivity classes, `nvstx.log.v1`, audit envelope/kinds/batch layout and admission classes, metric registry rules and the §3.12 floor, histogram sets, `TraceContext` v1 and W3C mapping, `TrafficClass`/`TransferPurpose`/`ByteBasis`/`CounterKey`, NVTB/NVTC/NVTF layouts, assignment/snapshot/SSE/session schemas, `TEL_*` codes, MD family requests (§13). Pin the WebTransport/QUIC stack and browser matrix (OD-TEL-06) [ARCH] (MVP §23 L1686). Measure "telemetry/session budgets" and empty/metadata-hook overhead [ARCH] (MVP §21 L1570); deliver physical inventory and rack telemetry on BF3 and BF4 [ARCH] (MVP §21 L1570) | Single-publisher prototype in the single-DPU development profile [ARCH] (MVP §16 L1143); real 30 Hz sampling cadence and jitter on the A78AE cores; NVTF datagram size against the actual path (workstation → WireGuard → fsp01 → card OOB) or a CLI on fsp01; collector/publisher CPU and memory beside kubelet/OVS/DTS; audit spool fsync cost on the boot NVMe; clock-unqualified behaviour. All of it is BF3-only evidence, reported separately from BF4 (MVP §21 L1573), and the whole-stack fit counts the card's resident kubelet/OVS/DMS/XLIO/DTS | BF4 rack telemetry and budgets (M0 asks for both development targets); multi-publisher and successor measurements; anything cross-rack |
+| **DEV-0** Real foundation | Instrumentation begins in the empty host [ARCH] (MVP §21 L1560): `nv-stx-runtime` subscriber, structured logs, host-journal audit (J1) for enable/claim/package/upgrade/development mode, footprint report, management `mgmt.*` audit with pre-ack ordering; no collectors in the empty profile; then T1 outbox audit for raw object operations through CP-019, S1 spool, sealer, audit queries; protected audit and crash recovery are part of the real storage foundation [ARCH] (CPD §5 L194; PDE §7 L145) | Yes, all of it: zero-plugin host, development enable, PDK registration, CP-014/CP-019/CP-021/CP-013/CP-018/CP-023 slices; restart recovery of journal/spool/sealer; 24-hour idle write/wakeup drift including logs and audit. Disk latency/wear metrics (`nvstx_pf_*`) there measure the host-exported NVMe-oF volume, so they are labelled development-only and cannot qualify the DPU-owned-disk constraint (MVP §1 constraint 3); the audit spool sits on the card's boot NVMe | A DPU-owned data disk before any `nvstx_pf_*` media figure is published as qualification evidence |
+| **DEV-1** Developer environment | Causal traces from TLS handshake to S3 response and through the console channel; `D/requests/{id}/explanation`; bounded trace/log queries; development captures with labels; SSH/OS audit reconciliation after core restart [ARCH] (PDE §7 L146; MVP §21 L1561); causal instrumentation is built together with the first developer API and consumer [ARCH] (CPD §5 L195) | Yes. Trace propagation lb → storage over same-card local IPC; native `correlation_id` map with DOCA tasks on the card; OS-side audit source to reconcile must be discovered on the card (OD-TEL-18) | Remote lb → storage propagation over RDMA/TCP between cards |
+| **DEV-2** Reference plugin proof | Hook spans, per-hook metrics, `host.emit_metric`/`host.log` limits, scoped audit provenance (package digest, binding generation, hook, lease/job ID) for CP-007/CP-008; an agent diagnoses an injected failure from traces/logs [ARCH] (PDE §7 L147) | Yes | - |
+| **DEV-3** Parallel plugin work | CP-006 (OTLP profile, Prometheus mapping, scoped `/metrics`, sinks, alerts, R2 audit delivery) and CP-020 (collectors, publisher, baseline, planner, SSE, sessions) at their M1 scope; CP-005 backup audit/RPO; KMS audit and metrics; verifier admission audit and reliable admission telemetry [ARCH] (PDE §7 L148) | Single node: one publisher, no successor, local IPC collection; SSE + WebTransport to `nv-stxctl`; CP-006 to an OTLP collector run for the session (not the host's other projects); KMS and verifier exercised in the combined development profile only (not the dedicated KMS trust boundary); DTS as a vendor source through a SEAM-26 adapter if selected | Takeover, multi-publisher merge, cross-card checkpoint routing, an R2 sink independent of the cluster |
+| **DEV-4** Continuing qualification | Real multi-card failure tests for publisher takeover, baseline failover, rack moves, cross-rack accounting, and reconciliation of canonical vs hardware counters [ARCH] (MVP §21 L1564; MVP §18 L1313-L1315); production qualification restores verified production state and disables debug access, so `dev_forced` tracing and development captures end and production diagnostic restrictions apply [ARCH] (PDE §7 L149) | Counter plumbing with p0↔p1 port loopback traffic only (same-card loopback does not prove remote RDMA, PDE §2 L45) | ≥ 2 cards per rack, ≥ 2 racks, BF4, a switch (fsp01 ports are cabled port-to-port without a switch) |
+| **M1** Minimal functional MVP | Dual-channel rack telemetry contracts and a CLI consumer required [ARCH] (MVP §16 L1183; MVP §21 L1580); CP-020 producer sampling/accounting, shard lease/epoch, reliable checkpoint/replay and bounded QUIC/WebTransport publication as the M1 contract, scale in M3 [ARCH] (COV §4 L120); scoped telemetry reconciliation/takeover evidence on multiple independent nodes [ARCH] (MVP §21 L1571); API-B26 observability exports M1 and API-B27 stream/CLI contracts M1 [ARCH] (COV §2 L58-L59); CP-006 baseline [ARCH] (COV §4 L106); full audit of administrative mutations; profile identity and claim coverage in telemetry [ARCH] (MVP §4 L345) | The single-node development profile parts (one publisher, no successor) [ARCH] (MVP §3 L232; MVP §11 L762) | Takeover on independent nodes, 1+1 ingress pools, 3-4-node BF4 replicated storage |
+| **M2** Complete storage and security | Qualified telemetry providers and bounded backlog under failed destinations [ARCH] (MVP §21 L1572); CP-006 qualified audit sinks and failure policy [ARCH] (COV §4 L106); EC and direct cuObject traffic classes populated; KMS PQ-profile metrics for `pqc-authenticated-kms` | Sink-outage spool/backlog bounds on one card | EC across racks, direct cuObject clients, dedicated KMS cards |
+| **M3** Production and scale | 64-node telemetry/session/coverage budgets, fault and soak tests, distributed telemetry [ARCH] (MVP §21 L1573); API-B26/B27 scale [ARCH] (COV §2 L58-L59) | None beyond regression | 8-64 nodes, real ingress counts, multi-console subscribers |
+| M4 (optional, outside this seam's gates) | Graphical console at 30 FPS consuming these contracts; browser paint budgets are not this seam's (OD-TEL-15) [ARCH] (MVP §21 L1574) | - | - |
+
+## 10 Conformance tests
+
+Levels: unit, golden-fixture, real-card (fsp01 or any qualified BF3/BF4), multi-card. [ARCH] Real-card
+and multi-card tests run on physical cards; no VM substitutes for integration (MVP §21 L1564; PDE §7
+L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
+
+| ID | What | Level | Stage |
+|---|---|---|---|
+| CT-TEL-01 | S3 and management requests: `trace_id` = `RequestId`; `x-amz-request-id` matches; an inbound `traceparent` becomes a link only | unit + real-card | DEV-1 |
+| CT-TEL-02 | `TraceContext` encode/decode golden fixtures; 32-byte size; no baggage path compiles; W3C round trip | golden-fixture | M0 |
+| CT-TEL-03 | Compile-fail: S5 types (`NeverEmit`) cannot be passed to log/audit/metric/trace field APIs; DM ID types do not implement `MetricLabelValue` | unit (compile-fail) | M0 |
+| CT-TEL-04 | Secret canaries (test passwords, keys, tokens, rkeys, polling credential) injected through every API never appear in logs, audit, traces, metrics, errors, diffs, descriptors, previews, options, fixtures or bundles | real-card | DEV-1, repeated each stage [ARCH] (PCFG §7 L210) |
+| CT-TEL-05 | System-scope encoder rejects S3 fields (`TEL_SCOPE_FIELD_REJECTED`); routing logs contain no object names | unit | DEV-0 |
+| CT-TEL-06 | `nvstx.log.v1` golden fixtures; record bound; truncation flag; plugin `origin` | golden-fixture | M0 |
+| CT-TEL-07 | Disabling CP-006, CP-020, every bucket plugin, or turning log levels to off leaves mandatory audit capture, ordering and sealing unchanged | real-card | DEV-3 |
+| CT-TEL-08 | Kill the process between every step of T1/S1/J1 admission; an acknowledged mutation always has its audit event; a mutation whose audit failed was not performed | real-card | DEV-0 |
+| CT-TEL-09 | Fill spool/journal to each reserve tier: mutations refused with `TEL_AUDIT_RESERVE_FULL`/S3 503 at the mutation floor, reads continue, recovery actions continue at the recovery floor; no audit event lost; compaction never removes unsealed or unacknowledged R1 | real-card | DEV-0 (journal), DEV-3 (spool) |
+| CT-TEL-10 | Batch verification golden fixtures: digest chain, signature, contiguous sequence, outbox completeness; tampering (flip byte, drop event, reorder, replay batch) is detected | golden-fixture + real-card | M0, DEV-3 |
+| CT-TEL-11 | An OTLP metrics sink or vendor export configured for audit is rejected (`TEL_AUDIT_SINK_UNQUALIFIED`); R2 cursor advances only on `Durable`; sink outage keeps R1 and never drops audit | unit + real-card | DEV-3, M2 |
+| CT-TEL-12 | Audit and log planes are separate stores with separate permissions; disabling a binding keeps its completed audit | real-card | DEV-2 |
+| CT-TEL-13 | Cross-namespace attempts on audit queries, log/trace queries, metrics, exports, support bundles and cursors: each denied case paired with a permitted same-resource case; no counts, cursors or errors leak | real-card | DEV-3, M1 |
+| CT-TEL-14 | Plugin worker: unapproved metric name rejected; value bounds; log rate limit; logs marked untrusted; prompt-like plugin log text is not acted on by pdk-mcp | real-card | DEV-2 |
+| CT-TEL-15 | Verifier: admission state appears on the reliable channel only, with claim classes separate; no 30 Hz admission source; raw evidence needs the separate evidence grant (`mgmt:system.admission.evidence.read`, §7) | real-card | DEV-3 |
+| CT-TEL-16 | KMS: no key ID in any metric label or span attribute; key IDs present only in KMS audit; algorithm/provider decisions audited without secrets | real-card | DEV-3 |
+| CT-TEL-17 | Every management mutation (including rejected privilege escalation) produces an audit event with all ADMIN §3 L106 fields | real-card | DEV-0, M1 |
+| CT-TEL-18 | Development mode: every deployment and test record carries mode, `development_epoch` and signature-bypass state; every audit event produced in that mode carries mode and `development_epoch` | real-card | DEV-0 |
+| CT-TEL-19 | Export failure, span ring overflow or log sink failure never changes an S3 or management outcome | real-card | DEV-1 |
+| CT-TEL-20 | Every emitted metric name exists in `metrics.v1.yaml`; registry lint (units, suffixes, label domains, scope class) | unit (CI) | M0 |
+| CT-TEL-21 | Cardinality: labels never include request/transfer/object/chunk/upload IDs, client IPs or key IDs; overflow to `__overflow__` under a synthetic million-key workload | unit + real-card | DEV-1 |
+| CT-TEL-22 | Histogram aggregation across producers equals the histogram of the union; no averaged percentiles in any API | unit | M0 |
+| CT-TEL-23 | NVTB/NVTC/NVTF golden fixtures and fuzzing (truncated, oversized, unknown version, unknown entry kind) | golden-fixture + fuzz | M0 |
+| CT-TEL-24 | Known-volume transfers for every traffic class: one class per leg, purpose separate, class/purpose rollups never summed, local IPC excluded from within-rack totals | real-card (single node), multi-card (cross-rack) | DEV-3, DEV-4 |
+| CT-TEL-25 | Compressed chunk fetch plus expanded relay, replica/EC fan-out, HTTPS and direct RDMA including pulls, retries and partial failures, repair and external backup: canonical vs hardware counters reconcile within their byte bases; no double counted TX/RX; unknown attribution never treated as zero; committed placement aggregates checked against metadata/inventory including dedup, staging and migration copies | multi-card | DEV-4, M1/M2 [ARCH] (MVP §18 L1313) |
+| CT-TEL-26 | Missing hardware counters show `unavailable`, never 0; footprint `Unavailable` fields render as such | real-card | DEV-0 |
+| CT-TEL-27 | Rate oracle: restart, counter reset, duplicate, missing interval, reordering, epoch nonce change: no negative rate, false spike or false zero; gap yields `GapAverage` | unit (property-based) | M0 |
+| CT-TEL-28 | Drop all fast traffic on producer→publisher and publisher→console paths: complete one-second state continues; baseline never derived from datagrams | real-card | DEV-3 [ARCH] (MVP §18 L1314) |
+| CT-TEL-29 | Assignment planner: disjoint complete assignment, explicit empty shards, missing producers listed, stability under member add/remove, no cross-rack assignment | unit + multi-card | M0, DEV-4 |
+| CT-TEL-30 | Publisher replacement: old-generation and mirror datagrams rejected; producer epochs continue; publisher restart does not reset producer counters | multi-card | DEV-4, M1 |
+| CT-TEL-31 | Assignment authority down and all publishers in a rack down: no improvised owner, coverage incomplete, healthy racks continue, whole-rack loss is absence not zero | multi-card | DEV-4 |
+| CT-TEL-32 | 30 Hz genuineness: sampler cadence/jitter measured; slower sources flagged; no repeated 1 Hz values; large completion not smeared | real-card | DEV-3, M0 measurement |
+| CT-TEL-33 | Rack move: measurements split/fenced at the boundary, ambiguous intervals flagged, history not rewritten | multi-card | DEV-4 |
+| CT-TEL-34 | Injected forged or replayed datagrams/batches cannot change configuration, authority, audit, billing or authorization state | real-card | DEV-3 |
+| CT-TEL-35 | SSE: snapshot/cursor ordering, replay dedup, expired/forged/mismatched cursor → `reset`, baseline replacement → `reset` + snapshot, partition → visible stale/gap | real-card + multi-card | DEV-3, M1 |
+| CT-TEL-36 | Cross-namespace subscription, forged cursor, unauthorized physical-counter access and revocation during both channels | real-card | DEV-3 [ARCH] (MVP §18 L1313) |
+| CT-TEL-37 | WebTransport: no ticket / expired / revoked / wrong origin / wrong endpoint / reliable-only session; blocked UDP keeps the 1 Hz view and shows fast unavailable; negotiated datagram limits and MTU changes; connection-consistent QUIC routing through any frontend; publisher replacement and reconnect beyond replay retention | real-card, multi-card for routing/replacement | DEV-3, M1 [ARCH] (MVP §18 L1314; MVP §16 L1193) |
+| CT-TEL-38 | Snapshots, dictionaries, resets and assignments never sent as datagrams (capture inspection) | real-card | DEV-3 |
+| CT-TEL-39 | Overload the fast channel and the export path: reliable delivery and S3 throughput stay within their reserves; fast backlog ≤ 2 frames | real-card, multi-card at scale | DEV-3, M3 |
+| CT-TEL-40 | Per-I/O path inspection: no message, TiKV mutation or contended atomic per I/O for telemetry (perf counters and code review gate) | real-card | DEV-1 |
+| CT-TEL-41 | Empty core: no collector, capture, DOCA discovery or outbound telemetry; footprint report works with zero plugins | real-card | DEV-0 |
+| CT-TEL-42 | Vendor source adapter: source timestamps, cadence, gaps preserved; unknown tenant mapping stays system-only; no 30 Hz claim from a slower vendor feed | real-card | DEV-3 (when an adapter is selected) |
+| CT-TEL-43 | Development capture: label present, stored only in the artifact store, no automatic upload, access-controlled | real-card | DEV-1 |
+| CT-TEL-44 | Core killed; SSH restart; OS audit evidence reconciled with original source/timestamps and import-order sequence | real-card | DEV-1 |
+| CT-TEL-45 | Bucket access-log export writes into a bucket that is itself logged: no recursion; mandatory audit unaffected by owner export settings | real-card | M2 (FF-024 when built) |
+| CT-TEL-46 | 64 storage nodes plus declared ingress/namespaces/subscribers: actual 30 Hz cadence, 1 Hz checkpoints, per-channel latency/age/jitter/coverage, collector/publisher CPU/memory/network | multi-card | M3 [ARCH] (MVP §18 L1313) |
+| CT-TEL-47 | Multiple active publishers per rack, simultaneous console subscriptions across racks, local adapter traffic that bypasses S3, A→B RDMA pull reported by the rack-B receiver, merge distinct contributions, reject mirrors, missing vs empty shards, certificate/origin/revocation failures, reconnect storms | multi-card | M1, M3 [ARCH] (MVP §18 L1315) |
+| CT-TEL-48 | Lose one physical DPU with all its roles in the multi-node combined profile: surviving telemetry capacity validated | multi-card | M1/M3 [ARCH] (MVP §18 L1317) |
+| CT-TEL-49 | Restart an nv-stx-lb member with empty caches and replace it without copying local state: committed objects, quotas, audit evidence (every acknowledged mutation has its `AuditRef`) and persistent writer locks stay correct | multi-card | M1 [ARCH] (MVP §18 L1309) |
+| CT-TEL-50 | Raw/no-data-KMS profile with the data-KMS service removed: enrollment/admission, TLS, metadata and audit work; audit persistence encryption is toggled independently of payload encryption and each stream's status reports `encrypted`/`plaintext` truthfully | real-card | DEV-3 [ARCH] (MVP §18 L1342; CPD §6 L275) |
+| CT-TEL-51 | Management failover: audit, idempotency and convergence hold; billing reconciliation and invoice finalization are unchanged when all 30 Hz traffic is dropped | multi-card | M1 [ARCH] (MVP §18 L1344; ADMIN §8 L255) |
+| CT-TEL-52 | Selected NVIDIA integration: real telemetry cadence, counter reset/deduplication, bounded overhead, loss/replay with the reliable/audit/billing contracts independent; inaccurate, stale and discontinuous clock evidence | real-card | DEV-3 when an adapter is selected [ARCH] (NVI §6 L176; MVP §18 L1360) |
+| CT-TEL-53 | Forged/stale security observations, unknown tenant mappings, policy timeout and scope filtering: no role grant, cross-namespace event leakage, retained-data deletion or key release | real-card | DEV-3 when an adapter is selected [ARCH] (NVI §6 L174) |
+| CT-TEL-54 | An NVTB/NVTC section for a namespace the collector's admission does not cover, or naming a producer outside the installed shard, is dropped with `reason = scope` and never counted | real-card | DEV-3 [ARCH] (MVP §16 L1193) |
+| CT-TEL-55 | Pause and crash the core: console reports loss/not-ready and diagnostic gaps, health is never forged, operation IDs reconcile after recovery | real-card | DEV-1 [ARCH] (PDE §8 L165) |
+| CT-TEL-56 | Combined development profile on each declared combined SKU: nv-stx-lb and nv-stx-storage together with real XFS, namespace metadata, the protected logical infrastructure catalog, encryption and both telemetry channel types (fsp01 proves the BF3 B3220 only; BF4 needs its own card) | real-card | DEV-3, M1 [ARCH] (MVP §18 L1317) |
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types / rules |
+|---|---|---|
+| SEAM-01 workspace-crates (WS) | Owns crate layering and dependency allowlists | `nv-stx-telemetry` at L1; only `nv-stx-runtime` installs subscribers; QUIC stack and `rustls` for CP-020 need allowlist entries (OD-TEL-06) |
+| SEAM-02 domain-model (DM) | Identity and generation types | `RequestId` (canonical `rq_` text in `x-amz-request-id` and logs), `NodeId`, `RackId`, `TopologyGeneration`, `DevelopmentEpoch`; TEL ID kinds `0x00A0`-`0x00A8` (`ProducerId`, `PublisherId`, `ShardId` and `TelemetrySessionTicketId` are ordinary `TypedId`s, §3.18); `AssignmentGeneration` requested as a §3.8 generation (§13); DM IDs do not implement `MetricLabelValue`; `ClaimClass` declared in `nv-stx-types` |
+| SEAM-03 metadata-store (MD) | Stores T1/T2 audit sources, sealed batches, assignment descriptor, baseline lease | Outbox `audit.required`, mandatory consumer `audit-sealer`, audit families allocated in SEAM-03 §3.4.4-§3.4.6 (§13), existing infrastructure family `0x11 TelemetryAssignment` with a 16-byte `shard_id` (OD-TEL-20), `nvstx_md_*` metrics of SEAM-03 §3.24 as rows of `metrics.v1.yaml`; the CP-019 LB adapter's `AppendMeterCheckpoint` carries `ProducerKind` as its `u8` code (1 = `LbRelay`, SEAM-03 §3.16), with no `nv-stx-metadata` → `nv-stx-telemetry` edge |
+| SEAM-04 persistence-format (PF) | Metrics and isolation alarms | `nvstx_pf_*` names; `pf.ownership.mismatch` audit |
+| SEAM-05 object-io-protocol (IO) | Emits mutation audit (E11) and phase spans | `AuditAdmission::attach`, phase spans keyed by the SEAM-05 `IoStep` enum (`W1`..`W7`, `R1`..`R7`; requested, §13), `publication` state attribute |
+| SEAM-06 locking-fencing (LK) | Emits `lk.*` audit; owns time policy | `ClockQualityStamp` values; OD-LK-13 fan-out |
+| SEAM-07 s3-api (S3) | Request IDs and S3 error mapping | `x-amz-request-id` = canonical `rq_` text of the `RequestId`, whose bytes are the root trace ID; `TEL_AUDIT_RESERVE_FULL` → 503 (OD-S3-16) |
+| SEAM-08 lb-storage-rpc (RPC) | Carries trace context and audit evidence | `TraceContext` v1 in the 32-byte envelope field `trace` (exact length; a new version needs a SEAM-08 feature bit), `AuditEvidence`/`AuditRef` as generated wire messages; no `nv-stx-rpc` → `nv-stx-telemetry` crate edge (SEAM-08 §3.2); load hints are not telemetry |
+| SEAM-09 data-transport (TR) | Defines legs and actual path; TEL defines classes and counting | `TrafficClass`, `TransferPurpose`, `ByteBasis`, `TransportKind` codes in `CounterKey`, INV-TR-32/33 |
+| SEAM-10 native-ffi (FFI) | Native counters and correlation IDs | `correlation_id` map, `nvstx_native_*` |
+| SEAM-11 cluster-topology (TOP) | Inventory, rack identity, pool membership, failure events | Topology dictionary, `TopologyGeneration`, planner inputs |
+| SEAM-12 network-topology (NET) | Listeners, ports, UDP reachability, HAProxy limits | Listeners `lb.telemetry.wt`, `lb.telemetry.ingest`, `lb.telemetry.local`, `cp020.telemetry.checkpoint` (0x0004), `tel.collector.local` (0x00A0), `tel.baseline.view` (0x00A1), `agent.mgmt.cluster` (0x0007, cluster-authority racks routes, §3.22); OD-NET-07, OD-NET-08 |
+| SEAM-13 service-identity (ID) | mTLS identities, sealer/ticket signatures, verifier audit | Signature algorithm, `id.*` kinds, `ClaimClass` semantics (type in `nv-stx-types`) |
+| SEAM-14 authn-authz (AUZ) | Authorizes audit/observability reads and sessions | Requested actions in the SEAM-14 §3.9 grammar (§7): `mgmt:system.audit.list\|export`, `mgmt:tenants.audit.list\|export`, `mgmt:namespaces.observability.audit.list\|export`, `mgmt:namespaces.observability.racks.read`, `mgmt:namespaces.observability.racks.drilldown`, `mgmt:system.observability.racks.read`, `mgmt:system.admission.evidence.read` |
+| SEAM-15 key-provider (KEY) | Propagates trace context to KMS; key-use spans | No key IDs in spans or metrics |
+| SEAM-16 plugin-extension (EXT) | Hook spans/metrics, worker telemetry host calls, job trace links | `host.emit_metric`, `host.log`, `ExtensionProvenance`, `ext.*` kinds |
+| SEAM-17 management-api (MGT) | Routes for audit, observability, racks, sessions, `D/` explanations | Payload schemas from this seam; route paths flagged |
+| SEAM-19 deployment-runtime (DEP) | Process model, file paths, core state budget split, journal format | Log/audit bounds; CP-006/CP-020 processes; OD-TEL-17; `nv-stx-helper`/`nv-stx-updater` outcomes as `dep.helper.*`/`dep.upgrade.*` on J1 |
+| SEAM-20 errors-retries (ERR) | Code registry and mappings | `TEL_*` codes (§6) in `schemas/errors/tel.v1.toml` (domain `0x12`); management problem mapping (§3.21 there); log `err` object `{code, kind, retry, effect, guard?, origin?}`, `attempt` and `idem_fp` carry the SEAM-20 §3.27 values; `err` metric rows |
+| SEAM-21 admission-quotas (ADM) | Reserves, fairness, overload | Audit reserve tiers, telemetry/session ceilings, `nvstx_adm_*` rows contributed to `metrics.v1.yaml` (names and labels fixed in SEAM-21 §3.23) |
+| SEAM-22 kms-service (KMS) | KMS audit store and quorum | `kms.*` kinds, K1 path; the K1 store follows the §3.9 reserve tiers and raises `TEL_AUDIT_RESERVE_FULL`, with KMS exemptions (revocation always commits) recorded by SEAM-22 |
+| SEAM-23 console-distribution (CON) | Console audit and channel trace propagation | `con.*` kinds, C1 path, `parent_untrusted` |
+| SEAM-24 backup-recovery (BAK) | Backup audit and RPO lag | `bak.*` kinds, `nvstx_backup_rpo_lag_seconds` |
+| SEAM-25 billing-metering (BIL) | Display of billing progress only; L1 same-layer consumer of `nv-stx-telemetry` | Live streams are never a ledger (INV-TEL-25); `nv-stx-billing` re-exports `ProducerId`, `ProducerKind` and `ProducerEpoch` through the edge `["nv-stx-billing", "nv-stx-telemetry"]` (§3.3, §3.18; SEAM-01 §3.3; SEAM-25 §3.9); `CounterCheckpoint.producer_kind` is the §3.18 code encoded as protobuf `uint32` |
+| SEAM-26 nvidia-platform (NVP) | Vendor `TelemetrySource`/`ExportSink`/`ClockQualitySource` adapters | `VendorObservation`, scope mapping, cadence rules; `nvp.*` audit kinds `0x000Exxxx` |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-TEL-01 | Which party issues the assignment descriptor ("the existing namespace management authority", MVP §16 L1145) | (a) nv-stx-agent management host + CP-023, committed in MD; (b) CP-020 baseline role self-authoritative; (c) TOP/CP-013 | (a): CP-020 planner proposes, the management authority validates against TOP's topology generation and commits in MD; no new consensus service | M0 with SEAM-03, SEAM-11, SEAM-17 |
+| OD-TEL-02 | Is the headless `nv-stx-console` on the telemetry path? | (a) not on the 30 Hz path; direct subscribers are `nv-stxctl` and the later graphical console; (b) console proxies SSE; (c) console aggregates | (a); `nv-stx-console` may later serve the static UI assets (CON) but never relays or aggregates rack telemetry | M0 with SEAM-23 |
+| OD-TEL-03 | Audit reserve full behaviour (MVP §16 L1195 says "such as") | (a) tiered §3.9; (b) block all requests; (c) reject only mutations, no floors | (a) | M0 with SEAM-07, SEAM-21 |
+| OD-TEL-04 | Where R1 lives for infrastructure/administrative audit | (a) per-domain `AuditEvent`/`AuditHead` families with the outbox's gap-free head pattern; (b) give those domains an outbox | (a) | M0 with SEAM-03 |
+| OD-TEL-05 | Read-access audit when namespace policy requires it | (a) A2 begin-durable + completion; (b) A1 full record before first byte; (c) sampled only | (a) | M0 with SEAM-07, SEAM-05 |
+| OD-TEL-06 | QUIC/WebTransport stack and browser matrix (MVP §23 L1686) | Pin one Rust QUIC/HTTP/3/WebTransport stack for publisher, internal QUIC and the CLI client; qualify browsers | One stack, exact pins, added to the SEAM-01 allowlist with `rustls` for `cp-020-rack-telemetry` and `nv-stxctl` (feature-gated); qualify in M0 | M0 with SEAM-01, SEAM-12 |
+| OD-TEL-07 | Internal fast-batch transport collector → publisher | (a) QUIC DATAGRAM over mTLS; (b) UDP + DTLS; (c) SEAM-08 framing | (a), same stack as OD-TEL-06; `AF_UNIX` seqpacket on the same card; reliable checkpoints over TCP with TLS 1.3 mTLS, matching SEAM-12 OD-NET-07 | M0 with SEAM-12 |
+| OD-TEL-08 | Baseline service placement and partitioning | (a) active/standby pair, one partition in M1, hash(namespace) partitions in M3; (b) one per rack | (a), placement constrained so the checkpoint route never depends on a single fast publisher; hosting process decided 31 Oct 2026 (cross-seam audit): a separate `nv-stx-provider@cp-020` process in its baseline role on nodes assigned `TelemetryBaseline` (SEAM-11 §3.8; SEAM-12 listeners 0x0004 `cp020.telemetry.checkpoint` and 0x00A1 `tel.baseline.view`), never nv-stx-agent | Hosting process: decided; partitioning: M1 with SEAM-12 |
+| OD-TEL-09 | SSE payload encoding | JSON / binary | JSON (browser-native, low rate) | M0 |
+| OD-TEL-10 | Trace identity for console/PDK-originated operations | Adopt console trace ID / mint new with link | Mint new `RequestId` on the card with a span link (`parent_untrusted`) | M0 with SEAM-23 |
+| OD-TEL-11 | Producer `boot_seq` persistence | Persisted counter + nonce / random only | Persisted counter in node state + random nonce | M0 with SEAM-19 |
+| OD-TEL-12 | Histogram representation | Fixed explicit buckets / OTel exponential | Fixed explicit sets in v1; evaluate exponential in M3 | M0 |
+| OD-TEL-13 | `bucket` label in namespace metrics | Never / opt-in bounded / always | Opt-in per namespace, bounded by bucket limit and series budget | M1 |
+| OD-TEL-14 | Audit batch signature algorithm and key | Sealer service identity key / dedicated audit-signing key | Service identity key per SEAM-13; sealing cadence 256 events/256 KiB/200 ms | M0 with SEAM-13 |
+| OD-TEL-15 | Browser rendering budget (30 FPS paint, decode, resume) has no catalogue seam | Leave to the graphical console design / add a seam | Leave to the M4 console design; TEL keeps only stream-side obligations | M4 planning |
+| OD-TEL-16 | Fast-channel client in the core-only `nv-stxctl` | Always / feature-gated / workstation only | Feature-gated: included only if the measured core-only installed size stays within MVP §3 L195; otherwise the on-card CLI shows 1 Hz only and the PDK/workstation `nv-stxctl` carries the fast client | M0 with SEAM-19 |
+| OD-TEL-17 | Split of the 16 MiB empty-host state budget and log sink | Own bounded files / journald | Own bounded files with SEAM-19's proposed split (identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB, SEAM-19 §3.20); SEAM-19's `DEP_AUDIT_RESERVE_FULL` collapses into `TEL_AUDIT_RESERVE_FULL` so one code reports a full audit reserve | M0 with SEAM-19, SEAM-20 |
+| OD-TEL-18 | OS audit source for SSH/OS reconciliation on the card | journald/sshd logs / Linux audit subsystem / both | Discover on the qualified image; journald + sshd records as minimum, recorded as `origin=os-reconciled` | DEV-1 |
+| OD-TEL-19 | Route paths for fast-session tickets and causal explanations | as proposed in §3.22 / alternatives | `POST /v1/namespaces/{id}/observability/racks/sessions`; `D/requests/{id}/explanation` per PDE | M0 with SEAM-17 |
+| OD-TEL-20 | Where the authoritative telemetry assignment lives and how wide `ShardId` is: SEAM-03 allocates infrastructure family `0x11 TelemetryAssignment` keyed `(site_rack, shard_id:u32)`, while SEAM-02 registers `ShardId` as kind `0x00A2`, an ordinary 16-byte `TypedId` | (a) SEAM-03 `0x11` records with per-namespace descriptors rendered from them, `shard_id` widened to u64; (b) same, TEL narrows `ShardId` to u32 inside the 8-byte wire fields; (c) a namespace-domain descriptor record; (d) as (a), with `shard_id` the 16-byte SEAM-02 kind | Width decided 31 Oct 2026 (cross-seam reconciliation, following the SEAM-02 registry owner): `shard_id` is the 16-byte SEAM-02 kind `0x00A2` (`hd`) in SEAM-03 family `0x11` and in NVTB/NVTF (16-byte fields, §3.20, §3.22); an 8-byte wire form would need a SEAM-02 OD-DM-20 exception, not a private TEL form. Location: (a) | Width: decided (SEAM-03 changes `0x11` to a 16-byte `shard_id` in step); location: M0 with SEAM-03, SEAM-11 |
+| OD-TEL-21 | Management problem document when the audit reserve fills | (a) `507 state_budget_exhausted` (SEAM-17 §6.3, OD-MGT-09; SEAM-21 OD-ADM-20); (b) `503 audit_reserve_exhausted`; (c) the SEAM-20 §3.21 mapping of kind `resource_exhausted` (SEAM-20 §3.6, OD-ERR-12) | (c): management problem per SEAM-20 §3.21: `code = resource_exhausted`, `detail_code = TEL_AUDIT_RESERVE_FULL`, HTTP status from SEAM-20 (503, unless SEAM-20 registers a per-code `http` override under OD-ERR-04); S3 stays `503 ServiceUnavailable` (SEAM-07 OD-S3-16). SEAM-20 owns the mapping to management problem documents (brief §3) and has no `state_budget_exhausted` kind | M0 with SEAM-17, SEAM-20, SEAM-21 |
+
+## 13 Change protocol
+
+Any change to this seam updates, in the same change set (see router skill `nv-stx-seams` and
+`.claude/skills/nv-stx-seam-telemetry-audit/SKILL.md`):
+
+1. This document (version, changelog, invariants, tests, source trace) and `SEAM_VERSION` in
+   `crates/nv-stx-telemetry/src/lib.rs`.
+2. Code: `crates/nv-stx-telemetry/**`, `crates/nv-stx-kernel/src/resources/audit/**`,
+   `providers/cp-006-telemetry-export/**`, `providers/cp-020-rack-telemetry/**`, the subscriber in
+   `crates/nv-stx-runtime/`, and every enforcement point tagged `// SEAM-18 INV-TEL-NN`.
+3. Schemas and fixtures: `schemas/telemetry/**`, `schemas/errors/tel.v1.toml`, and the coverage
+   manifest entries for each schema.
+4. Neighbour documents whose interface rows change:
+   - SEAM-02: add ID kinds in a TEL range `0x00A0-0x00AF` [PROPOSED]: `0x00A0 tp ProducerId`,
+     `0x00A1 pb PublisherId`, `0x00A2 hd ShardId`, `0x00A3 au AuditEventId`,
+     `0x00A4 ts TelemetrySessionTicketId`, `0x00A5 xs ExportSinkId`, `0x00A6 ar AlertRuleId`,
+     `0x00A7 sb SupportBundleId`, `0x00A8 cp CaptureId` (registered in SEAM-02 §3.2 as ordinary `TypedId`s:
+     16 CSPRNG bytes, canonical `<prefix>_` + 26 base32 text; no derived or u64 form); a §3.8 generation row
+     `AssignmentGeneration` (scope: infrastructure telemetry assignment; advanced on each committed assignment
+     change; semantics TEL). `BaselineEpoch` is a TEL-local random incarnation tag, not a generation, and needs no
+     SEAM-02 row. Codes 0x00A0-0x00AF are TEL's per SEAM-02 §3.2; prefixes were checked against every seam's rows (`hd` replaces `sh`, which is SEAM-16's `ScheduleId`; `cp` stays `CaptureId` because SEAM-14 moved `ScopedCapabilityId` to `sk`). `ClaimClass` is declared in `nv-stx-types` (SEAM-02), semantics SEAM-13.
+   - SEAM-03: record families [PROPOSED; the values below are final in SEAM-03 §3.4.4-§3.4.6, which allocated
+     them as requested (OD-TEL-04 (a) adopted there)]: namespace domain `0x90 AuditBatch (stream_kind:u8, partition:u16,
+     batch_seq:u64)`, `0x91 AuditStreamHead (stream_kind:u8, partition:u16)`, `0x92 AuditForwardCursor
+     (node_id, boot_seq:u32)`, `0x93 AuditExportCursor (sink_id, stream_kind:u8, partition:u16)`;
+     infrastructure domain `0x12 AuditEvent (partition:u16, seq:u64)`, `0x13 AuditHead (partition:u16)`,
+     `0x14 AuditBatch (partition:u16, batch_seq:u64)`, `0x15 TelemetryBaselineLease (partition:u16)`;
+     administrative domain `0x20 AuditEvent`, `0x21 AuditHead`, `0x22 AuditBatch` (`0x0C`/`0x0D` are taken
+     by IdentityBinding/PluginPackage and `0x10`-`0x1F` by billing); reuse of SEAM-03's existing
+     infrastructure family `0x11 TelemetryAssignment` for the assignment record with `shard_id` widened to the
+     16-byte SEAM-02 kind `0x00A2` (§3.19, OD-TEL-20); `nvstx_md_*` metrics as rows of `metrics.v1.yaml` (§3.11); outbox
+     consumer `audit-sealer` (mandatory).
+   - SEAM-05: an `IoStep` enum (`W1`..`W7`, `R1`..`R7`, its §3.7 and §3.21 phases) used as the `phase` attribute
+     of the `io.*` spans (§3.14).
+   - SEAM-07 (request ID as canonical `rq_` text, 503 mapping), SEAM-08 (`TraceContext` in the exact 32-byte
+     `trace` field, `AuditRef`), SEAM-09 (enum ownership),
+     SEAM-10 (correlation map), SEAM-12 (keep listeners 0x0004 `cp020.telemetry.checkpoint`, 0x00A0 `tel.collector.local`, 0x00A1 `tel.baseline.view` and 0x0007 `agent.mgmt.cluster` for the racks routes aligned with §3.22; keep `nvtel/1` and `nvtel-ckpt/1` aligned), SEAM-13 (signature algorithm), SEAM-14 (action
+     names of §7 in `actions.v1.json`), SEAM-17 (routes), SEAM-19 (budget split, processes), SEAM-20 (codes, §3.27 log
+     fields, `err` metric rows), SEAM-21 (reserves, `nvstx_adm_*` rows), SEAM-22 (K1 reserve follows §3.9 and raises
+     `TEL_AUDIT_RESERVE_FULL`), SEAM-03/09/12/15/21 (metric rows in `metrics.v1.yaml` instead of per-seam files, §3.11),
+     SEAM-15 and SEAM-16 (a `TraceContext` field in the KEY protocol and the worker RPC), SEAM-22/23/24/26
+     (audit kinds, contributed as rows of `schemas/telemetry/audit-kinds.v1.yaml`), SEAM-26 (vendor adapters, `nvp.*` kinds), SEAM-19 (`dep.helper.*` kinds for nv-stx-helper/nv-stx-updater outcomes).
+   - SEAM-01: dependency allowlist for the QUIC/WebTransport stack and `rustls` in
+     `providers/cp-020-rack-telemetry/` and feature-gated `tools/nv-stxctl/` (OD-TEL-06/16); the L1 same-layer
+     edge `["nv-stx-billing", "nv-stx-telemetry"]` that SEAM-25 §3.2 relies on (§3.3).
+5. Tests: the CT-TEL rows affected; golden fixtures regenerate only with a version bump; real-card
+   scenarios under `tests/scenarios/telemetry/` rerun on fsp01 (single-node subset) and multi-card where
+   applicable.
+
+Changes that are never allowed without an architecture change: making any live stream authoritative,
+letting a provider or bucket setting disable mandatory audit, letting a metrics or vendor path
+acknowledge audit, adding per-object or per-request metric series, or exposing an unauthenticated UDP
+feed.
+
+## 14 Source trace
+
+| Requirement / statement | Citation |
+|---|---|
+| Kernel keeps event/counter emission, mandatory audit admission/ordering, protected spool; CP-006/CP-020 required product-service plugins; release gates; bounded callbacks | MVP §16 L1085; MVP §20 L1438, L1476; CPD §3 L129; MKT §3 L129 |
+| CP-006 OTLP profile, Prometheus mapping, export outside handlers, audit via protected spool and qualified acknowledgment | CPD §3 L127-L129; COV §4 L106 |
+| CP-020 source accounting, reliable 1 Hz, 30 Hz UDP, discovery, takeover | CPD §4 L160; COV §4 L120; MVP §3 L171-L172 |
+| Scoped audit provenance fields; per-hook metrics; redaction; optional consumer failure | MVP §16 L1087 |
+| Structured log fields; redaction; routing logs opaque | MVP §16 L1089 |
+| Audit separate from logs; audited event list; infrastructure audit; integrity batches; scope enforcement | MVP §16 L1091 |
+| OTel/Prometheus streaming; required metrics | MVP §16 L1093 |
+| Attestation audit; reliable admission telemetry; not a 30 Hz source | MVP §16 L1095; MVP §3 L262-L280 |
+| KMS metrics, bounded labels, key IDs only in audit | MVP §16 L1097; MVP §10 L663, L678, L708 |
+| LB metrics; route explanations in sampled traces | MVP §16 L1099 |
+| Pool/tier metrics; HAProxy measured separately; reserve alerts | MVP §16 L1101 |
+| PUT relay vs protection bytes; HTTPS vs cuObject split | MVP §16 L1103; MVP §18 L1312 |
+| Publisher self-metrics; heartbeat is not producer coverage | MVP §16 L1105 |
+| Vendor feeds; Firefly clock quality; unknown tenant system-only | MVP §16 L1107; NVI §2 NVI-03 L35, NVI-06 L53-L55; NVI §3 L128-L136 |
+| Live view keys, frame contents, aliases vs stable IDs, live view table | MVP §16 L1111-L1119 |
+| Traffic classes, purpose, direction, local IPC exclusion | MVP §16 L1121 |
+| Placement aggregates from committed events plus reconciliation | MVP §16 L1123 |
+| Counter collection; missing visibility; byte bases; accounting point; no request/transfer ID labels | MVP §16 L1127-L1131 |
+| Cumulative counters, epochs, monotonic rates, no false rates, histogram aggregation | MVP §16 L1133 |
+| Topology generation at measurement; rack-pair vs link view; cardinality bound | MVP §16 L1135-L1137 |
+| Rack-local publisher on each admitted LB, companion process, collect bypass traffic, no cluster-wide fast hop | MVP §16 L1141; MVP §3 L162; MVP §12 L824 |
+| One shard per active LB; disjoint producers; successor; mirrors; single-DPU profile | MVP §16 L1143 |
+| Assignment descriptor contents and distribution; credentials scoped | MVP §16 L1145 |
+| Failover, old-generation rejection, epochs across handoff, no improvised owner, rack moves | MVP §16 L1147 |
+| Reporting vs source vs destination rack; merge rules | MVP §16 L1149 |
+| Baseline service, independent checkpoints, failover placement | MVP §16 L1151 |
+| Two channel types; reliable content; fast samples disposable; no authority from fast frames | MVP §16 L1155 |
+| Snapshot and SSE endpoints; no credentials in URLs; discovery via snapshot | MVP §16 L1157; ADMIN §9.3 L304 |
+| Meaning of reliable; complete update every second; prompt topology/reset/health | MVP §16 L1159 |
+| 30 Hz sampling, 1 Hz publication, 30 FPS; 33.333 ms; no repeated values | MVP §16 L1161 |
+| Per-worker counters; monotonic scheduling; no TiKV/Prometheus/per-I/O; checkpoints; 250 ms hints separate | MVP §16 L1163 |
+| Completed-transfer counters; event-driven topology; verified 30 Hz hardware fields | MVP §16 L1165 |
+| Latency targets; late/stale thresholds; clock uncertainty; heartbeats | MVP §16 L1167 |
+| Encode once and fan out; replay ring 60 s and bytes; no fast replay; export for history | MVP §16 L1169 |
+| Budgets per namespace; 1,920 samples example; egress formula; replay storage | MVP §16 L1171 |
+| Ceilings, reconnect backoff, congestion degrades fast only | MVP §16 L1173 |
+| Snapshot boundary; cursor replay at-least-once; reset; any endpoint; scope revalidation; epochs tracked separately | MVP §16 L1175 |
+| Separate queues; fast backlog two frames; slow consumers; prompt flush | MVP §16 L1177 |
+| Client correlation and merge rules | MVP §16 L1179 |
+| Namespace isolation of views; privileged physical endpoint; revocation deadline | MVP §16 L1181 |
+| Console rendering contract; CLI consumer required in MVP | MVP §16 L1183 |
+| WebTransport/QUIC DATAGRAM; direct multi-session merge | MVP §16 L1187 |
+| No raw UDP; reliable-only session not fast channel; disposable samples only | MVP §16 L1189 |
+| Datagram record contents, size limits, coverage tracking | MVP §16 L1191 |
+| HAProxy cannot carry QUIC; direct endpoints; connection-ID continuity; test matrix | MVP §16 L1193 |
+| Bounded spools; debug sampling; audit never lost; reserve-full behaviour; no per-object series | MVP §16 L1195 |
+| Empty core starts no collectors and sends no unsolicited telemetry | MVP §3 L189; MKT §1 L31; CPD §1 L39 |
+| Core state ≤ 16 MiB including audit and logs; idle wakeups/writes | MVP §3 L197-L200 |
+| Footprint targets never weaken audit; compaction keeps security records | MVP §3 L206; ADMIN §1.2 L54; COV §3 L87; CPD §6 L261 |
+| Development mode tracing; mode and signature bypass explicit | MVP §1 L22; MVP §3 L250; MVP §4 L310; PDE §3 L60 |
+| Claim classes; device evidence, software authorization and service identity separate | MVP §3 L262, L280; MVP §18 L1323 |
+| Profile identity/claim coverage in telemetry from M1; propagation of namespace/profile/generation | MVP §4 L345, L349; CONF §1.3 L71 |
+| GC metrics | MVP §6 L407 |
+| Ownership on every event; recovery/integration isolation | MVP §6 L413, L422 |
+| Physical usage separate; reserves protected | MVP §6 L456, L460 |
+| Outbox carries audit events | MVP §6 L482; SEAM-03 §3.12 |
+| Lock and clock audit | MVP §7 L552, L570 |
+| Completion events report observed transfer outcomes only | MVP §9 L607; MKT §6 L207 |
+| Audit encryption is a selected profile capability; encrypted vs plaintext reported | MVP §10 L649; MKT §16 L718; CPD §1 L55; CPD §6 L275 |
+| PQ claims do not cover telemetry; PQ at boundaries, not per frame | MVP §10 L730, L740 |
+| Under-protection never hidden; per-rack protection exposure | MVP §11 L808-L810 |
+| Statelessness of LB; missing audit prevents success | MVP §12 L852-L854 |
+| Stale telemetry never makes a worker idle (routing side) | MVP §12 L892 |
+| Degraded-transport metrics visible | MVP §12 L958 |
+| Audit inheritance | MVP §13 L983 |
+| RPO lag exposure and alert | MVP §14 L1009 |
+| Configuration audit and previewable diff; desired vs effective with redacted diffs | MVP §15 L1027, L1047; PCFG §3 L74; PCFG §4 L95 |
+| Telemetry providers supply reliable state and direct rack streams | MVP §15 L1029 |
+| Live streams are not a billing ledger | MVP §15 L1067; ADMIN §7 L233; ADMIN §8 L255; COV §9 L230 |
+| Session auditing and break-glass for the login console | MVP §15 L1071; ADMIN §3 L106 |
+| Performance reporting basis; zero-copy honesty; per-stage measurement | MVP §18 L1212, L1235, L1239 |
+| Telemetry verification scenarios 17-19, combined profile, DPU loss | MVP §18 L1313-L1317 |
+| CP-005/006/020 failure semantics | MVP §18 L1331 |
+| Footprint metrics and confidence bounds | MVP §18 L1358; PDE §8 L171; COV §3 L85-L87 |
+| Embedded profile publisher; GPU/switch cadence | MVP §19 L1392, L1400 |
+| Built-in host diagnostics/audit and journal | MVP §20 L1416; ADMIN §1.1 L31-L36; PCFG §1 L13-L15 |
+| `TelemetrySource`/`Publisher`/`ExportSink` contract | MVP §20 L1499; CHECK §Local Anchor Table L169 |
+| Disabling keeps audit | MVP §20 L1511; MKT §4 L165 |
+| Actual transport and copies reported | MVP §20 L1520, L1526; MKT §12 L596, L614 |
+| Development timelines, debugging fidelity, reproduction bundles, outcome classes | MVP §20 L1534-L1536; PDE §5 L121-L125; PDE §6 L135; MKT §11 L549, L590 |
+| Stage deliverables and exit evidence | MVP §21 L1560-L1585; PDE §7 L139-L154; COV §2 L58-L62 |
+| Follow-ups 12-15 | MVP §22 L1636-L1639 |
+| Pin WebTransport/QUIC stack; full reliable recovery when fast packets are lost | MVP §23 L1686 |
+| NVIDIA profiles require truthful telemetry coverage | MVP §23 L1740 |
+| Kernel owns audit/outbox ordering | ADMIN §1 L17 |
+| Footprint exposure and attribution | ADMIN §1.2 L52 |
+| Super-admin actions name target and reason | ADMIN §2 L85 |
+| Secrets once, never in logs; persistence before acknowledgment; redaction; audit queries; administrative audit; SSH reconciliation | ADMIN §3 L97-L106; ADMIN §3.1 L126 |
+| Audit routes and customer drill-down | ADMIN §4 L152 |
+| Installation runtime inspection | ADMIN §5 L169; PCFG §3 L75 |
+| Secrets never in audit diffs or diagnostics | ADMIN §5.1 L188; PCFG §5 L107; PCFG §7 L197, L210 |
+| Observability routes and rack telemetry routes | ADMIN §9.3 L303-L304; COV §2 L58-L59 |
+| Development captures and core outage | ADMIN §9.5 L338-L340; PDE §4 L74-L89 |
+| Integration state, clock quality, inspection coverage | ADMIN §9.7 L360-L364; NVI §5 L154 |
+| Coverage manifest | ADMIN §10 L374; COV §3 L73-L75; MVP §18 L1346 |
+| Plugin telemetry host calls; SDK `emit_metric` | MKT §9 L408; MKT §11 L569 |
+| Plugin outputs private, platform telemetry excludes identifiers | MKT §14 L675; MKT §12 L622; MKT §13 L669 |
+| Durable events carry safe correlation IDs | MKT §6 L222 |
+| Five interface audiences; distinct surfaces | MKT intro L7; CPD intro L7 |
+| Test failures: empty response is not evidence | CHECK §H3 L74 |
+| One-second and 30 Hz kept separate | CHECK §Reviewed Areas L102 |
+| QUIC datagrams; OTel temporality/resets/overlap | CHECK §External Anchor Table L224-L226 |
+| Streaming/integration interface class | COV §1 L21 |
+| Bucket logging recursion and independence | COV §6 L186; FPC §7 L139; FUTURE-FEATURES FF-024 L200 |
+| Confidential telemetry, provider logs, provenance classes, encrypted streams | CONF §1.1 L40; §5.6 L241-L247; §5.7 L282; §9 L341-L353; §12 L455-L456; §14 C6 L585; §15.1 L617 |
+| Telemetry in namespace-separation conformance | CONF §13.2 L499 |
+| Cache telemetry; general telemetry exclusions; causal traces in future packages | FPC §5 L100; FPC §4.2 L74; FPC §8 L160 |
+| Development hardware facts | Brief §6 (fsp01, verified 31 Oct 2026) |
+| Protocol planes; distinct interface audiences; streaming interface class | MVP §1 L46; CPD intro L7; MKT intro L7; COV §1 L21 |
+| Embedded BF4 publisher on the DPU Arm domain; switch not an eligible publisher | MVP §3 L82; MVP §11 L778 |
+| Data-flow diagram of samples, 1 Hz state and exports | MVP §3 L147-L152 |
+| Joint loss of roles on a combined DPU failure | MVP §3 L236; MVP §18 L1317 |
+| Administrator-authorized marking of unmeasured bindings | MVP §3 L274 |
+| Fallback placement reported under-protected | MVP §11 L808 |
+| Placement hints are sensitive | MVP §12 L882 |
+| Stale load telemetry, locality/PUT selection reasons, relay byte accounting, authority of routing hints | MVP §12 L892, L895, L910, L930, L973 |
+| Enrollment audit without secrets | MVP §15 L1023 |
+| Console consumes APIs without a second configuration mechanism or database polling | MVP §15 L1029 |
+| Live observability summary row | MVP §18 L1255 |
+| Measurement and reporting rules | MVP §18 L1212-L1239, L1264, L1306-L1310; MVP §23 L1684; CONF §10 L361-L363; CONF §13.4 L509; MKT §12 L624; MKT §17 L758 |
+| Evidence records; development-loop evidence | MVP §18 L1289, L1335; MKT §11 L590 |
+| LB restart/replacement keeps audit evidence | MVP §18 L1309 |
+| Actual transport, copies and registered bytes | MVP §18 L1333; MKT §17 L753 |
+| Audit without the data-KMS; independent audit encryption | MVP §18 L1342; MVP §10 L708; MKT §1 L48 |
+| Management audit under failover; billing with lossy telemetry | MVP §18 L1344; ADMIN §8 L255 |
+| NVIDIA integration qualification and adapter rules | MVP §18 L1360; MVP §20 L1540; MKT §9 L451; NVI §2 L23, L97; NVI §4 L148; NVI §5 L160; NVI §6 L166-L176; CPD §4 L178, L183; COV §5 L143; CONF §9.1 L351-L353; FUTURE-AI-DATA-CENTER-PLAN §1 L23 |
+| CP-023 extends the router; the kernel keeps audit/outbox | MVP §20 L1478; CPD intro L9; CPD §4 L163; CPD §5 L220 |
+| Footprint, profiler, activation disclosure, development honesty | MKT §1 L29, L52; MKT §11 L588; MKT §17 L771; PDE §1 L17; PDE §2 L25, L29; COV §3 L77 |
+| PDK debugging, health honesty, debug stalls, checkpoints, FP operation IDs | CPD intro L27; CPD §5 L194-L195; PDE §4 L89; PDE §7 L145, L149; PDE §8 L165; COV §3 L81; COV §5 L136; DIST §2.1 L63; FPC §3 L52 |
+| Product-service module class; operational obligations; non-disableable audit | MKT §3 L79; MKT §9 L430; MKT §16 L729; CONF §14 C5 L577; FUTURE-FEATURES L17; ADMIN §1 L17; CPD §2 L73 |
+| Package revocation, job replay audit, asynchronous operation IDs, telemetry settings schema engine, auth-provider redaction | MKT §4 L153; MKT §6 L212; MKT §9 L302, L312, L438; PCFG §3 L56, L60 |
+| Outbox event serialization and versioned product events | CPD §3 L97; COV §4 L101; COV §6 L166 |
+| Confidential audit and evidence privacy | CONF §1.2 L50; CONF §2 L86; CONF §5.6 L241, L245; CONF §5.7 L282; CONF §14 C3 L559, C6 L585; COV §9 L220 |
+| Billing/routing aggregates; management audit; transport fallback reporting | MKT §13 L669; CPD §6 L269; AI-DATA-FACTORY-FEATURE-GAPS §4 L267, §5 L282; FUTURE-AI-DATA-CENTER-PLAN §3 L48, §4 L58 |
+| Backup provider loss | CPD §3 L123 |
+| KMS quorum commit before acknowledgment | MVP §10 L676 |
+| Lazily launched updater persists its journal; interrupted operations reconciled after restart | ADMIN §1.1 L38 |
+| Audit of administrator changes (platform ownership, delegations, proposals) | MVP §3 L270 |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial draft for the M0 freeze |
+| 0.1 | 31 October 2026 | Adversarial verification (still draft 0.1): corrected KMS citations (L704 → L676) and three unsupported or misplaced citations; aligned MD family requests with the SEAM-03 registry (no reuse of infrastructure `0x11` or administrative `0x0C`/`0x0D`), the telemetry assignment record with SEAM-03 `0x11 TelemetryAssignment` (OD-TEL-20) and listener names/transports with the SEAM-12 registry; made takeover move a whole shard to its designated same-rack successor; kept permitted reads at the audit recovery floor; added namespace-authenticated internal batches (INV-TEL-51), routing-authority invariant (INV-TEL-52), live-view panel mapping, measurement and reporting rules, vendor-integration rules, fsp01 NVMe-oF and BF3-only stage caveats, CT-TEL-49..55 and about 90 previously uncited architecture obligations; replaced a browser API assertion with a qualify-in-M0 note |
+| 0.1 | 31 October 2026 | Cross-seam audit fixes (still draft 0.1; no ID renumbered): TEL ID kind `ShardId` prefix `sh` → `hd` (text form `hd_…`; `CaptureId` keeps `cp` per SEAM-02/SEAM-14); `ClaimClass` taken from `nv-stx-types` with `RuntimeObserved` (local enum removed); `ClockState` uses the SEAM-06 §3.15.3 states; capture label uses `development_epoch` (SEAM-19 OD-DEP-12); audit query `page_size` ≤ 500 (SEAM-17 §3.5); subsystem `storage` added; error fragment renamed `schemas/errors/tel.v1.toml` and the reserve-full management mapping moved to SEAM-20 §3.21 (OD-TEL-21); `IO_PROTECTION_UNSATISFIABLE` in the log example; nv-stx-helper/nv-stx-updater and `nv-stx-provider@nvi-*` added as parties with `dep.helper.*` kinds and a new `nvp` kind range `0x000Exxxx`; one `audit-kinds.v1.yaml` file, no per-seam fragments; SEAM-12 listeners 0x0004 (`cp020.telemetry.checkpoint`), 0x00A0 and 0x00A1 adopted and the baseline host decided (OD-TEL-08) |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: `ProducerId`, `PublisherId` and `ShardId` are SEAM-02 `TypedId`s 0x00A0-0x00A2 minted by the management authority (no derived or u64 form; NVTB header 88 and NVTF header 120 bytes with 16-byte `shard_id`; OD-TEL-20 width decided); `TicketId` → `TelemetrySessionTicketId`; `AssignmentGeneration` requested as a SEAM-02 §3.8 generation and `BaselineEpoch` a TEL-local random tag; `x-amz-request-id` carries the canonical `rq_` text; log `err` object `{code, kind, retry, effect, guard?, origin?}` plus `attempt` and `idem_fp` (SEAM-20 §3.27); MD audit families recorded as allocated in SEAM-03; `nv-stx-rpc` removed from the telemetry same-layer consumers and `nv-stx-billing` conditional on a SEAM-01 edge; `TraceContext` exactly fills SEAM-08's 32-byte `trace` field; `nvstx_md_*` names and labels from SEAM-03 §3.24; `io.*` spans aligned to SEAM-05 W1-W7/R1-R7 (`IoStep`); subsystem `err`, one metric registry with per-seam rows, `nvstx_adm_*` contributed by SEAM-21, open per-metric label rule; audit and racks permissions in SEAM-14 `mgmt:` grammar; K1/V1/C1 stores under the §3.9 reserve tiers; racks routes on `agent.mgmt.cluster` (0x0007); INV-TEL-44 and CT-TEL-18 limited to what MVP §3 L250 and §4 L310 support; console/verifier names marked [PROPOSED] decision, named by product owner 31 Oct 2026 |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: `RequestId` minter adjudication. §3.13 names nv-stx-console as the `RequestId` minter for console-authority `/v1` and PDK `/dev/v1`. `/dev/v1` is on the PDK console API, not the card management host (SEAM-02 §3.2 0x0016, OD-DM-17) |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 2: `ProducerKind` plain-code adjudication (no code changed). §3.18 states that `ProducerKind` discriminants are append-only wire codes and that 0 is invalid. A crate without an `nv-stx-telemetry` edge carries them as plain integers (SEAM-03 §3.16 `u8`); protobuf fields carry them as `uint32` (SEAM-25 `CounterCheckpoint`, which is generated into `nv-stx-billing`, a crate that has the edge). The §11 SEAM-03 row is updated |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (round 3; no code, ID, OD, wire field or crate edge changed): the §3.18 `ProducerKind` rule no longer gives SEAM-25 `CounterCheckpoint.producer_kind` as an example of a crate without an `nv-stx-telemetry` edge. `uint32` is the protobuf encoding of the code, and `nv-stx-billing` has the L1 edge and re-exports `ProducerKind` (SEAM-01 §3.3; SEAM-25 §3.2, §3.9). §3.3 now lists `nv-stx-billing` as a same-layer consumer without the former condition ("only once SEAM-01 adds the edge"), because SEAM-01 §3.3 and `layers.toml` list it. The §11 SEAM-25 row names the re-export. The round-2 row is corrected in place |

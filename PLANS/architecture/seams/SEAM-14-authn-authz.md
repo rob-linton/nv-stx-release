@@ -1,0 +1,2205 @@
+# SEAM-14 Authentication, principals and authorization
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
+| nv-stx services and tools involved | **nv-stx-lb** (verifies SigV4 through CP-021 against AUZ signing-key grants, binds credential to endpoint namespace, evaluates data-plane authorization through CP-018, issues the first scoped capability to the selected worker); **nv-stx-storage** (re-verifies capabilities at its trust boundary, re-checks current authority and the policy guard set at publication, filters LIST/search output, issues attenuated capabilities to peer storage workers, transport leases and providers; links CP-018 for data-plane evaluation and for cluster-scope management requests dispatched from the nv-stx-agent router, and hosts the `CredentialAuthority` beside the CP-019 broker, OD-AUZ-01); **nv-stx-agent** with its built-in management host (hosts the authentication broker, `LocalAccountAuthenticator`, the built-in node-admin evaluator, node-local accounts in the host journal, `/v1/auth`, `/v1/me`, identity-provider administration, bootstrap and `/v1/recovery` authentication, and, once CP-018/CP-019/CP-023 are installed, routes cluster-scope RBAC, product-realm accounts, roles, role bindings and S3 credential administration by typed dispatch to the CP-023 provider process and to CP-018 in nv-stx-storage, never linking a provider itself, SEAM-17 §3.2, SEAM-01 §3.3; stays off the S3 data path, SEAM-13 §3.20); **nv-stx-console** (runs its own instance of the broker for console administrators, enforces device-management grants, and presents only the delegated node-management grant of its binding to a card; never receives node-local passwords); **nv-stx-verifier** (its admission results gate capability, credential and grant issuance to services; its reference/policy changes require the `system.security-admin` authority and separation of duties; it never self-approves); **nv-stx-kms** (consumes the key-administrator role separation and the AUZ decision that an operation needs a key purpose; applies its own key policy; verifies the AUZ `KmsAdminAssertion` on every `KmsAdmin` request, §3.20.1; never accepts an AUZ capability or session as a key grant; its revocations invalidate dependent capabilities); **extension host and isolated plugin workers** (the processing broker computes invocation rights as the AUZ intersection, holds destination grants and the invocation capability, hands workers only SEAM-16 session-local handles, and never treats a plugin `Continue` as a grant; `AuthenticationProvider` packages run as admitted provider processes over `nvpv/1`, family `nv-stx.authn.v1`, SEAM-16 §3.19.5); **nv-stxctl** (local and remote login, token storage, the SEAM-17 §3.24 groups `login`, `logout`, `me`, `user`, `service-account`, `group`, `role` (roles and role bindings), `identity` (identity providers) and the identity-scoped `s3-credentials` verbs under `user`/`service-account`, local root bootstrap and explicit node-local recovery login); **nv-stx-plugin** and the **PDK MCP adapter** (create disposable identities on the explicit development target, carry development grants bound to the development epoch, ship the `AuthenticationProvider` author harness and the reference provider template). Third parties: TiKV/PD (store AUZ records through CP-019; never an authorization boundary); HAProxy (sees no credential and confers no authority; PROXY-protocol source data is audit-only); external identity providers (OIDC, SAML, directory/AD, MFA) reached only through admitted `AuthenticationProvider` packages; NVIDIA DOCA/DTS and other security-signal sources (additional-denial input only, through SEAM-26 adapters) |
+| Owning crates | `crates/nv-stx-auth/` (owner; `seams-owned = ["SEAM-14"]`); `providers/cp-018-authz/` (implementing provider of `AuthorizationEvaluator` and the Windows ACL/SID resolver; `seams-owned = []`, `seams-consumed = ["SEAM-14", ...]`: providers implement a seam and own none, SEAM-01 §3.2, §3.8); enforcement modules `crates/nv-stx-kernel/src/authority.rs` and `crates/nv-stx-kernel/src/authority/capability.rs` (`kernel::authority` and `kernel::authority::capability`, SEAM-01 §3.5; co-owned with SEAM-05, tagged `SEAM-14`; the kernel crate itself keeps `seams-owned = []`); `providers/authn-reference/` (proposed path: M1 developer reference `AuthenticationProvider`, no CP number; `seams-owned = []`) |
+| Consuming crates/services | `crates/nv-stx-kernel/`, `crates/nv-stx-s3/` and `providers/cp-021-s3/` (SigV4 key grants, credential binding), `crates/nv-stx-rpc/` (capability carriage), `crates/nv-stx-transport/` (lease issuance under capabilities), `crates/nv-stx-encoded-store/` (`ScopedCapabilityId` in `StoreScope`), `crates/nv-stx-metadata/` and `providers/cp-019-tikv-metadata/` (record storage, guard reads), `crates/nv-stx-locks/` (`s3:BypassGovernanceRetention`, legal-hold authority, lock-control actions), `crates/nv-stx-extension/` and `crates/nv-stx-plugin-sdk/` (invocation grants), `crates/nv-stx-provider-sdk/` (`AuthenticationProvider` provider-process harness, feature `authn-provider`), `crates/nv-stx-mgmt-api/` and `providers/cp-023-admin/` (routes, OpenAPI action requirements), `crates/nv-stx-identity/` (service identity, admission references, key custody for token keys), `crates/nv-stx-kms-client/` (key-purpose request context), `crates/nv-stx-telemetry/` (AUZ audit payloads), `crates/nv-stx-admission/` (actor attribution for quotas), `crates/nv-stx-console-proto/` (console delegated grant), `crates/nv-stx-testkit/`; services `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`, `services/nv-stx-kms/`; tools `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/` |
+| Machine-readable schemas | `schemas/records/auz/principal.v1.json`, `realm.v1.json`, `provider-instance.v1.json`, `local-credential.v1.json`, `account-mapping.v1.json`, `session.v1.json`, `api-key.v1.json`, `s3-credential.v1.json`, `credential-reset.v1.json`, `group.v1.json`, `namespace-membership.v1.json`, `role.v1.json`, `role-binding.v1.json`, `bucket-policy.v1.json`, `policy-guard.v1.json`, `destination-grant.v1.json`, `actions.v1.json` (action registry), `roles-builtin.v1.json`; `schemas/records/auz/windows/security-descriptor.v1.json`, `folder-security.v1.json`, `identity-mapping.v1.json`, `propagation-job.v1.json`, `s3-rights-map.v1.json`; `schemas/records/auz/host-journal-auz.v1.cddl` (deterministic-CBOR payloads of SEAM-19 host-journal records `0x8060`, `0x0061` and the AUZ fields of `0x8012`, §3.19); `schemas/rpc/auz/capability.v1.json` (binary layout + common fields; operation-specific IO fields stay in `schemas/rpc/io-capability.v0.1.schema.json` of SEAM-05), `schemas/rpc/auz/authn-provider.v1.proto` (`nv-stx.authn.v1` `nvpv/1` bodies, §3.6), `schemas/rpc/auz/credential-authority.v1.json`, `schemas/rpc/auz/authz-decision.v1.json` (also the request and result bodies of the SEAM-17 §3.2.1 host-internal dispatch operation `internal.auz.evaluate`, §3.20), `schemas/rpc/auz/tokens.v1.json`, `schemas/rpc/auz/kms-admin-assertion.v1.cddl` (§3.20.1); `schemas/openapi/components/auz.v1.json`; `schemas/errors/auz.v1.toml` (SEAM-20 §3.4 fragment); AUZ audit kinds as rows of SEAM-18's `schemas/telemetry/audit-kinds.v1.yaml` with their details schema `schemas/telemetry/auz-audit-details.v1.json` (§3.21); golden fixtures under `schemas/records/auz/fixtures/` and `schemas/rpc/auz/fixtures/` (all to be created) |
+| Architecture sources | MVP §1 (L18, L24, L28, L42, L47, L48), §3 (L162, L173, L185, L187, L206, L227-L232, L244-L250, L258-L283), §4 (L333, L345), §6 (L383, L387, L420-L426, L440, L446-L466, L479, L498, L500), §7 (L504, L508, L517-L530, L544-L568), §9 (L592, L596, L605, L607, L613), §10 (L645, L663, L708, L732), §12 (L818-L828, L848, L860, L866-L886, L900, L934, L954, L969), §13 (L975-L993), §14 (L1001), §15 (L1023, L1041-L1073), §16 (L1091, L1095, L1107, L1145-L1189), §18 (L1291-L1364), §20 (L1416-L1552), §21 (L1554-L1585), §22 (L1621, L1625, L1636, L1662), §23 (L1682, L1704, L1732); ADMIN §1-§10 (L11-L376, esp. §1.1 L21-L46, §1.3 L58-L68, §2 L78-L91, §3 L95-L106, §3.1 L108-L130, §4 L136-L154, §5 L163-L176, §6 L208-L212, §7 L222, §8 L249-L251, §9.1 L271, §9.2 L280-L289, §9.4 L314-L322, §9.5 L332-L338, §9.7 L362-L364, §10 L376); MKT §1, §3, §4 (L131-L157), §5 L184, §6 (L192-L242), §8 (L269-L271), §9 (L281-L438), §10, §11 L551, §14 L673-L677, §16, §17 (L743-L770); CPD §1 (L35-L53), §2 (L72-L91), §3, §4 (L158-L163), §5, §6 (L248-L263); PDE §2-§7; DIST §2-§6; PCFG §1-§5, §7; COV §1-§10; CONF §1, §5, §8, §12, §15; NVI §2-§6; FPC §2-§8; FUTURE-FEATURES FF-001 L60, FF-010 L114, FF-018 L164, Shared requirements L206; FUTURE-AI-DATA-CENTER-PLAN §3 L48, §8 L117, L123; AI-DATA-FACTORY-FEATURE-GAPS §3.1 L67, §5 L282; CHECK L9, L25, L155-L156 |
+
+## 1 Purpose and boundary
+
+This seam fixes who a caller is and what the caller may do, for every nv-stx surface: S3 requests, the
+management API on cards and on the console, the minimal recovery API, internal service-to-service requests and
+plugin invocations. It owns the authentication broker and its session model, the built-in
+`LocalAccountAuthenticator`, the out-of-process `AuthenticationProvider` contract, the mapping of verified
+identity evidence to explicit product principals, S3 access-key records and the credential-to-namespace binding,
+the action/role/role-binding model and its delegation rules, the data-plane decision composition (product policy,
+bucket policy, CP-018 Windows ACL, source dependencies and additional denials), the `AuthorizationEvaluator`
+provider contract and how the kernel accepts its decisions, policy generations and the guard keys that make a
+decision current at commit, the CP-018 security-descriptor and SID-mapping schema, and the format, issuance,
+attenuation, verification and revocation of the short-lived scoped capabilities that carry authority to workers,
+providers and transports.
+
+The architecture's split is the spine of this document [ARCH] (MVP §1 L18; MVP §13 L977; MVP §20 L1426-L1428,
+L1467-L1468; ADMIN §3.1 L116-L118):
+
+```text
+  identity evidence             principal                    decision                       authority in flight
+  (who presented what)  ──►  (explicit account)  ──►  (may this principal do X)  ──►  (scoped capability)
+  LocalAccountAuthenticator   broker: immutable        CP-018 AuthorizationEvaluator    nv-stx-kernel issues,
+  AuthenticationProvider      mapping, sessions         + kernel gates and guards        every boundary re-verifies
+  CP-021 SigV4 (S3)           (never by name match)     (claims never grant roles)       (no raw secrets travel)
+```
+
+What crosses the seam:
+
+| Item | From → to |
+|---|---|
+| `AuthenticationResult` (issuer, subject, realm, auth time, assurance, expiry, claim provenance) | `LocalAccountAuthenticator`, or an `AuthenticationProvider` provider process over `nvpv/1` (family `nv-stx.authn.v1`, SEAM-16 §3.19.5) → broker |
+| Sessions, access/refresh tokens, API keys, node-maintenance and recovery sessions | broker → `nv-stxctl`, console, automation; validated by every management endpoint |
+| `SigningKeyGrant` (date-scoped SigV4 key, `CredentialRef`; type defined by SEAM-07 §3.6.4) | `CredentialAuthority` in `nv-stx-storage` → `nv-stx-lb` as the response of the CP-019 LB adapter operation `LookupCredential` (SEAM-03 §3.16, OD-MD-12) on SEAM-08 C2 method 4, carried as the SEAM-03 `CredentialAnswer` (the grant's fields as plain values) that nv-stx-lb maps into the grant; `services/nv-stx-lb` implements SEAM-07's `SigningKeyProvider` over it for CP-021 (OD-AUZ-01) |
+| `PrincipalContext` (DM type), group/SID token | kernel → `RequestContext` (DM) → evaluator |
+| `AuthzRequest` / `AuthzDecision` with `DecisionBinding` | kernel ⇄ CP-018 (statically linked in `nv-stx-lb` and `nv-stx-storage`; cluster-scope management requests reach CP-018 in the local nv-stx-storage through typed `ProductDispatch(Authorization)` from the nv-stx-agent router. This is carried by the SCC pair `ProductDispatch`/`ProductDispatchResult` as host-internal operation `internal.auz.evaluate` (SEAM-17 §3.2.1, §3.21.1). Reach from a card without nv-stx-storage is SEAM-17 OD-MGT-19. CP-018 is never linked into the agent, SEAM-01 §3.3) |
+| `PolicyGuardSet` | evaluator → kernel → publication transaction (SEAM-05 G2, SEAM-03 mechanism) |
+| `ScopedCapability` bytes | kernel-to-kernel hops only: `nv-stx-lb` kernel → `nv-stx-storage` kernel → peer storage kernels and transport brokers (SEAM-08 C1/C4, SEAM-09); in-process value form to CP-014 (SEAM-04 `StoreScope`) and to the CP-019 broker's `InfraCatalog` (`CapKind::BudgetExtend`, SEAM-21 `budget.extend`, OD-ADM-09). Untrusted plugin workers and provider processes never receive capability bytes (§3.15) |
+| Role, role-binding, group, membership, bucket-policy, credential, descriptor and mapping records | CP-023 provider process (reached by dispatch from the nv-stx-agent router) and the built-in host → CP-019 broker in nv-stx-storage over authenticated RPC (SEAM-03 OD-MD-09; MD families of §3.3) |
+| `InvocationGrant`, `DestinationGrant` | AUZ → extension host broker (holds the capability) → plugin worker session-local handles (SEAM-16 §3.14.3) |
+| `KmsAdminAssertion` (signed with the minter's `svc` leaf under the SEAM-13 §3.19.1 signing use `authz-assertion`, audience `Kms(KeyAuthorityId)`, bound to the op digest) | node evaluator in the KMS card's nv-stx-agent, or CP-018 for cluster operations → nv-stx-kms inside `KmsAdminRequest` (SEAM-22 §3.19; §3.20.1) |
+| `AdditionalDenial` | SecuritySignal/RuntimePolicyAdvisor adapters (SEAM-26), plugin hooks (SEAM-16) → kernel |
+| AUZ audit payloads | every enforcing party → SEAM-18 envelope |
+
+Explicit non-goals (owned by neighbours):
+
+| Not in this seam | Owner |
+|---|---|
+| Identity types and encodings (`PrincipalId`, `CredentialId`, `PrincipalContext`, `ExternalIdentityKey`, `AuthorityScope`, `PolicyGeneration`, `CredentialGeneration`, `RequestContext`, `CapabilityBinding`, DM-CBE/1) | SEAM-02 DM |
+| TiKV key bytes for AUZ record families, transaction mechanism of the guard (pessimistic lock or other), cursor semantics | SEAM-03 MD |
+| Where G2 sits in the commit sequence; IO-specific capability fields (`commit_id`, `record_ids`, allocation) | SEAM-05 IO |
+| Object Lock/retention/legal-hold semantics, writer locks, trusted time (`TrustedClock`) | SEAM-06 LK |
+| SigV4 canonicalization, presign/streaming parsing, S3 error rendering, endpoint resolution algorithm | SEAM-07 S3 |
+| RPC envelope that carries a capability; HELLO fields `cap_key_id`/`cap_key_share` that carry the session's capability key material (the key derivation itself is §3.15.1 here) | SEAM-08 RPC |
+| Registered-buffer leases and windows granted under a capability | SEAM-09 TR |
+| Endpoint registry, TLS listeners, SNI | SEAM-12 NET |
+| Service identities, mTLS, device evidence, admission results, custody of token/credential sealing keys, card-side identity of enrollment | SEAM-13 ID |
+| Key purposes, leases, KMS key policy | SEAM-15 KEY / SEAM-22 KMS |
+| Package admission, hook catalogue, worker RPC framing and handle tables, the `nvpv/1` provider channel and contract-family registry, binding records, receipts | SEAM-16 EXT |
+| Route spelling, OpenAPI documents, `/dev/v1`, `/v1/recovery` operation list, CLI command tree | SEAM-17 MGT |
+| Audit envelope, ordering, sinks and the audit-kind registry (`audit-kinds.v1.yaml`) | SEAM-18 TEL |
+| Host-journal file layout, frame and record-type registry (AUZ supplies payloads, §3.19) | SEAM-19 DEP |
+| Error numbering and S3/HTTP/problem-document rendering | SEAM-20 ERR |
+| Quota reservations charged to the authenticated actor | SEAM-21 ADM |
+| Console registry, enrollment channel, device authorization ceremony | SEAM-23 CON |
+| Restore of credentials/ownership semantics beyond "never reactivated" | SEAM-24 BAK |
+| Billing roles' business rules | SEAM-25 BIL |
+| Security-signal and enforcement-proposal adapters | SEAM-26 NVP |
+
+## 2 Parties and responsibilities
+
+| Party | Role in this seam | Must | Must not |
+|---|---|---|---|
+| `nv-stx-lb` (`services/nv-stx-lb/`) | S3 authentication and first authorization point; capability issuer for the selected worker | Validate S3 authentication/authorization after TLS termination [ARCH] (MVP §12 L874); verify SigV4 against the original host/path and require credential, endpoint binding and namespace service identity to agree [ARCH] (MVP §6 L448); derive immutable namespace context per request including multiplexed requests [ARCH] (MVP §12 L866); key authentication caches by namespace [ARCH] (MVP §6 L440); issue capabilities bound to the chosen worker [ARCH] (MVP §9 L613) | Hold raw client secret keys or distribute them [ARCH] (MVP §12 L874); authorize from a connection-local default namespace, a raw IP, route hint or untrusted forwarded header [ARCH] (MVP §12 L866, L874); acquire storage DEKs because it links the same library [ARCH] (MVP §10 L708); fall back on loss of namespace authority [ARCH] (MVP §12 L969) |
+| `nv-stx-storage` (`services/nv-stx-storage/`) | Capability verifier, current-authority re-checker, attenuated-capability issuer, LIST/search filter; CP-018 host for dispatched cluster-scope management evaluation; host of the `CredentialAuthority` (OD-AUZ-01) | Revalidate capability, current authority and commit guards rather than trusting the LB [ARCH] (MVP §12 L874); open sealed S3 secrets only in the `CredentialAuthority` beside the CP-019 broker and return only date-scoped signing keys [PROPOSED] (OD-AUZ-01); apply checks at the data-serving worker before usable RDMA authority [ARCH] (MVP §20 L1524); recheck authorization before results, counts or facets [ARCH] (MVP §7 L524); check source-read and destination-write separately on COPY [ARCH] (MVP §7 L528) | Disclose a chunk because it holds a location or RDMA token [ARCH] (MVP §9 L613); accept a bucket plugin `Continue` as authority [ARCH] (MKT §9 L424); serve stale authorization from an unvalidated cache [ARCH] (MVP §6 L500) |
+| `nv-stx-agent` + built-in management host (`services/nv-stx-agent/`) | Authentication broker and session authority; node-scope evaluator; management router that dispatches to CP-023 (`nv-stx-provider@cp-023`, SEAM-19 §3.2) and to CP-018 in nv-stx-storage | Keep `LocalAccountAuthenticator`, node-local user/credential management and the session broker built in [ARCH] (MVP §20 L1424); own the `/v1/auth` facade and all session issuance/refresh/revocation [ARCH] (ADMIN §3.1 L118); bind node responses, sessions and cursors to `authority_scope=node` and `node_id` [ARCH] (ADMIN §1.1 L34); derive the actor from authenticated identity, validate the full parent chain and recheck at commit [ARCH] (MVP §15 L1045) | Redirect a tenant login to the node-local store when product metadata is missing [ARCH] (ADMIN §3.1 L110); let a plugin replace authentication, package-management or recovery routes [ARCH] (ADMIN §1.1 L40); turn a node-maintenance token into a cluster/tenant credential [ARCH] (ADMIN §3 L97); link or load CP-018 or any other provider code [ARCH] (MVP §20 L1416-L1418; COV §3 L77; SEAM-01 §3.3, INV-WS-33); open S3 secrets or take part in the S3 data path [PROPOSED] (SEAM-13 §3.20; OD-AUZ-01) |
+| `nv-stx-console` (`services/nv-stx-console/`, name [PROPOSED] decision "named by product owner 31 Oct 2026") | Separate authentication authority for console administrators; holder of a card's delegated management grant | Authenticate console administrators through its own `/v1/auth/sessions` authority [ARCH] (ADMIN §1.3 L58); require explicit device-management grants for registered-device list/get/actions [ARCH] (ADMIN §1.3 L64); revalidate the frozen target set and current permissions when each deployment action executes [ARCH] (DIST §4 L113) | Receive or forward node-local passwords [ARCH] (ADMIN §1.3 L58; DIST §3 L90); treat its deployment credential as a publisher key or a tenant-object read grant [ARCH] (DIST §4 L121); hold an independent tenant authorization ledger [ARCH] (DIST §6 L151); turn an untrusted binary into an approved release by wrapping or re-signing it [ARCH] (DIST §2 L37); infer tenant/object authority from card registration, or share local credentials with the card [ARCH] (CPD §2 L74; DIST §5 L129; COV §5 L144) |
+| `nv-stx-verifier` (`services/nv-stx-verifier/`, name [PROPOSED] decision "named by product owner 31 Oct 2026") | Producer of admission results that AUZ requires before issuing service credentials, keys or capabilities | Mark service/role/namespace bindings as administrator-authorized where not hardware-measured [ARCH] (MVP §3 L274); accept reference/policy changes only from authenticated security-administrator authority [ARCH] (MVP §15 L1073) | Approve its own requester [ARCH] (MVP §3 L169, L274; MVP §18 L1323); let an ordinary caller submit an acceptance verdict [ARCH] (ADMIN §9.4 L314) |
+| `nv-stx-kms` (`services/nv-stx-kms/`) | Consumer of AUZ role separation and of the operation's key-purpose need | Keep storage administrators and key administrators as separate roles; reject foreign key IDs [ARCH] (MVP §18 L1321; MVP §10 L732); invalidate caches and active capabilities on key revocation within a documented deadline [ARCH] (MVP §10 L645); verify the `KmsAdminAssertion` of every `KmsAdmin` request itself rather than trusting the relaying agent [PROPOSED] (§3.20.1; SEAM-22 §3.19) | Treat an admission result as a transferable bearer decryption key [ARCH] (MVP §3 L276), or accept an AUZ session or capability as a key grant [PROPOSED]; give LB/storage root-provider credentials [ARCH] (MVP §18 L1321) |
+| Extension host and isolated plugin workers (`crates/nv-stx-extension/`, `plugins/`, `providers/`) | Processing broker computes invocation rights and holds the invocation capability; workers see only session-local handles (§3.16); `AuthenticationProvider` packages run as admitted provider processes over `nvpv/1` (§3.6) | Compute effective processing rights as the intersection of package approval, namespace profile, binding, principal, object ACL, destination grants, retention and budgets [ARCH] (MKT §4 L155); require a separate destination grant for another bucket [ARCH] (MKT §4 L151; MKT §8 L269) | Mint authority or self-select another tenant/namespace [ARCH] (MKT §4 L155); let `Continue` act as an ACL grant [ARCH] (MKT §9 L412); let an authentication provider return roles, grants or a final session [ARCH] (CPD §2 L83); register login routes [ARCH] (MKT §9 L285) |
+| CP-018 (`providers/cp-018-authz/`) | Trusted `AuthorizationEvaluator`: product policy, bucket policy, Windows descriptors, inheritance, SID mapping | Return decisions bound to principal, action, namespace/object identity, source-dependency set and policy generation [ARCH] (MVP §13 L977); pass the complete conformance contract [ARCH] (MVP §13 L977, L991) | Accept provider claims as roles [ARCH] (COV §4 L118); be replaced by a tenant plugin allow [ARCH] (MVP §13 L977); edit trusted identity mappings for itself (confidential profile) [ARCH] (CONF §12 L423) |
+| CP-021 (`providers/cp-021-s3/`) | SigV4/presigned verifier | Verify against admitted credential context [ARCH] (CPD §2 L85; MKT §9 L434) | Become a management session or role issuer [ARCH] (MKT §9 L434); accept a tenant code's authentication verdict [ARCH] (CPD §4 L161) |
+| CP-019 (`providers/cp-019-tikv-metadata/`) | Stores AUZ records; reads guard keys; checks the in-process `CapKind::BudgetExtend` value (tenant, namespace, `grant_id`, `grant_generation`, `fence`) before a SEAM-21 grant-extension transaction (§3.15, SEAM-21 OD-ADM-09) | Derive scope from the kernel-verified principal, endpoint and capability [ARCH] (MVP §6 L387) | Accept a caller-supplied prefix as scope [ARCH] (MVP §6 L387) |
+| CP-023 (`providers/cp-023-admin/`) | Product/tenant administration of principals, groups, roles, bindings, credentials | Administer product-local accounts held in CP-019 [ARCH] (ADMIN §3.1 L110) | Create a local substitute ledger or global role authority when failing [ARCH] (CPD §4 L163) |
+| `nv-stxctl` (`tools/nv-stxctl/`) | Login client, local console, admin CLI | Use the same management API and authorization as remote clients [ARCH] (MVP §3 L173; MVP §15 L1071); keep the local/SSH login console role-based, session-audited, with a controlled break-glass path [ARCH] (MVP §15 L1071) | Send node-local passwords to the console [ARCH] (MVP §15 L1023); let break-glass bypass retention or admission [ARCH] (MVP §15 L1071, L1073) |
+| `nv-stx-plugin` + PDK MCP adapter (`tools/nv-stx-plugin/`, `tools/pdk-mcp/`) | Development identities and grants | Create authorized disposable identities on the explicit development target [ARCH] (MKT §11 L551); bind development grants to node, binding, principal, mode epoch, target and expiry [ARCH] (ADMIN §9.5 L336) | Use development grants as production execution authorization [ARCH] (PDE §3 L60); suspend authority checks to make a debug run pass [ARCH] (PDE §5 L119) |
+| TiKV/PD (third party) | Durable store of AUZ records through CP-019 | - | Act as an authorization boundary (keyspaces partition, they do not authorize) [ARCH] (MVP §6 L387) |
+| HAProxy (third party) | TCP round robin | Forward the original TLS stream [ARCH] (MVP §12 L828) | Supply namespace/authentication authority, including via PROXY protocol [ARCH] (MVP §12 L828) |
+| External identity providers (third party) | Issuers of evidence through admitted providers | - | Assign roles, namespace membership or capabilities [ARCH] (ADMIN §3.1 L116) |
+| NVIDIA/OEM security-signal sources (third party, via SEAM-26) | Observations | - | Act as a login or grant source [ARCH] (NVI §2 L23; MKT §9 L448) |
+
+## 3 Contract
+
+### 3.1 Crate layout, module ownership and tagging
+
+[PROPOSED] Layout of the owning crate (SEAM-01 may refine paths with a rationale). `nv-stx-auth` holds types,
+codecs, pure evaluation helpers and traits; I/O-bearing stores are trait objects implemented in the services, so
+the crate builds and tests off card without TiKV.
+
+```text
+crates/nv-stx-auth/                 [package.metadata.nv-stx] seams-owned = ["SEAM-14"]
+                                    seams-consumed = ["SEAM-02","SEAM-03","SEAM-06","SEAM-13","SEAM-18","SEAM-20"]
+  src/lib.rs                        #![forbid(unsafe_code)]  pub const SEAM_VERSION: &str = "0.1";
+  src/ids.rs                        AUZ ID kinds proposed for the DM registry (§3.2)
+  src/principal.rs                  PrincipalRecord, PrincipalState, Group, GroupMembership, NamespaceMembership
+  src/realm.rs                      IdentityRealm, ProviderInstance, Audience
+  src/mapping.rs                    AccountMapping, ClaimMappingRule, mapped-group computation
+  src/local/                        LocalAccountAuthenticator, PasswordPolicy, PHC verifier, AttemptLimiter
+  src/broker/                       AuthBroker, LoginTransaction, mechanism catalogue, session issuance
+  src/provider.rs                   AuthenticationProvider provider-process contract (nv-stx.authn.v1 bodies, result types)
+  src/session.rs                    SessionRecord, SessionStore trait (NodeJournalStore, ProductStore impls in services)
+  src/token.rs                      access/refresh token, API key, claim token codecs
+  src/s3cred.rs                     S3CredentialRecord, CredentialRestriction, CredentialAuthority, DerivedSigningKey;
+                                    no nv-stx-s3 or nv-stx-net edge (SEAM-01 §3.3): SEAM-07's SigningKeyProvider
+                                    is implemented in services/nv-stx-lb (below)
+  src/action.rs                     ActionId registry, generated from schemas/records/auz/actions.v1.json
+  src/rbac.rs                       Role, RoleBinding, ResourceScope, Condition, effective permission, delegation check
+  src/bucket_policy.rs              BucketPolicy grammar, validation, evaluation helper
+  src/decision.rs                   AuthorizationEvaluator trait, AuthzRequest, AuthzDecision, DecisionBinding
+  src/guard.rs                      stripe function, digest; re-exports PolicyGuardKey, PolicyGuardSet, declared in
+                                    nv-stx-types (encoding SEAM-02, kinds and semantics here; SEAM-03 OD-MD-25 (a))
+  src/capability.rs                 ScopedCapability codec, MAC, session capability-key derivation (§3.15.1),
+                                    attenuation, verification steps
+  src/assertion.rs                  KmsAdminAssertion payload codec and checks (§3.20.1)
+  src/grant.rs                      InvocationGrant intersection, DestinationGrant, AdditionalDenial
+  src/node.rs                       NodeAdminEvaluator, node roles, bootstrap, recovery and console-delegate rules
+  src/windows/                      Sid, Ace, Acl, SecurityDescriptor, MS-DTYP self-relative and SDDL codecs (no evaluation)
+  src/cache.rs                      AuthCache and its validity modes
+  src/audit.rs                      AUZ audit payloads (envelope is SEAM-18)
+  src/error.rs                      AuthError (codes registered with SEAM-20)
+providers/cp-018-authz/             impl AuthorizationEvaluator; Windows access check/inheritance; SID resolver
+                                    seams-owned = [], seams-consumed = ["SEAM-14", ...] (SEAM-01 §3.2, §3.8)
+providers/authn-reference/          M1 reference AuthenticationProvider provider process (OD-AUZ-13)
+services/nv-stx-lb/ (L7)            implements SEAM-07 §3.6.4 SigningKeyProvider for CP-021: namespace-keyed grant
+                                    cache, misses served by C2 LookupCredential, whose CredentialAnswer it maps into the grant (SEAM-03 §3.16; §3.8)
+crates/nv-stx-kernel/src/authority.rs             kernel::authority: decision acceptance, gates L0/L1/L5,
+                                                  guard-set hand-off (SEAM-01 §3.5)          // SEAM-14 + SEAM-05
+crates/nv-stx-kernel/src/authority/capability.rs  kernel::authority::capability: issue/verify/attenuate call sites
+                                                  (scoped capability minting, SEAM-01 §3.5)  // SEAM-14 + SEAM-05
+crates/nv-stx-provider-sdk (feature "authn-provider")  nvpv/1 provider-process harness for AuthenticationProvider
+                                                    authors (L2 facade, SEAM-01 §3.1; providers are not plugin workers)
+```
+
+[PROPOSED] Every enforcement point carries `// SEAM-14 INV-AUZ-NN: <reason>`. Cryptographic primitives (HMAC-SHA256,
+SHA-256, AEAD, Argon2id) come from the workspace-pinned crypto crates (SEAM-01); `nv-stx-auth` never calls them
+through `unsafe`.
+
+### 3.2 Identifier kinds used by this seam
+
+DM owns identifier encodings and registers `PrincipalId` (`pr`, 0x000F) and `CredentialId` (`cr`, 0x0018)
+with AUZ semantics (SEAM-02 §3.2) [PROPOSED in SEAM-02; the architecture only requires immutable IDs, ADMIN §3 L98;
+MKT §9 L281]. [PROPOSED] AUZ uses `CredentialId` for every authenticator-bearing record (local
+password credential, API key, S3 access-key record, session, credential reset) with a `CredentialKind`
+discriminator, and registers these rows in the DM registry. The range `0x00A0-0x00BF` used by the first draft
+collides with the TEL (`0x00A0-0x00AF`) and ADM (`0x00B0-0x00BF`) ranges already recorded in SEAM-02 §3.2, and
+`0x00C0-0x00CF` is CON's (SEAM-23); the range `0x00D0-0x00DF` is allocated to AUZ by SEAM-02 §3.2 (OD-DM-20).
+The prefixes `rl`, `ds` and `dg` of the first draft collide with the EXT kind `ReleaseId` (`rl`, 0x0041, SEAM-16),
+the MGT kind `DevSessionId` (`ds`, 0x001D) and the first-draft `dg` of SEAM-17 debug grants (now `db`, 0x001E) and
+SEAM-16 0x0049, so AUZ uses `rm`, `sx` and `gt`; and `cp` collides with the TEL kind `CaptureId` (`cp`, 0x00A8,
+SEAM-18), so AUZ uses `sk`. The checks cover every range of the SEAM-02 registry (DM, MGT, EXT, KEY, KMS, BAK, BIL,
+TEL, ADM, CON, ID, NET). The scoped-capability type is named `ScopedCapabilityId` because SEAM-02 §3.12 already
+uses `CapabilityId` for feature-capability strings. Codes and prefixes as recorded in SEAM-02 §3.2 (OD-DM-20;
+OD-AUZ-25):
+
+| Code | Prefix | Rust type | Entity | Issued by |
+|---|---|---|---|---|
+| 0x00D0 | `rm` | `RealmId` | Identity realm (system realm, one per tenant, one per namespace SID realm) | Built-in host / CP-023 |
+| 0x00D1 | `pi` | `ProviderInstanceId` | Configured `AuthenticationProvider` instance | Built-in host |
+| 0x00D2 | `gr` | `GroupId` | Tenant or system group | CP-023 |
+| 0x00D3 | `ro` | `RoleId` | Role definition (built-in or custom) | Built-in registry / CP-023 |
+| 0x00D4 | `rb` | `RoleBindingId` | Role binding | CP-023 / built-in host (node scope) |
+| 0x00D5 | `lt` | `LoginTransactionId` | One login exchange (the `challenge_id` of SEAM-17 §3.10.1) | Broker |
+| 0x00D6 | `sk` | `ScopedCapabilityId` | One scoped capability (consumed by SEAM-04 `StoreScope`, SEAM-05, SEAM-09, SEAM-21 `budget.extend`) | Kernel |
+| 0x00D7 | `sx` | `DescriptorId` | Stored security descriptor | CP-018 |
+| 0x00D8 | `gt` | `DestinationGrantId` | Destination grant | Management host |
+| 0x00D9 | `am` | `AccountMappingId` | External identity → principal mapping | Management host |
+
+`DestinationGrantId` (0x00D8 `gt`) is the only ID kind for the bounded grant to write into another bucket of the
+same namespace (MKT §4 L151; §3.16); this seam owns the `DestinationGrant` record semantics
+(`destination-grant.v1.json`). SEAM-02 §3.2 moved SEAM-16's first-draft 0x0049 `dg` `DestinationGrantId` to
+`EgressGrantId` (`xg`), which identifies a different type, the outbound network/HTTPS `EgressGrant` of SEAM-12 and
+the SEAM-16 broker; an `EgressGrant` never authorizes a bucket write and a `DestinationGrant` never authorizes
+network egress [PROPOSED] (OD-DM-20).
+
+`CredentialKind`: `LocalPassword = 1`, `Session = 2`, `ApiKey = 3`, `S3AccessKey = 4`, `CredentialReset = 5`,
+`RecoveryKey = 6`, `EnrollmentClaim = 7` **Retired** (never issued; code kept, append-only) [PROPOSED]. Enrollment
+claims are identified by SEAM-02 `EnrollmentClaimId` (`nc`, 0x001B), not by a `CredentialId`: SEAM-17 owns the
+claim resource and its consume sequence (§3.10.3, §3.17.1), the record is SEAM-19 host-journal `0x8023` (with
+SEAM-23 record `0x8020` for console enrollment), identity fields come from SEAM-13 §3.6 and the console flow
+from SEAM-23; AUZ only turns a verified claim result into a restricted `NodeMgmt` session (§3.7, §3.19).
+
+### 3.3 Principals, realms and where their records live
+
+[ARCH] External identities are mapped to explicit product principals and then authorized separately (MVP §1 L18).
+Identity binds to `(authority_scope, tenant_or_realm, provider_instance_id, issuer, subject)` plus explicit account
+mappings; local and external users are never merged by email or username; a new provider with the same display
+name cannot inherit an old provider's grants (ADMIN §3.1 L116). Platform users may hold system roles;
+tenant-created users cannot (ADMIN §2 L91). System and tenant identity administration use separate scopes (ADMIN
+§3 L97). Tenant local-account records use the shared product metadata authority, never the host journal (MVP §1
+L18; CPD §1 L41; COV §3 L89). Human administration, workload identities and emergency local CLI access remain
+distinct identity paths (FUTURE-AI-DATA-CENTER-PLAN §8 L123); workload credentials stay separate from device
+admission and KMS leases (FUTURE-AI-DATA-CENTER-PLAN §8 L117; FUTURE-FEATURES FF-001 L60).
+
+[PROPOSED] Principal record (logical schema `schemas/records/auz/principal.v1.json`; key bytes owned by SEAM-03):
+
+| Field | Type | Notes |
+|---|---|---|
+| `principal_id` | `PrincipalId` | Immutable, never reused (insert-if-absent against tombstones) |
+| `home` | `PrincipalHome` (DM) | `System` or `Tenant(TenantId)`; never a namespace [PROPOSED; basis: platform users may hold system roles, tenant-created users cannot (ADMIN §2 L91)] |
+| `kind` | `PrincipalKind` (DM) | `LocalUser`, `ServiceAccount`, `MappedExternal`, `ServiceIdentity`, `NodeMaintenance` |
+| `login_name` | `LoginName`: 1-64 bytes `[a-z0-9._-]`, starts alphanumeric | Unique within its realm only; never used to find a principal in another realm |
+| `display_name` | UTF-8 ≤ 128 bytes | Alias only, never authority [ARCH] (MKT §9 L281) |
+| `state` | `Active` \| `Suspended` \| `Deleted` | `Deleted` is a tombstone |
+| `state_generation` | `PrincipalStateGeneration` (SEAM-02 §3.8 `Generation<K>` alias, non-zero u64) | Bumped on every state change; the administrative `Principal(p)` guard and source of its namespace mirrors (§3.12) |
+| `created_by`, `created_at_ms`, `revision` | `PrincipalId`, u64, u64 | ADMIN §3 L98 resource fields |
+
+| Principal family | Store | Administered by | Available with zero plugins |
+|---|---|---|---|
+| Node-local accounts (`NodeMaintenance`, node realm) | Host journal (bounded, crash-safe) [ARCH] (ADMIN §1.1 L36; COV §3 L79) | Built-in host, node authority | yes [ARCH] (MVP §20 L1424) |
+| System (platform) principals | CP-019, SEAM-03 administrative domain `0x20`, system scope (family `0x04`) [PROPOSED] | CP-023 + built-in host with cluster authority | no |
+| Tenant principals | CP-019 [ARCH] (ADMIN §3.1 L110); SEAM-03 administrative domain `0x20`, tenant scope (family `0x04`) [PROPOSED] | CP-023 | no |
+| Service identities (`ServiceIdentity`) | SEAM-13 enrolled identities | SEAM-13 | n/a |
+
+[PROPOSED] Identity realm record (`realm.v1.json`): `realm_id`, `authority: AuthorityScope`, `owner: System |
+Tenant(TenantId)`, `public_login_alias: Option<LoginName>` (the only realm handle accepted before authentication),
+`local_accounts_enabled: bool`, `providers: Vec<ProviderInstanceId>` (ordered for display only, never for
+fallback), `generation: RealmGeneration`. A tenant may own several realms; a namespace SID realm (§3.14) is
+separate from login realms.
+
+[PROPOSED] Account mapping (`account-mapping.v1.json`): `mapping_id`, `key: ExternalIdentityKey` (DM),
+`principal_id`, `created_by`, `valid_from_ms`, `valid_until_ms: Option`, `generation`, `state`. Lookup is exact on
+the full key tuple. No mapping ⇒ the login fails with `AUZ_NO_ACCOUNT_MAPPING`; there is no automatic linking.
+Just-in-time creation of a pending account is OD-AUZ-20 (default off).
+
+[PROPOSED] Groups and memberships: `Group { group_id, home: System | Tenant(TenantId), name, generation }`;
+`GroupMembership { group_id, principal_id, valid_from_ms, valid_until_ms, source: Admin | ClaimRule(rule_id),
+generation }` [ARCH: group membership and revocation have explicit validity periods] (MVP §13 L979).
+`NamespaceMembership { tenant_id, namespace_id, principal_id, state, generation, granted_by }` is stored in the
+namespace's policy domain so data-plane checks stay namespace-local [PROPOSED]. A system-home principal may hold
+memberships in several tenants; grants are never combined across tenants [ARCH] (ADMIN §2 L89).
+
+[PROPOSED] AUZ generation types: `PrincipalStateGeneration`, `RealmGeneration`, `ProviderGeneration`,
+`RoleGeneration` and `DescriptorGeneration` are SEAM-02 §3.8 `Generation<K>` aliases declared in `nv-stx-types`
+(non-zero u64, DM-CBE 8 bytes big-endian), with AUZ owning their semantics; SEAM-02 §3.8 records all five rows.
+Plain `generation: u64` fields of AUZ records below are record revisions, not DM generation types.
+
+[PROPOSED] Record placement. AUZ owns the logical schemas and SEAM-03 the key bytes (OD-AUZ-17); the families are
+those of SEAM-03 §3.4.4 (namespace domain `0x30`) and §3.4.6 (administrative domain `0x20`, scope system or tenant
+from the record's owner):
+
+| AUZ record (schema) | MD domain | SEAM-03 family | Key tuple after the family byte |
+|---|---|---|---|
+| `PrincipalRecord` (`principal.v1`) | administrative, scope = `home` | `0x04` Principal | `principal_id` |
+| Login-name index | administrative | `0x05` PrincipalByLoginName | `realm_id`, `login_name` |
+| `IdentityRealm` (`realm.v1`) | administrative | `0x03` ProductRealm | `realm_id` |
+| Provider instance (`provider-instance.v1`) | administrative | `0x0E` ProviderInstance | `provider_instance_id` |
+| `AccountMapping` (`account-mapping.v1`) | administrative | `0x0C` AccountMapping | `ExternalIdentityKey` (`authority_scope`, `tenant_or_realm`, `provider_instance_id`, `issuer`, `subject`) |
+| `LocalCredentialRecord` (`local-credential.v1`), product realms | administrative | `0x25` LocalCredential | `principal_id`, `credential_id` |
+| `CredentialReset` (`credential-reset.v1`) | administrative | `0x27` CredentialReset | `credential_id` |
+| `SessionRecord` (`session.v1`), cluster scope | administrative | `0x28` Session | `session_id` |
+| API key (`api-key.v1`) | administrative | `0x26` ApiKey | `credential_id` |
+| Token and API-key hash index (§3.7) | administrative | `0x29` CredentialHashIndex | `credential_kind`, `token_hash` |
+| Multi-step `LoginTransaction` (only under OD-AUZ-15 (a)) | administrative | `0x2A` LoginTransaction | `login_transaction_id` |
+| `Group`, `GroupMembership` (`group.v1`) | administrative | `0x23` Group, `0x24` GroupMembership | `group_id`; `group_id`, `principal_id` |
+| Custom `Role` (`role.v1`; built-in roles are code) | administrative | `0x0F` Role | `role_id` |
+| `RoleBinding` with scope `System` or `Tenant` | administrative | `0x06` RoleBinding | `binding_id` |
+| `RoleBinding` with scope `Namespace`, `Bucket` or `Prefix` | namespace | `0x43` NamespaceRoleBinding | `binding_id` |
+| `NamespaceMembership` (`namespace-membership.v1`) | namespace | `0x42` NamespaceMembership | `principal_id` |
+| `S3CredentialRecord` (`s3-credential.v1`) | namespace | `0x08` S3Credential | `access_key_id` |
+| `BucketPolicy` (`bucket-policy.v1`) | namespace | `0x06` PolicyDocument | `scope_kind` (bucket), `scope_id` = `bucket_id`, `doc_kind` (value assigned by SEAM-03) |
+| Policy guards (`policy-guard.v1`) | namespace | `0x05` PolicyStripe, `0x40`, `0x08` | §3.12 |
+| `DescriptorRecord` (`windows/security-descriptor.v1`) | namespace | `0x41` SecurityDescriptor | `descriptor_id` |
+| `FolderSecurityRecord` (`windows/folder-security.v1`) | namespace | `0x40` FolderSecurity | `bucket_id`, `exact_prefix` |
+| `IdentityMapping` (`windows/identity-mapping.v1`) | namespace | `0x07` IdentityMapping, subject row | `subject_kind` (`0x01` Principal, `0x02` Group), `subject_id` (`PrincipalId` or `GroupId`) |
+| SID lookup index (§3.14) | namespace | `0x07` IdentityMapping, SID lookup row | `0xFF`, `sid` (MS-DTYP binary form); value `{subject_kind, subject_id, mapping_generation, state}` (SEAM-03 §3.4.4) |
+| Propagation job (`windows/propagation-job.v1`) | namespace | `0x82` Job (SEAM-03 §3.6.10) | `job_id` |
+| `DestinationGrant` (`destination-grant.v1`) | namespace | `0x44` DestinationGrant | `grant_id` |
+| `ObjectSecurityRef` | namespace | inside the `0x11` ObjectVersion value | - |
+| Node-local accounts, node sessions, recovery policy | SEAM-19 host journal, not MD | records `0x8060`, `0x0061`, `0x8012` (§3.19) | - |
+
+### 3.4 LocalAccountAuthenticator
+
+[ARCH] A small `LocalAccountAuthenticator` in the core performs local-user credential verification, secure
+password storage, rotation/reset and session revocation, and supports node-local administration and recovery with
+zero plugins (ADMIN §3.1 L110; MVP §20 L1424). In an operational product realm it verifies that realm's local
+accounts through the same identity contract, reading CP-019 records administered by CP-023 (ADMIN §3.1 L110; PCFG
+§3 L64). It does not implement Windows ACLs, external federation or tenant authorization (ADMIN §3.1 L110). Only
+password verification material is stored, under the qualified password policy (ADMIN §3.1 L126). Password hashing
+is never weakened to meet footprint targets (MVP §3 L206).
+
+```rust
+// crates/nv-stx-auth/src/local/mod.rs
+pub trait LocalCredentialStore: Send + Sync {
+    /// Node realm: host journal. Product realm: CP-019 through the scoped broker. Never both.
+    fn store_scope(&self) -> AuthorityScope;
+    fn lookup(&self, realm: RealmId, login: &LoginName) -> Result<Option<LocalCredentialRecord>, StoreError>;
+    fn record_verified(&self, cred: CredentialId, rehash: Option<PhcString>) -> Result<(), StoreError>;
+}
+
+pub struct LocalCredentialRecord {
+    pub credential_id: CredentialId,          // kind LocalPassword
+    pub principal_id: PrincipalId,
+    pub realm: RealmId,
+    pub verifier: PhcString,                  // "$argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>"
+    pub policy_id: PasswordPolicyId,
+    pub generation: CredentialGeneration,
+    pub must_change: bool,
+    pub state: CredentialState,               // Active | Disabled | Revoked
+}
+
+pub struct LocalAccountAuthenticator<S: LocalCredentialStore> { /* store, policy, limiter, hash permits */ }
+
+impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
+    /// SEAM-14 INV-AUZ-04: the store is fixed at construction; a product-realm authenticator never
+    /// consults the node journal and vice versa.
+    pub fn verify(&self, txn: &LoginTransaction, login: &LoginName, secret: SecretBytes)
+        -> Result<AuthenticationResult, AuthError>;
+    pub fn set_password(&self, principal: PrincipalId, new: SecretBytes, proof: ChangeProof)
+        -> Result<CredentialGeneration, AuthError>;
+}
+```
+
+| Rule | Default | Tag |
+|---|---|---|
+| Hash | Argon2id v1.3, 16-byte random salt, 32-byte output, PHC string | [PROPOSED] (OD-AUZ-03) |
+| Parameters | m = 65,536 KiB, t = 3, p = 1; floor m = 19,456 KiB, t = 2; parameters below the current policy are rehashed on next successful login | [PROPOSED]; never lowered for footprint [ARCH] (MVP §3 L206) |
+| Concurrent hash computations per host | 2 (bounded semaphore; excess queued within the pre-auth budget) | [PROPOSED] |
+| Unknown login name | Verify against a fixed dummy verifier so timing does not reveal existence; same `AUZ_LOGIN_FAILED` | [PROPOSED]; no user-existence disclosure [ARCH] (ADMIN §3.1 L126) |
+| Password length | 15-256 bytes UTF-8; checked against a bundled blocklist; no composition rules | [PROPOSED] |
+| Own change | `/v1/me/login-credentials` requires the current password or an authentication within the last 300 s | Route [ARCH] (ADMIN §3 L97); window [PROPOSED] |
+| Administrative reset | `CredentialReset { credential_id, target, issued_by, expires_at_ms (default 1 h, max 24 h), secret_hash, single_use }`; consuming it sets a new password, bumps `CredentialGeneration` and revokes every session and refresh token of the principal | Single-use expiring scoped resets that revoke sessions and reveal no old password or verifier [ARCH] (ADMIN §3 L97); field set [PROPOSED] |
+| Recovery | Follows enrolled recovery policy, never possession of a guessed user ID | [ARCH] (ADMIN §3 L97) |
+
+### 3.5 Authentication broker and login transactions
+
+[ARCH] The core broker owns the `/v1/auth` facade and all nv-stx session issuance, refresh and revocation; it pins
+realm/provider/generation before dispatch and owns endpoint/audience binding, challenge/state/nonce/CSRF and
+replay controls, session lifetimes and final principal binding (ADMIN §3.1 L118; CPD §2 L85; MKT §9 L422).
+Requests bind a broker-selected provider instance, realm, audience, initiating browser/client, operation/challenge
+ID, nonce/state, configuration generation, expiry and cancellation (ADMIN §3.1 L114). Credentials go only to the
+explicitly selected mechanism; a password is never tried against a chain of providers (ADMIN §3.1 L114).
+Pre-authentication discovery and errors expose only configured public choices, never private tenant inventories
+or user existence (ADMIN §3.1 L126). Local and external mechanisms get bounded rate limits, challenge lifetimes and
+anti-replay (ADMIN §3.1 L126). A partial or unsatisfied MFA challenge cannot create a session (ADMIN §3.1 L114).
+
+```rust
+// crates/nv-stx-auth/src/broker/txn.rs
+pub struct LoginTransaction {
+    pub id: LoginTransactionId,
+    pub authority: AuthorityScope,              // Node(NodeId) | Cluster(ClusterId) (+ Console, OD-AUZ-18)
+    pub audience: Audience,                     // the endpoint authority that will accept the session
+    pub realm: RealmId,                         // pinned before any credential is accepted
+    pub mechanism: MechanismId,                 // "local-password", "ref-keypair", "oidc-code", ...
+    pub provider: Option<(ProviderInstanceId, ProviderGeneration)>, // None = built-in local
+    pub config_generation: ConfigGeneration,
+    pub client_binding: [u8; 32],               // SHA-256 of a client-held verifier (PKCE-style)
+    pub state_nonce: [u8; 32],                  // CSPRNG; echoed by provider, compared constant-time
+    pub step: u16,                              // current step, 1-based
+    pub partial: FactorSet,                     // factors satisfied so far; never yields a session
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,                     // default created + 300 s, max 600 s
+    pub state: LoginTxnState,
+}
+pub enum LoginTxnState { Begun, Challenged, Completed, Failed, Expired, Cancelled, Fenced }
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Begun: begin (realm + mechanism pinned, nonce issued)
+    Begun --> Challenged: provider/local returns Continue
+    Challenged --> Challenged: further step (step < max_steps)
+    Begun --> Completed: Verified + broker validation + mapping + session issued
+    Challenged --> Completed: Verified + broker validation + mapping + session issued
+    Begun --> Failed: failure (explicit, no fallback)
+    Challenged --> Failed: failure / MFA unsatisfied
+    Begun --> Expired: expires_at passed
+    Challenged --> Expired: expires_at passed
+    Begun --> Cancelled: client cancel
+    Challenged --> Cancelled: client cancel
+    Begun --> Fenced: provider disabled/revoked/removed or config generation changed
+    Challenged --> Fenced: provider disabled/revoked/removed or config generation changed
+    Completed --> [*]
+    Failed --> [*]
+    Expired --> [*]
+    Cancelled --> [*]
+    Fenced --> [*]
+```
+
+Logical `/v1/auth` operations [ARCH: facade ownership and operation families] (ADMIN §3.1 L123; MKT §9 L285).
+Route spelling is owned by SEAM-17 §3.10.1 and is repeated here only to attach the AUZ semantics; [PROPOSED: the
+AUZ request fields below]:
+
+| Operation (SEAM-17 spelling) | Request | Response | AUZ notes |
+|---|---|---|---|
+| `GET /v1/auth/methods` | `realm_alias?` | public mechanism list | Unknown alias returns the authority's default public list (no oracle) |
+| `POST /v1/auth/sessions` | `{realm_alias?, mechanism: "local", login, password, client_verifier_hash}` | session tokens or `AUZ_LOGIN_FAILED` | Single-step local password login (ADMIN §3 L96) |
+| `POST /v1/auth/challenges` | `{realm_alias?, mechanism, client_verifier_hash}` | `{challenge_id, challenge}` | Begins a `LoginTransaction`; `challenge_id` is its `LoginTransactionId` |
+| `POST /v1/auth/challenges/{challenge_id}/complete` | `{step, response, client_verifier}` | next challenge (`Continue`), tokens, or failure | One call per step; response body ≤ 16 KiB; partial MFA never yields tokens |
+| `GET`/`POST /v1/auth/callbacks/{provider_instance_id}` | redirect parameters | completes the bound transaction | Broker validates origin, `state`, redirect allowlist |
+| `POST /v1/auth/sessions/refresh` | refresh token | new access + refresh token | Refresh tokens rotate; reuse revokes the session (§3.7) |
+| `GET`/`DELETE /v1/auth/sessions/current`, `GET /v1/me`, `GET /v1/me/sessions`, `DELETE /v1/me/sessions/{session_id}`, `POST /v1/me/login-credentials` | - | - | ADMIN §3 L96-L97 |
+
+Broker completion check (all must pass, in order) [PROPOSED; implements the ARCH rules above]:
+
+1. Transaction `Begun`/`Challenged`, unexpired, `step` matches, `client_verifier` hashes to `client_binding`.
+2. Provider instance and `ProviderGeneration` still current and `Enabled`; `config_generation` unchanged.
+3. Result realm equals the pinned realm; issuer is in the instance's configured issuer set; `state_nonce` echo
+   matches; result is unexpired.
+4. Required assurance for the realm/audience satisfied (`FactorSet` complete); otherwise `AUZ_ASSURANCE_INSUFFICIENT`.
+5. Exact `AccountMapping` lookup on `ExternalIdentityKey` (or local credential's principal) → principal `Active`.
+6. Mapped groups computed only through configured `ClaimMappingRule`s; validity = min(rule, claim expiry).
+7. Session issued with audience = this authority; audit `mgt.session.created` (SEAM-18 §3.6; §3.21).
+
+### 3.6 AuthenticationProvider contract
+
+[ARCH] External identity mechanisms (selected OIDC, SAML, directory/AD, MFA) are independently installable,
+admitted `AuthenticationProvider` plugins; they are product identity providers, not bucket hooks (ADMIN §3.1 L112;
+MVP §20 L1426). One typed family offers `begin`, `challenge`, `complete`, protocol-supported `refresh`, `revoke` and
+`health`; the result is verified issuer, stable subject, pinned realm, assurance/expiry and bounded evidence or a
+typed continuation/failure, never roles, grants, a tenant-selected namespace or a final session; an unsupported
+operation cannot report success (CPD §2 L83; MKT §9 L422). Plugins run through admitted bounded dispatch outside the
+management host process and cannot replace reserved authentication, package-management or recovery handlers (ADMIN
+§3.1 L114). Host local-password/recovery secrets are never forwarded to an external provider (ADMIN §3.1 L114).
+Untrusted provider output never changes broker-owned session scope or grants (MKT §9 L438). The package manifest
+and standard configuration APIs expose supported mechanisms, scopes, assurance levels, secret references, deadlines
+and required capabilities (ADMIN §3.1 L112); identity-provider configuration schemas cover issuer/realm, bounded
+endpoint/audience settings, credential references, assurance requirements and permitted claim-mapping inputs, and
+returned claims cannot by themselves grant roles or permissions (PCFG §3 L62). The framework/CP-018 identity
+workstream builds the family and the M1 reference plugin on the host facade, configuration and session broker,
+without embedding external protocols in the zero-plugin host or coupling login-provider choice to the ACL
+evaluator (CPD §5 L236).
+
+[PROPOSED] Provider messages. An `AuthenticationProvider` is a confined provider process (`nv-stx-provider@<cp>`),
+not a plugin worker: it speaks SEAM-16 §3.19.5 `nvpv/1` to the nv-stx-agent host as family `nv-stx.authn.v1`
+(SEAM-16 §3.19.2); framing, sessions and process isolation are SEAM-16's. This seam declares the family's
+`nvpv/1` registry facts, which SEAM-16 enters in `ext-contract-families.v1.json`:
+
+| Fact | Value |
+|---|---|
+| `body_encoding` | `protobuf` (as the dispatch header and the `nv-stx.mgmt-handler.v1` family on the same agent session) |
+| `body_schema` | `schemas/rpc/auz/authn-provider.v1.proto` (messages below) |
+| `methods[]` (u16, all unary, host → provider `DISPATCH`) | 1 `Discover`, 2 `Begin`, 3 `Challenge`, 4 `Complete`, 5 `Refresh`, 6 `Revoke`, 7 `Health` (provider-reported upstream health; `nvpv/1` `HEALTH` frames stay the liveness probe) |
+| `host_methods[]` | none: a provider never calls the host with `REQUEST` |
+| `session_secret` | `false` |
+
+The Rust shapes of the bodies:
+
+```rust
+// crates/nv-stx-auth/src/provider.rs
+pub const AUTHN_PROVIDER_API: (u16, u16) = (1, 0);
+
+pub struct ProviderInvocation {
+    pub api_version: (u16, u16),
+    pub provider_instance: ProviderInstanceId,
+    pub provider_generation: ProviderGeneration,
+    pub realm: RealmId,
+    pub audience: Audience,
+    pub transaction: LoginTransactionId,
+    pub state_nonce: [u8; 32],
+    pub config_generation: ConfigGeneration,
+    pub deadline_ms: u32,                        // per step, default 10_000, max 30_000
+}
+
+pub enum ProviderRequest {
+    Discover,
+    Begin { mechanism: MechanismId, client_hints: BoundedMap<64, 1024> },
+    Challenge { step: u16, response: BoundedBytes<16_384> },
+    Complete { step: u16, response: BoundedBytes<16_384> },
+    Refresh { external_session: BoundedBytes<512> },
+    Revoke { external_session: BoundedBytes<512> },
+    Health,
+}
+
+pub enum ProviderResponse {
+    Mechanisms(Vec<MechanismDescriptor>),        // ≤ 16
+    Continue(ChallengeStep),                     // opaque challenge for the client, ≤ 16 KiB
+    Verified(AuthenticationResult),
+    Failed(ProviderFailure),                     // InvalidCredentials | Expired | Replay | Misconfigured | Upstream
+    Unsupported,                                 // never success (INV-AUZ-09)
+    Refreshed { expires_at_ms: u64, assurance: Assurance },
+    Revoked { remote_revocation_confirmed: bool },
+    Health(HealthReport),
+}
+
+/// Has no role, grant, namespace, tenant-selection or session field by construction;
+/// unknown fields in the wire form are rejected (INV-AUZ-08).
+pub struct AuthenticationResult {
+    pub issuer: Issuer,                          // DM: 1-1024 bytes, byte-exact
+    pub subject: Subject,                        // DM: stable subject, byte-exact
+    pub realm: RealmId,                          // must equal the pinned realm
+    pub auth_time_ms: u64,
+    pub assurance: Assurance,                    // { aal: u8 (1..=3), factors: FactorSet (u16 bitset) }
+    pub expires_at_ms: u64,
+    pub claims: Vec<ProvenancedClaim>,           // ≤ 64 claims, ≤ 8 KiB total; inputs to mapping rules only
+    pub external_session: Option<BoundedBytes<512>>,
+    pub evidence_digest: [u8; 32],               // SHA-256 of the bounded protocol evidence (for audit)
+    pub state_nonce_echo: [u8; 32],
+}
+```
+
+| Lifecycle state | Entered by | Effect on sessions and transactions | Tag |
+|---|---|---|---|
+| `Staged` | package admitted by super administrator | none | [ARCH] admission is a system operation (ADMIN §3.1 L112) |
+| `Configured` | system or tenant realm configuration through the descriptor engine | none | [ARCH] (PCFG §3 L62) |
+| `Enabled` | enable action | mechanisms appear in discovery for that realm | [PROPOSED] |
+| `Disabled` | disable action | `ProviderGeneration` bumped; pending transactions `Fenced`; provider-bound sessions and dependent temporary credentials revoked; refresh fails | [ARCH] (ADMIN §3.1 L118; PCFG §3 L64) |
+| `Revoked` | revoke action | as `Disabled`, plus cannot be re-enabled by replaying an old enable; re-admission needs a new generation | [ARCH] (ADMIN §5 L172) |
+| `Removed` | remove action | as `Revoked`; configuration retained for audit | [ARCH] removal does not need a healthy callback (PCFG §3 L64) |
+
+[ARCH] Local revocation success must not claim that an external session was revoked; unsupported refresh/remote
+logout and claim-freshness behaviour must be declared (ADMIN §3.1 L118). `Revoked { remote_revocation_confirmed }`
+carries that distinction to the caller [PROPOSED].
+
+### 3.7 Sessions, tokens and API keys
+
+[ARCH] Management authentication uses short-lived access tokens and revocable sessions, or explicitly scoped
+service-account authentication (ADMIN §3 L97); session/token generation, expiry and revocation checks, including
+current role/account state, run at use and at refresh (ADMIN §3.1 L118). Administrative credentials are distinct
+from S3 credentials and carry an explicit audience/scope (ADMIN §3 L96). Node-maintenance sessions have a distinct
+issuer/audience and cannot become cluster/tenant sessions (ADMIN §3.1 L116). New API secrets are returned once;
+verification material is stored securely; secrets never appear in list/get, logs or diagnostics (ADMIN §3 L97).
+TLS and identity stay available without data-KMS (ADMIN §3 L97).
+
+[PROPOSED] Session record (`session.v1.json`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `session_id` | `CredentialId` (kind `Session`) | |
+| `principal_id` | `PrincipalId` | |
+| `authority`, `audience` | `AuthorityScope`, `Audience` | Session audiences: `NodeMgmt(NodeId)` \| `ClusterMgmt(ClusterId)` \| `ConsoleMgmt(ConsoleId)` \| `Recovery(NodeId)`. `Dev(NodeId, DevelopmentEpoch)` is **Retired** (never issued; no route issues it): card-side development operations are channel-only and authorized by the SEAM-17 §3.18.4 `DevBinding`/`DebugGrant` under the `node.console-delegate` and `dev.session` roles, and `/dev/v1` runs on the PDK console under console sessions (SEAM-23 §3.22) (OD-AUZ-18). `Kms(KeyAuthorityId)` is an assertion audience only (§3.20.1), never a session audience. Text forms are SEAM-17's (§3.1 rule 2 there) |
+| `realm`, `provider` | `RealmId`, `Option<(ProviderInstanceId, ProviderGeneration)>` | provider generation is re-checked at use |
+| `assurance`, `auth_time_ms` | `Assurance`, u64 | step-up raises assurance without a new session ID |
+| `mapped_groups` | `Vec<(GroupId, valid_until_ms)>` | from claim rules; never persisted as memberships |
+| `session_generation` | `CredentialGeneration` | bumped on revoke, privilege change, reset |
+| `refresh_hash`, `refresh_seq` | `[u8; 32]`, u32 | SHA-256 of the current refresh secret; rotation counter |
+| `idle_expires_at_ms`, `absolute_expires_at_ms` | u64 | |
+| `boot_id` | `[u8; 16]` | node-scope only: host boot identity (see time rules) |
+| `state` | `Active` \| `Revoked { reason }` \| `Expired` | |
+
+Token text forms and wire shape are owned by SEAM-17 §3.10.2: opaque `nvx1a_` (access), `nvx1r_` (refresh),
+`nvx1s_` (service account) and `nvx1v_` (recovery) prefixes followed by base64url of 32 random bytes, stored
+server-side only as SHA-256. AUZ owns what each token resolves to and the checks at use (`tokens.v1.json` holds the
+AUZ-side records) [PROPOSED; the first draft's MACed self-contained `nvat1.`/`nvrt1.`/`nvak1.` forms are withdrawn
+in favour of the SEAM-17 shape, see OD-AUZ-14]:
+
+| Token | Resolves to | Verified by (in order) |
+|---|---|---|
+| Access (`nvx1a_`) | `SessionRecord` via `SHA-256(token)` index, with `access_expires_at_ms` | constant-time hash lookup; record `audience` equals this endpoint's authority; access expiry; `session_generation`, provider generation, principal state and role generations current through the validated cache (§3.18); node scope: `boot_id` equals the current boot or trusted time is established |
+| Refresh (`nvx1r_`) | `SessionRecord.refresh_hash`, `refresh_seq` | constant-time compare; a previously rotated refresh token presented again revokes the whole session; account/role state rechecked at refresh [ARCH] (ADMIN §3.1 L118) |
+| Service account (`nvx1s_`) | API-key record `{credential_id, principal_id, scopes (narrowing), expires_at_ms, secret_sha256, generation, state}` | SHA-256 lookup (a 256-bit random secret needs no password hash); scopes narrow the principal's bindings, never widen them |
+| Recovery (`nvx1v_`) | recovery session record (§3.19), audience `Recovery(NodeId)` | as access; no refresh; only the declared `/v1/recovery` operation set |
+| Node claim | SEAM-17 `EnrollmentClaimId` resource (§3.10.3, §3.17.1 there; identity fields SEAM-13 §3.6, console flow SEAM-23) | the consume creates the first `node.admin` account and yields a restricted `NodeMgmt` maintenance session only [ARCH] (ADMIN §1.1 L46) |
+
+| Parameter | Default | Bound | Tag |
+|---|---|---|---|
+| Access-token lifetime | 15 min | 5-60 min | [PROPOSED] |
+| Cluster session idle / absolute | 60 min / 12 h | idle ≤ 4 h, absolute ≤ 24 h | [PROPOSED] |
+| Node-maintenance session idle / absolute | 30 min / 8 h | absolute ≤ 12 h | [PROPOSED]; SEAM-17 §3.10.2 currently lists 12 h idle / 24 h absolute for node refresh tokens (OD-AUZ-14) |
+| Recovery session | absolute 10 min, no refresh (aligned with SEAM-17 §3.10.2) | ≤ 60 min | [PROPOSED] |
+| Login transaction lifetime | 300 s | ≤ 600 s | [PROPOSED] |
+| API key expiry | default 90 days | ≤ 397 days; no non-expiring keys | [PROPOSED] |
+| Active sessions per principal | 32 | oldest evicted with audit | [PROPOSED] |
+| Node-scope session table | 4,096 sessions | bounded host memory (≈ 2 MiB) | [PROPOSED] |
+
+Time rules [PROPOSED; OD-AUZ-05]: cluster-scope expiry uses SEAM-06 `TrustedClock`; if trusted time is
+unavailable on the verifying node, cluster tokens are rejected with `AUZ_TIME_UNTRUSTED` (retryable) rather than
+accepted on a local clock. Node-scope session records carry the host `boot_id`; the host measures idle/absolute
+lifetimes on its monotonic clock and rejects sessions from a previous boot unless trusted time is established. This keeps node
+login usable on a card whose wall clock is wrong after reboot (the fsp01 BF3 boots more than a year behind, brief
+§6) without accepting stale tokens.
+
+[PROPOSED] API secrets are returned exactly once, in the creating response. An idempotent replay of the create
+request (SEAM-17/20 idempotency) returns the same `credential_id` with `secret: null` and
+`secret_status: "already_delivered"`; the client revokes and recreates if it lost the response (OD-AUZ-24). No
+secret is stored for replay.
+
+### 3.8 S3 credentials and the SigV4 credential binding
+
+[ARCH] The MVP issues namespace-bound S3 credentials; SigV4 is validated against the original host/path; credential,
+endpoint binding and namespace service identity must agree; unsigned scope headers, URL rewrites, guessed IDs or
+forwarded hosts cannot change the namespace; presigned URLs have the same binding (MVP §6 L448). CP-021 retains
+SigV4/presigned verification (MVP §20 L1428; ADMIN §3.1 L128). No raw client secret key is distributed (MVP §12
+L874). S3 credentials support create/list/rotate/revoke and effective-scope discovery (COV §2 L36; ADMIN §9.2
+L282). A management or OIDC token is never automatically an S3 credential; S3 credential issuance (including
+future STS) consumes approved identities and downscoped grants (ADMIN §3.1 L128). Restore never reactivates old
+credentials (MVP §6 L466).
+
+[PROPOSED] S3 credential record (`s3-credential.v1.json`), stored in the namespace's policy domain and looked up
+only under the endpoint's namespace:
+
+| Field | Type | Notes |
+|---|---|---|
+| `credential_id` | `CredentialId` (kind `S3AccessKey`) | |
+| `access_key_id` | 20 ASCII chars: `NX` + 18 RFC 4648 base32 (`A-Z2-7`) | 90 random bits; unique within the namespace by insert-if-absent |
+| `tenant_id`, `namespace_id` | DM | Immutable binding |
+| `principal_id` | `PrincipalId` | Must hold an active `NamespaceMembership` |
+| `kind` | `Permanent` \| `Temporary { parent_session: CredentialId }` | `Temporary` reserved for FF-001; rejected until qualified [ARCH] (COV §6 L163); when qualified, temporary credentials revalidate authorization through the existing request context and cache verification only within an explicit revocation policy [ARCH] (AI-DATA-FACTORY-FEATURE-GAPS §3.1 L67) |
+| `restriction` | `Option<CredentialRestriction { buckets: Vec<BucketId> ≤ 64, actions: Vec<ActionId> ≤ 64 }>` | Narrows only; never wider than the principal |
+| `sealed_secret` | `{ key_id: u32, nonce: [u8;12], ct: [u8;30], tag: [u8;16] }` | 30-byte secret, AEAD-sealed under the credential sealing key (OD-AUZ-02); text form is 40 base64 characters |
+| `state` | `Active` \| `Disabled` \| `Revoked` \| `Expired` | `Revoked` is terminal |
+| `credential_generation` | `CredentialGeneration` | Guard key (§3.12) |
+| `created_at_ms`, `expires_at_ms: Option<u64>` | u64 | Tenant policy may cap age |
+
+| Limit | Default | Tag |
+|---|---|---|
+| Active S3 credentials per principal per namespace | 2 (rotation overlap) | [PROPOSED] |
+| Signing-key grant cache entries per LB member | 65,536, LRU, namespace-keyed | [PROPOSED] |
+
+`SigningKeyProvider`/`SigningKeyGrant` are defined by SEAM-07 §3.6.4 (call contract), with
+`restriction: Option<CredentialRestrictionView>` (a field-for-field copy of this seam's `CredentialRestriction`) and
+`not_after_ms: u64` (min(credential expiry, end of the SigV4 scope date + 7 days + 15 min)). `CredentialRestriction`
+(record table above) is defined here. [PROPOSED] Crate split (SEAM-01 §3.3): `nv-stx-auth` provides only
+`S3CredentialRecord`, `CredentialRestriction`, the `CredentialAuthority` trait and its `derive`, and the AUZ value
+`DerivedSigningKey`. It names no `nv-stx-s3` type and `nv-stx-s3` names no `nv-stx-auth` type (SEAM-01 §3.3 lists
+neither edge; auth → net is forbidden), so `derive` takes the access key ID, SigV4 date and region as plain values
+with SEAM-07 §3.6.4 bounds. The SEAM-07 `SigningKeyProvider` is implemented in `services/nv-stx-lb` (L7), which holds
+the grant cache and builds each SEAM-07 `SigningKeyGrant` field for field from the SEAM-03 `CredentialAnswer` that
+nv-stx-storage fills from a `DerivedSigningKey`.
+
+[PROPOSED] The `CredentialAuthority` runs in `nv-stx-storage` beside the CP-019 broker, which alone reads sealed
+credential records (SEAM-03); it receives the credential sealing key as the SEAM-13 §3.19 secret-ring purpose
+`s3-credential-seal`, delivered only to `storage/q/cp-019` (requested from SEAM-13). `nv-stx-lb` reaches it only
+through the CP-019 LB adapter operation `LookupCredential { endpoint, endpoint_generation, access_key_id, date,
+region }` of the SEAM-03 §3.16 closed set (OD-MD-12), carried as SEAM-08 C2 method 4 on `storage.rpc.local` /
+`storage.rpc`. Its response is the SEAM-03 `CredentialAnswer`: exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as
+plain values, which nv-stx-storage fills from the `DerivedSigningKey` and nv-stx-lb maps into the grant; so
+no new listener or adapter method exists and `nv-stx-agent` stays off the S3 data path (SEAM-13 §3.20; OD-AUZ-01).
+
+```rust
+// crates/nv-stx-auth/src/s3cred.rs
+/// Runs in nv-stx-storage beside the CP-019 broker (OD-AUZ-01) and serves C2 `LookupCredential` (SEAM-03 §3.16).
+/// Only date-scoped derived keys leave it. Inputs are plain values with SEAM-07 §3.6.4 bounds: no nv-stx-s3 type.
+pub trait CredentialAuthority: Send + Sync {
+    fn derive(&self, scope: NamespaceScope,
+              access_key_id: &[u8],  // ASCII, ≤ 128 bytes, as received (SEAM-07 `AccessKeyId`)
+              date: [u8; 8],         // ASCII yyyymmdd (SEAM-07 `SigV4Date`)
+              region: &str,          // ASCII, ≤ 32 bytes (SEAM-07 `SigningRegion`)
+              caller: &ServiceInstanceRef) -> Result<DerivedSigningKey, AuthError>;
+}
+/// The SEAM-07 §3.6.4 `SigningKeyGrant` fields with this seam's own `CredentialRestriction`. nv-stx-storage copies
+/// it into the SEAM-03 `CredentialAnswer` (the C2 `LookupCredential` response); nv-stx-lb builds the grant from that.
+pub struct DerivedSigningKey {
+    pub k_signing: zeroize::Zeroizing<[u8; 32]>,   // never logged
+    pub credential: CredentialRef,                 // SEAM-02: CredentialId + CredentialGeneration
+    pub principal: PrincipalId,
+    pub namespace_id: NamespaceId,
+    pub restriction: Option<CredentialRestriction>,
+    pub not_after_ms: u64,   // min(credential expiry, end of scope date + 7 days + 15 min); a validity bound, not a deadline
+}
+```
+
+A proxy's or inspection gateway's authenticated workload context may supplement policy but never replaces the
+client's SigV4 verification or namespace authorization [ARCH] (NVI §5 L152). Credential binding check in the
+kernel after CP-021 verifies the signature [PROPOSED; implements MVP §6 L448]:
+
+| # | Check | Failure (S3 rendering by SEAM-07) |
+|---|---|---|
+| 1 | Lookup was performed under `(endpoint.tenant, endpoint.namespace, akid)`; not found ⇒ the same error whether the AKID exists elsewhere or nowhere | `AUZ_CREDENTIAL_UNKNOWN` → `InvalidAccessKeyId` |
+| 2 | `grant.namespace_id == endpoint.namespace_id` (defence in depth; unreachable by construction) | `AUZ_NAMESPACE_MISMATCH` → `AccessDenied`, no detail |
+| 3 | Credential `Active`, unexpired, `credential_generation` current (guard key) | `AUZ_CREDENTIAL_REVOKED` → `InvalidAccessKeyId` |
+| 4 | Principal `Active` and namespace membership `Active` (namespace-local guard keys: the principal's namespace mirror and `NsPolicy`, §3.12) | `AUZ_PRINCIPAL_INACTIVE` → `AccessDenied` |
+| 5 | This member's admitted service identity holds an assignment for the namespace (SEAM-13) | `AUZ_SERVICE_NOT_ASSIGNED` → `AccessDenied` |
+| 6 | Request falls inside `restriction` (buckets, actions) | `AUZ_DENIED` → `AccessDenied` |
+
+[PROPOSED] `nv-stx-lb` obtains guard values and bucket context through one `ReadPolicyState` request of the
+CP-019 LB adapter (SEAM-03 §3.16, OD-MD-23, default (a), which this seam shares): at most 32 §3.12 guard keys plus
+the bucket's catalog entry and record, scoped by the endpoint's namespace, at one read timestamp; it is a
+fixed-shape point read, not a query interface, so the LB still has no raw database/PD credential or arbitrary query
+path [ARCH] (MVP §12 L880). SEAM-08 carries it as C2 method 8 (feature bit 15 `meta.policy-state`), and the guard
+keys cross as `PolicyGuardKey` values named through `nv-stx-types` (SEAM-03 OD-MD-25 (a)). The storage kernel's
+re-read (§3.15 step 6) and publication recheck remain the authoritative checks.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as S3 client
+    participant L as nv-stx-lb (CP-021, kernel, CP-018)
+    participant A as CredentialAuthority (nv-stx-storage, OD-AUZ-01)
+    participant M as CP-019 adapter (MD)
+    participant S as nv-stx-storage worker (kernel, CP-018)
+    C->>L: TLS, signed request (host = namespace endpoint)
+    L->>L: endpoint resolution (SEAM-07): tenant, namespace, endpoint generation
+    L->>L: SigningKeyProvider cache lookup (namespace, akid, date, region)
+    alt miss or stale credential generation
+        L->>A: C2 LookupCredential(endpoint, endpoint_generation, akid, date, region) (SEAM-03 §3.16; storage.rpc.local or storage.rpc)
+        A->>M: read sealed S3 credential under (tenant, namespace, akid)
+        A-->>L: CredentialAnswer (k_signing, CredentialRef, not_after_ms), mapped to SigningKeyGrant
+    end
+    L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence
+    L->>M: C2 ReadPolicyState (method 8): guard keys (credential, principal mirror, policy stripes, bucket) + bucket context (OD-MD-23)
+    L->>L: credential binding checks 1-6; kernel mints RequestContext
+    L->>L: CP-018 evaluate -> AuthzDecision + PolicyGuardSet; kernel accepts (§3.11)
+    L->>L: hooks may add denials (put.admit/get.admit, SEAM-16)
+    L->>S: Dispatch with ContextClaim + ScopedCapability (SEAM-08)
+    S->>S: verify capability (§3.15), re-read guard set at its read ts, re-evaluate if changed
+    S->>M: publication txn re-checks guard set under the G2 guard (SEAM-05)
+```
+
+### 3.9 Actions, roles, role bindings and delegation
+
+[ARCH] Authorization is action-scoped RBAC with resource conditions and explicit namespace membership; role and
+policy updates carry generations; current effective permission is rechecked on every request and before a deferred
+mutation commits; a job cannot retain revoked authority indefinitely (ADMIN §2 L89). Narrower read-only, billing,
+security and automation roles exist beside the three presets (ADMIN §2 L89). A delegated administrator or service
+account holds its grants intersected with parent policy, capability ceilings and the named resource scope (ADMIN §2
+L83). An administrator may grant only actions and scopes within its delegable authority; self-escalation, unknown
+role fields, forged ownership, cross-tenant nested IDs and capability increases above parent policy are rejected
+(ADMIN §2 L91). Platform, tenant, namespace, security/retention and data-access roles are separate (MVP §6 L452).
+Storage and key administrators are separate roles (MVP §18 L1321). Every surface uses the least-privileged
+interface that serves the function: a management API for a function (for example EC) does not let a tenant
+perform its privileged internals (for example overwrite parity) (COV §1 L25). The action/resource matrix is frozen in M0 (ADMIN §8 L245); the architecture does not enumerate the
+catalogue or condition grammar (OD-AUZ-09).
+
+[PROPOSED] `ActionId` grammar: `<plane>:<Name>`. Planes: `s3` (data plane; AWS-style names used as a familiar
+vocabulary, not an IAM compatibility claim; basis: the API is not a claim to implement AWS IAM (ADMIN §1 L15)),
+`nvstx` (nv-stx data-plane extensions), `mgmt`, `console`, `dev`. Derivation rule for management actions (one
+rule, OD-AUZ-09): `ActionId = "mgmt:" + OperationName` for every route of the SEAM-17 route registry at node or
+cluster authority, including `Builtin`, `LocalOnly` and `Recovery` routes (SEAM-17 §3.2 `OperationName`, the
+OpenAPI operationId, and `ActionSelector::Fixed`, which SEAM-17 generates and never hand-writes); multi-word
+segments keep SEAM-17's underscores (`mgmt:system.plugin_installations.create`, `mgmt:system.users.create`).
+Node-scoped roles bind the same `mgmt:` IDs with `ScopeKind::Node`; the first draft's separate `node:` and
+`recovery:` planes are **Retired** before any ID was issued under them. Console routes use `ActionId = "console:"
++ console operation name` (SEAM-23, for example `console:devices.approve`). Consumers spell actions only in these
+forms: SEAM-17 (`RouteSpec.action`), SEAM-23 (`console:`), SEAM-24 (backup and restore `mgmt:` IDs), SEAM-25 (billing
+`mgmt:` IDs) and SEAM-13 (separately authorized evidence reads as `mgmt:` IDs); a bare `billing.invoice.finalize` or
+`attestation.evidence.read` is not an `ActionId`. Registry entry (`actions.v1.json`, append-only, `mgmt:` rows
+written by SEAM-17's `xtask codegen`):
+
+```rust
+// crates/nv-stx-auth/src/action.rs
+pub struct ActionDescriptor {
+    pub id: ActionId,                    // e.g. "mgmt:tenants.create", "s3:GetObject"
+    pub plane: Plane,                    // S3 | NvStx | Mgmt | Console | Dev (Node, Recovery: Retired)
+    pub scope_kind: ScopeKind,           // System | Tenant | Namespace | Bucket | Prefix | Object | Node | Console
+    pub system_only: bool,               // only System-home principals may hold it
+    pub requires_reason: bool,           // super-admin cross-tenant actions (ADMIN §2 L85)
+    pub min_assurance: u8,               // AAL required at use (step-up when lower)
+    pub separation_of_duties: bool,      // approver must differ from requester (MVP §18 L1323)
+    pub data_access: bool,               // true ⇒ never implied by any management role
+    pub audit_class: AuditClass,
+}
+```
+
+Built-in roles (`roles-builtin.v1.json`; custom roles may only narrow these action sets) [PROPOSED; preset scopes
+ARCH (ADMIN §2 L80-L83; MVP §15 L1041-L1043)]:
+
+| Role | Scope | Actions (summary) | Data rights |
+|---|---|---|---|
+| `system.super-admin` | System | tenant lifecycle, platform users/service accounts, tenant admins, billing, system packages/providers, limits, nodes/racks/pools/ingress, trust, upgrades, recovery | none [ARCH] (ADMIN §2 L87) |
+| `system.security-admin` | System | trust, certificates, admission policies/reference sets, system identity providers, system roles/bindings | none |
+| `system.infrastructure-admin` | System | nodes, racks, pools, ingress, upgrades, NVIDIA adapters | none |
+| `system.billing-admin` | System | plans, rate versions, invoices, credits, reconciliations | none |
+| `system.read-only` | System | `*.get`, `*.list` (excluding secret references, raw evidence) | none |
+| `system.kms-admin` | System | KMS fleet operations through `KmsAdmin` (SEAM-22 §3.19): member add/remove request, leadership transfer, KMS backups, state-key rotation, fleet and member status | none; never combined with storage administration roles in presets [ARCH] storage and key administrators separate (MVP §18 L1321); role name and set [PROPOSED] (OD-AUZ-27) |
+| `tenant.admin` | Tenant | tenant config, namespaces, users/groups/service accounts/roles/bindings/memberships, tenant installations, user limits, tenant usage and billing read, billing contacts | none |
+| `tenant.security-admin` | Tenant | tenant identity providers, tenant roles/bindings | none |
+| `tenant.billing-viewer`, `tenant.read-only` | Tenant | billing read and contacts; get/list | none |
+| `namespace.admin` | Namespace | namespace config, memberships, endpoints, member S3 credentials, bucket administration, plugin policy | none |
+| `namespace.security-admin` | Namespace | security descriptors (`nvstx:WriteSecurityDescriptor`), identity mappings, folder security, propagation jobs; restore promotion and DR fence-evidence approval (`mgmt:namespaces.restores.promote`, `mgmt:namespaces.restores.fence_evidence`, both with `separation_of_duties = true`; SEAM-24 §3.18.1) | none |
+| `namespace.key-admin` | Namespace | key policies and key actions when keys are selected; list/get never returns root material [ARCH] (ADMIN §4 L150) | none; never combined with `namespace.admin` in presets |
+| `namespace.retention-admin` | Namespace | `s3:PutObjectLegalHold`, `s3:BypassGovernanceRetention`, Object Lock configuration | none |
+| `namespace.backup-admin` | Namespace | backup policies (`mgmt:namespaces.backup_policies.*`, including `pause` of a `required` policy), checkpoints, verify and export (`mgmt:namespaces.backups.*`); restore `mgmt:namespaces.restores.{create,validate,start,abort}` (SEAM-17 operation names, mirrored by SEAM-24 §3.18.1); never `mgmt:namespaces.restores.promote` or `mgmt:namespaces.restores.fence_evidence`, which `namespace.security-admin` holds as descriptors with `separation_of_duties = true` (approver is not the requester) | none; no bucket role holds any backup or restore action. [ARCH] scoped backup/restore administrator and explicit recovery authority (COV §4 L105; COV §2 L53-L54); approver ≠ requester [ARCH] (MVP §18 L1323); split [PROPOSED] |
+| `namespace.member` | Namespace | create buckets, list buckets visible to the member, manage own S3 credentials | none by itself |
+| `bucket.owner` | Bucket | bucket config, policy, bindings, limits, delegation, ownership transfer | via explicit data binding (below) |
+| `bucket.admin` | Bucket | owner actions except ownership transfer | via explicit data binding |
+| `data.reader` / `data.writer` / `data.full` | Namespace, Bucket or Prefix | read+list / write+delete+tag / both + multipart | yes; never retention bypass, legal hold or `WRITE_DAC` |
+| `automation.*` | any | narrow sets for service accounts | as bound |
+| `node.admin`, `node.operator`, `node.read-only`, `node.recovery`, `node.console-delegate`, `node.kms-officer`, `dev.session` | Node | §3.19 | none |
+
+[PROPOSED] A user who creates a bucket receives an explicit, audited, revocable `data.full` binding on that bucket
+in the same transaction, unless the namespace profile disables it (OD-AUZ-26). Ownership never implies data rights
+by itself, and the binding acts only at L2: in a Windows-mode namespace the L3 descriptor check still decides
+[basis: management of a bucket never turns a management token into an S3 read credential and explicit data-role
+grants follow the audited namespace authority (ADMIN §2 L87); bucket ownership does not automatically confer every
+Windows object-read right (MKT §4 L139)].
+
+Role binding (`role-binding.v1.json`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `binding_id` | `RoleBindingId` | |
+| `subject` | `Principal(PrincipalId)` \| `Group(GroupId)` | |
+| `role` | `RoleId` + `RoleGeneration` | |
+| `scope` | `ResourceScope` = `System` \| `Tenant(T)` \| `Namespace(T,N)` \| `Bucket(T,N,B)` \| `Prefix(T,N,B,FolderPrefix)` \| `Node(NodeId)` | `Prefix` only for data roles |
+| `conditions` | `Vec<Condition>` ≤ 8 | M1: `NotBefore(ms)`, `NotAfter(ms)`, `MinAssurance(u8)`, `RequireReason` |
+| `delegable` | bool | grant option |
+| `granted_by` | `PrincipalId` + session `CredentialId` | |
+| `generation`, `state` | u64, `Active` \| `Revoked` | |
+
+```rust
+// crates/nv-stx-auth/src/rbac.rs  (pure; inputs come from a PolicySnapshot read by the kernel)
+pub fn effective_permission(p: &PrincipalView, action: &ActionDescriptor, target: &VerifiedTarget,
+                            snap: &PolicySnapshot) -> Effect {
+    // SEAM-14 INV-AUZ-15: the target chain was resolved from authority, not from the route or body
+    if action.system_only && p.home != PrincipalHome::System { return Effect::Deny(NotPermitted) }
+    if !p.state_active || target.any_ancestor_suspended() { return Effect::Deny(Inactive) }
+    // SEAM-14 INV-AUZ-16: only bindings inside the target's own tenant chain (or System) count
+    let subjects = p.subjects_within(target.tenant());          // principal + groups valid now in that tenant
+    let allowed = snap.bindings(subjects).filter(|b| b.state_active() && b.scope.contains(target)
+                        && b.conditions_hold(p, now) && snap.role(b.role).allows(action.id)).next().is_some();
+    if !allowed { return Effect::Deny(NotPermitted) }
+    if action.data_access && !snap.is_member(p.id, target.namespace()) { return Effect::Deny(NotMember) }
+    if p.assurance.aal < action.min_assurance { return Effect::StepUp(action.min_assurance) }
+    Effect::Allow
+}
+
+/// Delegation: every (action, scope) in the new binding must be covered by a delegable binding of the granter.
+pub fn may_grant(granter: &PrincipalView, new: &RoleBindingSpec, snap: &PolicySnapshot) -> Result<(), AuthError>;
+```
+
+Delegation rules [PROPOSED; implements ADMIN §2 L91]: reject when `subject` is the granter, or a group whose
+current members include the granter; reject an `System`-scope binding to a tenant-home principal; reject a role
+whose action set or condition set is not a subset of a delegable binding the granter holds on a scope that contains
+the new scope; reject unknown fields and nested IDs that do not resolve under the target's parent chain. A parent
+security revocation fences descendants and child settings cannot undo it [ARCH] (MVP §15 L1053).
+
+### 3.10 Data-plane decision composition and the S3 action map
+
+[ARCH] CP-021 verifies the original request and CP-018 evaluates applicable access policy; the kernel validates
+endpoint/namespace/principal binding (MVP §9 L592). Both product identity/bucket restrictions and the mapped
+Windows access check apply; an allow in one must not bypass a deny in the other (MVP §13 L987). Tenant plugins
+cannot substitute an allow (MVP §13 L977); a plugin `Continue` means no additional veto (MKT §9 L412). Security
+findings may add a scoped denial but cannot supply grants (MVP §12 L876). Materialized outputs require current
+source-dependency and destination authorization (MVP §9 L607; MKT §8 L269). A writer lock never authorizes
+bypassing WORM retention, ACLs or namespace ownership (MVP §7 L568). Cached delete permission is insufficient for a
+protected version (MVP §7 L550).
+
+| Layer | Content | Evaluated by | Can allow | Can deny | Tag |
+|---|---|---|---|---|---|
+| L0 | Endpoint → namespace; credential binding checks 1, 2 and 5 (§3.8); service assignment | kernel | precondition | yes | [ARCH] (MVP §6 L448; §12 L866) |
+| L1 | Credential, principal and membership state (credential binding checks 3 and 4, §3.8); tenant/namespace not suspended | kernel | precondition | yes | [ARCH] (MVP §6 L464; ADMIN §2 L91) |
+| L2 | Product policy: role bindings, namespace data roles, bucket policy, credential restriction (credential binding check 6, §3.8) | CP-018 | yes | yes (explicit deny wins inside L2) | [ARCH] CP-018 product policy (ADMIN §1 L17); deny-overrides inside L2 [PROPOSED] |
+| L3 | Windows descriptor access check (namespaces in Windows mode) | CP-018 | required when applicable | yes (ordered evaluation, §3.14) | [ARCH] (MVP §13 L977-L987) |
+| L4 | Source-dependency set of derived outputs: L2/L3 allow on every source version | kernel + CP-018 | required | yes | [ARCH] (MVP §9 L607; MKT §6 L242) |
+| L5 | Object state: processing release/quarantine (SEAM-16/05), retention and legal hold, writer lock (SEAM-06) | kernel | no | yes | [ARCH] (MKT §7 L259; MVP §7 L550, L568) |
+| L6 | Additional denials: `put.admit`/`get.admit`/`mutation.admit` hooks, `AdditionalDenial` from SEAM-26 adapters | kernel collects | no | yes | [ARCH] (MKT §6 L196; NVI §3 L129) |
+| L7 | Quota and admission (SEAM-21) | kernel | no | yes | [ARCH] (MVP §7 L504) |
+
+`final = L0 ∧ L1 ∧ allow(L2) ∧ (allow(L3) ∨ L3 not applicable) ∧ allow(L4) ∧ ¬deny(L5) ∧ ¬deny(L6) ∧ ¬deny(L7)`
+[PROPOSED formula; each conjunct ARCH as cited]. Deny-overrides is used only inside L2; it is not the Windows rule
+[ARCH] (MVP §13 L981).
+
+Where the layers sit in the request sequences [ARCH]: a PUT first authenticates, binds namespace/bucket, enforces
+base ACL/lock rules and selects the binding generation (MKT §6 L230); a GET first resolves an exact immutable
+version and enforces current core authorization plus processing-release rules (MKT §6 L241). `object.commit-check`
+is core code only, immediately before the metadata commit, re-verifying receipts, current policy, quota, ACL,
+lock/fence and protection state, with no plugin RPC or arbitrary code inside the TiKV transaction (MKT §6 L201).
+`object.acl-changed` hooks fire after authoritative committed changes; core permissions change immediately and
+asynchronous indexes never authorize access (MKT §6 L208). Random range reads are a separately requested
+capability (MKT §6 L224). Core framing/authentication, ciphertext manipulation, key handling, EC writes and TiKV
+commits stay with product providers, never tenant callbacks (MKT §6 L226). Ordinary after-commit consumers cannot
+read quarantined content without a separate inspection grant (MKT §10 L501).
+
+S3 operation → action(s) → Windows rights (`s3-rights-map.v1.json`; rights constants in §3.14) [ARCH: publish an
+operation-to-rights mapping including GET/read-data, HEAD/read-attributes, LIST/list-directory, PUT/create-or-replace,
+DELETE/delete or parent delete-child, security/ownership changes (MVP §13 L987); rows PROPOSED]:
+
+| S3 operation (SEAM-07 ID) | AUZ action(s) | Windows right(s) on target |
+|---|---|---|
+| ListBuckets (1) | `s3:ListBuckets` (namespace) | n/a; only buckets the caller may list are returned [ARCH] (MVP §6 L450) |
+| CreateBucket (2) / DeleteBucket (3) | `s3:CreateBucket` / `s3:DeleteBucket` | bucket root descriptor: n/a / `DELETE` |
+| HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6) | `s3:ListBucket` / `s3:GetBucketVersioning` | `FILE_READ_ATTRIBUTES` on bucket root |
+| PutBucketVersioning (7) | `s3:PutBucketVersioning` | n/a (product policy only) |
+| ListObjectsV2/V1 (10, 11), ListObjectVersions (12) | `s3:ListBucket` / `s3:ListBucketVersions` | `FILE_LIST_DIRECTORY` on the listed folder; per-entry visibility OD-AUZ-11 |
+| PutObject (20), CompleteMultipartUpload (33) | `s3:PutObject` | new key: `FILE_ADD_FILE` on parent folder; existing key: `FILE_WRITE_DATA` on object |
+| GetObject (21) | `s3:GetObject` (`s3:GetObjectVersion` with `versionId`) | `FILE_READ_DATA` |
+| HeadObject (22) | `s3:GetObject` | `FILE_READ_ATTRIBUTES` |
+| DeleteObject (23), DeleteObjects (24, per key) | `s3:DeleteObject` / `s3:DeleteObjectVersion` | `DELETE` on object or `FILE_DELETE_CHILD` on parent |
+| CopyObject (25), UploadPartCopy (32) | source `s3:GetObject` + destination `s3:PutObject`, evaluated separately, same namespace only [ARCH] (MVP §7 L528) | source `FILE_READ_DATA`; destination as PutObject |
+| Get/Put/DeleteObjectTagging (26-28) | `s3:GetObjectTagging` / `s3:PutObjectTagging` / `s3:DeleteObjectTagging` | `FILE_READ_EA` / `FILE_WRITE_EA` |
+| CreateMultipartUpload (30), UploadPart (31), AbortMultipartUpload (34), ListParts (35), ListMultipartUploads (36) | `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListMultipartUploadParts`, `s3:ListBucketMultipartUploads` | create rights on parent; `FILE_LIST_DIRECTORY` for listings |
+| Put/GetObjectLockConfiguration (40, 41) | `s3:PutBucketObjectLockConfiguration` / `s3:GetBucketObjectLockConfiguration` | n/a |
+| Put/GetObjectRetention (42, 43) | `s3:PutObjectRetention` (+ `s3:BypassGovernanceRetention` with the signed header for GOVERNANCE reduction) / `s3:GetObjectRetention` | `FILE_WRITE_ATTRIBUTES` / `FILE_READ_ATTRIBUTES` [ARCH: bypass needs operation permission, `s3:BypassGovernanceRetention` and explicit valid header] (MVP §7 L544) |
+| Put/GetObjectLegalHold (44, 45) | `s3:PutObjectLegalHold` / `s3:GetObjectLegalHold` | n/a; removal needs specifically authorized legal-hold management [ARCH] (MVP §7 L546) |
+| Put/Get/DeleteBucketLifecycle (50, 51, 52), Put/GetBucketNotificationConfiguration (53, 54) | `s3:PutLifecycleConfiguration` (also for 52, delete), `s3:GetLifecycleConfiguration`, `s3:PutBucketNotification`, `s3:GetBucketNotification` | n/a; activates only an already tenant-installed handler [ARCH] (MVP §7 L530) |
+| Writer-lock extension header / routes | `nvstx:WriterLockAcquire`, `nvstx:WriterLockRelease`, `nvstx:WriterLockBreak` | `FILE_WRITE_DATA` (acquire) [PROPOSED] |
+| `POST /v1/search` | `nvstx:Search` + per-result read check | `FILE_READ_ATTRIBUTES` per result [ARCH] recheck before results, counts, facets (MVP §7 L524) |
+| Security descriptor get/replace, owner change, SACL | `nvstx:ReadSecurityDescriptor`, `nvstx:WriteSecurityDescriptor`, `nvstx:TakeOwnership`, `nvstx:ReadSacl` | `READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER`, `ACCESS_SYSTEM_SECURITY` |
+
+COMPLIANCE-mode protection cannot be removed, shortened or bypassed by any role, CLI, administrator or break-glass
+action; authorized extension is allowed [ARCH] (MVP §7 L545). AUZ registers no action that could express such a
+bypass [PROPOSED].
+
+### 3.11 AuthorizationEvaluator contract and kernel acceptance
+
+[ARCH] CP-018 is a mandatory trusted product policy provider; its typed decision is bound to principal, action,
+namespace/object identity, source-dependency set and policy generation, and the kernel validates those bindings and
+revocation/fencing at use (MVP §13 L977). Kernel admission accepts results only from the configured evaluator with
+matching scope/generation (CPD §4 L158). The kernel matches current policy/principal/object context and performs
+final grant enforcement; it does not duplicate Windows ACE interpretation (MVP §20 L1440, L1468). Such evaluators
+remain in the TCB and require qualification (MVP §20 L1440); provider receipts alone never prove correct ACL
+evaluation, and tenant approval grants no shared-process or unrestricted device access (MKT §3 L82). The plugin
+framework must not create a second metadata commit path, key authority or authorization engine (MKT §3 L125); tenant
+bucket plugins can request permitted work or further restrict an operation but cannot replace these authorities
+or grant access the product denied (MKT §1 L35). Effective-rights and access-evaluation diagnostics do not
+authorize later operations or reveal inaccessible principals/objects (ADMIN §9.2 L289; COV §6 L181).
+`ProtocolAdapter`/`AuthorizationEvaluator` are proposed greenfield contracts (CHECK L155-L156).
+
+```rust
+// crates/nv-stx-auth/src/decision.rs
+pub const AUTHZ_EVALUATOR_API: (u16, u16) = (1, 0);
+
+pub trait AuthorizationEvaluator: Send + Sync {
+    fn identity(&self) -> EvaluatorIdentity;               // package digest + instance generation (EXT)
+    /// Which guard keys the decision will depend on, so the kernel can read them in one batch.
+    fn plan(&self, req: &AuthzRequest) -> Result<GuardKeyPlan, AuthzError>;
+    /// Pure function of (request, snapshot). No I/O: PolicySnapshot was read by the kernel through CP-019,
+    /// scoped to req.scope (SEAM-14 INV-AUZ-20).
+    fn evaluate(&self, req: &AuthzRequest, snap: &PolicySnapshot) -> Result<AuthzDecision, AuthzError>;
+    /// LIST/search: visibility for up to 1,000 candidates under one decision context.
+    fn evaluate_visibility(&self, req: &AuthzBatchRequest, snap: &PolicySnapshot)
+        -> Result<Vec<Visibility>, AuthzError>;
+    /// ADMIN §9.2 L289 effective-rights inspection (current decision only, not simulation).
+    fn effective_rights(&self, req: &AuthzRequest, snap: &PolicySnapshot) -> Result<EffectiveRights, AuthzError>;
+}
+
+pub struct AuthzRequest {
+    pub scope: NamespaceScope,                  // or management target chain (VerifiedTarget) for mgmt actions
+    pub principal: PrincipalView,               // PrincipalContext + groups valid now + SID token (Windows mode)
+    pub action: ActionId,
+    pub target: AuthzTarget,                    // Bucket | Object(ObjectVersionIdentity) | Prefix | Mgmt(VerifiedTarget)
+    pub source_dependencies: Vec<ObjectVersionIdentity>,   // derived outputs (≤ 64; larger sets via lineage ref)
+    pub request_facts: RequestFacts,            // signed headers present (bypass header), transport, assurance
+    pub now: TrustedInstant,
+}
+
+pub struct AuthzDecision {
+    pub effect: DecisionEffect,                 // Allow | Deny(DenyReason) | StepUp(u8) | Refresh(RefreshReason)
+    pub binding: DecisionBinding,
+    pub obligations: Vec<Obligation>,           // AuditSuccess | AuditFailure (SACL) | RangeLimit(ByteRange)
+}
+
+pub struct DecisionBinding {
+    pub evaluator: EvaluatorIdentity,
+    pub principal: PrincipalId,
+    pub action: ActionId,
+    pub target_digest: [u8; 32],                // SHA-256 of DM-CBE(target)
+    pub source_dependency_digest: [u8; 32],     // SHA-256 of DM-CBE(sorted source set); zero set ⇒ fixed constant
+    pub policy_generation: PolicyGeneration,    // namespace root (DM)
+    pub guards: PolicyGuardSet,                 // (key, generation) pairs read, sorted
+}
+```
+
+Kernel acceptance (`nv-stx-kernel::authority::accept`) [PROPOSED; each step implements an ARCH rule above]:
+
+1. `binding.evaluator` equals the evaluator configured by the namespace's product-provider profile at its current
+   generation (MVP §6 key layout "Product-provider profile").
+2. `principal`, `action`, `target_digest`, `source_dependency_digest` equal the kernel's own request values.
+3. Every `(key, generation)` in `guards` equals the value read at the request's read timestamp; at publication the
+   same set is re-checked inside the commit under the G2 guard (SEAM-05 OD-IO-05).
+4. `effect == Allow` and all obligations are executable (audit sink available when `AuditSuccess` is mandatory).
+5. Layers L0, L1, L5, L6, L7 evaluated by the kernel itself.
+
+[PROPOSED] `Refresh` means the evaluator needs a fresher descriptor generation (§3.14); the kernel re-reads and re-evaluates
+once, then fails with retryable `AUZ_POLICY_CHANGED`.
+
+### 3.12 Policy generations and guard keys
+
+[ARCH] Authorization and conditional-write validation participate in a shared locking or compare-and-swap guard with
+concurrent policy/head updates; a generation read in a snapshot-isolated transaction is insufficient; coordination
+is scoped narrowly, accounts for inherited policy changes and is benchmarked rather than serializing every write on
+one key; revocation-versus-publication races are tested (MVP §6 L498). The database is authoritative for
+authorization state; stale authorization is never served from an unvalidated cache; on quorum loss, reads requiring
+fresh authorization fail unless validity holds under an explicit lease policy (MVP §6 L500).
+
+[PROPOSED] Guard key kinds (logical; MD encodes bytes and supplies the conflict mechanism from the TiKV facilities
+qualified in M0; this seam assumes no specific TiKV lock API). A SEAM-03 transaction carries exactly one scope, and
+administrative-domain and namespace-domain writes are never atomic together [ARCH] (SEAM-03 §3.3, citing
+FUTURE-AI-DATA-CENTER-PLAN §6 L91; MVP §6 L387). Every guard used by a data-plane decision or a namespace
+publication is therefore namespace-local; the administrative-domain kinds are read only by management requests
+evaluated inside administrative-domain transactions, and reach data decisions through a namespace mirror:
+
+| Guard kind | Logical key | SEAM-03 key | Bumped by | Read by |
+|---|---|---|---|---|
+| `NsPolicy(ns, stripe)` | `stripe ∈ 0..K`, K = S = 16 (OD-MD-07) | namespace `0x05` PolicyStripe, `scope_kind` `0x01` | namespace role bindings, namespace data roles, memberships, namespace identity mappings, namespace realm settings. One change writes all K stripes with the same new generation | every data request; publication reads stripe `h(bucket_id ‖ key) mod K` (SEAM-03 §3.8 stripe function) |
+| `BucketPolicy(ns, bucket)` | one logical generation per bucket | namespace `0x05` PolicyStripe, `scope_kind` `0x02`, `scope_id` = `bucket_id`, in S physical stripes | bucket policy, bucket/prefix bindings, bucket root descriptor | bucket-scoped requests |
+| `Folder(ns, bucket, prefix)` | one per explicit folder security record | namespace `0x40` FolderSecurity record of that exact prefix | folder descriptor change (and its inheritance generation) | requests under that prefix (Windows mode) |
+| `ObjectSecurity` | the version record's descriptor reference | the `0x10`/`0x11` head and version records, covered by the head guard | object descriptor change | object requests (already read with the head) |
+| `Credential(c)` | `CredentialGeneration` | namespace `0x08` S3Credential record | disable, revoke, expiry change | requests using `c` |
+| `PrincipalMirror(ns, p)` | mirror of `PrincipalStateGeneration` in `ns` | namespace `0x05` PolicyStripe, `scope_kind` `0x03`, `scope_id` = `principal_id` (SEAM-03 OD-MD-24 (a)) | step 2 of a principal suspend, delete or reactivate, in every namespace where `p` holds a membership | data requests and publications by `p` in `ns` |
+| `TenantMirror(ns)` | mirror of the tenant policy generation in `ns` | namespace `0x05` PolicyStripe, `scope_kind` `0x04` (OD-MD-24 (a)) | step 2 of a tenant suspension or reactivation, in every namespace of the tenant | every data request and publication in `ns` |
+| `SystemMirror(ns)` | mirror of the system policy generation in `ns` | namespace `0x05` PolicyStripe, `scope_kind` `0x05` (OD-MD-24 (a)) | reserved: no v1 system-scope change affects a data decision, because system roles carry no data rights (§3.9) | - |
+| `Principal(p)` | `PrincipalStateGeneration` | administrative `0x04` Principal record | suspend, delete, reactivate (step 1) | management requests by `p`, in administrative-domain transactions |
+| `Tenant(t)` | tenant policy generation | administrative, tenant scope (SEAM-03 OD-MD-24) | tenant bindings, tenant suspension (step 1) | management requests in `t` |
+| `System` | system policy generation | administrative, system scope (SEAM-03 OD-MD-24) | system bindings | management requests at system scope |
+
+[PROPOSED] Cross-domain changes use the SEAM-03 §3.13 two-step fenced pattern (SEAM-03 OD-MD-24 (a), whose default
+this seam shares): step 1 commits the administrative change and its `Principal`/`Tenant` generation together with a
+fenced pending-propagation state (as the `Issued` state of SEAM-03 §3.13); step 2 writes the new generation into
+the mirror of each affected namespace, one fenced namespace transaction per namespace, and the administrative record
+leaves the pending state only after every namespace commit is observed. The change takes effect in a namespace when its mirror commits, so a
+publication that committed earlier in that namespace stands, and one that commits later conflicts on the mirror
+key (INV-AUZ-28). The management operation that suspended or deleted the principal or tenant reports success only
+after every mirror has committed, within the revocation deadline of §3.18; a longer fan-out runs as a SEAM-17
+operation with progress; management sessions of a suspended principal already fail at step 1, because token use
+checks the administrative principal state (§3.7).
+
+[PROPOSED] `PolicyGeneration` (DM) in the `RequestContext` is the `NsPolicy` generation value (all stripes carry it).
+`PolicyGuardSet` digest = first 16 bytes of SHA-256(DM-CBE(sorted guard pairs)); it travels in capabilities (§3.15).
+Inherited changes: a folder change bumps `Folder(prefix)` only; descendants depend on it because their decisions
+list every explicit ancestor folder guard they used (§3.14). K (= SEAM-03's S), stripe hashing and lock mode are
+SEAM-03 OD-MD-07 (S = 16, benchmarked with CP-019), which owns the decision OD-AUZ-06 depends on; the
+administrative-domain mirrors are SEAM-03 OD-MD-24.
+
+### 3.13 Bucket policy (`B/policy`)
+
+[ARCH] Users configure bucket policies (ADMIN §2 L82); management `B/policy` is the bucket policy resource (ADMIN §4
+L147). A future feature adds standard S3 bucket policy APIs and supported S3 policy conditions for attribute-based
+governance (FF-010: COV §6 L172; FUTURE-FEATURES FF-010 L112-L114). [PROPOSED in SEAM-07 §3.8] In the MVP, S3
+`?policy` is answered `501 NotImplemented` and management is canonical. [PROPOSED] Grammar v1
+(`bucket-policy.v1.json`), designed so that an FF-010 S3-policy adapter can translate its supported subset into
+these statements without changing evaluation (OD-AUZ-08):
+
+```json
+{
+  "version": "nv-stx-bucket-policy/1",
+  "statements": [
+    { "sid": "team-read", "effect": "allow",
+      "principals": [{"principal": "pr_0d6x3k9qv1n4h8t2r7m5w0yb6c"}, {"group": "gr_07a1..."}],
+      "actions": ["s3:GetObject", "s3:ListBucket"],
+      "resources": [{"prefix": "reports/"}, {"key": "index.html"}],
+      "conditions": {"not_after": "1798761600000"} }
+  ]
+}
+```
+
+| Rule | Value |
+|---|---|
+| Principals | `principal` or `group` IDs resolving inside the namespace's tenant; members only; no `*`, no anonymous (SEAM-07 OD-S3-07) |
+| Actions | `s3:*` and `nvstx:*` data actions from the registry; management actions are rejected |
+| Resources | exact `key` or `prefix` within this bucket (byte-exact, DM rules); no wildcards beyond prefix |
+| Conditions | `not_before`, `not_after` (decimal ms strings, DM generation/number rules) |
+| Limits | ≤ 100 statements, ≤ 20 KiB canonical JSON, ≤ 64 principals and ≤ 64 resources per statement |
+| Evaluation | inside L2: any matching `deny` ⇒ deny; else any matching `allow` ⇒ allow; else no effect (role bindings may still allow) |
+| Unknown field / unknown action | reject the whole document |
+| Change | bumps `BucketPolicy(ns, bucket)`; PATCH requires `If-Match` revision (ADMIN §3 L100) |
+
+### 3.14 CP-018 security-descriptor, SID-mapping and inheritance schema
+
+[ARCH] CP-018 owns descriptor interpretation, inheritance and SID/identity mapping (MVP §13 L977). A
+namespace-private descriptor service separate from S3 grant ACLs and XFS permissions stores owner and group SIDs,
+ordered DACLs and SACLs, access masks, inheritance/protection flags, descriptor versions and a lossless
+serialization, with SDDL import/export and a native API (MVP §13 L979). The approved identity provider maps S3
+principals to SID/group tokens within the namespace's identity realm with explicit validity periods; no grant or
+inheritance crosses a namespace (MVP §13 L979; MVP §6 L452). Access checking is ordered, preserves explicit and
+inherited ACE order and the null-versus-empty DACL distinction (MVP §13 L981). Object/container inheritance,
+inherit-only, no-propagate, protected inheritance, generic mapping and creator-owner substitution are supported;
+inheritance materializes entries in the child; traversal, delete-child, ownership and security modification are
+distinct; audit inheritance applies (MVP §13 L983). Folder security records are explicit; `a`, `a/` and `a/b` are
+distinct; the folder descriptor is a separate entity (MVP §13 L985). Large inherited changes use descriptor
+generations and durable propagation jobs; a stale cached allow never survives because a job has not reached the
+object (MVP §13 L989). Unsupported forms are rejected losslessly, never stripped (MVP §13 L991). Folder record key:
+`(tenant-id, namespace-id, bucket-id, exact-prefix)` and scoped descriptor ID → SID/ACE data, inheritance state and
+policy generation (MVP §6 L479). [PROPOSED; seam-programme ownership split, OD-AUZ-17] AUZ owns the CP-018
+descriptor, folder-record and SID-mapping logical schemas; MD owns the record family's key bytes and storage.
+
+[PROPOSED] Canonical lossless form: the MS-DTYP self-relative `SECURITY_DESCRIPTOR` (revision 1, `SE_SELF_RELATIVE`
+set) byte string; the parsed structure is an index over it. SDDL (MS-DTYP §2.5.1) is an import/export text form;
+round-trips that would change bytes are reported, never applied silently.
+
+```rust
+// crates/nv-stx-auth/src/windows/mod.rs  (types and codecs; evaluation lives in providers/cp-018-authz)
+pub struct Sid { pub revision: u8 /* =1 */, pub authority: [u8; 6], pub sub: ArrayVec<u32, 15> }
+pub struct Ace { pub ace_type: u8, pub flags: u8, pub mask: u32, pub sid: Sid, pub raw: Box<[u8]> }
+pub struct Acl { pub revision: u8 /* 2 */, pub aces: Vec<Ace> }            // order preserved exactly
+pub struct SecurityDescriptor {
+    pub control: u16,
+    pub owner: Option<Sid>, pub group: Option<Sid>,
+    pub dacl: Option<Acl>,   // None = null DACL (all access); Some(empty) = empty DACL (no access)
+    pub sacl: Option<Acl>,
+    pub canonical: Box<[u8]>,                    // self-relative bytes, ≤ 64 KiB
+}
+pub struct DescriptorRecord {                    // security-descriptor.v1.json
+    pub descriptor_id: DescriptorId, pub owner: NamespaceScope, pub generation: DescriptorGeneration,
+    pub sd: SecurityDescriptor, pub digest: [u8; 32] /* SHA-256(canonical), namespace-private dedup index */,
+}
+pub struct FolderSecurityRecord {                // folder-security.v1.json, key (tenant, ns, bucket, exact prefix)
+    pub prefix: FolderPrefix, pub descriptor: DescriptorId, pub descriptor_generation: DescriptorGeneration,
+    pub nearest_explicit_ancestor: Option<FolderPrefix>,
+    pub inherited_from: Vec<(FolderPrefix, DescriptorGeneration)>, pub guard_generation: u64,
+}
+pub struct ObjectSecurityRef {                   // stored with the version record (MD)
+    pub descriptor: DescriptorId, pub protected: bool,
+    pub materialized_from: Vec<(FolderPrefix, DescriptorGeneration)>,
+}
+pub struct IdentityMapping {                     // identity-mapping.v1.json, namespace SID realm; key (tenant, ns, subject_kind, subject_id), SID lookup row (0xFF, sid): SEAM-03 §3.4.4 0x07
+    pub subject: MappingSubject,                 // Principal(PrincipalId) | Group(GroupId)
+    pub sid: Sid, pub valid_from_ms: u64, pub valid_until_ms: Option<u64>,
+    pub provenance: MappingProvenance,           // Admin(PrincipalId) | ClaimRule(rule) | Directory(provider instance)
+    pub generation: u64,
+}
+```
+
+Constants supported (Microsoft MS-DTYP values; support matrix [PROPOSED]):
+
+| Item | Value | M1 subset | M2 full |
+|---|---|---|---|
+| `ACCESS_ALLOWED_ACE_TYPE`, `ACCESS_DENIED_ACE_TYPE` | 0x00, 0x01 | evaluate | evaluate |
+| `SYSTEM_AUDIT_ACE_TYPE` | 0x02 | store and inherit; audit emission | full SACL auditing [ARCH] (MVP §13 L991) |
+| Object ACE types 0x05-0x08 | - | reject `AUZ_DESCRIPTOR_UNSUPPORTED` | reject unless qualified |
+| Callback (conditional) ACEs 0x09-0x10 | - | reject | applicable conditional ACEs qualified [ARCH] (MVP §13 L991) |
+| `SYSTEM_MANDATORY_LABEL_ACE_TYPE` 0x11 (integrity) | - | reject | qualified [ARCH] (MVP §13 L991) |
+| Any other ACE type (0x03, 0x04, 0x12, 0x13, ≥ 0x14) | - | reject `AUZ_DESCRIPTOR_UNSUPPORTED` | reject unless qualified [ARCH lossless rejection] (MVP §13 L991) |
+| ACE flags | `OBJECT_INHERIT` 0x01, `CONTAINER_INHERIT` 0x02, `NO_PROPAGATE_INHERIT` 0x04, `INHERIT_ONLY` 0x08, `INHERITED` 0x10, `SUCCESSFUL_ACCESS` 0x40, `FAILED_ACCESS` 0x80 | all | all |
+| Control bits | `SE_DACL_PRESENT` 0x0004, `SE_SACL_PRESENT` 0x0010, `SE_DACL_AUTO_INHERITED` 0x0400, `SE_SACL_AUTO_INHERITED` 0x0800, `SE_DACL_PROTECTED` 0x1000, `SE_SACL_PROTECTED` 0x2000, `SE_SELF_RELATIVE` 0x8000 | all | all |
+| File rights | `FILE_READ_DATA`/`LIST_DIRECTORY` 0x1, `FILE_WRITE_DATA`/`ADD_FILE` 0x2, `FILE_APPEND_DATA`/`ADD_SUBDIRECTORY` 0x4, `FILE_READ_EA` 0x8, `FILE_WRITE_EA` 0x10, `FILE_EXECUTE`/`TRAVERSE` 0x20, `FILE_DELETE_CHILD` 0x40, `FILE_READ_ATTRIBUTES` 0x80, `FILE_WRITE_ATTRIBUTES` 0x100, `DELETE` 0x10000, `READ_CONTROL` 0x20000, `WRITE_DAC` 0x40000, `WRITE_OWNER` 0x80000, `SYNCHRONIZE` 0x100000, `ACCESS_SYSTEM_SECURITY` 0x1000000 | all | all |
+| Generic mapping | `GENERIC_READ` → 0x120089, `GENERIC_WRITE` → 0x120116, `GENERIC_EXECUTE` → 0x1200A0, `GENERIC_ALL` → 0x1F01FF | all | all |
+| Well-known SIDs | `S-1-1-0` Everyone, `S-1-3-0` Creator Owner, `S-1-3-1` Creator Group, `S-1-5-11` Authenticated Users | all | all |
+| Privileges (take ownership, backup/restore, security) | - | none granted; traverse bypass per OD-AUZ-12 | qualified with integrity/privilege behaviour and identity lifecycle [ARCH] (MVP §13 L991) |
+
+Access check (CP-018, ordered; [ARCH] ordering rules as cited, algorithm [PROPOSED] following MS-DTYP):
+`dacl == None ⇒ grant requested`; `dacl == Some([])` ⇒ deny; otherwise walk ACEs in stored order, skip
+`INHERIT_ONLY`, match ACE SID against the caller's SID token (principal SID + valid group SIDs + well-known), a
+deny ACE intersecting still-ungranted requested bits ⇒ deny, an allow ACE grants its bits; all requested bits
+granted ⇒ allow; end of list ⇒ deny. The owner implicitly holds `READ_CONTROL | WRITE_DAC` unless an `OWNER RIGHTS`
+ACE is present.
+
+Inheritance and freshness [PROPOSED]: on creation, the child descriptor is computed from the nearest explicit
+ancestor chain (folder separator `/`, explicit records only, walk bounded by `nearest_explicit_ancestor`, ≤ 64
+explicit ancestors) with creator-owner substitution, and stored with `materialized_from`. A folder change commits
+the new `DescriptorGeneration`, bumps `Folder(prefix)` and starts a durable propagation job (`propagation-job.v1.json`:
+`{job_id, folder, from_generation, to_generation, cursor, state}`, job leases from SEAM-16). On access, if any
+`materialized_from` generation is older than the folder's current generation, CP-018 computes the descriptor for the
+current generation on the fly (or returns `Refresh`); the stale stored descriptor is never used [ARCH] (MVP §13
+L989).
+
+SID realm [PROPOSED; OD-AUZ-10]: each namespace has a namespace SID realm `S-1-5-21-a-b-c` (three random 32-bit
+sub-authorities generated at namespace creation); principals and groups receive RIDs ≥ 1000 through
+`IdentityMapping`. A directory-backed provider may instead supply domain SIDs through admin-approved mappings.
+Matching SID strings from an unrelated realm never confer access [ARCH] (MVP §6 L452).
+
+Mapping keys, lookups and SID lifecycle [PROPOSED; byte form SEAM-03 §3.4.4 `0x07`]: an `IdentityMapping` is keyed by
+its `subject` (`subject_kind`, `subject_id`), and each mapped SID has a SID lookup row naming its subject. CP-018
+builds a caller's SID token by subject (one point read). It resolves a SID back to its subject by SID (the SID row,
+then the subject row at the same snapshot). Every mapping create, change or delete writes the subject row, the
+affected SID rows and the `NsPolicy` guard bump (§3.12) in one namespace transaction. Within a namespace a SID names
+at most one subject: a write whose SID row already names a different subject, `Active` or `Retired`, fails
+`AUZ_SID_IN_USE`. When a mapping is deleted or moves to another SID, the old SID row stays with state `Retired`. It
+is never deleted or pointed at another subject while the namespace exists, and it may return to `Active` only for
+the subject it names. An ACE naming a former subject's SID therefore never matches a new subject, following the rule
+that a new identity inherits nothing from an old one (ADMIN §3.1 L116). `IdentityMapping` carries no issuer or
+subject strings: a principal's external identity is bound only by `AccountMapping` (administrative `0x0C`,
+`ExternalIdentityKey`, §3.3).
+
+### 3.15 Scoped capabilities
+
+[ARCH] Internal requests carry short-lived capabilities scoped to tenant, namespace, bucket, exact object key,
+immutable internal generation, byte range, operation, worker identity, writer fencing counter where relevant
+(that is, for any operation performed under a SEAM-06 global writer lock),
+binding/provider profile and policy generation; public aliases are resolved first; only the corresponding namespace
+worker and device context may use them; possessing a chunk location or RDMA token does not authorize disclosure
+(MVP §9 L613). Capabilities are revalidated at each trust boundary (MVP §4 L333). Both control transports carry
+them, including validated identity and immutable version (MVP §12 L874). Key revocation invalidates active
+capabilities within a documented deadline (MVP §10 L645). Long-running capabilities are revalidated at bounded
+intervals (MVP §13 L989). An opaque handle grants only its specified operation, scope and lifetime (MKT §5 L184).
+Capabilities are revoked before registrations or service identity are destroyed on drain (MVP §12 L860). No
+credentials, keys or capabilities are issued before admission (MVP §18 L1323).
+
+[PROPOSED] Two forms, for kernel-to-kernel hops only (SEAM-08 C1/C4, SEAM-09 leases, SEAM-04 `StoreScope`, SEAM-21 `budget.extend`): inside
+one process a capability is an unforgeable Rust value (private constructor in `nv-stx-kernel`, no `Clone` into
+other scopes); across a process boundary between admitted kernels it is the MACed token below. Each hop re-issues
+an attenuated child; nothing forwards a received token verbatim to another process. Untrusted plugin workers and
+provider processes never receive capability bytes: the broker that holds the capability gives a worker only SEAM-16
+§3.14.3 session-local handles derived from it (§3.16), and a provider process acts only through the host methods
+and tickets its family declares (SEAM-16 §3.19.5) [ARCH] an opaque handle grants only its operation, scope and
+lifetime; the broker is the enforcement point inside an admitted trusted service (MKT §5 L184; MKT §14 L673; MKT §3
+L116).
+
+```rust
+// crates/nv-stx-auth/src/capability.rs   (wire schema: schemas/rpc/auz/capability.v1.json)
+pub const CAPABILITY_VERSION: u8 = 1;
+pub struct ScopedCapability { pub header: CapHeader, pub body: CapBody, pub tag: [u8; 32] }
+
+pub struct CapHeader {
+    pub version: u8,                          // 1; unknown ⇒ reject
+    pub kind: CapKind,                        // u8, table below
+    pub flags: u16,                           // bit0 attenuated, bit1 renewable; other bits must be 0
+    pub capability_id: ScopedCapabilityId,    // 16 B CSPRNG (OD-AUZ-25: not DM's feature `CapabilityId`)
+    pub parent: Option<ScopedCapabilityId>,   // set when attenuated; chain depth ≤ 3
+    pub issuer: ServiceInstanceRef,           // DM (NodeId + ServiceRole)
+    pub holder: HolderBinding,                // worker + instance generation + execution generation + device context
+    pub session_key_id: u32,                  // = SEAM-08 HELLO_ACK `cap_key_id` of the carrying session (§3.15.1)
+    pub issued_at_ms: u64,                    // issuer TrustedClock, or 0 when untrusted (OD-AUZ-05)
+    pub ttl_ms: u32,                          // default 30_000, max 300_000
+}
+pub struct CapBody {
+    pub binding: CapabilityBinding,           // DM: ObjectVersionIdentity, range, operation, worker, fence,
+                                              //     provider_profile, binding, policy (PolicyGeneration)
+    pub principal: PrincipalId,               // validated identity (MVP §12 L874)
+    pub guard_digest: [u8; 16],               // PolicyGuardSet digest (§3.12)
+    pub admission: AdmissionRef,              // holder's current admission (SEAM-13)
+    pub ops: CapOps,                          // u32 bitset, narrowing only
+    pub io: Option<BoundedBytes<1024>>,       // SEAM-05 operation-specific fields (commit_id, record_ids, ...)
+    pub ext: ExtensionContext,                // DM: unknown critical ⇒ reject
+}
+// tag = HMAC-SHA256(session_cap_key[session_key_id], "NXCAP1" ‖ DM-CBE(header) ‖ DM-CBE(body))
+// DM-CBE struct codes (SEAM-02 §3.16a, SEAM-14 block 0x14xx): 0x1401 `CapHeader v1`, 0x1402 `CapBody v1`;
+// each struct is encoded as 2-byte struct code + 2-byte schema version (1) + fields in declared order.
+
+pub struct HolderBinding {
+    pub worker: ServiceInstanceRef,
+    pub instance_generation: InstanceGeneration,     // SEAM-11/SEAM-02: +1 on every process start, re-admission
+                                                     //   or role re-authorization
+    pub execution_generation: ExecutionGeneration,   // SEAM-08 ExecutionRef
+    pub device_context_digest: [u8; 16],
+}
+```
+
+[ARCH] Removed or replaced instances are fenced and writes under old epochs are rejected (MVP §12 L973); SEAM-11
+advances `InstanceGeneration` on every process start and rejects messages carrying an old one. [PROPOSED]
+`HolderBinding` therefore carries the holder's `InstanceGeneration` as SEAM-08 `ExecutionRef` does, so a capability
+minted for one process start is useless to a restarted worker with the same `(NodeId, ServiceRole)`. SEAM-08 and
+SEAM-11 name the worker by SEAM-11 `InstanceId`; reconciling that with SEAM-02 `ServiceInstanceRef` is OD-TOP-24.
+
+| `CapKind` | Code | Issuer → holder | Typical ops |
+|---|---|---|---|
+| `ObjectRead` | 1 | lb kernel → storage worker | read range, reconstruct, decode |
+| `ObjectStage` | 2 | lb kernel → storage worker | stage PUT / part bytes |
+| `ObjectPublish` | 3 | lb kernel → storage worker | publish under G1-G13 (SEAM-05) |
+| `MetadataRead` | 4 | lb kernel → storage worker | HEAD, LIST page, search page |
+| `ObjectDelete` | 5 | lb kernel → storage worker | delete marker / version delete |
+| `ReplicaWrite` | 6 | storage kernel → peer storage | replica/fragment write (no S3 key) |
+| `PeerFetch` | 7 | storage kernel → peer storage | encoded record fetch for offload |
+| `TransferLease` | 8 | storage kernel → transport broker (SEAM-09) | window leases |
+| `StoreScope` | 9 | storage kernel → CP-014 (in-process value form) | SEAM-04 `StoreScope`; the system operator manages shared physical storage and the core issues namespace capabilities to CP-014 [ARCH] (COV §4 L114) |
+| `PluginInvocation` | 10 | storage or lb kernel → extension broker (value form, held inside nv-stx-storage or nv-stx-lb) on behalf of one worker session; never sent to the worker | handle-scoped reads/outputs (§3.16) |
+| `Maintenance` | 11 | storage kernel → CP-016/017 executors | relocate, repair, reclaim under exact generations |
+| `BudgetExtend` | 12 | storage kernel → its in-process CP-019 broker `InfraCatalog` (value form, as for `StoreScope`; never leaves nv-stx-storage) | extend one SEAM-21 `BudgetGrant` within the current envelope (single op "extend this grant"), bound to tenant, namespace, `grant_id`, `grant_generation` and `fence`; minted only for a namespace the instance is assigned to under its SEAM-13 admitted storage role; the infrastructure transaction still checks `Σ grants ≤ envelope` [ARCH] (MVP §6 L458); CP-019 scope comes from the kernel-issued capability [ARCH] (MVP §6 L387); kind [PROPOSED] (SEAM-21 OD-ADM-09 (b1); marked Retired, never reused, if OD-ADM-09 closes on (a) or (b2)) |
+| 13-255 | - | reserved | - |
+
+Verification at the holder (order fixed; first failure rejects with no partial execution) [PROPOSED]. This table
+and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this order and map each `AUZ_*` code to its
+`RpcStatus`, and retry follows §6 for the code:
+
+| Step | Check | Failure code | `RpcStatus` (SEAM-08 §3.8) |
+|---|---|---|---|
+| 1 | Decode with DM-CBE/1 bounds (≤ 4 KiB); unknown version, kind, flag bit, struct code or critical extension ⇒ reject | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 2 | MAC under the receiving session's key for `session_key_id` (§3.15.1), constant-time | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 3a | `holder.worker` and `holder.device_context_digest` equal this worker and its device context: a mismatch is a security event, audited, and the same token is never presented again | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 3b | `holder.instance_generation` equals this worker's current instance generation from the session HELLO and `execution_generation` matches the `ExecutionRef`: a stale value means the holder restarted or the execution was re-dispatched (reselect) | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
+| 4 | Lifetime: `now_local - first_seen_local ≤ ttl_ms` on the holder's monotonic clock, and, when both issuer and holder have trusted time, `issued_at_ms + ttl_ms ≥ trusted_now` | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 5 | Request fields (tenant, namespace, bucket, key, generation, range, operation) ⊆ body | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 6 | `admission` current for the holder (SEAM-13), `policy` and `guard_digest` current or refreshable by re-reading the guard set; writer fence current where present | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
+| 7 | Not on the session's revocation list (bounded list of `capability_id` until expiry) | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+
+Attenuation: a holder may issue a child with `ops ⊆ parent.ops`, range ⊆ parent range, identical object/generation,
+`ttl ≤ parent remaining`, `parent = Some(parent.id)`, MACed under the next session's key [PROPOSED].
+
+Revocation triggers [PROPOSED]: `NsPolicy`/bucket/folder/principal-mirror/credential guard change (detected at step 6
+or by the next ≤ 5 s revalidation, §3.18); namespace epoch advance (SEAM-06); holder admission revoked (SEAM-13); key
+revocation affecting the namespace key domain (SEAM-15 event); session teardown (all capabilities MACed under that
+session key die, §3.15.1); explicit `Revoke(capability_id)` message over the session (SEAM-08 cancel); drain before
+identity destruction [ARCH] (MVP §12 L860).
+
+#### 3.15.1 Capability MAC keys
+
+[PROPOSED] This seam owns the session capability key; SEAM-08 carries its inputs in HELLO/HELLO_ACK (`cap_key_id`,
+`cap_key_share`, SEAM-08 §3.6) and SEAM-13 binds them to the peer identities (§3.14 there). The decision is
+OD-AUZ-04, still open with this as its default. [ARCH] basis: local transport validates scoped capabilities and
+authenticates the peer service identity (MVP §12 L934); capabilities are revalidated at each trust boundary (MVP §4
+L333).
+
+| Item | Rule |
+|---|---|
+| Key per session | Exactly one 32-byte `session_cap_key` per SEAM-08 session, derived independently by both ends after HELLO_ACK; never sent in a frame, never logged, held only in memory and zeroised at session close |
+| mTLS sessions | `session_cap_key = TLS-Exporter(label "EXPORTER-nv-stx-capability-v1", context = initiator_nonce ‖ acceptor_nonce, length 32)` (RFC 8446 §7.5); no `cap_key_share` |
+| Unix-domain sessions | Each side sends an ephemeral X25519 public key as `cap_key_share` (P-256 if the pinned crypto provider's qualified profile requires it; qualify in M0, SEAM-01 §3.14); the shares are covered by the SEAM-13 §3.14 `channel_binding_proof` (requested addition to `transcript_v1`); `session_cap_key = HKDF-SHA256(IKM = ECDH shared secret, salt = initiator_nonce ‖ acceptor_nonce, info = "nv-stx/cap-mac/v1" ‖ u32 BE cap_key_id, L = 32)`; ephemeral private keys are destroyed after derivation |
+| `session_key_id` | Equals the HELLO_ACK `cap_key_id`, chosen by the acceptor and unique per acceptor instance generation; a verifier rejects any other value on that session (step 2) |
+| Rotation | None within a session: a new key means a new session (new HELLO, new `cap_key_id`), and the old session drains with `GOAWAY`; every capability MACed under the old key stops verifying when that session ends (SEAM-08 §3.6 rule 5; revocation on session teardown, §3.15) |
+| Scope | MACs only `ScopedCapability` tokens; never used for management tokens (opaque, OD-AUZ-14) or for any other purpose |
+
+### 3.16 Plugin invocation grants and destination grants
+
+[ARCH] Effective processing rights are the intersection of tenant package approval, namespace security profile,
+bucket binding, invoking or explicitly delegated service principal, current object ACLs, destination grants,
+retention rules and resource budgets (MKT §4 L155). Writing another bucket in the same namespace needs a separate
+bounded destination grant from that destination's owner/policy authority (MKT §4 L151; MKT §8 L269). The broker is
+the enforcement point; declarations only request; signed tenant approval, current binding, actual ACLs and
+destination grants authorize (MKT §14 L673). An invocation never contains SigV4 secrets, root KMS credentials, raw
+database connections or unrestricted URLs (MKT §9 L392). Before effects the kernel rechecks source/destination
+authority, locks and retention (MVP §20 L1494). Credential references resolve to a specific approved destination;
+broad tenant secrets never reach plugin code (MKT §14 L673). External model/vector destinations require explicit
+grants (MVP §20 L1548).
+
+```rust
+// crates/nv-stx-auth/src/grant.rs
+pub struct InvocationGrant {                     // computed per invocation by the extension broker
+    pub capability: ScopedCapability,            // CapKind::PluginInvocation, value form held by the ProcessingBroker;
+                                                 // holder binding names the worker session; the worker sees only the
+                                                 // SEAM-16 §3.14.3 handles derived from it, never these bytes
+    pub source: Option<ObjectVersionIdentity>,   // exact source version; None for metadata-only hooks
+    pub reads: Option<ByteRange>,                // metadata hooks get no body handle (MKT §9 L412)
+    pub outputs: Vec<DestinationGrantRef>,       // each output target needs a grant
+    pub principal: PrincipalId,                  // invoking or explicitly delegated service principal
+}
+pub struct DestinationGrant {                    // destination-grant.v1.json
+    pub grant_id: DestinationGrantId, pub scope: NamespaceScope,
+    pub source_binding: (BindingId, BindingGeneration),
+    pub destination: (BucketId, Option<FolderPrefix>),
+    pub actions: Vec<ActionId>,                  // e.g. derived.create, s3:PutObject
+    pub granted_by: PrincipalId,                 // destination owner / policy authority
+    pub expires_at_ms: Option<u64>, pub generation: u64, pub state: GrantState,
+}
+```
+
+`rights(invocation) = package_ceiling ∩ namespace_profile ∩ binding_grant ∩ principal_rights ∩ current_object_acl ∩
+destination_grants ∩ retention_permits ∩ budget` [PROPOSED formula of the ARCH rule].
+
+[PROPOSED] Handles and tickets never outlive the authority behind them: a handle the broker derives from an
+`InvocationGrant` expires no later than the capability's TTL and its revalidation deadline (§3.18), and dies when
+the capability is revoked. For SEAM-24 provider processes over `nvpv/1`, `CheckpointTicket`, `StageLease` and
+`ImportLease` are broker- and kernel-held authority bound to the admitted provider session and ticket (SEAM-24 §3.6;
+SEAM-16 §3.19.5), not `ScopedCapability` bytes; the kernel-side capabilities granted per ticket stay in the kernel. Cross-namespace data sharing
+is prohibited [ARCH] (MVP §20 L1511); a destination grant naming a different namespace is therefore rejected at
+creation [PROPOSED].
+
+Further plugin-authority rules [ARCH unless marked]:
+
+| Rule | Source |
+|---|---|
+| Bucket plugins (notifications, inventory, bulk-job plans, lifecycle, validators, enrichments, derived outputs) hold scoped grants only; a tenant administrator installs a pinned package, a bucket owner enables/configures/disables the binding, and the code runs as a restricted native ARM64 Rust worker through public capability APIs | MKT §3 L78; MVP §20 L1444; MKT §1 L21 |
+| The plugin broker is Rust capability enforcement inside an admitted trusted service that derives and checks the namespace context for every operation | MKT §3 L116; MKT §3 L84 |
+| Manifest requests are not permissions; the tenant ceiling and bucket binding may narrow the manifest, never expand past platform/namespace policy | MKT §9 L493 |
+| Capability-ceiling vocabulary is EXT's (illustrative names `source.read`, `derived.create`, `state.private`); a binding names its output destination grant (`output.destination_grant`); AUZ resolves both into `InvocationGrant` fields | MKT §9 L354, L377; mapping [PROPOSED] |
+| Framework APIs provide scoped object readers, staged output writers, stable enumeration cursors and mutation APIs that recheck current authority; only the core commits a staged output after rechecking authority, policy, quotas, fencing, content validation and durability | CPD §2 L72; MKT §9 L412 |
+| External AI/scanning/vendor services are reached only through an admitted Rust connector with scoped credentials, egress and a scoped destination grant | DIST §1 L15; MKT §1 L21 |
+| Worker claim/heartbeat/checkpoint/result RPC is service-authorized and separate from owner job control | MKT §10 L507 |
+| Later OCR/vector/model packages use the same SDK; the kernel keeps private source access, destination grants, current authorization and immutable output publication | MVP §20 L1481 |
+| Plugins receive only the capabilities their step needs: a retriever gets no raw metadata access, a model adapter does not inherit tenant-wide object-read permission | FPC §3 L50 |
+| A namespace-level query/cache profile cannot activate ingestion, bypass a disabled bucket binding or read every tenant bucket; dispatch first resolves installed package, admitted provider, current enabled source bindings and caller grants | FPC §2 L30; MKT §9 L471 |
+| Sensitive catalog queries, transforms and policy checks stay behind `MetadataAuthority`, `TransformProvider`, `KeyProvider` and export-admission contracts; new consumers declare plaintext exposure and destination authorization | AI-DATA-FACTORY-FEATURE-GAPS §5 L282 |
+
+Derived data, retrieval and context caches (AUZ rules; mechanisms in SEAM-16 and the FP contracts):
+
+| Rule | Source |
+|---|---|
+| Every read or use of a derived object, representation or lineage rechecks source and destination/current lineage authorization, even when the caller already knows the object/representation ID; explicit export is a separate audited grant; unsupported range modes fail visibly | MKT §9 L335, L344 [ARCH] |
+| CP-008 source permission changes cannot be bypassed through the derived object; inventory export cannot leak names or counts through stale authorization | CPD §3 L141, L105 [ARCH] |
+| Candidate IDs from an index are untrusted until the authority resolves exact source version, current ACL, deletion state, source binding and derived-output grant, before content fetch or disclosure; filtered results never reveal forbidden hit counts | FPC §4.2 L72; COV §6 L174; CPD §7 L288 [ARCH] |
+| Async ACL/delete propagation is reconciliation only, never permission to serve stale entries; current candidate authority is rechecked before content reaches rerankers, models or results | MKT §9 L471; MVP §20 L1548 [ARCH] |
+| Cached embeddings, query results, generated answers and source-derived KV state retain the complete restrictive source lineage and are rechecked before reuse or release | FPC §4.2 L74; MVP §20 L1548 [ARCH] |
+| External text/embedding/reranking/generation calls are disclosures to admitted destinations; object-read permission alone does not authorize egress | FPC §4.2 L76; MVP §20 L1548 [ARCH] |
+| Context-cache entry identity binds namespace, compatibility descriptor, generation and private session/principal or explicitly authorized shared scope, with TTL and bounded leases; namespace membership alone never grants another user's context | FPC §5 L90; MVP §20 L1550 [ARCH] |
+| Platform-derived cache entries carry broker-issued provenance a caller cannot strip or convert into a direct-entry grant; opaque external tensors default to private session scope | FPC §5 L92 [ARCH] |
+| Dataset pins are retention references, not preserved ACLs; each read/preparation step enforces current rights; source references never cross namespaces | FPC §6 L106 [ARCH] |
+
+### 3.17 Additional denials and step-up from security signals
+
+[ARCH] `SecuritySignalSource`, `RuntimePolicyAdvisor` and `EnforcementProposal` give scoped observations and
+additional-denial/containment only; they cannot create roles, mint credentials, expand ACLs, release keys or rewrite
+authorization (MVP §20 L1540; NVI §3 L128-L130; ADMIN §9.7 L364). Observations are not principals or grants; a
+security event is never a login (MKT §9 L448; NVI §2 L23). Neither telemetry ingestion nor an external policy engine
+can mint an authentication result or override `AuthenticationProvider`, CP-018 or the broker (MKT §9 L454). A
+profile requiring fresh security approval stops affected operations when freshness expires (NVI §4 L148). These
+contracts never issue identities, roles, namespace grants or key releases (CPD §4 L178); an external decision may
+add a denial but never grants object access or replaces CP-018 (NVI §2 L29). Only system administrators or
+explicitly delegated infrastructure roles admit or configure the adapters, and no adapter infers hardware
+authority from a bucket binding or tenant installation (ADMIN §9.7 L362; NVI §3 L136); a tenant sees only filtered
+coverage/status for its own service (NVI §3 L136).
+
+```rust
+pub struct AdditionalDenial {                    // consumed by the kernel at L6
+    pub scope: DenialScope,                      // Namespace | Bucket | Object | Principal | ServiceInstance
+    pub actions: Option<Vec<ActionId>>,          // None = all actions in scope
+    pub reason: BoundedString<256>, pub source: AdapterIdentity,
+    pub generation: u64, pub expires_at_ms: u64, // expired denial no longer applies; never becomes an allow
+}
+pub enum Advice { Deny(AdditionalDenial), StepUp { min_aal: u8, scope: DenialScope, expires_at_ms: u64 } }
+```
+
+### 3.18 Caches, validation and revocation propagation
+
+[ARCH] Authentication and response caches are namespace-keyed (MVP §6 L440); no authentication-result reuse across
+namespaces (MVP §6 L420); qualified session/credential caches avoid an identity-provider round trip per chunk or RDMA
+transfer while enforcing current generations and expiry (ADMIN §3.1 L128); stale authorization is never served from
+an unvalidated cache (MVP §6 L500); a routing cache hit never substitutes for authorization (MVP §12 L882); a cached
+delete permission is insufficient for protected versions (MVP §7 L550); cached choices do not grant (MKT §9 L318).
+Shared service and metadata pools keep cache entries private to a namespace-bound context (CONF §1.2 L52), and
+derived-view caches never mix entries across principals or policy generations (MKT §8 L271).
+
+[PROPOSED] Validity modes for every AUZ cache entry (signing-key grants, session state, principal/credential state,
+decisions):
+
+| Mode | Entry usable when | Used for |
+|---|---|---|
+| `ReadAtRequest` | the guard values were read at this request's read timestamp | default on every data request (the batch read rides with bucket context/head resolution) |
+| `Subscribed` | the member's outbox invalidation subscription for the scope is gap-free and its lag ≤ 1 s | session/token state, signing-key grants |
+| `TimeBounded` | validated ≤ 1 s ago | fallback when the subscription is unhealthy |
+
+| Parameter | Default | Tag |
+|---|---|---|
+| Revocation deadline for new requests, cluster-wide | ≤ 5 s | [PROPOSED] (documented deadline [ARCH] MVP §10 L645; §16 L1181) |
+| Revalidation interval for in-flight transfers and streams | ≤ 5 s, and at every credit grant (SEAM-09) and manifest-page boundary (SEAM-05) | [PROPOSED] (OD-AUZ-07) |
+| Decision cache key | `(namespace, principal, action, target digest, guard digest, evaluator identity)` | [PROPOSED] |
+| Decision cache size per member | 262,144 entries, namespace-accounted | [PROPOSED] |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Adm as Administrator (nv-stxctl)
+    participant H as nv-stx-agent router → CP-023 process
+    participant Z as CP-018 (nv-stx-storage)
+    participant M as CP-019 / TiKV
+    participant L as nv-stx-lb members
+    participant S as nv-stx-storage workers
+    Adm->>H: DELETE role binding (If-Match)
+    H->>Z: SCC ProductDispatch(Authorization) internal.auz.evaluate: effective_permission + may_grant checks
+    Z-->>H: Allow + PolicyGuardSet
+    H->>M: txn: binding Revoked, NsPolicy stripes gen+1, outbox invalidation, audit
+    M-->>H: committed
+    H-->>Adm: 200 (effective after ≤ revocation deadline)
+    M-->>L: outbox invalidation (scope, guard kind, new gen)
+    M-->>S: outbox invalidation
+    L->>L: drop decisions with older guard digest
+    S->>S: in-flight GET: next revalidation sees new gen -> stop new windows, fence, fail request
+    S->>M: in-flight PUT: publication G2 re-check fails -> AUZ_POLICY_CHANGED, nothing published
+```
+
+### 3.19 Node scope: node-local accounts, bootstrap, recovery, console delegate and development grants
+
+[ARCH] With zero plugins the host authenticates an authorized node administrator through the enrollment/claim flow
+plus `/v1/auth/sessions`, session revocation and `/v1/me`, a built-in restricted node-admin evaluator, management TLS,
+pinned identity and no default shared password (ADMIN §1.1 L21-L25). Unique identity/claim material is generated on
+activation (MVP §3 L185). Bootstrap/claim credentials permit only declared enrollment and node-management actions;
+ordinary tenant identities cannot authenticate through the node recovery role (ADMIN §1.1 L34). Fingerprint/claim
+validation grants a restricted host-maintenance session, not production attestation; production credentials,
+namespace grants and data keys wait for independent admission (ADMIN §1.1 L46). Local recovery rights permit
+installing/restoring provider artifacts and node configuration, not altering tenant state, claiming global roles,
+bypassing revocation/retention or substituting for quorum (MKT §9 L283; CPD §1 L49; CPD §2 L87). Node recovery
+cannot choose another tenant issuer, create cluster roles or reactivate a revoked cluster provider (CPD §2 L87). The
+first cluster super administrator is bootstrapped through admitted product authority with no shared default
+password (ADMIN §3 L97). `/v1/recovery` uses an independently provisioned recovery identity/policy and serves
+independently authenticated recovery when the normal control quorum is unavailable (ADMIN §1.1 L32; §9.4 L320;
+COV §9 L228). Bootstrap credentials authorize host installation work only, never customer access, and the
+built-in TLS/local authentication works with zero CP-018/019/021/022/023 (PDE §2 L29; COV §3 L79). Registration
+grants only explicitly delegated management actions and no tenant/object authority (ADMIN §1.3 L68; CPD §2 L74;
+DIST §5 L129); a card has one logical console owner, rebinding is an explicit authorized action, and no local
+credential is shared with the console (COV §5 L144). Development grants
+are distinct from production execution authorization and bind node identity, console binding, principal, mode
+epoch, target and expiry (PDE §3 L60; ADMIN §9.5 L336); remote APIs cannot enable development mode (MVP §3 L250;
+ADMIN §9.5 L332). TLS and local authentication stay mandatory in both production and development modes (CPD §1
+L37); attaching to, pausing or changing a process needs that process's specific development grant (ADMIN §9.5
+L338), and full source/core debugging uses scoped grants (COV §5 L136).
+
+[PROPOSED] Node roles evaluated by the built-in `NodeAdminEvaluator` (no CP-018 dependency):
+
+| Role | Actions | Obtained by |
+|---|---|---|
+| `node.admin` | node config, package upload/import/install/configure/enable/disable/revoke/remove, core upgrades, enrollment claims, console bindings, node users and sessions, diagnostics, node audit | node-local account bound by an existing `node.admin`, the bootstrap below, or the built-in `node-root` principal (a uid-0 peer on `agent.mgmt.local`, SEAM-12 0x0002, mapped to `node-root`; node authority only, never cluster, tenant or `/v1/recovery`; SEAM-17 §3.10.4, OD-MGT-13 default (a)) |
+| `node.operator` | read, service restart/drain, diagnostics | node-local account |
+| `node.read-only` | read-only node endpoints | node-local account |
+| `node.recovery` | the declared `/v1/recovery` operation set only (SEAM-17) | recovery credential (below) |
+| `node.console-delegate` | the action set recorded in the console binding at approval (subset of `node.admin`) | console channel request under a current binding generation |
+| `dev.session` | `/dev/v1` operations for the bound target | development session while the mode is enabled; dies on epoch change |
+| `node.kms-officer` | on a KMS card only: receive and submit recovery and unseal shares, run recovery tests (SEAM-22 §3.14, §3.19 member-local operations) | node-local account named in the KMS unseal manifest, bound by a `node.admin` with audit; held at node authority so officers can act while TiKV or CP-023 are down (OD-AUZ-27, shared with SEAM-22 OD-KMS-15) |
+
+| Flow | Rule |
+|---|---|
+| Node bootstrap, remote | the operator verifies the card fingerprint (pinned management TLS identity) and presents the activation claim (SEAM-17 `EnrollmentClaimId` resource, §3.10.3 and §3.17.1 there) over management TLS; the result is a `NodeMgmt` session restricted to enrollment and host-maintenance actions [ARCH] (ADMIN §1.1 L25, L46; ADMIN §3 L97) |
+| Node bootstrap, local | `sudo nv-stxctl node claim --admin <username>` (command and local route owned by SEAM-17 §3.10.3) calls `POST /local/v1/node/claim` on `agent.mgmt.local` (SEAM-12 0x0002) as a uid-0 peer (verified by `SO_PEERCRED`) mapped to `node-root` (SEAM-17 §3.10.4, OD-MGT-13 default (a)), through the same claim path; this is a local transport for the ARCH claim flow, not a second bootstrap authority; a stricter socket, if wanted, is decided under SEAM-17 OD-MGT-13 [PROPOSED] |
+| First node administrator | created atomically by the claim consume itself (`--admin <username>` with an operator-chosen password or public key), which then issues the restricted `NodeMgmt` session (SEAM-17 §3.10.3); allowed only while the node realm has no `node.admin`; the claim is consumed permanently and audited; no default shared password exists [ARCH] (ADMIN §1.1 L25); mechanism [PROPOSED] |
+| Recovery identity | an Ed25519 (or qualified PQ) public key provisioned at enablement or enrollment into the host journal; challenge-response login to `Recovery(NodeId)` audience; session default 10 min, bound ≤ 60 min, no refresh (§3.7) [PROPOSED] (OD-AUZ-23) |
+| Break-glass on `nv-stxctl` | explicit node-realm selection with SEAM-17's `--local --authority node` (§3.24.1 there); same validation and audit; cannot bypass retention, admission or quorum [ARCH] (MVP §15 L1071, L1073) |
+| First cluster super administrator | single-use operation while the system realm has no `system.super-admin` binding; requires a `node.admin` session on an admitted cluster member plus the cluster bootstrap secret created at cluster formation and shown once locally; creates a platform principal with an operator-chosen credential; then closed for the cluster lifetime [PROPOSED] |
+| Console channel | the card authorizes each request against the binding's delegated action set and binding generation; the console administrator's identity is recorded as `on_behalf_of` for audit only [PROPOSED] (DIST §4 L115) |
+
+[PROPOSED] Node-scope persistence. The node realm lives in the SEAM-19 §3.20 host installation journal (bounded,
+crash-safe, holding trust and node credentials and consumed claims [ARCH] (ADMIN §1.1 L36)); SEAM-19 owns the file
+layout, frame and record-type registry and AUZ is the payload owner of these records, matching SEAM-17 §3.13.1:
+
+| SEAM-19 record | Critical | AUZ payload (deterministic CBOR, integer keys, `payload_version = 1`) |
+|---|---|---|
+| `0x8060` `LocalAccountVerifier` | yes | node-local account: `principal_id`, username (`LoginName`), qualified KDF verifier (`PhcString`, §3.4), node roles, state, `CredentialGeneration`; the verifier is replaced, never logged |
+| `0x0061` `SessionRevocation` | no | node-scope sessions and their revocations: token hashes, `principal_id`, issuer, audience (`NodeMgmt` or `Recovery`), idle and absolute expiries, `boot_id`, session generation, revocation reason; expired entries are compacted |
+| `0x8012` `RecoveryPolicy` | yes | co-owned with SEAM-17 §3.19: AUZ owns the recovery public keys (Ed25519 or qualified PQ, OD-AUZ-23) and their generation; SEAM-17 owns the allowed operation set and policy generation |
+
+The CDDL is `schemas/records/auz/host-journal-auz.v1.cddl` (SEAM-19 §3.20 requires payload owners to publish CDDL);
+the JSON Schemas `local-credential.v1.json` and `session.v1.json` describe the logical records shared with the
+product realm and are not journal encodings.
+
+### 3.20 Management request authorization
+
+[ARCH] Administrative scope never follows an unverified route or header: the actor comes from the authenticated
+management identity, the complete target parent chain is validated, and current authority is rechecked at commit
+(MVP §15 L1045). IDs in bodies, filters, cursors and referenced destinations resolve under the same authorized parent
+chain (ADMIN §4 L154). Super administrators cross tenants only through explicit scoped actions that name the target
+and record actor, target and reason where required; a route ID, tenant header or field cannot confer the role (ADMIN
+§2 L85). Search, counts, facets, errors and continuation tokens enforce the same scope; a tenant caller cannot
+enumerate another tenant through existence checks (ADMIN §3 L99). `GET /v1/capabilities` is not permission (ADMIN §3
+L95). Schema UI hints never grant authority; apply revalidates field rights and parent limits (MVP §15 L1059; PCFG §2
+L36). Queued actions recheck authority when they execute (MKT §9 L302). Item IDs, referenced resources, cursors,
+output destinations and actions resolve under the authenticated parent scope (COV §6 L157). Both the resource
+scope and each field are authorized before configuration, defaults, choices or errors are returned and before
+updates are accepted (MKT §9 L316); the broker merges a partial change with the complete server-held state, applies
+field permissions and current ceilings and validates the whole candidate before any semantic validator runs (PCFG
+§4 L91). Instance descriptors, options and configuration are privately scoped and never publicly cached across
+tenants; tenant templates are scope-neutral and cannot carry one namespace's secret or customer-resource reference
+into another, and tenant-level callbacks cannot enumerate namespace customer resources (ADMIN §5.1 L186, L192; MKT
+§9 L320). Configuration authority by scope: node administrator for built-in local installation settings,
+superadmin for installed-system settings, tenant administrator for tenant installations, namespace administrator
+or delegate for namespace provider/product settings, bucket owner for bindings, each within field and parent
+authority (COV §5 L141; PCFG §5 L109).
+
+```text
+handle(request):
+  1. token  := validate(access token | API key | channel binding)          // §3.7, audience = this authority
+  2. op     := OpenAPI operation id -> ActionDescriptor                     // SEAM-17 generates the mapping
+  3. target := resolve parent chain from authority records (IDs only; names are aliases)
+               every nested ID in path/body/filter/cursor must resolve under that chain, else AUZ_NOT_FOUND
+  4. effect := effective_permission(principal, action, target)             // node evaluator (agent), or CP-018 in
+                                                                           // nv-stx-storage via ProductDispatch(Authorization):
+                                                                           // internal.auz.evaluate over the SCC (SEAM-17 §3.2.1)
+               StepUp -> 401 with required assurance; Deny -> AUZ_DENIED rendered as not-found when the caller
+               lacks list rights on the parent (no existence oracle)
+  5. fields := per-field view/edit/reset rights (PCFG) for configuration resources
+  6. execute; for deferred work persist (actor, action, target, guard set) with the job
+  7. commit transaction re-checks the guard set; job steps re-run 3-4 before each effect
+  8. audit (actor, target, effective permissions, idempotency/operation id, outcome) before acknowledgement
+```
+
+`GET /v1/me` returns identity, memberships and effective administrative scopes computed by the same function
+[ARCH] (ADMIN §3 L96). Each operation resolves exactly one active target context; a user who administers one tenant
+and is a member of another never has the two grants combined [ARCH] (ADMIN §2 L89). Create/update schemas whitelist
+writable fields: server-owned billing totals, owners, effective permissions, metered usage and state-machine
+outputs are never mass-assigned through a generic patch, and an unknown field rejects the request [ARCH] (ADMIN §3
+L98; ADMIN §2 L91). Policy checks for administrative operations and export destinations are centralized [ARCH]
+(MVP §4 L345); this `handle` path (steps 3-4) is that central check and no route adds its own allow logic
+[PROPOSED].
+
+[PROPOSED] At cluster authority, step 4 runs in CP-018 inside the cluster-authority card's nv-stx-storage, which
+reads the `PolicySnapshot` through the local CP-019 broker (§3.11). It is reached as the SEAM-17 §3.2.1
+host-internal dispatch operation `internal.auz.evaluate` over the SCC pair `ProductDispatch`/`ProductDispatchResult`
+with `role = authorization`.
+
+- Request body: `{authz: AuthzRequest (target Mgmt(VerifiedTarget)), grant: Option<RoleBindingSpec> (checked by
+  may_grant), kms_op: Option<{op: u32 (SEAM-22 op code), op_digest, scope, approval_id?}>}`.
+- Result body: `{decision: AuthzDecision, grant: Option<may_grant outcome: Ok or the AuthError code>,
+  kms_admin_assertion: Option<COSE_Sign1 bytes>}`. `kms_admin_assertion` is present only when `kms_op` was sent and
+  the decision is `Allow` (§3.20.1).
+- Both bodies are JSON per `schemas/rpc/auz/authz-decision.v1.json`.
+- Until SEAM-17 OD-MGT-19 settles cross-card reach, a card without a local nv-stx-storage cannot run this step and
+  answers `provider_unavailable`.
+
+#### 3.20.1 `KmsAdminAssertion`
+
+[ARCH] Storage and key administrators are separate roles (MVP §18 L1321); a requester cannot approve itself (MVP §3
+L274); no integration may approve its own identity or key release (NVI §2 NVI-12 L91). nv-stx-kms has no access to the
+AUZ session store, and AUZ management tokens are opaque and checked server-side (OD-AUZ-14), so the KMS cannot verify
+a session. [PROPOSED] (OD-AUZ-27, shared with SEAM-22 OD-KMS-15) After `handle` steps 1-4 allow a route that maps to
+a `KmsAdmin` op (SEAM-22 §3.19), the authority that ran `effective_permission` mints a signed assertion, which travels
+as `KmsAdminRequest.authorization_assertion`; the KMS verifies it itself and never accepts a role from the relay alone:
+
+| Item | Rule |
+|---|---|
+| Form | COSE_Sign1 (RFC 9052), ES256, payload deterministic CBOR per `schemas/rpc/auz/kms-admin-assertion.v1.cddl`; protected header `{ alg: ES256, content type: "application/nvstx-kms-admin-assertion+cbor;v=1", x5chain (RFC 9360): [signer leaf DER, its `svc` issuing CA DER] }` (SEAM-13 §3.19.1) |
+| Payload | `{principal_id, roles, session_id, authority: AuthorityScope, audience: Kms(KeyAuthorityId), op: u32 (SEAM-22 op code), op_digest: SHA-256(op_body), scope (fleet, member or namespace, as the request), approval_id?, issued_at_ms, ttl_ms ≤ 60 000, nonce: 16 B}` |
+| Minted by | member-local ops at node authority: the `NodeAdminEvaluator` in the KMS card's own nv-stx-agent; cluster ops: CP-018 in the cluster-authority card's nv-stx-storage. It returns the assertion in the result of `internal.auz.evaluate` (`ProductDispatch(Authorization)` over the SCC, SEAM-17 §3.2.1; §3.20; cross-card reach SEAM-17 OD-MGT-19). The minter is never the CP-023 process or the relaying agent of another card |
+| Signing key | the minter's current `svc` leaf key under the SEAM-13 §3.19.1 signing use `authz-assertion`: the `agent` leaf of the KMS card's own nv-stx-agent for `authority` = node, and the `storage` leaf of the nv-stx-storage process hosting CP-018 for `authority` = cluster; no separate key, ring or certificate exists for it; `issued_at_ms + ttl_ms` never exceeds the leaf's `notAfter`; never a management-token key, which does not exist (OD-AUZ-14) |
+| Verification by nv-stx-kms | first the SEAM-13 §3.19.1 signer check: the `x5chain` leaf chains to a `svc` issuing CA of the KMS's current trust bundle; trust domain and cluster equal the KMS's own; serial, admission lineage and node are unrevoked at its feed generation; the role is `agent` with this KMS card's `node_id` when `authority` is node, or `storage` when `authority` is cluster; and the COSE signature verifies with that leaf key; `audience` equals this KMS authority's `KeyAuthorityId`; `op` and `op_digest` equal the request; unexpired on trusted time (else `AUZ_TIME_UNTRUSTED`); `nonce` unseen within the TTL; roles include the op's required role (SEAM-22 §3.19 table); approval rules (k officers, security-administrator approval, approver ≠ requester) stay SEAM-22's |
+| Roles | `system.kms-admin` (§3.9) for fleet ops; `node.kms-officer` (§3.19) for share and recovery-test ops on a KMS card; `namespace.key-admin` for namespace key ops; `system.security-admin` for approvals |
+
+### 3.21 Audit events
+
+[ARCH] Successful/failed access according to policy, authentication, ACL changes, administrator actions and
+privilege-escalation rejections are audited; credentials, assertion bodies and refresh secrets are redacted (MVP §16
+L1091; ADMIN §3 L106; ADMIN §3.1 L126). [PROPOSED] SEAM-18 owns the kind registry: names follow
+`<domain>.<entity>.<action>` with underscore-separated words, and AUZ contributes its kinds as rows of
+`schemas/telemetry/audit-kinds.v1.yaml` (no per-seam fragment file; SEAM-18 §3.6), defining only their `details`
+in `schemas/telemetry/auz-audit-details.v1.json`. The first draft's `auth.*`, `authz.*`, `rbac.*`, `credential.*`,
+`windows.*`, `capability.*` and `grant.*` names are withdrawn before first use. AUZ events use these kinds:
+
+| Event | Kind | Registry status |
+|---|---|---|
+| S3 or namespace authentication succeeded / failed (reason class only) | `auz.authn.succeeded`, `auz.authn.failed` | SEAM-18 §3.6 `0x0001xxxx` |
+| Data access allowed / denied (per namespace audit policy and SACL obligations) | `s3.access.allowed`, `s3.access.denied` | SEAM-18 §3.6 `0x0001xxxx` |
+| Security descriptor, folder security or object ACL change | `auz.acl.changed` | SEAM-18 §3.6 `0x0001xxxx` |
+| Bucket policy change | `auz.policy.changed` | SEAM-18 §3.6 `0x0001xxxx` |
+| Delegation, self-grant or ceiling violation (`AUZ_ESCALATION_REJECTED`) | `auz.privilege.escalation_rejected` | SEAM-18 §3.6 `0x0001xxxx` |
+| Management login succeeded (including the restricted claim session and recovery login, told apart by `details.origin` per SEAM-17 §3.23) / failed (reason class, never the secret or whether the account exists) | `mgt.session.created`, `mgt.session.login_failed` | `mgt.session.*`, SEAM-18 §3.6 `0x0007xxxx`; names requested |
+| Step-up, refresh, revoke, refresh-token reuse | `mgt.session.stepped_up`, `mgt.session.refreshed`, `mgt.session.revoked`, `mgt.session.refresh_reuse_detected` | `mgt.session.*`; names requested |
+| Activation claim consumed (first node administrator) | `mgt.session.bootstrap_consumed` | `mgt.session.*`; name requested |
+| Credential issued, rotated, revoked | `mgt.credential.issued`, `mgt.credential.rotated`, `mgt.credential.revoked` | SEAM-18 §3.6 `0x0007xxxx` |
+| Credential disabled, administrative reset | `mgt.credential.disabled`, `mgt.credential.reset` | new rows requested |
+| Break-glass node-local use | `mgt.break_glass.used` | `mgt.break_glass.*`; name requested |
+| Management authorization denial | the SEAM-17 §3.23 `mgt.*` record of the route with outcome `denied{reason}` and AUZ's `effective_permissions` | SEAM-17 |
+| Role binding created / revoked | `auz.role_binding.created`, `auz.role_binding.revoked` | new rows requested |
+| Identity (SID) mapping change | `auz.identity_mapping.changed` | new row requested |
+| Propagation job progress | `auz.propagation.progressed` | new row requested |
+| Authentication-provider lifecycle state change (§3.6) | `auz.provider.state_changed` | new row requested |
+| Capability revoked (aggregated per session) | `auz.capability.revoked` | new row requested |
+| Destination grant created / revoked | `auz.destination_grant.created`, `auz.destination_grant.revoked` | new rows requested |
+
+Each carries actor, authority, audience, target scope, action, decision binding digest, request/operation ID and
+outcome; codes, streams and requirement classes are assigned by SEAM-18.
+
+### 3.22 Identity and security administration routes and the authority each requires
+
+Route spelling and OpenAPI shapes are SEAM-17's; this table fixes who may call each family and which AUZ rule
+applies. Route families and authority split are [ARCH] as cited; the "AUZ action prefix" column is [PROPOSED]
+(registry `actions.v1.json`, §3.9) and is written in SEAM-17 operation-name form (`mgmt:` + `OperationName`,
+underscores inside multi-word segments); the generated route registry is final.
+
+| Route family | Authority | Who may act | AUZ action prefix | Rule | Source |
+|---|---|---|---|---|---|
+| `/v1/system/identity-providers` (+ PCFG item routes) | node or cluster | super administrator / `system.security-admin` | `mgmt:system.identity_providers.*` | Admitting provider code is a system operation; list/detail, configure, schema/choices/validation, enable/disable/revoke/remove, secret-reference rotation, health and desired/effective generation | ADMIN §3.1 L112, L122; PCFG §3 L62; FPC §2 L34 |
+| `/v1/tenants/{tenant_id}/identity-providers` | cluster | tenant administrator / `tenant.security-admin` | `mgmt:tenants.identity_providers.*` | Configure only already-admitted providers for the tenant's own realm; never a bucket binding | ADMIN §3.1 L112, L122; PCFG §3 L62; COV §3 L89 |
+| `/v1/system/users`, `/v1/system/users/{user_id}`, `/v1/system/service-accounts`, identity `/credentials`, `/sessions`, `/credential-resets` | node (node-local users) or cluster (platform users) | super administrator; node scope `node.admin` | `mgmt:system.users.*` (node-local users: the same IDs bound with `ScopeKind::Node`) | Tenant administration cannot create system identities; local account verification stays built in | ADMIN §3.1 L124; ADMIN §4 L139 |
+| `/v1/system/roles`, `/v1/system/role-bindings`, `/trust`, `/certificates`, `/admission`, `/upgrades`, `/recovery` | cluster (node for the node subset) | super administrator / security delegates | `mgmt:system.roles.*`, `mgmt:system.role_bindings.*` | No secret or root-key export | ADMIN §4 L140 |
+| `/v1/tenants`, `/v1/tenants/{tenant_id}` | cluster | super administrator creates/lists all; tenant callers see only tenants they are admitted to | `mgmt:tenants.*` | Retention-aware deletion; no cross-tenant enumeration | ADMIN §4 L141; ADMIN §3 L99 |
+| `/v1/tenants/{tenant_id}/users`, `/service-accounts`, `/groups`, `/roles`, `/role-bindings` | cluster | tenant administrator; super administrator may target them | `mgmt:tenants.users.*` etc. | Delegation rules of §3.9 | ADMIN §4 L143; ADMIN §2 L91 |
+| `/v1/tenants/{tenant_id}/users/{user_id}/limits`, `/usage`, `/credentials`, `/sessions` | cluster | tenant administrator; the user for own read and own credentials/sessions | `mgmt:tenants.users.limits.*`, `mgmt:tenants.users.credentials.*`, `mgmt:tenants.users.sessions.*` | A user can inspect own limits/usage but never raise its own ceiling | ADMIN §4 L144 |
+| `/v1/namespaces/{namespace_id}`, `/config`, `/memberships`, `/limits`, `/usage` | cluster | tenant administrator or delegate | `mgmt:namespaces.*` | Caller needs a matching tenant/namespace grant | ADMIN §4 L145 |
+| Identity-scoped `/s3-credentials`: `/v1/tenants/{tenant_id}/users/{user_id}/s3-credentials` and `/v1/tenants/{tenant_id}/service-accounts/{service_account_id}/s3-credentials`, item `/{credential_id}`, `/rotate`, `/revoke` (expanded paths SEAM-17 §3.20); `N/endpoints` | cluster | tenant administrator, or `namespace.admin` of the credential's namespace; a member for own credentials | `mgmt:tenants.users.s3_credentials.*`, `mgmt:tenants.service_accounts.s3_credentials.*` | The namespace is a body field on create (`namespace_id`) and a list filter, checked against the caller's namespace grant and the identity's `NamespaceMembership`; create/list/rotate/revoke and effective-scope discovery; aliases never recycle old identity generations | [ARCH] scoped identity `/s3-credentials` (ADMIN §9.2 L282; COV §2 L36); expanded paths and namespace binding [PROPOSED] |
+| Object `/security-descriptor`, `N/folder-security`, `N/identity-mappings`, propagation jobs | cluster | `namespace.security-admin` | `nvstx:*SecurityDescriptor`, `mgmt:namespaces.identity_mappings.*` | Current access check is authoritative; simulation is FF-019 | ADMIN §9.2 L280; COV §2 L44 |
+| `N/secret-references`, separately authorized `S/secret-references` | cluster | `N`: `namespace.admin` or `namespace.security-admin`; `S`: super administrator or a delegated infrastructure role (ADMIN §9.7 L362) | `mgmt:namespaces.secret_references.*`, `mgmt:system.secret_references.*` | Write-only values; versions bound to scope, purpose and destination; namespace secrets never promoted to system credentials | ADMIN §9.2 L284 |
+| `/v1/system/key-providers`, `N/key-policies`, `/keys` | cluster | super administrator admits custody adapters; `namespace.key-admin` for namespace key policy | `mgmt:system.key_providers.*`, `mgmt:namespaces.key_policies.*` | List/get never returns root material | ADMIN §4 L150 |
+| `S/ingress-groups/.../routing-diagnostics` | cluster | `system.infrastructure-admin` | `mgmt:system.ingress_groups.*` | Opaque, scope-authorized object references; no affinity toggle or raw placement credentials | ADMIN §9.3 L301 |
+
+### 3.23 Namespace, tenant and limit lifecycle effects on authority
+
+[ARCH] rules (each cited); the "AUZ effect" column is [PROPOSED]:
+
+| Event | Architecture rule | AUZ effect | Source |
+|---|---|---|---|
+| Namespace creation | Logical namespace, policy, credentials and scoped service assignments exist before the endpoint is published | The `NsPolicy` guard, first role bindings and service assignments commit before SEAM-12 publishes the endpoint generation; L0 fails closed for an unpublished endpoint | MVP §6 L464 |
+| Namespace suspension | Denies new access and fences capabilities | `NsPolicy` and namespace state generation bump; new requests fail L1; capabilities fail step 6 | MVP §6 L464 |
+| Namespace deletion | Also drains work, expires credentials and schedules retention-aware reclamation | All S3 credentials of the namespace move to `Expired`; sessions keep no namespace grant | MVP §6 L464 |
+| Namespace restore | New access/fencing generation; old credentials and writer ownership are not reactivated | Restored credential records stay `Revoked`/`Expired` (INV-AUZ-46) | MVP §6 L466; MVP §18 L1300 |
+| Admin rights over two namespaces | Create no data-sharing relationship | No action or grant spans two namespaces; COPY across them is rejected at L0 | MVP §6 L450; MVP §7 L528 |
+| Tenant/namespace/user/bucket limits | Super administrators set tenant ceilings/reservations; tenant administrators assign namespace/user limits; bucket owners set bucket limits within parent and owner allocations; no one raises their own parent allocation | `may_grant`-style subset check on limits: a new limit is accepted only when it is ≤ the actor's delegable parent allocation | MVP §6 L456; ADMIN §6 L208; ADMIN §4 L144; MVP §15 L1053 |
+| Capacity attribution | Capacity is never assigned from an unauthenticated tenant header; request/concurrency/egress/processing activity is charged to the authenticated actor where defined | SEAM-21 receives the `PrincipalId` from the accepted `RequestContext` only | MVP §7 L504; ADMIN §6 L212 |
+| User suspension/deletion | Revokes access and fences work; buckets, retained objects and consumed capacity remain; ownership reassignment is explicit | INV-AUZ-50 | ADMIN §2 L91 |
+
+### 3.24 Routing, worker and transport authority
+
+[ARCH] rules for every component that selects, forwards to or serves from a worker (nv-stx-lb scheduler, CP-013
+policy, nv-stx-storage workers, transports):
+
+| Rule | Source |
+|---|---|
+| Routing candidates are restricted to currently authorized, healthy workers with the required bindings/provider versions and security/transport capabilities; the kernel validates the plan CP-013 selects | MVP §12 L818 |
+| A namespace is never served from an unapproved rack; namespace boundaries and rack protection stay hard constraints even when a local route is faster | MVP §12 L822, L848 |
+| Only trusted services and isolated workers currently authorized for the namespace inspect its requests, query its metadata, transform its bytes or own its RDMA capabilities; an idle worker outside its approved placement/security domain is never a candidate | MVP §12 L872 |
+| A nonowner worker needs current device admission, authenticated namespace/role authorization, required namespace key leases and scratch memory before selection | MVP §12 L900 |
+| Internal roles inherit device admission but keep independent service/namespace authorization | MVP §3 L280 |
+| Immutable namespace context comes from the authenticated endpoint/credential contract for every request; SNI and HTTP authority are validated on every request including multiplexed ones; certificate coverage of several aliases is never authorization to another namespace | MVP §12 L866 |
+| Placement hints may change performance but never the pinned version, authorization, retention or fencing outcome; fallback may skip locality work but never bypasses unavailable authorization/quorum or invents a placement | MVP §18 L1307; MVP §12 L886 |
+| Authorization is applied at the data-serving worker before usable RDMA authority, including direct paths that bypass the LB payload relay; namespace checks precede RDMA authority; remote processing needs exact endpoint, namespace, range, transport and protected-path admission and gains no implicit trust from RDMA | MVP §20 L1522, L1524; COV §10 L242 |
+| Only admitted NIXL backends with explicit scoped credentials are used; ambient host credentials are never inherited for a tenant; tenant bindings cannot load libraries into UROM, receive global host credentials or acquire unbounded DMA | NVI §2 L97, L113 |
+| Platform controller access never authorizes customer object operations | NVI §4 L146 |
+| Mixed placement in a BF4 cluster keeps the same discovery, authentication and scheduling contracts | MVP §3 L227 |
+
+## 4 Invariants
+
+| ID | Invariant | Tag and source | Test |
+|---|---|---|---|
+| INV-AUZ-01 | Authentication and authorization are separate steps: no authentication result, claim, provider output or successful login creates roles, namespace membership, grants or capabilities | [ARCH] (MVP §1 L18; ADMIN §3.1 L116, L118; CPD §2 L83, L85; MVP §20 L1491) | CT-AUZ-05, CT-AUZ-06 |
+| INV-AUZ-02 | The broker, `LocalAccountAuthenticator` and node-local accounts work with zero installed plugins and without CP-018/019/021/022/023, TiKV, data disks or data-KMS | [ARCH] (MVP §20 L1424; ADMIN §1.1 L21; PCFG §1 L13; COV §3 L89; PDE §2 L29; MVP §18 L1354) | CT-AUZ-01 |
+| INV-AUZ-03 | Product/tenant local accounts exist only in CP-019 records administered through CP-023; the host journal never holds or substitutes for them | [ARCH] (MVP §1 L18; CPD §1 L41; COV §3 L89; MKT §1 L33) | CT-AUZ-03 |
+| INV-AUZ-04 | Missing or failed product metadata never redirects a tenant login to node-local accounts and never imports users into the journal; the login fails explicitly | [ARCH] (ADMIN §3.1 L110; CPD §6 L263; MKT §17 L770) | CT-AUZ-03 |
+| INV-AUZ-05 | A failed, unavailable or rejecting provider fails its selected flow closed; nothing retries another provider or a same-named local account | [ARCH] (ADMIN §3.1 L118; CPD §2 L89; PCFG §3 L64; MKT §9 L436) | CT-AUZ-07 |
+| INV-AUZ-06 | Identity is keyed by `(authority_scope, tenant_or_realm, provider_instance_id, issuer, subject)` plus explicit mappings; local and external users are never merged by email or username; a new provider with the same display name inherits nothing | [ARCH] (ADMIN §3.1 L116; MVP §20 L1428) | CT-AUZ-06 |
+| INV-AUZ-07 | Realm and provider are pinned before any credential is accepted; credentials go only to the selected mechanism; no password chain | [ARCH] (ADMIN §3.1 L114; MKT §9 L436) | CT-AUZ-07 |
+| INV-AUZ-08 | `AuthenticationResult` has no role, grant, namespace or session field; unknown wire fields are rejected | [PROPOSED] structural form of [ARCH] (CPD §2 L83) | CT-AUZ-06 |
+| INV-AUZ-09 | An unsupported provider operation never reports success | [ARCH] (CPD §2 L83) | CT-AUZ-08 |
+| INV-AUZ-10 | A partial or unsatisfied MFA challenge never creates a session | [ARCH] (ADMIN §3.1 L114; MVP §20 L1428) | CT-AUZ-07 |
+| INV-AUZ-11 | Disabling, revoking or removing a provider bumps its generation, fences pending transactions, revokes its sessions and dependent temporary credentials and fences refresh without a healthy callback; node-local login remains available | [ARCH] (ADMIN §3.1 L118; PCFG §3 L64; MKT §9 L436; CPD §2 L89) | CT-AUZ-09 |
+| INV-AUZ-12 | No plugin or provider registers or overrides `/v1/auth`, package-management or recovery routes | [ARCH] (ADMIN §1.1 L40; MKT §9 L285; PCFG §3 L62; CPD §2 L85) | CT-AUZ-10 |
+| INV-AUZ-13 | Node-maintenance, bootstrap and recovery sessions have distinct audiences, never act as cluster/tenant credentials, and cannot alter tenant state, claim global roles, bypass revocation/retention or substitute for quorum | [ARCH] (ADMIN §3 L97; §3.1 L116; MKT §9 L283; CPD §1 L49; CPD §2 L87) | CT-AUZ-11 |
+| INV-AUZ-14 | Management credentials and S3 credentials are distinct; a management or OIDC token is never an S3 credential; management roles never imply object-data rights | [ARCH] (ADMIN §3 L96; §3.1 L128; §2 L87; MVP §15 L1045; MVP §6 L452) | CT-AUZ-12 |
+| INV-AUZ-15 | The management target chain is resolved from authority; every nested ID, cursor, filter and destination resolves under it; a route, header or field never confers scope or role | [ARCH] (MVP §15 L1045; ADMIN §2 L85; §4 L154; MKT §9 L281; COV §6 L157) | CT-AUZ-13 |
+| INV-AUZ-16 | Effective permission uses only bindings inside the target's tenant chain or system scope; grants from different tenants are never combined | [ARCH] (ADMIN §2 L89) | CT-AUZ-14 |
+| INV-AUZ-17 | A grant is within the granter's delegable authority; self-grants, unknown role fields, forged ownership, cross-tenant nested IDs and capability increases above parent policy are rejected; tenant-home principals never hold system roles | [ARCH] (ADMIN §2 L91) | CT-AUZ-15 |
+| INV-AUZ-18 | S3 credential lookup is scoped to the endpoint's namespace; credential, endpoint and service identity agree; unsigned headers, URL rewrites, forwarded hosts and PROXY data never change the namespace; presigned URLs carry the same binding | [ARCH] (MVP §6 L448; §12 L828, L874); scoped lookup [PROPOSED] | CT-AUZ-16 |
+| INV-AUZ-19 | No raw client secret key is distributed: `nv-stx-lb` receives only date-scoped signing keys, workers receive none | [ARCH] (MVP §12 L874); date-scoped mechanism [PROPOSED] | CT-AUZ-17 |
+| INV-AUZ-20 | Evaluators read policy only through a kernel-provided, namespace-scoped snapshot; database scope comes from the kernel-verified principal, endpoint and capability; tenants, plugins and ordinary workers hold no raw TiKV/PD credential or caller-selected prefix | [ARCH] (MVP §6 L387; MKT §3 L84; CONF §5.3 L206; FUTURE-FEATURES Shared requirements L206); purity [PROPOSED] | CT-AUZ-18 |
+| INV-AUZ-21 | The kernel accepts a decision only from the configured evaluator at its current generation with matching principal, action, target, source-dependency and guard bindings | [ARCH] (MVP §13 L977; CPD §4 L158; MKT §9 L424) | CT-AUZ-19 |
+| INV-AUZ-22 | Plugin results, `Continue`, security signals, advisors and external policy engines only add denials; none grants | [ARCH] (MVP §13 L977; MKT §9 L412; MVP §12 L876; NVI §3 L129; NVI §2 L29; MVP §20 L1540; MKT §1 L35; CPD §3 L135) | CT-AUZ-20 |
+| INV-AUZ-23 | Product policy and the Windows check both apply; an allow in one never bypasses a deny in the other | [ARCH] (MVP §13 L987) | CT-AUZ-21 |
+| INV-AUZ-24 | The Windows check is ordered and preserves ACE order and the null-versus-empty DACL distinction; it is not blanket deny-overrides | [ARCH] (MVP §13 L981) | CT-AUZ-22 |
+| INV-AUZ-25 | Unsupported descriptor forms are rejected losslessly, never stripped; stored canonical bytes round-trip exactly | [ARCH] (MVP §13 L991; §13 L979) | CT-AUZ-23 |
+| INV-AUZ-26 | No ACL grant, inheritance, SID mapping or identity realm crosses a namespace; SID strings or names from unrelated realms confer nothing | [ARCH] (MVP §6 L452; §13 L979) | CT-AUZ-24 |
+| INV-AUZ-27 | A materialized descriptor older than its folder's current generation is never used; the current one is computed or the request refreshes | [ARCH] (MVP §13 L989) | CT-AUZ-25 |
+| INV-AUZ-28 | Publication re-checks the decision's guard set inside the shared conflict guard; a snapshot read alone is insufficient | [ARCH] (MVP §6 L498; §9 L596) | CT-AUZ-26 |
+| INV-AUZ-29 | No stale authorization from an unvalidated cache; AUZ caches are namespace-keyed; authentication results are never reused across namespaces | [ARCH] (MVP §6 L420, L440, L500) | CT-AUZ-27 |
+| INV-AUZ-30 | Revocation affects new requests within the revocation deadline and in-flight work at the next bounded revalidation; queued work rechecks at execution | [ARCH] (ADMIN §2 L89; MKT §9 L302; MVP §13 L989; MVP §10 L645); numbers [PROPOSED] | CT-AUZ-28 |
+| INV-AUZ-31 | A capability binds tenant, namespace, bucket, exact key, internal generation, range, operation, holder worker with its instance and execution generations and device context, fence, provider/binding profile and policy generation, and is usable only by its holder; public aliases are resolved first | [ARCH] (MVP §9 L613; MVP §12 L973) | CT-AUZ-29 |
+| INV-AUZ-32 | Capabilities are re-verified at every process boundary; each hop issues an attenuated child and never forwards a received token; attenuation only narrows | [ARCH] revalidate at each boundary (MVP §4 L333); mechanism [PROPOSED] | CT-AUZ-30 |
+| INV-AUZ-33 | A chunk location, RDMA token, NIXL descriptor, routing hit or cache hit never authorizes disclosure | [ARCH] (MVP §9 L613; §12 L882; NVI §2 L107; NVI §5 L156) | CT-AUZ-31 |
+| INV-AUZ-34 | No credential, key or capability is issued to a service before its admission; capabilities carry the holder's admission reference | [ARCH] (MVP §18 L1323; ADMIN §1.1 L46) | CT-AUZ-32 |
+| INV-AUZ-35 | On drain, capabilities are revoked before registrations or service identity are destroyed | [ARCH] (MVP §12 L860) | CT-AUZ-33 |
+| INV-AUZ-36 | Invocation rights are the AUZ intersection; output to another bucket needs a destination grant from that destination's authority; invocations carry no SigV4 secret, root KMS credential, raw database connection or unrestricted URL | [ARCH] (MKT §4 L151, L155; §9 L392; MKT §14 L673) | CT-AUZ-34 |
+| INV-AUZ-37 | A bucket binding never controls login, admits privileged code or disables mandatory authorization, isolation or retention | [ARCH] (MKT §4 L133; MKT §3 L79; ADMIN §3.1 L112; PCFG §5 L109; MVP §1 L24; MKT §4 L165; MVP §7 L517) | CT-AUZ-35 |
+| INV-AUZ-38 | Only super administrators admit `AuthenticationProvider` code; tenant administrators configure approved providers only for their own realm | [ARCH] (ADMIN §3.1 L112; CPD §2 L87; COV §3 L89; PCFG §3 L62) | CT-AUZ-35 |
+| INV-AUZ-39 | No administrator or break-glass path bypasses Object Lock (COMPLIANCE absolutely), admission or revocation, or obtains raw cross-namespace database/device access or non-exportable keys | [ARCH] (MVP §7 L545; §15 L1045, L1071, L1073; ADMIN §2 L87; CONF §5.6 L243; FUTURE-AI-DATA-CENTER-PLAN §3 L48) | CT-AUZ-36 |
+| INV-AUZ-40 | GOVERNANCE reduction needs the operation permission, `s3:BypassGovernanceRetention` and an explicit valid `x-amz-bypass-governance-retention: true` header; legal-hold removal needs legal-hold management; governance bypass never removes a legal hold | [ARCH] (MVP §7 L544, L546); requiring the bypass header to be among the SigV4 signed headers is [PROPOSED], by analogy with the signed lock-token rule (MVP §7 L564) | CT-AUZ-37 |
+| INV-AUZ-41 | Pre-authentication discovery and errors reveal no tenant inventory or user existence; cross-scope denials disclose no foreign names, counts or metadata | [ARCH] (ADMIN §3.1 L126; §3 L99; MVP §18 L1298; ADMIN §9.2 L289) | CT-AUZ-38 |
+| INV-AUZ-42 | Passwords, API and S3 secrets, refresh secrets and assertion bodies never appear in logs, traces, list/get, audit diffs or diagnostics; only verification material is stored; new API secrets are returned once | [ARCH] (ADMIN §3 L97; §3.1 L126; §9.2 L284) | CT-AUZ-39 |
+| INV-AUZ-43 | Node-local passwords and recovery secrets are never sent to the console or to an external provider | [ARCH] (MVP §15 L1023; ADMIN §1.3 L58; §3.1 L114; DIST §3 L90) | CT-AUZ-40 |
+| INV-AUZ-44 | Password hashing, TLS, authentication, authorization and audit are never weakened or disabled for footprint, benchmarks or development fit; single-node development keeps the same ACL, namespace and lock contracts | [ARCH] (MVP §1 L47; §3 L206, L230, L232; §18 L1358; CPD §6 L261; PDE §2 L25; CPD §1 L37) | CT-AUZ-41 |
+| INV-AUZ-45 | Development grants bind node, console binding, principal, mode epoch, target and expiry, never act as production authorization and die on an epoch change; no remote API enables development mode | [ARCH] (PDE §3 L60; ADMIN §9.5 L332, L336; MVP §3 L250) | CT-AUZ-42 |
+| INV-AUZ-46 | Restore or replay never reactivates old credentials, sessions or writer ownership | [ARCH] (MVP §6 L466; §18 L1300) | CT-AUZ-43 |
+| INV-AUZ-47 | Storage and key administrators are separate roles; a verifier requester never approves itself; attestation reference/policy changes need security-administrator authority | [ARCH] (MVP §18 L1321, L1323; §15 L1073; §3 L274) | CT-AUZ-44 |
+| INV-AUZ-48 | No allow-all evaluator and no authenticate-everything placeholder exists in any build, stage or mode | [ARCH] (CPD §5 L194; CPD §2 L91; PDE §3 L64) | CT-AUZ-45 |
+| INV-AUZ-49 | Tokens, sessions and cursors are audience/authority bound (node scope carries `authority_scope=node` and `node_id`); every AUZ record carries immutable IDs and its tenant/namespace owner where applicable | [ARCH] (PCFG §3 L56; COV §3 L79; MVP §6 L413; ADMIN §1.3 L68) | CT-AUZ-46 |
+| INV-AUZ-50 | Suspending or deleting a principal revokes access and fences work but never deletes buckets, retained objects or consumed charges | [ARCH] (ADMIN §2 L91) | CT-AUZ-47 |
+| INV-AUZ-51 | LIST and search output is authorization-aware; continuation tokens are bound to principal and query and revalidated; restricted-ACL scans are budgeted without leaking names or counts | [ARCH] (MVP §13 L993; §7 L520, L524; CPD §3 L105) | CT-AUZ-48 |
+| INV-AUZ-52 | Derived outputs require current source-dependency authorization on every read or use; a source ACL change invalidates derived access before index cleanup finishes | [ARCH] (MVP §9 L607; MKT §8 L269; MKT §14 L677; MKT §10 L503; MKT §9 L335, L344; CPD §3 L141) | CT-AUZ-49 |
+| INV-AUZ-53 | There is exactly one authorization engine (the kernel accepting the configured CP-018 decision): the plugin framework creates no second authorization engine, metadata commit path or key authority; provider receipts never prove correct ACL evaluation; tenant approval never grants trusted-provider privileges | [ARCH] (MKT §3 L125; MKT §3 L82; MKT §14 L675; MVP §20 L1440) | CT-AUZ-19, CT-AUZ-45 |
+| INV-AUZ-54 | Ordinary editable or owner-applied metadata, tags and labels never grant privileges; the same current policy applies to GET, LIST/search, datasets and exports | [ARCH] (FUTURE-FEATURES FF-010 L114; COV §6 L172) | CT-AUZ-53 |
+| INV-AUZ-55 | Namespace boundaries, approved racks and admitted security class outrank locality and idle capacity; certificate coverage, SNI aliases, raw IPs, route hints, forwarded headers and PROXY metadata never select a namespace or grant access; a nonowner worker needs current admission, namespace/role authorization and required key leases before selection | [ARCH] (MVP §12 L822, L828, L848, L866, L872, L874, L900; MVP §3 L280) | CT-AUZ-52 |
+| INV-AUZ-56 | Placement hints, routing diagnostics and routing fallback change performance only; they never change the pinned version, authorization, retention or fencing outcome and never bypass unavailable authorization or quorum | [ARCH] (MVP §18 L1307; MVP §12 L882, L886; ADMIN §9.3 L301) | CT-AUZ-52 |
+| INV-AUZ-57 | Retrieval and context caches: index candidates are untrusted until the authority resolves them; cached derived content keeps complete restrictive lineage and is rechecked before release; external disclosure needs an explicit destination grant; context-cache entries are private to a session/principal unless an explicitly authorized shared scope exists | [ARCH] (FPC §4.2 L72-L76; FPC §5 L90-L92; MVP §20 L1548-L1550; COV §6 L174; CPD §7 L288) | CT-AUZ-54 |
+| INV-AUZ-58 | Namespace credentials, policy and service assignments exist before its endpoint is published; suspension denies new access and fences capabilities; deletion expires credentials; administering two namespaces creates no data-sharing relationship | [ARCH] (MVP §6 L450, L464) | CT-AUZ-55 |
+| INV-AUZ-59 | Limit authority is hierarchical: super administrators set tenant ceilings, tenant administrators namespace/user ceilings, bucket owners bucket limits within parent and owner allocations; no principal raises its own ceiling or parent allocation | [ARCH] (MVP §6 L456; ADMIN §6 L208; ADMIN §4 L144; MVP §1 L28) | CT-AUZ-56 |
+| INV-AUZ-60 | Card registration, console residency, artifact distribution and tenant installation confer no tenant/object authority, no bucket activation and no hardware privilege | [ARCH] (CPD §2 L74; DIST §5 L129-L136; MKT §16 L712; MKT §17 L743) | CT-AUZ-35, CT-AUZ-57 |
+
+## 5 Versioning and compatibility
+
+| Item | Rule | Tag |
+|---|---|---|
+| Seam version | `SEAM_VERSION = "0.1"` in `nv-stx-auth` and `cp-018-authz`; minor = additive optional fields, new actions, new roles; major = any new required field, changed evaluation rule or changed token/capability layout | [PROPOSED] |
+| Record schemas | Every AUZ record carries `schema_version: u16`; a reader rejects an unknown major version or an unknown required field; optional unknown fields are preserved on rewrite, never stripped | [ARCH] reject unknown required (MVP §4 L333, L339); preservation [PROPOSED] |
+| Tokens | Text prefix carries the format version (`nvx1a_`, `nvx1r_`, `nvx1s_`, `nvx1v_`, owned by SEAM-17 §3.10.2); a new format uses a new prefix; verifiers accept the previous format during a published overlap equal to the maximum token lifetime | [PROPOSED] |
+| Capabilities | `version` byte and DM-CBE struct codes `0x1401`/`0x1402` with schema version; unknown version, kind, flag bit, struct code or critical extension ⇒ reject; nodes negotiate the capability version per session (SEAM-08 handshake) and a mixed-version cluster issues the lowest common version | [ARCH] reject unknown required capability (MVP §4 L333); negotiation [PROPOSED] |
+| Provider APIs | `AUTHN_PROVIDER_API` and `AUTHZ_EVALUATOR_API` are `(major, minor)`; admission (SEAM-16) rejects a package whose major differs; minor additions are optional on both sides | [ARCH] runtime API/ABI admission (MVP §20 L1460); scheme [PROPOSED] |
+| Action registry, built-in roles, `CapKind`, `CredentialKind`, error codes | Append-only; retired entries marked "Retired", never reused | [PROPOSED] |
+| Windows descriptors | MS-DTYP revision 1 descriptors and revision 2 ACLs only; anything else rejected losslessly; extending the supported ACE set is a minor version gated by the conformance suite | [ARCH] lossless rejection (MVP §13 L991) |
+| Plugin/provider changes | Informational warning only; no historical compatibility scans, migration or retention of old providers; session fencing on provider change is a current security requirement, not compatibility preservation | [ARCH] (ADMIN §3.1 L130; MVP §20 L1460) |
+| Key rings (credential sealing `s3-credential-seal`), assertion signing (SEAM-13 §3.19.1 `authz-assertion`, the minter's `svc` leaf) and capability session keys | Rings rotate with overlap; `key_id` selects the member; retirement only after the longest dependent lifetime (sealed secrets: after the re-seal job). Assertion signing has no ring and follows the signer leaf's own renewal (SEAM-13 §3.12, §3.16 rule 4): each assertion carries its chain, so a renewal never invalidates an assertion within its 60 s TTL, and no assertion outlives its leaf. Management tokens are opaque and have no MAC key (OD-AUZ-14). Capability session keys never rotate within a session; a new key is a new SEAM-08 session (§3.15.1) | [PROPOSED] |
+| Confidential profile | Owner-controlled authority above the administrative hierarchy is a reserved constraint [ARCH] (MVP §15 L1045; CONF §5.6 L243); older or baseline nodes reject unknown required profiles or capabilities and configuring a future confidential profile fails clearly until its gates pass [ARCH] (MVP §4 L333). Mechanism: an extension context field and an owner role class are reserved in AUZ records and capabilities [PROPOSED]. The next phase reuses the same ACL code (CONF §14 C1 L535), evaluates CP-018 inside the protected namespace authority (CONF §12 L423), authorizes inside the confidential LB (CONF §5.2 L191), binds the trust class to namespace identity and service grants (CONF §1.2 L46), keeps evidence verification, customer policy authorization and key custody separate (CONF §5.4 L223), never lets tenant installation or bucket activation override owner policy (CONF §14 C2 L547), admits plain S3 clients only under the declared authorized-client policy (CONF §5.8 L288), and requires strict readers to hold current witness-authorized state before serving a permission decision (CONF §8 L332; CONF §14 C4 L569) [ARCH] |
+
+## 6 Failure semantics
+
+AUZ error codes (registered with SEAM-20 in `schemas/errors/auz.v1.toml`; S3 rendering by SEAM-07,
+management problem documents by SEAM-17) [PROPOSED; stable machine codes and distinct authentication/authorization/
+unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
+
+| Code | Meaning | Retry | S3 rendering | Management rendering |
+|---|---|---|---|---|
+| `AUZ_LOGIN_FAILED` | Wrong credential, unknown account or unmapped identity (one code, no existence oracle) | no (throttled) | n/a | 401 |
+| `AUZ_ASSURANCE_INSUFFICIENT` | Step-up required | after step-up | n/a | 401 + required AAL |
+| `AUZ_PROVIDER_UNAVAILABLE` | External provider failed or timed out | yes, same provider | n/a | 503 `provider_unavailable` |
+| `AUZ_TXN_EXPIRED`, `AUZ_TXN_FENCED`, `AUZ_REPLAY` | Login transaction expired, fenced by provider change, or replayed | restart login | n/a | 401 |
+| `AUZ_RATE_LIMITED` | Per-account or per-principal login-attempt throttle exceeded (§3.4, §3.5); pre-authentication budgets raise SEAM-21 `ADM_PREAUTH_BUDGET` instead | after `Retry-After` | n/a (S3 pre-authentication budgets are `ADM_PREAUTH_BUDGET`) | 429: kind `overloaded` with a per-code `http = 429` override, as SEAM-20 §3.6 registers for `ADM_PREAUTH_BUDGET` (requested from SEAM-20) |
+| `AUZ_TOKEN_INVALID`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED` | Token MAC/audience wrong, expired, or session revoked | refresh or re-login | n/a | 401 |
+| `AUZ_TIME_UNTRUSTED` | Trusted time unavailable for an expiry decision | yes | `503 ServiceUnavailable` | 503 |
+| `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED` | AKID not found in this namespace, or not active | no | `403 InvalidAccessKeyId` | 401 |
+| `AUZ_NAMESPACE_MISMATCH`, `AUZ_SERVICE_NOT_ASSIGNED`, `AUZ_PRINCIPAL_INACTIVE`, `AUZ_DENIED` | Binding or authorization denial | no | `403 AccessDenied` (no foreign detail) | 403, or 404 when the caller cannot list the parent |
+| `AUZ_NOT_FOUND` | Nested ID does not resolve under the authorized parent chain | no | per SEAM-07 (`NoSuchBucket`/`NoSuchKey`) | 404 |
+| `AUZ_ESCALATION_REJECTED` | Delegation/self-grant/ceiling violation (audited) | no | n/a | 403 |
+| `AUZ_POLICY_CHANGED`, `AUZ_STALE_GENERATION` | Guard set changed between decision and use/commit, or the capability holder's instance/execution generation is stale (§3.15 steps 3b and 6) | yes (new decision; reselect for a stale holder) | `503 ServiceUnavailable` or retried internally once | 409 |
+| `AUZ_CAPABILITY_INVALID` | Capability decode, MAC, holder worker or device context (audited security event), lifetime, scope or revocation-list check failed (§3.15 steps 1-2, 3a, 4, 5, 7) | the issuing kernel re-issues once and redispatches before execution (SEAM-08 §3.8); the same token is never presented again | internal retry, then `403 AccessDenied` | n/a |
+| `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91) | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
+| `AUZ_FEATURE_NOT_INSTALLED` | Product identity features without CP-023 | no | n/a | 501/404 `feature_not_installed` |
+| `AUZ_DESCRIPTOR_UNSUPPORTED`, `AUZ_DESCRIPTOR_REFRESH` | Unsupported descriptor form; descriptor generation catching up | no / yes | `400 InvalidArgument` / internal retry | 422 / 409 |
+| `AUZ_SECRET_ALREADY_DELIVERED` | Replay of a create that returned a secret | no | n/a | 409 |
+| `AUZ_BOOTSTRAP_CLOSED` | Activation claim already consumed or first-administrator bootstrap closed | no | n/a | 404 `not_found` (SEAM-17 §3.10.3: a second consume reveals nothing about claim state) |
+| `AUZ_SID_IN_USE` | An identity-mapping write names a SID that this namespace maps, or once mapped, to a different subject (§3.14) | no | n/a | 409 `already_exists` |
+
+| Condition | Behaviour | Tag |
+|---|---|---|
+| CP-018 absent or failed | Data requests needing authorization fail 503; never allow-all; cluster management fails `provider_unavailable`; node scope unaffected | [ARCH] (CPD §5 L194; ADMIN §1.1 L42; MVP §12 L969) |
+| Metadata quorum loss | Stop mutations; reads needing fresh authorization fail unless an explicit lease policy proves validity; product-realm logins fail; node login works; the error is `MD_QUORUM_UNAVAILABLE` (SEAM-20 OD-ERR-18), never an `AUZ_*` code | [ARCH] (MVP §6 L500; §12 L969; CPD §6 L253; COV §3 L91) |
+| CP-023 or CP-019 removed after configuration | Node-local management stays available; no cluster roles granted, no local tenant writes, no quorum or security override | [ARCH] (CPD §6 L253; COV §3 L83) |
+| External identity-provider outage | That flow returns an explicit authentication-service error; no local fallback; existing sessions continue only within their declared revalidation/claim-freshness bound | [ARCH] (ADMIN §3.1 L118; COV §6 L163) |
+| Provider process crash | Its pending transactions fail; host login and package management continue | [ARCH] (CPD §6 L263; ADMIN §3.1 L126) |
+| `CredentialAuthority` unreachable (nv-stx-storage or C2 `LookupCredential` down) | Cached signing-key grants remain usable until `not_after` while guard reads still apply revocation; new derivations fail 503 | [PROPOSED] (OD-AUZ-01) |
+| Trusted time lost | Cluster-scope expiry decisions return `AUZ_TIME_UNTRUSTED`; node scope uses boot-bound monotonic lifetimes | [PROPOSED] (OD-AUZ-05) |
+| Revocation during an in-flight read | At the next revalidation the worker stops issuing windows, fences DMA, fails the stream; bytes already delivered cannot be retracted | [ARCH] (FPC §3 L52; MVP §13 L989; MKT §6 L245) |
+| Revocation during an in-flight write | G2 re-check fails at publication; staged data is abandoned and reclaimed by SEAM-05 recovery | [ARCH] (MVP §6 L498; §9 L596) |
+| Crash during a role/credential/descriptor change | The change, its guard bump, outbox invalidation and audit commit in one transaction or not at all; propagation jobs resume from their cursor; access uses on-the-fly inheritance meanwhile | [ARCH] audit/outbox before acknowledgement (ADMIN §3 L100); job model [PROPOSED] |
+| Refresh-token reuse | The whole session is revoked and audited | [PROPOSED] |
+| Lost create response for a secret-bearing credential | Replay returns the ID without the secret (`AUZ_SECRET_ALREADY_DELIVERED`); the caller revokes and recreates | [PROPOSED] (OD-AUZ-24) |
+| Key revocation in the KMS | Dependent capabilities in that key domain are revoked within the documented deadline; new unwraps fail closed | [ARCH] (MVP §10 L645) |
+| Host journal cannot persist an auth mutation or its audit | Reject the mutation explicitly; read-only diagnosis continues | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
+
+## 7 Security and isolation
+
+What must never cross this seam or leave its boundary:
+
+| Never | Tag |
+|---|---|
+| A raw S3 secret to `nv-stx-lb` caches, workers, plugins, logs or the console | [ARCH] (MVP §12 L874; MKT §9 L392); LB scope [PROPOSED] |
+| Platform controller access, card residency, console registration or tenant installation acting as customer-object, bucket-activation or hardware authority; a tenant administrator choosing hardware privileges through placement | [ARCH] (NVI §4 L146; MKT §16 L712; CPD §2 L74; DIST §5 L129-L136) |
+| Ambient host credentials inherited for a tenant through NIXL or UROM; global host credentials or unbounded DMA for a tenant binding | [ARCH] (NVI §2 L97, L113) |
+| A node-local password or recovery secret to the console or an external provider | [ARCH] (MVP §15 L1023; ADMIN §3.1 L114) |
+| An authentication result, cache entry, session or capability from one namespace satisfying a request in another | [ARCH] (MVP §6 L420, L440) |
+| A management session, OIDC token, node-maintenance token, console deployment credential, development grant or security observation acting as object-data authority | [ARCH] (ADMIN §3.1 L128; DIST §4 L121; PDE §3 L60; MKT §9 L448) |
+| A role, grant or namespace selection derived from a header, route ID, display name, claim, cursor, choice list, schema hint, `Continue` or cache hit | [ARCH] (ADMIN §2 L85; MKT §9 L281, L318, L412; PCFG §5 L105; MVP §12 L882) |
+| Tenant-visible namespace enumeration through catalog, discovery, errors, counts or timing | [ARCH] (MVP §6 L424; ADMIN §3 L99; §3.1 L126) |
+| An administrator's raw TiKV/PD, block-device or cross-namespace access | [ARCH] (MVP §6 L424; CONF §5.6 L243) |
+| Retention or legal-hold bypass by any role, CLI, administrator or break-glass path beyond the GOVERNANCE rule | [ARCH] (MVP §7 L544-L546; §15 L1071) |
+| A tenant administrator granting system authority, editing another tenant, raising its own ceiling or prices, or admitting privileged native code; a bucket owner installing tenant packages or changing tenant/user limits | [ARCH] (ADMIN §2 L85; MKT §4 L137) |
+
+Further rules:
+
+- Baseline trust: authorized platform administrators remain trusted and are not cryptographically excluded; the
+  future confidential profile adds owner authority a provider administrator cannot redefine while retaining the
+  claim [ARCH] (ADMIN §2 L87; MVP §4 L345; CONF §15.1 L617). AUZ reserves the extension point only.
+- Namespace isolation of SID realms, identity mappings, folder records and descriptors follows the namespace;
+  `IdentityMapping` and `DescriptorRecord` carry `NamespaceScope` owners checked on every read [ARCH] (MVP §6 L413,
+  L452).
+- Capability MAC keys are per session; a stolen token is useless on another channel; tokens carry no key
+  material, plaintext, ACL grant or RDMA descriptor [PROPOSED; basis: a routing hit never substitutes for
+  authorization (MVP §12 L882) and no raw client secret is distributed (MVP §12 L874)].
+- Telemetry subscriptions authorize per namespace, revalidate on refresh/expiry and terminate under the revocation
+  deadline; no credentials in URLs; cursors are not authorization; when discovery validity or authorization
+  expires, affected fast samples stop being applied; there is no unauthenticated raw-UDP feed, and UDP data never
+  creates billing or authorization authority [ARCH] (MVP §16 L1145, L1151, L1157, L1175, L1181, L1189; MVP §22
+  L1636; COV §9 L230).
+- Raw attestation evidence and device identifiers need separate authorization; unknown-tenant security
+  observations stay system-only [ARCH] (MVP §16 L1095, L1107).
+- CORS, public-access-block and ownership controls (future) never replace authentication or namespace authorization
+  [ARCH] (FUTURE-FEATURES FF-018 L164; COV §6 L180, L184).
+- Transport TLS, authentication, signing and checksums, together with namespace isolation, stay required whatever
+  encryption-at-rest or transform selection a bucket uses, in both the baseline and the confidential profile
+  [ARCH] (MKT §17 L760; MVP §23 L1704; CONF §1 L17, L19). Logical isolation, current authority and runtime
+  admission remain requirements in the shared-only backend (CHECK L9, L25), and the distribution plan leaves the
+  isolation and authority rules in force (DIST preamble L5).
+- Owner, security delegate, admitted workload and infrastructure administrator remain distinct scopes in the
+  confidential profile [ARCH] (COV §9 L215).
+- Disposable identities on development targets cannot reach production credentials or customer keys [ARCH] (PDE §3
+  L58, L64; MKT §11 L551).
+
+## 8 Performance and resource budgets
+
+Stated by the architecture:
+
+| Statement | Tag |
+|---|---|
+| No identity-provider round trip per object chunk or RDMA transfer; qualified session/credential caches and bound request contexts | [ARCH] (ADMIN §3.1 L128; MVP §20 L1428) |
+| No hardware attestation or Internet request per S3 operation; registry lookup, attestation and plugin work never per transfer window | [ARCH] (MVP §3 L278; MVP §20 L1524) |
+| Never remove authorization or durability to improve a benchmark; footprint targets never weaken hashing, TLS or audit | [ARCH] (MVP §1 L47; §3 L206) |
+| The built-in TLS/local-authentication substrate is always available; bounded pre-authentication queues apply on every interface | [ARCH] (MVP §3 L185, L187) |
+| Restricted-ACL and cold-cache LIST cases are measured and reported separately; namespace qualification uses ≥ 10 million records with mixed ACL visibility | [ARCH] (MVP §18 L1248, L1264; MVP §13 L993) |
+| Contention of the authorization guard is benchmarked rather than serializing every write on one key | [ARCH] (MVP §6 L498) |
+
+Proposed budgets, to be measured on the fsp01 BF3 (A78AE) and on a BF4 development card in M0 (MVP §21 L1570 requires
+whole-stack budgets for both development targets); none is an achieved result. On fsp01 the card's pre-existing
+resident software (kubelet with the DOCA telemetry pod, OVS, DMS, XLIO/VMA daemons; about 2.0 GB of 32 GB at idle,
+brief §6) is measured and reported separately, never subtracted silently from the AUZ figures:
+
+| Item | Proposed target | Note |
+|---|---|---|
+| Capability MAC verify (≤ 4 KiB) | ≤ 5 µs p99 | HMAC-SHA256 with Arm crypto extensions |
+| Access-token validation, cache hit | ≤ 10 µs p99 | |
+| CP-018 product-policy decision (cached snapshot) | ≤ 100 µs p99 | excludes I/O |
+| Windows ordered check, ≤ 64 ACEs | ≤ 50 µs p99 | |
+| Guard reads per data request | ≤ 1 extra metadata round trip, batched with bucket context or head resolution | |
+| Local password login (Argon2id at default parameters) | ≤ 1 s p99 at 2 concurrent | parameters fixed by measurement, never below the floor |
+| Built-in auth substrate idle memory | ≤ 8 MiB RSS | session table, caches, key rings |
+| Revocation deadline | ≤ 5 s | §3.18 |
+
+## 9 Stage applicability
+
+The fsp01 card (BlueField-3 B3220, 16 × A78AE, 32 GB, DOCA 3.0.0058, Ubuntu 22.04.5, glibc 2.35; brief §6) can
+prove single-card logical behaviour of this seam, including combined `nv-stx-lb`/`nv-stx-storage` over local IPC.
+Its limits, stated so that no result is over-claimed:
+
+- One card only and no BF4: remote capability transport, cross-member revocation timing, HA, multi-rack and every
+  BF4 claim need more hardware [ARCH] (MVP §21 L1564; PDE §7 L149). M0 exit itself needs the whole-stack budgets
+  on both BF3 and BF4 development targets (MVP §21 L1570), so a BF4 development card is an M0 prerequisite.
+- The data disk (`/mnt/kingston1tb`) is the fsp01 host's NVMe exported to the card over NVMe-oF/RDMA. It does not
+  meet MVP §1 constraint 3 ("A BlueField must actually own or access the disks without a host storage service")
+  [ARCH] (MVP §1 L48). Object scenarios on it are development evidence for AUZ logic only; they never count toward
+  the M0 stop/go disk-access check (MVP §21 L1582) or toward M1 storage qualification, and reports label them so
+  [PROPOSED].
+- No time sync: the card clock is more than a year behind after reboot (brief §6). Tests either set the clock from
+  the host first or exercise the untrusted-time paths (`AUZ_TIME_UNTRUSTED`, boot-bound node sessions)
+  deliberately [PROPOSED].
+- Single-node development keeps the same ACL, namespace, lock and authentication contracts as production [ARCH]
+  (MVP §3 L230, L232); the first MVP must not be represented as satisfying the whole production specification, and
+  the M1 Windows declared subset must never be labelled full Windows ACL support (MVP §1 L42; MVP §13 L991).
+
+| Stage | Frozen, built or qualified for SEAM-14 | Provable on the single fsp01 BF3 | Needs more hardware |
+|---|---|---|---|
+| M0 | Freeze: action registry v1, built-in roles, condition grammar, role/binding/group/membership/principal/realm/mapping/session/token/API-key/S3-credential/bucket-policy/guard/destination-grant schemas v1; `AuthenticationProvider` API 1.0; `AuthorizationEvaluator` API 1.0 and `DecisionBinding`; capability format v1 (MAC and time base); CP-018 descriptor/SID schema v1 and the M1 supported subset; S3 operation→rights map; error codes; audit payloads; decide the M0 open decisions of §12 [ARCH: role/limit/API schemas and provider contracts frozen in M0 (CPD §6 L248); action/resource matrix frozen (ADMIN §8 L245); zero-plugin host proven (CPD §6 L248); Section 4 contracts and initial versioned record/RPC/profile schemas with reviewed interface/schema ownership (MVP §21 L1570)] | Argon2id parameter measurement on A78AE; HMAC/SHA-256 throughput; zero-plugin host login prototype (bootstrap, `/v1/auth/sessions`, `/v1/me`) on the real card; capability verify over local IPC | The same measurements on a BF4 development card (M0 exit needs budgets for both development targets, MVP §21 L1570); nothing else for the schema freeze |
+| DEV-0 | Real core with zero plugins: node bootstrap, node-local accounts, `NodeAdminEvaluator`, claim session; local-only `sudo nv-stxctl development enable` with a fresh development epoch (remote enable rejected); PDK console registration and the card's delegated `node.console-delegate` grant; then real CP-018 product-policy slice, CP-019 principal/credential records, CP-023 tenant/user/S3-credential administration, CP-021 SigV4 through `SigningKeyProvider`, capabilities on raw object operations; no allow-all [ARCH] (MVP §21 L1560; PDE §7 L145; CPD §5 L187, L194; MKT §11 L592) | All of the row on one card with combined lb+storage; removal of CP-023/CP-019 leaves node login and package management; product-metadata loss blocks product login without journal import; two tenants × two namespaces with same-named buckets and wrong credential/endpoint pairs (dev-labelled NVMe-oF disk, not qualification evidence) | Remote LB→storage capability over mTLS (second card) |
+| DEV-1 | `nv-stxctl` login and token storage, break-glass node-local selection, PDK development sessions and `dev.session` grants bound to the epoch (per-process grants for attach/pause, ADMIN §9.5 L338), console channel/API/CLI/MCP use of the DEV-0 delegate grant, presigned/streaming SigV4 scenarios, causal traces with redaction, disposable identities [ARCH] (MVP §21 L1561; PDE §7 L146; MKT §11 L551) | Yes, end to end on one card with the console backend off card | HA console replicas sharing one logical identity |
+| DEV-2 | CP-007/CP-008 through the public SDK: invocation-grant intersection, metadata hooks without body handles, destination grants, `Continue` is not a grant, source-dependency authorization on derived outputs [ARCH] (MVP §21 L1562; PDE §7 L147) | Yes | - |
+| DEV-3 | `authn-reference` provider with a real challenge exchange; tenant/system realm configuration; CP-018 Windows declared subset with SID mapping, folder records, propagation jobs; bucket policy; authorization-aware LIST/search; retention-admin and key-admin separation with LK and (colocated, development-only) KMS [ARCH] (CPD §2 L91; COV §2 L44; PDE §7 L148) | Yes, single card; KMS colocation reported as a different boundary | Dedicated KMS cards for production key-admin topology; an external IdP test service for any OIDC/SAML adapter (FF-021) |
+| DEV-4 | Cross-member revocation within the deadline, remote capability attenuation chains, guard contention under concurrent publication, 10-million-record mixed-ACL LIST, session/refresh load at scale [ARCH] (MVP §21 L1564; MVP §18 L1248) | Local-IPC half only; single-member TiKV guard races | ≥ 2 cards for remote transport; 3-4 node BF4 for quorum and 1+N ingress; 64-node load for session/telemetry budgets |
+| M1 | Exit: built-in local users, provider contract/broker and one real reference integration on a physical card (CPD §2 L91; ADMIN §3.1 L130); super/tenant/bucket role hierarchy, hierarchical limits and full OpenAPI/CLI administration with every-role positive/negative tables (MVP §21 L1571; ADMIN §8 L249-L251); multi-tenancy with scoped endpoints/credentials is mandatory (MVP §22 L1625); TLS/SigV4 and local-capability validation (MVP §21 L1571); MVP §18 tests 2, 9, 24, 26, 35, 40, 41 for M1 features; CP-018 initial enforcement and Windows declared subset, never labelled full Windows support (CPD §4 L158; COV §2 L44; MVP §1 L42) | Single-node combined development profile parts of every item on BF3 only; storage-backed results on the NVMe-oF disk are development evidence, not M1 qualification | Combined single-node BF4 development card; 3-4-node BF4 replicated storage with DPU-owned disks and 1+N ingress behind HAProxy for cross-member parity and revocation; separate-role deployment |
+| M2 | Full CP-018 Windows conformance against a Windows reference implementation (conditional ACEs, integrity/privileges, SACL auditing, identity lifecycle, nested inheritance, protected children, null/empty DACLs, concurrent changes); source-dependent output ACLs; multipart/COPY/direct-path parity; authorization at the data-serving worker on direct cuObject paths; hardened retention operations and full CP-018 Windows integration as production security additions, with kernel enforcement independent of bucket plugin activation [ARCH] (MVP §13 L991; §7 L517; §21 L1572; CPD §6 L250; MKT §16 L720) | Evaluator logic and its fixtures; direct-path checks only for paths the card supports | Windows reference host for differential tests; GPU/cuObject clients; multi-node RDMA |
+| M3 | Scale qualification of sessions, caches, revocation deadline and guard contention at 8-64 nodes; rolling upgrades with mixed AUZ minors; supported provider compatibility matrix [ARCH] (MVP §21 L1573) | - | 8-64 BF4 nodes, multiple racks |
+| FF-001 / FF-021 (own gates) | Temporary S3 credentials (STS) with parent-session revocation; production OIDC/SAML/AD/MFA adapters on the same family [ARCH] (FUTURE-FEATURES FF-001 L60; COV §6 L163, L183; MKT §9 L438) | Adapter logic against a test IdP | Qualified external IdPs and selected S3 clients |
+| Confidential C0-C8 (next phase) | Owner-controlled authority above the admin hierarchy using the reserved extension; CP-018 inside the protected namespace authority [ARCH] (CONF §5.6 L243; CONF §12 L423) | - | Confidential runtime hardware |
+
+## 10 Conformance tests
+
+Every denial test is paired with a permitted control on the same fixture, and every expiry/revocation test with a
+valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
+
+| ID | What | Level |
+|---|---|---|
+| CT-AUZ-01 | Physically empty plugin directory, no TiKV/disks/KMS/RDMA: bootstrap first node admin locally, log in over TLS, `/v1/me`, revoke session, restart, log in again; no hidden provider loaded (MVP §18 L1354; MKT §16 L727) | real-card |
+| CT-AUZ-02 | Bootstrap closes after first use; a second `sudo nv-stxctl node claim` (SEAM-17 §3.10.3) fails `AUZ_BOOTSTRAP_CLOSED`, rendered `not_found`; no default password exists in the artifact | real-card + unit |
+| CT-AUZ-03 | Product realm configured, then CP-019 stopped: tenant login fails `dependency_unavailable`, journal unchanged (no user import), node-local login works; restore CP-019 and login works (CPD §6 L263) | real-card |
+| CT-AUZ-04 | Argon2id PHC round trip, rehash on stale parameters, floor enforced, dummy-verifier timing for unknown users within noise bound | unit + real-card |
+| CT-AUZ-05 | Malicious provider returns role/grant/namespace fields or forged assurance: decode rejects; session gets no role; access denied with paired allowed control (MVP §18 L1356) | unit + real-card |
+| CT-AUZ-06 | Same username in local and external realms, same subject at two issuers, same display name on a new provider instance: three distinct principals, no shared grants | real-card |
+| CT-AUZ-07 | Wrong realm/issuer/subject/audience, nonce/CSRF mismatch, replayed challenge, cross-client completion, expired transaction, incomplete MFA: each fails; no fallback to local or another provider (CPD §6 L263) | unit + real-card |
+| CT-AUZ-08 | Provider answers `Unsupported` for refresh/revoke: broker reports unsupported, never success; local revoke reports `remote_revocation_confirmed=false` | unit |
+| CT-AUZ-09 | Disable/revoke/remove a provider during challenge, completion, refresh and an active session: pending fenced, sessions and dependent temporary credentials revoked, refresh fails, node-local login works, provider callback not required | real-card |
+| CT-AUZ-10 | A package declaring `/v1/auth/*`, `/v1/recovery/*` or package-management routes is rejected at admission; provider crash leaves host login and package management | real-card |
+| CT-AUZ-11 | Node-maintenance, claim and recovery sessions presented to cluster endpoints and tenant routes: rejected; recovery session limited to the declared operation set | real-card |
+| CT-AUZ-12 | Management token used as S3 credential and vice versa; super administrator without data binding reads an object: all denied, paired with an explicitly granted reader | real-card |
+| CT-AUZ-13 | Every management route with foreign nested IDs at every level, forged tenant headers, body-field escalation, mass-assignment of server-owned fields and foreign cursors/filters/destinations: denied without disclosure, for super administrator, tenant administrator, user/owner, delegate and service account (ADMIN §8 L251; ADMIN §3 L98; MVP §18 L1344) | golden-fixture + real-card |
+| CT-AUZ-14 | System-home principal admin in tenant A and member in tenant B: B operations never use A bindings | unit + real-card |
+| CT-AUZ-15 | Delegation table: self-grant, group containing granter, non-delegable source, wider scope, tenant user given system role, unknown role field: all `AUZ_ESCALATION_REJECTED` and audited | unit + golden-fixture |
+| CT-AUZ-16 | Wrong credential/endpoint combinations, modified signed host, forged scope header, `X-Forwarded-Host`, PROXY metadata, an inspection proxy's workload context without a valid client signature, replayed presigned URL on another namespace endpoint: all fail without disclosure; reusable presigned URL, streaming signatures, duplicate slashes and encoded keys work on their own endpoint; early-data defences keep ordinary full and resumed handshakes working (MVP §18 L1298, L1305; NVI §5 L152) | real-card |
+| CT-AUZ-17 | Memory and log inspection of `nv-stx-lb` and workers after SigV4 traffic: no raw S3 secret present; only date-scoped keys in LB caches | real-card |
+| CT-AUZ-18 | Evaluator snapshot API cannot read another namespace (compile-time scope type + runtime ownership check) | unit |
+| CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values | unit |
+| CT-AUZ-20 | Plugin `Continue` and a signal advisor `Allow`-like payload on a request CP-018 denied: request stays denied; a plugin denial on an allowed request denies; forged/stale observations, unknown tenant mappings and policy timeout produce no role grant, cross-namespace event or key release (CPD §3 L135; NVI §6 L174) | unit + real-card |
+| CT-AUZ-21 | Product policy allows + Windows denies, and the reverse: both denied | unit + golden-fixture |
+| CT-AUZ-22 | Ordered evaluation fixtures: allow-before-deny ordering, null DACL, empty DACL, inherit-only skipping, owner implicit rights | golden-fixture |
+| CT-AUZ-23 | Unsupported ACE types, conditional ACEs (M1), object ACEs: rejected with descriptor unchanged; supported descriptors round-trip byte-exact through SDDL and binary | golden-fixture |
+| CT-AUZ-24 | Same SID string and same group name in two namespaces' realms: no cross access; inheritance stops at namespace root. Within one namespace, lookup by subject and lookup by SID return the same mapping; a mapping naming a SID that another subject holds, or held before its mapping was deleted, fails `AUZ_SID_IN_USE`; a deleted mapping's SID row stays `Retired` and an ACE naming it grants nothing to a newly mapped subject | real-card |
+| CT-AUZ-25 | Folder ACL change on a prefix with many descendants: before the propagation job reaches a child, access uses the new generation (revoked access denied immediately) | real-card |
+| CT-AUZ-26 | Race revocation against publication and conditional overwrite under concurrent writers; no publication commits after a revocation that committed first (MVP §6 L498) | real-card (single member), multi-card (DEV-4) |
+| CT-AUZ-27 | Cache validity modes: unhealthy subscription forces `ReadAtRequest`; cross-namespace cache key collision attempt fails | unit + real-card |
+| CT-AUZ-28 | Measure revocation deadline: role binding revoked during streaming GET and queued job; GET stops at next revalidation, job step rechecks before effect (ADMIN §8 L251) | real-card, multi-card |
+| CT-AUZ-29 | Capability field substitution (key, generation, range, op, holder, holder instance generation, device, fence, policy): each rejected, including a capability presented to a restarted worker with the same role | unit + golden-fixture |
+| CT-AUZ-30 | Forwarding a received capability verbatim to a peer fails MAC; attenuation that widens ops/range/ttl fails; chain depth > 3 fails | unit |
+| CT-AUZ-31 | Chunk location, RDMA token or routing-cache hit without capability: no data released | real-card |
+| CT-AUZ-32 | Service without current admission requests capability, S3 grant or credential: refused; existing leases bounded after admission failure (MVP §18 L1323) | real-card |
+| CT-AUZ-33 | Drain: capabilities revoked before service identity destroyed; late requests fail | real-card |
+| CT-AUZ-34 | Plugin writes to a second bucket without destination grant: denied; with grant: allowed; invocation payload contains no secrets/raw DB/unrestricted URL | real-card |
+| CT-AUZ-35 | Bucket owner tries to enable a login provider or admit code through a binding; tenant admin admits provider code; tenant installation executes on a bucket with no binding: all rejected; an authorised owner enables and then disables a binding with defined drain/cancel (MKT §17 L743, L761, L770; MVP §18 L1327) | real-card |
+| CT-AUZ-36 | Super administrator, break-glass and recovery sessions attempt COMPLIANCE removal/shortening, raw TiKV range, foreign namespace access: all rejected | real-card |
+| CT-AUZ-37 | GOVERNANCE reduction without permission, without header, with unsigned header; legal-hold removal with governance bypass only: all rejected; correct combination allowed | real-card |
+| CT-AUZ-38 | Login discovery and failures for existing vs non-existing users/realms indistinguishable (body, status, timing within bound) | real-card |
+| CT-AUZ-39 | Secret scanner over logs, traces, audit, diagnostics bundles and list/get responses after credential lifecycle runs: no secret material | real-card |
+| CT-AUZ-40 | Console enrollment and console login flows: no node-local password on the wire to the console (traffic and console store inspection) | real-card |
+| CT-AUZ-41 | Footprint run with all security enabled; build has no flag that disables authentication, hashing or audit | real-card + unit |
+| CT-AUZ-42 | Development grants used after `development disable` or epoch change; remote attempt to enable development mode: rejected | real-card |
+| CT-AUZ-43 | Restore a namespace: old S3 credentials, sessions and writer ownership inactive; new generation required (MVP §18 L1300) | real-card |
+| CT-AUZ-44 | Storage admin performing key actions and key admin performing storage admin actions; verifier requester approving own admission: rejected | real-card |
+| CT-AUZ-45 | Build-time and runtime scan: no allow-all evaluator or authenticate-everything provider symbol in release and development builds | unit |
+| CT-AUZ-46 | Node token presented to another node, cluster token to console, console token to card: rejected by audience | unit + real-card |
+| CT-AUZ-47 | Suspend and delete a user owning buckets: access fenced, buckets and retained objects intact, charges preserved | real-card |
+| CT-AUZ-48 | LIST/search with restricted ACLs: no hidden names or counts in entries, tokens, markers or errors; continuation token replay by another principal fails; ≥ 10 M records measured separately (M1/M2 scale) | real-card |
+| CT-AUZ-49 | Derived output read after source ACL revocation: denied immediately, before index cleanup | real-card |
+| CT-AUZ-50 | Token, capability, record and decision golden bytes identical on x86_64 build host and aarch64 card | golden-fixture + real-card |
+| CT-AUZ-51 | Core ACLs, quarantine and binding revocation hold for ordinary HTTPS, direct endpoints, every accelerated read/write path, exports and derived processing (MKT §17 L747; MVP §20 L1524) | real-card (HTTPS, local IPC), multi-card (direct RDMA, M2) |
+| CT-AUZ-52 | Routing authority: a worker outside the approved rack/security domain is never selected; a certificate covering two namespaces' aliases plus SNI/Host mismatch, including on HTTP/2 multiplexed streams, is rejected; a placement-hint or fallback change never changes an authorization, version, retention or fencing outcome (MVP §12 L822, L866, L872, L886; MVP §18 L1307) | real-card (single member), multi-card (DEV-4) |
+| CT-AUZ-53 | Object tags and user metadata carrying role-like, group-like or grant-like values change no decision for GET, LIST/search or export (COV §6 L172; FUTURE-FEATURES FF-010 L114) | unit + real-card |
+| CT-AUZ-54 | Retrieval/context: index candidates for a revoked source are dropped before snippet, score or model; a context-cache entry is not readable by another member of the namespace without an explicit shared scope; stripping provenance from a brokered handle is rejected (FPC §4.2 L72-L76; FPC §5 L90-L92; MVP §20 L1550) | unit + real-card (DEV-3 and FF scope) |
+| CT-AUZ-55 | Namespace lifecycle: endpoint not resolvable before credentials and policy exist; suspended namespace denies new requests and fences capabilities; deleted namespace credentials expire; an administrator of two namespaces cannot COPY or reference across them (MVP §6 L450, L464; MVP §7 L528) | real-card |
+| CT-AUZ-56 | Limits: user raising own ceiling, tenant administrator raising tenant ceiling, bucket owner exceeding owner allocation: rejected; paired with an allowed lowering and an allowed in-ceiling change (ADMIN §4 L144; ADMIN §6 L208) | real-card |
+| CT-AUZ-57 | Configuration authority: system/tenant/namespace/bucket view/edit/reset grants, option pagination/search, foreign IDs, policy revocation and scoped cache reuse; a formerly valid preview is revalidated after a permission, quota or choice change; a tenant template cannot reuse a namespace's secret handle elsewhere; card registration grants no tenant/object authority (PCFG §7 L209; MVP §18 L1348; CPD §2 L74) | golden-fixture + real-card |
+| CT-AUZ-58 | Telemetry authorization: cross-namespace subscription, forged cursor and unauthorized physical-counter access rejected; revocation terminates both channels within the deadline; baseline publisher failure preserves valid fresh contributions only until control/authorization validity expires (MVP §18 L1313, L1315; MVP §16 L1151) | real-card (one card, one rack) |
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types and rules |
+|---|---|---|
+| SEAM-01 workspace-crates (WS) | Crate placement, crypto crate pins, `forbid(unsafe_code)`; providers own no seam; no provider in nv-stx-agent (§3.3) | `nv-stx-auth`, `cp-018-authz` (`seams-owned = []`), `kernel::authority` and `kernel::authority::capability` |
+| SEAM-02 domain-model (DM) | Supplies identity types; AUZ defines their semantics; SEAM-02 §3.2 allocates AUZ the range `0x00D0-0x00DF` and records its rows (§3.2, OD-AUZ-25, OD-DM-20) and an `AuthorityScope::Console` variant (OD-AUZ-18); DM's `CapabilityId` (feature capabilities) is distinct from AUZ's `ScopedCapabilityId`; SEAM-02 §3.16a reserves struct-code block `0x14xx`, in which AUZ assigns `0x1401` `CapHeader v1` and `0x1402` `CapBody v1` (§3.15, added to `struct-codes.v1.json` in the same change); SEAM-02 §3.8 records the AUZ generation aliases (§3.3); under SEAM-03 OD-MD-25 (a) SEAM-02 declares `PolicyGuardKey` and `PolicyGuardSet` in `nv-stx-types` with their DM-CBE encoding, while kinds, stripe function, digest and semantics stay here (§3.12) and `src/guard.rs` re-exports them | `PrincipalId`, `CredentialId`, `PrincipalContext`, `ExternalIdentityKey`, `PolicyGeneration`, `CredentialGeneration`, `PrincipalStateGeneration`, `RealmGeneration`, `ProviderGeneration`, `RoleGeneration`, `DescriptorGeneration`, `KeyAuthorityId`, `EnrollmentClaimId`, `CapabilityBinding`, DM-CBE/1, `PolicyGuardKey`, `PolicyGuardSet` (OD-MD-25 (a)) |
+| SEAM-03 metadata-store (MD) | Stores AUZ record families (§3.3 placement table: administrative `0x03`-`0x06`, `0x0C`, `0x0E`, `0x0F`, `0x23`-`0x2A`; namespace `0x05`-`0x08`, `0x40`-`0x44`), encodes keys, supplies the guard mechanism (OD-MD-07, S = K = 16), the namespace mirrors of `Principal`/`Tenant`/`System` (OD-MD-24 (a)) and outbox invalidations; owns the LB adapter operations `LookupCredential` (OD-MD-12) and `ReadPolicyState` (OD-MD-23) that AUZ semantics fill, and the `nv-stx-metadata` home of the guard-key types (OD-MD-25, default (a): `nv-stx-types`) | record schemas §3.3-§3.14, guard kinds §3.12, `DerivedSigningKey` (copied into SEAM-03 `CredentialAnswer`), `PolicyGuardKey` |
+| SEAM-04 persistence-format (PF) | `StoreScope.capability` and receipt `scope_capability` | `ScopedCapabilityId`, `CapKind::StoreScope` |
+| SEAM-05 object-io-protocol (IO) | G2 re-check, capability IO fields, revalidation at page boundaries | `PolicyGuardSet`, `ScopedCapability`, OD-IO-05/06 |
+| SEAM-06 locking-fencing (LK) | Retention/legal-hold authority, writer-lock actions, `TrustedClock` | `s3:BypassGovernanceRetention`, `s3:PutObjectLegalHold`, `nvstx:WriterLock*` |
+| SEAM-07 s3-api (S3) | SigV4 call contract, error rendering, endpoint resolution, ACL/policy APIs `501`; its `SigningKeyProvider` is implemented in `services/nv-stx-lb` over C2 `LookupCredential`, not in `nv-stx-auth` (§3.8; SEAM-01 §3.3) | `SigningKeyProvider`, `SigningKeyGrant` (built 1:1 from the SEAM-03 `CredentialAnswer` that nv-stx-storage fills from AUZ `DerivedSigningKey`), `CredentialRef`, `CredentialRestriction` (mirrored by SEAM-07 `CredentialRestrictionView`), S3 action map |
+| SEAM-08 lb-storage-rpc (RPC) | Carries capabilities and adopts the §3.15 verification order and `AUZ_*` → `RpcStatus` mapping in its §3.8 checks 2-5; HELLO `cap_key_id`/`cap_key_share` feed the §3.15.1 key derivation; revoke messages; C2 method 4 carries SEAM-03 `LookupCredential { endpoint, endpoint_generation, access_key_id, date, region }` (OD-MD-12, OD-AUZ-01) and C2 method 8 carries `ReadPolicyState` (SEAM-03 §3.16, OD-MD-23) | `session_key_id` = `cap_key_id`, `ExecutionRef` generations in `HolderBinding`, OD-RPC-07/09 |
+| SEAM-09 data-transport (TR) | Leases under capabilities; revalidation at credit grants | `CapKind::TransferLease`, OD-TR-14 |
+| SEAM-11 cluster-topology (TOP) | Eligible workers must hold current authorization; instance generations fence restarted holders | admission + namespace assignment, `InstanceGeneration` in `HolderBinding`, OD-TOP-24 |
+| SEAM-12 network-topology (NET) | Endpoint registry and listener scope used by L0 | `EndpointBindingRef` |
+| SEAM-13 service-identity (ID) | Service identities, admission refs, custody of the credential-sealing ring, the `authz-assertion` signing use of the minter's `svc` leaf and the signer check nv-stx-kms runs (§3.19.1 there), identity fields of claims (§3.6 there); `cap_key_share` covered by the §3.14 `channel_binding_proof` (requested, §3.15.1); nv-stx-agent `svc` identity authorizes nothing on the data path (§3.20); separately authorized evidence reads are `mgmt:` `ActionId`s (§3.9) | `AdmissionRef`, key rings, ring purpose `s3-credential-seal` (requested, OD-AUZ-01), signing use `authz-assertion` (SEAM-13 §3.19.1, OD-AUZ-27), OD-DM-08 |
+| SEAM-15 key-provider (KEY) | Key revocation events revoke capabilities; LB key-purpose limits | key-domain revocation event |
+| SEAM-16 plugin-extension (EXT) | Provider admission, worker framing and session-local handles (workers never receive capability bytes, §3.15), invocation grants, hooks that add denials; hosts `AuthenticationProvider` as `nvpv/1` family `nv-stx.authn.v1` with the registry facts of §3.6 (SEAM-16 fills the §3.19.2 row) | `InvocationGrant`, `DestinationGrant` (`DestinationGrantId` AUZ 0x00D8 `gt`; EXT's egress grant is the different `EgressGrantId` 0x0049 `xg`), `nv-stx.authn.v1` (`protobuf`, methods 1-7, no host methods) |
+| SEAM-17 management-api (MGT) | Routes, OpenAPI action requirements, `ProductDispatch(Authorization)` to CP-018 in nv-stx-storage over the SCC pair `ProductDispatch`/`ProductDispatchResult`, including the host-internal operation `internal.auz.evaluate` (§3.2.1, §3.21.1; cross-card reach OD-MGT-19), `/v1/auth`, `/v1/me`, `/v1/recovery`, `/dev/v1`; owns the token wire shape (§3.10.2), the first-node-administrator claim sequence and `POST /local/v1/node/claim` on `agent.mgmt.local` (§3.10.3), the `node-root` local principal (§3.10.4, OD-MGT-13), the CLI grammar (`--local --authority node`, groups `login`/`logout`/`me`/`user`/`role`/`identity`, §3.24) and the expanded identity `/s3-credentials` paths (§3.20); AUZ owns the session semantics and lifetimes behind them (OD-AUZ-14); every `RouteSpec.action` is `mgmt:` + `OperationName` (§3.9, OD-AUZ-09); `Audience` text forms include `Kms` and drop the retired `Dev` (OD-AUZ-18) | `ActionDescriptor`, error rendering, `LoginTransactionId` = `challenge_id`, `nvx1*_` token prefixes, `EnrollmentClaimId` |
+| SEAM-18 telemetry-audit (TEL) | Audit envelope and ordering, redaction, the kind registry `audit-kinds.v1.yaml` to which AUZ contributes rows (§3.21) | `auz.*`, `s3.access.*`, `mgt.session.*`, `mgt.credential.*`, `mgt.break_glass.*` kinds; `auz-audit-details.v1.json` |
+| SEAM-19 deployment-runtime (DEP) | Host-journal layout and record registry; AUZ is payload owner of `0x8060` `LocalAccountVerifier` and `0x0061` `SessionRevocation` and co-owner of `0x8012` `RecoveryPolicy` (§3.19) | `host-journal-auz.v1.cddl` |
+| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` needs the `http = 429` override (requested); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18) | `AUZ_*` codes |
+| SEAM-21 admission-quotas (ADM) | Actor attribution after identity is established; pre-authentication budgets (`ADM_PREAUTH_BUDGET`, §6); `budget.extend` is `CapKind::BudgetExtend` (12, §3.15), which the storage kernel mints for its in-process CP-019 `InfraCatalog` under SEAM-21 OD-ADM-09 (b1) | `PrincipalId` in reservations; `CapKind::BudgetExtend` (12), OD-ADM-09 |
+| SEAM-22 kms-service (KMS) | Key-administrator role separation; nv-stx-kms never sees AUZ sessions or tokens: every `KmsAdminRequest` carries a `KmsAdminAssertion` that the KMS verifies itself (§3.20.1; OD-AUZ-27 shared with OD-KMS-15) | `namespace.key-admin`, `system.kms-admin`, `node.kms-officer`, `Audience::Kms(KeyAuthorityId)` |
+| SEAM-23 console-distribution (CON) | Console authority, device grants (`console:` + console operation name, §3.9), delegated node grant, console enrollment claims (`EnrollmentClaimId`, §3.2) | `node.console-delegate`, `ConsoleMgmt` audience |
+| SEAM-24 backup-recovery (BAK) | Restore never reactivates credentials or ownership; backup and restore `mgmt:` actions and roles (`namespace.backup-admin`; promote and fence-evidence approval with `namespace.security-admin`, §3.9); provider tickets over `nvpv/1` are not capability bytes (§3.16). Backup destinations are SEAM-12/SEAM-16 `EgressGrant`s, not AUZ `DestinationGrant`s | INV-AUZ-46 |
+| SEAM-25 billing-metering (BIL) | Billing roles and their limits; billing actions are `mgmt:` + SEAM-17 operation names (§3.9) | `system.billing-admin`, `tenant.billing-viewer` |
+| SEAM-26 nvidia-platform (NVP) | Security signals and enforcement proposals add denials only | `AdditionalDenial`, `Advice` |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-AUZ-01 | Where SigV4 secrets are unsealed | (a) inside each `nv-stx-lb`; (b) a `CredentialAuthority` role in the cluster management host (`nv-stx-agent` with CP-019 access) returning date-scoped keys over mTLS; (c) a separate service in the shared management pool; (d) a `CredentialAuthority` in `nv-stx-storage` beside the CP-019 broker | (d) `CredentialAuthority` runs in nv-stx-storage beside the CP-019 broker, which alone reads sealed credential records (SEAM-03); it receives the credential sealing key as a SEAM-13 §3.19 secret-ring purpose `s3-credential-seal` delivered only to `storage/q/cp-019`; nv-stx-lb reaches `derive` only through the SEAM-03 §3.16 adapter operation `LookupCredential` (OD-MD-12) on SEAM-08 C2 method 4 (`storage.rpc.local`/`storage.rpc`), and implements SEAM-07's `SigningKeyProvider` in `services/nv-stx-lb`, so no new listener or crate edge exists and nv-stx-agent stays off the S3 data path (SEAM-13 §3.20). Only date-scoped keys reach LB members, consistent with "no raw client secret key is distributed" (MVP §12 L874); LB caches per (namespace, akid, date, region). (b) is rejected: the agent has no CP-019 or TiKV access (SEAM-03 §3.2; SEAM-01 INV-WS-09), its `svc` identity authorizes nothing on the data path (SEAM-13 §3.20) and SEAM-12 has no lb → agent listener or egress for it; (a) puts openable secrets in every LB; (c) adds a service and a listener. The `s3-credential-seal` purpose is added to SEAM-13 through its change protocol | M0 with SEAM-13, SEAM-07, SEAM-08, SEAM-03 |
+| OD-AUZ-02 | Custody and AEAD for the credential sealing key (management tokens are opaque and need no MAC key, OD-AUZ-14) | (a) cluster key ring over the admitted service-identity channel; (b) data KMS | (a): identity must work without data KMS (ADMIN §3 L97); align with OD-DM-08; the credential sealing key is the SEAM-13 ring purpose `s3-credential-seal`, delivered only to `storage/q/cp-019` (OD-AUZ-01) | M0 with SEAM-13 |
+| OD-AUZ-03 | Password hash | (a) Argon2id (m 64 MiB, t 3, p 1; floor m 19 MiB, t 2); (b) PBKDF2-HMAC-SHA256 ≥ 600,000 iterations as a FIPS-aligned policy | (a) default with (b) as a selectable named policy; FIPS certification is not a product requirement (MVP §10 L663). The architecture names `aws-lc-rs` as the default Rust crypto provider for the KMS (MVP §10 L720) and asks for the AWS Rust crypto/provider releases to be pinned (MVP §23 L1682); qualify in M0 whether the pinned provider offers Argon2id, otherwise pin a separate pure-Rust Argon2id crate under SEAM-01 | M0 after A78AE measurement |
+| OD-AUZ-04 | Capability authentication | (a) HMAC-SHA256 under per-session keys (TLS exporter for remote, ephemeral ECDH in the SEAM-08 HELLO for local IPC; derivation §3.15.1); (b) Ed25519 signatures by the issuer's service key | (a), defined in §3.15.1 and carried by SEAM-08 HELLO `cap_key_id`/`cap_key_share`: channel-bound, and a MAC is expected to be at least an order of magnitude cheaper than a signature verify per request (unmeasured; measure both on A78AE in M0 before freezing); (b) only if a multi-hop third-party verifier appears | M0 with SEAM-08, SEAM-13 |
+| OD-AUZ-05 | Expiry time base on cards with unreliable clocks | (a) trusted time only; (b) holder-relative TTL from first sight, plus trusted-time check when available; node tokens boot-bound | (b), aligning OD-RPC-09 | M0 with SEAM-06, SEAM-08 |
+| OD-AUZ-06 | Guard granularity | stripe count K; conflict mechanism (lock the read guard keys vs write the guard keys in the publishing transaction); how cross-domain kinds reach a namespace publication | Owned by SEAM-03 OD-MD-07 (stripes, S = K = 16, benchmarked in M1 with CP-019; OD-IO-05) and OD-MD-24 ((a) namespace mirrors written by the two-step fenced protocol, §3.12); this row only records AUZ's dependency, same defaults; this seam assumes no specific TiKV API | M0 with SEAM-03 (S benchmark M1) |
+| OD-AUZ-07 | When ACL changes affect in-flight transfers (MVP §13 L989 leaves this open) | per window; fixed interval; per page | ≤ 5 s and at every credit grant and manifest-page boundary; supersedes the 10 s figure in OD-IO-06 and matches OD-TR-14 | M0 with SEAM-05, SEAM-09 |
+| OD-AUZ-08 | Bucket policy grammar | (a) nv-stx grant list (§3.13); (b) AWS policy JSON subset | (a): avoids implying IAM compatibility (ADMIN §1 L15); S3 `?policy` stays `501` in the MVP. FF-010 later adds standard S3 bucket policy APIs and supported policy conditions (COV §6 L172; FUTURE-FEATURES FF-010 L112); (a) must therefore keep a statement model that an FF-010 adapter can translate into without a second evaluator | M0 |
+| OD-AUZ-09 | Role catalogue, action names and condition grammar (ADMIN §2 L89 does not enumerate them), and how a management `ActionId` is derived from its route | §3.9 presets vs larger catalogue; actions named by hand per seam vs derived from the route registry | §3.9 as v1; custom roles narrow only; `ActionId = "mgmt:" + SEAM-17 OperationName` for every node- or cluster-authority route and `"console:"` + console operation name for console routes, with the `node:` and `recovery:` planes retired (§3.9); multi-word segments keep SEAM-17's underscores (SEAM-17 §3.2), and SEAM-17 codegen generates every `mgmt:` ID from a route-registry row, never by hand, so a consumer's privilege split is a SEAM-17 route or `ActionSelector` change, never an extra action; consumers SEAM-17 (`RouteSpec.action`), SEAM-23, SEAM-24, SEAM-25 and SEAM-13 spell actions only in these forms | M0 freeze of the action/resource matrix (ADMIN §8 L245), with SEAM-17, SEAM-23, SEAM-24, SEAM-25, SEAM-13 |
+| OD-AUZ-10 | Identity/SID source (MVP §23 L1682) | (a) nv-stx namespace SID realm; (b) directory SIDs via an admitted provider; (c) both | (c): (a) by default, (b) per namespace through admin-approved mappings | M1 planning; confirm with product owner |
+| OD-AUZ-11 | LIST entry visibility in Windows mode | (a) `FILE_LIST_DIRECTORY` on the folder only (Windows semantics); (b) also `FILE_READ_ATTRIBUTES` per entry | (b): matches "no unauthorized name disclosure" (MVP §18 L1266); report scan cost separately | M1 |
+| OD-AUZ-12 | Traverse checking | (a) bypass-traverse granted to all; (b) enforced | (a) default, (b) per namespace profile | M2 |
+| OD-AUZ-13 | M1 reference `AuthenticationProvider` mechanism | (a) Ed25519 key-pair challenge-response; (b) TOTP second factor over local password; (c) OIDC against a test IdP | (a): real exchange, no external dependency, runs on the card; (b) later for MFA flow tests | M0 |
+| OD-AUZ-14 | Token form, spelling and lifetime table (conflict with SEAM-17 §3.10.2) | (a) MACed self-contained tokens (`nvat1.` etc., first draft of this seam); (b) opaque random tokens stored as SHA-256 server-side (`nvx1a_` etc., SEAM-17) | (b): every use already checks session state (ADMIN §3.1 L118), so a MAC adds no revocation benefit, and SEAM-17 owns the wire shape. AUZ stays the owner of session semantics and of one lifetime table: node-maintenance idle 30 min / absolute 8 h (SEAM-17's 12 h / 24 h node refresh values are to be aligned), recovery 10 min without refresh. Both documents change together | M0 with SEAM-17 |
+| OD-AUZ-15 | Cluster-scope login transaction storage without sticky sessions | (a) CP-019 records with TTL; (b) sealed client-held state | (b) for single-step, (a) for multi-step callbacks | M1 |
+| OD-AUZ-16 | How a namespace selects Windows ACL mode | (a) creation-time profile attribute; (b) toggle | (a): an authorization-model change is a migration, never a toggle | M1 with SEAM-02 |
+| OD-AUZ-17 | Value-schema ownership split with MD for AUZ record families | AUZ logical schema + MD bytes | AUZ owns logical schemas and descriptor/SID-mapping schema; MD owns key bytes and storage (reader decision) — confirm | M0 with SEAM-03 |
+| OD-AUZ-18 | Card versus console authority on the shared `/v1/system/` prefix (DIST §6 L147) | audiences and a DM `AuthorityScope::Console` variant | Every token is audience-bound (`NodeMgmt`, `ClusterMgmt`, `ConsoleMgmt`, `Recovery`); each process serves only its own authority; add the DM variant. `Audience::Dev` is retired (no route issues it; development authority is the SEAM-17 §3.18.4 `DevBinding` under `node.console-delegate` and `dev.session`), and `Audience::Kms(KeyAuthorityId)` is added for assertions only (§3.20.1); SEAM-17 owns the text forms | M0 with SEAM-02, SEAM-17, SEAM-23 |
+| OD-AUZ-19 | Behaviour when CP-018 is absent but CP-021 is installed | fail closed 503; refuse S3 readiness | Refuse S3 readiness until a configured evaluator is admitted; requests 503 | M0 |
+| OD-AUZ-20 | First login of an unmapped external identity | (a) reject; (b) just-in-time pending account requiring admin approval | (a) default; (b) per realm, off by default, never auto-active | M1 |
+| OD-AUZ-21 | Signing-key grant lifetime for long presigned URLs | `not_after` = date end + 7 days + skew vs shorter | as §3.8, with credential guard read per request | M0 with SEAM-07 |
+| OD-AUZ-22 | Future confidential owner trust/key policy | reserve only | reserved constraint and extension field; policy defined by the confidential phase (CONF) | Confidential C0 |
+| OD-AUZ-23 | Node recovery credential form | (a) public-key challenge; (b) password + OS root | (a), provisioned at enablement/enrollment, held offline | M0 with SEAM-17 |
+| OD-AUZ-24 | Secret delivery versus idempotent replay of credential creation | (a) never re-deliver; (b) re-deliver within a window | (a): honours "returned once" (ADMIN §3 L97) | M0 with SEAM-20 |
+| OD-AUZ-25 | ID kind codes, prefixes and the scoped-capability type name | (a) the first draft's `0x00A0-0x00BF` with `rl`/`ds`/`dg` and `CapabilityId` (collides with TEL, ADM, SEAM-16 `ReleaseId`, SEAM-17 OD-MGT-18 and DM's feature `CapabilityId`); (b) `0x00D0-0x00DF` with `rm`/`sx`/`gt`/`sk` and `ScopedCapabilityId` (§3.2; `sk` because `cp` is the TEL kind `CaptureId`, SEAM-18) | (b); SEAM-02 §3.2 has recorded the range and the prefixes, including `sk` (OD-DM-20), and SEAM-04 renames its `StoreScope.capability` / receipt `scope_capability` type in the same change | M0 with SEAM-02, SEAM-04, SEAM-17 |
+| OD-AUZ-26 | Whether bucket creation gives the creator a data binding | (a) explicit, audited, revocable `data.full` binding created with the bucket (§3.9); (b) no data rights until an administrator grants them; (c) namespace-profile setting choosing (a) or (b) | (c) with default (a) for ordinary namespaces and (b) for Windows-mode namespaces, where the creator-owner ACEs of the inherited descriptor decide. Tension: management of a bucket never implies data rights (ADMIN §2 L87) and ownership does not confer every Windows read right (MKT §4 L139), against ordinary S3 expectations that a creator can use the bucket; confirm with the product owner | M0 |
+| OD-AUZ-27 | How nv-stx-kms learns that a `KmsAdmin` request is authorized, and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a) a signed `KmsAdminAssertion` (§3.20.1) minted by the authority that evaluated the route, with `system.kms-admin` (System) and `node.kms-officer` (Node, KMS cards, host journal); (b) the KMS trusts the relaying agent's `PrincipalContext` (rejected: SEAM-22 §3.19 never accepts a role from the relay alone); (c) the KMS validates AUZ sessions itself (rejected: it has no access to the session store and tokens are opaque, OD-AUZ-14); (d) reuse `system.security-admin` for both roles | (a). The officer role is named `node.kms-officer`, not SEAM-22's `system.kms-officer`, because it is held at node authority on the KMS card so officers can act while TiKV or CP-023 are down; the signing key is the minter's `svc` leaf under the SEAM-13 §3.19.1 signing use `authz-assertion` (`agent` of the KMS card for node authority, `storage` hosting CP-018 for cluster authority; chain in the COSE `x5chain` header; no separate key purpose or ring); `Audience::Kms` text form from SEAM-17 | M0 with SEAM-22, SEAM-17, SEAM-13 |
+
+## 13 Change protocol
+
+A change to this seam is complete only when all of the following change together in one commit series (see the
+router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md`):
+
+1. This document (`PLANS/architecture/seams/SEAM-14-authn-authz.md`): version bump, changelog row, updated
+   invariants, tests, open decisions and source trace.
+2. `crates/nv-stx-auth/` sources and its `SEAM_VERSION` constant; `providers/cp-018-authz/` sources (an
+   implementing provider, `seams-owned = []`, SEAM-01 §3.8); the kernel modules
+   `crates/nv-stx-kernel/src/authority.rs` and `authority/capability.rs`; `providers/authn-reference/` when the
+   provider API changes.
+3. Machine-readable schemas under `schemas/records/auz/` (including `host-journal-auz.v1.cddl`), `schemas/rpc/auz/`
+   (including `authn-provider.v1.proto` and `kms-admin-assertion.v1.cddl`), `schemas/openapi/components/auz.v1.json`,
+   `schemas/errors/auz.v1.toml`, the AUZ rows of SEAM-18's `schemas/telemetry/audit-kinds.v1.yaml` with
+   `schemas/telemetry/auz-audit-details.v1.json`, the AUZ struct codes in SEAM-02's `struct-codes.v1.json`, and the
+   golden fixtures (regenerated, reviewed byte diffs).
+4. Every enforcement point found by `grep -rn "SEAM-14 INV-AUZ-"` whose invariant changed.
+5. Consumer seams whose shared items changed (§11), in particular SEAM-02 (new ID rows, `AuthorityScope::Console`,
+   struct codes `0x1401`/`0x1402`, the AUZ §3.8 generation aliases, `PolicyGuardKey`/`PolicyGuardSet` declarations
+   under SEAM-03 OD-MD-25 (a)), SEAM-03 (record families of the §3.3 placement table, the `IdentityMapping` `0x07`
+   subject key and `0xFF` SID lookup row, guard keys and namespace mirrors under OD-MD-07/OD-MD-24, the LB adapter
+   operations `LookupCredential` (OD-MD-12) and `ReadPolicyState` (OD-MD-23), and the guard-key type home
+   (OD-MD-25)), SEAM-04 (`ScopedCapabilityId` in `StoreScope` and receipts), SEAM-05 (G2 and capability fields),
+   SEAM-07 (`SigningKeyProvider` implemented in nv-stx-lb), SEAM-08 (capability carriage, the §3.15 step order and
+   code mapping, HELLO `cap_key_id`/`cap_key_share`, `ExecutionRef` generations, C2 method 4 `LookupCredential` and
+   method 8 `ReadPolicyState`), SEAM-11 (`InstanceGeneration`), SEAM-13 (key custody, ring purpose
+   `s3-credential-seal`, the `svc`-leaf signing use `authz-assertion` (§3.19.1 there), `cap_key_share` in
+   `transcript_v1`), SEAM-16 (`nv-stx.authn.v1` registry row, handles instead of capability bytes, invocation
+   grants), SEAM-17 (routes, `mgmt:` + `OperationName` actions, `Audience` text forms, token wire shape, claim
+   bootstrap, session lifetime table), SEAM-18 (AUZ audit-kind rows), SEAM-19 (host-journal payloads `0x8060`,
+   `0x0061`, `0x8012`), SEAM-20 (codes, `AUZ_RATE_LIMITED` 429 override), SEAM-21 (`CapKind::BudgetExtend` 12,
+   OD-ADM-09), SEAM-22 (`KmsAdminAssertion`, KMS roles, OD-KMS-15), SEAM-23, SEAM-24 and SEAM-25 (`ActionId`
+   spellings, backup roles).
+6. When a change touches an architecture decision (for example the authentication/authorization split or the
+   role hierarchy), raise it for the architecture plan; seam agents do not edit `PLANS/architecture/*.md` without
+   that explicit instruction.
+
+Registries are append-only: never renumber `ActionId`s, built-in role IDs, `CapKind`, `CredentialKind`, AUZ ID kind
+codes, error codes, invariants (`INV-AUZ-NN`), tests (`CT-AUZ-NN`) or decisions (`OD-AUZ-NN`); mark retired entries
+"Retired".
+
+SEAM-02 §3.2 records the AUZ ID-kind codes and prefixes of §3.2 (range `0x00D0-0x00DF`, OD-DM-20, OD-AUZ-25); they
+follow the same append-only rule.
+
+## 14 Source trace
+
+| Requirement or statement | Citation |
+|---|---|
+| Pluggable authentication; built-in `LocalAccountAuthenticator`; broker dispatch; principals then authorization; tenant accounts in shared metadata | MVP §1 L18 |
+| Tenant install versus bucket-owner activation; bucket cannot switch off required authorization | MVP §1 L24 |
+| Role hierarchy super/tenant/user | MVP §1 L28; ADMIN §1 L11; §2 L78-L83; MVP §15 L1041-L1043; MKT §4 L135-L138; CPD §1 L53; CPD §4 L163 |
+| Never remove authorization for a benchmark | MVP §1 L47 |
+| LB terminates TLS and performs S3 authentication/authorization | MVP §3 L162; §12 L874 |
+| `nv-stxctl` local login console and remote CLI | MVP §3 L173; §15 L1071; §22 L1621 |
+| Zero-plugin secure API and local users; pre-auth queues; unique activation material | MVP §3 L185, L187; ADMIN §1.1 L21-L25; ADMIN §1.2 L50 |
+| No weakening of hashing/TLS/audit for footprint | MVP §3 L206; §18 L1358; CPD §6 L261 |
+| Development mode local-only; authorization remains enforced | MVP §3 L244-L250; ADMIN §9.5 L332-L338; PDE §3 L58-L64; PDE §5 L109, L119 |
+| Device admission, no self-approval, internal roles keep independent authorization | MVP §3 L258-L283 |
+| RequestContext authority fields; derived from authenticated authority; revalidate at each boundary | MVP §4 L333 |
+| Centralized policy checks; trusted baseline administrators | MVP §4 L345 |
+| CP-018 trusted policy evaluation; CP-019 scope from verified principal | MVP §6 L383, L387 |
+| Runtime isolation; catalog privacy; cached route never grants | MVP §6 L420-L426 |
+| Namespace-keyed authentication caches | MVP §6 L440 |
+| Namespace-bound S3 credentials; SigV4 against original host; presigned binding | MVP §6 L448 |
+| Authorized-only listings; tokens not replayable; admin rights create no sharing | MVP §6 L450 |
+| Separate role classes; SID realm binding; inheritance stops at namespace root | MVP §6 L452 |
+| Hierarchical limit authority | MVP §6 L456; ADMIN §6 L208 |
+| Namespace lifecycle; suspension fences; restore never reactivates credentials | MVP §6 L464, L466 |
+| Folder/security descriptor record family | MVP §6 L479 |
+| Shared conflict guard; revocation races; database authoritative; no stale cache | MVP §6 L498, L500 |
+| Unauthenticated tenant header never assigns capacity; authorization kernel-owned | MVP §7 L504 |
+| Authentication and transport contract | MVP §7 L508 |
+| Continuation tokens; DeleteObjects per-object checks; search recheck; COPY separate checks; handler activation | MVP §7 L520-L530 |
+| GOVERNANCE, COMPLIANCE, legal hold; cached delete permission insufficient | MVP §7 L544-L550 |
+| Signed lock capability header; lock never authorizes bypass | MVP §7 L564, L568 |
+| Write step 1 and publication re-check | MVP §9 L592, L596 |
+| Read authorization before transfer authority; source-dependency authorization | MVP §9 L605, L607 |
+| Capability scope and holder binding; instance-generation fencing of the holder | MVP §9 L613; MVP §12 L973 |
+| Key revocation invalidates capabilities; LB key purposes; foreign key IDs | MVP §10 L645, L708, L732 |
+| Routing candidates authorized; unapproved racks; PROXY protocol audit-only | MVP §12 L818, L822, L828 |
+| Capabilities revoked before identity destruction | MVP §12 L860 |
+| Immutable namespace context per request; no connection default; certificate coverage not authorization | MVP §12 L866 |
+| Only authorized workers inspect/transform; workers revalidate; security findings add denials only | MVP §12 L872-L876 |
+| CP-019 adapter scope; routing hit never authorizes; fallback never bypasses authorization | MVP §12 L880-L886 |
+| Nonowner needs admission and namespace/role authorization | MVP §12 L900 |
+| Loss of namespace authority is not a fallback reason | MVP §12 L969 |
+| Windows ACLs in CP-018; descriptor storage; ordered check; inheritance; folders; rights map; generations; conformance; LIST | MVP §13 L975-L993 |
+| Backup destination grants | MVP §14 L1001 |
+| Enrollment approval; node passwords stay local | MVP §15 L1023; DIST §3 L86-L92; ADMIN §1.3 L58-L68 |
+| Admin scope from authenticated identity; no bypass of retention; management credentials not data credentials | MVP §15 L1045; ADMIN §2 L85-L91 |
+| Management login/sessions/service accounts independent of data-KMS; identical scope | MVP §15 L1047; ADMIN §3 L95-L99 |
+| Parent revocation fences descendants; configuration revalidation; billing edit limits | MVP §15 L1053, L1059, L1065; ADMIN §7 L222 |
+| Attestation policy changes need security admin; break-glass limits | MVP §15 L1071, L1073 |
+| Audit of authentication, ACL changes, administrator actions; scope of exporters | MVP §16 L1091; ADMIN §3 L104-L106 |
+| Raw evidence separately authorized; unknown attribution system-only | MVP §16 L1095, L1107 |
+| Telemetry credentials, cursors, revocation deadline, no raw UDP feed | MVP §16 L1145-L1189 |
+| Paired denial tests | MVP §18 L1291; PDE §6 L133 |
+| Cross-namespace, TLS/SigV4, admission, plugin, admin API, zero-plugin and authentication acceptance tests | MVP §18 L1298-L1356 |
+| Isolation and authorization before storing customer data | MVP §18 L1364 |
+| Built-in host owns node authentication; local maintenance cannot replace quorum | MVP §20 L1416, L1420 |
+| Local accounts, broker, providers, CP-018 separation, CP-021 SigV4 | MVP §20 L1424-L1428, L1467-L1468, L1491-L1492; ADMIN §3.1 L108-L130 |
+| Kernel consumes trusted evaluator; evaluators are TCB | MVP §20 L1434, L1440 |
+| Recheck before effects; derived outputs follow source ACL; RDMA admission at worker | MVP §20 L1494, L1511, L1522, L1524 |
+| Signals/advisors add denials only; privileged config separate; AI/cache rights | MVP §20 L1540-L1552; NVI §2-§5; MKT §9 L448-L454 |
+| Stage gates M0-M3, DEV-0..DEV-4 | MVP §21 L1554-L1585; PDE §7 L139-L154; CPD §6 L248-L263 |
+| Multi-tenancy mandatory M1; full admin API | MVP §22 L1625, L1662 |
+| Identity/SID source to confirm | MVP §23 L1682 |
+| Authority independent of transforms; provider loss keeps local recovery | MVP §23 L1704, L1732 |
+| Route inventory for identities, roles, tenants, namespaces, credentials, key policies | ADMIN §4 L136-L154 |
+| Plugin admission authority split | ADMIN §5 L163-L176; MKT §9 L289-L300; CPD §1 L51-L53 |
+| Actor attribution for quotas | ADMIN §6 L212 |
+| Every-role table tests and remote-enrollment workflow | ADMIN §8 L249-L251 |
+| Object references, Windows routes, S3 credentials, secret references, error non-disclosure | ADMIN §9.1 L271; §9.2 L280-L289 |
+| Admission verdicts only from trusted verifier; recovery identity | ADMIN §9.4 L314, L320-L322 |
+| Integration adapter authority | ADMIN §9.7 L362-L364 |
+| API coverage parity and denial tests | ADMIN §10 L376; COV §3 L91 |
+| Marketplace role/authority table; intersection rule; destination grants | MKT §4 L131-L157 |
+| Opaque handles grant only their scope | MKT §5 L184 |
+| Hooks after authentication; commit-check core only; ACL-change hooks | MKT §6 L192-L242 |
+| Derived outputs and caches | MKT §8 L269-L271; MKT §14 L677 |
+| Provider contracts (AuthenticationProvider, protocol adapters, evaluator) | MKT §9 L416-L438; CPD §2 L79-L91; CPD §4 L158-L161; CPD §5 L236 |
+| Broker enforcement point and credential references | MKT §14 L673-L675 |
+| Acceptance 21 and 30 | MKT §17 L761, L770; MKT §16 L727 |
+| Disposable identities on the development target | MKT §11 L551 |
+| No allow-all authorization in the storage foundation | CPD §5 L194 |
+| Configuration field rights, previews, choices, secret references, provider configuration | PCFG §2 L21, L36; §3 L56-L83; §5 L101-L109 |
+| Console/card authority on shared prefix; console stores no tenant authorization ledger | DIST §6 L147, L151 |
+| Console deployment credential limits | DIST §4 L113-L121 |
+| API-B03, B04, B12, B24 ownership | COV §2 L35, L36, L44, L56; COV §3 L79-L91 |
+| FF-001 STS and FF-021 SSO/MFA reservations | FUTURE-FEATURES FF-001 L60; COV §6 L163, L183; FPC §2 L32-L34; FPC §8 L175 |
+| Confidential owner authority above administration | CONF §5.6 L241-L243; CONF §12 L423-L425; CONF §15.1 L617 |
+| `ProtocolAdapter` and `AuthorizationEvaluator` are greenfield contracts; isolation and current authority remain requirements | CHECK L155-L156; CHECK L9, L25 |
+| First MVP not represented as the full production specification | MVP §1 L42 |
+| BlueField owns or accesses its disks without a host storage service (constraint 3); M0 stop/go | MVP §1 L48; MVP §21 L1582 |
+| Mixed placement keeps authentication; development keeps ACL/authentication rules and contracts | MVP §3 L227, L230, L232 |
+| Internal roles inherit device admission but keep independent authorization | MVP §3 L280 |
+| Hardened retention and full CP-018 integration are production additions | MVP §7 L517 |
+| Namespace boundaries and rack protection are hard constraints | MVP §12 L848 |
+| Telemetry discovery expiry, no raw-UDP feed, authenticated rack stream | MVP §16 L1151, L1189; MVP §22 L1636; COV §9 L230 |
+| Placement hints advisory; telemetry, plugin and configuration acceptance tests | MVP §18 L1307, L1313, L1315, L1327, L1344, L1348 |
+| Bucket processing plugin class; later packages keep kernel authority | MVP §20 L1444, L1481 |
+| M0 exit needs both BF3 and BF4 development targets | MVP §21 L1570 |
+| Routing diagnostics are opaque and scope-authorized | ADMIN §9.3 L301 |
+| Configuration privacy and scope-neutral templates | ADMIN §5.1 L186, L192; MKT §9 L316, L320; PCFG §4 L91; PCFG §7 L209; COV §5 L141 |
+| Marketplace curation, kernel authority, plugin classes, broker, single authorization engine | MKT §1 L21, L35; MKT §3 L78, L82, L116, L125; MKT §4 L165 |
+| Hook placement, commit-check, ACL-change hooks, range reads, core-only functions | MKT §6 L201, L208, L224, L226, L230, L241 |
+| Derived representations, ingestion activation, manifest narrowing, quarantine, worker RPC | MKT §9 L335, L344, L354, L377, L471, L493; MKT §10 L501, L507 |
+| Build order, card residency, later gates, acceptance 3, 7 and 20 | MKT §11 L592; MKT §16 L712, L720; MKT §17 L743, L747, L760 |
+| Framework APIs, registration authority, inventory leakage, derived outputs, signal limits, storage foundation, retrieval | CPD §1 L35, L37; CPD §2 L72, L74; CPD §3 L105, L141; CPD §4 L178; CPD §5 L187; CPD §7 L288 |
+| Bootstrap credentials host-only; zero-plugin TLS/local authentication | PDE §2 L29 |
+| Distribution rules: authority unchanged, connectors, no re-signing, placement roles | DIST preamble L5; DIST §1 L15; DIST §2 L37; DIST §5 L129-L136 |
+| Least privilege; capabilities to CP-014; development grants; console owner; parent-scope resolution | COV §1 L25; COV §4 L114; COV §5 L136, L144; COV §6 L157 |
+| Ordinary metadata never grants; retrieval filtering; CORS; diagnostics; distinct confidential scopes; recovery; RDMA | COV §6 L172, L174, L180, L181; COV §9 L215, L228; COV §10 L242; FUTURE-FEATURES FF-010 L112-L114 |
+| Confidential profile constraints | CONF §1 L17, L19; CONF §1.2 L46, L52; CONF §5.2 L191; CONF §5.3 L206; CONF §5.4 L223; CONF §5.8 L288; CONF §8 L332; CONF §14 L535, L547, L569 |
+| NVIDIA integration limits (external decisions, NIXL, UROM, adapters, controllers, proxies, acceptance) | NVI §2 L29, L97, L113; NVI §3 L136; NVI §4 L146; NVI §5 L152; NVI §6 L174 |
+| Future plugin contracts: dispatch, step capabilities, candidates, lineage, egress, cache scope, provenance, dataset pins | FPC §2 L30; FPC §3 L50; FPC §4.2 L72-L76; FPC §5 L90-L92; FPC §6 L106 |
+| Raw DB access, management TLS/audit, distinct identity paths, temporary credentials, protected contracts | FUTURE-FEATURES Shared requirements L206; FUTURE-AI-DATA-CENTER-PLAN §3 L48, §8 L117, L123; AI-DATA-FACTORY-FEATURE-GAPS §3.1 L67, §5 L282 |
+| Scoped backup/restore administrator; scoped backup/security and explicit recovery authority | COV §4 L105; COV §2 L53-L54 |
+| Local transport validates scoped capabilities and authenticates the peer service identity (capability MAC keys) | MVP §12 L934; MVP §4 L333 |
+| No requester self-approval; no integration approves its own identity or key release (KMS administration assertion) | MVP §3 L274; NVI §2 NVI-12 L91; MVP §18 L1321 |
+| Recovery tests distinguish no quorum from provider unavailable and external dependency | COV §3 L91 |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial draft |
+| 0.1 | 31 October 2026 | Verification pass (still 0.1, pre-freeze): citations corrected; ID-kind range, prefixes and `ScopedCapabilityId` moved off collisions (OD-AUZ-25); `/v1/auth` spelling, token wire shape and claim bootstrap aligned with SEAM-17 (OD-AUZ-14); §3.22-§3.24 and INV-AUZ-53..60, CT-AUZ-51..58, OD-AUZ-25..26 added for uncovered architecture rules; stage table made explicit about the single fsp01 BF3, its NVMe-oF disk and the BF4 needed for M0 exit |
+| 0.1 | 31 October 2026 | Cross-seam audit fixes (version unchanged, still pre-freeze): CP-018 is linked only in nv-stx-lb and nv-stx-storage and reached from the nv-stx-agent router by `ProductDispatch(Authorization)` (SEAM-01 §3.3, SEAM-17 §3.2), §1, §2 and the §3.18 sequence corrected; `providers/cp-018-authz/` and `providers/authn-reference/` have `seams-owned = []` (SEAM-01 §3.2, §3.8); kernel capability module moved to `kernel::authority::capability` (SEAM-01 §3.5); error fragment renamed `schemas/errors/auz.v1.toml` (SEAM-20 §3.4); OD-AUZ-01 recommends (d), a `CredentialAuthority` in nv-stx-storage beside the CP-019 broker with ring purpose `s3-credential-seal` (requested from SEAM-13) and `derive` over the SEAM-08 metadata adapter channel; `HolderBinding` defined with `instance_generation` and `execution_generation`, verification step 3 rejects a stale holder with `AUZ_STALE_GENERATION`; `ScopedCapabilityId` prefix `cp`→`sk` (TEL `CaptureId`); range note cites SEAM-02 §3.2; `DestinationGrantId` 0x00D8 `gt` kept as the only destination-grant kind, as SEAM-02 §3.2 records, with SEAM-16's egress grant noted as the different `EgressGrantId` 0x0049 `xg`; duplicate `SigningKeyProvider`/`SigningKeyGrant` declarations removed in favour of SEAM-07 §3.6.4 |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: capability DM-CBE struct codes `0x1401` `CapHeader v1`/`0x1402` `CapBody v1` and the AUZ generations as SEAM-02 §3.8 aliases; §3.3 record-placement table naming the SEAM-03 family of every AUZ record; §3.12 guards made namespace-local with `PrincipalMirror`/`TenantMirror`/`SystemMirror` (SEAM-03 OD-MD-24 (a), two-step fenced) and OD-AUZ-06 deferring to OD-MD-07/OD-MD-24; `nv-stx-auth` provides `CredentialAuthority`/`DerivedSigningKey` with no s3 or net edge and `SigningKeyProvider` moves to services/nv-stx-lb; adapter operations named `DeriveSigningKey` (C2 method 4) and `ReadPolicyState` (OD-MD-23); `AuthenticationProvider` is an `nvpv/1` provider process (family `nv-stx.authn.v1`, protobuf, methods 1-7, `authn-provider.v1.proto`, harness in `nv-stx-provider-sdk`); plugin workers and provider processes never receive capability bytes (CapKind 10 held by the broker, handles only); §3.15 verification table with step 3 split (3a `AUZ_CAPABILITY_INVALID`, 3b `AUZ_STALE_GENERATION`) as the order SEAM-08 adopts; new §3.15.1 capability MAC keys (TLS exporter / X25519 + HKDF, `session_key_id` = `cap_key_id`); new §3.20.1 `KmsAdminAssertion`, `Audience::Kms`, roles `system.kms-admin` and `node.kms-officer`, OD-AUZ-27 (shared with OD-KMS-15); `Audience::Dev` and `CredentialKind::EnrollmentClaim` retired; `ActionId = mgmt: + OperationName` (OD-AUZ-09 extended; `node:`/`recovery:` planes retired) and §3.22 prefixes in SEAM-17 form; identity-scoped `/s3-credentials` paths; `namespace.backup-admin` role; audit kinds renamed to SEAM-18 `auz.*`/`s3.access.*`/`mgt.session.*`/`mgt.credential.*` rows (`auz-audit-events.v1.json` dropped); `AUZ_RATE_LIMITED` narrowed (pre-auth is `ADM_PREAUTH_BUDGET`, 429 override) and quorum loss stays `MD_QUORUM_UNAVAILABLE`; local claim via `POST /local/v1/node/claim` on `agent.mgmt.local`, claim consume creates the first node admin, CLI groups and `--local --authority node` per SEAM-17; host-journal payloads `0x8060`/`0x0061`/`0x8012` with `host-journal-auz.v1.cddl`; stale SEAM-04 and SEAM-24 references removed; OD-AUZ-02 drops token MAC keys |
+| 0.1 | 31 October 2026 | Cross-seam adjudication, CP-019 LB adapter on C2: C2 method 4 is SEAM-03's `LookupCredential` everywhere; `CredentialAuthority::derive` takes the access key ID, date and region as plain values; `DerivedSigningKey` is spelled out and fills SEAM-03 `CredentialAnswer`; the §3.8 crate-split rationale now matches SEAM-07 `CredentialRestrictionView`; `ReadPolicyState` is C2 method 8; the `PolicyGuardKey`/`PolicyGuardSet` home follows SEAM-03 OD-MD-25 (a) |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (SEAM-24 backup actions): `namespace.security-admin` lists `mgmt:namespaces.restores.promote` and `mgmt:namespaces.restores.fence_evidence` (`separation_of_duties = true`); `namespace.backup-admin` names its SEAM-24 IDs in SEAM-17 underscore form, including pause of a `required` policy; the OD-AUZ-09 default now states the underscore spelling and that every `mgmt:` ID is generated from the route registry |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (version unchanged, pre-freeze): the `KmsAdminAssertion` signing key is the minter's `svc` leaf (`agent` of the KMS card for node authority, `storage` hosting CP-018 for cluster authority) under the SEAM-13 §3.19.1 signing use `authz-assertion`, with the chain in COSE `x5chain`; there is no separate key purpose or ring. Aligned: the §1 row, the §3.20.1 Form, Signing key and Verification rows, the §5 key-ring row, the §11 SEAM-13 row, the OD-AUZ-27 default and §13 step 5 |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (version unchanged, still pre-freeze): §3.15 allocates `CapKind` `BudgetExtend` = 12 (storage kernel → its in-process CP-019 `InfraCatalog`, value form, bound to tenant, namespace, `grant_id`, `grant_generation`, `fence`) for SEAM-21 `budget.extend` under OD-ADM-09 (b1); the reserved range is now 13-255; §1 flows row, §2 CP-019 row, §3.2 `0x00D6` consumers, §3.15 forms paragraph, §11 SEAM-21 row and §13 step 5 updated; if OD-ADM-09 closes on (a) or (b2), code 12 is marked Retired and never reused |
+| 0.1 | 31 October 2026 | Cross-seam adjudication with SEAM-03 (IdentityMapping key): §3.3 places `IdentityMapping` in namespace `0x07` keyed `(subject_kind, subject_id)` with an `0xFF` SID lookup row, and the external-identity tuple stays only in administrative `0x0C` AccountMapping; §3.14 adds mapping lookups and the SID lifecycle (a SID names one subject per namespace; retired SID rows are never deleted or reused); §6 appends `AUZ_SID_IN_USE`; CT-AUZ-24 extended; §13 item 5 wording |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: C2 `LookupCredential` (method 4) and `ReadPolicyState` (method 8) with plain-value `derive` and SEAM-03 `CredentialAnswer`; guard-key home per OD-MD-25 (a); SEAM-24 backup and restore `mgmt:` IDs in SEAM-17 underscore form; cluster-scope CP-018 evaluation as SCC `ProductDispatch` `internal.auz.evaluate` (header, §1, §3.18, §3.20, §3.20.1, §11; cross-card reach SEAM-17 OD-MGT-19); `KmsAdminAssertion` signed by the minter's `svc` leaf (SEAM-13 §3.19.1); `CapKind::BudgetExtend` = 12; `IdentityMapping` keyed by subject with SID lookup rows and `AUZ_SID_IN_USE` |

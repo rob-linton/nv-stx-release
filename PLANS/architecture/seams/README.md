@@ -1,0 +1,1310 @@
+# nv-stx seam registry
+
+| Field | Value |
+|---|---|
+| What this is | The index of the nv-stx seam documents: which seams exist, who owns them, which nv-stx services and tools take part in each, how they depend on each other, how they change, and which decisions are still open |
+| Date | 31 October 2026 |
+| Seams | 26 (SEAM-01 to SEAM-26), every one at version 0.1, a draft for the M0 freeze |
+| Router skill | [`.claude/skills/nv-stx-seams/SKILL.md`](../../../.claude/skills/nv-stx-seams/SKILL.md) |
+| Open decisions | 618 recorded across the seams: 582 open, 35 closed in draft, 1 retired (section 9; 464 of the open ones decide by M0, 118 later; recounted from every document's §12 after the cross-seam reconciliation, adjudication and convergence of 31 October 2026) |
+| Authority | Each seam document is the contract for its seam. This README summarises them; where it disagrees with a seam document, the seam document wins, and the architecture (`PLANS/architecture/*.md`) wins over both |
+
+## 1 Purpose
+
+A **seam** is a boundary where two components, crates, processes, nodes or teams must agree on a contract:
+database layout, network, data model, on-disk structures, RPC, FFI, configuration and so on. Each seam has
+one document in this folder (`SEAM-NN-<slug>.md`) and one guarding Claude Code skill
+(`.claude/skills/nv-stx-seam-<slug>/SKILL.md`). The router skill `nv-stx-seams` sends work to the right
+seam skills and runs the cross-seam change protocol of section 7.
+
+The seam documents are the **M0 contract drafts**. The architecture says that M0 "freezes the native Rust
+artifact/signature/ABI and console enrollment contracts" (MVP §21 L1566) and delivers the Section 4 extension
+contracts, initial versioned record/RPC/profile schemas and reviewed interface/schema ownership (MVP §21
+L1570). Each document is therefore written to be implemented against: types, fields, byte layouts, key
+encodings, message shapes, state machines and invariants. Each one also says plainly what the architecture
+decided ([ARCH]) and what the seam document proposes ([PROPOSED], section 5).
+
+**Scope: every nv-stx service and tool, not only nv-stx-lb and nv-stx-storage.** The documents cover every
+seam used by:
+
+- the services `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-agent` with its built-in management host,
+  `nv-stx-console` (headless console and PDK console backend) and `nv-stx-verifier` (device verifier and
+  service-admission workers);
+- the extension host (shared code inside nv-stx-lb and nv-stx-storage) and the isolated plugin workers;
+- the tools `nv-stxctl`, `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (`tools/pdk-mcp/`).
+
+The seam documents also define these other nv-stx-named runtime units, and the matrix in section 2 gives
+each of them its own row:
+
+- the root oneshots `nv-stx-helper` and `nv-stx-updater`, built from `services/nv-stx-agent` (SEAM-19 §3.2,
+  §3.6);
+- the provider processes `nv-stx-provider@cp-023` (administration and billing), `@cp-020` (rack telemetry),
+  `@cp-005` (backup), `@cp-006` (telemetry export), the authentication providers (`providers/authn-reference/`)
+  and the NVIDIA adapters `nv-stx-provider@nvi-*` (SEAM-16 §3.19, SEAM-19 §3.2, SEAM-26);
+- the units that run third-party binaries under nv-stx supervision: `nv-stx-frontend` (HAProxy on a
+  qualified BlueField), `nv-stx-tikv` and `nv-stx-pd` (SEAM-19 §3.2);
+- the build and evidence tooling: `cargo xtask`, the off-card builder and `nv-stx-scenarios` (SEAM-01 §3.21).
+
+The names `nv-stx-console` and `nv-stx-verifier` are a [PROPOSED] decision, named by product owner 31 Oct 2026.
+The product owner confirmed both names on that date, so they are fixed for the seam documents. They are still
+not [ARCH]: the architecture describes those functions but does not name them. The unit names `nv-stx-helper`,
+`nv-stx-updater`, `nv-stx-provider@<cp>`, `nv-stx-frontend`, `nv-stx-tikv` and `nv-stx-pd` come from the
+SEAM-19 §3.2 process catalogue, not from the architecture.
+
+How to use this folder:
+
+1. Find the seams your work touches with the router skill `nv-stx-seams`, or with the matrix (section 2) and
+   the registry (section 3).
+2. Load each seam's guarding skill, then read the sections of the seam document it points you to.
+3. Change the contract only through the change protocol in section 7.
+
+## 2 Services and tools to seams
+
+Rows are nv-stx services, tools and units; columns are seams. A cell says what that component does with that
+seam. The matrix summarises each document's header row "nv-stx services and tools involved" and its §2
+"Parties and responsibilities" table. For the exact duties, read §2 of the seam document.
+
+| Mark | Meaning |
+|---|---|
+| **P** | Produces: owns or serves the contract, writes its records or bytes, implements its trait, or supplies its inputs |
+| **C** | Consumes: calls it, reads its records, or relies on its rules (including through the management API) |
+| **E** | Enforces: checks the seam's invariants at its own boundary (guards, gates, budgets, rejections) |
+| **G** | Gates through its own seam only: for example the verifier admitting the identities that this seam's parties use |
+| **D** | Distributes only: carries the seam's packages, manifests or signed desired state, with no runtime role |
+| **X** | Barred: the seam names it only to forbid a role ("must never ...") |
+| · | Not a party |
+
+| Service, tool or unit | 01 WS | 02 DM | 03 MD | 04 PF | 05 IO | 06 LK | 07 S3 | 08 RPC | 09 TR | 10 FFI | 11 TOP | 12 NET | 13 ID | 14 AUZ | 15 KEY | 16 EXT | 17 MGT | 18 TEL | 19 DEP | 20 ERR | 21 ADM | 22 KMS | 23 CON | 24 BAK | 25 BIL | 26 NVP |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| `nv-stx-lb` | C | CE | C | X | CE | CE | PE | PE | PE | C | CE | PE | CE | PE | C | CE | C | P | C | PE | E | C | C | C | P | C |
+| `nv-stx-storage` (kernel, CP-019 broker, CP-014 store, in-process trusted providers) | C | PE | PE | PE | PE | PE | CE | PE | PE | C | PE | PE | CE | PE | CE | PE | C | PE | C | PE | PE | C | C | PE | P | CE |
+| `nv-stx-kms` | C | CE | X | X | C | E | X | X | X | C¹ | C | PE | CE | C | PE | C | C | P | C | P | E | PE | C | P | X | C |
+| `nv-stx-agent` with built-in management host | C | PC | C | C | C | P | P | C³ | CE | E | P | PE | PE | PE | C | PE | PE | PE | PE | PE | E | C | PE | P | C | PE |
+| `nv-stx-helper`, `nv-stx-updater` (root oneshots) | C | · | · | P | · | · | · | · | · | · | · | · | · | · | · | · | C | P | P | · | · | · | C | · | · | E |
+| `nv-stx-console` ([PROPOSED] decision, named by product owner 31 Oct 2026) | C | C | X | D | D | D | D | D | D | D | C | P | P | PE | D | D | PC | P | C | P | E | D | PE | D | X | D |
+| `nv-stx-verifier` ([PROPOSED] decision, named by product owner 31 Oct 2026) | C | PC | G | G | G | G | G | G | G | X | G | P | PE | G | G | G | PC | P | C | P | E | G | G | G | X | E |
+| Extension host (`nv-stx-extension` in lb/storage) | C | C | C | C | CE | C | CE | C | C | C | C | E | C | E | C | PE | C | PE | C | PE | E | · | C | C | P | E |
+| Isolated plugin workers (`plugins/*`) | C | C | C | X | C | C | C | X | C | X | X | X | X | C | X | C | C | P | C | P | C | X | C | X | X | X |
+| `nv-stx-provider@cp-023` (administration, billing) | C | PC | C | · | C | · | · | X³ | · | · | P | P | C | P | · | C | P | PC | C | P | P | C | P | · | PE | P |
+| `nv-stx-provider@cp-020` (rack telemetry) | C | C | · | · | · | · | · | · | C | · | C | P | C | · | · | C | C | P | C | P | E | · | · | · | X | C |
+| `nv-stx-provider@cp-005` (backup) | C | C | C | C | C | C | · | · | C | · | · | C | C | · | C | C | C | P | C | P | C | C | · | P | · | · |
+| `nv-stx-provider@cp-006` (telemetry export) | C | C | C | · | · | · | · | · | · | · | · | C | C | · | · | C | · | PC | C | P | · | · | · | · | · | C |
+| Authentication provider processes (`providers/authn-reference/`) | C | C | · | · | · | · | · | · | · | · | · | C | C | P | · | C | C | · | C | P | · | · | · | · | · | · |
+| `nv-stx-provider@nvi-*` (NVIDIA adapters) | C | C | · | · | · | P | · | · | · | C² | P | · | C | P | · | C | · | P | C | P | · | X | · | · | X | P |
+| `nv-stxctl` | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C |
+| `nv-stx-plugin` | C | C | C | C | C | C | C | C | C | E | C | C | C | C | C | PE | C | C | P | C | C | C | C | C | C | C |
+| `nv-stx-pdk-mcp` (`tools/pdk-mcp/`) | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C | C |
+| `cargo xtask`, off-card builder, `nv-stx-scenarios` | PE | · | · | · | · | · | · | · | · | P | · | · | · | · | · | · | E | · | P | · | · | · | · | · | · | · |
+| `nv-stx-frontend` (HAProxy unit, third-party binary) | · | X | X | · | X | X | C | X | C | · | C | C | C | X | X | · | C | X | C | C | X | X | X | C | X | C |
+| `nv-stx-tikv`, `nv-stx-pd` (third-party binaries) | · | · | P | · | · | · | · | · | · | · | C | C | C | · | X | · | X | P | C | P | · | X | X | C | · | C |
+
+Notes:
+
+- ¹ `nv-stx-kms` may use DOCA AES-GCM/SHA/PKA through the shim only after qualification. It does not in M1
+  (OD-FFI-12).
+- ² An NVIDIA adapter provider may depend on `nv-stx-nvidia` only once it is listed in `[native-providers]`
+  (SEAM-01 §3.3, §13). The node agent itself never links vendor libraries (SEAM-26).
+- ³ SEAM-08 §2 names nv-stx-agent and `nv-stx-provider@cp-023` as CP-019 broker clients that are not parties
+  to `nvrpc/1` under OD-RPC-18's recommended default (b): they reach the broker over SEAM-12's
+  `storage.broker.local` (0x0026, OD-NET-23) with SEAM-03's broker protocol (OD-MD-09), and service 5 `BROKER`
+  stays reserved and unused. The agent's role on SEAM-08 is the supervisor and configuration source (drain over
+  the SEAM-19 §3.7 channel, OD-RPC-13).
+- In the `nv-stx-frontend` and `nv-stx-tikv`/`nv-stx-pd` rows, a §2 row for HAProxy or TiKV/PD that only forbids a
+  role is shown as X. A §2 row that only says TiKV/PD stores the seam's records behind CP-019 is shown as ·,
+  because that role belongs to SEAM-03 (the MD column).
+- SEAM-22's §2 party "Extension host, CP-022 adapters" is the custody provider set inside nv-stx-kms. It is part
+  of the `nv-stx-kms` row; the extension host row covers only the host in nv-stx-lb and nv-stx-storage.
+- `nv-stx-storage` and `nv-stx-lb` host the trusted in-process providers, so the providers' roles appear in
+  those rows. For example, CP-019 and CP-014 are in the storage row, and CP-021, CP-018 and CP-015 are in the
+  lb row. Only process-mode providers have rows of their own.
+- The extension host is shared code inside `nv-stx-lb` (feature `gate` only, OD-EXT-04) and
+  `nv-stx-storage`. It never runs inside `nv-stx-agent` (SEAM-01 INV-WS-33).
+- Claude Code's `/nv-dev-*` commands and `nv-stx-dev-*` skills consume SEAM-17 discovery and `/dev/v1`, and
+  SEAM-23 enrollment approval, as clients. They are not nv-stx components and have no row.
+- Other third parties (S3 clients, NVIDIA DOCA/NIXL/cuObject libraries, external HSM/KMS, identity providers,
+  telemetry and backup destinations) appear in each document's §2 and are not repeated here.
+
+## 3 Registry
+
+Version and status are the header fields of each seam document. "Open decisions" counts the OD rows in the
+document's §12: the total, and how many of them are still open. The rest were closed in the draft by the
+cross-seam audit or the cross-seam reconciliation of 31 October 2026 and need only confirmation at the M0
+freeze, or are marked "Retired". In "Owning crates", an *implementing* service or provider implements the seam
+but owns no seam (SEAM-01 §3.2, §3.8). "Main schemas" abridges the header row "Machine-readable schemas"; a file
+another seam owns, or only contributes rows to, is listed under its owner. All schemas are still to be created.
+
+| ID | Title | Owning crates | Main schemas (header "Machine-readable schemas") | Main consumers | Guarding skill | Version | Status | Open decisions |
+|---|---|---|---|---|---|---|---|---|
+| [SEAM-01](SEAM-01-workspace-crates.md) (WS) | Rust workspace and crate boundaries | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask`; conventions of `crates/nv-stx-testkit`, `tests/scenarios`, `tests/benchmarks`; `fuzz/` and `plugins/` nested-workspace roots (layout only); `evidence/` | `schemas/workspace/`, `schemas/evidence/` | Every crate, service and tool (manifests, lints, layering, evidence); SEAM-19 packaging (build records) | [`nv-stx-seam-workspace-crates`](../../../.claude/skills/nv-stx-seam-workspace-crates/SKILL.md) | 0.1 | Draft for M0 freeze | 20 (20 open) |
+| [SEAM-02](SEAM-02-domain-model.md) (DM) | Domain identities and core data model | `nv-stx-types` | `schemas/records/dm/`, `schemas/openapi/components/dm.v1.json` | Every crate; kernel mints IDs and `RequestContext`; nv-stx-lb, nv-stx-storage, nv-stx-kms, nv-stx-agent, nv-stx-console, nv-stx-verifier | [`nv-stx-seam-domain-model`](../../../.claude/skills/nv-stx-seam-domain-model/SKILL.md) | 0.1 | Draft for M0 freeze | 21 (20 open) |
+| [SEAM-03](SEAM-03-metadata-store.md) (MD) | Metadata database (TiKV/PD) and MetadataAuthority | `nv-stx-metadata`; implementing: `providers/cp-019-tikv-metadata` | `schemas/records/md/`, `schemas/rpc/md-lb-adapter.v1.proto`, `schemas/errors/md.v1.toml` | nv-stx-storage kernel; nv-stx-lb (adapter); nv-stx-agent routes and CP-023 (broker reached through `storage.broker.local` with SEAM-03's broker protocol, OD-NET-23, OD-MD-09; not `nvrpc/1`, OD-RPC-18 (b)); extension host (`ScopedCatalog`); CP-005, CP-006 outbox consumers | [`nv-stx-seam-metadata-store`](../../../.claude/skills/nv-stx-seam-metadata-store/SKILL.md) | 0.1 | Draft for M0 freeze | 26 (24 open) |
+| [SEAM-04](SEAM-04-persistence-format.md) (PF) | On-disk XFS layout, record framing and EncodedStore | `nv-stx-format`, `nv-stx-encoded-store`; implementing: `providers/cp-014-xfs-store` | `schemas/formats/pf-*`, `schemas/formats/fixtures/pf/`, `schemas/records/pf-durability-receipt.v1.toml` | nv-stx-storage kernel and CP-009..CP-017 providers; nv-stx-agent (pools); CP-005; MD (locators, manifest pages) | [`nv-stx-seam-persistence-format`](../../../.claude/skills/nv-stx-seam-persistence-format/SKILL.md) | 0.1 | Draft for M0 freeze | 21 (19 open, 1 retired) |
+| [SEAM-05](SEAM-05-object-io-protocol.md) (IO) | Durable write, read and publication protocol | `nv-stx-object-io`; kernel modules `publication`, `protection::pins`, `authority::capability` (tagged) | `schemas/records/io-*`, `schemas/records/fixtures/io/`, `schemas/rpc/io-capability.v0.1.schema.json`, `schemas/errors/io.v1.toml` | nv-stx-storage; nv-stx-lb (permits, relay); extension host (hooks, receipts); nv-stx-agent (status views); CP-023 and CP-005 (outbox) | [`nv-stx-seam-object-io-protocol`](../../../.claude/skills/nv-stx-seam-object-io-protocol/SKILL.md) | 0.1 | Draft for M0 freeze | 23 (19 open) |
+| [SEAM-06](SEAM-06-locking-fencing.md) (LK) | Global writer locks, Object Lock/retention and fencing | `nv-stx-locks` (kernel guard call sites tagged SEAM-06) | `schemas/records/lk/`, `schemas/formats/lk/`, `schemas/openapi/lk-*.json`, `schemas/errors/lk.v1.toml` | nv-stx-storage kernel; nv-stx-lb (token header, trusted time); nv-stx-agent (lock routes); CP-021; nv-stx-kms (retention clearance) | [`nv-stx-seam-locking-fencing`](../../../.claude/skills/nv-stx-seam-locking-fencing/SKILL.md) | 0.1 | Draft for M0 freeze | 24 (24 open) |
+| [SEAM-07](SEAM-07-s3-api.md) (S3) | External S3 protocol surface | `nv-stx-s3`; implementing: `providers/cp-021-s3` | `schemas/s3/`, `schemas/errors/s3-error-codes.v1.json`, `schemas/errors/s3.v1.toml` | nv-stx-lb (CP-021); nv-stx-storage (object I/O); nv-stx-agent (capabilities, endpoints, credentials); HAProxy; S3 clients | [`nv-stx-seam-s3-api`](../../../.claude/skills/nv-stx-seam-s3-api/SKILL.md) | 0.1 | Draft for M0 freeze | 30 (30 open) |
+| [SEAM-08](SEAM-08-lb-storage-rpc.md) (RPC) | nv-stx-lb to nv-stx-storage control RPC | `nv-stx-rpc` (route engine in `services/nv-stx-lb/src/route` gated) | `schemas/rpc/v1/` (including the TR-carrying messages in `exec.proto`), `schemas/rpc/features.toml`, `schemas/errors/rpc.v1.toml`, `schemas/errors/rpc-status.toml`, `schemas/config/rpc.v1.schema.json` | nv-stx-lb (client); nv-stx-storage (server, peer protection); `nv-stx-transport`, kernel, `nv-stx-object-io`; not nv-stx-agent or CP-023, which reach the CP-019 broker over `storage.broker.local` (OD-RPC-18 default (b)) | [`nv-stx-seam-lb-storage-rpc`](../../../.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md) | 0.1 | Draft for M0 freeze | 19 (16 open) |
+| [SEAM-09](SEAM-09-data-transport.md) (TR) | Payload transport and typed buffers | `nv-stx-transport`; kernel `resources::buffers` (co-owner); implementing: `providers/cp-015-nvidia-transport` | `schemas/formats/transport-window-header.v1.md`, `schemas/formats/payload-channel-bind.v1.md`, `schemas/config/transport-profile.v1.schema.json`, `schemas/errors/tr.v1.toml`; no `schemas/rpc/` files (OD-TR-17) | nv-stx-lb, nv-stx-storage, kernel buffer broker; extension host native profiles; CP-020 transfer counters; CP-005 encoded fetch | [`nv-stx-seam-data-transport`](../../../.claude/skills/nv-stx-seam-data-transport/SKILL.md) | 0.1 | Draft for M0 freeze | 18 (18 open) |
+| [SEAM-10](SEAM-10-native-ffi.md) (FFI) | NVIDIA native adapter C ABI | `native/nvidia-shim`, `nv-stx-nvidia-sys`, `nv-stx-nvidia` | `schemas/ffi/` (except `ext-provider-abi*`), `schemas/errors/nvstx-shim-status.v1.json`, `schemas/errors/ffi.v1.toml` | CP-015, CP-010, CP-011, CP-012 inside nv-stx-storage and nv-stx-lb; nv-stx-kms optional after qualification | [`nv-stx-seam-native-ffi`](../../../.claude/skills/nv-stx-seam-native-ffi/SKILL.md) | 0.1 | Draft for M0 freeze | 20 (19 open) |
+| [SEAM-11](SEAM-11-cluster-topology.md) (TOP) | Membership, inventory, rack topology and placement hints | `nv-stx-topology`; implementing: `providers/cp-013-placement` | `schemas/records/top/`, `schemas/config/topology.v1.schema.json`, `schemas/errors/top.v1.toml` | nv-stx-agent (inventory, desired state); nv-stx-lb (routing, placement cache); nv-stx-storage (load, placement guard); CP-023 cluster routes; nv-stx-console (rollout groups); nv-stx-kms (member placement) | [`nv-stx-seam-cluster-topology`](../../../.claude/skills/nv-stx-seam-cluster-topology/SKILL.md) | 0.1 | Draft for M0 freeze | 25 (25 open) |
+| [SEAM-12](SEAM-12-network-topology.md) (NET) | Networks, listeners, ports and endpoints | `nv-stx-net` | `schemas/config/net-*`, `haproxy-frontend.v1`, `firewall-expectations.v1` and their fixtures, `schemas/records/endpoint.v1.proto`, `schemas/records/ingress-group.v1.proto`, `schemas/errors/net.v1.toml` | Every service that binds or dials; nv-stx-agent (activation binder, HAProxy reconciler); HAProxy; provider processes; nv-stxctl | [`nv-stx-seam-network-topology`](../../../.claude/skills/nv-stx-seam-network-topology/SKILL.md) | 0.1 | Draft for M0 freeze | 23 (20 open) |
+| [SEAM-13](SEAM-13-service-identity.md) (ID) | Service identity, mTLS, device attestation and admission | `nv-stx-identity`; implementing: `services/nv-stx-verifier` | `schemas/records/id/`, `schemas/rpc/id/`, `schemas/config/identity.v1.schema.json`, `schemas/errors/id.v1.toml` | nv-stx-verifier (owner of decisions); nv-stx-agent (activation, evidence, CSR relay); nv-stx-lb, nv-stx-storage, nv-stx-kms (mTLS, admission checks); nv-stx-console; provider processes; TiKV/PD | [`nv-stx-seam-service-identity`](../../../.claude/skills/nv-stx-seam-service-identity/SKILL.md) | 0.1 | Draft for M0 freeze | 23 (23 open) |
+| [SEAM-14](SEAM-14-authn-authz.md) (AUZ) | Authentication, principals and authorization | `nv-stx-auth`; kernel `authority` modules (co-owner); implementing: `providers/cp-018-authz`, `providers/authn-reference` | `schemas/records/auz/`, `schemas/rpc/auz/`, `schemas/openapi/components/auz.v1.json`, `schemas/errors/auz.v1.toml`, `schemas/telemetry/auz-audit-details.v1.json` | nv-stx-lb (SigV4, `SigningKeyProvider`, CP-018); nv-stx-storage (capability recheck, `CredentialAuthority`); nv-stx-agent (auth broker); nv-stx-console (own broker); nv-stx-kms (`KmsAdminAssertion`); CP-023 (RBAC); extension broker | [`nv-stx-seam-authn-authz`](../../../.claude/skills/nv-stx-seam-authn-authz/SKILL.md) | 0.1 | Draft for M0 freeze | 27 (27 open) |
+| [SEAM-15](SEAM-15-key-provider.md) (KEY) | KeyProvider and nv-stx-kms client | `nv-stx-kms-proto`, `nv-stx-kms-client` (kernel `keys` module tagged) | `schemas/rpc/kms/` (except `v1/admin.proto`, `v1/peer.proto`, `peer-features.toml`), `schemas/records/key/`, `schemas/config/kms-client.v1.schema.json`, `schemas/errors/key.v1.toml`, `schemas/errors/key-status.v1.toml` | nv-stx-storage (main client, kernel `keys`); nv-stx-lb (configured ingress purposes only); nv-stx-kms (server side); nv-stx-agent (descriptor and status only, never a `nvkms/1` client, OD-KEY-19); trusted providers via typed handles | [`nv-stx-seam-key-provider`](../../../.claude/skills/nv-stx-seam-key-provider/SKILL.md) | 0.1 | Draft for M0 freeze | 22 (19 open) |
+| [SEAM-16](SEAM-16-plugin-extension.md) (EXT) | Extension host, hooks, providers and packages | `nv-stx-extension-api`, `nv-stx-extension`, `nv-stx-provider-sdk`, `nv-stx-plugin-sdk`, `-sdk-rt`, `-sdk-macros`, `nv-stx-package` (extension sections, co-owned with DEP), conditional `nv-stx-provider-abi`; kernel modules `authority::providers`, `publication::release`, `resources::lineage` (tagged); shared enums in `nv-stx-types::processing` (OD-EXT-02) | `schemas/records/ext-*`, `schemas/records/fixtures/ext/`, `schemas/rpc/ext-worker/`, `schemas/rpc/ext-provider/`, `schemas/ffi/ext-provider-abi.v1.h`, `schemas/errors/ext.v1.toml` | nv-stx-storage (host); nv-stx-lb (`gate` feature); nv-stx-agent (package lifecycle); nv-stx-kms (CP-022); plugin workers; provider processes; nv-stx-plugin | [`nv-stx-seam-plugin-extension`](../../../.claude/skills/nv-stx-seam-plugin-extension/SKILL.md) | 0.1 | Draft for M0 freeze | 29 (28 open) |
+| [SEAM-17](SEAM-17-management-api.md) (MGT) | Management API, CLI and console channel | `nv-stx-mgmt-api`; `services/nv-stx-agent/src/mgmt`; `tools/nv-stxctl` | `schemas/openapi/` management, dev, route-registry, coverage, capabilities and readiness files, `schemas/config/pcfg/`, `schemas/rpc/mgmt/`, `schemas/records/mgmt/`, `schemas/errors/mgt.v1.toml` | nv-stxctl; nv-stx-console; nv-stx-plugin and nv-stx-pdk-mcp (`/dev/v1`); CP-023 and other dispatched providers; nv-stx-lb, nv-stx-storage, nv-stx-kms (supervisor channel); HAProxy (readiness) | [`nv-stx-seam-management-api`](../../../.claude/skills/nv-stx-seam-management-api/SKILL.md) | 0.1 | Draft for M0 freeze | 36 (31 open) |
+| [SEAM-18](SEAM-18-telemetry-audit.md) (TEL) | Logs, audit, metrics, traces and rack telemetry | `nv-stx-telemetry`; kernel `resources::audit` (co-owner); implementing: `providers/cp-006-telemetry-export`, `providers/cp-020-rack-telemetry` | `schemas/telemetry/` (including the shared `metrics.v1.yaml` and `audit-kinds.v1.yaml`, whose rows carry `owner_seam`), `schemas/errors/tel.v1.toml` | Every service and provider (emitters); nv-stx-agent (journal, routes, SSE); CP-006 export; CP-020 rack streams; nv-stxctl and PDK tools (queries) | [`nv-stx-seam-telemetry-audit`](../../../.claude/skills/nv-stx-seam-telemetry-audit/SKILL.md) | 0.1 | Draft for M0 freeze | 21 (21 open) |
+| [SEAM-19](SEAM-19-deployment-runtime.md) (DEP) | Process model, packaging, configuration and on-card layout | `nv-stx-config` (including `devmode::NodeMode` and the readiness record types, SEAM-11 OD-TOP-25 (a)), `nv-stx-runtime`, `nv-stx-package` (co-owned with EXT); agent modules `journal`, `devmode`, `lifecycle`, `supervisor`, `footprint`, `upgrade`, `hardening`, `bom`; `nv-stx-helper`; `packaging/`. `ArtifactDigest` is declared in `nv-stx-types` (SEAM-02 §3.7b; DEP semantics) and re-exported by `nv-stx-package` | `schemas/config/` bootstrap, effective-config, preset, supervision, helper-request and platform-bom files, `schemas/formats/` artifact, trust-policy and host-journal files, `schemas/records/dep/`, `schemas/errors/dep.v1.toml` | Every supervised process and unit; nv-stx-helper and nv-stx-updater; `cargo xtask dist`; `nv-stx-plugin pack`; nv-stxctl (mode and status) | [`nv-stx-seam-deployment-runtime`](../../../.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md) | 0.1 | Draft for M0 freeze | 29 (28 open) |
+| [SEAM-20](SEAM-20-errors-retries.md) (ERR) | Error taxonomy, retries and idempotency | `nv-stx-errors` | `schemas/errors/` (the taxonomy files; each seam's `<code>.v1.toml` fragment is co-owned with that seam) | Every crate and tool; CP-021 renders S3 errors; nv-stx-agent problem documents; nv-stxctl exit codes; CP-019 and CP-015 error classification | [`nv-stx-seam-errors-retries`](../../../.claude/skills/nv-stx-seam-errors-retries/SKILL.md) | 0.1 | Draft for M0 freeze | 19 (17 open) |
+| [SEAM-21](SEAM-21-admission-quotas.md) (ADM) | Admission, quotas, fairness and backpressure | `nv-stx-admission`; kernel `resources::admission` (co-owner) | `schemas/records/adm/`, `schemas/config/admission.v1.schema.json`, `schemas/openapi/fragments/limits-usage.v1.yaml`, `schemas/errors/adm.v1.toml` | nv-stx-lb (pre-auth, rate, credits); nv-stx-storage kernel (reservations, escrow); nv-stx-agent and CP-023 (`/limits`, `/usage`); nv-stx-kms, nv-stx-console, nv-stx-verifier (bounded queues) | [`nv-stx-seam-admission-quotas`](../../../.claude/skills/nv-stx-seam-admission-quotas/SKILL.md) | 0.1 | Draft for M0 freeze | 22 (22 open) |
+| [SEAM-22](SEAM-22-kms-service.md) (KMS) | nv-stx-kms key authority, state and recovery | `nv-stx-kms-core`; `nv-stx-kms-proto::admin`; implementing: `services/nv-stx-kms`, `providers/cp-022-kms-adapters` | `schemas/records/kms/`, `schemas/rpc/kms/v1/admin.proto`, `schemas/rpc/kms/v1/peer.proto`, `schemas/rpc/kms/peer-features.toml`, `schemas/config/kms-service.v1.schema.json`, `schemas/errors/kms.v1.toml`, `schemas/telemetry/kms-audit-details.v1.json` | nv-stx-storage and nv-stx-lb through KEY; nv-stx-agent (SCC relay, routes); nv-stx-verifier (member admission); CP-023 (cluster key routes); nv-stxctl (`kms`, `keys`) | [`nv-stx-seam-kms-service`](../../../.claude/skills/nv-stx-seam-kms-service/SKILL.md) | 0.1 | Draft for M0 freeze | 24 (21 open) |
+| [SEAM-23](SEAM-23-console-distribution.md) (CON) | Console registry, enrollment channel and package distribution | `nv-stx-console-proto`; implementing: `services/nv-stx-console`, `services/nv-stx-agent/src/console`, `tools/nv-stxctl/src/console` | `schemas/rpc/console/`, `schemas/records/con/`, `schemas/openapi/nv-stx-console.v1.openapi.json`, `schemas/config/console.v1.schema.json`, `schemas/errors/con.v1.toml` | nv-stx-agent (card end of the channel); nv-stx-updater; nv-stxctl (`console`); nv-stx-plugin and nv-stx-pdk-mcp (PDK console) | [`nv-stx-seam-console-distribution`](../../../.claude/skills/nv-stx-seam-console-distribution/SKILL.md) | 0.1 | Draft for M0 freeze | 28 (28 open) |
+| [SEAM-24](SEAM-24-backup-recovery.md) (BAK) | Backup, PITR, restore and namespace export | `nv-stx-backup`; kernel `protection::recovery` call sites; implementing: `providers/cp-005-backup` | `schemas/rpc/bak/`, `schemas/records/bak/`, `schemas/formats/bak/`, `schemas/config/bak/`, `schemas/openapi/bak-*.json`, `schemas/errors/bak.v1.toml` | nv-stx-storage kernel `protection`; CP-005 process; nv-stx-agent (backup and restore routes); nv-stx-kms (backup-wrap); nv-stx-verifier (restore targets); nv-stx-lb (backpressure, epochs) | [`nv-stx-seam-backup-recovery`](../../../.claude/skills/nv-stx-seam-backup-recovery/SKILL.md) | 0.1 | Draft for M0 freeze | 24 (21 open) |
+| [SEAM-25](SEAM-25-billing-metering.md) (BIL) | Billing, metering and rating ledger (CP-023) | `nv-stx-billing`; implementing: `providers/cp-023-admin/src/billing` | `schemas/records/bil/`, `schemas/errors/bil.v1.toml` | CP-023 (billing domain); nv-stx-storage kernel (evidence); nv-stx-lb (request and byte counters); extension broker (plugin-work counters); nv-stx-agent (routing) | [`nv-stx-seam-billing-metering`](../../../.claude/skills/nv-stx-seam-billing-metering/SKILL.md) | 0.1 | Draft for M0 freeze | 24 (22 open) |
+| [SEAM-26](SEAM-26-nvidia-platform.md) (NVP) | NVIDIA platform software integration and resource ownership | `nv-stx-platform`; `services/nv-stx-agent/src/platform`; implementing: `providers/nvi-NN-<name>`. The shared types `ResourceOwnerRef` and `ClockQualityObservation` are declared in `nv-stx-types` (SEAM-02 §3.7a; OD-NVP-19 (b) = OD-WS-20 (b)) | `schemas/records/nvp/`, `schemas/rpc/nvp/`, `schemas/formats/nvp/`, `schemas/openapi/nvp-*.json`, `schemas/errors/nvp.v1.toml` | nv-stx-agent (ownership registry, adapter supervision); `nv-stx-provider@nvi-*`; nv-stx-helper/updater; nv-stx-storage (CP-014/CP-015 claims, trusted time); nv-stx-lb; nv-stx-kms; nv-stx-verifier; CP-006, CP-020, CP-023; L0-L2 crates (`nv-stx-net`, `-transport`, `-locks`, `-config`) through the `nv-stx-types` declarations | [`nv-stx-seam-nvidia-platform`](../../../.claude/skills/nv-stx-seam-nvidia-platform/SKILL.md) | 0.1 | Draft for M0 freeze | 20 (20 open) |
+
+A machine-readable mirror of this table is proposed as `schemas/workspace/seam-catalogue.toml` (SEAM-01
+§3.8), checked by `cargo xtask check-seams` (SEAM-01 §3.21). Neither exists yet. When they do, the catalogue,
+this table and each document's header must agree.
+
+## 4 Seam dependency graph
+
+An arrow `A --> B` means "A relies on B's contract": A uses B's types, records, calls or rules. The edges come
+from each document's §11 "Related seams" table. Two simplifications keep the graph readable:
+
+- Most §11 tables list nearly every other seam. The graph keeps only the direct dependencies that the
+  relationship column describes.
+- Edges into the six cross-cutting seams are omitted. Every seam depends on WS (crate placement, lints,
+  evidence), DM (identities and `RequestContext`) and ERR (error codes and retries). Every runtime seam also
+  reports through TEL, is deployed and configured through DEP, and exposes its operator surface through MGT.
+  The graph keeps only the specific edges: CON relies on MGT routes and DEP artifacts, MGT on DEP's journal and
+  supervisor channel, and NVP on DEP's process model. Edges out of TEL and MGT are shown.
+
+Many contract relationships run both ways (for example, MD stores PF bytes while PF keeps its inventory in
+MD). The graph shows the dominant direction only. It is not the crate DAG: the compile-time layering is
+SEAM-01 §3.3, which `cargo xtask check-layers` keeps acyclic.
+
+**The graph has no cycles.** It was rechecked on 31 October 2026 after the cross-seam reconciliation: all 75
+edges are still backed by a row in the source seam's §11 "Related seams" table, and a depth-first search finds
+no cycle. Keep it that way. If a new §11 relationship would close a cycle, the edge is not a dominant direction:
+record the relationship in both §11 tables and leave it out of the graph, or, if the two seams genuinely depend
+on each other's contracts, record an open decision in the owning seam to break the loop.
+
+```mermaid
+flowchart LR
+  subgraph foundation["Foundation: every seam depends on these (edges omitted)"]
+    S01["SEAM-01 WS<br/>workspace-crates"]
+    S02["SEAM-02 DM<br/>domain-model"]
+    S20["SEAM-20 ERR<br/>errors-retries"]
+  end
+  subgraph operations["Operations: every runtime seam reports, deploys and is managed through these"]
+    S18["SEAM-18 TEL<br/>telemetry-audit"]
+    S19["SEAM-19 DEP<br/>deployment-runtime"]
+    S17["SEAM-17 MGT<br/>management-api"]
+  end
+  S03["SEAM-03 MD<br/>metadata-store"]
+  S04["SEAM-04 PF<br/>persistence-format"]
+  S05["SEAM-05 IO<br/>object-io-protocol"]
+  S06["SEAM-06 LK<br/>locking-fencing"]
+  S07["SEAM-07 S3<br/>s3-api"]
+  S08["SEAM-08 RPC<br/>lb-storage-rpc"]
+  S09["SEAM-09 TR<br/>data-transport"]
+  S10["SEAM-10 FFI<br/>native-ffi"]
+  S11["SEAM-11 TOP<br/>cluster-topology"]
+  S12["SEAM-12 NET<br/>network-topology"]
+  S13["SEAM-13 ID<br/>service-identity"]
+  S14["SEAM-14 AUZ<br/>authn-authz"]
+  S15["SEAM-15 KEY<br/>key-provider"]
+  S16["SEAM-16 EXT<br/>plugin-extension"]
+  S21["SEAM-21 ADM<br/>admission-quotas"]
+  S22["SEAM-22 KMS<br/>kms-service"]
+  S23["SEAM-23 CON<br/>console-distribution"]
+  S24["SEAM-24 BAK<br/>backup-recovery"]
+  S25["SEAM-25 BIL<br/>billing-metering"]
+  S26["SEAM-26 NVP<br/>nvidia-platform"]
+  S04 --> S03
+  S04 --> S09
+  S04 --> S10
+  S04 --> S15
+  S04 --> S11
+  S04 --> S26
+  S05 --> S03
+  S05 --> S04
+  S05 --> S06
+  S05 --> S07
+  S05 --> S08
+  S05 --> S09
+  S05 --> S14
+  S05 --> S15
+  S05 --> S16
+  S05 --> S21
+  S05 --> S11
+  S06 --> S03
+  S06 --> S26
+  S07 --> S14
+  S07 --> S06
+  S07 --> S12
+  S07 --> S09
+  S07 --> S13
+  S08 --> S07
+  S08 --> S09
+  S08 --> S13
+  S08 --> S14
+  S08 --> S11
+  S08 --> S21
+  S09 --> S10
+  S09 --> S13
+  S09 --> S12
+  S09 --> S26
+  S11 --> S03
+  S11 --> S13
+  S11 --> S12
+  S11 --> S26
+  S12 --> S03
+  S12 --> S26
+  S13 --> S12
+  S13 --> S26
+  S14 --> S03
+  S14 --> S13
+  S14 --> S26
+  S15 --> S13
+  S16 --> S04
+  S16 --> S09
+  S16 --> S14
+  S16 --> S11
+  S16 --> S03
+  S16 --> S10
+  S16 --> S15
+  S17 --> S14
+  S17 --> S13
+  S17 --> S19
+  S18 --> S03
+  S21 --> S11
+  S21 --> S03
+  S22 --> S15
+  S22 --> S13
+  S23 --> S17
+  S23 --> S13
+  S23 --> S19
+  S24 --> S03
+  S24 --> S06
+  S24 --> S16
+  S24 --> S04
+  S24 --> S05
+  S24 --> S15
+  S25 --> S03
+  S25 --> S05
+  S25 --> S21
+  S25 --> S16
+  S26 --> S19
+```
+
+## 5 The [ARCH] / [PROPOSED] convention
+
+Every normative statement in a seam document carries one of two tags:
+
+| Tag | Meaning | Rule |
+|---|---|---|
+| **[ARCH]** | Stated by the architecture | Must carry a citation in the form `(MVP §6 L468-L501)` or `(ADMIN §5.1 L182)`. Abbreviations: MVP = MVP-ARCHITECTURE.md, ADMIN = ADMIN-MANAGEMENT-API.md, MKT = PLUGIN-MARKETPLACE-ARCHITECTURE.md, CPD = CORE-PLUGIN-DEVELOPMENT.md, PDE = PLUGIN-DEVELOPMENT-ENVIRONMENT.md, DIST = PLUGIN-DISTRIBUTION-AND-ENROLLMENT.md, PCFG = PLUGIN-CONFIGURATION-API.md, COV = API-COVERAGE.md, CONF = CONFIDENTIAL-STORAGE-FEASIBILITY.md, NVI = NVIDIA-SOFTWARE-INTEGRATIONS.md, FPC = FUTURE-PLUGIN-CONTRACTS.md, CHECK = MVP-ARCHITECTURE-PLAN-CHECK.md |
+| **[PROPOSED]** | An engineering decision the seam document makes to fill a gap | It is the current contract and is implemented as written, but it is confirmed or changed at the M0 freeze. It is never cited as architecture |
+
+Rules that every seam document and skill follows:
+
+- A [PROPOSED] item must never contradict an [ARCH] item. Where the architecture is ambiguous or
+  inconsistent, the seam records an open decision (`OD-<CODE>-NN`) with its options, a recommended default
+  and a "decide by" stage.
+- NVIDIA, TiKV, HAProxy and cuObject API facts are never invented. A vendor detail the plans do not give is
+  marked "qualify in M0", with the development card's versions (DOCA 3.0.0058, BF3 B3220, Ubuntu 22.04,
+  glibc 2.35).
+- Numbers in the architecture are "proposed engineering acceptance criteria, not achieved benchmarks" (MVP §1
+  L50). Seam documents keep that framing, and they label their own numbers [PROPOSED].
+- The names `nv-stx-console` and `nv-stx-verifier` are always labelled "[PROPOSED] decision, named by product
+  owner 31 Oct 2026". They are confirmed names, but never cited as [ARCH], and never as a bare "[PROPOSED name]".
+- IDs are append-only: `INV-<CODE>-NN` (invariants), `CT-<CODE>-NN` (conformance tests) and `OD-<CODE>-NN`
+  (open decisions). An ID is never renumbered or reused. A withdrawn one is marked "Retired".
+- When code implements the recommended default of an open decision, the code tag names the OD, so that the
+  M0 outcome can find every dependent site: `// SEAM-03 INV-MD-16 OD-MD-07: stripe guard`.
+
+## 6 Seam tagging convention for code
+
+These rules come from the programme brief §4, refined by SEAM-01 §3.8. All are [PROPOSED] and are checked by
+`cargo xtask check-seams` once it exists.
+
+1. **Crate metadata.** Every crate's `Cargo.toml` declares its seams:
+
+   ```toml
+   [package.metadata.nv-stx]
+   seams-owned    = ["SEAM-03"]                       # [] for services, providers, plugins, tools and nv-stx-kernel
+   seams-consumed = ["SEAM-02", "SEAM-20"]            # implementers list the seams they implement here
+   ```
+
+   Services, providers, plugins, tools and `nv-stx-kernel` own no seam (SEAM-01 §3.2). Each kernel module is
+   tagged by the seam whose rules it enforces (SEAM-01 §3.5).
+2. **Enforcement points.** Each enforcement point carries a one-line, grep-able comment:
+   `// SEAM-03 INV-MD-04: namespace prefix derived from authenticated context`. The format is checked with
+   `//\s*SEAM-(\d{2})\s+INV-([A-Z0-9]+)-(\d{2}):\s+\S`. The code class admits digits because SEAM-07's code is
+   `S3`. The seam number and code must agree, and the invariant must exist in the seam document and must not be
+   "Retired".
+3. **Version constant.** Each owning crate exposes `pub const SEAM_VERSION: &str = "0.1";`, equal to the seam
+   document's Version field. A crate that owns two seams (`nv-stx-package`: SEAM-16 and SEAM-19) also exposes
+   `SEAM_VERSIONS: &[(&str, &str)]`. A document version bump and the constant change in the same commit.
+4. **Schemas.** Machine-readable contracts live under `schemas/` (`rpc/`, `records/`, `formats/`, `openapi/`,
+   `config/`, `telemetry/`, `errors/`, `ffi/`, `s3/`, `workspace/`, `evidence/`), are named in the seam
+   document's header and declare their owning seam and version (`cargo xtask check-schemas`). Every binary
+   format has golden fixtures.
+5. **Tests.** Conformance tests are named `ct_<code>_<nn>_<slug>` (for example `ct_ws_07_core_binaries_exclude_providers`, SEAM-01 §3.8)
+   and their evidence records carry the CT ID. Real-card scenarios live under `tests/scenarios/<code>/`.
+
+How to find the code that references a seam:
+
+```sh
+grep -rn "SEAM-03" crates providers plugins services tools native tests schemas   # tags and comments
+grep -rnE "INV-MD-|CT-MD-|OD-MD-|ct_md_" .                                       # rules, tests, decisions
+grep -rln '"SEAM-03"' --include=Cargo.toml .                                     # owning and consuming crates
+grep -rn "SEAM_VERSION" crates providers services                                 # version constants
+cargo xtask consumers <symbol>                                                    # proposed, SEAM-01 §3.21
+```
+
+## 7 Change protocol
+
+When a seam changes, everything that depends on it changes in the same commit or pull request, in this order.
+The router skill `nv-stx-seams` holds the working checklist.
+
+1. **The seam document first.**
+   - Edit the affected sections. Bump the header **Version** and add a **Changelog** row saying what changed
+     and why.
+   - Update the affected INV, CT and OD rows (append-only) and the §14 source trace.
+   - Keep every [ARCH] tag cited, and every new rule tagged.
+   - Do this under the seam's own guarding skill.
+2. **Then all referencing code, schemas, tests and `SEAM_VERSION`, in the same change.**
+   - Update the owning crates and every site that `grep -rn "SEAM-NN"` finds.
+   - Update the `[package.metadata.nv-stx]` lists and the `SEAM_VERSION` constant (plus
+     `schemas/workspace/seam-catalogue.toml` once it exists).
+   - Update the schemas under `schemas/`, regenerating golden fixtures from the specification.
+   - Update the conformance tests and scenarios.
+   - A breaking wire or format change follows the seam's own §5 rules: a new major schema file, a new format
+     or key version, never a reinterpretation of existing bytes.
+3. **Then the dependent seams.**
+   - Change each seam in §11 "Related seams" whose shared types or rules the change touches.
+   - Each dependent document gets its own version bump and changelog row, under its own skill.
+   - Owners do not move silently. A type, record family, error code, route, metric, listener or ID kind
+     belongs to exactly one seam, and only that seam's document defines it.
+4. **The architecture, when an [ARCH] statement changes.**
+   - The architecture says: "Later changes to these decisions must update this plan and affected companion
+     contracts in the same change" (MVP §4 L349). The relevant `PLANS/architecture/*.md` file therefore changes
+     in the same change as the seam document.
+   - Changing an [ARCH] statement is the operator's decision. Get approval first. Until then, record the need
+     as an open decision and leave the architecture document untouched.
+5. **Then this registry and the routing.**
+   - Update section 3 (version, status, open-decision counts) and section 9 (the open decisions).
+   - Update the matrix in section 2 if a party's role changed, and the graph in section 4 if §11 changed.
+   - Update the router skill's tables if owned paths, types or keywords changed.
+   - Update `.claude/hooks/skillgate-map.json` if owned paths changed, then run
+     `bash .claude/hooks/skillgate-test.sh`.
+6. **Rerun real consumers and record them.**
+   - "Contract changes rerun real consumers/isolation checks" (PDE §7 L148).
+   - Each change records its modified files, tests and dependent consumers in a versioned verification
+     manifest (MVP §18 L1270).
+
+Version numbers [PROPOSED]:
+
+- 0.x is a draft before the M0 freeze, and the freeze sets each reviewed document to 1.0.
+- After the freeze, a backward-compatible addition bumps the minor version and a breaking change bumps the
+  major version.
+- Wire, record and format versions inside a seam (for example `key_format`, `frame_version`, schema file
+  versions) follow that seam's §5. They are separate from the document version.
+
+## 8 How the skill gate enforces the guarding skills
+
+The repository has a map-driven skill gate: `.claude/hooks/skillgate.sh` with `.claude/hooks/skillgate-map.json`
+(see `.claude/hooks/README.md`). It works like this:
+
+- `skillgate-map.json` lists `{"skill": "<name>", "paths": ["<glob>", ...]}` entries. Globs are bash `case`
+  patterns, matched against repository-relative paths; `*` also crosses `/`.
+- On **PreToolUse** for `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, an edit to a mapped path is blocked
+  (exit 2) until every skill mapped to that path has been loaded in the session. The block message names the
+  skills to load.
+- A load is recorded on **PostToolUse** when the `Skill` tool is invoked, or when a `.claude/skills/<name>/SKILL.md`
+  file is read (the fallback for subagents without the Skill tool).
+- A **SessionStart** after `clear` or `compact` resets the session's loaded set, because the skill text may
+  have been summarised away.
+- The gate fails open on internal errors. The operator can switch it off by creating
+  `.claude/.skillgate/disable`. It is a workflow guardrail, not a security boundary.
+
+The seam entries map each guarding skill to its gate paths: the seam document, its own skill directory and
+the owned code, schema and test paths listed in the router skill's path table (table 1.1). The router skill
+`nv-stx-seams` is mapped to `PLANS/architecture/*` (this README and every seam document included),
+`PLANS/implementation/*`, `.claude/skills/nv-stx-seams/*` and every code root (`crates/*`, `services/*`,
+`providers/*`, `plugins/*`, `native/*`, `tools/*`, `schemas/*`, `tests/*`, `packaging/*`), so any code edit
+needs the router as well as the owning seam skills. A path that appears in two seams' lists needs both skills.
+For example, `crates/nv-stx-package/*` needs EXT and DEP, and `crates/nv-stx-kernel/src/authority/capability*`
+needs AUZ and IO.
+
+State on 31 October 2026:
+
+- `skillgate-map.json` holds the `SsmSecrets` entry, the router entry and one entry per seam skill (26). The
+  seam entries match the router skill's table 1.1 as it stood before the registry resync of 31 October 2026.
+  The resync corrected table 1.1 (see the note under that table); the map still needs the same correction.
+- According to `.claude/hooks/README.md`, the hook scripts are not yet registered in Claude settings.
+
+Until the hooks are registered, nothing blocks an edit. The skills still apply through their descriptions and
+the router. Whoever changes the entries must take the paths from the router skill's path table and run
+`bash .claude/hooks/skillgate-test.sh` afterwards.
+
+## 9 Open decisions to close at the M0 freeze
+
+Every open decision across the 26 seams is listed below, grouped by seam. "Decide by" is the stage the seam
+document gives. The M0 freeze must do one of two things for each decision:
+
+- close it; or
+- confirm that its recommended default stands as the interim contract until the stated later stage.
+
+"Closed in draft" rows were settled by the cross-seam audit or the cross-seam reconciliation of 31 October 2026
+and need only confirmation. A row is counted as closed when its recommended default in the seam document starts
+with "Closed", "Resolved" or "Decided"; a row whose default closes only part of the question (for example
+OD-PF-01, OD-DM-17, OD-TEL-20) stays open. "Retired" rows were merged into another decision and keep their ID.
+"Open, decide by M0" counts open rows whose decide-by names M0 or the freeze, including "DEV-0 start (operator
+and M0 review)". Where two seams record the same decision, the row names the owning OD with "=" or "owned by";
+both rows carry the same default. Questions and defaults are abridged; the seam document's §12 has the full
+options and the reasoning. The list
+is long, so read the summary table and then only the seams you need.
+
+| Seam | Decisions | Open | Closed in draft | Retired | Open, decide by M0 | Open, decide later (DEV-n, M1-M3, other) |
+|---|---|---|---|---|---|---|
+| [SEAM-01 WS](SEAM-01-workspace-crates.md#12-open-decisions) | 20 | 20 | 0 | 0 | 18 | 2 |
+| [SEAM-02 DM](SEAM-02-domain-model.md#12-open-decisions) | 21 | 20 | 1 | 0 | 18 | 2 |
+| [SEAM-03 MD](SEAM-03-metadata-store.md#12-open-decisions) | 26 | 24 | 2 | 0 | 19 | 5 |
+| [SEAM-04 PF](SEAM-04-persistence-format.md#12-open-decisions) | 21 | 19 | 1 | 1 | 13 | 6 |
+| [SEAM-05 IO](SEAM-05-object-io-protocol.md#12-open-decisions) | 23 | 19 | 4 | 0 | 9 | 10 |
+| [SEAM-06 LK](SEAM-06-locking-fencing.md#12-open-decisions) | 24 | 24 | 0 | 0 | 18 | 6 |
+| [SEAM-07 S3](SEAM-07-s3-api.md#12-open-decisions) | 30 | 30 | 0 | 0 | 25 | 5 |
+| [SEAM-08 RPC](SEAM-08-lb-storage-rpc.md#12-open-decisions) | 19 | 16 | 3 | 0 | 14 | 2 |
+| [SEAM-09 TR](SEAM-09-data-transport.md#12-open-decisions) | 18 | 18 | 0 | 0 | 16 | 2 |
+| [SEAM-10 FFI](SEAM-10-native-ffi.md#12-open-decisions) | 20 | 19 | 1 | 0 | 16 | 3 |
+| [SEAM-11 TOP](SEAM-11-cluster-topology.md#12-open-decisions) | 25 | 25 | 0 | 0 | 14 | 11 |
+| [SEAM-12 NET](SEAM-12-network-topology.md#12-open-decisions) | 23 | 20 | 3 | 0 | 14 | 6 |
+| [SEAM-13 ID](SEAM-13-service-identity.md#12-open-decisions) | 23 | 23 | 0 | 0 | 21 | 2 |
+| [SEAM-14 AUZ](SEAM-14-authn-authz.md#12-open-decisions) | 27 | 27 | 0 | 0 | 20 | 7 |
+| [SEAM-15 KEY](SEAM-15-key-provider.md#12-open-decisions) | 22 | 19 | 3 | 0 | 19 | 0 |
+| [SEAM-16 EXT](SEAM-16-plugin-extension.md#12-open-decisions) | 29 | 28 | 1 | 0 | 19 | 9 |
+| [SEAM-17 MGT](SEAM-17-management-api.md#12-open-decisions) | 36 | 31 | 5 | 0 | 27 | 4 |
+| [SEAM-18 TEL](SEAM-18-telemetry-audit.md#12-open-decisions) | 21 | 21 | 0 | 0 | 17 | 4 |
+| [SEAM-19 DEP](SEAM-19-deployment-runtime.md#12-open-decisions) | 29 | 28 | 1 | 0 | 27 | 1 |
+| [SEAM-20 ERR](SEAM-20-errors-retries.md#12-open-decisions) | 19 | 17 | 2 | 0 | 16 | 1 |
+| [SEAM-21 ADM](SEAM-21-admission-quotas.md#12-open-decisions) | 22 | 22 | 0 | 0 | 15 | 7 |
+| [SEAM-22 KMS](SEAM-22-kms-service.md#12-open-decisions) | 24 | 21 | 3 | 0 | 20 | 1 |
+| [SEAM-23 CON](SEAM-23-console-distribution.md#12-open-decisions) | 28 | 28 | 0 | 0 | 22 | 6 |
+| [SEAM-24 BAK](SEAM-24-backup-recovery.md#12-open-decisions) | 24 | 21 | 3 | 0 | 10 | 11 |
+| [SEAM-25 BIL](SEAM-25-billing-metering.md#12-open-decisions) | 24 | 22 | 2 | 0 | 18 | 4 |
+| [SEAM-26 NVP](SEAM-26-nvidia-platform.md#12-open-decisions) | 20 | 20 | 0 | 0 | 19 | 1 |
+| **All** | **618** | **582** | **35** | **1** | **464** | **118** |
+
+### SEAM-01 WS: Rust workspace and crate boundaries
+
+Source: [SEAM-01 §12](SEAM-01-workspace-crates.md#12-open-decisions). Skill: `nv-stx-seam-workspace-crates`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-WS-01 | Exact Rust toolchain pin (the architecture leaves precise Rust SDK/ABI and OS dependency versions to M0, MKT §17 L776; MVP §23 L1690) | (b), and the pin must also satisfy the 14-day quarantine; record it in the compatibility BOM | M0 freeze | open |
+| OD-WS-02 | CPU feature baseline and glibc floor for BF3 and BF4 | (a) until the BF4 SKU is selected and measured; keep GLIBC ≤ 2.35 unless the qualified BF4 OS … | M0 (BF4 SKU selection) | open |
+| OD-WS-03 | Kernel versus object engine split; should the kernel get its own seam | (a), no separate seam; each kernel module cites its owning seam | M0 | open |
+| OD-WS-04 | Provider artifact form, given the requirement that unselected transform packages be "physically absent" (MVP §18 L1342). Tension: option (a) builds … | Mandatory DEV-0 slice (CP-013/014/015/018/019/021) static; optional CP-009..CP-012 as (b), as … | M0 (SEAM-16 measurement) | open |
+| OD-WS-05 | Where first-party plugins live | (a): same shape as an independent author's workspace, no feature unification with internal crates | DEV-2 | open |
+| OD-WS-06 | May `nv-stx-plugin-sdk` depend on internal crates (`nv-stx-types`, `nv-stx-errors`) | (a): SDK semver must not follow internal type churn | M0 | open |
+| OD-WS-07 | Panic strategy | (a) | M0 | open |
+| OD-WS-08 | Crate homes for SEAM-24/25/26 contracts | §3.1 names; if a seam document chose another name, align in the second-merged change | M0 | open |
+| OD-WS-09 | Production platform of `nv-stx-console` and `nv-stx-verifier` | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console … | M0 (SEAM-19, SEAM-23) | open |
+| OD-WS-10 | Evidence storage, given "keep raw benchmark inputs, software versions and results in the repository" (MVP §18 L1366) | (c): keeps raw results in the repository as MVP §18 L1366 requires; (b) would keep results outside … | DEV-0 | open |
+| OD-WS-11 | Async runtime | (b): L0-L1 runtime-agnostic, tokio pinned for shipped artifacts | M0 | open |
+| OD-WS-12 | Code generation mechanism | (a) | M0 | open |
+| OD-WS-13 | Release `overflow-checks`, frame pointers, `codegen-units = 1` | Keep all three unless the M0 measurement shows a cost the performance owners reject | M0 | open |
+| OD-WS-14 | Keep `nv-stx-runtime` as a separate crate | (a) | M0 (SEAM-19) | open |
+| OD-WS-15 | Ban `ring` (and `openssl`) in release graphs | (a), falling back to (b) only with a recorded exception confined by cargo-deny `wrappers` to the … | M0 (with the MVP §6 L395 client pin) | open |
+| OD-WS-16 | Release builder | (b) (ARCH allows both, PDE §5 L105), with native preferred for production releases | M0 | open |
+| OD-WS-17 | Harness failure versus NO DATA. MVP §18 L1289 classes an unavailable test driver or missing fixture as NO DATA; PDE §6 L133 lists … | (a): satisfies PDE §6 L133's separate reporting and MVP §18 L1289's NO DATA weight; (c) contradicts … | M0 (with SEAM-17 `D/runs`) | open |
+| OD-WS-18 | Build model of `nv-stx-nvidia-sys` (raised by SEAM-10 OD-FFI-18) | (a), adopted in this revision: lb/storage start for raw storage with no NVIDIA library present (PDE … | M0 ABI freeze (with SEAM-10) | open |
+| OD-WS-19 | Pre-authentication budget types and an `nv-stx-net` → `nv-stx-admission` edge. SEAM-21 §3.16 homes `PreAuthBudgets`/`SourceKey` in … | (a): it matches SEAM-11, SEAM-12 §3.19 and SEAM-21 OD-ADM-12 (a) as written and adds no edge … | M0 with SEAM-11, SEAM-12, SEAM-21 | open |
+| OD-WS-20 | Home of `ResourceOwnerRef` and `ClockQualityObservation` (SEAM-26 OD-NVP-19 and OD-NVP-14; SEAM-06 §3.15.4 sketches the observation inside … | (b), recorded as the WS default in §3.3: shared types in `nv-stx-types`, only platform → auth; SEAM-26 OD-NVP-14 and OD-NVP-19 carry the same default | M0 with SEAM-02, SEAM-06, SEAM-14 … | open |
+
+### SEAM-02 DM: Domain identities and core data model
+
+Source: [SEAM-02 §12](SEAM-02-domain-model.md#12-open-decisions). Skill: `nv-stx-seam-domain-model`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-DM-01 | Width and structure of entity IDs | (a): guaranteed non-recycling through insert-if-absent, no ordering leak (the catalog must not … | M0 freeze, after MD key-size measurement | open |
+| OD-DM-02 | Public `versionId` form | (a): one point lookup, no extra index; safe because resolution is scoped to the exact key and … | M0 (with SEAM-07, SEAM-03) | open |
+| OD-DM-03 | Meaning of `profile_id` in the authenticated control context (CONF §1.2 L48) | Carry both: `profile_id` = instance (`NamespaceProfileId`), `base_profile` = registry ref; the … | M0 | open |
+| OD-DM-04 | Rack identity: `(site, rack)` names (MVP §11 L791) versus stable rack IDs with names as display aliases (MVP §16 L1111) | (b): `RackKey` stays the uniqueness/identity key for placement policy; `RackId` is allocated per … | M0 (SEAM-11) | open |
+| OD-DM-05 | MVP §11 "instance ID" versus ADMIN `node_id` | (c), paired with SEAM-11 OD-TOP-24 (c): one `NodeId` and `NodeLabel` per card plus a per-role `InstanceId` (0x002B) minted once, never derived; `InstanceRef` is the fenced identity | M0 (SEAM-11, SEAM-13, SEAM-08), with OD-TOP-24 | open |
+| OD-DM-06 | Security domain for `none` buckets | (a) by default, with namespace policy able to assign per-bucket domains; dedup reuse also needs a … | M0 | open |
+| OD-DM-07 | Byte validity of object keys | (a): S3 keys are UTF-8 on the wire and the lossless JSON key encoding needs it; SEAM-07 may … | M0 (SEAM-07) | open |
+| OD-DM-08 | Custody and algorithm for scoped-token sealing keys | (d): sealing keys from SEAM-13 §3.19 `ServiceSecretRing`s per token kind; SEAM-06 lock tokens are kind 3 on the namespace `lock-token` ring; console-scoped custody still open | M0 (SEAM-13, SEAM-03, SEAM-06, SEAM-23) | open |
+| OD-DM-09 | Undelete: restore of a namespace in `Deleting` | (a) in M1; recovering deleted data uses a new namespace through authorized import (MVP §6 L466 … | M1 | open |
+| OD-DM-10 | Third-party codec/suite codes | (a): admission checks that a provider's declared codes are registered; dynamic allocation would … | M0 (SEAM-16) | open |
+| OD-DM-11 | Ownership of profile identifiers | (a) for identifiers, versions and the admission rule; semantics stay with consuming seams | M0 | open |
+| OD-DM-12 | Canonical display order of namespace names | (a) to match the architecture's examples and host-label order; display only | M0 (SEAM-17, SEAM-12) | open |
+| OD-DM-13 | Which trusted-infrastructure profile changes are downgrade-class, and whether they are allowed at all | (a) for M1 because qualifying new hardware (widening `admitted_hardware`) is routine, but security … | M0 | open |
+| OD-DM-14 | Bucket name syntax | (a), with dotted names served path-style where wildcard TLS cannot cover them | M0 (SEAM-07) | open |
+| OD-DM-15 | How newest-first version listing uses `VersionSeq` | (a); DM only requires that newest-first listing is one range read and exact-generation lookup is … | M0 (SEAM-03) | open |
+| OD-DM-16 | What "same encryption profile" means for reuse when DM issues one `BucketEncryptionProfileId` per bucket | (a): it satisfies both MVP §7 L528 (reuse inside the namespace when the security domain allows) and … | M0 (SEAM-04, SEAM-05, SEAM-15) | open |
+| OD-DM-17 | Cross-seam alignment with SEAM-01 (and SEAM-20, SEAM-03) on crate edges, mint features and SDK re-export | Crate edge closed as SEAM-20 OD-ERR-01 (a); minting reopened, default (c): per-kind allowlist matching the SEAM-02 issuer column (kernel all kinds; verifier 0x0019, 0x00E0-0x00E7; console 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF, 0x00E8); SDK part open with OD-WS-06 | M0 (SEAM-01, SEAM-03, SEAM-20) | open |
+| OD-DM-18 | Identity of the "production accelerated profile" that forbids silent TCP fallback for inter-DPU bulk transfer (MVP §4 L296) | (c) `transfer-production-accelerated`, so each profile's properties are reported separately and … | M0 (SEAM-09) | open |
+| OD-DM-19 | Who owns AAD byte layouts, and whether the trust class is an explicit AAD field | Closed: (a) (cross-seam audit, 31 Oct 2026). Kinds 1-2 are retired in §3.16 and replaced by content … | Closed | closed in draft |
+| OD-DM-20 | ID-kind requests from neighbour seams, and prefix/name collisions between them | (a), recorded in §3.2: TEL 0x00A0, ADM 0x00B0, CON 0x00C0, AUZ 0x00D0, ID 0x00E0, NET 0x00F0 ranges; TOP 0x0028-0x002B; MD 0x002C; `ug` 0x001C and `mb` 0x00F1 retired | M0 (SEAM-03, SEAM-04, SEAM-05, SEAM-06 … | open |
+| OD-DM-21 | How a namespace `Suspended` with `suspension_reason = dr_fenced` (§3.15) leaves that state | (a): only through `delete`, never `reactivate`, restore promotion or an in-place clear (two authorities, MVP §7 L572); fail-back (b) is designed with SEAM-24/SEAM-06 … | M2 (with SEAM-24, SEAM-06) | open |
+
+### SEAM-03 MD: Metadata database (TiKV/PD) and MetadataAuthority
+
+Source: [SEAM-03 §12](SEAM-03-metadata-store.md#12-open-decisions). Skill: `nv-stx-seam-metadata-store`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-MD-01 | MVP §4 and COV API-C06/C1 say `MetadataAuthority`; MVP §20 and COV API-B07 say `MetadataBackend`/`ScopedCatalog`. Which names? | (a) | M0 freeze (C1 handoff) | open |
+| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a), with the M0 support/maintenance record; no extra daemon | M0 | open |
+| OD-MD-03 | Value body encoding | protobuf, aligned with SEAM-08 | M0 | open |
+| OD-MD-04 | Internal generation identity shape (SEAM-02) | Closed (31 Oct 2026) per SEAM-02 OD-DM-02 and OD-DM-15 (a): the version key ends in the 16-byte … | M0 with SEAM-02 | closed in draft |
+| OD-MD-05 | Public S3 versionId mapping | Closed (31 Oct 2026) per SEAM-02 OD-DM-02 and OD-DM-15 (a): `PublicVersionId` is SEAM-02's (`1` + … | M0 with SEAM-07 | closed in draft |
+| OD-MD-06 | Outbox commit order | Counter in M1; evaluate commit-timestamp facility in M0 only if it needs no TiDB/TiCDC daemon | M0 | open |
+| OD-MD-07 | Write-skew guard mechanism for the SEAM-14 §3.12 guard keys (SEAM-14 OD-AUZ-06 defers the mechanism and K to this OD) | Stripes, S = K = 16 for the SEAM-14 §3.12 guard keys; one `BucketPolicy` generation stored as S stripes; `Folder`/`Credential` guards single records; benchmark S in M1 | M1 benchmark | open |
+| OD-MD-08 | TiKV API/keyspace mode (whether and how the pinned client/server keyspace facility is used; qualify in M0) | (a) or (b) per pinned client support: (d) adds per-namespace keyspace lifecycle work (any … | M0 | open |
+| OD-MD-09 | How the CP-023 provider process (outside the nv-stx-agent host failure boundary, CPD §1 L45) and the agent's metadata-backed routes reach CP-019 | (a); keeps TiKV credentials in one service class and the host bootable without TiKV; the broker protocol is SEAM-03's, on SEAM-12 `storage.broker.local` (0x0026, OD-NET-23), never `nvrpc/1` (SEAM-08 OD-RPC-18 (b)) | M0 | open |
+| OD-MD-10 | Explicit read-lease policy during quorum loss (MVP §6 L500) | None in M1 (fail closed) | M2 | open |
+| OD-MD-11 | More than one TiKV/PD deployment per cluster | One in M1; `md_deployment_id` is SEAM-02 `MetadataDeploymentId` (0x002C) | M3 | open |
+| OD-MD-12 | How nv-stx-lb gets SigV4 verification material (SEAM-14 OD-AUZ-01) | (a): adapter `LookupCredential` (SEAM-08 C2 method 4; plain `date`/`region`) returns a `CredentialAnswer` (the SEAM-07 `SigningKeyGrant` fields, mapped into the grant in nv-stx-lb) from the SEAM-14 `CredentialAuthority` (OD-AUZ-01 (d)); bounded generation-checked LB cache | M0 with SEAM-14, SEAM-07, SEAM-08 | open |
+| OD-MD-13 | Restore staging representation | `0x31` (ownership retained per MVP §6 L466) | M1 with SEAM-24 (initial backup/restore … | open |
+| OD-MD-14 | Where nv-stx-verifier keeps its state | Own store (avoids circular dependency on TiKV admission); MD stores references only | M0 with SEAM-13 | open |
+| OD-MD-15 | Rich-metadata page size and protected-blob threshold | 64 KiB pages; larger via SEAM-04 protected records | M1 | open |
+| OD-MD-16 | Lease clock | PD TSO physical part with conservative margins; qualify in M0 | M0 | open |
+| OD-MD-17 | Value CRC32C on top of TiKV checksums | Keep (catches broker serialization and memory faults cheaply) | M0 | open |
+| OD-MD-18 | Continuation-token key custody | Service credential root (raw profile must not need KMS): the per-namespace key is HKDF-derived from … | M0 with SEAM-13 | open |
+| OD-MD-19 | No seam explicitly owns the `POST /v1/search` query/keyset-paging/explain contract or the FP-01..FP-04 provider families (ADMIN §9.2 L279; §9.6 … | (a), as written in §1 and §3.11; revisit (b) when FF-004/FF-012 start | M0 freeze, with SEAM-16 and SEAM-17 | open |
+| OD-MD-20 | MVP §6 L477 still keys the "Chunk directory" by `(security-domain, strong-content-digest, encoding-version)`, while MVP §23 L1764 recommends a … | (a); this document already uses it, so the freeze is blocked until the §6 table is updated | M0 freeze | open |
+| OD-MD-21 | fsp01 development: TiKV/PD data on the root ext4 filesystem of the 128 GB boot NVMe, or a dedicated partition/filesystem on it (the eMMC is unused … | (a) for DEV-0 with a free-space floor alarm; (b) only if M0 qualification shows a filesystem … | M0 | open |
+| OD-MD-22 | Write-only meter checkpoint on the nv-stx-lb adapter (SEAM-25 OD-BIL-02) | (a); read-only is [PROPOSED], MVP §12 L880 forbids only raw credentials and arbitrary queries | M0 with SEAM-25, SEAM-08 | open |
+| OD-MD-23 | How nv-stx-lb reads the guard values and bucket context its CP-018 evaluation needs (SEAM-14 §3.8 `PolicyState`) | (a): `ReadPolicyState`, a fixed-shape point read for nv-stx-lb, keeping "no arbitrary query interface" (MVP §12 L880); carried as SEAM-08 C2 method 8 | M0 with SEAM-14, SEAM-08 | open |
+| OD-MD-24 | How a namespace-scope publication guards SEAM-14's cross-domain guard kinds `Principal`, `Tenant` and `System` | (a): namespace-domain mirror rows in PolicyStripe `0x05` kinds `0x03`-`0x05`; (b) contradicts [ARCH] MVP §6 L498; decided with SEAM-14 §3.12 | M0 with SEAM-14 | open |
+| OD-MD-25 | How `nv-stx-metadata` names SEAM-14 `PolicyGuardKey`/`PolicyGuardSet` (§3.8 guard, §3.16 `ReadPolicyState`) without an unlisted metadata → auth edge | (a): SEAM-02 declares both in `nv-stx-types` (DM-CBE); SEAM-14 keeps the semantics and re-exports them | M0 with SEAM-14, SEAM-02, SEAM-01 | open |
+| OD-MD-26 | Per-bucket version and delete-marker count for CP-023 metering baselines (paired with SEAM-25 OD-BIL-23) | (a): `count_bucket_versions` under `MeteringReconcile`, a whole-bucket `0x19` count by kind at the lease timestamp, counts only, never keys; closes as (b) if OD-BIL-23 does | M0 (with SEAM-25, SEAM-21); count duration measured in M1 | open |
+
+### SEAM-04 PF: On-disk XFS layout, record framing and EncodedStore
+
+Source: [SEAM-04 §12](SEAM-04-persistence-format.md#12-open-decisions). Skill: `nv-stx-seam-persistence-format`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-PF-01 | On-disk width of tenant/namespace/security-domain/node/profile IDs, and the ID kind for staging leases | 16 bytes fixed (SEAM-02 `Id128`); staging-lease part closed 31 Oct 2026: SEAM-02 0x0020 `sl` `StagingLeaseId`, imported by nv-stx-format, never aliased | M0 freeze (with SEAM-02/SEAM-03) | open |
+| OD-PF-02 | Integrity and digest algorithms | CRC32C (Arm CRC instructions; qualify crate on card) + SHA-256 (FIPS-approved) | M0 freeze | open |
+| OD-PF-03 | Record alignment and small-object packing | 4096 in v1; measure 4 KiB/64 KiB object amplification in M0; packed small-record kind as a later … | M0 | open |
+| OD-PF-04 | Segment scope | per (allocation, security domain) | M0 | open |
+| OD-PF-05 | I/O backend, and whether a bounded worker pool issuing `pwritev`/`preadv` counts as the architecture's "asynchronous XFS I/O" (MVP §5 L377) | worker pool + buffered + `fdatasync` for DEV-0 (asynchronous to callers, bounded depth); `io_uring` … | M0 | open |
+| OD-PF-06 | Which process runs `mkfs`/mount | agent helper with a fixed, typed argument schema; nv-stx-storage stays unprivileged | M0 (with SEAM-19) | open |
+| OD-PF-07 | Manifest page codec owner and size bound | Closed 31 October 2026 (cross-seam audit): PF codec, SEAM-03 stores it verbatim, 32 KiB bound … | Closed (confirm at M0 freeze with … | closed in draft |
+| OD-PF-08 | Numeric code registry owner | Representation codes (compression, encryption, chunking) are SEAM-02's … | M0 (with SEAM-02) | open |
+| OD-PF-09 | Retired 31 Oct 2026: merged into OD-PF-20 (development storage on fsp01) | See OD-PF-20 | Retired | retired |
+| OD-PF-10 | Reflink on pools | provision with reflink disabled; allow adoption with code ban + CT-PF-17, recorded in `clone_policy` | M0 | open |
+| OD-PF-11 | PROFILE_CONTEXT on every record | every record (40 B value, 48 B with the TLV header) so each record is self-describing for restore … | M0 | open |
+| OD-PF-12 | Offline break-glass segment inspection | API-only in M1; offline metadata-only mode decided at M1 review, audited locally | M1 | open |
+| OD-PF-13 | Store keyed fingerprint in record | optional non-critical TLV written only when CP-009 is selected | DEV-3 | open |
+| OD-PF-14 | EC scheme codes and matrix identification | register after qualification of DOCA erasure coding on BF3/BF4; no default scheme in v1 | M2 entry | open |
+| OD-PF-15 | Group commit window and batch size | 2 ms / 8 MiB, tuned from M0 measurements | M0 | open |
+| OD-PF-16 | Seal policy for small namespaces | seal after 60 s idle or target size; CP-017 merges small sealed segments | DEV-3 | open |
+| OD-PF-17 | Authoritative pool lifecycle state | metadata authoritative; `POOL.desc` holds identity only; local observed `failed`/`read-only` … | M0 (with SEAM-03/11) | open |
+| OD-PF-18 | Same-profile DEK rewrap on disk. The architecture puts the envelope in the record (MVP §5 L375), keeps records immutable (MVP §5 L373) and allows … | (b): rewrap writes only the superseding envelope; readers take the newest envelope whose key … | M1 (with SEAM-03, SEAM-15) | open |
+| OD-PF-19 | Record directory key versus the architecture's chunk-directory key. MVP §6 L477 keys the chunk directory by … | (a), as already assumed by §3.13/§3.14 and locators; SEAM-03 owns the key bytes; the architecture's … | M0 (before the CP-019 schema freeze … | open |
+| OD-PF-20 | Does fsp01's `/mnt/kingston1tb` (host NVMe exported over NVMe-oF/RDMA) satisfy PDE's "real storage accessible to the DPU" and "DPU-accessible … | (c) with (a)'s labelling; the single owning OD for fsp01 development storage (absorbs OD-PF-09's loop-image rule and SEAM-19 OD-DEP-20's split); never qualification or exit evidence | DEV-0 start (operator and M0 review) | open |
+| OD-PF-21 | Dedup "match" for incompressible candidates. MVP §10 L633 requires the candidate's stored representation to match the destination's pinned pipeline … | (a) for v1 (safe, simple, CT-PF-28 unchanged); revisit (b) at DEV-3 with CP-009 dedup-ratio … | DEV-3 (with SEAM-05) | open |
+
+### SEAM-05 IO: Durable write, read and publication protocol
+
+Source: [SEAM-05 §12](SEAM-05-object-io-protocol.md#12-open-decisions). Skill: `nv-stx-seam-object-io-protocol`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-IO-01 | Where do the guard set and commit-check live? | (a): matches "kernel owns publication guards" (MVP §1 L12) while keeping orchestration out of the … | M0 crate freeze (SEAM-01) | open |
+| OD-IO-02 | Is `CommitId` separate from `InternalGenerationId`, and are both allocated at W1? | (a): reconciliation needs an identity before commit, and ordering by `VersionSeq` removes the need … | M0 with SEAM-02 | open |
+| OD-IO-03 | Where are `Reserved`/`DataDurable` persisted, and may small objects publish the manifest inline? | Closed (cross-seam audit, 31 Oct 2026): (a). Every write has a SEAM-03 `StagingLease` record … | Confirm at M0 with SEAM-03/SEAM-04 | closed in draft |
+| OD-IO-04 | Permit digest algorithm | SHA-256 over logical bytes (FIPS-approved; availability of Arm SHA-2 instructions on the exact … | M0 with SEAM-08/SEAM-13 | open |
+| OD-IO-05 | Mechanism of the G2 shared conflict guard in TiKV | Pessimistic locks on the head key and the policy-generation keys in `policy_guard_keys` | Selected and prototyped in M0; proven … | open |
+| OD-IO-06 | When do ACL changes affect in-flight transfers (MVP §13 L989 leaves it open)? Owned by SEAM-14 OD-AUZ-07, which supersedes the earlier 10 s default here | ≤ 5 s and at every manifest-page boundary and credit grant (SEAM-14 OD-AUZ-07; SEAM-09 OD-TR-14); on revocation stop issuing windows and terminate | M0 with SEAM-14 (OD-AUZ-07) and SEAM-09 | open |
+| OD-IO-07 | Baseline record size without CP-009 | 1 MiB target; maximum = SEAM-04 `max_record_payload` (default 4 MiB, ≤ 16 MiB per pool) | M0 measurement with SEAM-04 | open |
+| OD-IO-08 | Manifest page bound and inline threshold | ≤ 509 entries (SEAM-04 32 KiB page: 128 B header, 64 B entries, 4 B CRC, within the SEAM-03 32 KiB … | M0 with SEAM-03/SEAM-04 | open |
+| OD-IO-09 | Copies under the SEAM-11 `local-dev` policy on one card | 1 by default; 2 allowed on distinct pools, always labelled one failure domain | DEV-0 | open |
+| OD-IO-10 | DeleteObjects execution | Per-key transactions, parallelism 16 | M1 | open |
+| OD-IO-11 | Superseded generation retention in unversioned/suspended buckets | After read pins drain and the reclamation delay | M1 with SEAM-07 | open |
+| OD-IO-12 | Descriptor inheritance on COPY (MVP §13 L985 requires documentation) | Inherit from the destination prefix chain; never copy the source descriptor implicitly | M1 with SEAM-14 | open |
+| OD-IO-13 | Read-pin persistence (MVP §10 L748 names durable pins among the mechanisms protecting active reads; option (a) must show that the reclamation delay … | Node-local up to 15 min, durable registration beyond | M1 with SEAM-03 | open |
+| OD-IO-14 | Commit-conflict retry count (all publications; G1..G13 re-evaluated on each attempt, INV-IO-52) | 3 retries, then `IO_PUBLISH_CONFLICT` | M1 | open |
+| OD-IO-15 | Staging lease, heartbeat and abandonment timing given unsynchronised clocks | Lease generations fenced by CAS; durations 300 s / 30 s; time from SEAM-06 | M0 with SEAM-06 | open |
+| OD-IO-16 | Whole-object `get.inspect` gates | Prior valid receipt by default; full staging only with an explicit binding budget | M2 with SEAM-16 | open |
+| OD-IO-17 | Metadata-only COPY when the destination protection policy differs | Reuse only if existing protection satisfies the destination policy; otherwise fresh records | M1 | open |
+| OD-IO-18 | Audit capture for publication | Outbox event in the commit is the audit source; SEAM-18 decides export | M0 with SEAM-18 | open |
+| OD-IO-19 | Exclusion key outcome: the earlier SEAM-03 draft's `PublicationMarker` had only outcome `Committed` and treated presence as proof of commit | Closed (31 Oct 2026): (a); SEAM-03 §3.6.2 gives `PublicationMarker` the outcome `Committed \| Abandoned` | Confirm at M0 with SEAM-03 | closed in draft |
+| OD-IO-20 | HEAD/LIST disclosure of pending/denied (quarantined) versions (MKT §7 L261 requires a specification) | (a): silent omission is prohibited by MKT §7 L261; (b) only as an explicit owner-selected policy | M2 with SEAM-07/SEAM-16 | open |
+| OD-IO-21 | Integrity granularity for sub-record range reads | Closed (cross-seam audit, 31 Oct 2026): (b) for raw records, using the SEAM-04 §3.8 per-block … | Confirm at M0 with SEAM-04 | closed in draft |
+| OD-IO-22 | Type of the bucket hook-plan generation (`WriteContext.binding_set_generation`, `RequiredReceiptSet.binding_set_generation`, formerly … | Closed (cross-seam audit, 31 Oct 2026): (a), named `BindingSetGeneration` (the name SEAM-03 … | Confirm at M0 with SEAM-02/SEAM-16 | closed in draft |
+| OD-IO-23 | Which data is "suitable" for 4+2 EC (MVP §11 L772 names larger immutable chunks or sealed groups) | Sealed segment groups (no further appends) whose data fragments are each at least one record target … | M2 with SEAM-04/SEAM-11 | open |
+
+### SEAM-06 LK: Global writer locks, Object Lock/retention and fencing
+
+Source: [SEAM-06 §12](SEAM-06-locking-fencing.md#12-open-decisions). Skill: `nv-stx-seam-locking-fencing`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-LK-01 | Final writer-lock route and token header names (MVP §7 L564 calls them proposed) | Keep both; ADMIN §9.2 L281 already uses `N/writer-locks` | M0 freeze | open |
+| OD-LK-02 | S3 responses for lock conflicts and retention denials | 409 `OperationAborted` + `x-nv-stx-error-code` for lock conflicts; retention denials follow the … | M0 freeze with SEAM-07/SEAM-20 | open |
+| OD-LK-03 | Meaning of "generation" in the writer-lock record (MVP §6 L475) and "lock generation" in the version record (MVP §6 L474) | Lock record: `record_revision` (CAS); version record: `published_under = WriterFenceRef` | M0 freeze | open |
+| OD-LK-04 | Shared-guard mechanism (MVP §6 L498) for lock record, policy generation and namespace fence without a hot key | SEAM-03 guard primitive if the pinned TiKV client qualifies it in M0; otherwise the drain barrier … | M0 (with SEAM-03) | open |
+| OD-LK-05 | Lock-token key custody | Namespace-scoped SEAM-13 §3.19 ring purpose `lock-token`, delivered only to nv-stx-storage and the … | M0 freeze (with SEAM-13, SEAM-02) | open |
+| OD-LK-06 | Are retention/legal-hold changes blocked by a writer lock held by another session? | Not blocked: protection must remain applicable while an edit session is open; protection changes … | M0 freeze | open |
+| OD-LK-07 | Object Lock writes needing "now" while time is unqualified | Reject with `LK_TIME_UNQUALIFIED`; extensions and holds proceed | M0 freeze | open |
+| OD-LK-08 | Host of the trusted-time evaluator, home of the time records and admitted source kinds. MVP §6 L424 limits the shared catalog to ownership, routing … | Evaluator in nv-stx-storage and nv-stx-lb; records in SEAM-03 infrastructure `0x0F`, `0x16`-`0x18` (lb reads them via `ReadTimeState`); adapter host `nv-stx-provider@nvi-NN-*`; source kinds open | M0 | open |
+| OD-LK-09 | Principal equality between management-API acquirer and S3 publisher | Require equal `PrincipalId`; allow lock routes to accept the namespace S3 credential via SigV4 if … | M0 freeze | open |
+| OD-LK-10 | Tokens for DeleteObjects | Comma list ≤ 16 tokens in the signed header | M0 freeze | open |
+| OD-LK-11 | Expose ownership `transfer` in M1 (MVP §7 L568 names transfer; ADMIN lists no route) | M1 route `.../transfer` | M1 planning | open |
+| OD-LK-12 | Mode transitions and config cases outside the MVP §7 table: governance→compliance, removing the default rule, enabling Object Lock on an existing … | Strengthening allowed without bypass; enabling on existing buckets rejected until the matrix … | M0 matrix pin, M2 conformance | open |
+| OD-LK-13 | Fan-out of system time events to namespace audit streams (MVP §7 L552) | Outbox fan-out to namespaces with lock-enabled buckets, one event per state transition | M0 freeze (with SEAM-18) | open |
+| OD-LK-14 | Does namespace suspension advance the epoch? | Yes: suspension fences capabilities (MVP §6 L464); owners reconcile after reactivation | M0 freeze | open |
+| OD-LK-15 | Heartbeat/orphan defaults and a maximum hold time | 10 s/60 s; no product maximum; policy may add one later | M1 measurement | open |
+| OD-LK-16 | Where management lock actions execute | In-process in the management host with identical guard code; the database is the only authority | M0 freeze (with SEAM-17) | open |
+| OD-LK-17 | Strict retention hardening scope and whether a non-strict profile exists | One product rule set (no API escape ever); `strict` attests OS-level hardening in M2 | M2 | open |
+| OD-LK-18 | Retention period bounds | 1 day - 36,500 days default period; explicit dates ≤ 100 years ahead, pending matrix | M0 matrix pin | open |
+| OD-LK-19 | Tombstone retention and counter floor | 7 days (≥ capability TTL) + namespace floor | M1 | open |
+| OD-LK-20 | Identifier widths in the token and digest | Follow SEAM-02; layout version bumps if widths differ from 16 bytes | M0 freeze | open |
+| OD-LK-21 | Writer-lock policy modes. MVP §7 L566 defines inherited policy for explicit workflow locking that a child cannot turn off, and says policy never … | Keep `off`/`optional`/`required` with `required` opt-in per scope and visible in the S3 conflict … | M0 freeze | open |
+| OD-LK-22 | Evidence that the old authority is fenced before DR promotion (MVP §7 L572; ADMIN §9.4 L318, L320) | The three SEAM-24 §3.15.3 kinds, each recorded by an independent authority with a security-administrator approval that is not the requester; never operator attestation alone (= SEAM-24 OD-BAK-19) | M1 (with SEAM-24, SEAM-13) | open |
+| OD-LK-23 | Value of the SEAM-02 §3.14 envelope `scope_generation` for `token_kind` 3. SEAM-02 names `EndpointGeneration` for data tokens, but an endpoint alias … | `NamespaceEpoch` at issue, repeated in the encrypted payload and compared there (§3.8 step 5) … | M0 freeze (with SEAM-02) | open |
+| OD-LK-24 | May an authenticated clock-quality source (for example authenticated PTP through `ClockQualitySource`) ever count toward qualified time? | (a): not admitted in M1; reconsider only once such a source kind is qualified | M2 (with SEAM-26) | open |
+
+### SEAM-07 S3: External S3 protocol surface
+
+Source: [SEAM-07 §12](SEAM-07-s3-api.md#12-open-decisions). Skill: `nv-stx-seam-s3-api`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-S3-01 | Single PUT maximum (MVP §8 L578 says it is a separate protocol limit without a value) | (a) 5 GiB = 5,368,709,120 bytes; `400 EntityTooLarge` above | M0 freeze | open |
+| OD-S3-02 | Final names of nv-stx extensions: `x-nv-stx-lock-token`, `x-nv-stx-processing-state`, `x-nv-stx-lock-state`, `x-nv-stx-error-code` (also proposed by … | Keep the proposed names; freeze at M0 with SEAM-06/SEAM-17/SEAM-20 | M0 | open |
+| OD-S3-03 | Retryable conflict response for a held writer lock | (a); check SDK retry behaviour in the M0 client matrix and document it | M0 | open |
+| OD-S3-04 | HTTP/2 on S3 listeners | (a); add HTTP/2 after per-stream authority, GOAWAY drain and flow-control budgets are qualified | M1 planning | open |
+| OD-S3-05 | TLS version floor | (b) per-endpoint configurable, default allowing 1.2 AEAD for SDK compatibility | M0 | open |
+| OD-S3-06 | Signing region | (a); `GetBucketLocation`/`x-amz-bucket-region` return it | M0 | open |
+| OD-S3-07 | Anonymous (unsigned) requests | Reject in MVP; revisit with FF-022 | M0 | open |
+| OD-S3-08 | S3 grant-ACL APIs and canned ACL headers | (a); synthesized views risk misrepresenting CP-018 decisions | M1 planning | open |
+| OD-S3-09 | Custody of the per-namespace LIST-token sealing key | (a), aligned with SEAM-03 and SEAM-02 OD-DM-08: nv-stx-lb never needs the key because tokens are … | M0 with SEAM-02/SEAM-03/SEAM-13 | open |
+| OD-S3-10 | Quota-exceeded wire code | (a) | M0 with SEAM-21 | open |
+| OD-S3-11 | CompleteMultipartUpload keep-alive (`200` then error body) | Avoid in M1; hold headers until outcome; revisit if long completion gates exceed SDK timeouts | M1 | open |
+| OD-S3-12 | Wire behaviour for pending/denied versions | HEAD 200 + `x-nv-stx-processing-state`; GET/COPY/cuObject 403 `InvalidObjectState` | DEV-2 | open |
+| OD-S3-13 | Multi-range `Range` headers | Reject with `501 NotImplemented` until the reference client matrix says otherwise | M0 | open |
+| OD-S3-14 | Keys containing XML 1.0-forbidden characters in unencoded listings | Accept on PUT; an unencoded listing page that would contain such a key returns … | M0 | open |
+| OD-S3-15 | Checksum algorithm set and trailer support timing | CRC32, CRC32C, SHA1, SHA256, CRC64NVME plus `STREAMING-UNSIGNED-PAYLOAD-TRAILER` by DEV-1, because … | M0 | open |
+| OD-S3-16 | Wire result when the audit reserve fills (shared with SEAM-18) | `503 ServiceUnavailable` for audited mutations; permitted reads continue | M0 with SEAM-18 | open |
+| OD-S3-17 | Clients without SNI (IP-literal access) | Reject; direct-node access uses a registered alias | M0 | open |
+| OD-S3-18 | Compatibility manifest ownership and publication point; the architecture requires the manifest (MVP §7 L504) and the TLS group/wire pin in it (MVP … | S3 owns format/versioning; KEY/KMS contribute TLS pins; MGT publishes through discovery; CON … | M0 | open |
+| OD-S3-19 | Location of S3 machine-readable schemas | `schemas/s3/`; SEAM-01 to confirm | M0 | open |
+| OD-S3-20 | CopyObject ETag semantics, CopyObject source size limit, and MD5 cost on BF4 | Pin against the client matrix; 5 GiB CopyObject limit; measure MD5 cycles/byte on BF3 in M0 (BF4 … | M0 | open |
+| OD-S3-21 | Exact Object Lock error codes and messages | Follow the pinned Cloudian release where it differs, documented as deviations | M0 / M2 | open |
+| OD-S3-22 | Response to a request whose bucket is unknown in this namespace vs exists without permission | `404` for absent, `403` for present without permission (names are namespace-local, so no … | M0 | open |
+| OD-S3-23 | Trusted-time unavailability at the S3 listener, and placement of the TrustedTime service on nv-stx-lb per SEAM-06 OD-LK-08 (SigV4 skew and presigned … | Not ready + `503` (`TrustedTime::now()` = `Err(TimeUnavailable)`, kind `freshness_unavailable`) … | M0 with SEAM-06 | open |
+| OD-S3-24 | cuObject header mapping, signing and lifetime; multi-registration part sequencing (MVP §22 L1593) | Qualify the server side with `libcuobjserver` 2.0 on fsp01 (DOCA 3.0.0058) in M0, then on BF4 … | M0 / M2 | open |
+| OD-S3-25 | Object tag limits | AWS-compatible | M0 | open |
+| OD-S3-26 | Error code for an oversize header block | `400 RequestHeaderSectionTooLarge`; confirm in M0 that the pinned AWS error-code list and client … | M0 | open |
+| OD-S3-27 | ListObjects v1 / ListObjectVersions when the scan budget is exhausted before any visible entry (markers are client-visible keys) | Continue scanning up to a hard budget of 100,000 examined keys or 2 s (10 x the SEAM-03 per-page … | DEV-3 | open |
+| OD-S3-28 | Where an S3 `CreateBucket` (which carries no nv-stx profile field) gets the bucket's immutable creation-time encryption/transform profile; the … | (a), with the default defined and changed only through the management API (SEAM-17/SEAM-02) and … | M0 with SEAM-02/SEAM-17 | open |
+| OD-S3-29 | S3 behaviour for cuObject-selecting requests before direct cuObject is qualified (M2) | (a) until the release manifest marks the operation `accelerated: cuObject` qualified; (b) only for … | M0 (record), M2 (qualify) | open |
+| OD-S3-30 | Continuation-token format ownership and lifetime: SEAM-02 §3.14 defines a shared scoped-token envelope, SEAM-03 §3.10 a continuation payload with 24 … | (a); lifetime per SEAM-03 (24 h) unless the M0 client matrix shows SDK paginators holding tokens … | M0 with SEAM-02/SEAM-03 | open |
+
+### SEAM-08 RPC: nv-stx-lb to nv-stx-storage control RPC
+
+Source: [SEAM-08 §12](SEAM-08-lb-storage-rpc.md#12-open-decisions). Skill: `nv-stx-seam-lb-storage-rpc`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-RPC-01 | Wire encoding | (a): one codec for UDS and TLS, explicit required-feature bits compensate for protobuf dropping … | M0 schema freeze | open |
+| OD-RPC-02 | Granularity of "namespace-private" local IPC (MVP §12 L934) | (b), because listeners and machinery are pooled and active contexts are on demand (MVP §12 L866 … | M0 (local IPC ownership, MVP §23 L1678) | open |
+| OD-RPC-03 | MVP §9 L611 says "namespace-private load balancer" while §3 L162 and §12 L866 describe a trusted pooled multi-namespace `nv-stx-lb` | (b), per MVP §12 L866, MVP §1 L34 and MVP §19 L1392 ("scoped pooled TLS/RDMA load balancer"); read … | M0 review | open |
+| OD-RPC-04 | Small-payload inline threshold value (MVP §12 L958) | 0 until M0 measurements show benefit; never above 64 KiB | M0 measurements | open |
+| OD-RPC-05 | Where the CP-019 metadata adapter endpoint runs (MVP §12 L880; diagram L128-L129) | (a); (c) contradicts "no raw database/PD credential" for the LB, so it is excluded unless the … | M0 with SEAM-03 | open |
+| OD-RPC-06 | Load report distribution at 64 nodes | (a) up to 64 storage nodes; measure; must not reuse the CP-020 telemetry path (MVP §16 L1163) | M3 scale test | open |
+| OD-RPC-07 | Capability issuer | (a), with format owned by SEAM-14 | M0 with SEAM-14 | open |
+| OD-RPC-08 | Permit authentication form | (b), so reconcile and recovery can prove delivery after session loss; (b) adopted by OD-RPC-17 (31 … | M0 with SEAM-13/05 | open |
+| OD-RPC-09 | Capability expiry time base on cards with unreliable clocks | defer to SEAM-14/06 time policy; this seam uses relative budgets only | M0 | open |
+| OD-RPC-10 | Who mints `CommitId` | Decided (b): the storage kernel allocates the CommitId at W1 when it accepts the Dispatch (SEAM-05 … | Decided 31 October 2026 (cross-seam … | closed in draft |
+| OD-RPC-11 | Protection write topology | (a): no forwarding chains, simpler fencing | M0 with SEAM-05/11 | open |
+| OD-RPC-12 | Permit digest algorithm | SHA-256 (FIPS-approved; the fsp01 card is a crypto-enabled B3220 SKU, but SHA-256 instruction … | M0 | open |
+| OD-RPC-13 | Whether nv-stx-lb/nv-stx-storage expose their own management listeners or are managed only through nv-stx-agent (COV L33 lists only node `/services`) | Decided (a), per SEAM-17 OD-MGT-14 and SEAM-19 OD-DEP-27: no management listeners on lb/storage; drain over the SEAM-19 §3.7 supervisor channel; SEAM-08 only propagates `GOAWAY` | Decided 31 Oct 2026 | closed in draft |
+| OD-RPC-14 | Default `route.mode` at M1 before profile evidence, and the tuned thresholds | `round_robin` with eligibility and load filtering; switch per workload profile once MVP §18 L1364 … | M1 (thresholds re-tuned at M3) | open |
+| OD-RPC-15 | Does an atomic reserve-on-dispatch (`ReserveInline`) satisfy MVP §12 L896 "reserve bounded execution credits at the chosen worker before dispatch"? | (a) as the baseline until M0 review; adopt (b) only if reviewers agree the wording's intent (no … | M0 review with SEAM-21 | open |
+| OD-RPC-16 | Presigned requests: MVP §12 L874 requires preserving the original query when delegating, but the query carries `X-Amz-Signature`, a bearer-like … | (a), because it is the reading consistent with the ARCH preservation rule; (b) needs … | M0 with SEAM-07/14 | open |
+| OD-RPC-17 | Ownership of the `FinalValidationPermit` field set and its authentication (SEAM-08, SEAM-09 and SEAM-05 each described a version) | Decided: SEAM-08 owns the FinalValidationPermit message: fields, authentication (OD-RPC-08 option … | Decided 31 October 2026 (cross-seam … | closed in draft |
+| OD-RPC-18 | Does `nvrpc/1` carry the CP-019 broker's `InfraCatalog`/`AdminDomain`/metadata-health operations for nv-stx-agent and `nv-stx-provider@cp-023` (SEAM-12 E-22, SEAM-03 OD-MD-09)? | (b): no; nv-stx-agent and CP-023 reach the broker over SEAM-12 `storage.broker.local` (0x0026, OD-NET-23 (a)) with SEAM-03's broker protocol (OD-MD-09); HELLO roles stay {`Lb`, `Storage`}; service 5 `BROKER` stays reserved and unused, is rejected with `METHOD_UNSUPPORTED` and is never reassigned; no nv-stx-agent → `nv-stx-rpc` edge | M0 with SEAM-03, SEAM-01, SEAM-12, SEAM-17, SEAM-19 | open |
+| OD-RPC-19 | How a C2 `AppendMeterCheckpoint` larger than `max_frame_body` crosses (up to 832 KiB against a 64 KiB default frame) | (a): the LB bounds each checkpoint to the negotiated limit and splits by consecutive `seq`; no protocol change (INV-RPC-28); SEAM-25 still to confirm that a split checkpoint keeps its evidence semantics | M0 with SEAM-25 and SEAM-03 | open |
+
+### SEAM-09 TR: Payload transport and typed buffers
+
+Source: [SEAM-09 §12](SEAM-09-data-transport.md#12-open-decisions). Skill: `nv-stx-seam-data-transport`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-TR-01 | Where do the `TransferBroker`/`RegisteredBufferLease` traits live? | (a): keeps the kernel free of device types and lets CP-015 depend on `nv-stx-transport` without the … | M0 freeze with SEAM-01 | open |
+| OD-TR-02 | Relay window size and credits | 1 MiB windows, 8 credits, 16 MiB max; tune from M0 relay measurements | M0 | open |
+| OD-TR-03 | Permit stream digest algorithm (decided jointly with SEAM-08 OD-RPC-12, which owns the permit) | SHA-256 over decoded logical bytes in offset order, matching SEAM-08's default; the per-window … | M0 with SEAM-08 | open |
+| OD-TR-04 | Local IPC payload channel and loans; meaning of "namespace-private" (MVP §12 L934) when one SEAM-08 local session carries several namespaces (SEAM-08 … | SEQPACKET control (SEAM-08) + one STREAM payload channel per (session, namespace), so no socket … | M0 (channel), M1 (loans) | open |
+| OD-TR-05 | Local peer authentication | `SO_PEERCRED` + distinct service uids + bind token from the authenticated control session … | M0 with SEAM-13 | open |
+| OD-TR-06 | Remote exposure mechanism on BF3/BF4 | Exact-range mechanism the pinned stack enforces; else isolated registration; else brokered staging … | M0 qualification | open |
+| OD-TR-07 | Production fabric protection | Baseline profiles declare `PlaintextIsolatedFabric` explicitly; production BF4 profile choice after … | M0/M1 | open |
+| OD-TR-08 | Push vs pull for TL-03/TL-04 | Push by the data holder (sender accounting); pull allowed when the provider requires, accounted at … | M0 | open |
+| OD-TR-09 | Small-payload inline threshold | 0 (disabled) until M1 measurements show setup cost matters | M1 | open |
+| OD-TR-10 | cuObject mapping and the unavoidable supporting-protocol exceptions to the "DOCA, cuStorage, NIXL and RDMA exclusively" requirement (MVP §22 L1593) | (a), with that exception list recorded as the M0 resolution; how "cuStorage" maps to nv-stx … | M0 | open |
+| OD-TR-11 | Descriptor expiry clock | Relative TTL: the dev card clock is unreliable and wall clocks are not a fencing primitive | M0 | open |
+| OD-TR-12 | Where the native accelerator adapter runs (MVP §3 L166 lists an "adapter pool") | In-process, one adapter instance per data-service process: trusted fast providers run inside … | M0 with SEAM-10/19 | open |
+| OD-TR-13 | kTLS with registered relay windows | Software TLS from the relay window (one counted copy) until kTLS/offload is qualified | M1 | open |
+| OD-TR-14 | When ACL/policy/transport-profile changes affect in-flight transfers (MVP §13 L989) | Recheck at every window grant and at least every 5 s; on revocation, or when the stream's actual … | M0 with SEAM-14 | open |
+| OD-TR-15 | Does M1 include a direct cuObject (TL-05) prototype? MVP §1 L42 says the first MVP proves "the accelerated path on a small BF4 cluster", while §21 … | (a): it satisfies every cited line without claiming an unqualified accelerated client path; any … | M0 | open |
+| OD-TR-16 | Oversize parts under `accelerated-strict`: MVP §8 L582 retains HTTPS for parts above one client registration, MVP §12 L958 says a profile that … | (a): §8 L582 states the HTTPS path explicitly and preserves the full object-size contract … | M0 with SEAM-07 | open |
+| OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2 … | (a), adopted by SEAM-08 (§3.2, §3.9): TR-carrying wire messages (`WindowGrant`, `StreamEnd`, `PayloadChannelToken`) are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files | M0 with SEAM-01 and SEAM-08 | open |
+| OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's … | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and … | M0 with SEAM-10, before the ABI v1 … | open |
+
+### SEAM-10 FFI: NVIDIA native adapter C ABI
+
+Source: [SEAM-10 §12](SEAM-10-native-ffi.md#12-open-decisions). Skill: `nv-stx-seam-native-ffi`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-FFI-01 | How is the shim linked and loaded? | (a): keeps lb/storage startable without NVIDIA libraries for DEV-0 raw storage and the core package … | M0 ABI freeze | open |
+| OD-FFI-02 | Handle representation | Generational values (stale-handle detection instead of UB) | M0 | open |
+| OD-FFI-03 | Completion delivery | Poll only in ABI v1; no Rust callbacks | M0 | open |
+| OD-FFI-04 | Which DOCA release is pinned? The dev card runs DOCA 3.0.0058; the architecture cites DOCA 3.4/3.5 documentation | Develop on 3.0.0058 now (no BFB change without operator go, brief §6); choose the production DOCA … | M0 | open |
+| OD-FFI-05 | DOCA AES-GCM GA vs alpha discrepancy (MVP §2 L72; §10 L696; NVI §2 L99; CHECK L208) | Advertise DOCA AES-GCM as `present_unqualified`; CP-011 uses a qualified Arm software … | M0 (vendor answer), before M1 … | open |
+| OD-FFI-06 | Which process links the cuObject server library, and does `nv-stx-lb` need any cuObject call for control/completion? | Worker (`nv-stx-storage`) only; LB forwards the token bytes opaquely and performs HTTP completion. … | M0 | open |
+| OD-FFI-07 | Shim build system | CMake for the `.so`; `cc` only for the layout probe; pinned `bindgen` output checked in | M0 | open |
+| OD-FFI-08 | Cross-namespace reuse of an exported window: how is old remote access revoked? | Deregister + reregister (`region_rekey`), cost measured in M0; switch only with vendor-documented … | M0 measurement, M2 qualification | open |
+| OD-FFI-09 | Scope of the NIXL runtime instance that owns registrations inside the shim (the exact NIXL object and its thread-safety qualify in M0) | One per process with per-window registrations and owner tags; no per-namespace instances (no … | M0 | open |
+| OD-FFI-10 | Qualified native processing workers: the architecture lets an approved Rust worker "submit compatible native work through separately qualified narrow … | (a) for M1 (API-P05 is M2, COV §5 L135); decide (b) vs (c) at M2 with OD-FFI-20, keeping device … | M2 | open |
+| OD-FFI-11 | Should independently loaded C-ABI providers (EXT) adopt this seam's `nvstx_hdr_t`/`required_flags`/status conventions? | Yes, to have one native convention set (§3.20) | M0 (with SEAM-16) | open |
+| OD-FFI-12 | Does `nv-stx-kms` use DOCA AES-GCM/SHA/PKA through the shim? | Not in M1; optional qualified profile later; Arm software crypto remains the qualified default (MVP … | M2 (with SEAM-22) | open |
+| OD-FFI-13 | Is device evidence (SPDM) ever collected through the shim? | Not through the shim; ID/NVP own the BMC collection path (MVP §3 L272) | M0 (with SEAM-13) | open |
+| OD-FFI-14 | Literal "DOCA, cuStorage, NIXL and RDMA exclusively" requirement and supporting-protocol exceptions (MVP §22 L1593; §23 L1682) | (a). Record as exceptions: HTTPS/TLS control, TCP to TiKV/PD, Linux XFS I/O, Unix-domain local IPC … | M0 | open |
+| OD-FFI-15 | Which LZ4 framing does DOCA decompression accept, and does CP-010's Arm compressor emit it? | Qualify on DOCA 3.0.0058 and the BF4 release; CP-010 emits only the accepted framing; PF records it … | M0 | open |
+| OD-FFI-16 | Which engines can prove quiescence after `STOP` (`fence_proof`)? | Treat every engine as `none` until vendor documentation or qualified tests justify more; production … | M0 → M2 | open |
+| OD-FFI-17 | Who owns the `NativeContext` and device contexts? CPD §4 L155 gives CP-015 "selected device contexts" and MVP §10 L617 says CP-015 supplies hardware … | (a): one owner of device contexts per process as the architecture assigns, no per-chunk RPC (CPD §4 … | M0 (with SEAM-09, SEAM-16, SEAM-01) | open |
+| OD-FFI-18 | An earlier SEAM-01 draft described `nv-stx-nvidia-sys` as compiling the shim behind feature `native` with `links = "nv_stx_shim"`, an … | Decided (a): adopted by SEAM-01 OD-WS-18 (SEAM-01 §3.2 crate table and §3.9 feature rule). (a) … | M0 ABI freeze (with SEAM-01) | closed in draft |
+| OD-FFI-19 | Export envelope size: 4096-byte bound and 3968-byte vendor payload (§3.16) versus the actual size of the pinned NIXL release's remote-access … | Measure in M0 against the pinned NIXL release and set the bound before the v1 freeze; never … | M0 | open |
+| OD-FFI-20 | Isolated active device domains for raw/native RDMA profiles (MKT §12 L612; CPD §1 L63; MVP §6 L430): does ABI v1 need a per-owner domain handle … | (b): M1 uses brokered profiles with exact-range per-window registration in the shared context … | M2 | open |
+
+### SEAM-11 TOP: Membership, inventory, rack topology and placement hints
+
+Source: [SEAM-11 §12](SEAM-11-cluster-topology.md#12-open-decisions). Skill: `nv-stx-seam-cluster-topology`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-TOP-01 | MVP §9 L611 says "namespace-private load balancer" while §1 L34, §3 L162, §12 L822/L866 and CONF L179 describe a pooled multi-namespace `nv-stx-lb` | (b), identical to OD-RPC-03; per-namespace instances contradict MVP §5 L361 | M0 review with SEAM-08 | open |
+| OD-TOP-02 | Instance identity form | (c), read through OD-TOP-24 option (c): the readable MVP `instance_id` is the per-card `NodeLabel` … | M0 with SEAM-02 | open |
+| OD-TOP-03 | Stable `RackId`/`SiteId` under `(site, rack)` names | (b), per MVP §16 L1111; `(site, rack)` stays the pool key at the API | M0 | open |
+| OD-TOP-04 | Topology generation scope | (a) plus per-node `domain_changed_at` (INV-TOP-41) | M0 | open |
+| OD-TOP-05 | Where `PlacementPolicy`/`MaintenancePlanner`/`RequestScorer` traits live | (a): argument types are topology types; SEAM-08 already names `nv_stx_topology::RequestScorer` | M0 with SEAM-01/16 | open |
+| OD-TOP-06 | Operator inventory import format and route | (a) as §3.7; NVP adapter emits the same document | M0 with SEAM-17/26 | open |
+| OD-TOP-07 | Who declares a node failed | (b) with conservative T (≥ 60 s) and quorum-committed transition, limited to fencing (MVP §17 … | M1 with SEAM-17 | open |
+| OD-TOP-08 | Relationship of node `/v1/health`, `/v1/readiness` and cluster `/v1/system/health` (ADMIN L26, L138) | (b): node routes report host + per-role readiness for that node only; system health aggregates … | M0 with SEAM-17 | open |
+| OD-TOP-09 | Membership authority before CP-023 exists (DEV-0 single node) | (b) through the real CP-019 slice in DEV-0; node journal never becomes a cluster database (MVP §20 … | DEV-0 | open |
+| OD-TOP-10 | Declared limits for ingress instances and KMS members (MVP §3 L82) | placeholder 256 ingress instances, 5 KMS members; replace with M0/M3 measurements | M0 (placeholder), M3 (published) | open |
+| OD-TOP-11 | Pool high/low-water marks | 80/75% initially, per-media override; replaced by the topology capacity model (MVP §5 L369) | M1 | open |
+| OD-TOP-12 | Anti-herding parameters (minimum improvement, EWMA) | (b) 5% and 200 µs; α = 0.3; tune from complete-path measurements (MVP §23 L1684) | M1-M3 | open |
+| OD-TOP-13 | Placement-cache global cap on BF4 | 64 MiB BF3 dev; BF4 value from M0 whole-stack fit | M0 | open |
+| OD-TOP-14 | Power-domain independence evidence form | (a) `independence_evidence` reference, operator-attested, audited | M1 | open |
+| OD-TOP-15 | Mapping topology to TiKV/PD placement configuration | qualify in M0 against the pinned TiKV/PD release; this seam only verifies outcomes | M0 with SEAM-03 | open |
+| OD-TOP-16 | "Development membership/key services" (PDE L64) are undefined | (a): development identities never mix with production membership (MVP §3 L252) | M0 with SEAM-13/22 | open |
+| OD-TOP-17 | Recording the provisional 99.99% availability target and durability-model inputs (MVP §11 L814), which no seam owns | (b) for the method, with TOP reports exposing per-dimension claims and the inputs (device failure … | M1 | open |
+| OD-TOP-18 | Ingress capacity-planning and benchmark method (MVP §12 L832-L836; benchmark profiles from one node to 64 storage nodes, MKT L624) | calculator here (§3.16); benchmark protocol in a qualification plan; CT-TOP-22/48 consume it | M1 | open |
+| OD-TOP-19 | KMS placement when fewer than three racks exist | (b) with explicit server-only label (MVP §10 L676 "where those racks exist") | M0 with SEAM-22 | open |
+| OD-TOP-20 | Network-services node with an operator-accessible BlueField (MVP §19 L1388) | keep `ServerKind::NetworkServicesNode` but refuse admission until its bill of materials is qualified | M3 | open |
+| OD-TOP-21 | Default node/rack/site fault policy and rebuild reserve per deployment (MVP §23 L1680: "select the required node/rack/site fault policy and reserve … | (a) for M1 (3-4 node BF4 clusters rarely span 3 racks); the deployment's chosen policy and its … | M1 | open |
+| OD-TOP-22 | Per-rack `1+N` counts, cross-rack surviving-capacity budget and the ingress group-membership reconciliation method (MVP §23 L1684); HAProxy version … | (b) pull by `view_generation` with reconcile-on-restart (MVP §12 L856), `N_r = 1` minimum per … | M1 (counts re-qualified M3) | open |
+| OD-TOP-23 | Is the rack-local PUT preference active while `route.mode = round_robin`? MVP §12 L906 makes it the PUT default; MVP §18 L1364 gates "locality/load … | (a): L906/L910 state it as the default and give its own override rules; L1364 is read as the … | M1 with SEAM-08 (OD-RPC-14) | open |
+| OD-TOP-24 | Identity and role types against SEAM-02 v0.1: SEAM-02 OD-DM-05 reads the MVP `instance_id` as a per-card `NodeLabel` and keys service instances as … | (c): per-role `InstanceId` minted once at role assignment, never derived; SEAM-02 has recorded `st`, `pw`, `dp`, `is` (0x0028-0x002B), `InstanceRef` and the generations; paired with OD-DM-05 | M0 with SEAM-02, SEAM-08, SEAM-13 … | open |
+| OD-TOP-25 | Layering of the per-role readiness record: `NodeInventoryReport.roles_present` and `selection_eligible` (§3.5, §3.9) use SEAM-19 §3.11 … | (a): one owner (SEAM-19); interim path `nv_stx_config::readiness::RoleReadiness`, re-exported by nv-stx-runtime (SEAM-01 §3.4; SEAM-19 OD-DEP-29) | M0 with SEAM-01, SEAM-19 | open |
+
+### SEAM-12 NET: Networks, listeners, ports and endpoints
+
+Source: [SEAM-12 §12](SEAM-12-network-topology.md#12-open-decisions). Skill: `nv-stx-seam-network-topology`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-NET-01 | Who writes and reconciles HAProxy backends: nv-stx-agent, the console, or customer-managed (MVP §12 L856, L860 do not say) | Rendering always in the management authority (`S/ingress-groups/{id}/frontend-config`); delivery … | M0 (with SEAM-17, SEAM-23) | open |
+| OD-NET-02 | HAProxy check mechanism | (a); (b) only if bounded dynamic weights prove necessary in M1 measurements, on a source-restricted … | M0 (pinned HAProxy) | open |
+| OD-NET-03 | HAProxy version pin and VIP/failover arrangement (MVP §23 L1684) | Pin one HAProxy LTS release in M0; nv-stx runs no VIP daemon on cards by default; deployment … | M0 pin, M1 arrangement | open |
+| OD-NET-04 | MVP §9 L611 "namespace-private load balancer" versus pooled nv-stx-lb (MVP §12 L866; §19 L1392) | (a): consistent with "no separate LB process or pool per namespace" (MVP §1 L34) and pooled … | M0 | open |
+| OD-NET-05 | `/v1/recovery` "explicitly configured recovery HTTPS access" (ADMIN §9.4 L320): same listener or separate | (a), disabled unless configured; the local recovery socket is always present | M0 | open |
+| OD-NET-06 | Default port numbers | As §3.3; M0 checks the BF3 and BF4 platform baselines (DTS, DMS, kubelet, OVS) for conflicts | M0 | open |
+| OD-NET-07 | Producer-to-publisher fast batch transport | QUIC datagrams remotely, `AF_UNIX` locally; reliable checkpoints over TCP mTLS (with SEAM-18) | M0 | open |
+| OD-NET-08 | Which process hosts the CP-020 baseline service and `cp020.telemetry.checkpoint` (formerly `agent.telemetry.checkpoint`) | Decided with SEAM-18: (c) `nv-stx-provider@cp-020` in its baseline role on nodes assigned SEAM-11 `DeploymentRole::TelemetryBaseline`; listeners `RoleAssigned(TelemetryBaseline)` | Decided 31 Oct 2026 (with SEAM-18) | closed in draft |
+| OD-NET-09 | RDMA connection establishment and metadata exchange for NIXL/UCX and DOCA RDMA | Exchange endpoint data over the authenticated SEAM-08 session if the pinned NIXL/UCX supports it … | M0 | open |
+| OD-NET-10 | Plane collapse in production; KMS card separation reading | Allow by explicit declaration with firewall expectations on lb/storage cards; never on KMS cards | M0 | open |
+| OD-NET-11 | Rebinding a retired alias string to another namespace | Only after an explicit audited super-administrator release | M1 | open |
+| OD-NET-12 | PROXY protocol v2 by default in production | On for managed frontends (budgets and audit source need it); optional for customer-managed | M1 | open |
+| OD-NET-13 | Cluster management endpoint form | DNS name listing the `agent.mgmt.cluster` addresses of management-authority hosts with client … | M1 | open |
+| OD-NET-14 | Development card management plane and PDK console address | Probe in DEV-0; use `oob_net0` if reachable, otherwise a declared Management+Frontend collapse on … | DEV-0 | open |
+| OD-NET-15 | Outbound HTTP `CONNECT` proxy for the console channel | Supported when explicitly configured, TLS end to end, never a TLS-intercepting proxy | M1 | open |
+| OD-NET-16 | New DM ID kinds for `IngressGroupId` (also SEAM-11 `IngressGroup.group_id`), `FrontendId`, `EgressGrantId`; ingress members are keyed by SEAM-11 … | Closed: NET `0x00F0-0x00FF` as recorded in SEAM-02 §3.2 (`ig` 0x00F0 `IngressGroupId`, `fr` 0x00F2 `FrontendId`); `EgressGrantId` = EXT 0x0049 `xg`; 0x00F1 `mb` retired | Closed 31 Oct 2026 (with SEAM-02) | closed in draft |
+| OD-NET-17 | IPv6 | Dual-stack in code and tests from DEV-0; qualification on IPv4 first, IPv6 by M3 | M1 | open |
+| OD-NET-18 | TLS 1.2 on management/control listeners | TLS 1.3 only for all non-S3 listeners; S3 per OD-S3-05 | M0 | open |
+| OD-NET-19 | Who dials the BMC Redfish `ComponentIntegrity` interface for BF3 SPDM evidence: the architecture says the evidence "may" be collected that way (CONF … | = SEAM-13 OD-ID-05 (owner), same default: (a) agent-mediated; (b) verifier-direct only where BMC credentials must not reach the card; NET keeps the E-15 initiator and `Platform`-plane grant | M0 (with SEAM-13 OD-ID-05) | open |
+| OD-NET-20 | How connector workers reach external services: MKT L186 requires default-deny egress, MKT L174 speaks of a connector's "approved egress" and MKT L673 … | (a) for DEV-2 and M1 (single enforcement point, no host firewall change, INV-NET-02); revisit (c) … | M0 (with SEAM-16) | open |
+| OD-NET-21 | Alignment of local sockets with SEAM-17/SEAM-19: (1) `svc.supervisor` listening side (SEAM-17 §3.21.1: services connect to the agent's socket … | Decided (cross-seam audit, 31 Oct 2026, aligned with the SEAM-17 and SEAM-19 fixes): (1a), the role … | Decided 31 Oct 2026 (with SEAM-17 … | closed in draft |
+| OD-NET-22 | How a browser presents the WebTransport session credential to a rack publisher without putting it in the URL (MVP §16 L1157, L1189) | (a), closing the session if no valid credential arrives within 5 s; (b) only if M0 qualification of … | M0 (with SEAM-18) | open |
+| OD-NET-23 | How nv-stx-agent and `nv-stx-provider@cp-023` reach the CP-019 broker in nv-stx-storage for `InfraCatalog`/`AdminDomain` (E-22) | (a): the local listener 0x0026 `storage.broker.local`, keeping data-path sockets closed to the agent; protocol SEAM-03's per OD-MD-09, not `nvrpc/1` (SEAM-08 OD-RPC-18 (b)) | M0 (with SEAM-03, SEAM-08, SEAM-17, SEAM-19) | open |
+
+### SEAM-13 ID: Service identity, mTLS, device attestation and admission
+
+Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `nv-stx-seam-service-identity`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-ID-01 | Custody of the cluster identity root | (a) for M1, signing only member certificates, issuing CAs, trust bundles and bootstrap admissions … | M0 | open |
+| OD-ID-02 | Signature algorithms for MK, service leaves, CAs and decisions | ECDSA P-256 leaves, P-384 CAs, ES256 decisions for M1 (rustls/webpki and TiKV/PD compatibility on … | M0 | open |
+| OD-ID-03 | Verifier state store and HA | (a), three members for HA, at least two on distinct cards in production, one in development; avoids … | M0 with SEAM-22 | open |
+| OD-ID-04 | Hybrid key exchange on `svc`/`meta` planes. The baseline requires the hybrid group only for `hybrid-kms` (MVP §10 L726); the companion plan requires … | preferred with reporting at M1 (required already on `kms`); required for any confidential-profile … | M0 | open |
+| OD-ID-05 | Evidence collection path | agent-mediated (MVP §3 L142); verifier-direct only where BMC credentials must not reach the card | M0 (after fsp01 BMC probe) | open |
+| OD-ID-06 | Endpoint private-key custody across a 1+N pool | both, default per-member CSR keys (key never leaves the member); imported keys for operators whose … | M0 with SEAM-07/SEAM-12 | open |
+| OD-ID-07 | Verifier placement and naming (the architecture places verifier/admission workers in "trusted shared management services" but names neither the … | BF cards in the shared management pool: with a KMS fleet, co-located on KMS cards (separate uid and … | M0 | open |
+| OD-ID-08 | Who serves `/v1/system/admission` (COV L221 vs API-B16 COV L48) | cluster scope served by the verifier through management-host forwarding; node scope read-only … | M0 with SEAM-17 | open |
+| OD-ID-09 | Enrollment protocol and message shapes (DIST §3 L86) | RFC 8628 pattern with §3.6 fields; exact shapes frozen with CON | M0 with SEAM-23 | open |
+| OD-ID-10 | Bounded unattended enrollment grant (DIST §3 L90) | §3.6 rule 7 | M0 with SEAM-23 | open |
+| OD-ID-11 | Enrollment-claim verbs differ: node create/inspect/cancel (ADMIN §1.3 L62) vs `S/enrollment-claims` inspect/consume/renew (ADMIN §9.3 L295) | = SEAM-17 OD-MGT-03 (a): one node-authority `/v1/system/enrollment-claims` resource with `kind`; `cluster_join` consumed via `/{claim_id}/consume`; no cluster `S/enrollment-claims` | M0 with SEAM-17/SEAM-23 | open |
+| OD-ID-12 | ID kinds (challenges, evidence, reference sets, policies, issued certificates, members, revocations, bundles, grants) and new generation newtypes … | SEAM-02 range `0x00E0-0x00EF` (recorded under SEAM-02 OD-DM-20; `RevocationId` prefix `rx`, since … | M0 with SEAM-02 | open |
+| OD-ID-13 | Lifetimes and refresh defaults | §3.25, then tuned from fsp01 BMC latency and M3 load | M0 (MVP §3 L278) | open |
+| OD-ID-14 | MK and service-key storage (MVP §15 L1017 requires "qualified local protected storage" for the card identity key) | file-backed baseline, qualified in M0 as the "local protected storage" (permissions, uid … | M0 | open |
+| OD-ID-15 | BF4 evidence schema and fixtures (MVP §3 L272; CONF §3 L110) | obtain BF4 fixtures for the M0 exit evidence (MVP §21 L1570 requires "actual BF3/BF4 … | M0 exit (fixtures); M1 (BF4 production … | open |
+| OD-ID-16 | TiKV/PD TLS capabilities on the pinned build (name restriction, certificate reload) | plane-only restriction is sufficient; qualify reload, else rolling restart within renewal window | M0 | open |
+| OD-ID-17 | Identity issuance in a single-card development domain. Tension: no requester self-approval and a host-installed verifier cannot approve its host (MVP … | (c): violates neither rule, matches SEAM-15 OD-KEY-13 (development trust anchors generated at mode … | DEV-0 | open |
+| OD-ID-18 | Service-key persistence across process restart | persisted under §3.12 conditions, so TiKV/PD restarts survive short verifier outages | M0 | open |
+| OD-ID-19 | One card key or two: MVP §15 L1017 speaks of a "unique identity key", DIST §3 L85 of an "immutable local identity and locally generated management … | (a): `NodeId` is the immutable identity (MVP §3 L256), so a separate long-lived identity key adds a … | M0 with SEAM-23 | open |
+| OD-ID-20 | Is the built-in management host one process with the node agent? MVP §3 L170 names `nv-stx-agent`, MVP §3 L181/L187 a "small resident management … | (a): `MK`, `MTK` and the host journal floors stay in one process and uid; if (b) is chosen, `MK` … | M0 with SEAM-19 | open |
+| OD-ID-21 | Custody of service secret rings (§3.19) given that verifier credentials/state are separate from key custody (MVP §3 L169) | (a) for M1, with ring keys in a store separate from decision/CA keys and audited as service … | M0 with SEAM-02/SEAM-03/SEAM-07 | open |
+| OD-ID-22 | Single console owner: absolute or default? MVP §3 L242 ("One logical console owner is active at a time") and §15 L1025 read as absolute; ADMIN §1.3 … | (a) for M0-M3: no multi-owner mode is specified anywhere, and INV-ID-38 enforces one owner | M0 with SEAM-23 | open |
+| OD-ID-23 | Server certificate of `agent.mgmt.cluster` (SEAM-12 0x0007) behind the shared name `mgmt.{cluster_zone}` | (c): `svc` leaf `agent` with that SAN by default; an operator-installed certificate when configured | M1 with SEAM-12 (OD-NET-13) | open |
+
+### SEAM-14 AUZ: Authentication, principals and authorization
+
+Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx-seam-authn-authz`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-AUZ-01 | Where SigV4 secrets are unsealed | (d) `CredentialAuthority` in nv-stx-storage beside the CP-019 broker; nv-stx-lb derives only through SEAM-08 C2 method 4 (SEAM-03 OD-MD-12) and implements `SigningKeyProvider` in nv-stx-lb | M0 with SEAM-13, SEAM-07, SEAM-08 … | open |
+| OD-AUZ-02 | Custody and AEAD for the credential sealing key (management tokens are opaque and need no MAC key, OD-AUZ-14) | (a): identity must work without data KMS (ADMIN §3 L97); align with OD-DM-08; the credential … | M0 with SEAM-13 | open |
+| OD-AUZ-03 | Password hash | (a) default with (b) as a selectable named policy; FIPS certification is not a product requirement … | M0 after A78AE measurement | open |
+| OD-AUZ-04 | Capability authentication | (a), defined in §3.15.1: TLS exporter on mTLS, X25519 ECDH + HKDF on Unix-domain sockets, keyed by SEAM-08 HELLO `cap_key_id` | M0 with SEAM-08, SEAM-13 | open |
+| OD-AUZ-05 | Expiry time base on cards with unreliable clocks | (b), aligning OD-RPC-09 | M0 with SEAM-06, SEAM-08 | open |
+| OD-AUZ-06 | Guard granularity | Follows SEAM-03 OD-MD-07 (stripes, S = K = 16, benchmark in M1) and OD-MD-24 (a) (namespace mirrors), with the same defaults | M0 with SEAM-03 (S benchmark M1) | open |
+| OD-AUZ-07 | When ACL changes affect in-flight transfers (MVP §13 L989 leaves this open) | ≤ 5 s and at every credit grant and manifest-page boundary; supersedes the 10 s figure in OD-IO-06 … | M0 with SEAM-05, SEAM-09 | open |
+| OD-AUZ-08 | Bucket policy grammar | (a): avoids implying IAM compatibility (ADMIN §1 L15); S3 `?policy` stays `501` in the MVP. FF-010 … | M0 | open |
+| OD-AUZ-09 | Role catalogue, action names and condition grammar (ADMIN §2 L89 does not enumerate them), and how a management `ActionId` is derived from its route | §3.9 as v1; custom roles narrow only; `ActionId` = `mgmt:` + SEAM-17 `OperationName` (console routes `console:`); the `node:` and `recovery:` planes are retired; multi-word segments keep SEAM-17's underscores; every `mgmt:` ID is generated from the SEAM-17 route registry, never hand-written | M0 freeze of the action/resource matrix … | open |
+| OD-AUZ-10 | Identity/SID source (MVP §23 L1682) | (c): (a) by default, (b) per namespace through admin-approved mappings | M1 planning; confirm with product owner | open |
+| OD-AUZ-11 | LIST entry visibility in Windows mode | (b): matches "no unauthorized name disclosure" (MVP §18 L1266); report scan cost separately | M1 | open |
+| OD-AUZ-12 | Traverse checking | (a) default, (b) per namespace profile | M2 | open |
+| OD-AUZ-13 | M1 reference `AuthenticationProvider` mechanism | (a): real exchange, no external dependency, runs on the card; (b) later for MFA flow tests | M0 | open |
+| OD-AUZ-14 | Token form, spelling and lifetime table (conflict with SEAM-17 §3.10.2) | (b): every use already checks session state (ADMIN §3.1 L118), so a MAC adds no revocation benefit … | M0 with SEAM-17 | open |
+| OD-AUZ-15 | Cluster-scope login transaction storage without sticky sessions | (b) for single-step, (a) for multi-step callbacks | M1 | open |
+| OD-AUZ-16 | How a namespace selects Windows ACL mode | (a): an authorization-model change is a migration, never a toggle | M1 with SEAM-02 | open |
+| OD-AUZ-17 | Value-schema ownership split with MD for AUZ record families | AUZ owns logical schemas and descriptor/SID-mapping schema; MD owns key bytes and storage (reader … | M0 with SEAM-03 | open |
+| OD-AUZ-18 | Card versus console authority on the shared `/v1/system/` prefix (DIST §6 L147) | Every token is audience-bound (`NodeMgmt`, `ClusterMgmt`, `ConsoleMgmt`, `Recovery`); `Audience::Dev` retired; `Audience::Kms(KeyAuthorityId)` for assertions only; SEAM-17 owns the text forms | M0 with SEAM-02, SEAM-17, SEAM-23 | open |
+| OD-AUZ-19 | Behaviour when CP-018 is absent but CP-021 is installed | Refuse S3 readiness until a configured evaluator is admitted; requests 503 | M0 | open |
+| OD-AUZ-20 | First login of an unmapped external identity | (a) default; (b) per realm, off by default, never auto-active | M1 | open |
+| OD-AUZ-21 | Signing-key grant lifetime for long presigned URLs | as §3.8, with credential guard read per request | M0 with SEAM-07 | open |
+| OD-AUZ-22 | Future confidential owner trust/key policy | reserved constraint and extension field; policy defined by the confidential phase (CONF) | Confidential C0 | open |
+| OD-AUZ-23 | Node recovery credential form | (a), provisioned at enablement/enrollment, held offline | M0 with SEAM-17 | open |
+| OD-AUZ-24 | Secret delivery versus idempotent replay of credential creation | (a): honours "returned once" (ADMIN §3 L97) | M0 with SEAM-20 | open |
+| OD-AUZ-25 | ID kind codes, prefixes and the scoped-capability type name | (b); SEAM-02 §3.2 has recorded the range and the prefixes, including `sk` (OD-DM-20), and SEAM-04 … | M0 with SEAM-02, SEAM-04, SEAM-17 | open |
+| OD-AUZ-26 | Whether bucket creation gives the creator a data binding | (c) with default (a) for ordinary namespaces and (b) for Windows-mode namespaces, where the … | M0 | open |
+| OD-AUZ-27 | `KmsAdminAssertion` and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a): this seam owns it; roles `system.kms-admin` and `node.kms-officer` (node authority, so officers act while TiKV or CP-023 are down); signed with the minter's `svc` leaf (SEAM-13 §3.19.1 `authz-assertion`) | M0 with SEAM-22, SEAM-17, SEAM-13 | open |
+
+### SEAM-15 KEY: KeyProvider and nv-stx-kms client
+
+Source: [SEAM-15 §12](SEAM-15-key-provider.md#12-open-decisions). Skill: `nv-stx-seam-key-provider`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-KEY-01 | MVP §10 L732 describes `KeyProvider` with KMS/HSM adapter detail (KMIP, PKCS#11, per-namespace HSM sessions), while MVP §4 L290 and ADMIN §9.4 L316 … | (b): the client never sees HSM sessions, and LB/storage must not link adapter code (MVP §4 L290) | M0 (with SEAM-22) | open |
+| OD-KEY-02 | Wrap construction for `object-record` and `backup-wrap` | (a): deterministic, no nonce accounting, context bound by derivation; confirm by crypto review and … | M0 | open |
+| OD-KEY-03 | Lease timing, revocation classes and documented deadline (MVP §3 L278 leaves values to M0) | §3.11.3 `standard` as default, `strict` selectable per namespace policy; publish the deadline … | M0 qualification | open |
+| OD-KEY-04 | What are nv-stx-lb's "configured ingress key purposes" (MVP §3 L137)? | (a) default empty, with `audit-seal` configurable if SEAM-18 has the LB seal audit … | M0 (with SEAM-18, SEAM-09) | open |
+| OD-KEY-05 | Colocated development transport | (a): one code path; still run the remote PQ endpoint in interop tests (MVP §10 L682) | M0 | open |
+| OD-KEY-06 | Session granularity and framing: "no cross-namespace session reuse" (MVP §10 L738) versus connection reuse (L682, L730); share the `nvrpc/1` codec? | (a) with a separate `NVKM` codec in `nv-stx-kms-proto`; measure session counts and handshake cost … | M0 | open |
+| OD-KEY-07 | `nv-stx-kms-client` is `forbid(unsafe)` in SEAM-01, but the locked arena needs `mlock`/`madvise` | (b): one reviewed implementation for both sides; SEAM-01 updated in the same change | M0 (with SEAM-01) | open |
+| OD-KEY-08 | Signature algorithms: M1 classical record signatures and ML-DSA-65 mode/context string | ECDSA P-384 for M1; ML-DSA-65 pure with the context string if the pinned `aws-lc-rs` supports it … | M0 (M2 for ML-DSA) | open |
+| OD-KEY-09 | Are RDMA-compatible fabric protection keys (MVP §12 L956) released through the KMS? | (b) unless the qualified BF4 fabric suite requires KMS keying; keep code 0x0008 reserved | M0 (with SEAM-09) | open |
+| OD-KEY-10 | Non-leader member behaviour | (b): simpler fencing, explicit to the client; SEAM-22 may add (a) later behind a feature bit | M0 (with SEAM-22) | open |
+| OD-KEY-11 | Read-side DEK caching in mode 1 | (a) with the small bounds of §3.16; measure; (b) is acceptable if the unwrap cost is negligible on … | M0 measurement | open |
+| OD-KEY-12 | `manifest-auth` algorithm and trigger | HMAC-SHA-384, required for every encrypted domain (MVP §10 L639 "independently authenticate … | M0 (with SEAM-04) | open |
+| OD-KEY-13 | "Development membership/key services" are undefined (PDE §3 L64) | (a); production KMS refuses development identities; anchors discarded at mode exit | M0 (with SEAM-13, SEAM-19) | open |
+| OD-KEY-14 | Sealing construction for `metadata-value` and `audit-seal` (many values per key) | per-process subkey … | M0 (with SEAM-03, SEAM-18) | open |
+| OD-KEY-15 | Fingerprint secret delivery | (a); (b) would be a per-chunk network call (MVP §10 L641) | M0 | open |
+| OD-KEY-16 | Registering ID kinds `0x0060-0x0064` and struct code `0x1501` (KeyRef v1, SEAM-15 range `0x15xx`) in SEAM-02 | add in the change that freezes this document | M0 | open |
+| OD-KEY-17 | In-flight operations at revocation | (a); a grace period would weaken the documented deadline | M0 | open |
+| OD-KEY-18 | MVP §10 L633 allows dedup reuse within "the same bucket encryption-profile/domain", while MVP §9 L590 and §18 L1337 forbid envelope/dedup reuse … | Closed 31 October 2026 with (a): SEAM-02 owns `BucketEncryptionProfile` and the reuse rule, and its … | Closed (follows SEAM-02 OD-DM-16, M0) | closed in draft |
+| OD-KEY-19 | Which processes host the non-storage key roles, and is nv-stx-agent a `nvkms/1` client? | Decided (a): every working key stays in storage processes; nv-stx-agent is never a `nvkms/1` client (SEAM-13 §3.13, SEAM-22 §3.16, SEAM-12 E-03); `BackupWorker` host stays SEAM-24 OD-BAK-21 | Decided 31 Oct 2026 (with SEAM-12, SEAM-13, SEAM-22; SEAM-24 OD-BAK-21 open) | closed in draft |
+| OD-KEY-20 | Error envelope on the KMS wire: SEAM-20 §3 says the KMS protocol carries `ErrorStatus`, and seeds only some `KEY_*`/`KMS_*` codes | (a): `KeyStatus` keeps exhaustive client matching, SEAM-20 stays the single taxonomy; wire `DEVELOPMENT_MODE_CONFLICT` uses SEAM-22 `KMS_DEV_MODE_CONFLICT` | M0 (with SEAM-20) | open |
+| OD-KEY-21 | Where KMS administration (member/quorum/sealed state, unseal/recovery, `/v1/system/key-providers`, `N/keys`) is served: COV §2 L46 lists it as … | Closed (a), by SEAM-22 OD-KMS-01 and SEAM-17 OD-MGT-08 (a): `KmsAdmin` reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the SCC; nothing on `kms.client` | Closed (owner SEAM-22 OD-KMS-01, with SEAM-17 OD-MGT-08) | closed in draft |
+| OD-KEY-22 | Exact `aws-lc-rs`/`rustls` releases, the hybrid group wire specification and the APIs used for group restriction, negotiated-group readout, KWP and … | Pin at M0 in the compatibility manifest after qualifying on the fsp01 BF3 (glibc 2.35, aarch64) and … | M0 | open |
+
+### SEAM-16 EXT: Extension host, hooks, providers and packages
+
+Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `nv-stx-seam-plugin-extension`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-EXT-01 | SEAM-05 places `HookGate`/`PublicationApi` in `nv-stx-object-io` with `nv-stx-extension` depending on it; SEAM-01 forbids same-layer L4 edges | (a); update SEAM-05 §3.3 in the same change | M0 freeze with SEAM-01/SEAM-05 | open |
+| OD-EXT-02 | Home of `EvidenceState`, `ReleaseState`, `PublicationProfile`, `ReceiptRef` needed by MD (L2), IO (L4) and EXT | (a), adopting SEAM-05's six `ReleaseState` values plus the separate per-gate `EvidenceState` of MKT … | M0 with SEAM-02/03/05 | open |
+| OD-EXT-03 | Provider artifact form (resolves OD-WS-04) given "unselected packages physically absent" (MVP §18 L1342) | Foundation static; CP-009..CP-012 (b) with a generated native shim crate `nv-stx-provider-abi` … | M0 measurement | open |
+| OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive … | M0 with SEAM-01/SEAM-08/SEAM-19 | open |
+| OD-EXT-05 | Worker spawn and confinement mechanism | (a), qualified on kernel 5.15, for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 … | M0 with SEAM-19 | open |
+| OD-EXT-06 | Worker RPC encoding | (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 | open |
+| OD-EXT-07 | Provider C ABI conventions | Adopt (answers OD-FFI-11 yes) | M0 with SEAM-10 | open |
+| OD-EXT-08 | Package container, signature and provenance envelope: DIST fixes the bound fields and one immutable format for unsigned development and signed … | = SEAM-19 OD-DEP-07/08 (owner): `.nvx` v1 with embedded DSSE and an OCI projection; `artifact_digest` = sha256(JCS(`manifest.json`)); OCI mapping per SEAM-23 OD-CON-26 | M0 with SEAM-19 (owner), SEAM-23 | open |
+| OD-EXT-09 | Evidence state wire name `malicious` for non-scanner rejects | Keep MKT names; add closed enum `reject_kind` = `content-policy` \| `malware` \| `schema` \| … | M0 | open |
+| OD-EXT-10 | Ownership of the secret-reference store and whether scoped tokens may reach workers | (a); `Injected` default, `ScopedTokenToWorker` only for destination-scoped short-lived tokens | M1 with SEAM-03/15/17 | open |
+| OD-EXT-11 | Who runs `get.admit` | (a) [ARCH basis MVP §9 L613] | M1 | open |
+| OD-EXT-12 | Authenticating receipts between services | (a) | M0 with SEAM-08/SEAM-13 | open |
+| OD-EXT-13 | Job claiming | (a); revisit if CP-019 contention measured in M1 | M1 | open |
+| OD-EXT-14 | Default limits (§3.30) | Measure on BF3 in M0 and BF4 in M1; publish in the compatibility manifest | M0/M1 | open |
+| OD-EXT-15 | Home of the PCFG engine | Resolved: SEAM-17 owns the engine (OD-MGT-06); this seam carries, lints and runs callbacks (§3.22.1) | Resolved 31 October 2026 (cross-seam … | closed in draft |
+| OD-EXT-16 | Remote worker transport and stage | `nvwk/1` over TLS 1.3, no 0-RTT; M2 | M2 | open |
+| OD-EXT-17 | Names of HEAD/LIST completion observations | `head.completed`, `list.completed` | M0 | open |
+| OD-EXT-18 | `PipelineGeneration` vs SEAM-03 `binding_set_generation` | One value advanced by transform-selection and binding-set changes | M0 with SEAM-03 | open |
+| OD-EXT-19 | Where configuration callback preview workers run, including on a host with no data service (owner SEAM-19 OD-DEP-17) | = SEAM-19 OD-DEP-17: the storage extension host, or the CP-023 process with no data service; never the agent; with neither, pending validation | M0 with SEAM-19 (owner, OD-DEP-17) and SEAM-17 | open |
+| OD-EXT-20 | Effect of receipt expiry on already released versions | Opt-in per binding; default none | M2 | open |
+| OD-EXT-21 | `throttle-source` backlog policy | Required-gate bindings only | M1 with SEAM-21 | open |
+| OD-EXT-22 | CP-001 HTTPS destination protocol/security profile (CPD §3 L97 says decide in M0) | Egress profile `https-webhook-v1`: TLS 1.3, broker-injected HMAC-SHA256 signature header, no … | M0 with CP-001 | open |
+| OD-EXT-23 | Licence/entitlement expiry contract (MKT §13 L669 requires an explicit contract) | Binding `Suspended(entitlement)` for new work; required gates follow their failure policy … | M1 | open |
+| OD-EXT-24 | Deduplication across mutually distrustful principals inside one namespace creates an existence oracle (CONF §5.2 L202 asks for an assessment; MVP §10 … | (b): baseline keeps (a) semantics, CP-009 accepts a `reduction_domain` narrowing that bucket owners … | M1 with SEAM-04/SEAM-15 | open |
+| OD-EXT-25 | CP-011 implementation used for M0 measurements and the first BF3 profile, given that DOCA AES-GCM status is inconsistent (GA vs alpha) between the … | (a) as the baseline; add (b) only after it is qualified in M0 on DOCA 3.0.0058 (fsp01) and … | M0 | open |
+| OD-EXT-26 | NVIDIA adapters whose vendor contracts do not exist yet (Sentry/Tower: announced, no public versioned SDK/wire schema; DOCA Memos: no public … | (a): families and manifest `integration` slot reserved, every method `EXT_UNSUPPORTED`, no endpoint … | each adapter's profile gate | open |
+| OD-EXT-27 | Channel between a systemd provider unit and its host (agent or data service) for `nvpv/1`, and between nv-stx-agent and a provider hosted by a data service that declares `nv-stx.mgmt-handler.v1` | (a): `nv-stx-provider@<cp>.socket` at `providers/<cp>/nvpv.sock` for the host, plus `nv-stx-provider-mgmt@<cp>.socket` at `provider-mgmt/<cp>/mgmt.sock` (group `nvstx-agent`, SEAM-12 0x0063, `nv-stx.mgmt-handler.v1` only) for a provider hosted by nv-stx-lb or nv-stx-storage; (c) loopback TCP and (d) relay through the data service are rejected | M0 with SEAM-19/SEAM-12 | open |
+| OD-EXT-28 | Home of the `ProcessingAuthority` trait (SEAM-01 §3.4 places it in `nv-stx-extension`, but the kernel publication guards and `nv-stx-object-io` must … | (a), consistent with OD-EXT-01; update SEAM-01 §3.4 in the same change | M0 with SEAM-01/SEAM-05 | open |
+| OD-EXT-29 | Provider-initiated requests on `nvpv/1`: CP-005 must call the kernel (`RecoveryHost`, `RestoreHost`, `ImportHost`) while `nvpv/1` v1 had only host → … | (a), as SEAM-24 OD-BAK-20 recommends: provider-initiated `REQUEST`/`RESPONSE` scoped to the family's `host_methods[]` (§3.19.5); one authenticated channel | M0 with SEAM-24 | open |
+
+### SEAM-17 MGT: Management API, CLI and console channel
+
+Source: [SEAM-17 §12](SEAM-17-management-api.md#12-open-decisions). Skill: `nv-stx-seam-management-api`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-MGT-01 | How are the node and cluster endpoints separated? | (a): distinct listeners; SEAM-12 implements it with `agent.mgmt.cluster` (0x0007, port 7445) and OD-NET-13 (DNS name plus optional VIP) | M0 with SEAM-12 | open |
+| OD-MGT-02 | Product dispatch and the SCC reused SEAM-08's `nvrpc/1` frame, but SEAM-01's `nv-stx-agent` dependency list omits `nv-stx-rpc` | Resolved (cross-seam audit, 31 Oct 2026): the agent links `nv-stx-extension-api` (`nvpv/1` codec … | Closed | closed in draft |
+| OD-MGT-03 | Enrollment-claim verbs differ between ADMIN §1.3 L62 (create/inspect/cancel) and §9.3 L295 (inspect/consume/renew) | (a) as §3.17.1 | M0 with SEAM-23, SEAM-13 | open |
+| OD-MGT-04 | Relationship of `/v1/health`, `/v1/readiness` and `/v1/system/health` | (a) | M0 | open |
+| OD-MGT-05 | Upload route for core artifacts (ADMIN names only `/v1/system/plugin-packages/uploads`; ADMIN §1.1 L38 says core upload reuses the machinery with … | (a): the architecture says to reuse the machinery, and uploads are not installations | M0 with SEAM-19, SEAM-23 | open |
+| OD-MGT-06 | Owner of the PCFG descriptor profile and engine | (a) as §3.16.1 | M0 with SEAM-16 | open |
+| OD-MGT-07 | "Explicitly configured recovery HTTPS access": separate listener or the node listener | (a): consistent with the no-second-listener rule for development (ADMIN §9.5 L338), the footprint … | M0 with SEAM-12 | open |
+| OD-MGT-08 | Where KMS administration terminates | (a), the SEAM-22 OD-KMS-01 path: member-local over the SCC; cluster operations CP-023 → KMS card `agent.mgmt` `/v1/system/kms/admin-requests` → SCC, with `KMS_NOT_LEADER` retry | M0 with SEAM-22, SEAM-15 | open |
+| OD-MGT-09 | Behaviour when the audit reserve fills (MVP §16 L1195) | (a) | M0 with SEAM-18 | open |
+| OD-MGT-10 | Mode counter name (PDE "mode generation" vs DIST "mode epoch") and type | Closed in favour of SEAM-19 OD-DEP-12: `development_epoch` (SEAM-02 `DevelopmentEpoch`) on every … | Closed | closed in draft |
+| OD-MGT-11 | Who serves `S/admission/*` and `/v1/system/admission` | (a) | M0 with SEAM-13 | open |
+| OD-MGT-12 | `AuthorityScope` in SEAM-02 had `Node` and `Cluster` only, but console endpoints advertise their own scope | Resolved (a): SEAM-02 §3.6 has `AuthorityScope::Console(ConsoleId)` (wire value 3); the console audience text form is added | Closed | closed in draft |
+| OD-MGT-13 | Is the uid-0 peer credential on `agent.mgmt.local` enough for node-scope administration? | (a): sudo is the architecture's local authority for `development enable` and `console register` … | M0 with SEAM-14 | open |
+| OD-MGT-14 | Do lb/storage/kms expose management listeners (OD-RPC-13)? | Resolved (a) with SEAM-12 OD-NET-21 option (1a): the role binds … | Closed | closed in draft |
+| OD-MGT-15 | Which process terminates FP-01 service operations (`N/vector-queries`, `N/rag-queries`, `N/context-caches`, `N/datasets`, `N/resource-reservations`)? | (a), decided when the owning FF stage ships; registry keeps them `Reserved` until then | Owning FF/A stage | open |
+| OD-MGT-16 | `/dev/v1` hosting and schema ownership | (a) as PDE §4 L78 places it on the PDK console API | M0 with SEAM-23 | open |
+| OD-MGT-17 | Schema directories `schemas/config/pcfg/` and `schemas/rpc/mgmt/` versus SEAM-19's configuration schemas | (a) | M0 with SEAM-01, SEAM-19 | open |
+| OD-MGT-18 | SEAM-02 ID kinds for MGT resources | Upload sessions use SEAM-16 `PackageUploadId` (`pu_`, 0x004E) for every `artifact_kind`, including … | M0 with SEAM-02 | open |
+| OD-MGT-19 | Which cards serve `agent.mgmt.cluster`, and how they reach CP-018/CP-019 (nv-stx-storage) and CP-021 (nv-stx-lb) when not running that role service | (a): a SEAM-11 §3.8 `DeploymentRole` (`ClusterManagement` requested); HA by the DNS name plus optional VIP of SEAM-12 OD-NET-13; cross-card reach (i), a relay over the data card's `agent.mgmt` and SCC as for `KmsAdmin`; card-local SCC dispatch until decided | M1 with SEAM-11, SEAM-12, SEAM-13 | open |
+| OD-MGT-20 | Token format | (a): immediate revocation, small state; the same decision as SEAM-14 OD-AUZ-14, which also fixes … | M0 with SEAM-14 | open |
+| OD-MGT-21 | Failpoint registry ownership and build gating | (a) | M0 with SEAM-01, SEAM-05, SEAM-19 … | open |
+| OD-MGT-22 | Reproduction bundle schema ownership | (a) | M0 with SEAM-18 | open |
+| OD-MGT-23 | Qualification-manifest, capability-manifest and supported profile/API/format matrix ownership (shared by agent, harness, console, release process and … | (a) | M0 with SEAM-01, SEAM-13, SEAM-26 | open |
+| OD-MGT-24 | Catalogue on cards versus the console | (a) | M1 with SEAM-23 | open |
+| OD-MGT-25 | Arbitrary-precision arithmetic for exact numbers | (a), subject to SEAM-01 dependency policy | M0 with SEAM-01 | open |
+| OD-MGT-26 | Must node desired configuration be signed when applied by an authenticated node administrator? | (a); the session is the authentication for direct applies | M0 with SEAM-13, SEAM-23 | open |
+| OD-MGT-27 | Unauthenticated `/v1/health` minimal form; tension with "TLS/authentication and bounded pre-authentication queues still apply on a private management … | (a) so the harness can gate runs before login (MVP §18 L1282); if the M0 review reads MVP §3 L185 … | M0 | open |
+| OD-MGT-28 | Browser sessions for the later graphical console: "an authenticated same-origin session or authorized fetch stream" (MVP §16 L1157) | (a); the graphical console is later work (MVP §21 L1574) and (a) keeps CSRF surface off cards | Before the graphical console design | open |
+| OD-MGT-29 | Dispatch bodies larger than one control frame | Resolved (d): dispatch runs on `nvpv/1`; bodies up to `max_body` (256 KiB) travel whole, larger ones up to the family `body_bound` (1 MiB request / 4 MiB response) as `BODY_FOLLOWS` + `DATA` 0x13 frames under `CREDIT` (SEAM-16 §3.19.5) | Closed | closed in draft |
+| OD-MGT-30 | Are `nv-stx-agent` (MVP §3 service table L170) and the "built-in management host"/"small resident management agent" (MVP §3 L181, §20 L1416) one … | (a): MVP §3 L187 requires one supervised resident host process when enabled and idle, and ADMIN … | M0 with SEAM-19 | open |
+| OD-MGT-31 | Node and console routes share `/v1/system/...` and are told apart only by advertised authority (ADMIN §1.3 L68; DIST §6 L147; COV §5 L144): which … | (a) keeps the architecture's paths; `nv-stxctl` profiles name the endpoint and therefore the … | M0 with SEAM-23 | open |
+| OD-MGT-32 | Envelope of the "capability-checked frames" that carry node operations and `/dev/v1` actions over the card channel (PDE §4 L78) | (a) | M0 with SEAM-23 | open |
+| OD-MGT-33 | Transition graph of the per-card rollout states (`desired`, `downloading`, `verified/staged`, `installing`, `waiting`, `active`, `failed` … | (a) | M0 with SEAM-23 | open |
+| OD-MGT-34 | Final names of the writer-lock routes and header (`/v1/namespaces/{id}/writer-locks`, `x-nv-stx-lock-token` are stated as proposed nv-stx extensions … | (a) | M0 with SEAM-06, SEAM-07 | open |
+| OD-MGT-35 | Ordering of the admin-domain `Operation` record (family `0x0A`) with a namespace-scoped mutation answered 202 | (a) two-step, as §3.7 (no new record family); (b) if SEAM-03 prefers one transaction | M0 with SEAM-03 | open |
+| OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (c) as §3.20: a cluster read-only recovery-status route, not an alias (the drift check forbids aliases, COV §1 L27) | M0 with SEAM-24 | open |
+
+### SEAM-18 TEL: Logs, audit, metrics, traces and rack telemetry
+
+Source: [SEAM-18 §12](SEAM-18-telemetry-audit.md#12-open-decisions). Skill: `nv-stx-seam-telemetry-audit`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-TEL-01 | Which party issues the assignment descriptor ("the existing namespace management authority", MVP §16 L1145) | (a): CP-020 planner proposes, the management authority validates against TOP's topology generation … | M0 with SEAM-03, SEAM-11, SEAM-17 | open |
+| OD-TEL-02 | Is the headless `nv-stx-console` on the telemetry path? | (a); `nv-stx-console` may later serve the static UI assets (CON) but never relays or aggregates … | M0 with SEAM-23 | open |
+| OD-TEL-03 | Audit reserve full behaviour (MVP §16 L1195 says "such as") | (a) | M0 with SEAM-07, SEAM-21 | open |
+| OD-TEL-04 | Where R1 lives for infrastructure/administrative audit | (a) | M0 with SEAM-03 | open |
+| OD-TEL-05 | Read-access audit when namespace policy requires it | (a) | M0 with SEAM-07, SEAM-05 | open |
+| OD-TEL-06 | QUIC/WebTransport stack and browser matrix (MVP §23 L1686) | One stack, exact pins, added to the SEAM-01 allowlist with `rustls` for `cp-020-rack-telemetry` and … | M0 with SEAM-01, SEAM-12 | open |
+| OD-TEL-07 | Internal fast-batch transport collector → publisher | (a), same stack as OD-TEL-06; `AF_UNIX` seqpacket on the same card; reliable checkpoints over TCP … | M0 with SEAM-12 | open |
+| OD-TEL-08 | Baseline service placement and partitioning | (a), placement constrained so the checkpoint route never depends on a single fast publisher … | Hosting process: decided; partitioning … | open |
+| OD-TEL-09 | SSE payload encoding | JSON (browser-native, low rate) | M0 | open |
+| OD-TEL-10 | Trace identity for console/PDK-originated operations | Mint new `RequestId` on the card with a span link (`parent_untrusted`) | M0 with SEAM-23 | open |
+| OD-TEL-11 | Producer `boot_seq` persistence | Persisted counter in node state + random nonce | M0 with SEAM-19 | open |
+| OD-TEL-12 | Histogram representation | Fixed explicit sets in v1; evaluate exponential in M3 | M0 | open |
+| OD-TEL-13 | `bucket` label in namespace metrics | Opt-in per namespace, bounded by bucket limit and series budget | M1 | open |
+| OD-TEL-14 | Audit batch signature algorithm and key | Service identity key per SEAM-13; sealing cadence 256 events/256 KiB/200 ms | M0 with SEAM-13 | open |
+| OD-TEL-15 | Browser rendering budget (30 FPS paint, decode, resume) has no catalogue seam | Leave to the M4 console design; TEL keeps only stream-side obligations | M4 planning | open |
+| OD-TEL-16 | Fast-channel client in the core-only `nv-stxctl` | Feature-gated: included only if the measured core-only installed size stays within MVP §3 L195 … | M0 with SEAM-19 | open |
+| OD-TEL-17 | Split of the 16 MiB empty-host state budget and log sink | Own bounded files with SEAM-19's proposed split (identity/config 1 MiB, journal 4 MiB, audit 6 MiB … | M0 with SEAM-19, SEAM-20 | open |
+| OD-TEL-18 | OS audit source for SSH/OS reconciliation on the card | Discover on the qualified image; journald + sshd records as minimum, recorded as … | DEV-1 | open |
+| OD-TEL-19 | Route paths for fast-session tickets and causal explanations | `POST /v1/namespaces/{id}/observability/racks/sessions`; `D/requests/{id}/explanation` per PDE | M0 with SEAM-17 | open |
+| OD-TEL-20 | Where the authoritative telemetry assignment lives and how wide `ShardId` is: SEAM-03 allocates infrastructure family `0x11 TelemetryAssignment` … | Width decided 31 Oct 2026: `shard_id` = 16-byte SEAM-02 kind 0x00A2 (`hd`) in SEAM-03 family `0x11` and NVTB/NVTF; location still open, default (a) | Width decided; location M0 with SEAM-03, SEAM-11 | open |
+| OD-TEL-21 | Management problem document when the audit reserve fills | (c): management problem per SEAM-20 §3.21: `code = resource_exhausted` … | M0 with SEAM-17, SEAM-20, SEAM-21 | open |
+
+### SEAM-19 DEP: Process model, packaging, configuration and on-card layout
+
+Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: `nv-stx-seam-deployment-runtime`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-DEP-01 | Container of the core-only package for "one package-manager operation", and whether "offline verification/install and inventory/removal through … | (a'): the package manager can verify, install, inventory and remove offline with normal host … | M0 | open |
+| OD-DEP-02 | Core upgrade mechanism | (a) | M0 | open |
+| OD-DEP-03 | New core never reaches readiness before commit | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized … | M0 | open |
+| OD-DEP-04 | Agent privilege model | (a) | M0 | open |
+| OD-DEP-05 | Role unit lifecycle | (a) (single lifecycle owner, MVP §3 L170) | M0 | open |
+| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a), measured launch latency; decide with SEAM-16 | M0 (SEAM-16) | open |
+| OD-DEP-07 | Artifact container | (a) | M0 freeze | open |
+| OD-DEP-08 | Signature envelope and algorithms | (a), Cosign-compatible ECDSA P-256 default; ML-DSA-65 reserved | M0 freeze | open |
+| OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list | M0 (with SEAM-16/17/23) | open |
+| OD-DEP-10 | Journal payload encoding | deterministic CBOR (compact, bounded state budget) | M0 | open |
+| OD-DEP-11 | Bootstrap file format | TOML with the same key names; `nv-stxctl` may accept YAML for authoring desired state | M0 | open |
+| OD-DEP-12 | Name of the mode counter (PDE "transition generation" vs DIST "mode epoch") | `development_epoch` (`DevelopmentEpoch`, SEAM-02) everywhere; no alias | M0 | open |
+| OD-DEP-13 | Local privileged path for `development enable/disable` | (a); fail closed when the agent is down | M0 | open |
+| OD-DEP-14 | KMS state store process model | (a), library chosen by SEAM-22 at M0 (MVP §10 L676) | M0 (SEAM-22) | open |
+| OD-DEP-15 | Verifier placement and member count (the architecture places the pool in "trusted shared management services" on admitted cards, MVP §3 L169, L260 … | (a), with (b) allowed; (c) is excluded because it would put a server service off BlueField (MVP §22 … | M0 (SEAM-13) | open |
+| OD-DEP-16 | Production platform, process identity and HA model of the headless console backend (OD-WS-09; the verifier is fixed to admitted BlueField cards by … | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console … | M0 | open |
+| OD-DEP-17 | Where configuration preview workers run (PCFG §3 L81) | storage extension host (or CP-023 process when no data service), never the agent; absent ⇒ "pending … | M0 (SEAM-16/17) | open |
+| OD-DEP-18 | `nv-stx-agent` and the built-in management host as one process and binary | one (MVP §3 L187 "one supervised resident host process") | M0 | open |
+| OD-DEP-19 | Top-level `packaging/` directory | add (SEAM-01 to confirm) | M0 (SEAM-01) | open |
+| OD-DEP-20 | Pointer: fsp01 development storage (host-exported NVMe-oF XFS disk), owned by SEAM-04 OD-PF-20 | SEAM-04's default: (c) with (a)'s labelling | DEV-0 (operator and M0 review, with SEAM-04) | open |
+| OD-DEP-21 | Agent `WatchdogSec` vs idle wakeups | 60 s (one ping per 30 s), measured against the wakeup target | M0 | open |
+| OD-DEP-22 | Revoking development SSH access on disable | runbook plus recorded fingerprints; helper verb only if M0 qualifies a safe edit of … | DEV-1 | open |
+| OD-DEP-23 | Minimum systemd/cgroup for qualified OSes | require unified v2; preflight fails with `DEP_PLATFORM_UNSUPPORTED` otherwise | M0 | open |
+| OD-DEP-24 | Pointer: upload route for core artifacts, owned by SEAM-17 OD-MGT-05 (also SEAM-23 OD-CON-21) | (a): one uploads route with an immutable `artifact_kind` | M0 (SEAM-17, with SEAM-19, SEAM-23) | open |
+| OD-DEP-25 | Pointer: "explicitly configured recovery HTTPS access" (ADMIN §9.4 L320), owned by SEAM-12 OD-NET-05 (also SEAM-17 OD-MGT-07) | (a): a route family on `agent.mgmt`, disabled unless configured; no second listener | M0 (SEAM-12, with SEAM-17) | open |
+| OD-DEP-26 | CP-020 publisher and 1 Hz baseline process model | separate process with its own budget ("resource-bounded companion", MVP §16 L1141) | M0 (SEAM-18) | open |
+| OD-DEP-27 | Do `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms` expose their own management listeners, or are they managed only through the agent (COV §2 L33 lists … | Resolved by SEAM-17 OD-MGT-14 (a) and SEAM-12 OD-NET-21 (1a): one management surface; the per-role health probe was dropped; only `lb.readiness` (0x0012) remains | Closed | closed in draft |
+| OD-DEP-28 | Is KMS colocated on a production LB/storage card a supported profile in M1? MVP §3 L218 says production KMS placement is dedicated by default and … | (b): M1 exit evidence names only the dedicated topology; the weaker profile needs its own … | M0 | open |
+| OD-DEP-29 | Cross-reference: crate home of the per-role readiness record types and `NodeMode` (SEAM-11 OD-TOP-25) | (a), as OD-TOP-25: the types live in `nv-stx-config`, with SEAM-19 as type owner | M0 (with SEAM-11 OD-TOP-25) | open |
+
+### SEAM-20 ERR: Error taxonomy, retries and idempotency
+
+Source: [SEAM-20 §12](SEAM-20-errors-retries.md#12-open-decisions). Skill: `nv-stx-seam-errors-retries`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-ERR-01 | Dependency direction between `nv-stx-types` and `nv-stx-errors`: SEAM-01 says `nv-stx-errors` has no internal deps and the L0 edge is … | (a), matching SEAM-01; SEAM-02 updates `seams-consumed = ["SEAM-20"]` | M0 | open |
+| OD-ERR-02 | Registry fragment format and names. Before the 31 October 2026 cross-seam audit the neighbours proposed: SEAM-03 `md.toml`; SEAM-05 … | (a); every listed neighbour renames to its target name (§3.4), applied in the 31 October 2026 … | M0 | open |
+| OD-ERR-03 | Management error document format | (a) | M0 with SEAM-17 | open |
+| OD-ERR-04 | HTTP status for validation failures and revision conflicts | 422 `validation_failed`, 412 `revision_conflict` (`If-Match`), 409 for state conflicts | M0 with SEAM-17 | open |
+| OD-ERR-05 | S3 status for a missing selected provider or failed provider (SEAM-05 left 500/503 open) | `503 ServiceUnavailable`, no `Retry-After` unless the provider is restarting | M0 with SEAM-07 | open |
+| OD-ERR-06 | Idempotency retention and node-journal capacity | 24 h default, configurable 1 h-7 d; node journal 1,024 records or 1 MiB inside SEAM-19's 4 MiB journal share; inline replay bodies ≤ 1 KiB | M0, measured in DEV-0 | open |
+| OD-ERR-07 | Deadline type in `NormalizedOperation` (an earlier SEAM-07 draft used absolute `UnixMillis`) | Decided (a), applied in SEAM-07: `NormalizedOperation` tag 14 is a process-local `Deadline`; `budget_ms` across processes | Decided 31 Oct 2026 | closed in draft |
+| OD-ERR-08 | How negative tests read the rejecting guard | (a); no new response headers | M0 with SEAM-01/SEAM-18 | open |
+| OD-ERR-09 | Retry budget parameters | 10 %/10, configurable per profile | DEV-1 measurement | open |
+| OD-ERR-10 | Default `Retry-After` for `SlowDown` and lock conflicts | ADM supplies the value per SEAM-21 §3.11 (rate deficit, clamped 1..30 s, ±20 % jitter); 1 s only … | M0 with SEAM-21/SEAM-06 | open |
+| OD-ERR-11 | Kind for feature state `disabled` | `unsupported_feature` with `ERR_FEATURE_DISABLED` | M0 with SEAM-17 | open |
+| OD-ERR-12 | Audit reserve full (shared with OD-S3-16 and SEAM-18) | `resource_exhausted` → 503 for audited mutations, reads and recovery continue | M0 with SEAM-07/SEAM-18 | open |
+| OD-ERR-13 | Response to `CompleteMultipartUpload` retried after it completed | Return the stored result for the idempotency window, subject to the SEAM-07 client matrix | M0 with SEAM-05/SEAM-07 | open |
+| OD-ERR-14 | Whether plugin-declared codes may appear on the S3 wire | Never on S3; own-scope management and job results only | M0 with SEAM-16 | open |
+| OD-ERR-15 | nv-stxctl exit-code scheme | Custom table, stable from M1 | M0 with SEAM-17 | open |
+| OD-ERR-16 | Idempotency-record timestamps for cluster scope | TSO physical time if the pinned client exposes it (qualify in M0); never node wall clock | M0 with SEAM-03 | open |
+| OD-ERR-17 | Behaviour when a feature in state `implemented-unqualified` is invoked outside development mode. COV §3 L75 defines the state; MVP §6 L395 requires … | (a) for production profiles, (b) inside development mode only | M0 with SEAM-17 | open |
+| OD-ERR-18 | Management `code` for metadata quorum loss behind a configured function. ADMIN §1.1 L42 says configured functions with failed/missing dependencies … | (b) on management routes; S3 (503) and internal wires keep kind `quorum_unavailable`; §3.21's … | M0 with SEAM-17 | open |
+| OD-ERR-19 | Reconcile the management problem document with SEAM-17's earlier draft (§3.8 and its catalogue, `mgmt-error-codes.v1.json` renamed `mgt.v1.toml` … | Decided (a), applied in SEAM-17 §3.8: closed `code` vocabulary, e.g. `session_expired` → `AUZ_TOKEN_EXPIRED` (`AUZ_SESSION_REVOKED` when revoked); `MGT_SESSION_EXPIRED` retired | Decided 31 Oct 2026 | closed in draft |
+
+### SEAM-21 ADM: Admission, quotas, fairness and backpressure
+
+Source: [SEAM-21 §12](SEAM-21-admission-quotas.md#12-open-decisions). Skill: `nv-stx-seam-admission-quotas`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-ADM-01 | S3 wire code for quota exceeded and over-limit | (a), with detail `over_limit` when applicable; shared with OD-S3-10 | M0 with SEAM-07 | open |
+| OD-ADM-02 | Reservation mode for small single-request PUTs | (a) for DEV-0 and M1; adopt (b) per profile only if M0 shows the extra transaction dominates … | M0 measurement | open |
+| OD-ADM-03 | Meaning of `Disabled` versus `UnlimitedWithinParent` (ADMIN §6 L210 names both without defining them) | (a) | M0 with SEAM-17 | open |
+| OD-ADM-04 | Storage ceiling composition | (a) | M0 | open |
+| OD-ADM-05 | Rate/concurrency shares across nv-stx-lb members | (a) for M1; evaluate (b) at M3 against HAProxy connection skew | M3 | open |
+| OD-ADM-06 | Overwrites while over-limit | (b): (a) would block capacity-reducing writes that ADMIN §6 L216 says must stay available and would … | M1 | open |
+| OD-ADM-07 | Escrow layout | (a); measure conflict rates in M0; (b) needs a SEAM-03 change | M0 with SEAM-03 | open |
+| OD-ADM-08 | Grant sizing when a namespace or principal has no own ceiling | (b), chunk max(1 GiB, 5 % of the tenant ceiling), extend at 25 % remaining | M1 | open |
+| OD-ADM-09 | Who may extend grants, and what `budget.extend` is | (b) with (b1): a SEAM-14 `CapKind` `BudgetExtend` (code 12, allocated in SEAM-14 §3.15), storage kernel → in-process CP-019 `InfraCatalog`; envelopes and reclaims stay (a) | M0 with SEAM-14 (SEAM-03, SEAM-13) | open |
+| OD-ADM-10 | Record placement | As stated in §3.8; requires SEAM-03 additions | M0 with SEAM-03 | open |
+| OD-ADM-11 | New ID kinds and generations | ADM `0x00B0-0x00BF` as recorded in SEAM-02 §3.2 (OD-DM-20): `qr` `ReservationId`, `qg` `GrantId`, `qc` `QuotaReconciliationId`; generations requested for SEAM-02 §3.8 | M0 with SEAM-02 | open |
+| OD-ADM-12 | Crate edge for capacity vectors | (a), listed in `layers.toml` | M0 with SEAM-01/11 | open |
+| OD-ADM-13 | `object_count` semantics | (a) | M1 | open |
+| OD-ADM-14 | Data reduction in guarantee arithmetic | (a), because reduction is not guaranteed | M1 | open |
+| OD-ADM-15 | Management code for queue-full overload | (a), as SEAM-20 §3.3 and §3.21 define it; per-caller rate limits (`ADM_RATE_LIMITED` … | M0 with SEAM-17/20 | open |
+| OD-ADM-16 | Pre-auth source key granularity and its shared encoding | /32 and /64; one shared `SourceKey` byte encoding under SEAM-01 OD-WS-19 (a), pinned by `schemas/records/adm/fixtures/source-key/v1/` (CT-ADM-58) | M0 with SEAM-07 and SEAM-12 | open |
+| OD-ADM-17 | LB counter checkpoint interval, unacknowledged bound and gap reporting | Follow OD-BIL-02 and OD-BIL-19 (a): `CHECKPOINT_PERIOD_MS` 60 s; at most 16 unacknowledged checkpoints or 15 min per namespace, then `StopBillable` | M0 with SEAM-25 | open |
+| OD-ADM-18 | Split of fit checking between DEP and ADM | (a) | M0 with SEAM-19 | open |
+| OD-ADM-19 | `active_writer_locks` and `background_jobs` semantics | concurrency counts; `active_writer_locks` reported only in M1 | M1 with SEAM-06 | open |
+| OD-ADM-20 | Management problem code when the audit reserve fills | (c): Management problem per SEAM-20 §3.21 (`code = resource_exhausted` … | M0 with SEAM-17/18/20 | open |
+| OD-ADM-21 | Which process executes infrastructure-domain grant and envelope transactions (the architecture names an "infrastructure authority" but no process … | (a): (c) would put tenant budget state into the recovery host, against CPD §1 L45 and COV §4 L123 … | M0 with SEAM-03/13/17 | open |
+| OD-ADM-22 | What "the sum of all namespace demands" means in the surviving-capacity test (MVP §12 L822 names demands "with separate per-namespace guarantees and … | (a), because burst is best effort and unreserved (MVP §6 L438) and (b) would make large ceilings … | M1 with SEAM-11 | open |
+
+### SEAM-22 KMS: nv-stx-kms key authority, state and recovery
+
+Source: [SEAM-22 §12](SEAM-22-kms-service.md#12-open-decisions). Skill: `nv-stx-seam-kms-service`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-KMS-01 | Where do `KmsAdmin` types live and how do cluster key routes (CP-023 on another card) reach the KMS? COV §2 L46 lists KMS administration as … | Resolved (31 October 2026 cross-seam audit) to the SCC-only path: types stay in the … | closed | closed in draft |
+| OD-KMS-02 | Consensus/state library (MVP §10 L676 leaves the choice to M0) | (a) if its aarch64 build, snapshot API, initial-term control (OD-KMS-07), campaign control … | M0 | open |
+| OD-KMS-03 | Does an authority recovery root (ARR) that unwraps every NSK escrow conflict with "no tenant-wide or cluster-wide root that unwraps every namespace" … | (a), with the honest statement that k officers can recover every namespace in the … | M0 (architecture owner) | open |
+| OD-KMS-04 | Escrow and share format | (a) for M1 with a reviewed GF(256) implementation and test vectors; revisit (c) at M2 | M0 (M2 for PQ escrow) | open |
+| OD-KMS-05 | Automatic peer unseal on member restart | (a) by default with policy switch `peer_unseal = false` for stricter sites | M0 | open |
+| OD-KMS-06 | Commit every lease issuance/renewal through quorum (with audit) versus leader-local decisions under a leader lease with asynchronous audit | (a): it gives the "current quorum-authorized decision" and durable audit by construction; measure … | M0 | open |
+| OD-KMS-07 | How a restored authority dominates stamps clients saw before the loss | (a): no wire change; confirm the selected library accepts an initial term | M0 (with SEAM-15) | open |
+| OD-KMS-08 | Backup-before-use for new key versions/domains | (a) with automatic incremental push when a destination is configured | M0 | open |
+| OD-KMS-09 | KMS backup destinations | (a) mandatory and (b) optional for M1; (c) only if that cluster is independent of this one and … | M0 | open |
+| OD-KMS-10 | Reinstating revoked versions | (a): old versions must stay recoverable while objects, WORM versions or backups depend on them (MVP … | M0 | open |
+| OD-KMS-11 | Destruction approvals and cooling period | 2 approvers excluding the requester; 7 days | M0 | open |
+| OD-KMS-12 | Store value construction | (a) pending crypto review | M0 | open |
+| OD-KMS-13 | TLS resumption on KMS listeners | (a): connections are long-lived; revisit only with handshake-cost evidence. Compatible with SEAM-15 … | M0 (with SEAM-15) | open |
+| OD-KMS-14 | Development local socket path: SEAM-12 lists `kms/kms.sock`, SEAM-19 lists `/run/nv-stx/kms/local.sock` | Resolved (31 October 2026 verification): SEAM-12 §3.3 (`kms.local`) now names `kms/local.sock` … | closed | closed in draft |
+| OD-KMS-15 | Role names for fleet KMS administration and officers, officer authentication when TiKV/CP-023 are down, and the signed authorization assertion type … | (a): separation of key and platform duties (MVP §10 L667); owned by SEAM-14 OD-AUZ-27 (`KmsAdminAssertion`, `system.kms-admin`, `node.kms-officer`) | M0 (owned by SEAM-14; with SEAM-17) | open |
+| OD-KMS-16 | May sealed members campaign for leadership? | (a) if the selected library supports it; otherwise (b) with immediate leadership transfer after … | M0 | open |
+| OD-KMS-17 | The "explicitly weaker" colocated production profile (MVP §10 L682). MVP §3 L218 says "production KMS placement is dedicated by default; combined … | not in M1; decide at M3 with separate qualification and labels, never reported as the dedicated … | M0 (reading), M3 (offer) | open |
+| OD-KMS-18 | Register ID kinds `0x0070-0x0076` in SEAM-02 | Resolved: SEAM-02 §3.2 records `0x0070`-`0x0076` (OD-DM-20) | closed | closed in draft |
+| OD-KMS-19 | Home of the optional RustCrypto provider: SEAM-01 puts `rustcrypto-pqc` in `nv-stx-kms-core`, MVP §20 L1477 puts KMS crypto in CP-022 | (b) with SEAM-01 updated in the same change | M0 (with SEAM-01) | open |
+| OD-KMS-20 | Provider connection pools: MVP §10 L667 allows shared pools, L732 requires per-namespace connection/session pools | (a) | M0 / M2 per provider | open |
+| OD-KMS-21 | Multiple consensus groups per authority for scale ("shared group ... by default", MVP §10 L676) | (a); revisit with M3 measurements | M3 | open |
+| OD-KMS-22 | Limits: namespaces per authority, sessions per member, audit budget | measure in M0 on BF3, publish at M3 | M0 / M3 | open |
+| OD-KMS-23 | Verifier co-located on KMS cards (MVP §3 L274 allows it) | (a) per SEAM-19 `kms-card` profile, with hardening record covering both | M0 (with SEAM-13, SEAM-19) | open |
+| OD-KMS-24 | `EnsureKeyDomain` authorization: may CP-023 create a domain automatically when a namespace first selects a key-using feature? | (a) for creation; destruction always needs key admins and approvals | M0 (with SEAM-14) | open |
+
+### SEAM-23 CON: Console registry, enrollment channel and package distribution
+
+Source: [SEAM-23 §12](SEAM-23-console-distribution.md#12-open-decisions). Skill: `nv-stx-seam-console-distribution`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-CON-01 | Console store backend and HA | (a) for M0-M1 behind the `ConsoleStore` trait; (b) qualified in M3; never the storage TiKV/PD | M0 | open |
+| OD-CON-02 | Channel transport binding (ADMIN §1.3 L65 says "pull/control framing") | (a) default, (c) as feature `transport.pull` for proxy-hostile networks; direct HTTPS (DIST §4 … | M0 | open |
+| OD-CON-03 | Channel body encoding | (a) | M0 with SEAM-08, SEAM-19 | open |
+| OD-CON-04 | Enrollment protocol shape (DIST §3 L86 "where that protocol is selected") | (a); route name `/redeem` instead of a separate token endpoint | M0 with SEAM-13 (OD-ID-09) | open |
+| OD-CON-05 | Which process serves which `/v1/system/` route and how clients choose authority | (a) (with OD-AUZ-18, OD-MGT-12) | M0 | open |
+| OD-CON-06 | Per-card state machine details: meaning of `waiting`, place of `verifying`, retry edges | §3.18.2 (union of ADMIN and DIST; `waiting` with reason) | M0 with SEAM-19 | open |
+| OD-CON-07 | Console process name, platform and HA model (DIST §4 L113 leaves them open) | adopt `nv-stx-console`; aarch64 Linux for production, workstation targets for PDK | M0 with SEAM-01, SEAM-19 | open |
+| OD-CON-08 | Offline bundle container (MKT §13 L667) | (a): no new container | M0 with SEAM-19 | open |
+| OD-CON-09 | Package source configuration route | `S/package-sources` with write-only credential references | M0 with SEAM-17 | open |
+| OD-CON-10 | Scope and signing of console desired state (MVP §15 L1027 "signed, versioned desired state" covering networking, tenant/namespace lifecycle … | (a); cluster desired state stays with the cluster authority | M0 with SEAM-17, SEAM-11 | open |
+| OD-CON-11 | Expired credential recovery | (a) | M0 with SEAM-13 | open |
+| OD-CON-12 | Home of console-administration CLI | (a): one CLI generated from both OpenAPI documents | M0 with SEAM-17 | open |
+| OD-CON-13 | Custody of console keys (TLS, device-management CA, desired-state key) | (a) for PDK and M1 with documented rotation; (b) for production M3; never the customer KMS roots … | M1 | open |
+| OD-CON-14 | Owner-authorized remote transfer vs SEAM-17 "transfer never over the channel" | (a) default off; reconcile SEAM-17 §3.17.4 wording | M0 with SEAM-17 | open |
+| OD-CON-15 | Bounded unattended enrollment grant contents (DIST §3 L90) | adopt SEAM-13 shape; never wildcard | M0 with SEAM-13 (OD-ID-10) | open |
+| OD-CON-16 | Console access to cluster offline-safety reports and coexistence with CP-023 rollout | (a), with node-level generation checks preventing concurrent orchestrators | M1 with SEAM-11, SEAM-17 | open |
+| OD-CON-17 | Cache and artifact size defaults | adopt; revise from M0 measurements | M0 | open |
+| OD-CON-18 | Enrollment-claim verbs (ADMIN §1.3 L62 vs §9.3 L295) | adopt SEAM-17's: node `console_pairing`/`transfer`/`reauthorization` kinds here | M0 with SEAM-17, SEAM-13 (OD-ID-11) | open |
+| OD-CON-19 | ID kind codes `0x00C0-0x00C6` and their prefixes | (b): SEAM-02 §3.2 records `0x00C0-0x00CF`; MGT kinds `cb`, `nc`, `ds`, `db` (0x001A, 0x001B, 0x001D, 0x001E; `ds` issued by the PDK console); core upgrades use `OperationId` 0x0017; 0x001C `ug` retired | M0 with SEAM-02 | open |
+| OD-CON-20 | Layer edges for `nv-stx-console-proto` | add edges | M0 with SEAM-01 | open |
+| OD-CON-21 | Core upload route naming (`artifact_kind=core` through `S/plugin-packages/uploads`, ADMIN §1.1 L38) | keep single route with immutable `artifact_kind` (SEAM-17 OD-MGT-05) | M0 with SEAM-17, SEAM-19 | open |
+| OD-CON-22 | Trusted time on cards for credential validity (fsp01 clock > 1 year behind) | require trusted time (SEAM-06/SEAM-13); DEV-0 prerequisite step sets it from the host | DEV-0 with SEAM-06 | open |
+| OD-CON-23 | Tenant-private package availability: console fanout or cluster placement service (DIST §5 L132) | (a) for M1; revisit at M3 | M1 with SEAM-16 | open |
+| OD-CON-24 | One name and type for the development-mode counter: "mode epoch" (DIST §2.1 L51, L55; ADMIN §9.5 L336), "mode and transition generation" (PDE §3 … | (a) (§3.3): `development_epoch`, typed as the SEAM-02 `Generation` (`NonZeroU64`, first value 1) | M0 with SEAM-02, SEAM-17, SEAM-19 | open |
+| OD-CON-25 | May a production-role console host development sessions for a card it already owns? PDE §3 L60 lets "the same logical console relationship" manage … | (a): keeps unsigned artifacts out of production caches (§3.16.4) | M0 with SEAM-17 | open |
+| OD-CON-26 | Registry protocol and identity mapping for imports: the architecture says only "OCI-compatible registry with ORAS", enterprise mirrors and offline … | (a); OCI layout, artifact type and media types from the SEAM-19 §3.14 OCI projection (OD-DEP-07); only auth schemes and registry products are qualified in M0 | M0 with SEAM-19 | open |
+| OD-CON-27 | Group size for jobs that affect active roles: MVP §15 L1081 says appliance updates drain one node at a time; DIST §5 L138 allows bounded rolling … | (a) until M3 scale evidence justifies (b) through an architecture change | M3 with SEAM-11 | open |
+| OD-CON-28 | Coexistence with an external DPF/fleet controller (MVP §3 L212; NVI §2 NVI-04 L43) | (a) for M1; (b) only with a qualified adapter (SEAM-26) | M1 with SEAM-26, SEAM-19 | open |
+
+### SEAM-24 BAK: Backup, PITR, restore and namespace export
+
+Source: [SEAM-24 §12](SEAM-24-backup-recovery.md#12-open-decisions). Skill: `nv-stx-seam-backup-recovery`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-BAK-01 | Body encoding of manifests and seals | (a), matching SEAM-03 record bodies | M0 | open |
+| OD-BAK-02 | PITR granularity | (a) in M2; (b) later, because per-event full values are not in segments | M2 | open |
+| OD-BAK-03 | Receipt authentication | (a); add (b) as a sampled check in `verify` | M0 | open |
+| OD-BAK-04 | Manifest signing key | (a), works without a KMS; ML-DSA when SEAM-13 admits it | M0 | open |
+| OD-BAK-05 | `Rollback` handling of unprotected post-checkpoint data | (a); protected data always carried forward | M1 | open |
+| OD-BAK-06 | Lock state after restore: SEAM-03 §3.21 "Orphaned" vs SEAM-06 "recovery_blocked" | Resolved (31 Oct 2026 verification): SEAM-03 §3.21 now says `RecoveryBlocked` (SEAM-06); no change … | Resolved | closed in draft |
+| OD-BAK-07 | MD interface additions: `touched_keys` in outbox events, `retiring_since_ts` on reclamation candidates, and a `sub:u64` tuple suffix for `0xB0` kind … | (a) | M0 | open |
+| OD-BAK-08 | Bucket-scoped restore | (a); export/import covers selective copies | M2 | open |
+| OD-BAK-09 | In-progress multipart uploads at restore | (a); documented S3 behaviour: clients restart uploads | M1 | open |
+| OD-BAK-10 | Identity preservation at restore (the DR attestation part moved to OD-BAK-19) | (b) keep `RecordId`s (changed from (a)): SEAM-04 binds `record_id` into the header, the trailer and the AEAD associated data | M1 | open |
+| OD-BAK-11 | Restoring an unsealed checkpoint | (a) | M1 | open |
+| OD-BAK-12 | Full checkpoint duration vs snapshot-lease maximum (24 h) | (a), qualified in M2 against MVCC growth | M2 | open |
+| OD-BAK-13 | Namespace lifecycle for staging and DR | Resolved (a): SEAM-02 §3.15, SEAM-03 §3.20 and SEAM-06 §3.17 step 1 enter `Restoring` at promotion | Resolved | closed in draft |
+| OD-BAK-14 | Split of the shared `0x0080-0x009F` ID range | split as stated | M0 | open |
+| OD-BAK-15 | Baseline export encryption | (a); (b) reserved for the confidential layer (API-C08) | M2 | open |
+| OD-BAK-16 | Route names not in ADMIN (`N/imports`, fence-evidence sub-resource) | Resolved: names kept, registered in SEAM-17 §3.20 (`N/imports`, `N/restores/{restore_id}/fence-evidence`) | Resolved | closed in draft |
+| OD-BAK-17 | Development destination on fsp01 | (a) first (no host change); (b) only with the operator's approval because fsp01 is shared | DEV-3 | open |
+| OD-BAK-18 | CP-005 hosting | (a): outside the data-path failure boundary; revisit if the sync gate latency budget needs (b) | M0 | open |
+| OD-BAK-19 | Evidence that the old authority is fenced before DR promotion (shared with SEAM-06 OD-LK-22) | Accept (a)-(c), each with a security-administrator approval that is not the requester; never (d) … | M1 (with SEAM-06, SEAM-13) | open |
+| OD-BAK-20 | Transport direction for CP-005 → kernel calls (`RecoveryHost`, `RestoreHost`, `ImportHost`) over `nvpv/1`; the same decision as SEAM-16 OD-EXT-29 (owner) | (a), as OD-EXT-29: provider-initiated `REQUEST`/`RESPONSE` (SEAM-16 §3.19.5) scoped to declared `host_methods[]` | M0 (with SEAM-16, OD-EXT-29) | open |
+| OD-BAK-21 | Where backup bodies are encrypted when `backup_encryption = Encrypted` | (b) if the per-object cost fits the M0 resource presets, else (a); never (c), to keep working keys … | M0 (with SEAM-15) | open |
+| OD-BAK-22 | Stage that qualifies recovery ordering and the transactional TiKV backup/restore path, which MVP §14 L1007 makes "part of the backup gate" | (a) for ordering and the whole-deployment TiKV path, re-run at M2 under the continuous profile | M0 | open |
+| OD-BAK-23 | Are the namespace audit families `0x90`-`0x93` (SEAM-18 R1 sealed batches, stream heads, cursors) part of a namespace backup? | (a) no: the independent copy is SEAM-18 R2; (b) only if M0 review finds a namespace may run without an R2 sink | M0 (with SEAM-18) | open |
+| OD-BAK-24 | Operator-directed import from a confidential namespace into a baseline namespace | (a): refused | C-phase (with CONF C6) | open |
+
+### SEAM-25 BIL: Billing, metering and rating ledger (CP-023)
+
+Source: [SEAM-25 §12](SEAM-25-billing-metering.md#12-open-decisions). Skill: `nv-stx-seam-billing-metering`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-BIL-01 | Split of the SEAM-02 BAK/BIL ID range and prefixes | (a), matching the KEY/KMS split; SEAM-02 §3.2 already records the rows (OD-DM-20), to be confirmed … | M0 (with SEAM-24, SEAM-02) | open |
+| OD-BIL-02 | How nv-stx-lb counter checkpoints become durable | (a): one bounded write, no read, scoped by ServiceAssignment; keeps the LB without DB credentials … | M0 (with SEAM-03, SEAM-08) | open |
+| OD-BIL-03 | Ledger interval length | 1 h fixed per release (finer effective dates, bounded rows); reconsider at M3 scale tests | M0 | open |
+| OD-BIL-04 | Month in pricing units | fixed 730 h; calendar presentation can be added as a display unit | M0 | open |
+| OD-BIL-05 | Which 4xx responses are billable requests | authenticated 4xx except 403 and 429, published in the request-class table | M0 | open |
+| OD-BIL-06 | Retroactive rate versions inside an open (unfinalized) period | forbid in M1; revisit with FF-013 | M0 | open |
+| OD-BIL-07 | Default retention of billing records | 2,557 days default, minimum 400 days, configurable per deployment | M1 | open |
+| OD-BIL-08 | Outbox headroom for capacity-reducing operations when the billable reserve is full | reserve 10% for deletes/aborts and management events, so capacity can still be reduced | M0 (with SEAM-03, SEAM-21) | open |
+| OD-BIL-09 | Package-declared plugin units (commercial packages) | broker counters only in M1; package units advisory until an admitted metering provider is specified | M1 | open |
+| OD-BIL-10 | Invoice numbering | gap-free counter per prefix, assigned in the finalization transaction | M0 | open |
+| OD-BIL-11 | Class-filtered outbox consumer and family-restricted reads for CP-023 | broker-side filter; requires SEAM-03 consumer registration fields `class_filter` … | M0 (with SEAM-03) | open |
+| OD-BIL-12 | `schema_id` allocation for BIL record bodies | `0x19xx` (seam number as high byte) unless SEAM-03 adopts a registry first | M0 (with SEAM-03) | open |
+| OD-BIL-13 | Display aliases (tenant/bucket/principal names) in exports | off; opt-in per export, scope-checked, never for restricted namespaces | M1 | open |
+| OD-BIL-14 | Recurring fees on mid-period plan change | full fee by plan at period start in rating-v1; proration would be rating-v2 | M0 | open |
+| OD-BIL-15 | Personal data in billing contacts after retention | redact contact fields, keep IDs and amounts | M1 | open |
+| OD-BIL-16 | Kernel capture point for staged parts (SEAM-05 lists outbox events only for complete/abort) | evidence in the part-commit transaction (exact integration); SEAM-05 adds the transition | M0 (with SEAM-05) | open |
+| OD-BIL-17 | Time stamp of lifecycle evidence | Trusted time at begin with `CLOSING_GRACE_MS` (SEAM-21 uses `effective_ms`); any TiKV/PD commit-timestamp mapping is qualified in M0 first | M0 (with SEAM-06, SEAM-21) | open |
+| OD-BIL-18 | Who defines the `metering.evidence` payload and what CP-023 consumes. An earlier SEAM-21 §3.9.3 draft sketched a flat event (`event_id` from … | Closed (a): SEAM-05 §3.28 and SEAM-21 §3.9.2-§3.9.3 adopt the SEAM-25 payload; `ReconcileDelta` is defined | Confirm at M0 (with SEAM-21, SEAM-03) | closed in draft |
+| OD-BIL-19 | Bound on unacknowledged LB counter checkpoints. An earlier SEAM-21 §3.9.4 draft let the LB hold "at most one unacknowledged interval"; this seam … | Closed (a): SEAM-21 §3.9.4 uses `MAX_UNACKED_CHECKPOINTS` (16) or 15 min | Confirm at M0 (with SEAM-21) | closed in draft |
+| OD-BIL-20 | Billing periods. [ARCH] super administrators manage billing periods (ADMIN §7 L222); this seam fixes `BillingCycle::CalendarMonthUtc` | (a) for M1, keeping `BillingCycle` an append-only enum so (b) can be added without changing … | M0 | open |
+| OD-BIL-21 | Tenant "statements" (ADMIN §7 L222, L226) | (a): no new stored record or route family; the projection is derived from finalized documents | M0 (with SEAM-17) | open |
+| OD-BIL-22 | Billability of client retries given ADMIN §7 L233 "retries" | (a): every terminal external request counts; no durable ID links two client requests | M0 | open |
+| OD-BIL-23 | Source of `storage.versions` levels, which ADM does not count | (a): broker per-bucket count at the barrier (SEAM-03 `count_bucket_versions`, OD-MD-26, same default), ledger-derived level at transfers, no ADM reconciliation | M0 (with SEAM-21, SEAM-03) | open |
+| OD-BIL-24 | Storage levels after a restore promotion (SEAM-24 does not restore ADM counter families `0x60`-`0x63`) | (b): empty levels, a restore-rebaseline gap, then a rebaseline after SEAM-21's post-promotion reconciliation | M0 (with SEAM-24, SEAM-21) | open |
+
+### SEAM-26 NVP: NVIDIA platform software integration and resource ownership
+
+Source: [SEAM-26 §12](SEAM-26-nvidia-platform.md#12-open-decisions). Skill: `nv-stx-seam-nvidia-platform`.
+
+| ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
+|---|---|---|---|---|
+| OD-NVP-01 | Where is ownership authoritative? MVP §6 L424 limits the shared infrastructure catalog to "only the minimum" … | (c), §3.6, if the M0 review accepts platform ownership as a record "needed to operate the … | M0 (with SEAM-03, SEAM-19, SEAM-06 … | open |
+| OD-NVP-02 | Which nv-stx process hosts the adapters? NVI §3 L123 requires the existing SDK/provider host and forbids a second integration daemon but never names … | (a): node lifecycle and service lifecycle are node-agent duties (MVP §3 L170); providers stay … | M0, decided jointly with SEAM-19 DEP … | open |
+| OD-NVP-03 | Management surface for ownership | (a): ownership exists without any adapter (operator-manual, platform-os) | M0 (with SEAM-17) | open |
+| OD-NVP-04 | Adapter crate location and naming | `providers/nvi-NN-<name>/`, package `nv-stx-nvi-NN-<name>`, `link-mode = "process"` | M0 (with SEAM-01) | open |
+| OD-NVP-05 | Granularity of `DeviceLifecycle` | One per card; components only as sub-delegations from that owner (prevents two owners racing on one … | M0 | open |
+| OD-NVP-06 | Effect of a non-firmware matrix dimension change on readiness | Demote claims and alarm; firmware/BSP/security changes block via SEAM-13 re-admission | M0 | open |
+| OD-NVP-07 | Proposal approval defaults and approval route | All classes `Disabled` by default; `OperatorApproval` by administrator, `Auto` only for `AddDenial`/`RequireStepUp`; approve/reject via SEAM-17 `POST /v1/operations/{operation_id}/approve` and `/reject` | M0 (with SEAM-17, SEAM-14) | open |
+| OD-NVP-08 | Cluster-wide propagation of advice | Node-local; cluster-wide only via AUZ policy change or an approved `AddDenial` proposal | M1 | open |
+| OD-NVP-09 | Is the nv-stx release a matrix dimension? | Yes (stricter; any component change re-qualifies) | M0 | open |
+| OD-NVP-10 | Baseline observation mechanism | Declaration + on-request bounded local read of systemd/cgroup/static-pod files; no vendor API | M0 | open |
+| OD-NVP-11 | Freshness/expiry when the wall clock is unqualified (fsp01 clock > 1 year behind) | Monotonic receipt-age for expiry and replay windows; vendor timestamps advisory while LK time is … | M0 (with SEAM-06) | open |
+| OD-NVP-12 | Owners whose API lacks client correlation IDs | Declare `correlation_support`; `None` ⇒ operator-observed workflow only | M0 per adapter | open |
+| OD-NVP-13 | Matrix row storage and signing | Signed artifacts + import (aligns with OD-MGT-23) | M0 (with SEAM-17, SEAM-23) | open |
+| OD-NVP-14 | `ClockQualityObservation` type home | `nv-stx-types`, re-exported by `nv-stx-platform` and `nv-stx-locks`; the same decision as SEAM-01 OD-WS-20 (b) and OD-NVP-19 | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06) | open |
+| OD-NVP-15 | May a `DrainServiceInstance` proposal that fails offline-safety escalate to isolation automatically? | No: reject; an administrator may request `IsolateNode` explicitly | M0 | open |
+| OD-NVP-16 | How nv-stx readiness is exported to DPF/Kubernetes | Qualify against the DPF 26.8 API in M0; whichever is supported without editing generated objects | M0 (needs DPF lab) | open |
+| OD-NVP-17 | Does any external controller manage the fsp01 kubelet/DTS pod? | Confirm read-only at M0; expected none ⇒ `platform-os` owner | M0 | open |
+| OD-NVP-18 | Unit/slice for adapters | `nvstx-prov.slice` with per-unit budgets from descriptors (no new slice) | M0 (with SEAM-19) | open |
+| OD-NVP-19 | Dependency direction of `nv-stx-platform` among L2 crates | (b), = SEAM-01 OD-WS-20 (b): `ResourceOwnerRef` and `ClockQualityObservation` in `nv-stx-types`; the only same-layer edge is platform → auth; see OD-NVP-14 | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06, SEAM-14) | open |
+| OD-NVP-20 | Embedded compute-tray BF4: who owns `DeviceLifecycle`, `SteeringDomain` (flow rules, port configuration) and the recovery channels, and what may … | (b): keeps one owner per resource and lets maintenance observe the owner's tasks; (c) is not … | M0 embedded-feasibility record when … | open |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial registry: purpose and scope, services-to-seams matrix (including `nv-stx-helper`, `nv-stx-updater`, the `nv-stx-provider@*` processes, `nv-stx-frontend`, `nv-stx-tikv`/`nv-stx-pd` and the build tooling), registry table, dependency graph, conventions, change protocol, skill gate and the consolidated open decisions |
+| 0.1 | 31 October 2026 | Resync after the cross-seam reconciliation. Section 9 recounted from every §12 (615 decisions: 579 open, 35 closed in draft, 1 retired; new Retired column) and its rows regenerated: added OD-MD-23/24, OD-LK-24, OD-RPC-18/19, OD-NET-23, OD-ID-23, OD-AUZ-27, OD-MGT-35/36, OD-DEP-29, OD-BAK-23/24, OD-BIL-22/23/24; closed OD-IO-19, OD-RPC-13, OD-NET-16, OD-KEY-19/21, OD-MGT-12, OD-DEP-27, OD-ERR-07/19, OD-KMS-18, OD-BAK-13/16, OD-BIL-18/19; retired OD-PF-09; refreshed changed defaults (among them OD-NET-16/19, OD-ADM-11, OD-IO-06/07, OD-ERR-06, OD-DM-05, OD-ID-11, OD-MGT-29, OD-NVP-14/19 = OD-WS-20 (b)). OD-BAK-20 and OD-EXT-29 stay open (one decision, owned by SEAM-16). Section 3: new "Main schemas" column, owning crates aligned with the headers (SEAM-01 nested-workspace roots, SEAM-19 `bom` module and readiness types, SEAM-26 shared types in `nv-stx-types`), consumers updated for OD-NET-23, OD-RPC-18, OD-KEY-19 and OD-AUZ-01. Section 2: console and verifier rows labelled "[PROPOSED] decision, named by product owner 31 Oct 2026"; cells aligned with §2 of SEAM-08 (note ³), SEAM-23 (CP-023 cluster rollout) and the HAProxy rows of SEAM-06, SEAM-15, SEAM-18, SEAM-22, SEAM-23 and SEAM-24. Section 4: acyclicity rechecked and stated. Section 8: gate-map state updated |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (round 1). Section 9 recounted (618 decisions: 582 open, 35 closed in draft, 1 retired; SEAM-02 21 (20 open), SEAM-03 26 (24 open)): added OD-DM-21 (exit from the SEAM-02 `dr_fenced` suspension reason; default: only through delete), OD-MD-25 (home of `PolicyGuardKey`/`PolicyGuardSet` for `nv-stx-metadata`, default `nv-stx-types`) and OD-MD-26 (`count_bucket_versions` under `MeteringReconcile`, paired with SEAM-25 OD-BIL-23, default (a); two adjudications both proposed OD-MD-25, which SEAM-14 already cites for the guard-key home, so the count takes the next free ID). Defaults refreshed: OD-MD-12 (`CredentialAnswer`), OD-MD-23 (C2 method 8), OD-BIL-23 (names the SEAM-03 count), OD-RPC-18 (now (b): no `nvrpc/1` broker service, service 5 `BROKER` reserved and unused) with OD-MD-09 and OD-NET-23, OD-EXT-27 (agent-to-provider `provider-mgmt/<cp>/mgmt.sock`, SEAM-12 0x0063), OD-MGT-19 (cross-card reach (i)), OD-MGT-29 (synced with SEAM-17 §12: Closed (d) on SEAM-16 §3.19.5 `BODY_FOLLOWS` + `DATA` 0x13 up to the family `body_bound`, 1 MiB / 4 MiB; counts unchanged), OD-AUZ-09 (generated `mgmt:` IDs keep SEAM-17's underscores), OD-AUZ-27 (signed with the minter's `svc` leaf, `authz-assertion`), OD-DM-17 (mint allowlist matches the SEAM-02 issuer column), OD-CON-19 (MGT kinds), OD-ADM-09 (`CapKind` 12 allocated in SEAM-14 §3.15). Section 2 note ³ and the section 3 SEAM-03 and SEAM-08 consumers follow OD-RPC-18 (b); the section 3 SEAM-19 row notes `ArtifactDigest` in `nv-stx-types` (SEAM-02 §3.7b) |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (round 2, `ProducerKind` on the CP-019 LB adapter): SEAM-03 §3.16 carries `producer_kind` as the `u8` SEAM-18 code (1 = `LbRelay`), and SEAM-08 C2 method 7, SEAM-25 §3.10 and SEAM-18 §3.18 mirror it. The §6 crate-metadata example's `seams-consumed` is now `["SEAM-02", "SEAM-20"]`. No OD added; section 9 counts unchanged. |
+| 0.1 | 31 October 2026 | Cross-seam adjudication (round 3, `ProducerKind` integer encoding): SEAM-18 §3.18 no longer cites SEAM-25 `CounterCheckpoint` as a crate without an `nv-stx-telemetry` edge. `uint32` is the protobuf encoding of the code, and `nv-stx-billing` keeps the SEAM-01 §3.3 L1 edge to `nv-stx-telemetry` for its `ProducerKind` re-export. SEAM-18 §3.3/§11 and SEAM-25 §3.2 now state the edge as listed, and the SEAM-25 skill's drift note is removed. No OD, matrix or graph change; section 9 counts unchanged. |
+| 0.1 | 31 October 2026 | Final resync after the cross-seam convergence (rounds 1-3). Section 9 recounted from every §12 by state: unchanged at 618 decisions (582 open, 35 closed in draft, 1 retired; 464 open decide by M0, 118 later), and every per-seam summary row and section 3 count still matches; the header row now also states the M0/later split. Every section 9 row was compared with its §12 row (same IDs, order and states); abridged cells refreshed where §12 carries more: OD-IO-06 (the 10 s supersession moved into the question; revocation stops windows and terminates), OD-RPC-19 (SEAM-25 still to confirm that a split checkpoint keeps its evidence semantics), OD-MD-26 (count duration measured in M1), OD-KEY-19 and OD-KEY-21 (decide-by names the co-deciding seams), OD-EXT-19 (decide-by adds SEAM-17). Section 3 header facts rechecked against every document header (owning crates, schemas, guarding skill, version, status): the SEAM-16 row now lists its tagged kernel modules and `nv-stx-types::processing` (OD-EXT-02); the SEAM-25 implementing module stays a non-owner (`providers/cp-023-admin` keeps `seams-owned = []`, SEAM-25 §3.2). No ID added, renumbered or reused. |

@@ -1,0 +1,2970 @@
+# SEAM-16 Extension host, hooks, providers and packages
+
+| Field | Value |
+|---|---|
+| Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
+| Version | 0.1 (draft for M0 freeze) |
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
+| Date | 31 October 2026 |
+| Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
+| nv-stx services and tools involved | **nv-stx-storage** (main host: links the full `nv-stx-extension` runtime; runs the `BindingResolver`, `ProcessingBroker`, `JobCoordinator`, outbox consumers, receipt and lineage enforcement, the worker supervisor for body/candidate/read hooks and jobs, and the in-process trusted providers: data-path CP-009..CP-012, CP-014, CP-015 and product-service planners/metadata CP-013, CP-016, CP-017, CP-019 (class split per MKT §3 L79-L80)). **nv-stx-lb** (links `nv-stx-extension` with the `gate` feature only, OD-EXT-04: resolves the cached pipeline plan, dispatches the bounded metadata gates `put.admit`, `head.admit`, `list.admit`, `mutation.admit` and optionally `get.admit` to confined workers on its own card; hosts the in-process trusted providers CP-021, CP-018, CP-013, CP-015 and the CP-020 rack telemetry publisher as a product-service process). **nv-stx-kms** (hosts only CP-022 adapters admitted through a signed manifest; never loads tenant code; CP-011 reaches it through SEAM-15). **nv-stx-agent and its built-in management host** (owns package verification, the local package inventory and crash-safe installation journal, node-local installation lifecycle, configuration-descriptor serving and validation through SEAM-17's PCFG engine, teardown that never depends on plugin callbacks, lifecycle control of provider-process units (systemd supervises them, SEAM-19), and bounded typed dispatch to CP-023, authentication providers and other process providers; never loads provider or tenant code into its own process and never links the extension runtime). **nv-stx-console** (downloads, verifies, caches and fans out signed packages to registered cards and is the PDK console backend; holds no installation, tenant or bucket authority and cannot mint publisher signatures). **nv-stx-verifier** (admits the device and service identities of every service that hosts a broker or provider; its own evidence-validation logic may arrive as a signed bootstrap provider package, whose installation confers no admission). **Extension host and isolated plugin workers** (confined native ARM64 Rust worker processes per active binding, speaking the worker RPC of §3.12 through the safe SDK). **Provider processes** (CP-023, CP-005, CP-006, CP-020 and other `process`-hosted product-service plugins and authentication providers). **nv-stxctl** (plugin/provider lifecycle, binding, job, disposition and configuration commands through SEAM-17; `development enable/disable` on the card). **nv-stx-plugin** and the **PDK MCP adapter** (`tools/pdk-mcp/`) (scaffold/build/test/dev/pack, manifest and descriptor generation, local form preview, conformance and evidence bundles; never a direct database or broker client). Third parties: TiKV/PD (all cluster/tenant extension records through CP-019 only), NVIDIA DOCA/NIXL/cuObject (reached only by trusted providers and broker-owned native operations, SEAM-10), OCI-compatible registries and the marketplace (distribution only), external destinations and services (reached only through broker-mediated Rust connectors), HAProxy (not a party: carries no plugin traffic) |
+| Owning crates | `crates/nv-stx-extension-api/` (contracts: IDs, hook catalogue, pipeline plan, `HookDispatcher`, `PublicationSink`, `ProcessingAuthority`, `nvpv/1` provider-channel codec, receipts, lineage guard, capability registry, provider descriptors, `TransformProvider`/`CodecProvider`/`CryptoProvider`, `ObjectReader`/`OutputWriter`/`MutationProposal`, FP-01..FP-04 reserved); `crates/nv-stx-extension/` (host runtime: `ExtensionHost`, `BindingResolver`, `ProcessingBroker`, `JobCoordinator`, sandbox, worker RPC server, provider registry); `crates/nv-stx-package/` (co-owned with SEAM-19 per SEAM-01 §3.4: SEAM-16 owns the manifest `extension` object (`ExtensionManifest`), the schema of the core `privileges` field, the `PackageVerifier` trait and the extension checks V8-V12; SEAM-19 owns the artifact container, the manifest core `ArtifactManifest`, signature envelope, trust policy, verification steps 1-15 with their `DEP_*` codes and the verification-policy types `VerificationPolicy<'a>`/`AdmissionMode`; the PCFG descriptor profile and validation/apply engine are SEAM-17's `nv-stx-mgmt-api::pcfg`, §3.22); `crates/nv-stx-provider-sdk/`; `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-plugin-sdk-rt/`, `crates/nv-stx-plugin-sdk-macros/`. Kernel modules tagged SEAM-16: `nv-stx-kernel::authority::providers` (trusted-provider admission), `nv-stx-kernel::publication::release` (required-receipt aggregation, with SEAM-05), `nv-stx-kernel::resources::lineage` (output-lineage enforcement). Shared enums in `nv-stx-types::processing` (OD-EXT-02) |
+| Consuming crates/services | `services/nv-stx-storage/`, `services/nv-stx-lb/`, `services/nv-stx-agent/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`, `crates/nv-stx-kernel/`, `crates/nv-stx-object-io/`, `crates/nv-stx-metadata/` (record bytes), `crates/nv-stx-s3/`, `crates/nv-stx-rpc/` (`HookCorrelation`), `crates/nv-stx-transport/` (leases for native profiles), `crates/nv-stx-auth/`, `crates/nv-stx-admission/`, `crates/nv-stx-telemetry/`, `crates/nv-stx-mgmt-api/`, `crates/nv-stx-backup/`, `crates/nv-stx-billing/`, `crates/nv-stx-platform/`, `crates/nv-stx-console-proto/`, every crate under `providers/` and `plugins/`, `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tests/scenarios/` |
+| Machine-readable schemas | `schemas/records/ext-package-manifest.v1.schema.json` (the `extension` object and the core `privileges` field; the manifest core `schemas/formats/artifact-manifest.v1.schema.json` is SEAM-19's), `schemas/records/ext-installation.v1.schema.json`, `schemas/records/ext-binding.v1.schema.json`, `schemas/records/ext-provider-profile.v1.schema.json`, `schemas/records/ext-processing-state.v1.schema.json`, `schemas/records/ext-receipt.v1.schema.json`, `schemas/records/ext-job.v1.schema.json`, `schemas/records/ext-derived-artifact.v1.schema.json`, `schemas/records/ext-hook-catalogue.v1.json`, `schemas/records/ext-capability-registry.v1.json`, `schemas/records/ext-contract-families.v1.json`, `schemas/records/ext-state-machines.v1.json`, `schemas/rpc/ext-worker/v1/*.proto` (worker RPC `nvwk/1`), `schemas/rpc/ext-provider/v1/*.proto` (provider-process channel `nvpv/1`), `schemas/ffi/ext-provider-abi.v1.h` and `ext-provider-abi.v1.layout.json` (C-ABI providers; SEAM-01 §3.18 naming), `schemas/errors/ext.v1.toml` (SEAM-20 §3.4 fragment, domain `0x10`), golden fixtures under `schemas/records/fixtures/ext/` and `schemas/rpc/fixtures/ext-worker/` (all to be created) |
+| Architecture sources | MVP §1 (L12-L30), §3 (L164-L189, L230-L250, L274), §4 (L298-L349), §6 (L387, L405, L420-L428, L442, L483-L490), §7 (L504, L516-L530), §9 (L590-L613), §10 (L617-L659), §11 (L756), §12 (L818), §14 (L997-L1001), §15 (L1027-L1081), §16 (L1085-L1087), §17 (L1199), §18 (L1250-L1362), §20 (L1410-L1552), §21 (L1556-L1584), §22 (L1652-L1673), §23 (L1688-L1760); MKT §1-§17; CPD intro, §1-§7; ADMIN §1.1-§1.3, §2, §3, §3.1, §5, §5.1, §5.2, §6, §7, §9.2-§9.7; PCFG §1-§7; DIST §1-§6; PDE §1-§8; COV §2-§6; CONF §1.3, §14; FPC §1-§8; NVI §1-§6; CHECK (preamble, amendments, reviewed areas, local anchor table, execution-target maintenance); additionally MVP §2 (L70-L76), §5 (L353-L359), §11 (L756-L812), §12 (L818-L973), §13 (L977-L989), §19 (L1406); FUTURE-FEATURES.md (intro, §FF-004, §FF-012, shared requirements); FUTURE-AI-DATA-CENTER-PLAN.md §11; AI-DATA-FACTORY-FEATURE-GAPS.md §3.4, §5 |
+
+## 1 Purpose and boundary
+
+nv-stx is "a small shared Rust kernel and versioned extension contracts from the first implementation"
+[ARCH] (MVP §1 L12). The kernel keeps authority, scoped capabilities, publication coordination, protection
+guards, fencing and buffer/resource lifetimes; protocol adapters, policy evaluation, storage/metadata
+backends, data-processing providers and operational orchestration are separately testable, signed
+modules [ARCH] (MVP §1 L12; §20 L1432-L1440). This seam is the contract between that kernel and every
+module that extends it: how a package is described, verified, installed, bound, hosted, invoked, fenced,
+audited and removed, and what each kind of module may and may not do.
+
+The subsystem is mandatory from M1, not a future extension; its kernel contracts begin in M0 [ARCH]
+(MVP §20 L1412). The five shared subsystem contracts `ExtensionHost`, `PackageVerifier`,
+`BindingResolver`, `ProcessingBroker` and `JobCoordinator` are named by the architecture and are part of
+M0/M1 [ARCH] (MVP §4 L300), with `ProcessingAuthority` paired with `ExtensionHost` as a §4 contract [ARCH]
+(MVP §4 L330; §3.15.1); they are proposed greenfield contracts with no existing implementation [ARCH]
+(CHECK L140-L144).
+
+What crosses this seam:
+
+| Crossing | From → to | Owned here |
+|---|---|---|
+| Package manifest, component digests, declared hooks/capabilities/egress/resources, configuration descriptor | Author/builder (`nv-stx-plugin pack`) → console → card `PackageVerifier` | Schema of the manifest `extension` object (core: SEAM-19 §3.14), required-feature rule, extension admission checks V8-V12 inside SEAM-19's verification steps (§3.4-§3.6) |
+| Installation and binding records (system, tenant, namespace provider selection, bucket binding) | Management API (SEAM-17) → `ExtensionHost` → CP-019 or host journal | Record semantics, lifecycle state machines, desired/effective state, revocation inheritance (§3.7-§3.8) |
+| Pipeline plan | `BindingResolver` → kernel, `nv-stx-object-io`, nv-stx-lb gate | Plan shape, ordering, bundles, empty-plan fast path (§3.10) |
+| Hook invocation | Kernel/object engine → `HookDispatcher` → broker → worker | Hook catalogue, descriptors, modes, deadlines, failure policies, outcomes (§3.9-§3.11) |
+| Worker RPC and SDK host calls | Plugin worker ⇄ `ProcessingBroker` | `nvwk/1` frames, messages, handles, method allowlists (§3.12-§3.14) |
+| Receipts, release state, dispositions | Hooks → broker → kernel release decision | Receipt schema, evidence and release state machine (§3.16) |
+| Derived output proposals and lineage | `OutputWriter` → broker → `PublicationSink` (object-io) | Proposal shape, lineage record, dependency policy, the `LineageGuard` every read path calls (§3.15, §3.17) |
+| Durable jobs, schedules, outbox delivery to plugin consumers | Outbox (MD) → `JobCoordinator` → workers | Job record semantics, state machine, idempotency key, leases, replay, fan-out and cycle bounds (§3.18) |
+| Trusted provider admission and hosting | Signed provider package → kernel admission → data service or provider process | Provider descriptor, contract-family registry, hosting modes, `link-mode`, provider C ABI, replacement (§3.19-§3.20) |
+| Worker confinement | `nv-stx-extension::sandbox` → Linux kernel | Isolation controls, limits, reuse rule (§3.21) |
+| Configuration descriptors | Package → host broker → management API | Carrying the descriptor in the manifest, admission lint as a `PackageVerifier` check, sandboxed callback execution (§3.22); the descriptor profile, engine, limits and routes are SEAM-17's (§3.16 there) |
+| Plugin-change warning | Host → API/CLI/console | When the warning is emitted and its `change`/`subject` values (§3.23); wire shape SEAM-17 §3.9 |
+| Egress and credential references for connectors | Worker → broker → external destination | Broker enforcement of SEAM-12 egress grants, the connector egress policy and secret references (§3.24) |
+
+Explicit non-goals (owned by the neighbour named):
+
+| Topic | Owner |
+|---|---|
+| ID base type `Id128`, typed-ID text form, generation types, `RequestContext`, `ProviderRef`, `Selection<T>` | SEAM-02 DM (this seam registers ID kinds 0x0040-0x005F and owns the semantics of `BindingGeneration`, `ProviderProfileGeneration` and the EXT side of `PipelineGeneration`/`LeaseGeneration`) |
+| TiKV key bytes and value encodings of extension records (families `0x09`, `0x0A`, `0x0E`, `0x17`, `0x80`-`0x85`; admin `0x07`, `0x08`), outbox envelope, `ScopedCatalog` trait | SEAM-03 MD |
+| `EncodedStore`, `ProtectionProvider`, record framing | SEAM-04 PF |
+| Hook positions inside the PUT/GET sequence, guard set G1..G13, publication transaction, `ReleaseDecision` effects | SEAM-05 IO (this seam owns what a hook may do and what a receipt means) |
+| Writer locks, retention, fencing counters, epochs | SEAM-06 LK |
+| S3 wire semantics, `ProtocolAdapter` S3 shape, CP-021 | SEAM-07 S3 |
+| LB⇄storage envelope that carries `HookCorrelation` | SEAM-08 RPC |
+| `RegisteredBufferLease`, `TransferBroker`, typed buffers, DMA fencing mechanics | SEAM-09 TR |
+| NVIDIA shim C ABI (`nvstx_hdr_t` conventions are reused here, OD-EXT-07) | SEAM-10 FFI |
+| `PlacementPolicy`, `MaintenancePlanner`, worker eligibility scoring | SEAM-11 TOP |
+| Listener registry; the no-wildcard rule for any provider listener; the egress registry and `EgressGrant` records (SEAM-12 §3.5) | SEAM-12 NET (the `EgressGrantId` kind is EXT 0x0049 `xg`, shared, per SEAM-02 §3.2) |
+| Service/device identity, mTLS, `AttestationProvider`, `AdmissionPolicy` | SEAM-13 ID |
+| `AuthenticationProvider`, `LocalAccountAuthenticator`, `AuthorizationEvaluator` semantics, capability issuance keys, policy generations, `InvocationGrant` and the derived-output `DestinationGrant`/`DestinationGrantId` (0x00D8 `gt`, SEAM-14 §3.2, §3.16) | SEAM-14 AUZ (this seam owns their packaging, admission and out-of-process dispatch, and enforces destination grants in the broker) |
+| `KeyProvider` and KMS wire protocol | SEAM-15 KEY |
+| Management routes, OpenAPI, `/dev/v1`, `nv-stxctl` verbs; the PCFG descriptor profile, `ReleaseDescriptor`/`FieldDescriptor`, validation/apply engine `nv-stx-mgmt-api::pcfg`, its limits and callback message shapes and budgets; the `Warning` wire shape | SEAM-17 MGT (§3.9, §3.16; OD-MGT-06) |
+| Log/audit/metric/trace formats, CP-006/CP-020 stream semantics, `TelemetrySource`/`ExportSink` | SEAM-18 TEL |
+| Process model, systemd units, artifact container and signature envelope, the manifest core `ArtifactManifest` (§3.14 there), verification steps 1-15 and their `DEP_*` codes (§3.15 there), process placement of preview workers (OD-DEP-17), development-mode state machine, on-card paths | SEAM-19 DEP |
+| Error taxonomy and S3/HTTP/problem mappings | SEAM-20 ERR (EXT registers its codes, §6) |
+| Quota reservations, admission, fairness | SEAM-21 ADM |
+| CP-022 semantics, `ProviderOperation` | SEAM-22 KMS |
+| Console registry, enrollment channel, fan-out and resumable transfer | SEAM-23 CON |
+| `RecoveryProvider`/`CheckpointProposal`, backup manifest | SEAM-24 BAK |
+| Meters, usage ledger, CP-023 billing, `MeterCounterSet` and sealed `CounterCheckpoint`s (this seam feeds the `plugin.*` meters, §3.25) | SEAM-25 BIL |
+| `SoftwareIntegrationDescriptor`, NVIDIA adapter traits, resource-ownership registry | SEAM-26 NVP (this seam owns only the package mechanics: §3.19) |
+
+## 2 Parties and responsibilities
+
+| Party | Role in this seam | Must | Must not |
+|---|---|---|---|
+| nv-stx-storage (kernel + full `nv-stx-extension`) | Primary extension host, broker, job coordinator, hook dispatcher for body/candidate/read hooks, receipt and release enforcement, in-process trusted providers | Derive and check namespace context for every broker operation [ARCH] (MKT §3 L116); finish required `object.validate`/`object.pre-publish` outside the commit transaction [ARCH] (MVP §9 L596); enforce enabled plugin gates at the data-serving worker [ARCH] (MVP §9 L613); persist installations, bindings, jobs, receipts, lineage and grants through CP-019 [ARCH] (MKT §16 L712) | Load arbitrary tenant native code [ARCH] (MVP §4 L302); run any plugin callback while a publication transaction is open [ARCH] (MVP §9 L596; MVP §20 L1503); keep plugin/job authority only in memory [ARCH] (MVP §17 L1199) |
+| nv-stx-lb (kernel + `nv-stx-extension` feature `gate`) | Bounded metadata gates at ingress; in-process CP-021/CP-018/CP-013/CP-015; host of the CP-020 publisher process | Run enabled bounded `put.admit` before receiving expensive content [ARCH] (MVP §9 L592); select eligible workers using required hook/provider capabilities [ARCH] (MVP §9 L593; §12 L818); refresh or reject when its policy generation cannot authorize an action [ARCH] (MKT §16 L716) | Act as the only gate for a direct data path [ARCH] (MVP §9 L613); hold plugin or job state that an LB restart would erase [ARCH] (MVP §17 L1199); relay payload solely to invoke a byte hook [ARCH] (MKT §6 L243) |
+| nv-stx-kms | Host of CP-022 adapters only | Load providers only through a signed compatibility manifest and admission policy [ARCH] (MVP §20 L1448) | Load tenant code or bucket plugins [ARCH] (MVP §4 L302); be required when no selected feature uses keys [ARCH] (MVP §20 L1483) |
+| nv-stx-agent and built-in management host | Package verification, local inventory, crash-safe installation journal, node-local lifecycle, descriptor serving and structural validation, provider-process supervision, typed dispatch to CP-023 | Boot and stay manageable with zero plugins [ARCH] (MVP §20 L1416-L1418); keep disable/revoke/remove independent of plugin callbacks [ARCH] (ADMIN §1.1 L40; PCFG §3 L79); remain a separate process from native providers [ARCH] (ADMIN §1.1 L44) | Count linked TLS/crypto/schema libraries as plugins or create dummy providers [ARCH] (MVP §20 L1418); let plugin listeners replace its auth/package/recovery routes [ARCH] (ADMIN §1.1 L40); load tenant or provider code in-process [ARCH] (MKT §5 L184; CPD §1 L45) |
+| nv-stx-console (headless; also the PDK backend; service name [PROPOSED] decision "named by product owner 31 Oct 2026", the architecture says "console backend") | Download, verify, cache and fan out signed artifacts; PDK registered controller | Stream immutable artifacts by digest over the authenticated card channel [ARCH] (ADMIN §1.3 L72; DIST §4 L113-L117) | Mint publisher signatures or override card checks [ARCH] (ADMIN §1.3 L72); activate a bucket or widen authority by distribution [ARCH] (MVP §15 L1035; DIST §5 L133); store installation authority [ARCH] (DIST §6 L151) |
+| nv-stx-verifier (service name [PROPOSED] decision "named by product owner 31 Oct 2026"; the architecture says "device verifier and admission workers", MVP §3 L169) | Admission of the service/device identities that host brokers and providers | Admit service instances independently of any package installation [ARCH] (MVP §3 L274) | Treat installation of a verifier or bootstrap provider as admission [ARCH] (MVP §3 L274; ADMIN §1.1 L46) |
+| Plugin workers (bucket plugins, authentication providers, callbacks) | Untrusted native ARM64 Rust processes | Use the safe SDK and versioned RPC only [ARCH] (MVP §4 L304); author crates `#![forbid(unsafe_code)]` [ARCH] (MKT §5 L178) | Receive raw XFS paths, TiKV sessions, root keys, devices, shell or unfiltered egress [ARCH] (MKT §14 L675); mint authority or choose a namespace by parameter [ARCH] (MKT §4 L155) |
+| Provider processes (CP-023, CP-005, CP-006, CP-020, reference auth provider) | Trusted product-service code outside the management host failure boundary | Use bounded typed dispatch with the host [ARCH] (CPD §1 L45); keep an explicit service identity [ARCH] (MVP §20 L1445) | Become a bucket toggle [ARCH] (MVP §20 L1445); bootstrap their own installer [ARCH] (MVP §23 L1728) |
+| Trusted in-process providers: data-path CP-009..CP-012, CP-014, CP-015; product-service CP-013, CP-016..CP-019, CP-021 sharing a data-service process; CP-022 in nv-stx-kms only | In-process typed providers | Use direct/batched typed calls under broker-owned lifetimes [ARCH] (MVP §20 L1446; MKT §3 L80); share a data-service process only where trust and performance permit, inside that service's admitted trust boundary [ARCH] (MVP §20 L1448; MKT §3 L82) | Add a per-chunk RPC or copy [ARCH] (MVP §4 L302; MKT §5 L176); redefine durable acknowledgement [ARCH] (MVP §20 L1496) |
+| nv-stxctl | Operator CLI over SEAM-17 | Expose the same structured change warning [ARCH] (MVP §20 L1454); run `development enable/disable` only as a local privileged action [ARCH] (DIST §2.1 L51) | Hold private CLI-only state or undocumented calls [ARCH] (MKT §9 L298) |
+| nv-stx-plugin and pdk-mcp | Author tooling | Generate manifest, digests, descriptors, empty schemas, fixtures [ARCH] (MKT §9 L491; PCFG §7 L193); use the same SDK and channel as production [ARCH] (CPD intro L11) | Provide private first-party paths or database edits [ARCH] (PDE §7 L153); claim host-only results as integration evidence [ARCH] (MVP §20 L1532) |
+| Third party: TiKV/PD | Storage of cluster/tenant extension records via CP-019 | - | Be reachable by any plugin [ARCH] (MVP §6 L387) |
+| Third party: NVIDIA libraries | Accelerated operations behind providers | - | Be reachable from a bucket worker except through broker-owned operations [ARCH] (MVP §20 L1500) |
+| Third party: OCI registry / marketplace | Distribution of signed releases | - | Receive live S3 requests or plaintext [ARCH] (MKT §3 L109) |
+| Third party: external destinations/services | Endpoints of Rust connectors | - | Be shipped as alternate-language plugin code [ARCH] (MKT §5 L174; CPD intro L19) |
+
+## 3 Contract
+
+### 3.1 Crate layout, dependency direction and seam tags
+
+SEAM-01 fixes the crate homes and layers (SEAM-01 §3.1-§3.4); this section lists the modules [PROPOSED].
+
+```text
+crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
+  Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
+               seams-consumed = ["SEAM-02","SEAM-04","SEAM-09","SEAM-11","SEAM-14","SEAM-18","SEAM-20"]  # SEAM-18: TraceContext (L1);
+                                                                  # SEAM-11: topology trait re-export (SEAM-01 §3.3 L2 edge)
+  src/lib.rs           pub const SEAM_VERSION: &str = "0.1";
+  src/ids.rs           PackageId, ReleaseId, InstallationId, BindingId, InvocationId, JobId, ReceiptId,
+                       DerivedArtifactId, ScheduleId, EgressGrantId (0x0049 `xg`, shared with SEAM-12),
+                       WorkerInstanceId, ProviderSelectionId, CorrelationId, RepresentationId, PackageUploadId (§3.3);
+                       derived-output grants use SEAM-14's nv_stx_auth::grant::DestinationGrantId (0x00D8 `gt`)
+  src/provider_channel.rs  nvpv/1 frame and message codec (pure, no I/O), so nv-stx-agent can drive provider
+                       processes without linking nv-stx-extension (§3.19.5)
+  src/class.rs         ExtensionClass, HostingMode, ExecutionProfile, ProcessingProfile
+  src/hooks.rs         HookId registry, HookDescriptor, HookMode, FailurePolicy, GateOutcome
+  src/plan.rs          PipelinePlan, PlanStep, PlanOperation, EMPTY_PLAN
+  src/dispatch.rs      HookDispatcher (implemented by nv-stx-extension; called by object-io and lb)
+  src/publication.rs   PublicationSink (implemented by nv-stx-object-io; called by the broker)
+  src/authority.rs     ProcessingAuthority (implemented by nv-stx-extension; called by kernel guards, §3.15.1)
+  src/receipts.rs      ProcessingReceipt, ReceiptRef, ReceiptBinding, reuse predicate
+  src/lineage.rs       DerivedArtifact, DependencyPolicy, LineageGuard (called by every read path)
+  src/capability.rs    CapabilityName registry, CapabilitySet, intersect()
+  src/proposals.rs     ObjectReader, OutputWriter, MutationProposal
+  src/providers/       descriptor.rs, family.rs (ContractFamilyId registry), transform.rs, codec.rs, crypto.rs,
+                       topology.rs  pub use nv_stx_topology::{PlacementPolicy, MaintenancePlanner, RequestScorer}
+                                    (SEAM-11 OD-TOP-05 (a); traits stay SEAM-11's)
+  src/future.rs        FP-01..FP-04 reserved traits (every method returns EXT_UNSUPPORTED)
+  src/correlation.rs   HookCorrelation (carried by SEAM-08)
+  src/errors.rs        ExtErrorCode registrations (SEAM-20)
+crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.1"),("SEAM-19","0.1")]
+  src/manifest.rs      ArtifactManifest core (19)             src/container.rs  artifact layout (SEAM-19)
+  src/extension.rs     ExtensionManifest: the `extension` object and the `privileges` schema (16, §3.4.2)
+  src/verify.rs        PackageVerifier trait and extension checks V8-V12 (16); steps 1-15, VerificationPolicy<'a>/
+                       AdmissionMode, VerificationRecord (19)   src/signature.rs  envelope, signer policy (19)
+crates/nv-stx-provider-sdk/    L2, forbid: facade re-exporting provider traits (including the SEAM-11 topology traits
+                               re-exported by extension-api) for L5 providers; `doubles` feature (dev-only)
+crates/nv-stx-extension/       L4, restricted(`sandbox::spawn`), card
+  Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
+               seams-consumed includes "SEAM-25" (depends on nv-stx-billing for MeterCounterSet, §3.25)
+  src/host.rs          ExtensionHost (installation/binding lifecycle, provider registry)
+  src/resolver.rs      BindingResolver (plan cache keyed by bucket + PipelineGeneration)
+  src/broker/          ProcessingBroker, session handle tables, output validation, egress broker
+  src/jobs/            JobCoordinator, outbox consumers, scheduler, replay
+  src/sandbox/         spawn.rs (only unsafe module), policy.rs, supervisor.rs, warm.rs
+  src/rpc/             nvwk/1 server, version negotiation, method allowlists
+  src/providers/       admission.rs, cabi.rs (libloading, only if OD-EXT-03 selects cdylib), process.rs (nvpv/1
+                       host side for data-service-hosted provider processes; codec from extension-api)
+  src/release.rs       evidence and release transitions (calls kernel::publication::release)
+  features: gate (lb), full (storage) — OD-EXT-04
+crates/nv-stx-plugin-sdk/      L5p, forbid: contexts, Decision, host API, stream readers, output writers
+crates/nv-stx-plugin-sdk-rt/   L5p, native (generated shims only): nvwk/1 client, worker main, abort-on-panic hook
+crates/nv-stx-plugin-sdk-macros/ proc-macro: #[hook("...")], #[config], #[callback("...")]
+crates/nv-stx-types/src/processing.rs   EvidenceState, ReleaseState, PublicationProfile (semantics SEAM-16, OD-EXT-02)
+```
+
+[PROPOSED] Dependency direction follows SEAM-01's rule that L4 engines have no same-layer edges: the object
+engine reaches the extension host only through `HookDispatcher`, and the broker reaches the object engine
+only through `PublicationSink`; both traits live in `nv-stx-extension-api` and `nv-stx-storage` wires the
+implementations at start-up. This replaces the `HookGate`/`PublicationApi` placement in SEAM-05 §3.3
+(OD-EXT-01). [PROPOSED] `nv-stx-agent` links `nv-stx-package` and `nv-stx-extension-api` (L2) and never
+`nv-stx-extension`; this linkage rule is itself [PROPOSED] in SEAM-01 (§3.3 forbidden-edge table) and
+implements the [ARCH] rule that the zero-plugin host needs no CP provider, TiKV, RDMA or DOCA and never hosts
+provider code (MVP §20 L1416-L1418; CPD intro L31). Because the agent drives CP-023 and authentication
+providers over `nvpv/1`, that codec lives in `nv-stx-extension-api::provider_channel` [PROPOSED]; if linking
+`nv-stx-extension-api` would pull `nv-stx-transport` RDMA/NVIDIA features into the agent binary (SEAM-01 INV-WS-09
+allows only glibc runtime libraries in its ELF `NEEDED`), the module moves to `nv-stx-package` instead, which the
+agent already links. Plugins depend
+only on `nv-stx-plugin-sdk` and `-macros` [ARCH] same public SDK, no private first-party path (MKT §1 L25; PDE §7
+L153); the crate-edge form of that rule is [PROPOSED]. Every enforcement point carries
+`// SEAM-16 INV-EXT-NN: reason`.
+
+### 3.2 Extension classes, hosting modes and processing profiles
+
+Three extension classes [ARCH] (MVP §20 L1442-L1446; MKT §3 L76-L80); authentication providers and NVIDIA
+integration adapters are product-service plugins with their own admission scope [ARCH] (MKT §3 L79;
+MVP §20 L1426, L1542).
+
+| Class | Installed by | Activated by | Typical members | Execution | Source |
+|---|---|---|---|---|---|
+| Bucket processing plugin | Tenant administrator installs a pinned package | Bucket owner enables/configures/disables a binding | CP-001..CP-004, CP-007, CP-008, later OCR/vector/models | Sandboxed native ARM64 Rust worker through public capability APIs | [ARCH] (MVP §20 L1444; CPD §1 L51) |
+| Required product-service plugin | Superadmin through a signed product/namespace profile | Authorised change with safe drain/cancel; never a bucket toggle | CP-005, CP-006, CP-013 (placement/pool), CP-016/CP-017 (repair and GC planners), CP-018, CP-019, CP-020, CP-021, CP-022 (inside nv-stx-kms only), CP-023, `AuthenticationProvider`s, NVIDIA adapters | Provider process, or in-process where trust/performance permit | [ARCH] (MVP §20 L1445, L1448; MKT §3 L79; CPD §1 L53); CP-022 placement [PROPOSED] |
+| Trusted data-path provider | Superadmin (system profile) | Namespace policy admits; bucket selects optional transforms or `none` | CP-009, CP-010, CP-011 (chunking/dedup, codecs, data AEAD), CP-012 (EC), CP-014 (XFS I/O), CP-015 (DOCA/NIXL/cuObject transport) | Direct/batched typed calls in the admitted data service | [ARCH] (MVP §20 L1446; MKT §3 L80; ADMIN §5 L176) |
+
+```rust
+// crates/nv-stx-extension-api/src/class.rs   [PROPOSED shapes; class names ARCH]
+#[repr(u8)]
+pub enum ExtensionClass { BucketPlugin = 1, ProductService = 2, DataPathProvider = 3 }
+
+#[repr(u8)]
+pub enum ProductServiceKind { General = 0, AuthenticationProvider = 1, IntegrationAdapter = 2, ManagementHandler = 3 }
+
+pub enum HostingMode {
+    StaticLinked { service: DataService },  // matching-build Rust, linked into the release
+    CAbiModule   { service: DataService },  // independently loaded behind the provider C ABI (§3.20.4)
+    ProviderProcess,                        // own supervised trusted process, typed dispatch (nvpv/1)
+    SandboxedWorker,                        // confined native worker (nvwk/1)
+    RemoteWorker,                           // admitted worker on another host, nvwk/1 over mTLS (M2+)
+}
+#[repr(u8)] pub enum DataService { Lb = 1, Storage = 2, Kms = 3 }
+```
+
+| Class \ hosting | StaticLinked | CAbiModule | ProviderProcess | SandboxedWorker | RemoteWorker |
+|---|---|---|---|---|---|
+| BucketPlugin | never [ARCH] (MVP §4 L302) | never [ARCH] (MKT §17 L773) | never | yes | M2+, qualified profile [ARCH] (MVP §20 L1522) |
+| ProductService | permitted where trust/performance permit [ARCH] (MVP §20 L1448) | permitted | default [PROPOSED], including every `AuthenticationProvider` (out of the management host process [ARCH] ADMIN §3.1 L114; MKT §9 L438), confined by the §3.21 controls applied through its SEAM-19 unit | never in v1 [PROPOSED]: the agent links no spawner (INV-EXT-02) | no in v1 |
+| DataPathProvider | default for the mandatory foundation | default for optional CP-009..CP-012 (OD-EXT-03) | only when measured batched dispatch is acceptable | never | never |
+
+[ARCH] A tenant package cannot gain in-process privilege by declaring itself fast (MVP §20 L1448); install
+or configuration can never turn an ordinary tenant package into an in-process provider (CPD §6 L257).
+[ARCH] No provider is ever hosted inside the management host (CPD intro L31; MKT §5 L184).
+
+Processing profiles for bucket plugins [ARCH] (MVP §20 L1517-L1522; MVP §18 L1333):
+
+| `ProcessingProfile` | Byte access | Transport | Stage | Notes |
+|---|---|---|---|---|
+| `metadata-only` | none | none | M1 | Preserves the eligible direct payload path ("RDMA-transparent logic") [ARCH] (MVP §20 L1519) |
+| `streaming` | bounded windows over worker RPC | `nvwk/1` `DATA` frames | M1 for the CP-007 reference's bounded inspection and bounded `read_range` reads in async jobs (CP-008 initial materialized-output slice) [ARCH] (MVP §21 L1571; CPD §3 L133; MKT §16 L725, L731); M2 for full streaming inspection and final gates (`put.inspect`/`get.inspect` gates) and their composition [ARCH] (MVP §21 L1572, L1584; MKT §16 L730) | Default SDK reader; native buffer access is optional for authors [ARCH] (MVP §20 L1526) |
+| `brokered-native` | opaque handles; trusted helper performs the operation | `request_native_operation` | M2 [ARCH] (MVP §21 L1572; COV §5 L135) | Copies reported [ARCH] (MVP §20 L1520) |
+| `native-mapped` | fixed range-limited mapping from a `RegisteredBufferLease` | `map_window` (SEAM-09) | M2 [ARCH] (MVP §21 L1572; COV §5 L135) | Qualified profile only [ARCH] (MVP §20 L1521) |
+| `remote` | large payloads through negotiated cuObject/NIXL/native helper | SEAM-09 | M2 [ARCH] (MVP §21 L1572; COV §5 L135) | Exact endpoint/namespace/range/transport admission [ARCH] (MVP §20 L1522) |
+
+### 3.3 Identities, generations and kind codes
+
+ID kinds registered in the EXT range 0x0040-0x005F that SEAM-02 §3.2 allocates to this seam [PROPOSED].
+All are `Id128` random values with SEAM-02's canonical text form `<prefix>_<26 base32>`.
+
+| Kind | Prefix | Type | Minted by | Scope binding |
+|---|---|---|---|---|
+| 0x0040 | `pk` | `PackageId` | Host at first registration of `(publisher, name)` | Cluster (system) or tenant (private package) |
+| 0x0041 | `rl` | `ReleaseId` | Host at release registration | Bound 1:1 to an `ArtifactDigest` (the release digest; non-ID identities below) |
+| 0x0042 | `in` | `InstallationId` | Host | System, tenant or node-local |
+| 0x0043 | `bd` | `BindingId` | Host | `(tenant, namespace, bucket)` |
+| 0x0044 | `iv` | `InvocationId` | Broker per hook call or job attempt | Binding generation |
+| 0x0045 | `jb` | `JobId` | `JobCoordinator` | Namespace + binding |
+| 0x0046 | `rp` | `ReceiptId` | Broker (never the worker) | Binding generation + candidate |
+| 0x0047 | `da` | `DerivedArtifactId` | Broker at output staging | Namespace |
+| 0x0048 | `sh` | `ScheduleId` | Host | Namespace + binding |
+| 0x0049 | `xg` | `EgressGrantId` | Host | Namespace (egress destination); the record is SEAM-12 §3.5 `EgressGrant`, one kind shared by NET and EXT (SEAM-02 §3.2 reassignment; was `dg` `DestinationGrantId` in the first draft) |
+| 0x004A | `wk` | `WorkerInstanceId` | Supervisor per spawned process | One process lifetime; never reused |
+| 0x004B | `ps` | `ProviderSelectionId` | Host | Namespace provider selection |
+| 0x004C | `co` | `CorrelationId` | Broker at plan execution | One request or upload |
+| 0x004D | `rv` | `RepresentationId` | Broker | Source version + view definition |
+| 0x004E | `pu` | `PackageUploadId` | Host upload session | Authority scope + target (ADMIN §5.2 L200) |
+| 0x004F-0x005F | - | reserved for EXT | - | - |
+
+Two different grants appear in this document and must not be confused [PROPOSED split; ARCH basis as cited]:
+
+| Name | Kind | Owner | Meaning | Used at |
+|---|---|---|---|---|
+| `DestinationGrant` / `DestinationGrantId` | AUZ 0x00D8 `gt` | SEAM-14 §3.2, §3.16 (`nv_stx_auth::grant`, `destination-grant.v1.json`: destination bucket, folder prefix, actions, `granted_by`, generation, state) | The bounded grant to write derived output into another bucket of the same namespace, issued by that destination's owner/policy authority [ARCH] (MKT §4 L151; MKT §8 L269) | §3.8 `output.destination_grant`, §3.12.4 `begin_output`, §3.13 `Host::begin_output`, §3.15 `OutputWriter::begin` and `DerivedOutputProposal.destination` |
+| `EgressGrant` / `EgressGrantId` | EXT 0x0049 `xg` (shared with NET) | SEAM-12 §3.5 (`nv_stx_net::egress::EgressGrant`); EXT adds the per-connector operation policy `ConnectorEgressPolicy` (§3.24) | Approval of one outbound network destination (host/port/plane, redirects, budget) | §3.12.4 `egress_request`, §3.14.1 `egress:<profile>`, §3.24 |
+
+EXT registers no destination-grant kind of its own.
+
+Non-ID identities [PROPOSED]:
+
+| Name | Type | Definition |
+|---|---|---|
+| `ArtifactDigest` (the release digest) | `[u8; 32]`, text `sha256:` + 64 lowercase hex; declared in `nv-stx-types` (SEAM-02 §3.7b) and re-exported by `nv-stx-package`; EXT declares no digest type of its own | SEAM-19 §3.14 `artifact_digest`: SHA-256 of the RFC 8785 (JCS) canonical JSON of `manifest.json`; the manifest binds every file digest, so this digest identifies the whole release; an OCI digest is only a transport handle (SEAM-19 §3.14; SEAM-23 OD-CON-26) |
+| `SchemaDigest` | `[u8; 32]` | SHA-256 of the canonical configuration descriptor (PCFG §2 L23) |
+| `ContractFamilyId` | ASCII `nv-stx.<family>.v<major>`, ≤ 64 bytes | Registry in `schemas/records/ext-contract-families.v1.json` (§3.19.2) |
+| `HookId` | `u16` + canonical name | Registry §3.9 |
+| `CapabilityName` | ASCII `[a-z0-9.:-]{1,96}` | Registry §3.14 |
+| `ProcessingRevision` | `u64` | Increments whenever release digest, configuration generation or model/signature-feed pins of a binding change; "updating a plugin creates a new processing revision" [ARCH] (MKT §10 L503) |
+| `IdempotencyKey` | `[u8; 32]` | §3.18.3 |
+
+Generation semantics owned here (types in SEAM-02 §3.8):
+
+| Generation | Advances when | Fences |
+|---|---|---|
+| `BindingGeneration` | Disable and re-enable commit a new generation [ARCH] (MVP §20 L1511; MKT §4 L161); [PROPOSED] every other binding change also advances it: release pin, configuration, subscriptions, selectors, order, suspend, revoke | New dispatch, output commits under drain/cancel rules, receipts |
+| `PipelineGeneration` (EXT part) | Any change to the bucket's binding set or ordering, in addition to IO's transform-selection changes [PROPOSED]; SEAM-03's `binding_set_generation` is this value | Plan cache, required-receipt set |
+| `ProviderProfileGeneration` | Change of required provider digests, compatibility/security floor, resource limits or protection/transport profile for a namespace/service role [ARCH] (MVP §6 L486) | Provider-dependent operations, receipts naming the provider |
+| `InstallationGeneration` [PROPOSED name; `ConfigGeneration` type] | Installation pin, configuration, desired state, ceilings, revocation | Bindings under the installation |
+| `LeaseGeneration` (EXT part) | Job lease grant or takeover | Stale worker output and checkpoints [ARCH] (MKT §16 L716) |
+| `RevocationFloor` [PROPOSED] `u64` per `(package, scope)` | Every revoke | Restore and re-enable cannot revive older releases [ARCH] (MVP §14 L999; CONF §14 L567) |
+
+### 3.4 Package manifest
+
+The published manifest covers identity, ABI and hooks, execution class, CPU/OS/BSP/device requirements,
+component and dependency digests, the mandatory configuration descriptor, output schemas, requested
+capabilities and egress, limits, determinism/range/streaming properties, state-schema IDs, failure modes,
+compatible profiles, license/support policy and evidence [ARCH] (MKT §9 L491; DIST §2 L31-L35; ADMIN §5.2
+L196). The release signature binds the configuration artifacts and any callback code [ARCH] (MKT §9 L491).
+Manifest requests are not permissions; unknown required fields or capabilities cause rejection [ARCH]
+(MKT §9 L493). `manifest.json` is one document: SEAM-19 §3.14 owns its core (`ArtifactManifest`: identity,
+kind, execution class, target, ABI, files, dependencies, core resources, configuration reference, build,
+SBOM/provenance, license, anti-rollback) and this seam owns the `extension` object and the schema of the core
+`privileges` field (§3.4.2) [PROPOSED split, SEAM-01 §3.4; SEAM-19 §3.14].
+
+#### 3.4.1 Handwritten author manifest
+
+The minimal handwritten manifest needs only name/version, SDK ABI, entry point, selected hooks and
+requested capabilities [ARCH] (MKT §11 L533). File `nv-stx-plugin.toml` [PROPOSED]:
+
+```toml
+[package]
+name     = "metadata-check"          # [a-z0-9-]{1,64} (SEAM-19 §3.14 core `name`)
+version  = "0.3.1"                   # SemVer 2.0
+publisher = "example-co"             # registered publisher handle, or "dev-local" in development (SEAM-19 §3.14)
+class    = "bucket-plugin"           # bucket-plugin | product-service | data-path-provider
+sdk-abi  = "1"                       # worker RPC major (nvwk/1)
+entry    = "bin/metadata-check"      # path inside the package
+
+[hooks]                               # every subscribable hook the package implements
+"put.admit"        = { bundle = "core", required = true }
+"object.pre-publish" = { bundle = "core", required = true }
+"object.committed" = { bundle = "describe", required = false }
+
+[capabilities]
+request = ["metadata.read", "state.private", "metric.emit"]
+```
+
+`nv-stx-plugin pack` generates the full `manifest.json` (the SEAM-19 §3.14 core plus the `extension` object of
+§3.4.2), the configuration descriptor (empty object schema when there are no settings), digests, SBOM and
+unsafe/dependency inventory [ARCH] (MKT §9 L491; PCFG §7 L193; MVP §4 L314).
+
+#### 3.4.2 The `extension` object of `manifest.json`
+
+`manifest.json` is SEAM-19's artifact manifest (`schema = "nv-stx.artifact.v1"`, `ArtifactManifest`,
+`schemas/formats/artifact-manifest.v1.schema.json`, SEAM-19 §3.14). This seam owns only its `extension` object
+(`ExtensionManifest`, schema `schemas/records/ext-package-manifest.v1.schema.json`) and the schema of the core
+`privileges` field; every other field is taken from SEAM-19 unchanged [PROPOSED split; SEAM-01 §3.4; SEAM-19 §3.14].
+Earlier drafts of this section defined a complete top-level `PackageManifest`; that type is withdrawn.
+
+Core fields this seam relies on (definitions and checks are SEAM-19's):
+
+| Core field (SEAM-19 §3.14) | Replaces the earlier EXT field | What this seam relies on | Source |
+|---|---|---|---|
+| `name`, `version` (`[a-z0-9-]{1,64}`, SemVer 2.0), `release_id`, `publisher` (`id = "dev-local"` for unsigned development builds) | `package.name`, `package.version`, `package.publisher` (`local`) | `(publisher, name, version)` unique per artifact digest; production requires the expected signer/issuer policy [ARCH] (DIST §2 L31, L37); `dev-local` admissible only under a current `development_epoch` (SEAM-19 step 10) | as cited; `dev-local` [PROPOSED] (SEAM-19) |
+| `artifact_kind`, `execution_class` | - (derived from `class`) | Must agree with `extension.class` (mapping below; checked in V10) | [PROPOSED] (SEAM-19 OD-DEP-09) |
+| `target` (`triple`, `cpu_features[]`, `glibc_max`, `kernel_min`, `os[]`, `bsp[]`, `doca?`, `cards[]`) | `target.triple`, `target.cpu_features`, `target.glibc_min`, `target.kernel`/`bsp`/`doca` ranges | Checked against the card by SEAM-19 step 5 (`DEP_TARGET_MISMATCH`); this seam additionally requires `doca` when any file or native dependency links a DOCA library, `kernel_min` when a file needs a kernel interface beyond the glibc/POSIX baseline, and non-empty `bsp[]` for every `native-mapped`, `remote` or `brokered-native` package [PROPOSED] | [ARCH] single target and CPU/Linux/BSP/ABI checks (DIST §1 L17; CPD intro L19; ADMIN §1.3 L72) |
+| `abi` (`sdk?`, `worker_rpc?`, `provider_abi?`, `mgmt_api?`, `supervisor?`) | `abi.worker_rpc`, `abi.provider_c_abi`, `abi.rust_link` | `worker_rpc` = the `nvwk` `{min, max}` range negotiated in `HELLO` (§3.12.3); `provider_abi` = `{major, min_minor}` of §3.19.4 for `CAbiModule`; checked by SEAM-19 step 6 (`DEP_ABI_INCOMPATIBLE`). `StaticLinked` providers ship inside the data-service release, so their Rust link identity is that release's `build` record | [ARCH] versioned RPC/C ABI, matching-build Rust (MVP §4 L304) |
+| `entrypoints[]`, `files[]` (`path`, `size`, `sha256`, `mode` `0444`/`0555`, `encoding`) | `components[]` | Payload and dependency digests listed [ARCH] (DIST §2 L32); bounded package layout enforced [ARCH] (ADMIN §1.3 L72); no unlisted file is executable or loaded [PROPOSED] | as tagged |
+| `dependencies[]` (exact digests) | - | SEAM-19 step 7 (`DEP_DEPENDENCY_MISSING`); models and signature feeds are pinned here | [ARCH] (DIST §4 L119; MKT §9 L493) |
+| `resources` (`memory_bytes`, `memlock_bytes`, `cpu_milli`, `hugepages_2m`, `disk_bytes`, `workers?`) | `resources.{memory_bytes, cpu_millis, pinned_bytes}` | Requests capped by ceilings; worker-only extras are `extension.worker_resources` | [ARCH] (MKT §5 L188; DIST §2 L32) |
+| `config` (`descriptor_path`, `schema_sha256`) | `config_descriptor` | Points at the SEAM-17 §3.16.2 `ReleaseDescriptor` (whose `descriptor_version`, `schema_version` and schema digest it carries, PCFG §6 L115); mandatory, configless ⇒ empty object schema with `additionalProperties: false`; pinned by the artifact digest (§3.22) | [ARCH] (PCFG §1 L11, L13; MKT intro L9) |
+| `build`, `sbom`, `vex?`, `provenance?`, `qualification_refs[]`, `license` | `package.source`, `evidence[]`, `license` | Source revision and build-input digests, SBOM, provenance and conformance references; entitlement checks stay installation-owned (§3.25) | [ARCH] (DIST §2 L31-L34; MKT §13 L661, L669) |
+| `development_only`, `security_version`, `total_size_bytes` | - | SEAM-19 steps 13-14 | as SEAM-19 |
+| `privileges` (schema owned here) | - | `{class, capabilities: [CapabilityName], egress_profiles: [string], native_operations: [string], unsafe_exception: bool}`: a projection of the `extension` object, checked inside SEAM-19 step 8 by V10 (class admissible by the installing authority; equal to the values derived from `extension`) and V11 (capabilities and resources within the current ceilings); `DEP_PRIVILEGE_EXCEEDED` does not apply to it (§3.6) | [ARCH] requests are not permissions (MKT §9 L493); shape [PROPOSED] |
+
+Artifact identity: `artifact_digest = sha256(JCS(manifest.json))` (SEAM-19 §3.14) is this seam's release digest,
+typed `ArtifactDigest` (SEAM-02 §3.7b; §3.3).
+
+`extension.class` and the core classification [PROPOSED] (SEAM-19 §3.14 enums):
+
+| `extension.class` / `product_service_kind` | `artifact_kind` | `execution_class` |
+|---|---|---|
+| `bucket-plugin` | `plugin` | `processing-worker` |
+| `product-service` / `general`, `management-handler` | `provider` | `product-service-provider` |
+| `product-service` / `authentication-provider` | `provider` | `auth-provider` |
+| `product-service` / `integration-adapter` | `provider` | `integration-adapter` |
+| `data-path-provider` | `provider` | `data-path-provider` |
+
+```rust
+// crates/nv-stx-package/src/extension.rs   [PROPOSED]; ArtifactManifest (src/manifest.rs) is SEAM-19's
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionManifest {                    // ArtifactManifest.extension
+    pub extension_version: u16,                   // 1
+    pub required_features: BTreeSet<FeatureName>, // unknown => reject (INV-EXT-05)
+    pub class: ExtensionClass,                    // must match artifact_kind / execution_class (mapping above)
+    pub product_service_kind: Option<ProductServiceKind>,
+    pub hosting: HostingDecl,                     // allowed modes + entrypoint name / exported symbol
+    pub native_dependencies: Vec<NativeDependency>,
+    pub hooks: Vec<HookDeclaration>,              // bucket plugins
+    pub bundles: Vec<BundleDecl>,
+    pub provides: Vec<ProvidedContract>,          // providers: contract families implemented
+    pub capabilities: Vec<CapabilityRequest>,
+    pub egress: Vec<EgressRequest>,
+    pub callbacks: Vec<CallbackDecl>,             // config.validate / config.options resolvers
+    pub output_schemas: Vec<SchemaRef>,
+    pub worker_resources: WorkerResourceDecl,     // pids, fds, scratch_bytes, output_ratio (core `resources` beside)
+    pub properties: ProcessingProperties,
+    pub processing_profiles: Vec<ProcessingProfile>,
+    pub state_schemas: Vec<StateSchemaId>,
+    pub failure_modes: Vec<FailureModeDecl>,
+    pub errors: Vec<PluginErrorDecl>,             // package-local error codes (SEAM-20 §3.24)
+    pub compatible_profiles: CompatibleProfiles,
+    pub unsafe_inventory: UnsafeInventory,
+    pub integration: Option<SchemaRef>,           // SoftwareIntegrationDescriptor (SEAM-26)
+    pub upgrade_guidance: Option<String>,         // author-supplied, informational only
+    pub extensions: BTreeMap<String, ManifestExtension>, // { critical: bool, value }
+}
+```
+
+| Field | Type / size | Required | Rule | Source |
+|---|---|---|---|---|
+| `extension_version` | u16 | yes | `1`; other values rejected unless supported | [PROPOSED] |
+| `required_features` | set of `[a-z0-9.-]{1,64}` | yes (may be empty) | Unknown entry ⇒ rejected at SEAM-19 step 3, which validates the `extension` object against this seam's schema (`DEP_MANIFEST_UNKNOWN_REQUIRED`; §3.6 V3) | [ARCH] (MKT §9 L493; PCFG §2 L23) |
+| `class` | enum | yes | Must be admissible by the installing authority (§3.7) and match the core `artifact_kind`/`execution_class` (V10) | [ARCH] (MVP §20 L1442) |
+| `product_service_kind` | enum | product services | Selects the core `execution_class` (mapping above) | [PROPOSED] |
+| `hosting.modes` | set of `HostingMode` kinds | yes | Bucket plugins: `sandboxed-worker` and optionally `remote-worker` only | [ARCH] (MVP §4 L312) |
+| `hosting.entry` | entrypoint name or C symbol | yes | Names a core `entrypoints[]` entry (a `0555` ELF64 aarch64 executable in `files[]`) or, for `CAbiModule`, the exported symbol of a `0555` ELF64 aarch64 shared object in `files[]` | [PROPOSED] |
+| `native_dependencies[]` | `{name, version, sha256, qualification_ref}` | when used | Only separately qualified dependencies; never a C/C++ plugin-owned worker | [ARCH] (MVP §18 L1362; MVP §20 L1521) |
+| `hooks[]` | §3.9 | bucket plugins | Each with bundle, required flag, supported modes, byte access | [ARCH] (MVP §20 L1507-L1509) |
+| `bundles[]` | `{id, required, hooks, valid_with}` | bucket plugins | Required bundles activate atomically | [ARCH] (MKT §6 L218) |
+| `provides[]` | `{family: ContractFamilyId, versions, descriptor}` | providers | §3.19 | [ARCH] (MVP §20 L1487-L1501) |
+| `capabilities[]` | `{name, version, reason ≤ 256}` | yes | Request only; effective set = intersection (§3.14) | [ARCH] (MKT §9 L493) |
+| `egress[]` | `{destination_profile, operations, max_bytes_per_invocation}` | when used | Broker-enforced (§3.24) | [ARCH] (MKT §9 L491; MKT §14 L673) |
+| `callbacks[]` | `{name, kind: validate\|options, input_schema, output_schema, budget}` | optional | Bound callbacks only (§3.22.5) | [ARCH] (PCFG §2 L23) |
+| `worker_resources` | `{pids, fds, scratch_bytes, output_ratio}` | workers | Worker-only extras beside the core `resources`; requests capped by ceilings (SEAM-21 `WorkerPoolSpec`) | [ARCH] (MKT §5 L188) |
+| `properties` | `{deterministic: bool, range_independent: bool, streaming: bool}` | yes | Range-dependent transforms need materialization (§3.17) | [ARCH] (MKT §8 L273) |
+| `state_schemas[]` | `StateSchemaId` (name + version) | when state used | Recorded with checkpoints; no compatibility promised | [ARCH] (MKT §9 L491; MVP §20 L1458) |
+| `failure_modes[]` | `{hook, on_timeout, on_error, on_crash}` | yes for each hook | Defaults per hook class (§3.10.4) | [ARCH] (MKT §9 L491) |
+| `errors[]` | `{code: ^[a-z][a-z0-9_.-]{1,63}$, kind, retry, message ≤ 256}` | optional | `kind` limited to SEAM-20 §3.24's set (`invalid_argument`, `validation_failed`, `limit_exceeded`, `not_found`, `state_conflict`, `dependency_unavailable`, `overloaded`, `deadline_exceeded`, `internal`); `retry` a SEAM-20 §3.10 class; codes unique per package; checked by V12; the extension host registers them as domain `0x7F` package-local codes at installation and renders the declared string as param `plugin_code`; a code a worker raises without a declaration becomes `ERR_PLUGIN_CODE_UNDECLARED` | [ARCH] manifests declare errors (FPC §3 L48); shape [PROPOSED] (SEAM-20 §3.24, OD-ERR-14) |
+| `compatible_profiles` | security, transport, processing profile IDs | yes | Unknown required profile ⇒ reject | [ARCH] (MVP §4 L333) |
+| `unsafe_inventory` | `{forbid_unsafe: bool, unsafe_crates: [...], ffi: [...]}` | yes | Undeclared unsafe/FFI rejected in production | [ARCH] (MKT §17 L741; MVP §4 L314) |
+| `integration` | `SchemaRef` | NVIDIA adapters | Content owned by SEAM-26 | [ARCH] (MVP §20 L1540; CPD §4 L173) |
+| `extensions` | map name → `{critical: bool, value}` | optional | Unknown critical entry ⇒ rejected (V3); unknown non-critical entry ignored | [PROPOSED] (INV-EXT-75) |
+
+[ARCH] A Cargo `.crate`, a checkout, an `.rlib`, install scripts or a mutable build command are never a
+package (ADMIN §5.2 L196; PDE §5 L105; DIST §1 L9, L23); the card runs no Cargo or compiler (PDE §5 L105).
+
+### 3.5 Package payload layout
+
+SEAM-19 owns the container (`.nvx` v1 with its OCI projection, SEAM-19 §3.14; OD-EXT-08 is tracked by SEAM-19
+OD-DEP-07/OD-DEP-08). The container entries `nvx-layout` and `signatures/*.dsse.json` are SEAM-19's; EXT constrains
+the payload tree that the verifier and hosts read [PROPOSED]:
+
+```text
+manifest.json                         SEAM-19 §3.14 manifest; release digest = artifact_digest = sha256(JCS(manifest.json))
+bin/<entry>                           ELF64 aarch64 executable (workers, provider processes)
+lib/<name>.so                         ELF64 aarch64 shared object (CAbiModule only)
+config/descriptor.json                PCFG release descriptor (§3.22)
+config/schemas/<scope>.schema.json    one JSON Schema 2020-12 document per supported scope
+config/fixtures/{valid,invalid}/*.json generated by the SDK
+schemas/output/*.json                 declared output schemas
+schemas/state/*.json                  declared state schemas (informational)
+data/**                               non-executable data (rules, model weights), mode 0444
+sbom/*.spdx.json | *.cdx.json         SBOM
+provenance/*                          build provenance (SEAM-19 envelope)
+```
+
+| Rule | Tag |
+|---|---|
+| Regular files and directories only; no symlinks, hard links, device nodes, setuid/setgid bits or absolute/`..` paths (enforced by SEAM-19 step 2) | [ARCH] archive traversal and links escaping the staging root are resisted (DIST §4 L117) |
+| Total uncompressed size, file count and per-file size bounded by the staging budget (defaults §3.30; SEAM-19 §3.14 limits) | [ARCH] bounded package layout (ADMIN §1.3 L72; ADMIN §5.2 L202) |
+| Only files under `bin/` and `lib/` may be mapped executable, and only if listed in the core `files[]` with mode `0555` (SEAM-19 §3.14) | [PROPOSED] |
+| `data/**` is never executed or interpreted as code by the host; packaged interpreters or scripts are rejected | [ARCH] (MKT §5 L178; DIST §1 L11) |
+| Every file's SHA-256 must match its core `files[]` entry (SEAM-19 step 4) | [ARCH] (DIST §2 L32) |
+
+### 3.6 PackageVerifier
+
+[ARCH] Every card independently verifies digest, signer/builder, provenance, runtime/hardware
+compatibility, resource admission and current trust before staging (MVP §15 L1033). Production requires
+the final digest, signature chain, publisher policy/revocation evidence and provenance; development may
+accept unsigned artifacts only under the locally established mode epoch; both modes enforce CPU, OS/BSP,
+ABI and dependency profile, bounded layout, capability ceilings and quotas (ADMIN §1.3 L72). The same
+verifier serves both modes with an `allow_unsigned` policy derived only from local mode, never from a
+package flag (ADMIN §9.5 L344).
+
+```rust
+// crates/nv-stx-package/src/verify.rs   [PROPOSED]
+// SEAM-19 §3.15 owns the steps 1-15, their DEP_* codes, `VerificationPolicy<'a>` (mode, trust, platform facts,
+// installed ABIs, staging budgets), `AdmissionMode::{Production, Development { epoch }}`, `TrustPolicy`
+// (revocation age `freshness_max_age_s`) and `VerificationRecord`; this seam owns the trait and checks V8-V12.
+pub struct VerificationTarget {
+    pub node: NodeId,                          // platform facts come from VerificationPolicy.platform (SEAM-19)
+    pub authority: InstallAuthority,           // node | system | tenant(TenantId)
+    pub ceilings: CapabilityCeilings,
+}
+pub trait PackageVerifier {
+    /// Pure with respect to the payload: reads only the staged bytes and local trust state. Runs SEAM-19 steps
+    /// 1-15 in order and the extension checks V8-V12 inside step 8. `PackageRejection` carries the SEAM-19
+    /// `DEP_*` code of the failing step or `EXT_PACKAGE_REJECTED` with a V8-V12 subcode.
+    fn verify(&self, staged: &StagedArtifact, policy: &VerificationPolicy<'_>, target: &VerificationTarget)
+        -> Result<VerifiedRelease, PackageRejection>;
+}
+pub struct VerifiedRelease {
+    pub release_digest: ArtifactDigest,         // = SEAM-19 artifact_digest (nv-stx-types, SEAM-02 §3.7b)
+    pub manifest: Arc<ArtifactManifest>,        // SEAM-19 §3.14 core
+    pub extension: Arc<ExtensionManifest>,      // the typed `extension` object (§3.4.2)
+    pub record: VerificationRecord,             // SEAM-19 §3.15: signature_status (Verified | NotRequiredDevelopment),
+                                                // provenance_status (Verified | Unverified), signers, builder,
+                                                // development_epoch (SEAM-19 OD-DEP-12 name; no `mode_epoch` alias)
+    pub admitted_artifacts: Vec<AdmittedArtifact>, // SEAM-10 type; only route to a loadable path
+}
+```
+
+Verification runs SEAM-19 §3.15 steps 1-15 in their order, and the first failure rejects and leaves the staged
+bytes unexecutable [ARCH] for the checks (ADMIN §1.3 L72; DIST §2.1 L53; DIST §4 L117-L123; PDE §3 L62), order and
+codes [PROPOSED] (SEAM-19). The labels V1-V7 and the source-only part of V8 are kept so earlier references stay
+valid, but those checks are SEAM-19 steps that raise SEAM-19 codes. The extension checks V8 (extension part), V9,
+V10, V11 and V12 run inside SEAM-19 step 8 (privilege ceiling for the class), in that order and before SEAM-19's
+own preset-fit check, and raise `EXT_PACKAGE_REJECTED` with the listed subcode. For an artifact carrying `extension`
+(`artifact_kind` `plugin` or `provider`, §3.4.2) these checks are step 8's privilege-ceiling check, so SEAM-19 raises
+`DEP_PRIVILEGE_EXCEEDED` only for artifact kinds without an `extension` object and each failure has one code
+[PROPOSED]:
+
+| # | Check | Performed by; code on failure | Source |
+|---|---|---|---|
+| V1 | Upload bound and complete; whole-artifact SHA-256 equals the expected digest; no partial package considered | SEAM-19 steps 1 and 4: `DEP_UPLOAD_UNBOUND`, `DEP_ARTIFACT_DIGEST_MISMATCH` | [ARCH] (ADMIN §5.2 L202) |
+| V2 | Container layout rules (§3.5); bounded sizes | SEAM-19 step 2: `DEP_ARTIFACT_LAYOUT_INVALID` | [ARCH] (DIST §4 L117) |
+| V3 | Manifest parses: core schema, and the `extension` object and `privileges` field against this seam's schema; `extension_version` supported; no unknown `required_features`, critical `extensions`, hook, capability or profile | SEAM-19 step 3: `DEP_MANIFEST_UNKNOWN_REQUIRED` | [ARCH] (MKT §9 L493) |
+| V4 | Every file digest matches `files[]` | SEAM-19 step 4: `DEP_ARTIFACT_DIGEST_MISMATCH` | [ARCH] (DIST §2 L32) |
+| V5 | Production: expected signer/issuer and builder identity, provenance policy, revocation freshness, anti-rollback, no development-only artifact; Development: record `signature_status=not_required_development`, `provenance_status=unverified` | SEAM-19 steps 10-14: `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED`, `DEP_ROLLBACK_REFUSED`, `DEP_DEV_ONLY_ARTIFACT` | [ARCH] (DIST §2 L37; DIST §2.1 L53; PDE §3 L62; ADMIN §9.5 L344) |
+| V6 | Target triple, ELF class/machine, CPU features, glibc symbol versions, kernel/OS/BSP/SKU/DOCA against the card | SEAM-19 step 5: `DEP_TARGET_MISMATCH` | [ARCH] (ADMIN §1.3 L72) |
+| V7 | ABI versions supported by this node's runtime (`nvwk`, provider C ABI, management/supervisor ABI) | SEAM-19 step 6: `DEP_ABI_INCOMPATIBLE` | [ARCH] (ADMIN §3 L102 "incompatible runtime ABI") |
+| V8 | Source-only content (`.crate`, source tree), build hooks and install scripts: SEAM-19 step 9. Extension part (step 8): packaged interpreters or scripting engines, C/C++ plugin-owned workers, native dependencies not declared in `extension.native_dependencies[]` | SEAM-19 step 9: `DEP_SOURCE_ARTIFACT_REJECTED`; extension part: `EXT_PACKAGE_REJECTED` (`foreign_language_worker`, `undeclared_native_dependency`) | [ARCH] (PDE §3 L62; MVP §18 L1362; MKT §5 L178) |
+| V9 | Configuration descriptor lint: SEAM-17's descriptor lint (profile and limits of SEAM-17 §3.16.3-§3.16.8) run as a `PackageVerifier` admission check (§3.22.6): supported keywords, bounds, regex/recursion limits, no executable content, schema digest matches the core `config.schema_sha256` | `EXT_PACKAGE_REJECTED` (`descriptor_invalid`, `schema_digest_mismatch`) | [ARCH] (PCFG §5 L111) |
+| V10 | Class admissible by the installing authority; tenant authority cannot admit privileged classes, an unsafe exception or a native dependency that is not already system-qualified (it may install a package whose declared native dependencies are system-qualified); `extension.class` agrees with the core `artifact_kind`/`execution_class` and `privileges` equals its projection of `extension` (§3.4.2) | `EXT_PACKAGE_REJECTED` (`class_not_permitted`, `manifest_inconsistent`) | [ARCH] (ADMIN §2 L85; ADMIN §5 L176; MKT §5 L180; MVP §18 L1362); consistency rule [PROPOSED] |
+| V11 | Requested capabilities and resources within current ceilings (installation step re-checks) | `EXT_PACKAGE_REJECTED` (`capability_ceiling`, `resource_ceiling`) | [ARCH] (ADMIN §1.3 L72) |
+| V12 | Declared `errors[]`: code syntax and uniqueness, `kind` within the SEAM-20 §3.24 set, `retry` a SEAM-20 §3.10 class, `message` ≤ 256 bytes of plain text with no `{param}` placeholders | `EXT_PACKAGE_REJECTED` (`error_declaration_invalid`) | [ARCH] manifests declare errors (FPC §3 L48); check [PROPOSED] (SEAM-20 §3.24) |
+
+[ARCH] Upload completion means verified staging only; execution needs a separately authorized installation
+and current activation checks (ADMIN §5.2 L200; DIST §6 L149). [ARCH] Production rejects unsigned and
+development-only artifacts (ADMIN §9.5 L344). [ARCH] Development never fabricates publisher or production
+qualification evidence (ADMIN §5.2 L196); a development success never promotes a build's trust (PDE §5
+L107). [PROPOSED] The node-scope result is SEAM-19's `VerificationRecord` (host-journal record `0x8030`, step 15);
+for cluster scope the release record (§3.8) references it, keyed by `(release_digest, node, policy,
+development_epoch)`; a development-epoch change invalidates every `NotRequiredDevelopment` result (DIST §2.1 L55;
+SEAM-19 `DEP_MODE_EPOCH_STALE`).
+
+### 3.7 Lifecycle: availability, staging, installation, activation
+
+Registration, staging, installation and enabling bucket bindings are separate steps [ARCH] (MVP §23 L1744;
+FPC intro L9; DIST §5 L127-L133). Physical availability, system-provider installation, tenant installation
+and bucket-owner activation are distinct states; distribution cannot activate a bucket or widen authority
+[ARCH] (MVP §15 L1035). A supplied offline bundle is available content until explicitly installed; a
+zero-plugin boot reports zero installations [ARCH] (MVP §20 L1418).
+
+#### 3.7.1 Package availability (per node)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Available: in offline bundle or catalogue (not installed)
+    Available --> Uploading: upload session reserved
+    Uploading --> Uploading: verified chunk ranges
+    Uploading --> Rejected: SEAM-19 step 1-15 failure (extension checks V8-V12 in step 8)
+    Uploading --> Staged: complete + verified (inactive)
+    Staged --> Installed: authorized installation references release
+    Installed --> Staged: last installation removed (artifact kept per cache policy)
+    Staged --> Evicted: cache policy, never while mapped or in transfer
+    Rejected --> [*]
+    Evicted --> [*]
+```
+
+[ARCH] Cache eviction cannot free an active executable mapping or an in-flight transfer (DIST §4 L119).
+
+#### 3.7.2 Installation (system, tenant, node-local)
+
+Installation status distinguishes staged, waiting-for-dependencies, active, failed and removed [ARCH]
+(ADMIN §1.1 L36). Configuration resources report desired state separately from effective state, observed
+generation and failure reason [ARCH] (ADMIN §3 L103).
+
+```rust
+// crates/nv-stx-extension-api/src/lifecycle.rs   [PROPOSED; state names ARCH (ADMIN §1.1 L36)]
+pub enum DesiredInstallState { Enabled, Disabled, Removed }
+pub enum EffectiveInstallState {
+    Staged,                       // installed record exists, not started
+    WaitingForDependencies { missing: Vec<DependencyRef> },
+    Active { generation: u64, executors: u32 },
+    Failed { reason: StateReason },
+    Revoked { floor: u64, reason: StateReason },
+    Removed,
+}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Staged: POST installation (pinned release, ceilings)
+    Staged --> WaitingForDependencies: enable; dependency or executor not ready
+    WaitingForDependencies --> Active: dependencies ready on eligible executors
+    Staged --> Active: enable; ready
+    Active --> Staged: disable (drain or cancel completes)
+    Active --> Failed: crash loop, admission loss, provider failure
+    Failed --> Active: explicit retry / new generation
+    Active --> Revoked: revoke (immediate fence)
+    Staged --> Revoked: revoke
+    Revoked --> Staged: higher authority re-admits through a new generation
+    Staged --> Removed: DELETE (drain/cancel parameters)
+    Failed --> Removed: DELETE
+    Revoked --> Removed: DELETE
+```
+
+| Rule | Tag |
+|---|---|
+| Before activating a binding or routing work, the required provider/runtime is available on eligible executors; otherwise the binding stays pending and unready nodes are excluded | [ARCH] (DIST §5 L136) |
+| Only eligible ready executors receive work; partial rollout never reports cluster readiness | [ARCH] (MVP §15 L1035; DIST §5 L134) |
+| Activation is an atomic local generation transition after valid staging and safety checks | [ARCH] (DIST §5 L138) |
+| Revocation is distinct from disable: it fences the identity promptly, prevents new grants, keeps desired state and reason; replaying an old enable cannot restart revoked code | [ARCH] (ADMIN §5 L172) |
+| A system revoke is inherited by affected tenant installations and bindings; a child cannot re-enable a revoked parent; re-admission is an explicit new generation | [ARCH] (ADMIN §5 L172; MVP §15 L1053) |
+| A compromised package can be suspended centrally without erasing the owner's desired configuration | [ARCH] (MKT §13 L665) |
+| Disable, revoke, remove and drain/cancel are core-authorized and independent of validators, choice callbacks, worker health, stored-settings validity or a present release | [ARCH] (PCFG §3 L79; MKT §9 L324; CPD §4 L169) |
+| Core artifacts never use the plugin-installation routes; core upgrade is its own privileged operation | [ARCH] (ADMIN §1.1 L30; MVP §3 L242) |
+| Package removal/reinstallation retains enrollment and security floors, runtime fencing and the warning-only policy | [ARCH] (MVP §20 L1420) |
+
+#### 3.7.3 Bucket binding
+
+Each binding records `desired_state` separately from `effective_state`; an enabled binding can be suspended
+because its package was revoked or its execution profile is unavailable; both and the reason are displayed
+[ARCH] (MKT §4 L159).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: create (desired=enabled)
+    [*] --> Disabled: create (desired=disabled)
+    Pending --> Active: bundle validated atomically, runtime ready on eligible executors
+    Pending --> Suspended: runtime/profile unavailable
+    Active --> Draining: desired=disabled, mode=drain (new generation, no new dispatch)
+    Active --> Cancelling: desired=disabled, mode=cancel (new generation, output commits fenced)
+    Draining --> Disabled: recorded old-generation work finished
+    Cancelling --> Disabled: leases fenced, DMA drained
+    Active --> Suspended: parent revoked, profile unavailable, feed gap
+    Suspended --> Pending: cause cleared by a new generation
+    Disabled --> Pending: re-enable (new generation; future-events-only or authorised catch-up)
+    Active --> Pending: update / reconfigure (new generation)
+    Disabled --> [*]: remove
+```
+
+| Rule | Tag |
+|---|---|
+| Installation never runs a plugin or activates it on existing or future buckets | [ARCH] (MKT §4 L138; MVP §15 L1053) |
+| Disabling commits a new generation, stops new dispatch and explicitly drains or cancels | [ARCH] (MVP §20 L1511) |
+| Drain permits only recorded old-generation work authorised by the transition; cancel/revoke prohibits new output commits | [ARCH] (MKT §4 L161) |
+| An in-flight upload whose required validation is cancelled cannot silently bypass validation | [ARCH] (MKT §4 L161) |
+| Re-enabling creates a new generation with an explicit choice of future-events-only or authorised catch-up/reprocessing | [ARCH] (MKT §4 L161) |
+| Disabling never erases retained output, audit, malware findings, quarantine state or Object Lock | [ARCH] (MKT §4 L165; MVP §20 L1511) |
+| New operations use the new binding generation; earlier candidates keep their recorded release obligations until authorised disposition | [ARCH] (MVP §15 L1079; MKT §4 L163) |
+| An update needing additional rights must be approved by the tenant administrator and explicitly selected by the bucket owner; no silent `latest` | [ARCH] (MKT §4 L165; MVP §15 L1079) |
+| An authorised S3 bucket-configuration request may activate an already tenant-installed handler; it cannot install code or activate other buckets | [ARCH] (MVP §7 L530; CPD §1 L51) |
+| Configuration requiring an unavailable selected handler never succeeds | [ARCH] (ADMIN §9.2 L283; MVP §7 L530) |
+
+### 3.8 Records (semantics; bytes in SEAM-03)
+
+Cluster/tenant installation approvals, binding generations, jobs/checkpoints, receipts, output lineage and
+destination grants persist through CP-019 on shared TiKV/PD [ARCH] (MKT §16 L712). Node-local installation
+state lives only in the host journal on the OS state volume and is never imported as cluster authority
+[ARCH] (MVP §20 L1418; MKT §16 L712; ADMIN §1.1 L36). Tenant installation records hold approved software
+identities and capability ceilings, never a tenant-wide object catalog or processing identity [ARCH]
+(MVP §6 L490).
+
+| Record (architecture name) | Store | MD family | Key tuple (MD) | Source |
+|---|---|---|---|---|
+| `PluginPackage` (release) | Host journal (node) and admin domain (cluster) | administrative family `0x0D` (SEAM-03 §3.4.6) | `package_id`, `release_digest` | [ARCH] record name (MKT §3 L125) |
+| `TenantInstallation` | CP-019 admin domain | `0x07` | tenant, `install_id` | [ARCH] (MVP §6 L490) |
+| System installation | CP-019 admin domain; node-local copy in host journal | `0x08` | `install_id` | [ARCH] (MKT §16 L712) |
+| Product-provider profile / provider selection | CP-019 namespace domain | `0x09` | `service_role:u16`, generation | [ARCH] (MVP §6 L486) |
+| `PluginBinding` | CP-019 namespace domain | `0x80` | scope, `binding_id`, generation | [ARCH] (MVP §6 L483) |
+| Processing state and `ProcessingReceipt` | CP-019 namespace domain | `0x81` | binding, generation, bucket, key, gen | [ARCH] (MVP §6 L484) |
+| Durable job / schedule | CP-019 namespace domain | `0x82`, `0x83`, `0x84` | `job_id`; queue index; `schedule_id` | [ARCH] (MVP §6 L485) |
+| Binding-private state | CP-019 namespace domain | `0x85` | `binding_id`, `binding_key` | [ARCH] (MKT §9 L406) |
+| `DerivedArtifact` | CP-019 namespace domain | `0x17` | bucket, key, gen, `artifact_id` | [ARCH] (MKT §3 L125; MKT §8 L269) |
+| `Destination` (outbound connector destination: SEAM-12 `EgressGrant` reference plus this seam's `ConnectorEgressPolicy`, §3.24) | CP-019 namespace domain | `0x0E` | `dest_id` | [ARCH] (ADMIN §9.2 L285) |
+| `DestinationGrant` (derived-output grant into another bucket of the namespace; record shape SEAM-14 §3.16 `destination-grant.v1.json`, ID `DestinationGrantId` AUZ 0x00D8 `gt`) | CP-019 namespace domain | `0x44` (SEAM-03 §3.4.4; logical schema SEAM-14) | `grant_id` | [ARCH] destination grants persist through CP-019 (MKT §16 L712; MKT §4 L151) |
+| `Invocation` | Not persisted per hook call; job attempts persist in the job record; audit carries invocation IDs | - | - | [ARCH] record name (MKT §3 L125); persistence choice [PROPOSED] |
+
+Value fields [PROPOSED unless tagged; field lists ARCH as cited]:
+
+`PluginBinding` (MVP §6 L483; MKT §9 L363-L384; MKT §4 L159):
+
+| Field | Type | Notes |
+|---|---|---|
+| `binding_id`, `generation` | `BindingId`, u64 | Generation ≥ 1, strictly increasing |
+| `scope` | `{tenant, namespace, bucket}` IDs | Broker-derived; immutable for the binding |
+| `installation_id`, `installation_generation` | ID, u64 | Tenant installation pinned |
+| `release_digest`, `schema_digest` | 32 B each | Pinned release and configuration schema [ARCH] (MKT §9 L316) |
+| `desired_state` | `enabled` \| `disabled` | Set only by owner/delegate [ARCH] (MKT §9 L384) |
+| `effective_state`, `reason` | enum §3.7.3, `StateReason` | Reported, not written by callers |
+| `disable_mode` | `drain` \| `cancel` | Required with `desired_state=disabled` [ARCH] (MKT §9 L384) |
+| `subscriptions[]` | `{hook, mode, required, deadline_ms, budget, failure_policy, feature?}` | Per-hook [ARCH] (MVP §20 L1509) |
+| `order` | u32 | Position in the owner-selected order [ARCH] (MKT §6 L226) |
+| `selectors` | `{prefixes[], exclude_prefixes[], event_classes[], content_rules[]}` | Untrusted content-type/tags cannot exempt an object from a security gate [ARCH] (MKT §9 L384) |
+| `input_policy` | `released-versions-only` \| `any-committed` | `any-committed` needs an inspection grant for quarantined content [ARCH] (MKT §10 L501) |
+| `output` | `{destination_grant: nv_stx_auth::grant::DestinationGrantId, prefix}` | Required for `derived.create`; SEAM-14 §3.16 grant (AUZ 0x00D8 `gt`) |
+| `config_generation`, `config_ref` | u64, opaque | PCFG desired generation |
+| `limits` | `{max_concurrency: u16, max_output_ratio: u16, max_fanout: u16, max_inflight_bytes: u64, max_backlog_jobs: u32, max_backlog_age_s: u32, backlog_policy: report-lag \| throttle-source}` [PROPOSED fields beyond the MKT example] | Capped by system/tenant/user/namespace ceilings [ARCH] (MKT §9 L379, L384); backlog bounds per binding [ARCH] (MKT §12 L622) |
+| `replay_policy` | `future-events-only` \| `catch-up{from}` | [ARCH] (MKT §9 L380; MKT §4 L161) |
+| `capabilities_effective` | `CapabilitySet` | Computed intersection, stored for audit |
+| `processing_revision` | u64 | §3.3 |
+| `revocation_floor` | u64 | Copied from parent at each generation |
+
+`TenantInstallation` (MKT §4 L136; ADMIN §5 L165; MKT §9 L350-L358): `install_id`, `generation`,
+`release_digest`, `allowed_hooks[]`, `capability_ceiling[]`, `allowed_execution_profiles[]`,
+`allowed_destination_profiles[]`, `resource_ceiling`, `egress_ceiling`, `namespace_coverage[]`,
+`automatic_bucket_activation = false` (constant; any other value rejected), `entitlement_ref`,
+`desired_state`, `effective_state`, `revocation_floor`, `template_config_ref` (scope-neutral, §3.22.4).
+
+Provider selection / profile (MVP §6 L486): `service_role: u16`, `generation`, `required_provider_digests[]`,
+`compatibility_floor`, `security_floor`, `resource_limits`, `protection_profile`, `transport_profile`,
+`permitted_bucket_crypto_selections[]` (beneath namespace policy).
+
+Processing state (MVP §6 L484): `binding_id`, `binding_generation`, `candidate_or_version`
+(`InternalGenerationId`), `checkpoints[]` (`{hook, confirmed_offset: u64, processing_revision, state_schema,
+blob ≤ 64 KiB}`), `required_receipt_set` (from the plan), `receipts[]` (§3.16.1), `evidence_state`,
+`release_state`, `lineage_refs[]`.
+
+### 3.9 Hook catalogue
+
+A package may subscribe to any supported subset [ARCH] (MVP §20 L1507). Hook names are proposed nv-stx
+interfaces, not AWS API names [ARCH] (MKT §6 L192). Positions inside the PUT/GET protocol are SEAM-05's;
+this table owns what each hook receives, may do and returns. Codes are [PROPOSED].
+
+| Code | Hook | Position (SEAM-05 step) | Input | Permitted result | Mode | Byte access | Default deadline [PROPOSED] | Dispatcher | Source |
+|---|---|---|---|---|---|---|---|---|---|
+| 0x0001 | `put.admit` | W1, after authn/authz, before body | Request metadata, selected bucket policy | Continue / Deny / RequireProfile | sync bounded | none | 50 ms | lb (or storage) | [ARCH] (MKT §6 L196) |
+| 0x0002 | `put.inspect` | W2, per granted logical window after transport validation | Window stream | Observations; no final clean verdict without coverage | streaming | granted windows | 100 ms per 1 MiB window | storage | [ARCH] (MKT §6 L197; MVP §9 L593) |
+| 0x0003 | `multipart.initiated` | Create | Upload ID | Initialise private state | sync or async | none | 50 ms | storage | [ARCH] (MKT §6 L198) |
+| 0x0004 | `multipart.part-ready` | After part staged | Upload ID, part number, part generation, attempt | Checkpoint state; inspect authorised part | per declaration | part windows | 30 s | storage | [ARCH] (MKT §6 L198; MVP §9 L599) |
+| 0x0005 | `object.validate` | W5, exact complete candidate | Candidate (ordered multipart, COPY destination) | Allow / Deny / Indeterminate receipt with coverage | sync (validate-before-publication) or job (quarantine) | full candidate | 30 s sync | storage | [ARCH] (MKT §6 L199) |
+| 0x0006 | `object.pre-publish` | W5, before the commit transaction | Candidate + validation receipts | Bounded check; proposed custom metadata | sync | none by default | 2 s | storage | [ARCH] (MKT §6 L200) |
+| 0x0007 | `object.commit-check` | W6, inside the transaction | - | - | core only; never subscribable | - | - | kernel | [ARCH] (MKT §6 L201) |
+| 0x0008 | `object.committed` | Outbox, after W6 | Committed version reference | Schedule jobs, publish authorised derived outputs | async, at least once | via `source.read` | job lease | storage (jobs) | [ARCH] (MKT §6 L202) |
+| 0x0009 | `get.admit` | R2, after authn, version resolution, ACL | Version, release state | Continue / restrict | sync | none | 50 ms | storage (lb may pre-run) | [ARCH] (MKT §6 L203) |
+| 0x000A | `get.prepare` | R2 | Version, range, representation | Advisory hints, private state | sync | none | 50 ms | storage | [ARCH] (MKT §6 L204) |
+| 0x000B | `get.represent` | Explicit derived view only | Source version, view definition | Resolve/materialize separately identified output | sync or job | `source.read` | view budget | storage | [ARCH] (MKT §6 L205) |
+| 0x000C | `get.inspect` | R6, after integrity checks, before emission | Response windows | Observation or qualified stream decision | streaming | granted windows | 100 ms per window | storage | [ARCH] (MKT §6 L206) |
+| 0x000D | `get.completed` | R7 | Observed outcome, byte count | Audit/workflow event | async | none | - | storage | [ARCH] (MKT §6 L207) |
+| 0x000E | `object.metadata-changed` | Outbox | Committed metadata or tag change (§3.18.4 mapping) | Reindex, invalidate derived grants | async | none | job lease | storage | [ARCH] (MKT §6 L208) |
+| 0x000F | `object.acl-changed` | Outbox | Committed change | Same | async | none | job lease | storage | [ARCH] (MKT §6 L208) |
+| 0x0010 | `object.deleted` | Outbox | Committed delete marker or permanent version deletion (§3.18.4 mapping) | Scoped cleanup | async | none | job lease | storage | [ARCH] (MKT §6 L209) |
+| 0x0011 | `object.retention-changed` | Outbox | Committed retention or legal-hold change (§3.18.4 mapping) | Propagation | async | none | job lease | storage | [ARCH] (MKT §6 L209) |
+| 0x0012 | `mutation.admit` | Before DELETE, tag/metadata mutation, COPY | Authorised intent | Continue / add restriction | sync, opt-in | none | 50 ms | lb (or storage) | [ARCH] (MKT §6 L210) |
+| 0x0013 | `upload.aborted` | After abort/expiry | Upload ID | Release plugin state | declared durable or best-effort | none | job lease | storage | [ARCH] (MKT §6 L211) |
+| 0x0014 | `request.failed` | After failure | Outcome | Diagnostics | best-effort | none | - | storage | [ARCH] (MKT §6 L211) |
+| 0x0015 | `job.cancelled` | After cancel | Job ID | Release state | durable | none | job lease | storage | [ARCH] (MKT §6 L211) |
+| 0x0016 | `job.requested` | Authorised explicit job | Job spec, pinned inputs | Backfill, rescan, rebuild | async | per capability | job lease | storage | [ARCH] (MKT §6 L212) |
+| 0x0017 | `schedule.tick` | Schedule fires | Schedule ID, tick time | Same | async | per capability | job lease | storage | [ARCH] (MKT §6 L212) |
+| 0x0018 | `head.admit` | Before HEAD | Version metadata | Continue / restrict | sync bounded | none | 20 ms | lb | [ARCH] (MKT §6 L214) |
+| 0x0019 | `list.admit` | Before LIST (once per request, never per key) | Bucket, prefix, delimiter | Continue / restrict | sync bounded | none | 20 ms | lb | [ARCH] (MKT §6 L214; MVP §20 L1507) |
+| 0x001A | `head.completed` | After HEAD | Observed outcome | Observation | async | none | - | lb | [ARCH] completion observations (MKT §6 L214); name [PROPOSED] |
+| 0x001B | `list.completed` | After LIST | Observed outcome (page count, not names) | Observation | async | none | - | lb | as above |
+| 0x0100-0x01FF | Callbacks (`config.validate`, `config.options`) | Management plane only (§3.22.5) | - | - | sync bounded | none | §3.22.5 | storage preview worker, or the CP-023 process when the card has no data service; never the agent (SEAM-19 OD-DEP-17, OD-EXT-19) | [ARCH] (PCFG §1 L15) |
+
+```rust
+// crates/nv-stx-extension-api/src/hooks.rs   [PROPOSED]
+pub struct HookDescriptor {                     // fields ARCH (MVP §20 L1507; MKT §6 L218)
+    pub id: HookId,
+    pub position: HookPosition,                 // SEAM-05 step + phase
+    pub context: ContextKind,                   // Metadata | Stream | Candidate | Committed | Job | View
+    pub byte_access: ByteAccess,                // None | Windows | FullCandidate | SourceRead
+    pub allowed_effects: EffectSet,             // Continue, Deny, Restrict, RequireProfile, ProposeMetadata,
+                                                // EmitReceipt, StageOutput, ProposeMutation, ScheduleJob
+    pub delivery: Delivery,                     // Synchronous | AtLeastOnce | BestEffort
+    pub ordering: Ordering,                     // OwnerOrder | Unordered | PerKeyCommitOrder
+    pub retry: RetryClass,
+    pub default_deadline: Duration,
+    pub max_deadline: Duration,
+    pub execution_classes: ExecSet,             // SandboxedWorker, RemoteWorker
+    pub subscribable: bool,                     // false for object.commit-check
+}
+pub enum HookMode { Synchronous, Asynchronous, Observe }
+pub enum GateOutcome {
+    Continue,                                   // "no additional plugin veto"; never an ACL grant
+    Deny { reason: BoundedReason },
+    Restrict { restriction: Restriction },      // narrows only
+    RequireProfile { profile: ProcessingProfileId },
+    Indeterminate { reason: BoundedReason },
+}
+```
+
+| Rule | Tag |
+|---|---|
+| A returned `Continue` means no additional plugin veto; it is never an ACL grant | [ARCH] (MKT §9 L412; MVP §20 L1492) |
+| Hooks dispatch only to declared subscriptions; no callback runs because a similarly named function exists | [ARCH] (MKT §6 L218) |
+| `put.admit` and `mutation.admit` cannot rewrite signed identity, add an S3 permission or weaken Object Lock; COPY also passes destination PUT gates | [ARCH] (MKT §6 L196, L210) |
+| Asynchronous hooks cannot deny a completed operation; after-commit jobs cannot veto an acknowledged PUT; emitted GET bytes cannot be recalled | [ARCH] (MKT §6 L220; MVP §9 L597) |
+| `get.admit` completes before plaintext release or direct RDMA authorisation | [ARCH] (MKT §6 L203) |
+| A whole-object GET gate needs a prior valid receipt or full staging; no success header is emitted before a failing full-object scan | [ARCH] (MKT §6 L206; MKT §8 L275) |
+| `get.completed` never runs on an RDMA/DOCA completion thread; completion handling stays bounded | [ARCH] (MKT §6 L207; MKT §12 L610; MVP §20 L1524) |
+| HEAD/LIST gates never call per-object scripts on million-object listings | [ARCH] (MVP §20 L1507) |
+| Cleanup hooks are advisory; core resource reclamation never depends on a plugin callback | [ARCH] (MVP §9 L599; MKT §6 L211) |
+| TLS early data cannot run any hook before handshake completion | [ARCH] (MVP §18 L1305) |
+| Unselected future services add no ordinary S3 callback | [ARCH] (MVP §20 L1552) |
+
+### 3.10 Subscriptions, bundles, ordering and the pipeline plan
+
+#### 3.10.1 Plan resolution
+
+[ARCH] The bucket's immutable pipeline plan is resolved after core authentication and endpoint/namespace
+binding and runs identically for direct endpoints, load-balanced, ordinary HTTPS and accelerated requests
+(MKT §6 L192). The resolver uses existing namespace authority and bounded local caches and produces an
+immutable ordered plan for the bucket generation and selected operation (MKT §3 L115). With no enabled
+binding the request uses a cached empty plan: no worker RPC, no body copy, no marketplace lookup (MKT §12
+L600; MKT §16 L716).
+
+```rust
+// crates/nv-stx-extension-api/src/plan.rs   [PROPOSED]
+pub enum PlanOperation { Put, CreateMultipart, UploadPart, Complete, Copy, Get, Head, List,
+                         Delete, MutateMetadata, DeriveOutput, Restore, Import }
+pub struct PipelinePlan {
+    pub bucket: BucketId,
+    pub pipeline_generation: PipelineGeneration,
+    pub operation: PlanOperation,
+    pub steps: Box<[PlanStep]>,                     // owner order, then hook order within a phase
+    pub required_gates: Box<[RequiredGate]>,        // (binding, binding_generation, hook) that must Allow
+    pub byte_hooks: bool,                           // false => eligible direct payload path preserved
+    pub worker_requirements: WorkerRequirements,    // profiles/providers an execution worker must have
+}
+pub struct PlanStep {
+    pub binding: BindingId, pub binding_generation: BindingGeneration,
+    pub release_digest: ArtifactDigest, pub hook: HookId,
+    pub mode: HookMode, pub required: bool, pub deadline: Duration,
+    pub failure: FailurePolicy, pub budget: InvocationBudget,
+    pub capabilities: CapabilitySet,                // already intersected, §3.14
+    pub selectors: Arc<Selectors>,
+}
+pub static EMPTY_PLAN_FLAGS: PlanFlags = PlanFlags::EMPTY;  // shared by every bucket with no binding
+```
+
+`BindingResolver` cache [PROPOSED]: key `(namespace, bucket, PipelineGeneration, PlanOperation)`; value
+`Arc<PipelinePlan>`; bounded LRU of 4,096 entries per service instance; invalidated by `binding.changed`
+(emitted by this seam's binding lifecycle transactions, §3.18.4) and `bucket.config-changed` outbox events
+(SEAM-03 §3.6.6 event classes) and by any generation mismatch observed at a guard. [ARCH] A stale nv-stx-lb or nv-stx-storage cache refreshes or rejects when its policy generation
+cannot authorize the action and never bypasses a newly enabled gate (MKT §16 L716); [PROPOSED] the
+plan's `PipelineGeneration` is pinned at W1 (SEAM-05 `GenerationPins`) and re-checked at W6 (guard G5).
+
+#### 3.10.2 Bundles and composition
+
+| Rule | Tag |
+|---|---|
+| Authors declare required bundles and optional features; owners select valid configurations; each subscription has its own mode, limits and failure policy | [ARCH] (MVP §20 L1509) |
+| Enabling validates the complete required hook bundle atomically; optional features only in author-declared valid combinations | [ARCH] (MKT §6 L218) |
+| The owner selects an explicit order between installed plugins; author-declared dependencies and compatibility constraints are validated as a DAG; cycles rejected | [ARCH] (MKT §6 L226) |
+| Multiple bindings of one package may have separate configurations, selectors, identities and state | [ARCH] (MKT §6 L226) |
+| Every required restriction must succeed; the release decision records the required-receipt set and pipeline generation | [ARCH] (MKT §6 L226) |
+| Custom metadata from plugins merges through namespaced fields (`x-nvstx-plugin-<binding>-*` [PROPOSED]) and declared conflict rules, never accidental last-writer-wins | [ARCH] rule (MKT §6 L226); prefix [PROPOSED] |
+| Only one terminal representation producer owns a selected view unless an explicit typed transform chain is configured | [ARCH] (MKT §6 L226) |
+| Independent observers may run in parallel within quota | [ARCH] (MKT §6 L226) |
+| Framing, ciphertext handling, keys, EC writes and TiKV commits remain product providers, never tenant callbacks | [ARCH] (MKT §6 L226) |
+| An unsupported combination fails with actionable diagnostics at bind time (`EXT_HOOK_COMBINATION_UNSUPPORTED`, §6.1) | [ARCH] (MKT §17 L742) |
+
+#### 3.10.3 Publication profiles
+
+| `PublicationProfile` | Successful PUT means | Ordinary reads allowed | Source |
+|---|---|---|---|
+| `validate-before-publication` | Durable, required validation succeeded, version published | After publication | [ARCH] (MKT §7 L255) |
+| `store-then-quarantine` | Durable in a committed version with explicit pending/denied release state | Only after an authorised satisfactory verdict and release transition | [ARCH] (MKT §7 L256; MVP §9 L597) |
+| `observe-asynchronously` | Normal publication; processing follows | Immediately under ordinary ACLs; never advertised as malware prevention | [ARCH] (MKT §7 L257) |
+
+The bucket owner selects and sees the profile when enabling a security plugin and the product shows the
+execution path, measured costs, limits and failure behaviour before activation [ARCH] (MKT §7 L251; MKT §1
+L52). Multipart uploads pin the profile at initiation; final publication rechecks current security
+requirements and revocations [ARCH] (MKT §6 L237).
+
+#### 3.10.4 Failure policies
+
+| `FailurePolicy` | Allowed for | On timeout / error / worker crash | Source |
+|---|---|---|---|
+| `deny` (default for required sync gates) | required gates | Request fails with `EXT_HOOK_*`; nothing published | [ARCH] a required gate never silently fails open (MKT §6 L226) |
+| `queue` | required gates in `store-then-quarantine` | Version committed with release `Pending`; job retries | [ARCH] reject or queue per declared policy (CONF §14 L557) |
+| `skip-on-timeout` | optional observers only | Skips; grants no security permission | [ARCH] (MKT §6 L226) |
+| `retry-then-dead-letter` | async hooks and jobs | Retries with backoff (SEAM-20 §3.12 profile `ext.job`), then dead letter | [ARCH] example (MKT §9 L372); retry semantics (MKT §10 L503) |
+| `best-effort` | `request.failed`, `get.completed` (declared) | Dropped after bounded attempts; counted | [ARCH] (MKT §6 L211; MKT §12 L622) |
+
+[ARCH] An enabled required hook with no admitted runtime rejects or queues under its declared policy and
+never disappears from the pipeline (CONF §14 L557). [ARCH] Commit-hook or read-hook failure never yields an
+unauthorized acknowledgment or a read bypass (MVP §18 L1325).
+
+### 3.11 Invocation context, correlation and state
+
+An invocation contains immutable IDs for tenant, namespace, bucket, binding/generation, invocation/job,
+source version and pipeline revision; hook/operation; current policy/profile references; deadline; granted
+source/output handles; and a sanitised metadata projection; it never contains SigV4 secrets, root KMS
+credentials, raw database connections or unrestricted object URLs [ARCH] (MKT §9 L392).
+
+```rust
+// crates/nv-stx-extension-api/src/invocation.rs   [PROPOSED; field set ARCH (MKT §9 L392)]
+pub struct InvocationContext {
+    pub invocation: InvocationId,
+    pub tenant: TenantId, pub namespace: NamespaceId, pub bucket: Option<BucketId>,
+    pub binding: BindingId, pub binding_generation: BindingGeneration,
+    pub release_digest: ArtifactDigest,
+    pub job: Option<JobRef>,                       // (JobId, LeaseGeneration, attempt)
+    pub source: Option<SourceRef>,                 // (bucket, ObjectKey, InternalGenerationId) when granted
+    pub pipeline_generation: PipelineGeneration,
+    pub processing_revision: u64,
+    pub hook: HookId, pub operation: OperationCode,
+    pub policy_generation: PolicyGeneration,
+    pub profile: NamespaceProfileRef,
+    pub config_generation: u64,
+    pub correlation: CorrelationId,
+    pub attempt: u32,
+    pub deadline_ms: u32,                          // remaining budget at dispatch
+    pub handles: GrantedHandles,                   // session-local handle numbers, §3.14.3
+    pub metadata: MetadataProjection,              // sanitised; only fields the capability permits
+    pub development_epoch: Option<DevelopmentEpoch>, // development cards only; SEAM-19 OD-DEP-12 name
+    pub trace: TraceContext,                       // SEAM-18 §3.13; parent_untrusted for plugin-created spans
+}
+```
+
+| Field | Wire type | Size bound | Notes |
+|---|---|---|---|
+| IDs | 16-byte bytes | fixed | SEAM-02 binary form |
+| `source.key` | bytes | ≤ 1,024 | Present only with `metadata.read` or `source.read`; exact bytes, never normalized (SEAM-02) |
+| `metadata` | map<string, bytes> | ≤ 8 KiB total, ≤ 64 entries [PROPOSED] | Excludes ACLs, credentials, encryption context, internal placement |
+| `deadline_ms` | u32 | - | Remaining; SEAM-20 propagation |
+| `handles` | repeated `{slot: u32, gen: u32, kind: u8}` | ≤ 8 | Meaningful only inside this worker session |
+| `trace` | bytes (SEAM-18 `TraceContext` v1) | 32 | The broker's invocation span is the parent; spans the worker creates are untrusted, length-bounded and namespace-private, and services that receive them mark the parent `parent_untrusted` [ARCH] untrusted plugin traces (PDE §5 L123); propagation [PROPOSED] (SEAM-18 §3.13) |
+
+Correlation and state [ARCH] (MKT §6 L222-L224; MVP §20 L1509):
+
+| Kind | Keyed by | Lifetime | Storage |
+|---|---|---|---|
+| Invocation-local ephemeral | invocation | One call | Worker memory only |
+| Typed request context shared by ordered hooks on one request | `CorrelationId` | One request | Broker; carried LB→storage in `HookCorrelation` |
+| Durable checkpoint | `(binding, generation, request/upload ID or immutable version or job ID)` | Until candidate disposition or job end | Processing state `0x81` or job record `0x82` |
+| Binding-private state | `(binding, binding_key)` | Binding lifetime | `0x85`, versioned CAS, ≤ 64 KiB value |
+
+[ARCH] Workers and LB nodes may change between callbacks; nothing assumes sticky sessions, the same
+process, window boundaries, part ordering, exactly-once invocation or retained memory (MKT §6 L222).
+Durable events carry a safe correlation ID and committed references, never live handles (MKT §6 L222).
+
+`HookCorrelation`, carried in the SEAM-08 envelope `hooks` field [PROPOSED]:
+
+```rust
+pub struct HookCorrelation {
+    pub correlation: CorrelationId,
+    pub pipeline_generation: PipelineGeneration,
+    pub admitted: Vec<AdmissionReceipt>,          // results of gates already run by nv-stx-lb
+}
+pub struct AdmissionReceipt {
+    pub binding: BindingId, pub binding_generation: BindingGeneration,
+    pub hook: HookId,                              // put.admit | get.admit | mutation.admit | head.admit
+    pub outcome: GateOutcomeKind,                  // Continue | Restrict
+    pub bound_to: AdmissionBinding,                // request_id, commit_id or (version, range)
+    pub issued_by: ServiceInstanceRef, pub issued_at_ms: u64,
+}
+```
+
+The storage execution worker accepts an `AdmissionReceipt` only if the bound request matches, the issuing
+LB instance is the authenticated SEAM-13 peer, and every `binding_generation` is still current; otherwise
+it runs the gate itself or rejects [PROPOSED] (implements [ARCH] MVP §9 L613: an LB-only check is
+insufficient). OD-EXT-11.
+
+Stream envelope for `put.inspect`/`get.inspect`/`multipart.part-ready` [ARCH] (MKT §6 L224):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `stream` | `{candidate: InternalGenerationId or upload/part, part_generation: u64, attempt: u32, lease_generation: u64}` | Identity of the logical stream |
+| `offset` | u64 | Logical byte offset; strictly increasing within one attempt |
+| `len` | u32 | Window length ≤ granted window size |
+| `eos` | bool | Explicit end of stream |
+
+Checkpoints record confirmed offsets and processing revision; a retried or replaced part resets or recovers
+state through SDK helpers; final ordered assembly is a distinct candidate [ARCH] (MKT §6 L224). Offsets are
+u64 so worker address space never becomes an object-size limit [ARCH] (MKT §6 L224).
+
+### 3.12 Worker RPC (`nvwk/1`)
+
+[ARCH] Ordinary workers use one versioned Rust SDK and generated bounded RPC schemas over authenticated
+Unix sockets or another qualified IPC mechanism; remote workers use the admitted authenticated transport
+(MKT §5 L184). JSON and RPC carry metadata and handles, never multi-gigabyte payloads; gRPC is at most an
+optional bounded control adapter (MKT §9 L388). The typed SDK surface is "to be formalised in a versioned RPC
+specification" (MKT §9 L394); this section is that specification for v1 [PROPOSED].
+
+#### 3.12.1 Transport
+
+| Item | Rule | Tag |
+|---|---|---|
+| Local channel | The supervisor creates a `socketpair(AF_UNIX, SOCK_SEQPACKET \| SOCK_CLOEXEC)` and passes one end to the worker as fd 3; no filesystem socket path or listener exists | [PROPOSED] |
+| Peer check | Broker checks `SO_PEERCRED` pid/uid equals the spawned worker and the `HELLO.spawn_nonce` (32 random bytes written into the worker's environment-free launch descriptor) | [PROPOSED] |
+| Remote channel (M2+) | TLS 1.3 mutual authentication with SEAM-13 identities, no 0-RTT; same frames on a byte stream | [ARCH] no-0-RTT for worker control endpoints (MKT §9 L432) |
+| Encoding | 24-byte frame header (same layout as SEAM-08 `nvrpc/1`, magic `4E 56 57 4B` "NVWK") + protobuf body; `DATA` frames carry raw bytes | [PROPOSED] (OD-EXT-06, aligned with OD-RPC-01) |
+| Code generation | `prost` from `schemas/rpc/ext-worker/v1/*.proto` into `nv-stx-plugin-sdk-rt` (worker side) and `nv-stx-extension::rpc` (broker side); the SDK depends on no internal crate | [ARCH] generated shims in a separately reviewed boundary (MKT §5 L178); [PROPOSED] tooling |
+
+#### 3.12.2 Frame types
+
+Header fields as SEAM-08 §3.3 (`magic`, `frame_version = 1`, `frame_type`, `flags`, `stream_id`, `body_len`,
+`reserved`). Broker-initiated streams use odd IDs, worker-initiated even IDs [PROPOSED].
+
+| `frame_type` | Name | Direction | Body |
+|---|---|---|---|
+| `0x01` | `HELLO` | worker → broker | `Hello { sdk_version, rpc_min: u16, rpc_max: u16, release_digest, entry, features: u64, spawn_nonce }` |
+| `0x02` | `HELLO_ACK` | broker → worker | `HelloAck { rpc_version, features, limits: SessionLimits, worker_instance, allowlist_digest }` |
+| `0x10` | `INVOKE` | broker → worker (new stream) | `Invoke { context: InvocationContext, input: HookInput }`; `context.trace: TraceContext` (SEAM-18 §3.13 v1) is the trace field the `Invoke` protobuf carries |
+| `0x11` | `INVOKE_RESULT` | worker → broker (terminal) | `InvokeResult { outcome: HookResult }` |
+| `0x12` | `INVOKE_EVENT` | broker → worker | `StreamWindow` header for inspection; followed by `DATA` |
+| `0x13` | `DATA` | either | Raw bytes for the referenced stream, ≤ `max_data_frame` |
+| `0x18` | `HOST_CALL` | worker → broker (new stream, references an invocation) | `HostCall { invocation, method: u16, args }` |
+| `0x19` | `HOST_RESULT` | broker → worker (terminal) | `HostResult { status: ExtStatus, value }` |
+| `0x20` | `CANCEL` | broker → worker | `Cancel { stream, reason, grace_ms: u32 }` |
+| `0x21` | `CREDIT` | either | `Credit { stream, bytes: u32 }` (window flow control) |
+| `0x30`/`0x31` | `PING`/`PONG` | either | `Ping { nonce: u64 }` |
+| `0x40` | `GOAWAY` | broker → worker | `GoAway { reason, drain_ms: u32 }` |
+| `0x41` | `SESSION_ERROR` | either | `SessionError { status, detail ≤ 256 }`; sender closes |
+
+#### 3.12.3 Version negotiation and limits
+
+| Step | Rule | Tag |
+|---|---|---|
+| 1 | Worker sends `HELLO` within 2 s of exec; broker kills the process otherwise | [PROPOSED] |
+| 2 | Broker selects the highest `rpc_version` in both ranges; none ⇒ `SESSION_ERROR(EXT_RPC_VERSION_UNSUPPORTED)` | [ARCH] version negotiation owned by the plugin plan (MVP §4 L300) |
+| 3 | `features` bits: unknown bits marked required by either side ⇒ reject; optional bits ignored | [ARCH] reject unknown required capabilities (MVP §4 L333) |
+| 4 | `release_digest` must equal the binding's pinned digest and the digest of the executable the supervisor launched | [PROPOSED] |
+| 5 | `HELLO_ACK.limits`: `max_control_body` (default 64 KiB), `max_data_frame` (default 1 MiB), `max_inflight_invocations` (default 1 per worker), `max_inflight_host_calls` (default 16) | [PROPOSED] |
+
+#### 3.12.4 Host-call method registry
+
+The conceptual surface of MKT §9 L397-L409 maps to method IDs [PROPOSED IDs; methods ARCH]:
+
+| Method ID | Method | Capability required | Bounds [PROPOSED] | Source |
+|---|---|---|---|---|
+| 0x0001 | `read_range(source_handle, offset: u64, len: u32) -> DATA` | `source.read` (+ `source.range` for non-sequential offsets) | `len ≤ max_data_frame` | [ARCH] (MKT §9 L401; MKT §6 L224) |
+| 0x0002 | `describe(source_handle) -> PermittedMetadata` | `metadata.read` | ≤ 8 KiB | [ARCH] (MKT §9 L402) |
+| 0x0003 | `begin_output(destination_grant: DestinationGrantId /* SEAM-14 §3.16, 0x00D8 gt */, idempotency_key: [u8;32], schema) -> output_handle` | `derived.create` | ≤ `max_fanout` open outputs per invocation | [ARCH] (MKT §9 L403) |
+| 0x0004 | `write_output(output_handle, DATA) -> ChunkReceipt` | `derived.create` | chunk ≤ `max_data_frame`; total ≤ `max_output_ratio` × input | [ARCH] (MKT §9 L404; MKT §5 L188) |
+| 0x0005 | `finish_output(output_handle, checksum, lineage) -> StagedResult` | `derived.create` | proposal only (§3.15) | [ARCH] (MKT §9 L405, L412) |
+| 0x0006 | `state_get(binding_key) -> (version, value)` | `state.private` | key ≤ 256 B, value ≤ 64 KiB | [ARCH] (MKT §9 L406) |
+| 0x0007 | `state_compare_exchange(binding_key, expected_version, value) -> version` | `state.private` | same | [ARCH] (MKT §9 L406) |
+| 0x0008 | `checkpoint(job_handle, progress) ` | job context | progress ≤ 4 KiB | [ARCH] (MKT §9 L407) |
+| 0x0009 | `heartbeat(job_handle)` | job context | ≥ every lease/4 | [ARCH] (MKT §9 L407) |
+| 0x000A | `emit_metric(approved_metric, value)` | `metric.emit` | names from the manifest's approved set; ≤ 64 series per binding | [ARCH] (MKT §9 L408) |
+| 0x000B | `log(redacted_record)` | `log.emit` | record ≤ 4 KiB; rate-limited | [ARCH] (MKT §9 L408) |
+| 0x000C | `request_native_operation(approved_operation, opaque_handles) -> task_handle` | `native.op:<op>` | §3.14 | [ARCH] (MKT §9 L409) |
+| 0x000D | `await_task(task_handle, timeout_ms)` | same | bounded | [PROPOSED] |
+| 0x000E | `propose_mutation(MutationProposal) -> ProposalResult` | `mutation.propose:<kind>` | canonical copy/tag/delete only | [ARCH] (MVP §20 L1494) |
+| 0x000F | `catalog_list(query) -> page` | `catalog.list` | ≤ 1,000 entries/page, authz-filtered (SEAM-03 §3.17) | [ARCH] (MVP §20 L1493) |
+| 0x0010 | `catalog_snapshot_open/scan/close` | `catalog.snapshot` | lease ≤ job lease | [ARCH] (MVP §7 L520; MVP §6 L405) |
+| 0x0011 | `egress_request(egress_grant: EgressGrantId /* 0x0049 xg, SEAM-12 §3.5 */, request) -> response` | `egress:<profile>` | §3.24 (`ConnectorEgressPolicy` of that grant) | [ARCH] (MKT §14 L673) |
+| 0x0040 | `map_window(registered_handle, range, access)` | `native.map-window` (qualified native profile) | SEAM-09 | [ARCH] (MKT §9 L440) |
+| 0x0041 | `submit_transfer(source_handle, destination_handle, range)` | `transfer.remote` (qualified profile) | SEAM-09 | [ARCH] (MKT §9 L440) |
+| 0x0042 | `await_completion(task)` | same | bounded | [ARCH] (MKT §9 L440) |
+
+[ARCH] Method allowlists are generated for each admitted RPC profile (MKT §9 L412). [PROPOSED] The broker
+computes the allowlist per `(binding generation, hook)` from the effective capability set; a call outside
+it returns `EXT_CAPABILITY_DENIED`, is audited, and three such calls in one session terminate the worker.
+
+#### 3.12.5 Hook results
+
+```protobuf
+// schemas/rpc/ext-worker/v1/hook.proto   [PROPOSED]
+message HookResult {
+  oneof result {
+    Decision decision = 1;            // metadata gates: CONTINUE | DENY | RESTRICT | REQUIRE_PROFILE | INDETERMINATE
+    CoverageReport coverage = 2;      // put.inspect / get.inspect / object.validate
+    PrePublish prepublish = 3;        // bounded checks + proposed custom metadata (namespaced)
+    ProposedResult proposed = 4;      // job/derived output: staged result references
+    Ack ack = 5;                      // observers and notifications
+    WorkerError error = 15;           // typed author error; never success
+  }
+}
+message CoverageReport {
+  Verdict verdict = 1;                // ALLOW | DENY | INDETERMINATE | ERROR
+  uint64 inspected_bytes = 2;
+  repeated string formats = 3;        // author-declared format coverage
+  repeated EngineVersion engines = 4; // scanner/model/signature database versions
+  string reason = 5;                  // ≤ 256 bytes, no content excerpts
+}
+```
+
+The worker never creates a receipt: the broker converts a `CoverageReport` into a `ProcessingReceipt`
+(§3.16.1) and records authorship from the session it arrived on [PROPOSED] (implements [ARCH] core services
+validate receipt authorship and scope, MKT §7 L263).
+
+#### 3.12.6 Remote and external workers
+
+[ARCH] External SDKs add claim/heartbeat/checkpoint/complete with idempotency and lease generations; large
+inputs/outputs use short-lived object capabilities through S3 or an approved transfer broker (MKT §9 L414).
+Worker claim/heartbeat/checkpoint/result RPC is service-authorized and separate from owner job control (MKT
+§10 L507). [PROPOSED] v1 adds methods `0x0080 claim(job_kinds, max) -> leases`, `0x0081 complete(job_handle,
+result)` over the remote transport; they are absent from the local profile's allowlist. Remote workers are
+M2+ (OD-EXT-16).
+
+### 3.13 Author SDK surface
+
+[ARCH] Authors select hooks while generated code handles contexts, streaming, leases, retries and packaging
+(MVP §4 L306; MKT §1 L44). Author crates use the safe SDK and `#![forbid(unsafe_code)]`; generated
+low-level shims live in a separately reviewed SDK crate (MKT §5 L178). The handler shape follows the
+proposed syntax of MKT §11 L555-L573.
+
+```rust
+// Author crate (plugins/cp-007-validator/src/lib.rs) — proposed SDK, not an existing crate
+#![forbid(unsafe_code)]
+use nv_stx_plugin_sdk::prelude::*;
+
+#[config]                                   // generates the PCFG descriptor from the type
+pub struct Settings {
+    #[field(min = 1, max = 64, step = 1, unit = "count")] pub max_tags: u32,
+    #[field(enum_values = ["strict", "lenient"])]            pub mode: String,
+}
+
+#[hook("put.admit")]
+fn check_metadata(ctx: MetadataContext<Settings>) -> Decision {
+    if ctx.user_metadata().contains_key("dataset-id") { Decision::Continue }
+    else { Decision::Deny("dataset-id metadata is required") }
+}
+
+#[hook("object.pre-publish")]
+async fn final_gate(ctx: CandidateContext<Settings>) -> Result<PrePublish> {
+    let state = ctx.state().get::<Correlation>(ctx.correlation_key()).await?;  // correlated checkpoint
+    Ok(PrePublish::metadata([("schema-version", state.schema_version.to_string())]))
+}
+
+#[hook("object.committed")]
+async fn describe_object(ctx: JobContext<Settings>) -> Result<()> {
+    ctx.emit_metric("objects_seen", 1)?;
+    Ok(())
+}
+```
+
+```rust
+// crates/nv-stx-plugin-sdk/src/host.rs   [PROPOSED] — typed facade over §3.12.4
+pub trait Host {
+    async fn read_range(&self, src: &SourceHandle, offset: u64, len: u32) -> Result<Bytes>;
+    async fn describe(&self, src: &SourceHandle) -> Result<PermittedMetadata>;
+    // grant: SDK wire form of SEAM-14 §3.16 `DestinationGrantId` (AUZ 0x00D8 `gt`); the SDK links no internal crate
+    async fn begin_output(&self, grant: &DestinationGrantId, key: IdempotencyKey, schema: &SchemaRef) -> Result<OutputHandle>;
+    async fn write_output(&self, out: &OutputHandle, chunk: Bytes) -> Result<ChunkReceipt>;
+    async fn finish_output(&self, out: OutputHandle, checksum: Checksum, lineage: LineageDecl) -> Result<StagedResult>;
+    async fn state_get(&self, key: &BindingKey) -> Result<Option<(u64, Bytes)>>;
+    async fn state_compare_exchange(&self, key: &BindingKey, expected: Option<u64>, value: Bytes) -> Result<u64>;
+    async fn checkpoint(&self, job: &JobHandle, progress: Progress) -> Result<()>;
+    async fn heartbeat(&self, job: &JobHandle) -> Result<()>;
+    fn emit_metric(&self, name: &'static str, value: i64) -> Result<()>;
+    fn log(&self, record: RedactedRecord) -> Result<()>;
+    async fn request_native_operation(&self, op: ApprovedOperation, handles: &[OpaqueHandle]) -> Result<TaskHandle>;
+}
+```
+
+| SDK element | Rule | Tag |
+|---|---|---|
+| Templates `rust-multi-hook` and async processing worker | Generated by `nv-stx-plugin new` | [ARCH] (MKT §11 L536, L575) |
+| Unit fixtures | Call handlers with typed synthetic contexts; never integration evidence | [ARCH] (MKT §11 L581; MKT §11 L553) |
+| Panic in a handler | Worker aborts (abort hook from `-rt`); broker fences and reports `EXT_WORKER_CRASHED` | [PROPOSED] (SEAM-01 §3.12 `Policy::Worker`) |
+| Retries, leases, heartbeats, token exchange, windowing | Hidden behind SDK helpers | [ARCH] (MKT §11 L575; MKT §12 L614) |
+| First-party packages | Same public SDK; no undocumented host functions | [ARCH] (MKT §9 L390; MKT §15 L708) |
+
+### 3.14 Capabilities, ceilings and handles
+
+#### 3.14.1 Capability registry
+
+[ARCH] Package declarations request access; signed tenant approval, current bucket binding, actual ACLs and
+destination grants authorize it; the broker is the enforcement point (MKT §14 L673). Names below extend the
+MKT §9 example (`source.read`, `derived.create`, `state.private`) [ARCH names (MKT §9 L354); others
+PROPOSED].
+
+| Capability | Grants | Requires additionally |
+|---|---|---|
+| `metadata.read` | Sanitised metadata projection, `describe` | Current object ACL for the principal on whose behalf the hook runs |
+| `source.read` | Sequential `read_range` on granted source versions | Current ACL; release state allows (quarantine blocks) |
+| `source.range` | Random-offset reads | `source.read` [ARCH] separately requested (MKT §6 L224) |
+| `source.inspect-quarantined` | Read of pending/denied versions | Separate inspection grant [ARCH] (MKT §10 L501; MKT §7 L259) |
+| `derived.create` | `begin/write/finish_output` | SEAM-14 destination grant [ARCH] (MKT §4 L151) |
+| `metadata.propose` | Namespaced custom metadata in `object.pre-publish` | Kernel recheck |
+| `mutation.propose:{copy,tag,delete}` | `propose_mutation` | Kernel recheck of authority, locks, retention [ARCH] (MVP §20 L1494) |
+| `state.private` | Binding-private state | - |
+| `catalog.list`, `catalog.snapshot` | `ScopedCatalog` facade | Job lease for snapshots |
+| `job.submit` | Create child jobs within the binding | Fan-out bound |
+| `egress:<destination-profile>` | `egress_request` | SEAM-12 egress grant + `ConnectorEgressPolicy` + secret reference (§3.24) |
+| `native.op:<operation>` | `request_native_operation` for one approved operation | Qualified profile |
+| `native.map-window`, `transfer.remote` | Qualified native/remote profiles | System qualification; never via tenant approval [ARCH] (MKT §14 L675) |
+| `metric.emit`, `log.emit` | Telemetry host calls | Approved metric names |
+
+#### 3.14.2 Effective rights
+
+[ARCH] Effective bucket-processing rights are the intersection of tenant package approval, namespace
+security profile, bucket binding, invoking or delegated service principal, current object ACLs, destination
+grants, retention rules and resource budgets (MKT §4 L155). The tenant ceiling and bucket binding may only
+narrow the manifest (MKT §9 L493). No administrator can widen a tenant plugin's capability beyond admitted
+permissions and delegable parent authority (MVP §15 L1045).
+
+```rust
+// crates/nv-stx-extension-api/src/capability.rs   [PROPOSED]
+pub fn effective(manifest: &CapabilitySet, platform: &CapabilitySet, tenant_ceiling: &CapabilitySet,
+                 namespace_policy: &CapabilitySet, binding: &CapabilitySet, hook: HookId) -> CapabilitySet {
+    // SEAM-16 INV-EXT-14: intersection only; no input can add a capability absent from any other
+    manifest.intersect(platform).intersect(tenant_ceiling).intersect(namespace_policy)
+            .intersect(binding).intersect(&HookDescriptor::of(hook).capability_mask())
+}
+```
+
+[ARCH] Capabilities are scoped per invocation: a metadata hook receives no body handle even if the same
+worker reads bytes for another hook (MKT §9 L412). [ARCH] Capabilities are revalidated at each trust
+boundary (MVP §4 L333); current effective permission is rechecked on every request and before a deferred
+mutation commits (ADMIN §2 L89).
+
+#### 3.14.3 Handles
+
+[PROPOSED] Handles are entries in a per-worker-session handle table held by the broker, like file
+descriptors: `Handle { slot: u32, gen: u32, kind: HandleKind }`. A handle is meaningful only on the session
+that received it; there is nothing to forge across sessions. Each entry stores the exact immutable version,
+range, operation, invocation, expiry and the `OwnershipGeneration` of any buffer behind it. Each invocation's
+handles are derived from one SEAM-14 §3.16 `InvocationGrant` (`CapKind::PluginInvocation`, value form, held by
+the broker, SEAM-14 §3.15); a handle never outlives that capability's TTL or its SEAM-14 §3.18 revalidation
+deadline and dies when the capability is revoked; the worker never receives the capability bytes [PROPOSED]
+(SEAM-14 §3.16).
+
+| Rule | Tag |
+|---|---|
+| An opaque handle grants only its specified operation, scope and lifetime | [ARCH] (MKT §5 L184) |
+| Handles are narrowed to exact immutable versions/ranges and operation lifetimes | [ARCH] (MKT §14 L673) |
+| Handles never reveal native addresses and do not by themselves authorize commands or device APIs | [ARCH] (MKT §9 L412) |
+| Generic bucket APIs never return unrestricted RDMA maps/rkeys | [ARCH] (MKT §9 L414; CPD §4 L165) |
+| An invocation's handles are revoked when it ends, its deadline passes, its binding generation changes or the worker is terminated; slot generation increments on reuse | [PROPOSED] |
+
+### 3.15 ProcessingBroker, proposals and publication
+
+[ARCH] The plugin broker enforces capabilities in Rust inside an admitted trusted service, derives and
+checks namespace context for every operation, and owns request handles, output validation, leases and
+cancellation (MKT §3 L116). Only the broker constructs database requests (MVP §6 L387).
+
+```rust
+// crates/nv-stx-extension/src/broker/mod.rs   [PROPOSED]
+pub trait ProcessingBroker: Send + Sync {
+    /// Builds the invocation from the kernel-minted RequestContext or a durable job; never from worker input.
+    fn open_invocation(&self, plan: &PlanStep, origin: InvocationOrigin) -> Result<Invocation, ExtError>;
+    fn grant(&self, inv: &Invocation, req: HandleRequest) -> Result<Handle, ExtError>;
+    async fn host_call(&self, session: &WorkerSession, call: HostCall) -> Result<HostResult, ExtError>;
+    fn record_result(&self, inv: Invocation, r: HookResult) -> Result<RecordedOutcome, ExtError>;
+    fn cancel(&self, scope: CancelScope, reason: CancelReason) -> CancelTicket; // fences grants, then DMA
+}
+
+// crates/nv-stx-extension-api/src/proposals.rs   [names ARCH (MVP §20 L1494); shapes PROPOSED]
+pub trait ObjectReader { async fn read(&self, h: &SourceHandle, off: u64, len: u32) -> Result<Bytes, ExtError>; }
+pub trait OutputWriter {
+    // grant: nv_stx_auth::grant::DestinationGrantId (SEAM-14 §3.16; record nv_stx_auth::grant::DestinationGrant)
+    async fn begin(&self, grant: nv_stx_auth::grant::DestinationGrantId, key: IdempotencyKey, schema: SchemaRef) -> Result<OutputId, ExtError>;
+    async fn write(&self, out: OutputId, chunk: Bytes) -> Result<u64, ExtError>;
+    async fn finish(&self, out: OutputId, checksum: Checksum, lineage: LineageDecl) -> Result<DerivedOutputProposal, ExtError>;
+}
+pub enum MutationProposal {
+    Copy { source: VersionRef, destination: DestinationKey, metadata: MetadataDirective },
+    Tag  { target: VersionRef, set: TagSet, expected_generation: InternalGenerationId },
+    Delete { target: VersionRef, expected_generation: InternalGenerationId },
+}
+pub struct DerivedOutputProposal {
+    pub artifact: DerivedArtifactId, pub staged: StagedCandidateRef,  // SEAM-05 staged candidate
+    pub destination: nv_stx_auth::grant::DestinationGrantId, pub key: ObjectKeyBytes,  // SEAM-14 §3.16
+    pub length: u64, pub checksum: Checksum, pub lineage: LineageRecord,
+    pub idempotency: IdempotencyKey, pub job: Option<JobRef>,
+}
+
+// Implemented by nv-stx-object-io; the only way the broker publishes anything.
+pub trait PublicationSink: Send + Sync {
+    async fn publish_derived(&self, ctx: &RequestContext, p: DerivedOutputProposal) -> Result<PublishedVersion, ExtError>;
+    async fn apply_mutation(&self, ctx: &RequestContext, m: MutationProposal, fence: JobFence) -> Result<MutationOutcome, ExtError>;
+}
+```
+
+| Rule | Tag |
+|---|---|
+| `finish_output` stages a proposal; only the core commits it after rechecking authority, policy, quotas, fencing, content validation and durability | [ARCH] (MKT §9 L412) |
+| Before any `MutationProposal`/`OutputWriter` effect the kernel rechecks current source/destination authority, locks and retention | [ARCH] (MVP §20 L1494) |
+| Derived output enters the destination bucket's final gates like a PUT | [PROPOSED], extending [ARCH] COPY, restore and import enter the same final gates (MKT §6 L237) and only the core commits a staged output after rechecking authority, policy, quotas, fencing, content validation and durability (MKT §9 L412) |
+| Writing to another bucket needs a separate bounded destination grant; source ownership is insufficient | [ARCH] (MKT §4 L151; MKT §8 L269) |
+| A durable recorded result permits retry without republishing the same output | [ARCH] (MKT §10 L499) |
+| No API exposes arbitrary database transactions, filesystem paths, keys or unsafe DMA to tenant code | [ARCH] (MVP §20 L1503) |
+| Inputs, documents and model responses are untrusted data; they cannot change grants or make a workflow acquire credentials | [ARCH] (MKT §14 L675) |
+
+#### 3.15.1 ProcessingAuthority
+
+`ExtensionHost` and `ProcessingAuthority` are the §4 contract pair for verified packages/providers, scoped
+bindings, hook receipts, output lineage and current-generation enforcement; the confidential phase adds
+owner-approved runtime/package/model/configuration and protected-recipient admission without changing hook or
+object semantics [ARCH] (MVP §4 L330); both are proposed greenfield contracts [ARCH] (CHECK L140, L153).
+`ProcessingAuthority` is the single question-answering surface the kernel publication guards (SEAM-05 G5/G6),
+`LineageGuard` and the broker use; it decides nothing a plugin asked for, it only validates current state.
+
+```rust
+// crates/nv-stx-extension-api/src/authority.rs   [PROPOSED shape; name and duties ARCH (MVP §4 L330)]
+pub trait ProcessingAuthority: Send + Sync {
+    /// Binding, installation and provider-profile generations named by the plan are still current, admitted
+    /// and above every revocation floor (guard G5).
+    fn check_pipeline(&self, ctx: &RequestContext, plan: &PipelinePlan) -> Result<(), ExtError>;
+    /// Every required gate of the plan has a valid receipt for this exact candidate (guard G6, INV-EXT-18).
+    fn check_required_receipts(&self, ctx: &RequestContext, plan: &PipelinePlan,
+                               candidate: &CandidateIdentity, receipts: &[ReceiptRef]) -> Result<ReleaseDecisionInput, ExtError>;
+    /// Source-dependency and destination authorization of a derived output (feeds LineageGuard).
+    fn check_lineage(&self, ctx: &RequestContext, lineage: &LineageRecord, use_: LineageUse) -> Result<(), ExtError>;
+    /// A provider release is admitted for this host, role and profile generation (§3.19.1).
+    fn check_provider(&self, node: &NodeAdmission, provider: &ProviderRef) -> Result<(), ExtError>;
+    /// Reserved for the confidential phase: protected runtime/recipient admission. Returns EXT_UNSUPPORTED in the
+    /// baseline and is never consulted unless the namespace profile requires it.
+    fn check_protected_admission(&self, ctx: &RequestContext, plan: &PipelinePlan) -> Result<(), ExtError>;
+}
+```
+
+[PROPOSED] The trait lives in `nv-stx-extension-api` so `nv-stx-kernel` and `nv-stx-object-io` can call it without
+depending on the host runtime; `nv-stx-extension` implements it on top of the kernel modules
+`authority::providers`, `publication::release` and `resources::lineage`. SEAM-01 §3.4 currently lists its home as
+`nv-stx-extension`; OD-EXT-28 records the move.
+
+### 3.16 Receipts, evidence and release state
+
+#### 3.16.1 ProcessingReceipt
+
+A receipt records internal object version, content digest, inspected byte/format coverage,
+plugin/package/configuration digest, scanner/model/signature database versions, relevant metadata, policy
+generation, time and expiry; core services validate authorship and scope; reuse happens only inside the
+permitted private binding/domain [ARCH] (MKT §7 L263). Receipts are bound to content and relevant metadata,
+plugin/config/model/signature versions and policy generations [ARCH] (MKT §6 L233). A provider receipt is
+bound to operation, scope and generation but cannot prove correct ACL evaluation or physical flush [ARCH]
+(MVP §20 L1440).
+
+```rust
+// crates/nv-stx-extension-api/src/receipts.rs   [PROPOSED; field list ARCH as cited]
+pub struct ProcessingReceipt {
+    pub receipt: ReceiptId,                         // minted by the broker
+    pub namespace: NamespaceId, pub bucket: BucketId,
+    pub candidate: InternalGenerationId,            // exact candidate or committed version
+    pub content_digest: [u8; 32],                   // SHA-256 of logical bytes (SEAM-05 permit digest)
+    pub metadata_digest: [u8; 32],                  // digest of the metadata fields the gate declared relevant
+    pub binding: BindingId, pub binding_generation: BindingGeneration,
+    pub hook: HookId, pub pipeline_generation: PipelineGeneration,
+    pub release_digest: ArtifactDigest, pub config_digest: [u8; 32],
+    pub engines: Vec<EngineVersion>,                // ≤ 16 entries
+    pub coverage: Coverage,                         // inspected_bytes, total_bytes, formats
+    pub verdict: Verdict,                           // Allow | Deny | Indeterminate | Error
+    pub evidence: EvidenceState,
+    pub policy_generation: PolicyGeneration,
+    pub issued_by: ServiceInstanceRef,              // broker instance (authorship)
+    pub worker: WorkerInstanceId,
+    pub issued_at_ms: u64, pub expires_at_ms: Option<u64>,
+}
+```
+
+Reuse predicate [ARCH] (MKT §6 L237): a receipt satisfies a gate for a new candidate only if `content_digest`,
+`metadata_digest`, `coverage`, `namespace`, `binding`/`binding_generation`, `release_digest`, `config_digest`,
+`engines` and `policy_generation` all match, it has not expired, and it was issued in the same namespace and
+binding domain; there is no cross-customer verdict cache (MKT §7 L263). Per-part results never establish
+whole-file coverage (MKT §6 L237).
+
+#### 3.16.2 Evidence state (per gate, per candidate)
+
+Evidence states are `pending`, `clean`, `malicious`, `indeterminate`, `error` and `expired`, with a separate
+access/release decision [ARCH] (MKT §7 L259). The platform supplies generic success/reject/indeterminate/
+error semantics; scanner formats and engine limits belong to authors [ARCH] (MVP §20 L1511; MKT §7 L265).
+[PROPOSED] `clean` is the generic success and `malicious` the generic reject (wire names kept for API
+stability, OD-EXT-09).
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: gate required by plan
+    pending --> clean: receipt verdict Allow with required coverage
+    pending --> malicious: receipt verdict Deny
+    pending --> indeterminate: receipt verdict Indeterminate
+    pending --> error: receipt verdict Error, timeout, worker crash
+    clean --> expired: receipt expiry passes
+    indeterminate --> pending: authorised revalidation job
+    error --> pending: authorised revalidation job
+    expired --> pending: authorised revalidation job
+    malicious --> pending: authorised revalidation (new evidence only)
+```
+
+#### 3.16.3 Release state (per version; kernel-owned decision)
+
+The version-level `ReleaseState` reuses SEAM-05's enum (`Released`, `Pending`, `Denied`, `Indeterminate`,
+`Error`, `Expired`) [PROPOSED alignment, OD-EXT-02]. Quarantine is a core-enforced access state, not a
+mutable user tag; only a validated receipt plus an authorised policy transition changes release status
+[ARCH] (MKT §7 L259).
+
+| From | Event | To | Condition | Tag |
+|---|---|---|---|---|
+| (candidate) | Commit under `validate-before-publication` | `Released` | Every required gate `clean` for the exact candidate | [ARCH] (MVP §20 L1509) |
+| (candidate) | Commit under `store-then-quarantine` | `Pending` | Any required gate not yet `clean` | [ARCH] (MVP §9 L597) |
+| `Pending` | All required gates `clean` | `Released` | Kernel transition in a CP-019 transaction with current binding generations | [ARCH] (MKT §7 L259) |
+| `Pending` | Any required gate `malicious` | `Denied` | Owner's selected policy | [ARCH] (MKT §7 L265) |
+| `Pending` | Any gate `indeterminate`/`error` and none `malicious` | `Indeterminate`/`Error` | Per declared failure policy | [ARCH] (MVP §20 L1511) |
+| `Released` | Receipt expiry with `revalidate-on-expiry` policy | `Expired` | Declared in binding | [PROPOSED] |
+| any | Authorised disposition (`POST .../processing/dispositions`) | per disposition | Runs the kernel state machine, retention and all-required-receipts rules; cannot forge a verdict or undo a legal hold | [ARCH] (MKT §9 L334, L342) |
+| any | Binding disabled, scanner removed | unchanged | Disabling never marks historical pending/malicious versions clean | [ARCH] (MKT §7 L261) |
+
+[ARCH] While policy requires validation, ordinary GET, ranges, COPY source reads, accelerated reads,
+embeddings and content exports stay blocked; privileged scanners get a narrow inspection capability (MKT §7
+L259). Rejected or unreadable data still respects holds, retention, quotas and backup (MKT §7 L261).
+HEAD/LIST disclosure of quarantined objects is SEAM-07's (MKT §7 L261).
+
+### 3.17 Derived artifacts, lineage and dependency policy
+
+[ARCH] Default transformations create ordinary derived objects in a granted output prefix/bucket of the same
+namespace; the original is unchanged; the record holds source immutable version, plugin/config/model
+digests, parameters, output format, access policy, lineage and retention requirements; materialized
+outputs carry a core-enforced dependency policy: GET, COPY, search, accelerated access and downstream
+processing need current source-dependency and output authorization, including source release/quarantine
+(MKT §8 L269).
+
+```rust
+// crates/nv-stx-extension-api/src/lineage.rs   [PROPOSED]
+pub struct LineageRecord {
+    pub artifact: DerivedArtifactId,
+    pub sources: Vec<SourceDependency>,            // ≤ 64 [PROPOSED]; each (bucket, key, InternalGenerationId)
+    pub binding: BindingId, pub binding_generation: BindingGeneration,
+    pub release_digest: ArtifactDigest, pub config_digest: [u8; 32], pub model_digests: Vec<[u8; 32]>,
+    pub parameters_digest: [u8; 32], pub output_format: SchemaRef,
+    pub processing_revision: u64, pub hop_count: u8,
+    pub policy: DependencyPolicy,
+}
+pub enum DependencyPolicy {
+    Dependent,                                     // default: source rights + output rights on every use
+    IndependentlyReleased { release: ReleaseAuditId }, // separate audited release by source authority + destination owner
+}
+/// Called by EVERY read path of a derived object (S3 GET/HEAD/COPY source in nv-stx-s3/object-io,
+/// nv-stx-lb accelerated authorization, cuObject control, search results, downstream jobs).
+pub trait LineageGuard: Send + Sync {
+    fn check(&self, ctx: &RequestContext, version: &ObjectVersionIdentity, use_: LineageUse)
+        -> Result<(), ExtError>;          // EXT_LINEAGE_DENIED
+}
+```
+
+| Rule | Tag |
+|---|---|
+| Intentional independent publication requires a separate audited release by the source authority and destination owner | [ARCH] (MKT §8 L269; MKT §14 L677) |
+| A source ACL change invalidates access through derived caches/indexes before cleanup finishes | [ARCH] (MKT §14 L677) |
+| A non-range-independent transform needs a qualified offset index or full materialization before random access; unsupported range modes fail visibly | [ARCH] (MKT §8 L273; MKT §9 L335) |
+| Byte-changing processing produces materialized objects or explicitly addressed representations with their own length, checksum, ETag, HEAD and range semantics | [ARCH] (MVP §9 L607) |
+| Non-deterministic processing materializes an immutable result | [ARCH] (MKT §8 L271) |
+| Cross-namespace data sharing is prohibited; lineage never references another namespace | [ARCH] (MVP §20 L1511) |
+| [PROPOSED] The version record of a derived object carries `lineage_ref: DerivedArtifactId`; `LineageGuard::check` is a no-op (one branch) for versions without it, so ordinary objects pay nothing | [PROPOSED] |
+
+### 3.18 JobCoordinator, outbox delivery and workflows
+
+#### 3.18.1 Job record and states
+
+Job states: queued, leased, running, staged-output, succeeded, retryable, indeterminate, dead-letter,
+cancelled [ARCH] (MKT §10 L499). The job record holds lease/fence, idempotency identity, dependencies,
+progress, retry/dead-letter and cancellation state [ARCH] (MVP §6 L485).
+
+```rust
+// crates/nv-stx-extension-api/src/jobs.rs   [PROPOSED]
+pub struct JobRecord {
+    pub job: JobId, pub namespace: NamespaceId, pub binding: Option<(BindingId, BindingGeneration)>,
+    pub kind: JobKind,                       // HookDelivery{hook} | Backfill | Reprocess | Rescan | Materialize
+                                             // | Schedule{schedule} | ProductService{family}
+    pub idempotency: IdempotencyKey,
+    pub input: JobInput,                     // pinned: event ref, version refs, snapshot lease, manifest ref
+    pub depends_on: Vec<JobId>,              // DAG edges, ≤ 16
+    pub state: JobState,
+    pub lease: Option<JobLease>,             // { holder: ServiceInstanceRef, worker, generation: LeaseGeneration, expires_ms }
+    pub fence: u64,                          // increments on every lease grant, cancel and binding change
+    pub attempts: u32, pub max_attempts: u32, pub next_due_ms: u64,
+    pub progress: Option<Bytes>,             // ≤ 4 KiB checkpoint
+    pub outputs: Vec<DerivedArtifactId>,
+    pub outcome: Option<JobOutcome>,
+    pub cancel: Option<CancelRequest>,       // durable; an LB restart cannot revive the job
+    pub processing_revision: u64,
+    pub hop_count: u8,
+    pub origin_trace_id: [u8; 16],           // SEAM-18 §3.13: trace_id of the originating request or event;
+                                             // each attempt starts a new span linked to it (also after restart)
+}
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> leased: claim (CP-019 conditional update, fence+1)
+    leased --> running: worker accepted invocation
+    running --> staged_output: finish_output proposals recorded
+    staged_output --> succeeded: kernel published every output (fenced by job fence)
+    running --> succeeded: no output, ack
+    running --> retryable: retryable error, lease expiry, worker death
+    leased --> retryable: lease expiry
+    retryable --> queued: backoff elapsed and attempts < max
+    retryable --> dead_letter: attempts exhausted
+    running --> indeterminate: external side effect outcome unknown
+    indeterminate --> queued: authorised reconcile/replay
+    queued --> cancelled: cancel
+    leased --> cancelled: cancel (fence+1)
+    running --> cancelled: cancel (fence+1, outputs no longer publishable)
+    staged_output --> cancelled: cancel before publication
+    dead_letter --> queued: authorised replay (current grants rechecked)
+```
+
+| Rule | Tag |
+|---|---|
+| Worker death causes lease expiry and idempotent retry; quorum fencing prevents a stale worker publishing after cancellation, ownership change or replacement | [ARCH] (MKT §16 L716) |
+| Resumed jobs validate their durable snapshot lease and fail explicitly if expired | [ARCH] (MVP §6 L405) |
+| Plugin/job state never lives only in nv-stx-lb; cancellation is durable | [ARCH] (MVP §17 L1199) |
+| Replays recheck current grants and use recorded idempotency/fencing; no historical event restores revoked permission or releases quarantined content | [ARCH] (MKT §9 L333) |
+| Sinks lacking idempotency need reconciliation and an explicit indeterminate outcome (`EXT_SINK_INDETERMINATE`); local publication is never atomic with remote webhooks or vector databases | [ARCH] (MKT §10 L499) |
+| A job that exhausts its attempts enters `dead_letter` and is reported as `EXT_JOB_DEAD_LETTER` until an authorised replay | [ARCH] dead-letter state and inspection (MKT §10 L499, L503); code [PROPOSED] |
+| Every job attempt, including one resumed after a restart, opens a new span linked to the job's `origin_trace_id` | [PROPOSED] (SEAM-18 §3.13) |
+| Schedules use durable job records and current owner grants; packages get no OS cron, shell, filesystem or admin permissions | [ARCH] (CPD §5 L238) |
+| Shared queue infrastructure preserves scoped job identity, grants and fairness; no tenant-visible global queue or new mandatory database | [ARCH] (MKT §3 L118) |
+| Job APIs (`N/jobs`, `N/schedules`) operate on these same records; no plugin-only queue authority | [ARCH] (MKT §9 L346) |
+
+#### 3.18.2 Claiming
+
+[PROPOSED] No coordinator leader: any eligible storage instance claims due jobs from the JobQueueIndex
+(`0x83`, ordered by `state`, `due_ns`) with a CP-019 conditional transaction that sets `lease`, increments
+`fence` and moves the index entry. Fair share across namespaces and bindings comes from SEAM-21 budgets.
+Lease default 60 s, heartbeat every 15 s, takeover after expiry plus 5 s skew allowance (OD-EXT-13,
+OD-EXT-14). Output publication presents `JobFence { job, fence }` to `PublicationSink`, which the kernel
+checks in the same transaction as the publication (SEAM-05 guard set).
+
+#### 3.18.3 Idempotency key
+
+[ARCH] Key idempotence by namespace, binding generation, source immutable version, processing revision and
+intended output action (MKT §10 L499). [PROPOSED] encoding:
+
+```text
+IdempotencyKey = SHA-256( "nvstx-ext-idem-v1" || namespace_id[16] || binding_id[16] || binding_generation u64be
+                          || source_generation_id[16] (zeros if none) || processing_revision u64be
+                          || action_len u16be || action_utf8 )
+```
+
+`action` is the author-declared output action name (≤ 128 bytes). The job record and every derived output
+carry the key; a second staged output with the same key resolves to the first [PROPOSED].
+
+#### 3.18.4 Outbox delivery to plugin and provider consumers
+
+[ARCH] Dispatch is built on the existing transactional outbox with a CloudEvents-compatible envelope,
+private source identifiers and stable IDs; `source` + `id` gives duplicate recognition, not exactly-once
+side effects (MKT §10 L497). Post-commit events are durable and at least once (MVP §20 L1509). EXT owns the
+delivery of outbox events to consumers; MD owns the envelope and record families (gap assignment).
+
+[PROPOSED] Each enabled binding with async subscriptions has one outbox consumer per partition
+(`consumer_id = "bd/<binding_id>/<generation>"`). The coordinator loop:
+
+1. Read events after `acked_order` in partition order through MD (`read_outbox`), with the MD `class_filter` the
+   consumer registered from its subscriptions through the mapping below (SEAM-03 §3.12).
+2. Filter by the binding's subscriptions, selectors, `input_policy` and the generated-prefix exclusion.
+3. In one CP-019 transaction: insert `JobRecord`s (skipping existing idempotency keys) and advance the
+   consumer's `acked_order` with its `consumer_fence` as a guard.
+4. A new binding generation creates a new consumer at the current frontier (`future-events-only`) or at the
+   recorded catch-up frontier (`catch-up`), never silently.
+
+Outbox-fed hooks and the SEAM-03 §3.6.6 event classes that feed them [PROPOSED; hook names ARCH (MKT §6 L202-L211)].
+The delivered event carries its MD `event_class`, so a handler can tell the sources of one hook apart:
+
+| Hook | MD event classes delivered |
+|---|---|
+| `object.committed` | `object.committed` |
+| `object.deleted` | `object.delete-marker`, `object.version-deleted` |
+| `object.metadata-changed` | `object.metadata-changed`, `object.tags-changed` (tags are object metadata for this hook) |
+| `object.acl-changed` | `object.acl-changed` |
+| `object.retention-changed` | `object.retention-changed`, `object.legal-hold-changed` (both are SEAM-06 `ProtectionChangeEvent`s) |
+| `upload.aborted` | `upload.aborted` |
+
+Every binding lifecycle transaction (create, update, enable, disable, suspend, revoke, remove) emits `binding.changed`
+in the same transaction as its PluginBinding `0x80` write (SEAM-03 §3.6.6 emitter table) [PROPOSED].
+
+The `mandatory` consumers in MD are SEAM-03 §3.12's: active backup policies (CP-005), `audit-sealer` (SEAM-18) and
+CP-023 metering (`cp023.metering`); CP-006 export reads sealed audit batches, not the outbox; bucket bindings are
+not mandatory consumers. If a bucket binding falls behind retained outbox history, MD returns `MD_FEED_GAP`; the
+binding becomes `Suspended(feed-gap)` with explicit reprocess/rebuild required [PROPOSED], implementing
+[ARCH] committed required jobs are never silently dropped (MKT §12 L622) and a feed gap beyond retained history
+yields an explicit incomplete/rebuild state (FPC §4.1 L64). [ARCH] Outbox event delivery is at least once and
+consumers use stable scoped IDs and idempotent application (MVP §14 L1005); the outbox record family carries
+private backup, audit and integration events, and outbox-fed outputs (integration events, notifications, vector
+outputs) stay namespace-scoped (MVP §6 L482, L422, L450). Delivery to plugin and provider consumers is owned
+here; MD keeps the record family and envelope.
+
+#### 3.18.5 Workflows, fan-out and loops
+
+[ARCH] Workflows are a bounded DAG of approved processors; generated prefixes are excluded by default;
+lineage and hop count are recorded; cycles are rejected; fan-out and output amplification are bounded; output
+events cannot self-trigger without limit (MKT §10 L501; MVP §20 L1509). [PROPOSED] defaults: `max_hop_count
+= 4`, `max_fanout = 16` outputs per source per binding, `max_output_ratio = 8`, DAG depth ≤ 8; an output
+whose `hop_count` would exceed the bound is rejected with `EXT_FANOUT_EXCEEDED`.
+
+#### 3.18.6 Backpressure
+
+[ARCH] Queues, scratch, outstanding input bytes, registered memory and outbox growth are bounded per binding
+and namespace; when processing falls behind the declared backpressure/rejection policy applies before more
+required work is accepted; committed required jobs are never silently dropped (MKT §12 L622). [PROPOSED]
+`backlog_policy` per binding: `report-lag` (default: backlog age and count exposed; feed gap ⇒ suspended) or
+`throttle-source` (allowed only for bindings with a required gate: new writes to the bucket get SEAM-21
+`SlowDown` while the backlog exceeds its bound).
+
+### 3.19 Trusted provider admission and hosting
+
+#### 3.19.1 Admission
+
+[ARCH] Provider loading is through a signed compatibility manifest and admission policy, never arbitrary
+tenant `dlopen`; runtime API/ABI compatibility and security admission govern provider changes (MVP §20
+L1448). Privileged provider admission is a superadmin-controlled signed deployment/profile operation
+through the management API, not authority granted by a tenant binding (MKT §9 L418). Validate runtime
+API/ABI compatibility, signing/security policy floors and execution readiness before activating a provider
+generation (MKT §9 L418). Default providers are qualified before replacement is allowed (MVP §23 L1690).
+
+```rust
+// crates/nv-stx-extension-api/src/providers/descriptor.rs   [PROPOSED]
+pub struct ProviderDescriptor {
+    pub family: ContractFamilyId,              // e.g. "nv-stx.transform.codec.v1"
+    pub family_version: (u16, u16),            // major, minor implemented
+    pub release_digest: ArtifactDigest,
+    pub hosting: HostingMode,
+    pub service_role: ServiceRoleId,           // product-service identity (MVP §20 L1445)
+    pub capabilities: ProviderCapabilities,    // family-specific: algorithms, directions, limits
+    pub thread_safety: ThreadSafety,           // Send+Sync | PerWorker | SingleThreaded
+    pub cancellation: CancellationContract,    // Cooperative{deadline} | CallerFenced
+    pub failure_policy: ProviderFailurePolicy, // Unavailable | QualifiedAlternate{family, digest}
+    pub qualification: Vec<EvidenceRef>,
+}
+// crates/nv-stx-kernel/src/authority/providers.rs   (SEAM-16 tagged)
+pub fn admit_provider(d: &ProviderDescriptor, v: &VerifiedRelease, profile: &ProviderProfile,
+                      node: &NodeAdmission) -> Result<AdmittedProvider, ExtError>;
+```
+
+| Check at activation | Rule | Tag |
+|---|---|---|
+| Release verified for this node under the current policy | §3.6 | [ARCH] (MVP §15 L1033) |
+| Family major supported by the hosting service; minor ≥ required | Unknown required ⇒ reject; never select a weaker implementation | [ARCH] (MVP §4 L333) |
+| Digest listed in the namespace/service-role provider profile and above its compatibility/security floor | Profile record | [ARCH] (MVP §6 L486) |
+| Host service instance currently admitted by nv-stx-verifier for the role | SEAM-13 | [ARCH] (MVP §3 L268) |
+| Resources within the service's admitted budget | SEAM-21 | [ARCH] (MKT §3 L123) |
+| Hosting mode allowed for the class (§3.2) | - | [ARCH] (MVP §20 L1448) |
+
+[ARCH] Every provider method specifies cancellation/error ownership, re-entry and thread-safety; opaque
+handles do not excuse unsafe native lifetimes (MKT §9 L432). [ARCH] Rust native providers inherit Section 4's
+qualified unsafe invariants, declared vendor-FFI error translation, explicit panic policy and DMA-safe
+fail-stop (MKT §9 L432; CPD §6 L242). [ARCH] Required provider failure makes affected operations unavailable
+or invokes an explicitly qualified alternate with the same guarantees; protection is never skipped (MVP §20
+L1448). Missing required configured providers block the affected operation/readiness; unconfigured optional
+providers do not (MKT §9 L418).
+
+#### 3.19.2 Contract-family registry
+
+`schemas/records/ext-contract-families.v1.json` [PROPOSED IDs; family names ARCH (MVP §20 L1491-L1501; MVP §4
+L320-L331; FPC §1 L21-L24)]:
+
+| Family ID | Architecture contract | Trait home (SEAM-01 §3.4) | Semantics owner | Hosting |
+|---|---|---|---|---|
+| `nv-stx.authn.v1` | `AuthenticationProvider` | `nv-stx-auth` | SEAM-14 | Confined provider process outside the management host (§3.2) |
+| `nv-stx.protocol.s3.v1` | `ProtocolAdapter` (CP-021) | `nv-stx-s3` | SEAM-07 | Static in nv-stx-lb |
+| `nv-stx.authz.v1` | `AuthorizationEvaluator` (CP-018) | `nv-stx-auth` | SEAM-14 | Static |
+| `nv-stx.metadata.v1` | `MetadataBackend`/`MetadataAuthority` (CP-019) | `nv-stx-metadata` | SEAM-03 | Static in nv-stx-storage |
+| `nv-stx.encoded-store.v1`, `nv-stx.protection.v1` | `EncodedStore`, `ProtectionProvider` (CP-014, CP-012) | `nv-stx-encoded-store` | SEAM-04 | Static (CP-014), OD-EXT-03 (CP-012) |
+| `nv-stx.transform.dedup.v1`, `.codec.v1`, `.crypto.v1` | `TransformProvider`, `CodecProvider`, `CryptoProvider` (CP-009/010/011) | `nv-stx-extension-api` | **SEAM-16** | OD-EXT-03 |
+| `nv-stx.placement.v1`, `nv-stx.maintenance.v1` | `PlacementPolicy`, `MaintenancePlanner` (CP-013/016/017) | `nv-stx-topology`, re-exported by `nv-stx-extension-api::providers::topology` and `nv-stx-provider-sdk` (SEAM-11 OD-TOP-05 (a)) | SEAM-11 (plan/apply protocol SEAM-05) | Static |
+| `nv-stx.transfer.v1` | `TransferBroker` device provider (CP-015) | `nv-stx-transport` | SEAM-09 | Static |
+| `nv-stx.key.v1` | `KeyProvider` | `nv-stx-kms-client` | SEAM-15 | Static |
+| `nv-stx.kms-adapter.v1` | `ProviderOperation` (CP-022; trait `CustodyProvider`, SEAM-22 §3.17) | `nv-stx-kms-core::custody` (CP-022's only kms-core module, SEAM-01 §3.3 `[kms-providers]`) | SEAM-22 | Static in nv-stx-kms only |
+| `nv-stx.recovery.v1` | `RecoveryProvider`/`CheckpointProposal` (CP-005) | `nv-stx-backup` | SEAM-24 | Provider process |
+| `nv-stx.telemetry.v1` | `TelemetrySource`/`Publisher`/`ExportSink` (CP-006/CP-020) | `nv-stx-telemetry` | SEAM-18 | Provider process |
+| `nv-stx.mgmt-handler.v1` | Product management handlers (CP-023) | `nv-stx-mgmt-api` | SEAM-17 / SEAM-25 | Provider process over `nvpv/1` (typed dispatch) [ARCH] (CPD §1 L45). The same `dispatch.proto` bodies reach CP-018/CP-019 in nv-stx-storage and CP-021 in nv-stx-lb over the SEAM-17 SCC pair `ProductDispatch`/`ProductDispatchResult`, not `nvpv/1` (SEAM-17 §3.2.1) [PROPOSED] |
+| `nv-stx.platform.*.v1` | `PlatformLifecycleAdapter`, `SecuritySignalSource`, `RuntimePolicyAdvisor`/`EnforcementProposal`, `ClockQualitySource` | `nv-stx-platform` | SEAM-26 | Provider process |
+| `nv-stx.service-operation.v1` | FP-01 `ServiceOperationProvider` (reserved) | `nv-stx-extension-api` | SEAM-16 | Reserved |
+| `nv-stx.derived-index.v1`, `nv-stx.retrieval.v1` | FP-02 (reserved) | `nv-stx-extension-api` | SEAM-16 | Reserved |
+| `nv-stx.context-cache.v1` | FP-03 (reserved) | `nv-stx-extension-api` | SEAM-16 | Reserved |
+| `nv-stx.dataset-preparation.v1` | FP-04 (reserved) | `nv-stx-extension-api` | SEAM-16 | Reserved |
+
+[PROPOSED] For every family hosted as a provider process, the registry entry also declares the `nvpv/1` facts the
+channel needs (§3.19.5): `body_encoding` (`protobuf` | `cbor-deterministic`), `body_schema` (path owned by the
+semantics owner), `methods[]` (u16 method numbers, each marked unary or stream), `host_methods[]` (methods the
+provider may call on its host with `REQUEST`; empty by default), `session_secret` (bool, default false) and
+`body_bound` (largest request and response body in bytes, default `max_body`, above which bodies travel as `DATA`
+frames, §3.19.5). Known entries:
+
+| Family | `body_encoding` | `body_schema` | `host_methods[]` | `session_secret` | `body_bound` (request / response) |
+|---|---|---|---|---|---|
+| `nv-stx.recovery.v1` | `protobuf` | `schemas/rpc/bak/recovery.v1.proto` (SEAM-24 §3.6) | the `RecoveryHost`, `RestoreHost` and `ImportHost` methods (SEAM-24 OD-BAK-20) | `true` (SEAM-24 §3.9.3 receipt keys) | `max_body` unless SEAM-24 declares more |
+| `nv-stx.platform.*.v1` | `cbor-deterministic` | `schemas/rpc/nvp/platform-families.v1.cddl` (SEAM-26 §3.15) | none | `false` | `max_body` |
+| `nv-stx.mgmt-handler.v1` | `protobuf` | `schemas/rpc/mgmt/v1/dispatch.proto` (SEAM-17 §3.2.1) | none | `false` | 1 MiB / 4 MiB (SEAM-17 §3.3 route bound, §3.2.1 response cap) |
+| others (`authn`, `telemetry`) | declared by their semantics owner before M0 freeze | - | none | `false` | `max_body` |
+
+#### 3.19.3 Hosting decision (resolves OD-WS-04, see OD-EXT-03)
+
+| Provider | `link-mode` | Reason |
+|---|---|---|
+| CP-013, CP-014, CP-015, CP-016, CP-017, CP-018, CP-019, CP-021 | `static` | Mandatory DEV-0 foundation, matching-build Rust, direct typed calls [ARCH] (MVP §4 L304; PDE §7 L145) |
+| CP-022 | `static` into nv-stx-kms only | KMS boundary (SEAM-22) |
+| CP-009, CP-010, CP-011 | `cdylib` behind the provider C ABI, loaded only when selected by an installation | "Unselected packages physically absent" for the eight-combination matrix [ARCH] (MVP §18 L1342); qualified C ABI adapters are an architecture-sanctioned form for trusted high-frequency providers [ARCH] (MVP §4 L302) [PROPOSED choice] |
+| CP-012 | `cdylib`, loaded only when an EC protection profile is selected | Not part of the eight-combination matrix; replica-only (M1) deployments then carry no EC code; EC is qualified in M2 [ARCH] (COV §2 L49; MVP §21 L1572) [PROPOSED choice] |
+| CP-023 | `process` | Typed dispatch across the management-host process boundary [ARCH] (CPD §1 L45) |
+| CP-005, CP-006, CP-020, reference `AuthenticationProvider`, NVIDIA adapters | `process` | Outside data-path and host failure boundaries [PROPOSED] |
+
+[PROPOSED] M0 measures the per-batch overhead of `cdylib` dispatch against static linking on the BF3 for
+CP-010 LZ4 and CP-011 AES-GCM batches; if the overhead exceeds 2 % of the static path at 1 MiB records,
+OD-EXT-03 falls back to profile-specific data-service releases built with and without each transform.
+Benchmark inputs [ARCH]: BF3 DOCA Compress lists DEFLATE and LZ4 decompression only, with no BF3 hardware
+compression, so the initial write path budgets Arm CPU time for LZ4 compression and compression starts with
+LZ4 plus compatible DOCA decompression (MVP §2 L70; MVP §10 L635; NVI §2 NVI-13 L99). DOCA AES-GCM status is
+inconsistent between the library matrix and guide (NVI §2 NVI-13 L99), so [PROPOSED] the M0 CP-011 baseline is
+software AES-GCM on the Arm cores (`aws-lc-rs`, SEAM-01 §3.14) and any DOCA AES-GCM path is "qualify in M0" on
+the fsp01 DOCA 3.0.0058 stack and separately on BF4 (OD-EXT-25). Capability discovery reports per-direction and
+per-algorithm support [ARCH] (NVI §2 NVI-13 L101).
+
+#### 3.19.4 Provider C ABI v1 (CAbiModule)
+
+[ARCH] Independently loaded native modules use an explicitly versioned C ABI and ownership schema; Rust trait
+objects never cross unmatched builds (MVP §4 L304; DIST §1 L23). [PROPOSED] The provider ABI adopts SEAM-10's
+conventions (§3.3 of SEAM-10: `nvstx_hdr_t {struct_size, struct_version, required_flags}`, fixed-width fields,
+status 0 only success, unknown `required_flags` ⇒ reject, no native-to-Rust callbacks, completion by poll),
+answering OD-FFI-11 "yes".
+
+```c
+/* schemas/ffi/ext-provider-abi.v1.h  (normative header for CAbiModule providers) [PROPOSED] */
+#define NVSTX_PROVIDER_ABI_MAJOR 1u
+#define NVSTX_PROVIDER_ABI_MINOR 0u
+typedef struct { uint64_t hi, lo; } nvstx_handle_t;            /* opaque, owned by the host */
+typedef struct { uint64_t ptr; uint64_t len; uint32_t class_tag; uint32_t flags; } nvstx_buf_t; /* borrowed */
+typedef struct {
+  nvstx_hdr_t hdr;
+  char        family[64];          /* "nv-stx.transform.codec.v1" */
+  uint16_t    family_major, family_minor;
+  uint8_t     release_digest[32];
+  uint32_t    (*describe)(void *out, size_t out_size);                         /* capabilities blob */
+  uint32_t    (*init)(const void *cfg, size_t cfg_len, nvstx_handle_t *ctx);  /* validated typed config */
+  uint32_t    (*submit_batch)(nvstx_handle_t ctx, const nvstx_buf_t *in, size_t n_in,
+                              const nvstx_buf_t *out, size_t n_out, uint64_t op_id);
+  uint32_t    (*poll)(nvstx_handle_t ctx, void *completions, size_t max, size_t *n);
+  uint32_t    (*cancel)(nvstx_handle_t ctx, uint64_t op_id);
+  uint32_t    (*fini)(nvstx_handle_t ctx);                                     /* only when no op in flight */
+} nvstx_provider_api_v1_t;
+/* single exported symbol */
+uint32_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out, size_t out_size);
+```
+
+| Rule | Tag |
+|---|---|
+| The host owns every buffer; the provider borrows `nvstx_buf_t` only between `submit_batch` and its completion and never retains pointers after completion | [ARCH] broker-owned lifetimes (MVP §20 L1446) |
+| Loading: verify digest on the opened file descriptor, `dlopen("/proc/self/fd/<n>", RTLD_NOW\|RTLD_LOCAL)`, resolve only `nvstx_provider_query_v1`, never `dlclose` while the process lives (as SEAM-10 §3.2) | [PROPOSED] |
+| A Rust provider exports this ABI through a generated shim crate (`nv-stx-provider-abi`, native, OD-EXT-03); every export wraps `catch_unwind`; a panic returns `NVSTX_E_PANIC` and marks the provider fail-stopped | [ARCH] no unwind across the ABI (MVP §4 L292); shim crate [PROPOSED] |
+| A fail-stopped provider makes dependent operations unavailable; its outstanding buffers stay pinned until completion or qualified fencing | [ARCH] (MVP §20 L1448; MKT §5 L188) |
+| Per-chunk RPC and per-byte virtual dispatch are avoided: one call per batch of windows; dispatch resolved once at plan construction | [ARCH] (MVP §4 L343; MKT §9 L432) |
+
+#### 3.19.5 Provider processes (`nvpv/1`)
+
+[ARCH] Product management handlers, including CP-023, extend the host router through bounded typed dispatch
+across a process boundary (CPD §1 L45); the management supervisor runs separately from native provider
+processes (ADMIN §1.1 L44). [PROPOSED] Provider processes run as systemd units (`nv-stx-provider@<cp>`, SEAM-19 §3.5)
+whose lifecycle `nv-stx-agent` controls; systemd, not the agent, restarts them. Each provider's host (the agent
+for CP-023 and authentication providers; the hosting data service for data-service-hosted providers such as CP-020
+on an nv-stx-lb card) connects to the provider's systemd socket `/run/nv-stx/providers/<cp>/nvpv.sock` (OD-EXT-27
+(a); SEAM-19 §3.5; SEAM-12 listener 0x0062, whose `SO_PEERCRED` check admits only the host account); the provider
+then sends `HELLO`. A provider hosted by nv-stx-lb or nv-stx-storage whose manifest declares `nv-stx.mgmt-handler.v1`
+(today CP-005 and CP-020, SEAM-17 §3.20) also listens, through a second socket unit
+`nv-stx-provider-mgmt@<cp>.socket`, on `/run/nv-stx/provider-mgmt/<cp>/mgmt.sock` (OD-EXT-27 (a); SEAM-19 §3.5,
+§3.9; SEAM-12 listener 0x0063 `ext.provider.mgmt.local`, whose `SO_PEERCRED` check admits only `nvstx-agent`); the
+local nv-stx-agent connects there and the provider sends `HELLO` on that session as well. nv-stx-agent never connects
+to the `nvpv.sock` of a provider hosted by a data service. The provider never opens a TCP listener. The channel uses
+the `nvwk/1` frame layout with magic `4E 56 50 56` ("NVPV"); the codec is `nv-stx-extension-api::provider_channel`. Frame types, control messages and the dispatch header below are
+defined in `schemas/rpc/ext-provider/v1/` (`channel.proto`) with golden fixtures; host-initiated streams use odd
+stream IDs and provider-initiated streams even IDs, as in `nvwk/1` [PROPOSED]:
+
+| `frame_type` | Message | Direction | Content |
+|---|---|---|---|
+| `0x01` | `HELLO` | provider → host | release digest, ordered family list (`ContractFamilyId` + version; the list index is the `family` number used in every header), service-role identity reference, ABI ranges, feature bits |
+| `0x02` | `HELLO_ACK` | host → provider | accepted family indices, session limits (`max_body`, default 256 KiB; `credit_window`, default 4 frames); `session_secret` (32 random bytes, held only in the memory of both ends, never persisted, new on every reconnect) present only when an accepted family declares `session_secret = true` in the registry (§3.19.2) |
+| `0x08` | `CONFIG_APPLY` | host → provider | validated typed configuration pinned to a generation (§3.22) |
+| `0x10` | `DISPATCH` | host → provider (new stream) | dispatch header (below) + family body |
+| `0x11` | `DISPATCH_RESULT` | provider → host (terminal) | status (SEAM-20 code) + family body |
+| `0x12` | `DISPATCH_ITEM` | provider → host | items of a stream method, ≤ 256 items per frame; sent only while the host has granted credit |
+| `0x13` | `DATA` | sender of the body | raw body bytes of the stream's open `DISPATCH`, `DISPATCH_RESULT`, `REQUEST` or `RESPONSE` whose frame set `BODY_FOLLOWS`; each frame ≤ `max_body`; sent only under `CREDIT`; the last carries `END_STREAM` (mirrors `nvwk/1` `0x13` and SEAM-23 `nvcc/1` `DATA`) |
+| `0x14` | `REQUEST` | provider → host (new stream) | dispatch header + family body; allowed only for a method listed in that family's `host_methods[]` (OD-EXT-29); anything else ⇒ `EXT_UNSUPPORTED` and audit |
+| `0x15` | `RESPONSE` | host → provider (terminal) | status + family body |
+| `0x20` | `CANCEL` | stream opener → peer | `{stream, reason, grace_ms: u32}`; stops a stream method or abandons a request |
+| `0x21` | `CREDIT` | stream receiver → sender | `{stream, frames: u16}`; initial window = `credit_window` (default 4 frames); the host applies backpressure by withholding credit |
+| `0x30` / `0x31` | `HEALTH` / `HEALTH_RESULT` | host → provider / back | liveness and readiness probe |
+| `0x40` | `DRAIN` | host → provider | stop stream methods, accept no new `DISPATCH`, finish or report in-flight work within the deadline |
+| `0x41` | `SESSION_ERROR` | either | `{status, detail ≤ 256}`; sender closes (as `nvwk/1`) |
+| `0x42` | `SHUTDOWN` | host → provider | exit after drain |
+
+Flags [PROPOSED] (as SEAM-23 `nvcc/1`): `0x0001 END_STREAM` (sender's half closed; on the last `DATA` frame of a
+body), `0x0002 BODY_FOLLOWS` (on `DISPATCH`, `DISPATCH_RESULT`, `REQUEST` or `RESPONSE`: the frame's `body` is empty
+and the body follows as `DATA` frames). All other bits reserved; a set reserved bit is `protocol_violation`.
+
+Dispatch header, carried by `DISPATCH` and `REQUEST` [PROPOSED; field set aligned with SEAM-26 §3.15]:
+
+| Field | Type | Rule |
+|---|---|---|
+| `family` | u16 | Index into the `HELLO`-negotiated family list; unknown ⇒ `SESSION_ERROR` (`protocol_violation`) |
+| `method` | u16 | Method number from the family registry (§3.19.2); unknown ⇒ `EXT_UNSUPPORTED` |
+| `request_id` | u64 | Unique per connection |
+| `deadline_ms` | u32 | Relative budget; the receiver stops work and reports at expiry (SEAM-20 deadline propagation) |
+| `correlation` | 16 bytes | Request, maintenance job, proposal or ticket ID for audit and trace |
+| `trace` | SEAM-18 `TraceContext` v1 (32 bytes) | Propagated as SEAM-18 §3.13 specifies for admitted services |
+| `body_total` | u64 | Total body length in bytes; equals the length of `body` unless `BODY_FOLLOWS` is set; above the family's `body_bound` (§3.19.2) the receiver answers kind `limit_exceeded` (`ERR_LIMIT_EXCEEDED`) and `CANCEL`s the stream without granting credit. `DISPATCH_RESULT` and `RESPONSE` carry the same field |
+| `body` | bytes ≤ `max_body` | Encoded per the family's `body_encoding` in `ext-contract-families.v1.json` (`protobuf` \| `cbor-deterministic`): SEAM-24 `nv-stx.recovery.v1` uses protobuf, SEAM-26 `nv-stx.platform.*.v1` deterministic CBOR; empty when `BODY_FOLLOWS` is set. Control messages and this header are protobuf (as `nvwk/1`, §3.12.1); bulk object bytes move in SEAM-09 typed buffers, never in bodies or `DATA` frames |
+
+| Rule | Tag |
+|---|---|
+| Stream methods send `DISPATCH_ITEM` frames of ≤ 256 items under the credit window, end with `DISPATCH_RESULT`, and stop on `CANCEL` or `DRAIN` | [PROPOSED] (SEAM-26 §3.15) |
+| `REQUEST` is accepted only for the family's declared `host_methods[]`, only on the session that negotiated that family, and with the capabilities bound to that admitted provider session (and to the open ticket where the family says so); a provider cannot widen its authority through it | [PROPOSED] (SEAM-24 OD-BAK-20 option (a); OD-EXT-29) |
+| The `session_secret` is generated by the host at `HELLO_ACK`, never logged, persisted or sent again; a reconnect creates a new secret and work opened under the old session is renewed only as the family specifies | [PROPOSED] (SEAM-24 §3.9.3) |
+| A provider process holds one session with its hosting service on `providers/<cp>/nvpv.sock` and, if its host is nv-stx-lb or nv-stx-storage and its manifest declares `nv-stx.mgmt-handler.v1`, a second session with the local nv-stx-agent on `provider-mgmt/<cp>/mgmt.sock` (SEAM-12 0x0063), which carries management dispatch (SEAM-17 §3.20). On that second session the provider's `HELLO` lists only `nv-stx.mgmt-handler.v1`; a `HELLO` listing any other family is answered with `SESSION_ERROR` (`protocol_violation`) and the session closes; the hosting data service does not accept `nv-stx.mgmt-handler.v1` on `nvpv.sock`. When the hosting service is the agent itself (CP-023, authentication providers), one session on `nvpv.sock` carries both and no `mgmt.sock` exists | [PROPOSED]; the router dispatching directly to product management handlers across the process boundary is [ARCH] (CPD §1 L45) |
+| SEAM-17 §3.2.1 carries `nv-stx.mgmt-handler.v1` to provider processes as `nvpv/1` `DISPATCH`/`DISPATCH_RESULT`, with bodies in `schemas/rpc/mgmt/v1/dispatch.proto`. Handlers statically linked into nv-stx-storage (CP-018, CP-019) and nv-stx-lb (CP-021) receive the same bodies over the SEAM-17 SCC pair `ProductDispatch`/`ProductDispatchResult` (SEAM-17 §3.21.1), never over `nvpv/1`. `nvrpc/1` is not used (SEAM-17 OD-MGT-02) | [PROPOSED] |
+| A body larger than `max_body` (up to the family's `body_bound`, for `nv-stx.mgmt-handler.v1` 1 MiB requests and 4 MiB responses) is sent as `BODY_FOLLOWS` plus `DATA` frames of ≤ `max_body` bytes, each consuming one frame of the stream's `CREDIT` window; the last carries `END_STREAM`; a received byte count different from `body_total` at `END_STREAM` is `SESSION_ERROR` (`protocol_violation`); this is the large-body mechanism SEAM-17 OD-MGT-29 (d) relies on | [PROPOSED] |
+
+A provider process reaches other services only with its own admitted service identity through their
+existing APIs (for example the CP-019 broker endpoint of SEAM-03); it never receives TiKV credentials,
+root keys or the management host's credentials [ARCH] (MVP §6 L387; CPD §1 L53).
+
+### 3.20 Provider trait families owned by this seam
+
+#### 3.20.1 Transform, codec and crypto providers
+
+[ARCH] Encryption, compression and deduplication are optional capabilities selected through installed and
+configured providers; none is a mandatory kernel transformation; an empty pipeline is valid and needs no
+dummy plugin; CP-014 supplies ordinary framing (MVP §1 L24; §4 L323; §20 L1495). Fixed order: logical bytes →
+framing/chunking → dedup → compression → encryption → replication/EC (MVP §10 L624-L628). A configured
+provider that fails or is removed fails affected operations explicitly; there is never a fallback to raw
+bytes or another algorithm (MVP §10 L619; MKT §1 L48).
+
+```rust
+// crates/nv-stx-extension-api/src/providers/transform.rs   [PROPOSED shapes; names ARCH]
+pub trait TransformProvider: Send + Sync + 'static {            // CP-009 (dedup/chunking)
+    fn describe(&self) -> TransformCapabilities;
+    /// Bounded chunk boundaries and keyed fingerprints for one window batch.
+    fn chunk(&self, ctx: &TransformContext, input: &[TypedBufRef<'_, Raw>], out: &mut ChunkPlan) -> Result<(), ExtError>;
+    /// Proposes same-domain reuse candidates; the kernel checks domain, pinned representation and protection.
+    fn propose_reuse(&self, ctx: &TransformContext, fp: &[Fingerprint]) -> Result<Vec<ReuseCandidate>, ExtError>;
+}
+pub trait CodecProvider: Send + Sync + 'static {                // CP-010
+    fn describe(&self) -> CodecCapabilities;                    // algorithm codes, directions, accelerators
+    fn encode(&self, ctx: &TransformContext, b: Batch<Raw>) -> Result<Batch<Compressed>, ExtError>;
+    fn decode(&self, ctx: &TransformContext, b: Batch<Compressed>) -> Result<Batch<Raw>, ExtError>;
+}
+pub trait CryptoProvider: Send + Sync + 'static {               // CP-011
+    fn describe(&self) -> CryptoCapabilities;
+    fn seal(&self, ctx: &TransformContext, key: &LeasedKey, b: Batch<Plain>) -> Result<Batch<Encrypted>, ExtError>;
+    fn open(&self, ctx: &TransformContext, key: &LeasedKey, b: Batch<Encrypted>) -> Result<Batch<Plain>, ExtError>;
+}
+pub struct TransformContext {
+    pub scope: NamespaceScope, pub security_domain: SecurityDomainId,
+    pub pipeline_generation: PipelineGeneration, pub record: RecordContext, // representation tags (PF)
+    pub deadline: Deadline,
+}
+```
+
+| Rule | Tag |
+|---|---|
+| Buffer class changes only through these calls, which consume the input typed buffer (SEAM-09 classes) | [ARCH] typed raw/compressed/encrypted buffers (MVP §4 L337) |
+| Reuse only within one namespace, the same encryption profile/domain (including `none`) and a compatible retention domain; the candidate's representation must match the destination's pinned pipeline | [ARCH] (MVP §10 L633) |
+| Fingerprints use a private per-namespace secret plus length and algorithm version; candidates are verified before reuse | [ARCH] (MVP §10 L633) |
+| `none` performs no provider invocation and no KMS call | [ARCH] (MVP §10 L659; COV §4 L110-L111) |
+| Qualified native implementations may borrow approved buffers | [ARCH] (MVP §20 L1495) |
+| Same-profile rewrapping belongs to the key provider; the framework does no cross-provider rewrapping or algorithm migration | [ARCH] (MVP §10 L742) |
+
+#### 3.20.2 Hook dispatch and reserved future families
+
+```rust
+// crates/nv-stx-extension-api/src/dispatch.rs   [PROPOSED]
+pub trait HookDispatcher: Send + Sync {
+    fn plan(&self, ctx: &RequestContext, op: PlanOperation) -> Result<Arc<PipelinePlan>, ExtError>;
+    async fn metadata_gate(&self, plan: &PipelinePlan, hook: HookId, input: GateInput<'_>)
+        -> Result<GateDecision, ExtError>;               // aggregate over steps; first required Deny wins
+    fn open_stream(&self, plan: &PipelinePlan, hook: HookId, s: StreamIdentity)
+        -> Result<Option<Box<dyn InspectionSession>>, ExtError>;   // None when no subscriber
+    async fn validate_candidate(&self, plan: &PipelinePlan, c: CandidateView<'_>)
+        -> Result<ValidationOutcome, ExtError>;          // object.validate receipts
+    async fn pre_publish(&self, plan: &PipelinePlan, c: CandidateView<'_>, r: &[ReceiptRef])
+        -> Result<PrePublishOutcome, ExtError>;
+    fn verify_admission(&self, plan: &PipelinePlan, h: &HookCorrelation) -> Result<(), ExtError>;
+}
+
+// crates/nv-stx-extension-api/src/future.rs   reserved; every method returns EXT_UNSUPPORTED until its stage
+pub trait ServiceOperationProvider { fn describe(&self) -> ServiceOperationManifest; /* FP-01 */ }
+pub trait DerivedIndexProvider     { fn describe(&self) -> IndexCapabilities; /* FP-02 */ }
+pub trait RetrievalPipeline        { fn describe(&self) -> RetrievalCapabilities; /* FP-02 */ }
+pub trait ContextCacheProvider     { fn describe(&self) -> CacheCompatibility; /* FP-03 */ }
+pub trait DatasetPreparationProvider { fn describe(&self) -> DatasetCapabilities; /* FP-04 */ }
+```
+
+[ARCH] FP-01..FP-04 are reserved during M0/M1, extend existing broker/catalog/job/resource/transfer
+interfaces, add no mandatory kernel services or CP identifiers, and their reserved methods report unsupported
+until their stage (MVP §20 L1546, L1552; FPC §1 L17; CPD §7 L294). Tenant installation never registers routes
+or listeners (MKT §9 L464; ADMIN §9.6 L350). Their routes are SEAM-17's.
+
+### 3.21 Sandboxed worker executor
+
+[ARCH] Ordinary tenant plugins run in confined native worker processes separated from the management host
+and trusted data services, with scoped broker access, restricted filesystem/network/device access, syscall
+and OS policy, CPU/memory/process/output limits and bounded cancellation; Rust safety and signatures do not
+replace these controls (MVP §4 L312; MKT §5 L186-L188; CPD intro L31). Workers are allocated lazily from
+shared capacity with no idle process per tenant or namespace (MKT §3 L117; CPD §1 L63).
+
+| Control | Mechanism [PROPOSED; qualify on BF3 kernel 5.15.0-1065-bluefield in M0] | Default [PROPOSED] |
+|---|---|---|
+| Identity | Unique ephemeral uid/gid per worker instance from a reserved range via a user namespace map; never root; no supplementary groups | one uid per `WorkerInstanceId` |
+| Namespaces | user, mount, pid, ipc, uts, cgroup, network (loopback only) | all |
+| Filesystem | Private mount namespace: read-only bind of the verified package tree, private tmpfs scratch, `/proc` restricted; Landlock (ABI v1 on 5.15) as a second layer | scratch 64 MiB |
+| Privileges | `PR_SET_NO_NEW_PRIVS`; all capabilities dropped; no setuid binaries visible | - |
+| Syscalls | seccomp-bpf allowlist generated with `nv-stx-plugin-sdk-rt`; violation kills the process | `SECCOMP_RET_KILL_PROCESS` |
+| Memory | cgroup v2 `memory.max`, `memory.swap.max = 0` | 256 MiB, max 2 GiB |
+| CPU | cgroup v2 `cpu.max`; `cpu.weight` from SEAM-21 fairness | 1 CPU |
+| Processes/threads | `pids.max` | 32 |
+| File descriptors | `RLIMIT_NOFILE` | 64 |
+| Pinned memory | `RLIMIT_MEMLOCK = 0` except qualified native profiles | 0 |
+| Core dumps | disabled in production; development sessions only, recorded | off |
+| Network | no interfaces besides loopback; egress only through `egress_request` | default deny [ARCH] (MKT §5 L186) |
+| Device access | none; native operations go through the broker | [ARCH] (MKT §14 L675) |
+| Wall time | hook deadline; job lease | §3.9 |
+| Output | `max_output_ratio`, `max_fanout` | 8, 16 |
+| Cancellation | `CANCEL` frame, cooperative deadline, then `SIGKILL` of the whole cgroup | 2 s grace |
+| Warm pool | per card per release digest; idle instance reused only for the same `(binding, binding_generation)` | per SEAM-21 §3.18 `WorkerPoolSpec`: ≤ `max_warm_per_release` (default 2) warm per release digest and ≤ `warm_workers` pool-wide (2 in the SEAM-19 §3.8 dev preset, whose pool has `max_workers` 8), idle TTL `warm_idle_ttl_s` 60 s |
+
+| Rule | Tag |
+|---|---|
+| Before a worker's tenant/namespace authority changes, the old worker is terminated and a fresh process started; outstanding grants and DMA are fenced before buffers are reclaimed | [ARCH] (MVP §4 L312; PDE §5 L109) |
+| [PROPOSED] A worker instance is bound to exactly one `(binding, binding_generation)` for its lifetime; a new generation means a new process | [PROPOSED] stricter than ARCH |
+| Process death is not DMA completion; the broker drains/fences device operations and keeps buffers/pins until safe | [ARCH] (MKT §5 L188; MKT §12 L612) |
+| Live mutable worker state is never reused across bindings; unloading fences outstanding work, terminates the worker and clears buffers | [ARCH] (MKT §16 L714) |
+| The host never relies on an untrusted plugin to clear its own state | [ARCH] (DIST §1 L19) |
+| Tenant libraries are never loaded into nv-stx-lb, nv-stx-storage, nv-stx-kms or nv-stx-agent | [ARCH] (MKT §5 L173; DIST §1 L19; MKT §17 L773) |
+| Supervision keeps management responsive under worker CPU loops and exhaustion | [ARCH] (CPD §6 L257; MKT §17 L773) |
+| Isolation tests cover native memory inspection, inherited file descriptors and worker reuse | [ARCH] (DIST §1 L19) |
+| A rebuilt worker or provider is deployed by drain/restart or a qualified reload, never arbitrary native hot-swap | [ARCH] (MKT §11 L543) |
+| Deliberate debugger relaxations are session-scoped, recorded and excluded from production isolation claims | [ARCH] (PDE §5 L109) |
+| Containers are optional packaging for the same binary; the core needs no container or Kubernetes runtime | [ARCH] (MKT §5 L169; DIST §2 L39) |
+
+Spawn sequence [PROPOSED]: (1) broker selects or creates a cgroup leaf under the data service's delegated
+subtree; (2) `sandbox::spawn` (the only `unsafe` module) performs `clone3` with the namespace flags, writes the
+uid/gid maps, mounts the package tree read-only and scratch, applies Landlock and seccomp, closes every fd but
+0-2 (to `/dev/null`) and 3 (the socketpair), then `execveat` on the verified executable fd; (3) the worker
+must send `HELLO` within 2 s. Delegation of the cgroup subtree and the uid range is a SEAM-19 deployment
+setting (OD-EXT-05).
+
+### 3.22 Configuration descriptors (PCFG): carriage, admission and callbacks
+
+PLUGIN-CONFIGURATION-API is normative for every plugin class; a configless plugin ships an empty object
+schema with `additionalProperties: false` [ARCH] (PCFG §1 L11; ADMIN §5.1 L184). The descriptor is part of
+the immutable package artifact, pinned with the package digest, loaded by the host broker from verified local
+artifacts without a running plugin or remote marketplace [ARCH] (PCFG §1 L13). Routes (`/config-schema`,
+`/config`, `/config-options/{field_id}/queries`, `/validate`, `/config-preview`) are SEAM-17's.
+
+#### 3.22.1 Ownership (resolves OD-EXT-15)
+
+SEAM-17 §3.16 owns the descriptor profile (`schemas/config/pcfg/`), the `ReleaseDescriptor`/`FieldDescriptor`
+types, the exact-numeric rules, the validation/apply engine (`nv-stx-mgmt-api::pcfg`), the limits of §3.16.8,
+the callback message shapes and the callback budgets of §3.16.7 (CPU 200 ms, wall 2 s, 64 MiB, 256 KiB output,
+page_size ≤ 200, 4 concurrent per card). This seam: (a) relies on the core `config` reference of `manifest.json`
+(SEAM-19 §3.14) to carry the descriptor and pins it with the release digest; (b) runs SEAM-17's descriptor lint as
+the `PackageVerifier` extension check V9 inside SEAM-19 step 8;
+(c) executes `config.validate`/`config.options` callbacks in the sandboxed preview worker (§3.21) under those
+budgets. [PROPOSED] (SEAM-17 §3.16.1; OD-MGT-06)
+
+The [ARCH] descriptor rules (pinned JSON Schema 2020-12 dialect plus the nv-stx profile, PCFG §2 L21; no silent
+coercion, PCFG §2 L27-L28; `x-nv-stx-step` and exact decimal arithmetic, PCFG §2 L46-L50; wire values and
+brokered resolvers, PCFG §2 L30-L31; unknown required descriptor features rejected, PCFG §2 L23) are specified
+in SEAM-17 §3.16.2-§3.16.4. EXT code consumes that engine and defines no descriptor type of its own; the SDK
+`#[config]` macro and `nv-stx-plugin pack` emit a descriptor in that profile (§3.4.1). `nv-stx-agent` serves and
+validates descriptors with zero plugins by linking `nv-stx-mgmt-api` (SEAM-17 §3.16.1; CPD §4 L167).
+
+#### 3.22.2 Apply engine (owned by SEAM-17)
+
+Partial-change semantics, template resolution, the validation order, durable desired generations and
+convergence reporting are SEAM-17 §3.16.6's. What this seam enforces: a worker or provider process receives
+only validated typed configuration pinned to a generation (worker start, §3.12; `CONFIG_APPLY`, §3.19.5), and
+requests and jobs pin the effective generation so no in-flight operation mixes two [ARCH] (MVP §15 L1061;
+PCFG §4 L93).
+
+#### 3.22.3 Secrets in configuration
+
+Secret settings are scoped references with write-only/redacted semantics; schemas never embed credentials or
+customer-specific defaults; secret contents never appear in defaults, GET values, previews, options, audit
+diffs or diagnostics [ARCH] (MKT §9 L316; ADMIN §5.1 L188; PCFG §5 L107). Resolution rules: §3.24.
+
+#### 3.22.4 Templates
+
+Tenant installation defaults are scope-neutral and cannot capture or distribute a namespace-owned secret
+handle, destination, object reference or customer resource across namespaces; such references resolve only
+in an authorised namespace selection or bucket binding [ARCH] (MKT §9 L320; PCFG §5 L103). Parent template
+changes never silently rewrite materialized child settings or creation-time encryption profiles [ARCH]
+(PCFG §4 L89; ADMIN §5 L178).
+
+#### 3.22.5 Callbacks
+
+[ARCH] Validation/choice callbacks have CPU/memory/time/output budgets and approved read capabilities, cannot
+mutate configuration, grant permissions, fetch arbitrary network resources or execute code through a schema
+reference (MKT §9 L318). They run only from a verified, system-admitted Rust release in a separate native
+preview worker under the prospective scope and sandbox, never compiling source or activating a binding as a
+side effect (PCFG §3 L81). A missing resolver returns an explicit unavailable result (PCFG §4 L93). Static
+inspection never invokes callbacks (PCFG §1 L15).
+
+The preview worker exchanges SEAM-17's `ConfigCallbackRequest`/`ConfigCallbackResponse`
+(`schemas/rpc/mgmt/v1/config-callback.proto`) over `nvwk/1` under SEAM-17's budgets:
+
+| Budget (SEAM-17 §3.16.7) [PROPOSED there] | Default |
+|---|---|
+| CPU time / wall time | 200 ms / 2 s |
+| Memory | 64 MiB |
+| Output | 256 KiB; `page_size` ≤ 200 options per page |
+| Concurrent callbacks per card | 4 |
+| Read capabilities (this seam's sandbox grant) [PROPOSED] | `catalog.list` within the target scope only; no `source.read`, no egress |
+
+[PROPOSED] Validation results returned by a callback are SEAM-17 results (field errors in
+`ConfigCallbackResponse`, surfaced as `validation_failed` with SEAM-20 `MGT_FIELD_INVALID`). This seam raises
+`EXT_CONFIG_CALLBACK_UNAVAILABLE` only for a broker-side failure of the preview worker (no admitted release on
+the card, spawn failure, crash, budget kill or deadline); the route surfaces it as kind `dependency_unavailable`
+with `detail_code = MGT_VALIDATION_UNAVAILABLE` (SEAM-17 §3.8), never as an accepted value. The preview worker runs
+in the storage extension host, or in the CP-023 process when the card has no data service, never in the agent; with
+neither present the route reports pending validation (SEAM-19 OD-DEP-17; ADMIN §1.1 L40).
+
+#### 3.22.6 Descriptor admission lint (SEAM-17 lint run as V9)
+
+[ARCH] Schemas and descriptions are untrusted even after signature verification; admission checks bounds,
+supported keywords, required extensions, default/example validity, recursion/reference limits, bounded
+patterns and safe presentation; `$ref` resolves only within the bundle or pinned platform schemas; no plugin
+JavaScript, HTML or executable expressions (PCFG §5 L111; MKT §9 L322). [PROPOSED] `PackageVerifier` step V9
+(§3.6) calls SEAM-17's descriptor lint in `nv-stx-mgmt-api::pcfg` (L1, which `nv-stx-package` may depend on,
+SEAM-01 §3.3) with the limits of SEAM-17 §3.16.8 and the numeric-token cap of OD-MGT-25; this seam defines no
+descriptor limits of its own.
+
+### 3.23 Plugin-change warning
+
+[ARCH] One rule applies to every plugin and provider: on update, replacement, reconfiguration, disable or
+removal nv-stx displays a warning; the actor owns the consequences; there is no compatibility guarantee
+(MVP §20 L1452). The console shows it and API/CLI clients receive the same structured warning; it adds no
+confirmation step (MVP §20 L1454). Exact text [ARCH] (MVP §20 L1456):
+
+> Changing, disabling or removing this plugin may make existing data, backups or plugin state unusable and may interrupt services. You are responsible for compatibility, migration and recovery. nv-stx does not preserve compatibility with the previous plugin or configuration.
+
+Wire shape: SEAM-17 §3.9 `Warning` with `code = plugin_change_compatibility`, `change` and `subject` (schema
+`schemas/openapi/components/warning.v1.json`); this seam decides when the warning is emitted [PROPOSED]. The
+values this seam supplies: `change` ∈ `update | replace | reconfigure | disable | remove`; `subject` = the changed
+system installation, tenant installation, provider selection or binding (its ID and release digest). SEAM-17's
+current sketch carries `refs: Vec<ResourceRef>`; adding `change`/`subject` and the component schema there is the
+paired SEAM-17 change.
+
+[ARCH] Do not implement historical dependency scans, automatic data/state conversion, checkpoint migration,
+legacy-reader or old-package retention, automatic rollback or history-based change/removal blockers (MVP §20
+L1458; MKT §9 L479; ADMIN §5 L180). Authority, isolation, runtime API/ABI admission, cancellation/fencing and
+buffer lifetimes still apply and missing/incompatible implementations are reported explicitly (MVP §20 L1460).
+[ARCH] Plugin changes return the existing informational warning without another confirmation step; operators own
+compatibility and availability consequences with no automatic migration or rollback and no promise that previous
+data or state stays usable; every CP package follows this one policy; the user instruction making every plugin
+change warning-only supersedes earlier compatibility machinery, while current authority, isolation, runtime
+admission and safe resource lifetimes remain requirements (ADMIN §3 L104; MVP §15 L1081; CPD §1 L57; CHECK
+§Preamble L25). [ARCH] Relocation reuses the existing repair/drain machinery; there is no plugin migration
+framework (MVP §6 L442).
+
+### 3.24 Egress, destinations and secret references (broker enforcement)
+
+[ARCH] Credential references resolve through the broker to a specific approved destination/account; broad
+tenant secrets never reach plugin code; network policy restricts destination and operation (MKT §14 L673).
+Secret values are write-only, bound to scope, purpose and approved destination/provider, honoured with
+generation/expiry/revocation in cached consumers (ADMIN §9.2 L284). Destinations are validated against grants,
+egress policy and secret references (ADMIN §9.2 L285). CP-001 restricts actual destinations including
+redirects (CPD §3 L97). EXT owns the enforcement; MGT owns the routes, MD the records (gap assignment).
+[PROPOSED] The same per-grant allowlist, redirect and credential rules govern every outbound connection made by a
+plugin worker or a product provider process: CP-001 HTTPS notification destinations, CP-006 OTLP export sinks
+(destination authentication, batching and retries outside request handlers [ARCH] CPD §3 L127), CP-005 backup
+destinations and approved Rust connectors to external AI/scanning services; SEAM-12 and SEAM-19 provide the
+mechanism (worker network namespace with loopback only, provider-unit firewall rules), EXT decides what is
+allowed. [PROPOSED] The destination itself is a SEAM-12 §3.5 `EgressGrant` (kind `EgressGrantId`, EXT 0x0049
+`xg`, shared with NET per SEAM-02 §3.2) that names the destination, plane, server identity, redirect policy,
+budget and expiry; EXT adds, per grant, the operation-level policy the broker enforces on each request. For a
+plugin connector the referenced grant has owner `Binding(BindingId)` and purpose E-13; product services use
+their own SEAM-12 purposes (E-10 CP-006 export, E-11 CP-005 backup, E-12 CP-001 notifications). A CP-005 backup
+destination is an `EgressGrant` with `owner = Provider("cp-005")`, purpose E-11, plus a `ConnectorEgressPolicy`
+(`namespace` = the source namespace, `path_prefix` = the repository root, `credential_mode = Injected`), both kept
+in the MD `0x0E` Destination record (§3.8; SEAM-24 §3.5.1, §3.9.2).
+
+```rust
+// crates/nv-stx-extension/src/broker/egress.rs   [PROPOSED]
+pub struct ConnectorEgressPolicy {
+    pub egress_grant: EgressGrantId,                // SEAM-12 §3.5; destination, plane, redirects, budget and
+                                                    // expiry come from that EgressGrant
+    pub namespace: NamespaceId,                     // scope the credential and policy are bound to
+    pub methods: MethodSet,                         // allowed HTTP methods
+    pub path_prefix: String,
+    pub account: Option<String>,                    // destination account/tenant identity in the request
+    pub credential: Option<SecretRef>,              // (scope, ref_id, version)
+    pub credential_mode: CredentialMode,            // Injected (default) | ScopedTokenToWorker
+    pub max_request_bytes: u64, pub max_response_bytes: u64, pub timeout_ms: u32,
+    pub generation: u64,                            // advances on every change; cached consumers honour it
+}
+```
+
+| Rule | Tag |
+|---|---|
+| Workers have no network interface; every outbound call is `egress_request` through the broker | [PROPOSED] (implements default-deny egress, MKT §5 L186) |
+| Connector egress is HTTPS only in v1, verified against the egress grant's `server_identity` | [PROPOSED] |
+| The broker resolves DNS itself, checks the resolved address with SEAM-12 `EgressPolicy::authorize`, and refuses loopback, link-local, metadata-service, management-plane and cluster-internal addresses unless the egress grant names them | [PROPOSED] (SSRF tests MKT §13 L663) |
+| Redirects are followed only when the target matches the same egress grant (its SEAM-12 `RedirectPolicy`) and the same `ConnectorEgressPolicy` | [ARCH] (CPD §3 L97) |
+| `Injected` mode: the broker adds the credential header; the worker never sees the secret | [PROPOSED] |
+| `ScopedTokenToWorker` only for references whose declared kind is a destination-scoped short-lived token; never root/KMS material | [PROPOSED] (OD-EXT-10) |
+| Namespace secrets cannot be promoted to system credentials; tenant-level callbacks cannot enumerate namespace resources | [ARCH] (ADMIN §9.2 L284; MKT §9 L320) |
+| Connector egress to external AI/scanning services is a disclosure to an admitted destination; object-read permission alone does not authorize egress | [ARCH] (FPC §4.2 L76; MKT §1 L21) |
+
+### 3.25 Entitlement and metering of plugin work
+
+[ARCH] Tenant installation owns entitlement; license expiry may stop new plugin work under an explicit
+contract but cannot revoke object keys, delete retained outputs or put a licensing dependency into core
+storage (MKT §13 L669). Plugin self-reported usage is advisory until corroborated by trusted broker/scheduler
+counters; tenant code cannot submit billable usage for another account (ADMIN §7 L233). [PROPOSED] The broker
+accounts each admitted invocation in an `nv-stx-billing::MeterCounterSet` keyed by `(namespace, bucket, binding
+principal, binding, binding_generation)` and increments meters `plugin.invocations` (0x0030), `plugin.cpu_ms`
+(0x0031), `plugin.output_bytes` (0x0032) and `plugin.egress_bytes` (0x0033). Sealed checkpoints are appended
+through the in-process CP-019 broker as `metering.evidence` (SEAM-25 §3.9-§3.10). The broker additionally exports
+the SEAM-18 §3.12 `nvstx_ext_*` metrics (`nvstx_ext_hook_duration_seconds`, `nvstx_ext_worker_rss_bytes`,
+`nvstx_ext_worker_pinned_bytes`, `nvstx_ext_copies_total`, `nvstx_ext_backlog_age_seconds`,
+`nvstx_ext_retries_total`, `nvstx_ext_cancellations_total`, `nvstx_ext_output_expansion_bytes_total`), and
+`emit_metric(approved_metric, value)` exports as `nvstx_plugin_<approved_name>{binding}`; both are observability
+only and never billing evidence (SEAM-18 §3.1, INV-TEL-25). [ARCH] Telemetry counts local
+worker/adaptor traffic that bypasses S3 ingress (MVP §18 L1315), and plugin administrator actions are audited
+events (MVP §16 L1091; formats SEAM-18).
+
+### 3.26 Development mode interactions
+
+[ARCH] Only the card-local privileged `nv-stxctl development enable` enables unsigned admission; the console
+API, tenant settings, plugin manifests, packages and `/dev/v1` cannot (MVP §3 L250; ADMIN §9.5 L332; DIST
+§2.1 L51). Development admission records `signature_status=not_required_development` and
+`provenance_status=unverified` with actual source/build identifiers and digests (PDE §3 L62). Configuration
+previews, callbacks and deferred applies bind the current mode epoch (PCFG §3 L58). On disable, unsigned
+executable states lose eligibility (PDE §3 L68). [PROPOSED] Every `VerifiedRelease`, installation generation
+and worker session created under development records the `development_epoch` (SEAM-19 OD-DEP-12 name; the
+architecture's "mode epoch"); an epoch change terminates those workers,
+marks those installations `Failed(mode-epoch-stale)` and requires production re-verification.
+
+### 3.27 Backup and restore of extension state
+
+[ARCH] Backups include private bindings, package/provider references, checkpoints, processing receipts,
+source lineage and stored schema identifiers; restore preserves owner-disabled state and applies current
+revocation/security floors before execution; unavailable or revoked processing stays suspended and is never
+replaced by unverified code; the operator supplies plugin artifacts; the framework does not archive obsolete
+plugins (MVP §14 L999; CPD §6 L265; MKT §16 L718). Restoring an old installation approval or receipt must not
+revive revoked execution, cancelled output authority or obsolete source access (CONF §14 L567). The backup
+manifest format is SEAM-24's; [PROPOSED] EXT supplies the list of families (§3.8) and the restore rule
+"bindings restore with `effective_state = Suspended(restored)` until current admission, revocation floors and
+artifact availability pass; desired state is preserved".
+
+### 3.28 Zero-plugin host behaviour
+
+[ARCH] With zero plugins the host authenticates a node administrator, serves its API, verifies packages under
+the active policy and configures/starts admitted providers; it needs no CP-018/019/021/022/023, TiKV,
+data XFS, RDMA, marketplace or customer disks (ADMIN §1.1 L21; MVP §20 L1418). An empty node is healthy for
+management and S3/storage readiness is false; known uninstalled functions return `feature_not_installed`,
+configured functions with missing dependencies `provider_unavailable` or `dependency_unavailable` (ADMIN §1.1
+L42). Static schema inspection and structural validation work before provider activation; dynamic options
+needing absent providers report unavailable (ADMIN §1.1 L40). [PROPOSED] In the empty host the extension
+runtime is not linked (agent) and no worker, broker or job coordinator exists; `GET /v1/capabilities`
+reports the package lifecycle (`plugin-lifecycle`: list, upload, verify, install, configure, remove) as
+available and plugin execution (`plugin-execution`) as `unavailable` with reason `no data service`, using the
+COV feature states (COV §3 L75), rather than ready. [ARCH] Removing CP-023 or any other plugin never removes the
+management API, node authentication, generic system-package configuration or plugin lifecycle needed to
+reinstall it (MVP §1 L14, L28; ADMIN §1 L17). [ARCH] Build order: first prove the real zero-plugin host,
+authenticated API and package installation/restart loop, then install a minimal real storage foundation
+(persistence, TiKV/PD, S3, authorization, placement, product administration) before relying on object-plugin
+results; first-party plugins receive no hidden database or filesystem privileges (MVP §20 L1530). [ARCH] Tests
+cover a physically empty plugin directory, signed installation through the running host API, installation-journal
+restart recovery, removal of the last provider and metadata-provider failure while host management stays usable;
+no test injects hidden default providers, and no hidden default plugin or remote marketplace boot dependency
+exists (COV §3 L91; COV §2 L61).
+
+### 3.29 Sequences
+
+PUT with a metadata gate at the LB, streaming inspection and a final gate at storage, then an async job:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as S3 client
+    participant L as nv-stx-lb (gate)
+    participant WL as worker (lb card)
+    participant S as nv-stx-storage (kernel + broker)
+    participant W as worker (storage card)
+    participant M as CP-019
+    C->>L: PUT headers (TLS, SigV4 verified by CP-021)
+    L->>L: plan(bucket, PipelineGeneration) — empty plan => skip all hooks
+    L->>WL: INVOKE put.admit (metadata only, 50 ms)
+    WL-->>L: Decision CONTINUE
+    L->>S: SEAM-08 request + HookCorrelation{put.admit AdmissionReceipt}
+    S->>S: verify_admission (generation current, bound to commit_id)
+    C->>L: body windows
+    L->>S: windows (SEAM-09)
+    S->>W: INVOKE_EVENT/DATA put.inspect windows (granted only)
+    S->>S: transform + protect + stage (SEAM-05 W3-W4)
+    S->>W: INVOKE object.validate (exact candidate)
+    W-->>S: CoverageReport ALLOW
+    S->>S: broker mints ProcessingReceipt (authorship = session)
+    S->>W: INVOKE object.pre-publish
+    W-->>S: PrePublish (namespaced metadata proposal)
+    S->>M: publication txn: G1..G13 incl. G5 pipeline valid, G6 receipts (no plugin call inside)
+    M-->>S: committed + outbox object.committed
+    S-->>L: success (profile validate-before-publication)
+    L-->>C: 200
+    S->>M: JobCoordinator: read outbox, insert Job + advance consumer (one txn)
+    S->>W: INVOKE object.committed (job lease, fence)
+```
+
+Install, bind, activate, disable with drain:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SA as Superadmin / tenant admin
+    participant A as nv-stx-agent (host)
+    participant H as ExtensionHost (storage)
+    participant O as Bucket owner
+    participant M as CP-019
+    SA->>A: upload package (resumable) -> SEAM-19 steps 1-15 (V8-V12 in step 8) -> Staged
+    SA->>H: POST tenant installation (pinned digest, ceilings) + warning
+    H->>M: TenantInstallation gen 1 (no bucket activated)
+    O->>H: POST binding (installation, digest, subscriptions, selectors, output grant)
+    H->>H: validate bundle atomically, DAG, ceilings, config (SEAM-17 PCFG engine)
+    H->>M: PluginBinding gen 1 desired=enabled; bucket PipelineGeneration+1
+    H-->>O: effective Pending -> Active when executors ready
+    O->>H: PATCH desired=disabled, disable_mode=drain, If-Match gen 1
+    H->>M: PluginBinding gen 2 (Draining); PipelineGeneration+1; no new dispatch
+    H->>H: drain recorded gen-1 jobs; fence remaining; leases expire
+    H->>M: effective Disabled; retained outputs, receipts, quarantine state unchanged
+```
+
+### 3.30 Defaults and limits
+
+All numbers are proposed engineering defaults to be measured in M0 on the BF3 (OD-EXT-14); none is an
+achieved benchmark [ARCH framing] (MVP §1).
+
+| Item | Default | Bound | Tag |
+|---|---|---|---|
+| Plan cache entries per service instance | 4,096 | - | [PROPOSED] |
+| `put.admit`/`get.admit`/`get.prepare`/`mutation.admit` deadline | 50 ms | ≤ 1 s | [PROPOSED] |
+| `head.admit`/`list.admit` deadline | 20 ms | ≤ 200 ms | [PROPOSED] |
+| `put.inspect`/`get.inspect` window | 1 MiB | 64 KiB..8 MiB | [PROPOSED] |
+| `object.validate` synchronous deadline | 30 s | larger work uses quarantine/jobs [ARCH] (MKT §6 L199) | [PROPOSED] |
+| `object.pre-publish` deadline | 2 s | ≤ 10 s | [PROPOSED] |
+| Worker RPC control body / data frame | 64 KiB / 1 MiB | hard 1 MiB | [PROPOSED] |
+| Worker memory / CPU / pids / fds / scratch | 256 MiB / 1 CPU / 32 / 64 / 64 MiB | ceilings from SEAM-21 | [PROPOSED] |
+| Warm workers / idle TTL | ≤ 2 warm per release digest (`max_warm_per_release`) and ≤ `warm_workers` pool-wide (dev preset: 2 warm, `max_workers` 8, 256 MiB each) / 60 s (`warm_idle_ttl_s`) | owned by SEAM-21 §3.18 `WorkerPoolSpec` and SEAM-19 §3.8 `WorkerPoolBudget` (not this seam) | as owned there |
+| Cancellation grace | 2 s | ≤ 10 s | [PROPOSED] |
+| Job lease / heartbeat / takeover skew | 60 s / 15 s / 5 s | lease ≤ 15 min | [PROPOSED] |
+| Job retries / backoff | SEAM-20 §3.12 profile `ext.job` (initial 1 s, cap 15 min, 8 attempts, full jitter, then dead letter); per-binding overrides within SEAM-19 bounds | changes go through SEAM-20's change protocol | owned by SEAM-20 §3.12 (not this seam) |
+| Hop count / fan-out / output ratio / DAG depth | 4 / 16 / 8 / 8 | - | [PROPOSED]; example ratio 8 and concurrency 4 [ARCH] (MKT §9 L379) |
+| Binding state value / checkpoint progress / log record | 64 KiB / 4 KiB / 4 KiB | - | [PROPOSED] (value bound shared with SEAM-03) |
+| Metadata projection | 8 KiB, 64 entries | - | [PROPOSED] |
+| Package size / files / single file | 2 GiB / 4,096 / 1 GiB | staging budget (SEAM-19) | [PROPOSED] |
+| Descriptor size / fields / depth | 256 KiB / 512 / 16 | `$ref` resolutions 1,024; string `maxLength` 65,536; numeric token 64 characters | owned by SEAM-17 §3.16.8 and OD-MGT-25 (not this seam) |
+| Callback CPU / wall / memory / output | 200 ms / 2 s / 64 MiB / 256 KiB | `page_size` ≤ 200; 4 concurrent per card | owned by SEAM-17 §3.16.7 (not this seam) |
+| Lineage sources per artifact | 64 | - | [PROPOSED] |
+| Bindings per bucket / subscriptions per binding | 32 / 32 | - | [PROPOSED] |
+
+### 3.31 Further architecture rules bound to this seam (coverage register)
+
+This section collects architecture statements that constrain the extension contract but are not restated in
+§3.1-§3.30. Each row is normative for EXT code; where a neighbour owns the mechanism it is named. Rows marked
+[ARCH] quote the cited line; [PROPOSED] rows are this seam's engineering choice.
+
+#### 3.31.1 Kernel boundary, zero-plugin host and build order
+
+| Rule | Tag |
+|---|---|
+| The kernel owns namespace/service authority, scoped capabilities, transaction/publication coordination, mandatory protection guards, fencing and buffer/resource lifetimes; protocol adapters, policy evaluation, storage/metadata backends, data-processing providers and operational orchestration are separately testable, signed product plugins; tenant processing plugins use a restricted broker while qualified product plugins form part of the trusted implementation | [ARCH] (MVP §1 L12) |
+| Product behaviour of MVP §§5-19 is implemented by the plugins/providers of the §20 ownership table; the kernel keeps no duplicate implementation. Algorithm implementations stay in packages/providers; the kernel retains current authority, publication, protection, reachability and buffer/resource lifetime enforcement | [ARCH] (MVP §20 L1412; CPD §7 L296) |
+| Internal safety-critical algorithms expose scoped proposals and inspected outcomes, never public raw database, filesystem or DMA authority; internal storage, crypto and transfer algorithms have typed provider APIs plus public configuration/status, never arbitrary memory, disk or database operations for tenants; internal health, scheduling, compaction and repair loops run through versioned provider contracts observable through resources, without a public action per internal step | [ARCH] (MVP §4 L318; ADMIN §9 L265; ADMIN §9.4 L324) |
+| An internal algorithm is covered by a typed interface plus a public operation/status resource and is never made callable with raw privileged arguments; there is no public arbitrary publish or receipt-creation API; read/write placement, durable publication, required receipt creation, current epochs, private keys, filesystem paths and RDMA memory authority stay behind kernel/provider contracts | [ARCH] (COV §3 L73; COV §2 L42; COV §1 L25) |
+| Providers propose operations through the §20 APIs; a shared pool never authorizes access to another namespace's allocation; the trusted persistence provider confines operations to namespace allocation handles and tenant workers get neither raw block access nor pool-root authority | [ARCH] (MVP §5 L353, L359) |
+| With zero plugins the built-in host starts securely, supplies API/CLI discovery and node administration, lists/uploads/verifies/installs/configures plugins and exposes status/logs/recovery without any CP provider; it owns transport, restricted node authentication, discovery and system-package lifecycle even with no providers installed | [ARCH] (MVP §1 L14; ADMIN §1 L17) |
+| A core authentication broker dispatches additional mechanisms to admitted `AuthenticationProvider` plugins; the kernel keeps built-in local users and credential verification, node recovery, the authentication broker and session issuance, immutable identity mapping and current scope/generation guards; external identity verification, federation and factors are `AuthenticationProvider` plugins | [ARCH] (MVP §1 L18; MVP §20 L1467; MKT §1 L33; CPD §1 L41); M1 foundation is the built-in `LocalAccountAuthenticator`, the provider interface with a reference provider, host-owned brokerage and approved realm configuration, with no new CP identifier [ARCH] (FPC §2 L32) |
+| The empty host has physically no installed package: no dummy modules and no automatic provider installation; runtime libraries are not hidden plugins | [ARCH] (MKT §1 L27; COV §3 L77) |
+| Native providers execute outside the built-in host management process so their failure does not remove its API | [ARCH] (COV §3 L83) |
+| Framework prerequisites, not additional plugins: versioned hook contexts and one generated Rust SDK; tenant installation, immutable binding generations, capability grants, pooled resource admission and isolated executor contexts; transactional outbox, durable jobs, leases, cancellation fencing, checkpoints, bounded retries and replay; scoped readers, staged writers, stable cursors and mutation APIs that recheck authority; core receipts, release state, lineage, destination authorization, audit and plugin metrics; versioned public developer interfaces that the CLI and thin MCP adapter call | [ARCH] (CPD §2 L69-L76) |
+| Data flow: S3 HTTPS or cuObject control → core authentication and object engine → scoped broker and sandboxed validator; payloads move through trusted buffers and DOCA/NIXL/cuObject adapters into raw or transformed records with durable publication → namespace-private transactional outbox → durable job coordinator → broker → CPU/GPU workers → validated derived output published back through the engine | [ARCH] (MKT §3 L101) |
+| Independent and first-party authors use the same source, SDK, documented developer API, CLI and thin MCP adapter; PDE is normative for the PDK | [ARCH] (MKT intro L11) |
+| Internal algorithms use versioned provider contracts and qualification artifacts rather than management CRUD | [ARCH] (COV §11 L251; CONF preamble L11) |
+| Enrollment, external integrations and provider activation remain explicit actions | [ARCH] (MVP §3 L185) |
+| Recovery can reinstall an operator-supplied admitted management provider (`/v1/recovery`), without duplicating tenant/business state or overriding quorum; operator responsibility for data/state compatibility still applies | [ARCH] (ADMIN §9.4 L322; MVP §15 L1029) |
+| Plugin delivery and configuration use the normal recovered core channel, never an alternative SSH installer | [ARCH] (ADMIN §9.5 L342) |
+| Core S3 operations and mandatory safety checks continue without optional bucket bindings; hardened retention and full CP-018 integration are production additions whose kernel enforcement is independent of bucket plugin activation | [ARCH] (MVP §7 L530, L517) |
+| Package boundaries are not process boundaries; the scoped broker and isolated workers interact with storage services only through proposals and scoped object operations | [ARCH] (MVP §4 L302; MVP §3 L103) |
+| The object engine is a small Rust kernel plus qualified protocol, policy, metadata and data-path providers; it owns final S3 publication and mandatory guards and has no tenant `dlopen` hooks. The kernel validates product providers' scoped results and enforces the final state transition; packaging alone does not make their answers trustworthy | [ARCH] (MKT §3 L114; MKT §1 L35) |
+| Tenant bucket plugins may request permitted work or further restrict an operation, never replace kernel/provider authorities or grant access the product denied; a "core check" is a kernel-controlled decision that may use qualified providers, not a requirement to put all algorithms in one executable | [ARCH] (MKT §1 L35; MKT §3 L72) |
+
+#### 3.31.2 Provider responsibilities by CP workstream
+
+CP-001..CP-023 are 23 stable identifiers for required first-party deliverables, one package/provider crate
+each; they are not a requirement to build every marketplace package before release [ARCH] (CPD intro L5).
+CP-005, CP-006 and CP-009..CP-023 are privileged product-provider modules [ARCH] (CPD §1 L53); CP-001..CP-022
+are the original required definitions and CP-023 was added by the administrative API decision [ARCH] (CHECK
+§Local Anchor Table L196). Product providers are replaced only by compiled, signed, vetted releases admitted for
+the selected profile; tenant administrators and bucket owners select permitted configuration without code-admission
+authority; a module need not be a separate process, and a qualified trusted process may serve several namespaces
+through enforced request contexts [ARCH] (CPD §4 L145). In nv-stx-storage the small object kernel coordinates
+publication, protection and scoped capabilities while qualified product plugins implement transforms, XFS,
+metadata access, placement and repair [ARCH] (MVP §3 L163).
+
+| Provider | Implements | Kernel retains | Source |
+|---|---|---|---|
+| CP-001..CP-004 (bucket plugins) | Notifications, snapshot inventory, large jobs, lifecycle evaluation; delivered M1/M2 through the core framework with the same advertised S3/product contracts; lifecycle rules, notification delivery and inventory/bulk-job orchestration live here, not in the S3 adapter or kernel | Canonical bucket configuration, stable scoped cursors, job fences, guarded object mutations | [ARCH] (MVP §20 L1479; MVP §7 L516, L530) |
+| CP-001 | Event delivery from committed outbox records, bucket-selected event classes and prefix filters, CloudEvents serialization, retries, checkpoints, dead letters; internal contract: scoped outbox enumeration, delivery lease/checkpoint, bounded send and acknowledgement; external API via `N/destinations`, `N/delivery-policies`, replay through `N/jobs`; M1 initial connector, M2 complete | Outbox records, consumer fence | [ARCH] (CPD §3 L97; COV §4 L101) |
+| CP-002 | Bounded-lifetime snapshot inventory job over a core-issued scoped cursor and CP-019 snapshot semantics; JSON Lines output to a granted same-namespace bucket/prefix; internal contract: snapshot/read-timestamp lease, stable cursor, scoped output writer, checkpoint and release | Snapshot lease, safe point | [ARCH] (MVP §7 L520; CPD §3 L103; COV §4 L102) |
+| CP-003 | Resumable job API for millions of operations over shared job/lease primitives and canonical per-object mutations (not AWS Batch Operations); bounded parallelism, per-object outcomes with retry/indeterminate results; reprocessing needs an installed, enabled target binding and a recorded processing revision. Standard `DeleteObjects` works without any job binding | Per-object guards, conditional generation, fenced result publication | [ARCH] (MVP §7 L522; CPD §3 L109; COV §4 L103) |
+| CP-004 | Rule evaluation and bounded candidate proposals; initial actions object/noncurrent-version expiry and incomplete-multipart cleanup, only those in the S3 compatibility manifest | Current eligibility, trusted time, retention and legal-hold checks; guarded canonical mutation; every deletion path checks current protection through the retention concurrency protocol and every entry point, bulk jobs included, obeys lock/fence checks | [ARCH] (CPD §3 L115; COV §4 L104; MVP §7 L550, L568) |
+| CP-005 (product-service, process) | Backup scheduling, snapshot/change traversal, destination transfer/format adapters, restore planning; constructs evidence for the ordered recovery barrier | Source pins, accepted protection/checkpoint state, RPO behaviour, restoration authority, recovery fencing; a notification or arbitrary worker receipt is never proof of recoverability; required protection and audit obligations persist independently of bucket plugins and checkpoint advancement needs kernel acceptance. Destination, stream, RPO target (≤ 5 s asynchronous, optional synchronous profile), third-party S3 qualification and restore exercises are SEAM-24 content | [ARCH] (MVP §14 L997, L1001-L1011; MVP §20 L1475; COV §4 L105; MKT §9 L430) |
+| CP-006, CP-020 (product-service, process) | Export, formatting, reports, alert delivery; rack aggregation, baseline snapshots, producer assignment and reliable/UDP publication. CP-020 runs on each nv-stx-lb node, collects its rack's producers, publishes 30 Hz UDP traffic directly to console/CLI clients and takes over shards on failure, with an isolated budget alongside S3 roles. Neither is a bucket-owner toggle | Mandatory audit creation and the protected audit spool; a best-effort metrics transport cannot acknowledge audit retention; export outages cannot disable evidence collection; source callbacks and queue admission stay bounded and no tenant code runs in I/O completion threads | [ARCH] (MVP §16 L1085; MVP §3 L172; CPD §3 L127, L129) |
+| CP-007, CP-008 (bucket plugins) | Multi-hook validation reference (`put.admit`, bounded inspection, `object.pre-publish`, committed handler; config fixtures with enum, bounds, increments and scoped choices) and derived-output reference (deterministic JSON summary into an explicitly granted prefix, excluding its own outputs, bounded fan-out) | Generic receipt/release/lineage contracts; no mandatory customer content rule; CP-008 duplicate events converge, cancellation fences publication and source permission changes cannot be bypassed through the derived object (prototype M1, qualified M2) | [ARCH] (MVP §20 L1480; CPD §3 L133, L139, L141; COV §4 L107-L108) |
+| CP-009, CP-010, CP-011 | §3.20.1; CP-009 streams bounded chunks and proposes same-domain reuse with versioned algorithms, checked during ordinary admission, otherwise a fresh record, with no historical scan or migration | Namespace/domain, protection and key-use constraints; receipts cannot replace these guards; the kernel decides who may receive data and keys, and CP-011 is a privileged implementation, never a tenant worker crypto hook | [ARCH] (MVP §9 L594; CPD §4 L149, L151) |
+| CP-014 | XFS persistence and baseline record framing through `EncodedStore`; raw records need no transform provider | Qualified XFS filesystems, journals and allocators may be shared, but raw paths and devices are never delegated to tenant code | [ARCH] (CPD §4 L154) |
+| CP-012 | EC encode/decode | The meaning of an acknowledged protected write, protection count/domain constraints, topology generations and durability receipts at publication and replacement; provider failure never falls back to a weaker protection profile | [ARCH] (MVP §11 L756) |
+| CP-013 | Placement/pool/tiering and request scoring from locality, rack and load hints, through a qualified in-process policy interface with no tenant-worker RPC per routing decision | Restricts candidates to authorised healthy workers with the required bindings/provider versions and transport capabilities, then validates the plan; plugin latency/backlog may influence cost but never overrides eligibility or forces sticky sessions; allocation, replica creation, EC encoding, compaction migration, rebalance and repair use topology tags and verify the protection policy before committing authoritative placement, and a tag correction triggers re-evaluation and protected migration | [ARCH] (MVP §12 L818; MVP §11 L808, L810) |
+| CP-015 | The transport selected by the routing decision; trusted device contexts and CP-011/CP-012 accelerators without per-chunk RPC | Registered-buffer lifetimes (SEAM-09) | [ARCH] (MVP §12 L818; CPD §4 L165) |
+| CP-016 | Scrub, repair and rebalance planning through the same scoped placement/persistence interfaces as normal operation; bounded work discovery and proposals; cancel only where the state machine allows | Current protection and source pins, guarded replacement/publication; API cancellation never drops the last valid copy or reclaims a live buffer early. Scrub repairs before redundancy is exhausted, prioritising under-protected metadata and widely shared dedup chunks; rebuild runs as resumable tasks; existing objects keep recorded locations while bounded rebalance stays inside approved failure domains; maintenance policies/jobs (API-B23) offer plan/start/progress/pause/resume/cancel | [ARCH] (MVP §17 L1199, L1204; MVP §11 L812; MVP §12 L973; COV §4 L116; COV §2 L55; ADMIN §9.3 L299) |
+| CP-017 | Traversal, compaction and reclamation planning; proposals name exact generations and grant no deletion authority | Reachability, retention, pins; removing a bucket lifecycle binding never disables safe abandoned-staging recovery | [ARCH] (MVP §10 L746) |
+| CP-018 | Windows descriptor interpretation, inheritance evaluation, SID/identity mapping; large inherited changes through descriptor generations and durable propagation jobs (on the §3.18 job records) | Validates the typed decision's bindings (principal, action, namespace/object, source-dependency set, policy generation) and revocation/fencing at use; tenant plugins can never substitute an allow | [ARCH] (MVP §13 L977, L989) |
+| CP-019 | Trusted metadata broker: transactions, indexes, scans, jobs, backup/restore; owns MVCC safe points and shared read leases; the metadata-provider contract includes snapshot/read-timestamp leases and TiKV safe-point coordination | No tenant or bucket plugin receives raw database authority | [ARCH] (MKT §3 L86; CHECK §Amendments Applied L93-L94) |
+| CP-021 | S3 HTTP/XML/SigV4 and compatibility adapter translating only verified requests into canonical operations; parsing and response formatting are replaceable product code; retains SigV4 | Authorization, operation identity, mutation guards, durability acknowledgements; authentication providers cannot issue roles/grants or override host routes | [ARCH] (MVP §7 L504; COV §2 L35) |
+| CP-022 | KMS crypto, external-service and hardware adapters, deployed only for selected key-using features | Key-release policy; adapters never create release policy or expose root material to storage plugins | [ARCH] (MVP §20 L1483, L1501) |
+| CP-023 (product-service, process) | Product/tenant administration and billing/metering (effective-dated plans and rate versions, usage reconciliation, invoices, credits, payment references, exports) through existing authority and metadata contracts | Management transport, node authentication, generic system-package configuration and plugin lifecycle, which stay in the built-in host | [ARCH] (MVP §1 L28; MVP §15 L1065) |
+| OCR, vector/text indexing, model processing (later packages, same SDK) | Processing algorithms | Private source access, destination grants, current authorization, immutable output publication | [ARCH] (MVP §20 L1481) |
+| Required MVP indexes vs plugin indexes | Required indexes update transactionally with visibility; optional extraction/text/vector plugin indexes are eventually consistent and expose an indexing watermark | Asynchronous indexes never authorize access | [ARCH] (MVP §7 L524; MKT §6 L208) |
+
+#### 3.31.3 Roles, lifecycle resources and management semantics (routes owned by SEAM-17)
+
+| Rule | Tag |
+|---|---|
+| Superadmin scope: register/admit/install/configure/update/revoke/remove system packages and providers; tenant administrator: install/pin/update/configure/revoke/remove approved tenant packages, users, roles, memberships and budgets; user/bucket owner: bucket policies and installed plugin bindings, enable/disable/reorder hooks, select admitted optional transforms or `none`, bucket limits within owner/tenant ceilings | [ARCH] (ADMIN §2 L80-L82; MVP §15 L1042-L1043) |
+| Package availability, installations and activation are separate resources: a package can be available but uninstalled, installed but inactive, selected with `none`, or configured but failing; listing never activates anything | [ARCH] (ADMIN §5 L158) |
+| Catalogue `GET /v1/plugin-catalog`, `/{package_id}`, `/{package_id}/releases`, `/releases/{release_id}` show approved packages within entitlement; private details stay scoped. `POST /v1/system/plugin-packages` (superadmin: register, verify signed digests, declare allowed scopes, admit privileged native providers; on the console authority also import an exact release/digest from a configured registry); tenant administrators upload/register private restricted packages under `/v1/tenants/{tenant_id}/plugin-packages` within platform admission policy | [ARCH] (ADMIN §5 L162-L163; ADMIN §5.2 L198) |
+| System installations `/v1/system/plugin-installations[/{installation_id}]`; tenant installations `/v1/tenants/{tenant_id}/plugin-installations[/{installation_id}]` with capability/resource/egress ceilings and namespace coverage; namespace `/plugin-policy` and `/provider-selections` narrow installations and select admitted configurable providers without loading privileged code; bucket bindings `/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings[/{binding_id}]` select pinned releases, hooks, desired state, order and budgets within parent ceilings | [ARCH] (ADMIN §5 L164-L167; MKT §9 L290-L293) |
+| Schema routes per catalogue release (`/config-schema`, `/capabilities`, `/hooks`) and per item (`/config-schema`, GET/PATCH `/config`, `POST /config-options/{field_id}/queries`, `/validate`); installations and bindings expose `/status`, `/health`, `/metrics`, `/events`, `/jobs` (desired/effective versions, generation, admission, hook inventory, actual placement/transport, bounded diagnostics, no secrets) and `/jobs`, `/revoke` actions with explicit drain/cancel and an operation ID for long work | [ARCH] (ADMIN §5 L168-L170) |
+| Inventory entries carry package/release IDs and digest, publisher, trust/execution class, scope, API/ABI versions, signature/admission result, configuration schema, capabilities/hooks, licence/entitlement, installation scope, desired/effective version, status/reason, caller-visible bindings, limits, resource use and permitted actions; installed catalogue metadata stays separate from runtime state and never becomes a historical dependency scan | [ARCH] (ADMIN §5 L174; MVP §15 L1051) |
+| The common list/detail projection carries resource/scope IDs, package and installation/binding IDs, selected version/digest and permitted releases, extension class, approved/requested/effective permissions and hooks, schemas and redacted configuration, capabilities, desired/effective state with reason and observed generation, health, limits/usage, job summaries, trust/revocation status, timestamps, ETag and permitted actions | [ARCH] (MKT §9 L300) |
+| Tenant code cannot call the system installation surface through a binding; upload or registration creates no installation or activation by itself | [ARCH] (MKT §9 L290, L296) |
+| The validation preview resolves current dependencies, destinations, placement, limits, security profile and changed rights without historical compatibility scans or customer-data reads unless explicitly authorised; it is not an approval step and carries the existing warning | [ARCH] (MKT §9 L304) |
+| Management shows installed providers separately from active bucket pipelines, including explicit `none`, source-record decoding requirements and actual encryption coverage; an unused transform or data-KMS service is not unhealthy; a missing selected provider is an error; installed-but-unselected optional transforms are reported distinctly from failed selected providers using feature states `planned`, `implemented-unqualified`, `qualified`, `disabled`, `unavailable`, `failed` | [ARCH] (MVP §15 L1027; COV §3 L75) |
+| Authorised reapplication of earlier settings cannot weaken active retention or revive fenced ownership; it is a new change, not a rollback | [ARCH] (MVP §15 L1027) |
+| `GET /v1/capabilities` returns caller-visible features, admitted provider types and feature states and is not permission to invoke them | [ARCH] (ADMIN §3 L95) |
+| `N/jobs` (detail, progress, checkpoints, results, cancel/retry/replay) and `N/schedules` (timezone, trigger state) apply current authority, idempotency and parent limits before effects and list partial failures and resumable position; processing routes `GET N/objects/{object_ref}/processing`, `POST .../processing/dispositions`, `/representations` and `/lineage` cannot fabricate a successful scan or remove retention; `GET/POST N/objects/{object_ref}/representations` and `GET .../representations/{representation_id}` return authorised state, lineage, freshness, output metadata and an access descriptor, rechecking object and source-lineage authority on every request | [ARCH] (ADMIN §9.2 L286-L287; MKT §9 L344) |
+| A deployment job freezes the exact artifact digest, target device IDs, allowed action/configuration and desired generation; the local package API accepts the same offline signed bundle over authenticated CLI/API without fabricating a console registration or bypassing trust | [ARCH] (ADMIN §1.3 L66, L74) |
+| Card deployment (console to nv-stx-agent), tenant installation and bucket activation are distinct operations; with console registration and physical artifact placement they are four separate steps; unregistering removes only the management relationship and console loss or plugin removal never resets a card to unclaimed | [ARCH] (MKT intro L17; CPD intro L17; FPC intro L9; DIST §3 L96) |
+| Plugin artifacts use the package/installation APIs, never the core-upgrade operation; the default pipeline is crate/workspace → build/test (production signs) → registry → console download, verification and bounded cache → authenticated per-card transfer through built-in core APIs → independent card verification and staging → authorised installation/activation → tenant installation and bucket bindings | [ARCH] (DIST §2.2 L71; DIST §4 L107) |
+| A registered publisher's submission is a candidate public release with no customer access; local/private development needs no public registration; tenant approval yields a pinned release with a capability ceiling; a bucket owner's enable yields a versioned desired state and a narrowed grant; an admitted plugin identity executes only its current capability; revoking a compromised package suspends it with an explicit reason and never widens access | [ARCH] (MKT §4 L143-L153) |
+| Package lifecycle order: author build → admitted builder compiles and signs → distribution → card registration → console download/verify/deploy → card verify and stage → enterprise admission → tenant installs a pinned release, inactive → bucket owner enables → scoped execution → update/drain/disable/revoke/uninstall; public publication never admits privileged providers or installs code; privileged providers and confidential profiles need separate qualification; published catalogue entries grant no runtime privileges | [ARCH] (MKT §13 L640, L648, L659; COV §7 L195) |
+| Concurrent gateways, uploads and jobs cannot spend the same capacity twice; claim, complete, abort, timeout and recovery are idempotent accounting transitions; a stale worker cannot spend a grant after it is revoked or reassigned | [ARCH] (ADMIN §6 L214) |
+| Billing plan entitlements are separate from resource authorization; a plan change reconciles grants explicitly and never broadens plugin privileges | [ARCH] (ADMIN §7 L235) |
+| Namespace `/jobs`, `/backups`, `/restores` and `/writer-locks` follow their state machines; no cancellation invents successful durability or releases retained protection | [ARCH] (ADMIN §4 L151) |
+
+#### 3.31.4 Hook-path rules (positions in SEAM-05)
+
+| Rule | Tag |
+|---|---|
+| The four execution paths (metadata decisions without the body; admission validation before publication or by quarantine; asynchronous processing after commit; derived representations as separately identified views or materialized objects) compose and are not exclusive plugin categories | [ARCH] (MKT §1 L39-L44) |
+| PUT: authenticate, bind namespace/bucket, enforce base ACL/lock rules and select the binding generation; receive into core-owned bounded buffers where inspectors see only granted windows and unverified bytes stay non-public; the core rechecks binding authority, receipt validity, namespace security, writer fencing, the conditional request and durability receipts, then atomically publishes version/head, processing state and outbox records; S3 success follows only the selected profile and plugin success is never a durability acknowledgement | [ARCH] (MKT §6 L230-L235) |
+| Every write resolves the destination's configured optional transforms and creation-time encryption profile, including `none`; only installed and selected transforms run | [ARCH] (MVP §9 L590, L594) |
+| Read: authenticate and authorize, resolve version/manifest and processing-release state, finish enabled `get.admit` and `get.prepare` before usable transfer authority; GET follows manifests without CP-009; a missing decoder/provider for an existing record fails explicitly, never as raw data | [ARCH] (MVP §9 L605) |
+| Readiness guards apply before usable transfer authority; lock, namespace, integrity and selected-pipeline checks stay mandatory with every bucket plugin disabled | [ARCH] (MKT §6 L247) |
+| Only trusted services and isolated workers currently authorized for the selected namespace inspect its requests, query its metadata, transform its bytes or own its active RDMA capabilities | [ARCH] (MVP §12 L872) |
+| A transformed output range generally cannot map to the source range; event delivery is at least once and unordered; cuObject separates the HTTP control path from the RDMA payload path, so policy runs before payload transfer is authorised and large bodies stay out of plugin control RPCs; NIXL backend plugins are privileged transport code, never a tenant-extension interface | [ARCH] (MKT §2 L59-L64) |
+| Asynchronous observers never enter PUT durability; an explicitly enabled synchronous validator has its declared deadline and failure policy; arbitrary customer functions never execute in the storage workers and pipeline availability is never part of PUT durability | [ARCH] (FUTURE-FEATURES.md §FF-004 L78; AI-DATA-FACTORY-FEATURE-GAPS.md §3.4 L91) |
+| Typical hook sets: validators and scanners use `put.inspect`, `object.validate`, `job.requested` and optionally `get.admit`; other candidate packages use `put.admit`, `object.pre-publish`, `object.committed`, `object.deleted`, `get.represent`, ACL/delete/retention events and schedules | [ARCH] (MKT §15 L694) |
+| Product ACL/delete/retention events keep the versioned nv-stx event schema where standard S3 notifications cannot represent them | [ARCH] (COV §6 L166) |
+
+#### 3.31.5 Transform, codec and key-provider rules (supplements §3.20.1)
+
+| Rule | Tag |
+|---|---|
+| Encryption, compression and deduplication are each independently selectable, including all three absent; deduplication stays inside its authorised domain; compression benefit is measured | [ARCH] (MVP §1 L47) |
+| CP-009..CP-011 act only when installed and selected by authorised configuration and may all be absent; explicit `none` bypasses them; installation never selects them for all buckets | [ARCH] (CPD §1 L55; MKT §9 L427) |
+| CP-009 is write-only chunking, fingerprint lookup and compatible-reuse proposal; GET resolves records without CP-009; candidate reuse cannot introduce an unselected decoder dependency; all CP-009/010/011 combinations, including physically absent packages, keep documented API/configuration states; a missing selected provider errors and an unselected optional provider never blocks readiness | [ARCH] (COV §4 L109, L125) |
+| Compression starts with LZ4 plus compatible DOCA decompression; codec changes get no automatic conversion or legacy-reader retention; changing the encryption provider or algorithm, including enabling or disabling encryption, means a new bucket plus ordinary copy with no historical decryptor retention or in-place re-encryption | [ARCH] (MVP §10 L635, L643, L655; MVP §4 L339) |
+| Installed/selected-provider discovery and bucket transform profiles including `none`, typed Transform/Codec/Crypto APIs, recorded-representation inspection and new-bucket/copy transitions are API-B13; M1 covers all eight combinations, M2 adds advanced algorithms | [ARCH] (COV §2 L45) |
+| Chunk identifiers are never unkeyed plaintext content hashes; random opaque identifiers and private keyed fingerprints are used; deduplication across mutually distrustful principals in one namespace needs an existence-oracle assessment (OD-EXT-24) | [ARCH] (CONF §5.2 L202) |
+| The architecture supports explicit `none`, raw persistence, no unused data-KMS dependency and conditional crypto envelopes | [ARCH] (CHECK §Preamble L11) |
+| Baseline `TransformProvider` supports a no-transform configuration; confidential admission requires qualified encryption and typed private-plaintext/transferable-ciphertext buffers; in a confidential PUT, compression and private dedup fingerprints run inside protected memory only when selected, and without dedup records stay independent; a confidential namespace never deduplicates, reflinks or shares record references with any other namespace, including a same-tenant baseline namespace | [ARCH] (CONF §1.3 L65; CONF §5.2 L193; CONF §1.2 L50) |
+| Sensitive catalog queries, transforms and policy checks sit behind `MetadataAuthority`, `TransformProvider`, `KeyProvider` and export-admission contracts; new consumers declare plaintext exposure and destination authorization | [ARCH] (AI-DATA-FACTORY-FEATURE-GAPS.md §5 L282) |
+
+#### 3.31.6 Isolation, sharing and Rust-only execution (supplements §3.21 and §7)
+
+| Rule | Tag |
+|---|---|
+| Boxes may share trusted service processes, database deployments and filesystems while customer operations keep namespace-bound authority and tenant execution stays isolated; trusted services may share DPU hardware and processes but no content, decision or active buffer authority is reused across namespaces; trusted pools enforce immutable request context and there is no cross-namespace content or authentication-result reuse | [ARCH] (MVP §3 L155, L234; MVP §6 L420) |
+| After revoke/fence and completion, reassigned memory and resources cannot let old capabilities observe new data; changing a namespace label never transfers live data, mutable worker state or active registration authority | [ARCH] (MVP §18 L1295; MKT §3 L88) |
+| Namespaces never share customer data: private logical data/metadata/key/recovery domains, isolated tenant execution, qualified infrastructure pooling | [ARCH] (MVP §22 L1626; CONF §2 L100) |
+| The separate KMS role, baseline/confidential execution classes and isolated untrusted job sandboxes are trust boundaries, not per-namespace infrastructure options; shared-only namespace qualification must prove broker/worker isolation, safe reuse, scoped restore, shared GC and fair capacity admission | [ARCH] (MVP §23 L1700) |
+| Rust core and Rust-only plugin implementations, with separately qualified narrow native NVIDIA/OS/crypto dependencies; one deployment target (native ARM64 Linux Rust), one signed-artifact/SDK workflow; production signing and explicit unsigned development are admission policies on one package/delivery contract; there is no second execution engine, component format or build variant; the C/C++ worker exception is removed and MVP §18 test 44 needs paired Rust-admission/non-Rust-rejection evidence | [ARCH] (MVP §22 L1620, L1673; MVP §23 L1748, L1760; CHECK §Execution-target reference maintenance L259) |
+| Rust is the exclusive plugin language and one compiled-artifact/console framework is used, while isolation, authority, warning-only change and confidential-owner rules remain in force; plugin authors cannot ship another-language engine, and later optional packages add no hidden object limits and are not M1-M3 prerequisites | [ARCH] (DIST preamble L5; CPD §7 L281) |
+| An external processor is either qualified in the confidential profile or an owner-authorised disclosure destination reached by a Rust connector; generic BF/GPU attestation alone is not end-to-end protection; revocation stops new grants and fences future outputs but cannot retract disclosed plaintext; an optional external processor is an authorised CPU/GPU client and heavy AI libraries never become host dependencies | [ARCH] (MKT §14 L683, L685; MKT §3 L119) |
+| Marketplace installation records hold release and approval references only; product-service and fast data-path modules are qualified and upgraded through the product release process, never as tenant bucket bindings; marketplace bucket plugins initially produce ordinary objects so originals never need an enrichment plugin, and separately configured gates keep their declared policy until authorised reconfiguration | [ARCH] (MKT §3 L120-L121, L127) |
+| CP-001..CP-004, CP-007 and CP-008 use the ordinary public SDK, tenant installation and bucket-owner activation; CP-005 and CP-006 have product-service identities; CP-009 onward extract the trusted implementations; authentication providers use the realm-scoped contract and a bucket binding never controls login | [ARCH] (MKT §3 L129; MKT §4 L133) |
+| Broker-derived context enforces namespace ownership on every operation; untrusted workers and sandbox/device contexts are allocated lazily with active isolation, never a process, VF or protection domain per idle namespace; resources are revoked, fenced and drained, then cleared before reuse | [ARCH] (CPD §1 L61, L63; FUTURE-FEATURES.md §Shared requirements L206) |
+| Core stop or restart is not DMA fencing; registered/DMA resources are retained until completion or qualified fencing | [ARCH] (CPD intro L27) |
+| The baseline plugin scope (small authority kernel, bucket plugin SDK/broker, signed product-service plugins, typed fast data-path providers, versioned binding/job/receipt schemas) is what the confidential layer extends; workers, registrations and buffers stay lazy, in-flight device authority is fenced and sensitive state cleared before reassignment, active tenant-native jobs keep an admitted sandbox and pooling never widens grants or creates namespace-dedicated daemons; tenants and ordinary workers receive no raw database credentials or caller-selected namespace prefixes | [ARCH] (CONF §1.1 L36; CONF §1.2 L54; CONF §5.3 L206) |
+| Each artifact binds executable/schema/dependency digests, source/build provenance, ABI, ARM64 Linux target/CPU features and capabilities; compilation and unit tests run off card, integration on the physical card | [ARCH] (CPD intro L21) |
+
+#### 3.31.7 Configuration contract details (supplements §3.22)
+
+| Rule | Tag |
+|---|---|
+| PCFG ships as an M0 contract plus the M1 management API, SDK and local form preview; the production console consumes it later. ADMIN owns roles and route conventions, MKT execution and warning-only changes, DIST signed packaging and the development exception, PCFG the configuration contract | [ARCH] (PCFG header L7; PCFG §1 L17) |
+| Every plugin and provider exposes PCFG; the signed release descriptor declares setting types, allowed values, bounds, integer/decimal increments and origins, units, defaults, required/nullable fields, nested/conditional settings, field permissions and hot-reload/restart behaviour; the shared management API forwards schemas, values, dynamic choices, validation and apply/status to the console, which generates forms; authors build no HTTP service or console code; configless plugins publish an empty schema | [ARCH] (MVP §15 L1057; MVP §22 L1664; MVP §23 L1716) |
+| System installations, tenant installations, namespace provider/product settings and bucket bindings share one engine and existing authority; partial edits preserve inaccessible fields, secrets stay write-only references and exact decimal/large-integer handling prevents client rounding; disable/revoke/remove stay available with a broken plugin or callback | [ARCH] (MVP §15 L1059) |
+| `integer` means whole numbers and `number` decimals; `minimum`/`maximum` include endpoints and exclusive variants exclude them; `multipleOf` is a lattice based at zero, not an increment from the minimum | [ARCH] (PCFG §2 L44) |
+| Package admission decides which configuration scopes a plugin supports; a namespace provider selection is configuration for a shared provider, never a dedicated per-namespace instance | [ARCH] (PCFG §3 L54) |
+| `GET /v1/plugin-catalog/{package_id}/releases/{release_id}/config-schema` returns the immutable descriptor with digest and ETag and no tenant-specific values; `POST P/config-options/{field_id}/queries` is a read-only paginated search returning stable value/label pairs, availability/reason, cursor and options revision; `GET P/status` reports per-worker observed generation, restart/drain state, effective configuration and bounded failure reason | [ARCH] (PCFG §3 L68, L72, L75) |
+| Parent PATCH may change release, configuration and desired activation atomically and validates against the proposed pinned release; no settings form needs direct console-to-plugin connectivity | [ARCH] (PCFG §3 L77) |
+| Validation checks current configuration, runtime ABI, safety and authority, not historical readability; changes carry only the informational warning | [ARCH] (PCFG §4 L97) |
+| Dynamic resolvers may supply permitted models, workflow targets, codecs, admitted hardware profiles or scoped secret-reference IDs, receiving broker-authenticated context and only declared, authorised dependency fields; they cannot choose their tenant/namespace, enumerate another scope, acquire credentials, read objects or start S3 processing; the settings API exposes no direct TiKV access, raw RDMA capability or unbounded network call; choice-list membership is not authorization and apply rechecks live policy | [ARCH] (PCFG §5 L101, L105) |
+| `schema_version` and the schema digest live in the release descriptor outside the JSON Schema body | [ARCH] (PCFG §6 L115) |
+| Static descriptors and callbacks share one immutable package identity; verification policy is independent of semantic validation and of the warning rule; the PDK acts as the single registered console controller using the production package, configuration and operation APIs; SDK conformance names the field, the constraint and the fix | [ARCH] (PCFG §7 L195, L197, L201) |
+| Configuration authority: node administrator for built-in local installation settings; superadmin for installed-system settings; tenant administrator for tenant installations; namespace provider/product settings under namespace authority; bucket owner for bindings within field and parent authority. API-P11 routes add collection `POST /config-preview` before creation; no per-plugin HTTP server or per-namespace deployment | [ARCH] (COV §5 L141) |
+| Without CP-023 the built-in host serves verified package `/config-schema` descriptors and generic node-local installation validation; CP-023 extends the same engine for product, tenant, namespace and bucket projections | [ARCH] (CPD §4 L167) |
+| Every CP package/provider supplies a release-bound descriptor and bounded validation/choice callbacks through the shared API, with no per-plugin server; typed configuration conformance applies to CP-001..CP-023 and bounds callback resources, forbidding callback mutation, permission grants and executable UI/schema content | [ARCH] (CPD intro L9; CPD §6 L271) |
+
+#### 3.31.8 Development environment and distribution (supplements §3.26 and §9)
+
+| Rule | Tag |
+|---|---|
+| The PDK requires an actual qualified BF3/BF4 card (owned or exclusively assigned) running native ARM64 Linux nv-stx services, shared XFS, TiKV/PD, plugin runtime and S3/management APIs; a laptop runtime, VM, emulated card, in-memory database or alternate engine is never an integration target; the PDK is a workstation/build-side console implementation plus the real core, providers, fixtures and instrumentation on that card; editors, Claude Code, CLI/MCP clients and cross-build tools may run on the workstation | [ARCH] (MVP §1 L22; MVP §3 L240; PDE §1 L11-L13) |
+| The kit supplies core installation/update, the headless console, one Rust SDK and common deployment machinery; the SDK/test runner is built against actual production implementations on a physical card | [ARCH] (MVP §4 L306) |
+| After local development enablement the PDK installs actual provider slices through the same console/package channel; native providers stay outside the management host boundary; the stack runs actual supervised LB/storage/agent roles, shared XFS and TiKV pools and the native worker broker; external HSM, AI/model and destination services stay declared integrations | [ARCH] (PDE §2 L33, L35) |
+| Workstation cloud profiles, SSH agents, production credentials and customer datasets are not inherited by builds or plugins; development policy is evaluated on the card, never asserted by a CLI flag; `D/faults` create/list/detail/remove with named failpoint, target, trigger, lifetime, seed and cleanup; transfer success is never installation, activation or a passing test; configuration callbacks run as bounded qualified Rust workers on the selected card | [ARCH] (PDE §4 L76, L84, L88, L91) |
+| One native ARM64 Linux Rust SDK with scaffolds/examples for hooks, callbacks, jobs, service operations and platform providers; C/C++ vendor dependencies are not an authoring option | [ARCH] (PDE §5 L103) |
+| Trace explanations connect authentication/scope, authorization/configuration generations, quota reservation, hook order/digests, inputs/results, persistence, receipts, publication, outbox/jobs/leases and the final S3 response; causal traces correlate request/job IDs, plugin digest, mode/configuration generation, hook invocation, metadata transactions, persistence and publication | [ARCH] (PDE §5 L121; CPD §6 L267) |
+| Scenarios cover real PUT/GET/HEAD/LIST/DELETE, multipart/COPY/range, Object Lock, static/dynamic configuration, optional transforms absent/selected, failed/removed/disabled plugins, retries/duplicates/cancellation/stale generations, quotas, shared-backend namespaces, source/output authorization and channel interruption; named faults (delay hooks, kill workers, interrupt channels, exhaust budgets, withhold destinations, reorder events, crash at publication phases) touch only owned resources; future FP packages use the same loop, and GPU/model claims need the actual compute target | [ARCH] (PDE §6 L129, L131, L137) |
+| The same immutable package format serves unsigned local iteration and signed production; plugin changes keep the warning with no historical inspection, migration, old implementations or rollback; M0 freezes source/artifact/ABI and enrollment trust contracts | [ARCH] (DIST §2 L27; DIST §5 L140; DIST §6 L153) |
+| Production upgrades use signed release/provider manifests and rolling-drain rules; explicit local development mode permits unsigned core debug upgrades under its epoch | [ARCH] (ADMIN §9.3 L305) |
+| ADC-008 distribution uses `nv-stx-plugin new/test/dev/pack`, selected registry/OCI APIs, qualification manifests, `/v1/system/upgrades` and operations | [ARCH] (COV §8 L211) |
+| Internal step order: deploy the foundation slice to the registered card while building the developer API, CLI, thin MCP adapter, instrumentation and the first CP-007 handler, with disposable data and the normal console channel; then run CP-007 and CP-008 through real S3, configuration, bindings, outbox/jobs, leases, receipts and publication with the independent-author SDK; dependency DAG: zero-plugin host → authority kernel and provider contracts → CP-014/019/021/013/018/023 foundation → physical PDK | [ARCH] (CPD §5 L195-L196, L206) |
+| First-party packages receive no private service entry points unavailable to independent authors; privileged providers still need separate qualification and admission | [ARCH] (FUTURE-AI-DATA-CENTER-PLAN.md §11 L176) |
+
+#### 3.31.9 NVIDIA adapter packaging (content owned by SEAM-26)
+
+| Rule | Tag |
+|---|---|
+| Provider boundaries are reserved now for optional NVIDIA software (Sentry/Tower/OpenShell, Argus/App Shield, DPF, DTS, SNAP, DMS, BMC/Redfish, device attestation, UROM); exact vendor versions and profiles are qualified before an adapter ships; Sentry is not an existing dependency | [ARCH] (MVP §2 L76) |
+| Adapters connect existing NVIDIA services through admitted plugin/provider contracts; the core never installs or starts those services; zero-plugin management needs no NVIDIA integration and no privileged adapter grants tenant hardware authority | [ARCH] (MVP §3 L212, L214) |
+| Support is through optional versioned adapters on this framework; vendor libraries run bounded operations only inside admitted native providers; an NVIDIA container is not automatically a tenant plugin and the core embeds no whole security, networking or orchestration stack; each integration declares one of three placements (BlueField-resident, attached CPU/GPU application, external controller) | [ARCH] (NVI §1 L9, L11) |
+| Before shipping, pin an actual artifact and API schema and qualify the card, firmware, BSP, deployment mode and co-resident services; nv-stx interface names (`SoftwareIntegrationDescriptor`, `SecuritySignalSource`, `RuntimePolicyAdvisor`, `EnforcementProposal`, `PlatformLifecycleAdapter`, `ClockQualitySource`) are nv-stx designs, not vendor API names; Sentry/Tower and Memos endpoints are not invented (OD-EXT-26) | [ARCH] (NVI §1 L13; MVP §20 L1540; NVI §2 NVI-01 L19; NVI §2 NVI-14 L107) |
+| Adapters are optional admitted packages on the existing SDK/provider host, configuration descriptors, jobs and scope enforcement, with no extra mandatory CP identifier, integration daemon or namespace database; each exposes the signed configuration description; adapter changes keep the warning-only policy; no adapter adds cross-namespace dedupe, shared customer cache entries or unscoped database access | [ARCH] (MVP §20 L1542; NVI §3 L123, L136; NVI §4 L148; NVI §5 L158) |
+| Profiles require explicit resource ownership, truthful TLS/RDMA/telemetry coverage and compatibility with the confidential layer before enablement; `EnforcementProposal` is never a generic shell/OPA bridge, object deletion, retention reduction or key export; integration admission is a system operation and configuration uses the common schema and scoped secret rules | [ARCH] (MVP §23 L1740; NVI §3 L130; MKT §9 L454) |
+| Custom App Shield native code needs system admission and host-memory DMA privileges are never granted to a bucket plugin; UROM is an optional backend only for system-admitted native workers and tenant bindings cannot load libraries into it; PCC belongs to an admitted system/fabric profile only; a cache hit or NIXL descriptor never grants access | [ARCH] (NVI §2 NVI-03 L35; NVI §2 NVI-15 L113; NVI §2 NVI-13 L101; NVI §2 NVI-14 L107) |
+| DTS/Telemetry Exporter, Flow Inspector and fabric adapters feed CP-006/CP-020 through versioned integration profiles (`TelemetrySource`/`ExportSink` with source timestamps, cadence, resets, gaps and provenance) | [ARCH] (MVP §16 L1107; NVI §2 NVI-06 L55) |
+| `SoftwareIntegrationDescriptor` declares exact vendor artifact/API versions, licence, supported SKU/BSP/kernel/firmware/DOCA, placement, standalone/DPF profile, dependencies, privileges, owned resources, incompatibilities, measured budget, actual TLS/RDMA/inspection coverage, source cadence and evidence, and tracks installed, running, admitted, qualified, healthy and effective as separate states; a `SecuritySignalSource` record carries authenticated source, device/workload binding, event/schema ID, timestamp/expiry, sequence/gaps, policy generation and mapping confidence; `RuntimePolicyAdvisor`/`EnforcementProposal` give additional-denial advice or bounded containment proposals only, one admitted owner executes device/flow changes and an advisor never becomes a parallel policy authority; Sentry/Tower appear only as planned `SecuritySignalSource` and bounded `RuntimePolicyAdvisor` adapters outside the mandatory DPU storage stack; one authority owns each steering domain and no nv-stx provider replaces the root forwarding configuration | [ARCH] (NVI §3 L127-L128; MKT §9 L444, L449; NVI §2 NVI-01 L23; NVI §2 NVI-05 L49) |
+| Implementation order: inventory/compatibility and ownership contracts; DTS plus device-admission observations; one lifecycle/network profile; accelerator coexistence and scoped containment; then security and future AI adapters. Profile acceptance needs exact artifact/licence/API and platform manifests, genuine availability, allowed operations and recorded controller ownership, and unsupported combinations fail explicitly | [ARCH] (NVI §6 L166, L170) |
+| Descriptors and boundaries are reserved in M0/M1; adapters ship only as selected optional profiles with a usable vendor contract; first-party adapter authors use the real ARM64 environment and public SDK; the zero-plugin host stays usable without NVIDIA/Kubernetes polling and an unavailable optional controller cannot take another owner's authority | [ARCH] (NVI §6 L164; COV §5 L146) |
+
+#### 3.31.10 Future families FP-01..FP-04 and confidential extension points (supplements §3.20.2)
+
+| Rule | Tag |
+|---|---|
+| FP-01..FP-04 extend existing provider/broker contracts, add no mandatory CP-024+ packages, kernel services or ordinary-S3 dependencies; M0/M1 reserves their boundaries and documents extension points, authority/lifetime types, failure semantics and readiness fixtures against implemented primitives only; services ship at their FF/A1-A3 gates with no mandatory core AI engine | [ARCH] (CPD intro L13; FPC §1 L17; MKT intro L13; COV §5 L142; FUTURE-FEATURES.md intro L21) |
+| Interactive retrieval, RAG and inference KV-cache use their own typed service contracts, never artificial PUT/GET callbacks or privileged web servers; FP-01..FP-04 are broker facades and provider algorithms, not new core databases, vector or inference engines or schedulers; rebuild/reindex is an explicit operation, never automatic on plugin change | [ARCH] (MKT §9 L460, L473; FPC §1 L15; FPC §2 L44) |
+| FP-01 manifests declare operation ID/version, request/result/stream schemas, scopes, configuration schema, execution class, limits, deadlines, cancellation, retry/idempotency and errors; a shared authenticated gateway dispatches only published operations; tenant installation never registers URLs, sockets or listeners, overrides S3 or `/v1/auth`, or treats a namespace header as authority; the broker-derived context carries principal, namespace, resource references, profile, installation/binding/configuration generations, action, operation ID, deadline, budget, grants and cancellation token; each step gets only the capabilities it needs; streams stop releasing at their documented boundary after revocation | [ARCH] (FPC §3 L48, L50, L52; MKT §9 L464) |
+| FP-02 ingestion uses `object.committed`, metadata/ACL/delete/retention events, `job.requested` and `schedule.tick`; each derived record names namespace, immutable source version and range, event revision, extraction/model configuration, embedding space, index generation and binding generation; an event ID is an idempotency key, never a grant; `DerivedIndexProvider` offers plan/build, inspect, pause/resume/cancel, checkpoint, catch up, reconcile, publish, query, retire; late workers are fenced with generations and tombstones; readiness states are building, catching up, ready, degraded, incomplete, failed; candidate IDs are untrusted until the authority resolves version, ACL, deletion state, binding and output grant; cached results keep full restrictive lineage | [ARCH] (FPC §4.1 L60-L66; FPC §4.2 L70-L74) |
+| FP-03 `ContextCacheProvider` offers bounded lookup, reserve/stage, write, publish, batch/range read, pin/renew/release, invalidate/evict, transfer completion and status; uncommitted entries are invisible; the compatibility descriptor (model weights/adapter, tokenizer/prefix, positions, attention/RoPE, KV layout/dtype/quantization, parallelism/sharding, runtime version) must match or the lookup misses; platform-derived entries carry broker-verified provenance; a cache acknowledgement is never an S3 durability receipt; the NVIDIA cache adapter boundary is reserved only, with no CMX/DOCA Memos claim; S3 compatibility does not establish CMX compatibility | [ARCH] (FPC §5 L86-L98; MVP §19 L1406) |
+| FP-04 `DatasetPreparationProvider` wraps scoped catalog, snapshot, pin, job, placement and reservation primitives; large revisions use manifests and bounded transactions; it cannot publish incomplete revisions, grant stale access or hold reservations in adapter or nv-stx-lb memory | [ARCH] (FPC §6 L104; MKT §9 L467) |
+| A namespace query/cache profile cannot activate ingestion, bypass a disabled bucket binding or read every tenant bucket; installation does not make a bucket queryable; asynchronous ACL/delete propagation is reconciliation, never permission to serve stale entries; current source/version/binding rights filter candidates before snippets, scores, rerankers, models or results; optional services impose no invocation on ordinary S3 requests when unselected | [ARCH] (FPC §2 L30, L42; MKT §9 L471; COV §6 L174) |
+| Only the three existing extension classes exist for future services; every profile uses the signed configuration descriptor API (types, enums, bounds, increments, defaults, secrets, scoped choices, validation, field permissions, desired/effective generations); connector manifests declare actual operations (enumerate, snapshot, incremental changes, upsert, delete, query, conditional publication, reconciliation) and destination version/idempotency/consistency limits, reusing destination grants, secret references, delivery jobs and checkpoints | [ARCH] (FPC §2 L28, L36; FPC §3 L54) |
+| FP-01 builds on the built-in router/schema engine, CP-023 configuration/discovery and the broker/provider ABI (CP-021 owns S3-specific mapping); FP-02 uses CP-019 catalog/snapshot/changefeed facades and core outbox/jobs/pins with routes `N/vector-indexes`, `N/vector-queries`, `N/rag-queries`; FP-03 (`N/context-caches`) uses scoped buffer/transfer leases, CP-013, CP-014 and CP-015 with no cross-namespace cache sharing or automatic inference-engine dependency; FP-04 uses CP-002 inventory, CP-019 snapshot/catalog, pins, CP-013 placement and job/resource leases with separate membership, readiness and capacity contracts; query/RAG and inference-cache services use admitted typed operations, and every source stays subject to its enabled binding, current ACL/release state and grants | [ARCH] (CPD §7 L287-L292) |
+| PDK templates generate contracts, configuration descriptors, scenario drivers and capability declarations, and each service template demonstrates build, install, configure, invoke, trace, debug and rerun; FP acceptance 1: two namespaces with identical inputs share no customer entries, references, hit disclosure or usable transfer handles | [ARCH] (FPC §8 L158, L164) |
+| Cache/index packages declare supported representations and cannot silently require an unselected transform or data KMS; generic `job.requested` or `state.private` never permits arbitrary metadata publication, identity grants, eviction of retained data or raw disk/SQL/RDMA operations | [ARCH] (FPC §2 L40; FPC §7 L152) |
+| Reserved routes `N/vector-indexes`, `N/vector-queries`, `N/rag-queries`, `N/context-caches`, `N/datasets`, `N/dataset-preparations`, `N/resource-reservations` go live only with the qualified feature and create no M1 dependency, namespace database or service instance | [ARCH] (ADMIN §9.6 L352-L354; FUTURE-FEATURES.md §FF-012 L124) |
+| FF-015 S3 Select is a CP-021 adapter plus an FP-01 query provider; FF-018 CORS/browser POST is a CP-021 extension with no content callback; FF-021 OIDC/SAML/MFA adapters extend the `AuthenticationProvider` family; ADC-004 KV cache ships at A3 after runtime/vendor/hardware qualification; future vector-DB export relies on stable events, version IDs, secure extraction and delete/ACL propagation | [ARCH] (FPC §7 L130, L133, L146; COV §6 L183; MVP §22 L1622) |
+| The confidential layer reuses this broker, hooks, binding/job/receipt schemas and trusted provider interfaces and adds admission and protected execution; its policy/admission/export extensions are stage-bound COV entries, not M1 requirements; baseline M1 delivers the seams and C0 may run alongside M0; confidential hardware qualification is a separate phase gate | [ARCH] (CONF preamble L9, L11; CONF §1.4 L80; MVP §1 L30) |
+| Baseline transforms remain optional (raw records allowed); the confidential profile requires qualified encryption before data leaves protected execution, with compression and dedup still optional; unavailable required confidential processing fails without plaintext fallback; baseline adapters stay in process on the fast path with no extra network hop inside one trust boundary; confidential adapters never bypass isolation, locking, retention or durability checks | [ARCH] (CONF §1 L17-L21; CONF §1.3 L60, L74) |
+| The three extension classes persist in the confidential layer; required product-service and data-path providers never become owner-disableable bucket features; ciphertext-only providers keep bounded opaque interfaces; signatures and receipts never prove authorization, durability or confidentiality | [ARCH] (CONF §1.3 L76; CONF §14 C3 L557) |
+| C1 entry needs the qualified M0-M3 baseline and its M1 seams; the C1 handoff includes the broker/hook contract, package/provider identities, installation approval, binding generations, jobs, receipts, output lineage and encryption-profile references, and authors keep the same SDK; a changed encryption provider means a new bucket and copy, a changed trust class a new namespace; the same install/enable API carries confidential-admission status and unavailable-artifact errors never widen grants or replay disabled bindings; C8 lists exact confidential-qualified packages and providers | [ARCH] (CONF §14 C1 L533-L537; CONF §14 C6 L585-L587; CONF §14 C8 L605) |
+| Before plaintext or key release, admission covers runtime, package/provider/dependency/model digests, configuration policy, recipient and transfer path; tenant installation and bucket-owner activation never override confidential namespace-owner policy; export grants (versions, purpose, destination, recipient, lifetime) cannot be bypassed by installation or activation; scoped restore cannot revive revoked software or bindings | [ARCH] (CONF §14 C2 L547; COV §9 L226-L228) |
+| Derived records carry namespace identity, version lineage, ACL and retention constraints; plain S3 clients are never shown as confidential destinations; the import path reads raw records directly when no source transforms exist and otherwise decodes with the source's providers; provider changes warn and failures surface as ordinary read/write/import errors | [ARCH] (CONF §5.8 L286-L290; CONF §15.3 L635-L637) |
+| The M3-to-C1 handoff records baseline API/format versions, conformance fixtures, measured performance, hardware inventory, namespace ownership model and extension interfaces; C1 freezes versioned `EncodedStore`, `TransformProvider`, `MetadataAuthority`, `KeyProvider`, `AttestationProvider`, `AdmissionPolicy`, `EndpointIdentity`, `FreshnessProvider`, broker and record schemas | [ARCH] (CONF §15.4 L641; COV §10 L240) |
+
+#### 3.31.11 API coverage obligations
+
+| Rule | Tag |
+|---|---|
+| Every capability ships discovery, configuration, use, status and lifecycle APIs in the same release; administrative HTTPS, S3, typed RPC/provider contracts, scoped streams and the local developer machine API stay distinct surfaces | [ARCH] (MKT intro L7; CPD intro L7) |
+| MKT defines execution and packaging contracts and CPD assigns the CP workstreams; MKT owns hooks, sandboxing, distribution and tooling, ADMIN the roles, resource APIs, limits and billing | [ARCH] (COV §1 L13; CPD intro L5) |
+| Internal/provider APIs are versioned typed Rust/RPC contracts with declared vendor C ABI/FFI boundaries and tested capabilities, ownership, lifetime and failure semantics; register rows link to actual OpenAPI operation IDs, wire compatibility entries, event schemas or provider/SDK symbols and tests; the coverage manifest maps stable feature IDs to them; internal typed APIs are tested for ownership, cancellation and failure without exposing unsafe primitives | [ARCH] (COV §1 L22; COV §3 L73; ADMIN §10 L374, L376) |
+| Every CP row inherits list/detail/discovery, schema/configuration, health/status, audit/events and lifecycle operations from the installation and binding APIs; algorithms stay typed internal calls, not per-chunk REST; shared-only infrastructure, unchanged namespace ownership, safe worker/device grants and warning-only changes apply to every row | [ARCH] (COV §4 L97, L125) |
+| API-P01 binding detail exposes order, modes, budgets, required receipts and the resolved pipeline over published Rust/RPC hook contracts (M1 initial hooks, M2 streaming/final composition); API-P02 `POST N/objects/resolve` returns a scope-bound non-authorizing `object_ref` and dispositions never bypass required receipts or retention (M1 initial state, M2 full quarantine); API-P03 representations; API-P04 common `N/jobs`, `N/schedules`, `N/destinations`, `N/delivery-policies` with worker claim/heartbeat/checkpoint/completion as typed service RPC; API-P05 typed registered-window lease/map/submit/complete/fence contracts, never unrestricted rkeys/MRs/pointers; long work returns `/v1/operations/{operation_id}` or `N/jobs/{job_id}` | [ARCH] (COV §5 L131-L135; COV §6 L157) |
+| Common package APIs accept unsigned native Rust builds only under the development epoch; precompiled ARM64 payloads carry manifest/schema/SBOM/provenance, production signatures and exact CPU/OS/BSP/ABI/dependency requirements; final upload verification only stages | [ARCH] (COV §5 L136-L137; COV §3 L81) |
+| Every CP owner maintains its API-COVERAGE row and executable contract fixtures; quarantine, workflow replay, derived representations/lineage, publisher vetting and local developer operations need callable contracts even when not CP packages; API completeness is a release gate verified against OpenAPI, RPC/provider schemas and the local tooling contract | [ARCH] (CPD §5 L202; CPD §6 L244) |
+| Plugin framework stages in the register: M0 empty-host/install seam, M1 framework, M2 advanced execution, M3 scale; API-B31 versioned persisted schemas, typed provider manifest, capability negotiation and unknown-requirement rejection are frozen at M0 and maintained through M1-M3 and C1 | [ARCH] (COV §2 L61, L63) |
+| `AuthenticationProvider` modules return issuer, stable subject, realm, assurance and expiry evidence; superadmins admit provider code and tenant administrators configure approved providers only for their realm, never through bucket bindings | [ARCH] (COV §3 L89) |
+| Hook selection and invocation, execution workers and native transfers, and developer tooling are separate API surfaces: owners configure only permitted installed hooks while the broker derives scope and the kernel owns release; worker RPC is service-authenticated; the developer machine API backs `nv-stx-plugin`, and host unit results never satisfy physical-card integration | [ARCH] (MKT §9 L332, L336-L337) |
+
+## 4 Invariants
+
+| ID | Invariant | Tag | Test |
+|---|---|---|---|
+| INV-EXT-01 | Tenant or bucket-plugin code is never loaded into the address space of nv-stx-lb, nv-stx-storage, nv-stx-kms or nv-stx-agent; bucket plugins run only as `SandboxedWorker` or `RemoteWorker` | [ARCH] (MVP §4 L302; MKT §5 L184; MKT §17 L773) | CT-EXT-20 |
+| INV-EXT-02 | No provider of any class is hosted inside nv-stx-agent [ARCH] (CPD intro L31; ADMIN §1.1 L44); the agent never links `nv-stx-extension` and reaches provider processes only through the `nvpv/1` codec in `nv-stx-extension-api` [PROPOSED] (SEAM-01 §3.3, INV-WS-09) | [ARCH] + [PROPOSED] as marked | CT-EXT-01, CT-EXT-20 |
+| INV-EXT-03 | A zero-plugin host boots and stays manageable, reports zero installations, creates no dummy provider and needs no CP provider, TiKV/PD, data disk, RDMA or marketplace | [ARCH] (MVP §20 L1416-L1418; CPD §1 L35) | CT-EXT-01 |
+| INV-EXT-04 | Installation, staging or distribution never activates a bucket binding; `automatic_bucket_activation` is always `false` | [ARCH] (MKT §4 L138; MVP §15 L1035, L1053; DIST §5 L133) | CT-EXT-10 |
+| INV-EXT-05 | Unknown required manifest features, capabilities, profiles, descriptor features, RPC/ABI feature bits or critical extensions cause rejection; nothing is stripped and no weaker implementation is selected | [ARCH] (MKT §9 L493; MVP §4 L333; PCFG §2 L23) | CT-EXT-03, CT-EXT-21 |
+| INV-EXT-06 | Production admission rejects unsigned and development-only artifacts; unsigned acceptance happens only under the local mode epoch, taken from the host's local mode record, never from a package, request or console flag | [ARCH] (ADMIN §9.5 L344; ADMIN §1.3 L72; DIST §2.1 L51) | CT-EXT-04, CT-EXT-58 |
+| INV-EXT-07 | In both modes digest, layout, target/CPU/OS/BSP/ABI/dependency, capability-ceiling and quota checks run | [ARCH] (ADMIN §9.5 L344; PDE §3 L62; CPD intro L23) | CT-EXT-04, CT-EXT-08 |
+| INV-EXT-08 | A partial or unverified package is never executed; verification covers the complete manifest and payload | [ARCH] (ADMIN §5.2 L202) | CT-EXT-05 |
+| INV-EXT-09 | The card runs no Cargo, compiler, build hook or install script; `.crate`, `.rlib`, checkouts and mutable build commands are rejected | [ARCH] (PDE §5 L105; PDE §3 L62; ADMIN §5.2 L196; DIST §1 L23) | CT-EXT-05 |
+| INV-EXT-10 | C/C++ plugin-owned worker packages are rejected; native dependencies are admitted only when declared and separately qualified | [ARCH] (MVP §18 L1362; MVP §20 L1521) | CT-EXT-06 |
+| INV-EXT-11 | Author crates use `#![forbid(unsafe_code)]`; an unsafe exception exists only through explicit system qualification, never through tenant installation or bucket binding | [ARCH] (MKT §5 L178-L180; CPD intro L19) | CT-EXT-06 |
+| INV-EXT-12 | Disable, revoke, remove and drain/cancel never depend on plugin callbacks, worker health, valid stored settings or a present release | [ARCH] (PCFG §3 L79; MKT §9 L324; ADMIN §1.1 L40) | CT-EXT-12 |
+| INV-EXT-13 | A revoke fences promptly, is inherited by every child installation and binding, cannot be undone by a child, and cannot be bypassed by replaying an earlier enable; re-admission is a new generation | [ARCH] (ADMIN §5 L172; MVP §15 L1053) | CT-EXT-13 |
+| INV-EXT-14 | Effective capabilities are the intersection of manifest, platform, tenant ceiling, namespace policy, binding and hook mask; no input can add a capability | [ARCH] (MKT §4 L155; MKT §9 L493; MVP §15 L1045) | CT-EXT-16 |
+| INV-EXT-15 | Every broker operation derives its namespace context from kernel authority; a plugin cannot select or widen tenant, namespace, bucket or binding | [ARCH] (MKT §3 L84, L116; MKT §4 L155) | CT-EXT-17, CT-EXT-33 |
+| INV-EXT-16 | A plugin `Continue` is never a permission grant, and no plugin success overrides a denied core operation | [ARCH] (MKT §9 L412; MVP §20 L1492; CPD §3 L135) | CT-EXT-18 |
+| INV-EXT-17 | No plugin callback, worker RPC or remote policy RPC runs while a metadata commit transaction is open | [ARCH] (MVP §9 L596; CPD §2 L79; MKT §9 L432) | CT-EXT-22 |
+| INV-EXT-18 | Every required gate must succeed for the exact candidate before release; one success cannot release a candidate with another required gate pending, denied or revoked; a required gate never fails open | [ARCH] (MVP §20 L1509; MKT §14 L679; MKT §6 L226) | CT-EXT-23 |
+| INV-EXT-19 | An enabled required hook with no admitted runtime rejects or queues under its declared policy and never disappears from the plan | [ARCH] (CONF §14 L557) | CT-EXT-24 |
+| INV-EXT-20 | Receipts are minted only by the broker with authorship from the worker session; reuse requires exact match of content, relevant metadata, coverage, namespace, binding, policy and engine versions; there is no cross-customer verdict cache | [ARCH] (MKT §6 L237; MKT §7 L263) | CT-EXT-25 |
+| INV-EXT-21 | Release state changes only through a validated receipt plus an authorised policy transition; disabling or removing a scanner never marks pending or malicious versions clean; a disposition cannot forge a verdict or undo a legal hold | [ARCH] (MKT §7 L259-L261; MKT §9 L334, L342) | CT-EXT-26 |
+| INV-EXT-22 | The data-serving execution worker enforces enabled gates for the current binding generation before issuing usable transfer authority; an nv-stx-lb check alone never suffices | [ARCH] (MVP §9 L613; MKT §12 L610) | CT-EXT-27 |
+| INV-EXT-23 | `get.admit` completes before plaintext release or direct RDMA authorisation; no success header is emitted ahead of a failing whole-object gate | [ARCH] (MKT §6 L203, L206; MKT §8 L275) | CT-EXT-28 |
+| INV-EXT-24 | Asynchronous hooks and after-commit jobs never veto or reverse an acknowledged operation | [ARCH] (MVP §9 L597; MKT §6 L220) | CT-EXT-29 |
+| INV-EXT-25 | No plugin code runs on an RDMA/DOCA progress or completion thread | [ARCH] (MVP §20 L1524; MKT §6 L207; MKT §12 L610) | CT-EXT-30 |
+| INV-EXT-26 | Derived outputs and mutations are proposals; the kernel rechecks authority, policy, quotas, fencing, locks, retention and durability before any effect | [ARCH] (MKT §9 L412; MVP §20 L1494) | CT-EXT-31 |
+| INV-EXT-27 | Every read path of a derived object (S3 GET/HEAD/COPY source, accelerated and cuObject authorization, search, downstream jobs) calls `LineageGuard`; independent publication needs a separate audited release | [ARCH] (MKT §8 L269; MKT §6 L242; MKT §14 L677) | CT-EXT-32 |
+| INV-EXT-28 | No binding state, receipt, lineage, cache entry, checkpoint or job ever references or is reused by another namespace | [ARCH] (MVP §20 L1511; MKT §4 L157; MVP §6 L490) | CT-EXT-33 |
+| INV-EXT-29 | A worker process never changes tenant/namespace authority: the old process is terminated and a fresh one started, with grants and DMA fenced before buffers are reclaimed | [ARCH] (MVP §4 L312; PDE §5 L109) | CT-EXT-34 |
+| INV-EXT-30 | Worker death, cancellation, timeout, debugger pause or binding revocation never authorizes freeing or reusing memory still reachable by an outstanding device operation | [ARCH] (MKT §5 L188; MKT §12 L612; PCFG §7 L213) | CT-EXT-35 |
+| INV-EXT-31 | Workers receive no raw XFS path, TiKV session or credential, root key, unrestricted device, shell, Docker socket, metadata service or unfiltered egress | [ARCH] (MKT §14 L675; MVP §6 L387) | CT-EXT-36 |
+| INV-EXT-32 | A handle grants only its operation, scope and lifetime, is meaningful only in its session, reveals no native address, MR or rkey, and a metadata hook never receives a body handle | [ARCH] (MKT §5 L184; MKT §9 L412, L414) | CT-EXT-37 |
+| INV-EXT-33 | A stale, cancelled or replaced worker cannot publish: the job fence is checked inside the publication transaction | [ARCH] (MKT §16 L716) | CT-EXT-38 |
+| INV-EXT-34 | Post-commit events are delivered at least once; duplicate and out-of-order events converge without extra logical outputs through the idempotency key | [ARCH] (MVP §20 L1509; MKT §10 L499; MKT §17 L748) | CT-EXT-39 |
+| INV-EXT-35 | Output events have bounded fan-out and hop count, cycles are rejected and generated prefixes are excluded by default | [ARCH] (MVP §20 L1509; MKT §10 L501) | CT-EXT-40 |
+| INV-EXT-36 | Committed required jobs are never silently dropped; a consumer behind retained history becomes explicitly suspended or incomplete | [ARCH] (MKT §12 L622; FPC §4.1 L64) | CT-EXT-41 |
+| INV-EXT-37 | Plugin and job authority never lives only in nv-stx-lb; cancellation is durable and an LB restart neither erases state nor revives a cancelled job | [ARCH] (MVP §17 L1199) | CT-EXT-42 |
+| INV-EXT-38 | With no enabled binding the request takes the cached empty plan: no worker RPC, body copy, allocation of a worker or marketplace lookup; core S3 operations and safety functions never depend on an unrelated bucket package | [ARCH] (MKT §12 L600; MKT §16 L716; MVP §20 L1483) | CT-EXT-43 |
+| INV-EXT-39 | A selected but missing or failed provider yields an explicit error (`EXT_PROVIDER_MISSING` when absent, `EXT_PROVIDER_UNAVAILABLE` when failed), never a silent `none`, raw fallback, weaker algorithm or weaker protection | [ARCH] (MKT §1 L48; MVP §10 L619; MVP §11 L756; ADMIN §5 L180) | CT-EXT-44 |
+| INV-EXT-40 | Unselected optional providers need not be installed and never block readiness; `none` invokes no provider and makes no KMS call | [ARCH] (MKT §9 L418; MVP §10 L659; CPD §1 L47) | CT-EXT-45 |
+| INV-EXT-41 | Trusted data-path providers are called directly or in batches, with no per-chunk RPC, cross-process copy or per-byte virtual dispatch | [ARCH] (MVP §4 L302, L343; MKT §3 L80) | CT-EXT-46 |
+| INV-EXT-42 | Provider activation requires a verified release, supported family ABI, digest within the provider profile and above its security floor, and an admitted host; tenant approval never confers trusted-provider status | [ARCH] (MVP §20 L1448; MKT §3 L82; MKT §9 L418) | CT-EXT-47 |
+| INV-EXT-43 | A provider signature or success receipt never substitutes for durability, isolation or authorization qualification | [ARCH] (MVP §20 L1440; MKT §17 L755; MKT §16 L728) | CT-EXT-48 |
+| INV-EXT-44 | Every plugin change returns the exact warning text through console, API and CLI without a confirmation step, and adds no historical scan, migration, rollback, old-version retention or history-based blocker | [ARCH] (MVP §20 L1452-L1458; MKT §9 L477-L479) | CT-EXT-49 |
+| INV-EXT-45 | Every plugin and provider exposes a configuration descriptor; a configless one exposes an empty object schema with `additionalProperties: false` | [ARCH] (PCFG §1 L11; MKT intro L9) | CT-EXT-50 |
+| INV-EXT-46 | Configuration validation (SEAM-17 engine, consumed here) uses exact decimal/rational arithmetic, never binary floating point, never rounds onto a step, preserves hidden fields and returns no secret value anywhere | [ARCH] (PCFG §2 L46-L50; ADMIN §5.1 L188; MKT §9 L316) | CT-EXT-50 |
+| INV-EXT-47 | Configuration callbacks are bounded and side-effect free, cannot mutate configuration, grant permissions or fetch arbitrary network resources, and an unavailable callback reports unavailable | [ARCH] (MKT §9 L318; PCFG §4 L91, L93) | CT-EXT-51 |
+| INV-EXT-48 | Immutable descriptors stay inspectable from the admitted artifact while workers are stopped or unhealthy | [ARCH] (MKT §9 L312; CPD §4 L169) | CT-EXT-52 |
+| INV-EXT-49 | Tenant templates are scope-neutral and cannot carry a namespace's secret, destination or resource reference to another namespace | [ARCH] (MKT §9 L320; PCFG §5 L103) | CT-EXT-53 |
+| INV-EXT-50 | No plugin supplies console code (JavaScript, HTML, executable widgets) or runs its own HTTP server, listener or route | [ARCH] (MKT §9 L322; PCFG §1 L13; ADMIN §9.6 L350; CPD §2 L77) | CT-EXT-54 |
+| INV-EXT-51 | Authentication providers run outside the management host process, are never bucket hooks, cannot replace reserved login/recovery routes, and their output never changes broker-owned session scope or grants | [ARCH] (ADMIN §3.1 L112-L114; MKT §9 L438; MVP §20 L1426) | CT-EXT-55 |
+| INV-EXT-52 | Restore applies current revocation and security floors, preserves owner-disabled state, keeps unavailable processing suspended and never substitutes unverified code or revives revoked execution | [ARCH] (MVP §14 L999; CPD §6 L265; CONF §14 L567) | CT-EXT-56 |
+| INV-EXT-53 | No bucket-plugin toggle can disable required backup, audit, authorization, storage, retention or isolation; there is no tenant-installed plugin that its bucket owner cannot disable | [ARCH] (MVP §1 L24; MKT §4 L165; CPD §1 L53) | CT-EXT-57 |
+| INV-EXT-54 | Development mode cannot be enabled by the console API, a package, plugin configuration, a tenant or bucket binding or `/dev/v1`; an epoch change invalidates development-verified state | [ARCH] (ADMIN §9.5 L332; DIST §2.1 L51, L55) | CT-EXT-58 |
+| INV-EXT-55 | No hook, mutation or application effect runs on TLS early data before handshake completion | [ARCH] (MVP §18 L1305) | CT-EXT-59 |
+| INV-EXT-56 | NVIDIA integration adapters are admitted only by system authority; no adapter infers hardware authority from a bucket binding or tenant installation; there is no generic vendor-command proxy | [ARCH] (ADMIN §9.7 L362; ADMIN §9.3 L307) | CT-EXT-60 |
+| INV-EXT-57 | Reserved FP-01..FP-04 methods and routes report unsupported until their stage ships; nothing returns placeholder success | [ARCH] (CPD §7 L294; COV §5 L150) | CT-EXT-61 |
+| INV-EXT-58 | First-party packages use the same public SDK, tools and runtime API as independent authors; there are no undocumented host functions | [ARCH] (MKT §9 L390; MKT §15 L708; PDE §7 L153) | CT-EXT-62 |
+| INV-EXT-59 | A worker session is bound to one `(binding, binding_generation)` and to the release digest of the executable the supervisor launched | [PROPOSED] | CT-EXT-34 |
+| INV-EXT-60 | Worker egress happens only through the broker's `egress_request`; redirects are followed only within the same egress grant (SEAM-12 `EgressGrant`, §3.24) | [PROPOSED]; redirect rule [ARCH] (CPD §3 L97) | CT-EXT-63 |
+| INV-EXT-61 | Plugin self-reported usage is advisory; billable plugin usage comes from trusted broker/scheduler counters | [ARCH] (ADMIN §7 L233) | CT-EXT-64 |
+| INV-EXT-62 | Plugin logs, traces, outputs and model responses are untrusted data; they cannot change grants or instruct the host to acquire credentials | [ARCH] (MKT §14 L675; PDE §5 L123) | CT-EXT-36 |
+| INV-EXT-63 | Removing any plugin, CP-023 included, never removes the built-in management API, node authentication, generic system-package configuration or plugin lifecycle needed to reinstall it | [ARCH] (MVP §1 L14, L28; ADMIN §1 L17) | CT-EXT-01 |
+| INV-EXT-64 | Planner, policy and backup providers (CP-005, CP-013, CP-016, CP-017, CP-018) return scoped proposals or typed decisions only; none receives deletion, publication or grant authority, and the kernel validates their bindings and generations at use | [ARCH] (MVP §4 L318; MVP §5 L353; MVP §10 L746; MVP §13 L977; MVP §14 L997) | CT-EXT-68 |
+| INV-EXT-65 | Plugin-supplied latency or backlog inputs influence routing cost only; they never override eligibility, force sticky sessions or route work to an executor lacking the required binding generation or provider version | [ARCH] (MVP §12 L818; DIST §5 L136) | CT-EXT-69 |
+| INV-EXT-66 | NVIDIA adapters are optional: the core never installs or starts vendor services, zero-plugin management needs none, no adapter grants tenant hardware authority, and no adapter adds cross-namespace dedupe, shared customer cache entries or unscoped database access | [ARCH] (MVP §3 L212-L214; NVI §5 L158) | CT-EXT-60, CT-EXT-70 |
+| INV-EXT-67 | A cache hit, event ID, candidate ID or NIXL descriptor is never a grant; current source, version, binding and destination rights are rechecked before any content or context is released | [ARCH] (FPC §4.1 L60; FPC §4.2 L72; NVI §2 NVI-14 L107; COV §6 L174) | CT-EXT-71 |
+| INV-EXT-68 | No VM, emulated card, laptop runtime, in-memory database, mock or host-only unit result is reported as plugin integration evidence, and no single-card result is reported as multi-card RDMA or failure-domain evidence | [ARCH] (MVP §1 L22; MVP §3 L240; PDE §1 L11-L13; MKT §11 L553) | CT-EXT-72 |
+| INV-EXT-69 | No public API creates receipts, publishes objects or accepts raw privileged arguments for an internal algorithm; internal algorithms are reached only through typed versioned provider contracts and public status/configuration resources | [ARCH] (COV §2 L42; COV §3 L73; ADMIN §9 L265; ADMIN §9.4 L324) | CT-EXT-73 |
+| INV-EXT-70 | Every EXT capability ships discovery, configuration, use, status and lifecycle APIs and an API-COVERAGE row in the same release; there are no UI-only features or placeholder-success APIs | [ARCH] (MKT intro L7; CPD §6 L244; COV §5 L150) | CT-EXT-74 |
+| INV-EXT-71 | A codec, encryption-provider or encryption on/off change never triggers automatic conversion, re-encryption or legacy-reader retention; an encryption change uses a new bucket and ordinary copy | [ARCH] (MVP §4 L339; MVP §10 L635, L643, L655) | CT-EXT-45 |
+| INV-EXT-72 | Required indexes update transactionally with object visibility; plugin-produced indexes are eventually consistent, expose a watermark and never authorize access | [ARCH] (MVP §7 L524; MKT §6 L208) | CT-EXT-75 |
+| INV-EXT-73 | Card registration, console association, artifact staging, system or tenant installation and bucket activation are separate authorities; console loss or plugin removal never resets a card to unclaimed | [ARCH] (DIST §3 L96; CPD §2 L74; ADMIN §1.3 L72; FPC intro L9) | CT-EXT-10, CT-EXT-76 |
+| INV-EXT-74 | Chunk identifiers and dedup fingerprints exposed outside CP-009 are never unkeyed plaintext content hashes | [ARCH] (CONF §5.2 L202; MVP §10 L633) | CT-EXT-77 |
+| INV-EXT-75 | The confidential layer reuses the baseline broker, hooks and binding/job/receipt schemas; every EXT record and message reserves a critical-flagged `extensions` map so those additions need no second framework | [ARCH] reuse (CONF preamble L9; MVP §4 L330); extension map [PROPOSED] | CT-EXT-03 |
+
+## 5 Versioning and compatibility
+
+| Item | Version carrier | Evolution rule | Tag |
+|---|---|---|---|
+| This seam | `SEAM_VERSION = "0.1"` in `nv-stx-extension-api`, `nv-stx-extension`, the SDK crates; `SEAM_VERSIONS` in `nv-stx-package` | Bumped with every normative change of this document | [PROPOSED] (brief §4) |
+| Manifest `extension` object | `extension.extension_version: u16` + `required_features` + critical `extensions`; the core `schema` tag (`nv-stx.artifact.v1`) is SEAM-19's (§3.14 there) | Because the `extension` object is `deny_unknown_fields`, a new optional field first ships as a non-critical `extensions` entry and is promoted to a field only with the next `extension_version`; a field a host must understand is introduced behind a `required_features` entry or a critical extension; removal or semantic change is a new `extension_version` | [ARCH] unknown required ⇒ reject (MKT §9 L493) |
+| Worker RPC | `nvwk/<major>`, negotiated `rpc_version`, feature bits | Protobuf fields additive; new required behaviour via required feature bit; a receiver never re-encodes and forwards a message (as SEAM-08) | [ARCH] versioned RPC and negotiation (MVP §4 L300, L304) |
+| Provider C ABI | `NVSTX_PROVIDER_ABI_MAJOR/MINOR`, `nvstx_hdr_t.required_flags`, prefix-size rule | As SEAM-10 §3.3 | [ARCH] versioned C ABI (MVP §4 L304) |
+| Contract families | `nv-stx.<family>.v<major>` + minor in descriptor | Minor additive; major is a new family ID that a host supports alongside or instead of the old one | [PROPOSED] |
+| Hook catalogue | `HookId` codes | Append-only; a semantic change is a new hook; retired hooks keep their code and are rejected at bind | [PROPOSED] |
+| Capability registry | name + version suffix where needed | Append-only | [PROPOSED] |
+| Configuration descriptor | `descriptor_version`, `schema_version`, `schema_digest`; pinned JSON Schema 2020-12 | Bindings pin the schema digest; altered or mismatched descriptors rejected | [ARCH] (MKT §9 L316; PCFG §2 L21-L23) |
+| Extension records | SEAM-03 record-version protocol | Unknown required ⇒ reject; plugin-owned state carries no compatibility guarantee across plugin changes | [ARCH] (MVP §20 L1458; SEAM-03) |
+| Plugin state, checkpoints, outputs across plugin changes | none | No migration, conversion, rollback or legacy retention; the operator owns compatibility | [ARCH] (MVP §20 L1452-L1460) |
+| SDK crates | Independent SemVer (SEAM-01 §3) | Breaking change = major and a new `nvwk` or ABI major | [ARCH] SDK version policy exists (MKT §11 L592) |
+| Formats, provider ABI, hook semantics, package-state schemas | versioned from the first prototype | - | [ARCH] (MVP §21 L1584) |
+
+Mixed-version rollout [ARCH]: a binding or provider generation is activated only on executors that support
+its required ABI, family and features; unready nodes are excluded rather than given a weaker plan (DIST §5
+L136; MVP §15 L1035). Older nodes reject unknown required profiles or capabilities (MVP §4 L333). The
+confidential layer extends these schemas without changing hook or object semantics (MVP §4 L330; CONF §1.3
+L72); [PROPOSED] every record and message here therefore reserves an `extensions` map with critical flags
+(SEAM-02 `ExtensionContext` rules). Later changes to the §4 contract decisions update the architecture plan
+and affected companion contracts in the same change [ARCH] (MVP §4 L349). The future-layer contract axis
+qualifies shared object/metadata semantics across adapters, typed plain/ciphertext ownership, versioned
+namespace/profile context, format round trips, unknown-profile rejection and baseline fast-path overhead [ARCH]
+(MVP §18 L1259); Section 4 extension contracts are exercised through the shared object engine with local and
+remote test adapters, without confidential hardware, proving extension readiness only, not TEE isolation
+[ARCH] (MVP §18 L1325).
+
+## 6 Failure semantics
+
+### 6.1 Error codes (registered with SEAM-20)
+
+Codes live in the SEAM-20 fragment `schemas/errors/ext.v1.toml` (domain `0x10`, SEAM-20 §3.4). The kind column
+uses the closed SEAM-20 §3.3 `ErrorKind` vocabulary, whose public `code` is the management problem code
+(`feature_not_installed`, `provider_unavailable` and `dependency_unavailable` are fixed names [ARCH] (ADMIN §1.1
+L42)); kinds and retry classes are [PROPOSED] and final at the M0 freeze with SEAM-20. A Retry class value in `code`
+style is the code's default SEAM-20 §3.10 `RetryClass` (the fragment's `retry`), and a class name in parentheses is
+also allowed at raise sites (`retry_allowed`); other parenthetical text only says what clears the condition. The rows
+still in prose (`EXT_BINDING_SUSPENDED`/`EXT_BINDING_REVOKED`, `EXT_HOOK_TIMEOUT`/`EXT_HOOK_ERROR`/
+`EXT_HOOK_INDETERMINATE`, `EXT_WORKER_CRASHED`/`EXT_WORKER_RESOURCE_EXCEEDED`, `EXT_LEASE_FENCED`,
+`EXT_OUTPUT_REJECTED`) take a class at the M0 freeze. Where SEAM-20 §3.6 lists a row for a code, that row's kind and
+retry win and this table follows it (SEAM-20 §3.4 registry rules).
+
+| Code | Raised when | Retry class | Kind (SEAM-20) | S3 surface (SEAM-07 maps) |
+|---|---|---|---|---|
+| `EXT_FEATURE_NOT_INSTALLED` | Function needs a package that is not installed | `after_change` (retry only after the package is installed; ADMIN §1.1 L42) | `feature_not_installed` | `501 NotImplemented` |
+| `EXT_PROVIDER_MISSING` | A selected or required provider, plugin or package is absent; never a silent `none` | `after_change` | `plugin_missing` | `503 ServiceUnavailable` |
+| `EXT_PROVIDER_UNAVAILABLE` | Selected or required provider failed or fail-stopped | `backoff` (`after_change`) | `provider_unavailable` | `503 ServiceUnavailable` |
+| `EXT_DEPENDENCY_UNAVAILABLE` | Installation waiting for dependencies | `backoff` | `dependency_unavailable` | `503` |
+| `EXT_PACKAGE_REJECTED` | An extension check V8 (extension part), V9, V10, V11 or V12 failed inside SEAM-19 step 8 (§3.6); the subcode (`foreign_language_worker`, `undeclared_native_dependency`, `descriptor_invalid`, `schema_digest_mismatch`, `class_not_permitted`, `manifest_inconsistent`, `capability_ceiling`, `resource_ceiling`, `error_declaration_invalid`) is a detail param only | `no` | `validation_failed` | - |
+| `EXT_ABI_INCOMPATIBLE` | Runtime/family ABI unsupported at activation (provider family major/minor, §3.19.1); verification-time ABI failures are SEAM-19 `DEP_ABI_INCOMPATIBLE` | `after_change` (retry only after a compatible provider or host release is installed; never an on-card rebuild, MKT §5 L182) | `runtime_abi_incompatible` | - |
+| `EXT_UNSUPPORTED` | Reserved or unsupported feature/method | `no` | `unsupported_feature` | `501` |
+| `EXT_BINDING_INVALID` | Bundle/DAG/ceiling/config validation failed at bind | `no` | `validation_failed` | - |
+| `EXT_BINDING_SUSPENDED` / `EXT_BINDING_REVOKED` | Gate required by a suspended/revoked binding | not retryable until changed | `state_conflict` | per SEAM-20 §3.20 (`state_conflict` → `400 InvalidRequest`); another status needs a per-code `s3` override approved by SEAM-20 in `ext.v1.toml` |
+| `EXT_GENERATION_STALE` | Pinned binding/pipeline/provider/config generation no longer current | `refresh` | `stale_generation` | internal retry, then `503` |
+| `EXT_CAPABILITY_DENIED` | Host call outside the allowlist or effective capability set | `no` | `permission_denied` | - (worker-side) |
+| `EXT_HANDLE_INVALID` | Unknown, foreign, expired or revoked handle | `no` | `invalid_argument` | - |
+| `EXT_HOOK_DENIED` | A gate returned Deny | `no` | `gate_rejected` | `403 AccessDenied` (SEAM-07 decides exact code) |
+| `EXT_HOOK_TIMEOUT` / `EXT_HOOK_ERROR` / `EXT_HOOK_INDETERMINATE` | Gate failed per its failure policy | per policy | `gate_indeterminate` | `403 AccessDenied` + product extension (SEAM-20 §3.20; SEAM-07 §3.23), or a committed `Pending` acknowledgement under `store-then-quarantine` |
+| `EXT_HOOK_COMBINATION_UNSUPPORTED` | Unsupported hook combination in one package; the diagnostic names the hooks and the supported combinations (§3.10.2) | `no` | `unsupported_feature` | - |
+| `EXT_WORKER_CRASHED` / `EXT_WORKER_RESOURCE_EXCEEDED` | Worker died or hit a limit | job: retryable; sync gate: per policy | `gate_indeterminate` (worker death on a gate, SEAM-20 §3.24) | as hook failure |
+| `EXT_LEASE_FENCED` | Job lease expired or fence advanced | not retryable for this attempt | `fenced` | - |
+| `EXT_JOB_CANCELLED` | Operation under a cancelled job | `no` | `cancelled` | - |
+| `EXT_JOB_DEAD_LETTER` | Job reached dead-letter after exhausting its attempts (§3.18.1) | `after_change` (authorised replay) | `state_conflict` | - |
+| `EXT_SINK_INDETERMINATE` | External side effect outcome unknown (job `indeterminate`) | `reconcile` | `outcome_unknown` | - |
+| `EXT_OUTPUT_REJECTED` | Proposal failed a kernel recheck (wraps the SEAM-05 code) | per wrapped code | kind of the wrapped SEAM-05 code, which is the surfaced code | - |
+| `EXT_LINEAGE_DENIED` | Source-dependency or destination authorization fails | `no` | `permission_denied` | `403 AccessDenied` |
+| `EXT_FANOUT_EXCEEDED` / `EXT_CYCLE_REJECTED` | Workflow bounds | `no` | `limit_exceeded` / `validation_failed` | - |
+| `EXT_CONFIG_INVALID` | Stored configuration fails re-validation against the pinned descriptor when the host starts a worker or prepares `CONFIG_APPLY` (for example after restore); field-level results on management routes use SEAM-17 codes (`validation_failed`, `MGT_FIELD_INVALID`, `MGT_PATCH_PATH_INVALID`) | `no` | `validation_failed` | - |
+| `EXT_CONFIG_CALLBACK_UNAVAILABLE` | Broker-side failure of the callback preview worker (no admitted release, spawn failure, crash, budget kill, deadline) (§3.22.5) | `backoff` | `dependency_unavailable` (surfaced on the route as `dependency_unavailable` with `detail_code = MGT_VALIDATION_UNAVAILABLE`, SEAM-17 §3.8) | - |
+| `EXT_SCHEMA_DIGEST_MISMATCH` | Request pinned a different schema digest | `refresh` | `stale_generation` | - |
+| `EXT_BACKPRESSURE` | Binding backlog over bound under `throttle-source` | `backoff` | `overloaded` | `503 SlowDown` (SEAM-21) |
+| `EXT_RPC_VERSION_UNSUPPORTED` | No common worker RPC version | `no` | `runtime_abi_incompatible` | - |
+| `EXT_MODE_EPOCH_STALE` / `EXT_DEV_MODE_REQUIRED` | Development artifact or session from an old `development_epoch` / outside development mode | `no` | `fenced` / `state_conflict` | - |
+
+Generic artifact verification failures (layout, manifest schema, digests, target, ABI, dependencies, signature,
+provenance, revocation, anti-rollback, development-only, source-only content) are reported with SEAM-19's `DEP_*`
+codes (`schemas/errors/dep.v1.toml`, SEAM-19 §3.15, §6); this seam registers no duplicate for them.
+
+[ARCH] Missing or incompatible plugins produce explicit operation failures, never an unauthorised substitute
+or skipped protection (MVP §20 L1460). Errors never echo credentials, foreign IDs or sensitive values (PCFG §4
+L93) and never leak foreign names or counts (MKT §17 L762).
+
+### 6.2 Failure handling
+
+| Failure | Behaviour | Tag |
+|---|---|---|
+| Worker crash during a sync gate | Request fails or queues per failure policy; candidate not released; broker fences the worker's grants and waits for DMA quiescence before buffer reuse | [ARCH] (MKT §6 L226; MKT §5 L188) |
+| Worker crash during a job | Lease expires; job → `retryable`; idempotent retry; stale outputs fenced | [ARCH] (MKT §16 L716) |
+| Unresponsive worker | `CANCEL`, grace, then `SIGKILL` of its cgroup; management stays responsive | [ARCH] (MKT §5 L188; CPD §6 L257) |
+| Provider fail-stop (in-process or C ABI) | Affected operations unavailable or qualified alternate; buffers pinned until completion or fencing; data service may stop; management host stays available to diagnose and replace | [ARCH] (MVP §20 L1448; ADMIN §1.1 L44) |
+| Provider process crash | Host login and package management unaffected [ARCH] (CPD §6 L263; MKT §3 L74); routes served by the provider return `provider_unavailable` [ARCH] (ADMIN §1.1 L42); systemd restarts the unit under its SEAM-19 restart policy [PROPOSED] | as cited |
+| nv-stx-storage restart | Fenced jobs resume only on eligible workers [ARCH] (MVP §17 L1199); in-flight sync gates fail with their request, durable jobs resume by lease expiry on any eligible node and plan caches rebuild from CP-019 [PROPOSED] | as cited |
+| nv-stx-lb restart | No plugin state lost and no cancelled job revived [ARCH] (MVP §17 L1199); in-flight admission receipts are discarded with their requests [PROPOSED] | as cited |
+| CP-019 unavailable | No installation/binding change can commit; resolvers that cannot validate the pinned generation reject instead of using a stale plan; node-local package management still works | [ARCH] (MKT §16 L716; CPD §1 L49) |
+| Host journal write failure | The mutation fails explicitly; reads remain | [ARCH] (MVP §20 L1418; ADMIN §1.1 L36) |
+| Interrupted upload or installation | Resumes from verified ranges or reports an explicit failed/incomplete outcome; nothing partial executes | [ARCH] (ADMIN §5.2 L202; CPD §6 L253) |
+| Console disconnect | New distribution pauses; admitted workloads continue; no per-request console dependency | [ARCH] (DIST §4 L123) |
+| Destination outage | Retries with backoff then dead letter (`EXT_JOB_DEAD_LETTER`); foreground S3 is not exhausted | [ARCH] (CPD §3 L99) |
+| External side effect unknown | Job `indeterminate` (`EXT_SINK_INDETERMINATE`); explicit reconciliation | [ARCH] (MKT §10 L499) |
+| Feed gap | Binding `Suspended(feed-gap)`; explicit reprocess or rebuild | [ARCH] (FPC §4.1 L64) |
+| Development mode disable | Unsigned/development states ineligible; workers terminated; production re-verification required | [ARCH] (PDE §3 L68; DIST §2.1 L65) |
+
+## 7 Security and isolation
+
+| Threat | Control | Tag |
+|---|---|---|
+| Malicious tenant worker reads another namespace | Broker-derived context; session-local handles; namespace in every key/cursor; separate process per binding generation | [ARCH] (MKT §4 L157; MVP §18 L1299) |
+| Worker escapes to raw storage, database or devices | No paths, credentials, devices; seccomp, namespaces, Landlock; CP-019 is the only database client | [ARCH] (MKT §14 L675; MVP §6 L387) |
+| Worker forges broker handles or RPC messages | Session-local handle tables; method allowlists; protocol violations kill the session | [ARCH] (CPD §6 L257) |
+| Stale worker publishes after revoke/cancel | Job fence and binding generation checked in the publication transaction | [ARCH] (MKT §16 L716) |
+| DMA into reassigned memory | Fence, drain or prove completion, clear, relabel, new ownership generation | [ARCH] (MVP §6 L428) |
+| Plugin widens authority via manifest or config | Requests are not permissions; intersection; bucket controls cannot edit process arguments, paths, destinations or privileges without a typed constrained capability | [ARCH] (MKT §9 L493; PCFG §5 L109) |
+| Derived output launders access | Lineage dependency policy on every read; audited independent release | [ARCH] (MKT §14 L677) |
+| Plugin replaces core enforcement | Authentication, metadata isolation and retention/durability enforcement stay kernel/product-provider owned | [ARCH] (ADMIN §5 L176; MKT §6 L226) |
+| SSRF or exfiltration through connectors | No interfaces; broker egress with destination + operation grants, address filtering, redirect restriction, credential injection | [ARCH] (MKT §14 L673; CPD §3 L97) |
+| Malicious descriptors or schemas | Admission lint, no remote `$ref`, linear-time regex, no executable UI, private scoped caches | [ARCH] (PCFG §5 L111; MKT §9 L322) |
+| Tampered or replayed package | Digest, signer/builder identity, provenance, revocation freshness; upload bound to authority, target and generation | [ARCH] (DIST §2 L37; ADMIN §5.2 L202; ADMIN §8 L259) |
+| Console compromise | Card verifies independently; console cannot mint signatures, activate buckets or read objects | [ARCH] (ADMIN §1.3 L72; DIST §4 L121) |
+| Full-card debugger in development | No production or key-secrecy claim; relaxations recorded and excluded from isolation claims | [ARCH] (DIST §2.1 L57; PDE §5 L109) |
+
+What never crosses this seam: SigV4 secrets, root KMS credentials, raw database connections, unrestricted
+object URLs (MKT §9 L392); native addresses, MRs, rkeys (MKT §9 L414); secret values (ADMIN §5.1 L188);
+customer content into shared code caches (MVP §6 L490); plaintext or live S3 requests to the marketplace or
+console (MKT §3 L109). Native process confinement protects other tenants only within the qualified OS/device
+threat boundary and does not hide plaintext from a provider controlling the OS [ARCH] (MKT §14 L681).
+Trusted providers in shared processes are part of the baseline TCB [ARCH] (MVP §6 L428; MVP §20 L1440).
+
+## 8 Performance and resource budgets
+
+| Item | Requirement | Tag |
+|---|---|---|
+| Empty and metadata-hook overhead | Measured in M0 and part of its exit evidence | [ARCH] (MVP §21 L1570) |
+| No-binding fast path | Cached empty plan; no worker RPC, body copy or lookup; measured | [ARCH] (MKT §12 L600; MVP §18 L1257) |
+| Target for the empty plan | One cache lookup and no heap allocation per request; ≤ 1 µs p99 added on BF3 Arm cores | [PROPOSED], M0 measurement |
+| Metadata gates | Small bounded invocation; bulk payload keeps its accelerated route | [ARCH] (MKT §12 L601) |
+| Body inspection | Bounded streaming buffers or qualified mapped windows; copies, memory bandwidth, isolation and compute accounted | [ARCH] (MKT §12 L603) |
+| Trusted providers | Direct/batched, no mandatory per-chunk RPC or cross-process copy; benchmark against the direct path | [ARCH] (MKT §12 L606; MVP §4 L343) |
+| Idle footprint | No plugin workers or compiler processes resident in an idle empty host; native workers, schema helpers and installation workers only on demand under separate budgets | [ARCH] (CPD §1 L37; MVP §3 L187) |
+| Per-idle-namespace cost | No process, VF or protection domain per idle namespace; lazy allocation | [ARCH] (CPD §1 L63; MKT §17 L758) |
+| Whole-stack fit | Active workers, warm instances, artifact verification, queues and pinned buffers included in admission budgets; whole-stack plugin resource fit is M0 exit evidence | [ARCH] (MKT §3 L123; MVP §21 L1570) |
+| Combined development profile | Includes enabled representative bundled packages; an empty plugin host is insufficient evidence | [ARCH] (MVP §3 L230; CPD §6 L277) |
+| Benchmark profiles | Disabled, metadata-only, streaming, full validation, async OCR/vector, derived GET, separately on BF3/BF4 up to 64 storage nodes | [ARCH] (MKT §12 L624) |
+| Throughput arithmetic | 400 Gbit/s ≈ 50 GB/s; a 2 GB/s full-content processor needs ≥ 25 workers to match it; arithmetic, not a benchmark | [ARCH] (MKT §12 L620) |
+| fsp01 envelope | 16 Arm cores, 32 GB, ≈ 2 GB used by resident platform services; worker defaults (§3.30) must fit with TiKV/PD, nv-stx-lb, nv-stx-storage and the agent; memlock ≈ 4 GB caps registered memory for native profiles | brief §6 facts; budget split [PROPOSED] |
+
+## 9 Stage applicability
+
+Stage definitions per MVP §21 L1556-L1584 and PDE §7 L141-L153. The single development card is fsp01's
+BlueField-3 B3220 (16 Cortex-A78AE, 32 GB, DOCA 3.0.0058, Ubuntu 22.04, kernel 5.15.0-1065-bluefield,
+glibc 2.35, data disk host-exported over NVMe-oF and therefore development-only, no time sync after reboot).
+A single card qualifies only its supported local scenarios; multi-card, rack-loss and production-scale
+claims need their own hardware [ARCH] (MKT §11 L513; MKT §17 L767). A VM or hardware-free run cannot qualify
+plugin integration, and single-card success cannot qualify multi-card RDMA or independent failure domains
+[ARCH] (MVP §1 L22; MVP §3 L240; PDE §1 L11-L13); off-card unit tests, schema linting and static analysis are
+reported separately and never count as integration evidence [ARCH] (MVP §20 L1526, L1532; MKT §9 L337).
+
+Honest limits of fsp01 for this seam [PROPOSED labelling rules, from brief §6 facts]: (1) the B3220 is one card,
+BF3 only; no BF4 and no second card exist, so every BF4, multi-card, remote-RDMA, LB-failover and rack claim is
+"needs more hardware"; (2) `/mnt/kingston1tb` is the fsp01 host's NVMe exported over NVMe-oF/RDMA, which fails
+MVP §1 constraint 3 (DPU-owned or DPU-accessed disks without a host storage service), so every storage-backed
+EXT result (receipts, publication, jobs, lineage, restore) is labelled `dev-only:host-nvmeof` and cannot satisfy
+the M0 stop/go criterion "access local disks without host services" [ARCH] (MVP §21 L1582); (3) the B3220 SKU,
+DOCA 3.0.0058 and kernel 5.15.0-1065-bluefield are not yet a qualified BF3 profile, so DEV-0..DEV-3 evidence on
+fsp01 is development evidence until M0 records the SKU/OS/BSP matrix [ARCH] (MVP §21 L1566, L1570); (4) resident
+kubelet, OVS, DMS and XLIO (≈ 2 GB) count against the whole-stack plugin resource fit; (5) the card clock is
+unsynchronised after reboot (set it from the host before any signature, lease or expiry test); (6) the card runs
+hot and its SSD has dropped off the bus once, so worker-confinement soak, fan-out and backlog tests run in short
+bounded bursts behind a thermal guard; (7) there is no gdb/lldb on the card, so DEV-1 source debugging needs
+on-demand development tooling delivered through the normal channel [ARCH] (PDE §7 L146), and until then DEV-1
+debugging evidence is trace/dump based.
+
+| Stage | Frozen / built / qualified for this seam | Provable on the single fsp01 BF3 | Needs more hardware |
+|---|---|---|---|
+| **M0** | Freeze [ARCH]: Section 4 extension contracts and initial versioned record/RPC/profile schemas; Section 20 kernel/provider and multi-hook API contracts; native Rust artifact/signature/ABI contract (MVP §21 L1566, L1570); hook/provider contracts, single target, pinned toolchain/SDK, native ABI/loading policy, signing roots (MVP §23 L1690); descriptor profile, keywords/formats, numerics, field action mapping, callback limits, route/error schemas (PCFG §7 L203). Concretely: the manifest `extension` object v1 and `privileges` schema (core: SEAM-19 §3.14), extension checks V8-V12 inside SEAM-19's verification steps, hook codes, `HookDescriptor`, capability registry, `nvwk/1`, `nvpv/1` frame types (including `DATA` and `BODY_FOLLOWS`) and dispatch header, provider C ABI v1 header, contract-family registry (with `body_encoding`, `host_methods[]`, `session_secret`), §3.8 record semantics with SEAM-03, §3.7/§3.16/§3.18 state machines, error codes in `ext.v1.toml`; decide OD-EXT-01..09, 12, 17, 18, 19, 22, 25, 27, 28, 29 (OD-EXT-15 is resolved: SEAM-17 owns the PCFG engine; OD-EXT-08 and OD-EXT-19 are decided with their SEAM-19 owners OD-DEP-07/08 and OD-DEP-17) and record BF3 values for OD-EXT-14 (OD-EXT-10, 11, 13, 21, 23, 24 are M1; 16, 20 are M2). [ARCH] M0 also pins required-capability negotiation, namespace/profile identity rules, record/envelope extension strategy and commit/read hook semantics (MVP §23 L1688), freezes the action/resource matrix and API schemas with the kernel/provider interfaces (ADMIN §8 L245) and the source/artifact/ABI and enrollment trust contracts (DIST §6 L153); its first deliverable is the feasibility report, versioned plugin/provider interface prototypes and a reproducible hardware benchmark harness (MVP §23 L1692). Built: zero-plugin host proving package verify/install/configure/restart (CPD §6 L248; MKT §16 L724), local SDK prototype and first sample, sandbox prototype. Exit evidence [ARCH]: scoped-provider trust model, local authoring demo, whole-stack plugin resource fit, measured empty/metadata-hook overhead (MVP §21 L1570) | Zero-plugin host on BF3 with no TiKV/disk/RDMA; sandbox controls on kernel 5.15 (user/mount/pid/net namespaces, seccomp, Landlock ABI v1, cgroup v2 delegation: qualify, do not assume); spawn and `HELLO` latency; empty-plan and metadata-gate overhead; `cdylib` vs static dispatch for CP-010 LZ4 (CPU compress, DOCA 3.0 decompress) and CP-011 AES-GCM batches (software baseline; whether DOCA AES-GCM on DOCA 3.0.0058 is usable: qualify in M0, OD-EXT-25) (OD-EXT-03); golden manifest/RPC fixtures byte-identical on aarch64 and x86_64; resource fit with resident kubelet/OVS/DMS baseline (≈ 2 GB). Set the card clock from the host before any signature-validity test | BF4 SKU feasibility and whole-stack plugin fit on BF4; DPU-owned (or DPU-accessed, no host storage service) data disks for every storage-backed result, because fsp01's NVMe-oF disk cannot meet MVP §1 constraint 3; M0 is stop/go if the database, data path, product providers and representative processing packages do not fit or local disks cannot be accessed without host services [ARCH] (MVP §21 L1582) |
+| **DEV-0** | [ARCH] Actual core with zero plugins; management verified; development enabled locally; PDK registered; transfer an unsigned valid development plugin through the same package API and reject it outside the mode; install real CP-014/019/021/013/018/023 slices through the framework; instrumentation from the empty host (MVP §21 L1560; PDE §7 L145). EXT: both verifier modes, host installation journal, static foundation providers, CP-023 as a `process` provider over `nvpv/1` | All of it on fsp01 as development evidence (the card is not yet a qualified BF3 profile), with storage results labelled `dev-only:host-nvmeof` | DPU-owned media for any qualification label (SEAM-04); a qualified BF3/BF4 SKU [ARCH] (MVP §21 L1560) |
+| **DEV-1** | [ARCH] Physical-card PDK, off-card builds, unsigned iterative deployment, console/CLI/MCP, real S3 scenarios, causal traces, core/plugin debugging, SSH/OS recovery; a small plugin exercises the tools (MVP §21 L1561; PDE §7 L146). EXT: `nv-stx-plugin new/test/dev/pack`, manifest and descriptor generation, local form preview, sandboxed executor, `nvwk/1`, `put.admit`/`object.committed` dispatch, hook-level trace spans | All of it on fsp01, except native source debugging until an on-demand debugger is delivered (none on the card); storage-backed S3 scenarios labelled `dev-only:host-nvmeof` | - |
+| **DEV-2** | [ARCH] CP-007 validator and CP-008 derived-output prototype through the public SDK with real receipts, jobs and grants; an agent builds, deploys, configures, runs, diagnoses an injected failure, fixes and reruns without signing or database edits (MVP §21 L1562; PDE §7 L147). EXT: receipts and required pre-publication receipt aggregation, release decision, outbox consumers, `JobCoordinator`, idempotency key, job fencing, `OutputWriter` → `PublicationSink`, `LineageGuard` on GET/HEAD/COPY, no-binding fast path, correlated private checkpoints | All of it on fsp01 with explicitly configured single-member TiKV/PD groups [ARCH] (MVP §3 L230), labelled `dev-only:host-nvmeof` | Job lease takeover and LB-to-storage `HookCorrelation` across cards (DEV-4) |
+| **DEV-3** | [ARCH] Remaining first-party providers/packages on the same environment at their M1/M2 scope; contract changes rerun real consumers and isolation checks (MVP §21 L1563; PDE §7 L148). EXT: CP-001..CP-004 bucket plugins, CP-005/CP-006/CP-020 process providers, CP-009..CP-012 `cdylib` providers, CP-022 in nv-stx-kms, reference `AuthenticationProvider`, egress broker, eight-combination matrix with absent packages | Most: combined single-DPU profile including a separate nv-stx-kms process [ARCH] (MVP §3 L230); local CP-020 publisher; CP-001 to a destination on the lab network | CP-005 reference destination is another nv-stx cluster [ARCH] (CPD §3 L121): second card or cluster; CP-020 takeover needs a second LB member |
+| **DEV-4** | [ARCH] Real multi-card failure tests and BF3/BF4/DOCA/RDMA/resource/attestation/durability qualification through M1-M3 (MVP §21 L1564; PDE §7 L149). EXT: job lease takeover across nodes, LB failover with `HookCorrelation`, direct-endpoint gates on other nodes, remote and native-mapped processing profiles, signed production admission with debug removed | Only local profile pieces (brokered native operations on DOCA engines of the same card, labelled local) | ≥ 2 cards with a qualified fabric (same-card loopback is not remote RDMA [ARCH] PDE §8 L169); BF4 |
+| **M1** | [ARCH] Mandatory ExtensionHost/broker/bindings, signed private-package verification, isolated native ARM64 Rust execution, durable jobs, local SDK/runner; full OpenAPI/CLI administration, complete plugin inventories/lifecycle; initial CP-001..CP-007, CP-008 prototype; optional CP-009..CP-011; exit: shared-contract substitution, format compatibility, unknown-security-profile rejection, tenant install vs owner activation, correlated multi-hook execution, disabled-path behaviour, stale/cancelled job fencing, required pre-publication receipts, package/provider admission, real enabled-package combined-DPU tests (MVP §21 L1571); configuration APIs, CLI, reliable rollout events, local preview (PCFG §7 L203); minimum PUT/GET metadata and committed-event hooks (MKT §16 L720); M1 delivers the framework, local developer tools, signed private-package installation and initial bundled implementations, with full declared behaviour continuing through M2/M3 (MVP §1 L20; MKT intro L5); plugin list/detail/lifecycle at all three administrative levels (ADMIN §8 L245); M1 integration acceptance exercises the real card, core, actual providers and hardware paths, never a VM (ADMIN §9.5 L328); core plugin/provider admission must pass before an MVP stores customer data (MVP §18 L1364); the first MVP proves the mandatory plugin framework and bundled M1 packages (MVP §1 L42) | Combined single-node development profile on BF3 with enabled representative packages; zero-plugin acceptance (MVP §18 test 40); configuration suite (test 37); developer acceptance (test 38); install/activation (test 26); eight combinations (test 34, development-labelled) | Combined single-node BF4; 3-4-node BF4 replicated storage for multi-node routing, job failover and direct-endpoint gate tests [ARCH] (MVP §21 L1571) |
+| **M2** | [ARCH] Complete supported CP-001..CP-008 behaviour; streaming/final gates, quarantine/composition, qualified RDMA-compatible plugins; exit: all-required-validator aggregation, multipart/COPY/direct-path parity, source-dependent output ACLs, native buffer-lifetime tests, qualified backup/telemetry providers, bounded backlog under failed destinations (MVP §21 L1572). EXT: `store-then-quarantine`, dispositions, `brokered-native`/`native-mapped`/`remote` profiles, remote workers, `get.represent` materialization | Local brokered-native and native-mapped profiles as development evidence; quarantine and composition on one card | Two or more cards and fabric for remote processing, cross-namespace RDMA and direct-worker failure tests [ARCH] (MVP §18 L1333; MVP §21 L1572) |
+| **M3** | [ARCH] All supported plugin/provider profiles under 8-64-node load, signed offline updates, operator-supplied plugin restore, rack/load scheduling, execution-resource isolation; exit: crash and resource-abuse tests, revocation/upgrade/restore, measured copy/latency/throughput, independent-author onboarding, supported provider compatibility matrix (MVP §21 L1573) | BF3 development results reported separately only [ARCH] (MVP §21 L1573) | 8-64 BF4 nodes across racks |
+
+## 10 Conformance tests
+
+Every package/provider release also passes MVP §18's existing-consumer, pre/post harness-health and
+paired-positive/falsification gates [ARCH] (CPD §6 L242); MVP §18 and the CP-019/CP-021/provider specifications
+carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
+
+| ID | What | Level | First stage |
+|---|---|---|---|
+| CT-EXT-01 | Zero-plugin boot: empty inventory, management ready, S3 unavailable, no dummy providers, no worker/broker running; authenticate, inspect, upload/install/configure a package, restart mid-journal-update, remove every plugin including CP-023 (MVP §18 test 40; MKT §17 item 29); removing the final plugin neither reinstalls it nor erases console identity (PDE §8 L164) | real-card | M0 |
+| CT-EXT-02 | Resumable upload: chunk replay, conflicting chunk, interrupted session, abort reclaims, restart resumes verified ranges | real-card | DEV-0 |
+| CT-EXT-03 | Unknown required feature/capability/profile/critical extension rejected (SEAM-19 step 3, `DEP_MANIFEST_UNKNOWN_REQUIRED`); unknown field in the `extension` object rejected (`deny_unknown_fields`); non-critical unknown `extensions` entry ignored | golden-fixture | M0 |
+| CT-EXT-04 | Production rejects unsigned and development artifacts; development accepts unsigned only under the current epoch with explicit statuses; digest/target/ABI/quota checks active in both; no Cargo, compiler or build hook runs on the card in either mode (PDE §7 L145; PDE §8 L163) | real-card | DEV-0 |
+| CT-EXT-05 | Partial package, archive traversal, symlinks, oversize, `.crate`, install script, wrong ELF machine all rejected; nothing executes | unit + real-card | DEV-0 |
+| CT-EXT-06 | Paired: C/C++ plugin-owned worker rejected; Rust worker with a declared qualified native dependency admitted under the qualified profile; undeclared unsafe/FFI rejected in production (MVP §18 test 44; shared with CT-FFI-24) | real-card | M1 |
+| CT-EXT-07 | Manifest canonical JSON and release digest are byte-identical across aarch64 and x86_64 builds of `nv-stx-package` | golden-fixture | M0 |
+| CT-EXT-08 | Wrong CPU feature, newer glibc symbol, unsupported BSP/DOCA range each rejected with SEAM-19 `DEP_TARGET_MISMATCH` (step 5) | real-card | DEV-0 |
+| CT-EXT-09 | Installation, binding, job, evidence and release state machines match `ext-state-machines.v1.json` (property tests over random transition sequences) | unit | M0 |
+| CT-EXT-10 | Tenant installation executes on no bucket; only an owner/delegate activates; distribution and S3 bucket configuration cannot activate other buckets (MKT §17 item 3) | real-card | DEV-2 |
+| CT-EXT-11 | Required bundle validated atomically; invalid optional combinations, DAG cycles and unsupported combinations rejected with actionable diagnostics | unit + real-card | DEV-2 |
+| CT-EXT-12 | Disable/revoke/remove/drain succeed with crashed worker, missing release, invalid stored settings and failing callbacks | real-card | DEV-2 |
+| CT-EXT-13 | System revoke inherited by tenant installations and bindings; child re-enable rejected; replayed enable rejected; re-admission creates a new generation | real-card | M1 |
+| CT-EXT-14 | Desired vs effective state and reasons displayed for suspended (revoked parent, missing profile, feed gap) bindings | real-card | M1 |
+| CT-EXT-15 | Retired (never assigned; kept so IDs stay append-only) | - | - |
+| CT-EXT-16 | Capability intersection: property test that no combination of inputs yields a capability absent from any input | unit | M0 |
+| CT-EXT-17 | Same-name tenants/namespaces/buckets/bindings on shared services: foreign handles, cursors, state keys, jobs and receipts fail without leaking names or counts (MKT §17 item 16) | real-card | M1 |
+| CT-EXT-18 | Plugin `Continue` on a request CP-018 denied still fails; plugin success cannot override any denied core operation (CPD §3 L135) | real-card | DEV-2 |
+| CT-EXT-19 | `nvwk/1` frame and body fuzzing: oversize, unknown types, reserved bits, truncated bodies, out-of-order streams; bounded allocation | unit (fuzz) | M0 |
+| CT-EXT-20 | Static ELF/link checks: no tenant library mapped into lb/storage/kms/agent; agent binary contains no extension runtime; runtime check of `/proc/<pid>/maps` | unit + real-card | DEV-1 |
+| CT-EXT-21 | RPC version negotiation and required feature bits; `release_digest` mismatch in `HELLO` kills the worker | golden-fixture + real-card | DEV-1 |
+| CT-EXT-22 | Failpoint inside the publication transaction proves no plugin call occurs while it is open | real-card | DEV-2 |
+| CT-EXT-23 | All-required-receipts: one Allow with another required gate pending/denied/revoked cannot release; exact-candidate binding (M1 initial, M2 complete) | real-card | DEV-2 |
+| CT-EXT-24 | Required hook whose package was removed: requests reject or queue per policy; gate never vanishes | real-card | M1 |
+| CT-EXT-25 | Receipts minted only by the broker; reuse succeeds only on exact match; cross-binding and cross-namespace reuse rejected | unit + real-card | DEV-2 |
+| CT-EXT-26 | Release transitions, dispositions with expected generation, legal hold preserved, scanner removal leaves pending/malicious unchanged | unit + real-card | M2 |
+| CT-EXT-27 | Gate enforced at the data-serving worker: forged/stale `HookCorrelation`, request reaching storage directly, binding generation changed between LB and storage | real-card (local), multi-card (direct remote) | M1 |
+| CT-EXT-28 | `get.admit` deny before any transfer authority; whole-object `get.inspect` gate without prior receipt is rejected rather than streaming then failing | real-card | M1 |
+| CT-EXT-29 | `object.committed` job failure or deny never alters the acknowledged PUT | real-card | DEV-2 |
+| CT-EXT-30 | Completion threads never call plugin code (code inspection + instrumentation that asserts thread role) | unit + real-card | M2 |
+| CT-EXT-31 | Derived outputs and mutation proposals rechecked: lock held, retention active, ACL revoked, quota exhausted each block the effect (shared with CT-LK-32) | real-card | DEV-2 |
+| CT-EXT-32 | `LineageGuard` on GET, HEAD, range, COPY source, accelerated authorization and downstream jobs; source ACL revocation blocks derived access before cleanup; audited independent release | real-card | DEV-2 (S3 paths), M2 (accelerated) |
+| CT-EXT-33 | Two-namespace isolation fixture on real shared XFS and TiKV/PD with a compromised worker: multiple tenants and namespaces per tenant, repeated names, private records/keys/allocations, scoped buffers; denial of foreign reads, scans, state and stale handles (MVP §18 test 3, L1250; MKT §11 L586) | real-card | M1 |
+| CT-EXT-34 | Worker reuse: authority change always starts a fresh process; a worker never serves two binding generations; late completions after reuse are rejected | real-card | M1 |
+| CT-EXT-35 | DMA fencing before buffer reuse after worker kill, cancel, timeout and debugger pause (MKT §17 item 8; PDE §8 L166) | real-card | M2 |
+| CT-EXT-36 | Sandbox negative/positive pairs: forbidden syscalls, privilege escalation, filesystem and network escape, foreign memory, CPU loop, memory/pid/fd exhaustion, inherited fds; management stays responsive; terminated workers are replaced and debug relaxations are recorded, not counted as isolation evidence (MKT §17 item 33; CPD §6 L257; PDE §8 L166) | real-card | DEV-1 |
+| CT-EXT-37 | Forged, foreign, expired and revoked handles fail; metadata hooks get no body handle; no address/rkey visible | real-card | DEV-1 |
+| CT-EXT-38 | Stale worker after cancel, lease expiry and binding change cannot publish (fence in transaction) | real-card | DEV-2 |
+| CT-EXT-39 | Duplicate and out-of-order events converge to one logical output per idempotency key | real-card | DEV-2 |
+| CT-EXT-40 | Fan-out, hop count and cycle bounds; generated prefixes excluded by default; no self-trigger loop | real-card | M1 |
+| CT-EXT-41 | Consumer behind retained outbox history becomes `Suspended(feed-gap)`; no silent skip | real-card | M1 |
+| CT-EXT-42 | LB restart and LB member failover neither erase plugin state nor revive cancelled jobs | real-card (restart), multi-card (failover) | M1 |
+| CT-EXT-43 | No-binding fast path overhead measured; standard DELETE/LIST/GET continue with unrelated packages disabled | real-card | M0 (measure), M1 |
+| CT-EXT-44 | Selected but missing provider returns `EXT_PROVIDER_MISSING` (`plugin_missing`) and a failed one `EXT_PROVIDER_UNAVAILABLE` (`provider_unavailable`); no `none`, raw or weaker fallback | real-card | DEV-3 |
+| CT-EXT-45 | Eight dedup/compression/encryption combinations with unselected packages physically absent; no KMS call on `none` (MVP §18 test 34) | real-card | M1 |
+| CT-EXT-46 | Trusted providers: measured dispatch per batch; no per-chunk RPC/copy; `cdylib` vs static comparison | real-card | M0 |
+| CT-EXT-47 | Provider admission: ABI mismatch, digest outside profile, below security floor, unadmitted host each rejected; replacement with safe drain (MVP §18 test 28) | real-card | DEV-3 |
+| CT-EXT-48 | Provider panic/fail-stop and native exception injection: affected operations unavailable, buffers retained, management host available | real-card | DEV-3 |
+| CT-EXT-49 | Exact warning text on every change through API, CLI and preview; API/CLI validation and the local form preview agree without a new compatibility approval step; no historical scan or removal blocker (ADMIN §8 L257) | golden-fixture + real-card | M1 |
+| CT-EXT-50 | Descriptor conformance: configless empty schema; enums, bounds, exclusive bounds, `x-nv-stx-step` (0.3 accepted with base 0.1 step 0.2; 0.85 accepted with 0.05 quantum), large integers and exact decimals preserved across SDK, CLI, API and preview (PCFG §7 L208); hidden fields preserved; secrets redacted | unit + golden-fixture | M0 |
+| CT-EXT-51 | Callback budgets enforced; mutating or network-fetching callbacks rejected; unavailable resolver reports unavailable; static, nested, enum, conditional and configless descriptors produce usable forms and typed SDK/API/CLI operations, and pre-creation previews resolve dynamic settings without storing drafts or creating an installation/binding (PCFG §7 L207) | real-card | M1 |
+| CT-EXT-52 | Descriptor inspection with stopped and crashed workers | real-card | DEV-1 |
+| CT-EXT-53 | Tenant templates cannot capture or fan out namespace secrets/destinations/resources; stale schema/ETag conflicts, idempotent retries, failover, partial worker application, safe drain/restart, create-only settings and desired/observed generation reporting behave identically through create and parent PATCH; identity-provider configuration cannot cross realms or grant roles, and schema/choice work stays out of the per-object/RDMA path (PCFG §7 L211-L212) | real-card | M1 |
+| CT-EXT-54 | Descriptor lint rejects HTML/JS/executable content, remote `$ref`, catastrophic regex and unknown required extensions within the management budget; secret contents never reach descriptors, reads, previews, options, errors, audit, logs or fixtures; no plugin can open a listener or register a route (PCFG §7 L210) | unit + real-card | M0 |
+| CT-EXT-55 | Reference `AuthenticationProvider`: out-of-process, cannot override `/v1/auth` or recovery routes, removal fences pending exchanges and sessions, local recovery still works (MKT §17 item 30) | real-card | M1 |
+| CT-EXT-56 | Restore of bindings/jobs under current revocation floors with operator-supplied artifacts; disabled bindings stay disabled; revoked execution not revived (MVP §18 test 28) | real-card | M1 initial, M2 |
+| CT-EXT-57 | Bucket owner cannot disable CP-005/CP-006 obligations, authorization or retention through any binding | real-card | M1 |
+| CT-EXT-58 | Development mode: remote enable refused; epoch change invalidates development verifications, workers and previews | real-card | DEV-0 |
+| CT-EXT-59 | TLS 0-RTT offered and replayed through different ingress members: no hook runs (MVP §18 test 9) | real-card (single ingress), multi-card | M1 |
+| CT-EXT-60 | Integration adapter admission only by system authority; tenant/bucket paths rejected | real-card | when an adapter ships |
+| CT-EXT-61 | Reserved FP-01..FP-04 methods return `EXT_UNSUPPORTED` | unit | M0 |
+| CT-EXT-62 | `plugins/*` depend only on the public SDK; first-party packages use no undocumented host method (allowlist diff) | unit (static) | DEV-2 |
+| CT-EXT-63 | Egress broker: SSRF targets, metadata service, redirects to other hosts/accounts, oversized responses rejected; credentials injected, never visible to the worker | real-card | DEV-3 |
+| CT-EXT-64 | Plugin-reported usage differs from broker counters; billing evidence follows broker counters | real-card | M1 |
+| CT-EXT-65 | DEV-2 agent loop: fresh checkout, CP-007/CP-008 build, unsigned deploy, injected failure, trace, fix, rerun, repeatable bundle (PDE §7 L153; MKT §17 item 28) | real-card | DEV-2 |
+| CT-EXT-66 | Job lease takeover on another node; remote worker claim/heartbeat/complete with fencing | multi-card | DEV-4 / M2 |
+| CT-EXT-67 | Scale: many dormant and active namespaces, warm-pool bounds, no per-idle-namespace process, 8-64-node plugin load (MKT §17 item 18) | multi-card | M3 |
+| CT-EXT-68 | Planner/policy/backup provider fixtures return proposals naming stale generations, foreign allocations or a delete of the last valid copy; the kernel rejects each, and a CP-018 decision bound to another principal, object or policy generation is refused at use | real-card | DEV-3 |
+| CT-EXT-69 | Routing with a plugin reporting zero latency on an executor that lacks the binding generation or provider version: the executor is never selected; no sticky session results | real-card (local), multi-card | M1 |
+| CT-EXT-70 | Zero-plugin host on fsp01 with DMS, DTS and OVS running: no NVIDIA adapter installed, no vendor service started or polled by nv-stx, management fully usable; an installed adapter fixture cannot be reached through a bucket binding or tenant installation | real-card | DEV-0 |
+| CT-EXT-71 | Replayed event IDs, forged candidate IDs and stale cache handles each fail authorization; ACL revocation blocks release before asynchronous index cleanup (MKT §17 item 9) | real-card | M2 (FP stages when they ship) |
+| CT-EXT-72 | Evidence-bundle linter: every result records hardware identity and label (`real-card`, `multi-card`, `dev-only:host-nvmeof`, `unit`); a bundle that claims integration from a mock, VM or host-only run, or multi-card evidence from one card, is rejected | unit | DEV-1 |
+| CT-EXT-73 | OpenAPI and RPC allowlist scan: no route or method creates receipts, publishes objects or takes raw paths, keys, rkeys or transaction handles | unit (static) | M1 |
+| CT-EXT-74 | API-COVERAGE register diff against the release's OpenAPI operation IDs, RPC/provider schemas and EXT tests (MVP §18 test 36) | unit (static) + golden-fixture | M1 |
+| CT-EXT-75 | Required index visible in the same transaction as the object; plugin index lag exposed as a watermark; a query through a lagging plugin index never returns a revoked object | real-card | M2 |
+| CT-EXT-76 | Unregister the PDK console and remove every plugin: the card stays claimed with its identity, revocation floors and journal; no bucket activation results from any distribution step | real-card | DEV-1 |
+| CT-EXT-77 | Two namespaces and two principals with identical content: no shared chunk ID, fingerprint or reuse; exported identifiers carry no unkeyed content hash; datasets include unique incompressible, compressible, duplicate, partially duplicate and already-encrypted content (MVP §18 L1246) | real-card | M1 |
+| CT-EXT-78 | `nvpv/1` large bodies: a 1 MiB `nv-stx.mgmt-handler.v1` request and a 4 MiB response cross as `BODY_FOLLOWS` + `DATA` under `CREDIT`; `body_total` above `body_bound` is refused before credit; byte count ≠ `body_total`, `DATA` without `BODY_FOLLOWS` and reserved flag bits are `protocol_violation`; golden fixtures for every frame type; fuzzing as CT-EXT-19 | unit (fuzz) + golden-fixture | M0 |
+| CT-EXT-79 | Manifest `errors[]`: invalid syntax, duplicate code, kernel-only kind or unknown retry class rejected by V12 (`error_declaration_invalid`); declared codes registered as domain `0x7F` at installation and rendered as `plugin_code`; an undeclared worker code becomes `ERR_PLUGIN_CODE_UNDECLARED` | unit + real-card | DEV-2 |
+| CT-EXT-80 | Agent session to a data-service-hosted management handler: with `nv-stx-provider@cp-020` hosted by nv-stx-lb and declaring `nv-stx.mgmt-handler.v1`, nv-stx-agent is refused on `providers/cp-020/nvpv.sock` and accepted on `provider-mgmt/cp-020/mgmt.sock`; nv-stx-lb is refused on `mgmt.sock`; a `HELLO` on `mgmt.sock` that lists any family other than `nv-stx.mgmt-handler.v1` gets `SESSION_ERROR` (`protocol_violation`); the lb host refuses `nv-stx.mgmt-handler.v1` on `nvpv.sock`; a CP-020 management route dispatches over the agent session; `nv-stx-provider@cp-023` (agent-hosted) and a data-service-hosted provider that does not declare the family have no `mgmt.sock` | real-card | DEV-3 |
+
+
+## 11 Related seams
+
+| Seam | Relationship | Shared types and rules |
+|---|---|---|
+| SEAM-01 workspace-crates (WS) | Crate homes, layers, `link-mode` (this seam decides OD-WS-04 via OD-EXT-03), unsafe allowlist for `sandbox::spawn` and `-rt`; `ProcessingAuthority` home (OD-EXT-28); agent linkage of `nv-stx-extension-api` for `nvpv/1` | `nv-stx-extension-api`, `nv-stx-package`, SDK crates; INV-WS-03/06/09/17 |
+| SEAM-02 domain-model (DM) | ID kinds 0x0040-0x005F (0x0049 is `EgressGrantId` `xg`, shared with NET; `DestinationGrantId` is AUZ 0x00D8 `gt`; SEAM-02 §3.2), generation types, `RequestContext`, `ExtensionContext`, `ProviderRef`, `DevelopmentEpoch` | `BindingGeneration`, `PipelineGeneration`, `ProviderProfileGeneration`, `LeaseGeneration`, `ArtifactDigest` (the release digest; declared in `nv-stx-types`, SEAM-02 §3.7b; semantics SEAM-19 §3.14) |
+| SEAM-03 metadata-store (MD) | Bytes of every extension record (including `PluginPackage`, administrative family `0x0D`, SEAM-03 §3.4.6), outbox envelope and consumers (event classes and the hook mapping of §3.18.4; `binding.changed` emitted here; mandatory consumers per SEAM-03 §3.12), `ScopedCatalog`; DestinationGrant family `0x44` | Families `0x09`, `0x0A`, `0x0E`, `0x17`, `0x80`-`0x85`, admin `0x07`/`0x08`; `binding_set_generation` (OD-EXT-18) |
+| SEAM-04 persistence-format (PF) | Representation tags written by transform providers; CP-014/CP-012 packaging | `PackageDigest` in receipts |
+| SEAM-05 object-io-protocol (IO) | Hook positions W1-W7/R1-R7, guard set (G5, G6), `ReleaseDecision`, staged candidates for derived output | `HookDispatcher`, `PublicationSink` (OD-EXT-01), `ReleaseState` (OD-EXT-02) |
+| SEAM-06 locking-fencing (LK) | Proposals rechecked against locks/retention; job fences | INV-LK-44, CT-LK-32 |
+| SEAM-07 s3-api (S3) | CP-021, quarantine HEAD/LIST disclosure, `head.admit`/`list.admit`/`get.admit` error mapping | `ProtocolAdapter` (S3 shape there) |
+| SEAM-08 lb-storage-rpc (RPC) | Carries `HookCorrelation`; worker eligibility includes required bindings/providers | `HookCorrelation`, `AdmissionReceipt` |
+| SEAM-09 data-transport (TR) | Native processing profiles, `RegisteredBufferLease`, buffer classes, DMA fencing | `map_window`, `submit_transfer`, `request_native_operation` |
+| SEAM-10 native-ffi (FFI) | Provider C ABI reuses its conventions; `AdmittedArtifact` produced by the verifier | OD-FFI-11, INV-FFI-21, INV-FFI-30 |
+| SEAM-11 cluster-topology (TOP) | Worker selection with plugin/runtime capabilities; `PlacementPolicy`/`MaintenancePlanner` families; `nv-stx-extension-api` re-exports `PlacementPolicy`/`MaintenancePlanner`/`RequestScorer` from `nv-stx-topology` (OD-TOP-05 (a); SEAM-01 §3.3 L2 edge) | `WorkerRequirements` |
+| SEAM-12 network-topology (NET) | Workers have no network interfaces; provider processes bind no wildcard listener and no TCP listener for `nvpv/1`; their `nvpv/1` sockets are listeners `ext.provider.local` (0x0062, to the host) and `ext.provider.mgmt.local` (0x0063, nv-stx-agent's session to a data-service-hosted management handler); egress planes and the netns/firewall mechanism behind broker egress; the `EgressGrant` record (§3.5 there) that every `ConnectorEgressPolicy` references (§3.24) | OD-EXT-27; listeners 0x0062, 0x0063 |
+| SEAM-13 service-identity (ID) | Admission of broker-hosting services; mTLS for remote workers and provider processes; verifier packages | `ServiceInstanceRef` authorship of receipts |
+| SEAM-14 authn-authz (AUZ) | `AuthenticationProvider` semantics; CP-018 decisions; capability issuance; `InvocationGrant` (`CapKind::PluginInvocation`, §3.15-§3.16 there) from which the broker derives every handle of an invocation (§3.14.3), with revalidation per §3.18 there; the derived-output `DestinationGrant`/`DestinationGrantId` (0x00D8 `gt`, §3.16 there) used by `output.destination_grant`, `begin_output` and `OutputWriter::begin` | Effective-rights intersection inputs |
+| SEAM-15 key-provider (KEY) | CP-011 key use; secret-reference value protection (OD-EXT-10) | `LeasedKey` |
+| SEAM-17 management-api (MGT) | All plugin, binding, config, job, processing and representation routes; warning delivery (`Warning`, §3.9 there); `/dev/v1`; the PCFG descriptor profile, engine, limits and callback messages/budgets (§3.16 there, OD-MGT-06; consumed by §3.22); management dispatch to providers over the agent `nvpv/1` session (`nv-stx.mgmt-handler.v1`, §3.2.1 and §3.20 there; for a handler hosted by nv-stx-lb or nv-stx-storage on `provider-mgmt/<cp>/mgmt.sock`, SEAM-12 0x0063, §3.19.5 here), with bodies above `max_body` as `nvpv/1` `DATA` frames (OD-MGT-29 (d), §3.19.5 here); callback failures surface as `MGT_VALIDATION_UNAVAILABLE` | Error classes of §6.1, warning JSON |
+| SEAM-18 telemetry-audit (TEL) | Hook spans, plugin metrics, audit of package/binding/hook/lease outcomes (MVP §16 L1087); `TraceContext` in `nvwk/1` `Invoke` (`InvocationContext.trace`) and the `nvpv/1` dispatch header; `origin_trace_id` in the job record (§3.13 there) | `TraceContext` v1; metric names `nvstx_ext_*` and `nvstx_plugin_<approved_name>` (§3.12 there; observability only, never billing evidence); audit kinds `ext.*` (§3.6 there) |
+| SEAM-19 deployment-runtime (DEP) | Artifact container and signatures, manifest core `ArtifactManifest` around this seam's `extension` object (§3.14 there), verification steps 1-15 and `DEP_*` codes into which V8-V12 plug at step 8 (§3.15 there), preview-worker placement (OD-DEP-17 = OD-EXT-19), worker pool budget (§3.8 there), process model, cgroup delegation (including a worker subtree for nv-stx-lb if OD-EXT-04 (a) stands), `nv-stx-provider@<cp>` units and their `nvpv/1` sockets (`nv-stx-provider@<cp>.socket`; `nv-stx-provider-mgmt@<cp>.socket` for a data-service-hosted management handler), development-mode state; verification-policy types `VerificationPolicy<'a>`/`AdmissionMode` and `TrustPolicy.freshness_max_age_s` used by `PackageVerifier` (§3.6) | OD-EXT-04, OD-EXT-05 (with OD-DEP-06), OD-EXT-08 (= OD-DEP-07/OD-DEP-08), OD-EXT-19 (= OD-DEP-17), OD-EXT-27; `development_epoch` (OD-DEP-12) |
+| SEAM-20 errors-retries (ERR) | Registration of `EXT_*` codes, kinds and retry classes in `schemas/errors/ext.v1.toml` (domain `0x10`); backoff profile `ext.job` for job retries; package-local plugin codes (domain `0x7F`) from manifest `errors[]` | §6.1; SEAM-20 §3.3, §3.4, §3.6, §3.12, §3.20, §3.24 |
+| SEAM-21 admission-quotas (ADM) | Worker and job budgets (`WorkerPoolSpec`, including the warm pool, §3.18 there), fairness, `SlowDown` under `throttle-source` | plugin quota dimensions (ADMIN §6 L210) |
+| SEAM-22 kms-service (KMS) | CP-022 hosting inside nv-stx-kms only | `nv-stx.kms-adapter.v1` |
+| SEAM-23 console-distribution (CON) | Package download, fan-out, rollout records; PDK controller | release digest, upload sessions |
+| SEAM-24 backup-recovery (BAK) | Extension state in backups; restore rule (§3.27); CP-005 hosting; `nvpv/1` `REQUEST`/`RESPONSE` for `RecoveryHost`/`RestoreHost`/`ImportHost` (OD-EXT-29 = OD-BAK-20 (a)) and the `HELLO_ACK` `session_secret`; backup destinations as a SEAM-12 `EgressGrant` (owner `Provider("cp-005")`, purpose E-11) plus `ConnectorEgressPolicy` (SEAM-24 §3.9.2) | `nv-stx.recovery.v1` (protobuf bodies) |
+| SEAM-25 billing-metering (BIL) | Trusted plugin meters through `MeterCounterSet` checkpoints appended as `metering.evidence` (§3.25); CP-023 process provider | `plugin.invocations`/`plugin.cpu_ms`/`plugin.output_bytes`/`plugin.egress_bytes` (0x0030-0x0033), `MeterEvidenceSource::BrokerCounter` (SEAM-25 §3.6) |
+| SEAM-26 nvidia-platform (NVP) | `SoftwareIntegrationDescriptor` content; adapter families; package mechanics here (§3.31.9); `nvpv/1` dispatch header, `DISPATCH_ITEM`/`CREDIT` streaming and deterministic-CBOR bodies (§3.15 there, §3.19.5 here) | `manifest.integration`, OD-EXT-26 |
+
+## 12 Open decisions
+
+| ID | Question | Options | Recommended default | Decide by |
+|---|---|---|---|---|
+| OD-EXT-01 | SEAM-05 places `HookGate`/`PublicationApi` in `nv-stx-object-io` with `nv-stx-extension` depending on it; SEAM-01 forbids same-layer L4 edges | (a) `HookDispatcher` and `PublicationSink` in `nv-stx-extension-api`, wired by nv-stx-storage; (b) keep SEAM-05 placement and move extension to L5 | (a); update SEAM-05 §3.3 in the same change | M0 freeze with SEAM-01/SEAM-05 |
+| OD-EXT-02 | Home of `EvidenceState`, `ReleaseState`, `PublicationProfile`, `ReceiptRef` needed by MD (L2), IO (L4) and EXT | (a) `nv-stx-types::processing` (DM hosts, EXT semantics); (b) `nv-stx-extension-api` with an MD→extension-api edge | (a), adopting SEAM-05's six `ReleaseState` values plus the separate per-gate `EvidenceState` of MKT §7 L259 | M0 with SEAM-02/03/05 |
+| OD-EXT-03 | Provider artifact form (resolves OD-WS-04) given "unselected packages physically absent" (MVP §18 L1342) | (a) all static, profile-specific release builds; (b) `cdylib` behind the provider C ABI for CP-009..CP-012; (c) process providers with batched shared-memory IPC | Foundation static; CP-009..CP-012 (b) with a generated native shim crate `nv-stx-provider-abi` added to SEAM-01; CP-023/005/006/020 process; fall back to (a) if (b) costs > 2 % at 1 MiB records on BF3 | M0 measurement |
+| OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a) link `nv-stx-extension` feature `gate` into lb; (b) lb calls the storage-side broker over local IPC; (c) all gates only at storage | (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive content [ARCH] (MVP §9 L592); storage still verifies (OD-EXT-11). Consequence to settle in the same change: SEAM-19 currently delegates a worker cgroup subtree and UID range only to `nv-stx-storage` (SEAM-19 process catalogue), so (a) also needs a bounded worker subtree for `nv-stx-lb`; if SEAM-19 refuses, fall back to (b) on combined cards and (c) on ingress-only cards, accepting that `put.admit` then runs after the body starts streaming to storage | M0 with SEAM-01/SEAM-08/SEAM-19 |
+| OD-EXT-05 | Worker spawn and confinement mechanism | (a) in-service `clone3` + seccomp + Landlock under a systemd-delegated cgroup subtree; (b) systemd transient units requested from the agent; (c) external helper (bubblewrap-like) | (a), qualified on kernel 5.15, for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 (a)); the agent requests no worker (OD-EXT-19 = SEAM-19 OD-DEP-17) | M0 with SEAM-19 |
+| OD-EXT-06 | Worker RPC encoding | (a) protobuf in `NVWK` frames; (b) postcard/bincode; (c) FlatBuffers | (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 |
+| OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Adopt (answers OD-FFI-11 yes) | M0 with SEAM-10 |
+| OD-EXT-08 | Package container, signature and provenance envelope: DIST fixes the bound fields and one immutable format for unsigned development and signed production, but chooses no container, manifest schema or envelope (DIST §2 L27-L35; DIST §6 L153 says M0 freezes them). Tracked by its owner SEAM-19 OD-DEP-07 (container) and OD-DEP-08 (signature envelope); this row only mirrors their default | (a) `.nvx` v1 tar with embedded DSSE signatures (`signatures/*.dsse.json`) and an OCI projection as a transport form; (b) OCI image layout directory as the native form; (c) Cosign bundle only | (a), SEAM-19's default: `.nvx` v1 with embedded DSSE and an OCI projection; release digest = `artifact_digest` = SHA-256 of RFC 8785 canonical `manifest.json`; the OCI digest is only a transport handle. Mapping an OCI reference (`name@sha256:<d>` names the OCI manifest digest; MKT §9 L352 writes `@sha256:<release-digest>`) to the release digest is SEAM-23 OD-CON-26 | M0 with SEAM-19 (owner, OD-DEP-07/OD-DEP-08) and SEAM-23 |
+| OD-EXT-09 | Evidence state wire name `malicious` for non-scanner rejects | keep MKT names; rename to `rejected` | Keep MKT names; add closed enum `reject_kind` = `content-policy` \| `malware` \| `schema` \| `format-unsupported` \| `other`, extended only by a new descriptor version | M0 |
+| OD-EXT-10 | Ownership of the secret-reference store and whether scoped tokens may reach workers | (a) EXT owns resolution/binding and broker enforcement, MGT routes, MD records, value protection per metadata encryption profile (KEY/MD); (b) a new seam | (a); `Injected` default, `ScopedTokenToWorker` only for destination-scoped short-lived tokens | M1 with SEAM-03/15/17 |
+| OD-EXT-11 | Who runs `get.admit` | (a) storage always; lb may pre-run for early rejection, storage verifies; (b) lb only | (a) [ARCH basis MVP §9 L613] | M1 |
+| OD-EXT-12 | Authenticating receipts between services | (a) persisted receipt IDs + session-authenticated ephemeral admission receipts; (b) MAC'd portable receipts | (a) | M0 with SEAM-08/SEAM-13 |
+| OD-EXT-13 | Job claiming | (a) leaderless conditional claim on the queue index; (b) per-namespace coordinator lease | (a); revisit if CP-019 contention measured in M1 | M1 |
+| OD-EXT-14 | Default limits (§3.30) | as listed | Measure on BF3 in M0 and BF4 in M1; publish in the compatibility manifest | M0/M1 |
+| OD-EXT-15 | Home of the PCFG engine | `nv-stx-package::config`; `nv-stx-extension-api::config`; new crate; SEAM-17 `nv-stx-mgmt-api::pcfg` | Resolved: SEAM-17 owns the engine (OD-MGT-06); this seam carries, lints and runs callbacks (§3.22.1) | Resolved 31 October 2026 (cross-seam audit) |
+| OD-EXT-16 | Remote worker transport and stage | `nvwk/1` over mTLS; gRPC adapter | `nvwk/1` over TLS 1.3, no 0-RTT; M2 | M2 |
+| OD-EXT-17 | Names of HEAD/LIST completion observations | `head.completed`/`list.completed`; one `request.completed` | `head.completed`, `list.completed` | M0 |
+| OD-EXT-18 | `PipelineGeneration` vs SEAM-03 `binding_set_generation` | one value; two values | One value advanced by transform-selection and binding-set changes | M0 with SEAM-03 |
+| OD-EXT-19 | Where configuration callback preview workers run, including on a host with no data service. Tracked by its owner SEAM-19 OD-DEP-17 (process placement); this row mirrors its default | storage extension host; CP-023 process; agent-requested transient sandbox unit; report unavailable | SEAM-19's default: the storage extension host, or the CP-023 process when the card has no data service; never the agent and never agent-requested; with neither present the route reports pending validation (ADMIN §1.1 L40) | M0 with SEAM-19 (owner, OD-DEP-17) and SEAM-17 |
+| OD-EXT-20 | Effect of receipt expiry on already released versions | none; opt-in `revalidate-on-expiry` | Opt-in per binding; default none | M2 |
+| OD-EXT-21 | `throttle-source` backlog policy | allowed for required-gate bindings only; never | Required-gate bindings only | M1 with SEAM-21 |
+| OD-EXT-22 | CP-001 HTTPS destination protocol/security profile (CPD §3 L97 says decide in M0) | signed webhook (HMAC over body + timestamp) with mTLS optional; OAuth bearer injection | Egress profile `https-webhook-v1`: TLS 1.3, broker-injected HMAC-SHA256 signature header, no redirects across hosts | M0 with CP-001 |
+| OD-EXT-23 | Licence/entitlement expiry contract (MKT §13 L669 requires an explicit contract) | suspend new work; ignore | Binding `Suspended(entitlement)` for new work; required gates follow their failure policy (reject/queue), never fail open; keys, outputs and reads unaffected | M1 |
+| OD-EXT-24 | Deduplication across mutually distrustful principals inside one namespace creates an existence oracle (CONF §5.2 L202 asks for an assessment; MVP §10 L633 bounds reuse only by namespace, encryption profile/domain and retention domain) | (a) namespace-wide reduction domain as MVP §10 L633 allows; (b) add an optional finer `reduction_domain` selector (bucket or principal group) to `TransformContext`; (c) forbid cross-principal reuse by default | (b): baseline keeps (a) semantics, CP-009 accepts a `reduction_domain` narrowing that bucket owners may select; confidential profiles require the CONF assessment before (a) is offered | M1 with SEAM-04/SEAM-15 |
+| OD-EXT-25 | CP-011 implementation used for M0 measurements and the first BF3 profile, given that DOCA AES-GCM status is inconsistent (GA vs alpha) between the DOCA library matrix and guide (NVI §2 NVI-13 L99) | (a) software AES-GCM on Arm (`aws-lc-rs`); (b) DOCA AES-GCM offload; (c) both behind per-direction capability discovery | (a) as the baseline; add (b) only after it is qualified in M0 on DOCA 3.0.0058 (fsp01) and separately on BF4, never inferred from BF3 or a generic label | M0 |
+| OD-EXT-26 | NVIDIA adapters whose vendor contracts do not exist yet (Sentry/Tower: announced, no public versioned SDK/wire schema; DOCA Memos: no public versioned API found) (MVP §20 L1542; NVI §2 NVI-01 L19; NVI §2 NVI-14 L107) | (a) reserve `nv-stx.platform.*` and FP-03 adapter families with no methods; (b) speculative method sets | (a): families and manifest `integration` slot reserved, every method `EXT_UNSUPPORTED`, no endpoint invented; methods defined in SEAM-26 when a pinned artifact and schema exist | each adapter's profile gate |
+| OD-EXT-27 | Channel between a systemd provider unit and its host (agent or data service) for `nvpv/1`, and between nv-stx-agent and a provider hosted by a data service that declares `nv-stx.mgmt-handler.v1` | (a) a systemd socket unit per provider instance (`nv-stx-provider@<cp>.socket`, Unix stream at `/run/nv-stx/providers/<cp>/nvpv.sock`, owned by the host's group, mode 0660): the provider's unit listens and the host connects, with a peer-credential check of the connecting host account; for a provider hosted by nv-stx-lb or nv-stx-storage that declares `nv-stx.mgmt-handler.v1`, a second socket unit `nv-stx-provider-mgmt@<cp>.socket` (Unix stream at `/run/nv-stx/provider-mgmt/<cp>/mgmt.sock`, group `nvstx-agent`, mode 0660; SEAM-12 0x0063) to which only nv-stx-agent connects and on which only `nv-stx.mgmt-handler.v1` is negotiated; (b) the host creates a socketpair and passes one end through a transient unit; (c) loopback TCP; (d) the hosting data service relays the agent's management dispatch over its own `nvpv.sock` session | (a), including the second socket unit; (c) is rejected because provider processes open no TCP listener (SEAM-12 no-wildcard rule); (d) is rejected because it routes management dispatch through the data service instead of from the router across the provider's process boundary (CPD §1 L45; SEAM-17 §3.20) | M0 with SEAM-19/SEAM-12 |
+| OD-EXT-28 | Home of the `ProcessingAuthority` trait (SEAM-01 §3.4 places it in `nv-stx-extension`, but the kernel publication guards and `nv-stx-object-io` must call it and may not depend on the host runtime) | (a) trait in `nv-stx-extension-api`, implementation in `nv-stx-extension`; (b) trait in `nv-stx-kernel`; (c) keep SEAM-01 placement and route calls through `HookDispatcher` | (a), consistent with OD-EXT-01; update SEAM-01 §3.4 in the same change | M0 with SEAM-01/SEAM-05 |
+| OD-EXT-29 | Provider-initiated requests on `nvpv/1`: CP-005 must call the kernel (`RecoveryHost`, `RestoreHost`, `ImportHost`) while `nvpv/1` v1 had only host → provider `DISPATCH` (SEAM-24 OD-BAK-20) | (a) a provider-initiated `REQUEST`/`RESPONSE` pair scoped to the family's declared `host_methods[]` (§3.19.5); (b) CP-005 calls a separate kernel endpoint on nv-stx-storage with its own service identity; (c) invert the design so every kernel read is pushed inside `DISPATCH` results | (a), as SEAM-24 OD-BAK-20 recommends: one authenticated channel, capabilities stay bound to the admitted provider session and ticket; a family with an empty `host_methods[]` can never issue `REQUEST` | M0 with SEAM-24 |
+
+## 13 Change protocol
+
+Use the router skill `nv-stx-seams` and this seam's skill `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md`.
+A change to this seam updates, in one change:
+
+1. This document (version, affected sections, invariants, CTs, ODs, changelog).
+2. `SEAM_VERSION` in `crates/nv-stx-extension-api`, `crates/nv-stx-extension`, `crates/nv-stx-provider-sdk`,
+   `crates/nv-stx-plugin-sdk*`, and `SEAM_VERSIONS` in `crates/nv-stx-package`.
+3. The schemas listed in the header and their golden fixtures (`schemas/records/ext-*`, `schemas/rpc/ext-worker/`,
+   `schemas/rpc/ext-provider/`, `schemas/ffi/ext-provider-abi.v1.*`, `schemas/errors/ext.v1.toml`); a change to the
+   manifest `config` reference, descriptor lint or callback execution is checked against SEAM-17's
+   `schemas/config/pcfg/` and `schemas/rpc/mgmt/v1/config-callback.proto`, which SEAM-17 owns.
+4. Every enforcement site found by `grep -rn "SEAM-16" crates providers plugins services tools` that the
+   change affects, including kernel modules `authority::providers`, `publication::release`, `resources::lineage`.
+5. Neighbour documents when a shared item changes: SEAM-02 (ID kinds, generation semantics), SEAM-03 (record
+   fields, outbox consumers), SEAM-05 (hook positions, `HookDispatcher`/`PublicationSink`, `ReleaseDecision`),
+   SEAM-08 (`HookCorrelation`), SEAM-01 (crates, linkage, unsafe allowlist), SEAM-10 (provider C ABI conventions),
+   SEAM-12 (`EgressGrant`, egress purposes), SEAM-14 (`DestinationGrant`, `InvocationGrant`), SEAM-17 (routes,
+   `Warning`, PCFG engine and callback budgets, management dispatch), SEAM-18 (`TraceContext` fields, `nvstx_ext_*`
+   and `nvstx_plugin_*` metric names), SEAM-19 (container, manifest core around the `extension` object, verification steps and `DEP_*` codes,
+   process model and preview-worker placement, verification-policy types, `development_epoch`), SEAM-20
+   (codes and kinds in `ext.v1.toml`, backoff profile `ext.job`, plugin-declared codes), SEAM-21 (worker pool), SEAM-24 (backup families, `nvpv/1` host methods and session secret, backup
+   egress), SEAM-25 (`plugin.*` meters, `MeterCounterSet`), SEAM-26 (integration descriptor, `nvpv/1` envelope and
+   CBOR bodies).
+6. The real consumers CP-007 and CP-008 are rerun on the development card after any SDK, RPC, hook or receipt
+   change [ARCH] (MVP §21 L1563; PDE §7 L148), and the conformance CTs touching the change.
+7. When the change alters a Section 4 contract decision, the architecture plan and affected companion contracts
+   change in the same change [ARCH] (MVP §4 L349).
+8. CP-007/CP-008 and the ordinary S3, metadata, protection and native-adapter conformance suites are explicit
+   regression consumers once they exist [ARCH] (MVP §18 L1270); the API-COVERAGE row of every affected capability
+   is updated in the same change [ARCH] (CPD §5 L202).
+
+Append-only rules: `INV-EXT-NN`, `CT-EXT-NN`, `OD-EXT-NN`, hook codes, capability names, contract-family IDs and
+ID kind codes are never renumbered or reused; retired entries are marked "Retired".
+
+## 14 Source trace
+
+| Requirement / statement | Citation |
+|---|---|
+| Kernel plus versioned extension contracts from the first implementation; kernel functions | MVP §1 L12; MVP §20 L1432-L1438 |
+| Five subsystem contracts are part of M0/M1 | MVP §4 L300 |
+| Contracts are proposed greenfield | CHECK L140-L144, L153 |
+| Plugin authority, mandatory providers, tenant installation, bucket ownership and optional RDMA-compatible execution are consistent across MVP, MKT and CPD | CHECK §Reviewed Areas L103 |
+| Mandatory from M1; MKT normative for hooks/SDK/distribution/isolation | MVP §20 L1412 |
+| Zero-plugin host owns HTTPS, node auth, package verification, inventory, journal; separate from providers | MVP §20 L1416-L1418; ADMIN §1.1 L21-L46 |
+| Extension classes and hosting | MVP §20 L1442-L1448; MKT §3 L76-L82; MKT §5 L171-L176 |
+| Extension host is shared code, not a fourth authority | MVP §3 L164, L177 |
+| Package/process boundary separation; C ABI for independently loaded modules | MVP §4 L302-L304 |
+| Rust-only, native ARM64 only, forbid unsafe, no C/C++ workers | MVP §4 L300, L310-L314; MKT §5 L178; DIST §1 L11-L23; MVP §18 L1362 |
+| Confined workers, lazy allocation, terminate before authority change | MVP §4 L312; MKT §5 L186-L188; MVP §6 L428 |
+| Manifest contents; requests are not permissions | MKT §9 L491-L493; DIST §2 L31-L35; ADMIN §5.2 L196 |
+| Verification in both modes; development statuses | MVP §15 L1033; ADMIN §1.3 L72; ADMIN §9.5 L344; PDE §3 L62; DIST §2.1 L53 |
+| Upload staging, no partial execution | ADMIN §5.2 L200-L202; DIST §6 L149 |
+| Separate registration, staging, installation, activation | MVP §23 L1744; DIST §5 L127-L138; MVP §15 L1035 |
+| Installation states | ADMIN §1.1 L36 |
+| Revocation semantics and inheritance | ADMIN §5 L172; MVP §15 L1053 |
+| Binding desired/effective, disable drain/cancel, re-enable | MKT §4 L159-L165; MVP §20 L1511 |
+| Records and key layout rows | MVP §6 L483-L486, L490; MKT §3 L125; MKT §16 L712 |
+| Hook catalogue and semantics | MVP §20 L1507-L1511; MKT §6 L192-L226 |
+| Plan resolution and empty plan | MKT §3 L115; MKT §6 L192; MKT §12 L600; MKT §16 L716 |
+| Publication profiles and quarantine | MKT §7 L251-L265; MVP §9 L597 |
+| Invocation context content and exclusions | MKT §9 L392 |
+| Conceptual SDK and host calls; finish_output is a proposal | MKT §9 L394-L414 |
+| Effective rights intersection | MKT §4 L155; MKT §14 L673 |
+| Receipt fields, authorship, reuse | MKT §7 L263; MKT §6 L233, L237; MVP §20 L1440 |
+| Derived outputs and lineage | MKT §8 L269-L275; MKT §14 L677; MVP §9 L607 |
+| Job states, idempotency, outbox envelope, DAG bounds | MKT §10 L497-L507; MVP §6 L485 |
+| Worker death, fencing, stale caches | MKT §16 L714-L716; MVP §17 L1199 |
+| Provider admission and failure policy | MVP §20 L1448; MKT §9 L418, L432 |
+| Contract families | MVP §20 L1487-L1501; MVP §4 L320-L331 |
+| Optional transforms, explicit `none`, no fallback | MVP §1 L24; MVP §10 L617-L659; MKT §1 L46-L48 |
+| RDMA processing profiles | MVP §20 L1515-L1526 |
+| Configuration descriptor contract | PCFG §1-§7; ADMIN §5.1 L184-L192; MKT §9 L310-L324 |
+| Exact warning text and no compatibility machinery | MVP §20 L1452-L1460 |
+| Egress and credential references | MKT §14 L673-L675; ADMIN §9.2 L284-L285; CPD §3 L97 |
+| Entitlement and metering | MKT §13 L669; ADMIN §7 L233 |
+| Development mode | MVP §3 L250; ADMIN §9.5 L332; DIST §2.1 L51-L65; PDE §3 L62-L68; PCFG §3 L58 |
+| Backup and restore of plugin state | MVP §14 L999; CPD §6 L265; CONF §14 L567, L577 |
+| Authentication providers | MVP §20 L1426-L1428; ADMIN §3.1 L112-L123; CPD §2 L83-L89 |
+| NVIDIA adapters as optional packages | MVP §20 L1540-L1542; ADMIN §9.7 L358-L368; NVI §3 L123 |
+| Future families reserved | MVP §20 L1546-L1552; FPC §1 L17-L24; CPD §7 L294 |
+| Stage gates | MVP §21 L1560-L1584; PDE §7 L145-L153; MKT §16 L720-L731; CPD §6 L248-L251 |
+| Acceptance tests referenced | MVP §18 L1299, L1305, L1325-L1362; MKT §17 L741-L774 |
+| Same SDK for first-party packages | MKT §1 L25; MKT §15 L708; PDE §7 L153 |
+| Kernel boundary, provider proposals, zero-plugin reinstall path | MVP §1 L12-L18, L28; MVP §4 L318; MVP §5 L353-L359; ADMIN §1 L17; ADMIN §9 L265; ADMIN §9.4 L322-L324; COV §2 L42; COV §3 L73-L91 |
+| Provider responsibilities per CP | MVP §7 L504-L530; MVP §10 L746; MVP §11 L756; MVP §12 L818; MVP §13 L977-L989; MVP §14 L997; MVP §15 L1065; MVP §16 L1085; MVP §20 L1475-L1481; CPD §3 L97-L139; COV §4 L101-L125 |
+| Roles, lifecycle resources and inventories | ADMIN §2 L80-L82; ADMIN §5 L158-L174; ADMIN §1.3 L66-L74; MKT §4 L143-L153; MKT §9 L290-L304; MKT §13 L640-L659; MVP §15 L1027, L1042-L1051 |
+| Hook-path rules and execution paths | MKT §1 L39-L44; MKT §2 L59-L64; MKT §6 L230-L247; MVP §9 L590-L605; MVP §12 L872 |
+| Isolation, sharing and Rust-only execution | MVP §3 L155, L234; MVP §6 L420; MVP §22 L1620-L1673; MVP §23 L1700, L1748, L1760; CPD §1 L61-L63; DIST preamble L5 |
+| NVIDIA adapter packaging | MVP §2 L76; MVP §3 L212-L214; MVP §16 L1107; MVP §23 L1740; NVI §1-§6; COV §5 L143-L146 |
+| Future families and confidential extension points | MKT §9 L460-L473; FPC §1-§7; ADMIN §9.6 L352-L354; CONF preamble, §1, §5, §14, §15; COV §9-§10; MVP §1 L30; MVP §19 L1406 |
+| Outbox consumers, egress and secret references (catalogue gap assignments) | MVP §6 L422, L450, L482; MVP §14 L1005; ADMIN §9.2 L284-L285; MKT §14 L673; CPD §3 L97, L127 |
+| fsp01 limits in stage applicability | brief §6; MVP §1 L22; MVP §21 L1566-L1582 |
+
+## Changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | Initial draft for the M0 freeze: crate/module layout aligned with SEAM-01, extension classes and hosting modes, ID kinds 0x0040-0x004E, manifest v1, payload layout, `PackageVerifier` V1..V11, lifecycle state machines, record semantics, hook catalogue and descriptors, pipeline plan and failure policies, invocation context and `HookCorrelation`, worker RPC `nvwk/1`, SDK surface, capability registry and handles, broker/proposals/`PublicationSink`, receipts and release state, lineage and `LineageGuard`, `JobCoordinator` and outbox delivery, provider admission/families/C ABI/process channel, transform/codec/crypto traits, sandbox controls, PCFG engine, warning, egress broker, metering, development mode, restore, defaults; INV-EXT-01..62, CT-EXT-01..67, OD-EXT-01..23 |
+| 0.1 | 31 October 2026 | Adversarial verification pass (same version, pre-freeze): fixed the CP class split (CP-013/016/017/019/021 are product-service, not data-path), retagged composite [ARCH] claims (agent linkage, binding generation triggers, publisher `local`, derived-output gates, feed-gap state, restart behaviour), moved the `nvpv/1` codec to `nv-stx-extension-api` so the agent never links the extension runtime, made authentication providers provider processes, split CP-012 from the eight-combination rationale, corrected the M0 OD list and added fsp01 limits to §9, added the `ProcessingAuthority` contract (§3.15.1), §3.31 coverage register, INV-EXT-63..75, CT-EXT-68..77, OD-EXT-24..28; marked CT-EXT-15 retired |
+| 0.1 | 31 October 2026 | Cross-seam audit fixes: 0x0049 is `EgressGrantId` `xg` shared with SEAM-12 (SEAM-02 §3.2) and derived-output grants use SEAM-14 `DestinationGrant`/`DestinationGrantId` (0x00D8 `gt`); the broker egress struct became `ConnectorEgressPolicy` referencing SEAM-12 `EgressGrant` and `egress_request` takes an egress grant; PCFG descriptor profile, engine, limits and callback budgets moved to SEAM-17 §3.16 (OD-EXT-15 resolved; manifest field `config_descriptor`); plugin-change warning uses SEAM-17 §3.9 `Warning`; `nvpv/1` gained frame codes, the dispatch header with `trace`, per-family body encoding, `DISPATCH_ITEM`/`CREDIT`/`CANCEL`, provider-initiated `REQUEST`/`RESPONSE`, `session_secret` and the agent management session (OD-EXT-29); `TraceContext` in `InvocationContext` and `origin_trace_id` in jobs; `mode_epoch` renamed `development_epoch`; `VerificationPolicy` types are SEAM-19's; plugin metering through `MeterCounterSet` `plugin.*` meters with `ext.*` as observability-only metrics; `PluginPackage` is admin family `0x0D`; §6.1 uses SEAM-20 kinds and adds `EXT_JOB_DEAD_LETTER`, `EXT_SINK_INDETERMINATE`, `EXT_HOOK_COMBINATION_UNSUPPORTED`; schema files renamed `schemas/errors/ext.v1.toml` and `schemas/ffi/ext-provider-abi.v1.h` |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: §3.4.2 now defines only the manifest `extension` object (`ExtensionManifest`) and the core `privileges` schema around SEAM-19's `ArtifactManifest` core (`dev-local` publisher, `[a-z0-9-]{1,64}` names, `glibc_max`, `files[]`, core `resources`, `config`, `sbom`/`provenance`, artifact digest = sha256(JCS(manifest.json))), with a class to `artifact_kind`/`execution_class` mapping and a `worker_resources` and `errors[]` field; §3.6 adopts SEAM-19 §3.15 steps 1-15 and `DEP_*` codes for generic checks, keeping V1-V7 as labels and the extension checks V8 (extension part), V9, V10, V11 and new V12 (`errors[]`) inside SEAM-19 step 8; §6.1 adds `EXT_PROVIDER_MISSING` (`plugin_missing`), narrows `EXT_PROVIDER_UNAVAILABLE` and `EXT_PACKAGE_REJECTED` (one kind, `validation_failed`), takes the S3 surfaces of `gate_indeterminate` and `state_conflict` from SEAM-20 §3.20, drops the stale `EXT_GATE_*` note and `validation_unavailable` name; job retries use SEAM-20 profile `ext.job`; warm pool per SEAM-21 `WorkerPoolSpec`/SEAM-19 preset; `nvpv/1` gains `DATA` (0x13), flags `END_STREAM`/`BODY_FOLLOWS`, `body_total` and per-family `body_bound` (SEAM-17 OD-MGT-29 (d)); the host connects to the provider's socket; mgmt-handler dispatch no longer described on `nvrpc/1`; handles derive from SEAM-14 `InvocationGrant`; hook-to-MD event class mapping, `binding.changed` emitter and SEAM-03 mandatory consumers in §3.18.4; DestinationGrant family `0x44`; `nv-stx-extension-api` consumes SEAM-11 and re-exports the topology traits; metrics named `nvstx_ext_*`/`nvstx_plugin_*`; `MeterEvidenceSource::BrokerCounter`; CP-005 destination stated as `EgressGrant` (E-11) plus `ConnectorEgressPolicy`; `streaming` profile staged M1 (bounded) / M2 (full streaming and final gates) and M2 cells cited; CHECK citations L140-L144; OD-EXT-05, OD-EXT-08, OD-EXT-19 (now M0) and OD-EXT-27 changed to follow SEAM-19 OD-DEP-06/07/08/17; CT-EXT-03, -08, -44 updated, CT-EXT-78..79 appended |
+| 0.1 | 31 October 2026 | Step 8 code split stated: for `plugin`/`provider` artifacts, V8 (extension part) to V12 are SEAM-19 step 8's privilege-ceiling check and SEAM-19 raises `DEP_PRIVILEGE_EXCEEDED` only for other kinds (§3.6, §3.4.2 `privileges` row); mirrored by SEAM-19 §3.15, SEAM-20 §3.6 and SEAM-17 §3.2.1/§3.8 (OD-MGT-29 closed (d) on §3.19.5) |
+| 0.1 | 31 October 2026 | Retry classes aligned with SEAM-20 §3.6 and §3.3: `EXT_FEATURE_NOT_INSTALLED` and `EXT_ABI_INCOMPATIBLE` are `after_change` (were "not retryable"; retry only after the package or a compatible release is installed, never an on-card rebuild, MKT §5 L182); §6.1 Retry class cells that were plain prose now give SEAM-20 §3.10 class names (`no`, `backoff`, `refresh`; `EXT_PROVIDER_UNAVAILABLE` `backoff` (`after_change`)); the §6.1 intro states that a SEAM-20 §3.6 row wins and names the rows still in prose |
+| 0.1 | 31 October 2026 | The release digest type is SEAM-02's `ArtifactDigest` (declared in `nv-stx-types` §3.7b, re-exported by `nv-stx-package`, SEAM-19 semantics); EXT declares no digest type of its own; §3.3 (kind 0x0041 and the non-ID identity row), §3.4, and the sketches in §3.6 and `nv-stx-extension-api` (plan, invocation, receipts, lineage, provider descriptor) updated; field names unchanged |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: package-verification step 8 code split (§3.6, §3.4.2); nv-stx-agent reaches a `nv-stx.mgmt-handler.v1` provider hosted by nv-stx-lb or nv-stx-storage on its own socket unit `nv-stx-provider-mgmt@<cp>.socket` (`provider-mgmt/<cp>/mgmt.sock`, SEAM-12 listener 0x0063; §3.19.5 intro and session rule, OD-EXT-27 (a) extended and new rejected option (d), CT-EXT-80 appended, §11 SEAM-12/SEAM-17/SEAM-19 rows, guarding skill Parties row); handlers statically linked into nv-stx-storage (CP-018, CP-019) and nv-stx-lb (CP-021) get the `dispatch.proto` bodies over the SEAM-17 SCC pair `ProductDispatch`/`ProductDispatchResult`, never `nvpv/1` (§3.19.2 `nv-stx.mgmt-handler.v1` row, §3.19.5 rule row); §6.1 retry classes aligned with SEAM-20; release digest typed `ArtifactDigest`; cross-seam adjudication: `nv-stx.kms-adapter.v1` trait home is `nv-stx-kms-core::custody` (trait `CustodyProvider`, SEAM-22 §3.17), reached by CP-022 through SEAM-01's `[kms-providers]` edge (§3.19.2); no ID changed by that item |
