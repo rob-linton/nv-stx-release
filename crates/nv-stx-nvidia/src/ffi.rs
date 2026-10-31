@@ -169,6 +169,249 @@ pub(crate) fn dev_close(t: &nvstx_api_v1_t, dev: nvstx_handle_t) -> Result<(), C
     check(st, &d)
 }
 
+// ---------------------------------------------------------------- part B3b (plan R1): regions, engines, tasks
+
+/// Memory a device may access once registered (SEAM-10 §3.14). Declared here because an `unsafe trait` is unsafe
+/// code, and `ffi` is this crate's only allowlisted unsafe module (S16).
+///
+/// # Safety
+///
+/// Implementors guarantee that `as_ptr()..as_ptr()+len()` is a single mapping that stays mapped, unmoved and not
+/// reused for any other purpose while any clone of the `Arc` holding it lives, that it is not inherited by child
+/// processes (`MADV_DONTFORK` applied by the allocator), and that its bytes are not accessed other than through the
+/// `Region` it is registered as (the crate refuses an overlapping second registration in the same context).
+pub unsafe trait RegistrableMemory: Send + Sync + 'static {
+    fn as_ptr(&self) -> core::ptr::NonNull<u8>;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A page-aligned, zeroed heap buffer for tests and tooling (production memory comes from CP-015 `native_mem`).
+/// Its bytes are reachable only through [`crate::Region::read`] and [`crate::Region::write`].
+pub struct OwnedBuffer {
+    ptr: core::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+const PAGE: usize = 4096;
+
+impl OwnedBuffer {
+    /// `len` bytes (at least 1), page aligned. `None` if the size is invalid or the allocation fails.
+    pub fn new(len: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(len.max(1), PAGE).ok()?;
+        // SAFETY: ownership: the allocation is owned by the returned value and freed only in Drop; bounds: `layout`
+        // has a nonzero size; aliasing: fresh memory, no reference exists; lifetime: until Drop.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = core::ptr::NonNull::new(raw)?;
+        // SAFETY: ownership: our allocation; bounds: exactly `layout.size()` bytes from a page-aligned start;
+        // aliasing: madvise does not access the bytes; lifetime: the mapping lives until Drop.
+        let rc = unsafe { libc::madvise(raw.cast(), layout.size(), libc::MADV_DONTFORK) };
+        if rc != 0 {
+            // Best effort (a heap allocation may share pages with other data); recorded, not fatal.
+            tracing::debug!(
+                len = layout.size(),
+                "MADV_DONTFORK not applied to the test buffer"
+            );
+        }
+        Some(Self { ptr, layout })
+    }
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: ownership: allocated in `new` with this exact layout and freed once, here; bounds: the whole
+        // allocation; aliasing: no `Arc` clone remains (Drop of the last owner), and a registered region always
+        // holds a clone, so the shim no longer references it; lifetime: ends here.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+// SAFETY: ownership: the allocation is owned by this value alone; bounds: no thread-affine state, only a pointer and
+// a layout; aliasing: moving the value moves sole ownership; lifetime: freed exactly once, in Drop, on any thread.
+unsafe impl Send for OwnedBuffer {}
+// SAFETY: ownership: shared references never free or reallocate; bounds: `&self` exposes only the address and the
+// length; aliasing: byte access goes through `Region::read`/`write`, which take `&mut Region` and refuse while a task
+// pins the region; lifetime: the allocation outlives every shared reference.
+unsafe impl Sync for OwnedBuffer {}
+
+// SAFETY: ownership: the `Arc` holding this value owns the single allocation, freed only when the last clone drops;
+// bounds: `as_ptr()..as_ptr()+len()` is exactly `layout.size()` bytes of that allocation; aliasing: the crate refuses
+// an overlapping second registration and exposes the bytes only through `Region`; lifetime: the mapping never moves
+// and stays valid while any clone lives (MADV_DONTFORK attempted at allocation, best effort, as documented above).
+unsafe impl RegistrableMemory for OwnedBuffer {
+    fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+/// Copies `out.len()` bytes from `mem` at `off`. The caller (Region) guarantees bounds and that no task pins the
+/// memory (so no device write can race this read).
+pub(crate) fn copy_out(mem: &dyn RegistrableMemory, off: usize, out: &mut [u8]) {
+    debug_assert!(off.checked_add(out.len()).is_some_and(|e| e <= mem.len()));
+    let from = mem.as_ptr().as_ptr().wrapping_add(off); // in bounds: off + len <= mem.len()
+    // SAFETY: ownership: `mem` is borrowed for the call; bounds: Region checked off+len <= mem.len(); aliasing: no
+    // task pins the region and Region is borrowed &mut, so nothing writes the source concurrently, and `out` is a
+    // distinct Rust buffer; lifetime: `mem` outlives the call.
+    unsafe { core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len()) }
+}
+
+/// Copies `src` into `mem` at `off` (same caller guarantees as [`copy_out`]).
+pub(crate) fn copy_in(mem: &dyn RegistrableMemory, off: usize, src: &[u8]) {
+    debug_assert!(off.checked_add(src.len()).is_some_and(|e| e <= mem.len()));
+    let to = mem.as_ptr().as_ptr().wrapping_add(off); // in bounds: off + len <= mem.len()
+    // SAFETY: ownership: `mem` borrowed; bounds: off+len <= mem.len() checked by Region; aliasing: no task pins the
+    // region (no device access) and Region is &mut (no other CPU access); `src` is a distinct buffer; lifetime: `mem`
+    // outlives the call.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) }
+}
+
+pub(crate) fn region_register(
+    t: &nvstx_api_v1_t,
+    dev: nvstx_handle_t,
+    mem: &dyn RegistrableMemory,
+    access: u32,
+    owner: u64,
+) -> Result<nvstx_handle_t, CallError> {
+    let f = t.region_register.ok_or_else(|| absent("region_register"))?;
+    let mut h = nvstx_handle_t { raw: 0 };
+    let mut d = detail();
+    // SAFETY: ownership: the memory is owned by an `Arc` the caller keeps alive for as long as the registration
+    // (RegionInner); bounds: exactly mem.len() bytes from mem.as_ptr() (RegistrableMemory contract); aliasing: the
+    // shim records the address and accesses it only for tasks the caller submits; lifetime: `h`/`d` locals.
+    let st = unsafe {
+        f(
+            dev,
+            mem.as_ptr().as_ptr().cast(),
+            mem.len() as u64,
+            access,
+            owner,
+            &mut h,
+            &mut d,
+        )
+    };
+    check(st, &d).map(|()| h)
+}
+
+/// The one-handle calls (`region_deregister`, `region_rekey`, `engine_close`, `cancel`).
+fn handle_call(
+    f: Option<unsafe extern "C" fn(nvstx_handle_t, *mut nvstx_error_detail_t) -> i32>,
+    name: &str,
+    h: nvstx_handle_t,
+) -> Result<(), CallError> {
+    let f = f.ok_or_else(|| absent(name))?;
+    let mut d = detail();
+    // SAFETY: ownership: `d` local; bounds: sized; aliasing: unique; lifetime: outlives the call.
+    let st = unsafe { f(h, &mut d) };
+    check(st, &d)
+}
+
+pub(crate) fn region_deregister(t: &nvstx_api_v1_t, r: nvstx_handle_t) -> Result<(), CallError> {
+    handle_call(t.region_deregister, "region_deregister", r)
+}
+
+pub(crate) fn region_rekey(t: &nvstx_api_v1_t, r: nvstx_handle_t) -> Result<(), CallError> {
+    handle_call(t.region_rekey, "region_rekey", r)
+}
+
+pub(crate) fn engine_close(t: &nvstx_api_v1_t, e: nvstx_handle_t) -> Result<(), CallError> {
+    handle_call(t.engine_close, "engine_close", e)
+}
+
+pub(crate) fn cancel(t: &nvstx_api_v1_t, task: nvstx_handle_t) -> Result<(), CallError> {
+    handle_call(t.cancel, "cancel", task)
+}
+
+pub(crate) fn region_relabel(
+    t: &nvstx_api_v1_t,
+    r: nvstx_handle_t,
+    owner: u64,
+) -> Result<(), CallError> {
+    let f = t.region_relabel.ok_or_else(|| absent("region_relabel"))?;
+    let mut d = detail();
+    // SAFETY: ownership: `d` local; bounds: sized; aliasing: unique; lifetime: outlives the call.
+    let st = unsafe { f(r, owner, &mut d) };
+    check(st, &d)
+}
+
+pub(crate) fn engine_open(
+    t: &nvstx_api_v1_t,
+    dev: nvstx_handle_t,
+    kind: u32,
+    cfg: &nv_stx_nvidia_sys::bindings_v1::nvstx_engine_config_t,
+) -> Result<nvstx_handle_t, CallError> {
+    let f = t.engine_open.ok_or_else(|| absent("engine_open"))?;
+    let mut h = nvstx_handle_t { raw: 0 };
+    let mut d = detail();
+    // SAFETY: ownership: `cfg` borrowed, `h`/`d` locals; bounds: one config, one handle; aliasing: shared read of
+    // `cfg`, unique &mut; lifetime: all outlive the call.
+    let st = unsafe { f(dev, kind, cfg, &mut h, &mut d) };
+    check(st, &d).map(|()| h)
+}
+
+/// Submits `op`, whose `src`/`dst` point at `ranges` (the caller builds both; the shim copies them during the call).
+pub(crate) fn submit(
+    t: &nvstx_api_v1_t,
+    engine: nvstx_handle_t,
+    op: &nv_stx_nvidia_sys::bindings_v1::nvstx_op_t,
+) -> Result<nvstx_handle_t, CallError> {
+    let f = t.submit.ok_or_else(|| absent("submit"))?;
+    let mut h = nvstx_handle_t { raw: 0 };
+    let mut d = detail();
+    // SAFETY: ownership: `op` and the range arrays it points at are owned by the caller's frame for the whole call
+    // (the shim copies what it keeps); bounds: op.src/op.dst hold exactly n_src/n_dst ranges (built from Vecs of that
+    // length) and every range was bounds-checked in Rust (INV-FFI-05); aliasing: shared reads; lifetime: the frame
+    // outlives the call.
+    let st = unsafe { f(engine, op, &mut h, &mut d) };
+    check(st, &d).map(|()| h)
+}
+
+pub(crate) fn poll(
+    t: &nvstx_api_v1_t,
+    engine: nvstx_handle_t,
+    max: u32,
+) -> Result<Vec<nv_stx_nvidia_sys::bindings_v1::nvstx_completion_t>, CallError> {
+    let f = t.poll.ok_or_else(|| absent("poll"))?;
+    // SAFETY: ownership: a local; bounds: all-zero bytes are a valid completion (integers and arrays); aliasing:
+    // none yet; lifetime: a local.
+    let blank: nv_stx_nvidia_sys::bindings_v1::nvstx_completion_t = unsafe { zeroed() };
+    let mut out = vec![blank; max as usize];
+    let mut n = 0u32;
+    let mut d = detail();
+    // SAFETY: ownership: locals; bounds: at most `max` entries written into a `max`-entry vector; aliasing: unique
+    // &mut; lifetime: all outlive the call.
+    let st = unsafe { f(engine, out.as_mut_ptr(), max, &mut n, &mut d) };
+    check(st, &d)?;
+    out.truncate(n.min(max) as usize);
+    Ok(out)
+}
+
+pub(crate) fn engine_fence(
+    t: &nvstx_api_v1_t,
+    engine: nvstx_handle_t,
+    mode: u32,
+) -> (
+    Result<(), CallError>,
+    nv_stx_nvidia_sys::bindings_v1::nvstx_fence_result_t,
+) {
+    // SAFETY: ownership: a local; bounds: zero is valid for every field; aliasing: none yet; lifetime: a local.
+    let mut r: nv_stx_nvidia_sys::bindings_v1::nvstx_fence_result_t = unsafe { zeroed() };
+    r.hdr.struct_size = size_of::<nv_stx_nvidia_sys::bindings_v1::nvstx_fence_result_t>() as u32;
+    r.hdr.struct_version = 1;
+    let Some(f) = t.engine_fence else {
+        return (Err(absent("engine_fence")), r);
+    };
+    let mut d = detail();
+    // SAFETY: ownership: locals; bounds: `r` sized as its struct_size says; aliasing: unique &mut; lifetime: outlive
+    // the call.
+    let st = unsafe { f(engine, mode, &mut r, &mut d) };
+    (check(st, &d), r)
+}
+
 /// A pure-Rust mock function table (SEAM-10 §3.19 Miri row; plan R5): runs in `cargo test --workspace` without the
 /// CMake-built shim. Behaviour is set per test through the atomics below. Unit tests only.
 #[cfg(test)]

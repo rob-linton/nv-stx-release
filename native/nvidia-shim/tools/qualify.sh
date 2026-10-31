@@ -283,6 +283,21 @@ if [ -f "$REPO/Cargo.toml" ] && command -v cargo >/dev/null; then
   expect_ok bash -c "set -o pipefail; cd '$REPO' && CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia-sys -p nv-stx-nvidia -j '$JOBS' 2>&1 | grep -E '^test |test result'"
   # The live test needs the CMake-built shim; zero tests run is NO DATA, not a pass.
   expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_shim -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live.log'"
+  # Part B3b (plan R8, R8b, R9): the safe API against the real shim; the quarantine path against the FI shim with
+  # QUIESCED withheld (its own binary: a quarantined region keeps the process's one context alive); the loom models.
+  # Each needs '1 passed' (or its full count), else it failed or ran nothing (NO DATA).
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_api -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_api.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_api.log'"
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB_FI='$WORK/build-fi/libnvstx_nvidia_shim.so.1.0.0' NVSTX_FAULT_PLAN='complete=withhold_quiesced' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_quarantine -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_q.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_q.log'"
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test loom_lifecycle --release -j '$JOBS' 2>&1 | tee '$WORK/loom.log' | grep -E '^test |test result' && grep -q 'test result: ok. 6 passed' '$WORK/loom.log'"
+  # cargo-fuzz smoke runs of the SEAM-10 targets (fuzz/ nested workspace, pinned nightly); B3a classification:
+  # an artifact or crash fails; no 'Done' line is NO DATA. The build output is deleted afterwards (disk).
+  if command -v cargo-fuzz >/dev/null && [ -d "$REPO/fuzz" ]; then
+    for t in nvidia-range nvidia-completion; do
+      expect_ok bash -c "cd '$REPO/fuzz' && rm -rf 'artifacts/$t' && CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo +nightly-2026-09-03 fuzz run '$t' -- -max_total_time=${NVSTX_FUZZ_SECONDS:-60} > '$WORK/cfuzz-$t.log' 2>&1; rc=\$?; rm -rf 'corpus/$t'; grep -E '^Done [0-9]+ runs' '$WORK/cfuzz-$t.log'; arts=\$(ls 'artifacts/$t' 2>/dev/null | wc -l); echo \"$t exit=\$rc artifacts=\$arts\"; [ \"\$arts\" -eq 0 ] && [ \"\$rc\" -eq 0 ] && grep -qE '^Done [0-9]+ runs' '$WORK/cfuzz-$t.log'"
+    done
+  else
+    echo "NO DATA: cargo-fuzz or fuzz/ absent; SEAM-10 cargo-fuzz targets not run"
+  fi
 else
   echo "NO DATA: no Cargo workspace or cargo here (the builder upload carries native/ only); Rust runs locally"
 fi

@@ -18,7 +18,20 @@ mod ffi;
 
 mod admit;
 mod context;
+mod device;
+mod engine;
+pub mod lifecycle;
+mod region;
 mod status;
+
+// Part B3b (SEAM-10 §3.14): devices, regions, engines and tasks over the shim.
+pub use device::Device;
+pub use engine::{
+    Codec, Completion, EC_MATRIX_CAUCHY_GF256, Engine, EngineConfig, EngineKind, FenceMode,
+    FenceOutcome, Op, TaskId,
+};
+pub use ffi::{OwnedBuffer, RegistrableMemory};
+pub use region::{Access, OwnerTag, RangeRef, Region, check_range};
 
 pub use admit::{
     AdmissionError, AdmittedArtifact, NodeMode, REQUIRED_ABI_MINOR, SignatureState, build_flags,

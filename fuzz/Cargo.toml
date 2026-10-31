@@ -25,6 +25,8 @@ cargo-fuzz = true
 libfuzzer-sys   = "=0.4.13"   # crates.io 2026-06-04 (past the 14-day quarantine)
 nv-stx-format   = { path = "../crates/nv-stx-format" }
 nv-stx-metadata = { path = "../crates/nv-stx-metadata" }
+# WP-M0-09 task 1 part B3b (SEAM-10 §3.19 cargo-fuzz row): range checks and completion decoding of the safe API.
+nv-stx-nvidia   = { path = "../crates/nv-stx-nvidia" }
 
 # Quarantine (SEAM-01 INV-WS-38): libfuzzer-sys's build chain resolved to releases under 14 days old on 1 Nov 2026
 # (cc 1.10.0 of 23 Oct, find-msvc-tools 0.1.15 of 19 Oct). fuzz/Cargo.lock holds them at the root lockfile's
@@ -59,6 +61,20 @@ bench = false
 [[bin]]
 name  = "md-key-value"
 path  = "fuzz_targets/md_key_value.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "nvidia-range"
+path  = "fuzz_targets/nvidia_range.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "nvidia-completion"
+path  = "fuzz_targets/nvidia_completion.rs"
 test  = false
 doc   = false
 bench = false

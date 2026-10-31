@@ -10,6 +10,10 @@ publish.workspace = true
 nv-stx-nvidia-sys = { workspace = true }
 aws-lc-rs         = { workspace = true }   # SHA-256 of the admitted artifact's open descriptor (§3.2 step 3)
 tracing           = { workspace = true }
+libc              = { workspace = true }   # MADV_DONTFORK for OwnedBuffer (part B3b; dependency-policy [library])
+
+[dev-dependencies]
+loom              = { workspace = true }   # loom models of the lifecycle (part B3b, plan R9); dev-dependency only
 
 [lints]
 workspace = true

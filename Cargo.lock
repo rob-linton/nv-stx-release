@@ -1409,6 +1409,8 @@ name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "libc",
+ "loom",
  "nv-stx-nvidia-sys",
  "tracing",
 ]

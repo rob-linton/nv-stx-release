@@ -11,7 +11,9 @@ use nv_stx_nvidia_sys::bindings_v1::{
 use nv_stx_nvidia_sys::{LoadError, ShimHandle};
 
 use crate::admit::{AdmissionError, AdmittedArtifact, NodeMode, SignatureState, check_build};
+use crate::device::Device;
 use crate::ffi::{self, CallError};
+use crate::lifecycle::{LifecycleError, Quarantine, StdSync};
 
 /// Errors of this crate's loader surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +28,14 @@ pub enum NativeError {
     Io(String),
     /// A device name is longer than 31 bytes or contains NUL.
     InvalidName,
+    /// Part B3b. A range outside its region, or an empty one, refused in Rust before any native call (INV-FFI-05).
+    OutOfBounds,
+    /// A region is pinned by an in-flight task, so CPU access or the requested change is refused (INV-FFI-06).
+    Busy,
+    /// An operation's shape is wrong before it reaches the shim (counts, sizes, codec), refused in Rust.
+    InvalidOp(&'static str),
+    /// The shim broke the completion contract (unknown or repeated completion, pin underflow): INV-FFI-10. S16.
+    ProtocolViolation(LifecycleError),
 }
 
 impl From<AdmissionError> for NativeError {
@@ -224,10 +234,63 @@ pub struct DeviceObservation {
     pub engines: Vec<EngineObservation>,
 }
 
-/// The process's single native context (§3.2 step 5). Destroyed on drop.
+/// The process's single native context (§3.2 step 5). Devices, regions and engines share it (part B3b), so it is
+/// destroyed when the last of them and this handle are gone.
 pub struct NativeContext {
-    lib: Arc<ShimLibrary>,
-    handle: nvstx_handle_t,
+    shared: Arc<ContextShared>,
+}
+
+/// What a context's children share: the library, the context handle and the quarantine (SEAM-10 INV-FFI-06).
+/// Quarantined items may hold references back to this value; such a context is then never destroyed, which is the
+/// point: its memory may still be reachable by the device.
+pub(crate) struct ContextShared {
+    pub(crate) lib: Arc<ShimLibrary>,
+    pub(crate) handle: nvstx_handle_t,
+    pub(crate) quarantine: Quarantine<StdSync, Box<dyn Send + 'static>>,
+    /// Address windows `[start, end)` of every live or quarantined registration. A new registration overlapping one
+    /// is refused, so CPU access through one `Region` can never race device access through another (S16).
+    pub(crate) windows: std::sync::Mutex<Vec<(usize, usize)>>,
+}
+
+impl ContextShared {
+    /// Reserves `[start, start+len)`; false if it overlaps a registered window.
+    pub(crate) fn reserve_window(&self, start: usize, len: usize) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let mut w = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.iter().any(|&(s, e)| start < e && s < end) {
+            return false;
+        }
+        w.push((start, end));
+        true
+    }
+
+    /// Releases a window after a successful deregister (never for quarantined memory).
+    pub(crate) fn release_window(&self, start: usize) {
+        let mut w = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = w.iter().position(|&(s, _)| s == start) {
+            w.swap_remove(i);
+        }
+    }
+
+    pub(crate) fn table(&self) -> &nv_stx_nvidia_sys::bindings_v1::nvstx_api_v1_t {
+        self.lib.handle.table()
+    }
+}
+
+impl Drop for ContextShared {
+    fn drop(&mut self) {
+        if let Err(e) = ffi::ctx_destroy(self.lib.handle.table(), self.handle) {
+            tracing::warn!(status = ?e.status, message_id = e.message_id, "nvidia shim context not destroyed");
+        }
+    }
 }
 
 fn to_name(s: &str) -> Result<nvstx_name_t, NativeError> {
@@ -265,31 +328,55 @@ impl NativeContext {
                 op: "ctx_create",
                 error,
             })?;
-        Ok(Self { lib, handle })
+        Ok(Self {
+            shared: Arc::new(ContextShared {
+                lib,
+                handle,
+                quarantine: Quarantine::default(),
+                windows: std::sync::Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    /// Opens a device by name for regions and engines (part B3b). The device keeps this context alive.
+    pub fn open_device(&self, name: &str) -> Result<Arc<Device>, NativeError> {
+        let n = to_name(name)?;
+        let h = ffi::dev_open(self.shared.table(), self.shared.handle, &n).map_err(|error| {
+            NativeError::Call {
+                op: "dev_open",
+                error,
+            }
+        })?;
+        Ok(Device::new(self.shared.clone(), h))
+    }
+
+    /// Bytes of registered memory that may still be reachable by a device and so are never freed (INV-FFI-06).
+    pub fn quarantined_bytes(&self) -> u64 {
+        self.shared.quarantine.bytes()
     }
 
     /// Discovery over the configured allowlist only (SEAM-10 INV-FFI-14): each allowed, present device is opened,
     /// its capabilities read, and closed again.
     pub fn discover(&self, allow: &[&str]) -> Result<Vec<DeviceObservation>, NativeError> {
-        let t = self.lib.handle.table();
+        let t = self.shared.table();
         let names = allow
             .iter()
             .map(|s| to_name(s))
             .collect::<Result<Vec<_>, _>>()?;
         let cap = u32::try_from(names.len()).map_err(|_| NativeError::InvalidName)?;
-        let infos =
-            ffi::dev_enumerate(t, self.handle, &names, cap).map_err(|error| NativeError::Call {
+        let infos = ffi::dev_enumerate(t, self.shared.handle, &names, cap).map_err(|error| {
+            NativeError::Call {
                 op: "dev_enumerate",
                 error,
-            })?;
+            }
+        })?;
         let mut out = Vec::with_capacity(infos.len());
         for info in &infos {
-            let dev = ffi::dev_open(t, self.handle, &nvstx_name_t { name: info.name }).map_err(
-                |error| NativeError::Call {
+            let dev = ffi::dev_open(t, self.shared.handle, &nvstx_name_t { name: info.name })
+                .map_err(|error| NativeError::Call {
                     op: "dev_open",
                     error,
-                },
-            )?;
+                })?;
             let caps = ffi::dev_capabilities(t, dev);
             let closed = ffi::dev_close(t, dev);
             let caps: Vec<nvstx_engine_caps_t> = caps.map_err(|error| NativeError::Call {
@@ -319,15 +406,7 @@ impl NativeContext {
     }
 
     pub fn library(&self) -> &Arc<ShimLibrary> {
-        &self.lib
-    }
-}
-
-impl Drop for NativeContext {
-    fn drop(&mut self) {
-        if let Err(e) = ffi::ctx_destroy(self.lib.handle.table(), self.handle) {
-            tracing::warn!(status = ?e.status, message_id = e.message_id, "nvidia shim context not destroyed");
-        }
+        &self.shared.lib
     }
 }
 

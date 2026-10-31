@@ -154,6 +154,10 @@ url                 = { version = "=2.5.8", default-features = false, features =
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
 # 1.1.5 (2026-09-16): 1.1.6 (2026-10-27) is inside the 14-day quarantine (INV-WS-38).
 rustix        = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# Concurrency model checker for the SEAM-10 registered-memory lifecycle (WP-M0-09 task 1 part B3b): a
+# dev-dependency of nv-stx-nvidia only, never in a release graph. The loom chain was already in Cargo.lock and
+# dependency-policy.toml [library] (WP-M0-14, cfg(loom) entries) at these versions, past the 14-day quarantine.
+loom          = { version = "=0.7.2" }
 # Pure-Rust zstd decoder for the `.nvx` verifier in nv-stx-package (SEAM-19 §3.14 per-file `zstd`, bounded decode).
 # 0.9.1 (2026-10-11, MIT); with default features off and only `std` it has no dependency (no checksum hashing: the
 # verifier checks every decoded file's SHA-256 itself). WP-M0-08 task 2, Rust part.
