@@ -1,0 +1,9 @@
+# names segment 0x0B.., checked against segment 0x0A..
+# stage: segment
+# expect: PF_OWNERSHIP_MISMATCH
+01 01 00 00 00 10 00 00                            # locator_version 1, locator_kind 1, flags 0, span_len 4096
+00 10 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # offset 4096, segment_generation 4
+03 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03    # pool_id
+07 07 07 07 07 07 07 07 07 07 07 07 07 07 07 07    # allocation_id
+0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B 0B    # segment_id
+11 11 11 11 28 4E D0 36                            # prefix_crc32c 0x11111111, locator_crc32c over bytes 0..76

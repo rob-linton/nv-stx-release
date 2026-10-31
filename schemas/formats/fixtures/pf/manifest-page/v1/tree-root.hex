@@ -1,0 +1,21 @@
+# level-1 root of a depth-2 manifest over tree-leaf-1.hex and tree-leaf-2.hex
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 01 01 02 00 00 00                            # page_format_version 1, page_level 1, flags 0x01, entry_count 2
+31 31 31 31 31 31 31 31 31 31 31 31 31 31 31 31    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 20 A1 17 00 00 00 00 00    # logical_start 0, logical_end 1548576, object_logical_length 1548576
+20 A1 17 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # interior: child page 1, [0, 1048576), child SHA-256
+00 00 10 00 00 00 00 00 5A C3 4E 05 D7 79 20 AA    #   (cont.)
+8A 83 35 5D C9 A1 BB FD 28 84 E5 DC A4 A6 DD 5C    #   (cont.)
+3A B1 53 82 A1 60 81 E2 00 00 00 00 00 00 00 00    #   (cont.)
+02 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # interior: child page 2, [1048576, 1548576), child SHA-256
+20 A1 17 00 00 00 00 00 DA 2F B2 37 28 E2 8B C8    #   (cont.)
+C4 04 F5 69 D6 14 95 69 51 33 08 F4 33 E1 EE 10    #   (cont.)
+CE B1 79 E0 F8 9D 6C B3 00 00 00 00 00 00 00 00    #   (cont.)
+52 E1 1A F6                                        # crc32c over all preceding bytes

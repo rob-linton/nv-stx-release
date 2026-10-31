@@ -1,0 +1,24 @@
+# root page with a 16-byte auth_tag in a domain that requires authenticated manifests
+# policy: required
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 03 02 00 00 00                            # page_format_version 1, page_level 0, flags 0x03, entry_count 2
+30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 20 A1 17 00 00 00 00 00    # logical_start 0, logical_end 1548576, object_logical_length 1548576
+20 A1 17 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # leaf: logical [0, +1048576), record 0x61.., record offset 0, record length 1048576, kind 1
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 10 00 00 00 00 00 20 A1 07 00 00 00 00 00    # leaf: logical [1048576, +500000), record 0x62.., record offset 0, record length 500000, kind 1
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    #   (cont.)
+00 00 00 00 00 00 00 00 20 A1 07 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+10 00 00 00 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5    # auth_tag length 16 + tag (opaque to PF)
+A5 A5 A5 A5                                        #   (cont.)
+CA B3 E9 35                                        # crc32c over all preceding bytes

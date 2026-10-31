@@ -1,0 +1,17 @@
+# assembly whose part is itself an assembly (nested-inner-root.hex)
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 05 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x05, entry_count 1
+46 46 46 46 46 46 46 46 46 46 46 46 46 46 46 46    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45    # part: manifest 0x45.., object [0, 1048576), root SHA-256
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+7F 1C F3 0E 16 E7 D4 F9 C7 D7 2B 59 C8 28 EB C6    #   (cont.)
+5D 89 91 78 BF 99 79 1C BD 2B FB 7F 51 B5 9C A1    #   (cont.)
+20 F3 14 10                                        # crc32c over all preceding bytes

@@ -1,0 +1,21 @@
+# assembly whose second entry spans 600,000 bytes over a 500,000-byte part
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 05 02 00 00 00                            # page_format_version 1, page_level 0, flags 0x05, entry_count 2
+47 47 47 47 47 47 47 47 47 47 47 47 47 47 47 47    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 C0 27 19 00 00 00 00 00    # logical_start 0, logical_end 1648576, object_logical_length 1648576
+C0 27 19 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41    # part: manifest 0x41.., object [0, 1048576), root SHA-256
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+A5 B9 8E 47 E7 F5 92 B7 C4 90 12 A4 32 80 ED A3    #   (cont.)
+D7 55 47 EC 06 17 7B 78 65 10 6E E8 53 1D 21 3D    #   (cont.)
+42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42    # part: manifest 0x42.., object [1048576, 1648576), root SHA-256
+00 00 10 00 00 00 00 00 C0 27 19 00 00 00 00 00    #   (cont.)
+C7 34 31 4A 0D 17 44 AC CC 18 00 B1 03 33 25 F9    #   (cont.)
+EB 3E 12 42 A7 07 2E D6 CC 52 EC DE D1 69 CA 14    #   (cont.)
+4B 4B 26 CC                                        # crc32c over all preceding bytes

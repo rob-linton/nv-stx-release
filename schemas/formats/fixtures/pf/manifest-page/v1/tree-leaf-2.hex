@@ -1,0 +1,20 @@
+# child page 2 of tree-root.hex
+# stage: child
+# parent: tree-root.hex
+# index: 1
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 00 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x00, entry_count 1
+31 31 31 31 31 31 31 31 31 31 31 31 31 31 31 31    # manifest_id
+02 00 00 00 00 00 00 00                            # page_number 2, reserved 0
+00 00 10 00 00 00 00 00 20 A1 17 00 00 00 00 00    # logical_start 1048576, logical_end 1548576, object_logical_length 1548576
+20 A1 17 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 10 00 00 00 00 00 20 A1 07 00 00 00 00 00    # leaf: logical [1048576, +500000), record 0x62.., record offset 0, record length 500000, kind 1
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    #   (cont.)
+00 00 00 00 00 00 00 00 20 A1 07 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+C9 39 9C 05                                        # crc32c over all preceding bytes

@@ -1,0 +1,17 @@
+# assembly whose part (xten-part-root.hex) belongs to tenant 0x12..
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 05 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x05, entry_count 1
+44 44 44 44 44 44 44 44 44 44 44 44 44 44 44 44    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+43 43 43 43 43 43 43 43 43 43 43 43 43 43 43 43    # part: manifest 0x43.., object [0, 1048576), root SHA-256
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+B4 9D 6E 30 AA 1C 59 59 6D C7 CA 1F 84 C9 CE 1C    #   (cont.)
+D3 5E B6 6D 2F 84 E5 CA A0 C9 A5 36 FC 18 AE 9A    #   (cont.)
+23 4D E2 68                                        # crc32c over all preceding bytes

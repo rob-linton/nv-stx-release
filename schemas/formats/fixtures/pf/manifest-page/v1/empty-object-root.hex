@@ -1,0 +1,13 @@
+# empty object: one ROOT leaf page, zero entries, logical_end 0
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 01 00 00 00 00                            # page_format_version 1, page_level 0, flags 0x01, entry_count 0
+30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # logical_start 0, logical_end 0, object_logical_length 0
+00 00 00 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+6C B4 0C 8D                                        # crc32c over all preceding bytes

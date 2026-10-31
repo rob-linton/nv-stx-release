@@ -1,0 +1,17 @@
+# root whose only child (xns-leaf-1.hex) belongs to namespace 0x23..
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 01 01 01 00 00 00                            # page_format_version 1, page_level 1, flags 0x01, entry_count 1
+32 32 32 32 32 32 32 32 32 32 32 32 32 32 32 32    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # interior: child page 1, [0, 1048576), child SHA-256
+00 00 10 00 00 00 00 00 88 3C E8 23 E8 BF BB 06    #   (cont.)
+FD 45 EF C5 D3 38 CD 29 CF CB 13 A2 A4 AA DE 7F    #   (cont.)
+70 9E 54 7F EF 97 80 7F 00 00 00 00 00 00 00 00    #   (cont.)
+F3 8B 91 3E                                        # crc32c over all preceding bytes

@@ -1,0 +1,20 @@
+# child page of namespace 0x23.. under a root of namespace 0x22..
+# stage: child
+# parent: xns-root.hex
+# index: 0
+# expect: PF_OWNERSHIP_MISMATCH
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 00 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x00, entry_count 1
+32 32 32 32 32 32 32 32 32 32 32 32 32 32 32 32    # manifest_id
+01 00 00 00 00 00 00 00                            # page_number 1, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+23 23 23 23 23 23 23 23 23 23 23 23 23 23 23 23    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # leaf: logical [0, +1048576), record 0x61.., record offset 0, record length 1048576, kind 1
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+42 34 F6 62                                        # crc32c over all preceding bytes

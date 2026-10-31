@@ -1,0 +1,21 @@
+# ordinary root page: two leaf extents tiling a 1,548,576-byte object
+# expect: ok
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 01 02 00 00 00                            # page_format_version 1, page_level 0, flags 0x01, entry_count 2
+30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 20 A1 17 00 00 00 00 00    # logical_start 0, logical_end 1548576, object_logical_length 1548576
+20 A1 17 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # leaf: logical [0, +1048576), record 0x61.., record offset 0, record length 1048576, kind 1
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 10 00 00 00 00 00 20 A1 07 00 00 00 00 00    # leaf: logical [1048576, +500000), record 0x62.., record offset 0, record length 500000, kind 1
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    #   (cont.)
+00 00 00 00 00 00 00 00 20 A1 07 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+15 A6 BD BF                                        # crc32c over all preceding bytes

@@ -1,0 +1,9 @@
+# segment_generation 3, older than the segment on disk (4)
+# stage: segment
+# expect: PF_STALE_GENERATION
+01 01 00 00 00 10 00 00                            # locator_version 1, locator_kind 1, flags 0, span_len 4096
+00 10 00 00 00 00 00 00 03 00 00 00 00 00 00 00    # offset 4096, segment_generation 3
+03 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03    # pool_id
+07 07 07 07 07 07 07 07 07 07 07 07 07 07 07 07    # allocation_id
+0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
+11 11 11 11 EC 66 CA 3B                            # prefix_crc32c 0x11111111, locator_crc32c over bytes 0..76

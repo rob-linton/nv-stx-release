@@ -19,6 +19,8 @@ pub enum FormatError {
     /// `PF_OWNERSHIP_MISMATCH`: a segment header disagrees with its allocation or pool descriptor, or an allocation
     /// with its pool (INV-PF-09); an isolation alarm, never retried.
     OwnershipMismatch(&'static str),
+    /// `PF_STALE_GENERATION`: a locator or scope generation older than the one on disk; re-resolve through SEAM-03.
+    StaleGeneration(&'static str),
 }
 
 impl FormatError {
@@ -30,6 +32,7 @@ impl FormatError {
             Self::Torn(_) => "PF_TORN_RECORD",
             Self::LengthOverflow(_) => "PF_LENGTH_OVERFLOW",
             Self::OwnershipMismatch(_) => "PF_OWNERSHIP_MISMATCH",
+            Self::StaleGeneration(_) => "PF_STALE_GENERATION",
         }
     }
 }
@@ -41,7 +44,8 @@ impl fmt::Display for FormatError {
         | Self::ChecksumMismatch(w)
         | Self::Torn(w)
         | Self::LengthOverflow(w)
-        | Self::OwnershipMismatch(w)) = self;
+        | Self::OwnershipMismatch(w)
+        | Self::StaleGeneration(w)) = self;
         write!(f, "{}: {w}", self.code())
     }
 }

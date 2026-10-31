@@ -2,7 +2,8 @@
 //!
 //! Contract: `PLANS/architecture/seams/SEAM-04-persistence-format.md`. This version carries record framing v1
 //! (§3.8-§3.10), the pool and allocation descriptors (§3.5, §3.6) and the segment header, seal index and seal block
-//! (§3.7); manifest pages, stripes, locators and receipts follow with later WP-M0-12 work. IDs cross this crate as SEAM-02 canonical 16-byte values (OD-PF-01 default, D20); PF
+//! (§3.7), the manifest page body (§3.13) and record locators (§3.14); stripe descriptors (§3.12, M2) and receipts
+//! follow with later work. IDs cross this crate as SEAM-02 canonical 16-byte values (OD-PF-01 default, D20); PF
 //! declares no ID type of its own.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
@@ -15,6 +16,8 @@
 pub mod crc32c;
 pub mod desc;
 pub mod error;
+pub mod locator;
+pub mod manifest;
 pub mod record;
 pub mod segment;
 
