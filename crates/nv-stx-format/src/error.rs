@@ -16,6 +16,9 @@ pub enum FormatError {
     Torn(&'static str),
     /// `PF_LENGTH_OVERFLOW`: a length above its §3.8 bound or checked arithmetic overflow (INV-PF-17).
     LengthOverflow(&'static str),
+    /// `PF_OWNERSHIP_MISMATCH`: a segment header disagrees with its allocation or pool descriptor, or an allocation
+    /// with its pool (INV-PF-09); an isolation alarm, never retried.
+    OwnershipMismatch(&'static str),
 }
 
 impl FormatError {
@@ -26,6 +29,7 @@ impl FormatError {
             Self::ChecksumMismatch(_) => "PF_CHECKSUM_MISMATCH",
             Self::Torn(_) => "PF_TORN_RECORD",
             Self::LengthOverflow(_) => "PF_LENGTH_OVERFLOW",
+            Self::OwnershipMismatch(_) => "PF_OWNERSHIP_MISMATCH",
         }
     }
 }
@@ -36,7 +40,8 @@ impl fmt::Display for FormatError {
         | Self::ProfileUnsupported(w)
         | Self::ChecksumMismatch(w)
         | Self::Torn(w)
-        | Self::LengthOverflow(w)) = self;
+        | Self::LengthOverflow(w)
+        | Self::OwnershipMismatch(w)) = self;
         write!(f, "{}: {w}", self.code())
     }
 }

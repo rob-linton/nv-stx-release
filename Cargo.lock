@@ -584,6 +584,9 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-format"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+]
 
 [[package]]
 name = "nv-stx-identity"

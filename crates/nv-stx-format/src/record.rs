@@ -151,15 +151,15 @@ pub struct DecodedPrefix {
     pub prefix_crc: u32,
 }
 
-fn torn(w: &'static str) -> FormatError {
+pub(crate) fn torn(w: &'static str) -> FormatError {
     FormatError::Torn(w)
 }
 
-fn zero(id: &[u8; 16]) -> bool {
+pub(crate) fn zero(id: &[u8; 16]) -> bool {
     id.iter().all(|b| *b == 0)
 }
 
-fn pad8(n: usize) -> Result<usize, FormatError> {
+pub(crate) fn pad8(n: usize) -> Result<usize, FormatError> {
     n.checked_add(7)
         .map(|x| x & !7)
         .ok_or(FormatError::LengthOverflow("pad"))
@@ -213,7 +213,7 @@ fn find(h: &RecordHeaderV1, typ: u16) -> Vec<&Tlv> {
     h.tlvs.iter().filter(|t| t.typ == typ).collect()
 }
 
-fn le_u16(b: &[u8], at: usize) -> Result<u16, FormatError> {
+pub(crate) fn le_u16(b: &[u8], at: usize) -> Result<u16, FormatError> {
     let s = b
         .get(at..at.checked_add(2).ok_or(torn("offset"))?)
         .ok_or(torn("TLV value truncated"))?;
@@ -222,11 +222,35 @@ fn le_u16(b: &[u8], at: usize) -> Result<u16, FormatError> {
     ))
 }
 
-fn all_zero(b: &[u8], from: usize, to: usize) -> Result<bool, FormatError> {
+pub(crate) fn all_zero(b: &[u8], from: usize, to: usize) -> Result<bool, FormatError> {
     Ok(b.get(from..to)
         .ok_or(torn("TLV value truncated"))?
         .iter()
         .all(|x| *x == 0))
+}
+
+/// PROFILE_CONTEXT value rules (§3.9): non-zero profile_id, baseline trust class 1, reserved bytes zero. Shared by
+/// record headers and segment headers.
+pub(crate) fn check_profile_context(v: &[u8]) -> Result<(), FormatError> {
+    if v.len() != 40 {
+        return Err(torn("PROFILE_CONTEXT length is not 40"));
+    }
+    if all_zero(v, 0, 16)? {
+        return Err(torn("PROFILE_CONTEXT profile_id is zero"));
+    }
+    match le_u16(v, 24)? {
+        1 => {}
+        2 => {
+            return Err(FormatError::ProfileUnsupported(
+                "trust_class confidential-namespace in a baseline reader",
+            ));
+        }
+        _ => return Err(torn("PROFILE_CONTEXT trust_class invalid")),
+    }
+    if !all_zero(v, 26, 32)? {
+        return Err(torn("PROFILE_CONTEXT reserved bytes set"));
+    }
+    Ok(())
 }
 
 /// §3.9 table: every known TLV's flags, size and value rules, and the presence rules of §3.10.
@@ -281,23 +305,7 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
     }
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
     let pc = find(h, TLV_PROFILE_CONTEXT);
-    let pc = pc.first().ok_or(torn("PROFILE_CONTEXT missing"))?;
-    let v = &pc.value;
-    if all_zero(v, 0, 16)? {
-        return Err(torn("PROFILE_CONTEXT profile_id is zero"));
-    }
-    match le_u16(v, 24)? {
-        1 => {}
-        2 => {
-            return Err(FormatError::ProfileUnsupported(
-                "trust_class confidential-namespace in a baseline reader",
-            ));
-        }
-        _ => return Err(torn("PROFILE_CONTEXT trust_class invalid")),
-    }
-    if !all_zero(v, 26, 32)? {
-        return Err(torn("PROFILE_CONTEXT reserved bytes set"));
-    }
+    check_profile_context(&pc.first().ok_or(torn("PROFILE_CONTEXT missing"))?.value)?;
     // SEAM-04 INV-PF-05: key and envelope TLVs exactly when the record is encrypted (flag consistency: INV-PF-25)
     for typ in [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK] {
         if find(h, typ).is_empty() == encrypted {
@@ -501,13 +509,13 @@ pub fn encode_record_prefix(
     Ok((v, crc))
 }
 
-struct Cur<'a> {
-    b: &'a [u8],
-    at: usize,
+pub(crate) struct Cur<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) at: usize,
 }
 
 impl<'a> Cur<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
         let end = self
             .at
             .checked_add(n)
@@ -516,16 +524,16 @@ impl<'a> Cur<'a> {
         self.at = end;
         Ok(s)
     }
-    fn arr<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
+    pub(crate) fn arr<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
         <[u8; N]>::try_from(self.take(N)?).map_err(|_| torn("prefix truncated"))
     }
-    fn u16(&mut self) -> Result<u16, FormatError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, FormatError> {
         Ok(u16::from_le_bytes(self.arr()?))
     }
-    fn u32(&mut self) -> Result<u32, FormatError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, FormatError> {
         Ok(u32::from_le_bytes(self.arr()?))
     }
-    fn u64(&mut self) -> Result<u64, FormatError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, FormatError> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
 }

@@ -1,0 +1,528 @@
+//! Segment files (SEAM-04 §3.7): the 4096-byte segment header block, the seal index record payload (record kind 5)
+//! and the 4096-byte seal block that ends a sealed segment, plus the ownership and seal consistency checks.
+//!
+//! The seal index digest is SHA-256 over the entry array (OD-PF-02 default, D20). The caller supplies the hash
+//! function, so this pure L1 codec takes no crypto dependency; production code passes the aws-lc-rs digest.
+
+use crate::desc::{
+    AllocationDescriptorV1, IMAGE_LEN, MediaClass, PoolDescriptorV1, check_geometry,
+    check_image_tlvs, close_image, decode_tlv_area, encode_tlv_area, open_image,
+};
+use crate::error::FormatError;
+use crate::record::{Cur, DecodeOptions, MAX_RECORD_PAYLOAD, Tlv, torn, zero};
+
+pub const SEGMENT_MAGIC: [u8; 8] = *b"NVSTXSEG";
+pub const SEGMENT_FORMAT_V1: u16 = 1;
+pub const SEGMENT_FIXED_LEN: u16 = 192;
+pub const SEAL_INDEX_MAGIC: [u8; 8] = *b"NVSTXSIX";
+pub const SEAL_INDEX_V1: u16 = 1;
+/// Seal index payload header: magic 8, version 2, reserved 2, entry_count 4, segment_id 16, segment_generation 8,
+/// sealed_length 8, digest 32.
+pub const SEAL_INDEX_HEADER_LEN: usize = 80;
+pub const SEAL_INDEX_ENTRY_LEN: usize = 40;
+pub const SEAL_BLOCK_MAGIC: [u8; 8] = *b"NVSTXEND";
+pub const SEAL_BLOCK_V1: u16 = 1;
+/// The segment header block occupies bytes `0..4096`; the first record span starts here.
+pub const FIRST_RECORD_OFFSET: u64 = 4096;
+
+/// A caller-supplied SHA-256 (OD-PF-02).
+pub type Sha256<'a> = &'a dyn Fn(&[u8]) -> [u8; 32];
+
+/// §3.7 / §3.10 `lane_class`. Code 4 (EC fragments) is M2 and rejected by this reader, like EC record kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneClass {
+    SmallActiveIngest,
+    LargeSequential,
+    ManifestDescriptor,
+    CompactionOutput,
+}
+
+impl LaneClass {
+    pub fn code(self) -> u16 {
+        match self {
+            Self::SmallActiveIngest => 1,
+            Self::LargeSequential => 2,
+            Self::ManifestDescriptor => 3,
+            Self::CompactionOutput => 5,
+        }
+    }
+
+    // SEAM-04 INV-PF-03: code 0 and every unregistered value are rejected
+    pub fn from_code(c: u16) -> Result<Self, FormatError> {
+        match c {
+            1 => Ok(Self::SmallActiveIngest),
+            2 => Ok(Self::LargeSequential),
+            3 => Ok(Self::ManifestDescriptor),
+            5 => Ok(Self::CompactionOutput),
+            4 => Err(FormatError::Unsupported(
+                "EC fragment lanes (M2) are not supported by this reader",
+            )),
+            _ => Err(FormatError::Unsupported("unknown lane_class")),
+        }
+    }
+}
+
+/// Segment header block (§3.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentHeaderV1 {
+    pub optional_features: u32,
+    /// Copies of the pool values at creation; a later pool change does not alter an existing segment.
+    pub record_alignment: u32,
+    pub check_block_size: u32,
+    pub segment_id: [u8; 16],
+    pub pool_id: [u8; 16],
+    pub allocation_id: [u8; 16],
+    pub tenant_id: [u8; 16],
+    pub namespace_id: [u8; 16],
+    pub security_domain_id: [u8; 16],
+    pub segment_generation: u64,
+    pub allocation_generation: u64,
+    pub target_size_bytes: u64,
+    pub media_class: MediaClass,
+    pub lane_class: LaneClass,
+    pub created_by_node_id: [u8; 16],
+    /// The writing node's placement epoch at creation (SEAM-11 row of the SEAM-06 §3.3 registry).
+    pub writer_epoch: u64,
+    /// Exactly one PROFILE_CONTEXT, plus any non-critical TLVs.
+    pub tlvs: Vec<Tlv>,
+}
+
+impl SegmentHeaderV1 {
+    /// SEAM-04 INV-PF-09: the segment's pool, allocation, tenant, namespace and generations agree with the
+    /// descriptors of the pool and allocation it was opened under. Any disagreement is an isolation alarm.
+    pub fn check_owner(
+        &self,
+        pool: &PoolDescriptorV1,
+        alloc: &AllocationDescriptorV1,
+    ) -> Result<(), FormatError> {
+        alloc.check_pool(pool)?;
+        let mismatch = FormatError::OwnershipMismatch;
+        if self.pool_id != pool.pool_id {
+            return Err(mismatch("segment pool_id differs from POOL.desc"));
+        }
+        if self.allocation_id != alloc.allocation_id {
+            return Err(mismatch("segment allocation_id differs from ALLOC.desc"));
+        }
+        if self.tenant_id != alloc.tenant_id || self.namespace_id != alloc.namespace_id {
+            return Err(mismatch(
+                "segment tenant or namespace differs from ALLOC.desc",
+            ));
+        }
+        if self.segment_generation > alloc.segment_generation_reserved_to {
+            return Err(mismatch(
+                "segment_generation above the allocation's reserved high-water",
+            ));
+        }
+        if self.allocation_generation > alloc.allocation_generation {
+            return Err(mismatch(
+                "segment allocation_generation newer than ALLOC.desc",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_segment(h: &SegmentHeaderV1, opts: DecodeOptions) -> Result<(), FormatError> {
+    // SEAM-04 INV-PF-07 OD-PF-04: one namespace and one security domain per segment, all named explicitly
+    if [
+        &h.segment_id,
+        &h.pool_id,
+        &h.allocation_id,
+        &h.tenant_id,
+        &h.namespace_id,
+        &h.security_domain_id,
+        &h.created_by_node_id,
+    ]
+    .iter()
+    .any(|id| zero(id))
+    {
+        return Err(torn("segment header identity field is zero"));
+    }
+    check_geometry(h.record_alignment, h.check_block_size)?;
+    if h.target_size_bytes == 0 {
+        return Err(torn("segment target_size_bytes is zero"));
+    }
+    check_image_tlvs(&h.tlvs, opts, true, false)
+}
+
+/// Encodes the segment header block (4096 bytes, CRC at 4092).
+pub fn encode_segment_header(h: &SegmentHeaderV1) -> Result<Vec<u8>, FormatError> {
+    validate_segment(h, DecodeOptions::default())?;
+    let mut v = Vec::with_capacity(IMAGE_LEN);
+    v.extend_from_slice(&SEGMENT_MAGIC);
+    v.extend_from_slice(&SEGMENT_FORMAT_V1.to_le_bytes());
+    v.extend_from_slice(&SEGMENT_FIXED_LEN.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // required_features: none defined in v1
+    v.extend_from_slice(&h.optional_features.to_le_bytes());
+    v.extend_from_slice(&h.record_alignment.to_le_bytes());
+    v.extend_from_slice(&h.check_block_size.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // reserved @28
+    for id in [
+        &h.segment_id,
+        &h.pool_id,
+        &h.allocation_id,
+        &h.tenant_id,
+        &h.namespace_id,
+        &h.security_domain_id,
+    ] {
+        v.extend_from_slice(id);
+    }
+    for x in [
+        h.segment_generation,
+        h.allocation_generation,
+        h.target_size_bytes,
+    ] {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.extend_from_slice(&h.media_class.code().to_le_bytes());
+    v.extend_from_slice(&h.lane_class.code().to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // reserved @156
+    v.extend_from_slice(&h.created_by_node_id);
+    v.extend_from_slice(&h.writer_epoch.to_le_bytes());
+    v.extend_from_slice(&0u64.to_le_bytes()); // reserved @184
+    encode_tlv_area(&mut v, &h.tlvs)?;
+    close_image(v)
+}
+
+/// Decodes and fully checks a segment header block. Call [`SegmentHeaderV1::check_owner`] before trusting it.
+pub fn decode_segment_header(
+    buf: &[u8],
+    opts: DecodeOptions,
+) -> Result<SegmentHeaderV1, FormatError> {
+    let body = open_image(buf)?;
+    let mut c = Cur { b: body, at: 0 };
+    if c.arr::<8>()? != SEGMENT_MAGIC {
+        return Err(torn("bad segment magic"));
+    }
+    if c.u16()? != SEGMENT_FORMAT_V1 {
+        return Err(FormatError::Unsupported("unknown segment_format_version"));
+    }
+    if c.u16()? != SEGMENT_FIXED_LEN {
+        return Err(FormatError::Unsupported("unknown fixed_len"));
+    }
+    // SEAM-04 INV-PF-04: v1 defines no segment required feature bit, so any set bit is unknown and rejects
+    if c.u32()? != 0 {
+        return Err(FormatError::Unsupported("unknown required feature bit"));
+    }
+    let optional_features = c.u32()?;
+    let record_alignment = c.u32()?;
+    let check_block_size = c.u32()?;
+    if c.u32()? != 0 {
+        return Err(torn("segment reserved u32 at 28 set"));
+    }
+    let segment_id = c.arr::<16>()?;
+    let pool_id = c.arr::<16>()?;
+    let allocation_id = c.arr::<16>()?;
+    let tenant_id = c.arr::<16>()?;
+    let namespace_id = c.arr::<16>()?;
+    let security_domain_id = c.arr::<16>()?;
+    let segment_generation = c.u64()?;
+    let allocation_generation = c.u64()?;
+    let target_size_bytes = c.u64()?;
+    let media_class = MediaClass::from_code(c.u16()?)?;
+    let lane_class = LaneClass::from_code(c.u16()?)?;
+    if c.u32()? != 0 {
+        return Err(torn("segment reserved u32 at 156 set"));
+    }
+    let created_by_node_id = c.arr::<16>()?;
+    let writer_epoch = c.u64()?;
+    if c.u64()? != 0 {
+        return Err(torn("segment reserved u64 at 184 set"));
+    }
+    let h = SegmentHeaderV1 {
+        optional_features,
+        record_alignment,
+        check_block_size,
+        segment_id,
+        pool_id,
+        allocation_id,
+        tenant_id,
+        namespace_id,
+        security_domain_id,
+        segment_generation,
+        allocation_generation,
+        target_size_bytes,
+        media_class,
+        lane_class,
+        created_by_node_id,
+        writer_epoch,
+        tlvs: decode_tlv_area(body, usize::from(SEGMENT_FIXED_LEN))?,
+    };
+    validate_segment(&h, opts)?;
+    Ok(h)
+}
+
+/// One 40-byte seal index entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealIndexEntry {
+    pub record_id: [u8; 16],
+    pub offset: u64,
+    pub span: u32,
+    pub kind: u16,
+    /// No flag is defined in SEAM-04 v0.1; v1 writes 0 and the reader rejects any set bit (working assumption).
+    pub flags: u16,
+    pub prefix_crc: u32,
+    pub payload_crc: u32,
+}
+
+/// The seal index record payload (record kind 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealIndexV1 {
+    pub segment_id: [u8; 16],
+    pub segment_generation: u64,
+    /// Offset where the seal index record starts.
+    pub sealed_length: u64,
+    pub digest: [u8; 32],
+    pub entries: Vec<SealIndexEntry>,
+}
+
+fn entry_bytes(entries: &[SealIndexEntry]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(entries.len().saturating_mul(SEAL_INDEX_ENTRY_LEN));
+    for e in entries {
+        v.extend_from_slice(&e.record_id);
+        v.extend_from_slice(&e.offset.to_le_bytes());
+        v.extend_from_slice(&e.span.to_le_bytes());
+        v.extend_from_slice(&e.kind.to_le_bytes());
+        v.extend_from_slice(&e.flags.to_le_bytes());
+        v.extend_from_slice(&e.prefix_crc.to_le_bytes());
+        v.extend_from_slice(&e.payload_crc.to_le_bytes());
+    }
+    v
+}
+
+/// Encodes the seal index payload; the digest is computed here over the entry array.
+pub fn encode_seal_index(
+    segment_id: [u8; 16],
+    segment_generation: u64,
+    sealed_length: u64,
+    entries: &[SealIndexEntry],
+    sha256: Sha256<'_>,
+) -> Result<Vec<u8>, FormatError> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| FormatError::LengthOverflow("seal index entry_count"))?;
+    let body = entry_bytes(entries);
+    let total = SEAL_INDEX_HEADER_LEN
+        .checked_add(body.len())
+        .ok_or(FormatError::LengthOverflow("seal index"))?;
+    if u64::try_from(total)
+        .ok()
+        .is_none_or(|t| t > MAX_RECORD_PAYLOAD)
+    {
+        return Err(FormatError::LengthOverflow(
+            "seal index above the record payload bound",
+        ));
+    }
+    let mut v = Vec::with_capacity(total);
+    v.extend_from_slice(&SEAL_INDEX_MAGIC);
+    v.extend_from_slice(&SEAL_INDEX_V1.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&count.to_le_bytes());
+    v.extend_from_slice(&segment_id);
+    v.extend_from_slice(&segment_generation.to_le_bytes());
+    v.extend_from_slice(&sealed_length.to_le_bytes());
+    v.extend_from_slice(&sha256(&body));
+    v.extend_from_slice(&body);
+    Ok(v)
+}
+
+/// Decodes the seal index payload and verifies its SHA-256 over the entry array.
+pub fn decode_seal_index(payload: &[u8], sha256: Sha256<'_>) -> Result<SealIndexV1, FormatError> {
+    if u64::try_from(payload.len())
+        .ok()
+        .is_none_or(|l| l > MAX_RECORD_PAYLOAD)
+    {
+        return Err(FormatError::LengthOverflow(
+            "seal index above the record payload bound",
+        ));
+    }
+    let mut c = Cur { b: payload, at: 0 };
+    if c.arr::<8>()? != SEAL_INDEX_MAGIC {
+        return Err(torn("bad seal index magic"));
+    }
+    if c.u16()? != SEAL_INDEX_V1 {
+        return Err(FormatError::Unsupported("unknown seal index version"));
+    }
+    if c.u16()? != 0 {
+        return Err(torn("seal index reserved u16 set"));
+    }
+    let count =
+        usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("entry_count"))?;
+    let segment_id = c.arr::<16>()?;
+    let segment_generation = c.u64()?;
+    let sealed_length = c.u64()?;
+    let digest = c.arr::<32>()?;
+    let want = count
+        .checked_mul(SEAL_INDEX_ENTRY_LEN)
+        .and_then(|n| n.checked_add(SEAL_INDEX_HEADER_LEN))
+        .ok_or(FormatError::LengthOverflow("entry_count"))?;
+    if want != payload.len() {
+        return Err(torn("seal index length differs from entry_count"));
+    }
+    let body = payload
+        .get(SEAL_INDEX_HEADER_LEN..)
+        .ok_or(torn("seal index"))?;
+    // SEAM-04 INV-PF-13 OD-PF-02: the entry array is bound by its SHA-256; a mismatch is never trusted
+    if sha256(body) != digest {
+        return Err(FormatError::ChecksumMismatch("seal index digest"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        entries.push(SealIndexEntry {
+            record_id: c.arr::<16>()?,
+            offset: c.u64()?,
+            span: c.u32()?,
+            kind: c.u16()?,
+            flags: c.u16()?,
+            prefix_crc: c.u32()?,
+            payload_crc: c.u32()?,
+        });
+    }
+    Ok(SealIndexV1 {
+        segment_id,
+        segment_generation,
+        sealed_length,
+        digest,
+        entries,
+    })
+}
+
+/// The seal block, the last 4096 bytes of a sealed segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealBlockV1 {
+    pub seal_index_offset: u64,
+    pub seal_index_span: u32,
+    pub sealed_length: u64,
+    pub segment_id: [u8; 16],
+    pub segment_generation: u64,
+}
+
+/// Encodes the seal block image.
+pub fn encode_seal_block(b: &SealBlockV1) -> Result<Vec<u8>, FormatError> {
+    let mut v = Vec::with_capacity(IMAGE_LEN);
+    v.extend_from_slice(&SEAL_BLOCK_MAGIC);
+    v.extend_from_slice(&SEAL_BLOCK_V1.to_le_bytes());
+    v.extend_from_slice(&[0; 6]); // reserved u16 + u32
+    v.extend_from_slice(&b.seal_index_offset.to_le_bytes());
+    v.extend_from_slice(&b.seal_index_span.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&b.sealed_length.to_le_bytes());
+    v.extend_from_slice(&b.segment_id);
+    v.extend_from_slice(&b.segment_generation.to_le_bytes());
+    close_image(v)
+}
+
+/// Decodes a seal block image (CRC, magic, version, reserved and zero fill).
+pub fn decode_seal_block(buf: &[u8]) -> Result<SealBlockV1, FormatError> {
+    let body = open_image(buf)?;
+    let mut c = Cur { b: body, at: 0 };
+    if c.arr::<8>()? != SEAL_BLOCK_MAGIC {
+        return Err(torn("bad seal block magic"));
+    }
+    if c.u16()? != SEAL_BLOCK_V1 {
+        return Err(FormatError::Unsupported("unknown seal block version"));
+    }
+    if c.take(6)?.iter().any(|x| *x != 0) {
+        return Err(torn("seal block reserved bytes set"));
+    }
+    let seal_index_offset = c.u64()?;
+    let seal_index_span = c.u32()?;
+    if c.u32()? != 0 {
+        return Err(torn("seal block reserved u32 set"));
+    }
+    let sealed_length = c.u64()?;
+    let segment_id = c.arr::<16>()?;
+    let segment_generation = c.u64()?;
+    if body
+        .get(c.at..)
+        .ok_or(torn("seal block"))?
+        .iter()
+        .any(|x| *x != 0)
+    {
+        return Err(torn("seal block zero fill not zero"));
+    }
+    Ok(SealBlockV1 {
+        seal_index_offset,
+        seal_index_span,
+        sealed_length,
+        segment_id,
+        segment_generation,
+    })
+}
+
+fn aligned(x: u64, align: u32) -> bool {
+    x.checked_rem(u64::from(align)) == Some(0)
+}
+
+/// Cross-checks a sealed segment: the header, the seal block, the decoded seal index and the file length agree,
+/// and every entry is a v1 record kind, aligned, non-overlapping and inside `[4096, sealed_length)`.
+pub fn verify_seal(
+    h: &SegmentHeaderV1,
+    b: &SealBlockV1,
+    ix: &SealIndexV1,
+    file_len: u64,
+) -> Result<(), FormatError> {
+    if b.segment_id != h.segment_id || ix.segment_id != h.segment_id {
+        return Err(torn("seal names another segment_id"));
+    }
+    if b.segment_generation != h.segment_generation || ix.segment_generation != h.segment_generation
+    {
+        return Err(torn("seal names another segment_generation"));
+    }
+    if b.sealed_length != ix.sealed_length || b.seal_index_offset != b.sealed_length {
+        return Err(torn("sealed_length and seal_index_offset disagree"));
+    }
+    let align = h.record_alignment;
+    if b.seal_index_offset < FIRST_RECORD_OFFSET
+        || !aligned(b.seal_index_offset, align)
+        || b.seal_index_span == 0
+        || !aligned(u64::from(b.seal_index_span), align)
+    {
+        return Err(torn("seal index offset or span not aligned"));
+    }
+    let end = b
+        .seal_index_offset
+        .checked_add(u64::from(b.seal_index_span))
+        .and_then(|x| x.checked_add(u64::try_from(IMAGE_LEN).ok()?))
+        .ok_or(FormatError::LengthOverflow("seal end"))?;
+    if end != file_len {
+        return Err(torn("seal block does not end the file"));
+    }
+    let mut next = FIRST_RECORD_OFFSET;
+    for e in &ix.entries {
+        match e.kind {
+            1 | 2 => {}
+            3 | 4 => {
+                return Err(FormatError::Unsupported(
+                    "EC record kinds are not supported by this reader",
+                ));
+            }
+            5 => return Err(torn("seal index lists a seal index record")),
+            _ => {
+                return Err(FormatError::Unsupported(
+                    "unknown record_kind in seal index",
+                ));
+            }
+        }
+        if e.flags != 0 {
+            return Err(torn("seal index entry flags set"));
+        }
+        if zero(&e.record_id) {
+            return Err(torn("seal index entry record_id is zero"));
+        }
+        if e.offset < next
+            || !aligned(e.offset, align)
+            || e.span == 0
+            || !aligned(u64::from(e.span), align)
+        {
+            return Err(torn("seal index entry misaligned, empty or overlapping"));
+        }
+        next = e
+            .offset
+            .checked_add(u64::from(e.span))
+            .ok_or(FormatError::LengthOverflow("entry end"))?;
+    }
+    if next > b.sealed_length {
+        return Err(torn("seal index entry beyond sealed_length"));
+    }
+    Ok(())
+}

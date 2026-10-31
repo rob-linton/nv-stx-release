@@ -1,0 +1,15 @@
+# well-formed index whose second record overlaps the first, checked with seal-block sealed.hex
+# stage: verify
+# expect: PF_TORN_RECORD
+4E 56 53 54 58 53 49 58                            # magic
+01 00 00 00 02 00 00 00                            # version 1, reserved 0, entry_count 2
+0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
+04 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00    # segment_generation 4, sealed_length 16384
+C5 0B F4 7A 2B 44 A4 CF 1C 48 48 C3 8D C7 29 2D    # digest: SHA-256 over the entry array
+C2 06 C1 3B E7 09 C7 37 51 2C 8E 89 43 26 F1 0B    #   (cont.)
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    # entry 0: record_id 0x61.., offset 4096, span 8192, kind 1, flags 0, prefix_crc32c, payload_crc32c
+00 10 00 00 00 00 00 00 00 20 00 00 01 00 00 00    #   (cont.)
+11 11 11 11 22 22 22 22                            #   (cont.)
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    # entry 1: record_id 0x62.., offset 8192, span 4096, kind 1, flags 0, prefix_crc32c, payload_crc32c
+00 20 00 00 00 00 00 00 00 10 00 00 01 00 00 00    #   (cont.)
+22 22 22 22 44 44 44 44                            #   (cont.)

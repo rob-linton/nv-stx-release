@@ -1,8 +1,8 @@
 //! `nv-stx-format`: on-disk record, segment and manifest codecs; pure, no I/O (SEAM-04).
 //!
 //! Contract: `PLANS/architecture/seams/SEAM-04-persistence-format.md`. This version carries record framing v1
-//! (§3.8-§3.10); pool and allocation descriptors, segments, manifest pages, stripes, locators and receipts follow
-//! with later WP-M0-12 work. IDs cross this crate as SEAM-02 canonical 16-byte values (OD-PF-01 default, D20); PF
+//! (§3.8-§3.10), the pool and allocation descriptors (§3.5, §3.6) and the segment header, seal index and seal block
+//! (§3.7); manifest pages, stripes, locators and receipts follow with later WP-M0-12 work. IDs cross this crate as SEAM-02 canonical 16-byte values (OD-PF-01 default, D20); PF
 //! declares no ID type of its own.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
@@ -13,8 +13,10 @@
 )]
 
 pub mod crc32c;
+pub mod desc;
 pub mod error;
 pub mod record;
+pub mod segment;
 
 pub use error::FormatError;
 
