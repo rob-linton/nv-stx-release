@@ -545,7 +545,7 @@ Source: [SEAM-01 §12](SEAM-01-workspace-crates.md#12-open-decisions). Skill: `n
 | ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
 |---|---|---|---|---|
 | OD-WS-01 | Exact Rust toolchain pin (the architecture leaves precise Rust SDK/ABI and OS dependency versions to M0, MKT §17 L776; MVP §23 L1690) | Closed (1 Nov 2026, WP-M0-02): (b), Rust 1.98.1 (released 2026-09-03), pinned in `rust-toolchain.toml` and `plugins/` | M0 freeze | closed |
-| OD-WS-02 | CPU feature baseline and glibc floor for BF3 and BF4 | (a) until the BF4 SKU is selected and measured; keep GLIBC ≤ 2.35 unless the qualified BF4 OS … | M0 (BF4 SKU selection) | open |
+| OD-WS-02 | CPU feature baseline and glibc floor for BF3 and BF4 | (a) until the BF4 SKU is selected and measured; keep GLIBC ≤ 2.35 unless the qualified BF4 OS … BF3 half measured (WP-M0-05 task 1): closure with (a) proposed; BF4 half `NOT_AVAILABLE` (D8) | M0 (BF4 SKU selection) | open |
 | OD-WS-03 | Kernel versus object engine split; should the kernel get its own seam | Closed (1 Nov 2026, WP-M0-02): (a), no separate seam; kernel L3 and object-io L4 are separate crates | M0 | closed |
 | OD-WS-04 | Provider artifact form, given the requirement that unselected transform packages be "physically absent" (MVP §18 L1342). Tension: option (a) builds … | Mandatory DEV-0 slice (CP-013/014/015/018/019/021) static; optional CP-009..CP-012 as (b), as … | M0 (SEAM-16 measurement) | open |
 | OD-WS-05 | Where first-party plugins live | (a): same shape as an independent author's workspace, no feature unification with internal crates | DEV-2 | open |
