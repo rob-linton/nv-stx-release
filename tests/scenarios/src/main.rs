@@ -10,8 +10,8 @@
 
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
-    RunPlan, ScriptOutput, Session, SystemClock, Target, Transport, assemble, execute,
-    validate_plan,
+    RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target, Transport, assemble,
+    execute, stage_file, unstage, validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -163,10 +163,64 @@ fn main() -> ExitCode {
     let usage = || {
         eprintln!(
             "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--out <dir>] [--publish]\n       \
-             nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ..."
+             nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
+             nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
+             nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
         );
         ExitCode::from(2)
     };
+    let sub = args.get(1).map(String::as_str);
+    if sub == Some("stage") || sub == Some("unstage") {
+        let (Some(cfg), Some(mount), Some(dir)) = (
+            arg(&args, "--ssh-config"),
+            arg(&args, "--data-mount"),
+            arg(&args, "--dir"),
+        ) else {
+            return usage();
+        };
+        let mut t = SshTransport { cfg };
+        if sub == Some("unstage") {
+            return match unstage(&mut t, &dir, &mount) {
+                Ok(()) => {
+                    println!("unstaged {dir}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("nv-stx-scenarios: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        // Every `<local>=<name>` argument after the flags is staged once, in order.
+        let specs: Vec<&String> = args
+            .iter()
+            .skip(2)
+            .filter(|a| !a.starts_with("--") && a.contains('='))
+            .collect();
+        if specs.is_empty() {
+            return usage();
+        }
+        for spec in specs {
+            let Some((path, name)) = spec.split_once('=') else {
+                return usage();
+            };
+            let data = match std::fs::read(path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("nv-stx-scenarios: {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match stage_file(&mut t, &dir, &mount, name, &data, STAGE_CHUNK_BYTES) {
+                Ok(d) => println!("staged {dir}/{name} sha256={d} bytes={}", data.len()),
+                Err(e) => {
+                    eprintln!("nv-stx-scenarios: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.get(1).map(String::as_str) == Some("publish-bundle") {
         let Some(name) = arg(&args, "--name") else {
             return usage();

@@ -39,6 +39,39 @@ pub struct PlanArtifact {
     /// GNU build-id, when known.
     #[serde(default)]
     pub build_id: Option<String>,
+    /// Card path of a copy already put on the card by [`stage_file`] (large third-party binaries, copied once per
+    /// window instead of once per plan): `<data_mount>/…/nv-stx-stage-<x>/<name>`. The runner then copies it on the
+    /// card into the scratch directory and checks its SHA-256 against the local file, as for a direct copy.
+    #[serde(default)]
+    pub staged: Option<String>,
+}
+
+/// Whether `dir` is a staging directory the runner may create and remove: an absolute path of `[A-Za-z0-9._-]`
+/// components under `data_mount` whose last component starts with `nv-stx-stage-` (the data disk only, D24; never a
+/// home, the boot SSD or a system directory).
+pub fn is_stage_dir(dir: &str, data_mount: &str) -> bool {
+    let comps: Vec<&str> = dir.split('/').skip(1).collect();
+    let mount = data_mount.trim_end_matches('/');
+    dir.starts_with('/')
+        && !mount.is_empty()
+        && dir.starts_with(&format!("{mount}/"))
+        && comps.len() >= 2
+        && comps
+            .iter()
+            .all(|c| safe_name(c) && *c != "." && *c != "..")
+        && comps
+            .last()
+            .is_some_and(|l| l.starts_with("nv-stx-stage-") && l.len() > "nv-stx-stage-".len())
+}
+
+fn staged_path_ok(staged: &str, name: &str, data_mount: Option<&str>) -> bool {
+    let Some(mount) = data_mount else {
+        return false;
+    };
+    match staged.rsplit_once('/') {
+        Some((dir, last)) => last == name && is_stage_dir(dir, mount),
+        None => false,
+    }
 }
 
 /// A positive check on the guarded workload's result.
@@ -242,6 +275,14 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
             e.push(format!(
                 "artifact name `{}` must be [A-Za-z0-9._-]+",
                 a.name
+            ));
+        }
+        if let Some(s) = &a.staged
+            && !staged_path_ok(s, &a.name, p.guard.data_mount.as_deref())
+        {
+            e.push(format!(
+                "artifact {}: staged path must be <data_mount>/…/nv-stx-stage-<x>/{} on the guard's data disk",
+                a.name, a.name
             ));
         }
     }
@@ -552,6 +593,118 @@ fn copy_file(
     Ok(digest)
 }
 
+/// Copies an already staged artifact on the card into the scratch directory and checks it against the local file
+/// (`data`, provenance-checked before any card command): a staged copy that changed since staging is refused.
+fn copy_staged(
+    t: &mut dyn Transport,
+    scratch: &str,
+    name: &str,
+    staged: &str,
+    data: &[u8],
+) -> Result<String, String> {
+    let digest = sha256_hex(data);
+    let script = format!(
+        "set -e\nmkdir -p {scratch}/out\ncp -- {staged} {scratch}/{name}.part\nchmod 0755 {scratch}/{name}.part\n\
+         mv {scratch}/{name}.part {scratch}/{name}\nsha256sum {scratch}/{name}\n"
+    );
+    let o = t
+        .run_script(&script)
+        .map_err(|e| format!("copy staged {name}: {e}"))?;
+    if o.status != Some(0) {
+        return Err(format!("copy staged {name}: exit {:?}", o.status));
+    }
+    let got = String::from_utf8_lossy(&o.stdout);
+    if got.split_whitespace().next() != Some(digest.as_str()) {
+        return Err(format!(
+            "copy staged {name}: digest mismatch on the card (the staged copy is not the recorded build)"
+        ));
+    }
+    Ok(digest)
+}
+
+/// Default chunk for [`stage_file`]: 32 MiB of raw bytes (about 43 MiB of base64 per script).
+pub const STAGE_CHUNK_BYTES: usize = 32 << 20;
+
+/// Puts `data` on the card as `<stage_dir>/<name>` once, in chunks, so several plans can use it through
+/// [`PlanArtifact::staged`] without copying it again. `stage_dir` must satisfy [`is_stage_dir`] for `data_mount`.
+/// After each chunk the card reports the file's size, which must equal the bytes sent so far; the finished file is
+/// checked by SHA-256. Any failure removes the partial file. Returns the digest.
+pub fn stage_file(
+    t: &mut dyn Transport,
+    stage_dir: &str,
+    data_mount: &str,
+    name: &str,
+    data: &[u8],
+    chunk_bytes: usize,
+) -> Result<String, String> {
+    if !is_stage_dir(stage_dir, data_mount) || !safe_name(name) || chunk_bytes == 0 {
+        return Err(format!(
+            "stage: {stage_dir}/{name} is not a nv-stx-stage-* directory on {data_mount}, or the chunk is 0"
+        ));
+    }
+    let part = format!("{stage_dir}/{name}.part");
+    let cleanup = |t: &mut dyn Transport| {
+        let _ = t.run_script(&format!("rm -f -- {part}\n"));
+    };
+    let o = t
+        .run_script(&format!("set -e\nmkdir -p {stage_dir}\n: > {part}\n"))
+        .map_err(|e| format!("stage {name}: {e}"))?;
+    if o.status != Some(0) {
+        return Err(format!("stage {name}: could not create {part}"));
+    }
+    let mut sent = 0usize;
+    for chunk in data.chunks(chunk_bytes) {
+        sent += chunk.len();
+        let script = format!(
+            "set -e\nbase64 -d >> {part} <<'NVSTX_B64'\n{}\nNVSTX_B64\nstat -c %s {part}\n",
+            base64(chunk)
+        );
+        let ok = t
+            .run_script(&script)
+            .ok()
+            .filter(|o| o.status == Some(0))
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == sent.to_string());
+        if !ok {
+            cleanup(t);
+            return Err(format!(
+                "stage {name}: chunk ending at byte {sent} did not arrive whole"
+            ));
+        }
+    }
+    let digest = sha256_hex(data);
+    let o = t.run_script(&format!(
+        "set -e\nchmod 0755 {part}\nmv {part} {stage_dir}/{name}\nsha256sum {stage_dir}/{name}\n"
+    ));
+    let got = o
+        .ok()
+        .filter(|o| o.status == Some(0))
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if got.as_deref().and_then(|g| g.split_whitespace().next()) != Some(digest.as_str()) {
+        let _ = t.run_script(&format!("rm -f -- {stage_dir}/{name} {part}\n"));
+        return Err(format!("stage {name}: digest mismatch on the card"));
+    }
+    Ok(digest)
+}
+
+/// Removes a staging directory made by [`stage_file`] (window close, part of the undo) and confirms it is gone.
+pub fn unstage(t: &mut dyn Transport, stage_dir: &str, data_mount: &str) -> Result<(), String> {
+    if !is_stage_dir(stage_dir, data_mount) {
+        return Err(format!(
+            "unstage: {stage_dir} is not a nv-stx-stage-* directory on {data_mount}"
+        ));
+    }
+    let o = t
+        .run_script(&format!(
+            "rm -rf -- {stage_dir}\n[ -e {stage_dir} ] && echo STAGE-STILL-PRESENT || echo stage-removed\n"
+        ))
+        .map_err(|e| format!("unstage: {e}"))?;
+    if String::from_utf8_lossy(&o.stdout).trim() == "stage-removed" {
+        Ok(())
+    } else {
+        Err(format!("unstage: {stage_dir} is still present"))
+    }
+}
+
 fn fetch(t: &mut dyn Transport, scratch: &str, name: &str) -> Option<Vec<u8>> {
     let o = t
         .run_script(&format!("base64 -w0 {scratch}/out/{name} && echo\n"))
@@ -653,7 +806,11 @@ pub fn execute(
     def.out_dir = format!("{scratch}/out");
     let mut failed = None;
     for (a, d) in &locals {
-        match copy_file(t, scratch, &a.name, d, true) {
+        let copied = match &a.staged {
+            Some(s) => copy_staged(t, scratch, &a.name, s, d),
+            None => copy_file(t, scratch, &a.name, d, true),
+        };
+        match copied {
             Ok(sha) => x.artifacts.push(ArtifactRef {
                 name: a.name.clone(),
                 sha256: sha,
@@ -982,6 +1139,8 @@ mod tests {
         guard_alive_for: Option<Duration>,
         guard_alive_until: Arc<Mutex<Option<std::time::Instant>>>,
         touched_live_guard: Arc<Mutex<usize>>,
+        /// What the card reports for an on-card copy of a staged artifact (`cp -- <staged> …; sha256sum`).
+        staged_digest: Option<String>,
     }
 
     impl Transport for Fake {
@@ -1035,6 +1194,10 @@ mod tests {
             }
             if s.contains("card-guard probe") {
                 return ok(self.card_probe.clone());
+            }
+            if s.contains("\ncp -- ") {
+                let d = self.staged_digest.clone().unwrap_or_default();
+                return ok(format!("{d}  /x\n").into_bytes());
             }
             if s.starts_with("base64 -w0") {
                 let name = s.split("/out/").nth(1).unwrap().split(' ').next().unwrap();
@@ -1656,5 +1819,218 @@ mod tests {
         let out: Vec<String> = stdout.lines().map(|l| l.unwrap()).collect();
         assert_eq!(out, vec!["got3".to_owned(), "eof-after-3".to_owned()]);
         assert!(child.wait().unwrap().success());
+    }
+
+    /// A card filesystem for the staging scripts: interprets exactly the commands `stage_file` and `unstage` send.
+    #[derive(Default)]
+    struct CardFs {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        /// Deliver only half of this chunk (0-based), as a broken transfer would.
+        short_chunk: Option<usize>,
+        chunks_seen: usize,
+    }
+
+    impl Transport for CardFs {
+        fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
+            let ok = |out: String| {
+                Ok(ScriptOutput {
+                    status: Some(0),
+                    stdout: out.into_bytes(),
+                    stderr: vec![],
+                })
+            };
+            let arg = |prefix: &str| -> String {
+                s.lines()
+                    .find_map(|l| l.strip_prefix(prefix))
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            };
+            if s.contains(": > ") {
+                self.files.insert(arg(": > "), Vec::new());
+                return ok(String::new());
+            }
+            if s.contains("base64 -d >> ") {
+                let part = arg("base64 -d >> ");
+                let b64 = s
+                    .split("<<'NVSTX_B64'\n")
+                    .nth(1)
+                    .unwrap()
+                    .split("\nNVSTX_B64")
+                    .next()
+                    .unwrap();
+                let mut bytes = base64_decode(b64).unwrap();
+                if self.short_chunk == Some(self.chunks_seen) {
+                    bytes.truncate(bytes.len() / 2);
+                }
+                self.chunks_seen += 1;
+                let f = self.files.get_mut(&part).unwrap();
+                f.extend_from_slice(&bytes);
+                return ok(format!("{}\n", f.len()));
+            }
+            if s.contains("\nmv ") || s.starts_with("set -e\nchmod") {
+                let mv: Vec<&str> = s
+                    .lines()
+                    .find(|l| l.starts_with("mv "))
+                    .unwrap()
+                    .split(' ')
+                    .collect();
+                let data = self.files.remove(mv[1]).unwrap();
+                let d = sha256_hex(&data);
+                self.files.insert(mv[2].to_owned(), data);
+                return ok(format!("{d}  {}\n", mv[2]));
+            }
+            if let Some(rest) = s.strip_prefix("rm -f -- ") {
+                for p in rest.split_whitespace() {
+                    self.files.remove(p);
+                }
+                return ok(String::new());
+            }
+            if let Some(rest) = s.strip_prefix("rm -rf -- ") {
+                let dir = rest.split_whitespace().next().unwrap().to_owned();
+                self.files.retain(|k, _| !k.starts_with(&format!("{dir}/")));
+                return ok("stage-removed\n".into());
+            }
+            panic!("CardFs: unexpected script {s}");
+        }
+        fn stream(&mut self, _: &str) -> std::io::Result<Session> {
+            Err(std::io::Error::other("CardFs has no stream"))
+        }
+    }
+
+    const STAGE: &str = "/mnt/kingston1tb/nv-stx-stage-w3";
+    const MOUNT: &str = "/mnt/kingston1tb";
+
+    #[test]
+    fn stage_reassembles_chunks_and_unstage_removes_the_directory() {
+        let data: Vec<u8> = (0u8..=250).cycle().take(1000).collect();
+        let mut c = CardFs::default();
+        // PRESERVE: 7 chunks of 150 bytes arrive in order and reassemble byte-exactly.
+        let d = stage_file(&mut c, STAGE, MOUNT, "tikv-server", &data, 150).unwrap();
+        assert_eq!(d, sha256_hex(&data));
+        assert_eq!(c.chunks_seen, 7);
+        assert_eq!(c.files.get(&format!("{STAGE}/tikv-server")), Some(&data));
+        unstage(&mut c, STAGE, MOUNT).unwrap();
+        assert!(c.files.is_empty(), "the staging directory is gone");
+    }
+
+    #[test]
+    fn a_short_chunk_fails_staging_and_leaves_no_file() {
+        let data = vec![7u8; 1000];
+        let mut c = CardFs {
+            short_chunk: Some(2),
+            ..Default::default()
+        };
+        // DENY: the size reported after chunk 2 does not match what was sent: staging stops, nothing is left.
+        let e = stage_file(&mut c, STAGE, MOUNT, "pd-server", &data, 300).unwrap_err();
+        assert!(e.contains("did not arrive whole"), "{e}");
+        assert_eq!(c.chunks_seen, 3, "no chunk is sent after the bad one");
+        assert!(c.files.is_empty(), "the partial file is removed");
+    }
+
+    #[test]
+    fn staging_and_unstaging_only_touch_nv_stx_stage_dirs_on_the_data_disk() {
+        assert!(is_stage_dir(STAGE, MOUNT), "PRESERVE");
+        assert!(is_stage_dir(
+            "/mnt/kingston1tb/w3/nv-stx-stage-x",
+            "/mnt/kingston1tb/"
+        ));
+        for bad in [
+            "/home/ubuntu/nv-stx-stage-w3",      // boot SSD (D24)
+            "/mnt/kingston1tb2/nv-stx-stage-w3", // a prefix, not the mount
+            "/mnt/kingston1tb/../etc/nv-stx-stage-w3",
+            "/mnt/kingston1tb/nv-stx-stage-",
+            "/mnt/kingston1tb/data",
+            "/mnt/kingston1tb",
+            "mnt/kingston1tb/nv-stx-stage-w3",
+            "/mnt/kingston1tb/nv stx/nv-stx-stage-w3",
+        ] {
+            assert!(!is_stage_dir(bad, MOUNT), "{bad} accepted");
+        }
+        let mut c = CardFs::default();
+        assert!(stage_file(&mut c, "/home/ubuntu/nv-stx-stage-w3", MOUNT, "x", b"x", 10).is_err());
+        assert!(unstage(&mut c, "/mnt/kingston1tb", MOUNT).is_err());
+        assert!(c.files.is_empty() && c.chunks_seen == 0, "nothing was sent");
+    }
+
+    fn staged_plan() -> RunPlan {
+        let mut p = plan();
+        p.guard.data_mount = Some(MOUNT.into());
+        p.artifacts[1].staged = Some(format!("{STAGE}/nv-stx-agent"));
+        p
+    }
+
+    #[test]
+    fn plan_validation_confines_staged_paths_to_the_data_disk() {
+        assert!(
+            validate_plan(&staged_plan(), Target::OffCardDryRun).is_ok(),
+            "PRESERVE"
+        );
+        let mut p = staged_plan();
+        p.guard.data_mount = None;
+        assert!(
+            validate_plan(&p, Target::OffCardDryRun).is_err(),
+            "no data disk: no staging"
+        );
+        for bad in [
+            format!("{STAGE}/other-name"),
+            "/home/ubuntu/nv-stx-stage-w3/nv-stx-agent".to_owned(),
+            "/mnt/kingston1tb/nv-stx-agent".to_owned(),
+            "/mnt/kingston1tb/nv-stx-stage-w3/../nv-stx-agent".to_owned(),
+        ] {
+            let mut p = staged_plan();
+            p.artifacts[1].staged = Some(bad.clone());
+            assert!(
+                validate_plan(&p, Target::OffCardDryRun).is_err(),
+                "{bad} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_staged_artifact_is_copied_on_the_card_and_refused_when_it_changed() {
+        let local = b"\x7fELF-binary".to_vec();
+        // PRESERVE: the staged copy matches the local, provenance-checked file: no base64 copy of it, run passes.
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.staged_digest = Some(sha256_hex(&local));
+        let p = staged_plan();
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(local.clone()));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        let log = f.log.lock().unwrap().clone();
+        assert!(
+            log.iter()
+                .any(|s| s.contains(&format!("cp -- {STAGE}/nv-stx-agent ")))
+        );
+        assert!(
+            !log.iter()
+                .any(|s| s.contains("nv-stx-agent.part <<'NVSTX_B64'")),
+            "the staged artifact is not copied again"
+        );
+        assert!(
+            x.artifacts
+                .iter()
+                .any(|a| a.name == "nv-stx-agent" && a.sha256 == sha256_hex(&local))
+        );
+        // DENY: the staged copy no longer matches: refused before the workload starts.
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.staged_digest = Some("0".repeat(64));
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(local.clone()));
+        assert!(
+            x.transport_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not the recorded build")),
+            "{:?}",
+            x.transport_error
+        );
+        assert!(
+            !f.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("card-guard run")),
+            "no workload command after a bad staged copy"
+        );
     }
 }
