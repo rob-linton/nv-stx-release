@@ -10,7 +10,8 @@
 
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
-    RunPlan, ScriptOutput, Session, SystemClock, Transport, assemble, execute, validate_plan,
+    RunPlan, ScriptOutput, Session, SystemClock, Target, Transport, assemble, execute,
+    validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -216,7 +217,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(e) = validate_plan(&plan) {
+    // The CLI always reaches the card over SSH, so a plan without build provenance is refused here (XO decision,
+    // 1 November 2026); `execute` checks it again through `Transport::target`.
+    if let Err(e) = validate_plan(&plan, Target::Card) {
         eprintln!("nv-stx-scenarios: plan: {}", e.join("; "));
         return ExitCode::from(2);
     }
@@ -359,7 +362,28 @@ mod tests {
             if p.extension().is_some_and(|x| x == "json") {
                 let plan: RunPlan =
                     serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-                assert_eq!(validate_plan(&plan), Ok(()), "{}", p.display());
+                // Every committed plan is a valid definition; one that carries build provenance is also ready
+                // for the card. A plan without it is a definition only: the CLI refuses it (Target::Card).
+                assert_eq!(
+                    validate_plan(&plan, Target::OffCardDryRun),
+                    Ok(()),
+                    "{}",
+                    p.display()
+                );
+                if plan.provenance.is_some() {
+                    assert_eq!(
+                        validate_plan(&plan, Target::Card),
+                        Ok(()),
+                        "{}",
+                        p.display()
+                    );
+                } else {
+                    assert!(
+                        validate_plan(&plan, Target::Card).is_err(),
+                        "{}",
+                        p.display()
+                    );
+                }
                 n += 1;
             }
         }

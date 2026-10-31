@@ -69,6 +69,45 @@ impl AssertionSpec {
     }
 }
 
+/// A harness-health check the workload reports on its own stdout: an explicit unhealthy marker, for example a tool
+/// that found its preconditions unmet and printed `"verdict": "no-data"`. Evaluated only when the workload completed;
+/// a marker found is an unhealthy post probe `workload-health:<id>`, so the run is `NoData` (SEAM-01 §3.20).
+///
+/// Only an explicit unhealthy marker can make a run `NoData`. There is deliberately no "healthy marker required"
+/// form: a workload that crashes before printing it would lack the marker too, and a real product failure (a panic, a
+/// signal, exit 101) would be relabelled `NoData` (the §3.20 rule that a product failure is never relabelled; review
+/// by lane nv-stx2, 1 November 2026). A crash without the unhealthy marker is judged by its assertions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum HealthSpec {
+    /// Unhealthy when stdout contains this marker.
+    StdoutLacks {
+        /// Check ID.
+        id: String,
+        /// The unhealthy marker.
+        text: String,
+    },
+}
+
+impl HealthSpec {
+    fn id(&self) -> &str {
+        let HealthSpec::StdoutLacks { id, .. } = self;
+        id
+    }
+    fn text(&self) -> &str {
+        let HealthSpec::StdoutLacks { text, .. } = self;
+        text
+    }
+    fn check(&self, stdout: &str) -> ProbeRecord {
+        let HealthSpec::StdoutLacks { text, .. } = self;
+        probe(
+            &format!("workload-health:{}", self.id()),
+            !stdout.contains(text.as_str()),
+            format!("workload reported `{text}`"),
+        )
+    }
+}
+
 /// What one card run does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +134,9 @@ pub struct RunPlan {
     pub guard: RunDefinition,
     /// Checks on the workload result.
     pub assertions: Vec<AssertionSpec>,
+    /// Harness-health checks the workload reports on stdout; a failed one makes the run `NoData`.
+    #[serde(default)]
+    pub workload_health: Vec<HealthSpec>,
     /// Heartbeat interval in seconds (well inside the guard's `heartbeat_timeout_s`).
     #[serde(default = "default_heartbeat")]
     pub heartbeat_every_s: f64,
@@ -146,10 +188,30 @@ fn safe_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// Where a plan is about to run. Every transport is a card unless it declares itself an off-card dry run
+/// ([`Transport::target`]), so a missing declaration fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// The fsp01 card (any real transport).
+    Card,
+    /// An off-card dry run through a scripted transport that never reaches a card.
+    OffCardDryRun,
+}
+
 /// Validates a plan before anything reaches the card. Every value that is interpolated into a card script is
-/// restricted to a safe character set, so a plan can never inject shell.
-pub fn validate_plan(p: &RunPlan) -> Result<(), Vec<String>> {
+/// restricted to a safe character set, so a plan can never inject shell. A card run must carry build provenance
+/// (`interim-pre-0.5` until SEAM-01 0.5 build records; XO decision, 1 November 2026); an off-card dry run may omit it.
+pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     let mut e = Vec::new();
+    // SEAM-01 INV-WS-24: card evidence names the build it ran (binary digests, builder, rustc, commit); a card run
+    // without provenance is refused before anything reaches the card
+    if target == Target::Card && p.provenance.is_none() {
+        e.push(
+            "a card run needs build provenance (status interim-pre-0.5 until SEAM-01 0.5); only an off-card \
+             dry run may omit it"
+                .to_owned(),
+        );
+    }
     if p.schema != RUN_PLAN {
         e.push(format!("schema `{}` is not {RUN_PLAN}", p.schema));
     }
@@ -225,6 +287,20 @@ pub fn validate_plan(p: &RunPlan) -> Result<(), Vec<String>> {
             e.push(format!("assertion id `{}` is not unique", a.id()));
         }
     }
+    for h in &p.workload_health {
+        if !ids.insert(h.id()) {
+            e.push(format!(
+                "workload_health id `{}` is not unique (assertion and health ids share one namespace)",
+                h.id()
+            ));
+        }
+        if h.text().is_empty() {
+            e.push(format!(
+                "workload_health `{}` has an empty marker (it would match every stdout)",
+                h.id()
+            ));
+        }
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -258,6 +334,11 @@ pub trait Transport {
     /// Starts `script` on the card with `bash -s` and keeps its stdin open; the script ends in `exec` of the guard,
     /// so every later stdin line reaches the guard (a piped `bash -s` reads its input byte by byte).
     fn stream(&mut self, script: &str) -> std::io::Result<Session>;
+    /// What this transport reaches. The default is the card, so only a transport that explicitly declares itself an
+    /// off-card dry run may run a plan without build provenance ([`validate_plan`]).
+    fn target(&self) -> Target {
+        Target::Card
+    }
 }
 
 /// The driver clock.
@@ -495,7 +576,7 @@ pub fn execute(
     };
     // Every value interpolated into a card script was checked by `validate_plan`; refuse anything else, before any
     // card command (an invalid plan is a harness failure, never a run).
-    if let Err(e) = validate_plan(plan) {
+    if let Err(e) = validate_plan(plan, t.target()) {
         x.transport_error = Some(format!("plan: {}", e.join("; ")));
         x.ended_s = clock.epoch_s();
         return x;
@@ -750,6 +831,11 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         Vec::new()
     };
     let mut post = x.post.clone();
+    // SEAM-01 INV-WS-24: the workload's own harness-health report joins the post probes, so an unhealthy harness is
+    // NoData; only a completed workload reports (a stopped or lost run is classified by its end reason below)
+    if completed {
+        post.extend(plan.workload_health.iter().map(|h| h.check(&stdout)));
+    }
     let mut harness_failure = None;
     let outcome = if let Some(e) = &x.transport_error {
         harness_failure = Some(e.clone());
@@ -882,6 +968,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct Fake {
         log: Arc<Mutex<Vec<String>>>,
+        /// Declare the card target (`Transport::target`'s default) instead of an off-card dry run.
+        card: bool,
         reachable: bool,
         card_probe: Vec<u8>,
         guard_lines: Vec<String>,
@@ -897,6 +985,13 @@ mod tests {
     }
 
     impl Transport for Fake {
+        fn target(&self) -> Target {
+            if self.card {
+                Target::Card
+            } else {
+                Target::OffCardDryRun
+            }
+        }
         fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
             self.log.lock().unwrap().push(s.to_owned());
             if let Some(until) = *self.guard_alive_until.lock().unwrap()
@@ -1048,6 +1143,94 @@ mod tests {
         );
     }
 
+    fn health_plan() -> RunPlan {
+        let mut p = plan();
+        p.workload_health = vec![
+            HealthSpec::StdoutLacks {
+                id: "h-no-data".into(),
+                text: "\"verdict\": \"no-data\"".into(),
+            },
+            HealthSpec::StdoutLacks {
+                id: "h-harness".into(),
+                text: "\"harness\": \"unhealthy\"".into(),
+            },
+        ];
+        p
+    }
+
+    fn go_plan(p: &RunPlan, f: &mut Fake) -> RunRecord {
+        let x = execute(p, f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        let mut r = assemble(p, &x);
+        r.secrets_removed = true;
+        assert!(validate(&r).is_valid(), "{r:?}");
+        r
+    }
+
+    #[test]
+    fn workload_health_makes_an_unhealthy_harness_nodata_not_a_failure() {
+        let p = health_plan();
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_ok());
+        let completed = r#"{"kind":"Completed","exit_code":0}"#;
+        // PRESERVE: healthy harness, assertions pass
+        let mut f = fake(completed);
+        f.stdout_file = "nv-stx-agent 0.1.0\n".into();
+        let r = go_plan(&p, &mut f);
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert!(
+            r.health_post
+                .iter()
+                .any(|h| h.name == "workload-health:h-harness")
+        );
+        // the workload reports its harness unhealthy: NoData, even though the assertions would pass
+        f.stdout_file = "nv-stx-agent 0.1.0\n\"verdict\": \"no-data\"\n".into();
+        assert_eq!(go_plan(&p, &mut f).outcome, Outcome::NoData);
+        f.stdout_file = "nv-stx-agent 0.1.0\n\"harness\": \"unhealthy\"\n".into();
+        assert_eq!(go_plan(&p, &mut f).outcome, Outcome::NoData);
+        // a crash with NO output at all (panic, signal, exit 101 before any marker) stays a product failure: the
+        // absence of a marker never relabels a product failure as NoData (lane nv-stx2 review)
+        let mut c = fake(r#"{"kind":"Completed","exit_code":101}"#);
+        c.stdout_file = String::new();
+        assert_eq!(go_plan(&p, &mut c).outcome, Outcome::ProductFailure);
+        // ... and so does a killed workload (no exit code) with partial output
+        let mut k = fake(r#"{"kind":"Completed","exit_code":null}"#);
+        k.stdout_file = "nv-stx-agent 0.1.0\n".into();
+        assert_eq!(go_plan(&p, &mut k).outcome, Outcome::ProductFailure);
+        // a stopped run is classified by its end reason, not by the workload's report
+        let mut s = fake(r#"{"kind":"MaxDuration"}"#);
+        s.stdout_file = "\"verdict\": \"no-data\"\n".into();
+        let r = go_plan(&p, &mut s);
+        assert_eq!(r.outcome, Outcome::NoData);
+        assert!(
+            !r.health_post
+                .iter()
+                .any(|h| h.name.starts_with("workload-health:"))
+        );
+    }
+
+    #[test]
+    fn workload_health_ids_and_markers_are_checked() {
+        let mut p = health_plan();
+        p.workload_health.push(HealthSpec::StdoutLacks {
+            id: "a-exit".into(),
+            text: "x".into(),
+        });
+        p.workload_health.push(HealthSpec::StdoutLacks {
+            id: "h-empty".into(),
+            text: String::new(),
+        });
+        // the "healthy marker required" form does not exist: a plan naming it is rejected at parse time
+        let bad = serde_json::json!({"kind": "stdout-contains", "id": "h-x", "text": "ok"});
+        assert!(serde_json::from_value::<HealthSpec>(bad).is_err());
+        let e = validate_plan(&p, Target::OffCardDryRun)
+            .unwrap_err()
+            .join("; ");
+        assert!(e.contains("`a-exit` is not unique"), "{e}");
+        assert!(e.contains("empty marker"), "{e}");
+        // plans without the field still parse (serde default) and validate
+        assert!(plan().workload_health.is_empty());
+        assert!(validate_plan(&plan(), Target::OffCardDryRun).is_ok());
+    }
+
     #[test]
     fn guard_stops_are_nodata_or_harness_failure() {
         for end in [
@@ -1180,7 +1363,7 @@ mod tests {
 
     #[test]
     fn plan_validation_blocks_shell_injection() {
-        assert!(validate_plan(&plan()).is_ok());
+        assert!(validate_plan(&plan(), Target::OffCardDryRun).is_ok());
         for bad in [
             "/tmp/x; rm -rf /",
             "/home/ubuntu",
@@ -1192,7 +1375,7 @@ mod tests {
             let mut p = plan();
             p.scratch_dir = bad.into();
             assert!(
-                validate_plan(&p).is_err(),
+                validate_plan(&p, Target::OffCardDryRun).is_err(),
                 "DENY scratch_dir {bad}: the runner rm -rf's it"
             );
         }
@@ -1208,13 +1391,16 @@ mod tests {
         );
         let mut p = plan();
         p.artifacts[1].name = "a b".into();
-        assert!(validate_plan(&p).is_err());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
         let mut p = plan();
         p.run_id = "../x".into();
-        assert!(validate_plan(&p).is_err());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
         let mut p = plan();
         p.artifacts.remove(0);
-        assert!(validate_plan(&p).is_err(), "card-guard is required");
+        assert!(
+            validate_plan(&p, Target::OffCardDryRun).is_err(),
+            "card-guard is required"
+        );
     }
 
     fn with_provenance(binary: &[u8], git: &str) -> RunPlan {
@@ -1265,6 +1451,61 @@ mod tests {
     }
 
     #[test]
+    fn card_plan_without_provenance_refused_off_card_dry_run_accepted() {
+        // XO decision, 1 November 2026: every card run carries build provenance; an off-card dry run may omit it.
+        let bin = b"\x7fELF-binary".to_vec();
+        let needs = |e: &Vec<String>| e.iter().any(|m| m.contains("needs build provenance"));
+        // DENY: a card plan without provenance fails validation, and execute sends nothing to the card.
+        let p = plan();
+        assert!(p.provenance.is_none());
+        assert!(needs(&validate_plan(&p, Target::Card).unwrap_err()));
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.card = true;
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(
+            x.transport_error
+                .as_deref()
+                .unwrap()
+                .contains("needs build provenance"),
+            "{:?}",
+            x.transport_error
+        );
+        assert!(f.log.lock().unwrap().is_empty(), "DENY: no card command");
+        assert_ne!(assemble(&p, &x).outcome, Outcome::Pass);
+        // DENY (fail closed): a transport that does not declare its target is a card.
+        struct Undeclared;
+        impl Transport for Undeclared {
+            fn run_script(&mut self, _: &str) -> std::io::Result<ScriptOutput> {
+                panic!("must not reach the card")
+            }
+            fn stream(&mut self, _: &str) -> std::io::Result<Session> {
+                panic!("must not reach the card")
+            }
+        }
+        assert_eq!(Undeclared.target(), Target::Card);
+        let x = execute(&p, &mut Undeclared, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(
+            x.transport_error
+                .unwrap()
+                .contains("needs build provenance")
+        );
+        // PRESERVE: the same plan as an off-card dry run runs to a Pass without provenance.
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_ok());
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        assert_eq!(assemble(&p, &x).outcome, Outcome::Pass, "PRESERVE");
+        // PRESERVE: a card plan with provenance passes validation and runs to a Pass on the card target.
+        let p = with_provenance(&bin, &p.source_revision.clone());
+        assert!(validate_plan(&p, Target::Card).is_ok());
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        f.card = true;
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(bin.clone()));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        assert_eq!(assemble(&p, &x).outcome, Outcome::Pass, "PRESERVE");
+    }
+
+    #[test]
     fn lost_stream_waits_for_the_guard_before_touching_the_scratch_dir() {
         // The D1 card-window finding: after an SSH loss the guard keeps running until its heartbeat timeout; probing,
         // fetching or `rm -rf` before then races it and deletes its result.
@@ -1309,20 +1550,27 @@ mod tests {
         });
         ok.guard.heartbeat_timeout_s = MAX_SETTLE_PART_S;
         ok.heartbeat_every_s = 5.0;
-        assert!(validate_plan(&ok).is_ok(), "{:?}", validate_plan(&ok));
+        assert!(
+            validate_plan(&ok, Target::OffCardDryRun).is_ok(),
+            "{:?}",
+            validate_plan(&ok, Target::OffCardDryRun)
+        );
         // DENY: a cut that would panic Duration::from_secs_f64, never fire, or fire at once.
         for c in [1e300, f64::NAN, 0.0, -1.0, 60.0] {
             let mut p = ok.clone();
             p.cut_stream_after_s = Some(c);
-            assert!(validate_plan(&p).is_err(), "cut {c} accepted");
+            assert!(
+                validate_plan(&p, Target::OffCardDryRun).is_err(),
+                "cut {c} accepted"
+            );
         }
         // DENY: an unbounded settle wait, and a provenance status other than the interim one.
         let mut p = ok.clone();
         p.guard.grace_s = MAX_SETTLE_PART_S + 1;
-        assert!(validate_plan(&p).is_err());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
         let mut p = ok.clone();
         p.guard.heartbeat_timeout_s = u64::MAX;
-        assert!(validate_plan(&p).is_err());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
         assert_eq!(
             settle_after_lost_stream(&p.guard),
             Duration::from_secs(u64::MAX),
@@ -1332,7 +1580,7 @@ mod tests {
         if let Some(pv) = p.provenance.as_mut() {
             pv.status = "release".into();
         }
-        assert!(validate_plan(&p).is_err());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
     }
 
     #[test]

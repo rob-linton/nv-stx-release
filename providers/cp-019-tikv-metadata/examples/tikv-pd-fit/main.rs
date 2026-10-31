@@ -56,6 +56,12 @@ fn main() -> ExitCode {
     }
 }
 
+/// The NO DATA result of `fit`. The run plan's `workload_health` check keys on its `"verdict": "no-data"` line
+/// (`tests/benchmarks/m0/runs/`), so the exact pretty-printed form is part of the harness contract.
+fn no_data(reason: &str) -> serde_json::Value {
+    serde_json::json!({"tool": "tikv-pd-fit", "step": "fit", "verdict": "no-data", "reason": reason})
+}
+
 fn offcard(args: &[String]) -> bool {
     args.iter().any(|a| a == "--allow-offcard-dir")
 }
@@ -257,11 +263,21 @@ fn cmd_fit(
     idle_secs: u64,
     allow_offcard: bool,
 ) -> Result<(), String> {
-    let pre = preflight(root, source, allow_offcard)?;
+    // A precondition that is not met (mount identity, free space, a foreign TiKV/PD process or listener) means the
+    // harness cannot produce data: NO DATA, reported on stdout with exit 0, never a product failure. Start failures
+    // after the preconditions held (PD or TiKV not healthy in time) stay errors (method §3.1, §4).
+    let pre = match preflight(root, source, allow_offcard) {
+        Ok(p) => p,
+        Err(why) => {
+            emit(&no_data(&format!("precondition: {why}")));
+            return Ok(());
+        }
+    };
     if let Some(why) = foreign_running() {
-        return Err(format!(
+        emit(&no_data(&format!(
             "refusing to start: {why} (the harness never adopts or stops a foreign process)"
-        ));
+        )));
+        return Ok(());
     }
     let c = config::FitConfig::starting(root);
     let cfg_dir = PathBuf::from(format!("{root}/nv-stx-meta/cfg"));
@@ -274,9 +290,7 @@ fn cmd_fit(
 
     // harness-health falsification: with nothing started the probe must report unhealthy, else NO DATA
     if health::probe(c.pd_client_port).is_ok() {
-        emit(
-            &serde_json::json!({"step": "fit", "verdict": "no-data", "reason": "pre-probe healthy with nothing started"}),
-        );
+        emit(&no_data("pre-probe healthy with nothing started"));
         return Ok(());
     }
     let mut kids = Spawned(Vec::new());
@@ -341,4 +355,42 @@ fn cmd_fit(
         "stop_s": stop_s, "samples": samples,
     }));
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The run plan keys on these exact pretty-printed lines (tests/benchmarks/m0/runs/README.md).
+    #[test]
+    fn verdict_markers_match_the_run_plan() {
+        let nd = serde_json::to_string_pretty(&no_data("x")).unwrap();
+        assert!(nd.contains("\"verdict\": \"no-data\""), "{nd}");
+        let ok =
+            serde_json::to_string_pretty(&serde_json::json!({"verdict": "ok", "offcard": false}))
+                .unwrap();
+        assert!(
+            ok.contains("\"verdict\": \"ok\"") && ok.contains("\"offcard\": false"),
+            "{ok}"
+        );
+    }
+
+    /// An unmet precondition is NO DATA (Ok, with the no-data verdict on stdout), never an error exit: here the data
+    /// root is a temp directory, which is not XFS from the expected device.
+    #[test]
+    fn unmet_precondition_is_no_data_not_an_error() {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return; // a card host: the mount gate would see the real disk
+        }
+        let root = std::env::temp_dir();
+        let r = cmd_fit(
+            Path::new("/nonexistent-bin"),
+            root.to_str().unwrap(),
+            "/dev/nvme1n1",
+            1,
+            false,
+        );
+        assert_eq!(r, Ok(()));
+    }
 }

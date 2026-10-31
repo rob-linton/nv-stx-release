@@ -292,7 +292,13 @@ timeout is `NoData`. The cluster is restored to healthy before the next case.
 | 8 | Key and value sizes for OD-DM-01 | Sizes of every SEAM-03 family key and value written by tasks 3-7 | CT-MD-04, CT-MD-05, CT-MD-06 (golden; both architectures) | Histogram recorded per family | Golden fixtures identical on aarch64 and x86_64 | golden + real-card |
 | 9 | Remote LB metadata adapter over the authenticated session on H2 | — | — | — | — | `NOT_AVAILABLE`: no second card or RDMA switch (D9); EX-M0-05's remote half stays Partial; release-gate evidence only (D24) |
 
-Outputs: run records under `evidence/runs/` (WP-M0-03 schema) with the §3.7 labels; the OD outcomes this WP closes are
+Run definitions for the tasks the harness can run today (task 1 on-card half: `m0-md-tikv-pd-version-1`; task 2:
+`m0-md-tikv-pd-fit-1`) are the WP-M0-03 runner plans in `tests/benchmarks/m0/runs/` (expected outcomes, NO DATA paths,
+card state and the register rows in `runs/README.md`, where R14/R17 fall under the D28 standing class, each use with its
+own action-log row and undo; dry-run off card by `cargo test -p
+nv-stx-scenarios --test m0_run_plans`). `tikv-pd-fit fit` reports an unmet precondition as `"verdict": "no-data"` (exit
+0), which the plan's `workload_health` check turns into `NoData`. Tasks 2a-8 need the broker prototype and get plans
+when it exists. Outputs: run records under `evidence/runs/` (WP-M0-03 schema) with the §3.7 labels; the OD outcomes this WP closes are
 recorded by the freeze WPs (WP-M0-18, WP-M0-19 for OD-ID-16) per §9.2.5: OD-MD-02, -06, -08, -16, -21 (floor value);
 OD-IO-05; OD-LK-04; OD-ADM-02, -07; OD-ERR-16; OD-TOP-15; OD-ID-16; OD-AUZ-06; OD-BAK-22; input to OD-DM-01.
 

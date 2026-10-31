@@ -84,12 +84,13 @@ struct Opts {
     fail_sync_at: Option<u64>,
     allow_offcard: bool,
     keep: bool,
+    self_test: bool,
 }
 
 const USAGE: &str = "usage: xfs-durability-probe --dir <dir> --expected-source <dev> --variant \
 buf-pool|direct-pool|dsync-write|nosync-reference [--lanes 4] [--record-bytes 1048576] [--window-ms 2] \
 [--batch-bytes 8388608] [--seconds 60] [--warmup-seconds 10] [--segment-bytes 268435456] \
-[--space-cap-bytes 68719476736] [--fail-sync-at N] [--allow-offcard-dir] [--keep]";
+[--space-cap-bytes 68719476736] [--fail-sync-at N] [--allow-offcard-dir] [--keep] [--self-test]";
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -107,6 +108,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         fail_sync_at: None,
         allow_offcard: false,
         keep: false,
+        self_test: false,
     };
     let mut variant_set = false;
     let mut it = args.iter();
@@ -135,6 +137,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--fail-sync-at" => o.fail_sync_at = Some(num(val()?)?),
             "--allow-offcard-dir" => o.allow_offcard = true,
             "--keep" => o.keep = true,
+            "--self-test" => o.self_test = true,
             _ => return Err(format!("unknown argument {a}")),
         }
     }
@@ -471,15 +474,60 @@ fn cpu_ticks_self() -> Option<u64> {
     Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
+/// The harness-unhealthy result (method §2.7): with `--self-test`, an unmet precondition or a failed pre self-test is
+/// NO DATA, reported on stdout with exit 0. The run plan's `workload_health` check keys on `"harness": "unhealthy"`
+/// (`tests/benchmarks/m0/runs/`).
+fn unhealthy(o: &Opts, reason: &str) -> serde_json::Value {
+    serde_json::json!({"tool": "xfs-durability-probe", "harness": "unhealthy", "reason": reason,
+                       "offcard": o.allow_offcard})
+}
+
+/// Self-test (method §2.7): write one 1 MiB record, `fdatasync`, read it back and verify its CRC32C, then delete it.
+/// SEAM-04 INV-PF-12: only data whose `fdatasync` returned success is read back.
+fn self_test(dir: &Path, n: u32) -> Result<(), String> {
+    let p = dir.join(format!("self-test-{n}"));
+    let data: Vec<u8> = (0u32..1 << 20)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let crc = Crc32c::new();
+    let want = crc.checksum(&data);
+    let r = (|| {
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .map_err(|e| format!("create: {e}"))?;
+        write_full(&f, &data, 0, false).map_err(|e| format!("write: {e}"))?;
+        f.sync_data().map_err(|e| format!("fdatasync: {e}"))?;
+        sync_dir(dir)?;
+        let back = std::fs::read(&p).map_err(|e| format!("read back: {e}"))?;
+        if back.len() != data.len() || crc.checksum(&back) != want {
+            return Err("read-back CRC32C differs from what was written".to_string());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&p);
+    r.map_err(|e| format!("self-test {n}: {e}"))
+}
+
 fn run(o: &Opts) -> Result<serde_json::Value, String> {
-    let mount = mount_gate(o)?;
+    let mount = match mount_gate(o) {
+        Ok(m) => m,
+        Err(e) if o.self_test => return Ok(unhealthy(o, &format!("mount gate: {e}"))),
+        Err(e) => return Err(e),
+    };
     let st = rustix::fs::statvfs(&o.dir).map_err(|e| format!("statvfs: {e}"))?;
     let (total, avail) = (
         st.f_blocks.saturating_mul(st.f_frsize),
         st.f_bavail.saturating_mul(st.f_frsize),
     );
     if u128::from(avail) * 100 < u128::from(total) * 5 {
-        return Err("free space below the 5 % floor (method §3.6)".into());
+        let why = "free space below the 5 % floor (method §3.6)";
+        return if o.self_test {
+            Ok(unhealthy(o, why))
+        } else {
+            Err(why.into())
+        };
     }
     // unique per invocation: process id plus a per-process counter (no wall clock; create_dir also refuses reuse)
     let run_dir = o.dir.join(format!(
@@ -489,6 +537,13 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
     ));
     std::fs::create_dir(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
     sync_dir(&o.dir)?;
+    if o.self_test
+        && let Err(e) = self_test(&run_dir, 0)
+    {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = sync_dir(&o.dir);
+        return Ok(unhealthy(o, &e));
+    }
     let sh = Arc::new(Shared {
         syncs: AtomicU64::new(0),
         live: AtomicU64::new(0),
@@ -510,6 +565,11 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
     });
     let elapsed = start.elapsed().as_secs_f64();
     let cpu1 = cpu_ticks_self();
+    let post_test = if o.self_test {
+        Some(self_test(&run_dir, 1))
+    } else {
+        None
+    };
     if !o.keep {
         let _ = std::fs::remove_dir_all(&run_dir);
         let _ = sync_dir(&o.dir);
@@ -545,6 +605,17 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
         "tool": "xfs-durability-probe", "method": "tests/benchmarks/m0/xfs-METHOD.md",
         "labels": if o.allow_offcard { vec!["offcard"] } else { vec!["single-card", "data-disk-nvme-of-host-exported"] },
         "offcard": o.allow_offcard, "mount": mount, "durable": durable,
+        "harness": match &post_test {
+            None => "not-checked",
+            Some(Ok(())) => "healthy",
+            Some(Err(_)) => "unhealthy",
+        },
+        "self_test_pre": if o.self_test { serde_json::json!("ok") } else { serde_json::Value::Null },
+        "self_test_post": match &post_test {
+            None => serde_json::Value::Null,
+            Some(Ok(())) => serde_json::json!("ok"),
+            Some(Err(e)) => serde_json::json!(e),
+        },
         "framing": "stand-in prefix/trailer and software CRC32C until nv-stx-format v1 (SEAM-04 Gate B)",
         "cell": {"variant": o.variant.name(), "barrier_set": o.variant.barrier(), "lanes": o.lanes,
                  "record_payload_bytes": o.record_bytes, "record_on_disk_bytes": round_up(PREFIX + o.record_bytes + TRAILER, BLOCK),
@@ -660,6 +731,66 @@ mod tests {
         v
     }
 
+    /// Method §2.7 both halves: with `--self-test` a healthy run reports `"harness": "healthy"` and both self-tests
+    /// ok; an unmet precondition (here the mount gate: a temp dir is not XFS from the expected device) is reported
+    /// as `"harness": "unhealthy"` on stdout (Ok, exit 0), the NO DATA marker the run plans key on.
+    #[test]
+    fn self_test_reports_harness_health_both_ways() {
+        let ok = tmp_run("buf-pool", &["--self-test"]);
+        if ok.get("skipped").is_some() {
+            return;
+        }
+        assert_eq!(ok["harness"], "healthy");
+        assert_eq!(
+            (&ok["self_test_pre"], &ok["self_test_post"]),
+            (&serde_json::json!("ok"), &serde_json::json!("ok"))
+        );
+        let pretty = serde_json::to_string_pretty(&ok).unwrap();
+        assert!(pretty.contains("\"harness\": \"healthy\""), "{pretty}");
+        assert!(pretty.contains("\"poisoned_segments\": 0"), "{pretty}");
+        // without the flag the field says it was not checked (existing callers unchanged)
+        assert_eq!(tmp_run("buf-pool", &[])["harness"], "not-checked");
+        // an unmet precondition with --self-test is NO DATA on stdout, not an error
+        let d = std::env::temp_dir();
+        let a: Vec<String> = [
+            "--dir",
+            d.to_str().unwrap(),
+            "--variant",
+            "buf-pool",
+            "--expected-source",
+            "/dev/nv-stx-not-this-one",
+            "--self-test",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let v = run(&parse(&a).unwrap()).unwrap();
+        assert_eq!(v["harness"], "unhealthy");
+        let pretty = serde_json::to_string_pretty(&v).unwrap();
+        assert!(pretty.contains("\"harness\": \"unhealthy\""), "{pretty}");
+        // the same precondition without --self-test stays an error (existing behaviour)
+        let a: Vec<String> = a.into_iter().filter(|s| s != "--self-test").collect();
+        assert!(run(&parse(&a).unwrap()).is_err());
+    }
+
+    #[test]
+    fn self_test_detects_a_read_back_mismatch() {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!(
+            "xfs-probe-selftest-{}-{}",
+            std::process::id(),
+            next_seq()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(self_test(&d, 7).is_ok(), "positive control");
+        // a directory named like the self-test file makes create_new fail: the self-test must fail, not pass
+        std::fs::create_dir_all(d.join("self-test-8")).unwrap();
+        assert!(self_test(&d, 8).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn fault_hook_suppresses_receipts_and_the_paired_run_receipts() {
         let ok = tmp_run("buf-pool", &[]);
@@ -675,6 +806,11 @@ mod tests {
         let bad = tmp_run("buf-pool", &["--fail-sync-at", "1", "--lanes", "1"]);
         assert!(bad["flush_failed_records"].as_u64().unwrap() > 0);
         assert_eq!(bad["poisoned_segments"], 1);
+        // the run plans assert this exact text; the trailing comma stops `1` matching 10..19 (a false Pass)
+        let pretty = serde_json::to_string_pretty(&bad).unwrap();
+        assert!(pretty.contains("\"poisoned_segments\": 1,"), "{pretty}");
+        let pretty = serde_json::to_string_pretty(&ok).unwrap();
+        assert!(pretty.contains("\"poisoned_segments\": 0,"), "{pretty}");
         // records lost to the poisoned segment were never receipted; later segments still receipt normally
         let written = bad["bytes_written"].as_u64().unwrap()
             / bad["cell"]["record_on_disk_bytes"].as_u64().unwrap();
