@@ -1015,6 +1015,7 @@ dependencies = [
  "aws-lc-rs",
  "openraft",
  "redb",
+ "rustix",
  "tokio",
  "zeroize",
 ]

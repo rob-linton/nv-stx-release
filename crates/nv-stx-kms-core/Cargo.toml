@@ -13,6 +13,8 @@ zeroize   = { workspace = true }
 openraft  = { workspace = true, features = ["storage-v2"] }   # v2 log/state-machine traits are sealed without it
 redb      = { workspace = true }
 tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+# locked, non-dumpable secret arena (module secret_memory; SEAM-22 INV-KMS-31): mmap/mlock/madvise, page size, rlimit
+rustix    = { workspace = true, features = ["mm", "param", "process"] }
 
 [lints]
 workspace = true

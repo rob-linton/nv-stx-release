@@ -1,0 +1,11 @@
+# CT-KMS-40 vector provenance (tools/fixture-ref/acvp_trim.py)
+upstream ML-KEM-encapDecap-FIPS203 https://raw.githubusercontent.com/usnistgov/ACVP-Server/master/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json sha256=a556952ce869bb89c3a3196a701dad89647c193a34c86eafb61a9d710d5b810f
+upstream ML-DSA-sigVer-FIPS204 https://raw.githubusercontent.com/usnistgov/ACVP-Server/master/gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json sha256=47cdd6314c7f746d02421ffcba89d4dbc7bb875ac49e07a029fdfc26fba55437
+upstream ML-DSA-keyGen-FIPS204 https://raw.githubusercontent.com/usnistgov/ACVP-Server/master/gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json sha256=e67ee6540d40e11506c3c4e3b1f79fc1cefcd49820db99fc61f87cc8ba463baf
+trimmed ml-kem-768-decapsulation.txt sha256=55b0a0f4c5aaf4b0cd56e06aaf20b2f6e637a491df71d90a948e2aaf760bcaa4 cases=10
+trimmed ml-kem-768-key-checks.txt sha256=f17674b928e75e6fbb7fd20af54b718ffa769eec05f641b475b199aff9ebc853 cases=20
+trimmed ml-dsa-65-sigver.txt sha256=5be6f9964e0f3264f7f39504507b28062e2373c3497c09e621567109aa05c6d8 cases=15
+trimmed ml-dsa-65-keygen.txt sha256=004ee03e3261b3b122f6a9a4f884f74b1d9005c01c9ba700992e5d60a7f39cbf cases=25
+unsupported ML-KEM-768 encapsulation (AFT): 25 cases (aws-lc-rs exposes no injected randomness / interface; reported Unsupported)
+unsupported ML-DSA-65 sigVer preHash: 15 cases (aws-lc-rs exposes no injected randomness / interface; reported Unsupported)
+unsupported ML-DSA-65 sigVer internal interface: 30 cases (aws-lc-rs exposes no injected randomness / interface; reported Unsupported)
