@@ -1,0 +1,10 @@
+# Object head, key bytes a/b<NUL>c (SEAM-03 §3.4.8 worked example, verbatim)
+# expect: ok
+# tuple: id(bucket) esc(a/b\0c)
+01 30                                              # key_format 0x01, domain Namespace 0x30
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+10                                                 # family ObjectHead 0x10
+33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33    # bucket_id
+61 2F 62 00 FF 63                                  # esc("a/b\0c")
+00 01                                              # terminator

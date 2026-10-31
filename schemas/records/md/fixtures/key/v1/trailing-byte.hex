@@ -1,0 +1,11 @@
+# one byte after the last tuple component
+# expect: MD_KEY_MALFORMED
+# tuple: id(bucket) esc(...)
+01 30                                              # key_format 0x01, domain Namespace 0x30
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+10                                                 # family ObjectHead 0x10
+33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33    # bucket_id
+61 62                                              # esc("ab")
+00 01                                              # terminator
+99                                                 # trailing byte

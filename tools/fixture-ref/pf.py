@@ -1,0 +1,68 @@
+# Independent reference for SEAM-04 record-framing golden fixtures (MASTER_PLAN §9.2.5 F24): bytes laid out from the
+# SEAM-04 §3.8/§3.9 tables, CRC32C computed here, never by the Rust codec under test.
+# Regenerate: python3 -I tools/fixture-ref/pf.py schemas/formats/fixtures/pf
+# A fixture rewritten together with its codec is rejected unless the seam document version changes too (F24).
+import sys, os, struct
+def crc32c(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    return c ^ 0xFFFFFFFF
+assert crc32c(b"123456789") == 0xE3069283
+out = sys.argv[1]
+PAYLOAD = b"payload!"
+def h(b): return " ".join(f"{x:02X}" for x in b)
+def write(path, meta, rows):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for m in meta: f.write(f"# {m}\n")
+        for b, c in rows:
+            for i in range(0, len(b), 16):
+                f.write(f"{h(b[i:i+16]):<50} # {c if i == 0 else '  (cont.)'}\n")
+def tlv(t, flags, value, name):
+    pad = (-len(value)) % 8
+    return [(struct.pack("<HHI", t, flags, len(value)), f"TLV {name}: type 0x{t:04X}, flags 0x{flags:04X}, length {len(value)}"),
+            (value + bytes(pad), f"  {name} value ({len(value)} B) + {pad} B zero pad")]
+def profile(trust=1):
+    v = bytes([0x55]*16) + struct.pack("<QHHIQ", 1, trust, 0, 0, 9)
+    return tlv(0x0001, 0x0003, v, "PROFILE_CONTEXT (critical, in AAD)")
+def prefix(req=0, comp=0x0101, enc=0x0201, extra_tlvs=(), trust=1):
+    tl = profile(trust) + list(extra_tlvs)
+    total = 192 + sum(len(b) for b, _ in tl)
+    fixed = [(b"NVSTXREC", "magic"), (struct.pack("<HHI", 1, 192, total), f"header_format_version 1, fixed_header_len 192, total_header_len {total}"),
+             (struct.pack("<II", req, 0), f"required_features 0x{req:08X}, optional_features 0"),
+             (struct.pack("<HHHH", 1, 1, 0x0301, 1), "record_kind 1 data chunk, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked"),
+             (bytes([0x11]*16), "tenant_id"), (bytes([0x22]*16), "namespace_id"), (bytes([0x44]*16), "security_domain_id"),
+             (bytes([0x66]*16), "record_id"), (bytes([0x77]*16), "allocation_id"),
+             (struct.pack("<QQQQ", 3, 4, len(PAYLOAD), len(PAYLOAD)), "allocation_generation 3, segment_generation 4, logical_length 8, stored_length 8"),
+             (struct.pack("<HHHH", comp, 1, enc, 1), f"compression_code 0x{comp:04X} v1, encryption_code 0x{enc:04X} v1"),
+             (struct.pack("<IHH", 4096, 1, 0), "check_block_size 4096, chunking_version 1, reserved u16 0"),
+             (struct.pack("<Q", 1), "record_sequence 1"), (bytes([0x88]*16), "staging_lease_id")]
+    blocks = [(struct.pack("<I", crc32c(PAYLOAD)) + bytes(4), "block table: CRC32C of block 0 + 4 B pad to 8")]
+    body_wo_crc = b"".join(b for b, _ in fixed) + bytes(8) + b"".join(b for b, _ in tl) + b"".join(b for b, _ in blocks)
+    pcrc = crc32c(body_wo_crc)
+    rows = fixed + [(struct.pack("<II", pcrc, 0), f"prefix_crc32c 0x{pcrc:08X} (over the prefix with this field zeroed), reserved u32 0")] + tl + blocks
+    return rows, pcrc
+pd = os.path.join(out, "record-prefix/v1"); td = os.path.join(out, "record-trailer/v1")
+pl = "payload: " + PAYLOAD.hex()
+rows, pcrc = prefix()
+write(f"{pd}/raw-data-chunk.hex", ["Raw data chunk, explicit none compression/encryption, PROFILE_CONTEXT only", "expect: ok", pl], rows)
+write(f"{pd}/unknown-required-bit.hex", ["required_features bit 3 (never set in v1)", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(req=1 << 3)[0])
+write(f"{pd}/encryption-code-in-compression-field.hex", ["compression_code holds 0x0201, a family-0x02 code", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(comp=0x0201)[0])
+write(f"{pd}/zero-encryption-code.hex", ["encryption_code 0x0000 is invalid, never none", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(enc=0)[0])
+kc = tlv(0x0002, 0x0003, bytes(40), "KEY_CONTEXT (critical, in AAD)")
+write(f"{pd}/key-context-on-raw-record.hex", ["KEY_CONTEXT on an unencrypted record", "expect: PF_TORN_RECORD", pl], prefix(extra_tlvs=kc)[0])
+write(f"{pd}/confidential-trust-class.hex", ["PROFILE_CONTEXT trust_class 2 (confidential-namespace) in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED", pl], prefix(trust=2)[0])
+def trailer(pcrc, corrupt=False):
+    body = b"NVXT" + struct.pack("<I", 1) + bytes([0x66]*16) + struct.pack("<QIII", 1, pcrc, crc32c(PAYLOAD), 0)
+    tc = crc32c(body) ^ (1 if corrupt else 0)
+    return [(b"NVXT", "magic"), (struct.pack("<I", 1), "n_blocks 1"), (bytes([0x66]*16), "record_id (= header)"),
+            (struct.pack("<Q", 1), "record_sequence 1 (= header)"), (struct.pack("<I", pcrc), "prefix_crc32c copy"),
+            (struct.pack("<I", crc32c(PAYLOAD)), "payload_crc32c"), (bytes(4), "reserved"),
+            (struct.pack("<I", tc), "trailer_crc32c over bytes 0..44" + (" (deliberately wrong)" if corrupt else ""))]
+tm = "prefix-fixture: raw-data-chunk.hex"
+write(f"{td}/raw-data-chunk.hex", ["Trailer of the raw data chunk", "expect: ok", tm, pl], trailer(pcrc))
+write(f"{td}/trailer-crc-mismatch.hex", ["Trailer CRC off by one bit", "expect: PF_CHECKSUM_MISMATCH", tm, pl], trailer(pcrc, corrupt=True))
+print("ok")

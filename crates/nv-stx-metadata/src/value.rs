@@ -1,0 +1,449 @@
+//! Value header codec, SEAM-03 §3.5: `"MD"`, version 1, domain/family (equal to the key), explicit
+//! `value_protection`, `schema_id`/`schema_version`, flags, the ownership stamp, `record_revision`, required
+//! capabilities, extension TLVs, body, CRC32C over every preceding byte. Big-endian, never native layout ([ARCH] CONF
+//! §7 L316). Body encoding (protobuf, OD-MD-03) is the caller's; this codec carries the bytes.
+
+use crate::crc32c::crc32c;
+use crate::error::MdCodecError;
+use crate::key::{AdminScope, DomainClass, KeyHeader};
+
+pub const VALUE_MAGIC: [u8; 2] = *b"MD";
+pub const VALUE_HEADER_VERSION: u8 = 1;
+/// Maximum value size including the header (§3.5 rules), subject to M0 qualification against TiKV limits.
+pub const MAX_VALUE_LEN: usize = 64 * 1024;
+/// Namespace-domain family ManifestPage, the only family that may set the external-body flag (§3.5 flags bit 2).
+pub const FAMILY_MANIFEST_PAGE: u8 = 0x20;
+/// Highest catalogued seam number usable as a `schema_id` high byte (SEAM-26 = 0x1A); 0x00 is never valid.
+pub const MAX_SEAM_NUMBER: u8 = 0x1A;
+
+pub const FLAG_TOMBSTONE: u16 = 1 << 0;
+pub const FLAG_REBUILDABLE: u16 = 1 << 1;
+pub const FLAG_EXTERNAL_BODY: u16 = 1 << 2;
+const FLAGS_KNOWN: u16 = FLAG_TOMBSTONE | FLAG_REBUILDABLE | FLAG_EXTERNAL_BODY;
+
+/// Fixed bytes before `required_caps`: magic 2, version 1, domain 1, family 1, protection 1, schema_id 2,
+/// schema_version 2, flags 2, owner_tenant 16, owner_namespace 16, record_revision 8, required_caps_count 2.
+const FIXED_LEN: usize = 54;
+
+/// `value_protection` (§3.5 offset 5). `0x00` and unknown codes are rejected, never read as none (INV-MD-38).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueProtection {
+    /// `0x01`: explicit none.
+    None,
+    /// `0x02`: sealed by a selected metadata-value provider (§3.22).
+    Sealed,
+}
+
+impl ValueProtection {
+    fn byte(self) -> u8 {
+        match self {
+            Self::None => 0x01,
+            Self::Sealed => 0x02,
+        }
+    }
+}
+
+/// The decoded fixed part of a value header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueHeader {
+    pub domain: DomainClass,
+    pub family: u8,
+    pub protection: ValueProtection,
+    pub schema_id: u16,
+    pub schema_version: u16,
+    pub flags: u16,
+    pub owner_tenant: [u8; 16],
+    pub owner_namespace: [u8; 16],
+    pub record_revision: u64,
+    /// SEAM-02 §3.12 capability `compact_code`s (never 0).
+    pub required_caps: Vec<u16>,
+    /// Extension TLV bytes; the baseline writes none (CONF §1.3 L74 reservation).
+    pub ext: Vec<u8>,
+}
+
+/// A decoded value: header plus body bytes (plain protobuf, a SEAM-04 verbatim body, or sealed bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub header: ValueHeader,
+    pub body: Vec<u8>,
+}
+
+fn malformed(why: &'static str) -> MdCodecError {
+    MdCodecError::ValueMalformed(why)
+}
+
+fn zero(id: &[u8; 16]) -> bool {
+    id.iter().all(|b| *b == 0)
+}
+
+/// SEAM-03 INV-MD-03 INV-MD-05: the ownership stamp must agree with the key header and the domain.
+fn check_ownership(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError> {
+    // SEAM-03 INV-MD-05: owner_tenant/owner_namespace equal the key header before any record is released
+    let (t, n) = (&h.owner_tenant, &h.owner_namespace);
+    match key.domain {
+        DomainClass::Namespace | DomainClass::NamespaceStaging => {
+            if key.tenant.as_ref() != Some(t) || key.namespace.as_ref() != Some(n) {
+                return Err(MdCodecError::OwnershipMismatch);
+            }
+        }
+        DomainClass::Infrastructure | DomainClass::Deployment => {
+            if !zero(t) || !zero(n) {
+                return Err(malformed(
+                    "owner set on an infrastructure or deployment record",
+                ));
+            }
+        }
+        DomainClass::Administrative => {
+            if !zero(n) {
+                return Err(malformed("owner_namespace set on an administrative record"));
+            }
+            match key.admin_scope {
+                Some(AdminScope::System) if !zero(t) => {
+                    return Err(malformed(
+                        "owner_tenant set on a system-scope administrative record",
+                    ));
+                }
+                Some(AdminScope::Tenant(kt)) if &kt != t => {
+                    return Err(MdCodecError::OwnershipMismatch);
+                }
+                None => return Err(malformed("administrative key without a scope")),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_header(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError> {
+    if h.domain != key.domain || h.family != key.family {
+        return Err(malformed("domain_class or family differs from the key"));
+    }
+    let [seam, _] = h.schema_id.to_be_bytes();
+    if seam == 0 || seam > MAX_SEAM_NUMBER {
+        return Err(malformed(
+            "schema_id high byte is not a catalogued seam number",
+        ));
+    }
+    if h.flags & !FLAGS_KNOWN != 0 {
+        return Err(malformed("reserved flag bits set"));
+    }
+    let ns_domain = matches!(
+        key.domain,
+        DomainClass::Namespace | DomainClass::NamespaceStaging
+    );
+    if h.flags & FLAG_EXTERNAL_BODY != 0 && !(ns_domain && key.family == FAMILY_MANIFEST_PAGE) {
+        return Err(malformed("external-body flag outside ManifestPage 0x20"));
+    }
+    if h.required_caps.contains(&0) {
+        return Err(malformed("required capability code 0"));
+    }
+    check_ownership(key, h)
+}
+
+/// Encodes a value for the record keyed by `key`; refuses to write anything the decoder would reject.
+pub fn encode_value(
+    key: &KeyHeader,
+    h: &ValueHeader,
+    body: &[u8],
+) -> Result<Vec<u8>, MdCodecError> {
+    check_header(key, h)?;
+    let n = u16::try_from(h.required_caps.len())
+        .map_err(|_| malformed("too many required capabilities"))?;
+    let ext_len =
+        u32::try_from(h.ext.len()).map_err(|_| MdCodecError::BoundExceeded("ext too long"))?;
+    let body_len =
+        u32::try_from(body.len()).map_err(|_| MdCodecError::BoundExceeded("body too long"))?;
+    let mut v = Vec::with_capacity(FIXED_LEN.saturating_add(body.len()).saturating_add(64));
+    v.extend_from_slice(&VALUE_MAGIC);
+    v.extend_from_slice(&[
+        VALUE_HEADER_VERSION,
+        h.domain.byte(),
+        h.family,
+        h.protection.byte(),
+    ]);
+    v.extend_from_slice(&h.schema_id.to_be_bytes());
+    v.extend_from_slice(&h.schema_version.to_be_bytes());
+    v.extend_from_slice(&h.flags.to_be_bytes());
+    v.extend_from_slice(&h.owner_tenant);
+    v.extend_from_slice(&h.owner_namespace);
+    v.extend_from_slice(&h.record_revision.to_be_bytes());
+    v.extend_from_slice(&n.to_be_bytes());
+    for c in &h.required_caps {
+        v.extend_from_slice(&c.to_be_bytes());
+    }
+    v.extend_from_slice(&ext_len.to_be_bytes());
+    v.extend_from_slice(&h.ext);
+    v.extend_from_slice(&body_len.to_be_bytes());
+    v.extend_from_slice(body);
+    let crc = crc32c(&v);
+    v.extend_from_slice(&crc.to_be_bytes());
+    if v.len() > MAX_VALUE_LEN {
+        return Err(MdCodecError::BoundExceeded("value above 64 KiB"));
+    }
+    Ok(v)
+}
+
+struct Cur<'a>(&'a [u8]);
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], MdCodecError> {
+        let (h, r) = self
+            .0
+            .split_at_checked(n)
+            .ok_or_else(|| malformed("value truncated"))?;
+        self.0 = r;
+        Ok(h)
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], MdCodecError> {
+        <[u8; N]>::try_from(self.take(N)?).map_err(|_| malformed("value truncated"))
+    }
+    fn u8(&mut self) -> Result<u8, MdCodecError> {
+        let [b] = self.arr::<1>()?;
+        Ok(b)
+    }
+    fn u16(&mut self) -> Result<u16, MdCodecError> {
+        Ok(u16::from_be_bytes(self.arr()?))
+    }
+    fn u32(&mut self) -> Result<u32, MdCodecError> {
+        Ok(u32::from_be_bytes(self.arr()?))
+    }
+}
+
+/// Decodes `bytes` stored under `key` and checks every §3.5 rule before anything is released. `known_caps` are the
+/// capability codes this broker implements; any other required capability makes the record unreadable
+/// (`MD_UNKNOWN_REQUIRED_CAPABILITY`, INV-MD-39); the baseline knows none.
+pub fn decode_value(
+    key: &KeyHeader,
+    bytes: &[u8],
+    known_caps: &[u16],
+) -> Result<Value, MdCodecError> {
+    if bytes.len() > MAX_VALUE_LEN {
+        return Err(MdCodecError::BoundExceeded("value above 64 KiB"));
+    }
+    // SEAM-03 OD-MD-17: the CRC is verified before any field is trusted
+    let crc_at = bytes
+        .len()
+        .checked_sub(4)
+        .ok_or_else(|| malformed("value shorter than its CRC"))?;
+    let (covered, crc) = bytes
+        .split_at_checked(crc_at)
+        .ok_or_else(|| malformed("value truncated"))?;
+    let crc =
+        u32::from_be_bytes(<[u8; 4]>::try_from(crc).map_err(|_| malformed("value truncated"))?);
+    if crc32c(covered) != crc {
+        return Err(malformed("CRC32C mismatch"));
+    }
+    let mut c = Cur(covered);
+    if c.arr::<2>()? != VALUE_MAGIC {
+        return Err(malformed("bad magic"));
+    }
+    if c.u8()? != VALUE_HEADER_VERSION {
+        return Err(malformed("unknown header_version"));
+    }
+    let domain =
+        DomainClass::from_byte(c.u8()?).ok_or_else(|| malformed("unknown domain_class"))?;
+    let family = c.u8()?;
+    // SEAM-03 INV-MD-38: 0x00 (zeroed or truncated) and unknown codes are never read as none
+    let protection = match c.u8()? {
+        0x01 => ValueProtection::None,
+        0x02 => ValueProtection::Sealed,
+        _ => return Err(malformed("value_protection is not 0x01 or 0x02")),
+    };
+    let schema_id = c.u16()?;
+    let schema_version = c.u16()?;
+    let flags = c.u16()?;
+    let owner_tenant = c.arr::<16>()?;
+    let owner_namespace = c.arr::<16>()?;
+    let record_revision = u64::from_be_bytes(c.arr()?);
+    let n = c.u16()?;
+    let mut required_caps = Vec::with_capacity(usize::from(n.min(64)));
+    for _ in 0..n {
+        required_caps.push(c.u16()?);
+    }
+    let ext_len = usize::try_from(c.u32()?).map_err(|_| malformed("ext_len"))?;
+    let ext = c.take(ext_len)?.to_vec();
+    let body_len = usize::try_from(c.u32()?).map_err(|_| malformed("body_len"))?;
+    let body = c.take(body_len)?.to_vec();
+    if !c.0.is_empty() {
+        return Err(malformed("bytes between the body and the CRC"));
+    }
+    let header = ValueHeader {
+        domain,
+        family,
+        protection,
+        schema_id,
+        schema_version,
+        flags,
+        owner_tenant,
+        owner_namespace,
+        record_revision,
+        required_caps,
+        ext,
+    };
+    check_header(key, &header)?;
+    // SEAM-03 INV-MD-39: an unknown required capability makes the record unreadable, never stripped
+    if let Some(cap) = header
+        .required_caps
+        .iter()
+        .find(|c| !known_caps.contains(c))
+    {
+        return Err(MdCodecError::UnknownRequiredCapability(*cap));
+    }
+    Ok(Value { header, body })
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+    use crate::key::{KeyBuf, read_header};
+
+    const T: [u8; 16] = [0x11; 16];
+    const N: [u8; 16] = [0x22; 16];
+
+    fn ns_key() -> KeyHeader {
+        read_header(KeyBuf::namespace(&T, &N, 0x10).unwrap().as_bytes())
+            .unwrap()
+            .0
+    }
+
+    fn header() -> ValueHeader {
+        ValueHeader {
+            domain: DomainClass::Namespace,
+            family: 0x10,
+            protection: ValueProtection::None,
+            schema_id: 0x0301,
+            schema_version: 1,
+            flags: 0,
+            owner_tenant: T,
+            owner_namespace: N,
+            record_revision: 7,
+            required_caps: vec![],
+            ext: vec![],
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let v = encode_value(&ns_key(), &header(), b"body").unwrap();
+        let d = decode_value(&ns_key(), &v, &[]).unwrap();
+        assert_eq!((d.header, d.body), (header(), b"body".to_vec()));
+    }
+
+    #[test]
+    fn every_corruption_class_is_rejected() {
+        let k = ns_key();
+        let good = encode_value(&k, &header(), b"body").unwrap();
+        // flipping any single byte fails (CRC, or a field check when the flip hits the CRC itself)
+        for i in 0..good.len() {
+            let mut b = good.clone();
+            b[i] ^= 0x01;
+            assert!(decode_value(&k, &b, &[]).is_err(), "byte {i}");
+        }
+        for cut in 0..good.len() {
+            assert!(
+                decode_value(&k, &good[..cut], &[]).is_err(),
+                "truncated at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn protection_zero_is_never_none() {
+        let k = ns_key();
+        let mut b = encode_value(&k, &header(), b"").unwrap();
+        b[5] = 0x00;
+        let crc_at = b.len() - 4;
+        let crc = crc32c(&b[..crc_at]).to_be_bytes();
+        b[crc_at..].copy_from_slice(&crc);
+        assert_eq!(
+            decode_value(&k, &b, &[]).unwrap_err().code(),
+            "MD_VALUE_MALFORMED"
+        );
+    }
+
+    #[test]
+    fn ownership_rules() {
+        let k = ns_key();
+        let mut h = header();
+        h.owner_namespace = [0x23; 16];
+        assert_eq!(
+            encode_value(&k, &h, b"").unwrap_err(),
+            MdCodecError::OwnershipMismatch
+        );
+        // the same bytes are refused on decode too
+        let other = read_header(KeyBuf::namespace(&T, &[0x23; 16], 0x10).unwrap().as_bytes())
+            .unwrap()
+            .0;
+        let v = encode_value(&other, &h, b"").unwrap();
+        assert_eq!(
+            decode_value(&k, &v, &[]).unwrap_err(),
+            MdCodecError::OwnershipMismatch
+        );
+        let infra = read_header(KeyBuf::infrastructure(0x19).as_bytes())
+            .unwrap()
+            .0;
+        let mut ih = header();
+        ih.domain = DomainClass::Infrastructure;
+        ih.family = 0x19;
+        assert!(encode_value(&infra, &ih, b"").is_err()); // owner set on infrastructure
+        ih.owner_tenant = [0; 16];
+        ih.owner_namespace = [0; 16];
+        assert!(encode_value(&infra, &ih, b"").is_ok());
+        let adm = read_header(
+            KeyBuf::administrative(AdminScope::Tenant(T), 0x05)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap()
+        .0;
+        let mut ah = ih.clone();
+        ah.domain = DomainClass::Administrative;
+        ah.family = 0x05;
+        ah.owner_tenant = T;
+        assert!(encode_value(&adm, &ah, b"").is_ok());
+        ah.owner_tenant = [0x12; 16];
+        assert_eq!(
+            encode_value(&adm, &ah, b"").unwrap_err(),
+            MdCodecError::OwnershipMismatch
+        );
+    }
+
+    #[test]
+    fn header_field_rules() {
+        let k = ns_key();
+        let mut h = header();
+        h.family = 0x11;
+        assert!(encode_value(&k, &h, b"").is_err());
+        let mut h = header();
+        h.schema_id = 0x0001;
+        assert!(encode_value(&k, &h, b"").is_err());
+        h.schema_id = 0x1B00;
+        assert!(encode_value(&k, &h, b"").is_err());
+        let mut h = header();
+        h.flags = 1 << 3;
+        assert!(encode_value(&k, &h, b"").is_err());
+        h.flags = FLAG_EXTERNAL_BODY;
+        assert!(encode_value(&k, &h, b"").is_err()); // family 0x10, not ManifestPage
+        let mk = read_header(
+            KeyBuf::namespace(&T, &N, FAMILY_MANIFEST_PAGE)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap()
+        .0;
+        h.family = FAMILY_MANIFEST_PAGE;
+        assert!(encode_value(&mk, &h, b"").is_ok());
+        let mut h = header();
+        h.required_caps = vec![0];
+        assert!(encode_value(&k, &h, b"").is_err());
+        h.required_caps = vec![0x0042];
+        let v = encode_value(&k, &h, b"").unwrap();
+        assert_eq!(
+            decode_value(&k, &v, &[]).unwrap_err(),
+            MdCodecError::UnknownRequiredCapability(0x0042)
+        );
+        assert!(decode_value(&k, &v, &[0x0042]).is_ok());
+        assert!(encode_value(&k, &header(), &vec![0u8; MAX_VALUE_LEN]).is_err());
+    }
+}

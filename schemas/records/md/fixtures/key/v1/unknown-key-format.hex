@@ -1,0 +1,4 @@
+# key_format 0x02 is not defined
+# expect: MD_KEY_MALFORMED
+# tuple: header-only
+02 10 19                                           # key_format 0x02, Infrastructure, family 0x19

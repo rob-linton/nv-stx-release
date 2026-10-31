@@ -1,0 +1,7 @@
+# all-zero tenant_id in the key header
+# expect: MD_KEY_MALFORMED
+# tuple: header-only
+01 30                                              # key_format, Namespace
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # tenant_id all zero (invalid)
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+10                                                 # family

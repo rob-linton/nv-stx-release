@@ -1,0 +1,738 @@
+//! Record framing v1, SEAM-04 §3.8-§3.10: 192-byte fixed header, 8-byte-aligned TLV area, block checksum table
+//! (the prefix), payload, zero padding, 48-byte trailer. Little-endian, field by field (§3.1); pure, no I/O.
+//!
+//! Representation codes (compression, encryption, chunking) are SEAM-02's `ReprTag` values; PF keeps no copy of that
+//! registry (INV-PF-02/03, OD-PF-08): the caller passes a [`ReprRegistry`]. The two `none` codes below are named here
+//! only because the §3.10 consistency rules are stated in terms of them.
+
+use crate::crc32c::crc32c;
+use crate::error::FormatError;
+
+pub const RECORD_MAGIC: [u8; 8] = *b"NVSTXREC";
+pub const HEADER_FORMAT_V1: u16 = 1;
+pub const FIXED_HEADER_LEN: usize = 192;
+pub const TRAILER_MAGIC: [u8; 4] = *b"NVXT";
+pub const TRAILER_LEN: usize = 48;
+/// `total_header_len ≤ 8192` (§3.8 size bounds).
+pub const MAX_TOTAL_HEADER_LEN: usize = 8192;
+/// Hard ceiling of `max_record_payload` (default 4 MiB, ≤ 16 MiB per pool; §3.8, §3.22). Bounds a record, never an
+/// object (INV-PF-17).
+pub const MAX_RECORD_PAYLOAD: u64 = 16 << 20;
+/// At most 32 TLVs per header (§3.8 `RecordHeaderV1`).
+pub const MAX_TLVS: usize = 32;
+/// PF-local `checksum_code` 1 = `crc32c-blocked` (§3.10).
+pub const CHECKSUM_CRC32C_BLOCKED: u16 = 1;
+
+/// SEAM-04 OD-PF-08: SEAM-02 `none` codes, named by the §3.10 consistency rules (SEAM-02 is authoritative).
+pub const COMPRESSION_NONE: u16 = 0x0101;
+pub const ENCRYPTION_NONE: u16 = 0x0201;
+
+pub const REQ_ENCRYPTED: u32 = 1 << 0;
+pub const REQ_COMPRESSED: u32 = 1 << 1;
+pub const REQ_EC_FRAGMENT: u32 = 1 << 2;
+pub const REQ_CONFIDENTIAL_PROFILE: u32 = 1 << 31;
+pub const OPT_DEDUP_ELIGIBLE: u32 = 1 << 0;
+
+pub const TLV_CRITICAL: u16 = 1 << 0;
+pub const TLV_IN_AAD: u16 = 1 << 1;
+
+pub const TLV_PROFILE_CONTEXT: u16 = 0x0001;
+pub const TLV_KEY_CONTEXT: u16 = 0x0002;
+pub const TLV_AEAD_PARAMS: u16 = 0x0003;
+pub const TLV_EC_FRAGMENT: u16 = 0x0004;
+pub const TLV_DEDUP_FINGERPRINT: u16 = 0x0005;
+pub const TLV_MANIFEST_BINDING: u16 = 0x0006;
+pub const TLV_WRAPPED_DEK: u16 = 0x0007;
+
+/// `record_kind` (§3.10 PF-local codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    DataChunk,
+    ManifestPage,
+    SegmentSealIndex,
+}
+
+impl RecordKind {
+    pub fn code(self) -> u16 {
+        match self {
+            Self::DataChunk => 1,
+            Self::ManifestPage => 2,
+            Self::SegmentSealIndex => 5,
+        }
+    }
+
+    fn from_code(c: u16) -> Result<Self, FormatError> {
+        match c {
+            1 => Ok(Self::DataChunk),
+            2 => Ok(Self::ManifestPage),
+            5 => Ok(Self::SegmentSealIndex),
+            // EC fragment and stripe descriptor are M2 (§3.12); their codec is not implemented in v1 here
+            3 | 4 => Err(FormatError::Unsupported(
+                "EC record kinds are not supported by this reader",
+            )),
+            _ => Err(FormatError::Unsupported("unknown record_kind")),
+        }
+    }
+}
+
+/// Which representation field a code sits in; the SEAM-02 family is the code's high byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReprField {
+    Compression,
+    Encryption,
+    Chunking,
+}
+
+impl ReprField {
+    fn family(self) -> u8 {
+        match self {
+            Self::Compression => 0x01,
+            Self::Encryption => 0x02,
+            Self::Chunking => 0x03,
+        }
+    }
+}
+
+/// The SEAM-02 representation-code registry as the reader knows it (`nv_stx_types::repr` once it lands).
+pub trait ReprRegistry {
+    /// Whether `(code, version)` is a known, readable code of `field`'s family.
+    fn accepts(&self, field: ReprField, code: u16, version: u16) -> bool;
+}
+
+/// One extension TLV (§3.9). `value` excludes padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tlv {
+    pub typ: u16,
+    pub flags: u16,
+    pub value: Vec<u8>,
+}
+
+/// The 192-byte fixed header plus its TLVs (§3.8). IDs are SEAM-02 canonical bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordHeaderV1 {
+    pub required_features: u32,
+    pub optional_features: u32,
+    pub kind: RecordKind,
+    pub representation_version: u16,
+    pub chunking_code: u16,
+    pub chunking_version: u16,
+    pub checksum_code: u16,
+    pub compression_code: u16,
+    pub compression_version: u16,
+    pub encryption_code: u16,
+    pub encryption_version: u16,
+    pub tenant: [u8; 16],
+    pub namespace: [u8; 16],
+    pub security_domain: [u8; 16],
+    pub record_id: [u8; 16],
+    pub allocation_id: [u8; 16],
+    pub allocation_generation: u64,
+    pub segment_generation: u64,
+    pub logical_length: u64,
+    pub stored_length: u64,
+    pub check_block_size: u32,
+    pub record_sequence: u64,
+    pub staging_lease_id: [u8; 16],
+    pub tlvs: Vec<Tlv>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeOptions {
+    /// Test-only TLVs `0xF000-0xFFFF` are accepted only in fixtures, never on production-qualified pools (§3.9).
+    pub allow_test_tlvs: bool,
+}
+
+/// A decoded prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPrefix {
+    pub header: RecordHeaderV1,
+    pub block_crcs: Vec<u32>,
+    pub prefix_len: usize,
+    pub prefix_crc: u32,
+}
+
+fn torn(w: &'static str) -> FormatError {
+    FormatError::Torn(w)
+}
+
+fn zero(id: &[u8; 16]) -> bool {
+    id.iter().all(|b| *b == 0)
+}
+
+fn pad8(n: usize) -> Result<usize, FormatError> {
+    n.checked_add(7)
+        .map(|x| x & !7)
+        .ok_or(FormatError::LengthOverflow("pad"))
+}
+
+/// `n_blocks = ceil(stored_length / check_block_size)`, 0 for an empty payload.
+pub fn n_blocks(stored_length: u64, check_block_size: u32) -> Result<u32, FormatError> {
+    let b = u64::from(check_block_size);
+    let n = stored_length
+        .checked_add(b.checked_sub(1).ok_or(torn("check_block_size 0"))?)
+        .ok_or(FormatError::LengthOverflow("n_blocks"))?;
+    let n = n.checked_div(b).ok_or(torn("check_block_size 0"))?;
+    u32::try_from(n).map_err(|_| FormatError::LengthOverflow("n_blocks"))
+}
+
+/// CRC32C of each `check_block_size` block of `payload` (last block short).
+pub fn block_crcs(payload: &[u8], check_block_size: u32) -> Result<Vec<u32>, FormatError> {
+    let b = usize::try_from(check_block_size).map_err(|_| FormatError::LengthOverflow("block"))?;
+    if b == 0 {
+        return Err(torn("check_block_size 0"));
+    }
+    Ok(payload.chunks(b).map(crc32c).collect())
+}
+
+// SEAM-04 OD-PF-03: record_alignment 4096 in v1 (recommended default, D20; §3.22 range 512..65536)
+pub const DEFAULT_RECORD_ALIGNMENT: u32 = 4096;
+
+/// `span_len = align_up(prefix_len + stored_length + 48, align)`, checked, `≤ 2^32 - 1` (§3.8).
+pub fn span_len(prefix_len: u64, stored_length: u64, align: u32) -> Result<u64, FormatError> {
+    if !(512..=65536).contains(&align) || !align.is_power_of_two() {
+        return Err(FormatError::Unsupported(
+            "record_alignment must be a power of two in 512..=65536",
+        ));
+    }
+    let mask = u64::from(align)
+        .checked_sub(1)
+        .ok_or(FormatError::LengthOverflow("align"))?;
+    let raw = prefix_len
+        .checked_add(stored_length)
+        .and_then(|x| x.checked_add(48))
+        .and_then(|x| x.checked_add(mask))
+        .ok_or(FormatError::LengthOverflow("span"))?;
+    let span = raw & !mask;
+    if span > u64::from(u32::MAX) {
+        return Err(FormatError::LengthOverflow("span above 2^32 - 1"));
+    }
+    Ok(span)
+}
+
+fn find(h: &RecordHeaderV1, typ: u16) -> Vec<&Tlv> {
+    h.tlvs.iter().filter(|t| t.typ == typ).collect()
+}
+
+fn le_u16(b: &[u8], at: usize) -> Result<u16, FormatError> {
+    let s = b
+        .get(at..at.checked_add(2).ok_or(torn("offset"))?)
+        .ok_or(torn("TLV value truncated"))?;
+    Ok(u16::from_le_bytes(
+        <[u8; 2]>::try_from(s).map_err(|_| torn("TLV value truncated"))?,
+    ))
+}
+
+fn all_zero(b: &[u8], from: usize, to: usize) -> Result<bool, FormatError> {
+    Ok(b.get(from..to)
+        .ok_or(torn("TLV value truncated"))?
+        .iter()
+        .all(|x| *x == 0))
+}
+
+/// §3.9 table: every known TLV's flags, size and value rules, and the presence rules of §3.10.
+fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Result<(), FormatError> {
+    if h.tlvs.len() > MAX_TLVS {
+        return Err(FormatError::LengthOverflow("more than 32 TLVs"));
+    }
+    for t in &h.tlvs {
+        if t.flags & !(TLV_CRITICAL | TLV_IN_AAD) != 0 {
+            return Err(torn("reserved TLV flag bits set"));
+        }
+        let critical = t.flags & TLV_CRITICAL != 0;
+        let (want_critical, want_aad, len_ok) = match t.typ {
+            TLV_PROFILE_CONTEXT => (true, true, t.value.len() == 40),
+            TLV_KEY_CONTEXT => (true, true, t.value.len() == 40),
+            TLV_AEAD_PARAMS => (true, false, t.value.len() == 32),
+            TLV_EC_FRAGMENT => {
+                return Err(FormatError::Unsupported(
+                    "EC_FRAGMENT (M2) is not supported by this reader",
+                ));
+            }
+            TLV_DEDUP_FINGERPRINT => (false, false, (8..=72).contains(&t.value.len())),
+            TLV_MANIFEST_BINDING => (true, true, t.value.len() == 32),
+            TLV_WRAPPED_DEK => (true, false, t.value.len() >= 32),
+            0x8000..=0x8FFF if critical => {
+                // SEAM-04 INV-PF-26: confidential-layer context is never stripped or ignored by a baseline reader
+                return Err(FormatError::ProfileUnsupported(
+                    "critical confidential-layer TLV",
+                ));
+            }
+            0xF000..=0xFFFF if !opts.allow_test_tlvs => {
+                return Err(FormatError::Unsupported("test-only TLV"));
+            }
+            _ if critical => return Err(FormatError::Unsupported("unknown critical TLV")),
+            _ => continue, // unknown non-critical TLV: ignored (INV-PF-04)
+        };
+        if critical != want_critical || (t.flags & TLV_IN_AAD != 0) != want_aad || !len_ok {
+            return Err(torn("known TLV with wrong flags or length"));
+        }
+        if [
+            TLV_PROFILE_CONTEXT,
+            TLV_KEY_CONTEXT,
+            TLV_AEAD_PARAMS,
+            TLV_MANIFEST_BINDING,
+            TLV_WRAPPED_DEK,
+        ]
+        .contains(&t.typ)
+            && find(h, t.typ).len() > 1
+        {
+            return Err(torn("duplicate TLV"));
+        }
+    }
+    // PROFILE_CONTEXT: every record (OD-PF-11 default)
+    let pc = find(h, TLV_PROFILE_CONTEXT);
+    let pc = pc.first().ok_or(torn("PROFILE_CONTEXT missing"))?;
+    let v = &pc.value;
+    if all_zero(v, 0, 16)? {
+        return Err(torn("PROFILE_CONTEXT profile_id is zero"));
+    }
+    match le_u16(v, 24)? {
+        1 => {}
+        2 => {
+            return Err(FormatError::ProfileUnsupported(
+                "trust_class confidential-namespace in a baseline reader",
+            ));
+        }
+        _ => return Err(torn("PROFILE_CONTEXT trust_class invalid")),
+    }
+    if !all_zero(v, 26, 32)? {
+        return Err(torn("PROFILE_CONTEXT reserved bytes set"));
+    }
+    // SEAM-04 INV-PF-05: key and envelope TLVs exactly when the record is encrypted (flag consistency: INV-PF-25)
+    for typ in [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK] {
+        if find(h, typ).is_empty() == encrypted {
+            return Err(torn(
+                "key/envelope TLVs present without encryption, or missing with it",
+            ));
+        }
+    }
+    if let Some(a) = find(h, TLV_AEAD_PARAMS).first()
+        && !all_zero(&a.value, 28, 32)?
+    {
+        return Err(torn("AEAD_PARAMS reserved bytes set"));
+    }
+    let mb = find(h, TLV_MANIFEST_BINDING);
+    if mb.is_empty() == (h.kind == RecordKind::ManifestPage) {
+        return Err(torn(
+            "MANIFEST_BINDING present exactly for manifest-page records",
+        ));
+    }
+    if let Some(m) = mb.first()
+        && (all_zero(&m.value, 0, 16)?
+            || !all_zero(&m.value, 20, 24)?
+            || !all_zero(&m.value, 25, 32)?)
+    {
+        return Err(torn(
+            "MANIFEST_BINDING manifest_id zero or reserved bytes set",
+        ));
+    }
+    Ok(())
+}
+
+/// Every §3.8/§3.10 rule a complete record header must satisfy. Shared by encode and decode so a writer can never
+/// produce bytes the reader rejects.
+fn validate(
+    h: &RecordHeaderV1,
+    reg: &dyn ReprRegistry,
+    opts: DecodeOptions,
+) -> Result<(), FormatError> {
+    let req = h.required_features;
+    if req & REQ_CONFIDENTIAL_PROFILE != 0 {
+        if h.encryption_code == ENCRYPTION_NONE {
+            // a raw record cannot become confidential by a flag ([ARCH] MVP §4 L339)
+            return Err(torn("CONFIDENTIAL_PROFILE on an unencrypted record"));
+        }
+        return Err(FormatError::ProfileUnsupported("CONFIDENTIAL_PROFILE"));
+    }
+    if req & !(REQ_ENCRYPTED | REQ_COMPRESSED | REQ_EC_FRAGMENT) != 0 {
+        return Err(FormatError::Unsupported("unknown required feature bit"));
+    }
+    if req & REQ_EC_FRAGMENT != 0 {
+        return Err(FormatError::Unsupported(
+            "EC_FRAGMENT (M2) is not supported by this reader",
+        ));
+    }
+    if h.checksum_code != CHECKSUM_CRC32C_BLOCKED {
+        return Err(FormatError::Unsupported("unknown checksum_code"));
+    }
+    for (field, code, version) in [
+        (
+            ReprField::Compression,
+            h.compression_code,
+            h.compression_version,
+        ),
+        (
+            ReprField::Encryption,
+            h.encryption_code,
+            h.encryption_version,
+        ),
+        (ReprField::Chunking, h.chunking_code, h.chunking_version),
+    ] {
+        // SEAM-04 INV-PF-02 OD-PF-08: code 0 or a code from another SEAM-02 family is rejected, never read as none
+        let [family, _] = code.to_be_bytes();
+        if code & 0x00FF == 0 || family != field.family() || !reg.accepts(field, code, version) {
+            return Err(FormatError::Unsupported(
+                "representation code not readable in this field",
+            ));
+        }
+    }
+    let encrypted = h.encryption_code != ENCRYPTION_NONE;
+    if (req & REQ_ENCRYPTED != 0) != encrypted {
+        return Err(torn("ENCRYPTED bit disagrees with encryption_code"));
+    }
+    if (req & REQ_COMPRESSED != 0) != (h.compression_code != COMPRESSION_NONE) {
+        return Err(torn("COMPRESSED bit disagrees with compression_code"));
+    }
+    for id in [
+        &h.tenant,
+        &h.namespace,
+        &h.security_domain,
+        &h.record_id,
+        &h.allocation_id,
+        &h.staging_lease_id,
+    ] {
+        if zero(id) {
+            return Err(torn("all-zero identity field"));
+        }
+    }
+    if h.stored_length > MAX_RECORD_PAYLOAD {
+        return Err(FormatError::LengthOverflow(
+            "stored_length above max_record_payload",
+        ));
+    }
+    if !(4096..=1 << 20).contains(&h.check_block_size) {
+        return Err(torn("check_block_size outside 4 KiB..1 MiB"));
+    }
+    check_tlvs(h, encrypted, opts)
+}
+
+fn tlv_area_len(tlvs: &[Tlv]) -> Result<usize, FormatError> {
+    tlvs.iter().try_fold(0usize, |acc, t| {
+        pad8(t.value.len()).and_then(|v| {
+            acc.checked_add(8)
+                .and_then(|x| x.checked_add(v))
+                .ok_or(FormatError::LengthOverflow("TLV area"))
+        })
+    })
+}
+
+/// Encodes the prefix (fixed header, TLVs, block table) and returns it with its `prefix_crc32c`.
+pub fn encode_record_prefix(
+    h: &RecordHeaderV1,
+    block_crcs: &[u32],
+    reg: &dyn ReprRegistry,
+) -> Result<(Vec<u8>, u32), FormatError> {
+    validate(h, reg, DecodeOptions::default())?;
+    let n = n_blocks(h.stored_length, h.check_block_size)?;
+    if usize::try_from(n).ok() != Some(block_crcs.len()) {
+        return Err(torn("block table length differs from n_blocks"));
+    }
+    let total_header = FIXED_HEADER_LEN
+        .checked_add(tlv_area_len(&h.tlvs)?)
+        .ok_or(FormatError::LengthOverflow("header"))?;
+    if total_header > MAX_TOTAL_HEADER_LEN {
+        return Err(FormatError::LengthOverflow("total_header_len above 8192"));
+    }
+    let total_u32 =
+        u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
+    let mut v = Vec::with_capacity(
+        total_header
+            .saturating_add(block_crcs.len().saturating_mul(4))
+            .saturating_add(8),
+    );
+    v.extend_from_slice(&RECORD_MAGIC);
+    v.extend_from_slice(&HEADER_FORMAT_V1.to_le_bytes());
+    v.extend_from_slice(&192u16.to_le_bytes());
+    v.extend_from_slice(&total_u32.to_le_bytes());
+    v.extend_from_slice(&h.required_features.to_le_bytes());
+    v.extend_from_slice(&h.optional_features.to_le_bytes());
+    v.extend_from_slice(&h.kind.code().to_le_bytes());
+    v.extend_from_slice(&h.representation_version.to_le_bytes());
+    v.extend_from_slice(&h.chunking_code.to_le_bytes());
+    v.extend_from_slice(&h.checksum_code.to_le_bytes());
+    for id in [
+        &h.tenant,
+        &h.namespace,
+        &h.security_domain,
+        &h.record_id,
+        &h.allocation_id,
+    ] {
+        v.extend_from_slice(id);
+    }
+    for x in [
+        h.allocation_generation,
+        h.segment_generation,
+        h.logical_length,
+        h.stored_length,
+    ] {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    for x in [
+        h.compression_code,
+        h.compression_version,
+        h.encryption_code,
+        h.encryption_version,
+    ] {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.extend_from_slice(&h.check_block_size.to_le_bytes());
+    v.extend_from_slice(&h.chunking_version.to_le_bytes());
+    v.extend_from_slice(&[0, 0]); // reserved u16 @158
+    v.extend_from_slice(&h.record_sequence.to_le_bytes());
+    v.extend_from_slice(&h.staging_lease_id);
+    v.extend_from_slice(&[0; 4]); // prefix_crc32c @184, zero while computing
+    v.extend_from_slice(&[0; 4]); // reserved u32 @188
+    for t in &h.tlvs {
+        let len = u32::try_from(t.value.len()).map_err(|_| FormatError::LengthOverflow("TLV"))?;
+        v.extend_from_slice(&t.typ.to_le_bytes());
+        v.extend_from_slice(&t.flags.to_le_bytes());
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&t.value);
+        v.resize(pad8(v.len())?, 0);
+    }
+    for c in block_crcs {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v.resize(pad8(v.len())?, 0);
+    let crc = crc32c(&v);
+    v.get_mut(184..188)
+        .ok_or(torn("prefix"))?
+        .copy_from_slice(&crc.to_le_bytes());
+    Ok((v, crc))
+}
+
+struct Cur<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or(FormatError::LengthOverflow("offset"))?;
+        let s = self.b.get(self.at..end).ok_or(torn("prefix truncated"))?;
+        self.at = end;
+        Ok(s)
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
+        <[u8; N]>::try_from(self.take(N)?).map_err(|_| torn("prefix truncated"))
+    }
+    fn u16(&mut self) -> Result<u16, FormatError> {
+        Ok(u16::from_le_bytes(self.arr()?))
+    }
+    fn u32(&mut self) -> Result<u32, FormatError> {
+        Ok(u32::from_le_bytes(self.arr()?))
+    }
+    fn u64(&mut self) -> Result<u64, FormatError> {
+        Ok(u64::from_le_bytes(self.arr()?))
+    }
+}
+
+/// Decodes and fully checks a record prefix starting at `buf[0]` (CT-PF-01, CT-PF-04, CT-PF-12 unit half).
+pub fn decode_record_prefix(
+    buf: &[u8],
+    reg: &dyn ReprRegistry,
+    opts: DecodeOptions,
+) -> Result<DecodedPrefix, FormatError> {
+    let mut c = Cur { b: buf, at: 0 };
+    if c.arr::<8>()? != RECORD_MAGIC {
+        return Err(torn("bad record magic"));
+    }
+    if c.u16()? != HEADER_FORMAT_V1 {
+        return Err(FormatError::Unsupported("unknown header_format_version"));
+    }
+    if c.u16()? != 192 {
+        return Err(FormatError::Unsupported("unknown fixed_header_len"));
+    }
+    let total_header =
+        usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("header"))?;
+    if !(FIXED_HEADER_LEN..=MAX_TOTAL_HEADER_LEN).contains(&total_header) || total_header % 8 != 0 {
+        return Err(torn(
+            "total_header_len out of bounds or not a multiple of 8",
+        ));
+    }
+    let required_features = c.u32()?;
+    let optional_features = c.u32()?;
+    let kind = RecordKind::from_code(c.u16()?)?;
+    let representation_version = c.u16()?;
+    let chunking_code = c.u16()?;
+    let checksum_code = c.u16()?;
+    let tenant = c.arr::<16>()?;
+    let namespace = c.arr::<16>()?;
+    let security_domain = c.arr::<16>()?;
+    let record_id = c.arr::<16>()?;
+    let allocation_id = c.arr::<16>()?;
+    let allocation_generation = c.u64()?;
+    let segment_generation = c.u64()?;
+    let logical_length = c.u64()?;
+    let stored_length = c.u64()?;
+    let compression_code = c.u16()?;
+    let compression_version = c.u16()?;
+    let encryption_code = c.u16()?;
+    let encryption_version = c.u16()?;
+    let check_block_size = c.u32()?;
+    let chunking_version = c.u16()?;
+    if c.u16()? != 0 {
+        return Err(torn("reserved u16 at 158 set"));
+    }
+    let record_sequence = c.u64()?;
+    let staging_lease_id = c.arr::<16>()?;
+    let prefix_crc = c.u32()?;
+    if c.u32()? != 0 {
+        return Err(torn("reserved u32 at 188 set"));
+    }
+    let mut tlvs = Vec::new();
+    while c.at < total_header {
+        if tlvs.len() >= MAX_TLVS {
+            return Err(FormatError::LengthOverflow("more than 32 TLVs"));
+        }
+        let typ = c.u16()?;
+        let flags = c.u16()?;
+        let len = usize::try_from(c.u32()?).map_err(|_| FormatError::LengthOverflow("TLV"))?;
+        let value = c.take(len)?.to_vec();
+        let padded = pad8(len)?;
+        let pad = c.take(padded.checked_sub(len).ok_or(torn("pad"))?)?;
+        if pad.iter().any(|b| *b != 0) {
+            return Err(torn("non-zero TLV padding"));
+        }
+        tlvs.push(Tlv { typ, flags, value });
+    }
+    if c.at != total_header {
+        return Err(torn("TLV area overruns total_header_len"));
+    }
+    let header = RecordHeaderV1 {
+        required_features,
+        optional_features,
+        kind,
+        representation_version,
+        chunking_code,
+        chunking_version,
+        checksum_code,
+        compression_code,
+        compression_version,
+        encryption_code,
+        encryption_version,
+        tenant,
+        namespace,
+        security_domain,
+        record_id,
+        allocation_id,
+        allocation_generation,
+        segment_generation,
+        logical_length,
+        stored_length,
+        check_block_size,
+        record_sequence,
+        staging_lease_id,
+        tlvs,
+    };
+    validate(&header, reg, opts)?;
+    let n = usize::try_from(n_blocks(stored_length, check_block_size)?)
+        .map_err(|_| FormatError::LengthOverflow("n"))?;
+    let mut block_crcs = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        block_crcs.push(c.u32()?);
+    }
+    let table_end = pad8(c.at)?;
+    let pad_len = table_end.checked_sub(c.at).ok_or(torn("pad"))?;
+    if c.take(pad_len)?.iter().any(|b| *b != 0) {
+        return Err(torn("non-zero block-table padding"));
+    }
+    let prefix = buf.get(..table_end).ok_or(torn("prefix truncated"))?;
+    let mut zeroed = prefix.to_vec();
+    zeroed
+        .get_mut(184..188)
+        .ok_or(torn("prefix"))?
+        .copy_from_slice(&[0; 4]);
+    // SEAM-04 INV-PF-13: a torn or corrupt prefix is detected by its CRC and never returned as a record
+    if crc32c(&zeroed) != prefix_crc {
+        return Err(FormatError::ChecksumMismatch("prefix_crc32c"));
+    }
+    Ok(DecodedPrefix {
+        header,
+        block_crcs,
+        prefix_len: table_end,
+        prefix_crc,
+    })
+}
+
+/// The 48-byte trailer (§3.8).
+pub fn encode_trailer(
+    h: &RecordHeaderV1,
+    prefix_crc: u32,
+    payload_crc: u32,
+    n_blocks: u32,
+) -> [u8; TRAILER_LEN] {
+    let mut t = [0u8; TRAILER_LEN];
+    let mut v = Vec::with_capacity(TRAILER_LEN);
+    v.extend_from_slice(&TRAILER_MAGIC);
+    v.extend_from_slice(&n_blocks.to_le_bytes());
+    v.extend_from_slice(&h.record_id);
+    v.extend_from_slice(&h.record_sequence.to_le_bytes());
+    v.extend_from_slice(&prefix_crc.to_le_bytes());
+    v.extend_from_slice(&payload_crc.to_le_bytes());
+    v.extend_from_slice(&[0; 4]);
+    let crc = crc32c(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    for (dst, src) in t.iter_mut().zip(v) {
+        *dst = src;
+    }
+    t
+}
+
+/// Verified trailer fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trailer {
+    pub n_blocks: u32,
+    pub payload_crc: u32,
+}
+
+/// Verifies the trailer against the decoded header: magic, its own CRC, and that it repeats `record_id`,
+/// `record_sequence` and `prefix_crc32c` (a trailer from another record or a torn tail never verifies).
+pub fn verify_trailer(
+    h: &RecordHeaderV1,
+    prefix_crc: u32,
+    t: &[u8; TRAILER_LEN],
+) -> Result<Trailer, FormatError> {
+    let mut c = Cur { b: t, at: 0 };
+    if c.arr::<4>()? != TRAILER_MAGIC {
+        return Err(torn("bad trailer magic"));
+    }
+    let n = c.u32()?;
+    let rid = c.arr::<16>()?;
+    let seq = c.u64()?;
+    let pcrc = c.u32()?;
+    let payload_crc = c.u32()?;
+    let reserved = c.u32()?;
+    let own = c.u32()?;
+    // SEAM-04 INV-PF-13: a record is complete only when its trailer verifies and repeats the header (§3.8)
+    if crc32c(t.get(..44).ok_or(torn("trailer"))?) != own {
+        return Err(FormatError::ChecksumMismatch("trailer_crc32c"));
+    }
+    if rid != h.record_id || seq != h.record_sequence || pcrc != prefix_crc || reserved != 0 {
+        return Err(torn("trailer does not repeat this record's header"));
+    }
+    if n != n_blocks(h.stored_length, h.check_block_size)? {
+        return Err(torn("trailer n_blocks disagrees with the header"));
+    }
+    Ok(Trailer {
+        n_blocks: n,
+        payload_crc,
+    })
+}
+
+/// Full-read payload check: the whole-payload CRC from the trailer and every block CRC (§3.8 "complete").
+pub fn verify_payload(d: &DecodedPrefix, t: &Trailer, payload: &[u8]) -> Result<(), FormatError> {
+    if u64::try_from(payload.len()).ok() != Some(d.header.stored_length) {
+        return Err(torn("payload length differs from stored_length"));
+    }
+    if crc32c(payload) != t.payload_crc {
+        return Err(FormatError::ChecksumMismatch("payload_crc32c"));
+    }
+    if block_crcs(payload, d.header.check_block_size)? != d.block_crcs {
+        return Err(FormatError::ChecksumMismatch("block checksum table"));
+    }
+    Ok(())
+}

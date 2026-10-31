@@ -1,0 +1,12 @@
+# Trailer of the raw data chunk
+# expect: ok
+# prefix-fixture: raw-data-chunk.hex
+# payload: 7061796c6f616421
+4E 56 58 54                                        # magic
+01 00 00 00                                        # n_blocks 1
+66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 66    # record_id (= header)
+01 00 00 00 00 00 00 00                            # record_sequence 1 (= header)
+59 4E AA C3                                        # prefix_crc32c copy
+E8 E9 C7 F1                                        # payload_crc32c
+00 00 00 00                                        # reserved
+AF 48 8C 78                                        # trailer_crc32c over bytes 0..44

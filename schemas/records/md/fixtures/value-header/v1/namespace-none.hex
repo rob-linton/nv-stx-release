@@ -1,0 +1,19 @@
+# ObjectHead value, explicit none protection
+# expect: ok
+# key: 01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 10 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 6B 00 01
+4D 44                                              # magic
+01                                                 # header_version 1
+30                                                 # domain_class Namespace (= key byte 1)
+10                                                 # family (= key family byte)
+01                                                 # value_protection
+03 01                                              # schema_id 0x0301 (SEAM-03 body)
+00 01                                              # schema_version 1
+00 00                                              # flags
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # owner_tenant
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # owner_namespace
+00 00 00 00 00 00 00 07                            # record_revision 7
+00 00                                              # required_caps_count
+00 00 00 00                                        # ext_len 0
+00 00 00 02                                        # body_len
+08 07                                              # body (opaque here)
+E5 11 37 C7                                        # crc32c over every preceding byte

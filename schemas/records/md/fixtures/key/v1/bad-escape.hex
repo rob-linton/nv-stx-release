@@ -1,0 +1,10 @@
+# 0x00 followed by 0x02 inside an escaped component
+# expect: MD_KEY_MALFORMED
+# tuple: id(bucket) esc(...)
+01 30                                              # key_format 0x01, domain Namespace 0x30
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+10                                                 # family ObjectHead 0x10
+33 33 33 33 33 33 33 33 33 33 33 33 33 33 33 33    # bucket_id
+61 00 02                                           # 0x00 0x02 is neither 0x00 0xFF nor the 0x00 0x01 terminator
+00 01                                              # terminator
