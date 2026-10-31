@@ -23,4 +23,20 @@ constexpr uint32_t kAbiVersion = 14;
 constexpr uint32_t kNullArgument = 15;
 constexpr uint32_t kConfigLimit = 16;
 constexpr uint32_t kContextFailed = 17;  // context fail-stopped (§3.11); only ctx_destroy is accepted
+// Part B1 (append-only):
+constexpr uint32_t kEngineFailed = 18;       // engine fail-stopped; poll/cancel/fence/close still accepted
+constexpr uint32_t kBusy = 19;               // destroy precondition not met (§3.4); nothing changed
+constexpr uint32_t kNoSuchDevice = 20;
+constexpr uint32_t kOwnerMismatch = 21;      // INV-FFI-18
+constexpr uint32_t kOutOfBounds = 22;        // INV-FFI-05
+constexpr uint32_t kAccessDenied = 23;       // range access rights do not allow the operation
+constexpr uint32_t kQueueFull = 24;
+constexpr uint32_t kNotCancellable = 25;
+constexpr uint32_t kTaskTooLarge = 26;       // INV-FFI-20: never split
+constexpr uint32_t kBufferTooSmall = 27;     // output capacity too small; required count/size returned
+constexpr uint32_t kInjectedFault = 28;      // FAULT_INJECTION builds only
+constexpr uint32_t kEngineNotImplemented = 29;
+constexpr uint32_t kInvalidOp = 30;
+constexpr uint32_t kFenceUnproven = 31;      // INV-FFI-08
+constexpr uint32_t kSimulatedVendorError = 32;  // FAULT_INJECTION vendor_error on the null backend
 }  // namespace nvstx::msg

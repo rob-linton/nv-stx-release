@@ -14,7 +14,10 @@ crates = []
 [library]       # general dependencies of L1-L7 product crates (and their transitive dependencies)
 crates = [
   "aws-lc-rs", "aws-lc-sys", "zeroize",
-  # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact)
+  # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact). Two of them are also used
+  # directly since WP-M0-09 task 1 part B1 (SEAM-10 §3.13-§3.14): `libc` as a runtime dependency of
+  # nv-stx-nvidia-sys and nv-stx-nvidia (dlopen/dlsym of the admitted shim, fstat), and `cc` as the build dependency
+  # of nv-stx-nvidia-sys, the only first-party build.rs (layout probe). Both at the versions already in Cargo.lock.
   "cc", "cmake", "dunce", "find-msvc-tools", "fs_extra", "jobserver", "libc", "pkg-config", "shlex",
   "getrandom", "r-efi", "cfg-if",
   # pinned in [workspace.dependencies], not yet in Cargo.lock: nv-stx-kms-core consensus/state (OD-KMS-02) and the

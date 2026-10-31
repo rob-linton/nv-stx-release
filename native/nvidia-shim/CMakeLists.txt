@@ -16,6 +16,9 @@ set(NVSTX_SANITIZER "" CACHE STRING "Sanitizer build: empty, asan-ubsan or tsan"
 set(NVSTX_VENDOR_SYSROOT "" CACHE PATH "Scratch vendor sysroot from tools/make-sysroot.sh (enables the digest check)")
 set(NVSTX_VENDOR_PROFILE "dev-bf3-b3220-doca-3_5_0098" CACHE STRING "vendor-pins.toml profile")
 option(NVSTX_QUALIFY_PROBE "Build the vendor compile-and-link probe (needs NVSTX_VENDOR_SYSROOT, aarch64)" OFF)
+# Fault injection (SEAM-10 §3.19; design §2.4 option (a)): NVSTX_FAULT_PLAN read at ctx_create. Production admission
+# rejects FAULT_INJECTION builds (CT-FFI-25).
+option(NVSTX_FAULT_INJECTION "Build with fault-injection points" OFF)
 set(NVSTX_MAX_GLIBC "2.35" CACHE STRING "Highest GLIBC_ symbol version the shim may require (SEAM-10 §3.13)")
 
 # SEAM-10 INV-FFI-21: part A has no device backend. Every non-query member except build_info, ctx_create, ctx_destroy
@@ -44,6 +47,9 @@ endif()
 set(build_flags 2)  # NVSTX_BUILD_NULL_BACKEND
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   math(EXPR build_flags "${build_flags} | 8")  # NVSTX_BUILD_DEBUG
+endif()
+if(NVSTX_FAULT_INJECTION)
+  math(EXPR build_flags "${build_flags} | 1")  # NVSTX_BUILD_FAULT_INJECTION
 endif()
 
 # ---- SEAM-10 §3.13 compile and link flag set ----
@@ -101,8 +107,13 @@ elseif(NVSTX_QUALIFY_PROBE)
   message(FATAL_ERROR "nvstx: NVSTX_QUALIFY_PROBE needs NVSTX_VENDOR_SYSROOT")
 endif()
 
-set(shim_sources src/api_v1.cpp src/guard.cpp)
-set(shim_defs NVSTX_BUILD_FLAGS=${build_flags}u
+set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp src/backend_null.cpp
+                 src/debug_snapshot.cpp src/fault.cpp)
+set(fi_def "")
+if(NVSTX_FAULT_INJECTION)
+  set(fi_def NVSTX_FAULT_INJECTION=1)
+endif()
+set(shim_defs ${fi_def} NVSTX_BUILD_FLAGS=${build_flags}u
               NVSTX_TREE_DIGEST_HEX="${tree_digest}"
               NVSTX_VENDOR_PINS_DIGEST_HEX="${vendor_pins_digest}"
               NVSTX_VENDOR_PROFILE="${NVSTX_VENDOR_PROFILE}")
@@ -125,7 +136,7 @@ if(BUILD_TESTING)
   # Unit-test copy of the sources with the NVSTX_SHIM_TESTING hooks (never linked into the shared library).
   add_library(nvstx_shim_testlib STATIC ${shim_sources})
   nvstx_shim_compile_options(nvstx_shim_testlib)
-  target_compile_definitions(nvstx_shim_testlib PUBLIC NVSTX_SHIM_TESTING=1)
+  target_compile_definitions(nvstx_shim_testlib PUBLIC NVSTX_SHIM_TESTING=1 ${fi_def})
 
   add_executable(nvstx_unit_tests tests/unit_tests.cpp)
   target_include_directories(nvstx_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -134,6 +145,15 @@ if(BUILD_TESTING)
   find_package(Threads REQUIRED)
   target_link_libraries(nvstx_unit_tests PRIVATE nvstx_shim_testlib Threads::Threads)
   add_test(NAME unit_tests COMMAND nvstx_unit_tests)
+
+  # Part B1 behaviour tests over the null backend (plan §3); the FI cases compile only in FAULT_INJECTION builds.
+  add_executable(nvstx_backend_tests tests/backend_tests.cpp)
+  target_include_directories(nvstx_backend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(nvstx_backend_tests PRIVATE ${fi_def})
+  target_compile_options(nvstx_backend_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_backend_tests PRIVATE ${nvstx_san_ldflags})
+  target_link_libraries(nvstx_backend_tests PRIVATE nvstx_shim_testlib Threads::Threads)
+  add_test(NAME backend_tests COMMAND nvstx_backend_tests)
 
   # The header compiles as strict C11 with -Wpadded (no implicit padding) and its layout holds from C.
   add_executable(nvstx_c11_header_test tests/c11_header_test.c)

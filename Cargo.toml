@@ -122,6 +122,13 @@ rcgen         = { version = "=0.14.10", default-features = false, features = ["a
 # secret zeroization for nv-stx-kms-core (SEAM-22 INV-KMS-13/-31); 1.9.1 is already in Cargo.lock through aws-lc-rs
 # and rustls, so this pin adds no new crate (WP-M0-16 task 2a)
 zeroize       = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+# WP-M0-09 task 1 part B1 (SEAM-10 §3.13, §3.14; OD-FFI-07): the shim loader's dlopen/dlsym/fstat, and the layout
+# probe build of nv-stx-nvidia-sys. Both versions are the ones already in Cargo.lock (no new package).
+libc          = { version = "=0.2.191", default-features = false }
+cc            = "=1.8.0"
+# Diagnostic logging for nv-stx-nvidia (CLAUDE.md: log with tracing; SEAM-18 owns the fields). 0.1.44 is already in
+# Cargo.lock (no new package).
+tracing       = { version = "=0.1.44", default-features = false, features = ["std"] }
 # KMS consensus/state store under test (SEAM-22 OD-KMS-02 fallback (b); PLANS/implementation/notes/
 # OD-KMS-02-consensus-library-evidence.md §3): nv-stx-kms-core only; licence allowances land with the PR that adds
 # them to the graph. tokio is held at 1.53.3 until 1.54.1 clears the 14-day quarantine (2026-11-04).

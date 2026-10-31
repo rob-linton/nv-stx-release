@@ -11,11 +11,17 @@
 //   - free lists are FIFO, so a freed slot is reused as late as possible;
 //   - validation order: raw == 0 -> INVALID_ARGUMENT; kind mismatch -> WRONG_HANDLE_KIND; slot out of range, not
 //     live, or generation mismatch (including a double destroy) -> STALE_HANDLE.
+//
+// Objects are held by std::shared_ptr (part B1, plan N2): lookup() returns a reference that keeps the object alive
+// while the caller uses it, so a concurrent destroy() can never free an object under its user. destroy() removes the
+// table's reference under the lock and lets the last reference go after the lock is released, so no object
+// destructor ever runs while a table mutex is held.
 #pragma once
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "messages.hpp"
@@ -41,9 +47,9 @@ class HandleTable {
  public:
   HandleTable(uint8_t kind, uint32_t capacity) : kind_(kind), capacity_(capacity > kMaxSlots ? kMaxSlots : capacity) {}
 
-  // Takes ownership of `obj` and returns a new handle. Allocation failures surface as std::bad_alloc, which the
-  // caller's guard maps to NVSTX_E_NO_MEMORY.
-  HandleResult create(std::unique_ptr<T> obj, nvstx_handle_t *out) {
+  // Takes a reference to `obj` and returns a new handle. Allocation failures surface as std::bad_alloc, which the
+  // caller's guard maps to NVSTX_E_NO_MEMORY; on any failure the table is unchanged.
+  HandleResult create(std::shared_ptr<T> obj, nvstx_handle_t *out) {
     std::lock_guard<std::mutex> lock(mu_);
     uint32_t slot;
     if (!free_.empty()) {
@@ -63,36 +69,46 @@ class HandleTable {
     return {NVSTX_OK, msg::kNone};
   }
 
-  // Resolves a handle. The returned pointer stays valid until destroy(); callers hold the table's discipline that
-  // an object is destroyed only after its users are gone (destroy preconditions, §3.4).
-  HandleResult lookup(nvstx_handle_t h, T **out) {
+  // Resolves a handle to a counted reference (valid however long the caller keeps it).
+  HandleResult lookup(nvstx_handle_t h, std::shared_ptr<T> *out) const {
     std::lock_guard<std::mutex> lock(mu_);
     uint32_t slot;
     const HandleResult r = validate_locked(h, &slot);
     if (r.status != NVSTX_OK) return r;
-    *out = slots_[slot].obj.get();
+    *out = slots_[slot].obj;
     return r;
   }
 
   // Frees the slot. The generation increments; a slot reaching 0xFFFFFFFF retires (F48) instead of re-entering the
-  // free list.
+  // free list. The removed reference is released after the lock (destructors never run under the table mutex).
   HandleResult destroy(nvstx_handle_t h) {
-    std::lock_guard<std::mutex> lock(mu_);
-    uint32_t slot;
-    const HandleResult r = validate_locked(h, &slot);
-    if (r.status != NVSTX_OK) return r;
-    Slot &s = slots_[slot];
-    s.obj.reset();
-    --live_;
-    s.generation += 1;
-    if (s.generation == kGenerationRetired) {
-      s.state = State::Retired;
-      ++retired_;
-    } else {
-      s.state = State::Free;
-      free_.push_back(slot);  // FIFO: reused as late as possible
+    std::shared_ptr<T> released;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      uint32_t slot;
+      const HandleResult r = validate_locked(h, &slot);
+      if (r.status != NVSTX_OK) return r;
+      Slot &s = slots_[slot];
+      released = std::move(s.obj);
+      --live_;
+      s.generation += 1;
+      if (s.generation == kGenerationRetired) {
+        s.state = State::Retired;
+        ++retired_;
+      } else {
+        s.state = State::Free;
+        free_.push_back(slot);  // FIFO: reused as late as possible
+      }
     }
     return {NVSTX_OK, msg::kNone};
+  }
+
+  // Calls fn(handle, object) for every live object, holding the table lock (fn must not call back into this table).
+  template <class F>
+  void for_each(F &&fn) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (uint32_t i = 0; i < slots_.size(); ++i)
+      if (slots_[i].state == State::Live) fn(nvstx_handle_t{encode_handle(kind_, i, slots_[i].generation)}, *slots_[i].obj);
   }
 
   uint32_t live() const {
@@ -104,6 +120,7 @@ class HandleTable {
     return retired_;
   }
   uint32_t capacity() const { return capacity_; }
+  uint8_t kind() const { return kind_; }
 
 #ifdef NVSTX_SHIM_TESTING
   // Test hook (unit-test builds only, never in the shared library): sets the generation of a free or unused slot so
@@ -123,7 +140,7 @@ class HandleTable {
   struct Slot {
     uint32_t generation;
     State state;
-    std::unique_ptr<T> obj;
+    std::shared_ptr<T> obj;
   };
 
   HandleResult validate_locked(nvstx_handle_t h, uint32_t *slot_out) const {

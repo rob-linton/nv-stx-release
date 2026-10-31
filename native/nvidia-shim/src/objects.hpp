@@ -1,0 +1,139 @@
+// Shim object model (part B1, plan N1-N5): context, device, region, engine, task; log ring; backend interface.
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "handles.hpp"
+#include "nvstx_nvidia_shim.h"
+
+namespace nvstx {
+
+// ---------------------------------------------------------------- backend interface (vendor stand-in)
+struct DeviceDesc {
+  const char *name;
+  uint32_t link_layer;
+};
+
+class Backend {
+ public:
+  virtual ~Backend() = default;
+  virtual uint32_t device_count() const noexcept = 0;
+  virtual const DeviceDesc &device(uint32_t i) const noexcept = 0;
+  // Fills one nvstx_engine_caps_t per engine kind 1..8 (in kind order).
+  virtual void capabilities(uint32_t device_index, nvstx_engine_caps_t *out8) const noexcept = 0;
+  virtual bool engine_implemented(uint32_t engine_kind) const noexcept = 0;
+  // DMA copy of one range pair (lengths equal, validated). memmove semantics for IN_PLACE overlap.
+  virtual void dma_copy(uint8_t *dst, const uint8_t *src, uint64_t len) = 0;
+};
+Backend &backend() noexcept;  // backend_null.cpp in part B1
+
+constexpr uint32_t kEngineKinds = 8;
+
+// ---------------------------------------------------------------- log ring (§3.6 nvstx_log_record_t)
+class LogRing {
+ public:
+  explicit LogRing(uint32_t capacity) : capacity_(capacity) {}
+  void push(uint32_t level, uint32_t component, uint32_t message_id, const char *text) noexcept;
+  uint32_t drain(nvstx_log_record_t *out, uint32_t cap) noexcept;
+
+ private:
+  std::mutex mu_;
+  std::deque<nvstx_log_record_t> ring_;
+  uint32_t capacity_;
+  uint64_t next_seq_ = 1;
+};
+constexpr uint32_t kLogError = 3, kLogWarn = 4, kLogInfo = 6;
+
+// ---------------------------------------------------------------- objects
+// Completion flags for a task the device never saw.
+constexpr uint32_t NVSTX_CF_CANCELLED_NOT_STARTED = NVSTX_CF_NOT_STARTED | NVSTX_CF_QUIESCED;
+
+struct Device {
+  uint32_t index;
+  nvstx_handle_t handle{};
+  std::mutex mu;          // guards the three fields below: close vs register/open are serialized
+  uint32_t regions = 0;
+  uint32_t engines = 0;
+  bool closed = false;
+};
+
+struct Region {
+  std::shared_ptr<Device> dev;
+  uint8_t *addr;
+  uint64_t len;
+  uint32_t access;
+  std::atomic<uint64_t> owner_tag;
+  std::atomic<uint32_t> inflight{0};  // references held by accepted, unreaped tasks (and pinned unproven tasks)
+  std::atomic<uint32_t> epoch{1};     // registration epoch: bumped by region_rekey
+  Region(std::shared_ptr<Device> d, uint8_t *a, uint64_t l, uint32_t acc, uint64_t owner)
+      : dev(std::move(d)), addr(a), len(l), access(acc), owner_tag(owner) {}
+};
+
+struct RangeRef {
+  std::shared_ptr<Region> region;
+  uint64_t offset;
+  uint64_t length;
+};
+
+struct Engine;
+
+// Lost: completion dropped (FAULT_INJECTION); Reaped: completion returned by poll, handle stale.
+enum class TaskState : uint8_t { Queued, Ready, Lost, Reaped };
+
+struct Task {
+  std::weak_ptr<Engine> engine;
+  nvstx_handle_t handle{};
+  uint32_t op_kind;
+  uint64_t correlation_id;
+  RangeRef src, dst;
+  TaskState state = TaskState::Queued;
+};
+
+struct Engine {
+  std::shared_ptr<Device> dev;
+  uint32_t kind;
+  uint32_t max_outstanding;
+  nvstx_handle_t handle{};
+  int efd = -1;
+  std::mutex mu;                                  // guards everything below
+  std::deque<std::shared_ptr<Task>> queued;       // accepted, not started
+  std::deque<nvstx_completion_t> ready;           // completed, not yet reaped
+  std::vector<std::shared_ptr<Task>> ready_tasks; // tasks of `ready`, same order (released when reaped)
+  std::vector<std::shared_ptr<Task>> lost;        // completion dropped by an injected fault
+  std::vector<nvstx_completion_t> delayed;        // FAULT_INJECTION `delay`: visible from the next poll
+  std::vector<std::shared_ptr<Task>> delayed_tasks;
+  bool closed = false;
+  uint32_t outstanding = 0;                       // accepted and not yet reaped (queued + ready + lost)
+  std::atomic<bool> failed{false};                // engine-scope fail-stop
+  uint64_t history[64] = {};                      // last 64 completion correlation ids (debug snapshot)
+  uint32_t history_next = 0, history_count = 0;
+  uint32_t fence_state = 0;                       // last fence outcome (NVSTX_FENCE_*), 0 = never fenced
+};
+
+struct Context {
+  explicit Context(const nvstx_ctx_config_t &c);
+  nvstx_ctx_config_t config;
+  bool development_mode;
+  HandleTable<Device> devices;
+  HandleTable<Region> regions;
+  HandleTable<Engine> engines;
+  HandleTable<Task> tasks;
+  LogRing log;
+  std::mutex dev_open_mu;
+  std::vector<bool> device_open;  // one open handle per device
+};
+
+// The single process context (one per process, §3.2 step 5). Returns null when no context exists.
+std::shared_ptr<Context> current_context() noexcept;
+void set_current_context(std::shared_ptr<Context> c) noexcept;
+
+// debug_snapshot.cpp
+nvstx_status_t write_debug_snapshot(Context &ctx, uint8_t *out, uint32_t cap, uint32_t *len,
+                                    nvstx_error_detail_t *d);
+
+}  // namespace nvstx

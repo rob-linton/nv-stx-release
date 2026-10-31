@@ -23,8 +23,9 @@ nvstx_status_t detail_fill(nvstx_error_detail_t *d, nvstx_status_t st, uint32_t 
 nvstx_status_t detail_fill_scrubbed(nvstx_error_detail_t *d, nvstx_status_t st, uint32_t message_id,
                                     const char *what) noexcept;
 
-// Records a fail-stop of the given scope. Part A has no engines; a Context fail-stop marks the process context failed
-// so later calls on it return NVSTX_E_INTERNAL. Never throws, never allocates.
+// Records a fail-stop of the given scope. A Context fail-stop marks the process context failed so later calls on it
+// return NVSTX_E_INTERNAL (teardown excepted). An Engine fail-stop is engine-local: the engine-call wrapper marks the
+// engine failed, and nothing is recorded here. Never throws, never allocates.
 void fail_stop(FailScope scope) noexcept;
 bool context_failed() noexcept;
 void reset_fail_stop_for_tests() noexcept;  // unit tests only; not reachable through the ABI

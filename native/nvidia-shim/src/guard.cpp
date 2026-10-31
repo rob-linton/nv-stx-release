@@ -21,9 +21,9 @@ bool context_failed() noexcept { return g_context_failed.load(std::memory_order_
 void reset_fail_stop_for_tests() noexcept { g_context_failed.store(false, std::memory_order_release); }
 
 void fail_stop(FailScope scope) noexcept {
-  // Part A has no engine objects; an engine-scope fail-stop is recorded at context scope, which is the stricter
-  // outcome (§3.10: a fail-stop never widens what may run).
-  if (scope != FailScope::None) g_context_failed.store(true, std::memory_order_release);
+  // Part B1 (plan N4 amendment): an engine-scope fail-stop is engine-local. The engine-call wrapper in api_v1.cpp
+  // marks that engine failed before the exception reaches here, so only a context-scope fail-stop is recorded here.
+  if (scope == FailScope::Context) g_context_failed.store(true, std::memory_order_release);
 }
 
 nvstx_status_t detail_fill(nvstx_error_detail_t *d, nvstx_status_t st, uint32_t component, uint32_t message_id,

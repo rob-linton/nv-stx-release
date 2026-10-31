@@ -1,0 +1,405 @@
+// Engines, tasks and the completion contract (see engine.hpp).
+//
+// SEAM-10 INV-FFI-10: exactly one completion per accepted submit; a rejected submit holds no reference.
+// SEAM-10 INV-FFI-07: success is status 0 and QUIESCED and bytes_out equal to the task length.
+// SEAM-10 INV-FFI-06: region references are released only when a QUIESCED completion is reaped; a completion without
+//   QUIESCED (withheld, or synthesized by a fence without proof) leaves its regions pinned, so they can never be
+//   deregistered and reused while the device might still access them.
+// SEAM-10 INV-FFI-08: a fence over a task whose completion never arrived synthesizes FENCE_UNPROVEN, not success.
+// Work runs at poll/fence time, not inside submit, which models asynchronous completion (plan N4, S11).
+#include "engine.hpp"
+
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <new>
+
+#include "fault.hpp"
+#include "guard.hpp"
+#include "messages.hpp"
+
+namespace nvstx {
+
+bool take_region_ref(Region &r) noexcept {
+  uint32_t v = r.inflight.load(std::memory_order_acquire);
+  for (;;) {
+    if ((v & kRegionFlags) != 0 || (v & ~kRegionFlags) == ~kRegionFlags) return false;
+    if (r.inflight.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return true;
+  }
+}
+
+void drop_region_ref(Region &r) noexcept { r.inflight.fetch_sub(1, std::memory_order_acq_rel); }
+
+bool mark_region_dead_if_idle(Region &r) noexcept {
+  uint32_t expected = 0;
+  return r.inflight.compare_exchange_strong(expected, kRegionDead, std::memory_order_acq_rel);
+}
+
+bool lock_region_if_idle(Region &r) noexcept {
+  uint32_t expected = 0;
+  return r.inflight.compare_exchange_strong(expected, kRegionLocked, std::memory_order_acq_rel);
+}
+
+void unlock_region(Region &r) noexcept { r.inflight.store(0, std::memory_order_release); }
+
+namespace {
+
+nvstx_status_t fail(nvstx_error_detail_t *d, nvstx_status_t st, uint32_t id, const char *text) noexcept {
+  return detail_fill(d, st, NVSTX_VC_SHIM, id, text);
+}
+
+nvstx_status_t from(nvstx_error_detail_t *d, HandleResult r) noexcept {
+  if (r.status == NVSTX_OK) return NVSTX_OK;
+  return detail_fill(d, r.status, NVSTX_VC_SHIM, r.message_id, "handle error");
+}
+
+void signal_locked(Engine &e) noexcept {
+  // The eventfd is readable exactly when at least one completion is ready (plan N4).
+  uint64_t v;
+  if (!e.ready.empty()) {
+    v = 1;
+    if (e.efd >= 0 && ::write(e.efd, &v, sizeof v) < 0) { /* EAGAIN: already signalled */ }
+  } else if (e.efd >= 0) {
+    while (::read(e.efd, &v, sizeof v) > 0) {
+    }
+  }
+}
+
+void record_history_locked(Engine &e, uint64_t correlation) noexcept {
+  e.history[e.history_next] = correlation;
+  e.history_next = (e.history_next + 1) % 64;
+  if (e.history_count < 64) ++e.history_count;
+}
+
+void push_ready_locked(Engine &e, const std::shared_ptr<Task> &t, nvstx_status_t st, uint32_t flags,
+                       uint64_t bytes_out, int64_t vendor_code, uint32_t component) {
+  nvstx_completion_t c;
+  std::memset(&c, 0, sizeof c);
+  c.struct_size = sizeof c;
+  c.struct_version = 1;
+  c.task = t->handle;
+  c.correlation_id = t->correlation_id;
+  c.status = st;
+  c.flags = flags;
+  c.vendor_code = vendor_code;
+  c.vendor_component = component;
+  c.bytes_out = bytes_out;
+  e.ready.push_back(c);      // may throw bad_alloc: the task is then still owned by its previous list
+  try {
+    e.ready_tasks.push_back(t);
+  } catch (...) {
+    e.ready.pop_back();
+    throw;
+  }
+  t->state = TaskState::Ready;
+  record_history_locked(e, t->correlation_id);
+  signal_locked(e);
+}
+
+// Cancels every queued task: CANCELLED + NOT_STARTED + QUIESCED (the device never saw them).
+void cancel_queued_locked(Engine &e) {
+  while (!e.queued.empty()) {
+    std::shared_ptr<Task> t = e.queued.front();
+    push_ready_locked(e, t, NVSTX_E_CANCELLED, NVSTX_CF_CANCELLED_NOT_STARTED, 0, 0, NVSTX_VC_SHIM);
+    e.queued.pop_front();
+  }
+}
+
+// Runs the queued tasks. An exception from a fault point before the copy completes the task as not started and is
+// rethrown to the caller's guard (engine-scope fail-stop for anything but bad_alloc).
+void run_queue_locked(Context &ctx, Engine &e) {
+  while (!e.queued.empty()) {
+    std::shared_ptr<Task> t = e.queued.front();
+    fault::Action a = fault::Action::None;
+    try {
+      a = fault::hit(fault::Point::Execute);
+      fault::throw_if_requested(a);
+    } catch (const std::bad_alloc &) {
+      push_ready_locked(e, t, NVSTX_E_NO_MEMORY, NVSTX_CF_CANCELLED_NOT_STARTED, 0, 0, NVSTX_VC_SHIM);
+      e.queued.pop_front();
+      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "execute: bad_alloc, task not started");
+      throw;
+    } catch (...) {
+      push_ready_locked(e, t, NVSTX_E_INTERNAL_EXCEPTION, NVSTX_CF_CANCELLED_NOT_STARTED, 0, 0, NVSTX_VC_SHIM);
+      e.queued.pop_front();
+      e.failed.store(true, std::memory_order_release);
+      ctx.log.push(kLogError, NVSTX_VC_SHIM, msg::kEngineFailed, "execute: exception, engine fail-stopped");
+      throw;
+    }
+    e.queued.pop_front();
+    if (a == fault::Action::VendorError) {
+      // The simulated device rejected the task before touching memory: QUIESCED, no bytes.
+      push_ready_locked(e, t, NVSTX_E_DEVICE_ERROR, NVSTX_CF_QUIESCED, 0, -1, NVSTX_VC_DOCA);
+      ctx.log.push(kLogWarn, NVSTX_VC_DOCA, msg::kSimulatedVendorError, "simulated vendor error");
+      continue;
+    }
+    backend().dma_copy(t->dst.region->addr + t->dst.offset, t->src.region->addr + t->src.offset, t->src.length);
+    const fault::Action c = fault::hit(fault::Point::Complete);
+    if (c == fault::Action::DropCompletion) {
+      t->state = TaskState::Lost;
+      e.lost.push_back(t);  // stays outstanding until a fence synthesizes FENCE_UNPROVEN
+      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "completion dropped");
+    } else if (c == fault::Action::WithholdQuiesced) {
+      push_ready_locked(e, t, NVSTX_OK, 0, t->src.length, 0, NVSTX_VC_SHIM);
+    } else if (c == fault::Action::Delay) {
+      // Visible from the next poll: build it in `ready`, then move it to `delayed`.
+      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, t->src.length, 0, NVSTX_VC_SHIM);
+      e.delayed.push_back(e.ready.back());
+      e.delayed_tasks.push_back(e.ready_tasks.back());
+      e.ready.pop_back();
+      e.ready_tasks.pop_back();
+      signal_locked(e);
+    } else {
+      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, t->src.length, 0, NVSTX_VC_SHIM);
+    }
+  }
+}
+
+// Releases one reaped task. Region references go back only for QUIESCED completions; otherwise the regions stay
+// pinned (quarantine): the owner can never deregister memory the device might still access.
+void reap_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, uint32_t flags) noexcept {
+  if ((flags & NVSTX_CF_QUIESCED) != 0) {
+    drop_region_ref(*t->src.region);
+    drop_region_ref(*t->dst.region);
+  } else {
+    ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kFenceUnproven, "completion without QUIESCED: regions stay pinned");
+  }
+  t->state = TaskState::Reaped;
+  ctx.tasks.destroy(t->handle);  // the completion's task handle is stale once returned (§3.8)
+  --e.outstanding;
+}
+
+// §2.3 validation of one range; owner tag before bounds, so a mismatched caller learns nothing about the region.
+nvstx_status_t check_range(Context &ctx, const Engine &e, const nvstx_range_t &rg, uint64_t owner, uint32_t need,
+                           RangeRef *out, nvstx_error_detail_t *d) {
+  std::shared_ptr<Region> r;
+  const HandleResult hr = ctx.regions.lookup(rg.region, &r);
+  if (hr.status != NVSTX_OK) return from(d, hr);
+  if (r->dev.get() != e.dev.get()) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "region on another device");
+  // SEAM-10 INV-FFI-18: the op's owner tag must equal every referenced region's tag.
+  if (r->owner_tag.load(std::memory_order_acquire) != owner)
+    return fail(d, NVSTX_E_OWNER_MISMATCH, msg::kOwnerMismatch, "owner tag mismatch");
+  if ((r->access & need) != need) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kAccessDenied, "access not granted");
+  if (rg.length == 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "zero-length range");
+  // SEAM-10 INV-FFI-05: overflow-checked bounds, checked again here although Rust checks first.
+  if (rg.offset > r->len || rg.length > r->len - rg.offset)
+    return fail(d, NVSTX_E_OUT_OF_BOUNDS, msg::kOutOfBounds, "range outside the region");
+  *out = RangeRef{std::move(r), rg.offset, rg.length};
+  return NVSTX_OK;
+}
+
+nvstx_status_t validate_dma(Context &ctx, const Engine &e, const nvstx_op_t *op, RangeRef *src, RangeRef *dst,
+                            nvstx_error_detail_t *d) {
+  if (op == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null op");
+  if (op->hdr.struct_size < sizeof(nvstx_op_t))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kBadStructSize, "struct_size too small");
+  if (op->hdr.required_flags != 0)
+    return fail(d, NVSTX_E_ABI_MISMATCH, msg::kUnknownRequiredFlag, "unknown required flag");
+  if (op->op_kind != NVSTX_OP_DMA_COPY) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
+  if ((op->op_flags & ~NVSTX_OPF_IN_PLACE) != 0)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
+  if (op->key.raw != NVSTX_HANDLE_NULL_RAW || op->peer.raw != NVSTX_HANDLE_NULL_RAW)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "key/peer not used by DMA");
+  for (uint8_t b : op->params.raw)
+    if (b != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "DMA takes no parameters");
+  if (op->n_src == 0 || op->n_dst == 0 || op->src == nullptr || op->dst == nullptr)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "missing ranges");
+  // max_sge is 1 for the null DMA engine; more ranges are refused, never split (INV-FFI-20).
+  if (op->n_src != 1 || op->n_dst != 1)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "more ranges than max_sge");
+  nvstx_status_t st = check_range(ctx, e, op->src[0], op->owner_tag, NVSTX_ACCESS_LOCAL_READ, src, d);
+  if (st != NVSTX_OK) return st;
+  st = check_range(ctx, e, op->dst[0], op->owner_tag, NVSTX_ACCESS_LOCAL_WRITE, dst, d);
+  if (st != NVSTX_OK) return st;
+  if (src->length != dst->length)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "source and destination lengths differ");
+  nvstx_engine_caps_t caps[kEngineKinds];
+  backend().capabilities(e.dev->index, caps);
+  if (src->length > caps[NVSTX_ENGINE_DOCA_DMA - 1].max_task_bytes)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "task larger than max_task_bytes");
+  if (src->region == dst->region && (op->op_flags & NVSTX_OPF_IN_PLACE) == 0) {
+    const bool disjoint = src->offset + src->length <= dst->offset || dst->offset + dst->length <= src->offset;
+    if (!disjoint) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "overlap without IN_PLACE");
+  }
+  return NVSTX_OK;
+}
+
+}  // namespace
+
+nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, const nvstx_op_t *op,
+                             nvstx_handle_t *out_task, nvstx_error_detail_t *d) {
+  if (out_task == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null out_task");
+  RangeRef src, dst;
+  nvstx_status_t st = validate_dma(ctx, *eng, op, &src, &dst, d);
+  if (st != NVSTX_OK) return st;
+  fault::throw_if_requested(fault::hit(fault::Point::Submit));  // before any reference is taken
+
+  std::lock_guard<std::mutex> lock(eng->mu);
+  if (eng->closed) return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "engine closed");
+  if (eng->failed.load(std::memory_order_acquire))
+    return fail(d, NVSTX_E_INTERNAL, msg::kEngineFailed, "engine fail-stopped");
+  if (eng->outstanding >= eng->max_outstanding) return fail(d, NVSTX_E_QUEUE_FULL, msg::kQueueFull, "queue full");
+
+  auto t = std::make_shared<Task>();
+  t->engine = eng;
+  t->op_kind = op->op_kind;
+  t->correlation_id = op->correlation_id;
+  t->src = src;
+  t->dst = dst;
+  const auto refused = [&](const Region &r) -> nvstx_status_t {
+    if ((r.inflight.load(std::memory_order_acquire) & kRegionDead) != 0)
+      return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "region deregistered");
+    return fail(d, NVSTX_E_BUSY, msg::kBusy, "region being relabelled or rekeyed");
+  };
+  if (!take_region_ref(*src.region)) return refused(*src.region);
+  if (!take_region_ref(*dst.region)) {
+    drop_region_ref(*src.region);
+    return refused(*dst.region);
+  }
+  // SEAM-10 INV-FFI-18: re-check the owner tags with the references held. A relabel needs an idle region (it locks
+  // it by compare-and-swap from 0), so from here on the tags cannot change under this task.
+  if (src.region->owner_tag.load(std::memory_order_acquire) != op->owner_tag ||
+      dst.region->owner_tag.load(std::memory_order_acquire) != op->owner_tag) {
+    drop_region_ref(*src.region);
+    drop_region_ref(*dst.region);
+    return fail(d, NVSTX_E_OWNER_MISMATCH, msg::kOwnerMismatch, "owner tag mismatch");
+  }
+  // From here a failure must give the references back: a rejected submit holds no reference (INV-FFI-10).
+  try {
+    const HandleResult hr = ctx.tasks.create(t, &t->handle);
+    if (hr.status != NVSTX_OK) {
+      drop_region_ref(*src.region);
+      drop_region_ref(*dst.region);
+      return from(d, hr);
+    }
+    try {
+      eng->queued.push_back(t);
+    } catch (...) {
+      ctx.tasks.destroy(t->handle);
+      throw;
+    }
+  } catch (...) {
+    drop_region_ref(*src.region);
+    drop_region_ref(*dst.region);
+    throw;
+  }
+  ++eng->outstanding;
+  *out_task = t->handle;
+  return NVSTX_OK;
+}
+
+nvstx_status_t engine_poll(Context &ctx, Engine &eng, nvstx_completion_t *out, uint32_t cap, uint32_t *n_out,
+                           nvstx_error_detail_t *d) {
+  if (n_out == nullptr || (cap > 0 && out == nullptr))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null output");
+  *n_out = 0;
+  std::lock_guard<std::mutex> lock(eng.mu);
+  // Delayed completions (FAULT_INJECTION `delay`) become visible on the poll after the one that produced them.
+  for (size_t i = 0; i < eng.delayed.size(); ++i) {
+    eng.ready.push_back(eng.delayed[i]);
+    eng.ready_tasks.push_back(eng.delayed_tasks[i]);
+  }
+  eng.delayed.clear();
+  eng.delayed_tasks.clear();
+  if (eng.failed.load(std::memory_order_acquire)) cancel_queued_locked(eng);
+  else run_queue_locked(ctx, eng);
+  uint32_t n = 0;
+  while (n < cap && !eng.ready.empty()) {
+    const nvstx_completion_t c = eng.ready.front();
+    std::shared_ptr<Task> t = eng.ready_tasks.front();
+    out[n++] = c;
+    eng.ready.pop_front();
+    eng.ready_tasks.erase(eng.ready_tasks.begin());
+    reap_locked(ctx, eng, t, c.flags);
+  }
+  *n_out = n;
+  signal_locked(eng);
+  return NVSTX_OK;
+}
+
+nvstx_status_t engine_cancel(Context &ctx, nvstx_handle_t task, nvstx_error_detail_t *d) {
+  std::shared_ptr<Task> t;
+  const HandleResult hr = ctx.tasks.lookup(task, &t);
+  if (hr.status != NVSTX_OK) return from(d, hr);
+  std::shared_ptr<Engine> eng = t->engine.lock();
+  if (!eng) return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "engine gone");
+  std::lock_guard<std::mutex> lock(eng->mu);
+  if (t->state == TaskState::Reaped) return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "task completed");
+  if (t->state != TaskState::Queued)
+    return fail(d, NVSTX_E_NOT_CANCELLABLE, msg::kNotCancellable, "task already reached the device");
+  for (auto it = eng->queued.begin(); it != eng->queued.end(); ++it) {
+    if (it->get() == t.get()) {
+      push_ready_locked(*eng, t, NVSTX_E_CANCELLED, NVSTX_CF_CANCELLED_NOT_STARTED, 0, 0, NVSTX_VC_SHIM);
+      eng->queued.erase(it);
+      return NVSTX_OK;
+    }
+  }
+  return fail(d, NVSTX_E_INTERNAL, msg::kNotCancellable, "queued task not found");  // unreachable by construction
+}
+
+nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fence_result_t *out,
+                            nvstx_error_detail_t *d) {
+  if (mode != NVSTX_FENCE_MODE_DRAIN && mode != NVSTX_FENCE_MODE_STOP)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown fence mode");
+  if (out == nullptr || out->hdr.struct_size < sizeof(nvstx_fence_result_t))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kBadStructSize, "fence result too small");
+  std::lock_guard<std::mutex> lock(eng.mu);
+  for (size_t i = 0; i < eng.delayed.size(); ++i) {
+    eng.ready.push_back(eng.delayed[i]);
+    eng.ready_tasks.push_back(eng.delayed_tasks[i]);
+  }
+  eng.delayed.clear();
+  eng.delayed_tasks.clear();
+  if (mode == NVSTX_FENCE_MODE_STOP || eng.failed.load(std::memory_order_acquire)) cancel_queued_locked(eng);
+  else run_queue_locked(ctx, eng);
+  uint32_t synthesized = 0;
+  uint64_t quarantined = 0;
+  while (!eng.lost.empty()) {
+    std::shared_ptr<Task> t = eng.lost.back();
+    // SEAM-10 INV-FFI-08: no proof that the device is done: FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED.
+    push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);
+    eng.lost.pop_back();
+    ++synthesized;
+    quarantined += t->src.length + t->dst.length;
+  }
+  const uint32_t outcome = synthesized > 0 ? NVSTX_FENCE_UNPROVEN : NVSTX_FENCE_FENCED;
+  eng.fence_state = outcome;
+  const uint32_t caller_size = out->hdr.struct_size;
+  std::memset(out, 0, sizeof(nvstx_fence_result_t));
+  out->hdr.struct_size = sizeof(nvstx_fence_result_t) <= caller_size ? sizeof(nvstx_fence_result_t) : caller_size;
+  out->hdr.struct_version = 1;
+  out->outcome = outcome;
+  out->tasks_synthesized = synthesized;
+  out->quarantined_bytes = quarantined;
+  if (synthesized > 0) {
+    ctx.log.push(kLogError, NVSTX_VC_SHIM, msg::kFenceUnproven, "fence without proof: regions quarantined");
+    return detail_fill(d, NVSTX_E_FENCE_UNPROVEN, NVSTX_VC_SHIM, msg::kFenceUnproven, "fence unproven");
+  }
+  return NVSTX_OK;
+}
+
+nvstx_status_t engine_close(Context &ctx, nvstx_handle_t h, nvstx_error_detail_t *d) {
+  std::shared_ptr<Engine> eng;
+  const HandleResult hr = ctx.engines.lookup(h, &eng);
+  if (hr.status != NVSTX_OK) return from(d, hr);
+  {
+    std::lock_guard<std::mutex> lock(eng->mu);
+    if (eng->closed) return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "engine closed");
+    if (eng->outstanding != 0) {
+      ctx.log.push(kLogInfo, NVSTX_VC_SHIM, msg::kBusy, "engine_close refused: tasks outstanding");
+      return fail(d, NVSTX_E_BUSY, msg::kBusy, "tasks outstanding");
+    }
+    eng->closed = true;
+    if (eng->efd >= 0) ::close(eng->efd);
+    eng->efd = -1;
+  }
+  ctx.engines.destroy(h);
+  {
+    std::lock_guard<std::mutex> lock(eng->dev->mu);
+    --eng->dev->engines;
+  }
+  return NVSTX_OK;
+}
+
+}  // namespace nvstx

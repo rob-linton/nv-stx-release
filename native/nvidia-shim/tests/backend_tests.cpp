@@ -1,0 +1,716 @@
+// Part B1 behaviour tests (plan §3): devices, regions, DMA engine, completion contract, cancel, fences, event_fd,
+// log ring, debug snapshot, fault injection, and the 4-thread engine race under TSan. Every negative case is paired
+// with the positive one on the same path. A run with zero cases exits 2 (NO DATA). Results are SIMULATED.
+// CT IDs: CT-FFI-06/-07 (validation), CT-FFI-08 (BUSY destroy), CT-FFI-09 (one completion, QUIESCED), CT-FFI-12
+// (null half), CT-FFI-15 (sanitizer suite), CT-FFI-04 (fault injection, FI build).
+#include <poll.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "api_internal.hpp"
+#include "fault.hpp"
+#include "guard.hpp"
+#include "messages.hpp"
+#include "nvstx_nvidia_shim.h"
+
+namespace {
+
+int g_cases = 0, g_failures = 0;
+#define CHECK(cond)                                              \
+  do {                                                           \
+    ++g_cases;                                                   \
+    if (!(cond)) {                                               \
+      ++g_failures;                                              \
+      std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); \
+    }                                                            \
+  } while (0)
+
+nvstx_api_v1_t T;
+
+nvstx_ctx_config_t config(uint32_t flags = 0) {
+  nvstx_ctx_config_t c;
+  std::memset(&c, 0, sizeof c);
+  c.hdr.struct_size = sizeof c;
+  c.hdr.struct_version = 1;
+  c.flags = flags;
+  c.max_devices = 4;
+  c.max_regions = 64;
+  c.max_engines = 8;
+  c.max_keys = 4;
+  c.max_peers = 4;
+  c.log_ring_entries = 8;
+  return c;
+}
+
+nvstx_name_t name(const char *s) {
+  nvstx_name_t n;
+  std::memset(&n, 0, sizeof n);
+  std::strncpy(n.name, s, sizeof n.name - 1);
+  return n;
+}
+
+nvstx_engine_config_t ecfg(uint32_t depth) {
+  nvstx_engine_config_t e;
+  std::memset(&e, 0, sizeof e);
+  e.hdr.struct_size = sizeof e;
+  e.hdr.struct_version = 1;
+  e.max_outstanding = depth;
+  e.completion_ring = depth;
+  return e;
+}
+
+struct Fixture {
+  nvstx_handle_t ctx{}, dev{}, eng{};
+  bool ok = false;
+  explicit Fixture(uint32_t depth = 16, uint32_t ctx_flags = 0) {
+    nvstx_ctx_config_t c = config(ctx_flags);
+    nvstx_name_t n = name("nvstx_null0");
+    ok = T.ctx_create(&c, &ctx, nullptr) == NVSTX_OK && T.dev_open(ctx, &n, 0, &dev, nullptr) == NVSTX_OK;
+    nvstx_engine_config_t e = ecfg(depth);
+    ok = ok && T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_OK;
+  }
+  ~Fixture() {
+    // Drain anything left, then tear down in order; each step is checked by the tests that care.
+    nvstx_fence_result_t fr{};
+    fr.hdr.struct_size = sizeof fr;
+    nvstx_completion_t c[64];
+    uint32_t n = 0;
+    if (eng.raw) {
+      T.engine_fence(eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr);
+      while (T.poll(eng, c, 64, &n, nullptr) == NVSTX_OK && n > 0) {
+      }
+      T.engine_close(eng, nullptr);
+    }
+    for (auto r : regions) T.region_deregister(r, nullptr);
+    if (dev.raw) T.dev_close(dev, nullptr);
+    if (ctx.raw) T.ctx_destroy(ctx, nullptr);
+  }
+  std::vector<nvstx_handle_t> regions;
+  nvstx_handle_t reg(void *p, uint64_t len, uint32_t access, uint64_t owner) {
+    nvstx_handle_t h{};
+    if (T.region_register(dev, p, len, access, owner, &h, nullptr) == NVSTX_OK) regions.push_back(h);
+    return h;
+  }
+  void forget(nvstx_handle_t h) {
+    for (auto it = regions.begin(); it != regions.end(); ++it)
+      if (it->raw == h.raw) {
+        regions.erase(it);
+        return;
+      }
+  }
+};
+
+constexpr uint32_t RW = NVSTX_ACCESS_LOCAL_READ | NVSTX_ACCESS_LOCAL_WRITE;
+
+nvstx_op_t dma(const nvstx_range_t *src, const nvstx_range_t *dst, uint64_t owner, uint64_t corr = 0) {
+  nvstx_op_t op;
+  std::memset(&op, 0, sizeof op);
+  op.hdr.struct_size = sizeof op;
+  op.hdr.struct_version = 1;
+  op.op_kind = NVSTX_OP_DMA_COPY;
+  op.correlation_id = corr;
+  op.owner_tag = owner;
+  op.src = src;
+  op.dst = dst;
+  op.n_src = 1;
+  op.n_dst = 1;
+  return op;
+}
+
+nvstx_error_detail_t det() {
+  nvstx_error_detail_t d;
+  std::memset(&d, 0, sizeof d);
+  d.struct_size = sizeof d;
+  return d;
+}
+
+uint32_t drain(nvstx_handle_t eng, std::vector<nvstx_completion_t> *all) {
+  nvstx_completion_t c[32];
+  uint32_t n = 0, total = 0;
+  while (T.poll(eng, c, 32, &n, nullptr) == NVSTX_OK && n > 0) {
+    for (uint32_t i = 0; i < n; ++i) all->push_back(c[i]);
+    total += n;
+  }
+  return total;
+}
+
+// ---------------------------------------------------------------- discovery
+void test_discovery() {
+  nvstx_ctx_config_t c = config();
+  nvstx_handle_t ctx{};
+  CHECK(T.ctx_create(&c, &ctx, nullptr) == NVSTX_OK);
+  nvstx_dev_info_t info[2];
+  uint32_t n = 99;
+  // Empty allowlist discovers nothing (fail closed); the allowed name discovers the device (paired).
+  CHECK(T.dev_enumerate(ctx, nullptr, 0, info, 2, &n, nullptr) == NVSTX_OK && n == 0);
+  nvstx_name_t allow[2] = {name("mlx5_9"), name("nvstx_null0")};
+  CHECK(T.dev_enumerate(ctx, allow, 2, info, 2, &n, nullptr) == NVSTX_OK && n == 1);
+  CHECK(std::strcmp(info[0].name, "nvstx_null0") == 0 && info[0].fw_version[0] == '\0' && info[0].psid[0] == '\0');
+  nvstx_error_detail_t d = det();
+  CHECK(T.dev_enumerate(ctx, allow, 2, info, 0, &n, &d) == NVSTX_E_LIMIT_EXCEEDED && n == 1);
+  nvstx_name_t bad;
+  std::memset(&bad, 'x', sizeof bad);  // not NUL-terminated
+  CHECK(T.dev_enumerate(ctx, &bad, 1, info, 2, &n, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+
+  nvstx_handle_t dev{}, dev2{};
+  nvstx_name_t missing = name("mlx5_9"), ok = name("nvstx_null0");
+  CHECK(T.dev_open(ctx, &missing, 0, &dev, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  CHECK(T.dev_open(ctx, &ok, 1, &dev, nullptr) == NVSTX_E_INVALID_ARGUMENT);  // unknown flags
+  CHECK(T.dev_open(ctx, &ok, 0, &dev, nullptr) == NVSTX_OK);
+  CHECK(T.dev_open(ctx, &ok, 0, &dev2, nullptr) == NVSTX_E_BUSY);  // one open handle per device
+
+  nvstx_engine_caps_t caps[8];
+  CHECK(T.dev_capabilities(dev, caps, 7, &n, nullptr) == NVSTX_E_LIMIT_EXCEEDED && n == 8);
+  CHECK(T.dev_capabilities(dev, caps, 8, &n, nullptr) == NVSTX_OK && n == 8);
+  CHECK(caps[NVSTX_ENGINE_DOCA_DMA - 1].support == NVSTX_SUPPORT_SIMULATED);
+  // Not implemented engines say so; nothing claims SIMULATED or PRESENT without an implementation.
+  CHECK(caps[NVSTX_ENGINE_DOCA_EC - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  CHECK(caps[NVSTX_ENGINE_DOCA_AES_GCM - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  CHECK(caps[NVSTX_ENGINE_NIXL - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  CHECK(caps[NVSTX_ENGINE_CUOBJ_SERVER - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  nvstx_counter_t ctr[4];
+  CHECK(T.dev_counters(dev, ctr, 4, &n, nullptr) == NVSTX_OK && n == 0);  // absent, not zero
+
+  nvstx_engine_config_t e = ecfg(16);
+  nvstx_handle_t eng{};
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_EC, &e, &eng, nullptr) == NVSTX_E_UNSUPPORTED);
+  CHECK(T.engine_open(dev, 0, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e.backend_id = 1;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = ecfg(16);
+  e.completion_ring = 8;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = ecfg(100000);  // clamped to the capability (256)
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_OK);
+
+  // Destroy preconditions: BUSY while an engine is open, and nothing changed; then success (paired).
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_E_BUSY);
+  CHECK(T.ctx_destroy(ctx, nullptr) == NVSTX_E_BUSY);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(T.ctx_destroy(ctx, nullptr) == NVSTX_OK);
+}
+
+// ---------------------------------------------------------------- validation, copy, completion contract
+void test_dma_validation_and_copy() {
+  Fixture f;
+  CHECK(f.ok);
+  static uint8_t a[4096], b[4096];
+  for (int i = 0; i < 4096; ++i) a[i] = static_cast<uint8_t>(i * 7);
+  std::memset(b, 0, sizeof b);
+  nvstx_handle_t ra = f.reg(a, sizeof a, RW, 42), rb = f.reg(b, sizeof b, RW, 42);
+  nvstx_handle_t ro = f.reg(b, sizeof b, NVSTX_ACCESS_LOCAL_READ, 42), other = f.reg(a, sizeof a, RW, 43);
+  CHECK(ra.raw && rb.raw && ro.raw && other.raw);
+  nvstx_handle_t task{};
+  nvstx_error_detail_t d = det();
+
+  // Bounds: exactly the end accepted; one past rejected; u64 overflow rejected.
+  nvstx_range_t s{ra, 4000, 96}, t{rb, 4000, 96};
+  nvstx_op_t op = dma(&s, &t, 42, 1);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_OK);
+  nvstx_range_t s2{ra, 4000, 97};
+  op = dma(&s2, &t, 42);
+  CHECK(T.submit(f.eng, &op, &task, &d) == NVSTX_E_OUT_OF_BOUNDS && d.message_id == nvstx::msg::kOutOfBounds);
+  nvstx_range_t s3{ra, UINT64_MAX, 2};
+  op = dma(&s3, &t, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_OUT_OF_BOUNDS);
+  // Owner tag (INV-FFI-18): mismatch refused; owner checked before bounds (an over-long range on a foreign region
+  // reports OWNER_MISMATCH, so a foreign caller learns nothing about the region's size).
+  nvstx_range_t so{other, 0, 64}, to{rb, 0, 64};
+  op = dma(&so, &to, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_OWNER_MISMATCH);
+  nvstx_range_t so2{other, 0, 999999};
+  op = dma(&so2, &to, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_OWNER_MISMATCH);
+  // Access: destination without LOCAL_WRITE refused.
+  nvstx_range_t sa{ra, 0, 64}, ta{ro, 0, 64};
+  op = dma(&sa, &ta, 42);
+  CHECK(T.submit(f.eng, &op, &task, &d) == NVSTX_E_INVALID_ARGUMENT && d.message_id == nvstx::msg::kAccessDenied);
+  // Lengths differ, zero length, more than max_sge, unknown op flag, wrong op kind, nonzero params, key set.
+  nvstx_range_t sl{ra, 0, 64}, tl{rb, 0, 65};
+  op = dma(&sl, &tl, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  nvstx_range_t sz{ra, 0, 0};
+  op = dma(&sz, &sz, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  nvstx_range_t two[2] = {{ra, 0, 8}, {ra, 8, 8}};
+  op = dma(two, two, 42);
+  op.n_src = 2;
+  op.n_dst = 2;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_LIMIT_EXCEEDED);
+  nvstx_range_t s4{ra, 0, 64}, t4{rb, 0, 64};
+  op = dma(&s4, &t4, 42);
+  op.op_flags = 0x80;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  op = dma(&s4, &t4, 42);
+  op.op_kind = NVSTX_OP_EC_ENCODE;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  op = dma(&s4, &t4, 42);
+  op.params.raw[100] = 1;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  op = dma(&s4, &t4, 42);
+  op.hdr.required_flags = 1;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_ABI_MISMATCH);
+  // Overlap in one region without IN_PLACE refused; with IN_PLACE accepted (paired).
+  nvstx_range_t ov1{ra, 0, 64}, ov2{ra, 32, 64};
+  op = dma(&ov1, &ov2, 42);
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  op.op_flags = NVSTX_OPF_IN_PLACE;
+  CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_OK);
+
+  // Completions: exactly one per accepted submit (2 accepted above), status 0 + QUIESCED + bytes_out == length.
+  std::vector<nvstx_completion_t> all;
+  CHECK(drain(f.eng, &all) == 2);
+  bool all_ok = all.size() == 2;
+  for (const auto &c : all)
+    all_ok = all_ok && c.status == NVSTX_OK && (c.flags & NVSTX_CF_QUIESCED) && c.bytes_out == (c.correlation_id == 1 ? 96u : 64u);
+  CHECK(all_ok);
+  CHECK(std::memcmp(a + 4000, b + 4000, 96) == 0);  // the copy really happened
+  CHECK(all[0].task.raw != 0);
+  CHECK(T.cancel(all[0].task, nullptr) == NVSTX_E_STALE_HANDLE);  // stale once returned
+}
+
+// ---------------------------------------------------------------- BUSY, QUEUE_FULL, cancel, fence, event_fd
+void test_lifecycle() {
+  Fixture f(2);
+  CHECK(f.ok);
+  static uint8_t a[256], b[256];
+  nvstx_handle_t ra = f.reg(a, sizeof a, RW, 7), rb = f.reg(b, sizeof b, RW, 7);
+  nvstx_range_t s{ra, 0, 16}, t{rb, 0, 16};
+  nvstx_op_t op = dma(&s, &t, 7, 11);
+  nvstx_handle_t t1{}, t2{}, t3{};
+  CHECK(T.submit(f.eng, &op, &t1, nullptr) == NVSTX_OK);
+  op.correlation_id = 12;
+  CHECK(T.submit(f.eng, &op, &t2, nullptr) == NVSTX_OK);
+  CHECK(T.submit(f.eng, &op, &t3, nullptr) == NVSTX_E_QUEUE_FULL);  // depth 2
+
+  // event_fd: not readable before work completes.
+  int32_t fd = -1;
+  CHECK(T.event_fd(f.eng, &fd, nullptr) == NVSTX_OK && fd >= 0);
+  pollfd pfd{fd, POLLIN, 0};
+  CHECK(::poll(&pfd, 1, 0) == 0);
+
+  // Destroy while busy: BUSY and nothing changed.
+  nvstx_error_detail_t d = det();
+  CHECK(T.region_deregister(ra, &d) == NVSTX_E_BUSY && d.message_id == nvstx::msg::kBusy);
+  CHECK(T.engine_close(f.eng, nullptr) == NVSTX_E_BUSY);
+  CHECK(T.region_rekey(ra, nullptr) == NVSTX_E_BUSY);
+  CHECK(T.region_relabel(ra, 8, nullptr) == NVSTX_E_BUSY);
+
+  // Cancel a queued task: CANCELLED + NOT_STARTED + QUIESCED; after it ran: NOT_CANCELLABLE.
+  CHECK(T.cancel(t1, nullptr) == NVSTX_OK);
+  nvstx_fence_result_t fr{};
+  fr.hdr.struct_size = sizeof fr;
+  CHECK(T.engine_fence(f.eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_OK && fr.outcome == NVSTX_FENCE_FENCED);
+  CHECK(T.cancel(t2, nullptr) == NVSTX_E_NOT_CANCELLABLE);
+  CHECK(::poll(&pfd, 1, 0) == 1);  // readable: completions pending
+  std::vector<nvstx_completion_t> all;
+  CHECK(drain(f.eng, &all) == 2);
+  CHECK(::poll(&pfd, 1, 0) == 0);  // drained
+  bool seen_cancel = false, seen_ok = false;
+  for (const auto &c : all) {
+    if (c.correlation_id == 11)
+      seen_cancel = c.status == NVSTX_E_CANCELLED && (c.flags & NVSTX_CF_NOT_STARTED) && (c.flags & NVSTX_CF_QUIESCED);
+    if (c.correlation_id == 12) seen_ok = c.status == NVSTX_OK && (c.flags & NVSTX_CF_QUIESCED) && c.bytes_out == 16;
+  }
+  CHECK(seen_cancel && seen_ok);
+  // After reaping: queue has room again, and the destroy preconditions hold (paired positives).
+  CHECK(T.submit(f.eng, &op, &t3, nullptr) == NVSTX_OK);
+  CHECK(T.engine_fence(f.eng, NVSTX_FENCE_MODE_STOP, &fr, nullptr) == NVSTX_OK);
+  all.clear();
+  CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_E_CANCELLED);  // STOP cancels the queue
+  CHECK(T.region_rekey(ra, nullptr) == NVSTX_OK);
+  CHECK(T.region_relabel(ra, 8, nullptr) == NVSTX_OK);
+  op.owner_tag = 7;
+  CHECK(T.submit(f.eng, &op, &t3, nullptr) == NVSTX_E_OWNER_MISMATCH);  // relabel took effect
+  CHECK(T.region_deregister(ra, nullptr) == NVSTX_OK);
+  f.forget(ra);
+  CHECK(T.region_deregister(ra, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(T.engine_fence(f.eng, 9, &fr, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+}
+
+// ---------------------------------------------------------------- log ring and debug snapshot
+void test_log_and_snapshot() {
+  for (uint32_t mode : {0u, static_cast<uint32_t>(NVSTX_CTX_DEVELOPMENT_MODE)}) {
+    Fixture f(4, mode);
+    CHECK(f.ok);
+    static uint8_t a[128];
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 5);
+    nvstx_range_t s{ra, 0, 8}, t{ra, 64, 8};
+    nvstx_op_t op = dma(&s, &t, 5, 77);
+    nvstx_handle_t task{};
+    CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_OK);
+    std::vector<nvstx_completion_t> all;
+    CHECK(drain(f.eng, &all) == 1);
+    // Log ring: 9 refusals (dev_close is BUSY while the engine is open) into an 8-entry ring keep the newest 8,
+    // with a seq gap of one.
+    for (int i = 0; i < 9; ++i) CHECK(T.dev_close(f.dev, nullptr) == NVSTX_E_BUSY);
+    nvstx_log_record_t recs[16];
+    uint32_t n = 0;
+    CHECK(T.log_drain(f.ctx, recs, 16, &n, nullptr) == NVSTX_OK && n == 8);
+    CHECK(n == 8 && recs[0].seq > 1 && recs[7].seq == recs[0].seq + 7);
+    CHECK(T.log_drain(f.ctx, recs, 16, &n, nullptr) == NVSTX_OK && n == 0);
+    std::vector<nvstx_completion_t> rest;
+    drain(f.eng, &rest);
+
+    uint32_t len = 0;
+    nvstx_error_detail_t d = det();
+    uint8_t small[16];
+    CHECK(T.debug_snapshot(f.ctx, small, sizeof small, &len, &d) == NVSTX_E_LIMIT_EXCEEDED && len > 32);
+    std::vector<uint8_t> buf(len);
+    const bool got = T.debug_snapshot(f.ctx, buf.data(), len, &len, nullptr) == NVSTX_OK;
+    CHECK(got);
+    // A failed earlier step must show as FAIL lines, never as a crash while parsing a short buffer.
+    CHECK(buf.size() >= 32 + 3 * 48 + 528);
+    if (!got || buf.size() < 32 + 3 * 48 + 528) continue;
+    CHECK(std::memcmp(buf.data(), "NVDS", 4) == 0);
+    uint32_t entries, engines, total;
+    std::memcpy(&entries, buf.data() + 8, 4);
+    std::memcpy(&engines, buf.data() + 12, 4);
+    std::memcpy(&total, buf.data() + 16, 4);
+    CHECK(engines == 1 && entries == 3 && total == len && total == 32 + entries * 48 + engines * 528);
+    uint16_t flags;
+    std::memcpy(&flags, buf.data() + 6, 2);
+    // Region entry (second entry): address field only in DEVELOPMENT_MODE.
+    uint64_t addr;
+    std::memcpy(&addr, buf.data() + 32 + 48 + 32, 8);
+    if (mode) CHECK((flags & 1) == 1 && addr == reinterpret_cast<uint64_t>(a));
+    else CHECK(flags == 0 && addr == 0);
+    // The engine's correlation history holds the reaped task's id.
+    uint64_t first;
+    std::memcpy(&first, buf.data() + 32 + entries * 48 + 16, 8);
+    CHECK(first == 77);
+  }
+}
+
+// ---------------------------------------------------------------- the 4-thread engine race (TSan build)
+void run_race(int threads, int ops) {
+  Fixture f(64);
+  CHECK(f.ok);
+  static uint8_t a[1 << 16], b[1 << 16];
+  nvstx_handle_t ra = f.reg(a, sizeof a, RW, 9), rb = f.reg(b, sizeof b, RW, 9);
+  std::atomic<uint64_t> accepted{0}, completed{0}, bad{0};
+  std::atomic<uint64_t> next_corr{1};
+  std::vector<std::thread> ts;
+  for (int k = 0; k < threads; ++k) {
+    ts.emplace_back([&, k]() {
+      std::mt19937 rng(static_cast<unsigned>(k + 1));
+      std::vector<nvstx_handle_t> mine;
+      nvstx_completion_t c[16];
+      for (int i = 0; i < ops / threads; ++i) {
+        const unsigned r = static_cast<unsigned>(rng() % 10);
+        if (r < 5) {
+          const uint64_t off = (rng() % 1000) * 64;
+          nvstx_range_t s{ra, off, 64}, t{rb, off, 64};
+          nvstx_op_t op = dma(&s, &t, 9, next_corr.fetch_add(1));
+          nvstx_handle_t h{};
+          const nvstx_status_t st = T.submit(f.eng, &op, &h, nullptr);
+          if (st == NVSTX_OK) {
+            accepted.fetch_add(1);
+            mine.push_back(h);
+          } else if (st != NVSTX_E_QUEUE_FULL) {
+            bad.fetch_add(1);
+          }
+        } else if (r < 8) {
+          uint32_t n = 0;
+          if (T.poll(f.eng, c, 16, &n, nullptr) != NVSTX_OK) bad.fetch_add(1);
+          for (uint32_t j = 0; j < n; ++j) {
+            completed.fetch_add(1);
+            if (!(c[j].flags & NVSTX_CF_QUIESCED)) bad.fetch_add(1);
+          }
+        } else if (r < 9) {
+          if (!mine.empty()) {
+            const nvstx_status_t st = T.cancel(mine.back(), nullptr);
+            if (st != NVSTX_OK && st != NVSTX_E_NOT_CANCELLABLE && st != NVSTX_E_STALE_HANDLE) bad.fetch_add(1);
+            mine.pop_back();
+          }
+        } else {
+          nvstx_fence_result_t fr{};
+          fr.hdr.struct_size = sizeof fr;
+          if (T.engine_fence(f.eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) != NVSTX_OK) bad.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto &t : ts) t.join();
+  std::vector<nvstx_completion_t> rest;
+  nvstx_fence_result_t fr{};
+  fr.hdr.struct_size = sizeof fr;
+  CHECK(T.engine_fence(f.eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_OK);
+  completed += drain(f.eng, &rest);
+  CHECK(bad.load() == 0);
+  CHECK(accepted.load() > 0);
+  CHECK(completed.load() == accepted.load());  // exactly one completion per accepted submit (INV-FFI-10)
+  // Every reference released: the regions deregister (INV-FFI-06), and the engine closes.
+  CHECK(T.region_deregister(ra, nullptr) == NVSTX_OK);
+  CHECK(T.region_deregister(rb, nullptr) == NVSTX_OK);
+  f.forget(ra);
+  f.forget(rb);
+}
+
+void test_engine_race() {
+  run_race(1, 4000);   // paired: single-threaded
+  run_race(4, 20000);  // 4 threads, 20 000 operations
+}
+
+// Relabel against submit (INV-FFI-17/-18): a relabel succeeds only on an idle region, and while any submit holds a
+// reference the tag cannot change; every status stays in the allowed set and the regions end idle.
+void test_relabel_vs_submit() {
+  Fixture f(64);
+  CHECK(f.ok);
+  static uint8_t a[4096], b[4096];
+  nvstx_handle_t ra = f.reg(a, sizeof a, RW, 1), rb = f.reg(b, sizeof b, RW, 1);
+  std::atomic<bool> stop{false};
+  std::atomic<int> bad{0}, accepted{0}, relabelled{0};
+  std::thread relabeller([&]() {
+    uint64_t tag = 1;
+    while (!stop.load()) {
+      const uint64_t next = tag == 1 ? 2 : 1;
+      const nvstx_status_t s1 = T.region_relabel(ra, next, nullptr);
+      const nvstx_status_t s2 = T.region_relabel(rb, next, nullptr);
+      if ((s1 != NVSTX_OK && s1 != NVSTX_E_BUSY) || (s2 != NVSTX_OK && s2 != NVSTX_E_BUSY)) bad.fetch_add(1);
+      if (s1 == NVSTX_OK && s2 == NVSTX_OK) {
+        tag = next;
+        relabelled.fetch_add(1);
+      } else {  // put both back in step
+        T.region_relabel(ra, tag, nullptr);
+        T.region_relabel(rb, tag, nullptr);
+      }
+    }
+  });
+  nvstx_completion_t c[16];
+  for (int i = 0; i < 5000; ++i) {
+    nvstx_range_t s{ra, 0, 64}, t{rb, 0, 64};
+    nvstx_op_t op = dma(&s, &t, 1);
+    nvstx_handle_t h{};
+    const nvstx_status_t st = T.submit(f.eng, &op, &h, nullptr);
+    if (st == NVSTX_OK) accepted.fetch_add(1);
+    else if (st != NVSTX_E_OWNER_MISMATCH && st != NVSTX_E_BUSY && st != NVSTX_E_QUEUE_FULL) bad.fetch_add(1);
+    uint32_t n = 0;
+    if (T.poll(f.eng, c, 16, &n, nullptr) != NVSTX_OK) bad.fetch_add(1);
+  }
+  stop.store(true);
+  relabeller.join();
+  std::vector<nvstx_completion_t> rest;
+  drain(f.eng, &rest);
+  CHECK(bad.load() == 0);
+  CHECK(accepted.load() > 0 && relabelled.load() > 0);  // both sides really ran
+  CHECK(T.region_deregister(ra, nullptr) == NVSTX_OK && T.region_deregister(rb, nullptr) == NVSTX_OK);
+  f.forget(ra);
+  f.forget(rb);
+}
+
+// ---------------------------------------------------------------- fault injection
+void test_fault_plan_ignored_without_fi() {
+  if (nvstx::fault::compiled_in()) return;
+  ::setenv("NVSTX_FAULT_PLAN", "submit=throw_runtime", 1);
+  {
+    Fixture f;
+    CHECK(f.ok);
+    static uint8_t a[64];
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 1);
+    nvstx_range_t s{ra, 0, 8}, t{ra, 32, 8};
+    nvstx_op_t op = dma(&s, &t, 1);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);  // the plan has no effect in a non-FI build
+    nvstx_build_info_t bi;
+    std::memset(&bi, 0, sizeof bi);
+    bi.hdr.struct_size = sizeof bi;
+    CHECK(T.build_info(&bi, nullptr) == NVSTX_OK && (bi.build_flags & NVSTX_BUILD_FAULT_INJECTION) == 0);
+  }
+  ::unsetenv("NVSTX_FAULT_PLAN");
+}
+
+#ifdef NVSTX_FAULT_INJECTION
+struct FiCase {
+  const char *plan;
+};
+
+void test_fault_injection() {
+  nvstx_build_info_t bi;
+  std::memset(&bi, 0, sizeof bi);
+  bi.hdr.struct_size = sizeof bi;
+  CHECK(T.build_info(&bi, nullptr) == NVSTX_OK && (bi.build_flags & NVSTX_BUILD_FAULT_INJECTION) != 0);
+  // An invalid plan fails ctx_create closed; a valid one is accepted (paired).
+  ::setenv("NVSTX_FAULT_PLAN", "submit=explode", 1);
+  nvstx_ctx_config_t c = config();
+  nvstx_handle_t ctx{};
+  CHECK(T.ctx_create(&c, &ctx, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  ::unsetenv("NVSTX_FAULT_PLAN");
+
+  static uint8_t a[256], b[256];
+  // Each throw type at submit: bounded status, no task accepted, no reference held; the engine is fail-stopped for
+  // runtime/other but not for bad_alloc (paired: a second engine on the same device keeps working).
+  struct {
+    const char *plan;
+    nvstx_status_t st;
+    bool engine_failed;
+  } throws[] = {{"submit=throw_runtime@1", NVSTX_E_INTERNAL_EXCEPTION, true},
+                {"submit=throw_other@1", NVSTX_E_INTERNAL_EXCEPTION, true},
+                {"submit=throw_bad_alloc@1", NVSTX_E_NO_MEMORY, false}};
+  for (const auto &tc : throws) {
+    ::setenv("NVSTX_FAULT_PLAN", tc.plan, 1);
+    Fixture f;
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    CHECK(f.ok);
+    nvstx_engine_config_t e = ecfg(4);
+    nvstx_handle_t eng2{};
+    CHECK(T.engine_open(f.dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng2, nullptr) == NVSTX_OK);
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 3), rb = f.reg(b, sizeof b, RW, 3);
+    nvstx_range_t s{ra, 0, 16}, t{rb, 0, 16};
+    nvstx_op_t op = dma(&s, &t, 3);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == tc.st);
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == (tc.engine_failed ? NVSTX_E_INTERNAL : NVSTX_OK));
+    CHECK(T.submit(eng2, &op, &h, nullptr) == NVSTX_OK);  // the other engine is unaffected
+    nvstx_fence_result_t fr{};
+    fr.hdr.struct_size = sizeof fr;
+    CHECK(T.engine_fence(eng2, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_OK);
+    std::vector<nvstx_completion_t> all;
+    drain(eng2, &all);
+    drain(f.eng, &all);
+    CHECK(T.engine_close(eng2, nullptr) == NVSTX_OK);
+    CHECK(T.engine_close(f.eng, nullptr) == NVSTX_OK);  // teardown works on a fail-stopped engine
+    f.eng.raw = 0;
+  }
+
+  // execute=throw_runtime: the task completes not-started (one completion), the engine fail-stops, queued tasks are
+  // cancelled, and the regions are released (deregister succeeds).
+  {
+    ::setenv("NVSTX_FAULT_PLAN", "execute=throw_runtime@1", 1);
+    Fixture f;
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 3), rb = f.reg(b, sizeof b, RW, 3);
+    nvstx_range_t s{ra, 0, 16}, t{rb, 0, 16};
+    nvstx_op_t op = dma(&s, &t, 3);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
+    nvstx_completion_t comp[4];
+    uint32_t n = 0;
+    CHECK(T.poll(f.eng, comp, 4, &n, nullptr) == NVSTX_E_INTERNAL_EXCEPTION);
+    std::vector<nvstx_completion_t> all;
+    CHECK(drain(f.eng, &all) == 2);
+    CHECK(all.size() == 2 && all[0].status == NVSTX_E_INTERNAL_EXCEPTION && (all[0].flags & NVSTX_CF_NOT_STARTED) &&
+          all[1].status == NVSTX_E_CANCELLED);
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_E_INTERNAL);
+    CHECK(T.region_deregister(ra, nullptr) == NVSTX_OK && T.region_deregister(rb, nullptr) == NVSTX_OK);
+    f.forget(ra);
+    f.forget(rb);
+  }
+
+  // vendor_error: DEVICE_ERROR, QUIESCED, no bytes; regions released.
+  {
+    ::setenv("NVSTX_FAULT_PLAN", "execute=vendor_error@1", 1);
+    Fixture f;
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 3);
+    nvstx_range_t s{ra, 0, 16}, t{ra, 64, 16};
+    nvstx_op_t op = dma(&s, &t, 3);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
+    std::vector<nvstx_completion_t> all;
+    CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_E_DEVICE_ERROR && (all[0].flags & NVSTX_CF_QUIESCED) &&
+          all[0].bytes_out == 0 && all[0].vendor_component == NVSTX_VC_DOCA);
+  }
+
+  // withhold_quiesced and drop_completion: never success-with-release. The regions stay pinned (deregister BUSY),
+  // and a fence over a dropped completion synthesizes FENCE_UNPROVEN without QUIESCED (INV-FFI-08).
+  for (const char *plan : {"complete=withhold_quiesced@1", "complete=drop_completion@1"}) {
+    ::setenv("NVSTX_FAULT_PLAN", plan, 1);
+    Fixture f;
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 3);
+    nvstx_range_t s{ra, 0, 16}, t{ra, 64, 16};
+    nvstx_op_t op = dma(&s, &t, 3);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
+    std::vector<nvstx_completion_t> all;
+    const bool dropped = std::strstr(plan, "drop") != nullptr;
+    CHECK(drain(f.eng, &all) == (dropped ? 0u : 1u));
+    nvstx_fence_result_t fr{};
+    fr.hdr.struct_size = sizeof fr;
+    const nvstx_status_t fst = T.engine_fence(f.eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr);
+    if (dropped) {
+      CHECK(fst == NVSTX_E_FENCE_UNPROVEN && fr.outcome == NVSTX_FENCE_UNPROVEN && fr.tasks_synthesized == 1 &&
+            fr.quarantined_bytes == 32);
+      CHECK(drain(f.eng, &all) == 1 && all[0].status == NVSTX_E_FENCE_UNPROVEN &&
+            (all[0].flags & NVSTX_CF_SYNTHESIZED) && !(all[0].flags & NVSTX_CF_QUIESCED));
+    } else {
+      CHECK(fst == NVSTX_OK && all.size() == 1 && all[0].status == NVSTX_OK && !(all[0].flags & NVSTX_CF_QUIESCED));
+    }
+    CHECK(T.region_deregister(ra, nullptr) == NVSTX_E_BUSY);  // pinned: quarantine
+    f.forget(ra);                                              // stays registered; the process restarts in production
+    CHECK(T.engine_close(f.eng, nullptr) == NVSTX_OK);
+    f.eng.raw = 0;
+    CHECK(T.dev_close(f.dev, nullptr) == NVSTX_E_BUSY);        // the pinned region keeps the device open
+    // Test-only cleanup: the context table is process-wide, so restart the shim state for the next case.
+    f.dev.raw = 0;
+    f.ctx.raw = 0;
+    nvstx::test_reset_process_state();
+  }
+
+  // delay: the completion appears on the poll after the one that produced it.
+  {
+    ::setenv("NVSTX_FAULT_PLAN", "complete=delay@1", 1);
+    Fixture f;
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    nvstx_handle_t ra = f.reg(a, sizeof a, RW, 3);
+    nvstx_range_t s{ra, 0, 16}, t{ra, 64, 16};
+    nvstx_op_t op = dma(&s, &t, 3);
+    nvstx_handle_t h{};
+    CHECK(T.submit(f.eng, &op, &h, nullptr) == NVSTX_OK);
+    nvstx_completion_t comp[4];
+    uint32_t n = 9;
+    CHECK(T.poll(f.eng, comp, 4, &n, nullptr) == NVSTX_OK && n == 0);
+    CHECK(T.poll(f.eng, comp, 4, &n, nullptr) == NVSTX_OK && n == 1 && (comp[0].flags & NVSTX_CF_QUIESCED));
+  }
+
+  // dev_open / engine_open throws are context scope: only teardown accepted afterwards.
+  {
+    ::setenv("NVSTX_FAULT_PLAN", "engine_open=throw_runtime@1", 1);
+    nvstx_ctx_config_t cc = config();
+    nvstx_handle_t ctx2{}, dev{}, eng{};
+    nvstx_name_t nm = name("nvstx_null0");
+    CHECK(T.ctx_create(&cc, &ctx2, nullptr) == NVSTX_OK);
+    ::unsetenv("NVSTX_FAULT_PLAN");
+    CHECK(T.dev_open(ctx2, &nm, 0, &dev, nullptr) == NVSTX_OK);
+    nvstx_engine_config_t e = ecfg(4);
+    CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INTERNAL_EXCEPTION);
+    CHECK(nvstx::context_failed());
+    CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INTERNAL);
+    CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
+    CHECK(T.ctx_destroy(ctx2, nullptr) == NVSTX_OK);
+    nvstx::reset_fail_stop_for_tests();
+  }
+}
+#endif
+
+}  // namespace
+
+int main() {
+  CHECK(nvstx_shim_query_api(1, 0, &T, sizeof T) == NVSTX_OK);
+  test_discovery();
+  test_dma_validation_and_copy();
+  test_lifecycle();
+  test_log_and_snapshot();
+  test_engine_race();
+  test_relabel_vs_submit();
+  test_fault_plan_ignored_without_fi();
+#ifdef NVSTX_FAULT_INJECTION
+  test_fault_injection();
+#endif
+  std::printf("backend_tests cases=%d failures=%d fault_injection=%d\n", g_cases, g_failures,
+              nvstx::fault::compiled_in() ? 1 : 0);
+  if (g_cases == 0) return 2;
+  return g_failures == 0 ? 0 : 1;
+}

@@ -62,6 +62,7 @@ build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   expect_ok bash -c "set -o pipefail; cmake --build '$b' -j '$JOBS' 2>&1 | tee '$WORK/build-$name-build.log'"
   expect_ok ctest --test-dir "$b" --output-on-failure
   run "$b/nvstx_unit_tests"
+  run "$b/nvstx_backend_tests"
   run "$b/nvstx_c11_header_test"
 }
 
@@ -71,6 +72,10 @@ probe_args=(-DNVSTX_VENDOR_SYSROOT="$SR")
 build_variant plain "" "${probe_args[@]}"
 build_variant asan-ubsan asan-ubsan
 build_variant tsan tsan
+# Part B1: the same three with fault injection (backend_tests then also runs the FI cases).
+build_variant "fi" "" -DNVSTX_FAULT_INJECTION=ON
+build_variant asan-ubsan-fi asan-ubsan -DNVSTX_FAULT_INJECTION=ON
+build_variant tsan-fi tsan -DNVSTX_FAULT_INJECTION=ON
 
 section "shared library facts (plain build)"
 LIB="$WORK/build-plain/libnvstx_nvidia_shim.so.1"
@@ -135,8 +140,8 @@ echo "_ZN5nvstx10fill_tableEP13nvstx_api_v1" >> "$WORK/internal_symbols_typo.txt
 expect_fail bash -c "while read -r s; do [ -n \"\$s\" ] || continue; nm --defined-only '$WORK/build-plain/libnvstx_shim_testlib.a' | grep -qE \" T \$s\$\" || { echo \"not defined: \$s\"; exit 1; }; done < '$WORK/internal_symbols_typo.txt'"
 
 section "falsification F5: mutants of the shim sources fail the unit tests"
-mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER]: copy the shim, apply one edit, build and run the unit tests
-  local name=$1 file=$2 expr=$3 san=${4:-}
+mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST]: copy the shim, apply one edit, build and run TEST
+  local name=$1 file=$2 expr=$3 san=${4:-} test=${5:-nvstx_unit_tests}
   local m="$WORK/mutant-$name"
   cp -a "$SHIM" "$m"
   sed -i "$expr" "$m/$file"
@@ -144,16 +149,30 @@ mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER]: copy the shim, apply one ed
   run diff -u "$SHIM/$file" "$m/$file"
   run cmake -S "$m" -B "$m/build" -DNVSTX_SANITIZER="$san" >/dev/null
   # The mutant must BUILD: a compile error would make the run below fail for the wrong reason (vacuous kill).
-  expect_ok bash -c "cmake --build '$m/build' -j '$JOBS' --target nvstx_unit_tests >/dev/null 2>'$m/build.err' || { tail -5 '$m/build.err'; exit 1; }"
+  expect_ok bash -c "cmake --build '$m/build' -j '$JOBS' --target '$test' >/dev/null 2>'$m/build.err' || { tail -5 '$m/build.err'; exit 1; }"
   # Only the verdict lines: failed CASEs, the case count and sanitizer summaries (full TSan reports are long).
-  expect_fail bash -c "set -o pipefail; '$m/build/nvstx_unit_tests' 2>&1 | grep -E '^FAIL |cases=|^SUMMARY: |Segmentation|Aborted' | sort | uniq -c"
+  expect_fail bash -c "set -o pipefail; '$m/build/$test' 2>&1 | grep -E '^FAIL |cases=|^SUMMARY: |Segmentation|Aborted' | sort | uniq -c"
 }
 mutant no-retirement src/handles.hpp 's/if (s.generation == kGenerationRetired) {/if (false) {/'
 mutant badalloc-as-internal src/guard.hpp 's/return detail_fill(d, NVSTX_E_NO_MEMORY,/return detail_fill(d, NVSTX_E_INTERNAL_EXCEPTION,/'
 mutant lifo-free-list src/handles.hpp 's/free_.push_back(slot);  \/\/ FIFO/free_.push_front(slot);  \/\/ FIFO/'
 mutant no-kind-check src/handles.hpp 's/if (kind != kind_) return/if (false \&\& kind != kind_) return/'
 mutant query-accepts-newer-minor src/api_v1.cpp 's/|| min_abi_minor > NVSTX_SHIM_ABI_MINOR/|| (false \&\& min_abi_minor > NVSTX_SHIM_ABI_MINOR)/'
-mutant unlocked-lookup src/handles.hpp '/HandleResult lookup(nvstx_handle_t h, T \*\*out) {/{n;s|std::lock_guard<std::mutex> lock(mu_);|/* unlocked */|}' tsan
+mutant unlocked-lookup src/handles.hpp '/HandleResult lookup(nvstx_handle_t h, std::shared_ptr<T> \*out) const {/{n;s|std::lock_guard<std::mutex> lock(mu_);|/* unlocked */|}' tsan
+# Part B1 (plan N9): the engine rules, killed by the backend tests.
+mutant no-owner-check src/engine.cpp 's/if (r->owner_tag.load(std::memory_order_acquire) != owner)/if (false \&\& r->owner_tag.load(std::memory_order_acquire) != owner)/' "" nvstx_backend_tests
+mutant bounds-off-by-one src/engine.cpp 's/rg.length > r->len - rg.offset)/rg.length > r->len - rg.offset + 1)/' "" nvstx_backend_tests
+mutant refs-released-at-submit src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_region_ref(*src.region); drop_region_ref(*dst.region);/' "" nvstx_backend_tests
+mutant cancel-running-allowed src/engine.cpp 's/if (t->state != TaskState::Queued)$/if (false \&\& t->state != TaskState::Queued)/' "" nvstx_backend_tests
+
+section "Rust: nv-stx-nvidia-sys and nv-stx-nvidia (unit, layout probe, live shim)"
+if [ -f "$REPO/Cargo.toml" ] && command -v cargo >/dev/null; then
+  expect_ok bash -c "cd '$REPO' && flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia-sys -p nv-stx-nvidia -j '$JOBS' 2>&1 | grep -E '^test |test result'"
+  # The live test needs the CMake-built shim; zero tests run is NO DATA, not a pass.
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_shim -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live.log'"
+else
+  echo "NO DATA: no Cargo workspace or cargo here (the builder upload carries native/ only); Rust runs locally"
+fi
 
 section "harness health (after)"
 run sh -c "df -h '$WORK' | tail -1"

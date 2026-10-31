@@ -140,7 +140,9 @@ void test_guard() {
   CHECK(std::strstr(d.message, "dead") == nullptr);           // address scrubbed
   CHECK(std::strstr(d.message, "0x?") != nullptr);
   CHECK(std::strchr(d.message, '\x01') == nullptr);           // non-printable replaced
-  CHECK(nvstx::context_failed());                             // engine scope is recorded at context scope in part A
+  // Part B1 (plan N4 amendment): an engine-scope fail-stop is engine-local; the engine-call wrapper marks the engine
+  // (tested in backend_tests.cpp: test_engine_fail_stop). The context stays usable.
+  CHECK(!nvstx::context_failed());
   nvstx::reset_fail_stop_for_tests();
   CHECK(nvstx::guard(&d, FailScope::Engine, []() -> nvstx_status_t { return NVSTX_OK; }) == NVSTX_OK);  // paired
 
@@ -164,14 +166,14 @@ struct Obj {
 constexpr uint8_t kKind = 0x10;
 
 nvstx::HandleResult make(nvstx::HandleTable<Obj> &t, int v, nvstx_handle_t *h) {
-  return t.create(std::unique_ptr<Obj>(new Obj{v}), h);
+  return t.create(std::make_shared<Obj>(Obj{v}), h);
 }
 
 void test_handle_validation_order() {
   nvstx::HandleTable<Obj> t(kKind, 4);
   nvstx_handle_t h{};
   CHECK(make(t, 7, &h).status == NVSTX_OK);
-  Obj *o = nullptr;
+  std::shared_ptr<Obj> o;
   CHECK(t.lookup(h, &o).status == NVSTX_OK && o != nullptr && o->v == 7);  // paired positive
 
   nvstx_handle_t null_h{NVSTX_HANDLE_NULL_RAW};
@@ -218,7 +220,7 @@ void test_handle_generation_exhaustion() {
   CHECK(t.destroy(h1).status == NVSTX_OK);
   CHECK(make(t, 2, &h2).status == NVSTX_OK);         // the last issuable generation still works
   CHECK((h2.raw & 0xFFFFFFFFu) == 0xFFFFFFFEu);
-  Obj *o = nullptr;
+  std::shared_ptr<Obj> o;
   CHECK(t.lookup(h2, &o).status == NVSTX_OK && o->v == 2);
   CHECK(t.retired() == 0);
   CHECK(t.destroy(h2).status == NVSTX_OK);           // reaching 0xFFFFFFFF retires the slot
@@ -256,7 +258,7 @@ void test_handle_concurrency() {
           errors.fetch_add(1);
           continue;
         }
-        Obj *o = nullptr;
+        std::shared_ptr<Obj> o;
         if (t.lookup(h, &o).status != NVSTX_OK || o->v != k) errors.fetch_add(1);
         if (t.destroy(h).status != NVSTX_OK) errors.fetch_add(1);
         // A handle another thread freed must be stale here, never live for someone else's object.
@@ -289,7 +291,11 @@ void test_build_info() {
   CHECK(t.build_info(&b, &d) == NVSTX_OK);  // paired
   CHECK(b.hdr.struct_size == sizeof b && b.abi_major == 1 && b.abi_minor == 0);
   CHECK((b.build_flags & NVSTX_BUILD_NULL_BACKEND) != 0);
+#ifdef NVSTX_FAULT_INJECTION
+  CHECK((b.build_flags & NVSTX_BUILD_FAULT_INJECTION) != 0);  // FI builds say so (production rejects them)
+#else
   CHECK((b.build_flags & NVSTX_BUILD_FAULT_INJECTION) == 0);
+#endif
   CHECK(std::strcmp(b.seam_version, "0.1") == 0);
   CHECK(std::strlen(b.vendor_profile) > 0 && std::strlen(b.compiler) > 0);
   bool zero = true;
@@ -373,32 +379,37 @@ void test_unimplemented() {
   uint8_t bytes[16] = {};
   nvstx_fence_result_t fr{};
   int32_t fd = -1;
+  // Part B1: five members remain unimplemented (export: NIXL task 4; keys: AES-GCM part B2; peers: NIXL task 4).
 #define UNSUP(call_d, call_null) expect_unsupported((d = fresh_detail(), call_d), d, call_null)
-  UNSUP(t.dev_enumerate(h, nullptr, 0, nullptr, 0, &n, &d), t.dev_enumerate(h, nullptr, 0, nullptr, 0, &n, nullptr));
-  UNSUP(t.dev_open(h, nullptr, 0, &out, &d), t.dev_open(h, nullptr, 0, &out, nullptr));
-  UNSUP(t.dev_capabilities(h, nullptr, 0, &n, &d), t.dev_capabilities(h, nullptr, 0, &n, nullptr));
-  UNSUP(t.dev_counters(h, nullptr, 0, &n, &d), t.dev_counters(h, nullptr, 0, &n, nullptr));
-  UNSUP(t.dev_fence(h, &fr, &d), t.dev_fence(h, &fr, nullptr));
-  UNSUP(t.dev_close(h, &d), t.dev_close(h, nullptr));
-  UNSUP(t.region_register(h, bytes, sizeof bytes, 0, 0, &out, &d),
-        t.region_register(h, bytes, sizeof bytes, 0, 0, &out, nullptr));
-  UNSUP(t.region_deregister(h, &d), t.region_deregister(h, nullptr));
-  UNSUP(t.region_rekey(h, &d), t.region_rekey(h, nullptr));
-  UNSUP(t.region_relabel(h, 1, &d), t.region_relabel(h, 1, nullptr));
   UNSUP(t.region_export(h, 0, bytes, sizeof bytes, &n, &d), t.region_export(h, 0, bytes, sizeof bytes, &n, nullptr));
   UNSUP(t.key_create(h, 0, bytes, sizeof bytes, 0, &out, &d), t.key_create(h, 0, bytes, sizeof bytes, 0, &out, nullptr));
   UNSUP(t.key_destroy(h, &d), t.key_destroy(h, nullptr));
-  UNSUP(t.engine_open(h, 0, nullptr, &out, &d), t.engine_open(h, 0, nullptr, &out, nullptr));
-  UNSUP(t.engine_close(h, &d), t.engine_close(h, nullptr));
   UNSUP(t.peer_load(h, bytes, sizeof bytes, 0, &out, &d), t.peer_load(h, bytes, sizeof bytes, 0, &out, nullptr));
   UNSUP(t.peer_unload(h, &d), t.peer_unload(h, nullptr));
-  UNSUP(t.submit(h, nullptr, &out, &d), t.submit(h, nullptr, &out, nullptr));
-  UNSUP(t.poll(h, nullptr, 0, &n, &d), t.poll(h, nullptr, 0, &n, nullptr));
-  UNSUP(t.event_fd(h, &fd, &d), t.event_fd(h, &fd, nullptr));
-  UNSUP(t.cancel(h, &d), t.cancel(h, nullptr));
-  UNSUP(t.engine_fence(h, 0, &fr, &d), t.engine_fence(h, 0, &fr, nullptr));
-  UNSUP(t.debug_snapshot(h, bytes, sizeof bytes, &n, &d), t.debug_snapshot(h, bytes, sizeof bytes, &n, nullptr));
 #undef UNSUP
+  // Without a context, every handle-taking member returns a bounded status (no crash, NULL detail tolerated).
+  nvstx_handle_t ctx_forged{nvstx::encode_handle(NVSTX_HK_CTX, 0, 7)};
+  nvstx_handle_t eng{nvstx::encode_handle(NVSTX_HK_ENGINE, 0, 1)}, task{nvstx::encode_handle(NVSTX_HK_TASK, 0, 1)};
+  nvstx_handle_t reg{nvstx::encode_handle(NVSTX_HK_REGION, 0, 1)};
+  CHECK(t.dev_enumerate(ctx_forged, nullptr, 0, nullptr, 0, &n, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.dev_open(ctx_forged, nullptr, 0, &out, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.dev_capabilities(h, nullptr, 0, &n, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.dev_counters(h, nullptr, 0, &n, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.dev_fence(h, &fr, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.dev_close(h, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.region_register(h, bytes, sizeof bytes, 1, 0, &out, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.region_deregister(reg, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.region_rekey(reg, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.region_relabel(reg, 1, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.engine_open(h, NVSTX_ENGINE_DOCA_DMA, nullptr, &out, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.engine_close(eng, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.submit(eng, nullptr, &out, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.poll(eng, nullptr, 0, &n, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.event_fd(eng, &fd, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.cancel(task, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.engine_fence(eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.log_drain(ctx_forged, nullptr, 0, &n, nullptr) == NVSTX_E_STALE_HANDLE);
+  CHECK(t.debug_snapshot(ctx_forged, bytes, sizeof bytes, &n, nullptr) == NVSTX_E_STALE_HANDLE);
   CHECK(out.raw == NVSTX_HANDLE_NULL_RAW && fd == -1);  // nothing was produced
 }
 

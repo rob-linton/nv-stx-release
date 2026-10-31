@@ -1079,12 +1079,18 @@ version = "0.1.0"
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-nvidia-sys",
+ "tracing",
 ]
 
 [[package]]
 name = "nv-stx-nvidia-sys"
 version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+]
 
 [[package]]
 name = "nv-stx-object-io"
