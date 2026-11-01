@@ -1,0 +1,5 @@
+# about: empty payload
+# token_kind: 8
+# expect: MD_TOKEN_INVALID
+# length: 0
+                                                 # no bytes

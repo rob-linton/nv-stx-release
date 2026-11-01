@@ -1,0 +1,14 @@
+# about: 8 MiB range over 3 pages, the first summarised
+# token_kind: 8
+# expect: ok
+# length: 76
+# fields: bucket=303132333435363738393a3b3c3d3e3f key=70686f746f732f323032362f612e6a7067 generation=707172737475767778797a7b7c7d7e7f range=0-8388608 page_count=3 next_page=1
+30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F  # bucket_id
+00 11                                            # key_len, big-endian
+70 68 6F 74 6F 73 2F 32 30 32 36 2F 61 2E 6A 70  # key (17 bytes)
+67                                               # (cont.)
+70 71 72 73 74 75 76 77 78 79 7A 7B 7C 7D 7E 7F  # generation
+01                                               # range_present 1
+00 00 00 00 00 00 00 00 00 00 00 00 00 80 00 00  # range [0, 8388608)
+00 00 00 03                                      # page_count 3
+00 00 00 01                                      # next_page 1

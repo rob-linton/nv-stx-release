@@ -4,8 +4,8 @@
 //! Bodies arrive with the work packages that own this crate; so far `artifact` (§3.7b), `canon` (DM-CBE/1,
 //! §3.16-§3.16a), `claims` (§3.7, `ClaimClass`), `id` (§3.2, the kinds declared so far), `scope` (§3.1), `topology`
 //! (§3.7), `generation` (§3.8), `profile` (§3.12), `name` (§3.3, partial), `version` (§3.4), `handle` (§3.5,
-//! `ByteRange`), `principal` (§3.6, `CredentialRef`), `guard` (§3.13b, `PolicyGuardKey`, `PolicyGuardSet`) and
-//! `DomainError` (§6).
+//! `ByteRange`), `principal` (§3.6, `CredentialRef`), `guard` (§3.13b, `PolicyGuardKey`, `PolicyGuardSet`),
+//! `processing` (SEAM-16's shared `ReleaseState`, OD-EXT-02) and `DomainError` (§6).
 #![forbid(unsafe_code)]
 
 pub mod artifact;
@@ -18,6 +18,7 @@ pub mod handle;
 pub mod id;
 pub mod name;
 pub mod principal;
+pub mod processing;
 pub mod profile;
 pub mod scope;
 pub mod topology;
@@ -39,4 +40,4 @@ pub use topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 pub use version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq, VersionToken};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.7";
+pub const SEAM_VERSION: &str = "0.8";

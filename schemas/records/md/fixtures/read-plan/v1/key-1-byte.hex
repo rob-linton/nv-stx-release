@@ -1,0 +1,12 @@
+# about: a 1-byte key
+# token_kind: 8
+# expect: ok
+# length: 44
+# fields: bucket=303132333435363738393a3b3c3d3e3f key=6b generation=707172737475767778797a7b7c7d7e7f range=- page_count=16 next_page=16
+30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F  # bucket_id
+00 01                                            # key_len, big-endian
+6B                                               # key (1 bytes)
+70 71 72 73 74 75 76 77 78 79 7A 7B 7C 7D 7E 7F  # generation
+00                                               # range_present 0
+00 00 00 10                                      # page_count 16
+00 00 00 10                                      # next_page 16

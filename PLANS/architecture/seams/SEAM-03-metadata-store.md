@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -817,7 +817,7 @@ OutboxPartitionHead (`0x71`) [PROPOSED]: `next_order: u64`, `last_event_id: Outb
 | PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316) |
 | ProcessingState `0x81` | private checkpoints, required-receipt set, coverage/result, release state, derived-output lineage; receipt fields per MKT §7 L263; evidence state ∈ `pending`, `clean`, `malicious`, `indeterminate`, `error`, `expired`, stored separately from the access/release decision; the release decision records the required-receipt set and pipeline generation | [ARCH] (MVP §6 L484; MKT §7 L259; MKT §6 L226) |
 | Job `0x82` | lease/fence, idempotency identity `(namespace, binding generation, source version, processing revision, output action)`, dependencies, progress, retry/dead-letter, cancellation; state ∈ queued, leased, running, staged-output, succeeded, retryable, indeterminate, dead-letter, cancelled | [ARCH] (MVP §6 L485; MKT §10 L499) |
-| Version release row (ProcessingState `0x81` with all-zero `binding_id`, `binding_gen = 0`) | The version-level SEAM-16 §3.16.3 `ReleaseState` (`Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired`), the required-receipt set, the pipeline generation (`binding_set_generation`) and `changed_at`. Written in the publication transaction (W6) and in every kernel release transition; `ResolveRead` (§3.16) and `resolve` read it at the same snapshot timestamp as the version record (SEAM-05 R1) | [ARCH] processing release state is a processing-state record keyed by candidate/version identity (MVP §6 L484); the release decision records the required-receipt set and pipeline generation (MKT §6 L226); [PROPOSED] reserved row |
+| Version release row (ProcessingState `0x81` with all-zero `binding_id`, `binding_gen = 0`) | The version-level SEAM-16 §3.16.3 `ReleaseState` (`Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired`), the required-receipt set, the pipeline generation (`binding_set_generation`) and `changed_at`. Written in the publication transaction (W6) and in every kernel release transition; `ResolveRead` (§3.16) and `resolve` read it at the same snapshot timestamp as the version record (SEAM-05 R1). In the body `ReleaseState` is a proto3 enum: 0 `RELEASE_STATE_UNSPECIFIED` and any value above 6 are refused on decode with `MD_VALUE_MALFORMED`, never read as a default, and 1..6 are `Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired` in SEAM-16 order (0.5; the Rust type is `nv_stx_types::processing::ReleaseState`, SEAM-16 OD-EXT-02 (a)) | [ARCH] processing release state is a processing-state record keyed by candidate/version identity (MVP §6 L484); the release decision records the required-receipt set and pipeline generation (MKT §6 L226); [PROPOSED] reserved row |
 | BindingState `0x85` | `version: u64`, `value: bytes ≤ 64 KiB` [PROPOSED] | [ARCH] (MKT §9 L406) |
 | Invocation (no family of its own) | An invocation's durable identity and outcome are fields of the owning Job or ProcessingState record; synchronous hook invocations persist only their receipts | [ARCH] `Invocation` is one of the versioned records behind existing contracts (MKT §3 L125); [PROPOSED] no separate family |
 
@@ -1115,8 +1115,8 @@ Payload v1 byte rules [PROPOSED] (0.2):
   kind `MvccLeaseId` (`0x0021`), and an all-zero ID is invalid in every kind (SEAM-02 INV-DM-24, CT-DM-02).
 - **`policy_generation`.** Never 0: it is a SEAM-02 `PolicyGeneration`, and DM generations start at 1 (SEAM-02
   INV-DM-22, CT-DM-16).
-- **`sub_kind`.** 1-5 for `token_kind` 1 and 0 for kinds 6 and 7. Any other `token_kind` does not carry an MD
-  payload.
+- **`sub_kind`.** 1-5 for `token_kind` 1 and 0 for kinds 6 and 7. Any other `token_kind` does not carry this
+  continuation payload; `token_kind` 8 carries the §3.16 read-plan payload (0.5).
 - **Size.** The payload ends exactly at its last field and is at most 2,048 bytes.
 - **Errors.** Any violation, like any verification mismatch, is `MD_TOKEN_INVALID`, with no detail.
 - **Hashes.** `principal_hash` and `query_fingerprint` are SHA-256 values that CP-019 computes. `nv-stx-metadata`
@@ -1319,7 +1319,7 @@ Closed operation set [PROPOSED] (logical messages in `schemas/rpc/md-lb-adapter.
 pub enum LbAdapterRequest {
     /// Authoritative resolution for a GET/HEAD; the same lookup the GET needs (MVP §12 L884).
     ResolveRead {
-        ctx: LbVerifiedContext,       // endpoint-bound tenant/namespace, principal, CP-018 decision ref + policy generation
+        ctx: LbVerifiedContext,       // endpoint-bound tenant/namespace, principal, CP-018 decision's policy generation and guard set (SEAM-14 `DecisionBinding`)
         bucket: BucketId,
         key: Vec<u8>,                 // exact, ≤ 1024 bytes
         version: PublicVersionSelector, // SEAM-02 §3.4: Current | Null | Id(PublicVersionId)
@@ -1433,7 +1433,7 @@ pub struct InvalidationEvent {
 
 | Rule | Tag |
 |---|---|
-| The adapter accepts a namespace-scoped request only if the LB member's admitted service identity is assigned to the request's namespace (ServiceAssignment; for `LookupCredential` and `ReadPolicyState` the namespace of the named endpoint at its current generation) and, for requests carrying an `LbVerifiedContext`, the context's policy generation equals the current stripe value at the read timestamp. | [PROPOSED] implementing [ARCH] (MVP §12 L856, L880) |
+| The adapter accepts a namespace-scoped request only if the LB member's admitted service identity is assigned to the request's namespace (ServiceAssignment; for `LookupCredential` and `ReadPolicyState` the namespace of the named endpoint at its current generation) and, for requests carrying an `LbVerifiedContext`, the context's policy generation equals the current stripe value at the read timestamp and every `(key, generation)` pair of its `guards` equals the value read at that timestamp (as SEAM-14 §3.11 kernel acceptance step 3; 0.5). | [PROPOSED] implementing [ARCH] (MVP §12 L856, L880) |
 | `LookupCredential` always carries all five request fields. It returns only a `CredentialAnswer`: the date- and region-scoped signing key and the other SEAM-07 §3.6.4 `SigningKeyGrant` fields, computed by the SEAM-14 `CredentialAuthority` beside the broker (`DerivedSigningKey`, SEAM-14 §3.8) and mapped field for field into the grant by nv-stx-lb. The sealed secret and the credential sealing key never leave nv-stx-storage. The credential is looked up only under the endpoint's `(tenant, namespace)`, and "not found" is the same answer whether the access key exists elsewhere or nowhere. The answer's `not_after_ms` is a calendar validity bound of the SigV4 scope date and the credential's expiry, which the LB evaluates with its SEAM-06 trusted time like a presigned `X-Amz-Expires`; it is not a deadline or TTL. | [ARCH] no raw client secret key is distributed (MVP §12 L874); [PROPOSED] (OD-MD-12; SEAM-14 OD-AUZ-01 (d); SEAM-07 §3.6.4) |
 | `ReadPolicyState` is a fixed-shape point read: at most 32 SEAM-14 guard keys plus one BucketNameCatalog lookup and the bucket's BucketRecord, all inside the endpoint's namespace and all at one read timestamp; it accepts no range, prefix, filter or family selector and returns guard generations and bucket context only. | [ARCH] no arbitrary query interface (MVP §12 L880); [PROPOSED] (OD-MD-23; SEAM-14 §3.8) |
 | `ReadTimeState` is read-only and accepted from any admitted nv-stx-lb member identity, including ingress-only nodes. It has no namespace scope (SEAM-08 C2 method 9 carries no `EnvelopeScope`). It returns the stored values of infrastructure TimePolicy `0x0F`, TimeFrontier `0x16` and RetentionExpiryBlock `0x17` byte-exact with their §3.5 headers, so `schema_id`, `schema_version` and `record_revision` arrive unchanged; the adapter never decodes or re-encodes them. nv-stx-lb decodes them with the §3.5 value codec and `nv-stx-locks` (listed edge `nv-stx-locks` → `nv-stx-metadata`, SEAM-01 §3.3). The answer carries no tenant data, and the LB never writes these records. This confirms the SEAM-06 OD-LK-08 default. | [ARCH] persisted quorum-backed time policy (MVP §7 L552); [PROPOSED] (SEAM-06 §3.15.1, OD-LK-08) |
@@ -1452,6 +1452,64 @@ pub struct InvalidationEvent {
 | Metadata quorum loss, expired key leases or loss of namespace authority are security/consistency failures, never fallback triggers. | [ARCH] (MVP §12 L969) |
 | Scheduling is local and needs no consensus transaction per route; HEAD, LIST, search, retention and lock operations go to a healthy low-queue namespace metadata service path, where chunk ownership gives no benefit, and preserve ordered listing and authoritative locks. | [ARCH] (MVP §12 L898, L965) |
 | In the confidential profile, hints leaving the protected boundary contain only opaque storage references and bounded capabilities, never names, ACLs or a globally readable TiKV index. | [ARCH] (CONF §5.1 L179; §1.3 L66) |
+
+**LB adapter types v1 (0.5)** [PROPOSED] (owner rulings of 1 November 2026; code `nv-stx-metadata::lb_adapter` and
+`nv-stx-metadata::read_plan`):
+
+```rust
+pub struct LbVerifiedContext {
+    pub endpoint: EndpointId, pub endpoint_generation: EndpointGeneration, // the namespace endpoint (SEAM-12 §3.8)
+    pub scope: NamespaceScope,               // SEAM-02 §3.1: carries the tenant; no separate tenant field
+    pub principal: PrincipalId,
+    pub credential: CredentialRef,           // from the verified SigningKeyGrant (SEAM-07 §3.6.4)
+    pub policy_generation: PolicyGeneration, // SEAM-14 DecisionBinding.policy_generation
+    pub guards: PolicyGuardSet,              // SEAM-14 DecisionBinding.guards (SEAM-02 §3.13b); no decision ID
+}
+pub struct LayoutTag(Vec<u8>);              // 1..=64 bytes; byte 0 is the layout version 1..=255; opaque to nv-stx-lb
+```
+
+- **`LbVerifiedContext`** is what nv-stx-lb holds after SigV4 verification and its CP-018 evaluation. The
+  acceptance rule above compares `policy_generation` and every `guards` pair at the read timestamp; a context
+  whose pairs no longer hold is refused like a stale policy generation.
+- **`ReadPlanToken`** is the SEAM-02 §3.14 envelope with `token_kind` 8 "read plan (MD)", sealed and opened only by
+  CP-019 with the `cp019-token-root` ring like kind 1 (SEAM-13 §3.19). Envelope fields: `flags` bit 0 always set,
+  `bucket_id` the plan's bucket, `scope_generation` the `EndpointGeneration` at issue, `expires_at_ms` = issue +
+  the plan's `ttl_ms`, never later than the §3.23 continuation-token lifetime. The payload v1 (big-endian, table order, no
+  padding, no trailing bytes, at most 2,048 bytes):
+
+| Field | Size | Rule |
+|---|---|---|
+| `bucket_id` | 16 | `BucketId`, never all zero; equal to the envelope's `bucket_id` |
+| `key_len` | 2 | 1..=1,024 |
+| `key` | `key_len` | the exact object key bytes, never normalised (INV-MD-09) |
+| `generation` | 16 | `InternalGenerationId`, never all zero |
+| `range_present` | 1 | 0 or 1; any other value is refused |
+| `range` | 16 | present exactly when `range_present` is 1: SEAM-02 `ByteRange` DM-CBE (`start`, `end_exclusive`, `start ≤ end_exclusive`) |
+| `page_count` | 4 | ≥ 1: the plan's manifest page count |
+| `next_page` | 4 | ≤ `page_count`: the first page whose summary the holder has not yet received |
+
+  The key is length-prefixed rather than `esc`-encoded: `esc` can double a key's length, and a 1,024-byte key of
+  `0x00` bytes would then exceed the 2,048-byte payload bound; the largest v1 payload is 1,083 bytes. Every
+  violation, on encode or decode, is `MD_TOKEN_INVALID` with the reason never rendered (§3.10).
+- **`PageWindow`** is checked after the envelope verifies (SEAM-02 §3.14), in this order, every failure being
+  `MD_TOKEN_INVALID`:
+  1. the payload `bucket_id` equals the envelope's `bucket_id`, so a token never names a bucket outside its sealed
+     scope (INV-MD-02);
+  2. `count` is 1..=16 and `from_page + count ≤ page_count`, computed without overflow: the window is checked
+     against the plan's own page count (ruling 2 (a));
+  3. CP-019 looks up the version `(bucket_id, key, generation)` at the window's read timestamp, and a plan whose
+     generation no longer resolves (deleted, reclaimed or never published) is refused (ruling 2 (a)); nv-stx-lb
+     then re-issues `ResolveRead`.
+
+  A `PageWindow` answer may carry a re-sealed token with `next_page = from_page + count`; its `expires_at_ms` and
+  `scope_generation` are copied from the presented token and never extended (ruling 2 (b)). A window may re-read
+  pages below `next_page`; the cursor records progress and grants nothing.
+- **`LayoutTag`**: 1..=64 bytes, byte 0 the layout version (1..=255, 0 refused), the rest defined by the storage
+  layout that wrote it. It carries no locator, key, path or authority (MVP §6 L487), is never an input to
+  authorization, and nv-stx-lb never branches on it; it only passes it back to the selected worker.
+- **`LbReadPlan`**: `confidence` is 0..=100 and `pages` hold at most `window_pages` summaries; each
+  `PageSummary.candidates` holds at most 4 holders (`CANDIDATES_MAX`). `ResolveRead.key` is 1..=1,024 bytes of
+  UTF-8 and `window_pages` is 1..=16.
 
 ### 3.17 ScopedCatalog facade for plugins
 
@@ -2125,3 +2183,4 @@ When this seam changes, the following change together in one commit or pull requ
   - the LB stream carries only the `routing.invalidate` and `limits.changed` classes, with `data` of at most 16 KiB.
   Implemented in `nv-stx-metadata::outbox` (`Frontier`, the §3.6.6 `EventClass` registry, `check_batch`, `start`); CT-MD-65's unit half (invalidation stream) is covered. No family tag, key byte, error code or ID is added or renumbered |
 - 0.4 | 1 November 2026 | OD-MD-25 closed at its recommended default (a) (lane nv-stx, WP-M0-18, the closing WP the schedule names, with the WP-M0-07 DM types; the XO's order; agreed by this seam's owner lane nv-stx5 on #220). SEAM-02 0.7 §3.13b declares `PolicyGuardKey` and `PolicyGuardSet` with their DM-CBE form in `nv-stx-types`; SEAM-14 0.4 keeps their semantics and `nv-stx-auth::guard` re-exports them. §3.8's `Guard::PolicyGuards` names `nv_stx_types::PolicyGuardSet`; `nv-stx-metadata` gains no edge. The row keeps its default text. No family tag, key byte, error code or ID is added or renumbered |
+- 0.5 | 2 November 2026 | WP-M0-11 task 7, LB adapter types (lane nv-stx5; owner rulings of 1 November 2026 by lane nv-stx on the four §3.16 gaps; [PROPOSED]). §3.16 gains "LB adapter types v1": `LbVerifiedContext` (endpoint, endpoint generation, `NamespaceScope`, principal, `CredentialRef`, the CP-018 decision's `policy_generation` and `guards`; no decision ID, no tenant field); `ReadPlanToken` as SEAM-02 `token_kind` 8 (SEAM-02 0.8) sealed by CP-019 like kind 1, with payload v1 byte rules (bucket equal to the envelope's, length-prefixed exact key, generation, optional range, page count and cursor; ≤ 2,048 bytes); the `PageWindow` checks (window against the plan's page count, generation still resolving, expiry never extended); `LayoutTag` (1..=64 bytes, versioned by byte 0, no authority); `PageSummary` ≤ 4 candidates. The `ResolveRead` `ctx` comment is reworded, the acceptance rule compares every guard pair (SEAM-14 §3.11 step 3), §3.10 `sub_kind` points kind 8 at §3.16, and the version release row fixes `ReleaseState`'s proto3 encoding (0 and > 6 refused). Implemented in `nv-stx-metadata::lb_adapter` and `::read_plan`, with `nv_stx_types::processing::ReleaseState` (SEAM-16 OD-EXT-02 (a), not closed). No family tag, key byte, error code or ID is added or renumbered |

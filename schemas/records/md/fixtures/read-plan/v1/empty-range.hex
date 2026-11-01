@@ -1,0 +1,14 @@
+# about: empty range [5, 5), nothing summarised yet
+# token_kind: 8
+# expect: ok
+# length: 76
+# fields: bucket=303132333435363738393a3b3c3d3e3f key=70686f746f732f323032362f612e6a7067 generation=707172737475767778797a7b7c7d7e7f range=5-5 page_count=2 next_page=0
+30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F  # bucket_id
+00 11                                            # key_len, big-endian
+70 68 6F 74 6F 73 2F 32 30 32 36 2F 61 2E 6A 70  # key (17 bytes)
+67                                               # (cont.)
+70 71 72 73 74 75 76 77 78 79 7A 7B 7C 7D 7E 7F  # generation
+01                                               # range_present 1
+00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 05  # range [5, 5)
+00 00 00 02                                      # page_count 2
+00 00 00 00                                      # next_page 0
