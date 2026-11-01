@@ -828,12 +828,24 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             return reject(DepCode::DependencyMissing, d.name.clone());
         }
     }
-    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider: V12 runs; V8-V11 are not implemented, so refused, never passed)
+    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider, in §3.6 order: V10's class consistency, then V12; V8, V9, V11
+    // and V10's authority half are not implemented, so refused, never passed)
     // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing check refuses rather than passes.
     if matches!(
         m.artifact_kind,
         ArtifactKind::Plugin | ArtifactKind::Provider
     ) {
+        if let Err(p) = crate::extension::check_class_consistency(
+            m.artifact_kind,
+            m.execution_class,
+            &m.privileges,
+            m.extension.as_ref(),
+        ) {
+            return reject(
+                DepCode::ExtPackageRejected,
+                format!("manifest_inconsistent: {p}"),
+            );
+        }
         if let Some(ext) = &m.extension
             && let Err(p) = crate::extension::check_error_declarations(ext)
         {
@@ -844,7 +856,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
         return reject(
             DepCode::ExtensionChecksNotImplemented,
-            "SEAM-16 V8-V11 are not implemented by this verifier",
+            "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this verifier",
         );
     }
     // SEAM-19 INV-DEP-49: a `.path` trigger unit is within only the core's privilege ceiling (0.9, CT-DEP-48)
