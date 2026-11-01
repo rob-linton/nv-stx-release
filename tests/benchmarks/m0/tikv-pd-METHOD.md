@@ -265,7 +265,8 @@ definition (format from WP-M0-03 task 4) names seed, warm-up, duration cap, rate
   messages, or the boot NVMe's thermal-management transition counters or T2 time above the measured idle rate (D31)
   increasing. On a signal: stop or reduce the run, record it, wait until the signal clears, continue. Temperatures and
   the boot NVMe's warning-temperature time are still recorded in every run record, never a pull-back; any
-  critical-temperature time growth aborts the run in every mode (operator decision, 1 November 2026 (D32)).
+  critical-temperature time growth aborts the run in every mode (operator decision, 1 November 2026 (D32)); its
+  `critical_warning` bits other than bit 1 abort too and bit 1 (over-temperature) is recorded only (D33).
 - **Run length (operator ruling, 1 November 2026, superseding D2):** no run-length cap on fsp01; 24-hour, drift and
   soak runs are allowed and in scope. Every run, short or long, carries a per-run heartbeat source and a heartbeat
   timeout that covers its whole length, enforced by `card-guard` (M0 §11 V05). Card time is still one heavy run at a

@@ -93,6 +93,15 @@ enum Ev {
     HeartbeatEof,
 }
 
+/// Kills and reaps the kernel-log reader. Every end of a run calls it, the early returns included, so no `journalctl
+/// -f` (or a fixture's stand-in) outlives the guard.
+fn end_kernel_log(klog: &mut Option<Child>) {
+    if let Some(mut k) = klog.take() {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+}
+
 fn spawn_piped(cmd: &[String]) -> Option<Child> {
     let (prog, args) = cmd.split_first()?;
     Command::new(prog)
@@ -267,6 +276,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         throttle_signals: Vec::new(),
         nvme_t2: None,
         nvme_warning: None,
+        nvme_critical_warning: None,
         fixture_root: def.fixture_root.clone(),
         last_samples: Vec::new(),
     };
@@ -440,6 +450,26 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     heartbeat_thread(hb, tx.clone());
     drop(tx);
 
+    // D33: the critical_warning field is recorded from the baseline sample on; a drive already reporting a
+    // drive-failure bit is not run on (the same abort as during the run, before the workload starts).
+    if let Some(s0) = &smart0 {
+        let mut cw = guard::NvmeCriticalWarning::default();
+        cw.add(s0);
+        result.nvme_critical_warning = Some(cw);
+        if let Some(trigger) = guard::nvme_drive_failure(s0) {
+            stop.store(true, Ordering::SeqCst);
+            end_kernel_log(&mut klog);
+            return finish(
+                result,
+                EndReason::Aborted {
+                    trigger: trigger.into(),
+                    source: "nvme-smart-log".into(),
+                },
+                0.0,
+            );
+        }
+    }
+
     // The workload, in its own process group.
     let spawned = def.workload.split_first().and_then(|(p, a)| {
         let so = std::fs::File::create(out_dir.join("workload.stdout")).ok()?;
@@ -455,6 +485,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     });
     let Some(mut child) = spawned else {
         stop.store(true, Ordering::SeqCst);
+        end_kernel_log(&mut klog);
         return finish(
             result,
             EndReason::StartFailed {
@@ -533,6 +564,17 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
                     smart_watch.last_ok = now();
                     smart_now = Some(t);
                     smart_now_at = now();
+                    // D33: record the critical_warning field (bit 1, over-temperature, is information only) and
+                    // abort on a drive-failure bit in every on_throttle mode, before every other rule.
+                    if let Some(cw) = &mut result.nvme_critical_warning {
+                        cw.add(&t);
+                    }
+                    if let Some(trigger) = guard::nvme_drive_failure(&t) {
+                        break 'run EndReason::Aborted {
+                            trigger: trigger.into(),
+                            source: "nvme-smart-log".into(),
+                        };
+                    }
                     // Drive protection (D32): critical-temperature time ends the run in every on_throttle mode.
                     if let Some(s0) = &smart0
                         && guard::nvme_critical(s0, &t)
@@ -734,10 +776,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     }
     // Stop the samplers: the kernel-log reader is ours to kill; the privileged loop must end by itself.
     stop.store(true, Ordering::SeqCst);
-    if let Some(mut k) = klog {
-        let _ = k.kill();
-        let _ = k.wait();
-    }
+    end_kernel_log(&mut klog);
     if let Some(mut c) = smart {
         drop(rx);
         let t = Instant::now();
@@ -1160,6 +1199,120 @@ mod tests {
                  echo -- || exit 4; sleep 1; i=$((i+1)); w=$((w+1)); k=$((k+1)); done"
             ),
         )
+    }
+
+    /// A smart-log loop like [`warning_series`] whose `critical_warning` is `base` on every read, switching to `then`
+    /// after `after` reads when given (D33).
+    fn cw_series(fx: &Fx, name: &str, base: u64, then: Option<(u32, u64)>) -> Vec<String> {
+        let (after, to) = then.unwrap_or((1_000_000, base));
+        fx.script(
+            name,
+            &format!(
+                "i=292610; w=578; k=0; while :; do cw={base}; [ $k -ge {after} ] && cw={to}; \
+                 printf '{{\"critical_warning\":%s,\"warning_temp_time\":%s,\"critical_comp_time\":0,\"thm_temp1_trans_count\":86774,\"thm_temp2_trans_count\":20922,\"thm_temp1_total_time\":1056803,\"thm_temp2_total_time\":%s}}\\n' \"$cw\" \"$w\" \"$i\" || exit 3; \
+                 echo -- || exit 4; sleep 1; i=$((i+1)); w=$((w+1)); k=$((k+1)); done"
+            ),
+        )
+    }
+
+    #[test]
+    fn d33_a_bit1_only_series_does_not_trip() {
+        // XO decision from standing orders, 1 November 2026 (D33): the drive's over-temperature flag (bit 1) is a
+        // temperature reading, recorded and never a pull-back (window 5's fit showed 2 in every sample).
+        let fx = Fx::new("cw-bit1", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = cw_series(&fx, "smart-cw-bit1", 2, None);
+        let mut d = fx.def(&["sleep", "5"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert!(r.labels.is_empty() && r.throttle_signals.is_empty());
+        let cw = r
+            .nvme_critical_warning
+            .expect("critical_warning is recorded");
+        assert_eq!((cw.baseline, cw.end, cw.seen_bits), (2, 2, 2), "{cw:?}");
+        assert!(
+            cw.bit1_samples >= 2 && cw.bit1_samples == cw.samples,
+            "{cw:?}"
+        );
+    }
+
+    #[test]
+    fn d33_drive_failure_bits_abort_in_stop_and_label_modes() {
+        // D33: every critical_warning bit other than bit 1 (here 2, 3, 0, 4 and a reserved bit) stops the run in every mode,
+        // during the run and at the baseline sample.
+        let cases = [
+            (0b100_u64, "nvme-critical-warning-reliability"),
+            (0b1000, "nvme-critical-warning-read-only"),
+            (0b1, "nvme-critical-warning-spare"),
+            // Every bit other than bit 1 aborts (SEAM-19 owner review of #175): bit 4 and a reserved bit.
+            (1 << 4, "nvme-critical-warning-volatile-backup"),
+            (1 << 6, "nvme-critical-warning-unknown-bit"),
+        ];
+        for mode in [OnThrottle::Stop, OnThrottle::Label] {
+            for (bits, trigger) in cases {
+                let fx = Fx::new(&format!("cw-{bits}-{mode:?}"), 96_000);
+                let mut env = fx.env();
+                // Bit 1 set throughout, the failure bit added after two reads.
+                env.nvme_loop = cw_series(&fx, "smart-cw", 2, Some((2, 2 | bits)));
+                let mut d = fx.def(&["sleep", "20"], 30);
+                d.nvme_t2_idle_rate = Some(1.0);
+                d.on_throttle = mode;
+                let r = run(&d, &env, hb());
+                assert_eq!(
+                    r.end,
+                    EndReason::Aborted {
+                        trigger: trigger.into(),
+                        source: "nvme-smart-log".into()
+                    },
+                    "DENY ({mode:?}, {bits:#b}): {r:?}"
+                );
+                assert!(r.survivors.is_empty());
+                assert_eq!(r.nvme_critical_warning.map(|c| c.seen_bits), Some(2 | bits));
+            }
+        }
+        // A drive that already reports reliability degraded at the baseline is not run on.
+        let fx = Fx::new("cw-baseline", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = cw_series(&fx, "smart-cw-base", 0b100, None);
+        // The kernel-log reader records its PID: an early abort must still end it (no `journalctl -f` left behind).
+        let pid_file = fx.dir.join("klog.pid");
+        env.journalctl = fx.script(
+            "klog-pid",
+            &format!("echo $$ > '{}'; exec sleep 600", pid_file.display()),
+        );
+        let mut d = fx.def(&["sleep", "20"], 30);
+        d.on_throttle = OnThrottle::Label;
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "nvme-critical-warning-reliability".into(),
+                source: "nvme-smart-log".into()
+            },
+            "DENY at the baseline: {r:?}"
+        );
+        let pid = fs::read_to_string(&pid_file).expect("the reader started");
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kernel-log reader {pid} outlived the guard"
+        );
+        // PRESERVE: in label mode an ordinary throttle signal (a kernel temp_warn) still only labels the run.
+        let fx = Fx::new("cw-label-keep", 96_000);
+        let mut env = fx.env();
+        env.journalctl = fx.script(
+            "klog-warn-cw",
+            "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature'; exec sleep 600",
+        );
+        let mut d = fx.def(&["sleep", "3"], 30);
+        d.on_throttle = OnThrottle::Label;
+        let r = run(&d, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
     }
 
     #[test]
