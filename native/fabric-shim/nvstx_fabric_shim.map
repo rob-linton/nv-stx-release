@@ -1,0 +1,8 @@
+/* SEAM-10 §3.24: the fabric shim exports exactly one symbol. Everything else, including the C++ runtime pieces the
+ * shim instantiates, stays local. Checked by tests/check_exports.sh (nm -D) and tests/fabric_tests.cpp (dlopen). */
+{
+  global:
+    nvstx_fabric_query_api;
+  local:
+    *;
+};

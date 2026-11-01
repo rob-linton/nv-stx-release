@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.15
+# x-nv-stx-seam-version: 0.16
 #
 # The only crates and modules where `unsafe` may appear (SEAM-01 §3.10; INV-WS-05). Enforced by
 # `cargo xtask check-unsafe`, which also requires the SEAM-10 §3.15 four-clause `// SAFETY:` comment
@@ -13,6 +13,9 @@
 crate = [
   { name = "nv-stx-nvidia-sys",    policy = "native",     modules = ["*"],              owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
   { name = "nv-stx-nvidia",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
+  # the fabric shim pair (SEAM-10 §3.24, SEAM-01 §3.10; D35 item 4):
+  { name = "nv-stx-fabric-sys",    policy = "native",     modules = ["*"],              owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
+  { name = "nv-stx-fabric",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
   { name = "nv-stx-transport",     policy = "restricted", modules = ["buffer::raw"],    owner-seam = "SEAM-09", qualification = "CT-TR-*" },
   # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04):
   { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },

@@ -28,7 +28,7 @@ extern "C" {
 /* SEAM-10 §3.6: ABI version and the seam document version (diagnostic only, §3.2 step 4). */
 #define NVSTX_SHIM_ABI_MAJOR 1u
 #define NVSTX_SHIM_ABI_MINOR 0u
-#define NVSTX_SHIM_SEAM_VERSION "0.4"
+#define NVSTX_SHIM_SEAM_VERSION "0.5"
 
 /* ---- §3.5 status codes: 0 is the only success value ---- */
 typedef int32_t nvstx_status_t;

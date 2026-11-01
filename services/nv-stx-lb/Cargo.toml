@@ -14,6 +14,9 @@ provider-cp-021 = ["dep:nv-stx-cp-021-s3"]
 default = ["provider-cp-013", "provider-cp-015", "provider-cp-018", "provider-cp-021"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
 generic = ["provider-cp-013", "provider-cp-018", "provider-cp-021"]
+# D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
+# nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
+provider-fabric = ["dep:nv-stx-fabric-transport"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -41,6 +44,7 @@ nv-stx-cp-013-placement = { workspace = true, optional = true }
 nv-stx-cp-015-nvidia-transport = { workspace = true, optional = true }
 nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-021-s3 = { workspace = true, optional = true }
+nv-stx-fabric-transport = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]

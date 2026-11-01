@@ -61,6 +61,9 @@ pub struct Layers {
     /// Providers that may depend on `nv-stx-nvidia`.
     #[serde(rename = "native-providers", default)]
     pub native_providers: BTreeMap<String, String>,
+    /// Providers that may depend on `nv-stx-fabric` (SEAM-01 §3.3, CT-WS-54; SEAM-10 §3.24).
+    #[serde(rename = "fabric-providers", default)]
+    pub fabric_providers: BTreeMap<String, String>,
     /// Providers that may depend on `nv-stx-kms-core`.
     #[serde(rename = "kms-providers", default)]
     pub kms_providers: BTreeMap<String, KmsProvider>,
@@ -205,6 +208,8 @@ impl Layers {
                 (r(tl) < 3 && tl != "L2n")
                     || (to == "nv-stx-runtime" && process)
                     || (to == "nv-stx-nvidia" && self.native_providers.contains_key(&from.name))
+                    // SEAM-01 INV-WS-02: only [fabric-providers] reach the fabric shim's safe crate (CT-WS-54)
+                    || (to == "nv-stx-fabric" && self.fabric_providers.contains_key(&from.name))
                     || (to == "nv-stx-kms-core" && self.kms_providers.contains_key(&from.name))
             }
             "L5p" => false,
@@ -257,6 +262,12 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             if d.name == "nv-stx-nvidia-sys" && p.name != "nv-stx-nvidia" {
                 f.err(format!(
                     "INV-WS-07: {} -> nv-stx-nvidia-sys (only nv-stx-nvidia may)",
+                    p.name
+                ));
+            }
+            if d.name == "nv-stx-fabric-sys" && p.name != "nv-stx-fabric" {
+                f.err(format!(
+                    "INV-WS-07: {} -> nv-stx-fabric-sys (only nv-stx-fabric may)",
                     p.name
                 ));
             }
@@ -906,6 +917,67 @@ mod tests {
             &["nv-stx-nvidia-sys"],
         )]);
         assert!(!only_edges(&sys, &l).ok());
+    }
+
+    /// CT-WS-54 (SEAM-01 §3.3): only `[fabric-providers]` reach `nv-stx-fabric`, only `nv-stx-fabric` reaches
+    /// `nv-stx-fabric-sys`, and the kernel and core-only artifacts reach no `nv-stx-fabric*` crate.
+    #[test]
+    fn ct_ws_54_fabric_providers_only() {
+        let l = layers();
+        // PRESERVE: the listed provider -> nv-stx-fabric, and the safe crate -> its -sys crate.
+        let good = ws(vec![
+            test_pkg(
+                "nv-stx-fabric-transport",
+                meta(Some("static")),
+                &["nv-stx-fabric", "nv-stx-transport"],
+            ),
+            test_pkg("nv-stx-fabric", meta(None), &["nv-stx-fabric-sys"]),
+        ]);
+        assert!(only_edges(&good, &l).ok(), "{:?}", only_edges(&good, &l));
+        // DENY: a provider outside [fabric-providers] -> nv-stx-fabric.
+        let other = ws(vec![test_pkg(
+            "nv-stx-cp-015-nvidia-transport",
+            meta(Some("static")),
+            &["nv-stx-fabric"],
+        )]);
+        assert!(!only_edges(&other, &l).ok());
+        // DENY: the listed provider straight to the -sys crate.
+        let sys = ws(vec![test_pkg(
+            "nv-stx-fabric-transport",
+            meta(Some("static")),
+            &["nv-stx-fabric-sys"],
+        )]);
+        assert!(!only_edges(&sys, &l).ok());
+        // DENY: the NVIDIA safe crate -> the fabric -sys crate (no same-layer row).
+        let cross = ws(vec![test_pkg(
+            "nv-stx-nvidia",
+            meta(None),
+            &["nv-stx-fabric-sys"],
+        )]);
+        assert!(!only_edges(&cross, &l).ok());
+        // DENY: a service straight to the safe crate (L7 never reaches L2n).
+        let svc = ws(vec![test_pkg(
+            "nv-stx-storage",
+            meta(None),
+            &["nv-stx-fabric"],
+        )]);
+        assert!(!only_edges(&svc, &l).ok());
+        // DENY: the kernel and the core-only artifacts, through the provider (INV-WS-08, INV-WS-09).
+        for from in ["nv-stx-kernel", "nv-stx-agent", "nv-stxctl"] {
+            let w = ws(vec![
+                test_pkg(from, meta(None), &["nv-stx-fabric-transport"]),
+                test_pkg(
+                    "nv-stx-fabric-transport",
+                    meta(Some("static")),
+                    &["nv-stx-fabric"],
+                ),
+                test_pkg("nv-stx-fabric", meta(None), &["nv-stx-fabric-sys"]),
+            ]);
+            assert!(
+                !check_forbidden(&w, &l).ok(),
+                "{from} must not reach nv-stx-fabric*"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 pub const NVSTX_SHIM_ABI_MAJOR: u32 = 1;
 pub const NVSTX_SHIM_ABI_MINOR: u32 = 0;
-pub const NVSTX_SHIM_SEAM_VERSION: &[u8; 4] = b"0.4\0";
+pub const NVSTX_SHIM_SEAM_VERSION: &[u8; 4] = b"0.5\0";
 pub const NVSTX_OK: u32 = 0;
 pub const NVSTX_E_INVALID_ARGUMENT: i32 = -1;
 pub const NVSTX_E_OUT_OF_BOUNDS: i32 = -2;

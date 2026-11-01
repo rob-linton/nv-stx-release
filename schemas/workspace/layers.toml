@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.15
+# x-nv-stx-seam-version: 0.16
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -12,14 +12,14 @@ L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto"
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
        "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk"]
-L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia"]
+L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia", "nv-stx-fabric-sys", "nv-stx-fabric"]
 L3  = ["nv-stx-kernel"]
 L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
 L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-dedup",
        "nv-stx-cp-010-compression", "nv-stx-cp-011-crypto-at-rest", "nv-stx-cp-012-ec", "nv-stx-cp-013-placement",
        "nv-stx-cp-014-xfs-store", "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc",
        "nv-stx-cp-018-authz", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-cp-021-s3",
-       "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference"]
+       "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference", "nv-stx-fabric-transport"]
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
@@ -53,7 +53,7 @@ L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identit
 #   nv-stx-net -> nv-stx-admission                         SEAM-01 OD-WS-19 default (a) (with SEAM-11/12/21)
 #   nv-stx-net / -transport / -locks -> nv-stx-platform    SEAM-01 OD-WS-20 default (b) = SEAM-26 OD-NVP-19 (b)
 #   nv-stx-metadata -> s3 / auth / locks / admission       SEAM-03 OD-MD-25
-L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"]]
+L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"], ["nv-stx-fabric", "nv-stx-fabric-sys"]]
 L5p = [["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt"], ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"]]
 L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 
@@ -62,6 +62,9 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 "nv-stx-cp-010-compression"      = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
 "nv-stx-cp-011-crypto-at-rest"   = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
 "nv-stx-cp-012-ec"               = "engine access lent by CP-015 (SEAM-10 OD-FFI-17)"
+
+[fabric-providers]        # L5 packages that may depend on L2n nv-stx-fabric (never on nv-stx-fabric-sys) (SEAM-01 §3.3, CT-WS-54)
+"nv-stx-fabric-transport" = "non-NVIDIA RDMA provider over the fabric shim (SEAM-10 §3.24; D35 item 4)"
 
 [kms-providers]           # L5 packages that may depend on L4 nv-stx-kms-core, and only through the listed modules
 "nv-stx-cp-022-kms-adapters" = { modules = ["custody"], reason = "implements CustodyProvider/ProviderOperation (SEAM-22 §3.17); linked only into nv-stx-kms (INV-WS-19)" }
@@ -122,14 +125,16 @@ EnrollmentGrantId = "0x00E8"
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
                    "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport"]
+                   "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport",
+                   "nv-stx-fabric-transport"]   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
 "nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
                    "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-types", "nv-stx-errors",
                    "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
-                   "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz"]
+                   "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
+                   "nv-stx-fabric-transport"]   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]
@@ -159,14 +164,15 @@ bins     = ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"]
 rule = "INV-WS-08"
 from = ["nv-stx-kernel"]
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "tikv-client", "hyper", "http", "quick-xml", "xml-rs", "roxmltree",
-      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-object-io", "nv-stx-extension"]
+      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
+      "nv-stx-object-io", "nv-stx-extension"]
 transitive = true
 
 [[forbidden]]
 rule = "INV-WS-09"
 from = ["nv-stx-agent", "nv-stxctl"]
-to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-kms-core", "tikv-client",
-      "nv-stx-object-io", "nv-stx-extension"]
+to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
+      "nv-stx-fabric-transport", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io", "nv-stx-extension"]
 transitive = true
 
 [[forbidden]]
