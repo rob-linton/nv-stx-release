@@ -1,4 +1,4 @@
-//! WP-M0-14 task 2, 2a and 3 run plans (`tests/benchmarks/m0/telemetry/`): each is a valid off-card definition, the card target
+//! WP-M0-14 task 2, 2a, 3 and 4 run plans (`tests/benchmarks/m0/telemetry/`): each is a valid off-card definition, the card target
 //! refuses it until the window operator adds build provenance, its guard definition validates, its file name is its
 //! run ID, and every assertion text and health marker it names is one the probe actually prints
 //! (`providers/cp-020-rack-telemetry/examples/quic_path_probe.rs`), so no assertion can be unsatisfiable.
@@ -33,7 +33,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         v.len(),
-        9,
+        14,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -159,6 +159,54 @@ fn ct_tel_35_p23_plans_bounded_and_ship_the_beside_binary() {
         .unwrap();
     assert_eq!(arg(&plain.guard.workload, "--ring-seconds"), None);
     assert_eq!(arg(&plain.guard.workload, "--ring-bytes"), None);
+}
+
+#[test]
+fn p40_plans_cover_1_4_16_64_and_a_baseline_only_run() {
+    let p40: Vec<RunPlan> = plans()
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.run_id.starts_with("m0-tel-p40-"))
+        .collect();
+    let mut producers = Vec::new();
+    let mut baseline_only = 0;
+    for p in &p40 {
+        let w = &p.guard.workload;
+        assert_eq!(w[0], "./platform_cost_probe", "{}", p.run_id);
+        // the probe's defaults and bounds (examples/platform_cost_probe.rs): pre/post 10 s, a 30 s child grace
+        let pre = arg(w, "--pre-seconds").unwrap_or(10);
+        let post = arg(w, "--post-seconds").unwrap_or(10);
+        if let Some(i) = w.iter().position(|a| a == "--run") {
+            // the only program the probe will start, shipped by the same plan
+            assert_eq!(w[i + 1], "./rack_publisher_proto", "{}", p.run_id);
+            assert!(
+                p.artifacts.iter().any(|a| a.name == "rack_publisher_proto"),
+                "{}: prototype not shipped",
+                p.run_id
+            );
+            assert_eq!(arg(w, "--observe-seconds"), None, "{}", p.run_id);
+            let k = arg(w, "--producers").expect("--producers");
+            assert!((1..=64).contains(&k), "{}: --producers {k}", p.run_id);
+            producers.push(k);
+            let s = arg(w, "--seconds").unwrap_or(60);
+            assert!((10..=60).contains(&s), "{}: --seconds {s}", p.run_id);
+            assert!(
+                pre + s + 30 + post < p.guard.max_duration_s,
+                "{}: the guard outlasts the windows and the child grace",
+                p.run_id
+            );
+        } else {
+            let s = arg(w, "--observe-seconds").expect("--observe-seconds");
+            assert!((10..=90).contains(&s), "{}", p.run_id);
+            assert!(pre + s + post < p.guard.max_duration_s, "{}", p.run_id);
+            baseline_only += 1;
+        }
+        assert_eq!(p.guard.on_throttle, OnThrottle::Stop, "{}", p.run_id);
+    }
+    producers.sort_unstable();
+    // design note task 4: 1, 4, 16 and 64 simulated producers, and the same windows with the prototype stopped
+    assert_eq!(producers, [1, 4, 16, 64]);
+    assert_eq!(baseline_only, 1, "one baseline-only run");
 }
 
 #[test]

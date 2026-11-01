@@ -65,6 +65,12 @@ name = "rack_publisher_proto"
 required-features = ["quic"]
 
 [[example]]
+# WP-M0-14 task 4 P-40 telemetry CPU/memory beside the platform baseline (std only; reads /proc; runs
+# ./rack_publisher_proto of the same build as its child). Builds with default features, so its unit tests run in CI.
+name = "platform_cost_probe"
+test = true
+
+[[example]]
 # WP-M0-14 task 4 P-41 audit spool write + fdatasync cost (std only; card run definitions in
 # tests/benchmarks/m0/telemetry/). Builds with default features, so its unit tests run in default CI.
 name = "spool_fsync_probe"
