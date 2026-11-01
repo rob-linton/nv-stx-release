@@ -1,0 +1,414 @@
+//! WP-M0-13 task 1 probe (test tooling, `artifact_kind = "example"`, never packaged; SEAM-01 INV-WS-50): same-DPU
+//! local IPC between two processes. SEQPACKET control socket plus one STREAM payload channel per (session,
+//! namespace), `SO_PEERCRED` on both, a single-use token bound on the control session, windows framed by the SEAM-09
+//! window header v1 (`nv_stx_transport::local_ipc::channel`). It reports throughput, per-window latency and copy
+//! counts as JSON lines.
+//!
+//! Modes:
+//!   selftest [--dir D] [--windows N]                  one process, two threads, the same uid (off-card harness)
+//!   server --dir D --expect-uid U [--windows N]       the storage side (card run: the service uid)
+//!   client --dir D [--windows N]                      the lb side (card run: the second local account)
+//!
+//! Labels: off-card output is `harness-health-only`, never DPU evidence. The bind frame (`NVPB`, token, version) is
+//! probe-local framing, not the SEAM-09 `PayloadChannelBind` v1 format, which is not written yet (design note S1).
+//! The probe binds only inside its own 0700 directory, never on a listener-registry path (design note S2).
+//! Copy counts are counted from the probe's own buffers (one user-space copy per side), not measured: phase 1 copies
+//! payload through the socket, so this is never a zero-copy claim (SEAM-09 INV-TR-42).
+
+use std::error::Error;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nv_stx_transport::local_ipc::channel::{Reader, StreamBinding, WindowCrc, Writer};
+use nv_stx_transport::local_ipc::peer::{PeerCred, check_payload_peer};
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketType, accept, bind, connect, listen,
+    recv, send, socket, sockopt,
+};
+
+type R<T> = Result<T, Box<dyn Error>>;
+
+const SIZES: [u32; 3] = [64 << 10, 1 << 20, 16 << 20];
+const BIND_MAGIC: &[u8; 4] = b"NVPB";
+const CLASS_RAW: u16 = 0x0401;
+
+struct Crc;
+impl WindowCrc for Crc {
+    fn crc32c(&self, data: &[u8]) -> u32 {
+        crc32c::crc32c(data)
+    }
+}
+
+fn cred(fd: impl AsFd) -> R<PeerCred> {
+    let c = sockopt::socket_peercred(fd)?;
+    Ok(PeerCred {
+        pid: c.pid.as_raw_pid(),
+        uid: c.uid.as_raw(),
+        gid: c.gid.as_raw(),
+    })
+}
+
+fn listener(path: &Path, ty: SocketType) -> R<OwnedFd> {
+    let fd = socket(AddressFamily::UNIX, ty, None)?;
+    bind(&fd, &SocketAddrUnix::new(path)?)?;
+    listen(&fd, 8)?;
+    Ok(fd)
+}
+
+fn dial(path: &Path, ty: SocketType) -> R<OwnedFd> {
+    let fd = socket(AddressFamily::UNIX, ty, None)?;
+    connect(&fd, &SocketAddrUnix::new(path)?)?;
+    Ok(fd)
+}
+
+fn token() -> R<[u8; 32]> {
+    let mut t = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut t)?;
+    Ok(t)
+}
+
+fn bind_frame(t: &[u8; 32]) -> [u8; 40] {
+    let mut f = [0u8; 40];
+    f[..4].copy_from_slice(BIND_MAGIC);
+    f[4..36].copy_from_slice(t);
+    f[36..].copy_from_slice(&1u32.to_le_bytes());
+    f
+}
+
+/// The probe's private directory: created mode 0700, and its mode is checked (harness health).
+fn private_dir(dir: &Path) -> R<u32> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)?;
+    let m = fs::metadata(dir)?;
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "NO_DATA: {} is not private (mode {:o})",
+            dir.display(),
+            m.permissions().mode()
+        )
+        .into());
+    }
+    Ok(m.uid())
+}
+
+#[derive(Default)]
+struct ServerReport {
+    refused_unexpected_uid: u32,
+    refused_payload_peer: u32,
+    refused_token_reuse: u32,
+    cases: Vec<String>,
+}
+
+/// One server session: accepts control connections until one passes the uid check (counting refusals), binds the
+/// payload channel by token, measures every size, then checks the token is single use.
+fn serve(dir: &Path, expect_uid: u32, windows: u32, simulate_refusals: u32) -> R<ServerReport> {
+    let ctl = listener(&dir.join("control.sock"), SocketType::SEQPACKET)?;
+    let pay = listener(&dir.join("payload.sock"), SocketType::STREAM)?;
+    let mut rep = ServerReport::default();
+    let mut simulated = simulate_refusals;
+    let (c, cc) = loop {
+        let c = accept(&ctl)?;
+        let cc = cred(&c)?;
+        // The F60 pair: the wrong uid is refused on this listener before the expected uid is accepted. Off card the
+        // wrong peer is simulated by checking the first connection against a different expected uid.
+        let want = if simulated > 0 {
+            expect_uid.wrapping_add(1)
+        } else {
+            expect_uid
+        };
+        match check_payload_peer(want, cc, cc) {
+            Ok(()) => break (c, cc),
+            Err(_) => {
+                rep.refused_unexpected_uid += 1;
+                simulated = simulated.saturating_sub(1);
+                send(&c, b"REFUSED", SendFlags::empty())?;
+            }
+        }
+    };
+    let t = token()?;
+    send(&c, &t, SendFlags::empty())?;
+    // The payload channel: the same peer as the control session, and the token as its first frame.
+    let (p, pc) = {
+        let p = accept(&pay)?;
+        let pc = cred(&p)?;
+        (p, pc)
+    };
+    if check_payload_peer(expect_uid, cc, pc).is_err() {
+        rep.refused_payload_peer += 1;
+        return Err("NO_DATA: payload peer differs from the control peer".into());
+    }
+    let mut ps = UnixStream::from(p);
+    let mut first = [0u8; 40];
+    ps.read_exact(&mut first)?;
+    if first != bind_frame(&t) {
+        return Err("NO_DATA: payload bind frame does not carry the session token".into());
+    }
+    let mut buf = vec![0u8; SIZES[SIZES.len() - 1] as usize];
+    for (i, &size) in SIZES.iter().enumerate() {
+        let b = StreamBinding {
+            stream_id: i as u64 + 1,
+            execution_gen: 1,
+            class: CLASS_RAW,
+            window: size,
+        };
+        let mut rd = Reader::new(&mut ps, b, Some(&Crc));
+        let start = Instant::now();
+        let mut bytes = 0u64;
+        let mut n = 0u32;
+        loop {
+            let got = rd
+                .recv(&mut buf[..size as usize])
+                .map_err(|e| format!("stream {i}: {e:?}"))?;
+            bytes += got.len as u64;
+            n += 1;
+            // Per-window acknowledgement on the control session: the client times send -> ack.
+            send(&c, &got.window_seq.to_le_bytes(), SendFlags::empty())?;
+            if got.end_of_stream {
+                break;
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        if n != windows {
+            return Err(
+                format!("NO_DATA: size {size}: {n} windows received, {windows} sent").into(),
+            );
+        }
+        rep.cases.push(format!(
+            "{{\"side\":\"server\",\"window\":{size},\"windows\":{n},\"credits\":1,\"bytes\":{bytes},\
+             \"secs\":{secs:.6},\"mib_per_s\":{:.1}}}",
+            bytes as f64 / (1u64 << 20) as f64 / secs.max(1e-9)
+        ));
+    }
+    // Single use: a second payload connection presenting the same token is refused.
+    let p2 = accept(&pay)?;
+    let mut p2s = UnixStream::from(p2);
+    let mut again = [0u8; 40];
+    if p2s.read_exact(&mut again).is_ok() && again == bind_frame(&t) {
+        rep.refused_token_reuse += 1;
+        p2s.write_all(b"REFUSED")?;
+    }
+    Ok(rep)
+}
+
+#[derive(Default)]
+struct ClientReport {
+    refused_before_accept: u32,
+    reuse_refused: bool,
+    cases: Vec<String>,
+}
+
+fn client(dir: &Path, windows: u32, attempts: u32) -> R<ClientReport> {
+    let mut rep = ClientReport::default();
+    let mut t = [0u8; 32];
+    let mut c = None;
+    for _ in 0..attempts {
+        let fd = dial(&dir.join("control.sock"), SocketType::SEQPACKET)?;
+        let (n, _) = recv(&fd, &mut t[..], RecvFlags::empty())?;
+        if n == 32 {
+            c = Some(fd);
+            break;
+        }
+        rep.refused_before_accept += 1;
+    }
+    let c = c.ok_or("NO_DATA: control session never accepted")?;
+    let mut ps = UnixStream::from(dial(&dir.join("payload.sock"), SocketType::STREAM)?);
+    ps.write_all(&bind_frame(&t))?;
+    let payload: Vec<u8> = (0..SIZES[SIZES.len() - 1])
+        .map(|i| (i % 251) as u8)
+        .collect();
+    for (i, &size) in SIZES.iter().enumerate() {
+        let b = StreamBinding {
+            stream_id: i as u64 + 1,
+            execution_gen: 1,
+            class: CLASS_RAW,
+            window: size,
+        };
+        let mut wr = Writer::new(&mut ps, b, Some(&Crc));
+        let mut lat = Vec::with_capacity(windows as usize);
+        for w in 0..windows {
+            let start = Instant::now();
+            wr.send(&payload[..size as usize], w + 1 == windows)
+                .map_err(|e| format!("send: {e:?}"))?;
+            let mut ack = [0u8; 4];
+            let (n, _) = recv(&c, &mut ack[..], RecvFlags::empty())?;
+            if n != 4 || u32::from_le_bytes(ack) != w {
+                return Err(format!("NO_DATA: ack {w} missing or out of order").into());
+            }
+            lat.push(start.elapsed());
+        }
+        lat.sort();
+        let pct = |p: usize| lat[(lat.len() - 1) * p / 100].as_secs_f64() * 1e6;
+        rep.cases.push(format!(
+            "{{\"side\":\"client\",\"window\":{size},\"windows\":{windows},\"latency_us_p50\":{:.1},\
+             \"latency_us_p99\":{:.1},\"user_copies_per_byte\":1,\"kernel_copies_per_byte\":\"2 (counted, not measured)\"}}",
+            pct(50),
+            pct(99)
+        ));
+    }
+    // Present the same token again on a new payload connection: it must be refused.
+    let mut again = UnixStream::from(dial(&dir.join("payload.sock"), SocketType::STREAM)?);
+    again.write_all(&bind_frame(&t))?;
+    again.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut answer = [0u8; 7];
+    rep.reuse_refused = again.read_exact(&mut answer).is_ok() && &answer == b"REFUSED";
+    Ok(rep)
+}
+
+fn selftest(dir: &Path, windows: u32) -> R<Vec<String>> {
+    let uid = private_dir(dir)?;
+    let d = dir.to_path_buf();
+    let server = std::thread::spawn(move || serve(&d, uid, windows, 1).map_err(|e| e.to_string()));
+    // The listeners exist before the client dials (harness health: bounded wait).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(dir.join("control.sock").exists() && dir.join("payload.sock").exists()) {
+        if Instant::now() > deadline {
+            return Err("NO_DATA: listeners did not appear".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let c = client(dir, windows, 3)?;
+    let s = server
+        .join()
+        .map_err(|_| "NO_DATA: server thread panicked")??;
+    let mut out = s.cases;
+    out.extend(c.cases);
+    // Harness health after the run: the F60 pair and the single-use token both observed.
+    let healthy = s.refused_unexpected_uid == 1
+        && c.refused_before_accept == 1
+        && s.refused_token_reuse == 1
+        && c.reuse_refused
+        && s.refused_payload_peer == 0;
+    out.push(format!(
+        "{{\"summary\":true,\"label\":\"harness-health-only\",\"peer_refusal\":\"simulated-same-uid\",\
+         \"refused_unexpected_uid\":{},\"accepted_expected_uid\":1,\"token_reuse_refused\":{},\"healthy\":{healthy}}}",
+        s.refused_unexpected_uid, c.reuse_refused
+    ));
+    if !healthy {
+        return Err("NO_DATA: harness health failed after the run".into());
+    }
+    Ok(out)
+}
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn default_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("nvstx-ipc-probe-{}", std::process::id()))
+}
+
+fn run(args: &[String]) -> R<Vec<String>> {
+    let windows: u32 = arg(args, "--windows")
+        .map(|w| w.parse())
+        .transpose()?
+        .unwrap_or(32)
+        .max(1);
+    let dir = arg(args, "--dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_dir);
+    match args.get(1).map(String::as_str) {
+        Some("selftest") => {
+            let r = selftest(&dir, windows);
+            let _ = fs::remove_dir_all(&dir);
+            r
+        }
+        Some("server") => {
+            let expect: u32 = arg(args, "--expect-uid")
+                .ok_or("server needs --expect-uid")?
+                .parse()?;
+            private_dir(&dir)?;
+            let s = serve(&dir, expect, windows, 0)?;
+            let mut out = s.cases;
+            out.push(format!(
+                "{{\"summary\":true,\"side\":\"server\",\"refused_unexpected_uid\":{},\"token_reuse_refused\":{}}}",
+                s.refused_unexpected_uid, s.refused_token_reuse
+            ));
+            Ok(out)
+        }
+        Some("client") => {
+            let c = client(&dir, windows, 1)?;
+            let mut out = c.cases;
+            out.push(format!(
+                "{{\"summary\":true,\"side\":\"client\",\"token_reuse_refused\":{}}}",
+                c.reuse_refused
+            ));
+            Ok(out)
+        }
+        _ => Err(
+            "usage: ipc-probe selftest|server|client [--dir D] [--windows N] [--expect-uid U]"
+                .into(),
+        ),
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut out = std::io::stdout().lock();
+    match run(&args) {
+        Ok(lines) => {
+            for l in lines {
+                let _ = writeln!(out, "{l}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = writeln!(std::io::stderr(), "ipc-probe: {msg}");
+            // A harness failure is NO DATA (exit 3), never a measurement.
+            std::process::ExitCode::from(if msg.starts_with("NO_DATA") { 3 } else { 1 })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_reports_every_case_the_f60_pair_and_single_use_token() {
+        let dir = std::env::temp_dir().join(format!("nvstx-ipc-probe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = selftest(&dir, 4).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        // Three sizes on each side plus the summary.
+        assert_eq!(out.len(), 7, "{out:#?}");
+        for size in SIZES {
+            assert!(
+                out.iter().any(|l| l.contains("\"side\":\"server\"")
+                    && l.contains(&format!("\"window\":{size},")))
+            );
+            assert!(
+                out.iter().any(|l| l.contains("\"side\":\"client\"")
+                    && l.contains(&format!("\"window\":{size},")))
+            );
+        }
+        let summary = out.last().unwrap();
+        assert!(summary.contains("\"refused_unexpected_uid\":1"));
+        assert!(summary.contains("\"accepted_expected_uid\":1"));
+        assert!(summary.contains("\"token_reuse_refused\":true"));
+        assert!(summary.contains("\"label\":\"harness-health-only\""));
+    }
+
+    #[test]
+    fn a_shared_directory_is_no_data() {
+        let dir = std::env::temp_dir().join(format!("nvstx-ipc-probe-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let e = private_dir(&dir).unwrap_err().to_string();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(e.starts_with("NO_DATA"), "{e}");
+    }
+}
