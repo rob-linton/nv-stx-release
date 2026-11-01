@@ -6,7 +6,9 @@
 //!
 //! Since SEAM-03 0.5 also `CredentialAnswer`, `LbVerifiedContext`, `ResolveRead`, `PageWindow`, the `LookupLimits`
 //! request, `LbReadPlan`, `PageSummary`, `LayoutTag` and the `ReleaseState` codes of the `0x81` release row; the
-//! read-plan token payload is [`crate::read_plan`]. `ReadPolicyState` follows in a later slice.
+//! read-plan token payload is [`crate::read_plan`]. Also `ReadPolicyState` and the guards half of its answer
+//! ([`PolicyGuardValues`]); the answer's `bucket: Option<BucketContext>` waits for SEAM-02's `BucketContext` in
+//! nv-stx-types.
 
 use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration, PolicyGeneration};
 use nv_stx_types::id::{
@@ -14,10 +16,12 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::{
-    ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardSet, PublicVersionSelector,
-    VersionKind, VersionSeq,
+    ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet,
+    PublicVersionSelector, VersionKind, VersionSeq,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use core::num::NonZeroU64;
 
 use crate::error::MdCodecError;
 
@@ -524,5 +528,140 @@ pub fn release_state_from_code(c: u32) -> Result<ReleaseState, MdCodecError> {
         _ => Err(MdCodecError::ValueMalformed(
             "release_state unspecified or unknown",
         )),
+    }
+}
+
+/// §3.16 `ReadPolicyState.guard_keys`: at most 32 SEAM-14 guard keys.
+pub const POLICY_GUARD_KEYS_MAX: usize = 32;
+/// §3.16 `ReadPolicyState.bucket`: a bucket name of at most 63 bytes.
+pub const BUCKET_NAME_MAX: usize = 63;
+
+/// Whether the data plane may read a guard kind (SEAM-02 §3.13b codes `0x0001`-`0x0006`). Data-plane guards are
+/// namespace-local; principal and tenant state reach a namespace only through `PrincipalMirror` and `TenantMirror`.
+/// The administrative kinds `Principal`, `Tenant` and `System` (`0x0008`-`0x000A`) are outside the namespace, and
+/// `SystemMirror` (`0x0007`) has no v1 emitter (owner ruling, lane nv-stx, 2 November 2026).
+fn is_readable_kind(k: &PolicyGuardKey) -> bool {
+    match k {
+        PolicyGuardKey::NsPolicy { .. }
+        | PolicyGuardKey::BucketPolicy { .. }
+        | PolicyGuardKey::Folder { .. }
+        | PolicyGuardKey::Credential { .. }
+        | PolicyGuardKey::PrincipalMirror { .. }
+        | PolicyGuardKey::TenantMirror => true,
+        PolicyGuardKey::SystemMirror
+        | PolicyGuardKey::Principal { .. }
+        | PolicyGuardKey::Tenant { .. }
+        | PolicyGuardKey::System => false,
+    }
+}
+
+/// `ReadPolicyState` (C2 method 8): a fixed-shape point read of guard values and bucket context for the LB's CP-018
+/// evaluation (OD-MD-23; SEAM-14 §3.8). No ranges, no filters, no other families.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ReadPolicyState {
+    /// The namespace endpoint (SEAM-02 0x0015), never a listener.
+    pub endpoint: EndpointId,
+    pub endpoint_generation: EndpointGeneration,
+    /// From the verified SigningKeyGrant (SEAM-07 §3.6.4).
+    pub credential: CredentialRef,
+    /// SEAM-14 §3.12 kinds inside the endpoint's namespace, at most 32.
+    pub guard_keys: Vec<PolicyGuardKey>,
+    /// The bucket name from the request, at most 63 bytes; its name rules are SEAM-02's `BucketName`.
+    pub bucket: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for ReadPolicyState {
+    // SEAM-18 INV-TEL-10: a bucket name is customer data; only its length is rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReadPolicyState")
+            .field("endpoint", &self.endpoint)
+            .field("endpoint_generation", &self.endpoint_generation)
+            .field("credential", &self.credential)
+            .field("guard_keys", &self.guard_keys)
+            .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+impl ReadPolicyState {
+    /// The §3.16 shape: at most 32 guard keys, every one a readable namespace kind, and a bucket name of at most 63
+    /// bytes.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ReadPolicyState";
+        // SEAM-03 INV-MD-34: a fixed-shape point read, never a query; the bound holds before any read
+        if self.guard_keys.len() > POLICY_GUARD_KEYS_MAX {
+            return Err(ShapeReject::shape(OP, "more than 32 guard keys"));
+        }
+        // SEAM-03 INV-MD-04: every key is read inside the endpoint's namespace; an administrative-domain key would
+        // take the read outside that one scope, and SystemMirror has no v1 emitter
+        if !self.guard_keys.iter().all(is_readable_kind) {
+            return Err(ShapeReject::shape(OP, "a guard kind outside 0x0001-0x0006"));
+        }
+        if self
+            .bucket
+            .as_ref()
+            .is_some_and(|b| b.len() > BUCKET_NAME_MAX)
+        {
+            return Err(ShapeReject::shape(OP, "bucket name above 63 bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// What one guard read found (owner ruling, lane nv-stx, 2 November 2026): the record's generation, which is
+/// non-zero by type, or an explicit `Absent` when the requested key has no record. Absence is never omitted and never
+/// written as generation 0. It is not a `PolicyGuardSet` pair: how a decision binds absence is an open SEAM-14
+/// decision, so no conversion into a set exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardRead {
+    Present(NonZeroU64),
+    Absent,
+}
+
+impl GuardRead {
+    /// A present record's generation as read.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for generation 0, which no DM generation takes (SEAM-02 INV-DM-22).
+    pub fn present(generation: u64) -> Result<Self, ShapeReject> {
+        // SEAM-02 INV-DM-22: generations start at 1; a 0 is never read as "absent" or as a value
+        NonZeroU64::new(generation)
+            .map(Self::Present)
+            .ok_or(ShapeReject::shape("ReadPolicyState", "guard generation 0"))
+    }
+}
+
+/// The guards half of `PolicyStateAnswer` (§3.16): every requested key exactly once with what the read found, all at
+/// one read timestamp. The other half, `bucket: Option<BucketContext>` (SEAM-02 §3.13), waits for nv-stx-types.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyGuardValues {
+    pub guards: Vec<(PolicyGuardKey, GuardRead)>,
+}
+
+impl PolicyGuardValues {
+    /// The answer holds every distinct requested key exactly once, and no other key ("returns guard generations …
+    /// only"; owner ruling 2 (a)/(b)).
+    pub fn check_against(&self, request: &ReadPolicyState) -> Result<(), ShapeReject> {
+        const OP: &str = "ReadPolicyState";
+        // SEAM-03 INV-MD-34: the answer never carries a guard the fixed-shape request did not name
+        for (i, (k, _)) in self.guards.iter().enumerate() {
+            if !request.guard_keys.contains(k) {
+                return Err(ShapeReject::shape(OP, "an answered key was not requested"));
+            }
+            if self.guards.iter().take(i).any(|(earlier, _)| earlier == k) {
+                return Err(ShapeReject::shape(OP, "a key answered twice"));
+            }
+        }
+        // the answered keys are distinct and requested, so equal counts mean no requested key was left out
+        let distinct = request
+            .guard_keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| !request.guard_keys.iter().take(*i).any(|e| e == *k))
+            .count();
+        if self.guards.len() != distinct {
+            return Err(ShapeReject::shape(OP, "a requested key was not answered"));
+        }
+        Ok(())
     }
 }

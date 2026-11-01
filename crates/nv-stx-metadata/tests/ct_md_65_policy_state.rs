@@ -1,0 +1,202 @@
+//! CT-MD-65 (unit half, policy state): the SEAM-03 §3.16 `ReadPolicyState` request and the guards half of its answer
+//! (SEAM-03 0.5; OD-MD-23), with lane nv-stx's owner rulings of 2 November 2026.
+//!
+//! - PRESERVE: 32 guard keys covering all six readable kinds (SEAM-02 §3.13b `0x0001`-`0x0006`) and a 63-byte bucket
+//!   name are accepted, and so is a request without a bucket. An answer with every requested key exactly once,
+//!   present or explicitly `Absent`, is accepted.
+//! - DENY: 33 keys; a 64-byte name; each administrative kind (`0x0008`-`0x000A`) and `SystemMirror` (`0x0007`, no v1
+//!   emitter), alone or mixed into an otherwise valid list. An answer with an unrequested key, a key twice, or a
+//!   missing requested key is refused, as is a generation 0.
+//! - The bucket name never reaches `Debug`.
+//!
+//! The bounds 32 and 63 and the refused kinds are written by hand from SEAM-03 §3.16, the SEAM-02 §3.13b table and the
+//! owner rulings. The real-card half (CP-019 serving the read at one timestamp) is NOT_AVAILABLE: there is no adapter
+//! server yet, and the card is held.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::num::NonZeroU64;
+
+use nv_stx_metadata::lb_adapter::{GuardRead, PolicyGuardValues, ReadPolicyState};
+use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
+use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId, TenantId};
+use nv_stx_types::{CredentialRef, FolderPrefix, PolicyGuardKey};
+
+fn bucket_id(b: u8) -> BucketId {
+    BucketId::from_bytes([b; 16]).unwrap()
+}
+
+/// One key of each of the six kinds the data plane reads (SEAM-02 §3.13b `0x0001`-`0x0006`).
+fn readable_kinds() -> Vec<PolicyGuardKey> {
+    vec![
+        PolicyGuardKey::NsPolicy { stripe: 3 },
+        PolicyGuardKey::BucketPolicy {
+            bucket: bucket_id(0x30),
+        },
+        PolicyGuardKey::Folder {
+            bucket: bucket_id(0x30),
+            prefix: FolderPrefix::new(b"reports/").unwrap(),
+        },
+        PolicyGuardKey::Credential {
+            credential: CredentialId::from_bytes([0x18; 16]).unwrap(),
+        },
+        PolicyGuardKey::PrincipalMirror {
+            principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        },
+        PolicyGuardKey::TenantMirror,
+    ]
+}
+
+/// The refused kinds, written by hand: `SystemMirror` (`0x0007`, no v1 emitter) and the administrative
+/// `Principal`, `Tenant` and `System` (`0x0008`-`0x000A`).
+fn refused_kinds() -> Vec<PolicyGuardKey> {
+    vec![
+        PolicyGuardKey::SystemMirror,
+        PolicyGuardKey::Principal {
+            principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        },
+        PolicyGuardKey::Tenant {
+            tenant: TenantId::from_bytes([0x01; 16]).unwrap(),
+        },
+        PolicyGuardKey::System,
+    ]
+}
+
+/// `n` keys: the six readable kinds, then distinct `NsPolicy` stripes.
+fn keys(n: usize) -> Vec<PolicyGuardKey> {
+    let mut k = readable_kinds();
+    let mut stripe = 100u16;
+    while k.len() < n {
+        k.push(PolicyGuardKey::NsPolicy { stripe });
+        stripe += 1;
+    }
+    k.truncate(n);
+    k
+}
+
+fn req(guard_keys: Vec<PolicyGuardKey>, bucket: Option<Vec<u8>>) -> ReadPolicyState {
+    ReadPolicyState {
+        endpoint: EndpointId::from_bytes([0x15; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(3).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x18; 16]).unwrap(),
+            generation: CredentialGeneration::new(4).unwrap(),
+        },
+        guard_keys,
+        bucket,
+    }
+}
+
+#[test]
+fn ct_md_65_read_policy_state_preserve_namespace_keys_at_the_limits() {
+    assert_eq!(
+        keys(32).len(),
+        32,
+        "harness: the builder makes the count asked for"
+    );
+    assert!(req(keys(32), Some(vec![b'b'; 63])).check_shape().is_ok());
+    assert!(req(readable_kinds(), None).check_shape().is_ok());
+    assert!(
+        req(Vec::new(), Some(b"photos".to_vec()))
+            .check_shape()
+            .is_ok()
+    );
+}
+
+#[test]
+fn ct_md_65_read_policy_state_deny_over_the_limits() {
+    // paired positive of the same shape one below each limit
+    assert!(req(keys(32), Some(vec![b'b'; 63])).check_shape().is_ok());
+    assert!(req(keys(33), Some(vec![b'b'; 63])).check_shape().is_err());
+    assert!(req(keys(32), Some(vec![b'b'; 64])).check_shape().is_err());
+}
+
+#[test]
+fn ct_md_65_read_policy_state_deny_administrative_guard_kinds() {
+    for refused in refused_kinds() {
+        // alone
+        let r = req(vec![refused.clone()], None).check_shape();
+        assert!(r.is_err(), "{refused:?} accepted alone");
+        assert!(!r.unwrap_err().is_evidence_rejection());
+        // mixed into an otherwise valid list, which on its own is accepted
+        let mut mixed = readable_kinds();
+        assert!(req(mixed.clone(), None).check_shape().is_ok());
+        mixed.insert(3, refused.clone());
+        assert!(
+            req(mixed, None).check_shape().is_err(),
+            "{refused:?} accepted inside a list"
+        );
+    }
+}
+
+fn present(g: u64) -> GuardRead {
+    GuardRead::Present(NonZeroU64::new(g).unwrap())
+}
+
+fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyGuardValues {
+    PolicyGuardValues { guards }
+}
+
+#[test]
+fn ct_md_65_policy_guard_values_every_requested_key_exactly_once() {
+    let request = req(readable_kinds(), None);
+    let all: Vec<_> = readable_kinds()
+        .into_iter()
+        .map(|k| (k, present(7)))
+        .collect();
+    // PRESERVE: every requested key, in request order and reversed; an explicit Absent for a key with no record
+    assert!(answer(all.clone()).check_against(&request).is_ok());
+    let mut reversed = all.clone();
+    reversed.reverse();
+    assert!(answer(reversed).check_against(&request).is_ok());
+    let mut with_absent = all.clone();
+    with_absent[2].1 = GuardRead::Absent;
+    assert!(answer(with_absent).check_against(&request).is_ok());
+    // PRESERVE: a request that names a key twice is answered once for it
+    let mut dup_request = readable_kinds();
+    dup_request.push(PolicyGuardKey::TenantMirror);
+    assert!(
+        answer(all.clone())
+            .check_against(&req(dup_request, None))
+            .is_ok()
+    );
+
+    // DENY: a requested key left out (never omitted, owner ruling 2 (a)), and the empty answer
+    assert!(answer(all[..5].to_vec()).check_against(&request).is_err());
+    assert!(answer(Vec::new()).check_against(&request).is_err());
+    // DENY: an unrequested key (another bucket's policy), even with a requested key dropped to keep the count
+    let mut foreign = all[..5].to_vec();
+    foreign.push((
+        PolicyGuardKey::BucketPolicy {
+            bucket: bucket_id(0x31),
+        },
+        present(7),
+    ));
+    assert!(answer(foreign).check_against(&request).is_err());
+    // DENY: a key answered twice, with the same or another value
+    let mut twice = all.clone();
+    twice.push((all[1].0.clone(), GuardRead::Absent));
+    assert!(answer(twice).check_against(&request).is_err());
+}
+
+#[test]
+fn ct_md_65_guard_read_generation_zero_is_refused() {
+    // PRESERVE: the first generation and the largest
+    assert_eq!(GuardRead::present(1).unwrap(), present(1));
+    assert_eq!(GuardRead::present(u64::MAX).unwrap(), present(u64::MAX));
+    // DENY: 0 is neither a value nor "absent" (owner ruling 2 (a); SEAM-02 INV-DM-22)
+    let e = GuardRead::present(0).unwrap_err();
+    assert!(!e.is_evidence_rejection());
+    assert_ne!(GuardRead::Absent, present(1));
+}
+
+#[test]
+fn ct_md_65_read_policy_state_bucket_name_never_reaches_debug() {
+    let shown = format!("{:?}", req(keys(2), Some(b"payroll-archive".to_vec())));
+    assert!(!shown.contains("payroll"), "bucket name leaked: {shown}");
+    assert!(shown.contains("bucket_len: Some(15)"), "{shown}");
+}
