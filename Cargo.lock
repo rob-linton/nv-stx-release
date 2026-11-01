@@ -1636,6 +1636,7 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "nv-stx-nvidia",
+ "serde_json",
 ]
 
 [[package]]
