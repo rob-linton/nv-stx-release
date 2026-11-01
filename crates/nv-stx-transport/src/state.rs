@@ -139,7 +139,8 @@ impl Slot {
         use SlotState as S;
         let next = match (self.state, ev) {
             (S::Cleared, E::Allocate) => {
-                // SEAM-09 INV-TR-05, INV-TR-31: owner_gen strictly increases; never wraps.
+                // SEAM-09 INV-TR-05: a new owner gets a new ownership generation.
+                // SEAM-09 INV-TR-31: owner_gen strictly increases; it never wraps.
                 self.owner_gen = self
                     .owner_gen
                     .checked_add(1)
@@ -153,7 +154,8 @@ impl Slot {
             (S::InFlight, E::Submit) => S::InFlight,
             (S::InFlight, E::AllCompletionsObserved) => S::Completed,
             (S::InFlight, E::FenceConfirmed) => S::Fenced,
-            // SEAM-09 INV-TR-04, INV-TR-35: unknown device state is quarantine, never completion.
+            // SEAM-09 INV-TR-04: timeout, death and a debugger stop never end a DMA lifetime.
+            // SEAM-09 INV-TR-35: unknown device state is quarantine, never completion.
             (
                 S::InFlight,
                 E::Timeout | E::PeerDeath | E::DebuggerStop | E::ProviderErrorUnknownState,
