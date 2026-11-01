@@ -1,0 +1,14 @@
+# about: sub_kind 6 is undefined
+# token_kind: 1
+# expect: MD_TOKEN_INVALID
+# length: 95
+06                                               # sub_kind 6
+A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF  # principal_hash
+B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF  # (cont.)
+40 41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F  # query_fingerprint
+50 51 52 53 54 55 56 57 58 59 5A 5B 5C 5D 5E 5F  # (cont.)
+00 13                                            # resume_len, big-endian
+70 68 6F 74 6F 73 2F 32 30 32 36 2F 61 2E 6A 70  # resume (19 bytes)
+67 00 01                                         # (cont.)
+01                                               # resume_flags 0x01
+00 00 00 00 00 00 00 07                          # policy_generation 7, big-endian

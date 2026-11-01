@@ -20,6 +20,9 @@ pub enum MdCodecError {
     /// `MD_SCOPE_VIOLATION`: a scan bound, transaction member or continuation outside the scope's family header
     /// (INV-MD-04, INV-MD-07). The reason never reaches a caller; concealed rendering is SEAM-20 §3.9's.
     ScopeViolation(&'static str),
+    /// `MD_TOKEN_INVALID`: a continuation payload that does not decode or does not match the request (§3.10). The
+    /// reason is never rendered: every token failure looks the same to the caller.
+    TokenInvalid(&'static str),
 }
 
 impl MdCodecError {
@@ -32,6 +35,7 @@ impl MdCodecError {
             Self::UnknownRequiredCapability(_) => "MD_UNKNOWN_REQUIRED_CAPABILITY",
             Self::BoundExceeded(_) => "MD_BOUND_EXCEEDED",
             Self::ScopeViolation(_) => "MD_SCOPE_VIOLATION",
+            Self::TokenInvalid(_) => "MD_TOKEN_INVALID",
         }
     }
 
@@ -44,6 +48,7 @@ impl MdCodecError {
             Self::UnknownRequiredCapability(_) => md::MD_UNKNOWN_REQUIRED_CAPABILITY,
             Self::BoundExceeded(_) => md::MD_BOUND_EXCEEDED,
             Self::ScopeViolation(_) => md::MD_SCOPE_VIOLATION,
+            Self::TokenInvalid(_) => md::MD_TOKEN_INVALID,
         }
     }
 }
@@ -63,7 +68,8 @@ impl fmt::Display for MdCodecError {
             Self::KeyMalformed(w)
             | Self::ValueMalformed(w)
             | Self::BoundExceeded(w)
-            | Self::ScopeViolation(w) => {
+            | Self::ScopeViolation(w)
+            | Self::TokenInvalid(w) => {
                 write!(f, "{}: {w}", self.code())
             }
             Self::OwnershipMismatch => f.write_str(self.code()),
@@ -100,6 +106,7 @@ mod tests {
                 MdCodecError::ScopeViolation("x"),
                 ErrorKind::PermissionDenied,
             ),
+            (MdCodecError::TokenInvalid("x"), ErrorKind::InvalidArgument),
         ];
         for (e, kind) in cases {
             let name = e.code();
