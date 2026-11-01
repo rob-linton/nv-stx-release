@@ -7,7 +7,7 @@
 # Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
 # (sources in fuzz_targets/<name with underscores>.rs).
 # Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
-# their 14-day quarantine is checked by hand in each PR that adopts one (evidence/builds/wp-m0-11-12-fuzz/).
+# `xtask ci` checks this graph with cargo-deny against fuzz/deny.toml. No publication-age rule (SEAM-01 0.4).
 [workspace]
 resolver = "3"
 members  = []
@@ -28,11 +28,11 @@ nv-stx-metadata = { path = "../crates/nv-stx-metadata" }
 # WP-M0-09 task 1 part B3b (SEAM-10 §3.19 cargo-fuzz row): range checks and completion decoding of the safe API.
 nv-stx-nvidia   = { path = "../crates/nv-stx-nvidia" }
 
-# Quarantine (SEAM-01 INV-WS-38): libfuzzer-sys's build chain resolved to releases under 14 days old on 1 Nov 2026
-# (cc 1.10.0 of 23 Oct, find-msvc-tools 0.1.15 of 19 Oct). fuzz/Cargo.lock holds them at the root lockfile's
-# versions instead (`cargo update --precise`: cc 1.8.0 of 11 Oct, find-msvc-tools 0.1.14 of 25 Sep). They are
-# transitive, so the pin lives in the committed lockfile (a pin-only [build-dependencies] entry trips nightly
-# cargo's unused-dependency lint); `cargo fuzz build` keeps an existing lockfile. Re-check ages on any re-lock.
+# Historical (1 Nov 2026, before SEAM-01 0.4 removed the 14-day quarantine): libfuzzer-sys's build chain resolved to
+# cc 1.10.0 and find-msvc-tools 0.1.15; fuzz/Cargo.lock holds them at the root lockfile's versions instead
+# (`cargo update --precise`: cc 1.8.0, find-msvc-tools 0.1.14). They are transitive, so the pin lives in the committed
+# lockfile (a pin-only [build-dependencies] entry trips nightly cargo's unused-dependency lint); `cargo fuzz build`
+# keeps an existing lockfile. The hold is no longer required; the fuzz owners may re-lock.
 
 [lints.rust]
 unsafe_code = "deny"   # our target code takes no unsafe; the fuzz_target! entry point is libfuzzer-sys's

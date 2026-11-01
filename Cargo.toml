@@ -104,8 +104,9 @@ nv-stx-cp-022-kms-adapters     = { path = "providers/cp-022-kms-adapters", versi
 nv-stx-cp-023-admin            = { path = "providers/cp-023-admin", version = "=0.1.0" }
 nv-stx-authn-reference         = { path = "providers/authn-reference", version = "=0.1.0" }
 
-# third-party. Every adopted version is at least 14 days old (INV-WS-38, `cargo xtask check-deps`) and classified
-# in schemas/workspace/dependency-policy.toml. Security-critical crates use exact "=" pins.
+# third-party. Every adopted version is classified in schemas/workspace/dependency-policy.toml (INV-WS-38,
+# `cargo xtask check-deps`) and passes cargo-deny; there is no minimum publication age (SEAM-01 0.4). Security-critical
+# crates use exact "=" pins.
 # Crypto and TLS pins and feature sets from the WP-M0-10 notes (PLANS/implementation/notes/
 # WP-M0-10-crypto-tls-pins-and-test-plan.md §1, §1.1). aws-lc-rs is the primary crypto provider and rustls uses it
 # (MVP §10 L720); `ring` is allowed (operator ruling, 1 November 2026: not a FIPS-certified project; SEAM-01
@@ -139,8 +140,8 @@ tokio         = { version = "=1.53.3", default-features = false }
 # SEAM-18 OD-TEL-06 "one stack, exact pins", XO decision of 1 November 2026, option (B) (WP-M0-14 task 1;
 # PLANS/implementation/notes/WP-M0-14-quic-stack-selection.md). rustls on the aws-lc-rs provider only; no `ring` or
 # `openssl` in the graph. web-transport-quinn turns on quinn's `platform-verifier`, `bloom` and `runtime-tokio` itself.
-# The moq-dev crates release several times a month, so every one is pinned exactly at a release at least 14 days old
-# (INV-WS-38). Used only behind CP-020's `quic` feature.
+# The moq-dev crates release several times a month, so every one is pinned exactly. Used only behind CP-020's `quic`
+# feature.
 quinn               = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 web-transport-quinn = { version = "=0.13.2", default-features = false, features = ["aws-lc-rs"] }   # 2026-10-07
 web-transport-proto = { version = "=0.6.2", default-features = false }   # 2026-09-02 (0.6.3 of 2026-10-23 is < 14 days)

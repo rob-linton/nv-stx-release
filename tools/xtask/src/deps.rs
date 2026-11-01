@@ -12,9 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-/// Minimum age of an adopted third-party release (INV-WS-38).
-pub const MIN_AGE_DAYS: i64 = 14;
-
 /// The dev-only fuzz workspace's cargo-deny config (SEAM-01 §3.14; its CT ID is assigned by SEAM-01 0.4, lane nv-stx).
 pub const FUZZ_DENY: &str = "fuzz/deny.toml";
 /// The only crate fuzz/deny.toml may grant a licence exception beyond the root policy, and that licence.
@@ -202,91 +199,23 @@ impl Policy {
     }
 }
 
-/// Days since 1970-01-01 for a `YYYY-MM-DD` date (civil-from-days inverse; proleptic Gregorian).
-pub fn days(date: &str) -> Option<i64> {
-    let mut it = date.get(..10)?.split('-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let d: i64 = it.next()?.parse().ok()?;
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-/// Third-party lock entries in `new` that are not in `base` (newly adopted versions).
-pub fn new_entries(new: &[LockEntry], base: &[LockEntry]) -> Vec<LockEntry> {
-    let b: BTreeSet<(&str, &str)> = base
-        .iter()
-        .map(|e| (e.name.as_str(), e.version.as_str()))
-        .collect();
-    new.iter()
-        .filter(|e| e.is_registry() && !b.contains(&(e.name.as_str(), e.version.as_str())))
-        .cloned()
-        .collect()
-}
-
-/// CT-WS-28: every newly adopted entry must have been published at least 14 days before `today`.
-pub fn check_ages(
-    entries: &[LockEntry],
-    dates: &BTreeMap<String, String>,
-    today: &str,
-    f: &mut Findings,
-) {
-    let Some(t) = days(today) else {
-        f.err(format!("INV-WS-38: bad --today {today}"));
-        return;
-    };
-    for e in entries {
-        let key = format!("{} {}", e.name, e.version);
-        match dates.get(&key).and_then(|d| Some((d, days(d)?))) {
-            None => f.err(format!(
-                "INV-WS-38: no publish date for {key} (crates.io unreachable and not cached)"
-            )),
-            Some((d, p)) if t - p < MIN_AGE_DAYS => {
-                f.err(format!(
-                    "INV-WS-38: {key} was published {d}, {} days before {today} (< {MIN_AGE_DAYS})",
-                    t - p
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-}
-
-/// Fetches crates.io publish dates for `entries`, using and refreshing the cache file.
-pub fn fetch_dates(entries: &[LockEntry], cache: &Path) -> Result<BTreeMap<String, String>> {
-    let mut dates: BTreeMap<String, String> = std::fs::read_to_string(cache)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    for e in entries {
-        let key = format!("{} {}", e.name, e.version);
-        if dates.contains_key(&key) {
-            continue;
-        }
-        let url = format!("https://crates.io/api/v1/crates/{}/{}", e.name, e.version);
-        let body = run_capture(
-            Command::new("curl")
-                .args(["-fsS", "--max-time", "20", "-A", "nv-stx-xtask-check-deps"])
-                .arg(&url),
+/// Names of the third-party (crates.io) packages in `locks` (path, contents): the set `check_classes` classifies.
+///
+/// No publication-age rule applies (INV-WS-38 as rewritten in SEAM-01 0.4: the operator decision of 1 November 2026
+/// removed the 14-day quarantine). cargo-deny advisories, bans, licences and sources, exact pins and `--locked`
+/// (INV-WS-12, CT-WS-14) guard what a lockfile adopts, so a release published yesterday is judged like any other.
+pub fn lock_names(locks: &[(String, String)]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (path, text) in locks {
+        let entries = parse_lock(text).with_context(|| format!("parsing {path}"))?;
+        names.extend(
+            entries
+                .into_iter()
+                .filter(LockEntry::is_registry)
+                .map(|e| e.name),
         );
-        if let Ok(b) = body
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&b)
-            && let Some(c) = v["version"]["created_at"].as_str()
-        {
-            dates.insert(key, c.chars().take(10).collect());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1100)); // crates.io crawler policy: 1 request/s
     }
-    if let Some(p) = cache.parent() {
-        std::fs::create_dir_all(p).ok();
-    }
-    std::fs::write(cache, serde_json::to_string_pretty(&dates)?).ok();
-    Ok(dates)
+    Ok(names)
 }
 
 /// Classification of every third-party package plus build-script, proc-macro and native completeness.
@@ -412,8 +341,8 @@ pub fn check_banned_direct(
 }
 
 /// CT-WS-14: a lockfile that changed against the base ref without any manifest change of its workspace is rejected
-/// (a lock-only `cargo update`, including a `--precise` quarantine downgrade, must be pinned in the manifest that
-/// adopts the version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
+/// (a lock-only `cargo update`, including a `--precise` change, must be pinned in the manifest that adopts the
+/// version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
 /// SDK crate manifests, because the nested workspace resolves the SDK crates by path.
 pub fn lock_without_manifest(changed: &[String]) -> Vec<String> {
     let mut v = Vec::new();
@@ -451,35 +380,154 @@ pub fn check_native_sources(root: &Path, files: &[String], f: &mut Findings) {
     }
 }
 
-fn today_utc() -> Result<String> {
-    // the build tool reads the wall clock for a quarantine date only; trusted time (SEAM-06) is a runtime concern
-    #[allow(clippy::disallowed_methods)]
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let d = i64::try_from(secs / 86_400)?;
-    // civil_from_days
-    let z = d + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    Ok(format!("{y:04}-{m:02}-{day:02}"))
+/// The advisory canary's crate: smallvec 1.6.0 is affected by RUSTSEC-2021-0003 (buffer overflow in
+/// `SmallVec::insert_many`, patched in 1.6.1). A long-published advisory, so the canary never depends on the newest
+/// advisory-db entries.
+pub const CANARY_FLAGGED: (&str, &str) = ("1.6.0", "RUSTSEC-2021-0003");
+/// The patched version: the paired positive that tells a working cargo-deny from a broken harness.
+pub const CANARY_PATCHED: &str = "1.6.1";
+const CANARY_METADATA: &str = include_str!("../fixtures/deny-canary.metadata.json");
+
+/// Outcome of the advisory canary (CT-WS-05): `cargo deny check advisories` with the root `deny.toml` over a one-crate
+/// graph, once at the flagged version and once at the patched version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanaryVerdict {
+    /// The flagged version failed naming the advisory and the patched version passed.
+    Pass,
+    /// cargo-deny accepted the flagged version: the root policy no longer fails a RUSTSEC-flagged release.
+    ProductFailure(String),
+    /// The patched version failed too, or the failure did not name the advisory: cargo-deny, the advisory database or
+    /// the fixture is broken, so the run proves nothing (NO DATA, not a pass).
+    HarnessFailure(String),
+}
+
+/// Judges the two canary runs: (success, combined output) for the flagged and the patched graph.
+pub fn canary_verdict(
+    flagged: (bool, &str),
+    patched: (bool, &str),
+    advisory: &str,
+) -> CanaryVerdict {
+    if !patched.0 {
+        return CanaryVerdict::HarnessFailure(format!(
+            "the patched graph (smallvec {CANARY_PATCHED}) failed cargo-deny advisories too"
+        ));
+    }
+    if flagged.0 {
+        return CanaryVerdict::ProductFailure(format!(
+            "cargo-deny passed smallvec {}, which {advisory} flags",
+            CANARY_FLAGGED.0
+        ));
+    }
+    if !flagged.1.contains(advisory) {
+        return CanaryVerdict::HarnessFailure(format!(
+            "the flagged graph failed without naming {advisory}"
+        ));
+    }
+    CanaryVerdict::Pass
+}
+
+/// Writes the canary graph at `version` under `dir`: the manifest, a lockfile and the cargo-metadata document that
+/// cargo-deny reads (`--metadata-path`), so the run needs no registry access, only the advisory database.
+pub fn write_canary(dir: &Path, version: &str) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"deny-canary\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\
+             license = \"MIT\"\n\n[dependencies]\nsmallvec = \"={version}\"\n\n[workspace]\n"
+        ),
+    )?;
+    std::fs::write(dir.join("src/lib.rs"), "")?;
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"deny-canary\"\nversion = \"0.0.0\"\ndependencies = [\"smallvec\"]\n\n\
+             [[package]]\nname = \"smallvec\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ),
+    )?;
+    let dir_text = dir
+        .to_str()
+        .context("canary directory is not valid UTF-8")?;
+    let meta = dir.join("metadata.json");
+    std::fs::write(
+        &meta,
+        CANARY_METADATA
+            .replace("@FIXTURE_DIR@", dir_text)
+            .replace("@SMALLVEC_VERSION@", version),
+    )?;
+    Ok(meta)
+}
+
+/// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)").
+#[allow(clippy::print_stdout)] // CLI report
+pub fn run_canary(root: &Path) -> Result<bool> {
+    let base = root.join("target/xtask/deny-canary");
+    let run = |version: &str| -> Result<(bool, String)> {
+        let meta = write_canary(&base.join(version), version)?;
+        let out = Command::new("cargo")
+            .current_dir(root)
+            .args(["deny", "--color", "never", "--metadata-path"])
+            .arg(&meta)
+            .arg("--config")
+            .arg(root.join("deny.toml"))
+            .args(["check", "advisories"])
+            .output()
+            .context("spawning cargo deny")?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok((out.status.success(), text))
+    };
+    let flagged = run(CANARY_FLAGGED.0)?;
+    let patched = run(CANARY_PATCHED)?;
+    let verdict = canary_verdict(
+        (flagged.0, &flagged.1),
+        (patched.0, &patched.1),
+        CANARY_FLAGGED.1,
+    );
+    match &verdict {
+        CanaryVerdict::Pass => println!(
+            "deny canary: smallvec {} refused ({}), smallvec {CANARY_PATCHED} accepted",
+            CANARY_FLAGGED.0, CANARY_FLAGGED.1
+        ),
+        CanaryVerdict::ProductFailure(m) => println!("  error: CT-WS-05 deny canary: {m}"),
+        CanaryVerdict::HarnessFailure(m) => {
+            println!("  error: CT-WS-05 deny canary HARNESS FAILURE (no data): {m}");
+            println!(
+                "{}",
+                patched.1.lines().take(20).collect::<Vec<_>>().join("\n")
+            );
+        }
+    }
+    Ok(verdict == CanaryVerdict::Pass)
 }
 
 /// Options of `check-deps`.
 #[derive(Debug, Default)]
 pub struct Opts {
-    /// Git ref the lockfile is compared against (default `origin/main`).
+    /// Git ref the lockfile rule (CT-WS-14) is compared against (default `origin/main`).
     pub base: Option<String>,
-    /// `YYYY-MM-DD` override for the quarantine date.
-    pub today: Option<String>,
-    /// JSON map `"name version" → "YYYY-MM-DD"` instead of crates.io.
-    pub dates: Option<String>,
+}
+
+/// The only flags `check-deps` takes. A retired flag (`--today`, `--dates`: the 14-day quarantine, removed in
+/// SEAM-01 0.4) or a typo is refused, so a caller never believes a check ran that no longer exists.
+pub const FLAGS: [&str; 1] = ["--base"];
+
+/// The `check-deps` arguments (after the command name) that are not a known flag or a known flag's value.
+pub fn unknown_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if FLAGS.contains(&a.as_str()) {
+            it.next();
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// Entry point.
@@ -490,8 +538,8 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     let policy = Policy::load(root)?;
     let mut f = Findings::default();
     let base = opts.base.clone().unwrap_or_else(|| "origin/main".into());
-    // the quarantine and CT-WS-14 lockfile rules compare against the base; an unresolvable base fails the gate
-    // instead of silently comparing against nothing
+    // the CT-WS-14 lockfile rule compares against the base; an unresolvable base fails the gate instead of silently
+    // comparing against nothing
     if run_capture(Command::new("git").current_dir(root).args([
         "rev-parse",
         "--verify",
@@ -501,50 +549,23 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     .is_err()
     {
         f.err(format!(
-            "INV-WS-38: base ref `{base}` does not resolve (fetch it, or pass --base REF)"
+            "INV-WS-12: base ref `{base}` does not resolve (fetch it, or pass --base REF)"
         ));
         return Ok(f.report("check-deps"));
     }
-    let mut new = Vec::new();
-    let mut lock_names = BTreeSet::new();
-    // Known INV-WS-38 gap (noted for SEAM-01 0.4, not closed here): the quarantine and class checks read the shipped
-    // lockfiles only. fuzz/Cargo.lock (the dev-only cargo-fuzz graph) is not checked here, so a PR that adopts a fuzz
-    // dependency verifies its crates.io publish dates by hand and records them (fuzz/Cargo.toml header).
+    let mut shipped = Vec::new();
     for lock in SHIPPED_LOCKS {
-        let path = root.join(lock);
-        if !path.exists() {
-            continue;
+        if root.join(lock).exists() {
+            shipped.push((lock.to_owned(), read(&root.join(lock))?));
         }
-        let cur = parse_lock(&read(&path)?)?;
-        lock_names.extend(
-            cur.iter()
-                .filter(|e| e.is_registry())
-                .map(|e| e.name.clone()),
-        );
-        let old = run_capture(
-            Command::new("git")
-                .current_dir(root)
-                .args(["show", &format!("{base}:{lock}")]),
-        )
-        .ok()
-        .map(|t| parse_lock(&t))
-        .transpose()?
-        .unwrap_or_default();
-        new.extend(new_entries(&cur, &old));
     }
-    let dates = match &opts.dates {
-        Some(p) => serde_json::from_str(&read(Path::new(p))?)?,
-        None => fetch_dates(&new, &root.join("target/xtask/crate-dates.json"))?,
-    };
-    let today = match &opts.today {
-        Some(t) => t.clone(),
-        None => today_utc()?,
-    };
+    // The class checks read the shipped lockfiles only; fuzz/Cargo.lock (the dev-only cargo-fuzz graph) is checked
+    // by cargo-deny against fuzz/deny.toml in `xtask ci`.
+    let lock_names = lock_names(&shipped)?;
     println!(
-        "check-deps: {} newly adopted third-party version(s) vs {base}; quarantine date {today}",
-        new.len()
+        "check-deps: {} third-party package(s) in the shipped lockfiles; no publication-age rule (SEAM-01 0.4)",
+        lock_names.len()
     );
-    check_ages(&new, &dates, &today, &mut f);
     check_classes(&ws, &layers, &policy, &lock_names, &mut f);
     let mut manifests = Vec::new();
     let mut sources = Vec::new();
@@ -563,12 +584,6 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
-    let mut shipped = Vec::new();
-    for lock in SHIPPED_LOCKS {
-        if root.join(lock).exists() {
-            shipped.push((lock.to_owned(), read(&root.join(lock))?));
-        }
-    }
     let fuzz_deny = root.join(FUZZ_DENY);
     let fuzz_deny = if fuzz_deny.exists() {
         Some(read(&fuzz_deny)?)
@@ -594,54 +609,104 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
 mod tests {
     use super::*;
 
-    fn e(n: &str, v: &str) -> LockEntry {
-        LockEntry {
-            name: n.into(),
-            version: v.into(),
-            source: Some("registry+https://github.com/rust-lang/crates.io-index".into()),
-            checksum: None,
-        }
+    /// A lockfile with one crates.io package `name version` (plus a first-party path package, which is never
+    /// classified).
+    fn lock_with(name: &str, version: &str) -> String {
+        format!(
+            "version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+             [[package]]\nname = \"nv-stx-x\"\nversion = \"0.1.0\"\n"
+        )
     }
 
+    /// CT-WS-28 (SEAM-01 0.4): a version published the day before (`fresh 1.0.0`, 2026-10-31, checked on 2026-11-01)
+    /// passes check-deps once it is classified, because no publication-age rule exists; an unclassified version still
+    /// fails (the paired DENY that keeps the PRESERVE half from passing vacuously).
     #[test]
-    fn ct_ws_28_quarantine_14_days() {
-        let dates: BTreeMap<String, String> = [
-            ("young 1.0.0".to_owned(), "2026-10-29".to_owned()),
-            ("old 1.0.0".to_owned(), "2026-10-12".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let mut f = Findings::default();
-        check_ages(&[e("young", "1.0.0")], &dates, "2026-11-01", &mut f);
-        assert!(f.has("3 days before"), "{f:?}");
-        let mut f = Findings::default();
-        check_ages(&[e("old", "1.0.0")], &dates, "2026-11-01", &mut f);
-        assert!(f.ok(), "{f:?}");
-        let mut f = Findings::default();
-        check_ages(&[e("unknown", "1.0.0")], &dates, "2026-11-01", &mut f);
-        assert!(!f.ok(), "a missing date fails closed");
-    }
+    fn ct_ws_28_fresh_release_passes_check_deps() {
+        let policy = Policy::parse("[library]\ncrates = [\"fresh\"]\n").unwrap();
+        let layers = Layers::load(&crate::root()).unwrap();
+        let ws = Workspace::default();
 
-    #[test]
-    fn new_entries_are_the_lock_delta() {
-        let n = new_entries(&[e("a", "1.0.0"), e("b", "2.0.0")], &[e("a", "1.0.0")]);
-        assert_eq!(n, vec![e("b", "2.0.0")]);
-    }
-
-    #[test]
-    fn days_is_correct() {
-        assert_eq!(days("1970-01-01"), Some(0));
+        let names = lock_names(&[("Cargo.lock".into(), lock_with("fresh", "1.0.0"))]).unwrap();
         assert_eq!(
-            days("2026-11-01")
-                .zip(days("2026-10-18"))
-                .map(|(a, b)| a - b),
-            Some(14)
+            names,
+            BTreeSet::from(["fresh".to_owned()]),
+            "path packages are not third-party"
+        );
+        let mut f = Findings::default();
+        check_classes(&ws, &layers, &policy, &names, &mut f);
+        assert!(
+            f.ok(),
+            "a classified release published yesterday passes: {f:?}"
+        );
+
+        let names = lock_names(&[("Cargo.lock".into(), lock_with("stray", "1.0.0"))]).unwrap();
+        let mut f = Findings::default();
+        check_classes(&ws, &layers, &policy, &names, &mut f);
+        assert!(f.has("stray is not classified"), "{f:?}");
+    }
+
+    /// CT-WS-05 advisory canary: only "flagged fails naming the advisory, patched passes" is a pass; cargo-deny
+    /// accepting the flagged version is a product failure; a failing patched run or an unnamed failure is the harness.
+    #[test]
+    fn ct_ws_05_advisory_canary_verdict() {
+        let id = CANARY_FLAGGED.1;
+        let named = format!("error[vulnerability]: ...\n  ├ ID: {id}\nadvisories FAILED");
+        assert_eq!(
+            canary_verdict((false, &named), (true, "advisories ok"), id),
+            CanaryVerdict::Pass
+        );
+        assert!(matches!(
+            canary_verdict((true, "advisories ok"), (true, "advisories ok"), id),
+            CanaryVerdict::ProductFailure(_)
+        ));
+        assert!(matches!(
+            canary_verdict((false, "failed to fetch advisory database"), (true, ""), id),
+            CanaryVerdict::HarnessFailure(_)
+        ));
+        assert!(matches!(
+            canary_verdict(
+                (false, &named),
+                (false, "failed to fetch advisory database"),
+                id
+            ),
+            CanaryVerdict::HarnessFailure(_)
+        ));
+    }
+
+    /// The committed canary template renders to a parseable cargo-metadata document naming the requested version
+    /// and the fixture directory, with no placeholder left.
+    #[test]
+    fn deny_canary_fixture_renders() {
+        let dir = std::env::temp_dir().join(format!("nvstx-deny-canary-{}", std::process::id()));
+        let meta = write_canary(&dir, CANARY_FLAGGED.0).unwrap();
+        let text = std::fs::read_to_string(&meta).unwrap();
+        assert!(!text.contains("@FIXTURE_DIR@"));
+        assert!(!text.contains("@SMALLVEC_VERSION@"));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let pkgs = v["packages"].as_array().unwrap();
+        assert!(
+            pkgs.iter()
+                .any(|p| p["name"] == "smallvec" && p["version"] == CANARY_FLAGGED.0)
+        );
+        assert_eq!(v["workspace_root"].as_str(), dir.to_str());
+        assert!(parse_lock(&std::fs::read_to_string(dir.join("Cargo.lock")).unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The retired quarantine flags are refused rather than silently ignored; `--base REF` is still accepted.
+    #[test]
+    fn check_deps_refuses_retired_quarantine_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(unknown_args(&s(&["--base", "origin/main"])).is_empty());
+        assert_eq!(
+            unknown_args(&s(&["--today", "2026-11-01"])),
+            s(&["--today", "2026-11-01"])
         );
         assert_eq!(
-            days("2024-03-01")
-                .zip(days("2024-02-28"))
-                .map(|(a, b)| a - b),
-            Some(2)
+            unknown_args(&s(&["--base", "HEAD", "--dates", "d.json"])),
+            s(&["--dates", "d.json"])
         );
     }
 

@@ -87,7 +87,6 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             root,
             &crate::deps::Opts {
                 base: Some(base.clone()),
-                ..Default::default()
             },
         )?,
     );
@@ -112,6 +111,12 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
                 .current_dir(root)
                 .args(["deny", "--locked", "check"]),
         )?,
+    );
+    // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
+    // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
+    step(
+        "cargo deny (advisory canary)",
+        crate::deps::run_canary(root)?,
     );
     // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
     // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys

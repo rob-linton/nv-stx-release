@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.4";
 
 pub mod ci;
 pub mod codegen;
@@ -31,8 +31,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-layers                      layering DAG, forbidden edges, mint grants (SEAM-01 §3.3, §3.5)
   check-seams [--od-report]         metadata, SEAM_VERSION, tags, toolchain pins (§3.8)
   check-unsafe                      forbid/allowlist and // SAFETY: clauses (§3.10)
-  check-deps [--base REF] [--today YYYY-MM-DD] [--dates FILE]
-                                    14-day quarantine, classes, no C/C++ outside native/, no direct ring (§3.14)
+  check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside native/, no direct ring,
+                                    fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
@@ -101,14 +101,20 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("check-layers") => layers::run(&root),
         Some("check-seams") => seams::run(&root, has("--od-report")),
         Some("check-unsafe") => unsafe_check::run(&root),
-        Some("check-deps") => deps::run(
-            &root,
-            &deps::Opts {
-                base: flag(args, "--base"),
-                today: flag(args, "--today"),
-                dates: flag(args, "--dates"),
-            },
-        ),
+        Some("check-deps") => {
+            let unknown = deps::unknown_args(args.get(1..).unwrap_or_default());
+            if !unknown.is_empty() {
+                bail!(
+                    "check-deps: unknown argument(s) {unknown:?} (the --today/--dates quarantine flags were removed in SEAM-01 0.4)\n{USAGE}"
+                );
+            }
+            deps::run(
+                &root,
+                &deps::Opts {
+                    base: flag(args, "--base"),
+                },
+            )
+        }
         Some("check-schemas") => schemas::run(&root, has("--verbose")),
         Some("check-secrets") => secrets::run(&root, args.get(1).map(String::as_str)),
         Some("codegen") => codegen::run(&root, has("--check")),

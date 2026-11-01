@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/evidence/verification-manifest.v1.schema.json",
   "title": "nv-stx verification manifest v1 (SEAM-01 §3.20)",
   "x-nv-stx-seam": "SEAM-01",
-  "x-nv-stx-seam-version": "0.3",
+  "x-nv-stx-seam-version": "0.4",
   "description": "One per change that touches Rust, native code, schemas or contracts, committed under evidence/verification/<yyyy>/<change-id>.json: modified files, tests and dependent consumers, which are rerun (MVP §18 L1270; INV-WS-27; CT-WS-16). Validated by `cargo xtask evidence validate`; a missing or unknown `schema` is rejected (CT-WS-40).",
   "type": "object",
   "additionalProperties": false,

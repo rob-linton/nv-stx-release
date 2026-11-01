@@ -1,11 +1,11 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.3
+# x-nv-stx-seam-version: 0.4
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
 # script is in [build-scripts]; every proc-macro is in [proc-macros]; every package with a `links` key or a bundled
 # native library is in [native]; a [tool] crate is never a direct dependency of a crate outside L8/T, and an L0 crate
-# depends only on serde, thiserror, bytes and [pure]. Adopted versions are at least 14 days old. Unversioned
+# depends only on serde, thiserror, bytes and [pure]. No minimum publication age (SEAM-01 0.4). Unversioned
 # append-only registry (SEAM-01 §3.18 case (c)); a new entry is reviewed with the PR that adds the dependency.
 
 [pure]          # no build script, no unsafe, no I/O: allowed in L0 (besides serde, thiserror, bytes)
@@ -68,7 +68,7 @@ crates = [
   # web-transport-quinn and its moq-dev crates (exact pins in the root manifest), HTTP and URL types:
   "web-transport-quinn", "web-transport-proto", "web-transport-trait", "kio", "http", "sfv", "base64", "url",
   "form_urlencoded", "percent-encoding", "pin-utils", "smallvec",
-  # url -> idna -> ICU (the largest part of the graph; pinned at releases at least 14 days old):
+  # url -> idna -> ICU (the largest part of the graph):
   "idna", "idna_adapter", "icu_collections", "icu_locale_core", "icu_normalizer", "icu_normalizer_data",
   "icu_properties", "icu_properties_data", "icu_provider", "litemap", "potential_utf", "stable_deref_trait",
   "tinystr", "utf8_iter", "writeable", "yoke", "yoke-derive", "zerofrom", "zerofrom-derive", "zerotrie", "zerovec",
