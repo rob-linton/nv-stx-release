@@ -307,11 +307,489 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("tls-server") => task3::server_main(std::env::args().skip(2).collect()),
+        Some("tls-client") => task3::client_main(std::env::args().skip(2).collect()),
         Some(other) => {
             eprintln!(
-                "crypto-probe: unknown subcommand {other:?} (kat | client-hello | client-hello-classical)"
+                "crypto-probe: unknown subcommand {other:?} (kat | client-hello | client-hello-classical | tls-server | tls-client)"
             );
             ExitCode::from(2)
         }
+    }
+}
+
+/// WP-M0-10 task 3: `kms-mtls-v1` between an aarch64 card build and an x86_64 workstation build (CT-KEY-05,
+/// CT-KEY-06, CT-KEY-35 wire capture, CT-ID-27, CT-ID-28).
+///
+/// - `tls-server --port P [--accept N]`: listens on **127.0.0.1:P only** (port 1-65535; no wildcard or other address),
+///   serves N connections with `kms_server_config`, prints one JSON line per connection.
+/// - `tls-client --port P [--classical | --early-data]`: connects to 127.0.0.1:P (the SSH forward's local end).
+///   Default: hybrid client, must pass. `--classical`: X25519-only test client, must be refused. `--early-data`: tries
+///   0-RTT on a second connection, which must not be accepted (no tickets, `max_early_data_size = 0`).
+///
+/// Both ends derive the same **public test PKI** in memory from a fixed label: a P-384 CA and P-256 leaves whose
+/// private scalars are HMAC outputs of that label. Anyone with the label can derive them, so they authenticate nothing
+/// real. They exist only so a cross-host mutual-TLS test needs no key transfer. Nothing is written or printed, and no
+/// TLS key log is set (F40).
+mod task3 {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+    use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aws_lc_rs::hmac;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair,
+        EcdsaSigningAlgorithm,
+    };
+    use nv_stx_identity::tls::{
+        NegotiatedSecurity, TlsProfile, kms_client_config, kms_crypto_provider, kms_server_config,
+        verify_negotiated,
+    };
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+        KeyPair as RcKeyPair, KeyUsagePurpose,
+    };
+    use rustls::crypto::{CryptoProvider, aws_lc_rs as rustls_aws_lc};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{
+        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    };
+
+    pub(crate) const PKI_LABEL: &[u8] = b"nv-stx/wp-m0-10/task3/test-pki/v1";
+    const SERVER_NAME: &str = "kms.test";
+    pub(crate) const HELLO: &[u8; 13] = b"HELLO nvkms/1";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+
+    type R<T = ()> = Result<T, String>;
+
+    fn e2s<E: std::fmt::Debug>(e: E) -> String {
+        format!("{e:?}")
+    }
+
+    /// Wraps a raw scalar as an RFC 5915 ECPrivateKey with the named curve.
+    fn sec1(scalar: &[u8], curve_oid: &[u8]) -> Vec<u8> {
+        let mut inner = vec![0x02, 0x01, 0x01, 0x04, scalar.len() as u8];
+        inner.extend_from_slice(scalar);
+        inner.push(0xa0);
+        inner.push(curve_oid.len() as u8);
+        inner.extend_from_slice(curve_oid);
+        let mut out = vec![0x30, inner.len() as u8];
+        out.extend(inner);
+        out
+    }
+
+    /// Deterministic **public test** key for `role`: the first HMAC(label, role ‖ counter) value that aws-lc-rs
+    /// accepts as a scalar (it refuses 0 and values >= the curve order).
+    pub(crate) fn derive_key(label: &[u8], role: &str, p384: bool) -> R<RcKeyPair> {
+        let (alg, halg, oid): (&'static EcdsaSigningAlgorithm, hmac::Algorithm, &[u8]) = if p384 {
+            (
+                &ECDSA_P384_SHA384_ASN1_SIGNING,
+                hmac::HMAC_SHA384,
+                &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22],
+            )
+        } else {
+            (
+                &ECDSA_P256_SHA256_ASN1_SIGNING,
+                hmac::HMAC_SHA256,
+                &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+            )
+        };
+        let key = hmac::Key::new(halg, label);
+        for counter in 0u32..64 {
+            let mut msg = role.as_bytes().to_vec();
+            msg.extend_from_slice(&counter.to_be_bytes());
+            let tag = hmac::sign(&key, &msg);
+            if let Ok(kp) = EcdsaKeyPair::from_private_key_der(alg, &sec1(tag.as_ref(), oid)) {
+                let pkcs8 = kp.to_pkcs8v1().map_err(e2s)?;
+                return RcKeyPair::try_from(pkcs8.as_ref()).map_err(e2s);
+            }
+        }
+        Err(format!("no valid scalar for {role}"))
+    }
+
+    pub(crate) struct Pki {
+        pub(crate) roots: Arc<RootCertStore>,
+        pub(crate) server: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+        pub(crate) client: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+    }
+
+    /// The shared test PKI: both hosts derive the same CA key and subject, so each side's own CA certificate is a
+    /// valid trust anchor for the other side's leaf (webpki matches the anchor by subject and key).
+    pub(crate) fn test_pki(label: &[u8]) -> R<Pki> {
+        let ca_key = derive_key(label, "ca", true)?;
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).map_err(e2s)?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "nv-stx task3 public test CA");
+        ca_params.distinguished_name = dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).map_err(e2s)?;
+        let ca_der = ca_cert.der().clone();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf =
+            |role: &str, name: &str| -> R<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+                let key = derive_key(label, role, false)?;
+                let cert = CertificateParams::new(vec![name.to_string()])
+                    .map_err(e2s)?
+                    .signed_by(&key, &issuer)
+                    .map_err(e2s)?;
+                Ok((
+                    vec![cert.der().clone(), ca_der.clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                ))
+            };
+        let server = leaf("server", SERVER_NAME)?;
+        let client = leaf("client", "storage.test")?;
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).map_err(e2s)?;
+        Ok(Pki {
+            roots: Arc::new(roots),
+            server,
+            client,
+        })
+    }
+
+    pub(crate) fn server_config(p: &Pki) -> R<ServerConfig> {
+        kms_server_config(
+            p.server.0.clone(),
+            p.server.1.clone_key(),
+            Arc::clone(&p.roots),
+        )
+        .map_err(e2s)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Mode {
+        Hybrid,
+        Classical,
+        EarlyData,
+    }
+
+    pub(crate) fn client_config(p: &Pki, mode: Mode) -> R<ClientConfig> {
+        let (chain, key) = (p.client.0.clone(), p.client.1.clone_key());
+        match mode {
+            Mode::Hybrid => kms_client_config(Arc::clone(&p.roots), chain, key).map_err(e2s),
+            Mode::Classical => {
+                // Test-only classical client (never a product configuration): must be refused.
+                let provider = CryptoProvider {
+                    kx_groups: vec![rustls_aws_lc::kx_group::X25519],
+                    ..kms_crypto_provider()
+                };
+                ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(e2s)?
+                    .with_root_certificates(Arc::clone(&p.roots))
+                    .with_client_auth_cert(chain, key)
+                    .map_err(e2s)
+            }
+            Mode::EarlyData => {
+                // The profile client with early data and resumption switched on, to show the server never
+                // accepts 0-RTT.
+                let mut cfg = kms_client_config(Arc::clone(&p.roots), chain, key).map_err(e2s)?;
+                cfg.enable_early_data = true;
+                cfg.resumption = rustls::client::Resumption::in_memory_sessions(4);
+                Ok(cfg)
+            }
+        }
+    }
+
+    fn json_ok(role: &str, n: &NegotiatedSecurity, extra: &str) -> String {
+        format!(
+            "{{\"role\":\"{role}\",\"outcome\":\"pass\",\"tls_version\":\"0x{:04x}\",\"cipher_suite\":\"0x{:04x}\",\"kx_group\":\"0x{:04x}\",\"pq_key_establishment\":{},\"peer_auth_alg\":\"{:?}\",\"pq_peer_authentication\":{},\"resumed\":{}{extra}}}",
+            n.tls_version,
+            n.cipher_suite,
+            n.kx_group,
+            n.pq_key_establishment,
+            n.peer_auth_alg,
+            n.pq_peer_authentication,
+            n.resumed
+        )
+    }
+
+    fn json_refused(role: &str, err: &str) -> String {
+        format!(
+            "{{\"role\":\"{role}\",\"outcome\":\"refused\",\"error\":\"{}\"}}",
+            err.replace(['"', '\\', '\n'], "'")
+        )
+    }
+
+    /// Serves one connection: handshake, profile check, HELLO echo. `Ok(line)` for a pass or a refusal.
+    pub(crate) fn serve_one(listener: &TcpListener, cfg: &Arc<ServerConfig>) -> R<String> {
+        let (tcp, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        let conn = ServerConnection::new(Arc::clone(cfg)).map_err(e2s)?;
+        let mut s = StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            if let Err(e) = s.conn.complete_io(&mut s.sock) {
+                return Ok(json_refused("server", &e.to_string()));
+            }
+        }
+        // SEAM-13 INV-ID-30: the server checks the negotiated profile before any application data.
+        let n = match verify_negotiated(&s.conn, TlsProfile::KmsMtlsV1) {
+            Ok(n) => n,
+            Err(e) => return Ok(json_refused("server", &e.to_string())),
+        };
+        let mut buf = [0u8; 13];
+        s.read_exact(&mut buf)
+            .map_err(|e| format!("read HELLO: {e}"))?;
+        s.write_all(&buf).map_err(|e| format!("echo: {e}"))?;
+        s.flush().map_err(e2s)?;
+        s.conn.send_close_notify();
+        let _ = s.conn.complete_io(&mut s.sock);
+        Ok(json_ok(
+            "server",
+            &n,
+            &format!(",\"hello\":{}", &buf == HELLO),
+        ))
+    }
+
+    /// One client connection. Returns the JSON line and whether early data was accepted.
+    pub(crate) fn connect_once(
+        port: u16,
+        cfg: &Arc<ClientConfig>,
+        try_early: bool,
+    ) -> R<(String, bool)> {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let tcp = TcpStream::connect_timeout(&addr.into(), IO_TIMEOUT)
+            .map_err(|e| format!("connect: {e}"))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        let name = ServerName::try_from(SERVER_NAME).map_err(e2s)?;
+        let mut conn = ClientConnection::new(Arc::clone(cfg), name).map_err(e2s)?;
+        // Offer 0-RTT when asked; whether rustls even has a ticket to offer it with is part of what is tested.
+        if try_early && let Some(mut ed) = conn.early_data() {
+            let _ = ed.write(HELLO);
+        }
+        let mut s = StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            if let Err(e) = s.conn.complete_io(&mut s.sock) {
+                return Ok((json_refused("client", &e.to_string()), false));
+            }
+        }
+        let early = s.conn.is_early_data_accepted();
+        let n = match verify_negotiated(&s.conn, TlsProfile::KmsMtlsV1) {
+            Ok(n) => n,
+            Err(e) => return Ok((json_refused("client", &e.to_string()), early)),
+        };
+        s.write_all(HELLO).map_err(|e| format!("send HELLO: {e}"))?;
+        let mut buf = [0u8; 13];
+        s.read_exact(&mut buf)
+            .map_err(|e| format!("read echo: {e}"))?;
+        let extra = format!(
+            ",\"hello\":{},\"early_data_accepted\":{early}",
+            &buf == HELLO
+        );
+        Ok((json_ok("client", &n, &extra), early))
+    }
+
+    pub(crate) fn parse_port(args: &[String]) -> R<u16> {
+        let i = args
+            .iter()
+            .position(|a| a == "--port")
+            .ok_or("--port P is required")?;
+        let p: u16 = args
+            .get(i + 1)
+            .and_then(|v| v.parse().ok())
+            .ok_or("--port P (1-65535)")?;
+        if p == 0 {
+            return Err(
+                "--port 0 is refused: the listener is always 127.0.0.1 on an explicit port".into(),
+            );
+        }
+        if args
+            .iter()
+            .any(|a| a == "--bind" || a == "--listen" || a == "--host")
+        {
+            return Err("only 127.0.0.1 is supported (no other address)".into());
+        }
+        Ok(p)
+    }
+
+    pub(crate) fn server_main(args: Vec<String>) -> ExitCode {
+        let run = || -> R<bool> {
+            let port = parse_port(&args)?;
+            let accept: usize = match args.iter().position(|a| a == "--accept") {
+                Some(i) => args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("--accept N (N >= 1)")?,
+                None => 1,
+            };
+            let cfg = Arc::new(server_config(&test_pki(PKI_LABEL)?)?);
+            let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| format!("NO DATA: bind 127.0.0.1:{port}: {e}"))?;
+            println!(
+                "{{\"role\":\"server\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{accept}}}"
+            );
+            for _ in 0..accept {
+                println!("{}", serve_one(&listener, &cfg)?);
+            }
+            Ok(true)
+        };
+        match run() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("crypto-probe tls-server: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Exit 0 only when the mode's expectation holds: hybrid passes, classical is refused, early data is never
+    /// accepted (and the full handshake still passes).
+    pub(crate) fn client_main(args: Vec<String>) -> ExitCode {
+        let run = || -> R<bool> {
+            let port = parse_port(&args)?;
+            let mode = if args.iter().any(|a| a == "--classical") {
+                Mode::Classical
+            } else if args.iter().any(|a| a == "--early-data") {
+                Mode::EarlyData
+            } else {
+                Mode::Hybrid
+            };
+            let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, mode)?);
+            let ok = match mode {
+                Mode::Hybrid => {
+                    let (line, _) = connect_once(port, &cfg, false)?;
+                    println!("{line}");
+                    line.contains("\"outcome\":\"pass\"") && line.contains("\"hello\":true")
+                }
+                Mode::Classical => {
+                    let (line, _) = connect_once(port, &cfg, false)?;
+                    println!("{line}");
+                    line.contains("\"outcome\":\"refused\"")
+                }
+                Mode::EarlyData => {
+                    let (first, _) = connect_once(port, &cfg, false)?;
+                    println!("{first}");
+                    let (second, early) = connect_once(port, &cfg, true)?;
+                    println!("{second}");
+                    !early && second.contains("\"outcome\":\"pass\"")
+                }
+            };
+            println!("{{\"role\":\"client\",\"mode\":\"{mode:?}\",\"expectation_met\":{ok}}}");
+            Ok(ok)
+        };
+        match run() {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("crypto-probe tls-client: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod task3_tests {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::task3::*;
+
+    fn server(accept: usize) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let cfg = Arc::new(server_config(&test_pki(PKI_LABEL).expect("pki")).expect("cfg"));
+        let h = thread::spawn(move || {
+            (0..accept)
+                .map(|_| serve_one(&l, &cfg).expect("serve"))
+                .collect()
+        });
+        (port, h)
+    }
+
+    fn client(mode: Mode) -> Arc<rustls::ClientConfig> {
+        Arc::new(client_config(&test_pki(PKI_LABEL).expect("pki"), mode).expect("cfg"))
+    }
+
+    /// CT-KEY-05 PRESERVE: the hybrid profile passes over real TCP; group X25519MLKEM768 (0x11ec), suite 0x1302.
+    #[test]
+    fn task3_loopback_hybrid_pass() {
+        let (port, h) = server(1);
+        let (line, early) = connect_once(port, &client(Mode::Hybrid), false).expect("client");
+        let s = h.join().expect("join");
+        assert!(line.contains("\"outcome\":\"pass\""), "{line}");
+        assert!(
+            line.contains("\"kx_group\":\"0x11ec\"")
+                && line.contains("\"cipher_suite\":\"0x1302\""),
+            "{line}"
+        );
+        assert!(line.contains("\"hello\":true") && !early, "{line}");
+        assert!(
+            s[0].contains("\"outcome\":\"pass\"") && s[0].contains("\"hello\":true"),
+            "{s:?}"
+        );
+    }
+
+    /// CT-KEY-05 DENY paired with PRESERVE: a classical-only client is refused, then a hybrid client on the same
+    /// server passes (F57 bracketing).
+    #[test]
+    fn task3_classical_client_refused() {
+        let (port, h) = server(2);
+        let (bad, _) = connect_once(port, &client(Mode::Classical), false).expect("classical");
+        let (good, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        assert!(bad.contains("\"outcome\":\"refused\""), "{bad}");
+        assert!(s[0].contains("\"outcome\":\"refused\""), "{s:?}");
+        assert!(
+            good.contains("\"outcome\":\"pass\"") && s[1].contains("\"outcome\":\"pass\""),
+            "{good} {s:?}"
+        );
+    }
+
+    /// CT-KEY-06: early data is never accepted; the full handshake still completes and echoes.
+    #[test]
+    fn task3_early_data_not_accepted() {
+        let (port, h) = server(2);
+        let cfg = client(Mode::EarlyData);
+        let (first, _) = connect_once(port, &cfg, false).expect("first");
+        let (second, early) = connect_once(port, &cfg, true).expect("second");
+        h.join().expect("join");
+        assert!(first.contains("\"outcome\":\"pass\""), "{first}");
+        assert!(!early, "0-RTT must not be accepted: {second}");
+        assert!(
+            second.contains("\"outcome\":\"pass\"") && second.contains("\"resumed\":false"),
+            "{second}"
+        );
+    }
+
+    /// Both hosts must derive identical keys from the label; another label or role gives another key.
+    #[test]
+    fn task3_test_pki_deterministic() {
+        let pk = |label: &[u8], role: &str, p384: bool| {
+            derive_key(label, role, p384)
+                .expect("derive")
+                .public_key_raw()
+                .to_vec()
+        };
+        let a = pk(PKI_LABEL, "server", false);
+        let b = pk(PKI_LABEL, "server", false);
+        let c = pk(PKI_LABEL, "client", false);
+        let d = pk(b"another label", "server", false);
+        let ca1 = pk(PKI_LABEL, "ca", true);
+        let ca2 = pk(PKI_LABEL, "ca", true);
+        assert_eq!(a, b);
+        assert_eq!(ca1, ca2);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        // A leaf from one derivation verifies against a CA certificate from an independent derivation (the two
+        // hosts' situation): pass already shown above with separate test_pki() calls for server and client.
+    }
+
+    /// Only an explicit port on 127.0.0.1 is accepted.
+    #[test]
+    fn task3_bind_loopback_only() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_port(&s(&["--port", "7499"])), Ok(7499));
+        assert!(parse_port(&s(&["--port", "0"])).is_err());
+        assert!(parse_port(&s(&["--port", "7499", "--bind", "0.0.0.0"])).is_err());
+        assert!(parse_port(&s(&[])).is_err());
     }
 }

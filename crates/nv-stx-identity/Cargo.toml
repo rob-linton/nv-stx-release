@@ -20,6 +20,12 @@ rustls-webpki = { workspace = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 
+# crypto-probe carries the WP-M0-10 task 3 loopback TLS tests; examples are `test = false` by default, so this makes
+# `cargo test --workspace` (xtask ci, the build train) run them.
+[[example]]
+name = "crypto-probe"
+test = true
+
 [lints]
 workspace = true
 
