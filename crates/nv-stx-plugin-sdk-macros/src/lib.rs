@@ -1,10 +1,204 @@
-//! `nv-stx-plugin-sdk-macros`: #[hook(...)] and registration proc macros (SEAM-16).
+//! `nv-stx-plugin-sdk-macros`: the `#[hook("…")]` attribute (SEAM-16 0.3 §3.13).
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-16-plugin-extension.md`.
-//! Bodies arrive with the work packages that own this crate.
+//! Written on the raw `proc_macro` API, with no `syn` or `quote` dependency. `#[hook("put.admit")]` on
+//! `fn name(ctx: &MetadataContext) -> Decision` keeps the function unchanged and adds a hidden module `name` with
+//! `ENTRY: HookEntry` and a wire adapter. The `fn` and the `mod` live in different namespaces, so they can share the
+//! name. `nv_stx_plugin_sdk::plugin!(name, …)` collects the entries. The adapter hands the function to
+//! `nv_stx_plugin_sdk::__private::dispatch`, whose parameter type is `fn(&MetadataContext) -> Decision`, so a
+//! handler with any other signature fails to compile.
+//!
+//! Only catalogued hooks are accepted, and of those only the synchronous metadata gates the M0 runtime serves. Any
+//! other name is a compile error that says which case applies.
 #![forbid(unsafe_code)]
+
+use proc_macro::{Delimiter, TokenStream, TokenTree};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
 // A proc-macro crate may export only macros, so the constant is private here (read by `cargo xtask check-seams`).
 #[allow(dead_code)]
 const SEAM_VERSION: &str = "0.3";
+
+/// The synchronous metadata gates the worker runtime serves, with their SEAM-16 §3.9 codes.
+const SUPPORTED: [(&str, u16); 6] = [
+    ("put.admit", 0x0001),
+    ("get.admit", 0x0009),
+    ("get.prepare", 0x000A),
+    ("mutation.admit", 0x0012),
+    ("head.admit", 0x0018),
+    ("list.admit", 0x0019),
+];
+
+/// Every catalogued hook name (SEAM-16 §3.9), for a precise diagnostic.
+const CATALOGUED: [&str; 27] = [
+    "put.admit",
+    "put.inspect",
+    "multipart.initiated",
+    "multipart.part-ready",
+    "object.validate",
+    "object.pre-publish",
+    "object.commit-check",
+    "object.committed",
+    "get.admit",
+    "get.prepare",
+    "get.represent",
+    "get.inspect",
+    "get.completed",
+    "object.metadata-changed",
+    "object.acl-changed",
+    "object.deleted",
+    "object.retention-changed",
+    "mutation.admit",
+    "upload.aborted",
+    "request.failed",
+    "job.cancelled",
+    "job.requested",
+    "schedule.tick",
+    "head.admit",
+    "list.admit",
+    "head.completed",
+    "list.completed",
+];
+
+/// Registers a function as the handler of one hook: `#[hook("put.admit")]`.
+#[proc_macro_attribute]
+pub fn hook(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand(attr, item) {
+        Ok(ts) => ts,
+        Err(msg) => format!("compile_error!({msg:?});")
+            .parse()
+            .unwrap_or_default(),
+    }
+}
+
+/// The hook code for `name`, or why it cannot be a hook of this runtime.
+fn validate(name: &str) -> Result<u16, String> {
+    if let Some((_, code)) = SUPPORTED.iter().find(|(n, _)| *n == name) {
+        return Ok(*code);
+    }
+    if CATALOGUED.contains(&name) {
+        Err(format!(
+            "#[hook(\"{name}\")]: catalogued, but this SDK runtime serves only the synchronous metadata gates \
+             (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit)"
+        ))
+    } else {
+        Err(format!("#[hook(\"{name}\")]: not a SEAM-16 §3.9 hook name"))
+    }
+}
+
+/// The text inside a plain string literal, or an error.
+fn string_literal(text: &str) -> Result<&str, String> {
+    let inner = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .ok_or("#[hook] takes one string literal, for example #[hook(\"put.admit\")]")?;
+    if inner.contains(['\\', '"']) {
+        return Err("#[hook] hook names contain no escapes".to_owned());
+    }
+    Ok(inner)
+}
+
+fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
+    let attr: Vec<TokenTree> = attr.into_iter().collect();
+    let name = match attr.as_slice() {
+        [TokenTree::Literal(l)] => string_literal(&l.to_string())?.to_owned(),
+        _ => {
+            return Err(
+                "#[hook] takes one string literal, for example #[hook(\"put.admit\")]".to_owned(),
+            );
+        }
+    };
+    let code = validate(&name)?;
+    let fn_name = fn_name(&item)?;
+    let entry = format!(
+        "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+         fn adapter(input: &::nv_stx_plugin_sdk::__private::MetadataInput) \
+             -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
+             ::nv_stx_plugin_sdk::__private::dispatch({name:?}, input, super::{fn_name}) }} \
+         pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+         hook: {name:?}, code: {code:#06x}, handler: adapter }}; }}"
+    );
+    let entry: TokenStream = entry
+        .parse()
+        .map_err(|_| "#[hook]: internal expansion error".to_owned())?;
+    let mut out = item;
+    out.extend(entry);
+    Ok(out)
+}
+
+/// The name of a plain `fn` item, skipping outer attributes and visibility.
+fn fn_name(item: &TokenStream) -> Result<String, String> {
+    let tokens: Vec<TokenTree> = item.clone().into_iter().collect();
+    let mut i = 0;
+    while let Some(TokenTree::Punct(p)) = tokens.get(i) {
+        if p.as_char() != '#' {
+            break;
+        }
+        i += 2; // `#` and its `[...]` group
+    }
+    if matches!(tokens.get(i), Some(TokenTree::Ident(id)) if id.to_string() == "pub") {
+        i += 1;
+        if matches!(tokens.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+        {
+            i += 1;
+        }
+    }
+    match (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2)) {
+        (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name)), next)
+            if kw.to_string() == "fn" =>
+        {
+            if matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+                return Err("#[hook] functions take no generic parameters".to_owned());
+            }
+            Ok(name.to_string())
+        }
+        _ => Err(
+            "#[hook] applies to a plain `fn name(ctx: &MetadataContext) -> Decision` \
+             (not async, const, unsafe or extern)"
+                .to_owned(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_stx_extension_api::hooks::{CATALOGUE, DispatchMode, HookId};
+
+    #[test]
+    fn supported_hooks_are_catalogued_sync_metadata_gates() {
+        for (name, code) in SUPPORTED {
+            let d = HookId::from_name(name).map(HookId::descriptor);
+            assert!(
+                d.is_some_and(|d| d.id.code() == code
+                    && d.mode == DispatchMode::Sync
+                    && !d.byte_access.may_read_bytes()
+                    && d.subscribable),
+                "{name} {code:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalogued_list_matches_the_catalogue() {
+        let names: Vec<&str> = CATALOGUE.iter().map(|d| d.name).collect();
+        assert_eq!(names, CATALOGUED.to_vec());
+    }
+
+    #[test]
+    fn validate_pairs() {
+        assert_eq!(validate("put.admit"), Ok(0x0001));
+        assert_eq!(validate("list.admit"), Ok(0x0019));
+        assert!(validate("object.committed").is_err_and(|e| e.contains("catalogued")));
+        assert!(validate("put.inspect").is_err_and(|e| e.contains("catalogued")));
+        assert!(validate("put.amdit").is_err_and(|e| e.contains("not a SEAM-16")));
+        assert!(validate("").is_err());
+    }
+
+    #[test]
+    fn string_literal_pairs() {
+        assert_eq!(string_literal("\"put.admit\""), Ok("put.admit"));
+        assert!(string_literal("put.admit").is_err());
+        assert!(string_literal("r\"put.admit\"").is_err());
+        assert!(string_literal("\"put\\x2eadmit\"").is_err());
+    }
+}

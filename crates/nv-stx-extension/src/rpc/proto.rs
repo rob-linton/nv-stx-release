@@ -1,0 +1,304 @@
+//! `nvwk/1` protobuf bodies, broker side (`schemas/rpc/ext-worker/v1/{worker,hook}.proto`, SEAM-16 0.3).
+//!
+//! [DESIGN] interim: written by hand from the `.proto` files until an `xtask codegen` generator is registered
+//! (SEAM-01 §3.17; SEAM-16 §3.12.1 names `prost` generation). The worker keeps an identical copy in
+//! `nv-stx-plugin-sdk-rt::proto` (the SDK depends on no internal crate). Both are held to the `.proto` by the golden
+//! fixtures in `schemas/rpc/fixtures/ext-worker/messages.v1/`, and a test checks that the two copies are identical
+//! from line 8 down.
+use std::collections::BTreeMap;
+
+/// One `extensions` entry (INV-EXT-75).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Extension {
+    /// An unknown critical entry is a protocol violation.
+    #[prost(bool, tag = "1")]
+    pub critical: bool,
+    /// Opaque value.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+/// `0x03 LAUNCH`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Launch {
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub spawn_nonce: Vec<u8>,
+    /// 32 bytes, the supervisor's measurement.
+    #[prost(bytes = "vec", tag = "2")]
+    pub release_digest: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x01 HELLO`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Hello {
+    /// SDK version.
+    #[prost(string, tag = "1")]
+    pub sdk_version: String,
+    /// Lowest RPC version (u16 range).
+    #[prost(uint32, tag = "2")]
+    pub rpc_min: u32,
+    /// Highest RPC version (u16 range).
+    #[prost(uint32, tag = "3")]
+    pub rpc_max: u32,
+    /// Echo of `LAUNCH.release_digest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub release_digest: Vec<u8>,
+    /// Entry name.
+    #[prost(string, tag = "5")]
+    pub entry: String,
+    /// Offered feature bits.
+    #[prost(uint64, tag = "6")]
+    pub features: u64,
+    /// Required feature bits (subset of `features`).
+    #[prost(uint64, tag = "7")]
+    pub features_required: u64,
+    /// Echo of `LAUNCH.spawn_nonce`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub spawn_nonce: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// Session limits in `HELLO_ACK`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionLimits {
+    /// Control body bound.
+    #[prost(uint32, tag = "1")]
+    pub max_control_body: u32,
+    /// `DATA` frame bound.
+    #[prost(uint32, tag = "2")]
+    pub max_data_frame: u32,
+    /// Invocations in flight.
+    #[prost(uint32, tag = "3")]
+    pub max_inflight_invocations: u32,
+    /// Host calls in flight.
+    #[prost(uint32, tag = "4")]
+    pub max_inflight_host_calls: u32,
+}
+
+/// `0x02 HELLO_ACK`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HelloAck {
+    /// Agreed version.
+    #[prost(uint32, tag = "1")]
+    pub rpc_version: u32,
+    /// Agreed features.
+    #[prost(uint64, tag = "2")]
+    pub features: u64,
+    /// Limits.
+    #[prost(message, optional, tag = "3")]
+    pub limits: Option<SessionLimits>,
+    /// Worker instance id bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub worker_instance: Vec<u8>,
+    /// Digest of the host-call allowlist.
+    #[prost(bytes = "vec", tag = "5")]
+    pub allowlist_digest: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// Invocation context.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InvocationContext {
+    /// SEAM-02 `InvocationId` bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub invocation_id: Vec<u8>,
+    /// §3.9 hook code.
+    #[prost(uint32, tag = "2")]
+    pub hook: u32,
+    /// SEAM-02 `BindingSetGeneration`.
+    #[prost(uint64, tag = "3")]
+    pub binding_set_generation: u64,
+    /// Deadline in milliseconds.
+    #[prost(uint32, tag = "4")]
+    pub deadline_ms: u32,
+}
+
+/// Read-only request metadata.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetadataInput {
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "1")]
+    pub user_metadata: BTreeMap<String, String>,
+    /// Content type.
+    #[prost(string, tag = "2")]
+    pub content_type: String,
+}
+
+/// Hook input.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HookInput {
+    /// The input.
+    #[prost(oneof = "hook_input::Input", tags = "1")]
+    pub input: Option<hook_input::Input>,
+}
+
+/// `HookInput` oneof.
+pub mod hook_input {
+    /// Hook input variants.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Input {
+        /// Metadata gates.
+        #[prost(message, tag = "1")]
+        Metadata(super::MetadataInput),
+    }
+}
+
+/// `0x10 INVOKE`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Invoke {
+    /// Context.
+    #[prost(message, optional, tag = "1")]
+    pub context: Option<InvocationContext>,
+    /// Input.
+    #[prost(message, optional, tag = "2")]
+    pub input: Option<HookInput>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// A gate decision.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Decision {
+    /// [`decision::Kind`].
+    #[prost(enumeration = "decision::Kind", tag = "1")]
+    pub kind: i32,
+    /// At most 256 bytes.
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+/// `Decision` enum.
+pub mod decision {
+    /// Decision kinds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Kind {
+        /// Unset or unknown: indeterminate.
+        Unspecified = 0,
+        /// No additional veto.
+        Continue = 1,
+        /// Veto.
+        Deny = 2,
+        /// Narrow.
+        Restrict = 3,
+        /// Require a profile.
+        RequireProfile = 4,
+        /// Cannot decide.
+        Indeterminate = 5,
+    }
+}
+
+/// A typed author error.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkerError {
+    /// Declared code or empty.
+    #[prost(string, tag = "1")]
+    pub code: String,
+    /// At most 256 bytes.
+    #[prost(string, tag = "2")]
+    pub detail: String,
+}
+
+/// Hook result.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HookResult {
+    /// The result.
+    #[prost(oneof = "hook_result::Result", tags = "1, 15")]
+    pub result: Option<hook_result::Result>,
+}
+
+/// `HookResult` oneof.
+pub mod hook_result {
+    /// Result variants.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        /// A metadata gate decision.
+        #[prost(message, tag = "1")]
+        Decision(super::Decision),
+        /// A typed author error.
+        #[prost(message, tag = "15")]
+        Error(super::WorkerError),
+    }
+}
+
+/// `0x11 INVOKE_RESULT`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InvokeResult {
+    /// The outcome.
+    #[prost(message, optional, tag = "1")]
+    pub outcome: Option<HookResult>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x20 CANCEL`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Cancel {
+    /// Stream to cancel.
+    #[prost(uint64, tag = "1")]
+    pub stream: u64,
+    /// Reason.
+    #[prost(string, tag = "2")]
+    pub reason: String,
+    /// Grace in milliseconds.
+    #[prost(uint32, tag = "3")]
+    pub grace_ms: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x30 PING` / `0x31 PONG`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Ping {
+    /// Echoed nonce.
+    #[prost(uint64, tag = "1")]
+    pub nonce: u64,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x40 GOAWAY`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GoAway {
+    /// Reason.
+    #[prost(string, tag = "1")]
+    pub reason: String,
+    /// Drain time in milliseconds.
+    #[prost(uint32, tag = "2")]
+    pub drain_ms: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x41 SESSION_ERROR`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionError {
+    /// An `EXT_*` code name or `protocol_violation`.
+    #[prost(string, tag = "1")]
+    pub status: String,
+    /// At most 256 bytes.
+    #[prost(string, tag = "2")]
+    pub detail: String,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// Whether an `extensions` map holds a critical entry. No extension is defined in 0.3, so every critical entry is
+/// unknown and the frame is a protocol violation (INV-EXT-75, INV-EXT-05).
+pub fn has_unknown_critical(ext: &BTreeMap<String, Extension>) -> bool {
+    ext.values().any(|e| e.critical)
+}

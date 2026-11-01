@@ -1,0 +1,6 @@
+# INVOKE_RESULT body: a typed worker error (HookResult field 15), detail "boom"
+# message: InvokeResult
+# expect: ok
+0A 08                    # field 1 outcome (HookResult), length 8
+7A 06                    #   field 15 error (tag 15<<3|2 = 0x7A), length 6
+12 04 62 6F 6F 6D        #     field 2 detail "boom"

@@ -1,0 +1,118 @@
+// x-nv-stx-seam: SEAM-16
+// x-nv-stx-seam-version: 0.3
+//
+// nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
+// body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
+// invocations. HOST_CALL, HOST_RESULT, INVOKE_EVENT, DATA and CREDIT bodies arrive with the dispatcher (WP-D1-07).
+//
+// Every frame body carries `extensions` (field 100, INV-EXT-75): an entry the receiver does not know is ignored
+// unless it is critical, and an unknown critical entry is a protocol violation.
+
+syntax = "proto3";
+
+package nvstx.ext.worker.v1;
+
+import "hook.proto";  // include root: schemas/rpc/ext-worker/v1
+
+message Extension {
+  bool critical = 1;
+  bytes value = 2;
+}
+
+// 0x03 LAUNCH, broker -> worker, stream 0, written by the supervisor before exec.
+message Launch {
+  bytes spawn_nonce = 1;     // 32 bytes
+  bytes release_digest = 2;  // 32 bytes, the supervisor's measurement; echoed in HELLO
+  map<string, Extension> extensions = 100;
+}
+
+// 0x01 HELLO, worker -> broker, stream 0.
+message Hello {
+  string sdk_version = 1;
+  uint32 rpc_min = 2;         // u16 range
+  uint32 rpc_max = 3;         // u16 range
+  bytes release_digest = 4;   // 32 bytes
+  string entry = 5;
+  uint64 features = 6;
+  uint64 features_required = 7;  // subset of `features`
+  bytes spawn_nonce = 8;      // 32 bytes, echoed from LAUNCH
+  map<string, Extension> extensions = 100;
+}
+
+message SessionLimits {
+  uint32 max_control_body = 1;          // default 64 KiB
+  uint32 max_data_frame = 2;            // default 1 MiB
+  uint32 max_inflight_invocations = 3;  // default 1
+  uint32 max_inflight_host_calls = 4;   // default 16
+}
+
+// 0x02 HELLO_ACK, broker -> worker, stream 0.
+message HelloAck {
+  uint32 rpc_version = 1;
+  uint64 features = 2;
+  SessionLimits limits = 3;
+  bytes worker_instance = 4;
+  bytes allowlist_digest = 5;
+  map<string, Extension> extensions = 100;
+}
+
+message InvocationContext {
+  bytes invocation_id = 1;            // SEAM-02 InvocationId bytes
+  uint32 hook = 2;                    // §3.9 hook code
+  uint64 binding_set_generation = 3;  // SEAM-02 BindingSetGeneration (OD-EXT-18)
+  uint32 deadline_ms = 4;
+  // 5: `trace` (SEAM-18 §3.13 TraceContext v1) arrives with the dispatcher (WP-D1-07)
+}
+
+// Read-only request metadata for metadata gates (no body handle, INV-EXT-32).
+message MetadataInput {
+  map<string, string> user_metadata = 1;
+  string content_type = 2;
+}
+
+message HookInput {
+  oneof input {
+    MetadataInput metadata = 1;
+  }
+}
+
+// 0x10 INVOKE, broker -> worker, opens a new odd stream.
+message Invoke {
+  InvocationContext context = 1;
+  HookInput input = 2;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x11 INVOKE_RESULT, worker -> broker, terminal, on the invocation's stream.
+message InvokeResult {
+  HookResult outcome = 1;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x20 CANCEL, broker -> worker.
+message Cancel {
+  uint64 stream = 1;
+  string reason = 2;
+  uint32 grace_ms = 3;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x30 PING / 0x31 PONG, either direction, stream 0.
+message Ping {
+  uint64 nonce = 1;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x40 GOAWAY, broker -> worker, stream 0.
+message GoAway {
+  string reason = 1;
+  uint32 drain_ms = 2;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x41 SESSION_ERROR, either direction, stream 0; the sender closes.
+message SessionError {
+  string status = 1;  // an EXT_* code name
+  string detail = 2;  // at most 256 bytes
+  map<string, Extension> extensions = 100;
+}

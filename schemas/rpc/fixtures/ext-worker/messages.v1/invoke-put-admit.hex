@@ -1,0 +1,14 @@
+# INVOKE body: put.admit (0x0001) with user metadata dataset-id=ds-42 and content type text/csv
+# message: Invoke
+# expect: ok
+0A 0C                    # field 1 context, length 12
+0A 04 DE AD BE EF        #   field 1 invocation_id (4 bytes)
+10 01                    #   field 2 hook 0x0001 put.admit
+18 07                    #   field 3 binding_set_generation 7
+20 32                    #   field 4 deadline_ms 50
+12 21                    # field 2 input (HookInput), length 33
+0A 1F                    #   field 1 metadata (MetadataInput), length 31
+0A 13                    #     field 1 user_metadata map entry, length 19
+0A 0A 64 61 74 61 73 65 74 2D 69 64  # key "dataset-id"
+12 05 64 73 2D 34 32     #       value "ds-42"
+12 08 74 65 78 74 2F 63 73 76  # field 2 content_type "text/csv"

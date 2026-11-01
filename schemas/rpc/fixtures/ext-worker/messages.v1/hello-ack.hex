@@ -1,0 +1,10 @@
+# HELLO_ACK body: version 1, features 1, limits 64 KiB / 1 MiB / 1 / 16 (SEAM-16 §3.12.3 step 5 defaults)
+# message: HelloAck
+# expect: ok
+08 01                    # field 1 rpc_version 1
+10 01                    # field 2 features 1
+1A 0C                    # field 3 limits, length 12
+08 80 80 04              #   field 1 max_control_body 65536
+10 80 80 40              #   field 2 max_data_frame 1048576
+18 01                    #   field 3 max_inflight_invocations 1
+20 10                    #   field 4 max_inflight_host_calls 16

@@ -12,6 +12,14 @@ full = ["gate"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
+prost = { workspace = true }
+
+# Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair
+# safely). Dev edges are outside the layering rules, and nothing here reaches a release graph.
+[dev-dependencies]
+nv-stx-plugin-sdk = { workspace = true }
+nv-stx-plugin-sdk-rt = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

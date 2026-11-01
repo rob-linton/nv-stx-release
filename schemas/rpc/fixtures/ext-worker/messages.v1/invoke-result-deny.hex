@@ -1,0 +1,8 @@
+# INVOKE_RESULT body: decision DENY, reason "dataset-id metadata is required"
+# message: InvokeResult
+# expect: ok
+0A 25                    # field 1 outcome (HookResult), length 37
+0A 23                    #   field 1 decision, length 35
+08 02                    #     field 1 kind DENY (2)
+12 1F                    #     field 2 reason, length 31
+64 61 74 61 73 65 74 2D 69 64 20 6D 65 74 61 64 61 74 61 20 69 73 20 72 65 71 75 69 72 65 64

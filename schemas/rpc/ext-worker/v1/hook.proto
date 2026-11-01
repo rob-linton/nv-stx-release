@@ -1,0 +1,40 @@
+// x-nv-stx-seam: SEAM-16
+// x-nv-stx-seam-version: 0.3
+//
+// nvwk/1 hook results (SEAM-16 §3.12.5). WP-M0-15 slice 2 implements the metadata-gate subset: `decision` and
+// `error`. Field numbers 2-5 are kept for CoverageReport, PrePublish, ProposedResult and Ack (§3.12.5). The Rust
+// mirrors in nv-stx-plugin-sdk-rt and nv-stx-extension are hand-written from this file until an xtask generator is
+// registered (SEAM-01 §3.17), and are held to it by the golden fixtures in
+// schemas/rpc/fixtures/ext-worker/messages.v1/.
+
+syntax = "proto3";
+
+package nvstx.ext.worker.v1;
+
+// The result of one hook invocation. A worker error is never success.
+message HookResult {
+  oneof result {
+    Decision decision = 1;   // metadata gates
+    WorkerError error = 15;  // typed author error
+  }
+}
+
+// A metadata gate's decision (SEAM-16 §3.9 "Permitted result"; GateOutcome §3.9).
+message Decision {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;  // an unset or unknown kind is treated as INDETERMINATE (fail closed)
+    CONTINUE = 1;          // no additional plugin veto; never an ACL grant
+    DENY = 2;
+    RESTRICT = 3;
+    REQUIRE_PROFILE = 4;
+    INDETERMINATE = 5;
+  }
+  Kind kind = 1;
+  string reason = 2;  // at most 256 bytes, no content excerpts
+}
+
+// A typed author error.
+message WorkerError {
+  string code = 1;    // a manifest-declared code (SEAM-16 V12), or empty
+  string detail = 2;  // at most 256 bytes
+}

@@ -1,7 +1,6 @@
 //! What a metadata gate returns (SEAM-16 §3.9, §3.13).
-//!
-//! SDK-side types: the SDK depends on no internal crate (SEAM-01 OD-WS-06 (a), closed), so the wire mapping to the
-//! broker's gate outcome arrives with the generated `nvwk/1` bodies.
+
+use nv_stx_plugin_sdk_rt::proto;
 
 /// Upper bound of a reason in bytes (SEAM-16 §3.12.5).
 pub const MAX_REASON_BYTES: usize = 256;
@@ -52,6 +51,22 @@ impl Decision {
     pub fn indeterminate(text: &str) -> Decision {
         Decision::Indeterminate(Reason::new(text))
     }
+
+    /// The wire form (`hook.proto` `Decision`).
+    pub(crate) fn to_proto(&self) -> proto::Decision {
+        use proto::decision::Kind;
+        let (kind, reason) = match self {
+            Decision::Continue => (Kind::Continue, ""),
+            Decision::Deny(r) => (Kind::Deny, r.as_str()),
+            Decision::Restrict(r) => (Kind::Restrict, r.as_str()),
+            Decision::RequireProfile(r) => (Kind::RequireProfile, r.as_str()),
+            Decision::Indeterminate(r) => (Kind::Indeterminate, r.as_str()),
+        };
+        proto::Decision {
+            kind: kind as i32,
+            reason: reason.to_owned(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +84,14 @@ mod tests {
         let r = Reason::new(&format!("x{}", "ü".repeat(300)));
         assert_eq!(r.as_str().len(), 255);
         assert!(r.as_str().is_char_boundary(r.as_str().len()));
+    }
+
+    #[test]
+    fn wire_kinds() {
+        use proto::decision::Kind;
+        assert_eq!(Decision::Continue.to_proto().kind, Kind::Continue as i32);
+        let d = Decision::deny("no").to_proto();
+        assert_eq!((d.kind, d.reason.as_str()), (Kind::Deny as i32, "no"));
+        assert_ne!(Decision::Continue.to_proto().kind, Kind::Unspecified as i32);
     }
 }

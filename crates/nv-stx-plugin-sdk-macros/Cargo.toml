@@ -9,6 +9,11 @@ publish.workspace = true
 [lib]
 proc-macro = true
 
+# The name list is checked against the hook catalogue in tests only; dev edges are outside the layering rules, so
+# the macro still depends on no internal crate (layers.toml L5p).
+[dev-dependencies]
+nv-stx-extension-api = { workspace = true }
+
 [lints]
 workspace = true
 

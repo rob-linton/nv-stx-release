@@ -1,0 +1,31 @@
+# nv-stx plugin worker created from the `rust-multi-hook` template (SEAM-16 §3.13).
+# `{{name}}` and `{{sdk_version}}` are filled in by `nv-stx-plugin new` (WP-D1-06).
+# The worker depends only on the public SDK (INV-EXT-58). It is built off card with the pinned toolchain and the
+# committed Cargo.lock. Panics abort through the SDK's hook, so the profile keeps the workspace-wide
+# `panic = "unwind"` (SEAM-01 §3.12).
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+nv-stx-plugin-sdk = "={{sdk_version}}"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "full"
+strip = "none"
+panic = "unwind"
+overflow-checks = true

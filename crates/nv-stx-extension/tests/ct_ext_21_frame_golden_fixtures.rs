@@ -104,6 +104,24 @@ fn ct_ext_21_frame_golden_fixtures() {
     }
 }
 
+/// The worker's copy of the codec (`nv-stx-plugin-sdk-rt::frame`, kept separate because the SDK depends on no
+/// internal crate) gives the same verdict on every fixture, and re-encodes accepted headers byte for byte.
+#[test]
+fn ct_ext_21_worker_codec_agrees_with_fixtures() {
+    use nv_stx_plugin_sdk_rt::frame as wf;
+    let fixtures = load();
+    assert!(fixtures.len() >= 10);
+    for f in &fixtures {
+        match wf::decode_header(&f.bytes, f.max_body) {
+            Ok(h) => {
+                assert_eq!(f.expect, "ok", "{}: worker decoded it", f.name);
+                assert_eq!(&wf::encode_header(&h)[..], &f.bytes[..], "{}", f.name);
+            }
+            Err(e) => assert_eq!(format!("{e:?}"), f.expect, "{}", f.name),
+        }
+    }
+}
+
 #[test]
 fn ct_ext_21_every_reject_class_has_a_fixture() {
     let fixtures = load();

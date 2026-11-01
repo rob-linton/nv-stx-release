@@ -92,6 +92,11 @@ crates = [
   # the adoption PR. COSE crypto through aws-lc-rs (coset is crypto-free). crunchy is a spirv-only dependency of half
   # (lockfile-only on our targets)
   "ciborium", "ciborium-io", "ciborium-ll", "coset", "half", "crunchy",
+  # protobuf bodies of the nvwk/1 worker RPC (SEAM-16 §3.12.1; WP-M0-15 slice 2): nv-stx-plugin-sdk-rt (worker side,
+  # also linked by plugins/) and nv-stx-extension (broker side). prost-derive is a proc macro; its own dependencies
+  # anyhow, proc-macro2, quote and syn are already classified ([tool]), which constrains only direct first-party edges.
+  # `bytes` is classified above (WP-M0-16 task 1).
+  "prost", "prost-derive", "itertools", "either",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -141,7 +146,9 @@ crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "as
           "ref-cast-impl", "rustversion", "tokio-macros", "tracing-attributes", "wasm-bindgen-macro",
           "windows-implement", "windows-interface", "zerocopy-derive",
           # WP-M0-14 task 1 (CP-020 `quic` feature graph, from `cargo metadata --all-features`)
-          "jni-macros", "jni-sys-macros", "yoke-derive", "zerofrom-derive", "zerovec-derive"]
+          "jni-macros", "jni-sys-macros", "yoke-derive", "zerofrom-derive", "zerovec-derive",
+          # WP-M0-15 slice 2 (nvwk/1 bodies)
+          "prost-derive"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }

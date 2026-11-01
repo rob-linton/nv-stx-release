@@ -1,0 +1,8 @@
+# Negative: a DENY decision placed in HookResult field 2, which hook.proto 0.3 does not define. It decodes with no
+# result (an unknown field is skipped), so the broker reads it as Indeterminate, never Continue, and re-encoding
+# loses the bytes
+# message: InvokeResult
+# expect: mismatch
+0A 06                    # field 1 outcome (HookResult), length 6
+12 04                    #   field 2 (undefined in 0.3), length 4
+08 02 12 00              #     a Decision { kind DENY, reason "" }

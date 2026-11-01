@@ -1,12 +1,58 @@
-//! `nv-stx-plugin-sdk-rt`: generated plugin RPC/ABI shims, the separately reviewed boundary (SEAM-16).
+//! `nv-stx-plugin-sdk-rt`: the plugin worker's `nvwk/1` shims, the separately reviewed boundary (SEAM-16 0.3
+//! §3.1: "nvwk/1 client, worker main, abort-on-panic hook").
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-16-plugin-extension.md`.
-//! Bodies arrive with the work packages that own this crate.
+//! Skeleton created by WP-M0-02; WP-M0-15 slice 2 adds the worker side of the worker RPC: the frame header, the
+//! protobuf bodies, the session loop, the panic policy and the adoption of fd 3. It works on wire types only. The
+//! author-facing contexts and `Decision` live in `nv-stx-plugin-sdk`, whose `#[hook]` expansion adapts them. It
+//! depends on no first-party crate (`layers.toml` L5p). Interim prototype until the Gate B2 freeze (SEAM-16 §9 M0).
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
 pub const SEAM_VERSION: &str = "0.3";
 
+/// The `nvwk` RPC version this runtime speaks.
+pub const RPC_VERSION: u16 = 1;
+
+pub mod frame;
+pub mod panic;
+pub mod proto;
+pub mod session;
+
 // SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml).
 #[allow(unsafe_code)]
 pub mod generated;
+
+use std::process::ExitCode;
+
+/// A metadata gate on the wire: request metadata in, decision out. `#[hook]` generates one per handler.
+pub type WireHookFn = fn(&proto::MetadataInput) -> proto::Decision;
+
+/// One registered hook, emitted by `#[hook("…")]`.
+#[derive(Clone, Copy, Debug)]
+pub struct HookEntry {
+    /// Catalogued hook name.
+    pub hook: &'static str,
+    /// Catalogued hook code (SEAM-16 §3.9).
+    pub code: u16,
+    /// The generated adapter around the author's handler.
+    pub handler: WireHookFn,
+}
+
+/// Runs the worker: installs the aborting panic hook, adopts fd 3 and serves one session. A clean end (`GOAWAY`, or
+/// the broker closing) exits 0; anything else exits 1, and the supervisor replaces the worker.
+pub fn main_with(hooks: &[HookEntry], entry: &str) -> ExitCode {
+    panic::install_abort_hook();
+    let Ok(sock) = generated::adopt_worker_socket() else {
+        return ExitCode::FAILURE;
+    };
+    let cfg = session::WorkerConfig {
+        sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
+        entry: entry.to_owned(),
+        features: 0,
+        features_required: 0,
+    };
+    match session::run(&sock, hooks, &cfg) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}

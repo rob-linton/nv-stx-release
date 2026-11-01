@@ -1,0 +1,9 @@
+# LAUNCH body: spawn_nonce = 32 x 0x11, release_digest = 32 x 0x22, no extensions
+# message: Launch
+# expect: ok
+0A 20                    # field 1 spawn_nonce, wire type 2, length 32
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+12 20                    # field 2 release_digest, wire type 2, length 32
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22

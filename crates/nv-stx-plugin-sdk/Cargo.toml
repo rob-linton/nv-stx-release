@@ -10,6 +10,12 @@ publish.workspace = true
 nv-stx-plugin-sdk-rt = { workspace = true }
 nv-stx-plugin-sdk-macros = { workspace = true }
 
+# The `rust-multi-hook` template's worker is also the M0 sample validator. Building it here proves that the
+# template compiles against this SDK (SEAM-16 §3.13; WP-M0-15 slice 2).
+[[example]]
+name = "template_rust_multi_hook"
+path = "../../tools/nv-stx-plugin/templates/rust-multi-hook/src/main.rs"
+
 [lints]
 workspace = true
 
