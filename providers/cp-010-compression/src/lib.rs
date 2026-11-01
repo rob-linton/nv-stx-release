@@ -66,6 +66,30 @@ pub enum FrameChecks {
     BlockAndContent,
 }
 
+impl Lz4Form {
+    /// The form a record's `compression_version` names under code `0x0102 lz4`: 1 = block, 2 = frame without
+    /// checksums, 3 = frame with block and content checksums; 0 and every other value name no form. These are the
+    /// values **proposed** by the SEAM-02 owner (2 November 2026) for the representation registry, not yet registry
+    /// text; until they merge, CP-010 writes no LZ4 record.
+    pub fn from_compression_version(version: u16) -> Option<Lz4Form> {
+        match version {
+            1 => Some(Lz4Form::Block),
+            2 => Some(Lz4Form::Frame(FrameChecks::None)),
+            3 => Some(Lz4Form::Frame(FrameChecks::BlockAndContent)),
+            _ => None,
+        }
+    }
+
+    /// The proposed `compression_version` of this form (the inverse of [`Lz4Form::from_compression_version`]).
+    pub fn compression_version(self) -> u16 {
+        match self {
+            Lz4Form::Block => 1,
+            Lz4Form::Frame(FrameChecks::None) => 2,
+            Lz4Form::Frame(FrameChecks::BlockAndContent) => 3,
+        }
+    }
+}
+
 /// Which decoder a provider profile selects. Selection is always explicit (SEAM-16 §3.32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecoderChoice {
@@ -170,15 +194,16 @@ impl SoftwareCodec {
                 }
                 Ok(out)
             }
-            Lz4Form::Frame(_) => {
-                // lz4_flex 0.14 accepts a frame whose end mark is cut short; a truncated frame is malformed, so the
-                // structure is checked first, from the LZ4 frame format itself
-                if !frame_ends_exactly(compressed) {
+            Lz4Form::Frame(checks) => {
+                // each frame form is fixed in full (SEAM-02 owner, 2 Nov 2026): a descriptor other than this form's
+                // is refused, never accepted as "a valid frame". lz4_flex 0.14 also accepts a frame whose end mark is
+                // cut short; a truncated frame is malformed, so the structure is checked first, from the frame format
+                if !frame_descriptor_matches(compressed, checks) || !frame_ends_exactly(compressed)
+                {
                     return Err(CodecError::Malformed);
                 }
-                // the frame header carries its own flags, so both checksum variants decode the same way. Read at most
-                // one byte past the expected length, so an over-long stream is seen without being decoded in full;
-                // reaching EOF also verifies a content checksum when the frame has one
+                // Read at most one byte past the expected length, so an over-long stream is seen without being
+                // decoded in full; reaching EOF also verifies a content checksum when the frame has one
                 let limit = u64::try_from(logical_len)
                     .ok()
                     .and_then(|l| l.checked_add(1))
@@ -195,6 +220,19 @@ impl SoftwareCodec {
             }
         }
     }
+}
+
+/// Whether the frame descriptor is exactly the one `checks` names: FLG = version 01, independent blocks, block checksum
+/// as named, content size present, content checksum as named, reserved 0, no dictionary ID; BD = 64 KiB maximum blocks
+/// (code 4), reserved bits 0 (LZ4 frame format, FLG and BD bytes).
+fn frame_descriptor_matches(c: &[u8], checks: FrameChecks) -> bool {
+    let both = checks == FrameChecks::BlockAndContent;
+    let flg: u8 = 0b0100_0000
+        | 0b0010_0000
+        | if both { 0b0001_0000 } else { 0 }
+        | 0b0000_1000
+        | if both { 0b0000_0100 } else { 0 };
+    c.get(4) == Some(&flg) && c.get(5) == Some(&0x40)
 }
 
 /// Walks one LZ4 frame by the frame format (magic, FLG, BD, optional content size and dictionary ID, header checksum,

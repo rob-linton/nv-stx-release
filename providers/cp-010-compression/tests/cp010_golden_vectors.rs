@@ -246,3 +246,60 @@ fn doca_decoder_selection_fails_closed_and_never_yields_the_software_decoder() {
         Some(CodecError::Unavailable(DecoderChoice::Doca))
     );
 }
+
+#[test]
+fn a_frame_is_decoded_only_under_its_own_exact_descriptor() {
+    let plain = Lz4Form::Frame(FrameChecks::None);
+    let checked = Lz4Form::Frame(FrameChecks::BlockAndContent);
+    for v in vectors()
+        .into_iter()
+        .filter(|v| v.name.starts_with("frame-"))
+    {
+        let n = v.plaintext.len();
+        // paired positive: its own form decodes
+        assert!(
+            SoftwareCodec.decode(v.form, &v.reference, n).is_ok(),
+            "{}",
+            v.name
+        );
+        let other = if v.form == plain { checked } else { plain };
+        assert_eq!(
+            SoftwareCodec.decode(other, &v.reference, n),
+            Err(CodecError::Malformed),
+            "{} under the other frame form",
+            v.name
+        );
+    }
+    // a well-formed frame with another block size (256 KiB), built with lz4_flex directly, not with this codec
+    let data = vectors()
+        .into_iter()
+        .find(|v| v.name == "frame-plain/text-4k")
+        .unwrap()
+        .plaintext;
+    let mut fi = lz4_flex::frame::FrameInfo::new();
+    fi.block_size = lz4_flex::frame::BlockSize::Max256KB;
+    fi.block_mode = lz4_flex::frame::BlockMode::Independent;
+    fi.content_size = Some(data.len() as u64);
+    let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(fi, Vec::new());
+    std::io::Write::write_all(&mut enc, &data).unwrap();
+    let other_bd = enc.finish().unwrap();
+    assert_eq!(
+        SoftwareCodec.decode(plain, &other_bd, data.len()),
+        Err(CodecError::Malformed)
+    );
+}
+
+#[test]
+fn the_proposed_compression_versions_map_each_form_and_nothing_else() {
+    for (v, f) in [
+        (1u16, Lz4Form::Block),
+        (2, Lz4Form::Frame(FrameChecks::None)),
+        (3, Lz4Form::Frame(FrameChecks::BlockAndContent)),
+    ] {
+        assert_eq!(Lz4Form::from_compression_version(v), Some(f));
+        assert_eq!(f.compression_version(), v);
+    }
+    for v in [0u16, 4, u16::MAX] {
+        assert_eq!(Lz4Form::from_compression_version(v), None, "{v}");
+    }
+}
