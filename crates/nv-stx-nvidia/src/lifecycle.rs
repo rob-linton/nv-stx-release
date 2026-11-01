@@ -39,7 +39,8 @@ impl SyncFamily for StdSync {
         c.fetch_add(v, std::sync::atomic::Ordering::AcqRel)
     }
     fn dec_if_positive(c: &Self::Counter) -> Option<u32> {
-        c.fetch_update(
+        // `try_update` (stable 1.95), not `fetch_update`: deprecated since 1.99, so the pinned fuzz nightly warns.
+        c.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |v| v.checked_sub(1),
