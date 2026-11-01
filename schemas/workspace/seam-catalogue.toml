@@ -186,7 +186,7 @@ skill   = ".claude/skills/nv-stx-seam-kms-service/SKILL.md"
 id      = "SEAM-23"
 slug    = "console-distribution"
 code    = "CON"
-version = "0.1"
+version = "0.2"
 doc     = "PLANS/architecture/seams/SEAM-23-console-distribution.md"
 skill   = ".claude/skills/nv-stx-seam-console-distribution/SKILL.md"
 
