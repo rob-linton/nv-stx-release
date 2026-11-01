@@ -64,7 +64,7 @@ def pool(**kw):
     p = dict(POOL, **kw)
     dev = p["dident"] + bytes(60 - len(p["dident"]))
     dev = dev[:len(p["dident"])] + p.get("dfill", dev[len(p["dident"]):])
-    rows = [(b"NVSTXPOL", "magic"),
+    rows = [(p.get("magic", b"NVSTXPOL"), "magic"),
             (struct.pack("<HHIII", 1, 256, p["req"], 0, p.get("r20", 0)), f"pool_format_version 1, fixed_len 256, required_features 0x{p['req']:08X}, optional_features 0, reserved {p.get('r20', 0)}"),
             (bytes([p["cluster"]] * 16), "cluster_id"), (bytes([p["node"]] * 16), "node_id"),
             (bytes([p["pool"]] * 16), "pool_id"), (bytes([p["fs"]] * 16), "fs_uuid"),
@@ -93,6 +93,9 @@ pairs(pd, "reserved-u32-20-set", "reserved u32 at 20 is 1", lambda: pool(r20=1))
 pairs(pd, "reserved-200-256-set", "reserved byte 200 is 1", lambda: pool(r200=b"\x01" + bytes(55)))
 pairs(pd, "device-identity-fill-nonzero", "a non-zero byte after the 16-byte device_identity", lambda: pool(dfill=b"\x01" + bytes(43)))
 pairs(pd, "zero-cluster-id", "cluster_id all zero", lambda: pool(cluster=0))
+# lane nv-stx's ruling on #113: POOL.desc is found by path and its CRC span does not depend on the magic, so a wrong
+# magic in a CRC-valid image was written that way (never "absent")
+pairs(pd, "bad-magic", "magic NVSTXPOX instead of NVSTXPOL", lambda: pool(magic=b"NVSTXPOX"))
 # SEAM-04 0.2 §3.5 (rulings on #57): the image CRC is valid, so a broken TLV-area rule is malformed, not torn
 write(f"{pd}/stray-byte-after-tlv-area.hex", ["one non-zero byte after the (empty) TLV area, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"], image(pool(), stray=4000))
 write(f"{pd}/tlv-type-zero.hex", ["TLV header with type 0 and length 8, CRC-valid image", "expect: PF_FORMAT_UNSUPPORTED"],
@@ -133,7 +136,7 @@ SEG = dict(req=0, seg=0x0A, pool=0x03, alloc=0x07, tenant=0x11, ns=0x22, dom=0x4
 def seg(**kw):
     s = dict(SEG, **kw)
     r28, r156, r184 = s.get("r28", 0), s.get("r156", 0), s.get("r184", 0)
-    rows = [(b"NVSTXSEG", "magic"),
+    rows = [(s.get("magic", b"NVSTXSEG"), "magic"),
             (struct.pack("<HHII", 1, 192, s["req"], 0), f"segment_format_version 1, fixed_len 192, required_features 0x{s['req']:08X}, optional_features 0"),
             (struct.pack("<III", 4096, 65536, r28), f"record_alignment 4096, check_block_size 65536, reserved {r28}"),
             (bytes([s["seg"]] * 16), "segment_id"), (bytes([s["pool"]] * 16), "pool_id"), (bytes([s["alloc"]] * 16), "allocation_id"),
@@ -162,6 +165,7 @@ pairs(sd, "profile-length-32", "PROFILE_CONTEXT value of 32 bytes (40 required)"
 pairs(sd, "profile-id-zero", "PROFILE_CONTEXT profile_id all zero", lambda: seg(tlvs=tlv(0x0001, 0x0003, pv(pid=bytes(16)), "PROFILE_CONTEXT (zero profile_id)")))
 pairs(sd, "profile-trust-class-3", "PROFILE_CONTEXT trust_class 3 (undefined)", lambda: seg(tlvs=tlv(0x0001, 0x0003, pv(trust=3), "PROFILE_CONTEXT (trust_class 3)")))
 pairs(sd, "profile-reserved-set", "PROFILE_CONTEXT reserved u16 at value byte 26 is 1", lambda: seg(tlvs=tlv(0x0001, 0x0003, pv(res=1), "PROFILE_CONTEXT (reserved set)")))
+pairs(sd, "bad-magic", "magic NVSTXSEX instead of NVSTXSEG (ruling on #113)", lambda: seg(magic=b"NVSTXSEX"))
 write(f"{sd}/confidential-trust-class.hex", ["PROFILE_CONTEXT trust_class 2 in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED"], image(seg(tlvs=profile(trust=2))))
 write(f"{sd}/ec-lane.hex", ["lane_class 4 EC fragments (M2)", "expect: PF_FORMAT_UNSUPPORTED"], image(seg(lane=4)))
 write(f"{sd}/unknown-required-bit.hex", ["required_features bit 0: no segment bit is defined in v1", "expect: PF_FORMAT_UNSUPPORTED"], image(seg(req=1)))

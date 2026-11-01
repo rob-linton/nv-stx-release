@@ -236,10 +236,11 @@ fn open_fixed<'a>(
     fixed_len: u16,
 ) -> Result<(Cur<'a>, u32), FormatError> {
     let mut c = Cur { b: body, at: 0 };
-    // A wrong magic means these bytes are not this structure at all, so it stays torn ("not here"), even after the
-    // image CRC; every field rule below it is unsupported (SEAM-04 0.3 §3.5)
+    // The image's location comes from a path, and its CRC span (bytes 0..4092) does not depend on the magic. A wrong
+    // magic in a CRC-valid image was therefore written that way: unsupported, never torn, which would make POOL.desc
+    // read as absent (SEAM-04 0.3 §3.5, §3.7; lane nv-stx's ruling on #113)
     if c.arr::<8>()? != magic {
-        return Err(torn("bad magic"));
+        return Err(malformed("bad magic"));
     }
     if c.u16()? != version {
         return Err(FormatError::Unsupported("unknown format version"));

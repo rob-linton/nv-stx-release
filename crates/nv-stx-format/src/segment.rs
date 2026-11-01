@@ -193,7 +193,9 @@ pub fn decode_segment_header(
     let body = open_image(buf)?;
     let mut c = Cur { b: body, at: 0 };
     if c.arr::<8>()? != SEGMENT_MAGIC {
-        return Err(torn("bad segment magic"));
+        // after the image CRC; the header sits at offset 0 of a segment file named by the record directory: a wrong
+        // magic is a rule break, never a torn tail that recovery would truncate (ruling on #113)
+        return Err(malformed("bad segment magic"));
     }
     if c.u16()? != SEGMENT_FORMAT_V1 {
         return Err(FormatError::Unsupported("unknown segment_format_version"));

@@ -336,7 +336,9 @@ pub fn decode_manifest_page(
     }
     let mut c = Cur { b: body, at: 0 };
     if c.arr::<8>()? != PAGE_MAGIC {
-        return Err(torn("bad manifest page magic"));
+        // after the page CRC; the page is found through a verified reference (SEAM-03 key and digest), so a wrong
+        // magic was written that way (ruling on #113)
+        return Err(malformed("bad manifest page magic"));
     }
     // SEAM-04 INV-PF-04: an unknown page format version is rejected, never read as v1
     if c.u16()? != PAGE_FORMAT_V1 {

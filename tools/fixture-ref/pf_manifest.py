@@ -45,10 +45,10 @@ def interior(child, start, end, digest, r32=0, r64=0):
             f"interior: child page {child}, [{start}, {end}), child SHA-256" + (f", reserved u32 {r32}, reserved u64 {r64}" if r32 or r64 else ""))
 
 def page(mid, number, level, flags, start, end, objlen, entries, tag=None, ten=TEN, ns=NS, version=1, count=None, corrupt=False,
-         r32=0, r_block=bytes(32), trailing=b""):
+         r32=0, r_block=bytes(32), trailing=b"", magic=b"NVSTXMPG"):
     n = len(entries) if count is None else count
     tagged = tag is not None
-    rows = [(b"NVSTXMPG", "magic"),
+    rows = [(magic, "magic"),
             (struct.pack("<HBBI", version, level, flags | (2 if tagged else 0), n), f"page_format_version {version}, page_level {level}, flags 0x{flags | (2 if tagged else 0):02X}, entry_count {n}"),
             (bytes([mid] * 16), "manifest_id"),
             (struct.pack("<II", number, r32), f"page_number {number}, reserved {r32}"),
@@ -129,6 +129,8 @@ pg_pair("empty-non-root-page", "page 3 with zero entries (only the root of an em
 pg_pair("entries-short-of-end", "entries end at 1 MiB, logical_end 1 MiB + 4096", args=(0x30, 1, 0, 0, 0, L1 + 4096, 2 * L1, [leaf(0, L1, 0x61)]))
 pg_pair("zero-leaf-record-id", "leaf entry with an all-zero record_id", args=(0x30, 0, 0, ROOT, 0, L1, L1, [leaf(0, L1, 0x00)]))
 pg_pair("zero-part-manifest-id", "part entry with an all-zero part_manifest_id", args=(0x40, 0, 0, ROOT | ASM, 0, L1, L1, [part(0x00, 0, L1, bytes(32))]))
+# lane nv-stx's ruling on #113: a page is found through a verified reference, so a wrong magic after its CRC was written that way
+pg_pair("bad-magic", "magic NVSTXMPX instead of NVSTXMPG", args=LEAF1, magic=b"NVSTXMPX")
 write(f"{md}/auth-tag-missing.hex", ["untagged page in a domain that requires authenticated manifests", "policy: required", "expect: PF_FORMAT_UNSUPPORTED"],
       page(0x30, 0, 0, ROOT, 0, L1, L1, [leaf(0, L1, 0x61)]))
 write(f"{md}/auth-tag-unexpected.hex", ["tagged page in a domain without authenticated manifests", "expect: PF_FORMAT_UNSUPPORTED"],

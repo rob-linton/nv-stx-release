@@ -76,15 +76,15 @@ fn every_torn_tail_fixture_pairs_a_crc_valid_rule_break() {
     // the pair count per directory is pinned, so a deleted pair fails here, not silently
     let want: BTreeMap<String, usize> = [
         ("alloc-desc", 3),
-        ("manifest-page", 21),
-        ("pool-desc", 6),
+        ("manifest-page", 22),
+        ("pool-desc", 7),
         ("record-locator", 4),
         ("record-prefix", 13),
         ("record-trailer", 0),
         ("seal-block", 8),
         ("seal-index", 4),
         ("seal-index-record", 2),
-        ("segment-header", 12),
+        ("segment-header", 13),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))

@@ -88,9 +88,9 @@ fn one(dir: &str, count: usize, name: &str) -> Vec<u8> {
         .bytes
 }
 
-const POOLS: usize = 25;
+const POOLS: usize = 27;
 const ALLOCS: usize = 9;
-const SEGS: usize = 31;
+const SEGS: usize = 33;
 const INDEXES: usize = 12;
 const BLOCKS: usize = 18;
 
@@ -167,7 +167,7 @@ fn ct_pf_01_04_pool_descriptor() {
     );
     // 3 valid images; 22 negatives. Every CRC-valid rule break is PF_FORMAT_UNSUPPORTED, each paired with its torn
     // copy (CRC broken: PF_CHECKSUM_MISMATCH) (SEAM-04 0.3)
-    assert_eq!(r, (3, 22));
+    assert_eq!(r, (3, 24));
     let p = pool();
     assert_eq!(
         (p.media_class, p.qualification, p.flush_profile),
@@ -205,7 +205,7 @@ fn ct_pf_01_04_14_segment_header_and_ownership() {
         Some(&|s| encode_segment_header(s).unwrap()),
         |_, s| s.check_owner(&p, &a),
     );
-    assert_eq!(r, (1, 30));
+    assert_eq!(r, (1, 32));
     let s = seg();
     s.check_owner(&p, &a).unwrap();
     assert_eq!(s.lane_class, LaneClass::SmallActiveIngest);
