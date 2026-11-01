@@ -11,7 +11,7 @@ import base64, hashlib, json, os, re, struct, sys
 from compression import zstd
 
 REFERENCE_VERSION = "3"
-SEAM_VERSION = "0.9"
+SEAM_VERSION = "0.10"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
