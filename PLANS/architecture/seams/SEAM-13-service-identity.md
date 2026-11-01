@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-13 / service-identity / ID |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-service-identity/SKILL.md` |
@@ -899,6 +899,7 @@ admission (MVP §17 L1202). No new credentials, keys or capabilities before admi
 |---|---|
 | Key generation | by the service process itself (agent relays only the CSR); TiKV/PD keys by whichever process supervises TiKV/PD (process model owned by SEAM-19), delivered in the form the pinned TiKV/PD build accepts (key loading and reload behaviour qualified in M0, OD-ID-16) and readable only by the TiKV/PD uid; the `nv-stx-frontend` readiness key by the agent's frontend reconciler, readable only by the `nvstx-frontend` uid, delivered in the form the pinned HAProxy build accepts for health-check client certificates (qualified in M0; rendering SEAM-12) |
 | Key per issuance | a fresh key pair for every certificate (renewal = new key + new CSR) |
+| Ring-recipient key (OD-ID-24 (a)+(i)) | only a process whose role policy lists a §3.19 ring purpose generates, with each `svc` key, a second fresh P-256 key pair used solely to open HPKE ring envelopes (INV-ID-50). Its uncompressed SEC1 public key travels as a CSR attribute, bound by the CSR's proof-of-possession signature. It is never placed in the certificate, never signs and is never used for TLS. The signer refuses the CSR (`ID_KEY_POSSESSION_FAILED`) if the attribute is not a valid uncompressed P-256 point or equals the CSR's own public key, and records it with the issued leaf. Same store, persistence and destruction as the `svc` key it was issued with |
 | Persistence | role key store under the role's uid, mode 0600, path from SEAM-19; reused across a process restart only while the certificate is unexpired, the decision is unrevoked, and loaded digest and config generation are unchanged; otherwise a new admission is requested |
 | Destruction | old key zeroized and its file unlinked after the new certificate is active and sessions using the old one have drained or the old certificate expired; on role shutdown, capabilities are revoked, DMA drained/fenced and TLS/NIC buffer references released **before** registrations or the service identity are destroyed [ARCH] (MVP §12 L860) |
 | Development exit | all role keys destroyed; fresh admission required (§3.21) |
@@ -1399,9 +1400,36 @@ references, lock tokens) use the rings below. Whether the verifier signer may ho
 [PROPOSED] `ServiceSecretRing { purpose, scope: Cluster | Namespace(NamespaceId), keys: [{ key_id: u32,
 alg: Aes256Gcm, state: Active | VerifyOnly | Retired, not_after_ms }], generation }`. The admission signer
 generates ring keys, records them in the verifier journal sealed under a signer-held key, and delivers each ring
-only to admitted service identities whose role policy lists the purpose, encrypted to the recipient's current
-service key with HPKE (RFC 9180, DHKEM P-256, HKDF-SHA256, AES-256-GCM; the HPKE implementation on the pinned
-aws-lc-rs/rustls is qualified in M0). Rotation: a new `Active` key every 7 days,
+only to admitted service identities whose role policy lists the purpose, encrypted end to end to the recipient's
+ring-recipient key (§3.12), because delivery is relayed by nv-stx-agent (§3.12 diagram), which is not a recipient.
+Envelope rules [PROPOSED] (OD-ID-24, recommended (a)+(i)):
+
+1. Suite: HPKE base mode (RFC 9180) with KEM 0x0010 DHKEM(P-256, HKDF-SHA256), KDF 0x0001 HKDF-SHA256 and AEAD 0x0002
+   AES-256-GCM. The implementation is the HPKE module of the pinned rustls (`rustls::crypto::aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256`
+   through the `rustls::crypto::hpke::Hpke` trait, rustls 0.23.46). aws-lc-rs 1.18.2 has no HPKE API of its own;
+   the rustls module composes aws-lc-rs ECDH, HKDF and AES-GCM and stays available under the `fips` feature.
+   Only `nv-stx-identity::secrets` calls it. The ring-recipient private key enters rustls only as an
+   `HpkePrivateKey`, which zeroizes on drop.
+2. Recipient key: the ring-recipient key recorded with the recipient's active leaf, never the `svc` leaf key
+   (key usage digitalSignature only, and one key per purpose, INV-ID-50). The signer delivers nothing to an identity
+   whose leaf has no ring-recipient key.
+3. Binding: `info` and the AEAD AAD both carry the purpose, the scope, the ring `generation` and the recipient
+   leaf serial, so an envelope opens only for that recipient and that generation. The exact deterministic-CBOR
+   encoding is frozen with the `schemas/records/id/` ring schema.
+4. Sender authentication: base mode does not authenticate the sender. The envelope (`enc`, ciphertext and the
+   step 3 fields) is therefore a COSE_Sign1 by the admission signer's decision-signing key, with its own content
+   type `application/nvstx-secret-ring+cbor;v=1`, distinct from the decision content type. The recipient verifies
+   it the way it verifies a decision, with a member key in its current trust bundle (§3.10 rule 2), before it opens
+   anything.
+5. Anti-rollback: the installed generation of each ring is persisted with the ring-recipient key in the role key
+   store, so a process restart that reuses the key (§3.12 Persistence) does not reset it. A new leaf has a new
+   key, which older envelopes cannot open. An envelope equal to the installed generation is an idempotent
+   re-delivery and changes nothing. A lower one is refused (`ID_FLOOR_ROLLBACK`), and a signature or open failure
+   is `ID_KEY_POSSESSION_FAILED`. Both refusals are audited and leave the installed generation unchanged; they
+   refuse only that envelope and do not fence the role or make the node management-only.
+6. Qualification: CT-ID-53, against the CFRG HPKE test vector for this exact suite (RFC 9180 Appendix A has none).
+
+Rotation: a new `Active` key every 7 days,
 previous key `VerifyOnly` for the longest token lifetime of that purpose, then `Retired`. Revoking a service
 identity stops delivery of new ring generations to it. Namespace-scoped rings are used where a token must be
 unusable after namespace deletion. Rings are never delivered to plugin workers, nv-stx-console or TiKV/PD. `authz-assertion` (requested by SEAM-14
@@ -1765,6 +1793,7 @@ L1688; §4 L333). All rows are [ARCH] as cited.
 | INV-ID-47 | After a planned update, platform lifecycle operation, node recovery or provider restore, data readiness returns only after current device/service admission succeeds | [ARCH] (MVP §3 L212, L278; ADMIN §9.7 L366; MKT L712; CPD L49, L253) |
 | INV-ID-48 | A `frontend` certificate (a `svc` leaf with role `frontend`, or an operator certificate under a `planes["frontend"]` anchor) is accepted only on `lb.readiness` (SEAM-12 0x0012), authorizes only readiness reads and never carries a customer TLS key | [ARCH] restricted readiness endpoint separate from public S3; HAProxy holds no customer TLS keys (MVP §12 L858, L870); mechanism [PROPOSED] |
 | INV-ID-49 | A `KmsAdminAssertion` (`authz-assertion`, §3.19.1) is signed only with the current `svc` leaf `agent` of the KMS card itself (`authority` = node) or a `svc` leaf `storage` (`authority` = cluster). nv-stx-kms rejects any other role, another node's `agent`, a chain outside its current `svc` issuing CAs, a revoked or expired leaf, another trust domain, and an assertion that outlives its leaf. This use adds no ring, key or certificate | [ARCH] service identity for control requests with proof of possession; recipient identity and admission checked before key release; no self-approval (MVP §3 L268, L269, L274; NVI §2 L91); signer set and mechanism [PROPOSED] (SEAM-14 OD-AUZ-27) |
+| INV-ID-50 | A secret ring travels only inside a signer-signed HPKE envelope addressed to the recipient's ring-recipient key (§3.12, §3.19). That key opens ring envelopes and does nothing else. The `svc` leaf key never performs ECDH or opens an envelope, and the recipient installs a generation only after the signer's signature verifies, the envelope opens, and the generation exceeds the installed one, which is persisted across a process restart | [ARCH] secrets use protected references and delivery channels (MVP §15 L1027); key release checks recipient identity and device admission (MVP §3 L269); suite, implementation and key separation [PROPOSED] (OD-ID-24) |
 
 ## 5 Versioning and compatibility
 
@@ -1810,7 +1839,7 @@ endpoint misdirection and SNI selection use SEAM-12's codes (§3.18 rule 4).
 | `ID_ADMISSION_MISSING` | no current decision presented | `permission_denied` | `after_change` (after admission) | session closed; role not ready | [PROPOSED] |
 | `ID_ADMISSION_EXPIRED` / `ID_ADMISSION_REVOKED` | decision past `not_after`, or revoked | `fenced` | `no` (an expired role renews through §3.16, not by retrying the request) | session closed; role not ready | [PROPOSED] (SEAM-20 §3.6 seed) |
 | `ID_DEVELOPMENT_MODE_FORBIDDEN` | development identity or mode where production is required | `permission_denied` | `no` | deny | [PROPOSED] |
-| `ID_KEY_POSSESSION_FAILED` | CSR, forwarder or channel-binding proof, or `authz-assertion` signature (§3.19.1), invalid | `unauthenticated` | `no` | deny | [PROPOSED] |
+| `ID_KEY_POSSESSION_FAILED` | CSR, forwarder or channel-binding proof, or `authz-assertion` signature (§3.19.1), invalid; a CSR ring-recipient attribute that is not a valid uncompressed P-256 point or equals the CSR key (§3.12); a secret-ring envelope whose signer signature fails or that the recipient key cannot open (§3.19) | `unauthenticated` | `no` | deny | [PROPOSED] |
 | `ID_PROFILE_DOWNGRADE` | negotiated security weaker than profile | `unsupported_feature` | `no` | session closed | [PROPOSED] |
 | `ID_EVIDENCE_STALE` | challenge expired | `freshness_unavailable` | `backoff` (new challenge) | deny | [PROPOSED] (SEAM-20 §3.6 seed) |
 | `ID_EVIDENCE_REPLAY` | challenge already used | `payload_invalid` | `refresh` (new challenge, once) | deny + audit | [PROPOSED] |
@@ -1822,7 +1851,7 @@ endpoint misdirection and SNI selection use SEAM-12's codes (§3.18 rule 4).
 | `ID_COLLATERAL_STALE` | NVIDIA chain status or reference manifest older than allowed | `freshness_unavailable` | `backoff` (after collateral refresh) | deny new decisions | [PROPOSED] |
 | `ID_REVOCATION_FEED_STALE` | consumer feed older than `identity.feed.max_staleness_s` | `freshness_unavailable` | `backoff` (after feed catch-up) | deny new grants | [PROPOSED] |
 | `ID_SELF_APPROVAL_FORBIDDEN` | subject is the signer's own node or requester | `permission_denied` | `no` | deny + audit | [PROPOSED] (SEAM-20 §3.6 seed) |
-| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor | `fenced` | `no` | management-only; recovery | [PROPOSED] |
+| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor | `fenced` | `no` | management-only; recovery. Exception: a §3.19 secret-ring envelope below the installed ring generation is refused alone (audited) and the role keeps its installed generation and readiness | [PROPOSED] |
 | `ID_POLICY_UNAUTHORIZED` | policy/reference/bundle change without security-admin approval | `permission_denied` | `no` | 403 problem document | [PROPOSED] |
 | `ID_ENDPOINT_AUTHORITY_MISMATCH` | **Retired** before first use: authority/SNI mismatch is SEAM-12 `NET_MISDIRECTED` (S3 `421`) | - | - | - | Retired |
 | `ID_ENDPOINT_UNKNOWN` | **Retired** before first use: unknown or missing SNI is SEAM-12 `NET_TLS_SNI_UNKNOWN` | - | - | - | Retired |
@@ -2006,6 +2035,7 @@ actions.
 | CT-ID-50 | Frontend certificate scope: a `frontend-client-v1` leaf and an operator certificate under a `planes["frontend"]` anchor are accepted on `lb.readiness` (when they match `frontends[].identity_ref`) and rejected on every other listener (S3 endpoints, `storage.rpc`, `kms.client`, verifier, management, telemetry); a revoked frontend serial and an unpinned operator certificate are refused on `lb.readiness` (INV-ID-48) | unit / real-card |
 | CT-ID-51 | Management-plane mutual authentication (§3.13.1): `agent.mgmt` accepts a `plugin-worker/q/cp-023` leaf only on the E-21/E-23 routes and refuses it elsewhere; `agent.mgmt.cluster` accepts an `agent` leaf only for reports of its own `node_id`; a revoked lineage, a `dev-*` leaf or another role is refused; `console.api` refuses the channel route without a management credential chained to the device-management CA, and accepts administrator sessions without a client certificate | unit / real-card |
 | CT-ID-52 | `authz-assertion` signer (§3.19.1, INV-ID-49): nv-stx-kms accepts a `KmsAdminAssertion` signed by its own card's `agent` leaf with `authority` = node, and by a `storage` leaf with `authority` = cluster. It rejects: an `agent` leaf of another node; an `agent` leaf with `authority` = cluster; `lb`, `kms`, `verifier`, `frontend` and `plugin-worker/q/cp-023` leaves; a chain to a `meta`, `kms` or retired CA; a revoked serial, lineage or node; a `dev-*` leaf at a `prod` authority; a stale feed; a bad signature; and an assertion whose expiry exceeds its leaf's `notAfter` | unit / real-card (development KMS) |
+| CT-ID-53 | Secret-ring envelope (§3.19, INV-ID-50, OD-ID-24). (1) Qualification of the pinned HPKE: the rustls opener decrypts the CFRG HPKE vector for mode 0, KEM 0x0010, KDF 0x0001, AEAD 0x0002 (`test-vectors.json` of `cfrg/draft-irtf-cfrg-hpke`, pinned by file SHA-256 `61fc662f01996cd06d713dacf5e133167bd309a1f329442d53f1e21a47b3ede6`; exactly one such entry, 257 encryptions). An independent reference (`tools/fixture-ref`, Python `cryptography` primitives) opens envelopes sealed by rustls. rustls's sealer cannot be seeded from outside the crate, so its seal is checked by the reference open, not by byte equality. (2) DENY: the signer refuses a CSR whose ring-recipient attribute is not a valid point or equals the CSR key. The recipient refuses an envelope with a bad signer signature, a flipped bit in `enc` or ciphertext, another recipient's leaf serial, purpose or scope in `info`/AAD, or a generation below the installed one, including after a process restart that reused the key. Each refusal leaves the installed generation unchanged and the role ready. (3) PRESERVE: the listed recipient opens a valid envelope and installs its generation and keys, and a token sealed under the new `Active` key verifies. A re-delivery of the installed generation is accepted as a no-op | unit / golden-fixture / real-card (WP-M0-10 timing) |
 
 ## 11 Related seams
 
@@ -2062,6 +2092,7 @@ actions.
 | OD-ID-21 | Custody of service secret rings (§3.19) given that verifier credentials/state are separate from key custody (MVP §3 L169) | (a) verifier signer generates and seals rings; (b) a separate secret-ring service in the management pool; (c) nv-stx-kms when deployed (excluded for the raw profile, MVP §18 L1342) | (a) for M1, with ring keys in a store separate from decision/CA keys and audited as service secrets, not data keys; revisit if M0 review reads MVP §3 L169 as excluding any secret custody from the verifier | M0 with SEAM-02/SEAM-03/SEAM-07 |
 | OD-ID-22 | Single console owner: absolute or default? MVP §3 L242 ("One logical console owner is active at a time") and §15 L1025 read as absolute; ADMIN §1.3 L68 and DIST §3 L96 say "by default" | (a) absolute; (b) default with a future multi-owner policy | Closed: operator decision, 31 October 2026 (D16): (a) a single console owner per card is absolute for M0-M3; this is an interpretation and the MVP text is unchanged. No multi-owner mode is specified anywhere, and INV-ID-38 enforces one owner | M0 with SEAM-23 |
 | OD-ID-23 | Server certificate of `agent.mgmt.cluster` (SEAM-12 0x0007), whose shared DNS name `mgmt.{cluster_zone}` spans several management-authority hosts (SEAM-12 OD-NET-13), so a per-node `MK` pin cannot serve it (§3.13.1) | (a) the hosting node's `svc` leaf `agent` with SAN DNS `mgmt.{cluster_zone}` and the node's management address, verified by agents against the trust bundle; (b) an operator-installed enterprise certificate for `mgmt.{cluster_zone}`; (c) (a) by default and (b) when the operator configures it, with the operator CA delivered to agents in the signed cluster-join desired state | (c): agents need no operator PKI, human clients can use the enterprise CA, and neither form is a per-node pin | M1 with SEAM-12 (OD-NET-13) |
+| OD-ID-24 | HPKE implementation and recipient key for secret-ring delivery (§3.19). aws-lc-rs 1.18.2 has no HPKE API, and the `svc` leaf key is a signing key (key usage digitalSignature, §3.12) that never leaves its store | Implementation: (a) the pinned rustls HPKE module (`crypto::aws_lc_rs::hpke`, base mode, aws-lc-rs primitives, FIPS-feature aware); (b) first-party RFC 9180 base mode in `nv-stx-identity` from aws-lc-rs ECDH/HKDF/AES-GCM; (c) a new third-party HPKE crate (new dependency, possibly a second crypto backend); (d) no HPKE, rings over mTLS only (fails: nv-stx-agent relays delivery). Recipient key: (i) a dedicated ring-recipient P-256 key per issuance, public key in a CSR attribute and recorded by the signer; (ii) reuse of the `svc` leaf key (ECDH with a signature-only key, and the raw scalar would have to leave the `ServiceKeyStore`); (iii) a separately certified keyAgreement certificate. Sender authentication: a COSE_Sign1 by the decision-signing key, or a dedicated delivery-signing key | (a)+(i), envelope signed with the decision-signing key under its own content type (§3.19 rules 1-6). No new crate; base mode is enough because the signature authenticates the sender; the recipient key separates ECDH from signing and stays in the role store; qualified by CT-ID-53 against the CFRG vector, since RFC 9180 Appendix A has no vector for this suite | M0 (WP-M0-10 measures, with OD-ID-21) |
 
 ## 13 Change protocol
 
@@ -2153,6 +2184,7 @@ A change to this seam updates, in the same change set:
 | No 0-RTT on S3 and control endpoints | MVP §12 L868; MKT L432; CHECK L29, L86 |
 | Namespace RPC over mTLS; local authenticated transport | MVP §12 L874, L934, L950 |
 | No raw client secret key distributed to LB members (`s3-credential-seal` custody) | MVP §12 L874 |
+| Secrets use namespace-protected references and delivery channels (§3.19 ring envelopes, INV-ID-50) | MVP §15 L1027 |
 | Endpoint TLS keys bound to endpoint/namespace policy; no broad tenant secrets passed to plugin code (INV-ID-24) | MVP §12 L866; MKT §14 L673 |
 | Mutually authenticated management connectivity after enrollment; card-initiated mutually authenticated channel (§3.13.1) | MVP §15 L1027, L1033; DIST §4 L115 |
 | Inspection profile admits plaintext observers separately | MVP §12 L876 |
@@ -2299,3 +2331,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze); §12 OD-ID-20 closed at (a), one process `services/nv-stx-agent` for the agent and its built-in management host, and OD-ID-22 closed at (a), a single console owner per card is absolute for M0-M3, both by operator decision, 31 October 2026 (D16), as interpretations with the MVP text unchanged; the INV-ID-38 note now says single ownership is absolute for M0-M3 (OD-ID-22 closed, D16) instead of "see OD-ID-22". D16 is the only decision routed to this seam; no M0 §11 recommendation applies here; no ID renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): SPDM/Redfish qualification and the §9 fsp01 heading name the D26 pin (firmware 32.50.1002, DOCA 3.5.0098, Ubuntu 24.04.4); CT-ID-44 notes that a D26 recorded upgrade gives a real firmware-change trigger on fsp01; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | `ID_EVIDENCE_MALFORMED` added (XO ruling on the WP-M0-17 question, lane nv-stx7). §3.8 row 3 now distinguishes empty, oversized or unparseable vendor evidence (new code) from a well-formed response with another nonce (`ID_EVIDENCE_NONCE_MISMATCH`). Row 10 (an HTTP 2xx is never evidence) names the new code. §6.1 gains the row (`payload_invalid`, `no`, deny + audit). CT-ID-05 lists the case. No ID renumbered; `nv-stx-identity` `SEAM_VERSION` = 0.2 |
+| 0.3 | 1 November 2026 | Secret-ring delivery proposal (orchestrator request, lane nv-stx7; held for the XO's GO). The old §3.19 text encrypted rings "to the recipient's current service key" with an unnamed HPKE implementation. But aws-lc-rs 1.18.2 has no HPKE API, and the `svc` key is signature-only (§3.12 key usage digitalSignature) and never leaves its store. New OD-ID-24 recommends (a)+(i): the pinned rustls HPKE module (`DH_KEM_P256_HKDF_SHA256_AES_256`, base mode) and a dedicated ring-recipient key per issuance, carried in the CSR. §3.12 gains the ring-recipient key row. §3.19 gains envelope rules 1-6: suite, recipient key, `info`/AAD binding, a signer COSE_Sign1 under its own content type, anti-rollback, and qualification. §6.1 `ID_KEY_POSSESSION_FAILED` names the ring cases, and `ID_FLOOR_ROLLBACK` gains the ring-envelope exception: the envelope is refused alone and the role is not fenced. A re-delivery of the installed generation is a no-op, and the installed generation is persisted across a restart. New INV-ID-50 and CT-ID-53 (the CFRG vector, pinned by digest, since RFC 9180 Appendix A has no vector for this suite). §14 gains a trace row. §12 has one new open decision by M0. No ID renumbered; `nv-stx-identity` `SEAM_VERSION` = 0.3 |

@@ -106,7 +106,7 @@ skill   = ".claude/skills/nv-stx-seam-network-topology/SKILL.md"
 id      = "SEAM-13"
 slug    = "service-identity"
 code    = "ID"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-13-service-identity.md"
 skill   = ".claude/skills/nv-stx-seam-service-identity/SKILL.md"
 

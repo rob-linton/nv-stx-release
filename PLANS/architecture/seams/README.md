@@ -901,6 +901,7 @@ Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `n
 | OD-ID-21 | Custody of service secret rings (§3.19) given that verifier credentials/state are separate from key custody (MVP §3 L169) | (a) for M1, with ring keys in a store separate from decision/CA keys and audited as service … | M0 with SEAM-02/SEAM-03/SEAM-07 | open |
 | OD-ID-22 | Single console owner: absolute or default? MVP §3 L242 ("One logical console owner is active at a time") and §15 L1025 read as absolute; ADMIN §1.3 … | Closed: operator decision, 31 October 2026 (D16): (a) a single console owner per card is absolute for M0-M3; no multi-owner mode is specified anywhere, and INV-ID-38 enforces one owner | M0 with SEAM-23 | closed in draft |
 | OD-ID-23 | Server certificate of `agent.mgmt.cluster` (SEAM-12 0x0007) behind the shared name `mgmt.{cluster_zone}` | (c): `svc` leaf `agent` with that SAN by default; an operator-installed certificate when configured | M1 with SEAM-12 (OD-NET-13) | open |
+| OD-ID-24 | HPKE implementation and recipient key for secret-ring delivery (§3.19); aws-lc-rs 1.18.2 has no HPKE API and the `svc` key is signature-only | (a)+(i): the pinned rustls HPKE module (DHKEM P-256, HKDF-SHA256, AES-256-GCM, base mode) to a dedicated ring-recipient key carried in the CSR; envelope signed by the decision-signing key; CT-ID-53 on the CFRG vector | M0 (WP-M0-10 measures, with OD-ID-21) | open |
 
 ### SEAM-14 AUZ: Authentication, principals and authorization
 
