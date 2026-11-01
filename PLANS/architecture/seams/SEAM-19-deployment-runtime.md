@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -129,7 +129,7 @@ preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207;
 | Core updater | `bin/nv-stx-helper core-update` | `nv-stx-updater.path` → `nv-stx-updater.service` (oneshot) | root | No | every nv-stx card | [ARCH] lazily launched trusted host updater (ADMIN §1.1 L38); unit [PROPOSED] |
 | Ingress | `bin/nv-stx-lb` (data-service release) | `nv-stx-lb.service` | `nvstx-lb` | When role assigned | dev-card, ingress-card, storage-card (combined), embedded-ingress | [ARCH] (MVP §3 L162, L218) |
 | Storage + extension host | `bin/nv-stx-storage` (data-service release) | `nv-stx-storage.service` | `nvstx-storage` | When role assigned | dev-card, storage-card | [ARCH] (MVP §3 L163-L164, L177) |
-| Plugin workers, configuration preview workers | `entrypoints[kind=worker]` of the plugin/provider package | none (spawned into `nv-stx-storage.service`'s delegated subtree) | per-worker UID from the storage worker range | No, lazy, bounded warm pool | where storage runs | [ARCH] lazy workers (MKT §16 L714; PCFG §3 L81); placement [PROPOSED] (OD-DEP-06, OD-DEP-17) |
+| Plugin workers, configuration preview workers | `entrypoints[kind=worker]` of the plugin/provider package, executed by the trusted worker launcher (SEAM-16 §12.2 R-20) | `nvstx-worker@<uid>.service`, an instance of the root-owned template of §3.5, started, stopped and killed by `nv-stx-storage` over D-Bus under the §3.5 polkit rule, in `nvstx-data-workers.slice` | the slot's uid and gid (§3.4 slot map), set by systemd (PID 1); no nv-stx process calls `setuid`/`setgid` for a worker | No, lazy, bounded warm pool | where storage runs | [ARCH] lazy workers (MKT §16 L714; PCFG §3 L81); placement and template route [PROPOSED] (OD-DEP-06, D-9; OD-DEP-17) |
 | Provider processes | `entrypoint` of the provider package | `nv-stx-provider@cp-023.service`, `@cp-020`, `@cp-005`, `@cp-006`, each with its `nv-stx-provider@<cp>.socket` (the `nvpv/1` channel to its host, §3.5, §3.9) and, for `@cp-005` and `@cp-020` (hosted by nv-stx-storage and nv-stx-lb, handlers of `nv-stx.mgmt-handler.v1`), `nv-stx-provider-mgmt@<cp>.socket` (the `nvpv/1` management-dispatch channel to nv-stx-agent, §3.5, §3.9) | `nvstx-cp023`, `nvstx-cp020`, ... | When installed and configured | per provider | [ARCH] CP-023 across the host process boundary (CPD §1 L45); CP-020 companion (MVP §16 L1141); process link mode [PROPOSED] (SEAM-01 §3.6; OD-DEP-26); socket units [PROPOSED] (SEAM-16 OD-EXT-27 (a), §3.19.5; SEAM-12 0x0062, 0x0063) |
 | NVIDIA adapter providers | `entrypoint` of the `nv-stx-nvi-NN-<name>` package (`providers/nvi-NN-<name>/`, SEAM-26 OD-NVP-04) | `nv-stx-provider@nvi-NN-<name>.service` with its `.socket`, in `nvstx-prov.slice` | per the account rule below, for example `nvstx-nvi06dts` | When installed, explicitly configured and admitted; never on package installation | per the descriptor's `placement` (SEAM-26 §3.11, §3.14) | [ARCH] install and configure before discovery/subscriptions run (ADMIN §9.7 L368); no second integration daemon (NVI §3 L123); separate measured budgets (NVI §4 L144); unit, slice and account [PROPOSED] (SEAM-26 §3.14, OD-NVP-18) |
 | Authentication providers | `entrypoint` of the provider package (first: `providers/authn-reference`, SEAM-01 §3.6) | `nv-stx-provider@authn-<name>.service` with its `.socket`, in `nvstx-prov.slice` | per the account rule below, for example `nvstx-authnreference` | When installed and configured | cards whose host (nv-stx-agent, or nv-stx-lb) uses it | [ARCH] one real developer reference integration in M1 (CPD §2 L91); providers outside the host's failure boundary (CPD §1 L45); instance name, process link mode and account [PROPOSED] (SEAM-01 §3.6; SEAM-12 0x0062) |
@@ -234,7 +234,7 @@ package) and from role releases' `sysusers` fragments installed by the helper [P
 | `nvstx-verifier-worker` | `nv-stx-verifier worker` child process | none | Unprivileged; no writable state directory; no access to `verifier/` key or journal directories [PROPOSED] (SEAM-13 §3.17) |
 | `nvstx-console`, `nvstx-frontend` | their services | – | `nvstx-frontend` owns `/var/lib/nv-stx/keys/frontend` (readiness client key, SEAM-13 §3.12) |
 | `nvstx-cp023`, `nvstx-cp020`, `nvstx-cp005`, `nvstx-cp006`, and one `nvstx-<instance>` account per NVIDIA adapter or authentication provider instance (§3.2 account rule) | provider processes | – (`nvstx-cp023`: `nvstx-mdadmin`, only to reach the CP-019 broker socket, SEAM-12 0x0026) | One account per provider process; `nvstx-cp020` owns `/run/nv-stx/cp020/`; a provider that produces telemetry (CP-020's collector) owns `/var/lib/nv-stx/producers/<its account>` (producer epoch counter, §3.9) |
-| Worker UIDs | plugin and preview workers | none | Subordinate range of `nvstx-storage`: base 1 000 000, 65 536 slots; a slot UID is not reused until its previous process has exited and its files are removed; no login, no home (OD-DEP-06). If SEAM-16 OD-EXT-04 (a) stands, `nvstx-lb` gets its own range, base 1 065 536, 4 096 slots, with the same rules |
+| Worker UIDs | plugin and preview workers | none | Reserved range of `nvstx-storage`: base 1 000 000, 65 536 slots, with no passwd entries; a slot UID is not reused until its previous process has exited and its files are removed; no login, no home (OD-DEP-06). Slot map below. If SEAM-16 OD-EXT-04 (a) stands, `nvstx-lb` gets its own range, base 1 065 536, 4 096 slots, with the same rules |
 | Group `nvstx-admin` | Operators allowed to use the local management socket | – | Membership does not authenticate; local login still applies [ARCH] (MVP §15 L1071) |
 | Group `nvstx-recovery` | Operators allowed to reach `agent/recovery.sock` | – | Membership does not authenticate; a recovery session with the independently provisioned recovery identity is still required [ARCH] (ADMIN §9.4 L320); group [PROPOSED] |
 | Group `nvstx-telemetry` | Supervised telemetry producers (`nvstx-lb`, `nvstx-storage`, and `nvstx-kms` where it produces samples) reaching the CP-020 local sockets | – | [PROPOSED] (SEAM-12 0x0015, 0x00A0) |
@@ -250,6 +250,35 @@ Permission rules [PROPOSED] unless tagged:
 | Worker UIDs cannot traverse agent state, pool roots, KMS state, other workers' directories or the storage service's sockets; their only data path is the broker | [ARCH] brokered reads/writes are the only customer-data paths (MKT §5 L186) |
 | Pool roots: owner `nvstx-storage`, mode 0700, files 0600 | per SEAM-04 §3.4 |
 | No nv-stx service uses `setuid` binaries; the helper and updater are the only root nv-stx code and run only on request | [PROPOSED] |
+| A worker's uid and gid are set by systemd (PID 1) when it starts an `nvstx-worker@<uid>` instance (§3.5). `nv-stx-storage` holds no capability, and no nv-stx process calls `setuid`/`setgid` or writes a uid map for a worker. This adds no root nv-stx code | [PROPOSED] (OD-DEP-06, D-9; INV-DEP-55) |
+
+**Worker slot map** [PROPOSED] (OD-DEP-06, D-9):
+
+- **Mapping:** slot `n` ∈ [0, 65 535] ↔ uid = gid = 1 000 000 + `n` ↔ unit instance `nvstx-worker@<uid>.service`.
+  The instance name is the slot's uid in decimal, because a systemd template cannot compute a uid from a slot
+  number (`User=` takes the instance through the `%i` specifier, with no arithmetic).
+- **Ownership:** `nv-stx-storage` owns the map. At its start every slot is free, because `PartOf=` stopped every
+  worker with it. A slot is reused only after its unit is inactive, its broker socket is removed and its scratch
+  files are removed.
+- **Two independent range checks, and nothing else starts a worker:**
+  - storage accepts only the decimal uid of a free slot in [1 000 000, 1 065 535], with no sign, no leading zero
+    and no other character, before it makes the D-Bus call;
+  - the §3.5 polkit rule admits only that range by its own regular expression;
+  - the trusted launcher (SEAM-16 §12.2 R-20) refuses, as its first action, to run unless `getuid()` and
+    `getgid()` both equal its `--slot-uid` argument and that value is in range (exit 78, never restarted). This is
+    how the template itself refuses (SEAM-16 §12.2 R-03).
+- **Broker sockets:**
+  - `/run/nv-stx/workers/` is created by the data-service release's `tmpfiles.d` fragment
+    `d /run/nv-stx/workers 0711 nvstx-storage nvstx-storage -`: traversal only, no listing.
+  - Storage creates `/run/nv-stx/workers/<uid>.sock` (`SOCK_SEQPACKET`) before it starts the instance and removes
+    it when the instance stops.
+  - The socket's mode is 0666, because storage holds no `CAP_CHOWN` to give it to the slot uid. Authorization is
+    the broker's `SO_PEERCRED` check: the uid must equal the slot and the pid's cgroup must be that unit (SEAM-16
+    §12.2 R-21). The file mode is not the boundary.
+  - The worker sees only its own socket, bound into its empty root (§3.5).
+  - Storage accepts exactly one connection that passes the peer check on each socket, then closes and removes the
+    listener. A refused peer is logged and dropped, and does not use up the slot. So a local process that can
+    traverse `/run/nv-stx/workers/` can neither take over a slot nor keep its listener busy.
 
 ### 3.5 systemd units, slices and supervision
 
@@ -266,8 +295,9 @@ name as a hierarchy separator (`nv-stx-core.slice` would be a child of `nv-stx.s
 └─ nvstx.slice                         all nv-stx processes
    ├─ nvstx-core.slice                 nv-stx-agent, nv-stx-helper, nv-stx-updater
    ├─ nvstx-meta.slice                 nv-stx-tikv, nv-stx-pd
-   ├─ nvstx-data.slice                 nv-stx-lb, nv-stx-storage (Delegate: storage/main, storage/workers/<worker-id>;
-   │                                   lb/main, lb/workers/<worker-id> only if SEAM-16 OD-EXT-04 (a) stands)
+   ├─ nvstx-data.slice                 nv-stx-lb, nv-stx-storage (no Delegate=: workers are their own units, D-9)
+   │  └─ nvstx-data-workers.slice      nvstx-worker@<uid>.service (one per running worker; the §3.8 pool budget;
+   │                                   nvstx-lbworker@<uid>.service only if SEAM-16 OD-EXT-04 (a) stands)
    ├─ nvstx-prov.slice                 nv-stx-provider@*.service (their nv-stx-provider@*.socket units hold no process)
    ├─ nvstx-kms.slice                  nv-stx-kms
    ├─ nvstx-mgmt.slice                 nv-stx-verifier, nv-stx-console, nv-stx-frontend
@@ -348,7 +378,7 @@ NotifyAccess=main
 User=nvstx-storage
 Group=nvstx-storage
 Slice=nvstx-data.slice
-Delegate=cpu cpuset memory pids io                      # worker sub-cgroups (OD-DEP-06)
+# no Delegate=: workers are nvstx-worker@<uid> units in nvstx-data-workers.slice, not sub-cgroups of storage (D-9)
 ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
 Restart=on-failure
 RestartSec=5s
@@ -359,11 +389,11 @@ KillMode=mixed
 # so nv-stx-lb can reach rpc.sock (SEAM-08); RuntimeDirectory= cannot assign a foreign group. The same fragment creates
 # "d /run/nv-stx/mdbroker 0750 nvstx-storage nvstx-mdadmin -" for the CP-019 broker socket (SEAM-12 0x0026, §3.9)
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID              # worker spawner only; exact set decided with SEAM-16 (OD-DEP-06)
-AmbientCapabilities=CAP_SETUID CAP_SETGID                # a non-root User= gets no capability from the bounding set alone
+CapabilityBoundingSet=                                  # empty: storage holds no capability (D-9, INV-DEP-55; CT-DEP-67)
+# no AmbientCapabilities=: systemd sets each worker's uid when it starts nvstx-worker@<uid> (§3.4 slot map)
 ProtectSystem=strict
 ReadWritePaths=/srv/nv-stx/pools /var/lib/nv-stx/storage /var/lib/nv-stx/keys/storage /var/lib/nv-stx/spool/storage /var/lib/nv-stx/producers/nvstx-storage
-ReadWritePaths=/run/nv-stx/storage /run/nv-stx/mdbroker /run/nv-stx/supervisor/storage   # its sockets (§3.9); ProtectSystem=strict leaves /run read-only
+ReadWritePaths=/run/nv-stx/storage /run/nv-stx/mdbroker /run/nv-stx/supervisor/storage /run/nv-stx/workers   # its sockets (§3.9, §3.4 broker sockets); ProtectSystem=strict leaves /run read-only
 ProtectHome=yes
 PrivateTmp=yes
 SystemCallArchitectures=native
@@ -396,9 +426,10 @@ ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE              # lb.s3 binds 443 as non-root (SEAM-12 0x0010, SEAM-12 §11)
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/spool/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
-# If SEAM-16 OD-EXT-04 (a) stands (metadata-gate workers in nv-stx-lb): Delegate=cpu cpuset memory pids,
-# the lb worker UID range of §3.4 (base 1 065 536, 4 096 slots) with the same per-worker rules as storage,
-# and CAP_SETUID CAP_SETGID added to both capability sets.
+# If SEAM-16 OD-EXT-04 (a) stands (metadata-gate workers in nv-stx-lb): a second template nvstx-lbworker@.service,
+# identical to nvstx-worker@.service below except PartOf=nv-stx-lb.service and the lb worker UID range of §3.4
+# (base 1 065 536, 4 096 slots), with its own polkit clause for subject nvstx-lb. nv-stx-lb keeps only
+# CAP_NET_BIND_SERVICE: it gains no CAP_SETUID/CAP_SETGID and no Delegate= (D-9).
 
 # /usr/local/lib/systemd/system/nv-stx-frontend.service  (HAProxy on a frontend-card)
 [Service]
@@ -438,6 +469,68 @@ SocketGroup=nvstx-agent
 # tells them apart by LISTEN_FDNAMES (nvpv, mgmt). A separate unit is needed because SocketUser/SocketGroup/SocketMode
 # apply to every socket of one unit. Only nv-stx-agent connects here (SO_PEERCRED), never the host.
 ```
+
+**Worker template and its polkit rule** [PROPOSED] (OD-DEP-06 recommended default (d), D-9; the confinement
+controls are SEAM-16 §12.2 R-10..R-17 and are mirrored here because this seam owns the unit text). Both files ship
+in the data-service release and are installed by the helper's `InstallUnit` as `root:root 0444`. Neither has an
+`[Install]` section or a timer: no worker unit exists until storage starts one, so the empty core and an idle
+storage role are unchanged (§3.23).
+
+```ini
+# /usr/local/lib/systemd/system/nvstx-worker@.service  (sketch; instance = the slot's uid, §3.4 slot map)
+[Unit]
+Description=nv-stx plugin/preview worker, uid %i
+PartOf=nv-stx-storage.service                 # stopping or restarting storage stops every worker
+After=nv-stx-storage.service
+
+[Service]
+Type=exec
+User=%i                                       # numeric; the range has no passwd entries (qualified, CT-DEP-68)
+Group=%i
+Slice=nvstx-data-workers.slice
+Delegate=yes                                  # the worker's own leaf only (SEAM-16 §12.2)
+ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-worker-launch --slot-uid %i   # trusted launcher, SEAM-16 §12.2 R-20; artifact form open (R-30)
+Restart=no
+KillMode=control-group
+NoNewPrivileges=yes                           # R-13
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes                            # R-11: loopback only
+PrivateIPC=yes                                # R-11; PID isolation only where the D26 systemd supports it (R-32)
+TemporaryFileSystem=/                         # R-12: empty root
+BindReadOnlyPaths=<runtime-library set>       # R-12: listed in the release manifest, qualified per OS in M0
+BindPaths=/run/nv-stx/workers/%i.sock         # its own broker socket only (§3.4); read-only bind behaviour for connect() is qualified
+LimitMEMLOCK=0                                # R-15
+LimitCORE=0
+MemorySwapMax=0                               # R-14
+# 50-nv-stx-preset.conf drop-in for the template (nvstx-worker@.service.d/, rendered by the agent from the §3.8
+# per_worker limits and SEAM-21's envelope): MemoryMax, CPUQuota, CPUWeight, TasksMax, LimitNOFILE
+```
+
+```js
+// /usr/share/polkit-1/rules.d/50-nv-stx-worker.rules  (sketch)
+// nvstx-storage may start, stop and kill nvstx-worker@<uid>.service for uid in [1000000, 1065535], and nothing else.
+// Every other subject falls through to the system's other rules. The range expression is the slot map's; it was
+// checked exhaustively in JavaScript on 1 November 2026: 65 536 matches, exactly 1000000..1065535, and `0`, a
+// leading zero, a sign, `/../`, a second `.service`, another suffix and a trailing newline are all refused.
+polkit.addRule(function (action, subject) {
+    if (subject.user !== "nvstx-storage") { return polkit.Result.NOT_HANDLED; }
+    if (action.id !== "org.freedesktop.systemd1.manage-units") { return polkit.Result.NO; }
+    var unit = action.lookup("unit"), verb = action.lookup("verb");
+    var slot = /^nvstx-worker@(10[0-5][0-9]{4}|106[0-4][0-9]{3}|1065[0-4][0-9]{2}|10655[0-2][0-9]|106553[0-5])\.service$/;
+    if (slot.test(unit) && (verb === "start" || verb === "stop" || verb === "kill")) { return polkit.Result.YES; }
+    return polkit.Result.NO;
+});
+```
+
+Worker-template rules [PROPOSED] (D-9):
+
+| Rule | Tag |
+|---|---|
+| The worker's uid switch happens in systemd (PID 1), for an instance of this template only. nv-stx-storage holds no capability, and nothing in nv-stx calls `setuid`/`setgid` or writes a uid map for a worker | [PROPOSED] (INV-DEP-55; OD-DEP-06) |
+| `StartTransientUnit` uses the same `manage-units` action with verb `start`, so the rule alone cannot tell starting the template instance from creating a transient unit with that name and the caller's own `User=` and `ExecStart=`. The route relies on systemd refusing a transient unit whose name has a unit-file fragment ("already loaded or has a fragment file"), which every in-range name has through this template. That is to be qualified on the card (CT-DEP-65). If it does not hold, this route is not safe as written, and OD-DEP-06 returns to its owners | [PROPOSED]; systemd behaviour: qualify in M0 |
+| The rule grants no other verb (`reload`, `restart`, `set-property`, ...) and never grants `org.freedesktop.systemd1.manage-unit-files` (enable, link, mask). `KillUnit` on a worker is allowed so storage can end a worker that ignores `StopUnit` | [PROPOSED] |
+| Which details systemd passes to polkit for `manage-units` (`unit`, `verb`) on the D26 systemd, and that polkitd is present in the fsp01 platform baseline, are qualified on the card (CT-DEP-65; §3.23) | [PROPOSED]; qualify in M0 |
 
 Supervision rules:
 
@@ -672,7 +765,7 @@ pub struct UnitBudget {
                                             // no device allocation by DEP (MVP §3 L212; NVI §4 L144)
 }
 
-pub struct WorkerPoolBudget {               // storage's delegated subtree (OD-DEP-06)
+pub struct WorkerPoolBudget {               // nvstx-data-workers.slice and the nvstx-worker@ template drop-in (OD-DEP-06, D-9)
     pub max_workers: u16,
     pub warm_workers: u16,                  // bounded warm pool (MVP §6 L428)
     pub per_worker: WorkerLimits,           // memory_max_bytes, cpu_quota_milli, pids_max, nofile_max, output_bytes, wall_ms
@@ -761,7 +854,7 @@ commitments** [PROPOSED]:
 | `nv-stx-pd` | 6 | 1 GiB | 0 | SEAM-03 §8 (1 core) |
 | `nv-stx-storage` (incl. CP-019 broker 1 GiB) | 7-10 | 4 GiB | 320 MiB | registered ceiling 256 MiB (transform scratch 128 MiB + repair reserve 64 MiB + relay share 64 MiB, SEAM-09 §8) + secret arena 64 MiB (SEAM-15 §8) |
 | `nv-stx-lb` | 11-12 | 2 GiB | 196 MiB | registered ceiling 192 MiB (relay windows 128 MiB + margin, SEAM-09 §8) + secret arena 4 MiB (SEAM-15 §8); network completion cores kept apart from worker/metadata cores (MVP §18 L1230). lb + storage registered ceilings 448 MiB ≤ the 512 MiB hard cap, steady target ≤ 320 MiB (SEAM-09 §8; SEAM-21 §8) |
-| Plugin/preview worker pool | 13-14 shared | 2 GiB aggregate, 256 MiB per worker, max 8 | 0 (64 MiB only for qualified native workers) | lazy, warm ≤ 2 |
+| Plugin/preview worker pool (`nvstx-data-workers.slice`; aggregate on the slice, per-worker on the `nvstx-worker@` template drop-in, D-9) | 13-14 shared | 2 GiB aggregate, 256 MiB per worker, max 8 | 0 (64 MiB only for qualified native workers; the template's `LimitMEMLOCK=0`, SEAM-16 §12.2 R-15, leaves that exception to be placed with SEAM-16) | lazy, warm ≤ 2 |
 | `nv-stx-provider@cp-020` (publisher + 1 Hz baseline) | 15 | 256 MiB | 0 | resource-bounded companion [ARCH] (MVP §16 L1141) |
 | `nv-stx-provider@cp-023` | any, low weight | 512 MiB | 0 | |
 | `nv-stx-kms` (only `dev-combined-kms`) | 15 | 512 MiB | 64 MiB | locked non-dumpable key memory (MVP §10 L643) |
@@ -843,6 +936,10 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
   mdbroker/broker.sock                         CP-019 broker in nv-stx-storage for nv-stx-agent and nvstx-cp023 (`InfraCatalog`/`AdminDomain`, metadata
                                                health; E-22): dir nvstx-storage:nvstx-mdadmin 0750 (storage release tmpfiles.d), socket
                                                nvstx-storage:nvstx-mdadmin 0660; present with the storage role and CP-019 (SEAM-12 0x0026, OD-NET-23 (a))
+  workers/<uid>.sock                           per-slot nvwk/1 broker sockets (SOCK_SEQPACKET) of nv-stx-storage, one per running worker (D-9, §3.4
+                                               slot map): dir nvstx-storage:nvstx-storage 0711 (storage release tmpfiles.d; traversal only), socket
+                                               0666 created and removed by storage, authorized by SO_PEERCRED uid + cgroup, not by mode (SEAM-16
+                                               §12.2 R-21); each worker sees only its own socket. SEAM-12 registry row: requested from SEAM-12 [PROPOSED]
   kms/local.sock                               dev-combined-kms only, dir nvstx-kms:nvstx-kmsclient 0750
   supervisor/<role>/supervisor.sock            dir <role account>:nvstx-agent 0750, socket 0660 (§3.7; SEAM-12 0x0005)
   cp020/telemetry.sock  cp020/collector.sock   CP-020 local ingest and collector sockets (SEAM-12 0x0015, 0x00A0); dir nvstx-cp020:nvstx-telemetry 0750, sockets 0660
@@ -1904,7 +2001,13 @@ CP-020, 30 Hz collectors, DOCA or monitoring database [ARCH] (ADMIN §1.2 L52; C
 scheduled-maintenance cost stays attributed to the core, including work caused by management polling of these
 endpoints [ARCH] (ADMIN §1.2 L52). The tiny core is measured separately from providers, on-demand debuggers,
 captures, package staging and the off-card PDK backend; existing SSH and OS supervision count in the platform
-baseline [ARCH] (PDE §8 L171). A missed budget is answered by tuning or an explicitly revised qualified target,
+baseline [ARCH] (PDE §8 L171). Plugin and preview workers (D-9) [PROPOSED]:
+- no `nvstx-worker@` unit exists in `enabled-empty` or while storage is idle, so the worker route adds nothing to
+  the idle profile;
+- each running worker counts in `nvstx-data-workers.slice`, never in the core;
+- polkitd is platform baseline, consulted only when storage starts, stops or kills a worker. Whether polkitd is
+  already present in the fsp01 baseline is qualified with CT-DEP-65; if it is not, adding it is a §3.27 BOM change
+  and an operator decision, never something nv-stx installs. A missed budget is answered by tuning or an explicitly revised qualified target,
 never by disabling authentication or audit or by counting burst work as idle [ARCH] (CPD §6 L261; MVP §3 L208).
 
 **Measurement protocol** [PROPOSED] for the absent / dormant / enabled-empty comparison (targets and the
@@ -2110,6 +2213,7 @@ pub struct BomLimits {
 | INV-DEP-52 | A key whose key ID starts with `fixture-` is never trusted outside a `fixture`-class trust policy: production and pre-release policies listing one are invalid, verification under them never admits one, no card accepts a `fixture` policy, and no dist artifact names one | [ARCH] the expected signer is checked, not mere validity (DIST §2 L37); prefix rule [PROPOSED] (MASTER_PLAN F83, §3.15, 0.4) |
 | INV-DEP-53 | No byte of a `.nvx` that is neither covered by a digest nor ignored by `schemas/formats/artifact-container.v1.md` §1 may vary: each entry's padding up to its 512-byte boundary is zero, as is everything after the end-of-archive blocks, and a verifier refuses an artifact that breaks this (`DEP_ARTIFACT_LAYOUT_INVALID`, step 2), so two different files never verify under one digest through those bytes. The header fields §1 ignores are OD-DEP-31 | [ARCH] one immutable package format with a preserved identity (DIST §2 L27); rule [PROPOSED] (XO decision, 1 November 2026; 0.5) |
 | INV-DEP-54 | No thermal value in a BOM (`BomLimits`), a preset or the configuration is an abort limit or a start condition: thermal run control pulls back only on a throttle signal (§3.23 Guards, §3.27), and every run keeps its `card-guard` heartbeat timeout and the non-thermal aborts | Operator decision, 1 November 2026 (D25); rule text [PROPOSED] (0.5) |
+| INV-DEP-55 | `nv-stx-storage` holds no capability (empty bounding and ambient sets). A plugin or preview worker's uid and gid are set only by systemd starting an in-range `nvstx-worker@<uid>.service` instance of the root-owned template (§3.4 slot map, §3.5). No nv-stx process calls `setuid`/`setgid` or writes a uid map for a worker, and the polkit rule grants storage nothing beyond start, stop and kill of those instances | [PROPOSED] (0.6, D-9; OD-DEP-06 open) |
 
 ## 5 Versioning and compatibility
 
@@ -2257,7 +2361,7 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | **M0** (stop/go) | [ARCH] native Rust artifact/signature/ABI contract (MVP §21 L1566; DIST §6 L153): `.nvx` v1, manifest v1, DSSE envelopes, signing-step contract, trust policy, verification steps and status fields; process catalogue, units, users, slices, paths; config layering and bootstrap schema; host journal v1 (framing, batch flags, encoding, record registry); supervisor socket path, direction, peer check and packetization (message set frozen by SEAM-17); mode state machine and `DevelopmentEpoch`; `artifact_kind` set; BOM record v1; footprint measurement protocol (MVP §3 L191); OD-DEP-01..29 decided or pointed to their owning decisions | `nv-stx-config`, `nv-stx-package` verifier with golden fixtures; `xtask dist` producing `.nvx` + `.deb`; agent prototype with journal and readiness; core-bootstrap procedure | [ARCH] core-bootstrap procedure, **measured on-card resource presets** and BOM including debugger (MVP §21 L1566); whole-stack CPU/RAM/pinned-buffer/accelerator budgets for **both** development targets, local transport ownership, whole-stack plugin resource fit and measured empty/metadata-hook overhead (MVP §21 L1570); DPU-accessible development storage and full ARM64 dependency/resource fit with no non-BlueField fallback (PDE §8 L157); active profiles published (MVP §3 L204). Stop/go: failure to fit the database, data path, required providers and representative packages on the BlueField, to access local disks without host services, or to obtain a supported cuObject/DOCA package forces an architecture revision, never external compute or an unqualified substitute (MVP §21 L1582) | Yes for the BF3 management foundation: dormant/enabled-empty measurements, startup, 30-min idle, journal crash tests, BF3 `dev-combined` preset measurement and BOM (`card-guard` heartbeat, throttle-signal pull-back; the 24 h drift run is in scope on fsp01, D25, and may end `inconclusive`). **Not** on fsp01: the DPU-owned shared XFS pool deliverable and the "local disks without host services" stop/go check (the data disk is host-exported and holds the development pool and TiKV/PD state; no eMMC pool is planned, OD-DEP-20, closed with OD-PF-20, D5, D7, D24; only BF4 must own its data drives directly, so the BF3 half of this check is not an M0 stop/go requirement, operator decision, 31 October 2026 (D7)), remote RDMA, dedicated KMS trust-boundary/recovery feasibility, BF4 anything | A BF4 SKU for the second development target and the BF4 presets [ARCH] (MVP §3 L230; MVP §21 L1570); a BF4 with a DPU-owned data device (for BF3, DPU-accessible development storage is enough, D7); a second card and fabric for remote RDMA; dedicated KMS cards |
 | **DEV-0** | – | On a dedicated card: bootstrap the verified core; dormant and enabled-empty TLS management; PDK registration over the actual channel; local development enable only after production drain/separation, preserving identity/revocation floors; an unsigned valid plugin transferred through the package API and **rejected outside the mode**; then real CP-014/019/021/013/018/023 slices installed through the production framework; instrumentation from the empty host [ARCH] (PDE §7 L145; MVP §21 L1560) | Full-stack resource fit measured [ARCH] (PDE §7 L145); restart recovery of role processes and journal | Yes for the core, channel, mode and package steps. The storage slices and TiKV/PD run on the 1 TB NVMe (OD-DEP-20, closed with OD-PF-20, D5, D7, D24: host-exported NVMe-oF labelled `qualification_eligible = false`; no eMMC pool, and the boot SSD holds no development data apart from the development KMS state, operator decisions, 31 October 2026 (D24) and 1 November 2026 (D28 (a))); their evidence is development storage evidence only | A DPU-owned data device for any MVP §1 L48 claim (M0-M3 release-gate evidence on operator-provided hardware; it never gates DEV-0, D24) |
 | **DEV-1** | – | Off-card builds, unsigned iterative core/provider/plugin deployment after local enablement, core updates through `/v1/system/upgrades`, console/CLI/MCP sessions, traces, plugin/provider source debugging, core trace/dump/SSH restart recovery using the supervision profile, bounded faults; on-demand native core debugging qualified when offered (debugger artifact, since the card has no gdb/lldb) [ARCH] (PDE §7 L146; MVP §21 L1561) | No custom debug relay, alternate installer/listener or workstation product runtime demonstrated [ARCH] (PDE §7 L146); core restart reconciliation; mode persistence across restart/reset | Yes, single-card scenarios only | – |
-| **DEV-2** | – | CP-007/CP-008 workers in the storage worker subtree with per-worker limits; an agent builds, deploys, configures, runs, diagnoses, edits and reruns through published tooling without manual signing or direct database edits [ARCH] (PDE §7 L147; MVP §21 L1562) | Worker crash containment, limit enforcement, management responsiveness under worker abuse | Yes, with the DEV-0 storage caveat | – |
+| **DEV-2** | – | CP-007/CP-008 workers as `nvstx-worker@<uid>` units in `nvstx-data-workers.slice` with per-worker limits (D-9); an agent builds, deploys, configures, runs, diagnoses, edits and reruns through published tooling without manual signing or direct database edits [ARCH] (PDE §7 L147; MVP §21 L1562) | Worker crash containment, limit enforcement, management responsiveness under worker abuse | Yes, with the DEV-0 storage caveat | – |
 | **DEV-3** | – | Remaining providers as `nv-stx-provider@` units or static providers; KMS development process (`dev-combined-kms`); contract changes rerun real consumers and isolation checks [ARCH] (PDE §7 L148) | Presets updated with real enabled packages (an empty plugin host is insufficient evidence [ARCH] MVP §3 L230); capabilities fsp01 lacks are reported unavailable, never passed [ARCH] (PDE §7 L148; CPD §5 L200) | Yes (development KMS only; no production KMS boundary) | Dedicated KMS cards for the production KMS profile |
 | **DEV-4** | – | Production restoration path: restore verified production state, disable debug access, rotate potentially exposed credentials, re-admit identities/roles [ARCH] (PDE §7 L149; MVP §3 L256) | Signed admission, durability, isolation, coexistence, performance and scale qualification on independent nodes with production trust and non-debug optimized builds [ARCH] (PDE §7 L149; PDE §8 L169) | Partial: disable/`ProductionIneligible` mechanics and production-policy rejection of development artifacts. Full re-entry needs a fresh admission from an `nv-stx-verifier` on another admitted card, so it cannot complete on fsp01 alone | Independent nodes, BF4, fabric, KMS cards, verifier pool |
 | **M1** | Core-only package and footprint evidence required [ARCH] (MVP §3 L191); headless console distribution [ARCH] (MVP §21 L1566) | Independently managed `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`; dedicated KMS production topology; combined BF3/BF4 single-node development; 3-4-node BF4 replicated storage with separate/combined roles [ARCH] (MVP §21 L1571) | Separate-role and combined operation/restart tests; crash recovery; fresh/stale/revoked device-admission and service-authorization tests; **no host storage process** (MVP §21 L1571); zero-plugin boot (MVP §18 L1354); development loop acceptance (ADMIN §9.5 L346); combined BF3 **and** BF4 development with the real metadata stack is mandatory [ARCH] (MVP §21 L1580); the same first-party artifacts also pass production signing/admission as a separate release test [ARCH] (DIST §6 L153) | Zero-plugin, mode, upgrade, recovery and footprint tests; combined BF3 development functions. The combined BF3 qualification is **not** complete on fsp01 while its only data disk is host-exported (the "no host storage process" evidence fails); it needs a DPU-owned data device | A BF3 with DPU-owned storage; BF4 card(s) for the combined BF4 profile; 3-4 BF4 nodes; three KMS cards; verifier members; multi-card rolling upgrade |
@@ -2332,6 +2436,29 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-62 | DSSE (§3.15): PAE bytes; Ed25519 accept, and a payload changed after signing ⇒ `DEP_SIGNER_NOT_TRUSTED` in both modes; a validly signed statement for another digest ⇒ `DEP_SIGNER_NOT_TRUSTED`; no release envelope in production ⇒ `DEP_SIGNATURE_REQUIRED`; two envelopes of one `payloadType` ⇒ `DEP_ARTIFACT_LAYOUT_INVALID`; a trust timestamp past `expires_at_s` ⇒ `DEP_REVOCATION_STALE`; the recorded statuses `verified`/`not_required_development` and `verified`/`unverified`; ECDSA P-256 DER cases join when the Rust verifier lands | golden-fixture |
 | CT-DEP-63 | Zero padding (INV-DEP-53): `nonzero-entry-padding` (`valid-unsigned-development` with the first padding byte after `nvx-layout` set to 1) ⇒ `DEP_ARTIFACT_LAYOUT_INVALID` at step 2, next to its positive pair `valid-unsigned-development` (accepted); the byte-flip falsification of every positive includes an entry-padding byte and must change the outcome; the Rust verifier and the reference agree; a unit test refuses non-zero pax-header padding and accepts the same stream with zeros | golden-fixture + unit |
 | CT-DEP-64 | `BomLimits` is information only (INV-DEP-54): a BOM whose `limits.published` values lie below the observed temperatures still passes preflight (the CT-DEP-43 path), and no run is refused, delayed or aborted for a temperature alone; each D25 throttle signal (cpufreq below maximum under load, a cooling device > 0, a kernel/mlx5 thermal message, an NVMe thermal-transition or T2/warning/critical counter increase, or T1 time above the idle baseline) makes the guard pull back and labels the run `throttled` (paired positive: an idle-baseline T1 count alone does not); a missed `card-guard` heartbeat still aborts the run as `NO DATA` | unit + real-card (BF3) |
+| CT-DEP-65 | Worker polkit rule (INV-DEP-55), as `nvstx-storage`:
+- **PRESERVE:** start, stop and kill of `nvstx-worker@1000000.service` and `@1065535.service` succeed.
+- **DENY:** `start` of `ssh.service` and of a non-worker nv-stx unit; `reload`, `restart` and `set-property` on a worker; `manage-unit-files` (enable, link, mask) on the template; and a `StartTransientUnit` named `nvstx-worker@1000001.service` with `User=0` and its own `ExecStart=` are each refused, and the system state is unchanged.
+- **Qualification facts recorded:** the `unit` and `verb` details systemd passes, and whether polkitd is in the platform baseline.
+
+Planned for the next card window (SEAM-16 §12.2 T-02, T-03) | real-card (BF3) |
+| CT-DEP-66 | Instance validation (§3.4 slot map):
+- **DENY:** `0`, `999999`, `1065536`, `01000000`, `+1000000`, `1000000/../x`, `nv-stx-agent` and `1000001.service` are refused by storage's check and by the polkit expression, and no worker process starts.
+- **PRESERVE:** `1000000` and `1065535` are accepted.
+- The launcher's own check exits 78 when its uid or gid differs from `--slot-uid`.
+- The expression's range is also checked off card, exhaustively.
+
+The storage-side check becomes a unit test with the SEAM-16 code. The card half is planned for the next window (SEAM-16 §12.2 T-01) | unit + real-card (BF3) |
+| CT-DEP-67 | Storage holds no capability (INV-DEP-55):
+- **DENY:** `CapEff`, `CapPrm` and `CapAmb` are 0 in `/proc/<storage pid>/status`.
+- **PRESERVE:** the same storage process still starts a worker through the rule.
+
+Planned for the next card window | real-card (BF3) |
+| CT-DEP-68 | The uid switch:
+- **PRESERVE:** a started instance's process runs with uid = gid = its slot, `CapEff` = 0 and `NoNewPrivs` = 1. systemd starts it although the numeric `User=` has no passwd entry; if it does not, sysusers range entries are the fallback, a document change.
+- **DENY:** the W.3 path (a CAP_SETUID/SETGID-only parent) is rerun with `journalctl -k` captured around the `setresuid` and the `kernel.apparmor_restrict_unprivileged_userns` value recorded, which proves or refutes the EPERM cause that keeps OD-DEP-06 open.
+
+Planned for the next card window (SEAM-16 §12.2 T-03, T-05) | real-card (BF3) |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2341,7 +2468,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 
 | Seam | Relationship | Shared types/rules |
 |---|---|---|
-| SEAM-01 workspace-crates (WS) | WS builds; DEP packages. WS proposes `nv-stx-runtime`, `nv-stx-package` and the panic policy installer used by every service main; WS homes `devmode::NodeMode` and the readiness record types in L1 `nv-stx-config` and lists the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`; `nv-stx-agent` links no `nv-stx-rpc` | Build record bound into `manifest.build` (field meanings of SEAM-01 §3.16); ELF/glibc checks; OD-WS-09, OD-WS-14; `nv-stx-helper` links only runtime, config, package, types and errors (§3.6 there), so `HelperRequest` carries no `nv-stx-platform` type: `OwnershipClaim` uses `ResourceOwnerRef` from `nv-stx-types` (OD-WS-20 (b)); `ArtifactDigest` home `nv-stx-types` (SEAM-01 §3.4; SEAM-02 §3.7b) |
+| SEAM-01 workspace-crates (WS) | WS builds; DEP packages. WS proposes `nv-stx-runtime`, `nv-stx-package` and the panic policy installer used by every service main; WS homes `devmode::NodeMode` and the readiness record types in L1 `nv-stx-config` and lists the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`; `nv-stx-agent` links no `nv-stx-rpc` | Build record bound into `manifest.build` (field meanings of SEAM-01 §3.16); ELF/glibc checks; OD-WS-09, OD-WS-14; `nv-stx-helper` links only runtime, config, package, types and errors (§3.6 there), so `HelperRequest` carries no `nv-stx-platform` type: `OwnershipClaim` uses `ResourceOwnerRef` from `nv-stx-types` (OD-WS-20 (b)); `ArtifactDigest` home `nv-stx-types` (SEAM-01 §3.4; SEAM-02 §3.7b). D-9 (0.6): SEAM-01 signed off on the worker template route with no new root binary and `unsafe` only in `sandbox::spawn`; the trusted launcher's artifact row is SEAM-16 §12.2 R-30 (Q1) with SEAM-01 |
 | SEAM-02 domain-model (DM) | Base types; declares and encodes `ArtifactDigest` in `nv-stx-types` (SEAM-02 §3.7b; DEP owns its meaning and text form, §3.14); the `HelperRequest` `OwnershipClaim` (§3.6) embeds `ResourceOwnerRef` (§3.7a there) | `NodeId`, `ServiceRole`, `DevelopmentEpoch` (`Generation`, `NonZeroU64`, first value 1), `ConfigGeneration`, `CredentialGeneration`, custody labels; `ArtifactDigest` (SEAM-02 §3.7b), `ResourceOwnerRef` (§3.7a) |
 | SEAM-03 metadata-store (MD) | DEP runs TiKV/PD processes, data dirs, presets, startup order; MD owns content and the rolling procedure | Starting TiKV/PD preset; host journal is not MD; fsp01 TiKV/PD data directories on the 1 TB NVMe beside the pool root, not the boot SSD (§3.26; operator decision, 31 October 2026 (D24)) |
 | SEAM-04 persistence-format (PF) | DEP owns mountpoints, service UID, provisioning helper; PF owns pool format, verification and the pool record vocabulary (`attachment`, `qualification`) that DEP's BOM and fsp01 mapping use | `ProvisionPool`/`MountPool` helper verbs; OD-PF-06; fsp01 development storage OD-PF-20 (OD-DEP-20 points to it; both closed 31 October 2026, D5, D7; placement of the pool and TiKV/PD state on the 1 TB NVMe, D24) |
@@ -2356,7 +2483,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | SEAM-13 service-identity (ID) | Identity key location and role key stores; credential rotation and fresh admission at re-entry; verifier admission; verifier placement (DEP follows SEAM-13 OD-ID-07) and its signer/worker process split; `IdentityFloors` journal record; ID reads `NodeMode` from L1 `nv-stx-config` as SEAM-13 §3.3 requested | `identity/`, `keys/<role>/`, `verifier/` dirs; `nvstx-verifier-worker`; record `0x8013`; `ClaimClass` (`RuntimeObserved`); `Requalification`; `nv_stx_config::devmode::NodeMode`; OD-DEP-15 |
 | SEAM-14 authn-authz (AUZ) | Local account verifiers stored in the host journal | Record `0x8060` |
 | SEAM-15 key-provider (KEY) | Development KMS local socket; no KMS calls when unselected; SEAM-15 owns the name `KeyRef` (KMS key reference), so DEP's package-trust key is `TrustKeyRef`; KEY's locked secret arenas count in the units' `LimitMEMLOCK` | `nvstx-kmsclient` group; secret arenas (storage 64 MiB, lb 4 MiB, SEAM-15 §8) |
-| SEAM-16 plugin-extension (EXT) | Co-owns `nv-stx-package`; owns manifest `extension`, worker RPC (inherited socketpair on fd 3), sandbox; DEP owns worker cgroup/UID placement (storage, and lb if OD-EXT-04 (a) stands) and the `nv-stx-provider@<cp>.socket` and `nv-stx-provider-mgmt@<cp>.socket` units for `nvpv/1` | `ArtifactManifest`, `PackageVerifier`, OD-DEP-06, OD-EXT-04, OD-EXT-27 |
+| SEAM-16 plugin-extension (EXT) | Co-owns `nv-stx-package`; owns manifest `extension`, worker RPC (inherited socketpair on fd 3), sandbox; DEP owns worker cgroup/UID placement (storage, and lb if OD-EXT-04 (a) stands) and the `nv-stx-provider@<cp>.socket` and `nv-stx-provider-mgmt@<cp>.socket` units for `nvpv/1`. Since 0.6 (D-9), DEP owns the `nvstx-worker@.service` template text, `nvstx-data-workers.slice`, the slot map and range checks, the broker socket path, owner and mode (`/run/nv-stx/workers/<uid>.sock`), and the polkit rule. EXT owns the trusted launcher, its peer check and the confinement controls the template mirrors (SEAM-16 §12.2 R-01..R-33, T-01..T-05) | `ArtifactManifest`, `PackageVerifier`, OD-DEP-06, OD-EXT-04, OD-EXT-05, OD-EXT-27 |
 | SEAM-17 management-api (MGT) | Routes over DEP state: core upgrades (`/v1/system/upgrades`), role/service upgrades (`/v1/system/service-upgrades`, §3.19), readiness, footprint, mode (read-only), trust, local limits, qualification manifests, uploads (one route with immutable `artifact_kind`, OD-MGT-05); `nv-stxctl` verbs; local socket route placement (§3.10.4 there: `LocalOnly` on `mgmt.sock`, development verbs only on `admin.sock`); roles expose no management listener (OD-MGT-14, closed); MGT owns the complete SCC message set and versioning that run over DEP's supervisor socket, the MGT host-journal payloads that DEP frames (§3.20) and the one host persistence code | `NodeReadiness`, `FootprintReport`, `Measured<T>` (MGT wire shape), `CoreUpgrade`, `PlatformBom`, `NodeMode`; `service-control.proto` (`Hello`/`HelloAck`, `Readiness`, `PrepareStop`/`StopReady`, `FenceEpoch`, `StatusQuery`/`FootprintReport`); `host-journal-mgt.v1.cddl`; `MGT_LOCAL_PERSIST_FAILED`; journal records of §3.20 |
 | SEAM-18 telemetry-audit (TEL) | Log/audit formats inside DEP-owned files and budgets; footprint metrics; audit reserve tiers and the one reserve-full code; the S1 node protected spool that DEP places under `spool/<role>/` with its budget | Audit segments, record `0x0100` (exact `nvstx.audit.v1` bytes), `TEL_AUDIT_RESERVE_FULL`, audit kinds `mgt.recovery.reconciled` and `dev.os_action.reconciled` (§3.22), node audit spool budget (SEAM-18 §8) |
 | SEAM-20 errors-retries (ERR) | Final codes for `DEP_*` (including `DEP_NOT_READY`, `DEP_DRAINING`); `DEP_JOURNAL_UNAVAILABLE` and `DEP_STATE_BUDGET_EXHAUSTED` retired before first use in favour of `MGT_LOCAL_PERSIST_FAILED` | `schemas/errors/dep.v1.toml` |
@@ -2376,7 +2503,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-03 | New core never reaches readiness before commit | (a) updater automatically reinstalls the previous verified core (generation never committed); (b) report explicit failure/recovery status and leave recovery to an explicit operator action (bootstrap/provisioning path, SSH/OS supervision on a development card), which may reinstall the previous verified core | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized activation follows explicit failure/recovery status, not an invented rollback promise") and CPD §6 L255 ("deployment failure does not trigger automatic rollback") exclude; the explicit reinstall is refused below the current anti-rollback floor | M0 |
 | OD-DEP-04 | Agent privilege model | (a) unprivileged agent + path-activated typed root helper/updater; (b) agent as root with reduced capabilities; (c) polkit-mediated D-Bus | (a) | M0 |
 | OD-DEP-05 | Role unit lifecycle | (a) agent-started, units not enabled, agent adopts running units; (b) units enabled at boot with persistent drop-ins | (a) (single lifecycle owner, MVP §3 L170) | M0 |
-| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp | (a), measured launch latency; decide with SEAM-16 | M0 (SEAM-16) |
+| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp; (d) a pre-installed, root-owned template `nvstx-worker@<uid>.service` that systemd starts as the slot uid, with nv-stx-storage holding no capability and a polkit rule allowing it only start/stop/kill of in-range instances (§3.4 slot map, §3.5) | (d), drafted in 0.6 (D-9). (a) failed on the card: W.3 found that a parent holding only CAP_SETUID/SETGID writes the maps but its child gets EPERM on setresuid; the AppArmor userns restriction is the hypothesis, to be proven from the kernel log. Rejected for D-9 by nv-stx (SEAM-01): a helper verb (`nv-stx-helper` is core-only), CAP_SYS_ADMIN on the spawner, and an AppArmor profile granting storage `userns` (it would give a long-running process that talks to tenant workers the unprivileged-userns attack surface; this holds even if AppArmor proves to be the cause). **Stays open** until the next card window's CT-DEP-68 kernel-log evidence and CT-DEP-65..68; decide with SEAM-16 OD-EXT-05 (§12.2 there) | M0 (SEAM-16), after that window |
 | OD-DEP-07 | Artifact container | (a) `.nvx` tar with OCI projection; (b) OCI image layout directory as the native form | Closed in draft (0.4, WP-M0-08 task 2 draft by nv-stx4, for nv-stx review): (a), byte rules in `schemas/formats/artifact-container.v1.md` with golden fixtures | M0 freeze |
 | OD-DEP-08 | Signature envelope and algorithms | (a) DSSE, ECDSA P-256 and Ed25519, optional ML-DSA-65 co-signature; (b) Cosign bundle only | Closed in draft (0.4, WP-M0-08 task 2 draft, for nv-stx review): (a) DSSE v1 PAE; Ed25519 raw and Cosign-compatible ECDSA P-256 DER; ML-DSA-65 reserved; provenance only as an in-toto envelope; `fixture-` key prefix reserved (§3.15) | M0 freeze |
 | OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list vs fewer kinds with class flags | Closed in draft (0.4, WP-M0-08 task 2 draft, for nv-stx review): the §3.14 list of ten kinds, fixed in `schemas/formats/artifact-manifest.v1.schema.json` (SEAM-16/17/23 consume it unchanged) | M0 (with SEAM-16/17/23) |
@@ -2437,7 +2564,9 @@ When this seam changes, the following change together in one commit or pull requ
    sockets including `storage.broker.local`, listener registry rows), SEAM-11 (readiness record in node inventory,
    OD-TOP-25), SEAM-20 (`DEP_*` codes), SEAM-21 (`ResourceEnvelope` render), SEAM-22 (KMS card profile), SEAM-25
    (`billing.metering_enabled`). Any change to the §3.20 registry or framing updates every
-   payload owner's citation of it.
+   payload owner's citation of it. A change to the worker template, the slot map, the broker socket path or the
+   polkit rule (§3.4, §3.5, §3.9; D-9) moves together with SEAM-16 §12.2 (the launcher, peer check and confinement
+   controls) and the SEAM-12 local-socket registry row for `/run/nv-stx/workers/<uid>.sock`.
 8. Rerun CT-DEP tests at the listed levels; contract changes rerun real consumers [ARCH] (PDE §7 L148).
 9. This document never edits `PLANS/architecture/*.md`; a needed architecture change is recorded as an open
    decision until the architecture owner makes it.
@@ -2807,3 +2936,28 @@ When this seam changes, the following change together in one commit or pull requ
     - The never-defined `limits.thermal_abort_c` and `limits.nvme_abort_c` that M0 §9.2.10 task 1 expected here are
       retired before first use.
     - New INV-DEP-54 and CT-DEP-64. No open decision changes.
+- 0.6, 1 November 2026: D-9, the SEAM-19 half of who switches a worker's uid. Drafted by lane nv-stx4 under the
+  XO's GO; the SEAM-16 half is nv-stx6's #125 (§12.2 there).
+  - **Why:** W.3 (`evidence/runs/wp-m0-03-window-3-20261101/tierp-run.txt`) showed that OD-DEP-06 (a), a storage
+    spawner holding only CAP_SETUID/SETGID, cannot switch the child's uid on the card: setresuid gets EPERM. The
+    AppArmor userns restriction is the hypothesis.
+  - **New recommended default, OD-DEP-06 (d):**
+    - a root-owned template `nvstx-worker@<uid>.service` (§3.5) that systemd starts as the slot uid, in the new
+      `nvstx-data-workers.slice`;
+    - a polkit rule allowing `nvstx-storage` only start, stop and kill of in-range instances;
+    - the §3.4 slot map with three independent range checks;
+    - the broker socket directory `/run/nv-stx/workers/`.
+  - **Storage:** `nv-stx-storage` loses `CAP_SETUID`, `CAP_SETGID` and `Delegate=`, so it holds no capability. The
+    lb OD-EXT-04 (a) branch becomes a second template and gains no capability either.
+  - **Sign-off:** nv-stx (SEAM-01) signed off. Rejected: a helper verb, CAP_SYS_ADMIN, and an AppArmor `userns`
+    profile for storage. The comparison is recorded in OD-DEP-06.
+  - **OD-DEP-06 stays open** until the next card window's kernel log (CT-DEP-68) proves the EPERM cause. The
+    transient-unit refusal this route relies on is qualified there too (CT-DEP-65).
+  - **New IDs:** INV-DEP-55 and CT-DEP-65..68 (real-card, planned for that window; `NOT_AVAILABLE` until it is
+    granted).
+  - **Other sections:** §3.2's worker row, §3.8's worker pool budget, §3.23's footprint paragraph (no worker unit at
+    idle; polkitd as platform baseline, its presence to qualify), §9 DEV-2 and §11 (SEAM-16, SEAM-01) follow.
+  - **Moving together:** `seam-catalogue.toml`, the `SEAM_VERSION` constants of `nv-stx-config`, `nv-stx-runtime`
+    and `nv-stx-package` (and its `SEAM_VERSIONS`), the six schema headers, `generated/dep.rs` (codegen) and the
+    guarding skill. The registry README's OD-DEP-06 line and the open-decision schedule row change; no count
+    changes, because OD-DEP-06 is still open.

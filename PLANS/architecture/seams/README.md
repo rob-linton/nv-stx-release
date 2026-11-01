@@ -1085,7 +1085,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-03 | New core never reaches readiness before commit | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized … | M0 | open |
 | OD-DEP-04 | Agent privilege model | (a) | M0 | open |
 | OD-DEP-05 | Role unit lifecycle | (a) (single lifecycle owner, MVP §3 L170) | M0 | open |
-| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a), measured launch latency; decide with SEAM-16 | M0 (SEAM-16) | open |
+| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (d) root-owned `nvstx-worker@<uid>` template started by systemd, storage without capabilities, polkit start/stop/kill only (D-9, SEAM-19 0.6); open until the card window's kernel log; decide with SEAM-16 | M0 (SEAM-16), after that window | open |
 | OD-DEP-07 | Artifact container | Closed in draft (0.4, for nv-stx review): (a), `.nvx` v1 byte rules in `schemas/formats/artifact-container.v1.md` | M0 freeze | closed in draft |
 | OD-DEP-08 | Signature envelope and algorithms | Closed in draft (0.4, for nv-stx review): (a) DSSE v1, Ed25519 raw and ECDSA P-256 DER; ML-DSA-65 reserved; `fixture-` key prefix reserved | M0 freeze | closed in draft |
 | OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | Closed in draft (0.4, for nv-stx review): the §3.14 list of ten kinds | M0 (with SEAM-16/17/23) | closed in draft |
