@@ -157,6 +157,22 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 }
 
 /// Mount gate (method §2.2): XFS from the expected device, or an off-card dry run on a host without the card mount.
+/// `--dir` exists, is a directory and accepts a new file: one probe file is created (`create_new`, never overwriting)
+/// and removed again. Only `--dir` itself is touched, never the mount root.
+fn writable_dir(dir: &Path) -> Result<(), String> {
+    let md = std::fs::metadata(dir).map_err(|e| format!("--dir {}: {e}", dir.display()))?;
+    if !md.is_dir() {
+        return Err(format!("--dir {} is not a directory", dir.display()));
+    }
+    let probe = dir.join(format!(".nv-stx-write-check-{}", std::process::id()));
+    File::options()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("--dir {} is not writable: {e}", dir.display()))?;
+    std::fs::remove_file(&probe).map_err(|e| format!("--dir write check {}: {e}", probe.display()))
+}
+
 fn mount_gate(o: &Opts) -> Result<String, String> {
     if o.allow_offcard {
         if Path::new(CARD_DATA_MOUNT).exists() {
@@ -511,12 +527,26 @@ fn self_test(dir: &Path, n: u32) -> Result<(), String> {
 }
 
 fn run(o: &Opts) -> Result<serde_json::Value, String> {
+    // Window 3 (1 November 2026): the mount root is root-owned and the probe runs as `ubuntu`, so --dir is the
+    // pre-created `/mnt/kingston1tb/nv-stx-dev` (R05). A missing or read-only --dir means the harness cannot produce
+    // data: with --self-test it is NO DATA (`"harness": "unhealthy"`), never an error exit scored as a product failure
+    if let Err(e) = writable_dir(&o.dir) {
+        return if o.self_test {
+            Ok(unhealthy(o, &e))
+        } else {
+            Err(e)
+        };
+    }
     let mount = match mount_gate(o) {
         Ok(m) => m,
         Err(e) if o.self_test => return Ok(unhealthy(o, &format!("mount gate: {e}"))),
         Err(e) => return Err(e),
     };
-    let st = rustix::fs::statvfs(&o.dir).map_err(|e| format!("statvfs: {e}"))?;
+    let st = match rustix::fs::statvfs(&o.dir) {
+        Ok(st) => st,
+        Err(e) if o.self_test => return Ok(unhealthy(o, &format!("statvfs: {e}"))),
+        Err(e) => return Err(format!("statvfs: {e}")),
+    };
     let (total, avail) = (
         st.f_blocks.saturating_mul(st.f_frsize),
         st.f_bavail.saturating_mul(st.f_frsize),
@@ -789,6 +819,77 @@ mod tests {
         std::fs::create_dir_all(d.join("self-test-8")).unwrap();
         assert!(self_test(&d, 8).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Window 3 both halves: a missing or read-only --dir is NO DATA with --self-test (`"harness": "unhealthy"`, Ok,
+    /// nothing created) and an error without it (existing callers unchanged); a writable --dir runs healthy.
+    #[test]
+    fn missing_or_read_only_dir_is_no_data_and_a_writable_one_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "xfs-probe-dir-{}-{}",
+            std::process::id(),
+            next_seq()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let args = |dir: &Path, self_test: bool| {
+            let mut a: Vec<String> = [
+                "--dir",
+                dir.to_str().unwrap(),
+                "--variant",
+                "buf-pool",
+                "--allow-offcard-dir",
+                "--seconds",
+                "1",
+                "--warmup-seconds",
+                "0",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+            if self_test {
+                a.push("--self-test".into());
+            }
+            parse(&a).unwrap()
+        };
+        // DENY: missing
+        let missing = base.join("nv-stx-dev");
+        let v = run(&args(&missing, true)).unwrap();
+        assert_eq!(v["harness"], "unhealthy", "{v}");
+        assert!(!missing.exists(), "the probe never creates --dir");
+        assert!(run(&args(&missing, false)).is_err());
+        // DENY: read-only (the window-3 case)
+        let ro = base.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(
+            File::create(ro.join("x")).is_err(),
+            "tests run with privileges that ignore 0555: the read-only half cannot be shown here"
+        );
+        let v = run(&args(&ro, true)).unwrap();
+        assert_eq!(v["harness"], "unhealthy", "{v}");
+        assert!(
+            v["reason"].as_str().unwrap().contains("not writable"),
+            "{v}"
+        );
+        assert!(
+            std::fs::read_dir(&ro).unwrap().next().is_none(),
+            "no cell created"
+        );
+        // PRESERVE: a writable --dir passes the check and the run is healthy; no probe file is left behind
+        let ok = base.join("ok");
+        std::fs::create_dir(&ok).unwrap();
+        let v = run(&args(&ok, true)).unwrap();
+        assert_eq!(v["harness"], "healthy", "{v}");
+        assert!(
+            std::fs::read_dir(&ok).unwrap().next().is_none(),
+            "cells and the probe file are removed"
+        );
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

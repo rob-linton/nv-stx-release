@@ -178,7 +178,7 @@ The client fork (§1.2) is built as part of the workspace's `aarch64-unknown-lin
 
 | Item | Value |
 |---|---|
-| Data directories | `/mnt/kingston1tb/nv-stx-meta/tikv/` and `/mnt/kingston1tb/nv-stx-meta/pd/`, owned `nvstx-tikv` 0700, beside the SEAM-04 pool root `/mnt/kingston1tb/nv-stx/` and never under it. M0 keeps the existing mount; remounting under `/srv/nv-stx/pools/<pool-id>/` is DEV-0's `MountPool` work and needs the operator's go |
+| Data directories | `/mnt/kingston1tb/nv-stx-dev/nv-stx-meta/tikv/` and `/mnt/kingston1tb/nv-stx-dev/nv-stx-meta/pd/`, never under a SEAM-04 pool root. `nv-stx-dev` is the working directory lane nv-stx2 creates once, `ubuntu:ubuntu 0755`, under R05: the mount root is `root:root 0755` and M0 runs execute as `ubuntu` (window 3, 1 November 2026). The harness reports a missing or read-only data root as NO DATA. The `nvstx-tikv` 0700 ownership applies once the CP-019 units exist. M0 keeps the existing mount; remounting under `/srv/nv-stx/pools/<pool-id>/` is DEV-0's `MountPool` work and needs the operator's go |
 | Units | `nv-stx-pd.service`, `nv-stx-tikv.service` in `nvstx-meta.slice`, user `nvstx-tikv`; installed disabled (no `WantedBy=`); `ReadWritePaths` = the `nv-stx-meta/` subtree only; `OOMScoreAdjust=1000`; `MemoryMax=` from the preset; `LimitNOFILE` per §3.1 item 8; stopped at session end and before any approved reboot |
 | Listeners | PD client 127.0.0.1:2379, PD peer 127.0.0.1:2380, TiKV 127.0.0.1:20160, TiKV status 127.0.0.1:20180. Off card PD v8.5.8 also opened **two further loopback TCP listeners on ephemeral ports** (observed 42645 and 46673); task 2a identifies them and confirms they are loopback-only on the card |
 | TLS | `meta` plane leaves (P-256) under a P-384 `meta` CA; task 2a |

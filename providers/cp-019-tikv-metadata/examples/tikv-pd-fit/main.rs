@@ -156,6 +156,10 @@ fn preflight(
     expected_source: &str,
     allow_offcard: bool,
 ) -> Result<serde_json::Value, String> {
+    // Window 3 (1 November 2026): the mount root is root-owned and runs execute as `ubuntu`, so the data root is the
+    // pre-created `/mnt/kingston1tb/nv-stx-dev` (R05). A missing or read-only data root is a precondition: NO DATA,
+    // never a start failure that would score as a product failure
+    writable_dir(Path::new(root))?;
     let mountinfo = String::from_utf8_lossy(&read(Path::new("/proc/self/mountinfo"))?).into_owned();
     if allow_offcard {
         if Path::new(CARD_DATA_MOUNT).exists() {
@@ -182,6 +186,23 @@ fn preflight(
         "open_files_soft": soft, "open_files_needed": need,
         "open_files_note": if soft < need { "unit must set LimitNOFILE (or the harness raises it for its children)" } else { "ok" }}),
     )
+}
+
+/// The data root exists, is a directory and accepts a new file: one probe file is created (`create_new`, so nothing
+/// is ever overwritten) and removed again. Every failure names the directory.
+fn writable_dir(dir: &Path) -> Result<(), String> {
+    let md = std::fs::metadata(dir).map_err(|e| format!("data root {}: {e}", dir.display()))?;
+    if !md.is_dir() {
+        return Err(format!("data root {} is not a directory", dir.display()));
+    }
+    let probe = dir.join(format!(".nv-stx-write-check-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("data root {} is not writable: {e}", dir.display()))?;
+    std::fs::remove_file(&probe)
+        .map_err(|e| format!("data root write check {}: {e}", probe.display()))
 }
 
 /// Children this run spawned; dropped on every exit path: SIGTERM, a grace period, then SIGKILL. Never touches
@@ -392,5 +413,62 @@ mod tests {
             false,
         );
         assert_eq!(r, Ok(()));
+    }
+
+    /// Window 3 both halves: a data root that is missing or not writable fails the preflight (so `cmd_fit` reports
+    /// NO DATA), and creates nothing; a writable root passes and leaves no probe file behind.
+    #[test]
+    fn missing_or_read_only_data_root_is_no_data_and_a_writable_one_passes() {
+        use std::os::unix::fs::PermissionsExt;
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return; // a card host: off-card mode is refused there
+        }
+        let base = std::env::temp_dir().join(format!("tikv-pd-fit-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // DENY: missing
+        let missing = base.join("nv-stx-dev");
+        let e = preflight(missing.to_str().unwrap(), "/dev/nvme1n1", true).unwrap_err();
+        assert!(e.contains("data root") && e.contains("nv-stx-dev"), "{e}");
+        assert!(
+            !missing.exists(),
+            "the preflight never creates the data root"
+        );
+        // DENY: read-only (the window-3 case: a root-owned 0755 mount seen by another user)
+        let ro = base.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(
+            std::fs::File::create(ro.join("x")).is_err(),
+            "tests run with privileges that ignore 0555: the read-only half cannot be shown here"
+        );
+        let e = preflight(ro.to_str().unwrap(), "/dev/nvme1n1", true).unwrap_err();
+        assert!(e.contains("not writable"), "{e}");
+        // and through cmd_fit it is NO DATA (Ok, exit 0), not an error
+        assert_eq!(
+            cmd_fit(
+                Path::new("/nonexistent-bin"),
+                ro.to_str().unwrap(),
+                "/dev/nvme1n1",
+                1,
+                true
+            ),
+            Ok(())
+        );
+        assert!(
+            std::fs::read_dir(&ro).unwrap().next().is_none(),
+            "nothing created"
+        );
+        // PRESERVE: a writable data root passes the preflight and keeps no probe file
+        let ok = base.join("ok");
+        std::fs::create_dir(&ok).unwrap();
+        let p = preflight(ok.to_str().unwrap(), "/dev/nvme1n1", true).unwrap();
+        assert_eq!(p["step"], "preflight");
+        assert!(
+            std::fs::read_dir(&ok).unwrap().next().is_none(),
+            "probe file removed"
+        );
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

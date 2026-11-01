@@ -25,6 +25,10 @@ use std::path::PathBuf;
 /// Markers the tools are tested to print (pretty JSON; the tools' own tests assert each one:
 /// `tikv-pd-fit::tests::verdict_markers_match_the_run_plan`, `xfs-durability-probe::tests::
 /// self_test_reports_harness_health_both_ways`); the version plan's markers come from its own shell line.
+/// The working directory on the data disk (gen.py `DATA_DIR`): lane nv-stx2 creates it, ubuntu:ubuntu 0755, under
+/// register row R05 before a window (XO decision after window 3, 1 November 2026).
+const DATA_DIR: &str = "/mnt/kingston1tb/nv-stx-dev";
+
 const KNOWN_MARKERS: &[&str] = &[
     "\"verdict\": \"ok\"",
     "\"verdict\": \"no-data\"",
@@ -250,10 +254,21 @@ fn every_plan_validates_and_names_only_tested_markers() {
                 Some("/mnt/kingston1tb"),
                 "{name}"
             );
-            assert!(
-                wl.contains("/mnt/kingston1tb"),
-                "{name}: data root is the data disk"
-            );
+            // window 3: the mount root is root-owned and runs execute as `ubuntu`, so every data path is the
+            // pre-created working directory (R05), never the mount root itself
+            let data_args: Vec<&String> = p
+                .guard
+                .workload
+                .iter()
+                .filter(|a| a.starts_with("/mnt/kingston1tb"))
+                .collect();
+            assert!(!data_args.is_empty(), "{name}: data root is the data disk");
+            for a in data_args {
+                assert!(
+                    a == DATA_DIR || a.starts_with(&format!("{DATA_DIR}/")),
+                    "{name}: `{a}` is outside {DATA_DIR} (the mount root is not writable for the run user)"
+                );
+            }
             // a harness that checks preconditions must be able to say NO DATA (else the dry run's NO DATA loop
             // would run zero times and pass vacuously)
             assert!(
