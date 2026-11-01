@@ -448,6 +448,10 @@ pub trait Transport {
 pub trait Clock {
     /// Seconds since the Unix epoch.
     fn epoch_s(&self) -> f64;
+    /// Waits `s` seconds (the bit-1 wait of [`run_set`]); a test clock advances instead of sleeping.
+    fn sleep_s(&self, s: f64) {
+        std::thread::sleep(Duration::from_secs_f64(s.max(0.0)));
+    }
 }
 
 /// The system clock.
@@ -1122,37 +1126,160 @@ pub fn stop_reason(x: &Execution, r: &RunRecord) -> Option<String> {
 }
 
 /// One run of a set.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SetRun {
     /// The plan's run ID.
     pub run_id: String,
-    /// The run record's outcome.
+    /// The run record's outcome (of the retry, when the item was retried).
     pub outcome: Outcome,
     /// Why the set stopped after this run, if it did.
     pub stop: Option<String>,
+    /// The bit-1 waits for this item (D34): at most one, before its single retry.
+    pub bit1_waits: Vec<Bit1Wait>,
+    /// Whether the item was run a second time after the boot SSD's bit 1 cleared.
+    pub retried: bool,
+}
+
+/// How long [`run_set`] waits for the boot SSD's over-temperature bit to clear (operator decision, 1 November 2026
+/// (D34); XO ruling: bounded at 10 minutes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bit1WaitPolicy {
+    /// The bound, seconds.
+    pub max_s: f64,
+    /// Seconds between read-only samples.
+    pub every_s: f64,
+}
+
+impl Default for Bit1WaitPolicy {
+    fn default() -> Self {
+        Bit1WaitPolicy {
+            max_s: 600.0,
+            every_s: 10.0,
+        }
+    }
+}
+
+/// One bit-1 wait: when it ran, whether bit 1 cleared within the bound, and every read-only sample.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Bit1Wait {
+    /// Driver clock at the start (epoch seconds).
+    pub started_s: f64,
+    /// Driver clock at the end.
+    pub ended_s: f64,
+    /// Whether bit 1 read clear within the bound.
+    pub cleared: bool,
+    /// `(driver epoch seconds, critical_warning)`; `None` when the smart-log was unreadable.
+    pub samples: Vec<(f64, Option<u64>)>,
+}
+
+/// The read-only sample the bit-1 wait sends to the card (the guard's own privileged read).
+pub const BIT1_SAMPLE_SCRIPT: &str =
+    "# nv-stx bit-1 wait sample (read-only)\nsudo -n nvme smart-log -o json /dev/nvme0\n";
+
+/// Whether a run ended on the boot SSD's over-temperature bit: pulled back by it, or refused at start (D34).
+pub fn bit1_end(x: &Execution) -> bool {
+    match x.guard.as_ref().map(|g| &g.end) {
+        Some(EndReason::PulledBack { trigger, .. }) => trigger == crate::guard::BIT1_TRIGGER,
+        Some(EndReason::StartFailed { reason }) => reason.starts_with(crate::guard::BIT1_TRIGGER),
+        _ => false,
+    }
+}
+
+/// Samples the boot SSD's `critical_warning` read-only until bit 1 reads clear or the bound passes. An unreadable
+/// sample does not count as clear. A transport failure ends the wait as not cleared. The bound counts the larger of
+/// the clock's elapsed time and the time slept, so a stalled clock cannot make the wait unbounded.
+pub fn wait_bit1(t: &mut dyn Transport, clock: &dyn Clock, policy: &Bit1WaitPolicy) -> Bit1Wait {
+    let started_s = clock.epoch_s();
+    let mut slept_s = 0.0f64;
+    let mut w = Bit1Wait {
+        started_s,
+        ended_s: started_s,
+        cleared: false,
+        samples: Vec::new(),
+    };
+    loop {
+        let now = clock.epoch_s();
+        let out = match t.run_script(BIT1_SAMPLE_SCRIPT) {
+            Ok(o) if o.status == Some(0) => o,
+            _ => {
+                w.ended_s = clock.epoch_s();
+                return w;
+            }
+        };
+        let cw = crate::guard::parse_smart_log(&String::from_utf8_lossy(&out.stdout))
+            .map(|s| s.critical_warning);
+        w.samples.push((now, cw));
+        if cw.is_some_and(|c| c & 0b10 == 0) {
+            w.cleared = true;
+            w.ended_s = clock.epoch_s();
+            return w;
+        }
+        if (now - started_s).max(slept_s) >= policy.max_s {
+            w.ended_s = clock.epoch_s();
+            return w;
+        }
+        clock.sleep_s(policy.every_s);
+        slept_s += policy.every_s;
+    }
 }
 
 /// Runs `plans` in order, as a card window does, and stops after the first run with a [`stop_reason`]. `each` sees
-/// every run's execution and record (the CLI writes its `--out` files there). The caller validates every plan before
-/// calling, so a bad plan never leaves a set half run.
+/// every run's execution and record with its attempt (1, or 2 for the retry; the CLI writes its `--out` files there).
+/// The caller validates every plan before calling, so a bad plan never leaves a set half run.
+///
+/// Operator decision, 1 November 2026 (D34), XO ruling: a run that ended on the boot SSD's over-temperature bit
+/// ([`bit1_end`]: pulled back by it, or refused at start while it was set) does not stop the set at once. The set
+/// waits read-only for the bit to clear ([`wait_bit1`], bounded by `policy`), then runs that item once more and goes
+/// on; if the bit does not clear within the bound, or the retry ends on it again, the set stops as for any other
+/// reason. Every other stop reason stops the set at once, unchanged.
 pub fn run_set(
     plans: &[RunPlan],
     t: &mut dyn Transport,
     clock: &dyn Clock,
     read_local: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
-    each: &mut dyn FnMut(&RunPlan, &Execution, &RunRecord),
+    policy: &Bit1WaitPolicy,
+    each: &mut dyn FnMut(&RunPlan, u32, &Execution, &RunRecord),
 ) -> Vec<SetRun> {
     let mut out = Vec::new();
     for plan in plans {
-        let x = execute(plan, t, clock, read_local);
-        let r = assemble(plan, &x);
-        each(plan, &x, &r);
-        let stop = stop_reason(&x, &r);
+        let mut x = execute(plan, t, clock, read_local);
+        let mut r = assemble(plan, &x);
+        each(plan, 1, &x, &r);
+        let mut stop = stop_reason(&x, &r);
+        let mut bit1_waits = Vec::new();
+        let mut retried = false;
+        if bit1_end(&x) {
+            let w = wait_bit1(t, clock, policy);
+            let cleared = w.cleared;
+            let waited = w.ended_s - w.started_s;
+            bit1_waits.push(w);
+            if cleared {
+                retried = true;
+                x = execute(plan, t, clock, read_local);
+                r = assemble(plan, &x);
+                each(plan, 2, &x, &r);
+                stop = stop_reason(&x, &r).map(|s| {
+                    if bit1_end(&x) {
+                        format!("{s} (again after the bit-1 retry)")
+                    } else {
+                        s
+                    }
+                });
+            } else {
+                stop = Some(format!(
+                    "{} (bit 1 did not clear within {:.0} s; waited {waited:.0} s)",
+                    stop.unwrap_or_default(),
+                    policy.max_s
+                ));
+            }
+        }
         let stopped = stop.is_some();
         out.push(SetRun {
             run_id: plan.run_id.clone(),
             outcome: r.outcome,
             stop,
+            bit1_waits,
+            retried,
         });
         if stopped {
             break;
@@ -1357,6 +1484,8 @@ mod tests {
         touched_live_guard: Arc<Mutex<usize>>,
         /// What the card reports for an on-card copy of a staged artifact (`cp -- <staged> …; sha256sum`).
         staged_digest: Option<String>,
+        /// `critical_warning` answers to the bit-1 wait's samples, in order (0 once empty).
+        bit1: Arc<Mutex<std::collections::VecDeque<u64>>>,
     }
 
     impl Transport for Fake {
@@ -1391,6 +1520,15 @@ mod tests {
             }
             if s.starts_with("echo nv-stx-reachable") {
                 return ok(b"nv-stx-reachable\n".to_vec());
+            }
+            if s == BIT1_SAMPLE_SCRIPT {
+                let cw = self.bit1.lock().unwrap().pop_front().unwrap_or(0);
+                return ok(format!(
+                    "{{\"critical_warning\":{cw},\"warning_temp_time\":0,\"critical_comp_time\":0,\
+                     \"thm_temp1_trans_count\":0,\"thm_temp2_trans_count\":0,\"thm_temp1_total_time\":0,\
+                     \"thm_temp2_total_time\":0}}"
+                )
+                .into_bytes());
             }
             if s.starts_with("date +%s.%N") {
                 return ok(b"1000.0\n".to_vec());
@@ -1483,6 +1621,18 @@ mod tests {
     impl Clock for FixedClock {
         fn epoch_s(&self) -> f64 {
             1000.0
+        }
+        fn sleep_s(&self, _: f64) {}
+    }
+
+    /// A clock that `sleep_s` advances, so the bit-1 wait's bound is reached without sleeping.
+    struct StepClock(std::cell::Cell<f64>);
+    impl Clock for StepClock {
+        fn epoch_s(&self) -> f64 {
+            self.0.get()
+        }
+        fn sleep_s(&self, s: f64) {
+            self.0.set(self.0.get() + s);
         }
     }
 
@@ -2030,9 +2180,161 @@ mod tests {
             t,
             &FixedClock,
             &|_| Ok(b"\x7fELF-binary".to_vec()),
-            &mut |p, _, _| seen.push(p.run_id.clone()),
+            &Bit1WaitPolicy::default(),
+            &mut |p, _, _, _| seen.push(p.run_id.clone()),
         );
         (r, seen)
+    }
+
+    /// `n` plans over `fakes` (one fake per execution, a retry included), with a stepping clock and a 30 s bound.
+    fn run_bit1(n: usize, fakes: Vec<Fake>) -> (Vec<SetRun>, Vec<(String, u32)>, PerRun) {
+        let (all, mut t) = set_of(fakes);
+        let plans = &all[..n];
+        let mut seen = Vec::new();
+        // A fixed clock: the card's `date` and the driver agree, so the retry's clock-offset probe stays healthy; the
+        // wait's bound still holds through the time slept.
+        let clock = FixedClock;
+        let policy = Bit1WaitPolicy {
+            max_s: 30.0,
+            every_s: 10.0,
+        };
+        let r = run_set(
+            plans,
+            &mut t,
+            &clock,
+            &|_| Ok(b"\x7fELF-binary".to_vec()),
+            &policy,
+            &mut |p, attempt, _, _| seen.push((p.run_id.clone(), attempt)),
+        );
+        (r, seen, t)
+    }
+
+    fn bit1_fake(end: &str, samples: &[u64]) -> Fake {
+        let f = fake(end);
+        f.bit1.lock().unwrap().extend(samples.iter().copied());
+        f
+    }
+
+    const BIT1_PULLED: &str = r#"{"kind":"PulledBack","trigger":"nvme-critical-warning-over-temperature","source":"nvme-smart-log"}"#;
+    const BIT1_REFUSED: &str =
+        r#"{"kind":"StartFailed","reason":"nvme-critical-warning-over-temperature at start"}"#;
+    const DONE: &str = r#"{"kind":"Completed","exit_code":0}"#;
+
+    #[test]
+    fn d34_a_bit1_pull_back_waits_for_clear_retries_once_and_goes_on() {
+        // Run 0 is pulled back on bit 1; bit 1 reads set, set, clear; run 0 is retried (a fresh execution) and passes;
+        // the set goes on to run 1.
+        let (r, seen, _) = run_bit1(
+            2,
+            vec![bit1_fake(BIT1_PULLED, &[2, 2, 0]), fake(DONE), fake(DONE)],
+        );
+        assert_eq!(
+            seen,
+            vec![
+                ("set-run-0".to_owned(), 1),
+                ("set-run-0".to_owned(), 2),
+                ("set-run-1".to_owned(), 1)
+            ],
+            "{r:?}"
+        );
+        assert_eq!(r.len(), 2);
+        assert!(
+            r[0].retried && r[0].stop.is_none() && r[0].outcome == Outcome::Pass,
+            "{r:?}"
+        );
+        let w = &r[0].bit1_waits[0];
+        assert!(w.cleared, "{w:?}");
+        assert_eq!(
+            w.samples.iter().map(|s| s.1).collect::<Vec<_>>(),
+            vec![Some(2), Some(2), Some(0)]
+        );
+        assert!(r[1].bit1_waits.is_empty() && !r[1].retried);
+        // A run refused at start while bit 1 was set waits the same way and runs once it clears.
+        let (r, seen, _) = run_bit1(1, vec![bit1_fake(BIT1_REFUSED, &[2, 0]), fake(DONE)]);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(r[0].retried && r[0].stop.is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn d34_no_clear_within_the_bound_or_a_second_bit1_end_stops_the_set() {
+        // Bit 1 never clears within 30 s: no retry, the set stops, naming the bound; run 1 never runs.
+        let (r, seen, t) = run_bit1(
+            2,
+            vec![bit1_fake(BIT1_PULLED, &[2, 2, 2, 2, 2]), fake(DONE)],
+        );
+        assert_eq!(seen, vec![("set-run-0".to_owned(), 1)]);
+        assert!(!r[0].retried && !r[0].bit1_waits[0].cleared, "{r:?}");
+        assert_eq!(r[0].bit1_waits[0].samples.len(), 4, "{:?}", r[0].bit1_waits);
+        let why = r[0].stop.clone().unwrap_or_default();
+        assert!(
+            why.contains("pull-back: nvme-critical-warning-over-temperature")
+                && why.contains("did not clear within 30 s"),
+            "{why}"
+        );
+        assert!(
+            t.fakes[1].log.lock().unwrap().is_empty(),
+            "no retry was sent"
+        );
+        // The retry ends on bit 1 again: the set stops after it (one retry only).
+        let (r, seen, _) = run_bit1(
+            2,
+            vec![bit1_fake(BIT1_PULLED, &[0]), fake(BIT1_PULLED), fake(DONE)],
+        );
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(r[0].retried, "{r:?}");
+        assert!(
+            r[0].stop
+                .as_deref()
+                .is_some_and(|s| s.ends_with("(again after the bit-1 retry)")),
+            "{r:?}"
+        );
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn d34_the_wait_records_its_timeline_and_keeps_its_bound() {
+        let policy = Bit1WaitPolicy {
+            max_s: 30.0,
+            every_s: 10.0,
+        };
+        // A clock that moves: samples at 0, 10, 20 s; clear at the third.
+        let mut f = bit1_fake(DONE, &[2, 2, 0, 2]);
+        let clock = StepClock(std::cell::Cell::new(1000.0));
+        let w = wait_bit1(&mut f, &clock, &policy);
+        assert!(w.cleared);
+        assert_eq!(
+            w.samples,
+            vec![(1000.0, Some(2)), (1010.0, Some(2)), (1020.0, Some(0))]
+        );
+        assert_eq!((w.started_s, w.ended_s), (1000.0, 1020.0));
+        // A stalled clock still ends the wait at the bound (by the time slept): 4 samples, not cleared.
+        let mut f = bit1_fake(DONE, &[2; 10]);
+        let w = wait_bit1(&mut f, &FixedClock, &policy);
+        assert!(!w.cleared);
+        assert_eq!(w.samples.len(), 4, "{w:?}");
+        // An unreadable smart-log never counts as clear.
+        let mut f = fake(DONE);
+        f.reachable = false;
+        let w = wait_bit1(&mut f, &FixedClock, &policy);
+        assert!(!w.cleared && w.samples.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn d34_other_stops_are_unchanged() {
+        // PRESERVE the old rule: a pull-back on any other signal, and a D33 drive-failure abort, stop at once with
+        // no bit-1 wait and no retry.
+        for end in [
+            r#"{"kind":"PulledBack","trigger":"kernel-thermal-message","source":"kernel-log"}"#,
+            r#"{"kind":"Aborted","trigger":"nvme-critical-warning-reliability","source":"nvme-smart-log"}"#,
+            r#"{"kind":"StartFailed","reason":"bad definition"}"#,
+        ] {
+            let (r, seen, _) = run_bit1(2, vec![bit1_fake(end, &[0]), fake(DONE), fake(DONE)]);
+            assert_eq!(seen, vec![("set-run-0".to_owned(), 1)], "{end}");
+            assert!(
+                r[0].bit1_waits.is_empty() && !r[0].retried && r[0].stop.is_some(),
+                "{end}: {r:?}"
+            );
+        }
     }
 
     #[test]

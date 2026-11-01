@@ -1,1 +1,1 @@
-{"description":"a GNU long-name record","reference":"tools/fixture-ref/nvx.py v5","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.11"}
+{"description":"a GNU long-name record","reference":"tools/fixture-ref/nvx.py v5","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.12"}

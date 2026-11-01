@@ -281,14 +281,26 @@ pub fn nvme_critical(start: &NvmeThermal, now: &NvmeThermal) -> bool {
     now.critical_time > start.critical_time
 }
 
+/// The trigger (and the start-failure reason prefix) for the boot NVMe's `critical_warning` bit 1 (D34).
+pub const BIT1_TRIGGER: &str = "nvme-critical-warning-over-temperature";
+
+/// Operator decision, 1 November 2026 (D34): bit 1 (over-temperature) of the boot NVMe's `critical_warning` is a
+/// throttle signal, the boot SSD only: `stop` pulls the run back, `label` labels it, like a kernel `temp_warn`; a
+/// run never starts while it is set. Every other temperature reading stays record-only, and the drive-failure bits
+/// still abort first ([`nvme_drive_failure`], D33). The window resumes at run granularity: `runner::run_set` waits
+/// read-only for the bit to clear and retries the item once.
+pub fn nvme_over_temperature(now: &NvmeThermal) -> bool {
+    now.critical_warning & 0b10 != 0
+}
+
 /// Drive protection (XO decision from standing orders, 1 November 2026 (D33)): the boot NVMe's `critical_warning`
 /// bits other than bit 1 end the run as an abort in every `on_throttle` mode, checked on every sample, the baseline
 /// included (a drive that is already degraded is not run on). Most severe first: bit 3 (media read-only), bit 2
 /// (reliability degraded), bit 0 (available spare below threshold), bit 4 (volatile memory backup failed), bit 5
 /// (persistent memory region read-only), then any other set bit (reserved today) as
-/// `nvme-critical-warning-unknown-bit`. Bit 1 (over-temperature) is a temperature reading: it is recorded in
-/// [`NvmeCriticalWarning`] and never pulls a run back (D33, applying the operator's "don't arbitrarily throttle
-/// yourself based on the temperature"; every other bit aborts, SEAM-19 owner review of #175). Returns the trigger.
+/// `nvme-critical-warning-unknown-bit` (every other bit aborts, SEAM-19 owner review of #175). Bit 1
+/// (over-temperature) is not a drive failure: since D34 it is a throttle signal ([`nvme_over_temperature`]).
+/// Returns the trigger.
 pub fn nvme_drive_failure(now: &NvmeThermal) -> Option<&'static str> {
     const NAMED: [(u64, &str); 5] = [
         (1 << 3, "nvme-critical-warning-read-only"),
@@ -923,11 +935,13 @@ mod tests {
             critical_warning: w,
             ..s
         };
-        // PRESERVE: bit 1 (over-temperature, window 5's value under load) is a temperature reading: no abort, and the
-        // throttle rule ignores the field.
+        // Bit 1 (over-temperature, window 5's value under load) is no drive failure and no counter rule; since D34 it
+        // is the separate throttle signal `nvme_over_temperature`, and only bit 1 is.
         assert_eq!(nvme_drive_failure(&with(0)), None);
         assert_eq!(nvme_drive_failure(&with(0b10)), None);
         assert_eq!(nvme_throttled(&s, &with(0b10), 60.0, 0.0, None), None);
+        assert!(nvme_over_temperature(&with(0b10)) && nvme_over_temperature(&with(0b110)));
+        assert!(!nvme_over_temperature(&with(0)) && !nvme_over_temperature(&with(0b1101)));
         // DENY: every bit other than bit 1 aborts: bit 4, bit 5, and a reserved bit (alone, or beside bit 1).
         assert_eq!(
             nvme_drive_failure(&with(1 << 4)),

@@ -7,7 +7,7 @@
 | Seams | 26 (SEAM-01 to SEAM-26), all drafts for the M0 freeze. Each seam's version is its document's Version row, mirrored in `schemas/workspace/seam-catalogue.toml` (checked by `cargo xtask check-seams`); `cargo xtask seam-status` prints them all. This file names no seam's version, so two seam changes on different seams never edit the same line here (SEAM-01 INV-WS-47) |
 | Router skill | [`.claude/skills/nv-stx-seams/SKILL.md`](../../../.claude/skills/nv-stx-seams/SKILL.md) |
 | Open decisions | Listed per seam in section 9; each seam document's §12 is the authority. Counts (total, open, closed in draft, retired, open by M0 and later) are generated from the documents by `cargo xtask seam-status`, never kept here (SEAM-01 INV-WS-47) |
-| Operator decisions | D1-D24 of 31 October 2026 and D25-D32 of 1 November 2026 (and the XO-settled D33) in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (v1.5) are authoritative; how D24 (one card, 1 TB NVMe development storage) and D25-D28 read in every seam is in section 1 |
+| Operator decisions | D1-D24 of 31 October 2026 and D25-D32 and D34 of 1 November 2026 (and the XO-settled D33) in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (v1.6) are authoritative; how D24 (one card, 1 TB NVMe development storage) and D25-D28 read in every seam is in section 1 |
 | Authority | Each seam document is the contract for its seam. This README summarises them; where it disagrees with a seam document, the seam document wins, and the architecture (`PLANS/architecture/*.md`) wins over both |
 
 ## 1 Purpose
@@ -65,7 +65,7 @@ are authoritative for every seam document and are cited as "operator decision, 3
 D13-D16 and D24 closed 17 open decisions (section 9, IDs kept); under D20 every other open decision due by M0 runs on its
 recommended default, tagged with its OD ID in code, until the M0 freeze confirms it.
 
-**Operator decisions of 1 November 2026 (D25-D32, with the XO-settled D33; OPERATOR-DECISIONS.md v1.5)** are cited as "operator decision,
+**Operator decisions of 1 November 2026 (D25-D32 and D34, with the XO-settled D33; OPERATOR-DECISIONS.md v1.6)** are cited as "operator decision,
 1 November 2026 (Dn)". D25: thermal run control is throttle-only (pull back on a throttle signal, never on a
 temperature threshold; temperatures recorded) and there is no run-length cap; every run keeps a `card-guard`
 heartbeat timeout and the non-thermal aborts; it supersedes D2 and D3's abort. D26: the fsp01 pin is DOCA 3.5.0098,
@@ -76,7 +76,8 @@ glibc 2.35. D27: `ring` only inside third-party crates (SEAM-01 0.2). D28 (a): t
 publication-age quarantine in the product gate (SEAM-01 0.4). D32 corrects D25: the boot NVMe's warning-temperature
 time is recorded, never a pull-back, and critical-temperature time aborts a run in every mode (SEAM-19 0.8 §3.27).
 D33 (XO decision from standing orders): every `critical_warning` bit of the drive other than bit 1 aborts a run in every mode,
-and bit 1 (over-temperature) is recorded, never a pull-back (SEAM-19 0.10 §3.27). Seam text
+and bit 1 (over-temperature) is recorded (SEAM-19 0.10 §3.27); D34 makes bit 1 on the boot SSD a pull-back signal,
+with `run-set` waiting for it to clear and retrying once (SEAM-19 0.12). Seam text
 not yet swept is read through OPERATOR-DECISIONS.md "Reading rule for D25-D29"; the seam documents were swept on
 1 November 2026 (SEAM-10, owned by another lane, excepted).
 
