@@ -131,21 +131,28 @@ fn selector_ok(s: &str) -> bool {
                 return id_ok && digits(ns, 1, 10);
             }
         }
-        // the eMMC form of SEAM-26 0.2: `mmc-host = "acpi." 1*8lcalnum ":" 1*16lcalnum / "dt." 1*150sel-char`, a position
-        // (the host controller), never a kernel name or the CID
+        // the eMMC form of SEAM-26 0.2: `mmc-host = "acpi." 1*8lcalnum ":" 1*16lcalnum / "acpipath." 1*120path-char
+        // / "dt." 1*150path-char`, a position (the host controller), never a kernel name or the CID; a host path has
+        // no literal "/" (written %2f), so one controller has one selector
         if let Some(h) = r.strip_prefix("mmc.") {
             let lcalnum = |t: &str, max: usize| {
                 (1..=max).contains(&t.len())
                     && t.bytes()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             };
+            let path = |t: &str, max: usize| {
+                (1..=max).contains(&t.len()) && t.bytes().all(|c| sel_char(c) && c != b'/')
+            };
             if let Some(a) = h.strip_prefix("acpi.") {
                 return a
                     .split_once(':')
                     .is_some_and(|(hid, uid)| lcalnum(hid, 8) && lcalnum(uid, 16));
             }
+            if let Some(p) = h.strip_prefix("acpipath.") {
+                return path(p, 120);
+            }
             if let Some(p) = h.strip_prefix("dt.") {
-                return (1..=150).contains(&p.len());
+                return path(p, 150);
             }
         }
         return false;
@@ -289,20 +296,26 @@ fn wp_m0_04_selector_grammar_accepts_canonical_and_refuses_the_rest() {
         "clock/phc.0000:03:00.0",
         "rec/rshim",
         "rec/bmc-console",
-        // eMMC forms of SEAM-26 0.2; grammar-only examples, not BF3 facts (the card's identifier is "qualify in M0")
-        "blk/mmc.acpi.mlnxbf30:0",
-        "blk/mmc.dt./soc/mmc%40e1000000",
+        // eMMC forms of SEAM-26 0.2. SYNTHETIC: every HID, UID and path here is invented for the grammar test; none
+        // is a BF3 or vendor fact (the card's identifier is "qualify in M0", verify on the card)
+        "blk/mmc.acpi.test0001:0",
+        "blk/mmc.acpipath.%5c_sb_.test0",
+        "blk/mmc.dt.%2ftestsoc%2ftestmmc%40e1000000",
     ] {
         assert!(selector_ok(ok), "{ok}");
     }
-    // the eMMC form names a position: kernel enumeration names, upper case, the CID and empty parts are refused
+    // the eMMC form names a position: kernel enumeration names, upper case, the CID, empty parts and a literal "/"
+    // inside a host path are refused (synthetic values)
     for bad in [
         "blk/mmc.mmcblk0",
         "blk/mmc.mmc0:0001",
-        "blk/mmc.acpi.MLNXBF30:0",
+        "blk/mmc.acpi.TEST0001:0",
         "blk/mmc.acpi.:0",
-        "blk/mmc.acpi.mlnxbf30:",
-        "blk/mmc.acpi.mlnxbf301:0",
+        "blk/mmc.acpi.test0001:",
+        "blk/mmc.acpi.test00012:0",
+        "blk/mmc.dt./testsoc/testmmc%40e1000000",
+        "blk/mmc.acpipath.\\_SB_.TEST0",
+        "blk/mmc.acpipath.",
         "blk/mmc.cid.0123456789abcdef0123456789abcdef",
         "blk/mmc.dt.",
     ] {

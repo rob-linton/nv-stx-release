@@ -218,11 +218,13 @@ qclass     = "eth" / "rdma" / "doca-" 1*16(ALPHA / DIGIT)
 blk        = "blk/" ( "eui." 16HEXDIG / "nguid." 32HEXDIG / "wwn." 1*64HEXDIG
                       / "nvmeof." nqn "/" 1*10DIGIT / "serial." 1*64sel-char "/" 1*10DIGIT
                       / "mmc." mmc-host )                  ; mmc: 0.2, a soldered eMMC by position
-mmc-host   = "acpi." 1*8lcalnum ":" 1*16lcalnum          ; ACPI _HID (lower-cased) ":" _UID of the eMMC host controller
-           / "dt." 1*150sel-char                         ; its device-tree node path; "blk/mmc.dt." (11) + 150 <= 200
+mmc-host   = "acpi." 1*8lcalnum ":" 1*16lcalnum          ; ACPI _HID ":" _UID attributes (lower-cased), never sysfs :NN
+           / "acpipath." 1*120path-char                  ; ACPI namespace path when no _UID exists, e.g. %5c_sb_.mmc0
+           / "dt." 1*150path-char                        ; device-tree node path; "blk/mmc.dt." (11) + 150 <= 200
 lcalnum    = %x61-7A / DIGIT
+path-char  = %x61-7A / DIGIT / ":" / "." / "_" / "%" / "-"   ; no "/": a "/" inside a host path is written %2f
 sel-char   = %x61-7A / DIGIT / ":" / "." / "/" / "_" / "%" / "-"   ; 0.2: the character set stated above
-nqn        = 1*223( %x61-7A / DIGIT / ":" / "." / "_" / "%" / "-" ) ; 0.2: sel-char without "/" (NVMe NQN <= 223 bytes)
+nqn        = 1*223path-char                              ; 0.2: sel-char without "/" (NVMe NQN <= 223 bytes)
 ctrl       = "ctrl/" ( bdf / "nvmeof." nqn )
 clock      = "clock/system" / "clock/phc." bdf
 rec        = "rec/" ( "rshim" / "bmc-redfish" / "bmc-console" / "uart" )
@@ -235,14 +237,26 @@ Netdev names (`p0`, `enp3s0f0s0`) and RDMA device names (`mlx5_2`) are hints rec
 identities, because they can change across reboots [PROPOSED].
 
 **eMMC selector** (0.2) [PROPOSED]. `blk/mmc.<host>` names a soldered eMMC by **position**: the platform's stable
-identifier of the eMMC host controller (ACPI `_HID:_UID`, lower-cased, or the device-tree node path on a DT boot),
-scoped to its card like a BDF (the `ResourceId` carries the node). It is never a kernel enumeration name (`mmcblk0`,
+identifier of the eMMC host controller, scoped to its card like a BDF (the `ResourceId` carries the node). The forms,
+in order of preference:
+- `acpi.<hid>:<uid>`: the controller's ACPI `hid` and `uid` attributes (`/sys/bus/acpi/devices/<HID>:<NN>/hid` and
+  `/uid`), lower-cased. The `:<NN>` of the sysfs device name is the kernel's instance counter (enumeration order) and
+  is never used.
+- `acpipath.<path>`: when the firmware defines no `_UID`, the ACPI namespace path (the `path` attribute, for example
+  `\_SB_.MMC0`), which is position-stable, lower-cased with `\` written `%5c`.
+- `dt.<path>`: on a device-tree boot, the node path, with `/` written `%2f`.
+
+Canonical form: every byte outside the selector set is written `%hh` in lower-case hex (`@` is `%40`, `,` is `%2c`,
+an upper-case letter is its `%hh`; ACPI names alone are lower-cased instead, because ACPI names are case-insensitive).
+A host path never contains a literal `/`, so a parser that splits a selector on `/` cannot misread it, and one
+controller has exactly one selector. It is never a kernel enumeration name (`mmcblk0`,
 `mmc0`, `mmcN:RRRR`), which depends on probe order, and never derived from the CID register, which contains the
 product serial (a digest of the CID can be brute-forced back to it). It does not detect a replaced eMMC, which is
 acceptable because the part is soldered: replacing it means replacing the card and so the node identity. If content
 identity is ever needed, it comes from the GPT/filesystem UUIDs this seam already records, never the CID. The exact
-identifier on a given card is "qualify in M0" from a read-only probe; with no stable platform identifier the record
-stays NO DATA, never an index fallback. Committed records and fixtures use non-serial forms (`eui.`, `nguid.`,
+identifier on a given card is "qualify in M0" (verify on the card) from a read-only probe that reads the `hid`,
+`uid` and `path` attributes, or the DT node path, explicitly. With no stable platform identifier the record stays NO
+DATA, never an index fallback. Committed records and fixtures use non-serial forms (`eui.`, `nguid.`,
 `wwn.`, `nvmeof.`, `mmc.`); `serial.` stays in the grammar for adapters that have nothing else, but is never
 committed: the XO's ruling of 1 November 2026, as applied by lane nv-stx2, bans device serials from committed
 records, and a low-entropy digest of a serial counts as one.
@@ -1992,4 +2006,4 @@ change (MVP §4 L349). [PROPOSED] A change to this seam changes, in the same com
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: family `0x10` `schema_id` `0x1A01`/`0x1A02` under the SEAM-03 §3.5 seam-number rule; SCC `Drain` `kind`/`stage` and `DrainProgress` `state`/`dma_fenced`/`unresolved` mirrored from SEAM-17 §3.21.1 in §3.6, §3.17, §3.20 and CT-NVP-21; helper `ownership: Vec<OwnershipClaim>` declared as `nv_stx_config::helper::OwnershipClaim` with the latest-`0x80A0`-up-to-`journal_seq` match (§3.8, INV-NVP-02, CT-NVP-08); matrix digests typed `ArtifactDigest` (SEAM-02 §3.7b); no ID renumbered |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 2 (helper ownership field): §13 item 3 names the helper site as the `OwnershipClaim` check. The guarding checklist §B helper items now say `ProvisionPool`/`MountPool` carry `ownership: Vec<OwnershipClaim>`, never an `OwnershipProof`, with the SEAM-19 §3.6 refusal causes. No change to §3.8, INV-NVP-02 or CT-NVP-08; no ID renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DTS, DMS and the `lifecycle/card` row name the D26 pin (firmware 32.50.1002, BFB `bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod`, DOCA 3.5.0098) and D26's recorded-upgrade rule; the dev-card limitations and the §9 DEV-0 idle/drift runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back, in scope on fsp01); the SEAM-10 `vendor_pins_profile` ID is left to SEAM-10; "never flash BFB from the core" (NVI-11) unchanged; version unchanged (editorial, no contract change) |
-| 0.2 | 1 November 2026 | Freeze tensions T1-T12 (lane nv-stx3, WP-M0-04 design note §6, #163 README; content agreed with lane nv-stx8). §3.2: new eMMC selector `blk/mmc.<host>` (T10), a card-scoped position naming the eMMC host controller by its stable ACPI `_HID:_UID` or device-tree path, never a kernel name or anything CID-derived (the CID contains the serial), "qualify in M0" with NO DATA if no stable identifier exists; the ABNF now defines the previously undefined `sel-char` and `nqn` (T12); committed records use non-serial forms (lane nv-stx2 redaction rule). §3.28: the NVMe-oF owner is `OwnerId 0x8000` `host-fsp01-nvmeof-target` (node-local, T7); the boot NVMe holds no pool and no TiKV/PD state (D24, D28 (a), T1); the eMMC is never formatted or wiped as part of the plan (D24, T2); the preamble says which facts are D26 post-upgrade. Matrix: new Draft row `dev-bf3-b3220-doca3.5-combined` with the D26 measured pin and `vendor_pins_profile = dev-bf3-b3220-doca-3_5_0098` (SEAM-10 0.2, #161; T8, T11); the `doca3.0` row was only `Draft`, so it is `Withdrawn` with its reason (the §3.13 state machine has no `Draft → Superseded`), never edited in place; the §3.13 slug example and the §9 M0 row name the 3.5 row. §9: DEV-0 temperatures are recorded, never a pull-back trigger (D25; T3, T9); DEV-4's multi-card items are release-gate evidence that never gates DEV-4 and report `NOT_AVAILABLE` on fsp01 (D24; T4); D24/D26/D28 cited where rows changed (T5). The guarding skill's red-flag note on SEAM-06's `ClockQualityObservation` re-export is resolved (SEAM-06 §3.15.4 already re-exports it from `nv-stx-types`; T6). No INV, CT or OD added, renumbered or retired; no [ARCH] statement changed. `SEAM_VERSION` 0.2 in `nv-stx-platform` and the catalogue. Dependent seams need no change: SEAM-19 §3.26 already places TiKV/PD on the 1 TB NVMe (D24), and SEAM-10 0.2 already defines the 3.5 vendor-pins profile |
+| 0.2 | 1 November 2026 | Freeze tensions T1-T12 (lane nv-stx3, WP-M0-04 design note §6, #163 README; content agreed with lane nv-stx8). §3.2: new eMMC selector `blk/mmc.<host>` (T10), a card-scoped position naming the eMMC host controller by its ACPI `hid`:`uid` attributes (never the sysfs `:NN` instance counter), its ACPI namespace path when no `_UID` exists, or its device-tree path, in one canonical `%hh` form with no literal `/` inside the host path, never a kernel name or anything CID-derived (the CID contains the serial), "qualify in M0" with NO DATA if no stable identifier exists; the ABNF now defines the previously undefined `sel-char` and `nqn` (T12); committed records use non-serial forms (lane nv-stx2 redaction rule). §3.28: the NVMe-oF owner is `OwnerId 0x8000` `host-fsp01-nvmeof-target` (node-local, T7); the boot NVMe holds no pool and no TiKV/PD state (D24, D28 (a), T1); the eMMC is never formatted or wiped as part of the plan (D24, T2); the preamble says which facts are D26 post-upgrade. Matrix: new Draft row `dev-bf3-b3220-doca3.5-combined` with the D26 measured pin and `vendor_pins_profile = dev-bf3-b3220-doca-3_5_0098` (SEAM-10 0.2, #161; T8, T11); the `doca3.0` row was only `Draft`, so it is `Withdrawn` with its reason (the §3.13 state machine has no `Draft → Superseded`), never edited in place; the §3.13 slug example and the §9 M0 row name the 3.5 row. §9: DEV-0 temperatures are recorded, never a pull-back trigger (D25; T3, T9); DEV-4's multi-card items are release-gate evidence that never gates DEV-4 and report `NOT_AVAILABLE` on fsp01 (D24; T4); D24/D26/D28 cited where rows changed (T5). The guarding skill's red-flag note on SEAM-06's `ClockQualityObservation` re-export is resolved (SEAM-06 §3.15.4 already re-exports it from `nv-stx-types`; T6). No INV, CT or OD added, renumbered or retired; no [ARCH] statement changed. `SEAM_VERSION` 0.2 in `nv-stx-platform` and the catalogue. Dependent seams need no change: SEAM-19 §3.26 already places TiKV/PD on the 1 TB NVMe (D24), and SEAM-10 0.2 already defines the 3.5 vendor-pins profile |
