@@ -18,10 +18,17 @@ nv-stx-build = { workspace = true }
 # kill (a syscall, no exec, M0 V09), `mm` for mlockall, `fs` (workspace default) for statvfs.
 [dev-dependencies]
 rustix = { workspace = true, features = ["process", "mm"] }
+# host-facts (D35 EC2 phase 0) reads the SEAM-19 EC2 mapping's instance-store list, as tests/scenarios does
+toml = { workspace = true }
 
 [[example]]
 name = "card-guard"
 path = "examples/card-guard/main.rs"
+test = true
+
+[[example]]
+name = "host-facts"
+path = "examples/host-facts/main.rs"
 test = true
 
 [lints]

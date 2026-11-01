@@ -33,6 +33,19 @@ collected on 31 October / 1 November 2026 (Appendix A has the commands).
 | Reported by `--version` on Ubuntu 22.04.5 aarch64 (glibc 2.35) | Release 8.5.8, commit as tag, rustc 1.95.0-nightly (2026-01-29), features `memory-engine pprof-fp jemalloc mem-profiling portable test-engine-kv-rocksdb test-engine-raft-raft-engine trace-async-tasks openssl-vendored`, profile `dist_release` | v8.5.8, commit as tag, built 2026-08-24 09:00:44 UTC; embedded etcd 3.5.15, go1.25.12 |
 | Embedded crypto | Statically vendored OpenSSL 3.5.2 (string `OpenSSL 3.5.2 5 Aug 2025`) | Go standard library TLS |
 
+**D35 generic-host x86_64 pin (2 November 2026, lane nv-stx3; EC2 phase 0b).** The same release, the `linux/amd64`
+entries of the same component manifests (7327, 7875). Read from `https://tiup-mirrors.pingcap.com/{7327.tikv.json,
+7875.pd.json}`, whose `linux/arm64` entries equal the arm64 pins above (cross-check). The downloaded tarballs' length and
+sha256 equal the manifest, and `NEEDED`, interpreter and `GLIBC` come from `readelf` on the extracted binaries.
+`tikv-pd-fit verify` picks the pin of its own architecture.
+
+| Item (`linux/amd64`) | TiKV | PD |
+|---|---|---|
+| Length, sha256 | 421 317 318 B, `34eac1f0e794aa72039766174e691af4d4488286d7cabb7c0585766b03ffeed6` | 65 838 166 B, `ab07f7bc2f0285c30c047f933a54b95a6552d8a73e7302e6bf3ddeb567ff5750` |
+| Binary, build-id | `tikv-server` 518 281 896 B, `2548f63e8202af3814868e32d06d9ca9367ca6b1` | `pd-server` 138 478 704 B, `2ea8b4e6bb48f23c0a1fe077d752cf12653233e0` |
+| ELF | x86-64, interpreter `/lib64/ld-linux-x86-64.so.2`, max symbol `GLIBC_2.17` | x86-64, interpreter `/lib64/ld-linux-x86-64.so.2`, max symbol `GLIBC_2.14` |
+| `NEEDED` | `libdl.so.2`, `libgcc_s.so.1`, `librt.so.1`, `libpthread.so.0`, `libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` | `libresolv.so.2`, `libpthread.so.0`, `libdl.so.2`, `libm.so.6`, `libc.so.6` |
+
 Selection rationale and rejected alternatives:
 - v8.5.8 is the newest GA release on the supported 8.5 line; `v9.0.0` exists only as `beta.1` (2025-03-31) and
   `beta.2.pre` tags, never GA, so it is not a candidate. `v7.5.8` (2026-09-17) is the older line. `v8.5.7` is
@@ -149,7 +162,8 @@ SSH or signing credentials.
    `https://tiup-mirrors.pingcap.com/` into an empty lane-owned directory.
 2. Verify the chain fail-closed: `snapshot.json` sha256 and length equal `timestamp.json`'s entry; each component
    manifest's length equals the snapshot entry and its version equals the pinned manifest version (7327, 7875); each
-   tarball's sha256 and length equal the manifest's `linux/arm64` `v8.5.8` entry. **Still to add before the first
+   tarball's sha256 and length equal the manifest's `v8.5.8` entry for the verifier's own platform (`linux/arm64` on
+   the card and the arm64 bed, `linux/amd64` on the x86_64 bed, D35). **Still to add before the first
    counted card run:** verification of the ed25519 signatures of `root.json` → `index.json` → component manifests
    against a pinned tiup root (the manifests carry signatures by key id `a61b695e2b86…`; this document did not verify
    them). Until then the pinned sha256 values in §1.1 are the trust anchor and any mismatch stops the build.

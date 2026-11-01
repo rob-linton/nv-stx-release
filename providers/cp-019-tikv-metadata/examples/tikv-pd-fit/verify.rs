@@ -5,47 +5,135 @@
 use object::read::elf::{Dyn as _, ElfFile64, FileHeader as _};
 use object::{Endianness, Object as _, ObjectSection as _};
 
+/// A release platform of the tiup mirror and the ELF machine its binaries carry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Platform {
+    /// The manifest's platform key (`linux/arm64`).
+    pub(crate) key: &'static str,
+    /// The tarball name's architecture (`arm64`).
+    pub(crate) tar_arch: &'static str,
+    pub(crate) e_machine: u16,
+    pub(crate) arch: &'static str,
+}
+
+pub(crate) const LINUX_ARM64: Platform = Platform {
+    key: "linux/arm64",
+    tar_arch: "arm64",
+    e_machine: object::elf::EM_AARCH64.0,
+    arch: "AArch64",
+};
+
+/// D35 (generic-host x86_64): the same release for the x86_64 EC2 bed (method §1.1).
+pub(crate) const LINUX_AMD64: Platform = Platform {
+    key: "linux/amd64",
+    tar_arch: "amd64",
+    e_machine: object::elf::EM_X86_64.0,
+    arch: "x86-64",
+};
+
+/// The platform this binary verifies for: its own architecture (the bed runs the verifier built for itself).
+pub(crate) fn host_platform() -> Option<&'static Platform> {
+    if cfg!(target_arch = "aarch64") {
+        Some(&LINUX_ARM64)
+    } else if cfg!(target_arch = "x86_64") {
+        Some(&LINUX_AMD64)
+    } else {
+        None
+    }
+}
+
+/// One component's pinned tarball and binary rules on one platform.
+pub(crate) struct PlatformPin {
+    pub(crate) platform: &'static Platform,
+    pub(crate) tar_len: u64,
+    pub(crate) tar_sha256: &'static str,
+    pub(crate) needed: &'static [&'static str],
+}
+
 /// One pinned component (method §1.1).
 pub(crate) struct Pin {
     pub(crate) component: &'static str,
     pub(crate) version: &'static str,
     pub(crate) manifest_version: u64,
-    pub(crate) tar_len: u64,
-    pub(crate) tar_sha256: &'static str,
     pub(crate) binary: &'static str,
-    pub(crate) needed: &'static [&'static str],
+    pub(crate) platforms: &'static [PlatformPin],
 }
 
+impl Pin {
+    pub(crate) fn on(&self, p: &Platform) -> Option<&PlatformPin> {
+        self.platforms.iter().find(|pp| pp.platform == p)
+    }
+}
+
+// The amd64 values were read on 2 November 2026 from the same pinned manifests (7327.tikv.json, 7875.pd.json at
+// https://tiup-mirrors.pingcap.com/; their arm64 entries equal the arm64 pins below), and the downloaded tarballs'
+// length and sha256 equal them; NEEDED and GLIBC from `readelf` on the extracted binaries.
 pub(crate) const PINS: &[Pin] = &[
     Pin {
         component: "tikv",
         version: "v8.5.8",
         manifest_version: 7327,
-        tar_len: 421_225_932,
-        tar_sha256: "24b73d3bc8af3258177e36242179753fa509c07b8b987b611cdf91d08c28e706",
         binary: "tikv-server",
-        needed: &[
-            "libdl.so.2",
-            "libgcc_s.so.1",
-            "libpthread.so.0",
-            "libm.so.6",
-            "libc.so.6",
-            "ld-linux-aarch64.so.1",
+        platforms: &[
+            PlatformPin {
+                platform: &LINUX_ARM64,
+                tar_len: 421_225_932,
+                tar_sha256: "24b73d3bc8af3258177e36242179753fa509c07b8b987b611cdf91d08c28e706",
+                needed: &[
+                    "libdl.so.2",
+                    "libgcc_s.so.1",
+                    "libpthread.so.0",
+                    "libm.so.6",
+                    "libc.so.6",
+                    "ld-linux-aarch64.so.1",
+                ],
+            },
+            PlatformPin {
+                platform: &LINUX_AMD64,
+                tar_len: 421_317_318,
+                tar_sha256: "34eac1f0e794aa72039766174e691af4d4488286d7cabb7c0585766b03ffeed6",
+                needed: &[
+                    "libdl.so.2",
+                    "libgcc_s.so.1",
+                    "librt.so.1",
+                    "libpthread.so.0",
+                    "libm.so.6",
+                    "libc.so.6",
+                    "ld-linux-x86-64.so.2",
+                ],
+            },
         ],
     },
     Pin {
         component: "pd",
         version: "v8.5.8",
         manifest_version: 7875,
-        tar_len: 62_306_832,
-        tar_sha256: "29fc1334cfae384741ab27cb53df60ea8cbc1174273b395f1722319c6a9f40b9",
         binary: "pd-server",
-        needed: &[
-            "libresolv.so.2",
-            "libpthread.so.0",
-            "libdl.so.2",
-            "libm.so.6",
-            "libc.so.6",
+        platforms: &[
+            PlatformPin {
+                platform: &LINUX_ARM64,
+                tar_len: 62_306_832,
+                tar_sha256: "29fc1334cfae384741ab27cb53df60ea8cbc1174273b395f1722319c6a9f40b9",
+                needed: &[
+                    "libresolv.so.2",
+                    "libpthread.so.0",
+                    "libdl.so.2",
+                    "libm.so.6",
+                    "libc.so.6",
+                ],
+            },
+            PlatformPin {
+                platform: &LINUX_AMD64,
+                tar_len: 65_838_166,
+                tar_sha256: "ab07f7bc2f0285c30c047f933a54b95a6552d8a73e7302e6bf3ddeb567ff5750",
+                needed: &[
+                    "libresolv.so.2",
+                    "libpthread.so.0",
+                    "libdl.so.2",
+                    "libm.so.6",
+                    "libc.so.6",
+                ],
+            },
         ],
     },
 ];
@@ -65,6 +153,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 /// timestamp → snapshot → component manifest → tarball, all by length and sha256 (method §2.1 step 2).
 pub(crate) fn check_chain(
     pin: &Pin,
+    pp: &PlatformPin,
     timestamp: &[u8],
     snapshot: &[u8],
     manifest: &[u8],
@@ -96,21 +185,25 @@ pub(crate) fn check_chain(
     }
     let m: serde_json::Value =
         serde_json::from_slice(manifest).map_err(|e| format!("manifest: {e}"))?;
-    let e = &m["signed"]["platforms"]["linux/arm64"][pin.version];
+    let key = pp.platform.key;
+    let e = &m["signed"]["platforms"][key][pin.version];
     let sha = e["hashes"]["sha256"]
         .as_str()
-        .ok_or("manifest has no linux/arm64 entry for the pinned version")?;
+        .ok_or_else(|| format!("manifest has no {key} entry for the pinned version"))?;
     if e["yanked"].as_bool() == Some(true) {
         return Err(format!("{} {} is yanked", pin.component, pin.version));
     }
-    if sha != pin.tar_sha256 || e["length"].as_u64() != Some(pin.tar_len) {
+    if sha != pp.tar_sha256 || e["length"].as_u64() != Some(pp.tar_len) {
         return Err(format!(
-            "{} manifest entry differs from the pin",
+            "{} {key} manifest entry differs from the pin",
             pin.component
         ));
     }
-    if tarball.len() as u64 != pin.tar_len || sha256_hex(tarball) != pin.tar_sha256 {
-        return Err(format!("{} tarball does not match the pin", pin.component));
+    if tarball.len() as u64 != pp.tar_len || sha256_hex(tarball) != pp.tar_sha256 {
+        return Err(format!(
+            "{} {key} tarball does not match the pin",
+            pin.component
+        ));
     }
     Ok(())
 }
@@ -118,7 +211,7 @@ pub(crate) fn check_chain(
 /// Facts the method checks on a binary.
 #[derive(Debug)]
 pub(crate) struct ElfFacts {
-    pub(crate) aarch64: bool,
+    pub(crate) e_machine: u16,
     pub(crate) max_glibc: Option<(u32, u32)>,
     pub(crate) needed: Vec<String>,
 }
@@ -128,7 +221,7 @@ pub(crate) fn elf_facts(data: &[u8]) -> Result<ElfFacts, String> {
         ElfFile64::<Endianness>::parse(data).map_err(|e| format!("not an ELF64 file: {e}"))?;
     let endian = elf.endian();
     let header = elf.elf_header();
-    let aarch64 = header.e_machine(endian) == object::elf::EM_AARCH64;
+    let e_machine = header.e_machine(endian).0;
     let mut needed = Vec::new();
     let sections = header.sections(endian, data).map_err(|e| e.to_string())?;
     if let Some((dyns, link)) = sections.dynamic(endian, data).map_err(|e| e.to_string())? {
@@ -153,7 +246,7 @@ pub(crate) fn elf_facts(data: &[u8]) -> Result<ElfFacts, String> {
         }
     }
     Ok(ElfFacts {
-        aarch64,
+        e_machine,
         max_glibc,
         needed,
     })
@@ -167,10 +260,13 @@ fn parse_ver(b: &[u8]) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// Applies the method's binary rules to `facts`.
-pub(crate) fn check_elf(pin: &Pin, facts: &ElfFacts) -> Result<(), String> {
-    if !facts.aarch64 {
-        return Err(format!("{} is not an AArch64 binary", pin.binary));
+/// Applies the method's binary rules to `facts`, for the platform `pp` pins.
+pub(crate) fn check_elf(pin: &Pin, pp: &PlatformPin, facts: &ElfFacts) -> Result<(), String> {
+    if facts.e_machine != pp.platform.e_machine {
+        return Err(format!(
+            "{} is not an {} binary (e_machine {})",
+            pin.binary, pp.platform.arch, facts.e_machine
+        ));
     }
     match facts.max_glibc {
         Some(v) if v > MAX_GLIBC => {
@@ -184,7 +280,7 @@ pub(crate) fn check_elf(pin: &Pin, facts: &ElfFacts) -> Result<(), String> {
     if let Some(n) = facts
         .needed
         .iter()
-        .find(|n| !pin.needed.contains(&n.as_str()))
+        .find(|n| !pp.needed.contains(&n.as_str()))
     {
         return Err(format!("{} needs {n}, outside the allowlist", pin.binary));
     }
@@ -195,18 +291,42 @@ pub(crate) fn check_elf(pin: &Pin, facts: &ElfFacts) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn fixture(tar: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Pin) {
+    /// A manifest chain whose `platform` entry pins `tar`; the other platform's entry pins `other`.
+    fn fixture(
+        platform: &'static Platform,
+        tar: &[u8],
+        other: &[u8],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Pin) {
+        let leak = |b: &[u8]| -> &'static str { Box::leak(sha256_hex(b).into_boxed_str()) };
+        let other_platform = if platform == &LINUX_ARM64 {
+            &LINUX_AMD64
+        } else {
+            &LINUX_ARM64
+        };
+        let pps: &'static [PlatformPin] = Box::leak(Box::new([
+            PlatformPin {
+                platform,
+                tar_len: tar.len() as u64,
+                tar_sha256: leak(tar),
+                needed: &["libc.so.6"],
+            },
+            PlatformPin {
+                platform: other_platform,
+                tar_len: other.len() as u64,
+                tar_sha256: leak(other),
+                needed: &["libc.so.6"],
+            },
+        ]));
         let pin = Pin {
             component: "pd",
             version: "v8.5.8",
             manifest_version: 7,
-            tar_len: tar.len() as u64,
-            tar_sha256: Box::leak(sha256_hex(tar).into_boxed_str()),
             binary: "pd-server",
-            needed: &["libc.so.6"],
+            platforms: pps,
         };
-        let manifest = serde_json::json!({"signed": {"platforms": {"linux/arm64": {"v8.5.8": {
-            "hashes": {"sha256": pin.tar_sha256}, "length": pin.tar_len, "yanked": false}}}}})
+        let manifest = serde_json::json!({"signed": {"platforms": {
+            platform.key: {"v8.5.8": {"hashes": {"sha256": leak(tar)}, "length": tar.len(), "yanked": false}},
+            other_platform.key: {"v8.5.8": {"hashes": {"sha256": leak(other)}, "length": other.len(), "yanked": false}}}}})
         .to_string()
         .into_bytes();
         let snapshot = serde_json::json!({"signed": {"meta": {"/pd.json": {"version": 7, "length": manifest.len()}}}})
@@ -221,15 +341,41 @@ mod tests {
 
     #[test]
     fn chain_accepts_the_pinned_bytes_and_rejects_one_flipped_byte() {
-        let tar = b"pretend tarball bytes".to_vec();
-        let (ts, sn, m, pin) = fixture(&tar);
-        assert_eq!(check_chain(&pin, &ts, &sn, &m, &tar), Ok(()));
-        let mut bad = tar.clone();
-        bad[0] ^= 1;
-        assert!(check_chain(&pin, &ts, &sn, &m, &bad).is_err());
-        let mut bad_sn = sn.clone();
-        bad_sn.push(b' ');
-        assert!(check_chain(&pin, &ts, &bad_sn, &m, &tar).is_err());
+        for platform in [&LINUX_ARM64, &LINUX_AMD64] {
+            let tar = format!("pretend {} tarball bytes", platform.tar_arch).into_bytes();
+            let other = b"the other platform's tarball".to_vec();
+            let (ts, sn, m, pin) = fixture(platform, &tar, &other);
+            let pp = pin.on(platform).unwrap();
+            assert_eq!(check_chain(&pin, pp, &ts, &sn, &m, &tar), Ok(()));
+            let mut bad = tar.clone();
+            bad[0] ^= 1;
+            assert!(check_chain(&pin, pp, &ts, &sn, &m, &bad).is_err());
+            let mut bad_sn = sn.clone();
+            bad_sn.push(b' ');
+            assert!(check_chain(&pin, pp, &ts, &bad_sn, &m, &tar).is_err());
+            // D35: the other platform's (valid) tarball is refused under this platform's pin
+            assert!(check_chain(&pin, pp, &ts, &sn, &m, &other).is_err());
+        }
+    }
+
+    /// The pins carry both platforms with the method's values; the arm64 ones are unchanged.
+    #[test]
+    fn pins_cover_both_platforms() {
+        for pin in PINS {
+            let arm = pin.on(&LINUX_ARM64).unwrap();
+            let amd = pin.on(&LINUX_AMD64).unwrap();
+            assert_ne!(arm.tar_sha256, amd.tar_sha256);
+            assert!(arm.tar_sha256.len() == 64 && amd.tar_sha256.len() == 64);
+        }
+        assert_eq!(
+            PINS[0].on(&LINUX_ARM64).unwrap().tar_sha256,
+            "24b73d3bc8af3258177e36242179753fa509c07b8b987b611cdf91d08c28e706"
+        );
+        assert_eq!(
+            PINS[1].on(&LINUX_ARM64).unwrap().tar_sha256,
+            "29fc1334cfae384741ab27cb53df60ea8cbc1174273b395f1722319c6a9f40b9"
+        );
+        assert!(host_platform().is_some());
     }
 
     #[test]
@@ -243,42 +389,72 @@ mod tests {
     #[test]
     fn elf_rules() {
         let pin = &PINS[1];
-        let ok = ElfFacts {
-            aarch64: true,
+        for (pp, machine, wrong) in [
+            (
+                pin.on(&LINUX_ARM64).unwrap(),
+                object::elf::EM_AARCH64.0,
+                object::elf::EM_X86_64.0,
+            ),
+            (
+                pin.on(&LINUX_AMD64).unwrap(),
+                object::elf::EM_X86_64.0,
+                object::elf::EM_AARCH64.0,
+            ),
+        ] {
+            let ok = ElfFacts {
+                e_machine: machine,
+                max_glibc: Some((2, 17)),
+                needed: vec!["libc.so.6".into()],
+            };
+            assert!(check_elf(pin, pp, &ok).is_ok());
+            // the machine is keyed by the platform: the other architecture's binary is refused
+            assert!(
+                check_elf(
+                    pin,
+                    pp,
+                    &ElfFacts {
+                        e_machine: wrong,
+                        ..ok_clone(&ok)
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                check_elf(
+                    pin,
+                    pp,
+                    &ElfFacts {
+                        max_glibc: Some((2, 36)),
+                        ..ok_clone(&ok)
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                check_elf(
+                    pin,
+                    pp,
+                    &ElfFacts {
+                        needed: vec!["libssl.so.3".into()],
+                        ..ok_clone(&ok)
+                    }
+                )
+                .is_err()
+            );
+        }
+        // the x86_64 tikv needs librt.so.1, which only its own allowlist names
+        let tikv = &PINS[0];
+        let librt = ElfFacts {
+            e_machine: object::elf::EM_X86_64.0,
             max_glibc: Some((2, 17)),
-            needed: vec!["libc.so.6".into()],
+            needed: vec!["librt.so.1".into()],
         };
-        assert!(check_elf(pin, &ok).is_ok());
-        assert!(
-            check_elf(
-                pin,
-                &ElfFacts {
-                    aarch64: false,
-                    ..ok_clone(&ok)
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            check_elf(
-                pin,
-                &ElfFacts {
-                    max_glibc: Some((2, 36)),
-                    ..ok_clone(&ok)
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            check_elf(
-                pin,
-                &ElfFacts {
-                    needed: vec!["libssl.so.3".into()],
-                    ..ok_clone(&ok)
-                }
-            )
-            .is_err()
-        );
+        assert!(check_elf(tikv, tikv.on(&LINUX_AMD64).unwrap(), &librt).is_ok());
+        let arm_librt = ElfFacts {
+            e_machine: object::elf::EM_AARCH64.0,
+            ..ok_clone(&librt)
+        };
+        assert!(check_elf(tikv, tikv.on(&LINUX_ARM64).unwrap(), &arm_librt).is_err());
         assert_eq!(parse_ver(b"2.17"), Some((2, 17)));
         assert_eq!(parse_ver(b"PRIVATE"), None);
         assert!(elf_facts(b"not an elf").is_err());
@@ -286,7 +462,7 @@ mod tests {
 
     fn ok_clone(f: &ElfFacts) -> ElfFacts {
         ElfFacts {
-            aarch64: f.aarch64,
+            e_machine: f.e_machine,
             max_glibc: f.max_glibc,
             needed: f.needed.clone(),
         }
@@ -294,12 +470,12 @@ mod tests {
 
     #[test]
     fn this_test_binary_is_parsed() {
-        // the running test executable is a real ELF64 of the host architecture: facts are read, and on x86_64 the
-        // AArch64 rule rejects it (the positive AArch64 case runs against the PingCAP binaries on the builder)
+        // the running test executable is a real ELF64 of the host architecture: its machine is the host platform's
+        // (the positive cases against the PingCAP binaries run with `verify` on each architecture)
         let exe = std::fs::read("/proc/self/exe").unwrap();
         let f = elf_facts(&exe).unwrap();
         assert!(f.needed.iter().any(|n| n.starts_with("libc.so")));
         assert!(f.max_glibc.is_some());
-        assert_eq!(f.aarch64, cfg!(target_arch = "aarch64"));
+        assert_eq!(Some(f.e_machine), host_platform().map(|p| p.e_machine));
     }
 }

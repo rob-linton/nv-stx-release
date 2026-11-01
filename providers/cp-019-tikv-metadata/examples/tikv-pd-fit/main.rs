@@ -3,6 +3,11 @@
 //!
 //! Output is a JSON result on stdout, **not** a SEAM-01 `RunRecord` (WP-M0-03 owns that schema); results from a
 //! non-card host carry `"offcard": true` and are never card evidence. Card state only on `/mnt/kingston1tb` (D24).
+//!
+//! D35 (EC2 phase 0b): `--generic-host` keeps the full mount gate (XFS from the expected device, never the root
+//! filesystem) on a generic host, labels the result `generic-host` and `ephemeral-instance-store`, and is refused on a
+//! card host. The device itself is gated before `mkfs` by `host-facts classify` (nv-stx-testkit), the one gate.
+//! `verify` checks the pinned tarball and binaries of this binary's own platform (`linux/arm64` or `linux/amd64`).
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on its own streams
 
@@ -21,8 +26,42 @@ const USAGE: &str = "usage:
   tikv-pd-fit verify <download-dir> <bin-dir>
   tikv-pd-fit render <data-root> <out-dir>
   tikv-pd-fit check-config <bin-dir> <cfg-dir>
-  tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir]
-  tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir]";
+  tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
+  tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]";
+
+/// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
+/// (the full mount gate, never `/`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Card,
+    Offcard,
+    GenericHost,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Card => "card",
+            Mode::Offcard => "offcard",
+            Mode::GenericHost => "generic-host",
+        }
+    }
+    fn labels(self) -> Vec<&'static str> {
+        match self {
+            Mode::Card => vec![
+                "single-card",
+                "colocated-processes",
+                "data-disk-nvme-of-host-exported",
+            ],
+            Mode::Offcard => vec!["offcard"],
+            Mode::GenericHost => vec![
+                "generic-host",
+                "ephemeral-instance-store",
+                "colocated-processes",
+            ],
+        }
+    }
+}
 
 fn main() -> ExitCode {
     // SEAM-01 INV-WS-52: this binary links CP-019's TiKV client stack, so its rustls has the ring and aws-lc-rs
@@ -39,17 +78,12 @@ fn main() -> ExitCode {
             cmd_check_config(Path::new(&args[1]), Path::new(&args[2]))
         }
         Some("preflight") if args.len() >= 3 => {
-            preflight(&args[1], &args[2], offcard(&args)).map(|j| emit(&j))
+            mode(&args).and_then(|m| preflight(&args[1], &args[2], m).map(|j| emit(&j)))
         }
-        Some("fit") if args.len() >= 5 => match args[4].parse::<u64>() {
-            Ok(secs) => cmd_fit(
-                Path::new(&args[1]),
-                &args[2],
-                &args[3],
-                secs,
-                offcard(&args),
-            ),
-            Err(_) => Err(format!("idle-seconds must be an integer\n{USAGE}")),
+        Some("fit") if args.len() >= 5 => match (args[4].parse::<u64>(), mode(&args)) {
+            (Ok(secs), Ok(m)) => cmd_fit(Path::new(&args[1]), &args[2], &args[3], secs, m),
+            (Err(_), _) => Err(format!("idle-seconds must be an integer\n{USAGE}")),
+            (_, Err(e)) => Err(e),
         },
         _ => Err(USAGE.to_string()),
     };
@@ -68,8 +102,15 @@ fn no_data(reason: &str) -> serde_json::Value {
     serde_json::json!({"tool": "tikv-pd-fit", "step": "fit", "verdict": "no-data", "reason": reason})
 }
 
-fn offcard(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--allow-offcard-dir")
+fn mode(args: &[String]) -> Result<Mode, String> {
+    let off = args.iter().any(|a| a == "--allow-offcard-dir");
+    let gen_host = args.iter().any(|a| a == "--generic-host");
+    match (off, gen_host) {
+        (true, true) => Err("--allow-offcard-dir and --generic-host are exclusive".into()),
+        (true, false) => Ok(Mode::Offcard),
+        (false, true) => Ok(Mode::GenericHost),
+        (false, false) => Ok(Mode::Card),
+    }
 }
 
 fn emit(v: &serde_json::Value) {
@@ -86,26 +127,31 @@ fn read(p: &Path) -> Result<Vec<u8>, String> {
 fn cmd_verify(dl: &Path, bin: &Path) -> Result<(), String> {
     let ts = read(&dl.join("timestamp.json"))?;
     let sn = read(&dl.join("snapshot.json"))?;
+    let platform =
+        verify::host_platform().ok_or("no pinned TiKV/PD release for this architecture")?;
     let mut out = Vec::new();
     for pin in verify::PINS {
+        let pp = pin
+            .on(platform)
+            .ok_or_else(|| format!("{} has no {} pin", pin.component, platform.key))?;
         let manifest = read(&dl.join(format!("{}.{}.json", pin.manifest_version, pin.component)))?;
         let tar = read(&dl.join(format!(
-            "{}-{}-linux-arm64.tar.gz",
-            pin.component, pin.version
+            "{}-{}-linux-{}.tar.gz",
+            pin.component, pin.version, platform.tar_arch
         )))?;
-        verify::check_chain(pin, &ts, &sn, &manifest, &tar)?;
+        verify::check_chain(pin, pp, &ts, &sn, &manifest, &tar)?;
         let exe = read(&bin.join(pin.binary))?;
         let facts = verify::elf_facts(&exe)?;
-        verify::check_elf(pin, &facts)?;
+        verify::check_elf(pin, pp, &facts)?;
         out.push(serde_json::json!({
-            "component": pin.component, "version": pin.version, "tar_sha256": pin.tar_sha256,
+            "component": pin.component, "version": pin.version, "platform": platform.key, "tar_sha256": pp.tar_sha256,
             "binary_sha256": verify::sha256_hex(&exe), "max_glibc": facts.max_glibc.map(|(a, b)| format!("{a}.{b}")),
-            "needed": facts.needed, "aarch64": facts.aarch64,
+            "needed": facts.needed, "e_machine": facts.e_machine, "arch": platform.arch,
         }));
     }
     emit(
-        &serde_json::json!({"tool": "tikv-pd-fit", "step": "verify", "verdict": "pass", "artifacts": out,
-        "note": "ed25519 manifest signatures not verified yet (method §2.1 step 2)"}),
+        &serde_json::json!({"tool": "tikv-pd-fit", "step": "verify", "verdict": "pass", "platform": platform.key,
+        "artifacts": out, "note": "ed25519 manifest signatures not verified yet (method §2.1 step 2)"}),
     );
     Ok(())
 }
@@ -154,28 +200,57 @@ fn cmd_check_config(bin: &Path, cfg: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Method §3.1 items 4, 5, 8. `allow_offcard` skips the mount identity check for a builder dry run, is refused on
-/// any host that has the card's data mount (so it can never place state on the card's boot SSD, D24), and stamps
-/// the result off-card.
-fn preflight(
+/// The mount gate of each mode (method §3.1 item 4). `Offcard` skips the mount identity check for a builder dry run;
+/// `Offcard` and `GenericHost` are refused on any host that has the card's data mount (so neither can place state on
+/// the card's boot SSD, D24); `GenericHost` keeps the full check and refuses a data root on the root filesystem
+/// (state goes only on the instance-store mount `host-facts classify` admitted, SEAM-19 §3.28.4).
+fn mount_gate(
+    mountinfo: &str,
     root: &str,
     expected_source: &str,
-    allow_offcard: bool,
-) -> Result<serde_json::Value, String> {
+    mode: Mode,
+    card_host: bool,
+) -> Result<(), String> {
+    if card_host && mode != Mode::Card {
+        return Err(format!(
+            "--{} is refused on a host with {CARD_DATA_MOUNT}",
+            if mode == Mode::Offcard {
+                "allow-offcard-dir"
+            } else {
+                "generic-host"
+            }
+        ));
+    }
+    match mode {
+        Mode::Offcard => Ok(()),
+        Mode::Card => sys::check_mount(mountinfo, root, expected_source).map(|_| ()),
+        Mode::GenericHost => {
+            let m = sys::check_mount(mountinfo, root, expected_source)?;
+            if m.mount_point == "/" {
+                return Err(format!(
+                    "{root} is on the root filesystem; a generic-host data root needs its own instance-store mount"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Method §3.1 items 4, 5, 8, under the mode's mount gate ([`mount_gate`]); every mode but `Card` stamps the result
+/// off-card.
+fn preflight(root: &str, expected_source: &str, mode: Mode) -> Result<serde_json::Value, String> {
     // Window 3 (1 November 2026): the mount root is root-owned and runs execute as `ubuntu`, so the data root is the
     // pre-created `/mnt/kingston1tb/nv-stx-dev` (R05). A missing or read-only data root is a precondition: NO DATA,
     // never a start failure that would score as a product failure
     writable_dir(Path::new(root))?;
     let mountinfo = String::from_utf8_lossy(&read(Path::new("/proc/self/mountinfo"))?).into_owned();
-    if allow_offcard {
-        if Path::new(CARD_DATA_MOUNT).exists() {
-            return Err(format!(
-                "--allow-offcard-dir is refused on a host with {CARD_DATA_MOUNT}"
-            ));
-        }
-    } else {
-        sys::check_mount(&mountinfo, root, expected_source)?;
-    }
+    mount_gate(
+        &mountinfo,
+        root,
+        expected_source,
+        mode,
+        Path::new(CARD_DATA_MOUNT).exists(),
+    )?;
     let (total, avail) = sys::space(Path::new(root))?;
     let floor = sys::floor(total, avail);
     if floor == sys::Floor::Refuse {
@@ -187,7 +262,7 @@ fn preflight(
     let need = config::FitConfig::starting(root).open_files_needed();
     let soft = sys::open_files_soft(&limits).unwrap_or(0);
     Ok(
-        serde_json::json!({"step": "preflight", "offcard": allow_offcard, "data_root": root,
+        serde_json::json!({"step": "preflight", "offcard": mode != Mode::Card, "host": mode.name(), "data_root": root,
         "fs_total_bytes": total, "fs_available_bytes": avail, "floor": format!("{floor:?}"),
         "open_files_soft": soft, "open_files_needed": need,
         "open_files_note": if soft < need { "unit must set LimitNOFILE (or the harness raises it for its children)" } else { "ok" }}),
@@ -295,17 +370,11 @@ fn sample(pid: u32) -> (Option<u64>, Option<u64>) {
     (sys::rss_kib(&status), sys::cpu_ticks(&stat))
 }
 
-fn cmd_fit(
-    bin: &Path,
-    root: &str,
-    source: &str,
-    idle_secs: u64,
-    allow_offcard: bool,
-) -> Result<(), String> {
+fn cmd_fit(bin: &Path, root: &str, source: &str, idle_secs: u64, mode: Mode) -> Result<(), String> {
     // A precondition that is not met (mount identity, free space, a foreign TiKV/PD process or listener) means the
     // harness cannot produce data: NO DATA, reported on stdout with exit 0, never a product failure. Start failures
     // after the preconditions held (PD or TiKV not healthy in time) stay errors (method §3.1, §4).
-    let pre = match preflight(root, source, allow_offcard) {
+    let pre = match preflight(root, source, mode) {
         Ok(p) => p,
         Err(why) => {
             emit(&no_data(&format!("precondition: {why}")));
@@ -389,8 +458,8 @@ fn cmd_fit(
     emit(&serde_json::json!({
         "tool": "tikv-pd-fit", "step": "fit", "pins": verify::PINS.iter().map(|p| format!("{} {}", p.component, p.version)).collect::<Vec<_>>(),
         "verdict": if healthy { "ok" } else { "no-data" },
-        "labels": if allow_offcard { vec!["offcard"] } else { vec!["single-card", "colocated-processes", "data-disk-nvme-of-host-exported"] },
-        "offcard": allow_offcard, "preflight": pre,
+        "labels": mode.labels(), "host": mode.name(),
+        "offcard": mode != Mode::Card, "preflight": pre,
         "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
                   "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
         "pd_ready_s": pd_ready_s, "tikv_up_after_pd_s": tikv_up_s, "clk_tck": clk.map(|s| s.trim().to_string()),
@@ -481,7 +550,7 @@ mod tests {
             root.to_str().unwrap(),
             "/dev/nvme1n1",
             1,
-            false,
+            Mode::Card,
         );
         assert_eq!(r, Ok(()));
     }
@@ -499,7 +568,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         // DENY: missing
         let missing = base.join("nv-stx-dev");
-        let e = preflight(missing.to_str().unwrap(), "/dev/nvme1n1", true).unwrap_err();
+        let e = preflight(missing.to_str().unwrap(), "/dev/nvme1n1", Mode::Offcard).unwrap_err();
         assert!(e.contains("data root") && e.contains("nv-stx-dev"), "{e}");
         assert!(
             !missing.exists(),
@@ -513,7 +582,7 @@ mod tests {
             std::fs::File::create(ro.join("x")).is_err(),
             "tests run with privileges that ignore 0555: the read-only half cannot be shown here"
         );
-        let e = preflight(ro.to_str().unwrap(), "/dev/nvme1n1", true).unwrap_err();
+        let e = preflight(ro.to_str().unwrap(), "/dev/nvme1n1", Mode::Offcard).unwrap_err();
         assert!(e.contains("not writable"), "{e}");
         // and through cmd_fit it is NO DATA (Ok, exit 0), not an error
         assert_eq!(
@@ -522,7 +591,7 @@ mod tests {
                 ro.to_str().unwrap(),
                 "/dev/nvme1n1",
                 1,
-                true
+                Mode::Offcard
             ),
             Ok(())
         );
@@ -533,7 +602,7 @@ mod tests {
         // PRESERVE: a writable data root passes the preflight and keeps no probe file
         let ok = base.join("ok");
         std::fs::create_dir(&ok).unwrap();
-        let p = preflight(ok.to_str().unwrap(), "/dev/nvme1n1", true).unwrap();
+        let p = preflight(ok.to_str().unwrap(), "/dev/nvme1n1", Mode::Offcard).unwrap();
         assert_eq!(p["step"], "preflight");
         assert!(
             std::fs::read_dir(&ok).unwrap().next().is_none(),
@@ -541,5 +610,65 @@ mod tests {
         );
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    const MOUNTS: &str = "22 1 259:1 / / rw - ext4 /dev/root rw\n\
+                          30 22 259:2 / /mnt/nv-stx-d35-pool rw - xfs /dev/nvme1n1 rw\n\
+                          31 22 259:3 / /mnt/other rw - ext4 /dev/nvme2n1 rw\n";
+
+    /// D35 generic-host mode: PRESERVE the data root on the XFS mount of the expected device; DENY the root
+    /// filesystem, another device, a non-XFS mount and any card host. The card and off-card gates are unchanged.
+    #[test]
+    fn generic_host_mount_gate_both_halves() {
+        let g = Mode::GenericHost;
+        let pool = "/mnt/nv-stx-d35-pool/nv-stx-dev";
+        assert_eq!(mount_gate(MOUNTS, pool, "/dev/nvme1n1", g, false), Ok(()));
+        // DENY
+        let e = mount_gate(MOUNTS, "/var/lib/x", "/dev/root", g, false).unwrap_err();
+        assert!(
+            e.contains("not xfs") || e.contains("root filesystem"),
+            "{e}"
+        );
+        let xfs_root = "22 1 259:1 / / rw - xfs /dev/nvme0n1p1 rw\n";
+        let e = mount_gate(xfs_root, "/srv/x", "/dev/nvme0n1p1", g, false).unwrap_err();
+        assert!(e.contains("root filesystem"), "{e}");
+        assert!(
+            mount_gate(MOUNTS, pool, "/dev/nvme0n1", g, false).is_err(),
+            "another device"
+        );
+        assert!(
+            mount_gate(MOUNTS, "/mnt/other/x", "/dev/nvme2n1", g, false).is_err(),
+            "not xfs"
+        );
+        let e = mount_gate(MOUNTS, pool, "/dev/nvme1n1", g, true).unwrap_err();
+        assert!(e.contains("--generic-host is refused"), "{e}");
+        // the other modes keep their behaviour
+        assert_eq!(
+            mount_gate(MOUNTS, pool, "/dev/nvme1n1", Mode::Card, true),
+            Ok(())
+        );
+        assert!(mount_gate(MOUNTS, "/tmp/x", "/dev/nvme1n1", Mode::Card, false).is_err());
+        assert_eq!(
+            mount_gate(MOUNTS, "/tmp/x", "/dev/x", Mode::Offcard, false),
+            Ok(())
+        );
+        assert!(mount_gate(MOUNTS, "/tmp/x", "/dev/x", Mode::Offcard, true).is_err());
+    }
+
+    #[test]
+    fn modes_and_labels() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(mode(&a(&["fit"])), Ok(Mode::Card));
+        assert_eq!(mode(&a(&["fit", "--allow-offcard-dir"])), Ok(Mode::Offcard));
+        assert_eq!(mode(&a(&["fit", "--generic-host"])), Ok(Mode::GenericHost));
+        assert!(mode(&a(&["fit", "--generic-host", "--allow-offcard-dir"])).is_err());
+        // a generic-host result never carries a card label
+        let g = Mode::GenericHost.labels();
+        assert!(g.contains(&"generic-host") && g.contains(&"ephemeral-instance-store"));
+        assert!(
+            !g.iter()
+                .any(|l| l.contains("card") || l.contains("nvme-of"))
+        );
+        assert!(Mode::Card.labels().contains(&"single-card"));
     }
 }
