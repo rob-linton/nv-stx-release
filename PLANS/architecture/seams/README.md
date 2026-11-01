@@ -1015,39 +1015,39 @@ Source: [SEAM-17 §12](SEAM-17-management-api.md#12-open-decisions). Skill: `nv-
 
 | ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
 |---|---|---|---|---|
-| OD-MGT-01 | How are the node and cluster endpoints separated? | (a): distinct listeners; SEAM-12 implements it with `agent.mgmt.cluster` (0x0007, port 7445) and OD-NET-13 (DNS name plus optional VIP) | M0 with SEAM-12 | open |
+| OD-MGT-01 | How are the node and cluster endpoints separated? | (a): distinct listeners; SEAM-12 implements it with `agent.mgmt.cluster` (0x0007, port 7445) and OD-NET-13 (DNS name plus optional VIP) | M0 with SEAM-12 | closed in draft |
 | OD-MGT-02 | Product dispatch and the SCC reused SEAM-08's `nvrpc/1` frame, but SEAM-01's `nv-stx-agent` dependency list omits `nv-stx-rpc` | Resolved (cross-seam audit, 31 Oct 2026): the agent links `nv-stx-extension-api` (`nvpv/1` codec … | Closed | closed in draft |
-| OD-MGT-03 | Enrollment-claim verbs differ between ADMIN §1.3 L62 (create/inspect/cancel) and §9.3 L295 (inspect/consume/renew) | (a) as §3.17.1 | M0 with SEAM-23, SEAM-13 | open |
-| OD-MGT-04 | Relationship of `/v1/health`, `/v1/readiness` and `/v1/system/health` | (a) | M0 | open |
-| OD-MGT-05 | Upload route for core artifacts (ADMIN names only `/v1/system/plugin-packages/uploads`; ADMIN §1.1 L38 says core upload reuses the machinery with … | (a): the architecture says to reuse the machinery, and uploads are not installations | M0 with SEAM-19, SEAM-23 | open |
-| OD-MGT-06 | Owner of the PCFG descriptor profile and engine | (a) as §3.16.1 | M0 with SEAM-16 | open |
-| OD-MGT-07 | "Explicitly configured recovery HTTPS access": separate listener or the node listener | (a): consistent with the no-second-listener rule for development (ADMIN §9.5 L338), the footprint … | M0 with SEAM-12 | open |
+| OD-MGT-03 | Enrollment-claim verbs differ between ADMIN §1.3 L62 (create/inspect/cancel) and §9.3 L295 (inspect/consume/renew) | (a) as §3.17.1 | M0 with SEAM-23, SEAM-13 | closed in draft |
+| OD-MGT-04 | Relationship of `/v1/health`, `/v1/readiness` and `/v1/system/health` | (a) | M0 | closed in draft |
+| OD-MGT-05 | Upload route for core artifacts (ADMIN names only `/v1/system/plugin-packages/uploads`; ADMIN §1.1 L38 says core upload reuses the machinery with … | (a): the architecture says to reuse the machinery, and uploads are not installations | M0 with SEAM-19, SEAM-23 | closed in draft |
+| OD-MGT-06 | Owner of the PCFG descriptor profile and engine | (a) as §3.16.1 | M0 with SEAM-16 | closed in draft |
+| OD-MGT-07 | "Explicitly configured recovery HTTPS access": separate listener or the node listener | (a): consistent with the no-second-listener rule for development (ADMIN §9.5 L338), the footprint … | M0 with SEAM-12 | closed in draft |
 | OD-MGT-08 | Where KMS administration terminates | (a), the SEAM-22 OD-KMS-01 path: member-local over the SCC; cluster operations CP-023 → KMS card `agent.mgmt` `/v1/system/kms/admin-requests` → SCC, with `KMS_NOT_LEADER` retry | M0 with SEAM-22, SEAM-15 | open |
-| OD-MGT-09 | Behaviour when the audit reserve fills (MVP §16 L1195) | (a) | M0 with SEAM-18 | open |
+| OD-MGT-09 | Behaviour when the audit reserve fills (MVP §16 L1195) | (a) | M0 with SEAM-18 | closed in draft |
 | OD-MGT-10 | Mode counter name (PDE "mode generation" vs DIST "mode epoch") and type | Closed in favour of SEAM-19 OD-DEP-12: `development_epoch` (SEAM-02 `DevelopmentEpoch`) on every … | Closed | closed in draft |
 | OD-MGT-11 | Who serves `S/admission/*` and `/v1/system/admission` | (a) | M0 with SEAM-13 | open |
 | OD-MGT-12 | `AuthorityScope` in SEAM-02 had `Node` and `Cluster` only, but console endpoints advertise their own scope | Resolved (a): SEAM-02 §3.6 has `AuthorityScope::Console(ConsoleId)` (wire value 3); the console audience text form is added | Closed | closed in draft |
-| OD-MGT-13 | Is the uid-0 peer credential on `agent.mgmt.local` enough for node-scope administration? | (a): sudo is the architecture's local authority for `development enable` and `console register` … | M0 with SEAM-14 | open |
+| OD-MGT-13 | Is the uid-0 peer credential on `agent.mgmt.local` enough for node-scope administration? | (a): sudo is the architecture's local authority for `development enable` and `console register` … | M0 with SEAM-14 | closed in draft |
 | OD-MGT-14 | Do lb/storage/kms expose management listeners (OD-RPC-13)? | Resolved (a) with SEAM-12 OD-NET-21 option (1a): the role binds … | Closed | closed in draft |
 | OD-MGT-15 | Which process terminates FP-01 service operations (`N/vector-queries`, `N/rag-queries`, `N/context-caches`, `N/datasets`, `N/resource-reservations`)? | (a), decided when the owning FF stage ships; registry keeps them `Reserved` until then | Owning FF/A stage | open |
-| OD-MGT-16 | `/dev/v1` hosting and schema ownership | (a) as PDE §4 L78 places it on the PDK console API | M0 with SEAM-23 | open |
-| OD-MGT-17 | Schema directories `schemas/config/pcfg/` and `schemas/rpc/mgmt/` versus SEAM-19's configuration schemas | (a) | M0 with SEAM-01, SEAM-19 | open |
-| OD-MGT-18 | SEAM-02 ID kinds for MGT resources | Upload sessions use SEAM-16 `PackageUploadId` (`pu_`, 0x004E) for every `artifact_kind`, including … | M0 with SEAM-02 | open |
+| OD-MGT-16 | `/dev/v1` hosting and schema ownership | (a) as PDE §4 L78 places it on the PDK console API | M0 with SEAM-23 | closed in draft |
+| OD-MGT-17 | Schema directories `schemas/config/pcfg/` and `schemas/rpc/mgmt/` versus SEAM-19's configuration schemas | (a) | M0 with SEAM-01, SEAM-19 | closed in draft |
+| OD-MGT-18 | SEAM-02 ID kinds for MGT resources | Upload sessions use SEAM-16 `PackageUploadId` (`pu_`, 0x004E) for every `artifact_kind`, including … | M0 with SEAM-02 | closed in draft |
 | OD-MGT-19 | Which cards serve `agent.mgmt.cluster`, and how they reach CP-018/CP-019 (nv-stx-storage) and CP-021 (nv-stx-lb) when not running that role service | (a): a SEAM-11 §3.8 `DeploymentRole` (`ClusterManagement` requested); HA by the DNS name plus optional VIP of SEAM-12 OD-NET-13; cross-card reach (i), a relay over the data card's `agent.mgmt` and SCC as for `KmsAdmin`; card-local SCC dispatch until decided | M1 with SEAM-11, SEAM-12, SEAM-13 | open |
-| OD-MGT-20 | Token format | (a): immediate revocation, small state; the same decision as SEAM-14 OD-AUZ-14, which also fixes … | M0 with SEAM-14 | open |
-| OD-MGT-21 | Failpoint registry ownership and build gating | (a) | M0 with SEAM-01, SEAM-05, SEAM-19 … | open |
+| OD-MGT-20 | Token format | (a): immediate revocation, small state; the same decision as SEAM-14 OD-AUZ-14, which also fixes … | M0 with SEAM-14 | closed in draft |
+| OD-MGT-21 | Failpoint registry ownership and build gating | (a) | M0 with SEAM-01, SEAM-05, SEAM-19 … | closed in draft |
 | OD-MGT-22 | Reproduction bundle schema ownership | (a) | M0 with SEAM-18 | open |
 | OD-MGT-23 | Qualification-manifest, capability-manifest and supported profile/API/format matrix ownership (shared by agent, harness, console, release process and … | (a) | M0 with SEAM-01, SEAM-13, SEAM-26 | open |
 | OD-MGT-24 | Catalogue on cards versus the console | (a) | M1 with SEAM-23 | open |
-| OD-MGT-25 | Arbitrary-precision arithmetic for exact numbers | (a), subject to SEAM-01 dependency policy | M0 with SEAM-01 | open |
+| OD-MGT-25 | Arbitrary-precision arithmetic for exact numbers | (a), subject to SEAM-01 dependency policy | M0 with SEAM-01 | closed in draft |
 | OD-MGT-26 | Must node desired configuration be signed when applied by an authenticated node administrator? | (a); the session is the authentication for direct applies | M0 with SEAM-13, SEAM-23 | open |
-| OD-MGT-27 | Unauthenticated `/v1/health` minimal form; tension with "TLS/authentication and bounded pre-authentication queues still apply on a private management … | (b) (SEAM-17 0.2, changed from (a)): `/v1/health` needs a session; the harness uses a read-only service account and, before any local account exists, gates on unit state and the TLS handshake (MVP §3 L185; CT-MGT-70) | M0 | open |
+| OD-MGT-27 | Unauthenticated `/v1/health` minimal form; tension with "TLS/authentication and bounded pre-authentication queues still apply on a private management … | (b) (SEAM-17 0.2, changed from (a)): `/v1/health` needs a session; the harness uses a read-only service account and, before any local account exists, gates on unit state and the TLS handshake (MVP §3 L185; CT-MGT-70) | M0 | closed in draft |
 | OD-MGT-28 | Browser sessions for the later graphical console: "an authenticated same-origin session or authorized fetch stream" (MVP §16 L1157) | (a); the graphical console is later work (MVP §21 L1574) and (a) keeps CSRF surface off cards | Before the graphical console design | open |
 | OD-MGT-29 | Dispatch bodies larger than one control frame | Resolved (d): dispatch runs on `nvpv/1`; bodies up to `max_body` (256 KiB) travel whole, larger ones up to the family `body_bound` (1 MiB request / 4 MiB response) as `BODY_FOLLOWS` + `DATA` 0x13 frames under `CREDIT` (SEAM-16 §3.19.5) | Closed | closed in draft |
 | OD-MGT-30 | Are `nv-stx-agent` (MVP §3 service table L170) and the "built-in management host"/"small resident management agent" (MVP §3 L181, §20 L1416) one … | Closed: operator decision, 31 October 2026 (D16): (a) one process `services/nv-stx-agent` with its built-in management host; product handlers and native providers in separate processes (MVP §3 L187); same decision as SEAM-19 OD-DEP-18 | M0 with SEAM-19; closed 31 October 2026 (D16) | closed in draft |
-| OD-MGT-31 | Node and console routes share `/v1/system/...` and are told apart only by advertised authority (ADMIN §1.3 L68; DIST §6 L147; COV §5 L144): which … | (a) keeps the architecture's paths; `nv-stxctl` profiles name the endpoint and therefore the … | M0 with SEAM-23 | open |
-| OD-MGT-32 | Envelope of the "capability-checked frames" that carry node operations and `/dev/v1` actions over the card channel (PDE §4 L78) | (a) | M0 with SEAM-23 | open |
-| OD-MGT-33 | Transition graph of the per-card rollout states (`desired`, `downloading`, `verified/staged`, `installing`, `waiting`, `active`, `failed` … | (a) | M0 with SEAM-23 | open |
+| OD-MGT-31 | Node and console routes share `/v1/system/...` and are told apart only by advertised authority (ADMIN §1.3 L68; DIST §6 L147; COV §5 L144): which … | (a) keeps the architecture's paths; `nv-stxctl` profiles name the endpoint and therefore the … | M0 with SEAM-23 | closed in draft |
+| OD-MGT-32 | Envelope of the "capability-checked frames" that carry node operations and `/dev/v1` actions over the card channel (PDE §4 L78) | (a) | M0 with SEAM-23 | closed in draft |
+| OD-MGT-33 | Transition graph of the per-card rollout states (`desired`, `downloading`, `verified/staged`, `installing`, `waiting`, `active`, `failed` … | (a) | M0 with SEAM-23 | closed in draft |
 | OD-MGT-34 | Final names of the writer-lock routes and header (`/v1/namespaces/{id}/writer-locks`, `x-nv-stx-lock-token` are stated as proposed nv-stx extensions … | (a) | M0 with SEAM-06, SEAM-07 | open |
 | OD-MGT-35 | Ordering of the admin-domain `Operation` record (family `0x0A`) with a namespace-scoped mutation answered 202 | (a) two-step, as §3.7 (no new record family); (b) if SEAM-03 prefers one transaction | M0 with SEAM-03 | open |
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (c) as §3.20: a cluster read-only recovery-status route, not an alias (the drift check forbids aliases, COV §1 L27) | M0 with SEAM-24 | open |
@@ -1126,19 +1126,19 @@ Source: [SEAM-20 §12](SEAM-20-errors-retries.md#12-open-decisions). Skill: `nv-
 |---|---|---|---|---|
 | OD-ERR-01 | Dependency direction between `nv-stx-types` and `nv-stx-errors`: SEAM-01 says `nv-stx-errors` has no internal deps and the L0 edge is … | Closed (1 November 2026, WP-M0-07): (a), matching SEAM-01; `nv-stx-types` depends on `nv-stx-errors` (`seams-consumed = ["SEAM-20"]`) | M0 | closed in draft |
 | OD-ERR-02 | Registry fragment format and names. Before the 31 October 2026 cross-seam audit the neighbours proposed: SEAM-03 `md.toml`; SEAM-05 … | Closed (1 November 2026, WP-M0-07): (a); `err.v1.toml` and `kinds.v1.toml` exist and the `errors-registry` generator validates every fragment … | M0 | closed in draft |
-| OD-ERR-03 | Management error document format | (a) | M0 with SEAM-17 | open |
-| OD-ERR-04 | HTTP status for validation failures and revision conflicts | 422 `validation_failed`, 412 `revision_conflict` (`If-Match`), 409 for state conflicts | M0 with SEAM-17 | open |
+| OD-ERR-03 | Management error document format | (a) | M0 with SEAM-17 | closed in draft |
+| OD-ERR-04 | HTTP status for validation failures and revision conflicts | 422 `validation_failed`, 412 `revision_conflict` (`If-Match`), 409 for state conflicts | M0 with SEAM-17 | closed in draft |
 | OD-ERR-05 | S3 status for a missing selected provider or failed provider (SEAM-05 left 500/503 open) | `503 ServiceUnavailable`, no `Retry-After` unless the provider is restarting | M0 with SEAM-07 | open |
-| OD-ERR-06 | Idempotency retention and node-journal capacity | 24 h default, configurable 1 h-7 d; node journal 1,024 records or 1 MiB inside SEAM-19's 4 MiB journal share; inline replay bodies ≤ 1 KiB | M0, measured in DEV-0 | open |
+| OD-ERR-06 | Idempotency retention and node-journal capacity | 24 h default, configurable 1 h-7 d; node journal 1,024 records or 1 MiB inside SEAM-19's 4 MiB journal share; inline replay bodies ≤ 1 KiB | M0, measured in DEV-0 | closed in draft |
 | OD-ERR-07 | Deadline type in `NormalizedOperation` (an earlier SEAM-07 draft used absolute `UnixMillis`) | Decided (a), applied in SEAM-07: `NormalizedOperation` tag 14 is a process-local `Deadline`; `budget_ms` across processes | Decided 31 Oct 2026 | closed in draft |
 | OD-ERR-08 | How negative tests read the rejecting guard | (a); no new response headers | M0 with SEAM-01/SEAM-18 | open |
 | OD-ERR-09 | Retry budget parameters | 10 %/10, configurable per profile | DEV-1 measurement | open |
 | OD-ERR-10 | Default `Retry-After` for `SlowDown` and lock conflicts | ADM supplies the value per SEAM-21 §3.11 (rate deficit, clamped 1..30 s, ±20 % jitter); 1 s only … | M0 with SEAM-21/SEAM-06 | open |
-| OD-ERR-11 | Kind for feature state `disabled` | `unsupported_feature` with `ERR_FEATURE_DISABLED` | M0 with SEAM-17 | open |
+| OD-ERR-11 | Kind for feature state `disabled` | `unsupported_feature` with `ERR_FEATURE_DISABLED` | M0 with SEAM-17 | closed in draft |
 | OD-ERR-12 | Audit reserve full (shared with OD-S3-16 and SEAM-18) | `resource_exhausted` → 503 for audited mutations, reads and recovery continue | M0 with SEAM-07/SEAM-18 | open |
 | OD-ERR-13 | Response to `CompleteMultipartUpload` retried after it completed | Return the stored result for the idempotency window, subject to the SEAM-07 client matrix | M0 with SEAM-05/SEAM-07 | open |
 | OD-ERR-14 | Whether plugin-declared codes may appear on the S3 wire | Never on S3; own-scope management and job results only | M0 with SEAM-16 | open |
-| OD-ERR-15 | nv-stxctl exit-code scheme | Custom table, stable from M1 | M0 with SEAM-17 | open |
+| OD-ERR-15 | nv-stxctl exit-code scheme | Custom table, stable from M1 | M0 with SEAM-17 | closed in draft |
 | OD-ERR-16 | Idempotency-record timestamps for cluster scope | TSO physical time if the pinned client exposes it (qualify in M0); never node wall clock | M0 with SEAM-03 | open |
 | OD-ERR-17 | Behaviour when a feature in state `implemented-unqualified` is invoked outside development mode. COV §3 L75 defines the state; MVP §6 L395 requires … | (a) for production profiles, (b) inside development mode only | M0 with SEAM-17 | open |
 | OD-ERR-18 | Management `code` for metadata quorum loss behind a configured function. ADMIN §1.1 L42 says configured functions with failed/missing dependencies … | (b) on management routes; S3 (503) and internal wires keep kind `quorum_unavailable`; §3.21's … | M0 with SEAM-17 | open |
