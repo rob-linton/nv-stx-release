@@ -154,8 +154,28 @@ pub fn validate(r: &Registry) -> Vec<String> {
                 k.name, k.state
             ));
         }
+        // rendered into a `///` comment of the generated file: one printable line, so it cannot end the comment
+        if !doc_safe(&k.semantics) {
+            e.push(format!(
+                "CT-DM-26: {}: semantics is not one printable line (control character, or `*/`)",
+                k.name
+            ));
+        }
+    }
+    // the seam version is rendered into the generated header the same way
+    if !doc_safe(&r.seam_version) {
+        e.push(format!(
+            "CT-DM-26: {SOURCE}: x-nv-stx-seam-version is not one printable line"
+        ));
     }
     e
+}
+
+/// Text that is safe to render inside a generated `///` line comment: no control character (a newline would start a
+/// line of code) and no `*/`. A `#173` retro-gate hardening: the input is committed data, but the generator must not
+/// trust it to stay comment text.
+fn doc_safe(s: &str) -> bool {
+    !s.chars().any(char::is_control) && !s.contains("*/")
 }
 
 /// The kind marker name of an ID type (`TenantId` → `TenantKind`).
@@ -316,6 +336,20 @@ mod tests {
             !errs(&unknown_field).is_empty(),
             "unknown fields are refused"
         );
+        // #173 retro gate: text rendered into a `///` comment must stay one printable line
+        let newline = GOOD.replace(
+            "\"semantics\":\"EXT\"",
+            "\"semantics\":\"EXT\\npub fn injected() {}\"",
+        );
+        assert!(errs(&newline).contains("semantics is not one printable line"));
+        let close = GOOD.replace("\"semantics\":\"EXT\"", "\"semantics\":\"EXT */\"");
+        assert!(errs(&close).contains("semantics is not one printable line"));
+        // paired positive: ordinary owner text with spaces, commas and parentheses is accepted
+        let ok = GOOD.replace(
+            "\"semantics\":\"EXT\"",
+            "\"semantics\":\"EXT (SEAM-16 §3.3), with DM\"",
+        );
+        assert!(errs(&ok).is_empty(), "{}", errs(&ok));
     }
 
     /// CT-DM-26: overlapping blocks are refused.

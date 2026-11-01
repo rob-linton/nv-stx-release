@@ -1,7 +1,8 @@
 //! Trusted-time value types (SEAM-06 §3.15.4, 0.2): `UnixMillis`, `TimeQuality`, `TimeEvidenceId`, `QualifiedNow`
 //! and `TimeUnavailable`, with their DM-CBE encodings (SEAM-02 §3.16).
 //!
-//! Pure values: nothing here reads a clock (SEAM-06 INV-LK-31, INV-LK-32). The evaluator that produces a
+//! Pure values: nothing here reads a clock (SEAM-06 INV-LK-31, INV-LK-32). The `MonotonicClock` trait (§3.15.4
+//! sketch) is declared here and implemented by the binary that owns the clock. The evaluator that produces a
 //! `QualifiedNow` and the `TrustedTime` trait land with WP-M0-18's evaluator work.
 
 use core::num::NonZeroU64;
@@ -274,10 +275,45 @@ pub enum BlockReason {
     Discontinuity,
 }
 
+/// Observer-local elapsed time (SEAM-06 §3.15.4 sketch, §3.11): `CLOCK_BOOTTIME` in nanoseconds, which keeps counting
+/// across suspend and never moves backwards. The only clock `nv-stx-locks` reads besides `TrustedTime`-qualified
+/// time (§3.2): the crate itself reads no clock, so the implementation lives in the binary that owns the clock.
+// SEAM-06 INV-LK-36: orphan detection compares an unchanged `heartbeat_seq` over this observer-local elapsed time and
+// never compares wall clocks across nodes; a value is meaningful only against another value from the same observer
+pub trait MonotonicClock: Send + Sync {
+    /// Nanoseconds of `CLOCK_BOOTTIME` on this node.
+    fn boottime_ns(&self) -> u64;
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// A fixed-step fake: the trait is object-safe and usable behind `&dyn` and `Arc<dyn>` across threads, which is how
+    /// the sweeper (INV-LK-36) will hold it.
+    struct Stepping(std::sync::atomic::AtomicU64);
+    impl MonotonicClock for Stepping {
+        fn boottime_ns(&self) -> u64 {
+            self.0
+                .fetch_add(1_000, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn monotonic_clock_is_object_safe_send_sync_and_elapsed_is_observer_local() {
+        fn elapsed(c: &dyn MonotonicClock, since: u64) -> u64 {
+            c.boottime_ns().saturating_sub(since)
+        }
+        let c: std::sync::Arc<dyn MonotonicClock> = std::sync::Arc::new(Stepping(5_000.into()));
+        let t0 = c.boottime_ns();
+        let c2 = std::sync::Arc::clone(&c);
+        let t1 = std::thread::spawn(move || c2.boottime_ns()).join().unwrap();
+        assert!(t1 > t0, "readings from one observer never go backwards");
+        assert_eq!(elapsed(c.as_ref(), t1), 1_000);
+        // a reading from another observer's clock is not comparable: elapsed never goes negative, it saturates at 0
+        assert_eq!(elapsed(c.as_ref(), u64::MAX), 0);
+    }
 
     const NODE: [u8; 16] = [
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
