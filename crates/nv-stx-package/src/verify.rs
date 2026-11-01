@@ -693,7 +693,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     m.validate_schema()
         .and_then(|()| m.validate_references())
         .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
-    // SEAM-16 0.9 §3.6 V3, run inside this step: a plugin's or provider's `privileges` and `extension` against
+    // V3 of SEAM-16 0.9 §3.6, run inside this step: a plugin's or provider's `privileges` and `extension` against
     // schemas/records/ext-package-manifest.v1.schema.json, then the two registry checks v1 can decide
     let extension = if matches!(
         m.artifact_kind,
