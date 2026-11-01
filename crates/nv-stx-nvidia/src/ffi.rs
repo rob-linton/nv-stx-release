@@ -39,7 +39,9 @@ fn check(raw: i32, d: &nvstx_error_detail_t) -> Result<(), CallError> {
         .message
         .iter()
         .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
+        // `c_char` is i8 on x86_64 and u8 on aarch64: a byte reinterpretation, not an `as` cast, so the conversion
+        // is the same on both and clippy's `unnecessary_cast` cannot fire on either target.
+        .map(|c| u8::from_ne_bytes(c.to_ne_bytes()))
         .collect();
     Err(CallError {
         status,
