@@ -479,7 +479,7 @@ mod tests {
             ))
         );
         let dev_lib = lib(NodeMode::Development, 7).unwrap();
-        assert_eq!(dev_lib.build_info().seam_version, "0.2");
+        assert_eq!(dev_lib.build_info().seam_version, "0.3");
         // Vendor pins must match the admitted manifest.
         assert_eq!(
             lib(NodeMode::Development, 8).err(),
