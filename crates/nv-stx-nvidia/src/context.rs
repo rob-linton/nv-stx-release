@@ -62,7 +62,8 @@ fn c_string(bytes: &[core::ffi::c_char]) -> String {
     let v: Vec<u8> = bytes
         .iter()
         .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
+        // Portable across `c_char` = i8 (x86_64) and u8 (aarch64); see ffi::check.
+        .map(|c| u8::from_ne_bytes(c.to_ne_bytes()))
         .collect();
     String::from_utf8_lossy(&v).into_owned()
 }
@@ -459,6 +460,17 @@ mod tests {
     use super::*;
     use crate::ffi::mock;
     use core::sync::atomic::Ordering;
+
+    // The byte conversion is the same whether `c_char` is i8 (x86_64) or u8 (aarch64): a high-bit UTF-8 byte keeps its
+    // value, and the string stops at the first NUL.
+    #[test]
+    fn c_string_keeps_high_bytes_and_stops_at_nul() {
+        let raw: Vec<core::ffi::c_char> = [b'A', 0xC3, 0xA9, 0, b'B']
+            .iter()
+            .map(|b| core::ffi::c_char::from_ne_bytes(b.to_ne_bytes()))
+            .collect();
+        assert_eq!(c_string(&raw), "A\u{e9}");
+    }
 
     fn lib(mode: NodeMode, pins: u8) -> Result<Arc<ShimLibrary>, NativeError> {
         ShimLibrary::from_handle(
