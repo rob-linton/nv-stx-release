@@ -3,14 +3,16 @@
 //! Contract: `PLANS/architecture/seams/SEAM-20-errors-retries.md`. L0 leaf with no internal dependencies
 //! (SEAM-01 §3.3; OD-ERR-01 (a)); no I/O, no async runtime. Implemented so far (WP-M0-07 slice 1): the error model
 //! of §3.2-§3.8 (`ErrorKind`, `ErrorCode`, `RetryClass`, `Effect`, `NvStxError`), `ReconcileRef` (§3.17) and the
-//! registry generated from `schemas/errors/` (OD-ERR-02 (a)). Detail, retry decision, backoff, deadlines,
-//! idempotency, partial outcomes and the surface mappings arrive with the following WP-M0-07 slices.
+//! registry generated from `schemas/errors/` (OD-ERR-02 (a)), and the nv-stxctl exit-code mapping
+//! `map::cli` (§3.26). Detail, retry decision, backoff, deadlines, idempotency, partial outcomes and the other
+//! surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
 mod code;
 mod effect;
 mod error;
 mod generated;
+pub mod map;
 mod reconcile;
 pub mod registry;
 mod retry;

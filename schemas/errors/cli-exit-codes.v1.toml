@@ -1,0 +1,45 @@
+x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-20 §3.26: nv-stxctl process exit codes (OD-ERR-15, closed: the custom table). Machine form of the §3.26
+# table, implemented by `nv_stx_errors::map::cli::exit_code(kind, effect)`. Not a registry fragment: it has no
+# `domain`, so `cargo xtask codegen` (generator `errors-registry`) skips it.
+#
+# Resolution order for an error (kind, effect):
+#   1. a row with `any_kind = true` and that `effect` (effect = partial -> 15, whatever the kind);
+#   2. a `no_exit` entry: (cancelled, committed) has no exit. The work completed and the error renderer has no
+#      success branch (INV-ERR-01), so the CLI renders the committed outcome itself, never a bare 0;
+#   3. a row whose `effect_kinds` holds the kind, with that `effect`;
+#   4. a kind that appears in some row's `effect_kinds`, with an effect no row names for it (outside what
+#      kinds.v1.toml allows): `undeclared_effect_exit` (reconcile first; never a success);
+#   5. the row whose `kinds` holds the kind.
+# Rows 12 and 13 follow kinds.v1.toml, the machine form of §3.3 (owner ruling, 1 Nov 2026): deadline_exceeded
+# allows none or unknown, cancelled none or committed, transport_failure none only. The §3.26 text catches up in
+# SEAM-20 0.5. A missing response to a mutation is observed by the client and rendered as outcome_unknown (12).
+# Exit codes are append-only and never renumbered (§5). 0 and 17 are not error exits: no kind maps to them.
+
+undeclared_effect_exit = 12
+
+exit = [
+  { code = 0, meaning = "Completed successfully (a `202` is not completion)", kinds = [] },
+  { code = 1, meaning = "Internal or unexpected error", kinds = ["internal"] },
+  { code = 2, meaning = "Usage or request invalid", kinds = ["invalid_argument", "validation_failed", "limit_exceeded", "payload_invalid", "protocol_violation", "misdirected"] },
+  { code = 3, meaning = "Not authenticated", kinds = ["unauthenticated"] },
+  { code = 4, meaning = "Permission denied", kinds = ["permission_denied"] },
+  { code = 5, meaning = "Not found", kinds = ["not_found"] },
+  { code = 6, meaning = "Conflict", kinds = ["already_exists", "revision_conflict", "precondition_required", "state_conflict", "lock_conflict", "idempotency_conflict", "retention_protected", "fenced", "stale_generation"] },
+  { code = 7, meaning = "Limit, quota or capacity", kinds = ["quota_exceeded", "parent_limit_exceeded", "insufficient_capacity"] },
+  { code = 8, meaning = "Gate decision", kinds = ["gate_rejected", "gate_indeterminate", "not_released"] },
+  { code = 9, meaning = "Not supported or not installed", kinds = ["unsupported_feature", "feature_not_installed", "plugin_missing", "runtime_abi_incompatible"] },
+  { code = 10, meaning = "Unavailable, retry later", kinds = ["provider_unavailable", "dependency_unavailable", "authority_unavailable", "quorum_unavailable", "key_unavailable", "freshness_unavailable", "device_lost", "not_ready"] },
+  { code = 11, meaning = "Overloaded or exhausted", kinds = ["overloaded", "resource_exhausted"] },
+  { code = 12, meaning = "Outcome unknown: reconcile before retrying (also: no response received for a mutation)", kinds = ["outcome_unknown"], effect = "unknown", effect_kinds = ["deadline_exceeded"] },
+  { code = 13, meaning = "Deadline, cancellation or transport failure with nothing done", kinds = [], effect = "none", effect_kinds = ["deadline_exceeded", "transport_failure", "cancelled"] },
+  { code = 14, meaning = "Integrity failure", kinds = ["integrity_failure"] },
+  { code = 15, meaning = "Partially succeeded", kinds = [], effect = "partial", any_kind = true },
+  { code = 17, meaning = "Accepted, not complete (`--no-wait`, or `--wait` timed out)", kinds = [] },
+]
+
+no_exit = [
+  { kind = "cancelled", effect = "committed", render = "committed outcome" },
+]
