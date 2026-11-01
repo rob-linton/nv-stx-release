@@ -19,6 +19,9 @@ pub mod outbox;
 pub mod token;
 pub mod value;
 
+// The nv-stx-lb metadata adapter messages of SEAM-03 §3.16 (WP-M0-11 task 7).
+pub mod lb_adapter;
+
 pub use error::MdCodecError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-03-metadata-store.md`).
