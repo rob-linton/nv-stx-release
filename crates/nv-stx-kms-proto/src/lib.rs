@@ -11,8 +11,9 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
 
 pub mod admin;
 pub mod keyref;
+pub mod lease_types;
 pub mod registry;

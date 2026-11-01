@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -99,28 +99,37 @@ session, no lease, no DEK, no envelope, no key-cache entry and no nv-stx-kms dep
 crates/nv-stx-kms-proto/          # L1, #![forbid(unsafe_code)], portable (SEAM-01 §3.2)
   Cargo.toml                      # [package.metadata.nv-stx] seams-owned = ["SEAM-15"]
                                   #   seams-consumed = ["SEAM-02", "SEAM-20"]
-  src/lib.rs                      # pub const SEAM_VERSION: &str = "0.1";
+  src/lib.rs                      # pub const SEAM_VERSION: &str = "0.2";
   src/frame.rs                    # nvkms/1 header codec (§3.12.3)
   src/messages.rs                 # prost types generated from schemas/rpc/kms/v1/*.proto
   src/registry.rs                 # KeyPurpose, ReleaseMode, WrapAlg, KeyOps, KeyStatus, SigAlg, feature bits
-  src/keyref.rs                   # KeyRef v1 canonical bytes (§3.3)
+  src/keyref.rs                   # KeyRef v1 canonical bytes (§3.3); KeyDomain, KeyVersion
+  src/lease_types.rs              # lease-path value types both sides need: KeySelector (§3.9), AuthorityStamp
+                                  #   (§3.11), KeyTransportReport and its enums and HopProtection (§3.19)
   src/wrap_context.rs             # WrapContext v1 canonical bytes (§3.7.2)
   src/envelope.rs                 # parse/validate KEY_CONTEXT and WRAPPED_DEK values (bytes from SEAM-04)
   src/session.rs                  # sans-I/O session state machine (client and server halves)
 crates/nv-stx-kms-client/         # L2, portable; unsafe policy: see OD-KEY-07
   Cargo.toml                      # seams-owned = ["SEAM-15"]
                                   #   seams-consumed = ["SEAM-02","SEAM-06","SEAM-13","SEAM-18","SEAM-20"]
-  src/lib.rs                      # pub const SEAM_VERSION: &str = "0.1";
-  src/provider.rs                 # KeyProvider trait, KeyProviderHandle, public types (§3.9)
+  src/lib.rs                      # pub const SEAM_VERSION: &str = "0.2";
+  src/provider.rs                 # KeyProvider trait, KeyProviderHandle, public types (§3.9); re-exports
+                                  #   KeySelector, KeyDomain, KeyVersion from the proto
   src/client.rs                   # KmsClient: sessions per (authority member, scope), request routing
   src/tls.rs                      # rustls config builder for the admitted transport profile (§3.12.2)
   src/lease.rs                    # lease manager and state machine (§3.11)
   src/cache.rs                    # worker key cache (§3.16)
   src/secret.rs                   # secret containers, zeroization, locked arena (OD-KEY-07)
   src/wrap.rs                     # local wrap/unwrap (§3.7.3), MAC, fingerprint, seal/open
-  src/report.rs                   # readiness, KeyTransportReport (§3.19)
+  src/report.rs                   # readiness; produces KeyTransportReport (§3.19) from the TLS session
   src/testing.rs                  # #[cfg(feature = "test-provider")] TestKeyProvider; never in release builds
 ```
+
+[PROPOSED] Value types that SEAM-22 records or decides over (`KeyRef`, `KeyDomain`, `KeyVersion`, `KeySelector`,
+`AuthorityStamp`, `KeyTransportReport` in `SessionFacts`, `LeaseProposal` and `LeaseRecord`) live in
+`nv-stx-kms-proto`, because the KMS links the proto and not the client (SEAM-01 §3.6: the `nv-stx-kms` dependency
+set names `kms-core` and `kms-proto`, never `kms-client`). The client re-exports them; it does not define its own
+copies.
 
 [PROPOSED] Enforcement points carry `// SEAM-15 INV-KEY-NN: <reason>` comments, for example in
 `crates/nv-stx-kernel/src/keys.rs`, `crates/nv-stx-object-io` (raw-path guard), `services/nv-stx-kms/src/handlers/`
@@ -452,7 +461,9 @@ acquisition/renewal, wrapping/unwrapping and permitted provider operations (ADMI
 between this client trait and the KMS-internal custody adapter trait is OD-KEY-01.
 
 ```rust
-// crates/nv-stx-kms-client/src/provider.rs   (SEAM-15 v0.1; dyn-compatible future form per SEAM-01)
+// crates/nv-stx-kms-client/src/provider.rs   (SEAM-15 v0.2; dyn-compatible future form per SEAM-01)
+// KeyDomain, KeyRef, KeyVersion and KeySelector are defined in nv-stx-kms-proto (keyref.rs, lease_types.rs; §3.1)
+// and re-exported here.
 pub struct KeyDomain {
     pub scope: NamespaceScope,                    // SEAM-02
     pub security_domain: Option<SecurityDomainId>,
@@ -598,7 +609,7 @@ revocation (ADMIN §9.4 L316). Key issuance/renewal needs a current quorum-autho
 | `renew_after_ms` | u32 | ms | server-jittered (§3.11.3) |
 | `confirm_within_ms` | u32 | ms | 0 = no confirmation requirement (revocation class `standard`) |
 | `max_wraps` | u32 | count | 0 = unbounded (deterministic wrap); else the `aes256-gcm-wrap-v1` limit for this lease |
-| `stamp` | `AuthorityStamp {term u64, commit_index u64, member_id[16]}` | - | the quorum decision the grant was issued under |
+| `stamp` | `AuthorityStamp {term u64, commit_index u64, member_id[16]}` | - | the quorum decision the grant was issued under; `member_id` is the SEAM-02 `KmsMemberId` (`km`, 0x0070) of the deciding member; stamps order lexicographically on (`term`, `commit_index`, `member_id` bytes) [PROPOSED] |
 | `policy_generation` | `KeyPolicyGeneration` (SEAM-02 §3.8; u64 on the wire) | - | key-policy generation for (ns, domain, purpose) |
 | `revocation_seq` | u64 | - | authority-wide revocation sequence at issue |
 | `version_state` | enum | - | `Active` or `DecryptOnly` |
@@ -1058,6 +1069,29 @@ pub struct KeyTransportReport {
 
 These reports flow to the agent's status and the `keys` API/CLI (SEAM-17) and to reliable telemetry (SEAM-18).
 Device-evidence algorithms come from SEAM-13 and are never merged into this report.
+
+[PROPOSED] A report records what was negotiated, so it can describe a session that does not meet a profile; whether
+the session is acceptable is a separate check. The type lives in `nv-stx-kms-proto` (`lease_types.rs`, §3.1), its
+fields are private, and it is built only through a constructor that refuses a dishonest or inconsistent report:
+
+1. `profile` is a registered transport profile (§3.12.2) and `custody` is one of the four custody profiles above at
+   version 1; anything else is refused before use (INV-KEY-25). `kms-custody-colocated-production` (SEAM-02 §3.12,
+   reserved) is refused as not implemented.
+2. `development_boundary` is true exactly when `custody` is `kms-custody-colocated-dev` (INV-KEY-39).
+3. `kx_class` is `HybridPq` exactly when `kx_group` is a registered hybrid group (today only `X25519MLKEM768`,
+   0x11EC) (INV-KEY-20).
+4. Under `hybrid-kms@1` and `legacy-classical-only@1`, `auth_class` is `Classical` (INV-KEY-20: hybrid transport
+   is never labelled PQ-authenticated).
+5. `fresh_kx_on_resumption` is set only when `resumed` is set.
+6. Each `HopProtection { hop, protection_profile }` (the `downstream_hops` entries of `ProviderCapabilities`,
+   §3.12) has a non-empty hop label without control characters.
+
+Acceptance is `KeyTransportReport::meets_profile(required)`. The report's profile equals `required`; `required`
+has wire pins in this build (`hybrid-kms@1` only; an M2 or explicitly selected profile is refused, never relaxed);
+`tls_version`, `cipher_suite` and `kx_group` equal the pins (INV-KEY-15); `kx_class` is `HybridPq`; and `resumed`
+implies `fresh_kx_on_resumption` (INV-KEY-16). A refusal maps to `TRANSPORT_PROFILE_MISMATCH` (SEAM-22 §3.10
+row 1). The canonical encoding that SEAM-22 `LeaseRecord.transport_digest` hashes is not yet defined; it is a
+SEAM-15 addition due before `decide_lease` is implemented.
 
 ### 3.20 nv-stx-lb configured ingress key purposes
 
@@ -1620,3 +1654,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: cross-seam adjudication: §3.13 row 3 now checks the SEAM-22 §3.8 key-domain state and admits restore-scoped `backup-wrap` `UNWRAP` (`BackupWorker`) and `metadata-value` `OPEN` (`Storage`) staging leases in `Restoring` (`Staging`) after target admission, bound by the KMS to the domain's `restore_id` with no new wire field, and refuses all leases while `Promoting`; §6 row 5 meaning extended; CT-KEY-45 appended; §11 SEAM-22 and SEAM-24 rows updated; no ID renumbered |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; wording only for operator decision, 31 October 2026 (D15), which splits the MVP §6 key-layout row into a mandatory record directory keyed by record ID and an optional CP-009 fingerprint index (MVP §6 L477 now reads "Record directory and optional fingerprint index", same line): §2 TiKV/PD row says `key_ref` sits in the record directory and the [ARCH] citation reads "record directory carries a key reference", and the §14 source-trace row reads "Record directory carries a key reference"; MVP §6 L477 citation unchanged; version kept at 0.1 (pre-freeze draft); no contract, INV, CT or OD change, no ID renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA AES-GCM qualification, the §9 fsp01 heading and the OD-KEY-22 qualification target name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39), and the §9 key-cache benchmark note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); OD-KEY-22's default is otherwise unchanged; version unchanged (editorial, no contract change) |
+| 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease`). §3.1: the lease-path value types SEAM-22 records or decides over (`KeySelector`, `AuthorityStamp`, `KeyTransportReport` with `TransportKind`, `KxClass`, `AuthClass` and `HopProtection`) move from the client's `provider.rs`/`report.rs` to the new `nv-stx-kms-proto/src/lease_types.rs`, because `nv-stx-kms-core` needs them and the KMS links the proto, not the client (SEAM-01 §3.6); the client re-exports them. The client `provider.rs` sketch notes the proto home of `KeyDomain`, `KeyRef`, `KeyVersion`, `KeySelector`. §3.11: `AuthorityStamp.member_id` is the SEAM-02 `KmsMemberId` and stamps order lexicographically on (`term`, `commit_index`, `member_id`). §3.19 [PROPOSED]: the report is construct-validated (labelling rules 1-6 under INV-KEY-20, -25, -39) and acceptance is a separate `meets_profile` check (INV-KEY-15, -16) mapping to `TRANSPORT_PROFILE_MISMATCH`; the canonical encoding behind SEAM-22 `transport_digest` is recorded as still to be defined. No wire, record or ID change; no INV, CT or OD added or renumbered |
