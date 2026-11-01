@@ -7,10 +7,10 @@
 #   python3 -I tools/fixture-ref/nvx.py check schemas/formats/fixtures/artifact
 # A fixture rewritten together with its codec is rejected unless the SEAM-19 document version changes too (F24).
 # The fixture keys are derived from public seed strings: they are test data, never trusted outside a `fixture` policy.
-import base64, hashlib, json, os, re, struct, sys
+import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "4"
+REFERENCE_VERSION = "5"
 SEAM_VERSION = "0.11"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -83,10 +83,101 @@ FIXTURE_REPO = "https://nv-stx.invalid/fixture/source.git"
 FIXTURE_BUILDER = "fixture-builder"
 
 
+# ---------------------------------------------------------------- SEAM-16 V10 and V12 (step 8, plugin/provider)
+# Written from SEAM-16 0.5 §3.4.2 (the `extension` table, the `privileges` projection, the class table) and §3.6 (V10,
+# V12 rows), and SEAM-20 §3.10 and §3.24, never from nv-stx-package's extension.rs (the code under test).
+EXT_CLASS_TABLE = {  # SEAM-16 §3.4.2 "`extension.class` and the core classification"
+    ("bucket-plugin", None): ("plugin", "processing-worker"),
+    ("product-service", "general"): ("provider", "product-service-provider"),
+    ("product-service", "management-handler"): ("provider", "product-service-provider"),
+    ("product-service", "authentication-provider"): ("provider", "auth-provider"),
+    ("product-service", "integration-adapter"): ("provider", "integration-adapter"),
+    ("data-path-provider", None): ("provider", "data-path-provider"),
+}
+PLUGIN_ERROR_KINDS = ("invalid_argument", "validation_failed", "limit_exceeded", "not_found", "state_conflict",
+                      "dependency_unavailable", "overloaded", "deadline_exceeded", "internal")  # SEAM-20 §3.24
+RETRY_CLASSES = ("no", "after_change", "backoff", "reselect", "refresh", "reconcile", "client_restart")  # SEAM-20 §3.10
+ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_.-]{1,63}")  # SEAM-16 §3.4.2 `errors[]` (matched whole: fullmatch)
+
+
+class Malformed(Exception):
+    """A V10 projection source that is not the §3.4.2 shape (the projection cannot be computed)."""
+
+
+def _names(ext, field, key):
+    """The string `key` of each object in the array `ext[field]`; an absent array projects to [] (§3.4.2)."""
+    if field not in ext: return []
+    arr = ext[field]
+    if not isinstance(arr, list): raise Malformed(f"extension.{field}: malformed")
+    out = []
+    for e in arr:
+        if not isinstance(e, dict) or not isinstance(e.get(key), str): raise Malformed(f"extension.{field}: malformed")
+        out.append(e[key])
+    return out
+
+
+def privileges_projection(ext):
+    """SEAM-16 0.4 §3.4.2: `privileges` computed from `extension`, lists canonical (code-point order, no duplicates)."""
+    caps = _names(ext, "capabilities", "name")
+    inv = ext.get("unsafe_inventory")
+    # an absent inventory, or one without a boolean forbid_unsafe, is refused, never read as "no exception"
+    if not isinstance(inv, dict) or not isinstance(inv.get("forbid_unsafe"), bool):
+        raise Malformed("extension.unsafe_inventory: malformed")
+    canon = lambda xs: sorted(set(xs))  # noqa: E731  (Python str order is code-point order)
+    return {"class": ext.get("class"), "capabilities": canon(caps),
+            "egress_profiles": canon(_names(ext, "egress", "destination_profile")),
+            "native_operations": canon(c[len("native.op:"):] for c in caps if c.startswith("native.op:")),
+            "unsafe_exception": not inv["forbid_unsafe"]}
+
+
+def v10_consistency(m):
+    """None, or why SEAM-16 §3.6 V10's consistency half refuses (subcode `manifest_inconsistent`)."""
+    ext = m.get("extension")
+    if not isinstance(ext, dict): return "a plugin or provider artifact has no extension object"
+    cls, psk = ext.get("class"), ext.get("product_service_kind")
+    if cls not in ("bucket-plugin", "product-service", "data-path-provider"): return "extension.class: unknown"
+    if (cls == "product-service") != ("product_service_kind" in ext): return "product_service_kind: required exactly for product-service"
+    want = EXT_CLASS_TABLE.get((cls, psk)) if psk is None or isinstance(psk, str) else None
+    if want is None: return "product_service_kind: unknown"
+    if (m["artifact_kind"], m["execution_class"]) != want: return "extension.class does not match artifact_kind/execution_class"
+    try:
+        proj = privileges_projection(ext)
+    except Malformed as e:
+        return str(e)
+    # compared as canonical JSON bytes: Python's True == 1 must not make `unsafe_exception: 1` equal to `true`
+    if not isinstance(m.get("privileges"), dict) or jcs(m["privileges"]) != jcs(proj):
+        return "privileges is not the canonical projection of extension (§3.4.2)"
+    return None
+
+
+def plain_text(s):
+    """SEAM-16 0.5 §3.4.2/§3.6 V12: at most 256 UTF-8 bytes, no Unicode Cc or Cf character, no `{` or `}`."""
+    return len(s.encode()) <= 256 and not any(unicodedata.category(c) in ("Cc", "Cf") or c in "{}" for c in s)
+
+
+def v12_errors(ext):
+    """None, or why SEAM-16 §3.6 V12 refuses the declared `errors[]` (subcode `error_declaration_invalid`)."""
+    if "errors" not in ext: return None
+    errs = ext["errors"]
+    if not isinstance(errs, list): return "errors: not an array"
+    seen = set()
+    for i, e in enumerate(errs):
+        if not isinstance(e, dict) or set(e) != {"code", "kind", "retry", "message"} \
+                or not all(isinstance(v, str) for v in e.values()):
+            return f"errors[{i}]: not a {{code, kind, retry, message}} object of strings"
+        if not ERROR_CODE_RE.fullmatch(e["code"]): return f"errors[{i}].code: syntax"
+        if e["code"] in seen: return f"errors[{i}].code: duplicate"
+        seen.add(e["code"])
+        if e["kind"] not in PLUGIN_ERROR_KINDS: return f"errors[{i}].kind: not a plugin kind"
+        if e["retry"] not in RETRY_CLASSES: return f"errors[{i}].retry: not a retry class"
+        if not plain_text(e["message"]): return f"errors[{i}].message: not plain text of at most 256 bytes"
+    return None
+
+
 class Reject(Exception):
     def __init__(self, code, step, msg):
         super().__init__(f"{code} (step {step}): {msg}")
-        self.code, self.step = code, step
+        self.code, self.step, self.msg = code, step, msg
 
 
 MAX_ZSTD_WINDOW = 1 << 23  # container spec §4: 8 MiB
@@ -613,9 +704,14 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
     for d in m["dependencies"]:
         if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
-    # ---- step 8 (reference subset): non-extension privileges and the staging budget
+    # ---- step 8 (reference subset). plugin/provider: SEAM-16 §3.6 V10's consistency half, then V12; V8, V9, V11 and
+    # V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). Others: privileges and the staging budget
     if m["artifact_kind"] in ("plugin", "provider"):
-        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8-V12 are not implemented by this reference")
+        why = v10_consistency(m)
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"manifest_inconsistent: {why}")
+        why = v12_errors(m["extension"])
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"error_declaration_invalid: {why}")
+        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this reference")
     if m["artifact_kind"] != "core" and any(u["unit"].endswith(".path") for u in m.get("units", [])):
         raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "a .path trigger unit is beyond this kind's ceiling (0.9, INV-DEP-49)")
     if m["privileges"] != {}: raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
@@ -1126,6 +1222,56 @@ def cases():
              elf_stub_dyn(["libc.so.6"], strtab_vaddr=0x7FFF0000), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)])):
         a = Art(ep=ep, record=build_record(ep)).build()
         add(name, desc, assemble(a[0]), runs, a[1])
+    # SEAM-16 V10 and V12 (step 8): a bucket plugin that passes both, then one defect per case. Every
+    # EXT_PACKAGE_REJECTED run names its §3.6 `subcode`, so a V10 failure reported as V12, or V12 reported first, is
+    # caught by ct_dep_11 (which refuses such a run without one)
+    def plugin(ext_edit=None, priv_edit=None, **patch):
+        ext = {"class": "bucket-plugin",
+               "capabilities": [{"name": "source.read", "version": "1", "reason": "read the candidate"},
+                                {"name": "native.op:sha256", "version": "1", "reason": "hash"}],
+               "egress": [{"destination_profile": "https-audit", "operations": ["post"], "max_bytes_per_invocation": 4096}],
+               "unsafe_inventory": {"forbid_unsafe": True, "unsafe_crates": [], "ffi": []},
+               "errors": [{"code": "dataset.missing", "kind": "validation_failed", "retry": "no", "message": "dataset-id is required"},
+                          {"code": "sink_down", "kind": "dependency_unavailable", "retry": "backoff", "message": "audit sink unavailable"}]}
+        priv = {"class": "bucket-plugin", "capabilities": ["native.op:sha256", "source.read"],
+                "egress_profiles": ["https-audit"], "native_operations": ["sha256"], "unsafe_exception": False}
+        if ext_edit: ext_edit(ext)
+        if priv_edit: priv_edit(priv)
+        p = {"artifact_kind": "plugin", "execution_class": "processing-worker", "extension": ext, "privileges": priv,
+             "entrypoints": lambda eps: [dict(e, kind="worker") for e in eps]}
+        p.update(patch)
+        return Art(manifest_patch=p).build()
+    def ext_rejected(subcode): return [dict(dev, expect="EXT_PACKAGE_REJECTED", step=8, subcode=subcode)]
+    V10, V12 = ext_rejected("manifest_inconsistent"), ext_rejected("error_declaration_invalid")
+    def first_error(**kv): return lambda e: e["errors"][0].update(kv)
+    for name, desc, a, runs in (
+            ("plugin-v10-v12-pass", "a bucket plugin whose V10 consistency and V12 declarations pass; V8, V9 and V11 are not"
+             " implemented, so step 8 still refuses (REFERENCE_UNSUPPORTED)", plugin(),
+             [dict(dev, expect="REFERENCE_UNSUPPORTED", step=8)]),
+            ("plugin-no-extension", "a plugin artifact without an extension object", plugin(extension=DEL), V10),
+            ("plugin-class-mismatch", "a provider whose extension.class is bucket-plugin",
+             plugin(artifact_kind="provider", execution_class="data-path-provider"), V10),
+            ("plugin-privileges-not-projection", "a capability requested in privileges only",
+             plugin(priv_edit=lambda p: p.update(capabilities=["native.op:sha256", "source.read", "source.write"])), V10),
+            ("plugin-privileges-not-canonical", "privileges lists out of code-point order",
+             plugin(priv_edit=lambda p: p.update(capabilities=["source.read", "native.op:sha256"])), V10),
+            ("plugin-no-unsafe-inventory", "an extension without unsafe_inventory (refused, not read as no exception)",
+             plugin(ext_edit=lambda e: e.pop("unsafe_inventory")), V10),
+            ("plugin-unsafe-exception-as-integer", "privileges.unsafe_exception 0 instead of false",
+             plugin(priv_edit=lambda p: p.update(unsafe_exception=0)), V10),
+            ("plugin-error-code-syntax", "an error code with an upper-case letter", plugin(ext_edit=first_error(code="Dataset.missing")), V12),
+            ("plugin-error-code-duplicate", "two declarations of one code",
+             plugin(ext_edit=lambda e: e["errors"][1].update(code="dataset.missing")), V12),
+            ("plugin-error-kind-kernel-only", "a kernel-only kind (fenced)", plugin(ext_edit=first_error(kind="fenced")), V12),
+            ("plugin-error-retry-unknown", "a retry class SEAM-20 §3.10 does not define", plugin(ext_edit=first_error(retry="always")), V12),
+            ("plugin-error-message-format-char", "a zero-width space (U+200B, Cf) in a message",
+             plugin(ext_edit=first_error(message="dataset-id​ is required")), V12),
+            ("plugin-error-message-placeholder", "a {param} placeholder in a message",
+             plugin(ext_edit=first_error(message="dataset {id} is required")), V12),
+            ("plugin-error-message-too-long", "a 257-byte message", plugin(ext_edit=first_error(message="x" * 257)), V12),
+            ("plugin-v10-and-v12-fail", "both checks fail: V10 is reported (the §3.6 order)",
+             plugin(ext_edit=first_error(kind="fenced"), priv_edit=lambda p: p.update(egress_profiles=[])), V10)):
+        add(name, desc, assemble(a[0]), runs, a[1])
     return out
 
 
@@ -1146,7 +1292,7 @@ def run_case(blob, run, d):
     try:
         return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"))
     except Reject as e:
-        return {"expect": e.code, "step": e.step, "detail": str(e)}
+        return {"expect": e.code, "step": e.step, "detail": str(e), "message": e.msg}
 
 
 def generate(d):
@@ -1161,6 +1307,8 @@ def generate(d):
         meta = {"schema": "nv-stx.fixture.nvx-expect.v1", "reference": f"tools/fixture-ref/nvx.py v{REFERENCE_VERSION}",
                 "seam": "SEAM-19", "seam_version": SEAM_VERSION, "description": desc,
                 "runs": [{k: v for k, v in r.items() if v is not None} for r in runs]}
+        if name.startswith("plugin-"):  # V12's Cf rule reads Python's Unicode tables: pin the version they came from
+            meta["unidata_version"] = unicodedata.unidata_version
         with open(os.path.join(d, name + ".expect.json"), "wb") as f: f.write(jcs(meta) + b"\n")
     print(f"wrote {len(cases())} cases and {len(policies())} policies to {d}")
 
@@ -1182,12 +1330,20 @@ def check(d):
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()
         with open(os.path.join(d, name + ".expect.json"), "rb") as f: meta = ijson_loads(f.read())
+        if meta.get("unidata_version", unicodedata.unidata_version) != unicodedata.unidata_version:
+            fails.append(f"{name}: generated with Unicode {meta['unidata_version']}, this Python has "
+                         f"{unicodedata.unidata_version}; the V12 Cf answer may differ (regenerate deliberately)")
+            continue
         for run in meta["runs"]:
             runs += 1
             got = run_case(blob, run, d)
             for k in ("expect", "step", "signature_status", "provenance_status"):
                 if k in run and got.get(k) != run[k]:
                     fails.append(f"{name} [{run['mode']}/{run.get('policy')}]: {k}={got.get(k)!r}, want {run[k]!r} ({got.get('detail', '')})")
+            if run["expect"] == "EXT_PACKAGE_REJECTED" and "subcode" not in run:
+                fails.append(f"{name}: an EXT_PACKAGE_REJECTED run without a subcode")
+            if "subcode" in run and not got.get("message", "").startswith(run["subcode"] + ":"):
+                fails.append(f"{name}: message {got.get('message', '')!r} is not subcode {run['subcode']}")
             if run["expect"] == "ok" and run.get("expected_digest") and got.get("artifact_digest") != run["expected_digest"]:
                 fails.append(f"{name}: digest {got.get('artifact_digest')} != {run['expected_digest']}")
             # falsification: one flipped byte in each region of a positive must change the outcome (a rejection, or a

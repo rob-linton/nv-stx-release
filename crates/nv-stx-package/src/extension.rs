@@ -225,6 +225,7 @@ impl fmt::Display for ClassProblem {
 
 /// `items` as a canonical list: sorted by code point (UTF-8 byte order), no duplicates.
 fn canonical(items: impl IntoIterator<Item = String>) -> Value {
+    // SEAM-16 OD-EXT-30: interim, duplicate source entries fold here; the recommended default (b) refuses them at V10
     let set: BTreeSet<String> = items.into_iter().collect();
     Value::Array(set.into_iter().map(Value::String).collect())
 }
