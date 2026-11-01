@@ -16,7 +16,7 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
 // A proc-macro crate may export only macros, so the constant is private here (read by `cargo xtask check-seams`).
 #[allow(dead_code)]
-const SEAM_VERSION: &str = "0.10";
+const SEAM_VERSION: &str = "0.11";
 
 /// The synchronous metadata gates the worker runtime serves, with their SEAM-16 §3.9 codes.
 const SUPPORTED: [(&str, u16); 6] = [

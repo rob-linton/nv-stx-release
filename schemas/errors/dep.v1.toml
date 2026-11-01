@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-19"
-x-nv-stx-seam-version = "0.18"
+x-nv-stx-seam-version = "0.19"
 
 # SEAM-19 deployment-runtime codes, domain 0x13 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
