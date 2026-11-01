@@ -14,6 +14,9 @@ crates = []
 [library]       # general dependencies of L1-L7 product crates (and their transitive dependencies)
 crates = [
   "aws-lc-rs", "aws-lc-sys", "zeroize",
+  # D35 item 3b: CP-010's software LZ4 codec (MIT, pure Rust, built with safe-encode + safe-decode, under which the
+  # crate is #![forbid(unsafe_code)]) and its frame checksum (xxhash32 only; no build script, optional deps off)
+  "lz4_flex", "twox-hash",
   # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact). Two of them are also used
   # directly since WP-M0-09 task 1 part B1 (SEAM-10 §3.13-§3.14): `libc` as a runtime dependency of
   # nv-stx-nvidia-sys and nv-stx-nvidia (dlopen/dlsym of the admitted shim, fstat), and `cc` as the build dependency
