@@ -81,7 +81,8 @@ fn ok(out: Vec<u8>) -> std::io::Result<ScriptOutput> {
 impl Null {
     fn result_line(&self, run_id: &str) -> String {
         format!(
-            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"{run_id}","end":{},"labels":[],"duration_s":1.0,"sources":{{}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
+            // A healthy card's guard reads every required source (runner::REQUIRED_GUARD_SOURCES; fsp01 in windows 4-5).
+            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"{run_id}","end":{},"labels":[],"duration_s":1.0,"sources":{{"kernel-log":"ok","nvme-smart-log":"ok","pressure":"ok","devlink":"ok","units":"ok"}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
             self.guard_end
         )
     }
