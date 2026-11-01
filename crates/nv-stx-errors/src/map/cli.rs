@@ -14,6 +14,21 @@ pub const EXIT_SUCCESS: u8 = 0;
 /// [`exit_code`]: acceptance is not an error and not a completion (INV-ERR-26).
 pub const EXIT_ACCEPTED: u8 = 17;
 
+// Run-command exits (§3.26: "nv-stx-plugin exit codes: 0 PASS, 20 product failure, 21 harness failure, 22 unsupported,
+// 23 NO DATA"). The outcome type is SEAM-17's `RunOutcome` (SEAM-01's taxonomy), which this L0 crate cannot see, so the
+// numbers live here and the run command maps each outcome to one of them.
+
+/// Every suite run passed, each with at least one executed test.
+pub const EXIT_RUN_PASS: u8 = 0;
+/// The system under test violated its contract (a failed test, or the code under test does not build).
+pub const EXIT_RUN_PRODUCT_FAILURE: u8 = 20;
+/// The driver, a fixture or the harness environment failed (NO DATA weight).
+pub const EXIT_RUN_HARNESS_FAILURE: u8 = 21;
+/// A required capability or interface is not present (`ERR_NOT_AVAILABLE`, `unsupported_feature`, ...).
+pub const EXIT_RUN_UNSUPPORTED: u8 = 22;
+/// A health gate failed, or no test was executed.
+pub const EXIT_RUN_NO_DATA: u8 = 23;
+
 /// The exit code for an error of `kind` whose `effect` is known.
 ///
 /// Returns `None` only for (`cancelled`, `committed`): the work completed, so there is no error exit, and the CLI
@@ -579,6 +594,45 @@ mod tests {
             exit_code(ErrorKind::ProviderUnavailable, Effect::None),
             Some(10)
         );
+    }
+
+    #[test]
+    fn ct_err_34_run_exits_match_the_seam_document_row() {
+        // the §3.26 rule row is the oracle: "nv-stx-plugin exit codes: 0 PASS, 20 product failure, ..."
+        let row = SEAM_DOC
+            .lines()
+            .find(|l| l.starts_with("| nv-stx-plugin exit codes: "))
+            .expect("the §3.26 run-exit row");
+        let list = row
+            .trim_start_matches("| nv-stx-plugin exit codes: ")
+            .split(" |")
+            .next()
+            .expect("row text");
+        let pairs: Vec<(u8, &str)> = list
+            .split(", ")
+            .map(|p| {
+                let (n, name) = p.split_once(' ').expect("<number> <class>");
+                (n.parse().expect("exit number"), name)
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (EXIT_RUN_PASS, "PASS"),
+                (EXIT_RUN_PRODUCT_FAILURE, "product failure"),
+                (EXIT_RUN_HARNESS_FAILURE, "harness failure"),
+                (EXIT_RUN_UNSUPPORTED, "unsupported"),
+                (EXIT_RUN_NO_DATA, "NO DATA"),
+            ]
+        );
+        // a run exit never collides with an error exit other than success (0): 20-23 are outside the nv-stxctl table
+        for kind in ErrorKind::ALL {
+            for effect in Effect::ALL {
+                if let Some(c) = exit_code(kind, effect) {
+                    assert!(!(20..=23).contains(&c), "({kind:?}, {effect:?}) -> {c}");
+                }
+            }
+        }
     }
 
     #[test]

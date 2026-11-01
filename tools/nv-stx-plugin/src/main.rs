@@ -5,11 +5,13 @@
 //! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14), and `pack --debug-tool`, which packs
 //! one `offcard_build.py debug-tool` output (GDB `gdbserver`) as a development-only `debug-tool` `.nvx` (WP-D1-05
 //! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. `new` writes a project from the
-//! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` and `dev` arrive with WP-D1-06.
-//! Every failure exits with its SEAM-20 §3.26 code, through `failure.rs` (WP-D1-06 task 8).
+//! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
+//! the physical suite separately (WP-D1-06 task 2, `run.rs`); `dev` arrives with WP-D1-06.
+//! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
 mod failure;
+mod run;
 mod scaffold;
 
 use failure::Failure;
@@ -32,7 +34,8 @@ nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class>
 --kernel-min <major.minor> --memory-bytes <n> --cpu-milli <n> [--entry-kind tool|service|worker] \
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-min <major.minor> \
---memory-bytes <n> --cpu-milli <n> [--security-version <n>] [--out <file.nvx>] [--force]";
+--memory-bytes <n> --cpu-milli <n> [--security-version <n>] [--out <file.nvx>] [--force]\n       \
+nv-stx-plugin test [--dir <project>] [--host-only]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -474,10 +477,29 @@ fn main() -> ExitCode {
                 Err(f) => fail("pack", f),
             },
         },
+        // a run command: before a suite starts the nv-stxctl table, after it a run outcome (SEAM-20 §3.26, 0.6)
+        Some((verb, rest)) if verb == "test" => {
+            match run::parse_test(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| run::run_test(&a))
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report.json).unwrap_or_default()
+                    );
+                    if let Some(t) = report.stderr_tail.filter(|t| !t.trim().is_empty()) {
+                        eprintln!("nv-stx-plugin test: cargo output (last part):\n{t}");
+                    }
+                    ExitCode::from(report.exit)
+                }
+                Err(f) => fail("test", f),
+            }
+        }
         _ => fail(
             "",
             Failure::usage(
-                "`new`, `pack --dist` and `pack --debug-tool` exist so far; test and dev arrive with WP-D1-06",
+                "`new`, `pack --dist`, `pack --debug-tool` and `test` exist so far; dev arrives with WP-D1-06",
             ),
         ),
     }

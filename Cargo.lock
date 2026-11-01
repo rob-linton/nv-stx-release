@@ -1934,6 +1934,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "nv-stx-testkit",
  "serde_json",
 ]
 

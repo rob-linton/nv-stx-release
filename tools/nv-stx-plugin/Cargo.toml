@@ -15,6 +15,10 @@ nv-stx-errors = { workspace = true }
 # `pack` summary and the `.nvx.json` sidecar
 serde_json = { workspace = true }
 
+[dev-dependencies]
+# the run-outcome taxonomy owner (SEAM-01 §3.20): tests map `RunOutcome` to it one-to-one, both ways; never shipped
+nv-stx-testkit = { workspace = true }
+
 [lints]
 workspace = true
 

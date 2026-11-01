@@ -56,14 +56,19 @@ impl Failure {
     /// A self-verify refusal: a verdict takes its code's registered kind; a stream or sink failure is `internal`.
     pub(crate) fn self_verify(e: &VerifyError) -> Self {
         match e.rejection() {
-            Some(r) => match registered_kind(r.code) {
-                Some(kind) => Self::new(kind, format!("self-verify refused the package: {e}")),
-                None => Self::internal(format!(
-                    "self-verify refused the package: {e} ({} is not a registered code yet)",
-                    r.code.as_str()
-                )),
-            },
+            Some(r) => Self::refusal(r.code.as_str(), registered_kind(r.code), e),
             None => Self::internal(format!("self-verify could not run: {e}")),
+        }
+    }
+
+    /// A refusal of code `name`, whose registered kind is `kind` (`None`: not registered, so `internal`, and the
+    /// code name stays in the detail; owner condition (a)).
+    fn refusal(name: &str, kind: Option<ErrorKind>, e: &impl fmt::Display) -> Self {
+        match kind {
+            Some(kind) => Self::new(kind, format!("self-verify refused the package: {e}")),
+            None => Self::internal(format!(
+                "self-verify refused the package: {e} ({name} is not a registered code yet)"
+            )),
         }
     }
 
@@ -172,6 +177,22 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    #[test]
+    fn an_unregistered_refusal_exits_internal_and_keeps_its_code_name() {
+        // the branch every code reached before SEAM-16 0.7 registered the EXT codes, still taken by any code added later
+        // without a registry entry (owner condition (a): the cause stays visible)
+        let f = Failure::refusal("DEP_SOMETHING_NEW", None, &"step 8 (test detail)");
+        assert_eq!((f.kind, f.exit()), (ErrorKind::Internal, 1));
+        let shown = f.to_string();
+        assert!(
+            shown.contains("DEP_SOMETHING_NEW") && shown.contains("test detail"),
+            "{shown}"
+        );
+        // paired positive: the same refusal with a registered kind takes that kind
+        let g = Failure::refusal("DEP_SOMETHING_NEW", Some(ErrorKind::ValidationFailed), &"x");
+        assert_eq!((g.kind, g.exit()), (ErrorKind::ValidationFailed, 2));
     }
 
     #[test]
