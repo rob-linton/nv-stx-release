@@ -214,6 +214,17 @@ NVSTX_STATIC_ASSERT(sizeof(nvstx_dev_info_t) == 192, "nvstx_dev_info_t is 192 by
 #define NVSTX_SUPPORT_PROBE_FAILED    3u
 #define NVSTX_SUPPORT_SIMULATED       4u
 #define NVSTX_EXPOSURE_ORDINARY_DEVICE_MEMORY 1u
+/* nvstx_engine_caps_t.directions bits, in the §3.12 order (WP-M0-09 task 2a; [PROPOSED here], change item S17) */
+#define NVSTX_DIR_ENCODE     0x001u
+#define NVSTX_DIR_DECODE     0x002u
+#define NVSTX_DIR_ENCRYPT    0x004u
+#define NVSTX_DIR_DECRYPT    0x008u
+#define NVSTX_DIR_COMPRESS   0x010u
+#define NVSTX_DIR_DECOMPRESS 0x020u
+#define NVSTX_DIR_READ       0x040u
+#define NVSTX_DIR_WRITE      0x080u
+#define NVSTX_DIR_PULL       0x100u
+#define NVSTX_DIR_PUSH       0x200u
 typedef struct nvstx_engine_caps {
   nvstx_hdr_t hdr;              /*   0 */
   uint32_t engine_kind;         /*  16  §3.7 values */

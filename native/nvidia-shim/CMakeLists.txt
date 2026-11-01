@@ -21,12 +21,25 @@ option(NVSTX_QUALIFY_PROBE "Build the vendor compile-and-link probe (needs NVSTX
 option(NVSTX_FAULT_INJECTION "Build with fault-injection points" OFF)
 set(NVSTX_MAX_GLIBC "2.35" CACHE STRING "Highest GLIBC_ symbol version the shim may require (SEAM-10 §3.13)")
 
-# SEAM-10 INV-FFI-21: part A has no device backend. Every non-query member except build_info, ctx_create, ctx_destroy
-# and log_drain returns NVSTX_E_UNSUPPORTED, so the build must carry NULL_BACKEND, which production admission rejects
-# (§3.2 step 4, §3.19; CT-FFI-25). A real-backend build is not possible until part B.
-if(NOT NVSTX_NULL_BACKEND)
-  message(FATAL_ERROR "nvstx: NVSTX_NULL_BACKEND=OFF is not available in WP-M0-09 task 1 part A; only the null "
-                      "backend exists, and its builds are rejected by production admission (SEAM-10 §3.19)")
+# Task 2a (plan D1): the DOCA discovery backend. Exactly one backend per library: the null backend (default, every
+# host) or DOCA (aarch64 builder, pinned sysroot). A library without the null backend must have a real one.
+option(NVSTX_DOCA_BACKEND "Build the DOCA discovery backend instead of the null backend (aarch64, needs the sysroot)" OFF)
+# SEAM-10 INV-FFI-21: the null backend sets NULL_BACKEND, which production admission rejects (§3.2 step 4, §3.19;
+# CT-FFI-25). Switching it off is allowed only together with a real backend.
+if(NOT NVSTX_NULL_BACKEND AND NOT NVSTX_DOCA_BACKEND)
+  message(FATAL_ERROR "nvstx: NVSTX_NULL_BACKEND=OFF needs a real backend (-DNVSTX_DOCA_BACKEND=ON); a library "
+                      "without any backend is not built (SEAM-10 §3.19)")
+endif()
+if(NVSTX_NULL_BACKEND AND NVSTX_DOCA_BACKEND)
+  message(FATAL_ERROR "nvstx: one backend per library: -DNVSTX_DOCA_BACKEND=ON needs -DNVSTX_NULL_BACKEND=OFF")
+endif()
+if(NVSTX_DOCA_BACKEND)
+  if(NVSTX_VENDOR_SYSROOT STREQUAL "")
+    message(FATAL_ERROR "nvstx: NVSTX_DOCA_BACKEND needs NVSTX_VENDOR_SYSROOT (the pinned DOCA headers and libraries)")
+  endif()
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    message(FATAL_ERROR "nvstx: NVSTX_DOCA_BACKEND links the arm64 DOCA libraries; build it on the aarch64 builder")
+  endif()
 endif()
 
 set(CMAKE_C_STANDARD 11)
@@ -44,7 +57,10 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---- build flags recorded in build_info (SEAM-10 §3.13) ----
-set(build_flags 2)  # NVSTX_BUILD_NULL_BACKEND
+set(build_flags 0)
+if(NVSTX_NULL_BACKEND)
+  set(build_flags 2)  # NVSTX_BUILD_NULL_BACKEND (task 2a: a DOCA build does not carry it)
+endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   math(EXPR build_flags "${build_flags} | 8")  # NVSTX_BUILD_DEBUG
 endif()
@@ -111,7 +127,13 @@ elseif(NVSTX_QUALIFY_PROBE)
   message(FATAL_ERROR "nvstx: NVSTX_QUALIFY_PROBE needs NVSTX_VENDOR_SYSROOT")
 endif()
 
-set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp src/backend_null.cpp
+if(NVSTX_DOCA_BACKEND)
+  set(backend_source src/backend_doca.cpp)
+else()
+  set(backend_source src/backend_null.cpp)
+endif()
+set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp ${backend_source}
+                 src/doca_caps.cpp                                           # task 2a pure mapping (every build)
                  src/debug_snapshot.cpp src/fault.cpp
                  src/codec_ec.cpp src/codec_lz4.cpp src/codec_inflate.cpp)  # part B3a reference codecs
 set(fi_def "")
@@ -137,7 +159,50 @@ set_target_properties(nvstx_nvidia_shim PROPERTIES OUTPUT_NAME nvstx_nvidia_shim
 target_link_options(nvstx_nvidia_shim PRIVATE ${nvstx_ldflags} ${nvstx_san_ldflags}
                     -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/nvstx_shim.map -Wl,--build-id)
 
+if(NVSTX_DOCA_BACKEND)
+  # Task 2a: DOCA headers and libraries from the pinned sysroot only (digest-checked above), linked by soname.
+  set(sr "${NVSTX_VENDOR_SYSROOT}")
+  set(doca_lib "${sr}/opt/mellanox/doca/lib/aarch64-linux-gnu")
+  target_include_directories(nvstx_nvidia_shim SYSTEM PRIVATE "${sr}/opt/mellanox/doca/include")
+  # DOCA marks some discovery queries experimental (deprecated-declarations, doca_compat.h; the EC queries in 3.5.0098).
+  # As for the qualification probe, those stay warnings so the build log lists them; every other warning is an error.
+  set_source_files_properties(src/backend_doca.cpp PROPERTIES COMPILE_OPTIONS "-Wno-error=deprecated-declarations")
+  set(doca_libs "")
+  foreach(l common erasure_coding compress aes_gcm dma)
+    list(APPEND doca_libs "${doca_lib}/libdoca_${l}.so.2")
+  endforeach()
+  target_link_libraries(nvstx_nvidia_shim PRIVATE ${doca_libs})
+  target_link_options(nvstx_nvidia_shim PRIVATE "-Wl,-rpath-link,${doca_lib}"
+                      "-Wl,-rpath-link,${sr}/usr/lib/aarch64-linux-gnu" "-Wl,-rpath-link,${sr}/lib/aarch64-linux-gnu")
+endif()
+
+# Task 2a (plan D6): the capability probe (C11, public header only), built with every backend.
+add_executable(nvstx_capability_probe tools/capability_probe.c)
+target_include_directories(nvstx_capability_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(nvstx_capability_probe PRIVATE -std=c11 -Wall -Wextra -Werror ${nvstx_cflags} ${nvstx_san_cflags})
+target_link_options(nvstx_capability_probe PRIVATE ${nvstx_san_ldflags})
+target_link_libraries(nvstx_capability_probe PRIVATE ${CMAKE_DL_LIBS})
+add_dependencies(nvstx_capability_probe nvstx_nvidia_shim)
+
+# Task 2a (plan V1): the DOCA-to-caps mapping tests need no backend, so they build in every configuration.
 if(BUILD_TESTING)
+  add_executable(nvstx_doca_caps_tests tests/doca_caps_tests.cpp src/doca_caps.cpp)
+  target_include_directories(nvstx_doca_caps_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(nvstx_doca_caps_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_doca_caps_tests PRIVATE ${nvstx_san_ldflags})
+  add_test(NAME doca_caps_tests COMMAND nvstx_doca_caps_tests)
+endif()
+
+# The null-backend suites (unit, backend, codec, dlopen, ...) assume the null device; a DOCA build runs only the
+# artifact check below and the card probe (plan 2a-run).
+if(BUILD_TESTING AND NVSTX_DOCA_BACKEND)
+  add_test(NAME artifact_check
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_artifact.sh $<TARGET_FILE:nvstx_nvidia_shim>
+                   ${NVSTX_MAX_GLIBC} "${NVSTX_SANITIZER}" doca)
+endif()
+
+if(BUILD_TESTING AND NVSTX_NULL_BACKEND)
   # Unit-test copy of the sources with the NVSTX_SHIM_TESTING hooks (never linked into the shared library).
   add_library(nvstx_shim_testlib STATIC ${shim_sources})
   nvstx_shim_compile_options(nvstx_shim_testlib)
@@ -203,6 +268,12 @@ if(BUILD_TESTING)
   add_test(NAME internal_symbols_defined
            COMMAND bash -c "set -e; n=0; while read -r s; do [ -n \"$s\" ] || continue; nm --defined-only \"$1\" | grep -qE \" T $s$\" || { echo \"not defined: $s\"; exit 1; }; n=$((n+1)); done < \"$2\"; echo \"defined=$n\"; [ $n -ge 3 ]"
                    _ $<TARGET_FILE:nvstx_shim_testlib> ${CMAKE_CURRENT_SOURCE_DIR}/tests/internal_symbols.txt)
+
+  # Task 2a: the probe against the null library. The null device is reported with SIMULATED engines; the paired run
+  # with only mlx5_0 allowlisted reports no device (the allowlist is honoured, nothing is invented).
+  add_test(NAME capability_probe_null
+           COMMAND bash -c "set -euo pipefail; o=$($1 $2 nvstx_null0); echo \"$o\"; echo \"$o\" | grep -q '\"null_backend\":true'; echo \"$o\" | grep -q '\"name\":\"nvstx_null0\"'; echo \"$o\" | grep -q '\"support\":\"SIMULATED\"'; p=$($1 $2 mlx5_0); echo \"$p\" | grep -q '\"devices\":\\[\\]'"
+                   _ $<TARGET_FILE:nvstx_capability_probe> $<TARGET_FILE:nvstx_nvidia_shim>)
 
   # Artifact checks: exports, NEEDED, glibc ceiling, build-id, RELRO/BIND_NOW.
   set(max_glibc "${NVSTX_MAX_GLIBC}")

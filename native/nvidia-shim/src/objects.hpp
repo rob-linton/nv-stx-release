@@ -22,6 +22,16 @@ struct DeviceDesc {
 class Backend {
  public:
   virtual ~Backend() = default;
+  // Task 2a: runs discovery once (DOCA backend) and returns its outcome; NVSTX_E_DEVICE_ERROR with a reason if the
+  // vendor enumeration failed. Not noexcept: the API entry calls it inside its NVSTX_GUARD (INV-FFI-01).
+  virtual nvstx_status_t discovery_status(const char **why) {
+    *why = nullptr;
+    return NVSTX_OK;
+  }
+  // PCI address of device i, or "" when unavailable (never guessed, §3.12).
+  virtual const char *device_pci(uint32_t) const noexcept { return ""; }
+  // Devices the vendor listed but discovery skipped (name failed to read or did not fit its field; plan D3).
+  virtual uint32_t skipped_devices() const noexcept { return 0; }
   virtual uint32_t device_count() const noexcept = 0;
   virtual const DeviceDesc &device(uint32_t i) const noexcept = 0;
   // Fills one nvstx_engine_caps_t per engine kind 1..8 (in kind order).

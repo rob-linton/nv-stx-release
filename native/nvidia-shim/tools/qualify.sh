@@ -125,6 +125,7 @@ build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   run "$b/nvstx_backend_tests"
   run "$b/nvstx_codec_tests"
   run "$b/nvstx_c11_header_test"
+  run "$b/nvstx_doca_caps_tests"   # task 2a: DOCA observation -> caps mapping (pure, every variant)
 }
 
 # Plain build with the vendor sysroot: header-digest check (oracle 2, CMake) and, on the builder, the probe.
@@ -201,6 +202,38 @@ expect_ok bash "$SHIM/tests/check_artifact.sh" "$WORK/build-plain/libnvstx_nvidi
 
 section "falsification F4: NVSTX_NULL_BACKEND=OFF is refused at configure"
 expect_fail cmake -S "$SHIM" -B "$WORK/build-f4" -DNVSTX_NULL_BACKEND=OFF
+
+# Task 2a (plan V3): one backend per library, and the DOCA backend only with the pinned sysroot.
+section "falsification F11: both backends ON is refused at configure"
+expect_fail cmake -S "$SHIM" -B "$WORK/build-f11" -DNVSTX_DOCA_BACKEND=ON
+section "falsification F12: NVSTX_DOCA_BACKEND=ON without a sysroot is refused at configure"
+expect_fail cmake -S "$SHIM" -B "$WORK/build-f12" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON
+
+# Task 2a (plan V3, V4): the DOCA discovery backend, built against the pinned sysroot (paired positive of F11/F12).
+# Built and checked here, never run here: its probe runs only on the card (plan 2a-run).
+if [ "$on_builder" = 1 ]; then
+  section "build doca (task 2a: DOCA discovery backend against the pinned sysroot)"
+  DB="$WORK/build-doca"
+  expect_ok cmake -S "$SHIM" -B "$DB" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON -DNVSTX_VENDOR_SYSROOT="$SR"
+  expect_ok bash -c "set -o pipefail; cmake --build '$DB' -j '$JOBS' 2>&1 | tee '$WORK/build-doca-build.log'"
+  run sh -c "grep 'Symbol is defined as experimental' '$WORK/build-doca-build.log' | grep -oE 'doca_[a-z_0-9]+' | sort -u"
+  expect_ok ctest --test-dir "$DB" --output-on-failure
+  run "$DB/nvstx_doca_caps_tests"
+  DLIB="$DB/libnvstx_nvidia_shim.so.1"
+  run sh -c "readelf -dW '$DLIB' | grep -E 'NEEDED|SONAME|RUNPATH|RPATH'"
+  run sh -c "objdump -T '$DLIB' | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -uV"
+  expect_ok bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" "$max_glibc" "" doca
+  # Paired: the null library fails the DOCA NEEDED rule, and the DOCA library fails the null rule.
+  expect_fail bash "$SHIM/tests/check_artifact.sh" "$WORK/build-plain/libnvstx_nvidia_shim.so" none "" doca
+  expect_fail bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" none "" null
+  # build_flags compiled into the DOCA library: no NULL_BACKEND bit (RelWithDebInfo, no FI, no sanitizer: 0).
+  # Paired: the plain null build carries exactly NULL_BACKEND (2).
+  expect_ok sh -c "grep -rhoE 'NVSTX_BUILD_FLAGS=[0-9]+u' '$DB/CMakeFiles' | sort -u | grep -qx 'NVSTX_BUILD_FLAGS=0u'"
+  expect_ok sh -c "grep -rhoE 'NVSTX_BUILD_FLAGS=[0-9]+u' '$WORK/build-plain/CMakeFiles' | sort -u | grep -qx 'NVSTX_BUILD_FLAGS=2u'"
+else
+  section "build doca (task 2a)"
+  run sh -c "echo 'NO DATA here: the DOCA backend links the arm64 DOCA libraries; built on the aarch64 builder only'"
+fi
 
 section "falsification F6: a mistyped internal-symbol name fails internal_symbols_defined"
 cp "$SHIM/tests/internal_symbols.txt" "$WORK/internal_symbols_typo.txt"

@@ -3,8 +3,10 @@
 // SIMULATED and never integration evidence. AES_GCM stays NOT_IMPLEMENTED: its software library would be AWS-LC for
 // the shim, new vendored source gated on SEAM-01 0.4 (B3 plan §0); NIXL and CUOBJ_SERVER wait for tasks 3-4; RDMA and
 // SHA are reserved.
+#include <atomic>
 #include <cstring>
 
+#include "api_internal.hpp"
 #include "codec.hpp"
 #include "objects.hpp"
 
@@ -13,9 +15,23 @@ namespace {
 
 constexpr DeviceDesc kDevices[] = {{"nvstx_null0", NVSTX_LINK_ETH}};
 
+#ifdef NVSTX_SHIM_TESTING
+std::atomic<bool> g_lazy{false};       // test_null_lazy_discovery: devices hidden until discovery_status runs
+std::atomic<bool> g_discovered{true};
+#endif
+
 class NullBackend final : public Backend {
  public:
+#ifdef NVSTX_SHIM_TESTING
+  nvstx_status_t discovery_status(const char **why) override {
+    *why = nullptr;
+    g_discovered.store(true);
+    return NVSTX_OK;
+  }
+  uint32_t device_count() const noexcept override { return (g_lazy.load() && !g_discovered.load()) ? 0 : 1; }
+#else
   uint32_t device_count() const noexcept override { return 1; }
+#endif
   const DeviceDesc &device(uint32_t i) const noexcept override { return kDevices[i]; }
 
   void capabilities(uint32_t, nvstx_engine_caps_t *out8) const noexcept override {
@@ -28,7 +44,7 @@ class NullBackend final : public Backend {
       c.support = NVSTX_SUPPORT_NOT_IMPLEMENTED;
       if (k == NVSTX_ENGINE_DOCA_DMA) {
         c.support = NVSTX_SUPPORT_SIMULATED;
-        c.directions = 1;               // local copy
+        c.directions = NVSTX_DIR_READ | NVSTX_DIR_WRITE;  // local copy (task 2a: was 1, an unassigned bit)
         c.max_task_bytes = 1ull << 30;  // 1 GiB per task: a null-backend choice, not a vendor limit
         c.max_sge = 1;
         c.max_outstanding = 256;
@@ -40,7 +56,7 @@ class NullBackend final : public Backend {
       } else if (k == NVSTX_ENGINE_DOCA_EC) {
         // Part B3a: reference Reed-Solomon (codec_ec.cpp). Every limit is a null-backend choice, not a vendor limit.
         c.support = NVSTX_SUPPORT_SIMULATED;
-        c.directions = 1;
+        c.directions = NVSTX_DIR_ENCODE | NVSTX_DIR_DECODE;
         c.algorithms = 1ull << (16 + codec::kEcMatrixCauchyGf256);  // EC_MATRIX_<n> = bit 16+n
         c.max_task_bytes = 64ull << 20;  // per block
         c.max_sge = codec::kEcMaxK;
@@ -56,7 +72,7 @@ class NullBackend final : public Backend {
         // Part B3a: LZ4 block and raw DEFLATE decompression only (codec_lz4.cpp, codec_inflate.cpp); COMPRESS is
         // UNSUPPORTED, mirroring the BF3 contract (SEAM-10 §3.7).
         c.support = NVSTX_SUPPORT_SIMULATED;
-        c.directions = 1;
+        c.directions = NVSTX_DIR_DECOMPRESS;
         c.algorithms = (1ull << (NVSTX_CODEC_LZ4 - 1)) | (1ull << (NVSTX_CODEC_DEFLATE - 1));  // LZ4=bit0, DEFLATE=bit1
         c.max_task_bytes = 64ull << 20;
         c.max_sge = 1;
@@ -124,5 +140,12 @@ Backend &backend() noexcept {
   static NullBackend b;
   return b;
 }
+
+#ifdef NVSTX_SHIM_TESTING
+void test_null_lazy_discovery(bool on) noexcept {
+  g_lazy.store(on);
+  g_discovered.store(!on);
+}
+#endif
 
 }  // namespace nvstx

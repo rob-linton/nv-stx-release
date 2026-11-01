@@ -42,4 +42,6 @@ constexpr uint32_t kSimulatedVendorError = 32;  // FAULT_INJECTION vendor_error 
 // Part B3a (append-only):
 constexpr uint32_t kDataIntegrity = 33;   // decoder format error, EC inconsistency or bytes_out != expected_out
 constexpr uint32_t kUnsupportedAlgorithm = 34;  // codec, matrix kind or op the engine does not implement
+constexpr uint32_t kDiscoveryFailed = 35;       // task 2a: vendor device enumeration failed (DEVICE_ERROR)
+constexpr uint32_t kDeviceSkipped = 36;         // task 2a: a vendor device was skipped (name unreadable or too long)
 }  // namespace nvstx::msg

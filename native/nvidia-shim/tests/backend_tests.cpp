@@ -181,6 +181,10 @@ void test_discovery() {
         caps[NVSTX_ENGINE_DOCA_EC - 1].max_ec_m == 8 && caps[NVSTX_ENGINE_DOCA_EC - 1].limit_source == 0);
   CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].support == NVSTX_SUPPORT_SIMULATED);
   CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].algorithms == 0x3u);  // LZ4 | DEFLATE, decompress only
+  // Task 2a: directions use the §3.12 bits (NVSTX_DIR_*), exactly what each software engine implements.
+  CHECK(caps[NVSTX_ENGINE_DOCA_DMA - 1].directions == (NVSTX_DIR_READ | NVSTX_DIR_WRITE));
+  CHECK(caps[NVSTX_ENGINE_DOCA_EC - 1].directions == (NVSTX_DIR_ENCODE | NVSTX_DIR_DECODE));
+  CHECK(caps[NVSTX_ENGINE_DOCA_COMPRESS - 1].directions == NVSTX_DIR_DECOMPRESS);  // no COMPRESS (BF3 contract)
   // Not implemented engines say so; nothing claims SIMULATED or PRESENT without an implementation.
   CHECK(caps[NVSTX_ENGINE_DOCA_AES_GCM - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   CHECK(caps[NVSTX_ENGINE_NIXL - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
@@ -207,6 +211,28 @@ void test_discovery() {
   CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
   CHECK(T.dev_close(dev, nullptr) == NVSTX_E_STALE_HANDLE);
   CHECK(T.ctx_destroy(ctx, nullptr) == NVSTX_OK);
+}
+
+// Task 2a (/check-your-work finding): a lazily discovering backend (DOCA) has no devices when ctx_create sizes the
+// context's open table. The null backend's test hook reproduces that order: devices appear only at discovery. The
+// device must still open and close, and a second open is still BUSY (the table grew, it was not bypassed).
+void test_discovery_after_ctx_create() {
+  nvstx::test_null_lazy_discovery(true);
+  nvstx_ctx_config_t c = config();
+  nvstx_handle_t ctx{};
+  CHECK(T.ctx_create(&c, &ctx, nullptr) == NVSTX_OK);  // table sized while no device is visible
+  nvstx_dev_info_t info[2];
+  uint32_t n = 99;
+  nvstx_name_t allow = name("nvstx_null0");
+  CHECK(T.dev_enumerate(ctx, &allow, 1, info, 2, &n, nullptr) == NVSTX_OK && n == 1);  // discovery runs here
+  nvstx_handle_t dev{}, dev2{};
+  CHECK(T.dev_open(ctx, &allow, 0, &dev, nullptr) == NVSTX_OK);
+  CHECK(T.dev_open(ctx, &allow, 0, &dev2, nullptr) == NVSTX_E_BUSY);
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
+  CHECK(T.dev_open(ctx, &allow, 0, &dev, nullptr) == NVSTX_OK);  // reopen after close (the slot was cleared)
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
+  CHECK(T.ctx_destroy(ctx, nullptr) == NVSTX_OK);
+  nvstx::test_null_lazy_discovery(false);
 }
 
 // ---------------------------------------------------------------- validation, copy, completion contract
@@ -1006,6 +1032,7 @@ int main() {
   test_relabel_lock_deterministic();
 #endif
   test_discovery();
+  test_discovery_after_ctx_create();
   test_dma_validation_and_copy();
   test_lifecycle();
   test_log_and_snapshot();

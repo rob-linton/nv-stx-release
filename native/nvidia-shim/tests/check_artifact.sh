@@ -5,12 +5,17 @@
 #      sanitizer builds); the null build links no vendor library;
 #   3. no GLIBC_ symbol version above MAX_GLIBC (skipped with "none" off the aarch64 builder);
 #   4. a GNU build-id, a PT_GNU_RELRO segment and BIND_NOW.
-# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER]
+#   Task 2a: with BACKEND=doca, DT_NEEDED must also contain exactly the five DOCA sonames the DOCA backend links
+#   (pinned in vendor-pins.toml [profile.dev-bf3-b3220-doca-3_5_0098.libs]): each present, nothing else added.
+# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND: null (default) | doca]
 set -euo pipefail
 
-so=${1:?usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER]}
+so=${1:?usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND]}
 max_glibc=${2:?missing MAX_GLIBC}
 sanitizer=${3:-}
+backend=${4:-null}
+doca_sonames='libdoca_common.so.2 libdoca_erasure_coding.so.2 libdoca_compress.so.2 libdoca_aes_gcm.so.2 libdoca_dma.so.2'
+case "$backend" in null|doca) ;; *) echo "NO DATA: unknown BACKEND '$backend'"; exit 2;; esac
 checks=0
 failed=0
 ok()   { checks=$((checks + 1)); echo "PASS $*"; }
@@ -31,12 +36,22 @@ allowed='^(libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|ld-linux-a
 if [ -n "$sanitizer" ]; then
   allowed='^(libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|ld-linux-aarch64\.so\.1|ld-linux-x86-64\.so\.2|libasan\.so\.[0-9]+|libubsan\.so\.[0-9]+|libtsan\.so\.[0-9]+)$'
 fi
+if [ "$backend" = doca ]; then
+  allowed="${allowed%)\$}|$(echo "$doca_sonames" | sed 's/\./\\./g; s/ /|/g'))\$"
+fi
 needed=$(readelf -dW "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 extra=$(echo "$needed" | grep -vE "$allowed" || true)
 if [ -z "$extra" ] && [ -n "$needed" ]; then
   ok "NEEDED: $(echo "$needed" | tr '\n' ' ')"
 else
   bad "NEEDED outside the allowed set: ${extra:-<none read>}"
+fi
+if [ "$backend" = doca ]; then
+  missing=""
+  for s in $doca_sonames; do echo "$needed" | grep -qxF "$s" || missing="$missing $s"; done
+  if [ -z "$missing" ]; then ok "NEEDED has the five DOCA sonames"; else bad "NEEDED lacks DOCA sonames:$missing"; fi
+else
+  if echo "$needed" | grep -q '^libdoca_'; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
 fi
 
 # 3. glibc ceiling

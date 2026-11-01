@@ -232,6 +232,12 @@ static nvstx_status_t api_dev_enumerate(nvstx_handle_t ctx_h, const nvstx_name_t
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null argument");
     for (uint32_t i = 0; i < n_allow; ++i)
       if (!name_is_terminated(allow[i])) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "name not terminated");
+    // Task 2a: the vendor enumeration runs once; its failure is reported, never an empty success.
+    const char *why = nullptr;
+    const nvstx_status_t ds = backend().discovery_status(&why);
+    if (ds != NVSTX_OK) return fail(d, ds, msg::kDiscoveryFailed, why != nullptr ? why : "device discovery failed");
+    if (backend().skipped_devices() > 0)
+      ctx->log.push(kLogWarn, NVSTX_VC_SHIM, msg::kDeviceSkipped, "vendor device skipped: name unreadable or too long");
     // Discovery runs over the configured allowlist only (INV-FFI-14): an empty allowlist discovers nothing.
     std::vector<uint32_t> found;
     for (uint32_t i = 0; i < backend().device_count(); ++i)
@@ -248,7 +254,9 @@ static nvstx_status_t api_dev_enumerate(nvstx_handle_t ctx_h, const nvstx_name_t
       info.hdr.struct_size = sizeof info;
       info.hdr.struct_version = 1;
       copy_str(info.name, sizeof info.name, backend().device(found[k]).name);
-      // pci_bdf, fw_version, psid, part_number stay empty: unavailable on the null backend, never guessed (§3.12).
+      copy_str(info.pci_bdf, sizeof info.pci_bdf, backend().device_pci(found[k]));  // "" when unavailable
+      // fw_version, psid, part_number stay empty: no vendor query (null backend; DOCA 3.5.0098 doca_dev.h), never
+      // guessed (§3.12).
       info.link_layer = backend().device(found[k]).link_layer;
     }
     return NVSTX_OK;
@@ -266,12 +274,20 @@ static nvstx_status_t api_dev_open(nvstx_handle_t ctx_h, const nvstx_name_t *nam
     if (flags != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "no device flags in v1.0");
     if (!name_is_terminated(*name)) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "name not terminated");
     fault::throw_if_requested(fault::hit(fault::Point::DevOpen));
+    const char *why = nullptr;
+    const nvstx_status_t ds = backend().discovery_status(&why);
+    if (ds != NVSTX_OK) return fail(d, ds, msg::kDiscoveryFailed, why != nullptr ? why : "device discovery failed");
+    // Task 2a: on the DOCA backend dev_open binds the discovered device only; it never calls doca_dev_open (F44).
     uint32_t index = backend().device_count();
     for (uint32_t i = 0; i < backend().device_count(); ++i)
       if (std::strcmp(name->name, backend().device(i).name) == 0) index = i;
     if (index == backend().device_count())
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNoSuchDevice, "no such device");
     std::lock_guard<std::mutex> lock(ctx->dev_open_mu);
+    // Task 2a: the context sized its table at ctx_create, before a lazily discovering backend (DOCA) had found its
+    // devices; grow it now, under the lock, so index is always in range.
+    if (ctx->device_open.size() < backend().device_count()) ctx->device_open.resize(backend().device_count(), false);
+    if (index >= ctx->device_open.size()) return fail(d, NVSTX_E_INTERNAL, msg::kNoSuchDevice, "device table");
     if (ctx->device_open[index]) return fail(d, NVSTX_E_BUSY, msg::kBusy, "device already open");
     auto dev = std::make_shared<Device>();
     dev->index = index;
