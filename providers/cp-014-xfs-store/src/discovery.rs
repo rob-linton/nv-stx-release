@@ -9,7 +9,7 @@ pub mod sysfs;
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nv_stx_encoded_store::pool::{
     Attachment, DescriptorPresence, DeviceIdentity, Exclusion, FabricTransport, MediaClass,
@@ -256,15 +256,57 @@ pub fn os_disks(
     Ok(out)
 }
 
-/// Builds the discovery records: one per `xfs` mount whose mountinfo root is `/` (§3.2, 0.4).
+/// The one candidate rule (§3.2, 0.4): an `xfs` mount whose mountinfo root is `/`. `discover` and `discover_host` both
+/// use it, so the probe loop and the record builder can never disagree.
+pub fn is_candidate(m: &MountEntry) -> bool {
+    m.fstype == "xfs" && m.root == "/"
+}
+
+/// Where a host's discovery facts live.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostRoots {
+    pub mountinfo: PathBuf,
+    pub sys: PathBuf,
+    pub udev_data: PathBuf,
+}
+
+impl HostRoots {
+    /// The paths on a card: `/proc/self/mountinfo`, `/sys` and the udev database.
+    pub fn card() -> Self {
+        HostRoots {
+            mountinfo: PathBuf::from("/proc/self/mountinfo"),
+            sys: PathBuf::from("/sys"),
+            udev_data: PathBuf::from(crate::probe::UDEV_DATA),
+        }
+    }
+}
+
+/// Discovery on a host, end to end (SEAM-04 §3.2 steps 1-5): the mount table, the block devices from sysfs, a
+/// read-only probe of every candidate (fs UUID from udev, sizes, `POOL.desc` presence, occupancy), then the records.
+/// Any failure fails the whole call; nothing is written or acted on (CT-PF-30).
+pub fn discover_host(
+    roots: &HostRoots,
+    cluster: [u8; 16],
+) -> Result<Vec<StorageDiscovery>, NvStxError> {
+    // SEAM-04 INV-PF-22: discovery only reads; every step below lists, resolves or reads, never writes
+    let mounts = read_mountinfo(&roots.mountinfo)?;
+    let disks = sysfs::read_disks(&roots.sys)?;
+    let mut probes = Vec::new();
+    for m in mounts.iter().filter(|m| is_candidate(m)) {
+        probes.push(crate::probe::probe_candidate(m, cluster, &roots.udev_data)?);
+    }
+    discover(&HostFacts {
+        mounts,
+        disks,
+        probes,
+    })
+}
+
+/// Builds the discovery records: one per candidate mount (`is_candidate`, §3.2, 0.4).
 pub fn discover(facts: &HostFacts) -> Result<Vec<StorageDiscovery>, NvStxError> {
     let os = os_disks(&facts.mounts, &facts.disks)?;
     let mut out = Vec::new();
-    for m in facts
-        .mounts
-        .iter()
-        .filter(|m| m.fstype == "xfs" && m.root == "/")
-    {
+    for m in facts.mounts.iter().filter(|m| is_candidate(m)) {
         let disk = disk_of(&facts.disks, m.dev)
             .ok_or(io_err(DiscoveryError::CandidateDeviceUnresolved))?;
         let probe = facts
@@ -309,4 +351,32 @@ pub fn xfs_fs_uuid(sector0: &[u8]) -> Result<[u8; 16], SuperblockError> {
     head.get(32..48)
         .and_then(|u| <[u8; 16]>::try_from(u).ok())
         .ok_or(SuperblockError::Short)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_roots_are_the_card_paths() {
+        let r = HostRoots::card();
+        assert_eq!(r.mountinfo, Path::new("/proc/self/mountinfo"));
+        assert_eq!(r.sys, Path::new("/sys"));
+        assert_eq!(r.udev_data, Path::new("/run/udev/data"));
+    }
+
+    #[test]
+    fn candidate_rule() {
+        let m = |fstype: &str, root: &str| MountEntry {
+            mount_id: 1,
+            dev: (8, 1),
+            root: root.into(),
+            mount_point: "/x".into(),
+            fstype: fstype.into(),
+            source: "/dev/x".into(),
+        };
+        assert!(is_candidate(&m("xfs", "/")));
+        assert!(!is_candidate(&m("xfs", "/sub")));
+        assert!(!is_candidate(&m("ext4", "/")));
+    }
 }
