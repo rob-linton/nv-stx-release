@@ -85,6 +85,9 @@ struct Opts {
     segment_bytes: u64,
     space_cap: u64,
     fail_sync_at: Option<u64>,
+    /// Test tooling: stop each lane after this many records (0 = time-bound only). Makes a functional test
+    /// volume-bound, so it never depends on the host's throughput (no card run plan sets it).
+    max_records: u64,
     allow_offcard: bool,
     keep: bool,
     self_test: bool,
@@ -93,7 +96,7 @@ struct Opts {
 const USAGE: &str = "usage: xfs-durability-probe --dir <dir> --expected-source <dev> --variant \
 buf-pool|direct-pool|dsync-write|nosync-reference [--lanes 4] [--record-bytes 1048576] [--window-ms 2] \
 [--batch-bytes 8388608] [--seconds 60] [--warmup-seconds 10] [--segment-bytes 268435456] \
-[--space-cap-bytes 68719476736] [--fail-sync-at N] [--allow-offcard-dir] [--keep] [--self-test]";
+[--space-cap-bytes 68719476736] [--fail-sync-at N] [--max-records N] [--allow-offcard-dir] [--keep] [--self-test]";
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -109,6 +112,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         segment_bytes: 256 << 20,
         space_cap: 64 << 30,
         fail_sync_at: None,
+        max_records: 0,
         allow_offcard: false,
         keep: false,
         self_test: false,
@@ -138,6 +142,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--segment-bytes" => o.segment_bytes = num(val()?)?,
             "--space-cap-bytes" => o.space_cap = num(val()?)?,
             "--fail-sync-at" => o.fail_sync_at = Some(num(val()?)?),
+            "--max-records" => o.max_records = num(val()?)?,
             "--allow-offcard-dir" => o.allow_offcard = true,
             "--keep" => o.keep = true,
             "--self-test" => o.self_test = true,
@@ -413,7 +418,8 @@ fn run_lane(
             }
         }
     };
-    while Instant::now() < deadline {
+    let mut records_written = 0u64;
+    while Instant::now() < deadline && (o.max_records == 0 || records_written < o.max_records) {
         // §3.15 step 3: a span that would leave no room for the seal below target_size_bytes seals the segment first
         if seg.offset + rec + s.seal_reserve > o.segment_bytes || seg.commit.poisoned {
             if !seg.commit.poisoned
@@ -445,6 +451,7 @@ fn run_lane(
             seg.prealloc += len;
         }
         seq += 1;
+        records_written += 1;
         let framed = {
             let b = buf.as_mut();
             let pl = s.prefix_len;
@@ -764,7 +771,12 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
         v.sort_by(f64::total_cmp);
     }
     let pct = |v: &[f64]| serde_json::json!({"n": v.len(), "p50": percentile(v, 50.0), "p99": percentile(v, 99.0), "p999": percentile(v, 99.9)});
-    let measured_s = o.seconds.max(1) as f64;
+    // a volume-bound run (--max-records) can end before its deadline: divide by the seconds it actually measured
+    let measured_s = if o.max_records > 0 {
+        (elapsed - o.warmup as f64).max(1e-3)
+    } else {
+        o.seconds.max(1) as f64
+    };
     let durable = o.variant != Variant::NosyncReference;
     Ok(serde_json::json!({
         "tool": "xfs-durability-probe", "method": "tests/benchmarks/m0/xfs-METHOD.md",
@@ -867,6 +879,10 @@ mod tests {
         assert!(mount_gate(&o).is_err());
     }
 
+    /// A functional run that is **volume-bound**: 48 records per lane (4 segments of at most 14 records at
+    /// 1 MiB / 69,632-byte spans), with a 120 s deadline only as a safety stop. A loaded host (a `-j 8` workspace test
+    /// beside another build) slows it down but never changes what it writes, so no assertion depends on throughput
+    /// (the aarch64 CI-leg finding of 1 November 2026: `segments_created > 2` failed in a 1-second run).
     fn tmp_run(variant: &str, extra: &[&str]) -> serde_json::Value {
         if Path::new(CARD_DATA_MOUNT).exists() {
             return serde_json::json!({"skipped": "card host"});
@@ -888,8 +904,10 @@ mod tests {
             "2",
             "--record-bytes",
             "65536",
+            "--max-records",
+            "48",
             "--seconds",
-            "1",
+            "120",
             "--warmup-seconds",
             "0",
             "--segment-bytes",
@@ -1043,7 +1061,8 @@ mod tests {
         if ok.get("skipped").is_some() {
             return;
         }
-        assert!(ok["receipted_records"].as_u64().unwrap() > 0);
+        // volume-bound: 2 lanes x 48 records, all receipted, whatever the host's speed
+        assert_eq!(ok["receipted_records"], 96);
         assert_eq!(ok["flush_failed_records"], 0);
         assert!(
             ok["segments_created"].as_u64().unwrap() > 2,
@@ -1065,11 +1084,25 @@ mod tests {
                 + bad["flush_failed_records"].as_u64().unwrap(),
             written
         );
+        assert_eq!(written, 48, "one lane, 48 records");
     }
 
     #[test]
     fn throughput_excludes_warm_up_receipts() {
-        let v = tmp_run("buf-pool", &["--warmup-seconds", "1", "--lanes", "1"]);
+        // time-bound on purpose (the warm-up split is a time rule): it needs only one record on each side of 1 s
+        let v = tmp_run(
+            "buf-pool",
+            &[
+                "--warmup-seconds",
+                "1",
+                "--lanes",
+                "1",
+                "--max-records",
+                "0",
+                "--seconds",
+                "1",
+            ],
+        );
         if v.get("skipped").is_some() {
             return;
         }
@@ -1171,8 +1204,10 @@ mod tests {
             "1",
             "--record-bytes",
             "65536",
+            "--max-records",
+            "48",
             "--seconds",
-            "1",
+            "120",
             "--warmup-seconds",
             "0",
             "--segment-bytes",
