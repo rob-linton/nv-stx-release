@@ -6,9 +6,8 @@
 //!
 //! Since SEAM-03 0.5 also `CredentialAnswer`, `LbVerifiedContext`, `ResolveRead`, `PageWindow`, the `LookupLimits`
 //! request, `LbReadPlan`, `PageSummary`, `LayoutTag` and the `ReleaseState` codes of the `0x81` release row; the
-//! read-plan token payload is [`crate::read_plan`]. Also `ReadPolicyState` and the guards half of its answer
-//! ([`PolicyGuardValues`]); the answer's `bucket: Option<BucketContext>` waits for SEAM-02's `BucketContext` in
-//! nv-stx-types.
+//! read-plan token payload is [`crate::read_plan`]. Also `ReadPolicyState` and its answer [`PolicyStateAnswer`]: the
+//! guards and the SEAM-02 §3.13 `BucketContext` (SEAM-03 0.7).
 
 use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration, PolicyGeneration};
 use nv_stx_types::id::{
@@ -16,8 +15,8 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::{
-    ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet,
-    PublicVersionSelector, VersionKind, VersionSeq,
+    BucketContext, ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey,
+    PolicyGuardSet, PublicVersionSelector, VersionKind, VersionSeq,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -631,16 +630,21 @@ impl GuardRead {
     }
 }
 
-/// The guards half of `PolicyStateAnswer` (§3.16): every requested key exactly once with what the read found, all at
-/// one read timestamp. The other half, `bucket: Option<BucketContext>` (SEAM-02 §3.13), waits for nv-stx-types.
+/// The answer to `ReadPolicyState` (§3.16, SEAM-03 0.7), all values at one read timestamp: every requested key
+/// exactly once with what the read found, and the named bucket's SEAM-02 §3.13 `BucketContext` (no provider settings,
+/// key authority or envelope ever reaches the LB).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PolicyGuardValues {
+pub struct PolicyStateAnswer {
     pub guards: Vec<(PolicyGuardKey, GuardRead)>,
+    /// `Some` only for a bucket the request named; `None` also when that name is not a bucket of the endpoint's
+    /// namespace (the same answer whether it exists elsewhere or nowhere).
+    pub bucket: Option<BucketContext>,
 }
 
-impl PolicyGuardValues {
-    /// The answer holds every distinct requested key exactly once, and no other key ("returns guard generations …
-    /// only"; owner ruling 2 (a)/(b)).
+impl PolicyStateAnswer {
+    /// The answer holds every distinct requested key exactly once and no other key, and a bucket context only for a
+    /// bucket the request named ("returns guard generations and bucket context only"; owner ruling 2 (a)/(b)). A
+    /// refused answer is a failed read: nv-stx-lb fails the request closed (§3.16 rule row).
     pub fn check_against(&self, request: &ReadPolicyState) -> Result<(), ShapeReject> {
         const OP: &str = "ReadPolicyState";
         // SEAM-03 INV-MD-34: the answer never carries a guard the fixed-shape request did not name
@@ -661,6 +665,13 @@ impl PolicyGuardValues {
             .count();
         if self.guards.len() != distinct {
             return Err(ShapeReject::shape(OP, "a requested key was not answered"));
+        }
+        // SEAM-03 INV-MD-34: no bucket context the request did not ask for
+        if request.bucket.is_none() && self.bucket.is_some() {
+            return Err(ShapeReject::shape(
+                OP,
+                "a bucket context for a request that named no bucket",
+            ));
         }
         Ok(())
     }

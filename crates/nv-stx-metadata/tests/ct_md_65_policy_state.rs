@@ -1,5 +1,5 @@
-//! CT-MD-65 (unit half, policy state): the SEAM-03 §3.16 `ReadPolicyState` request and the guards half of its answer
-//! (SEAM-03 0.5; OD-MD-23), with lane nv-stx's owner rulings of 2 November 2026.
+//! CT-MD-65 (unit half, policy state): the SEAM-03 §3.16 `ReadPolicyState` request and its `PolicyStateAnswer`
+//! (SEAM-03 0.7; OD-MD-23), with lane nv-stx's owner rulings of 2 November 2026.
 //!
 //! - PRESERVE: 32 guard keys covering all six readable kinds (SEAM-02 §3.13b `0x0001`-`0x0006`) and a 63-byte bucket
 //!   name are accepted, and so is a request without a bucket. An answer with every requested key exactly once,
@@ -7,6 +7,8 @@
 //! - DENY: 33 keys; a 64-byte name; each administrative kind (`0x0008`-`0x000A`) and `SystemMirror` (`0x0007`, no v1
 //!   emitter), alone or mixed into an otherwise valid list. An answer with an unrequested key, a key twice, or a
 //!   missing requested key is refused, as is a generation 0.
+//! - A bucket context is answered only for a bucket the request named: a named bucket answered with its
+//!   `BucketContext` or with `None` (not found) is accepted; a bucket context for a request that named none is refused.
 //! - The bucket name never reaches `Debug`.
 //!
 //! The bounds 32 and 63 and the refused kinds are written by hand from SEAM-03 §3.16, the SEAM-02 §3.13b table and the
@@ -21,10 +23,19 @@
 
 use std::num::NonZeroU64;
 
-use nv_stx_metadata::lb_adapter::{GuardRead, PolicyGuardValues, ReadPolicyState};
-use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
-use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId, TenantId};
-use nv_stx_types::{CredentialRef, FolderPrefix, PolicyGuardKey};
+use nv_stx_metadata::lb_adapter::{GuardRead, PolicyStateAnswer, ReadPolicyState};
+use nv_stx_types::generation::{
+    BucketGeneration, CredentialGeneration, EndpointGeneration, PipelineGeneration,
+};
+use nv_stx_types::id::{
+    BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, PrincipalId, SecurityDomainId,
+    TenantId,
+};
+use nv_stx_types::profile::Selection;
+use nv_stx_types::{
+    BucketContext, BucketEncryptionSummary, Cbe, CredentialRef, EncryptionSummary, FolderPrefix,
+    PolicyGuardKey,
+};
 
 fn bucket_id(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -137,8 +148,56 @@ fn present(g: u64) -> GuardRead {
     GuardRead::Present(NonZeroU64::new(g).unwrap())
 }
 
-fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyGuardValues {
-    PolicyGuardValues { guards }
+fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
+    PolicyStateAnswer {
+        guards,
+        bucket: None,
+    }
+}
+
+/// A well-formed SEAM-02 §3.13 `BucketContext` built through nv-stx-types' public constructors (explicit `none`
+/// for dedup, compression and encryption, as a plain bucket has).
+fn bucket_context() -> BucketContext {
+    BucketContext {
+        bucket: bucket_id(0x30),
+        bucket_generation: BucketGeneration::new(2).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes([0x0E; 16]).unwrap(),
+            mode: EncryptionSummary::None,
+            security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+        },
+    }
+}
+
+#[test]
+fn ct_md_65_policy_state_answer_bucket_only_when_named() {
+    let ctx = bucket_context();
+    // oracle: the value is a well-formed SEAM-02 value (its DM-CBE round-trips), not a hand-made stub
+    assert_eq!(
+        BucketContext::from_cbe_slice(&ctx.to_cbe_vec()).unwrap(),
+        ctx
+    );
+    let guards: Vec<_> = readable_kinds()
+        .into_iter()
+        .map(|k| (k, present(3)))
+        .collect();
+    let named = req(readable_kinds(), Some(b"photos".to_vec()));
+    let unnamed = req(readable_kinds(), None);
+    let with = |bucket| PolicyStateAnswer {
+        guards: guards.clone(),
+        bucket,
+    };
+    // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
+    assert!(with(Some(ctx.clone())).check_against(&named).is_ok());
+    assert!(with(None).check_against(&named).is_ok());
+    // PRESERVE: no bucket named, none answered
+    assert!(with(None).check_against(&unnamed).is_ok());
+    // DENY: a bucket context the request did not ask for
+    let e = with(Some(ctx)).check_against(&unnamed).unwrap_err();
+    assert!(!e.is_evidence_rejection());
 }
 
 #[test]
