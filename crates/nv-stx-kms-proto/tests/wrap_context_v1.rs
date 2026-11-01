@@ -83,7 +83,7 @@ fn summary(c: &WrapContext) -> String {
 fn vectors_cover_both_halves() {
     let all = cases();
     assert_eq!(all.iter().filter(|c| c.fields.is_some()).count(), 4);
-    assert_eq!(all.iter().filter(|c| c.error.is_some()).count(), 23);
+    assert_eq!(all.iter().filter(|c| c.error.is_some()).count(), 27);
 }
 
 #[test]
@@ -174,6 +174,52 @@ fn construction_refuses_unencrypted_and_invalid_suites() {
 }
 
 #[test]
+fn construction_applies_the_security_domain_column_both_ways() {
+    // The §3.4 Security domain column (seam 0.4): required purposes need a non-zero domain, absent ones all-zero.
+    for p in [
+        KeyPurpose::ObjectRecord,
+        KeyPurpose::ManifestAuth,
+        KeyPurpose::KeyRecordVerify,
+    ] {
+        assert_eq!(
+            WrapContext::new(WrapContextFields {
+                purpose: p,
+                security_domain: None,
+                ..fields()
+            }),
+            Err(WrapContextError::SecurityDomainRequired),
+            "{p:?}"
+        );
+        WrapContext::new(WrapContextFields {
+            purpose: p,
+            ..fields()
+        })
+        .unwrap();
+    }
+    for p in [
+        KeyPurpose::Fingerprint,
+        KeyPurpose::MetadataValue,
+        KeyPurpose::AuditSeal,
+        KeyPurpose::BackupWrap,
+    ] {
+        assert_eq!(
+            WrapContext::new(WrapContextFields {
+                purpose: p,
+                ..fields()
+            }),
+            Err(WrapContextError::SecurityDomainForbidden),
+            "{p:?}"
+        );
+        WrapContext::new(WrapContextFields {
+            purpose: p,
+            security_domain: None,
+            ..fields()
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn ct_key_10_every_field_is_bound() {
     // Changing any one field changes the bytes (SEAM-15 INV-KEY-14): no field is left out of the context.
     let base = WrapContext::new(fields()).unwrap().to_bytes();
@@ -197,11 +243,12 @@ fn ct_key_10_every_field_is_bound() {
             ..fields()
         },
         WrapContextFields {
-            security_domain: None,
+            security_domain: Some(SecurityDomainId::from_bytes(b16(0x5D02)).unwrap()),
             ..fields()
         },
         WrapContextFields {
-            purpose: KeyPurpose::BackupWrap,
+            // another required-domain purpose, so the context stays valid (§3.4 0.4)
+            purpose: KeyPurpose::ManifestAuth,
             ..fields()
         },
         WrapContextFields {

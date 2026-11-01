@@ -10,7 +10,10 @@ Written from the seam documents, not from the Rust code:
 - envelope_version 1 only (§3.7.1, §5); purposes 0x0001-0x0007 implemented, 0x0000 invalid, 0x0008/0x0009 and
   0x8000-0x8FFF not implemented, 0xF000-0xFFFF test-only, the rest unknown (§3.4);
 - suite 0x0000 invalid in every family and 0x0201 `none` has no envelope (SEAM-02 §3.11, INV-DM-14);
-- tenant, namespace, BEP and key ID are non-zero IDs; key_version >= 1; the security domain has no zero rule here.
+- tenant, namespace, BEP and key ID are non-zero IDs; key_version >= 1;
+- (SEAM-15 0.4, §3.4 `Security domain` column) the security domain is required (non-zero) for object-record,
+  manifest-auth and key-record-verify, absent (all-zero) for fingerprint, metadata-value, audit-seal and backup-wrap;
+  checked after the purpose is known.
 
 Run: python3 -I tools/fixture-ref/wrap_context.py [--print | --check]
 """
@@ -80,6 +83,11 @@ def cases():
     bad("x-purpose-8", "Purpose(NotImplemented)", purpose=8)
     bad("x-purpose-test-only", "Purpose(TestOnly)", purpose=0xF000)
     bad("x-purpose-unknown", "Purpose(Unknown)", purpose=0x000A)
+    # Security domain column (0.4): each refusal beside a valid twin (v-object-record-kwp, v-backup-wrap-zero-domain).
+    bad("x-domain-required", "SecurityDomainRequired", purpose=1, sd=Z)
+    bad("x-domain-required-manifest-auth", "SecurityDomainRequired", purpose=2, sd=Z)
+    bad("x-domain-forbidden", "SecurityDomainForbidden", purpose=6, sd=SD)
+    bad("x-domain-forbidden-metadata-value", "SecurityDomainForbidden", purpose=4, sd=SD)
     bad("x-zero-version", "ZeroVersion", version=0)
     bad("x-zero-key-id", "ZeroKeyId", key_id=Z)
     bad("x-suite-invalid", "SuiteInvalid", suite=0x0000)

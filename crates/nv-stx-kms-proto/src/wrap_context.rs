@@ -13,7 +13,7 @@
 //! | 6 | 16 | `tenant_id` |
 //! | 22 | 16 | `namespace_id` |
 //! | 38 | 16 | `bucket_encryption_profile_id` |
-//! | 54 | 16 | `security_domain_id` (from the record header) |
+//! | 54 | 16 | `security_domain_id` (record header; non-zero exactly for `required` purposes, §3.4 0.4) |
 //! | 70 | 2 | `purpose` |
 //! | 72 | 8 | `key_version` |
 //! | 80 | 16 | `key_id` |
@@ -136,6 +136,10 @@ pub enum WrapContextError {
     ZeroBep,
     /// The purpose code is refused by the §3.4 registry.
     Purpose(PurposeError),
+    /// A purpose whose §3.4 `Security domain` column is `required` has an all-zero `security_domain_id` (0.4).
+    SecurityDomainRequired,
+    /// A purpose whose §3.4 `Security domain` column is `absent` has a non-zero `security_domain_id` (0.4).
+    SecurityDomainForbidden,
     /// `key_version` is 0.
     ZeroVersion,
     /// `key_id` is all-zero.
@@ -165,7 +169,7 @@ pub struct WrapContextFields {
     pub scope: NamespaceScope,
     /// Bucket encryption profile (KEY_CONTEXT).
     pub bep: BucketEncryptionProfileId,
-    /// Security domain (record header); `None` encodes all-zero bytes.
+    /// Security domain (record header); `None` encodes all-zero bytes, which only the namespace-wide purposes allow.
     pub security_domain: Option<SecurityDomainId>,
     /// Purpose (KEY_CONTEXT).
     pub purpose: KeyPurpose,
@@ -187,6 +191,7 @@ impl WrapContext {
     /// # Errors
     /// `SuiteInvalid` for suite `0x0000`, `SuiteNone` for suite `none` (`0x0201`).
     pub fn new(f: WrapContextFields) -> Result<Self, WrapContextError> {
+        check_domain(f.purpose, f.security_domain)?;
         check_suite(f.suite_code)?;
         Ok(Self {
             scope: f.scope,
@@ -269,11 +274,12 @@ impl WrapContext {
             .map_err(|_| WrapContextError::ZeroNamespace)?;
         let bep = BucketEncryptionProfileId::from_bytes(r.array().map_err(short)?)
             .map_err(|_| WrapContextError::ZeroBep)?;
-        // §3.7.2 takes the security domain from the record header and states no zero rule; all-zero reads as None.
+        // All-zero reads as None here; whether that is allowed depends on the purpose (checked just below, §3.4 0.4).
         let security_domain = SecurityDomainId::from_bytes(r.array().map_err(short)?).ok();
         // SEAM-15 INV-KEY-25: an unknown or unimplemented purpose is refused.
         let purpose =
             KeyPurpose::from_code(r.u16().map_err(short)?).map_err(WrapContextError::Purpose)?;
+        check_domain(purpose, security_domain)?;
         let key_version =
             KeyVersion::new(r.u64().map_err(short)?).map_err(|_| WrapContextError::ZeroVersion)?;
         let key_id = KeyId::from_bytes(r.array().map_err(short)?)
@@ -337,6 +343,20 @@ impl WrapContext {
     /// The wrap algorithm.
     pub const fn wrap_alg(&self) -> WrapAlg {
         self.wrap_alg
+    }
+}
+
+/// The §3.4 `Security domain` column (0.4): `required` purposes carry a non-zero domain, the namespace-wide (`absent`)
+/// purposes carry all-zero; the other case is refused in both directions.
+const fn check_domain(
+    purpose: KeyPurpose,
+    security_domain: Option<SecurityDomainId>,
+) -> Result<(), WrapContextError> {
+    // SEAM-15 INV-KEY-14: the domain is bound exactly when the purpose has one, so the bytes never bind less.
+    match (purpose.is_namespace_wide(), security_domain.is_some()) {
+        (false, false) => Err(WrapContextError::SecurityDomainRequired),
+        (true, true) => Err(WrapContextError::SecurityDomainForbidden),
+        _ => Ok(()),
     }
 }
 

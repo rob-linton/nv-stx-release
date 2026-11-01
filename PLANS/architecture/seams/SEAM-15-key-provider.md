@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -246,20 +246,26 @@ configured ingress key purposes (MVP §3 L137-L138). [PROPOSED] The purpose regi
 (`schemas/records/key/purposes.v1.toml`, append-only, `0x0000` invalid) and the role table below; the KMS enforces
 the table authoritatively and the client filters by its compiled role as defence in depth.
 
-| Code | Name | Material released | Ops (`KeyOps`) | Roles allowed | Size | Status |
-|---|---|---|---|---|---|---|
-| 0x0001 | `object-record` | Intermediate wrapping key (IWK) lease, or DEK batch/remote unwrap in pool mode | `WRAP`, `UNWRAP` | storage | IWK 32 B; DEK 32 B (AES-256) | M1 when CP-011 selected |
-| 0x0002 | `manifest-auth` | Working MAC key | `MAC`, `MAC_VERIFY` | storage | 48 B (HMAC-SHA-384) | M1 when the encrypted domain requires authenticated manifests/stripe descriptors (SEAM-04 §3.12-§3.13) |
-| 0x0003 | `fingerprint` | Namespace fingerprint secret | `FINGERPRINT` | storage | 32 B (HMAC-SHA-256) | M1 when CP-009 selected |
-| 0x0004 | `metadata-value` | Working sealing key | `SEAL`, `OPEN` | storage (CP-019 broker) | 32 B | when selected |
-| 0x0005 | `audit-seal` | Working sealing key | `SEAL` (writers), `OPEN` (audit reader role, SEAM-18) | storage; lb only if configured; `AuditReader` | 32 B | when selected |
-| 0x0006 | `backup-wrap` | IWK lease for backup segment DEKs | `WRAP`, `UNWRAP` | `BackupWorker` | 32 B | when the backup encryption profile is selected |
-| 0x0007 | `key-record-verify` | Public verification keys only | `VERIFY` | any admitted role | per `SigAlg` | M1 classical; M2 ML-DSA-65 |
-| 0x0008 | `fabric-protection` | reserved; decoding ⇒ `PurposeNotImplemented` | - | - | - | only if OD-KEY-09 selects KMS-keyed fabric protection |
-| 0x0009 | `ingress-sse` | reserved for FF-023 SSE | - | - | - | future (FUTURE-FEATURES L192) |
-| 0x000A-0x7FFF | reserved baseline | - | - | - | - | - |
-| 0x8000-0x8FFF | confidential-layer purposes | baseline client and KMS reject (`PurposeNotImplemented`) | - | - | - | C-phase; [PROPOSED] range, [ARCH] rejection of unimplemented profiles (MVP §4 L333) |
-| 0xF000-0xFFFF | test-only | rejected by production-mode KMS | - | - | - | - |
+| Code | Name | Material released | Ops (`KeyOps`) | Roles allowed | Size | Status | Security domain (0.4) |
+|---|---|---|---|---|---|---|---|
+| 0x0001 | `object-record` | Intermediate wrapping key (IWK) lease, or DEK batch/remote unwrap in pool mode | `WRAP`, `UNWRAP` | storage | IWK 32 B; DEK 32 B (AES-256) | M1 when CP-011 selected | required |
+| 0x0002 | `manifest-auth` | Working MAC key | `MAC`, `MAC_VERIFY` | storage | 48 B (HMAC-SHA-384) | M1 when the encrypted domain requires authenticated manifests/stripe descriptors (SEAM-04 §3.12-§3.13) | required |
+| 0x0003 | `fingerprint` | Namespace fingerprint secret | `FINGERPRINT` | storage | 32 B (HMAC-SHA-256) | M1 when CP-009 selected | absent (all-zero) |
+| 0x0004 | `metadata-value` | Working sealing key | `SEAL`, `OPEN` | storage (CP-019 broker) | 32 B | when selected | absent (all-zero) |
+| 0x0005 | `audit-seal` | Working sealing key | `SEAL` (writers), `OPEN` (audit reader role, SEAM-18) | storage; lb only if configured; `AuditReader` | 32 B | when selected | absent (all-zero) |
+| 0x0006 | `backup-wrap` | IWK lease for backup segment DEKs | `WRAP`, `UNWRAP` | `BackupWorker` | 32 B | when the backup encryption profile is selected | absent (all-zero) |
+| 0x0007 | `key-record-verify` | Public verification keys only | `VERIFY` | any admitted role | per `SigAlg` | M1 classical; M2 ML-DSA-65 | required |
+| 0x0008 | `fabric-protection` | reserved; decoding ⇒ `PurposeNotImplemented` | - | - | - | only if OD-KEY-09 selects KMS-keyed fabric protection | - |
+| 0x0009 | `ingress-sse` | reserved for FF-023 SSE | - | - | - | future (FUTURE-FEATURES L192) | - |
+| 0x000A-0x7FFF | reserved baseline | - | - | - | - | - | - |
+| 0x8000-0x8FFF | confidential-layer purposes | baseline client and KMS reject (`PurposeNotImplemented`) | - | - | - | C-phase; [PROPOSED] range, [ARCH] rejection of unimplemented profiles (MVP §4 L333) | - |
+| 0xF000-0xFFFF | test-only | rejected by production-mode KMS | - | - | - | - | - |
+
+[PROPOSED] (0.4) The `Security domain` column governs every structure that carries a `security_domain_id` for a
+purpose (`KeyRef v1` §3.3, `KeyDomain` §3.9, `WrapContext v1` §3.7.2): **required** means a non-zero
+`SecurityDomainId` (all-zero is invalid in every SEAM-02 ID kind, INV-DM-24); **absent** means all-zero (the
+namespace-wide purposes). A decoder refuses the other case in both directions, so the bytes always bind the
+namespace, bucket and domain the architecture asks for [ARCH] (MVP §10 L713).
 
 ```rust
 // crates/nv-stx-kms-proto/src/registry.rs
@@ -395,6 +401,14 @@ and format identity are bound into envelope context (MVP §10 L637). [PROPOSED] 
 | 98 | 2 | `suite_version` | record `encryption_version` |
 | 100 | 2 | `wrap_alg` | WRAPPED_DEK |
 | 102 | 2 | `envelope_version` | KEY_CONTEXT |
+
+[PROPOSED] (0.4) Decoding checks the fields in order and refuses: a length other than 104, a prefix other than
+`"NXA1"`, a kind other than 3; an all-zero tenant, namespace or BEP; a purpose the registry refuses; a
+`security_domain_id` that breaks the purpose's `Security domain` column (§3.4: all-zero for a `required` purpose,
+non-zero for an `absent` one; checked once the purpose is known); `key_version` 0; an all-zero key ID; `suite_code` 0x0000 or `none` (0x0201: a `none` record has no envelope, SEAM-02
+INV-DM-14); a `wrap_alg` refused by §3.7.3; and an `envelope_version` other than 1 (INV-KEY-25). Golden vectors:
+`crates/nv-stx-kms-proto/tests/vectors/wrap-context-v1.txt`, generated by the independent reference
+`tools/fixture-ref/wrap_context.py`.
 
 The context deliberately excludes the record ID so pooled DEKs can be wrapped before a record is allocated, and
 excludes physical fields so relocation and same-profile rewrap do not touch the record ciphertext (SEAM-04 §3.11).
@@ -1692,3 +1706,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA AES-GCM qualification, the §9 fsp01 heading and the OD-KEY-22 qualification target name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39), and the §9 key-cache benchmark note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); OD-KEY-22's default is otherwise unchanged; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease`). §3.1: the lease-path value types SEAM-22 records or decides over (`KeySelector`, `AuthorityStamp`, `KeyTransportReport` with `TransportKind`, `KxClass`, `AuthClass` and `HopProtection`) move from the client's `provider.rs`/`report.rs` to the new `nv-stx-kms-proto/src/lease_types.rs`, because `nv-stx-kms-core` needs them and the KMS links the proto, not the client (SEAM-01 §3.6); the client re-exports them. The client `provider.rs` sketch notes the proto home of `KeyDomain`, `KeyRef`, `KeyVersion`, `KeySelector`. §3.11: `AuthorityStamp.member_id` is the SEAM-02 `KmsMemberId` and stamps order lexicographically on (`term`, `commit_index`, `member_id`). §3.19 [PROPOSED]: the report is construct-validated (labelling rules 1-6 under INV-KEY-20, -25, -39) and acceptance is a separate `meets_profile` check (INV-KEY-15, -16) mapping to `TRANSPORT_PROFILE_MISMATCH`; the canonical encoding behind SEAM-22 `transport_digest` is recorded as still to be defined. No wire, record or ID change; no INV, CT or OD added or renumbered |
 | 0.3 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (the last SEAM-15 prerequisite of SEAM-22 `decide_lease`). §3.19: `KeyTransportReport v1` canonical bytes, a DM-CBE/1 struct with code `0x1502` (registered in `schemas/records/dm/struct-codes.v1.json` under the SEAM-02 §3.16a owner-assigns rule), schema version 1, with u16 variant codes for `TransportKind`, `KxClass` and `AuthClass` and the hops as a sorted set; decoding refuses malformed bytes, another struct code, another schema version, an unknown variant code and every construction rule, so it never yields a report the constructor refuses; `LeaseRecord.transport_digest` is SHA-256 of these bytes, computed by the KMS. Rule 7 added: hop labels at most 63 bytes, hops distinct and held in canonical order. §5: a "Canonical structs" row for `KeyRef v1` and `KeyTransportReport v1`. Golden vectors from the independent reference `tools/fixture-ref/transport_report.py`. No wire (prost) change; no INV, CT or OD added or renumbered |
+| 0.4 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease` slice 3, `Unwrap`), on the document owner's ruling (nv-stx, #200): §3.4 purpose table gains a `Security domain` column (`required` for `object-record`, `manifest-auth`, `key-record-verify`; `absent`, all-zero, for `fingerprint`, `metadata-value`, `audit-seal`, `backup-wrap`, the namespace-wide set §3.3 already used) that governs `KeyRef v1`, `KeyDomain` and `WrapContext v1` alike, refused in both directions; §3.7.2 states the `WrapContext v1` decode order and refusals and names its golden vectors (`nv-stx-kms-proto/src/wrap_context.rs`, independent reference `tools/fixture-ref/wrap_context.py`). No layout, wire or ID change; no INV, CT or OD added or renumbered |
