@@ -234,7 +234,9 @@ pub fn select_transport(
         };
     }
     // An https-only client profile: HTTPS is that client's ordinary path, not a fallback (§3.2 profile table).
-    if leg == TransferLeg::Tl05CuObjectDirect && profile.accelerated_client == ClientPolicy::HttpsOnly {
+    if leg == TransferLeg::Tl05CuObjectDirect
+        && profile.accelerated_client == ClientPolicy::HttpsOnly
+    {
         return if allowed(FabricProtection::TlsStream) {
             T::Use {
                 kind: TransportKind::ClientHttps,
@@ -256,7 +258,9 @@ pub fn select_transport(
     // Steps 3-4: only a fresh Reachable fact counts; unknown or stale reachability is unavailable.
     if let Reachability::Reachable(p) = f.reachability {
         let rdma_profile = match leg {
-            TransferLeg::Tl05CuObjectDirect => profile.accelerated_client != ClientPolicy::HttpsOnly,
+            TransferLeg::Tl05CuObjectDirect => {
+                profile.accelerated_client != ClientPolicy::HttpsOnly
+            }
             _ => profile.remote_bulk != RemoteBulkPolicy::CompatOnly,
         };
         if !rdma_profile {
@@ -276,7 +280,9 @@ pub fn select_transport(
     }
     // Step 5: one other eligible worker, at most once.
     let compat_leg = match leg {
-        TransferLeg::Tl05CuObjectDirect => profile.accelerated_client != ClientPolicy::CuObjectStrict,
+        TransferLeg::Tl05CuObjectDirect => {
+            profile.accelerated_client != ClientPolicy::CuObjectStrict
+        }
         _ => matches!(
             profile.remote_bulk,
             RemoteBulkPolicy::RdmaPreferredCompat | RemoteBulkPolicy::CompatOnly
