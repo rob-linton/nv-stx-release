@@ -707,6 +707,36 @@ mod tests {
         assert!(check_feature_grants(&ok, &l).ok());
     }
 
+    /// SEAM-01 §3.5 (L481), XO ruling of 1 November 2026: nv-stx-kms mints its KEY (0x0060-0x0064) and KMS
+    /// (0x0070-0x0076) kinds through the nv-stx-kernel it links, never through a mint grant of its own; the
+    /// OD-DM-17 allowlist stays kernel, verifier and console.
+    #[test]
+    fn ct_ws_23_kms_mints_through_the_kernel() {
+        let l = layers();
+        // DENY: a direct mint grant for the KMS service or its client library is refused (INV-WS-40) ...
+        for pkg in ["nv-stx-kms", "nv-stx-kms-client"] {
+            let direct = ws(vec![test_pkg(pkg, json!({}), &["nv-stx-types/mint-ids"])]);
+            assert!(check_feature_grants(&direct, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // ... and nv-stx-kms has no [mint.kinds] entry, so no `TypedId::generate` call site of its own is allowed
+        assert!(!l.mint_kinds().contains_key("nv-stx-kms"));
+        assert!(!l.mint_kinds().contains_key("nv-stx-kms-client"));
+        // PRESERVE: the route exists: nv-stx-kms links nv-stx-kernel (an allowed edge) and the kernel holds
+        // mint-ids for every kind (no [mint.kinds] restriction applies to it)
+        let route = ws(vec![
+            test_pkg("nv-stx-kms", json!({}), &["nv-stx-kernel", "nv-stx-types"]),
+            test_pkg(
+                "nv-stx-kernel",
+                json!({}),
+                &["nv-stx-types/mint-context,mint-ids"],
+            ),
+        ]);
+        assert!(check_feature_grants(&route, &l).ok());
+        let edges = only_edges(&route, &l);
+        assert!(edges.ok(), "{edges:?}");
+        assert!(!l.mint_kinds().contains_key("nv-stx-kernel"));
+    }
+
     #[test]
     fn ct_ws_23_mint_kind_call_sites() {
         let l = layers();

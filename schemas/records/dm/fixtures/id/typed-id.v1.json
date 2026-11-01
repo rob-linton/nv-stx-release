@@ -1,0 +1,189 @@
+{
+  "description": "Golden cases for TypedId (SEAM-02 §3.2, §3.16; CT-DM-02, CT-DM-22): `valid` maps the 16 DM-CBE bytes to the canonical text for several kinds; every `invalid` text must be rejected by the TenantId parser with the named error.",
+  "generator": "tools/fixture-ref/dm_slice2.py (Python int/hashlib; shares no code with nv-stx-types)",
+  "seam": "SEAM-02",
+  "valid": [
+    {
+      "kind": "TenantId",
+      "prefix": "tn",
+      "case": "one",
+      "bytes_hex": "00000000000000000000000000000001",
+      "text": "tn_00000000000000000000000001"
+    },
+    {
+      "kind": "TenantId",
+      "prefix": "tn",
+      "case": "max",
+      "bytes_hex": "ffffffffffffffffffffffffffffffff",
+      "text": "tn_7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    },
+    {
+      "kind": "TenantId",
+      "prefix": "tn",
+      "case": "ascending",
+      "bytes_hex": "000102030405060708090a0b0c0d0e0f",
+      "text": "tn_00041061050r3gg28a1c60t3gf"
+    },
+    {
+      "kind": "TenantId",
+      "prefix": "tn",
+      "case": "high-bit",
+      "bytes_hex": "80000000000000000000000000000000",
+      "text": "tn_40000000000000000000000000"
+    },
+    {
+      "kind": "TenantId",
+      "prefix": "tn",
+      "case": "sha256-of-name",
+      "bytes_hex": "1634e115e06f08b4ab5133a9b64eccd0",
+      "text": "tn_0p6kghbr3f12tapm9kn6v4xk6g"
+    },
+    {
+      "kind": "KeyId",
+      "prefix": "ky",
+      "case": "one",
+      "bytes_hex": "00000000000000000000000000000001",
+      "text": "ky_00000000000000000000000001"
+    },
+    {
+      "kind": "KeyId",
+      "prefix": "ky",
+      "case": "max",
+      "bytes_hex": "ffffffffffffffffffffffffffffffff",
+      "text": "ky_7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    },
+    {
+      "kind": "KeyId",
+      "prefix": "ky",
+      "case": "ascending",
+      "bytes_hex": "000102030405060708090a0b0c0d0e0f",
+      "text": "ky_00041061050r3gg28a1c60t3gf"
+    },
+    {
+      "kind": "KeyId",
+      "prefix": "ky",
+      "case": "high-bit",
+      "bytes_hex": "80000000000000000000000000000000",
+      "text": "ky_40000000000000000000000000"
+    },
+    {
+      "kind": "KeyId",
+      "prefix": "ky",
+      "case": "sha256-of-name",
+      "bytes_hex": "65f5474045b4367e3a084a9027313580",
+      "text": "ky_35yn3m0hdm6sz3m22aj0kk2dc0"
+    },
+    {
+      "kind": "RewrapCampaignId",
+      "prefix": "kz",
+      "case": "one",
+      "bytes_hex": "00000000000000000000000000000001",
+      "text": "kz_00000000000000000000000001"
+    },
+    {
+      "kind": "RewrapCampaignId",
+      "prefix": "kz",
+      "case": "max",
+      "bytes_hex": "ffffffffffffffffffffffffffffffff",
+      "text": "kz_7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    },
+    {
+      "kind": "RewrapCampaignId",
+      "prefix": "kz",
+      "case": "ascending",
+      "bytes_hex": "000102030405060708090a0b0c0d0e0f",
+      "text": "kz_00041061050r3gg28a1c60t3gf"
+    },
+    {
+      "kind": "RewrapCampaignId",
+      "prefix": "kz",
+      "case": "high-bit",
+      "bytes_hex": "80000000000000000000000000000000",
+      "text": "kz_40000000000000000000000000"
+    },
+    {
+      "kind": "RewrapCampaignId",
+      "prefix": "kz",
+      "case": "sha256-of-name",
+      "bytes_hex": "22e7bbe13a3dfe4b7edd208132b2b482",
+      "text": "kz_12wyxy2ehxzs5qxq90g4sb5d42"
+    }
+  ],
+  "invalid": [
+    {
+      "case": "all-zero (InvalidId)",
+      "text": "tn_00000000000000000000000000",
+      "error": "InvalidId"
+    },
+    {
+      "case": "uppercase",
+      "text": "tn_00041061050R3GG28A1C60T3GF",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "uppercase-prefix",
+      "text": "TN_00041061050r3gg28a1c60t3gf",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "letter-i",
+      "text": "tn_00041061050r3gg28a1c60t3gi",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "letter-l",
+      "text": "tn_00041061050r3gg28a1c60t3gl",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "letter-o",
+      "text": "tn_00041061050r3gg28a1c60t3go",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "letter-u",
+      "text": "tn_00041061050r3gg28a1c60t3gu",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "top-bits-set",
+      "text": "tn_80041061050r3gg28a1c60t3gf",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "25-digits",
+      "text": "tn_00041061050r3gg28a1c60t3g",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "27-digits",
+      "text": "tn_00041061050r3gg28a1c60t3gf0",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "padding",
+      "text": "tn_00041061050r3gg28a1c60t3gf=",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "wrong-prefix",
+      "text": "ns_00041061050r3gg28a1c60t3gf",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "no-separator",
+      "text": "tn00041061050r3gg28a1c60t3gf",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "dash-separator",
+      "text": "tn-00041061050r3gg28a1c60t3gf",
+      "error": "NonCanonicalText"
+    },
+    {
+      "case": "empty",
+      "text": "",
+      "error": "NonCanonicalText"
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -197,13 +197,21 @@ impl<K: IdKind> TypedId<K> {
     /// 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8; nv-stx-metadata, CP-019 and every provider never. Other authorities obtain fresh IDs
     /// through the kernel (directly or through a kernel allocation capability).
     #[cfg(feature = "mint-ids")]
-    pub fn generate(rng: &mut impl rand_core::CryptoRngCore) -> Self { /* loop until non-zero */ }
+    /// The caller supplies the OS CSPRNG (getrandom or aws-lc-rs) through `IdEntropy`; an all-zero draw is retried
+    /// at most 4 times, then `InvalidId` (a broken source), never an endless loop.
+    pub fn generate(entropy: &mut impl IdEntropy) -> Result<Self, DomainError>;
     pub fn from_bytes(b: [u8; 16]) -> Result<Self, DomainError>;   // rejects all-zero
     pub fn as_bytes(&self) -> &[u8; 16];
     pub fn parse_text(s: &str) -> Result<Self, DomainError>;       // canonical form only
     pub fn to_text(&self) -> String;
 }
 
+/// Entropy for `TypedId::generate`, implemented by the caller over the OS CSPRNG. A crate trait rather than
+/// `rand_core`: `rand_core` 0.6 contains `unsafe` and is not `[pure]`, which the SEAM-01 §3.3 L0 row requires.
+pub trait IdEntropy { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError>; }
+
+/// Declares the kind marker and `pub type $name = TypedId<$kind>;` (one representation for every kind; the
+/// `pub struct NodeId(TypedId<..>)` lines of §3.7 are this alias).
 macro_rules! define_id { ($name:ident, $kind:ident, $prefix:literal, $code:literal) => { /* ... */ } }
 define_id!(TenantId,                 TenantKind,    "tn",  0x0001);
 define_id!(NamespaceId,              NamespaceKind, "ns",  0x0002);
@@ -1329,10 +1337,16 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | Name types (≤ 63 bytes) | 1-byte length + bytes |
 | `ObjectKey`, `FolderPrefix`, `Issuer`, `Subject` | 2-byte big-endian length + bytes |
 | `ArtifactDigest` | 32 raw bytes; no length prefix, no struct header (§3.7b) |
-| `Option<T>` | `0x00`, or `0x01` followed by `T` |
+| `ProfileRef` | the profile ID as a name type (1-byte length + bytes) then `version` u16; no struct header (an embedded value, like `TypedId`) |
+| `TenantScope`, `NamespaceScope` | their IDs in declared order (16 / 32 bytes); no struct header (fixed composites of IDs) |
+| `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
-| set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject |
+| set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject; a count that the remaining bytes cannot hold ⇒ reject before any allocation |
 | struct | 2-byte struct code (registry §3.16a) + 2-byte schema version + fields in declared order |
+
+Decoding failures (truncated input, trailing bytes after a complete value, a bool or `Option` tag outside its
+values, an unsorted or duplicate set, an untrusted count beyond the input) are `DomainError::MalformedEncoding`; an
+unknown struct code is `UnsupportedSchema` (§3.16a) [PROPOSED].
 
 [PROPOSED] Associated-data content and the one DM identity prefix (final envelopes and record framing are
 PF's and KEY's; OD-DM-19 closed with (a)). A record binds to its domain, not its bucket, so same-domain reuse
@@ -1429,7 +1443,8 @@ mint-context = ["mint-ids"]    # RequestContext constructors and with_resolved; 
 serde = ["dep:serde"]          # JSON/text forms for nv-stx-mgmt-api, nv-stxctl, SDK
 [dependencies]
 nv-stx-errors = { path = "../nv-stx-errors" }                                 # the only workspace dependency (L0)
-rand_core = { version = "<pinned by SEAM-01>", default-features = false }   # trait only; RNG supplied by caller
+# no rand_core: TypedId::generate takes the crate trait IdEntropy (rand_core 0.6 contains `unsafe`, so it is not
+# [pure] and the SEAM-01 §3.3 L0 row excludes it); the caller supplies the OS CSPRNG
 serde = { version = "<pinned by SEAM-01>", optional = true, default-features = false, features = ["derive"] }
 ```
 
@@ -1548,7 +1563,7 @@ pub enum DomainError {
     UnknownRequiredCapability, UnknownCriticalExtension, ProfileDowngradeForbidden, TrustClassImmutable,
     EncryptionProfileImmutable, OwnershipMissing, OwnershipMismatch, ScopeMismatch, StaleGeneration,
     GenerationOverflow, LengthOverflow, RangeInvalid, TokenInvalid, IllegalTransition { from: u16, event: u16 },
-    Tombstoned, UnsupportedSchema, ContextWidening,
+    Tombstoned, UnsupportedSchema, ContextWidening, MalformedEncoding,
 }
 ```
 
@@ -1563,6 +1578,7 @@ pub enum DomainError {
 | `ProfileDowngradeForbidden`, `TrustClassImmutable`, `EncryptionProfileImmutable`, `IllegalTransition` | `DM_IMMUTABLE`, `DM_ILLEGAL_TRANSITION` | `state_conflict` | `no` | Detail carries the new-bucket or new-namespace guidance (§3.9, §3.10) |
 | `OwnershipMissing`, `OwnershipMismatch`, `ScopeMismatch` | `DM_OWNERSHIP` | `permission_denied`, rendered through SEAM-20's concealment table (§3.9 there) | `no` | Must not disclose foreign existence [ARCH] (MVP §18 L1298; ADMIN §3 L102) |
 | `TokenInvalid` | `DM_TOKEN_INVALID` | `invalid_argument` | `no` | One uniform error whatever the cause (§3.14) [ARCH] (MVP §18 L1298) |
+| `MalformedEncoding` | `DM_MALFORMED_ENCODING` (owner proposal; SEAM-20 §3.6 lists no override) | `payload_invalid` | `no` | DM-CBE input that is truncated, has trailing bytes, an out-of-range bool or `Option` tag, an unsorted or duplicate set, or a count beyond the input (§3.16) [PROPOSED] |
 | `StaleGeneration` | `DM_STALE_GENERATION` | `stale_generation` | `refresh` (once, rule below) | After the one refresh fails, SEAM-20 §3.20 renders S3 `ServiceUnavailable` 503 |
 | `Tombstoned` | `DM_TOMBSTONED` | `not_found` | `no` | Old IDs and tokens never reach a new resource (INV-DM-27) |
 | `GenerationOverflow`, `ContextWidening` | `DM_GENERATION_OVERFLOW`, `DM_CONTEXT_WIDENING` | `internal` | `no` | Widening is a security alarm; overflow is practically unreachable at u64 |
@@ -1993,3 +2009,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: namespace `suspension_reason` and DR fence (`dr_fenced`; OD-DM-21, INV-DM-41, CT-DM-27); `ArtifactDigest` homed in §3.7b (CT-DM-28); `EndpointBinding` declared (§3.13); OD-DM-17 mint allowlist corrected to the §3.2 issuers; SEAM-14 row notes the `PolicyGuardKey`/`PolicyGuardSet` home under SEAM-03 OD-MD-25 (a); §3.16a struct-code vs `schema_id` high-byte note |
 | 0.2 | 1 November 2026 | WP-M0-07 slice 1: OD-DM-17 closed, crate edge (a) (SEAM-20 OD-ERR-01 (a), closed the same day) and minting (c), the per-kind allowlist already enforced by SEAM-01 `layers.toml` `[mint]`/`[mint.kinds]` and `check-layers`; SDK part per SEAM-01 OD-WS-06 (a). No type, encoding or ID changed |
 | 0.2 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): fsp01 facts in §2, the §3.11 `lz4` row and §9 follow the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39); version unchanged (editorial, no contract change) |
+| 0.3 | 1 November 2026 | WP-M0-07 DM slice 2 (types for SEAM-15/-22 CT-KMS-35/-06 and SEAM-11 inventory). §3.2: `TypedId::generate` takes the crate trait `IdEntropy` instead of `rand_core::CryptoRngCore` (`rand_core` 0.6.4 contains `unsafe`, `src/impls.rs` L70/L81, so it is not `[pure]` and the SEAM-01 §3.3 L0 row excludes it) and retries an all-zero draw at most 4 times before `InvalidId`; `define_id!` declares a type alias. §3.16: `ProfileRef`, `TenantScope` and `NamespaceScope` encoding rows; `Option` tag and set-count rules; the decoding-failure rule. §3.18: `rand_core` removed from the crate sketch. §6: `MalformedEncoding` (`DM_MALFORMED_ENCODING`, `payload_invalid`, `no`). Code: `id` (the DM kinds 0x0001, 0x0002, 0x000C, 0x000E, 0x0010, 0x0019, 0x002B, KEY 0x0060-0x0064, KMS 0x0070-0x0076 and ID 0x00E0-0x00E7, each checked against its owning seam's table), `scope`, `topology` (`ServiceRole`, `ServiceInstanceRef`, `InstanceRef`), `generation` (every §3.8 row), `canon` (DM-CBE/1, `StructCode`), `profile`; `schemas/records/dm/struct-codes.v1.json`; golden fixtures. No existing code, kind or encoding changed |

@@ -1,0 +1,65 @@
+{
+  "description": "Golden cases for Generation<K> (SEAM-02 §3.8, §3.16; CT-DM-16, CT-DM-22): a non-zero u64, DM-CBE 8 bytes big-endian, text and JSON a decimal string with no sign or leading zeros. Invalid texts are NonCanonicalText; invalid JSON documents fail to deserialize; invalid DM-CBE is MalformedEncoding.",
+  "generator": "tools/fixture-ref/dm_slice2.py (Python struct; shares no code with nv-stx-types)",
+  "seam": "SEAM-02",
+  "valid": [
+    {
+      "value": "1",
+      "cbe_hex": "0000000000000001",
+      "json": "\"1\""
+    },
+    {
+      "value": "2",
+      "cbe_hex": "0000000000000002",
+      "json": "\"2\""
+    },
+    {
+      "value": "255",
+      "cbe_hex": "00000000000000ff",
+      "json": "\"255\""
+    },
+    {
+      "value": "4294967296",
+      "cbe_hex": "0000000100000000",
+      "json": "\"4294967296\""
+    },
+    {
+      "value": "9007199254740993",
+      "cbe_hex": "0020000000000001",
+      "json": "\"9007199254740993\""
+    },
+    {
+      "value": "18446744073709551615",
+      "cbe_hex": "ffffffffffffffff",
+      "json": "\"18446744073709551615\""
+    }
+  ],
+  "invalid_text": [
+    "0",
+    "01",
+    "+1",
+    "-1",
+    "",
+    " 1",
+    "1 ",
+    "18446744073709551616",
+    "1e3",
+    "0x10",
+    "1.0"
+  ],
+  "invalid_json": [
+    "7",
+    "null",
+    "\"07\"",
+    "\"0\"",
+    "[\"7\"]",
+    "{\"g\":\"7\"}",
+    "7.0",
+    "true"
+  ],
+  "invalid_cbe_hex": [
+    "0000000000000000",
+    "00000000000000",
+    "000000000000000000"
+  ]
+}
