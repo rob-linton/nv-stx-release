@@ -327,6 +327,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_allowlist_cycles(layers));
     // 4. forbidden
     f.extend(check_forbidden(ws, layers));
+    // 4b. the fabric provider stays out of every default and generic feature set (CT-WS-54)
+    f.extend(check_fabric_feature_sets(ws, layers));
     // 5. mint features and kernel features
     f.extend(check_feature_grants(ws, layers));
     // 6. source-level rules
@@ -506,6 +508,67 @@ fn feature_edges(p: &Pkg) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The non-NVIDIA RDMA provider package (SEAM-10 §3.24), linked only under the services' `provider-fabric` feature.
+const FABRIC_PROVIDER: &str = "nv-stx-fabric-transport";
+
+/// Every `[features]` entry reachable from feature `root` of `p` (feature names, `dep:x`, `x/f` and `x?/f`).
+pub fn feature_closure(p: &Pkg, root: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x.clone()) {
+            continue;
+        }
+        if let Some(v) = p.features.get(&x) {
+            stack.extend(v.iter().cloned());
+        }
+    }
+    seen
+}
+
+/// Whether a feature closure activates the fabric provider dependency.
+fn enables_fabric(closure: &BTreeSet<String>) -> bool {
+    closure.iter().any(|e| {
+        e == FABRIC_PROVIDER
+            || e.strip_prefix("dep:") == Some(FABRIC_PROVIDER)
+            || e.split_once('/')
+                .is_some_and(|(d, _)| d.trim_end_matches('?') == FABRIC_PROVIDER)
+    })
+}
+
+/// SEAM-01 §3.22 and CT-WS-54: an `[artifacts]` package links the fabric provider only through an optional dependency
+/// that neither its `default` nor its `generic` feature set enables.
+fn check_fabric_feature_sets(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    for p in ws
+        .pkgs
+        .values()
+        .filter(|p| layers.artifacts.contains_key(&p.name))
+    {
+        // SEAM-01 INV-WS-02: the fabric shim stays out of every default and generic artifact (CT-WS-54).
+        if p.deps
+            .iter()
+            .any(|d| d.name == FABRIC_PROVIDER && d.kind == DepKind::Normal && !d.optional)
+        {
+            f.err(format!(
+                "INV-WS-02: {} depends on {FABRIC_PROVIDER} unconditionally; it may only be an optional dependency \
+                 behind provider-fabric (SEAM-01 §3.22, CT-WS-54)",
+                p.name
+            ));
+        }
+        for root in ["default", "generic"] {
+            if p.features.contains_key(root) && enables_fabric(&feature_closure(p, root)) {
+                f.err(format!(
+                    "INV-WS-02: {}'s `{root}` feature set enables {FABRIC_PROVIDER}; provider-fabric stays out of \
+                     every default and generic set (SEAM-01 §3.22, CT-WS-54)",
+                    p.name
+                ));
+            }
+        }
+    }
+    f
 }
 
 fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
@@ -977,6 +1040,92 @@ mod tests {
                 !check_forbidden(&w, &l).ok(),
                 "{from} must not reach nv-stx-fabric*"
             );
+        }
+        // nv-stx-helper is not a package: it is a bin target of the core-only nv-stx-agent package, so the
+        // nv-stx-agent case above covers it, and xtask dist checks the linked helper artifact.
+        assert!(l.core_only.bins.iter().any(|b| b == "nv-stx-helper"));
+        assert!(l.core_only.packages.iter().any(|p| p == "nv-stx-agent"));
+        assert!(l.layer_of("nv-stx-helper").is_none());
+    }
+
+    /// A service package as `cargo metadata` sees it: the `[features]` table and the optional fabric provider edge.
+    fn service_from_manifest(name: &str, manifest: &str) -> Pkg {
+        let t: toml::Table = manifest.parse().unwrap();
+        let mut p = test_pkg(name, meta(None), &[]);
+        if let Some(fs) = t.get("features").and_then(|v| v.as_table()) {
+            for (k, v) in fs {
+                let list = v.as_array().unwrap();
+                let vals = list.iter().map(|x| x.as_str().unwrap().to_owned());
+                p.features.insert(k.clone(), vals.collect());
+            }
+        }
+        let deps = t.get("dependencies").and_then(|v| v.as_table()).unwrap();
+        for (n, v) in deps {
+            let optional = v.get("optional").and_then(|o| o.as_bool()).unwrap_or(false);
+            let mut d = test_pkg("x", meta(None), &[n.as_str()]).deps.remove(0);
+            d.optional = optional;
+            p.deps.push(d);
+        }
+        p
+    }
+
+    /// CT-WS-54 (SEAM-01 §3.22): no `default` or `generic` feature closure of an `[artifacts]` package enables the
+    /// fabric provider, and no artifact depends on it unconditionally.
+    #[test]
+    fn ct_ws_54_fabric_stays_out_of_default_and_generic() {
+        let l = layers();
+        let fabric = || {
+            let mut d = test_pkg("x", meta(None), &["nv-stx-fabric-transport"])
+                .deps
+                .remove(0);
+            d.optional = true;
+            d
+        };
+        let feats = |pairs: &[(&str, &[&str])]| -> BTreeMap<String, Vec<String>> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.iter().map(|s| (*s).to_owned()).collect()))
+                .collect()
+        };
+        // DENY: default enables provider-fabric directly.
+        let mut p = test_pkg("nv-stx-storage", meta(None), &[]);
+        p.deps.push(fabric());
+        p.features = feats(&[
+            ("default", &["provider-fabric"]),
+            ("provider-fabric", &["dep:nv-stx-fabric-transport"]),
+        ]);
+        assert!(!check_fabric_feature_sets(&ws(vec![p.clone()]), &l).ok());
+        // DENY: generic reaches it through a chain and a dependency-feature form.
+        p.features = feats(&[
+            ("default", &[]),
+            ("generic", &["rdma"]),
+            ("rdma", &["nv-stx-fabric-transport?/x"]),
+        ]);
+        assert!(!check_fabric_feature_sets(&ws(vec![p.clone()]), &l).ok());
+        // DENY: an unconditional edge, whatever the features say.
+        let mut always = test_pkg("nv-stx-lb", meta(None), &["nv-stx-fabric-transport"]);
+        always.features = feats(&[("default", &[])]);
+        assert!(!check_fabric_feature_sets(&ws(vec![always]), &l).ok());
+        // PRESERVE: the real lb and storage manifests pass, while their provider-fabric feature does enable the
+        // provider (the detector is live on the real tables, so the pass is not vacuous).
+        for (name, manifest) in [
+            (
+                "nv-stx-lb",
+                include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+            ),
+            (
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+        ] {
+            let real = service_from_manifest(name, manifest);
+            assert!(real.features.contains_key("default") && real.features.contains_key("generic"));
+            assert!(
+                enables_fabric(&feature_closure(&real, "provider-fabric")),
+                "{name}"
+            );
+            let f = check_fabric_feature_sets(&ws(vec![real]), &l);
+            assert!(f.ok(), "{name}: {f:?}");
         }
     }
 
