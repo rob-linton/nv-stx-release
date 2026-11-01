@@ -6,6 +6,9 @@
 //! `argv[0]` selects the mode:
 //! - `forbidden`: one syscall outside the allowlist (`socket`, through `UdpSocket::bind`) before serving;
 //! - `panic`: `put.admit` panics (the SDK's abort hook ends the process);
+//! - `spin`: `put.admit` busy-waits 3 s before answering (a slow gate for the F82 deadline and kill tests; it spins on
+//!   `Instant`, which the vDSO serves, because a sleep syscall is outside the allowlist);
+//! - `forbidden-hook`: `put.admit` makes the forbidden `socket` call while its invocation is in flight;
 //! - anything else: the normal worker.
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)] // the `panic` mode is the fixture's purpose; SEAM-01 §3.11 allows panics in test code
@@ -20,8 +23,18 @@ fn mode() -> Option<std::ffi::OsString> {
 
 #[hook("put.admit")]
 fn require_dataset_id(ctx: &MetadataContext) -> Decision {
-    if mode().as_deref() == Some("panic".as_ref()) {
+    let mode = mode();
+    if mode.as_deref() == Some("panic".as_ref()) {
         panic!("seccomp_worker fixture: panic mode");
+    }
+    if mode.as_deref() == Some("spin".as_ref()) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(3) {
+            std::hint::spin_loop();
+        }
+    }
+    if mode.as_deref() == Some("forbidden-hook".as_ref()) {
+        let _ = std::net::UdpSocket::bind("127.0.0.1:0");
     }
     match ctx.user_metadata("dataset-id") {
         Some(id) if !id.is_empty() => Decision::Continue,

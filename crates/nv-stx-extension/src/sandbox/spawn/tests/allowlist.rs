@@ -82,7 +82,7 @@ fn library_rules() -> Vec<PathRule> {
 /// The worker's plan: every implemented control; seccomp is the production program with `allow` as its allowlist
 /// and a default KILL, or, for `None`, the kill-list-only control (the same kill list and clone rules over a default
 /// ALLOW). `mode` is the worker's `argv[0]`.
-fn worker_plan(allow: Option<&[&'static str]>, mode: &str) -> SpawnPlan {
+pub(super) fn worker_plan(allow: Option<&[&'static str]>, mode: &str) -> SpawnPlan {
     let mut sc = SandboxPolicy::for_worker(DEFAULT_LIMITS).seccomp;
     match allow {
         Some(a) => {
@@ -118,11 +118,11 @@ fn offer() -> BrokerOffer {
     }
 }
 
-fn hook(name: &str) -> HookId {
+pub(super) fn hook(name: &str) -> HookId {
     HookId::from_name(name).unwrap()
 }
 
-fn ctx() -> bp::InvocationContext {
+pub(super) fn ctx() -> bp::InvocationContext {
     bp::InvocationContext {
         invocation_id: vec![1, 2, 3, 4],
         hook: 0,
@@ -131,7 +131,7 @@ fn ctx() -> bp::InvocationContext {
     }
 }
 
-fn md(pairs: &[(&str, &str)]) -> bp::MetadataInput {
+pub(super) fn md(pairs: &[(&str, &str)]) -> bp::MetadataInput {
     bp::MetadataInput {
         user_metadata: pairs
             .iter()
@@ -141,20 +141,21 @@ fn md(pairs: &[(&str, &str)]) -> bp::MetadataInput {
     }
 }
 
-type Outcomes = Vec<Result<GateOutcome, ExtError>>;
-type Script = fn(&mut BrokerSession<UnixDatagram>) -> Outcomes;
+pub(super) type Outcomes = Vec<Result<GateOutcome, ExtError>>;
+/// A session script; it also gets the worker, so a test can kill it mid-invocation (the `cgroup.kill` stand-in).
+pub(super) type Script = fn(&mut BrokerSession<UnixDatagram>, &SpawnedWorker) -> Outcomes;
 
 /// What one worker run produced: the script's outcomes (`None` when the session never started, that is no valid
 /// `HELLO`) and how the worker ended.
 #[derive(Debug, PartialEq)]
-struct Run {
-    outcomes: Option<Outcomes>,
-    exit: WorkerExit,
+pub(super) struct Run {
+    pub(super) outcomes: Option<Outcomes>,
+    pub(super) exit: WorkerExit,
 }
 
 /// The SDK loop's paths: HELLO, `put.admit` Continue and Deny, `head.admit`, and one input near the 64 KiB control
 /// body limit (the allocator's growth path); then `GOAWAY` and close.
-fn exercise(s: &mut BrokerSession<UnixDatagram>) -> Outcomes {
+fn exercise(s: &mut BrokerSession<UnixDatagram>, _w: &SpawnedWorker) -> Outcomes {
     let big = "x".repeat(60 * 1024);
     vec![
         s.invoke(
@@ -186,7 +187,7 @@ fn exercise_ok() -> Outcomes {
 }
 
 /// One `put.admit` (the `panic` mode panics in it).
-fn one_put(s: &mut BrokerSession<UnixDatagram>) -> Outcomes {
+pub(super) fn one_put(s: &mut BrokerSession<UnixDatagram>, _w: &SpawnedWorker) -> Outcomes {
     vec![s.invoke(
         hook("put.admit"),
         ctx(),
@@ -198,7 +199,7 @@ fn one_put(s: &mut BrokerSession<UnixDatagram>) -> Outcomes {
 /// Spawns the worker under `p`, runs `script` over a checked session, closes it and waits. Everything runs on one
 /// helper thread (the worker's parent-death signal is tied to the thread that spawned it), bounded by `WATCHDOG`.
 /// The reaped worker must leave no process behind.
-fn run_worker(p: SpawnPlan, script: Script) -> Run {
+pub(super) fn run_worker(p: SpawnPlan, script: Script) -> Run {
     let exe = OwnedFd::from(File::open(example_path()).unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -211,7 +212,7 @@ fn run_worker(p: SpawnPlan, script: Script) -> Run {
         };
         let outcomes = match BrokerSession::start(b, &offer(), HELLO_DEADLINE, &peer) {
             Ok(mut s) => {
-                let r = script(&mut s);
+                let r = script(&mut s, &child);
                 s.goaway("test done");
                 Some(r)
             }

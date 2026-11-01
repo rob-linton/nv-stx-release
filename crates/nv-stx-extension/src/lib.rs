@@ -10,6 +10,7 @@
 pub const SEAM_VERSION: &str = "0.3";
 
 pub mod broker;
+pub mod gate;
 pub mod resolver;
 pub mod rpc;
 pub mod sandbox;
