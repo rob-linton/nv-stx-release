@@ -105,6 +105,58 @@ pub struct InstanceRef {
     pub generation: InstanceGeneration,
 }
 
+/// The host class of a D35 `generic-host` node (SEAM-02 §3.7, 0.12; SEAM-11 OD-TOP-26). The text forms are SEAM-19
+/// §3.28.1's. Closed and exhaustive: a new class is a SEAM-19 and SEAM-02 contract change that every `match` must
+/// handle. Never derived from a product, DMI or model string; never a `DpuClass` (a generic host is not a DPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostClass {
+    /// `generic-x86_64-nvme`: an x86_64 host with NVMe on its own PCIe.
+    GenericX86_64Nvme,
+    /// `generic-aarch64-nvme`: an aarch64 host with NVMe on its own PCIe.
+    GenericAarch64Nvme,
+}
+
+impl HostClass {
+    /// Every class, in declaration order.
+    pub const ALL: [Self; 2] = [Self::GenericX86_64Nvme, Self::GenericAarch64Nvme];
+
+    /// The SEAM-19 text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericX86_64Nvme => "generic-x86_64-nvme",
+            Self::GenericAarch64Nvme => "generic-aarch64-nvme",
+        }
+    }
+
+    /// The machine architecture (`uname -m`) a node of this class runs (SEAM-19 binds the class to the node's triple).
+    #[must_use]
+    pub const fn machine(self) -> &'static str {
+        match self {
+            Self::GenericX86_64Nvme => "x86_64",
+            Self::GenericAarch64Nvme => "aarch64",
+        }
+    }
+}
+
+impl core::fmt::Display for HostClass {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for HostClass {
+    type Err = DomainError;
+
+    /// The exact SEAM-19 text form only; any other spelling is `NonCanonicalText`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.as_str() == s)
+            .ok_or(DomainError::NonCanonicalText)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +184,48 @@ mod tests {
             ServiceRole::from_code(0),
             Err(DomainError::UnknownRepresentation { code: 0 })
         );
+    }
+
+    /// `HostClass` equals SEAM-19 §3.28.1's `generic-host` host classes (parsed from that document, the owner of the
+    /// text forms) and the SEAM-02 §3.7 declaration; only the exact spellings parse.
+    #[test]
+    fn host_class_matches_seam_19_and_section_3_7() {
+        const SEAM19: &str =
+            include_str!("../../../PLANS/architecture/seams/SEAM-19-deployment-runtime.md");
+        let row = SEAM19
+            .lines()
+            .find(|l| l.starts_with("| `generic-host` |"))
+            .expect("SEAM-19 §3.28.1 generic-host row");
+        let classes_cell = row.split('|').nth(2).expect("host classes cell");
+        let seam19: Vec<&str> = classes_cell.split('`').skip(1).step_by(2).collect();
+        let ours: Vec<&str> = HostClass::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(ours, seam19, "SEAM-19 §3.28.1 and HostClass differ");
+        let decl = SEAM02
+            .lines()
+            .find(|l| l.starts_with("pub enum HostClass"))
+            .expect("§3.7 HostClass declaration");
+        for c in HostClass::ALL {
+            assert_eq!(c.as_str().parse::<HostClass>(), Ok(c));
+            assert_eq!(c.to_string(), c.as_str());
+            assert!(
+                decl.contains(&format!("{c:?}")) && decl.contains(c.as_str()),
+                "§3.7 lacks {c:?}"
+            );
+        }
+        for bad in [
+            "Generic-x86_64-nvme",
+            "generic-x86_64-nvme ",
+            "generic-x86-64-nvme",
+            "bf3_dpu",
+            "",
+        ] {
+            assert_eq!(
+                bad.parse::<HostClass>(),
+                Err(DomainError::NonCanonicalText),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(HostClass::GenericAarch64Nvme.machine(), "aarch64");
     }
 
     #[test]

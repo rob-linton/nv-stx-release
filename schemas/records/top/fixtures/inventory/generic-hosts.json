@@ -1,0 +1,17 @@
+{
+  "description": "CT-TOP-55 inputs (SEAM-11 0.4 §3.5, OD-TOP-26): host-facts raw facts of generic hosts and the operator's declared SEAM-19 host class for each. Generic-host evidence only, never card evidence. Read by crates/nv-stx-topology/tests/ct_top_37_inventory.rs and tools/fixture-ref/top_inventory.py.",
+  "hosts": [
+    {
+      "label": "x86_64 workstation (QEMU/KVM VM, no NVMe: a prototype input; the declared class is an operator claim, not evidence the host qualifies)",
+      "facts": "evidence/runs/wp-m0-14-task5-generic-20261102/workstation-x86_64-host-facts.json.raw",
+      "declared_host_class": "generic-x86_64-nvme",
+      "expect": "schemas/records/top/fixtures/inventory/generic-workstation-x86_64-20261102.expect.txt"
+    },
+    {
+      "label": "aarch64 EC2 r7g.4xlarge (Nitro, Graviton; the off-card builder securedrop3-warm-build; EBS root only, no instance store: a prototype input; the declared class is an operator claim)",
+      "facts": "evidence/runs/wp-m0-14-task5-generic-20261102/builder-aarch64-host-facts.json.raw",
+      "declared_host_class": "generic-aarch64-nvme",
+      "expect": "schemas/records/top/fixtures/inventory/generic-builder-aarch64-20261102.expect.txt"
+    }
+  ]
+}

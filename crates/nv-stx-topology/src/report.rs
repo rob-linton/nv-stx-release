@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use nv_stx_types::ClaimClass;
+use nv_stx_types::{ClaimClass, HostClass};
 
 /// Record schema of the report (§3.5).
 pub const SCHEMA: &str = "nv-stx.top.node-inventory-report/1";
@@ -249,6 +249,8 @@ pub struct HostFacts {
     pub cpu: String,
     /// Installed memory.
     pub memory_bytes: u64,
+    /// The observed machine architecture (`uname -m`); a generic report's `host_class` must match it (0.4).
+    pub machine: String,
 }
 
 /// DPU facts (§3.5 `dpu`).
@@ -298,6 +300,8 @@ pub struct ProbeFacts {
     pub memory_bytes: u64,
     /// Interface names.
     pub nic_names: Vec<String>,
+    /// Observed machine architecture (`uname -m`).
+    pub machine: String,
 }
 
 /// Node inventory report (§3.5 prototype subset; see the module documentation for the omitted fields).
@@ -313,8 +317,11 @@ pub struct NodeInventoryReport {
     pub agent_build: String,
     /// Host facts.
     pub host: HostFacts,
-    /// DPU facts with their claim.
-    pub dpu: Claimed<DpuFacts>,
+    /// DPU facts with their claim: present exactly on a `bluefield` node (§3.5 0.4, OD-TOP-26).
+    pub dpu: Option<Claimed<DpuFacts>>,
+    /// The SEAM-02 `HostClass` of a `generic-host` node, an `AdministratorAuthorized` claim (the node's declared
+    /// SEAM-19 host class): present exactly on a `generic-host` node (§3.5 0.4, OD-TOP-26).
+    pub host_class: Option<Claimed<HostClass>>,
     /// Network interfaces with their claims; attributes of the node, never nodes.
     pub nics: Vec<Claimed<NicFacts>>,
 }
@@ -346,6 +353,13 @@ pub enum InventoryError {
         /// The field.
         field: &'static str,
     },
+    /// The report's shape does not match its profile (§3.5 0.4, `TOP_REPORT_PROFILE_MISMATCH`): `dpu` and
+    /// `host_class` both or neither present, a `host_class` for another architecture, or a host class outside
+    /// SEAM-19 §3.28.1.
+    ProfileMismatch {
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 /// Builds a report from facts the agent already holds. Pure: no I/O.
@@ -367,35 +381,85 @@ pub fn build_report(
         execution_mode: ExecutionMode::from_mlxconfig(&probe.mlxconfig),
         dpu_class: DpuClass::from_part_number(&probe.part_number),
     };
-    let nics = probe
+    NodeInventoryReport {
+        schema: SCHEMA,
+        node_id,
+        report_seq,
+        agent_build: agent_build.to_owned(),
+        host: host_facts(probe),
+        dpu: Some(Claimed::agent_probe(dpu, "mlxconfig-flint", at)),
+        host_class: None,
+        nics: nic_claims(probe, at, true),
+    }
+}
+
+/// Builds the report of a D35 `generic-host` node (§3.5 0.4, OD-TOP-26): no `dpu` (no DPU facts are fabricated), and
+/// `host_class` as the operator's declared SEAM-19 host class, an `AdministratorAuthorized` claim, never an
+/// observation. Pure: no I/O, and like [`build_report`] it probes nothing (INV-TOP-43).
+///
+/// # Errors
+/// `ProfileMismatch` when `host_class` is not one of SEAM-19 §3.28.1's classes. The class-versus-machine check is
+/// [`NodeInventoryReport::validate`]'s.
+pub fn build_generic_report(
+    probe: &ProbeFacts,
+    host_class: &str,
+    import_id: u64,
+    node_id: [u8; 16],
+    report_seq: u64,
+    agent_build: &str,
+    at: ObservedAt,
+) -> Result<NodeInventoryReport, InventoryError> {
+    // SEAM-11 INV-TOP-37 OD-TOP-26: the class comes only from the closed SEAM-19 set, never from a product name
+    let class: HostClass = host_class
+        .parse()
+        .map_err(|_| InventoryError::ProfileMismatch {
+            reason: "host class outside SEAM-19 §3.28.1",
+        })?;
+    Ok(NodeInventoryReport {
+        schema: SCHEMA,
+        node_id,
+        report_seq,
+        agent_build: agent_build.to_owned(),
+        host: host_facts(probe),
+        dpu: None,
+        host_class: Some(Claimed::operator_inventory(class, import_id, at)),
+        nics: nic_claims(probe, at, false),
+    })
+}
+
+fn host_facts(probe: &ProbeFacts) -> HostFacts {
+    HostFacts {
+        os: probe.os.clone(),
+        kernel: probe.kernel.clone(),
+        bsp_release: probe.bsp_release.clone(),
+        cpu: probe.cpu.clone(),
+        memory_bytes: probe.memory_bytes,
+        machine: probe.machine.clone(),
+    }
+}
+
+/// The node's NIC claims. `NicKind::from_name` encodes BlueField interface naming (`p0`, `pf0hpf`, `en…sN`
+/// sub-functions, `oob_net0`, `tmfifo_net0`), so it applies only on a `bluefield` node; on a generic host those names
+/// mean nothing (an EC2 `ens5` is not a sub-function) and every NIC is `Other`.
+fn nic_claims(probe: &ProbeFacts, at: ObservedAt, bluefield: bool) -> Vec<Claimed<NicFacts>> {
+    probe
         .nic_names
         .iter()
         .map(|n| {
             Claimed::agent_probe(
                 NicFacts {
                     name: n.clone(),
-                    kind: NicKind::from_name(n),
+                    kind: if bluefield {
+                        NicKind::from_name(n)
+                    } else {
+                        NicKind::Other
+                    },
                 },
                 "netlink-links",
                 at,
             )
         })
-        .collect();
-    NodeInventoryReport {
-        schema: SCHEMA,
-        node_id,
-        report_seq,
-        agent_build: agent_build.to_owned(),
-        host: HostFacts {
-            os: probe.os.clone(),
-            kernel: probe.kernel.clone(),
-            bsp_release: probe.bsp_release.clone(),
-            cpu: probe.cpu.clone(),
-            memory_bytes: probe.memory_bytes,
-        },
-        dpu: Claimed::agent_probe(dpu, "mlxconfig-flint", at),
-        nics,
-    }
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -417,19 +481,45 @@ impl NodeInventoryReport {
         if self.node_id == [0u8; 16] {
             return Err(InventoryError::ZeroNodeId);
         }
+        // SEAM-11 INV-TOP-37 OD-TOP-26: exactly one profile shape; a generic class must be the observed machine's
+        match (&self.dpu, &self.host_class) {
+            (Some(_), None) => {}
+            (None, Some(c)) => {
+                if c.value().machine() != self.host.machine {
+                    return Err(InventoryError::ProfileMismatch {
+                        reason: "host_class is for another architecture than the observed machine",
+                    });
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(InventoryError::ProfileMismatch {
+                    reason: "dpu and host_class both present",
+                });
+            }
+            (None, None) => {
+                return Err(InventoryError::ProfileMismatch {
+                    reason: "neither dpu nor host_class present",
+                });
+            }
+        }
         // Text reaches `canonical_body` as `key=value` lines: a control character could forge a line, and so two
         // different reports could share a body and a `content_digest`.
-        let d = self.dpu.value();
-        let texts: [(&'static str, &str); 8] = [
+        let mut texts: Vec<(&'static str, &str)> = vec![
             ("agent_build", &self.agent_build),
             ("host.os", &self.host.os),
             ("host.kernel", &self.host.kernel),
             ("host.bsp_release", &self.host.bsp_release),
             ("host.cpu", &self.host.cpu),
-            ("dpu.part_number", &d.part_number),
-            ("dpu.psid", &d.psid),
-            ("dpu.firmware", &d.firmware),
+            ("host.machine", &self.host.machine),
         ];
+        if let Some(d) = &self.dpu {
+            let d = d.value();
+            texts.extend([
+                ("dpu.part_number", d.part_number.as_str()),
+                ("dpu.psid", d.psid.as_str()),
+                ("dpu.firmware", d.firmware.as_str()),
+            ]);
+        }
         for (field, text) in texts {
             if text.chars().any(char::is_control) {
                 return Err(InventoryError::UnsafeText { field });
@@ -486,13 +576,20 @@ impl NodeInventoryReport {
         line("host.bsp_release", &self.host.bsp_release);
         line("host.cpu", &self.host.cpu);
         line("host.memory_bytes", &self.host.memory_bytes.to_string());
-        let d = self.dpu.value();
-        line("dpu.class_code", &self.dpu.class().code().to_string());
-        line("dpu.part_number", &d.part_number);
-        line("dpu.psid", &d.psid);
-        line("dpu.firmware", &d.firmware);
-        line("dpu.execution_mode", d.execution_mode.label());
-        line("dpu.dpu_class", d.dpu_class.label());
+        line("host.machine", &self.host.machine);
+        if let Some(dpu) = &self.dpu {
+            let d = dpu.value();
+            line("dpu.class_code", &dpu.class().code().to_string());
+            line("dpu.part_number", &d.part_number);
+            line("dpu.psid", &d.psid);
+            line("dpu.firmware", &d.firmware);
+            line("dpu.execution_mode", d.execution_mode.label());
+            line("dpu.dpu_class", d.dpu_class.label());
+        }
+        if let Some(hc) = &self.host_class {
+            line("host_class.class_code", &hc.class().code().to_string());
+            line("host_class.value", hc.value().as_str());
+        }
         let mut nics: Vec<&Claimed<NicFacts>> = self.nics.iter().collect();
         nics.sort_by(|a, b| a.value().name.cmp(&b.value().name));
         for nic in nics {
@@ -513,6 +610,8 @@ pub struct NodeCount {
     pub nodes: usize,
     /// Nodes per DPU class; classes are never merged.
     pub by_class: BTreeMap<DpuClass, usize>,
+    /// Generic-host nodes per SEAM-02 `HostClass` text form (0.4); never merged with a DPU class.
+    pub by_host_class: BTreeMap<&'static str, usize>,
     /// NICs across those nodes; never counted as nodes.
     pub nics: usize,
 }
@@ -528,8 +627,14 @@ pub fn count_nodes(reports: &[NodeInventoryReport]) -> NodeCount {
         }
         // SEAM-11 INV-TOP-37: DPU counts stay distinct from NICs, and BF3, BF4 and Vera BF4 STX are never merged.
         out.nodes = out.nodes.saturating_add(1);
-        let c = out.by_class.entry(r.dpu.value().dpu_class).or_insert(0);
-        *c = c.saturating_add(1);
+        if let Some(d) = &r.dpu {
+            let c = out.by_class.entry(d.value().dpu_class).or_insert(0);
+            *c = c.saturating_add(1);
+        }
+        if let Some(h) = &r.host_class {
+            let c = out.by_host_class.entry(h.value().as_str()).or_insert(0);
+            *c = c.saturating_add(1);
+        }
         out.nics = out.nics.saturating_add(r.nics.len());
     }
     out

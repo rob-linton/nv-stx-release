@@ -330,6 +330,48 @@ pub(crate) fn virtualization_hint(dmi: &BTreeMap<String, String>, cpuinfo: &str)
     "unknown"
 }
 
+/// One network interface of the node: name, ARP type and speed (Mbit/s, `-1` when unknown). Never the MAC address,
+/// never an IP address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Nic {
+    pub(crate) name: String,
+    pub(crate) arp_type: Option<String>,
+    pub(crate) speed: Option<String>,
+}
+
+/// The node's NICs (WP-M0-14 task 5, SEAM-11 §3.5 `nics`): interfaces under `/sys/class/net` with a `device` link (a
+/// physical NIC or a VM's virtual PCI NIC). `lo`, bridges, `veth*`, `docker*` and other software interfaces have no
+/// `device` link and are not the node's NICs.
+pub(crate) fn nics(r: &Root) -> Vec<Nic> {
+    r.entries("/sys/class/net")
+        .into_iter()
+        .filter(|n| r.at(&format!("/sys/class/net/{n}/device")).exists())
+        .map(|n| Nic {
+            arp_type: r.read(&format!("/sys/class/net/{n}/type")),
+            speed: r.read(&format!("/sys/class/net/{n}/speed")),
+            name: n,
+        })
+        .collect()
+}
+
+/// The CPU description: the first `model name` (x86), else the first `CPU implementer` and `CPU part` (arm64), from
+/// `/proc/cpuinfo` text.
+pub(crate) fn cpu_model(cpuinfo: &str) -> Option<String> {
+    let first = |key: &str| {
+        cpuinfo.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == key).then(|| v.trim().to_owned())
+        })
+    };
+    if let Some(m) = first("model name") {
+        return Some(m);
+    }
+    match (first("CPU implementer"), first("CPU part")) {
+        (Some(i), Some(p)) => Some(format!("implementer {i} part {p}")),
+        _ => None,
+    }
+}
+
 /// `MemTotal` and `MemAvailable` in KiB.
 pub(crate) fn meminfo(r: &Root) -> (Option<u64>, Option<u64>) {
     let text = r.read_raw("/proc/meminfo").unwrap_or_default();

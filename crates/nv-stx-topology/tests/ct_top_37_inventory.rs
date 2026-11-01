@@ -2,11 +2,13 @@
 //! prototype (SEAM-11 §3.4-§3.5). The golden half compares the report built from the WP-M0-01 probe record with the
 //! independent reference expectation `schemas/records/top/fixtures/inventory/fsp01-probe-20261101-s1.expect.txt`
 //! (`tools/fixture-ref/top_inventory.py`). CT-TOP-42 proper is a real-card test; only its unit half is here.
+//! CT-TOP-55 (SEAM-11 0.4, OD-TOP-26) adds the generic-host half: reports built from `host-facts` raw facts of
+//! generic hosts against the same reference, and the profile-shape refusals both ways. Generic-host evidence only.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_topology::{
-    Claimed, DpuClass, DpuFacts, ExecutionMode, HostFacts, NicFacts, NicKind, NodeInventoryReport,
-    ObservedAt, ProbeFacts, build_report, count_nodes,
+    Claimed, DpuClass, DpuFacts, ExecutionMode, HostFacts, InventoryError, NicFacts, NicKind,
+    NodeInventoryReport, ObservedAt, ProbeFacts, build_generic_report, build_report, count_nodes,
 };
 use nv_stx_types::ClaimClass;
 
@@ -50,6 +52,12 @@ fn probe_facts() -> ProbeFacts {
         cpu: s(&f["card"]["cpu"]),
         memory_bytes: f["card"]["memory_bytes"].as_u64().expect("memory"),
         nic_names,
+        // the record's `uname -a`-style kernel string ends with the machine
+        machine: s(&f["os"]["kernel"])
+            .split_whitespace()
+            .last()
+            .expect("machine")
+            .to_owned(),
     }
 }
 
@@ -87,8 +95,13 @@ fn ct_top_37_fsp01_probe_report_matches_the_reference_expectation() {
     assert_eq!(got, want, "report differs from the independent reference");
     assert_eq!(count.nodes, 1, "one card is one node");
     assert_eq!(count.nics, 8, "its eight interfaces are NICs, not nodes");
-    assert_eq!(report.dpu.value().dpu_class, DpuClass::Bf3Dpu);
-    assert_eq!(report.dpu.value().execution_mode, ExecutionMode::Dpu);
+    let dpu = report.dpu.as_ref().expect("a bluefield report carries dpu");
+    assert_eq!(dpu.value().dpu_class, DpuClass::Bf3Dpu);
+    assert_eq!(dpu.value().execution_mode, ExecutionMode::Dpu);
+    assert!(
+        report.host_class.is_none(),
+        "a bluefield report carries no host_class"
+    );
 }
 
 fn synthetic(node: u8, part: &str, nics: usize) -> NodeInventoryReport {
@@ -122,7 +135,7 @@ fn ct_top_37_two_dpus_with_eight_nics_report_two_nodes() {
 
 fn with_class(node: u8, class: DpuClass) -> NodeInventoryReport {
     let mut r = synthetic(node, "test-part", 1);
-    r.dpu = Claimed::agent_probe(
+    r.dpu = Some(Claimed::agent_probe(
         DpuFacts {
             part_number: "test-part".to_owned(),
             psid: String::new(),
@@ -132,7 +145,7 @@ fn with_class(node: u8, class: DpuClass) -> NodeInventoryReport {
         },
         "test",
         at(),
-    );
+    ));
     r
 }
 
@@ -169,7 +182,10 @@ fn ct_top_37_bf4_and_vera_stx_are_never_merged_and_names_never_classify() {
 #[test]
 fn ct_top_42_unit_probe_built_fields_are_runtime_observed() {
     let report = fsp01_report();
-    assert_eq!(report.dpu.class(), ClaimClass::RuntimeObserved);
+    assert_eq!(
+        report.dpu.as_ref().expect("dpu").class(),
+        ClaimClass::RuntimeObserved
+    );
     assert!(
         report
             .nics
@@ -239,4 +255,156 @@ fn text_that_could_forge_canonical_lines_is_rejected_and_normal_text_kept() {
         at(),
     );
     assert!(eq_in_name.validate().is_err(), "'=' in a NIC name");
+}
+
+/// Maps a `host-facts` raw facts file onto `ProbeFacts` (test harness; the generic agent will collect these itself).
+fn generic_probe(path: &str) -> ProbeFacts {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{ROOT}/{path}")).expect("facts"))
+            .expect("json");
+    let s = |p: &serde_json::Value| p.as_str().expect("string").to_owned();
+    ProbeFacts {
+        os: s(&v["os_release"]["PRETTY_NAME"]),
+        kernel: s(&v["kernel"]["osrelease"]),
+        cpu: s(&v["cpu"]),
+        memory_bytes: v["memory_kib"]["total"].as_u64().expect("memory") * 1024,
+        nic_names: v["nics"]
+            .as_array()
+            .expect("nics")
+            .iter()
+            .map(|n| s(&n["name"]))
+            .collect(),
+        machine: s(&v["kernel"]["uname_m"]),
+        ..ProbeFacts::default()
+    }
+}
+
+fn generic_hosts() -> Vec<serde_json::Value> {
+    let path = format!("{ROOT}/schemas/records/top/fixtures/inventory/generic-hosts.json");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("generic-hosts.json"))
+            .expect("json");
+    v["hosts"].as_array().expect("hosts").clone()
+}
+
+fn generic_report(host: &serde_json::Value) -> NodeInventoryReport {
+    build_generic_report(
+        &generic_probe(host["facts"].as_str().expect("facts")),
+        host["declared_host_class"].as_str().expect("class"),
+        1,
+        [0x22; 16],
+        1,
+        "nv-stx-agent prototype",
+        at(),
+    )
+    .expect("a SEAM-19 host class")
+}
+
+/// CT-TOP-55 PRESERVE: each generic host's report validates, carries `host_class` (AdministratorAuthorized) and no
+/// `dpu`, and its machine, class and NIC lines equal the independent reference expectation.
+#[test]
+fn ct_top_55_generic_host_reports_match_the_reference_expectation() {
+    let hosts = generic_hosts();
+    assert!(!hosts.is_empty(), "no generic host fixtures");
+    for host in &hosts {
+        let report = generic_report(host);
+        report.validate().expect("valid generic report");
+        assert!(report.dpu.is_none(), "no DPU facts on a generic host");
+        let hc = report.host_class.as_ref().expect("host_class");
+        assert_eq!(hc.class(), ClaimClass::AdministratorAuthorized);
+        assert!(report.nics.iter().all(|n| n.value().kind == NicKind::Other));
+        let count = count_nodes(std::slice::from_ref(&report));
+        assert!(
+            count.by_class.is_empty(),
+            "a generic host is never a DPU class"
+        );
+        let mut got: Vec<String> = report
+            .canonical_body()
+            .lines()
+            .filter(|l| {
+                l.starts_with("host.machine=")
+                    || l.starts_with("host_class.")
+                    || l.starts_with("nic.")
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(!report.canonical_body().contains("\ndpu."), "no dpu lines");
+        got.push(format!("count.nodes={}", count.nodes));
+        got.push(format!("count.nics={}", count.nics));
+        let want: Vec<String> = std::fs::read_to_string(format!(
+            "{ROOT}/{}",
+            host["expect"].as_str().expect("expect")
+        ))
+        .expect("expectation")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            got, want,
+            "{}: report differs from the reference",
+            host["label"]
+        );
+    }
+}
+
+/// CT-TOP-55 both ways: each profile's own shape validates (PRESERVE), and every mixed or mismatched shape is refused
+/// with `ProfileMismatch` (DENY).
+#[test]
+fn ct_top_55_profile_shape_is_enforced_both_ways() {
+    let card = fsp01_report();
+    let generic = generic_report(&generic_hosts()[0]);
+    // PRESERVE
+    card.validate().expect("bluefield shape");
+    generic.validate().expect("generic shape");
+    // DENY: both present
+    let mut both = card.clone();
+    both.host_class = generic.host_class.clone();
+    assert!(matches!(
+        both.validate(),
+        Err(InventoryError::ProfileMismatch { .. })
+    ));
+    // DENY: neither present
+    let mut neither = generic.clone();
+    neither.host_class = None;
+    assert!(matches!(
+        neither.validate(),
+        Err(InventoryError::ProfileMismatch { .. })
+    ));
+    // DENY: a DPU on a generic report
+    let mut dpu_on_generic = generic.clone();
+    dpu_on_generic.dpu = card.dpu.clone();
+    assert!(matches!(
+        dpu_on_generic.validate(),
+        Err(InventoryError::ProfileMismatch { .. })
+    ));
+    // DENY: a class for another architecture than the observed machine
+    let other = if generic.host.machine == "x86_64" {
+        "generic-aarch64-nvme"
+    } else {
+        "generic-x86_64-nvme"
+    };
+    let mut probe = generic_probe(generic_hosts()[0]["facts"].as_str().unwrap());
+    probe.machine = generic.host.machine.clone();
+    let wrong_arch = build_generic_report(&probe, other, 1, [0x22; 16], 1, "p", at()).unwrap();
+    assert!(matches!(
+        wrong_arch.validate(),
+        Err(InventoryError::ProfileMismatch { .. })
+    ));
+    // DENY: a class outside SEAM-19 §3.28.1, including a DPU class name and a product name
+    for bad in [
+        "bf3_dpu",
+        "Generic-x86_64-nvme",
+        "c7g.4xlarge",
+        "",
+        "generic-riscv64-nvme",
+    ] {
+        assert!(
+            matches!(
+                build_generic_report(&probe, bad, 1, [0x22; 16], 1, "p", at()),
+                Err(InventoryError::ProfileMismatch { .. })
+            ),
+            "{bad:?}"
+        );
+    }
 }

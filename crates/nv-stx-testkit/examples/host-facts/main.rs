@@ -348,6 +348,8 @@ fn facts(r: &Root, models: Option<&[String]>) -> Value {
         "dmi": dmi, "virtualization_hint": sys::virtualization_hint(&dmi, &cpuinfo),
         "memory_kib": {"total": mem_total, "available": mem_avail},
         "cpus_online": r.read("/sys/devices/system/cpu/online"),
+        "cpu": sys::cpu_model(&cpuinfo),
+        "nics": sys::nics(r).iter().map(|n| json!({"name": n.name, "type": n.arp_type, "speed": n.speed})).collect::<Vec<_>>(),
     })
 }
 
@@ -728,6 +730,54 @@ mod tests {
         put(&r, "/sys/block/nvme1n1/device/model", &format!("{IS}\n"));
         put(&r, "/sys/class/nvme/nvme1/model", &format!("{EBS}\n"));
         assert_eq!(classify(&r, "/dev/nvme1n1", Some(&listed)).0, 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// WP-M0-14 task 5 inputs: NICs are interfaces with a `device` link (PRESERVE `ens5`), software interfaces are not
+    /// (DENY `lo`, `docker0`, `veth1`); no MAC or IP ever appears; the CPU model is read on both architectures.
+    #[test]
+    fn nics_are_devices_only_and_carry_no_address() {
+        let (r, d) = tree();
+        nitro(&r);
+        for (n, dev) in [
+            ("ens5", true),
+            ("lo", false),
+            ("docker0", false),
+            ("veth1", false),
+        ] {
+            put(&r, &format!("/sys/class/net/{n}/type"), "1\n");
+            put(
+                &r,
+                &format!("/sys/class/net/{n}/address"),
+                "SENTINELMAC0a:1b:2c:3d:4e:5f\n",
+            );
+            put(&r, &format!("/sys/class/net/{n}/speed"), "25000\n");
+            if dev {
+                std::fs::create_dir_all(r.at(&format!("/sys/class/net/{n}/device"))).unwrap();
+            }
+        }
+        put(
+            &r,
+            "/proc/cpuinfo",
+            "processor\t: 0\nmodel name\t: Intel(R) Xeon(R) Platinum 8375C\nflags\t: fpu hypervisor\n",
+        );
+        let v = facts(&r, None);
+        let names: Vec<&str> = v["nics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["ens5"]);
+        assert_eq!(v["nics"][0]["speed"], "25000");
+        assert_eq!(v["cpu"], "Intel(R) Xeon(R) Platinum 8375C");
+        assert!(!v.to_string().contains("SENTINELMAC"), "a MAC leaked");
+        assert_eq!(
+            sys::cpu_model("processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd4f\n")
+                .as_deref(),
+            Some("implementer 0x41 part 0xd4f")
+        );
+        assert_eq!(sys::cpu_model("processor\t: 0\n"), None);
         let _ = std::fs::remove_dir_all(d);
     }
 
