@@ -6,8 +6,9 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.5";
+pub const SEAM_VERSION: &str = "0.6";
 
+pub mod benchmark;
 pub mod ci;
 pub mod codegen;
 pub mod consumers;
@@ -140,6 +141,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                 &dist::Opts {
                     package,
                     bin: flag(args, "--bin"),
+                    example: flag(args, "--example"),
                     target: flag(args, "--target")
                         .unwrap_or_else(|| "aarch64-unknown-linux-gnu".into()),
                     profile: flag(args, "--profile").unwrap_or_else(|| "release".into()),

@@ -544,6 +544,7 @@ Source: [SEAM-01 §12](SEAM-01-workspace-crates.md#12-open-decisions). Skill: `n
 | OD-WS-18 | Build model of `nv-stx-nvidia-sys` (raised by SEAM-10 OD-FFI-18) | (a), adopted in this revision: lb/storage start for raw storage with no NVIDIA library present (PDE … | M0 ABI freeze (with SEAM-10) | open |
 | OD-WS-19 | Pre-authentication budget types and an `nv-stx-net` → `nv-stx-admission` edge. SEAM-21 §3.16 homes `PreAuthBudgets`/`SourceKey` in … | (a): it matches SEAM-11, SEAM-12 §3.19 and SEAM-21 OD-ADM-12 (a) as written and adds no edge … | M0 with SEAM-11, SEAM-12, SEAM-21 | open |
 | OD-WS-20 | Home of `ResourceOwnerRef` and `ClockQualityObservation` (SEAM-26 OD-NVP-19 and OD-NVP-14; SEAM-06 §3.15.4 sketches the observation inside … | (b), recorded as the WS default in §3.3: shared types in `nv-stx-types`, only platform → auth; SEAM-26 OD-NVP-14 and OD-NVP-19 carry the same default | M0 with SEAM-02, SEAM-06, SEAM-14 … | open |
+| OD-WS-21 | When must a `ct` run plan bind every artifact to a build record, and what records a third-party artifact (TiKV/PD, HAProxy, vendor binaries) with no `xtask dist` run? | (a) a sibling upstream-artifact record per SEAM-19 OD-DEP-30, required for `ct` plans once it exists; until then the interim provenance block stays valid for both purposes (INV-WS-49) | M0, before the first CT evidence counted for Gate B | open |
 
 ### SEAM-02 DM: Domain identities and core data model
 

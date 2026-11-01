@@ -8,135 +8,18 @@
 use crate::util::{Findings, read, rel, walk};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Schema ID of the build record.
-pub const BUILD_RECORD: &str = "nv-stx.workspace.build-record.v1";
+/// The build record and its field checks live in `nv-stx-testkit::build_record` since SEAM-01 0.6 (the runner binds
+/// run-plan artifacts to them, INV-WS-49); re-exported here for `dist` and `dist-compare`.
+pub use nv_stx_testkit::build_record::{
+    ArtifactKind, BUILD_RECORD, Binary, BuildRecord, Builder, Debug, Digest, Source, Toolchain,
+    build_record_errors,
+};
 /// Schema ID of the verification manifest.
 pub const VERIFICATION_MANIFEST: &str = "nv-stx.evidence.verification-manifest.v1";
 /// Schema ID of a run record (validator in `nv-stx-testkit::evidence`).
 pub const RUN_RECORD: &str = nv_stx_testkit::evidence::RUN_RECORD;
-
-/// `source` of a build record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Source {
-    /// Git commit.
-    pub revision: String,
-    /// Uncommitted changes present (rejected for release).
-    pub dirty: bool,
-    /// SHA-256 of the tracked source tree.
-    pub tree_sha256: String,
-}
-
-/// `toolchain` of a build record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Toolchain {
-    /// Full `rustc -vV`.
-    pub rustc: String,
-    /// `cargo -V`.
-    pub cargo: String,
-    /// Host triple.
-    pub host: String,
-    /// First line of the linker's `--version`.
-    pub linker: String,
-}
-
-/// `builder` of a build record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Builder {
-    /// Builder image identity (AMI, OS release and package-list digest for the EC2 builders).
-    pub image: String,
-    /// `offline` (network namespace without interfaces plus `cargo --offline`) or `cargo-offline` (cargo only).
-    pub network: String,
-    /// `native-aarch64`, `x86_64-cross` or `x86_64-native`.
-    pub kind: String,
-}
-
-/// `binary` of a build record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Binary {
-    /// SHA-256 of the stripped executable.
-    pub sha256: String,
-    /// Size in bytes.
-    pub size_bytes: u64,
-    /// GNU build-id (hex).
-    pub build_id: String,
-    /// ELF machine.
-    pub elf_machine: String,
-    /// Highest GLIBC_x.y version needed.
-    pub glibc_max: String,
-    /// DT_NEEDED entries.
-    pub needed: Vec<String>,
-}
-
-/// `debug` of a build record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Debug {
-    /// `.build-id/<2>/<38>.debug`.
-    pub path: String,
-    /// SHA-256 of the debug file.
-    pub sha256: String,
-}
-
-/// A digest reference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Digest {
-    /// SHA-256 (hex).
-    pub sha256: String,
-}
-
-/// `nv-stx.workspace.build-record.v1` (SEAM-01 §3.16).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BuildRecord {
-    /// Schema ID.
-    pub schema: String,
-    /// Binary name.
-    pub artifact: String,
-    /// Cargo package.
-    pub package: String,
-    /// Package version.
-    pub version: String,
-    /// `card` or `ws` (SEAM-01 §3.2 runs-on class the artifact was built for).
-    pub artifact_class: String,
-    /// `release` or `dev`.
-    pub profile: String,
-    /// Target triple.
-    pub target: String,
-    /// `target_feature` set from `rustc --print cfg`.
-    pub cpu_baseline: String,
-    /// Resolved features of the artifact package.
-    pub features: Vec<String>,
-    /// Source identity.
-    pub source: Source,
-    /// SHA-256 of Cargo.lock.
-    pub lockfile_sha256: String,
-    /// SHA-256 of the sorted `name version source` lines of the artifact's dependency closure (CT-WS-29).
-    pub dependency_closure_sha256: String,
-    /// Toolchain identity.
-    pub toolchain: Toolchain,
-    /// Builder identity.
-    pub builder: Builder,
-    /// Shim artifacts only (SEAM-10); `null` for Rust artifacts.
-    pub native_sdk: Option<serde_json::Value>,
-    /// Executable identity and ELF checks.
-    pub binary: Binary,
-    /// Debug file.
-    pub debug: Debug,
-    /// CycloneDX SBOM digest.
-    pub sbom: Digest,
-    /// Unsafe/FFI inventory digest.
-    pub unsafe_inventory: Digest,
-    /// Result of every gate run by dist.
-    pub checks: BTreeMap<String, String>,
-}
 
 /// One consumer of a changed symbol.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,65 +100,10 @@ const OUTCOMES: &[&str] = &[
 ];
 const HEALTH: &[&str] = &["Healthy", "Unhealthy", "Unreachable"];
 
-fn hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Semantic checks on a parsed build record.
+/// Semantic checks on a parsed build record (`nv-stx-testkit::build_record::build_record_errors`).
 pub fn check_build_record(r: &BuildRecord, f: &mut Findings, at: &str) {
-    if !["release", "dev"].contains(&r.profile.as_str()) {
-        f.err(format!("{at}: profile {}", r.profile));
-    }
-    if !["card", "ws"].contains(&r.artifact_class.as_str()) {
-        f.err(format!("{at}: artifact_class {}", r.artifact_class));
-    }
-    if r.profile == "release" && r.source.dirty {
-        f.err(format!(
-            "{at}: a release record from a dirty tree is rejected (SEAM-01 §3.16)"
-        ));
-    }
-    if !["offline", "cargo-offline"].contains(&r.builder.network.as_str()) {
-        f.err(format!("{at}: builder.network {}", r.builder.network));
-    }
-    if r.profile == "release" && r.builder.network != "offline" {
-        f.err(format!(
-            "{at}: release builds need network isolation (INV-WS-29, CT-WS-17)"
-        ));
-    }
-    if !["native-aarch64", "x86_64-cross", "x86_64-native"].contains(&r.builder.kind.as_str()) {
-        f.err(format!("{at}: builder.kind {}", r.builder.kind));
-    }
-    for (k, v) in [
-        ("source.tree_sha256", &r.source.tree_sha256),
-        ("lockfile_sha256", &r.lockfile_sha256),
-        ("dependency_closure_sha256", &r.dependency_closure_sha256),
-        ("binary.sha256", &r.binary.sha256),
-        ("debug.sha256", &r.debug.sha256),
-        ("sbom.sha256", &r.sbom.sha256),
-        ("unsafe_inventory.sha256", &r.unsafe_inventory.sha256),
-    ] {
-        if !hex64(v) {
-            f.err(format!("{at}: {k} is not a lower-case SHA-256"));
-        }
-    }
-    if r.binary.build_id.is_empty()
-        || !r
-            .debug
-            .path
-            .contains(&r.binary.build_id[2.min(r.binary.build_id.len())..])
-    {
-        f.err(format!(
-            "{at}: debug.path must be the .build-id path of binary.build_id (INV-WS-32)"
-        ));
-    }
-    for (k, v) in &r.checks {
-        if v != "pass" {
-            f.err(format!(
-                "{at}: check {k} = {v}; dist never writes a record after a failed gate"
-            ));
-        }
+    for e in build_record_errors(r) {
+        f.err(format!("{at}: {e}"));
     }
 }
 
@@ -435,6 +263,14 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
             Err(e) => f.err(format!("{at}: not JSON: {e}")),
         }
     }
+    // Benchmark definitions (CT-WS-45, SEAM-01 0.6) are TOML, dispatched on their `schema` ID like the JSON records.
+    for p in files
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "benchmark.toml"))
+    {
+        n += 1;
+        crate::benchmark::validate_file(root, &rel(root, p), &read(p)?, &mut f);
+    }
     #[allow(clippy::print_stdout)]
     {
         println!("evidence validate: {n} record(s) under {path}");
@@ -498,6 +334,20 @@ mod tests {
         let mut v = ws_fixture("build-record.valid.json");
         v["surprise"] = serde_json::json!(1);
         assert!(!errs(&v).ok(), "unknown fields are rejected");
+    }
+
+    #[test]
+    fn ct_ws_44_artifact_kind_accepted_values_only() {
+        // PRESERVE: a record without the field (pre-0.6) and each enum value are valid
+        assert!(errs(&ws_fixture("build-record.valid.json")).ok());
+        let ex = ws_fixture("build-record.example.json");
+        assert!(errs(&ex).ok(), "{:?}", errs(&ex));
+        let mut v = ws_fixture("build-record.valid.json");
+        v["artifact_kind"] = serde_json::json!("bin");
+        assert!(errs(&v).ok());
+        // DENY: any other value
+        v["artifact_kind"] = serde_json::json!("cdylib");
+        assert!(!errs(&v).ok(), "an unknown artifact_kind is rejected");
     }
 
     #[test]

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/evidence/benchmark.v1.schema.json",
+  "title": "nv-stx benchmark definition v1 (SEAM-01 §3.20)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.6",
+  "description": "A benchmark definition, written as TOML at tests/benchmarks/<profile>/**/benchmark.toml and described here as its JSON data model. Validated by `cargo xtask evidence validate` and the `xtask ci` step \"evidence validate (benchmarks)\" (CT-WS-45): every listed run plan exists, passes the runner's plan validation and has the benchmark's purpose and the same CT IDs or qualification references; a multi-card benchmark is refused over a one-card topology; a threshold is achieved only with a run record. A missing or unknown `schema` is rejected (CT-WS-40).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "profile", "cards", "nodes", "level", "metrics", "runs"],
+  "properties": {
+    "schema": { "const": "nv-stx.evidence.benchmark.v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "purpose": { "enum": ["ct", "qualification"], "default": "ct", "description": "INV-WS-48: `ct` names CT IDs and no qualification references; `qualification` names references and no CT" },
+    "ct_ids": { "type": "array", "items": { "type": "string", "pattern": "^CT-[A-Z0-9]+-[0-9]+$" }, "default": [] },
+    "qualifies": { "type": "array", "items": { "type": "string", "pattern": "^(WP-|M0-F|OD-|EX-)[A-Z0-9-]+$" }, "default": [] },
+    "profile": { "type": "string", "description": "The §3.20 methodology name, or `m0-lab` for M0 lab runs" },
+    "cards": { "type": "array", "minItems": 1, "items": { "enum": ["bf3", "bf4"] }, "description": "SKUs; BF3 and BF4 results are reported separately" },
+    "nodes": { "type": "integer", "minimum": 1 },
+    "level": { "enum": ["real-card", "multi-card"] },
+    "metrics": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Metric names; their counting rules are SEAM-18's" },
+    "thresholds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["metric", "bound", "state"],
+        "properties": {
+          "metric": { "type": "string" },
+          "bound": { "type": "string" },
+          "state": { "enum": ["proposed", "achieved"], "description": "`proposed` until set from the measured baseline" },
+          "record": { "type": "string", "description": "Repository path of the run record; required when `achieved`" }
+        }
+      }
+    },
+    "runs": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Repository paths of the run plans (`nv-stx.m0.runner.plan.v1`)" }
+  }
+}

@@ -7,9 +7,10 @@
 //! already-open ControlMaster with BatchMode and no password fallback, LAB-RUNBOOK §2). Every card command is a
 //! script on stdin, never argv through two hops (LAB-RUNBOOK §2.4).
 
+use crate::build_record::{BUILD_RECORD, BuildRecord, build_record_errors};
 use crate::evidence::{
-    ArtifactRef, AssertionRecord, CardClock, Level, NodeRef, Outcome, Polarity, ProbeRecord,
-    ProbeResult, RUN_RECORD, RunRecord, TargetProfile, Timestamps,
+    ArtifactRef, AssertionRecord, BlobRef, CardClock, Level, NodeRef, Outcome, Polarity,
+    ProbeRecord, ProbeResult, RUN_RECORD, RunRecord, TargetProfile, Timestamps,
 };
 use crate::guard::{EndReason, GuardResult, RunDefinition};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Schema ID of a run plan (tool-internal; `benchmark.v1`, SEAM-01 0.5, will produce these).
+/// Schema ID of a run plan (tool-internal; `benchmark.v1`, SEAM-01 0.6, will produce these).
 pub const RUN_PLAN: &str = "nv-stx.m0.runner.plan.v1";
 
 /// Card clock offset bound after the lab clock step (LAB-RUNBOOK §5: "re-measure (≤ 2 s)").
@@ -44,6 +45,10 @@ pub struct PlanArtifact {
     /// card into the scratch directory and checks its SHA-256 against the local file, as for a direct copy.
     #[serde(default)]
     pub staged: Option<String>,
+    /// Repository-relative path of the `xtask dist` build record this binary was built by (SEAM-01 INV-WS-49): the
+    /// runner binds the binary to it before any card command and lists it in the run record's `raw_results`.
+    #[serde(default)]
+    pub build_record: Option<String>,
 }
 
 /// Whether `dir` is a staging directory the runner may create and remove: an absolute path of `[A-Za-z0-9._-]`
@@ -149,8 +154,14 @@ pub struct RunPlan {
     pub schema: String,
     /// Run ID (also the guard definition's `run_id`).
     pub run_id: String,
-    /// CT IDs the run covers.
+    /// CT IDs the run covers; empty exactly when `purpose` is `Qualification` (SEAM-01 INV-WS-48).
     pub ct_ids: Vec<String>,
+    /// What the run is for (absent = `Ct`, the pre-0.6 meaning).
+    #[serde(default)]
+    pub purpose: crate::evidence::Purpose,
+    /// Qualification runs only: what is qualified (`WP-…`, `M0-F…`, `OD-…`, `EX-…`).
+    #[serde(default)]
+    pub qualifies: Vec<String>,
     /// Test level.
     pub level: Level,
     /// Registered `dev_limitations`.
@@ -176,7 +187,7 @@ pub struct RunPlan {
     /// Target profile, when known.
     #[serde(default)]
     pub target: Option<TargetProfile>,
-    /// Build provenance of the artifacts. Before SEAM-01 0.5 (`xtask dist --example`) this is the XO's interim
+    /// Build provenance of the artifacts. Before SEAM-01 0.6 (`xtask dist --example`) this is the XO's interim
     /// record: binary sha256, builder host, `rustc -V`, git SHA, status `interim-pre-0.5`.
     #[serde(default)]
     pub provenance: Option<BuildProvenance>,
@@ -200,7 +211,7 @@ pub struct BinaryDigest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildProvenance {
-    /// `interim-pre-0.5` until build records come from `xtask dist --example` (SEAM-01 0.5).
+    /// `interim-pre-0.5` until build records come from `xtask dist --example` (SEAM-01 0.6).
     pub status: String,
     /// Builder host (`uname -n`), for example the native aarch64 builder.
     pub builder_host: String,
@@ -233,17 +244,31 @@ pub enum Target {
 
 /// Validates a plan before anything reaches the card. Every value that is interpolated into a card script is
 /// restricted to a safe character set, so a plan can never inject shell. A card run must carry build provenance
-/// (`interim-pre-0.5` until SEAM-01 0.5 build records; XO decision, 1 November 2026); an off-card dry run may omit it.
+/// (`interim-pre-0.5` until SEAM-01 0.6 build records; XO decision, 1 November 2026); an off-card dry run may omit it.
 pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     let mut e = Vec::new();
     // SEAM-01 INV-WS-24: card evidence names the build it ran (binary digests, builder, rustc, commit); a card run
-    // without provenance is refused before anything reaches the card
-    if target == Target::Card && p.provenance.is_none() {
+    // without provenance is refused before anything reaches the card. Provenance is a build record per artifact
+    // (INV-WS-49) or the interim block for the artifacts without one (OD-WS-21 (a) until the upstream record exists).
+    let all_bound = p.artifacts.iter().all(|a| a.build_record.is_some());
+    if target == Target::Card && p.provenance.is_none() && !all_bound {
         e.push(
-            "a card run needs build provenance (status interim-pre-0.5 until SEAM-01 0.5); only an off-card \
-             dry run may omit it"
+            "a card run needs build provenance: a build record for every artifact, or the interim-pre-0.5 \
+             block (OD-WS-21); only an off-card dry run may omit it"
                 .to_owned(),
         );
+    }
+    for a in &p.artifacts {
+        if let Some(r) = &a.build_record
+            && (r.is_empty()
+                || r.starts_with('/')
+                || r.split('/').any(|c| c == ".." || c.is_empty()))
+        {
+            e.push(format!(
+                "artifact {}: build_record must be a repository-relative path",
+                a.name
+            ));
+        }
     }
     if p.schema != RUN_PLAN {
         e.push(format!("schema `{}` is not {RUN_PLAN}", p.schema));
@@ -309,13 +334,16 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
         && pv.status != PROVENANCE_INTERIM
     {
         e.push(format!(
-            "provenance status `{}` is not {PROVENANCE_INTERIM} (SEAM-01 0.5 build records replace it)",
+            "provenance status `{}` is not {PROVENANCE_INTERIM} (SEAM-01 0.6 build records replace it)",
             pv.status
         ));
     }
-    if p.ct_ids.is_empty() {
-        e.push("ct_ids is empty".to_owned());
-    }
+    // SEAM-01 INV-WS-48: one purpose per plan, the same rule as the run record's.
+    e.extend(crate::evidence::purpose_errors(
+        p.purpose,
+        &p.ct_ids,
+        &p.qualifies,
+    ));
     if p.assertions.is_empty() {
         e.push(
             "assertions is empty: a completed run needs a check to be Pass or ProductFailure"
@@ -512,6 +540,50 @@ pub struct Execution {
     pub files: Vec<(String, Vec<u8>)>,
     /// The workload was started.
     pub workload_started: bool,
+    /// Build records the artifacts were bound to (SEAM-01 INV-WS-49), listed in the run record's `raw_results`.
+    pub build_records: Vec<BlobRef>,
+}
+
+/// SEAM-01 INV-WS-49: checks that `binary` (an artifact named `name`) is the one the build record `record` describes:
+/// a valid `nv-stx.workspace.build-record.v1` whose `artifact` is `name`, target `aarch64-unknown-linux-gnu`, profile
+/// `release`, `source.revision` equal to the plan's and `binary.sha256` equal to the binary's digest.
+pub fn bind_build_record(
+    name: &str,
+    binary: &[u8],
+    record: &[u8],
+    source_revision: &str,
+) -> Result<(), Vec<String>> {
+    let r: BuildRecord = match serde_json::from_slice(record) {
+        Ok(r) => r,
+        Err(e) => return Err(vec![format!("not a valid {BUILD_RECORD}: {e}")]),
+    };
+    let mut e = build_record_errors(&r);
+    if r.artifact != name {
+        e.push(format!("record artifact `{}` is not `{name}`", r.artifact));
+    }
+    if r.target != "aarch64-unknown-linux-gnu" {
+        e.push(format!(
+            "record target {} is not aarch64-unknown-linux-gnu",
+            r.target
+        ));
+    }
+    if r.profile != "release" {
+        e.push(format!("record profile {} is not release", r.profile));
+    }
+    if r.source.revision != source_revision {
+        e.push(format!(
+            "record source.revision {} differs from the plan's {source_revision}",
+            r.source.revision
+        ));
+    }
+    let sha = sha256_hex(binary);
+    if r.binary.sha256 != sha {
+        e.push(format!(
+            "sha256 {sha} is not the record's binary.sha256 {}",
+            r.binary.sha256
+        ));
+    }
+    if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
 fn probe(name: &str, ok: bool, why: String) -> ProbeRecord {
@@ -747,12 +819,43 @@ pub fn execute(
             }
         }
     }
+    // SEAM-01 INV-WS-49: an artifact that names its build record is bound to it before any card command.
+    let mut bad = Vec::new();
+    let mut bound_files = Vec::new();
+    for (a, d) in &locals {
+        let Some(path) = &a.build_record else {
+            continue;
+        };
+        match read_local(path) {
+            Ok(bytes) => match bind_build_record(&a.name, d, &bytes, &plan.source_revision) {
+                Ok(()) => {
+                    x.build_records.push(BlobRef {
+                        path: path.clone(),
+                        sha256: sha256_hex(&bytes),
+                        bytes: bytes.len() as u64,
+                    });
+                    // Published with the run (`--out`, `--publish`), so the evidence keeps the record its binary
+                    // was bound to; `publish` lists it in `raw_results`. Kept only when every binding holds.
+                    bound_files.push((format!("build-record-{}.v1.json", a.name), bytes));
+                }
+                Err(why) => bad.extend(why.into_iter().map(|w| format!("{}: {w}", a.name))),
+            },
+            Err(e) => bad.push(format!("{}: read build record {path}: {e}", a.name)),
+        }
+    }
+    if !bad.is_empty() {
+        x.transport_error = Some(format!("build record: {}", bad.join("; ")));
+        x.ended_s = clock.epoch_s();
+        return x;
+    }
+    x.files.extend(bound_files);
+    // The interim block covers the artifacts without a build record (OD-WS-21).
     if let Some(p) = &plan.provenance {
         let mut bad = Vec::new();
         if p.git_sha != plan.source_revision {
             bad.push("git_sha differs from source_revision".to_owned());
         }
-        for (a, d) in &locals {
+        for (a, d) in locals.iter().filter(|(a, _)| a.build_record.is_none()) {
             let sha = sha256_hex(d);
             if !p
                 .binaries
@@ -884,7 +987,7 @@ pub fn settle_after_lost_stream(def: &RunDefinition) -> Duration {
 /// Upper bound on each part of [`settle_after_lost_stream`], enforced by [`validate_plan`].
 pub const MAX_SETTLE_PART_S: u64 = 600;
 
-/// The only build-provenance status before SEAM-01 0.5 build records exist (XO interim rule, WP-M0-03 part D).
+/// The only build-provenance status before SEAM-01 0.6 build records exist (XO interim rule, WP-M0-03 part D).
 pub const PROVENANCE_INTERIM: &str = "interim-pre-0.5";
 
 fn cleanup(t: &mut dyn Transport, scratch: &str) {
@@ -1053,6 +1156,8 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id: plan.run_id.clone(),
         ct_ids: plan.ct_ids.clone(),
+        purpose: plan.purpose,
+        qualifies: plan.qualifies.clone(),
         level: plan.level,
         outcome,
         source_revision: plan.source_revision.clone(),
@@ -1070,7 +1175,7 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         fixtures: Vec::new(),
         fault_injection: None,
         assertions,
-        raw_results: Vec::new(),
+        raw_results: x.build_records.clone(),
         secrets_removed: false,
         driver_clock: Timestamps {
             started_utc: rfc3339(x.started_s),
@@ -1583,6 +1688,140 @@ mod tests {
                 .collect(),
         });
         p
+    }
+
+    const REV: &str = "ec61958444a706acdff8439b87792cfbe792bdf3";
+
+    /// A valid build record (the schema fixture) for artifact `name` and `binary` at `rev`.
+    fn record_for(name: &str, binary: &[u8], rev: &str) -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/workspace/fixtures/build-record.valid.json"
+        ))
+        .unwrap();
+        v["artifact"] = serde_json::json!(name);
+        v["source"]["revision"] = serde_json::json!(rev);
+        v["binary"]["sha256"] = serde_json::json!(sha256_hex(binary));
+        v
+    }
+
+    /// Every artifact of `plan()` bound to a build record at `records/<name>.json`; `read_local` serves those.
+    fn bound_plan() -> RunPlan {
+        let mut p = plan();
+        for a in &mut p.artifacts {
+            a.build_record = Some(format!("records/{}.json", a.name));
+        }
+        p
+    }
+
+    fn reader(
+        bin: Vec<u8>,
+        records: Vec<(String, serde_json::Value)>,
+    ) -> impl Fn(&str) -> std::io::Result<Vec<u8>> {
+        move |path: &str| {
+            for (p, v) in &records {
+                if p == path {
+                    return Ok(serde_json::to_vec(v).unwrap());
+                }
+            }
+            Ok(bin.clone())
+        }
+    }
+
+    #[test]
+    fn ct_ws_43_build_record_binding() {
+        let bin = b"\x7fELF-binary".to_vec();
+        let recs = |f: &dyn Fn(&mut serde_json::Value)| -> Vec<(String, serde_json::Value)> {
+            ["card-guard", "nv-stx-agent"]
+                .iter()
+                .map(|n| {
+                    let mut v = record_for(n, &bin, REV);
+                    if *n == "nv-stx-agent" {
+                        f(&mut v);
+                    }
+                    (format!("records/{n}.json"), v)
+                })
+                .collect()
+        };
+        // A card plan whose every artifact names a build record needs no interim block.
+        let p = bound_plan();
+        assert!(p.provenance.is_none());
+        assert!(validate_plan(&p, Target::Card).is_ok());
+        // PRESERVE (positive control): matching records run to Pass and are listed in raw_results.
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &reader(bin.clone(), recs(&|_| {})));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        // The bound records travel with the run's files (written by --out, published by --publish).
+        for n in ["card-guard", "nv-stx-agent"] {
+            assert!(
+                x.files
+                    .iter()
+                    .any(|(f, _)| f == &format!("build-record-{n}.v1.json")),
+                "{n}: record kept for publication"
+            );
+        }
+        let mut r = assemble(&p, &x);
+        r.secrets_removed = true; // as `publish` sets it; the raw_results paths are what is checked here
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.raw_results.len(), 2);
+        assert!(
+            r.raw_results
+                .iter()
+                .any(|b| b.path == "records/nv-stx-agent.json")
+        );
+        assert!(validate(&r).is_valid(), "{:?}", validate(&r));
+        // DENY: each bound field that differs refuses the plan with no card command.
+        type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+        let cases: [(&str, Change<'_>); 6] = [
+            ("binary.sha256", &|v| {
+                v["binary"]["sha256"] = serde_json::json!("0".repeat(64))
+            }),
+            ("artifact", &|v| {
+                v["artifact"] = serde_json::json!("nv-stx-lb")
+            }),
+            ("target", &|v| {
+                v["target"] = serde_json::json!("x86_64-unknown-linux-gnu")
+            }),
+            ("profile", &|v| {
+                v["profile"] = serde_json::json!("dev");
+            }),
+            ("source.revision", &|v| {
+                v["source"]["revision"] = serde_json::json!("0".repeat(40))
+            }),
+            ("schema", &|v| {
+                v["schema"] = serde_json::json!("nv-stx.workspace.build-record.v9")
+            }),
+        ];
+        for (what, change) in cases {
+            let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+            let x = execute(&p, &mut f, &FixedClock, &reader(bin.clone(), recs(change)));
+            let err = x.transport_error.unwrap_or_default();
+            assert!(err.starts_with("build record:"), "{what}: {err}");
+            assert!(f.log.lock().unwrap().is_empty(), "{what}: no card command");
+            assert!(
+                !x.files.iter().any(|(f, _)| f.starts_with("build-record-")),
+                "{what}: no record kept from a refused binding"
+            );
+        }
+        // DENY: a build record path outside the repository is refused by validation.
+        let mut p2 = bound_plan();
+        p2.artifacts[0].build_record = Some("/etc/passwd".into());
+        assert!(validate_plan(&p2, Target::Card).is_err());
+        p2.artifacts[0].build_record = Some("../x.json".into());
+        assert!(validate_plan(&p2, Target::Card).is_err());
+        // PRESERVE until OD-WS-21: a CT plan and a qualification plan with the interim block and no record run.
+        let mut q = with_provenance(&bin, REV);
+        assert!(validate_plan(&q, Target::Card).is_ok());
+        q.purpose = crate::evidence::Purpose::Qualification;
+        q.ct_ids.clear();
+        q.qualifies = vec!["WP-M0-03".into()];
+        assert!(validate_plan(&q, Target::Card).is_ok());
+        // Mixed: one bound artifact, the other covered by the interim block.
+        let mut m = with_provenance(&bin, REV);
+        m.artifacts[0].build_record = Some("records/card-guard.json".into());
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&m, &mut f, &FixedClock, &reader(bin.clone(), recs(&|_| {})));
+        assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
+        assert_eq!(assemble(&m, &x).raw_results.len(), 1);
     }
 
     #[test]

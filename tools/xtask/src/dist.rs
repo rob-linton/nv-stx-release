@@ -7,7 +7,9 @@
 //! the output directory is removed, so a record's presence implies every output exists.
 
 use crate::deps::Policy;
-use crate::evidence::{self, Binary, BuildRecord, Builder, Debug, Digest, Source, Toolchain};
+use crate::evidence::{
+    self, ArtifactKind, Binary, BuildRecord, Builder, Debug, Digest, Source, Toolchain,
+};
 use crate::layers::Layers;
 use crate::util::{Findings, read, run_capture, sha256_file, sha256_hex};
 use crate::workspace::Workspace;
@@ -25,6 +27,9 @@ pub struct Opts {
     pub package: String,
     /// Binary target (default: the package's own binary).
     pub bin: Option<String>,
+    /// Example target: test tooling built through the same pipeline, recorded as `artifact_kind = "example"`
+    /// (SEAM-01 0.6, INV-WS-50); exclusive with `bin`.
+    pub example: Option<String>,
     /// Target triple.
     pub target: String,
     /// `release` or `dev`.
@@ -372,6 +377,12 @@ pub fn compare(a: &BuildRecord, b: &BuildRecord) -> Findings {
     nb.sort();
     let pairs = [
         ("artifact", a.artifact.clone(), b.artifact.clone()),
+        // SEAM-01 INV-WS-50: test tooling is never compared with a product artifact
+        (
+            "artifact_kind",
+            format!("{:?}", a.kind()),
+            format!("{:?}", b.kind()),
+        ),
         ("target", a.target.clone(), b.target.clone()),
         (
             "cpu_baseline",
@@ -486,10 +497,52 @@ fn netns_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// The artifact name: the example, the binary or the package's own binary. `--bin` and `--example` are exclusive
+/// (SEAM-01 0.6, CT-WS-44).
+pub fn artifact_name(o: &Opts) -> Result<String> {
+    match (&o.bin, &o.example) {
+        (Some(_), Some(_)) => bail!("dist: --bin and --example are mutually exclusive (CT-WS-44)"),
+        (None, Some(e)) => Ok(e.clone()),
+        (Some(b), None) => Ok(b.clone()),
+        (None, None) => Ok(o.package.clone()),
+    }
+}
+
+/// `target/dist/<target>/<artifact>` for a binary, `target/dist/<target>/examples/<name>` for an example, so an
+/// example never overwrites a binary of the same name.
+pub fn dist_dir(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
+    let base = root.join("target/dist").join(&o.target);
+    if o.example.is_some() {
+        base.join("examples").join(artifact)
+    } else {
+        base.join(artifact)
+    }
+}
+
+/// Where cargo leaves the built executable (`examples/` for an example).
+pub fn built_path(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
+    let dir = if o.profile == "release" {
+        "release"
+    } else {
+        "debug"
+    };
+    let base = root.join("target").join(&o.target).join(dir);
+    if o.example.is_some() {
+        base.join("examples").join(artifact)
+    } else {
+        base.join(artifact)
+    }
+}
+
+/// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling.
+pub fn record_kind(o: &Opts) -> Option<ArtifactKind> {
+    o.example.as_ref().map(|_| ArtifactKind::Example)
+}
+
 /// Entry point.
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
-    let artifact = o.bin.clone().unwrap_or_else(|| o.package.clone());
+    let artifact = artifact_name(o)?;
     let class = o.artifact_class.clone().unwrap_or_else(|| {
         if o.target == "aarch64-unknown-linux-gnu" {
             "card".into()
@@ -497,7 +550,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             "ws".into()
         }
     });
-    let out = root.join("target/dist").join(&o.target).join(&artifact);
+    let out = dist_dir(root, o, &artifact);
     if out.exists() {
         std::fs::remove_dir_all(&out)?;
     }
@@ -542,9 +595,16 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
         .success();
     ok &= gate("cargo-deny", deny);
     // 2. resolved graph: feature audit and core-only closure
+    // An example links the package's dev-dependencies too, so its graph is `normal,dev` (a superset of what the
+    // example uses); a binary's graph stays `normal` (SEAM-01 0.6 §3.16).
+    let edges = if o.example.is_some() {
+        "normal,dev"
+    } else {
+        "normal"
+    };
     let mut tree = Command::new("cargo");
     tree.current_dir(root).args([
-        "tree", "--locked", "-e", "normal", "--prefix", "none", "-f", "{p}|{f}", "-p", &o.package,
+        "tree", "--locked", "-e", edges, "--prefix", "none", "-f", "{p}|{f}", "-p", &o.package,
         "--target", &o.target,
     ]);
     if o.no_default_features {
@@ -660,6 +720,9 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     if let Some(bin) = &o.bin {
         b.args(["--bin", bin]);
     }
+    if let Some(ex) = &o.example {
+        b.args(["--example", ex]);
+    }
     if let Some(j) = &o.jobs {
         b.args(["-j", j]);
     }
@@ -673,12 +736,7 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
         println!("dist: cargo build failed");
         return Ok(false);
     }
-    let dir = if o.profile == "release" {
-        "release"
-    } else {
-        "debug"
-    };
-    let built: PathBuf = root.join("target").join(&o.target).join(dir).join(artifact);
+    let built: PathBuf = built_path(root, o, artifact);
     let raw = std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
     // 4. ELF checks and linked-code check
     let facts = elf_facts(&raw)?;
@@ -809,6 +867,7 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     let record = BuildRecord {
         schema: evidence::BUILD_RECORD.into(),
         artifact: artifact.to_owned(),
+        artifact_kind: record_kind(o),
         package: o.package.clone(),
         version: ws
             .pkgs
@@ -1058,6 +1117,61 @@ mod tests {
             compare(&a, &b).has("cpu_baseline"),
             "an extra target feature is flagged"
         );
+    }
+
+    fn opts(bin: Option<&str>, example: Option<&str>) -> Opts {
+        Opts {
+            package: "nv-stx-testkit".into(),
+            bin: bin.map(str::to_owned),
+            example: example.map(str::to_owned),
+            target: "aarch64-unknown-linux-gnu".into(),
+            profile: "release".into(),
+            ..Opts::default()
+        }
+    }
+
+    #[test]
+    fn ct_ws_44_dist_example_options_paths_and_kind() {
+        let root = Path::new("/w");
+        // DENY: --bin with --example
+        assert!(artifact_name(&opts(Some("x"), Some("card-guard"))).is_err());
+        // an example: its own name, examples/ paths, artifact_kind = example
+        let ex = opts(None, Some("card-guard"));
+        assert_eq!(artifact_name(&ex).unwrap(), "card-guard");
+        assert_eq!(
+            built_path(root, &ex, "card-guard"),
+            Path::new("/w/target/aarch64-unknown-linux-gnu/release/examples/card-guard")
+        );
+        assert_eq!(
+            dist_dir(root, &ex, "card-guard"),
+            Path::new("/w/target/dist/aarch64-unknown-linux-gnu/examples/card-guard")
+        );
+        assert_eq!(record_kind(&ex), Some(ArtifactKind::Example));
+        // PRESERVE: a binary keeps its paths and writes no artifact_kind (a pre-0.6 record)
+        let bin = opts(None, None);
+        assert_eq!(artifact_name(&bin).unwrap(), "nv-stx-testkit");
+        assert_eq!(
+            built_path(root, &bin, "nv-stx-testkit"),
+            Path::new("/w/target/aarch64-unknown-linux-gnu/release/nv-stx-testkit")
+        );
+        assert_eq!(record_kind(&bin), None);
+    }
+
+    #[test]
+    fn ct_ws_44_compare_refuses_bin_against_example() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/workspace/fixtures/build-record.valid.json");
+        let a: BuildRecord = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(a.kind(), ArtifactKind::Bin, "an absent kind reads as bin");
+        let mut b = a.clone();
+        assert!(compare(&a, &b).ok(), "positive control");
+        b.artifact_kind = Some(ArtifactKind::Bin);
+        assert!(compare(&a, &b).ok(), "absent and explicit bin are one kind");
+        b.artifact_kind = Some(ArtifactKind::Example);
+        assert!(compare(&a, &b).has("artifact_kind"));
+        // the absent field is not serialised, so a bin record keeps its pre-0.6 bytes
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("artifact_kind").is_none());
     }
 
     #[test]

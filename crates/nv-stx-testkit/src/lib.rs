@@ -7,6 +7,7 @@
 //! with `cargo xtask check-secrets`.
 #![forbid(unsafe_code)]
 
+pub mod build_record;
 pub mod evidence;
 pub mod guard;
 pub mod publish;
@@ -14,4 +15,4 @@ pub mod runner;
 pub mod secrets;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.5";
+pub const SEAM_VERSION: &str = "0.6";

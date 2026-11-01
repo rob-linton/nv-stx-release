@@ -94,6 +94,10 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     step("codegen --check", crate::codegen::run(root, true)?);
     step("coverage-check", crate::coverage::run(root)?);
     step("evidence validate", crate::evidence::run(root, "evidence")?);
+    step(
+        "evidence validate (benchmarks)",
+        crate::benchmark::run(root, "tests/benchmarks")?,
+    );
     step("check-secrets", crate::secrets::run(root, None)?);
     let changed = changed_files(root, &base);
     let need = manifest_required(&changed);

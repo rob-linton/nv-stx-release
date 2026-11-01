@@ -72,6 +72,70 @@ pub enum Level {
     MultiCard,
 }
 
+/// What a run is for (SEAM-01 §3.20 "Run purpose", 0.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Purpose {
+    /// Evidence for the CTs in `ct_ids` (the default, and the meaning of every record written before 0.6).
+    #[default]
+    Ct,
+    /// Qualifies the harness, a tool or a platform fact named in `qualifies`; claims no CT.
+    Qualification,
+}
+
+/// `WP-…`, `M0-F…`, `OD-…` or `EX-…` followed by upper-case letters, digits and `-` (SEAM-01 §3.20, 0.6).
+pub fn is_qualification_ref(s: &str) -> bool {
+    ["WP-", "M0-F", "OD-", "EX-"].iter().any(|p| {
+        s.strip_prefix(p).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        })
+    })
+}
+
+/// SEAM-01 INV-WS-48: the purpose rule shared by run records and run plans.
+pub fn purpose_errors(purpose: Purpose, ct_ids: &[String], qualifies: &[String]) -> Vec<String> {
+    let mut e = Vec::new();
+    match purpose {
+        Purpose::Ct => {
+            if ct_ids.is_empty() {
+                e.push("ct_ids is empty: a ct run names the CTs it covers".to_owned());
+            }
+            if !qualifies.is_empty() {
+                e.push(
+                    "qualifies is set on a ct run (only qualification runs name what they qualify)"
+                        .to_owned(),
+                );
+            }
+        }
+        Purpose::Qualification => {
+            if !ct_ids.is_empty() {
+                e.push("ct_ids is set on a qualification run: it claims no CT".to_owned());
+            }
+            if qualifies.is_empty() {
+                e.push(
+                    "qualifies is empty: a qualification run names what it qualifies".to_owned(),
+                );
+            }
+            for q in qualifies {
+                if !is_qualification_ref(q) {
+                    e.push(format!(
+                        "qualifies entry `{q}` is not a WP-, M0-F, OD- or EX- reference"
+                    ));
+                }
+            }
+        }
+    }
+    for id in ct_ids {
+        if !is_ct_id(id) {
+            e.push(format!("ct_id `{id}` is not CT-<CODE>-<NN>"));
+        }
+    }
+    e
+}
+
 /// Assertion polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -294,8 +358,14 @@ pub struct RunRecord {
     pub schema: String,
     /// Run identifier.
     pub run_id: String,
-    /// CT IDs this run covers.
+    /// CT IDs this run covers; empty exactly when `purpose` is `Qualification`.
     pub ct_ids: Vec<String>,
+    /// What the run is for (absent = `Ct`, the pre-0.6 meaning).
+    #[serde(default)]
+    pub purpose: Purpose,
+    /// Qualification runs only: what is qualified (`WP-…`, `M0-F…`, `OD-…`, `EX-…`).
+    #[serde(default)]
+    pub qualifies: Vec<String>,
     /// Test level.
     pub level: Level,
     /// Recorded outcome.
@@ -424,13 +494,9 @@ pub fn validate(r: &RunRecord) -> Verdict {
     if r.run_id.trim().is_empty() {
         err("run_id is empty".to_owned());
     }
-    if r.ct_ids.is_empty() {
-        err("ct_ids is empty: a run record names the CTs it covers".to_owned());
-    }
-    for id in &r.ct_ids {
-        if !is_ct_id(id) {
-            err(format!("ct_id `{id}` is not CT-<CODE>-<NN>"));
-        }
+    // SEAM-01 INV-WS-48: one purpose per record.
+    for m in purpose_errors(r.purpose, &r.ct_ids, &r.qualifies) {
+        err(m);
     }
     if !is_hex(&r.source_revision, 40) {
         err("source_revision is not a 40-character lower-case git SHA".to_owned());
@@ -649,6 +715,10 @@ pub fn validate(r: &RunRecord) -> Verdict {
 /// real-card CT needs a real-card or multi-card record, and a multi-card CT needs a multi-card record over at least
 /// two distinct cards.
 pub fn satisfies(r: &RunRecord, required: Level) -> bool {
+    // SEAM-01 INV-WS-48: a qualification record never counts for a CT, whatever its outcome or level.
+    if r.purpose == Purpose::Qualification {
+        return false;
+    }
     if r.outcome != Outcome::Pass || !validate(r).is_valid() {
         return false;
     }
@@ -668,7 +738,8 @@ pub fn satisfies(r: &RunRecord, required: Level) -> bool {
 /// outcome (a throttled `Pass` still satisfies its CT) but never enters a statistic. Every statistic producer (the
 /// `benchmark.v1` tooling, WP-M0-03 part C) filters through this function.
 pub fn statistics_eligible(r: &RunRecord) -> bool {
-    r.outcome == Outcome::Pass
+    r.purpose == Purpose::Ct
+        && r.outcome == Outcome::Pass
         && !r.labels.iter().any(|l| l == "throttled")
         && validate(r).is_valid()
 }
@@ -1039,6 +1110,68 @@ mod tests {
     }
 
     #[test]
+    fn ct_ws_42_run_purpose() {
+        // PRESERVE: a record without `purpose` is a ct record (every pre-0.6 record), valid, and satisfies its level.
+        let r = parse(&valid()).unwrap();
+        assert_eq!(r.purpose, Purpose::Ct);
+        assert!(validate(&r).is_valid());
+        assert!(satisfies(&r, Level::Unit) && statistics_eligible(&r));
+        // DENY: the four malformed combinations.
+        for (purpose, ct, q, needle) in [
+            (
+                "qualification",
+                json!(["CT-WS-15"]),
+                json!(["WP-M0-03"]),
+                "claims no CT",
+            ),
+            ("qualification", json!([]), json!([]), "qualifies is empty"),
+            (
+                "qualification",
+                json!([]),
+                json!(["card-guard"]),
+                "not a WP-",
+            ),
+            ("ct", json!([]), json!([]), "ct_ids is empty"),
+            (
+                "ct",
+                json!(["CT-WS-09"]),
+                json!(["WP-M0-03"]),
+                "qualifies is set on a ct run",
+            ),
+        ] {
+            let mut v = valid();
+            v["purpose"] = json!(purpose);
+            v["ct_ids"] = ct;
+            v["qualifies"] = q;
+            assert!(has(&verdict(&v), needle), "{purpose}: {:?}", verdict(&v));
+        }
+        // A valid qualification Pass counts for nothing: no level, no statistic.
+        let mut v = valid();
+        v["purpose"] = json!("qualification");
+        v["ct_ids"] = json!([]);
+        v["qualifies"] = json!(["WP-M0-03", "M0-F08"]);
+        let q = parse(&v).unwrap();
+        assert!(validate(&q).is_valid(), "{:?}", validate(&q));
+        assert_eq!(q.outcome, Outcome::Pass);
+        for level in [
+            Level::Unit,
+            Level::GoldenFixture,
+            Level::RealCard,
+            Level::MultiCard,
+        ] {
+            assert!(
+                !satisfies(&q, level),
+                "a qualification record satisfied {level:?}"
+            );
+        }
+        assert!(!statistics_eligible(&q));
+        // An unknown purpose is rejected at parse time.
+        let mut v = valid();
+        v["purpose"] = json!("benchmark");
+        assert!(parse(&v).is_err());
+    }
+
+    #[test]
     fn unknown_fields_and_schema_ids_rejected() {
         let mut r = valid();
         r["surprise"] = json!(1);
@@ -1208,6 +1341,8 @@ mod tests {
         let optional = [
             "target",
             "labels",
+            "purpose",
+            "qualifies",
             "fault_injection",
             "card_clock",
             "harness_failure",
