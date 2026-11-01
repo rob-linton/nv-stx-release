@@ -128,10 +128,6 @@ impl Aligned {
     }
 }
 
-pub(crate) fn round_up(n: u64, align: u64) -> u64 {
-    n.div_ceil(align) * align
-}
-
 /// Nearest-rank percentile of `sorted` (ascending); `None` when empty.
 pub(crate) fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
     if sorted.is_empty() {
@@ -194,8 +190,6 @@ mod tests {
             assert_eq!(a.as_slice().as_ptr() as usize % 4096, 0);
             assert_eq!(a.as_mut().len(), len);
         }
-        assert_eq!(round_up(4097, 4096), 8192);
-        assert_eq!(round_up(4096, 4096), 4096);
     }
 
     #[test]
