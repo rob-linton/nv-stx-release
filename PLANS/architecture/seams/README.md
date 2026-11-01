@@ -805,7 +805,7 @@ Source: [SEAM-09 §12](SEAM-09-data-transport.md#12-open-decisions). Skill: `nv-
 | OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2 … | (a), adopted by SEAM-08 (§3.2, §3.9): TR-carrying wire messages (`WindowGrant`, `StreamEnd`, `PayloadChannelToken`) are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files | M0 with SEAM-01 and SEAM-08 | open |
 | OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's … | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and … | M0 with SEAM-10, before the ABI v1 … | open |
 | OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942) | (a): configuration-time refusal in SEAM-17/PCFG; the per-request refusal `ProfileBypassesRdma` stays as defence in depth | M0 with SEAM-17 | open |
-| OD-TR-20 | Vendor-neutral RDMA (D35): `TransportKind` 0x02-0x04 and §3.3 step 4 name NVIDIA mechanisms | Append generic `TransportKind` codes; step 4 uses the registered, admitted provider's kind; 0x02-0x04 unchanged | Before any non-NVIDIA RDMA plugin (D35 item 4) | open |
+| OD-TR-20 | Vendor-neutral RDMA (D35): `TransportKind` 0x02-0x04 and §3.3 step 4 name NVIDIA mechanisms | Closed in draft (2 Nov 2026, SEAM-09 0.4): (a), `RdmaVerbs` 0x08 and `RdmaLibfabric` 0x09 appended; step 4 reports the registered provider's `RdmaKind`; 0x02-0x04 unchanged (CT-TR-52) | Before any non-NVIDIA RDMA plugin (D35 item 4) | closed in draft |
 
 ### SEAM-10 FFI: NVIDIA native adapter C ABI
 

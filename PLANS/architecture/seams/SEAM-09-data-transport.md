@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-09 / data-transport / TR |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 |
+| Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-data-transport/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (GET relay consumer, PUT relay producer, final-validation permit issuer, local IPC client, cuObject control/completion; its card hosts the CP-020 rack telemetry publisher, a separate `nv-stx-provider@cp-020` companion process that consumes transfer counters, SEAM-18 §3.15). **nv-stx-storage** (execution worker: GET relay producer, PUT staging consumer, encoded-record fetch source and sink, replica/EC fragment mover, cuObject server-side direct transfer, local IPC server). **Kernel buffer broker** (shared code inside nv-stx-lb and nv-stx-storage). **Extension host and isolated plugin workers** (brokered, native-mapped and remote processing profiles through `RegisteredBufferLease`/`TransferBroker`). **nv-stx-agent** with the built-in management host (reports node accelerators and transport profiles, never initialises RDMA in the empty host, gates development-mode transitions on DMA fencing, reports unresolved DMA cleanup). **nv-stx-verifier** (signs the device/service admission results every RDMA peer must hold). **nv-stx-kms** (non-party by rule: never on the payload fabric, key memory never registered). **nv-stx-console** (headless console and PDK backend: receives transport telemetry and RDMA diagnostics, distributes the CP-015 package; carries no payload). **nv-stxctl** (transport-profile and accelerator diagnostics; `development enable/disable` with DMA fencing). **nv-stx-plugin** and **pdk-mcp** (PDK templates for native profiles, simulated-contract unit tests labelled as such, RDMA diagnostic views). Third parties: NVIDIA NIXL/UCX, DOCA, cuObject server and client libraries, HAProxy (HTTPS/control only), Linux kernel (Unix sockets, memfd, kTLS), standard S3 clients. The service names `nv-stx-console` and `nv-stx-verifier` are a [PROPOSED] decision, named by product owner 31 Oct 2026; the architecture describes their functions (MVP §3 L141-L145, §21 L1566), not these names |
 | Owning crates | `crates/nv-stx-transport/` (owner: typed buffers, lease/descriptor/window types, stream digest and permit matcher, `TransferBroker` and `DeviceTransferProvider` traits, transport selection, local IPC, compatibility TCP/mTLS relay, segmentation); `crates/nv-stx-kernel/` module `resources` behind Cargo feature `buffers` (co-owner, module name per the SEAM-01 kernel module split: the kernel's buffer/operation lifetime ledger, MVP §1 L12); `providers/cp-015-nvidia-transport/` (implementing provider: NIXL/UCX, DOCA RDMA, cuObject server, capability discovery, over `crates/nv-stx-nvidia/` from SEAM-10) |
@@ -132,7 +132,7 @@ clients; TR only classifies "external backup/export" bytes). [ARCH as cited]
 
 ```rust
 // crates/nv-stx-transport/src/profile.rs
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.4";
 
 /// The concrete mechanism that moved the bytes. Reported per leg (INV-TR-20).
 #[repr(u8)]
@@ -145,7 +145,13 @@ pub enum TransportKind {
     CompatTlsTcp   = 0x05, // bounded encrypted TCP/mTLS backend relay, compatibility profile only
     ClientHttps    = 0x06, // ordinary client HTTPS delivery (reporting only; S3/NET own the socket)
     InProcess      = 0x07, // same-process hand-off, no transport (reporting only)
+    RdmaVerbs      = 0x08, // vendor-neutral RC-verbs provider over rdma-core (0.4, OD-TR-20)
+    RdmaLibfabric  = 0x09, // vendor-neutral libfabric provider, for example EFA SRD (0.4, OD-TR-20)
 }
+
+/// The kind of the registered, admitted internal-bulk `RemoteBulkTransport` (0.4, OD-TR-20). Selection step 4
+/// reports the provider's kind, not a fixed vendor name; no provider registered means RDMA is unavailable.
+pub enum RdmaKind { Nixl, Doca, Verbs, Libfabric }   // -> RdmaNixl, RdmaDoca, RdmaVerbs, RdmaLibfabric
 
 /// What protects the payload on the leg. A plaintext RDMA path is declared, never implied (MVP §4 L337).
 #[repr(u8)]
@@ -181,6 +187,7 @@ profile", MVP §6 L486) and are managed as audited versioned configuration (MVP 
 | `accelerated-compat` | RDMA preferred; bounded encrypted TCP/mTLS relay permitted with degraded-transport metric (MVP §12 L958) | cuObject preferred; negotiated client HTTPS permitted and reported (MKT §9 L414; FUTURE-AI-DATA-CENTER-PLAN §4 L58) | Explicit, visible, never satisfies an accelerated claim (NVI §2 L97) |
 | `development-local` | Local IPC only; any remote leg rejected (single physical failure domain, MVP §3 L224) | cuObject only where qualified on that card; otherwise HTTPS | None |
 | `compat-only` | Encrypted TCP/mTLS relay, reported as non-accelerated; selectable only where no qualified and admitted RDMA path exists for the leg, because remote internal bulk must not bypass an available admitted RDMA path (MVP §12 L942). Where a qualified, admitted RDMA path does exist for TL-01..TL-04, a request under this profile is refused (`ProfileBypassesRdma`), never substituted: serving RDMA would change the transport the profile names, and serving the relay would bypass the admitted path. The primary guard is a configuration-time refusal of such a profile, owned by SEAM-17/PCFG (OD-TR-19); the per-request refusal is defence in depth [PROPOSED] | HTTPS only | n/a; may never be advertised as accelerated or RDMA |
+| `generic` (0.4; `generic-host` nodes only, §3.19) | The §3.15 encrypted TCP/mTLS relay as the declared baseline: `Use{CompatTlsTcp, TlsStream}`, never `Degraded` and never counted as degraded; refused (`ProfileBypassesRdma`) where an admitted RDMA path exists for the leg (MVP §12 L942) | HTTPS only | None: the relay is the profile's own path [PROPOSED; basis ARCH MVP §24 L1773] |
 
 A profile also carries `allowed_protection: BitSet<FabricProtection>`; a leg whose actual protection is not in the
 set is rejected, never downgraded (MVP §20 L1526; MKT §12 L616). [ARCH]
@@ -195,7 +202,7 @@ strict namespace may instead reject such a part is OD-TR-16 [PROPOSED].
 pub struct TransportProfile {
     pub id: TransportProfileId,                       // e.g. "accelerated-strict"
     pub generation: nv_stx_types::ConfigGeneration,   // audited versioned configuration (MVP §15 L1077)
-    pub remote_bulk: RemoteBulkPolicy,                // RdmaOnly | RdmaPreferredCompat | LocalOnly | CompatOnly
+    pub remote_bulk: RemoteBulkPolicy,                // RdmaOnly | RdmaPreferredCompat | LocalOnly | CompatOnly | RelayBaseline
     pub accelerated_client: ClientPolicy,             // CuObjectStrict | CuObjectOrHttps | HttpsOnly
     pub allowed_protection: BitSet<FabricProtection>,
     pub inline_threshold_bytes: u32,                  // 0 = disabled (OD-TR-09)
@@ -215,10 +222,17 @@ select(leg, candidate_worker, profile, path_facts):            [PROPOSED order; 
   2. if candidate is same-DPU and the scheduler chose it        -> LocalIpc   (MVP §12 L934; never a
      fallback for a remote RDMA failure, MVP §4 L296)
   3. probe/lookup RDMA reachability + capabilities for the ACTUAL path
-       (worker->LB, LB->worker, holder->worker, worker->client) (MVP §12 L958, L912)
+       (worker->LB, LB->worker, holder->worker, worker->client) (MVP §12 L958, L912);
+       no registered provider for the leg (facts.rdma_provider / facts.cuobject_registered) = unavailable (0.4)
   4. if reachable and protection in profile.allowed_protection
-       -> TL-01..TL-04: RdmaNixl (RdmaDoca only where pinned as the measured replacement, MVP §4 L296)
+       -> TL-01..TL-04: the kind of the registered, admitted RemoteBulkTransport (facts.rdma_provider:
+          Nixl -> RdmaNixl, Doca -> RdmaDoca, Verbs -> RdmaVerbs, Libfabric -> RdmaLibfabric; OD-TR-20 (a));
+          on `bluefield` that is NIXL, with DOCA RDMA only where pinned as the measured replacement (MVP §4 L296)
        -> TL-05: CuObjectDirect                                  (MVP §12 L942)
+     under `compat-only` and `generic` an admitted RDMA path here is REJECT (ProfileBypassesRdma), never a
+     substitution (MVP §12 L942; OD-TR-19)
+  4g. `generic`, no admitted RDMA path: TL-01..TL-04 -> Use CompatTlsTcp/TlsStream, the declared path (no
+     degraded metric, no step 5); TL-05 -> ClientHttps (0.4, §3.19)
   5. else ask CP-013 for ONE other eligible qualified worker, goto 1 (at most once)  (MVP §12 L958, L896)
   6. else if profile permits compat for this leg -> CompatTlsTcp / ClientHttps, emit degraded metric+reason
   7. else if profile.queue_when_unavailable -> bounded queue, then re-run from 1 (MKT §9 L414)
@@ -246,7 +260,17 @@ pub enum TransportSelection {
     Reject(TransportError),
 }
 pub fn select_transport(leg: TransferLeg, profile: &TransportProfile, facts: &PathFacts) -> TransportSelection;
+
+/// OD-TR-19's configuration-time refusal (0.4): the check SEAM-17/PCFG calls before a profile is configured.
+pub struct NodeTransportFacts { pub generic_host_node: bool, pub admitted_rdma_provider: Option<RdmaKind> }
+pub enum ProfileConfigError { GenericOnBluefield, BypassesAdmittedRdma }
+pub fn check_profile_config(id: TransportProfileId, node: &NodeTransportFacts) -> Result<(), ProfileConfigError>;
 ```
+
+`check_profile_config` refuses `generic` on a node that is not `generic-host`, and refuses `compat-only` or `generic`
+while an admitted RDMA provider exists for internal bulk; it accepts every other combination [PROPOSED] (OD-TR-19 (a),
+R-J). TR supplies the check; calling it at configuration time is SEAM-17/PCFG's (OD-TR-19), and until that wiring
+exists no configuration names `generic` (§3.19).
 
 ### 3.4 Typed buffers
 
@@ -934,7 +958,7 @@ IDs are never metric labels (MVP §16 L1129).
 ```text
 crates/nv-stx-transport/            (L2) [package.metadata.nv-stx] seams-owned = ["SEAM-09"]
                                     seams-consumed = ["SEAM-02", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
-  src/lib.rs        pub const SEAM_VERSION: &str = "0.2";  #![deny(unsafe_code)]
+  src/lib.rs        pub const SEAM_VERSION: &str = "0.4";  #![deny(unsafe_code)]
   src/buffer/raw.rs the only #[allow(unsafe_code)] module (SEAM-01 unsafe allowlist entry `buffer::raw`):
                     pinned slot allocation (mmap/mlock/madvise) and, behind feature "ipc-loans", the memfd
                     mmap/seal calls that local_ipc::loan uses; every unsafe block carries `// SAFETY:`.
@@ -994,7 +1018,7 @@ generic profile adds rules and never relaxes one.
 | §3.1 TL-07 and TL-08 (cuObject, NIXL or native helper; CP-015 context-cache transfers) | As written | Not offered. A later profile may name an explicit portable path [PROPOSED] |
 | §3.2 "Development vs production" row (MVP §3 L224-L225) and "Separate transport planes" row (MVP §1 L46) | As written | lb and storage run as separate processes on the host CPU (SEAM-19 §3.28.1). Payload moves over local IPC and the TCP/mTLS relay, never RDMA. TCP/TLS still carries S3 and control [ARCH] (MVP §24 L1773) |
 | §3.2 profile table | As written | `accelerated-strict` and `accelerated-compat` expected RDMA, so they behave as written: strict rejects every remote leg, and compat reports every relay leg as degraded. `development-local` and `compat-only` apply as written. The baseline is `generic` (below) |
-| §3.3 step 4, which names `RdmaNixl`, `RdmaDoca` and `CuObjectDirect` | As written | Never reached: with no RDMA provider registered, RDMA is unavailable at step 3. Making step 4 take the registered provider's kind is OD-TR-20 |
+| §3.3 step 4 (since 0.4 the registered provider's kind, OD-TR-20 (a)) | As written: on `bluefield` the registered provider is NIXL (`RdmaNixl`), or DOCA RDMA where pinned | Never reached: with no RDMA provider registered, RDMA is unavailable at step 3. A later vendor-neutral provider reports its own kind (`RdmaVerbs`, `RdmaLibfabric`) |
 | "Degraded" relay: §3.3 step 6, §3.15 lead paragraph, §3.17 `nvstx_transport_degraded_total` and `nvstx_lb_transport_fallback_total`, INV-TR-08 | As written: every relay stream counts as degraded | Under `generic` the relay is the declared path, not a fallback, and is not counted as degraded (below). Under `accelerated-compat` and `compat-only` it still is |
 | §3.14 "No silent TCP fallback for inter-DPU bulk" and "Member enters HAProxy rotation only after required RDMA reachability is validated" | As written | No inter-DPU bulk exists. Under `generic` no RDMA reachability is required, so rotation waits only for the other readiness checks (SEAM-11 §3.9) |
 | §3.8 exposure modes; OD-TR-06 and OD-TR-07 (BF3/BF4 exposure and fabric protection) | As written | No remote memory is exposed. The relay's protection is `TlsStream`, and `allowed_protection` is checked as written |
@@ -1003,8 +1027,8 @@ generic profile adds rules and never relaxes one.
 | §8 budgets naming BF3/BF4 cores, BF4 DRAM, embedded DPUs or cuObject server memory | As written | Measured per host class (SEAM-19 §3.28.1). A generic figure never stands in for a BlueField figure |
 | §9 stage table and fsp01 capability table; INV-TR-20 ("NIXL API success is not proof of RDMA") | As written; card rows unchanged | A generic-host transport result (local IPC, or the relay between EC2 hosts) is generic-host evidence only. It never satisfies an RDMA, cuObject, multi-card or BlueField row, and those rows stay open [ARCH] (MVP §24 L1777, L1779; SEAM-19 INV-DEP-61) |
 
-**Transport profile `generic`** [PROPOSED, D35 item 2]. It is defined here, not as a §3.2 row, until its code
-exists.
+**Transport profile `generic`** [PROPOSED, D35 item 2]. Since 0.4 its code exists and it is also a §3.2 row; this
+table and the rules below are its full definition.
 
 | Profile id | Remote internal bulk (TL-01..TL-04) | Accelerated client (TL-05) | Fallback |
 |---|---|---|---|
@@ -1031,8 +1055,10 @@ exists.
 - **Relay rules unchanged.** The §3.15 gate (SEAM-08 feature bit 4 `transport.tcp-compat`), binding, namespace
   scope, window header v1, window credits and permit matching apply as written (INV-TR-10, INV-TR-12, INV-TR-15).
   Whether generic sessions negotiate bit 4 by default is SEAM-08's decision; it is not settled here.
-- **Code.** The profile id and its `RemoteBulkPolicy` variant in `crates/nv-stx-transport/src/profile.rs`, and the
-  `schemas/config/transport-profile` entry, are D35 item 2. None of them exists yet.
+- **Code** (0.4). `TransportProfileId::Generic`, `RemoteBulkPolicy::RelayBaseline`, the selection branch and the
+  OD-TR-19 check `check_profile_config` are in `crates/nv-stx-transport/src/profile.rs` (CT-TR-52). The
+  `schemas/config/transport-profile` entry is still D35 item 2 and does not exist yet, and R-J holds: no configuration
+  names `generic` before SEAM-17/PCFG calls `check_profile_config`.
 
 ## 4 Invariants
 
@@ -1087,7 +1113,7 @@ exists.
 
 | Item | Rule | Tag |
 |---|---|---|
-| Seam version | `nv-stx-transport::SEAM_VERSION = "0.2"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
+| Seam version | `nv-stx-transport::SEAM_VERSION = "0.4"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
 | Wire structures | Descriptor, window grant/notice events, window header and channel bind each carry their own `*_version`; a receiver rejects unknown versions. The descriptor (inside `TransportPlan`), window grant and window events are SEAM-08 messages in `schemas/rpc/v1/exec.proto`, generated into `nv-stx-rpc` (L1) with SEAM-08's envelope; the window header and `PayloadChannelBind` are TR byte formats in `schemas/formats/`; `nv-stx-transport` (L2) owns semantics and conversion (OD-TR-17). The permit's version is SEAM-08's | [PROPOSED] |
 | Required vs optional | Window-header flag bits 0-7 and capabilities marked required ⇒ reject when unknown; optional bits and capabilities ignored; missing required fields never default | [ARCH] (MVP §4 L333, L339) |
 | Negotiation | Payload channels and RDMA streams negotiate `{header_versions, required_caps: Vec<u16>, optional_caps: Vec<u16>, max_window}` at open, where the capability lists are SEAM-02 §3.12 `compact_code` values (u16, `0` invalid; an unregistered code in a required list is an unknown required capability), for example `transport.rdma.plaintext` (0x0002); the intersection must contain every required capability of the namespace profile. Bit flags remain only for window-header features that are not SEAM-02 capabilities | [PROPOSED] |
@@ -1319,6 +1345,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | CT-TR-49 | Selection admits every candidate including same-DPU local IPC; a non-admitted local peer is rejected before any window grant (MVP §12 L900) | unit / real-card | M0 / DEV-0 |
 | CT-TR-50 | Loaned memfd regions: write-sealed before passing, borrower verifies seals, loaned slot retired not reused, held until explicit release across a peer crash | real-card | M1 (if loans enabled) |
 | CT-TR-51 | Compatibility relay (§3.15), for lb-dialled (TL-01/TL-02) and storage-dialled (TL-03/TL-04) connections: rejected without negotiated `transport.tcp-compat`, with a missing or wrong ALPN, a replayed or foreign `PayloadChannelBind` token, a TLS peer identity different from the SEAM-08 session peer, or a `stream_id` of another namespace's stream; every accepted stream counts in the degraded-transport metric | real-card (protocol mechanics, development evidence) / multi-card | M1 |
+| CT-TR-52 | Selection by the registered provider's kind and the `generic` profile (0.4; OD-TR-20, §3.19): step 4 reports each `RdmaKind`'s `TransportKind`; no provider registered is unavailable; under `generic` every TL-01..TL-04 without an admitted RDMA path uses the relay as `Use` (never `Degraded`), and an admitted RDMA path is refused with `ProfileBypassesRdma` while `accelerated-*` select it; `check_profile_config` refuses `generic` on a BlueField node and `compat-only`/`generic` beside an admitted RDMA provider, and accepts the paired cases | unit | M0 (D35) |
 
 ## 11 Related seams
 
@@ -1372,8 +1399,8 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | OD-TR-16 | Oversize parts under `accelerated-strict`: MVP §8 L582 retains HTTPS for parts above one client registration, MVP §12 L958 says a profile that requires RDMA rejects unsupported paths | (a) serve the part over HTTPS, reported non-accelerated; (b) reject the part in strict profiles; (c) per-namespace choice | (a): §8 L582 states the HTTPS path explicitly and preserves the full object-size contract; reporting keeps it from counting as accelerated (INV-TR-44) | M0 with SEAM-07 |
 | OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2; `ScopedCapability` in `nv-stx-auth` L2; SEAM-08 references `TransportKind`/`TransportPlan` as SEAM-09 types) | (a) wire schemas for descriptor, `TransportPlan`, `WindowGrant`, `TransportKind`, `FabricProtection` generated into `nv-stx-rpc`, semantic types in `nv-stx-transport`, broker capability as an associated type; (b) move these types to `nv-stx-types` (L0); (c) add same-layer edges transport → auth/identity in SEAM-01 | (a): no layer violation, no new same-layer edge, and TR keeps semantic ownership. SEAM-08 has adopted (a) (SEAM-08 §3.2, §3.9): the wire messages, including later `WindowGrant`s, `StreamEnd` and `PayloadChannelToken`, are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files of its own (its byte formats are in `schemas/formats/`) | M0 with SEAM-01 and SEAM-08 |
 | OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's owner tag") and §3.7 check 9 (peer loaded under the op's tag) make a NIXL write or read succeed only if the exporter's slot tag equals the importer's op tag, i.e. two independently minted tags | (a) tags stay per process; SEAM-10 checks the envelope tag against an expected exporter tag that the importer's broker takes from the authenticated `WindowGrant`/descriptor, and checks the op tag against local regions and the importer-local peer handle (SEAM-10 minor change before the ABI v1 freeze); (b) one tag per stream minted by the window granter with a per-process prefix and adopted by the sender's slot (fails when one source slot is pushed to several receivers, e.g. replica writes); (c) tags derived from shared scope fields (weaker: equal for every slot of one request) | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and still rejects a mismatched import | M0 with SEAM-10, before the ABI v1 freeze |
-| OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942): the per-request refusal `ProfileBypassesRdma` exists, but a profile that can only be refused should not be configurable for such a leg | (a) a configuration-time refusal in SEAM-17/PCFG, with the per-request refusal kept as defence in depth; (b) per-request refusal only; (c) silently serve RDMA under `compat-only` (rejected: it changes the transport the profile names) | (a): the operator learns at configuration time, and no request is ever substituted; reviewed with nv-stx, 1 November 2026. SEAM-17's owner adds the PCFG check | M0 with SEAM-17 |
-| OD-TR-20 | Vendor-neutral RDMA transport (D35 item 4). The `TransportKind` codes 0x02 `RdmaNixl`, 0x03 `RdmaDoca` and 0x04 `CuObjectDirect` name NVIDIA mechanisms, and §3.3 step 4 hard-codes them, so a non-NVIDIA RDMA provider (for example NIXL over libfabric, or a verbs provider) has no kind to report and no selection step (lane nv-stx8's D35 boundary study, items M1 and M2) | (a) append generic `TransportKind` codes and make step 4 select the kind of the registered, admitted `RemoteBulkTransport`; (b) one generic `Rdma` kind, with the backend carried only in the reported `BackendId`; (c) keep the NVIDIA kinds and add a step-4 branch per new vendor | (a): the enum is `#[non_exhaustive]` and its codes are append-only, so the change is additive and 0x02-0x04 keep their meaning in `bluefield`. The new codes are assigned when they are appended, not before. "No provider registered" means RDMA is unavailable, which leads to step 6 or 8. A new provider still pins its backend explicitly and fails closed when the active backend is not the selected one (§3.14) | Before any non-NVIDIA RDMA plugin (D35 item 4) |
+| OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942): the per-request refusal `ProfileBypassesRdma` exists, but a profile that can only be refused should not be configurable for such a leg | (a) a configuration-time refusal in SEAM-17/PCFG, with the per-request refusal kept as defence in depth; (b) per-request refusal only; (c) silently serve RDMA under `compat-only` (rejected: it changes the transport the profile names) | (a): the operator learns at configuration time, and no request is ever substituted; reviewed with nv-stx, 1 November 2026. SEAM-17's owner adds the PCFG check. Since 0.4 TR supplies the check itself, `check_profile_config` (§3.3), which also refuses `generic` beside an admitted RDMA provider and on a non-`generic-host` node; only the PCFG call remains, so the decision stays open until it lands | M0 with SEAM-17 |
+| OD-TR-20 | Vendor-neutral RDMA transport (D35 item 4). The `TransportKind` codes 0x02 `RdmaNixl`, 0x03 `RdmaDoca` and 0x04 `CuObjectDirect` name NVIDIA mechanisms, and §3.3 step 4 hard-codes them, so a non-NVIDIA RDMA provider (for example NIXL over libfabric, or a verbs provider) has no kind to report and no selection step (lane nv-stx8's D35 boundary study, items M1 and M2) | (a) append generic `TransportKind` codes and make step 4 select the kind of the registered, admitted `RemoteBulkTransport`; (b) one generic `Rdma` kind, with the backend carried only in the reported `BackendId`; (c) keep the NVIDIA kinds and add a step-4 branch per new vendor | **Closed in draft (2 November 2026, SEAM-09 0.4, lane nv-stx8): (a).** Appended `RdmaVerbs` = 0x08 and `RdmaLibfabric` = 0x09; the registered internal-bulk provider is the closed `RdmaKind` {Nixl, Doca, Verbs, Libfabric}, and step 4 reports its kind (§3.3; `crates/nv-stx-transport/src/profile.rs`, CT-TR-52). The enum is `#[non_exhaustive]` and append-only, so 0x02-0x04 keep their meaning in `bluefield`. "No provider registered" means RDMA is unavailable, which leads to step 6 or 8. A new provider still pins its backend explicitly and fails closed when the active backend is not the selected one (§3.14) | Before any non-NVIDIA RDMA plugin (D35 item 4); closed in draft 2 November 2026 |
 
 ## 13 Change protocol
 
@@ -1557,3 +1584,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA/firmware/kernel facts in §3 and the §9 capability table name the D26 pin (DOCA 3.5.0098, firmware 32.50.1002, kernel 6.8.0-1030-bluefield); RDMA loopback runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-13 PR 5 (lane nv-stx8; nv-stx reviewing). §3.12: the segmentation planner's types are completed: `SegmentPlan` and `ServerCall` (a constant-size plan iterated lazily, so nothing is allocated per segment), the meaning of `window` (the server-side buffer window one scatter/gather entry addresses), `SegmentError::InvalidLimits` with the enum `#[non_exhaustive]`, the check order, registration tiling from `descriptor.start` when multi-registration is qualified, and `SegmentLimits::CUOBJECT_SERVER_2_0_0`; all [PROPOSED] inside the [ARCH] planner rules. §3.9 and §3.12 tell the relay window (`window_size`, TL-01..TL-04) from the planner's server buffer `window` (TL-05). CT-TR-08 names the new checks. §3.2 `compat-only` row: the per-request refusal (`ProfileBypassesRdma`, never a substitution) is recorded as reviewed with nv-stx, and new OD-TR-19 asks SEAM-17/PCFG for the configuration-time refusal. `SEAM_VERSION` 0.2 |
 | 0.3 | 2 November 2026 | D35 contract PR (a), lane nv-stx. Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.19 lists how each BlueField-only statement of this seam reads in `generic-host`, and it defines the `generic` transport profile [PROPOSED, D35 item 2]. In that profile the §3.15 TCP/mTLS relay is the declared path: it is reported `CompatTlsTcp`/`TlsStream` and is not counted as degraded. Local IPC is used only for a same-node worker, and clients use HTTPS only. `generic` is refused where an admitted RDMA path exists, and it ships only after the OD-TR-19 configuration-time refusal exists (XO ruling R-J). INV-TR-09 gains a same-line marker: in `generic-host`, "same-DPU" means "same node". One ID is added: OD-TR-20, on vendor-neutral RDMA transport kinds and a provider-driven selection step 4. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The rules tagged D35 item 2 are not implemented yet; the `SEAM_VERSION` constant and the catalogue are stamped by the lead |
+| 0.4 | 2 November 2026 | D35 study R14 (lane nv-stx8, SEAM-09 owner), stacked on 0.3 (#260); held for review. Selection follows the registered provider's kind: `TransportKind` appends `RdmaVerbs` 0x08 and `RdmaLibfabric` 0x09, `PathFacts` carries the registered internal-bulk provider (`RdmaKind`) and whether a cuObject server is registered, and §3.3 step 4 reports the provider's kind; no provider registered is unavailable. OD-TR-20 closed in draft (a). The `generic` profile gets its code (`TransportProfileId::Generic`, `RemoteBulkPolicy::RelayBaseline`) and a §3.2 row: the relay is the declared `Use`, never `Degraded`; an admitted RDMA path is refused with `ProfileBypassesRdma`. `check_profile_config` supplies OD-TR-19's configuration-time refusal for SEAM-17/PCFG to call; R-J holds until that wiring exists. CT-TR-52 added. §3.19 rows updated. `SEAM_VERSION` 0.4, and the document's §3.2, §3.18 and §5 version literals, which 0.3 left at 0.2, now read 0.4. No INV is added, and no ID is renumbered or retired; no `bluefield` rule is relaxed |
