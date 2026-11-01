@@ -1,12 +1,17 @@
 //! Profile identifiers (SEAM-02 §3.12): `[a-z0-9-]{1,63}` plus a `u16` version. DM owns the identifiers and the
 //! admission rule; each consuming seam owns its profile's semantics. The registry and admission arrive later.
+//! Also the bucket transform selections of §3.10 (0.10): `Selection<T>`, `ProviderRef`, `CodecSelection` and
+//! `DedupSelection`.
 
 use core::fmt;
 use core::str::FromStr;
 
+use crate::artifact::ArtifactDigest;
 use crate::canon::{Cbe, NAME_MAX, Reader, Writer};
 use crate::error::DomainError;
+use crate::id::{PackageId, ReleaseId};
 use crate::name::NameKind;
+use crate::repr::ReprTag;
 
 /// A profile identifier such as `trusted-infrastructure` or `kms-custody-dedicated-dpu`.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -148,6 +153,140 @@ impl Cbe for HardwareClass {
             .ok_or(DomainError::InvalidName {
                 kind: NameKind::HardwareClass,
             })
+    }
+}
+
+/// An explicit two-state selection (SEAM-02 §3.10). Deliberately not `Option<T>`: an absent field is a decode error,
+/// never `None`, and there is no `Default` and no conversion from `Option`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Selection<T> {
+    /// Explicitly nothing selected.
+    None,
+    /// The selected value.
+    Selected(T),
+}
+
+impl<T: Cbe> Cbe for Selection<T> {
+    /// `0x0001` `None`; `0x0002` `Selected` then `T`; no struct header (SEAM-02 §3.16, 0.10).
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::None => w.u16(0x0001),
+            Self::Selected(v) => {
+                w.u16(0x0002);
+                v.encode(w);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        // SEAM-02 INV-DM-14: code 0 and unknown codes are refused, never read as None
+        match r.u16()? {
+            0x0001 => Ok(Self::None),
+            0x0002 => Ok(Self::Selected(T::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+/// A provider release (SEAM-02 §3.10, 0.10). The contract family is implied by the selection's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProviderRef {
+    /// The package (SEAM-16 kind 0x0040).
+    pub package: PackageId,
+    /// The release (SEAM-16 kind 0x0041), bound 1:1 to `release_digest`.
+    pub release: ReleaseId,
+    /// The release's artifact digest.
+    pub release_digest: ArtifactDigest,
+}
+
+impl Cbe for ProviderRef {
+    /// `package` 16, `release` 16, `release_digest` 32; no struct header (SEAM-02 §3.16, 0.10).
+    fn encode(&self, w: &mut Writer) {
+        self.package.encode(w);
+        self.release.encode(w);
+        w.raw(&self.release_digest.to_cbe());
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            package: PackageId::decode(r)?,
+            release: ReleaseId::decode(r)?,
+            release_digest: ArtifactDigest::from_cbe(r.array::<32>()?),
+        })
+    }
+}
+
+/// A selected compression codec (SEAM-02 §3.10, 0.10). Construct with [`CodecSelection::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CodecSelection {
+    provider: ProviderRef,
+    codec: ReprTag,
+}
+
+impl CodecSelection {
+    /// # Errors
+    /// `UnknownRepresentation` unless `codec` is a selectable codec (SEAM-02 INV-DM-43).
+    pub fn new(provider: ProviderRef, codec: ReprTag) -> Result<Self, DomainError> {
+        Ok(Self {
+            provider,
+            codec: codec.admitted_by(ReprTag::is_selectable_codec)?,
+        })
+    }
+    /// The provider release.
+    pub fn provider(&self) -> &ProviderRef {
+        &self.provider
+    }
+    /// The codec.
+    pub fn codec(&self) -> ReprTag {
+        self.codec
+    }
+}
+
+impl Cbe for CodecSelection {
+    /// The `ProviderRef` then `codec`; no struct header (SEAM-02 §3.16, 0.10).
+    fn encode(&self, w: &mut Writer) {
+        self.provider.encode(w);
+        self.codec.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        let provider = ProviderRef::decode(r)?;
+        Self::new(provider, ReprTag::decode(r)?)
+    }
+}
+
+/// A selected deduplication pipeline (SEAM-02 §3.10, 0.10). Construct with [`DedupSelection::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DedupSelection {
+    provider: ProviderRef,
+    chunking: ReprTag,
+}
+
+impl DedupSelection {
+    /// # Errors
+    /// `UnknownRepresentation` unless `chunking` is a selectable chunking (SEAM-02 INV-DM-43).
+    pub fn new(provider: ProviderRef, chunking: ReprTag) -> Result<Self, DomainError> {
+        Ok(Self {
+            provider,
+            chunking: chunking.admitted_by(ReprTag::is_selectable_chunking)?,
+        })
+    }
+    /// The provider release.
+    pub fn provider(&self) -> &ProviderRef {
+        &self.provider
+    }
+    /// The chunking.
+    pub fn chunking(&self) -> ReprTag {
+        self.chunking
+    }
+}
+
+impl Cbe for DedupSelection {
+    /// The `ProviderRef` then `chunking`; no struct header (SEAM-02 §3.16, 0.10).
+    fn encode(&self, w: &mut Writer) {
+        self.provider.encode(w);
+        self.chunking.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        let provider = ProviderRef::decode(r)?;
+        Self::new(provider, ReprTag::decode(r)?)
     }
 }
 

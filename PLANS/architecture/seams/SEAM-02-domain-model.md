@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -907,6 +907,33 @@ pub struct BucketTransformConfig {
 pub enum Selection<T> { None, Selected(T) }
 ```
 
+[PROPOSED] (0.10) **The selection parts.** SEAM-16 §1 leaves `ProviderRef` and `Selection<T>` to this seam.
+
+```rust
+/// A provider release: the package, the release and its digest (SEAM-16 §3.3: `ReleaseId` is bound 1:1 to the
+/// release's `ArtifactDigest`; carrying the digest keeps content binding without a lookup).
+pub struct ProviderRef { pub package: PackageId, pub release: ReleaseId, pub release_digest: ArtifactDigest }
+/// A selected compression codec: never `none`; "no compression" is `Selection::None`.
+pub struct CodecSelection { pub provider: ProviderRef, pub codec: ReprTag }
+/// A selected deduplication pipeline: never `raw-framing`; that is what `Selection::None` means.
+pub struct DedupSelection { pub provider: ProviderRef, pub chunking: ReprTag }
+```
+
+- **No provider ID field.** The comment "package id + provider id + release digest" above described a provider by
+  its contract family. A provider release serves an ordered list of contract families (SEAM-16 §3.19.5 `HELLO`),
+  and the family a selection uses is implied by the selection's kind (compression, deduplication or encryption).
+  So it is not a field, and two selections of different kinds may name the same release.
+- **The codes a selection accepts** are checked against §3.11 on construction and on decode (INV-DM-43). Any other
+  code, including `0x0000`, is `DomainError::UnknownRepresentation`.
+  - `CodecSelection.codec`: `0x0102` `lz4`, or the admitted third-party range `0x0180-0x01FF` (OD-DM-10). Admitting
+    a specific third-party provider is EXT's and namespace policy's decision, not this check's.
+  - `DedupSelection.chunking`: `0x0302` `fixed-size` only. `0x0303` stays reserved until measured, and there is no
+    third-party chunking range.
+  - The family's `none` code (`0x0101`, or `0x0301` `raw-framing`) is refused under a selection. `Selection::None`
+    is the only spelling of "none".
+- **The fingerprint algorithm** (0x06xx, private to CP-009) is not carried. Reuse needs the same pinned pipeline,
+  which `pipeline_generation` names (§3.13).
+
 | Configuration | Persisted JSON | Notes |
 |---|---|---|
 | No encryption | `"encryption": {"mode": "none", "security_domain": "sd_..."}` | No provider/KMS fields allowed; their presence ⇒ reject |
@@ -1108,8 +1135,16 @@ pub struct BucketContext {
     pub bucket: BucketId, pub bucket_generation: BucketGeneration,
     pub pipeline_generation: PipelineGeneration,
     pub deduplication: Selection<DedupSelection>, pub compression: Selection<CodecSelection>,
-    pub encryption: BucketEncryptionSummary,  // { id, mode: None | Encrypted { suite }, security_domain }
+    pub encryption: BucketEncryptionSummary,
 }
+/// The LB-visible projection of the bucket's `BucketEncryptionProfile` (§3.10): no provider, settings, key
+/// authority or envelope field ever reaches nv-stx-lb (0.10).
+pub struct BucketEncryptionSummary {
+    pub id: BucketEncryptionProfileId, pub mode: EncryptionSummary, pub security_domain: SecurityDomainId,
+}
+pub enum EncryptionSummary { None, Encrypted { suite: PayloadSuite } }
+/// A checked payload-suite `ReprTag` (private field: built only through its checked constructor or a decode).
+pub struct PayloadSuite(ReprTag);
 pub enum ObjectTarget {
     Unresolved { key: ObjectKey, selector: PublicVersionSelector },
     Resolved(ResolvedVersion),
@@ -1133,6 +1168,31 @@ impl RequestContext {
 }
 ```
 
+[PROPOSED] (0.10) **`BucketContext` and `BucketEncryptionSummary`.** `BucketContext` is what the LB and storage see
+of a bucket for one request. SEAM-03 §3.16 returns it in `PolicyStateAnswer.bucket`.
+
+- **Encryption.** `BucketEncryptionSummary` projects the bucket's `BucketEncryptionProfile` (§3.10) down to its ID,
+  its mode and its security domain. No provider, settings, key-authority or envelope field is carried.
+- **Suite codes.** `EncryptionSummary::Encrypted.suite` is a payload suite only: `0x0202` `aes-256-gcm`, or the
+  third-party range `0x0280-0x02FF`.
+  - `0x0201` (`none`) is refused, because that is `EncryptionSummary::None`.
+  - `0x0203` `aes-256-gcm-seg-v1` is refused, because it is SEAM-24's backup-segment suite, used outside the
+    payload path under its own profile (MVP §10 L649).
+  - Every other code is `UnknownRepresentation` (INV-DM-43).
+- **DM-CBE**, every part embedded (no struct header; the enclosing message carries the version, as for
+  `ProfileRef`):
+  - `BucketContext`: `bucket` 16, `bucket_generation` 8, `pipeline_generation` 8, then `deduplication`,
+    `compression`, `encryption`.
+  - `Selection<T>`: `0x0001` `None`; `0x0002` `Selected` followed by `T`.
+  - `ProviderRef`: `package` 16, `release` 16, `release_digest` 32.
+  - `CodecSelection`: the `ProviderRef`, then `codec` (`ReprTag`: `code` u16, `version` u16).
+  - `DedupSelection`: the `ProviderRef`, then `chunking` (`ReprTag`).
+  - `BucketEncryptionSummary`: `id` 16, `mode` (`0x0001` `None`, `0x0002` `Encrypted` followed by the suite's
+    `ReprTag`), `security_domain` 16.
+  - All IDs are non-zero, and both generations are non-zero.
+  - A `BucketContext` is therefore 70 bytes (nothing selected, no encryption) to 210 bytes (everything selected,
+    encrypted).
+
 Field table (sizes are for the canonical binary encoding of §3.16):
 
 | Field | Type | Bytes | Required | Source of truth |
@@ -1146,7 +1206,7 @@ Field table (sizes are for the canonical binary encoding of §3.16):
 | `storage_format` | u16 | 2 | yes | PF |
 | `principal` | `PrincipalContext` | 16 + 2 + 18 + 24 + 18 (enums are 2-byte code + payload, §3.16) | yes | AUZ |
 | `operation`, `access` | u16, u16 | 4 | yes | S3 / MGT |
-| `bucket` | `BucketContext` | ~110 | for bucket-scoped operations | MD |
+| `bucket` | `BucketContext` | 70-210 (0.10) | for bucket-scoped operations | MD |
 | `object` | `ObjectTarget` | 2 + key (≤ 1,024) + 16..80 | for object-scoped operations | Request, then resolver |
 | `authorized_range` | `ByteRange` | 16 | when ranged | AUZ decision |
 | `fencing` | `FencingRef` | 8 + optional | yes | LK / TOP |
@@ -1414,6 +1474,10 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | `PolicyGuardKey`, `PolicyGuardSet` | the enum and set forms below, with the variant codes and rules of §3.13b; no struct header (0.7) |
 | `VersionKind`, `PublicVersionId`, `PublicVersionSelector` | the enum form with the variant codes of §3.4; no struct header (0.9) |
 | `ActionId` | 2-byte big-endian length (at most 128) then the bytes, re-validated against §3.13c on decode; no struct header (0.9) |
+| `ReprTag` | `code` u16 then `version` u16; `code` 0x0000 is `UnknownRepresentation` (§3.11; 0.10) |
+| `Selection<T>` | enum: `0x0001` `None`; `0x0002` `Selected` then `T`; no struct header (§3.10; 0.10) |
+| `ProviderRef`, `CodecSelection`, `DedupSelection` | `package` 16, `release` 16, `release_digest` 32; then `codec` or `chunking` as `ReprTag`, checked against §3.10's code sets; no struct header (0.10) |
+| `BucketEncryptionSummary`, `BucketContext` | the §3.13 field orders, embedded with no struct header; `EncryptionSummary` variants `0x0001` `None`, `0x0002` `Encrypted` then the suite `ReprTag` (§3.13; 0.10) |
 | `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
 | set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject; a count that the remaining bytes cannot hold ⇒ reject before any allocation |
@@ -1459,6 +1523,7 @@ Text and JSON encodings:
 | `ReprTag` | `{"code": "0x0201", "version": 1}` | - |
 | `ArtifactDigest` | `"sha256:"` + 64 lowercase hex digits (SEAM-19 §3.14); uppercase, another prefix or another length rejected | `"sha256:<64 lowercase hex>"` |
 | `Selection<T>` | `{"mode": "none"}` or `{"mode": "selected", ...}` | - |
+| `ProviderRef` | `{"package": "pk_…", "release": "rl_…", "release_digest": "sha256:…"}` (0.10) | - |
 | Rack identity | `{"site": "melbourne-dc1", "rack": "rack-07"}` | (MVP §11 L783-L788) |
 | `NamespaceSuspensionReason` | `"operator"` / `"dr_fenced"` (DM-CBE variant codes `0x0001` / `0x0002`) | - |
 
@@ -1541,9 +1606,9 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | `guard` | `PolicyGuardKey`, `PolicyGuardSet` (semantics SEAM-14 §3.12; re-exported by `nv-stx-auth::guard`; SEAM-03 OD-MD-25 (a)) (§3.13b) |
 | `processing` | `ReleaseState` (semantics SEAM-16 §3.16.3; home per SEAM-16 OD-EXT-02 recommended default (a), still open; no DM-CBE form: SEAM-03 §3.6.7 encodes it in the `0x81` body; 0.8) |
 | `action` | `ActionId`, `ACTION_ID_MAX` (semantics SEAM-14 §3.9; re-exported by `nv-stx-auth::action`) (§3.13c, 0.9) |
-| `profile` | `NamespaceSecurityProfile`, `BucketEncryptionProfile`, `BucketTransformConfig`, profile and capability registries (§3.9-§3.12) |
+| `profile` | `NamespaceSecurityProfile`, `BucketEncryptionProfile`, `BucketTransformConfig`, `Selection<T>`, `ProviderRef`, `CodecSelection`, `DedupSelection` (the last four first, 0.10), profile and capability registries (§3.9-§3.12) |
 | `repr` | `ReprTag`, `RecordRepresentation`, registry (§3.11) |
-| `context` | `RequestContext`, `ContextClaim`, `ExtensionContext`, `CapabilityBinding`, `EndpointBinding` (§3.13) |
+| `context` | `RequestContext`, `ContextClaim`, `ExtensionContext`, `CapabilityBinding`, `EndpointBinding`, `BucketContext`, `BucketEncryptionSummary` (the last two first, 0.10) (§3.13) |
 | `token` | scoped-token header codec; sealing uses SEAM-13 ring keys, by the kernel or, for kinds 1, 6, 7 and 8, inside CP-019 (§3.14) |
 | `lifecycle` | state enums and `fn transition(from, event) -> Result<to, DomainError>` (§3.15) |
 | `canon` | DM-CBE/1 encoder/decoder, AAD prefix kind 3 and the struct-code registry (§3.16, §3.16a) |
@@ -1598,6 +1663,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | INV-DM-40 | Every ID-kind prefix and every ID Rust type name is unique across the §3.2 registry, each type has exactly one kind, and each code lies in its owning range; every DM-CBE struct code is unique, non-zero and inside its owning seam's block (§3.16a) | [PROPOSED] | CT-DM-26 |
 | INV-DM-41 | A `Suspended` namespace carries exactly one `suspension_reason`, and no other state carries one. While it is `dr_fenced`, `reactivate` and restore promotion are refused, so a DR-fenced old authority does not resume as writer authority for its `NamespaceId` (it can leave only as OD-DM-21 allows) | [ARCH] DR promotion fences the old authority and there is no second writer authority without a global quorum; restore never revives old writer ownership; a returning old node stays quarantined until reconciled (MVP §7 L572; MVP §6 L466; MVP §17 L1208) + [PROPOSED] reason field and delete-only exit (OD-DM-21) | CT-DM-27 |
 | INV-DM-42 | Each `VersionKind`, `PublicVersionId`, `PublicVersionSelector` and `ActionId` value has exactly one DM-CBE encoding, and a decoder refuses every other byte string (an unknown variant code, a zero or truncated token, an `ActionId` breaking §3.13c). A selector never spells `Null` twice | [PROPOSED] (0.9) | CT-DM-29 |
+| INV-DM-43 | A `CodecSelection`, `DedupSelection` or `EncryptionSummary::Encrypted` carries only a code its §3.10/§3.13 set admits. The family's `none` code (`0x0101`, `0x0301`, `0x0201`) never appears as a selected value, so `Selection::None` and `EncryptionSummary::None` are the only spellings of "none". A code from another family, an unassigned or reserved code, `0x0000`, or the backup-segment suite `0x0203` as a bucket suite is refused on construction and on decode with `UnknownRepresentation`, never read as `none` (MVP §4 L339) | [PROPOSED] (0.10) | CT-DM-30 |
 
 ## 5 Versioning and compatibility
 
@@ -1840,6 +1906,7 @@ row); the DM-specific items mapped onto each stage are [PROPOSED].
 | CT-DM-27 | Suspension reason. `suspend` and `Restoring → Suspended` set `operator`. The DR fence from `Unavailable`, `Active` and `Suspended` (`operator`) sets `dr_fenced`, advances `NamespaceEpoch`, sets LK `fence_state = fenced{successor_ref}` and issues `SetKeyDomainState(Suspended)` (fixture KMS). On a `dr_fenced` namespace, `reactivate`, restore promotion and a second DR fence return `IllegalTransition`, and `delete` succeeds. Every transition out of `Suspended` clears the reason. A lifecycle record that is `Suspended` with no reason, or carries a reason in any other state, is rejected on decode, and so is a reason code of `0x0000` or an unknown code. DM-CBE golden bytes for both reasons | unit + golden-fixture + real-card |
 | CT-DM-28 | `ArtifactDigest` (§3.7b): `"sha256:"` + 64 lowercase hex round-trips through text and JSON. Uppercase hex, a missing or other algorithm prefix, 63 or 65 hex digits and a non-string JSON value are rejected. DM-CBE is exactly the 32 bytes. A unit test in `nv-stx-package` assigns a `nv_stx_package::ArtifactDigest` to a `nv_stx_types::ArtifactDigest` binding, which proves they are the same type | unit + golden-fixture |
 | CT-DM-29 | Version-type and `ActionId` encodings (INV-DM-42). **PRESERVE:** each variant of `VersionKind`, `PublicVersionId` and `PublicVersionSelector` encodes to the hand-written §3.4 bytes and decodes back; `s3:GetObject`, `mgmt:system.plugin_installations.create`, `console:devices.approve`, `nvstx:derived.create`, `dev:x` and a 128-byte identifier parse, round-trip as text and DM-CBE, and serialise as the JSON string. **DENY:** code `0x0000` and the first unlisted code of each enum; a truncated token, trailing bytes, an all-zero token under `Versioned`/`Id`; `node:x`, `recovery:x`, `foo:x`, `s3:`, `:x`, `s3`, `s3:a:b`, `s3:a..b`, `s3:.a`, `s3:a.`, `s3:a b`, `s3:a*`, `s3:a-b`, a 129-byte identifier and a DM-CBE length of 129. **Falsification:** removing the plane check makes `node:x` parse | unit + golden-fixture |
+| CT-DM-30 | `BucketContext` and its parts (INV-DM-43). **PRESERVE:** a `BucketContext` with nothing selected and no encryption (70 bytes), and one with deduplication, compression and encryption all selected (210 bytes), encode to bytes written by hand from the §3.13 order and decode back; a third-party codec (`0x0180`) and suite (`0x0280`) are accepted. **DENY:** `0x0000`; the family's `none` code under a selection (`0x0101`, `0x0301`, `0x0201`); a wrong-family code (a chunking code as a codec); a reserved first-party code (`0x0103`, `0x0204`, `0x0303`); `0x0203` as a bucket suite; variant codes `0x0000` and `0x0003`; an all-zero ID; a zero generation; truncation; trailing bytes. **Document oracle:** the code sets equal the §3.11 table rows parsed from this document. **Falsification:** dropping the family check accepts a chunking code as a codec; accepting `0x0101` as a codec | unit + golden-fixture |
 
 ## 11 Related seams
 
@@ -2107,3 +2174,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.7 | 1 November 2026 | Policy guard keys (lane nv-stx, WP-M0-07; the XO's order; SEAM-03 OD-MD-25 closed (a) with nv-stx5, the SEAM-03 owner lane, on #220). New §3.13b [PROPOSED]: `PolicyGuardKey` (variant codes `0x0001`-`0x000A`, one per SEAM-14 §3.12 kind except `ObjectSecurity`, which the head guard covers; the namespace is the transaction's) and `PolicyGuardSet` (sorted `(key, generation)` pairs, one generation per key, non-zero generations, at most 1,024 pairs), declared in `nv-stx-types` module `guard` with their DM-CBE form; §3.16 encoding row; §3.18 `guard` module. SEAM-14 keeps kinds, semantics, stripe function and digest; `nv-stx-auth::guard` re-exports (SEAM-14 0.4); SEAM-03 0.4 records the closure. Also implements §3.3 `FolderPrefix` (0-1,024 bytes of UTF-8, raw bytes, redacted `Debug`, no `Display`), which `Folder` carries. No existing type, code or encoding changed |
 | 0.8 | 2 November 2026 | §3.14 allocates `token_kind` 8 "read plan (MD)" for the SEAM-03 §3.16 `ReadPlanToken` (lane nv-stx5, WP-M0-11 task 7; owner ruling of 1 November 2026 by lane nv-stx; SEAM-03 0.5 defines the payload). Sealed and opened inside CP-019 with the `cp019-token-root` ring like kind 1; the envelope always sets has-bucket. Reserved kinds become 9-255. The §3.18 `token` row and the §11 MD row name kind 8. §3.18 gains the `processing` module, which hosts SEAM-16's `ReleaseState` under OD-EXT-02's recommended default (a) without closing it. No existing kind, field or encoding changed |
 | 0.9 | 2 November 2026 | Follow-ups from the #180 retro-gate review and the DM slice 4 plan (lane nv-stx, WP-M0-07; XO order of 2 November 2026). 0.8 is #254's (token kind 8). **§6:** the `DM_OWNERSHIP` and `DM_TOMBSTONED` messages become neutral ("Access denied.", "The resource does not exist."), so neither discloses foreign scope, existence elsewhere or deletion; names, ordinals, kinds and `message_id`s are unchanged. **§3.4:** `PublicVersionSelector::Id` carries a `VersionToken` (was `PublicVersionId`, which let `Id(Null)` duplicate `Null`); DM-CBE variant codes for `VersionKind`, `PublicVersionId` and `PublicVersionSelector`. **New §3.13c:** `ActionId`, the SEAM-14 §3.9 action identifier hosted here for SEAM-03's metadata crate (grammar, 128-byte bound, `NameKind::ActionId` → `DM_INVALID_NAME`, DM-CBE length-prefixed form); SEAM-14 0.5 re-exports it. **§3.16** and **§3.18:** rows for both. **CT-DM-26** now states the printable-line rule the generator enforces. **Header L13:** says which listed files exist. **Added:** INV-DM-42, CT-DM-29. The selector change is a source-level change with no stored encoding before 0.9 (the type had no DM-CBE form), so no stored byte changes |
+| 0.10 | 2 November 2026 | DM slice 5 (lane nv-stx, WP-M0-07; XO order of 2 November 2026), for SEAM-03 §3.16 `PolicyStateAnswer.bucket` (nv-stx5, #261/#274). §3.13 declared `BucketContext` with parts nothing defined; this version defines them. **§3.10:** `ProviderRef { package, release, release_digest }`, which drops the comment's "provider id" because the selection kind implies the contract family (SEAM-16 §3.19.5); `CodecSelection` and `DedupSelection`, with the code sets each admits from §3.11. **§3.13:** `BucketEncryptionSummary` and `EncryptionSummary`, a projection with no provider, settings or key fields, whose suite is a payload suite only (`0x0203` refused); the DM-CBE order of `BucketContext` and its parts; the size row corrected from "~110" to 70-210 bytes. **§3.16:** encoding rows for `ReprTag`, `Selection<T>` (`0x0001`/`0x0002`), `ProviderRef`, the selections and the context; a JSON row for `ProviderRef`. **§3.18:** module rows. **Added:** INV-DM-43, CT-DM-30. Code: `nv-stx-types` modules `repr` (`ReprTag`), `profile` (the selections) and `context` (`BucketContext`); DM-CBE only. The JSON/serde forms follow the OpenAPI component (`dm.v1.json`) when a route needs them. No existing type, code or encoding changed |
