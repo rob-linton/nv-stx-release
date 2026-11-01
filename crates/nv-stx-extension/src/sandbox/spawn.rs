@@ -27,6 +27,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use rustix::process::{
     Pid, Resource, Rlimit, Signal, WaitId, WaitIdOptions, getppid, pidfd_send_signal,
@@ -36,6 +37,11 @@ use rustix::process::{
 use super::landlock::HANDLED_V1;
 pub use super::plan::Control;
 use super::plan::SpawnPlan;
+
+/// How long `spawn` waits for the child to exec (or report a failed control) before killing it. An implementation
+/// bound, not a seam value: it is no longer than the worker's `HELLO` deadline (SEAM-16 §3.30,
+/// `rpc::session::HELLO_DEADLINE`), which already bounds spawn-to-`HELLO`.
+pub const EXEC_DEADLINE: Duration = Duration::from_secs(2);
 
 /// A step of the child's sequence, reported with its errno when it fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +87,11 @@ pub enum SpawnError {
     Setup(io::ErrorKind),
     /// `clone3` failed with this errno.
     Clone(i32),
+    /// The child neither exec'd nor reported a failure within the plan's exec deadline; it was killed and reaped.
+    ExecTimeout {
+        /// The killed child's pid (already reaped).
+        pid: i32,
+    },
     /// A control failed in the child (or in the parent's preparation of it); the child was reaped.
     ControlFailed {
         /// The step.
@@ -316,6 +327,21 @@ fn faulted(_: &ChildCtx<'_>, _: Stage) -> bool {
     false
 }
 
+/// Test-only fixture for the bounded wait: one sleep before exec, never a loop (safe rustix call, no allocation).
+#[cfg(test)]
+fn stall(c: &ChildCtx<'_>) {
+    if let Some(d) = c.plan.stall {
+        let ts = rustix::thread::Timespec {
+            tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: rustix::thread::Nsecs::from(d.subsec_nanos()),
+        };
+        let _ = rustix::thread::nanosleep(&ts);
+    }
+}
+
+#[cfg(not(test))]
+fn stall(_: &ChildCtx<'_>) {}
+
 fn child_main(c: &ChildCtx<'_>) -> ! {
     let r = c.plan.rlimits;
     for (res, v) in [
@@ -339,6 +365,7 @@ fn child_main(c: &ChildCtx<'_>) -> ! {
     if getppid() != c.parent {
         fail(c.err, Stage::ParentDeath, libc::ESRCH);
     }
+    stall(c);
     // SEAM-16 INV-EXT-01: no privilege can be gained by exec from here on.
     if let Err(e) = rustix::thread::set_no_new_privs(true) {
         fail(c.err, Stage::NoNewPrivs, e.raw_os_error());
@@ -507,14 +534,38 @@ pub fn spawn(
     drop((
         devnull_h, worker_h, err_h, exe_h, ruleset_h, err_child, worker_end, ruleset, devnull,
     ));
+    // Bounded wait (design note §3.5 step 4): a child that stalls before exec must not block the supervisor. At the
+    // deadline the child is killed through its pidfd and reaped, and no half-started worker is returned.
+    let deadline = Instant::now() + plan.exec_deadline;
     let mut msg = [0u8; 8];
     let mut got = 0;
     while got < msg.len() {
-        match err_parent.read(&mut msg[got..]) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // a zero timeout is rejected by set_read_timeout (InvalidInput), so it is the timeout itself; a failure to
+        // set the timeout is a setup error (still killed and reaped below), never reported as a timeout
+        let res = if remaining.is_zero() {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            match err_parent.set_read_timeout(Some(remaining)) {
+                Ok(()) => err_parent.read(&mut msg[got..]),
+                Err(e) => Err(io::Error::other(e)),
+            }
+        };
+        match res {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(SpawnError::Setup(e.kind())),
+            Err(e) => {
+                // timed out (WouldBlock or TimedOut) or failed: never leave the child running or unreaped
+                let _ = worker.kill();
+                let _ = worker.wait();
+                return Err(match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                        SpawnError::ExecTimeout { pid: worker.pid }
+                    }
+                    kind => SpawnError::Setup(kind),
+                });
+            }
         }
     }
     match got {

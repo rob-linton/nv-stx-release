@@ -79,8 +79,10 @@ fn plan(controls: &[Control], probe: Option<fn() -> i32>) -> SpawnPlan {
             core: 0,
         },
         argv: vec![CString::new("worker").unwrap()],
+        exec_deadline: EXEC_DEADLINE,
         probe,
         fault: None,
+        stall: None,
     }
 }
 
@@ -382,6 +384,60 @@ fn pdeathsig_kills_orphan() {
     std::io::Write::write_all(sp.stdin.as_mut().unwrap(), b"go\n").unwrap();
     assert!(sp.wait().unwrap().success());
     assert!(ends_within(&fd, 3000), "the worker outlived its broker");
+}
+
+/// Runs `spawn` on a helper thread; returns its result and how long it took, or `None` if it did not return within
+/// `watchdog` (so an unbounded wait fails the test instead of hanging it).
+fn spawn_with_watchdog(
+    p: SpawnPlan,
+    watchdog: Duration,
+) -> Option<(Result<WorkerExit, SpawnError>, Duration)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (_b, w) = pair();
+        let t0 = Instant::now();
+        let r = spawn(&p, &exe(), w);
+        let took = t0.elapsed();
+        // a spawned worker is waited for here, on the thread that created it
+        let _ = tx.send((
+            r.and_then(|c| c.wait().map_err(|e| SpawnError::Setup(e.kind()))),
+            took,
+        ));
+    });
+    rx.recv_timeout(watchdog).ok()
+}
+
+#[test]
+fn stalled_child_times_out_and_is_reaped() {
+    // negative half: the child sleeps 30 s before exec; spawn must give up at its 300 ms deadline
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.exec_deadline = Duration::from_millis(300);
+    p.stall = Some(Duration::from_secs(30));
+    let (r, took) = spawn_with_watchdog(p, Duration::from_secs(10))
+        .expect("spawn did not return: the exec wait is unbounded");
+    let pid = match r {
+        Err(SpawnError::ExecTimeout { pid }) => pid,
+        other => panic!("expected ExecTimeout, got {other:?}"),
+    };
+    assert!(
+        took >= Duration::from_millis(300),
+        "returned before the deadline: {took:?}"
+    );
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+    // killed and reaped: no process and no zombie left
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the stalled child {pid} was not reaped"
+    );
+}
+
+#[test]
+fn normal_spawn_meets_a_short_deadline() {
+    // positive half: the same short deadline does not break a healthy spawn
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.exec_deadline = Duration::from_millis(300);
+    let (r, _) = spawn_with_watchdog(p, Duration::from_secs(10)).expect("spawn did not return");
+    assert_eq!(r, Ok(WorkerExit::Exited(0)));
 }
 
 #[test]

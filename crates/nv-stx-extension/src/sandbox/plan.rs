@@ -96,10 +96,15 @@ pub struct SpawnPlan {
     pub(crate) landlock: Vec<PathRule>,
     pub(crate) rlimits: Rlimits,
     pub(crate) argv: Vec<CString>,
+    /// How long `spawn` waits for exec before killing the child (`spawn::EXEC_DEADLINE` by default).
+    pub(crate) exec_deadline: std::time::Duration,
     #[cfg(test)]
     pub(crate) probe: Option<fn() -> i32>,
     #[cfg(test)]
     pub(crate) fault: Option<super::spawn::Stage>,
+    /// Test-only: the child sleeps this long before exec (bounded-wait fixture).
+    #[cfg(test)]
+    pub(crate) stall: Option<std::time::Duration>,
 }
 
 impl SpawnPlan {
@@ -168,10 +173,13 @@ impl SpawnPlan {
                 core: policy.core_bytes,
             },
             argv: vec![CString::new(entry).map_err(|_| PlanError::Argument)?],
+            exec_deadline: super::spawn::EXEC_DEADLINE,
             #[cfg(test)]
             probe: None,
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            stall: None,
         })
     }
 
