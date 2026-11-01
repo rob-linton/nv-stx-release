@@ -522,7 +522,10 @@ L1129) and keeps each party's registered memory under its own broker.
 Control messages. TR defines their semantics; SEAM-08 owns envelope, encoding and event codes, and the names below
 match SEAM-08 §3.9 (`Dispatch`, `Accepted`, `WindowPosted`, `WindowReleased`). "Window credits" are the number of
 granted windows outstanding; they are unrelated to SEAM-08 execution credits (`ReserveCredits`/`CreditGrant`). The
-stream is the SEAM-08 exec stream; `stream_id` below is that stream's identity.
+stream is the SEAM-08 exec stream; `stream_id` below is that stream's identity. A relay window here is one granted
+slot of `window_size` bytes on a TL-01..TL-04 leg; it is distinct from the cuObject segmentation planner's `window`
+(§3.12), which is the server-side buffer window one scatter/gather entry addresses on TL-05, although both name a
+registered slot and a data service may use one slot size for both [PROPOSED] (0.2).
 
 | Message | Carried as (SEAM-08) | Direction | Fields |
 |---|---|---|---|
@@ -746,7 +749,8 @@ L582). [ARCH]
 Planner definitions (0.2) [PROPOSED]:
 
 - `window` is the byte size of one server-side buffer window, the registered slot that one scatter/gather entry
-  addresses. Every entry is ≤ `window`, so a call is ≤ min(`sg_entries_max` × `window`, `server_call_max`).
+  addresses. Every entry is ≤ `window`, so a call is ≤ min(`sg_entries_max` × `window`, `server_call_max`). This is
+  the TL-05 server buffer window, not the §3.9 relay window (`window_size` of a TL-01..TL-04 leg); §3.9 points here.
 - The calls tile `req` in order and are contiguous; the entries of a call tile it in `window`-sized pieces, the last
   shorter. An empty request is a plan with no calls.
 - A zero `server_call_max`, `sg_entries_max`, `window` or `client_registration_max` is `InvalidLimits`, checked
@@ -1487,4 +1491,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: compat-relay `PayloadChannelToken` binding sourced per leg from SEAM-08 C1/C4 `Accepted.payload_bind` (§3.15, CT-TR-51, §11); lease `endpoint` type renamed `AdmittedPeer` (§3.6, §3.18, §11); no OD changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-TR-10 closed by operator decision, 31 October 2026 (D13): option (a), cuObject client-facing only and NIXL internal, "cuStorage" means cuObject, and the supporting-protocol exception list is recorded as the M0 resolution (interpretation, MVP §22 L1593 text unchanged; same ruling closes SEAM-10 OD-FFI-14); §9 M0 row moves the mapping from the feasibility list into the frozen contract; §14 trace row added for MVP §22 L1593 and §23 L1682; no ID renumbered; version stays 0.1 (pre-freeze draft) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA/firmware/kernel facts in §3 and the §9 capability table name the D26 pin (DOCA 3.5.0098, firmware 32.50.1002, kernel 6.8.0-1030-bluefield); RDMA loopback runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
-| 0.2 | 1 November 2026 | WP-M0-13 PR 5 (lane nv-stx8; nv-stx reviewing). §3.12: the segmentation planner's types are completed: `SegmentPlan` and `ServerCall` (a constant-size plan iterated lazily, so nothing is allocated per segment), the meaning of `window` (the server-side buffer window one scatter/gather entry addresses), `SegmentError::InvalidLimits` with the enum `#[non_exhaustive]`, the check order, registration tiling from `descriptor.start` when multi-registration is qualified, and `SegmentLimits::CUOBJECT_SERVER_2_0_0`; all [PROPOSED] inside the [ARCH] planner rules. CT-TR-08 names the new checks. §3.2 `compat-only` row: the per-request refusal (`ProfileBypassesRdma`, never a substitution) is recorded as reviewed with nv-stx, and new OD-TR-19 asks SEAM-17/PCFG for the configuration-time refusal. `SEAM_VERSION` 0.2 |
+| 0.2 | 1 November 2026 | WP-M0-13 PR 5 (lane nv-stx8; nv-stx reviewing). §3.12: the segmentation planner's types are completed: `SegmentPlan` and `ServerCall` (a constant-size plan iterated lazily, so nothing is allocated per segment), the meaning of `window` (the server-side buffer window one scatter/gather entry addresses), `SegmentError::InvalidLimits` with the enum `#[non_exhaustive]`, the check order, registration tiling from `descriptor.start` when multi-registration is qualified, and `SegmentLimits::CUOBJECT_SERVER_2_0_0`; all [PROPOSED] inside the [ARCH] planner rules. §3.9 and §3.12 tell the relay window (`window_size`, TL-01..TL-04) from the planner's server buffer `window` (TL-05). CT-TR-08 names the new checks. §3.2 `compat-only` row: the per-request refusal (`ProfileBypassesRdma`, never a substitution) is recorded as reviewed with nv-stx, and new OD-TR-19 asks SEAM-17/PCFG for the configuration-time refusal. `SEAM_VERSION` 0.2 |
