@@ -43,6 +43,11 @@ rcgen = { workspace = true }
 name = "quic_loopback"
 required-features = ["quic"]
 
+[[example]]
+# WP-M0-14 task 3 path probe (P-30 card loopback, P-31 fsp01 host -> card oob_net0; tests/benchmarks/m0/telemetry/)
+name = "quic_path_probe"
+required-features = ["quic"]
+
 [lints]
 workspace = true
 
