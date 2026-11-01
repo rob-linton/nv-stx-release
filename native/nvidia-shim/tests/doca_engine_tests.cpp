@@ -365,7 +365,32 @@ void test_error_completion() {
   CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
-// ---------------------------------------------------------------- fence with a task in the device (E5)
+// ---------------------------------------------------------------- DRAIN waits; STOP with a task in the device (E5)
+void test_drain_waits() {
+  nvstx_handle_t eng = open_engine();
+  static Stripe s;
+  s.init(4, 39);
+  nvstx_handle_t task{};
+  nvstx_fence_result_t fr;
+  std::memset(&fr, 0, sizeof fr);
+  fr.hdr.struct_size = sizeof fr;
+  // A DRAIN fence while a healthy device still holds a task: BUSY, nothing synthesized, nothing released.
+  fake_doca::controls().hold = 1;
+  nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, s.blk, 4, s.blk + 4, 2, 4, 2);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_E_BUSY);
+  CHECK(fr.tasks_synthesized == 0 && fr.quarantined_bytes == 0 && fr.outcome == 0);
+  CHECK(poll_all(eng).empty());
+  CHECK(T.region_deregister(s.r, nullptr) == NVSTX_E_BUSY);  // still in the device
+  // The device finishes: the task's own completion arrives (QUIESCED), then DRAIN is FENCED and memory is free.
+  fake_doca::controls().hold = 0;
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]));
+  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_OK && fr.outcome == NVSTX_FENCE_FENCED);
+  CHECK(T.region_deregister(s.r, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
 void test_fence_unproven() {
   nvstx_handle_t eng = open_engine();
   static Stripe held, later;
@@ -380,7 +405,9 @@ void test_fence_unproven() {
   fake_doca::controls().hold = 1;
   nvstx_op_t op = ec_op(NVSTX_OP_EC_ENCODE, held.blk, 4, held.blk + 4, 2, 4, 2);
   CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
-  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_DRAIN, &fr, nullptr) == NVSTX_E_FENCE_UNPROVEN);
+  CHECK(poll_all(eng).empty() && fake_doca::live_tasks() == 1);  // in the device (a STOP cancels queued tasks)
+  // STOP with the task in the device and no vendor quiescence proof: FENCE_UNPROVEN and quarantine.
+  CHECK(T.engine_fence(eng, NVSTX_FENCE_MODE_STOP, &fr, nullptr) == NVSTX_E_FENCE_UNPROVEN);
   CHECK(fr.outcome == NVSTX_FENCE_UNPROVEN && fr.tasks_synthesized == 1 && fr.quarantined_bytes == 6 * B);
   std::vector<nvstx_completion_t> c = poll_all(eng);
   CHECK(c.size() == 1 && c[0].status == NVSTX_E_FENCE_UNPROVEN && (c[0].flags & NVSTX_CF_SYNTHESIZED) != 0 &&
@@ -445,6 +472,7 @@ int main() {
     test_recover_refusals();
     test_submit_failures();
     test_delayed_and_batched();
+    test_drain_waits();
     // These quarantine memory on purpose (their regions are never freed), so they run last. What they keep is the
     // contract (INV-FFI-06/08/09: nothing the device may still use is freed), so LeakSanitizer ignores allocations
     // made inside them only; the cases above run with leak detection on, and the fake's counters check them too.

@@ -559,11 +559,22 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
   } else {
     run_queue_locked(ctx, eng);
   }
+  // Task 2b-ii (plan E5): DRAIN waits for completions via poll (SEAM-10 §3.6 row 25; Draining state, §3.10). On a
+  // healthy engine, tasks a real device still holds are draining, not lost: BUSY, nothing synthesized or released,
+  // and the caller polls and fences again. The shim never times a task out (deadlines live in Rust).
+  if (mode == NVSTX_FENCE_MODE_DRAIN && !eng.failed.load(std::memory_order_acquire) && !eng.in_device.empty()) {
+    const uint32_t caller_size = out->hdr.struct_size;
+    std::memset(out, 0, sizeof(nvstx_fence_result_t));
+    out->hdr.struct_size = sizeof(nvstx_fence_result_t) <= caller_size ? sizeof(nvstx_fence_result_t) : caller_size;
+    out->hdr.struct_version = 1;
+    return fail(d, NVSTX_E_BUSY, msg::kBusy, "drain incomplete: tasks still in the device; poll and fence again");
+  }
   uint32_t synthesized = 0;
   uint64_t quarantined = 0;
-  // Task 2b-ii (plan E5): a task still in the device after the drain has no proof of completion (fence_proof is
-  // qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If the device later reports it,
-  // drain_device_locked no longer finds it and ignores the report; its references are never released.
+  // Task 2b-ii (plan E5): STOP, or a fail-stopped engine: a task still in the device after the drain has no proof of
+  // completion (fence_proof is qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
+  // the device later reports it, drain_device_locked no longer finds it and ignores the report; its references are
+  // never released.
   while (!eng.in_device.empty()) {
     std::shared_ptr<Task> t = eng.in_device.back();
     eng.in_device.pop_back();

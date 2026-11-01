@@ -305,6 +305,7 @@ mutant submit-ignores-relabel-lock src/engine.cpp 's/if ((v \& kRegionFlags) != 
 # Task 2b-ii (plan V3): the DOCA EC glue's rules, killed by the fake-DOCA engine tests.
 mutant doca-error-completion-quiesced src/backend_doca.cpp 's/        o.quiesced = false;/        o.quiesced = true;/' "" nvstx_doca_engine_tests
 mutant doca-mmap-stop-failure-reported-ok src/backend_doca.cpp 's/if (doca_mmap_stop(dr->mmap) != DOCA_SUCCESS) return NVSTX_E_DEVICE_ERROR;  \/\/ still mapped: quarantine/if (doca_mmap_stop(dr->mmap) != DOCA_SUCCESS) { r.backend_state = nullptr; return NVSTX_OK; }/' "" nvstx_doca_engine_tests
+mutant drain-quarantines-in-flight src/engine.cpp 's/if (mode == NVSTX_FENCE_MODE_DRAIN \&\& !eng.failed.load(std::memory_order_acquire) \&\& !eng.in_device.empty()) {/if (false) {/' "" nvstx_doca_engine_tests
 mutant fence-unproven-marked-quiesced src/engine.cpp '0,/push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);/s//push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED | NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);/' "" nvstx_doca_engine_tests
 # The ring is safe by two guards (capacity = num_tasks, and progress stops when the ring is full); either alone is
 # equivalent, so the mutant removes both: a ring below num_tasks that progress overfills loses completions.
