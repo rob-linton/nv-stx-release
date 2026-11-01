@@ -1,8 +1,8 @@
 //! `nv-stx-cp-014-xfs-store`: CP-014 provider (static); implements SEAM-04.
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! WP-M0-12 task 3 adds the pure halves of discovery (§3.2) and of the pre-write pool identity check (§3.4); the I/O
-//! that gathers their inputs from `/proc`, `/sys`, `statfs` and the pool root arrives with the card work.
+//! WP-M0-12 task 3 adds discovery (§3.2), the pre-write pool identity check (§3.4) and the read-only per-candidate
+//! `probe` (fs UUID, sizes, `POOL.desc` presence, occupancy).
 #![forbid(unsafe_code)]
 // Parsers of kernel-produced text and on-disk bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -13,3 +13,4 @@
 
 pub mod discovery;
 pub mod pool_identity;
+pub mod probe;

@@ -26,12 +26,14 @@ link-mode      = "static"
 nv-stx-encoded-store = { workspace = true }
 nv-stx-errors        = { workspace = true }
 nv-stx-format        = { workspace = true }
+# safe syscall wrappers for the read-only discovery probe (fstat, fstatvfs, openat2 beneath the mount root; §3.2, §3.4);
+# already classified [library] in dependency-policy.toml
+rustix               = { workspace = true }
 
 # WP-M0-12 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-014 library or the nv-stx-storage artifact.
 [dev-dependencies]
 aws-lc-rs  = { workspace = true }   # tests/discovery_io.rs: sha256 of the committed window-5 capture (harness check)
-rustix     = { workspace = true }
 serde_json = { workspace = true }
 
 [[example]]
