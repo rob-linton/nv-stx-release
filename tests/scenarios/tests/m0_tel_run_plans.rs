@@ -33,7 +33,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         v.len(),
-        14,
+        16,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -207,6 +207,63 @@ fn p40_plans_cover_1_4_16_64_and_a_baseline_only_run() {
     // design note task 4: 1, 4, 16 and 64 simulated producers, and the same windows with the prototype stopped
     assert_eq!(producers, [1, 4, 16, 64]);
     assert_eq!(baseline_only, 1, "one baseline-only run");
+}
+
+#[test]
+fn p43_p44_plans_are_bounded_loopback_runs() {
+    let runs: Vec<RunPlan> = plans()
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.run_id.starts_with("m0-tel-p43-") || p.run_id.starts_with("m0-tel-p44-"))
+        .collect();
+    let mut kinds = Vec::new();
+    for p in &runs {
+        let w = &p.guard.workload;
+        assert_eq!(w[0], "./session_ceiling_probe", "{}", p.run_id);
+        // one binary in both roles: the driver starts the server itself, so the plan ships only the probe
+        assert_eq!(
+            p.artifacts
+                .iter()
+                .filter(|a| a.name != "card-guard")
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["session_ceiling_probe"],
+            "{}",
+            p.run_id
+        );
+        let i = w.iter().position(|a| a == "--kind").expect("--kind");
+        kinds.push(w[i + 1].clone());
+        // the driver role only: never the server role, a bind address or a custom program
+        assert!(
+            !w.iter()
+                .any(|a| a == "--serve" || a == "--bind" || a.contains("0.0.0.0")),
+            "{}",
+            p.run_id
+        );
+        let max = arg(w, "--max-sessions").unwrap_or(256);
+        let hold = arg(w, "--hold-seconds").unwrap_or(4);
+        assert!(
+            (1..=1024).contains(&max),
+            "{}: --max-sessions {max}",
+            p.run_id
+        );
+        assert!(
+            (2..=10).contains(&hold),
+            "{}: --hold-seconds {hold}",
+            p.run_id
+        );
+        // the probe's default steps: powers of two below max, then max
+        let steps = u64::from(64 - (max.saturating_sub(1)).leading_zeros()) + 1;
+        assert!(
+            steps * (hold + 2) + 10 < p.guard.max_duration_s,
+            "{}: {steps} steps x ({hold} s hold + set-up) must fit the guard",
+            p.run_id
+        );
+        assert_eq!(p.guard.on_throttle, OnThrottle::Stop, "{}", p.run_id);
+    }
+    kinds.sort();
+    // design note task 4a: WebTransport (P-43) and SSE (P-44) reported separately
+    assert_eq!(kinds, ["sse", "wt"]);
 }
 
 #[test]
