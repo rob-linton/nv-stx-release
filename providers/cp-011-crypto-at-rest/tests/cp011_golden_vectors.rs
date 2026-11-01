@@ -269,3 +269,116 @@ fn doca_selection_fails_closed_and_never_yields_the_software_engine() {
         Some(EngineError::Unavailable(EngineChoice::Doca))
     );
 }
+
+// ------------------------------------------------------------------------------------------------ engine interchange
+//
+// Rule (SEAM-16 §3.32, XO ruling R-J): golden vectors prove interchangeability in both directions, each engine reads the
+// other's records, and CP-011 outputs are byte-identical for the same key, nonce and AAD. The suite runs over every
+// engine `select_engine` accepts in this build, through the engine-agnostic `Engine` API, so an engine added later
+// runs the same assertions. Off card that set is the software engine alone; the DOCA half is NOT_AVAILABLE (no DOCA
+// engine yet, card down) and is never simulated. The CT row naming this suite is a SEAM-16 contract follow-up.
+
+/// Every `EngineChoice`. The match stops compiling when a choice is added, so the suite is extended with it.
+fn every_choice() -> [EngineChoice; 2] {
+    let all = [EngineChoice::Software, EngineChoice::Doca];
+    for c in all {
+        match c {
+            EngineChoice::Software | EngineChoice::Doca => {}
+        }
+    }
+    all
+}
+
+/// The engines this build can select, each checked to be the engine its choice names (no substitution).
+fn selectable() -> Vec<Engine> {
+    let mut out = Vec::new();
+    for c in every_choice() {
+        if let Ok(e) = select_engine(c) {
+            assert_eq!(
+                e.choice(),
+                c,
+                "select_engine({c:?}) returned another engine"
+            );
+            out.push(e);
+        }
+    }
+    out
+}
+
+#[test]
+fn interchange_selection_is_explicit_and_fails_closed() {
+    let sel: Vec<EngineChoice> = selectable().iter().map(Engine::choice).collect();
+    // this build: the software engine only; the DOCA engine joins when it exists, and this line changes with it
+    assert_eq!(sel, [EngineChoice::Software]);
+    for c in every_choice() {
+        if !sel.contains(&c) {
+            // SEAM-16 INV-EXT-39: a refused choice is refused as itself, never answered with another engine
+            assert_eq!(select_engine(c).err(), Some(EngineError::Unavailable(c)));
+        }
+    }
+}
+
+#[test]
+fn interchange_every_engine_reproduces_and_opens_the_reference_records() {
+    let vs = vectors();
+    let engines = selectable();
+    assert!(vs.len() == 5 && !engines.is_empty(), "harness: NO DATA");
+    for e in &engines {
+        for v in &vs {
+            let (ct, params) = e.seal(key(&v.key), v.nonce, &v.aad, &v.plaintext).unwrap();
+            assert_eq!(ct, v.ciphertext, "{:?} {}: ciphertext", e.choice(), v.case);
+            assert_eq!(
+                params.encode().as_slice(),
+                v.aead_params.as_slice(),
+                "{:?} {}: AEAD_PARAMS",
+                e.choice(),
+                v.case
+            );
+            let ref_params = AeadParams::decode(&v.aead_params).unwrap();
+            let pt = e
+                .open(&open_key(&v.key), &ref_params, &v.aad, &v.ciphertext)
+                .unwrap();
+            assert_eq!(pt, v.plaintext, "{:?} {}: plaintext", e.choice(), v.case);
+        }
+    }
+}
+
+#[test]
+fn interchange_every_pair_of_engines_reads_each_others_records_byte_identically() {
+    let vs = vectors();
+    let engines = selectable();
+    assert!(vs.len() == 5 && !engines.is_empty(), "harness: NO DATA");
+    let mut pairs = 0;
+    for a in &engines {
+        for b in &engines {
+            for v in &vs {
+                let (ct_a, p_a) = a.seal(key(&v.key), v.nonce, &v.aad, &v.plaintext).unwrap();
+                let (ct_b, p_b) = b.seal(key(&v.key), v.nonce, &v.aad, &v.plaintext).unwrap();
+                assert_eq!(
+                    (&ct_a, p_a.encode()),
+                    (&ct_b, p_b.encode()),
+                    "{} byte-identical",
+                    v.case
+                );
+                let k = open_key(&v.key);
+                assert_eq!(
+                    b.open(&k, &p_a, &v.aad, &ct_a).unwrap(),
+                    v.plaintext,
+                    "{}",
+                    v.case
+                );
+                // paired negative: a record altered after a sealed it is refused by b, with no plaintext
+                let mut bad = ct_a.clone();
+                bad[0] ^= 1;
+                assert_eq!(
+                    b.open(&k, &p_a, &v.aad, &bad),
+                    Err(EngineError::Open),
+                    "{}",
+                    v.case
+                );
+            }
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, engines.len() * engines.len());
+}

@@ -200,6 +200,43 @@ pub enum Engine {
     Software(SoftwareEngine),
 }
 
+impl Engine {
+    /// The choice this engine was selected by.
+    pub fn choice(&self) -> EngineChoice {
+        match self {
+            Engine::Software(_) => EngineChoice::Software,
+        }
+    }
+
+    /// Seals one record payload with the selected engine: the same contract as [`SoftwareEngine::seal`]. Every engine
+    /// must give byte-identical output for the same key, nonce, AAD and plaintext (SEAM-16 §3.32 R-J).
+    pub fn seal(
+        &self,
+        key: UnboundKey,
+        nonce: [u8; NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, AeadParams), EngineError> {
+        match self {
+            Engine::Software(e) => e.seal(key, nonce, aad, plaintext),
+        }
+    }
+
+    /// Opens one record payload with the selected engine: the same contract as [`SoftwareEngine::open`]. Every engine
+    /// opens every other engine's records (SEAM-16 §3.32 R-J).
+    pub fn open(
+        &self,
+        key: &LessSafeKey,
+        params: &AeadParams,
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, EngineError> {
+        match self {
+            Engine::Software(e) => e.open(key, params, aad, ciphertext),
+        }
+    }
+}
+
 /// Selects the engine a provider profile names. `Doca` is refused in every build of this version: without feature
 /// `doca` the engine is not compiled in, and with it SEAM-10's DOCA AES-GCM backend is not yet qualified. A refusal is
 /// never answered with the software engine.
