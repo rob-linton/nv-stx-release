@@ -485,6 +485,20 @@ mod tests {
             ok.contains("\"verdict\": \"ok\"") && ok.contains("\"offcard\": false"),
             "{ok}"
         );
+        // D35 generic-host plans (gen.py `generic_fit`): the same expressions `cmd_fit` emits for the mode
+        let m = Mode::GenericHost;
+        let g = serde_json::to_string_pretty(
+            &serde_json::json!({"verdict": "ok", "host": m.name(), "offcard": m != Mode::Card}),
+        )
+        .unwrap();
+        assert!(
+            g.contains("\"host\": \"generic-host\"") && g.contains("\"offcard\": true"),
+            "{g}"
+        );
+        // and a card run never prints the generic-host marker
+        let c =
+            serde_json::to_string_pretty(&serde_json::json!({"host": Mode::Card.name()})).unwrap();
+        assert!(!c.contains("\"host\": \"generic-host\""), "{c}");
     }
 
     /// The idle-fit benchmark definition (`tests/benchmarks/m0/tikv-pd/benchmark.toml`, CT-MD-39) names metrics as

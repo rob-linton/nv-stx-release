@@ -12,8 +12,8 @@
     clippy::indexing_slicing
 )]
 
-use nv_stx_testkit::evidence::{Outcome, RunRecord, validate};
-use nv_stx_testkit::guard::{OnThrottle, validate_definition};
+use nv_stx_testkit::evidence::{Level, Outcome, RunRecord, validate};
+use nv_stx_testkit::guard::{GuardProfile, OnThrottle, validate_definition};
 use nv_stx_testkit::runner::{
     AssertionSpec, Clock, HealthSpec, RunPlan, ScriptOutput, Session, Target, Transport, assemble,
     base64, base64_decode, execute, sha256_hex, validate_plan,
@@ -29,10 +29,21 @@ use std::path::PathBuf;
 /// register row R05 before a window (XO decision after window 3, 1 November 2026).
 const DATA_DIR: &str = "/mnt/kingston1tb/nv-stx-dev";
 
+/// The card's data mount (D24): a generic-host plan never names it (D35, no card paths).
+const CARD_DATA_MOUNT: &str = "/mnt/kingston1tb";
+
+/// D35 generic-host plans (gen.py `POOL_MOUNT`, `POOL_DATA_DIR`): the instance-store XFS pool phase0.sh 0b formats and
+/// mounts after `host-facts classify` admitted the device (SEAM-19 §3.28.4, INV-DEP-60).
+const POOL_MOUNT: &str = "/mnt/nv-stx-d35-pool";
+const POOL_DATA_DIR: &str = "/mnt/nv-stx-d35-pool/nv-stx-dev";
+
 const KNOWN_MARKERS: &[&str] = &[
     "\"verdict\": \"ok\"",
     "\"verdict\": \"no-data\"",
     "\"offcard\": false",
+    // D35 generic-host fit (tikv-pd-fit::tests::verdict_markers_match_the_run_plan)
+    "\"offcard\": true",
+    "\"host\": \"generic-host\"",
     "\"harness\": \"healthy\"",
     "\"harness\": \"unhealthy\"",
     "\"durable\": true",
@@ -58,7 +69,7 @@ fn plans() -> Vec<(String, RunPlan)> {
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(v.len(), 8, "plan set changed or missing (gen.py --check)");
+    assert_eq!(v.len(), 10, "plan set changed or missing (gen.py --check)");
     v
 }
 
@@ -177,7 +188,22 @@ impl Clock for FixedClock {
     }
 }
 
+/// The bed's observed `target.write_cache` (D35 R-F), which the bed operator fills from `host-facts facts` before a
+/// generic-host run (runs/README.md, WINDOW); the committed plans never guess it. The dry run models that fill.
+const DRY_RUN_WRITE_CACHE: &str = "not-exposed";
+
+fn window_fill(p: &RunPlan) -> RunPlan {
+    let mut p = p.clone();
+    if p.level == Level::GenericHost
+        && let Some(t) = p.target.as_mut()
+    {
+        t.write_cache = Some(DRY_RUN_WRITE_CACHE.to_owned());
+    }
+    p
+}
+
 fn dry(p: &RunPlan, s: Null) -> RunRecord {
+    let p = &window_fill(p);
     let mut t = NullCard {
         s,
         run_id: p.run_id.clone(),
@@ -250,24 +276,26 @@ fn every_plan_validates_and_names_only_tested_markers() {
             "{name}"
         );
         if p.guard.uses_data_disk {
-            assert_eq!(
-                p.guard.data_mount.as_deref(),
-                Some("/mnt/kingston1tb"),
-                "{name}"
-            );
+            // D24 for the card (the host-exported data disk) and D35.4 for a generic host (the instance-store pool):
+            // each profile has its one data mount and its one working directory under it
+            let (mount, dir) = match p.guard.guard_profile {
+                GuardProfile::Card => (CARD_DATA_MOUNT, DATA_DIR),
+                GuardProfile::Host => (POOL_MOUNT, POOL_DATA_DIR),
+            };
+            assert_eq!(p.guard.data_mount.as_deref(), Some(mount), "{name}");
             // window 3: the mount root is root-owned and runs execute as `ubuntu`, so every data path is the
             // pre-created working directory (R05), never the mount root itself
             let data_args: Vec<&String> = p
                 .guard
                 .workload
                 .iter()
-                .filter(|a| a.starts_with("/mnt/kingston1tb"))
+                .filter(|a| a.starts_with(mount))
                 .collect();
             assert!(!data_args.is_empty(), "{name}: data root is the data disk");
             for a in data_args {
                 assert!(
-                    a == DATA_DIR || a.starts_with(&format!("{DATA_DIR}/")),
-                    "{name}: `{a}` is outside {DATA_DIR} (the mount root is not writable for the run user)"
+                    a == dir || a.starts_with(&format!("{dir}/")),
+                    "{name}: `{a}` is outside {dir} (the mount root is not writable for the run user)"
                 );
             }
             // a harness that checks preconditions must be able to say NO DATA (else the dry run's NO DATA loop
@@ -372,5 +400,214 @@ fn dry_run_expected_outcome_product_failure_and_no_data_paths() {
         write_out(&p, "no-data-throttle", &r);
         cases += 1;
     }
-    assert_eq!(cases, 8, "every plan exercised in every scenario");
+    assert_eq!(cases, 10, "every plan exercised in every scenario");
+}
+
+/// The D35 generic-host plans (gen.py `generic_fit`), one per architecture.
+fn generic_plans() -> Vec<(String, RunPlan)> {
+    let g: Vec<_> = plans()
+        .into_iter()
+        .filter(|(_, p)| p.level == Level::GenericHost)
+        .collect();
+    let names: Vec<&str> = g.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "d35-md-tikv-pd-fit-generic-arm64-1.plan.json",
+            "d35-md-tikv-pd-fit-generic-x86_64-1.plan.json"
+        ],
+        "both architectures, nothing else"
+    );
+    g
+}
+
+/// D35 (MASTER_PLAN §3 intent 1a; R-A, D35.4; SEAM-19 §3.28.3-§3.28.4): each generic-host plan is a CT-MD-39 run at
+/// level `generic-host` (never `real-card`), under the host guard on its pool device, with the D35.4 limitations, the
+/// architecture's host class and build triple, the `--generic-host` fit mode, and no card path anywhere. The card
+/// transport refuses it; the card plans keep the card profile.
+#[test]
+fn generic_host_plans_are_generic_host_runs_with_no_card_path() {
+    for (name, p) in generic_plans() {
+        assert_eq!(p.ct_ids, ["CT-MD-39"], "{name}");
+        assert_eq!(p.guard.guard_profile, GuardProfile::Host, "{name}");
+        assert_eq!(
+            p.guard.guard_device.as_deref(),
+            Some("/dev/nvme1n1"),
+            "{name}"
+        );
+        for d in [
+            "ephemeral-instance-store",
+            "crash-consistency-only",
+            "colocated-processes",
+            "no-encryption-at-rest",
+        ] {
+            assert!(p.dev_limitations.iter().any(|x| x == d), "{name}: {d}");
+        }
+        for d in [
+            "single-card",
+            "data-disk-nvme-of-host-exported",
+            "thermal-guarded",
+        ] {
+            assert!(
+                !p.dev_limitations.iter().any(|x| x == d),
+                "{name}: card limitation {d}"
+            );
+        }
+        let (class, triple) = if name.contains("-x86_64-") {
+            ("generic-x86_64-nvme", "x86_64-unknown-linux-gnu")
+        } else {
+            ("generic-aarch64-nvme", "aarch64-unknown-linux-gnu")
+        };
+        let t = p
+            .target
+            .as_ref()
+            .expect("generic plans name their host class");
+        assert_eq!(t.host_class.as_deref(), Some(class), "{name}");
+        assert!(t.card_model.is_none(), "{name}");
+        for a in p
+            .artifacts
+            .iter()
+            .filter(|a| a.local.starts_with("target/"))
+        {
+            assert!(
+                a.local.contains(triple),
+                "{name}: {} is not a {triple} build",
+                a.local
+            );
+        }
+        let wl = &p.guard.workload;
+        assert_eq!(
+            wl.last().map(String::as_str),
+            Some("--generic-host"),
+            "{name}"
+        );
+        assert!(!wl.iter().any(|a| a == "--allow-offcard-dir"), "{name}");
+        let all = serde_json::to_string(&p).unwrap();
+        assert!(
+            !all.contains(CARD_DATA_MOUNT),
+            "{name}: names the card's data mount"
+        );
+        assert!(
+            !wl.iter()
+                .any(|a| a == "/" || a.starts_with("/var/lib/nv-stx")),
+            "{name}: state off the pool"
+        );
+        // DENY: the card transport refuses a host plan whatever its provenance; PRESERVE: the dry run accepts it
+        let e = validate_plan(&p, Target::Card).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|m| m.contains("guard_profile `host` on the card transport")),
+            "{name}: {e:?}"
+        );
+        validate_plan(&p, Target::OffCardDryRun).unwrap();
+        // DENY: the same plan at a card level is refused (a generic run never claims card evidence, R-A)
+        let mut card = p.clone();
+        card.level = Level::RealCard;
+        let e = validate_plan(&card, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("on a card-level run")),
+            "{name}: {e:?}"
+        );
+    }
+    // PRESERVE: every card plan keeps the card profile at a card level
+    for (name, p) in plans()
+        .into_iter()
+        .filter(|(_, p)| p.level != Level::GenericHost)
+    {
+        assert_eq!(p.guard.guard_profile, GuardProfile::Card, "{name}");
+        assert_eq!(p.level, Level::RealCard, "{name}");
+    }
+}
+
+/// D35 R-F both halves: the committed generic plans carry no `write_cache` (it is observed on the bed, never
+/// guessed), so a record assembled without the window fill is refused by the SEAM-01 validator; with the observed
+/// value filled in, the same run validates.
+#[test]
+fn generic_record_needs_the_observed_write_cache() {
+    for (name, p) in generic_plans() {
+        assert!(
+            p.target.as_ref().is_some_and(|t| t.write_cache.is_none()),
+            "{name}: the definition must not guess write_cache"
+        );
+        let null = || Null {
+            card_probe_healthy: true,
+            guard_end: DONE_OK.into(),
+            stdout: healthy_stdout(&p),
+        };
+        // DENY: unfilled
+        let mut t = NullCard {
+            s: null(),
+            run_id: p.run_id.clone(),
+        };
+        let x = execute(
+            &p,
+            &mut t,
+            &FixedClock,
+            &|_| Ok(b"\x7fELF-dry-run".to_vec()),
+        );
+        let mut r = assemble(&p, &x);
+        r.secrets_removed = true;
+        let v = validate(&r);
+        assert!(
+            v.errors.iter().any(|e| e.contains("write_cache")),
+            "{name}: {v:?}"
+        );
+        // PRESERVE: filled from the bed's observation
+        assert_eq!(dry(&p, null()).outcome, Outcome::Pass, "{name}");
+    }
+}
+
+/// D35 phase 0 runs the fit from `phase0.sh 0b` before the generic-host transport exists (phase 1), so the two must
+/// not drift: the script's `fit` line and each generic plan agree on the data root, the pool device (the variable the
+/// `classify` step admitted), the idle seconds and `--generic-host`, and the script's pool is the plan's data mount.
+/// Only the binary directory differs (the runner copies binaries into `scratch_dir`; phase 0 stages them on the pool).
+#[test]
+fn generic_plans_match_phase0_fit_line() {
+    let sh = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/m0/d35-ec2-phase0/phase0.sh"),
+    )
+    .unwrap();
+    let pool = sh
+        .lines()
+        .find_map(|l| l.strip_prefix("POOL="))
+        .expect("phase0.sh sets POOL");
+    assert_eq!(pool, POOL_MOUNT, "phase0.sh pool mount");
+    let fit: Vec<&str> = sh
+        .lines()
+        .find(|l| l.trim_start().starts_with("step fit "))
+        .expect("phase0.sh has a `step fit` line")
+        .split_whitespace()
+        .collect();
+    let at = fit
+        .iter()
+        .position(|w| w.ends_with("/tikv-pd-fit\""))
+        .expect("the fit binary");
+    // "$BIN/tikv-pd-fit" fit <bin-dir> <data-root> <device> <idle-seconds> --generic-host
+    let args = &fit[at + 1..];
+    assert_eq!(args.first(), Some(&"fit"));
+    let data_root = args[2].replace("\"$POOL", POOL_MOUNT).replace('"', "");
+    let device = args[3];
+    let idle = args[4];
+    let mode = args[5];
+    for (name, p) in generic_plans() {
+        let wl = &p.guard.workload;
+        assert_eq!(wl[1], "fit", "{name}");
+        assert_eq!(wl[3], data_root, "{name}: data root");
+        assert_eq!(
+            device, "\"$POOL_DEV\"",
+            "phase0.sh passes the device classify admitted"
+        );
+        assert_eq!(
+            wl[4],
+            p.guard.guard_device.clone().unwrap(),
+            "{name}: device = guard device"
+        );
+        assert_eq!(wl[5], idle, "{name}: idle seconds");
+        assert_eq!(wl[6], mode, "{name}: mode");
+        assert_eq!(
+            p.guard.data_mount.as_deref(),
+            Some(pool),
+            "{name}: data mount"
+        );
+    }
 }
