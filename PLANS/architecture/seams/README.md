@@ -7,7 +7,7 @@
 | Seams | 26 (SEAM-01 to SEAM-26), all drafts for the M0 freeze. Each seam's version is its document's Version row, mirrored in `schemas/workspace/seam-catalogue.toml` (checked by `cargo xtask check-seams`); `cargo xtask seam-status` prints them all. This file names no seam's version, so two seam changes on different seams never edit the same line here (SEAM-01 INV-WS-47) |
 | Router skill | [`.claude/skills/nv-stx-seams/SKILL.md`](../../../.claude/skills/nv-stx-seams/SKILL.md) |
 | Open decisions | Listed per seam in section 9; each seam document's §12 is the authority. Counts (total, open, closed in draft, retired, open by M0 and later) are generated from the documents by `cargo xtask seam-status`, never kept here (SEAM-01 INV-WS-47) |
-| Operator decisions | D1-D24 of 31 October 2026 and D25-D32 and D34 of 1 November 2026 (and the XO-settled D33) in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (v1.6) are authoritative; how D24 (one card, 1 TB NVMe development storage) and D25-D28 read in every seam is in section 1 |
+| Operator decisions | D1-D24 of 31 October 2026 and D25-D32 and D34 of 1 November 2026 (and the XO-settled D33), and D35 with D35.1-D35.5 of 2 November 2026 (generic-host profile; D35.2 pending), in [`PLANS/implementation/OPERATOR-DECISIONS.md`](../../implementation/OPERATOR-DECISIONS.md) (v1.7) are authoritative; how D24 (one card, 1 TB NVMe development storage), D25-D28 and D35 read in every seam is in section 1 |
 | Authority | Each seam document is the contract for its seam. This README summarises them; where it disagrees with a seam document, the seam document wins, and the architecture (`PLANS/architecture/*.md`) wins over both |
 
 ## 1 Purpose
@@ -99,6 +99,21 @@ D24 is read the same way in every seam, so it is recorded here once rather than 
   for development data.
 - **Results from `/mnt/kingston1tb` are development storage evidence only**, never durability, card-owned-disk
   or qualification evidence.
+
+D35 (operator directive, 1 November 2026; XO decisions D35.1, D35.3, D35.4 and D35.5, 2 November 2026; D35.2 pending)
+adds a second deployment profile, `generic-host`: a plain x86_64 or aarch64 Linux host with direct-attached NVMe and
+no BlueField or DOCA (MVP §24; SEAM-19 §3.28). It is read the same way in every seam:
+- **`bluefield` statements stay true.** Statements that place a role on a BlueField or DPU Arm domain, require one
+  ARM64 target or BlueField-owned disks, or bar x86 host processes describe the `bluefield` profile, and they stay
+  true for it. Affected seams mark them and carry a "Deployment profiles (D35)" subsection: SEAM-01, -03, -04, -09,
+  -10, -11, -12, -13, -16, -17, -18, -19, -21, -22 and -26.
+- **Unmarked seams.** SEAM-23, -24 and -25 use "card" for "node", and their BlueField wording reads the same way
+  without a marker.
+- **Generic-host results are their own evidence class (D35.3).** They never satisfy a card row. A re-targeted work
+  package gains a generic-host row and keeps its card row as a deferred card re-run. BlueField NOT_AVAILABLE rows
+  stay open (D35.5), and D24 above is unchanged.
+- **Not deployable yet.** A generic host is not deployable before the D35 code exists (MVP §24 L1780), and until
+  D35.2 is decided it is development and test only.
 
 ## 2 Services and tools to seams
 
@@ -639,6 +654,7 @@ Source: [SEAM-04 §12](SEAM-04-persistence-format.md#12-open-decisions). Skill: 
 | OD-PF-20 | Does fsp01's `/mnt/kingston1tb` (host NVMe exported over NVMe-oF/RDMA) satisfy PDE's "real storage accessible to the DPU" and "DPU-accessible … | Closed: operator decisions, 31 October 2026 (D7, D24): (a) for every development stage: every development XFS pool lives on `/mnt/kingston1tb`, labelled `host-exported` / `development-only`, development storage evidence only; no eMMC or boot-NVMe pools; card-owned-disk qualification is M0-M3 release-gate evidence on operator-provided hardware. Single owning OD (absorbs OD-PF-09; SEAM-19 OD-DEP-20 points here) | DEV-0 start (operator and M0 review); closed 31 October 2026 (D5, D7), revised by D24 | closed in draft |
 | OD-PF-21 | Dedup "match" for incompressible candidates. MVP §10 L633 requires the candidate's stored representation to match the destination's pinned pipeline … | (a) for v1 (safe, simple, CT-PF-28 unchanged); revisit (b) at DEV-3 with CP-009 dedup-ratio … | DEV-3 (with SEAM-05) | open |
 | OD-PF-22 | Where discovery gets a candidate's fs UUID, given nv-stx-storage holds no block-device access … | (c) udev `ID_FS_UUID` (source `udev`, absent when there is no record), plus the authoritative superblock read inside the helper's provision/adopt/MountPool verbs … | M0 | open |
+| OD-PF-23 | Generic-host attachment (D35): which code marks NVMe on a generic host's own PCIe, and how EBS and other network block devices stay out of pools | Append `host-pcie` = 5, the only pool-eligible generic attachment; EBS and network block devices rejected at discovery by NVMe model string, fail closed | Before the first generic-host pool (D35 item 2) | open |
 
 ### SEAM-05 IO: Durable write, read and publication protocol
 
@@ -789,6 +805,7 @@ Source: [SEAM-09 §12](SEAM-09-data-transport.md#12-open-decisions). Skill: `nv-
 | OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2 … | (a), adopted by SEAM-08 (§3.2, §3.9): TR-carrying wire messages (`WindowGrant`, `StreamEnd`, `PayloadChannelToken`) are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files | M0 with SEAM-01 and SEAM-08 | open |
 | OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's … | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and … | M0 with SEAM-10, before the ABI v1 … | open |
 | OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942) | (a): configuration-time refusal in SEAM-17/PCFG; the per-request refusal `ProfileBypassesRdma` stays as defence in depth | M0 with SEAM-17 | open |
+| OD-TR-20 | Vendor-neutral RDMA (D35): `TransportKind` 0x02-0x04 and §3.3 step 4 name NVIDIA mechanisms | Append generic `TransportKind` codes; step 4 uses the registered, admitted provider's kind; 0x02-0x04 unchanged | Before any non-NVIDIA RDMA plugin (D35 item 4) | open |
 
 ### SEAM-10 FFI: NVIDIA native adapter C ABI
 
@@ -848,6 +865,7 @@ Source: [SEAM-11 §12](SEAM-11-cluster-topology.md#12-open-decisions). Skill: `n
 | OD-TOP-23 | Is the rack-local PUT preference active while `route.mode = round_robin`? MVP §12 L906 makes it the PUT default; MVP §18 L1364 gates "locality/load … | (a): L906/L910 state it as the default and give its own override rules; L1364 is read as the … | M1 with SEAM-08 (OD-RPC-14) | open |
 | OD-TOP-24 | Identity and role types against SEAM-02 v0.1: SEAM-02 OD-DM-05 reads the MVP `instance_id` as a per-card `NodeLabel` and keys service instances as … | (c): per-role `InstanceId` minted once at role assignment, never derived; SEAM-02 has recorded `st`, `pw`, `dp`, `is` (0x0028-0x002B), `InstanceRef` and the generations; paired with OD-DM-05 | M0 with SEAM-02, SEAM-08, SEAM-13 … | closed in draft |
 | OD-TOP-25 | Layering of the per-role readiness record: `NodeInventoryReport.roles_present` and `selection_eligible` (§3.5, §3.9) use SEAM-19 §3.11 … | (a): one owner (SEAM-19); interim path `nv_stx_config::readiness::RoleReadiness`, re-exported by nv-stx-runtime (SEAM-01 §3.4; SEAM-19 OD-DEP-29) | M0 with SEAM-01, SEAM-19 | open |
+| OD-TOP-26 | Generic node classes and execution domain for `generic-host` nodes (D35) | Append `DpuClass` `GenericX86_64Nvme`, `GenericAarch64Nvme` and `execution_domain` `HostCpu`, valid only in `generic-host`; code in `report.rs` | D35 item 2 | open |
 
 ### SEAM-12 NET: Networks, listeners, ports and endpoints
 
@@ -910,6 +928,7 @@ Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `n
 | OD-ID-23 | Server certificate of `agent.mgmt.cluster` (SEAM-12 0x0007) behind the shared name `mgmt.{cluster_zone}` | (c): `svc` leaf `agent` with that SAN by default; an operator-installed certificate when configured | M1 with SEAM-12 (OD-NET-13) | open |
 | OD-ID-24 | HPKE implementation and recipient key for secret-ring delivery (§3.19); aws-lc-rs 1.18.2 has no HPKE API and the `svc` key is signature-only | (a)+(i): the pinned rustls HPKE module (DHKEM P-256, HKDF-SHA256, AES-256-GCM, base mode) to a dedicated ring-recipient key carried in the CSR; envelope signed by the decision-signing key; CT-ID-53 on the CFRG vector | M0 (WP-M0-10 measures, with OD-ID-21) | open |
 | OD-ID-25 | Sealing-key custody for scoped tokens no §3.19 ring reaches: console-scoped tokens (`authority_scope` 3) and node-scoped tokens on a node with no cluster ring yet (split from SEAM-02 OD-DM-08) | (a) issuer-local rings: nv-stx-console holds its console ring, nv-stx-agent a node ring in its role key store; §3.19 rotation; node ring replaced on every `development_epoch` change | M0 Gate B, with SEAM-17, SEAM-23, SEAM-02 | open |
+| OD-ID-26 | What evidence, if any, admits a `generic-host` node to production (no NVIDIA identity, no `EvidenceFormat`)? (D35.2) | Development and test only (`DevelopmentNone`) until the operator decides D35.2; the format (TPM 2.0 / NitroTPM / EC2 IID) then follows | D35.2 (operator) | open |
 
 ### SEAM-14 AUZ: Authentication, principals and authorization
 
@@ -1010,6 +1029,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-28 | Home of the `ProcessingAuthority` trait (SEAM-01 §3.4 places it in `nv-stx-extension`, but the kernel publication guards and `nv-stx-object-io` must … | (a), consistent with OD-EXT-01; update SEAM-01 §3.4 in the same change | M0 with SEAM-01/SEAM-05 | open |
 | OD-EXT-29 | Provider-initiated requests on `nvpv/1`: CP-005 must call the kernel (`RecoveryHost`, `RestoreHost`, `ImportHost`) while `nvpv/1` v1 had only host → … | (a), as SEAM-24 OD-BAK-20 recommends: provider-initiated `REQUEST`/`RESPONSE` scoped to the family's `host_methods[]` (§3.19.5); one authenticated channel | M0 with SEAM-24 | open |
 | OD-EXT-30 | Duplicate `capabilities[]` names or `egress[]` destination profiles in one `extension` (each entry carries its own parameters; the `privileges` projection keeps each name once) | (b) refuse at V10 as `manifest_inconsistent`; interim, the verifier folds (no exposure while step 8 refuses every plugin artifact) | M0 (WP-M0-23) | open |
+| OD-EXT-31 | How CP-010/011/012 split into a portable software provider plus an optional DOCA engine (D35) | (a) one crate per provider with a `doca` feature, off in generic builds; the graph audit proves no engine in generic artifacts | D35 item 3 | open |
 
 ### SEAM-17 MGT: Management API, CLI and console channel
 
@@ -1120,6 +1140,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-29 | Cross-reference: crate home of the per-role readiness record types and `NodeMode` (SEAM-11 OD-TOP-25) | (a), as OD-TOP-25: the types live in `nv-stx-config`, with SEAM-19 as type owner; the working assumption until the M0 freeze (operator decision, 31 October 2026 (D20)), so WP-D0-04 proceeds on (a), tagged in code, and WP-M0-23 confirms it | M0 (SEAM-11 closes OD-TOP-25 with SEAM-01, SEAM-19) | open |
 | OD-DEP-30 | Build record for entrypoints that are not first-party Rust (`debug-tool`, `third-party-runtime`, `native-dependency`) | Closed in draft (nv-stx review of #55): (a) as a sibling SEAM-01 upstream-build record with its own schema ID, not a wider `build-record.v1`; until SEAM-01 defines it, no record and production needs provenance | M0 (with SEAM-01) | closed in draft |
 | OD-DEP-31 | Byte-canonical `.nvx` headers: the ustar fields the container ignores (`uid`, `gid`, `mtime`, `mode`, `uname`, `gname`, `devmajor`, `devminor`), the octal spelling and header bytes 500-511 | (a) require the writers' exact canonical header and compare every header with it | M0 freeze | open |
+| OD-DEP-32 | Host match for `generic-host` presets and BOMs (D35): `ResourcePreset.card`/`PlatformBom.card` cannot name a generic host | (a) a `HostMatch { host_class, instance_type?, cpu_model? }` beside `CardMatch`, and `PlatformBom` host facts | DEV-0 on generic hosts (D35 item 2) | open |
 
 ### SEAM-20 ERR: Error taxonomy, retries and idempotency
 
@@ -1333,6 +1354,7 @@ Source: [SEAM-26 §12](SEAM-26-nvidia-platform.md#12-open-decisions). Skill: `nv
 | OD-NVP-18 | Unit/slice for adapters | `nvstx-prov.slice` with per-unit budgets from descriptors (no new slice) | M0 (with SEAM-19) | open |
 | OD-NVP-19 | Dependency direction of `nv-stx-platform` among L2 crates | (b), = SEAM-01 OD-WS-20 (b): `ResourceOwnerRef` and `ClockQualityObservation` in `nv-stx-types`; the only same-layer edge is platform → auth; see OD-NVP-14 | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06, SEAM-14) | open |
 | OD-NVP-20 | Embedded compute-tray BF4: who owns `DeviceLifecycle`, `SteeringDomain` (flow rules, port configuration) and the recovery channels, and what may … | (b): keeps one owner per resource and lets maintenance observe the owner's tasks; (c) is not … | M0 embedded-feasibility record when … | open |
+| OD-NVP-21 | One profile-tagged SEAM-26, or a separate NVIDIA-platform seam later (D35) | Keep one document with the §3.31 scope table until the M0 freeze | M0 freeze | open |
 
 ## Changelog
 

@@ -5,7 +5,7 @@
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-09-data-transport.md`).
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.3";
 
 pub mod buffer;
 pub mod class;

@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/evidence/run-record.v1.schema.json",
   "title": "nv-stx run record v1 (SEAM-01 §3.20)",
   "x-nv-stx-seam": "SEAM-01",
-  "x-nv-stx-seam-version": "0.13",
+  "x-nv-stx-seam-version": "0.14",
   "description": "One record per trusted test or benchmark run, committed under evidence/runs/ or evidence/benchmarks/. Implemented by nv-stx-testkit::evidence; `cargo xtask evidence validate` is the normative checker and also applies the SEAM-01 §3.20 classification rules, which JSON Schema cannot express: a missing or unhealthy pre/post probe, a negative assertion whose rejection did not come from its expected guard (or an empty response), or a fault run without a passing positive precheck make the run NoData (the `throttled` label does not: a throttled run keeps its outcome and is only excluded from statistics), and a recorded Pass, ProductFailure or Unsupported is then rejected; NoData needs at least one such reason; a failed assertion on a run with none of them permits only ProductFailure (a product failure is never relabelled HarnessFailure, Unsupported or NoData); HarnessFailure needs such a reason or a non-empty `harness_failure`, and `harness_failure` is set only on HarnessFailure records; Unsupported never carries a failed assertion; every negative assertion needs a pairing, a passing paired positive and a falsification step; Pass needs at least one assertion and all passed; ProductFailure needs a failed assertion or a fault injection; secrets_removed must be true. A missing or unknown `schema` ID is rejected (CT-WS-40). Changes to v1 are additive only (optional fields, append-only vocabularies); a breaking change creates run-record.v2 and v1 records stay valid; a committed record is never rewritten (M0 F76).",
   "type": "object",
   "additionalProperties": false,
@@ -35,7 +35,7 @@
     "ct_ids": { "type": "array", "description": "Non-empty for purpose ct; empty for purpose qualification (INV-WS-48, SEAM-01 0.6).", "items": { "type": "string", "pattern": "^CT-[A-Z0-9]+-[0-9]{2,}$" } },
     "purpose": { "enum": ["ct", "qualification"], "description": "Optional (absent = ct, the pre-0.6 meaning). A qualification record claims no CT, never satisfies one and never enters a statistic (INV-WS-48, SEAM-01 0.6)." },
     "qualifies": { "type": "array", "description": "Optional (absent = empty). Qualification records only: what is qualified (SEAM-01 0.6).", "items": { "type": "string", "pattern": "^(WP-|M0-F|OD-|EX-)[A-Z0-9-]+$" } },
-    "level": { "enum": ["unit", "golden-fixture", "real-card", "multi-card"] },
+    "level": { "enum": ["unit", "golden-fixture", "real-card", "multi-card", "generic-host", "multi-host"], "description": "`generic-host` and `multi-host` (SEAM-01 0.14, D35.3) are the generic-host evidence class: they never satisfy a card CT, and a card record never satisfies a generic-host CT. Under them `topology[].card` names the host." },
     "outcome": { "enum": ["Pass", "ProductFailure", "HarnessFailure", "Unsupported", "NoData"] },
     "source_revision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
     "artifacts": {
@@ -53,13 +53,17 @@
         "doca": { "$ref": "#/$defs/opt_string" }, "kernel": { "$ref": "#/$defs/opt_string" },
         "glibc": { "$ref": "#/$defs/opt_string" }, "page_size": { "type": ["integer", "null"], "minimum": 0 },
         "node_id": { "$ref": "#/$defs/opt_string" }, "mode": { "$ref": "#/$defs/opt_string" },
-        "mode_epoch": { "type": ["integer", "null"], "minimum": 0 }
+        "mode_epoch": { "type": ["integer", "null"], "minimum": 0 },
+        "host_class": { "enum": ["generic-x86_64-nvme", "generic-aarch64-nvme", null], "description": "Generic-host levels only, and required there (SEAM-01 0.14 §3.22; SEAM-19 §3.28.1)." },
+        "instance_type": { "$ref": "#/$defs/opt_string", "description": "Cloud instance type, when the host is one; such a record carries `crash-consistency-only` (D35.4)." },
+        "virtualization": { "enum": ["metal", "virtual", null], "description": "Generic-host levels only, and required there; `virtual` needs `virtualized-host`." },
+        "write_cache": { "enum": ["enabled", "disabled", "not-exposed", null], "description": "The data device's volatile write cache as observed. Generic-host levels only, and required there." }
       }
     },
     "dev_limitations": {
       "type": "array",
       "description": "Registered vocabulary, exact strings, append-only (SEAM-01 §3.20).",
-      "items": { "enum": ["single-card", "no-bf4", "data-disk-nvme-of-host-exported", "port-to-port-loopback", "clock-set-from-host", "thermal-guarded", "colocated-processes", "unsigned-development", "debug-build", "doca-3.0.0058-dev-only", "doca-3.5.0098-dev-only", "host-attached-unqualified-client", "emmc-dev-flush-smoke", "development-mode", "bf3-profile-unqualified", "kms-custody-colocated-dev", "single-member-tikv"] }
+      "items": { "enum": ["single-card", "no-bf4", "data-disk-nvme-of-host-exported", "port-to-port-loopback", "clock-set-from-host", "thermal-guarded", "colocated-processes", "unsigned-development", "debug-build", "doca-3.0.0058-dev-only", "doca-3.5.0098-dev-only", "host-attached-unqualified-client", "emmc-dev-flush-smoke", "development-mode", "bf3-profile-unqualified", "kms-custody-colocated-dev", "single-member-tikv", "ephemeral-instance-store", "no-encryption-at-rest", "crash-consistency-only", "virtualized-host"] }
     },
     "labels": {
       "type": "array",

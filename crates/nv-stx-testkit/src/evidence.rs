@@ -31,7 +31,21 @@ pub const DEV_LIMITATIONS: &[&str] = &[
     "bf3-profile-unqualified",
     "kms-custody-colocated-dev",
     "single-member-tikv",
+    // SEAM-01 INV-WS-54: generic-host evidence vocabulary (0.14 §3.22, D35).
+    "ephemeral-instance-store",
+    "no-encryption-at-rest",
+    "crash-consistency-only",
+    "virtualized-host",
 ];
+
+/// Registered generic-host classes (SEAM-01 §3.22; SEAM-19 §3.28.1; append-only).
+pub const HOST_CLASSES: &[&str] = &["generic-x86_64-nvme", "generic-aarch64-nvme"];
+
+/// Registered `target.virtualization` values (SEAM-01 §3.22).
+pub const VIRTUALIZATION: &[&str] = &["metal", "virtual"];
+
+/// Registered `target.write_cache` values (SEAM-01 §3.22): the data device's volatile write cache as observed.
+pub const WRITE_CACHE: &[&str] = &["enabled", "disabled", "not-exposed"];
 
 /// Registered run `labels` (SEAM-01 §3.20 vocabulary; append-only).
 pub const LABELS: &[&str] = &["throttled"];
@@ -70,6 +84,17 @@ pub enum Level {
     RealCard,
     /// More than one physical card.
     MultiCard,
+    /// One generic host (SEAM-01 §3.22, D35.3): its own evidence class, never card evidence.
+    GenericHost,
+    /// More than one generic host (SEAM-01 §3.22, D35.3).
+    MultiHost,
+}
+
+impl Level {
+    /// True for the generic-host evidence class (SEAM-01 INV-WS-54).
+    pub fn is_generic_host(self) -> bool {
+        matches!(self, Level::GenericHost | Level::MultiHost)
+    }
 }
 
 /// What a run is for (SEAM-01 §3.20 "Run purpose", 0.6).
@@ -255,6 +280,18 @@ pub struct TargetProfile {
     /// Mode epoch.
     #[serde(default)]
     pub mode_epoch: Option<u64>,
+    /// Generic-host class ([`HOST_CLASSES`]); generic-host levels only (SEAM-01 §3.22).
+    #[serde(default)]
+    pub host_class: Option<String>,
+    /// Cloud instance type, when the host is one (for example an EC2 type).
+    #[serde(default)]
+    pub instance_type: Option<String>,
+    /// `metal` or `virtual` ([`VIRTUALIZATION`]).
+    #[serde(default)]
+    pub virtualization: Option<String>,
+    /// The data device's volatile write cache as observed ([`WRITE_CACHE`]).
+    #[serde(default)]
+    pub write_cache: Option<String>,
 }
 
 /// One card or node actually used (CPD §6 L267).
@@ -481,6 +518,63 @@ fn is_utc(s: &str) -> bool {
         && frac_ok
 }
 
+/// The generic-host evidence rules (SEAM-01 §3.22; D35.3, D35.4).
+///
+/// A record at a generic-host level states the host it ran on, and a card record never carries generic-host facts,
+/// so the two evidence classes cannot be confused.
+pub fn generic_host_errors(r: &RunRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    let t = r.target.clone().unwrap_or_default();
+    let generic_fields = [
+        ("host_class", &t.host_class),
+        ("instance_type", &t.instance_type),
+        ("virtualization", &t.virtualization),
+        ("write_cache", &t.write_cache),
+    ];
+    if !r.level.is_generic_host() {
+        // SEAM-01 INV-WS-54: generic-host facts never appear on card, unit or fixture evidence.
+        for (k, v) in generic_fields {
+            if v.is_some() {
+                e.push(format!(
+                    "target.{k} is set on a `{:?}` record: generic-host facts belong only to generic-host levels",
+                    r.level
+                ));
+            }
+        }
+        return e;
+    }
+    // SEAM-01 INV-WS-54: a generic-host record states its host class, virtualization and write cache.
+    let checks: [(&str, &Option<String>, &[&str]); 3] = [
+        ("host_class", &t.host_class, HOST_CLASSES),
+        ("virtualization", &t.virtualization, VIRTUALIZATION),
+        ("write_cache", &t.write_cache, WRITE_CACHE),
+    ];
+    for (k, v, vocab) in checks {
+        match v {
+            None => e.push(format!("a generic-host record must state target.{k}")),
+            Some(s) if !vocab.contains(&s.as_str()) => e.push(format!(
+                "target.{k} `{s}` is not in the registered vocabulary"
+            )),
+            Some(_) => {}
+        }
+    }
+    if t.card_model.is_some() {
+        e.push("a generic-host record names no card (target.card_model is set)".to_owned());
+    }
+    let has = |d: &str| r.dev_limitations.iter().any(|x| x == d);
+    if t.virtualization.as_deref() == Some("virtual") && !has("virtualized-host") {
+        e.push("a virtual generic host must carry dev_limitation `virtualized-host`".to_owned());
+    }
+    // SEAM-01 INV-WS-54: power-loss durability is never proven on a cloud instance (D35.4).
+    if t.instance_type.is_some() && !has("crash-consistency-only") {
+        e.push(
+            "a cloud-instance record must carry dev_limitation `crash-consistency-only` (D35.4)"
+                .to_owned(),
+        );
+    }
+    e
+}
+
 /// Applies the SEAM-01 §3.20 classification rules to a parsed record.
 pub fn validate(r: &RunRecord) -> Verdict {
     let mut v = Verdict::default();
@@ -541,6 +635,9 @@ pub fn validate(r: &RunRecord) -> Verdict {
         if !LABELS.contains(&l.as_str()) {
             err(format!("label `{l}` is not in the registered vocabulary"));
         }
+    }
+    for m in generic_host_errors(r) {
+        err(m);
     }
 
     // A committed record carries no secrets (CPD §6 L267).
@@ -713,7 +810,8 @@ pub fn validate(r: &RunRecord) -> Verdict {
 
 /// SEAM-01 §3.20 rows 7-8: whether a valid record satisfies a CT of `required` level. Only a `Pass` satisfies; a
 /// real-card CT needs a real-card or multi-card record, and a multi-card CT needs a multi-card record over at least
-/// two distinct cards.
+/// two distinct cards. A generic-host CT needs a generic-host or multi-host record, and a multi-host CT a multi-host
+/// record over at least two distinct hosts; generic-host records never satisfy a card CT (SEAM-01 §3.22, D35.3).
 pub fn satisfies(r: &RunRecord, required: Level) -> bool {
     // SEAM-01 INV-WS-48: a qualification record never counts for a CT, whatever its outcome or level.
     if r.purpose == Purpose::Qualification {
@@ -730,6 +828,10 @@ pub fn satisfies(r: &RunRecord, required: Level) -> bool {
             matches!(r.level, Level::RealCard | Level::MultiCard) && !cards.is_empty()
         }
         Level::MultiCard => r.level == Level::MultiCard && cards.len() >= 2,
+        // SEAM-01 INV-WS-54: (D35.3) a generic-host row is satisfied only by generic-host evidence, and a card row
+        // never by it (the two arms above already exclude the generic levels). `topology[].card` names the host.
+        Level::GenericHost => r.level.is_generic_host() && !cards.is_empty(),
+        Level::MultiHost => r.level == Level::MultiHost && cards.len() >= 2,
     }
 }
 
@@ -1339,6 +1441,10 @@ mod tests {
             node_id: Some("n".into()),
             mode: Some("development".into()),
             mode_epoch: Some(1),
+            host_class: Some("generic-x86_64-nvme".into()),
+            instance_type: Some("i".into()),
+            virtualization: Some("metal".into()),
+            write_cache: Some("enabled".into()),
         });
         r.card_clock = Some(CardClock {
             offset_s: 0.2,
@@ -1413,5 +1519,132 @@ mod tests {
         assert_eq!(vocab("dev_limitations"), DEV_LIMITATIONS);
         assert_eq!(vocab("labels"), LABELS);
         assert_eq!(schema["properties"]["schema"]["const"], RUN_RECORD);
+        // The `level` enum in the schema equals the serialised names of every `Level` variant (SEAM-01 §3.22).
+        let levels: Vec<String> = [
+            Level::Unit,
+            Level::GoldenFixture,
+            Level::RealCard,
+            Level::MultiCard,
+            Level::GenericHost,
+            Level::MultiHost,
+        ]
+        .iter()
+        .map(|l| {
+            serde_json::to_value(l)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+        let schema_levels: Vec<String> = schema["properties"]["level"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(schema_levels, levels);
+        let target_enum = |k: &str| -> Vec<String> {
+            schema["properties"]["target"]["properties"][k]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(target_enum("host_class"), HOST_CLASSES);
+        assert_eq!(target_enum("virtualization"), VIRTUALIZATION);
+        assert_eq!(target_enum("write_cache"), WRITE_CACHE);
+    }
+
+    /// A generic-host record built from the valid card fixture: an x86_64 metal host, no card.
+    fn generic(level: &str) -> Value {
+        let mut v = valid();
+        v["level"] = json!(level);
+        v["target"] = json!({
+            "kernel": "6.8.0-1030-aws",
+            "glibc": "2.35",
+            "host_class": "generic-x86_64-nvme",
+            "virtualization": "metal",
+            "write_cache": "disabled"
+        });
+        v["dev_limitations"] = json!([]);
+        v["topology"] = json!([{ "card": "host-a", "role": "combined", "fabric": null }]);
+        v
+    }
+
+    #[test]
+    fn ct_ws_50_generic_host_records() {
+        // PRESERVE: the card fixture is unchanged and valid; a complete generic-host record is valid; a virtual
+        // EC2 record with its two limitations is valid.
+        assert!(verdict(&valid()).errors.is_empty(), "card record unchanged");
+        let g = generic("generic-host");
+        assert!(verdict(&g).errors.is_empty(), "{:?}", verdict(&g).errors);
+        let mut ec2 = generic("generic-host");
+        ec2["target"]["virtualization"] = json!("virtual");
+        ec2["target"]["instance_type"] = json!("c7i.4xlarge");
+        ec2["dev_limitations"] = json!([
+            "virtualized-host",
+            "crash-consistency-only",
+            "ephemeral-instance-store"
+        ]);
+        assert!(
+            verdict(&ec2).errors.is_empty(),
+            "{:?}",
+            verdict(&ec2).errors
+        );
+
+        // DENY: each missing or wrong field, one at a time.
+        for k in ["host_class", "virtualization", "write_cache"] {
+            let mut d = generic("generic-host");
+            d["target"].as_object_mut().unwrap().remove(k);
+            assert!(has(&verdict(&d), &format!("must state target.{k}")), "{k}");
+        }
+        let mut d = generic("generic-host");
+        d["target"]["host_class"] = json!("generic-riscv");
+        assert!(has(&verdict(&d), "target.host_class `generic-riscv`"));
+        let mut d = ec2.clone();
+        d["dev_limitations"] = json!(["crash-consistency-only"]);
+        assert!(has(&verdict(&d), "virtualized-host"));
+        let mut d = ec2.clone();
+        d["dev_limitations"] = json!(["virtualized-host"]);
+        assert!(has(&verdict(&d), "crash-consistency-only"));
+        let mut d = generic("generic-host");
+        d["target"]["card_model"] = json!("BF3 B3220");
+        assert!(has(&verdict(&d), "names no card"));
+        // DENY: a card record never carries generic-host facts.
+        let mut d = valid();
+        d["target"]["host_class"] = json!("generic-x86_64-nvme");
+        assert!(has(&verdict(&d), "generic-host facts belong only"));
+    }
+
+    #[test]
+    fn ct_ws_51_generic_levels_never_satisfy_card_rows() {
+        let g = parse(&generic("generic-host")).unwrap();
+        // PRESERVE: a generic-host record satisfies a generic-host CT.
+        assert!(satisfies(&g, Level::GenericHost));
+        // DENY: never a card CT, nor a multi-host CT on one host.
+        assert!(!satisfies(&g, Level::RealCard));
+        assert!(!satisfies(&g, Level::MultiCard));
+        assert!(!satisfies(&g, Level::MultiHost));
+        // DENY: a card record never satisfies a generic-host CT (R-A: each row only on its own class).
+        let c = parse(&valid()).unwrap();
+        assert!(satisfies(&c, Level::RealCard), "card PRESERVE");
+        assert!(!satisfies(&c, Level::GenericHost));
+        assert!(!satisfies(&c, Level::MultiHost));
+        // Multi-host needs two distinct hosts, and also satisfies a single generic-host CT.
+        let mut m = generic("multi-host");
+        assert!(!satisfies(&parse(&m).unwrap(), Level::MultiHost));
+        m["topology"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "card": "host-b", "role": "storage", "fabric": null }));
+        let m = parse(&m).unwrap();
+        assert!(satisfies(&m, Level::MultiHost));
+        assert!(satisfies(&m, Level::GenericHost));
+        assert!(
+            !satisfies(&m, Level::MultiCard),
+            "two hosts are not two cards"
+        );
     }
 }

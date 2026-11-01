@@ -138,7 +138,7 @@ Future FP-01 service, FP-02 retrieval/RAG, FP-03 context cache and FP-04 dataset
 
 ## 7 Build order and mandatory use for first-party development
 
-These are internal M0/M1 dependency milestones, not replacements for public release criteria. Actual BF3/BF4 hardware is required from DEV-0; hardware testing is not a later substitute for laptop integration.
+These are internal M0/M1 dependency milestones, not replacements for public release criteria. Actual BF3/BF4 hardware is required from DEV-0; hardware testing is not a later substitute for laptop integration. For the `generic-host` profile (MVP §24, D35.1) the same milestones run on generic hosts as a separate evidence class; card rows stay owed (D35.5).
 
 | Milestone | Deliverable and exit evidence |
 | --- | --- |
@@ -176,3 +176,5 @@ Relevant references retained for implementation qualification:
 - PingCAP publishes ARM64 TiKV/PD artifacts; qualify the exact card OS and resource profile before claiming support. [Installation packages](https://docs.pingcap.com/tidb/stable/binary-package/).
 - The thin agent adapter uses the documented MCP integration mechanism and common PDK console API. [Claude Code MCP](https://code.claude.com/docs/en/mcp).
 - Distributed context/span links support causal inspection with actual card/process instrumentation. [OpenTelemetry traces](https://opentelemetry.io/docs/concepts/signals/traces/).
+
+**Deployment profiles (D35).** The `generic-host` profile of MVP §24 (a plain x86_64 or aarch64 Linux host with direct-attached NVMe, no BlueField or DOCA) is a second development and test target beside the physical card. Its results form the "generic-host qualification" evidence class (D35.3). They never satisfy a card, multi-card or BlueField row, and the card rows stay owed before the BlueField release gate (D35.5).

@@ -110,8 +110,13 @@ pub struct BuildRecord {
     pub package: String,
     /// Package version.
     pub version: String,
-    /// `card` or `ws` (SEAM-01 §3.2 runs-on class the artifact was built for).
+    /// `card` or `ws` (SEAM-01 §3.2 runs-on class the artifact was built for; `card` means a node in either
+    /// deployment profile).
     pub artifact_class: String,
+    /// `bluefield` or `generic-host` (SEAM-01 0.14 §3.22, D35.1); `card` artifacts only. Absent means
+    /// `bluefield`, the only profile any record written before 0.14 was built for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_profile: Option<String>,
     /// `release` or `dev`.
     pub profile: String,
     /// Target triple.
@@ -162,6 +167,40 @@ pub fn hex64(s: &str) -> bool {
     s.len() == 64 && hex_lower(s)
 }
 
+/// The deployment profiles a build record may name (SEAM-01 §3.22; SEAM-19 §3.28.1).
+pub const DEPLOYMENT_PROFILES: &[&str] = &["bluefield", "generic-host"];
+
+/// The (profile, triple) pairs SEAM-19 §3.28.2 allows for `card` artifacts.
+const PROFILE_TARGETS: &[(&str, &str)] = &[
+    ("bluefield", "aarch64-unknown-linux-gnu"),
+    ("generic-host", "aarch64-unknown-linux-gnu"),
+    ("generic-host", "x86_64-unknown-linux-gnu"),
+];
+
+/// SEAM-01 INV-WS-55: a `card` artifact's profile and target triple form an allowed pair (an absent profile is
+/// `bluefield`), and a `ws` artifact names no profile.
+fn deployment_profile_errors(r: &BuildRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    match (r.artifact_class.as_str(), r.deployment_profile.as_deref()) {
+        ("ws", Some(p)) => e.push(format!(
+            "deployment_profile {p} on a ws artifact: only card artifacts name a profile"
+        )),
+        ("card", p) => {
+            let p = p.unwrap_or("bluefield");
+            if !DEPLOYMENT_PROFILES.contains(&p) {
+                e.push(format!("deployment_profile {p}"));
+            } else if !PROFILE_TARGETS.contains(&(p, r.target.as_str())) {
+                e.push(format!(
+                    "a {p} card artifact cannot target {} (SEAM-19 §3.28.2)",
+                    r.target
+                ));
+            }
+        }
+        _ => {}
+    }
+    e
+}
+
 /// Semantic checks on a parsed build record; empty when the record is valid.
 pub fn build_record_errors(r: &BuildRecord) -> Vec<String> {
     let mut e = Vec::new();
@@ -173,6 +212,9 @@ pub fn build_record_errors(r: &BuildRecord) -> Vec<String> {
     }
     if !["card", "ws"].contains(&r.artifact_class.as_str()) {
         e.push(format!("artifact_class {}", r.artifact_class));
+    }
+    for m in deployment_profile_errors(r) {
+        e.push(m);
     }
     if r.profile == "release" && r.source.dirty {
         e.push("a release record from a dirty tree is rejected (SEAM-01 §3.16)".to_owned());
@@ -241,5 +283,49 @@ mod tests {
                 "{id:?}"
             );
         }
+    }
+
+    #[test]
+    fn ct_ws_52_deployment_profile_and_triple() {
+        let base = valid();
+        assert_eq!(base.artifact_class, "card", "the fixture is a card build");
+        // PRESERVE: the existing record (no profile = bluefield, aarch64) and every allowed pair.
+        assert!(build_record_errors(&base).is_empty());
+        for (p, t) in PROFILE_TARGETS {
+            let mut r = base.clone();
+            r.deployment_profile = Some((*p).into());
+            r.target = (*t).into();
+            assert!(build_record_errors(&r).is_empty(), "{p} {t}");
+        }
+        // DENY: a bluefield (explicit or absent) card build for x86_64; an unknown profile; a profile on ws.
+        for p in [None, Some("bluefield")] {
+            let mut r = base.clone();
+            r.deployment_profile = p.map(Into::into);
+            r.target = "x86_64-unknown-linux-gnu".into();
+            assert!(
+                build_record_errors(&r)
+                    .iter()
+                    .any(|e| e.contains("cannot target")),
+                "{p:?}"
+            );
+        }
+        let mut r = base.clone();
+        r.deployment_profile = Some("generic".into());
+        assert!(
+            build_record_errors(&r)
+                .iter()
+                .any(|e| e == "deployment_profile generic")
+        );
+        let mut r = base.clone();
+        r.artifact_class = "ws".into();
+        r.deployment_profile = Some("generic-host".into());
+        assert!(
+            build_record_errors(&r)
+                .iter()
+                .any(|e| e.contains("only card artifacts"))
+        );
+        // The field is omitted when absent, so records written before 0.14 keep their bytes.
+        let json = serde_json::to_string(&base).unwrap();
+        assert!(!json.contains("deployment_profile"));
     }
 }

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-01 / workspace-crates / WS |
-| Version | 0.13 (draft for M0 freeze) |
+| Version | 0.14 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` |
@@ -164,7 +164,7 @@ Rationale for the additions [PROPOSED]:
 `unsafe` column: `forbid` = `#![forbid(unsafe_code)]` at the crate root; `restricted(m)` = unsafe allowed
 only in the named modules; `native` = native boundary crate (§3.10). Runs-on: `card` = only shipped to
 `aarch64-unknown-linux-gnu` cards; `portable` = must also build and pass unit tests on workstation tiers;
-`ws` = workstation or builder only. Workstreams are the CPD §5 parallel streams [ARCH] (CPD §5 L234).
+`ws` = workstation or builder only. Workstreams are the CPD §5 parallel streams [ARCH] (CPD §5 L234). Since 0.14 (D35), `card` means "a node" in either deployment profile, `bluefield` or `generic-host`; the 23 manifests keep `targets = ["card"]` (§3.22).
 Every row (layer, unsafe class, platform, workstream) is [PROPOSED]; the rules those columns implement
 carry their own [ARCH] citations in §3.3, §3.10 and §3.15.
 
@@ -993,7 +993,7 @@ targets    = ["aarch64-unknown-linux-gnu"]
 | Edition | 2024 for every crate | [PROPOSED] |
 | On-card toolchain | None; the card never runs Cargo, rustc or a build hook | [ARCH] (MVP §4 L310; PCFG §7 L195; ADMIN §1.3 L72) |
 | Workstation tier 1 (check, clippy, unit tests, tools) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`; Linux-only modules are `#[cfg(target_os = "linux")]` and report unsupported elsewhere | [PROPOSED]; workstations may be any supported architecture, and host-side helpers and tests are not another service deployment platform [ARCH] (MVP §3 L240; PDE §1 L13; MKT §11 L551) |
-| Console and verifier production platform | Verifier: `aarch64-unknown-linux-gnu`. Console: `x86_64-unknown-linux-gnu` on the off-card `mgmt-host` (0.11) | Verifier: [PROPOSED] (OD-WS-09, closed at the default); "all server services on Arm" (MVP §22 L1592). Console: operator decision, 1 November 2026 (D29 (4)), closing OD-WS-09's console half against the default |
+| Console and verifier production platform | Verifier: `aarch64-unknown-linux-gnu` (`bluefield` profile; server targets of the `generic-host` profile: §3.22). Console: `x86_64-unknown-linux-gnu` on the off-card `mgmt-host` (0.11) | Verifier: [PROPOSED] (OD-WS-09, closed at the default); "all server services on Arm" (MVP §22 L1592). Console: operator decision, 1 November 2026 (D29 (4)), closing OD-WS-09's console half against the default |
 | Portable codecs | `nv-stx-types`, `-format`, `-metadata` key codec, `-rpc`, `-kms-proto`, `-console-proto`, `-backup` manifest produce identical bytes on aarch64 and x86_64 | [ARCH] formats preserved across Arm64 and x86_64 (CONF §7 L316) |
 
 ### 3.16 Off-card build pipeline
@@ -1062,7 +1062,7 @@ fields of DIST §2 L29-L35:
 | `lockfile_sha256` | hex | Digest of `Cargo.lock` |
 | `toolchain.rustc`, `toolchain.cargo`, `toolchain.host`, `toolchain.linker` | string | Full `rustc -vV` output; `cargo -V` output; host triple; first line of the linker's `--version` |
 | `builder.image`, `builder.network`, `builder.kind` | string | Builder image identity: for the EC2 builders (no container images) the AMI ID, the OS release and the SHA-256 of the `dpkg-query` package list; `offline` (network namespace without interfaces, `unshare -rn`, plus `cargo --offline`, after the locked fetch) is required for release, `cargo-offline` (cargo only) is accepted for dev builds; `native-aarch64`, `x86_64-cross` or `x86_64-native` (workstation `ws` artifacts) |
-| `artifact_class` | `"card"` \| `"ws"` | The §3.2 runs-on class the artifact was built for; `dist` refuses a `card` build of `nv-stxctl` that resolves `nv-stx-identity/verifier` (CT-WS-36) [PROPOSED; WP-M0-02] |
+| `artifact_class` | `"card"` \| `"ws"` | The §3.2 runs-on class the artifact was built for; `dist` refuses a `card` build of `nv-stxctl` that resolves `nv-stx-identity/verifier` (CT-WS-36) [PROPOSED; WP-M0-02]. `card` means a node in either deployment profile; the profile is the optional `deployment_profile` (§3.22, 0.14) |
 | `artifact_kind` | `"bin"` \| `"example"` | `bin` (the default when absent) for a package binary; `example` for test tooling built with `dist --example` (for example `card-guard`): never a product artifact, never packaged, never compared with a `bin` record (INV-WS-50) [PROPOSED; SEAM-01 0.6] |
 | `dependency_closure_sha256` | hex | SHA-256 of the sorted `name version source` lines of the artifact's resolved dependency closure; with target, CPU baseline, glibc maximum, `NEEDED` and features it is the declared payload `dist-compare` checks across builders (CT-WS-29, INV-WS-46) [PROPOSED; WP-M0-02] |
 | `native_sdk` | object \| null | Shim artifacts only (SEAM-10): e.g. `{ "doca": "3.5.0098", "headers_sha256": "..." }`; `null` for Rust artifacts |
@@ -1351,7 +1351,7 @@ step "evidence validate (benchmarks)" checks every `benchmark.toml` under `tests
 | `schema`, `id` | `"nv-stx.evidence.benchmark.v1"`; `[A-Za-z0-9._-]+` |
 | `purpose`, `ct_ids`, `qualifies` | As in the run record: a `ct` benchmark names its CTs, a `qualification` benchmark names what it qualifies |
 | `profile` | A methodology profile of the table below, or `m0-lab` for M0 lab and qualification runs |
-| `level`, `cards`, `nodes` | `real-card` or `multi-card`; card SKUs (`bf3`, `bf4`, reported separately); node count |
+| `level`, `cards`, `nodes` | `real-card` or `multi-card`; card SKUs (`bf3`, `bf4`, reported separately); node count. Generic-host qualification uses `generic-host` or `multi-host` and host classes, never card SKUs (§3.22, 0.14) |
 | `metrics` | Metric names; counting rules are SEAM-18's |
 | `thresholds` | `{ metric, bound, unit, state, record }`: `metric` one of `metrics`; `bound` a comparison such as `"<= 2.0"`; `unit` optional (SEAM-01 0.7); `state` `proposed` or `achieved`; `record` the repository path of the run record that measured it, required for `achieved` (§3.20 "Thresholds": architecture numbers are proposed criteria, not results) |
 | `runs` | Repository paths of the run plans the benchmark consists of; the workload, its arguments and each run's own duration limit are in the plan (`guard.workload`, `guard.max_duration_s`) |
@@ -1409,6 +1409,72 @@ All commands are [PROPOSED]; they implement the invariants of §4.
 | `dist -p <pkg> [--bin <name> \| --example <name>] [--profile release\|dev]` | Per-artifact build, ELF checks, debug split, SBOM, unsafe inventory, build record; `--example` builds test tooling with the same pipeline and `artifact_kind = "example"` (§3.6, INV-WS-50); the release feature audit also fails an artifact whose resolved rustls has the `ring` provider unless the built target's own sources (its root file and the modules its `mod` declarations reach, never another target or the library) call an aws-lc-rs installer (`install_crypto_provider()` or `.install_default()`), which proves the call is present but not that it runs first (INV-WS-52, CT-WS-48) [PROPOSED; SEAM-01 0.6 for `--example`, 0.10 for the provider audit] | Builder only (a `dev` build also runs on a workstation) |
 | `ci` | fmt, clippy, clippy with `--all-features` over every first-party package that declares `[features]` (0.9, CT-WS-47), unit tests, all checks, `check-secrets`, the verification-manifest rule (a change touching Rust, schemas, native code, manifests or seam documents adds `evidence/verification/*.json`, CT-WS-16), `cargo deny`, nested workspaces `plugins/` and `fuzz/` (build only; `fuzz/` once a target exists) | CI |
 
+### 3.22 Deployment profiles (D35)
+
+[ARCH] D35 adds a second deployment profile, `generic-host`: a plain x86_64 or aarch64 Linux host with
+direct-attached NVMe, no BlueField and no DOCA. It sits beside `bluefield` and never replaces it (MVP §24 L1766-L1781).
+SEAM-19 §3.28 defines the profiles and host classes. This subsection holds the workspace, build and evidence rules
+[PROPOSED], and every BlueField rule above is unchanged.
+
+| Item | `bluefield` | `generic-host` |
+|---|---|---|
+| Runs-on class (§3.2) | `card` | `card`, meaning "a node". The manifests keep `targets = ["card"]` |
+| Server product targets (§3.15) | `aarch64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu` [ARCH] (MVP L1690, §24 L1775) |
+| NVIDIA code | `[native-providers]` crates per the artifact's feature set | None, on either architecture: no `nv-stx-nvidia*` crate, no CP-015, no shim; CP-010..CP-012 only as their portable software providers, built without the DOCA engine feature (SEAM-16 OD-EXT-31 (a)) [ARCH] (MVP §24 L1775) |
+| Build record | `deployment_profile` absent or `bluefield`; target aarch64 | `deployment_profile = "generic-host"`; target x86_64 or aarch64 |
+| Evidence `level` (§3.20) | `real-card`, `multi-card` | `generic-host`, `multi-host` [ARCH] (MVP §24 L1777) |
+
+**Build rules [PROPOSED, D35 item 2]:**
+- **Named feature set.** Each service declares a named `generic` feature set (for example
+  `nv-stx-storage/generic`), never a hand-kept `--no-default-features` list. `xtask dist --deployment-profile
+  generic-host` builds it.
+- **Graph audit, both ways.** `dist` runs a per-profile graph audit and refuses a mismatch. A `bluefield` server
+  artifact that should carry CP-015 must contain it. A `generic-host` artifact's resolved graph must contain no
+  `nv-stx-nvidia*` crate and no CP-015. A CP-010..CP-012 crate may appear only with its DOCA engine feature off,
+  which the `nv-stx-nvidia*` check then proves (XO ruling R-H; SEAM-16 OD-EXT-31 (a)). A test proves both directions.
+- **Class, profile, triple and features.** `dist` refuses any mismatch between artifact class, profile, triple and
+  features: `ws` names no profile, `bluefield` is aarch64 only, and `generic-host` builds use the generic feature set.
+  The default class no longer follows the triple: a server build states `--artifact-class card --deployment-profile`
+  explicitly.
+- **x86_64 server artifacts** meet every rule that card artifacts meet:
+  - INV-WS-32: a GNU build-id, a separate debug file, and full RELRO. `.cargo/config.toml` gains the same
+    `[target.x86_64-unknown-linux-gnu]` section as aarch64, checked with `readelf -n`;
+  - GLIBC ≤ 2.35;
+  - the default target CPU features.
+
+  `rust-toolchain.toml` lists the x86_64 target. Release builds run on a named, isolated x86_64 release builder,
+  never the shared box, with provenance and an SBOM per architecture (XO ruling R-I).
+- **The sandbox CTs** (SEAM-16 seccomp and namespaces) run on real x86_64 and aarch64 kernels, not only the BPF
+  interpreter. They record the Ubuntu 24.04 AppArmor setting that restricts unprivileged user namespaces.
+- **`dist` writes `deployment_profile = "generic-host"` for generic builds and nothing for `bluefield` builds,**
+  so every `bluefield` record keeps its bytes (D35 item 2).
+  - A `card` build without `--deployment-profile` is `bluefield`, and `dist` refuses it for x86_64.
+  - Until both SEAM-19 step-4 verifiers (`nv-stx-package` `verify.rs` and `tools/fixture-ref/nvx.py`) accept the
+    field, which comes with SEAM-19 §3.28.2's C1/C2/C9 change, a generic build record is refused at packaging as an
+    unknown field. A generic artifact can be built but not packaged: the gap fails closed, never open.
+
+**Evidence rules (implemented in 0.14):**
+- **Levels.** The run-record `level` gains `generic-host` (one host) and `multi-host` (≥ 2 distinct hosts). Under them,
+  `topology[].card` names the host.
+- **`satisfies()`.** A `real-card` or `multi-card` CT is never satisfied by a generic level. A `generic-host` CT is
+  satisfied only by `generic-host` or `multi-host`. A `multi-host` CT needs `multi-host` over two hosts. Each work
+  package row ticks only on its own class (XO ruling R-A; INV-WS-54).
+- **Host facts.** `target` gains `host_class` (`generic-x86_64-nvme` | `generic-aarch64-nvme`), `instance_type`,
+  `virtualization` (`metal` | `virtual`) and `write_cache` (`enabled` | `disabled` | `not-exposed`). `evidence
+  validate` applies these rules:
+  - a generic-host record must state `host_class`, `virtualization` and `write_cache`;
+  - a card, unit or fixture record must carry none of the four;
+  - a generic-host record names no `card_model`;
+  - `virtual` needs the limitation `virtualized-host`;
+  - any record with an `instance_type` needs `crash-consistency-only`, because power-loss durability is never proven
+    on a cloud instance (MVP §24 L1778).
+- **Limitations.** `dev_limitations` gains `ephemeral-instance-store`, `no-encryption-at-rest` (EC2 phase 0 before
+  software CP-011, XO ruling R-B), `crash-consistency-only` and `virtualized-host`.
+- **Build record.** It gains the optional `deployment_profile` (`bluefield` | `generic-host`):
+  - absent means `bluefield`, so every record written before 0.14 keeps its bytes;
+  - a `card` record's (profile, triple) pair must be one SEAM-19 §3.28.2 allows;
+  - a `ws` record names no profile (INV-WS-55).
+
 ## 4 Invariants
 
 | ID | Invariant | Tag |
@@ -1444,7 +1510,7 @@ All commands are [PROPOSED]; they implement the invariants of §4.
 | INV-WS-29 | Builds use the locked graph with constrained dependency fetching, in isolated budgeted workspaces with explicit mounts, without production credentials, signing keys, SSH agents, PDK/channel credentials or the user's home [ARCH] (PDE §5 L105; DIST §2 L27); the build itself runs offline after one locked fetch, and only allowlisted build scripts and proc macros run [PROPOSED] | mixed, as marked |
 | INV-WS-30 | Every crate has valid `[package.metadata.nv-stx]`; every `SEAM_VERSION` equals its document's version; every `// SEAM-NN` enforcement tag resolves (its INV ID in the seam document's §4, its OD ID in its §12, §3.8) | [PROPOSED] (brief §4); OD tags implement operator decision, 31 October 2026 (D20) |
 | INV-WS-31 | One CPU baseline serves BF3 and BF4; there are no per-SKU binaries | [PROPOSED] (OD-WS-02); consistent with [ARCH] pinned target CPU features and device differences as qualification metadata, not alternative targets (DIST §1 L17; ADMIN §1.3 L72) |
-| INV-WS-32 | Each artifact has a GNU build-id and a separate debug file matched to the executable digest; debug and release builds are reported separately | [ARCH] (PDE §5 L111; DIST §2.1 L61), [PROPOSED] mechanism |
+| INV-WS-32 | Each artifact has a GNU build-id and a separate debug file matched to the executable digest; debug and release builds are reported separately (every server target, x86_64 included, §3.22) | [ARCH] (PDE §5 L111; DIST §2.1 L61), [PROPOSED] mechanism |
 | INV-WS-33 | No provider code runs in, or is loaded by, the `nv-stx-agent` process | [ARCH] (MVP §20 L1416; CPD L31; CPD §1 L45; DIST §1 L23) |
 | INV-WS-34 | No `.rlib` or Rust trait object is distributed as a runtime plugin ABI; statically linked providers come from the same build invocation, toolchain and lockfile as their service | [ARCH] (DIST §1 L23; MVP §4 L304) |
 | INV-WS-35 | No vector database, ANN, embedding model/LLM, inference engine or scheduler, CUDA model runtime, GPU scheduler or tenant-specific service is a mandatory dependency of a core artifact | [ARCH] (MVP §20 L1546; FPC L82; NVI §2 L107) |
@@ -1466,6 +1532,8 @@ All commands are [PROPOSED]; they implement the invariants of §4.
 | INV-WS-51 | Vendored third-party Rust source lives only under `vendor/rust/`, is never a workspace member or first-party crate, and is registered in `schemas/workspace/vendored.toml` with an exact pin (upstream commit SHA and tree digest) that matches the committed tree; only its registered consumers depend on it; its native code is declared; and it carries no RustSec advisory without a recorded disposition (checked by `check-deps`, since cargo-deny does not check advisories of path packages). No minimum age applies to the upstream commit (operator decision, 1 November 2026 (D30)); its date is recorded as provenance | [ARCH] immutable pins and advisory checks for every dependency (MVP §10 L724; NVI §1 L13; MKT §13 L661), [PROPOSED] mechanism (§3.14; SEAM-01 0.8) |
 | INV-WS-52 | rustls runs on aws-lc-rs everywhere: first-party code builds rustls configurations and verifiers only with an explicit aws-lc-rs provider (`builder_with_provider`), never through rustls's process-default entry points; and an artifact whose resolved rustls also has another provider (only through a third-party feature, since INV-WS-11 bars first-party code from naming `ring`) installs aws-lc-rs as the process default at startup, in its own target sources, whether or not it builds a TLS client today, because rustls cannot choose a default when two providers are compiled in and third-party code (tonic 0.12) builds on the default. The build checks that the installer call is present; that it runs before the first TLS client is the service's own startup test | [ARCH] aws-lc-rs as the provider and rustls as the TLS layer (MVP §10 L720-L722; CONF §7 L320; INV-WS-11), [PROPOSED] mechanism (§3.11, §3.14, §3.21; SEAM-01 0.10, from the SEAM-01 review of #142) |
 | INV-WS-53 | First-party code never trusts the operating system's certificate store and never disables certificate verification: its TLS verifies against nv-stx's own trust (SEAM-13 trust bundles, explicit roots under `builder_with_provider(aws-lc-rs)`, or pinned certificate hashes). The OS-store crates (`rustls-platform-verifier`, `rustls-native-certs`) are never named, the quinn `platform-verifier` feature is never enabled by a first-party manifest, and the third-party calls that reach the OS store or switch verification off are banned in `clippy.toml`, or in `check-deps` `[first-party] banned-calls` where clippy cannot name them. Those crates and features may still arrive transitively | [PROPOSED] (§3.11, §3.14, §3.21; SEAM-01 0.11, from the #143 retro gate; the private-CA trust model is SEAM-13's) |
+| INV-WS-54 | Generic-host evidence (`level` `generic-host` or `multi-host`) states its host class, virtualization and write cache, never names a card, and never satisfies a card CT; a card CT never takes it and a generic-host CT never takes a card record; a cloud-instance record carries `crash-consistency-only` (§3.22) | [ARCH] (MVP §24 L1777, L1778); rules [PROPOSED] |
+| INV-WS-55 | A `card` build record's (deployment profile, target triple) is an allowed pair (an absent profile is `bluefield`, aarch64 only), and a `ws` record names no profile; a `generic-host` artifact's resolved graph contains no `nv-stx-nvidia*` crate and no CP-015 on either architecture, CP-010..CP-012 appearing only without their DOCA engine feature (§3.22) | [ARCH] (MVP §24 L1775); record rule [PROPOSED]; graph audit [PROPOSED, D35 item 2] |
 ## 5 Versioning and compatibility
 
 | Item | Rule | Tag |
@@ -1609,6 +1677,9 @@ show for SEAM-01.
 | CT-WS-47 | Feature-gated graphs are checked (§3.9, 0.9) | unit (static), plus an end-to-end check run | `check-deps` reads `cargo metadata --all-features` (`METADATA_ARGS`): removing a crate that only a feature pulls in and that has a build script (`quinn-udp`, CP-020 `quic`) from `[build-scripts]` is reported, while the same removal is invisible to a default-feature graph (falsification); `deny.toml` and `fuzz/deny.toml` set `all-features = true` and cargo-deny passes on the real tree; `feature_packages` lists exactly the root-workspace packages that declare `[features]` (a package without features and a `plugins/` package are excluded), and `xtask ci` lints them with `--all-features`; a first-party manifest or source naming `rustls-platform-verifier` (source spelling `rustls_platform_verifier::`) is rejected, while a comment, a string and its transitive presence pass | M0 |
 | CT-WS-48 | INV-WS-52 rustls provider discipline (§3.11, §3.14, 0.10) | unit (static), plus a clippy check of a scratch crate and of the real tree | `clippy.toml` refuses each of the six rustls process-default entry points (a scratch crate on rustls =0.23.46: six `disallowed_methods` findings, none for the four `builder_with_provider` calls; main's `clippy.toml` before 0.10 reports none), and the real tree is clean, with CP-019's two crypto-provider tests carrying a one-statement allow; the `dist` audit fails a graph whose `rustls` has feature `ring` when the target's sources hold no installer call, passes it with the call, and passes an aws-lc-rs-only graph (DENY and PRESERVE); a definition, a comment or a string is not a call; a target's sources are its root file and the modules it declares, so a sibling binary's or the library's call does not count; on the real tree nv-stx-storage is reported until its main installs the provider (WP-M0-11 task 3), CP-019's `tikv-pd-fit` example (no TLS client, but the same rustls graph) passes because its main installs it at startup, and nv-stx-agent, nv-stx-lb and nv-stx-kms pass | M0 |
 | CT-WS-49 | INV-WS-53 no OS trust store and no disabled verification (§3.11, §3.14, §3.21, 0.11) | unit (static), plus a clippy check of a scratch crate and of the real tree | `clippy.toml` refuses each of the five calls: a scratch crate on quinn =0.11.12 and web-transport-quinn =0.13.2 gives five `disallowed_methods` findings and none for `with_server_certificate_hashes`, and main's `clippy.toml` before 0.11 gives none; CP-020 is clippy-clean with and without `--all-features` (no first-party call, no unresolved-path warning); `check-deps` refuses `rustls-native-certs` named in a manifest or source, the `platform-verifier` feature on `quinn` or `quinn-proto` as a dependency's `features` (by key, by `package` rename and under `[target.*]`) or as a forward (`"quinn/…"`, `"quinn?/…"`), and `Client::default()` in a file that names `web_transport_quinn`; it passes the committed quinn feature set, the same feature name on another crate, `Client::default()` in a file that never names the crate, a mention in a comment or string, and the real tree; a malformed `banned-calls` pattern is a policy error | M0 |
+| CT-WS-50 | Generic-host run records (INV-WS-54; `ct_ws_50_generic_host_records`). **PRESERVE:** the card fixture is unchanged and valid; a metal x86_64 generic-host record and a virtual EC2 record with `virtualized-host` and `crash-consistency-only` are valid. **DENY:** a generic-host record missing `host_class`, `virtualization` or `write_cache`; an unregistered host class; a virtual record without `virtualized-host`; an instance record without `crash-consistency-only`; a generic-host record naming a card; a card record carrying `host_class`. The schema's `level`, `dev_limitations` and target enums equal the code's vocabularies (`schema_file_matches_types`) | M0 (D35) |
+| CT-WS-51 | Evidence classes never cross (INV-WS-54; `ct_ws_51_generic_levels_never_satisfy_card_rows`). **PRESERVE:** a generic-host record satisfies a generic-host CT; a two-host `multi-host` record satisfies `multi-host` and `generic-host`; the card fixture still satisfies `real-card`. **DENY:** a generic record never satisfies `real-card` or `multi-card`; a card record never satisfies `generic-host`; `multi-host` on one host fails | M0 (D35) |
+| CT-WS-52 | Build record profile and triple (INV-WS-55; `ct_ws_52_deployment_profile_and_triple`). **PRESERVE:** the existing card fixture (no profile) and each allowed (profile, triple) pair; an absent profile is not serialised. **DENY:** a `bluefield` (explicit or absent) card record for x86_64; an unknown profile; a profile on a `ws` record. The dist graph audit both ways is D35 item 2 | M0 (D35) |
 ## 11 Related seams
 
 | Seam | Relationship | Shared types and rules |
@@ -1871,3 +1942,4 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 0.11 | 1 November 2026 | No OS trust store and no disabled verification (lane nv-stx, WP-M0-02; the #143 retro-gate finding, security MED and LOW, XO audit wf_3d547d43-17b). 0.9 banned `rustls-platform-verifier` by name, but the pinned web-transport-quinn 0.13.2 and quinn 0.11.12 reach the OS store, or switch verification off, without naming it: `ClientBuilder::with_system_roots` (`rustls_native_certs::load_native_certs`), `impl Default for Client` (which calls it), `ClientBuilder::dangerous().with_no_certificate_verification()` (found in this pass), and quinn's `ClientConfig::with_platform_verifier`/`try_with_platform_verifier`; and `check-deps` missed a first-party `quinn` `platform-verifier` feature. New INV-WS-53 and CT-WS-49 [PROPOSED]: five `clippy.toml` bans (measured on a scratch crate: five findings, none for `with_server_certificate_hashes`, none with the 0.10 file); `rustls-native-certs` banned-direct; `[first-party] banned-features` (quinn and quinn-proto `platform-verifier`); `[first-party] banned-calls` for `Client::default()`, because clippy cannot name a trait-impl method (measured: "does not refer to a reachable function"). No first-party caller exists, and CP-020 is clippy-clean with and without its features. Also OD-WS-09 closed: the production console on x86_64 Linux `mgmt-host` by operator decision, 1 November 2026 (D29 (4)), against the default; the verifier at the default (aarch64 on admitted BlueField); §3.15 platform row, §11 SEAM-23 row. §3.11 `clippy.toml` row, §3.14 `rustls-platform-verifier` row and new `rustls-native-certs` row, §3.21 `check-deps` row. No [ARCH] statement changed; MVP §22 L1592 ("all server services on Arm") is the architecture text D29 (4) overrides for the console, and editing it is the operator's call |
 | 0.12 | 1 November 2026 | WP-M0-03 Gate A inputs (lane nv-stx2; nv-stx owner review). **OD-WS-17 closed in draft at (a)**: five classes, `HarnessFailure` and `NoData` reported separately with the same NO DATA weight and publication rules; the code already enforced (a) (the `Outcome` enum and `is_no_data_weight()`, the run-record schema, `evidence validate`, `publish`), and a test now pins it (`od_ws_17_harness_failure_is_reported_separately_with_no_data_weight`, falsified by dropping `HarnessFailure` from the weight). The co-decider SEAM-17 is corrected in the same change (SEAM-17 0.5, §3.18.5 counted `HarnessFailure` as COV *failed*, OD-WS-17's rejected option (c)). **OD-WS-10** (closed in draft at 0.7) records the XO's standing-order note. No ID added; no [ARCH] statement changed |
 | 0.13 | 1 November 2026 | `nv-stx-plugin` may link `nv-stx-errors` (lane nv-stx4, WP-D1-06 task 8; XO ruling (a); owner review lane nv-stx; follows 0.11 #224 and 0.12 #236). The §3.6 linkage row of the workstation PDK tools gives `nv-stx-plugin` the `errors` edge, as `nv-stxctl` already has, so its non-run commands exit through `nv_stx_errors::map::cli::exit_code` (SEAM-20 §3.26) and a self-verify refusal takes its DEP code's registered kind from the SEAM-20 registry rather than a hand-picked exit. `schemas/workspace/layers.toml` `[artifacts]` follows. `nv-stx-pdk-mcp` is unchanged; no INV, CT or OD changed; no [ARCH] statement changed |
+| 0.14 | 2 November 2026 | D35 contract PR (a) (lane nv-stx; operator directive D35, XO decisions D35.1, D35.3, D35.4, D35.5; D35.2 pending). **Why:** a second deployment profile, `generic-host` (MVP §24 L1766-L1781, SEAM-19 §3.28), makes x86_64 a server product target and needs its own evidence class. **New §3.22:** `card` means a node in either profile; server targets per profile; no NVIDIA code in generic artifacts; the D35 item 2 build rules (named `generic` feature set, per-profile dist graph audit both ways, class/profile/triple/feature agreement, x86_64 build-id/RELRO/glibc/toolchain/builder/SBOM, sandbox CTs on both kernels, `deployment_profile` written for generic builds only, failing closed at packaging until both step-4 verifiers accept it); the evidence rules, **implemented here**: run-record `level` `generic-host`/`multi-host`, `target.host_class`/`instance_type`/`virtualization`/`write_cache`, four limitations, the `evidence validate` rules and `satisfies()` keeping the classes apart (R-A), and the build record's optional `deployment_profile` with its (profile, triple) rule. Markers on §3.2, §3.15, §3.16 `artifact_class`, the §3.20 qualification `level` row and INV-WS-32. **Added:** INV-WS-54, INV-WS-55, CT-WS-50, CT-WS-51, CT-WS-52. **Code and schemas:** `nv-stx-testkit` `evidence.rs` and `build_record.rs`, `run-record.v1` and `build-record.v1` (additive, v1), and the `xtask dist` record literal (writes no profile). No existing record changes meaning, and no BlueField rule is relaxed. The D35 item 2 build rules are not implemented yet |

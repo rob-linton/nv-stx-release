@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-09 / data-transport / TR |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-data-transport/SKILL.md` |
@@ -971,6 +971,69 @@ Enforcement points carry `// SEAM-09 INV-TR-NN: <reason>` comments. The `test-si
 tests may simulate the native transfer contract; only real devices qualify DMA access, fencing and cancellation
 (MKT §9 L440, §11 L553). [ARCH]
 
+### 3.19 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). SEAM-19 §3.28 defines the profiles, the host classes and when "a BlueField
+exists"; this subsection does not redefine them. It lists how each BlueField-only statement of this seam reads in
+`generic-host`, and it defines the `generic` transport profile. Every `bluefield` rule stays as written: the
+generic profile adds rules and never relaxes one.
+
+- **Status** [ARCH] (MVP §24 L1780). A `generic-host` node is not deployable, and records no generic-host evidence,
+  until D35 item 2 lands (SEAM-19 §3.28). Until the operator decides D35.2, `generic-host` is for development and
+  test only (MVP §24 L1776).
+- **No NVIDIA transport on a generic host** [ARCH] (MVP §24 L1775; SEAM-19 INV-DEP-58). A `generic-host` artifact
+  contains no CP-015, no NVIDIA shim and no DOCA library, on either architecture. So no NIXL, DOCA RDMA or cuObject
+  implementation is registered there. A ConnectX NIC on a plain host does not change this.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| "Same-DPU" local IPC: §1 item 1, §3.1 TL-01/TL-02 and the "colocated" row, §3.2 `LocalIpc` comment and "Local IPC" row, §3.3 step 2, §3.13 heading, INV-TR-09, CT-TR-49, the OD-TR-10 exception list | As written | "Same DPU" means "same node": Unix-domain IPC between processes on one host (MVP §12 L934 says "a local `nv-stx-storage` instance"). It is chosen only when the scheduler chose a same-node worker, never as a fallback (INV-TR-09 unchanged). §3.13's mechanism, sockets, binding and window header apply unchanged [ARCH] (MVP §24 L1773) |
+| Remote RDMA for TL-01..TL-04: §3.1 "NIXL RDMA" preferred transport, §3.2 "NIXL first" row, §3.14 | As written | No RDMA provider is registered. TL-01..TL-04 use the §3.15 relay as the declared path of the `generic` profile (below) [ARCH] (MVP §24 L1773) |
+| cuObject: §3.1 TL-05, §3.2 "cuObject" row, §3.12 | As written | No cuObject server exists. TL-05 is not offered, and clients use HTTPS only (`ClientHttps`) [ARCH] (MVP §24 L1773) |
+| §3.1 TL-07 and TL-08 (cuObject, NIXL or native helper; CP-015 context-cache transfers) | As written | Not offered. A later profile may name an explicit portable path [PROPOSED] |
+| §3.2 "Development vs production" row (MVP §3 L224-L225) and "Separate transport planes" row (MVP §1 L46) | As written | lb and storage run as separate processes on the host CPU (SEAM-19 §3.28.1). Payload moves over local IPC and the TCP/mTLS relay, never RDMA. TCP/TLS still carries S3 and control [ARCH] (MVP §24 L1773) |
+| §3.2 profile table | As written | `accelerated-strict` and `accelerated-compat` expected RDMA, so they behave as written: strict rejects every remote leg, and compat reports every relay leg as degraded. `development-local` and `compat-only` apply as written. The baseline is `generic` (below) |
+| §3.3 step 4, which names `RdmaNixl`, `RdmaDoca` and `CuObjectDirect` | As written | Never reached: with no RDMA provider registered, RDMA is unavailable at step 3. Making step 4 take the registered provider's kind is OD-TR-20 |
+| "Degraded" relay: §3.3 step 6, §3.15 lead paragraph, §3.17 `nvstx_transport_degraded_total` and `nvstx_lb_transport_fallback_total`, INV-TR-08 | As written: every relay stream counts as degraded | Under `generic` the relay is the declared path, not a fallback, and is not counted as degraded (below). Under `accelerated-compat` and `compat-only` it still is |
+| §3.14 "No silent TCP fallback for inter-DPU bulk" and "Member enters HAProxy rotation only after required RDMA reachability is validated" | As written | No inter-DPU bulk exists. Under `generic` no RDMA reachability is required, so rotation waits only for the other readiness checks (SEAM-11 §3.9) |
+| §3.8 exposure modes; OD-TR-06 and OD-TR-07 (BF3/BF4 exposure and fabric protection) | As written | No remote memory is exposed. The relay's protection is `TlsStream`, and `allowed_protection` is checked as written |
+| §3.16 native, remote and RDMA-compatible plugin processing profiles, "qualified on supported BF3/BF4 deployments" | As written | Only the RDMA-transparent and brokered streaming forms apply, with no native device operation. No RDMA-compatible plugin profile is qualified on a generic host [PROPOSED] |
+| §3.18 crate layout: CP-015 modules `nixl`, `doca_rdma`, `cuobject`, `native_mem` | As written | CP-015 is absent. `nv-stx-transport` (typed buffers, local IPC, relay, permit matching, segmentation) carries no NVIDIA dependency and is in both profiles' artifacts |
+| §8 budgets naming BF3/BF4 cores, BF4 DRAM, embedded DPUs or cuObject server memory | As written | Measured per host class (SEAM-19 §3.28.1). A generic figure never stands in for a BlueField figure |
+| §9 stage table and fsp01 capability table; INV-TR-20 ("NIXL API success is not proof of RDMA") | As written; card rows unchanged | A generic-host transport result (local IPC, or the relay between EC2 hosts) is generic-host evidence only. It never satisfies an RDMA, cuObject, multi-card or BlueField row, and those rows stay open [ARCH] (MVP §24 L1777, L1779; SEAM-19 INV-DEP-61) |
+
+**Transport profile `generic`** [PROPOSED, D35 item 2]. It is defined here, not as a §3.2 row, until its code
+exists.
+
+| Profile id | Remote internal bulk (TL-01..TL-04) | Accelerated client (TL-05) | Fallback |
+|---|---|---|---|
+| `generic` | The §3.15 encrypted TCP/mTLS relay as the declared baseline, reported `CompatTlsTcp` with protection `TlsStream` and `accelerated = false`; never advertised as RDMA or zero-copy (INV-TR-42). Local IPC only where the scheduler chose a same-node worker (§3.3 step 2), never as a fallback (INV-TR-09) | None: client HTTPS only (`ClientHttps`) | None: the relay is the profile's own path, not a fallback |
+
+- **Basis** [ARCH] (MVP §24 L1773): in `generic-host`, remote internal bulk uses the encrypted TCP/mTLS relay and
+  clients use HTTPS.
+- **"Degraded" only where RDMA was expected** [PROPOSED]. "Degraded" and the degraded-transport metrics (§3.3
+  step 6, §3.15, §3.17) apply only under a profile that expected RDMA (`accelerated-*`). A `generic` relay leg is
+  counted in neither `nvstx_transport_degraded_total` nor `nvstx_lb_transport_fallback_total`. It stays visible
+  through actual-path reporting (§3.17, INV-TR-20): kind `CompatTlsTcp`, protection `TlsStream`, copies counted
+  (INV-TR-42).
+- **INV-TR-08 is unchanged.** It forbids a silent fallback from an RDMA path. `generic` is an explicitly configured
+  profile whose declared path is the relay, so a `generic` relay leg is neither silent nor a fallback.
+- **Never while an admitted RDMA path exists** [ARCH] (MVP §12 L942). Remote internal bulk must not bypass an
+  available, admitted RDMA path. Where one exists for a TL-01..TL-04 leg, a `generic` request is refused with
+  `ProfileBypassesRdma` (`crates/nv-stx-transport/src/profile.rs`) and never substituted, exactly as for
+  `compat-only` (§3.2).
+- **Hard precondition: OD-TR-19 first** [PROPOSED] (XO ruling R-J). `generic` ships only after the OD-TR-19
+  configuration-time refusal exists in SEAM-17/PCFG. Until then no configuration may name `generic`. The
+  per-request refusal stays as defence in depth.
+- **Where it is offered** [PROPOSED]: on `generic-host` nodes only. On `bluefield` nodes the four §3.2 profiles
+  apply unchanged, and `compat-only` already covers a leg with no admitted RDMA path.
+- **Relay rules unchanged.** The §3.15 gate (SEAM-08 feature bit 4 `transport.tcp-compat`), binding, namespace
+  scope, window header v1, window credits and permit matching apply as written (INV-TR-10, INV-TR-12, INV-TR-15).
+  Whether generic sessions negotiate bit 4 by default is SEAM-08's decision; it is not settled here.
+- **Code.** The profile id and its `RemoteBulkPolicy` variant in `crates/nv-stx-transport/src/profile.rs`, and the
+  `schemas/config/transport-profile` entry, are D35 item 2. None of them exists yet.
+
 ## 4 Invariants
 
 | ID | Invariant | Tag |
@@ -983,7 +1046,7 @@ tests may simulate the native transfer contract; only real devices qualify DMA a
 | INV-TR-06 | Hardware exposure matches capability scope: exact-range window or isolated registration; otherwise brokered staging or rejection; no rkey/map that grants another namespace's active memory | [ARCH] (MVP §6 L430; MKT §9 L440, §12 L612) |
 | INV-TR-07 | Bounds are validated before every native call; every remote range lies inside its authorised descriptor; all length/offset arithmetic is checked `u64` | [ARCH] (MVP §4 L294, §8 L582) |
 | INV-TR-08 | No silent fallback: a strict accelerated profile rejects unavailable RDMA; only an explicitly configured compatibility profile may use encrypted TCP/mTLS relay or negotiated client HTTPS, always with a visible degraded metric | [ARCH] (MVP §4 L296, §12 L958; MKT §9 L414; NVI §2 L97) |
-| INV-TR-09 | Local IPC is an explicit transport selected by the scheduler, never a fallback for remote RDMA; same-DPU requests need no NIC hop or loopback RDMA | [ARCH] (MVP §4 L296, §12 L934) |
+| INV-TR-09 | Local IPC is an explicit transport selected by the scheduler, never a fallback for remote RDMA; same-DPU requests need no NIC hop or loopback RDMA (in `generic-host`, "same-DPU" means "same node", §3.19) | [ARCH] (MVP §4 L296, §12 L934; MVP §24 L1773) |
 | INV-TR-10 | Local and remote transports preserve identical authorisation, cancellation, completion, checksums, upload framing/signatures/trailers, permits, retention/writer fencing, receipts and publication rules | [ARCH] (MVP §4 L288, L337; §12 L938) |
 | INV-TR-11 | Transfer completion (RDMA or local handoff) means bytes arrived in memory, never durability or validation | [ARCH] (MVP §9 L593, §12 L938) |
 | INV-TR-12 | A relayed upload reaches part success or publication only after an LB permit and the worker's independent full stream match; window count alone never suffices | [ARCH] (MVP §12 L954) |
@@ -1310,6 +1373,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2; `ScopedCapability` in `nv-stx-auth` L2; SEAM-08 references `TransportKind`/`TransportPlan` as SEAM-09 types) | (a) wire schemas for descriptor, `TransportPlan`, `WindowGrant`, `TransportKind`, `FabricProtection` generated into `nv-stx-rpc`, semantic types in `nv-stx-transport`, broker capability as an associated type; (b) move these types to `nv-stx-types` (L0); (c) add same-layer edges transport → auth/identity in SEAM-01 | (a): no layer violation, no new same-layer edge, and TR keeps semantic ownership. SEAM-08 has adopted (a) (SEAM-08 §3.2, §3.9): the wire messages, including later `WindowGrant`s, `StreamEnd` and `PayloadChannelToken`, are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files of its own (its byte formats are in `schemas/formats/`) | M0 with SEAM-01 and SEAM-08 |
 | OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's owner tag") and §3.7 check 9 (peer loaded under the op's tag) make a NIXL write or read succeed only if the exporter's slot tag equals the importer's op tag, i.e. two independently minted tags | (a) tags stay per process; SEAM-10 checks the envelope tag against an expected exporter tag that the importer's broker takes from the authenticated `WindowGrant`/descriptor, and checks the op tag against local regions and the importer-local peer handle (SEAM-10 minor change before the ABI v1 freeze); (b) one tag per stream minted by the window granter with a per-process prefix and adopted by the sender's slot (fails when one source slot is pushed to several receivers, e.g. replica writes); (c) tags derived from shared scope fields (weaker: equal for every slot of one request) | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and still rejects a mismatched import | M0 with SEAM-10, before the ABI v1 freeze |
 | OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942): the per-request refusal `ProfileBypassesRdma` exists, but a profile that can only be refused should not be configurable for such a leg | (a) a configuration-time refusal in SEAM-17/PCFG, with the per-request refusal kept as defence in depth; (b) per-request refusal only; (c) silently serve RDMA under `compat-only` (rejected: it changes the transport the profile names) | (a): the operator learns at configuration time, and no request is ever substituted; reviewed with nv-stx, 1 November 2026. SEAM-17's owner adds the PCFG check | M0 with SEAM-17 |
+| OD-TR-20 | Vendor-neutral RDMA transport (D35 item 4). The `TransportKind` codes 0x02 `RdmaNixl`, 0x03 `RdmaDoca` and 0x04 `CuObjectDirect` name NVIDIA mechanisms, and §3.3 step 4 hard-codes them, so a non-NVIDIA RDMA provider (for example NIXL over libfabric, or a verbs provider) has no kind to report and no selection step (lane nv-stx8's D35 boundary study, items M1 and M2) | (a) append generic `TransportKind` codes and make step 4 select the kind of the registered, admitted `RemoteBulkTransport`; (b) one generic `Rdma` kind, with the backend carried only in the reported `BackendId`; (c) keep the NVIDIA kinds and add a step-4 branch per new vendor | (a): the enum is `#[non_exhaustive]` and its codes are append-only, so the change is additive and 0x02-0x04 keep their meaning in `bluefield`. The new codes are assigned when they are appended, not before. "No provider registered" means RDMA is unavailable, which leads to step 6 or 8. A new provider still pins its backend explicitly and fails closed when the active backend is not the selected one (§3.14) | Before any non-NVIDIA RDMA plugin (D35 item 4) |
 
 ## 13 Change protocol
 
@@ -1492,3 +1556,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-TR-10 closed by operator decision, 31 October 2026 (D13): option (a), cuObject client-facing only and NIXL internal, "cuStorage" means cuObject, and the supporting-protocol exception list is recorded as the M0 resolution (interpretation, MVP §22 L1593 text unchanged; same ruling closes SEAM-10 OD-FFI-14); §9 M0 row moves the mapping from the feasibility list into the frozen contract; §14 trace row added for MVP §22 L1593 and §23 L1682; no ID renumbered; version stays 0.1 (pre-freeze draft) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA/firmware/kernel facts in §3 and the §9 capability table name the D26 pin (DOCA 3.5.0098, firmware 32.50.1002, kernel 6.8.0-1030-bluefield); RDMA loopback runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-13 PR 5 (lane nv-stx8; nv-stx reviewing). §3.12: the segmentation planner's types are completed: `SegmentPlan` and `ServerCall` (a constant-size plan iterated lazily, so nothing is allocated per segment), the meaning of `window` (the server-side buffer window one scatter/gather entry addresses), `SegmentError::InvalidLimits` with the enum `#[non_exhaustive]`, the check order, registration tiling from `descriptor.start` when multi-registration is qualified, and `SegmentLimits::CUOBJECT_SERVER_2_0_0`; all [PROPOSED] inside the [ARCH] planner rules. §3.9 and §3.12 tell the relay window (`window_size`, TL-01..TL-04) from the planner's server buffer `window` (TL-05). CT-TR-08 names the new checks. §3.2 `compat-only` row: the per-request refusal (`ProfileBypassesRdma`, never a substitution) is recorded as reviewed with nv-stx, and new OD-TR-19 asks SEAM-17/PCFG for the configuration-time refusal. `SEAM_VERSION` 0.2 |
+| 0.3 | 2 November 2026 | D35 contract PR (a), lane nv-stx. Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.19 lists how each BlueField-only statement of this seam reads in `generic-host`, and it defines the `generic` transport profile [PROPOSED, D35 item 2]. In that profile the §3.15 TCP/mTLS relay is the declared path: it is reported `CompatTlsTcp`/`TlsStream` and is not counted as degraded. Local IPC is used only for a same-node worker, and clients use HTTPS only. `generic` is refused where an admitted RDMA path exists, and it ships only after the OD-TR-19 configuration-time refusal exists (XO ruling R-J). INV-TR-09 gains a same-line marker: in `generic-host`, "same-DPU" means "same node". One ID is added: OD-TR-20, on vendor-neutral RDMA transport kinds and a provider-driven selection step 4. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The rules tagged D35 item 2 are not implemented yet; the `SEAM_VERSION` constant and the catalogue are stamped by the lead |

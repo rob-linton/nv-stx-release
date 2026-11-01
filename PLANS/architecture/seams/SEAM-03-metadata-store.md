@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -1701,6 +1701,34 @@ Buckets [PROPOSED] (SEAM-02 §3.15 bucket lifecycle `Active` → `Deleting` → 
 | Placement-catalog entries outside protected execution expose only opaque identifiers, physical placement and approved operational information; the confidential namespace authority maps opaque allocation handles to objects. The infrastructure-domain families of §3.4.5 already hold no object names, so they need no change. | [ARCH] (CONF §1.2 L56; §5.3 L212); [PROPOSED] observation |
 | Confidential milestones: C3 implements protected scratch/WAL/database I/O and scoped export/recovery; C4 integrates object heads, ACLs, legal holds, retention, key policy and delete intent into one authenticated history. | [ARCH] (CONF §14 C3 L555; C4 L565) |
 
+### 3.26 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). SEAM-19 §3.28 defines the profiles, the host classes and when "a BlueField exists";
+this subsection does not redefine them. It lists each BlueField-only statement of this seam and how it reads in each
+profile. Every statement not listed applies to both profiles unchanged, and nothing here relaxes a `bluefield` rule.
+
+- [ARCH] (MVP §24 L1776) Until the operator decides D35.2, `generic-host` is for development and test only: no
+  production device admission, no production key release, and only the development KMS.
+- [ARCH] (MVP §24 L1780) A `generic-host` node is not deployable, and records no generic-host evidence, until the
+  rules SEAM-19 §3.28 tags "D35 item 2" are implemented.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §3.1 "TiKV/PD run only on approved BlueField DPUs" (MVP §1 L10; §3 L82, L168); §2 PD row "three members on approved DPUs" | Unchanged | TiKV/PD members and CP-019 run on the generic host itself, as separate processes on its CPU [ARCH] (MVP §24 L1773; SEAM-19 §3.28.1). Ingress-only nodes still own no metadata members, and the member counts of §3.1 are unchanged |
+| §3.1 "all metadata execution stays on BlueField with no host CPU dependency" (MVP §3 L80; §22 L1606) | Unchanged | All metadata execution stays on the node's own execution domain, the host CPU. There is still no external metadata database and no runtime dependency on another machine [ARCH] (MVP §24 L1773) |
+| §3.1 "Moving LB/storage/metadata roles between approved DPUs ..." and INV-MD-51 | Unchanged | Reads "between nodes of the cluster's one profile"; a node and a cluster run exactly one profile (SEAM-19 §3.28.1, INV-DEP-58) [PROPOSED] |
+| §3.1 "Development cards run the real shared TiKV/PD on the card ... never a host-side database, mock store or VM/emulator" (MVP §3 L222, L230, L254) | Unchanged: card evidence never comes from a host-side database, a mock store, SQLite or a VM | A generic-host development node runs the same real shared TiKV/PD on that host, with explicitly configured single-member groups and separate logical domains. A mock store, SQLite or an emulated TiKV is never integration evidence in either profile. A generic host may itself be a virtual EC2 instance (`virtualized-host`, SEAM-19 §3.28.4); its results are generic-host evidence only and never stand in for card evidence [ARCH] (MVP §24 L1777) |
+| §3.1 member table, "Single-DPU development" | Unchanged | Reads "single-node development" on one generic host. Extra TiKV/PD processes on one host never count as replicas or voters, as on a card (MVP §3 L232) [PROPOSED] |
+| §3.1 "Metadata WAL/SST files live on NVMe, isolated from bulk object writes" (MVP §5 L365) | Unchanged | Applies unchanged. TiKV/PD state lives in `nv-stx-meta/{tikv,pd}/` beside the pool root on the host's own NVMe (SEAM-19 §3.28.1) |
+| TiKV/PD state on EC2 (no `bluefield` counterpart) | Not applicable | Only on NVMe positively classified as instance store, labelled ephemeral; never on EBS or on an unclassified device (SEAM-19 §3.28.4, INV-DEP-60) [ARCH] (MVP §24 L1778). A stop or terminate loses that state, and no generic-host metadata result claims power-loss durability (MVP §24 L1778) |
+| INV-MD-46 | Unchanged | "Off-DPU" reads "off the node's execution domain": mandatory metadata execution never moves off the generic host to an external or separate metadata service, and load is rejected rather than isolation waived. Generic-host integration is generic-host evidence (MVP §24 L1777) and never satisfies a card or multi-card row (SEAM-19 §3.28.5) |
+| §6 "Combined-production DPU or server loss" | Unchanged | Reads "generic-host loss": it removes every role and every TiKV/PD member on that host at once, and the same joint-loss budgets and voter-placement rule apply [PROPOSED] |
+| §8 "TiKV resource gate ... reject load rather than move metadata off-DPU" (MVP §6 L391); §14 row "reject load rather than move off-DPU" | Unchanged | Reject load rather than move metadata off the node's execution domain. The gate is measured per generic host class (SEAM-19 §3.28.1), and the result is generic-host evidence [PROPOSED] |
+| §9 note "CP-019 is built off-card for `aarch64-unknown-linux-gnu`/glibc 2.35; TiKV/PD ARM64 artifacts are taken from PingCAP releases" (PDE §8 L176) | Unchanged | CP-019 is built for the artifact's triple (SEAM-19 §3.28.2). TiKV/PD release artifacts for x86_64 and aarch64 are qualified per host class and OS; which upstream builds fit is qualified in phase 0 [PROPOSED, D35 item 2] |
+| §9 stage rows, fsp01 notes and the real-card and multi-card levels of §10 | Unchanged; BlueField `NOT_AVAILABLE` rows stay open (D35.5) | A generic-host run of a CT-MD is recorded at level `generic-host` or `multi-host` and never ticks a real-card or multi-card row [ARCH] (MVP §24 L1777, L1779; SEAM-19 §3.28.5) |
+| §3.22 metadata-value encryption keys come from the KMS metadata hierarchy | Unchanged | Until D35.2, the only KMS on a generic host is the colocated development KMS (SEAM-19 §3.28.1) [ARCH] (MVP §24 L1776). Without value encryption selected, CP-019 makes no KMS call, as in both profiles |
+
 ## 4 Invariants
 
 | ID | Invariant | Tag |
@@ -1750,7 +1778,7 @@ Buckets [PROPOSED] (SEAM-02 §3.15 bucket lifecycle `Active` → `Deleting` → 
 | INV-MD-43 | Reuse pins are conditional on the record's live generation and conflict with retirement on the RecordDirectory key. | [ARCH] (MVP §10 L750); [PROPOSED] conflict key |
 | INV-MD-44 | Retention/hold state lives beside the version; every destructive path checks it through the same concurrency protocol as retention updates. | [ARCH] (MVP §7 L550) |
 | INV-MD-45 | Locks are per object; identical names in different namespaces never contend. | [ARCH] (MVP §7 L562) |
-| INV-MD-46 | Mandatory metadata execution never moves off-DPU and integration never uses a mock store, SQLite, a VM or host-side metadata; load is rejected rather than isolation waived. | [ARCH] (MVP §6 L391; §3 L230; PDE §2 L25; MKT §17 L767) |
+| INV-MD-46 | Mandatory metadata execution never moves off-DPU and integration never uses a mock store, SQLite, a VM or host-side metadata; load is rejected rather than isolation waived (`bluefield` profile; `generic-host`: §3.26). | [ARCH] (MVP §6 L391; §3 L230; PDE §2 L25; MKT §17 L767) |
 | INV-MD-47 | Per-namespace work and database background pressure are bounded; quorum, audit and repair reserves are protected. | [ARCH] (MVP §6 L391, L460) |
 | INV-MD-48 | Infrastructure and namespace writes are never assumed atomic together. | [ARCH] (FUTURE-AI-DATA-CENTER-PLAN §6 L91) |
 | INV-MD-49 | The kernel does not duplicate TiKV/query logic. | [ARCH] (MVP §20 L1440; CPD §4 L159) |
@@ -1857,7 +1885,7 @@ Error codes [PROPOSED]: meanings are this seam's; `ErrorKind` and `RetryClass` a
 |---|---|---|
 | Indexed LIST page of 1,000 results and selective indexed query | Provisional p99 < 100 ms on the NVMe metadata profile at declared concurrency; cold-cache and restricted-ACL cases reported separately | [ARCH] (MVP §18 L1264) |
 | Namespace qualification scale | ≥ 10 million real object records with hot/deep prefixes and mixed ACL visibility | [ARCH] (MVP §18 L1248) |
-| TiKV resource gate | Measure fixed deployment cost, incremental records/traffic and compaction/recovery load at admitted concurrency; reject load rather than move metadata off-DPU | [ARCH] (MVP §6 L391) |
+| TiKV resource gate | Measure fixed deployment cost, incremental records/traffic and compaction/recovery load at admitted concurrency; reject load rather than move metadata off-DPU (`bluefield` profile; `generic-host`: §3.26) | [ARCH] (MVP §6 L391) |
 | TiKV production sizing warning | Upstream guidance warns below 8 cores or 32 GiB; the B3220 dev card has 16 cores and 32 GB shared with the whole stack | [ARCH] (CHECK External Anchor L228); card facts brief §6 |
 | Per-I/O cost | No TiKV mutation, network message or contended global counter per I/O | [ARCH] (MVP §16 L1137) |
 | GET routing | No second TiKV lookup solely for routing | [ARCH] (MVP §12 L884) |
@@ -2045,7 +2073,7 @@ When this seam changes, the following change together in one commit or pull requ
 | TiKV transactional KV with PD, no TiDB/TiFlash; shared deployment; no per-namespace DB/PD | MVP §6 L385 |
 | Scope from verified authority; central key codec; bounds; reject cross-namespace; broker-only requests; keyspaces are partitioning | MVP §6 L387 |
 | Shared media encryption is infrastructure only | MVP §6 L389 |
-| Resource and isolation gate; reject load rather than move off-DPU | MVP §6 L391-L393 |
+| Resource and isolation gate; reject load rather than move off-DPU (`bluefield` profile; `generic-host`: §3.26) | MVP §6 L391-L393 |
 | Pin client/TiKV/PD in M0; M1 and M3 qualification | MVP §6 L395 |
 | TiKV TCP/gRPC exception | MVP §6 L397 |
 | MVCC GC coordination owned by CP-019; protocol rules; metrics | MVP §6 L401-L407; CHECK H1 L54-L58 |
@@ -2184,3 +2212,4 @@ When this seam changes, the following change together in one commit or pull requ
   Implemented in `nv-stx-metadata::outbox` (`Frontier`, the §3.6.6 `EventClass` registry, `check_batch`, `start`); CT-MD-65's unit half (invalidation stream) is covered. No family tag, key byte, error code or ID is added or renumbered |
 - 0.4 | 1 November 2026 | OD-MD-25 closed at its recommended default (a) (lane nv-stx, WP-M0-18, the closing WP the schedule names, with the WP-M0-07 DM types; the XO's order; agreed by this seam's owner lane nv-stx5 on #220). SEAM-02 0.7 §3.13b declares `PolicyGuardKey` and `PolicyGuardSet` with their DM-CBE form in `nv-stx-types`; SEAM-14 0.4 keeps their semantics and `nv-stx-auth::guard` re-exports them. §3.8's `Guard::PolicyGuards` names `nv_stx_types::PolicyGuardSet`; `nv-stx-metadata` gains no edge. The row keeps its default text. No family tag, key byte, error code or ID is added or renumbered |
 - 0.5 | 2 November 2026 | WP-M0-11 task 7, LB adapter types (lane nv-stx5; owner rulings of 1 November 2026 by lane nv-stx on the four §3.16 gaps; [PROPOSED]). §3.16 gains "LB adapter types v1": `LbVerifiedContext` (endpoint, endpoint generation, `NamespaceScope`, principal, `CredentialRef`, the CP-018 decision's `policy_generation` and `guards`; no decision ID, no tenant field); `ReadPlanToken` as SEAM-02 `token_kind` 8 (SEAM-02 0.8) sealed by CP-019 like kind 1, with payload v1 byte rules (bucket equal to the envelope's, length-prefixed exact key, generation, optional range, page count and cursor; ≤ 2,048 bytes); the `PageWindow` checks (window against the plan's page count, generation still resolving, expiry never extended); `LayoutTag` (1..=64 bytes, versioned by byte 0, no authority); `PageSummary` ≤ 4 candidates. The `ResolveRead` `ctx` comment is reworded, the acceptance rule compares every guard pair (SEAM-14 §3.11 step 3), §3.10 `sub_kind` points kind 8 at §3.16, and the version release row fixes `ReleaseState`'s proto3 encoding (0 and > 6 refused). Implemented in `nv-stx-metadata::lb_adapter` and `::read_plan`, with `nv_stx_types::processing::ReleaseState` (SEAM-16 OD-EXT-02 (a), not closed). No family tag, key byte, error code or ID is added or renumbered |
+- 0.6 | 2 November 2026 | D35 contract PR (a), by lane nv-stx (numbered after #254's 0.5). Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only. New §3.26 lists this seam's BlueField-only statements and how each reads in `generic-host`: TiKV/PD and CP-019 run on the generic host itself, "off-DPU" reads "off the node's execution domain", the rules against host-side metadata, a mock store, SQLite or a VM still hold for card evidence, generic-host integration is generic-host evidence only, and on EC2 TiKV/PD state lives only on classified instance store, never on EBS. INV-MD-46, the §8 TiKV resource-gate row and its §14 source-trace row carry the marker "`bluefield` profile; `generic-host`: §3.26". No ID, family tag, key byte or error code is added or renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (per-host-class TiKV/PD artifacts and the profile rules they depend on) are not implemented yet |

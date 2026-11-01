@@ -1,6 +1,6 @@
 <!--
 x-nv-stx-seam: SEAM-09
-x-nv-stx-seam-version: 0.2
+x-nv-stx-seam-version: 0.3
 -->
 # Window header v1
 

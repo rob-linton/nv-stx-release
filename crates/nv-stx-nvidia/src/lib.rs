@@ -10,7 +10,7 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-10-native-ffi.md`).
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.4";
 
 // SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml).
 #[allow(unsafe_code)]

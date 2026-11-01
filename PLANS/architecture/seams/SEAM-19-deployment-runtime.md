@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -101,7 +101,7 @@ The repository has no Rust code yet; every path below is a contract for code to 
 | `workstation` | Developer or build machine, any supported architecture | PDK console backend, CLI/MCP, builds; never a product runtime | [ARCH] (PDE §1 L13; MVP §3 L240) |
 | `network-services-node` | A network-services node explicitly fitted with an operator-accessible BlueField | none until its bill of materials is established and qualified; then at most the `embedded-ingress` role set | [ARCH] conditional option (MVP §19 L1388, L1392) |
 
-Forbidden runtime locations for every nv-stx server process (lb, storage, KMS, agent, verifier, providers,
+Forbidden runtime locations (`bluefield` profile; the `generic-host` profile is §3.28) for every nv-stx server process (lb, storage, KMS, agent, verifier, providers,
 workers, TiKV/PD; the console backend on `mgmt-host` is the only off-card nv-stx service, as a permitted
 integration endpoint) [ARCH]: x86 host processes, host-mounted filesystems, external metadata databases and
 external orchestration clusters (MVP §3 L80; MVP §22 L1592, L1606); the host Vera CPU and switch management CPUs
@@ -118,7 +118,7 @@ notification destinations are permitted external endpoints; no external workflow
 GPU, Kubernetes cluster or undisclosed host helper is ever a mandatory runtime [ARCH] (CPD §1 L59;
 FUTURE-AI-DATA-CENTER-PLAN §3 L45). A server-side component that does not fit a qualified BlueField needs an
 explicit architecture decision, and every new server-side process needs an explicit row in §3.2, a card class, a
-preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45).
+preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45). The `generic-host` deployment profile is such an architecture decision (D35.1; MVP §24 L1766-L1781; §3.28).
 
 ### 3.2 Process catalogue
 
@@ -2035,7 +2035,7 @@ inconclusive rule are [ARCH] MVP §3 L202, L208; PDE §8 L171; COV §3 L87):
 | Metrics | Throughput and p50/p99 latency of the workload; card power and temperature where a sensor exists; the §3.23 core counters |
 | Statistic | Report mean difference enabled-empty minus absent with a 95 % confidence interval; the 1 % target is met only if the whole interval is within ±1 %; if the interval half-width exceeds 1 %, the result is `inconclusive`, never `passed` |
 | Guards | Thermal run control is throttle-only: a run pulls back (stops or reduces, waits, continues) on a throttle signal, never on a temperature threshold, and temperatures are recorded, not used as abort limits (operator decision, 1 November 2026 (D25)). Every run has a `card-guard` heartbeat timeout covering the whole run and keeps the non-thermal aborts (NVMe loss or reset, mlx5 fatal, card unreachable, memory pressure, free-space floors); aborted runs are reported as `NO DATA`, not failures (MVP §18 L1284); a run with a throttle signal carries the `throttled` label and is excluded from footprint statistics |
-| Evidence | Results bind to the BOM digest, preset id, core artifact digest and measurement tool versions, and are registered through `S/qualification-manifests`; VM or host-unit timings never qualify (MKT §17 L771) |
+| Evidence | Results bind to the BOM digest, preset id, core artifact digest and measurement tool versions, and are registered through `S/qualification-manifests`; VM or host-unit timings never qualify (MKT §17 L771); a `generic-host` footprint is generic-host evidence only, never a BlueField footprint (§3.28, INV-DEP-61) |
 
 ### 3.24 KMS card, verifier and console deployment
 
@@ -2168,6 +2168,112 @@ pub struct BomLimits {
 | The exact Rust SDK/ABI, OS dependency versions, BSP support, resource ceilings and performance thresholds are selected in M0 (P0) against maintained releases and actual hardware; until then every BOM is `status = proposed` | [ARCH] (MKT §17 L776; MVP §1 L50) |
 | `BomLimits` is information only (INV-DEP-54). No BOM, preset or configuration value starts, gates or aborts a run on a temperature, and the earlier field names `limits.thermal_abort_c` and `limits.nvme_abort_c` are retired before first use. Thermal run control is the §3.23 Guards rule. A run pulls back (stops or reduces, waits, continues) only on a throttle signal: CPU `scaling_cur_freq` below `scaling_max_freq` under load; any `cooling_device*/cur_state` > 0; kernel or mlx5 thermal or throttle messages; on the boot NVMe, new thermal-management transition counts, T2 temperature time increasing (above its measured pre-window idle rate plus a stated margin when the window measured one, operator decision, 1 November 2026 (D31)), or T1 time rising above the idle baseline. The boot NVMe's warning composite temperature time is a temperature counter, not a throttle signal: the guard records it in every run and it never pulls a run back. Its critical composite temperature time is drive protection, not a throttle signal: any growth aborts the run in every `on_throttle` mode (operator decision, 1 November 2026 (D32), correcting D25) [PROPOSED; SEAM-19 0.8]. The boot NVMe's `critical_warning` drive-failure bits are drive protection too: every bit other than bit 1 (bit 0, available spare below threshold; bit 2, reliability degraded; bit 3, media read-only; bit 4, volatile memory backup failed; bit 5, persistent memory region read-only; any reserved bit, as `nvme-critical-warning-unknown-bit`), at the baseline sample or later, aborts the run in every `on_throttle` mode, before every other rule. Its bit 1 (over-temperature) was a temperature reading recorded only (XO decision from standing orders, 1 November 2026 (D33)) [PROPOSED; SEAM-19 0.10]; since 0.12 it is a throttle signal on the boot SSD only (operator decision, 1 November 2026 (D34): "Yes, boot SSD only"): trigger `nvme-critical-warning-over-temperature`, `stop` pulls the run back and `label` labels it, after the drive-failure abort and before the counter rules, and a run never starts while it is set (`StartFailed`, both modes). The guard keeps recording the field in every run. A window resumes at run granularity: `nv-stx-scenarios run-set` does not stop on a bit-1 pull-back or refusal; it samples the field read-only every 10 s for at most 600 s, retries that item once when bit 1 reads clear, and stops as for any other reason if it does not clear or the retry ends on bit 1 again; the waits and their samples are in the set's result. Every other temperature reading stays record-only, and T1/T2 thermal-management time stays a throttle signal (XO ruling on D34: no SIGSTOP) [PROPOSED; SEAM-19 0.12]. Every run keeps its `card-guard` heartbeat timeout and the non-thermal aborts, and there is no run-length cap; temperatures are recorded in every run record. The guard fails closed on its sources: an unreadable kernel log, pressure or boot-NVMe smart-log at the start aborts the run before the workload starts (`source-unreadable`), a source readable at the start and unsampled for more than 2 s aborts it (`source-stale`), and the runner never classifies a run as `Pass` unless the guard result shows every required source (`kernel-log`, `nvme-smart-log`, `pressure`, `devlink`, `units`) readable, because a run without a source ran without that source's rules [PROPOSED; SEAM-19 0.13] | Operator decision, 1 November 2026 (D25, superseding D2 and D3's abort); `BomLimits` shape [PROPOSED] (#93's BOM: `"abort": null`, `published`) |
 
+### 3.28 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile beside BlueField, never a replacement (MVP §24
+L1766-L1781). This is the "explicit architecture decision" §3.1 requires for a server component off a qualified
+BlueField. This subsection is the one place the profiles, host classes and their rules are defined; every other
+seam's "Deployment profiles (D35)" subsection cites it. Mechanisms are [PROPOSED].
+
+**Status [ARCH] (MVP §24 L1780):** a `generic-host` node is not deployable, and records no generic-host evidence,
+until the rules tagged "D35 item 2" below are implemented: the profile-aware artifact and verifier rules, the
+install-time host-class match, the host guard, and SEAM-01's named feature set and graph audit. No DEV-0 exit row
+involving data at rest is graded on a generic host before the software CP-011 provider exists (SEAM-16 §3.32,
+D35 item 3).
+
+#### 3.28.1 Profiles and host classes
+
+| Profile | Host classes | Execution domain | Data storage | Payload transport | Artifacts |
+|---|---|---|---|---|---|
+| `bluefield` | The §3.1 card classes | DPU Arm (INV-DEP-39) | DPU-owned or DPU-accessible (SEAM-04 `dpu-pcie`, `dpu-hba`; development: `host-exported`, D24) | SEAM-09 profiles with RDMA and cuObject | `aarch64-unknown-linux-gnu`; may contain the `[native-providers]` crates per its feature set |
+| `generic-host` | `generic-x86_64-nvme`, `generic-aarch64-nvme` | The host CPU (SEAM-11 OD-TOP-26) | NVMe on the host's own PCIe, owned by nv-stx (SEAM-04 OD-PF-23); on EC2, instance store only, labelled ephemeral (§3.28.4) | SEAM-09 `generic`: local IPC, the TCP/mTLS relay, client HTTPS | `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`; never an `nv-stx-nvidia*` crate, CP-015, the NVIDIA shim or a DOCA dependency; CP-010..CP-012 only without their DOCA engine feature |
+
+- **A BlueField exists** [ARCH] (MVP §24 L1775) when a qualified BlueField DPU is enrolled as the node's execution
+  domain. A ConnectX or other NIC on a plain host, with or without DOCA installed, is **not** a BlueField. That host
+  is `generic-host`, and it gets no CP-015, no DOCA engine and no SEAM-26 NVIDIA adapter.
+- **One profile per node and per cluster** [PROPOSED]:
+  - A node runs exactly one profile (INV-DEP-58).
+  - A cluster's nodes all run one profile. No rule here admits a mixed-profile cluster, and one would need its own
+    qualification.
+- **Roles and processes.** On a `generic-host` node, the process catalogue (§3.2), accounts (§3.4), units and slices
+  (§3.5), helper (§3.6), supervisor channel (§3.7), presets (§3.8), filesystem layout (§3.9), configuration (§3.10)
+  and the rest of §3 apply unchanged, reading "card" as "node".
+  - TiKV/PD state lives in `nv-stx-meta/{tikv,pd}/` beside the pool root on the host's own NVMe, as in §3.26.
+  - The console stays on `mgmt-host` (§3.1).
+  - Until D35.2 is decided, `nv-stx-verifier` and `nv-stx-kms` run on a generic host only as development processes:
+    the verifier for `DevelopmentNone` admission (SEAM-13 OD-ID-26), and the KMS as `kms-custody-colocated-dev`
+    (SEAM-22 §3.25) (MVP §24 L1776).
+  - The §3.1 forbidden runtime locations stay in force for `bluefield`. In particular, an x86 server that hosts a
+    BlueField never runs an nv-stx process in the `bluefield` profile.
+
+#### 3.28.2 Artifacts and the install-time host-class match [PROPOSED, D35 item 2]
+
+- **Profile and triple** (§3.14 manifest `target`; SEAM-01 §3.22 `deployment_profile`). The manifest names both. The
+  allowed pairs are:
+  - (`bluefield`, `aarch64-unknown-linux-gnu`);
+  - (`generic-host`, `aarch64-unknown-linux-gnu`);
+  - (`generic-host`, `x86_64-unknown-linux-gnu`).
+
+  Any other pair is `DEP_TARGET_MISMATCH` at step 5.
+- **Host-class match at step 5, in both directions.** Step 5 compares the pair with the node's `PlatformFacts` host
+  class:
+  - a `bluefield` artifact on a generic node is refused;
+  - a `generic-host` artifact on a BlueField node is refused;
+  - an artifact of the node's own profile and triple installs.
+
+  The refusal code is `DEP_TARGET_MISMATCH`, and nothing is staged.
+- **The step 9 ELF checks are keyed by the manifest triple** (R-C):
+  - `aarch64`: `e_machine` 183 and `PT_INTERP` `/lib/ld-linux-aarch64.so.1`, as today;
+  - `x86_64`: `e_machine` 62 and `PT_INTERP` `/lib64/ld-linux-x86-64.so.2`.
+
+  Both verifiers (`nv-stx-package` `verify.rs`/`elf.rs` and the F24 reference `tools/fixture-ref/nvx.py`) change
+  together. The manifest check that today accepts only `aarch64-unknown-linux-gnu` (`manifest.rs`) is relaxed only
+  in the same change as the host-class match, never before it.
+- **No NVIDIA code in generic artifacts** [ARCH] (MVP §24 L1775). A `generic-host` artifact contains no
+  `nv-stx-nvidia*` crate, no CP-015, no NVIDIA shim and no DOCA library on either architecture. CP-010..CP-012 appear
+  only as their portable software providers, without the DOCA engine feature (SEAM-16 OD-EXT-31 (a)). SEAM-01 §3.22's graph audit
+  enforces this at build time. Step 7 refuses a `native-dependency` on DOCA or the shim for a `generic-host`
+  manifest.
+
+#### 3.28.3 Host guard profile [PROPOSED, D35 item 2]
+
+The test-run guard of §3.23 and §3.27 gets a **separate** `host` profile. The card profile does not change:
+- it still requires `kernel-log`, `nvme-smart-log`, `pressure`, `devlink` and `units`;
+- it still aborts on mlx5 `fw_fatal`;
+- it keeps every boot-NVMe rule of D25 and D31-D34 (INV-DEP-59).
+
+The `host` profile:
+- **Guard device.** It is configured by device path (`/dev/nvmeXnY`), never assumed to be `nvme0`, and never by
+  serial number, which must not reach a committed record. It is the data device the run
+  writes to.
+- **Required sources.** `kernel-log`, `nvme-smart-log`, `pressure` and `units`. `devlink` and the mlx5 patterns are
+  absent: on a plain host they guard nothing.
+- **Guard device with no smart-log.** The run may proceed only if the record carries `nvme-smart-log-not-exposed` in
+  its raw results. No NVMe thermal rule then applies, and the run states it.
+- **Unchanged rules.** The 0.13 fail-closed rules (`source-unreadable`, `source-stale`) and the throttle-only rule of
+  D25 apply unchanged to the sources the profile requires. cpufreq and cooling may be `not-exposed`.
+
+#### 3.28.4 EC2 generic-host mapping and evidence protocol [PROPOSED; D35.4]
+
+| Item | Rule |
+|---|---|
+| OS | Ubuntu 22.04 AMIs, whose glibc 2.35 equals the SEAM-01 glibc floor. Amazon Linux 2023 (glibc 2.34) is not used |
+| Instance types | Non-burstable only (never the `t` families). The type is recorded in every run record |
+| Data devices | **Instance-store NVMe only, labelled `ephemeral`** [ARCH] (MVP §24 L1778). A device is classified from its NVMe model string, read at preflight, and **fails closed**: a device not positively classified as instance store is not eligible for a pool or for TiKV/PD state. The exact model strings are qualified in the bed's phase 0 and recorded in the EC2 mapping before first use |
+| EBS | The root filesystem: OS, installed software, configuration, host journal and the development KMS state `/var/lib/nv-stx/dev/kms` (as D28 (a) places it on fsp01's boot SSD). Never a data pool, never TiKV/PD state (INV-DEP-60) |
+| Durability | Power-loss durability is **not** proven on EC2. A kernel crash or instance kill there establishes crash consistency only, and the record carries `crash-consistency-only`. Instance stop or terminate is never a power-pull test (INV-DEP-60) |
+| Evidence retrieval | All run evidence is copied off the instance **before** any stop, because instance-store data is lost on stop. Soak and durability runs are exempt from the idle stop while they run |
+| Run record | `level` `generic-host` or `multi-host`; `target.host_class`, `target.instance_type`, `target.virtualization` (`metal` or `virtual`) and `target.write_cache`; `dev_limitations` `ephemeral-instance-store`, and `virtualized-host` on a virtual instance (SEAM-01 §3.22) |
+| Presets and BOM | `ResourcePreset` and `PlatformBom` gain a host match beside `CardMatch` (OD-DEP-32). Until it exists, a generic preset is a proposal and records host facts in the run record only |
+
+#### 3.28.5 Evidence and stage rows [ARCH] (MVP §24 L1777, L1779)
+
+- Generic-host results form the "generic-host qualification" class (SEAM-01 §3.22). They never satisfy a card,
+  multi-card, BlueField, DPU-owned-disk or RDMA row (INV-DEP-61).
+- A work package re-targeted to generic hosts **adds** a generic-host row. Its card row stays, as a deferred card
+  re-run owed before the BlueField release gate.
+- §9's card rows are unchanged, and BlueField `NOT_AVAILABLE` rows stay open (D35.5, D24).
+
 ## 4 Invariants
 
 | ID | Invariant | Tag |
@@ -2210,15 +2316,15 @@ pub struct BomLimits {
 | INV-DEP-36 | No service account can modify executables, unit files or manifests it runs from | [PROPOSED] |
 | INV-DEP-37 | The core-only package publishes a supervision profile; recovery tooling uses it and never guesses unit names | [ARCH] discover actual unit (ADMIN §9.5 L340); profile [PROPOSED] |
 | INV-DEP-38 | Neither core installation nor any helper action flashes firmware/BFB, reconfigures the NIC or formats a device without an explicit provisioning policy | [ARCH] (MVP §3 L183; NVI §2 NVI-11 L85; MVP §5 L367; PDE §2 L27) |
-| INV-DEP-39 | nv-stx services execute only on the DPU Arm domain, never on a host CPU, Vera host CPU or switch control CPU | [ARCH] (MVP §3 L82; MVP §12 L826; MVP §19 L1388) |
+| INV-DEP-39 | nv-stx services execute only on the DPU Arm domain, never on a host CPU, Vera host CPU or switch control CPU (`bluefield` profile; a `generic-host` node runs them on its own host CPU and never mixes profiles, §3.28, INV-DEP-58) | [ARCH] (MVP §3 L82; MVP §12 L826; MVP §19 L1388; MVP §24 L1775) |
 | INV-DEP-40 | A deployment without key-using features has no `nv-stx-kms` unit or process, and raw-object I/O is unaffected by its absence | [ARCH] (MVP §10 L663; MKT §3 L86; MVP §18 L1342) |
 | INV-DEP-41 | Unknown configuration keys and unknown required manifest fields are rejected | [ARCH] unknown required ⇒ reject (MKT §9 L493); config [PROPOSED] |
 | INV-DEP-42 | Activation is atomic: after any crash the active generation is either the old or the new release, never a mix | [ARCH] (DIST §5 L138); mechanism [PROPOSED] |
 | INV-DEP-43 | The empty core loads no NVIDIA integration provider and performs no autonomous network scan, vendor/Kubernetes/fleet polling or SDK initialization | [ARCH] (ADMIN §9.7 L368; NVI §3 L138) |
 | INV-DEP-44 | Local node management and recovery stay available when any optional adapter or native provider crashes or is removed, without reporting the data service healthy when its hardware/network owner has failed | [ARCH] (ADMIN §1.1 L44; ADMIN §9.7 L368; NVI §3 L138) |
-| INV-DEP-45 | `nv-stx-verifier` runs only on admitted BlueField cards and never decides admission for the card it runs on | [ARCH] (MVP §3 L169, L260, L274; MVP §22 L1592, L1606) |
+| INV-DEP-45 | `nv-stx-verifier` runs only on admitted BlueField cards and never decides admission for the card it runs on (`bluefield` profile; on `generic-host` a verifier runs only for development admission until D35.2, §3.28) | [ARCH] (MVP §3 L169, L260, L274; MVP §22 L1592, L1606) |
 | INV-DEP-46 | Processes holding intermediate keys or unwrapped DEKs keep them only in locked, non-dumpable memory; production units of those roles produce no core dumps | [ARCH] non-dumpable key memory (MVP §10 L643); `LimitCORE=0` [PROPOSED] |
-| INV-DEP-47 | A storage attachment that is not owned or accessed by the DPU without a host storage service (for example host-exported NVMe-oF) is never recorded as qualification evidence for DPU-owned storage | [ARCH] (MVP §1 L48; MVP §5 L355); label [PROPOSED] |
+| INV-DEP-47 | A storage attachment that is not owned or accessed by the DPU without a host storage service (for example host-exported NVMe-oF) is never recorded as qualification evidence for DPU-owned storage; a `generic-host` attachment is generic-host evidence only (§3.28, INV-DEP-60, -61) | [ARCH] (MVP §1 L48; MVP §5 L355; MVP §24 L1777); label [PROPOSED] |
 | INV-DEP-48 | A core or role that fails after an authorized activation is reported with explicit failure/recovery status; nothing reverts it automatically | [ARCH] (DIST §5 L140; CPD §6 L255) |
 | INV-DEP-49 | No package installs cron jobs, systemd timers, shell access, administrator permissions or a per-plugin listener | [ARCH] (CPD §5 L238; MKT intro L9; PCFG §1 L13) |
 | INV-DEP-50 | An on-card debugger runs only from a verified, `development_only` `debug-tool` artifact delivered through the console channel, only in development mode under the current epoch, only in `nvstx-dev.slice`, started only by `LaunchDebugger` (§3.6) or the §3.22 SSH stepping path, attached only to a grant-matched process inside `nvstx.slice`, one tracer per target, with stdio-only transport and no socket; it never outlives its grant, and none is installed by an OS package manager | [ARCH] on demand, private IPC, no public port, grant per process (PDE §5 L117; ADMIN §9.5 L338, L342; DIST §2.1 L61); rule [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
@@ -2229,6 +2335,10 @@ pub struct BomLimits {
 | INV-DEP-55 | `nv-stx-storage` holds no capability (empty bounding and ambient sets). A plugin or preview worker's uid and gid are set only by systemd starting an in-range `nvstx-worker@<uid>.service` instance of the root-owned template (§3.4 slot map, §3.5). No nv-stx process calls `setuid`/`setgid` or writes a uid map for a worker, and the polkit rule grants storage nothing beyond start, stop and kill of those instances | [PROPOSED] (0.6, D-9; OD-DEP-06 open) |
 | INV-DEP-56 | No `.nvx` whose build record says `artifact_kind = "example"` is accepted: such a record is test tooling (SEAM-01 INV-WS-50), refused at step 4 with `DEP_ARTIFACT_DIGEST_MISMATCH` in both modes, and no SEAM-19 producer packs one. A record without the field, or with `"bin"`, binds as before | [PROPOSED] (0.7; SEAM-01 0.6 INV-WS-50) |
 | INV-DEP-57 | A `debug-tool` artifact is never admitted with `development_only = false`, in either mode: step 14 refuses it with `DEP_DEV_ONLY_ARTIFACT` even when it is signed by a publisher whose trust rule allows the `debug-tool` kind, so the §3.14 content rule's "mandatory" does not depend on every trust policy | [PROPOSED] (0.11; §3.14 `debug-tool` content rule) |
+| INV-DEP-58 | A node runs exactly one deployment profile. An artifact installs only on a node of its own profile and target triple, and a mismatch is refused in both directions. A `generic-host` artifact never contains an `nv-stx-nvidia*` crate, CP-015, the NVIDIA shim or a DOCA dependency, on either architecture, CP-010..CP-012 appearing only without their DOCA engine feature (§3.28.2) | [ARCH] (MVP §24 L1775); mechanism [PROPOSED, D35 item 2] |
+| INV-DEP-59 | The card guard profile keeps every BlueField source and abort (`devlink`, mlx5 `fw_fatal`, the boot-NVMe rules of D25 and D31-D34). The host guard is a separate profile and never relaxes the card profile (§3.28.3) | [PROPOSED, D35 item 2] |
+| INV-DEP-60 | On EC2, no data pool or TiKV/PD state is placed on EBS or on a device not positively classified as instance store, and no generic-host result claims power-loss durability (§3.28.4) | [ARCH] (MVP §24 L1778); classification [PROPOSED] |
+| INV-DEP-61 | Generic-host results are recorded only as generic-host evidence. They never satisfy or close a card, multi-card or BlueField row: re-targeting adds a generic-host row and keeps the card row (§3.28.5) | [ARCH] (MVP §24 L1777, L1779) |
 
 ## 5 Versioning and compatibility
 
@@ -2383,6 +2493,14 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | **M2** | Strict retention hardening attestation [PROPOSED] (SEAM-06 OD-LK-17) | Hardened OS paths per §3.25; `pqc-authenticated-kms` deployment on dedicated DPUs [ARCH] (MVP §21 L1572) | Dedicated KMS boundary/recovery evidence [ARCH] (MVP §21 L1572) | Hardening checklist mechanics only (Secure Boot state observed) | Dedicated KMS cards, HSM if advertised |
 | **M3** | Supported compatibility manifest and runbooks [ARCH] (MVP §21 L1573) | Rolling upgrades at 8-64 nodes across the 1, 3, 4, 8, 16, 32, 64-node qualification sizes (MVP §18 L1249); signed offline updates; operator-supplied plugin restore; embedded-BF4 profile when selected | Combined-role DPU-loss tests; footprint and coexistence published with confidence bounds per SKU; BF3 development results reported separately [ARCH] (MVP §21 L1573; MVP §18 L1358) | No | 8-64 BF4 nodes, racks, Rubin clients |
 
+**Generic-host rows (D35)** [ARCH] (MVP §24 L1777, L1779, L1780). The rows above are the `bluefield` profile and do
+not change. The `generic-host` profile adds its own rows; it never replaces one:
+- **Prerequisite.** CT-DEP-71..74 are the D35 item 2 prerequisites of any generic-host deployment.
+- **DEV-0..DEV-4 deliverables.** Once those exist, the deliverables above may also be run on generic hosts as
+  generic-host evidence, subject to two rules:
+  - no data-at-rest exit row is graded there before the software CP-011 provider;
+  - every card row stays a deferred card re-run owed before the BlueField release gate (§3.28.5).
+
 ## 10 Conformance tests
 
 | ID | What | Level |
@@ -2457,6 +2575,10 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-68 | The uid switch. **PRESERVE:** a started instance's process runs with uid = gid = its slot, `CapEff` = 0 and `NoNewPrivs` = 1; systemd starts it although the numeric `User=` has no passwd entry (if it does not, sysusers range entries are the fallback, a document change). **DENY (0.7):** inside the worker, `setuid(0)` and `setresuid(0,0,0)` fail with EPERM. **DENY:** the W.3 path (a CAP_SETUID/SETGID-only parent) is rerun with `journalctl -k` captured around the `setresuid` and the `kernel.apparmor_restrict_unprivileged_userns` value recorded, which proves or refutes the EPERM cause that keeps OD-DEP-06 open. Planned for the next card window (SEAM-16 §12.2 T-03, T-05) | real-card (BF3) |
 | CT-DEP-69 | Example build records (INV-DEP-56). **DENY:** golden `build-record-kind-example` (`valid-unsigned-development` whose record says `artifact_kind = "example"`) ⇒ `DEP_ARTIFACT_DIGEST_MISMATCH` at step 4, in the Rust verifier and the reference alike; `nv-stx-plugin pack --dist` refuses an example record before writing anything. **DENY:** golden `build-record-kind-null` (`artifact_kind: null`, outside the schema enum) ⇒ the same, because a present field must be one of the enum's strings. **PRESERVE:** golden `build-record-kind-bin` (`"bin"`) is accepted, as is every record without the field. **Falsification:** removing the check from either verifier alone fails its golden suite on `build-record-kind-example` | golden-fixture + unit |
 | CT-DEP-70 | `debug-tool` packages (§3.14 `build` row and content rule, INV-DEP-57). **PRESERVE:** golden `debug-tool-development` (a `debug-tool` with `records = []`, no `toolchain_rustc` and the mapped `build` strings, `development_only = true`) is accepted in development; the existing `valid-signed-fixture` (`core`, `development_only = false`, signed with provenance) stays accepted in both modes. **DENY:** `debug-tool-development` signed with provenance ⇒ `DEP_DEV_ONLY_ARTIFACT` at step 14 in production; golden `debug-tool-not-dev-only` (the same, `development_only = false`, signed by a key whose rule allows `debug-tool`) ⇒ `DEP_DEV_ONLY_ARTIFACT` at step 14 in production and in development. `nv-stx-plugin pack --debug-tool` refuses a binary, recipe or upstream digest that differs from the build note, before writing anything. **Falsification:** removing the INV-DEP-57 check from either verifier alone fails `debug-tool-not-dev-only` | golden-fixture + unit |
+| CT-DEP-71 | Install-time host-class match (INV-DEP-58, §3.28.2). **PRESERVE:** a `bluefield` aarch64 artifact installs on a BlueField node; a `generic-host` x86_64 artifact installs on a `generic-x86_64-nvme` node; a `generic-host` aarch64 artifact installs on a `generic-aarch64-nvme` node. **DENY:** each of those on a node of the other profile ⇒ `DEP_TARGET_MISMATCH` at step 5 with nothing staged; a (`bluefield`, x86_64) manifest ⇒ `DEP_TARGET_MISMATCH`. **Falsification:** removing the host-class comparison makes the DENY cases install | unit + generic-host (D35 item 2) |
+| CT-DEP-72 | Step 9 ELF keyed by triple, in both verifiers (§3.28.2). **PRESERVE:** the existing aarch64 golden fixtures still pass; an x86_64 entrypoint with `e_machine` 62 and `/lib64/ld-linux-x86-64.so.2` passes under a `generic-host` x86_64 manifest. **DENY:** the same x86_64 entrypoint under an aarch64 manifest, and an aarch64 entrypoint under an x86_64 manifest ⇒ `DEP_TARGET_MISMATCH`; an x86_64 entrypoint naming the aarch64 loader ⇒ refused at step 9. **Falsification:** removing the triple key from either verifier alone fails a DENY fixture | golden-fixture (D35 item 2) |
+| CT-DEP-73 | Guard profiles stay separate (INV-DEP-59, §3.28.3). **PRESERVE:** the card profile still requires `devlink` and aborts on a synthetic mlx5 `fw_fatal` and on each D33 bit; the host profile runs with no `devlink` and a configured guard device that is not `nvme0`. **DENY:** a card-profile run without `devlink` gives no `Pass`; a host-profile run with an unreadable required source aborts `source-unreadable`. **Falsification:** dropping `devlink` from the card set fails the first DENY case | unit (D35 item 2) |
+| CT-DEP-74 | EC2 device classification fails closed (INV-DEP-60, §3.28.4). **PRESERVE:** a device whose model string is the qualified instance-store string is eligible and labelled `ephemeral`. **DENY:** an EBS model string, an unknown model string and an unreadable model are not eligible for a pool or TiKV/PD state; a generic-host run record missing `host_class`, `virtualization` or `crash-consistency-only` is refused by `evidence validate` (SEAM-01 CT-WS-50). **Falsification:** treating unknown as eligible makes the unknown-model DENY case pass | unit + generic-host (D35 item 2) |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2527,6 +2649,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-29 | Cross-reference (31 Oct 2026): crate home of the per-role readiness record types and `NodeMode`, which L1/L2 consumers need (SEAM-11 OD-TOP-25, owned there; SEAM-13 §3.3 request; SEAM-17 §3.18.3) | SEAM-11 OD-TOP-25: (a) L1 `nv-stx-config`, re-exported by `nv-stx-runtime`; (b) generic report instantiated by the agent; (c) report in the agent | (a), the same default as OD-TOP-25, adopted by this seam as the type owner in §3.11 and §3.21: `nv_stx_config::readiness` and `nv_stx_config::devmode::NodeMode`; values, wire tags and transitions stay SEAM-19's. Still open: (a) is the working assumption until the M0 freeze (operator decision, 31 October 2026 (D20)), so WP-D0-04 proceeds on (a), tagged with the OD ID in code, and WP-M0-23 confirms it | M0 (SEAM-11 closes OD-TOP-25 with SEAM-01, SEAM-19) |
 | OD-DEP-30 | Build record for entrypoints that are not first-party Rust (`debug-tool` GDB `gdbserver`, `third-party-runtime` TiKV/PD/HAProxy, `native-dependency` such as the NVIDIA shim), which the SEAM-01 `build-record.v1` (cargo-shaped: `toolchain.rustc`, `lockfile_sha256`) cannot describe (opened 0.4) | (a) SEAM-01 adds an upstream-source build record (upstream URL, tarball SHA-256, signer fingerprint, recipe digest, configure flags, toolchain), bound by INV-DEP-51 like a Rust record; (b) a separate SEAM-19 `third-party-build.v1` record; (c) no record: production relies on provenance alone | Closed in draft (nv-stx review of #55, 1 November 2026, SEAM-01 owner): (a) as a **sibling** SEAM-01 record with its own schema ID, never by widening `build-record.v1`; SEAM-01 defines that schema (WP-D1-05's `gdbserver_recipe.json` and build note are the worked example), and `build.records[]` then names such records under the same INV-DEP-51 binding (binary digest equal to the entrypoint's). Until the sibling schema exists these entrypoints carry no record and production needs provenance. 0.11: `debug-tool` uses the interim §3.14 `build` mapping (recipe commit, upstream archive digest, recipe digest); the change that lands the sibling record must migrate `debug-tool` to it | M0 (with SEAM-01) |
 | OD-DEP-31 | Byte-canonical `.nvx` headers (opened 0.5): INV-DEP-53 fixes the padding and the tail, but `artifact-container.v1.md` §1 still ignores `uid`, `gid`, `mtime`, `mode`, `uname`, `gname`, `devmajor` and `devminor`, and fixes neither the octal spelling of the numeric fields (leading zeros, NUL or space terminator) nor the unused header bytes 500-511, so two different files can still share one digest through header bytes | (a) require the writers' exact canonical header (fixed values for the ignored fields, one octal spelling, zero unused bytes) and have the verifier compare every header with its canonical form; (b) keep those fields ignored and define byte identity as the digest-bound content only | (a), recommended: it completes the XO decision of 1 November 2026 behind INV-DEP-53 (two files must not share one digest); recorded rather than decided because it widens that decision. Both writers (`tools/fixture-ref/nvx.py`, `nv-stx-package` `tar.rs`) already emit fixed values | M0 freeze |
+| OD-DEP-32 | The host match for `generic-host` presets and BOMs (D35, §3.28.4): `ResourcePreset.card` is a `CardMatch` (part, PSID) and `PlatformBom.card` holds card facts, and neither can name a generic host | (a) a `HostMatch { host_class, instance_type: Option, cpu_model: Option }` beside `CardMatch` (one of the two required), and `PlatformBom` host facts (`host_class`, CPU model, kernel, glibc, instance type) beside the card facts; (b) a separate `GenericPreset`/`GenericBom` record | (a): one preset and BOM shape for both profiles keeps `check_fit` and preflight single. Code with D35 item 2 | DEV-0 on generic hosts (D35 item 2) |
 
 ## 13 Change protocol
 
@@ -3137,3 +3260,35 @@ When this seam changes, the following change together in one commit or pull requ
       field changes);
     - the guarding skill.
   - No INV, CT or OD added, renumbered or retired; no journal record or ID kind touched.
+- 0.15, 2 November 2026 (lane nv-stx, D35 contract PR (a); operator directive D35 with XO decisions D35.1, D35.3,
+  D35.4 and D35.5; D35.2 pending):
+  - **Why:** the operator added a second deployment profile, `generic-host` (MVP §24 L1766-L1781). This seam owns
+    processes, placement and artifacts, so it holds the one definition every other seam cites.
+  - **§3.28 (new):**
+    - the profiles and host classes;
+    - the "BlueField exists" definition (a NIC with or without DOCA on a plain host is not one);
+    - one profile per node and per cluster;
+    - the generic-host roles, with the verifier and KMS development-only until D35.2;
+    - the install-time host-class match in both directions;
+    - the step 9 ELF checks keyed by the triple in both verifiers (`e_machine` 62 and `/lib64/ld-linux-x86-64.so.2`
+      for x86_64);
+    - no NVIDIA code in generic artifacts;
+    - the separate `host` guard profile, with the card profile unchanged;
+    - the EC2 mapping and evidence protocol (Ubuntu 22.04, non-burstable types, instance store only and fail-closed
+      device classification, EBS never a pool, evidence off before any stop, crash-consistency only, no power-loss
+      claim);
+    - the evidence and stage rows (rows added, card rows kept).
+
+    The status rule says nothing generic is deployable before D35 item 2.
+  - **Profile markers (each edit on its own line):** §3.1's forbidden-location sentence and its
+    architecture-decision clause; INV-DEP-39, -45 and -47; the §3.23 Evidence row.
+  - **§9:** a generic-host rows paragraph.
+  - **Added:**
+    - INV-DEP-58 to -61;
+    - CT-DEP-71 to -74, all D35 item 2;
+    - OD-DEP-32 (the host match in presets and BOMs; recommended (a)).
+  - **Moving together:** the 0.15 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `tools/fixture-ref/nvx.py` and the artifact expect files' `seam_version`, regenerated), the
+    guarding skill, the registry's section 9 row for OD-DEP-32 and the schedule row.
+  - **Not done here:** the code rules tagged D35 item 2 are not implemented, and their CTs are not yet runnable. No
+    BlueField rule is relaxed.

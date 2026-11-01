@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-04 / persistence-format / PF |
-| Version | 0.6 (draft for M0 freeze) |
+| Version | 0.7 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-persistence-format/SKILL.md` |
@@ -157,13 +157,13 @@ ADMIN §9.3 L296). [ARCH] The empty core does not probe customer storage (MVP §
      nv-stx-storage reads that UUID without privilege is qualified on the card in M0.
 3. Classify the attachment path. A device reached through a host-side storage service (for example NVMe-oF exported
    by the host, detected from the NVMe controller transport attribute; probe qualified in M0) is classified
-   `development-only` [PROPOSED], because a host-owned path fails the all-on-BlueField condition [ARCH] (MVP §1 L48, §5 L355).
+   `development-only` [PROPOSED], because a host-owned path fails the all-on-BlueField condition [ARCH] (MVP §1 L48, §5 L355) (`bluefield` profile; `generic-host`: §3.24).
    The classification from the controller's `transport` attribute (one trailing newline stripped, then an exact,
    case-sensitive match) is [PROPOSED] (0.4); the value set is qualified on fsp01 in M0:
 
    | `transport` value | `attachment` | Discovery `qualification` |
    |---|---|---|
-   | `pcie` | `dpu-pcie` | `unqualified` |
+   | `pcie` | `dpu-pcie` (`bluefield` profile; `generic-host`: §3.24, OD-PF-23) | `unqualified` |
    | `rdma`, `tcp`, `fc` | `host-exported{transport}` | `development-only` (INV-PF-42) |
    | `loop` (nvme-loop: a software target in the same kernel, not a device; grouped here because it is not DPU-owned media) | `host-exported{loop}` | `development-only` |
    | any other value, or a device with no NVMe controller (SAS/SATA until the HBA probe is qualified in M0) | `unknown` | `unqualified` |
@@ -749,7 +749,7 @@ PF-local codes (`pf-codes.v1.toml`):
 | record_kind | invalid | data chunk | manifest page | EC fragment (M2) | stripe descriptor (M2) | segment seal index | reject |
 | checksum_code | invalid | `crc32c-blocked` | — | — | — | — | reject |
 | qualification | invalid | production | development-only | unqualified | — | — | reject |
-| attachment | invalid | dpu-pcie (NVMe on a DPU-reachable PCIe hierarchy) | dpu-hba (HDD/SSD behind a DPU-reachable HBA) | host-exported (for example NVMe-oF from the host) | unknown | — | reject |
+| attachment (`generic-host`: §3.24, OD-PF-23) | invalid | dpu-pcie (NVMe on a DPU-reachable PCIe hierarchy) | dpu-hba (HDD/SSD behind a DPU-reachable HBA) | host-exported (for example NVMe-oF from the host) | unknown | — | reject |
 | media_class | invalid | nvme | hdd | ssd | emmc | — | reject |
 | lane_class | invalid | small/active-ingest | large-sequential | manifest/descriptor | EC fragment (M2) | compaction output | reject |
 
@@ -1415,6 +1415,59 @@ confidential fields but must reject them correctly and keep the contract shape s
 | Future file protocols | internal XFS segment files are never exported over NFS/SMB; a writable file contract needs a separately frozen design | [ARCH] | COV §6 L171; FF L108 |
 | Operator import into a confidential namespace | goes through an authorised client/export-import path: raw source records are read directly only when the source selected no transforms, otherwise decoded with the source's providers; the destination re-encrypts; never a segment-file copy | [ARCH] | CONF §15.3 L635; MVP §5 L379 |
 
+### 3.24 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). SEAM-19 §3.28 defines the profiles, the host classes and when "a BlueField exists";
+this subsection does not redefine them. It lists each BlueField-only statement of this seam and how it reads in each
+profile. Every statement not listed applies to both profiles unchanged, and nothing here relaxes a `bluefield` rule.
+The on-disk format is the same in both profiles (INV-PF-27).
+
+- [ARCH] (MVP §24 L1776) Until the operator decides D35.2, `generic-host` is for development and test only: no
+  production device admission, no production key release, and only the development KMS. [PROPOSED] Until then no
+  generic-host pool is ever qualified `production`.
+- [ARCH] (MVP §24 L1780) A `generic-host` node is not deployable, and records no generic-host evidence, until its code
+  exists. [PROPOSED] For this seam, that code is OD-PF-23's: until OD-PF-23 is decided and its code lands (D35 item 2),
+  no generic-host pool exists, and no device on a generic host is provisioned, adopted or mounted as a pool.
+- [ARCH] (MVP §24 L1778) Power-loss durability is never claimed on EC2. [PROPOSED, D35 item 2] A pool on EC2 never
+  records `xfs-plp-device` or any other flush profile that claims power-loss protection, and a kernel crash or an
+  instance kill there establishes crash consistency only (SEAM-19 §3.28.4, INV-DEP-60).
+- [ARCH] (MVP §24 L1778) On EC2, data pools live only on instance-store NVMe, labelled ephemeral; EBS never holds a
+  data pool. [PROPOSED, D35 item 2] How a pool records the `ephemeral` label is part of OD-PF-23's code.
+
+**Attachment classification on a generic host** [PROPOSED, D35 item 2; recommended default of OD-PF-23]:
+- A new `attachment` value, `host-pcie`, means NVMe on the generic host's own PCIe hierarchy, owned by nv-stx. It is the
+  `generic-host` profile's only pool-eligible attachment. It is not DPU-owned and never satisfies a DPU-owned-disk row
+  (SEAM-19 §3.28.5).
+- EBS and any other network block device (NVMe-oF over `rdma`, `tcp` or `fc`) are rejected at discovery: discovery
+  reports them as never a candidate, and provision and adopt refuse them. `loop`, `unknown` and non-NVMe devices are not
+  pool-eligible either.
+- On EC2, a device is classified from its NVMe model string, read at preflight, and the rule fails closed: a device not
+  positively classified as local NVMe (instance store) is not eligible. Hypothesis, not verified: EBS volumes also
+  report the `pcie` transport, so §3.2's transport attribute alone cannot tell them apart. The exact model strings, and
+  the positive rule for each non-EC2 host class, are qualified in phase 0 and recorded before first use (SEAM-19
+  §3.28.4).
+- `dpu-pcie` and `dpu-hba` keep their meaning and are never reported on a generic host.
+- The §3.10 `attachment` row gains the `host-pcie` code only when OD-PF-23 is decided and its code lands (D35 item 2):
+  the `nv-stx-format` `AttachmentClass` enum, the `nv-stx-encoded-store` `Attachment` type, `pf-codes.v1.toml` and the
+  golden fixtures, in one change.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §3.2 step 3: a host-side storage service path is `development-only` "because a host-owned path fails the all-on-BlueField condition" (MVP §1 L48, §5 L355) | Unchanged | No host-side storage service sits between the node and its disks: the generic host owns its NVMe directly. A network block device is rejected, never a pool (OD-PF-23) |
+| §3.2 step 3 table, row `pcie` → `dpu-pcie` | Unchanged | Not used. A device is `host-pcie` only when positively classified as local NVMe, as above (OD-PF-23) |
+| §3.2 step 3 table, rows `rdma`/`tcp`/`fc` and `loop` → `host-exported`, `development-only` (INV-PF-42) | Unchanged | Rejected at discovery and never a pool; a generic host has no host-exported development path (OD-PF-23). This is stricter than INV-PF-42, never weaker |
+| §3.2 step 3: "`dpu-pcie` and `dpu-hba` are the DPU-owned attachment values"; §3.10 `attachment` codes 1 and 2 | Unchanged | Never reported. `host-pcie` is not DPU-owned (OD-PF-23) |
+| §3.2 "Never candidates": the card's root filesystem and OS-state device; INV-PF-44 | Unchanged | Reads "the generic host's root filesystem and OS-state disk", found by the same mount rule. On EC2 that is the EBS root volume, which is never a pool in any case (SEAM-19 §3.28.4) |
+| §3.2 "Never candidates": compute-tray drives and storage on an installed compute-tray DPU (MVP §3 L82; §19 L1370); INV-PF-44 | Unchanged | Not applicable to a `generic-host` node |
+| §2 nv-stx-kms: "KMS state lives on independent DPU-local storage" (MVP §10 L678) | Unchanged | Until D35.2, only the colocated development KMS runs on a generic host (SEAM-19 §3.28.1) [ARCH] (MVP §24 L1776). Its state is never on a CP-014 pool, as in both profiles |
+| §2 nv-stx-plugin and pdk-mcp "use real on-card XFS"; CT-PF-50 "CP-014 on actual on-card XFS" (MVP §18 L1335) | Unchanged: card integration evidence needs on-card XFS | Integration evidence uses CP-014 on actual XFS on the host's own NVMe. It is generic-host evidence only and never satisfies a card or multi-card row [ARCH] (MVP §24 L1777). A mock store, an in-memory `EncodedStore` or a host metadata fallback never counts, as on a card. A virtual EC2 instance's results carry `virtualized-host` (SEAM-19 §3.28.4) |
+| §3.15 flush profiles; INV-PF-11 and INV-PF-32 qualification | Unchanged | On EC2, no flush profile or receipt claims power-loss durability (above). Until D35.2, no generic-host pool is `production` (above) |
+| §3.11 "qualified DOCA acceleration" of AES-256-GCM; §3.12 and OD-PF-14 DOCA erasure coding; §3.23 cuFile/GDS and cuObject | Unchanged | No DOCA engine and no cuObject exist on a generic host [ARCH] (MVP §24 L1775). Transforms come from portable software providers that write the same record bytes (MVP §24 L1775; SEAM-16, D35 item 3). No format, code or AAD input changes |
+| INV-PF-27 and CT-PF-02: byte identity across BF3/BF4, Arm64/x86_64 | Unchanged | Applies unchanged to both generic triples |
+| INV-PF-49: requalification when "BlueField SKU, DOCA/BSP/firmware, kernel, device, CP-014 build" changes | Unchanged | The matrix reads host class (and instance type on EC2), kernel, device and CP-014 build. Generic-host evidence never implies BlueField results, nor the reverse [PROPOSED] |
+| §9 stage rows and §9.1 (fsp01) | Unchanged; BlueField `NOT_AVAILABLE` rows stay open (D35.5) | A generic-host run of a CT-PF is recorded at level `generic-host` or `multi-host` and never ticks a real-card or multi-card row [ARCH] (MVP §24 L1777, L1779; SEAM-19 §3.28.5) |
+
 ## 4 Invariants
 
 | ID | Invariant | Tag | Source |
@@ -1462,7 +1515,7 @@ confidential fields but must reject them correctly and keep the contract shape s
 | INV-PF-41 | No on-disk field uses wall-clock time for ordering, expiry or validity. | [PROPOSED] | brief §6 clock fact; SEAM-06 |
 | INV-PF-42 | Storage on a host-exported or otherwise host-serviced path is classified development-only and cannot be admitted to a production profile. | [ARCH] (host proxy fails) ; classification [PROPOSED] | MVP §1 L48; §5 L355 |
 | INV-PF-43 | A durability receipt covers a record only if every byte from the segment start to the record's end was written and covered by one successful `fdatasync`; recovery truncation at the first incomplete record therefore never discards a receipted record. | [PROPOSED] | supports INV-PF-11, INV-PF-13; MVP §5 L377 |
-| INV-PF-44 | The device holding the card's root filesystem and OS state area, and compute-tray cache/boot drives in the embedded profile, are never enrolled implicitly; co-hosting storage on a compute-tray DPU needs explicitly enrolled DPU-accessible storage. | [ARCH] | MVP §3 L82; §18 L1316; §19 L1370; ADMIN §1.1 L36 |
+| INV-PF-44 | The device holding the card's root filesystem and OS state area, and compute-tray cache/boot drives in the embedded profile, are never enrolled implicitly; co-hosting storage on a compute-tray DPU needs explicitly enrolled DPU-accessible storage (`bluefield` profile; `generic-host`: §3.24). | [ARCH] | MVP §3 L82; §18 L1316; §19 L1370; ADMIN §1.1 L36 |
 | INV-PF-45 | An adopted or provisioned device has nv-stx-storage as its sole writer; a device with another active writer is refused. | [ARCH] one owner per writable disk; [PROPOSED] adoption check | MVP §3 L212; ADMIN §9.7 L366 |
 | INV-PF-46 | CRC32C and other non-cryptographic checksums are integrity checks only; they are never a record identity, a dedup key or a claim of authenticity. | [ARCH] | MVP §10 L633; MKT §6 L244 |
 | INV-PF-47 | A segment is reclaimed only when both obligations hold: object/chunk pins and the TiKV MVCC retention that protects the covering inventory or recovery point. | [ARCH] | MVP §6 L405; CHECK §H1 L54 |
@@ -1679,7 +1732,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | CT-PF-47 | A `failed` pool is not reactivated until verification, recovery scan and storage-generation reconciliation complete; writes are refused meanwhile (INV-PF-48) | real-card |
 | CT-PF-48 | Reclaim is refused while either an object/chunk pin or the TiKV MVCC retention covering the inventory point is still required (INV-PF-47) | real-card (with SEAM-03 fixtures) |
 | CT-PF-49 | Shared-profile namespace scope: two-namespace fixture on actual shared card services, XFS and TiKV/PD with separate owned records; foreign reads, scans, stale handles after cross-namespace capacity reuse and backup/restore requests fail without leaking names or content [ARCH] (MKT §11 L586; §17 L756-L757; CPD §6 L242) | real-card + multi-card |
-| CT-PF-50 | Integration evidence for every real-card/multi-card CT above uses CP-014 on actual on-card XFS; no VM, mock store, in-memory `EncodedStore` or host metadata fallback counts as integration evidence [ARCH] (MVP §18 L1335; MKT intro L11; CPD intro L11) | real-card (policy check on evidence bundles) |
+| CT-PF-50 | Integration evidence for every real-card/multi-card CT above uses CP-014 on actual on-card XFS; no VM, mock store, in-memory `EncodedStore` or host metadata fallback counts as integration evidence [ARCH] (MVP §18 L1335; MKT intro L11; CPD intro L11) (`bluefield` profile; `generic-host`: §3.24) | real-card (policy check on evidence bundles) |
 
 ## 11 Related seams
 
@@ -1737,6 +1790,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | OD-PF-20 | Does fsp01's `/mnt/kingston1tb` (host NVMe exported over NVMe-oF/RDMA) satisfy PDE's "real storage accessible to the DPU" and "DPU-accessible development storage" for DEV-0/M0 development work (PDE §2 L25; §8 L157), given that it fails MVP §1 L48 / §5 L355 for qualification? | (a) accept for DEV-0 functional work only, every pool/receipt/report labelled development-only and excluded from any qualification or exit evidence; (b) require DPU-attached media (eMMC or an added NVMe behind the card's PCIe) even for DEV-0; (c) both: NVMe-oF for functional iteration, eMMC smoke for the flush path | **Closed 31 October 2026 (operator decisions D7, D24; D24 supersedes D5 for development data)**: (a), extended to every development stage - every nv-stx development XFS pool on fsp01 lives on the 1 TB NVMe `/mnt/kingston1tb` (the host's NVMe, reached by the card as an NVMe-oF/RDMA export), which is acceptable BF3 development storage for DEV-0..DEV-4 and the PDK (D7, D24), labelled `attachment = host-exported` / `qualification = development-only`; its results are development storage evidence only, never durability or card-owned-disk evidence (D24). The eMMC and the boot NVMe are not used for pools: the eMMC is never wiped as part of the plan (D5's wipe permission stands but nothing relies on it), and the boot NVMe carries only the OS and the installed nv-stx software, packages, configuration and host journal and is never repartitioned or reformatted. Card-owned-disk qualification (DPU-owned media, MVP §5 L355; §21 L1582) is M0-M3 release-gate evidence run only on operator-provided hardware and never gates a development milestone (D24; MVP §21 L1564); the BF3 half of SG-2 is not an M0 stop/go requirement (D7), and the BF4 half must come from DPU-owned media. Loop XFS images on `/mnt/kingston1tb` serve only fixture-labelled negative tests. This is the single owning OD for fsp01 development storage (OD-PF-09 merged here; SEAM-19 OD-DEP-20 references it with this outcome). No pool, receipt or report from fsp01 is M0 "DPU-owned shared XFS pools" qualification or M1 "no host storage process" exit evidence (§9). History: first closed the same day at (c) with (a)'s labelling under D5 and D7 (an eMMC smoke pool for DPU-owned flush-path tests); D24 replaced that with (a). Cited as operator decision, 31 October 2026 (D7) and operator decision, 31 October 2026 (D24) | DEV-0 start (operator and M0 review); closed 31 October 2026 (D5, D7), outcome revised the same day (D24) |
 | OD-PF-21 | Dedup "match" for incompressible candidates. MVP §10 L633 requires the candidate's stored representation to match the destination's pinned pipeline and forbids acquiring an *unselected* codec dependency; a candidate stored with `compression=none` because its content was incompressible (MVP §10 L635) adds no dependency to an `lz4` destination, but is not literally equal | (a) strict equality of compression tags; (b) also accept a `none` candidate when the destination selected a codec, never the reverse | (a) for v1 (safe, simple, CT-PF-28 unchanged); revisit (b) at DEV-3 with CP-009 dedup-ratio measurements on the "already-encrypted" and incompressible datasets of MVP §18 L1246 | DEV-3 (with SEAM-05) |
 | OD-PF-22 | Where does discovery get a candidate's fs UUID? §3.2 step 2 said "from the superblock", but discovery runs in CP-014 inside nv-stx-storage, which holds no access to block-device nodes (SEAM-19), and a mounted device is normally `root:disk 0660` | (a) a read-only device grant to nv-stx-storage (udev ACL or `DeviceAllow=` for candidate disks); (b) a helper verb that reads the superblock per candidate; (c) udev's `ID_FS_UUID` for the mounted device number, labelled source `udev`, absent when udev has no record, with the authoritative superblock read inside the helper's provision, adopt and MountPool verbs | (c), plus the helper-side authoritative read checked against the provisioning policy (INV-PF-22). Lane nv-stx's owner ruling for SEAM-04 and SEAM-19, 1 November 2026: (a) rejected (a whole-disk grant reaches unenrolled and host-exported disks and their non-nv-stx data; group `disk` would expose the OS disk); (b) rejected as a probe verb (a root round-trip and journal traffic for information the helper already reads when it matters). SEAM-19 carries the matching helper-verb pointer row | M0 |
+| OD-PF-23 | Generic-host attachment (D35, §3.24). Which `attachment` value marks NVMe on a `generic-host` node's own PCIe hierarchy, and how are EBS and other network block devices kept out of pools? Hypothesis, not verified: on EC2 the `pcie` transport alone cannot tell instance store from EBS | (a) append `host-pcie` = 5, used only in the `generic-host` profile; network block devices rejected at discovery, classified on EC2 from the NVMe model string, failing closed; (b) report generic-host NVMe as `dpu-pcie` (rejected: it changes the DPU-owned meaning that SEAM-19 INV-DEP-47 and SEAM-26 field 11 rely on); (c) no discovery classification: the operator declares each device's attachment in the provisioning policy (rejected: an operator error could put a data pool on EBS, against MVP §24 L1778) | (a): `host-pcie` = 5 means NVMe on the generic host's own PCIe hierarchy, owned by nv-stx, and is the `generic-host` profile's only pool-eligible attachment. EBS and any network block device are rejected at discovery and are never a pool; on EC2 the device is classified from its NVMe model string and the rule fails closed (SEAM-19 §3.28.4, INV-DEP-60). `dpu-pcie` and `dpu-hba` keep their meaning. Until this lands, no generic-host pool exists (MVP §24 L1780). The code is D35 item 2: the `nv-stx-format` `AttachmentClass` enum, `pf-codes.v1.toml` and the golden fixtures | Before the first generic-host pool (D35 item 2) |
 
 ## 13 Change protocol
 
@@ -1919,3 +1973,4 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 0.4 | 1 November 2026 | WP-M0-12 task 3 off-card half, by lane nv-stx5; all [PROPOSED], filling details §3.2 left open. §3.2 step 3: the NVMe `transport` attribute table (`pcie` gives `dpu-pcie`; `rdma`, `tcp`, `fc` and `loop` give `host-exported`; anything else, or a non-NVMe device, gives `unknown`). Discovery never reports `production`: host-exported is `development-only`, and every other attachment is `unqualified` until a qualified flush profile is recorded. `qualification_eligible` is cited (SEAM-19, SEAM-26), not defined. The Never-candidates root/OS row names the mounts that mark the OS disk (`/`, `/boot`, `/boot/efi`, `/var`, `/var/lib/nv-stx`). A candidate must be an `xfs` mount with mountinfo root `/`. §3.4 pre-write row: `POOL.desc` must also match the fs UUID, and a host-exported registration with a production descriptor is refused (INV-PF-42), each as `PF_POOL_UNAVAILABLE`. §10: CT-PF-32 gains a unit half. Implemented: `AttachmentClass` codes in nv-stx-format, the `StorageDiscovery` types in nv-stx-encoded-store, and CP-014 `discovery` and `pool_identity`. No bytes on disk change, no code or ID is added or renumbered, and the `transport` value set is still to be read on fsp01 (read-only) |
 | 0.5 | 1 November 2026 | WP-M0-12 task 3 discovery I/O half, by lane nv-stx5; all [PROPOSED], filling details §3.2 left open. §3.2 step 3 gains five rules: how the transport is read from sysfs (plain and multipath namespaces: every controller sharing the subsystem's `subsysnqn`, any non-`pcie` controller making the device non-DPU-owned, none giving `unknown`); stacked devices (`slaves/`) are not disks; software block devices are not candidates; NVMe identity is the namespace `nguid`, or kind "none"; and the fsp01 reading of `pcie` and `rdma` in card window 5 (`evidence/runs/wp-m0-03-window-5-20261101/w51-sysfs-nvme.txt`, #145). `tcp`, `fc` and `loop` are still unread and fail closed. Implemented by CP-014 `discovery::sysfs` (`read_disks`) and `discovery::read_mountinfo`, tested against window 5's verbatim mountinfo and a sysfs tree mirroring its layout. No bytes on disk change, and no code or ID is added or renumbered |
 | 0.6 | 1 November 2026 | Lane nv-stx's owner ruling (SEAM-04 and SEAM-19) on the fs-UUID source, written in by lane nv-stx5; all [PROPOSED]. New **OD-PF-22** with recommended default (c). §3.2 step 2: discovery reports the fs UUID from udev (`ID_FS_UUID` of the mounted device number, only with `ID_FS_TYPE=xfs`, source `udev`) and reports it absent when there is no record, never guessed. Discovery opens no block-device node. The authoritative superblock read moves to the helper's provision, adopt and MountPool verbs, checked against the provisioning policy (INV-PF-22). The post-mount §3.4 comparison's unprivileged UUID read is qualified on the card in M0. The `StorageDiscovery` sketch now has `fs_uuid: Option<ReportedUuid>`. SEAM-19 carries the helper-verb pointer row (lane nv-stx, through SEAM-19 0.9). Implemented: `nv-stx-encoded-store::pool::{ReportedUuid, UuidSource}`; CP-014 `probe::udev_fs_uuid` replaces #156's raw device read `fs_uuid_of`. No bytes on disk change, and no error code or existing ID is renumbered |
+| 0.7 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only. New §3.24 lists this seam's BlueField-only statements and how each reads in `generic-host`, and records the generic-host attachment rule: until OD-PF-23 lands no generic-host pool exists, EBS and any network block device are never a pool, and power-loss durability is never claimed on EC2. New **OD-PF-23** (generic-host attachment), recommended default (a): append `host-pcie` = 5 as the generic profile's only pool-eligible attachment, classify EC2 devices from the NVMe model string and fail closed; decide before the first generic-host pool. The code value is not yet in the §3.10 table. The §3.2 step 3 sentence and `pcie` row, the §3.10 `attachment` row, INV-PF-44 and CT-PF-50 carry a profile marker. `dpu-pcie` and `dpu-hba` keep their meaning, no bytes on disk change, and no existing ID is renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (the `host-pcie` code, the model-string classification and the `ephemeral` label) are not implemented yet |

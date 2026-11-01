@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-21 / admission-quotas / ADM |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-admission-quotas/SKILL.md` |
@@ -1264,9 +1264,9 @@ mechanism that enforces or consumes each rule; that mapping is [PROPOSED], the r
 | Card | On an embedded DPU, nv-stx runs with bounded CPU, RAM, pinned buffers, accelerator/RDMA queues and network bandwidth after reserved resources for mandatory networking/security/management functions | Embedded preset feeds the same pools | MVP §19 L1394 |
 | Card | Planned maintenance stops new admissions, checks replica/EC/quorum and rack-survival constraints, drains or fences in-flight work, checkpoints progress, then lets the owner update | Drain state: new work `ADM_OVERLOADED` with `Retry-After`, readiness weight 0 (INV-ADM-57) | NVI §4 L146 |
 | Card | Development mode still enforces package layout, ABI, declared capabilities, bounded staging, resource limits and quota checks | No development bypass anywhere in ADM (INV-ADM-54) | PDE §3 L62; ADMIN §1.3 L72; ADMIN §9.5 L344; DIST §4 L121 |
-| Card | Profile acceptance uses physical BF3/BF4 co-resident measurements (S3 throughput/p99, forwarding, accelerator contention, CPU/memory/queues, management responsiveness, failure behaviour); off-card unit tests are supplementary | ADM budgets are accepted only from real-card runs (§9, §10) | NVI §6 L172 |
+| Card | Profile acceptance uses physical BF3/BF4 co-resident measurements (S3 throughput/p99, forwarding, accelerator contention, CPU/memory/queues, management responsiveness, failure behaviour); off-card unit tests are supplementary (`bluefield` profile; `generic-host`: §3.25) | ADM budgets are accepted only from real-card runs (§9, §10) | NVI §6 L172 |
 | Card | Deployment roles, combined development and the core-only resource profile are recorded in the capability manifest; admission for configured roles is product administration (CP-023) plus admission; M0 contracts, M1 development, M3 production profiles | Role budgets come from that manifest | COV §2 L33 |
-| Metadata | Reject additional load when safe metadata capacity is unavailable; never move mandatory metadata execution off-DPU or waive isolation to make a profile fit | `MetadataTxnSlots` pool and namespace admission (§3.17.3) | MVP §6 L391 |
+| Metadata | Reject additional load when safe metadata capacity is unavailable; never move mandatory metadata execution off-DPU or waive isolation to make a profile fit (`bluefield` profile; `generic-host`: "off the node's execution domain", §3.25) | `MetadataTxnSlots` pool and namespace admission (§3.17.3) | MVP §6 L391 |
 | Metadata | Where the NIC/provider cannot enforce exact active ranges, use brokered transfer or an enforceably scoped active resource loan and budget it honestly; no permanent VF/PD/registered-memory pool per inactive namespace | `registered_memory_bytes` dimension and `RegisteredMemoryBytes` pool | MVP §6 L430 |
 | Metadata | A pooled path that fails isolation or service tests is fixed, given less admitted load, given more shared capacity or kept unqualified; isolation failure rejects the affected pooled profile | Namespace admission rejects; INV-ADM-51 | MVP §6 L432; MVP §18 L1299 |
 | Capacity | Unused unreserved capacity may serve other eligible namespaces; a high quota does not confer ownership | `GuaranteeClass::Burst` (§3.17.2) | MVP §6 L438 |
@@ -1322,6 +1322,33 @@ mechanism that enforces or consumes each rule; that mapping is [PROPOSED], the r
 | Measurement | Whole-stack demand includes scoped cache entries, active workers, registered memory, device contexts, active plugins, backup/repair, observability and payload keys only when used; no permanent database, worker, VF or card per namespace | Namespace admission vectors (§3.17.3) | FUTURE-AI-DATA-CENTER-PLAN §9 L129 |
 | Measurement | Fixed shared-service and incremental namespace costs are measured; qualification proves broker/worker isolation, safe reuse, scoped restore, shared GC and fair capacity admission | §9 M3; CT-ADM-53 | MVP §23 L1680, L1700 |
 | Measurement | Performance optimization cannot bypass isolation, device admission, key, lock or provider admission tests | §10 | MVP §18 L1364 |
+
+### 3.25 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). The profiles, host classes, "BlueField exists" definition and install-time match
+are defined once in SEAM-19 §3.28; this subsection only says how this seam's statements read in each profile.
+Nothing here relaxes a `bluefield` rule. [ARCH] Until the operator decides D35.2, `generic-host` is for development
+and test only (MVP §24 L1776).
+
+The quota, reservation, escrow, grant, rate, fairness, reserve-class, pre-auth and backpressure rules of §3.1-§3.23
+and every INV-ADM row apply unchanged on a generic host, reading "card" as "node". INV-ADM-54 (no development bypass)
+holds on a generic host as on a card.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §3.24 "Profile acceptance uses physical BF3/BF4 co-resident measurements ...; off-card unit tests are supplementary" | Unchanged: this stays the BlueField acceptance, from real-card runs only | Generic-host acceptance is re-measured per host class (`generic-x86_64-nvme`, `generic-aarch64-nvme`, and the instance type on EC2). It is generic-host evidence, and its numbers are never compared with, or used to pass, a BlueField gate [ARCH] (MVP §24 L1777); per-class measurement [PROPOSED] |
+| §3.24 "never move mandatory metadata execution off-DPU" | As written | Reads "never move mandatory metadata execution off the node's execution domain" (the host CPU, SEAM-19 §3.28.1), and never waive isolation to make a profile fit [ARCH] (MVP §24 L1773) |
+| §2, §3.13, §3.15 and §3.24: NVIDIA DOCA/NIXL/cuObject queues, the `Accelerator / DOCA queues` budget, "never inside a DOCA progress/completion callback", "each selected NVIDIA profile declares ... accelerator budgets" | As written | The accelerator/DOCA queue pool is empty: a generic host has no CP-015, DOCA engine or NVIDIA profile, so nothing draws from it (MVP §24 L1775). Every other `PoolSpec` comes from the generic host's resource preset (SEAM-19 §3.28.4, OD-DEP-32) [PROPOSED] |
+| §3.24 "On an embedded DPU, nv-stx runs with bounded CPU, RAM, pinned buffers ..." | As written | Not applicable. The node's own pools are bounded the same way by its preset |
+| §3.24 "Combined nv-stx-lb and nv-stx-storage on one BF3/BF4 requires full-stack admission"; LB pinned-memory budgets "on LB DPUs" | As written | Reads "on one node" and "on lb nodes"; full-stack admission is still required |
+| §3.24 worker controls "qualified against the actual BF3/BF4 OS/BSP" | As written | Qualified against the generic host's OS and kernel, as generic-host evidence [ARCH] (MVP §24 L1777) |
+| §3.24 pre-auth floods "can exhaust DPU CPU and queues" | As written | Reads "the node's CPU and queues"; the pre-auth budgets are unchanged |
+| §8 targets "on a BF3 A78AE core" and the fsp01 BF3 development defaults | As written: BlueField targets | Re-measured per host class; a generic-host number never stands in for a BF3 target [ARCH] (MVP §24 L1777) |
+| §9 stage rows and real-card CT-ADM rows | As written | Card rows are unchanged, and BlueField `NOT_AVAILABLE` rows stay open (D35.5). A work package re-targeted to generic hosts adds a generic-host row; its card row stays as a deferred card re-run [ARCH] (MVP §24 L1777, L1779) |
+
+**Status** [ARCH] (MVP §24 L1780): a `generic-host` node is not deployable, and records no generic-host evidence,
+until SEAM-19 §3.28's item-2 rules exist. The generic preset and its host match (OD-DEP-32) are not implemented yet.
 
 ## 4 Invariants
 
@@ -1859,3 +1886,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: §11 SEAM-03 row names `LookupLimits` as SEAM-08 C2 method 6 crossing as SEAM-03 plain values and record-body bytes (no `nv-stx-metadata` → `nv-stx-admission` edge); `ADM_PREAUTH_BUDGET` is the single pre-auth exhaustion code, raised by SEAM-12 `PreAuthGate` too (§3.16 rule, §6.1 row, §11 SEAM-12 row); `CapKind` `BudgetExtend` = 12 cited as allocated in SEAM-14 §3.15 (§3.8.2, §11 SEAM-14 row, OD-ADM-09 options and default text) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA queue and pool qualification name the D26 pin (DOCA 3.5.0098); the §8 load-test row and §10 real-card note follow D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-ADM-18 (a) closed (DEP owns the static render-time fit, ADM the runtime namespace and context admission; consistent with SEAM-26 §3.10), its row keeping its default text. No dimension, code, invariant or test changed |
+| 0.3 | 2 November 2026 | D35 contract PR (a), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.25 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The physical BF3/BF4 co-resident measurements stay the BlueField acceptance. Generic-host acceptance is re-measured per host class, and generic numbers are never compared with BlueField gates. The accelerator/DOCA queue budget is an empty pool on a generic host. "Never move mandatory metadata off-DPU" reads "off the node's execution domain" there. Same-line `bluefield` markers are on the two §3.24 rows (profile acceptance and metadata placement). No dimension, code, ID, invariant or test added. No BlueField rule is relaxed. The generic preset and its host match (SEAM-19 OD-DEP-32), on which the generic pools depend, are not implemented yet |

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -2593,7 +2593,7 @@ in §3.20 or §11; this seam guarantees that its routes, schemas, CLI and errors
 
 | Rule | Citation |
 |---|---|
-| One signed ARM64 core-only package contains the minimal Rust host, the small CLI (`nv-stxctl`), mandatory runtime dependencies and a service/configuration manifest; installation is one supported package-manager/provisioning operation on a qualified OS, followed by explicit enable/claim through the existing API/CLI (§3.10.3). It requires no container stack, BSP reflash, DOCA, TiKV, plugins, embedded console or SDK | MVP §3 L183; CPD §1 L37 |
+| One signed ARM64 core-only package contains the minimal Rust host, the small CLI (`nv-stxctl`), mandatory runtime dependencies and a service/configuration manifest; installation is one supported package-manager/provisioning operation on a qualified OS, followed by explicit enable/claim through the existing API/CLI (§3.10.3). It requires no container stack, BSP reflash, DOCA, TiKV, plugins, embedded console or SDK (`bluefield` profile; `generic-host`: §3.29) | MVP §3 L183; CPD §1 L37 |
 | Dormant preinstallation has no process, listener, job or traffic; once enabled the host supplies its secure API and local users without waiting for a plugin; enrollment, external integrations and provider activation remain explicit actions | MVP §3 L185; MKT §1 L31 |
 | An enabled empty host serves secured management only on its configured management interface and does not alter firmware/NIC/switch state or initialize DPDK, hugepages, RDMA/pinned buffers, the GPU or object-storage probing | MKT §1 L31; MVP §3 L189 |
 | No NVIDIA integration is required for zero-plugin local management, and no privileged adapter grants tenant hardware authority | MVP §3 L214 |
@@ -2623,7 +2623,7 @@ in §3.20 or §11; this seam guarantees that its routes, schemas, CLI and errors
 | Human administration, workload identities and emergency local CLI access remain distinct identity paths; no tenant code mints authority or registers authentication routes; device attestation and KMS leases stay distinct from workload credentials | FUTURE-AI-DATA-CENTER-PLAN §8 L123; FUTURE-FEATURES §FF-001 L60 |
 | Three claim types stay separate in policy, APIs and audit: hardware-measured evidence, administrator-authorized software/configuration and runtime observations; an agent-reported executable hash is never presented as a hardware measurement. [PROPOSED] `S/admission/*` and node attestation views carry a `claim_class` field on every claim, with the `nv_stx_types::ClaimClass` wire names `hardware_measured`, `administrator_authorized`, `runtime_observed` (SEAM-02 §3.7; the same values as SEAM-18 §3.5 field 19) | MVP §3 L262 |
 | Evidence coverage, admission decisions, expiry/revocation and administrator changes are audited, and the actual trust profile is exposed through the CLI, management API, reliable telemetry and recovery procedures; the `attestation` command group exposes inventory, coverage, admitted roles, generations, last verification, expiry, revocation/quarantine reasons and safe recovery | MVP §3 L270; MVP §15 L1073 |
-| A replacement BlueField is enrolled and its fresh NVIDIA evidence validated against approved references before its desired configuration is recovered from the surviving quorum; operational identity and key leases follow role admission | MVP §17 L1202; ADMIN §9.4 L319 |
+| A replacement BlueField is enrolled and its fresh NVIDIA evidence validated against approved references before its desired configuration is recovered from the surviving quorum; operational identity and key leases follow role admission (`bluefield` profile; `generic-host`: §3.29) | MVP §17 L1202; ADMIN §9.4 L319 |
 
 #### 3.28.3 Roles, namespaces and isolation
 
@@ -2795,12 +2795,12 @@ L357, L384). Unknown fields are rejected (§5).
 
 | Rule | Citation |
 |---|---|
-| The PDK requires an actual dedicated BF3/BF4 (owned or exclusive remote access) running native ARM64 nv-stx services, shared XFS, TiKV/PD, plugin runtime and S3/management APIs; a laptop runtime, VM, emulated card, in-memory database or alternate object engine is never an integration target | MVP §1 L22; PDE §1 L11; MKT intro L11; CPD intro L11 |
+| The PDK requires an actual dedicated BF3/BF4 (owned or exclusive remote access) running native ARM64 nv-stx services, shared XFS, TiKV/PD, plugin runtime and S3/management APIs; a laptop runtime, VM, emulated card, in-memory database or alternate object engine is never an integration target (`bluefield` profile; `generic-host`: §3.29) | MVP §1 L22; PDE §1 L11; MKT intro L11; CPD intro L11 |
 | The PDK deploys core and plugins through the production enrollment and management framework, acts as the registered console and reuses core-upgrade, upload, installation, configuration and status operations; it provides no alternate installer, direct database control plane or permanent debug service; development extensions exist only for an enrolled card in locally enabled development mode; only admission policy and enabled diagnostics differ from production | MVP §1 L22; MVP §20 L1532; PDE §1 L15; DIST §2 L41; DIST §2.2 L73; ADMIN §9.5 L328; CPD intro L21 |
 | Development mode accepts unsigned debug builds through the same upload/install/upgrade operations and records the bypass, while hashes, bounds, compatibility and authentication stay enforced; it never waives TLS, caller authorization, target/digest/ABI checks, budgets or scope; production keeps signed artifacts, admitted provenance, device/service admission and restricted diagnostics | MVP §4 L310; MKT §1 L23; PDE §1 L17 |
 | Unsigned core debug builds become eligible only after the privileged local development command and install through the enrolled core-upgrade operation; the operator enables development with the card CLI before unsigned remote updates or debug sessions are accepted | ADMIN §9.5 L330; DIST §2.2 L69; MVP §18 L1335 |
 | Developer tools (`nv-stx-plugin`) automate build/test/pack/deploy without signing while development mode is active; independent authors need card access but no public registry membership; templates generate typed interfaces, configuration schemas (empty when there are no settings), fixtures and capability declarations, and authors implement handlers and bounded callbacks, not a web server | MVP §4 L314; MKT §11 L511, L533 |
-| `nv-stx-plugin new <name> --template rust-multi-hook`, `test`, `dev`, `pack` are the CLI verbs; `dev` attaches only to an authorized registered BF3/BF4 in explicit development mode and may deploy an empty core or a selected storage profile and create disposable synthetic tenants/buckets through the same management APIs, never auto-installing hidden providers; the PDK creates authorized disposable identities on the target and needs no production account | MKT §11 L536, L543, L551 |
+| `nv-stx-plugin new <name> --template rust-multi-hook`, `test`, `dev`, `pack` are the CLI verbs; `dev` attaches only to an authorized registered BF3/BF4 in explicit development mode and may deploy an empty core or a selected storage profile and create disposable synthetic tenants/buckets through the same management APIs, never auto-installing hidden providers; the PDK creates authorized disposable identities on the target and needs no production account (`bluefield` profile; `generic-host`: §3.29) | MKT §11 L536, L543, L551 |
 | A versioned PDK machine API exposes scaffold, build, test, target lifecycle, deployment, fixtures, trace/log collection, debug/fault controls, analysis and repeatable bundles; the CLI and thin MCP adapter use it; remote tools ride the registered console connection; SSH core recovery uses existing OS access with no public debugger port and no hidden path around management authority; configuration forms are previewed locally while scope, choices, callbacks and enforcement run on the card | MKT §11 L545, L551; CPD §2 L76; PDE §4 L72, L74; PDE §8 L177 |
 | The thin MCP client reaches the PDK backend over stdio or an authenticated local connection; development capabilities extend the channel only while the card's mode and session generation allow them | PDE §4 L74 |
 | One supported `dev` workflow checks prerequisites, installs the selected real stack, seeds synthetic fixtures and exposes test/debug tools, headless before any GUI; missing hardware, storage or resources is an explicit prerequisite failure, never a workstation fallback | PDE §4 L93 |
@@ -2832,6 +2832,36 @@ L357, L384). Unknown fields are rejected (§5).
 | Confidential register rows that reuse MGT routes: API-C01 namespace creation with immutable profile, API-C07 freshness, API-C10 recovery through canonical `/v1/recovery`, API-C14 qualification manifests; C0 imports evidence through `S/qualification-manifests`; C7/C8 advertise only the accepted profile with authorization, error, lifecycle and conformance evidence for every operation | COV §9 L219, L225, L228, L232; COV §10 L239, L246, L247 |
 | M1 billing (CP-023): billing is a core administrative capability that does not wait for the marketplace or graphical console; tenant administrators cannot edit metered totals, system prices, credits or payment state without an explicit granted billing action and edit only delegated contact fields; finalization persists a metering watermark and immutable inputs, and missing source intervals block unqualified finalization; M1 covers account/plan/rate administration, base meters, scoped usage, invoice drafts/finalization, adjustments and exports/payment references; no payment-card secrets are stored; rating runs outside the I/O path with explicit currency/precision and pinned prices (semantics SEAM-25) | ADMIN §7 L222, L237, L241; MVP §15 L1065, L1067; CPD §4 L163; COV §2 L57 |
 | M1 administrative acceptance includes the full real-card PDK loop (bootstrap, register, enable, build, upload, install, configure, test, breakpoint, trace, analyze, fix, redeploy, disable) through API/CLI and the Claude Code/MCP path; development-mode acceptance rejects remote enablement and active production targets; authentication acceptance pairs valid logins with wrong issuer/subject/realm, audience, nonce/CSRF, replay and stale-generation cases; distribution acceptance covers interrupted upload/install/core-update recovery and explicit requalification; plugin-management acceptance races, warning checks and API-COVERAGE entries per MKT §17 items 11 and 21-30 | ADMIN §9.5 L346; CPD §6 L259, L263; DIST §6 L153, L155; MKT §17 L751, L761-L770; MKT §16 L724-L727 |
+
+### 3.29 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). The profiles, host classes, "BlueField exists" definition and install-time match
+are defined once in SEAM-19 §3.28; this subsection only says how this seam's statements read in each profile.
+Nothing here relaxes a `bluefield` rule. [ARCH] Until the operator decides D35.2, `generic-host` is for development
+and test only (MVP §24 L1776).
+
+**What does not change.** [ARCH] The management model already fits a generic host: a node is one host running
+`nv-stx-agent` with its built-in management host, and every node route is keyed by `{node_id}` with no
+card-specific path (§3.12). The agent/console split is unchanged: `nv-stx-console` stays on `mgmt-host` (SEAM-19
+§3.1, §3.28.1), and the channel, enrollment, development mode and recovery rules apply as written, reading "card" as
+"node" (MVP §24 L1773).
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §1.3 diagram, "One BlueField card" | As written | One generic-host node, with the same processes |
+| §3.28.1 "One signed ARM64 core-only package" | As written: `aarch64-unknown-linux-gnu` | One signed core-only package per (profile, architecture): `generic-host` on `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, with no DOCA, NVIDIA shim or native provider (SEAM-19 §3.28.2). Installing a package of the other profile is refused at SEAM-19 §3.28.2 step 5 with `DEP_TARGET_MISMATCH`, and `/v1/system/upgrades` surfaces that refusal unchanged [PROPOSED, D35 item 2] |
+| §3.20 node `/accelerators` | As written | Reports no accelerators: a generic host has no CP-015, DOCA engine or NVIDIA adapter (MVP §24 L1775) |
+| §3.20 `S/transport-profiles` | As written | Offers only the profiles SEAM-09 defines for `generic-host`. The SEAM-09 `generic` profile becomes selectable only once the SEAM-09 OD-TR-19 configuration-time refusal exists here (R-J) [PROPOSED, D35 item 2] |
+| §3.28.2 replacement enrollment with "fresh NVIDIA evidence" | As written | No NVIDIA evidence exists; a replacement generic node is admitted only as `DevelopmentNone` until D35.2 (SEAM-13 §3.27, OD-ID-26) [ARCH] (MVP §24 L1776) |
+| §3.28.8 NVIDIA adapter `SoftwareIntegrationDescriptor` and the optional DMS adapter | As written | Not present: no SEAM-26 NVIDIA adapter runs on a generic host (SEAM-19 §3.28.1) |
+| §3.28.11 "The PDK requires an actual dedicated BF3/BF4 ... a VM ... is never an integration target" | As written: card PDK evidence is unchanged | PDK use on a generic host is allowed for development, and its results are generic-host evidence only, never card or BlueField PDK evidence [ARCH] (MVP §24 L1777) |
+| §3.28.11 `nv-stx-plugin dev` "attaches only to an authorized registered BF3/BF4" | As written | May also attach to an authorized registered generic-host node in explicit development mode; the results are generic-host evidence only [ARCH] (MVP §24 L1777) |
+| §3.18.6 repro-bundle `cards[]` (SKU, firmware, BSP, DOCA) | As written | One entry per node; how a generic host fills the card-only fields is settled with the bundle code [PROPOSED, D35 item 2] |
+| §9 stage rows (M3 footprint qualification "on each BF3/BF4 platform") and real-card CT-MGT rows (CT-MGT-01 "the real ARM64 core" included) | As written | Card rows are unchanged, and BlueField `NOT_AVAILABLE` rows stay open (D35.5). A work package re-targeted to generic hosts adds a generic-host row; its card row stays as a deferred card re-run. Each row is satisfied only by evidence of its own class [ARCH] (MVP §24 L1777, L1779) |
+
+**Status** [ARCH] (MVP §24 L1780): a `generic-host` node is not deployable, and records no generic-host evidence,
+until SEAM-19 §3.28's item-2 rules exist. The rules above tagged `[PROPOSED, D35 item 2]` are not implemented yet.
 
 ## 4 Invariants
 
@@ -3436,3 +3466,13 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   the exit table follows SEAM-20 0.5. Row 12 now reads "`outcome_unknown`; any kind with `effect = unknown`", and row 13
   names its three kinds. SEAM-20 is normative and this seam adds no codes, so the version is unchanged (editorial, no
   contract change).
+- 0.6 (2 November 2026, D35 contract PR (a), lane nv-stx as doc owner): the `generic-host` deployment profile
+  (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the
+  operator). New §3.29 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The signed core-only package
+  becomes one per (profile, architecture), and SEAM-19 §3.28.2 refuses an install of the other profile. Card PDK
+  evidence is unchanged, and PDK use on a generic host is generic-host evidence only. Routes stay keyed by `node_id`,
+  the agent/console split is unchanged, and `/accelerators` reports none on a generic host. Same-line `bluefield`
+  markers are on four §3.28 rows (the core-only package, replacement enrollment, the PDK target and `nv-stx-plugin
+  dev`). No ID added. No BlueField rule is relaxed. The rules tagged "D35 item 2" (per-profile packages and the
+  install refusal, the `generic` transport-profile gate behind OD-TR-19, the repro-bundle fields) are not
+  implemented yet.

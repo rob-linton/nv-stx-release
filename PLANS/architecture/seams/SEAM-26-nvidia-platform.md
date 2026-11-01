@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-26 / nvidia-platform / NVP |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-nvidia-platform/SKILL.md` |
@@ -15,7 +15,7 @@
 
 ## 1 Purpose and boundary
 
-nv-stx runs on BlueField cards that already carry NVIDIA/OEM software: OVS, the DOCA Telemetry Service,
+nv-stx runs on BlueField cards (`bluefield` profile; `generic-host`: §3.31) that already carry NVIDIA/OEM software: OVS, the DOCA Telemetry Service,
 kubelet, DMS, BMC/RShim, and on managed fleets DPF, Mission Control or BCM. This seam is the contract that
 lets nv-stx coexist with that software without ever competing with it. It fixes **who owns each platform
 resource, how ownership is delegated and versioned, how pre-existing software is counted, how an integration
@@ -1607,6 +1607,57 @@ their typed `details`. SEAM-18 §3.6 lists the `0x000Exxxx` `nvp` range row; the
 | `details` carry IDs, selectors, generations and references only; never credentials, vendor tokens, secret configuration or customer content | [ARCH] audit stores no keys or plaintext payloads (MVP §16 L1095); secret exclusion (ADMIN §9.7 L362) |
 | Codes are append-only; a retired kind stays listed as "Retired" and its code is never reused | [PROPOSED] (SEAM-18 §3.6) |
 
+### 3.31 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). SEAM-19 §3.28 defines the profiles, the host classes and when "a BlueField
+exists"; this subsection does not redefine them. It splits this seam by profile: a **generic core** that means the
+same on any host, and the **`bluefield`-only** parts. Every `bluefield` rule stays as written: the generic profile
+adds rules and never relaxes one.
+
+- **Status** [ARCH] (MVP §24 L1780). A `generic-host` node is not deployable, and records no generic-host evidence,
+  until D35 item 2 lands (SEAM-19 §3.28). Until the operator decides D35.2, `generic-host` is for development and
+  test only (MVP §24 L1776).
+- **No NVIDIA adapter on a generic host** [ARCH] (MVP §24 L1775; SEAM-19 §3.28.1). A generic host carries no
+  NVIDIA/OEM BlueField software and gets no SEAM-26 NVIDIA adapter. A ConnectX NIC on a plain host does not change
+  this.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §1 premise "nv-stx runs on BlueField cards" and the §2 "One BlueField card" diagram | As written (marked) | A generic host has no BlueField platform software. Only the generic core below applies |
+| **Generic core.** §3.3 `WritableDisk` and `StorageController`; §3.8 `OwnershipGuard` and the helper `ProvisionPool`/`MountPool` enforcement point; INV-NVP-01, -02, -37, -45 | As written | Applies. nv-stx-storage (CP-014) owns the host's own direct NVMe and its controller through `OwnershipGuard` (SEAM-04 OD-PF-23), and the helper refuses `ProvisionPool`/`MountPool` without a matching `OwnershipClaim` (§3.8). On EC2, only instance-store NVMe is eligible (SEAM-19 INV-DEP-60). The §3.2 selector for each host class's NVMe is qualified in phase 0 [PROPOSED] |
+| **Generic core.** §3.3 `ClockServo`; §3.22 `ClockQualitySource`; INV-NVP-30 | As written | Applies. The servo owner is the OS time service (for example chrony) or `platform-os`; nv-stx only reads clock quality and never sets time. On EC2 the clock source is the host's own configuration; which source it is and what quality it reports are qualified in phase 0 |
+| **Generic core.** §3.4-§3.7 owner catalogue, ownership records, delegations, storage and transfer; INV-NVP-03, -04, -44 | As written | Applies unchanged, reading "card" as "node" |
+| **Generic core.** §3.10 platform baseline; INV-NVP-07, -08, -09 | As written | Applies. The baseline is the host's pre-existing OS services, declared and counted, never disabled or capped |
+| **Generic core.** §3.12 `IntegrationStatus` and its facets; INV-NVP-12, -13; INV-NVP-05 | As written | Applies. With zero adapters, status shows no integration, and the empty core makes no vendor call |
+| **Generic core.** §3.13 `PlatformMatrixRow`; INV-NVP-10, -11 | As written | Applies, with the generic rows proposed below |
+| INV-NVP-06 (no BFB or firmware flash; no NIC, eSwitch, OVS, routing or clock change) | As written | Holds. nv-stx changes no firmware, NIC, routing or clock state on a generic host either |
+| **`bluefield` only.** §3.3 `DeviceLifecycle` (DPF, BMC); §3.16 `PlatformLifecycleAdapter`; §3.17 owner-executed maintenance and task adoption; INV-NVP-14 to -18 | As written | No subject: no lifecycle owner or adapter exists. The rules are not relaxed |
+| **`bluefield` only.** §3.3 `SteeringDomain` (OVS), `MirrorSession`, `NetworkFunction`/`SubFunction` (SF/VF), `QueueAllocation`; the §3.8 CP-015, NET plane-binding and mirror enforcement points | As written | No subject: no CP-015, OVS or eSwitch exists. Binding sockets on an OS-configured interface needs no delegation (§3.3 note) |
+| **`bluefield` only.** §3.3 `RecoveryChannel` (RShim, BMC); §3.8 BMC evidence point; INV-NVP-38 | As written (marked) | No subject |
+| **`bluefield` only.** §3.11 `SoftwareIntegrationDescriptor`; §3.14-§3.15 adapter hosting and families; §3.18-§3.21 security signals, advice, enforcement proposals and DTS telemetry; §3.27 NVI map; INV-NVP-19 to -27, -31, -35, -36 | As written | No subject: no NVIDIA adapter is installed. INV-NVP-40 holds (no adapter is mandatory), and no rule is relaxed |
+| INV-NVP-32 to -34, -39, -41 (isolation, tenant views, credential references, no hardware authority or host-memory DMA through bucket bindings) | As written | Hold unchanged |
+| **`bluefield` only.** §3.23 inspection-gateway (Tower) profile | As written | No Tower profile exists. INV-NVP-28 coverage reporting and INV-NVP-29 apply unchanged; no RDMA payload path exists to cover |
+| **`bluefield` only.** §3.24 embedded-BlueField profile; INV-NVP-42; OD-NVP-20 | As written (marked) | No subject |
+| **`bluefield` only.** §3.25 dedicated KMS card; INV-NVP-43 | As written (marked) | No subject. Until D35.2, a generic host runs only the development KMS (`kms-custody-colocated-dev`, SEAM-22 §3.25; MVP §24 L1776) |
+| **`bluefield` only.** §3.28 fsp01 mapping | As written | No subject |
+| **`bluefield` only.** INV-NVP-46 (DPU device evidence) | As written (marked) | A generic host has no DPU evidence and is admitted only for development until D35.2 (SEAM-13 OD-ID-26). No observation, attestation or report substitutes for device evidence, and no integration approves its own identity |
+| **`bluefield` only.** INV-NVP-47 (BlueField count and mode) | As written (marked) | No subject. A generic host never claims a BlueField |
+| §9 stage table and real-card CTs | As written; card rows unchanged | A generic-host result is generic-host evidence only. It never satisfies a card or BlueField row, and those rows stay open [ARCH] (MVP §24 L1777, L1779; SEAM-19 INV-DEP-61) |
+
+**Generic matrix rows** [PROPOSED, D35 item 2]. These are proposals, not records:
+
+| Proposed slug | Class | Dimensions that differ from a card row |
+|---|---|---|
+| `gen-x86_64-nvme-dev` | `Development` | Host class `generic-x86_64-nvme` and CPU model; OS, kernel and glibc (on EC2, Ubuntu 22.04 with glibc 2.35, SEAM-19 §3.28.4); XFS; TiKV/PD; storage topology on the host's own NVMe (on EC2, instance store, ephemeral); no BlueField generation, SKU, firmware, BFB, DOCA, NIXL, UCX or cuObject dimension; TCP-only fabric |
+| `gen-aarch64-graviton-nvme-dev` | `Development` | As above, with host class `generic-aarch64-nvme` and an AWS Graviton CPU |
+
+- `MatrixDimensions` makes `bf_generation` and `bf_sku` required today, and `FabricKind` has no TCP-only value. A
+  generic row needs a host dimension in place of the BlueField ones, and a TCP-only fabric value. That is code for
+  D35 item 2, and nothing exists yet.
+- Until D35.2 is decided, generic rows are `Development` class only. A generic row never satisfies a `bluefield`
+  claim (INV-NVP-10).
+
 ## 4 Invariants
 
 | ID | Invariant | Tag | Test |
@@ -1648,16 +1699,16 @@ their typed `details`. SEAM-18 §3.6 lists the `0x000Exxxx` `nvp` range row; the
 | INV-NVP-35 | Adapters dispatch only operation IDs in their descriptor's allowlist; there is no generic vendor-command proxy | [ARCH] (ADMIN §9.3 L307; ADMIN §9.7 L358; NVI §2 NVI-10 L79) | CT-NVP-18 |
 | INV-NVP-36 | An adapter crash or disable leaves local host management and recovery usable and fences the adapter's authority and new work | [ARCH] (NVI §3 L138; ADMIN §9.7 L368) | CT-NVP-35 |
 | INV-NVP-37 | The same writable backing device is never owned by kernel XFS (CP-014) and an independently owning SNAP/SPDK engine at the same time; a stopped vendor process does not prove release | [ARCH] (NVI §2 NVI-09 L73) | CT-NVP-40, CT-NVP-09 |
-| INV-NVP-38 | A recovery channel (RShim, BMC) is used only after explicit selection; it is never seized automatically | [ARCH] (NVI §2 NVI-11 L85) | CT-NVP-39 |
+| INV-NVP-38 | A recovery channel (RShim, BMC) is used only after explicit selection; it is never seized automatically (`bluefield` profile; no subject in `generic-host`, §3.31) | [ARCH] (NVI §2 NVI-11 L85) | CT-NVP-39 |
 | INV-NVP-39 | Bucket bindings and tenant installations never confer hardware authority or platform contract families | [ARCH] (ADMIN §9.7 L362; MKT §9 L454) | CT-NVP-36 |
 | INV-NVP-40 | Adapters are optional packages: no mandatory CP identifier, no second integration daemon or database, nothing started by installation alone | [ARCH] (MVP §20 L1542; NVI §3 L123; CPD §4 L173) | CT-NVP-11 |
 | INV-NVP-41 | Host-memory DMA privileges are never granted to a bucket plugin, and introspection is never enabled automatically on installation | [ARCH] (NVI §2 NVI-03 L35) | CT-NVP-36 |
-| INV-NVP-42 | The embedded-BlueField profile is admitted only with recorded owners for flow rules, port configuration and device lifecycle, reserved infrastructure resources, no enrolled tray drives and unchanged rack truth | [ARCH] (MVP §19 L1394, L1400; MVP §3 L82) | CT-NVP-37 |
-| INV-NVP-43 | A KMS card's lifecycle and recovery-channel owners are inside the KMS trust boundary; no adapter or proposal can cause key release | [ARCH] (MVP §10 L665; NVI §3 L129-L130) | CT-NVP-38 |
+| INV-NVP-42 | The embedded-BlueField profile is admitted only with recorded owners for flow rules, port configuration and device lifecycle, reserved infrastructure resources, no enrolled tray drives and unchanged rack truth (`bluefield` profile; no subject in `generic-host`, §3.31) | [ARCH] (MVP §19 L1394, L1400; MVP §3 L82) | CT-NVP-37 |
+| INV-NVP-43 | A KMS card's lifecycle and recovery-channel owners are inside the KMS trust boundary; no adapter or proposal can cause key release (`bluefield` profile; no subject in `generic-host`, §3.31) | [ARCH] (MVP §10 L665; NVI §3 L129-L130) | CT-NVP-38 |
 | INV-NVP-44 | The host journal's ownership records are never imported as cluster authority; cluster-desired ownership arrives only as signed desired configuration | [ARCH] (CPD §1 L45, L49; SEAM-19 §3.20); mechanism [PROPOSED] | CT-NVP-10 |
 | INV-NVP-45 | A delegation is `Revoked` only after the delegate confirms release including DMA fencing | [ARCH] (NVI §5 L156; NVI §2 NVI-09 L73) | CT-NVP-09 |
-| INV-NVP-46 | Security observations, GPU attestation results and capability reports never substitute for DPU device evidence; no integration approves its own identity or key release | [ARCH] (NVI §2 NVI-12 L91) | CT-NVP-24 |
-| INV-NVP-47 | A physical BlueField count, its presence or its DPU execution mode is never derived from fleet-manager mode settings or management-address counts (Mission Control noDPU/DPU); hardware presence never implies spare capacity or permission to install nv-stx | [ARCH] (MVP §19 L1392) | CT-NVP-43 |
+| INV-NVP-46 | Security observations, GPU attestation results and capability reports never substitute for DPU device evidence; no integration approves its own identity or key release (DPU evidence: `bluefield` profile; `generic-host`: §3.31) | [ARCH] (NVI §2 NVI-12 L91) | CT-NVP-24 |
+| INV-NVP-47 | A physical BlueField count, its presence or its DPU execution mode is never derived from fleet-manager mode settings or management-address counts (Mission Control noDPU/DPU); hardware presence never implies spare capacity or permission to install nv-stx (`bluefield` profile; no subject in `generic-host`, §3.31) | [ARCH] (MVP §19 L1392) | CT-NVP-43 |
 
 ## 5 Versioning and compatibility
 
@@ -1870,6 +1921,7 @@ S3 mapping follows SEAM-20 §3.20 by kind (for example `permission_denied` ⇒ `
 | OD-NVP-18 | Unit/slice for adapters | `nvstx-prov.slice` shared with CP providers; dedicated `nvstx-integration.slice` | `nvstx-prov.slice` with per-unit budgets from descriptors (no new slice) | M0 (with SEAM-19) |
 | OD-NVP-19 | Dependency direction of `nv-stx-platform` among L2 crates | (a) platform → auth only, net/transport/locks → platform; (b) move `ResourceOwnerRef`/ids into `nv-stx-types` (DM) so no same-layer edge is needed; (c) platform → extension-api | (b), as SEAM-01 OD-WS-20 (b), which records the same decision with the same default: `ResourceOwnerRef` (with `PlatformResourceKind`, `Selector`, `ResourceId`, `OwnerId`, `DelegationId`) and `ClockQualityObservation` (with `SyncState`, `EvidenceProvenance`) are declared in `nv-stx-types` (SEAM-02 §3.7a: SEAM-02 encoding, SEAM-26 semantics) and re-exported by `nv-stx-platform`; the only same-layer edge is platform → auth. (b) also lets the L1 `HelperRequest` carry `ResourceOwnerRef` (§3.8). (a) stays the alternative and requires all three edges net/transport/locks → platform to be added together, acyclic only with the SEAM-01 §3.3 `nv-stx-auth` forbidden edges in force. (c) is rejected: not in the SEAM-01 allowlist, and under (a) it closes a cycle through `nv-stx-transport` | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06, SEAM-14) |
 | OD-NVP-20 | Embedded compute-tray BF4: who owns `DeviceLifecycle`, `SteeringDomain` (flow rules, port configuration) and the recovery channels, and what may nv-stx hold? MVP §19 L1394 requires the owners to be identified before co-location but names none; the tray may be OEM-managed, under Mission Control (noDPU/DPU modes, MVP §19 L1392) or under DPF (BF4 Beta, MVP §19 L1396) | (a) OEM/fleet owner holds lifecycle and steering; nv-stx gets only `Use` on one dedicated SF/VF and `Allocate{quota}` on queues, no lifecycle delegation; (b) as (a) plus an `Operate{readiness.read, task.observe}` delegation through the owner's adapter; (c) operator hands nv-stx lifecycle of the tray DPU | (b): keeps one owner per resource and lets maintenance observe the owner's tasks; (c) is not recommended: the tray DPU's lifecycle also governs the compute client's connectivity (MVP §19 L1398), and it is legal only as an explicit operator/OEM assignment, never by nv-stx taking an existing controller's role (NVI §3 L131). Whichever owner is chosen, it must not make an external orchestration runtime mandatory for the storage service (MVP §19 L1394) | M0 embedded-feasibility record when selected (MVP §21 L1570); evidence at M3 (MVP §21 L1573) |
+| OD-NVP-21 | Seam shape after D35: this seam now holds a generic platform core that applies on any host (disk and controller ownership, clock quality, baseline, status, matrix) beside the `bluefield`-only NVIDIA integration (§3.31) | (a) keep one profile-tagged document, with §3.31's scope table marking the generic core and the `bluefield`-only parts; (b) split the NVIDIA integration into a separate seam later and keep SEAM-26 as the generic platform core | (a) until the M0 freeze: one document keeps the IDs, the code home `nv-stx-platform` and the cross-seam citations stable while the D35 code is pending; the choice is reviewed at the freeze | M0 freeze |
 
 ## 13 Change protocol
 
@@ -2009,3 +2061,4 @@ change (MVP §4 L349). [PROPOSED] A change to this seam changes, in the same com
 | 0.1 | 31 October 2026 | Cross-seam convergence round 2 (helper ownership field): §13 item 3 names the helper site as the `OwnershipClaim` check. The guarding checklist §B helper items now say `ProvisionPool`/`MountPool` carry `ownership: Vec<OwnershipClaim>`, never an `OwnershipProof`, with the SEAM-19 §3.6 refusal causes. No change to §3.8, INV-NVP-02 or CT-NVP-08; no ID renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DTS, DMS and the `lifecycle/card` row name the D26 pin (firmware 32.50.1002, BFB `bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod`, DOCA 3.5.0098) and D26's recorded-upgrade rule; the dev-card limitations and the §9 DEV-0 idle/drift runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back, in scope on fsp01); the SEAM-10 `vendor_pins_profile` ID is left to SEAM-10; "never flash BFB from the core" (NVI-11) unchanged; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Freeze tensions T1-T12 (lane nv-stx3, WP-M0-04 design note §6, #163 README; content agreed with lane nv-stx8). §3.2: new eMMC selector `blk/mmc.<host>` (T10), a card-scoped position naming the eMMC host controller by its ACPI `hid`:`uid` attributes (never the sysfs `:NN` instance counter), its ACPI namespace path when no `_UID` exists, or its device-tree path, in one canonical `%hh` form with no literal `/` inside the host path, never a kernel name or anything CID-derived (the CID contains the serial), "qualify in M0" with NO DATA if no stable identifier exists; the ABNF now defines the previously undefined `sel-char` and `nqn` (T12), with `nqn` bounded at 178 bytes so `blk/nvmeof.<nqn>/<nsid>` fits SEAM-02 §3.7a's 200-byte selector cap (a longer NQN is refused, never truncated; nv-stx review); committed records use non-serial forms (lane nv-stx2 redaction rule). §3.28: the NVMe-oF owner is `OwnerId 0x8000` `host-fsp01-nvmeof-target` (node-local, T7); the boot NVMe holds no pool and no TiKV/PD state (D24, D28 (a), T1); the eMMC is never formatted or wiped as part of the plan (D24, T2); the preamble says which facts are D26 post-upgrade. Matrix: new Draft row `dev-bf3-b3220-doca3.5-combined` with the D26 measured pin and `vendor_pins_profile = dev-bf3-b3220-doca-3_5_0098` (SEAM-10 0.2, #161; T8, T11); the `doca3.0` row was only `Draft`, so it is `Withdrawn` with its reason (the §3.13 state machine has no `Draft → Superseded`), never edited in place; the §3.13 slug example and the §9 M0 row name the 3.5 row. §9: DEV-0 temperatures are recorded, never a pull-back trigger (D25; T3, T9); DEV-4's multi-card items are release-gate evidence that never gates DEV-4 and report `NOT_AVAILABLE` on fsp01 (D24; T4); D24/D26/D28 cited where rows changed (T5). The guarding skill's red-flag note on SEAM-06's `ClockQualityObservation` re-export is resolved (SEAM-06 §3.15.4 already re-exports it from `nv-stx-types`; T6). No INV, CT or OD added, renumbered or retired; no [ARCH] statement changed. `SEAM_VERSION` 0.2 in `nv-stx-platform` and the catalogue. Dependent seams need no change: SEAM-19 §3.26 already places TiKV/PD on the 1 TB NVMe (D24), and SEAM-10 0.2 already defines the 3.5 vendor-pins profile |
+| 0.3 | 2 November 2026 | D35 contract PR (a), lane nv-stx. Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.31 splits this seam by profile in a scope table. The generic core applies on any host: disk and controller ownership through `OwnershipGuard`, including a generic host's direct NVMe, the helper pool guard, clock quality, the platform baseline, `IntegrationStatus` and `PlatformMatrixRow`. The `bluefield`-only parts are device lifecycle, steering, SF/VF, queues, recovery channels, the adapter families, the embedded-BlueField profile, the KMS card and the fsp01 mapping. A generic host gets no SEAM-26 NVIDIA adapter. Two generic matrix rows, x86_64 and Graviton aarch64, are proposed. Same-line markers are added to the §1 premise and to INV-NVP-38, -42, -43, -46 and -47. One ID is added: OD-NVP-21, on keeping one profile-tagged document until the M0 freeze or splitting out an NVIDIA-platform seam later. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The matrix code for generic rows is D35 item 2 and is not implemented yet; the `SEAM_VERSION` constant and the catalogue are stamped by the lead |

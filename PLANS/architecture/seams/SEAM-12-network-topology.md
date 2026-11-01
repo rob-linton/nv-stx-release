@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-12 / network-topology / NET |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-network-topology/SKILL.md` |
@@ -116,7 +116,7 @@ without a citation, or marked [PROPOSED], is [PROPOSED].
 | `nv-stx-plugin` (`tools/nv-stx-plugin/`) and `pdk-mcp` (`tools/pdk-mcp/`) | Developer tools | Reach the card only through the PDK console and its outbound channel (PDE L74); pdk-mcp uses stdio or an authenticated local connection to the PDK backend (PDE L74) | Open a debugger port or a direct card installer (PDE L74; DIST L61) |
 | HAProxy (third party) | TCP frontend tier | `mode tcp`, explicit `balance roundrobin`, every ready member an active backend (MVP §12 L828); forward the original TLS stream (MVP §12 L828); run redundant and sized for aggregate traffic (MVP §12 L836) | Terminate customer TLS, hold TLS keys, TiKV credentials or object metadata (MVP §3 L155; §12 L870); use cookies, source hashing, stick tables or `backup` servers (MVP §12 L828-L830); carry UDP/QUIC telemetry (MVP §16 L1193) |
 | TiKV/PD (third party) | Shared metadata deployment on storage cards; PD quorum on three approved DPUs initially, five for a two-failure target | Exchange authenticated database control traffic between members coordinated by the shared PD quorum (MVP §3 L124-L127, L167-L168) over TiKV's authenticated TCP/gRPC on the Control plane (MVP §6 L397); bind explicit addresses rendered from plane bindings [PROPOSED] | Be reachable from nv-stx-lb with raw credentials (MVP §12 L880); bind wildcard [PROPOSED] |
-| NVIDIA platform software and the admitted network owner (DPF/OVS/DMS/NVUE, BMC, RShim) | Owner of eSwitch/OVS/SF/VF/queue resources and recovery channels | Receive nv-stx's network requirements declaration and apply it through its supported interface (NVI L49); stay the single owner per steering domain (NVI L142) | Be bypassed by an nv-stx provider changing root forwarding (NVI L49); have its RShim channel seized (NVI L85) |
+| NVIDIA platform software and the admitted network owner (DPF/OVS/DMS/NVUE, BMC, RShim) (`bluefield` profile; `generic-host`: §3.20) | Owner of eSwitch/OVS/SF/VF/queue resources and recovery channels | Receive nv-stx's network requirements declaration and apply it through its supported interface (NVI L49); stay the single owner per steering domain (NVI L142) | Be bypassed by an nv-stx provider changing root forwarding (NVI L49); have its RShim channel seized (NVI L85) |
 | Standard S3 clients; cuObject/NIXL clients | External callers | Use namespace-bound HTTPS endpoints, path-style or virtual-hosted (MVP §7 L508); GPU clients send HTTPS control through HAProxy and exchange authorized RDMA payload with storage (MVP §3 L86-L131) | (n/a) |
 | Browsers and console users | Management and telemetry clients | Use authenticated sessions without credentials in URLs (MVP §16 L1157); open WebTransport sessions to advertised publishers (MVP §16 L1187) | (n/a) |
 | External HSM/KMS, IdP, telemetry/backup/notification destinations, registries | Permitted integration endpoints (MVP §3 L80; CPD L59) | Be reached only under explicit egress grants | Be reported as NVIDIA-attested (MVP §3 L280) |
@@ -135,14 +135,14 @@ diagram (MVP §3 L86-L152).
 | Code | Plane | Carries | Source | Physical expectation |
 |---|---|---|---|---|
 | 0x00 | `Local` | Same-card IPC: lb⇄storage control and payload (SEAM-08/09), local nv-stxctl, local recovery, colocated KMS, local telemetry producers, plugin worker sockets; explicit loopback TCP where a vendor component needs it | MVP §12 L934; MVP §10 L682; MKT L184 | `AF_UNIX`; `127.0.0.1`/`::1` only when named explicitly |
-| 0x01 | `Management` | Management HTTPS (agent), card-to-console channel, verifier evidence, HAProxy readiness probes, browser WebTransport to rack publishers, reliable 1 Hz SSE, OS SSH (not nv-stx) | MVP §3 L185; ADMIN §1.3 L65; MVP §12 L858; MVP §16 L1167, L1193 | OOB/management port (on DGX-class BF4, the RJ45 OOB port; MVP §19 L1386) |
+| 0x01 | `Management` | Management HTTPS (agent), card-to-console channel, verifier evidence, HAProxy readiness probes, browser WebTransport to rack publishers, reliable 1 Hz SSE, OS SSH (not nv-stx) | MVP §3 L185; ADMIN §1.3 L65; MVP §12 L858; MVP §16 L1167, L1193 | OOB/management port (on DGX-class BF4, the RJ45 OOB port; MVP §19 L1386) (`bluefield` profile; `generic-host`: §3.20) |
 | 0x02 | `Frontend` | Client HTTPS for S3 including cuObject control/completion; HAProxy to nv-stx-lb TCP forwarding; direct namespace endpoints | MVP §3 L80, L86-L131; MVP §12 L828, L836 | Data-plane uplink or a function on it assigned by the network owner |
 | 0x03 | `Control` | Inter-DPU authenticated TCP: SEAM-08 mTLS RPC (exec, meta, load, peer), TiKV/PD gRPC, KMS client traffic, telemetry producer batches and checkpoints, compatibility TCP/mTLS relay | MVP §12 L950; MVP §6 L397; MVP §10 L682; MVP §16 L1193 | Data-plane uplink, isolated from client networks [PROPOSED] |
-| 0x04 | `Fabric` | Inter-DPU RDMA (RoCEv2 or InfiniBand): relay windows, encoded record and fragment movement | MVP §12 L942-L949; MVP §2 L64 | Authenticated isolated fabric with qualified RDMA-compatible protection per profile (MVP §10 L647; §12 L956) |
-| 0x05 | `ClientRdma` | cuObject direct payload between storage workers and client registered memory (Dynamic Connection over RoCEv2/IB) | MVP §2 L64; MVP §12 L836, L928 | Client-reachable RDMA network; never via an HTTP proxy or NAT (MVP §12 L926) |
+| 0x04 | `Fabric` | Inter-DPU RDMA (RoCEv2 or InfiniBand): relay windows, encoded record and fragment movement | MVP §12 L942-L949; MVP §2 L64 | Authenticated isolated fabric with qualified RDMA-compatible protection per profile (MVP §10 L647; §12 L956) (`bluefield` profile; absent on `generic-host`: §3.20) |
+| 0x05 | `ClientRdma` | cuObject direct payload between storage workers and client registered memory (Dynamic Connection over RoCEv2/IB) | MVP §2 L64; MVP §12 L836, L928 | Client-reachable RDMA network; never via an HTTP proxy or NAT (MVP §12 L926) (`bluefield` profile; absent on `generic-host`: §3.20) |
 | 0x06 | `KmsPeer` | KMS member replication and recovery traffic | MVP §10 L676, L680 | KMS cards only; separate from Fabric |
 | 0x07 | `External` | Outbound integrations: telemetry export, backup targets, notification HTTPS, connector services, IdP, external HSM/KMS, registries (console host only) | MVP §3 L80; CPD L59, L97, L121, L127 | Per site policy; egress grants only (§3.5) |
-| 0x0F | `Platform` | Not nv-stx-owned: BMC/Redfish, RShim/tmfifo, PCIe/NVMe-oF host links, OVS/DPF control | NVI L85, L142; MVP §19 L1386 | nv-stx never binds a listener here; only the device-evidence collector (OD-NET-19) and admitted NVIDIA adapters dial Platform endpoints, under grants |
+| 0x0F | `Platform` | Not nv-stx-owned: BMC/Redfish, RShim/tmfifo, PCIe/NVMe-oF host links, OVS/DPF control | NVI L85, L142; MVP §19 L1386 | nv-stx never binds a listener here; only the device-evidence collector (OD-NET-19) and admitted NVIDIA adapters dial Platform endpoints, under grants (`bluefield` profile; empty on `generic-host`: §3.20) |
 
 ```rust
 // crates/nv-stx-net/src/plane.rs
@@ -230,8 +230,8 @@ pub struct ListenerOverride {
 |---|---|
 | Bind only explicitly configured interfaces/addresses or local transport; no wildcard fallback (`0.0.0.0`, `::`, empty host, "any") anywhere | [ARCH] (MVP §3 L185; ADMIN §1.2 L50) |
 | No automatic firewall, NIC, eSwitch, forwarding, routing, offload or host-connectivity change at install, enable or empty-core startup | [ARCH] (MVP §3 L185, L189; ADMIN §1.2 L50) |
-| After activation nv-stx still never changes those settings itself: any change it needs is declared to the admitted network owner, which applies it through its own supported NVUE/OVS/DPF interface; no nv-stx provider replaces the root forwarding configuration or interferes with existing host traffic | [ARCH] declaration to the owner and no root-forwarding replacement (NVI L49); one owner per steering domain (MVP §3 L212; NVI L142); "never itself, at any time" [PROPOSED] |
-| nv-stx integrates with an existing DPF, network or fleet owner rather than competing with its reconciliation | [ARCH] (MVP §3 L212) |
+| After activation nv-stx still never changes those settings itself: any change it needs is declared to the admitted network owner, which applies it through its own supported NVUE/OVS/DPF interface; no nv-stx provider replaces the root forwarding configuration or interferes with existing host traffic (`bluefield` profile; `generic-host`: §3.20) | [ARCH] declaration to the owner and no root-forwarding replacement (NVI L49); one owner per steering domain (MVP §3 L212; NVI L142); "never itself, at any time" [PROPOSED] |
+| nv-stx integrates with an existing DPF, network or fleet owner rather than competing with its reconciliation (`bluefield` profile; `generic-host`: §3.20) | [ARCH] (MVP §3 L212) |
 | An address missing from its interface, an unknown interface or an unsupported configuration is an explicit actionable failure; existing workloads stay unchanged; no substitute address is chosen | [ARCH] (ADMIN §1.2 L50) |
 | MTU is checked against `expected_mtu` and reported; nv-stx never changes MTU, ECN, PFC or queue configuration; those are fabric-wide owner settings | [ARCH] (MVP §18 L1236; NVI L49) |
 | Interfaces created by the network owner (SF/VF) are used only after the SEAM-26 ownership registry records nv-stx's delegated use | [ARCH] explicit, versioned delegation (MVP §3 L212; NVI L142) with registry mechanics in SEAM-26 |
@@ -1176,7 +1176,7 @@ Message formats, cadence and assignment semantics are SEAM-18. This seam fixes r
 | Snapshot and reliable assignment updates are the only discovery of publisher endpoints; the console never scans nodes | [ARCH] (MVP §16 L1157) |
 | No credentials in URLs | [ARCH] (MVP §16 L1157) |
 | How a browser presents the short-lived session credential to a publisher (for example as the first message on a reliable stream of the WebTransport session before any datagram is accepted) depends on what the pinned WebTransport stack and supported browsers allow, so it is decided in M0 | [PROPOSED] (OD-NET-22; MVP §23 L1686) |
-| Each admitted lb BlueField hosts a scoped shared fast publisher for producers in its own `(site, rack)`; producer shards are distributed across the active members, one logical shard per active member, with complete and disjoint producer assignments; the console subscribes directly to every advertised publisher it needs, and the 30 Hz path is producer → rack-local publisher → console with no cluster-wide 30 Hz relay or aggregation hop | [ARCH] (MVP §12 L824; §16 L1141, L1143, L1145; §18 L1315) |
+| Each admitted lb BlueField (`bluefield` profile; `generic-host`: an lb node, §3.20) hosts a scoped shared fast publisher for producers in its own `(site, rack)`; producer shards are distributed across the active members, one logical shard per active member, with complete and disjoint producer assignments; the console subscribes directly to every advertised publisher it needs, and the 30 Hz path is producer → rack-local publisher → console with no cluster-wide 30 Hz relay or aggregation hop | [ARCH] (MVP §12 L824; §16 L1141, L1143, L1145; §18 L1315) |
 | Publisher endpoints are learned only from the reliable versioned assignment descriptor (namespace scope, site/rack IDs and topology generation, shard IDs, expected producer membership, current publisher identity/endpoint, assignment generation, permitted successor endpoints, schema revision); discovery alone never grants access | [ARCH] (MVP §16 L1145); descriptor format owned by SEAM-18 |
 | Browser/server WebTransport versions, certificate handling, UDP reachability and API support are qualified before the fast channel is advertised | [ARCH] (MVP §16 L1189; §23 L1686) |
 | QUIC DATAGRAM gives encrypted, congestion-controlled but unreliable datagrams; only disposable current samples use them, while snapshots, dictionaries, gap/reset notices and subscription control stay on the reliable channel | [ARCH] (MVP §16 L1187, L1189; CHECK L224) |
@@ -1231,10 +1231,10 @@ pub struct NetworkRequirementsDeclaration {
 
 | Rule | Tag |
 |---|---|
-| Dedicated BF3/BF4 KMS cards when selected features need keys; three independent members for a one-member-loss target, across three racks for a one-rack-loss quorum target where those racks exist; five members for two member losses; one card supplies one voter | [ARCH] (MVP §10 L663, L676) |
+| Dedicated BF3/BF4 KMS cards when selected features need keys; three independent members for a one-member-loss target, across three racks for a one-rack-loss quorum target where those racks exist; five members for two member losses; one card supplies one voter (`bluefield` profile; `generic-host`: §3.20) | [ARCH] (MVP §10 L663, L676) |
 | Scoped KMS administration from remote console and CLI clients (MVP §3 L140) reaches nv-stx-kms only through the KMS card's management API (`agent.mgmt`, or the card's own E-01 channel) and the local `svc.supervisor` relay; cluster KMS operations dispatched by CP-023 on the cluster-authority card arrive at the KMS card's `agent.mgmt` over E-23 as `ProductDispatch(KmsAdmin)`; nv-stx-kms binds no administration listener | [ARCH] administration path exists (MVP §3 L140); route [PROPOSED] consistent with SEAM-22 §3.19 (OD-KMS-01) and SEAM-17 §3.21 |
 | Every key-bearing network hop and the named PQ conformance/authentication profile is verified in qualification; native HSM PQ is a provider-specific gate only when that provider is selected | [ARCH] (MVP §23 L1682) |
-| Before admitting a KMS card: exact restricted/host-isolation mode, IOMMU/DMA restrictions, management-network separation, signed boot/update policy, controlled debug/RShim/BMC access | [ARCH] (MVP §10 L665) |
+| Before admitting a KMS card: exact restricted/host-isolation mode, IOMMU/DMA restrictions, management-network separation, signed boot/update policy, controlled debug/RShim/BMC access (`bluefield` profile; `generic-host` runs only the development KMS until D35.2: §3.20) | [ARCH] (MVP §10 L665) |
 | `kms.client` accepts only TLS 1.3 with `X25519MLKEM768` and the admitted cipher; the negotiated group is verified before credentials or key material are sent | [ARCH] (MVP §10 L714, L722) |
 | No 0-RTT for key operations; resumption requires a fresh hybrid exchange; tickets invalidated on policy/identity change | [ARCH] (MVP §10 L730) |
 | No automatic retry, failover, proxy or resumption weakens the profile; every key-bearing hop, including KMS-to-HSM, has documented protection; a PQ frontend with an unqualified classical backend fails | [ARCH] (MVP §10 L730) |
@@ -1432,6 +1432,46 @@ pub trait CertResolver: Send + Sync {
 pub fn server_config(policy: TlsPolicyId, resolver: Arc<dyn CertResolver>, tickets: TicketScope)
     -> Result<rustls::ServerConfig, NetError>;   // max_early_data_size = 0 always (INV-NET-06)
 ```
+
+### 3.20 Deployment profiles (D35)
+
+[ARCH] Operator directive D35 adds a second deployment profile, `generic-host`, beside `bluefield`, never as a
+replacement (MVP §24 L1766-L1781). SEAM-19 §3.28 defines the profiles, the host classes and when "a BlueField exists";
+this subsection does not redefine them. It lists each BlueField-only statement of this seam and how it reads in each
+profile. Every statement not listed applies to both profiles unchanged, and nothing here relaxes a `bluefield` rule.
+
+- [ARCH] (MVP §24 L1773) TCP control is unchanged. On a `generic-host` node the `Control` plane, its listeners, mTLS
+  and the TLS policies are exactly as in §3.1-§3.7. Remote internal bulk uses the TCP/mTLS relay, and clients use
+  HTTPS.
+- [ARCH] (MVP §24 L1773, L1775) A `generic-host` node has no `Fabric` and no `ClientRdma` plane. Their listeners
+  (`lb.fabric` 0x0016, `storage.fabric` 0x0024, `storage.client-rdma` 0x0025) are absent, and they are never rebound on
+  another plane or address (INV-NET-01; §3.4 bind step 2, the absent-plane rule). Configuring either plane on a
+  generic node is refused [PROPOSED, D35 item 2].
+- [ARCH] (MVP §24 L1776) Until the operator decides D35.2, `generic-host` is for development and test only, with the
+  development KMS only. The dedicated KMS card rules and their admission checks (debug, RShim and BMC access) stay
+  `bluefield`. A generic host runs only the colocated development KMS (SEAM-22 §3.25), so `kms.peer` and the `KmsPeer`
+  plane are absent there, and `kms.local` follows INV-NET-21's colocated development rule.
+- [ARCH] (MVP §24 L1780) A `generic-host` node is not deployable, and records no generic-host evidence, until the
+  rules SEAM-19 §3.28 tags "D35 item 2" are implemented.
+
+| Statement in this seam | `bluefield` | `generic-host` |
+|---|---|---|
+| §2 network-owner row: "NVIDIA platform software and the admitted network owner (DPF/OVS/DMS/NVUE, BMC, RShim)" | Unchanged | The network owner is the host firewall, or the cloud security groups and VPC configuration, applied by the operator. There is no RShim or DPF. nv-stx still never changes them itself (INV-NET-02) [PROPOSED] |
+| §3.2 rows: "declared to the admitted network owner, which applies it through its own supported NVUE/OVS/DPF interface"; "integrates with an existing DPF, network or fleet owner" | Unchanged | Any change nv-stx needs is declared to the operator, who applies it to the host firewall or security groups; nv-stx never changes them itself, at any time [PROPOSED] |
+| §3.1 `Management` plane: "OOB/management port" | Unchanged | A management subnet, or a VPC management subnet on EC2. Every `Management` rule (no `Fabric`/`ClientRdma` on it, mTLS, pre-auth classes) is unchanged [PROPOSED] |
+| §3.1 `Fabric` (0x04) and `ClientRdma` (0x05) planes; §3.13 storage fabric and client RDMA | Unchanged | Absent, with their listeners (above) [ARCH] (MVP §24 L1775) |
+| §3.1 `Platform` plane (0x0F): BMC/Redfish, RShim/tmfifo, PCIe/NVMe-oF host links, OVS/DPF control | Unchanged | Empty: there is no RShim, tmfifo or DPF, and the node is not a DPU with host links. INV-NET-23 still holds [PROPOSED] |
+| §3.1 `KmsPeer` (0x06): KMS cards only | Unchanged | Absent until D35.2 (above) |
+| §2 rows: storage is "host of TiKV/PD and CP-019 on its card"; `nv-stx-frontend` is "HAProxy on a qualified BlueField"; §3.3 `pd.client`: "shared PD quorum on approved BlueFields" | Unchanged | Reads "on its node": TiKV/PD, CP-019 and a managed HAProxy run on generic-host nodes (SEAM-03 §3.26; SEAM-19 §3.28.1) |
+| §3.12: "Each admitted lb BlueField hosts a scoped shared fast publisher" | Unchanged | Reads "each admitted lb node" [PROPOSED] |
+| §3.13 `NetworkRequirementsDeclaration`: uplinks, VF/SF attachments, queues, steering capacity, MTU and RDMA capabilities to the NVUE/OVS/DPF owner | Unchanged | No RDMA, VF/SF or steering requirement exists. MTU is still checked and never set. The §3.17 firewall expectations document is what the operator applies to the host firewall or security groups [PROPOSED, D35 item 2] |
+| §3.14 dedicated BF3/BF4 KMS cards; "Before admitting a KMS card: ... controlled debug/RShim/BMC access" (MVP §10 L663, L665) | Unchanged | Not applicable until D35.2: development KMS only (above) [ARCH] (MVP §24 L1776) |
+| §3.15 BF3 SPDM evidence through BMC Redfish `ComponentIntegrity`; egress E-15 (device-evidence collector) and E-16 (NVIDIA adapters) | Unchanged | Absent: until D35.2 a generic host is admitted only for development (SEAM-19 §3.28.1), and no NVIDIA adapter exists on it (MVP §24 L1775) |
+| INV-NET-24 and CT-NET-35: no hidden TCP route for fabric traffic | Unchanged | Holds: with no fabric, remote internal bulk uses only `storage.xfer.compat` under SEAM-09's `generic` transport profile, explicitly configured, never a hidden route. How degradation is reported there is SEAM-09's [PROPOSED, D35 item 2] |
+| §3.17 firewall expectations: the `Fabric, ClientRdma` RDMA row | Unchanged | No such row; the other rows apply, and the operator applies them to the host firewall or security groups |
+| CT-NET-04: "`ovs-vsctl show` identical before and after activation" | Unchanged | The `ip addr/route` and nftables checks apply. On EC2 the security groups are also unchanged. A host without OVS records the OVS check as not applicable [PROPOSED] |
+| §3.18 fsp01 mapping | Unchanged (card fact) | Not applicable. A generic host's planes come from its own `NodeNetworkConfig` |
+| §9 stage rows and the real-card and multi-card levels of §10 | Unchanged; BlueField `NOT_AVAILABLE` rows stay open (D35.5) | A generic-host run is recorded at level `generic-host` or `multi-host` and never ticks a real-card or multi-card row [ARCH] (MVP §24 L1777, L1779; SEAM-19 §3.28.5) |
 
 ## 4 Invariants
 
@@ -1950,3 +1990,4 @@ Any change to this seam updates, in the same change set (router skill `nv-stx-se
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; §12 OD-NET-04 closed at (a) by operator decision, 31 October 2026 (D16): namespace-scoped contexts inside pooled nv-stx-lb instances, with MVP §9 L611 "namespace-private load balancer" read as that context (interpretation, MVP text unchanged; same decision as SEAM-08 OD-RPC-03 and SEAM-11 OD-TOP-01); §14 trace row added for the reading. D16 is the only decision routed to this seam and no M0 §11 recommendation applies here; version unchanged (0.1, pre-freeze draft); no ID added, renumbered or removed |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): flood, drain and pre-auth micro-benchmark run control (§8 thermal note, §9 M0 row, CT-NET-17 level cell) follows D25 (`card-guard` heartbeat, throttle-signal pull-back); the OD-NET-09 qualification target names the D26 pin (DOCA 3.5.0098; default otherwise unchanged); the 30-minute idle captures are measurement windows and stay; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-NET-05 (a) (same answer as SEAM-17 OD-MGT-07, SEAM-17 0.4), OD-NET-14 (the rule; the DEV-0 probe selects `oob_net0` or the declared collapse) and OD-NET-18 (TLS 1.3 only for non-S3 listeners) closed, each row keeping its default text. OD-NET-06 stays open: its input, WP-M0-04 task 5's port and listener conflict table, is NO_DATA until the post-upgrade fsp01 listener inventory is committed (`WP-M0-04-baseline-ownership-design.md` Task 5). No listener, port, invariant or test changed |
+| 0.3 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only, with the development KMS only. New §3.20 lists this seam's BlueField-only statements and how each reads in `generic-host`: TCP control is unchanged; there are no `Fabric` or `ClientRdma` planes, and their listeners are absent and never rebound elsewhere (INV-NET-01, the absent-plane rule); the OOB `Management` plane becomes a management subnet or VPC subnet; the network owner becomes the host firewall or the cloud security groups, which nv-stx still never changes itself; the `Platform` plane is empty; an "lb BlueField" reads "an lb node"; and the dedicated KMS card rules and their debug, RShim and BMC admission checks stay `bluefield`. The §2 network-owner row, the `Management`, `Fabric`, `ClientRdma` and `Platform` plane rows, the two §3.2 network-owner rows, the §3.12 lb publisher row and the two §3.14 KMS card rows carry a profile marker. No listener, port, ID, invariant or test is added or renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (refusing a fabric plane on a generic node, the generic transport profile on `storage.xfer.compat`, the firewall expectations for a generic host) are not implemented yet |

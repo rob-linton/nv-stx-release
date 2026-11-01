@@ -1029,6 +1029,9 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
             .map(|p| p.version.clone())
             .unwrap_or_default(),
         artifact_class: class.to_owned(),
+        // SEAM-01 INV-WS-55: dist writes no profile until D35 item 2 (both SEAM-19 step-4 verifiers refuse the field
+        // today); an absent profile is `bluefield`.
+        deployment_profile: None,
         profile: o.profile.clone(),
         target: o.target.clone(),
         cpu_baseline: cpu,
