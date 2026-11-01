@@ -1,0 +1,280 @@
+//! Read-only pool discovery, the pure half (SEAM-04 §3.2, 0.4).
+//!
+//! The functions here take facts already gathered from `/proc/self/mountinfo`, sysfs and each candidate's superblock,
+//! and turn them into `StorageDiscovery` records. They write nothing and act on nothing (CT-PF-30). Gathering the facts
+//! is the card half (WP-M0-12 task 3); the classification rules are the §3.2 step 3 table and the Never-candidates
+//! table.
+
+use std::collections::BTreeSet;
+
+use nv_stx_encoded_store::pool::{
+    Attachment, DescriptorPresence, DeviceIdentity, Exclusion, FabricTransport, MediaClass,
+    StorageDiscovery,
+};
+use nv_stx_errors::{NvStxError, pf};
+
+/// Upper bound on mountinfo lines accepted (a card has a few dozen).
+pub const MAX_MOUNTINFO_LINES: usize = 65_536;
+/// Upper bound on one mountinfo line, in bytes.
+pub const MAX_MOUNTINFO_LINE: usize = 4096;
+
+/// Mount points whose backing disk is the root/OS-state device (§3.2 Never-candidates table, 0.4).
+pub const OS_MOUNT_POINTS: [&str; 5] = ["/", "/boot", "/boot/efi", "/var", "/var/lib/nv-stx"];
+
+/// Bytes of the XFS superblock that `xfs_fs_uuid` needs: magic at 0..4, `sb_uuid` at 32..48.
+pub const XFS_SB_MIN: usize = 48;
+const XFS_SB_MAGIC: [u8; 4] = *b"XFSB";
+
+/// A device number `major:minor`.
+pub type DevNo = (u32, u32);
+
+/// One line of `/proc/self/mountinfo` (the fields discovery uses).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountEntry {
+    pub mount_id: u64,
+    pub dev: DevNo,
+    /// Field 4: the directory of the filesystem that forms the root of this mount (`/` unless a bind mount).
+    pub root: String,
+    pub mount_point: String,
+    pub fstype: String,
+    pub source: String,
+}
+
+/// One whole disk, as sysfs describes it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockDeviceFacts {
+    /// Kernel name, for example `nvme1n1`.
+    pub name: String,
+    pub dev: DevNo,
+    /// Device numbers of the disk's partitions.
+    pub partitions: Vec<DevNo>,
+    /// The NVMe controller's `transport` attribute as read (a trailing newline may remain); `None` for a non-NVMe disk.
+    pub nvme_transport: Option<String>,
+    pub identity: DeviceIdentity,
+    pub media_class: MediaClass,
+}
+
+/// What the read-only probe of one candidate mount found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateProbe {
+    pub mount_id: u64,
+    pub fs_uuid: [u8; 16],
+    pub size_bytes: u64,
+    pub free_bytes: u64,
+    pub descriptor: DescriptorPresence,
+    pub occupied: bool,
+}
+
+/// Everything discovery needs, gathered read-only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostFacts {
+    pub mounts: Vec<MountEntry>,
+    pub disks: Vec<BlockDeviceFacts>,
+    pub probes: Vec<CandidateProbe>,
+}
+
+/// Why discovery could not produce a trustworthy result. Travels only as the never-rendered source of a `PF_IO`
+/// error (SEAM-20 INV-ERR-05).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscoveryError {
+    /// A mountinfo line broke the format; carries the 1-based line number.
+    MountinfoMalformed(usize),
+    MountinfoTooLarge,
+    /// A mount at an OS mount point is backed by a block device no listed disk owns (for example device-mapper), so
+    /// the OS disk cannot be excluded with certainty.
+    OsDeviceUnresolved,
+    /// An XFS candidate's device is not a listed disk or partition, so it has no device identity.
+    CandidateDeviceUnresolved,
+    /// No probe result was supplied for an XFS candidate.
+    CandidateProbeMissing,
+}
+
+impl std::fmt::Display for DiscoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for DiscoveryError {}
+
+fn io_err(e: DiscoveryError) -> NvStxError {
+    NvStxError::builder(pf::PF_IO).source(e).build()
+}
+
+/// Decodes mountinfo's octal escapes (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
+fn unescape(field: &str) -> Option<String> {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        if c == b'\\' {
+            let digits = b.get(i.checked_add(1)?..i.checked_add(4)?)?;
+            let mut v: u32 = 0;
+            for &d in digits {
+                if !(b'0'..=b'7').contains(&d) {
+                    return None;
+                }
+                v = v
+                    .checked_mul(8)?
+                    .checked_add(u32::from(d.checked_sub(b'0')?))?;
+            }
+            out.push(u8::try_from(v).ok()?);
+            i = i.checked_add(4)?;
+        } else {
+            out.push(c);
+            i = i.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_dev(s: &str) -> Option<DevNo> {
+    let (ma, mi) = s.split_once(':')?;
+    Some((ma.parse().ok()?, mi.parse().ok()?))
+}
+
+fn parse_line(line: &str) -> Option<MountEntry> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    let sep = fields.iter().position(|f| *f == "-")?;
+    // fields 1-6 come before the optional fields; the separator is never one of them
+    if sep < 6 {
+        return None;
+    }
+    let tail = fields.get(sep.checked_add(1)?..)?;
+    let (fstype, source) = match tail {
+        [fstype, source, _super_options, ..] => (*fstype, *source),
+        _ => return None,
+    };
+    if fstype.is_empty() {
+        return None;
+    }
+    Some(MountEntry {
+        mount_id: fields.first()?.parse().ok()?,
+        dev: parse_dev(fields.get(2)?)?,
+        root: unescape(fields.get(3)?)?,
+        mount_point: unescape(fields.get(4)?)?,
+        fstype: unescape(fstype)?,
+        source: unescape(source)?,
+    })
+}
+
+/// Parses `/proc/self/mountinfo`. Any malformed line fails the whole parse (`PF_IO`): a partial mount table could hide
+/// the OS disk.
+pub fn parse_mountinfo(text: &str) -> Result<Vec<MountEntry>, NvStxError> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i >= MAX_MOUNTINFO_LINES || line.len() > MAX_MOUNTINFO_LINE {
+            return Err(io_err(DiscoveryError::MountinfoTooLarge));
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let n = i.saturating_add(1);
+        out.push(parse_line(line).ok_or(io_err(DiscoveryError::MountinfoMalformed(n)))?);
+    }
+    Ok(out)
+}
+
+/// Classifies a disk's attachment from its NVMe controller `transport` attribute (§3.2 step 3 table, 0.4).
+pub fn classify_attachment(disk: &BlockDeviceFacts) -> Attachment {
+    let Some(raw) = disk.nvme_transport.as_deref() else {
+        // a non-NVMe device stays unknown until the HBA probe is qualified in M0
+        return Attachment::Unknown;
+    };
+    let value = raw.strip_suffix('\n').unwrap_or(raw);
+    // SEAM-04 INV-PF-42: only an exact `pcie` is DPU-attached; every fabric is host-exported and any other value is
+    // unknown, so no unrecognised string can reach production
+    let host = |transport| Attachment::HostExported { transport };
+    match value {
+        "pcie" => Attachment::DpuPcie,
+        "rdma" => host(FabricTransport::Rdma),
+        "tcp" => host(FabricTransport::Tcp),
+        "fc" => host(FabricTransport::Fc),
+        "loop" => host(FabricTransport::Loop),
+        _ => Attachment::Unknown,
+    }
+}
+
+fn disk_of(disks: &[BlockDeviceFacts], dev: DevNo) -> Option<&BlockDeviceFacts> {
+    disks
+        .iter()
+        .find(|d| d.dev == dev || d.partitions.contains(&dev))
+}
+
+/// The names of the disks behind the OS mount points (§3.2 Never-candidates table, 0.4). A virtual filesystem
+/// (device major 0 and a source that is not a `/dev/` path, such as `tmpfs` or `overlay`) has no disk. Any other OS
+/// mount whose device no listed disk owns fails discovery rather than leaving the OS disk unexcluded. That includes
+/// btrfs, which reports an anonymous major-0 device while its source names the real block device.
+pub fn os_disks(
+    mounts: &[MountEntry],
+    disks: &[BlockDeviceFacts],
+) -> Result<BTreeSet<String>, NvStxError> {
+    let mut out = BTreeSet::new();
+    for m in mounts
+        .iter()
+        .filter(|m| OS_MOUNT_POINTS.contains(&m.mount_point.as_str()))
+    {
+        if m.dev.0 == 0 && !m.source.starts_with("/dev/") {
+            continue;
+        }
+        // SEAM-04 INV-PF-44: the whole disk behind a root/OS-state mount is excluded; failing closed if it is unknown
+        let d = disk_of(disks, m.dev).ok_or(io_err(DiscoveryError::OsDeviceUnresolved))?;
+        out.insert(d.name.clone());
+    }
+    Ok(out)
+}
+
+/// Builds the discovery records: one per `xfs` mount whose mountinfo root is `/` (§3.2, 0.4).
+pub fn discover(facts: &HostFacts) -> Result<Vec<StorageDiscovery>, NvStxError> {
+    let os = os_disks(&facts.mounts, &facts.disks)?;
+    let mut out = Vec::new();
+    for m in facts
+        .mounts
+        .iter()
+        .filter(|m| m.fstype == "xfs" && m.root == "/")
+    {
+        let disk = disk_of(&facts.disks, m.dev)
+            .ok_or(io_err(DiscoveryError::CandidateDeviceUnresolved))?;
+        let probe = facts
+            .probes
+            .iter()
+            .find(|p| p.mount_id == m.mount_id)
+            .ok_or(io_err(DiscoveryError::CandidateProbeMissing))?;
+        let attachment = classify_attachment(disk);
+        out.push(StorageDiscovery {
+            mount_ref: m.mount_point.clone(),
+            fs_uuid: probe.fs_uuid,
+            device: disk.identity.clone(),
+            attachment,
+            size_bytes: probe.size_bytes,
+            free_bytes: probe.free_bytes,
+            media_class: disk.media_class,
+            descriptor: probe.descriptor,
+            occupied: probe.occupied,
+            qualification: attachment.discovery_qualification(),
+            excluded: os.contains(&disk.name).then_some(Exclusion::RootOrOsState),
+        });
+    }
+    Ok(out)
+}
+
+/// Why `xfs_fs_uuid` refused a superblock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuperblockError {
+    /// Fewer than `XFS_SB_MIN` bytes.
+    Short,
+    /// Magic is not `XFSB`.
+    NotXfs,
+}
+
+/// Reads the filesystem UUID (`sb_uuid`, bytes 32..48) from the start of an XFS superblock (§3.2 step 2). The offsets
+/// were checked against `blkid -p` and `xfs_admin -u` on a `mkfs.xfs` image (fixture README).
+pub fn xfs_fs_uuid(sector0: &[u8]) -> Result<[u8; 16], SuperblockError> {
+    let head = sector0.get(..XFS_SB_MIN).ok_or(SuperblockError::Short)?;
+    if head.get(..4) != Some(&XFS_SB_MAGIC[..]) {
+        return Err(SuperblockError::NotXfs);
+    }
+    head.get(32..48)
+        .and_then(|u| <[u8; 16]>::try_from(u).ok())
+        .ok_or(SuperblockError::Short)
+}

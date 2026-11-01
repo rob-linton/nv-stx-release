@@ -21,6 +21,12 @@ owner          = "storage-transport"
 cp             = "CP-014"
 link-mode      = "static"
 
+# SEAM-04 §3.2/§3.4: discovery classification and the pre-write pool identity check (WP-M0-12 task 3).
+[dependencies]
+nv-stx-encoded-store = { workspace = true }
+nv-stx-errors        = { workspace = true }
+nv-stx-format        = { workspace = true }
+
 # WP-M0-12 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-014 library or the nv-stx-storage artifact.
 [dev-dependencies]

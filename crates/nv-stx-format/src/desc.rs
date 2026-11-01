@@ -56,6 +56,11 @@ code_enum!(
     Qualification, "qualification" { Production = 1, DevelopmentOnly = 2, Unqualified = 3 }
 );
 code_enum!(
+    /// §3.10 `attachment` (PF-local code; the discovery value with its transport is
+    /// `nv_stx_encoded_store::pool::Attachment`, §3.2).
+    AttachmentClass, "attachment" { DpuPcie = 1, DpuHba = 2, HostExported = 3, Unknown = 4 }
+);
+code_enum!(
     /// §3.15 flush profile codes.
     FlushProfile, "flush_profile_code" {
         XfsBufferedFdatasync = 1,
@@ -556,6 +561,28 @@ mod tests {
         let mut b = vec![0u8; IMAGE_CRC_AT];
         b[256..256 + tail.len()].copy_from_slice(tail);
         b
+    }
+
+    /// §3.10 `attachment` row, copied here as the independent source: 1 dpu-pcie, 2 dpu-hba, 3 host-exported,
+    /// 4 unknown; 0 and every other value are rejected (INV-PF-03).
+    #[test]
+    fn attachment_codes_match_the_section_3_10_table() {
+        let table = [
+            (1u16, AttachmentClass::DpuPcie),
+            (2, AttachmentClass::DpuHba),
+            (3, AttachmentClass::HostExported),
+            (4, AttachmentClass::Unknown),
+        ];
+        for (c, a) in table {
+            assert_eq!(a.code(), c);
+            assert_eq!(AttachmentClass::from_code(c).unwrap(), a);
+        }
+        for c in [0u16, 5, 0xFFFF] {
+            assert_eq!(
+                AttachmentClass::from_code(c).unwrap_err().code(),
+                "PF_FORMAT_UNSUPPORTED"
+            );
+        }
     }
 
     #[test]

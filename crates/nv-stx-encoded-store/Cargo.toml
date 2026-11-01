@@ -18,3 +18,8 @@ unsafe-policy  = "forbid"
 unsafe-modules = []
 targets        = ["portable"]
 owner          = "storage-transport"
+
+# SEAM-04 §3.2: `StorageDiscovery` re-uses the §3.10 code enums (`MediaClass`, `Qualification`, `AttachmentClass`)
+# from the pure codec crate (L1), so the codes have one home.
+[dependencies]
+nv-stx-format = { workspace = true }
