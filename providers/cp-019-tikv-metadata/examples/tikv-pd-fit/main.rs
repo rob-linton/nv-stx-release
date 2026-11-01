@@ -266,6 +266,18 @@ fn foreign_running() -> Option<String> {
     None
 }
 
+/// One per-second row of the fit's `samples[]`: `t_s`, then `<process>_rss_kib` and `<process>_cpu_ticks` for each
+/// spawned process (`pd-server`, `tikv-server`). These are the paths `tests/benchmarks/m0/tikv-pd/benchmark.toml`
+/// names; `benchmark_metric_paths_are_what_fit_emits` keeps the two equal.
+fn sample_row(t_s: f64, procs: &[(&str, Option<u64>, Option<u64>)]) -> serde_json::Value {
+    let mut row = serde_json::json!({ "t_s": t_s });
+    for (n, rss, ticks) in procs {
+        row[format!("{n}_rss_kib")] = serde_json::json!(rss);
+        row[format!("{n}_cpu_ticks")] = serde_json::json!(ticks);
+    }
+    row
+}
+
 fn wait_until(limit: Duration, mut ok: impl FnMut() -> bool) -> Option<f64> {
     let t = Instant::now();
     while t.elapsed() < limit {
@@ -354,13 +366,16 @@ fn cmd_fit(
     let mut samples = Vec::new();
     let end = Instant::now() + Duration::from_secs(idle_secs);
     while Instant::now() < end {
-        let mut row = serde_json::json!({"t_s": t0.elapsed().as_secs_f64()});
-        for (n, pid) in &pids {
-            let (rss, ticks) = sample(*pid);
-            row[format!("{n}_rss_kib")] = serde_json::json!(rss);
-            row[format!("{n}_cpu_ticks")] = serde_json::json!(ticks);
-        }
-        samples.push(row);
+        // the timestamp is taken before the processes are read, as before the refactor
+        let t_s = t0.elapsed().as_secs_f64();
+        let procs: Vec<(&str, Option<u64>, Option<u64>)> = pids
+            .iter()
+            .map(|(n, pid)| {
+                let (rss, ticks) = sample(*pid);
+                (n.as_str(), rss, ticks)
+            })
+            .collect();
+        samples.push(sample_row(t_s, &procs));
         std::thread::sleep(Duration::from_secs(1));
     }
     let pre_stop = health::probe(c.pd_client_port);
@@ -401,6 +416,56 @@ mod tests {
             ok.contains("\"verdict\": \"ok\"") && ok.contains("\"offcard\": false"),
             "{ok}"
         );
+    }
+
+    /// The idle-fit benchmark definition (`tests/benchmarks/m0/tikv-pd/benchmark.toml`, CT-MD-39) names metrics as
+    /// paths in this tool's JSON. Every `samples[].<k>` path must be a key of the row `cmd_fit` builds for its two
+    /// processes, and every top-level path must be a key of the fit result `emit`s. The expected names come from the
+    /// definition file on disk and the actual ones from the code path, so a change to either alone fails here.
+    #[test]
+    fn benchmark_metric_paths_are_what_fit_emits() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/benchmarks/m0/tikv-pd/benchmark.toml");
+        let text = std::fs::read_to_string(&p).unwrap();
+        // the `metrics = [ ... ]` block, one quoted path per line (plain parsing: no toml dependency here)
+        let start = text
+            .find("\nmetrics = [")
+            .expect("benchmark.toml has a metrics list");
+        let block = &text[start + 1..]; // from `metrics = [` itself
+        let end = block.find("\n]").expect("the metrics list is closed");
+        let metrics: Vec<&str> = block[..end]
+            .lines()
+            .skip(1) // the `metrics = [` line
+            .map(|l| l.trim().trim_end_matches(',').trim_matches('"'))
+            .filter(|l| !l.is_empty())
+            .collect();
+        // harness health: the whole list was read, including both kinds of path
+        assert!(metrics.len() >= 7, "{metrics:?}");
+        assert!(
+            metrics.iter().any(|m| m.starts_with("samples[].")),
+            "{metrics:?}"
+        );
+        let row = sample_row(
+            0.0,
+            &[
+                ("pd-server", Some(1), Some(1)),
+                ("tikv-server", Some(1), Some(1)),
+            ],
+        );
+        let src = include_str!("main.rs");
+        for m in metrics {
+            if let Some(k) = m.strip_prefix("samples[].") {
+                assert!(
+                    row.get(k).is_some(),
+                    "benchmark metric `{m}` is not a key of the sample row {row}"
+                );
+            } else {
+                assert!(
+                    src.contains(&format!("\"{m}\": ")),
+                    "benchmark metric `{m}` is not a key of the fit result"
+                );
+            }
+        }
     }
 
     /// An unmet precondition is NO DATA (Ok, with the no-data verdict on stdout), never an error exit: here the data
