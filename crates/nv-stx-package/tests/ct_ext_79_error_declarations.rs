@@ -56,7 +56,10 @@ fn manifest_json(errors: Value) -> Value {
         "target": {"triple": "aarch64-unknown-linux-gnu", "cpu_features": ["neon"], "glibc_max": "2.35", "kernel_min": "5.15",
                    "os": [], "bsp": [], "cards": []},
         "abi": {}, "entrypoints": [{"name": "worker", "path": "bin/worker", "kind": "worker"}],
-        "files": [], "dependencies": [], "privileges": {"class": "bucket-plugin"},
+        "files": [], "dependencies": [],
+        // the canonical projection of the extension below (SEAM-16 0.4 §3.4.2)
+        "privileges": {"class": "bucket-plugin", "capabilities": [], "egress_profiles": [],
+                       "native_operations": [], "unsafe_exception": false},
         "resources": {"memory_bytes": 1, "memlock_bytes": 0, "cpu_milli": 1, "hugepages_2m": 0, "disk_bytes": 0},
         "config": {"descriptor_path": "share/config.json", "schema_sha256": nv_stx_package::digest::hex(&sha256(b"{}"))},
         "build": {"source_revision": REV, "source_tree_sha256": "11".repeat(32), "lockfile_sha256": "22".repeat(32),
@@ -205,7 +208,7 @@ type V10Case = (&'static str, fn(&mut Value), &'static str);
 #[test]
 fn v10_inconsistent_class_is_refused_at_step_8_before_v12() {
     let good_errors = json!([decl("a1", "internal", "no")]);
-    let cases: [V10Case; 4] = [
+    let cases: [V10Case; 5] = [
         (
             "provider with a bucket-plugin class",
             |m| {
@@ -222,9 +225,14 @@ fn v10_inconsistent_class_is_refused_at_step_8_before_v12() {
             "a plugin or provider artifact has no extension object",
         ),
         (
-            "privileges.class missing",
+            "privileges empty",
             |m| m["privileges"] = json!({}),
-            "privileges.class: missing or not extension.class",
+            "privileges: not the canonical projection of extension (SEAM-16 §3.4.2)",
+        ),
+        (
+            "a capability requested in privileges only",
+            |m| m["privileges"]["capabilities"] = json!(["source.read"]),
+            "privileges: not the canonical projection of extension (SEAM-16 §3.4.2)",
         ),
         (
             "unknown class",

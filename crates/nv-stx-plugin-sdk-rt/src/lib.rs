@@ -8,7 +8,7 @@
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.4";
 
 /// The `nvwk` RPC version this runtime speaks.
 pub const RPC_VERSION: u16 = 1;

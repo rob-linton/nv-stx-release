@@ -194,22 +194,93 @@ pub enum ClassProblem {
     ProductServiceKind,
     /// The class maps to another core `artifact_kind`/`execution_class` than the manifest declares.
     KindMismatch,
-    /// The core `privileges.class` is missing or differs from `extension.class` (its projection, §3.4.2).
-    PrivilegesClassMismatch,
+    /// The core `privileges` is not exactly the projection of `extension` (SEAM-16 0.4 §3.4.2): a missing, extra or
+    /// different key, or a list not in canonical form.
+    PrivilegesMismatch,
+    /// An `extension` field the projection reads is malformed (a non-string name or profile, a non-boolean
+    /// `forbid_unsafe`, an empty `native.op:` operation); the field is named.
+    MalformedSource(&'static str),
 }
 
 impl fmt::Display for ClassProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ClassProblem::MissingExtension => "a plugin or provider artifact has no extension object",
-            ClassProblem::UnknownClass => "extension.class: missing or unknown",
-            ClassProblem::ProductServiceKind => {
-                "extension.product_service_kind: required exactly for product-service, one of the four kinds"
+        match self {
+            ClassProblem::MissingExtension => {
+                f.write_str("a plugin or provider artifact has no extension object")
             }
-            ClassProblem::KindMismatch => "extension.class does not match artifact_kind/execution_class",
-            ClassProblem::PrivilegesClassMismatch => "privileges.class: missing or not extension.class",
-        })
+            ClassProblem::UnknownClass => f.write_str("extension.class: missing or unknown"),
+            ClassProblem::ProductServiceKind => f.write_str(
+                "extension.product_service_kind: required exactly for product-service, one of the four kinds",
+            ),
+            ClassProblem::KindMismatch => {
+                f.write_str("extension.class does not match artifact_kind/execution_class")
+            }
+            ClassProblem::PrivilegesMismatch => {
+                f.write_str("privileges: not the canonical projection of extension (SEAM-16 §3.4.2)")
+            }
+            ClassProblem::MalformedSource(field) => write!(f, "extension.{field}: malformed"),
+        }
     }
+}
+
+/// `items` as a canonical list: sorted by code point (UTF-8 byte order), no duplicates.
+fn canonical(items: impl IntoIterator<Item = String>) -> Value {
+    let set: BTreeSet<String> = items.into_iter().collect();
+    Value::Array(set.into_iter().map(Value::String).collect())
+}
+
+/// The string `key` of every object in the array `ext[field]` (absent array: none); anything else is malformed.
+fn strings_of(
+    ext: &Map<String, Value>,
+    field: &'static str,
+    key: &str,
+) -> Result<Vec<String>, ClassProblem> {
+    let Some(v) = ext.get(field) else {
+        return Ok(Vec::new());
+    };
+    let arr = v.as_array().ok_or(ClassProblem::MalformedSource(field))?;
+    arr.iter()
+        .map(|e| {
+            e.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(ClassProblem::MalformedSource(field))
+        })
+        .collect()
+}
+
+/// The core `privileges` object projected from `extension` (SEAM-16 0.4 §3.4.2): `class`; the `capabilities[]`
+/// names; the `egress[]` destination profiles; the operations of `native.op:<op>` capabilities; `unsafe_exception`
+/// = not `unsafe_inventory.forbid_unsafe` (absent: `false`). Lists are canonical; absent arrays project to `[]`.
+pub fn privileges_projection(
+    ext: &Map<String, Value>,
+    class: &str,
+) -> Result<Map<String, Value>, ClassProblem> {
+    let capabilities = strings_of(ext, "capabilities", "name")?;
+    let egress = strings_of(ext, "egress", "destination_profile")?;
+    let mut native = Vec::new();
+    for name in &capabilities {
+        if let Some(op) = name.strip_prefix("native.op:") {
+            if op.is_empty() {
+                return Err(ClassProblem::MalformedSource("capabilities"));
+            }
+            native.push(op.to_owned());
+        }
+    }
+    let unsafe_exception = match ext.get("unsafe_inventory") {
+        None => false,
+        Some(inv) => !inv
+            .get("forbid_unsafe")
+            .and_then(Value::as_bool)
+            .ok_or(ClassProblem::MalformedSource("unsafe_inventory"))?,
+    };
+    let mut p = Map::new();
+    p.insert("class".to_owned(), Value::String(class.to_owned()));
+    p.insert("capabilities".to_owned(), canonical(capabilities));
+    p.insert("egress_profiles".to_owned(), canonical(egress));
+    p.insert("native_operations".to_owned(), canonical(native));
+    p.insert("unsafe_exception".to_owned(), Value::Bool(unsafe_exception));
+    Ok(p)
 }
 
 /// The core `(artifact_kind, execution_class)` an extension class (and product-service kind) maps to (SEAM-16
@@ -235,9 +306,9 @@ fn class_mapping(class: &str, kind: Option<&str>) -> Option<(ArtifactKind, Execu
 }
 
 /// V10, class consistency (SEAM-16 §3.6): `extension.class` (with `product_service_kind`) agrees with the core
-/// `artifact_kind`/`execution_class`, and the core `privileges.class` equals it. Not decided here: the installing
-/// authority's admissibility (no authority input reaches the verifier) and the projection of the other
-/// `privileges` fields (not specified field by field), so step 8 still refuses after this passes.
+/// `artifact_kind`/`execution_class`, and the core `privileges` is exactly its projection of `extension` (SEAM-16 0.4
+/// §3.4.2, [`privileges_projection`]). Not decided here: the installing authority's admissibility (no authority input
+/// reaches the verifier), so step 8 still refuses after this passes.
 pub fn check_class_consistency(
     kind: ArtifactKind,
     exec: ExecutionClass,
@@ -266,8 +337,9 @@ pub fn check_class_consistency(
     if mapped != (kind, exec) {
         return Err(ClassProblem::KindMismatch);
     }
-    if privileges.get("class").and_then(Value::as_str) != Some(class) {
-        return Err(ClassProblem::PrivilegesClassMismatch);
+    // SEAM-16 INV-EXT-08: the manifest's privilege request must be exactly what its extension object declares
+    if *privileges != privileges_projection(ext, class)? {
+        return Err(ClassProblem::PrivilegesMismatch);
     }
     Ok(())
 }
@@ -504,7 +576,15 @@ mod class_tests {
         if let Some(k) = psk {
             ext.insert("product_service_kind".to_owned(), json!(k));
         }
-        check_class_consistency(kind, exec, &obj(json!({ "class": class })), Some(&ext))
+        check_class_consistency(kind, exec, &minimal(class), Some(&ext))
+    }
+
+    /// The canonical projection of an extension that declares only its class, written out (not computed).
+    fn minimal(class: &str) -> Map<String, Value> {
+        obj(
+            json!({ "class": class, "capabilities": [], "egress_profiles": [],
+                    "native_operations": [], "unsafe_exception": false }),
+        )
     }
 
     /// Every row of the SEAM-16 §3.4.2 mapping table.
@@ -638,23 +718,144 @@ mod class_tests {
         );
     }
 
+    /// A full extension: two plain capabilities (one repeated), a native operation, two egress profiles and an
+    /// unsafe exception, deliberately out of order.
+    fn full_extension() -> Map<String, Value> {
+        obj(json!({
+            "class": "bucket-plugin",
+            "capabilities": [
+                {"name": "source.read", "version": 1, "reason": "r"},
+                {"name": "native.op:decompress", "version": 1, "reason": "r"},
+                {"name": "derived.create", "version": 1, "reason": "r"},
+                {"name": "source.read", "version": 1, "reason": "again"}
+            ],
+            "egress": [
+                {"destination_profile": "sink-b", "operations": ["put"], "max_bytes_per_invocation": 1},
+                {"destination_profile": "sink-a", "operations": ["put"], "max_bytes_per_invocation": 1}
+            ],
+            "unsafe_inventory": {"forbid_unsafe": false, "unsafe_crates": [], "ffi": []}
+        }))
+    }
+
+    /// Its canonical projection, written out by hand from SEAM-16 0.4 §3.4.2 (not computed by the code under test).
+    fn full_privileges() -> Map<String, Value> {
+        obj(json!({
+            "class": "bucket-plugin",
+            "capabilities": ["derived.create", "native.op:decompress", "source.read"],
+            "egress_profiles": ["sink-a", "sink-b"],
+            "native_operations": ["decompress"],
+            "unsafe_exception": true
+        }))
+    }
+
+    /// One deviation from the projection: its name and the edit applied to a correct `privileges`.
+    type PrivilegesEdit = (&'static str, fn(&mut Map<String, Value>));
+
     #[test]
-    fn v10_privileges_class_must_be_the_projection() {
+    fn v10_privileges_must_be_the_canonical_projection() {
         let (k, e) = (ArtifactKind::Plugin, ExecutionClass::ProcessingWorker);
-        let ext = obj(json!({ "class": "bucket-plugin" }));
+        let ext = full_extension();
+        // the paired positive: the hand-written projection is what the code computes, and it passes
         assert_eq!(
-            check_class_consistency(k, e, &obj(json!({ "class": "bucket-plugin" })), Some(&ext)),
+            privileges_projection(&ext, "bucket-plugin"),
+            Ok(full_privileges())
+        );
+        assert_eq!(
+            check_class_consistency(k, e, &full_privileges(), Some(&ext)),
             Ok(())
         );
-        for privileges in [
-            json!({}),
-            json!({ "class": "data-path-provider" }),
-            json!({ "class": true }),
-        ] {
+        // the class-only extension projects to empty lists and no exception
+        let bare = obj(json!({ "class": "bucket-plugin" }));
+        assert_eq!(
+            check_class_consistency(k, e, &minimal("bucket-plugin"), Some(&bare)),
+            Ok(())
+        );
+        // every deviation from the projection is refused
+        let edits: [PrivilegesEdit; 9] = [
+            ("missing key", |p| {
+                p.remove("egress_profiles");
+            }),
+            ("extra key", |p| {
+                p.insert("hosting".to_owned(), json!("in-process"));
+            }),
+            ("other class", |p| {
+                p.insert("class".to_owned(), json!("data-path-provider"));
+            }),
+            ("extra capability", |p| {
+                p.insert(
+                    "capabilities".to_owned(),
+                    json!([
+                        "derived.create",
+                        "egress:x",
+                        "native.op:decompress",
+                        "source.read"
+                    ]),
+                );
+            }),
+            ("unsorted list", |p| {
+                p.insert("egress_profiles".to_owned(), json!(["sink-b", "sink-a"]));
+            }),
+            ("duplicate", |p| {
+                p.insert(
+                    "native_operations".to_owned(),
+                    json!(["decompress", "decompress"]),
+                );
+            }),
+            ("unsafe flag", |p| {
+                p.insert("unsafe_exception".to_owned(), json!(false));
+            }),
+            ("only the class (the 0.3 form)", |p| {
+                p.retain(|k, _| k == "class");
+            }),
+            ("a string flag", |p| {
+                p.insert("unsafe_exception".to_owned(), json!("true"));
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut p = full_privileges();
+            edit(&mut p);
             assert_eq!(
-                check_class_consistency(k, e, &obj(privileges.clone()), Some(&ext)),
-                Err(ClassProblem::PrivilegesClassMismatch),
-                "{privileges}"
+                check_class_consistency(k, e, &p, Some(&ext)),
+                Err(ClassProblem::PrivilegesMismatch),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn v10_malformed_projection_sources_are_refused() {
+        let (k, e) = (ArtifactKind::Plugin, ExecutionClass::ProcessingWorker);
+        let cases = [
+            (
+                json!({ "class": "bucket-plugin", "capabilities": [{"name": 7}] }),
+                "capabilities",
+            ),
+            (
+                json!({ "class": "bucket-plugin", "capabilities": {"name": "x"} }),
+                "capabilities",
+            ),
+            (
+                json!({ "class": "bucket-plugin", "capabilities": [{"name": "native.op:"}] }),
+                "capabilities",
+            ),
+            (
+                json!({ "class": "bucket-plugin", "egress": [{"operations": []}] }),
+                "egress",
+            ),
+            (
+                json!({ "class": "bucket-plugin", "unsafe_inventory": {"forbid_unsafe": "no"} }),
+                "unsafe_inventory",
+            ),
+            (
+                json!({ "class": "bucket-plugin", "unsafe_inventory": {} }),
+                "unsafe_inventory",
+            ),
+        ];
+        for (ext, field) in cases {
+            assert_eq!(
+                check_class_consistency(k, e, &minimal("bucket-plugin"), Some(&obj(ext.clone()))),
+                Err(ClassProblem::MalformedSource(field)),
+                "{ext}"
             );
         }
     }
