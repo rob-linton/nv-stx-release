@@ -8,6 +8,9 @@
 
 use core::fmt;
 
+use nv_stx_types::canon::{Cbe, Reader, Writer};
+use nv_stx_types::error::DomainError;
+
 /// TLS protocol version code point for TLS 1.3 (RFC 8446).
 pub const TLS_VERSION_1_3: u16 = 0x0304;
 /// IANA TLS supported-group code point of the hybrid `X25519MLKEM768` group.
@@ -609,6 +612,52 @@ impl KeyStatus {
             KeyStatus::ProtocolViolation => "PROTOCOL_VIOLATION",
             KeyStatus::DeadlineExceeded => "DEADLINE_EXCEEDED",
         }
+    }
+}
+
+// Embedded DM-CBE forms (SEAM-15 §3.3, 0.6): enum u16 codes and the `KeyOps` bit set, as SEAM-22's `LeaseProposal` and
+// `LeaseRecord` carry them.
+// SEAM-15 INV-KEY-25: code 0x0000, an unknown code and an unknown ops bit are refused, never mapped to a neighbour.
+
+impl Cbe for KeyPurpose {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(self.code());
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        KeyPurpose::from_code(r.u16()?).map_err(|_| DomainError::MalformedEncoding)
+    }
+}
+
+impl Cbe for KeyOps {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(self.bits());
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        KeyOps::from_bits(r.u16()?).ok_or(DomainError::MalformedEncoding)
+    }
+}
+
+impl Cbe for ReleaseMode {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(u16::from(self.code()));
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        u8::try_from(r.u16()?)
+            .ok()
+            .and_then(ReleaseMode::from_code)
+            .ok_or(DomainError::MalformedEncoding)
+    }
+}
+
+impl Cbe for KmsClientRole {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(u16::from(self.code()));
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        u8::try_from(r.u16()?)
+            .ok()
+            .and_then(KmsClientRole::from_code)
+            .ok_or(DomainError::MalformedEncoding)
     }
 }
 

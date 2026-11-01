@@ -83,6 +83,51 @@ impl AuthorityStamp {
     }
 }
 
+/// `KeySelector` variant codes (SEAM-15 §3.3 embedded forms, 0.6).
+const SELECTOR_CURRENT_FOR_WRITE: u16 = 0x0001;
+const SELECTOR_EXACT: u16 = 0x0002;
+
+impl Cbe for KeySelector {
+    /// Enum u16 (SEAM-15 §3.3, 0.6): `0x0001` `CurrentForWrite`; `0x0002` `Exact` = key ID(16) ‖ version u64.
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            KeySelector::CurrentForWrite => w.u16(SELECTOR_CURRENT_FOR_WRITE),
+            KeySelector::Exact { key_id, version } => {
+                w.u16(SELECTOR_EXACT);
+                key_id.encode(w);
+                w.u64(version.get());
+            }
+        }
+    }
+    // SEAM-15 INV-KEY-25: an unknown variant code and version 0 are refused.
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            SELECTOR_CURRENT_FOR_WRITE => Ok(KeySelector::CurrentForWrite),
+            SELECTOR_EXACT => {
+                let key_id = KeyId::decode(r)?;
+                let version =
+                    KeyVersion::new(r.u64()?).map_err(|_| DomainError::MalformedEncoding)?;
+                Ok(KeySelector::Exact { key_id, version })
+            }
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+impl Cbe for AuthorityStamp {
+    /// 32 bytes, no struct header (SEAM-15 §3.3, 0.6): term u64 ‖ commit_index u64 ‖ member_id(16).
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.term);
+        w.u64(self.commit_index);
+        self.member_id.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        let term = r.u64()?;
+        let commit_index = r.u64()?;
+        Ok(Self::new(term, commit_index, KmsMemberId::decode(r)?))
+    }
+}
+
 /// How the client reached the authority (SEAM-15 §3.19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportKind {

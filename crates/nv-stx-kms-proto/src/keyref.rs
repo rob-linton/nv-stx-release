@@ -22,7 +22,8 @@
 
 use std::fmt;
 
-use nv_stx_types::canon::{Reader, Writer};
+use nv_stx_types::canon::{Cbe, Reader, Writer};
+use nv_stx_types::error::DomainError;
 use nv_stx_types::id::{KeyAuthorityId, KeyId, NamespaceId, SecurityDomainId, TenantId};
 use nv_stx_types::scope::NamespaceScope;
 
@@ -99,6 +100,32 @@ impl KeyDomain {
     /// Purpose.
     pub const fn purpose(&self) -> KeyPurpose {
         self.purpose
+    }
+}
+
+impl Cbe for KeyDomain {
+    /// 50 bytes, no struct header (SEAM-15 §3.3 embedded forms, 0.6): tenant, namespace, security domain (all-zero
+    /// when absent), purpose u16; the `KeyRef v1` bytes 20-69.
+    fn encode(&self, w: &mut Writer) {
+        self.scope.encode(w);
+        w.raw(
+            self.security_domain
+                .as_ref()
+                .map_or(&[0u8; 16], |sd| sd.as_bytes()),
+        );
+        self.purpose.encode(w);
+    }
+    // SEAM-15 INV-KEY-25: an unknown purpose and the security-domain column rule are refused, never defaulted.
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        let scope = NamespaceScope::decode(r)?;
+        let sd = r.array::<16>()?;
+        let security_domain = if sd == [0u8; 16] {
+            None
+        } else {
+            Some(SecurityDomainId::from_bytes(sd).map_err(|_| DomainError::InvalidId)?)
+        };
+        let purpose = KeyPurpose::decode(r)?;
+        Self::new(scope, security_domain, purpose).map_err(|_| DomainError::MalformedEncoding)
     }
 }
 

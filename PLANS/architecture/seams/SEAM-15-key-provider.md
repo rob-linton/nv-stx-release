@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -237,6 +237,18 @@ labels, INV-KEY-27).
 [ARCH] Every key handle and recovery record carries verified tenant and namespace ownership; missing or
 inconsistent ownership causes rejection (MVP §6 L413). A caller-supplied key ID is never trusted without checking
 the namespace and permitted purpose (MVP §10 L732).
+
+[PROPOSED] (0.6) **Embedded DM-CBE forms of the lease-path values.** SEAM-22's `LeaseProposal` and `LeaseRecord`
+(SEAM-22 §3.10 "Canonical encodings") carry these values. They appear only inside those structs, so they have no
+struct header (as SEAM-06 `QualifiedNow`); big-endian; each decoder refuses what the type's constructor refuses:
+
+| Value | Encoding | Refused |
+|---|---|---|
+| `KeyDomain` | 50 B: `tenant_id`(16) ‖ `namespace_id`(16) ‖ `security_domain_id`(16, all-zero = absent) ‖ `purpose` u16 (the `KeyRef v1` bytes 20-69) | a zero tenant or namespace; purpose `0x0000` or unknown; a security domain absent for a purpose that requires one, or present for a namespace-wide purpose (§3.4) |
+| `KeyOps` | u16 bit set (`WRAP` 0x0001 … `VERIFY` 0x0080, §3.4) | any bit outside the eight defined |
+| `KeySelector` | enum u16: `0x0001` `CurrentForWrite` (no payload); `0x0002` `Exact` = `key_id`(16) ‖ `version` u64 | `0x0000` and any other code; a zero key ID; version 0 |
+| `AuthorityStamp` | 32 B: `term` u64 ‖ `commit_index` u64 ‖ `member_id`(16, SEAM-02 `KmsMemberId`) | a zero member ID |
+| `KeyPurpose`, `ReleaseMode`, `KmsClientRole` | enum u16 holding the §3.4 / §3.6 code | `0x0000` and any unknown code |
 
 ### 3.4 Key purposes and role eligibility
 
@@ -1711,3 +1723,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.3 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (the last SEAM-15 prerequisite of SEAM-22 `decide_lease`). §3.19: `KeyTransportReport v1` canonical bytes, a DM-CBE/1 struct with code `0x1502` (registered in `schemas/records/dm/struct-codes.v1.json` under the SEAM-02 §3.16a owner-assigns rule), schema version 1, with u16 variant codes for `TransportKind`, `KxClass` and `AuthClass` and the hops as a sorted set; decoding refuses malformed bytes, another struct code, another schema version, an unknown variant code and every construction rule, so it never yields a report the constructor refuses; `LeaseRecord.transport_digest` is SHA-256 of these bytes, computed by the KMS. Rule 7 added: hop labels at most 63 bytes, hops distinct and held in canonical order. §5: a "Canonical structs" row for `KeyRef v1` and `KeyTransportReport v1`. Golden vectors from the independent reference `tools/fixture-ref/transport_report.py`. No wire (prost) change; no INV, CT or OD added or renumbered |
 | 0.4 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease` slice 3, `Unwrap`), on the document owner's ruling (nv-stx, #200): §3.4 purpose table gains a `Security domain` column (`required` for `object-record`, `manifest-auth`, `key-record-verify`; `absent`, all-zero, for `fingerprint`, `metadata-value`, `audit-seal`, `backup-wrap`, the namespace-wide set §3.3 already used) that governs `KeyRef v1`, `KeyDomain` and `WrapContext v1` alike, refused in both directions; §3.7.2 states the `WrapContext v1` decode order and refusals and names its golden vectors (`nv-stx-kms-proto/src/wrap_context.rs`, independent reference `tools/fixture-ref/wrap_context.py`). No layout, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.5 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (with SEAM-22 0.4, `decide_lease` slice 3). §3.7.4: one [PROPOSED] sentence, "Unknown types are refused, never skipped (INV-KEY-25)", as agreed by the document owner (nv-stx) on #225; it states the reading INV-KEY-25 and CT-KEY-25 already require and `envelope.rs` already implements. §3.13: the `UnwrapDeks` paragraph points to SEAM-22 §3.10 "Remote unwrap" for the per-item check order and statuses. No layout, wire or ID change; no INV, CT or OD added or renumbered |
+| 0.6 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (with SEAM-22 0.7, renumbered from 0.6 after #260; the DM-CBE encodings of `LeaseProposal` and `LeaseRecord`). §3.3: the embedded (headerless) DM-CBE forms of `KeyDomain` (50 B, the `KeyRef v1` domain bytes, the §3.4 security-domain column refused both ways), `KeyOps` (u16 bits, unknown bits refused), `KeySelector` (enum `0x0001` `CurrentForWrite`, `0x0002` `Exact`), `AuthorityStamp` (32 B) and the `KeyPurpose`/`ReleaseMode`/`KmsClientRole` codes as enum u16. New encodings of existing values only: no existing byte, wire field or ID changes; no INV, CT or OD added or renumbered |

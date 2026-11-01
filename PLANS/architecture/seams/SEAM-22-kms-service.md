@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.6 (draft for M0 freeze) |
+| Version | 0.7 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -593,7 +593,7 @@ pub struct SessionFacts {                         // fixed at HELLO, re-verified
     pub evidence_expires: UnixMillis,             // (0.2) earliest expiry of the device evidence and collateral the admission rests on (SEAM-13); row 9
     pub admission_feed_generation: u64,
     pub scope: SessionScope,                      // = SEAM-02 NamespaceScope: one session per namespace scope (SEAM-15 OD-KEY-06 (a))
-    pub node_mode: NodeMode, pub development_epoch: u64, // row 2b, decided at HELLO; not read by decide_lease
+    pub node_mode: NodeMode, pub development_epoch: u64, // row 2b, decided at HELLO; not read by decide_lease and (0.7) not carried in the IssueLease entry
     pub transport: KeyTransportReport,            // SEAM-15 §3.19, as observed by this member
 }
 pub struct LeaseProposal {                        // log entry payload (encrypted under SEK)
@@ -776,6 +776,38 @@ as possibly live until its current `QualifiedNow.lower` passes `issued_at.upper 
 separate clock-uncertainty margin; SEAM-06 §3.15). While its own trusted time is unavailable, it treats every
 lease as possibly live. After any leader change, it treats every lease as possibly live until at least `max_ttl`
 after the new leader's election (conservative). Records are removed 1 hour after that bound.
+
+[PROPOSED] (0.7) **Canonical encodings.** `LeaseProposal` (the `Command::IssueLease` payload) and `LeaseRecord` (the
+family 0x20 value) are DM-CBE/1 (SEAM-02 §3.16) as below; the bytes are the plaintext before SEK encryption
+(§3.12). Struct codes: `LeaseRecord` `0x2220` (§3.12); `LeaseProposal` `0x2280`, in a new block `0x2280-0x22FF`
+for replicated command payloads, so that the `0x22 ‖ family` convention of the state-store records stays free. The
+embedded values below have no struct header and appear only inside these two structs; SEAM-15 §3.3 gives
+`KeyDomain`, `KeyOps`, `KeySelector`, `AuthorityStamp` and the `KeyPurpose`/`ReleaseMode`/`KmsClientRole` codes;
+SEAM-06 §3.15.4 gives `QualifiedNow` (48 B); `KeyRef v1` (`0x1501`) and `KeyTransportReport v1` (`0x1502`) keep their
+own headers.
+
+| Value | Fields in order |
+|---|---|
+| `LeaseProposal` 0x2280 v1 | `request_id`(16) ‖ `body_digest`(32) ‖ `lease_id`(16) ‖ `session` ‖ `kind` ‖ `domain` (`KeyDomain`) ‖ `selector` (`KeySelector`) ‖ `ops` (`KeyOps`) ‖ `mode` (`ReleaseMode`) ‖ `requested_ttl_ms` u32 ‖ `leader_received_at` (`QualifiedNow`) |
+| `SessionFacts` (embedded) | `recipient` ‖ `admission_expires` i64 ‖ `evidence_expires` i64 ‖ `admission_feed_generation` u64 ‖ `scope` (`NamespaceScope`, 32) ‖ `transport` (`KeyTransportReport v1`); `node_mode` and `development_epoch` are decided at HELLO and not carried |
+| `Recipient` (embedded, 92 B) | `node_id`(16) ‖ `admitted_role` (SEAM-02 `ServiceRole`, u16) ‖ `role` (`KmsClientRole`) ‖ `instance_id`(16) ‖ `instance_generation` u64 ‖ `admission_id`(16) ‖ `client_spki_sha256`(32) |
+| `LeaseKind` (enum u16) | `0x0001` `Acquire`; `0x0002` `Renew`; `0x0003` `DekBatch` = `count` u16 ‖ `bep`(16) ‖ `suite_code` u16 ‖ `wrapped_digest`(32); `0x0004` `Unwrap` = items; `0x0005` `Rewrap` = `to` u64 ‖ items |
+| items | u32 count, then the items in request order (a sequence: order kept, duplicates allowed); a count above 64 (SEAM-15 §3.24) or above what the remaining bytes can hold is refused before any allocation; 0 decodes (`decide_lease` refuses it) |
+| `UnwrapItem` (embedded) | `bep`(16) ‖ `key_context`(40) ‖ `wrapped_dek_value` (u16 length + bytes) ‖ `record_id`(16) |
+| `RewrapItem` (embedded) | `key_context`(40) ‖ `wrapped_dek_value` (u16 length + bytes) |
+| `LeaseRecord` 0x2220 v1 | `lease_id`(16) ‖ `key` (`KeyRef v1`, 96) ‖ `ops` ‖ `mode` ‖ `recipient` ‖ `request_id`(16) ‖ `issued` (`AuthorityStamp`) ‖ `issued_at` (`QualifiedNow`) ‖ `ttl_ms` u32 ‖ `renewals` u32 ‖ `state` ‖ `revocation_seq_at_issue` u64 ‖ `policy_generation` (`KeyPolicyGeneration`, non-zero u64) ‖ `transport_digest`(32) ‖ `pool` (`Option<PoolInfo>`) ‖ `audit` u64 |
+| `LeaseState` (enum u16) | `0x0001` `Active`; `0x0002` `Released`; `0x0003` `Revoked`; `0x0004` `Expired` |
+| `PoolInfo` (embedded) | `count` u16 ‖ `wrapped_digest`(32) |
+
+Variant code `0x0000` and every unlisted code are refused; codes are append-only. A decoder refuses, in order: a
+different (or invalid) struct code, then a schema version other than 1; malformed DM-CBE (truncation, trailing
+bytes, a zero ID, a bad `bool` or `Option` tag, an item count over the limit or the input); an unknown variant code;
+then each embedded value's own rules (`KeyRef v1`, the `KeyDomain` security-domain column, `KeyVersion ≥ 1`,
+`QualifiedNow`, `KeyTransportReport v1`, non-zero generations). A decoded value is therefore one its constructors
+accept, every value has exactly one encoding, and decoding an encoding gives the value back. The values inside
+`key_context` and `wrapped_dek_value` are opaque here; `decide_lease` parses them. Golden vectors:
+`crates/nv-stx-kms-core/tests/vectors/lease-cbe-v1.txt`, generated by the independent reference
+`tools/fixture-ref/lease_cbe_ref.py`.
 
 ### 3.11 Revocation, authority stamps and epochs
 
@@ -1963,3 +1995,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.4 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 3, CT-KMS-06). §3.10: `LeaseKind::Unwrap { items }` and `LeaseDecision::Unwrapped` with a "Remote unwrap" paragraph: whole-entry shape (`ops = UNWRAP`, `mode = prewrapped-pool`, 1..=64 items, a purpose that requires a security domain), rows 1, 2, 2a, 3 (`Active` only: never a restore-staging lease, §3.8), 4, 5, 8 and 12, the row 9 evidence term without a clamp; per-item checks (a)-(h) in order (KEY_CONTEXT decode, BEP consistency, purpose, authority, the namespace-scoped BEP, WRAPPED_DEK decode and `RELEASE_MODE`, the namespace-scoped version lookup so another namespace's key reads as missing (SEAM-15 INV-KEY-10, CT-KEY-09), and `WrapContext v1` derived from KMS-held facts (SEAM-15 INV-KEY-14)); no lease record, one K1 record per entry, no `RequestDedup` row. `StateView`'s BEP projection gains the suite version. The "later slice" sentence now names only `Rewrap`. No record, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.5 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 4, CT-KMS-06). §3.10: `LeaseKind::Rewrap { to, items }` and `LeaseDecision::Rewrapped` with a "Same-profile rewrap" paragraph: whole-entry shape (`ops = WRAP | UNWRAP`, 1..=64 items, a purpose that requires a security domain; `mode` not read), rows 1, 2, 2a, 3 (`Active` only), 4, 5 and 12, the row 9 evidence term; per-item checks (a)-(j) in order (KEY_CONTEXT decode, purpose, authority, the namespace-scoped BEP, WRAPPED_DEK decode, the item's release mode in policy (row 8), `to` later than the source, the namespace-scoped source (`DecryptOnly` only) and target (same key ID, `Active` only) per the §3.7 table, and both `WrapContext v1` values derived from KMS-held facts); the new WRAPPED_DEK keeps `wrap_alg` and `RELEASE_MODE`; no DEK leaves the KMS. The `LeaseKind` sentence no longer defers `Rewrap`. No record, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.6 | 2 November 2026 | D35 contract PR (a), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.25 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. Until the operator decides D35.2, a generic host runs only the colocated development KMS (`kms-custody-colocated-dev`), with no production key release. The dedicated BF3/BF4 KMS card authority and custody text is the `bluefield` profile, with same-line markers on the header row, §1, the §2 `nv-stx-kms` row, the §3.2 dedicated-profile sentence and the `kms-custody-dedicated-dpu` row; its wording is otherwise unchanged. Generic production custody (for example the U3 TPM fit) is PR (b) and is recorded only as pending D35.2 (SEAM-13 OD-ID-26). No ID added. No BlueField rule is relaxed. No rule here is tagged D35 item 2 or 3; the generic host itself is not deployable until SEAM-19 §3.28's item-2 rules land |
+| 0.7 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` follow-on; with SEAM-15 0.6). Written as 0.6 and renumbered 0.7 at the rebase after #260 landed, as agreed with nv-stx. §3.10 "Canonical encodings": the DM-CBE/1 bytes of `LeaseProposal` (new struct code `0x2280` in a new `0x2280-0x22FF` block for replicated command payloads, added to `schemas/records/dm/struct-codes.v1.json`) and of `LeaseRecord` (`0x2220`, the §3.10 field order), with the embedded `SessionFacts`, `Recipient`, `PoolInfo`, `UnwrapItem` and `RewrapItem`, the `LeaseKind` and `LeaseState` variant codes, the ordered item sequence (count ≤ 64) and the decoder's refusal order; golden vectors from the independent reference `tools/fixture-ref/lease_cbe_ref.py`. `SessionFacts` in the entry does not carry `node_mode`/`development_epoch` (decided at HELLO). The `0x2220` field list is unchanged. No existing byte or ID changes; no INV, CT or OD added or renumbered |
