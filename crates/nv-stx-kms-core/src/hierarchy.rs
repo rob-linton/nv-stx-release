@@ -433,6 +433,7 @@ fn store_key(
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, StoreGcmError> {
     // Reading of the seam's §3.6 formula: HKDF-SHA-384(ikm = SEK of the generation, salt = per-value salt,
     // info = context, L = 32), the argument order kms-kwp-ctx-v1 names explicitly.
+    // SEAM-15 OD-KEY-23: the HKDF pseudo-random key is library state in aws-lc's heap, outside the locked arena.
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt).extract(sek);
     let info = [ctx];
     let okm = prk
@@ -454,6 +455,7 @@ fn store_seal_with(
 ) -> Result<Vec<u8>, StoreGcmError> {
     use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     let k = store_key(sek, &salt, ctx)?;
+    // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside the locked arena.
     let key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, k.as_slice()).map_err(|_| StoreGcmError::Crypto)?,
     );
@@ -515,6 +517,7 @@ fn store_open_raw<'a>(
     let mut n = [0u8; 12];
     n.copy_from_slice(nonce);
     let k = store_key(sek, &s, ctx)?;
+    // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside the locked arena.
     let key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, k.as_slice()).map_err(|_| StoreGcmError::Crypto)?,
     );
@@ -581,6 +584,7 @@ fn derive_kwp_key(
     wrapping_key: &[u8; KEY_LEN],
     context: &[u8],
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
+    // SEAM-15 OD-KEY-23: the HKDF pseudo-random key is library state in aws-lc's heap, outside the locked arena.
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT).extract(wrapping_key);
     let info = [context];
     let okm = prk
@@ -648,6 +652,7 @@ pub fn kwp_ctx_v1_unwrap<C: NxkContext>(
 }
 
 fn commitment_raw(secret: &[u8], context: &[u8]) -> [u8; 32] {
+    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let mut c = hmac::Context::with_key(&key);
     c.update(COMMIT_V1_PREFIX);
@@ -666,6 +671,7 @@ pub fn commitment<C: NxkContext>(secret: &[u8], ctx: &C) -> [u8; 32] {
 
 /// Constant-time check of a commitment.
 pub fn verify_commitment<C: NxkContext>(secret: &[u8], ctx: &C, expected: &[u8; 32]) -> bool {
+    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let mut msg = Vec::with_capacity(COMMIT_V1_PREFIX.len().saturating_add(C::LEN));
     msg.extend_from_slice(COMMIT_V1_PREFIX);
