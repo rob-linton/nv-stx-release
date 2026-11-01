@@ -2,9 +2,10 @@
 //! non-run commands use the nv-stxctl table through `nv_stx_errors::map::cli::exit_code`; WP-D1-06 task 8).
 //!
 //! The tool's own failures take the kind of what failed (usage, missing input, existing target, ...). A self-verify
-//! refusal takes its code's registered kind from the SEAM-20 registry, never a hand-picked exit. A code with no
-//! registry entry (today `EXT_PACKAGE_REJECTED` and `EXT_CHECKS_NOT_IMPLEMENTED`, which SEAM-16 has not registered
-//! yet) exits as `internal`, and its name stays on stderr so the cause is visible (owner ruling, 1 Nov 2026).
+//! refusal takes its code's registered kind from the SEAM-20 registry, never a hand-picked exit. Every code the
+//! verifier raises today is registered (SEAM-16 0.7 registered `EXT_PACKAGE_REJECTED` and
+//! `EXT_CHECKS_NOT_IMPLEMENTED` in `schemas/errors/ext.v1.toml`); a code added later without a registry entry exits as
+//! `internal`, and its name stays on stderr so the cause is visible (owner ruling, 1 Nov 2026).
 
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, ErrorKind, registry};
@@ -119,17 +120,15 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_codes_are_exactly_the_two_seam_16_has_not_registered() {
-        // the pin (owner condition b): registering EXT_* in schemas/errors/ext.v1.toml flips this test
+    fn every_code_the_verifier_raises_is_registered() {
+        // the pin (owner condition b), flipped by SEAM-16 0.7's schemas/errors/ext.v1.toml: no DepCode is
+        // unregistered any more, so a new DepCode without a registry entry fails here
         let unregistered: Vec<&str> = ALL
             .into_iter()
             .filter(|c| registered_kind(*c).is_none())
             .map(DepCode::as_str)
             .collect();
-        assert_eq!(
-            unregistered,
-            ["EXT_PACKAGE_REJECTED", "EXT_CHECKS_NOT_IMPLEMENTED"]
-        );
+        assert!(unregistered.is_empty(), "{unregistered:?}");
     }
 
     #[test]
@@ -151,15 +150,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unregistered_refusal_exits_internal_and_names_its_code() {
-        // owner condition (a): the cause stays visible on stderr
-        for code in [
-            DepCode::ExtPackageRejected,
-            DepCode::ExtensionChecksNotImplemented,
+    fn the_two_ext_refusals_exit_by_their_registered_kinds() {
+        // formerly unregistered (they exited 1 as `internal`); SEAM-16 0.7 registers them. Expected kinds come from
+        // the EXT rows of SEAM-20 §3.6 and the exits from the §3.26 table text (row 2 "Usage or request invalid" = 2
+        // for validation_failed; unsupported_feature = 9, as in the_tool_kinds_exit_as_section_3_26_lists_them), not
+        // from exit_code. Owner condition (a) still holds: the code name and detail stay visible on stderr.
+        for (code, kind, exit) in [
+            (DepCode::ExtPackageRejected, ErrorKind::ValidationFailed, 2),
+            (
+                DepCode::ExtensionChecksNotImplemented,
+                ErrorKind::UnsupportedFeature,
+                9,
+            ),
         ] {
             let f = Failure::self_verify(&refused(code));
-            assert_eq!(f.kind, ErrorKind::Internal);
-            assert_eq!(f.exit(), 1);
+            assert_eq!(f.kind, kind, "{}", code.as_str());
+            assert_eq!(f.exit(), exit, "{}", code.as_str());
             let shown = f.to_string();
             assert!(
                 shown.contains(code.as_str()) && shown.contains("test detail"),

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nv-stx.invalid/schemas/errors/registry.v1.schema.json",
   "x-nv-stx-seam": "SEAM-20",
-  "x-nv-stx-seam-version": "0.5",
+  "x-nv-stx-seam-version": "0.6",
   "title": "nv-stx error registry fragment (schemas/errors/<code>.v1.toml), SEAM-20 §3.4",
   "description": "Shape of one registry fragment after TOML decoding. The cross-entry rules (unique names and ordinals, prefix matching the domain, kinds from kinds.v1.toml, retry in retry_allowed, reserved ordinals never used, http 0 unless approved in §3.21, params from detail-keys.v1.toml) are enforced by `cargo xtask codegen` (generator errors-registry, CT-ERR-01).",
   "type": "object",
