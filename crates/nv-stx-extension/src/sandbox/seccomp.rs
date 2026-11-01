@@ -24,6 +24,7 @@ pub const RET_ALLOW: u32 = 0x7fff_0000;
 
 const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
 const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+#[cfg(any(target_arch = "x86_64", test))] // the x32-ABI check and the test interpreter use it
 const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
 const RET_K: u16 = 0x06; // BPF_RET | BPF_K
@@ -111,6 +112,11 @@ pub fn syscall_nr(name: &str) -> Option<u32> {
         "set_tid_address" => libc::SYS_set_tid_address,
         "sigaltstack" => libc::SYS_sigaltstack,
         "tgkill" => libc::SYS_tgkill,
+        // the aarch64 forms (aarch64 has only the `*at` and `ppoll` calls; both arches have these numbers)
+        "faccessat" => libc::SYS_faccessat,
+        "ppoll" => libc::SYS_ppoll,
+        "readlinkat" => libc::SYS_readlinkat,
+        "rt_sigprocmask" => libc::SYS_rt_sigprocmask,
         // x86_64-only numbers (aarch64 has only the `*at` and `ppoll` forms)
         #[cfg(target_arch = "x86_64")]
         "access" => libc::SYS_access,

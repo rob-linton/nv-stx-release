@@ -280,7 +280,8 @@ fn kill_list_only_panic_aborts() {
     assert!(matches!(run.outcomes.as_deref(), Some([Err(_)])), "{run:?}");
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The arches with a derived `WORKER_ALLOW` (x86_64; aarch64 since the builder derivation).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod derived {
     use super::*;
     use crate::sandbox::policy::WORKER_ALLOW;
@@ -339,7 +340,7 @@ mod derived {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn unqualified_arch_fails_closed_at_exec() {
     // no list is derived for this arch yet: the production program (empty WORKER_ALLOW) kills the worker at

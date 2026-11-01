@@ -104,9 +104,44 @@ pub const WORKER_ALLOW: &[&str] = &[
     "write",
 ];
 
-/// Not yet derived for this architecture: empty, so the production program kills the worker at `execveat` itself
-/// (fail-closed; `unqualified_arch_fails_closed_at_exec`). The aarch64 list is derived on the aarch64 builder.
-#[cfg(not(target_arch = "x86_64"))]
+/// The aarch64 list, derived the same way on the native aarch64 builder (glibc 2.35): `offcard_build.py test
+/// --strace-exact` of the same two kill-list-only runs (build `20261101T053213Z-3ed1bcc95cdc`; design note §3.5 step
+/// 3). aarch64 has only the `*at` and `ppoll` forms, and its glibc abort path adds `rt_sigprocmask`. The card runs
+/// glibc 2.39, so the W.5 card rerun qualifies it there.
+#[cfg(target_arch = "aarch64")]
+pub const WORKER_ALLOW: &[&str] = &[
+    "brk",
+    "close",
+    "execveat",
+    "exit_group",
+    "faccessat",
+    "fcntl",
+    "getpid",
+    "getrandom",
+    "gettid",
+    "mmap",
+    "mprotect",
+    "munmap",
+    "newfstatat",
+    "openat",
+    "ppoll",
+    "prlimit64",
+    "read",
+    "readlinkat",
+    "recvfrom",
+    "rseq",
+    "rt_sigaction",
+    "rt_sigprocmask",
+    "set_robust_list",
+    "set_tid_address",
+    "sigaltstack",
+    "tgkill",
+    "write",
+];
+
+/// Not derived for this architecture: empty, so the production program kills the worker at `execveat` itself
+/// (fail-closed; `unqualified_arch_fails_closed_at_exec`).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub const WORKER_ALLOW: &[&str] = &[];
 
 /// Syscalls that always kill a worker (SEAM-16 0.2 §3.21 "Syscalls").
