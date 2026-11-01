@@ -961,6 +961,59 @@ mod tests {
         }
     }
 
+    /// XO ruling R-H for CP-019 (the TiKV/PD probes the EC2 beds build): the real manifest declares the `generic`
+    /// feature set and no `provider-cp-015`, so a generic-host dist resolves; the real resolved `generic` graph holds
+    /// CP-019 and its TiKV client (not vacuous) and passes the INV-WS-55 audit, and the same graph with CP-015 added
+    /// fails it (the audit can fail).
+    #[test]
+    fn ct_ws_52_cp019_generic_graph_has_no_nvidia_code() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let pkg = ws.pkgs.get(CP019).expect("CP-019 is a workspace package");
+        assert!(
+            pkg.features.contains_key("generic"),
+            "CP-019 declares `generic`"
+        );
+        assert!(!pkg.features.contains_key("provider-cp-015"));
+        assert_eq!(
+            resolve_profile(CP019, "card", Some("generic-host"), X86_64, true).unwrap(),
+            Some("generic-host".to_owned())
+        );
+        let root = crate::root();
+        let mut c = Command::new("cargo");
+        c.current_dir(&root).args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "-f",
+            "{p}|{f}",
+            "-p",
+            CP019,
+            "--target",
+            X86_64,
+            "--no-default-features",
+            "--features",
+            "generic",
+        ]);
+        let g = parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"));
+        // PRESERVE (non-vacuous): the graph is CP-019 with its TiKV client
+        assert!(g.iter().any(|x| x.name == CP019), "harness: empty graph");
+        assert!(g.iter().any(|x| x.name == "tikv-client"), "{g:?}");
+        let mut f = Findings::default();
+        audit_profile(CP019, true, false, &g, &mut f);
+        assert!(f.errors.is_empty(), "CP-019 generic: {:?}", f.errors);
+        // DENY: the same graph with CP-015 in it is refused
+        let mut bad = g.clone();
+        bad.push(n(CP015, &[]));
+        let mut f = Findings::default();
+        audit_profile(CP019, true, false, &bad, &mut f);
+        assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
+    }
+
     #[test]
     fn ct_ws_08_elf_checks() {
         let good = ElfFacts {
