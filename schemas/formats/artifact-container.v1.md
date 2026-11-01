@@ -1,6 +1,6 @@
 <!--
 x-nv-stx-seam: SEAM-19
-x-nv-stx-seam-version: 0.17
+x-nv-stx-seam-version: 0.18
 -->
 # `.nvx` artifact container v1
 

@@ -177,7 +177,7 @@ fn decl_msg(code: &str, message: &str) -> Value {
 
 #[test]
 fn ct_ext_79_shape_defects_are_refused_at_step_3() {
-    // SEAM-16 0.10: the schema's `error_decl` shape refuses these before V12 runs (the first failing step decides)
+    // since SEAM-16 0.10 the schema's `error_decl` shape refuses these before V12 runs (the first failing step decides)
     let cases = [
         (
             "syntax",
