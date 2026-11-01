@@ -13,6 +13,8 @@
 
 mod config;
 mod health;
+mod pki;
+mod probe;
 mod sys;
 mod verify;
 
@@ -27,7 +29,8 @@ const USAGE: &str = "usage:
   tikv-pd-fit render <data-root> <out-dir>
   tikv-pd-fit check-config <bin-dir> <cfg-dir>
   tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
-  tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]";
+  tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]
+  tikv-pd-fit tls <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]";
 
 /// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
 /// (the full mount gate, never `/`).
@@ -85,6 +88,9 @@ fn main() -> ExitCode {
             (Err(_), _) => Err(format!("idle-seconds must be an integer\n{USAGE}")),
             (_, Err(e)) => Err(e),
         },
+        Some("tls") if args.len() >= 4 => {
+            mode(&args).and_then(|m| cmd_tls(Path::new(&args[1]), &args[2], &args[3], m))
+        }
         _ => Err(USAGE.to_string()),
     };
     match r {
@@ -99,7 +105,11 @@ fn main() -> ExitCode {
 /// The NO DATA result of `fit`. The run plan's `workload_health` check keys on its `"verdict": "no-data"` line
 /// (`tests/benchmarks/m0/runs/`), so the exact pretty-printed form is part of the harness contract.
 fn no_data(reason: &str) -> serde_json::Value {
-    serde_json::json!({"tool": "tikv-pd-fit", "step": "fit", "verdict": "no-data", "reason": reason})
+    no_data_in("fit", reason)
+}
+
+fn no_data_in(step: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({"tool": "tikv-pd-fit", "step": step, "verdict": "no-data", "reason": reason})
 }
 
 fn mode(args: &[String]) -> Result<Mode, String> {
@@ -159,7 +169,12 @@ fn cmd_verify(dl: &Path, bin: &Path) -> Result<(), String> {
 fn write_configs(c: &config::FitConfig, out: &Path) -> Result<(PathBuf, PathBuf), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let (pd, tikv) = (c.render_pd(), c.render_tikv());
-    for (text, req) in [(&pd, config::PD_REQUIRED), (&tikv, config::TIKV_REQUIRED)] {
+    let mut checks = vec![(&pd, config::PD_REQUIRED), (&tikv, config::TIKV_REQUIRED)];
+    if c.tls.is_some() {
+        checks.push((&pd, config::PD_TLS_REQUIRED));
+        checks.push((&tikv, config::TIKV_TLS_REQUIRED));
+    }
+    for (text, req) in checks {
         let missing = config::missing_keys(text, req);
         if !missing.is_empty() {
             return Err(format!("rendered config misses {missing:?}"));
@@ -468,6 +483,184 @@ fn cmd_fit(bin: &Path, root: &str, source: &str, idle_secs: u64, mode: Mode) -> 
     Ok(())
 }
 
+/// The listener ports every pinned PD/TiKV run must show (method §4 row 2a; `FitConfig::starting`).
+const TLS_EXPECTED_PORTS: [u16; 4] = [2379, 2380, 20160, 20180];
+/// One window in which every listener must start serving the replacement leaf (OD-ID-16 reload).
+const RELOAD_WINDOW: Duration = Duration::from_secs(90);
+
+/// The run verdict with the harness gate applied: an unhealthy harness (PD or the TiKV store not healthy after start
+/// or before stop) is NO DATA whatever the matrix showed.
+fn tls_final(v: probe::Verdict, harness_healthy: bool) -> probe::Verdict {
+    if harness_healthy {
+        v
+    } else {
+        probe::Verdict::NoData("harness unhealthy after start or before stop".into())
+    }
+}
+
+/// The head of the `tls` result: the fields the run plans key on (`gen.py` `generic_tls`).
+fn tls_head(v: &probe::Verdict, harness_healthy: bool, mode: Mode) -> serde_json::Value {
+    serde_json::json!({"tool": "tikv-pd-fit", "step": "tls", "verdict": v.name(), "reason": v.reason(),
+        "harness": if harness_healthy { "healthy" } else { "unhealthy" },
+        "labels": mode.labels(), "host": mode.name(), "offcard": mode != Mode::Card})
+}
+
+fn spawn_member(bin: &Path, name: &str, cfg: &Path, root: &str) -> Result<Child, String> {
+    Command::new(bin.join(name))
+        .arg("--config")
+        .arg(cfg)
+        .arg("--log-file")
+        .arg(format!("{root}/nv-stx-meta/{name}-tls.log"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn {name}: {e}"))
+}
+
+/// WP-M0-11 task 2a (method §4 row 2a; CT-ID-24, TiKV/PD half): start single-member PD and TiKV with TLS on every
+/// listener under a run-scoped `meta` CA, census their listeners, probe each with the four client identities, check
+/// certificate reload without restart (OD-ID-16), stop, and remove the keys. Preconditions as `fit`: unmet means NO
+/// DATA with exit 0; a start failure after they held is an error.
+fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), String> {
+    let pre = match preflight(root, source, mode) {
+        Ok(p) => p,
+        Err(why) => {
+            emit(&no_data_in("tls", &format!("precondition: {why}")));
+            return Ok(());
+        }
+    };
+    if let Some(why) = foreign_running() {
+        emit(&no_data_in(
+            "tls",
+            &format!(
+                "refusing to start: {why} (the harness never adopts or stops a foreign process)"
+            ),
+        ));
+        return Ok(());
+    }
+    let run_tag = format!("tls-{}", std::process::id());
+    let pki = pki::RunPki::generate(&run_tag)?;
+    std::fs::create_dir_all(format!("{root}/nv-stx-meta")).map_err(|e| format!("{root}: {e}"))?;
+    // declared before the children, so it drops after them: the processes stop before their keys go
+    let tls_dir = pki::TlsDir::create(Path::new(&format!("{root}/nv-stx-meta/tls")))?;
+    let files = tls_dir.write(&pki)?;
+    let mut c = config::FitConfig::starting(root);
+    c.tls = Some(files.clone());
+    let (pd_cfg, tikv_cfg) = write_configs(&c, Path::new(&format!("{root}/nv-stx-meta/cfg-tls")))?;
+    for d in [c.pd_dir(), c.tikv_dir()] {
+        std::fs::create_dir_all(&d).map_err(|e| format!("{d}: {e}"))?;
+    }
+    run_check(&bin.join("pd-server"), &pd_cfg)?;
+    run_check(&bin.join("tikv-server"), &tikv_cfg)?;
+
+    let clients = probe::Clients::new(&pki)?;
+    let pd_addr = std::net::SocketAddr::from(([127, 0, 0, 1], c.pd_client_port));
+    let get = |p: &str| probe::tls_http_get(pd_addr, p, std::sync::Arc::clone(&clients.health));
+    // harness-health falsification: with nothing started the TLS probe must report unhealthy, else NO DATA
+    if health::probe_with(get).is_ok() {
+        emit(&no_data_in("tls", "pre-probe healthy with nothing started"));
+        return Ok(());
+    }
+    let mut kids = Spawned(Vec::new());
+    let t0 = Instant::now();
+    kids.0
+        .push(("pd-server", spawn_member(bin, "pd-server", &pd_cfg, root)?));
+    let pd_ready_s = wait_until(Duration::from_secs(60), || health::pd_healthy_with(get))
+        .ok_or("PD did not become healthy over TLS within 60 s (see pd-server-tls.log)")?;
+    kids.0.push((
+        "tikv-server",
+        spawn_member(bin, "tikv-server", &tikv_cfg, root)?,
+    ));
+    let tikv_up_s = wait_until(Duration::from_secs(120), || health::probe_with(get).is_ok())
+        .ok_or(
+            "TiKV store did not become Up with a leader within 120 s (see tikv-server-tls.log)",
+        )?;
+    let started_s = t0.elapsed().as_secs_f64();
+    let post_start = health::probe_with(get);
+
+    let pids: Vec<(String, u32)> = kids
+        .0
+        .iter()
+        .map(|(n, ch)| (n.to_string(), ch.id()))
+        .collect();
+    let census = probe::census(&pids)?;
+    let mut verdicts = Vec::new();
+    let mut listeners = Vec::new();
+    for l in &census {
+        let target = l.target();
+        let results: Vec<(probe::Case, probe::Outcome)> = probe::Case::ALL
+            .iter()
+            .map(|k| (*k, clients.probe(target, *k)))
+            .collect();
+        let v = probe::listener_verdict(&results);
+        let mut cases = serde_json::Map::new();
+        for (k, o) in &results {
+            cases.insert(k.name().into(), o.to_json());
+        }
+        listeners.push(
+            serde_json::json!({"process": l.process, "bind": l.bind.to_string(),
+            "loopback_only": l.loopback_only(), "probed": target.to_string(),
+            "verdict": v.name(), "reason": v.reason(), "cases": cases}),
+        );
+        verdicts.push((l.bind, v));
+    }
+
+    // OD-ID-16: replace the served leaf on disk and watch every listener, in one window, for the new certificate
+    let next_sha = pki::sha256_hex(&pki.server_next.cert_der);
+    pki::install(&files, &pki.server_next)?;
+    let t_reload = Instant::now();
+    let mut reloaded: Vec<Option<f64>> = vec![None; census.len()];
+    let valid = clients
+        .get(probe::Case::ValidMeta)
+        .ok_or("no client for case (d)")?;
+    while reloaded.iter().any(Option::is_none) && t_reload.elapsed() < RELOAD_WINDOW {
+        for (i, l) in census.iter().enumerate() {
+            if reloaded.get(i).is_some_and(Option::is_none)
+                && let probe::Outcome::Accepted { peer_sha256, .. } =
+                    probe::probe(l.target(), std::sync::Arc::clone(&valid))
+                && peer_sha256.as_deref() == Some(next_sha.as_str())
+            {
+                reloaded[i] = Some(t_reload.elapsed().as_secs_f64());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let reload: Vec<_> = census
+        .iter()
+        .zip(&reloaded)
+        .map(|(l, r)| {
+            let after = probe::probe(l.target(), std::sync::Arc::clone(&valid));
+            serde_json::json!({"bind": l.bind.to_string(), "process": l.process,
+                "reloaded_after_s": r, "not_reloaded_within_s": r.map_or(Some(RELOAD_WINDOW.as_secs()), |_| None),
+                "after_reload_d": after.to_json()})
+        })
+        .collect();
+
+    let pre_stop = health::probe_with(get);
+    let stop_s = kids.stop(Duration::from_secs(30));
+    let keys_removed = tls_dir.remove();
+    let healthy = post_start.is_ok() && pre_stop.is_ok();
+    let v = tls_final(probe::run_verdict(&verdicts, &TLS_EXPECTED_PORTS), healthy);
+    let mut out = tls_head(&v, healthy, mode);
+    let extra = serde_json::json!({
+        "pins": verify::PINS.iter().map(|p| format!("{} {}", p.component, p.version)).collect::<Vec<_>>(),
+        "preflight": pre,
+        "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
+                  "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
+        "pki": {"ca_alg": pki::CA_ALG, "leaf_alg": pki::LEAF_ALG, "client_tls": "TLSv1_3 and TLSv1_2 offered, aws-lc-rs",
+                "meta_ca_sha256": pki::sha256_hex(&pki.meta_ca_der), "svc_ca_sha256": pki::sha256_hex(&pki.svc_ca_der),
+                "server_sha256": pki::sha256_hex(&pki.server.cert_der), "server_next_sha256": next_sha},
+        "expected_ports": TLS_EXPECTED_PORTS, "listeners": listeners, "reload": reload,
+        "pd_ready_s": pd_ready_s, "tikv_up_after_pd_s": tikv_up_s, "started_s": started_s,
+        "stop_s": stop_s, "keys_removed": keys_removed,
+    });
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    emit(&out);
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -478,6 +671,30 @@ mod tests {
     fn verdict_markers_match_the_run_plan() {
         let nd = serde_json::to_string_pretty(&no_data("x")).unwrap();
         assert!(nd.contains("\"verdict\": \"no-data\""), "{nd}");
+        // WP-M0-11 task 2a generic plans (gen.py `generic_tls`): the head `cmd_tls` emits
+        let gh = Mode::GenericHost;
+        let pass =
+            serde_json::to_string_pretty(&tls_head(&probe::Verdict::Pass, true, gh)).unwrap();
+        for m in [
+            "\"verdict\": \"pass\"",
+            "\"host\": \"generic-host\"",
+            "\"offcard\": true",
+            "\"harness\": \"healthy\"",
+        ] {
+            assert!(pass.contains(m), "{m} not in {pass}");
+        }
+        // the harness gate: an unhealthy harness turns even a passing matrix into NO DATA
+        let v = tls_final(probe::Verdict::Pass, false);
+        let unhealthy = serde_json::to_string_pretty(&tls_head(&v, false, gh)).unwrap();
+        assert!(
+            unhealthy.contains("\"verdict\": \"no-data\"") && !unhealthy.contains("\"pass\""),
+            "{unhealthy}"
+        );
+        let early = serde_json::to_string_pretty(&no_data_in("tls", "x")).unwrap();
+        assert!(early.contains("\"verdict\": \"no-data\"") && early.contains("\"step\": \"tls\""));
+        // a failing matrix stays a failure with a healthy harness
+        let f = tls_head(&tls_final(probe::Verdict::Fail("x".into()), true), true, gh);
+        assert_eq!(f["verdict"], "fail");
         let ok =
             serde_json::to_string_pretty(&serde_json::json!({"verdict": "ok", "offcard": false}))
                 .unwrap();

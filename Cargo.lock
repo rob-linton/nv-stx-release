@@ -1696,6 +1696,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "object",
+ "rcgen",
  "rustix",
  "rustls",
  "serde_json",

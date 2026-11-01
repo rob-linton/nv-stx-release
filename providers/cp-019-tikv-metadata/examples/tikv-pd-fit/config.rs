@@ -24,6 +24,9 @@ pub(crate) struct FitConfig {
     pub(crate) max_open_files: u32,
     pub(crate) max_total_wal: String,
     pub(crate) pd_quota_backend: String,
+    /// TLS on every PD and TiKV listener (WP-M0-11 task 2a); `None` renders the plain-text fit configuration
+    /// byte for byte as before.
+    pub(crate) tls: Option<crate::pki::TlsFiles>,
 }
 
 impl FitConfig {
@@ -46,7 +49,12 @@ impl FitConfig {
             max_open_files: 4096,
             max_total_wal: "1GiB".into(),
             pd_quota_backend: "8GiB".into(),
+            tls: None,
         }
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.tls.is_some() { "https" } else { "http" }
     }
 
     pub(crate) fn pd_dir(&self) -> String {
@@ -67,19 +75,27 @@ impl FitConfig {
         let mut s = String::new();
         let _ = writeln!(s, "name = \"pd-m0\"");
         let _ = writeln!(s, "data-dir = \"{}\"", self.pd_dir());
+        let sc = self.scheme();
         let _ = writeln!(
             s,
-            "client-urls = \"http://127.0.0.1:{}\"",
+            "client-urls = \"{sc}://127.0.0.1:{}\"",
             self.pd_client_port
         );
-        let _ = writeln!(s, "peer-urls = \"http://127.0.0.1:{}\"", self.pd_peer_port);
+        let _ = writeln!(s, "peer-urls = \"{sc}://127.0.0.1:{}\"", self.pd_peer_port);
         let _ = writeln!(
             s,
-            "initial-cluster = \"pd-m0=http://127.0.0.1:{}\"",
+            "initial-cluster = \"pd-m0={sc}://127.0.0.1:{}\"",
             self.pd_peer_port
         );
         let _ = writeln!(s, "quota-backend-bytes = \"{}\"", self.pd_quota_backend);
         let _ = writeln!(s, "\n[replication]\nmax-replicas = 1");
+        if let Some(t) = &self.tls {
+            // key names: hypothesis until `--config-check` and the run qualify them (SEAM-13 OD-ID-16, "qualify in M0")
+            let _ = writeln!(s, "\n[security]");
+            let _ = writeln!(s, "cacert-path = \"{}\"", t.ca);
+            let _ = writeln!(s, "cert-path = \"{}\"", t.cert);
+            let _ = writeln!(s, "key-path = \"{}\"", t.key);
+        }
         s
     }
 
@@ -122,9 +138,27 @@ impl FitConfig {
         let _ = writeln!(s, "\n[raft-engine]\nenable = true");
         let _ = writeln!(s, "memory-limit = \"{}\"", self.raft_engine_memory_limit);
         let _ = writeln!(s, "\n[log-backup]\nenable = false");
+        if let Some(t) = &self.tls {
+            let _ = writeln!(s, "\n[security]");
+            let _ = writeln!(s, "ca-path = \"{}\"", t.ca);
+            let _ = writeln!(s, "cert-path = \"{}\"", t.cert);
+            let _ = writeln!(s, "key-path = \"{}\"", t.key);
+        }
         s
     }
 }
+
+/// The keys a TLS configuration must set besides [`PD_REQUIRED`] / [`TIKV_REQUIRED`].
+pub(crate) const PD_TLS_REQUIRED: &[(&str, &str)] = &[
+    ("security", "cacert-path"),
+    ("security", "cert-path"),
+    ("security", "key-path"),
+];
+pub(crate) const TIKV_TLS_REQUIRED: &[(&str, &str)] = &[
+    ("security", "ca-path"),
+    ("security", "cert-path"),
+    ("security", "key-path"),
+];
 
 /// Every key the card configuration must set explicitly, as `(table, key)`; `""` is the root table.
 pub(crate) const TIKV_REQUIRED: &[(&str, &str)] = &[
@@ -215,6 +249,40 @@ mod tests {
         assert!(missing_keys(&c.render_pd(), PD_REQUIRED).is_empty());
         assert_eq!(c.tikv_dir(), "/mnt/kingston1tb/nv-stx-meta/tikv");
         assert!(c.render_pd().contains("127.0.0.1:2379"));
+    }
+
+    /// The TLS rendering adds `https` and the `[security]` paths and changes nothing else; with `tls = None` the
+    /// fit configuration is unchanged (PRESERVE: no `https`, no `[security]`).
+    #[test]
+    fn tls_rendering_adds_security_only_when_asked() {
+        let plain = FitConfig::starting("/r");
+        assert!(!plain.render_pd().contains("https") && !plain.render_pd().contains("[security]"));
+        assert!(!plain.render_tikv().contains("[security]"));
+        assert!(!missing_keys(&plain.render_pd(), PD_TLS_REQUIRED).is_empty());
+        let mut t = plain.clone();
+        t.tls = Some(crate::pki::TlsFiles {
+            ca: "/r/tls/ca.pem".into(),
+            cert: "/r/tls/server.pem".into(),
+            key: "/r/tls/server-key.pem".into(),
+        });
+        let (pd, tikv) = (t.render_pd(), t.render_tikv());
+        assert!(missing_keys(&pd, PD_REQUIRED).is_empty());
+        assert!(missing_keys(&pd, PD_TLS_REQUIRED).is_empty());
+        assert!(missing_keys(&tikv, TIKV_REQUIRED).is_empty());
+        assert!(missing_keys(&tikv, TIKV_TLS_REQUIRED).is_empty());
+        assert!(pd.contains("client-urls = \"https://127.0.0.1:2379\""));
+        assert!(pd.contains("initial-cluster = \"pd-m0=https://127.0.0.1:2380\""));
+        assert!(!pd.contains("http://"));
+        assert!(tikv.contains("key-path = \"/r/tls/server-key.pem\""));
+        // nothing else moved: removing the TLS additions gives back the plain text
+        let strip = |s: &str| {
+            s.split("\n[security]")
+                .next()
+                .unwrap_or("")
+                .replace("https://", "http://")
+        };
+        assert_eq!(strip(&pd).trim_end(), plain.render_pd().trim_end());
+        assert_eq!(strip(&tikv).trim_end(), plain.render_tikv().trim_end());
     }
 
     #[test]

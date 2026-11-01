@@ -16,7 +16,12 @@ pub(crate) fn http_get(port: u16, path: &str) -> Option<String> {
     .ok()?;
     let mut buf = Vec::new();
     s.take(4 << 20).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8(buf).ok()?;
+    http_body(&buf)
+}
+
+/// The body of a whole HTTP/1.x response when its status is 200, else `None` (also the TLS probe's parser).
+pub(crate) fn http_body(response: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(response).ok()?;
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status = head.lines().next()?;
     status.split_whitespace().nth(1).filter(|c| *c == "200")?;
@@ -49,13 +54,23 @@ pub(crate) fn evaluate(health_body: Option<&str>, stores_body: Option<&str>) -> 
 }
 
 pub(crate) fn probe(pd_port: u16) -> Result<(), String> {
-    let h = http_get(pd_port, "/pd/api/v1/health");
-    let s = http_get(pd_port, "/pd/api/v1/stores");
+    probe_with(|p| http_get(pd_port, p))
+}
+
+/// [`probe`] over any transport: `get(path)` returns the body of a 200 or `None` (the TLS cluster passes an HTTPS
+/// getter with a `meta` client certificate).
+pub(crate) fn probe_with(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let h = get("/pd/api/v1/health");
+    let s = get("/pd/api/v1/stores");
     evaluate(h.as_deref(), s.as_deref())
 }
 
 pub(crate) fn pd_healthy(pd_port: u16) -> bool {
-    let h = http_get(pd_port, "/pd/api/v1/health");
+    pd_healthy_with(|p| http_get(pd_port, p))
+}
+
+pub(crate) fn pd_healthy_with(get: impl Fn(&str) -> Option<String>) -> bool {
+    let h = get("/pd/api/v1/health");
     serde_json::from_str::<serde_json::Value>(h.as_deref().unwrap_or(""))
         .ok()
         .and_then(|v| {
@@ -94,6 +109,17 @@ mod tests {
             .is_err()
         );
         assert!(evaluate(Some("<html>"), Some(S_OK)).is_err());
+    }
+
+    #[test]
+    fn http_body_needs_a_whole_200_response() {
+        assert_eq!(
+            http_body(b"HTTP/1.1 200 OK\r\nx: y\r\n\r\nbody").as_deref(),
+            Some("body")
+        );
+        assert!(http_body(b"HTTP/1.1 404 Not Found\r\n\r\nbody").is_none());
+        assert!(http_body(b"HTTP/1.1 200 OK\r\n").is_none(), "no header end");
+        assert!(http_body(&[0xff, 0xfe]).is_none());
     }
 
     #[test]

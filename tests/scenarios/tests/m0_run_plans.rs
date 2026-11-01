@@ -44,6 +44,8 @@ const KNOWN_MARKERS: &[&str] = &[
     // D35 generic-host fit (tikv-pd-fit::tests::verdict_markers_match_the_run_plan)
     "\"offcard\": true",
     "\"host\": \"generic-host\"",
+    // WP-M0-11 task 2a listener TLS (`tikv-pd-fit tls`, the same marker test)
+    "\"verdict\": \"pass\"",
     "\"harness\": \"healthy\"",
     "\"harness\": \"unhealthy\"",
     "\"durable\": true",
@@ -69,7 +71,7 @@ fn plans() -> Vec<(String, RunPlan)> {
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(v.len(), 10, "plan set changed or missing (gen.py --check)");
+    assert_eq!(v.len(), 12, "plan set changed or missing (gen.py --check)");
     v
 }
 
@@ -400,10 +402,10 @@ fn dry_run_expected_outcome_product_failure_and_no_data_paths() {
         write_out(&p, "no-data-throttle", &r);
         cases += 1;
     }
-    assert_eq!(cases, 10, "every plan exercised in every scenario");
+    assert_eq!(cases, 12, "every plan exercised in every scenario");
 }
 
-/// The D35 generic-host plans (gen.py `generic_fit`), one per architecture.
+/// The D35 generic-host plans (gen.py `generic_fit` and `generic_tls`), one of each per architecture.
 fn generic_plans() -> Vec<(String, RunPlan)> {
     let g: Vec<_> = plans()
         .into_iter()
@@ -414,21 +416,113 @@ fn generic_plans() -> Vec<(String, RunPlan)> {
         names,
         [
             "d35-md-tikv-pd-fit-generic-arm64-1.plan.json",
-            "d35-md-tikv-pd-fit-generic-x86_64-1.plan.json"
+            "d35-md-tikv-pd-fit-generic-x86_64-1.plan.json",
+            "d35-md-tikv-pd-tls-generic-arm64-1.plan.json",
+            "d35-md-tikv-pd-tls-generic-x86_64-1.plan.json"
         ],
         "both architectures, nothing else"
     );
     g
 }
 
-/// D35 (MASTER_PLAN §3 intent 1a; R-A, D35.4; SEAM-19 §3.28.3-§3.28.4): each generic-host plan is a CT-MD-39 run at
-/// level `generic-host` (never `real-card`), under the host guard on its pool device, with the D35.4 limitations, the
-/// architecture's host class and build triple, the `--generic-host` fit mode, and no card path anywhere. The card
-/// transport refuses it; the card plans keep the card profile.
+/// The generic-host plans of one `tikv-pd-fit` subcommand (`fit` or `tls`).
+fn generic_plans_of(sub: &str) -> Vec<(String, RunPlan)> {
+    let g: Vec<_> = generic_plans()
+        .into_iter()
+        .filter(|(_, p)| p.guard.workload.get(1).map(String::as_str) == Some(sub))
+        .collect();
+    assert_eq!(g.len(), 2, "{sub}: one plan per architecture");
+    g
+}
+
+/// WP-M0-11 task 2a, generic-host row (method §4 row 2a; R-A: the card row stays open): each TLS plan is a CT-ID-24 run
+/// of `tikv-pd-fit tls` on the same bed, guard, limits and target as the fit plan of its architecture, with the
+/// `--generic-host` mode, the pool data root and device, and the pass, harness and host markers asserted. Only the
+/// run ID, scratch directory, workload, duration and assertions differ from the fit plan.
+#[test]
+fn generic_tls_plans_are_the_fit_bed_with_the_tls_workload() {
+    let fits = generic_plans_of("fit");
+    for (name, p) in generic_plans_of("tls") {
+        assert_eq!(p.ct_ids, ["CT-ID-24"], "{name}");
+        let arch = if name.contains("-x86_64-") {
+            "-x86_64-"
+        } else {
+            "-arm64-"
+        };
+        let (_, f) = fits
+            .iter()
+            .find(|(n, _)| n.contains(arch))
+            .expect("a fit plan of the same architecture");
+        let wl = &p.guard.workload;
+        assert_eq!(
+            wl,
+            &[
+                "./tikv-pd-fit".to_owned(),
+                "tls".into(),
+                p.scratch_dir.clone(),
+                POOL_DATA_DIR.into(),
+                p.guard.guard_device.clone().unwrap(),
+                "--generic-host".into()
+            ],
+            "{name}"
+        );
+        assert_eq!(p.guard.max_duration_s, 900, "{name}");
+        assert_eq!(p.guard.run_id, p.run_id, "{name}");
+        // the bed is the fit plan's: everything but the run-specific fields is equal
+        let strip = |x: &RunPlan| {
+            let mut v = serde_json::to_value(x).unwrap();
+            for k in [
+                "run_id",
+                "ct_ids",
+                "scratch_dir",
+                "assertions",
+                "workload_health",
+            ] {
+                v.as_object_mut().unwrap().remove(k);
+            }
+            for k in ["run_id", "workload", "max_duration_s"] {
+                v["guard"].as_object_mut().unwrap().remove(k);
+            }
+            v
+        };
+        assert_eq!(strip(&p), strip(f), "{name}: same bed as the fit plan");
+        let markers: Vec<String> = p
+            .assertions
+            .iter()
+            .filter_map(|a| match a {
+                AssertionSpec::StdoutContains { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for m in [
+            "\"verdict\": \"pass\"",
+            "\"harness\": \"healthy\"",
+            "\"host\": \"generic-host\"",
+            "\"offcard\": true",
+        ] {
+            assert!(markers.iter().any(|x| x == m), "{name}: {m}");
+        }
+        assert_eq!(
+            unhealthy_markers(&p),
+            ["\"verdict\": \"no-data\""],
+            "{name}"
+        );
+    }
+}
+
+/// D35 (MASTER_PLAN §3 intent 1a; R-A, D35.4; SEAM-19 §3.28.3-§3.28.4): each generic-host plan is a CT-MD-39 (`fit`)
+/// or CT-ID-24 (`tls`) run at level `generic-host` (never `real-card`), under the host guard on its pool device, with
+/// the D35.4 limitations, the architecture's host class and build triple, the `--generic-host` mode, and no card path
+/// anywhere. The card transport refuses it; the card plans keep the card profile.
 #[test]
 fn generic_host_plans_are_generic_host_runs_with_no_card_path() {
     for (name, p) in generic_plans() {
-        assert_eq!(p.ct_ids, ["CT-MD-39"], "{name}");
+        let ct = match p.guard.workload.get(1).map(String::as_str) {
+            Some("fit") => "CT-MD-39",
+            Some("tls") => "CT-ID-24",
+            other => panic!("{name}: unexpected subcommand {other:?}"),
+        };
+        assert_eq!(p.ct_ids, [ct], "{name}");
         assert_eq!(p.guard.guard_profile, GuardProfile::Host, "{name}");
         assert_eq!(
             p.guard.guard_device.as_deref(),
@@ -589,7 +683,7 @@ fn generic_plans_match_phase0_fit_line() {
     let device = args[3];
     let idle = args[4];
     let mode = args[5];
-    for (name, p) in generic_plans() {
+    for (name, p) in generic_plans_of("fit") {
         let wl = &p.guard.workload;
         assert_eq!(wl[1], "fit", "{name}");
         assert_eq!(wl[3], data_root, "{name}: data root");
