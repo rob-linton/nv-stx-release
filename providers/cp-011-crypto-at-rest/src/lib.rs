@@ -15,7 +15,11 @@
 //!
 //! Keys: this crate defines no DEK container. The DEK reaches the software engine as aws-lc-rs's own `UnboundKey`,
 //! built by SEAM-15's `expose_to` sink, so CP-011 never holds raw key bytes; `seal` consumes the key, one record per
-//! key (SEAM-15 INV-KEY-13). Nonces come from the caller (SEAM-15 §3.8).
+//! key (SEAM-15 INV-KEY-13). Nonces come from the caller (SEAM-15 §3.8). Not claimed: INV-KEY-12 (secret material
+//! only in locked, non-dumpable memory) for the expanded key schedule that aws-lc-rs keeps inside `UnboundKey` and
+//! `LessSafeKey` in its own heap, outside SEAM-15's locked arena. That is SEAM-15 OD-KEY-23 (proposed by its owner,
+//! not yet decided; recommended default: process-level mitigations), and it applies to SEAM-15's aws-lc-rs wrapper
+//! too; this crate follows the decision rather than defining its own rule.
 //!
 //! Not yet here: the `CryptoProvider` trait with `Batch`, `TransformContext` and `LeasedKey` (SEAM-16 §3.20.1), which
 //! wraps this engine, and the DOCA engine itself (SEAM-10).
