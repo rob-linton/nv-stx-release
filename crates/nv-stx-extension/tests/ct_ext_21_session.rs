@@ -177,7 +177,10 @@ fn ct_ext_21_session_end_to_end() {
     let worker = thread::spawn(move || {
         session::run(
             &w,
-            &[sample::require_dataset_id::ENTRY, sample::allow_head::ENTRY],
+            &[
+                sample::require_dataset_id::ENTRY,
+                sample::hide_embargoed::ENTRY,
+            ],
             &cfg(),
         )
     });
