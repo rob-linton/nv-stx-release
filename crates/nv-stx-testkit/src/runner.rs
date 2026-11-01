@@ -1084,6 +1084,83 @@ fn healthy(v: &[ProbeRecord]) -> bool {
         .all(|p| matches!(p.result, ProbeResult::Healthy {}))
 }
 
+/// Why a window's set of runs stops after this run (the window stop rule, XO card-window grants of 1 November 2026:
+/// "stop on any pull-back, an error"): a guard pull-back or abort, a guard that could not start, a lost heartbeat, a
+/// transport or harness failure, or any pre- or post-run health probe that is not healthy (the next run would start
+/// on a card in an unknown state; the runner's guard probe also counts a run cut at its maximum duration as
+/// unhealthy). `None` for a run that completed on a healthy card, whatever its outcome: a product failure is a result,
+/// not an error.
+pub fn stop_reason(x: &Execution, r: &RunRecord) -> Option<String> {
+    match x.guard.as_ref().map(|g| &g.end) {
+        Some(EndReason::PulledBack { trigger, source }) => {
+            return Some(format!("pull-back: {trigger}@{source}"));
+        }
+        Some(EndReason::Aborted { trigger, source }) => {
+            return Some(format!("abort: {trigger}@{source}"));
+        }
+        Some(EndReason::StartFailed { reason }) => {
+            return Some(format!("guard start failed: {reason}"));
+        }
+        Some(EndReason::HeartbeatLost {}) => return Some("heartbeat lost".to_owned()),
+        Some(EndReason::Completed { .. } | EndReason::MaxDuration {}) | None => {}
+    }
+    if let Some(e) = &x.transport_error {
+        return Some(format!("transport: {e}"));
+    }
+    if let Some(h) = &r.harness_failure {
+        return Some(format!("harness: {h}"));
+    }
+    if let Some(p) = r
+        .health_pre
+        .iter()
+        .chain(&r.health_post)
+        .find(|p| !matches!(p.result, ProbeResult::Healthy {}))
+    {
+        return Some(format!("unhealthy probe: {}", p.name));
+    }
+    None
+}
+
+/// One run of a set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetRun {
+    /// The plan's run ID.
+    pub run_id: String,
+    /// The run record's outcome.
+    pub outcome: Outcome,
+    /// Why the set stopped after this run, if it did.
+    pub stop: Option<String>,
+}
+
+/// Runs `plans` in order, as a card window does, and stops after the first run with a [`stop_reason`]. `each` sees
+/// every run's execution and record (the CLI writes its `--out` files there). The caller validates every plan before
+/// calling, so a bad plan never leaves a set half run.
+pub fn run_set(
+    plans: &[RunPlan],
+    t: &mut dyn Transport,
+    clock: &dyn Clock,
+    read_local: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+    each: &mut dyn FnMut(&RunPlan, &Execution, &RunRecord),
+) -> Vec<SetRun> {
+    let mut out = Vec::new();
+    for plan in plans {
+        let x = execute(plan, t, clock, read_local);
+        let r = assemble(plan, &x);
+        each(plan, &x, &r);
+        let stop = stop_reason(&x, &r);
+        let stopped = stop.is_some();
+        out.push(SetRun {
+            run_id: plan.run_id.clone(),
+            outcome: r.outcome,
+            stop,
+        });
+        if stopped {
+            break;
+        }
+    }
+    out
+}
+
 /// SEAM-01 §3.20 outcome for an execution (WP-M0-03 part C plan, table C.2). The record still has
 /// `secrets_removed = false`: only `publish` sets it, after its scan.
 pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
@@ -1886,6 +1963,185 @@ mod tests {
         let x = execute(&p, &mut f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
         assert!(x.transport_error.unwrap_or_default().starts_with("plan:"));
         assert!(f.log.lock().unwrap().is_empty());
+    }
+
+    /// A card that answers each run of a set with its own fake. `execute` sends the reachability probe before the
+    /// run and again after it, so the card moves to the next fake at a run's first probe: after the current fake has
+    /// seen both, or at once when it is unreachable (that run ends at its first probe).
+    struct PerRun {
+        fakes: Vec<Fake>,
+        at: Option<usize>,
+        probes: usize,
+    }
+
+    impl PerRun {
+        fn cur(&mut self) -> &mut Fake {
+            let i = self.at.unwrap_or(0);
+            &mut self.fakes[i]
+        }
+    }
+
+    impl Transport for PerRun {
+        fn target(&self) -> Target {
+            self.fakes[self.at.unwrap_or(0)].target()
+        }
+        fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
+            if s.starts_with("echo nv-stx-reachable") {
+                let next = match self.at {
+                    None => true,
+                    Some(i) => self.probes >= 2 || !self.fakes[i].reachable,
+                };
+                if next {
+                    self.at = Some(self.at.map_or(0, |i| i + 1));
+                    self.probes = 0;
+                }
+                self.probes += 1;
+            }
+            self.cur().run_script(s)
+        }
+        fn stream(&mut self, s: &str) -> std::io::Result<Session> {
+            self.cur().stream(s)
+        }
+    }
+
+    fn set_of(fakes: Vec<Fake>) -> (Vec<RunPlan>, PerRun) {
+        let plans = (0..fakes.len())
+            .map(|i| {
+                let mut p = plan();
+                p.run_id = format!("set-run-{i}");
+                p.guard.run_id = p.run_id.clone();
+                p
+            })
+            .collect();
+        (
+            plans,
+            PerRun {
+                fakes,
+                at: None,
+                probes: 0,
+            },
+        )
+    }
+
+    fn run_all(plans: &[RunPlan], t: &mut PerRun) -> (Vec<SetRun>, Vec<String>) {
+        let mut seen = Vec::new();
+        let r = run_set(
+            plans,
+            t,
+            &FixedClock,
+            &|_| Ok(b"\x7fELF-binary".to_vec()),
+            &mut |p, _, _| seen.push(p.run_id.clone()),
+        );
+        (r, seen)
+    }
+
+    #[test]
+    fn stop_reason_names_every_stopping_end_and_lets_results_through() {
+        let done = r#"{"kind":"Completed","exit_code":0}"#;
+        // PRESERVE: a completed run on a healthy card continues, whether it passed or failed its assertions.
+        for (end, stdout) in [
+            (done, "nv-stx-agent 0.1.0 (build ab12)\n"),
+            (done, "something else\n"),
+        ] {
+            let mut f = fake(end);
+            f.stdout_file = stdout.into();
+            let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+                Ok(b"\x7fELF-binary".to_vec())
+            });
+            let r = assemble(&plan(), &x);
+            assert_eq!(stop_reason(&x, &r), None, "{end} {:?}", r.outcome);
+        }
+        // DENY: every stopping end reason stops, naming its trigger.
+        for (end, want) in [
+            (
+                r#"{"kind":"PulledBack","trigger":"nvme-warning-temperature-time","source":"nvme-smart-log"}"#,
+                "pull-back: nvme-warning-temperature-time@nvme-smart-log",
+            ),
+            (
+                r#"{"kind":"Aborted","trigger":"oom-kill","source":"kernel-log"}"#,
+                "abort: oom-kill@kernel-log",
+            ),
+            (r#"{"kind":"HeartbeatLost"}"#, "heartbeat lost"),
+            // The runner's guard probe counts a run cut at its maximum duration as unhealthy, so it stops too.
+            (r#"{"kind":"MaxDuration"}"#, "unhealthy probe: card-guard"),
+            (
+                r#"{"kind":"StartFailed","reason":"bad definition"}"#,
+                "guard start failed: bad definition",
+            ),
+        ] {
+            let mut f = fake(end);
+            let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+                Ok(b"\x7fELF-binary".to_vec())
+            });
+            let r = assemble(&plan(), &x);
+            assert_eq!(stop_reason(&x, &r).as_deref(), Some(want), "{end}");
+        }
+        // DENY: an unreachable card is a transport stop.
+        let mut f = fake(done);
+        f.reachable = false;
+        let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+            Ok(b"\x7fELF-binary".to_vec())
+        });
+        let r = assemble(&plan(), &x);
+        assert!(
+            stop_reason(&x, &r).is_some_and(|s| s.starts_with("transport:")),
+            "{:?}",
+            stop_reason(&x, &r)
+        );
+        // DENY: a completed run on an unhealthy card stops the set (the next run would start on a dirty card).
+        let mut f = fake(done);
+        f.card_probe =
+            br#"[{"name":"no-stray-processes","result":{"status":"Unhealthy","reason":"pid 42"}}]"#
+                .to_vec();
+        let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+            Ok(b"\x7fELF-binary".to_vec())
+        });
+        let r = assemble(&plan(), &x);
+        let why = stop_reason(&x, &r).unwrap_or_default();
+        assert!(
+            why.contains("no-stray-processes") || why.starts_with("harness:"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn run_set_stops_after_the_first_stopping_run() {
+        let done = r#"{"kind":"Completed","exit_code":0}"#;
+        let pulled = r#"{"kind":"PulledBack","trigger":"nvme-t2-time","source":"nvme-smart-log"}"#;
+        // PRESERVE: three completing runs all run, none stops the set.
+        let (plans, mut t) = set_of(vec![fake(done), fake(done), fake(done)]);
+        let (r, seen) = run_all(&plans, &mut t);
+        assert_eq!(seen, vec!["set-run-0", "set-run-1", "set-run-2"]);
+        assert!(
+            r.iter()
+                .all(|s| s.stop.is_none() && s.outcome == Outcome::Pass),
+            "{r:?}"
+        );
+        // DENY: run 1 pulls back; run 2 never reaches the card.
+        let (plans, mut t) = set_of(vec![fake(done), fake(pulled), fake(done)]);
+        let (r, seen) = run_all(&plans, &mut t);
+        assert_eq!(seen, vec!["set-run-0", "set-run-1"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r[1].stop.as_deref(),
+            Some("pull-back: nvme-t2-time@nvme-smart-log")
+        );
+        assert!(
+            t.fakes[2].log.lock().unwrap().is_empty(),
+            "the third run sent no card command"
+        );
+        // DENY: an unreachable card on run 0 stops the set at once.
+        let mut down = fake(done);
+        down.reachable = false;
+        let (plans, mut t) = set_of(vec![down, fake(done)]);
+        let (r, seen) = run_all(&plans, &mut t);
+        assert_eq!(seen, vec!["set-run-0"]);
+        assert!(
+            r[0].stop
+                .as_deref()
+                .is_some_and(|s| s.starts_with("transport:"))
+        );
+        assert!(t.fakes[1].log.lock().unwrap().is_empty());
     }
 
     #[test]

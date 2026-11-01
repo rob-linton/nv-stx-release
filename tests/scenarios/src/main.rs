@@ -3,7 +3,9 @@
 //! `nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--publish]` runs one `nv-stx.m0.runner.plan.v1`
 //! plan on the fsp01 card through an already-open SSH ControlMaster (LAB-RUNBOOK §2: BatchMode, no password
 //! fallback; this tool never reads credentials), prints the run record, and with `--publish` writes it to
-//! `evidence/runs/<run_id>/` (`nv_stx_testkit::publish`). Scenarios are never `#[test]` functions, so
+//! `evidence/runs/<run_id>/` (`nv_stx_testkit::publish`). `run-set --set <file>` runs a card window's granted plans
+//! in order (every plan validated first) and stops after the first pull-back, abort, harness or transport failure, or
+//! unhealthy probe (`runner::stop_reason`, the window stop rule). Scenarios are never `#[test]` functions, so
 //! `cargo test --workspace` cannot report a vacuous pass for a missing card.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
@@ -11,7 +13,7 @@
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
     RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target, Transport, assemble,
-    execute, set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
+    execute, run_set, set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -158,11 +160,143 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// Reads a run plan, applies the window's measured T2 idle rate (operator decision, 1 November 2026, 13:28; the value
+/// reaches the run record through the guard result's `nvme_t2`) and validates it for the card. The CLI always reaches
+/// the card over SSH, so a plan without build provenance is refused here (XO decision, 1 November 2026); `execute`
+/// checks it again through `Transport::target`.
+fn load_card_plan(path: &str, idle_rate: Option<&str>) -> Result<RunPlan, String> {
+    let mut plan: RunPlan = std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .map_err(|e| format!("plan {path}: {e}"))?;
+    if let Some(r) = idle_rate {
+        r.parse::<f64>()
+            .map_err(|e| e.to_string())
+            .and_then(|v| set_nvme_t2_idle_rate(&mut plan, v))
+            .map_err(|e| format!("--nvme-t2-idle-rate {r}: {e}"))?;
+    }
+    validate_plan(&plan, Target::Card).map_err(|e| format!("plan {path}: {}", e.join("; ")))?;
+    Ok(plan)
+}
+
+/// The files a run writes under `--out` and publishes: the fetched card files and the interim provenance block.
+fn run_blobs(plan: &RunPlan, x: &nv_stx_testkit::runner::Execution) -> Vec<Blob> {
+    let mut blobs: Vec<Blob> = x
+        .files
+        .iter()
+        .map(|(n, b)| Blob {
+            name: n.clone(),
+            bytes: b.clone(),
+        })
+        .collect();
+    if let Some(p) = &plan.provenance {
+        match serde_json::to_vec_pretty(p) {
+            Ok(b) => blobs.push(Blob {
+                name: "build-provenance.json".into(),
+                bytes: b,
+            }),
+            Err(e) => eprintln!("nv-stx-scenarios: provenance: {e}"),
+        }
+    }
+    blobs
+}
+
+/// Plan paths of a set file: one per line; blank lines and `#` comments are skipped.
+fn set_entries(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `run-set`: a card window's granted plans in order, stopping after the first pull-back, abort, harness or transport
+/// failure, or unhealthy probe (`runner::stop_reason`). Every plan is read and validated before anything runs, so a
+/// bad plan means nothing runs. Exit 0 when every plan ran without a stop, 3 when the set stopped, 2 for a bad set or
+/// plan, 1 when an `--out` write failed.
+fn run_set_cmd(args: &[String]) -> ExitCode {
+    let (Some(set_path), Some(cfg)) = (arg(args, "--set"), arg(args, "--ssh-config")) else {
+        eprintln!(
+            "usage: nv-stx-scenarios run-set --set <file> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>]"
+        );
+        return ExitCode::from(2);
+    };
+    let entries = match std::fs::read_to_string(&set_path) {
+        Ok(t) => set_entries(&t),
+        Err(e) => {
+            eprintln!("nv-stx-scenarios: set {set_path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if entries.is_empty() {
+        eprintln!("nv-stx-scenarios: set {set_path}: no plans");
+        return ExitCode::from(2);
+    }
+    let rate = arg(args, "--nvme-t2-idle-rate");
+    let mut plans = Vec::new();
+    for p in &entries {
+        match load_card_plan(p, rate.as_deref()) {
+            Ok(plan) => plans.push(plan),
+            Err(e) => {
+                eprintln!("nv-stx-scenarios: run-set: {e}; nothing was run");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let out = arg(args, "--out");
+    let mut write_errors = Vec::new();
+    let mut t = SshTransport { cfg };
+    let ran = run_set(
+        &plans,
+        &mut t,
+        &SystemClock,
+        &|p| std::fs::read(p),
+        &mut |plan, x, rec| {
+            let Some(out) = &out else { return };
+            let dir = PathBuf::from(out).join(&plan.run_id);
+            let written = serde_json::to_string_pretty(rec)
+                .map_err(|e| e.to_string())
+                .and_then(|j| write_out(&dir, &j, &run_blobs(plan, x)).map_err(|e| e.to_string()));
+            match written {
+                Ok(()) => eprintln!("wrote {}", dir.display()),
+                Err(e) => write_errors.push(format!("{}: {e}", plan.run_id)),
+            }
+        },
+    );
+    for r in &ran {
+        match &r.stop {
+            Some(s) => println!("run-set: {} {:?} stop: {s}", r.run_id, r.outcome),
+            None => println!("run-set: {} {:?}", r.run_id, r.outcome),
+        }
+    }
+    let stopped = ran
+        .last()
+        .and_then(|r| r.stop.as_ref().map(|s| (r.run_id.clone(), s.clone())));
+    match &stopped {
+        Some((id, why)) => println!(
+            "run-set: {}/{} ran, stopped after {id}: {why}",
+            ran.len(),
+            plans.len()
+        ),
+        None => println!("run-set: {}/{} ran", ran.len(), plans.len()),
+    }
+    if !write_errors.is_empty() {
+        eprintln!("nv-stx-scenarios: --out: {}", write_errors.join("; "));
+        return ExitCode::from(1);
+    }
+    if stopped.is_some() {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         eprintln!(
             "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>] [--publish]\n       \
+             nv-stx-scenarios run-set --set <file> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>]\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
@@ -255,40 +389,22 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.get(1).map(String::as_str) == Some("run-set") {
+        return run_set_cmd(&args);
+    }
     if args.get(1).map(String::as_str) != Some("run") {
         return usage();
     }
     let (Some(plan_path), Some(cfg)) = (arg(&args, "--plan"), arg(&args, "--ssh-config")) else {
         return usage();
     };
-    let mut plan: RunPlan = match std::fs::read_to_string(&plan_path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-    {
+    let plan = match load_card_plan(&plan_path, arg(&args, "--nvme-t2-idle-rate").as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("nv-stx-scenarios: plan: {e}");
+            eprintln!("nv-stx-scenarios: {e}");
             return ExitCode::from(2);
         }
     };
-    // The window pre-check's measured boot-NVMe T2 idle rate (operator decision, 1 November 2026, 13:28); the value
-    // reaches the run record through the guard result's `nvme_t2`.
-    if let Some(r) = arg(&args, "--nvme-t2-idle-rate") {
-        let set = r
-            .parse::<f64>()
-            .map_err(|e| e.to_string())
-            .and_then(|v| set_nvme_t2_idle_rate(&mut plan, v));
-        if let Err(e) = set {
-            eprintln!("nv-stx-scenarios: --nvme-t2-idle-rate {r}: {e}");
-            return ExitCode::from(2);
-        }
-    }
-    // The CLI always reaches the card over SSH, so a plan without build provenance is refused here (XO decision,
-    // 1 November 2026); `execute` checks it again through `Transport::target`.
-    if let Err(e) = validate_plan(&plan, Target::Card) {
-        eprintln!("nv-stx-scenarios: plan: {}", e.join("; "));
-        return ExitCode::from(2);
-    }
     let mut t = SshTransport { cfg };
     let x = execute(&plan, &mut t, &SystemClock, &|p| std::fs::read(p));
     let rec = assemble(&plan, &x);
@@ -300,23 +416,7 @@ fn main() -> ExitCode {
         }
     };
     println!("{record_json}");
-    let mut blobs: Vec<Blob> = x
-        .files
-        .iter()
-        .map(|(n, b)| Blob {
-            name: n.clone(),
-            bytes: b.clone(),
-        })
-        .collect();
-    if let Some(p) = &plan.provenance {
-        match serde_json::to_vec_pretty(p) {
-            Ok(b) => blobs.push(Blob {
-                name: "build-provenance.json".into(),
-                bytes: b,
-            }),
-            Err(e) => eprintln!("nv-stx-scenarios: provenance: {e}"),
-        }
-    }
+    let blobs = run_blobs(&plan, &x);
     if let Some(out) = arg(&args, "--out") {
         let dir = PathBuf::from(out).join(&plan.run_id);
         match write_out(&dir, &record_json, &blobs) {
@@ -343,6 +443,13 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_file_lists_plans_in_order_without_comments_or_blank_lines() {
+        let t = "# window 6\n\n  a.plan.json  \n#b.plan.json\nc.plan.json\n";
+        assert_eq!(set_entries(t), vec!["a.plan.json", "c.plan.json"]);
+        assert!(set_entries("# nothing\n\n").is_empty());
+    }
 
     static SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
