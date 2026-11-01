@@ -110,9 +110,63 @@ void cancel_queued_locked(Engine &e) {
   }
 }
 
-// Runs the queued tasks. An exception from a fault point before the copy completes the task as not started and is
-// rethrown to the caller's guard (engine-scope fail-stop for anything but bad_alloc).
+// Task 2b-i: turns one finished device task into its completion. Unchanged from the synchronous loop: INV-FFI-07 and
+// the Complete fault point.
+void finish_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, nvstx_status_t xs, uint64_t produced) {
+  // SEAM-10 INV-FFI-07: success is status 0, QUIESCED and bytes_out equal to the expected length.
+  if (xs == NVSTX_OK && produced != t->expected_bytes) xs = NVSTX_E_DATA_INTEGRITY;
+  if (xs != NVSTX_OK) {
+    // The device is done with the memory (QUIESCED); no bytes are reported as produced.
+    push_ready_locked(e, t, xs, NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);
+    ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kDataIntegrity, "task failed: data integrity");
+    return;
+  }
+  const fault::Action c = fault::hit(fault::Point::Complete);
+  if (c == fault::Action::DropCompletion) {
+    t->state = TaskState::Lost;
+    e.lost.push_back(t);  // stays outstanding until a fence synthesizes FENCE_UNPROVEN
+    ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "completion dropped");
+  } else if (c == fault::Action::WithholdQuiesced) {
+    push_ready_locked(e, t, NVSTX_OK, 0, produced, 0, NVSTX_VC_SHIM);
+  } else if (c == fault::Action::Delay) {
+    // Visible from the next poll: build it in `ready`, then move it to `delayed`.
+    push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
+    e.delayed.push_back(e.ready.back());
+    e.delayed_tasks.push_back(e.ready_tasks.back());
+    e.ready.pop_back();
+    e.ready_tasks.pop_back();
+    signal_locked(e);
+  } else {
+    push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
+  }
+}
+
+// Task 2b-i: collects every task the backend has finished, in the order it reports them. A task leaves `in_device`
+// only here, so its region references stay held for as long as the device may touch the memory (INV-FFI-06).
+void drain_device_locked(Context &ctx, Engine &e) {
+  Done done[8];
+  uint32_t n = 0;
+  while (!e.in_device.empty() && (n = backend().progress(e, done, 8)) > 0) {
+    for (uint32_t i = 0; i < n; ++i) {
+      std::shared_ptr<Task> t;
+      for (auto it = e.in_device.begin(); it != e.in_device.end(); ++it)
+        if (it->get() == done[i].task) {
+          t = *it;
+          e.in_device.erase(it);
+          break;
+        }
+      if (!t) continue;  // a backend reporting a task it never got: ignored, never released
+      finish_locked(ctx, e, t, done[i].status, done[i].produced);
+    }
+  }
+}
+
+// Runs the queued tasks. An exception from a fault point before the work completes the task as not started and is
+// rethrown to the caller's guard (engine-scope fail-stop for anything but bad_alloc). Task 2b-i: each task is handed
+// to the backend (`submit`) and whatever it has finished is collected right away (`progress`), so the null backend,
+// which finishes at once, keeps the same per-task order of fault points and completions as before.
 void run_queue_locked(Context &ctx, Engine &e) {
+  drain_device_locked(ctx, e);  // anything a real device finished since the last call
   while (!e.queued.empty()) {
     std::shared_ptr<Task> t = e.queued.front();
     fault::Action a = fault::Action::None;
@@ -138,41 +192,15 @@ void run_queue_locked(Context &ctx, Engine &e) {
       ctx.log.push(kLogWarn, NVSTX_VC_DOCA, msg::kSimulatedVendorError, "simulated vendor error");
       continue;
     }
-    nvstx_status_t xs = NVSTX_OK;
-    uint64_t produced = 0;
-    if (t->op_kind == NVSTX_OP_DMA_COPY) {
-      const RangeRef &src = t->src[0], &dst = t->dst[0];
-      backend().dma_copy(dst.region->addr + dst.offset, src.region->addr + src.offset, src.length);
-      produced = src.length;
-    } else {
-      xs = backend().execute(*t, &produced);  // EC or DECOMPRESS (part B3a)
-    }
-    // SEAM-10 INV-FFI-07: success is status 0, QUIESCED and bytes_out equal to the expected length.
-    if (xs == NVSTX_OK && produced != t->expected_bytes) xs = NVSTX_E_DATA_INTEGRITY;
-    if (xs != NVSTX_OK) {
-      // The software device is done with the memory (QUIESCED); no bytes are reported as produced.
-      push_ready_locked(e, t, xs, NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);
-      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kDataIntegrity, "task failed: data integrity");
+    const nvstx_status_t ss = backend().submit(e, *t);
+    if (ss != NVSTX_OK) {
+      // The backend refused the task before touching memory: QUIESCED, no bytes.
+      push_ready_locked(e, t, ss, NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);
+      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kEngineNotImplemented, "backend refused the task");
       continue;
     }
-    const fault::Action c = fault::hit(fault::Point::Complete);
-    if (c == fault::Action::DropCompletion) {
-      t->state = TaskState::Lost;
-      e.lost.push_back(t);  // stays outstanding until a fence synthesizes FENCE_UNPROVEN
-      ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kInjectedFault, "completion dropped");
-    } else if (c == fault::Action::WithholdQuiesced) {
-      push_ready_locked(e, t, NVSTX_OK, 0, produced, 0, NVSTX_VC_SHIM);
-    } else if (c == fault::Action::Delay) {
-      // Visible from the next poll: build it in `ready`, then move it to `delayed`.
-      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
-      e.delayed.push_back(e.ready.back());
-      e.delayed_tasks.push_back(e.ready_tasks.back());
-      e.ready.pop_back();
-      e.ready_tasks.pop_back();
-      signal_locked(e);
-    } else {
-      push_ready_locked(e, t, NVSTX_OK, NVSTX_CF_QUIESCED, produced, 0, NVSTX_VC_SHIM);
-    }
+    e.in_device.push_back(t);
+    drain_device_locked(ctx, e);
   }
 }
 

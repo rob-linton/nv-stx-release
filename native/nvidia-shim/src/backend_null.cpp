@@ -90,12 +90,41 @@ class NullBackend final : public Backend {
     return kind == NVSTX_ENGINE_DOCA_DMA || kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS;
   }
 
-  void dma_copy(uint8_t *dst, const uint8_t *src, uint64_t len) override {
-    std::memmove(dst, src, static_cast<size_t>(len));
+  // Task 2b-i (plan A2): the software device finishes a task at the next `progress`, in submit order. The FIFO is the
+  // engine's `backend_fifo`, touched only with `e.mu` held (run_queue_locked); no state of its own.
+  nvstx_status_t submit(Engine &e, Task &t) noexcept override {
+    try {
+      e.backend_fifo.push_back(&t);
+    } catch (...) {
+      return NVSTX_E_NO_MEMORY;  // the device never saw it
+    }
+    return NVSTX_OK;
   }
 
-  nvstx_status_t execute(const Task &t, uint64_t *bytes_out) noexcept override {
+  uint32_t progress(Engine &e, Done *out, uint32_t cap) noexcept override {
+    uint32_t n = 0;
+    while (n < cap && !e.backend_fifo.empty()) {
+      Task *t = e.backend_fifo.front();
+      e.backend_fifo.pop_front();
+      out[n].task = t;
+      out[n].produced = 0;
+      out[n].status = run(*t, &out[n].produced);
+      ++n;
+    }
+    return n;
+  }
+
+ private:
+  // The work itself, unchanged from the synchronous backend (parts B1, B3a).
+  static nvstx_status_t run(const Task &t, uint64_t *bytes_out) noexcept {
     *bytes_out = 0;
+    if (t.op_kind == NVSTX_OP_DMA_COPY) {
+      // memmove semantics for IN_PLACE overlap (lengths equal, validated).
+      const RangeRef &s = t.src[0], &d = t.dst[0];
+      std::memmove(d.region->addr + d.offset, s.region->addr + s.offset, static_cast<size_t>(s.length));
+      *bytes_out = s.length;
+      return NVSTX_OK;
+    }
     codec::Result r = codec::Result::Malformed;
     if (t.op_kind == NVSTX_OP_DECOMPRESS) {
       const RangeRef &s = t.src[0], &d = t.dst[0];

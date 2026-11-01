@@ -37,11 +37,19 @@ class Backend {
   // Fills one nvstx_engine_caps_t per engine kind 1..8 (in kind order).
   virtual void capabilities(uint32_t device_index, nvstx_engine_caps_t *out8) const noexcept = 0;
   virtual bool engine_implemented(uint32_t engine_kind) const noexcept = 0;
-  // DMA copy of one range pair (lengths equal, validated). memmove semantics for IN_PLACE overlap.
-  virtual void dma_copy(uint8_t *dst, const uint8_t *src, uint64_t len) = 0;
-  // Part B3a: runs one validated EC or DECOMPRESS task over its ranges. Returns NVSTX_OK with *bytes_out, or
-  // NVSTX_E_DATA_INTEGRITY (malformed input, EC inconsistency). The device is done with the memory either way.
-  virtual nvstx_status_t execute(const struct Task &t, uint64_t *bytes_out) noexcept = 0;
+  // Task 2b-i: asynchronous execution (plan A1). `submit` hands one validated task to the device; a status other than
+  // NVSTX_OK means the device never saw it. `progress` returns up to `cap` finished tasks, in the order the device
+  // finished them (the null backend: submit order). Both run only from run_queue_locked, with `e.mu` held.
+  virtual nvstx_status_t submit(struct Engine &e, struct Task &t) noexcept = 0;
+  virtual uint32_t progress(struct Engine &e, struct Done *out, uint32_t cap) noexcept = 0;
+};
+
+// One task the device has finished: NVSTX_OK with the bytes produced, or NVSTX_E_DATA_INTEGRITY (malformed input,
+// EC inconsistency). The device is done with the memory either way.
+struct Done {
+  struct Task *task = nullptr;
+  nvstx_status_t status = NVSTX_OK;
+  uint64_t produced = 0;
 };
 Backend &backend() noexcept;  // backend_null.cpp in part B1
 
@@ -120,6 +128,8 @@ struct Engine {
   int efd = -1;
   std::mutex mu;                                  // guards everything below
   std::deque<std::shared_ptr<Task>> queued;       // accepted, not started
+  std::deque<std::shared_ptr<Task>> in_device;    // task 2b-i: submitted to the backend, not yet finished
+  std::deque<Task *> backend_fifo;                // task 2b-i: backend-private (null backend: its run queue)
   std::deque<nvstx_completion_t> ready;           // completed, not yet reaped
   std::vector<std::shared_ptr<Task>> ready_tasks; // tasks of `ready`, same order (released when reaped)
   std::vector<std::shared_ptr<Task>> lost;        // completion dropped by an injected fault

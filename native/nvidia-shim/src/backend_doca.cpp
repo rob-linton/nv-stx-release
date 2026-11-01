@@ -143,11 +143,9 @@ class DocaBackend final : public Backend {
     doca_caps::map(devices_[i].obs, out8);
   }
   bool engine_implemented(uint32_t) const noexcept override { return false; }
-  void dma_copy(uint8_t *, const uint8_t *, uint64_t) override {}  // unreachable: no engine is implemented
-  nvstx_status_t execute(const Task &, uint64_t *bytes_out) noexcept override {
-    *bytes_out = 0;
-    return NVSTX_E_INTERNAL;  // unreachable: engine_create refuses every kind
-  }
+  // Task 2b-i: no engine is implemented yet (engine_create refuses every kind), so neither is reachable.
+  nvstx_status_t submit(Engine &, Task &) noexcept override { return NVSTX_E_INTERNAL; }
+  uint32_t progress(Engine &, Done *, uint32_t) noexcept override { return 0; }
 
  private:
   void discover() {

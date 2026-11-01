@@ -235,6 +235,32 @@ void test_discovery_after_ctx_create() {
   nvstx::test_null_lazy_discovery(false);
 }
 
+// Task 2b-i (plan V3): completions arrive in submit order. Written before the async backend refactor so it pins the
+// behaviour the refactor must keep; a backend that returned them in any other order fails it.
+void test_completion_order_is_submit_order() {
+  Fixture f;
+  CHECK(f.ok);
+  static uint8_t a[8 * 64], b[8 * 64];
+  for (size_t i = 0; i < sizeof a; ++i) a[i] = static_cast<uint8_t>(i * 13 + 1);
+  std::memset(b, 0, sizeof b);
+  nvstx_handle_t ra = f.reg(a, sizeof a, RW, 42), rb = f.reg(b, sizeof b, RW, 42);
+  CHECK(ra.raw && rb.raw);
+  nvstx_range_t s[8], t[8];
+  for (uint32_t i = 0; i < 8; ++i) {
+    s[i] = nvstx_range_t{ra, i * 64u, 64};
+    t[i] = nvstx_range_t{rb, i * 64u, 64};
+    nvstx_op_t op = dma(&s[i], &t[i], 42, i + 1);
+    nvstx_handle_t task{};
+    CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_OK);
+  }
+  std::vector<nvstx_completion_t> all;
+  CHECK(drain(f.eng, &all) == 8);
+  bool in_order = all.size() == 8;
+  for (size_t i = 0; in_order && i < all.size(); ++i) in_order = all[i].correlation_id == i + 1;
+  CHECK(in_order);
+  CHECK(std::memcmp(a, b, sizeof a) == 0);  // paired: every copy really happened
+}
+
 // ---------------------------------------------------------------- validation, copy, completion contract
 void test_dma_validation_and_copy() {
   Fixture f;
@@ -1034,6 +1060,7 @@ int main() {
   test_discovery();
   test_discovery_after_ctx_create();
   test_dma_validation_and_copy();
+  test_completion_order_is_submit_order();
   test_lifecycle();
   test_log_and_snapshot();
   test_engine_race();
