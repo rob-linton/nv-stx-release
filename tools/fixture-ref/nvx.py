@@ -10,7 +10,7 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "5"
+REFERENCE_VERSION = "6"
 SEAM_VERSION = "0.12"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -264,14 +264,25 @@ def ijson_loads(b, allow_null=False):
     def bad_float(s): raise ValueError(f"number {s} is not an integer")
     def bad_const(s): raise ValueError(f"constant {s}")
     v = json.loads(b.decode('utf-8'), object_pairs_hook=pairs, parse_float=bad_float, parse_constant=bad_const)
+    def text(s):
+        # RFC 7493 §2.1 (artifact-container.v1.md §3): no unpaired surrogate and no noncharacter (U+FDD0..U+FDEF, or a
+        # code point whose low 16 bits are FFFE or FFFF; SEAM-19 owner ruling (b), 1 Nov 2026). `json` joins an escaped
+        # pair into one code point, so a surrogate left in a str is unpaired (raw surrogate bytes fail the UTF-8 decode)
+        for c in s:
+            o = ord(c)
+            if 0xD800 <= o <= 0xDFFF: raise ValueError("unpaired surrogate")
+            if 0xFDD0 <= o <= 0xFDEF or (o & 0xFFFE) == 0xFFFE: raise ValueError(f"noncharacter U+{o:04X}")
     def walk(x):
         if x is None and not allow_null: raise ValueError("null")
         if isinstance(x, bool): return
+        if isinstance(x, str): text(x)
         if isinstance(x, int) and not (0 <= x <= 2 ** 53 - 1): raise ValueError(f"integer {x} out of range")
         if isinstance(x, list):
             for i in x: walk(i)
         if isinstance(x, dict):
-            for i in x.values(): walk(i)
+            for k, i in x.items():
+                text(k)
+                walk(i)
     walk(v)
     return v
 
@@ -1130,6 +1141,28 @@ def cases():
                "(bounded verifier memory)", b"a" * ((8 << 20) + 1), single_segment_frame((8 << 20) + 1), [L])
     nc = json.dumps(json.loads(base_entries[1][1]), indent=1).encode()
     add("non-canonical-manifest", "the same manifest pretty-printed (not JCS)", assemble([base_entries[0], ("manifest.json", nc)] + base_entries[2:]), [L])
+    # RFC 7493 §2.1 (artifact-container.v1.md §3): an unpaired surrogate is not I-JSON. JCS cannot write these bytes, so
+    # they are spliced into the canonical manifest: one in a value (high), one in an object key (low)
+    mb = base_entries[1][1]
+    for name, desc, old, new in (
+            ("manifest-lone-surrogate", "publisher.display carries an unpaired high surrogate escape (\\ud800)",
+             b'"display":"nv-stx golden fixtures"', b'"display":"nv-stx golden fixtures\\ud800"'),
+            ("manifest-lone-low-surrogate-key", "an object key carries an unpaired low surrogate escape (\\udc00)",
+             b'"display":', b'"display\\udc00":')):
+        assert mb.count(old) == 1, name
+        add(name, desc, assemble([base_entries[0], ("manifest.json", mb.replace(old, new))] + base_entries[2:]), [L])
+    # noncharacters (RFC 7493 §2.1; SEAM-19 owner ruling (b)): canonical JCS manifests, so only the I-JSON rule decides;
+    # each refused range is paired with an accepted neighbour, which also shows both JCS writers agree on raw UTF-8
+    for name, ch, runs in (
+            ("manifest-nonchar-fdd0", "﷐", [L]),
+            ("manifest-nonchar-fffe", "￾", [L]),
+            ("manifest-nonchar-10ffff", "\U0010ffff", [L]),
+            ("manifest-char-fdcf", "﷏", [dict(dev, expect="ok", signature_status="not_required_development",
+                                                   provenance_status="unverified")]),
+            ("manifest-char-fffd", "�", [dict(dev, expect="ok", signature_status="not_required_development",
+                                                   provenance_status="unverified")])):
+        a = Art(manifest_patch={"publisher": {"id": "fixture-publisher", "display": f"nv-stx golden fixtures {ch}"}}).build()
+        add(name, f"publisher.display ends in U+{ord(ch):04X}", assemble(a[0]), runs, a[1])
     # ---- step 3
     M = dict(dev, expect=MANIFEST, step=3)
     for name, patch, desc in [

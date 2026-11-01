@@ -11,6 +11,19 @@ use std::fmt;
 /// Largest integer the profile admits (I-JSON / RFC 7493 safe range).
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// RFC 7493 §2.1: an I-JSON string carries no noncharacter, U+FDD0..U+FDEF or a code point whose low 16 bits are
+/// 0xFFFE or 0xFFFF (unpaired surrogates never reach here: serde_json refuses them, and a Rust `str` cannot hold one).
+fn text_ok<E: de::Error>(s: &str) -> Result<(), E> {
+    // SEAM-19 INV-DEP-12: the manifest is I-JSON (artifact-container.v1.md §3), refused at step 2 in both modes
+    match s
+        .chars()
+        .find(|c| matches!(*c as u32, 0xFDD0..=0xFDEF) || (*c as u32 & 0xFFFE) == 0xFFFE)
+    {
+        Some(c) => Err(E::custom(format!("noncharacter U+{:04X}", c as u32))),
+        None => Ok(()),
+    }
+}
+
 struct Strict {
     allow_null: bool,
 }
@@ -59,10 +72,12 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        text_ok(v)?;
         Ok(Value::String(v.to_owned()))
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+        text_ok(&v)?;
         Ok(Value::String(v))
     }
 
@@ -91,6 +106,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
+            text_ok(&k)?;
             if out.contains_key(&k) {
                 return Err(de::Error::custom(format!("duplicate key {k:?}")));
             }
@@ -220,5 +236,42 @@ mod tests {
             parse_strict(b"{\"a\":[1,\"x\",true]}", false).unwrap(),
             json!({"a": [1, "x", true]})
         );
+    }
+
+    #[test]
+    fn ijson_refuses_noncharacters_and_unpaired_surrogates_in_keys_and_values() {
+        // DENY (RFC 7493 §2.1): noncharacters as a value and as a key, escaped and raw, and unpaired surrogates
+        for bad in [
+            &b"{\"m\":\"\\ufdd0\"}"[..],
+            b"{\"m\":\"\\ufdef\"}",
+            b"{\"m\":\"\\ufffe\"}",
+            b"{\"m\":\"\\uffff\"}",
+            b"{\"m\":\"\\udbff\\udfff\"}", // U+10FFFF as an escaped pair
+            "{\"m\":\"\u{1fffe}\"}".as_bytes(),
+            "{\"\u{fdd0}\":1}".as_bytes(),
+            b"{\"k\\ufffe\":1}",
+            b"{\"m\":\"\\ud800\"}",
+            b"{\"m\":\"\\udc00\"}",
+        ] {
+            assert!(
+                parse_strict(bad, false).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // PRESERVE: the neighbours of every refused range, and a valid surrogate pair
+        for good in [
+            &b"{\"m\":\"\\ufdcf\"}"[..],
+            b"{\"m\":\"\\ufdf0\"}",
+            b"{\"m\":\"\\ufffd\"}",
+            b"{\"m\":\"\\ud83d\\ude00\"}",
+            "{\"\u{fffd}\":\"\u{10fffd}\"}".as_bytes(),
+        ] {
+            assert!(
+                parse_strict(good, false).is_ok(),
+                "{:?}",
+                String::from_utf8_lossy(good)
+            );
+        }
     }
 }
