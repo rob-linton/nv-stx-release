@@ -284,6 +284,29 @@ pub enum Decoder {
     Software(SoftwareCodec),
 }
 
+impl Decoder {
+    /// The choice this decoder was selected by.
+    pub fn choice(&self) -> DecoderChoice {
+        match self {
+            Decoder::Software(_) => DecoderChoice::Software,
+        }
+    }
+
+    /// Decompresses one record payload with the selected decoder: the same contract as [`SoftwareCodec::decode`].
+    /// Every decoder decodes every encoder's records of the named form to the same plaintext (SEAM-16 §3.32 R-J);
+    /// encoder outputs need not be byte-identical.
+    pub fn decode(
+        &self,
+        form: Lz4Form,
+        compressed: &[u8],
+        logical_len: usize,
+    ) -> Result<Vec<u8>, CodecError> {
+        match self {
+            Decoder::Software(c) => c.decode(form, compressed, logical_len),
+        }
+    }
+}
+
 /// Selects the decoder a provider profile names. `Doca` is refused in every build of this version: without feature
 /// `doca` the decoder is not compiled in, and with it SEAM-10's DOCA LZ4 decompression is not yet qualified. A refusal
 /// is never answered with the software decoder.

@@ -303,3 +303,116 @@ fn the_proposed_compression_versions_map_each_form_and_nothing_else() {
         assert_eq!(Lz4Form::from_compression_version(v), None, "{v}");
     }
 }
+
+// ------------------------------------------------------------------------------------------------ engine interchange
+//
+// Rule (SEAM-16 §3.32, XO ruling R-J): golden vectors prove interchangeability in both directions, each decoder reads every
+// encoder's records of the named form to the same plaintext; CP-010 encoder output need not be byte-identical. The
+// suite runs over every decoder `select_decoder` accepts in this build, through the engine-agnostic `Decoder` API, so
+// a decoder added later runs the same assertions. Off card that set is the software decoder alone; the DOCA half is
+// NOT_AVAILABLE (no DOCA decoder yet, card down) and is never simulated. The CT row naming this suite is a SEAM-16
+// contract follow-up.
+
+/// Every `DecoderChoice`. The match stops compiling when a choice is added, so the suite is extended with it.
+fn every_choice() -> [DecoderChoice; 2] {
+    let all = [DecoderChoice::Software, DecoderChoice::Doca];
+    for c in all {
+        match c {
+            DecoderChoice::Software | DecoderChoice::Doca => {}
+        }
+    }
+    all
+}
+
+/// The decoders this build can select, each checked to be the decoder its choice names (no substitution).
+fn selectable() -> Vec<Decoder> {
+    let mut out = Vec::new();
+    for c in every_choice() {
+        if let Ok(d) = select_decoder(c) {
+            assert_eq!(
+                d.choice(),
+                c,
+                "select_decoder({c:?}) returned another decoder"
+            );
+            out.push(d);
+        }
+    }
+    out
+}
+
+#[test]
+fn interchange_selection_is_explicit_and_fails_closed() {
+    let sel: Vec<DecoderChoice> = selectable().iter().map(Decoder::choice).collect();
+    // this build: the software decoder only; the DOCA decoder joins when it exists, and this line changes with it
+    assert_eq!(sel, [DecoderChoice::Software]);
+    for c in every_choice() {
+        if !sel.contains(&c) {
+            // SEAM-16 INV-EXT-39: a refused choice is refused as itself, never answered with another decoder
+            assert_eq!(select_decoder(c).err(), Some(CodecError::Unavailable(c)));
+        }
+    }
+}
+
+#[test]
+fn interchange_every_decoder_reads_the_reference_and_the_software_records() {
+    let vs = vectors();
+    let decoders = selectable();
+    assert!(vs.len() == 15 && !decoders.is_empty(), "harness: NO DATA");
+    let mut software_blobs = 0;
+    for d in &decoders {
+        for v in &vs {
+            let n = v.plaintext.len();
+            // liblz4's record (the reference encoder)
+            assert_eq!(
+                d.decode(v.form, &v.reference, n).unwrap(),
+                v.plaintext,
+                "{:?} {}: reference",
+                d.choice(),
+                v.name
+            );
+            // this crate's encoder's committed record, which liblz4 also decodes (cp010_ref.py --check)
+            if v.software != "incompressible" {
+                assert_eq!(
+                    d.decode(v.form, &unhex(&v.software), n).unwrap(),
+                    v.plaintext,
+                    "{:?} {}: software",
+                    d.choice(),
+                    v.name
+                );
+                software_blobs += 1;
+            }
+        }
+    }
+    assert!(software_blobs > 0, "harness: no software blob decoded");
+}
+
+#[test]
+fn interchange_every_decoder_reads_what_the_encoder_writes_now() {
+    let vs = vectors();
+    let decoders = selectable();
+    assert!(vs.len() == 15 && !decoders.is_empty(), "harness: NO DATA");
+    for d in &decoders {
+        for v in &vs {
+            let Encoded::Compressed(blob) = SoftwareCodec.encode(v.form, &v.plaintext).unwrap()
+            else {
+                continue;
+            };
+            let n = v.plaintext.len();
+            assert_eq!(
+                d.decode(v.form, &blob, n).unwrap(),
+                v.plaintext,
+                "{:?} {}",
+                d.choice(),
+                v.name
+            );
+            // paired negative: the same record under a wrong logical length is refused, with no bytes
+            assert_eq!(
+                d.decode(v.form, &blob, n + 1),
+                Err(CodecError::Malformed),
+                "{:?} {}",
+                d.choice(),
+                v.name
+            );
+        }
+    }
+}
