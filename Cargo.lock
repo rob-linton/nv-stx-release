@@ -1256,6 +1256,7 @@ dependencies = [
  "kio",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
  "quinn",
  "rcgen",
  "rustls",

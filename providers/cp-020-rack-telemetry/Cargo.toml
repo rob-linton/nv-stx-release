@@ -37,6 +37,9 @@ quic = ["dep:quinn", "dep:web-transport-quinn", "dep:web-transport-proto", "dep:
 [dev-dependencies]
 # test-only certificate for the loopback prototype, generated in memory per run (aws-lc-rs backend, no `ring`)
 rcgen = { workspace = true }
+# NVTB/NVTF codecs and the rate oracle for the task 2 prototype (examples only; the provider's product graph is
+# unchanged)
+nv-stx-telemetry = { workspace = true }
 
 [[example]]
 # WP-M0-14 task 1 smoke prototype: loopback QUIC + WebTransport on the pinned stack (test tooling, MASTER_PLAN §9.2.19)
@@ -46,6 +49,11 @@ required-features = ["quic"]
 [[example]]
 # WP-M0-14 task 3 path probe (P-30 card loopback, P-31 fsp01 host -> card oob_net0; tests/benchmarks/m0/telemetry/)
 name = "quic_path_probe"
+required-features = ["quic"]
+
+[[example]]
+# WP-M0-14 task 2 single-publisher prototype (P-20 cadence, P-21 scope, P-22 stale assignment; card loopback)
+name = "rack_publisher_proto"
 required-features = ["quic"]
 
 [lints]

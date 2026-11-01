@@ -33,7 +33,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         v.len(),
-        2,
+        4,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -41,11 +41,18 @@ fn plans() -> Vec<(String, RunPlan)> {
 
 #[test]
 fn ct_tel_32_task3_plans_validate_and_name_only_markers_the_probe_prints() {
-    let probe = std::fs::read_to_string(
-        root().join("providers/cp-020-rack-telemetry/examples/quic_path_probe.rs"),
-    )
-    .unwrap();
     for (name, p) in plans() {
+        // the probe this plan ships (its non-guard artifact): every marker must be one *that* probe prints
+        let artifact = p
+            .artifacts
+            .iter()
+            .find(|a| a.name != "card-guard")
+            .unwrap_or_else(|| panic!("{name}: no probe artifact"));
+        let probe = std::fs::read_to_string(root().join(format!(
+            "providers/cp-020-rack-telemetry/examples/{}.rs",
+            artifact.name
+        )))
+        .unwrap_or_else(|e| panic!("{name}: probe source {}: {e}", artifact.name));
         validate_plan(&p, Target::OffCardDryRun).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(
             p.provenance.is_none(),
