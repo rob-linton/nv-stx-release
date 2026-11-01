@@ -23,8 +23,12 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 60;
+const CASES: usize = 75;
 const POLICIES: usize = 3;
+/// The Rust codes allowed where the reference says `REFERENCE_UNSUPPORTED` (an explicit set, agreed with nv-stx3 and
+/// nv-stx4): at step 8 a plugin/provider artifact that passes V10 and V12 must be refused for the checks this
+/// verifier does not implement yet. When V8, V9 or V11 land, this set and the fixtures change together.
+const REFERENCE_UNSUPPORTED_ALLOWED: [&str; 1] = ["EXT_CHECKS_NOT_IMPLEMENTED"];
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact")
@@ -81,6 +85,7 @@ struct Outcome {
     signature_status: Option<&'static str>,
     provenance_status: Option<&'static str>,
     digest: Option<String>,
+    detail: String,
 }
 
 fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Outcome {
@@ -109,6 +114,7 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
             signature_status: Some(v.signature_status.as_str()),
             provenance_status: Some(v.provenance_status.as_str()),
             digest: Some(v.artifact_digest_text()),
+            detail: String::new(),
         },
         Err(e) => {
             let r = e
@@ -120,6 +126,7 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
                 signature_status: None,
                 provenance_status: None,
                 digest: None,
+                detail: r.detail.clone(),
             }
         }
     }
@@ -184,9 +191,27 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
                 r["mode"],
                 r.get("policy").and_then(Value::as_str).unwrap_or("-")
             );
-            if got.expect != want {
+            let code_ok = if want == "REFERENCE_UNSUPPORTED" {
+                REFERENCE_UNSUPPORTED_ALLOWED.contains(&got.expect.as_str())
+            } else {
+                got.expect == want
+            };
+            if !code_ok {
                 failures.push(format!("{ctx}: got {}, want {want}", got.expect));
                 continue;
+            }
+            // the subcode (SEAM-16 §3.6) tells V10 (`manifest_inconsistent`) from V12 (`error_declaration_invalid`);
+            // every EXT_PACKAGE_REJECTED run must name one, so the field cannot silently go missing
+            if want == "EXT_PACKAGE_REJECTED" {
+                match r.get("subcode").and_then(Value::as_str) {
+                    None => failures.push(format!(
+                        "{ctx}: an EXT_PACKAGE_REJECTED run without a subcode"
+                    )),
+                    Some(s) if !got.detail.starts_with(&format!("{s}:")) => {
+                        failures.push(format!("{ctx}: detail {:?}, want subcode {s}", got.detail));
+                    }
+                    Some(_) => {}
+                }
             }
             if let Some(step) = r.get("step").and_then(Value::as_u64)
                 && got.step.map(u64::from) != Some(step)
