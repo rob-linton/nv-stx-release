@@ -23,4 +23,20 @@
 #               against the advisory database cargo-deny fetched
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)); a new tree is reviewed with the PR that vendors it.
 
-tree = []
+# CP-019's TiKV client (SEAM-03 OD-MD-02 (a), WP-M0-11 task 1, lane nv-stx5). Upstream master, not the released
+# 0.4.0, whose TLS stack carries seven open vulnerability advisories (tests/benchmarks/m0/tikv-pd-METHOD.md §1.2).
+# Fetched 1 November 2026 as https://codeload.github.com/tikv/client-rust/tar.gz/<commit> (tarball sha256
+# 6355f0597ec977e02bb4a708910321fa6cc02418ae551c9ed2e6d6d36122e3f3) and copied unmodified; 171 files, no build
+# script, no C/C++ or assembly (the protobuf code is pre-generated under src/generated/). Used with
+# default-features = false, so the `prometheus/push` feature and its reqwest -> native-tls -> openssl chain stay out.
+[[tree]]
+path        = "vendor/rust/client-rust-547a216"
+upstream    = "https://github.com/tikv/client-rust"
+commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
+commit-date = "2026-10-13"
+license     = "Apache-2.0"
+tree-sha256 = "a81de1a59570b0f996f0f71f903b45b58798cef7cce5410232170f113e7bb03b"
+crates      = ["tikv-client"]
+consumers   = ["nv-stx-cp-019-tikv-metadata"]
+native      = false
+reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a vendored copy; WP-M0-11 task 1"

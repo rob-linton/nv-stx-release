@@ -21,6 +21,16 @@ owner          = "identity-metadata"
 cp             = "CP-019"
 link-mode      = "static"
 
+# SEAM-03 INV-MD-01 OD-MD-02 (a): CP-019 is the only crate that links the TiKV client, the vendored upstream pin
+# (schemas/workspace/vendored.toml; deny.toml `wrappers`). Named here by path and never in [workspace.dependencies],
+# so no other manifest can pick it up by `workspace = true`. default-features = false keeps `prometheus/push` and its
+# openssl chain out. `rustls` (aws-lc-rs provider) is named only to install that provider as the process default:
+# tonic 0.12 builds the meta-plane TLS client with the process-default provider (SEAM-01 INV-WS-10).
+[dependencies]
+nv-stx-errors = { workspace = true }
+rustls        = { workspace = true }
+tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
+
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.
 [dev-dependencies]

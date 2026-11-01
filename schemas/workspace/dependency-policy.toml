@@ -97,6 +97,18 @@ crates = [
   # anyhow, proc-macro2, quote and syn are already classified ([tool]), which constrains only direct first-party edges.
   # `bytes` is classified above (WP-M0-16 task 1).
   "prost", "prost-derive", "itertools", "either",
+  # CP-019 TiKV client stack (SEAM-03 OD-MD-02 (a), WP-M0-11 task 1, nv-stx5): the vendored tikv-client 547a216
+  # (schemas/workspace/vendored.toml) with default-features = false -> tonic 0.12.3 (features tls, gzip and its
+  # default server/router, hence axum and matchit) -> hyper 1 / h2 0.4.20 / tower -> tokio-rustls 0.26.6 -> rustls;
+  # prometheus 0.13 without push; fail 0.4 (failpoints off; pulls rand 0.7 and getrandom 0.1); flate2 for gzip.
+  # Only CP-019 links it (deny.toml `wrappers`). rustls-pemfile is unmaintained (RUSTSEC-2025-0134; disposition in
+  # evidence/advisories/RUSTSEC-2025-0134.md).
+  "adler2", "async-recursion", "async-stream", "async-stream-impl", "async-trait", "atomic-waker", "axum",
+  "axum-core", "crc32fast", "derive-new", "fail", "flate2", "fnv", "h2", "http-body", "http-body-util", "httparse",
+  "httpdate", "hyper", "hyper-timeout", "hyper-util", "lock_api", "matchit", "mime", "miniz_oxide", "parking_lot",
+  "parking_lot_core", "prometheus", "rand_hc", "redox_syscall", "rustls-pemfile", "scopeguard", "simd-adler32",
+  "sync_wrapper", "take_mut", "tokio-rustls", "tokio-stream", "tokio-util", "tonic", "tower", "tower-layer",
+  "tower-service", "try-lock", "want", "zlib-rs",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -149,7 +161,11 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           "crunchy",
           # WP-M0-10 task 4 bench-only dev-dependencies: crc32c writes its CRC tables to OUT_DIR and sets cfg(armsimd)
           # from the rustc version; generic-array (crc-fast's digest 0.10 chain) probes the rustc version
-          "crc32c", "generic-array"]
+          "crc32c", "generic-array",
+          # CP-019 TiKV client stack (WP-M0-11 task 1): crc32fast, httparse and syn 1 probe the rustc version for cfg
+          # flags; indexmap 1 runs autocfg; parking_lot_core sets cfg(tsan_enabled) from CARGO_CFG_SANITIZE;
+          # prometheus 0.13's build.rs generates protobuf code only with feature `gen` (off), otherwise it is empty
+          "crc32fast", "httparse", "indexmap", "parking_lot_core", "prometheus", "syn"]
 
 [proc-macros]
 crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",
@@ -160,13 +176,15 @@ crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "as
           # WP-M0-14 task 1 (CP-020 `quic` feature graph, from `cargo metadata --all-features`)
           "jni-macros", "jni-sys-macros", "yoke-derive", "zerofrom-derive", "zerovec-derive",
           # WP-M0-15 slice 2 (nvwk/1 bodies)
-          "prost-derive"]
+          "prost-derive",
+          # CP-019 TiKV client stack (WP-M0-11 task 1)
+          "async-recursion", "async-stream-impl", "async-trait", "derive-new"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }
 "aws-lc-rs"  = { library = "Rust bindings over aws-lc-sys (no separate native library)", links = "aws_lc_rs_1_18_2_sys", source = "crates.io aws-lc-rs 1.18.2" }
 "wasm-bindgen-shared" = { library = "none on our targets: `links = \"wasm_bindgen\"` only coordinates wasm-bindgen versions for wasm32; lockfile-only (chrono/iana-time-zone wasm dependency), built for no nv-stx target", links = "wasm_bindgen", source = "crates.io wasm-bindgen-shared 0.2.129 (immutable registry release)" }
-"ring"       = { library = "ring's C/assembly core; lockfile-only (optional dependency of rustls-webpki, feature not enabled, compiled into no artifact today; deny.toml wrappers rustls/rustls-webpki)", links = "ring_core_0_17_14_", source = "crates.io ring 0.17.14 (immutable registry release)" }
+"ring"       = { library = "ring's C/assembly core; compiled into nv-stx-storage since WP-M0-11 task 1 (#142): tonic 0.12.3 hard-codes tokio-rustls features [logging, tls12, ring], so ring <- rustls (feature ring) <- tokio-rustls <- tonic <- tikv-client (vendored) <- CP-019 <- nv-stx-storage; linked but never selected (CP-019 installs aws-lc-rs as the process-default rustls provider and refuses any other); listed in nv-stx-storage's INV-WS-44 inventory; transitive only, under the operator ruling of 1 November 2026 (deny.toml wrappers rustls/rustls-webpki); a re-vendor onto tonic >= 0.13 with aws-lc TLS drops it", links = "ring_core_0_17_14_", source = "crates.io ring 0.17.14 (immutable registry release)" }
 
 [first-party]   # crates no first-party manifest or source may name directly (they may still arrive transitively)
 banned-direct = [

@@ -105,6 +105,33 @@ nv-stx therefore owns a vendored copy, re-runs `cargo deny` daily in CI, rebases
 advisory, and requalifies (CT-MD-38 plus §4 tasks 2a-4) on every bump. Client-server compatibility of the pinned
 commit with TiKV/PD v8.5.8 (kvproto) is **not** assumed: task 1 on the card (§4, row 1) qualifies it.
 
+**Vendored (1 November 2026, WP-M0-11 task 1, PR `PR/wp-m0-11-vendor-tikv-client`).** Under SEAM-01 0.8 (INV-WS-51):
+
+- **Pin.** Full commit `547a216fa1a4c2cca5dce5443b04d59e97014774`, committer date 2026-10-13.
+- **Source.** `https://codeload.github.com/tikv/client-rust/tar.gz/<commit>`, tarball sha256
+  `6355f0597ec977e02bb4a708910321fa6cc02418ae551c9ed2e6d6d36122e3f3`.
+- **Tree.** Copied unmodified to `vendor/rust/client-rust-547a216/`: 171 files, no build script, no C/C++.
+  - `tree-sha256 = a81de1a59570b0f996f0f71f903b45b58798cef7cce5410232170f113e7bb03b`. `cargo xtask check-deps` and an
+    independent Python implementation of the same algorithm agree on it.
+  - It is registered in `schemas/workspace/vendored.toml` with consumer `nv-stx-cp-019-tikv-metadata` only.
+- **Resolved graph** with `default-features = false`: tonic 0.12.3, h2 0.4.20, rustls 0.23.46, rustls-webpki
+  0.103.16, tokio-rustls 0.26.6, prost 0.13.5. 58 packages were added to `Cargo.lock`, and no existing version
+  changed. `cargo tree` shows:
+  - only CP-019 depends on tikv-client;
+  - `ring` is reached only through `rustls` and `rustls-webpki`;
+  - no `openssl-sys`.
+- **Advisories.** `cargo deny check` is clean except RUSTSEC-2025-0134. That one carries a disposition with expiry
+  2026-12-31 or the WP-M0-18 freeze, in `evidence/advisories/RUSTSEC-2025-0134.md`.
+- **Finding: the process crypto provider.** tonic 0.12.3 builds the client TLS with `rustls::ClientConfig::builder()`,
+  which uses the process-default provider (`tonic-0.12.3/src/transport/channel/service/tls.rs:36`).
+  - nv-stx-storage links both CP-019 (tonic enables rustls `ring`) and nv-stx-identity (`aws_lc_rs`). Its rustls
+    therefore has both providers, and `builder()` panics ("Could not automatically determine the process-level
+    CryptoProvider").
+  - The panic is shown by `providers/cp-019-tikv-metadata/tests/crypto_provider_missing.rs`.
+  - CP-019's `client::install_crypto_provider()` installs aws-lc-rs and refuses any other installed default
+    (`ERR_INTERNAL`). It must run before the first client is built, which is the task 3 broker start-up.
+- **Remaining.** The tonic ≥ 0.13 fork delta would remove both `ring` and RUSTSEC-2025-0134.
+
 ### 1.3 What a pin change triggers
 
 A new TiKV, PD or client version is a new platform BOM digest (SEAM-19), reruns §4 tasks 2, 2a, 3, 4 and CT-MD-38,

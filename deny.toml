@@ -7,7 +7,11 @@ all-features = false
 version = 2
 yanked  = "deny"
 # each entry needs evidence/advisories/<RUSTSEC-ID>.md with disposition and expiry
-ignore  = []
+ignore  = [
+  # rustls-pemfile 2.2.0 is unmaintained (no vulnerability, no fixed release); reached only through tonic 0.12 in the
+  # vendored CP-019 TiKV client (WP-M0-11 task 1). Expires 2026-12-31 or at the WP-M0-18 freeze, whichever is first.
+  { id = "RUSTSEC-2025-0134", reason = "unmaintained, CP-019 tonic 0.12 only; evidence/advisories/RUSTSEC-2025-0134.md" },
+]
 
 [licenses]
 version = 2
