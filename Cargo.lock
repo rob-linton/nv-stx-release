@@ -1866,6 +1866,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-types",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@
 
 use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration};
 use nv_stx_types::id::{BucketId, EndpointId, NamespaceId, PrincipalId, ProducerId};
+use nv_stx_types::{CredentialRef, InstanceRef};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
 pub const ACCESS_KEY_ID_MAX: usize = 128;
@@ -189,4 +191,97 @@ impl LimitsAnswer {
         }
         Ok(())
     }
+}
+
+/// §3.16 `CredentialAnswer.restriction`: at most 64 buckets.
+pub const RESTRICTION_BUCKETS_MAX: usize = 64;
+/// §3.16 `CredentialAnswer.restriction`: at most 64 SEAM-14 `ActionId` texts (their grammar is SEAM-14's).
+pub const RESTRICTION_ACTIONS_MAX: usize = 64;
+/// §3.16 `PageSummary.candidates`: at most 4 useful holders.
+pub const CANDIDATES_MAX: usize = 4;
+
+/// The SigV4 `kSigning` key of a `CredentialAnswer` (HMAC-SHA256, 32 bytes). Never logged: `Debug` is redacted and
+/// there is no `Display`. Never duplicated: no `Clone`. Zeroised when dropped (§3.16: "zeroised by both ends after
+/// use").
+pub struct SigningKey([u8; 32]);
+
+impl SigningKey {
+    pub fn new(k: [u8; 32]) -> Self {
+        Self(k)
+    }
+    /// The key bytes, for the HMAC that signs the request; never for logs, audit or errors.
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Zeroize for SigningKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+// SEAM-03 INV-MD-34: the signing key leaves the adapter only inside its answer and is wiped when that answer goes
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SigningKey {}
+
+impl core::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SigningKey(<redacted>)")
+    }
+}
+
+/// The answer to `LookupCredential` (§3.16): exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as nv-stx-types and
+/// plain values. Never the client secret. Not `Clone`, because the key has one owner.
+#[derive(Debug)]
+pub struct CredentialAnswer {
+    pub k_signing: SigningKey,
+    pub credential: CredentialRef,
+    pub principal: PrincipalId,
+    /// Equals the endpoint's namespace.
+    pub namespace_id: NamespaceId,
+    /// At most 64 buckets and at most 64 SEAM-14 `ActionId` texts.
+    pub restriction: Option<(Vec<BucketId>, Vec<String>)>,
+    /// Calendar validity bound of the SigV4 scope date and the credential's expiry; not a deadline or TTL.
+    pub not_after_ms: u64,
+}
+
+impl CredentialAnswer {
+    /// The §3.16 shape: the restriction lists stay within 64 entries each.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "LookupCredential";
+        if let Some((buckets, actions)) = &self.restriction {
+            if buckets.len() > RESTRICTION_BUCKETS_MAX {
+                return Err(ShapeReject::shape(OP, "more than 64 restriction buckets"));
+            }
+            if actions.len() > RESTRICTION_ACTIONS_MAX {
+                return Err(ShapeReject::shape(OP, "more than 64 restriction actions"));
+            }
+        }
+        Ok(())
+    }
+
+    /// §3.16: the answer's namespace equals the endpoint's namespace. An answer for another namespace is refused.
+    pub fn check_namespace(&self, endpoint_namespace: &NamespaceId) -> Result<(), ShapeReject> {
+        // SEAM-03 INV-MD-34: a credential answer never crosses into another namespace's endpoint
+        if &self.namespace_id != endpoint_namespace {
+            return Err(ShapeReject::shape(
+                "LookupCredential",
+                "answer namespace differs from the endpoint's",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One candidate holder of a page (§3.16): a worker instance and its useful local encoded bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateHolder {
+    pub worker: InstanceRef,
+    pub local_encoded_bytes: u64,
 }
