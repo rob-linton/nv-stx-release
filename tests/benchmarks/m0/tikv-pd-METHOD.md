@@ -538,9 +538,15 @@ is held (D35 R-A). Generic results never satisfy it.
   - Expect the same verdict on the beds until a configuration change is qualified. `cert-allowed-cn` is a hypothesis
     (OD-ID-16 "name restriction"). The decision on that change is SEAM-13's (owner lane nv-stx7; nv-stx records
     OD-ID-16 under the Gate B1 freeze, WP-M0-19). The run reports the finding and does not adjust the pass rule.
-    Qualification runs (purpose `qualification`, not CT) follow in a separate change, as nv-stx asked on 2 November
-    2026: `cert-allowed-cn` on every listener, the status port's binding (already 127.0.0.1 here) or disabling, and
-    which status endpoints answer an unauthenticated client.
+- **OD-ID-16 qualification runs** (purpose `qualification`, not CT; 2 November 2026, nv-stx's three questions;
+  `evidence/runs/wp-m0-11-od-id-16-qualification-offcard-20261102/`). The flags are `tls … --cert-allowed-cn` and
+  `--tikv-status off`. A listener that serves case (a) also gets an unauthenticated status-endpoint census.
+  - **Unauthenticated 20180 serves** `/config`, `/metrics`, `/status`, `/engine_type` and a CPU profile, all with 200.
+  - **With `security.cert-allowed-cn`** set to the run's `meta` CNs, 20180 refuses (a), (b) and (c). It is still
+    TLS 1.2 only, and it now reloads a replaced leaf, in 1.5 s. PD 2379/2380 and TiKV 20160 stay (d)-only.
+  - **`status-addr = ""`** starts TiKV with no status listener.
+  - PD's two `proxy.go` loopback listeners reset every case in every variant, so they are NO DATA.
+  - The decision is SEAM-13's.
 
 ## Appendix A. Off-card builder verification, 1 November 2026
 
