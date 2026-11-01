@@ -15,6 +15,8 @@ nv-stx-plugin-sdk-macros = { workspace = true }
 [[example]]
 name = "template_rust_multi_hook"
 path = "../../tools/nv-stx-plugin/templates/rust-multi-hook/src/main.rs"
+# run the template's own `author_unit_tests` in `cargo test` (WP-D1-06 task 1 slice 3); examples default to test = false
+test = true
 
 [lints]
 workspace = true

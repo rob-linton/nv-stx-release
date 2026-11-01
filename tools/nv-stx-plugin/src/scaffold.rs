@@ -505,8 +505,20 @@ mod tests {
         assert!(!cargo.contains("{{"));
         let main = file(&f, "src/main.rs");
         assert!(main.contains("#![forbid(unsafe_code)]"));
-        assert!(main.contains("plugin!(\"demo-check\", require_dataset_id, allow_head);"));
+        assert!(main.contains("plugin!(\"demo-check\", require_dataset_id, hide_embargoed);"));
         assert!(!main.contains("rust-multi-hook\""));
+        // slice 3: the generated project carries the template's paired author unit tests (never integration evidence)
+        assert!(main.contains("mod author_unit_tests"));
+        for t in [
+            "unit_put_admit_continue_with_dataset_id",
+            "unit_put_admit_deny_without_dataset_id",
+            "unit_put_admit_deny_with_empty_dataset_id",
+            "unit_head_admit_continue_without_embargo",
+            "unit_head_admit_continue_when_embargo_false",
+            "unit_head_admit_restrict_when_embargoed",
+        ] {
+            assert!(main.contains(&format!("fn {t}()")), "{t}");
+        }
         // byte copies of what the workspace builds and checks
         assert_eq!(f[1].1, TOOLCHAIN);
         assert_eq!(

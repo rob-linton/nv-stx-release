@@ -5,7 +5,7 @@ lane nv-stx4). WP-M0-15 slice 2 (SEAM-16 §3.13) owns these files:
 
 | File | Content |
 |---|---|
-| `src/main.rs` | `#![forbid(unsafe_code)]`, two `#[hook]` metadata gates, `plugin!` |
+| `src/main.rs` | `#![forbid(unsafe_code)]`, two `#[hook]` metadata gates (`put.admit` denies a PUT without `dataset-id`; `head.admit` restricts an embargoed version), `plugin!`, and `author_unit_tests`: paired `unit_*` cases for each hook, unit tests of the author's logic only, never host or integration evidence (INV-EXT-68) |
 | `Cargo.toml.tmpl` | SDK-only dependency, `unsafe_code = "forbid"`, release profile with `panic = "unwind"` (SEAM-01 §3.12: the SDK's hook aborts on panic) |
 | `rust-toolchain.toml` | The workspace pin, checked by `cargo xtask check-seams` (CT-WS-14) |
 
@@ -29,6 +29,7 @@ as `plugins/*` do, and `new` writes `Cargo.lock` offline. The lockfile is checke
 path, so the project only builds on the machine that holds that checkout. Without `--sdk-path`, `new` writes the
 registry form and no lockfile, because the SDK is not on a registry yet.
 
-Still to come in task 1:
-- the valid and invalid hook cases, as generated unit tests in `src/main.rs`, which need nv-stx6's template change;
-- the scenario stub, which waits for a `scenario.v1` schema (SEAM-01 owner ruling).
+The valid and invalid hook cases are the template's `author_unit_tests` (slice 3; agreed by nv-stx3 and nv-stx6), and
+`cargo test` runs them in a generated project. The SDK example sets `test = true`, so the workspace runs them too. A
+fixture data format waits for WP-D1-06 task 2's `test` runner. Still to come in task 1: the scenario stub, which waits
+for a `scenario.v1` schema (SEAM-01 owner ruling).
