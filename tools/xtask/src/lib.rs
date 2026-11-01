@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.4";
+pub const SEAM_VERSION: &str = "0.5";
 
 pub mod ci;
 pub mod codegen;
@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: cargo xtask <command>
   check-layers                      layering DAG, forbidden edges, mint grants (SEAM-01 §3.3, §3.5)
-  check-seams [--od-report]         metadata, SEAM_VERSION, tags, toolchain pins (§3.8)
+  check-seams [--od-report]         metadata, SEAM_VERSION, tags, toolchain pins, registry files (§3.8)
+  seam-status                       per-seam versions and open-decision counts, generated (INV-WS-47)
   check-unsafe                      forbid/allowlist and // SAFETY: clauses (§3.10)
   check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside native/, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
@@ -100,6 +101,7 @@ pub fn run(args: &[String]) -> Result<bool> {
     match args.first().map(String::as_str) {
         Some("check-layers") => layers::run(&root),
         Some("check-seams") => seams::run(&root, has("--od-report")),
+        Some("seam-status") => seams::run_status(&root),
         Some("check-unsafe") => unsafe_check::run(&root),
         Some("check-deps") => {
             let unknown = deps::unknown_args(args.get(1..).unwrap_or_default());
