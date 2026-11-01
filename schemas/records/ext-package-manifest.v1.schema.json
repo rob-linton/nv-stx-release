@@ -193,9 +193,11 @@
       }
     },
     "native_dependency": {
-      "type": "object", "additionalProperties": false, "required": ["name", "version", "sha256", "qualification_ref"],
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "soname", "version", "sha256", "qualification_ref"],
       "properties": {
         "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._+-]{0,63}$"},
+        "soname": {"type": "string", "pattern": "^[A-Za-z0-9_.+-]{1,128}$"},
         "version": {"type": "string", "minLength": 1, "maxLength": 64},
         "sha256": {"$ref": "#/$defs/sha256"},
         "qualification_ref": {"type": "string", "minLength": 1, "maxLength": 256}

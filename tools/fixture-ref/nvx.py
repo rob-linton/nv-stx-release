@@ -10,8 +10,10 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "8"
-SEAM_VERSION = "0.18"  # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text)
+REFERENCE_VERSION = "9"
+# SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
+# SEAM-16 0.11 §3.6.1's V8 byte rules first
+SEAM_VERSION = "0.19"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -31,39 +33,42 @@ ALLOWED_PAIRS = {("bluefield", "aarch64-unknown-linux-gnu"), ("generic-host", "a
                  ("generic-host", "x86_64-unknown-linux-gnu")}
 
 
-def elf_dynamic_refusal(b, triple):
-    """None, or why step 9 refuses this ELF entrypoint (an interpreter runtime, a foreign loader, a malformed or
-    unseeable dynamic section). Only b[:ELF_PREFIX] and PT_DYNAMIC's bytes are read."""
+def elf_capture(b, triple):
+    """(why step 9 refuses this ELF entrypoint or None, its DT_NEEDED names or None). Only b[:ELF_PREFIX] and
+    PT_DYNAMIC's bytes are read. v9 (SEAM-16 0.11 §3.6.1): the names are returned only when the program headers and
+    the dynamic section were read completely; a structural failure gives none (V8 then passes, step 9 refuses), while a
+    loader or interpreter-runtime refusal keeps them. The step-9 verdict and its order are v8's."""
     p = b[:ELF_PREFIX]
     u = lambda d, o, n: int.from_bytes(d[o:o + n], "little") if o + n <= len(d) else None  # noqa: E731
     phoff, phentsize, phnum = u(p, 0x20, 8), u(p, 0x36, 2), u(p, 0x38, 2)
-    if phoff is None or phentsize is None or phnum is None: return "program headers outside the bounded prefix"
-    if phnum == 0: return None
-    if phentsize != 56: return "program header size is not 56"
-    if phoff + phnum * 56 > len(p): return "program headers outside the bounded prefix"
+    if phoff is None or phentsize is None or phnum is None: return "program headers outside the bounded prefix", None
+    if phnum == 0: return None, []
+    if phentsize != 56: return "program header size is not 56", None
+    if phoff + phnum * 56 > len(p): return "program headers outside the bounded prefix", None
     loads, dyn, interp = [], None, None
     for i in range(phnum):
         h = phoff + i * 56
         kind, off, vaddr, filesz = u(p, h, 4), u(p, h + 8, 8), u(p, h + 16, 8), u(p, h + 32, 8)
         if kind == 1: loads.append((off, vaddr, filesz))
         elif kind == 2:
-            if dyn is not None: return "more than one PT_DYNAMIC"
+            if dyn is not None: return "more than one PT_DYNAMIC", None
             dyn = (off, filesz)
         elif kind == 3:
-            if interp is not None: return "more than one PT_INTERP"
+            if interp is not None: return "more than one PT_INTERP", None
             interp = (off, filesz)
+    loader = None  # the PT_INTERP refusal, reported before any dynamic-section one (the v8 order)
     if interp is not None:
         off, n = interp
-        if off + n > len(p): return "PT_INTERP outside the bounded prefix"
         path = p[off:off + n]
-        if not path or path[-1] != 0: return "PT_INTERP is not a terminated path"
-        if triple not in TRIPLES: return "PT_INTERP cannot be checked: the target triple is not supported"
-        if path[:-1] != TRIPLES[triple][1]:
-            return f"PT_INTERP names a loader other than the {TRIPLES[triple][2]} glibc loader"
-    if dyn is None: return None
+        if off + n > len(p): loader = "PT_INTERP outside the bounded prefix"
+        elif not path or path[-1] != 0: loader = "PT_INTERP is not a terminated path"
+        elif triple not in TRIPLES: loader = "PT_INTERP cannot be checked: the target triple is not supported"
+        elif path[:-1] != TRIPLES[triple][1]:
+            loader = f"PT_INTERP names a loader other than the {TRIPLES[triple][2]} glibc loader"
+    if dyn is None: return loader, []
     off, n = dyn
-    if n > DYN_MAX: return "PT_DYNAMIC is larger than 64 KiB"
-    if off + n > len(b): return "PT_DYNAMIC runs past the end of the file"
+    if n > DYN_MAX: return loader or "PT_DYNAMIC is larger than 64 KiB", None
+    if off + n > len(b): return loader or "PT_DYNAMIC runs past the end of the file", None
     d = b[off:off + n]
     strtab = strsz = None
     needed, terminated = [], False
@@ -73,18 +78,74 @@ def elf_dynamic_refusal(b, triple):
         if tag == 1: needed.append(val)
         elif tag == 5: strtab = val
         elif tag == 10: strsz = val
-    if not terminated: return "PT_DYNAMIC has no DT_NULL"
-    if not needed: return None
-    if strtab is None or strsz is None: return "DT_NEEDED without DT_STRTAB and DT_STRSZ"
+    if not terminated: return loader or "PT_DYNAMIC has no DT_NULL", None
+    if not needed: return loader, []
+    if strtab is None or strsz is None: return loader or "DT_NEEDED without DT_STRTAB and DT_STRSZ", None
     table_off = next((lo + (strtab - va) for (lo, va, sz) in loads if va <= strtab < va + sz), None)
-    if table_off is None: return "DT_STRTAB is not inside a PT_LOAD"
-    if table_off + strsz > len(p): return "the dynamic string table lies outside the bounded prefix"
+    if table_off is None: return loader or "DT_STRTAB is not inside a PT_LOAD", None
+    if table_off + strsz > len(p): return loader or "the dynamic string table lies outside the bounded prefix", None
     table = p[table_off:table_off + strsz]
-    for at in needed:
-        if at >= len(table): return "a DT_NEEDED offset lies outside the string table"
+    runtime_msg = "the entrypoint links an interpreter runtime (DT_NEEDED)"
+    names = []
+    for at in needed:  # v8 order: a runtime name before a malformed one is the runtime refusal
+        seen_runtime = any(n.startswith(INTERPRETER_RUNTIMES) for n in names)
+        if at >= len(table):
+            return loader or (runtime_msg if seen_runtime else "a DT_NEEDED offset lies outside the string table"), None
         end = table.find(b"\0", at)
-        if end < 0: return "a DT_NEEDED name is not terminated"
-        if table[at:end].startswith(INTERPRETER_RUNTIMES): return "the entrypoint links an interpreter runtime (DT_NEEDED)"
+        if end < 0: return loader or (runtime_msg if seen_runtime else "a DT_NEEDED name is not terminated"), None
+        names.append(table[at:end])
+    runtime = any(n.startswith(INTERPRETER_RUNTIMES) for n in names)
+    return loader or (runtime_msg if runtime else None), names
+
+
+def elf_dynamic_refusal(b, triple):
+    """None, or why step 9 refuses this ELF entrypoint (an interpreter runtime, a foreign loader, a malformed or
+    unseeable dynamic section)."""
+    return elf_capture(b, triple)[0]
+
+
+# ---------------------------------------------------------------- SEAM-16 0.11 §3.6.1 V8 byte rules (step 8, first)
+V8_CXX_RUNTIMES = (b"libstdc++.so", b"libc++.so", b"libc++abi.so")
+V8_BASE = {b"libc.so.6", b"libm.so.6", b"libgcc_s.so.1", b"libpthread.so.0", b"libdl.so.2", b"librt.so.1", b"libutil.so.1"}
+
+
+def v8_applies(m):
+    """V8 covers every plugin, and a provider unless every declared hosting mode is static-linked or c-abi-module (a
+    provider without an extension object, or without modes, is covered: fail closed)."""
+    if m["artifact_kind"] == "plugin": return True
+    if m["artifact_kind"] != "provider": return False
+    ext = m.get("extension")
+    modes = ext.get("hosting", {}).get("modes") if isinstance(ext, dict) and isinstance(ext.get("hosting"), dict) else None
+    return not (isinstance(modes, list) and modes and all(x in ("static-linked", "c-abi-module") for x in modes))
+
+
+def v8_byte_rules(m, decoded):
+    """None, or why SEAM-16 0.11 §3.6.1 V8 refuses, as `subcode: detail`. Per entrypoint in entrypoints[] order: (a)
+    the build-record binding, (b) a C++ runtime in DT_NEEDED, (c) any other DT_NEEDED outside the base set; then (d)
+    each file outside bin/ and lib/ in files[] order. Sonames match exactly, as bytes; no extension = none declared."""
+    ext = m.get("extension") if isinstance(m.get("extension"), dict) else {}
+    deps = ext.get("native_dependencies") if isinstance(ext.get("native_dependencies"), list) else []
+    declared = {d["soname"].encode() for d in deps if isinstance(d, dict) and isinstance(d.get("soname"), str)}
+    triple = m["target"]["triple"]
+    base = set(V8_BASE)
+    if triple in TRIPLES: base.add(TRIPLES[triple][1].rsplit(b"/", 1)[-1])
+    bound = {r.get("entrypoint") for r in m["build"]["records"]}
+    for e in m["entrypoints"]:
+        if e["name"] not in bound:
+            return f"foreign_language_worker: entrypoint {e['name']} has no build record (not first-party Rust)"
+        data = decoded[e["path"]][1]
+        names = elf_capture(data, triple)[1] if data[:4] == b"\x7fELF" else None
+        for n in names or []:
+            if n.startswith(V8_CXX_RUNTIMES) and n not in declared:
+                return f"foreign_language_worker: {e['path']} needs the C++ runtime {n.decode(errors='replace')}"
+        for n in names or []:
+            if n not in base and n not in declared:
+                return f"undeclared_native_dependency: {e['path']} needs {n.decode(errors='replace')}"
+    for f in m["files"]:
+        if f["path"].startswith(("bin/", "lib/")): continue
+        head = decoded[f["path"]][1][:4]
+        if head.startswith(b"\x7fELF") or head.startswith(b"#!"):
+            return f"foreign_language_worker: {f['path']} is an ELF or a script outside bin/ and lib/"
     return None
 NOW = 1793491200  # 2026-11-01T00:00:00Z
 FIXTURE_REPO = "https://nv-stx.invalid/fixture/source.git"
@@ -837,10 +898,13 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
     for d in m["dependencies"]:
         if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
-    # ---- step 8 (reference subset). plugin/provider: SEAM-16 §3.6 V10's consistency half, then V12; V8, V9, V11 and
-    # V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). §3.6 runs V8 and V9 before V10: until they
-    # exist, this reference and the Rust verifier both evaluate V10/V12 first, so landing V8 or V9 must re-check every
-    # plugin-* golden (its expected verdict may move to the earlier check). Others: privileges and the staging budget
+    # ---- step 8 (reference subset). plugin/provider: SEAM-16 0.11 §3.6.1 V8's byte rules (v9), then V10's consistency
+    # half, then V12; V9, V11 and V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). §3.6 runs V9
+    # before V10 too: landing V9 must re-check every plugin-* golden (its verdict may move to the earlier check).
+    # Others: privileges and the staging budget
+    if v8_applies(m):
+        why = v8_byte_rules(m, decoded)
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, why)
     if m["artifact_kind"] in ("plugin", "provider"):
         why = v10_consistency(m) or v10_cross_field(m["extension"])  # SEAM-19 0.18: + the 0.9 cross-field rules
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"manifest_inconsistent: {why}")
@@ -848,7 +912,7 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"error_declaration_invalid: {why}")
         why = v12_declared_text(m["extension"])
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"declared_text_invalid: {why}")
-        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this reference")
+        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V9, V11 and V10's authority half are not implemented by this reference")
     if m["artifact_kind"] != "core" and any(u["unit"].endswith(".path") for u in m.get("units", [])):
         raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "a .path trigger unit is beyond this kind's ceiling (0.9, INV-DEP-49)")
     if m["privileges"] != {}: raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
@@ -1456,7 +1520,7 @@ def cases():
     # SEAM-16 V10 and V12 (step 8): a bucket plugin that passes both, then one defect per case. Every
     # EXT_PACKAGE_REJECTED run names its §3.6 `subcode`, so a V10 failure reported as V12, or V12 reported first, is
     # caught by ct_dep_11 (which refuses such a run without one)
-    def plugin(ext_edit=None, priv_edit=None, **patch):
+    def plugin(ext_edit=None, priv_edit=None, art=None, **patch):
         # v8 (SEAM-19 0.18): a full, schema-valid and V10-consistent bucket plugin, SEAM-16's own fixture with its
         # hand-written privileges (not computed here), plus a second error declaration the V12 cases edit
         full = load_schema("schemas/records/fixtures/ext/package-manifest/valid/bucket-plugin-full.json")
@@ -1470,10 +1534,15 @@ def cases():
         p = {"artifact_kind": "plugin", "execution_class": "processing-worker", "extension": ext, "privileges": priv,
              "entrypoints": lambda eps: [dict(e, kind="worker") for e in eps]}
         p.update(patch)
-        return Art(manifest_patch=p).build()
+        return Art(manifest_patch=p, **(art or {})).build()  # v9: `art` sets the entrypoint, files or record
     def ext_rejected(subcode): return [dict(dev, expect="EXT_PACKAGE_REJECTED", step=8, subcode=subcode)]
     V10, V12 = ext_rejected("manifest_inconsistent"), ext_rejected("error_declaration_invalid")
     TXT = ext_rejected("declared_text_invalid")
+    FLW, UND = ext_rejected("foreign_language_worker"), ext_rejected("undeclared_native_dependency")  # v9, V8
+    PASS8 = [dict(dev, expect="REFERENCE_UNSUPPORTED", step=8)]
+    def native(name, soname):
+        return lambda e: e.update(native_dependencies=[{"name": name, "soname": soname, "version": "1.0.0",
+                                                        "sha256": "ab" * 32, "qualification_ref": "fixture-qualification"}])
     S3 = [dict(dev, expect=MANIFEST, step=3)]  # v8: the SEAM-16 schema and the v1 registries refuse at step 3
     def first_error(**kv): return lambda e: e["errors"][0].update(kv)
     def hook(name, **kv):
@@ -1535,7 +1604,33 @@ def cases():
                  hooks=["put.admit", "object.validate"])), V10),
             # v8: the SEAM-16 0.9 V12 author-text rule
             ("plugin-reason-bidi-override", "a capability reason with U+202E (right-to-left override, Cf)",
-             plugin(ext_edit=lambda e: e["capabilities"][0].update(reason="read the ‮candidate")), TXT)):
+             plugin(ext_edit=lambda e: e["capabilities"][0].update(reason="read the ‮candidate")), TXT),
+            # v9 (SEAM-19 0.19, SEAM-16 0.11 §3.6.1, CT-EXT-83): V8's byte rules, first in step 8; each refusal paired
+            # with an acceptance that reaches the later checks (REFERENCE_UNSUPPORTED)
+            ("plugin-v8-no-build-record", "an entrypoint no build.records[] entry binds: not first-party Rust (a)",
+             plugin(art={"record": NO_RECORD}, build=lambda b: dict(b, records=[])), FLW),
+            ("plugin-v8-cxx-runtime-undeclared", "DT_NEEDED libstdc++.so.6, not declared (b)",
+             plugin(art={"ep": elf_stub_dyn(["libc.so.6", "libstdc++.so.6"])}), FLW),
+            ("plugin-v8-cxx-runtime-declared", "DT_NEEDED libstdc++.so.6, declared with that exact soname: passes V8 (b)",
+             plugin(art={"ep": elf_stub_dyn(["libc.so.6", "libstdc++.so.6"])},
+                    ext_edit=native("libstdcxx", "libstdc++.so.6")), PASS8),
+            ("plugin-v8-undeclared-native", "DT_NEEDED libfoo.so.1, not declared (c)",
+             plugin(art={"ep": elf_stub_dyn(["libc.so.6", "libfoo.so.1"])}), UND),
+            ("plugin-v8-declared-native", "DT_NEEDED the base set (libc, libm, the aarch64 loader) and libfoo.so.1, "
+             "declared: passes V8 (c)",
+             plugin(art={"ep": elf_stub_dyn(["libc.so.6", "libm.so.6", "ld-linux-aarch64.so.1", "libfoo.so.1"])},
+                    ext_edit=native("libfoo", "libfoo.so.1")), PASS8),
+            ("plugin-v8-native-near-miss", "DT_NEEDED libfoo.so.1 with libfoo.so.2 declared: sonames match exactly (c)",
+             plugin(art={"ep": elf_stub_dyn(["libc.so.6", "libfoo.so.1"])},
+                    ext_edit=native("libfoo", "libfoo.so.2")), UND),
+            ("plugin-v8-other-triple-loader", "DT_NEEDED ld-linux-x86-64.so.2 under an aarch64 target: not in its base "
+             "set (c)", plugin(art={"ep": elf_stub_dyn(["libc.so.6", "ld-linux-x86-64.so.2"])}), UND),
+            ("plugin-v8-data-script", "a data/ file starting #! (d)",
+             plugin(art={"files_extra": [("data/run.sh", b"#!/bin/sh\nexit 0\n", "0444", False)]}), FLW),
+            ("plugin-v8-data-elf", "a data/ file starting with the ELF magic (d)",
+             plugin(art={"files_extra": [("data/blob.bin", elf_stub(), "0444", False)]}), FLW),
+            ("plugin-v8-data-other", "a data/ file of other bytes (# without !): passes V8 (d)",
+             plugin(art={"files_extra": [("data/rules.txt", b"#rules\n", "0444", False)]}), PASS8)):
         add(name, desc, assemble(a[0]), runs, a[1])
     return out
 
