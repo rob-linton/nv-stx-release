@@ -166,8 +166,8 @@ impl fmt::Debug for ParsedEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseError {
-    /// The bytes are not evidence of this format (including empty bytes: an HTTP 2xx with no
-    /// signed response). Reported at check 3, the first check that needs a signed response.
+    /// The bytes are not evidence of this format. Reported at check 3 as `ID_EVIDENCE_MALFORMED`,
+    /// which also covers row 10: an HTTP 2xx with no signed response (SEAM-13 0.2 §3.8).
     Malformed,
     /// The parser exists but its format is not qualified yet: the format is not admitted.
     NotQualified,
@@ -282,7 +282,8 @@ const fn fail(code: IdCode, check: u8) -> VerifyError {
 }
 
 /// Run SEAM-13 §3.8 checks 1-9 in order; the first failure wins. Check 10 (an HTTP 2xx is never
-/// evidence) holds by construction: success needs a parsed, signed response.
+/// evidence) holds by construction: success needs a parsed, signed response, and a 2xx without one
+/// fails check 3 with `ID_EVIDENCE_MALFORMED`.
 ///
 /// A challenge that passes check 2 is consumed even if a later check fails.
 pub fn verify_evidence<T: IdentityTypes>(
@@ -326,24 +327,25 @@ pub fn verify_evidence<T: IdentityTypes>(
         });
     }
 
-    // Check 3: nonce inside the signed response equals the challenge nonce. Size limits come
-    // before any parsing (INV-ID-32); no evidence, oversized evidence or an unparseable response
-    // has no signed nonce.
+    // Check 3 (SEAM-13 0.2 §3.8 row 3): the vendor evidence is within the size limits and parses
+    // (INV-ID-32: limits before any parsing), else ID_EVIDENCE_MALFORMED; this also covers row 10,
+    // an HTTP 2xx without a signed response. Then the signed nonce is compared.
     if b.vendor_evidence.is_empty() || b.vendor_evidence.len() > limits::MAX_VENDOR_EVIDENCE {
-        return Err(fail(IdCode::EvidenceNonceMismatch, 3));
+        return Err(fail(IdCode::EvidenceMalformed, 3));
     }
     let parsed = v.parser.parse(&b.vendor_evidence).map_err(|e| match e {
         ParseError::NotQualified => fail(IdCode::UnsupportedEvidenceFormat, 1),
-        ParseError::Malformed => fail(IdCode::EvidenceNonceMismatch, 3),
+        ParseError::Malformed => fail(IdCode::EvidenceMalformed, 3),
     })?;
+    // A nonce location outside the signed bytes is an inconsistent parse, not a nonce mismatch.
     let nonce_end = parsed
         .nonce_offset
         .checked_add(32)
-        .ok_or(fail(IdCode::EvidenceNonceMismatch, 3))?;
+        .ok_or(fail(IdCode::EvidenceMalformed, 3))?;
     let signed_nonce = parsed
         .signed_bytes
         .get(parsed.nonce_offset..nonce_end)
-        .ok_or(fail(IdCode::EvidenceNonceMismatch, 3))?;
+        .ok_or(fail(IdCode::EvidenceMalformed, 3))?;
     // SEAM-13 INV-ID-06: the signed nonce equals the challenge nonce.
     verify_slices_are_equal(signed_nonce, &ch.nonce)
         .map_err(|_| fail(IdCode::EvidenceNonceMismatch, 3))?;
@@ -623,6 +625,23 @@ mod tests {
         key_epoch: bool,
         empty_evidence: bool,
         garbage_evidence: bool,
+        oversized_evidence: bool,
+        nonce_offset_out_of_range: bool,
+    }
+
+    /// A parser that reports a nonce location past the end of the signed bytes (an inconsistent
+    /// parse): the pipeline must call it malformed, not a nonce mismatch.
+    struct OutOfRangeNonceParser;
+
+    impl EvidenceParser for OutOfRangeNonceParser {
+        fn format(&self) -> EvidenceFormat {
+            EvidenceFormat::Bf3SpdmRedfishV1
+        }
+        fn parse(&self, ev: &[u8]) -> Result<ParsedEvidence, ParseError> {
+            let mut p = SyntheticParser.parse(ev)?;
+            p.nonce_offset = p.signed_bytes.len();
+            Ok(p)
+        }
     }
 
     fn signed_body(nonce: [u8; 32], f: &Fault) -> Vec<u8> {
@@ -674,6 +693,9 @@ mod tests {
         if f.garbage_evidence {
             ev = vec![0xFF; 3];
         }
+        if f.oversized_evidence {
+            ev = vec![0u8; limits::MAX_VENDOR_EVIDENCE + 1];
+        }
         let root: &[u8] = if f.unpinned_root {
             b"other-root"
         } else {
@@ -721,7 +743,11 @@ mod tests {
             now_ms: w.now + 1,
             bundle: &bundle,
             bundle_digest: &digest_bytes,
-            parser: &SyntheticParser,
+            parser: if f.nonce_offset_out_of_range {
+                &OutOfRangeNonceParser
+            } else {
+                &SyntheticParser
+            },
             chain: &w.chain,
             requested: &w.requested,
             references: &w.refs,
@@ -756,12 +782,13 @@ mod tests {
                 3,
             ),
             (
+                // Rows 3 and 10 of the §3.8 checklist (seam version 0.2): malformed, not a nonce mismatch.
                 "http 2xx, no evidence",
                 Fault {
                     empty_evidence: true,
                     ..Fault::default()
                 },
-                IdCode::EvidenceNonceMismatch,
+                IdCode::EvidenceMalformed,
                 3,
             ),
             (
@@ -770,7 +797,46 @@ mod tests {
                     garbage_evidence: true,
                     ..Fault::default()
                 },
+                IdCode::EvidenceMalformed,
+                3,
+            ),
+            (
+                "oversized (256 KiB + 1)",
+                Fault {
+                    oversized_evidence: true,
+                    ..Fault::default()
+                },
+                IdCode::EvidenceMalformed,
+                3,
+            ),
+            (
+                "nonce location outside the signed bytes",
+                Fault {
+                    nonce_offset_out_of_range: true,
+                    ..Fault::default()
+                },
+                IdCode::EvidenceMalformed,
+                3,
+            ),
+            (
+                // The pair: a well-formed response that carries another nonce keeps its code.
+                "well-formed, other nonce",
+                Fault {
+                    nonce: true,
+                    ..Fault::default()
+                },
                 IdCode::EvidenceNonceMismatch,
+                3,
+            ),
+            (
+                // Malformed wins over a later fault (first failure wins within check 3 too).
+                "unparseable and task",
+                Fault {
+                    garbage_evidence: true,
+                    task: true,
+                    ..Fault::default()
+                },
+                IdCode::EvidenceMalformed,
                 3,
             ),
             (
@@ -1046,7 +1112,7 @@ mod tests {
         assert_eq!(
             verify_evidence(&mut w.store, &inputs).map(|_| ()),
             Err(VerifyError {
-                code: IdCode::EvidenceNonceMismatch,
+                code: IdCode::EvidenceMalformed,
                 check: 3
             })
         );

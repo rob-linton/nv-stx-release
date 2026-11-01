@@ -51,8 +51,11 @@ pub enum IdCode {
     EvidenceStale,
     /// Challenge already used (check 2).
     EvidenceReplay,
-    /// Nonce in the signed response differs, or there is no signed response (check 3).
+    /// A well-formed signed response carries another nonce (check 3).
     EvidenceNonceMismatch,
+    /// Vendor evidence empty, oversized or unparseable, including an HTTP 2xx without a signed
+    /// response (check 3; row 10; SEAM-13 0.2).
+    EvidenceMalformed,
     /// Device chain does not reach a pinned NVIDIA root (check 4).
     CertChainInvalid,
     /// Revocation status or reference manifest older than allowed (check 4).
@@ -85,6 +88,7 @@ impl IdCode {
             IdCode::EvidenceStale => "ID_EVIDENCE_STALE",
             IdCode::EvidenceReplay => "ID_EVIDENCE_REPLAY",
             IdCode::EvidenceNonceMismatch => "ID_EVIDENCE_NONCE_MISMATCH",
+            IdCode::EvidenceMalformed => "ID_EVIDENCE_MALFORMED",
             IdCode::CertChainInvalid => "ID_CERT_CHAIN_INVALID",
             IdCode::CollateralStale => "ID_COLLATERAL_STALE",
             IdCode::EvidenceSignatureInvalid => "ID_EVIDENCE_SIGNATURE_INVALID",
@@ -602,6 +606,12 @@ mod tests {
         assert_eq!(
             IdCode::SecurityVersionBelowFloor.as_str(),
             "ID_SECURITY_VERSION_BELOW_FLOOR"
+        );
+        // The §6.1 row added in seam version 0.2: distinct from the nonce code.
+        assert_eq!(IdCode::EvidenceMalformed.as_str(), "ID_EVIDENCE_MALFORMED");
+        assert_ne!(
+            IdCode::EvidenceMalformed.as_str(),
+            IdCode::EvidenceNonceMismatch.as_str()
         );
     }
 }
