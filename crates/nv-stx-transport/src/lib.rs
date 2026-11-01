@@ -9,4 +9,5 @@ pub const SEAM_VERSION: &str = "0.1";
 
 pub mod buffer;
 pub mod local_ipc;
+pub mod state;
 pub mod window;

@@ -136,9 +136,247 @@ impl WindowHeader {
     }
 }
 
+/// Default credit stall bound (§3.9 `window_stall_ms`).
+pub const DEFAULT_STALL_MS: u32 = 2_000;
+/// Allowed `window_stall_ms` range.
+pub const STALL_MS_RANGE: (u32, u32) = (100, 30_000);
+
+/// Why the credit loop aborted a stream (§3.9: overlap or duplicate ⇒ `StreamAbort`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditError {
+    /// The receiver has no free credit (the sender must wait).
+    NoCredit,
+    /// A post or release for a window that was never granted, or posted twice.
+    NotGranted { seq: u32 },
+    /// A release for a window that was never posted.
+    NotPosted { seq: u32 },
+    /// A post longer than the window.
+    OverWindow { len: u32, window: u32 },
+    /// A post that overlaps or leaves a gap before the stream's next offset.
+    Offset { expected: u64, got: u64 },
+    /// The sender waited longer than `window_stall_ms` for a grant (`TR_BACKPRESSURE`).
+    Stalled { waited_ms: u64, bound_ms: u32 },
+    /// The sequence space is exhausted.
+    Exhausted,
+    /// `window_stall_ms` outside its range, or a zero credit count or window.
+    BadConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grant {
+    Granted,
+    Posted,
+}
+
+/// The receiver's side of the credit loop (§3.9): it owns the destination windows, grants them in increasing
+/// `window_seq` order, reads a window only after it is posted, and frees the credit when it releases it.
+#[derive(Debug)]
+pub struct GrantLedger {
+    window: u32,
+    credits: u16,
+    next_seq: u32,
+    next_offset: u64,
+    outstanding: std::collections::BTreeMap<u32, Grant>,
+}
+
+impl GrantLedger {
+    pub fn new(window: u32, credits: u16) -> Result<Self, CreditError> {
+        if window == 0 || window > MAX_WINDOW || credits == 0 {
+            return Err(CreditError::BadConfig);
+        }
+        Ok(Self {
+            window,
+            credits,
+            next_seq: 0,
+            next_offset: 0,
+            outstanding: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Grants the next window while a credit is free.
+    pub fn grant(&mut self) -> Result<u32, CreditError> {
+        if self.outstanding.len() >= usize::from(self.credits) {
+            return Err(CreditError::NoCredit);
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.checked_add(1).ok_or(CreditError::Exhausted)?;
+        self.outstanding.insert(seq, Grant::Granted);
+        Ok(seq)
+    }
+
+    /// `WindowPosted`: only a granted, not yet posted window, no longer than the window, at the next offset.
+    // SEAM-09 INV-TR-15: the reader reads only after WindowPosted; duplicate or overlapping windows abort.
+    pub fn posted(&mut self, seq: u32, offset: u64, len: u32) -> Result<(), CreditError> {
+        match self.outstanding.get(&seq) {
+            Some(Grant::Granted) => {}
+            _ => return Err(CreditError::NotGranted { seq }),
+        }
+        if len > self.window {
+            return Err(CreditError::OverWindow {
+                len,
+                window: self.window,
+            });
+        }
+        if offset != self.next_offset {
+            return Err(CreditError::Offset {
+                expected: self.next_offset,
+                got: offset,
+            });
+        }
+        self.next_offset = offset
+            .checked_add(u64::from(len))
+            .ok_or(CreditError::Exhausted)?;
+        self.outstanding.insert(seq, Grant::Posted);
+        Ok(())
+    }
+
+    /// `WindowReleased`: the receiver finished reading the window; its credit is free again.
+    pub fn released(&mut self, seq: u32) -> Result<(), CreditError> {
+        match self.outstanding.get(&seq) {
+            Some(Grant::Posted) => {
+                self.outstanding.remove(&seq);
+                Ok(())
+            }
+            _ => Err(CreditError::NotPosted { seq }),
+        }
+    }
+
+    /// Windows granted or posted and not released.
+    pub fn outstanding(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    /// The most bytes this stream can hold in flight: window x credits (never a whole object).
+    pub fn byte_bound(&self) -> u64 {
+        u64::from(self.window) * u64::from(self.credits)
+    }
+}
+
+/// The sender's side: it writes only into granted windows, each exactly once, and gives up after the stall bound.
+#[derive(Debug)]
+pub struct SenderWindows {
+    stall_ms: u32,
+    last_granted: Option<u32>,
+    ready: std::collections::VecDeque<u32>,
+}
+
+impl SenderWindows {
+    pub fn new(stall_ms: u32) -> Result<Self, CreditError> {
+        if !(STALL_MS_RANGE.0..=STALL_MS_RANGE.1).contains(&stall_ms) {
+            return Err(CreditError::BadConfig);
+        }
+        Ok(Self {
+            stall_ms,
+            last_granted: None,
+            ready: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// A `WindowGrant` arrived. Grants must be new and increasing; a repeated or older one aborts.
+    pub fn granted(&mut self, seq: u32) -> Result<(), CreditError> {
+        if self.last_granted.is_some_and(|l| seq <= l) {
+            return Err(CreditError::NotGranted { seq });
+        }
+        self.last_granted = Some(seq);
+        self.ready.push_back(seq);
+        Ok(())
+    }
+
+    /// The next granted window to write. `waited_ms` is how long the caller has waited without a grant (the
+    /// module reads no clock); past the bound the stream fails with backpressure.
+    pub fn take(&mut self, waited_ms: u64) -> Result<Option<u32>, CreditError> {
+        if let Some(seq) = self.ready.pop_front() {
+            return Ok(Some(seq));
+        }
+        if waited_ms > u64::from(self.stall_ms) {
+            return Err(CreditError::Stalled {
+                waited_ms,
+                bound_ms: self.stall_ms,
+            });
+        }
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_stop_at_the_credit_count_and_release_frees_one() {
+        let mut l = GrantLedger::new(1 << 20, 2).unwrap();
+        assert_eq!(l.grant(), Ok(0));
+        assert_eq!(l.grant(), Ok(1));
+        assert_eq!(l.grant(), Err(CreditError::NoCredit));
+        assert_eq!(l.byte_bound(), 2 << 20);
+        l.posted(0, 0, 1 << 20).unwrap();
+        // A granted but unposted window cannot be released; a posted one can.
+        assert_eq!(l.released(1), Err(CreditError::NotPosted { seq: 1 }));
+        l.released(0).unwrap();
+        assert_eq!(l.grant(), Ok(2));
+        assert_eq!(l.outstanding(), 2);
+    }
+
+    #[test]
+    fn duplicate_never_granted_overwindow_and_overlap_abort() {
+        let mut l = GrantLedger::new(4096, 4).unwrap();
+        let a = l.grant().unwrap();
+        let b = l.grant().unwrap();
+        l.posted(a, 0, 4096).unwrap();
+        assert_eq!(
+            l.posted(a, 4096, 10),
+            Err(CreditError::NotGranted { seq: a })
+        );
+        assert_eq!(
+            l.posted(9, 4096, 10),
+            Err(CreditError::NotGranted { seq: 9 })
+        );
+        assert_eq!(
+            l.posted(b, 4096, 4097),
+            Err(CreditError::OverWindow {
+                len: 4097,
+                window: 4096
+            })
+        );
+        assert_eq!(
+            l.posted(b, 100, 10),
+            Err(CreditError::Offset {
+                expected: 4096,
+                got: 100
+            })
+        );
+        // The paired positive: the right post is accepted.
+        l.posted(b, 4096, 10).unwrap();
+    }
+
+    #[test]
+    fn sender_writes_granted_windows_once_and_stalls_after_the_bound() {
+        let mut s = SenderWindows::new(DEFAULT_STALL_MS).unwrap();
+        s.granted(0).unwrap();
+        s.granted(1).unwrap();
+        assert_eq!(s.granted(1), Err(CreditError::NotGranted { seq: 1 }));
+        assert_eq!(s.take(0), Ok(Some(0)));
+        assert_eq!(s.take(0), Ok(Some(1)));
+        assert_eq!(s.take(2_000), Ok(None)); // at the bound: still waiting
+        assert_eq!(
+            s.take(2_001),
+            Err(CreditError::Stalled {
+                waited_ms: 2_001,
+                bound_ms: 2_000
+            })
+        );
+        assert_eq!(SenderWindows::new(99).err(), Some(CreditError::BadConfig));
+        assert_eq!(
+            SenderWindows::new(30_001).err(),
+            Some(CreditError::BadConfig)
+        );
+        assert!(SenderWindows::new(100).is_ok() && SenderWindows::new(30_000).is_ok());
+        assert_eq!(GrantLedger::new(0, 1).err(), Some(CreditError::BadConfig));
+        assert_eq!(
+            GrantLedger::new(4096, 0).err(),
+            Some(CreditError::BadConfig)
+        );
+    }
 
     fn sample() -> WindowHeader {
         WindowHeader {

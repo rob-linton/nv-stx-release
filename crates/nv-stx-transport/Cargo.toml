@@ -18,6 +18,10 @@ rustix = { workspace = true, features = ["net"] }
 name = "ipc-probe"
 test = true
 
+[[example]]
+name = "relay-probe"
+test = true
+
 [lints]
 workspace = true
 
