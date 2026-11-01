@@ -23,5 +23,12 @@ through a temporary directory that is renamed into place. It contains:
   `request = []`;
 - the empty descriptor `config.schema.json` (INV-EXT-45).
 
-Still to come in task 1 are the committed `Cargo.lock`, the valid and invalid fixtures, and the scenario stub. The SDK
-is not on a registry yet, and there is no fixture or scenario format yet.
+With `--sdk-path <nv-stx checkout>/crates/nv-stx-plugin-sdk` (slice 2), the SDK dependency uses the in-repo path form,
+as `plugins/*` do, and `new` writes `Cargo.lock` offline. The lockfile is checked against the checkout's own root
+`Cargo.lock`, so `cargo build --locked --offline` works in the new project. The `Cargo.toml` then holds an absolute
+path, so the project only builds on the machine that holds that checkout. Without `--sdk-path`, `new` writes the
+registry form and no lockfile, because the SDK is not on a registry yet.
+
+Still to come in task 1:
+- the valid and invalid hook cases, as generated unit tests in `src/main.rs`, which need nv-stx6's template change;
+- the scenario stub, which waits for a `scenario.v1` schema (SEAM-01 owner ruling).

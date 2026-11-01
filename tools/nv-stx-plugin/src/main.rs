@@ -22,7 +22,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: nv-stx-plugin new <name> [--template rust-multi-hook] [--dir <parent>]\n       \
+const USAGE: &str = "usage: nv-stx-plugin new <name> [--template rust-multi-hook] [--dir <parent>] \
+[--sdk-path <nv-stx checkout>/crates/nv-stx-plugin-sdk]\n       \
 nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class> \
 --kernel-min <major.minor> --memory-bytes <n> --cpu-milli <n> [--entry-kind tool|service|worker] \
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
@@ -276,6 +277,7 @@ struct NewArgs {
     name: String,
     template: String,
     dir: PathBuf,
+    sdk_path: Option<PathBuf>,
 }
 
 /// `new <name> [--template rust-multi-hook] [--dir <parent>]`; the name is checked by `scaffold::render`.
@@ -286,11 +288,12 @@ fn parse_new(args: &[String]) -> Result<NewArgs, String> {
         .filter(|n| !n.starts_with("--"))
         .ok_or("new needs a plugin name")?
         .clone();
-    let (mut template, mut dir) = (None, None);
+    let (mut template, mut dir, mut sdk_path) = (None, None, None);
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--template" => &mut template,
             "--dir" => &mut dir,
+            "--sdk-path" => &mut sdk_path,
             other => return Err(format!("unknown argument {other:?}")),
         };
         let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
@@ -302,7 +305,31 @@ fn parse_new(args: &[String]) -> Result<NewArgs, String> {
         name,
         template: template.unwrap_or_else(|| scaffold::TEMPLATE.to_owned()),
         dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_owned())),
+        sdk_path: sdk_path.map(PathBuf::from),
     })
+}
+
+/// `new`: checks the SDK path (when given) before anything is written, renders, writes, and with `--sdk-path` locks
+/// the project offline against the checkout's root lock before the final rename.
+#[allow(clippy::print_stderr)] // the one-line note that no lockfile was written
+fn new_project(a: &NewArgs) -> Result<PathBuf, String> {
+    let sdk = a
+        .sdk_path
+        .as_deref()
+        .map(scaffold::SdkPath::check)
+        .transpose()?;
+    let files = scaffold::render(&a.name, &a.template, sdk.as_ref())?;
+    let out = scaffold::write_project(&a.dir, &a.name, &files, |tmp| match &sdk {
+        Some(s) => scaffold::lock_project(tmp, &a.name, s),
+        None => Ok(()),
+    })?;
+    if sdk.is_none() {
+        eprintln!(
+            "nv-stx-plugin new: no Cargo.lock written (the SDK is not on a registry yet); pass --sdk-path \
+             <nv-stx checkout>/crates/nv-stx-plugin-sdk to lock the project offline"
+        );
+    }
+    Ok(out)
 }
 
 /// Packs and self-verifies; returns (output path, summary JSON). Exit code 1 on any refusal.
@@ -399,19 +426,18 @@ fn write_package(
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
-        Some((verb, rest)) if verb == "new" => match parse_new(rest).and_then(|a| {
-            let files = scaffold::render(&a.name, &a.template)?;
-            scaffold::write_project(&a.dir, &a.name, &files)
-        }) {
-            Ok(dir) => {
-                println!("{}", dir.display());
-                ExitCode::SUCCESS
+        Some((verb, rest)) if verb == "new" => {
+            match parse_new(rest).and_then(|a| new_project(&a)) {
+                Ok(dir) => {
+                    println!("{}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("nv-stx-plugin new: {e}\n{USAGE}");
+                    ExitCode::from(2)
+                }
             }
-            Err(e) => {
-                eprintln!("nv-stx-plugin new: {e}\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
+        }
         Some((verb, rest)) if verb == "pack" => match parse_cmd(rest) {
             Err(e) => {
                 eprintln!("nv-stx-plugin: {e}\n{USAGE}");

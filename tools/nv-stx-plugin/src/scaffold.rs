@@ -7,9 +7,15 @@
 //! §3.9); this module keeps no catalogue of its own.
 //!
 //! Generated: `Cargo.toml`, `rust-toolchain.toml`, `src/main.rs`, the author manifest `nv-stx-plugin.toml`
-//! (SEAM-16 §3.4.1) and the empty configuration descriptor `config.schema.json` (INV-EXT-45). Not generated yet: the
-//! committed `Cargo.lock` (the SDK is not published to a registry), hook fixtures and a scenario stub (no format
-//! exists yet); see `PLANS/implementation/notes/WP-D1-06-task1-plugin-new.md`.
+//! (SEAM-16 §3.4.1) and the empty configuration descriptor `config.schema.json` (INV-EXT-45).
+//!
+//! Slice 2: with `--sdk-path`, the SDK dependency takes the in-repo path form, and [`lock_project`] writes the
+//! committed `Cargo.lock` offline before the final rename. The lock is checked against the checkout's root lockfile
+//! ([`SdkPath`], [`check_lock`]), and a missing oracle is a refusal. Not generated yet:
+//! - hook fixtures: generated unit tests in the template, agreed in principle by nv-stx3 and pending nv-stx6;
+//! - a scenario stub: deferred by the SEAM-01 owner until a `scenario.v1` schema exists.
+//!
+//! See `PLANS/implementation/notes/WP-D1-06-task1-plugin-new{,-slice2}.md`.
 
 use nv_stx_package::assemble::CONFIGLESS_SCHEMA;
 use std::path::{Path, PathBuf};
@@ -166,8 +172,225 @@ fn author_manifest(name: &str, hooks: &[String]) -> String {
     s
 }
 
-/// The project's files for `name`, as (relative path, bytes). Pure: nothing is read from or written to disk.
-pub(crate) fn render(name: &str, template: &str) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+/// The SDK crates a generated project may reach by path (`--sdk-path`); every other locked package must come from a
+/// registry and match the root lock (slice 2).
+const SDK_CRATES: [&str; 3] = [
+    "nv-stx-plugin-sdk",
+    "nv-stx-plugin-sdk-rt",
+    "nv-stx-plugin-sdk-macros",
+];
+
+/// A checked `--sdk-path`: the canonical SDK directory of an nv-stx checkout and that checkout's root lockfile, the
+/// independent oracle the generated `Cargo.lock` is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SdkPath {
+    pub(crate) dir: PathBuf,
+    pub(crate) root_lock: PathBuf,
+}
+
+impl SdkPath {
+    /// Fails closed on every missing piece: the directory must canonicalize, hold the `nv-stx-plugin-sdk` manifest of
+    /// version `SDK_VERSION`, and sit two levels below a `[workspace]` root that lists `crates/nv-stx-plugin-sdk` and
+    /// has a `Cargo.lock`. A missing oracle is a refusal, never a skipped check.
+    pub(crate) fn check(dir: &Path) -> Result<SdkPath, String> {
+        let dir =
+            std::fs::canonicalize(dir).map_err(|e| format!("--sdk-path {}: {e}", dir.display()))?;
+        let s = dir.to_string_lossy();
+        if s.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+            return Err(format!(
+                "--sdk-path {s:?} cannot be written into a TOML string as is"
+            ));
+        }
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml"))
+            .map_err(|e| format!("{}: {e}", dir.join("Cargo.toml").display()))?;
+        let field = |key: &str| {
+            manifest
+                .lines()
+                .skip_while(|l| l.trim() != "[package]")
+                .skip(1)
+                .take_while(|l| !l.trim_start().starts_with('['))
+                .find(|l| l.split('=').next().map(str::trim) == Some(key))
+                .and_then(|l| l.split('"').nth(1).map(str::to_owned))
+        };
+        if field("name").as_deref() != Some("nv-stx-plugin-sdk")
+            || field("version").as_deref() != Some(SDK_VERSION)
+        {
+            return Err(format!(
+                "{} is not the nv-stx-plugin-sdk {SDK_VERSION} manifest",
+                dir.join("Cargo.toml").display()
+            ));
+        }
+        let root = dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| format!("{} has no workspace root two levels up", dir.display()))?;
+        let root_manifest = std::fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| format!("workspace root {}: {e}", root.join("Cargo.toml").display()))?;
+        if !root_manifest.lines().any(|l| l.trim() == "[workspace]")
+            || !root_manifest.contains("\"crates/nv-stx-plugin-sdk\"")
+        {
+            return Err(format!(
+                "{} is not the nv-stx workspace that builds the SDK",
+                root.join("Cargo.toml").display()
+            ));
+        }
+        let root_lock = root.join("Cargo.lock");
+        if !root_lock.is_file() {
+            return Err(format!(
+                "{} is missing: the lockfile oracle is required",
+                root_lock.display()
+            ));
+        }
+        Ok(SdkPath { dir, root_lock })
+    }
+}
+
+/// One `[[package]]` of a Cargo lockfile (format v4): name, version, and the `source`/`checksum` a registry package has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockPkg {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) source: Option<String>,
+    pub(crate) checksum: Option<String>,
+}
+
+/// A strict line parser for the lockfile v4 shape Cargo writes; any other structure is refused, so the lock check
+/// fails closed instead of passing on a file it did not understand.
+pub(crate) fn parse_lock(text: &str) -> Result<Vec<LockPkg>, String> {
+    let mut out: Vec<LockPkg> = Vec::new();
+    let (mut cur, mut in_deps, mut seen_version_header) = (None::<LockPkg>, false, false);
+    let quoted = |l: &str| -> Result<String, String> {
+        let v = l.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+        v.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("unexpected lockfile line {l:?}"))
+    };
+    for raw in text.lines() {
+        let l = raw.trim();
+        if in_deps {
+            if l == "]" {
+                in_deps = false;
+            } else if !(l.starts_with('"') && l.ends_with("\",")) {
+                return Err(format!("unexpected dependency line {raw:?}"));
+            }
+            continue;
+        }
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l == "[[package]]" {
+            if let Some(p) = cur.take() {
+                out.push(p);
+            }
+            cur = Some(LockPkg {
+                name: String::new(),
+                version: String::new(),
+                source: None,
+                checksum: None,
+            });
+            continue;
+        }
+        let key = l.split('=').next().map(str::trim).unwrap_or("");
+        match (cur.as_mut(), key) {
+            (None, "version") if l == "version = 4" => seen_version_header = true,
+            (Some(p), "name") => p.name = quoted(l)?,
+            (Some(p), "version") => p.version = quoted(l)?,
+            (Some(p), "source") => p.source = Some(quoted(l)?),
+            (Some(p), "checksum") => p.checksum = Some(quoted(l)?),
+            (Some(_), "dependencies") if l == "dependencies = [" => in_deps = true,
+            (Some(_), "dependencies") if l == "dependencies = []" => {}
+            _ => return Err(format!("unexpected lockfile line {raw:?}")),
+        }
+    }
+    if let Some(p) = cur.take() {
+        out.push(p);
+    }
+    if !seen_version_header
+        || in_deps
+        || out.is_empty()
+        || out
+            .iter()
+            .any(|p| p.name.is_empty() || p.version.is_empty())
+    {
+        return Err("not a complete lockfile v4".into());
+    }
+    Ok(out)
+}
+
+/// Every registry package of `new` must appear in `root` with the same (name, version) and checksum; a package without
+/// a source may only be the project itself or an SDK crate.
+pub(crate) fn check_lock(new: &[LockPkg], root: &[LockPkg], project: &str) -> Result<(), String> {
+    for p in new {
+        if p.source.is_none() {
+            if p.name != project && !SDK_CRATES.contains(&p.name.as_str()) {
+                return Err(format!(
+                    "{} {} is a path package outside the SDK",
+                    p.name, p.version
+                ));
+            }
+            continue;
+        }
+        let pinned = root
+            .iter()
+            .find(|r| r.name == p.name && r.version == p.version);
+        match pinned {
+            Some(r) if r.checksum == p.checksum && r.source == p.source => {}
+            Some(_) => {
+                return Err(format!(
+                    "{} {}: checksum or source differs from the root lock",
+                    p.name, p.version
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{} {} is not in the root lock (the offline cache resolved another version; update the cache or \
+                     the root lock)",
+                    p.name, p.version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs `cargo generate-lockfile --offline` in the not-yet-renamed project and checks the result against the root
+/// lock. Run before the final rename, so a failure leaves no project.
+pub(crate) fn lock_project(project_dir: &Path, name: &str, sdk: &SdkPath) -> Result<(), String> {
+    let out = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(project_dir.join("Cargo.toml"))
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .map_err(|e| format!("cargo generate-lockfile could not run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: String = err
+            .chars()
+            .rev()
+            .take(1200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!(
+            "cargo generate-lockfile --offline failed: {}",
+            tail.trim()
+        ));
+    }
+    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let new = parse_lock(&read(&project_dir.join("Cargo.lock"))?)?;
+    let root = parse_lock(&read(&sdk.root_lock)?)?;
+    check_lock(&new, &root, name)
+}
+
+/// The project's files for `name`, as (relative path, bytes). Pure: nothing is read from or written to disk. With
+/// `sdk`, the SDK dependency takes the in-repo path form that `plugins/*` use.
+pub(crate) fn render(
+    name: &str,
+    template: &str,
+    sdk: Option<&SdkPath>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     check_name(name)?;
     if template != TEMPLATE {
         return Err(format!(
@@ -178,7 +401,21 @@ pub(crate) fn render(name: &str, template: &str) -> Result<Vec<(PathBuf, Vec<u8>
         return Err("the template's plugin! entry name is not where the tool expects it".into());
     }
     let hooks = template_hooks(MAIN_RS)?;
+    let registry_dep = "nv-stx-plugin-sdk = \"={{sdk_version}}\"";
+    if CARGO_TMPL.matches(registry_dep).count() != 1 {
+        return Err(
+            "the Cargo.toml template's SDK dependency is not where the tool expects it".into(),
+        );
+    }
+    let dep = match sdk {
+        None => format!("nv-stx-plugin-sdk = \"={SDK_VERSION}\""),
+        Some(s) => format!(
+            "nv-stx-plugin-sdk = {{ path = \"{}\", version = \"={SDK_VERSION}\" }}",
+            s.dir.display()
+        ),
+    };
     let cargo = CARGO_TMPL
+        .replace(registry_dep, &dep)
         .replace("{{name}}", name)
         .replace("{{sdk_version}}", SDK_VERSION);
     if cargo.contains("{{") {
@@ -201,11 +438,13 @@ pub(crate) fn render(name: &str, template: &str) -> Result<Vec<(PathBuf, Vec<u8>
 }
 
 /// Writes `files` as `<parent>/<name>/`, refusing an existing target. The files go to a fresh temporary sibling
-/// first, which is renamed into place once complete; on any error the temporary directory is removed.
+/// first; `before_rename` runs on it (the lockfile step), then it is renamed into place. On any error the temporary
+/// directory is removed.
 pub(crate) fn write_project(
     parent: &Path,
     name: &str,
     files: &[(PathBuf, Vec<u8>)],
+    before_rename: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     check_name(name)?;
     let target = parent.join(name);
@@ -222,6 +461,7 @@ pub(crate) fn write_project(
             }
             std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
         }
+        before_rename(&tmp)?;
         // a target that appeared since the check: rename fails on a non-empty directory (nothing of it is lost) and
         // replaces only an empty one
         std::fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))
@@ -244,7 +484,7 @@ mod tests {
 
     #[test]
     fn renders_the_five_files_from_the_template() {
-        let f = render("demo-check", TEMPLATE).unwrap();
+        let f = render("demo-check", TEMPLATE, None).unwrap();
         let names: Vec<_> = f
             .iter()
             .map(|(p, _)| p.to_string_lossy().into_owned())
@@ -282,7 +522,7 @@ mod tests {
 
     #[test]
     fn author_manifest_lists_the_template_hooks_and_requests_nothing() {
-        let f = render("demo-check", TEMPLATE).unwrap();
+        let f = render("demo-check", TEMPLATE, None).unwrap();
         let m = file(&f, "nv-stx-plugin.toml");
         // independent oracle: the hooks the template is known to declare
         assert_eq!(
@@ -324,12 +564,12 @@ mod tests {
             &"a".repeat(65),
         ] {
             assert!(check_name(bad).is_err(), "{bad:?}");
-            assert!(render(bad, TEMPLATE).is_err(), "{bad:?}");
+            assert!(render(bad, TEMPLATE, None).is_err(), "{bad:?}");
         }
         for good in ["a", "demo-check", "cp-007", &"a".repeat(64)] {
             assert!(check_name(good).is_ok(), "{good:?}");
         }
-        assert!(render("demo", "async-worker").is_err());
+        assert!(render("demo", "async-worker", None).is_err());
     }
 
     #[test]
@@ -348,8 +588,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nvstx-new-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let files = render("demo-check", TEMPLATE).unwrap();
-        let out = write_project(&dir, "demo-check", &files).unwrap();
+        let files = render("demo-check", TEMPLATE, None).unwrap();
+        let out = write_project(&dir, "demo-check", &files, |_| Ok(())).unwrap();
         assert_eq!(
             std::fs::read(out.join("config.schema.json")).unwrap(),
             CONFIGLESS_SCHEMA
@@ -357,7 +597,7 @@ mod tests {
         assert!(out.join("src/main.rs").is_file());
         // an existing target is refused, and nothing else appears
         assert!(
-            write_project(&dir, "demo-check", &files)
+            write_project(&dir, "demo-check", &files, |_| Ok(()))
                 .unwrap_err()
                 .contains("already exists")
         );
@@ -366,12 +606,186 @@ mod tests {
             (PathBuf::from("x"), b"1".to_vec()),
             (PathBuf::from("x/y"), b"2".to_vec()),
         ];
-        assert!(write_project(&dir, "other", &bad).is_err());
+        assert!(write_project(&dir, "other", &bad, |_| Ok(())).is_err());
+        // a failing lockfile step (before the rename) also leaves nothing
+        assert!(write_project(&dir, "third", &files, |_| Err("lock refused".into())).is_err());
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, ["demo-check"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The first packages of the real plugins/Cargo.lock (lockfile v4), plus a path package.
+    const LOCK: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\n\
+version = 4\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.104\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"aa00000000000000000000000000000000000000000000000000000000000001\"\n\n[[package]]\nname = \"bytes\"\n\
+version = \"1.12.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"bb00000000000000000000000000000000000000000000000000000000000002\"\n\n[[package]]\n\
+name = \"nv-stx-plugin-sdk\"\nversion = \"0.1.0\"\ndependencies = [\n \"bytes\",\n]\n";
+
+    #[test]
+    fn parse_lock_reads_v4_and_refuses_other_shapes() {
+        let p = parse_lock(LOCK).unwrap();
+        assert_eq!(p.len(), 3);
+        assert_eq!(
+            (p[1].name.as_str(), p[1].version.as_str()),
+            ("bytes", "1.12.1")
+        );
+        assert!(p[2].source.is_none() && p[2].checksum.is_none());
+        // the real committed lockfiles parse too
+        for f in ["/../../plugins/Cargo.lock", "/../../Cargo.lock"] {
+            let text =
+                std::fs::read_to_string(format!("{}{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            assert!(parse_lock(&text).unwrap().len() > 3, "{f}");
+        }
+        for bad in [
+            "",
+            "version = 3\n[[package]]\nname = \"a\"\nversion = \"1\"\n",
+            &LOCK.replace(
+                "dependencies = [\n \"bytes\",\n]\n",
+                "dependencies = [\n \"bytes\",\n",
+            ),
+            &LOCK.replace("version = \"1.12.1\"", "version = 1"),
+            &format!("{LOCK}[patch]\n"),
+            &LOCK.replace("name = \"bytes\"\n", ""),
+        ] {
+            assert!(parse_lock(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn check_lock_requires_root_versions_and_checksums() {
+        let root = parse_lock(LOCK).unwrap();
+        let mut new = parse_lock(LOCK).unwrap();
+        new.push(LockPkg {
+            name: "demo-check".into(),
+            version: "0.1.0".into(),
+            source: None,
+            checksum: None,
+        });
+        assert!(check_lock(&new, &root, "demo-check").is_ok());
+        let mut v = new.clone();
+        v[1].version = "1.12.2".into();
+        assert!(
+            check_lock(&v, &root, "demo-check")
+                .unwrap_err()
+                .contains("not in the root lock")
+        );
+        let mut c = new.clone();
+        c[0].checksum = Some("cc".repeat(32));
+        assert!(
+            check_lock(&c, &root, "demo-check")
+                .unwrap_err()
+                .contains("checksum")
+        );
+        let mut extra = new.clone();
+        extra.push(LockPkg {
+            name: "evil".into(),
+            version: "0.1.0".into(),
+            source: None,
+            checksum: None,
+        });
+        assert!(
+            check_lock(&extra, &root, "demo-check")
+                .unwrap_err()
+                .contains("path package")
+        );
+    }
+
+    fn fake_tree(root_manifest: Option<&str>, lock: bool, sdk_name: &str) -> PathBuf {
+        let t = std::env::temp_dir().join(format!(
+            "nvstx-sdkpath-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let sdk = t.join("crates/nv-stx-plugin-sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(
+            sdk.join("Cargo.toml"),
+            format!("[package]\nname = \"{sdk_name}\"\nversion = \"{SDK_VERSION}\"\n"),
+        )
+        .unwrap();
+        if let Some(m) = root_manifest {
+            std::fs::write(t.join("Cargo.toml"), m).unwrap();
+        }
+        if lock {
+            std::fs::write(t.join("Cargo.lock"), LOCK).unwrap();
+        }
+        t
+    }
+
+    /// A per-process counter: each fake tree gets its own directory without reading the clock.
+    fn rand_suffix() -> u32 {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn sdk_path_check_fails_closed_on_each_missing_piece() {
+        let ws = "[workspace]\nmembers = [\n  \"crates/nv-stx-plugin-sdk\",\n]\n";
+        // PRESERVE: the real repo layout, and a complete fake tree
+        let real = SdkPath::check(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/nv-stx-plugin-sdk"
+        )))
+        .unwrap();
+        assert!(real.root_lock.ends_with("Cargo.lock") && real.root_lock.is_file());
+        let ok = fake_tree(Some(ws), true, "nv-stx-plugin-sdk");
+        assert!(SdkPath::check(&ok.join("crates/nv-stx-plugin-sdk")).is_ok());
+        // DENY: each missing piece
+        for (what, t) in [
+            (
+                "no root manifest",
+                fake_tree(None, true, "nv-stx-plugin-sdk"),
+            ),
+            (
+                "no [workspace]",
+                fake_tree(Some("[package]\nname = \"x\"\n"), true, "nv-stx-plugin-sdk"),
+            ),
+            (
+                "SDK not listed",
+                fake_tree(
+                    Some("[workspace]\nmembers = []\n"),
+                    true,
+                    "nv-stx-plugin-sdk",
+                ),
+            ),
+            (
+                "no Cargo.lock",
+                fake_tree(Some(ws), false, "nv-stx-plugin-sdk"),
+            ),
+            ("another crate", fake_tree(Some(ws), true, "serde")),
+        ] {
+            assert!(
+                SdkPath::check(&t.join("crates/nv-stx-plugin-sdk")).is_err(),
+                "{what}"
+            );
+            std::fs::remove_dir_all(&t).unwrap();
+        }
+        assert!(SdkPath::check(Path::new("/nonexistent/nv-stx-plugin-sdk")).is_err());
+        std::fs::remove_dir_all(&ok).unwrap();
+    }
+
+    #[test]
+    fn render_takes_the_path_form_only_with_an_sdk_path() {
+        let sdk = SdkPath {
+            dir: PathBuf::from("/r/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/r/Cargo.lock"),
+        };
+        let with = render("demo-check", TEMPLATE, Some(&sdk)).unwrap();
+        let cargo = file(&with, "Cargo.toml");
+        assert!(cargo.contains(&format!(
+            "nv-stx-plugin-sdk = {{ path = \"/r/crates/nv-stx-plugin-sdk\", version = \"={SDK_VERSION}\" }}"
+        )));
+        let without = render("demo-check", TEMPLATE, None).unwrap();
+        assert!(
+            file(&without, "Cargo.toml")
+                .contains(&format!("nv-stx-plugin-sdk = \"={SDK_VERSION}\""))
+        );
+        // only Cargo.toml differs
+        assert_eq!(with[1..], without[1..]);
     }
 }
