@@ -8,6 +8,10 @@
 
 use std::process::ExitCode;
 
+// WP-D0-04 slice 1: the journal codec and recovery scan; the store slice wires it into the service.
+#[cfg_attr(not(test), allow(dead_code))]
+mod journal;
+
 mod build_info {
     //! Build information embedded by `cargo xtask dist` through `option_env!` (SEAM-01 §3.16).
 
