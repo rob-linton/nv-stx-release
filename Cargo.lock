@@ -1353,6 +1353,7 @@ dependencies = [
 name = "nv-stx-cp-020-rack-telemetry"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "http",
  "kio",
@@ -1362,6 +1363,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
+ "serde_json",
  "tokio",
  "url",
  "web-transport-proto",

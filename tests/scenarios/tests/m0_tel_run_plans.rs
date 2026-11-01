@@ -1,4 +1,4 @@
-//! WP-M0-14 task 3 run plans (`tests/benchmarks/m0/telemetry/`): each is a valid off-card definition, the card target
+//! WP-M0-14 task 2, 2a and 3 run plans (`tests/benchmarks/m0/telemetry/`): each is a valid off-card definition, the card target
 //! refuses it until the window operator adds build provenance, its guard definition validates, its file name is its
 //! run ID, and every assertion text and health marker it names is one the probe actually prints
 //! (`providers/cp-020-rack-telemetry/examples/quic_path_probe.rs`), so no assertion can be unsatisfiable.
@@ -33,7 +33,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         v.len(),
-        4,
+        6,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -112,4 +112,51 @@ fn ct_tel_32_p31_binds_only_the_approved_address() {
         .expect("--max-datagrams");
     assert!(w[secs + 1].parse::<u64>().unwrap() <= 120);
     assert!(w[n + 1].parse::<u64>().unwrap() <= 200_000);
+}
+
+fn arg(w: &[String], name: &str) -> Option<u64> {
+    let i = w.iter().position(|a| a == name)?;
+    Some(w[i + 1].parse().unwrap())
+}
+
+#[test]
+fn ct_tel_35_p23_plans_bounded_and_ship_the_beside_binary() {
+    let p23: Vec<RunPlan> = plans()
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.run_id.starts_with("m0-tel-p23-"))
+        .collect();
+    assert_eq!(p23.len(), 2, "P-23 plain and beside runs");
+    for p in &p23 {
+        let w = &p.guard.workload;
+        assert_eq!(w[0], "./baseline_proto", "{}", p.run_id);
+        // the probe's own bounds (examples/baseline_proto.rs): 25..=110 s, a 5..=60 s ring, and S >= R + 20 so the
+        // expired-cursor step (R + 8 s) runs before the baseline replacement (S - 7.3 s)
+        let s = arg(w, "--seconds").unwrap_or(30);
+        let r = arg(w, "--ring-seconds").unwrap_or(60);
+        assert!((25..=110).contains(&s), "{}: --seconds {s}", p.run_id);
+        assert!((5..=60).contains(&r), "{}: --ring-seconds {r}", p.run_id);
+        assert!(s >= r + 20, "{}: --seconds must be >= ring + 20", p.run_id);
+        assert!(
+            s + 30 < p.guard.max_duration_s,
+            "{}: the guard outlasts the run and the beside grace",
+            p.run_id
+        );
+        if let Some(i) = w.iter().position(|a| a == "--beside") {
+            // the only program the probe will start, and it must be shipped by the same plan
+            assert_eq!(w[i + 1], "./rack_publisher_proto", "{}", p.run_id);
+            assert!(
+                p.artifacts.iter().any(|a| a.name == "rack_publisher_proto"),
+                "{}: beside binary not shipped",
+                p.run_id
+            );
+        }
+    }
+    // the plain run measures the full default ring: 60 s and 4 MiB (SEAM-18 §3.21)
+    let plain = p23
+        .iter()
+        .find(|p| p.run_id == "m0-tel-p23-baseline-r1")
+        .unwrap();
+    assert_eq!(arg(&plain.guard.workload, "--ring-seconds"), None);
+    assert_eq!(arg(&plain.guard.workload, "--ring-bytes"), None);
 }

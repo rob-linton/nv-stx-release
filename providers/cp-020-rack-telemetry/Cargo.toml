@@ -28,11 +28,17 @@ bytes               = { workspace = true, optional = true }
 url                 = { workspace = true, optional = true }
 rustls              = { workspace = true, optional = true }
 tokio               = { workspace = true, optional = true, features = ["rt", "macros", "net", "time"] }
+# HMAC-SHA-256 for the 1 Hz cursor `scope_tag`, the CSPRNG and certificate fingerprints (SEAM-18 §3.21; SEAM-01:
+# aws-lc-rs is the only crypto API first-party code calls)
+aws-lc-rs           = { workspace = true, optional = true }
 
 [features]
 # The QUIC/WebTransport publisher stack. Off by default: CI and the empty core never build it (SEAM-18 OD-TEL-06).
 quic = ["dep:quinn", "dep:web-transport-quinn", "dep:web-transport-proto", "dep:web-transport-trait", "dep:kio",
         "dep:http", "dep:bytes", "dep:url", "dep:rustls", "dep:tokio"]
+# The reliable 1 Hz baseline prototype (WP-M0-14 task 2a): blocking TLS 1.3 over std sockets, no async runtime.
+# Off by default, like `quic`.
+baseline = ["dep:rustls", "dep:aws-lc-rs"]
 
 [dev-dependencies]
 # test-only certificate for the loopback prototype, generated in memory per run (aws-lc-rs backend, no `ring`)
@@ -40,6 +46,8 @@ rcgen = { workspace = true }
 # NVTB/NVTF codecs and the rate oracle for the task 2 prototype (examples only; the provider's product graph is
 # unchanged)
 nv-stx-telemetry = { workspace = true }
+# JSON for the 1 Hz baseline prototype's snapshot, SSE payloads and report (examples only)
+serde_json = { workspace = true }
 
 [[example]]
 # WP-M0-14 task 1 smoke prototype: loopback QUIC + WebTransport on the pinned stack (test tooling, MASTER_PLAN §9.2.19)
@@ -55,6 +63,13 @@ required-features = ["quic"]
 # WP-M0-14 task 2 single-publisher prototype (P-20 cadence, P-21 scope, P-22 stale assignment; card loopback)
 name = "rack_publisher_proto"
 required-features = ["quic"]
+
+[[example]]
+# WP-M0-14 task 2a reliable 1 Hz baseline prototype (P-23: NVTC -> baseline -> snapshot + SSE; card loopback). Its
+# unit tests (`ct_tel_35_*`) run with `cargo test --features baseline --example baseline_proto`.
+name = "baseline_proto"
+required-features = ["baseline"]
+test = true
 
 [lints]
 workspace = true
