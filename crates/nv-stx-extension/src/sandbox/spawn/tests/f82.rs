@@ -111,7 +111,7 @@ fn f82_spin_worker_answers_given_time() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn f82_sandbox_kill_mid_invocation_is_denied() {
     // the sandbox itself kills the worker in flight: `put.admit` makes the forbidden `socket` call under the
