@@ -49,6 +49,8 @@ struct Observation {
   Query dma_memcpy, dma_max_buf, dma_max_list;
   // doca_version_runtime(), already length-checked by the caller: empty means unavailable.
   char vendor_lib_version[32] = {};
+  // Task 2b-ii (plan E6): the build implements the EC engine. Not an observation: set by the backend.
+  bool ec_engine = false;
 };
 
 // Fills one nvstx_engine_caps_t per engine kind 1..8, in kind order. Rules (plan D4):
@@ -58,6 +60,11 @@ struct Observation {
 //    observed directions, algorithms and limits; a limit query answering No leaves the field 0 (unavailable)
 //  - kinds 5..8 (RDMA, NIXL, CUOBJ_SERVER, SHA)            -> NOT_IMPLEMENTED, nothing observed
 //  - max_outstanding is 0 for every kind: its DOCA queries take a context (task 2a opens none)
+//  - task 2b-ii: with `ec_engine` set and both the create and recover tasks observed, EC is PRESENT with the shim's
+//    raw matrix kind cauchy-gf256-0x11d (algorithms bit 17), the shim's k/m limits (32/8) and block granularity
+//    64 bytes (shim choices: DOCA's own alignment and k/m limits have no devinfo query; qualify in M0). PRESENT is
+//    not qualification: vendor-pins.toml keeps matrix_kinds = "qualify-in-M0", so the report says
+//    present_unqualified and production never uses it (SEAM-10 §3.12)
 void map(const Observation &o, nvstx_engine_caps_t *out8) noexcept;
 
 }  // namespace doca_caps

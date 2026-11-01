@@ -436,6 +436,13 @@ static nvstx_status_t api_region_deregister(nvstx_handle_t region_h, nvstx_error
       ctx->log.push(kLogInfo, NVSTX_VC_SHIM, msg::kBusy, "region_deregister refused: in flight or pinned");
       return fail(d, NVSTX_E_BUSY, msg::kBusy, "region in flight or pinned");
     }
+    // Task 2b-ii (plan E3): tear down the device mapping. If that fails the device may still map the memory: the
+    // region stays registered and dead (quarantine), and the caller must not free it (INV-FFI-06, INV-FFI-09).
+    const nvstx_status_t rs = backend().region_release(*r);
+    if (rs != NVSTX_OK) {
+      ctx->log.push(kLogError, NVSTX_VC_DOCA, msg::kRegionReleaseFailed, "region_deregister: device unmap failed");
+      return fail(d, rs, msg::kRegionReleaseFailed, "device mapping not torn down: region quarantined");
+    }
     ctx->regions.destroy(region_h);
     std::lock_guard<std::mutex> lock(r->dev->mu);
     --r->dev->regions;
@@ -515,7 +522,9 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
     eng->dev = dev;
     eng->kind = engine_kind;
     const uint32_t limit = caps[engine_kind - 1].max_outstanding;
-    eng->max_outstanding = cfg->max_outstanding < limit ? cfg->max_outstanding : limit;  // clamped (§3.6)
+    // Clamped to the engine's limit (§3.6). Task 2b-ii: a limit of 0 is "unavailable" (§3.12; DOCA reports none
+    // before a context exists), not zero tasks; the backend's own setup then enforces what the device accepts.
+    eng->max_outstanding = (limit != 0 && limit < cfg->max_outstanding) ? limit : cfg->max_outstanding;
     // SEAM-10 INV-FFI-27: shim file descriptors are O_CLOEXEC.
     eng->efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (eng->efd < 0) return detail_fill(d, NVSTX_E_RESOURCE_EXHAUSTED, NVSTX_VC_LIBC, msg::kNone, "eventfd failed");
@@ -524,8 +533,14 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
       ::close(eng->efd);
       return fail(d, NVSTX_E_STALE_HANDLE, msg::kStaleHandle, "device closed");
     }
+    const nvstx_status_t bs = backend().engine_open(*eng);  // task 2b-ii: the device context (DOCA)
+    if (bs != NVSTX_OK) {
+      ::close(eng->efd);
+      return fail(d, bs, msg::kBackendOpenFailed, "backend engine setup failed");
+    }
     const HandleResult c = ctx->engines.create(eng, out_engine);
     if (c.status != NVSTX_OK) {
+      backend().engine_close(*eng);
       ::close(eng->efd);
       return from(d, c);
     }

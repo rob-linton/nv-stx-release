@@ -42,6 +42,16 @@ class Backend {
   // finished them (the null backend: submit order). Both run only from run_queue_locked, with `e.mu` held.
   virtual nvstx_status_t submit(struct Engine &e, struct Task &t) noexcept = 0;
   virtual uint32_t progress(struct Engine &e, struct Done *out, uint32_t cap) noexcept = 0;
+  // Task 2b-ii: engine and region hooks (defaults: nothing to set up, as for the null backend).
+  // engine_open runs before the engine's handle exists; a failure undoes everything and the open fails.
+  virtual nvstx_status_t engine_open(struct Engine &) noexcept { return NVSTX_OK; }
+  // engine_close runs once, with nothing outstanding. A backend that cannot prove its device is idle keeps its
+  // device objects (they are never freed while the device may use them).
+  virtual void engine_close(struct Engine &) noexcept {}
+  // region_release runs at region_deregister, with the region already dead and idle. Not NVSTX_OK: the device may
+  // still map the memory, so the region stays registered and pinned (quarantine) and the caller never frees it
+  // (INV-FFI-06, INV-FFI-09).
+  virtual nvstx_status_t region_release(struct Region &) noexcept { return NVSTX_OK; }
 };
 
 // One task the device has finished: NVSTX_OK with the bytes produced, or NVSTX_E_DATA_INTEGRITY (malformed input,
@@ -50,6 +60,10 @@ struct Done {
   struct Task *task = nullptr;
   nvstx_status_t status = NVSTX_OK;
   uint64_t produced = 0;
+  // Task 2b-ii: false when the device reported the task failed and the shim cannot prove it is done with the
+  // memory (a real device's error completion while fence_proof is unqualified): the completion then carries no
+  // QUIESCED and the task's regions stay pinned (INV-FFI-08). The null backend is always done.
+  bool quiesced = true;
 };
 Backend &backend() noexcept;  // backend_null.cpp in part B1
 
@@ -91,6 +105,7 @@ struct Region {
   std::atomic<uint64_t> owner_tag;
   std::atomic<uint32_t> inflight{0};  // references held by accepted, unreaped tasks (and pinned unproven tasks)
   std::atomic<uint32_t> epoch{1};     // registration epoch: bumped by region_rekey
+  void *backend_state = nullptr;      // task 2b-ii: the backend's per-region state (DOCA: its doca_mmap)
   Region(std::shared_ptr<Device> d, uint8_t *a, uint64_t l, uint32_t acc, uint64_t owner)
       : dev(std::move(d)), addr(a), len(l), access(acc), owner_tag(owner) {}
 };
@@ -141,6 +156,7 @@ struct Engine {
   uint64_t history[64] = {};                      // last 64 completion correlation ids (debug snapshot)
   uint32_t history_next = 0, history_count = 0;
   uint32_t fence_state = 0;                       // last fence outcome (NVSTX_FENCE_*), 0 = never fenced
+  void *backend_state = nullptr;                  // task 2b-ii: the backend's per-engine state (DOCA: its context)
 };
 
 struct Context {

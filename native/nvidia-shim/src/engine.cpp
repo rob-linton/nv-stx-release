@@ -112,7 +112,14 @@ void cancel_queued_locked(Engine &e) {
 
 // Task 2b-i: turns one finished device task into its completion. Unchanged from the synchronous loop: INV-FFI-07 and
 // the Complete fault point.
-void finish_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, nvstx_status_t xs, uint64_t produced) {
+void finish_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, nvstx_status_t xs, uint64_t produced,
+                   bool quiesced = true) {
+  // Task 2b-ii: a failure the device could not prove finished carries no QUIESCED; its regions stay pinned.
+  if (xs != NVSTX_OK && !quiesced) {
+    push_ready_locked(e, t, xs, 0, 0, 0, NVSTX_VC_DOCA);
+    ctx.log.push(kLogError, NVSTX_VC_DOCA, msg::kFenceUnproven, "device error without proof of quiescence: pinned");
+    return;
+  }
   // SEAM-10 INV-FFI-07: success is status 0, QUIESCED and bytes_out equal to the expected length.
   if (xs == NVSTX_OK && produced != t->expected_bytes) xs = NVSTX_E_DATA_INTEGRITY;
   if (xs != NVSTX_OK) {
@@ -156,7 +163,7 @@ void drain_device_locked(Context &ctx, Engine &e) {
           break;
         }
       if (!t) continue;  // a backend reporting a task it never got: ignored, never released
-      finish_locked(ctx, e, t, done[i].status, done[i].produced);
+      finish_locked(ctx, e, t, done[i].status, done[i].produced, done[i].quiesced);
     }
   }
 }
@@ -491,8 +498,14 @@ nvstx_status_t engine_poll(Context &ctx, Engine &eng, nvstx_completion_t *out, u
   }
   eng.delayed.clear();
   eng.delayed_tasks.clear();
-  if (eng.failed.load(std::memory_order_acquire)) cancel_queued_locked(eng);
-  else run_queue_locked(ctx, eng);
+  // Task 2b-ii (plan E5): a fail-stopped engine still collects what its device finishes; never-started tasks are
+  // cancelled, tasks already in the device are never released before their completion arrives.
+  if (eng.failed.load(std::memory_order_acquire)) {
+    cancel_queued_locked(eng);
+    drain_device_locked(ctx, eng);
+  } else {
+    run_queue_locked(ctx, eng);
+  }
   uint32_t n = 0;
   while (n < cap && !eng.ready.empty()) {
     const nvstx_completion_t c = eng.ready.front();
@@ -540,10 +553,35 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
   }
   eng.delayed.clear();
   eng.delayed_tasks.clear();
-  if (mode == NVSTX_FENCE_MODE_STOP || eng.failed.load(std::memory_order_acquire)) cancel_queued_locked(eng);
-  else run_queue_locked(ctx, eng);
+  if (mode == NVSTX_FENCE_MODE_STOP || eng.failed.load(std::memory_order_acquire)) {
+    cancel_queued_locked(eng);
+    drain_device_locked(ctx, eng);
+  } else {
+    run_queue_locked(ctx, eng);
+  }
+  // Task 2b-ii (plan E5): DRAIN waits for completions via poll (SEAM-10 §3.6 row 25; Draining state, §3.10). On a
+  // healthy engine, tasks a real device still holds are draining, not lost: BUSY, nothing synthesized or released,
+  // and the caller polls and fences again. The shim never times a task out (deadlines live in Rust).
+  if (mode == NVSTX_FENCE_MODE_DRAIN && !eng.failed.load(std::memory_order_acquire) && !eng.in_device.empty()) {
+    const uint32_t caller_size = out->hdr.struct_size;
+    std::memset(out, 0, sizeof(nvstx_fence_result_t));
+    out->hdr.struct_size = sizeof(nvstx_fence_result_t) <= caller_size ? sizeof(nvstx_fence_result_t) : caller_size;
+    out->hdr.struct_version = 1;
+    return fail(d, NVSTX_E_BUSY, msg::kBusy, "drain incomplete: tasks still in the device; poll and fence again");
+  }
   uint32_t synthesized = 0;
   uint64_t quarantined = 0;
+  // Task 2b-ii (plan E5): STOP, or a fail-stopped engine: a task still in the device after the drain has no proof of
+  // completion (fence_proof is qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
+  // the device later reports it, drain_device_locked no longer finds it and ignores the report; its references are
+  // never released.
+  while (!eng.in_device.empty()) {
+    std::shared_ptr<Task> t = eng.in_device.back();
+    eng.in_device.pop_back();
+    push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);
+    ++synthesized;
+    quarantined += task_range_bytes(*t);
+  }
   while (!eng.lost.empty()) {
     std::shared_ptr<Task> t = eng.lost.back();
     // SEAM-10 INV-FFI-08: no proof that the device is done: FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED.
@@ -580,6 +618,7 @@ nvstx_status_t engine_close(Context &ctx, nvstx_handle_t h, nvstx_error_detail_t
       return fail(d, NVSTX_E_BUSY, msg::kBusy, "tasks outstanding");
     }
     eng->closed = true;
+    backend().engine_close(*eng);  // task 2b-ii: the device context (DOCA); nothing outstanding here
     if (eng->efd >= 0) ::close(eng->efd);
     eng->efd = -1;
   }

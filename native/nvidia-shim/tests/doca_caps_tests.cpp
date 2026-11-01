@@ -234,6 +234,42 @@ void test_limits_clamp_and_zero() {
   CHECK(kind(c, NVSTX_ENGINE_DOCA_DMA).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
 }
 
+// Task 2b-ii (plan E6): PRESENT only with the engine implemented and both EC tasks observed; never otherwise.
+void test_ec_engine_present() {
+  nvstx_engine_caps_t c[8];
+  Observation o = bf3_like();
+  o.ec_engine = true;
+  do_map(o, c);
+  const nvstx_engine_caps_t &ec = kind(c, NVSTX_ENGINE_DOCA_EC);
+  CHECK(ec.support == NVSTX_SUPPORT_PRESENT);
+  CHECK(ec.algorithms == (1ull << 17));  // EC_MATRIX_1 = cauchy-gf256-0x11d
+  CHECK(ec.max_ec_k == 32 && ec.max_ec_m == 8 && ec.block_size_multiple == 64 && ec.min_alignment == 1);
+  CHECK(ec.max_task_bytes == (1u << 20) && ec.directions == (NVSTX_DIR_ENCODE | NVSTX_DIR_DECODE));
+  // Other engines are untouched by the flag.
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_DMA).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // Paired: without the flag the same observation stays NOT_IMPLEMENTED (task 2a behaviour).
+  o.ec_engine = false;
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // Recover not offered: no PRESENT even with the engine implemented.
+  o = bf3_like();
+  o.ec_engine = true;
+  o.ec_recover = no();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // A failed EC query stays PROBE_FAILED.
+  o = bf3_like();
+  o.ec_engine = true;
+  o.ec_create = failed();
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_PROBE_FAILED);
+  // No EC at all: ABSENT, not PRESENT.
+  o = all_absent();
+  o.ec_engine = true;
+  do_map(o, c);
+  CHECK(kind(c, NVSTX_ENGINE_DOCA_EC).support == NVSTX_SUPPORT_ABSENT);
+}
+
 }  // namespace
 
 int main() {
@@ -245,6 +281,7 @@ int main() {
   test_ec_and_dma_directions();
   test_aes_gcm_key_type();
   test_limits_clamp_and_zero();
+  test_ec_engine_present();
   std::printf("doca_caps_tests cases=%d failures=%d\n", g_cases, g_failures);
   if (g_cases == 0) return 2;
   return g_failures == 0 ? 0 : 1;
