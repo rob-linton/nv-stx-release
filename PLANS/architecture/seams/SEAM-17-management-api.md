@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -1986,8 +1986,11 @@ pub struct DevSession {
 pub enum RunOutcome { Pass, ProductFailure, HarnessFailure, Unsupported, NoData } // PDE §6 L133; SEAM-01 §3.20
 ```
 
-[PROPOSED] COV's test-runner vocabulary `valid / failed / NO DATA` (COV §2 L62) maps to `Pass`, `ProductFailure`
-or `HarnessFailure`, and `NoData`; `Unsupported` is reported separately and never counted as a pass.
+[PROPOSED] COV's test-runner vocabulary `valid / failed / NO DATA` (COV §2 L62) maps to `Pass`, `ProductFailure`,
+and `NoData` or `HarnessFailure`: a harness failure carries NO DATA weight and is never counted as *failed* (MVP §18
+L1289; SEAM-01 OD-WS-17 closed in draft at (a), SEAM-01 0.12), while `D/runs` still reports `HarnessFailure` and
+`NoData` as separate classes (PDE §6 L133). `Unsupported` is reported separately and never counted as a pass
+[PROPOSED; SEAM-17 0.5, which corrects 0.4's "`ProductFailure` or `HarnessFailure`" → *failed*].
 
 #### 3.18.6 Failpoint registry and reproduction bundles
 
@@ -3424,3 +3427,8 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   SEAM-14 OD-AUZ-14 (WP-M0-07), and the SEAM-19 pointers OD-DEP-24 and -25. OD-MGT-10 and -12 (closed in draft) are
   confirmed and OD-MGT-30 (closed, D16) is recorded, with their rows unchanged. No route, type, code, invariant or
   test changed.
+- 0.5 (1 November 2026, lane nv-stx2, WP-M0-03 Gate A inputs; nv-stx owner review): §3.18.5's mapping of COV's
+  `valid / failed / NO DATA` (COV §2 L62) counted `HarnessFailure` as *failed*, which is SEAM-01 OD-WS-17's rejected
+  option (c) and contradicts MVP §18 L1289. It now maps `HarnessFailure` with `NoData` to NO DATA, never *failed*;
+  `D/runs` still reports the two separately (PDE §6 L133), as SEAM-01 0.12 closes OD-WS-17 in draft at (a), the
+  decision this seam co-decides (`D/runs`). `RunOutcome` and every route, code, invariant and test are unchanged.

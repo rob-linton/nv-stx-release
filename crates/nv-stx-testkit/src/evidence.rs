@@ -814,6 +814,53 @@ mod tests {
     }
 
     #[test]
+    fn od_ws_17_harness_failure_is_reported_separately_with_no_data_weight() {
+        // OD-WS-17 is closed in draft at (a) by SEAM-01 0.12: five classes; HarnessFailure and NoData are separate
+        // reported classes (PDE §6 L133) with the same NO DATA weight (MVP §18 L1289).
+        let all = [
+            Outcome::Pass,
+            Outcome::ProductFailure,
+            Outcome::HarnessFailure,
+            Outcome::Unsupported,
+            Outcome::NoData,
+        ];
+        let names: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|o| serde_json::to_string(o).unwrap())
+            .collect();
+        assert_eq!(names.len(), 5, "five distinct reported classes: {names:?}");
+        let weighted: Vec<Outcome> = all.into_iter().filter(|o| o.is_no_data_weight()).collect();
+        assert_eq!(weighted, vec![Outcome::HarnessFailure, Outcome::NoData]);
+        // PRESERVE: a HarnessFailure with its recorded cause, and a NoData with its reason, are both valid records.
+        let mut h = valid();
+        h["outcome"] = json!("HarnessFailure");
+        h["harness_failure"] = json!("fixture missing: payload generator not built");
+        assert!(verdict(&h).is_valid(), "{:?}", verdict(&h));
+        let mut n = valid();
+        n["health_pre"][0]["result"] = json!({"status": "Unhealthy", "reason": "clock offset 9 s"});
+        n["outcome"] = json!("NoData");
+        assert!(verdict(&n).is_valid(), "{:?}", verdict(&n));
+        // DENY: a product failure on a healthy harness is never relabelled as a harness failure (option (c) and a
+        // relabel are both refused), and a HarnessFailure needs its cause.
+        let mut p = valid();
+        p["assertions"][0]["passed"] = json!(false);
+        p["outcome"] = json!("HarnessFailure");
+        p["harness_failure"] = json!("blamed the harness");
+        assert!(
+            has(&verdict(&p), "a product failure is never relabelled"),
+            "{:?}",
+            verdict(&p)
+        );
+        let mut c = valid();
+        c["outcome"] = json!("HarnessFailure");
+        assert!(
+            has(&verdict(&c), "HarnessFailure with no recorded cause"),
+            "{:?}",
+            verdict(&c)
+        );
+    }
+
+    #[test]
     fn ct_ws_15_negative_without_pair_rejected() {
         for field in ["pairing", "paired_positive"] {
             let mut r = valid();
