@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod check;
 mod failure;
 mod run;
 mod scaffold;
@@ -38,6 +39,7 @@ nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class>
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-min <major.minor> \
 --memory-bytes <n> --cpu-milli <n> [--security-version <n>] [--out <file.nvx>] [--force]\n       \
+nv-stx-plugin pack --dir <project> --check\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-only [--builder-kind <k>] \
 [--builder-image <id>] [--allow-cargo-offline] [-j <n>]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]";
@@ -493,6 +495,19 @@ fn main() -> ExitCode {
             }
         }
         // WP-D1-06 task 4 slice 2b: a plugin project through the one build pipeline (SEAM-01 INV-WS-56)
+        // WP-D1-06 task 4 slice 1: the author manifest to the `extension` object, every pre-build check, no write
+        Some((verb, rest)) if verb == "pack" && rest.iter().any(|a| a == "--check") => {
+            match check::parse_check(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| check::run_check(&a))
+            {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(f) => fail("pack", f),
+            }
+        }
         Some((verb, rest)) if verb == "pack" && rest.iter().any(|a| a == "--dir") => {
             match build::parse_build(rest)
                 .map_err(Failure::usage)
