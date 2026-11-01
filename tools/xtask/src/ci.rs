@@ -74,6 +74,18 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             .args(["--", "-D", "warnings"]),
         )?,
     );
+    // CT-WS-47: feature-gated code (CP-020 `quic`, the KMS `rustcrypto-pqc` feature, ...) is compiled and linted too;
+    // the workspace clippy above sees default features only
+    let feature_pkgs = crate::workspace::Workspace::load(root)?.feature_packages();
+    let mut args: Vec<&str> = vec!["clippy", "--locked", "--all-targets", "--all-features"];
+    for p in &feature_pkgs {
+        args.extend(["-p", p.as_str()]);
+    }
+    step(
+        "clippy (feature packages, all features)",
+        feature_pkgs.is_empty()
+            || run_status(cargo(root, &args, j).args(["--", "-D", "warnings"]))?,
+    );
     step(
         "test",
         run_status(&mut cargo(root, &["test", "--workspace", "--locked"], j))?,

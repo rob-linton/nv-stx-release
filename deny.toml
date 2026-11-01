@@ -1,7 +1,7 @@
 # cargo-deny policy (SEAM-01 §3.14; CT-WS-05). Run by `cargo xtask ci` and `cargo xtask dist`.
 [graph]
 targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
-all-features = false
+all-features = true   # SEAM-01 0.9 (CT-WS-47): feature-gated crates (e.g. CP-020 `quic`) get advisories, bans, licences, sources
 
 [advisories]
 version = 2

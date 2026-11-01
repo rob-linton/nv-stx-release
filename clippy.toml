@@ -5,5 +5,7 @@ allow-panic-in-tests  = true
 disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "SEAM-06: use the trusted time source" },
   { path = "std::process::exit", reason = "services exit through nv-stx-runtime" },
-  { path = "rand::thread_rng", reason = "use OS-backed CSPRNG via aws-lc-rs (MVP §10 L724)" },
+  # rand 0.8 names it thread_rng and rand 0.9+ names it rng; each entry resolves only in some versions (SEAM-01 0.9)
+  { path = "rand::thread_rng", reason = "use OS-backed CSPRNG via aws-lc-rs (MVP §10 L724)", allow-invalid = true },
+  { path = "rand::rng", reason = "use OS-backed CSPRNG via aws-lc-rs (MVP §10 L724)", allow-invalid = true },
 ]

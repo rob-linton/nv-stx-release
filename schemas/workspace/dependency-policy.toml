@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.8
+# x-nv-stx-seam-version: 0.9
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -190,4 +190,8 @@ crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "as
 banned-direct = [
   # operator ruling, 1 November 2026: "only allow ring in third party packages, dont use it yourself" (OD-WS-15)
   "ring",
+  # SEAM-01 0.9: verifies against the operating system's public trust store. nv-stx TLS trusts only its own private
+  # CAs (SEAM-13 trust bundles, kms-mtls-v1), so no nv-stx crate may use it; it arrives only transitively, through
+  # web-transport-quinn's quinn `platform-verifier` feature (CP-020 `quic`, root Cargo.toml).
+  "rustls-platform-verifier",
 ]

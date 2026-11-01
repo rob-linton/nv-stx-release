@@ -294,8 +294,15 @@ pub fn check_banned_direct(
     f: &mut Findings,
 ) {
     for b in banned {
-        let feat = Regex::new(&format!(r#""[A-Za-z0-9_-]+\??/{b}""#)).ok();
-        let feat_list = Regex::new(&format!(r#"features\s*=\s*\[[^\]]*"{b}""#)).ok();
+        // the aws-lc-rs clause is the reason for `ring` only (INV-WS-11); other entries carry their reason in the policy
+        let why = if b == "ring" {
+            "; aws-lc-rs is the only crypto API (MVP §10 L720)"
+        } else {
+            "; see dependency-policy.toml [first-party] banned-direct"
+        };
+        let e = regex::escape(b);
+        let feat = Regex::new(&format!(r#""[A-Za-z0-9_-]+\??/{e}""#)).ok();
+        let feat_list = Regex::new(&format!(r#"features\s*=\s*\[[^\]]*"{e}""#)).ok();
         for (path, text) in manifests {
             let Ok(v) = toml::from_str::<toml::Value>(text) else {
                 continue;
@@ -325,16 +332,17 @@ pub fn check_banned_direct(
             if feat.as_ref().is_some_and(|r| r.is_match(text))
                 || feat_list.as_ref().is_some_and(|r| r.is_match(text))
             {
-                f.err(format!("INV-WS-11: {path} enables a `{b}` feature; aws-lc-rs is the only crypto API (MVP §10 L720)"));
+                f.err(format!("INV-WS-11: {path} enables a `{b}` feature{why}"));
             }
         }
-        let uses = Regex::new(&format!(r"\b{b}\s*::")).ok();
+        // Rust source spells a crate name with underscores (`rustls-platform-verifier` → `rustls_platform_verifier::`)
+        let uses = Regex::new(&format!(r"\b{}\s*::", regex::escape(&b.replace('-', "_")))).ok();
         for (path, text) in sources {
             if uses
                 .as_ref()
                 .is_some_and(|r| r.is_match(&strip_rust_noncode(text)))
             {
-                f.err(format!("INV-WS-11: {path} calls the `{b}` API; aws-lc-rs is the only crypto API (MVP §10 L720)"));
+                f.err(format!("INV-WS-11: {path} calls the `{b}` API{why}"));
             }
         }
     }
@@ -870,6 +878,63 @@ mod tests {
         let mut f = Findings::default();
         check_fuzz_deny_scope(root, fuzz, &shipped, targets, &mut f);
         f
+    }
+
+    /// SEAM-01 0.9: a hyphenated banned-direct crate is caught in a manifest and in source, where Rust spells it with
+    /// underscores; a comment or string naming it is not a use, and the committed policy lists it.
+    #[test]
+    fn rustls_platform_verifier_only_transitively() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        assert!(
+            policy
+                .banned_direct()
+                .iter()
+                .any(|b| b == "rustls-platform-verifier"),
+            "the committed policy bans it"
+        );
+        let banned = vec!["rustls-platform-verifier".to_owned()];
+        let mut f = Findings::default();
+        check_banned_direct(
+            &[(
+                "crates/nv-stx-net/Cargo.toml".into(),
+                "[dependencies]\nrustls-platform-verifier = \"0.7\"\n".into(),
+            )],
+            &[],
+            &banned,
+            &mut f,
+        );
+        assert!(f.has("names `rustls-platform-verifier`"), "{f:?}");
+        assert!(
+            !f.has("aws-lc-rs"),
+            "the ring-only reason is not reused: {f:?}"
+        );
+        let mut f = Findings::default();
+        check_banned_direct(
+            &[],
+            &[(
+                "crates/nv-stx-net/src/tls.rs".into(),
+                "use rustls_platform_verifier::Verifier;\n".into(),
+            )],
+            &banned,
+            &mut f,
+        );
+        assert!(f.has("calls the `rustls-platform-verifier` API"), "{f:?}");
+        // PRESERVE: a mention in a comment or a string, and the transitive presence (nothing named), pass
+        let mut f = Findings::default();
+        check_banned_direct(
+            &[(
+                "Cargo.toml".into(),
+                "[workspace.dependencies]\nweb-transport-quinn = \"=0.13.2\"\n".into(),
+            )],
+            &[(
+                "crates/nv-stx-net/src/tls.rs".into(),
+                "// rustls_platform_verifier::Verifier is not used\nconst S: &str = \"rustls_platform_verifier::x\";\n"
+                    .into(),
+            )],
+            &banned,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]

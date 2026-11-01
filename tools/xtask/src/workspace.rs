@@ -38,6 +38,19 @@ pub struct Dep {
 /// Repository directory that holds vendored third-party Rust source (SEAM-01 §3.1, INV-WS-51).
 pub const VENDOR_RUST: &str = "vendor/rust";
 
+/// `cargo metadata` arguments (before `--manifest-path <file>`). `--all-features` makes the package set the whole
+/// feature-gated graph, so the class, build-script, proc-macro, native and vendored checks also see crates that only a
+/// non-default feature pulls in (SEAM-01 0.9, CT-WS-47; for example CP-020's `quic` stack). The first-party
+/// dependency edges are unaffected: `dependencies` lists optional dependencies either way.
+pub const METADATA_ARGS: [&str; 6] = [
+    "metadata",
+    "--format-version",
+    "1",
+    "--locked",
+    "--all-features",
+    "--manifest-path",
+];
+
 /// A build target of a package.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -159,16 +172,25 @@ impl Workspace {
         Ok(ws)
     }
 
+    /// First-party packages of the root workspace that declare `[features]` (the nested `plugins/` workspace
+    /// excluded), sorted: the `xtask ci` "clippy (feature packages, all features)" step lints them with every
+    /// feature on (SEAM-01 0.9, CT-WS-47).
+    pub fn feature_packages(&self) -> Vec<String> {
+        let plugins = self.root.join("plugins");
+        let mut v: Vec<String> = self
+            .pkgs
+            .values()
+            .filter(|p| !p.features.is_empty() && !p.dir.starts_with(&plugins))
+            .map(|p| p.name.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
     fn add_metadata(&mut self, manifest: &Path) -> Result<()> {
         let out = run_capture(
             Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args([
-                    "metadata",
-                    "--format-version",
-                    "1",
-                    "--locked",
-                    "--manifest-path",
-                ])
+                .args(METADATA_ARGS)
                 .arg(manifest),
         )
         .with_context(|| format!("cargo metadata for {}", manifest.display()))?;
@@ -310,5 +332,44 @@ pub fn test_pkg(name: &str, meta: Value, deps: &[&str]) -> Pkg {
         features: BTreeMap::new(),
         targets: vec![],
         links: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// CT-WS-47: the metadata the checks read is the all-features graph.
+    #[test]
+    fn ct_ws_47_metadata_reads_every_feature() {
+        assert!(METADATA_ARGS.contains(&"--all-features"));
+        assert!(METADATA_ARGS.contains(&"--locked"));
+    }
+
+    /// CT-WS-47: only root-workspace packages that declare `[features]` are linted with every feature on; a package
+    /// without features and a `plugins/` package are not (paired, so an empty list cannot pass).
+    #[test]
+    fn ct_ws_47_feature_packages() {
+        let mut ws = Workspace {
+            root: PathBuf::from("/r"),
+            ..Workspace::default()
+        };
+        let mut with = test_pkg("nv-stx-cp-020-rack-telemetry", json!({}), &[]);
+        with.dir = PathBuf::from("/r/providers/cp-020-rack-telemetry");
+        with.features
+            .insert("quic".into(), vec!["dep:quinn".into()]);
+        let mut without = test_pkg("nv-stx-errors", json!({}), &[]);
+        without.dir = PathBuf::from("/r/crates/nv-stx-errors");
+        let mut plugin = test_pkg("nv-stx-cp-007-validator", json!({}), &[]);
+        plugin.dir = PathBuf::from("/r/plugins/cp-007-validator");
+        plugin.features.insert("x".into(), vec![]);
+        for p in [with, without, plugin] {
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        assert_eq!(
+            ws.feature_packages(),
+            vec!["nv-stx-cp-020-rack-telemetry".to_owned()]
+        );
     }
 }
