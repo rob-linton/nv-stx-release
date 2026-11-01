@@ -963,6 +963,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-25 | ID kind codes, prefixes and the scoped-capability type name | (b); SEAM-02 §3.2 has recorded the range and the prefixes, including `sk` (OD-DM-20), and SEAM-04 … | M0 with SEAM-02, SEAM-04, SEAM-17 | open |
 | OD-AUZ-26 | Whether bucket creation gives the creator a data binding | (c) with default (a) for ordinary namespaces and (b) for Windows-mode namespaces, where the … | M0 | open |
 | OD-AUZ-27 | `KmsAdminAssertion` and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a): this seam owns it; roles `system.kms-admin` and `node.kms-officer` (node authority, so officers act while TiKV or CP-023 are down); signed with the minter's `svc` leaf (SEAM-13 §3.19.1 `authz-assertion`) | M0 with SEAM-22, SEAM-17, SEAM-13 | open |
+| OD-AUZ-28 | Guarding absence: binding a guard key with no record (SEAM-03 `GuardRead::Absent`) | (b): never bound absent; non-folder kinds exist by construction (mirrors at the current administrative generation, fenced two-step creation); a folder create or delete bumps the nearest explicit ancestor's guard or `BucketPolicy` | M0 with SEAM-03 | open |
 
 ### SEAM-15 KEY: KeyProvider and nv-stx-kms client
 
