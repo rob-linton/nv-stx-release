@@ -75,7 +75,7 @@ impl TimeQuality {
     }
 
     /// The quality for a wire code; `None` for 0 and every unassigned code.
-    // SEAM-06 INV-LK-42: an unknown value is refused, never defaulted.
+    // SEAM-06 INV-LK-51: an unknown value is refused, never defaulted.
     pub const fn from_code(c: u8) -> Option<Self> {
         match c {
             1 => Some(Self::Qualified),
@@ -120,6 +120,7 @@ impl Cbe for TimeEvidenceId {
         w.u64(self.get());
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        // SEAM-06 INV-LK-51: a zero evidence id is refused, never defaulted
         Self::new(r.u64()?).ok_or(DomainError::MalformedEncoding)
     }
 }
@@ -226,7 +227,7 @@ impl Cbe for QualifiedNow {
         self.evidence.encode(w);
         self.node.encode(w);
     }
-    // SEAM-06 INV-LK-42: every rule is re-checked on decode; a malformed value is refused, never clamped.
+    // SEAM-06 INV-LK-51: every rule is re-checked on decode; a malformed value is refused, never clamped.
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
         let lower = UnixMillis::decode(r)?;
         let upper = UnixMillis::decode(r)?;

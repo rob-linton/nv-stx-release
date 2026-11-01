@@ -13,4 +13,4 @@ pub use time::{
 };
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-06-locking-fencing.md`).
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.3";
