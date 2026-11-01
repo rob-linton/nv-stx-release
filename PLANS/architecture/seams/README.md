@@ -536,7 +536,7 @@ Source: [SEAM-01 §12](SEAM-01-workspace-crates.md#12-open-decisions). Skill: `n
 | OD-WS-06 | May `nv-stx-plugin-sdk` depend on internal crates (`nv-stx-types`, `nv-stx-errors`) | Closed (1 Nov 2026, WP-M0-02): (a); the SDK depends only on `-rt`/`-macros`, enforced by `check-layers` | M0 | closed |
 | OD-WS-07 | Panic strategy | Closed (1 Nov 2026, WP-M0-02): (a); `nv-stx-runtime` panic policy implemented, CT-WS-22 passing | M0 | closed |
 | OD-WS-08 | Crate homes for SEAM-24/25/26 contracts | Closed (1 Nov 2026, WP-M0-02): §3.1 names `nv-stx-backup`, `nv-stx-billing`, `nv-stx-platform` | M0 | closed |
-| OD-WS-09 | Production platform of `nv-stx-console` and `nv-stx-verifier` | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console … | M0 (SEAM-19, SEAM-23) | open |
+| OD-WS-09 | Production platform of `nv-stx-console` and `nv-stx-verifier` | Closed (1 Nov 2026, WP-M0-02, SEAM-01 0.11): console x86_64 Linux on `mgmt-host` by operator decision D29 (4), against the default; verifier aarch64 at the default; PDK workstation targets … | M0 (SEAM-19, SEAM-23) | closed in draft |
 | OD-WS-10 | Evidence storage, given "keep raw benchmark inputs, software versions and results in the repository" (MVP §18 L1366) | Closed in draft (1 Nov 2026, WP-M0-03, SEAM-01 0.7): (c), files over 1 MiB under `evidence/**/lfs/` in Git LFS, enforced by `evidence validate` (INV-WS-39) | DEV-0 | closed in draft |
 | OD-WS-11 | Async runtime | Closed (1 Nov 2026, WP-M0-02): (b); L0-L1 runtime-agnostic (enforced by `check-layers`, CT-WS-24) | M0 | closed |
 | OD-WS-12 | Code generation mechanism | Closed (1 Nov 2026, WP-M0-02): (a); `cargo xtask codegen [--check]` (CT-WS-13) | M0 | closed |

@@ -16,4 +16,13 @@ disallowed-methods = [
   { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "SEAM-01 INV-WS-52: use ServerConfig::builder_with_provider(aws-lc-rs)" },
   { path = "rustls::client::WebPkiServerVerifier::builder", reason = "SEAM-01 INV-WS-52: use WebPkiServerVerifier::builder_with_provider(aws-lc-rs)" },
   { path = "rustls::server::WebPkiClientVerifier::builder", reason = "SEAM-01 INV-WS-52: use WebPkiClientVerifier::builder_with_provider(aws-lc-rs)" },
+  # SEAM-01 0.11 INV-WS-53: nv-stx TLS never trusts the OS certificate store and never disables verification (it trusts
+  # its own CAs, SEAM-13). web-transport-quinn 0.13.2 and quinn 0.11.12 (quinn-proto 0.11.19) pins. The quinn pair exists
+  # only with quinn's `platform-verifier` feature, hence allow-invalid. `impl Default for web_transport_quinn::Client`
+  # (it calls with_system_roots) is a trait-impl method clippy cannot name; check-deps bans it (banned-calls).
+  { path = "web_transport_quinn::ClientBuilder::with_system_roots", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store; use with_server_certificates or with_server_certificate_hashes with nv-stx roots" },
+  { path = "web_transport_quinn::ClientBuilder::dangerous", reason = "SEAM-01 INV-WS-53: leads to disabled certificate verification" },
+  { path = "web_transport_quinn::DangerousClientBuilder::with_no_certificate_verification", reason = "SEAM-01 INV-WS-53: disables certificate verification" },
+  { path = "quinn::ClientConfig::with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store; build the rustls config with builder_with_provider(aws-lc-rs) and nv-stx roots", allow-invalid = true },
+  { path = "quinn::ClientConfig::try_with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store; build the rustls config with builder_with_provider(aws-lc-rs) and nv-stx roots", allow-invalid = true },
 ]
