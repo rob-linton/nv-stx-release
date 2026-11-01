@@ -85,6 +85,13 @@ crates = [
   # never a normal dependency:
   "tracing-subscriber", "tracing-log", "sharded-slab", "thread_local", "matchers", "nu-ansi-term", "valuable",
   "loom", "generator", "scoped-tls",
+  # Deterministic CBOR and COSE_Sign1 (CBOR/COSE qualification; approved by nv-stx as option A in the SEAM-01 review
+  # of #80): behind the first-party strict layer nvstx-dcbor-v1, to live in a new pure L1 crate (working name
+  # nv-stx-dcbor), the only first-party user of ciborium/coset (qualification:
+  # PLANS/implementation/notes/WP-M0-17-cbor-cose-qualification.md). Pinned in [workspace.dependencies]; unused until
+  # the adoption PR. COSE crypto through aws-lc-rs (coset is crypto-free). crunchy is a spirv-only dependency of half
+  # (lockfile-only on our targets)
+  "ciborium", "ciborium-io", "ciborium-ll", "coset", "half", "crunchy",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -123,7 +130,9 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           # jni and generator are other-OS / cfg(loom) lockfile entries. WP-M0-09 task 1 part B3b's loom
           # dev-dependency builds generator (cfg(nightly); assembly only on powerpc64) and valuable (atomic cfg flags).
           "generator", "icu_normalizer_data", "icu_properties_data", "jni", "jni-macros", "libm", "portable-atomic",
-          "quinn", "quinn-udp", "valuable"]
+          "quinn", "quinn-udp", "valuable",
+          # CBOR/COSE qualification (#80): crunchy's build.rs (lockfile-only, spirv target of half)
+          "crunchy"]
 
 [proc-macros]
 crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",

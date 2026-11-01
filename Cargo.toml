@@ -166,6 +166,13 @@ ruzstd        = { version = "=0.9.1", default-features = false, features = ["std
 # serde_json::Value), and for tools. Library class since WP-M0-08 task 2 (dependency-policy.toml).
 serde       = { version = "1.0.229", features = ["derive"] }
 serde_json  = "1.0.154"
+# Deterministic CBOR + COSE_Sign1 (option A, approved in nv-stx's SEAM-01 review of #80), behind the first-party strict
+# layer nvstx-dcbor-v1 in a new pure L1 crate, the only first-party user of ciborium/coset
+# (PLANS/implementation/notes/WP-M0-17-cbor-cose-qualification.md §7). Unused until the adoption PR, so Cargo.lock does
+# not change. ciborium 0.2.2 (2024-01-24) and coset 0.4.2 (2026-03-02), both
+# Apache-2.0 and past the 14-day quarantine; COSE signatures through aws-lc-rs fixed-length ECDSA (RFC 9053 §2.1).
+ciborium    = { version = "=0.2.2", default-features = false, features = ["std"] }
+coset       = { version = "=0.4.2", default-features = false, features = ["std"] }
 # tool-only (xtask, never shipped; SEAM-01 §3.3 T row)
 anyhow      = "1.0.104"
 regex       = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
