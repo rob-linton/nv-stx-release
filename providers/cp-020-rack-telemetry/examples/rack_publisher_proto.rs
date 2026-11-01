@@ -50,7 +50,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const PERIOD_NS: u64 = 33_333_333; // [ARCH] 30 Hz period (SEAM-18 §3.17)
 const SECONDS_CAP: u64 = 300;
-const PRODUCERS_CAP: u64 = 16;
+const PRODUCERS_CAP: u64 = 64; // WP-M0-14 task 4 (P-40) steps 1, 4, 16, 64
 const SHARD_ID: [u8; 16] = [0x5a; 16];
 const GENERATION: u64 = 7;
 const TOPOLOGY_REVISION: u64 = 3;
@@ -184,7 +184,7 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
     let mut workers = Vec::new();
     for i in 0..producers {
         let (shards, stop) = (Arc::clone(&shards), Arc::clone(&stop));
-        workers.push(std::thread::spawn(move || {
+        workers.push(named(&format!("tel-prod-{i}"), move || {
             let idx = usize::try_from(i).unwrap_or(0);
             while !stop.load(Ordering::Relaxed) {
                 // SEAM-18 INV-TEL-31: one Relaxed fetch_add on the producer's own shard per synthetic I/O; no lock,
@@ -194,7 +194,7 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
                 }
                 std::thread::sleep(Duration::from_micros(100));
             }
-        }));
+        })?);
     }
     // the planted slow source: a snapshot of the shards refreshed once per second
     let snapshot = Arc::new(AtomicU64::new(0));
@@ -204,7 +204,7 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
             Arc::clone(&snapshot),
             Arc::clone(&stop),
         );
-        workers.push(std::thread::spawn(move || {
+        workers.push(named("tel-slowsrc", move || {
             while !stop.load(Ordering::Relaxed) {
                 let sum = shards
                     .iter()
@@ -212,7 +212,7 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
                 snapshot.store(sum, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_secs(1));
             }
-        }));
+        })?);
     }
 
     // sockets
@@ -237,7 +237,9 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
     let collector = {
         let (acc, drop_s) = (Arc::clone(&accepted_sections), Arc::clone(&dropped_scope));
         let to = publisher_path.clone();
-        std::thread::spawn(move || collector_loop(&collector_sock, &to, &acc, &drop_s))
+        named("tel-collector", move || {
+            collector_loop(&collector_sock, &to, &acc, &drop_s);
+        })?
     };
 
     // 2. sampler
@@ -248,16 +250,20 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
             Arc::clone(&stop),
         );
         let to = collector_path.clone();
-        std::thread::spawn(move || {
+        named("tel-sampler", move || {
             sampler_loop(&shards, &snapshot, slow_source, seconds, &to, &stop)
-        })
+        })?
     };
 
-    // 4. publisher + subscriber
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let wire = rt.block_on(publish_and_subscribe(publisher_sock, seconds));
+    // 4. publisher + subscriber on their own named thread, so their CPU is attributable (P-40). The runtime is
+    // built inside it, so the publisher's non-Send state never crosses threads.
+    let wire_thread = named("tel-wire", move || -> Result<WireStats, Error> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(publish_and_subscribe(publisher_sock, seconds))
+    })?;
+    let wire = wire_thread.join().map_err(|_| unhealthy("wire-thread"))?;
     stop.store(true, Ordering::Relaxed);
     let stats = sampler.join().map_err(|_| unhealthy("sampler-thread"))??;
     collector
@@ -274,6 +280,17 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
         &dropped_scope,
         slow_source,
     )
+}
+
+/// Spawns a thread with a name (`tel-*`) so per-stage CPU can be read from `/proc/<pid>/task/*/comm` (P-40).
+fn named<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<std::thread::JoinHandle<T>, Error> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .map_err(|e| unhealthy(&format!("thread-spawn:{e}")))
 }
 
 fn read_source(shards: &[Shard], snapshot: &AtomicU64, slow: bool) -> u64 {
