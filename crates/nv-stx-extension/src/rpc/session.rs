@@ -24,20 +24,23 @@ use super::frame::{
 };
 use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
 use super::proto::{self, has_unknown_critical};
+use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
 pub const DEFAULT_MAX_CONTROL_BODY: u32 = 64 * 1024;
 /// Deadline for the worker's `HELLO` (§3.12.3 step 1).
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
 
-/// A message-oriented, connected socket: one frame per message.
+/// A message-oriented, connected socket: one frame per message, with the sender's kernel-attached credentials.
 pub trait Transport {
     /// Sends one message.
     fn send_msg(&self, msg: &[u8]) -> io::Result<()>;
-    /// Receives one message into `buf`; `Ok(0)` is end of file.
-    fn recv_msg(&self, buf: &mut [u8]) -> io::Result<usize>;
+    /// Receives one message into `buf` with the sender's credentials; `Ok((0, _))` is end of file.
+    fn recv_msg(&self, buf: &mut [u8]) -> io::Result<(usize, Option<PeerCreds>)>;
     /// Bounds the next receive (`None`: block).
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()>;
+    /// Makes the kernel attach the sender's credentials to every received message (`SO_PASSCRED`).
+    fn enable_passcred(&self) -> io::Result<()>;
 }
 
 impl Transport for UnixDatagram {
@@ -50,12 +53,16 @@ impl Transport for UnixDatagram {
         }
     }
 
-    fn recv_msg(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.recv(buf)
+    fn recv_msg(&self, buf: &mut [u8]) -> io::Result<(usize, Option<PeerCreds>)> {
+        recv_with_creds(self, buf)
     }
 
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(d)
+    }
+
+    fn enable_passcred(&self) -> io::Result<()> {
+        enable_passcred(self)
     }
 }
 
@@ -90,6 +97,7 @@ pub struct BrokerSession<T: Transport> {
     buf: Vec<u8>,
     next_stream: u64,
     closed: bool,
+    peer: ExpectedPeer,
 }
 
 enum Recv {
@@ -99,12 +107,18 @@ enum Recv {
 }
 
 impl<T: Transport> BrokerSession<T> {
-    /// Sends `LAUNCH`, reads `HELLO` within `hello_deadline`, negotiates and sends `HELLO_ACK`.
+    /// Sends `LAUNCH`, reads `HELLO` within `hello_deadline`, negotiates and sends `HELLO_ACK`. Every worker
+    /// message, `HELLO` first, must carry the kernel-attached credentials of `peer`: the pid `clone3` returned
+    /// and the slot uid (SEAM-16 §3.12.1 check 2). There is no unchecked path. An in-process test worker passes
+    /// `ExpectedPeer::this_process()`.
     pub fn start(
         t: T,
         offer: &BrokerOffer,
         hello_deadline: Duration,
+        peer: &ExpectedPeer,
     ) -> Result<BrokerSession<T>, StartFailure> {
+        t.enable_passcred()
+            .map_err(|e| StartFailure::Io(e.kind()))?;
         let mut s = BrokerSession {
             t,
             agreed: Agreed {
@@ -115,6 +129,7 @@ impl<T: Transport> BrokerSession<T> {
             buf: vec![0u8; HEADER_LEN + DEFAULT_MAX_CONTROL_BODY as usize + 1],
             next_stream: 1,
             closed: false,
+            peer: *peer,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -129,6 +144,9 @@ impl<T: Transport> BrokerSession<T> {
             Ok(Recv::Eof) => return Err(StartFailure::Io(io::ErrorKind::UnexpectedEof)),
             Err(SessionFault::Io(k)) => return Err(StartFailure::Io(k)),
             Err(SessionFault::Protocol(why)) => return Err(StartFailure::Protocol(why)),
+            Err(SessionFault::Peer) => {
+                return Err(StartFailure::Refused(HelloRefusal::PeerMismatch));
+            }
         };
         if h.frame_type != FrameType::Hello {
             return Err(StartFailure::Protocol(
@@ -216,6 +234,10 @@ impl<T: Transport> BrokerSession<T> {
                     self.cancel(stream);
                     self.closed = true;
                     return Err(ExtError::HookTimeout);
+                }
+                Err(SessionFault::Peer) => {
+                    self.closed = true;
+                    return Err(ExtError::WorkerUnauthenticated);
                 }
                 Ok(Recv::Eof) | Err(_) => {
                     self.closed = true;
@@ -317,8 +339,14 @@ impl<T: Transport> BrokerSession<T> {
             .set_recv_timeout(Some((until - now).max(Duration::from_millis(1))))
             .map_err(|e| SessionFault::Io(e.kind()))?;
         let n = match self.t.recv_msg(&mut self.buf) {
-            Ok(0) => return Ok(Recv::Eof),
-            Ok(n) => n,
+            Ok((0, _)) => return Ok(Recv::Eof),
+            // SEAM-16 INV-EXT-59: every message must come from the launched worker, by kernel-attached
+            // credentials; a message from any other holder of the socket ends the session.
+            Ok((_, creds)) if !self.peer.matches(creds) => {
+                self.session_error("EXT_WORKER_UNAUTHENTICATED", "unexpected sender");
+                return Err(SessionFault::Peer);
+            }
+            Ok((n, _)) => n,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -402,6 +430,8 @@ impl<T: Transport> BrokerSession<T> {
 enum SessionFault {
     Io(io::ErrorKind),
     Protocol(&'static str),
+    /// A message whose credentials are not the expected peer's.
+    Peer,
 }
 
 /// Whether the worker may send this type (SEAM-16 §3.12.2 direction column).

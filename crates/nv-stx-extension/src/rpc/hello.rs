@@ -64,6 +64,8 @@ pub enum HelloRefusal {
     DigestMismatch,
     /// Nonce does not match the spawn.
     NonceMismatch,
+    /// The kernel-attached credentials of `HELLO` are not the spawned worker's (pid from `clone3`, slot uid).
+    PeerMismatch,
 }
 
 impl HelloRefusal {
@@ -74,9 +76,9 @@ impl HelloRefusal {
             HelloRefusal::NoCommonVersion
             | HelloRefusal::UnknownRequiredFeature
             | HelloRefusal::MissingRequiredFeature => ExtError::RpcVersionUnsupported,
-            HelloRefusal::DigestMismatch | HelloRefusal::NonceMismatch => {
-                ExtError::WorkerUnauthenticated
-            }
+            HelloRefusal::DigestMismatch
+            | HelloRefusal::NonceMismatch
+            | HelloRefusal::PeerMismatch => ExtError::WorkerUnauthenticated,
         }
     }
 }

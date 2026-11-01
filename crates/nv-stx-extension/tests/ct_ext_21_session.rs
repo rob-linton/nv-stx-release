@@ -1,8 +1,11 @@
 //! CT-EXT-21 (unit half, session layer): broker `BrokerSession` and the SDK worker loop over a real
 //! `SOCK_SEQPACKET` socket pair (SEAM-16 0.3 §3.12.1-§3.12.3), with the `rust-multi-hook` template's hooks as the
-//! worker. Every refusal is paired with the normal sequence succeeding.
+//! worker. Every refusal is paired with the normal sequence succeeding. The session checks the kernel-attached
+//! credentials of every worker message: the in-process worker threads are expected as `this_process()`, and
+//! `hello_from_unexpected_peer_is_refused` shows the check refuses another pid.
 //!
-//! Not proven here: spawn, fd 3 adoption, sandboxing and the `SCM_CREDENTIALS` peer check (WP-M0-15 slice 3, then the
+//! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
+//! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
@@ -14,6 +17,7 @@ use std::time::Duration;
 use nv_stx_extension::rpc::hello::{BrokerOffer, HelloRefusal};
 use nv_stx_extension::rpc::proto as bp;
 use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
+use nv_stx_extension::sandbox::peer::ExpectedPeer;
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
 use nv_stx_plugin_sdk::prelude::*;
@@ -177,7 +181,8 @@ fn ct_ext_21_session_end_to_end() {
             &cfg(),
         )
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     assert_eq!(s.agreed().rpc_version, 1);
     // SEAM-16 INV-EXT-18: the same worker denies the request without dataset-id ...
     assert_eq!(
@@ -228,7 +233,7 @@ fn ct_ext_21_launch_nonce_and_digest_mismatch() {
             },
             expect_session_error,
         );
-        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE)
+        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process())
             .err()
             .unwrap();
         assert_eq!(err, StartFailure::Refused(want), "{case}");
@@ -238,7 +243,9 @@ fn ct_ext_21_launch_nonce_and_digest_mismatch() {
     // paired positive: the echoing fake is accepted
     let (b, w) = pair();
     let fake = fake_worker(w, good_hello, consume_ack);
-    assert!(BrokerSession::start(b, &offer(), HELLO_DEADLINE).is_ok());
+    assert!(
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).is_ok()
+    );
     fake.join().unwrap();
 }
 
@@ -260,7 +267,8 @@ fn ext_worker_crash_is_fail_closed() {
         .unwrap();
         let _ = read(s).unwrap();
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Ok(GateOutcome::Continue)
@@ -284,7 +292,8 @@ fn ext_hook_timeout_is_fail_closed() {
             &cfg(),
         )
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     // paired positive: a fast hook meets its deadline
     assert_eq!(
         s.invoke(
@@ -358,7 +367,8 @@ fn unspecified_decision_is_indeterminate() {
         ))
         .unwrap();
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     let mut go = || s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2));
     assert_eq!(
         go(),
@@ -424,7 +434,8 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
     for (case, hello) in bad_hellos {
         let (b, w) = pair();
         let fake = fake_worker(w, hello, expect_session_error);
-        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE).err();
+        let err =
+            BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).err();
         assert!(
             matches!(err, Some(StartFailure::Protocol(_))),
             "{case}: {err:?}"
@@ -447,7 +458,8 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
         .unwrap();
         expect_session_error(s);
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Err(ExtError::WorkerCrashed)
@@ -590,11 +602,33 @@ fn worker_ping_is_answered_during_an_invocation() {
         ))
         .unwrap();
     });
-    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE).unwrap();
+    let mut s =
+        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
     // the PING does not end the invocation: the result that follows it is still delivered
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Ok(GateOutcome::Continue)
     );
+    fake.join().unwrap();
+}
+
+#[test]
+fn hello_from_unexpected_peer_is_refused() {
+    // the worker thread sends with this process's credentials, but the broker expects another pid
+    let (b, w) = pair();
+    let fake = fake_worker(w, good_hello, expect_session_error);
+    let me = ExpectedPeer::this_process();
+    let other = ExpectedPeer {
+        pid: me.pid + 1,
+        ..me
+    };
+    let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &other).err();
+    assert_eq!(err, Some(StartFailure::Refused(HelloRefusal::PeerMismatch)));
+    assert_eq!(err.unwrap().ext_error(), ExtError::WorkerUnauthenticated);
+    fake.join().unwrap();
+    // paired positive: the same worker is accepted by a broker expecting this process
+    let (b, w) = pair();
+    let fake = fake_worker(w, good_hello, consume_ack);
+    assert!(BrokerSession::start(b, &offer(), HELLO_DEADLINE, &me).is_ok());
     fake.join().unwrap();
 }

@@ -13,6 +13,10 @@ full = ["gate"]
 [dependencies]
 nv-stx-extension-api = { workspace = true }
 prost = { workspace = true }
+# Worker sandbox (SEAM-16 §3.21): raw syscalls only in the allowlisted `sandbox::spawn` module (libc), safe wrappers
+# for SO_PASSCRED/SCM_CREDENTIALS, pidfd, waitid, rlimits and prctl (rustix; no new crate).
+libc = { workspace = true }
+rustix = { workspace = true, features = ["net", "process", "thread", "event", "stdio"] }
 
 # Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair
 # safely). Dev edges are outside the layering rules, and nothing here reaches a release graph.

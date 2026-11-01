@@ -1,0 +1,533 @@
+//! Qualification of the slice-3 controls, run unprivileged on the build host (SEAM-16 0.3 §3.21; design note §3.2
+//! rows "seccomp", "Landlock ABI v1", "rlimits", "fd hygiene", "NO_NEW_PRIVS", "Peer identity" and T2-20). Every
+//! negative case is paired with a positive case. The child runs a probe after every control and before exec, so
+//! the loader and the test harness add no noise. Exec itself, the empty environment and the peer check are proven
+//! by `exec_runs_worker_and_peer_check`.
+
+use std::ffi::{CStr, CString};
+use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use rustix::fs::{Mode, OFlags};
+use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+use super::*;
+use crate::sandbox::peer::{ExpectedPeer, enable_passcred, recv_with_creds};
+use crate::sandbox::plan::{IMPLEMENTED, PathRule, Rlimits, WorkerPaths};
+use crate::sandbox::policy::{DEFAULT_LIMITS, SandboxPolicy};
+use crate::sandbox::{landlock, seccomp};
+
+static PKG: OnceLock<PathBuf> = OnceLock::new();
+static PKG_FILE: OnceLock<CString> = OnceLock::new();
+static PKG_NEW: OnceLock<CString> = OnceLock::new();
+static SCRATCH_NEW: OnceLock<CString> = OnceLock::new();
+static LEAKED: AtomicI32 = AtomicI32::new(-1);
+
+/// One fixed tree, `<tmp>/nvstx-sbx`, reused by every run and by the child processes the tests start, so no
+/// per-process directory is left behind. It is created idempotently and never removed (tests run concurrently), and
+/// the only file a run creates (`scratch/new`) is deleted by the probe that creates it.
+fn dirs() -> &'static PathBuf {
+    PKG.get_or_init(|| {
+        let base = std::env::temp_dir().join("nvstx-sbx");
+        let pkg = base.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(base.join("scratch")).unwrap();
+        if !pkg.join("file").exists() {
+            std::fs::write(pkg.join("file"), b"package").unwrap();
+        }
+        let c = |p: PathBuf| CString::new(p.into_os_string().into_encoded_bytes()).unwrap();
+        PKG_FILE.set(c(pkg.join("file"))).unwrap();
+        PKG_NEW.set(c(pkg.join("new"))).unwrap();
+        SCRATCH_NEW
+            .set(c(base.join("scratch").join("new")))
+            .unwrap();
+        base
+    })
+}
+
+fn sandbox_rules() -> Vec<PathRule> {
+    let base = dirs();
+    vec![
+        PathRule {
+            path: base.join("pkg"),
+            access: landlock::access(crate::sandbox::policy::LandlockRule::PackageReadExecute),
+        },
+        PathRule {
+            path: base.join("scratch"),
+            access: landlock::access(crate::sandbox::policy::LandlockRule::ScratchReadWrite),
+        },
+    ]
+}
+
+/// A plan with only implemented controls (test-only; release code cannot build one). Its seccomp program has the
+/// production kill list and clone rules over a default-ALLOW, so the kill list is qualified on its own.
+fn plan(controls: &[Control], probe: Option<fn() -> i32>) -> SpawnPlan {
+    let mut sc = SandboxPolicy::for_worker(DEFAULT_LIMITS).seccomp;
+    sc.default_kill_process = false;
+    SpawnPlan {
+        controls: controls.iter().copied().collect(),
+        clone_flags: libc::CLONE_PIDFD as u64,
+        seccomp: seccomp::compile(&sc).unwrap(),
+        landlock: sandbox_rules(),
+        rlimits: Rlimits {
+            nofile: 64,
+            memlock: 0,
+            core: 0,
+        },
+        argv: vec![CString::new("worker").unwrap()],
+        probe,
+        fault: None,
+    }
+}
+
+fn exe() -> OwnedFd {
+    OwnedFd::from(File::open(std::env::current_exe().unwrap()).unwrap())
+}
+
+fn pair() -> (UnixDatagram, OwnedFd) {
+    let (a, b) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    (UnixDatagram::from(a), b)
+}
+
+fn run(p: &SpawnPlan) -> WorkerExit {
+    let (_broker, w) = pair();
+    let child = spawn(p, &exe(), w).unwrap();
+    child.wait().unwrap()
+}
+
+/// One raw syscall with integer arguments only (pointer arguments are 0); returns the result and errno.
+fn probe_syscall(nr: c_long, a0: c_long, a1: c_long) -> (c_long, i32) {
+    // SAFETY: ownership: no resource is passed or taken; the syscalls probed here either take integer arguments
+    // or get null pointers, which the kernel rejects with EFAULT (or seccomp kills first). bounds: no memory is
+    // passed. aliasing: none. lifetime: n/a.
+    let r = unsafe { libc::syscall(nr, a0, a1, 0, 0, 0) };
+    (r, errno())
+}
+
+macro_rules! killed_probe {
+    ($name:ident, $nr:expr, $a0:expr) => {
+        fn $name() -> i32 {
+            probe_syscall($nr, $a0, 0);
+            0 // reached only if the filter let the syscall through
+        }
+    };
+}
+
+killed_probe!(p_ptrace, libc::SYS_ptrace, 0);
+killed_probe!(p_mount, libc::SYS_mount, 0);
+killed_probe!(p_bpf, libc::SYS_bpf, 0);
+killed_probe!(p_keyctl, libc::SYS_keyctl, 0);
+killed_probe!(p_setns, libc::SYS_setns, -1);
+killed_probe!(p_io_uring, libc::SYS_io_uring_setup, 0);
+killed_probe!(
+    p_unshare_user,
+    libc::SYS_unshare,
+    libc::CLONE_NEWUSER as c_long
+);
+killed_probe!(p_clone_newns, libc::SYS_clone, libc::CLONE_NEWNS as c_long);
+
+fn p_ok() -> i32 {
+    // a permitted syscall, then a clean exit (exit_group): both pass the filter
+    i32::from(rustix::process::getpid().as_raw_nonzero().get() <= 0)
+}
+
+fn p_clone3_enosys() -> i32 {
+    let (r, e) = probe_syscall(libc::SYS_clone3, 0, 0);
+    i32::from(!(r == -1 && e == libc::ENOSYS))
+}
+
+fn open_errno(path: &CStr, flags: OFlags) -> i32 {
+    match rustix::fs::open(path, flags | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+        Ok(_) => 0,
+        Err(e) => e.raw_os_error(),
+    }
+}
+
+fn p_landlock() -> i32 {
+    let (Some(file), Some(new), Some(scratch)) = (PKG_FILE.get(), PKG_NEW.get(), SCRATCH_NEW.get())
+    else {
+        return 100;
+    };
+    let mut bad = 0;
+    // denied: outside the rule set, and writing into the read-only package
+    if open_errno(c"/etc/hostname", OFlags::RDONLY) != libc::EACCES {
+        bad |= 1;
+    }
+    if open_errno(new, OFlags::CREATE | OFlags::WRONLY) != libc::EACCES {
+        bad |= 2;
+    }
+    // allowed: reading the package and writing scratch
+    if open_errno(file, OFlags::RDONLY) != 0 {
+        bad |= 4;
+    }
+    if open_errno(scratch, OFlags::CREATE | OFlags::WRONLY) != 0 {
+        bad |= 8;
+    }
+    // per-run cleanup of the one file this probe creates (REMOVE_FILE is granted beneath scratch)
+    if rustix::fs::unlink(scratch.as_c_str()).is_err() {
+        bad |= 16;
+    }
+    bad
+}
+
+fn p_limits_and_fds() -> i32 {
+    let mut bad = 0;
+    let lim = |r| rustix::process::getrlimit(r);
+    let n = lim(Resource::Nofile);
+    if (n.current, n.maximum) != (Some(64), Some(64)) {
+        bad |= 1;
+    }
+    if lim(Resource::Memlock).current != Some(0) || lim(Resource::Core).current != Some(0) {
+        bad |= 2;
+    }
+    // the post-exec table: /dev/null on 0-2, the socket on 3, nothing else
+    for fd in 0..=3 {
+        if probe_syscall(libc::SYS_fcntl, fd, libc::F_GETFD as c_long).0 < 0 {
+            bad |= 4;
+        }
+    }
+    for fd in 4..1024 {
+        let (r, e) = probe_syscall(libc::SYS_fcntl, fd, libc::F_GETFD as c_long);
+        if r >= 0 || e != libc::EBADF {
+            bad |= 8;
+        }
+    }
+    let leaked = LEAKED.load(Ordering::Relaxed);
+    if !(4..1024).contains(&leaked) {
+        bad |= 16; // the leak fixture must be in the checked range
+    }
+    // the 65th fd fails: dup until EMFILE, the highest fd is 63
+    let mut highest = -1;
+    loop {
+        let (r, e) = probe_syscall(libc::SYS_dup, 0, 0);
+        if r < 0 {
+            if e != libc::EMFILE {
+                bad |= 32;
+            }
+            break;
+        }
+        highest = r;
+    }
+    if highest != 63 {
+        bad |= 64;
+    }
+    bad
+}
+
+fn p_nnp() -> i32 {
+    i32::from(!matches!(rustix::thread::no_new_privs(), Ok(true)))
+}
+
+fn p_sleep() -> i32 {
+    let _ = rustix::thread::nanosleep(&rustix::thread::Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    });
+    0
+}
+
+#[test]
+fn seccomp_kill_list_runtime() {
+    type Probe = fn() -> i32;
+    let killed: [(&str, Probe); 8] = [
+        ("ptrace", p_ptrace),
+        ("mount", p_mount),
+        ("bpf", p_bpf),
+        ("keyctl", p_keyctl),
+        ("setns", p_setns),
+        ("io_uring_setup", p_io_uring),
+        ("unshare(CLONE_NEWUSER)", p_unshare_user),
+        ("clone(CLONE_NEWNS)", p_clone_newns),
+    ];
+    for (name, probe) in killed {
+        assert_eq!(
+            run(&plan(&IMPLEMENTED, Some(probe))),
+            WorkerExit::Signaled(libc::SIGSYS),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        run(&plan(&IMPLEMENTED, Some(p_clone3_enosys))),
+        WorkerExit::Exited(0),
+        "clone3 gets ENOSYS"
+    );
+    // paired positive: the same confinement lets permitted syscalls run
+    assert_eq!(run(&plan(&IMPLEMENTED, Some(p_ok))), WorkerExit::Exited(0));
+}
+
+#[test]
+fn landlock_denies_outside_paths() {
+    // 0 = every denied case was denied and every allowed case allowed
+    assert_eq!(
+        run(&plan(&IMPLEMENTED, Some(p_landlock))),
+        WorkerExit::Exited(0)
+    );
+    // falsification: without the Landlock control the same probe sees the outside paths
+    let open = plan(
+        &[
+            Control::Rlimits,
+            Control::NoNewPrivs,
+            Control::FdHygiene,
+            Control::ParentDeath,
+        ],
+        Some(p_landlock),
+    );
+    let falsified = run(&open);
+    // the unconfined probe really created pkg/new: remove it, so the shared tree keeps only pkg/file
+    let _ = std::fs::remove_file(dirs().join("pkg").join("new"));
+    assert_ne!(falsified, WorkerExit::Exited(0));
+}
+
+#[test]
+fn rlimits_and_fd_hygiene() {
+    // a non-CLOEXEC fd in the parent must not reach the worker
+    // fd 200 or higher, so it is inside the checked range, with CLOEXEC cleared
+    let leak = rustix::io::fcntl_dupfd_cloexec(std::io::stdin().as_fd(), 200).unwrap();
+    rustix::io::fcntl_setfd(&leak, rustix::io::FdFlags::empty()).unwrap();
+    LEAKED.store(leak.as_raw_fd(), Ordering::Relaxed);
+    let r = run(&plan(&IMPLEMENTED, Some(p_limits_and_fds)));
+    drop(leak);
+    assert_eq!(r, WorkerExit::Exited(0));
+}
+
+#[test]
+fn no_new_privs_set() {
+    assert_eq!(run(&plan(&IMPLEMENTED, Some(p_nnp))), WorkerExit::Exited(0));
+}
+
+const SPAWNER_TEST: &str = "sandbox::spawn::tests::pdeath_spawner";
+
+/// Runs as a real test (doing nothing) and, started by `pdeathsig_kills_orphan`, as a broker stand-in: it spawns a
+/// worker that sleeps 10 s, prints its pid, waits for one line on stdin, then exits with the worker still asleep.
+#[test]
+fn pdeath_spawner() {
+    let args: Vec<String> = std::env::args().collect();
+    if !(args.iter().any(|a| a == "--exact") && args.iter().any(|a| a == SPAWNER_TEST)) {
+        return;
+    }
+    let (_b, w) = pair();
+    let child = spawn(&plan(&IMPLEMENTED, Some(p_sleep)), &exe(), w).unwrap();
+    // the parent test reads this line from the spawner's stdout pipe
+    let line = format!("worker-pid={}\n", child.pid());
+    std::io::Write::write_all(&mut std::io::stdout(), line.as_bytes()).unwrap();
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+}
+
+/// Whether the process behind `pidfd` ends within `ms` milliseconds.
+fn ends_within(pidfd: &OwnedFd, ms: i32) -> bool {
+    let mut fds = [rustix::event::PollFd::new(
+        pidfd,
+        rustix::event::PollFlags::IN,
+    )];
+    let t = rustix::event::Timespec {
+        tv_sec: i64::from(ms / 1000),
+        tv_nsec: i64::from(ms % 1000) * 1_000_000,
+    };
+    matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0)
+}
+
+/// Starts the spawner process and returns it with a pidfd of its worker.
+fn start_spawner() -> (std::process::Child, Option<OwnedFd>) {
+    use std::io::BufRead;
+    let mut sp = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            SPAWNER_TEST,
+            "--test-threads=1",
+            "--nocapture",
+            "--quiet",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(sp.stdout.take().unwrap()).lines();
+    let pid = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|l| {
+            l.strip_prefix("worker-pid=")
+                .map(|p| p.parse::<i32>().unwrap())
+        })
+        .expect("the spawner reports its worker");
+    // keep reading the spawner's remaining output, so it never writes to a closed pipe
+    thread::spawn(move || lines.for_each(drop));
+    let pidfd = Pid::from_raw(pid)
+        .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok());
+    (sp, pidfd)
+}
+
+#[test]
+fn pdeathsig_kills_orphan() {
+    let (mut sp, pidfd) = start_spawner();
+    let fd = pidfd.expect("the worker exists while its broker lives");
+    // positive: while its broker stays alive, the worker stays alive
+    assert!(
+        !ends_within(&fd, 500),
+        "the worker died with its broker alive"
+    );
+    // release the broker stand-in: it exits, and its worker (asleep for 10 s) must end within 3 s
+    std::io::Write::write_all(sp.stdin.as_mut().unwrap(), b"go\n").unwrap();
+    assert!(sp.wait().unwrap().success());
+    assert!(ends_within(&fd, 3000), "the worker outlived its broker");
+}
+
+#[test]
+fn landlock_unavailable_is_fail_closed() {
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.fault = Some(Stage::Landlock);
+    let (_b, w) = pair();
+    assert_eq!(
+        spawn(&p, &exe(), w).err(),
+        Some(SpawnError::ControlFailed {
+            stage: Stage::Landlock,
+            errno: libc::ENOSYS
+        })
+    );
+    // paired positive: the same plan without the fault spawns
+    assert_eq!(run(&plan(&IMPLEMENTED, Some(p_ok))), WorkerExit::Exited(0));
+}
+
+#[test]
+fn required_seccomp_without_program_is_refused() {
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.seccomp.clear();
+    let (_b, w) = pair();
+    assert_eq!(
+        spawn(&p, &exe(), w).err(),
+        Some(SpawnError::ControlFailed {
+            stage: Stage::Seccomp,
+            errno: libc::EINVAL
+        })
+    );
+    // paired positive: with its program the same plan spawns
+    assert_eq!(run(&plan(&IMPLEMENTED, Some(p_ok))), WorkerExit::Exited(0));
+}
+
+#[test]
+fn spawn_always_keeps_a_pidfd() {
+    // a plan whose flags lack CLONE_PIDFD still yields a handle the broker can wait on
+    let mut p = plan(&IMPLEMENTED, Some(p_ok));
+    p.clone_flags = 0;
+    assert_eq!(run(&p), WorkerExit::Exited(0));
+}
+
+#[test]
+fn production_plan_is_refused() {
+    let base = dirs();
+    let paths = WorkerPaths {
+        package: base.join("pkg"),
+        libraries: vec![PathBuf::from("/usr/lib")],
+        scratch: base.join("scratch"),
+    };
+    let p =
+        SpawnPlan::from_policy(&SandboxPolicy::for_worker(DEFAULT_LIMITS), &paths, "w").unwrap();
+    let (_b, w) = pair();
+    assert_eq!(
+        spawn(&p, &exe(), w).err(),
+        Some(SpawnError::NotImplemented(vec![
+            Control::Namespaces,
+            Control::Mounts,
+            Control::UidMap,
+            Control::Cgroup
+        ]))
+    );
+    // paired positive: a plan of implemented controls spawns
+    assert_eq!(run(&plan(&IMPLEMENTED, Some(p_ok))), WorkerExit::Exited(0));
+}
+
+const CHILD_TEST: &str = "sandbox::spawn::tests::exec_child";
+
+/// Runs as a real test (doing nothing) and, exec'd by `exec_runs_worker_and_peer_check`, as the worker.
+#[test]
+fn exec_child() {
+    let args: Vec<String> = std::env::args().collect();
+    if !(args.iter().any(|a| a == "--exact") && args.iter().any(|a| a == CHILD_TEST)) {
+        return;
+    }
+    // after the real exec: fd 3 (not CLOEXEC) is open, fds 4 and 5 (CLOEXEC) are gone
+    let closed = |fd| {
+        let (r, e) = probe_syscall(libc::SYS_fcntl, fd, libc::F_GETFD as c_long);
+        r < 0 && e == libc::EBADF
+    };
+    let fds_ok = !closed(3) && closed(4) && closed(5);
+    let sock = adopt_fd3();
+    let msg: &[u8] = match (std::env::vars_os().next().is_none(), fds_ok) {
+        (true, true) => b"hello",
+        (false, _) => b"hello-with-environment",
+        (true, false) => b"hello-fds",
+    };
+    sock.send(msg).unwrap();
+}
+
+fn adopt_fd3() -> UnixDatagram {
+    // SAFETY: ownership: in the exec'd child, fd 3 is the worker end that `spawn` placed there, and nothing else
+    // in this process owns it. bounds: fd 3 is open (the spawner dup3'd it). aliasing: this is the only owner.
+    // lifetime: the socket closes it once at drop.
+    UnixDatagram::from(unsafe { OwnedFd::from_raw_fd(3) })
+}
+
+#[test]
+fn exec_runs_worker_and_peer_check() {
+    let (broker, w) = pair();
+    enable_passcred(&broker).unwrap();
+    // a child that never reports must fail the test, not hang it
+    broker
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let impostor = w.try_clone().unwrap();
+    let mut p = plan(
+        &[
+            Control::Seccomp,
+            Control::Rlimits,
+            Control::NoNewPrivs,
+            Control::FdHygiene,
+            Control::ParentDeath,
+        ],
+        None,
+    );
+    let me = std::env::current_exe().unwrap();
+    p.argv = [
+        me.to_str().unwrap(),
+        "--exact",
+        CHILD_TEST,
+        "--test-threads=1",
+        "--quiet",
+    ]
+    .iter()
+    .map(|a| CString::new(*a).unwrap())
+    .collect();
+    let child = spawn(&p, &exe(), w).unwrap();
+    // another process (this one) sends on the worker end
+    UnixDatagram::from(impostor).send(b"impostor").unwrap();
+    let expected = ExpectedPeer {
+        pid: child.pid(),
+        uid: rustix::process::getuid().as_raw(),
+    };
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let mut buf = [0u8; 64];
+        let (n, creds) = recv_with_creds(&broker, &mut buf).unwrap();
+        seen.push((buf[..n].to_vec(), expected.matches(creds)));
+    }
+    seen.sort();
+    // the spawned worker's own message is accepted, with an empty environment; the impostor's is refused
+    assert_eq!(
+        seen,
+        vec![(b"hello".to_vec(), true), (b"impostor".to_vec(), false)]
+    );
+    assert_eq!(child.wait().unwrap(), WorkerExit::Exited(0));
+    let _ = Duration::ZERO;
+}
