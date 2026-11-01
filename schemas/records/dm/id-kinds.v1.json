@@ -1,6 +1,6 @@
 {
  "x-nv-stx-seam": "SEAM-02",
- "x-nv-stx-seam-version": "0.7",
+ "x-nv-stx-seam-version": "0.8",
  "description": "ID-kind registry (SEAM-02 §3.2): every kind with its 2-byte code, 2-letter text prefix and Rust type name, plus the code block each seam allocates from. Append-only: a retired kind keeps its code, prefix and name and emits no Rust type. `cargo xtask codegen` (generator dm-registry) validates it (CT-DM-26 xtask half: zero, duplicate or out-of-block code, duplicate prefix or name) and writes crates/nv-stx-types/src/generated/id_kinds.rs; nv-stx-types tests check it against the seam documents (CT-DM-26 unit half).",
  "blocks": [
   { "from": "0x0001", "to": "0x003F", "owner_seam": 2, "note": "DM registry (§3.2 explicit rows; 0x001F reserved for MGT, 0x002D-0x003F reserved for DM)" },

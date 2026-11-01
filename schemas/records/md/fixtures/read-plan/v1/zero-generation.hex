@@ -1,0 +1,12 @@
+# about: all-zero generation (a TypedId, INV-DM-24)
+# token_kind: 8
+# expect: MD_TOKEN_INVALID
+# length: 60
+30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F  # bucket_id
+00 11                                            # key_len, big-endian
+70 68 6F 74 6F 73 2F 32 30 32 36 2F 61 2E 6A 70  # key (17 bytes)
+67                                               # (cont.)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  # generation
+00                                               # range_present 0
+00 00 00 01                                      # page_count 1
+00 00 00 01                                      # next_page 1

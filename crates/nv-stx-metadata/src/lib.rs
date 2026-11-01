@@ -16,6 +16,7 @@ pub mod error;
 pub mod families;
 pub mod key;
 pub mod outbox;
+pub mod read_plan;
 pub mod token;
 pub mod value;
 
@@ -25,4 +26,4 @@ pub mod lb_adapter;
 pub use error::MdCodecError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-03-metadata-store.md`).
-pub const SEAM_VERSION: &str = "0.4";
+pub const SEAM_VERSION: &str = "0.5";

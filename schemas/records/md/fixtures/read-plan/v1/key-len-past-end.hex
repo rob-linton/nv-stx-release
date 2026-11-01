@@ -1,0 +1,8 @@
+# about: key_len claims 64 bytes, 17 present, then nothing
+# token_kind: 8
+# expect: MD_TOKEN_INVALID
+# length: 35
+30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F  # bucket_id
+00 40                                            # key_len, big-endian
+70 68 6F 74 6F 73 2F 32 30 32 36 2F 61 2E 6A 70  # key (17 bytes)
+67                                               # (cont.)

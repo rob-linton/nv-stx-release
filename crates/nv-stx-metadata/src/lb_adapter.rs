@@ -4,14 +4,22 @@
 //! The wire status of a refusal belongs to the C2 envelope (SEAM-08); the meter-checkpoint kind rule is SEAM-25's
 //! `BIL_EVIDENCE_REJECTED` (§3.16 rule row), marked by [`ShapeReject::is_evidence_rejection`].
 //!
-//! `ResolveRead`, `PageWindow`, `ReadPolicyState`, the `LookupLimits` request and `CredentialAnswer` follow when their
-//! SEAM-02 types (`PublicVersionSelector`, `ByteRange`, `CredentialRef`, `VersionSeq`, `VersionKind`, `PolicyGuardKey`,
-//! the LB verified context) exist.
+//! Since SEAM-03 0.5 also `CredentialAnswer`, `LbVerifiedContext`, `ResolveRead`, `PageWindow`, the `LookupLimits`
+//! request, `LbReadPlan`, `PageSummary`, `LayoutTag` and the `ReleaseState` codes of the `0x81` release row; the
+//! read-plan token payload is [`crate::read_plan`]. `ReadPolicyState` follows in a later slice.
 
-use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration};
-use nv_stx_types::id::{BucketId, EndpointId, NamespaceId, PrincipalId, ProducerId};
-use nv_stx_types::{CredentialRef, InstanceRef};
+use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration, PolicyGeneration};
+use nv_stx_types::id::{
+    BucketId, EndpointId, InternalGenerationId, NamespaceId, PrincipalId, ProducerId,
+};
+use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::{
+    ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardSet, PublicVersionSelector,
+    VersionKind, VersionSeq,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::MdCodecError;
 
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
 pub const ACCESS_KEY_ID_MAX: usize = 128;
@@ -284,4 +292,237 @@ impl CredentialAnswer {
 pub struct CandidateHolder {
     pub worker: InstanceRef,
     pub local_encoded_bytes: u64,
+}
+
+/// What nv-stx-lb holds after SigV4 verification and its CP-018 evaluation (§3.16 "LB adapter types v1", 0.5). The
+/// tenant is the scope's; there is no decision ID. The adapter compares `policy_generation` and every `guards` pair
+/// with the values at its read timestamp (§3.16 acceptance rule; SEAM-14 §3.11 step 3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LbVerifiedContext {
+    /// The namespace endpoint (SEAM-02 0x0015), never a listener.
+    pub endpoint: EndpointId,
+    pub endpoint_generation: EndpointGeneration,
+    pub scope: NamespaceScope,
+    pub principal: PrincipalId,
+    /// From the verified SigningKeyGrant (SEAM-07 §3.6.4).
+    pub credential: CredentialRef,
+    /// SEAM-14 `DecisionBinding.policy_generation`.
+    pub policy_generation: PolicyGeneration,
+    /// SEAM-14 `DecisionBinding.guards`.
+    pub guards: PolicyGuardSet,
+}
+
+/// Envelope bytes of a sealed read-plan token: the SEAM-02 §3.14 header (93), a payload of at most 2,048 bytes and
+/// the 28-byte nonce and tag.
+pub const READ_PLAN_TOKEN_MAX: usize = 93 + crate::read_plan::MAX_PAYLOAD + 28;
+
+/// A sealed read-plan token (SEAM-02 `token_kind` 8): opaque to nv-stx-lb, which only passes it back. CP-019 alone
+/// opens it and checks its payload with [`crate::read_plan`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct ReadPlanToken(pub Vec<u8>);
+
+impl core::fmt::Debug for ReadPlanToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ReadPlanToken({} bytes)", self.0.len())
+    }
+}
+
+/// `ResolveRead` (C2): the authoritative resolution a GET or HEAD needs.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ResolveRead {
+    pub ctx: LbVerifiedContext,
+    pub bucket: BucketId,
+    /// The exact object key, 1..=1,024 bytes of UTF-8, never normalised.
+    pub key: Vec<u8>,
+    pub version: PublicVersionSelector,
+    /// Half-open range; the S3 inclusive form is converted by SEAM-07.
+    pub range: Option<ByteRange>,
+    /// 1..=16.
+    pub window_pages: u16,
+}
+
+impl core::fmt::Debug for ResolveRead {
+    // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ResolveRead")
+            .field("ctx", &self.ctx)
+            .field("bucket", &self.bucket)
+            .field("key_len", &self.key.len())
+            .field("version", &self.version)
+            .field("range", &self.range)
+            .field("window_pages", &self.window_pages)
+            .finish()
+    }
+}
+
+impl ResolveRead {
+    /// The §3.16 shape: a 1..=1,024-byte UTF-8 key and 1..=16 window pages.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ResolveRead";
+        // SEAM-03 INV-MD-34: fixed shape, refused before any read
+        if self.key.is_empty()
+            || self.key.len() > crate::read_plan::KEY_MAX
+            || core::str::from_utf8(&self.key).is_err()
+        {
+            return Err(ShapeReject::shape(OP, "key is not 1..=1024 bytes of UTF-8"));
+        }
+        if self.window_pages == 0 || self.window_pages > crate::read_plan::WINDOW_PAGES_MAX {
+            return Err(ShapeReject::shape(OP, "window_pages outside 1..=16"));
+        }
+        Ok(())
+    }
+}
+
+/// `PageWindow` (C2): the next bounded window of a pinned plan. The window rules run in CP-019 on the opened payload
+/// ([`crate::read_plan::check_window`]); here only the token size and the count bound are checked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageWindow {
+    pub plan: ReadPlanToken,
+    pub from_page: u32,
+    pub count: u16,
+}
+
+impl PageWindow {
+    /// The §3.16 shape: a token no larger than a sealed envelope and 1..=16 pages.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "PageWindow";
+        if self.plan.0.len() > READ_PLAN_TOKEN_MAX {
+            return Err(ShapeReject::shape(
+                OP,
+                "plan token above the envelope bound",
+            ));
+        }
+        if self.count == 0 || self.count > crate::read_plan::WINDOW_PAGES_MAX {
+            return Err(ShapeReject::shape(OP, "count outside 1..=16"));
+        }
+        Ok(())
+    }
+}
+
+/// `LookupLimits` (C2): effective rate and concurrency terms for scopes inside the context's namespace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LookupLimits {
+    pub ctx: LbVerifiedContext,
+    pub scopes: Vec<QuotaScopeRef>,
+}
+
+/// Largest [`LayoutTag`], in bytes.
+pub const LAYOUT_TAG_MAX: usize = 64;
+
+/// The opaque codec/EC summary of a page (§3.16, 0.5): 1..=64 bytes, byte 0 the layout version 1..=255. It carries no
+/// locator, key, path or authority (MVP §6 L487); nv-stx-lb never branches on it and only passes it back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayoutTag(Vec<u8>);
+
+impl LayoutTag {
+    /// A tag from its bytes.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, ShapeReject> {
+        const OP: &str = "LayoutTag";
+        match bytes.first() {
+            None => Err(ShapeReject::shape(OP, "empty")),
+            Some(0) => Err(ShapeReject::shape(OP, "layout version 0")),
+            Some(_) if bytes.len() > LAYOUT_TAG_MAX => {
+                Err(ShapeReject::shape(OP, "above 64 bytes"))
+            }
+            Some(_) => Ok(Self(bytes)),
+        }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// One page of a read plan (§3.16).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageSummary {
+    pub page: u32,
+    pub logical_start: u64,
+    pub logical_len: u64,
+    /// At most 4 useful holders.
+    pub candidates: Vec<CandidateHolder>,
+    pub layout: LayoutTag,
+}
+
+impl PageSummary {
+    /// The §3.16 shape: at most 4 candidates.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        if self.candidates.len() > CANDIDATES_MAX {
+            return Err(ShapeReject::shape("ResolveRead", "more than 4 candidates"));
+        }
+        Ok(())
+    }
+}
+
+/// Largest `LbReadPlan.confidence`.
+pub const CONFIDENCE_MAX: u8 = 100;
+
+/// The answer to `ResolveRead` and `PageWindow` (§3.16).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LbReadPlan {
+    /// Sealed; binds (tenant, namespace, bucket, exact key, generation, range).
+    pub plan: ReadPlanToken,
+    pub generation: InternalGenerationId,
+    pub version_seq: VersionSeq,
+    pub kind: VersionKind,
+    pub logical_length: u64,
+    pub etag: Vec<u8>,
+    /// From the version release row (§3.6.7) at the version's snapshot.
+    pub release_state: ReleaseState,
+    pub pages: Vec<PageSummary>,
+    pub placement_generation: u64,
+    /// Validity relative to the response; never an absolute time.
+    pub ttl_ms: u32,
+    /// 0..=100.
+    pub confidence: u8,
+}
+
+impl LbReadPlan {
+    /// The §3.16 shape: confidence ≤ 100, at most `window_pages` summaries, each with at most 4 candidates.
+    pub fn check_shape(&self, window_pages: u16) -> Result<(), ShapeReject> {
+        const OP: &str = "ResolveRead";
+        if self.confidence > CONFIDENCE_MAX {
+            return Err(ShapeReject::shape(OP, "confidence above 100"));
+        }
+        if self.pages.len() > usize::from(window_pages) {
+            return Err(ShapeReject::shape(OP, "more pages than the window"));
+        }
+        if self.plan.0.len() > READ_PLAN_TOKEN_MAX {
+            return Err(ShapeReject::shape(
+                OP,
+                "plan token above the envelope bound",
+            ));
+        }
+        self.pages.iter().try_for_each(PageSummary::check_shape)
+    }
+}
+
+/// The proto3 code of a `ReleaseState` in the `0x81` release row (§3.6.7, 0.5): 1..6 in SEAM-16 order.
+pub fn release_state_code(s: ReleaseState) -> u32 {
+    match s {
+        ReleaseState::Released => 1,
+        ReleaseState::Pending => 2,
+        ReleaseState::Denied => 3,
+        ReleaseState::Indeterminate => 4,
+        ReleaseState::Error => 5,
+        ReleaseState::Expired => 6,
+    }
+}
+
+/// The `ReleaseState` of a proto3 code read from the `0x81` release row.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for 0 (`RELEASE_STATE_UNSPECIFIED`) or any value above 6; never read as a default.
+pub fn release_state_from_code(c: u32) -> Result<ReleaseState, MdCodecError> {
+    // SEAM-03 INV-MD-38: a missing or unknown value is rejected, never read as a default state
+    match c {
+        1 => Ok(ReleaseState::Released),
+        2 => Ok(ReleaseState::Pending),
+        3 => Ok(ReleaseState::Denied),
+        4 => Ok(ReleaseState::Indeterminate),
+        5 => Ok(ReleaseState::Error),
+        6 => Ok(ReleaseState::Expired),
+        _ => Err(MdCodecError::ValueMalformed(
+            "release_state unspecified or unknown",
+        )),
+    }
 }
