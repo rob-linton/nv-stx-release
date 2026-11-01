@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1120,7 +1120,7 @@ the independent reference `tools/fixture-ref/nvx.py`:
 
 | Property | Value |
 |---|---|
-| Outer format | POSIX ustar tar of 512-byte blocks, not compressed as a whole; streamable. Every header has magic `ustar\0`, version `00` and a valid checksum; a pax extended header (`x`) is allowed only immediately before its entry and only with the keys `path` and `size`; after the last entry at least two zero blocks and nothing but zero bytes |
+| Outer format | POSIX ustar tar of 512-byte blocks, not compressed as a whole; streamable. Every header has magic `ustar\0`, version `00` and a valid checksum; a pax extended header (`x`) is allowed only immediately before its entry and only with the keys `path` and `size`; every entry's padding (after its data, up to the next 512-byte boundary, a pax header's included) is all zero, so a non-zero padding byte is `DEP_ARTIFACT_LAYOUT_INVALID` at step 2 (0.5, XO decision of 1 November 2026, INV-DEP-53); after the last entry at least two zero blocks and nothing but zero bytes |
 | Entry order | `nvx-layout` (exactly the 6 bytes `nvx 1\n`), `manifest.json`, then every file listed in `manifest.files` in listed order, then zero to 16 `signatures/NNN.dsse.json` (`NNN` = `000`, `001`, ... contiguous; each ≤ 64 KiB; at most one envelope per `payloadType`) |
 | Allowed entry types | regular files only (type `0` or NUL). Directories, symlinks, hard links, devices, FIFOs, contiguous files, pax global headers and every GNU record (`L`, `K`, `S`, ...) are rejected; directory entries carry no meaning (modes come from the manifest, parents are implied), so 0.4 drops them from the allowed set |
 | Names | relative, normalized, `[A-Za-z0-9._+/-]`, no `.`/`..` segments, no `//`, no leading or trailing `/`, ≤ 255 bytes; every file entry must appear in `manifest.files` exactly once |
@@ -2035,7 +2035,12 @@ pub struct PlatformBom {
     pub third_party: Vec<PinnedRelease>,   // TiKV, PD, HAProxy, vendor libraries: exact release and artifact digest
     pub debugger: Option<PinnedRelease>,   // qualified GDB `gdbserver` `debug-tool` build when offered
     pub providers: Vec<ArtifactDigest>,    // provider packages in the profile
-    pub limits: BomLimits,                 // thermal limit for measurement guards, other declared operating limits
+    pub limits: BomLimits,                 // recorded operating limits: information only, never an abort (D25)
+}
+
+pub struct BomLimits {
+    pub published: Vec<PublishedLimit>,    // per part: { part, value, observed } (e.g. ASIC, boot NVMe), with source
+    pub abort: Option<core::convert::Infallible>, // always absent (`null`): no temperature is an abort or start bar
 }
 ```
 
@@ -2045,6 +2050,7 @@ pub struct PlatformBom {
 | Standalone and DPF-managed support are separate BOM dimensions; the ordinary BF4 DPU and the Vera BlueField-4 STX Storage Processor are separate BOMs | [ARCH] (NVI §1 L11; MVP §19 L1404) |
 | A storage attachment whose `owner` is not DPU-owned (`dpu-pcie` or `dpu-hba`, SEAM-04) has `qualification_eligible = false` | [ARCH] (MVP §1 L48; MVP §5 L355) |
 | The exact Rust SDK/ABI, OS dependency versions, BSP support, resource ceilings and performance thresholds are selected in M0 (P0) against maintained releases and actual hardware; until then every BOM is `status = proposed` | [ARCH] (MKT §17 L776; MVP §1 L50) |
+| `BomLimits` is information only (INV-DEP-54). No BOM, preset or configuration value starts, gates or aborts a run on a temperature, and the earlier field names `limits.thermal_abort_c` and `limits.nvme_abort_c` are retired before first use. Thermal run control is the §3.23 Guards rule. A run pulls back (stops or reduces, waits, continues) only on a throttle signal: CPU `scaling_cur_freq` below `scaling_max_freq` under load; any `cooling_device*/cur_state` > 0; kernel or mlx5 thermal or throttle messages; on the boot NVMe, new thermal-management transition counts, T2/warning/critical temperature time increasing, or T1 time rising above the idle baseline. Every run keeps its `card-guard` heartbeat timeout and the non-thermal aborts, and there is no run-length cap; temperatures are recorded in every run record | Operator decision, 1 November 2026 (D25, superseding D2 and D3's abort); `BomLimits` shape [PROPOSED] (#93's BOM: `"abort": null`, `published`) |
 
 ## 4 Invariants
 
@@ -2102,6 +2108,8 @@ pub struct PlatformBom {
 | INV-DEP-50 | An on-card debugger runs only from a verified, `development_only` `debug-tool` artifact delivered through the console channel, only in development mode under the current epoch, only in `nvstx-dev.slice`, started only by `LaunchDebugger` (§3.6) or the §3.22 SSH stepping path, attached only to a grant-matched process inside `nvstx.slice`, one tracer per target, with stdio-only transport and no socket; it never outlives its grant, and none is installed by an OS package manager | [ARCH] on demand, private IPC, no public port, grant per process (PDE §5 L117; ADMIN §9.5 L338, L342; DIST §2.1 L61); rule [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
 | INV-DEP-51 | Every entrypoint built from first-party Rust is bound to exactly one SEAM-01 build record inside the artifact whose binary digest equals the entrypoint's bytes and whose source revision, tree, lockfile and toolchain equal the manifest `build` projection; production refuses a record from a dirty tree | [ARCH] the release binds source revision, dependencies, toolchain and build provenance (DIST §2 L31; PDE §5 L105); binding [PROPOSED] (§3.15, 0.4) |
 | INV-DEP-52 | A key whose key ID starts with `fixture-` is never trusted outside a `fixture`-class trust policy: production and pre-release policies listing one are invalid, verification under them never admits one, no card accepts a `fixture` policy, and no dist artifact names one | [ARCH] the expected signer is checked, not mere validity (DIST §2 L37); prefix rule [PROPOSED] (MASTER_PLAN F83, §3.15, 0.4) |
+| INV-DEP-53 | No byte of a `.nvx` that is neither covered by a digest nor ignored by `schemas/formats/artifact-container.v1.md` §1 may vary: each entry's padding up to its 512-byte boundary is zero, as is everything after the end-of-archive blocks, and a verifier refuses an artifact that breaks this (`DEP_ARTIFACT_LAYOUT_INVALID`, step 2), so two different files never verify under one digest through those bytes. The header fields §1 ignores are OD-DEP-31 | [ARCH] one immutable package format with a preserved identity (DIST §2 L27); rule [PROPOSED] (XO decision, 1 November 2026; 0.5) |
+| INV-DEP-54 | No thermal value in a BOM (`BomLimits`), a preset or the configuration is an abort limit or a start condition: thermal run control pulls back only on a throttle signal (§3.23 Guards, §3.27), and every run keeps its `card-guard` heartbeat timeout and the non-thermal aborts | Operator decision, 1 November 2026 (D25); rule text [PROPOSED] (0.5) |
 
 ## 5 Versioning and compatibility
 
@@ -2322,6 +2330,8 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-60 | Build-record binding (INV-DEP-51): a record whose binary digest or source revision differs from the manifest, that violates the SEAM-01 schema, or that is larger than 64 KiB ⇒ `DEP_ARTIFACT_DIGEST_MISMATCH` (step 4), paired with the matching record accepted; a signed artifact with valid provenance whose only defect is a dirty-tree record ⇒ `DEP_PROVENANCE_INVALID` in production and accepted in development; provenance absent in production ⇒ `DEP_PROVENANCE_INVALID` | golden-fixture |
 | CT-DEP-61 | Fixture keys (INV-DEP-52, F83): an artifact signed by `fixture-publisher-1` is accepted under the `fixture` policy and refused with `DEP_SIGNER_NOT_TRUSTED` under a pre-release policy; a pre-release policy listing a `fixture-` key fails to load; `xtask dist` refuses an artifact naming a `fixture-` key (CT-WS-06 part, with SEAM-01) | golden-fixture + unit |
 | CT-DEP-62 | DSSE (§3.15): PAE bytes; Ed25519 accept, and a payload changed after signing ⇒ `DEP_SIGNER_NOT_TRUSTED` in both modes; a validly signed statement for another digest ⇒ `DEP_SIGNER_NOT_TRUSTED`; no release envelope in production ⇒ `DEP_SIGNATURE_REQUIRED`; two envelopes of one `payloadType` ⇒ `DEP_ARTIFACT_LAYOUT_INVALID`; a trust timestamp past `expires_at_s` ⇒ `DEP_REVOCATION_STALE`; the recorded statuses `verified`/`not_required_development` and `verified`/`unverified`; ECDSA P-256 DER cases join when the Rust verifier lands | golden-fixture |
+| CT-DEP-63 | Zero padding (INV-DEP-53): `nonzero-entry-padding` (`valid-unsigned-development` with the first padding byte after `nvx-layout` set to 1) ⇒ `DEP_ARTIFACT_LAYOUT_INVALID` at step 2, next to its positive pair `valid-unsigned-development` (accepted); the byte-flip falsification of every positive includes an entry-padding byte and must change the outcome; the Rust verifier and the reference agree; a unit test refuses non-zero pax-header padding and accepts the same stream with zeros | golden-fixture + unit |
+| CT-DEP-64 | `BomLimits` is information only (INV-DEP-54): a BOM whose `limits.published` values lie below the observed temperatures still passes preflight (the CT-DEP-43 path), and no run is refused, delayed or aborted for a temperature alone; each D25 throttle signal (cpufreq below maximum under load, a cooling device > 0, a kernel/mlx5 thermal message, an NVMe thermal-transition or T2/warning/critical counter increase, or T1 time above the idle baseline) makes the guard pull back and labels the run `throttled` (paired positive: an idle-baseline T1 count alone does not); a missed `card-guard` heartbeat still aborts the run as `NO DATA` | unit + real-card (BF3) |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2391,6 +2401,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-28 | Is KMS colocated on a production LB/storage card a supported profile in M1? MVP §3 L218 says production KMS placement is dedicated by default and "combined LB/storage placement remains supported"; MVP §10 L682 calls KMS on a production storage/LB card "a separate, explicitly weaker trust-boundary profile"; M1 requires the dedicated KMS production topology (MVP §21 L1571) | (a) offer a labelled `prod-kms-colocated` profile from M1; (b) reserve the profile id, qualify it after M1, dedicated KMS only in M1 | **Closed: operator decision, 31 October 2026 (D16): (b)**, reserve the profile id; dedicated KMS only in M1; colocated production profile qualified after M1. The colocated KMS is not a production profile in the first release: M1 exit evidence names only the dedicated topology, and the weaker profile needs its own qualification and labelling; an interpretation of the architecture, MVP text unchanged | M0; closed 31 October 2026 |
 | OD-DEP-29 | Cross-reference (31 Oct 2026): crate home of the per-role readiness record types and `NodeMode`, which L1/L2 consumers need (SEAM-11 OD-TOP-25, owned there; SEAM-13 §3.3 request; SEAM-17 §3.18.3) | SEAM-11 OD-TOP-25: (a) L1 `nv-stx-config`, re-exported by `nv-stx-runtime`; (b) generic report instantiated by the agent; (c) report in the agent | (a), the same default as OD-TOP-25, adopted by this seam as the type owner in §3.11 and §3.21: `nv_stx_config::readiness` and `nv_stx_config::devmode::NodeMode`; values, wire tags and transitions stay SEAM-19's. Still open: (a) is the working assumption until the M0 freeze (operator decision, 31 October 2026 (D20)), so WP-D0-04 proceeds on (a), tagged with the OD ID in code, and WP-M0-23 confirms it | M0 (SEAM-11 closes OD-TOP-25 with SEAM-01, SEAM-19) |
 | OD-DEP-30 | Build record for entrypoints that are not first-party Rust (`debug-tool` GDB `gdbserver`, `third-party-runtime` TiKV/PD/HAProxy, `native-dependency` such as the NVIDIA shim), which the SEAM-01 `build-record.v1` (cargo-shaped: `toolchain.rustc`, `lockfile_sha256`) cannot describe (opened 0.4) | (a) SEAM-01 adds an upstream-source build record (upstream URL, tarball SHA-256, signer fingerprint, recipe digest, configure flags, toolchain), bound by INV-DEP-51 like a Rust record; (b) a separate SEAM-19 `third-party-build.v1` record; (c) no record: production relies on provenance alone | Closed in draft (nv-stx review of #55, 1 November 2026, SEAM-01 owner): (a) as a **sibling** SEAM-01 record with its own schema ID, never by widening `build-record.v1`; SEAM-01 defines that schema (WP-D1-05's `gdbserver_recipe.json` and build note are the worked example), and `build.records[]` then names such records under the same INV-DEP-51 binding (binary digest equal to the entrypoint's). Until the sibling schema exists these entrypoints carry no record and production needs provenance | M0 (with SEAM-01) |
+| OD-DEP-31 | Byte-canonical `.nvx` headers (opened 0.5): INV-DEP-53 fixes the padding and the tail, but `artifact-container.v1.md` §1 still ignores `uid`, `gid`, `mtime`, `mode`, `uname`, `gname`, `devmajor` and `devminor`, and fixes neither the octal spelling of the numeric fields (leading zeros, NUL or space terminator) nor the unused header bytes 500-511, so two different files can still share one digest through header bytes | (a) require the writers' exact canonical header (fixed values for the ignored fields, one octal spelling, zero unused bytes) and have the verifier compare every header with its canonical form; (b) keep those fields ignored and define byte identity as the digest-bound content only | (a), recommended: it completes the XO decision of 1 November 2026 behind INV-DEP-53 (two files must not share one digest); recorded rather than decided because it widens that decision. Both writers (`tools/fixture-ref/nvx.py`, `nv-stx-package` `tar.rs`) already emit fixed values | M0 freeze |
 
 ## 13 Change protocol
 
@@ -2772,3 +2783,27 @@ When this seam changes, the following change together in one commit or pull requ
   `schemas/formats/fixtures/artifact/` from `tools/fixture-ref/nvx.py` (F24). No Rust verifier in this change: it needs
   `ArtifactDigest` in `nv-stx-types` (WP-M0-07). Requests, not edits: SEAM-01 (the sibling upstream-build record
   schema of OD-DEP-30; `xtask dist` refuses a `fixture-` key, CT-WS-06) and SEAM-16 (OD-EXT-08 pointer follows these closures after PR #44).
+- 0.5, 1 November 2026: zero entry padding in `.nvx` v1, an XO decision of 1 November 2026, drafted by lane nv-stx4
+  for nv-stx review.
+  - Why: CT-EXT-07's falsification (#79) flipped a byte in the zero padding after `nvx-layout`, and both verifiers
+    accepted the changed file under the same digest.
+  - §3.14 "Outer format" and `schemas/formats/artifact-container.v1.md` §1 rule 5 now require every entry's padding,
+    a pax header's included, to be zero; a non-zero byte is `DEP_ARTIFACT_LAYOUT_INVALID` at step 2 (§1's existing
+    code for archive rules; no new code).
+  - New INV-DEP-53, CT-DEP-63 (golden `nonzero-entry-padding` next to its positive `valid-unsigned-development`; the
+    byte-flip falsification gains an entry-padding point) and OD-DEP-31 (open: byte-canonical headers for the fields
+    §1 still ignores).
+  - The format stays `nvx 1`. This is a 0.x draft before the M0 freeze, no `.nvx` exists outside the repository, and
+    both writers (`tools/fixture-ref/nvx.py`, `nv-stx-package`) already pad with zeros; the 47 earlier golden
+    fixtures keep their bytes.
+  - Moving together: the Rust verifier (`tar.rs`) and the reference, `seam-catalogue.toml`, the `SEAM_VERSION`
+    constants of `nv-stx-config`, `nv-stx-runtime` and `nv-stx-package` (and its `SEAM_VERSIONS`), the five schema
+    headers and the 48 golden cases.
+  - Folded in (XO relay of #93 finding 2): the D25 `BomLimits` amendment.
+    - §3.27's sketch shows `BomLimits { published, abort: None }` as information only, as #93's BOM records it.
+    - A new §3.27 rule replaces any thermal abort or start bar with the §3.23 throttle-only rule. It states D25's
+      pull-back signals, the `card-guard` heartbeat timeout, the non-thermal aborts and that there is no run-length
+      cap.
+    - The never-defined `limits.thermal_abort_c` and `limits.nvme_abort_c` that M0 §9.2.10 task 1 expected here are
+      retired before first use.
+    - New INV-DEP-54 and CT-DEP-64. No open decision changes.

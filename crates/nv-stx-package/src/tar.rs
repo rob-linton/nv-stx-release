@@ -168,7 +168,7 @@ impl<R: Read> TarReader<R> {
                     return layout("pax header too large");
                 }
                 let body = self.read_exact_vec(size)?;
-                self.skip(padding(size))?;
+                self.skip_zero_padding(size)?;
                 let (p, s) = parse_pax(&body)?;
                 pax_path = p;
                 pax_size = s;
@@ -247,15 +247,34 @@ impl<R: Read> TarReader<R> {
         }
     }
 
+    /// Consumes the padding after `size` data bytes and refuses any non-zero byte in it.
+    // SEAM-19 INV-DEP-53: entry padding is zero (artifact-container.v1.md §1 rule 5), so two files cannot verify under
+    // one digest through padding bytes; at most 511 bytes, read into a stack block
+    fn skip_zero_padding(&mut self, size: u64) -> Result<(), TarError> {
+        let n = usize::try_from(padding(size)).map_err(|_| {
+            TarError::Layout(Rejection::new(DepCode::ArtifactLayoutInvalid, "size"))
+        })?;
+        let mut block = [0u8; BLOCK];
+        let Some(buf) = block.get_mut(..n) else {
+            return layout("padding longer than a block");
+        };
+        match self.inner.read_exact(buf) {
+            Ok(()) if buf.iter().all(|&b| b == 0) => Ok(()),
+            Ok(()) => layout("non-zero padding after an entry"),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => layout("entry runs past the end"),
+            Err(e) => Err(TarError::Io(e)),
+        }
+    }
+
     /// Reader over exactly `size` data bytes of the current entry; call `finish_data` afterwards.
     pub(crate) fn data(&mut self, size: u64) -> io::Take<&mut R> {
         (&mut self.inner).take(size)
     }
 
-    /// Consumes what is left of the entry's data and its padding.
+    /// Consumes what is left of the entry's data and its (zero) padding.
     pub(crate) fn finish_data(&mut self, remaining: u64, size: u64) -> Result<(), TarError> {
         self.skip(remaining)?;
-        self.skip(padding(size))
+        self.skip_zero_padding(size)
     }
 }
 
@@ -453,5 +472,48 @@ mod tests {
         assert!(matches!(r.next_entry(), Ok(Some(_))));
         assert!(r.finish_data(0, 0).is_ok());
         assert!(matches!(r.next_entry(), Err(TarError::Layout(_))));
+    }
+
+    /// CT-DEP-63 (unit part): padding after a regular entry and after a pax header must be zero; the same streams with
+    /// zero padding read back (paired positive).
+    #[test]
+    fn ct_dep_63_non_zero_padding_refused() {
+        // regular entry: 3 data bytes, then 509 padding bytes
+        let mut good = Vec::new();
+        write_header(&mut good, "a", 3).unwrap();
+        good.extend_from_slice(b"abc");
+        write_padding(&mut good, 3).unwrap();
+        write_end(&mut good).unwrap();
+        let read = |v: &[u8]| {
+            let mut r = TarReader::new(v, 4);
+            let Ok(Some(_)) = r.next_entry() else {
+                panic!("entry header")
+            };
+            let mut d = Vec::new();
+            r.data(3).read_to_end(&mut d).unwrap();
+            r.finish_data(0, 3)
+        };
+        assert!(read(&good).is_ok());
+        for at in [BLOCK + 3, 2 * BLOCK - 1] {
+            let mut bad = good.clone();
+            bad[at] = 1;
+            assert!(
+                matches!(read(&bad), Err(TarError::Layout(_))),
+                "padding byte {at}"
+            );
+        }
+        // pax header with `path`, padded to its block, then the regular entry it names
+        let body = b"11 path=ab\n";
+        let mut pax = Vec::new();
+        pax.extend_from_slice(&header("PaxHeader", body.len() as u64, b'x').unwrap());
+        pax.extend_from_slice(body);
+        write_padding(&mut pax, body.len() as u64).unwrap();
+        write_header(&mut pax, "x", 0).unwrap();
+        write_end(&mut pax).unwrap();
+        let first = |v: &[u8]| TarReader::new(v, 4).next_entry().map(|e| e.map(|e| e.path));
+        assert_eq!(first(&pax).ok().flatten().as_deref(), Some("ab"));
+        let mut bad_pax = pax.clone();
+        bad_pax[BLOCK + body.len()] = 1;
+        assert!(matches!(first(&bad_pax), Err(TarError::Layout(_))));
     }
 }

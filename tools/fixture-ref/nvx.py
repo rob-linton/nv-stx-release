@@ -11,7 +11,7 @@ import base64, hashlib, json, os, re, struct, sys
 from compression import zstd
 
 REFERENCE_VERSION = "1"
-SEAM_VERSION = "0.4"
+SEAM_VERSION = "0.5"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -367,6 +367,9 @@ def read_tar(blob):
         data_end = off + 512 + size + ((-size) % 512)
         if data_end > n: raise Reject(LAYOUT, 2, "entry runs past the end")
         data = blob[off + 512:off + 512 + size]
+        # INV-DEP-53 (container spec §1 rule 5): the padding after every entry's data, a pax header's included, is zero
+        if any(blob[off + 512 + size:data_end]):
+            raise Reject(LAYOUT, 2, f"non-zero padding after entry {path!r}")
         off = data_end
         if tf == b"x":
             if pax is not None: raise Reject(LAYOUT, 2, "two pax headers in a row")
@@ -854,6 +857,11 @@ def cases():
     add("missing-layout", "no nvx-layout entry", assemble(base_entries[1:]), [L])
     add("wrong-layout-version", "nvx-layout says nvx 2", assemble([("nvx-layout", b"nvx 2\n")] + base_entries[1:]), [L])
     add("trailing-garbage", "a non-zero byte after the end-of-archive blocks", assemble(base_entries, tar_end() + b"\x01" + bytes(511)), [L])
+    # INV-DEP-53 (SEAM-19 0.5): the first padding byte after the 6-byte nvx-layout data (offset 512 + 6) set to 1;
+    # the paired positive is valid-unsigned-development, byte-identical except for that byte
+    padded = bytearray(assemble(base_entries))
+    padded[512 + 6] = 1
+    add("nonzero-entry-padding", "one non-zero byte in the padding after the nvx-layout entry", bytes(padded), [L])
     re_ = Art(manifest_patch={"files": lambda fs: [dict(f, size=f["size"] + 1) if f["path"] == "share/sbom.cdx.json" else f for f in fs]}).build()
     add("size-mismatch", "a listed size one byte larger than the tar entry", assemble(re_[0]), [L], re_[1])
     tw = Art(manifest_patch={"total_size_bytes": lambda t: t + 1}).build()
@@ -1039,8 +1047,9 @@ def check(d):
 
 
 def flip_points(blob):
-    """Offsets of: the first header's checksum field, a manifest byte, a file payload byte, and a signature byte."""
-    pts, off, idx = [("tar header checksum", 148)], 0, 0
+    """Offsets of: the first header's checksum field, the first entry-padding byte (after the 6-byte nvx-layout data;
+    INV-DEP-53), a manifest byte, a file payload byte, and a signature byte."""
+    pts, off, idx = [("tar header checksum", 148), ("entry padding", 512 + 6)], 0, 0
     while off + 512 <= len(blob) and blob[off:off + 512] != bytes(512):
         size = int(blob[off + 124:off + 136].rstrip(b"\0 ") or b"0", 8)
         name = blob[off:off + 100].split(b"\0")[0].decode()

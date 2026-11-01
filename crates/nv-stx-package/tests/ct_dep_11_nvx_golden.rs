@@ -23,7 +23,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 47;
+const CASES: usize = 48;
 const POLICIES: usize = 3;
 
 fn dir() -> PathBuf {
@@ -125,10 +125,11 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
     }
 }
 
-/// The reference's regions: the first header's checksum, a manifest byte, the first listed file's last byte, and the
-/// middle of every signature entry.
+/// The reference's regions: the first header's checksum, the first entry-padding byte (after the 6-byte `nvx-layout`
+/// data; SEAM-19 INV-DEP-53, CT-DEP-63), a manifest byte, the first listed file's last byte, and the middle of every
+/// signature entry.
 fn flip_points(blob: &[u8]) -> Vec<(&'static str, usize)> {
-    let mut pts = vec![("tar header checksum", 148)];
+    let mut pts = vec![("tar header checksum", 148), ("entry padding", 512 + 6)];
     let (mut off, mut idx) = (0usize, 0usize);
     while off + 512 <= blob.len() && blob[off..off + 512].iter().any(|&c| c != 0) {
         let h = &blob[off..off + 512];

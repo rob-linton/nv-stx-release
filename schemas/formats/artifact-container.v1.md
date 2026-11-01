@@ -1,6 +1,6 @@
 <!--
 x-nv-stx-seam: SEAM-19
-x-nv-stx-seam-version: 0.4
+x-nv-stx-seam-version: 0.5
 -->
 # `.nvx` artifact container v1
 
@@ -22,7 +22,10 @@ F24). Codes are SEAM-19 §6; "step N" is SEAM-19 §3.15.
    (`2`, `1`), devices (`3`, `4`), FIFOs (`6`), contiguous files (`7`), pax global headers (`g`) and GNU records
    (`L`, `K`, `S`, `D`, `M`, `N`, `V`).
 4. After the last entry come at least two all-zero blocks; every remaining byte must be zero.
-5. Failure of any rule in this section is `DEP_ARTIFACT_LAYOUT_INVALID` (step 2).
+5. Every entry's data, a pax extended header's included, is followed by zero bytes up to the next 512-byte boundary;
+   a non-zero padding byte is rejected (SEAM-19 0.5, INV-DEP-53), so no byte outside the digest-bound content and
+   the fields rule 2 ignores can differ between two files that verify under one digest.
+6. Failure of any rule in this section is `DEP_ARTIFACT_LAYOUT_INVALID` (step 2).
 
 ## 2 Entries, in this order
 
