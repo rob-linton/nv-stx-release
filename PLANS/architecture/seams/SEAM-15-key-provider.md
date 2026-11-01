@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -442,6 +442,8 @@ Format inside the WRAPPED_DEK value: `type u16 ‖ len u16 ‖ value[len]`, sort
 | 0x0002 | `KEY_RECORD_SIG_ALG` | u16 `SigAlg` (§3.18) | from M2 | algorithm of the signed key-version record that authorizes `key_id@key_version` [ARCH] PQ parameter identifiers (MVP §10 L738) |
 | 0x0003 | `RELEASE_TRANSPORT` | `ProfileRef` (1 B length + id + u16 version) | no (informational) | the transport profile under which the wrapping key was released; audit aid only, never a decryption dependency [ARCH] (MVP §10 L738) |
 | 0x8000-0x8FFF | confidential reserved | - | - | baseline readers reject if present |
+
+Unknown types are refused, never skipped (INV-KEY-25) [PROPOSED] (0.5).
 
 ### 3.8 Record AEAD key rules
 
@@ -887,7 +889,8 @@ evaluated on every call, including renewals [ARCH] (MVP §3 L269, L276):
 | 13 | Respond with `LeaseGrant`; material only in a `SECRET_BODY` frame | - | [PROPOSED] |
 
 `UnwrapDeks` additionally validates each item's KEY_CONTEXT against the session scope and the request domain, and
-re-derives the WrapContext itself; it never trusts the client's view of the key ID [ARCH] (MVP §10 L667, L732).
+re-derives the WrapContext itself; it never trusts the client's view of the key ID [ARCH] (MVP §10 L667, L732). The
+per-item check order and statuses are SEAM-22 §3.10 "Remote unwrap" [PROPOSED] (0.5).
 `RewrapEnvelopes` runs only within an unchanged provider/profile [ARCH] (MVP §10 L643, L742).
 
 ### 3.14 Notices
@@ -1707,3 +1710,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease`). §3.1: the lease-path value types SEAM-22 records or decides over (`KeySelector`, `AuthorityStamp`, `KeyTransportReport` with `TransportKind`, `KxClass`, `AuthClass` and `HopProtection`) move from the client's `provider.rs`/`report.rs` to the new `nv-stx-kms-proto/src/lease_types.rs`, because `nv-stx-kms-core` needs them and the KMS links the proto, not the client (SEAM-01 §3.6); the client re-exports them. The client `provider.rs` sketch notes the proto home of `KeyDomain`, `KeyRef`, `KeyVersion`, `KeySelector`. §3.11: `AuthorityStamp.member_id` is the SEAM-02 `KmsMemberId` and stamps order lexicographically on (`term`, `commit_index`, `member_id`). §3.19 [PROPOSED]: the report is construct-validated (labelling rules 1-6 under INV-KEY-20, -25, -39) and acceptance is a separate `meets_profile` check (INV-KEY-15, -16) mapping to `TRANSPORT_PROFILE_MISMATCH`; the canonical encoding behind SEAM-22 `transport_digest` is recorded as still to be defined. No wire, record or ID change; no INV, CT or OD added or renumbered |
 | 0.3 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (the last SEAM-15 prerequisite of SEAM-22 `decide_lease`). §3.19: `KeyTransportReport v1` canonical bytes, a DM-CBE/1 struct with code `0x1502` (registered in `schemas/records/dm/struct-codes.v1.json` under the SEAM-02 §3.16a owner-assigns rule), schema version 1, with u16 variant codes for `TransportKind`, `KxClass` and `AuthClass` and the hops as a sorted set; decoding refuses malformed bytes, another struct code, another schema version, an unknown variant code and every construction rule, so it never yields a report the constructor refuses; `LeaseRecord.transport_digest` is SHA-256 of these bytes, computed by the KMS. Rule 7 added: hop labels at most 63 bytes, hops distinct and held in canonical order. §5: a "Canonical structs" row for `KeyRef v1` and `KeyTransportReport v1`. Golden vectors from the independent reference `tools/fixture-ref/transport_report.py`. No wire (prost) change; no INV, CT or OD added or renumbered |
 | 0.4 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (prerequisite of SEAM-22 `decide_lease` slice 3, `Unwrap`), on the document owner's ruling (nv-stx, #200): §3.4 purpose table gains a `Security domain` column (`required` for `object-record`, `manifest-auth`, `key-record-verify`; `absent`, all-zero, for `fingerprint`, `metadata-value`, `audit-seal`, `backup-wrap`, the namespace-wide set §3.3 already used) that governs `KeyRef v1`, `KeyDomain` and `WrapContext v1` alike, refused in both directions; §3.7.2 states the `WrapContext v1` decode order and refusals and names its golden vectors (`nv-stx-kms-proto/src/wrap_context.rs`, independent reference `tools/fixture-ref/wrap_context.py`). No layout, wire or ID change; no INV, CT or OD added or renumbered |
+| 0.5 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (with SEAM-22 0.4, `decide_lease` slice 3). §3.7.4: one [PROPOSED] sentence, "Unknown types are refused, never skipped (INV-KEY-25)", as agreed by the document owner (nv-stx) on #225; it states the reading INV-KEY-25 and CT-KEY-25 already require and `envelope.rs` already implements. §3.13: the `UnwrapDeks` paragraph points to SEAM-22 §3.10 "Remote unwrap" for the per-item check order and statuses. No layout, wire or ID change; no INV, CT or OD added or renumbered |

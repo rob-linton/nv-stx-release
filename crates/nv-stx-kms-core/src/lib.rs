@@ -5,7 +5,7 @@
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-22-kms-service.md`).
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.4";
 
 pub mod consensus;
 pub mod hierarchy;

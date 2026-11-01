@@ -13,20 +13,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use nv_stx_kms_core::policy::{
     AuditIndex, AuditReserveTier, BepView, DenyDetail, DenyRow, DomainState, DomainView,
     KeyVersionState, LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, LeaseState, PolicyView,
-    PoolInfo, Recipient, RestorePhase, RevocationSeq, SessionFacts, StateView, VersionView,
-    decide_lease, renew_after,
+    PoolInfo, Recipient, RestorePhase, RevocationSeq, SessionFacts, StateView, UnwrapGrant,
+    UnwrapItem, UnwrapRefusal, UnwrapStep, VersionView, decide_lease, renew_after,
 };
+use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
     AuthClass, AuthorityStamp, KeySelector, KeyTransportReport, KeyTransportReportParts, KxClass,
     TransportKind,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
+use nv_stx_kms_proto::wrap_context::{WrapAlg, WrapContext, WrapContextFields};
 use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration, TimePolicyGeneration};
 use nv_stx_types::id::{
     AdmissionId, BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId,
-    KmsMemberId, LeaseId, NamespaceId, NodeId, SecurityDomainId, TenantId,
+    KmsMemberId, LeaseId, NamespaceId, NodeId, RecordId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -230,6 +232,7 @@ fn baseline() -> TestState {
             BepView {
                 security_domain: sd(),
                 suite_code: SUITE_AES_256_GCM,
+                suite_version: 1,
             },
         )],
     }
@@ -310,6 +313,7 @@ fn granted(view: &TestState, p: &LeaseProposal) -> (LeaseRecord, u32) {
             renew_after_ms,
         } => (*record, renew_after_ms),
         LeaseDecision::Denied(s, d) => panic!("expected a grant, got {s:?} {d:?}"),
+        other @ LeaseDecision::Unwrapped { .. } => panic!("expected a lease grant, got {other:?}"),
     }
 }
 #[track_caller]
@@ -930,6 +934,17 @@ fn ct_kms_06_same_state_and_entry_give_the_same_decision_on_every_member() {
         renewal(T0 + 300_000, T0 + 301_000),
         batch(64),
         batch(0),
+        unwrap(vec![
+            item(kc_ok(), wd_ok()),
+            item(
+                kc_ok(),
+                wd_bytes(&WrappedDek {
+                    key_id: kid(0x99),
+                    ..wd()
+                }),
+            ),
+        ]),
+        unwrap(Vec::new()),
     ];
     for _ in 0..100 {
         for p in &proposals {
@@ -1060,6 +1075,7 @@ fn ct_kms_06_dek_batch_bep_belongs_to_the_namespace_and_domain() {
         BepView {
             security_domain: sd(),
             suite_code: SUITE_AES_256_GCM,
+            suite_version: 1,
         },
     ));
     let a = decide_lease(
@@ -1167,5 +1183,444 @@ fn ct_kms_06_pool_lease_is_not_renewed() {
             leader_received_at: now(T0 + 300_000, T0 + 301_000),
             ..proposal()
         },
+    );
+}
+
+// ---- remote unwrap (SEAM-22 0.4 §3.10 "Remote unwrap") ---------------------------------------------------------
+//
+// Valid envelopes are built with the `nv-stx-kms-proto` codecs, whose bytes #225's independent golden vectors pin
+// (`tools/fixture-ref/envelope_ref.py`). The expected wrap contexts are built field by field from the test's own
+// facts with `WrapContext::new` (pinned by `tools/fixture-ref/wrap_context.py`), not by calling the derivation that
+// `decide_lease` uses.
+
+fn kid(b: u8) -> KeyId {
+    KeyId::from_bytes(id16(b)).unwrap()
+}
+fn record(b: u8) -> RecordId {
+    RecordId::from_bytes(id16(b)).unwrap()
+}
+fn kc() -> KeyContext {
+    KeyContext {
+        purpose: KeyPurpose::ObjectRecord,
+        key_provider: authority(),
+        bep: bep_a(),
+    }
+}
+fn kc_ok() -> [u8; 40] {
+    kc().to_bytes()
+}
+/// A mode-2 KWP envelope under version 1 of the baseline object-record key.
+fn wd() -> WrappedDek {
+    WrappedDek {
+        wrap_alg: WrapAlg::Aes256KwpCtxV1,
+        key_id: key_id(),
+        key_version: KeyVersion::new(1).unwrap(),
+        wrapped: vec![0xa5; 40],
+        release_mode: ReleaseMode::PrewrappedPool,
+        sig_alg: None,
+        release_transport: None,
+    }
+}
+fn wd_bytes(w: &WrappedDek) -> Vec<u8> {
+    w.to_bytes().unwrap()
+}
+fn wd_ok() -> Vec<u8> {
+    wd_bytes(&wd())
+}
+fn item(key_context: [u8; 40], wrapped_dek_value: Vec<u8>) -> UnwrapItem {
+    UnwrapItem {
+        bep: bep_a(),
+        key_context,
+        wrapped_dek_value,
+        record_id: record(0xc1),
+    }
+}
+/// A remote unwrap by storage of object-record DEKs in pool mode; `requested_ttl_ms` 0 because it is not read.
+fn unwrap(items: Vec<UnwrapItem>) -> LeaseProposal {
+    LeaseProposal {
+        kind: LeaseKind::Unwrap { items },
+        ops: KeyOps::UNWRAP,
+        mode: ReleaseMode::PrewrappedPool,
+        requested_ttl_ms: 0,
+        ..proposal()
+    }
+}
+/// The context the KMS must bind for a baseline-namespace item, built from the test's facts.
+fn expected_context(key: KeyId, version: u64, suite_version: u16) -> WrapContext {
+    WrapContext::new(WrapContextFields {
+        scope: scope_a(),
+        bep: bep_a(),
+        security_domain: Some(sd()),
+        purpose: KeyPurpose::ObjectRecord,
+        key_version: KeyVersion::new(version).unwrap(),
+        key_id: key,
+        suite_code: SUITE_AES_256_GCM,
+        suite_version,
+        wrap_alg: WrapAlg::Aes256KwpCtxV1,
+    })
+    .unwrap()
+}
+#[track_caller]
+fn unwrapped(view: &TestState, p: &LeaseProposal) -> Vec<Result<UnwrapGrant, UnwrapRefusal>> {
+    match decide_lease(view, p) {
+        LeaseDecision::Unwrapped {
+            items,
+            issued,
+            audit,
+        } => {
+            assert_eq!(issued, view.applying().0);
+            assert_eq!(audit, AuditIndex(99));
+            items
+        }
+        other => panic!("expected an unwrap decision, got {other:?}"),
+    }
+}
+fn refused(status: KeyStatus, step: UnwrapStep) -> Result<UnwrapGrant, UnwrapRefusal> {
+    Err(UnwrapRefusal { status, step })
+}
+/// The bad item is decided beside a valid one in the same request: the valid one must still be granted, so every
+/// per-item refusal is paired with a grant from the same entry.
+#[track_caller]
+fn item_refused(view: &TestState, bad: UnwrapItem, status: KeyStatus, step: UnwrapStep) {
+    let out = unwrapped(view, &unwrap(vec![item(kc_ok(), wd_ok()), bad]));
+    assert_eq!(out.len(), 2);
+    assert!(
+        out[0].is_ok(),
+        "the valid item must still be granted: {:?}",
+        out[0]
+    );
+    assert_eq!(out[1], refused(status, step));
+}
+
+#[test]
+fn ct_kms_06_unwrap_grants_carry_the_namespace_key_and_the_kms_derived_context() {
+    let v = pool_state();
+    let mut second = item(kc_ok(), wd_ok());
+    second.record_id = record(0xc2);
+    let out = unwrapped(&v, &unwrap(vec![item(kc_ok(), wd_ok()), second]));
+    let want = kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 1);
+    for (got, rec) in out.iter().zip([record(0xc1), record(0xc2)]) {
+        let g = got.as_ref().unwrap();
+        assert_eq!(g.key, want);
+        assert_eq!(g.record_id, rec);
+        assert_eq!(
+            g.wrap_context.to_bytes(),
+            expected_context(key_id(), 1, 1).to_bytes()
+        );
+    }
+    // `lease_id` is not read: a lease with the proposal's ID in the scope does not refuse an unwrap.
+    let mut with_lease = pool_state();
+    let (rec, _) = granted(&with_lease, &proposal());
+    with_lease.leases.push((scope_a(), rec));
+    assert!(unwrapped(&with_lease, &unwrap(vec![item(kc_ok(), wd_ok())]))[0].is_ok());
+}
+
+#[test]
+fn ct_kms_06_unwrap_context_takes_the_suite_from_the_bep_record() {
+    // The client sends no suite: the BEP record's suite version (2 here) is what the context binds.
+    let mut v = pool_state();
+    v.beps[0].2.suite_version = 2;
+    let out = unwrapped(&v, &unwrap(vec![item(kc_ok(), wd_ok())]));
+    let ctx = out[0].as_ref().unwrap().wrap_context;
+    assert_eq!(ctx.to_bytes(), expected_context(key_id(), 1, 2).to_bytes());
+    assert_ne!(ctx.to_bytes(), expected_context(key_id(), 1, 1).to_bytes());
+}
+
+#[test]
+fn ct_kms_06_unwrap_whole_entry_shape() {
+    let v = pool_state();
+    let one = || vec![item(kc_ok(), wd_ok())];
+    let over: Vec<UnwrapItem> = (0..65).map(|_| item(kc_ok(), wd_ok())).collect();
+    let full: Vec<UnwrapItem> = (0..64).map(|_| item(kc_ok(), wd_ok())).collect();
+    for p in [
+        LeaseProposal {
+            ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+            ..unwrap(one())
+        },
+        LeaseProposal {
+            ops: KeyOps::WRAP,
+            ..unwrap(one())
+        },
+        LeaseProposal {
+            mode: ReleaseMode::LeasedWorkingKey,
+            ..unwrap(one())
+        },
+        unwrap(Vec::new()),
+        unwrap(over),
+        // A namespace-wide purpose uses a leased working key, never a remote unwrap.
+        LeaseProposal {
+            domain: domain(scope_a(), KeyPurpose::BackupWrap),
+            ..unwrap(one())
+        },
+    ] {
+        denied(&v, &p, KeyStatus::ProtocolViolation, DenyRow::Proposal);
+    }
+    // PRESERVE: 64 items, and `requested_ttl_ms` 0 (not read for this kind) are accepted.
+    let out = unwrapped(&v, &unwrap(full));
+    assert_eq!(out.len(), 64);
+    assert!(out.iter().all(Result::is_ok));
+}
+
+#[test]
+fn ct_kms_06_unwrap_whole_entry_rows() {
+    let p = unwrap(vec![item(kc_ok(), wd_ok())]);
+    // Row 8: pool mode not allowed by the policy.
+    denied(&baseline(), &p, KeyStatus::ModeNotPermitted, DenyRow::Mode);
+    // Row 3: a suspended domain.
+    let mut v = pool_state();
+    v.domains.get_mut(&scope_a()).unwrap().state = DomainState::Suspended;
+    denied(&v, &p, KeyStatus::NamespaceInactive, DenyRow::DomainState);
+    // Row 3: never a restore-staging grant, even for the admitted restore target and a storage role.
+    let mut v = pool_state();
+    let d = v.domains.get_mut(&scope_a()).unwrap();
+    d.state = DomainState::Restoring;
+    d.restore_phase = Some(RestorePhase::Staging);
+    v.restore_target = true;
+    denied(&v, &p, KeyStatus::NamespaceInactive, DenyRow::DomainState);
+    // Row 9, evidence term: possibly expired at the leader's upper bound refuses; one millisecond later is granted.
+    let mut expired = p.clone();
+    expired.session.evidence_expires = UnixMillis::from_millis(upper());
+    denied(
+        &pool_state(),
+        &expired,
+        KeyStatus::DeniedAdmission,
+        DenyRow::Ttl,
+    );
+    let mut live = p.clone();
+    live.session.evidence_expires = UnixMillis::from_millis(upper() + 1);
+    assert!(unwrapped(&pool_state(), &live)[0].is_ok());
+    // Row 12: the audit floor.
+    let mut v = pool_state();
+    v.tier = AuditReserveTier::MutationFloor;
+    assert_eq!(
+        decide_lease(&v, &p),
+        LeaseDecision::Denied(
+            KeyStatus::Unavailable,
+            DenyDetail {
+                row: DenyRow::AuditReserve,
+                code: Some("TEL_AUDIT_RESERVE_FULL")
+            }
+        )
+    );
+    // PRESERVE: the same request in the active pool state.
+    assert!(unwrapped(&pool_state(), &p)[0].is_ok());
+}
+
+#[test]
+fn ct_kms_06_unwrap_key_context_items() {
+    let v = pool_state();
+    // (a) a KEY_CONTEXT that does not decode (envelope version 2).
+    let mut bad = kc_ok();
+    bad[1] = 2;
+    item_refused(
+        &v,
+        item(bad, wd_ok()),
+        KeyStatus::EnvelopeInvalid,
+        UnwrapStep::KeyContext,
+    );
+    // (b) the KEY_CONTEXT names another BEP than the item.
+    let mut b = item(kc_ok(), wd_ok());
+    b.bep = BucketEncryptionProfileId::from_bytes(id16(0xb3)).unwrap();
+    item_refused(&v, b, KeyStatus::EnvelopeInvalid, UnwrapStep::Bep);
+    // (c) another purpose.
+    let other_purpose = KeyContext {
+        purpose: KeyPurpose::ManifestAuth,
+        ..kc()
+    };
+    item_refused(
+        &v,
+        item(other_purpose.to_bytes(), wd_ok()),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::Purpose,
+    );
+    // (d) another key authority.
+    let other_authority = KeyContext {
+        key_provider: KeyAuthorityId::from_bytes(id16(0x0b)).unwrap(),
+        ..kc()
+    };
+    item_refused(
+        &v,
+        item(other_authority.to_bytes(), wd_ok()),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::Authority,
+    );
+}
+
+/// An item naming `bep` consistently in the item and its KEY_CONTEXT.
+fn item_for_bep(bep: BucketEncryptionProfileId) -> UnwrapItem {
+    UnwrapItem {
+        bep,
+        ..item(KeyContext { bep, ..kc() }.to_bytes(), wd_ok())
+    }
+}
+
+#[test]
+fn ct_kms_06_unwrap_bep_items() {
+    let mut v = pool_state();
+    let foreign = BucketEncryptionProfileId::from_bytes(id16(0xb0)).unwrap();
+    let missing = BucketEncryptionProfileId::from_bytes(id16(0xbf)).unwrap();
+    let other_sd = BucketEncryptionProfileId::from_bytes(id16(0xb1)).unwrap();
+    let none_suite = BucketEncryptionProfileId::from_bytes(id16(0xb2)).unwrap();
+    let invalid_suite = BucketEncryptionProfileId::from_bytes(id16(0xb4)).unwrap();
+    let view = |security_domain, suite_code| BepView {
+        security_domain,
+        suite_code,
+        suite_version: 1,
+    };
+    v.beps
+        .push((scope_b(), foreign, view(sd(), SUITE_AES_256_GCM)));
+    v.beps.push((
+        scope_a(),
+        other_sd,
+        view(
+            SecurityDomainId::from_bytes(id16(0x5e)).unwrap(),
+            SUITE_AES_256_GCM,
+        ),
+    ));
+    v.beps.push((scope_a(), none_suite, view(sd(), 0x0201)));
+    v.beps.push((scope_a(), invalid_suite, view(sd(), 0x0000)));
+    // (e) missing, and another namespace's BEP: the same status and step.
+    item_refused(
+        &v,
+        item_for_bep(missing),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::Profile,
+    );
+    item_refused(
+        &v,
+        item_for_bep(foreign),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::Profile,
+    );
+    // (e) a BEP of this namespace bound to another security domain.
+    item_refused(
+        &v,
+        item_for_bep(other_sd),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::Profile,
+    );
+    // (e) a `none` or invalid suite never receives payload keys (SEAM-02 INV-DM-13, INV-DM-14).
+    for bep in [none_suite, invalid_suite] {
+        item_refused(
+            &v,
+            item_for_bep(bep),
+            KeyStatus::EnvelopeInvalid,
+            UnwrapStep::Profile,
+        );
+    }
+}
+
+#[test]
+fn ct_kms_06_unwrap_wrapped_dek_items() {
+    let v = pool_state();
+    // (f) a WRAPPED_DEK that does not decode (truncated).
+    let mut truncated = wd_ok();
+    truncated.truncate(50);
+    item_refused(
+        &v,
+        item(kc_ok(), truncated),
+        KeyStatus::EnvelopeInvalid,
+        UnwrapStep::WrappedDek,
+    );
+    // (f) an unknown sub-TLV after RELEASE_MODE is refused, never skipped (SEAM-15 §3.7.4, INV-KEY-25).
+    let mut unknown = wd_ok();
+    unknown.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+    item_refused(
+        &v,
+        item(kc_ok(), unknown),
+        KeyStatus::EnvelopeInvalid,
+        UnwrapStep::WrappedDek,
+    );
+    // (f) a mode-1 envelope is unwrapped locally, never by the KMS.
+    let mode1 = WrappedDek {
+        release_mode: ReleaseMode::LeasedWorkingKey,
+        ..wd()
+    };
+    item_refused(
+        &v,
+        item(kc_ok(), wd_bytes(&mode1)),
+        KeyStatus::ModeNotPermitted,
+        UnwrapStep::ReleaseMode,
+    );
+}
+
+/// An item whose WRAPPED_DEK names `key` at version 1.
+fn item_for_key(key: KeyId) -> UnwrapItem {
+    item(
+        kc_ok(),
+        wd_bytes(&WrappedDek {
+            key_id: key,
+            ..wd()
+        }),
+    )
+}
+
+#[test]
+fn ct_kms_06_unwrap_key_version_items() {
+    let mut v = pool_state();
+    let a = scope_a();
+    // Another namespace holds a key with this ID; this namespace does not.
+    v.versions.push((
+        scope_b(),
+        version_view(
+            kref(scope_b(), KeyPurpose::ObjectRecord, kid(0x91), 1),
+            KeyVersionState::Active,
+        ),
+    ));
+    let same_ns_other_purpose = kref(a, KeyPurpose::Fingerprint, kid(0x92), 1);
+    v.versions.push((
+        a,
+        version_view(same_ns_other_purpose, KeyVersionState::Active),
+    ));
+    for (b, state) in [
+        (0x93, KeyVersionState::Revoked),
+        (0x94, KeyVersionState::Retired),
+        (0x95, KeyVersionState::DecryptOnly),
+        (0x96, KeyVersionState::DestroyPending),
+    ] {
+        v.versions.push((
+            a,
+            version_view(kref(a, KeyPurpose::ObjectRecord, kid(b), 1), state),
+        ));
+    }
+    // (g) CT-KEY-09 unit part: another namespace's key ID is indistinguishable from a missing one.
+    let foreign = unwrapped(&v, &unwrap(vec![item_for_key(kid(0x91))]));
+    let missing = unwrapped(&v, &unwrap(vec![item_for_key(kid(0x90))]));
+    assert_eq!(foreign, missing);
+    item_refused(
+        &v,
+        item_for_key(kid(0x91)),
+        KeyStatus::KeyUnavailable,
+        UnwrapStep::KeyVersion,
+    );
+    // (g) a key of this namespace with another purpose.
+    item_refused(
+        &v,
+        item_for_key(kid(0x92)),
+        KeyStatus::NamespaceMismatch,
+        UnwrapStep::KeyVersion,
+    );
+    // (g) refusing states.
+    item_refused(
+        &v,
+        item_for_key(kid(0x93)),
+        KeyStatus::KeyRevoked,
+        UnwrapStep::KeyVersion,
+    );
+    for b in [0x94, 0x96] {
+        item_refused(
+            &v,
+            item_for_key(kid(b)),
+            KeyStatus::KeyUnavailable,
+            UnwrapStep::KeyVersion,
+        );
+    }
+    // PRESERVE: a DecryptOnly version still unwraps (SEAM-22 §3.7), bound to that version's key.
+    let out = unwrapped(&v, &unwrap(vec![item_for_key(kid(0x95))]));
+    let g = out[0].as_ref().unwrap();
+    assert_eq!(g.key, kref(a, KeyPurpose::ObjectRecord, kid(0x95), 1));
+    assert_eq!(
+        g.wrap_context.to_bytes(),
+        expected_context(kid(0x95), 1, 1).to_bytes()
     );
 }

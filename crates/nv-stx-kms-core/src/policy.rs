@@ -9,23 +9,25 @@
 //!
 //! Rows decided here (in table order, first refusal returned): 1, 2 (expiry), 2a, 3, 4, 5, 6, 8, 9 and 12. Rows 2
 //! (signature, audience, SPKI), 2b, 7, 10, 11 and 13 are decided at the session, by consensus or by the leader.
-//! Kinds: [`LeaseKind::Acquire`] and [`LeaseKind::Renew`] (slice 1, SEAM-22 0.2) and [`LeaseKind::DekBatch`] (slice 2,
-//! 0.3); `Unwrap` and `Rewrap` follow.
+//! Kinds: [`LeaseKind::Acquire`] and [`LeaseKind::Renew`] (slice 1, SEAM-22 0.2), [`LeaseKind::DekBatch`] (slice 2,
+//! 0.3) and [`LeaseKind::Unwrap`] (slice 3, 0.4: whole-entry rows, then per-item checks); `Rewrap` follows.
 
 use std::collections::BTreeSet;
 
 use aws_lc_rs::digest;
+use nv_stx_kms_proto::envelope::{KEY_CONTEXT_LEN, KeyContext, WrappedDek, derive_wrap_context};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, KeyTransportReport};
 use nv_stx_kms_proto::registry::{
     KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile, role_may_request,
 };
+use nv_stx_kms_proto::wrap_context::WrapContext;
 use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::canon::Cbe;
 use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration};
 use nv_stx_types::id::{
     AdmissionId, BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId,
-    LeaseId, NodeId, SecurityDomainId,
+    LeaseId, NodeId, RecordId, SecurityDomainId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -147,8 +149,8 @@ pub struct SessionFacts {
     pub transport: KeyTransportReport,
 }
 
-/// What an `IssueLease` entry asks for (first slice).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What an `IssueLease` entry asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LeaseKind {
     /// A new lease with the proposal's `lease_id`.
     Acquire,
@@ -166,19 +168,45 @@ pub enum LeaseKind {
         /// SHA-256(`count` u16 ‖ for each item: length u16 ‖ `wrapped_dek_value`), computed by the leader.
         wrapped_digest: [u8; 32],
     },
+    /// A remote unwrap (SEAM-22 §3.10 "Remote unwrap", 0.4; SEAM-15 `UnwrapDeks`): the items in request order. The
+    /// proposal's `selector`, `requested_ttl_ms` and `lease_id` are not read for this kind.
+    Unwrap {
+        /// `1..=64` items (SEAM-15 §3.24).
+        items: Vec<UnwrapItem>,
+    },
 }
 
-/// Projection of a `BucketEncryptionProfile` (SEAM-02 §3.10) that a pool batch is checked against (row 5).
+/// One `UnwrapDeks` item as the client sent it (SEAM-15 §3.13). Nothing in it is trusted: every field is checked
+/// against the KMS's own records before a grant (SEAM-22 §3.10 per-item checks). Its size is bounded by the frame
+/// `max_body` and by the strict envelope decoders.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnwrapItem {
+    /// The bucket encryption profile the client names.
+    pub bep: BucketEncryptionProfileId,
+    /// The record's KEY_CONTEXT value (SEAM-15 §3.7.1).
+    pub key_context: [u8; KEY_CONTEXT_LEN],
+    /// The record's WRAPPED_DEK value (SEAM-15 §3.7.4).
+    pub wrapped_dek_value: Vec<u8>,
+    /// The record the DEK belongs to (carried for the K1 record).
+    pub record_id: RecordId,
+}
+
+/// Projection of a `BucketEncryptionProfile` (SEAM-02 §3.10) that pool batches and unwraps are checked against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BepView {
     /// The security domain the profile is bound to.
     pub security_domain: SecurityDomainId,
-    /// Its record encryption suite code.
+    /// Its record encryption suite code (`ReprTag.code`).
     pub suite_code: u16,
+    /// Its record encryption suite version (`ReprTag.version`), bound by `WrapContext v1` (SEAM-22 0.4).
+    pub suite_version: u16,
 }
 
 /// The largest batch any policy may allow (SEAM-15 `IssueDekBatch`, count ≤ 256).
 pub const MAX_DEK_BATCH: u16 = 256;
+
+/// The most items one `UnwrapDeks` request may carry (SEAM-15 §3.24).
+pub const MAX_UNWRAP_ITEMS: usize = 64;
 
 /// Encryption suite code `none` (SEAM-02 §3.11): such a bucket never receives payload keys.
 pub const SUITE_NONE: u16 = 0x0201;
@@ -393,6 +421,61 @@ pub enum LeaseDecision {
     },
     /// Refused.
     Denied(KeyStatus, DenyDetail),
+    /// A remote unwrap that passed every whole-entry check (SEAM-22 §3.10 "Remote unwrap", 0.4): one outcome per item,
+    /// in request order. No lease record is written; one K1 record in the entry covers every item.
+    Unwrapped {
+        /// Per-item outcomes.
+        items: Vec<Result<UnwrapGrant, UnwrapRefusal>>,
+        /// The entry's authority stamp.
+        issued: AuthorityStamp,
+        /// The entry's K1 audit index.
+        audit: AuditIndex,
+    },
+}
+
+/// A granted unwrap item: the member answering the client unwraps the DEK under `key` with `wrap_context` as its
+/// context after commit (row 13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwrapGrant {
+    /// The wrapping version's reference, from the KMS's own version record (never the client's bytes).
+    pub key: KeyRef,
+    /// The context derived from KMS-held facts and the item's envelope.
+    pub wrap_context: WrapContext,
+    /// The item's record.
+    pub record_id: RecordId,
+}
+
+/// The per-item check that refused (SEAM-22 §3.10 per-item checks (a)-(h)). For the K1 record and tests only: the
+/// client receives only the [`KeyStatus`], so an outcome never says more than the status does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnwrapStep {
+    /// (a) KEY_CONTEXT does not decode.
+    KeyContext,
+    /// (b) KEY_CONTEXT names another BEP than the item.
+    Bep,
+    /// (c) KEY_CONTEXT names another purpose than the request domain.
+    Purpose,
+    /// (d) KEY_CONTEXT names another key authority.
+    Authority,
+    /// (e) The BEP is missing in the namespace, bound to another security domain, or has a `none`/invalid suite.
+    Profile,
+    /// (f) WRAPPED_DEK does not decode.
+    WrappedDek,
+    /// (f) WRAPPED_DEK's release mode is not `prewrapped-pool`.
+    ReleaseMode,
+    /// (g) The wrapping version is missing in the namespace, foreign to the domain, or in a refusing state.
+    KeyVersion,
+    /// (h) `WrapContext v1` cannot be derived.
+    WrapContext,
+}
+
+/// Why one unwrap item was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnwrapRefusal {
+    /// The status the client receives for this item.
+    pub status: KeyStatus,
+    /// The check that refused.
+    pub step: UnwrapStep,
 }
 
 type Refusal = (KeyStatus, DenyDetail);
@@ -423,15 +506,29 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
     let purpose = p.domain.purpose();
     let t = &p.leader_received_at;
 
-    // Malformed proposal.
-    if p.requested_ttl_ms == 0 || p.ops.is_empty() || !purpose.ops().contains(p.ops) {
+    // Malformed proposal (`requested_ttl_ms` is not read for a remote unwrap, which writes no lease).
+    let unwrap = matches!(p.kind, LeaseKind::Unwrap { .. });
+    if (!unwrap && p.requested_ttl_ms == 0) || p.ops.is_empty() || !purpose.ops().contains(p.ops) {
         return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Proposal));
     }
     if *p.domain.scope() != scope {
         // SEAM-22 INV-KMS-05: a session decides only for its own namespace scope.
         return Err(refuse(KeyStatus::NamespaceMismatch, DenyRow::Proposal));
     }
-    if let LeaseKind::DekBatch { count, .. } = p.kind {
+    if let LeaseKind::Unwrap { items } = &p.kind {
+        // Remote unwrap shape (SEAM-22 §3.10 "Remote unwrap"): unwrap only, pool mode, 1..=64 items, and a purpose
+        // bound to a security domain (BEP-bound envelopes); a namespace-wide purpose releases a working key instead.
+        if p.ops != KeyOps::UNWRAP
+            || p.mode != ReleaseMode::PrewrappedPool
+            || items.is_empty()
+            || items.len() > MAX_UNWRAP_ITEMS
+            || purpose.is_namespace_wide()
+        {
+            return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Proposal));
+        }
+    }
+    if let LeaseKind::DekBatch { count, .. } = &p.kind {
+        let count = *count;
         // Pool batch shape (SEAM-22 §3.10 "Pool batches"): wrap only, pool mode, a version fixed by the leader.
         let exact = matches!(p.selector, KeySelector::Exact { .. });
         if p.ops != KeyOps::WRAP || p.mode != ReleaseMode::PrewrappedPool || !exact || count == 0 {
@@ -440,7 +537,7 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
     }
 
     // Renewal resolution (SEAM-22 §3.10 "Renewal").
-    let prior = match p.kind {
+    let prior = match &p.kind {
         LeaseKind::Acquire | LeaseKind::DekBatch { .. } => {
             if view.lease(&scope, p.lease_id).is_some() {
                 return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Proposal));
@@ -448,6 +545,8 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
             None
         }
         LeaseKind::Renew => Some(resolve_renewal(view, p)?),
+        // A remote unwrap writes no lease, so its `lease_id` is not read.
+        LeaseKind::Unwrap { .. } => None,
     };
 
     // Row 1: the session transport meets every profile the scope requires.
@@ -487,8 +586,11 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
     let domain = domain.ok_or(refuse(KeyStatus::NamespaceInactive, DenyRow::DomainState))?;
     let state_ok = match (domain.state, domain.restore_phase) {
         (DomainState::Active, _) => true,
+        // A remote unwrap is a data-path grant, never a restore-staging lease (SEAM-22 §3.8).
         (DomainState::Restoring, Some(RestorePhase::Staging)) => {
-            restore_staging_lease(r.role, purpose, p.ops) && view.is_restore_target(&scope, r)
+            !unwrap
+                && restore_staging_lease(r.role, purpose, p.ops)
+                && view.is_restore_target(&scope, r)
         }
         _ => false,
     };
@@ -518,12 +620,12 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
         return Err(refuse(KeyStatus::NamespaceMismatch, DenyRow::Namespace));
     }
     // Row 5, pool batches: the BEP belongs to this namespace (another namespace's reads as missing) and to the domain.
-    if let LeaseKind::DekBatch {
+    if let &LeaseKind::DekBatch {
         count,
         bep,
         suite_code,
         ..
-    } = p.kind
+    } = &p.kind
     {
         let profile = view
             .bep(&scope, bep)
@@ -543,6 +645,11 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
         if count > policy.pool_max_batch.min(MAX_DEK_BATCH) {
             return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::PoolBatch));
         }
+    }
+
+    // A remote unwrap continues with rows 8, 9 (evidence term) and 12 for the entry, then rows 5-6 per item.
+    if let LeaseKind::Unwrap { items } = &p.kind {
+        return decide_unwrap(view, p, &policy, items);
     }
 
     // Row 6: the selected version, looked up only within this namespace (another namespace's key reads as missing).
@@ -594,19 +701,7 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
     .unwrap_or(p.requested_ttl_ms);
     let renew_after_ms = renew_after(ttl_ms, r.node_id, p.lease_id);
 
-    // Row 12: the K1 record is written by this entry, so the audit reserve must admit a mutation.
-    if matches!(
-        view.audit_tier(),
-        AuditReserveTier::MutationFloor | AuditReserveTier::RecoveryFloor
-    ) {
-        return Err((
-            KeyStatus::Unavailable,
-            DenyDetail {
-                row: DenyRow::AuditReserve,
-                code: Some("TEL_AUDIT_RESERVE_FULL"),
-            },
-        ));
-    }
+    audit_reserve(view)?;
 
     // Grant.
     let renewals = match &prior {
@@ -636,8 +731,8 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
             revocation_seq_at_issue: view.revocation_seq(),
             policy_generation: policy.policy_generation,
             transport_digest,
-            pool: match p.kind {
-                LeaseKind::DekBatch {
+            pool: match &p.kind {
+                &LeaseKind::DekBatch {
                     count,
                     wrapped_digest,
                     ..
@@ -645,11 +740,139 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
                     count,
                     wrapped_digest,
                 }),
-                LeaseKind::Acquire | LeaseKind::Renew => None,
+                LeaseKind::Acquire | LeaseKind::Renew | LeaseKind::Unwrap { .. } => None,
             },
             audit,
         }),
         renew_after_ms,
+    })
+}
+
+/// Row 12: the K1 record is written by this entry, so the audit reserve must admit a mutation.
+fn audit_reserve<V: StateView + ?Sized>(view: &V) -> Result<(), Refusal> {
+    if matches!(
+        view.audit_tier(),
+        AuditReserveTier::MutationFloor | AuditReserveTier::RecoveryFloor
+    ) {
+        return Err((
+            KeyStatus::Unavailable,
+            DenyDetail {
+                row: DenyRow::AuditReserve,
+                code: Some("TEL_AUDIT_RESERVE_FULL"),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// The rest of a remote unwrap after rows 1-5 (SEAM-22 §3.10 "Remote unwrap"): rows 8, 9 (evidence term only) and
+/// 12 for the whole entry, then the per-item checks.
+fn decide_unwrap<V: StateView + ?Sized>(
+    view: &V,
+    p: &LeaseProposal,
+    policy: &PolicyView,
+    items: &[UnwrapItem],
+) -> Result<LeaseDecision, Refusal> {
+    // Row 8: the policy admits pool mode (the shape already fixed the mode; no working key leaves custody).
+    if !policy.modes.contains(&p.mode) {
+        return Err(refuse(KeyStatus::ModeNotPermitted, DenyRow::Mode));
+    }
+    // Row 9: no lease to clamp, but no DEK is released on evidence possibly expired at the leader's upper bound.
+    if p.leader_received_at
+        .possibly_reached(p.session.evidence_expires)
+    {
+        return Err(refuse(KeyStatus::DeniedAdmission, DenyRow::Ttl));
+    }
+    audit_reserve(view)?;
+
+    // SEAM-22 INV-KMS-05: every item is decided here, at apply, from the replicated state and the entry alone.
+    let items = items
+        .iter()
+        .map(|item| decide_unwrap_item(view, p, item))
+        .collect();
+    let (issued, audit) = view.applying();
+    Ok(LeaseDecision::Unwrapped {
+        items,
+        issued,
+        audit,
+    })
+}
+
+/// Per-item checks (a)-(h) of SEAM-22 §3.10 "Remote unwrap", in order.
+fn decide_unwrap_item<V: StateView + ?Sized>(
+    view: &V,
+    p: &LeaseProposal,
+    item: &UnwrapItem,
+) -> Result<UnwrapGrant, UnwrapRefusal> {
+    let deny = |status, step| UnwrapRefusal { status, step };
+    let scope = p.session.scope;
+    let authority = view.authority_id();
+
+    // (a)-(d): the KEY_CONTEXT decodes and agrees with the item, the request domain and this authority.
+    // SEAM-15 INV-KEY-10: a caller-supplied envelope is checked against namespace, domain and purpose before use.
+    let kc = KeyContext::from_bytes(&item.key_context)
+        .map_err(|_| deny(KeyStatus::EnvelopeInvalid, UnwrapStep::KeyContext))?;
+    if kc.bep != item.bep {
+        return Err(deny(KeyStatus::EnvelopeInvalid, UnwrapStep::Bep));
+    }
+    if kc.purpose != p.domain.purpose() {
+        return Err(deny(KeyStatus::NamespaceMismatch, UnwrapStep::Purpose));
+    }
+    if kc.key_provider != authority {
+        return Err(deny(KeyStatus::NamespaceMismatch, UnwrapStep::Authority));
+    }
+
+    // (e): the BEP, looked up only within this namespace (another namespace's reads as missing), in the request's
+    // security domain, with a payload suite.
+    let profile = view
+        .bep(&scope, item.bep)
+        .ok_or(deny(KeyStatus::NamespaceMismatch, UnwrapStep::Profile))?;
+    if Some(profile.security_domain) != p.domain.security_domain() {
+        return Err(deny(KeyStatus::NamespaceMismatch, UnwrapStep::Profile));
+    }
+    // SEAM-15 INV-KEY-01: a `none` bucket (or an invalid suite) never receives payload keys.
+    if matches!(profile.suite_code, SUITE_NONE | SUITE_INVALID) {
+        return Err(deny(KeyStatus::EnvelopeInvalid, UnwrapStep::Profile));
+    }
+
+    // (f): the WRAPPED_DEK decodes (unknown sub-TLVs refused, SEAM-15 §3.7.4) and needs the KMS (mode 2).
+    let wd = WrappedDek::from_bytes(&item.wrapped_dek_value)
+        .map_err(|_| deny(KeyStatus::EnvelopeInvalid, UnwrapStep::WrappedDek))?;
+    if wd.release_mode != ReleaseMode::PrewrappedPool {
+        return Err(deny(KeyStatus::ModeNotPermitted, UnwrapStep::ReleaseMode));
+    }
+
+    // (g): the wrapping version, looked up only within this namespace; the client's key ID is only a lookup handle.
+    // SEAM-15 INV-KEY-10: another namespace's key is indistinguishable from a missing one (CT-KEY-09).
+    let version = view
+        .version(&scope, wd.key_id, wd.key_version)
+        .ok_or(deny(KeyStatus::KeyUnavailable, UnwrapStep::KeyVersion))?;
+    if *version.key.domain() != p.domain || *version.key.authority() != authority {
+        return Err(deny(KeyStatus::NamespaceMismatch, UnwrapStep::KeyVersion));
+    }
+    match version.state {
+        KeyVersionState::Active | KeyVersionState::DecryptOnly => {}
+        KeyVersionState::Revoked => {
+            return Err(deny(KeyStatus::KeyRevoked, UnwrapStep::KeyVersion));
+        }
+        _ => return Err(deny(KeyStatus::KeyUnavailable, UnwrapStep::KeyVersion)),
+    }
+
+    // (h): the context, from the KMS's own records (scope, the BEP's domain and suite) plus the checked envelope.
+    // SEAM-15 INV-KEY-14: the suite and domain come from the BEP record, never from the client.
+    let wrap_context = derive_wrap_context(
+        scope,
+        Some(profile.security_domain),
+        profile.suite_code,
+        profile.suite_version,
+        &kc,
+        &wd,
+    )
+    .map_err(|_| deny(KeyStatus::EnvelopeInvalid, UnwrapStep::WrapContext))?;
+    Ok(UnwrapGrant {
+        key: version.key,
+        wrap_context,
+        record_id: item.record_id,
     })
 }
 
