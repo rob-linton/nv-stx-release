@@ -1,5 +1,5 @@
 <!-- x-nv-stx-seam: SEAM-18 -->
-<!-- x-nv-stx-seam-version: 0.7 -->
+<!-- x-nv-stx-seam-version: 0.8 -->
 # Live telemetry frames v1: NVTB, NVTC, NVTA, NVTF
 
 Owner: SEAM-18 (§3.16, §3.20, §3.22). The seam names this file as the single definition of the live-telemetry
