@@ -1,0 +1,233 @@
+//! Unsigned development packages from `cargo xtask dist` outputs (WP-D1-05 task 3; SEAM-19 §3.14).
+//!
+//! [`dev_package_from_dist`] turns one dist output directory's bytes (binary, build record, SBOM, unsafe/FFI
+//! inventory) into an unsigned manifest plus its file list, for [`crate::ArtifactWriter`]. It never signs and never
+//! reads the filesystem. The publisher is the reserved `dev-local` (SEAM-19 §3.14). Every manifest value comes from
+//! the build record or from the caller's explicit options; nothing is guessed (`kernel_min`, `resources` and
+//! `security_version` have no SEAM-19 default).
+
+use crate::digest::{hex, sha256};
+use crate::manifest::{ArtifactManifest, FileMode};
+use serde_json::{Value, json};
+use std::fmt;
+
+/// The reserved publisher of unsigned development builds (SEAM-19 §3.14).
+pub const DEV_PUBLISHER: &str = "dev-local";
+
+/// The configless descriptor: an empty object schema that admits no key (the SEAM-16 INV-EXT-45 form).
+pub const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
+
+/// Package paths inside the `.nvx`.
+pub const BUILD_RECORD_PATH: &str = "share/build-record.v1.json";
+/// SBOM path inside the `.nvx`.
+pub const SBOM_PATH: &str = "share/sbom.cdx.json";
+/// Unsafe/FFI inventory path inside the `.nvx`.
+pub const UNSAFE_INVENTORY_PATH: &str = "share/unsafe-inventory.json";
+/// Configuration descriptor path inside the `.nvx`.
+pub const CONFIG_PATH: &str = "share/config.schema.json";
+
+/// The files of one `cargo xtask dist` output directory.
+pub struct DistInputs<'a> {
+    /// Artifact (binary) name: the directory name and the binary's file name.
+    pub artifact: &'a str,
+    pub binary: &'a [u8],
+    pub build_record: &'a [u8],
+    pub sbom: &'a [u8],
+    pub unsafe_inventory: &'a [u8],
+}
+
+/// The caller's declarations: values the build record cannot supply.
+#[derive(Clone, Debug)]
+pub struct DevPackOptions {
+    pub artifact_kind: String,
+    pub execution_class: String,
+    /// `tool`, `service` or `worker`.
+    pub entry_kind: String,
+    /// Minimum kernel, `major.minor`.
+    pub kernel_min: String,
+    pub memory_bytes: u64,
+    pub cpu_milli: u64,
+    pub security_version: u32,
+    pub license_spdx: String,
+    /// Mark the package development-only even for a release build.
+    pub force_development_only: bool,
+}
+
+/// An assembled, unsigned development package: the manifest template and the files in their `.nvx` order.
+pub struct DevPackage {
+    pub manifest: ArtifactManifest,
+    pub files: Vec<(String, FileMode, Vec<u8>)>,
+    pub development_only: bool,
+}
+
+/// Why a dist output cannot become a development package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssembleError {
+    /// The build record is unreadable or lacks a field.
+    Record(String),
+    /// The build record does not describe this binary, or describes a dirty release.
+    Binding(String),
+    /// The resulting manifest does not satisfy the manifest schema or its cross-references.
+    Manifest(String),
+}
+
+impl fmt::Display for AssembleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssembleError::Record(m) => write!(f, "build record: {m}"),
+            AssembleError::Binding(m) => write!(f, "build record does not bind this binary: {m}"),
+            AssembleError::Manifest(m) => write!(f, "manifest: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for AssembleError {}
+
+fn text<'v>(v: &'v Value, path: &[&str]) -> Result<&'v str, AssembleError> {
+    path.iter()
+        .try_fold(v, |acc, k| acc.get(*k))
+        .and_then(Value::as_str)
+        .ok_or_else(|| AssembleError::Record(format!("missing string {}", path.join("."))))
+}
+
+/// Whether a build is development-only: a `dev` profile, any `failpoint*` feature, or the caller's choice
+/// (MASTER_PLAN §9.5.13 task 3: "`development_only = true` for debug and failpoint builds").
+pub fn is_development_only(profile: &str, features: &[String], force: bool) -> bool {
+    force || profile == "dev" || features.iter().any(|f| f.starts_with("failpoint"))
+}
+
+/// Builds the unsigned manifest and the file list for one dist output (see the module doc).
+pub fn dev_package_from_dist(
+    d: &DistInputs<'_>,
+    o: &DevPackOptions,
+) -> Result<DevPackage, AssembleError> {
+    let rec: Value = serde_json::from_slice(d.build_record)
+        .map_err(|e| AssembleError::Record(format!("not JSON: {e}")))?;
+    let package = text(&rec, &["package"])?;
+    let version = text(&rec, &["version"])?;
+    let profile = text(&rec, &["profile"])?;
+    let revision = text(&rec, &["source", "revision"])?;
+    let artifact = text(&rec, &["artifact"])?;
+    if artifact != d.artifact {
+        return Err(AssembleError::Binding(format!(
+            "record names artifact {artifact:?}, the dist directory holds {:?}",
+            d.artifact
+        )));
+    }
+    // SEAM-19 INV-DEP-51: the record must describe exactly this binary (the writer checks only the manifest's own
+    // cross-references, so the content binding is checked here; the self-verify repeats it at step 4)
+    let want = text(&rec, &["binary", "sha256"])?;
+    let got = hex(&sha256(d.binary));
+    if want != got {
+        return Err(AssembleError::Binding(format!(
+            "binary.sha256 {want} != {got}"
+        )));
+    }
+    let dirty = rec
+        .get("source")
+        .and_then(|s| s.get("dirty"))
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AssembleError::Record("missing bool source.dirty".into()))?;
+    if profile == "release" && dirty {
+        // the same rule xtask applies to its own records
+        return Err(AssembleError::Binding(
+            "a release build from a dirty tree".into(),
+        ));
+    }
+    let features: Vec<String> = rec
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AssembleError::Record("missing array features".into()))?
+        .iter()
+        .map(|f| f.as_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| AssembleError::Record("non-string feature".into()))?;
+    let development_only = is_development_only(profile, &features, o.force_development_only);
+    let glibc = text(&rec, &["binary", "glibc_max"])?;
+    let glibc_max = glibc.strip_prefix("GLIBC_").unwrap_or(glibc);
+    let short_rev = revision
+        .get(..12)
+        .ok_or_else(|| AssembleError::Record("source.revision shorter than 12".into()))?;
+    let entry_path = format!("bin/{artifact}");
+    let manifest_value = json!({
+        "schema": "nv-stx.artifact.v1",
+        "artifact_kind": o.artifact_kind,
+        "name": package,
+        "version": version,
+        "release_id": format!("{package}-{version}-dev-{short_rev}"),
+        "publisher": {"id": DEV_PUBLISHER, "display": "local development build"},
+        "execution_class": o.execution_class,
+        "target": {
+            "triple": text(&rec, &["target"])?,
+            "cpu_features": [text(&rec, &["cpu_baseline"])?],
+            "glibc_max": glibc_max,
+            "kernel_min": o.kernel_min,
+            "os": [], "bsp": [], "cards": []
+        },
+        "abi": {},
+        "entrypoints": [{"name": artifact, "path": entry_path, "kind": o.entry_kind}],
+        "files": [],
+        "dependencies": [],
+        "privileges": {},
+        "resources": {
+            "memory_bytes": o.memory_bytes, "memlock_bytes": 0, "cpu_milli": o.cpu_milli,
+            "hugepages_2m": 0, "disk_bytes": 0
+        },
+        "config": {"descriptor_path": CONFIG_PATH, "schema_sha256": hex(&sha256(CONFIGLESS_SCHEMA))},
+        "build": {
+            "source_revision": revision,
+            "source_tree_sha256": text(&rec, &["source", "tree_sha256"])?,
+            "lockfile_sha256": text(&rec, &["lockfile_sha256"])?,
+            "toolchain_rustc": text(&rec, &["toolchain", "rustc"])?,
+            "records": [{"entrypoint": artifact, "path": BUILD_RECORD_PATH}]
+        },
+        "sbom": {"path": SBOM_PATH, "format": "cyclonedx-json"},
+        "license": {"spdx": o.license_spdx, "redistribution": false},
+        "development_only": development_only,
+        "security_version": o.security_version,
+        "total_size_bytes": 0
+    });
+    let manifest: ArtifactManifest = serde_json::from_value(manifest_value)
+        .map_err(|e| AssembleError::Manifest(e.to_string()))?;
+    let files = vec![
+        (entry_path, FileMode::Executable, d.binary.to_vec()),
+        (
+            BUILD_RECORD_PATH.into(),
+            FileMode::ReadOnly,
+            d.build_record.to_vec(),
+        ),
+        (SBOM_PATH.into(), FileMode::ReadOnly, d.sbom.to_vec()),
+        (
+            UNSAFE_INVENTORY_PATH.into(),
+            FileMode::ReadOnly,
+            d.unsafe_inventory.to_vec(),
+        ),
+        (
+            CONFIG_PATH.into(),
+            FileMode::ReadOnly,
+            CONFIGLESS_SCHEMA.to_vec(),
+        ),
+    ];
+    Ok(DevPackage {
+        manifest,
+        files,
+        development_only,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_only_rule() {
+        assert!(is_development_only("dev", &[], false));
+        assert!(is_development_only(
+            "release",
+            &["failpoints".into()],
+            false
+        ));
+        assert!(is_development_only("release", &[], true));
+        assert!(!is_development_only("release", &["tls".into()], false));
+    }
+}

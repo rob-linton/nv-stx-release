@@ -1457,6 +1457,7 @@ dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
  "nv-stx-package",
+ "serde_json",
 ]
 
 [[package]]

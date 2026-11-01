@@ -7,6 +7,7 @@
 //! - [`verify_stream`] / [`verify_slice`]: SEAM-19 §3.15 steps 2-14 with bounded memory.
 //! - [`ArtifactWriter`]: the `.nvx` v1 writer (two-pass, streaming).
 //! - [`TrustPolicy`]: the package trust policy with the F83 fixture-key rule.
+//! - [`assemble::dev_package_from_dist`]: unsigned `dev-local` manifests from `cargo xtask dist` outputs (WP-D1-05).
 //!
 //! Golden fixtures (`schemas/formats/fixtures/artifact/`) come from the independent reference
 //! `tools/fixture-ref/nvx.py`; `tests/ct_dep_11_nvx_golden.rs` requires this crate to reproduce every verdict.
@@ -21,6 +22,7 @@
     clippy::arithmetic_side_effects
 )]
 
+pub mod assemble;
 pub mod digest;
 pub mod dsse;
 pub mod error;

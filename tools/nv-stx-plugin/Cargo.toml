@@ -10,6 +10,8 @@ publish.workspace = true
 nv-stx-mgmt-api = { workspace = true, features = ["client", "dev"] }
 nv-stx-package = { workspace = true }
 nv-stx-config = { workspace = true }
+# `pack` summary and the `.nvx.json` sidecar
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
