@@ -11,6 +11,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
+use aws_lc_rs::rand::SecureRandom;
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1, EcdsaKeyPair, UnparsedPublicKey};
 use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::error::DomainError;
@@ -389,6 +391,12 @@ pub struct UnsealManifest {
 impl UnsealManifest {
     /// Every rule of SEAM-22 §3.14 that is not a count or a byte-level rule.
     fn check(&self) -> Result<(), ManifestCbeError> {
+        self.check_body()?;
+        self.check_signatures()
+    }
+
+    /// The rules on everything the signing input covers (all fields but the signatures).
+    fn check_body(&self) -> Result<(), ManifestCbeError> {
         use ManifestCbeError::{Invalid, ItemCount};
         nonzero_id(&self.authority_id, "authority_id")?;
         if self.threshold == 0 || self.threshold > self.share_count || self.share_count > MAX_SHARES
@@ -446,6 +454,12 @@ impl UnsealManifest {
         if self.store_format == 0 {
             return Err(Invalid("store_format"));
         }
+        Ok(())
+    }
+
+    /// The rules on the signature list.
+    fn check_signatures(&self) -> Result<(), ManifestCbeError> {
+        use ManifestCbeError::{Invalid, ItemCount};
         if self.signatures.is_empty() || self.signatures.len() > MAX_SIGNATURES as usize {
             return Err(ItemCount);
         }
@@ -498,10 +512,12 @@ impl UnsealManifest {
     /// The signing input: `"nvstx-kms-unseal-manifest-v1"` ‖ the manifest bytes up to, not including, the signatures
     /// count. Every signature covers the same input; the prefix separates it from every other use of AuSK.
     ///
+    /// It covers no signature, so it is defined (and checked) before the first signature exists.
+    ///
     /// # Errors
-    /// As [`UnsealManifest::to_cbe_bytes`].
+    /// As [`UnsealManifest::to_cbe_bytes`], for the body rules only.
     pub fn signing_input(&self) -> Result<Vec<u8>, ManifestCbeError> {
-        self.check()?;
+        self.check_body()?;
         let mut w = Writer::new();
         w.raw(UNSEAL_MANIFEST_SIGNING_PREFIX);
         self.encode_body(&mut w)?;
@@ -605,4 +621,110 @@ impl UnsealManifest {
         m.check()?;
         Ok(m)
     }
+
+    /// Signs with an AuSK ECDSA P-384 key (SEAM-15 §3.18 `0x0001 ecdsa-p384-sha384`: DER over SHA-384 of the
+    /// signing input) and puts the entry in place of any earlier entry of that algorithm.
+    ///
+    /// # Errors
+    /// [`ManifestSigError::Encoding`] if the body breaks a §3.14 rule or the result could not encode;
+    /// [`ManifestSigError::Sign`] if the library refuses to sign.
+    pub fn sign_ecdsa_p384(
+        &mut self,
+        key: &EcdsaKeyPair,
+        signer_key_id: Id16,
+        rng: &dyn SecureRandom,
+    ) -> Result<(), ManifestSigError> {
+        let input = self.signing_input().map_err(ManifestSigError::Encoding)?;
+        // SEAM-15 OD-KEY-23: the AuSK signing key's state lives in aws-lc's heap, outside the locked arena.
+        let sig = key.sign(rng, &input).map_err(|_| ManifestSigError::Sign)?;
+        self.signatures
+            .retain(|s| s.sig_alg != SigAlg::EcdsaP384Sha384);
+        self.signatures.push(RecordSignature {
+            sig_alg: SigAlg::EcdsaP384Sha384,
+            signer_key_id,
+            signature: sig.as_ref().to_vec(),
+        });
+        self.signatures.sort_by_key(|s| s.sig_alg as u16);
+        self.check().map_err(ManifestSigError::Encoding)
+    }
+
+    /// Verifies every signature entry against the pinned AuSK keys (the development trust anchor, SEAM-22 §3.18).
+    /// Every entry must name a pinned key of the same algorithm and must verify, so no entry is ever skipped; an
+    /// `ml-dsa-65` entry is [`ManifestSigError::Unsupported`] in M1 and fails closed.
+    ///
+    /// # Errors
+    /// The first failing entry's class.
+    pub fn verify_signatures(&self, pinned: &[PinnedKey<'_>]) -> Result<(), ManifestSigError> {
+        // SEAM-22 INV-KMS-29: a manifest whose signature does not verify is never trusted for unseal.
+        let input = self.signing_input().map_err(ManifestSigError::Encoding)?;
+        if self.signatures.is_empty() {
+            return Err(ManifestSigError::Encoding(ManifestCbeError::ItemCount));
+        }
+        for s in &self.signatures {
+            let key = pinned
+                .iter()
+                .find(|p| p.sig_alg == s.sig_alg && p.signer_key_id == s.signer_key_id)
+                .ok_or(ManifestSigError::NoPinnedKey)?;
+            match s.sig_alg {
+                SigAlg::EcdsaP384Sha384 => {
+                    if key.public_key.len() != P384_SEC1_LEN
+                        || key.public_key.first() != Some(&0x04)
+                    {
+                        return Err(ManifestSigError::BadPublicKey);
+                    }
+                    UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, key.public_key)
+                        .verify(&input, &s.signature)
+                        .map_err(|_| ManifestSigError::BadSignature)?;
+                }
+                SigAlg::MlDsa65 => return Err(ManifestSigError::Unsupported),
+            }
+        }
+        Ok(())
+    }
 }
+
+/// Length of an ECDSA P-384 public key in SEC1 uncompressed form (`0x04 ‖ X ‖ Y`, SEAM-15 §3.18).
+pub const P384_SEC1_LEN: usize = 97;
+
+/// A pinned AuSK public key (the development authority trust anchor, SEAM-22 §3.18).
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedKey<'a> {
+    /// Algorithm.
+    pub sig_alg: SigAlg,
+    /// The AuSK `key_id` the manifest's entries name.
+    pub signer_key_id: Id16,
+    /// The public key: for `ecdsa-p384-sha384`, the SEC1 uncompressed point (97 bytes).
+    pub public_key: &'a [u8],
+}
+
+/// Why a manifest could not be signed or its signatures did not verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSigError {
+    /// The manifest breaks a §3.14 rule.
+    Encoding(ManifestCbeError),
+    /// An entry names no pinned key of its algorithm.
+    NoPinnedKey,
+    /// The pinned public key is not a 97-byte SEC1 uncompressed point.
+    BadPublicKey,
+    /// The signature does not verify.
+    BadSignature,
+    /// The algorithm cannot be verified in this release (`ml-dsa-65` before M2).
+    Unsupported,
+    /// The library refused to sign.
+    Sign,
+}
+
+impl fmt::Display for ManifestSigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encoding(e) => write!(f, "manifest: {e}"),
+            Self::NoPinnedKey => f.write_str("no pinned AuSK key for a signature entry"),
+            Self::BadPublicKey => f.write_str("pinned AuSK key is not a SEC1 P-384 point"),
+            Self::BadSignature => f.write_str("manifest signature does not verify"),
+            Self::Unsupported => f.write_str("signature algorithm not verifiable in this release"),
+            Self::Sign => f.write_str("signing failed"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestSigError {}

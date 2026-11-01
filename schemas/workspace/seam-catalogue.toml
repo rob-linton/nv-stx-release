@@ -122,7 +122,7 @@ skill   = ".claude/skills/nv-stx-seam-authn-authz/SKILL.md"
 id      = "SEAM-15"
 slug    = "key-provider"
 code    = "KEY"
-version = "0.7"
+version = "0.8"
 doc     = "PLANS/architecture/seams/SEAM-15-key-provider.md"
 skill   = ".claude/skills/nv-stx-seam-key-provider/SKILL.md"
 

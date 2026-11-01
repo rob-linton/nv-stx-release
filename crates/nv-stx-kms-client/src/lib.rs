@@ -5,4 +5,4 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
-pub const SEAM_VERSION: &str = "0.7";
+pub const SEAM_VERSION: &str = "0.8";

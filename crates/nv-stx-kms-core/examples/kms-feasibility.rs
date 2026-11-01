@@ -50,13 +50,23 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_kms_core::hierarchy::{
-    EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
-    verify_commitment,
+    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_unwrap,
+    kwp_ctx_v1_wrap, verify_commitment,
+};
+use nv_stx_kms_core::seal::manifest::{
+    EscrowRecord, EscrowScope, OfficerEntry, PinnedKey, ReleaseFloor, SecretKind, UnsealManifest,
+    WRAPPED_LEN,
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
 use nv_stx_kms_core::secret_memory::SecretArena;
+use nv_stx_kms_proto::registry::SigAlg;
 use zeroize::Zeroizing;
 
 const EXIT_OK: u8 = 0;
@@ -101,11 +111,15 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "status" => cmd_status(rest),
         Some((cmd, rest)) if cmd == "scan" => cmd_scan(rest),
         Some((cmd, rest)) if cmd == "ceremony-selftest" => cmd_ceremony(rest),
+        Some((cmd, rest)) if cmd == "genesis" => cmd_genesis(rest),
+        Some((cmd, rest)) if cmd == "unseal" => cmd_unseal(rest),
         _ => {
             eprintln!(
                 "usage: kms-feasibility status [--profile development] [--arena-bytes N]\n       \
                  kms-feasibility scan --canary-fd N [--planted P]... PATH...\n       \
-                 kms-feasibility ceremony-selftest --k K --n N"
+                 kms-feasibility ceremony-selftest --k K --n N\n       \
+                 kms-feasibility genesis --state-dir D --k K --n N --share-out-fd F... --ausk-public-out P\n       \
+                 kms-feasibility unseal --state-dir D --ausk-public P --share-fd F..."
             );
             EXIT_REFUSED
         }
@@ -634,7 +648,10 @@ fn corrupt_share(s: &Share) -> Result<Share, String> {
 }
 
 /// Genesis then seal: returns the shares (the only path to ARR) and the sealed, secret-free state.
-fn genesis(params: ShamirParams, rng: &SystemRandom) -> Result<(Vec<Share>, Sealed), String> {
+fn selftest_genesis(
+    params: ShamirParams,
+    rng: &SystemRandom,
+) -> Result<(Vec<Share>, Sealed), String> {
     // SEAM-22 INV-KMS-31: secrets live in the locked, non-dumpable arena.
     let page = rustix::param::page_size();
     let arena = SecretArena::new(page, SECRET_LEN).map_err(|e| e.to_string())?;
@@ -718,7 +735,7 @@ fn ceremony(k: u8, n: u8) -> Result<Vec<(&'static str, Clause)>, String> {
         ShamirParams::production(k, n).map_err(|e| format!("parameters: {e:?}"))?
     };
     let rng = SystemRandom::new();
-    let (shares, sealed) = genesis(params, &rng)?;
+    let (shares, sealed) = selftest_genesis(params, &rng)?;
     let take = |idx: &[usize]| -> Result<Vec<Share>, String> {
         idx.iter()
             .map(|&i| {
@@ -842,6 +859,444 @@ fn cmd_ceremony(args: &[String]) -> u8 {
         eprintln!("kms-feasibility ceremony-selftest: {e}");
         EXIT_REFUSED
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// genesis and unseal across processes (slice 2)
+//
+// Genesis generates ARR, SEK (generation 1), the canary and an AuSK ECDSA P-384 key, writes the shares to
+// descriptors, the AuSK public key (the development trust anchor, SEAM-22 §3.18) to a file, and the signed unseal
+// manifest (SEAM-22 §3.14) to `<state-dir>/unseal/manifest.v1`; then it exits, which is the seal: nothing secret is
+// persisted. This slice persists no SEK-encrypted state (the state-store records are not encoded yet), so the AuSK
+// private key is dropped after signing, and unseal verifies the manifest against the pinned public key. Unseal
+// reconstructs ARR from shares read from descriptors, checks `arr_commitment`, unwraps SEK and the canary, verifies
+// the AuSK signature and the release floor, and drops everything.
+
+/// The artifact name this tool writes into `min_software` and accepts.
+const TOOL_ARTIFACT: &str = "kms-feasibility";
+/// This build's SEAM-19 `security_version`; a manifest whose floor is higher is refused (INV-KMS-29).
+const TOOL_SECURITY_VERSION: u32 = 1;
+/// Largest manifest this tool reads (a 16-officer, 64-escrow, 2-signature manifest is well under it).
+const MANIFEST_MAX: u64 = 1 << 20;
+
+/// What genesis reports (no secret).
+#[derive(Debug)]
+struct GenesisReport {
+    authority_id: Id16,
+    ausk_key_id: Id16,
+    manifest: PathBuf,
+}
+
+/// What unseal reports (no secret).
+#[derive(Debug, PartialEq, Eq)]
+struct UnsealReport {
+    authority_id: Id16,
+    epoch: u32,
+    recovery_generation: u64,
+    threshold: u8,
+    share_count: u8,
+    rejected: Vec<u8>,
+}
+
+fn hex16(id: &Id16) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_id(rng: &SystemRandom) -> Result<Id16, String> {
+    loop {
+        let mut b = [0u8; 16];
+        rng.fill(&mut b)
+            .map_err(|_| "system random failed".to_owned())?;
+        if b != [0u8; 16] {
+            return Ok(Id16(b));
+        }
+    }
+}
+
+/// Opens descriptor `fd` for a share, under SEAM-22 §3.14 ("only to a descriptor or a 0600 file, never to the
+/// terminal"): descriptors 0-2, character devices (terminals) and group- or other-accessible regular files are refused.
+fn share_sink(fd: &str) -> Result<File, String> {
+    let n: u32 = fd
+        .parse()
+        .map_err(|_| format!("descriptor `{fd}` is not a number"))?;
+    if n <= 2 {
+        return Err(format!(
+            "descriptor {n} is refused: a share never goes to stdin, stdout or stderr"
+        ));
+    }
+    let path = format!("/dev/fd/{n}");
+    let meta = fs::metadata(&path).map_err(|e| format!("descriptor {n}: {e}"))?;
+    // SEAM-22 INV-KMS-13: a share is never written where a terminal or another user could read it.
+    if meta.file_type().is_char_device() {
+        return Err(format!(
+            "descriptor {n} is a character device (a terminal?); refused"
+        ));
+    }
+    if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "descriptor {n} is a file readable by group or others; it must be 0600"
+        ));
+    }
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("descriptor {n}: {e}"))
+}
+
+/// Publishes `bytes` at `path` atomically and durably, never replacing an existing file: write a temporary file
+/// (`O_EXCL`, mode `mode`), fsync it, hard-link it to the final name (fails if that exists), remove the temporary
+/// name and fsync the directory.
+fn publish_no_clobber(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let dir = path.parent().ok_or("path has no directory")?;
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    let linked = written.and_then(|()| fs::hard_link(&tmp, path));
+    let removed = fs::remove_file(&tmp);
+    linked.map_err(|e| format!("{}: {e}", path.display()))?;
+    removed.map_err(|e| format!("{}: {e}", tmp.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn manifest_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("unseal").join("manifest.v1")
+}
+
+/// Genesis proper (argv-free, so the tests drive it with plain files).
+fn genesis_core(
+    state_dir: &Path,
+    params: ShamirParams,
+    mut sinks: Vec<File>,
+    ausk_public_out: &Path,
+    security_version: u32,
+) -> Result<GenesisReport, String> {
+    if sinks.len() != usize::from(params.n()) {
+        return Err(format!(
+            "{} share descriptors for n = {}",
+            sinks.len(),
+            params.n()
+        ));
+    }
+    let manifest_file = manifest_path(state_dir);
+    if fs::symlink_metadata(&manifest_file).is_ok() {
+        return Err(format!(
+            "{} exists; genesis never replaces a manifest",
+            manifest_file.display()
+        ));
+    }
+    let unseal_dir = state_dir.join("unseal");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&unseal_dir)
+        .map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    let rng = SystemRandom::new();
+    // SEAM-22 INV-KMS-31: ARR, SEK and the canary live in the locked, non-dumpable arena.
+    let arena =
+        SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
+    let mut slots = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let mut s = arena.alloc().map_err(|e| e.to_string())?;
+        s.fill(|b| rng.fill(b))
+            .ok_or("arena slot unavailable")?
+            .map_err(|_| "system random failed".to_owned())?;
+        slots.push(s);
+    }
+    let key_of = |i: usize| -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+        let slot = slots.get(i).ok_or("arena slot unavailable")?;
+        slot.expose(|b| {
+            let mut k = Zeroizing::new([0u8; KEY_LEN]);
+            (b.len() == KEY_LEN).then(|| {
+                k.copy_from_slice(b);
+                k
+            })
+        })
+        .flatten()
+        .ok_or_else(|| "arena slot unavailable or not 32 bytes".to_owned())
+    };
+    let (arr, sek, canary) = (key_of(0)?, key_of(1)?, key_of(2)?);
+    let authority_id = random_id(&rng)?;
+    let (epoch, recovery_generation) = (1u32, 1u64);
+    let ctx = |secret| EscrowContext {
+        authority_id,
+        authority_epoch: epoch,
+        secret,
+        recovery_generation,
+    };
+    let sek_generation = NonZeroU32::MIN;
+    let sek_ctx = ctx(EscrowSecret::Sek {
+        generation: sek_generation,
+    });
+    let canary_ctx = ctx(EscrowSecret::Canary);
+    let wrap = |c: &EscrowContext, k: &[u8]| -> Result<[u8; WRAPPED_LEN], String> {
+        kwp_ctx_v1_wrap(&arr, c, k)
+            .map_err(|e| format!("wrap: {e:?}"))?
+            .try_into()
+            .map_err(|_| "wrapped length is not 40".to_owned())
+    };
+    let shares = shamir::split(&arr, params, &rng).map_err(|e| format!("split: {e:?}"))?;
+    let mut officers = Vec::with_capacity(shares.len());
+    for s in &shares {
+        officers.push(OfficerEntry {
+            officer_id: random_id(&rng)?,
+            principal_id: random_id(&rng)?,
+            share_x: s.x(),
+        });
+    }
+    let arr_ctx = ArrCommitContext {
+        authority_id,
+        authority_epoch: epoch,
+        recovery_generation,
+    };
+    let mut manifest = UnsealManifest {
+        authority_id,
+        epoch,
+        recovery_generation,
+        threshold: params.k(),
+        share_count: params.n(),
+        officers,
+        arr_commitment: commitment(arr.as_slice(), &arr_ctx),
+        sek_escrows: vec![EscrowRecord {
+            scope: EscrowScope::Authority,
+            secret_kind: SecretKind::Sek,
+            recovery_generation,
+            secret_generation: Some(sek_generation),
+            wrapped: wrap(&sek_ctx, sek.as_slice())?,
+            commitment: commitment(sek.as_slice(), &sek_ctx),
+        }],
+        canary_escrow: EscrowRecord {
+            scope: EscrowScope::Authority,
+            secret_kind: SecretKind::Canary,
+            recovery_generation,
+            secret_generation: None,
+            wrapped: wrap(&canary_ctx, canary.as_slice())?,
+            commitment: commitment(canary.as_slice(), &canary_ctx),
+        },
+        min_software: ReleaseFloor {
+            artifact_name: TOOL_ARTIFACT.to_owned(),
+            security_version,
+        },
+        store_format: 1,
+        signatures: Vec::new(),
+    };
+    // SEAM-15 OD-KEY-23: the AuSK key state lives in aws-lc's heap; it is dropped at the end of genesis.
+    let ausk = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING)
+        .map_err(|_| "AuSK generation failed")?;
+    let ausk_key_id = random_id(&rng)?;
+    manifest
+        .sign_ecdsa_p384(&ausk, ausk_key_id, &rng)
+        .map_err(|e| e.to_string())?;
+    let bytes = manifest.to_cbe_bytes().map_err(|e| e.to_string())?;
+    // Shares and the trust anchor first; the manifest is the commit point, written last.
+    publish_no_clobber(ausk_public_out, ausk.public_key().as_ref(), 0o644)?;
+    for (s, sink) in shares.iter().zip(sinks.iter_mut()) {
+        sink.write_all(s.encode().as_slice())
+            .and_then(|()| sink.flush())
+            .map_err(|e| format!("share sink: {e}"))?;
+    }
+    publish_no_clobber(&manifest_file, &bytes, 0o600)?;
+    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits.
+    drop((arr, sek, canary, slots, shares, ausk));
+    Ok(GenesisReport {
+        authority_id,
+        ausk_key_id,
+        manifest: manifest_file,
+    })
+}
+
+/// Unseal proper (argv-free).
+fn unseal_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+) -> Result<UnsealReport, String> {
+    let path = manifest_path(state_dir);
+    let mut raw = Vec::new();
+    File::open(&path)
+        .and_then(|f| f.take(MANIFEST_MAX + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MANIFEST_MAX {
+        return Err("manifest larger than this tool reads".to_owned());
+    }
+    // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused.
+    let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
+    let arr_ctx = ArrCommitContext {
+        authority_id: m.authority_id,
+        authority_epoch: m.epoch,
+        recovery_generation: m.recovery_generation,
+    };
+    let check = |cand: &[u8; SECRET_LEN]| verify_commitment(cand, &arr_ctx, &m.arr_commitment);
+    let combined = shamir::combine_verified(shares, m.threshold, check)
+        .map_err(|e| format!("shares refused: {e:?}"))?;
+    // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the Zeroizing candidate is dropped (plan M2).
+    let arena =
+        SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
+    let mut arr_slot = arena.alloc().map_err(|e| e.to_string())?;
+    arr_slot
+        .fill(|b| b.copy_from_slice(combined.secret.as_slice()))
+        .ok_or("arena slot unavailable")?;
+    let rejected = combined.rejected.clone();
+    drop(combined);
+    let open = |rec: &EscrowRecord| -> Result<(), String> {
+        let ctx = rec
+            .escrow_context(m.authority_id, m.epoch)
+            .map_err(|e| e.to_string())?;
+        let ok = arr_slot
+            .expose(|b| {
+                let arr: &[u8; SECRET_LEN] = b.try_into().ok()?;
+                let secret = kwp_ctx_v1_unwrap(arr, &ctx, &rec.wrapped).ok()?;
+                Some(verify_commitment(secret.as_slice(), &ctx, &rec.commitment))
+            })
+            .flatten()
+            .unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            Err("escrow does not open under the reconstructed ARR".to_owned())
+        }
+    };
+    for rec in &m.sek_escrows {
+        open(rec)?;
+    }
+    open(&m.canary_escrow)?;
+    // The AuSK signature is checked after unseal (SEAM-22 §3.14), against the pinned trust anchor (§3.18).
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("manifest signature refused: {e}"))?;
+    // SEAM-22 INV-KMS-29: refuse a binary below the manifest's release floor.
+    if m.min_software.artifact_name != TOOL_ARTIFACT
+        || m.min_software.security_version > TOOL_SECURITY_VERSION
+    {
+        return Err(format!(
+            "release floor {}@{} is above this tool ({TOOL_ARTIFACT}@{TOOL_SECURITY_VERSION})",
+            m.min_software.artifact_name, m.min_software.security_version
+        ));
+    }
+    drop(arr_slot);
+    Ok(UnsealReport {
+        authority_id: m.authority_id,
+        epoch: m.epoch,
+        recovery_generation: m.recovery_generation,
+        threshold: m.threshold,
+        share_count: m.share_count,
+        rejected,
+    })
+}
+
+fn cmd_genesis(args: &[String]) -> u8 {
+    let run = || -> Result<u8, String> {
+        let (opts, pos) = parse(args)?;
+        known(
+            &opts,
+            &["state-dir", "k", "n", "share-out-fd", "ausk-public-out"],
+        )?;
+        if !pos.is_empty() {
+            return Err("genesis takes no positional arguments".to_owned());
+        }
+        let num = |name: &str| -> Result<u8, String> {
+            one(&opts, name)?
+                .ok_or_else(|| format!("--{name} is required"))?
+                .parse()
+                .map_err(|_| format!("--{name} is not a number in 1..=16"))
+        };
+        let (k, n) = (num("k")?, num("n")?);
+        let params = if k == 1 && n == 1 {
+            ShamirParams::development()
+        } else {
+            ShamirParams::production(k, n).map_err(|e| format!("parameters: {e:?}"))?
+        };
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let public_out =
+            PathBuf::from(one(&opts, "ausk-public-out")?.ok_or("--ausk-public-out is required")?);
+        // Every sink is checked before any secret exists.
+        let sinks = opts
+            .iter()
+            .filter(|(o, _)| o == "share-out-fd")
+            .map(|(_, v)| share_sink(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        let r = genesis_core(
+            &state_dir,
+            params,
+            sinks,
+            &public_out,
+            TOOL_SECURITY_VERSION,
+        )?;
+        println!(
+            "genesis authority={} epoch=1 recovery_generation=1 k={k} n={n} ausk_key_id={} manifest={} \
+             custody={CUSTODY_DEV} development_boundary=true verdict=SEALED",
+            hex16(&r.authority_id),
+            hex16(&r.ausk_key_id),
+            r.manifest.display()
+        );
+        Ok(EXIT_OK)
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("kms-feasibility genesis: {e}");
+        EXIT_REFUSED
+    })
+}
+
+fn cmd_unseal(args: &[String]) -> u8 {
+    let run = || -> Result<Result<UnsealReport, String>, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "ausk-public", "share-fd"])?;
+        if !pos.is_empty() {
+            return Err("unseal takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        let mut shares = Vec::new();
+        for (_, fd) in opts.iter().filter(|(o, _)| o == "share-fd") {
+            let raw = read_fd_secret(fd, shamir::SHARE_LEN, shamir::SHARE_LEN)?;
+            shares.push(
+                Share::decode(raw.as_slice())
+                    .map_err(|e| format!("share on descriptor {fd}: {e:?}"))?,
+            );
+        }
+        Ok(unseal_core(&state_dir, &public, &shares))
+    };
+    match run() {
+        Err(e) => {
+            eprintln!("kms-feasibility unseal: {e}");
+            EXIT_REFUSED
+        }
+        Ok(Err(e)) => {
+            println!("unseal verdict=REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
+        }
+        Ok(Ok(r)) => {
+            println!(
+                "unseal authority={} epoch={} recovery_generation={} k={} n={} rejected_x={:?} \
+                 custody={CUSTODY_DEV} development_boundary=true verdict=UNSEALED",
+                hex16(&r.authority_id),
+                r.epoch,
+                r.recovery_generation,
+                r.threshold,
+                r.share_count,
+                r.rejected
+            );
+            EXIT_OK
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1151,5 +1606,182 @@ mod tests {
         );
         // Production parameters below the floor are refused (k = 1 with n = 3).
         assert!(ceremony(1, 3).is_err());
+    }
+
+    // ---- slice 2: genesis and unseal across calls, through files
+
+    fn share_file(d: &TempDir, name: &str) -> (PathBuf, File) {
+        let p = d.0.join(name);
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap();
+        (p, f)
+    }
+
+    struct Authority {
+        state: TempDir,
+        public: Vec<u8>,
+        shares: Vec<Vec<u8>>,
+    }
+
+    fn make_authority(tag: &str, k: u8, n: u8, security_version: u32) -> Authority {
+        let state = TempDir::new(tag);
+        let params = if k == 1 && n == 1 {
+            ShamirParams::development()
+        } else {
+            ShamirParams::production(k, n).unwrap()
+        };
+        let mut paths = Vec::new();
+        let mut sinks = Vec::new();
+        for i in 0..n {
+            let (p, f) = share_file(&state, &format!("share-{i}"));
+            paths.push(p);
+            sinks.push(f);
+        }
+        let public_out = state.0.join("ausk.pub");
+        genesis_core(&state.0, params, sinks, &public_out, security_version).unwrap();
+        let shares = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+        Authority {
+            public: fs::read(&public_out).unwrap(),
+            shares,
+            state,
+        }
+    }
+
+    fn shares_of(a: &Authority, idx: &[usize]) -> Vec<Share> {
+        idx.iter()
+            .map(|&i| Share::decode(&a.shares[i]).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn ct_kms_14_genesis_then_unseal_across_calls() {
+        let a = make_authority("g23", 2, 3, TOOL_SECURITY_VERSION);
+        assert_eq!(a.public.len(), 97);
+        assert!(a.shares.iter().all(|s| s.len() == shamir::SHARE_LEN));
+        // No secret in the state directory: only the manifest, which is non-secret by design (SEAM-22 §3.14).
+        let listed: Vec<String> = fs::read_dir(a.state.0.join("unseal"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["manifest.v1".to_owned()],
+            "no temporary file is left"
+        );
+        // PRESERVE: any two shares unseal.
+        for pair in [[0, 1], [0, 2], [1, 2]] {
+            let r = unseal_core(&a.state.0, &a.public, &shares_of(&a, &pair)).unwrap();
+            assert_eq!(
+                (r.threshold, r.share_count, r.epoch, r.recovery_generation),
+                (2, 3, 1, 1)
+            );
+            assert!(r.rejected.is_empty());
+        }
+        // PRESERVE: three shares with one corrupted unseal, and the corrupted share is attributed by its x.
+        let mut bad = a.shares[0].clone();
+        bad[5] ^= 1;
+        let mut set = vec![Share::decode(&bad).unwrap()];
+        set.extend(shares_of(&a, &[1, 2]));
+        let r = unseal_core(&a.state.0, &a.public, &set).unwrap();
+        assert_eq!(r.rejected, vec![a.shares[0][0]]);
+        // DENY: one share is not enough.
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).is_err());
+        // DENY: a share from another authority cannot complete this one.
+        let b = make_authority("g23b", 2, 3, TOOL_SECURITY_VERSION);
+        let mut mixed = shares_of(&a, &[0]);
+        mixed.extend(shares_of(&b, &[1]));
+        assert!(unseal_core(&a.state.0, &a.public, &mixed).is_err());
+    }
+
+    #[test]
+    fn inv_kms_29_unseal_refuses_a_tampered_or_foreign_manifest_and_a_higher_floor() {
+        let a = make_authority("tamper", 2, 3, TOOL_SECURITY_VERSION);
+        let path = manifest_path(&a.state.0);
+        let good = fs::read(&path).unwrap();
+        // DENY: one flipped byte in the body (inside the epoch field) or in the signature is refused.
+        for at in [22usize, good.len() - 3] {
+            let mut t = good.clone();
+            t[at] ^= 1;
+            fs::write(&path, &t).unwrap();
+            assert!(
+                unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1])).is_err(),
+                "byte {at}"
+            );
+        }
+        fs::write(&path, &good).unwrap();
+        // DENY: another authority's AuSK public key; PRESERVE: the right one.
+        let b = make_authority("tamper-b", 2, 3, TOOL_SECURITY_VERSION);
+        assert!(unseal_core(&a.state.0, &b.public, &shares_of(&a, &[0, 1])).is_err());
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1])).is_ok());
+        // DENY: a manifest signed with a release floor above this tool.
+        let high = make_authority("floor", 2, 3, TOOL_SECURITY_VERSION + 1);
+        let e = unseal_core(&high.state.0, &high.public, &shares_of(&high, &[0, 1])).unwrap_err();
+        assert!(e.contains("release floor"), "{e}");
+    }
+
+    #[test]
+    fn genesis_never_replaces_a_manifest_and_development_is_one_of_one() {
+        let a = make_authority("noclobber", 1, 1, TOOL_SECURITY_VERSION);
+        let path = manifest_path(&a.state.0);
+        let before = fs::read(&path).unwrap();
+        let (_, sink) = share_file(&a.state, "again");
+        let e = genesis_core(
+            &a.state.0,
+            ShamirParams::development(),
+            vec![sink],
+            &a.state.0.join("ausk2.pub"),
+            TOOL_SECURITY_VERSION,
+        )
+        .unwrap_err();
+        assert!(e.contains("never replaces"), "{e}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "the manifest is unchanged"
+        );
+        // PRESERVE: the 1-of-1 development authority unseals with its single share.
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).is_ok());
+    }
+
+    #[test]
+    fn publish_no_clobber_never_replaces_and_leaves_no_temporary() {
+        let d = TempDir::new("publish");
+        let p = d.0.join("doc");
+        // PRESERVE: a new path is published with the bytes and the requested mode, with no temporary left.
+        publish_no_clobber(&p, b"first", 0o600).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"first");
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!p.with_extension("tmp").exists());
+        // DENY: an existing path is never replaced (the publish itself refuses, independent of any caller check).
+        assert!(publish_no_clobber(&p, b"second", 0o600).is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"first");
+        assert!(!p.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn inv_kms_13_share_sinks_refuse_terminals_and_readable_files() {
+        let d = TempDir::new("sink");
+        // DENY: stdin, stdout and stderr; a group- or world-readable file.
+        for fd in ["0", "1", "2"] {
+            assert!(share_sink(fd).is_err());
+        }
+        let p = d.0.join("loose");
+        let loose = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&p)
+            .unwrap();
+        assert!(share_sink(&loose.as_raw_fd().to_string()).is_err());
+        // PRESERVE: a 0600 file.
+        let (_, tight) = share_file(&d, "tight");
+        assert!(share_sink(&tight.as_raw_fd().to_string()).is_ok());
     }
 }

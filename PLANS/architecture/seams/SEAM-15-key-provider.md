@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.7 (draft for M0 freeze) |
+| Version | 0.8 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -1069,7 +1069,13 @@ are an M2 deliverable (MVP §21 L1572).
 | `signatures` | list of `{sig_alg u16, signer_key_id[16], signature}` | all signatures required by the profile must verify |
 
 `SigAlg` registry [PROPOSED]: `0x0001 ecdsa-p384-sha384` (M1 classical), `0x0002 ml-dsa-65` (pure mode; context
-string per OD-KEY-08), `0x0003` reserved composite. Clients reject a `KeyPolicyRecord` whose `policy_generation` is
+string per OD-KEY-08), `0x0003` reserved composite. (0.8) Byte forms of `0x0001`: the `signature` is the ASN.1 DER
+`ECDSA-Sig-Value` (RFC 3279 §2.2.3; X9.62) over SHA-384 of the signed bytes, as SEAM-18 §3.8 uses DER for its
+P-256 seal; a public key (the key `signer_key_id` names, `NamespaceTrustKeyRecord.public_key`, the authority trust
+anchor) is the SEC1 uncompressed point `0x04 ‖ X(48) ‖ Y(48)` (97 bytes); a verifier refuses any other form or
+length. The DER is strict: a non-minimal INTEGER, a long-form length where the short form fits, bytes after the
+SEQUENCE, and r or s outside `1..n-1` (zero included) are refused. A high-S signature (s > n/2) is accepted: a
+signature is never used as an identity, digest key or deduplication key, so its malleability gives nothing. `0x0002`'s byte forms are fixed with OD-KEY-08. Clients reject a `KeyPolicyRecord` whose `policy_generation` is
 lower than the highest verified for that domain (rollback), and treat a missing required PQ signature as invalid,
 not as classical-only.
 
@@ -1729,3 +1735,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.5 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (with SEAM-22 0.4, `decide_lease` slice 3). §3.7.4: one [PROPOSED] sentence, "Unknown types are refused, never skipped (INV-KEY-25)", as agreed by the document owner (nv-stx) on #225; it states the reading INV-KEY-25 and CT-KEY-25 already require and `envelope.rs` already implements. §3.13: the `UnwrapDeks` paragraph points to SEAM-22 §3.10 "Remote unwrap" for the per-item check order and statuses. No layout, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.6 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (with SEAM-22 0.7, renumbered from 0.6 after #260; the DM-CBE encodings of `LeaseProposal` and `LeaseRecord`). §3.3: the embedded (headerless) DM-CBE forms of `KeyDomain` (50 B, the `KeyRef v1` domain bytes, the §3.4 security-domain column refused both ways), `KeyOps` (u16 bits, unknown bits refused), `KeySelector` (enum `0x0001` `CurrentForWrite`, `0x0002` `Exact`), `AuthorityStamp` (32 B) and the `KeyPurpose`/`ReleaseMode`/`KmsClientRole` codes as enum u16. New encodings of existing values only: no existing byte, wire field or ID changes; no INV, CT or OD added or renumbered |
 | 0.7 | 2 November 2026 | Lane nv-stx7, at the XO's direction (2 November 2026) on a question from lane nv-stx6 (the CP-011 software engine). §12 gains **OD-KEY-23 (open, security-relevant)**: key state that `aws-lc-rs` builds from imported bytes and keeps in aws-lc's own heap, outside the locked arena (AES-GCM key schedules, HKDF pseudo-random keys, HMAC keys), measured against INV-KEY-12 [ARCH]. Recommended default (a) accepts it with process-wide protections: core dumps disabled; all memory locked where the memlock budget allows, failing closed otherwise; each protection tested both ways. It is confirmed explicitly in the WP-M0-23 batch, never silently. The secret-containers paragraph of §3.9 and the INV-KEY-12 row point to it. Code that builds library key state (`nv-stx-kms-core::hierarchy`) carries `// SEAM-15 OD-KEY-23`. No INV or CT added or renumbered; no byte, wire or behaviour change |
+| 0.8 | 2 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`kms-feasibility` slice 2, the AuSK signature over the SEAM-22 §3.14 unseal manifest). §3.18 `SigAlg` `0x0001 ecdsa-p384-sha384` gets its byte forms, which no text fixed before: the signature is ASN.1 DER `ECDSA-Sig-Value` over SHA-384 (as SEAM-18 §3.8's P-256 seal), and a public key is the 97-byte SEC1 uncompressed point; any other form or length is refused. The DER is strict (non-minimal INTEGERs, long-form lengths, trailing bytes and r or s = 0 refused), and high-S is accepted because a signature is never an identity (nv-stx review R1 and its recommendation; both verifiers, aws-lc-rs and the Python reference, are shown to agree on every case). `0x0002` is unchanged (OD-KEY-08). Golden vectors come from the independent `tools/fixture-ref/ausk_sig_ref.py` (Python `cryptography`, published test keys only). No ID added or renumbered |
