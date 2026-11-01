@@ -132,11 +132,12 @@ if(NVSTX_DOCA_BACKEND)
 else()
   set(backend_source src/backend_null.cpp)
 endif()
-set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp ${backend_source}
-                 src/doca_caps.cpp                                           # task 2a pure mapping (every build)
-                 src/doca_ec_plan.cpp                                        # task 2b-ii pure EC task plan
-                 src/debug_snapshot.cpp src/fault.cpp
-                 src/codec_ec.cpp src/codec_lz4.cpp src/codec_inflate.cpp)  # part B3a reference codecs
+set(shim_common_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp
+                        src/doca_caps.cpp                                           # task 2a pure mapping (every build)
+                        src/doca_ec_plan.cpp                                        # task 2b-ii pure EC task plan
+                        src/debug_snapshot.cpp src/fault.cpp
+                        src/codec_ec.cpp src/codec_lz4.cpp src/codec_inflate.cpp)  # part B3a reference codecs
+set(shim_sources ${shim_common_sources} ${backend_source})
 set(fi_def "")
 if(NVSTX_FAULT_INJECTION)
   set(fi_def NVSTX_FAULT_INJECTION=1)
@@ -201,6 +202,28 @@ if(BUILD_TESTING)
   target_compile_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
   target_link_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_san_ldflags})
   add_test(NAME doca_ec_plan_tests COMMAND nvstx_doca_ec_plan_tests)
+endif()
+
+# Task 2b-ii (plan E7, V2): the DOCA EC engine glue (src/backend_doca.cpp) against the test-only fake DOCA. It needs
+# only the pinned DOCA headers, so it builds on any host given NVSTX_VENDOR_SYSROOT (both backends' configurations).
+# The fake is compiled into this test executable alone: never into libnvstx_nvidia_shim.so, whose exports and
+# NEEDED set check_artifact.sh proves. It proves control flow only, not DOCA's arithmetic (tests/fake_doca/).
+if(BUILD_TESTING AND NOT NVSTX_VENDOR_SYSROOT STREQUAL "")
+  set(doca_inc "${NVSTX_VENDOR_SYSROOT}/opt/mellanox/doca/include")
+  add_library(nvstx_shim_doca_testlib STATIC ${shim_common_sources} src/backend_doca.cpp)
+  nvstx_shim_compile_options(nvstx_shim_doca_testlib)
+  target_include_directories(nvstx_shim_doca_testlib SYSTEM PRIVATE "${doca_inc}")
+  target_compile_definitions(nvstx_shim_doca_testlib PUBLIC NVSTX_SHIM_TESTING=1)
+  # As for the shipped DOCA build: DOCA's experimental-API deprecation warnings stay warnings.
+  target_compile_options(nvstx_shim_doca_testlib PRIVATE -Wno-error=deprecated-declarations)
+  add_executable(nvstx_doca_engine_tests tests/doca_engine_tests.cpp tests/fake_doca/fake_doca.cpp)
+  target_include_directories(nvstx_doca_engine_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_doca)
+  target_include_directories(nvstx_doca_engine_tests SYSTEM PRIVATE "${doca_inc}")
+  target_compile_options(nvstx_doca_engine_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_doca_engine_tests PRIVATE ${nvstx_san_ldflags})
+  target_link_libraries(nvstx_doca_engine_tests PRIVATE nvstx_shim_doca_testlib)
+  add_test(NAME doca_engine_tests COMMAND nvstx_doca_engine_tests)
 endif()
 
 # The null-backend suites (unit, backend, codec, dlopen, ...) assume the null device; a DOCA build runs only the

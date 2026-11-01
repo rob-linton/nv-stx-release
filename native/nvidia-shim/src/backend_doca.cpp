@@ -10,12 +10,20 @@
 // 3.5.0098's doca_dev.h has no query for them. SEAM-10 INV-FFI-33: the device list lives until process exit.
 // Every call here runs inside the calling API entry's NVSTX_GUARD (INV-FFI-01); DOCA is C and does not throw.
 #include <doca_aes_gcm.h>
+#include <doca_buf.h>
+#include <doca_buf_inventory.h>
 #include <doca_compress.h>
+#include <doca_ctx.h>
 #include <doca_dev.h>
 #include <doca_dma.h>
 #include <doca_erasure_coding.h>
 #include <doca_error.h>
+#include <doca_mmap.h>
+#include <doca_pe.h>
+#include <doca_types.h>
 #include <doca_version.h>
+
+#include <new>
 
 #include <atomic>
 #include <cstring>
@@ -23,7 +31,9 @@
 #include <string>
 #include <vector>
 
+#include "codec.hpp"
 #include "doca_caps.hpp"
+#include "doca_ec_plan.hpp"
 #include "objects.hpp"
 
 namespace nvstx {
@@ -123,7 +133,83 @@ struct DocaDevice {
   char pci[16] = {};
   DeviceDesc desc{};
   Observation obs;
+  struct doca_devinfo *info = nullptr;  // task 2b-ii: kept (the list lives for the process) for doca_dev_open
+  struct doca_dev *dev = nullptr;       // task 2b-ii: opened at the first EC engine_open, never at discovery (F44)
 };
+
+// ---------------------------------------------------------------- task 2b-ii: the EC engine (plan E2-E5)
+
+// The raw-matrix byte order DOCA expects is a vendor fact to qualify on the card (2b-card); RowMajorByRedundancy is
+// the assumption, and the card run switches it here if DOCA's output does not match codec::ec_encode.
+constexpr doca_ec::MatrixLayout kMatrixLayout = doca_ec::MatrixLayout::RowMajorByRedundancy;
+
+// One submitted task's DOCA objects. Created in submit (allocation is allowed there), released in progress after
+// the completion, never in a callback (INV-FFI-19).
+struct DocaTask {
+  Task *task = nullptr;
+  struct doca_task *dt = nullptr;
+  struct doca_ec_matrix *coding = nullptr;
+  struct doca_ec_matrix *recover = nullptr;
+  std::vector<struct doca_buf *> bufs;  // every buffer taken from the inventory (each released individually)
+  std::vector<struct doca_buf *> dst;   // destination buffers: bytes produced = the sum of their data lengths
+  bool ok = false;
+};
+
+struct DocaEngine {
+  struct doca_dev *dev = nullptr;
+  struct doca_ec *ec = nullptr;
+  struct doca_pe *pe = nullptr;
+  struct doca_buf_inventory *inv = nullptr;
+  bool started = false;
+  uint32_t max_list = 0;  // observed doca_ec_cap_get_max_buf_list_len (0 = unavailable: no check)
+  // Completion ring (INV-FFI-19): written only by the callbacks inside doca_pe_progress, with no allocation and no
+  // lock (the engine lock is already held by the caller of progress). Its capacity is the num_tasks given to DOCA,
+  // the most tasks DOCA can have allocated, so it cannot overflow by construction (plan §3a).
+  std::vector<DocaTask *> ring;
+  size_t head = 0, count = 0;
+  bool overflow = false;
+};
+
+struct DocaRegion {
+  struct doca_mmap *mmap = nullptr;
+  struct doca_dev *dev = nullptr;
+};
+
+void ring_push(union doca_data task_ud, union doca_data ctx_ud, bool ok) noexcept {
+  auto *de = static_cast<DocaEngine *>(ctx_ud.ptr);
+  auto *t = static_cast<DocaTask *>(task_ud.ptr);
+  t->ok = ok;
+  if (de->count == de->ring.size()) {
+    de->overflow = true;  // unreachable by construction; the task stays in the device list and a fence quarantines it
+    return;
+  }
+  de->ring[(de->head + de->count) % de->ring.size()] = t;
+  ++de->count;
+}
+void on_create_ok(struct doca_ec_task_create *, union doca_data t, union doca_data c) noexcept { ring_push(t, c, true); }
+void on_create_err(struct doca_ec_task_create *, union doca_data t, union doca_data c) noexcept { ring_push(t, c, false); }
+void on_recover_ok(struct doca_ec_task_recover *, union doca_data t, union doca_data c) noexcept { ring_push(t, c, true); }
+void on_recover_err(struct doca_ec_task_recover *, union doca_data t, union doca_data c) noexcept {
+  ring_push(t, c, false);
+}
+
+void release_task(DocaTask *t) noexcept {
+  if (t->dt != nullptr) doca_task_free(t->dt);
+  for (struct doca_buf *b : t->bufs) doca_buf_dec_refcount(b, nullptr);  // per buffer: qualify chain semantics
+  if (t->recover != nullptr) doca_ec_matrix_destroy(t->recover);
+  if (t->coding != nullptr) doca_ec_matrix_destroy(t->coding);
+  delete t;
+}
+
+void teardown_engine(DocaEngine *de) noexcept {
+  if (de->inv != nullptr) doca_buf_inventory_destroy(de->inv);
+  if (de->ec != nullptr) {
+    if (de->started) doca_ctx_stop(doca_ec_as_ctx(de->ec));
+    doca_ec_destroy(de->ec);
+  }
+  if (de->pe != nullptr) doca_pe_destroy(de->pe);
+  delete de;
+}
 
 class DocaBackend final : public Backend {
  public:
@@ -140,14 +226,225 @@ class DocaBackend final : public Backend {
   const char *device_pci(uint32_t i) const noexcept override { return devices_[i].pci; }
   uint32_t skipped_devices() const noexcept override { return skipped_; }
   void capabilities(uint32_t i, nvstx_engine_caps_t *out8) const noexcept override {
-    doca_caps::map(devices_[i].obs, out8);
+    Observation o = devices_[i].obs;
+    o.ec_engine = true;  // task 2b-ii: this build implements the EC engine (plan E6)
+    doca_caps::map(o, out8);
   }
-  bool engine_implemented(uint32_t) const noexcept override { return false; }
-  // Task 2b-i: no engine is implemented yet (engine_create refuses every kind), so neither is reachable.
-  nvstx_status_t submit(Engine &, Task &) noexcept override { return NVSTX_E_INTERNAL; }
-  uint32_t progress(Engine &, Done *, uint32_t) noexcept override { return 0; }
+  bool engine_implemented(uint32_t kind) const noexcept override { return kind == NVSTX_ENGINE_DOCA_EC; }
+
+  nvstx_status_t engine_open(Engine &e) noexcept override {
+    if (e.kind != NVSTX_ENGINE_DOCA_EC) return NVSTX_E_UNSUPPORTED;
+    DocaDevice &dd = devices_[e.dev->index];
+    if (doca_caps::answer(dd.obs.ec_create) != doca_caps::Answer::Yes ||
+        doca_caps::answer(dd.obs.ec_recover) != doca_caps::Answer::Yes)
+      return NVSTX_E_UNSUPPORTED;
+    struct doca_dev *dev = open_device(dd);
+    if (dev == nullptr) return NVSTX_E_DEVICE_ERROR;
+    auto *de = new (std::nothrow) DocaEngine;
+    if (de == nullptr) return NVSTX_E_NO_MEMORY;
+    try {
+      de->ring.assign(e.max_outstanding, nullptr);
+    } catch (...) {
+      delete de;
+      return NVSTX_E_NO_MEMORY;
+    }
+    de->dev = dev;
+    de->max_list = static_cast<uint32_t>(dd.obs.ec_max_buf_list_len.value);
+    doca_error_t r = doca_ec_create(dev, &de->ec);
+    if (r == DOCA_SUCCESS) r = doca_pe_create(&de->pe);
+    struct doca_ctx *ctx = r == DOCA_SUCCESS ? doca_ec_as_ctx(de->ec) : nullptr;
+    if (r == DOCA_SUCCESS && ctx == nullptr) r = DOCA_ERROR_UNKNOWN;
+    union doca_data ud;
+    ud.ptr = de;
+    if (r == DOCA_SUCCESS) r = doca_ctx_set_user_data(ctx, ud);
+    if (r == DOCA_SUCCESS)
+      r = doca_ec_task_create_set_conf(de->ec, on_create_ok, on_create_err, e.max_outstanding);
+    if (r == DOCA_SUCCESS)
+      r = doca_ec_task_recover_set_conf(de->ec, on_recover_ok, on_recover_err, e.max_outstanding);
+    if (r == DOCA_SUCCESS) r = doca_pe_connect_ctx(de->pe, ctx);
+    if (r == DOCA_SUCCESS) r = doca_ctx_start(ctx);  // whether EC's start is synchronous: qualify (2b-card)
+    if (r == DOCA_SUCCESS) de->started = true;
+    // Each task takes at most k + m buffers.
+    if (r == DOCA_SUCCESS)
+      r = doca_buf_inventory_create(static_cast<size_t>(e.max_outstanding) * (codec::kEcMaxK + codec::kEcMaxM),
+                                    &de->inv);
+    if (r == DOCA_SUCCESS) r = doca_buf_inventory_start(de->inv);
+    if (r != DOCA_SUCCESS) {
+      teardown_engine(de);
+      return NVSTX_E_DEVICE_ERROR;
+    }
+    e.backend_state = de;
+    return NVSTX_OK;
+  }
+
+  void engine_close(Engine &e) noexcept override {
+    auto *de = static_cast<DocaEngine *>(e.backend_state);
+    if (de == nullptr) return;
+    // Completions that arrived after a fence quarantined their tasks: their DOCA objects can go now.
+    while (doca_pe_progress(de->pe) != 0) {
+    }
+    while (de->count > 0) {
+      release_task(de->ring[de->head]);
+      de->head = (de->head + 1) % de->ring.size();
+      --de->count;
+    }
+    // If the context will not stop, the device may still own tasks: keep every object (never freed while the
+    // device may use it); the engine handle still closes.
+    if (doca_ctx_stop(doca_ec_as_ctx(de->ec)) != DOCA_SUCCESS) {
+      e.backend_state = nullptr;
+      return;
+    }
+    de->started = false;
+    teardown_engine(de);
+    e.backend_state = nullptr;
+  }
+
+  nvstx_status_t submit(Engine &e, Task &t) noexcept override {
+    auto *de = static_cast<DocaEngine *>(e.backend_state);
+    if (de == nullptr) return NVSTX_E_INTERNAL;
+    if (t.op_kind != NVSTX_OP_EC_ENCODE && t.op_kind != NVSTX_OP_EC_DECODE) return NVSTX_E_UNSUPPORTED;
+    const nvstx_params_ec_t &p = t.ec;
+    // SEAM-10 INV-FFI-20: never split; above the device's buffer-list limit the task is refused.
+    if (de->max_list != 0 && (t.src.size() > de->max_list || t.dst.size() > de->max_list))
+      return NVSTX_E_LIMIT_EXCEEDED;
+    doca_ec::RecoverPlan plan;
+    if (t.op_kind == NVSTX_OP_EC_DECODE) {
+      const doca_ec::PlanResult pr = doca_ec::recover_plan(p, &plan);
+      if (pr == doca_ec::PlanResult::BadMasks) return NVSTX_E_INTERNAL;  // validated at submit
+      if (pr != doca_ec::PlanResult::Ok) return NVSTX_E_UNSUPPORTED;  // parity target/selection, partial targets
+    }
+    auto *dt = new (std::nothrow) DocaTask;
+    if (dt == nullptr) return NVSTX_E_NO_MEMORY;
+    dt->task = &t;
+    nvstx_status_t st = NVSTX_OK;
+    struct doca_buf *src = nullptr, *dst = nullptr;
+    try {
+      for (const RangeRef &r : t.src)
+        if ((st = add_buf(de, r, true, dt, &src)) != NVSTX_OK) break;
+      for (size_t i = 0; st == NVSTX_OK && i < t.dst.size(); ++i)
+        st = add_buf(de, t.dst[i], false, dt, &dst);
+    } catch (...) {
+      st = NVSTX_E_NO_MEMORY;
+    }
+    uint8_t raw[codec::kEcMaxK * codec::kEcMaxM];
+    if (st == NVSTX_OK && !doca_ec::raw_parity_matrix(p.k, p.m, kMatrixLayout, raw, sizeof raw))
+      st = NVSTX_E_INTERNAL;
+    doca_error_t r = DOCA_SUCCESS;
+    union doca_data ud;
+    ud.ptr = dt;
+    if (st == NVSTX_OK) r = doca_ec_matrix_create_from_raw(de->ec, raw, p.k, p.m, &dt->coding);
+    if (st == NVSTX_OK && r == DOCA_SUCCESS && t.op_kind == NVSTX_OP_EC_ENCODE) {
+      struct doca_ec_task_create *ct = nullptr;
+      r = doca_ec_task_create_allocate_init(de->ec, dt->coding, src, dst, ud, &ct);
+      if (r == DOCA_SUCCESS) dt->dt = doca_ec_task_create_as_task(ct);
+    } else if (st == NVSTX_OK && r == DOCA_SUCCESS) {
+      r = doca_ec_matrix_create_recover(de->ec, dt->coding, plan.missing_data, plan.n_missing_data, &dt->recover);
+      struct doca_ec_task_recover *rt = nullptr;
+      if (r == DOCA_SUCCESS) r = doca_ec_task_recover_allocate_init(de->ec, dt->recover, src, dst, ud, &rt);
+      if (r == DOCA_SUCCESS) dt->dt = doca_ec_task_recover_as_task(rt);
+    }
+    if (st == NVSTX_OK && r == DOCA_SUCCESS && dt->dt == nullptr) r = DOCA_ERROR_UNKNOWN;
+    if (st == NVSTX_OK && r == DOCA_SUCCESS) r = doca_task_submit(dt->dt);
+    if (st == NVSTX_OK && r != DOCA_SUCCESS) st = r == DOCA_ERROR_NO_MEMORY ? NVSTX_E_NO_MEMORY : NVSTX_E_DEVICE_ERROR;
+    if (st != NVSTX_OK) {
+      release_task(dt);  // the device never saw it
+      return st;
+    }
+    return NVSTX_OK;
+  }
+
+  uint32_t progress(Engine &e, Done *out, uint32_t cap) noexcept override {
+    auto *de = static_cast<DocaEngine *>(e.backend_state);
+    if (de == nullptr) return 0;
+    while (de->count < de->ring.size() && doca_pe_progress(de->pe) != 0) {
+    }
+    uint32_t n = 0;
+    while (n < cap && de->count > 0) {
+      DocaTask *t = de->ring[de->head];
+      de->head = (de->head + 1) % de->ring.size();
+      --de->count;
+      Done &o = out[n++];
+      o.task = t->task;
+      o.produced = 0;
+      if (t->ok) {
+        for (struct doca_buf *b : t->dst) {
+          size_t len = 0;
+          if (doca_buf_get_data_len(b, &len) == DOCA_SUCCESS) o.produced += len;
+        }
+        o.status = NVSTX_OK;
+        o.quiesced = true;
+      } else {
+        // An error completion while fence_proof is qualify-in-M0: no proof the device is done (INV-FFI-08).
+        o.status = NVSTX_E_DEVICE_ERROR;
+        o.quiesced = false;
+      }
+      release_task(t);
+    }
+    return n;
+  }
+
+  nvstx_status_t region_release(Region &r) noexcept override {
+    std::lock_guard<std::mutex> lock(mmap_mu_);
+    auto *dr = static_cast<DocaRegion *>(r.backend_state);
+    if (dr == nullptr) return NVSTX_OK;
+    if (dr->mmap != nullptr) {
+      if (doca_mmap_stop(dr->mmap) != DOCA_SUCCESS) return NVSTX_E_DEVICE_ERROR;  // still mapped: quarantine
+      if (doca_mmap_destroy(dr->mmap) != DOCA_SUCCESS) return NVSTX_E_DEVICE_ERROR;
+    }
+    delete dr;
+    r.backend_state = nullptr;
+    return NVSTX_OK;
+  }
 
  private:
+  struct doca_dev *open_device(DocaDevice &dd) noexcept {
+    std::lock_guard<std::mutex> lock(dev_mu_);
+    if (dd.dev == nullptr && dd.info != nullptr && doca_dev_open(dd.info, &dd.dev) != DOCA_SUCCESS) dd.dev = nullptr;
+    return dd.dev;
+  }
+
+  // The region's doca_mmap for `dev`, created at first use (plan E3).
+  struct doca_mmap *region_mmap(Region &r, struct doca_dev *dev) noexcept {
+    std::lock_guard<std::mutex> lock(mmap_mu_);
+    auto *dr = static_cast<DocaRegion *>(r.backend_state);
+    if (dr != nullptr) return dr->dev == dev ? dr->mmap : nullptr;
+    dr = new (std::nothrow) DocaRegion;
+    if (dr == nullptr) return nullptr;
+    dr->dev = dev;
+    const uint32_t perm = (r.access & NVSTX_ACCESS_LOCAL_WRITE) != 0 ? DOCA_ACCESS_FLAG_LOCAL_READ_WRITE
+                                                                    : DOCA_ACCESS_FLAG_LOCAL_READ_ONLY;
+    doca_error_t e = doca_mmap_create(&dr->mmap);
+    if (e == DOCA_SUCCESS) e = doca_mmap_set_memrange(dr->mmap, r.addr, static_cast<size_t>(r.len));
+    if (e == DOCA_SUCCESS) e = doca_mmap_set_permissions(dr->mmap, perm);
+    if (e == DOCA_SUCCESS) e = doca_mmap_add_dev(dr->mmap, dev);
+    if (e == DOCA_SUCCESS) e = doca_mmap_start(dr->mmap);
+    if (e != DOCA_SUCCESS) {
+      if (dr->mmap != nullptr) doca_mmap_destroy(dr->mmap);
+      delete dr;
+      return nullptr;
+    }
+    r.backend_state = dr;
+    return dr->mmap;
+  }
+
+  // One buffer for one range, appended to the task's chain. Sources carry their data; destinations start empty.
+  nvstx_status_t add_buf(DocaEngine *de, const RangeRef &rr, bool source, DocaTask *dt, struct doca_buf **head) {
+    struct doca_mmap *mm = region_mmap(*rr.region, de->dev);
+    if (mm == nullptr) return NVSTX_E_DEVICE_ERROR;
+    void *addr = rr.region->addr + rr.offset;
+    const size_t len = static_cast<size_t>(rr.length);
+    struct doca_buf *b = nullptr;
+    if (doca_buf_inventory_buf_get_by_args(de->inv, mm, addr, len, addr, source ? len : 0, &b) != DOCA_SUCCESS)
+      return NVSTX_E_RESOURCE_EXHAUSTED;
+    dt->bufs.push_back(b);
+    if (!source) dt->dst.push_back(b);
+    if (*head == nullptr) {
+      *head = b;
+    } else if (doca_buf_chain_list(*head, b) != DOCA_SUCCESS) {
+      return NVSTX_E_LIMIT_EXCEEDED;
+    }
+    return NVSTX_OK;
+  }
   void discover() {
     // doca_version_runtime() (doca_version.h:104): kept only if it fits the 32-byte field, never truncated.
     char version[32] = {};
@@ -184,15 +481,20 @@ class DocaBackend final : public Backend {
         std::memcpy(dev.pci, pci, std::strlen(pci) + 1);
       }
       dev.obs = observe(list[i], version);
+      dev.info = list[i];
       devices_.push_back(dev);
     }
     // The pointers in DeviceDesc refer into devices_, so they are set after the vector stops growing.
     for (DocaDevice &d : devices_) d.desc = DeviceDesc{d.name, NVSTX_LINK_UNKNOWN};
-    // Every needed answer is copied out, so the list is destroyed here (doca_dev.h:113); no devinfo is kept.
-    doca_devinfo_destroy_list(list);
+    // Task 2b-ii (plan E2): the list stays alive for the process, because doca_dev_open takes a devinfo from it.
+    // Discovery still opens no device (F44).
+    list_ = list;
     ready_.store(true, std::memory_order_release);  // publishes devices_ (never modified again)
   }
 
+  struct doca_devinfo **list_ = nullptr;
+  std::mutex dev_mu_;   // guards DocaDevice::dev
+  std::mutex mmap_mu_;  // guards Region::backend_state (DocaRegion)
   std::once_flag once_;
   std::atomic<bool> ready_{false};
   nvstx_status_t status_ = NVSTX_OK;

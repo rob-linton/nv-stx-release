@@ -44,4 +44,6 @@ constexpr uint32_t kDataIntegrity = 33;   // decoder format error, EC inconsiste
 constexpr uint32_t kUnsupportedAlgorithm = 34;  // codec, matrix kind or op the engine does not implement
 constexpr uint32_t kDiscoveryFailed = 35;       // task 2a: vendor device enumeration failed (DEVICE_ERROR)
 constexpr uint32_t kDeviceSkipped = 36;         // task 2a: a vendor device was skipped (name unreadable or too long)
+constexpr uint32_t kRegionReleaseFailed = 37;   // task 2b-ii: the device mapping could not be torn down (quarantine)
+constexpr uint32_t kBackendOpenFailed = 38;     // task 2b-ii: the backend could not set up the engine
 }  // namespace nvstx::msg

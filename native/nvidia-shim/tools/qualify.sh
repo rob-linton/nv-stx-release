@@ -126,18 +126,25 @@ build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   run "$b/nvstx_codec_tests"
   run "$b/nvstx_c11_header_test"
   run "$b/nvstx_doca_caps_tests"   # task 2a: DOCA observation -> caps mapping (pure, every variant)
+  run "$b/nvstx_doca_ec_plan_tests"  # task 2b-ii: the DOCA EC task plan against codec:: (pure, every variant)
+  # Task 2b-ii (plan V2): the DOCA EC glue against the test-only fake DOCA (every variant has the sysroot). Its
+  # existence is asserted, so a CMake change that drops the target cannot make the variant pass vacuously.
+  expect_ok test -x "$b/nvstx_doca_engine_tests"
+  run "$b/nvstx_doca_engine_tests"
 }
 
-# Plain build with the vendor sysroot: header-digest check (oracle 2, CMake) and, on the builder, the probe.
-probe_args=(-DNVSTX_VENDOR_SYSROOT="$SR")
+# Every variant gets the vendor sysroot: the header-digest check (oracle 2, CMake) and the fake-DOCA engine tests
+# (task 2b-ii), which compile against the pinned DOCA headers. The plain build on the builder also links the probe.
+sr_args=(-DNVSTX_VENDOR_SYSROOT="$SR")
+probe_args=("${sr_args[@]}")
 [ "$on_builder" = 1 ] && probe_args+=(-DNVSTX_QUALIFY_PROBE=ON)
 build_variant plain "" "${probe_args[@]}"
-build_variant asan-ubsan asan-ubsan
-build_variant tsan tsan
+build_variant asan-ubsan asan-ubsan "${sr_args[@]}"
+build_variant tsan tsan "${sr_args[@]}"
 # Part B1: the same three with fault injection (backend_tests then also runs the FI cases).
-build_variant "fi" "" -DNVSTX_FAULT_INJECTION=ON
-build_variant asan-ubsan-fi asan-ubsan -DNVSTX_FAULT_INJECTION=ON
-build_variant tsan-fi tsan -DNVSTX_FAULT_INJECTION=ON
+build_variant "fi" "" -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
+build_variant asan-ubsan-fi asan-ubsan -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
+build_variant tsan-fi tsan -DNVSTX_FAULT_INJECTION=ON "${sr_args[@]}"
 
 section "shared library facts (plain build)"
 LIB="$WORK/build-plain/libnvstx_nvidia_shim.so.1"
@@ -223,6 +230,12 @@ if [ "$on_builder" = 1 ]; then
   run sh -c "readelf -dW '$DLIB' | grep -E 'NEEDED|SONAME|RUNPATH|RPATH'"
   run sh -c "objdump -T '$DLIB' | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -uV"
   expect_ok bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" "$max_glibc" "" doca
+  # Task 2b-ii (plan E7): the fake DOCA never reaches the shipped library. Every doca_ symbol of the DOCA library is
+  # an undefined import (resolved from the pinned DOCA sonames); the paired positive is the test executable, which
+  # defines them (the fake). nm -D on the library, nm on the executable.
+  expect_ok sh -c "n=\$(nm -D --undefined-only '$DLIB' | grep -c ' doca_'); d=\$(nm -D --defined-only '$DLIB' | grep -c ' doca_'); echo \"imports=\$n defined=\$d\"; [ \"\$n\" -ge 60 ] && [ \"\$d\" -eq 0 ]"
+  expect_ok sh -c "d=\$(nm --defined-only '$DB/nvstx_doca_engine_tests' | grep -cE ' T doca_'); echo \"fake defines=\$d\"; [ \"\$d\" -ge 60 ]"
+  run "$DB/nvstx_doca_engine_tests"
   # Paired: the null library fails the DOCA NEEDED rule, and the DOCA library fails the null rule.
   expect_fail bash "$SHIM/tests/check_artifact.sh" "$WORK/build-plain/libnvstx_nvidia_shim.so" none "" doca
   expect_fail bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" none "" null
@@ -267,7 +280,7 @@ mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST] [FI]: copy the shim, 
   sed -i "$expr" "$m/$file"
   if cmp -s "$SHIM/$file" "$m/$file"; then echo "MUTANT $name did not change $file"; bad=$((bad + 1)); return; fi
   run diff -u "$SHIM/$file" "$m/$file"
-  run cmake -S "$m" -B "$m/build" -DNVSTX_SANITIZER="$san" -DNVSTX_FAULT_INJECTION="$fi" >/dev/null
+  run cmake -S "$m" -B "$m/build" -DNVSTX_SANITIZER="$san" -DNVSTX_FAULT_INJECTION="$fi" -DNVSTX_VENDOR_SYSROOT="$SR" >/dev/null
   # The mutant must BUILD: a compile error would make the run below fail for the wrong reason (vacuous kill).
   expect_ok bash -c "cmake --build '$m/build' -j '$JOBS' --target '$test' >/dev/null 2>'$m/build.err' || { tail -5 '$m/build.err'; exit 1; }"
   # Only the verdict lines: failed CASEs, the case count and sanitizer summaries (full TSan reports are long).
@@ -289,6 +302,16 @@ mutant ec-wrong-poly src/codec_ec.cpp 's/x ^= 0x11Du;/x ^= 0x11Bu;/' "" nvstx_co
 mutant lz4-no-offset-check src/codec_lz4.cpp 's/if (off == 0 || off > op) return Result::Malformed;/if (false) return Result::Malformed;/' asan-ubsan nvstx_codec_tests
 mutant inflate-no-distance-check src/codec_inflate.cpp 's/if (dist > s.op) return Result::Malformed;/if (false) return Result::Malformed;/' asan-ubsan nvstx_codec_tests
 mutant submit-ignores-relabel-lock src/engine.cpp 's/if ((v \& kRegionFlags) != 0 ||/if ((v \& kRegionDead) != 0 ||/' "" nvstx_backend_tests ON
+# Task 2b-ii (plan V3): the DOCA EC glue's rules, killed by the fake-DOCA engine tests.
+mutant doca-error-completion-quiesced src/backend_doca.cpp 's/        o.quiesced = false;/        o.quiesced = true;/' "" nvstx_doca_engine_tests
+mutant doca-mmap-stop-failure-reported-ok src/backend_doca.cpp 's/if (doca_mmap_stop(dr->mmap) != DOCA_SUCCESS) return NVSTX_E_DEVICE_ERROR;  \/\/ still mapped: quarantine/if (doca_mmap_stop(dr->mmap) != DOCA_SUCCESS) { r.backend_state = nullptr; return NVSTX_OK; }/' "" nvstx_doca_engine_tests
+mutant fence-unproven-marked-quiesced src/engine.cpp '0,/push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);/s//push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED | NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);/' "" nvstx_doca_engine_tests
+# The ring is safe by two guards (capacity = num_tasks, and progress stops when the ring is full); either alone is
+# equivalent, so the mutant removes both: a ring below num_tasks that progress overfills loses completions.
+mutant doca-ring-below-num-tasks-unchecked src/backend_doca.cpp 's/de->ring.assign(e.max_outstanding, nullptr);/de->ring.assign(1, nullptr);/; s/while (de->count < de->ring.size() \&\& doca_pe_progress(de->pe) != 0) {/while (doca_pe_progress(de->pe) != 0) {/' "" nvstx_doca_engine_tests
+# Falsifies the test's scoped LeakSanitizer exemption: a leak outside the quarantine cases is still reported.
+mutant doca-region-release-leaks src/backend_doca.cpp 's/^    delete dr;$/    \/* leaked *\//' asan-ubsan nvstx_doca_engine_tests
+mutant refs-released-at-submit-doca src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_refs(*t);/' "" nvstx_doca_engine_tests
 
 section "fuzz (part B3a, plan E10): libFuzzer targets under ASan+UBSan"
 FUZZ_S=${NVSTX_FUZZ_SECONDS:-60}

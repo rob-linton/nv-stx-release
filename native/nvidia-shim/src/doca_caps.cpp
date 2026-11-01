@@ -2,6 +2,8 @@
 #include "doca_caps.hpp"
 
 #include <cstring>
+
+#include "codec.hpp"
 #include <initializer_list>
 
 namespace nvstx {
@@ -98,6 +100,16 @@ void map(const Observation &o, nvstx_engine_caps_t *out8) noexcept {
        {{&o.ec_create, NVSTX_DIR_ENCODE, 0, &o.ec_max_block_size, &o.ec_max_buf_list_len},
         {&o.ec_recover, NVSTX_DIR_DECODE, 0, &o.ec_max_block_size, &o.ec_max_buf_list_len}},
        {&o.ec_update});
+  // Task 2b-ii (plan E6): the engine is implemented, and the device offers both tasks.
+  if (o.ec_engine && ec.support == NVSTX_SUPPORT_NOT_IMPLEMENTED && answer(o.ec_create) == Answer::Yes &&
+      answer(o.ec_recover) == Answer::Yes) {
+    ec.support = NVSTX_SUPPORT_PRESENT;
+    ec.algorithms |= 1ull << (16 + codec::kEcMatrixCauchyGf256);
+    ec.max_ec_k = static_cast<uint16_t>(codec::kEcMaxK);
+    ec.max_ec_m = static_cast<uint16_t>(codec::kEcMaxM);
+    ec.min_alignment = 1;
+    ec.block_size_multiple = 64;
+  }
 
   nvstx_engine_caps_t &cz = out8[NVSTX_ENGINE_DOCA_COMPRESS - 1];
   fill(cz, o,

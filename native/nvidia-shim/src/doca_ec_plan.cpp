@@ -37,6 +37,11 @@ PlanResult recover_plan(const nvstx_params_ec_t &p, RecoverPlan *out) noexcept {
   uint64_t missing = 0;
   for (uint32_t i = 0; i < out->n_missing_data; ++i) missing |= 1ull << out->missing_data[i];
   if (p.target_mask != missing) return PlanResult::PartialTargets;
+  // The surviving parity blocks must be exactly k .. k + n_missing_data - 1 (assumption, plan §1).
+  for (uint32_t i = 0; i < p.m; ++i) {
+    const bool present = ((p.present_mask >> (p.k + i)) & 1u) != 0;
+    if (present != (i < out->n_missing_data)) return PlanResult::ParitySelection;
+  }
   return PlanResult::Ok;
 }
 

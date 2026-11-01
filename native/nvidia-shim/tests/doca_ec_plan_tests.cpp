@@ -77,13 +77,22 @@ void test_recover_round_trip() {
   CHECK(nvstx::codec::ec_encode(k, m, block, din, pout) == nvstx::codec::Result::Ok);
   auto block_of = [&](uint32_t idx) -> const uint8_t * { return idx < k ? data[idx].data() : parity[idx - k].data(); };
 
-  int plans = 0;
+  int plans = 0, refused = 0;
   for (uint64_t present = 0; present < (1u << (k + m)); ++present) {
     if (__builtin_popcountll(present) != static_cast<int>(k)) continue;
     const uint64_t missing_data = ~present & ((1u << k) - 1);
     if (missing_data == 0) continue;  // nothing to recover
     RecoverPlan rp;
-    CHECK(nvstx::doca_ec::recover_plan(params(k, m, present, missing_data), &rp) == PlanResult::Ok);
+    const uint32_t n_missing = static_cast<uint32_t>(__builtin_popcountll(missing_data));
+    const uint64_t lowest_parity = ((1ull << n_missing) - 1) << k;
+    const PlanResult got = nvstx::doca_ec::recover_plan(params(k, m, present, missing_data), &rp);
+    if ((present >> k) != (lowest_parity >> k)) {
+      // A survivor set using a higher parity block is refused on the DOCA path (plan §1), and only that.
+      CHECK(got == PlanResult::ParitySelection);
+      ++refused;
+      continue;
+    }
+    CHECK(got == PlanResult::Ok);
     CHECK(rp.n_survivors == k && rp.n_missing_data == static_cast<uint32_t>(__builtin_popcountll(missing_data)));
     bool ascending = true;
     for (uint32_t i = 1; i < rp.n_survivors; ++i) ascending = ascending && rp.survivors[i - 1] < rp.survivors[i];
@@ -103,7 +112,9 @@ void test_recover_round_trip() {
     CHECK(same);
     ++plans;
   }
-  CHECK(plans == 14);  // C(6,4) = 15 survivor sets, minus the one with all data present
+  // C(6,4) = 15 survivor sets, minus the one with all data present: 14. With one data block lost, the survivor
+  // parity is block 4 (accepted, 4 sets) or block 5 (refused, 4 sets); with two lost, both parity blocks (6 sets).
+  CHECK(plans == 10 && refused == 4);
 }
 
 void test_recover_refusals() {

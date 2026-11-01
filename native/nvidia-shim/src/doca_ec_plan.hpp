@@ -37,6 +37,9 @@ enum class PlanResult : uint8_t {
   Ok,
   BadMasks,         // present/target masks inconsistent with k and m (validation should have refused them already)
   ParityTarget,     // a target is a parity block: DOCA's recover rebuilds data blocks; the shim refuses (UNSUPPORTED)
+  ParitySelection,  // the surviving parity blocks are not the lowest-numbered ones (k, k+1, ...). DOCA's recover
+                    // matrix is built from the missing data indices alone, so which parity blocks it expects is
+                    // not stated (doca_erasure_coding.h:1198); refused (UNSUPPORTED) until the card shows the rule
   PartialTargets,   // the targets are a strict subset of the missing data blocks. DOCA's recover writes one output per
                     // missing index, so the task's destinations would not match; refused (UNSUPPORTED) until the card
                     // run shows a recover matrix over a subset is valid
