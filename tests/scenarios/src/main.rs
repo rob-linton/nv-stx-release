@@ -10,11 +10,12 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
+use nv_stx_testkit::guard::GuardProfile;
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
-    Bit1WaitPolicy, RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target,
-    Transport, assemble, execute, run_set, set_nvme_t2_idle_rate, stage_file, unstage,
-    validate_plan,
+    Bit1WaitPolicy, EC2_GENERIC_HOST_MAPPING, RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session,
+    SystemClock, Target, Transport, apply_instance_store_models, assemble, execute, run_set,
+    set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -177,7 +178,40 @@ fn load_card_plan(path: &str, idle_rate: Option<&str>) -> Result<RunPlan, String
             .map_err(|e| format!("--nvme-t2-idle-rate {r}: {e}"))?;
     }
     validate_plan(&plan, Target::Card).map_err(|e| format!("plan {path}: {}", e.join("; ")))?;
+    // A host plan is refused above for the card transport; this fill is the path a generic-host transport takes (D35
+    // phase 1), kept beside the validation so the models can only ever come from the mapping file.
+    if plan.guard.guard_profile == GuardProfile::Host {
+        let models = std::fs::read_to_string(mapping_path())
+            .map_err(|e| e.to_string())
+            .and_then(|t| instance_store_models(&t))
+            .map_err(|e| format!("{EC2_GENERIC_HOST_MAPPING}: {e}"))?;
+        apply_instance_store_models(&mut plan, models);
+    }
     Ok(plan)
+}
+
+/// The EC2 generic-host mapping file in this repository.
+fn mapping_path() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(EC2_GENERIC_HOST_MAPPING)
+}
+
+/// The mapping's `instance_store_model_strings` (SEAM-19 §3.28.4). A missing key, a non-array or a non-string entry is
+/// an error, never an empty list taken as fine; an empty array is valid and makes no device eligible.
+fn instance_store_models(text: &str) -> Result<Vec<String>, String> {
+    let t: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let arr = t
+        .get("instance_store_model_strings")
+        .and_then(toml::Value::as_array)
+        .ok_or("instance_store_model_strings is missing or not an array")?;
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "instance_store_model_strings has a non-string entry".to_owned())
+        })
+        .collect()
 }
 
 /// The files a run writes under `--out` and publishes: the fetched card files and the interim provenance block.
@@ -471,6 +505,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEAM-19 INV-DEP-60: the committed EC2 mapping parses and is empty until phase 0 qualifies a model, so no host
+    /// device is eligible today; a malformed mapping is an error, never an empty list taken as fine.
+    #[test]
+    fn ec2_mapping_parses_and_fails_closed() {
+        let committed = std::fs::read_to_string(mapping_path()).unwrap();
+        assert_eq!(instance_store_models(&committed), Ok(Vec::new()));
+        assert_eq!(
+            instance_store_models("instance_store_model_strings = [\"A\", \"B\"]"),
+            Ok(vec!["A".to_owned(), "B".to_owned()])
+        );
+        assert!(instance_store_models("").is_err(), "missing key");
+        assert!(instance_store_models("instance_store_model_strings = \"A\"").is_err());
+        assert!(instance_store_models("instance_store_model_strings = [1]").is_err());
+        assert!(instance_store_models("not toml [").is_err());
+    }
 
     #[test]
     fn set_file_lists_plans_in_order_without_comments_or_blank_lines() {

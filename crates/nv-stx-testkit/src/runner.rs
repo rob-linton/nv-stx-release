@@ -12,7 +12,7 @@ use crate::evidence::{
     ArtifactRef, AssertionRecord, BlobRef, CardClock, Level, NodeRef, Outcome, Polarity,
     ProbeRecord, ProbeResult, RUN_RECORD, RunRecord, TargetProfile, Timestamps,
 };
-use crate::guard::{EndReason, GuardResult, RunDefinition};
+use crate::guard::{EndReason, GuardProfile, GuardResult, RunDefinition, SMART_LOG_NOT_EXPOSED};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -21,6 +21,18 @@ use std::time::Duration;
 
 /// Schema ID of a run plan (tool-internal; `benchmark.v1`, SEAM-01 0.6, will produce these).
 pub const RUN_PLAN: &str = "nv-stx.m0.runner.plan.v1";
+
+/// The EC2 generic-host mapping (SEAM-19 §3.28.4), repository-relative. Its `instance_store_model_strings` list is
+/// the only source of the host guard's instance-store models; empty means no device is eligible.
+pub const EC2_GENERIC_HOST_MAPPING: &str = "schemas/config/presets/ec2-generic-host.v1.toml";
+
+/// Fills a validated `host` plan's guard with the mapping file's instance-store model strings (the driver calls it
+/// after [`validate_plan`], which refuses a plan that authored its own). A `card` plan is left unchanged.
+pub fn apply_instance_store_models(p: &mut RunPlan, models: Vec<String>) {
+    if p.guard.guard_profile == GuardProfile::Host {
+        p.guard.instance_store_models = models;
+    }
+}
 
 /// Card clock offset bound after the lab clock step (LAB-RUNBOOK §5: "re-measure (≤ 2 s)").
 pub const CLOCK_BOUND_S: f64 = 2.0;
@@ -306,6 +318,33 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     }
     if p.guard.run_id != p.run_id {
         e.push("guard.run_id differs from run_id".to_owned());
+    }
+    // SEAM-19 INV-DEP-59: the guard profile matches the target class; a card run never uses the host profile and a
+    // generic-host run never the card one (SEAM-01 §3.22 levels).
+    match (p.level, p.guard.guard_profile) {
+        (Level::RealCard | Level::MultiCard, GuardProfile::Host) => {
+            e.push("guard_profile `host` on a card-level run (use `card`)".to_owned());
+        }
+        (Level::GenericHost | Level::MultiHost, GuardProfile::Card) => {
+            e.push("guard_profile `card` on a generic-host run (use `host`)".to_owned());
+        }
+        _ => {}
+    }
+    // SEAM-19 INV-DEP-59: the card transport runs card-profile plans only, whatever the plan's level says, so the host
+    // profile (no devlink, no mlx5 abort) can never guard a run on the BlueField. No generic-host transport exists yet
+    // (D35 phase 1).
+    if target == Target::Card && p.guard.guard_profile == GuardProfile::Host {
+        e.push(
+            "guard_profile `host` on the card transport (the card runs card-profile plans only)"
+                .to_owned(),
+        );
+    }
+    // SEAM-19 INV-DEP-60: the instance-store model strings come only from the EC2 mapping file
+    // (`EC2_GENERIC_HOST_MAPPING`), filled in by the driver after validation; a plan never authors them.
+    if !p.guard.instance_store_models.is_empty() {
+        e.push(format!(
+            "guard.instance_store_models is set in the plan; it comes only from {EC2_GENERIC_HOST_MAPPING}"
+        ));
     }
     // The runner removes the scratch directory with `rm -rf` after every run, so it must be a dedicated directory:
     // absolute, safe components only, and a last component starting with `nv-stx-run-` (never a home or system dir).
@@ -1363,11 +1402,37 @@ pub const REQUIRED_GUARD_SOURCES: [&str; 5] = [
     "units",
 ];
 
-/// The `guard-sources` probe: healthy only when every [`REQUIRED_GUARD_SOURCES`] entry reads `ok`.
-pub fn guard_sources_probe(sources: &std::collections::BTreeMap<String, String>) -> ProbeRecord {
-    let missing: Vec<String> = REQUIRED_GUARD_SOURCES
+/// The `host` profile's required sources (SEAM-19 §3.28.3): the card set without `devlink`, which guards nothing on a
+/// plain host.
+pub const HOST_REQUIRED_GUARD_SOURCES: [&str; 4] =
+    ["kernel-log", "nvme-smart-log", "pressure", "units"];
+
+/// The required guard sources of a profile.
+// SEAM-19 INV-DEP-59: the card set is unchanged (devlink stays required); the host set is separate.
+pub fn required_guard_sources(profile: GuardProfile) -> &'static [&'static str] {
+    match profile {
+        GuardProfile::Card => &REQUIRED_GUARD_SOURCES,
+        GuardProfile::Host => &HOST_REQUIRED_GUARD_SOURCES,
+    }
+}
+
+/// The `guard-sources` probe: healthy only when every required source of the definition's profile reads `ok`. A
+/// `host` definition with `smart_log_not_exposed_ok` also accepts [`SMART_LOG_NOT_EXPOSED`] for `nvme-smart-log`. The
+/// profile comes from the driver's definition, never from the guard's report.
+pub fn guard_sources_probe(
+    def: &RunDefinition,
+    sources: &std::collections::BTreeMap<String, String>,
+) -> ProbeRecord {
+    let accepts = |s: &str, v: Option<&str>| {
+        v == Some("ok")
+            || (def.guard_profile == GuardProfile::Host
+                && def.smart_log_not_exposed_ok
+                && s == "nvme-smart-log"
+                && v == Some(SMART_LOG_NOT_EXPOSED))
+    };
+    let missing: Vec<String> = required_guard_sources(def.guard_profile)
         .iter()
-        .filter(|s| sources.get(**s).map(String::as_str) != Some("ok"))
+        .filter(|s| !accepts(s, sources.get(**s).map(String::as_str)))
         .map(|s| format!("{s}={}", sources.get(*s).map_or("absent", String::as_str)))
         .collect();
     probe(
@@ -1425,7 +1490,7 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         // Fail closed (retro gate of #137/#158/#175): a run whose guard could not read a required source ran without
         // that source's rules, so it is never a Pass; NoData at best.
         if let Some(g) = &x.guard {
-            post.push(guard_sources_probe(&g.sources));
+            post.push(guard_sources_probe(&plan.guard, &g.sources));
         }
     }
     let mut harness_failure = None;
@@ -1556,6 +1621,56 @@ mod tests {
             r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"m0-ws-version-1","end":{end},"labels":{},"duration_s":1.0,"sources":{SOURCES_OK},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
             serde_json::to_string(labels).unwrap()
         )
+    }
+
+    /// SEAM-19 INV-DEP-59/-60: the guard profile pairs with the run level, and a plan never authors the instance-store
+    /// models (the driver fills them from the EC2 mapping, for `host` plans only).
+    #[test]
+    fn guard_profile_pairs_with_the_level_and_models_come_from_the_mapping() {
+        let base = plan();
+        assert_eq!(base.level, Level::RealCard);
+        // PRESERVE: a card-level plan with the default card profile validates.
+        assert!(validate_plan(&base, Target::OffCardDryRun).is_ok());
+        // DENY: host profile on a card-level run.
+        let mut p = plan();
+        p.guard.guard_profile = GuardProfile::Host;
+        p.guard.guard_device = Some("/dev/nvme1n1".into());
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_err());
+        // DENY: card profile on a generic-host run; PRESERVE: host profile on it.
+        let mut g = plan();
+        g.level = Level::GenericHost;
+        let e = validate_plan(&g, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|m| m.contains("guard_profile `card` on a generic-host")),
+            "{e:?}"
+        );
+        g.guard.guard_profile = GuardProfile::Host;
+        g.guard.guard_device = Some("/dev/nvme1n1".into());
+        let pairing = |r: Result<(), Vec<String>>| {
+            r.err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.contains("guard_profile") || m.contains("instance_store_models"))
+                .collect::<Vec<_>>()
+        };
+        assert!(pairing(validate_plan(&g, Target::OffCardDryRun)).is_empty());
+        // DENY: the card transport never runs a host-profile plan, even one labelled generic-host.
+        let e = validate_plan(&g, Target::Card).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("host` on the card transport")),
+            "{e:?}"
+        );
+        // DENY: an authored instance-store list.
+        let mut a = g.clone();
+        a.guard.instance_store_models = vec!["X".into()];
+        assert!(!pairing(validate_plan(&a, Target::OffCardDryRun)).is_empty());
+        // The fill applies to host plans only.
+        apply_instance_store_models(&mut g, vec!["M".into()]);
+        assert_eq!(g.guard.instance_store_models, vec!["M".to_owned()]);
+        let mut c = plan();
+        apply_instance_store_models(&mut c, vec!["M".into()]);
+        assert!(c.guard.instance_store_models.is_empty());
     }
 
     /// The five required guard sources, all readable (fsp01's state in windows 4 and 5).

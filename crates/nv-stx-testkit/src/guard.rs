@@ -135,6 +135,89 @@ pub struct RunDefinition {
     /// never pass as a card run. The driver-side runner never sets it.
     #[serde(default)]
     pub fixture_root: Option<String>,
+    /// Guard profile (SEAM-19 §3.28.3). `card` (the default, so every existing definition is unchanged) or `host`.
+    #[serde(default)]
+    pub guard_profile: GuardProfile,
+    /// `host` only: the guard device, the NVMe namespace the run writes to (`/dev/nvmeXnY`). A path, never a serial,
+    /// so no serial reaches a record. `card` refuses it: the card profile guards `nvme0`.
+    #[serde(default)]
+    pub guard_device: Option<String>,
+    /// `host` only: the guard device exposes no smart-log, and the run may proceed recording
+    /// `nvme-smart-log-not-exposed` (§3.28.3). Without it an unreadable smart-log aborts `source-unreadable`.
+    #[serde(default)]
+    pub smart_log_not_exposed_ok: bool,
+    /// `host` only: the NVMe controller model strings qualified as instance store (§3.28.4, CT-DEP-74). Empty means
+    /// no device is eligible. The EBS model is refused even when listed.
+    #[serde(default)]
+    pub instance_store_models: Vec<String>,
+}
+
+/// The guard profile (SEAM-19 §3.28.3; INV-DEP-59).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardProfile {
+    /// The BlueField card: `nvme0` boot NVMe, `devlink` and the mlx5 `fw_fatal` abort, the boot-NVMe rules of D25 and
+    /// D31-D34.
+    #[default]
+    Card,
+    /// A generic host: a configured guard device, no `devlink` or mlx5 patterns.
+    Host,
+}
+
+/// The `nvme-smart-log` source value `card-guard` records when a `host` definition allowed a guard device with no
+/// smart-log (`smart_log_not_exposed_ok`, §3.28.3): the run proceeded and no NVMe thermal rule applied.
+pub const SMART_LOG_NOT_EXPOSED: &str = "nvme-smart-log-not-exposed";
+
+/// The NVMe controller model string of an Amazon EBS volume. Never a data device (INV-DEP-60).
+pub const EBS_NVME_MODEL: &str = "Amazon Elastic Block Store";
+
+/// The class of an NVMe data-device candidate (SEAM-19 §3.28.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceClass {
+    /// The model string is on the qualified instance-store list.
+    InstanceStore,
+    /// An Amazon EBS volume.
+    Ebs,
+    /// Anything else, including an unreadable model.
+    Unknown,
+}
+
+impl DeviceClass {
+    /// The class's name in a start-failure reason.
+    pub fn name(self) -> &'static str {
+        match self {
+            DeviceClass::InstanceStore => "instance-store",
+            DeviceClass::Ebs => "ebs",
+            DeviceClass::Unknown => "unknown",
+        }
+    }
+}
+
+/// Splits a guard device path `/dev/nvme<N>n<M>` into its controller (`nvme<N>`) and namespace (`nvme<N>n<M>`)
+/// names. Anything else (a partition, another directory, a non-digit) is `None`.
+pub fn nvme_namespace(path: &str) -> Option<(String, String)> {
+    let ns = path.strip_prefix("/dev/")?;
+    let rest = ns.strip_prefix("nvme")?;
+    let (ctrl, nsid) = rest.split_once('n')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(ctrl) && digits(nsid)).then(|| (format!("nvme{ctrl}"), ns.to_owned()))
+}
+
+/// Classifies a controller model string, failing closed: only an exact (trimmed) entry of `instance_store_models`
+/// is instance store, the EBS model is EBS even when listed, and anything else is unknown.
+// SEAM-19 INV-DEP-60: a device not positively classified as instance store is never a data device.
+pub fn classify_nvme_model(model: Option<&str>, instance_store_models: &[String]) -> DeviceClass {
+    let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return DeviceClass::Unknown;
+    };
+    if m == EBS_NVME_MODEL {
+        return DeviceClass::Ebs;
+    }
+    if instance_store_models.iter().any(|a| a.trim() == m) {
+        DeviceClass::InstanceStore
+    } else {
+        DeviceClass::Unknown
+    }
 }
 
 /// What a throttle signal does to the run.
@@ -198,8 +281,31 @@ pub fn validate_definition(d: &RunDefinition) -> Result<(), Vec<String>> {
             ));
         }
     }
-    if d.uses_data_disk && d.data_nqn.as_deref().is_none_or(str::is_empty) {
-        e.push("uses_data_disk without data_nqn".to_owned());
+    // SEAM-19 INV-DEP-59: the profiles stay separate; neither borrows the other's device fields.
+    match d.guard_profile {
+        GuardProfile::Card => {
+            if d.uses_data_disk && d.data_nqn.as_deref().is_none_or(str::is_empty) {
+                e.push("uses_data_disk without data_nqn".to_owned());
+            }
+            if d.guard_device.is_some() {
+                e.push(
+                    "guard_device is set for the card profile (the card guards nvme0)".to_owned(),
+                );
+            }
+            if d.smart_log_not_exposed_ok || !d.instance_store_models.is_empty() {
+                e.push(
+                    "smart_log_not_exposed_ok / instance_store_models are host-profile fields"
+                        .to_owned(),
+                );
+            }
+        }
+        GuardProfile::Host => match d.guard_device.as_deref() {
+            None => e.push("the host profile needs guard_device".to_owned()),
+            Some(g) if nvme_namespace(g).is_none() => {
+                e.push(format!("guard_device `{g}` is not /dev/nvme<N>n<M>"));
+            }
+            Some(_) => {}
+        },
     }
     if d.mem_floor_kib == 0 {
         e.push("mem_floor_kib is 0".to_owned());
@@ -713,6 +819,81 @@ mod tests {
             "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0
         }))
         .unwrap()
+    }
+
+    /// SEAM-19 INV-DEP-59: a definition without the field is `card` (every existing plan); the profile fields are
+    /// validated both ways, and an unknown profile is refused at parse time.
+    #[test]
+    fn guard_profile_defaults_to_card_and_validates_both_ways() {
+        let d = def();
+        assert_eq!(d.guard_profile, GuardProfile::Card);
+        assert!(validate_definition(&d).is_ok());
+        // card + guard_device / host-only fields → refused
+        let mut c = def();
+        c.guard_device = Some("/dev/nvme1n1".into());
+        assert!(validate_definition(&c).is_err());
+        let mut c = def();
+        c.smart_log_not_exposed_ok = true;
+        assert!(validate_definition(&c).is_err());
+        // host needs a /dev/nvme<N>n<M> guard device
+        let mut h = def();
+        h.guard_profile = GuardProfile::Host;
+        assert!(
+            validate_definition(&h).is_err(),
+            "host without guard_device"
+        );
+        for bad in [
+            "/dev/nvme1n1p1",
+            "/dev/../nvme1n1",
+            "/dev/sda",
+            "nvme1n1",
+            "/dev/nvmen1",
+            "/dev/nvme1n1; rm",
+        ] {
+            h.guard_device = Some(bad.into());
+            assert!(validate_definition(&h).is_err(), "{bad}");
+        }
+        h.guard_device = Some("/dev/nvme1n1".into());
+        assert!(validate_definition(&h).is_ok());
+        // a host run with a data device and no NQN is fine: the NQN rule is the card's
+        h.uses_data_disk = true;
+        assert!(validate_definition(&h).is_ok());
+        let unknown: Result<RunDefinition, _> = serde_json::from_value(serde_json::json!({
+            "schema": RUN_DEFINITION, "run_id": "r1", "workload": ["/bin/true"], "out_dir": "/tmp/x",
+            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "guard_profile": "laptop"
+        }));
+        assert!(unknown.is_err());
+    }
+
+    /// SEAM-19 INV-DEP-60: only a listed model is instance store; EBS is EBS even when listed; anything else is unknown.
+    #[test]
+    fn classify_nvme_model_fails_closed() {
+        let list = vec![
+            "Fixture Instance Storage".to_owned(),
+            EBS_NVME_MODEL.to_owned(),
+        ];
+        assert_eq!(
+            classify_nvme_model(Some(" Fixture Instance Storage "), &list),
+            DeviceClass::InstanceStore
+        );
+        assert_eq!(
+            classify_nvme_model(Some(EBS_NVME_MODEL), &list),
+            DeviceClass::Ebs
+        );
+        assert_eq!(
+            classify_nvme_model(Some("Other"), &list),
+            DeviceClass::Unknown
+        );
+        assert_eq!(classify_nvme_model(Some(""), &list), DeviceClass::Unknown);
+        assert_eq!(classify_nvme_model(None, &list), DeviceClass::Unknown);
+        assert_eq!(
+            classify_nvme_model(Some("Fixture Instance Storage"), &[]),
+            DeviceClass::Unknown
+        );
+        assert_eq!(
+            nvme_namespace("/dev/nvme12n3"),
+            Some(("nvme12".into(), "nvme12n3".into()))
+        );
     }
 
     #[test]

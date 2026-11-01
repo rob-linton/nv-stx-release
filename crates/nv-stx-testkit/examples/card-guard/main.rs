@@ -17,8 +17,8 @@ mod sys;
 
 use nv_stx_testkit::evidence::{ProbeRecord, ProbeResult};
 use nv_stx_testkit::guard::{
-    self, EndReason, GUARD_RESULT, GuardResult, KlogClass, NvmeThermal, OnThrottle, RunDefinition,
-    Sample,
+    self, EndReason, GUARD_RESULT, GuardProfile, GuardResult, KlogClass, NvmeThermal, OnThrottle,
+    RunDefinition, Sample,
 };
 use rustix::process::{Pid, Signal};
 use std::collections::BTreeMap;
@@ -46,16 +46,56 @@ struct Env {
     lock_memory: bool,
 }
 
-/// The privileged smart-log loop: `card-guard` cannot signal a root process, so the loop ends itself when the
-/// guard's read end of its stdout closes (the next write fails).
-const NVME_LOOP: &str =
-    "while :; do nvme smart-log -o json /dev/nvme0 || exit 3; echo -- || exit 4; sleep 1; done";
+/// The privileged smart-log loop on `dev`: `card-guard` cannot signal a root process, so the loop ends itself when
+/// the guard's read end of its stdout closes (the next write fails). `dev` is `/dev/nvme0` on a card, or a validated
+/// `/dev/nvme<N>n<M>` guard device on a host (no shell metacharacters can reach the string).
+fn nvme_loop(dev: &str) -> String {
+    format!("while :; do nvme smart-log -o json {dev} || exit 3; echo -- || exit 4; sleep 1; done")
+}
+
+/// The smart-log device of a definition: `nvme0` on a card, the guard device on a host.
+fn smart_device(def: &RunDefinition) -> String {
+    match def.guard_profile {
+        GuardProfile::Card => "/dev/nvme0".into(),
+        GuardProfile::Host => def.guard_device.clone().unwrap_or_default(),
+    }
+}
+
+/// The definition's guard device is present: `nvme0` on a card, the configured device on a host.
+fn guard_device_ok(def: &RunDefinition, r: &Root) -> bool {
+    match def.guard_profile {
+        GuardProfile::Card => sys::nvme0_present(r),
+        GuardProfile::Host => def
+            .guard_device
+            .as_deref()
+            .and_then(guard::nvme_namespace)
+            .is_some_and(|(_, n)| sys::guard_device_present(r, &n)),
+    }
+}
+
+/// The abort trigger when the guard device is missing.
+fn device_missing_trigger(def: &RunDefinition) -> &'static str {
+    match def.guard_profile {
+        GuardProfile::Card => "nvme0-missing",
+        GuardProfile::Host => "guard-device-missing",
+    }
+}
 
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
 impl Env {
+    /// The card's commands, or the host profile's: the same sources with no `devlink` (SEAM-19 §3.28.3).
+    // SEAM-19 INV-DEP-59: the card environment is unchanged; the host one only drops devlink and moves the device.
+    fn for_def(def: &RunDefinition) -> Self {
+        let mut env = Env::card(def);
+        if def.guard_profile == GuardProfile::Host {
+            env.devlink = Vec::new();
+        }
+        env
+    }
+
     fn card(def: &RunDefinition) -> Self {
         Env {
             root: Root(PathBuf::from(def.fixture_root.as_deref().unwrap_or("/"))),
@@ -74,7 +114,7 @@ impl Env {
                 "-n".into(),
                 "sh".into(),
                 "-c".into(),
-                NVME_LOOP.into(),
+                nvme_loop(&smart_device(def)),
             ],
             devlink: strs(&["devlink", "-j", "health", "show"]),
             systemctl_show: strs(&["systemctl", "show", "-p", "NRestarts,ActiveEnterTimestamp"]),
@@ -320,17 +360,42 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     }
     let r = &env.root;
     // Abort before the workload starts when a required device is already missing (F09 (d)).
-    if !sys::nvme0_present(r) {
+    if !guard_device_ok(def, r) {
         return finish(
             result,
             EndReason::Aborted {
-                trigger: "nvme0-missing".into(),
+                trigger: device_missing_trigger(def).into(),
                 source: "sysfs".into(),
             },
             0.0,
         );
     }
-    if def.uses_data_disk && !sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default())
+    // SEAM-19 INV-DEP-60: on a host the guard device is the data device the run writes to, and only a device
+    // positively classified as instance store by its own model (read through the block device) may be one (fail closed).
+    if def.guard_profile == GuardProfile::Host {
+        let ns = def
+            .guard_device
+            .as_deref()
+            .and_then(guard::nvme_namespace)
+            .map(|(_, n)| n)
+            .unwrap_or_default();
+        let class = guard::classify_nvme_model(
+            sys::nvme_model(r, &ns).as_deref(),
+            &def.instance_store_models,
+        );
+        if class != guard::DeviceClass::InstanceStore {
+            return finish(
+                result,
+                EndReason::StartFailed {
+                    reason: format!("data-device-not-instance-store:{}", class.name()),
+                },
+                0.0,
+            );
+        }
+    }
+    if def.guard_profile == GuardProfile::Card
+        && def.uses_data_disk
+        && !sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default())
     {
         return finish(
             result,
@@ -380,15 +445,22 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         },
     );
     src.insert("pressure".into(), "ok".into());
-    let fw0 = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j));
-    src.insert(
-        "devlink".into(),
-        if fw0.is_some() {
-            "ok".into()
-        } else {
-            "unreadable".into()
-        },
-    );
+    // SEAM-19 INV-DEP-59: devlink and the mlx5 fw_fatal abort are card rules; the host profile records no devlink
+    // source at all (never an `ok` it did not read).
+    let fw0 = if def.guard_profile == GuardProfile::Card {
+        let fw0 = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j));
+        src.insert(
+            "devlink".into(),
+            if fw0.is_some() {
+                "ok".into()
+            } else {
+                "unreadable".into()
+            },
+        );
+        fw0
+    } else {
+        None
+    };
     let units0 = capture(&env.systemctl_show, &def.platform_units)
         .and_then(|o| sys::unit_states(&o, &def.platform_units));
     src.insert(
@@ -442,7 +514,11 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     // baseline the drive rules (T1/T2, D32, D33, D34) could not run, so the workload never starts, as for the kernel
     // log. A readable baseline makes the source required, so going stale mid-run aborts below (`source-stale`).
     let smart_required = smart0.is_some();
-    if !smart_required {
+    // Host profile (SEAM-19 §3.28.3): a guard device with no smart-log may proceed only when the definition says so,
+    // and the record then carries `nvme-smart-log-not-exposed` (no NVMe thermal rule applies). Every other case aborts.
+    let smart_not_exposed =
+        !smart_required && def.guard_profile == GuardProfile::Host && def.smart_log_not_exposed_ok;
+    if !smart_required && !smart_not_exposed {
         result
             .sources
             .insert("nvme-smart-log".into(), "unreadable".into());
@@ -457,7 +533,14 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             0.0,
         );
     }
-    result.sources.insert("nvme-smart-log".into(), "ok".into());
+    result.sources.insert(
+        "nvme-smart-log".into(),
+        if smart_not_exposed {
+            guard::SMART_LOG_NOT_EXPOSED.into()
+        } else {
+            "ok".into()
+        },
+    );
     heartbeat_thread(hb, tx.clone());
     drop(tx);
 
@@ -679,14 +762,15 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             nvme: smart_now,
             ..Default::default()
         };
-        s.nvme0_present = sys::nvme0_present(r);
+        // On a host `nvme0_present` records the guard device (the sample field predates the host profile).
+        s.nvme0_present = guard_device_ok(def, r);
         if !s.nvme0_present {
             break 'run EndReason::Aborted {
-                trigger: "nvme0-missing".into(),
+                trigger: device_missing_trigger(def).into(),
                 source: "sysfs".into(),
             };
         }
-        if def.uses_data_disk {
+        if def.guard_profile == GuardProfile::Card && def.uses_data_disk {
             let p = sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default());
             s.data_disk_present = Some(p);
             if !p {
@@ -860,12 +944,19 @@ fn probes(def: &RunDefinition, env: &Env) -> Vec<ProbeRecord> {
             },
         });
     };
-    add(
-        "boot-nvme-present",
-        sys::nvme0_present(r),
-        "nvme0 or nvme0n1 missing".into(),
-    );
-    if def.uses_data_disk {
+    match def.guard_profile {
+        GuardProfile::Card => add(
+            "boot-nvme-present",
+            sys::nvme0_present(r),
+            "nvme0 or nvme0n1 missing".into(),
+        ),
+        GuardProfile::Host => add(
+            "guard-device-present",
+            guard_device_ok(def, r),
+            "the guard device or its controller is missing".into(),
+        ),
+    }
+    if def.guard_profile == GuardProfile::Card && def.uses_data_disk {
         add(
             "data-disk-present",
             sys::data_disk_present(r, def.data_nqn.as_deref().unwrap_or_default()),
@@ -941,15 +1032,17 @@ fn probes(def: &RunDefinition, env: &Env) -> Vec<ProbeRecord> {
         }
         got.unwrap_or(false)
     });
+    // A host definition that declared the guard device has no smart-log (§3.28.3) is not unhealthy for it.
     add(
         "nvme-smart-readable",
-        smart_ok,
+        smart_ok || (def.guard_profile == GuardProfile::Host && def.smart_log_not_exposed_ok),
         "nvme smart-log unreadable".into(),
     );
-    let strays: Vec<u32> = sys::procs_matching("nvme smart-log -o json /dev/nvme0")
-        .into_iter()
-        .chain(sys::procs_matching(&def.out_dir))
-        .collect();
+    let strays: Vec<u32> =
+        sys::procs_matching(&format!("nvme smart-log -o json {}", smart_device(def)))
+            .into_iter()
+            .chain(sys::procs_matching(&def.out_dir))
+            .collect();
     add(
         "no-stray-processes",
         strays.is_empty(),
@@ -981,7 +1074,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(2);
         }
     };
-    let env = Env::card(&def);
+    let env = Env::for_def(&def);
     let out = match cmd.as_str() {
         "run" => {
             serde_json::to_string(&run(&def, &env, Box::new(BufReader::new(std::io::stdin()))))
@@ -1739,6 +1832,223 @@ mod tests {
         assert!(
             matches!(p[0].result, ProbeResult::Unhealthy { .. }),
             "DENY: nvme0 namespace gone"
+        );
+    }
+
+    /// A qualified instance-store model string for the host fixtures (a test value, not a claim about EC2).
+    const IS_MODEL: &str = "Fixture Instance Storage";
+
+    /// A host fixture: no `nvme0` at all, the guard device `nvme1n1` with controller model `model`.
+    fn host_fx(name: &str, model: Option<&str>) -> Fx {
+        let fx = Fx::new(name, 60_000);
+        fs::remove_dir_all(fx.dir.join("sys/class/nvme/nvme0")).unwrap();
+        fs::remove_file(fx.dir.join("dev/nvme0n1")).unwrap();
+        fs::write(fx.dir.join("dev/nvme1n1"), "").unwrap();
+        fs::create_dir_all(fx.dir.join("sys/block/nvme1n1/device")).unwrap();
+        // Without multipath the block device's and the same-index controller's models agree; the mismatch case
+        // overrides the controller's.
+        if let Some(m) = model {
+            for p in [
+                "sys/block/nvme1n1/device/model",
+                "sys/class/nvme/nvme1/model",
+            ] {
+                fs::write(fx.dir.join(p), format!("{m}\n")).unwrap();
+            }
+        }
+        fx
+    }
+
+    fn host_def(fx: &Fx, workload: &[&str], models: &[&str]) -> RunDefinition {
+        let mut d = fx.def(workload, 30);
+        d.guard_profile = GuardProfile::Host;
+        d.guard_device = Some("/dev/nvme1n1".into());
+        d.instance_store_models = models.iter().map(|m| (*m).to_owned()).collect();
+        d
+    }
+
+    /// The host profile's environment: the fixture's sources with no devlink command (as `Env::for_def` builds it).
+    fn host_env(fx: &Fx) -> Env {
+        let mut env = fx.env();
+        env.devlink = Vec::new();
+        env
+    }
+
+    /// CT-DEP-73 (SEAM-19 INV-DEP-59): the guard profiles stay separate.
+    #[test]
+    fn ct_dep_73_guard_profiles_stay_separate() {
+        use nv_stx_testkit::runner::guard_sources_probe;
+        let healthy = |p: &ProbeRecord| matches!(p.result, ProbeResult::Healthy {});
+        // PRESERVE (card): the card profile reads devlink and completes; its sources pass the card probe.
+        let fx = Fx::new("ct73-card", 60_000);
+        let card = fx.def(&["sleep", "2"], 30);
+        let r = run(&card, &fx.env(), hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(r.sources.get("devlink").map(String::as_str), Some("ok"));
+        assert!(healthy(&guard_sources_probe(&card, &r.sources)));
+        // PRESERVE (card): a synthetic mlx5 fw_fatal increment still aborts (the baseline reads 0, later samples 1).
+        let mut env = fx.env();
+        let n = fx.dir.join("devlink-calls");
+        env.devlink = fx.script(
+            "devlink-rising",
+            &format!(
+                r#"if [ -f '{0}' ]; then e=1; else e=0; touch '{0}'; fi; echo "{{\"health\":{{\"pci/0000:03:00.0\":[{{\"reporter\":\"fw_fatal\",\"error\":$e}}]}}}}""#,
+                n.display()
+            ),
+        );
+        let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "mlx5-fw-fatal-error".into(),
+                source: "devlink".into()
+            },
+            "{r:?}"
+        );
+        // DENY (card): devlink unreadable → recorded `unreadable`, and the card probe is unhealthy (no Pass).
+        let mut env = fx.env();
+        env.devlink = fx.script("devlink-broken", "exit 1");
+        let r = run(&card, &env, hb());
+        assert_eq!(
+            r.sources.get("devlink").map(String::as_str),
+            Some("unreadable")
+        );
+        assert!(
+            !healthy(&guard_sources_probe(&card, &r.sources)),
+            "DENY: card without devlink"
+        );
+        drop(fx);
+
+        // PRESERVE (host): no nvme0, no devlink command, guard device nvme1n1 → completes, no devlink source.
+        let fx = host_fx("ct73-host", Some(IS_MODEL));
+        let host = host_def(&fx, &["sleep", "2"], &[IS_MODEL]);
+        let r = run(&host, &host_env(&fx), hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert!(!r.sources.contains_key("devlink"), "{:?}", r.sources);
+        assert!(healthy(&guard_sources_probe(&host, &r.sources)));
+        // DENY: the same host sources graded as a card run are unhealthy (devlink absent): the profiles never mix.
+        assert!(!healthy(&guard_sources_probe(&card, &r.sources)));
+        // DENY (host): an unreadable required source aborts `source-unreadable` before the workload.
+        let mut env = host_env(&fx);
+        env.journalctl = vec!["/nonexistent/journalctl".into()];
+        let r = run(&host, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-unreadable".into(),
+                source: "kernel-log".into()
+            },
+            "{r:?}"
+        );
+        let mut env = host_env(&fx);
+        env.nvme_loop = fx.script("smart-none", "exit 3");
+        let r = run(&host, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-unreadable".into(),
+                source: "nvme-smart-log".into()
+            },
+            "DENY: no smart-log without smart_log_not_exposed_ok: {r:?}"
+        );
+        // PRESERVE (host): a declared no-smart-log guard device proceeds, recording the marker.
+        let mut nx = host.clone();
+        nx.smart_log_not_exposed_ok = true;
+        let r = run(&nx, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(
+            r.sources.get("nvme-smart-log").map(String::as_str),
+            Some(guard::SMART_LOG_NOT_EXPOSED)
+        );
+        assert!(healthy(&guard_sources_probe(&nx, &r.sources)));
+        // ... and only with the declaration: the same sources under `host` without it are unhealthy.
+        assert!(!healthy(&guard_sources_probe(&host, &r.sources)));
+    }
+
+    /// CT-DEP-74 (SEAM-19 INV-DEP-60): the host data device is classified by its controller model and fails closed.
+    #[test]
+    fn ct_dep_74_data_device_classification_fails_closed() {
+        let not_is = |r: &GuardResult, class: &str| {
+            r.end
+                == EndReason::StartFailed {
+                    reason: format!("data-device-not-instance-store:{class}"),
+                }
+        };
+        // PRESERVE: a listed model proceeds.
+        let fx = host_fx("ct74-ok", Some(IS_MODEL));
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        drop(fx);
+        // DENY: EBS, even when the list names it.
+        let fx = host_fx("ct74-ebs", Some(guard::EBS_NVME_MODEL));
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[guard::EBS_NVME_MODEL, IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert!(not_is(&r, "ebs"), "{r:?}");
+        drop(fx);
+        // DENY: an unknown model, an unreadable model, and an empty list.
+        let fx = host_fx("ct74-unknown", Some("Some Other NVMe"));
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert!(not_is(&r, "unknown"), "{r:?}");
+        drop(fx);
+        let fx = host_fx("ct74-unreadable", None);
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert!(not_is(&r, "unknown"), "{r:?}");
+        drop(fx);
+        // DENY (mismatched index, native multipath): the namespace nvme1n1's own device is EBS while the controller
+        // named after its index, nvme1, reports an instance-store model. The block device's model decides.
+        let fx = host_fx("ct74-mismatch", Some(guard::EBS_NVME_MODEL));
+        fs::write(
+            fx.dir.join("sys/class/nvme/nvme1/model"),
+            format!("{IS_MODEL}\n"),
+        )
+        .unwrap();
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert!(
+            not_is(&r, "ebs"),
+            "DENY: the namespace's own model, not nvme<index>'s: {r:?}"
+        );
+        drop(fx);
+        let fx = host_fx("ct74-empty", Some(IS_MODEL));
+        let r = run(&host_def(&fx, &["sleep", "1"], &[]), &host_env(&fx), hb());
+        assert!(
+            not_is(&r, "unknown"),
+            "DENY: empty list makes nothing eligible: {r:?}"
+        );
+        // The workload never started in any DENY case.
+        assert!(!fx.dir.join("out/workload.stdout").exists());
+    }
+
+    /// The host profile's probes check the guard device, never nvme0.
+    #[test]
+    fn host_probes_check_the_guard_device() {
+        let fx = host_fx("hprobe", Some(IS_MODEL));
+        let d = host_def(&fx, &["sleep", "1"], &[IS_MODEL]);
+        let p = probes(&d, &host_env(&fx));
+        assert_eq!(p[0].name, "guard-device-present");
+        assert!(matches!(p[0].result, ProbeResult::Healthy {}), "{p:?}");
+        fs::remove_file(fx.dir.join("dev/nvme1n1")).unwrap();
+        let p = probes(&d, &host_env(&fx));
+        assert!(
+            matches!(p[0].result, ProbeResult::Unhealthy { .. }),
+            "DENY: guard device gone"
         );
     }
 }
