@@ -252,6 +252,61 @@ pub enum Target {
     Card,
     /// An off-card dry run through a scripted transport that never reaches a card.
     OffCardDryRun,
+    /// A generic host (SEAM-01 §3.22, SEAM-19 §3.28; D35): an EC2 bed reached over one SSH hop. It runs only
+    /// generic-level, host-profile plans with build provenance.
+    GenericHost,
+}
+
+/// The facts a generic-host run observes on the bed before it starts (SEAM-01 §3.22; the #281 runs README
+/// "WINDOW values"). Read from the bed, never taken from the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedHostFacts {
+    /// The guard device's volatile write cache: `enabled`, `disabled` or `not-exposed` (`evidence::WRITE_CACHE`).
+    pub write_cache: String,
+    /// The cloud instance type (`/sys/devices/virtual/dmi/id/product_name`), if the bed reports one.
+    pub instance_type: Option<String>,
+    /// `metal` or `virtual`; anything the bed could not determine is `unknown`, which never matches a plan.
+    pub virtualization: String,
+}
+
+/// Fills a generic-host plan's observed target fields from the bed (D35 R-F): `write_cache` from the observation.
+/// It refuses a plan that authored `write_cache` (observed only), a bed whose instance type or virtualization differs
+/// from the plan (a different bed is a plan change, not a silent run), and an unregistered observed value.
+// SEAM-19 INV-DEP-60: the facts that classify a generic-host record come from the host it ran on.
+pub fn apply_observed_host_facts(
+    p: &mut RunPlan,
+    f: &ObservedHostFacts,
+) -> Result<(), Vec<String>> {
+    let mut e = Vec::new();
+    let Some(t) = p.target.as_mut() else {
+        return Err(vec!["a generic-host plan needs a target block".to_owned()]);
+    };
+    if t.write_cache.is_some() {
+        e.push("target.write_cache is set in the plan; it is observed on the bed only".to_owned());
+    }
+    if !crate::evidence::WRITE_CACHE.contains(&f.write_cache.as_str()) {
+        e.push(format!(
+            "observed write_cache `{}` is not a registered value",
+            f.write_cache
+        ));
+    }
+    if t.instance_type != f.instance_type {
+        e.push(format!(
+            "observed instance type {:?} differs from the plan's {:?} (a different bed is a plan change)",
+            f.instance_type, t.instance_type
+        ));
+    }
+    if t.virtualization.as_deref() != Some(f.virtualization.as_str()) {
+        e.push(format!(
+            "observed virtualization `{}` differs from the plan's {:?}",
+            f.virtualization, t.virtualization
+        ));
+    }
+    if !e.is_empty() {
+        return Err(e);
+    }
+    t.write_cache = Some(f.write_cache.clone());
+    Ok(())
 }
 
 /// Errors in a guard's T2 idle rate and margin (the bounds of `guard::validate_definition`).
@@ -291,12 +346,28 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     // without provenance is refused before anything reaches the card. Provenance is a build record per artifact
     // (INV-WS-49) or the interim block for the artifacts without one (OD-WS-21 (a) until the upstream record exists).
     let all_bound = p.artifacts.iter().all(|a| a.build_record.is_some());
-    if target == Target::Card && p.provenance.is_none() && !all_bound {
+    if target != Target::OffCardDryRun && p.provenance.is_none() && !all_bound {
         e.push(
-            "a card run needs build provenance: a build record for every artifact, or the interim-pre-0.5 \
-             block (OD-WS-21); only an off-card dry run may omit it"
+            "a card or generic-host run needs build provenance: a build record for every artifact, or the \
+             interim-pre-0.5 block (OD-WS-21); only an off-card dry run may omit it"
                 .to_owned(),
         );
+    }
+    // SEAM-01 INV-WS-54: a generic-host run is its own evidence class (D35.3, R-A). Generic levels run only on the
+    // generic-host transport (or a dry run), card levels never run there.
+    let generic_level = matches!(p.level, Level::GenericHost | Level::MultiHost);
+    match target {
+        Target::Card if generic_level => {
+            e.push("a generic-host-level plan on the card transport".to_owned());
+        }
+        // card levels included: a generic host never produces card evidence
+        Target::GenericHost if !generic_level => {
+            e.push(format!(
+                "level {:?} on the generic-host transport (it runs generic-host levels only)",
+                p.level
+            ));
+        }
+        Target::Card | Target::GenericHost | Target::OffCardDryRun => {}
     }
     for a in &p.artifacts {
         if let Some(r) = &a.build_record
@@ -331,11 +402,17 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
         _ => {}
     }
     // SEAM-19 INV-DEP-59: the card transport runs card-profile plans only, whatever the plan's level says, so the host
-    // profile (no devlink, no mlx5 abort) can never guard a run on the BlueField. No generic-host transport exists yet
-    // (D35 phase 1).
+    // profile (no devlink, no mlx5 abort) can never guard a run on the BlueField. The generic-host transport (D35
+    // phase 1) runs host-profile plans only, so the card profile never guards a run on a generic host either.
     if target == Target::Card && p.guard.guard_profile == GuardProfile::Host {
         e.push(
             "guard_profile `host` on the card transport (the card runs card-profile plans only)"
+                .to_owned(),
+        );
+    }
+    if target == Target::GenericHost && p.guard.guard_profile == GuardProfile::Card {
+        e.push(
+            "guard_profile `card` on the generic-host transport (a host has no devlink or mlx5 sources)"
                 .to_owned(),
         );
     }
@@ -927,8 +1004,12 @@ pub fn execute(
         ..Default::default()
     };
     // Every value interpolated into a card script was checked by `validate_plan`; refuse anything else, before any
-    // card command (an invalid plan is a harness failure, never a run).
-    if let Err(e) = validate_plan(plan, t.target()) {
+    // card command (an invalid plan is a harness failure, never a run). The instance-store models are the one field the
+    // driver fills after `validate_plan` refused it in the plan file (from `EC2_GENERIC_HOST_MAPPING`, host plans only,
+    // `apply_instance_store_models`), so every rule is checked here except that one, which the fill would always trip.
+    let mut checked = plan.clone();
+    checked.guard.instance_store_models.clear();
+    if let Err(e) = validate_plan(&checked, t.target()) {
         x.transport_error = Some(format!("plan: {}", e.join("; ")));
         x.ended_s = clock.epoch_s();
         return x;
@@ -1621,6 +1702,162 @@ mod tests {
             r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"m0-ws-version-1","end":{end},"labels":{},"duration_s":1.0,"sources":{SOURCES_OK},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
             serde_json::to_string(labels).unwrap()
         )
+    }
+
+    /// SEAM-01 INV-WS-54, SEAM-19 INV-DEP-59/-60 (D35 phase 1): the generic-host transport runs only generic-level,
+    /// host-profile plans with provenance, and the observed bed facts fill `write_cache` and must match the plan.
+    #[test]
+    fn generic_host_transport_runs_generic_plans_only_and_observes_its_facts() {
+        let has = |r: &Result<(), Vec<String>>, s: &str| {
+            r.as_ref()
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains(s)))
+        };
+        let generic = || {
+            let mut g = plan();
+            g.level = Level::GenericHost;
+            g.guard.guard_profile = GuardProfile::Host;
+            g.guard.guard_device = Some("/dev/nvme1n1".into());
+            g.target = Some(
+                serde_json::from_value(serde_json::json!({"host_class": "generic-aarch64-nvme",
+                    "instance_type": "i8g.2xlarge", "virtualization": "virtual"}))
+                .unwrap(),
+            );
+            g
+        };
+        // PRESERVE: a generic plan passes the pairing rules on the generic-host transport
+        let r = validate_plan(&generic(), Target::GenericHost);
+        for bad in [
+            "on the generic-host transport",
+            "on the card transport",
+            "guard_profile",
+        ] {
+            assert!(!has(&r, bad), "{bad}: {r:?}");
+        }
+        // ... and needs build provenance there, exactly as on the card (the dry run may omit it)
+        assert!(has(&r, "needs build provenance"), "{r:?}");
+        assert!(!has(
+            &validate_plan(&generic(), Target::OffCardDryRun),
+            "needs build provenance"
+        ));
+        // DENY: the generic plan on the card transport
+        assert!(has(
+            &validate_plan(&generic(), Target::Card),
+            "generic-host-level plan on the card transport"
+        ));
+        // DENY: a card plan (card level, card profile) on the generic-host transport
+        let r = validate_plan(&plan(), Target::GenericHost);
+        assert!(
+            has(
+                &r,
+                "on the generic-host transport (it runs generic-host levels only)"
+            ),
+            "{r:?}"
+        );
+        assert!(
+            has(&r, "guard_profile `card` on the generic-host transport"),
+            "{r:?}"
+        );
+
+        // observed facts: PRESERVE fills write_cache from the bed
+        let facts = ObservedHostFacts {
+            write_cache: "enabled".into(),
+            instance_type: Some("i8g.2xlarge".into()),
+            virtualization: "virtual".into(),
+        };
+        let mut g = generic();
+        apply_observed_host_facts(&mut g, &facts).unwrap();
+        assert_eq!(
+            g.target.as_ref().unwrap().write_cache.as_deref(),
+            Some("enabled")
+        );
+        // DENY: an authored write_cache, an unregistered value, another instance type, unknown virtualization
+        let refused = |f: ObservedHostFacts, author: bool| {
+            let mut g = generic();
+            if author {
+                g.target.as_mut().unwrap().write_cache = Some("disabled".into());
+            }
+            apply_observed_host_facts(&mut g, &f).is_err()
+        };
+        assert!(refused(facts.clone(), true), "authored write_cache");
+        assert!(refused(
+            ObservedHostFacts {
+                write_cache: "write back".into(),
+                ..facts.clone()
+            },
+            false
+        ));
+        assert!(refused(
+            ObservedHostFacts {
+                instance_type: Some("i4i.2xlarge".into()),
+                ..facts.clone()
+            },
+            false
+        ));
+        assert!(refused(
+            ObservedHostFacts {
+                instance_type: None,
+                ..facts.clone()
+            },
+            false
+        ));
+        assert!(refused(
+            ObservedHostFacts {
+                virtualization: "unknown".into(),
+                ..facts.clone()
+            },
+            false
+        ));
+        let mut no_target = generic();
+        no_target.target = None;
+        assert!(apply_observed_host_facts(&mut no_target, &facts).is_err());
+    }
+
+    /// The generic-host transport's target, for `execute` (no command is ever answered).
+    struct HostOnly;
+
+    impl Transport for HostOnly {
+        fn target(&self) -> Target {
+            Target::GenericHost
+        }
+        fn run_script(&mut self, _: &str) -> std::io::Result<ScriptOutput> {
+            Err(std::io::Error::other("no bed in a unit test"))
+        }
+        fn stream(&mut self, _: &str) -> std::io::Result<Session> {
+            Err(std::io::Error::other("no bed in a unit test"))
+        }
+    }
+
+    /// SEAM-19 INV-DEP-60 (D35 phase 1): the models the driver fills from the mapping after `validate_plan` reach the
+    /// run; `execute` re-checks every other rule, so a plan it would refuse is still refused before any command.
+    #[test]
+    fn execute_accepts_mapping_filled_models_and_still_refuses_a_bad_plan() {
+        let mut g = with_provenance(b"bin", REV);
+        g.level = Level::GenericHost;
+        g.guard.guard_profile = GuardProfile::Host;
+        g.guard.guard_device = Some("/dev/nvme1n1".into());
+        g.target = Some(TargetProfile {
+            host_class: Some("generic-aarch64-nvme".into()),
+            instance_type: Some("i8g.2xlarge".into()),
+            virtualization: Some("virtual".into()),
+            ..TargetProfile::default()
+        });
+        assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()));
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        let no_file =
+            |_: &str| -> std::io::Result<Vec<u8>> { Err(std::io::Error::other("no file")) };
+        // PRESERVE: validation passes, and the run goes on to read its first artifact (the injected failure)
+        let x = execute(&g, &mut HostOnly, &SystemClock, &no_file);
+        let err = x.transport_error.unwrap_or_default();
+        assert!(err.starts_with("read "), "{err}");
+        // DENY: the same filled plan with a card level is still refused as a plan, before any read
+        let mut bad = g.clone();
+        bad.level = Level::RealCard;
+        let err = execute(&bad, &mut HostOnly, &SystemClock, &no_file)
+            .transport_error
+            .unwrap_or_default();
+        assert!(err.starts_with("plan: "), "{err}");
+        assert!(err.contains("generic-host levels only"), "{err}");
     }
 
     /// SEAM-19 INV-DEP-59/-60: the guard profile pairs with the run level, and a plan never authors the instance-store

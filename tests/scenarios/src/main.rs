@@ -5,17 +5,21 @@
 //! fallback; this tool never reads credentials), prints the run record, and with `--publish` writes it to
 //! `evidence/runs/<run_id>/` (`nv_stx_testkit::publish`). `run-set --set <file>` runs a card window's granted plans
 //! in order (every plan validated first) and stops after the first pull-back, abort, harness or transport failure, or
-//! unhealthy probe (`runner::stop_reason`, the window stop rule). Scenarios are never `#[test]` functions, so
+//! unhealthy probe (`runner::stop_reason`, the window stop rule). `run-host --plan <p> --ssh-config <cfg>
+//! --host-alias <a>` runs one generic-host plan on an EC2 bed over one SSH hop with a pinned host key (D35 phase 1,
+//! SEAM-01 §3.22): a read-only preflight observes the bed's write cache, instance type and virtualization first, and a
+//! bed that differs from the plan runs nothing. Scenarios are never `#[test]` functions, so
 //! `cargo test --workspace` cannot report a vacuous pass for a missing card.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
-use nv_stx_testkit::guard::GuardProfile;
+use nv_stx_testkit::guard::{GuardProfile, nvme_namespace};
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
-    Bit1WaitPolicy, EC2_GENERIC_HOST_MAPPING, RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session,
-    SystemClock, Target, Transport, apply_instance_store_models, assemble, execute, run_set,
-    set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
+    Bit1WaitPolicy, EC2_GENERIC_HOST_MAPPING, ObservedHostFacts, RunPlan, STAGE_CHUNK_BYTES,
+    ScriptOutput, Session, SystemClock, Target, Transport, apply_instance_store_models,
+    apply_observed_host_facts, assemble, execute, run_set, set_nvme_t2_idle_rate, stage_file,
+    unstage, validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -49,44 +53,194 @@ fn ssh_args(cfg: &str) -> Vec<String> {
     .collect()
 }
 
+/// Runs `script` with the ssh client `argv` (script on stdin) and captures its output.
+fn ssh_run_script(argv: &[String], script: &str) -> std::io::Result<ScriptOutput> {
+    let mut c = Command::new("ssh")
+        .args(argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut i) = c.stdin.take() {
+        i.write_all(script.as_bytes())?;
+    }
+    let o = c.wait_with_output()?;
+    Ok(ScriptOutput {
+        status: o.status.code(),
+        stdout: o.stdout,
+        stderr: o.stderr,
+    })
+}
+
+/// Starts `script` with the ssh client `argv` and keeps its stdin open (the guard's command channel).
+fn ssh_stream(argv: &[String], script: &str) -> std::io::Result<Session> {
+    let mut c = Command::new("ssh")
+        .args(argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut stdin = c
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("no stdin"))?;
+    stdin.write_all(script.as_bytes())?;
+    stdin.flush()?;
+    local_session(c, stdin, sigterm)
+}
+
 struct SshTransport {
     cfg: String,
 }
 
 impl Transport for SshTransport {
     fn run_script(&mut self, script: &str) -> std::io::Result<ScriptOutput> {
-        let mut c = Command::new("ssh")
-            .args(ssh_args(&self.cfg))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut i) = c.stdin.take() {
-            i.write_all(script.as_bytes())?;
-        }
-        let o = c.wait_with_output()?;
-        Ok(ScriptOutput {
-            status: o.status.code(),
-            stdout: o.stdout,
-            stderr: o.stderr,
-        })
+        ssh_run_script(&ssh_args(&self.cfg), script)
     }
 
     fn stream(&mut self, script: &str) -> std::io::Result<Session> {
-        let mut c = Command::new("ssh")
-            .args(ssh_args(&self.cfg))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let mut stdin = c
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("no stdin"))?;
-        stdin.write_all(script.as_bytes())?;
-        stdin.flush()?;
-        local_session(c, stdin, sigterm)
+        ssh_stream(&ssh_args(&self.cfg), script)
     }
+}
+
+/// A generic-host bed's alias in the operator's SSH config: a plain host name, so it can never carry shell text or
+/// an ssh option (no leading `-`).
+fn valid_host_alias(a: &str) -> bool {
+    !a.is_empty()
+        && a.len() <= 64
+        && !a.starts_with('-')
+        && a.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The fixed one-hop command for a generic-host bed (D35 phase 1): the bed runs `bash -s` reading the script from
+/// stdin, so nothing variable but the validated alias is on argv. `StrictHostKeyChecking=yes` is fixed, never
+/// `accept-new`: the bed's host key must already be pinned in the config's `UserKnownHostsFile`, checked against the
+/// EC2 console fingerprint at bed setup, so an unknown or changed key refuses the connection and nothing runs. Options
+/// on the command line take precedence over the `-F` config.
+fn host_ssh_args(cfg: &str, alias: &str) -> Vec<String> {
+    [
+        "-F",
+        cfg,
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        alias,
+        "bash -s",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+/// The generic-host transport (SEAM-01 §3.22, SEAM-19 §3.28; D35 phase 1): one SSH hop to an EC2 bed.
+struct HostSshTransport {
+    argv: Vec<String>,
+}
+
+impl HostSshTransport {
+    /// Refuses an alias that is not a plain host name, before any connection.
+    fn new(cfg: &str, alias: &str) -> Result<Self, String> {
+        if !valid_host_alias(alias) {
+            return Err(format!(
+                "--host-alias `{alias}` is not a plain host name ([A-Za-z0-9._-]+, no leading -)"
+            ));
+        }
+        Ok(Self {
+            argv: host_ssh_args(cfg, alias),
+        })
+    }
+}
+
+impl Transport for HostSshTransport {
+    fn run_script(&mut self, script: &str) -> std::io::Result<ScriptOutput> {
+        ssh_run_script(&self.argv, script)
+    }
+
+    fn stream(&mut self, script: &str) -> std::io::Result<Session> {
+        ssh_stream(&self.argv, script)
+    }
+
+    fn target(&self) -> Target {
+        Target::GenericHost
+    }
+}
+
+/// The read-only preflight a generic-host run sends before anything else: the guard namespace's volatile write cache,
+/// the DMI product name (the EC2 instance type) and systemd's VM verdict. It writes nothing and reads no serial
+/// number. `ns` comes from `guard::nvme_namespace`, so it is `nvme<N>n<M>` and safe to interpolate.
+fn host_preflight_script(ns: &str) -> String {
+    format!(
+        r#"set -u
+ns={ns}
+if [ ! -d "/sys/block/$ns" ]; then echo device_absent=1; exit 0; fi
+f="/sys/block/$ns/queue/write_cache"
+if [ -r "$f" ]; then printf 'write_cache=%s\n' "$(cat "$f")"; else echo write_cache_absent=1; fi
+p=/sys/devices/virtual/dmi/id/product_name
+if [ -r "$p" ]; then printf 'product_name=%s\n' "$(cat "$p")"; fi
+if command -v systemd-detect-virt >/dev/null 2>&1; then printf 'virt=%s\n' "$(systemd-detect-virt --vm 2>/dev/null || true)"; else echo virt_absent=1; fi
+"#
+    )
+}
+
+/// Parses the preflight's output into the observed facts, failing closed:
+/// - an absent guard device, an unknown or repeated key, or a missing or contradictory write-cache answer is an error;
+/// - `write back` is `enabled`, `write through` is `disabled`, an absent file is `not-exposed`, and any other value is
+///   passed on as read, so `apply_observed_host_facts` refuses it as unregistered;
+/// - `none` is `metal`, another VM name is `virtual`, and an empty or missing verdict is `unknown`, which never
+///   matches a plan.
+fn parse_host_preflight(out: &str) -> Result<ObservedHostFacts, String> {
+    let mut kv = std::collections::BTreeMap::new();
+    for l in out.lines().filter(|l| !l.is_empty()) {
+        let (k, v) = l
+            .split_once('=')
+            .ok_or_else(|| format!("preflight line `{l}` is not key=value"))?;
+        if !matches!(
+            k,
+            "device_absent"
+                | "write_cache"
+                | "write_cache_absent"
+                | "product_name"
+                | "virt"
+                | "virt_absent"
+        ) {
+            return Err(format!("preflight key `{k}` is not one it writes"));
+        }
+        if kv.insert(k, v.trim()).is_some() {
+            return Err(format!("preflight key `{k}` appears twice"));
+        }
+    }
+    if kv.contains_key("device_absent") {
+        return Err("the guard device is absent on the bed".to_owned());
+    }
+    let write_cache = match (kv.get("write_cache"), kv.contains_key("write_cache_absent")) {
+        (Some(&"write back"), false) => "enabled".to_owned(),
+        (Some(&"write through"), false) => "disabled".to_owned(),
+        (Some(v), false) => (*v).to_owned(),
+        (None, true) => "not-exposed".to_owned(),
+        _ => return Err("preflight write_cache is missing or contradictory".to_owned()),
+    };
+    let virtualization = match (kv.get("virt"), kv.contains_key("virt_absent")) {
+        (Some(&"none"), false) => "metal",
+        (Some(v), false) if !v.is_empty() => "virtual",
+        _ => "unknown",
+    }
+    .to_owned();
+    Ok(ObservedHostFacts {
+        write_cache,
+        instance_type: kv
+            .get("product_name")
+            .filter(|v| !v.is_empty())
+            .map(|v| (*v).to_owned()),
+        virtualization,
+    })
 }
 
 /// Sends SIGTERM to `pid` with kill(1) (this crate forbids `unsafe`); true when kill succeeded.
@@ -167,19 +321,33 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 /// the card over SSH, so a plan without build provenance is refused here (XO decision, 1 November 2026); `execute`
 /// checks it again through `Transport::target`.
 fn load_card_plan(path: &str, idle_rate: Option<&str>) -> Result<RunPlan, String> {
-    let mut plan: RunPlan = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-        .map_err(|e| format!("plan {path}: {e}"))?;
+    let mut plan = read_plan(path)?;
     if let Some(r) = idle_rate {
         r.parse::<f64>()
             .map_err(|e| e.to_string())
             .and_then(|v| set_nvme_t2_idle_rate(&mut plan, v))
             .map_err(|e| format!("--nvme-t2-idle-rate {r}: {e}"))?;
     }
+    // A host-profile plan is refused here (SEAM-19 INV-DEP-59); it runs only through `run-host`.
     validate_plan(&plan, Target::Card).map_err(|e| format!("plan {path}: {}", e.join("; ")))?;
-    // A host plan is refused above for the card transport; this fill is the path a generic-host transport takes (D35
-    // phase 1), kept beside the validation so the models can only ever come from the mapping file.
+    Ok(plan)
+}
+
+fn read_plan(path: &str) -> Result<RunPlan, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .map_err(|e| format!("plan {path}: {e}"))
+}
+
+/// Reads a generic-host plan, validates it for the generic-host transport (generic levels and the host profile only,
+/// build provenance required) and fills the instance-store models from the EC2 mapping, after validation, so they can
+/// only ever come from the mapping file (SEAM-19 INV-DEP-60). The observed bed facts are applied later, by the
+/// preflight.
+fn load_host_plan(path: &str) -> Result<RunPlan, String> {
+    let mut plan = read_plan(path)?;
+    validate_plan(&plan, Target::GenericHost)
+        .map_err(|e| format!("plan {path}: {}", e.join("; ")))?;
     if plan.guard.guard_profile == GuardProfile::Host {
         let models = std::fs::read_to_string(mapping_path())
             .map_err(|e| e.to_string())
@@ -188,6 +356,26 @@ fn load_card_plan(path: &str, idle_rate: Option<&str>) -> Result<RunPlan, String
         apply_instance_store_models(&mut plan, models);
     }
     Ok(plan)
+}
+
+/// Runs the preflight on the bed and applies its facts to the plan; any failure means the run does not start.
+fn host_preflight(plan: &mut RunPlan, t: &mut dyn Transport) -> Result<ObservedHostFacts, String> {
+    let dev = plan.guard.guard_device.clone().unwrap_or_default();
+    let (_, ns) = nvme_namespace(&dev)
+        .ok_or_else(|| format!("guard_device `{dev}` is not /dev/nvme<N>n<M>"))?;
+    let o = t
+        .run_script(&host_preflight_script(&ns))
+        .map_err(|e| format!("preflight: {e}"))?;
+    if o.status != Some(0) {
+        return Err(format!(
+            "preflight exited {:?}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
+    }
+    let facts = parse_host_preflight(&String::from_utf8_lossy(&o.stdout))?;
+    apply_observed_host_facts(plan, &facts).map_err(|e| e.join("; "))?;
+    Ok(facts)
 }
 
 /// The EC2 generic-host mapping file in this repository.
@@ -359,6 +547,7 @@ fn main() -> ExitCode {
         eprintln!(
             "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>] [--publish]\n       \
              nv-stx-scenarios run-set --set <file> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>]\n       \
+             nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
@@ -454,6 +643,9 @@ fn main() -> ExitCode {
     if args.get(1).map(String::as_str) == Some("run-set") {
         return run_set_cmd(&args);
     }
+    if args.get(1).map(String::as_str) == Some("run-host") {
+        return run_host_cmd(&args);
+    }
     if args.get(1).map(String::as_str) != Some("run") {
         return usage();
     }
@@ -468,8 +660,54 @@ fn main() -> ExitCode {
         }
     };
     let mut t = SshTransport { cfg };
-    let x = execute(&plan, &mut t, &SystemClock, &|p| std::fs::read(p));
-    let rec = assemble(&plan, &x);
+    run_and_report(&plan, &mut t, &args)
+}
+
+/// `run-host`: one generic-host plan on an EC2 bed (D35 phase 1). The plan and the alias are checked before any
+/// connection, the read-only preflight observes the bed's facts, and only then does the run start; its record, `--out`
+/// and `--publish` follow the card `run`. Exit 2 for a bad plan, alias or preflight (nothing ran).
+fn run_host_cmd(args: &[String]) -> ExitCode {
+    let (Some(plan_path), Some(cfg), Some(alias)) = (
+        arg(args, "--plan"),
+        arg(args, "--ssh-config"),
+        arg(args, "--host-alias"),
+    ) else {
+        eprintln!(
+            "usage: nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]"
+        );
+        return ExitCode::from(2);
+    };
+    let mut t = match HostSshTransport::new(&cfg, &alias) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("nv-stx-scenarios: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut plan = match load_host_plan(&plan_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("nv-stx-scenarios: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match host_preflight(&mut plan, &mut t) {
+        Ok(f) => eprintln!(
+            "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
+            f.write_cache, f.instance_type, f.virtualization
+        ),
+        Err(e) => {
+            eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
+            return ExitCode::from(2);
+        }
+    }
+    run_and_report(&plan, &mut t, args)
+}
+
+/// Executes a validated plan, prints its record and honours `--out` and `--publish`.
+fn run_and_report(plan: &RunPlan, t: &mut dyn Transport, args: &[String]) -> ExitCode {
+    let x = execute(plan, t, &SystemClock, &|p| std::fs::read(p));
+    let rec = assemble(plan, &x);
     let record_json = match serde_json::to_string_pretty(&rec) {
         Ok(s) => s,
         Err(e) => {
@@ -478,8 +716,8 @@ fn main() -> ExitCode {
         }
     };
     println!("{record_json}");
-    let blobs = run_blobs(&plan, &x);
-    if let Some(out) = arg(&args, "--out") {
+    let blobs = run_blobs(plan, &x);
+    if let Some(out) = arg(args, "--out") {
         let dir = PathBuf::from(out).join(&plan.run_id);
         match write_out(&dir, &record_json, &blobs) {
             Ok(()) => eprintln!("wrote {}", dir.display()),
@@ -520,6 +758,290 @@ mod tests {
         assert!(instance_store_models("instance_store_model_strings = \"A\"").is_err());
         assert!(instance_store_models("instance_store_model_strings = [1]").is_err());
         assert!(instance_store_models("not toml [").is_err());
+    }
+
+    /// D35 phase 1 (plan-check HIGH): the generic-host argv pins host keys strictly, never `accept-new` or `no`, and
+    /// carries nothing variable but the alias.
+    #[test]
+    fn host_argv_pins_the_host_key_and_is_fixed() {
+        let a = host_ssh_args("/run/user/1000/w/ssh_config", "d35-arm64-1");
+        assert_eq!(a.len(), 14);
+        assert_eq!(a[12], "d35-arm64-1");
+        assert_eq!(a[13], "bash -s");
+        for o in [
+            "StrictHostKeyChecking=yes",
+            "BatchMode=yes",
+            "PasswordAuthentication=no",
+            "KbdInteractiveAuthentication=no",
+            "ControlMaster=no",
+        ] {
+            assert!(a.contains(&o.to_owned()), "{o}");
+        }
+        assert!(
+            !a.iter().any(|s| s.contains("accept-new")
+                || s == "StrictHostKeyChecking=no"
+                || s.contains("UserKnownHostsFile")),
+            "{a:?}"
+        );
+        let t = HostSshTransport::new("/c", "d35-arm64-1").unwrap();
+        assert_eq!(t.target(), Target::GenericHost);
+        assert_eq!(
+            t.argv,
+            a.iter()
+                .map(|s| s.replace("/run/user/1000/w/ssh_config", "/c"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn host_alias_is_a_plain_name_only() {
+        // PRESERVE
+        for ok in ["d35-arm64-1", "i8g.bed_2", "A"] {
+            assert!(valid_host_alias(ok), "{ok}");
+            assert!(HostSshTransport::new("/c", ok).is_ok(), "{ok}");
+        }
+        // DENY: an ssh option, shell text, a path, whitespace, empty, too long
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "-oProxyCommand=sh",
+            "-p22",
+            "a b",
+            "a;id",
+            "$(id)",
+            "`id`",
+            "a/b",
+            "u@h",
+            "h\n",
+            long.as_str(),
+        ] {
+            assert!(!valid_host_alias(bad), "{bad:?}");
+            assert!(HostSshTransport::new("/c", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn host_preflight_parses_both_spellings_and_fails_closed() {
+        let p = |s: &str| parse_host_preflight(s);
+        let ok = p("write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=amazon\n").unwrap();
+        assert_eq!(
+            ok,
+            ObservedHostFacts {
+                write_cache: "enabled".into(),
+                instance_type: Some("i8g.2xlarge".into()),
+                virtualization: "virtual".into(),
+            }
+        );
+        assert_eq!(
+            p("write_cache=write through\nvirt=none\n")
+                .unwrap()
+                .write_cache,
+            "disabled"
+        );
+        assert_eq!(
+            p("write_cache=write through\nvirt=none\n")
+                .unwrap()
+                .virtualization,
+            "metal"
+        );
+        assert_eq!(
+            p("write_cache_absent=1\nvirt=kvm\n").unwrap().write_cache,
+            "not-exposed"
+        );
+        // an unknown value is passed on as read (refused later as unregistered), never mapped to a guess
+        assert_eq!(
+            p("write_cache=weird\nvirt=kvm\n").unwrap().write_cache,
+            "weird"
+        );
+        // a missing or empty verdict is unknown, never virtual
+        assert_eq!(
+            p("write_cache_absent=1\nvirt_absent=1\n")
+                .unwrap()
+                .virtualization,
+            "unknown"
+        );
+        assert_eq!(
+            p("write_cache_absent=1\nvirt=\n").unwrap().virtualization,
+            "unknown"
+        );
+        assert_eq!(
+            p("write_cache_absent=1\n").unwrap().virtualization,
+            "unknown"
+        );
+        assert_eq!(
+            p("write_cache_absent=1\nproduct_name=\n")
+                .unwrap()
+                .instance_type,
+            None
+        );
+        // DENY
+        for bad in [
+            "device_absent=1\n",
+            "",
+            "write_cache=write back\nwrite_cache_absent=1\n",
+            "write_cache=write back\nwrite_cache=write through\n",
+            "write_cache=write back\nserial=X\n",
+            "garbage\n",
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The preflight script itself, run here with bash: a guard namespace that does not exist is reported absent, so
+    /// the run never starts. Any NVMe namespace this machine has parses.
+    #[test]
+    fn host_preflight_script_runs_read_only_and_reports_an_absent_device() {
+        let run = |ns: &str| {
+            let mut c = Command::new("bash")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(host_preflight_script(ns).as_bytes())
+                .unwrap();
+            let o = c.wait_with_output().unwrap();
+            assert_eq!(o.status.code(), Some(0));
+            String::from_utf8(o.stdout).unwrap()
+        };
+        let out = run("nvme987n65");
+        assert_eq!(out, "device_absent=1\n");
+        assert!(parse_host_preflight(&out).is_err());
+        for e in std::fs::read_dir("/sys/block")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if nvme_namespace(&format!("/dev/{n}")).is_some() {
+                assert!(parse_host_preflight(&run(&n)).is_ok(), "{n}");
+            }
+        }
+    }
+
+    /// A scripted bed that answers the preflight once.
+    struct Bed {
+        out: &'static str,
+        status: Option<i32>,
+        calls: usize,
+    }
+
+    impl Transport for Bed {
+        fn run_script(&mut self, s: &str) -> std::io::Result<ScriptOutput> {
+            assert!(s.starts_with("set -u\nns=nvme1n1\n"), "{s}");
+            self.calls += 1;
+            Ok(ScriptOutput {
+                status: self.status,
+                stdout: self.out.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+        fn stream(&mut self, _: &str) -> std::io::Result<Session> {
+            Err(std::io::Error::other("not in a unit test"))
+        }
+        fn target(&self) -> Target {
+            Target::GenericHost
+        }
+    }
+
+    fn runs_dir() -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/m0/runs")
+    }
+
+    fn interim_provenance(plan: &mut RunPlan) {
+        let binaries: Vec<_> = plan
+            .artifacts
+            .iter()
+            .map(|a| serde_json::json!({"name": a.name, "sha256": "0".repeat(64)}))
+            .collect();
+        plan.provenance = Some(
+            serde_json::from_value(serde_json::json!({"status": "interim-pre-0.5",
+                "builder_host": "securedrop3-warm-build", "rustc_v": "rustc 1.98.1",
+                "git_sha": "0".repeat(40), "binaries": binaries}))
+            .unwrap(),
+        );
+    }
+
+    /// `run-host` refuses every committed card-level plan before any connection, and the committed #281 generic plans
+    /// fail there only for their missing build provenance (they are definitions). With provenance and a matching bed,
+    /// the generic plans are ready for the generic-host transport (positive control).
+    #[test]
+    fn run_host_takes_only_generic_plans_and_observes_the_bed() {
+        let (mut card, mut generic) = (0, 0);
+        for e in std::fs::read_dir(runs_dir()).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let path = p.to_str().unwrap();
+            let plan = read_plan(path).unwrap();
+            let err = load_host_plan(path).unwrap_err();
+            if !plan.level.is_generic_host() {
+                assert!(err.contains("generic-host levels only"), "{path}: {err}");
+                card += 1;
+                continue;
+            }
+            generic += 1;
+            assert!(err.contains("needs build provenance"), "{path}: {err}");
+            let mut g = plan.clone();
+            interim_provenance(&mut g);
+            assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()), "{path}");
+            let it = g.target.as_ref().unwrap().instance_type.clone().unwrap();
+            let out: &'static str = Box::leak(
+                format!("write_cache=write back\nproduct_name={it}\nvirt=amazon\n")
+                    .into_boxed_str(),
+            );
+            // PRESERVE: the matching bed fills write_cache and the plan stays valid
+            let mut bed = Bed {
+                out,
+                status: Some(0),
+                calls: 0,
+            };
+            let mut ok = g.clone();
+            host_preflight(&mut ok, &mut bed).unwrap();
+            assert_eq!(bed.calls, 1);
+            assert_eq!(
+                ok.target.as_ref().unwrap().write_cache.as_deref(),
+                Some("enabled")
+            );
+            assert_eq!(validate_plan(&ok, Target::GenericHost), Ok(()), "{path}");
+            // DENY: another instance type, a metal verdict, a failed preflight, an absent device
+            for (out, status) in [
+                (
+                    "write_cache=write back\nproduct_name=i4i.metal\nvirt=amazon\n",
+                    Some(0),
+                ),
+                (
+                    "write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=none\n",
+                    Some(0),
+                ),
+                (
+                    "write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=amazon\n",
+                    Some(1),
+                ),
+                ("device_absent=1\n", Some(0)),
+            ] {
+                let mut bed = Bed {
+                    out,
+                    status,
+                    calls: 0,
+                };
+                let mut bad = g.clone();
+                assert!(
+                    host_preflight(&mut bad, &mut bed).is_err(),
+                    "{out:?} {status:?}"
+                );
+                assert_eq!(
+                    bad.target.as_ref().unwrap().write_cache,
+                    None,
+                    "nothing filled"
+                );
+            }
+        }
+        assert!(card >= 1 && generic >= 2, "card {card}, generic {generic}");
     }
 
     #[test]
