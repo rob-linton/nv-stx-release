@@ -437,6 +437,53 @@ pub fn role_may_request(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// SigAlg (SEAM-15 §3.18)
+
+/// Signature algorithm of signed key records (SEAM-15 §3.18 registry, append-only).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SigAlg {
+    /// `0x0001` `ecdsa-p384-sha384` (M1 classical).
+    EcdsaP384Sha384 = 0x0001,
+    /// `0x0002` `ml-dsa-65`, pure mode (M2).
+    MlDsa65 = 0x0002,
+}
+
+/// Why a `SigAlg` code is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SigAlgError {
+    /// `0x0000`.
+    Invalid,
+    /// `0x0003`: reserved composite.
+    Reserved,
+    /// Any other code.
+    Unknown(u16),
+}
+
+impl SigAlg {
+    /// Wire code.
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// Decodes a wire code.
+    ///
+    /// # Errors
+    /// The [`SigAlgError`] naming why the code is refused.
+    pub const fn from_code(code: u16) -> Result<SigAlg, SigAlgError> {
+        // SEAM-15 INV-KEY-25: an unknown or reserved signature algorithm is refused.
+        match code {
+            0x0001 => Ok(SigAlg::EcdsaP384Sha384),
+            0x0002 => Ok(SigAlg::MlDsa65),
+            0x0000 => Err(SigAlgError::Invalid),
+            0x0003 => Err(SigAlgError::Reserved),
+            other => Err(SigAlgError::Unknown(other)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // KeyStatus (SEAM-15 §6)
 
 /// Wire status of a key operation (SEAM-15 §6). It is carried with a SEAM-20 `ErrorStatus`, which is authoritative

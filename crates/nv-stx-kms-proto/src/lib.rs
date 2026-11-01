@@ -14,6 +14,7 @@
 pub const SEAM_VERSION: &str = "0.4";
 
 pub mod admin;
+pub mod envelope;
 pub mod keyref;
 pub mod lease_types;
 pub mod registry;
