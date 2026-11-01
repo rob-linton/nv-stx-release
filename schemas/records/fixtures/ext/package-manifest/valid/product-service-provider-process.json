@@ -11,7 +11,15 @@
       ],
       "entry": "cp-023"
     },
-    "native_dependencies": [],
+    "native_dependencies": [
+      {
+        "name": "libpq",
+        "soname": "libpq.so.5",
+        "version": "16.4",
+        "sha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+        "qualification_ref": "nvq-native-libpq-16.4"
+      }
+    ],
     "hooks": [],
     "bundles": [],
     "provides": [

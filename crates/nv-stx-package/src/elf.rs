@@ -192,15 +192,74 @@ impl ElfCapture {
 
     /// Ends the capture when the file ends: the first [`HEAD`] bytes (step 5) and step 9's verdict. The capture is
     /// dropped here, so at most one exists at a time and the verifier stays within SEAM-19 §3.23's 4 MiB of buffers.
+    #[cfg(test)]
     pub(crate) fn finish(self) -> (Vec<u8>, Result<(), &'static str>) {
-        let verdict = self.check();
+        let f = self.finish_classified(|_| None);
+        (f.head, f.verdict)
+    }
+
+    /// Ends the capture: the 64-byte head (step 5), step 9's verdict, and, for SEAM-16 V8 (§3.6.1, step 8), the first
+    /// `DT_NEEDED` name `classify` puts in each class. Only those two names survive the file, each at most
+    /// [`NEEDED_NAME_MAX`] bytes, so the retained state stays bounded however many names the entrypoint lists. When the
+    /// dynamic section cannot be read no name is reported and step 9 refuses the entrypoint.
+    pub(crate) fn finish_classified(
+        self,
+        classify: impl Fn(&[u8]) -> Option<NeededClass>,
+    ) -> Finished {
+        let (verdict, names) = self.inspect();
+        let mut first = [None, None];
+        for name in names {
+            if let Some(class) = classify(name) {
+                let slot = match class {
+                    NeededClass::CxxRuntime => &mut first[0],
+                    NeededClass::Other => &mut first[1],
+                };
+                if slot.is_none() {
+                    let shown = name.get(..NEEDED_NAME_MAX).unwrap_or(name);
+                    *slot = Some(String::from_utf8_lossy(shown).into_owned());
+                }
+            }
+        }
+        let [cxx, other] = first;
         let mut head = self.prefix;
         head.truncate(HEAD);
-        (head, verdict)
+        Finished {
+            head,
+            verdict,
+            undeclared_cxx: cxx,
+            undeclared_other: other,
+        }
     }
 
     /// Step 9's interpreter rules (SEAM-19 INV-DEP-10, CT-DEP-48): a reason when the entrypoint is refused.
+    #[cfg(test)]
     pub(crate) fn check(&self) -> Result<(), &'static str> {
+        self.inspect().0
+    }
+
+    /// Step 9's verdict and the `DT_NEEDED` names. The names are reported only when the whole dynamic section was read
+    /// (an interpreter-runtime refusal keeps them; a structural refusal reports none), so V8 never acts on a partial
+    /// list. `nvx.py` follows the same rule.
+    fn inspect(&self) -> (Result<(), &'static str>, Vec<&[u8]>) {
+        let mut names = Vec::new();
+        if let Err(why) = self.read_needed(&mut names) {
+            return (Err(why), Vec::new());
+        }
+        let interpreter = names.iter().any(|name| {
+            INTERPRETER_RUNTIMES
+                .iter()
+                .any(|r| name.starts_with(r.as_bytes()))
+        });
+        if interpreter {
+            return (
+                Err("the entrypoint links an interpreter runtime (DT_NEEDED)"),
+                names,
+            );
+        }
+        (Ok(()), names)
+    }
+
+    fn read_needed<'a>(&'a self, out: &mut Vec<&'a [u8]>) -> Result<(), &'static str> {
         let phdrs = match program_headers(&self.prefix) {
             Ok(None) => return Ok(()),
             Ok(Some(p)) => p,
@@ -281,16 +340,30 @@ impl ElfCapture {
                 .iter()
                 .position(|c| *c == 0)
                 .ok_or("a DT_NEEDED name is not terminated")?;
-            let name = name.get(..end).unwrap_or(&[]);
-            if INTERPRETER_RUNTIMES
-                .iter()
-                .any(|r| name.starts_with(r.as_bytes()))
-            {
-                return Err("the entrypoint links an interpreter runtime (DT_NEEDED)");
-            }
+            out.push(name.get(..end).unwrap_or(&[]));
         }
         Ok(())
     }
+}
+
+/// The longest `DT_NEEDED` name kept for a V8 refusal detail.
+pub(crate) const NEEDED_NAME_MAX: usize = 128;
+
+/// How SEAM-16 V8 (§3.6.1) classes a `DT_NEEDED` name that is neither in the base set nor declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeededClass {
+    /// A C++ runtime (rule b).
+    CxxRuntime,
+    /// Any other library (rule c).
+    Other,
+}
+
+/// What survives an entrypoint's capture.
+pub(crate) struct Finished {
+    pub(crate) head: Vec<u8>,
+    pub(crate) verdict: Result<(), &'static str>,
+    pub(crate) undeclared_cxx: Option<String>,
+    pub(crate) undeclared_other: Option<String>,
 }
 
 #[cfg(test)]

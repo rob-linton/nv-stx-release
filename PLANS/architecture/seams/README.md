@@ -1035,6 +1035,8 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-30 | Duplicate `capabilities[]` names or `egress[]` destination profiles in one `extension` (each entry carries its own parameters; the `privileges` projection keeps each name once) | (b) refuse at V10 as `manifest_inconsistent`; interim, the verifier folds (no exposure while step 8 refuses every plugin artifact) | M0 (WP-M0-23) | open |
 | OD-EXT-31 | How CP-010/011/012 split into a portable software provider plus an optional DOCA engine (D35) | (a) one crate per provider with a `doca` feature, off in generic builds; the graph audit proves no engine in generic artifacts | D35 item 3 | open |
 | OD-EXT-32 | Is a dependency-policy (cargo-deny) gate required to admit a plugin artifact, and against which policy? | (a) required in Production, optional (recorded not run) in Development, against the SEAM-01 floor `plugin-deny.v1.toml` (OD-WS-22) | M0, with OD-WS-22 | open |
+| OD-EXT-33 | How does V8 match a `DT_NEEDED` name to a declared native dependency? | (a) a required `soname` in `native_dependency`, matched exactly | M0 | open |
+| OD-EXT-34 | Where does the verifier get V11's ceilings at staging? | (a) SEAM-19 `VerificationPolicy` gains agent-supplied ceilings against a SEAM-16 capability registry; absent ceilings refuse | M0 | open |
 
 ### SEAM-17 MGT: Management API, CLI and console channel
 

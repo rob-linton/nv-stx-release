@@ -83,6 +83,8 @@ pub struct Hosting {
 #[serde(deny_unknown_fields)]
 pub struct NativeDependency {
     pub name: String,
+    /// The `DT_NEEDED` name an entrypoint uses for this library; V8 matches it exactly (§3.6.1, OD-EXT-33 (a)).
+    pub soname: String,
     pub version: String,
     pub sha256: String,
     pub qualification_ref: String,
@@ -587,6 +589,16 @@ impl ExtensionManifest {
                     63,
                 ),
                 format!("{at}/name"),
+                "pattern",
+            )?;
+            check(
+                all_of(
+                    &d.soname,
+                    |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'),
+                    1,
+                    128,
+                ),
+                format!("{at}/soname"),
                 "pattern",
             )?;
             check(!d.version.is_empty(), format!("{at}/version"), "minLength")?;

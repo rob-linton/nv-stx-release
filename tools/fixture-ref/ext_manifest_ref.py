@@ -241,7 +241,10 @@ def base_product_service():
                                "budget": {"cpu_ms": 200, "wall_ms": 2000, "memory_bytes": 67108864,
                                           "output_bytes": 262144}}],
                 "unsafe_inventory": {"forbid_unsafe": False, "unsafe_crates": [{"name": "nix", "version": "0.29.0"}],
-                                     "ffi": [{"library": "libc.so.6", "reason": "process controls"}]}})
+                                     "ffi": [{"library": "libc.so.6", "reason": "process controls"}]},
+                # SEAM-16 0.11 (OD-EXT-33 (a)): a declared native dependency carries the soname V8 matches exactly
+                "native_dependencies": [{"name": "libpq", "soname": "libpq.so.5", "version": "16.4",
+                                         "sha256": "3c" * 32, "qualification_ref": "nvq-native-libpq-16.4"}]})
     m.update(artifact_kind="provider", execution_class="product-service-provider",
              privileges={"class": "product-service", "capabilities": [], "egress_profiles": [], "native_operations": [],
                          "unsafe_exception": True})
@@ -280,6 +283,7 @@ INVALID = {
     "extension-entry-without-value": (lambda: mut(lambda m: m["extension"]["extensions"]["vendor.note"].pop("value")), "extension", "/extensions/vendor.note", "required"),
     "privileges-unknown-key": (lambda: mut(lambda m: m["privileges"].update(trust="high")), "privileges", "", "additionalProperties"),
     "privileges-unsafe-exception-string": (lambda: mut(lambda m: m["privileges"].update(unsafe_exception="no")), "privileges", "/unsafe_exception", "type"),
+    "native-dependency-missing-soname": (lambda: (lambda m: (m["extension"]["native_dependencies"][0].pop("soname"), m)[1])(base_product_service()), "extension", "/native_dependencies/0", "required"),
 }
 
 
