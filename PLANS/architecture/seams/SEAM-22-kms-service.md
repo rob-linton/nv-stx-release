@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -588,25 +588,53 @@ record and its K1 audit record are written by the same entry, so the audit is du
 ```rust
 // crates/nv-stx-kms-core/src/policy.rs
 pub struct SessionFacts {                         // fixed at HELLO, re-verified on certificate/admission change
-    pub recipient: Recipient,                     // node_id, role (KmsClientRole, SEAM-15 §3.4), instance_id, instance_generation, admission_id, client_spki_sha256
+    pub recipient: Recipient,                     // node_id, admitted_role (SEAM-02 ServiceRole), role (KmsClientRole, SEAM-15 §3.4), instance_id, instance_generation, admission_id, client_spki_sha256
     pub admission_expires: UnixMillis,            // SEAM-13 decision not_after_ms; compared with a QualifiedNow.upper, so uncertainty only shortens
+    pub evidence_expires: UnixMillis,             // (0.2) earliest expiry of the device evidence and collateral the admission rests on (SEAM-13); row 9
     pub admission_feed_generation: u64,
-    pub scope: SessionScope, pub node_mode: NodeMode, pub development_epoch: u64,
+    pub scope: SessionScope,                      // = SEAM-02 NamespaceScope: one session per namespace scope (SEAM-15 OD-KEY-06 (a))
+    pub node_mode: NodeMode, pub development_epoch: u64, // row 2b, decided at HELLO; not read by decide_lease
     pub transport: KeyTransportReport,            // SEAM-15 §3.19, as observed by this member
 }
 pub struct LeaseProposal {                        // log entry payload (encrypted under SEK)
-    pub request_id: KeyRequestId, pub body_digest: [u8; 32],
+    pub request_id: KeyRequestId, pub body_digest: [u8; 32], // body_digest serves RequestDedup, not decide_lease
+    pub lease_id: LeaseId,                        // (0.2) Acquire: a fresh ID drawn by the leader through the kernel route (OD-KMS-27, closed); Renew: the lease renewed
     pub session: SessionFacts,
-    pub kind: LeaseKind,                          // Acquire | Renew(LeaseId) | DekBatch{count} | Unwrap{items} | Rewrap{to}
+    pub kind: LeaseKind,                          // Acquire | Renew | DekBatch{count} | Unwrap{items} | Rewrap{to}
     pub domain: KeyDomain, pub selector: KeySelector, pub ops: KeyOps, pub mode: ReleaseMode,
     pub requested_ttl_ms: u32,
     pub leader_received_at: QualifiedNow,         // SEAM-06 interval at the leader; audit, and rows 2 and 9 use its upper bound
                                                   // so every member decides alike; it can only deny or shorten, never extend a lease
 }
-pub enum LeaseDecision { Granted(LeaseRecord), Denied(KeyStatus, DenyDetail) }
-pub fn decide_lease(view: &StateView, p: &LeaseProposal) -> LeaseDecision; // pure; identical on every member
+pub enum LeaseDecision { Granted { record: LeaseRecord, renew_after_ms: u32 }, Denied(KeyStatus, DenyDetail) }
+pub struct DenyDetail { pub row: DenyRow, pub code: Option<&'static str> } // the §3.10 row that refused; SEAM-20 code where one applies (row 12)
+pub trait StateView { /* read-only projections of the applied state at the entry's log position; list below */ }
+pub fn decide_lease(view: &impl StateView, p: &LeaseProposal) -> LeaseDecision; // pure; identical on every member
 ```
 
+[PROPOSED] (0.2) **Apply-time evaluation.** `decide_lease` decides rows 1, 2 (expiry re-check), 2a, 3, 4, 5, 6, 8, 9
+and 12, **in table order, returning the first refusal**, so every member refuses with the same status and row. It
+first refuses a malformed proposal (`requested_ttl_ms = 0`, empty `ops`, `ops` outside the purpose's ops:
+`PROTOCOL_VIOLATION`; `domain.scope ≠ session.scope`: `NAMESPACE_MISMATCH`). The rest of row 2 (signature, audience,
+SPKI), row 2b (session, at HELLO), row 7 (consensus), rows 10-11 (leader pre-checks committed as facts) and row 13
+(response) are decided elsewhere. `StateView` gives: the authority ID; the applying entry's `AuthorityStamp` and
+K1 `AuditIndex`; the current `RevocationSeq`; the K1 audit reserve tier; whether an admission is in `AdmissionFloor`;
+the time until which the verifier feed counts as fresh (none ⇒ stale, refused); the domain projection (state,
+restore phase, security domains, `required_transport`); the policy projection (`policy_generation`, `allowed_roles`,
+`modes`, `export_permitted`, `max_ttl_ms`, `required_transport`); the current version of a `KeyDomain`; a key version
+**looked up within one namespace scope** by `(key_id, version)`; a lease by `(scope, lease_id)`; whether the
+instance is assigned to the namespace; the LB's configured purposes; whether the recipient is the admitted restore
+target. In the first M0 slice `LeaseKind` is `Acquire | Renew`; `DekBatch`, `Unwrap` and `Rewrap` are decided by the
+same rows plus their own item checks (random DEK generation, `WrapContext v1` re-derivation) in a later slice.
+
+[PROPOSED] (0.2) **Renewal.** A `Renew` needs an `Active` lease `lease_id` in the session scope with the same
+recipient (`node_id`, `instance_id`, `role`) and the same key, ops and mode as the proposal; a missing or
+non-`Active` lease, or one possibly expired (`leader_received_at.upper ≥ issued_at.lower + ttl_ms`, so uncertainty
+only denies), is `LEASE_UNKNOWN`, and differing fields are `PROTOCOL_VIOLATION`. Every apply-time row then runs again
+against the lease's key version; the renewed record keeps `lease_id`, takes `renewals + 1` and the new `issued`,
+`issued_at` and `ttl_ms`. A row 9 clamp that leaves no lease time is refused: `DENIED_ADMISSION` when the evidence
+term is 0, `DENIED_POLICY` when the policy's `max_ttl_ms` is 0. An `Acquire` whose `lease_id` already names a lease
+of the scope is `PROTOCOL_VIOLATION`.
 | # | Check (SEAM-15 §3.13 row) | Where | Failure (`KeyStatus`) | Tag |
 |---|---|---|---|---|
 | 1 | Negotiated TLS version/suite/group meets the scope's required transport profile | session (at HELLO) and apply (policy may have tightened) | `TRANSPORT_PROFILE_MISMATCH` | [ARCH] (MVP §10 L714, L730) |
@@ -616,10 +644,10 @@ pub fn decide_lease(view: &StateView, p: &LeaseProposal) -> LeaseDecision; // pu
 | 3 | Domain state `Active`, or `Restoring` (`Staging`) for a restore-scoped staging lease only (§3.8) | apply | `NAMESPACE_INACTIVE` | [ARCH] (MVP §6 L464); staging exception [PROPOSED] (MVP §14 L1011) |
 | 4 | Declared `KmsClientRole` is permitted for the admitted SEAM-02 `ServiceRole` (SEAM-15 §3.4) and listed in `allowed_roles` for the purpose and ops; instance assigned to the namespace (assignment set delivered by the agent descriptor) | apply | `DENIED_ROLE` | [ARCH] (MVP §10 L708) |
 | 5 | Security domain and BEP belong to the namespace and name this authority | apply | `NAMESPACE_MISMATCH` | [ARCH] (MVP §10 L732) |
-| 6 | Selected key version belongs to (namespace, domain, purpose); its state permits the ops (§3.7 table) | apply | `NAMESPACE_MISMATCH` / `KEY_REVOKED` / `KEY_UNAVAILABLE` | [ARCH] (MVP §10 L732; §18 L1319) |
+| 6 | Selected key version belongs to (namespace, domain, purpose); its state permits the ops (§3.7 table). (0.2) The version is looked up only within the session's namespace scope, so another namespace's key is indistinguishable from a missing one (`KEY_UNAVAILABLE`); `NAMESPACE_MISMATCH` is only for a version of the same namespace with another security domain, purpose or authority | apply | `NAMESPACE_MISMATCH` / `KEY_REVOKED` / `KEY_UNAVAILABLE` | [ARCH] (MVP §10 L732; §18 L1319); no cross-namespace disclosure (MVP §6 L413) |
 | 7 | Entry committed by the current quorum | consensus | `NOT_AUTHORITATIVE {leader_hint}` | [ARCH] (MVP §10 L676) |
 | 8 | Mode permitted by the policy (`export_permitted`) | apply | `MODE_NOT_PERMITTED` | [ARCH] (MVP §10 L736) |
-| 9 | `ttl = min(requested, policy.max_ttl, admission remaining, evidence/collateral age remaining)`, remaining times measured from `leader_received_at.upper`; `renew_after = ttl × U(0.5, 0.7)` seeded by `(node_id, lease_id)` | apply | clamp | [ARCH] bounded lease (MVP §3 L269); stagger (MVP §10 L740) |
+| 9 | `ttl = min(requested, policy.max_ttl, admission remaining, evidence/collateral age remaining)`, remaining times measured from `leader_received_at.upper` (`evidence_expires` for the evidence term); `renew_after = ttl × U(0.5, 0.7)` seeded by `(node_id, lease_id)`, exactly: `x` = the first 8 bytes, big-endian, of SHA-256(`"nvkms-renew-v1"` ‖ node_id ‖ lease_id), `renew_after_ms = ⌊ttl_ms × (5000 + ⌊2000·x / 2^64⌋) / 10000⌋` in integer arithmetic (0.2) | apply | clamp | [ARCH] bounded lease (MVP §3 L269); stagger (MVP §10 L740); formula [PROPOSED] |
 | 10 | Namespace token bucket and provider/HSM budget | leader pre-check (token bucket state is leader-local; HSM budget is provider-local) | `RATE_LIMITED` / `OVERLOADED` + `retry_after_ms` | [ARCH] (MVP §10 L641, L740; CONF §5.4 L225) |
 | 11 | `RuntimePolicyAdvisor` / `SecuritySignalSource` denial (SEAM-26) | leader pre-check, committed as an advisory denial fact | `DENIED_POLICY` | [ARCH] advice may only add denial, never release keys (CPD §4 L178; NVI L129) |
 | 12 | Audit record in the same entry; K1 audit family not at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` tier (§3.23) | apply | `UNAVAILABLE` with `TEL_AUDIT_RESERVE_FULL` in its `ErrorStatus` | [ARCH] durable audit (MVP §10 L663); fields (ADMIN §9.4 L316); reserve behaviour (MVP §16 L1195) |
@@ -1664,6 +1692,7 @@ lease [ARCH] (MVP §18 L1291).
 | OD-KMS-24 | `EnsureKeyDomain` authorization: may CP-023 create a domain automatically when a namespace first selects a key-using feature? | (a) yes, under a namespace key policy grant; (b) only a key admin | (a) for creation; destruction always needs key admins and approvals | M0 (with SEAM-14) |
 | OD-KMS-25 | §3.6 `NXK1` table: the fields of StoreValueContext (0x0401), BackupSectionContext (0x0501) and TpmBundleContext (0x0601) sum to 60, 80 and 66 bytes, but the Bytes column says 62, 92 and 74 (found by WP-M0-16 task 2a, 1 November 2026; the other four rows agree). Which is the contract? | (a) the field lists win; correct the Bytes column to 60/80/66; (b) fields are missing; complete the layouts to 62/92/74 and list the added fields | **Closed (a)** (SEAM-22 document owner nv-stx, 1 November 2026): the field lists win and the Bytes column is corrected to 60/80/66; the fields bind enough (security check by the owner); the former 92/74 figures are recorded only as a hypothesis of an `authority_epoch` binding, which, if the M0 crypto review (OD-KMS-04/-12) wants it, becomes new context kinds 0x0502/0x0602, never a reinterpretation; implemented with `kms-store-gcm-v1` and CT-KMS-37 by WP-M0-16 task 2b | M0 (before `state/codec.rs` and `kms-store-gcm-v1`, WP-M0-16 task 2b) |
 | OD-KMS-26 | `shamir-gf256-v1` field and encoding: §3.6 names GF(2^8) but not the reduction polynomial, the share x encoding or the coefficient order, which fix share compatibility across releases | (a) the AES polynomial x^8+x^4+x^3+x+1 (0x11B, FIPS 197 §4.2), byte-wise per secret byte, coefficient 0 = secret byte, x = officer index 1..=n, evaluation by Horner's rule; (b) another irreducible polynomial named here | (a); conformance vectors in `crates/nv-stx-kms-core/tests/vectors/shamir-gf256-v1.txt` from an independent reference (`tools/fixture-ref/kms_ref.py`); XO decision, 1 November 2026: (a) is the recorded default, tagged `OD-KMS-26` in the code; the OD stays open until the OD-KMS-04 M0 review confirms the implementation | M0 (with OD-KMS-04) |
+| OD-KMS-27 | `LeaseId` issuance: a pure `decide_lease` cannot draw an ID and SEAM-02 INV-DM-24 forbids deriving one, so the fresh `LeaseId` (0x0061) of an `Acquire` is drawn by the leader and carried in `LeaseProposal.lease_id` (§3.10, 0.2). Through which route? | (a) a direct `nv-stx-types/mint-ids` grant to nv-stx-kms for 0x0061 (not taken); (b) the `nv-stx-kernel` allocation API, which nv-stx-kms links (SEAM-01 §3.5, §3.6) | **Closed (1 November 2026, XO ruling): kernel route.** The nv-stx-kms leader draws `LeaseId` through the `nv-stx-kernel` allocation API (SEAM-01 §3.5; SEAM-02 OD-DM-17 (c)) and carries it in `LeaseProposal.lease_id`; no `mint-ids` grant to nv-stx-kms (CT-WS-23 DENY half, `ct_ws_23_kms_mints_through_the_kernel`); `nv-stx-kms-core` mints nothing | DEV-3 (WP-D3-14, with the service) |
 
 ## 13 Change protocol
 
@@ -1812,3 +1841,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 1 November 2026 | WP-M0-16 task 2a: OD-KMS-25 recorded (three `NXK1` rows whose field lists disagree with their byte counts; those contexts and `kms-store-gcm-v1` wait for it) and OD-KMS-26 recorded (`shamir-gf256-v1` field polynomial and encoding; default the AES polynomial 0x11B); notes under the §3.6 `NXK1` table; version unchanged (0.1, pre-freeze) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §2 and §9 fsp01 facts name the D26 pin (firmware 32.50.1002, BFB `bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod`, DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39); the §9 thermal note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); the development state location `/var/lib/nv-stx/dev/kms` already matches D28 (a); share expiry and unseal window unchanged; version unchanged (editorial, no contract change) |
 | 0.1 | 1 November 2026 | OD-KMS-25 closed (a) by the SEAM-22 document owner: the §3.6 `NXK1` Bytes column corrected to 60 (StoreValueContext), 80 (BackupSectionContext) and 66 (TpmBundleContext); a future `authority_epoch` binding would be new kinds 0x0502/0x0602; OD-KMS-26 records the XO decision that (a) is the recorded default (still open until the OD-KMS-04 review); WP-M0-16 task 2b implements the three contexts, `kms-store-gcm-v1` and CT-KMS-37; version unchanged (0.1, pre-freeze) |
+| 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease`, CT-KMS-06). §3.10: `LeaseProposal.lease_id` (the leader's fresh ID for `Acquire`, the renewed lease for `Renew`; `LeaseKind::Renew` carries no ID), because a pure apply-time decision cannot draw a random ID and SEAM-02 INV-DM-24 forbids deriving one; the leader's nv-stx-kms draws it through the kernel route (OD-KMS-27, closed: the nv-stx-kernel allocation API of SEAM-01 §3.5, enforced by `ct_ws_23_kms_mints_through_the_kernel`; SEAM-02 OD-DM-17 (c)), and `nv-stx-kms-core` mints nothing; `SessionFacts.evidence_expires` for the row 9 evidence term and `admitted_role` in `Recipient`; `SessionScope` = `NamespaceScope`; `Granted { record, renew_after_ms }`; `DenyDetail { row, code }`; `StateView` reads listed; apply-time rows (1, 2 expiry, 2a, 3, 4, 5, 6, 8, 9, 12) evaluated in table order with the first refusal returned; renewal rules; the exact row 9 jitter function; row 6 looks a key version up only within the session's namespace scope, so another namespace's key reads as missing (no cross-namespace disclosure); `DekBatch`, `Unwrap`, `Rewrap` named as a later slice. §12: OD-KMS-27 (`LeaseId` issuance route) recorded and closed by XO ruling (1 November 2026): the kernel route, no `mint-ids` grant to nv-stx-kms. No record, wire or ID change; no INV or CT added or renumbered |

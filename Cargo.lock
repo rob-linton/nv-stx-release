@@ -1800,6 +1800,9 @@ name = "nv-stx-kms-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
+ "nv-stx-types",
  "openraft",
  "redb",
  "rustix",

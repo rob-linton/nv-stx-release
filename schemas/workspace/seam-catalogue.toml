@@ -178,7 +178,7 @@ skill   = ".claude/skills/nv-stx-seam-admission-quotas/SKILL.md"
 id      = "SEAM-22"
 slug    = "kms-service"
 code    = "KMS"
-version = "0.1"
+version = "0.2"
 doc     = "PLANS/architecture/seams/SEAM-22-kms-service.md"
 skill   = ".claude/skills/nv-stx-seam-kms-service/SKILL.md"
 

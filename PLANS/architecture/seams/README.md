@@ -1203,6 +1203,7 @@ Source: [SEAM-22 §12](SEAM-22-kms-service.md#12-open-decisions). Skill: `nv-stx
 | OD-KMS-24 | `EnsureKeyDomain` authorization: may CP-023 create a domain automatically when a namespace first selects a key-using feature? | (a) for creation; destruction always needs key admins and approvals | M0 (with SEAM-14) | open |
 | OD-KMS-25 | `NXK1` StoreValue/BackupSection/TpmBundle field lists sum to 60/80/66 bytes, not the 62/92/74 in §3.6 | Closed (a) by the document owner: field lists win, byte column corrected to 60/80/66; an `authority_epoch` binding would be new kinds 0x0502/0x0602 | M0 (before WP-M0-16 task 2b) | closed in draft |
 | OD-KMS-26 | `shamir-gf256-v1` field polynomial, share x encoding and coefficient order | (a) AES polynomial 0x11B (FIPS 197 §4.2), x = officer index, coefficient 0 = secret, Horner; vectors from an independent reference | M0 (with OD-KMS-04) | open |
+| OD-KMS-27 | `LeaseId` issuance for the leader-drawn `LeaseProposal.lease_id` | Closed (XO ruling): kernel route; the nv-stx-kms leader draws `LeaseId` through the `nv-stx-kernel` allocation API (SEAM-01 §3.5), no `mint-ids` grant | DEV-3 | closed in draft |
 
 ### SEAM-23 CON: Console registry, enrollment channel and package distribution
 
