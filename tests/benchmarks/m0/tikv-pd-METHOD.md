@@ -254,8 +254,13 @@ SEAM-03 §3.4 header sizes: 1-byte format, 1-byte class, 16-byte tenant, 16-byte
 of small pessimistic publication transactions of about 19 keys (SEAM-03 §3.9), point reads and 1 000-entry ordered
 scans. The driver is the task 3 broker prototype; until it exists, a CP-019 example under
 `providers/cp-019-tikv-metadata/examples/` (test tooling, never a product binary, §9.2.5) drives the client directly.
-WP-M0-20's `tests/benchmarks/m0/fit-load.toml` references this profile for the whole-stack fit. Each benchmark
-definition (format from WP-M0-03 task 4) names seed, warm-up, duration cap, rate and the barrier/sync settings.
+WP-M0-20's `tests/benchmarks/m0/fit-load.toml` references this profile for the whole-stack fit.
+
+The idle fit's benchmark definition is `tests/benchmarks/m0/tikv-pd/benchmark.toml` (`m0-md-tikv-pd-fit`, CT-MD-39 BF3
+half, `benchmark.v1`, validated by CT-WS-45). It names the seed (`none`, no load generator), the warm-up runs, the
+duration cap and the BOM. `benchmark.v1` has no field for the rate or the barrier/sync settings. The idle fit applies
+no load, and its sync settings are those of the rendered configuration that `tikv-pd-fit check-config` validates. The
+loaded profile gets its own definition once its driver exists.
 
 ### 3.5 Run control
 
@@ -364,7 +369,7 @@ binaries:
 | Vendored client (`tikv/client-rust` 547a216fa1), CP-019's explicit `aws-lc-rs` process provider install (rustls then has both providers compiled in), task 1 client round trip | SEAM-01 rule for a vendored third-party source crate (lane nv-stx): an in-repo path crate is treated as first-party by `cargo xtask check-layers`/`check-seams`/`check-deps` today |
 | `nv-stx-metadata` key/value codecs, broker (task 3) and LB adapter (task 7) prototypes, key sizes (task 8) | SEAM-03 Gate B defaults (D20), then the vendored client for real-cluster runs |
 | tiup root signature verification step in §2.1 | WP-M0-02 build-record schema (folded into the build record) |
-| Run records and benchmark definitions for the harness output | WP-M0-03 (`RunRecord`, benchmark `.toml` format) |
+| Run records and benchmark definitions for the harness output | Done: the run plans are in `tests/benchmarks/m0/runs/`, and the idle-fit definition is `tests/benchmarks/m0/tikv-pd/benchmark.toml` |
 | Card tasks 1-8 | WP-M0-03 `card-guard`; approval-register row; card window |
 | Task 4a | A post-reboot card window (reboot row in the register under the standing approval; window from the orchestrator) |
 | Task 9 | Operator-provided second card and fabric (release gate) |
