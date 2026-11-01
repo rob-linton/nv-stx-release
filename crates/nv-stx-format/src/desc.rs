@@ -10,7 +10,7 @@ use crate::crc32c::crc32c;
 use crate::error::FormatError;
 use crate::record::{
     Cur, DecodeOptions, MAX_TLVS, TLV_CRITICAL, TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv,
-    check_profile_context, pad8, torn, zero,
+    check_profile_context, malformed, pad8, torn, zero,
 };
 
 /// Every descriptor, segment header block and seal block is exactly one 4096-byte image.
@@ -196,8 +196,9 @@ pub(crate) fn check_image_tlvs(
         let critical = t.flags & TLV_CRITICAL != 0;
         match t.typ {
             TLV_PROFILE_CONTEXT if profile_required => {
+                // the image CRC verified first, so these TLV rules were broken on purpose (SEAM-04 0.3 §3.5)
                 if t.flags != TLV_CRITICAL | TLV_IN_AAD {
-                    return Err(torn("PROFILE_CONTEXT flags must be CRITICAL | IN_AAD"));
+                    return Err(malformed("PROFILE_CONTEXT flags must be CRITICAL | IN_AAD"));
                 }
                 check_profile_context(&t.value)?;
                 profiles = profiles.checked_add(1).ok_or(torn("TLV count"))?;
@@ -219,7 +220,9 @@ pub(crate) fn check_image_tlvs(
         }
     }
     if profile_required && profiles != 1 {
-        return Err(torn("segment header needs exactly one PROFILE_CONTEXT"));
+        return Err(malformed(
+            "segment header needs exactly one PROFILE_CONTEXT",
+        ));
     }
     Ok(())
 }
@@ -233,8 +236,11 @@ fn open_fixed<'a>(
     fixed_len: u16,
 ) -> Result<(Cur<'a>, u32), FormatError> {
     let mut c = Cur { b: body, at: 0 };
+    // The image's location comes from a path, and its CRC span (bytes 0..4092) does not depend on the magic. A wrong
+    // magic in a CRC-valid image was therefore written that way: unsupported, never torn, which would make POOL.desc
+    // read as absent (SEAM-04 0.3 §3.5, §3.7; lane nv-stx's ruling on #113)
     if c.arr::<8>()? != magic {
-        return Err(torn("bad magic"));
+        return Err(malformed("bad magic"));
     }
     if c.u16()? != version {
         return Err(FormatError::Unsupported("unknown format version"));
@@ -258,9 +264,10 @@ fn put_fixed(v: &mut Vec<u8>, magic: [u8; 8], version: u16, fixed_len: u16, opti
     v.extend_from_slice(&optional.to_le_bytes());
 }
 
+/// Reserved bytes of a CRC-verified image: set bytes were written that way (SEAM-04 0.3 §3.5).
 fn zeros(c: &mut Cur<'_>, n: usize, what: &'static str) -> Result<(), FormatError> {
     if c.take(n)?.iter().any(|b| *b != 0) {
-        return Err(torn(what));
+        return Err(malformed(what));
     }
     Ok(())
 }
@@ -302,14 +309,14 @@ fn validate_pool(p: &PoolDescriptorV1, opts: DecodeOptions) -> Result<(), Format
     .iter()
     .any(|id| zero(id))
     {
-        return Err(torn("POOL.desc identity field is zero"));
+        return Err(malformed("POOL.desc identity field is zero"));
     }
     check_geometry(p.record_alignment, p.check_block_size)?;
     // SEAM-04 INV-PF-32: flush profile 99 issues development-only receipts and never sits on a production pool
     if p.flush_profile == FlushProfile::DevelopmentUnqualified
         && p.qualification == Qualification::Production
     {
-        return Err(torn("flush profile 99 on a production-qualified pool"));
+        return Err(malformed("flush profile 99 on a production-qualified pool"));
     }
     if p.device_identity.len() > DEVICE_IDENTITY_MAX {
         return Err(FormatError::LengthOverflow(
@@ -317,7 +324,7 @@ fn validate_pool(p: &PoolDescriptorV1, opts: DecodeOptions) -> Result<(), Format
         ));
     }
     if (p.device_identity_kind == 0) != p.device_identity.is_empty() {
-        return Err(torn(
+        return Err(malformed(
             "device_identity_kind 0 exactly when the identity is empty",
         ));
     }
@@ -397,7 +404,7 @@ pub fn decode_pool_descriptor(
     }
     let (ident, fill) = dev.split_at(dlen);
     if fill.iter().any(|b| *b != 0) {
-        return Err(torn("non-zero bytes after device_identity"));
+        return Err(malformed("non-zero bytes after device_identity"));
     }
     let provisioning_policy_id = c.arr::<16>()?;
     let descriptor_seq = c.u64()?;
@@ -467,7 +474,7 @@ fn validate_alloc(a: &AllocationDescriptorV1, opts: DecodeOptions) -> Result<(),
     .iter()
     .any(|id| zero(id))
     {
-        return Err(torn("ALLOC.desc identity field is zero"));
+        return Err(malformed("ALLOC.desc identity field is zero"));
     }
     check_image_tlvs(&a.tlvs, opts, false, false)
 }

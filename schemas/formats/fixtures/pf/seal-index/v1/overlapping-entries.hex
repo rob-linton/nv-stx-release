@@ -1,6 +1,6 @@
 # well-formed index whose second record overlaps the first, checked with seal-block sealed.hex
 # stage: verify
-# expect: PF_TORN_RECORD
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 53 49 58                            # magic
 01 00 00 00 02 00 00 00                            # version 1, reserved 0, entry_count 2
 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id

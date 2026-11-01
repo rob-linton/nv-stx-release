@@ -34,7 +34,7 @@ skill   = ".claude/skills/nv-stx-seam-metadata-store/SKILL.md"
 id      = "SEAM-04"
 slug    = "persistence-format"
 code    = "PF"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-04-persistence-format.md"
 skill   = ".claude/skills/nv-stx-seam-persistence-format/SKILL.md"
 

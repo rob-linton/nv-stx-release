@@ -1,0 +1,8 @@
+# zero-pool-id.hex with its CRC off by one bit (a torn write)
+# expect: PF_CHECKSUM_MISMATCH
+01 01 00 00 00 10 00 00                            # locator_version 1, locator_kind 1, flags 0, span_len 4096
+00 10 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # offset 4096, segment_generation 4
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # pool_id
+07 07 07 07 07 07 07 07 07 07 07 07 07 07 07 07    # allocation_id
+0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
+11 11 11 11 16 FD 83 37                            # prefix_crc32c 0x11111111, locator_crc32c over bytes 0..76 (deliberately wrong)

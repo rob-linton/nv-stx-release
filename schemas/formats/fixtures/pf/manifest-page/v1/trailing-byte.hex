@@ -1,0 +1,18 @@
+# one byte after the last entry, inside the CRC, CRC-valid page
+# expect: PF_FORMAT_UNSUPPORTED
+4E 56 53 54 58 4D 50 47                            # magic
+01 00 00 01 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x01, entry_count 1
+30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id
+00 00 00 00 00 00 00 00                            # page_number 0, reserved 0
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # logical_start 0, logical_end 1048576, object_logical_length 1048576
+00 00 10 00 00 00 00 00                            #   (cont.)
+11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11    # tenant_id
+22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22    # namespace_id
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # reserved 32 B
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    # leaf: logical [0, +1048576), record 0x61.., record offset 0, record length 1048576, kind 1, flags 0
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00    #   (cont.)
+01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    #   (cont.)
+00                                                 # 1 trailing byte(s) after the body
+45 FD 10 9D                                        # crc32c over all preceding bytes

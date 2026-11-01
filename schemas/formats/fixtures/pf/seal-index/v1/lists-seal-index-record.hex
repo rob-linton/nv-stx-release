@@ -1,0 +1,15 @@
+# entry 1 has record kind 5 (a seal index listing a seal index), checked with seal-block sealed.hex
+# stage: verify
+# expect: PF_FORMAT_UNSUPPORTED
+4E 56 53 54 58 53 49 58                            # magic
+01 00 00 00 02 00 00 00                            # version 1, reserved 0, entry_count 2
+0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
+04 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00    # segment_generation 4, sealed_length 16384
+6B AF 76 58 7D F4 50 C8 A0 A8 32 98 59 B0 23 6E    # digest: SHA-256 over the entry array
+5F 37 5F DE 46 11 A9 41 BE AE 7F C6 04 E3 4B 7E    #   (cont.)
+61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61    # entry 0: record_id 0x61.., offset 4096, span 4096, kind 1, flags 0, prefix_crc32c, payload_crc32c
+00 10 00 00 00 00 00 00 00 10 00 00 01 00 00 00    #   (cont.)
+11 11 11 11 22 22 22 22                            #   (cont.)
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    # entry 1: record_id 0x62.., offset 8192, span 8192, kind 5, flags 0, prefix_crc32c, payload_crc32c
+00 20 00 00 00 00 00 00 00 20 00 00 05 00 00 00    #   (cont.)
+22 22 22 22 44 44 44 44                            #   (cont.)

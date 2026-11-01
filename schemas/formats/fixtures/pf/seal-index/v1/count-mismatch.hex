@@ -1,5 +1,5 @@
-# entry_count 3 with two entries
-# expect: PF_TORN_RECORD
+# entry_count 3 with two entries (payload of a verified kind-5 record)
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 53 49 58                            # magic
 01 00 00 00 03 00 00 00                            # version 1, reserved 0, entry_count 3
 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id

@@ -1,6 +1,6 @@
-# seal_index_offset 20480 differs from sealed_length 16384
+# seal_index_offset 20480 differs from sealed_length 16384, CRC-valid image
+# expect: PF_FORMAT_UNSUPPORTED
 # stage: verify
-# expect: PF_TORN_RECORD
 # file_len: 24576
 4E 56 53 54 58 45 4E 44                            # magic
 01 00 00 00 00 00 00 00                            # version 1, reserved u16 0, reserved u32 0

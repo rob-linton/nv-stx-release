@@ -2,7 +2,7 @@
 # stage: part
 # parent: nested-outer-root.hex
 # index: 0
-# expect: PF_TORN_RECORD
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 4D 50 47                            # magic
 01 00 00 05 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x05, entry_count 1
 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45 45    # manifest_id

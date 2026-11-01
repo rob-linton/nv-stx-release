@@ -1,6 +1,6 @@
-# valid seal block checked against a file 4096 B longer than the seal ends
+# valid seal block checked against a file 4096 B longer than the seal ends, CRC-valid image
+# expect: PF_FORMAT_UNSUPPORTED
 # stage: verify
-# expect: PF_TORN_RECORD
 # file_len: 28672
 4E 56 53 54 58 45 4E 44                            # magic
 01 00 00 00 00 00 00 00                            # version 1, reserved u16 0, reserved u32 0

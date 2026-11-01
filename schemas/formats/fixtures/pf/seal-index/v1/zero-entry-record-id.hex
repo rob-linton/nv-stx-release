@@ -1,0 +1,15 @@
+# entry 0 has an all-zero record_id, checked with seal-block sealed.hex
+# stage: verify
+# expect: PF_FORMAT_UNSUPPORTED
+4E 56 53 54 58 53 49 58                            # magic
+01 00 00 00 02 00 00 00                            # version 1, reserved 0, entry_count 2
+0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A 0A    # segment_id
+04 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00    # segment_generation 4, sealed_length 16384
+AD FF 6D ED 44 F6 0E 5D 99 11 85 70 C1 66 52 20    # digest: SHA-256 over the entry array
+25 A7 7A F6 91 2C 21 C2 DC 46 B2 E1 24 59 28 E2    #   (cont.)
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    # entry 0: record_id 0x00.., offset 4096, span 4096, kind 1, flags 0, prefix_crc32c, payload_crc32c
+00 10 00 00 00 00 00 00 00 10 00 00 01 00 00 00    #   (cont.)
+11 11 11 11 22 22 22 22                            #   (cont.)
+62 62 62 62 62 62 62 62 62 62 62 62 62 62 62 62    # entry 1: record_id 0x62.., offset 8192, span 8192, kind 1, flags 0, prefix_crc32c, payload_crc32c
+00 20 00 00 00 00 00 00 00 20 00 00 01 00 00 00    #   (cont.)
+22 22 22 22 44 44 44 44                            #   (cont.)

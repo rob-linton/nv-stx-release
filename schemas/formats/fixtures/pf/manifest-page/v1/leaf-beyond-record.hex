@@ -1,5 +1,5 @@
-# extent of 1 MiB at record offset 4096 in a 1 MiB record
-# expect: PF_TORN_RECORD
+# extent of 1 MiB at record offset 4096 in a 1 MiB record, CRC-valid page
+# expect: PF_FORMAT_UNSUPPORTED
 4E 56 53 54 58 4D 50 47                            # magic
 01 00 00 01 01 00 00 00                            # page_format_version 1, page_level 0, flags 0x01, entry_count 1
 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30    # manifest_id

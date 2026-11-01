@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-04 / persistence-format / PF |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-persistence-format/SKILL.md` |
@@ -291,6 +291,23 @@ fallback copy: the pool or allocation goes `failed`/quarantined and the operator
 - Only a TLV that runs past 4092 (length evidence) is `PF_TORN_RECORD`.
 - Writers zero-fill.
 
+**Classification of every image rule** [PROPOSED] (0.3; the principle lane nv-stx ruled on #72: only evidence of an
+incomplete write makes a structure torn). This covers `POOL.desc`, `ALLOC.desc`, the segment header and the seal
+block (§3.7).
+- An image that is not 4096 bytes, or whose CRC fails, is incomplete: `PF_TORN_RECORD` or `PF_CHECKSUM_MISMATCH`.
+- For the seal block alone, the CRC and the magic together decide whether the last 4 KiB is a seal block at all, so
+  a wrong magic there is `PF_TORN_RECORD`: the segment is open (§3.7).
+- Every other rule broken in a CRC-valid image is `PF_FORMAT_UNSUPPORTED`, including a wrong magic in `POOL.desc`,
+  `ALLOC.desc` or the segment header. Their location comes from a path, and the CRC span (bytes 0..4092) does not
+  depend on the magic. A torn result would make `POOL.desc` read as absent, or put a CRC-valid segment on the
+  truncation path (lane nv-stx's ruling on #113). The rest includes:
+  - reserved bytes set;
+  - an all-zero identity field;
+  - the PROFILE_CONTEXT rules (flags, exactly one, length, profile_id, trust_class, reserved bytes);
+  - `target_size_bytes` 0;
+  - flush profile 99 on a production pool;
+  - `device_identity_kind` against an empty identity, and non-zero bytes after the identity.
+
 ### 3.6 Allocation descriptor (`ALLOC.desc`)
 
 [ARCH] Namespace-owned allocation descriptors persist immutable tenant/namespace ID, allocation ID and generation;
@@ -385,10 +402,47 @@ starts), `digest [u8;32]` (SHA-256 over the entry array), then entries of 40 byt
 The header block's TLV area follows the §3.5 header-image rules. No entry `flags` bit is defined in v1, so a set bit
 in a digest-verified index is `PF_FORMAT_UNSUPPORTED` (§5) [PROPOSED] (0.2).
 
+The seal index is decoded only from the payload of a complete kind-5 record (§3.8), so its bytes were written as they
+are [PROPOSED] (0.3, the principle ruled on #72):
+- A set `reserved` u16, a wrong magic and an `entry_count` that disagrees with the payload length are all
+  `PF_FORMAT_UNSUPPORTED`. None of them locates or identifies bytes a check depends on: the payload length belongs to
+  the verified record, and the entry array's own check is the digest (lane nv-stx's review on #113).
+- The digest covers only the entry array; the header bytes are protected by the enclosing record's framing. A torn
+  kind-5 record fails its own framing (`PF_CHECKSUM_MISMATCH` or `PF_TORN_RECORD`) and never reaches the seal-index
+  decoder.
+
+**Torn or unsupported: which field decides** [PROPOSED] (0.3, the reviewer's test on #113):
+- A field that locates or identifies the bytes a CRC or digest covers makes a bad value torn, because then the check
+  itself proves nothing. Examples:
+  - the record-prefix length fields and magic, checked before the CRC;
+  - the trailer magic;
+  - the seal-block probe (CRC and magic), which decides whether a segment is sealed at all.
+- A field that sits inside bytes a check has already verified was written as it is, so a broken rule there is
+  `PF_FORMAT_UNSUPPORTED`. Examples:
+  - the seal-index magic and `entry_count` inside a verified kind-5 payload;
+  - the magic of `POOL.desc`, `ALLOC.desc` and the segment header after the image CRC;
+  - the manifest-page magic after the page CRC.
+
+  These structures are located through a path or a verified reference, and a fixed span does not depend on their
+  magic.
+- This matters for recovery: a torn segment is truncated and treated as open, while an unsupported one is reported and
+  left alone (§3.19 step 3). Classing a fault in a sealed segment as torn would put its durable records in the
+  truncation path.
+
 **Seal block** (last 4096 bytes): `magic b"NVSTXEND"`, `version u16`, `reserved u16+u32`, `seal_index_offset u64`,
 `seal_index_span u32`, `reserved u32`, `sealed_length u64`, `segment_id`, `segment_generation u64`, zero fill,
 `crc32c u32` at 4092. Sealing truncates the file so the seal block ends the file, releasing unused preallocation
 [PROPOSED]. A segment without a valid seal block is *open* (or torn) and is handled by recovery (§3.19).
+
+**What makes a seal block valid** [PROPOSED] (0.3, the principle ruled on #72):
+- The image CRC and the magic decide whether the last 4 KiB is a seal block at all. If either fails, the segment is
+  open, and recovery scans it.
+- Once both hold, the block was written by a sealing writer, and each of these is `PF_FORMAT_UNSUPPORTED`:
+  - a set reserved field or a non-zero zero fill;
+  - any `verify_seal` disagreement among the verified header, seal block and seal index: another `segment_id` or
+    `segment_generation`, `sealed_length` against `seal_index_offset`, alignment, the seal block not ending the file,
+    a kind-5 entry, a zero entry `record_id`, misaligned or overlapping entries, an entry beyond `sealed_length`.
+- Recovery stops on such a segment with a report. It is never reopened, truncated or resealed (§3.19).
 
 **Segment state machine** [PROPOSED]
 
@@ -519,7 +573,17 @@ Order and classification on read [PROPOSED] (0.2; rulings on #57):
     disagreeing with its code, key/envelope TLVs present without encryption or missing with it (INV-PF-25);
   - `check_block_size` outside 4 KiB..1 MiB (the CRC covered a block table sized from it).
 
-  More than 32 TLVs in a CRC-valid prefix is `PF_LENGTH_OVERFLOW`.
+  Since 0.3 they also include every §3.9 TLV value and presence rule:
+  - a known TLV with the wrong flags or value length;
+  - a duplicate TLV;
+  - PROFILE_CONTEXT missing, a zero `profile_id`, an undefined `trust_class`, or reserved bytes set;
+  - AEAD_PARAMS reserved bytes set;
+  - MANIFEST_BINDING present other than exactly for manifest-page records, or a zero `manifest_id` or reserved bytes
+    in it.
+
+  More than 32 TLVs in a CRC-valid prefix is `PF_LENGTH_OVERFLOW`. The trailer checks (magic, CRC, the repeated
+  `record_id`, `record_sequence` and `prefix_crc32c`, `n_blocks`) and the payload length are trailer and length
+  evidence and stay `PF_TORN_RECORD` / `PF_CHECKSUM_MISMATCH`.
 - Only the length evidence needed to locate the CRC'd span is checked before the CRC, and it is `PF_TORN_RECORD`:
   - `total_header_len` out of bounds or not a multiple of 8;
   - a TLV running past `total_header_len`;
@@ -637,6 +701,10 @@ PF-local codes (`pf-codes.v1.toml`):
 | attachment | invalid | dpu-pcie (NVMe on a DPU-reachable PCIe hierarchy) | dpu-hba (HDD/SSD behind a DPU-reachable HBA) | host-exported (for example NVMe-oF from the host) | unknown | — | reject |
 | media_class | invalid | nvme | hdd | ssd | emmc | — | reject |
 | lane_class | invalid | small/active-ingest | large-sequential | manifest/descriptor | EC fragment (M2) | compaction output | reject |
+
+No `attachment` value names the card's eMMC: an eMMC pool is Not selected (operator decision, 31 October 2026 (D24);
+APPROVAL-REGISTER row R04; lane nv-stx2's WP-M0-05 BOM finding), so `media_class` 4 `emmc` stays a registered code
+and no attachment path is defined for it [PROPOSED] (0.3).
 
 **Required feature bits** (record header `required_features`; a reader that does not know a set bit rejects) [PROPOSED]:
 
@@ -834,6 +902,22 @@ Digest and flags [PROPOSED] (0.2, rulings on #57):
   `PF_FORMAT_UNSUPPORTED` (§5).
 - The reserved bytes of entries stay zero. Set reserved bytes in a leaf entry of a digest- and CRC-valid page are
   `PF_FORMAT_UNSUPPORTED` (0.2, review on #72).
+- Since 0.3 (the principle ruled on #72), every rule after the page CRC is `PF_FORMAT_UNSUPPORTED`:
+  - the page reserved u32 and 32-byte block, and the interior entries' reserved fields;
+  - bytes after the last entry (or after the auth_tag);
+  - every Validation rule above: zero IDs, ROOT on page 0 only, the entry form, an empty `auth_tag`, the range, root
+    coverage, empty pages, tiling, the leaf extent, an interior entry naming page 0;
+  - every chain relation between two digest-verified pages: a root digest naming a non-root page, a child that
+    disagrees with its interior entry, a part that is not a part root, nesting, and the part length.
+
+  These stay incomplete-write failures:
+  - a page shorter than its CRC (`PF_TORN_RECORD`), or a CRC or digest mismatch (`PF_CHECKSUM_MISMATCH`);
+  - entries or an auth_tag that run past the body (length evidence).
+
+  A wrong magic after a valid page CRC is `PF_FORMAT_UNSUPPORTED`: the page is found through a verified reference
+  (lane nv-stx's ruling on #113).
+
+  An ownership disagreement stays `PF_OWNERSHIP_MISMATCH`.
 
 Bounds [PROPOSED] (OD-PF-07, closed): `max_page_bytes = 32 KiB` including the 128-byte header, entries, optional
 `auth_tag` and CRC, hence `max_page_entries = 509` (128 + 509 × 64 + 4 = 32,708 bytes, leaving 60 bytes for an
@@ -870,6 +954,11 @@ The locator is 80 bytes. The kernel may read `pool_id` for routing and compare l
 
 Locator checks [PROPOSED] (0.2, rulings on #57):
 - No `flags` bit is defined in v1, so a set bit in a CRC-valid locator is `PF_FORMAT_UNSUPPORTED` (§5).
+- Since 0.3 (the principle ruled on #72), each of these is `PF_FORMAT_UNSUPPORTED`, never torn:
+  - in a CRC-valid locator: a zero identity field, `span_len` 0, or an offset inside the segment header block;
+  - an `offset` or `span_len` not aligned to the record alignment of the segment opened for it.
+
+  A locator that is not 80 bytes, or whose CRC fails, stays an incomplete-write failure.
 - Against the segment opened for it, a locator whose `segment_generation` is older than the segment header's is
   `PF_STALE_GENERATION`: retry after a metadata refresh.
 - A newer one is `PF_OWNERSHIP_MISMATCH` and is not retryable. A locator exists only after a `DurabilityReceipt`
@@ -1088,7 +1177,10 @@ identities and reused media are verified before adoption (MVP §17 L1203, L1208)
 
 1. For each configured pool: run the §3.4 mount and descriptor checks; take `LOCK`; failures set the pool `failed`.
 2. Load and verify every `ALLOC.desc`; a descriptor whose IDs do not match its directory is moved to `q/`.
-3. For each segment: valid seal block ⇒ verify seal index digest lazily (scrub) and mark `sealed`. No seal block ⇒
+3. For each segment: a segment header or seal block that decodes as `PF_FORMAT_UNSUPPORTED`, or a seal that
+   fails `verify_seal` with it (§3.7), is reported and left as it is. It is not scanned, truncated or resealed
+   [PROPOSED] (0.3, the principle ruled on #72). Valid seal block ⇒ verify seal index digest lazily (scrub) and
+   mark `sealed`. No seal block (CRC or magic fails, §3.7) ⇒
    scan forward from offset 4096: decode prefix, verify the block table, `payload_crc32c` and trailer (full
    verification, because unsynced writes can reach the medium out of order, so a valid header and trailer do not prove
    the payload between them); stop at the first incomplete record. A record that decodes as
@@ -1355,7 +1447,7 @@ Error names are proposals for SEAM-20; SEAM-20 owns final codes, S3 mapping and 
 
 | Proposed code | Raised when | Retry class (SEAM-20) | Caller behaviour |
 |---|---|---|---|
-| `PF_FORMAT_UNSUPPORTED` | unknown version/feature/critical TLV/code; a CRC- or digest-valid structure that breaks a field rule (undefined flag bit, TLV type 0, non-zero padding, bytes after a TLV-area terminator; reserved bytes, zero IDs, flag/code consistency, out-of-range values; 0.2) | not retryable | explicit error; never treat as raw [ARCH] (MVP §9 L605); never truncated or discarded by recovery |
+| `PF_FORMAT_UNSUPPORTED` | unknown version/feature/critical TLV/code; a CRC- or digest-valid structure that breaks a field rule (undefined flag bit, TLV type 0, non-zero padding, bytes after a TLV-area terminator; reserved bytes, zero IDs, flag/code consistency, out-of-range values; 0.2), in every structure (record TLV rules, images, seal index and seal block, manifest pages, locators) and between verified structures (`verify_seal`, the manifest chain, locator alignment; 0.3) | not retryable | explicit error; never treat as raw [ARCH] (MVP §9 L605); never truncated or discarded by recovery |
 | `PF_PROFILE_UNSUPPORTED` | confidential trust class or bit 31 in baseline | not retryable | reject before keys or data [ARCH] (MVP §18 L1325) |
 | `PF_CHECKSUM_MISMATCH` | prefix/block/payload/trailer CRC fails | retry another copy | read another replica/fragments; report to CP-016 |
 | `PF_TORN_RECORD` | incomplete record during recovery or read: CRC, length or trailer evidence of an incomplete write only (0.2) | not retryable on this copy | treated as absent |
@@ -1771,3 +1863,4 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 0.1 | 31 October 2026 | 31 October 2026: operator decision D24 recorded (single card, 1 TB NVMe development storage); OD-PF-20 outcome revised to (a) for every development stage (D7, D24; D24 supersedes D5 for development data): development XFS pools live on `/mnt/kingston1tb`, labelled development storage and never durability or card-owned-disk evidence; the eMMC and boot NVMe carry no pool and the eMMC is never wiped as part of the plan; loop images moved off the boot disk; card-owned-disk qualification is release-gate evidence on operator-provided hardware; §9 M0, DEV-0, DEV-3 and DEV-4 rows (DEV-4 [ARCH] text follows the updated MVP §21 L1564 and PDE §7 L149), §9.1 notes and §11 SEAM-19 row updated to match; version stays 0.1; no IDs renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA AES-GCM/LZ4 qualification and the I/O backend measurements now name the D26 pin (DOCA 3.5.0098, kernel 6.8.0-1030-bluefield); the §9 DEV-1 fsp01 cell follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Rulings of lane nv-stx (the doc owner) on #53/#57 written in, implemented by lane nv-stx5; all [PROPOSED]. §3.5: header-image TLV-area rules (terminator, type 0, zero padding, image CRC first); a CRC-valid image that breaks them is malformed (`PF_FORMAT_UNSUPPORTED`), not torn. §3.6 and §3.7 refer to it. §3.7: seal-index entry `flags`. §3.8: read order (prefix CRC before any field rule) and classification. §3.9: undefined TLV flag bits are `PF_FORMAT_UNSUPPORTED`. §3.13: the digest covers bytes 0..page_len including the CRC and is checked first; page flag bits 3-7 and leaf `flags` are unsupported. §3.14: locator `flags`, and generation direction (older is stale and refreshed, newer is an ownership mismatch, with the reason). §5: flags fields with no defined bit carry required bits only, and a new flag needs a format-version bump or a feature bit. §6: `PF_TORN_RECORD` only for CRC, length or trailer evidence; `PF_FORMAT_UNSUPPORTED` covers malformed CRC-valid structures. Reason: torn means "treated as absent", so recovery could have truncated a valid record from a newer writer. No bytes on disk change; golden fixtures keep their bytes, three expected codes change and seven negative fixtures are added. No ID renumbered. Review on #72 (nv-stx, 1 November 2026) folded into 0.2. §3.8: the record-prefix reserved fields are checked after the CRC; zero IDs, flag/code consistency (including key/envelope TLV presence) and an out-of-range `check_block_size` in a CRC-valid prefix are `PF_FORMAT_UNSUPPORTED`; only span-locating length evidence precedes the CRC and is torn, an overflowing `n_blocks` included; the pre-CRC 32-TLV exit is removed, so the 32-TLV rule applies after the CRC; an `Unsupported` tail record stops recovery with a report and is not truncated. §3.13: leaf-entry reserved bytes are unsupported. §3.19 step 3 states the recovery stop. §6: the `PF_FORMAT_UNSUPPORTED` row. Fixture bytes are unchanged; `key-context-on-raw-record` now expects `PF_FORMAT_UNSUPPORTED`; ten record-prefix fixtures and one manifest fixture are added |
+| 0.3 | 1 November 2026 | The principle lane nv-stx ruled on #72 ("only evidence of an incomplete write, a CRC, length or trailer mismatch, makes a record torn; a CRC-valid structure that breaks a rule is unsupported and never discarded") applied to every remaining check site, by lane nv-stx5; all [PROPOSED]. §3.5: classification of every image rule (`POOL.desc`, `ALLOC.desc`, segment header, seal block); a wrong magic after a valid image CRC is unsupported for `POOL.desc`, `ALLOC.desc` and the segment header (lane nv-stx's ruling on #113), while the seal-block probe stays torn. §3.7: the seal index is decoded only from a complete kind-5 record, so its reserved field, magic and `entry_count` against the length are unsupported (magic and count after lane nv-stx's review on #113), and a "which field decides" rule states the split (a field that locates or identifies checked bytes is torn; a field inside verified bytes is unsupported); the seal block's CRC and magic decide whether a segment is sealed, and a reserved field, a non-zero fill or any `verify_seal` disagreement after them is unsupported. §3.8: every §3.9 TLV value and presence rule is unsupported; the trailer checks stay torn. §3.13: page and interior reserved fields, trailing bytes, every Validation rule and every chain relation are unsupported; overruns and the CRC/digest stay incomplete-write failures, and a wrong magic after the page CRC is unsupported (ruling on #113). §3.14: a zero locator ID, `span_len` 0, an offset in the header block and misalignment against the segment are unsupported. §3.19 step 3: such a segment is reported and left as it is, never scanned, truncated or resealed. §6: the `PF_FORMAT_UNSUPPORTED` row. §3.10: a note that no `attachment` value names the eMMC because an eMMC pool is Not selected (D24; register R04; lane nv-stx2's BOM finding). The caller-argument exits of `verify_child`/`verify_part` (parent not interior, index out of range) are unchanged. No bytes on disk change: every existing fixture keeps its bytes, 15 change their expected code from `PF_TORN_RECORD` to `PF_FORMAT_UNSUPPORTED`, and 134 are added (59 CRC- or digest-valid rule breaks, including the three wrong-magic images and pages, 72 `torn-tail-` twins with the CRC or digest broken, and three positive controls, `child-mismatch-root`, `part-id-mismatch-assembly-root` and the kind-5 record `seal-index-record/sealed-index`). The seal-index pairs are whole kind-5 records, because the torn half exists only at the record's framing. Two rules no decoded fixture can reach (the entry form against `page_level`/ASSEMBLY, which decode derives, and an inverted part range in an unvalidated parent) are covered by a paired unit test. No error code is added or renumbered, and no ID is renumbered |

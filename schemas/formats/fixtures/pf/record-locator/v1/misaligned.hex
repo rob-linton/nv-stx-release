@@ -1,6 +1,6 @@
-# offset 4608 is not aligned to the segment's 4096-byte record alignment
+# offset 4608 is not aligned to the segment's 4096-byte record alignment, CRC-valid locator
 # stage: segment
-# expect: PF_TORN_RECORD
+# expect: PF_FORMAT_UNSUPPORTED
 01 01 00 00 00 10 00 00                            # locator_version 1, locator_kind 1, flags 0, span_len 4096
 00 12 00 00 00 00 00 00 04 00 00 00 00 00 00 00    # offset 4608, segment_generation 4
 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03 03    # pool_id
