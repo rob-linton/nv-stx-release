@@ -33,8 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use nv_stx_telemetry::live::frames::{
     ClockState, Coverage, Entry, EntryKind, Frame, NvtbFrame, NvtfFrame, ProducerBlock, Section,
-    Unit, nvtb_flags, nvtf_flags,
+    UNCERT_UNQUALIFIED, Unit, nvtb_flags, nvtf_flags,
 };
+use nv_stx_telemetry::live::freshness::{WallStamp, sample_age_ns};
 use nv_stx_telemetry::live::rate::{
     AssignmentView, FrameContext, SampleVerdict, SeenTable, ShardView, classify,
 };
@@ -310,7 +311,9 @@ fn block(
         interval_start_wall_ns: t_end.saturating_sub(i64::from(interval_us).saturating_mul(1_000)),
         interval_end_wall_ns: t_end,
         interval_len_us: interval_us,
-        clock_uncert_us: 0,
+        // no SEAM-06 evaluator in the prototype: the clock is reported as found, unqualified with no stated
+        // uncertainty (P-42; fsp01 boots unqualified, SEAM-06 CT-LK-26)
+        clock_uncert_us: UNCERT_UNQUALIFIED,
         coverage: Coverage::Complete,
         clock_state: ClockState::Unqualified,
         flags: 0,
@@ -443,6 +446,11 @@ struct WireStats {
     other_rejected: u64,
     age_ns: Vec<u64>,
     per_second: Vec<u64>,
+    /// Client ages computed by the product rule (`freshness::sample_age_ns`): known needs two qualified clocks.
+    client_age_known: u64,
+    client_age_unknown: u64,
+    /// Accepted blocks not stamped `Unqualified` with `UNCERT_UNQUALIFIED` (must stay 0: no evaluator here).
+    clock_stamp_other: u64,
 }
 
 fn tls_material() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>), Error> {
@@ -563,7 +571,7 @@ async fn publish_and_subscribe(
                 subset_index: 0,
                 subset_count: 1,
                 publish_wall_ns: wall_ns(),
-                publish_clock_uncert_us: 0,
+                publish_clock_uncert_us: UNCERT_UNQUALIFIED,
                 pub_rate_chz: 3_000,
                 blocks,
             };
@@ -617,6 +625,25 @@ async fn publish_and_subscribe(
                         seen.record(b);
                         let age = now_wall.saturating_sub(b.interval_end_wall_ns);
                         s.age_ns.push(u64::try_from(age).unwrap_or(0));
+                        // the product rule (SEAM-18 §3.24): a client age needs two qualified clocks. This prototype
+                        // has no SEAM-06 evaluator, so its receipt clock is unqualified and every age is unknown;
+                        // `age_ns` above is the probe's same-host measurement, not a client age (P-42)
+                        let receipt = WallStamp {
+                            wall_ns: now_wall,
+                            clock_state: ClockState::Unqualified,
+                            uncert_us: UNCERT_UNQUALIFIED,
+                        };
+                        match sample_age_ns(WallStamp::of_block(b), receipt) {
+                            Some(_) => s.client_age_known = s.client_age_known.saturating_add(1),
+                            None => {
+                                s.client_age_unknown = s.client_age_unknown.saturating_add(1);
+                            }
+                        }
+                        let stamped_unqualified = b.clock_state == ClockState::Unqualified
+                            && b.clock_uncert_us == UNCERT_UNQUALIFIED;
+                        if !stamped_unqualified {
+                            s.clock_stamp_other = s.clock_stamp_other.saturating_add(1);
+                        }
                     }
                     SampleVerdict::StaleAssignment => {
                         s.stale_rejected = s.stale_rejected.saturating_add(1)
@@ -709,7 +736,8 @@ fn report(
          \"publisher\":{{\"frames\":{},\"bytes\":{}}},\
          \"subscriber\":{{\"received\":{},\"accepted\":{},\"stale_rejected\":{},\"other_rejected\":{},\
          \"achieved_hz_min\":{min_hz},\"achieved_hz_mean_x100\":{mean_hz_x100},\
-         \"age_ns\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}}},\
+         \"age_ns\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\
+         \"client_age\":{{\"known\":{},\"unknown\":{}}},\"clock_stamp_other\":{}}},\
          \"process\":{{\"utime_ticks\":{utime},\"stime_ticks\":{stime},\"rss_pages\":{rss_pages}}}}}",
         if slow_source {
             "planted-1hz"
@@ -732,7 +760,20 @@ fn report(
         pct(&age, 95),
         pct(&age, 99),
         age.last().copied().unwrap_or(0),
+        w.client_age_known,
+        w.client_age_unknown,
+        w.clock_stamp_other,
     );
+    // P-42: frames say `Unqualified` with no stated uncertainty, and the product rule gives no client age from them
+    if w.clock_stamp_other != 0 {
+        return Err(failed("clock-stamp"));
+    }
+    if w.client_age_known != 0 {
+        return Err(failed("client-age-from-unqualified-clock"));
+    }
+    if w.client_age_unknown > 0 && w.client_age_unknown == w.accepted {
+        println!("nv-stx-proto-clock:unqualified-age-unknown");
+    }
     if hardware_fields_slower {
         // a literal marker the run plan can assert (the JSON value above is formatted at run time)
         println!("nv-stx-proto-flag:hardware_fields_slower");

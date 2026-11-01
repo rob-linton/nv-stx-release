@@ -65,6 +65,12 @@ name = "rack_publisher_proto"
 required-features = ["quic"]
 
 [[example]]
+# WP-M0-14 task 4 P-41 audit spool write + fdatasync cost (std only; card run definitions in
+# tests/benchmarks/m0/telemetry/). Builds with default features, so its unit tests run in default CI.
+name = "spool_fsync_probe"
+test = true
+
+[[example]]
 # WP-M0-14 task 1 P-13 browser WebTransport API qualification (workstation loopback only; browser behaviour only,
 # never card evidence). Its unit tests (`ct_tel_37_*`) run with `cargo test --features quic --example browser_wt_probe`.
 name = "browser_wt_probe"

@@ -33,7 +33,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         v.len(),
-        6,
+        9,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -159,4 +159,36 @@ fn ct_tel_35_p23_plans_bounded_and_ship_the_beside_binary() {
         .unwrap();
     assert_eq!(arg(&plain.guard.workload, "--ring-seconds"), None);
     assert_eq!(arg(&plain.guard.workload, "--ring-bytes"), None);
+}
+
+#[test]
+fn p41_plans_write_only_inside_allowed_scratch() {
+    let p41: Vec<RunPlan> = plans()
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.run_id.starts_with("m0-tel-p41-"))
+        .collect();
+    assert_eq!(p41.len(), 2, "boot NVMe and /mnt/kingston1tb halves");
+    for p in &p41 {
+        let w = &p.guard.workload;
+        let i = w.iter().position(|a| a == "--dir").expect("--dir");
+        let dir = &w[i + 1];
+        // design note P-41: the run's own scratch directory, or a subdirectory of the pool filesystem; never
+        // /var/lib/nv-stx, the pool root itself or an nv-stx-meta tree (the probe also refuses these at run time)
+        assert!(
+            dir == "." || dir.starts_with("/mnt/kingston1tb/"),
+            "{}: --dir {dir}",
+            p.run_id
+        );
+        assert!(!dir.contains("nv-stx-meta") && !dir.starts_with("/var/lib/nv-stx"));
+        let s = arg(w, "--seconds").unwrap_or(60);
+        assert!((10..=60).contains(&s), "{}: --seconds {s}", p.run_id);
+        // (S x 5 + 20 control batches) x 256 KiB <= 80 MiB
+        assert!(
+            (s * 5 + 20) * 256 * 1024 <= 80 * 1024 * 1024,
+            "{}",
+            p.run_id
+        );
+        assert_eq!(p.guard.on_throttle, OnThrottle::Stop, "{}", p.run_id);
+    }
 }

@@ -3,6 +3,7 @@
 //! data services, which call these types.
 
 pub mod frames;
+pub mod freshness;
 pub mod planner;
 pub mod rate;
 pub mod traffic;
