@@ -82,7 +82,7 @@ skill   = ".claude/skills/nv-stx-seam-data-transport/SKILL.md"
 id      = "SEAM-10"
 slug    = "native-ffi"
 code    = "FFI"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-10-native-ffi.md"
 skill   = ".claude/skills/nv-stx-seam-native-ffi/SKILL.md"
 

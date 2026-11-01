@@ -101,6 +101,32 @@ pub enum FenceOutcome {
     Fenced,
     /// No proof the device is done with some task: its completion (synthesized, without `QUIESCED`) quarantines it.
     Unproven,
+    /// SEAM-10 0.3 (S26): a DRAIN fence found tasks still in a healthy device. Nothing was synthesized or released;
+    /// poll for their completions, then fence again.
+    Draining,
+}
+
+/// The fence result as the shim reported it (SEAM-10 §3.6 row 25, §3.10). Pure, so every rule is unit-tested.
+fn fence_outcome(
+    mode: FenceMode,
+    r: Result<(), ffi::CallError>,
+    outcome: u32,
+) -> Result<FenceOutcome, NativeError> {
+    match r {
+        Ok(()) => Ok(FenceOutcome::Fenced),
+        Err(e) if e.status == ShimStatus::FenceUnproven || outcome == 2 => {
+            Ok(FenceOutcome::Unproven)
+        }
+        // SEAM-10 INV-FFI-09: a drain still in progress is not a release and not an error; it never reaches the
+        // error-taxonomy mapping (SEAM-20), where BUSY means a destroy-precondition caller bug.
+        Err(e) if mode == FenceMode::Drain && e.status == ShimStatus::Busy => {
+            Ok(FenceOutcome::Draining)
+        }
+        Err(e) => Err(NativeError::Call {
+            op: "engine_fence",
+            error: e,
+        }),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,16 +436,7 @@ impl Engine {
 
     pub fn fence(&mut self, mode: FenceMode) -> Result<FenceOutcome, NativeError> {
         let (r, res) = ffi::engine_fence(self.dev.ctx.table(), self.handle, mode as u32);
-        match r {
-            Ok(()) => Ok(FenceOutcome::Fenced),
-            Err(e) if e.status == ShimStatus::FenceUnproven || res.outcome == 2 => {
-                Ok(FenceOutcome::Unproven)
-            }
-            Err(e) => Err(NativeError::Call {
-                op: "engine_fence",
-                error: e,
-            }),
-        }
+        fence_outcome(mode, r, res.outcome)
     }
 }
 
@@ -463,5 +480,65 @@ impl Drop for Engine {
         if let Err(e) = ffi::engine_close(self.dev.ctx.table(), self.handle) {
             tracing::warn!(status = ?e.status, message_id = e.message_id, "engine_close refused; engine left open");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err(status: ShimStatus) -> Result<(), ffi::CallError> {
+        Err(ffi::CallError {
+            status,
+            message_id: 0,
+            vendor_component: 0,
+            message: String::new(),
+        })
+    }
+
+    // CT-FFI-09 (SEAM-10 0.3, S26): the fence results the shim reports, each mapped once.
+    #[test]
+    fn ct_ffi_09_fence_outcome_mapping() {
+        use FenceMode::*;
+        // The positive: a fence that proved quiescence.
+        assert_eq!(
+            fence_outcome(Drain, Ok(()), 1).ok(),
+            Some(FenceOutcome::Fenced)
+        );
+        assert_eq!(
+            fence_outcome(Stop, Ok(()), 1).ok(),
+            Some(FenceOutcome::Fenced)
+        );
+        // No proof, by status or by the result's outcome field.
+        let unproven = err(ShimStatus::FenceUnproven);
+        assert_eq!(
+            fence_outcome(Stop, unproven, 2).ok(),
+            Some(FenceOutcome::Unproven)
+        );
+        assert_eq!(
+            fence_outcome(Drain, err(ShimStatus::Internal), 2).ok(),
+            Some(FenceOutcome::Unproven)
+        );
+        // A DRAIN still in progress is Draining, not an error and not Fenced.
+        assert_eq!(
+            fence_outcome(Drain, err(ShimStatus::Busy), 0).ok(),
+            Some(FenceOutcome::Draining)
+        );
+        // BUSY from a STOP is not a drain: it stays an error, never swallowed.
+        assert!(matches!(
+            fence_outcome(Stop, err(ShimStatus::Busy), 0),
+            Err(NativeError::Call {
+                op: "engine_fence",
+                ..
+            })
+        ));
+        // Any other failure stays an error.
+        assert!(matches!(
+            fence_outcome(Drain, err(ShimStatus::Internal), 0),
+            Err(NativeError::Call {
+                op: "engine_fence",
+                ..
+            })
+        ));
     }
 }
