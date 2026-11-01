@@ -21,6 +21,12 @@ pub const ENCRYPTION_AES_256_GCM_SEG_V1: u16 = 0x0203;
 pub const CHUNKING_RAW_FRAMING: u16 = 0x0301;
 /// Chunking `fixed-size` (§3.11), the only selectable deduplication chunking today.
 pub const CHUNKING_FIXED_SIZE: u16 = 0x0302;
+/// `lz4` version 1 (§3.11, 0.11): one raw LZ4 block.
+pub const LZ4_BLOCK: u16 = 1;
+/// `lz4` version 2 (§3.11, 0.11): LZ4 frame, FLG `0x68`, BD `0x40`, no checksums.
+pub const LZ4_FRAME: u16 = 2;
+/// `lz4` version 3 (§3.11, 0.11): LZ4 frame, FLG `0x7C`, BD `0x40`, block and content checksums.
+pub const LZ4_FRAME_CHECKSUMS: u16 = 3;
 
 /// The family of a representation code: the high byte (§3.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,10 +62,13 @@ impl ReprTag {
         }
     }
 
-    /// A selectable compression codec (§3.10 `CodecSelection`): `lz4`, or the admitted third-party range
-    /// 0x0180-0x01FF (OD-DM-10). Never `none`, a reserved first-party code or another family.
+    /// A selectable compression codec (§3.10 `CodecSelection`): `lz4` at one of its §3.11 versions (1 block, 2 frame,
+    /// 3 frame with checksums; 0.11), or the admitted third-party range 0x0180-0x01FF (OD-DM-10; versions are the
+    /// provider's). Never `none`, a reserved first-party code or another family.
     pub fn is_selectable_codec(self) -> bool {
-        self.code == COMPRESSION_LZ4 || (0x0180..=0x01FF).contains(&self.code)
+        // SEAM-02 INV-DM-43: an lz4 version outside 1..=3 is unknown, never a guessed form
+        (self.code == COMPRESSION_LZ4 && (LZ4_BLOCK..=LZ4_FRAME_CHECKSUMS).contains(&self.version))
+            || (0x0180..=0x01FF).contains(&self.code)
     }
 
     /// A selectable deduplication chunking (§3.10 `DedupSelection`): `fixed-size` only. `raw-framing` is

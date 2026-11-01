@@ -1,0 +1,25 @@
+{
+  "x-nv-stx-seam": "SEAM-02",
+  "x-nv-stx-seam-version": "0.11",
+  "description": "Representation-code registry (SEAM-02 §3.11). Append-only. A ReprTag is {code: u16, version: u16}; the high byte of code is the family; 0x0000 is invalid in every family. `selectable` names the SEAM-02 §3.10/§3.13 selection that may carry the code (codec, chunking, payload_suite) or is null (INV-DM-43). `versions` lists the admitted versions where §3.11 enumerates them; null means the code's own version rule applies. nv-stx-types tests check this file against the §3.11 table and against the crate's admitted sets (CT-DM-31).",
+  "codes": [
+    { "from": "0x0000", "to": "0x0000", "family": "all", "name": "INVALID", "versions": null, "selectable": null, "status": "permanent" },
+    { "from": "0x0101", "to": "0x0101", "family": "compression", "name": "none", "versions": [1], "selectable": null, "status": "M1" },
+    { "from": "0x0102", "to": "0x0102", "family": "compression", "name": "lz4", "versions": [1, 2, 3], "version_forms": { "1": "LZ4 block: one raw block, decoded length = record logical length", "2": "LZ4 frame, FLG 0x68, BD 0x40, no checksums, no dictionary", "3": "LZ4 frame, FLG 0x7C, BD 0x40, block and content checksums, no dictionary" }, "selectable": "codec", "status": "M1 when selected" },
+    { "from": "0x0103", "to": "0x017F", "family": "compression", "name": "reserved first-party codecs", "versions": null, "selectable": null, "status": "reserved" },
+    { "from": "0x0180", "to": "0x01FF", "family": "compression", "name": "admitted third-party codecs (OD-DM-10)", "versions": null, "selectable": "codec", "status": "per provider" },
+    { "from": "0x0201", "to": "0x0201", "family": "encryption", "name": "none", "versions": [1], "selectable": null, "status": "M1" },
+    { "from": "0x0202", "to": "0x0202", "family": "encryption", "name": "aes-256-gcm", "versions": null, "selectable": "payload_suite", "status": "M1 when selected" },
+    { "from": "0x0203", "to": "0x0203", "family": "encryption", "name": "aes-256-gcm-seg-v1 (SEAM-24 backup segments; never a bucket payload suite)", "versions": null, "selectable": null, "status": "when backup encryption is selected" },
+    { "from": "0x0204", "to": "0x027F", "family": "encryption", "name": "reserved first-party suites", "versions": null, "selectable": null, "status": "reserved" },
+    { "from": "0x0280", "to": "0x02FF", "family": "encryption", "name": "admitted third-party suites (OD-DM-10)", "versions": null, "selectable": "payload_suite", "status": "per provider" },
+    { "from": "0x0301", "to": "0x0301", "family": "chunking", "name": "raw-framing", "versions": null, "selectable": null, "status": "M1" },
+    { "from": "0x0302", "to": "0x0302", "family": "chunking", "name": "fixed-size", "versions": null, "selectable": "chunking", "status": "M1 when selected" },
+    { "from": "0x0303", "to": "0x0303", "family": "chunking", "name": "content-defined", "versions": null, "selectable": null, "status": "reserved until measured" },
+    { "from": "0x0401", "to": "0x0401", "family": "payload-class", "name": "raw", "versions": null, "selectable": null, "status": "TR" },
+    { "from": "0x0402", "to": "0x0402", "family": "payload-class", "name": "compressed", "versions": null, "selectable": null, "status": "TR" },
+    { "from": "0x0403", "to": "0x0403", "family": "payload-class", "name": "encrypted", "versions": null, "selectable": null, "status": "TR" },
+    { "from": "0x0404", "to": "0x0404", "family": "payload-class", "name": "metadata", "versions": null, "selectable": null, "status": "TR" },
+    { "from": "0x0500", "to": "0x06FF", "family": "reserved", "name": "protection schemes (PF/IO), fingerprint algorithms (CP-009 private)", "versions": null, "selectable": null, "status": "reserved" }
+  ]
+}
