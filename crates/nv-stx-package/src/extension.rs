@@ -24,8 +24,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+pub mod manifest;
 
 use crate::manifest::{ArtifactKind, ExecutionClass};
 
@@ -60,7 +62,7 @@ pub const MAX_MESSAGE_BYTES: usize = 256;
 
 /// One package-local error declaration (SEAM-16 §3.4.2 `errors[]`; registered as a domain `0x7F` code at
 /// installation, which is not this crate's step).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginErrorDecl {
     /// `^[a-z][a-z0-9_.-]{1,63}$`, unique within the package.
@@ -393,7 +395,7 @@ pub const HOOK_CATALOGUE_V1_JSON: &str =
     include_str!("../../../schemas/records/ext-hook-catalogue.v1.json");
 
 /// A hook's declarable mode (`HookDeclaration.mode`, SEAM-16 0.9 §3.4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookMode {
     Sync,
@@ -414,7 +416,7 @@ pub enum HookClass {
 }
 
 /// `FailurePolicy` (SEAM-16 §3.10.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FailurePolicy {
     Deny,

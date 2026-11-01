@@ -1,8 +1,8 @@
 //! CT-EXT-82 (SEAM-16 0.9, golden-fixture, M0), the Rust half: every valid package-manifest fixture under
 //! `schemas/records/fixtures/ext/package-manifest/valid/` also passes this crate's existing V10 class consistency and
 //! V12 error declarations, and its hooks and failure modes agree with the typed hook catalogue. Schema validation of
-//! all fixtures (valid and invalid) is the independent half, in `tools/fixture-ref/ext_manifest_ref.py check`; this
-//! crate does not validate against the schema yet (step 3 wiring is the typed `ExtensionManifest` follow-up).
+//! all fixtures (valid and invalid) is the independent half, in `tools/fixture-ref/ext_manifest_ref.py check`; the
+//! typed `ExtensionManifest` against the same fixtures and the mutation corpus is `ct_ext_82_typed_manifest.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::path::PathBuf;
