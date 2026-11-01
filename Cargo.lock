@@ -1691,6 +1691,7 @@ dependencies = [
  "nv-stx-telemetry",
  "quinn",
  "rcgen",
+ "rustix",
  "rustls",
  "serde_json",
  "tokio",

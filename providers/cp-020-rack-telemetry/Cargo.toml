@@ -48,6 +48,9 @@ rcgen = { workspace = true }
 nv-stx-telemetry = { workspace = true }
 # JSON for the 1 Hz baseline prototype's snapshot, SSE payloads and report (examples only)
 serde_json = { workspace = true }
+# AF_UNIX seqpacket and SO_PEERCRED for the prototype's same-card legs (SEAM-18 §3.20; SEAM-12 0x00A0, 0x0015), the
+# same API nv-stx-transport's ipc-probe uses (examples only; the provider's product graph is unchanged)
+rustix = { workspace = true, features = ["net"] }
 
 [[example]]
 # WP-M0-14 task 1 smoke prototype: loopback QUIC + WebTransport on the pinned stack (test tooling, MASTER_PLAN §9.2.19)
@@ -60,9 +63,11 @@ name = "quic_path_probe"
 required-features = ["quic"]
 
 [[example]]
-# WP-M0-14 task 2 single-publisher prototype (P-20 cadence, P-21 scope, P-22 stale assignment; card loopback)
+# WP-M0-14 task 2 single-publisher prototype (P-20 cadence, P-21 scope, P-22 stale assignment; card loopback). Its
+# unit tests (same-card seqpacket legs) run with `cargo test --features quic --example rack_publisher_proto`.
 name = "rack_publisher_proto"
 required-features = ["quic"]
+test = true
 
 [[example]]
 # WP-M0-14 task 4 P-40 telemetry CPU/memory beside the platform baseline (std only; reads /proc; runs
