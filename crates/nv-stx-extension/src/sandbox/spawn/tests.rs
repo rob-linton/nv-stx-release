@@ -22,6 +22,7 @@ use crate::sandbox::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use crate::sandbox::{landlock, seccomp};
 
 mod allowlist;
+mod f82;
 
 static PKG: OnceLock<PathBuf> = OnceLock::new();
 static PKG_FILE: OnceLock<CString> = OnceLock::new();
