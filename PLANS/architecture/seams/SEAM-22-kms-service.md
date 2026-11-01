@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -390,6 +390,7 @@ review requirement for unaudited crates (MVP §10 L724)].
 | Kind | Name | Layout | Bytes |
 |---|---|---|---|
 | 0x0101 | EscrowContext | `"NXK1"` ‖ kind ‖ authority_id ‖ authority_epoch u32 ‖ secret_kind u16 (1 SEK, 2 NSK, 3 canary) ‖ tenant_id ‖ namespace_id (zero for SEK/canary) ‖ recovery_generation u64 ‖ secret_generation u64 (the `SekGeneration`, zero-extended, when secret_kind = 1; for secret_kind 2 and 3 the field is absent, encoded as eight zero bytes; presence is fixed by secret_kind, and 0 is never a `SekGeneration`) | 76 |
+| 0x0102 | ArrCommitContext (0.9) | `"NXK1"` ‖ kind ‖ authority_id ‖ authority_epoch u32 ‖ recovery_generation u64: the context of the unseal manifest's `arr_commitment` = `HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ ArrCommitContext)` (the "Commitments" construction above) | 34 |
 | 0x0201 | SealContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ hierarchy_id ‖ key_class u16 ‖ key_id ‖ key_version u64 ‖ recovery_generation u64 | 104 |
 | 0x0301 | KekWrapContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ security_domain_id (zero for namespace-wide purposes) ‖ purpose u16 ‖ kek_key_id ‖ kek_version u64 ‖ nrk_version u64 | 104 |
 | 0x0302 | WorkingKeyWrapContext | `"NXK1"` ‖ kind ‖ authority_id ‖ tenant_id ‖ namespace_id ‖ security_domain_id ‖ purpose u16 ‖ working_key_id ‖ working_version u64 ‖ kek_key_id ‖ kek_version u64 | 120 |
@@ -502,7 +503,7 @@ pub struct AuthorityRecord {                              // struct 0x2201, fami
     pub admitted_transport: BTreeSet<ProfileRef>,         // hybrid-kms, pqc-authenticated-kms, legacy-classical-only
     pub officers: OfficerPolicy,                          // n, k, recovery_generation
     pub sek_generation: SekGeneration,
-    pub min_software: ReleaseFloor,                       // refuse unseal on an older signed release
+    pub min_software: ReleaseFloor,                       // refuse unseal on an older signed release (§3.14 encoding)
     pub defaults: AuthorityPolicy,                        // §3.9 defaults, limits
     pub backup: KmsBackupPolicy,                          // §3.21
     pub ausk_public: Vec<PublicKeyInfo>,                  // pinned trust anchors for clients (SEAM-15 descriptor)
@@ -780,8 +781,8 @@ after the new leader's election (conservative). Records are removed 1 hour after
 
 [PROPOSED] (0.7) **Canonical encodings.** `LeaseProposal` (the `Command::IssueLease` payload) and `LeaseRecord` (the
 family 0x20 value) are DM-CBE/1 (SEAM-02 §3.16) as below; the bytes are the plaintext before SEK encryption
-(§3.12). Struct codes: `LeaseRecord` `0x2220` (§3.12); `LeaseProposal` `0x2280`, in a new block `0x2280-0x22FF`
-for replicated command payloads, so that the `0x22 ‖ family` convention of the state-store records stays free. The
+(§3.12). Struct codes: `LeaseRecord` `0x2220` (§3.12); `LeaseProposal` `0x2280`, in a new block `0x2280-0x229F`
+(0.9 narrows it from `0x2280-0x22FF`; `0x22A0-0x22BF` holds KMS documents, §3.14) for replicated command payloads, so that the `0x22 ‖ family` convention of the state-store records stays free. The
 embedded values below have no struct header and appear only inside these two structs; SEAM-15 §3.3 gives
 `KeyDomain`, `KeyOps`, `KeySelector`, `AuthorityStamp` and the `KeyPurpose`/`ReleaseMode`/`KmsClientRole` codes;
 SEAM-06 §3.15.4 gives `QualifiedNow` (48 B); `KeyRef v1` (`0x1501`) and `KeyTransportReport v1` (`0x1502`) keep their
@@ -1021,12 +1022,28 @@ pub struct UnsealManifest {                     // /var/lib/nv-stx/kms/unseal/ma
     pub authority_id: KeyAuthorityId, pub epoch: AuthorityEpoch,
     pub recovery_generation: RecoveryGeneration, pub threshold: u8, pub share_count: u8,
     pub officers: Vec<(OfficerId, PrincipalId, u8 /* share x */)>,
-    pub arr_commitment: [u8; 32],               // HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ authority ‖ epoch ‖ gen)
+    pub arr_commitment: [u8; 32],               // HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ ArrCommitContext 0x0102, §3.6)
     pub sek_escrows: Vec<EscrowRecord>, pub canary_escrow: EscrowRecord,
     pub min_software: ReleaseFloor, pub store_format: u16,
-    pub signature: Signature,                   // AuSK over the canonical bytes (checked after unseal)
+    pub signatures: Vec<RecordSignature>,       // AuSK over the signing input below (checked after unseal); 0.9: a list
 }
+pub struct ReleaseFloor { pub artifact_name: ArtifactName, pub security_version: u32 }   // SEAM-19 anti-rollback
+pub struct RecordSignature { pub sig_alg: SigAlg, pub signer_key_id: KeyId, pub signature: Vec<u8> } // SEAM-15 §3.18
 ```
+
+[PROPOSED] (0.9) **Canonical encodings.** `EscrowRecord` and `UnsealManifest` are DM-CBE/1 (SEAM-02 §3.16) as below;
+`EscrowRecord` keeps `0x2205` (§3.12 family 0x05), and `UnsealManifest` is `0x22A0`, in a new block `0x22A0-0x22BF`
+for KMS documents outside the state store (neither the `0x22 ‖ family` convention nor the `0x2280` command block).
+IDs are 16 bytes (`KeyAuthorityId`, `OfficerId`, `PrincipalId`, the AuSK `key_id`); embedded `EscrowRecord`s keep their
+own struct headers, as `KeyRef v1` does.
+
+| Value | Fields in order and rules |
+|---|---|
+| `EscrowRecord` 0x2205 v1 | `scope` (u16: `0x0001` Authority; `0x0002` Namespace ‖ `NamespaceScope` 32) ‖ `secret_kind` u16 (`0x0001` SEK, `0x0002` NSK, `0x0003` canary: the `EscrowContext` codes) ‖ `recovery_generation` u64 ‖ `secret_generation` (`Option<u32>`, `0x00` or `0x01` ‖ non-zero u32; any other tag is malformed) ‖ `wrapped` (40: `kms-kwp-ctx-v1` of a 32-byte secret) ‖ `commitment` (32). SEK ⇔ Authority and `Some`; canary ⇒ Authority and `None`; NSK ⇒ Namespace and `None` |
+| `UnsealManifest` 0x22A0 v1 | `authority_id` (16, non-zero) ‖ `epoch` u32 ‖ `recovery_generation` u64 ‖ `threshold` u8 ‖ `share_count` u8 ‖ `officers` (u32 count, then `officer_id` (16) ‖ `principal_id` (16) ‖ `share_x` u8) ‖ `arr_commitment` (32) ‖ `sek_escrows` (u32 count 1..=64, then `EscrowRecord`s) ‖ `canary_escrow` (`EscrowRecord`) ‖ `min_software` (`artifact_name`: u8 length ‖ bytes matching SEAM-19's `[a-z0-9-]{1,64}`; `security_version` u32, SEAM-19's anti-rollback counter for that name) ‖ `store_format` u16 (non-zero) ‖ `signatures` (u32 count 1..=2, then `sig_alg` u16 (SEAM-15 §3.18 `SigAlg`) ‖ `signer_key_id` (16, non-zero) ‖ `signature` (u16 length + bytes, non-empty)) |
+| Manifest rules | `1 ≤ threshold ≤ share_count ≤ 16` (the production floors `k ≥ 2`, `n ≥ 3` are checked at genesis and unseal, not at decode, because development uses `k = n = 1`); exactly `share_count` officers, strictly ascending by `share_x` in `1..=share_count`, with distinct non-zero IDs; every SEK escrow is SEK, Authority, at the manifest's `recovery_generation`, strictly ascending by `secret_generation`; the canary escrow is canary, Authority, same `recovery_generation`; each `sig_alg` at most once |
+| Signing input | `"nvstx-kms-unseal-manifest-v1"` ‖ the manifest bytes from the struct header up to, not including, the `signatures` count. Every signature covers the same input; the prefix separates it from every other AuSK use |
+| Refusal order | struct code, schema version (INV-KMS-34); truncated, trailing or malformed bytes; a count above its bound or above what the remaining bytes can hold (before any allocation); unknown enum codes (scope, secret kind, `SigAlg`); then the rules above. An encoder refuses every value a decoder would refuse |
 
 The manifest is non-secret: it holds only wrapped material and commitments, so a sealed member can run the ceremony
 without reading SEK-encrypted state. It lives on the KMS state device in a directory separate from the store files
@@ -1594,7 +1611,7 @@ until SEAM-19 §3.28's item-2 rules exist.
 | INV-KMS-28 | Transport class, authentication class, custody, algorithm conformance and hardware-evidence algorithms are reported as separate properties; `hybrid-kms` is never reported as PQ-authenticated | [ARCH] (MVP §10 L726-L728; §3 L280; §21 L1580) | CT-KMS-28 |
 | INV-KMS-29 | A member refuses to unseal on unknown store formats, on a binary below `min_software`, or on a store older than committed peer state | [ARCH] (MVP §4 L333; §18 L1321) | CT-KMS-29 |
 | INV-KMS-30 | Key IDs never appear as metric labels; keys, shares, PINs, tickets and KEM secrets never appear in any telemetry | [ARCH] (MVP §16 L1097) | CT-KMS-13 |
-| INV-KMS-31 | Every secret in KMS memory lives in the locked, non-dumpable arena, is bounded, and is zeroized on evict, seal, removal, process exit and before slot reuse | [ARCH] (MVP §10 L643, L738; CONF §5.4 L225) | CT-KMS-30 |
+| INV-KMS-31 | Every secret in KMS memory lives in the locked, non-dumpable arena, is bounded, and is zeroized on evict, seal, removal, process exit and before slot reuse (key state held inside the crypto library: SEAM-15 OD-KEY-23, open) | [ARCH] (MVP §10 L643, L738; CONF §5.4 L225) | CT-KMS-30 |
 | INV-KMS-32 | A restored authority has a higher epoch; its stamps and revocation sequence dominate every value issued before the loss | [PROPOSED] serving [ARCH] (MVP §18 L1321) | CT-KMS-33 |
 | INV-KMS-33 | A namespace-scoped restore or import never changes another namespace's domain, keys or leases and never revives a destroyed version | [ARCH] for other namespaces (MVP §14 L1011; MVP §18 L1297; COV §9 L228); [PROPOSED] no revival of destroyed versions | CT-KMS-34 |
 | INV-KMS-34 | Unknown required features, struct codes, schema versions, profiles or purposes are rejected before any key is issued | [ARCH] (MVP §4 L333; §18 L1325) | CT-KMS-35 |
@@ -1998,3 +2015,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.6 | 2 November 2026 | D35 contract PR (a), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.25 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. Until the operator decides D35.2, a generic host runs only the colocated development KMS (`kms-custody-colocated-dev`), with no production key release. The dedicated BF3/BF4 KMS card authority and custody text is the `bluefield` profile, with same-line markers on the header row, §1, the §2 `nv-stx-kms` row, the §3.2 dedicated-profile sentence and the `kms-custody-dedicated-dpu` row; its wording is otherwise unchanged. Generic production custody (for example the U3 TPM fit) is PR (b) and is recorded only as pending D35.2 (SEAM-13 OD-ID-26). No ID added. No BlueField rule is relaxed. No rule here is tagged D35 item 2 or 3; the generic host itself is not deployable until SEAM-19 §3.28's item-2 rules land |
 | 0.7 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` follow-on; with SEAM-15 0.6). Written as 0.6 and renumbered 0.7 at the rebase after #260 landed, as agreed with nv-stx. §3.10 "Canonical encodings": the DM-CBE/1 bytes of `LeaseProposal` (new struct code `0x2280` in a new `0x2280-0x22FF` block for replicated command payloads, added to `schemas/records/dm/struct-codes.v1.json`) and of `LeaseRecord` (`0x2220`, the §3.10 field order), with the embedded `SessionFacts`, `Recipient`, `PoolInfo`, `UnwrapItem` and `RewrapItem`, the `LeaseKind` and `LeaseState` variant codes, the ordered item sequence (count ≤ 64) and the decoder's refusal order; golden vectors from the independent reference `tools/fixture-ref/lease_cbe_ref.py`. `SessionFacts` in the entry does not carry `node_mode`/`development_epoch` (decided at HELLO). The `0x2220` field list is unchanged. No existing byte or ID changes; no INV, CT or OD added or renumbered |
 | 0.8 | 1 November 2026 | Lane nv-stx7 (the K1 follow-up of SEAM-18 OD-TEL-22, with SEAM-13 0.8 and SEAM-18 0.8; written as 0.7 and renumbered 0.8 at the rebase after #260). Each member's `svc` leaf (role `kms`) is widened from a `verifier.api` client only to that client use plus the K1 `audit-seal` signer (SEAM-13 §3.19.2), and it is still never presented on `kms.client` or `kms.peer`. This is reflected in the header, §3.5 and the §11 SEAM-13 row. The §3.23 Sealer row now names the key: the unsealed leader signs each K1 `AuditBatch` with its own `kms` leaf over SEAM-18 `seal_input`. With no valid leaf it seals unsigned (SEAM-18 §3.8) and never signs with another key. This replaces the "service identity key (algorithm SEAM-13, OD-TEL-14)" text that predated SEAM-18 0.5. No record, wire or ID change; no INV, CT or OD added or renumbered |
+| 0.9 | 2 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`kms-feasibility` slice 1b; written as 0.8 and renumbered 0.9 at the rebase after #260 landed, per the "whoever lands second renumbers" rule agreed with nv-stx). §3.14 "Canonical encodings": the DM-CBE/1 bytes of `EscrowRecord` `0x2205` (scope and secret-kind codes, the consistency rules) and of `UnsealManifest`, a new struct code `0x22A0` in a new block `0x22A0-0x22BF` for KMS documents outside the state store (a `schemas/records/dm/struct-codes.v1.json` row, SEAM-02 §3.16a registry class, no SEAM-02 version change). §3.10's command block narrows from `0x2280-0x22FF` to `0x2280-0x229F`; only `0x2280` was assigned, so no code moves. Also: the manifest rules, its signing input, and the refusal order. `ReleaseFloor` is defined as SEAM-19's anti-rollback pair `{artifact_name, security_version}`. `Signature` becomes a list of SEAM-15 §3.18 entries, because M2 adds ML-DSA-65 beside ECDSA P-384. §3.6: a new `NXK1` kind `0x0102 ArrCommitContext` (34 B) fixes the "authority ‖ epoch ‖ gen" widths of `arr_commitment`. INV-KMS-31 points to SEAM-15 OD-KEY-23 (open). Golden vectors come from the independent `tools/fixture-ref/escrow_manifest_ref.py`. No existing byte, wire field or ID changes; no INV, CT or OD added or renumbered |

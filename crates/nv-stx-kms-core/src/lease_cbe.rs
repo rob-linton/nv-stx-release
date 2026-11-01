@@ -29,7 +29,7 @@ use crate::policy::{
     RevocationSeq, RewrapItem, SessionFacts, UnwrapItem,
 };
 
-/// `LeaseProposal` v1 struct code (SEAM-22 §3.10, block `0x2280-0x22FF` for replicated command payloads).
+/// `LeaseProposal` v1 struct code (SEAM-22 §3.10, block `0x2280-0x229F` for replicated command payloads).
 pub const LEASE_PROPOSAL_STRUCT_CODE: u16 = 0x2280;
 /// `LeaseRecord` v1 struct code (SEAM-22 §3.12, family 0x20).
 pub const LEASE_RECORD_STRUCT_CODE: u16 = 0x2220;

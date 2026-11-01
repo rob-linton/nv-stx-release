@@ -9,6 +9,7 @@
     { "from": "0x1502", "to": "0x1502", "owner_seam": 15, "struct": "KeyTransportReport v1 (SEAM-15 §3.19)", "status": "assigned" },
     { "from": "0x2201", "to": "0x2260", "owner_seam": 22, "struct": "KMS state-store records (SEAM-22 §3.4; for example AuthorityRecord 0x2201, NamespaceKeyDomainRecord 0x2210, KeyLineageRecord 0x2213, KeyVersionRecord 0x2214)", "status": "conforming as written" },
     { "from": "0x2262", "to": "0x2262", "owner_seam": 22, "struct": "AuditBatchRecord, the family 0x62 value (SEAM-22 §3.12; recorded here as an existing SEAM-22 assignment, outside the 0x2201-0x2260 block)", "status": "assigned" },
-    { "from": "0x2280", "to": "0x2280", "owner_seam": 22, "struct": "LeaseProposal v1, the IssueLease command payload (SEAM-22 §3.10 Canonical encodings; block 0x2280-0x22FF for replicated command payloads)", "status": "assigned" }
+    { "from": "0x2280", "to": "0x2280", "owner_seam": 22, "struct": "LeaseProposal v1, the IssueLease command payload (SEAM-22 §3.10 Canonical encodings; block 0x2280-0x229F for replicated command payloads, narrowed from 0x2280-0x22FF in SEAM-22 0.9)", "status": "assigned" },
+    { "from": "0x22A0", "to": "0x22A0", "owner_seam": 22, "struct": "UnsealManifest v1, the non-secret unseal manifest (SEAM-22 §3.14 Canonical encodings, 0.9; block 0x22A0-0x22BF for KMS documents outside the state store)", "status": "assigned" }
   ]
 }

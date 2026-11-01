@@ -55,6 +55,8 @@ impl fmt::Debug for Id16 {
 pub enum NxkKind {
     /// 0x0101 EscrowContext.
     Escrow = 0x0101,
+    /// 0x0102 ArrCommitContext (SEAM-22 0.9): the context of the unseal manifest's `arr_commitment`.
+    ArrCommit = 0x0102,
     /// 0x0201 SealContext.
     Seal = 0x0201,
     /// 0x0301 KekWrapContext.
@@ -156,6 +158,33 @@ impl NxkContext for EscrowContext {
         v.extend_from_slice(&namespace.0);
         v.extend_from_slice(&self.recovery_generation.to_be_bytes());
         v.extend_from_slice(&secret_generation.to_be_bytes());
+        v
+    }
+}
+
+/// 0x0102 ArrCommitContext (34 B, SEAM-22 0.9): `"NXK1"` ‖ kind ‖ authority_id ‖ authority_epoch u32 ‖
+/// recovery_generation u64. The unseal manifest's `arr_commitment` is [`commitment`]`(ARR, ctx)`, i.e.
+/// `HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ ArrCommitContext)` (SEAM-22 §3.6, §3.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrCommitContext {
+    /// The authority.
+    pub authority_id: Id16,
+    /// `AuthorityEpoch`.
+    pub authority_epoch: u32,
+    /// `RecoveryGeneration` of the ARR this commitment covers.
+    pub recovery_generation: u64,
+}
+
+impl NxkContext for ArrCommitContext {
+    const KIND: NxkKind = NxkKind::ArrCommit;
+    const LEN: usize = 34;
+
+    fn encode(&self) -> Vec<u8> {
+        // SEAM-22 INV-KMS-41: ARR's commitment is bound to its authority, epoch and recovery generation.
+        let mut v = header(Self::KIND, Self::LEN);
+        v.extend_from_slice(&self.authority_id.0);
+        v.extend_from_slice(&self.authority_epoch.to_be_bytes());
+        v.extend_from_slice(&self.recovery_generation.to_be_bytes());
         v
     }
 }
