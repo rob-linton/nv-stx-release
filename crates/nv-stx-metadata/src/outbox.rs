@@ -213,6 +213,44 @@ pub fn start(from: &Frontier, floor: &Frontier, heads: &Frontier, overflow: bool
     if behind || ahead { reset } else { Start::Read }
 }
 
+/// What the nv-stx-lb consumer does with one delivery (§3.12 "Gaps" and "Reset").
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConsumerAction {
+    /// Apply the batch's events, then stand at `reached`.
+    Advance(Frontier),
+    /// Drop the namespace's hints **and** limit terms, re-read limits through `LookupLimits` before enforcing any
+    /// limit term again, then resubscribe from `from`.
+    DropAndResubscribe { from: Frontier },
+}
+
+impl ConsumerAction {
+    /// True when the namespace's hints and limit terms are dropped and no limit term may be enforced until a fresh
+    /// `LookupLimits` answer arrives.
+    pub fn drops_hints_and_limit_terms(&self) -> bool {
+        matches!(self, ConsumerAction::DropAndResubscribe { .. })
+    }
+}
+
+/// Consumer side: the action for one delivery at position `prev`. A consistent batch advances. A gap resubscribes from
+/// `prev`, where the adapter streams or resets. A `ResetRequired` resubscribes from `resume_from`. Both drop hints
+/// and limit terms first, because a skipped `limits.changed` must never leave stale shares in force.
+pub fn on_delivery(prev: &Frontier, delivery: &InvalidationDelivery) -> ConsumerAction {
+    match delivery {
+        InvalidationDelivery::Batch {
+            from,
+            events,
+            reached,
+        } => match check_batch(prev, from, events, reached) {
+            Ok(next) => ConsumerAction::Advance(next),
+            Err(_) => ConsumerAction::DropAndResubscribe { from: prev.clone() },
+        },
+        // SEAM-03 INV-MD-31: history was skipped, so limit terms are as unknown as after a gap (owner ruling, #220)
+        InvalidationDelivery::ResetRequired { resume_from } => ConsumerAction::DropAndResubscribe {
+            from: resume_from.clone(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

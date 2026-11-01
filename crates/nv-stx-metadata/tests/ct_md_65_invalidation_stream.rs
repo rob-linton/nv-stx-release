@@ -10,7 +10,8 @@
 )]
 
 use nv_stx_metadata::outbox::{
-    EventClass, Frontier, InvalidationEvent, MAX_EVENT_DATA, Start, check_batch, start,
+    ConsumerAction, EventClass, Frontier, InvalidationDelivery, InvalidationEvent, MAX_EVENT_DATA,
+    Start, check_batch, on_delivery, start,
 };
 
 fn f(orders: &[u64]) -> Frontier {
@@ -187,4 +188,42 @@ fn ct_md_65_subscription_start_reads_or_resets_to_the_heads() {
         start(&Frontier::new(1).unwrap(), &floor, &heads, false),
         reset
     );
+}
+
+/// The consumer's action (owner ruling on #220). A consistent batch advances and keeps hints and limit terms. A gap
+/// and a `ResetRequired` both drop hints and limit terms, so no limit term is enforced until `LookupLimits` is re-read.
+/// The reset resubscribes from `resume_from`, the gap from the last good position.
+#[test]
+fn ct_md_65_reset_drops_limit_terms_like_a_gap_and_a_consistent_batch_advances() {
+    let prev = f(&[3, 0, 7]);
+    let reached = f(&[12, 0, 8]);
+    // PRESERVE: a consistent batch carrying a limits.changed event advances; nothing is dropped
+    let ok = InvalidationDelivery::Batch {
+        from: prev.clone(),
+        events: vec![ev(2, 8, EventClass::LimitsChanged)],
+        reached: reached.clone(),
+    };
+    let a = on_delivery(&prev, &ok);
+    assert_eq!(a, ConsumerAction::Advance(reached.clone()));
+    assert!(!a.drops_hints_and_limit_terms());
+    // DENY 1: a gap drops hints and limit terms and resubscribes from the last good position
+    let gap = InvalidationDelivery::Batch {
+        from: f(&[5, 0, 7]),
+        events: vec![ev(0, 6, EventClass::RoutingInvalidate)],
+        reached: reached.clone(),
+    };
+    let g = on_delivery(&prev, &gap);
+    assert_eq!(g, ConsumerAction::DropAndResubscribe { from: prev.clone() });
+    assert!(g.drops_hints_and_limit_terms());
+    // DENY 2: ResetRequired never just jumps to resume_from with the old limit terms in force; it drops them as for
+    // a gap and resubscribes from resume_from
+    let heads = f(&[40, 3, 9]);
+    let r = on_delivery(
+        &prev,
+        &InvalidationDelivery::ResetRequired {
+            resume_from: heads.clone(),
+        },
+    );
+    assert_eq!(r, ConsumerAction::DropAndResubscribe { from: heads });
+    assert!(r.drops_hints_and_limit_terms());
 }

@@ -1210,7 +1210,7 @@ Frontier v1 and stream consistency [PROPOSED] (0.3):
   - `from[p]` below partition `p`'s retained floor;
   - `from[p]` above head `p`;
   - a `P` that differs from the namespace's.
-  `resume_from` is the partition heads at the read timestamp. The reset LB skips history, which is safe because hints are only an optimization (§3.16).
+  `resume_from` is the partition heads at the read timestamp. On `ResetRequired`, the nv-stx-lb consumer acts exactly as for a gap: it drops the namespace's hints **and limit terms**. It re-reads limits through `LookupLimits` before it enforces any limit term again (a skipped `limits.changed` must never leave stale shares in force, SEAM-21 §3.11), and then resumes from `resume_from`. Skipping history is safe for hints because they are only an optimization (§3.16); it is safe for limits only because of that re-read.
 - **Event classes on the LB stream.** `InvalidationEvent.class` is an `EventClass` of the §3.6.6 registry, and the stream carries only `routing.invalidate` and `limits.changed`. An event of any other class in a batch makes the batch inconsistent. Its `data` is at most 16 KiB.
 - **Code.** `nv-stx-metadata::outbox`: `Frontier`, `EventClass`, `check_batch` on the consumer side and `start` on the adapter side. CT-MD-65's unit half is `tests/ct_md_65_invalidation_stream.rs`.
 
@@ -2121,6 +2121,6 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.3 | 1 November 2026 | WP-M0-11 task 7 (off-card slice, invalidation stream), by lane nv-stx5; [PROPOSED]. §3.12 gains "Frontier v1 and stream consistency":
   - a Frontier is `P` plus the last `commit_order` read per partition; `next_order` starts at 1, so 0 means nothing read;
   - a batch is consistent when `from` equals the previous `reached` with the same `P`, `reached ≥ from`, and every event lies in `(from, reached]` with orders strictly increasing per partition; filtered skips are never gaps, and anything else is a gap (INV-MD-31);
-  - the adapter answers `ResetRequired { resume_from = heads }` on overflow, on a `from` behind the retained floor or ahead of the head, or on a `P` mismatch;
+  - the adapter answers `ResetRequired { resume_from = heads }` on overflow, on a `from` behind the retained floor or ahead of the head, or on a `P` mismatch; on a reset, as on a gap, the LB drops the namespace's hints and limit terms and re-reads limits through `LookupLimits` before enforcing (owner ruling on #220);
   - the LB stream carries only the `routing.invalidate` and `limits.changed` classes, with `data` of at most 16 KiB.
   Implemented in `nv-stx-metadata::outbox` (`Frontier`, the §3.6.6 `EventClass` registry, `check_batch`, `start`); CT-MD-65's unit half (invalidation stream) is covered. No family tag, key byte, error code or ID is added or renumbered |
