@@ -2,11 +2,16 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements
 //! the seams in `seams-consumed`). Implemented so far: `pack --dist`, which packs one `cargo xtask dist` output
-//! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14). It never signs, never uses the
-//! network and never reads a key. The other verbs arrive with WP-D1-06.
+//! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14), and `pack --debug-tool`, which packs
+//! one `offcard_build.py debug-tool` output (GDB `gdbserver`) as a development-only `debug-tool` `.nvx` (WP-D1-05
+//! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. The other verbs arrive with
+//! WP-D1-06.
 #![forbid(unsafe_code)]
 
-use nv_stx_package::assemble::{DevPackOptions, DistInputs, dev_package_from_dist};
+use nv_stx_package::assemble::{
+    DEBUG_TOOL_NAME, DebugToolInputs, DebugToolOptions, DevPackOptions, DevPackage, DistInputs,
+    dev_package_from_debug_tool, dev_package_from_dist,
+};
 use nv_stx_package::{
     AdmissionMode, ArtifactWriter, PlatformFacts, VerificationPolicy, WriterFile, verify_slice,
 };
@@ -17,7 +22,9 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class> \
 --kernel-min <major.minor> --memory-bytes <n> --cpu-milli <n> [--entry-kind tool|service|worker] \
-[--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]";
+[--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
+nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-min <major.minor> \
+--memory-bytes <n> --cpu-milli <n> [--security-version <n>] [--out <file.nvx>] [--force]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -152,6 +159,114 @@ fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
     }
 }
 
+/// Parsed `pack --debug-tool` arguments (WP-D1-05 task 5, SEAM-19 0.11). Kind, class, entry kind, licence and
+/// `development_only` are fixed by the §3.14 `debug-tool` content rule, so their flags are refused here.
+#[derive(Debug, PartialEq, Eq)]
+struct DebugToolArgs {
+    dir: PathBuf,
+    out: Option<PathBuf>,
+    force: bool,
+    kernel_min: String,
+    memory_bytes: u64,
+    cpu_milli: u64,
+    security_version: u32,
+}
+
+/// One `pack` invocation: a `cargo xtask dist` output, or an `offcard_build.py debug-tool` output.
+#[derive(Debug, PartialEq, Eq)]
+enum PackCmd {
+    Dist(PackArgs),
+    DebugTool(DebugToolArgs),
+}
+
+/// `pack --debug-tool <dir>` parsing; `--dist` and every flag the content rule fixes are unknown here.
+fn parse_debug_tool(args: &[String]) -> Result<DebugToolArgs, String> {
+    let mut m: BTreeMap<&str, String> = BTreeMap::new();
+    let mut force = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--force" => force = true,
+            flag @ ("--debug-tool" | "--kernel-min" | "--memory-bytes" | "--cpu-milli"
+            | "--security-version" | "--out") => {
+                let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+                if m.insert(flag, v.clone()).is_some() {
+                    return Err(format!("{flag} given twice"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?} for --debug-tool (kind, class, entry kind, licence and \
+                     development_only are fixed by the debug-tool content rule)"
+                ));
+            }
+        }
+    }
+    let req = |k: &str| m.get(k).cloned().ok_or_else(|| format!("{k} is required"));
+    let num = |k: &str| -> Result<u64, String> {
+        req(k)?
+            .parse::<u64>()
+            .map_err(|_| format!("{k} must be a non-negative integer"))
+    };
+    let kernel_min = req("--kernel-min")?;
+    if !kernel_ok(&kernel_min) {
+        return Err("--kernel-min must be major.minor, e.g. 6.8".into());
+    }
+    let security_version = match m.get("--security-version") {
+        Some(s) => s
+            .parse::<u32>()
+            .map_err(|_| "--security-version must be a u32".to_string())?,
+        None => 0,
+    };
+    Ok(DebugToolArgs {
+        dir: PathBuf::from(req("--debug-tool")?),
+        out: m.get("--out").map(PathBuf::from),
+        force,
+        kernel_min,
+        memory_bytes: num("--memory-bytes")?,
+        cpu_milli: num("--cpu-milli")?,
+        security_version,
+    })
+}
+
+/// `pack` parsing: `--debug-tool` selects the debug-tool form, otherwise the `--dist` form.
+fn parse_cmd(args: &[String]) -> Result<PackCmd, String> {
+    if args.iter().any(|a| a == "--debug-tool") {
+        parse_debug_tool(args).map(PackCmd::DebugTool)
+    } else {
+        parse_pack(args).map(PackCmd::Dist)
+    }
+}
+
+/// Packs and self-verifies one `offcard_build.py debug-tool` output: `<dir>/out/gdbserver`, `<dir>/build-note.json`
+/// and `<dir>/recipe.json` (the recipe bytes the builder used, read from git at `recipe_revision`).
+fn pack_debug_tool(a: &DebugToolArgs) -> Result<(PathBuf, serde_json::Value), String> {
+    let (binary, note, recipe) = (
+        read(&a.dir.join("out"), DEBUG_TOOL_NAME)?,
+        read(&a.dir, "build-note.json")?,
+        read(&a.dir, "recipe.json")?,
+    );
+    let pkg = dev_package_from_debug_tool(
+        &DebugToolInputs {
+            binary: &binary,
+            build_note: &note,
+            recipe: &recipe,
+        },
+        &DebugToolOptions {
+            kernel_min: a.kernel_min.clone(),
+            memory_bytes: a.memory_bytes,
+            cpu_milli: a.cpu_milli,
+            security_version: a.security_version,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| a.dir.join(format!("{DEBUG_TOOL_NAME}.nvx")));
+    write_package(pkg, out, a.force)
+}
+
 /// Packs and self-verifies; returns (output path, summary JSON). Exit code 1 on any refusal.
 fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
     let artifact = a
@@ -174,6 +289,19 @@ fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
         unsafe_inventory: &inventory,
     };
     let pkg = dev_package_from_dist(&inputs, &a.opts.to_options()).map_err(|e| e.to_string())?;
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| a.dist.with_file_name(format!("{artifact}.nvx")));
+    write_package(pkg, out, a.force)
+}
+
+/// Writes an assembled package after it passes the development-mode self-verify; returns (path, summary).
+fn write_package(
+    pkg: DevPackage,
+    out: PathBuf,
+    force: bool,
+) -> Result<(PathBuf, serde_json::Value), String> {
     let files: Vec<WriterFile<'_>> = pkg
         .files
         .iter()
@@ -204,11 +332,7 @@ fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
     let verified = verify_slice(&bytes, &policy)
         .map_err(|e| format!("self-verify refused the package: {e}"))?;
     let m = writer.manifest();
-    let out = a
-        .out
-        .clone()
-        .unwrap_or_else(|| a.dist.with_file_name(format!("{artifact}.nvx")));
-    if out.exists() && !a.force {
+    if out.exists() && !force {
         return Err(format!(
             "{} exists (pass --force to replace it)",
             out.display()
@@ -237,12 +361,15 @@ fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
-        Some((verb, rest)) if verb == "pack" => match parse_pack(rest) {
+        Some((verb, rest)) if verb == "pack" => match parse_cmd(rest) {
             Err(e) => {
                 eprintln!("nv-stx-plugin: {e}\n{USAGE}");
                 ExitCode::from(2)
             }
-            Ok(a) => match pack(&a) {
+            Ok(cmd) => match match &cmd {
+                PackCmd::Dist(a) => pack(a),
+                PackCmd::DebugTool(a) => pack_debug_tool(a),
+            } {
                 Ok((_, summary)) => {
                     println!(
                         "{}",
@@ -349,5 +476,49 @@ mod tests {
         let mut a = v(OK);
         a.pop();
         assert!(parse_pack(&a).unwrap_err().contains("--cpu-milli"));
+    }
+
+    const DBG: &[&str] = &[
+        "--debug-tool",
+        "/s/debug-tools/b1",
+        "--kernel-min",
+        "6.8",
+        "--memory-bytes",
+        "67108864",
+        "--cpu-milli",
+        "500",
+    ];
+
+    #[test]
+    fn debug_tool_form_parses_and_fixes_what_the_content_rule_fixes() {
+        let PackCmd::DebugTool(a) = parse_cmd(&v(DBG)).unwrap() else {
+            panic!("--debug-tool selects the debug-tool form");
+        };
+        assert_eq!(a.dir, PathBuf::from("/s/debug-tools/b1"));
+        assert_eq!(
+            (a.security_version, a.force, a.out.is_none()),
+            (0, false, true)
+        );
+        // the --dist form is unchanged
+        assert!(matches!(parse_cmd(&v(OK)).unwrap(), PackCmd::Dist(_)));
+        // refused: with --dist, with a flag the content rule fixes, or without a required flag
+        for extra in [
+            &["--dist", "/d/x"][..],
+            &["--kind", "core"],
+            &["--class", "core"],
+            &["--entry-kind", "service"],
+            &["--license", "MIT"],
+            &["--development-only"],
+        ] {
+            let mut a = v(DBG);
+            a.extend(v(extra));
+            assert!(parse_cmd(&a).is_err(), "{extra:?}");
+        }
+        for drop in ["--kernel-min", "--memory-bytes", "--cpu-milli"] {
+            let i = DBG.iter().position(|x| *x == drop).unwrap();
+            let mut a = v(DBG);
+            a.drain(i..i + 2);
+            assert!(parse_cmd(&a).unwrap_err().contains(drop), "{drop}");
+        }
     }
 }

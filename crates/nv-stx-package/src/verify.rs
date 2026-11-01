@@ -1013,6 +1013,13 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     // ---- step 14
+    // SEAM-19 INV-DEP-57: a debug-tool is development-only in both modes, whatever the trust policy allows (0.11)
+    if m.artifact_kind == ArtifactKind::DebugTool && !m.development_only {
+        return reject(
+            DepCode::DevOnlyArtifact,
+            "a debug-tool artifact must be development_only",
+        );
+    }
     if prod && m.development_only {
         return reject(DepCode::DevOnlyArtifact, "development_only artifact");
     }

@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-19"
-x-nv-stx-seam-version = "0.10"
+x-nv-stx-seam-version = "0.11"
 
 # SEAM-19 deployment-runtime codes, domain 0x13 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
@@ -204,7 +204,7 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "dep.dev_only_artifact"
-message        = "A development-only artifact is refused in production."
+message        = "A development-only artifact is refused in production, and a debug-tool artifact must be development-only."
 status         = "active"
 since          = "0.4"
 source         = "(ADMIN §9.5 L344); SEAM-19 §6, §3.15 step 14; SEAM-20 §3.6"

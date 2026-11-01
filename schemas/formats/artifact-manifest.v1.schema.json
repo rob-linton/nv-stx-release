@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/formats/artifact-manifest.v1.schema.json",
   "title": "nv-stx artifact manifest v1, core (SEAM-19 §3.14)",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.10",
+  "x-nv-stx-seam-version": "0.11",
   "description": "The `manifest.json` entry of an `.nvx` v1 container. Stored as its RFC 8785 (JCS) canonical bytes; artifact_digest = \"sha256:\" + lowercase hex SHA-256 of those bytes. I-JSON profile: integers 0..2^53-1, no floats, no null, no duplicate keys, at most 1 MiB. Unknown top-level fields are rejected; new optional data travels as `extensions` entries (critical entries an older verifier does not know are rejected). The `extension` object and the schema of `privileges` belong to SEAM-16 (schemas/records/ext-package-manifest.v1.schema.json) and are validated there.",
   "type": "object",
   "additionalProperties": false,
@@ -125,9 +125,9 @@
       "required": ["source_revision", "source_tree_sha256", "lockfile_sha256", "records"],
       "description": "Projection of the SEAM-01 §3.16 build records. Every entrypoint built from first-party Rust has exactly one record; each record file is listed in `files` and must agree with this projection and with the entrypoint's bytes (SEAM-19 §3.15 build-record binding, INV-DEP-51).",
       "properties": {
-        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-        "source_tree_sha256": {"$ref": "#/$defs/sha256"},
-        "lockfile_sha256": {"$ref": "#/$defs/sha256"},
+        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "git commit of the source tree; for artifact_kind debug-tool with records = [] (SEAM-19 0.11 §3.14), an nv-stx commit on main holding the build recipe"},
+        "source_tree_sha256": {"$ref": "#/$defs/sha256", "description": "SEAM-01 source.tree_sha256; for artifact_kind debug-tool with records = [], the SHA-256 of the pinned upstream source archive the builder checked"},
+        "lockfile_sha256": {"$ref": "#/$defs/sha256", "description": "SHA-256 of Cargo.lock; for artifact_kind debug-tool with records = [], the SHA-256 of the build recipe's bytes at source_revision"},
         "toolchain_rustc": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "full `rustc -vV` output; required when `records` is non-empty"},
         "records": {
           "type": "array", "maxItems": 64,

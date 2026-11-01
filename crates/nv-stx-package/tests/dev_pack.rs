@@ -248,3 +248,70 @@ fn target_checks_bite_against_real_facts() {
     let pf = fsp01();
     assert!(verify_slice(&nvx, &dev(&pf, digest)).is_err());
 }
+
+/// WP-D1-05 task 5 (SEAM-19 0.11, CT-DEP-70): a `debug-tool` from an `offcard_build.py debug-tool` output packs with
+/// `records = []` and the mapped `build` strings, and the verifier accepts it in development on fsp01 facts.
+#[test]
+fn debug_tool_build_note_packs_and_verifies_in_development() {
+    use nv_stx_package::assemble::{
+        DEBUG_NOTE_PATH, DEBUG_NOTE_SCHEMA, DEBUG_RECIPE_PATH, DebugToolInputs, DebugToolOptions,
+        dev_package_from_debug_tool,
+    };
+    let hex = |b: &[u8]| nv_stx_package::digest::hex(&sha256(b));
+    let bin = elf();
+    let recipe = serde_json::to_vec(&json!({
+        "schema": "nv-stx.pdk.debug-tool-recipe.v0", "name": "gdbserver", "artifact_kind": "debug-tool",
+        "upstream": {"version": "18.1", "sha256": "cd".repeat(32),
+                     "tarball_url": "https://ftp.gnu.org/gnu/gdb/gdb-18.1.tar.xz"}
+    }))
+    .unwrap();
+    let note = serde_json::to_vec(&json!({
+        "schema": DEBUG_NOTE_SCHEMA, "build_id": "b1", "recipe": "gdbserver", "recipe_revision": REV,
+        "recipe_sha256": hex(&recipe), "upstream": {"version": "18.1", "sha256": "cd".repeat(32)},
+        "artifact_kind": "debug-tool", "development_only": true,
+        "builder": {"kind": "native-aarch64", "image": "test", "instance_id": "i-0"},
+        "facts": {"sha256": hex(&bin), "glibc": ["GLIBC_2.17", "GLIBC_2.34"]},
+        "qualification": {"pass": true}, "problems": []
+    }))
+    .unwrap();
+    let p = dev_package_from_debug_tool(
+        &DebugToolInputs {
+            binary: &bin,
+            build_note: &note,
+            recipe: &recipe,
+        },
+        &DebugToolOptions {
+            kernel_min: "6.8".into(),
+            memory_bytes: 64 << 20,
+            cpu_milli: 500,
+            security_version: 0,
+        },
+    )
+    .unwrap();
+    let files: Vec<WriterFile<'_>> = p
+        .files
+        .iter()
+        .map(|(path, mode, b)| WriterFile {
+            path: path.clone(),
+            mode: *mode,
+            source: b,
+        })
+        .collect();
+    let w = ArtifactWriter::new(p.manifest, files).unwrap();
+    let mut nvx = Vec::new();
+    w.write_to(&mut nvx, &[]).unwrap();
+    let pf = fsp01();
+    let v = verify_slice(&nvx, &dev(&pf, w.artifact_digest())).unwrap();
+    let m = &v.manifest;
+    assert_eq!(m.name, "gdbserver");
+    assert!(m.development_only && m.build.records.is_empty());
+    // the mapping is checkable from the artifact's own bytes: the packed recipe's digest is lockfile_sha256
+    assert_eq!(m.build.lockfile_sha256, hex(&recipe));
+    assert_eq!(m.build.source_tree_sha256, "cd".repeat(32));
+    assert!(
+        m.files
+            .iter()
+            .any(|f| f.path == DEBUG_RECIPE_PATH && f.sha256 == hex(&recipe))
+    );
+    assert!(m.files.iter().any(|f| f.path == DEBUG_NOTE_PATH));
+}
