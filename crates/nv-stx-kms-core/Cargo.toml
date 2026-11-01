@@ -20,6 +20,12 @@ tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "
 # locked, non-dumpable secret arena (module secret_memory; SEAM-22 INV-KMS-31): mmap/mlock/madvise, page size, rlimit
 rustix    = { workspace = true, features = ["mm", "param", "process"] }
 
+# WP-M0-16 test tooling (D17; SEAM-01 INV-WS-50: built off card with `xtask dist --example`, never packaged).
+# `test = true` so `cargo test -p nv-stx-kms-core` and `cargo test --workspace` (xtask ci, the build train) run it.
+[[example]]
+name = "kms-feasibility"
+test = true
+
 [lints]
 workspace = true
 
