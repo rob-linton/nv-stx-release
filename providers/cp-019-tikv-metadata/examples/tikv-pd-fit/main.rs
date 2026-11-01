@@ -538,11 +538,24 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), Strin
         ));
         return Ok(());
     }
+    let tls_path = PathBuf::from(format!("{root}/nv-stx-meta/tls"));
+    if tls_path.exists() {
+        // a key directory this run did not create (an earlier run was killed): a precondition, never reused or
+        // removed by this run, and never scored as a product failure
+        emit(&no_data_in(
+            "tls",
+            &format!(
+                "precondition: {} exists from an earlier run",
+                tls_path.display()
+            ),
+        ));
+        return Ok(());
+    }
     let run_tag = format!("tls-{}", std::process::id());
     let pki = pki::RunPki::generate(&run_tag)?;
     std::fs::create_dir_all(format!("{root}/nv-stx-meta")).map_err(|e| format!("{root}: {e}"))?;
     // declared before the children, so it drops after them: the processes stop before their keys go
-    let tls_dir = pki::TlsDir::create(Path::new(&format!("{root}/nv-stx-meta/tls")))?;
+    let tls_dir = pki::TlsDir::create(&tls_path)?;
     let files = tls_dir.write(&pki)?;
     let mut c = config::FitConfig::starting(root);
     c.tls = Some(files.clone());
@@ -784,6 +797,47 @@ mod tests {
             Mode::Card,
         );
         assert_eq!(r, Ok(()));
+    }
+
+    /// The `tls` preconditions are NO DATA (exit 0), never an error: a data root that is not writable, and a key
+    /// directory left by an earlier run, which this run neither reuses nor removes.
+    #[test]
+    fn tls_preconditions_are_no_data_and_a_leftover_key_dir_is_left_alone() {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return; // a card host: off-card mode is refused there
+        }
+        let base = std::env::temp_dir().join(format!("tikv-pd-tls-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let leftover = base.join("nv-stx-meta/tls");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("marker"), b"x").unwrap();
+        // harness: the earlier preconditions hold here, so the run reaches the key-directory check (not vacuous)
+        assert!(
+            foreign_running().is_none(),
+            "harness: a TiKV/PD process or listener on this host"
+        );
+        assert!(
+            preflight(base.to_str().unwrap(), "/dev/x", Mode::Offcard).is_ok(),
+            "harness: preflight of the temp root"
+        );
+        let r = cmd_tls(
+            Path::new("/nonexistent-bin"),
+            base.to_str().unwrap(),
+            "/dev/x",
+            Mode::Offcard,
+        );
+        assert_eq!(r, Ok(()));
+        assert!(leftover.join("marker").exists(), "never removed or reused");
+        assert_eq!(
+            cmd_tls(
+                Path::new("/nonexistent-bin"),
+                base.join("missing").to_str().unwrap(),
+                "/dev/x",
+                Mode::Offcard
+            ),
+            Ok(())
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Window 3 both halves: a data root that is missing or not writable fails the preflight (so `cmd_fit` reports
