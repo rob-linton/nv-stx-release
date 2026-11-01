@@ -9,6 +9,7 @@
 //! report as a `/proc/self/fd/N` object, the path `ShimHandle::open` uses. Locked memory and device descriptors have
 //! no live positive here (an `mlock` needs `unsafe` outside the allowlist, and these hosts have no RDMA device); the
 //! testkit's sample tests cover their positives.
+#![cfg(target_os = "linux")] // /proc and glibc LD_DEBUG; other workstation targets build nothing here
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::path::{Path, PathBuf};
@@ -27,8 +28,9 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Installs a 0755 copy of the built shim, the way packaging would, and loads it in development mode.
-fn load_shim() -> Arc<ShimLibrary> {
+/// Installs a 0755 copy of the built shim, the way packaging would, and loads it in development mode. Returns the
+/// library and the copy's directory, which the caller removes when done (the mapping outlives the file).
+fn load_shim() -> (Arc<ShimLibrary>, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let built =
         PathBuf::from(std::env::var("NVSTX_SHIM_LIB").expect("NVSTX_SHIM_LIB unset: NO DATA"));
@@ -47,16 +49,18 @@ fn load_shim() -> Arc<ShimLibrary> {
         signature: SignatureState::UnsignedDevelopment,
         vendor_pins_digest: pins,
     };
-    ShimLibrary::load(&a, NodeMode::Development).expect("development load of the null build")
+    let lib =
+        ShimLibrary::load(&a, NodeMode::Development).expect("development load of the null build");
+    (lib, dir)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs NVSTX_SHIM_LIB; run with -- --ignored (D35 CT-FFI-11 positive control)"]
 fn ct_ffi_11_shim_load_is_detected() {
     if std::env::var_os(CHILD_ENV).is_some() {
         // Child: load and exit; the parent reads the loader's report of this process.
-        let _lib = load_shim();
+        let (_lib, dir) = load_shim();
+        std::fs::remove_dir_all(dir).expect("remove the child's copy");
         return;
     }
     // (i) Before the load, the in-process check is clean of the shim (and the read is healthy).
@@ -70,7 +74,7 @@ fn ct_ffi_11_shim_load_is_detected() {
         "the shim was mapped before any load: {before:?}"
     );
     // (ii) After the load, the same check reports it: the clean results elsewhere are not vacuous.
-    let _lib = load_shim();
+    let (_lib, dir) = load_shim();
     let after = observe_self().unwrap();
     assert!(
         after
@@ -106,4 +110,5 @@ fn ct_ffi_11_shim_load_is_detected() {
             .any(|o| o.dynamic && o.file.starts_with("/proc/self/fd/")),
         "the artifact check missed the child's shim load: {native:?}"
     );
+    std::fs::remove_dir_all(dir).expect("remove the parent's copy");
 }

@@ -2,13 +2,13 @@
 //! glibc's `LD_DEBUG=files`, loads no shim, vendor or RDMA library and `dlopen`s no admitted artifact, with or without
 //! CP-015 built in. When `NVSTX_SHIM_LIB` names a built shim, its directory is put on `LD_LIBRARY_PATH`, so the shim is
 //! findable and only not loaded (D35 plan-check R-G).
+#![cfg(target_os = "linux")] // /proc and glibc LD_DEBUG; other workstation targets build nothing here
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::path::Path;
 
 use nv_stx_testkit::native_absence::run_traced;
 
-#[cfg(target_os = "linux")]
 #[test]
 fn ct_ffi_11_lb_artifact_loads_no_native_code() {
     let mut lib_path = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
