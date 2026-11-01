@@ -191,7 +191,8 @@ impl Layers {
             .ok_or_else(|| format!("{to} has no layer"))?;
         let r = |l: &str| rank(l);
         let ok = match fl {
-            "T" => from.name != "xtask" || to == "nv-stx-testkit",
+            // SEAM-01 INV-WS-56: xtask links only the evidence crate and the one build pipeline (0.15)
+            "T" => from.name != "xtask" || to == "nv-stx-testkit" || to == "nv-stx-build",
             _ if fl == tl => self.same_layer_ok(fl, &from.name, to),
             "L0" => false,
             "L1" => tl == "L0",
@@ -260,8 +261,13 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 ));
             }
         }
+        // SEAM-01 INV-WS-56: an L8 library (`nv-stx-build`: role `library` and no bin target) is linked into
+        // artifacts, never one itself; a package with a bin target always needs its linkage row
+        let library_only = p.meta_str("role") == Some("library")
+            && !p.targets.iter().any(|t| t.kind.iter().any(|k| k == "bin"));
         if let Some(l) = layers.layer_of(&p.name)
             && (l == "L7" || l == "L8")
+            && !library_only
         {
             match layers.artifacts.get(&p.name) {
                 None => f.err(format!(
@@ -659,6 +665,54 @@ mod tests {
             &["nv-stx-encoded-store"],
         )]);
         assert!(only_edges(&good, &l).ok(), "{:?}", only_edges(&good, &l));
+    }
+
+    /// CT-WS-53 (INV-WS-56, 0.15): xtask and nv-stx-plugin may link the one build pipeline; nothing else widens.
+    #[test]
+    fn ct_ws_53_build_pipeline_edges() {
+        let l = layers();
+        // PRESERVE: the two edges the contract lists
+        let xtask = ws(vec![test_pkg(
+            "xtask",
+            json!({}),
+            &["nv-stx-testkit", "nv-stx-build"],
+        )]);
+        assert!(only_edges(&xtask, &l).ok(), "{:?}", only_edges(&xtask, &l));
+        let pack = ws(vec![test_pkg(
+            "nv-stx-plugin",
+            json!({}),
+            &["nv-stx-build", "nv-stx-package"],
+        )]);
+        assert!(only_edges(&pack, &l).ok(), "{:?}", only_edges(&pack, &l));
+        // DENY: xtask still links no other first-party crate, and no other tool reaches the pipeline
+        let wider = ws(vec![test_pkg("xtask", json!({}), &["nv-stx-package"])]);
+        assert!(!only_edges(&wider, &l).ok());
+        let other = ws(vec![test_pkg("nv-stxctl", json!({}), &["nv-stx-build"])]);
+        assert!(!only_edges(&other, &l).ok());
+        // DENY (falsification): without the `[same-layer] L8` row, check-layers refuses `nv-stx-plugin -> nv-stx-build`
+        let text = include_str!("../../../schemas/workspace/layers.toml");
+        let row = "L8  = [[\"nv-stx-plugin\", \"nv-stx-build\"]]";
+        assert!(
+            text.contains(row),
+            "the [same-layer] L8 row moved; update this test"
+        );
+        let without = Layers::parse(&text.replace(row, "")).unwrap();
+        assert!(!only_edges(&pack, &without).ok());
+        // PRESERVE: the L8 library needs no [artifacts] linkage row (it is linked into artifacts, never one itself)
+        let lib = test_pkg("nv-stx-build", json!({"role": "library"}), &[]);
+        let f = check(&ws(vec![lib.clone()]), &l);
+        assert!(
+            !f.has("nv-stx-build has no layers.toml [artifacts] entry"),
+            "{f:?}"
+        );
+        // DENY: a `library` label does not exempt a package that ships a bin target
+        let mut bin = lib;
+        bin.targets = vec![crate::workspace::Target {
+            name: "nv-stx-build".into(),
+            kind: vec!["bin".into()],
+            src_path: "/nonexistent/main.rs".into(),
+        }];
+        assert!(check(&ws(vec![bin]), &l).has("nv-stx-build has no layers.toml [artifacts] entry"));
     }
 
     #[test]

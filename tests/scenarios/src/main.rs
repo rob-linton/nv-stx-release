@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.14";
+pub const SEAM_VERSION: &str = "0.15";
 
 /// The fixed two-hop command: the workstation reaches fsp01 through the ControlMaster, fsp01 reaches the card with
 /// key auth, and the card runs `bash -s` reading the script from stdin. Nothing variable is ever on argv

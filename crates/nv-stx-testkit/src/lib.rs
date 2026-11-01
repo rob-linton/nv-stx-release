@@ -8,7 +8,9 @@
 //! memory or device context in a process).
 #![forbid(unsafe_code)]
 
-pub mod build_record;
+/// The build record (`nv-stx.workspace.build-record.v1`): since SEAM-01 0.15 it lives in the one build pipeline,
+/// `nv-stx-build::record` (INV-WS-56), and this path re-exports it unchanged.
+pub use nv_stx_build::record as build_record;
 pub mod evidence;
 pub mod guard;
 pub mod native_absence;
@@ -17,4 +19,4 @@ pub mod runner;
 pub mod secrets;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.14";
+pub const SEAM_VERSION: &str = "0.15";

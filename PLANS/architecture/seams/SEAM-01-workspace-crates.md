@@ -3,12 +3,12 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-01 / workspace-crates / WS |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 |
+| Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component is a party, because every first-party crate is built in this workspace under these rules: `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-agent` (with its built-in management host, plus `nv-stx-helper`, the privileged oneshot helper and core updater built as a second bin target of `services/nv-stx-agent`, SEAM-19 §3.2), `nv-stx-console` (headless console and PDK console backend), `nv-stx-verifier` (device verifier and service-admission workers; both service names are a [PROPOSED] decision, named by product owner 31 Oct 2026, because the architecture describes the components without naming them), the extension host (`nv-stx-extension`) and its isolated plugin workers (`plugins/*`), trusted providers (`providers/cp-*`, including provider processes such as CP-023), `nv-stxctl`, `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (`tools/pdk-mcp/`). Enforcers: `cargo xtask` checks, clippy, cargo-deny and the off-card builder. Consumers of WS outputs: SEAM-19 packaging (build records), the PDK `D/builds` flow, and every seam's conformance tests (evidence contract) |
-| Owning crates | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask/` (package `xtask`); `crates/nv-stx-testkit/` (evidence, health-gate and golden-fixture conventions only; it owns no runtime seam); `tests/scenarios/` (package `nv-stx-scenarios`, layout and driver conventions only); `fuzz/` and `plugins/` nested-workspace roots (layout only) |
+| Owning crates | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask/` (package `xtask`); `tools/nv-stx-build/` (package `nv-stx-build`, 0.15: the one build pipeline of `xtask dist` and `nv-stx-plugin pack`, and the build-record types); `crates/nv-stx-testkit/` (evidence, health-gate and golden-fixture conventions only; it owns no runtime seam); `tests/scenarios/` (package `nv-stx-scenarios`, layout and driver conventions only); `fuzz/` and `plugins/` nested-workspace roots (layout only) |
 | Consuming crates/services | All workspace members (each declares `[package.metadata.nv-stx]` and inherits workspace lints, profiles and dependency policy); `services/*`; `tools/*`; nested workspaces `plugins/` and `fuzz/` |
 | Machine-readable schemas | `schemas/workspace/seam-catalogue.toml`, `schemas/workspace/layers.toml`, `schemas/workspace/crate-metadata.v1.schema.json`, `schemas/workspace/unsafe-allowlist.toml`, `schemas/workspace/dependency-policy.toml`, `schemas/workspace/vendored.toml`, `schemas/workspace/build-record.v1.schema.json`, `schemas/evidence/run-record.v1.schema.json`, `schemas/evidence/verification-manifest.v1.schema.json`, `schemas/evidence/scenario.v1.schema.json`, `schemas/evidence/benchmark.v1.schema.json`, `schemas/evidence/bundle.v1.schema.json`, `schemas/evidence/fixtures/` (all to be created) |
 | Architecture sources | MVP §1 (L10-L22, L48-L50), §3 (L159-L177, L183-L201, L206, L218, L230, L240, L254), §4 (L286-L349), §5 (L353), §6 (L395), §10 (L676, L691, L720-L734), §15 (L1035), §16 (L1085), §18 (L1268-L1291, L1325, L1333, L1342, L1354-L1366), §20 (L1412-L1552), §21 (L1556-L1584), §22 (L1592, L1620, L1646, L1671-L1673), §23 (L1682-L1692, L1708, L1736-L1748); CPD intro (L5-L31), §1 (L35-L55), §2 (L69-L91), §3 (L129), §4 (L155-L159), §5 (L187-L234), §6 (L242-L275), §7 (L281, L296); MKT §1 (L21-L35), §3 (L123-L129), §5 (L169-L188), §9 (L304, L337, L388-L432, L491-L493), §11 (L511-L592), §12 (L620-L624), §13 (L661), §17 (L741, L771, L776); PDE §1 (L13), §2 (L23-L45), §4 (L72-L97), §5 (L103-L111), §6 (L133), §7 (L139-L153); DIST §1 (L5, L9-L23), §2 (L27-L39), §2.1 (L53, L61); PCFG §1 (L13), §2 (L21), §7 (L193-L203); ADMIN §1 (L17), §1.1 (L21), §1.3 (L72), §3 (L95), §5.2 (L196), §8 (L245), §10 (L374); COV §2 (L63, L66), §3 (L77, L85), §5 (L137); CHECK (L35, L74-L78, L87-L88, L248-L259); CONF preamble (L7), §1 (L15, L42, L60, L74, L80), §5.2 (L187), §7 (L314-L320), §14-§15 (L533, L641); NVI §1 (L9-L13), §2 (L107), §3 (L138), §6 (L164); FPC (L9, L17, L82, L158); FUTURE-AI-DATA-CENTER-PLAN §3 (L46) |
@@ -133,6 +133,7 @@ plugins/   Cargo.toml (nested workspace, OD-WS-05)  cp-001-notifications/  cp-00
 native/nvidia-shim/         C/C++ noexcept wrappers + C header (SEAM-10)
 packaging/  systemd units, sysusers.d/tmpfiles.d, core-only .deb recipe (SEAM-19) (proposed here)
 tools/     nv-stxctl/  nv-stx-plugin/ (templates/ inside)  pdk-mcp/ (package nv-stx-pdk-mcp)            (L8)
+           nv-stx-build/ (lib: the build pipeline and build record of dist and pack, 0.15)               (L8)
            xtask/ (package xtask, never shipped) (proposed here)                                          (T)
 schemas/   rpc/ records/ formats/ openapi/ config/ telemetry/ errors/  workspace/ evidence/ (last two proposed here)
 tests/     scenarios/ (package nv-stx-scenarios)  benchmarks/ (hardware benchmark definitions)
@@ -216,6 +217,7 @@ carry their own [ARCH] citations in §3.3, §3.10 and §3.15.
 | nv-stx-cp-NNN-* (plugins, nested workspace) | bin (worker) | L6 | none | forbid (no exception for first-party plugins; the architecture's default-forbid rule is in §3.10) | card | processing (CP-001..004), framework (CP-007, CP-008) |
 | nv-stxctl | bin | L8 | none | forbid | card + ws | framework |
 | nv-stx-plugin, nv-stx-pdk-mcp | bin | L8 | none | forbid | ws | framework |
+| nv-stx-build | lib (metadata `layer = "tool"`, `role = "library"`) | L8 | SEAM-01 (build pipeline, build record; 0.15) | forbid | portable (`nv-stx-testkit` links it, and `xtask dist` runs it on the native aarch64 builder) | framework |
 | xtask, nv-stx-scenarios | bin | T | SEAM-01 (layout) | forbid | ws (scenario driver may also run on a driver host) | framework |
 
 Package naming [PROPOSED]: crates under `crates/`, `services/` and `tools/` use the directory name;
@@ -244,7 +246,7 @@ order (§3.7) [PROPOSED].
 
 ```mermaid
 flowchart TB
-  T8["L8 tools: nv-stxctl, nv-stx-plugin, nv-stx-pdk-mcp"]
+  T8["L8 tools: nv-stxctl, nv-stx-plugin, nv-stx-pdk-mcp, nv-stx-build"]
   S7["L7 services: agent, lb, storage, kms, console, verifier"]
   P6["L6 plugins (nested workspace)"]
   P5["L5 providers/cp-*, authn-reference"]
@@ -283,8 +285,8 @@ flowchart TB
 | L5p plugin SDK | `-rt` and `-macros` only (OD-WS-06) | `serde`, `tokio`, `syn`/`quote` (macros) | Async | [PROPOSED] |
 | L6 plugins | L5p only | Author's choice within `deny.toml` | Worker process | [ARCH] same public SDK (MKT §1 L25; PDE §7 L153) |
 | L7 services | L0-L4, L5 providers per the linkage plan (§3.6); each artifact's allowed first-party edges are listed in `layers.toml` `[artifacts]` | HTTP server, supervision and signal-handling crates listed in `dependency-policy.toml` `[service]` | Process entry points | [PROPOSED] |
-| L8 tools | L0-L1, `nv-stx-package`, `nv-stx-identity` (TLS client) | Argument-parsing and MCP stdio crates listed in `dependency-policy.toml` `[tool]` | Workstation/card CLI | [PROPOSED] |
-| T test/build | Anything, as dev-dependency only; `xtask` depends only on `nv-stx-testkit` | `cargo_metadata`, `toml`, `jsonschema` | Never shipped | [PROPOSED] |
+| L8 tools | L0-L1, `nv-stx-package`, `nv-stx-identity` (TLS client); same-layer edge, complete list (mirrored in `layers.toml`): `nv-stx-plugin` → `nv-stx-build` (0.15: `pack` builds through the one pipeline, §3.16). `nv-stx-build` itself has no first-party edge | Argument-parsing and MCP stdio crates listed in `dependency-policy.toml` `[tool]` | Workstation/card CLI | [PROPOSED] |
+| T test/build | Anything, as dev-dependency only; `xtask` depends only on `nv-stx-testkit` and `nv-stx-build` (0.15). A T crate may link the L8 library `nv-stx-build`: `nv-stx-testkit` does, to re-export its `record` as `build_record` (0.15) | `cargo_metadata`, `toml`, `jsonschema` | Never shipped | [PROPOSED] |
 
 Forbidden edges (checked by `cargo xtask check-layers` and cargo-deny `wrappers`, §3.14):
 
@@ -437,6 +439,7 @@ ordinary-S3 dependency (FPC L17).
 | Meter definitions, metering evidence, ledger/rating identities | `nv-stx-billing` | SEAM-25 |
 | `SoftwareIntegrationDescriptor`, `PlatformLifecycleAdapter`, `SecuritySignalSource`, `RuntimePolicyAdvisor`, `EnforcementProposal`, `ClockQualitySource`, ownership registry | `nv-stx-platform` | SEAM-26 |
 | Evidence records, outcomes, health gates, verification manifest | `nv-stx-testkit::evidence` | SEAM-01 |
+| Build pipeline (`build`, the `Gates` trait) and build record (`nv-stx.workspace.build-record.v1`) | `nv-stx-build` (`::pipeline`, `::record`; testkit re-exports `record` as `nv-stx-testkit::build_record`, 0.15) | SEAM-01 |
 
 ### 3.5 Kernel boundary and feature partition
 
@@ -511,7 +514,7 @@ decision (OD-WS-04); the defaults below are this seam's proposal.
 | `nv-stx-verifier` | `services/nv-stx-verifier` | runtime, identity (feature `verifier`, SEAM-13 §3.2, and the `nvid/1` verifier RPC codec, §3.4), mgmt-api, net, telemetry, config, types (feature `mint-ids` for 0x0019 and 0x00E0-0x00E7 only, §3.5), errors; the verifier journal consensus library (SEAM-13 OD-ID-03, §3.14); no `nv-stx-rpc` (SEAM-08 `nvrpc/1` only) | none | Verifier release |
 | Provider processes | `providers/cp-023-admin` (`process`, [ARCH] typed dispatch across the host process boundary, CPD §1 L45), `cp-005`, `cp-006`, `cp-020`, `authn-reference` and future NVIDIA adapter providers (`process`, [PROPOSED], aligned with SEAM-16 §3.19.3) | the provider crate, runtime, provider-sdk | - | Provider packages |
 | Plugin workers | `plugins/*` | `nv-stx-plugin-sdk` (+ `-rt`, `-macros`) | - | Plugin packages [ARCH] (MKT §5 L169) |
-| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package and errors (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED] |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package, errors and build (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED]; `build` (0.15) so that `pack` runs the §3.16 pipeline itself, never a second one [PROPOSED] |
 
 Release builds of each artifact are separate Cargo invocations (`cargo build --locked --release -p <pkg>
 --target aarch64-unknown-linux-gnu`, with `--bin nv-stx-helper` for the helper), never `--workspace`, because
@@ -567,7 +570,7 @@ members = [            # explicit list: adding a crate is a reviewed root change
   "services/nv-stx-agent", "services/nv-stx-lb", "services/nv-stx-storage", "services/nv-stx-kms",
   "services/nv-stx-console", "services/nv-stx-verifier",
   # providers are added as their workstreams start (DEV-0: 013, 014, 018, 019, 021, 023)
-  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask",
+  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask", "tools/nv-stx-build",
   "tests/scenarios",
 ]
 exclude = ["plugins", "fuzz"]          # nested workspaces (OD-WS-05; cargo-fuzz needs nightly)
@@ -1084,6 +1087,30 @@ features and dependency closure; byte-identical binaries across builder kinds ar
 (CT-WS-29). `nv-stx-plugin pack` reuses this logic, so the SDK generates release digests, defaults and
 evidence wherever possible [ARCH] (MKT §9 L491; MKT §11 L543), [PROPOSED] reuse.
 
+One pipeline [PROPOSED; 0.15, SEAM-01 owner ruling of 2 November 2026 on WP-D1-06 task 4 Q2] (INV-WS-56):
+- The library `nv-stx-build` (L8, §3.2) holds the policy-free half of the build: the resolved graph, `rustc -V`
+  run in the project root (handed to the caller's toolchain-pin gate, because which pin applies is caller policy;
+  CT-WS-14), one locked fetch, the scrubbed offline
+  `unshare -rn` build, the ELF checks (CT-WS-08), the debug split (INV-WS-32), the SBOM, the record and its atomic
+  write. It also holds the build-record types (`nv-stx-build::record`, which `nv-stx-testkit::build_record`
+  re-exports, so every reader is unchanged).
+- The caller supplies the policy through the `Gates` trait. `xtask dist` implements it with the workspace gates:
+  check-layers, check-seams, check-unsafe, cargo-deny, the graph, profile and default-provider audits, the
+  toolchain pin against the root `rust-toolchain.toml`, the linked-code check, and the first-party unsafe
+  inventory from crate metadata.
+- `nv-stx-build` is an L8 library, `portable` because `nv-stx-testkit` links it for a card-built example (§3.2,
+  §3.3). It needs no `layers.toml` `[artifacts]` row: it is linked into artifacts and is never one itself.
+  `check-layers` exempts only a `role = "library"` package with no bin target.
+- `nv-stx-plugin pack` builds a plugin project through the same function with its own gates, so a plugin's record
+  comes from the same code as a core artifact's. CT-WS-08, -17, -18, -19 and the offline build apply unchanged.
+- No other first-party crate runs `cargo build` to produce an artifact.
+- The caller declares its full gate set (`Gates::declared`), and the record's `checks` must name exactly that set:
+  a declared gate that never reported, or an undeclared one, stops the build before any record exists, so a
+  missing gate is never read as `pass` (SEAM-01 owner ruling, 2 November 2026). A gate a plugin policy
+  deliberately does not run is a later, explicit record value and field (slice 2b, with SEAM-19's step-4 mirror).
+- `nv-stx-package` keeps its own typed mirror of the record for step 4 on purpose: the verifier shares no code with
+  the producer (an independent oracle). CT-WS-53 round-trips the golden record through both types.
+
 ### 3.17 Generated code
 
 Clients and CLI bindings are generated from the OpenAPI specification [ARCH] (ADMIN §3 L95); SDK interfaces
@@ -1444,6 +1471,11 @@ SEAM-19 §3.28 defines the profiles and host classes. This subsection holds the 
 
   `rust-toolchain.toml` lists the x86_64 target. Release builds run on a named, isolated x86_64 release builder,
   never the shared box, with provenance and an SBOM per architecture (XO ruling R-I).
+- **x86_64 artifacts are native builds only** [PROPOSED; 0.15, measured 1 November 2026]. The aarch64 builder
+  installs the x86_64 rust-std on first use and checks x86_64 code offline. It cannot build an x86_64 artifact:
+  `aws-lc-sys` needs an x86_64 C compiler (`x86_64-linux-gnu-gcc`), which the builder image does not carry, and
+  every nv-stx binary links aws-lc-rs. A cross build would need that compiler and a linker override, which is a
+  builder-image change for the operator. The aarch64 card artifacts keep both builders (§3.16).
 - **The sandbox CTs** (SEAM-16 seccomp and namespaces) run on real x86_64 and aarch64 kernels, not only the BPF
   interpreter. They record the Ubuntu 24.04 AppArmor setting that restricts unprivileged user namespaces.
 - **`dist` writes `deployment_profile = "generic-host"` for generic builds and nothing for `bluefield` builds,**
@@ -1534,6 +1566,7 @@ SEAM-19 §3.28 defines the profiles and host classes. This subsection holds the 
 | INV-WS-53 | First-party code never trusts the operating system's certificate store and never disables certificate verification: its TLS verifies against nv-stx's own trust (SEAM-13 trust bundles, explicit roots under `builder_with_provider(aws-lc-rs)`, or pinned certificate hashes). The OS-store crates (`rustls-platform-verifier`, `rustls-native-certs`) are never named, the quinn `platform-verifier` feature is never enabled by a first-party manifest, and the third-party calls that reach the OS store or switch verification off are banned in `clippy.toml`, or in `check-deps` `[first-party] banned-calls` where clippy cannot name them. Those crates and features may still arrive transitively | [PROPOSED] (§3.11, §3.14, §3.21; SEAM-01 0.11, from the #143 retro gate; the private-CA trust model is SEAM-13's) |
 | INV-WS-54 | Generic-host evidence (`level` `generic-host` or `multi-host`) states its host class, virtualization and write cache, never names a card, and never satisfies a card CT; a card CT never takes it and a generic-host CT never takes a card record; a cloud-instance record carries `crash-consistency-only` (§3.22) | [ARCH] (MVP §24 L1777, L1778); rules [PROPOSED] |
 | INV-WS-55 | A `card` build record's (deployment profile, target triple) is an allowed pair (an absent profile is `bluefield`, aarch64 only), and a `ws` record names no profile; a `generic-host` artifact's resolved graph contains no `nv-stx-nvidia*` crate and no CP-015 on either architecture, CP-010..CP-012 appearing only without their DOCA engine feature (§3.22) | [ARCH] (MVP §24 L1775); record rule [PROPOSED]; graph audit [PROPOSED, D35 item 2] |
+| INV-WS-56 | One build pipeline: every first-party artifact (`xtask dist`) and every plugin artifact (`nv-stx-plugin pack`) is built and recorded by `nv-stx-build::pipeline::build`, with the caller's policy only in its `Gates`; no other first-party crate runs `cargo build` to produce an artifact, and the build-record types have one home, `nv-stx-build::record` (§3.16, 0.15) | [ARCH] the SDK reuses the release logic (MKT §9 L491; MKT §11 L543); [PROPOSED] the crate (SEAM-01 owner ruling, 2 November 2026) |
 ## 5 Versioning and compatibility
 
 | Item | Rule | Tag |
@@ -1680,6 +1713,7 @@ show for SEAM-01.
 | CT-WS-50 | Generic-host run records (INV-WS-54; `ct_ws_50_generic_host_records`). **PRESERVE:** the card fixture is unchanged and valid; a metal x86_64 generic-host record and a virtual EC2 record with `virtualized-host` and `crash-consistency-only` are valid. **DENY:** a generic-host record missing `host_class`, `virtualization` or `write_cache`; an unregistered host class; a virtual record without `virtualized-host`; an instance record without `crash-consistency-only`; a generic-host record naming a card; a card record carrying `host_class`. The schema's `level`, `dev_limitations` and target enums equal the code's vocabularies (`schema_file_matches_types`) | M0 (D35) |
 | CT-WS-51 | Evidence classes never cross (INV-WS-54; `ct_ws_51_generic_levels_never_satisfy_card_rows`). **PRESERVE:** a generic-host record satisfies a generic-host CT; a two-host `multi-host` record satisfies `multi-host` and `generic-host`; the card fixture still satisfies `real-card`. **DENY:** a generic record never satisfies `real-card` or `multi-card`; a card record never satisfies `generic-host`; `multi-host` on one host fails | M0 (D35) |
 | CT-WS-52 | Build record profile and triple (INV-WS-55; `ct_ws_52_deployment_profile_and_triple`). **PRESERVE:** the existing card fixture (no profile) and each allowed (profile, triple) pair; an absent profile is not serialised. **DENY:** a `bluefield` (explicit or absent) card record for x86_64; an unknown profile; a profile on a `ws` record. The dist graph audit both ways is D35 item 2 | M0 (D35) |
+| CT-WS-53 | One build pipeline (INV-WS-56) | unit and golden-fixture, plus an artifact comparison | **PRESERVE:** a native `xtask dist` of the same package and revision through `nv-stx-build` gives the same binary, debug, SBOM and inventory digests and the same `checks` as before the move (WP-D1-06 slice 2a, verification manifest); `xtask` → `nv-stx-testkit`/`nv-stx-build` and `nv-stx-plugin` → `nv-stx-build` pass `check-layers` (`ct_ws_53_build_pipeline_edges`); the golden record round-trips through `nv-stx-build::record` and `nv-stx-package`'s independent step-4 mirror (`ct_ws_53_golden_record_round_trips_through_both_types`). **DENY:** `check-layers` refuses `xtask` → any other first-party crate, another tool → `nv-stx-build`, and `nv-stx-plugin` → `nv-stx-build` once the `[same-layer] L8` row is removed; both record types refuse an unknown field, a check value outside `pass`/`fail` and a wrong schema ID; the pipeline writes no record whose `checks` differ from the caller's declared gates (`ct_ws_53_checks_name_exactly_the_declared_gates`). A static scan for artifact `cargo build` calls outside `nv-stx-build`, and the plugin caller's half, arrive with slice 2b | M0 (DEV-1 PDK) |
 ## 11 Related seams
 
 | Seam | Relationship | Shared types and rules |
@@ -1761,7 +1795,7 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | Change a seam's version | That seam document (Version row and Changelog), its owning crates' `SEAM_VERSION`, `schemas/workspace/seam-catalogue.toml`, every schema header (`x-nv-stx-seam-version`) of that seam (§3.18), then `cargo xtask codegen` for the code generated from those schemas (§3.17). Not the registry README or the open-decision schedule (INV-WS-47) |
 | Close an open decision that code may be tagged with (§3.8) | The seam document's §12 row and Changelog; run `cargo xtask check-seams --od-report` in the same change; change every listed site whose code embodies an option the decision did not select, and retag every listed site whose tag no longer fits (for example to the INV ID that now states the rule); the OD's own row in the registry README's section 9 list and in the open-decision schedule, and no count (INV-WS-47; `cargo xtask seam-status` generates them). This tracks the tagged working assumptions of operator decision, 31 October 2026 (D20) |
 | Change the run purpose, the build-record binding or the run-plan format | `nv-stx-testkit::evidence` and `::runner`, `schemas/evidence/run-record.v1.schema.json`, the committed plans under `tests/benchmarks/**/runs/` (checked by `nv-stx-scenarios` `committed_qualification_plans_validate`), §3.20, INV-WS-48/49, CT-WS-42/43 here |
-| Change the build-record format, `dist --example` or the benchmark definition | `nv-stx-testkit::build_record`, `schemas/workspace/build-record.v1.schema.json`, `tools/xtask` `dist`, `dist-compare` and `evidence validate`; `tools/xtask` `benchmark`, `schemas/evidence/benchmark.v1.schema.json`, `tests/benchmarks/**/benchmark.toml`; §3.6, §3.16, §3.20, §3.21, INV-WS-50, CT-WS-44/45 here; SEAM-19 if packaging reads the field |
+| Change the build-record format, `dist --example` or the benchmark definition | `nv-stx-build::record` (re-exported as `nv-stx-testkit::build_record`, 0.15) and `::pipeline`, `schemas/workspace/build-record.v1.schema.json`, `tools/xtask` `dist`, `dist-compare` and `evidence validate`; `tools/xtask` `benchmark`, `schemas/evidence/benchmark.v1.schema.json`, `tests/benchmarks/**/benchmark.toml`; §3.6, §3.16, §3.20, §3.21, INV-WS-50, CT-WS-44/45 here; SEAM-19 if packaging reads the field |
 | Change the tag grammar or what `check-seams` or `check-schemas` checks | §3.8, §3.18, §3.21, INV-WS-20, INV-WS-30 and CT-WS-02, CT-WS-27, CT-WS-34, CT-WS-38 or CT-WS-39 here; `tools/xtask` and its fixtures; the router skill's tagging rule and grep commands |
 | Guard the files above with the skill gate | Proposed entries for `.claude/hooks/skillgate-map.json` (`Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/*`, `deny.toml`, `clippy.toml`, `rustfmt.toml`, `schemas/workspace/*`, `schemas/evidence/*`, `tools/xtask/*`, `crates/nv-stx-testkit/*`, `tests/benchmarks/*`, `evidence/*`) are added by the skill-writing workflow, not by this document |
 
@@ -1943,3 +1977,4 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 0.12 | 1 November 2026 | WP-M0-03 Gate A inputs (lane nv-stx2; nv-stx owner review). **OD-WS-17 closed in draft at (a)**: five classes, `HarnessFailure` and `NoData` reported separately with the same NO DATA weight and publication rules; the code already enforced (a) (the `Outcome` enum and `is_no_data_weight()`, the run-record schema, `evidence validate`, `publish`), and a test now pins it (`od_ws_17_harness_failure_is_reported_separately_with_no_data_weight`, falsified by dropping `HarnessFailure` from the weight). The co-decider SEAM-17 is corrected in the same change (SEAM-17 0.5, §3.18.5 counted `HarnessFailure` as COV *failed*, OD-WS-17's rejected option (c)). **OD-WS-10** (closed in draft at 0.7) records the XO's standing-order note. No ID added; no [ARCH] statement changed |
 | 0.13 | 1 November 2026 | `nv-stx-plugin` may link `nv-stx-errors` (lane nv-stx4, WP-D1-06 task 8; XO ruling (a); owner review lane nv-stx; follows 0.11 #224 and 0.12 #236). The §3.6 linkage row of the workstation PDK tools gives `nv-stx-plugin` the `errors` edge, as `nv-stxctl` already has, so its non-run commands exit through `nv_stx_errors::map::cli::exit_code` (SEAM-20 §3.26) and a self-verify refusal takes its DEP code's registered kind from the SEAM-20 registry rather than a hand-picked exit. `schemas/workspace/layers.toml` `[artifacts]` follows. `nv-stx-pdk-mcp` is unchanged; no INV, CT or OD changed; no [ARCH] statement changed |
 | 0.14 | 2 November 2026 | D35 contract PR (a) (lane nv-stx; operator directive D35, XO decisions D35.1, D35.3, D35.4, D35.5; D35.2 pending). **Why:** a second deployment profile, `generic-host` (MVP §24 L1766-L1781, SEAM-19 §3.28), makes x86_64 a server product target and needs its own evidence class. **New §3.22:** `card` means a node in either profile; server targets per profile; no NVIDIA code in generic artifacts; the D35 item 2 build rules (named `generic` feature set, per-profile dist graph audit both ways, class/profile/triple/feature agreement, x86_64 build-id/RELRO/glibc/toolchain/builder/SBOM, sandbox CTs on both kernels, `deployment_profile` written for generic builds only, failing closed at packaging until both step-4 verifiers accept it); the evidence rules, **implemented here**: run-record `level` `generic-host`/`multi-host`, `target.host_class`/`instance_type`/`virtualization`/`write_cache`, four limitations, the `evidence validate` rules and `satisfies()` keeping the classes apart (R-A), and the build record's optional `deployment_profile` with its (profile, triple) rule. Markers on §3.2, §3.15, §3.16 `artifact_class`, the §3.20 qualification `level` row and INV-WS-32. **Added:** INV-WS-54, INV-WS-55, CT-WS-50, CT-WS-51, CT-WS-52. **Code and schemas:** `nv-stx-testkit` `evidence.rs` and `build_record.rs`, `run-record.v1` and `build-record.v1` (additive, v1), and the `xtask dist` record literal (writes no profile). No existing record changes meaning, and no BlueField rule is relaxed. The D35 item 2 build rules are not implemented yet |
+| 0.15 | 2 November 2026 | One build pipeline (lane nv-stx4, WP-D1-06 task 4 slice 2a; SEAM-01 owner ruling of 2 November 2026 on Q2: "pack builds through one library extracted from `xtask dist`; no second build path"; HELD for the XO's GO, stacked on #272). **Why:** `xtask` is never shipped and `nv-stx-testkit` is dev-dependency only (§3.2, §3.3), so the shipped `nv-stx-plugin` could link neither the dist logic nor the build-record types. **Changes:** new L8 library `tools/nv-stx-build` (owns SEAM-01; metadata `layer = "tool"`, `role = "library"`); `nv-stx-testkit::build_record` moves to `nv-stx-build::record`, re-exported unchanged; the policy-free half of `xtask dist` moves to `nv-stx-build::pipeline` behind a `Gates` trait (§3.16); new edges: L8 same-layer `nv-stx-plugin` → `nv-stx-build`, and the T row "`xtask` depends only on `nv-stx-testkit` and `nv-stx-build`" (§3.3, `layers.toml`, `check-layers`); new INV-WS-56 and CT-WS-53; new §3.4 home row; the record's `checks` must name exactly the caller's declared gates; a golden record round-trips through the producer type and `nv-stx-package`'s independent mirror; §3.22 records that x86_64 artifacts are native builds only (the aarch64 builder lacks an x86_64 C compiler for `aws-lc-sys`, measured 1 November 2026). **Behaviour:** `xtask dist` is unchanged, and the oracle is a byte comparison of a real artifact before and after the move; the record format, its schema ID and every record rule are unchanged |

@@ -1574,6 +1574,18 @@ name = "nv-stx-billing"
 version = "0.1.0"
 
 [[package]]
+name = "nv-stx-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "object",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "nv-stx-config"
 version = "0.1.0"
 
@@ -1921,6 +1933,7 @@ name = "nv-stx-package"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-build",
  "nv-stx-types",
  "ruzstd",
  "serde",
@@ -2043,6 +2056,7 @@ version = "0.1.0"
 name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-build",
  "regex",
  "rustix",
  "serde",
@@ -3949,6 +3963,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nv-stx-build",
  "nv-stx-testkit",
  "object",
  "regex",

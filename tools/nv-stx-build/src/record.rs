@@ -1,8 +1,10 @@
 //! The build record `xtask dist` writes (`nv-stx.workspace.build-record.v1`, SEAM-01 §3.16,
 //! `schemas/workspace/build-record.v1.schema.json`) and its field checks.
 //!
-//! The types live here (moved from `tools/xtask` in SEAM-01 0.6) so that the card-run runner can bind a run-plan
-//! artifact to the record it was built by (INV-WS-49) without depending on xtask; xtask re-exports them and wraps
+//! The types moved from `tools/xtask` to `nv-stx-testkit` in SEAM-01 0.6, so that the card-run runner can bind a
+//! run-plan artifact to the record it was built by (INV-WS-49) without depending on xtask. In 0.15 they moved here,
+//! into the one build pipeline (INV-WS-56), so that the shipped `nv-stx-plugin` can write records too.
+//! `nv-stx-testkit::build_record` re-exports this module unchanged; xtask re-exports the types and wraps
 //! [`build_record_errors`] into its findings.
 
 use serde::{Deserialize, Serialize};

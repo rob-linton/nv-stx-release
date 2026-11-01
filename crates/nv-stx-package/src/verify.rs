@@ -1151,3 +1151,61 @@ fn check_provenance(
 pub fn listed_paths(m: &ArtifactManifest) -> HashSet<&str> {
     m.files.iter().map(|f| f.path.as_str()).collect()
 }
+
+/// SEAM-01 CT-WS-53 (0.15, INV-WS-56): the producer's record type (`nv_stx_build::record`, a dev-dependency only)
+/// and this verifier's own step-4 mirror are two independent types on purpose, so a record one writes the other must
+/// accept, and both refuse the same malformed records. The golden record is SEAM-01's committed fixture.
+#[cfg(test)]
+mod ct_ws_53 {
+    use super::{BuildRecord, parse_strict};
+    use nv_stx_build::record as producer;
+
+    const GOLDEN: &str =
+        include_str!("../../../schemas/workspace/fixtures/build-record.valid.json");
+
+    fn mirror_accepts(bytes: &[u8]) -> Result<(), String> {
+        let v = parse_strict(bytes, true)?;
+        let r: BuildRecord = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        r.conforms().map_err(str::to_owned)
+    }
+
+    #[test]
+    fn ct_ws_53_golden_record_round_trips_through_both_types() {
+        // PRESERVE: the golden passes both; the producer's own serialisation passes the mirror and parses back equal
+        mirror_accepts(GOLDEN.as_bytes()).unwrap();
+        let produced: producer::BuildRecord = serde_json::from_str(GOLDEN).unwrap();
+        assert!(
+            producer::build_record_errors(&produced).is_empty(),
+            "{:?}",
+            producer::build_record_errors(&produced)
+        );
+        let written = serde_json::to_vec_pretty(&produced).unwrap();
+        mirror_accepts(&written).unwrap();
+        let back: producer::BuildRecord = serde_json::from_slice(&written).unwrap();
+        assert_eq!(back, produced);
+        // DENY: an unknown field is refused by both types
+        let mut extra: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_owned(), serde_json::json!(1));
+        let extra = serde_json::to_vec(&extra).unwrap();
+        assert!(mirror_accepts(&extra).is_err());
+        assert!(serde_json::from_slice::<producer::BuildRecord>(&extra).is_err());
+        // DENY: a check value outside `pass | fail` is refused by both (the producer's rules refuse any non-`pass`)
+        let mut odd: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        *odd.pointer_mut("/checks/elf").unwrap() = serde_json::json!("not_run");
+        let odd = serde_json::to_vec(&odd).unwrap();
+        assert!(mirror_accepts(&odd).is_err());
+        let parsed: producer::BuildRecord = serde_json::from_slice(&odd).unwrap();
+        assert!(!producer::build_record_errors(&parsed).is_empty());
+        // DENY: a wrong schema ID is refused by both
+        let wrong = GOLDEN.replace(
+            "nv-stx.workspace.build-record.v1",
+            "nv-stx.workspace.build-record.v9",
+        );
+        assert!(mirror_accepts(wrong.as_bytes()).is_err());
+        let parsed: producer::BuildRecord = serde_json::from_str(&wrong).unwrap();
+        assert!(!producer::build_record_errors(&parsed).is_empty());
+    }
+}

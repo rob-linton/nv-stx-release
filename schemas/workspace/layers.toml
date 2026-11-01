@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.14
+# x-nv-stx-seam-version: 0.15
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -24,7 +24,7 @@ L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
 L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
-L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp"]
+L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp", "nv-stx-build"]   # nv-stx-build: lib, the one build pipeline (0.15)
 T   = ["nv-stx-testkit", "xtask", "nv-stx-scenarios"]
 
 [conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
@@ -55,6 +55,7 @@ L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identit
 #   nv-stx-metadata -> s3 / auth / locks / admission       SEAM-03 OD-MD-25
 L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"]]
 L5p = [["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt"], ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"]]
+L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 
 [native-providers]        # L5 packages that may depend on L2n nv-stx-nvidia (never on nv-stx-nvidia-sys)
 "nv-stx-cp-015-nvidia-transport" = "device contexts, transport, RegistrableMemory in native_mem (SEAM-10 §3.1)"
@@ -137,7 +138,8 @@ EnrollmentGrantId = "0x00E8"
 "nv-stx-verifier" = ["nv-stx-runtime", "nv-stx-identity", "nv-stx-mgmt-api", "nv-stx-net", "nv-stx-telemetry",
                    "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
 "nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
-"nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors"]
+"nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
+                   "nv-stx-build"]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 "nv-stx-pdk-mcp" = ["nv-stx-mgmt-api", "nv-stx-config"]
 
 [kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable

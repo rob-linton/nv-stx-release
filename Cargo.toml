@@ -35,7 +35,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "providers/cp-020-rack-telemetry", "providers/cp-021-s3", "providers/cp-022-kms-adapters",
   "providers/cp-023-admin", "providers/authn-reference",
   # L8 tools, T build/test tools
-  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask",
+  "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask", "tools/nv-stx-build",
   "tests/scenarios",
 ]
 exclude = ["plugins", "fuzz", "vendor"] # nested workspaces (OD-WS-05 default (a); cargo-fuzz needs nightly) and vendored
@@ -86,6 +86,7 @@ nv-stx-plugin-sdk              = { path = "crates/nv-stx-plugin-sdk", version = 
 nv-stx-plugin-sdk-rt           = { path = "crates/nv-stx-plugin-sdk-rt", version = "=0.1.0" }
 nv-stx-plugin-sdk-macros       = { path = "crates/nv-stx-plugin-sdk-macros", version = "=0.1.0" }
 nv-stx-testkit                 = { path = "crates/nv-stx-testkit", version = "=0.1.0" }
+nv-stx-build                   = { path = "tools/nv-stx-build", version = "=0.1.0" }
 nv-stx-cp-005-backup           = { path = "providers/cp-005-backup", version = "=0.1.0" }
 nv-stx-cp-006-telemetry-export = { path = "providers/cp-006-telemetry-export", version = "=0.1.0" }
 nv-stx-cp-009-dedup            = { path = "providers/cp-009-dedup", version = "=0.1.0" }

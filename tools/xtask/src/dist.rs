@@ -7,16 +7,14 @@
 //! the output directory is removed, so a record's presence implies every output exists.
 
 use crate::deps::Policy;
-use crate::evidence::{
-    self, ArtifactKind, Binary, BuildRecord, Builder, Debug, Digest, Source, Toolchain,
-};
+use crate::evidence::{ArtifactKind, BuildRecord};
 use crate::layers::Layers;
-use crate::util::{Findings, read, run_capture, sha256_file, sha256_hex};
+use crate::util::{Findings, read};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -56,194 +54,18 @@ pub struct Opts {
     pub jobs: Option<String>,
 }
 
-/// ELF facts checked by dist.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElfFacts {
-    /// `AArch64` or `X86_64`.
-    pub machine: String,
-    /// DT_NEEDED.
-    pub needed: Vec<String>,
-    /// GLIBC_* version requirements.
-    pub glibc: Vec<String>,
-    /// GNU build-id (hex).
-    pub build_id: Option<String>,
-}
+// SEAM-01 INV-WS-56: the ELF facts and checks, the graph parser and the pin comparison live in the one build
+// pipeline (`nv-stx-build`, 0.15); re-exported so every `dist::` path and test is unchanged.
+pub use nv_stx_build::elf::{ElfFacts, NEEDED_ALLOW, elf_facts, glibc_max};
+pub use nv_stx_build::graph::{Node, forbidden_feature, parse_tree, rustc_matches_pin};
+pub use nv_stx_build::pipeline::tree_digest;
 
-/// Reads the ELF facts of a binary.
-pub fn elf_facts(data: &[u8]) -> Result<ElfFacts> {
-    use object::read::elf::{Dyn, ElfFile64, FileHeader};
-    use object::{Endianness, Object};
-    let elf = ElfFile64::<Endianness>::parse(data).context("not a 64-bit ELF file")?;
-    let endian = elf.endian();
-    let machine = match elf.elf_header().e_machine(endian) {
-        object::elf::EM_AARCH64 => "AArch64".to_owned(),
-        object::elf::EM_X86_64 => "X86_64".to_owned(),
-        other => format!("EM_{other}"),
-    };
-    let st = elf.elf_section_table();
-    let mut needed = Vec::new();
-    if let Some((dyns, link)) = st.dynamic(endian, data)? {
-        let strings = st.strings(endian, data, link)?;
-        for d in dyns {
-            if d.tag(endian) == object::elf::DT_NEEDED {
-                needed.push(String::from_utf8_lossy(d.string(endian, strings)?).into_owned());
-            }
-        }
-    }
-    let mut glibc = Vec::new();
-    if let Some((mut it, link)) = st.gnu_verneed(endian, data)? {
-        let strings = st.strings(endian, data, link)?;
-        while let Some((_vn, mut aux)) = it.next()? {
-            while let Some(a) = aux.next()? {
-                let n = String::from_utf8_lossy(a.name(endian, strings)?).into_owned();
-                if n.starts_with("GLIBC_") {
-                    glibc.push(n);
-                }
-            }
-        }
-    }
-    let build_id = elf
-        .build_id()?
-        .map(|b| b.iter().map(|x| format!("{x:02x}")).collect());
-    needed.sort();
-    glibc.sort();
-    glibc.dedup();
-    Ok(ElfFacts {
-        machine,
-        needed,
-        glibc,
-        build_id,
-    })
-}
-
-fn glibc_version(s: &str) -> Option<(u32, u32)> {
-    let v = s.strip_prefix("GLIBC_")?;
-    let mut it = v.split('.');
-    Some((
-        it.next()?.parse().ok()?,
-        it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
-    ))
-}
-
-/// Highest GLIBC version required.
-pub fn glibc_max(f: &ElfFacts) -> String {
-    f.glibc
-        .iter()
-        .filter_map(|g| glibc_version(g).map(|v| (v, g)))
-        .max()
-        .map(|(_, g)| g.clone())
-        .unwrap_or_default()
-}
-
-/// ELF `NEEDED` allowlist: glibc libraries plus the GCC unwinder runtime (INV-WS-09; the exact list recorded from the
-/// real artifacts at M0).
-pub const NEEDED_ALLOW: &[&str] = &[
-    "libc.so.6",
-    "libm.so.6",
-    "libgcc_s.so.1",
-    "libpthread.so.0",
-    "libdl.so.2",
-    "librt.so.1",
-    "libutil.so.1",
-    "ld-linux-aarch64.so.1",
-    "ld-linux-x86-64.so.2",
-];
-
-/// CT-WS-08: machine matches the target, GLIBC ≤ 2.35, NEEDED in the allowlist, build-id present.
+/// CT-WS-08: machine matches the target, GLIBC ≤ 2.35, NEEDED in the allowlist, build-id present
+/// (`nv_stx_build::elf::elf_errors`, as findings).
 pub fn check_elf(f: &ElfFacts, target: &str, findings: &mut Findings) {
-    let want = if target.starts_with("aarch64") {
-        "AArch64"
-    } else if target.starts_with("x86_64") {
-        "X86_64"
-    } else {
-        "?"
-    };
-    if f.machine != want {
-        findings.err(format!(
-            "INV-WS-01: ELF machine {} but target {target} needs {want}",
-            f.machine
-        ));
+    for e in nv_stx_build::elf::elf_errors(f, target) {
+        findings.err(e);
     }
-    if target.ends_with("linux-gnu") {
-        for g in &f.glibc {
-            if glibc_version(g).is_some_and(|v| v > (2, 35)) {
-                findings.err(format!(
-                    "INV-WS-31: requires {g} > GLIBC_2.35 (the card's floor)"
-                ));
-            }
-        }
-    }
-    for n in &f.needed {
-        if !NEEDED_ALLOW.contains(&n.as_str()) {
-            findings.err(format!("INV-WS-09: NEEDED {n} is outside the allowlist"));
-        }
-    }
-    if f.build_id.is_none() {
-        findings.err("INV-WS-32: no GNU build-id");
-    }
-}
-
-/// True when the first line of `rustc -V`/`-vV` is exactly release `channel` (`rustc 1.98.1 (…)`, not `1.98.10`).
-pub fn rustc_matches_pin(rustc_v: &str, channel: &str) -> bool {
-    rustc_v
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("rustc "))
-        .and_then(|l| l.split_whitespace().next())
-        .is_some_and(|v| v == channel)
-}
-
-/// Feature names that may never be resolved in a release artifact (SEAM-01 §3.9; INV-WS-15, -16).
-pub fn forbidden_feature(name: &str) -> bool {
-    [
-        "insecure",
-        "no-verify",
-        "skip-",
-        "allow-unsigned",
-        "disable-auth",
-        "fake-",
-    ]
-    .iter()
-    .any(|p| name.starts_with(p))
-        || ["dev-mode", "test-doubles", "hazmat", "deterministic-rng"].contains(&name)
-}
-
-/// One package of the resolved artifact graph.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Node {
-    /// Name.
-    pub name: String,
-    /// Version.
-    pub version: String,
-    /// Resolved features.
-    pub features: Vec<String>,
-}
-
-/// Parses `cargo tree -e normal --prefix none -f '{p}|{f}'` output.
-pub fn parse_tree(out: &str) -> Vec<Node> {
-    let mut seen = BTreeMap::new();
-    for line in out.lines() {
-        let line = line.trim_end_matches(" (*)");
-        let Some((p, feats)) = line.split_once('|') else {
-            continue;
-        };
-        let mut it = p.split_whitespace();
-        let (Some(name), Some(ver)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let features: Vec<String> = feats
-            .split(',')
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(str::to_owned)
-            .collect();
-        seen.entry(name.to_owned()).or_insert(Node {
-            name: name.to_owned(),
-            version: ver.trim_start_matches('v').to_owned(),
-            features,
-        });
-    }
-    seen.into_values().collect()
 }
 
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
@@ -627,77 +449,6 @@ pub fn compare(a: &BuildRecord, b: &BuildRecord) -> Findings {
     f
 }
 
-fn cmd_out(args: &[&str]) -> String {
-    let Some((c, rest)) = args.split_first() else {
-        return String::new();
-    };
-    run_capture(Command::new(c).args(rest)).unwrap_or_default()
-}
-
-/// Like `cmd_out`, run in `dir`, so rustup resolves the same `rust-toolchain.toml` as the build itself.
-fn cmd_out_in(dir: &Path, args: &[&str]) -> String {
-    let Some((c, rest)) = args.split_first() else {
-        return String::new();
-    };
-    run_capture(Command::new(c).current_dir(dir).args(rest)).unwrap_or_default()
-}
-
-/// Digest of the tracked source tree: `git ls-files` when `.git` exists, otherwise every file except `target/`
-/// (a `git archive` tree), as sorted `path\0sha256\n` lines; identical for a checkout and its archive.
-pub fn tree_digest(root: &Path) -> Result<String> {
-    let files: Vec<String> = if root.join(".git").exists() {
-        run_capture(
-            Command::new("git")
-                .current_dir(root)
-                .args(["ls-files", "-z"]),
-        )?
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-    } else {
-        crate::util::walk(root)
-            .iter()
-            .map(|p| crate::util::rel(root, p))
-            .collect()
-    };
-    let mut lines = Vec::new();
-    for f in files {
-        let p = root.join(&f);
-        if p.is_file() {
-            lines.push(format!("{f}\0{}\n", sha256_file(&p)?));
-        }
-    }
-    lines.sort();
-    Ok(sha256_hex(lines.concat().as_bytes()))
-}
-
-fn builder_image(given: &str) -> String {
-    let os = read(Path::new("/etc/os-release"))
-        .ok()
-        .and_then(|t| {
-            t.lines().find_map(|l| {
-                l.strip_prefix("PRETTY_NAME=")
-                    .map(|x| x.trim_matches('"').to_owned())
-            })
-        })
-        .unwrap_or_else(|| "unknown-os".into());
-    let pkgs = cmd_out(&["dpkg-query", "-W", "-f", "${Package} ${Version}\n"]);
-    let pk = if pkgs.is_empty() {
-        "no-dpkg".into()
-    } else {
-        format!("dpkg-sha256:{}", sha256_hex(pkgs.as_bytes()))
-    };
-    format!("{given}; {os}; {pk}")
-}
-
-fn netns_available() -> bool {
-    Command::new("unshare")
-        .args(["-rn", "true"])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// The artifact name: the example, the binary or the package's own binary. `--bin` and `--example` are exclusive
 /// (SEAM-01 0.6, CT-WS-44).
 pub fn artifact_name(o: &Opts) -> Result<String> {
@@ -720,24 +471,14 @@ pub fn dist_dir(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
     }
 }
 
-/// Where cargo leaves the built executable (`examples/` for an example).
+/// Where cargo leaves the built executable (`examples/` for an example; `nv_stx_build::pipeline::built_path`).
 pub fn built_path(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
-    let dir = if o.profile == "release" {
-        "release"
-    } else {
-        "debug"
-    };
-    let base = root.join("target").join(&o.target).join(dir);
-    if o.example.is_some() {
-        base.join("examples").join(artifact)
-    } else {
-        base.join(artifact)
-    }
+    nv_stx_build::pipeline::built_path(root, &o.target, &o.profile, o.example.is_some(), artifact)
 }
 
 /// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling.
 pub fn record_kind(o: &Opts) -> Option<ArtifactKind> {
-    o.example.as_ref().map(|_| ArtifactKind::Example)
+    nv_stx_build::pipeline::record_kind(o.example.is_some())
 }
 
 /// Entry point.
@@ -774,7 +515,28 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         std::fs::remove_dir_all(&out)?;
     }
     std::fs::create_dir_all(&out)?;
-    let result = build(root, &eo, &artifact, &class, &profile, &out);
+    // SEAM-01 INV-WS-56: the one build pipeline, with the workspace gates as its policy
+    let spec = nv_stx_build::pipeline::BuildSpec {
+        root: root.to_path_buf(),
+        package: eo.package.clone(),
+        version: pkg.version.clone(),
+        artifact: artifact.clone(),
+        bin: eo.bin.clone(),
+        example: eo.example.clone(),
+        target: eo.target.clone(),
+        profile: eo.profile.clone(),
+        features: eo.features.clone(),
+        no_default_features: eo.no_default_features,
+        jobs: eo.jobs.clone(),
+        source_revision: eo.source_revision.clone(),
+        builder_kind: eo.builder_kind.clone(),
+        builder_image: eo.builder_image.clone(),
+        allow_cargo_offline: eo.allow_cargo_offline,
+        artifact_class: class.clone(),
+        deployment_profile: profile.record.clone(),
+    };
+    let result = WorkspaceGates::load(root, &eo, &artifact, &class, &profile)
+        .and_then(|mut g| nv_stx_build::pipeline::build(&spec, &mut g, &out));
     match result {
         Ok(true) => Ok(true),
         Ok(false) => {
@@ -797,443 +559,242 @@ struct Profile {
     declares_cp015: bool,
 }
 
-#[allow(clippy::print_stdout)]
-fn build(
-    root: &Path,
-    o: &Opts,
-    artifact: &str,
-    class: &str,
-    profile: &Profile,
-    out: &Path,
-) -> Result<bool> {
-    let ws = Workspace::load(root)?;
-    let layers = Layers::load(root)?;
-    let policy = Policy::load(root)?;
-    let mut checks = BTreeMap::new();
-    let mut gate = |name: &str, ok: bool| {
-        checks.insert(name.to_owned(), if ok { "pass" } else { "fail" }.to_owned());
-        ok
-    };
-    // 1. workspace gates
-    let mut ok = gate(
-        "check-layers",
-        crate::layers::check(&ws, &layers).report("dist: check-layers"),
-    );
-    ok &= gate("check-seams", crate::seams::run(root, false)?);
-    ok &= gate("check-unsafe", crate::unsafe_check::run(root)?);
-    let deny = Command::new("cargo")
-        .current_dir(root)
-        .args(["deny", "--locked", "check", "bans", "licenses", "sources"])
-        .status()
-        .context("cargo-deny must be installed on the builder")?
-        .success();
-    ok &= gate("cargo-deny", deny);
-    // 2. resolved graph: feature audit and core-only closure
-    // An example links the package's dev-dependencies too, so its graph is `normal,dev` (a superset of what the
-    // example uses); a binary's graph stays `normal` (SEAM-01 0.6 §3.16).
-    let edges = if o.example.is_some() {
-        "normal,dev"
-    } else {
-        "normal"
-    };
-    let mut tree = Command::new("cargo");
-    tree.current_dir(root).args([
-        "tree", "--locked", "-e", edges, "--prefix", "none", "-f", "{p}|{f}", "-p", &o.package,
-        "--target", &o.target,
-    ]);
-    if o.no_default_features {
-        tree.arg("--no-default-features");
-    }
-    if !o.features.is_empty() {
-        tree.args(["--features", &o.features.join(",")]);
-    }
-    let nodes = parse_tree(&run_capture(&mut tree)?);
-    let mut audit = Findings::default();
-    audit_graph(&o.package, class, &nodes, &layers, &mut audit);
-    if class == "card" {
-        audit_profile(
-            &o.package,
-            profile.record.is_some(),
-            profile.declares_cp015,
-            &nodes,
-            &mut audit,
-        );
-    }
-    // SEAM-01 INV-WS-52: the built target's own sources (not the package's other targets) install aws-lc-rs as the
-    // process default when its rustls also has the ring provider; an unresolvable target leaves no source, so it fails
-    let (kind, tname) = match &o.example {
-        Some(e) => ("example", e.clone()),
-        None => ("bin", o.bin.clone().unwrap_or_else(|| o.package.clone())),
-    };
-    let bins: Vec<&crate::workspace::Target> = ws
-        .pkgs
-        .get(&o.package)
-        .map(|p| {
-            p.targets
-                .iter()
-                .filter(|t| t.kind.iter().any(|k| k == kind))
-                .collect()
+/// The workspace policy of `xtask dist` for the one build pipeline (SEAM-01 INV-WS-56). Every check, message and
+/// gate name is the one `dist` ran before 0.15.
+struct WorkspaceGates<'a> {
+    root: &'a Path,
+    o: &'a Opts,
+    artifact: &'a str,
+    class: &'a str,
+    profile: &'a Profile,
+    ws: Workspace,
+    layers: Layers,
+    policy: Policy,
+    vendored: crate::vendored::Registry,
+}
+
+impl<'a> WorkspaceGates<'a> {
+    fn load(
+        root: &'a Path,
+        o: &'a Opts,
+        artifact: &'a str,
+        class: &'a str,
+        profile: &'a Profile,
+    ) -> Result<Self> {
+        Ok(Self {
+            root,
+            o,
+            artifact,
+            class,
+            profile,
+            ws: Workspace::load(root)?,
+            layers: Layers::load(root)?,
+            policy: Policy::load(root)?,
+            vendored: crate::vendored::Registry::load(root)?,
         })
-        .unwrap_or_default();
-    let target = bins
-        .iter()
-        .find(|t| t.name == tname)
-        .or(if bins.len() == 1 { bins.first() } else { None });
-    let sources: Vec<(PathBuf, String)> = target
-        .map(|t| target_sources(&t.src_path))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| std::fs::read_to_string(&p).ok().map(|s| (p, s)))
-        .collect();
-    audit_default_provider(artifact, &nodes, &sources, &mut audit);
-    ok &= gate("release-feature-audit", audit.report("dist: feature audit"));
-    // CT-WS-14: the toolchain that builds is the pinned one, so the record's toolchain.rustc equals the pin of its
-    // own revision (checked here at build time, never against a later pin)
-    let mut pin_f = Findings::default();
-    let pin = crate::seams::parse_pin(
-        "rust-toolchain.toml",
-        &read(&root.join("rust-toolchain.toml"))?,
-        &mut pin_f,
-    )?;
-    if !rustc_matches_pin(&cmd_out_in(root, &["rustc", "-V"]), &pin.channel) {
-        pin_f.err(format!(
-            "INV-WS-12: `rustc -V` is not the pinned {} (CT-WS-14)",
-            pin.channel
-        ));
     }
-    ok &= gate("toolchain-pin", pin_f.report("dist: toolchain pin"));
-    if !ok {
-        return Ok(false);
-    }
-    let features = nodes
-        .iter()
-        .find(|n| n.name == o.package)
-        .map(|n| n.features.clone())
-        .unwrap_or_default();
-    // 3. fetch once, then build offline in a scrubbed environment
-    if !Command::new("cargo")
-        .current_dir(root)
-        .args(["fetch", "--locked", "--target", &o.target])
-        .status()?
-        .success()
-    {
-        bail!("cargo fetch --locked failed");
-    }
-    let lock_sha = sha256_file(&root.join("Cargo.lock"))?;
-    let rustc_vv = cmd_out_in(root, &["rustc", "-vV"]);
-    let rustc_v = rustc_vv.lines().next().unwrap_or_default().to_owned();
-    let host = rustc_vv
-        .lines()
-        .find_map(|l| l.strip_prefix("host: "))
-        .unwrap_or_default()
-        .to_owned();
-    let revision = match &o.source_revision {
-        Some(r) => r.clone(),
-        None => cmd_out(&["git", "-C", &root.to_string_lossy(), "rev-parse", "HEAD"])
-            .trim()
-            .to_owned(),
-    };
-    if revision.is_empty() {
-        bail!("no source revision: pass --source-revision when building from an archive");
-    }
-    let dirty = root.join(".git").exists()
-        && !cmd_out(&[
-            "git",
-            "-C",
-            &root.to_string_lossy(),
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
-        .trim()
-        .is_empty();
-    let netns = netns_available();
-    if !netns && o.profile == "release" && !o.allow_cargo_offline {
-        bail!(
-            "network isolation (`unshare -rn`) is unavailable; refusing a release build (INV-WS-29, CT-WS-17)"
-        );
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let cargo_home = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
-    let rustup_home = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{home}/.rustup"));
-    let mut b = if netns {
-        let mut c = Command::new("unshare");
-        c.args(["-rn", "cargo"]);
-        c
-    } else {
-        Command::new("cargo")
-    };
-    b.current_dir(root).env_clear();
-    b.env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("CARGO_HOME", &cargo_home)
-        .env("RUSTUP_HOME", &rustup_home)
-        .env("LANG", "C.UTF-8")
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("NV_STX_SOURCE_REVISION", &revision)
-        .env("NV_STX_BUILD_PROFILE", &o.profile)
-        .env("NV_STX_LOCK_SHA256", &lock_sha)
-        .env("NV_STX_TOOLCHAIN", &rustc_v);
-    b.args([
-        "build",
-        "--locked",
-        "--offline",
-        "-p",
-        &o.package,
-        "--target",
-        &o.target,
-    ]);
-    b.args(if o.profile == "release" {
-        vec!["--release"]
-    } else {
-        vec!["--profile", "dev"]
-    });
-    if let Some(bin) = &o.bin {
-        b.args(["--bin", bin]);
-    }
-    if let Some(ex) = &o.example {
-        b.args(["--example", ex]);
-    }
-    if let Some(j) = &o.jobs {
-        b.args(["-j", j]);
-    }
-    if o.no_default_features {
-        b.arg("--no-default-features");
-    }
-    if !o.features.is_empty() {
-        b.args(["--features", &o.features.join(",")]);
-    }
-    if !b.status().context("running cargo build")?.success() {
-        println!("dist: cargo build failed");
-        return Ok(false);
-    }
-    let built: PathBuf = built_path(root, o, artifact);
-    let raw = std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
-    // 4. ELF checks and linked-code check
-    let facts = elf_facts(&raw)?;
-    let mut elf = Findings::default();
-    check_elf(&facts, &o.target, &mut elf);
-    check_linked(artifact, &symbol_crates(&raw), &layers, &mut elf);
-    if !gate("elf", elf.report("dist: ELF and linked-code checks")) {
-        return Ok(false);
-    }
-    // 5. debug split
-    let build_id = facts.build_id.clone().unwrap_or_default();
-    let objcopy = if o.target.starts_with("aarch64") && !host.starts_with("aarch64") {
-        "aarch64-linux-gnu-objcopy"
-    } else {
-        "objcopy"
-    };
-    if build_id.len() < 4 {
-        bail!("build-id `{build_id}` is too short for a .build-id path (INV-WS-32)");
-    }
-    let dbg_rel = format!(".build-id/{}/{}.debug", &build_id[..2], &build_id[2..]);
-    let dbg = out.join(&dbg_rel);
-    std::fs::create_dir_all(dbg.parent().context("debug dir")?)?;
-    let bin_out = out.join(artifact);
-    run_capture(
-        Command::new(objcopy)
-            .arg("--only-keep-debug")
-            .arg(&built)
-            .arg(&dbg),
-    )?;
-    run_capture(
-        Command::new(objcopy)
-            .arg("--strip-debug")
-            .arg(format!("--add-gnu-debuglink={}", dbg.display()))
-            .arg(&built)
-            .arg(&bin_out),
-    )?;
-    let dbg_facts = elf_facts(&std::fs::read(&dbg)?)?;
-    if dbg_facts.build_id.as_deref() != Some(build_id.as_str()) {
-        bail!("debug file build-id does not match the executable (INV-WS-32)");
-    }
-    let stripped = std::fs::read(&bin_out)?;
-    // 6. SBOM, unsafe/FFI inventory, dependency closure
-    let lock = crate::util::parse_lock(&read(&root.join("Cargo.lock"))?)?;
-    let sums: BTreeMap<(String, String), String> = lock
-        .iter()
-        .filter_map(|e| Some(((e.name.clone(), e.version.clone()), e.checksum.clone()?)))
-        .collect();
-    let vendored = crate::vendored::Registry::load(root)?;
-    let vendored_tree = |name: &str, version: &str| -> Option<&crate::vendored::Tree> {
-        let tp = ws
+
+    fn vendored_tree(&self, name: &str, version: &str) -> Option<&crate::vendored::Tree> {
+        let tp = self
+            .ws
             .third_party
             .values()
             .find(|t| t.vendored && t.name == name && t.version == version)?;
-        vendored
-            .tree
-            .iter()
-            .find(|t| t.crates.iter().any(|c| c == name) && tp.dir.starts_with(root.join(&t.path)))
-    };
-    let closure_lines: Vec<String> = nodes
-        .iter()
-        .map(|n| {
-            let src = if ws.pkgs.contains_key(&n.name) {
-                "path"
-            } else if vendored_tree(&n.name, &n.version).is_some() {
-                "vendored"
-            } else {
-                "crates.io"
-            };
-            format!("{} {} {src}\n", n.name, n.version)
+        self.vendored.tree.iter().find(|t| {
+            t.crates.iter().any(|c| c == name) && tp.dir.starts_with(self.root.join(&t.path))
         })
-        .collect();
-    let closure_sha = sha256_hex(closure_lines.concat().as_bytes());
-    let components: Vec<serde_json::Value> = nodes
-        .iter()
-        .map(|n| {
-            let mut c = json!({"type": "library", "name": n.name, "version": n.version,
-                               "purl": format!("pkg:cargo/{}@{}", n.name, n.version)});
-            if let Some(s) = sums.get(&(n.name.clone(), n.version.clone())) {
-                c["hashes"] = json!([{"alg": "SHA-256", "content": s}]);
-            }
-            if let Some(t) = vendored_tree(&n.name, &n.version) {
-                vendored_provenance(&mut c, t);
-            }
-            c
-        })
-        .collect();
-    let sbom = json!({"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
-        "metadata": {"component": {"type": "application", "name": artifact, "version": ws.pkgs.get(&o.package).map(|p| p.version.clone())}},
-        "components": components});
-    let sbom_path = out.join("sbom.cdx.json");
-    std::fs::write(&sbom_path, serde_json::to_vec_pretty(&sbom)?)?;
-    let names: BTreeSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
-    let first_party_unsafe: Vec<serde_json::Value> = nodes
-        .iter()
-        .filter_map(|n| ws.pkgs.get(&n.name))
-        .filter(|p| p.meta_str("unsafe-policy").is_some_and(|x| x != "forbid"))
-        .map(|p| json!({"crate": p.name, "policy": p.meta_str("unsafe-policy"), "modules": p.meta_list("unsafe-modules")}))
-        .collect();
-    let mut closure_native = BTreeSet::new();
-    let mut third = Vec::new();
-    for tp in ws
-        .third_party
-        .values()
-        .filter(|t| names.contains(t.name.as_str()))
-    {
-        if nodes
-            .iter()
-            .any(|n| n.name == tp.name && n.version == tp.version)
-        {
-            let declared = policy.native().get(&tp.name);
-            if tp.links.is_some() || declared.is_some() {
-                closure_native.insert(tp.name.clone());
-                third.push(json!({"crate": tp.name, "version": tp.version, "links": tp.links,
-                                  "library": declared.and_then(|d| d.get("library")).and_then(|x| x.as_str())}));
-            }
+    }
+}
+
+impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
+    fn before_graph(&mut self) -> Result<Vec<(String, bool)>> {
+        let root = self.root;
+        let layers_ok = crate::layers::check(&self.ws, &self.layers).report("dist: check-layers");
+        let seams_ok = crate::seams::run(root, false)?;
+        let unsafe_ok = crate::unsafe_check::run(root)?;
+        let deny = Command::new("cargo")
+            .current_dir(root)
+            .args(["deny", "--locked", "check", "bans", "licenses", "sources"])
+            .status()
+            .context("cargo-deny must be installed on the builder")?
+            .success();
+        Ok(vec![
+            ("check-layers".to_owned(), layers_ok),
+            ("check-seams".to_owned(), seams_ok),
+            ("check-unsafe".to_owned(), unsafe_ok),
+            ("cargo-deny".to_owned(), deny),
+        ])
+    }
+
+    fn graph(&mut self, nodes: &[Node]) -> Result<Vec<(String, bool)>> {
+        let o = self.o;
+        let mut audit = Findings::default();
+        audit_graph(&o.package, self.class, nodes, &self.layers, &mut audit);
+        if self.class == "card" {
+            audit_profile(
+                &o.package,
+                self.profile.record.is_some(),
+                self.profile.declares_cp015,
+                nodes,
+                &mut audit,
+            );
         }
-    }
-    // SEAM-01 INV-WS-51: vendored third-party source is listed with its pin; native vendored code joins the
-    // native inventory (INV-WS-44).
-    let mut third_vendored = Vec::new();
-    for n in &nodes {
-        if let Some(t) = vendored_tree(&n.name, &n.version) {
-            third_vendored.push(json!({"crate": n.name, "version": n.version, "upstream": t.upstream,
-                                       "commit": t.commit, "tree_sha256": t.tree_sha256, "native": t.native}));
-            if t.native && closure_native.insert(n.name.clone()) {
-                third.push(json!({"crate": n.name, "version": n.version, "links": null,
-                                  "library": format!("vendored native code ({})", t.path)}));
-            }
-        }
-    }
-    let inventory = json!({"artifact": artifact, "first_party_unsafe": first_party_unsafe, "third_party_native": third,
-                           "third_party_vendored": third_vendored});
-    let mut inv = Findings::default();
-    inventory_complete(&inventory, &closure_native, &mut inv);
-    for c in &closure_native {
-        let vendored_native = nodes
-            .iter()
-            .any(|n| &n.name == c && vendored_tree(&n.name, &n.version).is_some_and(|t| t.native));
-        if !policy.native().contains_key(c) && !vendored_native {
-            inv.err(format!("INV-WS-44: {c} links native code but is not declared in dependency-policy.toml [native]"));
-        }
-    }
-    if !gate("unsafe-inventory", inv.report("dist: unsafe/FFI inventory")) {
-        return Ok(false);
-    }
-    let inv_path = out.join("unsafe-inventory.json");
-    std::fs::write(&inv_path, serde_json::to_vec_pretty(&inventory)?)?;
-    let cpu = cmd_out_in(root, &["rustc", "--print", "cfg", "--target", &o.target])
-        .lines()
-        .filter_map(|l| {
-            l.strip_prefix("target_feature=")
-                .map(|x| x.trim_matches('"').to_owned())
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let linker = if o.target.starts_with("aarch64") {
-        "aarch64-linux-gnu-gcc"
-    } else {
-        "cc"
-    };
-    let record = BuildRecord {
-        schema: evidence::BUILD_RECORD.into(),
-        artifact: artifact.to_owned(),
-        artifact_kind: record_kind(o),
-        package: o.package.clone(),
-        version: ws
+        // SEAM-01 INV-WS-52: the built target's own sources (not the package's other targets) install aws-lc-rs as
+        // the process default when its rustls also has the ring provider; an unresolvable target leaves no source,
+        // so it fails
+        let (kind, tname) = match &o.example {
+            Some(e) => ("example", e.clone()),
+            None => ("bin", o.bin.clone().unwrap_or_else(|| o.package.clone())),
+        };
+        let bins: Vec<&crate::workspace::Target> = self
+            .ws
             .pkgs
             .get(&o.package)
-            .map(|p| p.version.clone())
-            .unwrap_or_default(),
-        artifact_class: class.to_owned(),
-        // SEAM-01 INV-WS-55: (§3.22, D35 item 2) `generic-host` for a generic build, nothing for `bluefield` (absent
-        // means `bluefield`, so those records keep their bytes). Both SEAM-19 step-4 verifiers still refuse the field
-        // until the C1/C2/C9 change, so a generic artifact builds but cannot be packaged yet: that fails closed.
-        deployment_profile: profile.record.clone(),
-        profile: o.profile.clone(),
-        target: o.target.clone(),
-        cpu_baseline: cpu,
-        features,
-        source: Source {
-            revision,
-            dirty,
-            tree_sha256: tree_digest(root)?,
-        },
-        lockfile_sha256: lock_sha,
-        dependency_closure_sha256: closure_sha,
-        toolchain: Toolchain {
-            rustc: rustc_vv.trim().to_owned(),
-            cargo: cmd_out(&["cargo", "-V"]).trim().to_owned(),
-            host,
-            linker: cmd_out(&[linker, "--version"])
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-        },
-        builder: Builder {
-            image: builder_image(&o.builder_image),
-            network: if netns { "offline" } else { "cargo-offline" }.into(),
-            kind: o.builder_kind.clone(),
-        },
-        native_sdk: None,
-        binary: Binary {
-            sha256: sha256_hex(&stripped),
-            size_bytes: u64::try_from(stripped.len())?,
-            build_id,
-            elf_machine: facts.machine.clone(),
-            glibc_max: glibc_max(&facts),
-            needed: facts.needed.clone(),
-        },
-        debug: Debug {
-            path: dbg_rel,
-            sha256: sha256_file(&dbg)?,
-        },
-        sbom: Digest {
-            sha256: sha256_file(&sbom_path)?,
-        },
-        unsafe_inventory: Digest {
-            sha256: sha256_file(&inv_path)?,
-        },
-        checks,
-    };
-    let tmp = out.join("build-record.v1.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&record)?)?;
-    std::fs::rename(&tmp, out.join("build-record.v1.json"))?;
-    println!("dist: wrote {}", out.join("build-record.v1.json").display());
-    Ok(true)
+            .map(|p| {
+                p.targets
+                    .iter()
+                    .filter(|t| t.kind.iter().any(|k| k == kind))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target = bins
+            .iter()
+            .find(|t| t.name == tname)
+            .or(if bins.len() == 1 { bins.first() } else { None });
+        let sources: Vec<(PathBuf, String)> = target
+            .map(|t| target_sources(&t.src_path))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| std::fs::read_to_string(&p).ok().map(|s| (p, s)))
+            .collect();
+        audit_default_provider(self.artifact, nodes, &sources, &mut audit);
+        Ok(vec![(
+            "release-feature-audit".to_owned(),
+            audit.report("dist: feature audit"),
+        )])
+    }
+
+    fn toolchain_pin(&mut self, rustc_v: &str) -> Result<Vec<(String, bool)>> {
+        // CT-WS-14: the toolchain that builds is the pinned one, so the record's toolchain.rustc equals the pin of
+        // its own revision (checked here at build time, never against a later pin)
+        let mut pin_f = Findings::default();
+        let pin = crate::seams::parse_pin(
+            "rust-toolchain.toml",
+            &read(&self.root.join("rust-toolchain.toml"))?,
+            &mut pin_f,
+        )?;
+        if !rustc_matches_pin(rustc_v, &pin.channel) {
+            pin_f.err(format!(
+                "INV-WS-12: `rustc -V` is not the pinned {} (CT-WS-14)",
+                pin.channel
+            ));
+        }
+        Ok(vec![(
+            "toolchain-pin".to_owned(),
+            pin_f.report("dist: toolchain pin"),
+        )])
+    }
+
+    fn elf(&mut self, elf_errors: Vec<String>, raw: &[u8]) -> bool {
+        let mut elf = Findings::default();
+        for e in elf_errors {
+            elf.err(e);
+        }
+        check_linked(self.artifact, &symbol_crates(raw), &self.layers, &mut elf);
+        elf.report("dist: ELF and linked-code checks")
+    }
+
+    fn source_of(&self, n: &Node) -> &'static str {
+        if self.ws.pkgs.contains_key(&n.name) {
+            "path"
+        } else if self.vendored_tree(&n.name, &n.version).is_some() {
+            "vendored"
+        } else {
+            "crates.io"
+        }
+    }
+
+    fn sbom_component(&self, n: &Node, c: &mut serde_json::Value) {
+        if let Some(t) = self.vendored_tree(&n.name, &n.version) {
+            vendored_provenance(c, t);
+        }
+    }
+
+    fn declared(&self) -> Vec<String> {
+        [
+            "check-layers",
+            "check-seams",
+            "check-unsafe",
+            "cargo-deny",
+            "release-feature-audit",
+            "toolchain-pin",
+            "elf",
+            "unsafe-inventory",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    fn inventory(&mut self, nodes: &[Node]) -> Result<Option<serde_json::Value>> {
+        let (ws, policy) = (&self.ws, &self.policy);
+        let names: BTreeSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        let first_party_unsafe: Vec<serde_json::Value> = nodes
+            .iter()
+            .filter_map(|n| ws.pkgs.get(&n.name))
+            .filter(|p| p.meta_str("unsafe-policy").is_some_and(|x| x != "forbid"))
+            .map(|p| json!({"crate": p.name, "policy": p.meta_str("unsafe-policy"), "modules": p.meta_list("unsafe-modules")}))
+            .collect();
+        let mut closure_native = BTreeSet::new();
+        let mut third = Vec::new();
+        for tp in ws
+            .third_party
+            .values()
+            .filter(|t| names.contains(t.name.as_str()))
+        {
+            if nodes
+                .iter()
+                .any(|n| n.name == tp.name && n.version == tp.version)
+            {
+                let declared = policy.native().get(&tp.name);
+                if tp.links.is_some() || declared.is_some() {
+                    closure_native.insert(tp.name.clone());
+                    third.push(json!({"crate": tp.name, "version": tp.version, "links": tp.links,
+                                      "library": declared.and_then(|d| d.get("library")).and_then(|x| x.as_str())}));
+                }
+            }
+        }
+        // SEAM-01 INV-WS-51: vendored third-party source is listed with its pin; native vendored code joins the
+        // native inventory (INV-WS-44).
+        let mut third_vendored = Vec::new();
+        for n in nodes {
+            if let Some(t) = self.vendored_tree(&n.name, &n.version) {
+                third_vendored.push(json!({"crate": n.name, "version": n.version, "upstream": t.upstream,
+                                           "commit": t.commit, "tree_sha256": t.tree_sha256, "native": t.native}));
+                if t.native && closure_native.insert(n.name.clone()) {
+                    third.push(json!({"crate": n.name, "version": n.version, "links": null,
+                                      "library": format!("vendored native code ({})", t.path)}));
+                }
+            }
+        }
+        let inventory = json!({"artifact": self.artifact, "first_party_unsafe": first_party_unsafe, "third_party_native": third,
+                               "third_party_vendored": third_vendored});
+        let mut inv = Findings::default();
+        inventory_complete(&inventory, &closure_native, &mut inv);
+        for c in &closure_native {
+            let vendored_native = nodes.iter().any(|n| {
+                &n.name == c
+                    && self
+                        .vendored_tree(&n.name, &n.version)
+                        .is_some_and(|t| t.native)
+            });
+            if !policy.native().contains_key(c) && !vendored_native {
+                inv.err(format!("INV-WS-44: {c} links native code but is not declared in dependency-policy.toml [native]"));
+            }
+        }
+        Ok(inv
+            .report("dist: unsafe/FFI inventory")
+            .then_some(inventory))
+    }
 }
 
 /// `dist-compare <a> <b>` entry point.
@@ -1246,6 +807,7 @@ pub fn run_compare(a: &Path, b: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::run_capture;
 
     fn layers() -> Layers {
         Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap()

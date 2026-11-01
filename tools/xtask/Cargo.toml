@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-testkit = { workspace = true }
+# SEAM-01 0.15 (INV-WS-56): the one build pipeline `dist` runs, with the workspace gates as its policy
+nv-stx-build = { workspace = true }
 anyhow = { workspace = true }
 object = { workspace = true }
 regex = { workspace = true }
