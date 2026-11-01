@@ -2040,6 +2040,7 @@ name = "nv-stx-transport"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "nv-stx-types",
  "rustix",
 ]
 
