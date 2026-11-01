@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -1196,6 +1196,24 @@ Consumer contract [PROPOSED] following [ARCH] namespace-bound subscriptions over
 
 Class filter [PROPOSED] (SEAM-25 OD-BIL-11): a consumer registers a `class_filter` in its OutboxConsumer record, and `read_outbox` takes a `class_filter` that must be a subset of it (empty = the registered set). The broker returns only events of those classes plus the frontier reached, so the consumer acknowledges the whole range it was shown without ever receiving other classes; for example CP-023 registers `cp023.metering` with `["metering.evidence"]` and never sees object events that may carry keys.
 
+Frontier v1 and stream consistency [PROPOSED] (0.3):
+- **Frontier.** A Frontier is the namespace's partition count `P` (1..=256) and, for each partition, the last `commit_order` read. `OutboxPartitionHead.next_order` starts at 1, so `commit_order` starts at 1 and 0 means that nothing has been read in that partition yet.
+- **Consistent batch.** A delivery batch (`read_outbox`, or §3.16 `InvalidationDelivery::Batch`) is consistent when all of the following hold:
+  - its `from` equals the consumer's previous `reached`, with the same `P`;
+  - `reached[p] ≥ from[p]` for every partition;
+  - every event has `partition < P` and `from[partition] < commit_order ≤ reached[partition]`;
+  - commit orders strictly increase within a partition.
+  Commit orders missing between consecutive events, or between the last event and `reached`, are class-filter skips, never gaps.
+- **Gaps.** Any other batch is a gap (INV-MD-31: a gap is an error, not a loss). An nv-stx-lb consumer drops the namespace's hints and limit terms and resubscribes (§3.16).
+- **Reset.** In each of these cases the adapter answers `SubscribeInvalidations` with `ResetRequired { resume_from }` and never streams from that start:
+  - a backlog overflow;
+  - `from[p]` below partition `p`'s retained floor;
+  - `from[p]` above head `p`;
+  - a `P` that differs from the namespace's.
+  `resume_from` is the partition heads at the read timestamp. On `ResetRequired`, the nv-stx-lb consumer acts exactly as for a gap: it drops the namespace's hints **and limit terms**. It re-reads limits through `LookupLimits` before it enforces any limit term again (a skipped `limits.changed` must never leave stale shares in force, SEAM-21 §3.11), and then resumes from `resume_from`. Skipping history is safe for hints because they are only an optimization (§3.16); it is safe for limits only because of that re-read.
+- **Event classes on the LB stream.** `InvalidationEvent.class` is an `EventClass` of the §3.6.6 registry, and the stream carries only `routing.invalidate` and `limits.changed`. An event of any other class in a batch makes the batch inconsistent. Its `data` is at most 16 KiB.
+- **Code.** `nv-stx-metadata::outbox`: `Frontier`, `EventClass`, `check_batch` on the consumer side and `start` on the adapter side. CT-MD-65's unit half is `tests/ct_md_65_invalidation_stream.rs`.
+
 Backed-up mutations [PROPOSED] (SEAM-24 OD-BAK-07 (a)): every transaction that mutates a backed-up family carries its `touched_keys` in its outbox events (§3.6.6), so CP-005 can copy exactly the changed records between barriers without scanning.
 
 Mandatory consumers [PROPOSED]: active backup policies (CP-005), `audit-sealer` (SEAM-18 §3.8 R1 sealing; registered at namespace creation) and metering (`cp023.metering`, SEAM-25 §3.10). Audit export is not an outbox consumer: CP-006 reads the sealed R1 batches (`0x90`) through AuditExportCursor `0x93` (SEAM-18 §3.8).
@@ -2100,3 +2118,9 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.1 | 31 October 2026 | 31 October 2026: operator decision D24 recorded (single card, 1 TB NVMe development storage); §12 OD-MD-21 outcome replaced (D24 supersedes D5 for development data): TiKV/PD development state lives on the 1 TB NVMe `/mnt/kingston1tb`, not on the card's boot SSD, which carries only the OS, installed nv-stx software, configuration and host journal, and option (c) is appended; §9 M0 and DEV-0 rows and the fsp01 metadata-directory note move TiKV/PD to the 1 TB NVMe, label every result from it development storage evidence only, record that metadata WAL/SST on DPU-owned NVMe isolated from bulk writes (MVP §5 L365; §18 L1232) is not shown on fsp01, and state that multi-card, BF4 and card-owned-disk items are release-gate evidence that never gates a development stage; §14 trace row added. Version unchanged (pre-freeze); no ID renumbered, retired or added. Guarding skill updated.
 - 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the §9 fsp01 storage note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); its boot-NVMe sentence and the OD-MD-21 outcome's boot-SSD sentence add the colocated development KMS state at `/var/lib/nv-stx/dev/kms` (D28 (a)); the outcome is otherwise unchanged; the off-card glibc 2.35 build target and the 64 KiB value bounds are unchanged; version unchanged (editorial, no contract change) |
 - 0.2 | 1 November 2026 | WP-M0-11 task 3 (continuation tokens, MD side), by lane nv-stx5; [PROPOSED]. §3.10 gains the payload v1 byte rules: big-endian, table order without padding, empty `resume` allowed, the `resume_flags` bits (0 exclusive, 1 after-common-prefix; others zero), `snapshot_lease_id` present exactly for `token_kind` 7 and never all zero (SEAM-02 INV-DM-24), `policy_generation` never 0 (SEAM-02 INV-DM-22), `sub_kind` per token kind, no trailing bytes, at most 2,048 bytes, every violation `MD_TOKEN_INVALID` with no detail. `principal_hash` and `query_fingerprint` are SHA-256 values computed by CP-019; their canonical inputs are fixed with the broker. Implemented in `nv-stx-metadata::token`, with golden vectors from `tools/fixture-ref/md_token.py`. CT-MD-17's payload-side unit half is covered. No family tag, key byte, error code or ID is added or renumbered |
+- 0.3 | 1 November 2026 | WP-M0-11 task 7 (off-card slice, invalidation stream), by lane nv-stx5; [PROPOSED]. §3.12 gains "Frontier v1 and stream consistency":
+  - a Frontier is `P` plus the last `commit_order` read per partition; `next_order` starts at 1, so 0 means nothing read;
+  - a batch is consistent when `from` equals the previous `reached` with the same `P`, `reached ≥ from`, and every event lies in `(from, reached]` with orders strictly increasing per partition; filtered skips are never gaps, and anything else is a gap (INV-MD-31);
+  - the adapter answers `ResetRequired { resume_from = heads }` on overflow, on a `from` behind the retained floor or ahead of the head, or on a `P` mismatch; on a reset, as on a gap, the LB drops the namespace's hints and limit terms and re-reads limits through `LookupLimits` before enforcing (owner ruling on #220);
+  - the LB stream carries only the `routing.invalidate` and `limits.changed` classes, with `data` of at most 16 KiB.
+  Implemented in `nv-stx-metadata::outbox` (`Frontier`, the §3.6.6 `EventClass` registry, `check_batch`, `start`); CT-MD-65's unit half (invalidation stream) is covered. No family tag, key byte, error code or ID is added or renumbered |
