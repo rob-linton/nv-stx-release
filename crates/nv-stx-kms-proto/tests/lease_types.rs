@@ -285,6 +285,39 @@ fn hop_labels_are_checked() {
 }
 
 #[test]
+fn hop_labels_are_name_types_and_hops_are_distinct() {
+    // Rule 7 (0.3): at most 63 bytes, the SEAM-02 name type; 63 accepted, 64 refused.
+    let hsm = profile("kms-custody-external-hsm", 1);
+    assert!(HopProtection::new("a".repeat(63), hsm.clone()).is_ok());
+    assert_eq!(
+        HopProtection::new("a".repeat(64), hsm.clone()),
+        Err(TransportReportError::HopLabel)
+    );
+    // A multi-byte label is measured in bytes: 21 three-byte characters = 63 bytes passes, 22 = 66 fails.
+    assert!(HopProtection::new("€".repeat(21), hsm.clone()).is_ok());
+    assert_eq!(
+        HopProtection::new("€".repeat(22), hsm.clone()),
+        Err(TransportReportError::HopLabel)
+    );
+    // Distinct hops: the same hop twice is refused; two different hops are kept, in canonical order.
+    let a = HopProtection::new("kms-to-hsm".to_owned(), hsm.clone()).unwrap();
+    let b = HopProtection::new("hsm-backup".to_owned(), hsm.clone()).unwrap();
+    assert_eq!(
+        build(KeyTransportReportParts {
+            downstream_hops: vec![a.clone(), a.clone()],
+            ..hybrid_dedicated()
+        }),
+        Err(TransportReportError::DuplicateHop)
+    );
+    let r = build(KeyTransportReportParts {
+        downstream_hops: vec![a.clone(), b.clone()],
+        ..hybrid_dedicated()
+    })
+    .unwrap();
+    assert_eq!(r.downstream_hops(), &[b, a]);
+}
+
+#[test]
 fn meets_profile_accepts_the_pinned_hybrid_session() {
     // PRESERVE half for every refusal below; resumption with a fresh exchange is acceptable too.
     build(hybrid_dedicated())
