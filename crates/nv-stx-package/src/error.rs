@@ -26,8 +26,11 @@ pub enum DepCode {
     PrivilegeExceeded,
     /// Step 8: resources do not fit the staging budget or preset.
     PresetUnfit,
-    /// Step 8 for `plugin`/`provider`: SEAM-16 V8-V12 are not implemented here, so the artifact is refused (fail
-    /// closed), never passed. Not a registered code.
+    /// Step 8 for `plugin`/`provider`: a SEAM-16 extension check (V8-V12, SEAM-16 §3.6) refused the artifact; the
+    /// detail starts with the §3.6 reason (`error_declaration_invalid`, ...). Kind `validation_failed` (SEAM-20 §3.6).
+    ExtPackageRejected,
+    /// Step 8 for `plugin`/`provider`: SEAM-16 V8-V11 are not implemented here, so an artifact that passed V12 is
+    /// still refused (fail closed), never passed. Not a registered code.
     ExtensionChecksNotImplemented,
     /// Step 9: source content, scripts or a non-ELF entrypoint.
     SourceArtifactRejected,
@@ -59,6 +62,7 @@ impl DepCode {
             DepCode::DependencyMissing => "DEP_DEPENDENCY_MISSING",
             DepCode::PrivilegeExceeded => "DEP_PRIVILEGE_EXCEEDED",
             DepCode::PresetUnfit => "DEP_PRESET_UNFIT",
+            DepCode::ExtPackageRejected => "EXT_PACKAGE_REJECTED",
             DepCode::ExtensionChecksNotImplemented => "EXT_CHECKS_NOT_IMPLEMENTED",
             DepCode::SourceArtifactRejected => "DEP_SOURCE_ARTIFACT_REJECTED",
             DepCode::SignatureRequired => "DEP_SIGNATURE_REQUIRED",
@@ -82,6 +86,7 @@ impl DepCode {
             DepCode::DependencyMissing => 7,
             DepCode::PrivilegeExceeded
             | DepCode::PresetUnfit
+            | DepCode::ExtPackageRejected
             | DepCode::ExtensionChecksNotImplemented => 8,
             DepCode::SourceArtifactRejected => 9,
             DepCode::SignatureRequired | DepCode::SignerNotTrusted => 10,
