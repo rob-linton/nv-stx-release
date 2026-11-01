@@ -1243,12 +1243,15 @@ mod tests {
 
     #[test]
     fn d33_drive_failure_bits_abort_in_stop_and_label_modes() {
-        // D33: bits 2 (reliability degraded) and 3 (media read-only), and bit 0 (spare), stop the run in every mode,
+        // D33: every critical_warning bit other than bit 1 (here 2, 3, 0, 4 and a reserved bit) stops the run in every mode,
         // during the run and at the baseline sample.
         let cases = [
             (0b100_u64, "nvme-critical-warning-reliability"),
             (0b1000, "nvme-critical-warning-read-only"),
             (0b1, "nvme-critical-warning-spare"),
+            // Every bit other than bit 1 aborts (SEAM-19 owner review of #175): bit 4 and a reserved bit.
+            (1 << 4, "nvme-critical-warning-volatile-backup"),
+            (1 << 6, "nvme-critical-warning-unknown-bit"),
         ];
         for mode in [OnThrottle::Stop, OnThrottle::Label] {
             for (bits, trigger) in cases {

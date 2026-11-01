@@ -282,22 +282,31 @@ pub fn nvme_critical(start: &NvmeThermal, now: &NvmeThermal) -> bool {
 }
 
 /// Drive protection (XO decision from standing orders, 1 November 2026 (D33)): the boot NVMe's `critical_warning`
-/// drive-failure bits end the run as an abort in every `on_throttle` mode, checked on every sample, the baseline
-/// included (a drive that is already degraded is not run on). Bit 3 (media read-only), bit 2 (reliability degraded)
-/// and bit 0 (available spare below threshold), most severe first. Bit 1 (over-temperature) is a temperature reading:
-/// it is recorded in [`NvmeCriticalWarning`] and never pulls a run back (D33, applying the operator's "don't
-/// arbitrarily throttle yourself based on the temperature"). Returns the trigger.
+/// bits other than bit 1 end the run as an abort in every `on_throttle` mode, checked on every sample, the baseline
+/// included (a drive that is already degraded is not run on). Most severe first: bit 3 (media read-only), bit 2
+/// (reliability degraded), bit 0 (available spare below threshold), bit 4 (volatile memory backup failed), bit 5
+/// (persistent memory region read-only), then any other set bit (reserved today) as
+/// `nvme-critical-warning-unknown-bit`. Bit 1 (over-temperature) is a temperature reading: it is recorded in
+/// [`NvmeCriticalWarning`] and never pulls a run back (D33, applying the operator's "don't arbitrarily throttle
+/// yourself based on the temperature"; every other bit aborts, SEAM-19 owner review of #175). Returns the trigger.
 pub fn nvme_drive_failure(now: &NvmeThermal) -> Option<&'static str> {
-    let w = now.critical_warning;
-    if w & 0b1000 != 0 {
-        Some("nvme-critical-warning-read-only")
-    } else if w & 0b0100 != 0 {
-        Some("nvme-critical-warning-reliability")
-    } else if w & 0b0001 != 0 {
-        Some("nvme-critical-warning-spare")
-    } else {
-        None
+    const NAMED: [(u64, &str); 5] = [
+        (1 << 3, "nvme-critical-warning-read-only"),
+        (1 << 2, "nvme-critical-warning-reliability"),
+        (1 << 0, "nvme-critical-warning-spare"),
+        (1 << 4, "nvme-critical-warning-volatile-backup"),
+        (1 << 5, "nvme-critical-warning-pmr-read-only"),
+    ];
+    let w = now.critical_warning & !(1 << 1);
+    if w == 0 {
+        return None;
     }
+    Some(
+        NAMED
+            .iter()
+            .find(|(bit, _)| w & bit != 0)
+            .map_or("nvme-critical-warning-unknown-bit", |(_, name)| name),
+    )
 }
 
 /// Boot-NVMe throttle rule (D25 as corrected by D32, 1 November 2026): a new T1 or T2 transition, growth of the T2
@@ -555,7 +564,7 @@ pub struct GuardResult {
     #[serde(default)]
     pub nvme_warning: Option<NvmeWarningTime>,
     /// The boot NVMe's `critical_warning` field over the run: recorded in every run (D33; `None` when the smart-log
-    /// source never ran). Bit 1 here is information only; bits 0, 2 and 3 abort the run ([`nvme_drive_failure`]).
+    /// source never ran). Bit 1 here is information only; every other bit aborts the run ([`nvme_drive_failure`]).
     #[serde(default)]
     pub nvme_critical_warning: Option<NvmeCriticalWarning>,
     /// The fixture root, when the run was a host fixture run (never set on a card run).
@@ -919,9 +928,24 @@ mod tests {
         assert_eq!(nvme_drive_failure(&with(0)), None);
         assert_eq!(nvme_drive_failure(&with(0b10)), None);
         assert_eq!(nvme_throttled(&s, &with(0b10), 60.0, 0.0, None), None);
-        // Bits 4-7 are recorded only.
-        assert_eq!(nvme_drive_failure(&with(0b1111_0000)), None);
-        // DENY: each drive-failure bit aborts; with several set, the most severe names the trigger.
+        // DENY: every bit other than bit 1 aborts: bit 4, bit 5, and a reserved bit (alone, or beside bit 1).
+        assert_eq!(
+            nvme_drive_failure(&with(1 << 4)),
+            Some("nvme-critical-warning-volatile-backup")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with(1 << 5)),
+            Some("nvme-critical-warning-pmr-read-only")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with(1 << 6)),
+            Some("nvme-critical-warning-unknown-bit")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with((1 << 7) | 0b10)),
+            Some("nvme-critical-warning-unknown-bit")
+        );
+        // Each drive-failure bit aborts; with several set, the most severe names the trigger.
         assert_eq!(
             nvme_drive_failure(&with(0b1)),
             Some("nvme-critical-warning-spare")

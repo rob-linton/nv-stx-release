@@ -75,7 +75,7 @@ glibc 2.35. D27: `ring` only inside third-party crates (SEAM-01 0.2). D28 (a): t
 `/var/lib/nv-stx/dev/kms` on the boot SSD. D29: stage answers (GDB via the console channel; DEV-4 Q5/Q12). D30: no
 publication-age quarantine in the product gate (SEAM-01 0.4). D32 corrects D25: the boot NVMe's warning-temperature
 time is recorded, never a pull-back, and critical-temperature time aborts a run in every mode (SEAM-19 0.8 §3.27).
-D33 (XO decision from standing orders): the drive's `critical_warning` bits 0, 2 and 3 abort a run in every mode,
+D33 (XO decision from standing orders): every `critical_warning` bit of the drive other than bit 1 aborts a run in every mode,
 and bit 1 (over-temperature) is recorded, never a pull-back (SEAM-19 0.10 §3.27). Seam text
 not yet swept is read through OPERATOR-DECISIONS.md "Reading rule for D25-D29"; the seam documents were swept on
 1 November 2026 (SEAM-10, owned by another lane, excepted).
