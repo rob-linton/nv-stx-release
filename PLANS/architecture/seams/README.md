@@ -1087,31 +1087,31 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 
 | ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
 |---|---|---|---|---|
-| OD-DEP-01 | Container of the core-only package for "one package-manager operation", and whether "offline verification/install and inventory/removal through … | (a'): the package manager can verify, install, inventory and remove offline with normal host … | M0 | open |
-| OD-DEP-02 | Core upgrade mechanism | (a) | M0 | open |
-| OD-DEP-03 | New core never reaches readiness before commit | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized … | M0 | open |
-| OD-DEP-04 | Agent privilege model | (a) | M0 | open |
-| OD-DEP-05 | Role unit lifecycle | (a) (single lifecycle owner, MVP §3 L170) | M0 | open |
+| OD-DEP-01 | Container of the core-only package for "one package-manager operation", and whether "offline verification/install and inventory/removal through … | (a'): the package manager can verify, install, inventory and remove offline with normal host … | M0 | closed in draft |
+| OD-DEP-02 | Core upgrade mechanism | (a) | M0 | closed in draft |
+| OD-DEP-03 | New core never reaches readiness before commit | (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized … | M0 | closed in draft |
+| OD-DEP-04 | Agent privilege model | (a) | M0 | closed in draft |
+| OD-DEP-05 | Role unit lifecycle | (a) (single lifecycle owner, MVP §3 L170) | M0 | closed in draft |
 | OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (d) root-owned `nvstx-worker@<uid>` template started by systemd, storage without capabilities, polkit start/stop/kill only (D-9, SEAM-19 0.6); open until the card window's kernel log; decide with SEAM-16 | M0 (SEAM-16), after that window | open |
 | OD-DEP-07 | Artifact container | Closed in draft (0.4, for nv-stx review): (a), `.nvx` v1 byte rules in `schemas/formats/artifact-container.v1.md` | M0 freeze | closed in draft |
 | OD-DEP-08 | Signature envelope and algorithms | Closed in draft (0.4, for nv-stx review): (a) DSSE v1, Ed25519 raw and ECDSA P-256 DER; ML-DSA-65 reserved; `fixture-` key prefix reserved | M0 freeze | closed in draft |
 | OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | Closed in draft (0.4, for nv-stx review): the §3.14 list of ten kinds | M0 (with SEAM-16/17/23) | closed in draft |
-| OD-DEP-10 | Journal payload encoding | deterministic CBOR (compact, bounded state budget) | M0 | open |
-| OD-DEP-11 | Bootstrap file format | TOML with the same key names; `nv-stxctl` may accept YAML for authoring desired state | M0 | open |
-| OD-DEP-12 | Name of the mode counter (PDE "transition generation" vs DIST "mode epoch") | `development_epoch` (`DevelopmentEpoch`, SEAM-02) everywhere; no alias | M0 | open |
-| OD-DEP-13 | Local privileged path for `development enable/disable` | (a); fail closed when the agent is down | M0 | open |
+| OD-DEP-10 | Journal payload encoding | deterministic CBOR (compact, bounded state budget) | M0 | closed in draft |
+| OD-DEP-11 | Bootstrap file format | TOML with the same key names; `nv-stxctl` may accept YAML for authoring desired state | M0 | closed in draft |
+| OD-DEP-12 | Name of the mode counter (PDE "transition generation" vs DIST "mode epoch") | `development_epoch` (`DevelopmentEpoch`, SEAM-02) everywhere; no alias | M0 | closed in draft |
+| OD-DEP-13 | Local privileged path for `development enable/disable` | (a); fail closed when the agent is down | M0 | closed in draft |
 | OD-DEP-14 | KMS state store process model | (a), library chosen by SEAM-22 at M0 (MVP §10 L676) | M0 (SEAM-22) | open |
 | OD-DEP-15 | Verifier placement and member count (the architecture places the pool in "trusted shared management services" on admitted cards, MVP §3 L169, L260 … | (a), with (b) allowed; (c) is excluded because it would put a server service off BlueField (MVP §22 … | M0 (SEAM-13) | open |
-| OD-DEP-16 | Production platform, process identity and HA model of the headless console backend (OD-WS-09; the verifier is fixed to admitted BlueField cards by … | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console … | M0 | open |
-| OD-DEP-17 | Where configuration preview workers run (PCFG §3 L81) | storage extension host (or CP-023 process when no data service), never the agent; absent ⇒ "pending … | M0 (SEAM-16/17) | open |
+| OD-DEP-16 | Production platform, process identity and HA model of the headless console backend (OD-WS-09; the verifier is fixed to admitted BlueField cards by … | (a) per "all server services on Arm" (MVP §22 L1592), with workstation targets for the PDK console …; closed by operator decision (D29 (4)): x86_64 Linux on `mgmt-host` | M0 | closed in draft |
+| OD-DEP-17 | Where configuration preview workers run (PCFG §3 L81) | storage extension host (or CP-023 process when no data service), never the agent; absent ⇒ "pending … | M0 (SEAM-16/17) | closed in draft |
 | OD-DEP-18 | `nv-stx-agent` and the built-in management host as one process and binary | Closed: operator decision, 31 October 2026 (D16): one process and binary (MVP §3 L187 "one supervised resident host process"); interpretation, MVP text unchanged; same decision as SEAM-17 OD-MGT-30 | M0; closed 31 October 2026 | closed in draft |
-| OD-DEP-19 | Top-level `packaging/` directory | add (SEAM-01 to confirm) | M0 (SEAM-01) | open |
+| OD-DEP-19 | Top-level `packaging/` directory | add (SEAM-01 to confirm) | M0 (SEAM-01) | closed in draft |
 | OD-DEP-20 | Pointer: fsp01 development storage (host-exported NVMe-oF XFS disk), owned by SEAM-04 OD-PF-20 | Closed with SEAM-04 OD-PF-20 (operator decisions, 31 October 2026, D5, D7, D24): the XFS pool and the TiKV/PD state (`nv-stx-meta/` beside the pool root) on `/mnt/kingston1tb`, labelled development-only, BOM `qualification_eligible = false`; the boot SSD holds only OS, software, config, host journal and the dev KMS state (D28 (a)); DPU-owned-disk evidence is release-gate evidence on operator-provided hardware | DEV-0 (operator and M0 review, with SEAM-04); closed 31 October 2026 (D5, D7, D24) | closed in draft |
-| OD-DEP-21 | Agent `WatchdogSec` vs idle wakeups | 60 s (one ping per 30 s), measured against the wakeup target | M0 | open |
+| OD-DEP-21 | Agent `WatchdogSec` vs idle wakeups | 60 s (one ping per 30 s), measured against the wakeup target | M0 | closed in draft |
 | OD-DEP-22 | Revoking development SSH access on disable | runbook plus recorded fingerprints; helper verb only if M0 qualifies a safe edit of … | DEV-1 | open |
-| OD-DEP-23 | Minimum systemd/cgroup for qualified OSes | require unified v2; preflight fails with `DEP_PLATFORM_UNSUPPORTED` otherwise | M0 | open |
-| OD-DEP-24 | Pointer: upload route for core artifacts, owned by SEAM-17 OD-MGT-05 (also SEAM-23 OD-CON-21) | (a): one uploads route with an immutable `artifact_kind` | M0 (SEAM-17, with SEAM-19, SEAM-23) | open |
-| OD-DEP-25 | Pointer: "explicitly configured recovery HTTPS access" (ADMIN §9.4 L320), owned by SEAM-12 OD-NET-05 (also SEAM-17 OD-MGT-07) | (a): a route family on `agent.mgmt`, disabled unless configured; no second listener | M0 (SEAM-12, with SEAM-17) | open |
+| OD-DEP-23 | Minimum systemd/cgroup for qualified OSes | require unified v2; preflight fails with `DEP_PLATFORM_UNSUPPORTED` otherwise | M0 | closed in draft |
+| OD-DEP-24 | Pointer: upload route for core artifacts, owned by SEAM-17 OD-MGT-05 (also SEAM-23 OD-CON-21) | (a): one uploads route with an immutable `artifact_kind` | M0 (SEAM-17, with SEAM-19, SEAM-23) | closed in draft |
+| OD-DEP-25 | Pointer: "explicitly configured recovery HTTPS access" (ADMIN §9.4 L320), owned by SEAM-12 OD-NET-05 (also SEAM-17 OD-MGT-07) | (a): a route family on `agent.mgmt`, disabled unless configured; no second listener | M0 (SEAM-12, with SEAM-17) | closed in draft |
 | OD-DEP-26 | CP-020 publisher and 1 Hz baseline process model | separate process with its own budget ("resource-bounded companion", MVP §16 L1141) | M0 (SEAM-18) | open |
 | OD-DEP-27 | Do `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms` expose their own management listeners, or are they managed only through the agent (COV §2 L33 lists … | Resolved by SEAM-17 OD-MGT-14 (a) and SEAM-12 OD-NET-21 (1a): one management surface; the per-role health probe was dropped; only `lb.readiness` (0x0012) remains | Closed | closed in draft |
 | OD-DEP-28 | Is KMS colocated on a production LB/storage card a supported profile in M1? MVP §3 L218 says production KMS placement is dedicated by default and … | Closed: operator decision, 31 October 2026 (D16): (b) reserve the profile id; dedicated KMS only in M1; the colocated KMS is not a production profile in the first release; same decision as SEAM-22 OD-KMS-17 | M0; closed 31 October 2026 | closed in draft |
@@ -1220,7 +1220,7 @@ Source: [SEAM-23 §12](SEAM-23-console-distribution.md#12-open-decisions). Skill
 | OD-CON-04 | Enrollment protocol shape (DIST §3 L86 "where that protocol is selected") | (a); route name `/redeem` instead of a separate token endpoint | M0 with SEAM-13 (OD-ID-09) | closed in draft |
 | OD-CON-05 | Which process serves which `/v1/system/` route and how clients choose authority | (a) (with OD-AUZ-18, OD-MGT-12) | M0 | closed in draft |
 | OD-CON-06 | Per-card state machine details: meaning of `waiting`, place of `verifying`, retry edges | §3.18.2 (union of ADMIN and DIST; `waiting` with reason) | M0 with SEAM-19 | closed in draft |
-| OD-CON-07 | Console process name, platform and HA model (DIST §4 L113 leaves them open) | adopt `nv-stx-console`; aarch64 Linux for production, workstation targets for PDK | M0 with SEAM-01, SEAM-19 | closed in draft |
+| OD-CON-07 | Console process name, platform and HA model (DIST §4 L113 leaves them open) | closed by operator decision (D29 (4)): `nv-stx-console`; x86_64 Linux on `mgmt-host` for production (default was aarch64), workstation targets for PDK | M0 with SEAM-01, SEAM-19 | closed in draft |
 | OD-CON-08 | Offline bundle container (MKT §13 L667) | (a): no new container | M0 with SEAM-19 | open |
 | OD-CON-09 | Package source configuration route | `S/package-sources` with write-only credential references | M0 with SEAM-17 | open |
 | OD-CON-10 | Scope and signing of console desired state (MVP §15 L1027 "signed, versioned desired state" covering networking, tenant/namespace lifecycle … | (a); cluster desired state stays with the cluster authority | M0 with SEAM-17, SEAM-11 | open |
