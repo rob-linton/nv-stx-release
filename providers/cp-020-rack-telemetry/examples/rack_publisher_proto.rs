@@ -4,9 +4,12 @@
 //!
 //! 1. producer threads increment their own cache-line shard with a `Relaxed` `fetch_add` (SEAM-18 INV-TEL-31);
 //! 2. a sampler on absolute monotonic deadlines `t_n = t_0 + n × 33,333,333 ns` (SEAM-18 §3.17) builds one
-//!    `ProducerBlock` per tick and sends an NVTB batch to the collector over an `AF_UNIX` datagram socket;
+//!    `ProducerBlock` per tick and sends an NVTB batch to the collector, one record per tick, over an `AF_UNIX`
+//!    seqpacket connection (SEAM-18 §3.20; SEAM-12 listener 0x00A0 `tel.collector.local`);
 //! 3. the collector keeps only sections for admitted namespaces (SEAM-18 INV-TEL-51) and forwards them to the
-//!    publisher over a second `AF_UNIX` datagram socket;
+//!    publisher over a second `AF_UNIX` seqpacket connection (SEAM-12 0x0015 `lb.telemetry.local`). Both listeners
+//!    accept a peer only if its `SO_PEERCRED` uid is the probe's own (all roles share one uid here); every record is at
+//!    most 64 KiB, refused before the send if larger, and a record the receiver would truncate is counted;
 //! 4. the publisher sends one NVTF datagram per tick over WebTransport on 127.0.0.1 to a native subscriber, which
 //!    classifies every block against the installed assignment (SEAM-18 INV-TEL-20).
 //!
@@ -23,8 +26,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout)] // a command-line probe reports its result lines on stdout (SEAM-01 §3.11)
 
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::UnixDatagram;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,6 +46,10 @@ use nv_stx_telemetry::live::traffic::{
     ByteBasis, CounterKey, KeyLevel, TrafficClass, TransferPurpose,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketType, accept, bind, connect, listen,
+    recv, send, socket, sockopt,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use web_transport_quinn::proto::ConnectRequest;
 
@@ -61,6 +68,84 @@ const NS_FOREIGN: [u8; 16] = [0x03; 16];
 const PRODUCER_ID: [u8; 16] = [0x09; 16];
 const STALE_FRAME_SEQ: u64 = 45; // the one frame sent with assignment_generation - 1
 const TICKET: &[u8] = b"nvstx-test-ticket-placeholder";
+/// [PROPOSED] SEAM-18 §3.20: one same-card record is at most 64 KiB (split if larger; the prototype's batches are small).
+const MAX_MSG: usize = 65_536;
+/// The sampler sends every 33 ms, so 5 s of silence on a same-card leg means its peer has stopped.
+const LOCAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Facts about the two same-card legs, asserted at the end of the run.
+#[derive(Default)]
+struct LocalLegs {
+    /// Records refused before the send because they exceed `MAX_MSG`.
+    oversize: AtomicU64,
+    /// Records the receiver saw longer than its buffer (`MSG_TRUNC`).
+    truncated: AtomicU64,
+    /// Connections refused because the peer's `SO_PEERCRED` uid is not the probe's own.
+    peer_refused: AtomicU64,
+    /// Records whose send failed or was short (peer gone): counted, never dropped silently.
+    send_failed: AtomicU64,
+}
+
+/// A listening `AF_UNIX` seqpacket socket at `path`; `accept` on it gives up after `LOCAL_WAIT`.
+fn seq_listen(path: &Path) -> Result<OwnedFd, Error> {
+    let fd = socket(AddressFamily::UNIX, SocketType::SEQPACKET, None)?;
+    bind(&fd, &SocketAddrUnix::new(path)?)?;
+    listen(&fd, 4)?;
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(LOCAL_WAIT))?;
+    Ok(fd)
+}
+
+/// A connected `AF_UNIX` seqpacket socket to the listener at `path`.
+fn seq_dial(path: &Path) -> Result<OwnedFd, Error> {
+    let fd = socket(AddressFamily::UNIX, SocketType::SEQPACKET, None)?;
+    connect(&fd, &SocketAddrUnix::new(path)?)?;
+    Ok(fd)
+}
+
+/// Accepts one peer and checks its `SO_PEERCRED` uid (SEAM-12 0x00A0/0x0015: "`SO_PEERCRED` of supervised
+/// producers"; here every role runs as the probe's own uid). A refused peer is counted and closed.
+fn seq_accept(listener: &OwnedFd, own_uid: u32, legs: &LocalLegs) -> Result<OwnedFd, Error> {
+    let fd = accept(listener).map_err(|e| unhealthy(&format!("accept:{e}")))?;
+    let cred = sockopt::socket_peercred(&fd).map_err(|e| unhealthy(&format!("peercred:{e}")))?;
+    if cred.uid.as_raw() != own_uid {
+        legs.peer_refused.fetch_add(1, Ordering::Relaxed);
+        return Err(failed("peer-uid"));
+    }
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(LOCAL_WAIT))?;
+    Ok(fd)
+}
+
+/// Sends one record. A record above `MAX_MSG` is refused before the send and counted, never truncated or split
+/// silently; a failed or short send is counted too. Returns whether it was sent.
+fn seq_send(fd: impl AsFd, msg: &[u8], legs: &LocalLegs) -> bool {
+    if msg.len() > MAX_MSG {
+        legs.oversize.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let sent = send(fd, msg, SendFlags::NOSIGNAL).is_ok_and(|n| n == msg.len());
+    if !sent {
+        legs.send_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    sent
+}
+
+/// Receives one record into `buf` with `MSG_TRUNC`, so a record longer than `buf` is counted, never read as whole.
+/// `Ok(None)` is the end of the leg (the peer closed); `Ok(Some(n))` a record of `n` bytes.
+fn seq_recv(
+    fd: impl AsFd,
+    buf: &mut [u8],
+    flags: RecvFlags,
+    legs: &LocalLegs,
+) -> std::io::Result<Option<usize>> {
+    let (n, real) = recv(fd, &mut *buf, flags | RecvFlags::TRUNC)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if real > buf.len() {
+        legs.truncated.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(Some(n))
+}
 
 #[derive(Debug)]
 struct Unhealthy(String);
@@ -215,31 +300,37 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
         })?);
     }
 
-    // sockets
+    // sockets: both same-card legs are AF_UNIX seqpacket (SEAM-18 §3.20; SEAM-12 0x00A0, 0x0015). Both listeners
+    // exist before any role dials, so no dial races a bind.
     let collector_path = dir.join("collector.sock");
     let publisher_path = dir.join("publisher.sock");
-    let collector_sock =
-        UnixDatagram::bind(&collector_path).map_err(|e| unhealthy(&format!("bind:{e}")))?;
-    // the sampler sends every 33 ms; 5 s of silence means it has stopped, so the collector never blocks forever even
-    // if the end-of-run datagram were lost
-    collector_sock
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| unhealthy(&format!("sock:{e}")))?;
-    let publisher_sock =
-        UnixDatagram::bind(&publisher_path).map_err(|e| unhealthy(&format!("bind:{e}")))?;
-    publisher_sock
-        .set_nonblocking(true)
-        .map_err(|e| unhealthy(&format!("sock:{e}")))?;
+    let collector_listener =
+        seq_listen(&collector_path).map_err(|e| unhealthy(&format!("collector-listen:{e}")))?;
+    let publisher_listener =
+        seq_listen(&publisher_path).map_err(|e| unhealthy(&format!("publisher-listen:{e}")))?;
+    // the probe's scratch directory is created by this process, so its owner is the probe's own uid
+    let own_uid = std::fs::metadata(dir)
+        .map_err(|e| unhealthy(&format!("own-uid:{e}")))?
+        .uid();
+    let legs = Arc::new(LocalLegs::default());
 
-    // 3. collector
+    // 3. collector: dials the publisher first, then accepts the sampler
     let accepted_sections = Arc::new(AtomicU64::new(0));
     let dropped_scope = Arc::new(AtomicU64::new(0));
     let collector = {
         let (acc, drop_s) = (Arc::clone(&accepted_sections), Arc::clone(&dropped_scope));
-        let to = publisher_path.clone();
+        let (to, legs) = (publisher_path.clone(), Arc::clone(&legs));
         named("tel-collector", move || {
-            collector_loop(&collector_sock, &to, &acc, &drop_s);
+            collector_loop(&collector_listener, &to, own_uid, &acc, &drop_s, &legs)
         })?
+    };
+    // the publisher's end of the collector -> publisher leg; the transport is read back from the socket, so the
+    // report states what was actually used, never a constant
+    let publisher_conn = seq_accept(&publisher_listener, own_uid, &legs)?;
+    let transport = match sockopt::socket_type(&publisher_conn) {
+        Ok(t) if t == SocketType::SEQPACKET => "af_unix_seqpacket",
+        Ok(_) => "af_unix_other",
+        Err(_) => "unknown",
     };
 
     // 2. sampler
@@ -249,26 +340,27 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
             Arc::clone(&snapshot),
             Arc::clone(&stop),
         );
-        let to = collector_path.clone();
+        let (to, legs) = (collector_path.clone(), Arc::clone(&legs));
         named("tel-sampler", move || {
-            sampler_loop(&shards, &snapshot, slow_source, seconds, &to, &stop)
+            sampler_loop(&shards, &snapshot, slow_source, seconds, &to, &stop, &legs)
         })?
     };
 
     // 4. publisher + subscriber on their own named thread, so their CPU is attributable (P-40). The runtime is
     // built inside it, so the publisher's non-Send state never crosses threads.
+    let wire_legs = Arc::clone(&legs);
     let wire_thread = named("tel-wire", move || -> Result<WireStats, Error> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        rt.block_on(publish_and_subscribe(publisher_sock, seconds))
+        rt.block_on(publish_and_subscribe(publisher_conn, seconds, &wire_legs))
     })?;
     let wire = wire_thread.join().map_err(|_| unhealthy("wire-thread"))?;
     stop.store(true, Ordering::Relaxed);
     let stats = sampler.join().map_err(|_| unhealthy("sampler-thread"))??;
     collector
         .join()
-        .map_err(|_| unhealthy("collector-thread"))?;
+        .map_err(|_| unhealthy("collector-thread"))??;
     for w in workers {
         let _ = w.join();
     }
@@ -279,6 +371,8 @@ fn stages(dir: &Path, seconds: u64, producers: u64, slow_source: bool) -> Result
         &accepted_sections,
         &dropped_scope,
         slow_source,
+        transport,
+        &legs,
     )
 }
 
@@ -353,8 +447,9 @@ fn sampler_loop(
     seconds: u64,
     to: &Path,
     stop: &AtomicBool,
+    legs: &LocalLegs,
 ) -> Result<SamplerStats, Error> {
-    let sock = UnixDatagram::unbound().map_err(|e| unhealthy(&format!("sock:{e}")))?;
+    let sock = seq_dial(to).map_err(|e| unhealthy(&format!("sampler-dial:{e}")))?;
     let mut st = SamplerStats::default();
     let t0 = Instant::now() + Duration::from_millis(200);
     let total = seconds.saturating_mul(30);
@@ -415,25 +510,30 @@ fn sampler_loop(
         let bytes = batch
             .encode()
             .map_err(|e| failed(&format!("nvtb-encode:{e:?}")))?;
-        let _ = sock.send_to(&bytes, to);
+        // one NVTB batch is one seqpacket record (SEAM-18 §3.20: one message per process per tick)
+        let _ = seq_send(&sock, &bytes, legs);
         prev_val = val;
         prev_at = actual;
     }
-    let _ = sock.send_to(&[], to); // end of run
+    drop(sock); // end of run: the collector reads end of stream
     Ok(st)
 }
 
-fn collector_loop(sock: &UnixDatagram, to: &Path, accepted: &AtomicU64, dropped: &AtomicU64) {
-    let mut buf = vec![0u8; 65_536];
-    let Ok(out) = UnixDatagram::unbound() else {
-        return;
-    };
-    while let Ok(n) = sock.recv(&mut buf) {
+fn collector_loop(
+    listener: &OwnedFd,
+    to: &Path,
+    own_uid: u32,
+    accepted: &AtomicU64,
+    dropped: &AtomicU64,
+    legs: &LocalLegs,
+) -> Result<(), Error> {
+    // the publisher leg first, so the publisher's accept never waits on the sampler
+    let out = seq_dial(to).map_err(|e| unhealthy(&format!("collector-dial:{e}")))?;
+    let sampler = seq_accept(listener, own_uid, legs)?;
+    let mut buf = vec![0u8; MAX_MSG];
+    // a timeout or error ends the leg like end of stream; dropping `out` then ends the publisher's leg
+    while let Ok(Some(n)) = seq_recv(&sampler, &mut buf, RecvFlags::empty(), legs) {
         let Some(msg) = buf.get(..n) else { break };
-        if msg.is_empty() {
-            let _ = out.send_to(&[], to);
-            break;
-        }
         let Ok(Frame::Nvtb(mut batch)) = Frame::decode(msg) else {
             continue;
         };
@@ -448,9 +548,10 @@ fn collector_loop(sock: &UnixDatagram, to: &Path, accepted: &AtomicU64, dropped:
             ok
         });
         if let Ok(bytes) = batch.encode() {
-            let _ = out.send_to(&bytes, to);
+            let _ = seq_send(&out, &bytes, legs);
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -480,8 +581,9 @@ fn tls_material() -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static
 }
 
 async fn publish_and_subscribe(
-    publisher_sock: UnixDatagram,
+    publisher_conn: OwnedFd,
     seconds: u64,
+    legs: &LocalLegs,
 ) -> Result<WireStats, Error> {
     let (cert, key) = tls_material()?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -548,17 +650,29 @@ async fn publish_and_subscribe(
         cli.map_err(|e| unhealthy(&format!("session:{e}")))?,
     );
 
-    let publisher_sock = tokio::net::UnixDatagram::from_std(publisher_sock)?;
+    // the collector -> publisher seqpacket leg, read without blocking the runtime (no extra thread hop on the
+    // measured path). tokio has no seqpacket type and its safe `AsyncFd` constructor is gone (tokio #8587), so the fd
+    // is registered through `UnixStream::from_std` and used only for `readable()` + `try_io`: every read is the raw
+    // seqpacket `recv` with MSG_TRUNC, never a stream read.
+    let publisher_conn = std::os::unix::net::UnixStream::from(publisher_conn);
+    publisher_conn.set_nonblocking(true)?;
+    let publisher_conn = tokio::net::UnixStream::from_std(publisher_conn)?;
     let stats = std::cell::RefCell::new(WireStats::default());
     let publisher = async {
-        let mut buf = vec![0u8; 65_536];
+        let mut buf = vec![0u8; MAX_MSG];
         let mut seq: u64 = 0;
         loop {
-            let n = publisher_sock.recv(&mut buf).await?;
+            publisher_conn.readable().await?;
+            let got = publisher_conn.try_io(tokio::io::Interest::READABLE, || {
+                seq_recv(&publisher_conn, &mut buf, RecvFlags::DONTWAIT, legs)
+            });
+            let n = match got {
+                Ok(Some(n)) => n,
+                Ok(None) => break, // end of stream: the collector closed its leg
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err::<(), Error>(e.into()),
+            };
             let Some(msg) = buf.get(..n) else { break };
-            if msg.is_empty() {
-                break;
-            }
             let Ok(Frame::Nvtb(batch)) = Frame::decode(msg) else {
                 continue;
             };
@@ -717,8 +831,16 @@ fn report(
     accepted_sections: &AtomicU64,
     dropped_scope: &AtomicU64,
     slow_source: bool,
+    transport: &str,
+    legs: &LocalLegs,
 ) -> Result<(), Error> {
     let (utime, stime, rss_pages) = proc_usage()?;
+    let (oversize, truncated, peer_refused, send_failed) = (
+        legs.oversize.load(Ordering::Relaxed),
+        legs.truncated.load(Ordering::Relaxed),
+        legs.peer_refused.load(Ordering::Relaxed),
+        legs.send_failed.load(Ordering::Relaxed),
+    );
     let mut late = st.late_ns.clone();
     late.sort_unstable();
     let mut age = w.age_ns.clone();
@@ -749,6 +871,8 @@ fn report(
     println!(
         "{{\"source\":\"{}\",\"ticks\":{},\"missed_ticks\":{},\"late_ns\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\
          \"changed_ratio_x1000\":{changed_ratio_x1000},\"hardware_fields_slower\":{hardware_fields_slower},\
+         \"local\":{{\"transport\":\"{transport}\",\"oversize\":{oversize},\"truncated\":{truncated},\
+         \"peer_refused\":{peer_refused},\"send_failed\":{send_failed}}},\
          \"collector\":{{\"accepted_sections\":{acc},\"dropped_scope\":{drop_s}}},\
          \"publisher\":{{\"frames\":{},\"bytes\":{}}},\
          \"subscriber\":{{\"received\":{},\"accepted\":{},\"stale_rejected\":{},\"other_rejected\":{},\
@@ -781,6 +905,20 @@ fn report(
         w.client_age_unknown,
         w.clock_stamp_other,
     );
+    // the same-card legs ran on seqpacket (SEAM-18 §3.20; SEAM-12 0x00A0, 0x0015), every record fit, none was cut and
+    // every peer was the probe's own uid
+    if transport != "af_unix_seqpacket" {
+        return Err(failed("local-transport-not-seqpacket"));
+    }
+    if oversize != 0 || truncated != 0 {
+        return Err(failed("local-record-size"));
+    }
+    if send_failed != 0 {
+        return Err(failed("local-send-failed"));
+    }
+    if peer_refused != 0 {
+        return Err(failed("local-peer-refused"));
+    }
     // P-42: frames say `Unqualified` with no stated uncertainty, and the product rule gives no client age from them
     if w.clock_stamp_other != 0 {
         return Err(failed("clock-stamp"));
@@ -812,4 +950,117 @@ fn report(
     }
     println!("nv-stx-proto-done");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::net::{SocketFlags, socketpair};
+
+    fn pair() -> (OwnedFd, OwnedFd) {
+        socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("seqpacket socketpair")
+    }
+
+    #[test]
+    fn seqpacket_keeps_message_boundaries() {
+        let (a, b) = pair();
+        let legs = LocalLegs::default();
+        assert!(seq_send(&a, &[1u8; 100], &legs));
+        assert!(seq_send(&a, &[2u8; 7], &legs));
+        let mut buf = vec![0u8; MAX_MSG];
+        // two sends arrive as exactly two records of their own sizes, never merged or split
+        let n1 = seq_recv(&b, &mut buf, RecvFlags::empty(), &legs).expect("recv 1");
+        assert_eq!(n1, Some(100));
+        assert!(buf.iter().take(100).all(|x| *x == 1));
+        let n2 = seq_recv(&b, &mut buf, RecvFlags::empty(), &legs).expect("recv 2");
+        assert_eq!(n2, Some(7));
+        assert!(buf.iter().take(7).all(|x| *x == 2));
+        drop(a);
+        // the peer closing its end is end of stream, never an empty record
+        assert_eq!(
+            seq_recv(&b, &mut buf, RecvFlags::empty(), &legs).expect("eof"),
+            None
+        );
+        assert_eq!(legs.truncated.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn oversize_record_is_refused_before_the_send_and_a_cut_record_is_counted() {
+        let (a, b) = pair();
+        let legs = LocalLegs::default();
+        // one byte over the limit is refused and counted; the limit itself is sent
+        assert!(!seq_send(&a, &vec![0u8; MAX_MSG + 1], &legs));
+        assert_eq!(legs.oversize.load(Ordering::Relaxed), 1);
+        assert!(seq_send(&a, &vec![0u8; MAX_MSG], &legs));
+        let mut buf = vec![0u8; MAX_MSG];
+        assert_eq!(
+            seq_recv(&b, &mut buf, RecvFlags::empty(), &legs).expect("recv"),
+            Some(MAX_MSG)
+        );
+        // a record longer than the receiver's buffer is counted as truncated, never read as whole
+        assert!(seq_send(&a, &[3u8; 64], &legs));
+        let mut small = vec![0u8; 16];
+        assert_eq!(
+            seq_recv(&b, &mut small, RecvFlags::empty(), &legs).expect("recv"),
+            Some(16)
+        );
+        assert_eq!(legs.truncated.load(Ordering::Relaxed), 1);
+        // a send to a closed peer is counted, never dropped silently
+        drop(b);
+        assert!(!seq_send(&a, &[4u8; 8], &legs));
+        assert_eq!(legs.send_failed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn seq_accept_refuses_a_peer_under_another_uid_and_admits_the_own_uid() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-accept-{}-{}", std::process::id(), wall_ns()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("mkdir");
+        let own = std::fs::metadata(&dir).expect("stat").uid();
+        let path = dir.join("l.sock");
+        let listener = seq_listen(&path).expect("listen");
+        let legs = LocalLegs::default();
+        // DENY: the listener expects another uid, so this process's peer is refused and counted
+        let _c1 = seq_dial(&path).expect("dial 1");
+        let denied = seq_accept(&listener, own.wrapping_add(1), &legs);
+        assert!(denied.is_err());
+        assert_eq!(legs.peer_refused.load(Ordering::Relaxed), 1);
+        // PRESERVE: the probe's own uid is admitted and the connection carries a record
+        let c2 = seq_dial(&path).expect("dial 2");
+        let admitted = seq_accept(&listener, own, &legs).expect("own uid admitted");
+        assert!(seq_send(&c2, b"nvtb", &legs));
+        let mut buf = vec![0u8; MAX_MSG];
+        assert_eq!(
+            seq_recv(&admitted, &mut buf, RecvFlags::empty(), &legs).expect("recv"),
+            Some(4)
+        );
+        assert_eq!(legs.peer_refused.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_credentials_are_the_probes_own_uid() {
+        let (a, _b) = pair();
+        let dir = std::env::temp_dir();
+        // the oracle is the uid of a directory this process creates, as `stages` uses
+        let probe = dir.join(format!("nvstx-peercred-{}", std::process::id()));
+        std::fs::create_dir(&probe).expect("mkdir");
+        let own = std::fs::metadata(&probe).expect("stat").uid();
+        std::fs::remove_dir(&probe).expect("rmdir");
+        let cred = sockopt::socket_peercred(&a).expect("SO_PEERCRED");
+        assert_eq!(cred.uid.as_raw(), own);
+        assert_eq!(
+            sockopt::socket_type(&a).expect("SO_TYPE"),
+            SocketType::SEQPACKET
+        );
+    }
 }
