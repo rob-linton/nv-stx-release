@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.10
+# x-nv-stx-seam-version: 0.11
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -194,4 +194,22 @@ banned-direct = [
   # CAs (SEAM-13 trust bundles, kms-mtls-v1), so no nv-stx crate may use it; it arrives only transitively, through
   # web-transport-quinn's quinn `platform-verifier` feature (CP-020 `quic`, root Cargo.toml).
   "rustls-platform-verifier",
+  # SEAM-01 0.11 INV-WS-53: loads the operating system's certificate store (`load_native_certs`); it arrives only
+  # transitively, through web-transport-quinn (`ClientBuilder::with_system_roots`, which clippy.toml bans)
+  "rustls-native-certs",
 ]
+# SEAM-01 0.11 INV-WS-53: features no first-party manifest may enable on these crates, as a dependency's `features`
+# or as a forward (`"quinn/platform-verifier"`). quinn's `platform-verifier` turns on the OS-store verifier
+# (`ClientConfig::with_platform_verifier`); web-transport-quinn enables it itself, which first-party code cannot change.
+banned-features = { quinn = ["platform-verifier"], quinn-proto = ["platform-verifier"] }
+
+# SEAM-01 0.11 INV-WS-53: calls clippy cannot name. A first-party source that names `crate` (underscored) and matches
+# `pattern` (a regex over the source with comments and strings stripped) fails check-deps. Clippy's disallowed-methods
+# cannot refer to a trait-impl method: `web_transport_quinn::Client::default` "does not refer to a reachable
+# function" (measured with the 1.98.1 toolchain, 1 November 2026), and `impl Default for Client` is
+# `ClientBuilder::new().with_system_roots()`. Best effort: a `Default::default()` whose type is only inferred is not
+# matched; review catches it.
+[[first-party.banned-calls]]
+crate   = "web-transport-quinn"
+pattern = 'Client\s*::\s*default\s*\('
+reason  = "`impl Default for web_transport_quinn::Client` trusts the OS certificate store; build the client from ClientBuilder with nv-stx roots or pinned certificate hashes"

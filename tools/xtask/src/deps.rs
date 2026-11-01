@@ -140,6 +140,25 @@ struct Class {
 struct FirstParty {
     #[serde(rename = "banned-direct", default)]
     banned_direct: Vec<String>,
+    /// Crate → features no first-party manifest may enable on it (SEAM-01 0.11, INV-WS-53).
+    #[serde(rename = "banned-features", default)]
+    banned_features: BTreeMap<String, Vec<String>>,
+    /// Calls clippy cannot name, matched in first-party source (SEAM-01 0.11, INV-WS-53).
+    #[serde(rename = "banned-calls", default)]
+    banned_calls: Vec<BannedCall>,
+}
+
+/// A `[[first-party.banned-calls]]` entry: a source naming `crate` (underscored) must not match `pattern`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BannedCall {
+    /// The crate whose API is meant (hyphenated, as in Cargo).
+    #[serde(rename = "crate")]
+    pub krate: String,
+    /// Regex over the source with comments and strings stripped.
+    pub pattern: String,
+    /// Why it is banned, printed with the finding.
+    pub reason: String,
 }
 
 /// `schemas/workspace/dependency-policy.toml`.
@@ -178,6 +197,14 @@ impl Policy {
     /// Crates first-party code may never name directly.
     pub fn banned_direct(&self) -> &[String] {
         &self.first_party.banned_direct
+    }
+    /// Features first-party manifests may never enable, by crate.
+    pub fn banned_features(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.first_party.banned_features
+    }
+    /// Calls first-party source may never make, where clippy cannot name them.
+    pub fn banned_calls(&self) -> &[BannedCall] {
+        &self.first_party.banned_calls
     }
     /// Native-library declarations (name → table).
     pub fn native(&self) -> &BTreeMap<String, toml::Value> {
@@ -307,19 +334,7 @@ pub fn check_banned_direct(
             let Ok(v) = toml::from_str::<toml::Value>(text) else {
                 continue;
             };
-            let mut tables: Vec<&toml::Value> = Vec::new();
-            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                tables.extend(v.get(k));
-                tables.extend(v.get("workspace").and_then(|w| w.get(k)));
-            }
-            if let Some(t) = v.get("target").and_then(|t| t.as_table()) {
-                for cfg in t.values() {
-                    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        tables.extend(cfg.get(k));
-                    }
-                }
-            }
-            let names_it = tables.iter().any(|t| {
+            let names_it = dep_tables(&v).iter().any(|t| {
                 t.as_table().is_some_and(|t| {
                     t.iter().any(|(k, v)| {
                         k == b || v.get("package").and_then(|x| x.as_str()) == Some(b)
@@ -343,6 +358,100 @@ pub fn check_banned_direct(
                 .is_some_and(|r| r.is_match(&strip_rust_noncode(text)))
             {
                 f.err(format!("INV-WS-11: {path} calls the `{b}` API{why}"));
+            }
+        }
+    }
+}
+
+/// The dependency tables of a parsed manifest: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, their
+/// `[workspace.*]` forms and every `[target.<cfg>.*]` form.
+fn dep_tables(v: &toml::Value) -> Vec<&toml::Value> {
+    let mut tables: Vec<&toml::Value> = Vec::new();
+    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        tables.extend(v.get(k));
+        tables.extend(v.get("workspace").and_then(|w| w.get(k)));
+    }
+    if let Some(t) = v.get("target").and_then(|t| t.as_table()) {
+        for cfg in t.values() {
+            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                tables.extend(cfg.get(k));
+            }
+        }
+    }
+    tables
+}
+
+/// Whether the dependency entry `key = dep` is `krate` (by key or `package`) with `feat` in its `features`.
+fn enables(key: &str, dep: &toml::Value, krate: &str, feat: &str) -> bool {
+    let is_it = key == krate || dep.get("package").and_then(|x| x.as_str()) == Some(krate);
+    is_it
+        && dep
+            .get("features")
+            .and_then(|x| x.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(feat)))
+}
+
+/// No first-party manifest enables a banned feature of a crate (SEAM-01 0.11), neither in the crate's dependency entry
+/// nor as a feature forward (`"quinn/platform-verifier"`, `"quinn?/platform-verifier"`).
+pub fn check_banned_features(
+    manifests: &[(String, String)],
+    banned: &BTreeMap<String, Vec<String>>,
+    f: &mut Findings,
+) {
+    for (krate, features) in banned {
+        for feat in features {
+            // SEAM-01 INV-WS-53: a first-party manifest never turns on a crate feature that trusts the OS certificate
+            // store; the forward form names the dependency by its key, which is the crate name unless renamed
+            let fwd = Regex::new(&format!(
+                r#""{}\??/{}""#,
+                regex::escape(krate),
+                regex::escape(feat)
+            ))
+            .ok();
+            for (path, text) in manifests {
+                let Ok(v) = toml::from_str::<toml::Value>(text) else {
+                    continue;
+                };
+                let in_entry = dep_tables(&v).iter().any(|t| {
+                    t.as_table()
+                        .is_some_and(|t| t.iter().any(|(k, d)| enables(k, d, krate, feat)))
+                });
+                if in_entry || fwd.as_ref().is_some_and(|r| r.is_match(text)) {
+                    f.err(format!(
+                        "INV-WS-53: {path} enables `{krate}` feature `{feat}`; see dependency-policy.toml [first-party] banned-features"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// No first-party source makes a call clippy cannot name (SEAM-01 0.11): a source that names the entry's crate
+/// (underscored, outside comments and strings) and matches its pattern fails. A malformed pattern is a policy error.
+pub fn check_banned_calls(sources: &[(String, String)], banned: &[BannedCall], f: &mut Findings) {
+    for c in banned {
+        let Ok(pat) = Regex::new(&c.pattern) else {
+            f.err(format!(
+                "INV-WS-53: dependency-policy.toml banned-calls pattern {:?} for `{}` is not a valid regex",
+                c.pattern, c.krate
+            ));
+            continue;
+        };
+        let Ok(names) = Regex::new(&format!(
+            r"\b{}\b",
+            regex::escape(&c.krate.replace('-', "_"))
+        )) else {
+            continue;
+        };
+        for (path, text) in sources {
+            let code = strip_rust_noncode(text);
+            // SEAM-01 INV-WS-53: a call that trusts the OS certificate store or skips verification, in a file that uses
+            // the crate
+            if names.is_match(&code) && pat.is_match(&code) {
+                f.err(format!(
+                    "INV-WS-53: {path} calls a banned `{}` API: {}",
+                    c.krate, c.reason
+                ));
             }
         }
     }
@@ -600,6 +709,8 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
         }
     }
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
+    check_banned_features(&manifests, policy.banned_features(), &mut f);
+    check_banned_calls(&sources, policy.banned_calls(), &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
     let fuzz_deny = root.join(FUZZ_DENY);
@@ -935,6 +1046,114 @@ mod tests {
             &mut f,
         );
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-49 (SEAM-01 0.11): the committed policy bans `rustls-native-certs` directly, quinn's and quinn-proto's
+    /// `platform-verifier` feature and `web_transport_quinn::Client::default`; each rule refuses its case and passes the
+    /// neighbouring allowed one, and the real policy parses (dist reads the same file).
+    #[test]
+    fn ct_ws_49_no_os_trust_store_and_no_disabled_verification() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        assert!(
+            policy
+                .banned_direct()
+                .iter()
+                .any(|b| b == "rustls-native-certs")
+        );
+        let feats = policy.banned_features();
+        for k in ["quinn", "quinn-proto"] {
+            assert_eq!(
+                feats.get(k).map(Vec::as_slice),
+                Some(&["platform-verifier".to_owned()][..]),
+                "{k}"
+            );
+        }
+        let calls = policy.banned_calls();
+        assert!(
+            calls.iter().any(|c| c.krate == "web-transport-quinn"),
+            "{calls:?}"
+        );
+
+        // banned-direct reaches rustls-native-certs in a manifest and in source
+        let banned = vec!["rustls-native-certs".to_owned()];
+        let mut f = Findings::default();
+        check_banned_direct(
+            &[(
+                "providers/cp-020-rack-telemetry/Cargo.toml".into(),
+                "[dependencies]\nrustls-native-certs = \"0.8\"\n".into(),
+            )],
+            &[(
+                "providers/cp-020-rack-telemetry/src/quic.rs".into(),
+                "let r = rustls_native_certs::load_native_certs();\n".into(),
+            )],
+            &banned,
+            &mut f,
+        );
+        assert!(f.has("names `rustls-native-certs`"), "{f:?}");
+        assert!(f.has("calls the `rustls-native-certs` API"), "{f:?}");
+
+        // banned-features: DENY the dependency entry, a forward and an optional forward
+        let m = |text: &str| {
+            vec![(
+                "providers/cp-020-rack-telemetry/Cargo.toml".to_owned(),
+                text.to_owned(),
+            )]
+        };
+        for bad in [
+            "[dependencies]\nquinn = { version = \"0.11\", features = [\"runtime-tokio\", \"platform-verifier\"] }\n",
+            "[dependencies]\nq = { package = \"quinn\", version = \"0.11\", features = [\"platform-verifier\"] }\n",
+            "[target.'cfg(unix)'.dependencies]\nquinn-proto = { version = \"0.11\", features = [\"platform-verifier\"] }\n",
+            "[dependencies]\nquinn = { version = \"0.11\", optional = true }\n[features]\nquic = [\"quinn/platform-verifier\"]\n",
+            "[dependencies]\nquinn = { version = \"0.11\", optional = true }\n[features]\nquic = [\"quinn?/platform-verifier\"]\n",
+        ] {
+            let mut f = Findings::default();
+            check_banned_features(&m(bad), feats, &mut f);
+            assert!(f.has("feature `platform-verifier`"), "DENY {bad:?}: {f:?}");
+        }
+        // PRESERVE: the committed feature set, and the same feature name on an unrelated crate
+        for ok in [
+            "[workspace.dependencies]\nquinn = { version = \"=0.11.12\", default-features = false, features = [\"runtime-tokio\", \"rustls-aws-lc-rs\"] }\n",
+            "[dependencies]\nother = { version = \"1\", features = [\"platform-verifier\"] }\n",
+        ] {
+            let mut f = Findings::default();
+            check_banned_features(&m(ok), feats, &mut f);
+            assert!(f.ok(), "PRESERVE {ok:?}: {f:?}");
+        }
+
+        // banned-calls: DENY `Client::default()` in a file that uses web_transport_quinn
+        let s = |text: &str| {
+            vec![(
+                "providers/cp-020-rack-telemetry/src/quic.rs".to_owned(),
+                text.to_owned(),
+            )]
+        };
+        let mut f = Findings::default();
+        check_banned_calls(
+            &s("use web_transport_quinn::Client;\nfn c() -> Client { Client::default() }\n"),
+            calls,
+            &mut f,
+        );
+        assert!(f.has("calls a banned `web-transport-quinn` API"), "{f:?}");
+        // PRESERVE: the pinned-hash builder, `Client::default` in a file that never names the crate, and a mention in a
+        // comment or string only
+        for ok in [
+            "fn c() { let _ = web_transport_quinn::ClientBuilder::new().with_server_certificate_hashes(vec![]); }\n",
+            "struct Client;\nfn c() -> Client { Client::default() }\n",
+            "// web_transport_quinn::Client::default() is banned\nconst S: &str = \"web_transport_quinn Client::default()\";\n",
+        ] {
+            let mut f = Findings::default();
+            check_banned_calls(&s(ok), calls, &mut f);
+            assert!(f.ok(), "PRESERVE {ok:?}: {f:?}");
+        }
+        // a malformed pattern is a policy error, never a silent skip
+        let mut f = Findings::default();
+        let bad = [BannedCall {
+            krate: "web-transport-quinn".into(),
+            pattern: "(".into(),
+            reason: "x".into(),
+        }];
+        check_banned_calls(&s("use web_transport_quinn::Client;\n"), &bad, &mut f);
+        assert!(f.has("is not a valid regex"), "{f:?}");
     }
 
     #[test]
