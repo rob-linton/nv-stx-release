@@ -1810,6 +1810,9 @@ dependencies = [
 [[package]]
 name = "nv-stx-kms-proto"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-lb"

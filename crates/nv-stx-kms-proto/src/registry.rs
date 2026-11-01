@@ -227,6 +227,19 @@ impl KeyPurpose {
         }
     }
 
+    /// Namespace-wide purpose: its keys belong to the whole namespace, so a `KeyRef` carries no security domain
+    /// (SEAM-15 §3.3 `security_domain_id` rule; §3.9 `KeyDomain.security_domain` is `None` for these). Every other
+    /// implemented purpose names exactly one security domain.
+    pub const fn is_namespace_wide(self) -> bool {
+        matches!(
+            self,
+            KeyPurpose::Fingerprint
+                | KeyPurpose::MetadataValue
+                | KeyPurpose::AuditSeal
+                | KeyPurpose::BackupWrap
+        )
+    }
+
     /// Decodes a wire code; every code outside the implemented set is refused with its class.
     pub const fn from_code(code: u16) -> Result<KeyPurpose, PurposeError> {
         // SEAM-15 INV-KEY-25: unknown or unimplemented purposes are refused, never mapped to a neighbour.

@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-02 identities and DM-CBE (KeyRef v1 is a DM-CBE struct, code 0x1501; SEAM-15 §3.3)
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 
