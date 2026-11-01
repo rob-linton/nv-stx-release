@@ -1336,21 +1336,21 @@ Source: [SEAM-26 §12](SEAM-26-nvidia-platform.md#12-open-decisions). Skill: `nv
 |---|---|---|---|---|
 | OD-NVP-01 | Where is ownership authoritative? MVP §6 L424 limits the shared infrastructure catalog to "only the minimum" … | (c), §3.6, if the M0 review accepts platform ownership as a record "needed to operate the … | M0 (with SEAM-03, SEAM-19, SEAM-06 … | open |
 | OD-NVP-02 | Which nv-stx process hosts the adapters? NVI §3 L123 requires the existing SDK/provider host and forbids a second integration daemon but never names … | (a): node lifecycle and service lifecycle are node-agent duties (MVP §3 L170); providers stay … | M0, decided jointly with SEAM-19 DEP … | open |
-| OD-NVP-03 | Management surface for ownership | (a): ownership exists without any adapter (operator-manual, platform-os) | M0 (with SEAM-17) | open |
+| OD-NVP-03 | Management surface for ownership | Closed in draft (2 Nov 2026, WP-M0-04, SEAM-26 0.4): (a), node `/resource-ownership` + `S/config` section; generic core; SEAM-17 routes already registered | M0 (with SEAM-17) | closed in draft |
 | OD-NVP-04 | Adapter crate location and naming | `providers/nvi-NN-<name>/`, package `nv-stx-nvi-NN-<name>`, `link-mode = "process"` | M0 (with SEAM-01) | open |
 | OD-NVP-05 | Granularity of `DeviceLifecycle` | One per card; components only as sub-delegations from that owner (prevents two owners racing on one … | M0 | open |
 | OD-NVP-06 | Effect of a non-firmware matrix dimension change on readiness | Demote claims and alarm; firmware/BSP/security changes block via SEAM-13 re-admission | M0 | open |
 | OD-NVP-07 | Proposal approval defaults and approval route | All classes `Disabled` by default; `OperatorApproval` by administrator, `Auto` only for `AddDenial`/`RequireStepUp`; approve/reject via SEAM-17 `POST /v1/operations/{operation_id}/approve` and `/reject` | M0 (with SEAM-17, SEAM-14) | open |
 | OD-NVP-08 | Cluster-wide propagation of advice | Node-local; cluster-wide only via AUZ policy change or an approved `AddDenial` proposal | M1 | open |
 | OD-NVP-09 | Is the nv-stx release a matrix dimension? | Yes (stricter; any component change re-qualifies) | M0 | open |
-| OD-NVP-10 | Baseline observation mechanism | Declaration + on-request bounded local read of systemd/cgroup/static-pod files; no vendor API | M0 | open |
+| OD-NVP-10 | Baseline observation mechanism | Closed in draft (2 Nov 2026, WP-M0-04, SEAM-26 0.4): (a), declaration + on-request bounded local read; no vendor API; generic core, the DTS static-pod read `bluefield` content | M0 | closed in draft |
 | OD-NVP-11 | Freshness/expiry when the wall clock is unqualified (fsp01 clock > 1 year behind) | Monotonic receipt-age for expiry and replay windows; vendor timestamps advisory while LK time is … | M0 (with SEAM-06) | open |
 | OD-NVP-12 | Owners whose API lacks client correlation IDs | Declare `correlation_support`; `None` ⇒ operator-observed workflow only | M0 per adapter | open |
 | OD-NVP-13 | Matrix row storage and signing | Signed artifacts + import (aligns with OD-MGT-23) | M0 (with SEAM-17, SEAM-23) | open |
 | OD-NVP-14 | `ClockQualityObservation` type home | `nv-stx-types`, re-exported by `nv-stx-platform` and `nv-stx-locks`; the same decision as SEAM-01 OD-WS-20 (b) and OD-NVP-19 | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06) | open |
 | OD-NVP-15 | May a `DrainServiceInstance` proposal that fails offline-safety escalate to isolation automatically? | No: reject; an administrator may request `IsolateNode` explicitly | M0 | open |
 | OD-NVP-16 | How nv-stx readiness is exported to DPF/Kubernetes | Qualify against the DPF 26.8 API in M0; whichever is supported without editing generated objects | M0 (needs DPF lab) | open |
-| OD-NVP-17 | Does any external controller manage the fsp01 kubelet/DTS pod? | Confirm read-only at M0; expected none ⇒ `platform-os` owner | M0 | open |
+| OD-NVP-17 | Does any external controller manage the fsp01 kubelet/DTS pod? | Closed (2 Nov 2026, WP-M0-04, SEAM-26 0.4): none (standalone kubelet, static DTS pod; probe and post-upgrade records) ⇒ `platform-os` owner; `bluefield` only | M0 | closed |
 | OD-NVP-18 | Unit/slice for adapters | `nvstx-prov.slice` with per-unit budgets from descriptors (no new slice) | M0 (with SEAM-19) | open |
 | OD-NVP-19 | Dependency direction of `nv-stx-platform` among L2 crates | (b), = SEAM-01 OD-WS-20 (b): `ResourceOwnerRef` and `ClockQualityObservation` in `nv-stx-types`; the only same-layer edge is platform → auth; see OD-NVP-14 | M0 (with SEAM-01 OD-WS-20, SEAM-02, SEAM-06, SEAM-14) | open |
 | OD-NVP-20 | Embedded compute-tray BF4: who owns `DeviceLifecycle`, `SteeringDomain` (flow rules, port configuration) and the recovery channels, and what may … | (b): keeps one owner per resource and lets maintenance observe the owner's tasks; (c) is not … | M0 embedded-feasibility record when … | open |
