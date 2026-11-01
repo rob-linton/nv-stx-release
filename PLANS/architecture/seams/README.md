@@ -1213,31 +1213,31 @@ Source: [SEAM-23 §12](SEAM-23-console-distribution.md#12-open-decisions). Skill
 
 | ID | Question (abridged) | Recommended default (abridged) | Decide by | State |
 |---|---|---|---|---|
-| OD-CON-01 | Console store backend and HA | (a) for M0-M1 behind the `ConsoleStore` trait; (b) qualified in M3; never the storage TiKV/PD | M0 | open |
-| OD-CON-02 | Channel transport binding (ADMIN §1.3 L65 says "pull/control framing") | (a) default, (c) as feature `transport.pull` for proxy-hostile networks; direct HTTPS (DIST §4 … | M0 | open |
-| OD-CON-03 | Channel body encoding | (a) | M0 with SEAM-08, SEAM-19 | open |
-| OD-CON-04 | Enrollment protocol shape (DIST §3 L86 "where that protocol is selected") | (a); route name `/redeem` instead of a separate token endpoint | M0 with SEAM-13 (OD-ID-09) | open |
-| OD-CON-05 | Which process serves which `/v1/system/` route and how clients choose authority | (a) (with OD-AUZ-18, OD-MGT-12) | M0 | open |
-| OD-CON-06 | Per-card state machine details: meaning of `waiting`, place of `verifying`, retry edges | §3.18.2 (union of ADMIN and DIST; `waiting` with reason) | M0 with SEAM-19 | open |
-| OD-CON-07 | Console process name, platform and HA model (DIST §4 L113 leaves them open) | adopt `nv-stx-console`; aarch64 Linux for production, workstation targets for PDK | M0 with SEAM-01, SEAM-19 | open |
+| OD-CON-01 | Console store backend and HA | (a) for M0-M1 behind the `ConsoleStore` trait; (b) qualified in M3; never the storage TiKV/PD | M0 | closed in draft |
+| OD-CON-02 | Channel transport binding (ADMIN §1.3 L65 says "pull/control framing") | (a) default, (c) as feature `transport.pull` for proxy-hostile networks; direct HTTPS (DIST §4 … | M0 | closed in draft |
+| OD-CON-03 | Channel body encoding | (a) | M0 with SEAM-08, SEAM-19 | closed in draft |
+| OD-CON-04 | Enrollment protocol shape (DIST §3 L86 "where that protocol is selected") | (a); route name `/redeem` instead of a separate token endpoint | M0 with SEAM-13 (OD-ID-09) | closed in draft |
+| OD-CON-05 | Which process serves which `/v1/system/` route and how clients choose authority | (a) (with OD-AUZ-18, OD-MGT-12) | M0 | closed in draft |
+| OD-CON-06 | Per-card state machine details: meaning of `waiting`, place of `verifying`, retry edges | §3.18.2 (union of ADMIN and DIST; `waiting` with reason) | M0 with SEAM-19 | closed in draft |
+| OD-CON-07 | Console process name, platform and HA model (DIST §4 L113 leaves them open) | adopt `nv-stx-console`; aarch64 Linux for production, workstation targets for PDK | M0 with SEAM-01, SEAM-19 | closed in draft |
 | OD-CON-08 | Offline bundle container (MKT §13 L667) | (a): no new container | M0 with SEAM-19 | open |
 | OD-CON-09 | Package source configuration route | `S/package-sources` with write-only credential references | M0 with SEAM-17 | open |
 | OD-CON-10 | Scope and signing of console desired state (MVP §15 L1027 "signed, versioned desired state" covering networking, tenant/namespace lifecycle … | (a); cluster desired state stays with the cluster authority | M0 with SEAM-17, SEAM-11 | open |
-| OD-CON-11 | Expired credential recovery | (a) | M0 with SEAM-13 | open |
+| OD-CON-11 | Expired credential recovery | (a) | M0 with SEAM-13 | closed in draft |
 | OD-CON-12 | Home of console-administration CLI | (a): one CLI generated from both OpenAPI documents | M0 with SEAM-17 | open |
 | OD-CON-13 | Custody of console keys (TLS, device-management CA, desired-state key) | (a) for PDK and M1 with documented rotation; (b) for production M3; never the customer KMS roots … | M1 | open |
 | OD-CON-14 | Owner-authorized remote transfer vs SEAM-17 "transfer never over the channel" | (a) default off; reconcile SEAM-17 §3.17.4 wording | M0 with SEAM-17 | open |
-| OD-CON-15 | Bounded unattended enrollment grant contents (DIST §3 L90) | adopt SEAM-13 shape; never wildcard | M0 with SEAM-13 (OD-ID-10) | open |
+| OD-CON-15 | Bounded unattended enrollment grant contents (DIST §3 L90) | adopt SEAM-13 shape; never wildcard | M0 with SEAM-13 (OD-ID-10) | closed in draft |
 | OD-CON-16 | Console access to cluster offline-safety reports and coexistence with CP-023 rollout | (a), with node-level generation checks preventing concurrent orchestrators | M1 with SEAM-11, SEAM-17 | open |
-| OD-CON-17 | Cache and artifact size defaults | adopt; revise from M0 measurements | M0 | open |
-| OD-CON-18 | Enrollment-claim verbs (ADMIN §1.3 L62 vs §9.3 L295) | adopt SEAM-17's: node `console_pairing`/`transfer`/`reauthorization` kinds here | M0 with SEAM-17, SEAM-13 (OD-ID-11) | open |
-| OD-CON-19 | ID kind codes `0x00C0-0x00C6` and their prefixes | (b): SEAM-02 §3.2 records `0x00C0-0x00CF`; MGT kinds `cb`, `nc`, `ds`, `db` (0x001A, 0x001B, 0x001D, 0x001E; `ds` issued by the PDK console); core upgrades use `OperationId` 0x0017; 0x001C `ug` retired | M0 with SEAM-02 | open |
-| OD-CON-20 | Layer edges for `nv-stx-console-proto` | add edges | M0 with SEAM-01 | open |
-| OD-CON-21 | Core upload route naming (`artifact_kind=core` through `S/plugin-packages/uploads`, ADMIN §1.1 L38) | keep single route with immutable `artifact_kind` (SEAM-17 OD-MGT-05) | M0 with SEAM-17, SEAM-19 | open |
-| OD-CON-22 | Trusted time on cards for credential validity (fsp01 clock > 1 year behind) | require trusted time (SEAM-06/SEAM-13); DEV-0 prerequisite step sets it from the host | DEV-0 with SEAM-06 | open |
+| OD-CON-17 | Cache and artifact size defaults | adopt; revise from M0 measurements | M0 | closed in draft |
+| OD-CON-18 | Enrollment-claim verbs (ADMIN §1.3 L62 vs §9.3 L295) | adopt SEAM-17's: node `console_pairing`/`transfer`/`reauthorization` kinds here | M0 with SEAM-17, SEAM-13 (OD-ID-11) | closed in draft |
+| OD-CON-19 | ID kind codes `0x00C0-0x00C6` and their prefixes | (b): SEAM-02 §3.2 records `0x00C0-0x00CF`; MGT kinds `cb`, `nc`, `ds`, `db` (0x001A, 0x001B, 0x001D, 0x001E; `ds` issued by the PDK console); core upgrades use `OperationId` 0x0017; 0x001C `ug` retired | M0 with SEAM-02 | closed in draft |
+| OD-CON-20 | Layer edges for `nv-stx-console-proto` | add edges | M0 with SEAM-01 | closed in draft |
+| OD-CON-21 | Core upload route naming (`artifact_kind=core` through `S/plugin-packages/uploads`, ADMIN §1.1 L38) | keep single route with immutable `artifact_kind` (SEAM-17 OD-MGT-05) | M0 with SEAM-17, SEAM-19 | closed in draft |
+| OD-CON-22 | Trusted time on cards for credential validity (fsp01 clock > 1 year behind) | require trusted time (SEAM-06/SEAM-13); DEV-0 prerequisite step sets it from the host | DEV-0 with SEAM-06 | closed in draft |
 | OD-CON-23 | Tenant-private package availability: console fanout or cluster placement service (DIST §5 L132) | (a) for M1; revisit at M3 | M1 with SEAM-16 | open |
-| OD-CON-24 | One name and type for the development-mode counter: "mode epoch" (DIST §2.1 L51, L55; ADMIN §9.5 L336), "mode and transition generation" (PDE §3 … | (a) (§3.3): `development_epoch`, typed as the SEAM-02 `Generation` (`NonZeroU64`, first value 1) | M0 with SEAM-02, SEAM-17, SEAM-19 | open |
-| OD-CON-25 | May a production-role console host development sessions for a card it already owns? PDE §3 L60 lets "the same logical console relationship" manage … | (a): keeps unsigned artifacts out of production caches (§3.16.4) | M0 with SEAM-17 | open |
+| OD-CON-24 | One name and type for the development-mode counter: "mode epoch" (DIST §2.1 L51, L55; ADMIN §9.5 L336), "mode and transition generation" (PDE §3 … | (a) (§3.3): `development_epoch`, typed as the SEAM-02 `Generation` (`NonZeroU64`, first value 1) | M0 with SEAM-02, SEAM-17, SEAM-19 | closed in draft |
+| OD-CON-25 | May a production-role console host development sessions for a card it already owns? PDE §3 L60 lets "the same logical console relationship" manage … | (a): keeps unsigned artifacts out of production caches (§3.16.4) | M0 with SEAM-17 | closed in draft |
 | OD-CON-26 | Registry protocol and identity mapping for imports: the architecture says only "OCI-compatible registry with ORAS", enterprise mirrors and offline … | (a); OCI layout, artifact type and media types from the SEAM-19 §3.14 OCI projection (OD-DEP-07); only auth schemes and registry products are qualified in M0 | M0 with SEAM-19 | open |
 | OD-CON-27 | Group size for jobs that affect active roles: MVP §15 L1081 says appliance updates drain one node at a time; DIST §5 L138 allows bounded rolling … | (a) until M3 scale evidence justifies (b) through an architecture change | M3 with SEAM-11 | open |
 | OD-CON-28 | Coexistence with an external DPF/fleet controller (MVP §3 L212; NVI §2 NVI-04 L43) | (a) for M1; (b) only with a qualified adapter (SEAM-26) | M1 with SEAM-26, SEAM-19 | open |
