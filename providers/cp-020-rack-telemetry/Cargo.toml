@@ -97,6 +97,14 @@ name = "baseline_proto"
 required-features = ["baseline"]
 test = true
 
+[[example]]
+# WP-M0-14 P-10: the native 30 Hz fast-channel client alone (client only, no server code), built for the card target
+# so its stripped size bounds what SEAM-18 OD-TEL-16 would add to the core-only `nv-stxctl`. Its unit tests run with
+# `cargo test --features quic --example fast_client_probe`.
+name = "fast_client_probe"
+required-features = ["quic"]
+test = true
+
 [lints]
 workspace = true
 
