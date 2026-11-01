@@ -2469,8 +2469,8 @@ no codes of its own. Copied for reference (SEAM-20 is normative):
 | 9 | Not supported or not installed | `unsupported_feature`, `feature_not_installed`, `plugin_missing`, `runtime_abi_incompatible` |
 | 10 | Unavailable, retry later | `provider_unavailable`, `dependency_unavailable`, `authority_unavailable`, `quorum_unavailable`, `key_unavailable`, `freshness_unavailable`, `device_lost`, `not_ready` |
 | 11 | Overloaded or exhausted | `overloaded`, `resource_exhausted` (including `MGT_LOCAL_PERSIST_FAILED`, `TEL_AUDIT_RESERVE_FULL`) |
-| 12 | Outcome unknown: reconcile before retrying (lost response, operation `awaiting_reconciliation`); the CLI prints the operation ID and never reissues the mutation automatically [ARCH] (PCFG §7 L199) | `outcome_unknown`; `deadline_exceeded`/`transport_failure`/`cancelled` with `effect = unknown` |
-| 13 | Deadline, cancellation or transport failure with nothing done | same kinds with `effect = none` |
+| 12 | Outcome unknown: reconcile before retrying (lost response, operation `awaiting_reconciliation`); the CLI prints the operation ID and never reissues the mutation automatically [ARCH] (PCFG §7 L199) | `outcome_unknown`; any kind with `effect = unknown` |
+| 13 | Deadline, cancellation or transport failure with nothing done | `deadline_exceeded`, `transport_failure` and `cancelled` with `effect = none` |
 | 14 | Integrity failure | `integrity_failure` |
 | 15 | Partially succeeded | `effect = partial` |
 | 17 | Accepted, not complete (`--no-wait`, or `--wait` timed out) | — |
@@ -3432,3 +3432,7 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   option (c) and contradicts MVP §18 L1289. It now maps `HarnessFailure` with `NoData` to NO DATA, never *failed*;
   `D/runs` still reports the two separately (PDE §6 L133), as SEAM-01 0.12 closes OD-WS-17 in draft at (a), the
   decision this seam co-decides (`D/runs`). `RunOutcome` and every route, code, invariant and test are unchanged.
+- 0.5 (1 November 2026, SEAM-20 0.5 sync, lane nv-stx4 for the doc owner lane nv-stx): the §3.24.3 reference copy of
+  the exit table follows SEAM-20 0.5. Row 12 now reads "`outcome_unknown`; any kind with `effect = unknown`", and row 13
+  names its three kinds. SEAM-20 is normative and this seam adds no codes, so the version is unchanged (editorial, no
+  contract change).

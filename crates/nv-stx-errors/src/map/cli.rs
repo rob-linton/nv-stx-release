@@ -1,9 +1,9 @@
-//! nv-stxctl process exit codes (SEAM-20 §3.26; OD-ERR-15 closed: the custom table).
+//! nv-stxctl process exit codes (SEAM-20 §3.26; OD-ERR-15 closed: the custom table), also used by nv-stx-plugin's
+//! non-run commands (its run commands report run outcomes 0/20-23 instead).
 //!
-//! Machine form: `schemas/errors/cli-exit-codes.v1.toml`. Rows 12 and 13 follow the §3.3 kind table
+//! Machine form: `schemas/errors/cli-exit-codes.v1.toml`. The rows follow the §3.3 kind table
 //! (`schemas/errors/kinds.v1.toml`): `deadline_exceeded` may carry `effect = unknown`, `cancelled` may carry
-//! `effect = committed`, `transport_failure` carries only `effect = none` (owner ruling, 1 Nov 2026; the §3.26 text
-//! follows in SEAM-20 0.5).
+//! `effect = committed`, `transport_failure` carries only `effect = none`.
 
 use crate::{Effect, ErrorKind};
 
@@ -24,6 +24,11 @@ pub const fn exit_code(kind: ErrorKind, effect: Effect) -> Option<u8> {
     // SEAM-20 INV-ERR-27: a multi-item failure where some items committed is "partially succeeded", whatever the kind.
     if matches!(effect, Effect::Partial) {
         return Some(15);
+    }
+    // SEAM-20 INV-ERR-14: an outcome that may have committed is reconciled first, whatever the kind, so a kind that
+    // later gains `effect = unknown` can never exit with a retry-later or usage code.
+    if matches!(effect, Effect::Unknown) {
+        return Some(12);
     }
     let code = match kind {
         K::Internal => 1,
@@ -67,8 +72,8 @@ pub const fn exit_code(kind: ErrorKind, effect: Effect) -> Option<u8> {
             // SEAM-20 INV-ERR-26: a cancel after commit implies no rollback; the error renderer has no success
             // branch (INV-ERR-01), so the caller renders the committed outcome.
             Effect::Committed if matches!(kind, K::Cancelled) => return None,
-            // (deadline_exceeded, unknown) is row 12. An effect the kind table does not allow for the kind is
-            // treated as unknown: reconcile before retrying, never a success.
+            // `committed` on deadline_exceeded or transport_failure, which the kind table does not allow: reconcile
+            // before retrying, never a success. (`unknown` returned 12 above.)
             _ => 12,
         },
     };
@@ -196,7 +201,9 @@ mod tests {
     }
 
     /// The §3.26 exit-code table of the seam document: `| <exit> | <meaning> | <kinds> |` rows, kinds backticked;
-    /// `with \`effect = X\`` scopes a segment to an effect, and `same kinds` repeats the previous row's.
+    /// `with \`effect = X\`` scopes a segment to an effect; a segment that is only the effect, or says "any kind",
+    /// applies to every kind. An effect-scoped segment naming no kind in any other way (a back-reference such as
+    /// "same kinds") is refused, so a row cannot silently resolve to nothing.
     fn parse_doc_table(doc: &str) -> Vec<Row> {
         let section = doc.split("\n### 3.26 ").nth(1).expect("§3.26 present");
         let mut rows: Vec<Row> = Vec::new();
@@ -240,34 +247,21 @@ mod tests {
                 match effect {
                     None => row.kinds.extend(names),
                     Some(e) => {
-                        row.effect = Some(e);
-                        if seg.contains("same kinds") {
-                            row.effect_kinds =
-                                rows.last().expect("a previous row").effect_kinds.clone();
-                        } else if names.is_empty() {
+                        let only_effect = seg.trim() == format!("`effect = {e}`");
+                        if !names.is_empty() {
+                            row.effect_kinds = names;
+                        } else if only_effect || seg.contains("any kind with") {
                             row.any_kind = true;
                         } else {
-                            row.effect_kinds = names;
+                            panic!("§3.26 row {code}: effect-scoped cell names no kind: {seg:?}");
                         }
+                        row.effect = Some(e);
                     }
                 }
             }
             rows.push(row);
         }
         rows
-    }
-
-    /// The two deltas of the owner ruling (1 Nov 2026) that SEAM-20 0.5 writes into §3.26: row 12 keeps only
-    /// `deadline_exceeded` with `effect = unknown` (`transport_failure` allows only `none`, `cancelled` only `none`
-    /// or `committed`). The assert fails once the document is fixed, so this patch is removed in the same change.
-    fn apply_pending_0_5_delta(rows: &mut [Row]) {
-        let r12 = rows.iter_mut().find(|r| r.code == 12).expect("row 12");
-        assert_eq!(
-            r12.effect_kinds,
-            set(&["deadline_exceeded", "transport_failure", "cancelled"]),
-            "§3.26 row 12 changed: SEAM-20 0.5 landed, delete apply_pending_0_5_delta"
-        );
-        r12.effect_kinds = set(&["deadline_exceeded"]);
     }
 
     // ---- resolution and coverage over the machine table ------------------------------------------------------------
@@ -362,14 +356,38 @@ mod tests {
 
     #[test]
     fn ct_err_34_machine_table_matches_seam_document_rows() {
-        let mut doc = parse_doc_table(SEAM_DOC);
+        let doc = parse_doc_table(SEAM_DOC);
         assert_eq!(doc.len(), 17, "§3.26 has rows 0-15 and 17");
-        apply_pending_0_5_delta(&mut doc);
         let toml = parse_exit_table(EXIT_TOML).rows;
         assert_eq!(
             toml, doc,
-            "cli-exit-codes.v1.toml rows differ from the §3.26 table (after the 0.5 delta)"
+            "cli-exit-codes.v1.toml rows differ from the §3.26 table"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "effect-scoped cell names no kind")]
+    fn ct_err_34_doc_parser_refuses_a_kindless_back_reference() {
+        // The 0.4 wording of row 13 ("same kinds with `effect = none`") would resolve to nothing once row 12 stopped
+        // listing kinds; the parser refuses it rather than reading it as every kind.
+        let doc = "\n### 3.26 x\n\n| Exit | Meaning | Kinds |\n|---|---|---|\n\
+                   | 13 | Deadline | same kinds with `effect = none` |\n";
+        parse_doc_table(doc);
+    }
+
+    #[test]
+    fn ct_err_34_doc_parser_reads_any_kind_and_named_rows() {
+        // the paired positive for the refusal above
+        let doc = "\n### 3.26 x\n\n| Exit | Meaning | Kinds |\n|---|---|---|\n\
+                   | 12 | U | `outcome_unknown`; any kind with `effect = unknown` |\n\
+                   | 13 | D | `deadline_exceeded` and `cancelled` with `effect = none` |\n\
+                   | 15 | P | `effect = partial` |\n";
+        let rows = parse_doc_table(doc);
+        let r = |c: u8| rows.iter().find(|r| r.code == c).expect("row").clone();
+        assert!(r(12).any_kind && r(12).kinds == set(&["outcome_unknown"]));
+        assert_eq!(r(12).effect.as_deref(), Some("unknown"));
+        assert!(!r(13).any_kind && r(13).effect_kinds == set(&["deadline_exceeded", "cancelled"]));
+        assert!(r(15).any_kind && r(15).kinds.is_empty());
     }
 
     #[test]
@@ -478,9 +496,19 @@ mod tests {
                 effect.name()
             );
         }
+        // the one pair kinds.v1.toml allows besides outcome_unknown, named explicitly (owner ruling)
         assert_eq!(exit_code(K::DeadlineExceeded, Effect::Unknown), Some(12));
         for k in [K::DeadlineExceeded, K::TransportFailure, K::Cancelled] {
             assert_eq!(exit_code(k, Effect::None), Some(13), "{}", k.public_code());
+        }
+        // committed on the two lifecycle kinds that do not allow it: reconcile, never success
+        for k in [K::DeadlineExceeded, K::TransportFailure] {
+            assert_eq!(
+                exit_code(k, Effect::Committed),
+                Some(12),
+                "{}",
+                k.public_code()
+            );
         }
         assert_eq!(exit_code(K::NotFound, Effect::None), Some(5));
         assert_eq!(exit_code(K::Internal, Effect::None), Some(1));
@@ -526,6 +554,31 @@ mod tests {
         );
         let codes: BTreeSet<u8> = t.rows.iter().map(|r| r.code).collect();
         assert_eq!(codes, (0..=15).chain([17]).collect());
+    }
+
+    #[test]
+    fn ct_err_34_any_kind_gaining_unknown_exits_12() {
+        // SEAM-20 INV-ERR-14: both halves of the defensive rule. A kind table where provider_unavailable also allows
+        // `unknown` still resolves, and to 12 (never 10, retry later); the same kind with `none` keeps its row.
+        let mut kinds = parse_kinds(KINDS_TOML);
+        kinds
+            .iter_mut()
+            .find(|k| k.code == "provider_unavailable")
+            .expect("provider_unavailable")
+            .effects
+            .push("unknown".to_owned());
+        let t = parse_exit_table(EXIT_TOML);
+        assert_eq!(check_coverage(&kinds, &t), Ok(()));
+        assert_eq!(resolve(&t, "provider_unavailable", "unknown"), Ok(Some(12)));
+        assert_eq!(
+            exit_code(ErrorKind::ProviderUnavailable, Effect::Unknown),
+            Some(12)
+        );
+        assert_eq!(resolve(&t, "provider_unavailable", "none"), Ok(Some(10)));
+        assert_eq!(
+            exit_code(ErrorKind::ProviderUnavailable, Effect::None),
+            Some(10)
+        );
     }
 
     #[test]
