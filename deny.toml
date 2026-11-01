@@ -44,6 +44,13 @@ deny = [
   { crate = "ml-dsa",      wrappers = ["nv-stx-cp-022-kms-adapters"] },
   { crate = "nv-stx-nvidia-sys", wrappers = ["nv-stx-nvidia"] },
   { crate = "nv-stx-kms-core",   wrappers = ["nv-stx-kms", "nv-stx-cp-022-kms-adapters"] },   # CP-022: [kms-providers], module custody only
+  # SEAM-01 0.17 INV-WS-57 / SEAM-02 §3.16b (nv-stx #80 review R3): only nv-stx-dcbor depends on the CBOR and COSE
+  # libraries directly. check-deps `[first-party] confined` checks manifests and source; this checks the built graph.
+  # The other wrappers are their own third-party parents.
+  { crate = "coset",       wrappers = ["nv-stx-dcbor"] },
+  { crate = "ciborium",    wrappers = ["coset"] },   # nv-stx-dcbor reaches it only through coset::cbor
+  { crate = "ciborium-io", wrappers = ["nv-stx-dcbor", "ciborium", "ciborium-ll", "coset"] },
+  { crate = "ciborium-ll", wrappers = ["nv-stx-dcbor", "ciborium"] },
 ]
 
 [sources]

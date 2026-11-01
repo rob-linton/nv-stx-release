@@ -9,6 +9,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   # L1 codecs and schemas
   "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
+  "crates/nv-stx-dcbor",
   # L2 contracts (nv-stx-secret-mem and nv-stx-provider-abi are conditional and not created: SEAM-15 OD-KEY-07,
   # SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03)
   "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
@@ -60,6 +61,7 @@ nv-stx-console-proto           = { path = "crates/nv-stx-console-proto", version
 nv-stx-telemetry               = { path = "crates/nv-stx-telemetry", version = "=0.1.0" }
 nv-stx-config                  = { path = "crates/nv-stx-config", version = "=0.1.0" }
 nv-stx-billing                 = { path = "crates/nv-stx-billing", version = "=0.1.0" }
+nv-stx-dcbor                   = { path = "crates/nv-stx-dcbor", version = "=0.1.0" }
 nv-stx-mgmt-api                = { path = "crates/nv-stx-mgmt-api", version = "=0.1.0" }
 nv-stx-metadata                = { path = "crates/nv-stx-metadata", version = "=0.1.0" }
 nv-stx-encoded-store           = { path = "crates/nv-stx-encoded-store", version = "=0.1.0" }
@@ -194,6 +196,8 @@ serde_json  = "1.0.154"
 # not change. ciborium 0.2.2 (2024-01-24) and coset 0.4.2 (2026-03-02), both
 # Apache-2.0 and past the 14-day quarantine; COSE signatures through aws-lc-rs fixed-length ECDSA (RFC 9053 §2.1).
 ciborium    = { version = "=0.2.2", default-features = false, features = ["std"] }
+ciborium-io = { version = "=0.2.2", default-features = false, features = ["std"] }
+ciborium-ll = { version = "=0.2.2", default-features = false, features = ["std"] }
 coset       = { version = "=0.4.2", default-features = false, features = ["std"] }
 # Protobuf bodies of the nvwk/1 worker RPC (SEAM-16 §3.12.1 "Code generation: prost"), used by nv-stx-plugin-sdk-rt
 # (worker side) and nv-stx-extension (broker side) (WP-M0-15 slice 2). prost and prost-derive 0.14.4 (2026-06-07,

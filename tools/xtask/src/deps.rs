@@ -146,6 +146,10 @@ struct FirstParty {
     /// Calls clippy cannot name, matched in first-party source (SEAM-01 0.11, INV-WS-53).
     #[serde(rename = "banned-calls", default)]
     banned_calls: Vec<BannedCall>,
+    /// Crate → the only first-party packages whose manifest or source may name it; the root workspace manifest may
+    /// pin it (SEAM-01 0.17, INV-WS-57; nv-stx #80 review R3).
+    #[serde(default)]
+    confined: BTreeMap<String, Vec<String>>,
 }
 
 /// A `[[first-party.banned-calls]]` entry: a source naming `crate` (underscored) must not match `pattern`.
@@ -205,6 +209,10 @@ impl Policy {
     /// Calls first-party source may never make, where clippy cannot name them.
     pub fn banned_calls(&self) -> &[BannedCall] {
         &self.first_party.banned_calls
+    }
+    /// Crates only the listed first-party packages may name, by crate.
+    pub fn confined(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.first_party.confined
     }
     /// Native-library declarations (name → table).
     pub fn native(&self) -> &BTreeMap<String, toml::Value> {
@@ -358,6 +366,75 @@ pub fn check_banned_direct(
                 .is_some_and(|r| r.is_match(&strip_rust_noncode(text)))
             {
                 f.err(format!("INV-WS-11: {path} calls the `{b}` API{why}"));
+            }
+        }
+    }
+}
+
+/// A first-party manifest or source file and the package it belongs to (`None` for the workspace-root manifests:
+/// `Cargo.toml`, `plugins/Cargo.toml`, `fuzz/Cargo.toml`).
+pub struct Owned {
+    /// The package name, or `None` for a workspace-root manifest.
+    pub pkg: Option<String>,
+    /// Repository-relative path.
+    pub path: String,
+    /// File text.
+    pub text: String,
+}
+
+/// SEAM-01 0.17 INV-WS-57: a confined crate is named only by its listed first-party packages. The root workspace
+/// manifest (`Cargo.toml`) may pin it in `[workspace.dependencies]`; every other manifest, including the nested
+/// `plugins/` and `fuzz/` roots, and every other package's source, is refused.
+///
+/// The manifest half carries the rule: a crate cannot use a library its manifest does not declare. The source half
+/// (`<crate>::` outside comments and strings) is defence in depth only, and it misses renames such as
+/// `use coset as c;`, which the manifest half catches because the dependency must still be declared.
+pub fn check_confined(
+    manifests: &[Owned],
+    sources: &[Owned],
+    confined: &BTreeMap<String, Vec<String>>,
+    f: &mut Findings,
+) {
+    for (krate, allowed) in confined {
+        let ok = |o: &Owned| o.pkg.as_ref().is_some_and(|p| allowed.contains(p));
+        for m in manifests {
+            if m.pkg.is_none() && m.path == "Cargo.toml" || ok(m) {
+                continue;
+            }
+            let Ok(v) = toml::from_str::<toml::Value>(&m.text) else {
+                continue;
+            };
+            let names_it = dep_tables(&v).iter().any(|t| {
+                t.as_table().is_some_and(|t| {
+                    t.iter().any(|(k, v)| {
+                        k == krate || v.get("package").and_then(|x| x.as_str()) == Some(krate)
+                    })
+                })
+            });
+            if names_it {
+                f.err(format!(
+                    "INV-WS-57: {} names `{krate}`, which only {} may use; see dependency-policy.toml [first-party] confined",
+                    m.path,
+                    allowed.join(", ")
+                ));
+            }
+        }
+        let uses = Regex::new(&format!(
+            r"\b{}\s*::",
+            regex::escape(&krate.replace('-', "_"))
+        ))
+        .ok();
+        for s in sources {
+            if !ok(s)
+                && uses
+                    .as_ref()
+                    .is_some_and(|r| r.is_match(&strip_rust_noncode(&s.text)))
+            {
+                f.err(format!(
+                    "INV-WS-57: {} calls the `{krate}` API, which only {} may use; see dependency-policy.toml [first-party] confined",
+                    s.path,
+                    allowed.join(", ")
+                ));
             }
         }
     }
@@ -696,18 +773,38 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     );
     let mut manifests = Vec::new();
     let mut sources = Vec::new();
+    let mut owned_manifests = Vec::new();
+    let mut owned_sources = Vec::new();
     for p in ws.pkgs.values() {
-        manifests.push((
-            rel(root, &p.dir.join("Cargo.toml")),
-            read(&p.dir.join("Cargo.toml"))?,
-        ));
-        sources.extend(rust_sources(&p.dir));
+        let path = rel(root, &p.dir.join("Cargo.toml"));
+        let text = read(&p.dir.join("Cargo.toml"))?;
+        owned_manifests.push(Owned {
+            pkg: Some(p.name.clone()),
+            path: path.clone(),
+            text: text.clone(),
+        });
+        manifests.push((path, text));
+        for (path, text) in rust_sources(&p.dir) {
+            owned_sources.push(Owned {
+                pkg: Some(p.name.clone()),
+                path: path.clone(),
+                text: text.clone(),
+            });
+            sources.push((path, text));
+        }
     }
     for m in ["Cargo.toml", "plugins/Cargo.toml", "fuzz/Cargo.toml"] {
         if root.join(m).exists() {
-            manifests.push((m.to_owned(), read(&root.join(m))?));
+            let text = read(&root.join(m))?;
+            owned_manifests.push(Owned {
+                pkg: None,
+                path: m.to_owned(),
+                text: text.clone(),
+            });
+            manifests.push((m.to_owned(), text));
         }
     }
+    check_confined(&owned_manifests, &owned_sources, policy.confined(), &mut f);
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     check_banned_features(&manifests, policy.banned_features(), &mut f);
     check_banned_calls(&sources, policy.banned_calls(), &mut f);
@@ -973,6 +1070,99 @@ mod tests {
             &mut f,
         );
         assert!(f.ok(), "{f:?}");
+    }
+
+    fn owned(pkg: Option<&str>, path: &str, text: &str) -> Owned {
+        Owned {
+            pkg: pkg.map(str::to_owned),
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    /// CT-WS-55 (SEAM-01 0.17 INV-WS-57; nv-stx #80 review R3): the CBOR/COSE libraries are named only by
+    /// nv-stx-dcbor. DENY another package's manifest or source and the nested fuzz root; PRESERVE the root pin and
+    /// nv-stx-dcbor itself; and the committed policy confines all four crates to nv-stx-dcbor.
+    #[test]
+    fn ct_ws_55_cbor_confined_to_dcbor() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        for k in ["ciborium", "ciborium-io", "ciborium-ll", "coset"] {
+            assert_eq!(
+                policy.confined().get(k).map(Vec::as_slice),
+                Some(&["nv-stx-dcbor".to_owned()][..]),
+                "{k} must be confined to nv-stx-dcbor"
+            );
+        }
+        let confined = policy.confined();
+        // PRESERVE: the workspace pin, the confined crate's manifest and source, and a lookalike identifier
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nciborium = \"=0.2.2\"\ncoset = \"=0.4.2\"\n",
+                ),
+                owned(
+                    Some("nv-stx-dcbor"),
+                    "crates/nv-stx-dcbor/Cargo.toml",
+                    "[dependencies]\nciborium-ll = { workspace = true }\ncoset = { workspace = true }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-dcbor"),
+                    "crates/nv-stx-dcbor/src/cose.rs",
+                    "use coset::CoseSign1; use ciborium_ll::Header;",
+                ),
+                owned(
+                    Some("nv-stx-types"),
+                    "crates/nv-stx-types/src/x.rs",
+                    "// coset:: in a comment\nfn ciborium_like() {}",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        // DENY: another package's manifest (by key and by `package` rename), its source, and the fuzz root
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    Some("nv-stx-types"),
+                    "crates/nv-stx-types/Cargo.toml",
+                    "[dependencies]\nciborium = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-rpc"),
+                    "crates/nv-stx-rpc/Cargo.toml",
+                    "[dev-dependencies]\ncose = { package = \"coset\", version = \"=0.4.2\" }\n",
+                ),
+                owned(
+                    None,
+                    "fuzz/Cargo.toml",
+                    "[dependencies]\nciborium-ll = \"=0.2.2\"\n",
+                ),
+            ],
+            &[owned(
+                Some("nv-stx-identity"),
+                "crates/nv-stx-identity/src/x.rs",
+                "let v = ciborium::from_reader(r);",
+            )],
+            confined,
+            &mut f,
+        );
+        assert!(
+            f.has("crates/nv-stx-types/Cargo.toml names `ciborium`"),
+            "{f:?}"
+        );
+        assert!(f.has("crates/nv-stx-rpc/Cargo.toml names `coset`"), "{f:?}");
+        assert!(f.has("fuzz/Cargo.toml names `ciborium-ll`"), "{f:?}");
+        assert!(
+            f.has("crates/nv-stx-identity/src/x.rs calls the `ciborium` API"),
+            "{f:?}"
+        );
     }
 
     const ROOT_DENY: &str = include_str!("../../../deny.toml");

@@ -1,0 +1,33 @@
+[package]
+name = "nv-stx-dcbor"
+description = "deterministic CBOR profile nvstx-dcbor-v1 and its COSE_Sign1 subset (SEAM-02 §3.16b); the only first-party user of ciborium/coset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# SEAM-01 0.17 INV-WS-57 / nv-stx's #80 review R1, R3: the only first-party crate that names these
+# (dependency-policy.toml [first-party] confined; deny.toml wrappers). ciborium-ll (with its reader/writer traits in
+# ciborium-io) for CBOR heads, encode and decode; coset for the COSE_Sign1 structure and the Sig_structure. ciborium's
+# value model is reached only through coset's re-export (`coset::cbor`), so ciborium is not a direct dependency (R1).
+ciborium-io = { workspace = true }
+ciborium-ll = { workspace = true }
+coset       = { workspace = true }
+
+[dev-dependencies]
+# ES256/ES384 fixed-length signatures in the tests (the crate itself holds no crypto: signatures come from closures)
+aws-lc-rs = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = ["SEAM-02"]
+seams-consumed = []
+layer          = "codec"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

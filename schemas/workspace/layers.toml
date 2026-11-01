@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.16
+# x-nv-stx-seam-version: 0.17
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -8,7 +8,8 @@
 [layers]                  # every first-party package and its layer (SEAM-01 §3.2)
 L0  = ["nv-stx-errors", "nv-stx-types"]
 L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
-       "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing"]
+       "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
+       "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
        "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk"]

@@ -5,7 +5,7 @@
 # (XO decision, 1 November 2026: no nightly job); `fuzz/seeds.py` builds a seed corpus from the golden fixtures.
 #
 # Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
-# (sources in fuzz_targets/<name with underscores>.rs).
+# (sources in fuzz_targets/<name with underscores>.rs); SEAM-02 §3.16b: dcbor-decode, cose-sign1-parse.
 # Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
 # `xtask ci` checks this graph with cargo-deny against fuzz/deny.toml. No publication-age rule (SEAM-01 0.4).
 [workspace]
@@ -27,6 +27,9 @@ nv-stx-format   = { path = "../crates/nv-stx-format" }
 nv-stx-metadata = { path = "../crates/nv-stx-metadata" }
 # WP-M0-09 task 1 part B3b (SEAM-10 §3.19 cargo-fuzz row): range checks and completion decoding of the safe API.
 nv-stx-nvidia   = { path = "../crates/nv-stx-nvidia" }
+# SEAM-02 §3.16b (nv-stx #80 review R7): nvstx-dcbor-v1 strict decode and COSE_Sign1 parse. It pulls ciborium and
+# coset into this graph; fuzz/deny.toml confines them like the root policy.
+nv-stx-dcbor    = { path = "../crates/nv-stx-dcbor" }
 
 # Historical (1 Nov 2026, before SEAM-01 0.4 removed the 14-day quarantine): libfuzzer-sys's build chain resolved to
 # cc 1.10.0 and find-msvc-tools 0.1.15; fuzz/Cargo.lock holds them at the root lockfile's versions instead
@@ -75,6 +78,20 @@ bench = false
 [[bin]]
 name  = "nvidia-completion"
 path  = "fuzz_targets/nvidia_completion.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "dcbor-decode"
+path  = "fuzz_targets/dcbor_decode.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "cose-sign1-parse"
+path  = "fuzz_targets/cose_sign1_parse.rs"
 test  = false
 doc   = false
 bench = false

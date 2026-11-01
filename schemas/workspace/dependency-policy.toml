@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.16
+# x-nv-stx-seam-version: 0.17
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -201,6 +201,12 @@ banned-direct = [
   # transitively, through web-transport-quinn (`ClientBuilder::with_system_roots`, which clippy.toml bans)
   "rustls-native-certs",
 ]
+# SEAM-01 0.17 INV-WS-57 (nv-stx #80 review R3): crates only the listed first-party packages may name, in a manifest
+# or in source. The root workspace manifest may pin them; any other manifest (the nested plugins/ and fuzz/ roots
+# included) or source is refused by check-deps. `banned-direct` cannot say this: it bans every first-party manifest,
+# the root pin and the owning crate included. deny.toml `wrappers` checks the same confinement on the built graph.
+# SEAM-02 §3.16b: nv-stx-dcbor is the one implementation of nvstx-dcbor-v1 and its COSE_Sign1 profile.
+confined = { ciborium = ["nv-stx-dcbor"], ciborium-io = ["nv-stx-dcbor"], ciborium-ll = ["nv-stx-dcbor"], coset = ["nv-stx-dcbor"] }
 # SEAM-01 0.11 INV-WS-53: features no first-party manifest may enable on these crates, as a dependency's `features`
 # or as a forward (`"quinn/platform-verifier"`). quinn's `platform-verifier` turns on the OS-store verifier
 # (`ClientConfig::with_platform_verifier`); web-transport-quinn enables it itself, which first-party code cannot change.
