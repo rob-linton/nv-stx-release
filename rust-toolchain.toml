@@ -5,4 +5,5 @@
 channel    = "1.98.1"
 profile    = "minimal"
 components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
-targets    = ["aarch64-unknown-linux-gnu"]
+# x86_64: the `generic-host` server target (SEAM-01 0.14 §3.22; D35, XO ruling R-I)
+targets    = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]

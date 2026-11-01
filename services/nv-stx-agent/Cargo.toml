@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "nv-stx-helper"
 path = "src/bin/nv-stx-helper.rs"
 
+[features]
+# SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` build; the agent links no NVIDIA code
+generic = []
+
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-kernel = { workspace = true }

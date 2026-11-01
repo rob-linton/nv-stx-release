@@ -40,8 +40,11 @@ pub struct Opts {
     pub builder_image: String,
     /// Git revision when building from an archive without `.git`.
     pub source_revision: Option<String>,
-    /// `card` or `ws`; default from the target.
+    /// `card` or `ws`; default from the package's declared runs-on class (`[package.metadata.nv-stx] targets`), never
+    /// from the target (SEAM-01 0.14 §3.22).
     pub artifact_class: Option<String>,
+    /// `bluefield` or `generic-host` for a `card` build; absent means `bluefield` (SEAM-01 0.14 §3.22).
+    pub deployment_profile: Option<String>,
     /// Extra features.
     pub features: Vec<String>,
     /// `--no-default-features`.
@@ -288,6 +291,110 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
                 ));
             }
         }
+    }
+}
+
+/// The two server product targets (SEAM-01 0.14 §3.22).
+const AARCH64: &str = "aarch64-unknown-linux-gnu";
+const X86_64: &str = "x86_64-unknown-linux-gnu";
+/// The static NVIDIA transport provider a `bluefield` server artifact that declares it must carry (§3.22).
+const CP015: &str = "nv-stx-cp-015-nvidia-transport";
+
+/// SEAM-01 0.14 §3.22: the artifact class is the `--artifact-class` flag, else the package's single declared runs-on
+/// class (`[package.metadata.nv-stx] targets`, `card` or `ws`). The target triple never decides it, and a package
+/// declaring both classes must say which.
+pub fn resolve_class(flag: Option<&str>, declared: &[String]) -> Result<String> {
+    if let Some(c) = flag {
+        if c != "card" && c != "ws" {
+            bail!("--artifact-class must be card or ws, not {c:?}");
+        }
+        return Ok(c.to_owned());
+    }
+    let classes: Vec<&String> = declared
+        .iter()
+        .filter(|t| *t == "card" || *t == "ws")
+        .collect();
+    match classes.as_slice() {
+        [one] => Ok((*one).clone()),
+        _ => bail!(
+            "the package declares runs-on classes {declared:?}: pass --artifact-class card or ws (SEAM-01 §3.22: the \
+             class never follows the target triple)"
+        ),
+    }
+}
+
+/// SEAM-01 INV-WS-55 (§3.22): checks class, profile and triple together and returns the build record's
+/// `deployment_profile`: none for `ws` and for `bluefield` (absent means `bluefield`, so those records keep their
+/// bytes), `generic-host` for a generic build, which needs the package's named `generic` feature set (XO ruling R-H).
+pub fn resolve_profile(
+    pkg: &str,
+    class: &str,
+    profile: Option<&str>,
+    target: &str,
+    has_generic_feature: bool,
+) -> Result<Option<String>> {
+    let known = nv_stx_testkit::build_record::DEPLOYMENT_PROFILES;
+    if let Some(p) = profile
+        && !known.contains(&p)
+    {
+        bail!("--deployment-profile must be one of {known:?}, not {p:?}");
+    }
+    if class == "ws" {
+        if let Some(p) = profile {
+            bail!("a ws artifact names no deployment profile (got {p}; SEAM-01 INV-WS-55)");
+        }
+        return Ok(None);
+    }
+    if target != AARCH64 && target != X86_64 {
+        bail!("a card artifact targets {AARCH64} or {X86_64}, not {target} (SEAM-01 §3.22)");
+    }
+    match profile.unwrap_or("bluefield") {
+        "bluefield" => {
+            if target != AARCH64 {
+                bail!(
+                    "a bluefield card artifact is {AARCH64} only; for {target}, state --deployment-profile \
+                     generic-host (SEAM-01 §3.22)"
+                );
+            }
+            Ok(None)
+        }
+        _ => {
+            if !has_generic_feature {
+                bail!(
+                    "{pkg} declares no `generic` feature set, which a generic-host build uses (SEAM-01 §3.22, XO \
+                     ruling R-H)"
+                );
+            }
+            Ok(Some("generic-host".to_owned()))
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-55 (§3.22, XO rulings R-D and R-H): the per-profile graph audit, both ways. A `generic-host` card
+/// artifact contains no CP-015 and no `nv-stx-nvidia*` crate on either architecture. The other `[native-providers]`
+/// crates (the CP-010..012 software providers) are allowed, since SEAM-16 OD-EXT-31 (a) keeps them with an optional
+/// `doca` engine feature, and the absence of `nv-stx-nvidia*` proves that feature is off. A `bluefield` card artifact of
+/// a package that declares `provider-cp-015` contains CP-015.
+pub fn audit_profile(
+    pkg: &str,
+    generic: bool,
+    declares_cp015: bool,
+    nodes: &[Node],
+    f: &mut Findings,
+) {
+    if generic {
+        for n in nodes {
+            if n.name == CP015 || n.name.starts_with("nv-stx-nvidia") {
+                f.err(format!(
+                    "INV-WS-55: the generic-host build of {pkg} contains {} (no NVIDIA code in a generic artifact)",
+                    n.name
+                ));
+            }
+        }
+    } else if declares_cp015 && !nodes.iter().any(|n| n.name == CP015) {
+        f.err(format!(
+            "INV-WS-55: the bluefield build of {pkg} declares provider-cp-015 but its graph does not contain {CP015}"
+        ));
     }
 }
 
@@ -637,19 +744,37 @@ pub fn record_kind(o: &Opts) -> Option<ArtifactKind> {
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     let artifact = artifact_name(o)?;
-    let class = o.artifact_class.clone().unwrap_or_else(|| {
-        if o.target == "aarch64-unknown-linux-gnu" {
-            "card".into()
-        } else {
-            "ws".into()
+    // SEAM-01 INV-WS-55: class, profile and triple are settled before anything is built (§3.22)
+    let ws = Workspace::load(root)?;
+    let Some(pkg) = ws.pkgs.get(&o.package) else {
+        bail!("dist: no workspace package {}", o.package);
+    };
+    let class = resolve_class(o.artifact_class.as_deref(), &pkg.meta_list("targets"))?;
+    let record_profile = resolve_profile(
+        &o.package,
+        &class,
+        o.deployment_profile.as_deref(),
+        &o.target,
+        pkg.features.contains_key("generic"),
+    )?;
+    // a generic-host build is the package's named `generic` feature set; extra --features stay additive and audited
+    let mut eo = o.clone();
+    if record_profile.is_some() {
+        eo.no_default_features = true;
+        if !eo.features.iter().any(|f| f == "generic") {
+            eo.features.insert(0, "generic".to_owned());
         }
-    });
+    }
+    let profile = Profile {
+        record: record_profile,
+        declares_cp015: pkg.features.contains_key("provider-cp-015"),
+    };
     let out = dist_dir(root, o, &artifact);
     if out.exists() {
         std::fs::remove_dir_all(&out)?;
     }
     std::fs::create_dir_all(&out)?;
-    let result = build(root, o, &artifact, &class, &out);
+    let result = build(root, &eo, &artifact, &class, &profile, &out);
     match result {
         Ok(true) => Ok(true),
         Ok(false) => {
@@ -664,8 +789,23 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     }
 }
 
+/// The deployment profile of one `card` build (SEAM-01 0.14 §3.22).
+struct Profile {
+    /// The build record's `deployment_profile`: `None` for `ws` and `bluefield`, `generic-host` otherwise.
+    record: Option<String>,
+    /// The package declares `provider-cp-015`, so a `bluefield` build must contain CP-015.
+    declares_cp015: bool,
+}
+
 #[allow(clippy::print_stdout)]
-fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Result<bool> {
+fn build(
+    root: &Path,
+    o: &Opts,
+    artifact: &str,
+    class: &str,
+    profile: &Profile,
+    out: &Path,
+) -> Result<bool> {
     let ws = Workspace::load(root)?;
     let layers = Layers::load(root)?;
     let policy = Policy::load(root)?;
@@ -710,6 +850,15 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     let nodes = parse_tree(&run_capture(&mut tree)?);
     let mut audit = Findings::default();
     audit_graph(&o.package, class, &nodes, &layers, &mut audit);
+    if class == "card" {
+        audit_profile(
+            &o.package,
+            profile.record.is_some(),
+            profile.declares_cp015,
+            &nodes,
+            &mut audit,
+        );
+    }
     // SEAM-01 INV-WS-52: the built target's own sources (not the package's other targets) install aws-lc-rs as the
     // process default when its rustls also has the ring provider; an unresolvable target leaves no source, so it fails
     let (kind, tname) = match &o.example {
@@ -1029,9 +1178,10 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
             .map(|p| p.version.clone())
             .unwrap_or_default(),
         artifact_class: class.to_owned(),
-        // SEAM-01 INV-WS-55: dist writes no profile until D35 item 2 (both SEAM-19 step-4 verifiers refuse the field
-        // today); an absent profile is `bluefield`.
-        deployment_profile: None,
+        // SEAM-01 INV-WS-55: (§3.22, D35 item 2) `generic-host` for a generic build, nothing for `bluefield` (absent
+        // means `bluefield`, so those records keep their bytes). Both SEAM-19 step-4 verifiers still refuse the field
+        // until the C1/C2/C9 change, so a generic artifact builds but cannot be packaged yet: that fails closed.
+        deployment_profile: profile.record.clone(),
         profile: o.profile.clone(),
         target: o.target.clone(),
         cpu_baseline: cpu,
@@ -1105,6 +1255,147 @@ mod tests {
             name: name.into(),
             version: "0.1.0".into(),
             features: feats.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn ct_ws_52_dist_class_never_follows_the_triple() {
+        // PRESERVE: the flag, else the package's single declared class
+        assert_eq!(resolve_class(Some("ws"), &s(&["card"])).unwrap(), "ws");
+        assert_eq!(resolve_class(None, &s(&["card"])).unwrap(), "card");
+        assert_eq!(resolve_class(None, &s(&["ws"])).unwrap(), "ws");
+        // DENY: a dual-class package must say which; an unknown class; a package with no runs-on class
+        assert!(resolve_class(None, &s(&["card", "ws"])).is_err());
+        assert!(resolve_class(Some("server"), &s(&["card"])).is_err());
+        assert!(resolve_class(None, &s(&["portable"])).is_err());
+    }
+
+    #[test]
+    fn ct_ws_52_dist_profile_class_triple() {
+        let r = |class, profile, target, generic| {
+            resolve_profile("pkg", class, profile, target, generic)
+        };
+        // PRESERVE: the allowed combinations and the record value each writes
+        assert_eq!(r("card", None, AARCH64, false).unwrap(), None);
+        assert_eq!(r("card", Some("bluefield"), AARCH64, false).unwrap(), None);
+        assert_eq!(
+            r("card", Some("generic-host"), X86_64, true)
+                .unwrap()
+                .as_deref(),
+            Some("generic-host")
+        );
+        assert_eq!(
+            r("card", Some("generic-host"), AARCH64, true)
+                .unwrap()
+                .as_deref(),
+            Some("generic-host")
+        );
+        assert_eq!(r("ws", None, X86_64, false).unwrap(), None);
+        // DENY: a ws profile; bluefield (explicit or absent) on x86_64; generic without the feature set; an unknown
+        // profile; a card target that is neither server triple
+        assert!(r("ws", Some("generic-host"), X86_64, true).is_err());
+        let absent = r("card", None, X86_64, true).unwrap_err().to_string();
+        assert!(
+            absent.contains("state --deployment-profile generic-host"),
+            "{absent}"
+        );
+        assert!(r("card", Some("bluefield"), X86_64, true).is_err());
+        assert!(r("card", Some("generic-host"), X86_64, false).is_err());
+        assert!(r("card", Some("generic"), X86_64, true).is_err());
+        assert!(
+            r(
+                "card",
+                Some("generic-host"),
+                "riscv64gc-unknown-linux-gnu",
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ct_ws_52_dist_graph_audit_both_ways() {
+        let base = [n("nv-stx-storage", &[]), n("nv-stx-cp-014-xfs-store", &[])];
+        let audit = |generic, cp015: bool, extra: &[&str]| {
+            let mut g: Vec<Node> = base.to_vec();
+            g.extend(extra.iter().map(|x| n(x, &[])));
+            let mut f = Findings::default();
+            audit_profile("nv-stx-storage", generic, cp015, &g, &mut f);
+            f.errors
+        };
+        // generic-host: clean passes; CP-015 or any nv-stx-nvidia* crate is refused
+        assert!(audit(true, true, &[]).is_empty());
+        for bad in [CP015, "nv-stx-nvidia", "nv-stx-nvidia-sys"] {
+            assert_eq!(audit(true, true, &[bad]).len(), 1, "{bad}");
+        }
+        // generic-host: a software-only CP-010..012 provider (no `doca` engine, so no nv-stx-nvidia*) passes
+        // (SEAM-16 OD-EXT-31 (a)); built with its DOCA engine, the nv-stx-nvidia crate it pulls in is refused
+        for sw in [
+            "nv-stx-cp-010-compression",
+            "nv-stx-cp-011-crypto-at-rest",
+            "nv-stx-cp-012-ec",
+        ] {
+            assert!(audit(true, true, &[sw]).is_empty(), "{sw} software-only");
+            assert_eq!(
+                audit(true, true, &[sw, "nv-stx-nvidia"]).len(),
+                1,
+                "{sw} with doca"
+            );
+        }
+        // bluefield: a package declaring provider-cp-015 must contain it; one that does not declare it need not
+        assert!(audit(false, true, &[CP015]).is_empty());
+        assert_eq!(audit(false, true, &[]).len(), 1);
+        assert!(audit(false, false, &[]).is_empty());
+    }
+
+    /// The real resolved graphs agree with the audit (an oracle independent of the audit's own inputs): storage's
+    /// `generic` feature set resolves no NVIDIA crate, and its default set and lb's do resolve CP-015.
+    #[test]
+    fn ct_ws_52_real_service_graphs_pass_the_profile_audit() {
+        let tree = |pkg: &str, generic: bool| {
+            let root = crate::root();
+            let mut c = Command::new("cargo");
+            c.current_dir(&root).args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}|{f}",
+                "-p",
+                pkg,
+                "--target",
+                X86_64,
+            ]);
+            if generic {
+                c.args(["--no-default-features", "--features", "generic"]);
+            }
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        for pkg in ["nv-stx-storage", "nv-stx-lb"] {
+            let g = tree(pkg, true);
+            assert!(
+                g.iter().any(|x| x.name == pkg),
+                "harness: empty graph for {pkg}"
+            );
+            let mut f = Findings::default();
+            audit_profile(pkg, true, true, &g, &mut f);
+            assert!(f.errors.is_empty(), "{pkg} generic: {:?}", f.errors);
+            let d = tree(pkg, false);
+            assert!(
+                d.iter().any(|x| x.name == CP015),
+                "{pkg} default lacks CP-015"
+            );
+            let mut f = Findings::default();
+            audit_profile(pkg, false, true, &d, &mut f);
+            assert!(f.errors.is_empty(), "{pkg} bluefield: {:?}", f.errors);
         }
     }
 

@@ -12,6 +12,8 @@ provider-cp-015 = ["dep:nv-stx-cp-015-nvidia-transport"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 provider-cp-021 = ["dep:nv-stx-cp-021-s3"]
 default = ["provider-cp-013", "provider-cp-015", "provider-cp-018", "provider-cp-021"]
+# SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
+generic = ["provider-cp-013", "provider-cp-018", "provider-cp-021"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

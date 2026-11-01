@@ -9,6 +9,9 @@ publish.workspace = true
 [features]
 provider-cp-022 = ["dep:nv-stx-cp-022-kms-adapters"]
 default = ["provider-cp-022"]
+# SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` build (only the development KMS on generic until
+# D35.2; CP-022 carries no NVIDIA code)
+generic = ["provider-cp-022"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

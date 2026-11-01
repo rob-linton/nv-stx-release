@@ -582,14 +582,54 @@ pub struct Execution {
     pub build_records: Vec<BlobRef>,
 }
 
+/// The build a run's declared host takes (SEAM-01 0.14 §3.22; D35 study C3): its target triple, and whether the
+/// records must name the `generic-host` deployment profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostBuild {
+    /// The target triple the host runs.
+    pub target: &'static str,
+    /// `generic-host` records (`true`) or BlueField records, whose profile is absent or `bluefield` (`false`).
+    pub generic: bool,
+}
+
+/// SEAM-01 INV-WS-55 (§3.22, D35 study C3): the build a plan's declared host takes. A card level runs on a BlueField
+/// card (aarch64, profile absent or `bluefield`); a generic-host level takes the triple of its `target.host_class` and
+/// the `generic-host` profile. A generic plan with no `host_class`, or an unknown one, is refused: its host's build is
+/// unknown. The plan's declaration is what binds; no runtime `uname -m` probe exists yet (that comes with the generic
+/// runner, C8).
+pub fn host_build(p: &RunPlan) -> Result<HostBuild, String> {
+    if !p.level.is_generic_host() {
+        return Ok(HostBuild {
+            target: "aarch64-unknown-linux-gnu",
+            generic: false,
+        });
+    }
+    match p.target.as_ref().and_then(|t| t.host_class.as_deref()) {
+        Some("generic-x86_64-nvme") => Ok(HostBuild {
+            target: "x86_64-unknown-linux-gnu",
+            generic: true,
+        }),
+        Some("generic-aarch64-nvme") => Ok(HostBuild {
+            target: "aarch64-unknown-linux-gnu",
+            generic: true,
+        }),
+        Some(other) => Err(format!("unknown target.host_class {other}")),
+        None => Err(
+            "a generic-host plan declares no target.host_class, so the build its host takes is unknown".to_owned(),
+        ),
+    }
+}
+
 /// SEAM-01 INV-WS-49: checks that `binary` (an artifact named `name`) is the one the build record `record` describes:
-/// a valid `nv-stx.workspace.build-record.v1` whose `artifact` is `name`, target `aarch64-unknown-linux-gnu`, profile
-/// `release`, `source.revision` equal to the plan's and `binary.sha256` equal to the binary's digest.
+/// a valid `nv-stx.workspace.build-record.v1` whose `artifact` is `name`, target and deployment profile the declared
+/// host's ([`host_build`]; SEAM-01 INV-WS-55), profile `release`, `source.revision` equal to the plan's and
+/// `binary.sha256` equal to the binary's digest.
 pub fn bind_build_record(
     name: &str,
     binary: &[u8],
     record: &[u8],
     source_revision: &str,
+    host: HostBuild,
 ) -> Result<(), Vec<String>> {
     let r: BuildRecord = match serde_json::from_slice(record) {
         Ok(r) => r,
@@ -599,11 +639,21 @@ pub fn bind_build_record(
     if r.artifact != name {
         e.push(format!("record artifact `{}` is not `{name}`", r.artifact));
     }
-    if r.target != "aarch64-unknown-linux-gnu" {
+    if r.target != host.target {
         e.push(format!(
-            "record target {} is not aarch64-unknown-linux-gnu",
-            r.target
+            "record target {} is not the declared host's {}",
+            r.target, host.target
         ));
+    }
+    // SEAM-01 INV-WS-55: a generic-host run takes `generic-host` records only, a card run BlueField records only
+    match (host.generic, r.deployment_profile.as_deref()) {
+        (true, Some("generic-host")) | (false, None | Some("bluefield")) => {}
+        (true, p) => e.push(format!(
+            "record deployment_profile {p:?} is not generic-host, which the declared generic host takes"
+        )),
+        (false, Some(p)) => e.push(format!(
+            "record deployment_profile {p} on a card run, which takes BlueField records only"
+        )),
     }
     if r.profile != "release" {
         e.push(format!("record profile {} is not release", r.profile));
@@ -857,15 +907,30 @@ pub fn execute(
             }
         }
     }
-    // SEAM-01 INV-WS-49: an artifact that names its build record is bound to it before any card command.
+    // SEAM-01 INV-WS-49: an artifact that names its build record is bound to it before any card command, against the
+    // build the plan's declared host takes (INV-WS-55, D35 C3).
     let mut bad = Vec::new();
     let mut bound_files = Vec::new();
+    let host = match host_build(plan) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            if locals.iter().any(|(a, _)| a.build_record.is_some()) {
+                x.transport_error = Some(format!("build record: {e}"));
+                x.ended_s = clock.epoch_s();
+                return x;
+            }
+            None
+        }
+    };
     for (a, d) in &locals {
         let Some(path) = &a.build_record else {
             continue;
         };
         match read_local(path) {
-            Ok(bytes) => match bind_build_record(&a.name, d, &bytes, &plan.source_revision) {
+            Ok(bytes) => match host
+                .ok_or_else(|| vec!["the declared host's build is unknown".to_owned()])
+                .and_then(|h| bind_build_record(&a.name, d, &bytes, &plan.source_revision, h))
+            {
                 Ok(()) => {
                     x.build_records.push(BlobRef {
                         path: path.clone(),
@@ -2072,6 +2137,85 @@ mod tests {
             }
             Ok(bin.clone())
         }
+    }
+
+    /// SEAM-01 INV-WS-55 (D35 study C3): the record binds to the build the plan's declared host takes, both ways.
+    #[test]
+    fn ct_ws_52_build_record_binds_to_the_declared_host() {
+        let bin = b"\x7fELF-binary".to_vec();
+        let card = HostBuild {
+            target: "aarch64-unknown-linux-gnu",
+            generic: false,
+        };
+        let generic_x86 = HostBuild {
+            target: "x86_64-unknown-linux-gnu",
+            generic: true,
+        };
+        let rec = |target: &str, profile: Option<&str>| {
+            let mut v = record_for("nv-stx-agent", &bin, REV);
+            v["target"] = serde_json::json!(target);
+            if let Some(p) = profile {
+                v["deployment_profile"] = serde_json::json!(p);
+            }
+            serde_json::to_vec(&v).unwrap()
+        };
+        let bind = |r: &[u8], h| bind_build_record("nv-stx-agent", &bin, r, REV, h);
+        // PRESERVE: a card run takes an aarch64 record with no profile or `bluefield`; a generic x86_64 run takes a
+        // `generic-host` x86_64 record
+        assert_eq!(bind(&rec("aarch64-unknown-linux-gnu", None), card), Ok(()));
+        assert_eq!(
+            bind(&rec("aarch64-unknown-linux-gnu", Some("bluefield")), card),
+            Ok(())
+        );
+        assert_eq!(
+            bind(
+                &rec("x86_64-unknown-linux-gnu", Some("generic-host")),
+                generic_x86
+            ),
+            Ok(())
+        );
+        // DENY: a generic record on a card run; a BlueField record on a generic run; the other triple
+        assert!(
+            bind(
+                &rec("aarch64-unknown-linux-gnu", Some("generic-host")),
+                card
+            )
+            .is_err()
+        );
+        assert!(bind(&rec("aarch64-unknown-linux-gnu", None), generic_x86).is_err());
+        assert!(
+            bind(
+                &rec("aarch64-unknown-linux-gnu", Some("generic-host")),
+                generic_x86
+            )
+            .is_err()
+        );
+        // the declared host from the plan
+        let mut p = plan();
+        assert_eq!(host_build(&p), Ok(card));
+        p.level = Level::GenericHost;
+        assert!(host_build(&p).is_err(), "a generic plan without host_class");
+        p.target = Some(TargetProfile {
+            host_class: Some("generic-x86_64-nvme".into()),
+            ..TargetProfile::default()
+        });
+        assert_eq!(host_build(&p), Ok(generic_x86));
+        p.target = Some(TargetProfile {
+            host_class: Some("generic-aarch64-nvme".into()),
+            ..TargetProfile::default()
+        });
+        assert_eq!(
+            host_build(&p),
+            Ok(HostBuild {
+                target: "aarch64-unknown-linux-gnu",
+                generic: true
+            })
+        );
+        p.target = Some(TargetProfile {
+            host_class: Some("generic-riscv".into()),
+            ..TargetProfile::default()
+        });
+        assert!(host_build(&p).is_err());
     }
 
     #[test]

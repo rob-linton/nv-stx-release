@@ -8,6 +8,8 @@ publish.workspace = true
 
 [features]
 verifier = ["nv-stx-identity/verifier"]
+# SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` card build; nv-stxctl links no NVIDIA code
+generic = []
 
 [dependencies]
 nv-stx-mgmt-api = { workspace = true, features = ["client"] }

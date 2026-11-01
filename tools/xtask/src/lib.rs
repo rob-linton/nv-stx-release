@@ -44,7 +44,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
   evidence validate PATH            validate build records and verification manifests (§3.20)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
-       [--source-revision REV] [--artifact-class card|ws] [--features F] [--no-default-features] [-j N]
+       [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
+       [--features F] [--no-default-features] [-j N]
                                     per-artifact build, ELF checks, debug split, SBOM, inventory, build record (§3.16)
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   ci [--base REF] [-j N]            every gate";
@@ -152,6 +153,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                         .unwrap_or_else(|| "unrecorded".into()),
                     source_revision: flag(args, "--source-revision"),
                     artifact_class: flag(args, "--artifact-class"),
+                    deployment_profile: flag(args, "--deployment-profile"),
                     features: flag(args, "--features")
                         .map(|f| f.split(',').map(str::to_owned).collect())
                         .unwrap_or_default(),
