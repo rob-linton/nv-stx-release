@@ -145,7 +145,7 @@ pub enum OnThrottle {
     #[default]
     Stop,
     /// Keep going and label the run `throttled` (functional CTs). Aborts still end the run, the boot NVMe's
-    /// critical-temperature time among them (D32).
+    /// critical-temperature time (D32) and its `critical_warning` drive-failure bits (D33) among them.
     Label,
 }
 
@@ -281,10 +281,31 @@ pub fn nvme_critical(start: &NvmeThermal, now: &NvmeThermal) -> bool {
     now.critical_time > start.critical_time
 }
 
+/// Drive protection (XO decision from standing orders, 1 November 2026 (D33)): the boot NVMe's `critical_warning`
+/// drive-failure bits end the run as an abort in every `on_throttle` mode, checked on every sample, the baseline
+/// included (a drive that is already degraded is not run on). Bit 3 (media read-only), bit 2 (reliability degraded)
+/// and bit 0 (available spare below threshold), most severe first. Bit 1 (over-temperature) is a temperature reading:
+/// it is recorded in [`NvmeCriticalWarning`] and never pulls a run back (D33, applying the operator's "don't
+/// arbitrarily throttle yourself based on the temperature"). Returns the trigger.
+pub fn nvme_drive_failure(now: &NvmeThermal) -> Option<&'static str> {
+    let w = now.critical_warning;
+    if w & 0b1000 != 0 {
+        Some("nvme-critical-warning-read-only")
+    } else if w & 0b0100 != 0 {
+        Some("nvme-critical-warning-reliability")
+    } else if w & 0b0001 != 0 {
+        Some("nvme-critical-warning-spare")
+    } else {
+        None
+    }
+}
+
 /// Boot-NVMe throttle rule (D25 as corrected by D32, 1 November 2026): a new T1 or T2 transition, growth of the T2
 /// time, or T1 time growing faster than the idle baseline. With `t2` set (D31, "Relax the guard"), T2-time growth is a
 /// signal only above the pre-window idle rate plus the margin. Warning-temperature time is recorded, never a signal,
-/// and critical time is the [`nvme_critical`] abort (D32). Returns the counter that fired.
+/// and critical time is the [`nvme_critical`] abort (D32). The `critical_warning` field is never a throttle signal:
+/// bit 1 (over-temperature) is recorded only and the drive-failure bits are the [`nvme_drive_failure`] abort (D33).
+/// Returns the counter that fired.
 pub fn nvme_throttled(
     start: &NvmeThermal,
     now: &NvmeThermal,
@@ -533,6 +554,10 @@ pub struct GuardResult {
     /// smart-log source never ran).
     #[serde(default)]
     pub nvme_warning: Option<NvmeWarningTime>,
+    /// The boot NVMe's `critical_warning` field over the run: recorded in every run (D33; `None` when the smart-log
+    /// source never ran). Bit 1 here is information only; bits 0, 2 and 3 abort the run ([`nvme_drive_failure`]).
+    #[serde(default)]
+    pub nvme_critical_warning: Option<NvmeCriticalWarning>,
     /// The fixture root, when the run was a host fixture run (never set on a card run).
     pub fixture_root: Option<String>,
     /// The last samples before the end (at most 5).
@@ -584,6 +609,38 @@ impl NvmeWarningTime {
             elapsed_s,
             window_rate: (elapsed_s > 0.0).then(|| grown / (elapsed_s / 60.0)),
         }
+    }
+}
+
+/// The boot NVMe's `critical_warning` bit field over a run (D33): recorded, so a window record states the drive's own
+/// over-temperature flag (bit 1) next to the temperatures; the drive-failure bits abort ([`nvme_drive_failure`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmeCriticalWarning {
+    /// The field at the baseline sample.
+    pub baseline: u64,
+    /// At the last sample.
+    pub end: u64,
+    /// Every bit set in any sample (bitwise OR).
+    pub seen_bits: u64,
+    /// Samples with bit 1 (over-temperature) set.
+    pub bit1_samples: u64,
+    /// Smart-log samples read.
+    pub samples: u64,
+}
+
+impl NvmeCriticalWarning {
+    /// Adds one sample.
+    pub fn add(&mut self, t: &NvmeThermal) {
+        if self.samples == 0 {
+            self.baseline = t.critical_warning;
+        }
+        self.end = t.critical_warning;
+        self.seen_bits |= t.critical_warning;
+        self.bit1_samples = self
+            .bit1_samples
+            .saturating_add(u64::from(t.critical_warning & 0b10 != 0));
+        self.samples = self.samples.saturating_add(1);
     }
 }
 
@@ -847,6 +904,55 @@ mod tests {
                 Some(name)
             );
         }
+    }
+
+    #[test]
+    fn d33_critical_warning_bits() {
+        // XO decision from standing orders, 1 November 2026 (D33).
+        let s = NvmeThermal::default();
+        let with = |w: u64| NvmeThermal {
+            critical_warning: w,
+            ..s
+        };
+        // PRESERVE: bit 1 (over-temperature, window 5's value under load) is a temperature reading: no abort, and the
+        // throttle rule ignores the field.
+        assert_eq!(nvme_drive_failure(&with(0)), None);
+        assert_eq!(nvme_drive_failure(&with(0b10)), None);
+        assert_eq!(nvme_throttled(&s, &with(0b10), 60.0, 0.0, None), None);
+        // Bits 4-7 are recorded only.
+        assert_eq!(nvme_drive_failure(&with(0b1111_0000)), None);
+        // DENY: each drive-failure bit aborts; with several set, the most severe names the trigger.
+        assert_eq!(
+            nvme_drive_failure(&with(0b1)),
+            Some("nvme-critical-warning-spare")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with(0b100)),
+            Some("nvme-critical-warning-reliability")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with(0b1000)),
+            Some("nvme-critical-warning-read-only")
+        );
+        assert_eq!(
+            nvme_drive_failure(&with(0b1110)),
+            Some("nvme-critical-warning-read-only")
+        );
+        // The record: baseline, end, every bit seen, and how often bit 1 was set.
+        let mut r = NvmeCriticalWarning::default();
+        for w in [0, 2, 2, 0] {
+            r.add(&with(w));
+        }
+        assert_eq!(
+            r,
+            NvmeCriticalWarning {
+                baseline: 0,
+                end: 0,
+                seen_bits: 2,
+                bit1_samples: 2,
+                samples: 4
+            }
+        );
     }
 
     #[test]
