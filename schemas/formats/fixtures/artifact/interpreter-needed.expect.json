@@ -1,0 +1,1 @@
+{"description":"the entrypoint links libpython (DT_NEEDED)","reference":"tools/fixture-ref/nvx.py v3","runs":[{"expect":"DEP_SOURCE_ARTIFACT_REJECTED","expected_digest":"sha256:c2e5d76c37f1314675c537a82a867ea359dba92ea94dfa595fc8fa015f37e5a7","mode":"development","step":9}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.9"}

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -138,7 +138,7 @@ preset budget and placement/resource qualification [ARCH] (FUTURE-FEATURES L207;
 | KMS (state store embedded) | `bin/nv-stx-kms` (KMS release) | `nv-stx-kms.service` | `nvstx-kms` | When role assigned and selected features need keys | kms-card; dev-card (development profile only) | [ARCH] (MVP §3 L165; MVP §10 L663, L674); embedded store [PROPOSED] (OD-DEP-14) |
 | Verifier: admission signer + verifier worker (two processes under one unit, SEAM-13 §3.17) | `bin/nv-stx-verifier` (management-service release): the signer process (decision-signing and issuing keys, replicated verifier journal, API listener) spawns `bin/nv-stx-verifier worker` as a child (parses untrusted evidence and CSRs; seccomp; no network except the signer channel and the collateral mirror SEAM-13 §3.17 allows; never holds a signing key) | `nv-stx-verifier.service` (`CAP_SETUID CAP_SETGID` in its bounding and ambient sets only to start the worker under its own uid) | signer `nvstx-verifier`; worker `nvstx-verifier-worker` | When role assigned | kms-card when a KMS fleet exists; otherwise storage-card or mgmt-card; dev-card for functional tests only (never admits its own card) | [ARCH] runs on admitted cards, may colocate with KMS (MVP §3 L169, L260, L274); placement [PROPOSED] (OD-DEP-15, aligned with SEAM-13 OD-ID-07); signer/worker split and uids [PROPOSED] (SEAM-13 §3.17); name: [PROPOSED] decision, named by product owner 31 Oct 2026 (the architecture does not name it) |
 | Console | `bin/nv-stx-console` | `nv-stx-console.service` (production); user process (PDK) | `nvstx-console` | On its host only | mgmt-host; workstation or mgmt-host (PDK) | [ARCH] (DIST §4 L113; PDE §4 L72); name: [PROPOSED] decision, named by product owner 31 Oct 2026 (the architecture does not name it) |
-| HAProxy (optional on BF) | `bin/haproxy` (third-party runtime artifact) | `nv-stx-frontend.service` | `nvstx-frontend` | When the DPU-hosted frontend profile is selected | frontend-card | [ARCH] (MVP §3 L80); unit [PROPOSED]; configuration semantics SEAM-12 |
+| HAProxy (optional on BF) | `bin/haproxy` (third-party runtime artifact), built without an embedded interpreter (no `USE_LUA`: step 9 refuses an entrypoint that links `liblua*`, CT-DEP-48; 0.9, owner-confirmed; a future Lua need comes back as an OD-DEP row) | `nv-stx-frontend.service` | `nvstx-frontend` | When the DPU-hosted frontend profile is selected | frontend-card | [ARCH] (MVP §3 L80); unit [PROPOSED]; configuration semantics SEAM-12 |
 | `nv-stxctl` | `bin/nv-stxctl` (core-only package) | none | invoking user (root for local mode and enable verbs) | No | every nv-stx card; workstation | [ARCH] (MVP §3 L173, L183) |
 | GDB `gdbserver` (channel path: plugin, provider and data-service processes) | `artifact_kind = debug-tool` (`dev/tools/<digest>/`) | transient unit in `nvstx-dev.slice` started by `nv-stx-helper` for a `LaunchDebugger` request (§3.6); stdio over a FIFO pair, never a socket | root (helper-launched) | No | dev-card in development mode only | [ARCH] on demand, private IPC (PDE §5 L117; ADMIN §9.5 L342); launch verb, FIFO stdio [PROPOSED] (operator answer, 1 November 2026, OQ-D1-05) |
 | GDB `gdbserver` (live core stepping) | the same `debug-tool` artifact | none (`systemd-run --slice=nvstx-dev.slice` over authenticated SSH, stdio only, §3.22) | root (SSH session) | No | dev-card in development mode only | [ARCH] (PDE §5 L117; ADMIN §9.5 L342); artifact kind [PROPOSED] |
@@ -678,6 +678,7 @@ OD-NVP-19 (b)), so neither `nv-stx-config` nor `nv-stx-helper` gains an edge to 
 | `ProvisionPool`/`MountPool` are refused (`DEP_HELPER_REFUSED`) with cause `NVP_NOT_DELEGATED` in any of these cases: `ownership` is empty; no entry's `owner_ref.resource` names the target `WritableDisk` (the device named by `device` for `ProvisionPool`, the device holding `fs_uuid` for `MountPool`) or, where the registry records one, its `StorageController`; the latest `ResourceOwnership` record (`0x80A0`) for an entry's resource in the host journal up to and including `journal_seq` is missing or not `Assigned`, or does not hold the entry's delegation as `Active`; or the entry's `owner_ref.owner` differs from that record. They are refused with cause `NVP_OWNERSHIP_STALE` when the entry's `owner_ref.generation` or delegation version differs from that record. `registry_generation` is copied into the result and audit and is never compared. The helper reads the journal read-only and never writes it | [ARCH] explicit, versioned delegation (NVI §4 L142); claim field and match rule [PROPOSED] (SEAM-26 §3.8, INV-NVP-02, CT-NVP-08) |
 | Never edits `authorized_keys`, sudoers or other OS access policy unless OD-DEP-22 qualifies a typed verb | [PROPOSED] (OD-DEP-22) |
 | `MkfsProfileId` values come from a fixed list owned by SEAM-04; none enables a lower-layer content-deduplication or clone mechanism that could create cross-namespace shared customer extents | [ARCH] (MVP §5 L375); list ownership [PROPOSED] (SEAM-04 OD-PF-06) |
+| fs-UUID source, a pointer to SEAM-04 OD-PF-22 (recorded in SEAM-04 0.6): discovery in nv-stx-storage reads the filesystem UUID from udev (`ID_FS_UUID`) and never opens a raw block device. The authoritative superblock read stays inside the helper's `ProvisionPool`, adoption and `MountPool` verbs, which run as root and check fs UUID plus device identity against the provisioning policy (SEAM-04 INV-PF-22) before acting. No new helper verb | [PROPOSED] (pointer to SEAM-04 OD-PF-22; recommended default (c) there) |
 
 ### 3.7 Supervisor channel (agent ⇄ role services)
 
@@ -1460,13 +1461,13 @@ Verification steps, in order; each failure stops verification with the listed co
 |---|---|---|---|---|
 | 1 | Upload bound to authenticated authority, target node, expected digest and generation (SEAM-17/23) | ✔ | ✔ | `DEP_UPLOAD_UNBOUND` |
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
-| 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
+| 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48) | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
 | 5 | Target: triple, CPU features ⊆ card features, `glibc_max` ≤ card glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint is AArch64 | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
-| 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
-| 9 | Source-only content (`.crate`, `.rs`, `Cargo.toml`, source tree), build hooks, install scripts, an entrypoint that is not an ELF | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
+| 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
+| 9 | Source-only content (`.crate`, `.rs`, `Cargo.toml`, source tree), build hooks, install scripts, an entrypoint that is not an ELF; and, read from the entrypoint's bytes (never the build record) within a bounded capture (the first 256 KiB plus `PT_DYNAMIC` of at most 64 KiB, no second full copy): a `PT_INTERP` other than `/lib/ld-linux-aarch64.so.1`, a `DT_NEEDED` interpreter runtime (`libpython*`, `libperl*`, `libruby*`, `libnode*`, `liblua*`, `libtcl*`, `libjvm*`), or a dynamic section that is malformed or lies outside that capture (refused, never skipped). Every artifact kind, `third-party-runtime` included: such a runtime is built without an embedded interpreter (0.9, INV-DEP-10, CT-DEP-48) | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
 | 10 | Release signature by an admitted publisher key for this kind/class (outcome rules below) | required | optional (verified and recorded if present) | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED` |
 | 11 | Builder provenance: subject = digest, builder admitted, source repo allowed, every bound build record clean (`source.dirty = false`) | required | not required (`unverified`; `verified` when a present envelope passes) | `DEP_PROVENANCE_INVALID` |
 | 12 | Revocation freshness: `issued_at_s ≤ now ≤ expires_at_s` and `now - issued_at_s ≤ freshness_max_age_s`; digest and keys not revoked | required | revocations still enforced when known | `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED` |
@@ -2425,7 +2426,7 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-45 | Key-holding units in production: `LimitCORE=0` effective, key-cache pages excluded from dumps (inspect `/proc/<pid>/smaps` `dd` flag), induced crash leaves no core file; development mode dumps only inside `nvstx-dev.slice` | real-card |
 | CT-DEP-46 | Restart an lb member with empty caches and replace it without copying local state: committed objects, quotas, audit evidence, writer locks, multipart and plugin/job state stay correct; a cancelled job stays cancelled | real-card (single-card functional); multi-card (replacement) |
 | CT-DEP-47 | A host-exported NVMe-oF attachment is recorded `qualification_eligible = false` and cannot be cited by M0/M1 storage evidence; an unenrolled boot/cache drive is refused by `MountPool` | unit + real-card |
-| CT-DEP-48 | Packages carrying a systemd timer, cron entry, interpreter, script entrypoint, Python/C/C++ worker or per-plugin listener are rejected in both modes | golden-fixture |
+| CT-DEP-48 | Packages carrying a systemd timer, cron entry, interpreter, script entrypoint, Python/C/C++ worker or per-plugin listener are rejected in both modes. **Golden here (0.9), each in the Rust verifier and the reference, each falsified by removing its check:** timer (`systemd-timer-unit`, step 3); script entrypoint (`install-script`, step 9); interpreter (`interpreter-needed`, `interp-custom-loader`, `dynamic-strtab-unmapped`, step 9, paired with `dynamic-entrypoint` accepted); plus the `.path` trigger outside the core (`path-unit-in-data-service`, step 8, paired with `path-unit-in-core` accepted). **Elsewhere:** the Python/C/C++ worker and per-plugin listener classes are SEAM-16 V8/V9 goldens at step 8 (WP-M0-15 step 7); until V8-V12 exist every plugin/provider artifact is refused at step 8. **Not yet refused:** a cron entry is inert today (a release installs only under `releases/<digest>/`), and its payload-layout rule waits on SEAM-16 §3.5. **Limits, stated:** the interpreter rule is a `DT_NEEDED`/`PT_INTERP` heuristic on entrypoints; a statically linked interpreter, or one inside a shared object under `lib/`, is out of scope | golden-fixture |
 | CT-DEP-49 | Crash and remove an optional NVIDIA adapter and a native provider: local management and recovery stay available, data readiness reports the failed dependency, nothing is reported healthy | real-card |
 | CT-DEP-50 | 24 h enabled-empty run shows no NVIDIA/Kubernetes/fleet polling, network scan or SDK initialization (capture plus process/library inventory) | real-card |
 | CT-DEP-51 | Footprint measurement protocol: randomized paired runs, 95 % confidence intervals, `inconclusive` when the interval half-width exceeds 1 %, guard aborts (heartbeat and the other non-thermal aborts; thermal control is throttle-signal pull-back only, D25) reported `NO DATA`, `throttled` runs excluded from the statistics | real-card (BF3); real-card (BF4) |
@@ -2991,3 +2992,31 @@ When this seam changes, the following change together in one commit or pull requ
   - **CT-DEP-64** says the same: warning time alone never pulls back; critical time aborts in both modes.
   - **Moving together:** `seam-catalogue.toml`, the `SEAM_VERSION` constants and `SEAM_VERSIONS`, the six schema
     headers, `generated/dep.rs` (codegen) and the guarding skill. No ID added; no open decision changes.
+- 0.9, 1 November 2026: CT-DEP-48 placement, drafted by lane nv-stx4 and approved item by item by nv-stx (SEAM-19
+  owner), on top of 0.8 above.
+  - **Why:** CT-DEP-48 named six package classes, but §3.15 did not say where each is refused, and two were
+    refused nowhere: an ELF interpreter (or an entrypoint embedding one) and a cron entry.
+  - **Step 3:** the timer refusal (the existing `units[]` name rule) is now cited.
+  - **Step 8:** a `.path` trigger unit is within only the `core` kind's ceiling.
+  - **Step 9:** reads the entrypoint's own bytes within a bounded one-pass capture (256 KiB prefix plus
+    `PT_DYNAMIC` ≤ 64 KiB; `crates/nv-stx-package/src/elf.rs`, matched in `tools/fixture-ref/nvx.py`). The verdict
+    is decided when each file ends and the capture is dropped, so one capture exists at a time, within §3.23's 4 MiB
+    of verification buffers. It refuses a
+    foreign `PT_INTERP`, a `DT_NEEDED` interpreter runtime, and a malformed or uncaptured dynamic section. This
+    binds every kind: a `third-party-runtime` is built without an embedded interpreter. The owner confirmed this
+    with no per-kind exemption, and the §3.2 HAProxy row now says "no `USE_LUA`"; a future Lua need comes back as an
+    OD-DEP row. A unit test shows 64 maximal entrypoints retain only 64-byte heads.
+  - **CT-DEP-48 row:**
+    - golden here: timer, script entrypoint, interpreter, plus the `.path` trigger;
+    - SEAM-16 V8/V9: the worker and listener classes;
+    - inert but not yet refused: cron (the payload-layout rule P3 waits on SEAM-16 §3.5);
+    - limits stated.
+  - **Goldens (7 new, 58 cases):** `systemd-timer-unit`, `path-unit-in-core`, `path-unit-in-data-service`,
+    `dynamic-entrypoint`, `interpreter-needed`, `interp-custom-loader`, `dynamic-strtab-unmapped`.
+    - The reference moves to `REFERENCE_VERSION 3` and `SEAM_VERSION 0.9`. No existing `.nvx` changed; 51 expect
+      files change only in `seam_version` and `reference`.
+  - **The interim step-8 refusal** of plugin/provider artifacts carries `// SEAM-16 INV-EXT-08`.
+  - **No open decision changes.** The `.socket` question for provider packages is left unchanged and separate.
+  - **§3.6 pointer row (requested by nv-stx):** the fs-UUID source is a pointer to SEAM-04 OD-PF-22 (recorded in
+    SEAM-04 0.6, nv-stx5). Discovery reads udev `ID_FS_UUID`, the authoritative superblock read stays in the
+    helper's provision, adopt and `MountPool` verbs (SEAM-04 INV-PF-22), and no new helper verb is added.

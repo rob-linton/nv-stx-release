@@ -1,0 +1,450 @@
+//! Bounded ELF facts of an entrypoint, captured while it streams (SEAM-19 §3.15 steps 5 and 9; 0.9, CT-DEP-48).
+//!
+//! The verifier stages every file through a write-only sink and never reads it back, so the facts step 9 needs come
+//! from one pass: a bounded prefix (the ELF and program headers, `PT_INTERP` and, in real layouts, the dynamic
+//! string table) plus the bytes of `PT_DYNAMIC` wherever it lies, at most [`DYN_MAX`]. There is never a second full
+//! copy. A layout the bounded capture cannot see (program headers or the string table outside the prefix) is refused,
+//! never skipped. `tools/fixture-ref/nvx.py` applies the same bounds, so both verifiers give the same verdict.
+
+/// Decoded bytes kept from the start of every entrypoint (measured: `.dynstr` ends below 8 KiB in the real binaries).
+pub(crate) const ELF_PREFIX: usize = 256 << 10;
+/// Bytes of the ELF header kept per entrypoint after its capture ends (step 5 reads class, data and machine).
+pub(crate) const HEAD: usize = 64;
+/// Largest `PT_DYNAMIC` accepted (real binaries: 512 bytes).
+const DYN_MAX: u64 = 64 << 10;
+const PH_SIZE: u64 = 56;
+/// The one loader an aarch64 glibc entrypoint may name (`PT_INTERP`).
+const INTERP_OK: &[u8] = b"/lib/ld-linux-aarch64.so.1";
+/// `DT_NEEDED` prefixes of embedded interpreter runtimes (a heuristic: a static interpreter is out of scope).
+const INTERPRETER_RUNTIMES: [&str; 7] = [
+    "libpython",
+    "libperl",
+    "libruby",
+    "libnode",
+    "liblua",
+    "libtcl",
+    "libjvm",
+];
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
+const DT_STRSZ: u64 = 10;
+
+fn rd(b: &[u8], off: u64, n: usize) -> Option<u64> {
+    let start = usize::try_from(off).ok()?;
+    let bytes = b.get(start..start.checked_add(n)?)?;
+    let mut v = [0u8; 8];
+    v.get_mut(..n)?.copy_from_slice(bytes);
+    Some(u64::from_le_bytes(v))
+}
+
+struct Phdrs {
+    /// (p_offset, p_vaddr, p_filesz) of every `PT_LOAD`.
+    loads: Vec<(u64, u64, u64)>,
+    dynamic: Option<(u64, u64)>,
+    interp: Option<(u64, u64)>,
+}
+
+enum PhErr {
+    /// The program headers are not complete in the bytes seen so far.
+    Incomplete,
+    Bad(&'static str),
+}
+
+/// Program headers from the prefix; `Ok(None)` for an ELF without any (no dynamic facts to check).
+fn program_headers(prefix: &[u8]) -> Result<Option<Phdrs>, PhErr> {
+    let (Some(phoff), Some(phentsize), Some(phnum)) = (
+        rd(prefix, 0x20, 8),
+        rd(prefix, 0x36, 2),
+        rd(prefix, 0x38, 2),
+    ) else {
+        return Err(PhErr::Incomplete);
+    };
+    if phnum == 0 {
+        return Ok(None);
+    }
+    if phentsize != PH_SIZE {
+        return Err(PhErr::Bad("program header size is not 56"));
+    }
+    let end = phnum
+        .checked_mul(PH_SIZE)
+        .and_then(|n| n.checked_add(phoff))
+        .ok_or(PhErr::Bad("program header table overflows"))?;
+    if end > u64::try_from(prefix.len()).unwrap_or(u64::MAX) {
+        return Err(PhErr::Incomplete);
+    }
+    let mut p = Phdrs {
+        loads: Vec::new(),
+        dynamic: None,
+        interp: None,
+    };
+    for i in 0..phnum {
+        let h = i
+            .checked_mul(PH_SIZE)
+            .and_then(|n| n.checked_add(phoff))
+            .ok_or(PhErr::Bad("program header offset overflows"))?;
+        let field = |o: u64, n: usize| {
+            h.checked_add(o)
+                .and_then(|at| rd(prefix, at, n))
+                .ok_or(PhErr::Bad("program header outside the prefix"))
+        };
+        let (kind, off, vaddr, filesz) = (field(0, 4)?, field(8, 8)?, field(16, 8)?, field(32, 8)?);
+        match kind {
+            1 => p.loads.push((off, vaddr, filesz)),
+            2 if p.dynamic.is_none() => p.dynamic = Some((off, filesz)),
+            2 => return Err(PhErr::Bad("more than one PT_DYNAMIC")),
+            3 if p.interp.is_none() => p.interp = Some((off, filesz)),
+            3 => return Err(PhErr::Bad("more than one PT_INTERP")),
+            _ => {}
+        }
+    }
+    Ok(Some(p))
+}
+
+#[derive(Default)]
+enum DynState {
+    #[default]
+    Unknown,
+    Absent,
+    Range {
+        off: u64,
+        len: u64,
+    },
+    Bad(&'static str),
+}
+
+/// What [`crate::verify`] keeps of one entrypoint while it streams.
+#[derive(Default)]
+pub(crate) struct ElfCapture {
+    pub(crate) prefix: Vec<u8>,
+    pos: u64,
+    state: DynState,
+    /// Bytes of `PT_DYNAMIC` at file offsets at or beyond `ELF_PREFIX`.
+    tail: Vec<u8>,
+}
+
+impl ElfCapture {
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        let start = self.pos;
+        let room = ELF_PREFIX.saturating_sub(self.prefix.len()).min(data.len());
+        self.prefix
+            .extend_from_slice(data.get(..room).unwrap_or(&[]));
+        self.pos = start.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        if matches!(self.state, DynState::Unknown) {
+            self.state = match program_headers(&self.prefix) {
+                Ok(None) => DynState::Absent,
+                Ok(Some(Phdrs { dynamic: None, .. })) => DynState::Absent,
+                Ok(Some(Phdrs {
+                    dynamic: Some((_, len)),
+                    ..
+                })) if len > DYN_MAX => DynState::Bad("PT_DYNAMIC is larger than 64 KiB"),
+                Ok(Some(Phdrs {
+                    dynamic: Some((off, len)),
+                    ..
+                })) => DynState::Range { off, len },
+                Err(PhErr::Incomplete) if self.prefix.len() >= ELF_PREFIX => {
+                    DynState::Bad("program headers outside the bounded prefix")
+                }
+                Err(PhErr::Incomplete) => DynState::Unknown,
+                Err(PhErr::Bad(why)) => DynState::Bad(why),
+            };
+        }
+        if let DynState::Range { off, len } = self.state {
+            // capture the part of this chunk that lies in PT_DYNAMIC and beyond the prefix
+            let p = u64::try_from(ELF_PREFIX).unwrap_or(u64::MAX);
+            let lo = off.max(p).max(start);
+            let hi = off.saturating_add(len).min(self.pos);
+            if lo < hi {
+                let a = usize::try_from(lo.saturating_sub(start)).unwrap_or(usize::MAX);
+                let b = usize::try_from(hi.saturating_sub(start)).unwrap_or(usize::MAX);
+                self.tail.extend_from_slice(data.get(a..b).unwrap_or(&[]));
+            }
+        }
+    }
+
+    /// The bytes of `PT_DYNAMIC`, from the prefix and the captured tail; `None` if they are not all present.
+    fn dynamic_bytes(&self, off: u64, len: u64) -> Option<Vec<u8>> {
+        let p = u64::try_from(self.prefix.len()).ok()?;
+        let end = off.checked_add(len)?;
+        let mut out = Vec::new();
+        if off < p {
+            let a = usize::try_from(off).ok()?;
+            let b = usize::try_from(end.min(p)).ok()?;
+            out.extend_from_slice(self.prefix.get(a..b)?);
+        }
+        out.extend_from_slice(&self.tail);
+        (u64::try_from(out.len()).ok()? == len).then_some(out)
+    }
+
+    /// Ends the capture when the file ends: the first [`HEAD`] bytes (step 5) and step 9's verdict. The capture is
+    /// dropped here, so at most one exists at a time and the verifier stays within SEAM-19 §3.23's 4 MiB of buffers.
+    pub(crate) fn finish(self) -> (Vec<u8>, Result<(), &'static str>) {
+        let verdict = self.check();
+        let mut head = self.prefix;
+        head.truncate(HEAD);
+        (head, verdict)
+    }
+
+    /// Step 9's interpreter rules (SEAM-19 INV-DEP-10, CT-DEP-48): a reason when the entrypoint is refused.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        let phdrs = match program_headers(&self.prefix) {
+            Ok(None) => return Ok(()),
+            Ok(Some(p)) => p,
+            Err(PhErr::Incomplete) => return Err("program headers outside the bounded prefix"),
+            Err(PhErr::Bad(why)) => return Err(why),
+        };
+        if let Some((off, len)) = phdrs.interp {
+            let path = usize::try_from(off)
+                .ok()
+                .and_then(|a| Some(a..a.checked_add(usize::try_from(len).ok()?)?))
+                .and_then(|r| self.prefix.get(r))
+                .ok_or("PT_INTERP outside the bounded prefix")?;
+            match path.split_last() {
+                Some((0, name)) if name == INTERP_OK => {}
+                Some((0, _)) => {
+                    return Err("PT_INTERP names a loader other than the aarch64 glibc loader");
+                }
+                _ => return Err("PT_INTERP is not a terminated path"),
+            }
+        }
+        let (off, len) = match self.state {
+            DynState::Absent => return Ok(()),
+            DynState::Bad(why) => return Err(why),
+            DynState::Unknown => return Err("program headers outside the bounded prefix"),
+            DynState::Range { off, len } => (off, len),
+        };
+        let dynamic = self
+            .dynamic_bytes(off, len)
+            .ok_or("PT_DYNAMIC runs past the end of the file")?;
+        let (mut strtab, mut strsz, mut needed) = (None, None, Vec::new());
+        let mut terminated = false;
+        let (entries, _) = dynamic.as_chunks::<16>();
+        for e in entries {
+            let (tag, val) = (rd(e, 0, 8).unwrap_or(0), rd(e, 8, 8).unwrap_or(0));
+            match tag {
+                DT_NULL => {
+                    terminated = true;
+                    break;
+                }
+                DT_NEEDED => needed.push(val),
+                DT_STRTAB => strtab = Some(val),
+                DT_STRSZ => strsz = Some(val),
+                _ => {}
+            }
+        }
+        if !terminated {
+            return Err("PT_DYNAMIC has no DT_NULL");
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let (Some(vaddr), Some(size)) = (strtab, strsz) else {
+            return Err("DT_NEEDED without DT_STRTAB and DT_STRSZ");
+        };
+        let table_off = phdrs
+            .loads
+            .iter()
+            .find(|(_, va, sz)| vaddr >= *va && vaddr.saturating_sub(*va) < *sz)
+            .and_then(|(o, va, _)| o.checked_add(vaddr.saturating_sub(*va)))
+            .ok_or("DT_STRTAB is not inside a PT_LOAD")?;
+        let table = usize::try_from(table_off)
+            .ok()
+            .and_then(|a| Some(a..a.checked_add(usize::try_from(size).ok()?)?))
+            .and_then(|r| self.prefix.get(r))
+            .ok_or("the dynamic string table lies outside the bounded prefix")?;
+        for at in needed {
+            let name = usize::try_from(at)
+                .ok()
+                .and_then(|a| table.get(a..))
+                .ok_or("a DT_NEEDED offset lies outside the string table")?;
+            let end = name
+                .iter()
+                .position(|c| *c == 0)
+                .ok_or("a DT_NEEDED name is not terminated")?;
+            let name = name.get(..end).unwrap_or(&[]);
+            if INTERPRETER_RUNTIMES
+                .iter()
+                .any(|r| name.starts_with(r.as_bytes()))
+            {
+                return Err("the entrypoint links an interpreter runtime (DT_NEEDED)");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod tests {
+    use super::*;
+
+    /// An ELF64 LE stub: header, PT_LOAD over the file, optional PT_INTERP and PT_DYNAMIC (as `nvx.py`'s stub).
+    fn stub(needed: &[&str], interp: Option<&[u8]>, strtab_vaddr: Option<u64>) -> Vec<u8> {
+        let nph = 2 + usize::from(interp.is_some());
+        let mut b = vec![0u8; 64 + nph * 56];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        b[0x38..0x3A].copy_from_slice(&(nph as u16).to_le_bytes());
+        let interp_off = b.len() as u64;
+        if let Some(i) = interp {
+            b.extend_from_slice(i);
+        }
+        let strtab_off = b.len() as u64;
+        let mut offs = Vec::new();
+        b.push(0);
+        for n in needed {
+            offs.push(b.len() as u64 - strtab_off);
+            b.extend_from_slice(n.as_bytes());
+            b.push(0);
+        }
+        let strsz = b.len() as u64 - strtab_off;
+        while !b.len().is_multiple_of(8) {
+            b.push(0);
+        }
+        let dyn_off = b.len() as u64;
+        let ent = |t: u64, v: u64, b: &mut Vec<u8>| {
+            b.extend_from_slice(&t.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        for o in &offs {
+            ent(DT_NEEDED, *o, &mut b);
+        }
+        ent(DT_STRTAB, strtab_vaddr.unwrap_or(strtab_off), &mut b);
+        ent(DT_STRSZ, strsz, &mut b);
+        ent(DT_NULL, 0, &mut b);
+        let dyn_len = b.len() as u64 - dyn_off;
+        let total = b.len() as u64;
+        let ph = |i: usize, t: u32, off: u64, sz: u64, b: &mut Vec<u8>| {
+            let h = 64 + i * 56;
+            b[h..h + 4].copy_from_slice(&t.to_le_bytes());
+            b[h + 8..h + 16].copy_from_slice(&off.to_le_bytes());
+            b[h + 16..h + 24].copy_from_slice(&off.to_le_bytes());
+            b[h + 32..h + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        ph(0, 1, 0, total, &mut b);
+        ph(1, 2, dyn_off, dyn_len, &mut b);
+        if let Some(i) = interp {
+            ph(2, 3, interp_off, i.len() as u64, &mut b);
+        }
+        b
+    }
+
+    fn verdict(b: &[u8], chunk: usize) -> Result<(), &'static str> {
+        let mut c = ElfCapture::default();
+        for part in b.chunks(chunk) {
+            c.push(part);
+        }
+        c.check()
+    }
+
+    const LOADER: &[u8] = b"/lib/ld-linux-aarch64.so.1\0";
+
+    #[test]
+    fn real_layouts_pass_and_interpreter_runtimes_are_refused() {
+        let ok = stub(&["libc.so.6", "libgcc_s.so.1"], Some(LOADER), None);
+        for chunk in [1, 7, 4096, 1 << 20] {
+            assert_eq!(verdict(&ok, chunk), Ok(()), "chunk {chunk}");
+        }
+        let py = stub(&["libc.so.6", "libpython3.12.so.1.0"], Some(LOADER), None);
+        assert!(verdict(&py, 4096).is_err());
+        for r in INTERPRETER_RUNTIMES {
+            let lib = format!("{r}-x.so");
+            assert!(
+                verdict(&stub(&[lib.as_str()], None, None), 64).is_err(),
+                "{r}"
+            );
+        }
+        // no program headers at all (the existing golden stubs): nothing to check
+        let mut bare = vec![0u8; 64];
+        bare[..4].copy_from_slice(b"\x7fELF");
+        assert_eq!(verdict(&bare, 64), Ok(()));
+    }
+
+    #[test]
+    fn loader_and_malformed_sections_are_refused() {
+        assert!(verdict(&stub(&["libc.so.6"], Some(b"/opt/x/ld.so\0"), None), 4096).is_err());
+        assert!(
+            verdict(
+                &stub(&["libc.so.6"], Some(b"/lib/ld-linux-aarch64.so.1"), None),
+                4096
+            )
+            .is_err()
+        );
+        assert!(verdict(&stub(&["libc.so.6"], None, Some(0x7fff_0000)), 4096).is_err());
+        // PT_DYNAMIC past the end of the file
+        let mut cut = stub(&["libc.so.6"], None, None);
+        cut.truncate(cut.len() - 8);
+        assert!(verdict(&cut, 4096).is_err());
+        // no DT_NULL: overwrite the terminating entry's tag
+        let mut open = stub(&["libc.so.6"], None, None);
+        let n = open.len();
+        open[n - 16..n - 8].copy_from_slice(&DT_NEEDED.to_le_bytes());
+        assert!(verdict(&open, 4096).is_err());
+    }
+
+    /// SEAM-19 §3.23 [ARCH]: verification buffers stay within 4 MiB. The verifier drives one capture at a time and
+    /// keeps only `finish()`'s head, so 64 maximal entrypoints retain 64 x HEAD bytes, not 64 x 320 KiB (20 MiB).
+    #[test]
+    fn finish_keeps_only_the_head_so_64_entrypoints_stay_bounded() {
+        let mut big = stub(&["libc.so.6"], Some(LOADER), None);
+        big.resize(ELF_PREFIX + (128 << 10), 0x5a); // longer than the prefix: the capture fills completely
+        let mut retained = Vec::new();
+        let mut peak = 0usize;
+        for _ in 0..64 {
+            let mut c = ElfCapture::default();
+            for part in big.chunks(64 << 10) {
+                c.push(part);
+            }
+            peak = peak.max(c.prefix.len() + c.tail.len());
+            let (head, verdict) = c.finish();
+            assert_eq!(verdict, Ok(()));
+            retained.push(head);
+        }
+        assert!(
+            peak <= ELF_PREFIX + DYN_MAX as usize,
+            "one live capture is bounded"
+        );
+        let kept: usize = retained.iter().map(Vec::len).sum();
+        assert_eq!(kept, 64 * HEAD, "only the heads survive their files");
+        assert!(
+            kept + peak < 4 << 20,
+            "within SEAM-19 §3.23's 4 MiB of verification buffers"
+        );
+    }
+
+    #[test]
+    fn dynamic_beyond_the_prefix_is_captured_and_a_far_string_table_is_refused() {
+        // move PT_DYNAMIC past the prefix by padding before it: still parsed, from the captured tail
+        let mut far = stub(&["libc.so.6"], None, None);
+        let dyn_off =
+            u64::from_le_bytes(far[64 + 56 + 8..64 + 56 + 16].try_into().unwrap()) as usize;
+        let dyn_bytes = far[dyn_off..].to_vec();
+        far.truncate(dyn_off);
+        far.resize(ELF_PREFIX + 1000, 0);
+        let new_off = far.len() as u64;
+        far.extend_from_slice(&dyn_bytes);
+        let total = far.len() as u64;
+        far[64 + 8..64 + 16].copy_from_slice(&0u64.to_le_bytes());
+        far[64 + 32..64 + 40].copy_from_slice(&total.to_le_bytes());
+        far[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&new_off.to_le_bytes());
+        far[64 + 56 + 16..64 + 56 + 24].copy_from_slice(&new_off.to_le_bytes());
+        for chunk in [999, 64 << 10] {
+            assert_eq!(verdict(&far, chunk), Ok(()), "chunk {chunk}");
+        }
+        // the same with the string table moved beyond the prefix: refused, never skipped
+        let mut table_far = far.clone();
+        let strtab_entry = new_off as usize + 16; // after one DT_NEEDED entry
+        table_far[strtab_entry + 8..strtab_entry + 16]
+            .copy_from_slice(&(ELF_PREFIX as u64 + 10).to_le_bytes());
+        assert!(verdict(&table_far, 64 << 10).is_err());
+    }
+}
