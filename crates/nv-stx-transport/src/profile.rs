@@ -265,6 +265,8 @@ pub fn select_transport(
         };
         if !rdma_profile {
             // compat-only is selectable only where no qualified admitted RDMA path exists (§3.2, MVP §12 L942).
+            // SEAM-09 INV-TR-08 OD-TR-19: per request a refusal, never a substitution; the configuration-time
+            // refusal (SEAM-17/PCFG) is the primary guard and this stays as defence in depth.
             if leg.is_internal_bulk() {
                 return T::Reject(SelectionError::ProfileBypassesRdma);
             }
