@@ -10,14 +10,74 @@
 import base64, hashlib, json, os, re, struct, sys
 from compression import zstd
 
-REFERENCE_VERSION = "2"
-SEAM_VERSION = "0.7"
+REFERENCE_VERSION = "3"
+SEAM_VERSION = "0.9"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
 LAYOUT, MANIFEST, DIGEST = "DEP_ARTIFACT_LAYOUT_INVALID", "DEP_MANIFEST_UNKNOWN_REQUIRED", "DEP_ARTIFACT_DIGEST_MISMATCH"
 MAX_MANIFEST, MAX_ENVELOPE, MAX_SIGS, MAX_FILES, MAX_TOTAL = 1 << 20, 64 << 10, 16, 4096, 2 << 30
 MAX_RECORD = 64 << 10  # a build-record file listed in build.records (container spec §5)
+# SEAM-19 0.9 (CT-DEP-48, INV-DEP-10): the bounded ELF facts step 9 reads, the same bounds as the Rust verifier's
+# streaming capture (crates/nv-stx-package/src/elf.rs): a 256 KiB prefix plus PT_DYNAMIC (at most 64 KiB)
+ELF_PREFIX, DYN_MAX = 256 << 10, 64 << 10
+INTERP_OK = b"/lib/ld-linux-aarch64.so.1"
+INTERPRETER_RUNTIMES = (b"libpython", b"libperl", b"libruby", b"libnode", b"liblua", b"libtcl", b"libjvm")
+
+
+def elf_dynamic_refusal(b):
+    """None, or why step 9 refuses this ELF entrypoint (an interpreter runtime, a foreign loader, a malformed or
+    unseeable dynamic section). Only b[:ELF_PREFIX] and PT_DYNAMIC's bytes are read."""
+    p = b[:ELF_PREFIX]
+    u = lambda d, o, n: int.from_bytes(d[o:o + n], "little") if o + n <= len(d) else None  # noqa: E731
+    phoff, phentsize, phnum = u(p, 0x20, 8), u(p, 0x36, 2), u(p, 0x38, 2)
+    if phoff is None or phentsize is None or phnum is None: return "program headers outside the bounded prefix"
+    if phnum == 0: return None
+    if phentsize != 56: return "program header size is not 56"
+    if phoff + phnum * 56 > len(p): return "program headers outside the bounded prefix"
+    loads, dyn, interp = [], None, None
+    for i in range(phnum):
+        h = phoff + i * 56
+        kind, off, vaddr, filesz = u(p, h, 4), u(p, h + 8, 8), u(p, h + 16, 8), u(p, h + 32, 8)
+        if kind == 1: loads.append((off, vaddr, filesz))
+        elif kind == 2:
+            if dyn is not None: return "more than one PT_DYNAMIC"
+            dyn = (off, filesz)
+        elif kind == 3:
+            if interp is not None: return "more than one PT_INTERP"
+            interp = (off, filesz)
+    if interp is not None:
+        off, n = interp
+        if off + n > len(p): return "PT_INTERP outside the bounded prefix"
+        path = p[off:off + n]
+        if not path or path[-1] != 0: return "PT_INTERP is not a terminated path"
+        if path[:-1] != INTERP_OK: return "PT_INTERP names a loader other than the aarch64 glibc loader"
+    if dyn is None: return None
+    off, n = dyn
+    if n > DYN_MAX: return "PT_DYNAMIC is larger than 64 KiB"
+    if off + n > len(b): return "PT_DYNAMIC runs past the end of the file"
+    d = b[off:off + n]
+    strtab = strsz = None
+    needed, terminated = [], False
+    for i in range(0, len(d) - len(d) % 16, 16):
+        tag, val = u(d, i, 8), u(d, i + 8, 8)
+        if tag == 0: terminated = True; break
+        if tag == 1: needed.append(val)
+        elif tag == 5: strtab = val
+        elif tag == 10: strsz = val
+    if not terminated: return "PT_DYNAMIC has no DT_NULL"
+    if not needed: return None
+    if strtab is None or strsz is None: return "DT_NEEDED without DT_STRTAB and DT_STRSZ"
+    table_off = next((lo + (strtab - va) for (lo, va, sz) in loads if va <= strtab < va + sz), None)
+    if table_off is None: return "DT_STRTAB is not inside a PT_LOAD"
+    if table_off + strsz > len(p): return "the dynamic string table lies outside the bounded prefix"
+    table = p[table_off:table_off + strsz]
+    for at in needed:
+        if at >= len(table): return "a DT_NEEDED offset lies outside the string table"
+        end = table.find(b"\0", at)
+        if end < 0: return "a DT_NEEDED name is not terminated"
+        if table[at:end].startswith(INTERPRETER_RUNTIMES): return "the entrypoint links an interpreter runtime (DT_NEEDED)"
+    return None
 NOW = 1793491200  # 2026-11-01T00:00:00Z
 FIXTURE_REPO = "https://nv-stx.invalid/fixture/source.git"
 FIXTURE_BUILDER = "fixture-builder"
@@ -556,6 +616,8 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
     # ---- step 8 (reference subset): non-extension privileges and the staging budget
     if m["artifact_kind"] in ("plugin", "provider"):
         raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8-V12 are not implemented by this reference")
+    if m["artifact_kind"] != "core" and any(u["unit"].endswith(".path") for u in m.get("units", [])):
+        raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "a .path trigger unit is beyond this kind's ceiling (0.9, INV-DEP-49)")
     if m["privileges"] != {}: raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
     if m["total_size_bytes"] > pf["staging_budget_bytes"]: raise Reject("DEP_PRESET_UNFIT", 8, "staging budget")
     # ---- step 9: source-only content and scripts
@@ -565,6 +627,8 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"source content {f['path']}")
     for e in eps.values():
         if decoded[e["path"]][1][:4] != b"\x7fELF": raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"{e['path']} is not ELF")
+        why = elf_dynamic_refusal(decoded[e["path"]][1])  # SEAM-19 0.9 INV-DEP-10, CT-DEP-48
+        if why: raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"{e['path']}: {why}")
     # ---- step 10: release signature
     sig_status, signers = "not_required_development", []
     pubs = {}
@@ -692,6 +756,34 @@ def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
     h[0:4] = b"\x7fELF"; h[4] = 2; h[5] = 1; h[6] = 1
     struct.pack_into("<HHI", h, 16, 2, machine, 1)
     return bytes(h) + text
+
+
+def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None):
+    """An AArch64 ELF64 LE with PT_LOAD over the file, PT_INTERP and PT_DYNAMIC (DT_NEEDED, DT_STRTAB, DT_STRSZ):
+    the layout of a real dynamic entrypoint, small. vaddr = file offset."""
+    nph = 3 if interp is not None else 2
+    b = bytearray(64 + nph * 56)
+    b[0:4] = b"\x7fELF"; b[4] = 2; b[5] = 1; b[6] = 1
+    struct.pack_into("<HHI", b, 16, 3, 183, 1)
+    struct.pack_into("<Q", b, 0x20, 64); struct.pack_into("<HH", b, 0x36, 56, nph)
+    interp_off = len(b)
+    if interp is not None: b += interp
+    strtab_off = len(b); b += b"\0"
+    offs = []
+    for n in needed:
+        offs.append(len(b) - strtab_off); b += n.encode() + b"\0"
+    strsz = len(b) - strtab_off
+    b += bytes((-len(b)) % 8)
+    dyn_off = len(b)
+    for o in offs: b += struct.pack("<QQ", 1, o)
+    b += struct.pack("<QQ", 5, strtab_off if strtab_vaddr is None else strtab_vaddr) + struct.pack("<QQ", 10, strsz)
+    b += struct.pack("<QQ", 0, 0)
+    dyn_len = len(b) - dyn_off
+    b += b"nv-stx dynamic fixture entrypoint\n"
+    ph = lambda i, t, off, sz: struct.pack_into("<IIQQQQQQ", b, 64 + i * 56, t, 4, off, off, off, sz, sz, 8)  # noqa: E731
+    ph(0, 1, 0, len(b)); ph(1, 2, dyn_off, dyn_len)
+    if interp is not None: ph(2, 3, interp_off, len(interp))
+    return bytes(b)
 
 
 def build_record(ep_bytes, dirty=False, revision=REV):
@@ -979,6 +1071,34 @@ def cases():
     sh = b"#!/bin/sh\necho installed\n"
     a = Art(ep=sh, ep_zstd=False, record=build_record(sh)).build()
     add("install-script", "the entrypoint is a shell script", assemble(a[0]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)], a[1])
+    # ---- SEAM-19 0.9, CT-DEP-48 (INV-DEP-10, INV-DEP-49)
+    ok = dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")
+
+    def with_unit(name, kind="core", exec_class="core"):
+        text = b"[Unit]\nDescription=nv-stx fixture unit\n"
+        path = "share/units/" + name
+        return Art(files_extra=[(path, text, "0444", False)],
+                   manifest_patch={"units": [{"unit": name, "path": path, "sha256": hashlib.sha256(text).hexdigest()}],
+                                   "artifact_kind": kind, "execution_class": exec_class}).build()
+    a = with_unit("nv-stx-fixture.timer")
+    add("systemd-timer-unit", "a systemd timer unit (not a .service/.socket/.slice/.path name)", assemble(a[0]),
+        [dict(dev, expect=MANIFEST, step=3)], a[1])
+    a = with_unit("nv-stx-helper.path")
+    add("path-unit-in-core", "a .path trigger unit in a core artifact (accepted)", assemble(a[0]), [ok], a[1])
+    a = with_unit("nv-stx-fixture.path", kind="data-service", exec_class="data-service")
+    add("path-unit-in-data-service", "a .path trigger unit outside the core", assemble(a[0]),
+        [dict(dev, expect="DEP_PRIVILEGE_EXCEEDED", step=8)], a[1])
+    for name, desc, ep, runs in (
+            ("dynamic-entrypoint", "a dynamic entrypoint: libc, libgcc_s, the aarch64 glibc loader (accepted)",
+             elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"]), [ok]),
+            ("interpreter-needed", "the entrypoint links libpython (DT_NEEDED)",
+             elf_stub_dyn(["libc.so.6", "libpython3.12.so.1.0"]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)]),
+            ("interp-custom-loader", "PT_INTERP names a loader other than /lib/ld-linux-aarch64.so.1",
+             elf_stub_dyn(["libc.so.6"], interp=b"/opt/x/ld.so\0"), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)]),
+            ("dynamic-strtab-unmapped", "DT_STRTAB outside every PT_LOAD (malformed dynamic section)",
+             elf_stub_dyn(["libc.so.6"], strtab_vaddr=0x7FFF0000), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)])):
+        a = Art(ep=ep, record=build_record(ep)).build()
+        add(name, desc, assemble(a[0]), runs, a[1])
     return out
 
 

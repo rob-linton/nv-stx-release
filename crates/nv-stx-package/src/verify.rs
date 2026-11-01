@@ -17,6 +17,7 @@ use crate::dsse::{
     Envelope, PROVENANCE_TYPE, RELEASE_STATEMENT_SCHEMA, RELEASE_STATEMENT_TYPE, ReleaseStatement,
     pae, verify_signature,
 };
+use crate::elf::ElfCapture;
 use crate::error::{DepCode, Rejection, VerifyError, reject};
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
@@ -42,7 +43,6 @@ pub const MAX_BUILD_RECORD_BYTES: u64 = 64 << 10;
 /// Largest zstd window the decoder accepts (bounded memory on the card).
 pub const MAX_ZSTD_WINDOW: u64 = 8 << 20;
 const CHUNK: usize = 64 << 10;
-const ELF_HEAD: usize = 64;
 
 /// The admission mode, computed from the card's persisted mode record, never from a request (SEAM-19 §3.15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +217,16 @@ struct FileSeen {
     decoded_sha: Sha256Bytes,
     stored_sha: Sha256Bytes,
     full: Option<Vec<u8>>,
+    /// Entrypoints only: the first 64 decoded bytes (step 5).
     head: Vec<u8>,
+    /// Entrypoints only: step 9's verdict, decided when the file ended (the bounded capture is already dropped).
+    elf_check: Option<Result<(), &'static str>>,
+}
+
+impl FileSeen {
+    fn head(&self) -> &[u8] {
+        &self.head
+    }
 }
 
 fn read_small<R: Read>(
@@ -242,8 +251,7 @@ struct Collect<'a> {
     sink: &'a mut dyn StagingSink,
     decoded: Hasher,
     full: Option<Vec<u8>>,
-    head: Vec<u8>,
-    keep_head: bool,
+    elf: Option<ElfCapture>,
     out: u64,
     limit: u64,
 }
@@ -261,9 +269,8 @@ impl Collect<'_> {
         if let Some(f) = self.full.as_mut() {
             f.extend_from_slice(data);
         }
-        if self.keep_head && self.head.len() < ELF_HEAD {
-            let want = ELF_HEAD.saturating_sub(self.head.len()).min(data.len());
-            self.head.extend_from_slice(data.get(..want).unwrap_or(&[]));
+        if let Some(e) = self.elf.as_mut() {
+            e.push(data);
         }
         self.sink.write(data).map_err(VerifyError::Sink)
     }
@@ -341,8 +348,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             sink: &mut *sink,
             decoded: Hasher::new(),
             full: keep_full.then(Vec::new),
-            head: Vec::new(),
-            keep_head: ep_paths.contains(&e.path),
+            elf: ep_paths.contains(&e.path).then(ElfCapture::default),
             out: 0,
             limit: shape.size,
         };
@@ -390,12 +396,14 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         let stored_sha = hashing.hasher.finish();
         tr.finish_data(0, e.size).map_err(tar_err)?;
         let Collect {
-            decoded,
-            full,
-            head,
-            ..
+            decoded, full, elf, ..
         } = col;
         sink.end_file().map_err(VerifyError::Sink)?;
+        // decide the entrypoint's ELF verdict now and drop its capture: one capture at a time (SEAM-19 §3.23)
+        let (head, elf_check) = match elf.map(ElfCapture::finish) {
+            Some((head, verdict)) => (head, Some(verdict)),
+            None => (Vec::new(), None),
+        };
         files.insert(
             e.path,
             FileSeen {
@@ -403,6 +411,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
                 stored_sha,
                 full,
                 head,
+                elf_check,
             },
         );
     }
@@ -783,7 +792,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         matched.push("doca");
     }
     for e in &m.entrypoints {
-        let head = seen(&e.path).map(|f| f.head.as_slice()).unwrap_or(&[]);
+        let head = seen(&e.path).map(FileSeen::head).unwrap_or(&[]);
         if head.starts_with(b"\x7fELF") && head.len() >= 20 {
             if !matched.contains(&"elf_machine") {
                 matched.push("elf_machine");
@@ -838,6 +847,13 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             "SEAM-16 V8-V11 are not implemented by this verifier",
         );
     }
+    // SEAM-19 INV-DEP-49: a `.path` trigger unit is within only the core's privilege ceiling (0.9, CT-DEP-48)
+    if m.artifact_kind != ArtifactKind::Core && m.units.iter().any(|u| u.unit.ends_with(".path")) {
+        return reject(
+            DepCode::PrivilegeExceeded,
+            "a .path trigger unit is beyond this artifact kind's privilege ceiling",
+        );
+    }
     if !m.privileges.is_empty() {
         return reject(
             DepCode::PrivilegeExceeded,
@@ -858,10 +874,17 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     for e in &m.entrypoints {
-        if !seen(&e.path).is_some_and(|f| f.head.starts_with(b"\x7fELF")) {
+        let Some(f) = seen(&e.path).filter(|f| f.head().starts_with(b"\x7fELF")) else {
             return reject(
                 DepCode::SourceArtifactRejected,
                 format!("{} is not ELF", e.path),
+            );
+        };
+        // SEAM-19 INV-DEP-10: no embedded interpreter runtime, no foreign loader (0.9, CT-DEP-48)
+        if let Some(Err(why)) = f.elf_check {
+            return reject(
+                DepCode::SourceArtifactRejected,
+                format!("{}: {why}", e.path),
             );
         }
     }
