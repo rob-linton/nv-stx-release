@@ -9,4 +9,4 @@ pub mod action;
 pub mod guard;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-14-authn-authz.md`).
-pub const SEAM_VERSION: &str = "0.6";
+pub const SEAM_VERSION: &str = "0.7";
