@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-06 / locking-fencing / LK |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-locking-fencing/SKILL.md` |
@@ -721,12 +721,12 @@ stateDiagram-v2
 
 ```rust
 // crates/nv-stx-locks/src/time.rs  [PROPOSED]
-pub struct QualifiedNow {
-    pub lower: UnixMillis,           // earliest possible true time
-    pub upper: UnixMillis,           // latest possible true time
-    pub policy_generation: TimePolicyGeneration,
-    pub evidence: TimeEvidenceId,
-    pub node: NodeId,
+pub struct QualifiedNow {            // fields private since 0.2: built only by `new`, read through getters
+    lower: UnixMillis,               // earliest possible true time
+    upper: UnixMillis,               // latest possible true time
+    policy_generation: TimePolicyGeneration,
+    evidence: TimeEvidenceId,
+    node: NodeId,
 }
 pub trait MonotonicClock: Send + Sync { fn boottime_ns(&self) -> u64; }
 pub trait TrustedTime: Send + Sync {
@@ -735,6 +735,31 @@ pub trait TrustedTime: Send + Sync {
 }
 pub use nv_stx_types::platform::ClockQualityObservation;  // encoding SEAM-02 §3.7a, semantics SEAM-26 §3.22; home per SEAM-01 OD-WS-20 (b) / SEAM-26 OD-NVP-19 (b), no locks -> platform edge
 ```
+
+**Value types (0.2)** [PROPOSED]. These are the time values other seams carry (SEAM-03 record fields, SEAM-07
+§3.6.3, SEAM-22 §3.4). They live in `nv-stx-locks::time` and are pure values: none reads a clock (INV-LK-31,
+INV-LK-32).
+
+| Type | Definition | Rules |
+|---|---|---|
+| `UnixMillis` | `i64` milliseconds since 1970-01-01T00:00:00Z (UTC), totally ordered | `checked_add_ms(u64)` returns `None` on overflow, never a wrap (a caller on the protective side treats `None` as "never", for example a lease end that overflows is possibly live forever); `saturating_ms_until(later)` is `later − self` in ms, or 0 when `later ≤ self` |
+| `TimeQuality` | `u8` on the wire: `1` `Qualified` (the instant is a `QualifiedNow.lower`), `2` `Unqualified` (no qualified time was available; the value is informational), `3` `TestClock` (the development test clock, §3.15.6) | `0` and every other code are refused on decode, never defaulted (INV-LK-42). A recorded instant with any quality stays informational (§3.6) and never decides an expiry, lease or retention |
+| `TimeEvidenceId` | `NonZeroU64`: the evaluator's qualification round on its node, unique together with `QualifiedNow.node` | `0` refused. A SEAM-06 scalar, not a SEAM-02 ID kind: it is never minted, never a metadata key and never meaningful without the node |
+| `QualifiedNow` | the interval `[lower, upper]` with its policy generation, evidence round and node | Built only by `QualifiedNow::new`, which refuses `lower > upper` (`lower == upper` is valid); a deserialised value goes through `new` too. Read through getters |
+| `QualifiedNow::definitely_reached(t)` | `lower ≥ t`: true time is certainly at or after `t` | Use for "has it surely been reached": retention expiry (`retain_until`, §3.14.2, INV-LK-35), token expiry (§3.8) |
+| `QualifiedNow::definitely_after(t)` | `lower > t`: true time is certainly after `t` | Use where a rule says "passes": SEAM-22 treats a lease as possibly live until `lower` passes `issued_at.upper + ttl` |
+| `QualifiedNow::possibly_reached(t)` | `upper ≥ t`: true time may be at or after `t` | Use for "may it already have passed": presigned and admission expiry (SEAM-07 §3.6.3, SEAM-22 `admission_expires`, `expires_at`) and a new retain-until, which must exceed `upper` (`!possibly_reached(date)`) |
+| `TimeUnavailable` | `{ state: TimeState }` returned by `TrustedTime::now()` in every state but `Qualified` (§3.15.3 table) | `TimeState` is `Unqualified`, `Qualifying`, `Degraded` or `Blocked(BlockReason)`; `BlockReason` is `Rollback`, `ForwardJump`, `SourceDisagreement`, `PeerDisagreement` or `Discontinuity` (the §3.15.3 alarms; §3.15.4 steps 3, 5, 6 and 8). Callers treat every `TimeUnavailable` the same way (expiry blocked, time-dependent writes rejected with `LK_TIME_UNQUALIFIED`); the state is for status and audit |
+
+**DM-CBE encoding** (SEAM-02 §3.16): `UnixMillis` is an `i64`, `TimeQuality` a `u8`, `TimeEvidenceId` a `u64`.
+`QualifiedNow` is an embedded value without a struct header (as `ProfileRef`), 48 bytes in this order: `lower` i64,
+`upper` i64, `policy_generation` u64, `evidence` u64, `node` 16 bytes. Decoding re-checks every rule (a zero
+generation or evidence, a nil node, `lower > upper` or an unknown `TimeQuality` code is refused with the SEAM-02
+decode error, never clamped), so every member of a replicated store decides from identical values (SEAM-22 §3.9).
+
+`TrustedTime` lands with the evaluator (WP-M0-18), because `status()` returns the `NodeTimeStatus` record. The two
+comparison primitives are the only way consumer seams should compare an instant with qualified time, so the
+protective side is chosen once, here.
 
 `ClockQualityObservation` fields, for reference only (semantics SEAM-26 §3.22, Rust declaration and encoding SEAM-02 §3.7a; this table never overrides them):
 
@@ -1000,7 +1025,7 @@ pub struct KeyRetentionClearance {
 | INV-LK-32 | A local timer or highest observed timestamp is never proof of expiry | [ARCH] (MVP §7 L552) | CT-LK-27 |
 | INV-LK-33 | No caller, `ClockQualitySource` observation or Firefly evidence can set a clock or frontier that shortens protection | [ARCH] (ADMIN §9.7 L364; COV §2 L67; MVP §16 L1107) | CT-LK-27 |
 | INV-LK-34 | nv-stx never runs a competing clock servo and never changes time to expire Object Locks | [ARCH] (NVI §2 NVI-08 L67) | CT-LK-27 |
-| INV-LK-35 | Time-derived retain-until dates use the qualified upper bound; expiry uses the qualified lower bound | [PROPOSED] | CT-LK-27 |
+| INV-LK-35 | Time-derived retain-until dates use the qualified upper bound; expiry uses the qualified lower bound | [PROPOSED] | CT-LK-27, CT-LK-47 |
 | INV-LK-36 | Orphan detection uses observer-local monotonic elapsed time over an unchanged heartbeat sequence, never a cross-node wall-clock comparison | [PROPOSED] | CT-LK-08 |
 | INV-LK-37 | Every fencing epoch/generation is monotonic, never reused, persisted before use, compared exactly; stale or missing values reject | [ARCH] stale epochs reject (MVP §12 L969, L973); [PROPOSED] persistence, exact comparison and missing-value rules (§3.3) | CT-LK-40 |
 | INV-LK-38 | A metadata fence never releases or reuses buffers with possible outstanding DMA; a stale token never frees a new owner's buffers | [ARCH] (MVP §7 L570; MVP §12 L928; MVP §18 L1303; CONF §6 L306; MKT §5 L188; MKT §11 L547) | CT-LK-09, CT-LK-38 |
@@ -1183,6 +1208,7 @@ All numbers are [PROPOSED] engineering targets to be measured in M0/M1 (MVP §1 
 | CT-LK-44 | `FreshnessReadContext` carries the read version's `published_under`, the current writer fence and lock-policy generation; an injected read-hook failure blocks GET/HEAD/LIST authority | unit |
 | CT-LK-45 | nv-stx-lb time evaluator: on an ingress-only node with no admitted source it stays `Unqualified`, S3 reports not ready and rejects new requests with 503 (SEAM-07 §3.26); with a test clock, SigV4 skew and presigned expiry are judged against `QualifiedNow`; on a node shared with nv-stx-storage it uses the storage evaluator over the local supervisor channel; it never writes `TimeFrontier`, `RetentionExpiryBlock` or `NodeTimeStatus` records | unit + real-card |
 | CT-LK-46 | S3 responses for every §3.9 rejection row carry `x-nv-stx-error-code` only as a registered `LK_*` name (for example `LK_LOCK_REQUIRED`) and only when the compatibility manifest lists it; with the code unlisted the header is absent | real-card |
+| CT-LK-47 | §3.15.4 value types (0.2): `QualifiedNow::new` refuses `lower > upper` and accepts `lower == upper`; with `lower < t ≤ upper`, `definitely_reached(t)` is false while `possibly_reached(t)` is true, and at `lower == t` both are true while `definitely_after(t)` is false (the paired positives); `TimeQuality` decodes 1-3 and refuses 0, 4 and 255; `TimeEvidenceId` refuses 0; `checked_add_ms` returns `None` at overflow and `saturating_ms_until` 0 for an earlier instant; the DM-CBE encoding of a fixed `QualifiedNow` equals a golden vector from an independent reference (48 bytes), round-trips, and a byte string with `lower > upper`, a zero generation or evidence, a nil node, or trailing bytes is refused | unit, golden |
 
 ## 11 Related seams
 
@@ -1386,3 +1412,4 @@ All numbers are [PROPOSED] engineering targets to be measured in M0/M1 (MVP §1 
 | 0.1 | 31 October 2026 | Cross-seam adjudication with SEAM-03: `namespace.fence-changed` is now registered in the SEAM-03 §3.6.6 class registry ("requested" wording removed in §3.14.3, §3.18 and §11); its trigger is stated as every NamespaceFence `0x0F` write, including `lock_token_key_generation` changes and `lock_counter_floor` raises (§3.12 tombstone GC, §3.17 step 2); a tombstone-GC floor raise emits it and carries the touched WriterLock keys |
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: `fenced{successor_ref}` mapped to SEAM-02 `suspension_reason = dr_fenced` with the OD-DM-21 exit (§3.17, §11); key clearance reads the SEAM-24 `BackupKeyDependency` index with no operator override (§3.18); `ReadTimeState` cited as SEAM-08 C2 method 9 returning SEAM-03 §3.5-headed values that `time::Evaluator` decodes (§3.15.1); `namespace.fence-changed` registered in SEAM-03 §3.6.6 with its full `0x0F` trigger (§3.14.3, §3.18, §11); no LK OD added or closed, no ID renumbered |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): `CLOCK_BOOTTIME` qualification names the D26 pin (BSP 4.16.0, kernel 6.8.0-1030-bluefield); the §9 DEV-1 row follows D25 (`card-guard` heartbeat, throttle-signal pull-back, soak allowed); version unchanged (editorial, no contract change) |
+| 0.2 | 1 November 2026 | Trusted-time value types (lane nv-stx, WP-M0-18, for SEAM-22 `decide_lease`, WP-M0-16 task 3). §3.15.4 sketched `QualifiedNow` but left its parts undefined (`TimeEvidenceId` was in no registry; `UnixMillis` and `TimeQuality` were named only as i64/u8; `TimeUnavailable` had no shape). Now [PROPOSED]: `UnixMillis` (i64 ms, UTC, checked arithmetic); `TimeQuality` codes 1 `Qualified`, 2 `Unqualified`, 3 `TestClock`, others refused; `TimeEvidenceId` (`NonZeroU64`, the evaluator's round, a SEAM-06 scalar, not a SEAM-02 ID kind); `QualifiedNow` fields private, built only through `new` (refuses `lower > upper`), with the two protective comparisons `definitely_reached` (`lower ≥ t`), `definitely_after` (`lower > t`) and `possibly_reached` (`upper ≥ t`), checked `UnixMillis` arithmetic and a 48-byte DM-CBE encoding with an independent golden vector (embedded in SEAM-22 `LeaseProposal` and `LeaseRecord`) that SEAM-06, SEAM-07 and SEAM-22 rows already describe; `TimeUnavailable { state }` with `TimeState` and `BlockReason` from the §3.15.3 alarms. The §3.15.3 diagram blocks on peer disagreement while §3.15.4 step 6 raises `RetentionExpiryBlock`; both stand (`BlockReason::PeerDisagreement` for the node state, the block record for expiry), and the evaluator work settles which step 6 drives first. `TrustedTime` code waits for the evaluator. New CT-LK-47; INV-LK-35 cites it. Implemented in `crates/nv-stx-locks/src/time.rs` (`SEAM_VERSION` 0.2). No [ARCH] statement changed |

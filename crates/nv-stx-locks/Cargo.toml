@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+nv-stx-types = { workspace = true }
+
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-06"]
 seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-14", "SEAM-15", "SEAM-18", "SEAM-20", "SEAM-26"]
