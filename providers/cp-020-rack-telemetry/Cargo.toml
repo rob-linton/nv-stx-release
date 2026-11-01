@@ -71,6 +71,13 @@ name = "platform_cost_probe"
 test = true
 
 [[example]]
+# WP-M0-14 task 4a P-43/P-44 per-session cost and concurrent WebTransport and SSE session ceilings (loopback; one
+# binary, driver and server roles). Its unit tests run with `cargo test --features quic --example session_ceiling_probe`.
+name = "session_ceiling_probe"
+required-features = ["quic"]
+test = true
+
+[[example]]
 # WP-M0-14 task 4 P-41 audit spool write + fdatasync cost (std only; card run definitions in
 # tests/benchmarks/m0/telemetry/). Builds with default features, so its unit tests run in default CI.
 name = "spool_fsync_probe"
