@@ -8,8 +8,8 @@
 pub mod time;
 
 pub use time::{
-    BlockReason, InvertedInterval, QualifiedNow, TimeEvidenceId, TimeQuality, TimeState,
-    TimeUnavailable, UnixMillis,
+    BlockReason, InvertedInterval, MonotonicClock, QualifiedNow, TimeEvidenceId, TimeQuality,
+    TimeState, TimeUnavailable, UnixMillis,
 };
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-06-locking-fencing.md`).
