@@ -6,7 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# WP-M0-13 PR 3: `TransportProfile.generation` is SEAM-02's `ConfigGeneration` (L2 -> L0).
+# WP-M0-13 PR 3: `TransportProfile.generation` is SEAM-02's `ConfigGeneration` (L2 -> L0); PR 5's segmentation
+# planner also takes SEAM-02's `ByteRange`.
 [dependencies]
 nv-stx-types = { workspace = true }
 

@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-09 / data-transport / TR |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-data-transport/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (GET relay consumer, PUT relay producer, final-validation permit issuer, local IPC client, cuObject control/completion; its card hosts the CP-020 rack telemetry publisher, a separate `nv-stx-provider@cp-020` companion process that consumes transfer counters, SEAM-18 §3.15). **nv-stx-storage** (execution worker: GET relay producer, PUT staging consumer, encoded-record fetch source and sink, replica/EC fragment mover, cuObject server-side direct transfer, local IPC server). **Kernel buffer broker** (shared code inside nv-stx-lb and nv-stx-storage). **Extension host and isolated plugin workers** (brokered, native-mapped and remote processing profiles through `RegisteredBufferLease`/`TransferBroker`). **nv-stx-agent** with the built-in management host (reports node accelerators and transport profiles, never initialises RDMA in the empty host, gates development-mode transitions on DMA fencing, reports unresolved DMA cleanup). **nv-stx-verifier** (signs the device/service admission results every RDMA peer must hold). **nv-stx-kms** (non-party by rule: never on the payload fabric, key memory never registered). **nv-stx-console** (headless console and PDK backend: receives transport telemetry and RDMA diagnostics, distributes the CP-015 package; carries no payload). **nv-stxctl** (transport-profile and accelerator diagnostics; `development enable/disable` with DMA fencing). **nv-stx-plugin** and **pdk-mcp** (PDK templates for native profiles, simulated-contract unit tests labelled as such, RDMA diagnostic views). Third parties: NVIDIA NIXL/UCX, DOCA, cuObject server and client libraries, HAProxy (HTTPS/control only), Linux kernel (Unix sockets, memfd, kTLS), standard S3 clients. The service names `nv-stx-console` and `nv-stx-verifier` are a [PROPOSED] decision, named by product owner 31 Oct 2026; the architecture describes their functions (MVP §3 L141-L145, §21 L1566), not these names |
 | Owning crates | `crates/nv-stx-transport/` (owner: typed buffers, lease/descriptor/window types, stream digest and permit matcher, `TransferBroker` and `DeviceTransferProvider` traits, transport selection, local IPC, compatibility TCP/mTLS relay, segmentation); `crates/nv-stx-kernel/` module `resources` behind Cargo feature `buffers` (co-owner, module name per the SEAM-01 kernel module split: the kernel's buffer/operation lifetime ledger, MVP §1 L12); `providers/cp-015-nvidia-transport/` (implementing provider: NIXL/UCX, DOCA RDMA, cuObject server, capability discovery, over `crates/nv-stx-nvidia/` from SEAM-10) |
@@ -132,7 +132,7 @@ clients; TR only classifies "external backup/export" bytes). [ARCH as cited]
 
 ```rust
 // crates/nv-stx-transport/src/profile.rs
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
 
 /// The concrete mechanism that moved the bytes. Reported per leg (INV-TR-20).
 #[repr(u8)]
@@ -180,7 +180,7 @@ profile", MVP §6 L486) and are managed as audited versioned configuration (MVP 
 | `accelerated-strict` | RDMA only; unavailable path rejected (MVP §4 L296, §12 L958) | cuObject; unavailable or declined acceleration is a hard error, like NIXL OBJ `accelerated=true` (NVI §2 L97) | None. Standard clients still use HTTPS, which is their ordinary path, not a fallback |
 | `accelerated-compat` | RDMA preferred; bounded encrypted TCP/mTLS relay permitted with degraded-transport metric (MVP §12 L958) | cuObject preferred; negotiated client HTTPS permitted and reported (MKT §9 L414; FUTURE-AI-DATA-CENTER-PLAN §4 L58) | Explicit, visible, never satisfies an accelerated claim (NVI §2 L97) |
 | `development-local` | Local IPC only; any remote leg rejected (single physical failure domain, MVP §3 L224) | cuObject only where qualified on that card; otherwise HTTPS | None |
-| `compat-only` | Encrypted TCP/mTLS relay, reported as non-accelerated; selectable only where no qualified and admitted RDMA path exists for the leg, because remote internal bulk must not bypass an available admitted RDMA path (MVP §12 L942) | HTTPS only | n/a; may never be advertised as accelerated or RDMA |
+| `compat-only` | Encrypted TCP/mTLS relay, reported as non-accelerated; selectable only where no qualified and admitted RDMA path exists for the leg, because remote internal bulk must not bypass an available admitted RDMA path (MVP §12 L942). Where a qualified, admitted RDMA path does exist for TL-01..TL-04, a request under this profile is refused (`ProfileBypassesRdma`), never substituted: serving RDMA would change the transport the profile names, and serving the relay would bypass the admitted path. The primary guard is a configuration-time refusal of such a profile, owned by SEAM-17/PCFG (OD-TR-19); the per-request refusal is defence in depth [PROPOSED] | HTTPS only | n/a; may never be advertised as accelerated or RDMA |
 
 A profile also carries `allowed_protection: BitSet<FabricProtection>`; a leg whose actual protection is not in the
 set is rejected, never downgraded (MVP §20 L1526; MKT §12 L616). [ARCH]
@@ -707,9 +707,34 @@ pub struct SegmentLimits {
     pub client_registration_max: Option<u64>,
     pub multi_registration_qualified: bool, // false until M2 qualification passes
 }
-pub enum SegmentError { RangeOutsideDescriptor, Overflow, RequiresMultiRegistration }
+impl SegmentLimits {
+    // The vendor-limit table above (cuObject server 2.0.0, client 4 GiB − 64 KiB); qualify on the selected BSP.
+    pub const CUOBJECT_SERVER_2_0_0: SegmentLimits = SegmentLimits {
+        server_call_max: 1 << 30, sg_entries_max: 10,
+        client_registration_max: Some(4_294_901_760), multi_registration_qualified: false,
+    };
+}
+#[non_exhaustive]
+pub enum SegmentError { RangeOutsideDescriptor, Overflow, RequiresMultiRegistration, InvalidLimits }
 pub fn plan_segments(req: ByteRange, descriptor: ByteRange, lim: &SegmentLimits, window: u64)
     -> Result<SegmentPlan, SegmentError>;     // SEAM-02 `ByteRange` object ranges, not slot-relative `BufferRange`
+
+/// A computed plan of constant size: `calls()` yields each server call lazily, so nothing is allocated per segment.
+#[derive(Clone, Copy)]
+pub struct SegmentPlan { /* range, call and registration bounds */ }
+impl SegmentPlan {
+    pub fn range(&self) -> ByteRange;
+    pub fn call_count(&self) -> u64;
+    pub fn calls(&self) -> impl Iterator<Item = ServerCall>;
+}
+/// One cuObject server library call: an object range and its scatter/gather entries, each ≤ `window`.
+#[derive(Clone, Copy)]
+pub struct ServerCall { /* range, entry bound */ }
+impl ServerCall {
+    pub fn range(&self) -> ByteRange;
+    pub fn entry_count(&self) -> u64;
+    pub fn entries(&self) -> impl Iterator<Item = ByteRange>;
+}
 ```
 
 Planner rules: checked `u64` arithmetic; every segment inside the descriptor; each server call ≤ `server_call_max`
@@ -717,6 +742,20 @@ with ≤ `sg_entries_max` entries; if the request exceeds one client registratio
 `multi_registration_qualified == false`, return `RequiresMultiRegistration` and the caller uses HTTPS for that part
 while preserving the full S3 object-size contract. Capping part size to fit a registration is forbidden (MVP §8
 L582). [ARCH]
+
+Planner definitions (0.2) [PROPOSED]:
+
+- `window` is the byte size of one server-side buffer window, the registered slot that one scatter/gather entry
+  addresses. Every entry is ≤ `window`, so a call is ≤ min(`sg_entries_max` × `window`, `server_call_max`).
+- The calls tile `req` in order and are contiguous; the entries of a call tile it in `window`-sized pieces, the last
+  shorter. An empty request is a plan with no calls.
+- A zero `server_call_max`, `sg_entries_max`, `window` or `client_registration_max` is `InvalidLimits`, checked
+  first; then a `req` not inside `descriptor` is `RangeOutsideDescriptor`; then the registration rule above.
+- With `multi_registration_qualified == true`, client registrations tile the descriptor (the client buffer it maps)
+  from `descriptor.start` in `client_registration_max` units, and no server call spans two registrations. M2
+  qualification of multi-registration sequencing may refine this rule.
+- `Overflow` is returned when a checked step fails. Segments never pass `req.end_exclusive`, so valid `ByteRange`
+  inputs do not reach it.
 
 **Capability revalidation for long transfers** [PROPOSED within MVP §13 L989, MKT §6 L245]: a stream rechecks
 `policy_gen`, binding generation, transport-profile generation and peer admission expiry at every window grant and at
@@ -891,7 +930,7 @@ IDs are never metric labels (MVP §16 L1129).
 ```text
 crates/nv-stx-transport/            (L2) [package.metadata.nv-stx] seams-owned = ["SEAM-09"]
                                     seams-consumed = ["SEAM-02", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
-  src/lib.rs        pub const SEAM_VERSION: &str = "0.1";  #![deny(unsafe_code)]
+  src/lib.rs        pub const SEAM_VERSION: &str = "0.2";  #![deny(unsafe_code)]
   src/buffer/raw.rs the only #[allow(unsafe_code)] module (SEAM-01 unsafe allowlist entry `buffer::raw`):
                     pinned slot allocation (mmap/mlock/madvise) and, behind feature "ipc-loans", the memfd
                     mmap/seal calls that local_ipc::loan uses; every unsafe block carries `// SAFETY:`.
@@ -981,7 +1020,7 @@ tests may simulate the native transfer contract; only real devices qualify DMA a
 
 | Item | Rule | Tag |
 |---|---|---|
-| Seam version | `nv-stx-transport::SEAM_VERSION = "0.1"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
+| Seam version | `nv-stx-transport::SEAM_VERSION = "0.2"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
 | Wire structures | Descriptor, window grant/notice events, window header and channel bind each carry their own `*_version`; a receiver rejects unknown versions. The descriptor (inside `TransportPlan`), window grant and window events are SEAM-08 messages in `schemas/rpc/v1/exec.proto`, generated into `nv-stx-rpc` (L1) with SEAM-08's envelope; the window header and `PayloadChannelBind` are TR byte formats in `schemas/formats/`; `nv-stx-transport` (L2) owns semantics and conversion (OD-TR-17). The permit's version is SEAM-08's | [PROPOSED] |
 | Required vs optional | Window-header flag bits 0-7 and capabilities marked required ⇒ reject when unknown; optional bits and capabilities ignored; missing required fields never default | [ARCH] (MVP §4 L333, L339) |
 | Negotiation | Payload channels and RDMA streams negotiate `{header_versions, required_caps: Vec<u16>, optional_caps: Vec<u16>, max_window}` at open, where the capability lists are SEAM-02 §3.12 `compact_code` values (u16, `0` invalid; an unregistered code in a required list is an unknown required capability), for example `transport.rdma.plaintext` (0x0002); the intersection must contain every required capability of the namespace profile. Bit flags remain only for window-header features that are not SEAM-02 capabilities | [PROPOSED] |
@@ -1169,7 +1208,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | CT-TR-05 | Window header v1 encode/decode; unknown version, unknown required flag, class code 0x0000 or outside the SEAM-02 payload-class family, oversize payload rejected | golden-fixture | M0 |
 | CT-TR-06 | Descriptor v1 fixtures; overflow, out-of-range, wrong namespace/worker/generation rejected before any native call | golden-fixture | M0 |
 | CT-TR-07 | Permit matcher against SEAM-08 permit fixtures: length, digest, gap, overlap, duplicate window, wrong exec gen, wrong exec stream, invalid `auth`, window-count-only cases | golden-fixture | M0 |
-| CT-TR-08 | Segmentation planner: ≤ 1 GiB calls, ≤ 10 SG entries, registration limit, `RequiresMultiRegistration`, no size cap up to 10,000 × 5 GiB | unit | M0 |
+| CT-TR-08 | Segmentation planner: ≤ 1 GiB calls, ≤ 10 SG entries, registration limit, `RequiresMultiRegistration`, no size cap up to 10,000 × 5 GiB; since 0.2 also every entry ≤ `window`, exact contiguous coverage, `RangeOutsideDescriptor`, `InvalidLimits`, no qualified call across a registration boundary, and a plan that allocates nothing per segment | unit | M0 |
 | CT-TR-09 | Selection table: strict rejects, compat reports degraded, local IPC never chosen as remote fallback, unknown reachability unavailable | unit | M0 |
 | CT-TR-10 | Enabled empty core: no hugepages, pinned memory, RDMA queues or device contexts | real-card | DEV-0 |
 | CT-TR-11 | Local IPC: forged local peer, mismatched `SO_PEERCRED`, replayed bind token, stale instance epoch rejected | real-card | DEV-0/M1 |
@@ -1266,6 +1305,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | OD-TR-16 | Oversize parts under `accelerated-strict`: MVP §8 L582 retains HTTPS for parts above one client registration, MVP §12 L958 says a profile that requires RDMA rejects unsupported paths | (a) serve the part over HTTPS, reported non-accelerated; (b) reject the part in strict profiles; (c) per-namespace choice | (a): §8 L582 states the HTTPS path explicitly and preserves the full object-size contract; reporting keeps it from counting as accelerated (INV-TR-44) | M0 with SEAM-07 |
 | OD-TR-17 | Crate placement of wire-carried TR types and broker dependencies under SEAM-01 layering (`nv-stx-rpc` L1 below `nv-stx-transport` L2; `ScopedCapability` in `nv-stx-auth` L2; SEAM-08 references `TransportKind`/`TransportPlan` as SEAM-09 types) | (a) wire schemas for descriptor, `TransportPlan`, `WindowGrant`, `TransportKind`, `FabricProtection` generated into `nv-stx-rpc`, semantic types in `nv-stx-transport`, broker capability as an associated type; (b) move these types to `nv-stx-types` (L0); (c) add same-layer edges transport → auth/identity in SEAM-01 | (a): no layer violation, no new same-layer edge, and TR keeps semantic ownership. SEAM-08 has adopted (a) (SEAM-08 §3.2, §3.9): the wire messages, including later `WindowGrant`s, `StreamEnd` and `PayloadChannelToken`, are in `schemas/rpc/v1/exec.proto`; TR keeps no `schemas/rpc/` files of its own (its byte formats are in `schemas/formats/`) | M0 with SEAM-01 and SEAM-08 |
 | OD-TR-18 | Owner tags across processes. §3.6 mints `owner_tag` per process, but SEAM-10 §3.16 (export envelope `owner_tag` "must equal the importing operation's owner tag") and §3.7 check 9 (peer loaded under the op's tag) make a NIXL write or read succeed only if the exporter's slot tag equals the importer's op tag, i.e. two independently minted tags | (a) tags stay per process; SEAM-10 checks the envelope tag against an expected exporter tag that the importer's broker takes from the authenticated `WindowGrant`/descriptor, and checks the op tag against local regions and the importer-local peer handle (SEAM-10 minor change before the ABI v1 freeze); (b) one tag per stream minted by the window granter with a per-process prefix and adopted by the sender's slot (fails when one source slot is pushed to several receivers, e.g. replica writes); (c) tags derived from shared scope fields (weaker: equal for every slot of one request) | (a): keeps "strictly increasing, never reused" per broker and the per-slot ledger mapping, and still rejects a mismatched import | M0 with SEAM-10, before the ABI v1 freeze |
+| OD-TR-19 | Where a `compat-only` profile is refused when a qualified, admitted RDMA path exists for TL-01..TL-04 (§3.2; MVP §12 L942): the per-request refusal `ProfileBypassesRdma` exists, but a profile that can only be refused should not be configurable for such a leg | (a) a configuration-time refusal in SEAM-17/PCFG, with the per-request refusal kept as defence in depth; (b) per-request refusal only; (c) silently serve RDMA under `compat-only` (rejected: it changes the transport the profile names) | (a): the operator learns at configuration time, and no request is ever substituted; reviewed with nv-stx, 1 November 2026. SEAM-17's owner adds the PCFG check | M0 with SEAM-17 |
 
 ## 13 Change protocol
 
@@ -1447,3 +1487,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: compat-relay `PayloadChannelToken` binding sourced per leg from SEAM-08 C1/C4 `Accepted.payload_bind` (§3.15, CT-TR-51, §11); lease `endpoint` type renamed `AdmittedPeer` (§3.6, §3.18, §11); no OD changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-TR-10 closed by operator decision, 31 October 2026 (D13): option (a), cuObject client-facing only and NIXL internal, "cuStorage" means cuObject, and the supporting-protocol exception list is recorded as the M0 resolution (interpretation, MVP §22 L1593 text unchanged; same ruling closes SEAM-10 OD-FFI-14); §9 M0 row moves the mapping from the feasibility list into the frozen contract; §14 trace row added for MVP §22 L1593 and §23 L1682; no ID renumbered; version stays 0.1 (pre-freeze draft) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA/firmware/kernel facts in §3 and the §9 capability table name the D26 pin (DOCA 3.5.0098, firmware 32.50.1002, kernel 6.8.0-1030-bluefield); RDMA loopback runs follow D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
+| 0.2 | 1 November 2026 | WP-M0-13 PR 5 (lane nv-stx8; nv-stx reviewing). §3.12: the segmentation planner's types are completed: `SegmentPlan` and `ServerCall` (a constant-size plan iterated lazily, so nothing is allocated per segment), the meaning of `window` (the server-side buffer window one scatter/gather entry addresses), `SegmentError::InvalidLimits` with the enum `#[non_exhaustive]`, the check order, registration tiling from `descriptor.start` when multi-registration is qualified, and `SegmentLimits::CUOBJECT_SERVER_2_0_0`; all [PROPOSED] inside the [ARCH] planner rules. CT-TR-08 names the new checks. §3.2 `compat-only` row: the per-request refusal (`ProfileBypassesRdma`, never a substitution) is recorded as reviewed with nv-stx, and new OD-TR-19 asks SEAM-17/PCFG for the configuration-time refusal. `SEAM_VERSION` 0.2 |

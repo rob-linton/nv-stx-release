@@ -5,12 +5,13 @@
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-09-data-transport.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
 
 pub mod buffer;
 pub mod class;
 pub mod error;
 pub mod local_ipc;
 pub mod profile;
+pub mod segment;
 pub mod state;
 pub mod window;
