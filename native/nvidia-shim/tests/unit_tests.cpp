@@ -296,7 +296,7 @@ void test_build_info() {
 #else
   CHECK((b.build_flags & NVSTX_BUILD_FAULT_INJECTION) == 0);
 #endif
-  CHECK(std::strcmp(b.seam_version, "0.1") == 0);
+  CHECK(std::strcmp(b.seam_version, "0.2") == 0);
   CHECK(std::strlen(b.vendor_profile) > 0 && std::strlen(b.compiler) > 0);
   bool zero = true;
   for (uint8_t x : b.reserved) zero = zero && x == 0;

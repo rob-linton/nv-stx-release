@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-10 / native-ffi / FFI |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 1 November 2026 (0.2); first draft 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-native-ffi/SKILL.md` |
 | nv-stx services and tools involved | **Loads the shim (consumers):** `nv-stx-storage` (in-process trusted providers CP-010 decompression, CP-011 AES-GCM, CP-012 EC, CP-015 NIXL/cuObject/DOCA transfer) and `nv-stx-lb` (CP-015 relay windows for remote RDMA). **Optional, gated consumer:** `nv-stx-kms` (DOCA AES-GCM/SHA/PKA only after qualification, OD-FFI-12). **Must never load it (enforcers and projectors):** `nv-stx-agent` with its built-in management host (projects capability reports on node `/accelerators` and `S/transport-profiles`, verifies the shim artifact during package admission), `nv-stx-console` (name: [PROPOSED] decision, named by product owner 31 Oct 2026; carries the signed shim artifact and qualification rows, never executes it), `nv-stx-verifier` (name: [PROPOSED] decision, named by product owner 31 Oct 2026; treats capability reports as runtime observations, never device evidence), the extension host and ordinary isolated plugin workers (broker-mediated `request_native_operation` only; qualified native processing workers are an M2 profile, OD-FFI-10), `nv-stxctl` (displays capability and diagnostics), `nv-stx-plugin` (pack rejects C/C++ worker packages and undeclared FFI), `tools/pdk-mcp` (RDMA diagnostic views). **Third parties:** NVIDIA DOCA SDK libraries, cuObject server library, NIXL and its UCX backend, Linux kernel RDMA/driver stack |
 | Owning crates | `native/nvidia-shim/` (C/C++ shim, C header, CMake build, vendor pins), `crates/nv-stx-nvidia-sys/` (raw generated bindings, loader), `crates/nv-stx-nvidia/` (safe wrappers, capability discovery, ownership tracking) |
@@ -129,8 +129,8 @@ RPC). The crate edge CP-010/011/012 → `nv-stx-nvidia` stays as SEAM-01 lists i
 
 Seam tagging [PROPOSED, brief convention]: both Rust crates declare
 `[package.metadata.nv-stx] seams-owned = ["SEAM-10"]`, `seams-consumed = ["SEAM-01", "SEAM-02", "SEAM-18", "SEAM-20"]`;
-both `nv-stx-nvidia-sys` and `nv-stx-nvidia` expose `pub const SEAM_VERSION: &str = "0.1";` (each owns SEAM-10); the
-header defines `#define NVSTX_SHIM_SEAM_VERSION "0.1"` and a test asserts all three are equal (CT-FFI-01). Every
+both `nv-stx-nvidia-sys` and `nv-stx-nvidia` expose `pub const SEAM_VERSION: &str = "0.2";` (each owns SEAM-10); the
+header defines `#define NVSTX_SHIM_SEAM_VERSION "0.2"` and a test asserts all three are equal (CT-FFI-01). Every
 commit that changes this document's Version also updates `NVSTX_SHIM_SEAM_VERSION` in
 `native/nvidia-shim/include/nvstx_nvidia_shim.h`, rebuilds the shim and reruns CT-FFI-01 (§13); the stamped value is
 diagnostic at load time and never decides compatibility (§3.2 step 4) [PROPOSED; M0 §11 F50, applied by operator
@@ -196,7 +196,8 @@ supervised restart of the data-service process (SEAM-19), which loads the newly 
 
 ### 3.4 Handles
 
-Handles are values, not pointers [PROPOSED; OD-FFI-02]. A stale or forged handle yields `NVSTX_E_STALE_HANDLE`
+Handles are values, not pointers [PROPOSED; OD-FFI-02]. A stale or forged handle yields a bounded status
+(`NVSTX_E_STALE_HANDLE`, or `NVSTX_E_WRONG_HANDLE_KIND` / `NVSTX_E_INVALID_ARGUMENT` per the validation order below)
 instead of a use-after-free.
 
 ```
@@ -205,8 +206,20 @@ nvstx_handle_t.raw (uint64, little endian)
 +------------+-------------------------+---------------------------------+
 | kind (8)   | slot index (24)         | generation (32), never 0        |
 +------------+-------------------------+---------------------------------+
-raw == 0 is NVSTX_HANDLE_NULL. A slot's generation increments on every free; 0 is skipped.
+raw == 0 is NVSTX_HANDLE_NULL. Issued generations are 1..=0xFFFFFFFE; a slot's generation increments on every
+free, and a slot whose generation reaches 0xFFFFFFFF is retired permanently (never wraps, never reissued).
 ```
+
+Generation exhaustion and validation [PROPOSED; M0 §11 F48, applied by operator decision, 31 October 2026 (D22)]:
+
+| Rule | Detail |
+|---|---|
+| Retirement | On free, the slot's generation increments. If the result is `0xFFFFFFFF`, the slot becomes retired and is never issued again, so a handle value is never reused for a different object (no ABA) |
+| Capacity | Retired slots count against the table's capacity. When no free slot remains (live + retired = capacity), the create call returns `NVSTX_E_RESOURCE_EXHAUSTED` |
+| Free-list order | TASK and REGION free lists are FIFO, so a freed slot is reused as late as possible. Other kinds may use FIFO as well |
+| Lifetime sizing | FIFO spreads frees evenly, so the slots of one table retire at about the same time. Time to exhaustion ≈ `capacity × (2^32 − 2) / frees per second`; for example, 1,024 TASK slots at 1,000,000 tasks/s last about 51 days. Tables are sized so this exceeds the service's supervised-restart interval with margin. REGION capacity is `nvstx_ctx_config_t.max_regions` (§3.6). An engine's TASK table may hold more slots than `nvstx_engine_config_t.max_outstanding` (§3.6), but never admits more tasks in flight than that limit |
+| Exhaustion handling | A create on a full table returns `NVSTX_E_RESOURCE_EXHAUSTED`, keeping its §3.5 retry class (`backoff`): a table full of live handles is ordinary backpressure. When the table is full **and** retirement has lowered its usable (non-retired) capacity below its configured limit (`max_regions`, `max_keys`, `max_peers`, `max_engines`, `max_devices`, or for TASK the engine's `max_outstanding`), the shim sets `nvstx_error_detail_t.message_id` to a dedicated stable id, `handle_capacity_retired`. Its numeric value is assigned in `schemas/errors/nvstx-shim-status.v1.json` when that file is created in WP-M0-09 task 1. On that `message_id` the Rust wrapper marks the provider not ready, because the configured concurrency can no longer be met, and the data-service process takes a supervised restart at a drained point (the §3.2 replacement path; SEAM-19 supervision). Generations never wrap to avoid it. No status code or retry class changes, so the SEAM-20 mapping is unchanged |
+| Validation order | On every use: `raw == 0` ⇒ `NVSTX_E_INVALID_ARGUMENT`; kind byte differs from the expected kind ⇒ `NVSTX_E_WRONG_HANDLE_KIND`; slot index beyond capacity, slot not live (free or retired), or generation mismatch (which includes a double destroy) ⇒ `NVSTX_E_STALE_HANDLE`. No case reaches a vendor call or dereferences freed state |
 
 | Kind | Value | Created by | Owned by | Destroyed by | Preconditions to destroy |
 |---|---|---|---|---|---|
@@ -275,7 +288,7 @@ Exported symbol (the only one, enforced by `nvstx_shim.map`):
 ```c
 #define NVSTX_SHIM_ABI_MAJOR 1u
 #define NVSTX_SHIM_ABI_MINOR 0u
-#define NVSTX_SHIM_SEAM_VERSION "0.1"
+#define NVSTX_SHIM_SEAM_VERSION "0.2"
 
 NVSTX_EXPORT nvstx_status_t nvstx_shim_query_api(uint16_t abi_major, uint16_t min_abi_minor,
                                                  nvstx_api_v1_t *out, uint32_t out_size) NVSTX_NOEXCEPT;
@@ -620,7 +633,7 @@ pub struct CapabilityReport {
     pub observed_wall_clock_advisory: Option<u64>, // dev card clock is not trustworthy (brief §6); SEAM-06 owns time
     pub shim: ShimBuildInfo,
     pub source: ReportSource,              // { service: ServiceKind (storage | lb), provider: "cp-015", provider_generation: u64 }
-    pub vendor_pins_profile: String,       // e.g. "dev-bf3-b3220-doca-3_0_0058" (key in vendor-pins.toml)
+    pub vendor_pins_profile: String,       // e.g. "dev-bf3-b3220-doca-3_5_0098" (key in vendor-pins.toml)
     pub devices: Vec<DeviceCaps>,
     pub cuobject_client_limits: Option<CuObjectClientLimits>, // documented client limits for SEAM-09
     pub claim_class: ClaimClass,           // nv_stx_types::ClaimClass (SEAM-02 §3.7; semantics SEAM-13 §3.7);
@@ -666,42 +679,58 @@ compatibility matrix (firmware/BSP/DOCA, CUDA/cuObject/NIXL, kernel) [ARCH] (MVP
 §10 L153); precise versions are selected in M0 against maintained releases and actual hardware [ARCH] (MKT §17 L776).
 The full matrix row and `SoftwareIntegrationDescriptor` belong to SEAM-26.
 
+The authority is `native/nvidia-shim/vendor-pins.toml`; this excerpt mirrors it (0.2: the development pin is DOCA
+3.5.0098, operator decision, 1 November 2026 (D26), superseding D11's 3.0.0058; the 3.0.0058 profile stays in the
+file as `status = "superseded"`, never edited, SEAM-26 INV-NVP-11):
+
 ```toml
 schema = "nv-stx.ffi.vendor-pins/1"
 
+[profile.dev-bf3-b3220-doca-3_5_0098]
+card            = "BlueField-3 B3220 P-Series FHHL DPU, 900-9D3B6-00CV-A_Ax, PSID MT_0000000884"
+mode            = "DPU"
+firmware        = "32.50.1002"
+bfb             = "bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod"
+bf_release      = "4.16.0"
+os              = "Ubuntu 24.04.4"
+kernel          = "6.8.0-1030-bluefield"
+glibc           = "2.39"            # card; the shim is built on the Ubuntu 22.04 builders and CI keeps GLIBC_ <= 2.35
+page_size       = 4096              # measured (getconf PAGESIZE), not the documented 64 KiB
+doca            = "3.5.0098"
+rdma_core       = "2607.0.8"
+cuobject_server = "2.0.0.109"
+nixl            = "v1.5.2"          # source tag; immutable commit recorded at the task 4 build (NVI §1 L13)
+ucx             = "1.22.0"
+qualification   = "development-only"
+
+[profile.dev-bf3-b3220-doca-3_5_0098.headers]   # digest definition below
+doca  = { root = "opt/mellanox/doca/include", patterns = ["**/*.h"], files = 41, digest = "sha256:..." }
+cuobj = { root = "usr/include", patterns = ["cuobj*.h"], files = 5, digest = "sha256:..." }
+
+[profile.dev-bf3-b3220-doca-3_5_0098.libs]       # one entry per linked vendor library (0.2, S14)
+libdoca_common = { path = "opt/mellanox/doca/lib/aarch64-linux-gnu/libdoca_common.so.2", soname = "libdoca_common.so.2", file = "libdoca_common.so.3.5.0098", sha256 = "..." }
+
+[profile.dev-bf3-b3220-doca-3_5_0098.engines]
+DOCA_COMPRESS = { fence_proof = "qualify-in-M0", compress = [], decompress = ["LZ4"], decompress_unverified = ["DEFLATE"] }
+CUOBJ_SERVER  = { fence_proof = "qualify-in-M0", max_call_bytes = 1073741824, max_sge = 10 }
+
 [profile.dev-bf3-b3220-doca-3_0_0058]
-card          = "BlueField-3 B3220 P-Series FHHL DPU, 900-9D3B6-00CV-A_Ax, PSID MT_0000000884"
-mode          = "DPU"
-firmware      = "32.45.1020"
-bfb           = "bf-bundle-3.0.0-135_25.04_ubuntu-22.04_prod"
-bf_release    = "4.11.0"
-os            = "Ubuntu 22.04.5"
-kernel        = "5.15.0-1065-bluefield"
-glibc         = "2.35"
-page_size     = 4096
-cpu           = "16 x Cortex-A78AE"    # CPU feature list and exported-symbol check: qualify in M0 (MVP §3 L254)
-data_disk     = "host-exported NVMe-oF/RDMA (nvme1, traddr 192.168.98.1)"  # fails MVP §1 L48 constraint 3: dev only
-doca          = "3.0.0058"
-cuobject_server = "2.0.x"              # exact build: qualify in M0 (prior lab ran libcuobjserver 2.0 on the card)
-nixl          = "qualify-in-M0"        # immutable commit required (NVI §1 L13)
-ucx           = "qualify-in-M0"
-qualification = "development-only"     # host-exported NVMe-oF data disk; single card (brief §6)
-
-[profile.dev-bf3-b3220-doca-3_0_0058.headers]   # sha256 over sorted (relative path, file sha256) list
-doca   = { root = "qualify-in-M0", digest = "sha256:<filled at M0>" }
-cuobj  = { root = "qualify-in-M0", digest = "sha256:<filled at M0>" }
-nixl   = { root = "qualify-in-M0", digest = "sha256:<filled at M0>" }
-
-[profile.dev-bf3-b3220-doca-3_0_0058.engines]
-DOCA_EC       = { fence_proof = "qualify-in-M0", matrix_kinds = "qualify-in-M0" }
-DOCA_COMPRESS = { fence_proof = "qualify-in-M0", compress = [],
-                  decompress = ["LZ4"],            # prior doca_bench LZ4 evidence on this card (brief §6)
-                  decompress_unverified = ["DEFLATE"] }  # documented for BF3 in DOCA 3.4/3.5 (MVP §2 L70; NVI §2 L99); qualify on 3.0.0058
-DOCA_AES_GCM  = { fence_proof = "qualify-in-M0", vendor_status = "unresolved GA/alpha (MVP §2 L72)" }
-DOCA_DMA      = { fence_proof = "qualify-in-M0" }
-NIXL          = { fence_proof = "qualify-in-M0", backend = "UCX" }
-CUOBJ_SERVER  = { fence_proof = "qualify-in-M0", max_call_bytes = 1073741824, max_sge = 10 }  # documented for server 2.0.0 (MVP §2 L66); confirm for the build on the card
+status        = "superseded"
+superseded_by = "dev-bf3-b3220-doca-3_5_0098"
 ```
+
+The vendor-document notes on these rows (LZ4 from prior `doca_bench` evidence; DEFLATE documented for BF3 in the DOCA
+3.0.0 and 3.5.0 Compress guides, MVP §2 L70, NVI §2 L99, unverified until observed; the cuObject limits documented
+for server 2.0.0, MVP §2 L66 and the cuObject Server Release Notes v2.0.0) are kept as comments in the file.
+File rules (0.2, S8, S14) [PROPOSED]:
+
+| Key | Rule |
+|---|---|
+| Header entry | `{ root, patterns, files, digest }`. The digest is SHA-256 over the lines `<file sha256>  <path relative to root>\n`, sorted bytewise, of every file the patterns match. `files` is informational. CMake recomputes it at configure time (`cmake/HeaderDigest.cmake`) and fails on a mismatch |
+| `libs` entry | `{ path, soname, file, sha256 }`: `path` is the soname link in the sysroot, `file` the real file it resolves to. Checked by `tools/lib_pins.py` (a stdlib ELF `DT_SONAME` reader; `readelf -d` is the second oracle). `sha256 = "not-pinned:built-from-source"` is allowed only for libraries built from a pinned source tarball under `opt/ucx/lib/` (UCX builds are not byte-reproducible); soname and file stay pinned |
+| Inline tables | One line each (TOML 1.0 rejects multi-line inline tables) |
+| Profile keys | Besides the rows above, `rdma_core`; a superseded profile carries `status = "superseded"` and `superseded_by`, and is never edited |
+| NIXL headers | From the vendored tag tarball (`opt/nixl-src/src/api/cpp` in the sysroot); NIXL library pins stay `qualify-in-M0` until the task 4 build |
 
 Build rules:
 
@@ -712,7 +741,9 @@ Build rules:
 | C++17, `-O2 -g -fPIC -fexceptions -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fvisibility=hidden -Wall -Wextra -Werror`, link `-Wl,-z,relro,-z,now -Wl,--no-undefined -Wl,--version-script=nvstx_shim.map` | [PROPOSED] |
 | CI checks the `.so`: only `nvstx_shim_query_api` exported; no `GLIBC_` symbol version above 2.35; `DT_NEEDED` list equals the pinned vendor sonames plus libc/libstdc++/libgcc_s; no instruction outside the pinned CPU feature set | [PROPOSED]; qualify CPU features and symbols [ARCH] (MVP §3 L254) |
 | Rust bindings are generated by a pinned `bindgen` from `nvstx_nvidia_shim.h` only, checked in as `crates/nv-stx-nvidia-sys/src/bindings_v1.rs`; CI regenerates and diffs. Rust crates therefore build without vendor headers or libraries; only the `native/nvidia-shim` CMake build needs the pinned DOCA/cuObject/NIXL headers | [PROPOSED; OD-FFI-07, OD-FFI-18] |
-| `crates/nv-stx-nvidia-sys/build.rs` uses the `cc` crate only to compile `tests/layout_probe.c`, which emits `offsetof`/`sizeof` for every struct; a test compares it with the Rust layout and `schemas/ffi/nvstx-shim-abi.v1.layout.json` | [PROPOSED] |
+| `crates/nv-stx-nvidia-sys/build.rs` uses the `cc` crate only to compile `native/nvidia-shim/tests/layout_probe.c` (0.2, S13: first-party C lives only under `native/nvidia-shim`, SEAM-01 INV-WS-02, CT-WS-26), which emits `offsetof`/`sizeof` for every struct; `tests/layout.rs` compares it with the Rust layout (CT-FFI-01, the C compiler as oracle), and `schemas/ffi/nvstx-shim-abi.v1.layout.json` joins at the task 7 freeze | [PROPOSED] |
+| Exactly one backend per library: the null backend (default, every host) or, with `-DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON`, the DOCA backend, which needs the pinned `NVSTX_VENDOR_SYSROOT` and an aarch64 target and links the pinned DOCA sonames. Both backends ON, or neither, is refused at configure (0.2, S19) | [PROPOSED] |
+| Every aarch64 ELF the lane ships has `PT_LOAD` alignment ≥ 64 KiB (`readelf -lW`), so one artifact loads on 4 KiB and 64 KiB kernels (0.2, S6). Recorded rule; the CI check is not yet implemented | [PROPOSED] |
 | `build_info` embeds ABI version, seam version, the git tree digest of `native/nvidia-shim`, `vendor_pins_digest`, compiler identity and `build_flags` (`FAULT_INJECTION=1, NULL_BACKEND=2, SANITIZER=4, DEBUG=8`). The seam version is diagnostic; the loader decides compatibility from ABI major/minor, `required_flags` and `vendor_pins_digest` (§3.2 step 4) | [PROPOSED]; diagnostic seam version: M0 §11 F50, applied by operator decision, 31 October 2026 (D22) |
 | Release records reference immutable vendor commits/versions, not moving branches | [ARCH] (NVI §1 L13) |
 | The shim artifact declares its vendor dependencies, SBOM and provenance in its package manifest | [ARCH] declared, versioned native dependencies (DIST §1 L13; ADMIN §5.2 L196) |
@@ -721,7 +752,7 @@ Build rules:
 
 ```rust
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
 
 /// Produced by the EXT package verifier; the only way to obtain a loadable path.
 pub struct AdmittedArtifact { pub path: PathBuf, pub sha256: [u8; 32],
@@ -915,10 +946,10 @@ present it as the RDMA diagnostic view [ARCH] (PDE §5 L123).
 
 | Hook | Rule | Tag |
 |---|---|---|
-| Null backend | `backend_null.cpp` implements the internal vendor interface in software (reference EC, LZ4/DEFLATE, AES-GCM via a software library, memcpy DMA, in-process loopback "transfers"), sets `build_flags.NULL_BACKEND` and reports `support=SIMULATED`. Used for offline unit tests, sanitizer runs and Miri-free Rust tests; never integration evidence | [ARCH] offline fixtures are labelled and cannot satisfy integration (MVP §4 L306; PDE §2 L45); design [PROPOSED] |
-| Fault injection | Compiled only with `-DNVSTX_FAULT_INJECTION`; injection points before/after every vendor call and inside callbacks: throw `std::runtime_error`, throw `std::bad_alloc`, return a vendor error, delay or drop a completion, withhold `QUIESCED`. Production admission rejects such builds | [ARCH] inject native exceptions and exercise abort/fail-stop (MVP §18 L1333); build separation [PROPOSED] |
+| Null backend | `backend_null.cpp` implements the internal vendor interface in software and sets `build_flags.NULL_BACKEND`. As implemented (0.2, S10, S15): one device `nvstx_null0` (link ETH; firmware, PSID and part number empty); no fence proof is recorded for it (the `[profile.null]` table names none; a null-backend fence is synthetic and never production evidence, INV-FFI-08); DMA (memcpy), EC (reference Reed-Solomon, `matrix_kind` id 1 = `cauchy-gf256-0x11d`, P[i][j] = 1/((k+i) XOR j) over GF(2^8) mod 0x11D, listed per profile in `vendor-pins.toml` `[profile.null] ec_matrix_kinds`) and DECOMPRESS (LZ4 block, the OD-FFI-15 default, and raw DEFLATE) report `support=SIMULATED`; AES_GCM, NIXL and CUOBJ_SERVER report `NOT_IMPLEMENTED`. A native software crypto library for the shim would be AWS-LC under SEAM-01's vendoring rule (aws-lc is the only crypto first-party code calls), so the null AES_GCM engine stays `NOT_IMPLEMENTED` until then. A decoder error, an EC inconsistency or `bytes_out != expected_out` completes `DATA_INTEGRITY` with `QUIESCED`. Used for offline unit tests, sanitizer runs and Miri-free Rust tests; never integration evidence | [ARCH] offline fixtures are labelled and cannot satisfy integration (MVP §4 L306; PDE §2 L45); design [PROPOSED] |
+| Fault injection | Compiled only with `-DNVSTX_FAULT_INJECTION`; injection points before/after every vendor call and inside callbacks: throw `std::runtime_error`, throw `std::bad_alloc`, return a vendor error, delay or drop a completion, withhold `QUIESCED`. Production admission rejects such builds. Fault-plan selection (0.2, S2, as implemented in WP-M0-09 part B1; this replaces an earlier `fault_seed` proposal that was not built): in a `FAULT_INJECTION` build the plan is read once at `ctx_create` from the `NVSTX_FAULT_PLAN` environment variable, grammar `plan := entry (';' entry)*`, `entry := point '=' action ('@' n)?` (n ≥ 1: fire on the n-th hit only; default every hit), `point := dev_open | engine_open | submit | execute | complete`, `action := throw_runtime | throw_bad_alloc | throw_other | vendor_error | drop_completion | withhold_quiesced | delay`. An unknown point or action makes the whole plan invalid and `ctx_create` returns `INVALID_ARGUMENT` (fail closed). Builds without `FAULT_INJECTION` never read the variable (a unit test asserts it). `nvstx_ctx_config_t.fault_seed` stays reserved for a seeded plan and is not read today. Test-only pause points (`SubmitRefsTaken`, `RelabelLocked`) exist in the same builds only | [ARCH] inject native exceptions and exercise abort/fail-stop (MVP §18 L1333); build separation and plan grammar [PROPOSED] |
 | Sanitizers | ASan+UBSan and TSan builds of the shim with the null backend on every change (off-card ARM64); ASan with the real backend on the dev card where the vendor stack tolerates it (qualify in M0) | [ARCH] sanitizers on native components (MVP §4 L294) |
-| Fuzzing | libFuzzer targets in `native/nvidia-shim/fuzz/`: `fuzz_op_validate` (arbitrary `nvstx_op_t` + range arrays), `fuzz_export_envelope` (peer blobs), `fuzz_handle_table` (create/destroy/use sequences), `fuzz_token_bounds`; cargo-fuzz targets in `crates/nv-stx-nvidia/fuzz/` for op building and completion decoding. Proposed budget: 10 min per target per change, 8 h nightly, both off card on the ARM64 build box with the null backend (the dev card runs only short real-backend checks behind the thermal guard, brief §6) | [ARCH] fuzzing (MVP §4 L294); targets and budget [PROPOSED] |
+| Fuzzing | libFuzzer targets in `native/nvidia-shim/fuzz/`: `fuzz_op_validate` (arbitrary `nvstx_op_t` + range arrays), `fuzz_export_envelope` (peer blobs), `fuzz_handle_table` (create/destroy/use sequences), `fuzz_token_bounds`; cargo-fuzz targets in `crates/nv-stx-nvidia/fuzz/` for op building and completion decoding. Proposed budget: 10 min per target per change, 8 h nightly, both off card on the ARM64 build box with the null backend (the dev card runs only real-backend checks inside `card-guard`, which is throttle-only with no run cap, D25, brief §6) | [ARCH] fuzzing (MVP §4 L294); targets and budget [PROPOSED] |
 | Concurrency | `loom` models of the Rust in-flight table, cancel/complete/fence/drop races and quarantine; TSan on the shim handle tables; real-card race tests of cancel against late completion | [ARCH] concurrency testing of cancellation and timeout paths (MVP §4 L294) |
 | Miri | `nv-stx-nvidia` unit tests run under Miri against a pure-Rust mock function table | [PROPOSED] |
 | Evidence limits | Null backend, Miri, loom and sanitizer runs prove contract logic only. Offline tests and static analysis cannot qualify device behaviour or performance; software simulation or a NIXL API call cannot establish RDMA performance or protected payload transfer; local tests may simulate the native transfer contract, but only real devices qualify DMA access, fencing and cancellation | [ARCH] (MVP §3 L240; §18 L1333; MKT §9 L440) |
@@ -953,6 +984,26 @@ explicit Rust panic policy and DMA-safe fail-stop contract" [ARCH] (MKT §9 L432
 | 15 | Ordinary sandboxed plugin workers never receive pointers, rkeys or foreign buffers; generic workers use `request_native_operation`; `map_window`, `submit_transfer` and `await_completion` exist only in qualified native profiles; RDMA-aware native bucket workers need hardware-qualified registration granularity, peer policy and cancellation | [ARCH] (CPD §4 L165; MKT §9 L440; §12 L605); worker FFI OD-FFI-10 |
 | 16 | NVIDIA/OEM inputs required before qualification: actual DOCA/cuObject/NIXL buffer paths and which plaintext offloads are supported; supported Arm64 libraries, licensing, device task limits, resource reservations and processor/memory/storage topology | [ARCH] (CONF §13.1 L487, L489; NVI §6 L179) |
 | 17 | Interface class for this seam: a versioned typed contract with a declared vendor C ABI/FFI boundary and tested capabilities, ownership, lifetime and failure semantics; payload-path types are `RegisteredBufferLease`/`TransferBroker`, DOCA/NIXL adapters and same-DPU IPC | [ARCH] (COV §1 L22; §2 L52) |
+
+### 3.22 Details fixed by the WP-M0-09 implementation (0.2)
+
+WP-M0-09 tasks 1-2 (PRs #50, #66, #74, #81, #104, #107, #124, #138) implemented the shim and the Rust crates against
+0.1, and the details below were fixed in code. Each row refines the section it names, and the code is the reference.
+Every row is [PROPOSED] for the M0 freeze unless it cites an operator decision.
+
+| # | Refines | Rule |
+|---|---|---|
+| S7 | §3.6, §3.12 | Struct sizes and member offsets are those the header fixes with `_Static_assert` (`native/nvidia-shim/include/nvstx_nvidia_shim.h`), including the explicit padding after `nvstx_api_v1_t.struct_size`. `crates/nv-stx-nvidia-sys/tests/layout.rs` compares the bindgen types with the C compiler's values (CT-FFI-01), and `schemas/ffi/nvstx-shim-abi.v1.layout.json` freezes them at task 7 |
+| S9 | §3.18 | `debug_snapshot` writes `debug-snapshot.v1` (`src/debug_snapshot.cpp`): a 32-byte header with magic `"NVDS"`, 48-byte entries and 528-byte engine blocks; addresses appear only in development mode. A buffer too small returns `NVSTX_E_LIMIT_EXCEEDED` and sets `*len` to the required size. The layout file freezes at task 7 |
+| S11 | §3.8, §3.10 | Work runs when the caller calls `poll` or `engine_fence`. An exception in an engine-scope call fail-stops that engine only: the call that met it returns `INTERNAL_EXCEPTION`, later `submit` calls return `NVSTX_E_INTERNAL` ("engine fail-stopped"), while `poll`, `cancel`, `fence` and `close` keep working, and queued tasks complete `NOT_STARTED`. Context-scope calls keep the context rule. A completion without `QUIESCED` (withheld, or a fence-synthesized `FENCE_UNPROVEN`) leaves its regions pinned, so `region_deregister` returns `BUSY` until the process restarts. `dev_enumerate` with an empty allowlist discovers nothing |
+| S12 | §3.2 step 3 | The loader refuses an artifact that is group- or world-writable (`fstat` of the opened fd), because a writer could change the file between the re-hash and `dlopen`. A sealed `memfd` copy (`F_SEAL_WRITE`, `SHRINK`, `GROW`) that is then `dlopen`ed is a further proposal, not implemented |
+| S16 | §3.14, §3.15 | `RegistrableMemory` is declared in the allowlisted `ffi` module (an `unsafe trait` is unsafe code). `OwnedBuffer`, a page-aligned buffer with `MADV_DONTFORK` (best effort), is the in-crate memory for tests and tooling; production memory stays CP-015 `native_mem`. One registration per byte per context: an overlapping registration is refused. `Region::read` and `write` take `&mut self` and return `Busy` while any task pins the region. `NativeError` has `OutOfBounds`, `Busy`, `InvalidOp` and `ProtocolViolation`; an unknown or repeated completion is a `ProtocolViolation`, never a release. `NativeContext::create` returns `Self`, with an internal `Arc` shared by devices, regions and engines, so a quarantined region keeps the context alive. The lifecycle (`crate::lifecycle`) is generic over `SyncFamily`, so `loom` models check the production functions; `loom` is a dev-dependency only (SEAM-01) |
+| S17 | §3.12 | `nvstx_engine_caps_t.directions` bits follow the §3.12 order: `NVSTX_DIR_ENCODE` = bit 0, then DECODE, ENCRYPT, DECRYPT, COMPRESS, DECOMPRESS, READ, WRITE, PULL, up to `NVSTX_DIR_PUSH` = bit 9 (`#define` constants in the header). While the shim can discover an engine but not run it, the engine is `NOT_IMPLEMENTED`, with the observed directions, algorithms and limits filled in; `PRESENT` waits for the shim's implementation. On DOCA 3.5.0098, `doca_dev.h` has no firmware, PSID, part-number or link-layer query, so those fields are empty or `UNKNOWN`. `max_outstanding` stays 0 (unavailable) until an engine is opened, because its DOCA queries take a context |
+| S18 | §3.12 | A device name or PCI address longer than its `nvstx_dev_info_t` field is skipped and logged, never truncated. A failed vendor enumeration makes `dev_enumerate` return `NVSTX_E_DEVICE_ERROR`, never an empty success |
+| S20 | §3.12 | The effective state joins the observation with the qualification manifest and the admission policy: `usable` only if observed `PRESENT`, qualified and admitted. In production a present but unqualified engine is `present_unqualified` and the null backend's is `simulated`, never `usable`. In development an admitted engine in either state is `usable_development_only` with the label `simulated` or `present_unqualified`. A not-admitted present or simulated engine is `disabled`. `NOT_IMPLEMENTED`, `ABSENT`, `PROBE_FAILED` and an unknown support value map to `not_implemented`, `unsupported` and `probe_failed`. `crates/nv-stx-nvidia/src/report.rs` `effective()` is the reference |
+| S21 | §3.12 | The report's wire form is JSON, schema id `nv-stx.ffi.capability-report/1`, `schemas/ffi/capability-report.v1.schema.json` (strict, `additionalProperties: false`); names are snake_case; `fw_version`, `psid`, `part_number` and `pci_bdf` are absent when unavailable; `claim_class` is `runtime_observed` |
+| S22 | §3.12 | An unreadable or malformed `/proc/sys/kernel/random/boot_id` fails the report; it is never filled with zeros. `observed_wall_clock_advisory` is supplied by the caller and `None` by default (SEAM-06 owns time) |
+| S24 | §3.17, §3.19 | The shim's internal backend interface is asynchronous (#147): `submit` hands one validated task to the device, and `progress` returns the tasks it has finished. Each runs with that engine's lock held, from the queue run at `poll` or `engine_fence`. A submitted task stays in the engine's in-device list, holding its region references, until the backend reports it (INV-FFI-06); the shim never waits on or times out a device task (INV-FFI-19). The null backend finishes each task at once and in submit order |
 
 ## 4 Invariants
 
@@ -997,7 +1048,7 @@ explicit Rust panic policy and DMA-safe fail-stop contract" [ARCH] (MKT §9 L432
 
 | Aspect | Rule | Tag |
 |---|---|---|
-| ABI version | `NVSTX_SHIM_ABI_MAJOR.MINOR` starting at 1.0; independent of `SEAM_VERSION` (document version, 0.1). Load-time compatibility is decided by ABI major/minor, `required_flags` and `vendor_pins_digest`; the build's `seam_version` is diagnostic only (§3.2 step 4) | [PROPOSED]; diagnostic seam version: M0 §11 F50, applied by operator decision, 31 October 2026 (D22) |
+| ABI version | `NVSTX_SHIM_ABI_MAJOR.MINOR` starting at 1.0; independent of `SEAM_VERSION` (document version, 0.2). Load-time compatibility is decided by ABI major/minor, `required_flags` and `vendor_pins_digest`; the build's `seam_version` is diagnostic only (§3.2 step 4) | [PROPOSED]; diagnostic seam version: M0 §11 F50, applied by operator decision, 31 October 2026 (D22) |
 | Minor bump | Additive only: new function-table members appended, new optional struct fields appended (struct size grows), new status codes, new op/engine kinds, new optional flags. Old Rust callers keep working; new Rust callers request `min_abi_minor` and treat absent members as unsupported | [PROPOSED] |
 | Major bump | Any removal, reordering, size shrink or semantic change of an existing member/field/status. A major bump ships a new soname (`libnvstx_nvidia_shim.so.2`), a new entry contract and new golden layout; both majors may be packaged during a transition | [PROPOSED] |
 | Required behaviour | Expressed only through `required_flags`; a callee that does not understand a bit rejects | [ARCH] reject unknown required capabilities (MVP §4 L333) |
@@ -1057,9 +1108,9 @@ restart the shim is reloaded and capability discovery re-runs; all registrations
 | Item | Value | Tag |
 |---|---|---|
 | Empty core cost | Zero: no shim, no vendor library, no device context, no pinned memory, no hugepages | [ARCH] (MVP §3 L189) |
-| cuObject server per-call limit | 1 GiB per GET/PUT library call; ten scatter/gather entries per operation (server 2.0.0) | [ARCH] (MVP §2 L66) — integration constraints, not object limits |
-| cuObject server memory | Recommended minimum 16 GB RAM (server 2.0.0); must fit the whole-stack budget on a 32 GB B3220 alongside TiKV/PD and the card baseline (≈2.0 GB idle) | [ARCH] (MVP §2 L66; §3 L234); card facts brief §6 |
-| cuObject client registration | 4 GiB minus 64 KiB (client side, reported for segmentation) | [ARCH] (MVP §2 L68) |
+| cuObject server per-call limit | 1 GiB per GET/PUT library call; ten scatter/gather entries per operation (server 2.0.0). Vendor documentation states the same: "Maximum operation size: 1 GiB per handleGetObject() or handlePutObject() call" and "Maximum scatter-gather entries: 10 entries per operation" (NVIDIA cuObject Server Release Notes v2.0.0, "Known limitations", read 1 November 2026). The same notes say "Binaries compiled with older versions are not expected to work with this version", so a server-version change is a new vendor-pins profile (§5) | [ARCH] (MVP §2 L66) — integration constraints, not object limits; vendor citation added |
+| cuObject server memory | Recommended minimum 16 GB RAM (server 2.0.0; Release Notes v2.0.0: "Minimum 16 GB system RAM recommended"); must fit the whole-stack budget on a 32 GB B3220 alongside TiKV/PD and the card baseline (≈2.0 GB idle) | [ARCH] (MVP §2 L66; §3 L234); card facts brief §6 |
+| cuObject client registration | 4 GiB minus 64 KiB (client side, reported for segmentation; cuObjClient API Specification v1.3.1: `cuMemObjGetDescriptor` maximum "4 GiB - 64 KiB", reduced from 4 GiB in client v1.2.0; not rechecked) | [ARCH] (MVP §2 L68) |
 | Registration frequency | Reusable registered pools; no allocation or registration per object | [ARCH] (MVP §18 L1229) |
 | Rekey cost | Measured per engine in M0; drives window size and reuse policy (SEAM-09) | [PROPOSED] |
 | Shim call overhead | Target p99 ≤ 2 µs per `submit` or `poll` call excluding vendor time, on Cortex-A78AE, to be measured in M0 | [PROPOSED] engineering target, not a measurement |
@@ -1073,12 +1124,13 @@ restart the shim is reloaded and capability discovery re-runs; all registrations
 ## 9 Stage applicability
 
 Stage definitions follow MVP §21 L1556-L1584 and PDE §7 L139-L154. "fsp01" is the single BF3 B3220 development card
-(DOCA 3.0.0058, firmware 32.45.1020, Ubuntu 22.04.5, kernel 5.15.0-1065-bluefield, 16 × A78AE, 32 GB, no hugepages,
-memlock ≈4 GB, p0/p1 cabled port-to-port, data disk host-exported over NVMe-oF, no gdb/lldb on card, clock not
-synchronized, idles at 84-91 °C so hardware runs stay short behind a thermal guard, no BFB or firmware change without
-the operator's go) (brief §6). The card stays on DOCA 3.0.0058 with no BFB change for M0 and the DEV stages
-(operator decision, 31 October 2026 (D11)). Untagged cells are this seam's [PROPOSED] stage assignments; tagged cells cite the
-architecture.
+(DOCA 3.5.0098, BSP 4.16.0, firmware 32.50.1002, Ubuntu 24.04.4, kernel 6.8.0-1030-bluefield, glibc 2.39, 4 KiB
+pages, 16 × A78AE, 32 GB, no hugepages, memlock ≈4 GB, p0/p1 cabled port-to-port, data disk host-exported over
+NVMe-oF, no gdb/lldb on card, clock not synchronized, no BFB or firmware change outside the gated upgrade runbook)
+(brief §6; operator decision, 1 November 2026 (D26), superseding D11's 3.0.0058 pin). Every card run is inside
+`card-guard`: thermal control is throttle-only, with no run-length cap and a heartbeat timeout covering the whole run
+(operator decision, 1 November 2026 (D25), superseding D2 and D3). Untagged cells are this seam's [PROPOSED] stage
+assignments; tagged cells cite the architecture.
 
 What a single fsp01 card can and cannot prove for this seam (applies to every row):
 
@@ -1088,13 +1140,13 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | No BF4 | No BF4 row, no BF4 compression query, no BF4 production qualification; BF3 results never stand in for BF4 [ARCH] (MVP §10 L686; NVI §2 L101) |
 | Data disk is the host's NVMe exported to the card over NVMe-oF/RDMA (`nvme1`, traddr 192.168.98.1) | Fails "a BlueField must actually own or access the disks without a host storage service" [ARCH] (MVP §1 L48), so no end-to-end PUT/GET through the shim on fsp01 counts toward the M0 disk stop/go criterion (MVP §21 L1582) or the M1 combined BF3 profile; every such record is labelled development-only. The same SF↔host link and RDMA stack carry that disk traffic, so NIC/RDMA counters on fsp01 mix NVMe-oF bytes with nv-stx bytes |
 | SF `enp3s0f0s0` ↔ host `enp1s0f0np0` (192.168.98.0/24) is a host-to-own-card link | A client on the fsp01 host is not a fabric client and not a supported cuObject client system; results are labelled "host-attached, unqualified client" |
-| DOCA 3.0.0058, while the architecture cites DOCA 3.4/3.5 documentation | Capability evidence is for 3.0.0058 only; nothing is inferred for 3.4/3.5 or BF4. 3.0.0058 is the development pin for M0 and the DEV stages (operator decision, 31 October 2026 (D11)); the production release stays open (OD-FFI-04) |
+| DOCA 3.5.0098 on the card (0.2: operator decision, 1 November 2026 (D26), superseding D11's 3.0.0058), while the architecture cites DOCA 3.4/3.5 documentation | Capability evidence is for 3.5.0098 only; nothing is inferred for another release or BF4, and evidence taken on 3.0.0058 stays labelled with that release. 3.5.0098 is the development pin for M0 and the DEV stages; the production release stays open (OD-FFI-04) |
 | Pre-existing card software (kubelet + doca-telemetry-service pod, OVS, DMS, XLIO/VMA, ≈2.0 GB idle) | Counted in the whole-stack fit, never disabled to make the shim fit [ARCH] (MVP §3 L214) |
-| No gdb/lldb on card, clock not synchronized, thermal guard | Shim source debugging needs the on-demand debugger artifact; capability reports carry only monotonic time; on-card runs are short and fuzz/sanitizer budgets run off card |
+| No gdb/lldb on card, clock not synchronized, `card-guard` | Shim source debugging needs the on-demand debugger artifact; capability reports carry only monotonic time; on-card runs go through `card-guard` (throttle-only, no run cap, D25), and fuzz/sanitizer budgets run off card |
 
 | Stage | Frozen / built | What fsp01 (one BF3) can prove | Needs more hardware or vendor input |
 |---|---|---|---|
-| **M0** | Freeze ABI v1.0 header, handle encoding, status table, struct/`required_flags` convention, completion `QUIESCED` contract, ownership state machines, export envelope v1, capability report schema v1, vendor-pins schema, loading model, `SAFETY` and lint rules, build-flag labelling [ARCH: M0 freezes the native ABI (MVP §21 L1566); provider ABI versioned from the first prototype (MVP §21 L1584); pin native ABI/loading policy (MVP §23 L1690)]. The capability report and vendor-pins schemas are this seam's part of the API-B02 qualification evidence format [ARCH] (COV §2 L34: M0 evidence format). Build the shim skeleton with null backend and real DOCA EC/decompress/AES-GCM/DMA, cuObject server and NIXL probes; `nv-stx-nvidia-sys` bindings; a capability-probe example in `crates/nv-stx-nvidia/examples/` (test tooling, not a product binary). Produce the BF3 native-dependency BOM row [ARCH] BOM (MVP §21 L1566). At the freeze commit that sets this document to 1.0, `NVSTX_SHIM_SEAM_VERSION` becomes "1.0", the shim is rebuilt, CT-FFI-01 reruns, and the M0 real-card tests (WP-M0-09) rerun on the shim stamped 1.0 (M0 §11 F50, applied by operator decision, 31 October 2026 (D22)) | Device enumeration of `mlx5_0..mlx5_3`; capability report for DOCA 3.0.0058; EC encode/decode known-answer tests on device; LZ4 decompression vs CPU reference (prior `doca_bench` LZ4 naming quirks recorded) and a DEFLATE probe on 3.0.0058; BF3 hardware compression reported unsupported; AES-GCM status probe (OD-FFI-05); cuObject server 2.0 loads on Arm with a GPU-less verbs test client on the fsp01 host (prior lab evidence, re-run through the shim, labelled host-attached and unqualified); NIXL ARM64 build with UCX over the p0↔p1 port-to-port link, labelled same-card loopback (whether that path leaves the card is itself qualify in M0); exception/panic injection and fail-stop on real vendor calls; per-engine `fence_proof` investigation; registered pools under the 4 GB memlock limit; this seam's share of the BF3 whole-stack pinned-buffer/accelerator budget [ARCH] (MVP §21 L1570) | BF4 card and its SKU/BSP/DOCA row: M0 delivers the stack on selected BF3 *and* BF4 SKUs [ARCH] (MVP §21 L1570); a supported cuObject/DOCA package — failure to obtain one forces an architecture revision [ARCH] (MVP §21 L1582); local disks the card owns or accesses without a host storage service (not fsp01's NVMe-oF disk) [ARCH] (MVP §1 L48; §21 L1582); second card for remote RDMA [ARCH] (MVP §21 L1570; PDE §2 L42); a supported cuObject client system (client 1.3.1 is Grace-only ARM64) [ARCH] (NVI §2 L95); production DOCA release choice (OD-FFI-04, still open; DOCA 3.0.0058 is the development pin, operator decision, 31 October 2026 (D11)); vendor answers on AES-GCM status, fence guarantees, task limits, licensing/redistribution and buffer paths [ARCH] (NVI §6 L179; CONF §13.1 L487, L489), with the operator as the NVIDIA contact for AES-GCM status, fence guarantees, cuObject server packages and licensing terms (operator decision, 31 October 2026 (D11)) |
+| **M0** | Freeze ABI v1.0 header, handle encoding, status table, struct/`required_flags` convention, completion `QUIESCED` contract, ownership state machines, export envelope v1, capability report schema v1, vendor-pins schema, loading model, `SAFETY` and lint rules, build-flag labelling [ARCH: M0 freezes the native ABI (MVP §21 L1566); provider ABI versioned from the first prototype (MVP §21 L1584); pin native ABI/loading policy (MVP §23 L1690)]. The capability report and vendor-pins schemas are this seam's part of the API-B02 qualification evidence format [ARCH] (COV §2 L34: M0 evidence format). Build the shim skeleton with null backend and real DOCA EC/decompress/AES-GCM/DMA, cuObject server and NIXL probes; `nv-stx-nvidia-sys` bindings; a capability-probe example in `crates/nv-stx-nvidia/examples/` (test tooling, not a product binary). Produce the BF3 native-dependency BOM row [ARCH] BOM (MVP §21 L1566). At the freeze commit that sets this document to 1.0, `NVSTX_SHIM_SEAM_VERSION` becomes "1.0", the shim is rebuilt, CT-FFI-01 reruns, and the M0 real-card tests (WP-M0-09) rerun on the shim stamped 1.0 (M0 §11 F50, applied by operator decision, 31 October 2026 (D22)) | Device enumeration of `mlx5_0..mlx5_3`; capability report for the pinned DOCA release (3.5.0098, D26); EC encode/decode known-answer tests on device; LZ4 decompression vs CPU reference (prior `doca_bench` LZ4 naming quirks recorded) and a DEFLATE probe on the pinned release; BF3 hardware compression reported unsupported; AES-GCM status probe (OD-FFI-05); cuObject server 2.0 loads on Arm with a GPU-less verbs test client on the fsp01 host (prior lab evidence, re-run through the shim, labelled host-attached and unqualified); NIXL ARM64 build with UCX over the p0↔p1 port-to-port link, labelled same-card loopback (whether that path leaves the card is itself qualify in M0); exception/panic injection and fail-stop on real vendor calls; per-engine `fence_proof` investigation; registered pools under the 4 GB memlock limit; this seam's share of the BF3 whole-stack pinned-buffer/accelerator budget [ARCH] (MVP §21 L1570) | BF4 card and its SKU/BSP/DOCA row: M0 delivers the stack on selected BF3 *and* BF4 SKUs [ARCH] (MVP §21 L1570); a supported cuObject/DOCA package — failure to obtain one forces an architecture revision [ARCH] (MVP §21 L1582); local disks the card owns or accesses without a host storage service (not fsp01's NVMe-oF disk) [ARCH] (MVP §1 L48; §21 L1582); second card for remote RDMA [ARCH] (MVP §21 L1570; PDE §2 L42); a supported cuObject client system (client 1.3.1 is Grace-only ARM64) [ARCH] (NVI §2 L95); production DOCA release choice (OD-FFI-04, still open; DOCA 3.5.0098 is the development pin, operator decision, 1 November 2026 (D26), superseding D11); vendor answers on AES-GCM status, fence guarantees, task limits, licensing/redistribution and buffer paths [ARCH] (NVI §6 L179; CONF §13.1 L487, L489), with the operator as the NVIDIA contact for AES-GCM status, fence guarantees, cuObject server packages and licensing terms (operator decision, 31 October 2026 (D11)) |
 | **DEV-0** | No shim in the zero-plugin core [ARCH] (MVP §3 L183, L189). The first raw provider slices are CP-014/019/021/013/018/023 [ARCH] (PDE §7 L145); CP-015 is not among them, so they run without the shim [PROPOSED]. Off-card CI produces the shim `.so` with sanitizer, symbol and glibc checks | `nv-stx-agent` and an idle `nv-stx-storage` have no shim or `libdoca*` in `/proc/<pid>/maps`; raw S3 path and restart recovery work without the shim (development evidence only: the XFS pool is on the host-exported NVMe-oF disk) | A card-owned data disk before any of this counts as qualification evidence |
 | **DEV-1** | Shim artifact packaged as a declared native dependency and deployed unsigned under local development mode through the console channel [ARCH] (PDE §7 L146; ADMIN §9.5 L344); capability report projected to node `/accelerators` and shown by `nv-stxctl`; debug snapshot exposed through `pdk-mcp`; fault-injection build usable in PDK fault scenarios | Unsigned deploy accepted only in development mode and rejected outside it; digest/ABI checks still enforced; native fault scenarios through the PDK; SSH/OS restart after an injected abort, with the outage and the quarantine/cleanup state reported rather than hidden [ARCH] (PDE §5 L115, L119) | On-demand native debugger artifact for the card (no gdb/lldb installed) — owned by SEAM-19/PDE, needed for shim source debugging [ARCH] (PDE §5 L111, L117) |
 | **DEV-2** | CP-007/CP-008 reference plugins do not use the shim | Ordinary plugin worker processes have no shim mappings; `nv-stx-plugin pack` rejects a C/C++ worker package; paired C/C++ worker rejection vs Rust worker admission [ARCH] (MVP §18 L1362) | — |
@@ -1113,13 +1165,13 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | CT-FFI-03 | Unknown status value from a mock table becomes `ShimStatus::Unknown` and an error | unit |
 | CT-FFI-04 | Every table entry, with fault injection, throws `runtime_error`/`bad_alloc`/non-std types: bounded status returned, no crash; repeated on the real backend | unit (null backend) + real-card |
 | CT-FFI-05 | Static check: header declares no Rust-callable callback types; `nv-stx-nvidia-sys` imports only `extern "C"` (no `"C-unwind"`) | unit |
-| CT-FFI-06 | Stale, double-destroy, wrong-kind and forged handles return the right status; no sanitizer report | unit (ASan/UBSan) |
+| CT-FFI-06 | Stale, double-destroy, wrong-kind, null and forged handles return the §3.4 validation-order status; no sanitizer report. Generations seeded near 2^32 (`0xFFFFFFFD`, `0xFFFFFFFE`): the last handle works, the slot then retires, the old handle returns `STALE_HANDLE`, and the table's free capacity drops by one (F48) | unit (ASan/UBSan) |
 | CT-FFI-07 | Fuzzed ops and ranges: overflow, out-of-range, zero length, count above limits, misaligned addresses all rejected before vendor calls | unit (fuzz) |
 | CT-FFI-08 | Deregister/destroy with work in flight returns `BUSY`; `Drop` of a busy region quarantines and never unmaps (checked by mapping still present) | unit + real-card |
 | CT-FFI-09 | Exactly-once completion under cancel/complete/fence races (loom model + real DOCA engine); success only with status 0, `QUIESCED`, matching `bytes_out` | unit (loom) + real-card |
 | CT-FFI-10 | Injected fatal error: engine fenced; with `fence_proof=none` memory quarantined, provider not ready, quarantined bytes reported | real-card |
 | CT-FFI-11 | Empty core and idle storage: no shim or vendor libraries in `/proc/<pid>/maps`, no device contexts, no pinned memory; `cargo tree` shows no `nv-stx-nvidia-sys` in agent/console/verifier/ctl/plugin/pdk-mcp/ordinary-worker builds | real-card + unit |
-| CT-FFI-12 | Capability report on fsp01: BF3 compress `ABSENT`; LZ4 decompress `PRESENT`; DEFLATE decompress reported as observed on DOCA 3.0.0058 (not assumed); unexposed fields empty (not guessed); `limit_source` marks pinned limits; `claim_class=runtime_observed` (`ClaimClass::RuntimeObserved`); null backend `SIMULATED` never `Usable` in production mode; report labelled BF3 development | real-card |
+| CT-FFI-12 | Capability report on fsp01: BF3 compress `ABSENT`; LZ4 decompress `PRESENT`; DEFLATE decompress reported as observed on the pinned DOCA release (3.5.0098, D26; not assumed); unexposed fields empty (not guessed); `limit_source` marks pinned limits; `claim_class=runtime_observed` (`ClaimClass::RuntimeObserved`); null backend `SIMULATED` never `Usable` in production mode; report labelled BF3 development | real-card |
 | CT-FFI-13 | Build fails when a vendor header digest differs from `vendor-pins.toml`; runtime vendor version mismatch yields `present_unqualified` | unit + real-card |
 | CT-FFI-14 | Lint: every `unsafe` block in the FFI crates has `SAFETY:` with the four clauses; clippy `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block` deny | unit |
 | CT-FFI-15 | Shim test suite under ASan+UBSan and TSan with the null backend | unit |
@@ -1150,7 +1202,7 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | Seam | Relationship | Shared types/rules |
 |---|---|---|
 | SEAM-01 workspace-crates (WS) | Places `nv-stx-nvidia-sys`/`nv-stx-nvidia` in the DAG; owns `unsafe` allowlist, toolchain, panic strategy (`unwind`, OD-WS-07), target triple, provider directory names; its `-sys` build model is aligned through OD-WS-18; SEAM-01 must also list the CP-015 `native_mem` unsafe module (§3.15) | INV-FFI-11, INV-FFI-13 (dependency bans) |
-| SEAM-02 domain-model (DM) | `NodeId` and `ClaimClass` (declared in `nv-stx-types`, §3.7 there) in capability reports; namespace identity never enters the shim (only opaque `OwnerTag`) | `NodeId`, `ClaimClass` |
+| SEAM-02 domain-model (DM) | `NodeId` and `ClaimClass` (declared in `nv-stx-types`, §3.7 there) in capability reports; namespace identity never enters the shim (only opaque `OwnerTag`). 0.2 request (S23): `ClaimClass` has no wire-name helper or serde impl in `nv-stx-types`, so `nv-stx-nvidia`'s report writes `runtime_observed` itself; SEAM-02 is asked for a shared one | `NodeId`, `ClaimClass` |
 | SEAM-04 persistence-format (PF) | Codec and EC matrix identity recorded per record; the shim decodes the kinds the active profile lists and returns `UNSUPPORTED` for others; canonical AAD (§3.11 there) must fit `max_aad_len` | `Codec`, `EcMatrix` ids, AAD length |
 | SEAM-06 locking-fencing (LK) | Owns time policy; capability reports carry only an advisory wall clock (the dev card clock is unsynchronized) | `observed_wall_clock_advisory` |
 | SEAM-07 s3-api (S3) | CP-021 parses `x-amz-rdma-token`/`x-amz-rdma-reply`; the token bytes reach the shim's cuObject ops unchanged and bounded | `max_token_len` |
@@ -1178,7 +1230,7 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | OD-FFI-01 | How is the shim linked and loaded? | (a) separate `.so` lazily loaded by Rust from the admitted artifact; (b) static shim linked into lb/storage, vendor libs `dlopen`ed by the shim; (c) static shim with vendor libs as `DT_NEEDED` | (a): keeps lb/storage startable without NVIDIA libraries for DEV-0 raw storage and the core package DOCA-free; one verified entry symbol; C++ vendor APIs (cuObject, NIXL) cannot be practically `dlsym`ed as in (b) | M0 ABI freeze |
 | OD-FFI-02 | Handle representation | generational `u64` values vs opaque struct pointers | Generational values (stale-handle detection instead of UB) | M0 |
 | OD-FFI-03 | Completion delivery | poll (+ optional event fd) vs native-to-Rust callbacks | Poll only in ABI v1; no Rust callbacks | M0 |
-| OD-FFI-04 | Which DOCA release is pinned? The dev card runs DOCA 3.0.0058; the architecture cites DOCA 3.4/3.5 documentation | stay on 3.0.0058 for development; upgrade BFB; pick per-profile | Develop on 3.0.0058 now (no BFB change without operator go, brief §6); choose the production DOCA release with the BF4 BOM in M0 and re-run CT suite on any change. Development pin decided 31 October 2026 (operator decision D11): DOCA 3.0.0058 for M0 and the DEV stages, no BFB change; the production release is still chosen with the BF4 BOM (M0 hardware item H1; no BF4 yet, operator decision D8) | M0 |
+| OD-FFI-04 | Which DOCA release is pinned? The dev card runs DOCA 3.5.0098 (D26); the architecture cites DOCA 3.4/3.5 documentation | stay on the development pin; upgrade BFB; pick per-profile | Develop on the development pin; choose the production DOCA release with the BF4 BOM in M0 and re-run the CT suite on any change. Development pin: DOCA 3.5.0098, BSP 4.16.0 (operator decision, 1 November 2026 (D26), superseding D11's 3.0.0058 with no BFB change; upgrades only through the gated runbook); the production release is still chosen with the BF4 BOM (M0 hardware item H1; no BF4 yet, operator decision D8) | M0 |
 | OD-FFI-05 | DOCA AES-GCM GA vs alpha discrepancy (MVP §2 L72; §10 L696; NVI §2 L99; CHECK L208) | trust library table; trust guide; ask NVIDIA | Advertise DOCA AES-GCM as `present_unqualified`; CP-011 uses a qualified Arm software implementation by default until NVIDIA support is confirmed for the pinned release | M0 (vendor answer), before M1 encryption release |
 | OD-FFI-06 | Which process links the cuObject server library, and does `nv-stx-lb` need any cuObject call for control/completion? | worker only; LB and worker | Worker (`nv-stx-storage`) only; LB forwards the token bytes opaquely and performs HTTP completion. Revisit if M0 shows the gateway flow needs a library call on the LB | M0 |
 | OD-FFI-07 | Shim build system | CMake; Meson; `cc` crate from build.rs | CMake for the `.so`; `cc` only for the layout probe; pinned `bindgen` output checked in | M0 |
@@ -1189,7 +1241,7 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | OD-FFI-12 | Does `nv-stx-kms` use DOCA AES-GCM/SHA/PKA through the shim? | never; optional profile at M2+ | Not in M1; optional qualified profile later; Arm software crypto remains the qualified default (MVP §10 L696). PKA is classical only and gives no ML-KEM/ML-DSA (MVP §10 L691; NVI §2 L99), so it is never on the PQ path | M2 (with SEAM-22) |
 | OD-FFI-13 | Is device evidence (SPDM) ever collected through the shim? | via shim; via BMC/Redfish path owned by ID/NVP | Not through the shim; ID/NVP own the BMC collection path (MVP §3 L272) | M0 (with SEAM-13) |
 | OD-FFI-14 | Literal "DOCA, cuStorage, NIXL and RDMA exclusively" requirement and supporting-protocol exceptions (MVP §22 L1593; §23 L1682) | (a) record named supporting-protocol exceptions; (b) force every path, including control and metadata, through DOCA/NIXL/RDMA | **Closed 31 October 2026 (architecture-owner ruling, operator decision D13)**: (a). "cuStorage" means cuObject; supporting protocols (ordinary TCP/TLS for control and management traffic) are allowed beside DOCA, cuObject, NIXL and RDMA; the recorded exceptions (HTTPS/TLS control, TCP to TiKV/PD, Linux XFS I/O, Unix-domain local IPC, Arm CPU codecs/crypto where the device lacks the capability) are those supporting protocols. Interpretation, MVP text unchanged (MVP §22 L1593; §23 L1682); the same ruling closes SEAM-09 OD-TR-10. Recommended default as drafted: (a). Record as exceptions: HTTPS/TLS control, TCP to TiKV/PD, Linux XFS I/O, Unix-domain local IPC, Arm CPU codecs/crypto where the device lacks the capability; cuStorage resolved as cuObject (MVP §2 L62) | M0; closed 31 October 2026 (D13) |
-| OD-FFI-15 | Which LZ4 framing does DOCA decompression accept, and does CP-010's Arm compressor emit it? | block; frame; both | Qualify on DOCA 3.0.0058 and the BF4 release; CP-010 emits only the accepted framing; PF records it in the codec tag | M0 |
+| OD-FFI-15 | Which LZ4 framing does DOCA decompression accept, and does CP-010's Arm compressor emit it? | block; frame; both | Qualify on the pinned development release (DOCA 3.5.0098, D26) and the BF4 release; CP-010 emits only the accepted framing; PF records it in the codec tag | M0 |
 | OD-FFI-16 | Which engines can prove quiescence after `STOP` (`fence_proof`)? | per vendor documentation | Treat every engine as `none` until vendor documentation or qualified tests justify more; production `QUIESCED` on synthesized completions only with `vendor-documented` | M0 → M2 |
 | OD-FFI-17 | Who owns the `NativeContext` and device contexts? CPD §4 L155 gives CP-015 "selected device contexts" and MVP §10 L617 says CP-015 supplies hardware operations for selected transforms, while CPD §4 L152 has CP-012 "implement the qualified DOCA encoder/decoder" and SEAM-01 lets CP-010/011/012 depend on `nv-stx-nvidia` | (a) CP-015 owns context and devices and lends typed engines to CP-010/011/012; (b) each provider opens its own context; (c) CP-010/011/012 call CP-015 for every op | (a): one owner of device contexts per process as the architecture assigns, no per-chunk RPC (CPD §4 L165), crate edges unchanged | M0 (with SEAM-09, SEAM-16, SEAM-01) |
 | OD-FFI-18 | An earlier SEAM-01 draft described `nv-stx-nvidia-sys` as compiling the shim behind feature `native` with `links = "nv_stx_shim"`, an `NV_STX_NVIDIA_SDK` path and DOCA headers on the Rust builders; this seam builds the shim separately with CMake and loads it at runtime from an admitted artifact | (a) SEAM-10 model: `-sys` contains checked-in bindings, loader and layout probe only; DOCA/cuObject/NIXL headers needed only by the CMake shim build; (b) SEAM-01 model: link-time binding from `build.rs` | **Decided (a): adopted by SEAM-01 OD-WS-18 (SEAM-01 §3.2 crate table and §3.9 feature rule).** (a), because DEV-0 storage must start without NVIDIA libraries and the core package carries no DOCA runtime (MVP §3 L183); SEAM-01 updates its feature table and builder note in the same change | M0 ABI freeze (with SEAM-01) |
@@ -1287,7 +1339,9 @@ are rerun on every contract change [ARCH] (MVP §18 L1270; PDE §7 L148).
 | Provider ABI versioned from first prototype | MVP §21 L1584 |
 | cuObject mapping and exclusivity exceptions resolved in M0 | MVP §22 L1593 |
 | "cuStorage" means cuObject; supporting TCP/TLS control and management protocols allowed beside DOCA, cuObject, NIXL and RDMA (OD-FFI-14 closed; interpretation, MVP text unchanged) | Operator decision, 31 October 2026 (D13); MVP §22 L1593; §23 L1682 |
-| DOCA 3.0.0058 development pin for M0 and the DEV stages, no BFB change; operator is the NVIDIA contact (OD-FFI-04 stays open for production) | Operator decision, 31 October 2026 (D11) |
+| DOCA 3.0.0058 development pin for M0 and the DEV stages, no BFB change; operator is the NVIDIA contact (OD-FFI-04 stays open for production) | Operator decision, 31 October 2026 (D11); the pin is superseded by D26, the contact role stands |
+| DOCA 3.5.0098 / BSP 4.16.0 / firmware 32.50.1002 development pin after the gated BFB upgrade; 4 KiB pages measured | Operator decision, 1 November 2026 (D26); measurement in `evidence/runs/bf3-upgrade-20261101-up1/README.md` (#30) |
+| Throttle-only thermal control, no run cap, `card-guard` heartbeat for every card run | Operator decision, 1 November 2026 (D25), superseding D2 and D3 |
 | Seam-version stamp rebuilt with every Version change; `build_info.seam_version` diagnostic only | M0 §11 F50; operator decision, 31 October 2026 (D22) |
 | Pin native ABI/loading policy | MVP §23 L1690 |
 | Native failure conventions made explicit after review | MVP §23 L1696; CHECK L29, L88 |
@@ -1371,6 +1425,8 @@ are rerun on every contract change [ARCH] (MVP §18 L1270; PDE §7 L148).
 | Compatibility matrix dimensions; GPU transfer vs CUDA kernels | FUTURE-AI-DATA-CENTER-PLAN §10 L153 |
 | Anchor checks are not combination qualification; cuObject, DOCA, UCX anchors | CHECK L37, L202-L213 |
 | Dev card versions and lab facts | brief §6 (verified 31 October 2026) |
+| Handle generation retirement, FIFO free lists, CT-FFI-06 boundary seeds | M0 §11 F48 (applied by operator decision, 31 October 2026 (D22)); rule [PROPOSED] |
+| cuObject server and client limits, ABI note, DOCA Compress BF3 algorithms (vendor confirmation of the [ARCH] rows) | NVIDIA cuObject Server Release Notes v2.0.0; cuObjClient API Specification v1.3.1; DOCA Compress guide v3.0.0 and v3.5.0 (read 1 November 2026; `PLANS/implementation/notes/WP-M0-09-vendor-facts.md` C-1..C-3, C-7, D-7, L-7) |
 
 ## Changelog
 
@@ -1381,3 +1437,4 @@ are rerun on every contract change [ARCH] (MVP §18 L1270; PDE §7 L148).
 | 0.1 | 31 October 2026 | Cross-seam audit fixes: OD-FFI-18 marked decided (a) through SEAM-01 OD-WS-18 and the stale SEAM-01 conflict text removed from §3.13 and §11; §11 records that SEAM-01's unsafe allowlist must add the CP-015 `native_mem` module; layout golden renamed `schemas/ffi/nvstx-shim-abi.v1.layout.json` (SEAM-01 §3.18 naming); header lists `schemas/errors/ffi.v1.toml` (SEAM-20 §3.4, domain `0x0A`) |
 | 0.1 | 31 October 2026 | Cross-seam reconciliation: `CapabilityReport.claim_class` and CT-FFI-12 use SEAM-02 `ClaimClass::RuntimeObserved` (wire `runtime_observed`, semantics SEAM-13 §3.7) instead of the non-existent `RuntimeObservation`; §8 dev-card registered-memory row drops its own 256 MiB-per-service figure and cites the SEAM-09 §8 budget (combined target ≤ 320 MiB, hard cap 512 MiB across nv-stx-lb and nv-stx-storage; split sized by SEAM-21/SEAM-19); §3.6 `DEVELOPMENT_MODE` flag retagged ([ARCH] deep captures may include memory, PDE §5 L123; local-mode derivation [PROPOSED] by analogy with ADMIN §9.5 L344); §11 SEAM-02/SEAM-09/SEAM-13 rows name `ClaimClass` and the SEAM-09 §8 budget; `nv-stx-console`/`nv-stx-verifier` labelled "[PROPOSED] decision, named by product owner 31 Oct 2026" (INV, OD and CT IDs unchanged) |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; OD-FFI-14 closed (D13, architecture-owner ruling: option (a), "cuStorage" means cuObject, supporting TCP/TLS control and management protocols allowed beside DOCA, cuObject, NIXL and RDMA, the recorded exceptions are those protocols; interpretation, MVP §22 L1593 and §23 L1682 text unchanged; same ruling closes SEAM-09 OD-TR-10), with a D13 note on §3.21 row 10; OD-FFI-04 stays open with the D11 development pin appended (DOCA 3.0.0058 for M0 and the DEV stages, no BFB change; production release with the BF4 BOM, no BF4 yet, D8) and §9 intro, fsp01-limit row and M0 row updated to match, naming the operator as NVIDIA contact (D11); M0 §11 F50 applied (D22): §3.2 step 4 decides shim compatibility by ABI major/minor, `required_flags` and `vendor_pins_digest`, with `build_info.seam_version` diagnostic only (§3.1, §3.13, §5 aligned), CT-FFI-01 extended to check the seam-version stamp and the diagnostic-only rule, §13 rule and §9 M0 row require rebuilding the shim and rerunning CT-FFI-01 with every Version change and rerunning the M0 real-card tests on the shim stamped 1.0 at the freeze; §14 trace rows added; guarding skill `nv-stx-seam-native-ffi` updated to match (D11 pin, OD-FFI-14 closed, diagnostic `seam_version`, rebuild-and-rerun rule); no ID renumbered; version stays 0.1 (pre-freeze draft) |
+| 0.2 | 1 November 2026 | WP-M0-09 (lane nv-stx8), recorded before the task 7 freeze as M0 §11 F48 asks:<br>(1) §3.4 handle generation exhaustion: issued generations `1..=0xFFFFFFFE`, permanent retirement at `0xFFFFFFFF` (no wrap), retired slots count against capacity, FIFO free lists for TASK and REGION, a lifetime-sizing formula, retirement-driven exhaustion marked by `message_id` `handle_capacity_retired` and handled as provider not ready plus a supervised restart (status code and its `backoff` retry class unchanged), and the validation order (null ⇒ `INVALID_ARGUMENT`, kind ⇒ `WRONG_HANDLE_KIND`, otherwise `STALE_HANDLE`);<br>(2) CT-FFI-06 adds the near-2^32 boundary seeds;<br>(3) §3.19 fault-plan selection through the existing `nvstx_ctx_config_t.fault_seed`, with no new symbol, field or environment variable;<br>(4) vendor citations added beside the [ARCH] cuObject rows in §3.13 and §8 (cuObject Server Release Notes v2.0.0, cuObjClient API v1.3.1), and the `DOCA_COMPRESS` comment now cites the DOCA 3.0.0 and 3.5.0 Compress guides (BF3 deflate and LZ4 decompress) instead of "3.4/3.5";<br>(5) §14 rows for both;<br>(6) `SEAM_VERSION` and `NVSTX_SHIM_SEAM_VERSION` literals set to 0.2 (§3.1, §3.6, §3.14, §5).<br>(7) D26 re-pin (operator decision, 1 November 2026, superseding D11): §3.13's example now mirrors `vendor-pins.toml`'s `dev-bf3-b3220-doca-3_5_0098` profile (the 3.0.0058 profile kept as superseded), plus the `headers`/`libs`/inline-table/profile-key rules (S8, S14), the §9 dev-card facts, the §9 version row, the M0 row, CT-FFI-12, OD-FFI-04, OD-FFI-15 and §14 rows; 4 KiB pages as measured (#30);<br>(8) D25 (superseding D2/D3): every card run inside `card-guard`, throttle-only, no run cap (§9, the fuzz and limitation rows, §14);<br>(9) corrections to what was implemented: §3.19 fault plan read from `NVSTX_FAULT_PLAN` at `ctx_create` with its grammar (S2; the earlier `fault_seed` proposal was not built and the field stays reserved), the §3.19 null backend as built (S10, S15: `nvstx_null0`, EC `cauchy-gf256-0x11d`, LZ4 block and raw DEFLATE, AES-GCM `NOT_IMPLEMENTED` until AWS-LC, `DATA_INTEGRITY` + `QUIESCED`), the layout probe path (S13), one backend per library with `NVSTX_DOCA_BACKEND` (S19), and the ELF `PT_LOAD` ≥ 64 KiB rule recorded but not yet checked (S6);<br>(10) new §3.22 with the details tasks 1-2 fixed in code: S7 offsets, S9 debug snapshot, S11 execution and fail-stop, S12 writable-artifact refusal, S16 the Rust API, S17 directions and discovery-only reporting, S18 skip-not-truncate, S20 the effective-state join, S21 the report wire form, S22 `boot_id`, S24 the asynchronous backend interface (#147);<br>(11) §11 SEAM-02 row: a request for a shared `ClaimClass` wire helper (S23; no SEAM-02 change here).<br>No status code, struct, function-table member, OD, INV or CT ID is added, removed or renumbered; no ABI version change; the header gains only the `NVSTX_DIR_*` constants already merged (#124). Dependent seams unchanged; SEAM-26 still cites the superseded `dev-bf3-b3220-doca-3_0_0058` profile name in one example (its owner re-pins it) |

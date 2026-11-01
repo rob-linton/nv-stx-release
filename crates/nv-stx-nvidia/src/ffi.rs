@@ -460,9 +460,15 @@ pub(crate) mod mock {
         o.abi_minor = 0;
         o.build_flags = FLAGS.load(Ordering::SeqCst);
         o.vendor_pins_digest = [PINS_BYTE.load(Ordering::SeqCst) as u8; 32];
-        o.seam_version[0] = b'0' as core::ffi::c_char;
-        o.seam_version[1] = b'.' as core::ffi::c_char;
-        o.seam_version[2] = b'1' as core::ffi::c_char;
+        // The mock stands for a shim built at the current seam version (SEAM-10 0.2: taken from the constant, so a
+        // version bump never leaves the mock behind; the test that reads it keeps its own literal).
+        for (i, b) in crate::SEAM_VERSION
+            .bytes()
+            .take(o.seam_version.len() - 1)
+            .enumerate()
+        {
+            o.seam_version[i] = b as core::ffi::c_char;
+        }
         0
     }
     unsafe extern "C" fn ctx_create(
