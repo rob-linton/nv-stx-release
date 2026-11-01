@@ -105,8 +105,9 @@ pub struct ContinuationPayload {
     // scope it derived from verified authority, so a token can never select a scope
     pub resume: Vec<u8>,
     pub resume_flags: ResumeFlags,
+    /// SEAM-02 `PolicyGeneration` at issue, carried as its `u64` value; never 0.
     pub policy_generation: u64,
-    /// `Some` exactly for `token_kind` 7 (`MvccLeaseId`).
+    /// `Some` exactly for `token_kind` 7 (`MvccLeaseId`, never all zero).
     pub snapshot_lease_id: Option<[u8; 16]>,
 }
 
@@ -114,8 +115,8 @@ fn invalid(why: &'static str) -> MdCodecError {
     MdCodecError::TokenInvalid(why)
 }
 
-/// The `sub_kind` and lease shape `kind` requires, checked on encode and decode alike.
-fn check_shape(kind: TokenKind, p: &ContinuationPayload) -> Result<(), MdCodecError> {
+/// The `sub_kind` and lease shape `kind` requires, and the DM value rules, checked on encode and decode alike.
+fn check_fields(kind: TokenKind, p: &ContinuationPayload) -> Result<(), MdCodecError> {
     let list = kind == TokenKind::ListContinuation;
     if p.sub_kind.is_some() != list {
         return Err(invalid("sub_kind does not match token_kind"));
@@ -125,12 +126,20 @@ fn check_shape(kind: TokenKind, p: &ContinuationPayload) -> Result<(), MdCodecEr
             "snapshot_lease_id presence does not match token_kind",
         ));
     }
+    // SEAM-03 INV-MD-27: the payload carries SEAM-02 values, so their own validity rules apply: a DM generation is
+    // never 0 (INV-DM-22) and a TypedId is never all zero (INV-DM-24)
+    if p.policy_generation == 0 {
+        return Err(invalid("policy_generation 0"));
+    }
+    if p.snapshot_lease_id == Some([0; LEASE_LEN]) {
+        return Err(invalid("all-zero snapshot_lease_id"));
+    }
     Ok(())
 }
 
 /// Encodes a payload for `kind`, refusing anything decode would refuse.
 pub fn encode_payload(kind: TokenKind, p: &ContinuationPayload) -> Result<Vec<u8>, MdCodecError> {
-    check_shape(kind, p)?;
+    check_fields(kind, p)?;
     let resume_len = u16::try_from(p.resume.len()).map_err(|_| invalid("resume too long"))?;
     let lease = if p.snapshot_lease_id.is_some() {
         LEASE_LEN
@@ -212,7 +221,7 @@ pub fn decode_payload(kind: TokenKind, bytes: &[u8]) -> Result<ContinuationPaylo
     if c.at != bytes.len() {
         return Err(invalid("trailing bytes after the payload"));
     }
-    Ok(ContinuationPayload {
+    let p = ContinuationPayload {
         sub_kind,
         principal_hash,
         query_fingerprint,
@@ -220,7 +229,9 @@ pub fn decode_payload(kind: TokenKind, bytes: &[u8]) -> Result<ContinuationPaylo
         resume_flags,
         policy_generation,
         snapshot_lease_id,
-    })
+    };
+    check_fields(kind, &p)?;
+    Ok(p)
 }
 
 /// What the current request must match.

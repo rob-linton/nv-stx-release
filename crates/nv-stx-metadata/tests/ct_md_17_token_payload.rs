@@ -72,7 +72,7 @@ fn load() -> Vec<Fixture> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     // harness health: the whole set is present and every file's byte count is the one its generator stated
-    assert_eq!(out.len(), 24, "fixture set changed or missing");
+    assert_eq!(out.len(), 26, "fixture set changed or missing");
     for f in &out {
         let n: usize = get(f, "length").parse().unwrap();
         assert_eq!(f.bytes.len(), n, "{}: fixture did not parse whole", f.name);
@@ -149,7 +149,7 @@ fn ct_md_17_golden_positive_fixtures_decode_to_their_stated_fields_and_reencode(
 fn ct_md_17_golden_negative_fixtures_are_md_token_invalid_and_render_alike() {
     let fx = load();
     let bad: Vec<_> = fx.iter().filter(|f| get(f, "expect") != "ok").collect();
-    assert_eq!(bad.len(), 15);
+    assert_eq!(bad.len(), 17);
     let mut shown = std::collections::BTreeSet::new();
     for f in bad {
         assert_eq!(get(f, "expect"), "MD_TOKEN_INVALID", "{}", f.name);
@@ -349,4 +349,33 @@ fn ct_md_17_encoder_refuses_what_decode_would_refuse() {
     let mut p = page2();
     p.sub_kind = None;
     assert!(encode_payload(TokenKind::CatalogSnapshot, &p).is_err());
+}
+
+/// SEAM-02 value rules carried by the payload (owner ruling on #188): `policy_generation` is a DM generation, never 0
+/// (INV-DM-22), and `snapshot_lease_id` is an `MvccLeaseId` TypedId, never all zero (INV-DM-24). Each refusal is paired
+/// with the smallest value that is accepted.
+#[test]
+fn ct_md_17_dm_value_rules_generation_zero_and_zero_lease_are_refused() {
+    let mut p = page2();
+    p.policy_generation = 0;
+    assert!(matches!(
+        encode_payload(TokenKind::ListContinuation, &p),
+        Err(MdCodecError::TokenInvalid(_))
+    ));
+    p.policy_generation = 1;
+    let b = encode_payload(TokenKind::ListContinuation, &p).unwrap();
+    assert_eq!(decode_payload(TokenKind::ListContinuation, &b).unwrap(), p);
+
+    let mut c = page2();
+    c.sub_kind = None;
+    c.snapshot_lease_id = Some([0; 16]);
+    assert!(matches!(
+        encode_payload(TokenKind::CatalogSnapshot, &c),
+        Err(MdCodecError::TokenInvalid(_))
+    ));
+    let mut one = [0; 16];
+    one[15] = 1;
+    c.snapshot_lease_id = Some(one);
+    let b = encode_payload(TokenKind::CatalogSnapshot, &c).unwrap();
+    assert_eq!(decode_payload(TokenKind::CatalogSnapshot, &b).unwrap(), c);
 }

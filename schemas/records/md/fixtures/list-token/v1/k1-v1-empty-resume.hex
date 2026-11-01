@@ -1,8 +1,8 @@
-# about: ListObjectsV1, empty resume, no flags
+# about: ListObjectsV1, empty resume, no flags, the first generation
 # token_kind: 1
 # expect: ok
 # length: 76
-# fields: sub_kind=2 resume=- flags=0 policy_generation=0 lease=-
+# fields: sub_kind=2 resume=- flags=0 policy_generation=1 lease=-
 02                                               # sub_kind 2
 A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF  # principal_hash
 B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF  # (cont.)
@@ -11,4 +11,4 @@ B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF  # (cont.)
 00 00                                            # resume_len, big-endian
                                                  # resume (0 bytes)
 00                                               # resume_flags 0x00
-00 00 00 00 00 00 00 00                          # policy_generation 0, big-endian
+00 00 00 00 00 00 00 01                          # policy_generation 1, big-endian

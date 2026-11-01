@@ -1,0 +1,13 @@
+# about: policy_generation 0 (SEAM-02 generations start at 1, INV-DM-22)
+# token_kind: 1
+# expect: MD_TOKEN_INVALID
+# length: 76
+02                                               # sub_kind 2
+A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF  # principal_hash
+B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF  # (cont.)
+40 41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F  # query_fingerprint
+50 51 52 53 54 55 56 57 58 59 5A 5B 5C 5D 5E 5F  # (cont.)
+00 00                                            # resume_len, big-endian
+                                                 # resume (0 bytes)
+00                                               # resume_flags 0x00
+00 00 00 00 00 00 00 00                          # policy_generation 0, big-endian
