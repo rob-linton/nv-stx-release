@@ -4,9 +4,11 @@
 //! the seams in `seams-consumed`). Implemented so far: `pack --dist`, which packs one `cargo xtask dist` output
 //! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14), and `pack --debug-tool`, which packs
 //! one `offcard_build.py debug-tool` output (GDB `gdbserver`) as a development-only `debug-tool` `.nvx` (WP-D1-05
-//! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. The other verbs arrive with
-//! WP-D1-06.
+//! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. `new` writes a project from the
+//! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` and `dev` arrive with WP-D1-06.
 #![forbid(unsafe_code)]
+
+mod scaffold;
 
 use nv_stx_package::assemble::{
     DEBUG_TOOL_NAME, DebugToolInputs, DebugToolOptions, DevPackOptions, DevPackage, DistInputs,
@@ -20,7 +22,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class> \
+const USAGE: &str = "usage: nv-stx-plugin new <name> [--template rust-multi-hook] [--dir <parent>]\n       \
+nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class> \
 --kernel-min <major.minor> --memory-bytes <n> --cpu-milli <n> [--entry-kind tool|service|worker] \
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-min <major.minor> \
@@ -267,6 +270,41 @@ fn pack_debug_tool(a: &DebugToolArgs) -> Result<(PathBuf, serde_json::Value), St
     write_package(pkg, out, a.force)
 }
 
+/// Parsed `new` arguments.
+#[derive(Debug, PartialEq, Eq)]
+struct NewArgs {
+    name: String,
+    template: String,
+    dir: PathBuf,
+}
+
+/// `new <name> [--template rust-multi-hook] [--dir <parent>]`; the name is checked by `scaffold::render`.
+fn parse_new(args: &[String]) -> Result<NewArgs, String> {
+    let mut it = args.iter();
+    let name = it
+        .next()
+        .filter(|n| !n.starts_with("--"))
+        .ok_or("new needs a plugin name")?
+        .clone();
+    let (mut template, mut dir) = (None, None);
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "--template" => &mut template,
+            "--dir" => &mut dir,
+            other => return Err(format!("unknown argument {other:?}")),
+        };
+        let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+        if slot.replace(v.clone()).is_some() {
+            return Err(format!("{a} given twice"));
+        }
+    }
+    Ok(NewArgs {
+        name,
+        template: template.unwrap_or_else(|| scaffold::TEMPLATE.to_owned()),
+        dir: PathBuf::from(dir.unwrap_or_else(|| ".".to_owned())),
+    })
+}
+
 /// Packs and self-verifies; returns (output path, summary JSON). Exit code 1 on any refusal.
 fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
     let artifact = a
@@ -361,6 +399,19 @@ fn write_package(
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
+        Some((verb, rest)) if verb == "new" => match parse_new(rest).and_then(|a| {
+            let files = scaffold::render(&a.name, &a.template)?;
+            scaffold::write_project(&a.dir, &a.name, &files)
+        }) {
+            Ok(dir) => {
+                println!("{}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nv-stx-plugin new: {e}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         Some((verb, rest)) if verb == "pack" => match parse_cmd(rest) {
             Err(e) => {
                 eprintln!("nv-stx-plugin: {e}\n{USAGE}");
@@ -385,7 +436,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "{USAGE}\n(only `pack --dist` exists so far; new, test and dev arrive with WP-D1-06)"
+                "{USAGE}\n(`new`, `pack --dist` and `pack --debug-tool` exist so far; test and dev arrive with WP-D1-06)"
             );
             ExitCode::from(2)
         }
