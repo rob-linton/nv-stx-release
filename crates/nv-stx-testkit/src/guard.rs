@@ -144,7 +144,8 @@ pub enum OnThrottle {
     /// Pull the run back: stop the workload (performance, fit and footprint runs).
     #[default]
     Stop,
-    /// Keep going and label the run `throttled` (functional CTs).
+    /// Keep going and label the run `throttled` (functional CTs). Aborts still end the run, the boot NVMe's
+    /// critical-temperature time among them (D32).
     Label,
 }
 
