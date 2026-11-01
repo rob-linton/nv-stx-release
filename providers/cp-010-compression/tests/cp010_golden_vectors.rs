@@ -290,7 +290,7 @@ fn a_frame_is_decoded_only_under_its_own_exact_descriptor() {
 }
 
 #[test]
-fn the_proposed_compression_versions_map_each_form_and_nothing_else() {
+fn the_registry_compression_versions_map_each_form_and_nothing_else() {
     for (v, f) in [
         (1u16, Lz4Form::Block),
         (2, Lz4Form::Frame(FrameChecks::None)),
@@ -301,6 +301,67 @@ fn the_proposed_compression_versions_map_each_form_and_nothing_else() {
     }
     for v in [0u16, 4, u16::MAX] {
         assert_eq!(Lz4Form::from_compression_version(v), None, "{v}");
+    }
+}
+
+const REGISTRY: &str = include_str!("../../../schemas/records/dm/representation-codes.v1.json");
+
+/// `0x..` hex byte after `key ` in the registry's `version_forms` text, e.g. "FLG 0x68" → 0x68.
+fn byte_after(text: &str, key: &str) -> Option<u8> {
+    let rest = text.split(&format!("{key} 0x")).nth(1)?;
+    u8::from_str_radix(rest.get(..2)?, 16).ok()
+}
+
+/// CP-010 against the committed SEAM-02 §3.11 registry (0.11), an oracle this crate does not write: the version set,
+/// the form each version names, and the frame descriptor bytes the registry states.
+#[test]
+fn cp010_agrees_with_the_seam_02_lz4_registry() {
+    let reg: serde_json::Value = serde_json::from_str(REGISTRY).unwrap();
+    let row = reg["codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "lz4" && r["from"] == "0x0102")
+        .expect("harness: the lz4 row is in the registry");
+    let versions: Vec<u16> = row["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| u16::try_from(v.as_u64().unwrap()).unwrap())
+        .collect();
+    assert_eq!(versions.len(), 3, "harness: three lz4 versions");
+    // the versions CP-010 accepts are exactly the registry's
+    let accepted: Vec<u16> = (0..=16)
+        .chain([u16::MAX])
+        .filter(|v| Lz4Form::from_compression_version(*v).is_some())
+        .collect();
+    assert_eq!(accepted, versions);
+    let plaintext = "registry ".repeat(64).into_bytes();
+    for v in versions {
+        let text = row["version_forms"][v.to_string()].as_str().unwrap();
+        let form = Lz4Form::from_compression_version(v).unwrap();
+        assert_eq!(form.compression_version(), v);
+        if text.starts_with("LZ4 block") {
+            assert_eq!(form, Lz4Form::Block, "{v}: {text}");
+            continue;
+        }
+        let checks = if text.contains("block and content checksums") {
+            FrameChecks::BlockAndContent
+        } else {
+            FrameChecks::None
+        };
+        assert_eq!(form, Lz4Form::Frame(checks), "{v}: {text}");
+        // the descriptor CP-010 writes is the one the registry fixes for the version (FLG, BD after the 4-byte magic)
+        let Encoded::Compressed(frame) = SoftwareCodec.encode(form, &plaintext).unwrap() else {
+            panic!("{v}: compressible input")
+        };
+        assert_eq!(Some(frame[4]), byte_after(text, "FLG"), "{v}: FLG");
+        assert_eq!(Some(frame[5]), byte_after(text, "BD"), "{v}: BD");
+        // paired positive: the record decodes under its own version
+        assert_eq!(
+            SoftwareCodec.decode(form, &frame, plaintext.len()).unwrap(),
+            plaintext
+        );
     }
 }
 

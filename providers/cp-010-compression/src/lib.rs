@@ -7,10 +7,12 @@
 //! falls back to the software decoder (SEAM-16 §3.32, XO ruling R-J). Its dependency, `nv-stx-nvidia`, exists only with
 //! Cargo feature `doca` (OD-EXT-31 (a)), so a generic-host build carries no NVIDIA crate.
 //!
-//! **Both LZ4 forms, never a default.** SEAM-04 code `0x0102 lz4` leaves "the exact frame/block form" to CP-010
-//! qualification, and SEAM-10 OD-FFI-15 asks which form DOCA decompression accepts; the record's form is carried by its
-//! `compression_version` (`ReprTag.version`), whose values SEAM-02's registry assigns after OD-FFI-15. So every call
-//! names an [`Lz4Form`] and this crate decides neither the form nor the version mapping.
+//! **Both LZ4 forms, never a default.** A record's form is carried by its `compression_version` (`ReprTag.version`) under
+//! code `0x0102 lz4`, and SEAM-02 §3.11 (0.11) fixes each version in full: **1** LZ4 block; **2** LZ4 frame, FLG `0x68`,
+//! BD `0x40`, no checksums; **3** as 2 with block and content checksums, FLG `0x7C`. Any other version, or a frame whose
+//! descriptor differs from its version's, is refused. Every call names an [`Lz4Form`]; this crate picks no default.
+//! Which version the DOCA decompression path accepts is SEAM-10 OD-FFI-15 (card-only); the software decoder reads all
+//! three.
 //!
 //! Frame form parameters are explicit and recorded in the golden vectors, because OD-FFI-15's DOCA answer may depend on
 //! them (whether DOCA's `lz4_stream` task is the LZ4 frame format is itself unconfirmed, SEAM-10's owner): 64 KiB
@@ -18,10 +20,9 @@
 //! ([`FrameChecks::None`]) or block and content checksums ([`FrameChecks::BlockAndContent`]). The card run can then pick
 //! the variant DOCA accepts without regenerating anything.
 //!
-//! **No deployment writes LZ4 records yet.** A record must name its form in `compression_version`, and those values
-//! are not assigned (SEAM-02 registry). Until they are, the provider is decode-only: `encode` exists for the vectors and
-//! tests, and the provider wiring (later) must not store an LZ4 record whose form no `ReprTag` version names, or it
-//! could become unreadable when OD-FFI-15 is decided.
+//! **Writing LZ4 records.** Since SEAM-02 0.11 the versions are registry text, so a record may be written in any of the
+//! three forms, with the version [`Lz4Form::compression_version`] gives. No provider wiring stores records yet; when it
+//! does, it records exactly that version and never one the registry does not list.
 //!
 //! Interchangeable, not byte-identical (SEAM-16 §3.32): an LZ4 stream may differ between encoders and still decode the
 //! same. The golden vectors (`schemas/records/fixtures/ext/cp-010/`, `tools/fixture-ref/cp010_ref.py`) prove it both
@@ -48,7 +49,7 @@ use nv_stx_nvidia as _;
 /// bound (16 MiB). A record's payload never exceeds it, so a larger `logical_length` is refused before any allocation.
 pub const MAX_LOGICAL_LEN: usize = 16 << 20;
 
-/// The LZ4 form of a record, named by every call (SEAM-10 OD-FFI-15 decides which one records use).
+/// The LZ4 form of a record, named by every call; a record's `compression_version` names it (SEAM-02 §3.11, 0.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lz4Form {
     /// The LZ4 block format (no header, no checksum).
@@ -67,10 +68,9 @@ pub enum FrameChecks {
 }
 
 impl Lz4Form {
-    /// The form a record's `compression_version` names under code `0x0102 lz4`: 1 = block, 2 = frame without
-    /// checksums, 3 = frame with block and content checksums; 0 and every other value name no form. These are the
-    /// values **proposed** by the SEAM-02 owner (2 November 2026) for the representation registry, not yet registry
-    /// text; until they merge, CP-010 writes no LZ4 record.
+    /// The form a record's `compression_version` names under code `0x0102 lz4` (SEAM-02 §3.11, 0.11): 1 = block, 2 =
+    /// frame without checksums, 3 = frame with block and content checksums; 0 and every other value name no form and
+    /// the record is refused. `tests/cp010_golden_vectors.rs` holds this to `schemas/records/dm/representation-codes.v1.json`.
     pub fn from_compression_version(version: u16) -> Option<Lz4Form> {
         match version {
             1 => Some(Lz4Form::Block),
@@ -80,7 +80,7 @@ impl Lz4Form {
         }
     }
 
-    /// The proposed `compression_version` of this form (the inverse of [`Lz4Form::from_compression_version`]).
+    /// The `compression_version` of this form (SEAM-02 §3.11, 0.11; the inverse of [`Lz4Form::from_compression_version`]).
     pub fn compression_version(self) -> u16 {
         match self {
             Lz4Form::Block => 1,
@@ -195,7 +195,7 @@ impl SoftwareCodec {
                 Ok(out)
             }
             Lz4Form::Frame(checks) => {
-                // each frame form is fixed in full (SEAM-02 owner, 2 Nov 2026): a descriptor other than this form's
+                // each frame form is fixed in full (SEAM-02 §3.11, 0.11): a descriptor other than this form's
                 // is refused, never accepted as "a valid frame". lz4_flex 0.14 also accepts a frame whose end mark is
                 // cut short; a truncated frame is malformed, so the structure is checked first, from the frame format
                 if !frame_descriptor_matches(compressed, checks) || !frame_ends_exactly(compressed)

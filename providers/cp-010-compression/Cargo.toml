@@ -13,6 +13,10 @@ lz4_flex      = { workspace = true }
 # generic-host build, has no nv-stx-nvidia in its graph.
 nv-stx-nvidia = { workspace = true, optional = true }
 
+[dev-dependencies]
+# tests/cp010_golden_vectors.rs reads the SEAM-02 representation-code registry JSON (the lz4 versions' oracle)
+serde_json = { workspace = true }
+
 [features]
 doca = ["dep:nv-stx-nvidia"]
 
