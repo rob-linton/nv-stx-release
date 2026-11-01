@@ -88,12 +88,28 @@ pub enum Exclusion {
     OtherOwner,
 }
 
+/// Where a reported fs UUID came from (§3.2 step 2, 0.6; OD-PF-22).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UuidSource {
+    /// udev's probe (`ID_FS_UUID` of the mounted device number). Informational: the authoritative superblock read is
+    /// the helper's, inside provision, adopt and MountPool.
+    Udev,
+}
+
+/// An fs UUID as discovery reports it, with its source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportedUuid {
+    pub uuid: [u8; 16],
+    pub source: UuidSource,
+}
+
 /// One discovery result (§3.2), served as node `/storage-discoveries` (SEAM-17).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageDiscovery {
     /// Configuration reference only, never an identity (INV-PF-10).
     pub mount_ref: String,
-    pub fs_uuid: [u8; 16],
+    /// `None` when udev has no usable record: absent, never guessed (§3.2 step 2, 0.6).
+    pub fs_uuid: Option<ReportedUuid>,
     pub device: DeviceIdentity,
     pub attachment: Attachment,
     pub size_bytes: u64,

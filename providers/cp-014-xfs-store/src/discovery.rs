@@ -13,7 +13,7 @@ use std::path::Path;
 
 use nv_stx_encoded_store::pool::{
     Attachment, DescriptorPresence, DeviceIdentity, Exclusion, FabricTransport, MediaClass,
-    StorageDiscovery,
+    ReportedUuid, StorageDiscovery,
 };
 use nv_stx_errors::{NvStxError, pf};
 
@@ -62,7 +62,8 @@ pub struct BlockDeviceFacts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateProbe {
     pub mount_id: u64,
-    pub fs_uuid: [u8; 16],
+    /// From udev, or `None` when udev has no usable record (§3.2 step 2, 0.6; OD-PF-22).
+    pub fs_uuid: Option<ReportedUuid>,
     pub size_bytes: u64,
     pub free_bytes: u64,
     pub descriptor: DescriptorPresence,

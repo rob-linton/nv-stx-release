@@ -274,7 +274,8 @@ fn ct_pf_32_unit_fsp01_sysfs_and_mountinfo_end_to_end() {
     );
     let probe = CandidateProbe {
         mount_id: 325,
-        fs_uuid: [0x83; 16],
+        // fsp01's udev record is not read yet (OD-PF-22): absent must stay absent through discover()
+        fs_uuid: None,
         size_bytes: 1,
         free_bytes: 1,
         descriptor: DescriptorPresence::None,
@@ -288,6 +289,10 @@ fn ct_pf_32_unit_fsp01_sysfs_and_mountinfo_end_to_end() {
     .unwrap();
     assert_eq!(rs.len(), 1);
     assert_eq!(rs[0].mount_ref, "/mnt/kingston1tb");
+    assert_eq!(
+        rs[0].fs_uuid, None,
+        "absent UUID is reported absent, never guessed"
+    );
     assert_eq!(
         rs[0].attachment,
         Attachment::HostExported {

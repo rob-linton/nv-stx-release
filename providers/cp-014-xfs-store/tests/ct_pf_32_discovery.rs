@@ -20,7 +20,7 @@ use nv_stx_cp_014_xfs_store::discovery::{
 };
 use nv_stx_encoded_store::pool::{
     Attachment, DescriptorPresence, DeviceIdKind, DeviceIdentity, Exclusion, FabricTransport,
-    MediaClass, Qualification, StorageDiscovery,
+    MediaClass, Qualification, ReportedUuid, StorageDiscovery, UuidSource,
 };
 use nv_stx_errors::{NvStxError, pf};
 
@@ -67,7 +67,10 @@ fn disk(
 fn probe(mount_id: u64) -> CandidateProbe {
     CandidateProbe {
         mount_id,
-        fs_uuid: FIXTURE_UUID,
+        fs_uuid: Some(ReportedUuid {
+            uuid: FIXTURE_UUID,
+            source: UuidSource::Udev,
+        }),
         size_bytes: 1_000_000_000_000,
         free_bytes: 900_000_000_000,
         descriptor: DescriptorPresence::None,
@@ -115,7 +118,13 @@ fn ct_pf_32_unit_fsp01_host_exported_is_development_only() {
     assert_eq!(r.qualification, Qualification::DevelopmentOnly);
     assert_eq!(r.attachment.class().code(), 3);
     assert_eq!((r.excluded, r.enrollable()), (None, true));
-    assert_eq!(r.fs_uuid, FIXTURE_UUID);
+    assert_eq!(
+        r.fs_uuid,
+        Some(ReportedUuid {
+            uuid: FIXTURE_UUID,
+            source: UuidSource::Udev
+        })
+    );
 }
 
 /// CT-DEP-47 (unit): the host-exported attachment is not DPU-owned, so SEAM-26 `qualification_eligible` is false

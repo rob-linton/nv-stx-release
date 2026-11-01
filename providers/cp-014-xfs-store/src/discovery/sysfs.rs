@@ -161,7 +161,8 @@ fn parse_nguid(s: &str) -> Option<Vec<u8>> {
         .bytes()
         .filter(|b| !matches!(b, b'-' | b':' | b' '))
         .collect();
-    if hex.len() != NGUID_LEN.checked_mul(2)? {
+    // from_str_radix alone would accept a '+' sign; only hex digits make an NGUID
+    if hex.len() != NGUID_LEN.checked_mul(2)? || !hex.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut out = Vec::with_capacity(NGUID_LEN);
@@ -277,6 +278,8 @@ mod tests {
         assert_eq!(parse_nguid("00000000-0000-0000-0000-000000000000"), None);
         assert_eq!(parse_nguid("0102"), None);
         assert_eq!(parse_nguid("zz020304-0506-0708-090a-0b0c0d0e0f10"), None);
+        // a '+' sign parses under from_str_radix but is not a hex digit
+        assert_eq!(parse_nguid("+1020304-0506-0708-090a-0b0c0d0e0f10"), None);
         assert_eq!(parse_nguid("01020304-0506-0708-090a-0b0c0d0e0f1011"), None);
         assert_eq!(parse_nguid(""), None);
     }

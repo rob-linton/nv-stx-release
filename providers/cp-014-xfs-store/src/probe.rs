@@ -1,28 +1,25 @@
-//! Discovery's per-candidate probe (SEAM-04 §3.2 steps 2 and 4): the fs UUID from the superblock, sizes, the
+//! Discovery's per-candidate probe (SEAM-04 §3.2 steps 2 and 4, 0.6): the fs UUID as udev reports it, sizes, the
 //! `nv-stx/POOL.desc` presence and whether non-nv-stx entries exist at the mount root.
 //!
-//! The probe is read-only (INV-PF-22: discovery never changes a device). Every step works from one descriptor of the
-//! mount root, after that descriptor's device number was checked against the mountinfo entry, so a remount between
-//! steps cannot mix two filesystems (INV-PF-10). `POOL.desc` is opened with `openat2` beneath that root, refusing
-//! symlinks and mount crossings (§3.4). The superblock is read only from a block device whose `st_rdev` is the mounted
-//! device. It is opened read-only and without `O_EXCL`, so the probe never contends with the mounted filesystem.
-//! Reading it needs read access to the device node; who grants that to nv-stx-storage is not settled in SEAM-19, and
-//! without it the probe fails closed (`PF_IO`).
+//! The probe is read-only (INV-PF-22: discovery never changes a device) and opens no block-device node: the fs UUID
+//! comes from udev's record for the mounted device number and is absent when udev has none (OD-PF-22). The
+//! authoritative superblock read belongs to the helper's provision, adopt and MountPool verbs. Every mount-side step
+//! works from one descriptor of the mount root, after that descriptor's device number was checked against the
+//! mountinfo entry, so a remount between steps cannot mix two filesystems (INV-PF-10). `POOL.desc` is opened with
+//! `openat2` beneath that root, refusing symlinks and mount crossings (§3.4).
 
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use nv_stx_encoded_store::pool::DescriptorPresence;
+use nv_stx_encoded_store::pool::{DescriptorPresence, ReportedUuid, UuidSource};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::decode_pool_descriptor;
 use nv_stx_format::record::DecodeOptions;
-use rustix::fs::{
-    Dir, FileType, Mode, OFlags, ResolveFlags, fstat, fstatvfs, major, minor, openat2,
-};
+use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, fstat, fstatvfs, major, minor, openat2};
 
-use crate::discovery::{CandidateProbe, MountEntry, xfs_fs_uuid};
+use crate::discovery::{CandidateProbe, MountEntry};
 
 /// The pool root directory name under a mount (§3.4).
 pub const POOL_ROOT: &str = "nv-stx";
@@ -30,8 +27,10 @@ pub const POOL_ROOT: &str = "nv-stx";
 pub const MAX_ROOT_ENTRIES: usize = 4096;
 /// A `POOL.desc` image is exactly 4096 bytes (§3.5); one more byte is read to detect an oversized file.
 const DESC_LEN: usize = 4096;
-/// Bytes of the device read for the superblock (one sector).
-const SECTOR: usize = 512;
+/// The udev database directory on a card.
+pub const UDEV_DATA: &str = "/run/udev/data";
+/// Upper bound on one udev record, in bytes.
+pub const MAX_UDEV_RECORD: usize = 64 * 1024;
 
 /// Why a candidate could not be probed. Travels only as the never-rendered source of a `PF_IO` error (SEAM-20
 /// INV-ERR-05).
@@ -48,14 +47,8 @@ pub enum ProbeError {
     /// `nv-stx/POOL.desc` exists but could not be opened beneath the root (a symlink, a mount crossing, an I/O
     /// error) or is larger than one image.
     DescriptorUnreadable,
-    /// The mount's source is not an absolute `/dev/` path.
-    SourceNotADevice,
-    /// The source could not be opened or read.
-    DeviceUnreadable,
-    /// The source is not a block device, or not the mounted one.
-    DeviceMismatch,
-    /// The device's first sector is not an XFS superblock.
-    NotXfs,
+    /// The udev record for the mounted device exists but could not be read, or exceeds `MAX_UDEV_RECORD`.
+    UdevRecordUnreadable,
 }
 
 impl std::fmt::Display for ProbeError {
@@ -154,27 +147,58 @@ fn read_descriptor(root: &std::os::fd::OwnedFd) -> Result<Option<Vec<u8>>, NvStx
     Ok(Some(buf))
 }
 
-/// The fs UUID from the superblock of the mounted device (§3.2 step 2). The source must be an absolute `/dev/` path
-/// naming the block device that is mounted (`st_rdev` equal to the mountinfo device).
-pub fn fs_uuid_of(m: &MountEntry) -> Result<[u8; 16], NvStxError> {
-    if !m.source.starts_with("/dev/") {
-        return Err(io_err(ProbeError::SourceNotADevice));
+/// Parses a canonical UUID string (`8-4-4-4-12` hex digits). Anything else is `None`.
+pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let groups: Vec<&str> = s.split('-').collect();
+    let lens: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    if lens != [8, 4, 4, 4, 12] {
+        return None;
     }
-    // SEAM-04 INV-PF-22: discovery only reads; the device is opened read-only (File::open), never for write
-    let f = std::fs::File::open(Path::new(&m.source))
-        .map_err(|_| io_err(ProbeError::DeviceUnreadable))?;
-    let st = fstat(&f).map_err(|_| io_err(ProbeError::DeviceUnreadable))?;
-    // SEAM-04 INV-PF-10: only the block device that is actually mounted is read; never a file or another device
-    if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice
-        || (major(st.st_rdev), minor(st.st_rdev)) != m.dev
-    {
-        return Err(io_err(ProbeError::DeviceMismatch));
+    let hex: Vec<u8> = groups.concat().into_bytes();
+    // from_str_radix alone would accept a '+' sign; only hex digits are a UUID
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
     }
-    let mut sector = Vec::with_capacity(SECTOR);
-    f.take(u64::try_from(SECTOR).unwrap_or(u64::MAX))
-        .read_to_end(&mut sector)
-        .map_err(|_| io_err(ProbeError::DeviceUnreadable))?;
-    xfs_fs_uuid(&sector).map_err(|_| io_err(ProbeError::NotXfs))
+    let mut out = [0u8; 16];
+    for (o, pair) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The fs UUID of the mounted device as udev's probe recorded it (§3.2 step 2, 0.6; OD-PF-22): `ID_FS_UUID` from the
+/// record `udev_data/b<maj>:<min>` of the mountinfo device, only when the same record says `ID_FS_TYPE=xfs`. No record,
+/// a missing key, another filesystem type or a malformed value is `None` (absent, never guessed). A record that exists
+/// but cannot be read is `PF_IO`.
+pub fn udev_fs_uuid(m: &MountEntry, udev_data: &Path) -> Result<Option<ReportedUuid>, NvStxError> {
+    // SEAM-04 INV-PF-22 OD-PF-22: discovery opens no block-device node; the UUID is udev's, keyed by the mounted device
+    let path = udev_data.join(format!("b{}:{}", m.dev.0, m.dev.1));
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(io_err(ProbeError::UdevRecordUnreadable)),
+    };
+    let mut buf = Vec::new();
+    f.take(u64::try_from(MAX_UDEV_RECORD.saturating_add(1)).unwrap_or(u64::MAX))
+        .read_to_end(&mut buf)
+        .map_err(|_| io_err(ProbeError::UdevRecordUnreadable))?;
+    if buf.len() > MAX_UDEV_RECORD {
+        return Err(io_err(ProbeError::UdevRecordUnreadable));
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('='))
+    };
+    if value("ID_FS_TYPE") != Some("xfs") {
+        return Ok(None);
+    }
+    Ok(value("ID_FS_UUID")
+        .and_then(parse_uuid)
+        .map(|uuid| ReportedUuid {
+            uuid,
+            source: UuidSource::Udev,
+        }))
 }
 
 /// What `probe_mount` reads from the mounted filesystem itself.
@@ -186,12 +210,17 @@ pub struct MountProbe {
     pub occupied: bool,
 }
 
-/// Probes one XFS candidate (§3.2 steps 2 and 4), read-only: `probe_mount` plus the superblock fs UUID.
-pub fn probe_candidate(m: &MountEntry, cluster: [u8; 16]) -> Result<CandidateProbe, NvStxError> {
+/// Probes one XFS candidate (§3.2 steps 2 and 4), read-only: `probe_mount` plus the udev fs UUID (`udev_data` is
+/// `UDEV_DATA` on a card).
+pub fn probe_candidate(
+    m: &MountEntry,
+    cluster: [u8; 16],
+    udev_data: &Path,
+) -> Result<CandidateProbe, NvStxError> {
     let p = probe_mount(m, cluster)?;
     Ok(CandidateProbe {
         mount_id: m.mount_id,
-        fs_uuid: fs_uuid_of(m)?,
+        fs_uuid: udev_fs_uuid(m, udev_data)?,
         size_bytes: p.size_bytes,
         free_bytes: p.free_bytes,
         descriptor: p.descriptor,
