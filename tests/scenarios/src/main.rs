@@ -12,8 +12,9 @@
 
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
-    RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target, Transport, assemble,
-    execute, run_set, set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
+    Bit1WaitPolicy, RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target,
+    Transport, assemble, execute, run_set, set_nvme_t2_idle_rate, stage_file, unstage,
+    validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -251,9 +252,16 @@ fn run_set_cmd(args: &[String]) -> ExitCode {
         &mut t,
         &SystemClock,
         &|p| std::fs::read(p),
-        &mut |plan, x, rec| {
+        &Bit1WaitPolicy::default(),
+        &mut |plan, attempt, x, rec| {
             let Some(out) = &out else { return };
-            let dir = PathBuf::from(out).join(&plan.run_id);
+            // The bit-1 retry (D34) is written beside the first attempt, never over it.
+            let name = if attempt > 1 {
+                format!("{}.retry", plan.run_id)
+            } else {
+                plan.run_id.clone()
+            };
+            let dir = PathBuf::from(out).join(name);
             let written = serde_json::to_string_pretty(rec)
                 .map_err(|e| e.to_string())
                 .and_then(|j| write_out(&dir, &j, &run_blobs(plan, x)).map_err(|e| e.to_string()));
@@ -264,9 +272,29 @@ fn run_set_cmd(args: &[String]) -> ExitCode {
         },
     );
     for r in &ran {
+        for w in &r.bit1_waits {
+            println!(
+                "run-set: {} bit-1 wait {:.0} s, cleared {}, {} sample(s){}",
+                r.run_id,
+                w.ended_s - w.started_s,
+                w.cleared,
+                w.samples.len(),
+                if r.retried { ", retried once" } else { "" }
+            );
+        }
         match &r.stop {
             Some(s) => println!("run-set: {} {:?} stop: {s}", r.run_id, r.outcome),
             None => println!("run-set: {} {:?}", r.run_id, r.outcome),
+        }
+    }
+    // The set's own result (raw driver output, with the bit-1 timeline; published as `run-set.json.raw`).
+    if let Some(out) = &out {
+        let path = PathBuf::from(out).join("run-set.json");
+        if let Err(e) = serde_json::to_string_pretty(&ran)
+            .map_err(|e| e.to_string())
+            .and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string()))
+        {
+            write_errors.push(format!("run-set.json: {e}"));
         }
     }
     let stopped = ran

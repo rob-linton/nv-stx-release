@@ -468,6 +468,19 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
                 0.0,
             );
         }
+        // D34: a run never starts while the boot SSD reports over-temperature (bit 1), in either mode; the
+        // runner's set waits for it to clear.
+        if guard::nvme_over_temperature(s0) {
+            stop.store(true, Ordering::SeqCst);
+            end_kernel_log(&mut klog);
+            return finish(
+                result,
+                EndReason::StartFailed {
+                    reason: format!("{} at start", guard::BIT1_TRIGGER),
+                },
+                0.0,
+            );
+        }
     }
 
     // The workload, in its own process group.
@@ -574,6 +587,17 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
                             trigger: trigger.into(),
                             source: "nvme-smart-log".into(),
                         };
+                    }
+                    // D34: the boot SSD's over-temperature bit is a throttle signal (stop pulls back, label labels).
+                    if guard::nvme_over_temperature(&t)
+                        && let Some(e) = on_signal(
+                            def.on_throttle,
+                            &mut throttle_signals,
+                            guard::BIT1_TRIGGER.into(),
+                            "nvme-smart-log",
+                        )
+                    {
+                        break 'run e;
                     }
                     // Drive protection (D32): critical-temperature time ends the run in every on_throttle mode.
                     if let Some(s0) = &smart0
@@ -1216,29 +1240,65 @@ mod tests {
     }
 
     #[test]
-    fn d33_a_bit1_only_series_does_not_trip() {
-        // XO decision from standing orders, 1 November 2026 (D33): the drive's over-temperature flag (bit 1) is a
-        // temperature reading, recorded and never a pull-back (window 5's fit showed 2 in every sample).
-        let fx = Fx::new("cw-bit1", 96_000);
+    fn d34_bit1_is_a_throttle_signal_and_refuses_a_start() {
+        // Operator decision, 1 November 2026 (D34): the boot SSD's over-temperature bit pulls back in `stop`,
+        // labels in `label`, and a run never starts while it is set.
+        for mode in [OnThrottle::Stop, OnThrottle::Label] {
+            // Bit 1 already set at the baseline: no start, either mode.
+            let fx = Fx::new(&format!("bit1-start-{mode:?}"), 96_000);
+            let mut env = fx.env();
+            env.nvme_loop = cw_series(&fx, "smart-bit1-start", 2, None);
+            let mut d = fx.def(&["sleep", "5"], 30);
+            d.on_throttle = mode;
+            let r = run(&d, &env, hb());
+            assert_eq!(
+                r.end,
+                EndReason::StartFailed {
+                    reason: format!("{} at start", guard::BIT1_TRIGGER)
+                },
+                "refused at start ({mode:?}): {r:?}"
+            );
+            assert_eq!(r.nvme_critical_warning.map(|c| c.baseline), Some(2));
+        }
+        // Bit 1 set after two reads.
+        let fx = Fx::new("bit1-mid-stop", 96_000);
         let mut env = fx.env();
-        env.nvme_loop = cw_series(&fx, "smart-cw-bit1", 2, None);
-        let mut d = fx.def(&["sleep", "5"], 30);
+        env.nvme_loop = cw_series(&fx, "smart-bit1-mid", 0, Some((2, 2)));
+        let mut d = fx.def(&["sleep", "20"], 30);
         d.nvme_t2_idle_rate = Some(1.0);
         let r = run(&d, &env, hb());
         assert_eq!(
             r.end,
+            EndReason::PulledBack {
+                trigger: guard::BIT1_TRIGGER.into(),
+                source: "nvme-smart-log".into()
+            },
+            "DENY (stop): {r:?}"
+        );
+        let cw = r.nvme_critical_warning.expect("recorded");
+        assert_eq!((cw.baseline, cw.seen_bits), (0, 2), "{cw:?}");
+        let fx = Fx::new("bit1-mid-label", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = cw_series(&fx, "smart-bit1-mid-l", 0, Some((2, 2)));
+        let mut d = fx.def(&["sleep", "5"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        d.on_throttle = OnThrottle::Label;
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
             EndReason::Completed { exit_code: Some(0) },
-            "PRESERVE: {r:?}"
+            "label mode keeps going: {r:?}"
         );
-        assert!(r.labels.is_empty() && r.throttle_signals.is_empty());
-        let cw = r
-            .nvme_critical_warning
-            .expect("critical_warning is recorded");
-        assert_eq!((cw.baseline, cw.end, cw.seen_bits), (2, 2, 2), "{cw:?}");
-        assert!(
-            cw.bit1_samples >= 2 && cw.bit1_samples == cw.samples,
-            "{cw:?}"
-        );
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
+        // PRESERVE: a series that never sets bit 1 completes unlabelled.
+        let fx = Fx::new("bit1-never", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = cw_series(&fx, "smart-bit1-never", 0, None);
+        let mut d = fx.def(&["sleep", "3"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        let r = run(&d, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert!(r.labels.is_empty(), "{r:?}");
     }
 
     #[test]
@@ -1257,8 +1317,9 @@ mod tests {
             for (bits, trigger) in cases {
                 let fx = Fx::new(&format!("cw-{bits}-{mode:?}"), 96_000);
                 let mut env = fx.env();
-                // Bit 1 set throughout, the failure bit added after two reads.
-                env.nvme_loop = cw_series(&fx, "smart-cw", 2, Some((2, 2 | bits)));
+                // Clear at the start; after two reads the failure bit arrives together with bit 1, and the abort
+                // wins over the bit-1 pull-back (D33 before D34).
+                env.nvme_loop = cw_series(&fx, "smart-cw", 0, Some((2, 2 | bits)));
                 let mut d = fx.def(&["sleep", "20"], 30);
                 d.nvme_t2_idle_rate = Some(1.0);
                 d.on_throttle = mode;
