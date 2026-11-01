@@ -427,7 +427,7 @@ Both plans use:
 | Level and CT | `generic-host`, `CT-MD-39` |
 | Guard | the host profile (SEAM-19 §3.28.3) on the pool device, by path |
 | Data mount and directory | `/mnt/nv-stx-d35-pool`, `/mnt/nv-stx-d35-pool/nv-stx-dev` |
-| Workload | `tikv-pd-fit fit <scratch> /mnt/nv-stx-d35-pool/nv-stx-dev /dev/nvme1n1 420 --generic-host` |
+| Workload | `tikv-pd-fit fit <scratch> /mnt/nv-stx-d35-pool/nv-stx-dev <pool device> 420 --generic-host`; the committed plans carry `/dev/nvme1n1` as a WINDOW placeholder, filled per bed and per session with `gen.py --pool-device` (§7.3) |
 | Duration | 420 s idle, the card's value (lane nv-stx2's ruling), under a 1 200 s cap |
 | Target | `host_class` per architecture; `instance_type` `i4i.2xlarge` (x86_64) and `i8g.2xlarge` (arm64); `virtualization` `virtual` (Nitro); `write_cache` observed on the bed, never in the definition |
 | `dev_limitations` | `colocated-processes`, `ephemeral-instance-store`, `crash-consistency-only`, `no-encryption-at-rest` (D35 R-B: no CP-011 yet; the idle fit stores no customer data), `virtualized-host` |
@@ -450,6 +450,14 @@ and the mode equal. In phase 1 the runner runs the plans themselves.
   floor.
 - **Pool device:** an NVMe namespace that `host-facts classify` admits as instance store (EC2 mapping
   `instance_store_model_strings`). It is never EBS, never the root disk, and has nothing mounted on it.
+  - **Its index is not fixed.** Phase 0a (#317) read `nvme1n1` on i4i.2xlarge but `nvme0n1` on i8g.2xlarge, where
+    `nvme1n1` is the EBS root, and the order may change across a stop/start.
+  - So it is resolved per bed and per session by the model string "Amazon EC2 NVMe Instance Storage" and filled into
+    the plans with `runs/gen.py --pool-device <dev> --out <dir>`. That rewrites `guard_device` and the workload argv
+    of the generic plans only.
+  - A test keeps the device out of every other field. A wrong value fails closed at the guard.
+  - EC2 SMART temperature is not physical (EBS 0 K, the instance store a constant 273 K) and is never used as a
+    signal.
 - **Ubuntu 22.04** (D35 R-K). The open-file soft limit is raised to the preflight's `open_files_needed` (phase0.sh),
   or the fit is not attempted.
 

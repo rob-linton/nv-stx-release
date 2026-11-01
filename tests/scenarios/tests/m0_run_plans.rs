@@ -435,6 +435,48 @@ fn generic_plans_of(sub: &str) -> Vec<(String, RunPlan)> {
     g
 }
 
+/// The pool device of a generic plan appears exactly at `guard.guard_device` and once in the workload argv, and
+/// nowhere else.
+fn pool_device_only_where_filled(p: &RunPlan) -> bool {
+    let dev = p.guard.guard_device.clone().unwrap_or_default();
+    let text = serde_json::to_string(p).unwrap();
+    !dev.is_empty()
+        && p.guard.workload.iter().filter(|a| **a == dev).count() == 1
+        && text.matches(dev.as_str()).count() == 2
+}
+
+/// D35 phase 0a (#317): the instance-store namespace differs by bed (`nvme1n1` on i4i.2xlarge, `nvme0n1` on
+/// i8g.2xlarge, where `nvme1n1` is the EBS root), so the pool device is a per-bed, per-session WINDOW value that
+/// `gen.py --pool-device` fills. The check is independent of gen.py's own `--check`: the committed device appears only
+/// where the fill rewrites it.
+/// - PRESERVE: a fill to the arm64 bed's `/dev/nvme0n1` leaves no `nvme1n1` and still validates.
+/// - DENY: a stray copy of the device elsewhere in the plan fails the check, so a fill could not be total.
+#[test]
+fn generic_pool_device_appears_only_where_the_fill_rewrites_it() {
+    for (name, p) in generic_plans() {
+        assert!(pool_device_only_where_filled(&p), "{name}");
+        let old = p.guard.guard_device.clone().unwrap();
+        // PRESERVE: the per-bed fill (gen.py fill_pool_device), then the plan names only the new device
+        let mut f = p.clone();
+        f.guard.guard_device = Some("/dev/nvme0n1".into());
+        for a in &mut f.guard.workload {
+            if *a == old {
+                *a = "/dev/nvme0n1".into();
+            }
+        }
+        assert!(
+            !serde_json::to_string(&f).unwrap().contains(&old),
+            "{name}: stale {old}"
+        );
+        assert!(pool_device_only_where_filled(&f), "{name}");
+        validate_plan(&f, Target::OffCardDryRun).unwrap();
+        // DENY: a stray copy outside guard_device/argv
+        let mut stray = p.clone();
+        stray.scratch_dir = format!("{}{old}", stray.scratch_dir);
+        assert!(!pool_device_only_where_filled(&stray), "{name}");
+    }
+}
+
 /// WP-M0-11 task 2a, generic-host row (method §4 row 2a; R-A: the card row stays open): each TLS plan is a CT-ID-24 run
 /// of `tikv-pd-fit tls` on the same bed, guard, limits and target as the fit plan of its architecture, with the
 /// `--generic-host` mode, the pool data root and device, and the pass, harness and host markers asserted. Only the
