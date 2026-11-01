@@ -4,7 +4,7 @@
 
 use nv_stx_transport::profile::{
     ClientPolicy, DegradedReason, FabricProtection as P, PathFacts, PathReason, ProtectionSet,
-    Reachability as Reach, RemoteBulkPolicy, SelectionError as E, TransferLeg as Leg,
+    RdmaKind, Reachability as Reach, RemoteBulkPolicy, SelectionError as E, TransferLeg as Leg,
     TransportKind as K, TransportProfile, TransportProfileId, TransportSelection as S,
     select_transport,
 };
@@ -35,6 +35,7 @@ fn profile(id: TransportProfileId) -> TransportProfile {
             (RemoteBulkPolicy::LocalOnly, ClientPolicy::CuObjectOrHttps)
         }
         TransportProfileId::CompatOnly => (RemoteBulkPolicy::CompatOnly, ClientPolicy::HttpsOnly),
+        TransportProfileId::Generic => (RemoteBulkPolicy::RelayBaseline, ClientPolicy::HttpsOnly),
     };
     TransportProfile {
         id,
@@ -64,6 +65,10 @@ fn facts(reach: Reach) -> PathFacts {
     PathFacts {
         peer_admitted: true,
         same_dpu_selected: false,
+        // The `bluefield` facts (SEAM-09 0.4): NIXL is the registered internal-bulk provider and a cuObject server
+        // is registered, so every assertion below is the pre-0.4 behaviour.
+        rdma_provider: Some(RdmaKind::Nixl),
+        cuobject_registered: true,
         reachability: reach,
         alternative_tried: false,
         partial_client_rdma: false,
