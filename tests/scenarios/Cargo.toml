@@ -9,13 +9,14 @@ publish.workspace = true
 [dependencies]
 nv-stx-testkit = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-01"]
-seams-consumed = []
+seams-consumed = ["SEAM-19"]
 layer          = "test"
 role           = "test-harness"
 unsafe-policy  = "forbid"

@@ -2259,7 +2259,7 @@ The `host` profile:
 |---|---|
 | OS | Ubuntu 22.04 AMIs, whose glibc 2.35 equals the SEAM-01 glibc floor. Amazon Linux 2023 (glibc 2.34) is not used |
 | Instance types | Non-burstable only (never the `t` families). The type is recorded in every run record |
-| Data devices | **Instance-store NVMe only, labelled `ephemeral`** [ARCH] (MVP §24 L1778). A device is classified from its NVMe model string, read at preflight, and **fails closed**: a device not positively classified as instance store is not eligible for a pool or for TiKV/PD state. The exact model strings are qualified in the bed's phase 0 and recorded in the EC2 mapping before first use |
+| Data devices | **Instance-store NVMe only, labelled `ephemeral`** [ARCH] (MVP §24 L1778). A device is classified from its NVMe model string, read at preflight, and **fails closed**: a device not positively classified as instance store is not eligible for a pool or for TiKV/PD state. The exact model strings are qualified in the bed's phase 0 and recorded in the EC2 mapping before first use: `schemas/config/presets/ec2-generic-host.v1.toml`, key `instance_store_model_strings`, empty until phase 0 (an empty list makes no device eligible). The runner fills the host guard's list from that file only; a run plan never authors it, and the EBS model string (`Amazon Elastic Block Store`) is refused even when listed |
 | EBS | The root filesystem: OS, installed software, configuration, host journal and the development KMS state `/var/lib/nv-stx/dev/kms` (as D28 (a) places it on fsp01's boot SSD). Never a data pool, never TiKV/PD state (INV-DEP-60) |
 | Durability | Power-loss durability is **not** proven on EC2. A kernel crash or instance kill there establishes crash consistency only, and the record carries `crash-consistency-only`. Instance stop or terminate is never a power-pull test (INV-DEP-60) |
 | Evidence retrieval | All run evidence is copied off the instance **before** any stop, because instance-store data is lost on stop. Soak and durability runs are exempt from the idle stop while they run |
@@ -3292,3 +3292,7 @@ When this seam changes, the following change together in one commit or pull requ
     guarding skill, the registry's section 9 row for OD-DEP-32 and the schedule row.
   - **Not done here:** the code rules tagged D35 item 2 are not implemented, and their CTs are not yet runnable. No
     BlueField rule is relaxed.
+  - **Stacked host-guard PR (lane nv-stx2, same 0.15 draft):** §3.28.4 names the EC2 mapping file
+    `schemas/config/presets/ec2-generic-host.v1.toml` (new, empty `instance_store_model_strings`). The `host` guard
+    profile (§3.28.3) and the fail-closed classification (§3.28.4) are implemented in `nv-stx-testkit` `card-guard`
+    and the runner, with CT-DEP-73 and CT-DEP-74 as unit tests. The card profile is unchanged.

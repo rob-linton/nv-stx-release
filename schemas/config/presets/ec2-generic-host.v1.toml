@@ -1,0 +1,12 @@
+x-nv-stx-seam = "SEAM-19"
+x-nv-stx-seam-version = "0.15"
+
+# EC2 generic-host mapping (SEAM-19 §3.28.4; INV-DEP-60, CT-DEP-74). The host guard profile (§3.28.3) lets a run
+# write only to an NVMe device whose controller model string (`/sys/class/nvme/<ctrl>/model`) is listed here, and
+# the EBS model ("Amazon Elastic Block Store") is refused even if it is listed. The runner fills the guard's list
+# from this file only; a run plan never authors it.
+#
+# Empty means no device is eligible, so every host-profile run fails closed until EC2 phase 0 captures the
+# instance-store model strings (`nvme id-ctrl`) on each qualified instance type and commits them as evidence. Each
+# entry added here cites that evidence.
+instance_store_model_strings = []

@@ -175,6 +175,18 @@ pub(crate) fn nvme0_present(r: &Root) -> bool {
     r.at("/sys/class/nvme/nvme0").exists() && r.at("/dev/nvme0n1").exists()
 }
 
+/// A host-profile guard device present: its controller in sysfs and its namespace block device (`ctrl` and `ns` come
+/// from `guard::nvme_namespace`, so neither holds a `/` or `..`).
+pub(crate) fn guard_device_present(r: &Root, ctrl: &str, ns: &str) -> bool {
+    r.at(&format!("/sys/class/nvme/{ctrl}")).exists() && r.at(&format!("/dev/{ns}")).exists()
+}
+
+/// The NVMe controller's model string (`/sys/class/nvme/<ctrl>/model`, trimmed), or `None` if unreadable.
+pub(crate) fn nvme_model(r: &Root, ctrl: &str) -> Option<String> {
+    r.read(&format!("/sys/class/nvme/{ctrl}/model"))
+        .map(|m| m.trim().to_owned())
+}
+
 /// The NVMe-oF controller with subsystem `nqn` is present.
 pub(crate) fn data_disk_present(r: &Root, nqn: &str) -> bool {
     r.entries("/sys/class/nvme").iter().any(|c| {
