@@ -1,0 +1,342 @@
+//! The production seccomp allowlist (`policy::WORKER_ALLOW`) against the real SDK worker (the `seccomp_worker`
+//! example), exec'd under every implemented control, Landlock included (SEAM-16 0.3 §3.21; design note §3.5 step 3).
+//! Development evidence toward CT-EXT-36, which is a real-card CT: these unit tests are not its qualification, and
+//! the W.5 card window reruns them on the card's glibc.
+//!
+//! Landlock grants the worker what production grants: execute and read in its package tree (here the example's own
+//! directory) and in the runtime-library directories (here every directory holding a shared object mapped into
+//! this test process), read and write in scratch, nothing else.
+//!
+//! The kill-list-only runs (the production program over a default ALLOW) are the controls, and the target the
+//! allowlist was derived from (`strace -f` of `kill_list_only_runs_the_exercise` and `kill_list_only_panic_aborts`;
+//! the record is in the design note).
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+
+use super::*;
+use crate::rpc::hello::BrokerOffer;
+use crate::rpc::proto as bp;
+use crate::rpc::session::{BrokerSession, HELLO_DEADLINE};
+use crate::sandbox::policy::LandlockRule;
+
+const EXAMPLE: &str = "seccomp_worker";
+const INVOKE_DEADLINE: Duration = Duration::from_secs(2);
+/// Bounds one whole worker run (spawn, session, wait); a hang fails the test instead of stalling it.
+const WATCHDOG: Duration = Duration::from_secs(15);
+
+/// The example executable in `<target>/<profile>/examples/`, next to the test binary's `deps` directory. A normal
+/// `cargo test` build links `seccomp_worker-<hash>` and uplifts it to the plain name, which is therefore this build's;
+/// without the plain name the newest hashed executable is used. A missing example is a failure, never a skip.
+fn example_path() -> PathBuf {
+    let me = std::env::current_exe().unwrap();
+    let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
+    if dir.join(EXAMPLE).is_file() {
+        return dir.join(EXAMPLE);
+    }
+    let hashed = format!("{EXAMPLE}-");
+    let newest = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name == EXAMPLE
+                || (name.starts_with(&hashed) && !name.contains('.') && name.len() > hashed.len())
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max();
+    match newest {
+        Some((_, p)) => p,
+        None => panic!(
+            "no {EXAMPLE} executable in {}: build the examples (run `cargo test` without --lib)",
+            dir.display()
+        ),
+    }
+}
+
+/// The runtime-library directories: each directory holding a shared object mapped into this process (the loader,
+/// libc, libgcc_s), found at run time so no arch or distribution path is hard-coded.
+fn library_rules() -> Vec<PathRule> {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let dirs: BTreeSet<PathBuf> = maps
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(5))
+        .filter(|p| p.starts_with('/') && p.contains(".so"))
+        .filter_map(|p| Path::new(p).parent().map(Path::to_path_buf))
+        .collect();
+    assert!(!dirs.is_empty(), "no shared object is mapped into the test");
+    dirs.into_iter()
+        .map(|path| PathRule {
+            path,
+            access: landlock::access(LandlockRule::LibrariesReadExecute),
+        })
+        .collect()
+}
+
+/// The worker's plan: every implemented control; seccomp is the production program with `allow` as its allowlist
+/// and a default KILL, or, for `None`, the kill-list-only control (the same kill list and clone rules over a default
+/// ALLOW). `mode` is the worker's `argv[0]`.
+fn worker_plan(allow: Option<&[&'static str]>, mode: &str) -> SpawnPlan {
+    let mut sc = SandboxPolicy::for_worker(DEFAULT_LIMITS).seccomp;
+    match allow {
+        Some(a) => {
+            assert!(sc.default_kill_process);
+            sc.allow = a.to_vec();
+        }
+        None => {
+            sc.default_kill_process = false;
+            sc.allow.clear();
+        }
+    }
+    let mut p = plan(&IMPLEMENTED, None);
+    p.seccomp = seccomp::compile(&sc).unwrap();
+    let exe_dir = example_path().parent().unwrap().to_path_buf();
+    p.landlock.push(PathRule {
+        path: exe_dir,
+        access: landlock::access(LandlockRule::PackageReadExecute),
+    });
+    p.landlock.extend(library_rules());
+    p.argv = vec![CString::new(mode).unwrap()];
+    p
+}
+
+fn offer() -> BrokerOffer {
+    BrokerOffer {
+        rpc_min: 1,
+        rpc_max: 1,
+        known_features: 0,
+        required_features: 0,
+        pinned_digest: [0x22; 32],
+        launched_digest: [0x22; 32],
+        spawn_nonce: [0x11; 32],
+    }
+}
+
+fn hook(name: &str) -> HookId {
+    HookId::from_name(name).unwrap()
+}
+
+fn ctx() -> bp::InvocationContext {
+    bp::InvocationContext {
+        invocation_id: vec![1, 2, 3, 4],
+        hook: 0,
+        binding_set_generation: 7,
+        deadline_ms: 0,
+    }
+}
+
+fn md(pairs: &[(&str, &str)]) -> bp::MetadataInput {
+    bp::MetadataInput {
+        user_metadata: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        content_type: "text/csv".to_owned(),
+    }
+}
+
+type Outcomes = Vec<Result<GateOutcome, ExtError>>;
+type Script = fn(&mut BrokerSession<UnixDatagram>) -> Outcomes;
+
+/// What one worker run produced: the script's outcomes (`None` when the session never started, that is no valid
+/// `HELLO`) and how the worker ended.
+#[derive(Debug, PartialEq)]
+struct Run {
+    outcomes: Option<Outcomes>,
+    exit: WorkerExit,
+}
+
+/// The SDK loop's paths: HELLO, `put.admit` Continue and Deny, `head.admit`, and one input near the 64 KiB control
+/// body limit (the allocator's growth path); then `GOAWAY` and close.
+fn exercise(s: &mut BrokerSession<UnixDatagram>) -> Outcomes {
+    let big = "x".repeat(60 * 1024);
+    vec![
+        s.invoke(
+            hook("put.admit"),
+            ctx(),
+            md(&[("dataset-id", "ds-42")]),
+            INVOKE_DEADLINE,
+        ),
+        s.invoke(hook("put.admit"), ctx(), md(&[]), INVOKE_DEADLINE),
+        s.invoke(hook("head.admit"), ctx(), md(&[]), INVOKE_DEADLINE),
+        s.invoke(
+            hook("put.admit"),
+            ctx(),
+            md(&[("dataset-id", big.as_str())]),
+            INVOKE_DEADLINE,
+        ),
+    ]
+}
+
+fn exercise_ok() -> Outcomes {
+    vec![
+        Ok(GateOutcome::Continue),
+        Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required"),
+        }),
+        Ok(GateOutcome::Continue),
+        Ok(GateOutcome::Continue),
+    ]
+}
+
+/// One `put.admit` (the `panic` mode panics in it).
+fn one_put(s: &mut BrokerSession<UnixDatagram>) -> Outcomes {
+    vec![s.invoke(
+        hook("put.admit"),
+        ctx(),
+        md(&[("dataset-id", "ds-42")]),
+        INVOKE_DEADLINE,
+    )]
+}
+
+/// Spawns the worker under `p`, runs `script` over a checked session, closes it and waits. Everything runs on one
+/// helper thread (the worker's parent-death signal is tied to the thread that spawned it), bounded by `WATCHDOG`.
+/// The reaped worker must leave no process behind.
+fn run_worker(p: SpawnPlan, script: Script) -> Run {
+    let exe = OwnedFd::from(File::open(example_path()).unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (b, w) = pair();
+        let child = spawn(&p, &exe, w).unwrap();
+        let pid = child.pid();
+        let peer = ExpectedPeer {
+            pid,
+            uid: rustix::process::getuid().as_raw(),
+        };
+        let outcomes = match BrokerSession::start(b, &offer(), HELLO_DEADLINE, &peer) {
+            Ok(mut s) => {
+                let r = script(&mut s);
+                s.goaway("test done");
+                Some(r)
+            }
+            Err(_) => None,
+        };
+        let exit = child.wait().unwrap();
+        let _ = tx.send((Run { outcomes, exit }, pid));
+    });
+    let (run, pid) = rx
+        .recv_timeout(WATCHDOG)
+        .expect("the worker run did not finish: a hang");
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "worker {pid} was not reaped"
+    );
+    run
+}
+
+#[test]
+fn kill_list_only_runs_the_exercise() {
+    // control: the real SDK worker, exec'd under every implemented control (Landlock included), serves the whole
+    // exercise when only the kill list applies
+    assert_eq!(
+        run_worker(worker_plan(None, "worker"), exercise),
+        Run {
+            outcomes: Some(exercise_ok()),
+            exit: WorkerExit::Exited(0)
+        }
+    );
+}
+
+#[test]
+fn kill_list_only_lets_the_forbidden_worker_run() {
+    // control for the DENY test: the `forbidden` worker's `socket` call is not on the kill list, so without the
+    // allowlist's default KILL it serves normally
+    assert_eq!(
+        run_worker(worker_plan(None, "forbidden"), exercise),
+        Run {
+            outcomes: Some(exercise_ok()),
+            exit: WorkerExit::Exited(0)
+        }
+    );
+}
+
+#[test]
+fn kill_list_only_panic_aborts() {
+    // control for the panic test: a panicking hook ends the worker through the SDK's abort hook
+    let run = run_worker(worker_plan(None, "panic"), one_put);
+    assert_eq!(run.exit, WorkerExit::Signaled(libc::SIGABRT), "{run:?}");
+    assert!(matches!(run.outcomes.as_deref(), Some([Err(_)])), "{run:?}");
+}
+
+#[cfg(target_arch = "x86_64")]
+mod derived {
+    use super::*;
+    use crate::sandbox::policy::WORKER_ALLOW;
+
+    #[test]
+    fn allowlist_runs_the_real_sdk_worker() {
+        // PRESERVE: under the production program (default KILL plus WORKER_ALLOW) the real worker serves the whole
+        // exercise and exits cleanly
+        assert_eq!(
+            run_worker(worker_plan(Some(WORKER_ALLOW), "worker"), exercise),
+            Run {
+                outcomes: Some(exercise_ok()),
+                exit: WorkerExit::Exited(0)
+            }
+        );
+    }
+
+    #[test]
+    fn allowlist_kills_a_forbidden_syscall() {
+        // DENY: one `socket` call (not on the kill list, so only the default KILL can stop it) kills the worker
+        // before its HELLO; `kill_list_only_lets_the_forbidden_worker_run` is the control
+        assert_eq!(
+            run_worker(worker_plan(Some(WORKER_ALLOW), "forbidden"), exercise),
+            Run {
+                outcomes: None,
+                exit: WorkerExit::Signaled(libc::SIGSYS)
+            }
+        );
+    }
+
+    #[test]
+    fn allowlist_is_not_vacuous() {
+        // falsification of PRESERVE: without `recvfrom` (how the SDK reads LAUNCH) the same worker is killed before
+        // its HELLO, so the positive test depends on the list, not on a filter that allows everything
+        let short: Vec<&'static str> = WORKER_ALLOW
+            .iter()
+            .copied()
+            .filter(|s| *s != "recvfrom")
+            .collect();
+        assert_eq!(short.len() + 1, WORKER_ALLOW.len());
+        assert_eq!(
+            run_worker(worker_plan(Some(&short), "worker"), exercise),
+            Run {
+                outcomes: None,
+                exit: WorkerExit::Signaled(libc::SIGSYS)
+            }
+        );
+    }
+
+    #[test]
+    fn allowlist_keeps_a_panic_a_panic() {
+        // a plugin crash stays distinguishable from a sandbox violation: SIGABRT, as under the kill list alone
+        let run = run_worker(worker_plan(Some(WORKER_ALLOW), "panic"), one_put);
+        assert_eq!(run.exit, WorkerExit::Signaled(libc::SIGABRT), "{run:?}");
+        assert!(matches!(run.outcomes.as_deref(), Some([Err(_)])), "{run:?}");
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[test]
+fn unqualified_arch_fails_closed_at_exec() {
+    // no list is derived for this arch yet: the production program (empty WORKER_ALLOW) kills the worker at
+    // `execveat`, so an unqualified arch fails closed rather than running unconfined
+    assert!(crate::sandbox::policy::WORKER_ALLOW.is_empty());
+    assert_eq!(
+        run_worker(
+            worker_plan(Some(crate::sandbox::policy::WORKER_ALLOW), "worker"),
+            exercise
+        ),
+        Run {
+            outcomes: None,
+            exit: WorkerExit::Signaled(libc::SIGSYS)
+        }
+    );
+}

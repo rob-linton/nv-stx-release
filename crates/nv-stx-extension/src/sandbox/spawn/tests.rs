@@ -21,6 +21,8 @@ use crate::sandbox::plan::{IMPLEMENTED, PathRule, Rlimits, WorkerPaths};
 use crate::sandbox::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use crate::sandbox::{landlock, seccomp};
 
+mod allowlist;
+
 static PKG: OnceLock<PathBuf> = OnceLock::new();
 static PKG_FILE: OnceLock<CString> = OnceLock::new();
 static PKG_NEW: OnceLock<CString> = OnceLock::new();

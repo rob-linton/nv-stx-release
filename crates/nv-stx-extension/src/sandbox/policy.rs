@@ -62,9 +62,52 @@ pub struct SeccompPolicy {
     pub clone_without_namespace_flags_only: bool,
     /// `clone3` answers `ENOSYS` (its flags sit behind a pointer seccomp cannot inspect).
     pub clone3_enosys: bool,
-    /// Explicit allow list, generated from the SDK runtime's needs (slice 3); empty until then.
+    /// Explicit allow list: [`WORKER_ALLOW`] for the build target in the production policy.
     pub allow: Vec<&'static str>,
 }
+
+/// The syscalls the real SDK worker makes from the seccomp install onwards (`execveat`, the loader, std start-up, the
+/// `nvwk/1` loop and the panic-abort path), derived from an `strace -f` trace of the kill-list-only
+/// `seccomp_worker` runs, not chosen by hand (design note §3.5 step 3 holds the command and the counts). It must be
+/// re-derived whenever the SDK runtime changes. `execveat` stays allowed after exec because the filter is inherited;
+/// Landlock `EXECUTE` limits what can be exec'd to the package tree and the runtime libraries.
+#[cfg(target_arch = "x86_64")]
+pub const WORKER_ALLOW: &[&str] = &[
+    "access",
+    "arch_prctl",
+    "brk",
+    "close",
+    "execveat",
+    "exit_group",
+    "fcntl",
+    "fstat",
+    "getpid",
+    "getrandom",
+    "gettid",
+    "mmap",
+    "mprotect",
+    "munmap",
+    "newfstatat",
+    "openat",
+    "poll",
+    "pread64",
+    "prlimit64",
+    "read",
+    "readlink",
+    "recvfrom",
+    "rseq",
+    "rt_sigaction",
+    "set_robust_list",
+    "set_tid_address",
+    "sigaltstack",
+    "tgkill",
+    "write",
+];
+
+/// Not yet derived for this architecture: empty, so the production program kills the worker at `execveat` itself
+/// (fail-closed; `unqualified_arch_fails_closed_at_exec`). The aarch64 list is derived on the aarch64 builder.
+#[cfg(not(target_arch = "x86_64"))]
+pub const WORKER_ALLOW: &[&str] = &[];
 
 /// Syscalls that always kill a worker (SEAM-16 0.2 §3.21 "Syscalls").
 pub const ALWAYS_KILL: [&str; 18] = [
@@ -188,7 +231,7 @@ impl SandboxPolicy {
                 kill: ALWAYS_KILL.to_vec(),
                 clone_without_namespace_flags_only: true,
                 clone3_enosys: true,
-                allow: Vec::new(),
+                allow: WORKER_ALLOW.to_vec(),
             },
             no_new_privs: true,
             limits,
