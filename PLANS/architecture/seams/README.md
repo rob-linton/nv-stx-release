@@ -918,7 +918,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 |---|---|---|---|---|
 | OD-AUZ-01 | Where SigV4 secrets are unsealed | (d) `CredentialAuthority` in nv-stx-storage beside the CP-019 broker; nv-stx-lb derives only through SEAM-08 C2 method 4 (SEAM-03 OD-MD-12) and implements `SigningKeyProvider` in nv-stx-lb | M0 with SEAM-13, SEAM-07, SEAM-08 … | open |
 | OD-AUZ-02 | Custody and AEAD for the credential sealing key (management tokens are opaque and need no MAC key, OD-AUZ-14) | (a): identity must work without data KMS (ADMIN §3 L97); align with OD-DM-08; the credential … | M0 with SEAM-13 | closed in draft |
-| OD-AUZ-03 | Password hash | (a) default with (b) as a selectable named policy; FIPS certification is not a product requirement … | M0 after A78AE measurement | open |
+| OD-AUZ-03 | Password hash | Closed (WP-M0-10): (a) default with (b) as a selectable named policy; Argon2id from the pinned `argon2` 0.6.0 (aws-lc-rs has none); the A78AE timing is owed and can move m/t only between the default and the floor | M0 after A78AE measurement | closed in draft |
 | OD-AUZ-04 | Capability authentication | (a), defined in §3.15.1: TLS exporter on mTLS, X25519 ECDH + HKDF on Unix-domain sockets, keyed by SEAM-08 HELLO `cap_key_id` | M0 with SEAM-08, SEAM-13 | open |
 | OD-AUZ-05 | Expiry time base on cards with unreliable clocks | (b), aligning OD-RPC-09 | M0 with SEAM-06, SEAM-08 | open |
 | OD-AUZ-06 | Guard granularity | Follows SEAM-03 OD-MD-07 (stripes, S = K = 16, benchmark in M1) and OD-MD-24 (a) (namespace mirrors), with the same defaults | M0 with SEAM-03 (S benchmark M1) | open |
