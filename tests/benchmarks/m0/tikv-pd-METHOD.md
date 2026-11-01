@@ -330,7 +330,7 @@ timeout is `NoData`. The cluster is restored to healthy before the next case.
 |---|---|---|---|---|---|---|
 | 1 | Pins and qualification route | §1, §2.1 on the builder; on the card: start, `--version`, `ldd` and a client round trip with the fork against v8.5.8 | CT-MD-38 (pin recorded) | Release and commit as §1.1; glibc resolves; client transaction commits | A tarball with one flipped byte must fail the hash check | off card + real-card |
 | 2 | Fit: idle/loaded CPU and RSS, write amplification, startup time; start-up preconditions | §3 | CT-MD-39 (BF3 half) | All values recorded with their conditions; startup succeeds with the §3.3 config; no baseline service restarted | §3.1 item 4: with the mount absent (simulated by pointing the check at an unmounted path in a dry run) the unit must not start and nothing appears on the boot SSD | real-card |
-| 2a | Listener TLS (F15) | Run-scoped test `meta` and `svc` CAs in `.nv-stx-dev/` (never committed). Census every listener (`ss -ltnp` for the two PIDs, including PD's ephemeral loopback listeners); connect to each with (a) no client cert, (b) a `svc` leaf, (c) an expired `meta` leaf, (d) a valid `meta` leaf; record certificate reload without restart (OD-ID-16) | CT-ID-24 (TiKV/PD half) | Only (d) succeeds on every listener | (d) is the positive control; a listener where (a) succeeds fails the case | real-card |
+| 2a | Listener TLS (F15) | Run-scoped test `meta` and `svc` CAs in `.nv-stx-dev/` (never committed). Census every listener (`ss -ltnp` for the two PIDs, including PD's ephemeral loopback listeners); connect to each with (a) no client cert, (b) a `svc` leaf, (c) an expired `meta` leaf, (d) a valid `meta` leaf; record certificate reload without restart (OD-ID-16) | CT-ID-24 (TiKV/PD half) | Only (d) succeeds on every listener | (d) is the positive control; a listener where (a) succeeds fails the case | real-card (open, `NOT_AVAILABLE` while the card is held); generic-host row added (D35 R-A, §7.7) |
 | 3 | Broker prototype over the real cluster | Seeded two-tenant × two-namespace fixture with identical bucket/key names. Every broker path including empty prefix, range end and admin operations; foreign-scope rejection; continuation tokens. Admin and metadata-health callers only over SEAM-12 `storage.broker.local` 0x0026 (`/run/nv-stx/mdbroker/broker.sock`), never `nvrpc/1` | CT-MD-08, CT-MD-09, CT-MD-10, CT-MD-17 (real-card half) | Every forbidden case rejected with its `MD_*` code before submission | Each rejection paired with the permitted operation on the same fixture (own-scope scan returns the seeded rows; own continuation resumes). Falsification: a test double with the scope check removed must fail CT-MD-08 and CT-MD-09 | real-card |
 | 4 | Pessimistic locks and the shared guard (OD-IO-05, OD-LK-04); ambiguous commit; TSO accessor and lease clock margins (OD-MD-16, OD-ERR-16); keyspace mode (OD-MD-08); GC/safe-point APIs; registration and fencing with several broker processes | Fault hooks in the prototype; kill broker/TiKV between publication steps; injected commit timeouts; races against an abandonment CAS; GC advancement racing lease registration | CT-MD-11, CT-MD-12, CT-MD-24 (protocol half), CT-MD-25, CT-MD-33 | Never a partial head/version/index/outbox; exactly one of commit/abandon wins; safe point monotonic; quorum loss fails mutations and fresh reads | Each GC case paired with a successful valid-snapshot read under active GC; CT-MD-33 only after a positive precheck. Several broker processes on one card are protocol evidence only, never quorum | real-card (protocol) |
 | 4a | PD/TiKV after a backwards clock step (F31) | Persisted single-member cluster started with wall clock behind PD's saved TSO, then clock stepped forward; record TSO monotonicity/continuity, TSO-vs-wall gap, lease expiry, GC safe-point candidate, TLS failures | CT-MD-24 (with its paired valid-snapshot read) | TSO never goes backwards; leases expire by TSO rules | Paired valid-snapshot read | real-card (protocol), in a post-reboot window: register row R12 (reboot), covered by the operator's standing approval of 1 November 2026, with its undo, after the reserved clock CTs and before the §6.5 clock step. The card clock is never set back by hand; the shared builder cannot host this case (no sudo) |
@@ -502,6 +502,45 @@ generic-host benchmark definition (`benchmark.v1` with `level = "generic-host"`)
   - `tikv-pd-fit` builds each row with `sample_row`;
   - the test `benchmark_metric_paths_are_what_fit_emits` checks every path in the definition file against the tool.
 - **The generic-host definition** uses the same names when it is written after #260.
+
+### 7.7 Listener TLS (task 2a) on the generic host
+
+The generic-host row of §4 task 2a (CT-ID-24, TiKV/PD half). The card row stays open, `NOT_AVAILABLE` while the card
+is held (D35 R-A). Generic results never satisfy it.
+
+- **Harness.** `tikv-pd-fit tls <bin-dir> <data-root> <device> --generic-host`.
+  - Preconditions as `fit`.
+  - Run-scoped PKI (`pki.rs`, SEAM-13 §3.12 profile): ECDSA P-384 `meta` and `svc` issuing CAs, ECDSA P-256 leaves.
+    Keys are 0600 in a 0700 directory under the data root, removed on every exit path.
+  - PD and TiKV start with `https` URLs and `[security]` paths.
+  - **Census** (`probe.rs`): every TCP listener of the two PIDs, from `/proc/net/tcp{,6}` and their socket
+    descriptors, including PD's ephemeral loopback listeners.
+  - **Probes**: each listener is probed as (a) no certificate, (b) an `svc` leaf, (c) an expired `meta` leaf, (d) a
+    valid `meta` leaf, and (e) a plaintext HTTP/2 preface. The client offers TLS 1.3 and 1.2 on aws-lc-rs and records
+    the negotiated version, suite and group.
+  - **Reload** (OD-ID-16): the served leaf is replaced on disk, and every listener is watched in one 90 s window.
+- **Pass rule (row 2a).**
+  - "Accepted" means the handshake completed with no alert and the server answered or closed with `close_notify`.
+  - A listener **fails** if (a), (b), (c) or (e) is accepted, or if it is not TLS.
+  - It is **NO DATA** if (d) is not accepted, a case is silent, or the probe cannot connect.
+  - The run fails if any listener fails, is NO DATA if any listener is NO DATA or a known port (2379, 2380, 20160,
+    20180) is missing, and passes only otherwise. An unhealthy harness (PD health and the store Up with a leader,
+    checked over TLS after start and before stop) is NO DATA.
+- **Plans.** `d35-md-tikv-pd-tls-generic-{x86_64,arm64}-1` (`runs/gen.py` `generic_tls`): the fit plans' bed, guard,
+  limits and target, with workload `tls`, 900 s, and asserting `"verdict": "pass"` and `"harness": "healthy"`.
+  `m0_run_plans::generic_tls_plans_are_the_fit_bed_with_the_tls_workload` keeps them equal to the fit bed.
+- **What the pinned build did off card** (2 November 2026, `evidence/runs/wp-m0-11-tikv-pd-tls-offcard-20261102/`,
+  label `offcard`):
+  - PD 2379, PD 2380 and TiKV 20160 pass, and reload a replaced leaf in under 0.02 s.
+  - **TiKV status 20180 fails.** It speaks TLS 1.2 only and serves a client with no certificate, an `svc` leaf or an
+    expired leaf (`HTTP/1.1 404` to `GET /`). It did not reload within 90 s.
+  - PD's two ephemeral `proxy.go` listeners reset every connection (NO DATA).
+  - Expect the same verdict on the beds until a configuration change is qualified. `cert-allowed-cn` is a hypothesis
+    (OD-ID-16 "name restriction"). The decision on that change is SEAM-13's (owner lane nv-stx7; nv-stx records
+    OD-ID-16 under the Gate B1 freeze, WP-M0-19). The run reports the finding and does not adjust the pass rule.
+    Qualification runs (purpose `qualification`, not CT) follow in a separate change, as nv-stx asked on 2 November
+    2026: `cert-allowed-cn` on every listener, the status port's binding (already 127.0.0.1 here) or disabling, and
+    which status endpoints answer an unauthenticated client.
 
 ## Appendix A. Off-card builder verification, 1 November 2026
 

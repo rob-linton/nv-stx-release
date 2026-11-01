@@ -36,6 +36,7 @@ tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-featur
 [dev-dependencies]
 aws-lc-rs  = { workspace = true }
 object     = { workspace = true }
+rcgen      = { workspace = true }   # run-scoped test CAs of the `tls` subcommand (WP-M0-11 task 2a); test layer only
 rustix     = { workspace = true }
 serde_json = { workspace = true }
 
