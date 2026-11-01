@@ -819,14 +819,23 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             return reject(DepCode::DependencyMissing, d.name.clone());
         }
     }
-    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider are not implemented here: refused, never passed)
+    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider: V12 runs; V8-V11 are not implemented, so refused, never passed)
+    // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing check refuses rather than passes.
     if matches!(
         m.artifact_kind,
         ArtifactKind::Plugin | ArtifactKind::Provider
     ) {
+        if let Some(ext) = &m.extension
+            && let Err(p) = crate::extension::check_error_declarations(ext)
+        {
+            return reject(
+                DepCode::ExtPackageRejected,
+                format!("error_declaration_invalid: {p}"),
+            );
+        }
         return reject(
             DepCode::ExtensionChecksNotImplemented,
-            "SEAM-16 V8-V12 are not implemented by this verifier",
+            "SEAM-16 V8-V11 are not implemented by this verifier",
         );
     }
     if !m.privileges.is_empty() {

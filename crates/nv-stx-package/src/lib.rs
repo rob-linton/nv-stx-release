@@ -2,7 +2,8 @@
 //!
 //! Contract: `PLANS/architecture/seams/SEAM-19-deployment-runtime.md` §3.14-§3.15 and
 //! `schemas/formats/artifact-container.v1.md`; `PLANS/architecture/seams/SEAM-16-plugin-extension.md` owns the
-//! `extension` object and V8-V12, which are not implemented yet (step 8 refuses `plugin`/`provider` artifacts).
+//! `extension` object and V8-V12 ([`extension`]): V12 (declared `errors[]`) is implemented, V8-V11 are not yet, so
+//! step 8 still refuses every `plugin`/`provider` artifact after V12 passes.
 //!
 //! - [`verify_stream`] / [`verify_slice`]: SEAM-19 §3.15 steps 2-14 with bounded memory.
 //! - [`ArtifactWriter`]: the `.nvx` v1 writer (two-pass, streaming).
@@ -26,6 +27,7 @@ pub mod assemble;
 pub mod digest;
 pub mod dsse;
 pub mod error;
+pub mod extension;
 pub mod json;
 pub mod manifest;
 pub mod tar;
