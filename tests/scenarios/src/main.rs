@@ -775,11 +775,16 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let window = match window_guard_device(
-        &mut plan,
-        &plan_path,
-        arg(args, "--guard-device").as_deref(),
-    ) {
+    let flag = arg(args, "--guard-device");
+    if args.iter().any(|a| a == "--guard-device")
+        && flag.as_deref().is_none_or(|v| v.starts_with("--"))
+    {
+        eprintln!(
+            "nv-stx-scenarios: --guard-device needs a /dev/nvme<N>n<M> value; nothing was run"
+        );
+        return ExitCode::from(2);
+    }
+    let window = match window_guard_device(&mut plan, &plan_path, flag.as_deref()) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("nv-stx-scenarios: {e}; nothing was run");
