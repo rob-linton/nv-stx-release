@@ -59,8 +59,10 @@ fn bdf(s: &str) -> bool {
         && hex_lower(&s[11..12], 1)
 }
 
+/// `nqn = 1*178(sel-char without "/")` (SEAM-26 0.2): "blk/nvmeof." (11) + 178 + "/" + 10 digits is the 200-byte
+/// SEAM-02 §3.7a selector cap; a longer NQN (NVMe allows 223) is refused, never truncated.
 fn nqn(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|c| sel_char(c) && c != b'/')
+    (1..=178).contains(&s.len()) && s.bytes().all(|c| sel_char(c) && c != b'/')
 }
 
 fn fn_or_sf(s: &str) -> Option<&str> {
@@ -128,6 +130,30 @@ fn selector_ok(s: &str) -> bool {
                     (1..=64).contains(&id.len())
                 };
                 return id_ok && digits(ns, 1, 10);
+            }
+        }
+        // the eMMC form of SEAM-26 0.2: `mmc-host = "acpi." 1*8lcalnum ":" 1*16lcalnum / "acpipath." 1*120path-char
+        // / "dt." 1*150path-char`, a position (the host controller), never a kernel name or the CID; a host path has
+        // no literal "/" (written %2f), so one controller has one selector
+        if let Some(h) = r.strip_prefix("mmc.") {
+            let lcalnum = |t: &str, max: usize| {
+                (1..=max).contains(&t.len())
+                    && t.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            };
+            let path = |t: &str, max: usize| {
+                (1..=max).contains(&t.len()) && t.bytes().all(|c| sel_char(c) && c != b'/')
+            };
+            if let Some(a) = h.strip_prefix("acpi.") {
+                return a
+                    .split_once(':')
+                    .is_some_and(|(hid, uid)| lcalnum(hid, 8) && lcalnum(uid, 16));
+            }
+            if let Some(p) = h.strip_prefix("acpipath.") {
+                return path(p, 120);
+            }
+            if let Some(p) = h.strip_prefix("dt.") {
+                return path(p, 150);
             }
         }
         return false;
@@ -271,9 +297,40 @@ fn wp_m0_04_selector_grammar_accepts_canonical_and_refuses_the_rest() {
         "clock/phc.0000:03:00.0",
         "rec/rshim",
         "rec/bmc-console",
+        // eMMC forms of SEAM-26 0.2. SYNTHETIC: every HID, UID and path here is invented for the grammar test; none
+        // is a BF3 or vendor fact (the card's identifier is "qualify in M0", verify on the card)
+        "blk/mmc.acpi.test0001:0",
+        "blk/mmc.acpipath.%5c_sb_.test0",
+        "blk/mmc.dt.%2ftestsoc%2ftestmmc%40e1000000",
     ] {
         assert!(selector_ok(ok), "{ok}");
     }
+    // the eMMC form names a position: kernel enumeration names, upper case, the CID, empty parts and a literal "/"
+    // inside a host path are refused (synthetic values)
+    for bad in [
+        "blk/mmc.mmcblk0",
+        "blk/mmc.mmc0:0001",
+        "blk/mmc.acpi.TEST0001:0",
+        "blk/mmc.acpi.:0",
+        "blk/mmc.acpi.test0001:",
+        "blk/mmc.acpi.test00012:0",
+        "blk/mmc.dt./testsoc/testmmc%40e1000000",
+        "blk/mmc.acpipath.\\_SB_.TEST0",
+        "blk/mmc.acpipath.",
+        "blk/mmc.cid.0123456789abcdef0123456789abcdef",
+        "blk/mmc.dt.",
+    ] {
+        assert!(!selector_ok(bad), "{bad}");
+    }
+    // nqn is bounded at 178 bytes: with the longest nsid that is exactly the 200-byte selector cap (nv-stx review)
+    let at = format!("blk/nvmeof.{}/1234567890", "n".repeat(178));
+    assert_eq!(at.len(), 200);
+    assert!(selector_ok(&at));
+    assert!(!selector_ok(&format!("blk/nvmeof.{}/1", "n".repeat(179))));
+    assert!(selector_ok(&format!("ctrl/nvmeof.{}", "n".repeat(178))));
+    assert!(!selector_ok(&format!("ctrl/nvmeof.{}", "n".repeat(179))));
+    assert!(!selector_ok(&format!("blk/mmc.dt.{}", "a".repeat(151))));
+    assert!(selector_ok(&format!("blk/mmc.dt.{}", "a".repeat(150))));
     for bad in [
         "esw/0000:03:00.A", // upper case is not canonical
         "esw/03:00.0",      // domain required
