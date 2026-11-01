@@ -4,7 +4,9 @@
 //! INV-WS-11); the identity check must still tell it apart.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use nv_stx_cp_019_tikv_metadata::client::{ForeignCryptoProvider, install_crypto_provider};
+use nv_stx_cp_019_tikv_metadata::client::{
+    ForeignCryptoProvider, aws_lc_is_process_default, install_crypto_provider,
+};
 use nv_stx_errors::{NvStxError, err};
 use rustls::crypto::aws_lc_rs;
 
@@ -15,6 +17,8 @@ fn cp019_foreign_default_provider_is_refused() {
     foreign
         .install_default()
         .expect("harness: first install in this binary");
+    // the query tells the foreign default apart too
+    assert!(!aws_lc_is_process_default());
 
     let e = install_crypto_provider().unwrap_err();
     assert_eq!(e.code().name(), Some("ERR_INTERNAL"));

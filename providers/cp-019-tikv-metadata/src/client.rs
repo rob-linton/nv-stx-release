@@ -61,6 +61,12 @@ fn is_aws_lc(p: &CryptoProvider) -> bool {
         && suites(p) == suites(&ours)
 }
 
+/// Whether aws-lc-rs is the process-default rustls provider right now. Installs nothing: a startup test uses it to
+/// show that its startup path, not the check, installed the provider.
+pub fn aws_lc_is_process_default() -> bool {
+    CryptoProvider::get_default().is_some_and(|p| is_aws_lc(p))
+}
+
 /// Installs aws-lc-rs as the process-default rustls crypto provider, or confirms it is already the default. Run it
 /// before building any TiKV client. Any other provider already installed is refused (`ERR_INTERNAL`) rather than
 /// used for the meta plane.

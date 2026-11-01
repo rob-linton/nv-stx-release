@@ -3,7 +3,7 @@
 //! install panics) and `crypto_provider_foreign.rs` (another provider already installed is refused).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use nv_stx_cp_019_tikv_metadata::client::install_crypto_provider;
+use nv_stx_cp_019_tikv_metadata::client::{aws_lc_is_process_default, install_crypto_provider};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
 #[test]
@@ -12,7 +12,11 @@ fn cp019_installed_provider_is_aws_lc_and_client_tls_builds() {
         CryptoProvider::get_default().is_none(),
         "harness: nothing installed before"
     );
+    // the read-only query installs nothing
+    assert!(!aws_lc_is_process_default());
+    assert!(CryptoProvider::get_default().is_none());
     install_crypto_provider().expect("first install");
+    assert!(aws_lc_is_process_default());
     install_crypto_provider().expect("second call is accepted");
 
     // independent oracle: the installed default has aws-lc-rs's key provider and its exact cipher-suite list
