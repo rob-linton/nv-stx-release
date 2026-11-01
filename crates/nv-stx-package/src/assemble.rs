@@ -65,7 +65,8 @@ pub struct DevPackage {
 pub enum AssembleError {
     /// The build record is unreadable or lacks a field.
     Record(String),
-    /// The build record does not describe this binary, or describes a dirty release.
+    /// The build record does not describe this binary, describes a dirty release, or is an example record
+    /// (SEAM-01 INV-WS-50: test tooling is never packaged).
     Binding(String),
     /// The resulting manifest does not satisfy the manifest schema or its cross-references.
     Manifest(String),
@@ -113,6 +114,30 @@ pub fn dev_package_from_dist(
             "record names artifact {artifact:?}, the dist directory holds {:?}",
             d.artifact
         )));
+    }
+    // SEAM-01 INV-WS-50: an `xtask dist --example` record is test tooling and is never packaged. This is the
+    // build record's own `artifact_kind` (bin | example, `bin` when absent), not the manifest's
+    // `DevPackOptions::artifact_kind` (core, plugin, ...); a value outside the enum is a malformed record, never `bin`.
+    let record_kind = match rec.get("artifact_kind") {
+        None => "bin",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| AssembleError::Record("artifact_kind is not a string".into()))?,
+    };
+    match record_kind {
+        "bin" => {}
+        "example" => {
+            return Err(AssembleError::Binding(
+                "an example build record (artifact_kind = \"example\") is test tooling and is never \
+                 packaged (SEAM-01 INV-WS-50)"
+                    .into(),
+            ));
+        }
+        other => {
+            return Err(AssembleError::Record(format!(
+                "artifact_kind {other:?} is neither \"bin\" nor \"example\""
+            )));
+        }
     }
     // SEAM-19 INV-DEP-51: the record must describe exactly this binary (the writer checks only the manifest's own
     // cross-references, so the content binding is checked here; the self-verify repeats it at step 4)

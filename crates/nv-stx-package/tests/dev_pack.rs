@@ -197,6 +197,47 @@ fn refuses_what_does_not_bind() {
     ));
 }
 
+/// SEAM-01 INV-WS-50: an `xtask dist --example` record is never packaged. The build record's `artifact_kind`
+/// alone decides; the manifest options (`opts().artifact_kind`) stay the same in every case.
+#[test]
+fn example_records_are_never_packaged() {
+    let bin = elf();
+    let with_kind = |k: Value| {
+        let mut r = record(&bin, "release", &[], false);
+        r["artifact_kind"] = k;
+        r
+    };
+    // DENY: an example record, whatever bytes come with it
+    match pack(&bin, &with_kind(json!("example")), &opts()) {
+        Err(AssembleError::Binding(m)) => assert!(m.contains("INV-WS-50"), "{m}"),
+        other => panic!("example record was not refused as a binding error: {other:?}"),
+    }
+    // DENY: a value outside the schema enum is a malformed record, never read as `bin`
+    for k in [
+        json!("lib"),
+        json!("Example"),
+        json!(""),
+        json!(1),
+        json!(null),
+    ] {
+        assert!(
+            matches!(
+                pack(&bin, &with_kind(k.clone()), &opts()),
+                Err(AssembleError::Record(_))
+            ),
+            "{k}"
+        );
+    }
+    // PRESERVE (and falsification: only the field changed): `bin` packs. Verifying a package whose record
+    // carries the field is not asserted here: the step-4 verifier still mirrors the pre-0.6 record schema
+    // and refuses any `artifact_kind` (found by this test, 1 Nov 2026); aligning it with SEAM-01 0.6 is a
+    // §3.15 change of the SEAM-19 contract, with its golden cases. Records xtask writes for bins omit the field and
+    // verify (the PRESERVE below, and every other test in this file).
+    assert!(pack(&bin, &with_kind(json!("bin")), &opts()).is_ok());
+    // PRESERVE: a record without the field (bins, and records written before SEAM-01 0.6) packs
+    assert!(pack(&bin, &record(&bin, "release", &[], false), &opts()).is_ok());
+}
+
 #[test]
 fn target_checks_bite_against_real_facts() {
     // the declared kernel floor above the card's kernel is refused by the verifier on fsp01 facts (step 5)
