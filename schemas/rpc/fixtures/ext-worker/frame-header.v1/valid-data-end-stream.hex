@@ -1,0 +1,10 @@
+# last DATA frame of stream 3, END_STREAM set (SEAM-16 0.3 §3.12.2)
+# expect: ok
+# max_body: 65536
+4E 56 57 4B              # magic "NVWK"
+01                       # frame_version 1
+13                       # frame_type 0x13 DATA
+00 01                    # flags 0x0001 END_STREAM
+00 00 00 00 00 00 00 03  # stream_id 3 (broker-initiated, odd)
+00 00 01 00              # body_len 256
+00 00 00 00              # reserved

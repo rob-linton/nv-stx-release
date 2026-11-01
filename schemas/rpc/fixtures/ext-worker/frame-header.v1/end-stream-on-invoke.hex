@@ -1,0 +1,10 @@
+# END_STREAM (0x0001) is defined only on DATA (SEAM-16 0.3 §3.12.2); on INVOKE it is a protocol violation
+# expect: UndefinedFlags
+# max_body: 65536
+4E 56 57 4B              # magic "NVWK"
+01                       # frame_version 1
+10                       # frame_type 0x10 INVOKE
+00 01                    # flags 0x0001 END_STREAM (not allowed here)
+00 00 00 00 00 00 00 05  # stream_id 5 (broker-initiated, odd)
+00 00 00 20              # body_len 32
+00 00 00 00              # reserved

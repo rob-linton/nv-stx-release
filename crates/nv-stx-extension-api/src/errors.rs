@@ -47,11 +47,13 @@ pub enum ExtError {
     WorkerResourceExceeded,
     /// `EXT_RPC_VERSION_UNSUPPORTED`
     RpcVersionUnsupported,
+    /// `EXT_WORKER_UNAUTHENTICATED` (SEAM-16 0.3)
+    WorkerUnauthenticated,
 }
 
 impl ExtError {
     /// Every variant, in declaration order.
-    pub const ALL: [ExtError; 20] = [
+    pub const ALL: [ExtError; 21] = [
         ExtError::FeatureNotInstalled,
         ExtError::ProviderMissing,
         ExtError::ProviderUnavailable,
@@ -72,6 +74,7 @@ impl ExtError {
         ExtError::WorkerCrashed,
         ExtError::WorkerResourceExceeded,
         ExtError::RpcVersionUnsupported,
+        ExtError::WorkerUnauthenticated,
     ];
 
     /// The §6.1 code name.
@@ -97,6 +100,7 @@ impl ExtError {
             ExtError::WorkerCrashed => "EXT_WORKER_CRASHED",
             ExtError::WorkerResourceExceeded => "EXT_WORKER_RESOURCE_EXCEEDED",
             ExtError::RpcVersionUnsupported => "EXT_RPC_VERSION_UNSUPPORTED",
+            ExtError::WorkerUnauthenticated => "EXT_WORKER_UNAUTHENTICATED",
         }
     }
 }

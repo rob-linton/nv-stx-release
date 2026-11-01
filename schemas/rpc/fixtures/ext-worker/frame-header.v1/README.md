@@ -9,4 +9,6 @@ codec under test (M0 rule F24). Each `.hex` file holds:
 The Rust test `ct_ext_21_frame_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture. Every `ok`
 fixture must re-encode byte for byte.
 
-A commit that changes a fixture together with the codec must also bump the SEAM-16 version (F24).
+A commit that changes a fixture together with the codec must also bump the SEAM-16 version (F24). SEAM-16 0.3 added
+`valid-launch`, `valid-data-end-stream` and `end-stream-on-invoke`, and moved `undefined-flags` to bit `0x0002`,
+because 0.3 defines `0x0001 END_STREAM` on `DATA`.

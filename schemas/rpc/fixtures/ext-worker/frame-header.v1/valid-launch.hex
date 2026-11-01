@@ -1,0 +1,12 @@
+# LAUNCH on the session stream: the first message the worker reads. Its 68-byte protobuf body holds the 32-byte
+# spawn nonce (field 1, tag 0x0A, length 0x20) and the 32-byte release digest (field 2, tag 0x12, length 0x20)
+# (SEAM-16 0.3 §3.12.2)
+# expect: ok
+# max_body: 65536
+4E 56 57 4B              # magic "NVWK"
+01                       # frame_version 1
+03                       # frame_type 0x03 LAUNCH (broker -> worker)
+00 00                    # flags: none
+00 00 00 00 00 00 00 00  # stream_id 0 (session frame)
+00 00 00 44              # body_len 68
+00 00 00 00              # reserved 0

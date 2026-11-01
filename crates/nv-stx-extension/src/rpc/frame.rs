@@ -12,10 +12,11 @@ pub const MAGIC: [u8; 4] = *b"NVWK";
 pub const FRAME_VERSION: u8 = 1;
 /// Hard cap on a frame body (SEAM-16 §3.30 "hard 1 MiB").
 pub const HARD_MAX_BODY: u32 = 1 << 20;
-/// Flag bits `nvwk/1` defines. SEAM-16 0.2 §3.12.2 defines none yet, so every set bit is a protocol violation
-/// (SEAM-08 §3.3 rule "undefined bits set: PROTOCOL_VIOLATION"). [DESIGN] gap raised as a SEAM-16 delta: `DATA`
-/// streams will need an `END_STREAM` bit as `nvpv/1` has (§3.19.5).
-pub const DEFINED_FLAGS: u16 = 0;
+/// `END_STREAM`: the last `DATA` frame of a stream (SEAM-16 0.3 §3.12.2). Defined only on `DATA`.
+pub const END_STREAM: u16 = 0x0001;
+/// Flag bits `nvwk/1` defines. Any other set bit, and `END_STREAM` on a frame other than `DATA`, is a protocol
+/// violation (SEAM-08 §3.3 rule "undefined bits set: PROTOCOL_VIOLATION").
+pub const DEFINED_FLAGS: u16 = END_STREAM;
 
 /// `nvwk/1` frame types (SEAM-16 §3.12.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum FrameType {
     Hello = 0x01,
     /// broker → worker
     HelloAck = 0x02,
+    /// broker → worker, the first message, written by the supervisor before exec (carries the spawn nonce)
+    Launch = 0x03,
     /// broker → worker, opens a stream
     Invoke = 0x10,
     /// worker → broker, terminal
@@ -53,9 +56,10 @@ pub enum FrameType {
 
 impl FrameType {
     /// Every frame type.
-    pub const ALL: [FrameType; 14] = [
+    pub const ALL: [FrameType; 15] = [
         FrameType::Hello,
         FrameType::HelloAck,
+        FrameType::Launch,
         FrameType::Invoke,
         FrameType::InvokeResult,
         FrameType::InvokeEvent,
@@ -124,7 +128,7 @@ pub fn decode_header(bytes: &[u8], max_body: u32) -> Result<FrameHeader, FrameEr
     }
     let frame_type = FrameType::from_u8(h[5]).ok_or(FrameError::UnknownType)?;
     let flags = u16::from_be_bytes([h[6], h[7]]);
-    if flags & !DEFINED_FLAGS != 0 {
+    if flags & !DEFINED_FLAGS != 0 || (flags & END_STREAM != 0 && frame_type != FrameType::Data) {
         return Err(FrameError::UndefinedFlags);
     }
     let stream_id = u64::from_be_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
@@ -187,6 +191,22 @@ mod tests {
         assert_eq!(decode_header(&b, 65_536), Err(FrameError::UnknownType));
         let mut b = ok;
         b[7] = 0x01;
+        assert_eq!(
+            decode_header(&b, 65_536),
+            Err(FrameError::UndefinedFlags),
+            "END_STREAM on INVOKE"
+        );
+        let mut b = ok;
+        b[7] = 0x02;
+        assert_eq!(decode_header(&b, 65_536), Err(FrameError::UndefinedFlags));
+        // positive pair: END_STREAM on DATA is accepted
+        let mut b = ok;
+        b[5] = FrameType::Data as u8;
+        b[7] = 0x01;
+        assert_eq!(decode_header(&b, 65_536).map(|h| h.flags), Ok(END_STREAM));
+        let mut b = ok;
+        b[5] = FrameType::Data as u8;
+        b[7] = 0x03;
         assert_eq!(decode_header(&b, 65_536), Err(FrameError::UndefinedFlags));
         let mut b = ok;
         b[23] = 1;

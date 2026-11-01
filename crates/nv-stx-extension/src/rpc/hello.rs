@@ -67,15 +67,16 @@ pub enum HelloRefusal {
 }
 
 impl HelloRefusal {
-    /// The EXT code the refusal maps to. Digest and nonce failures map to `EXT_WORKER_CRASHED` (gate-indeterminate,
-    /// fail closed) because SEAM-16 0.2 §6.1 has no authentication code; a dedicated code is proposed for SEAM-16
-    /// 0.3 (review of #34, N4).
+    /// The EXT code the refusal maps to. Digest and nonce failures are peer-authentication failures
+    /// (`EXT_WORKER_UNAUTHENTICATED`, SEAM-16 0.3 §6.1); the gate fails closed either way.
     pub fn ext_error(self) -> ExtError {
         match self {
             HelloRefusal::NoCommonVersion
             | HelloRefusal::UnknownRequiredFeature
             | HelloRefusal::MissingRequiredFeature => ExtError::RpcVersionUnsupported,
-            HelloRefusal::DigestMismatch | HelloRefusal::NonceMismatch => ExtError::WorkerCrashed,
+            HelloRefusal::DigestMismatch | HelloRefusal::NonceMismatch => {
+                ExtError::WorkerUnauthenticated
+            }
         }
     }
 }
@@ -210,6 +211,14 @@ mod tests {
         // with the nonce right, the digest is reported next
         b.spawn_nonce = w.spawn_nonce;
         assert_eq!(negotiate(&w, &b), Err(HelloRefusal::DigestMismatch));
+        // both are peer-authentication failures (§6.1 since 0.3); version problems are not
+        for r in [HelloRefusal::NonceMismatch, HelloRefusal::DigestMismatch] {
+            assert_eq!(r.ext_error(), ExtError::WorkerUnauthenticated);
+        }
+        assert_eq!(
+            HelloRefusal::NoCommonVersion.ext_error(),
+            ExtError::RpcVersionUnsupported
+        );
     }
 
     #[test]

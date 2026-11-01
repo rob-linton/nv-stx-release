@@ -4,7 +4,7 @@
 4E 56 57 4B              # magic "NVWK"
 01                       # frame_version 1
 01                       # frame_type 0x01 HELLO (worker -> broker)
-00 00                    # flags: none defined in nvwk/1
+00 00                    # flags: none (END_STREAM is defined only on DATA)
 00 00 00 00 00 00 00 00  # stream_id 0 (session frame)
 00 00 00 40              # body_len 64
 00 00 00 00              # reserved 0

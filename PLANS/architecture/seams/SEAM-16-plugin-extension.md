@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -108,7 +108,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
   Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
                seams-consumed = ["SEAM-02","SEAM-04","SEAM-09","SEAM-11","SEAM-14","SEAM-18","SEAM-20"]  # SEAM-18: TraceContext (L1);
                                                                   # SEAM-11: topology trait re-export (SEAM-01 §3.3 L2 edge)
-  src/lib.rs           pub const SEAM_VERSION: &str = "0.2";
+  src/lib.rs           pub const SEAM_VERSION: &str = "0.3";
   src/ids.rs           PackageId, ReleaseId, InstallationId, BindingId, InvocationId, JobId, ReceiptId,
                        DerivedArtifactId, ScheduleId, EgressGrantId (0x0049 `xg`, shared with SEAM-12),
                        WorkerInstanceId, ProviderSelectionId, CorrelationId, RepresentationId, PackageUploadId (§3.3);
@@ -131,7 +131,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
   src/future.rs        FP-01..FP-04 reserved traits (every method returns EXT_UNSUPPORTED)
   src/correlation.rs   HookCorrelation (carried by SEAM-08)
   src/errors.rs        ExtErrorCode registrations (SEAM-20)
-crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.2"),("SEAM-19","0.1")]
+crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.3"),("SEAM-19","0.1")]
   src/manifest.rs      ArtifactManifest core (19)             src/container.rs  artifact layout (SEAM-19)
   src/extension.rs     ExtensionManifest: the `extension` object and the `privileges` schema (16, §3.4.2)
   src/verify.rs        PackageVerifier trait and extension checks V8-V12 (16); steps 1-15, VerificationPolicy<'a>/
@@ -959,7 +959,7 @@ specification" (MKT §9 L394); this section is that specification for v1 [PROPOS
 | Item | Rule | Tag |
 |---|---|---|
 | Local channel | The supervisor creates a `socketpair(AF_UNIX, SOCK_SEQPACKET \| SOCK_CLOEXEC)` and passes one end to the worker as fd 3; no filesystem socket path or listener exists | [PROPOSED] |
-| Peer check | Three checks, in order. (1) **Identity by construction**: only the spawned child ever holds the worker end; the broker's end is `SOCK_CLOEXEC`, and every other fd is closed before exec (§3.21). (2) **Kernel-attached credentials**: the broker sets `SO_PASSCRED` on its end before spawning, so the kernel attaches the sender's `SCM_CREDENTIALS` to the `HELLO` datagram; the pid, translated into the broker's pid namespace, must equal the pid of the `CLONE_PIDFD` pidfd that `clone3` returned for this worker, and the uid must equal the worker's slot uid as seen from the broker's user namespace. (3) The `HELLO.spawn_nonce` (32 random bytes written into the worker's environment-free launch descriptor). Any mismatch kills the worker's cgroup. `SO_PEERCRED` is not used: on a `socketpair` it reports the credentials in effect when `socketpair()` was called, which are the broker's own, so it proves nothing about the worker | [PROPOSED] (implements the [ARCH] "authenticated Unix sockets", MKT §5 L184) |
+| Peer check | Three checks, in order. (1) **Identity by construction**: only the spawned child ever holds the worker end; the broker's end is `SOCK_CLOEXEC`, and every other fd is closed before exec (§3.21). (2) **Kernel-attached credentials**: the broker sets `SO_PASSCRED` on its end before spawning, so the kernel attaches the sender's `SCM_CREDENTIALS` to the `HELLO` datagram; the pid, translated into the broker's pid namespace, must equal the pid of the `CLONE_PIDFD` pidfd that `clone3` returned for this worker, and the uid must equal the worker's slot uid as seen from the broker's user namespace. (3) The `HELLO.spawn_nonce`: 32 random bytes the supervisor sends in the `LAUNCH` frame (§3.12.2) on its own end of the pair before it executes the worker, so `LAUNCH` is the first message the worker reads. The nonce is never in `argv`, the environment or a file. A `HELLO` that does not echo it is refused. Any mismatch kills the worker's cgroup. `SO_PEERCRED` is not used: on a `socketpair` it reports the credentials in effect when `socketpair()` was called, which are the broker's own, so it proves nothing about the worker | [PROPOSED] (implements the [ARCH] "authenticated Unix sockets", MKT §5 L184) |
 | Remote channel (M2+) | TLS 1.3 mutual authentication with SEAM-13 identities, no 0-RTT; same frames on a byte stream | [ARCH] no-0-RTT for worker control endpoints (MKT §9 L432) |
 | Encoding | 24-byte frame header (same layout as SEAM-08 `nvrpc/1`, magic `4E 56 57 4B` "NVWK") + protobuf body; `DATA` frames carry raw bytes | [PROPOSED] (OD-EXT-06, aligned with OD-RPC-01) |
 | Code generation | `prost` from `schemas/rpc/ext-worker/v1/*.proto` into `nv-stx-plugin-sdk-rt` (worker side) and `nv-stx-extension::rpc` (broker side); the SDK depends on no internal crate | [ARCH] generated shims in a separately reviewed boundary (MKT §5 L178); [PROPOSED] tooling |
@@ -969,9 +969,16 @@ specification" (MKT §9 L394); this section is that specification for v1 [PROPOS
 Header fields as SEAM-08 §3.3 (`magic`, `frame_version = 1`, `frame_type`, `flags`, `stream_id`, `body_len`,
 `reserved`). Broker-initiated streams use odd IDs, worker-initiated even IDs [PROPOSED].
 
+| Rule | Tag |
+|---|---|
+| Flags: `0x0001 END_STREAM` marks the last `DATA` frame of a stream (as `nvpv/1`, §3.19.5). It is defined only on `DATA`. Every other bit, and `END_STREAM` on any other frame type, is a protocol violation | [PROPOSED] (0.3) |
+| Direction: a frame type is accepted only from the sender the table names ("either" from both). `LAUNCH`, `HELLO`, `HELLO_ACK`, `PING`, `PONG`, `GOAWAY` and `SESSION_ERROR` travel on stream 0. `INVOKE` and `HOST_CALL` open a new stream of the sender's parity, which no earlier frame of the session used. Every other frame uses the stream of the frame it answers or continues. Any violation, a second `LAUNCH` or `HELLO`, or a `HELLO` before `LAUNCH` is answered with `SESSION_ERROR`, and the session closes | [PROPOSED] (0.3) |
+| Each message on the socket carries exactly one frame. A receiver sizes its buffer to `24 + max_body + 1` and rejects a message whose length is not `24 + body_len`, because a message-oriented socket truncates an oversized message without error | [PROPOSED] (0.3) |
+
 | `frame_type` | Name | Direction | Body |
 |---|---|---|---|
-| `0x01` | `HELLO` | worker → broker | `Hello { sdk_version, rpc_min: u16, rpc_max: u16, release_digest, entry, features: u64, spawn_nonce }` |
+| `0x03` | `LAUNCH` | broker → worker (the first message, written by the supervisor before exec) | `Launch { spawn_nonce: bytes(32), release_digest: bytes(32) }`: the nonce of §3.12.1 check 3, and the supervisor's measured digest of the release it launched, which the worker echoes in `HELLO` (a worker cannot embed its own artifact digest) |
+| `0x01` | `HELLO` | worker → broker | `Hello { sdk_version, rpc_min: u16, rpc_max: u16, release_digest, entry, features: u64, features_required: u64, spawn_nonce }`; `features_required` ⊆ `features` |
 | `0x02` | `HELLO_ACK` | broker → worker | `HelloAck { rpc_version, features, limits: SessionLimits, worker_instance, allowlist_digest }` |
 | `0x10` | `INVOKE` | broker → worker (new stream) | `Invoke { context: InvocationContext, input: HookInput }`; `context.trace: TraceContext` (SEAM-18 §3.13 v1) is the trace field the `Invoke` protobuf carries |
 | `0x11` | `INVOKE_RESULT` | worker → broker (terminal) | `InvokeResult { outcome: HookResult }` |
@@ -991,8 +998,8 @@ Header fields as SEAM-08 §3.3 (`magic`, `frame_version = 1`, `frame_type`, `fla
 |---|---|---|
 | 1 | Worker sends `HELLO` within 2 s of exec; broker kills the process otherwise | [PROPOSED] |
 | 2 | Broker selects the highest `rpc_version` in both ranges; none ⇒ `SESSION_ERROR(EXT_RPC_VERSION_UNSUPPORTED)` | [ARCH] version negotiation owned by the plugin plan (MVP §4 L300) |
-| 3 | `features` bits: unknown bits marked required by either side ⇒ reject; optional bits ignored | [ARCH] reject unknown required capabilities (MVP §4 L333) |
-| 4 | `release_digest` must equal the binding's pinned digest and the digest of the executable the supervisor launched | [PROPOSED] |
+| 3 | `features` bits: unknown bits marked required by either side ⇒ reject; optional bits ignored. The worker marks its required bits in `Hello.features_required` (0.3); the broker's required bits missing from `Hello.features` ⇒ reject | [ARCH] reject unknown required capabilities (MVP §4 L333) |
+| 4 | `release_digest` must equal the binding's pinned digest and the digest of the executable the supervisor launched. The worker echoes `LAUNCH.release_digest` (0.3), so the comparison that protects the binding is the supervisor's measurement against the pin. The echo also binds the session to that launch | [PROPOSED] |
 | 5 | `HELLO_ACK.limits`: `max_control_body` (default 64 KiB), `max_data_frame` (default 1 MiB), `max_inflight_invocations` (default 1 per worker), `max_inflight_host_calls` (default 16) | [PROPOSED] |
 
 #### 3.12.4 Host-call method registry
@@ -1135,22 +1142,27 @@ destination grants authorize it; the broker is the enforcement point (MKT §14 L
 MKT §9 example (`source.read`, `derived.create`, `state.private`) [ARCH names (MKT §9 L354); others
 PROPOSED].
 
-| Capability | Grants | Requires additionally |
-|---|---|---|
-| `metadata.read` | Sanitised metadata projection, `describe` | Current object ACL for the principal on whose behalf the hook runs |
-| `source.read` | Sequential `read_range` on granted source versions | Current ACL; release state allows (quarantine blocks) |
-| `source.range` | Random-offset reads | `source.read` [ARCH] separately requested (MKT §6 L224) |
-| `source.inspect-quarantined` | Read of pending/denied versions | Separate inspection grant [ARCH] (MKT §10 L501; MKT §7 L259) |
-| `derived.create` | `begin/write/finish_output` | SEAM-14 destination grant [ARCH] (MKT §4 L151) |
-| `metadata.propose` | Namespaced custom metadata in `object.pre-publish` | Kernel recheck |
-| `mutation.propose:{copy,tag,delete}` | `propose_mutation` | Kernel recheck of authority, locks, retention [ARCH] (MVP §20 L1494) |
-| `state.private` | Binding-private state | - |
-| `catalog.list`, `catalog.snapshot` | `ScopedCatalog` facade | Job lease for snapshots |
-| `job.submit` | Create child jobs within the binding | Fan-out bound |
-| `egress:<destination-profile>` | `egress_request` | SEAM-12 egress grant + `ConnectorEgressPolicy` + secret reference (§3.24) |
-| `native.op:<operation>` | `request_native_operation` for one approved operation | Qualified profile |
-| `native.map-window`, `transfer.remote` | Qualified native/remote profiles | System qualification; never via tenant approval [ARCH] (MKT §14 L675) |
-| `metric.emit`, `log.emit` | Telemetry host calls | Approved metric names |
+| Capability | Grants | Requires additionally | Body class (0.3) |
+|---|---|---|---|
+| `metadata.read` | Sanitised metadata projection, `describe` | Current object ACL for the principal on whose behalf the hook runs | non-body |
+| `source.read` | Sequential `read_range` on granted source versions | Current ACL; release state allows (quarantine blocks) | body |
+| `source.range` | Random-offset reads | `source.read` [ARCH] separately requested (MKT §6 L224) | body |
+| `source.inspect-quarantined` | Read of pending/denied versions | Separate inspection grant [ARCH] (MKT §10 L501; MKT §7 L259) | body |
+| `derived.create` | `begin/write/finish_output` | SEAM-14 destination grant [ARCH] (MKT §4 L151) | non-body |
+| `metadata.propose` | Namespaced custom metadata in `object.pre-publish` | Kernel recheck | non-body |
+| `mutation.propose:{copy,tag,delete}` | `propose_mutation` | Kernel recheck of authority, locks, retention [ARCH] (MVP §20 L1494) | non-body |
+| `state.private` | Binding-private state | - | non-body |
+| `catalog.list`, `catalog.snapshot` | `ScopedCatalog` facade | Job lease for snapshots | non-body |
+| `job.submit` | Create child jobs within the binding | Fan-out bound | non-body |
+| `egress:<destination-profile>` | `egress_request` | SEAM-12 egress grant + `ConnectorEgressPolicy` + secret reference (§3.24) | non-body |
+| `native.op:<operation>` | `request_native_operation` for one approved operation | Qualified profile | body |
+| `native.map-window`, `transfer.remote` | Qualified native/remote profiles | System qualification; never via tenant approval [ARCH] (MKT §14 L675) | body |
+| `metric.emit`, `log.emit` | Telemetry host calls | Approved metric names | non-body |
+
+[PROPOSED] (0.3) The body class drives the hook mask of §3.14.2. A hook whose byte access is `none` (§3.9) keeps
+only `non-body` capabilities. A `body` capability reads, maps or moves object bytes or the buffers that hold them,
+and a capability this table does not list is treated as `body`. The mask is therefore an allow list, and a
+capability added later reaches a metadata hook only after it is classified here (INV-EXT-32).
 
 #### 3.14.2 Effective rights
 
@@ -2539,7 +2551,7 @@ metadata access, placement and repair [ARCH] (MVP §3 L163).
 
 | Item | Version carrier | Evolution rule | Tag |
 |---|---|---|---|
-| This seam | `SEAM_VERSION = "0.2"` in `nv-stx-extension-api`, `nv-stx-extension`, the SDK crates; `SEAM_VERSIONS` in `nv-stx-package` | Bumped with every normative change of this document | [PROPOSED] (brief §4) |
+| This seam | `SEAM_VERSION = "0.3"` in `nv-stx-extension-api`, `nv-stx-extension`, the SDK crates; `SEAM_VERSIONS` in `nv-stx-package` | Bumped with every normative change of this document | [PROPOSED] (brief §4) |
 | Manifest `extension` object | `extension.extension_version: u16` + `required_features` + critical `extensions`; the core `schema` tag (`nv-stx.artifact.v1`) is SEAM-19's (§3.14 there) | Because the `extension` object is `deny_unknown_fields`, a new optional field first ships as a non-critical `extensions` entry and is promoted to a field only with the next `extension_version`; a field a host must understand is introduced behind a `required_features` entry or a critical extension; removal or semantic change is a new `extension_version` | [ARCH] unknown required ⇒ reject (MKT §9 L493) |
 | Worker RPC | `nvwk/<major>`, negotiated `rpc_version`, feature bits | Protobuf fields additive; new required behaviour via required feature bit; a receiver never re-encodes and forwards a message (as SEAM-08) | [ARCH] versioned RPC and negotiation (MVP §4 L300, L304) |
 | Provider C ABI | `NVSTX_PROVIDER_ABI_MAJOR/MINOR`, `nvstx_hdr_t.required_flags`, prefix-size rule | As SEAM-10 §3.3 | [ARCH] versioned C ABI (MVP §4 L304) |
@@ -2598,6 +2610,7 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_HOOK_TIMEOUT` / `EXT_HOOK_ERROR` / `EXT_HOOK_INDETERMINATE` | Gate failed per its failure policy | per policy | `gate_indeterminate` | `403 AccessDenied` + product extension (SEAM-20 §3.20; SEAM-07 §3.23), or a committed `Pending` acknowledgement under `store-then-quarantine` |
 | `EXT_HOOK_COMBINATION_UNSUPPORTED` | Unsupported hook combination in one package; the diagnostic names the hooks and the supported combinations (§3.10.2) | `no` | `unsupported_feature` | - |
 | `EXT_WORKER_CRASHED` / `EXT_WORKER_RESOURCE_EXCEEDED` | Worker died or hit a limit | job: retryable; sync gate: per policy | `gate_indeterminate` (worker death on a gate, SEAM-20 §3.24) | as hook failure |
+| `EXT_WORKER_UNAUTHENTICATED` | The worker's `HELLO` failed peer authentication (§3.12.1): the nonce differs from the `LAUNCH` nonce, the release digest differs from the pin or the launched executable, or the kernel-attached credentials do not match the spawn. The worker's cgroup is killed and the event audited (0.3) | `no` (a fresh spawn is a new attempt) | `permission_denied` | as hook failure (the gate fails closed) |
 | `EXT_LEASE_FENCED` | Job lease expired or fence advanced | not retryable for this attempt | `fenced` | - |
 | `EXT_JOB_CANCELLED` | Operation under a cancelled job | `no` | `cancelled` | - |
 | `EXT_JOB_DEAD_LETTER` | Job reached dead-letter after exhausting its attempts (§3.18.1) | `after_change` (authorised replay) | `state_conflict` | - |
@@ -2752,7 +2765,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-18 | Plugin `Continue` on a request CP-018 denied still fails; plugin success cannot override any denied core operation (CPD §3 L135) | real-card | DEV-2 |
 | CT-EXT-19 | `nvwk/1` frame and body fuzzing: oversize, unknown types, reserved bits, truncated bodies, out-of-order streams; bounded allocation | unit (fuzz) | M0 |
 | CT-EXT-20 | Static ELF/link checks: no tenant library mapped into lb/storage/kms/agent; agent binary contains no extension runtime; runtime check of `/proc/<pid>/maps` | unit + real-card | DEV-1 |
-| CT-EXT-21 | RPC version negotiation and required feature bits; `release_digest` mismatch in `HELLO` kills the worker; peer check (§3.12.1): a `HELLO` whose kernel-attached `SCM_CREDENTIALS` pid differs from the spawn pidfd's pid (for example, sent by a process the worker forked) or whose uid differs from the slot uid is rejected and the worker's cgroup killed, paired with the spawned worker's own `HELLO` being accepted in the same run | golden-fixture + real-card | DEV-1 |
+| CT-EXT-21 | RPC version negotiation and required feature bits; `release_digest` mismatch in `HELLO` kills the worker; peer check (§3.12.1): a `HELLO` whose kernel-attached `SCM_CREDENTIALS` pid differs from the spawn pidfd's pid (for example, sent by a process the worker forked) or whose uid differs from the slot uid is rejected and the worker's cgroup killed, paired with the spawned worker's own `HELLO` being accepted in the same run. From 0.3: a `HELLO` with no preceding `LAUNCH`, or whose `spawn_nonce` differs from the `LAUNCH` nonce, is refused with `EXT_WORKER_UNAUTHENTICATED`; each §3.12.2 direction, stream and parity violation and each message whose length is not `24 + body_len` gets `SESSION_ERROR`; `END_STREAM` on a frame other than `DATA`, and any other flag bit, are rejected by the codec. Each is paired with the normal `LAUNCH`, `HELLO`, `HELLO_ACK`, `INVOKE` sequence being accepted | golden-fixture + real-card | DEV-1 |
 | CT-EXT-22 | Failpoint inside the publication transaction proves no plugin call occurs while it is open | real-card | DEV-2 |
 | CT-EXT-23 | All-required-receipts: one Allow with another required gate pending/denied/revoked cannot release; exact-candidate binding (M1 initial, M2 complete) | real-card | DEV-2 |
 | CT-EXT-24 | Required hook whose package was removed: requests reject or queue per policy; gate never vanishes | real-card | M1 |
@@ -2974,6 +2987,9 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | Worker channel peer authentication: identity by construction, `SCM_CREDENTIALS` against the spawn pidfd, `spawn_nonce` (§3.12.1, 0.2) | MKT §5 L184 (authenticated Unix sockets) |
 | Worker confinement: runtime-library set, no capabilities regained through a nested user namespace (§3.21, 0.2) | MVP §4 L312; MKT §5 L186-L188; INV-EXT-10 (declared, separately qualified native dependencies only) |
 | Hook-plan generation recorded in the release decision is `BindingSetGeneration`; transform selection is `PipelineGeneration` (§3.3, OD-EXT-18, 0.2) | MKT §6 L226; MVP §9 L592; SEAM-05 OD-IO-22 |
+| `nvwk/1` `LAUNCH` delivers the spawn nonce; frame direction, stream and length rules; `END_STREAM`; `features_required` (§3.12.2, §3.12.3, 0.3) | MKT §5 L184 (authenticated Unix sockets); MVP §4 L333 (reject unknown required capabilities) |
+| Capability body class and allow-list hook mask (§3.14.1, 0.3) | MKT §9 L412 (a metadata hook receives no body handle) |
+| `EXT_WORKER_UNAUTHENTICATED` (§6.1, 0.3) | MKT §5 L184; MVP §20 L1460 (explicit failure, never an unauthorised substitute) |
 
 ## Changelog
 
@@ -2990,3 +3006,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded; §9 M0 row amended to the M0 plan's reading: the zero-plugin host proving package verify/install/configure/restart is built by DEV-0 (WP-D0-04..-12) and M0 proves it on the DEV-0 increment (WP-M0-20 task 1, consuming the WP-D0-12 run records) before the typed provider/SDK/hook freeze (Gate B2), so the M0 exit may rely on that increment (operator decision, 31 October 2026 (D17)); "Provable on the single fsp01 BF3" cell names the DEV-0 increment; guarding skill's plan rule updated to match. Version stays 0.1 (pre-freeze draft); no OD closed or changed; no M0 §11 recommendation is routed to this seam; no ID added, renumbered or removed |
 | 0.2 | 1 November 2026 | WP-M0-15 design deltas D-8 and D-7 (`PLANS/implementation/notes/WP-M0-15-sdk-prototype-design.md` §9). (1) §3.12.1 "Peer check": `SO_PEERCRED` on a `socketpair` reports the broker's own credentials, so the worker is now identified by construction plus kernel-attached `SCM_CREDENTIALS` (`SO_PASSCRED`). The pid is checked against the `CLONE_PIDFD` pidfd and the uid against the slot uid, then the `spawn_nonce`. (2) §3.21 corrections: the private mount namespace binds the runtime-library set read-only (a dynamically linked worker cannot start otherwise), and seccomp denies regaining capabilities through a nested user namespace (`unshare`, `setns`, `clone` with `CLONE_NEW*`, the mount API; `clone3` gets `ENOSYS`). The spawn sequence adds `CLONE_PIDFD` and `SO_PASSCRED`. CT-EXT-21 and CT-EXT-36 gain the matching pairs. (3) OD-EXT-18 default changed to two typed generations, aligning with SEAM-05 OD-IO-22 (a) and SEAM-02 §3.8. `BindingSetGeneration` carries EXT semantics: the hook plan, release decision, `HookCorrelation`, `InvocationContext` and receipts. `PipelineGeneration` carries IO semantics: transform selection, read only here. The plan cache is keyed by both. Edited: §1 non-goals, §3.1, §3.3, §3.10.1, §3.11, §3.16, §3.29, §12. OD-EXT-18 stays open for Gate B2. (4) `SEAM_VERSION` sketches set to "0.2" (§3.1, §5). No ID added, renumbered or retired; OD counts unchanged. Dependent seams: SEAM-02, -03, -05 and -08 already use the two-generation reading, so no edit is needed. Known drift left to the owners: SEAM-19 §5 (the `SEAM_VERSIONS` row) and the SEAM-01 §3.8 example still quote SEAM-16 "0.1". Deferred deltas: D-1 (launch-descriptor wire form, Gate B2 SDK freeze), D-2/D-3 (F47, WP-M0-18 with SEAM-10/-20), D-4 (after the task 2 qualification), D-5 (trust model, WP-M0-23), D-6 (measured values) |
 | 0.2 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): fsp01 facts in §3, §9 and OD-EXT-05/-25 name the D26 pin (DOCA 3.5.0098, BSP 4.16.0, Ubuntu 24.04.4, kernel 6.8.0-1030-bluefield, glibc 2.39, 4 KiB pages); §9 limit (6) follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap) and limit (7) the D29 debugger answer (GDB via the console channel, `gdbserver` as a `debug-tool` artifact); OD defaults otherwise unchanged; version unchanged (editorial, no contract change) |
+| 0.3 | 1 November 2026 | WP-M0-15 slice 2 (worker RPC) and the #34 review. (1) §3.12.1 and §3.12.2: frame `0x03 LAUNCH` (broker → worker, stream 0, written by the supervisor before exec) carries the `spawn_nonce`, which resolves delta D-1 (the launch descriptor had no wire form); the nonce is never in `argv`, the environment or a file. (2) §3.12.2 rule table: flag `0x0001 END_STREAM` on the last `DATA` frame (as `nvpv/1`); every other bit, and `END_STREAM` on any other type, is a violation. The sender direction, stream-0 frames, new-stream parity and one-frame-per-message length rules are stated, each answered with `SESSION_ERROR`. (3) `Hello.features_required` (⊆ `features`) gives the §3.12.3 step 3 "required" marking a wire form. (4) §3.14.1 "Body class" column. The hook mask of a byte-access-`none` hook keeps only `non-body` capabilities, and an unlisted capability counts as `body` (allow list; INV-EXT-32). `native.op:*`, `native.map-window` and `transfer.remote` are `body`. (5) §6.1 `EXT_WORKER_UNAUTHENTICATED` (`permission_denied`, retry `no`) for a `HELLO` that fails peer authentication, which was `EXT_WORKER_CRASHED` in the 0.2 prototype. SEAM-20 §3.6 lists no row for it, so the §6.1 row is the registration. (6) CT-EXT-21 gains the matching pairs. (7) `SEAM_VERSION` sketches set to "0.3". No INV, CT or OD ID added, renumbered or retired; OD counts unchanged. Dependent seams: none changes. SEAM-08 §3.3 owns the shared header layout, and `nvwk/1` flag and frame codes are this seam's (§3.12.1 "Encoding"). | 0.3 | 1 November 2026 | WP-M0-15 slice 2 (worker RPC) and the #34 review. (1) §3.12.1 and §3.12.2: frame `0x03 LAUNCH` (broker → worker, stream 0, written by the supervisor before exec) carries the `spawn_nonce`, which resolves delta D-1 (the launch descriptor had no wire form); the nonce is never in `argv`, the environment or a file. It also carries the supervisor's measured `release_digest`, which the worker echoes in `HELLO` (§3.12.3 step 4). (2) §3.12.2 rule table: flag `0x0001 END_STREAM` on the last `DATA` frame (as `nvpv/1`); every other bit, and `END_STREAM` on any other type, is a violation. The sender direction, stream-0 frames, new-stream parity and one-frame-per-message length rules are stated, each answered with `SESSION_ERROR`. (3) `Hello.features_required` (⊆ `features`) gives the §3.12.3 step 3 "required" marking a wire form. (4) §3.14.1 "Body class" column. The hook mask of a byte-access-`none` hook keeps only `non-body` capabilities, and an unlisted capability counts as `body` (allow list; INV-EXT-32). `native.op:*`, `native.map-window` and `transfer.remote` are `body`. (5) §6.1 `EXT_WORKER_UNAUTHENTICATED` (`permission_denied`, retry `no`) for a `HELLO` that fails peer authentication, which was `EXT_WORKER_CRASHED` in the 0.2 prototype. SEAM-20 §3.6 lists no row for it, so the §6.1 row is the registration. (6) CT-EXT-21 gains the matching pairs. (7) `SEAM_VERSION` sketches set to "0.3". No INV, CT or OD ID added, renumbered or retired; OD counts unchanged. Dependent seams: none changes. SEAM-08 §3.3 owns the shared header layout, and `nvwk/1` flag and frame codes are this seam's (§3.12.1 "Encoding"). The new error code has no SEAM-20 §3.6 row. Golden fixtures `schemas/rpc/fixtures/ext-worker/frame-header.v1/` change with the codec in this version (F24) |

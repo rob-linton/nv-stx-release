@@ -1,10 +1,10 @@
-# flag bit 0x0001 (nvpv/1 END_STREAM) is not defined in nvwk/1 0.2: protocol violation
+# flag bit 0x0002 is not defined in nvwk/1 0.3 (only 0x0001 END_STREAM, on DATA): protocol violation
 # expect: UndefinedFlags
 # max_body: 65536
 4E 56 57 4B              # magic
 01                       # frame_version
 13                       # frame_type DATA
-00 01                    # flags 0x0001 (undefined)
+00 02                    # flags 0x0002 (undefined)
 00 00 00 00 00 00 00 03  # stream_id
 00 00 00 10              # body_len
 00 00 00 00              # reserved
