@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nv_stx_kms_core::policy::{
     AuditIndex, AuditReserveTier, BepView, DenyDetail, DenyRow, DomainState, DomainView,
     KeyVersionState, LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, LeaseState, PolicyView,
-    PoolInfo, Recipient, RestorePhase, RevocationSeq, SessionFacts, StateView, UnwrapGrant,
-    UnwrapItem, UnwrapRefusal, UnwrapStep, VersionView, decide_lease, renew_after,
+    PoolInfo, Recipient, RestorePhase, RevocationSeq, RewrapGrant, RewrapItem, RewrapRefusal,
+    RewrapStep, SessionFacts, StateView, UnwrapGrant, UnwrapItem, UnwrapRefusal, UnwrapStep,
+    VersionView, decide_lease, renew_after,
 };
 use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
@@ -313,7 +314,9 @@ fn granted(view: &TestState, p: &LeaseProposal) -> (LeaseRecord, u32) {
             renew_after_ms,
         } => (*record, renew_after_ms),
         LeaseDecision::Denied(s, d) => panic!("expected a grant, got {s:?} {d:?}"),
-        other @ LeaseDecision::Unwrapped { .. } => panic!("expected a lease grant, got {other:?}"),
+        other @ (LeaseDecision::Unwrapped { .. } | LeaseDecision::Rewrapped { .. }) => {
+            panic!("expected a lease grant, got {other:?}")
+        }
     }
 }
 #[track_caller]
@@ -945,6 +948,20 @@ fn ct_kms_06_same_state_and_entry_give_the_same_decision_on_every_member() {
             ),
         ]),
         unwrap(Vec::new()),
+        rewrap(
+            2,
+            vec![
+                rw_item(kc_ok(), wd_ok()),
+                rw_item(
+                    kc_ok(),
+                    wd_bytes(&WrappedDek {
+                        key_id: kid(0x99),
+                        ..wd()
+                    }),
+                ),
+            ],
+        ),
+        rewrap(1, vec![rw_item(kc_ok(), wd_ok())]),
     ];
     for _ in 0..100 {
         for p in &proposals {
@@ -1623,4 +1640,431 @@ fn ct_kms_06_unwrap_key_version_items() {
         g.wrap_context.to_bytes(),
         expected_context(kid(0x95), 1, 1).to_bytes()
     );
+}
+
+// ---- same-profile rewrap (SEAM-22 0.5 §3.10 "Same-profile rewrap") --------------------------------------------
+
+/// After a rotation: version 1 of the baseline key is `DecryptOnly` (the rewrap source) and version 2 is `Active`
+/// (the target); the policy allows both release modes.
+fn rewrap_state() -> TestState {
+    let mut v = pool_state();
+    v.versions[0].1.state = KeyVersionState::DecryptOnly;
+    v.versions.push((
+        scope_a(),
+        version_view(
+            kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 2),
+            KeyVersionState::Active,
+        ),
+    ));
+    v
+}
+fn rw_item(key_context: [u8; 40], wrapped_dek_value: Vec<u8>) -> RewrapItem {
+    RewrapItem {
+        key_context,
+        wrapped_dek_value,
+    }
+}
+fn rw_ok() -> RewrapItem {
+    rw_item(kc_ok(), wd_ok())
+}
+/// A rewrap by storage to version `to`; `mode` is set to a value the item does not use, because it is not read.
+fn rewrap(to: u64, items: Vec<RewrapItem>) -> LeaseProposal {
+    LeaseProposal {
+        kind: LeaseKind::Rewrap {
+            to: KeyVersion::new(to).unwrap(),
+            items,
+        },
+        ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+        mode: ReleaseMode::LeasedWorkingKey,
+        requested_ttl_ms: 0,
+        ..proposal()
+    }
+}
+/// The context the KMS must bind, built field by field from the test's facts.
+fn ctx(key: KeyId, version: u64, wrap_alg: WrapAlg) -> WrapContext {
+    WrapContext::new(WrapContextFields {
+        scope: scope_a(),
+        bep: bep_a(),
+        security_domain: Some(sd()),
+        purpose: KeyPurpose::ObjectRecord,
+        key_version: KeyVersion::new(version).unwrap(),
+        key_id: key,
+        suite_code: SUITE_AES_256_GCM,
+        suite_version: 1,
+        wrap_alg,
+    })
+    .unwrap()
+}
+#[track_caller]
+fn rewrapped(view: &TestState, p: &LeaseProposal) -> Vec<Result<RewrapGrant, RewrapRefusal>> {
+    match decide_lease(view, p) {
+        LeaseDecision::Rewrapped {
+            items,
+            issued,
+            audit,
+        } => {
+            assert_eq!(issued, view.applying().0);
+            assert_eq!(audit, AuditIndex(99));
+            items
+        }
+        other => panic!("expected a rewrap decision, got {other:?}"),
+    }
+}
+/// The bad item is decided beside a valid one in the same request, which must still be granted.
+#[track_caller]
+fn rw_refused(view: &TestState, to: u64, bad: RewrapItem, status: KeyStatus, step: RewrapStep) {
+    let out = rewrapped(view, &rewrap(to, vec![rw_ok(), bad]));
+    assert_eq!(out.len(), 2);
+    assert!(
+        out[0].is_ok(),
+        "the valid item must still be granted: {:?}",
+        out[0]
+    );
+    assert_eq!(out[1], Err(RewrapRefusal { status, step }));
+}
+/// A rewrap item whose WRAPPED_DEK names `key` at `version`.
+fn rw_for_key(key: KeyId, version: u64) -> RewrapItem {
+    rw_item(
+        kc_ok(),
+        wd_bytes(&WrappedDek {
+            key_id: key,
+            key_version: KeyVersion::new(version).unwrap(),
+            ..wd()
+        }),
+    )
+}
+
+#[test]
+fn ct_kms_06_rewrap_grants_move_each_dek_from_the_source_to_the_target_version() {
+    let v = rewrap_state();
+    let gcm = WrappedDek {
+        wrap_alg: WrapAlg::Aes256GcmWrapV1,
+        wrapped: vec![0x5c; 60],
+        ..wd()
+    };
+    let out = rewrapped(
+        &v,
+        &rewrap(2, vec![rw_ok(), rw_item(kc_ok(), wd_bytes(&gcm))]),
+    );
+    for (got, alg) in out
+        .iter()
+        .zip([WrapAlg::Aes256KwpCtxV1, WrapAlg::Aes256GcmWrapV1])
+    {
+        let g = got.as_ref().unwrap();
+        assert_eq!(
+            g.source,
+            kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 1)
+        );
+        assert_eq!(
+            g.target,
+            kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 2)
+        );
+        // The same lineage and construction: only the key version differs between the two contexts.
+        assert_eq!(
+            g.source_context.to_bytes(),
+            ctx(key_id(), 1, alg).to_bytes()
+        );
+        assert_eq!(
+            g.target_context.to_bytes(),
+            ctx(key_id(), 2, alg).to_bytes()
+        );
+        assert_eq!(g.release_mode, ReleaseMode::PrewrappedPool);
+    }
+    // A mode-1 envelope is rewrapped too while the policy permits mode 1, and keeps its mode.
+    let mode1 = WrappedDek {
+        release_mode: ReleaseMode::LeasedWorkingKey,
+        ..wd()
+    };
+    let out = rewrapped(&v, &rewrap(2, vec![rw_item(kc_ok(), wd_bytes(&mode1))]));
+    assert_eq!(
+        out[0].as_ref().unwrap().release_mode,
+        ReleaseMode::LeasedWorkingKey
+    );
+}
+
+#[test]
+fn ct_kms_06_rewrap_whole_entry_shape() {
+    let v = rewrap_state();
+    let over: Vec<RewrapItem> = (0..65).map(|_| rw_ok()).collect();
+    let full: Vec<RewrapItem> = (0..64).map(|_| rw_ok()).collect();
+    for p in [
+        LeaseProposal {
+            ops: KeyOps::UNWRAP,
+            ..rewrap(2, vec![rw_ok()])
+        },
+        LeaseProposal {
+            ops: KeyOps::WRAP,
+            ..rewrap(2, vec![rw_ok()])
+        },
+        rewrap(2, Vec::new()),
+        rewrap(2, over),
+        // A namespace-wide purpose holds no BEP-bound envelopes.
+        LeaseProposal {
+            domain: domain(scope_a(), KeyPurpose::BackupWrap),
+            ..rewrap(2, vec![rw_ok()])
+        },
+    ] {
+        denied(&v, &p, KeyStatus::ProtocolViolation, DenyRow::Proposal);
+    }
+    // PRESERVE: 64 items; `requested_ttl_ms` 0 and the proposal's `mode` are not read (the policy here allows only
+    // pool mode, the proposal says mode 1, and the pool items are granted).
+    let mut pool_only = rewrap_state();
+    pool_only.policies[0].1.modes = vec![ReleaseMode::PrewrappedPool];
+    let out = rewrapped(&pool_only, &rewrap(2, full));
+    assert_eq!(out.len(), 64);
+    assert!(out.iter().all(Result::is_ok));
+}
+
+#[test]
+fn ct_kms_06_rewrap_whole_entry_rows() {
+    let p = rewrap(2, vec![rw_ok()]);
+    // Row 3: a suspended domain, and restore staging even for the admitted target.
+    let mut v = rewrap_state();
+    v.domains.get_mut(&scope_a()).unwrap().state = DomainState::Suspended;
+    denied(&v, &p, KeyStatus::NamespaceInactive, DenyRow::DomainState);
+    let mut v = rewrap_state();
+    let d = v.domains.get_mut(&scope_a()).unwrap();
+    d.state = DomainState::Restoring;
+    d.restore_phase = Some(RestorePhase::Staging);
+    v.restore_target = true;
+    denied(&v, &p, KeyStatus::NamespaceInactive, DenyRow::DomainState);
+    // Row 4: a role whose allowed ops lack WRAP | UNWRAP.
+    let mut v = rewrap_state();
+    v.policies[0].1.allowed_roles = vec![(KmsClientRole::Storage, KeyOps::UNWRAP)];
+    denied(&v, &p, KeyStatus::DeniedRole, DenyRow::Role);
+    // Row 9, evidence term: possibly expired at `upper` refuses; one millisecond later is granted.
+    let mut expired = p.clone();
+    expired.session.evidence_expires = UnixMillis::from_millis(upper());
+    denied(
+        &rewrap_state(),
+        &expired,
+        KeyStatus::DeniedAdmission,
+        DenyRow::Ttl,
+    );
+    let mut live = p.clone();
+    live.session.evidence_expires = UnixMillis::from_millis(upper() + 1);
+    assert!(rewrapped(&rewrap_state(), &live)[0].is_ok());
+    // Row 12: the audit floor.
+    let mut v = rewrap_state();
+    v.tier = AuditReserveTier::RecoveryFloor;
+    assert_eq!(
+        decide_lease(&v, &p),
+        LeaseDecision::Denied(
+            KeyStatus::Unavailable,
+            DenyDetail {
+                row: DenyRow::AuditReserve,
+                code: Some("TEL_AUDIT_RESERVE_FULL")
+            }
+        )
+    );
+    // PRESERVE: the same request in the rotated state.
+    assert!(rewrapped(&rewrap_state(), &p)[0].is_ok());
+}
+
+#[test]
+fn ct_kms_06_rewrap_key_context_and_bep_items() {
+    let mut v = rewrap_state();
+    let mut bad = kc_ok();
+    bad[1] = 2;
+    rw_refused(
+        &v,
+        2,
+        rw_item(bad, wd_ok()),
+        KeyStatus::EnvelopeInvalid,
+        RewrapStep::KeyContext,
+    );
+    let other_purpose = KeyContext {
+        purpose: KeyPurpose::ManifestAuth,
+        ..kc()
+    };
+    rw_refused(
+        &v,
+        2,
+        rw_item(other_purpose.to_bytes(), wd_ok()),
+        KeyStatus::NamespaceMismatch,
+        RewrapStep::Purpose,
+    );
+    let other_authority = KeyContext {
+        key_provider: KeyAuthorityId::from_bytes(id16(0x0b)).unwrap(),
+        ..kc()
+    };
+    rw_refused(
+        &v,
+        2,
+        rw_item(other_authority.to_bytes(), wd_ok()),
+        KeyStatus::NamespaceMismatch,
+        RewrapStep::Authority,
+    );
+    // (d) the BEP named by the KEY_CONTEXT: missing and another namespace's read the same.
+    let foreign = BucketEncryptionProfileId::from_bytes(id16(0xb0)).unwrap();
+    let other_sd = BucketEncryptionProfileId::from_bytes(id16(0xb1)).unwrap();
+    let none_suite = BucketEncryptionProfileId::from_bytes(id16(0xb2)).unwrap();
+    let view = |security_domain, suite_code| BepView {
+        security_domain,
+        suite_code,
+        suite_version: 1,
+    };
+    v.beps
+        .push((scope_b(), foreign, view(sd(), SUITE_AES_256_GCM)));
+    v.beps.push((
+        scope_a(),
+        other_sd,
+        view(
+            SecurityDomainId::from_bytes(id16(0x5e)).unwrap(),
+            SUITE_AES_256_GCM,
+        ),
+    ));
+    v.beps.push((scope_a(), none_suite, view(sd(), 0x0201)));
+    let for_bep = |bep| rw_item(KeyContext { bep, ..kc() }.to_bytes(), wd_ok());
+    let missing = BucketEncryptionProfileId::from_bytes(id16(0xbf)).unwrap();
+    for bep in [missing, foreign, other_sd] {
+        rw_refused(
+            &v,
+            2,
+            for_bep(bep),
+            KeyStatus::NamespaceMismatch,
+            RewrapStep::Profile,
+        );
+    }
+    rw_refused(
+        &v,
+        2,
+        for_bep(none_suite),
+        KeyStatus::EnvelopeInvalid,
+        RewrapStep::Profile,
+    );
+}
+
+#[test]
+fn ct_kms_06_rewrap_wrapped_dek_items() {
+    let v = rewrap_state();
+    let mut truncated = wd_ok();
+    truncated.truncate(50);
+    rw_refused(
+        &v,
+        2,
+        rw_item(kc_ok(), truncated),
+        KeyStatus::EnvelopeInvalid,
+        RewrapStep::WrappedDek,
+    );
+    let mut unknown = wd_ok();
+    unknown.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+    rw_refused(
+        &v,
+        2,
+        rw_item(kc_ok(), unknown),
+        KeyStatus::EnvelopeInvalid,
+        RewrapStep::WrappedDek,
+    );
+    // (f) row 8: a mode-1 envelope when the policy no longer permits mode 1 (granted above when it does).
+    let mut pool_only = rewrap_state();
+    pool_only.policies[0].1.modes = vec![ReleaseMode::PrewrappedPool];
+    let mode1 = WrappedDek {
+        release_mode: ReleaseMode::LeasedWorkingKey,
+        ..wd()
+    };
+    rw_refused(
+        &pool_only,
+        2,
+        rw_item(kc_ok(), wd_bytes(&mode1)),
+        KeyStatus::ModeNotPermitted,
+        RewrapStep::ReleaseMode,
+    );
+}
+
+#[test]
+fn ct_kms_06_rewrap_moves_only_forward() {
+    let mut v = rewrap_state();
+    // Version 3 Active too, so `to = 3` is a valid target for the v2 item below if direction allowed it.
+    v.versions.push((
+        scope_a(),
+        version_view(
+            kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 3),
+            KeyVersionState::Active,
+        ),
+    ));
+    // `to` equal to the source version, and earlier than it.
+    let out = rewrapped(&v, &rewrap(1, vec![rw_for_key(key_id(), 1)]));
+    assert_eq!(
+        out[0],
+        Err(RewrapRefusal {
+            status: KeyStatus::ProtocolViolation,
+            step: RewrapStep::Direction
+        })
+    );
+    let out = rewrapped(&v, &rewrap(1, vec![rw_for_key(key_id(), 2)]));
+    assert_eq!(
+        out[0],
+        Err(RewrapRefusal {
+            status: KeyStatus::ProtocolViolation,
+            step: RewrapStep::Direction
+        })
+    );
+}
+
+#[test]
+fn ct_kms_06_rewrap_source_and_target_versions() {
+    let mut v = rewrap_state();
+    let a = scope_a();
+    let push = |v: &mut TestState, scope: NamespaceScope, purpose, b: u8, n: u64, state| {
+        v.versions
+            .push((scope, version_view(kref(scope, purpose, kid(b), n), state)));
+    };
+    let obj = KeyPurpose::ObjectRecord;
+    // Another namespace holds key 0x91 (v1 DecryptOnly, v2 Active); this namespace does not.
+    push(
+        &mut v,
+        scope_b(),
+        obj,
+        0x91,
+        1,
+        KeyVersionState::DecryptOnly,
+    );
+    push(&mut v, scope_b(), obj, 0x91, 2, KeyVersionState::Active);
+    // A key of this namespace with another purpose.
+    push(
+        &mut v,
+        a,
+        KeyPurpose::Fingerprint,
+        0x92,
+        1,
+        KeyVersionState::DecryptOnly,
+    );
+    // Sources in refusing states, each with an Active v2.
+    for (b, state) in [
+        (0x93, KeyVersionState::Revoked),
+        (0x94, KeyVersionState::Retired),
+        (0x97, KeyVersionState::Active),
+    ] {
+        push(&mut v, a, obj, b, 1, state);
+        push(&mut v, a, obj, b, 2, KeyVersionState::Active);
+    }
+    // Targets: missing (0x98), DecryptOnly (0x99), Revoked (0x9a); each source is a valid DecryptOnly v1.
+    push(&mut v, a, obj, 0x98, 1, KeyVersionState::DecryptOnly);
+    for (b, state) in [
+        (0x99, KeyVersionState::DecryptOnly),
+        (0x9a, KeyVersionState::Revoked),
+    ] {
+        push(&mut v, a, obj, b, 1, KeyVersionState::DecryptOnly);
+        push(&mut v, a, obj, b, 2, state);
+    }
+    let src = RewrapStep::Source;
+    let tgt = RewrapStep::Target;
+    // (h) CT-KEY-09 unit part: another namespace's source key reads exactly like a missing one.
+    let foreign = rewrapped(&v, &rewrap(2, vec![rw_for_key(kid(0x91), 1)]));
+    let missing = rewrapped(&v, &rewrap(2, vec![rw_for_key(kid(0x90), 1)]));
+    assert_eq!(foreign, missing);
+    for (b, status, step) in [
+        (0x91, KeyStatus::KeyUnavailable, src),
+        (0x92, KeyStatus::NamespaceMismatch, src),
+        (0x93, KeyStatus::KeyRevoked, src),
+        (0x94, KeyStatus::KeyUnavailable, src),
+        // §3.7: an Active version is not a rewrap source.
+        (0x97, KeyStatus::KeyUnavailable, src),
+        (0x98, KeyStatus::KeyUnavailable, tgt),
+        (0x99, KeyStatus::KeyUnavailable, tgt),
+        (0x9a, KeyStatus::KeyRevoked, tgt),
+    ] {
+        rw_refused(&v, 2, rw_for_key(kid(b), 1), status, step);
+    }
 }

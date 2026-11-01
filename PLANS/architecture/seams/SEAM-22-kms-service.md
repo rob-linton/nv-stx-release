@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -600,14 +600,15 @@ pub struct LeaseProposal {                        // log entry payload (encrypte
     pub request_id: KeyRequestId, pub body_digest: [u8; 32], // body_digest serves RequestDedup, not decide_lease
     pub lease_id: LeaseId,                        // (0.2) Acquire: a fresh ID drawn by the leader through the kernel route (OD-KMS-27, closed); Renew: the lease renewed
     pub session: SessionFacts,
-    pub kind: LeaseKind,                          // Acquire | Renew | DekBatch{count, bep, suite_code, wrapped_digest} (0.3) | Unwrap{items} (0.4) | Rewrap{to}
+    pub kind: LeaseKind,                          // Acquire | Renew | DekBatch{count, bep, suite_code, wrapped_digest} (0.3) | Unwrap{items} (0.4) | Rewrap{to, items} (0.5)
     pub domain: KeyDomain, pub selector: KeySelector, pub ops: KeyOps, pub mode: ReleaseMode,
     pub requested_ttl_ms: u32,
     pub leader_received_at: QualifiedNow,         // SEAM-06 interval at the leader; audit, and rows 2 and 9 use its upper bound
                                                   // so every member decides alike; it can only deny or shorten, never extend a lease
 }
 pub enum LeaseDecision { Granted { record: LeaseRecord, renew_after_ms: u32 }, Denied(KeyStatus, DenyDetail),
-    Unwrapped { items: Vec<Result<UnwrapGrant, UnwrapRefusal>>, issued: AuthorityStamp, audit: AuditIndex } } // (0.4)
+    Unwrapped { items: Vec<Result<UnwrapGrant, UnwrapRefusal>>, issued: AuthorityStamp, audit: AuditIndex }, // (0.4)
+    Rewrapped { items: Vec<Result<RewrapGrant, RewrapRefusal>>, issued: AuthorityStamp, audit: AuditIndex } } // (0.5)
 pub struct DenyDetail { pub row: DenyRow, pub code: Option<&'static str> } // the §3.10 row that refused; SEAM-20 code where one applies (row 12)
 pub trait StateView { /* read-only projections of the applied state at the entry's log position; list below */ }
 pub fn decide_lease(view: &impl StateView, p: &LeaseProposal) -> LeaseDecision; // pure; identical on every member
@@ -627,8 +628,7 @@ restore phase, security domains, `required_transport`); the policy projection (`
 `BucketEncryptionProfile` looked up within one namespace scope (its security domain, suite code and (0.4) suite
 version); a lease by `(scope, lease_id)`; whether the instance is assigned to the namespace; the LB's configured
 purposes; whether the recipient is the admitted restore target. `LeaseKind` is `Acquire | Renew` (0.2), `DekBatch`
-(0.3) and `Unwrap` (0.4, "Remote unwrap" below); `Rewrap` is decided by the same rows plus its own item checks (an
-unchanged provider and profile) in a later slice.
+(0.3), `Unwrap` (0.4, "Remote unwrap" below) and `Rewrap` (0.5, "Same-profile rewrap" below).
 
 [PROPOSED] (0.3) **Pool batches** (`IssueDekBatch`, SEAM-15 mode 2). Random DEKs cannot be drawn at apply, where every
 member must decide alike, so **the leader generates the batch and wraps it before proposing**, under the exact key
@@ -677,6 +677,43 @@ unwraps the granted items after commit and returns them only in `SECRET_BODY` (r
   `KEY_UNAVAILABLE`; (h) `WrapContext v1` is derived by the KMS from the session scope, the BEP record's security
   domain, suite code and suite version, and the item's KEY_CONTEXT and WRAPPED_DEK (SEAM-15 §3.7.2), else
   `ENVELOPE_INVALID`. The grant's `key` is the version record's `KeyRef`, never the client's bytes.
+
+[PROPOSED] (0.5) **Same-profile rewrap** (`RewrapEnvelopes`, SEAM-15 §3.13; only within an unchanged provider and
+profile [ARCH] (MVP §10 L643, L742), §3.7). The proposal carries `Rewrap { to, items }`, each item
+`RewrapItem { key_context: [u8; 40], wrapped_dek_value }` in request order; the decision is
+`Rewrapped { items, issued, audit }`, each item `Ok(RewrapGrant { source: KeyRef, target: KeyRef, source_context:
+WrapContext, target_context: WrapContext, release_mode })` or `Err(RewrapRefusal { status, step })` (the step is for
+the K1 record and tests; the client receives the status). No lease record is written, one K1 record covers the
+entry, and there is no `RequestDedup` row (the op is safe). After commit the responding member opens each granted
+DEK under `source` with `source_context` and wraps it under `target` with `target_context` (row 13); the new
+WRAPPED_DEK keeps the item's `wrap_alg` and `RELEASE_MODE` and, in M1, carries no `KEY_RECORD_SIG_ALG` (required from
+M2, SEAM-15 §3.7.4) and no `RELEASE_TRANSPORT` (no key was released). The client stores it as a SEAM-03 superseding
+envelope with the record's unchanged KEY_CONTEXT (SEAM-15 §3.7.1). No DEK leaves the KMS.
+- **Whole-entry checks** (`Denied`, first refusal in table order). Shape (`PROTOCOL_VIOLATION`): `ops = WRAP |
+  UNWRAP` exactly (the KMS unwraps the source and wraps the target), 1..=64 items (SEAM-15 §3.24), and a purpose that
+  requires a security domain (as for `Unwrap`). `mode`, `selector`, `requested_ttl_ms` and `lease_id` are not read:
+  the release mode is each item's own. Rows 1, 2, 2a, 3 (`Active` only: never a restore-staging grant, §3.8), 4 (the
+  role's allowed ops contain `WRAP | UNWRAP`), 5 and 12 run as for leases, and row 9's evidence term applies without
+  a clamp. Row 8 runs per item.
+- **Per-item checks**, in this order; an item's refusal leaves the others to proceed:
+  (a) the KEY_CONTEXT decodes, else `ENVELOPE_INVALID`; (b) its purpose equals the request domain's and (c) its
+  `key_provider_id` names this authority, else `NAMESPACE_MISMATCH`; (d) its BEP exists **in the session's
+  namespace** (another namespace's reads as missing) and is bound to the request's security domain, else
+  `NAMESPACE_MISMATCH`, and its suite is neither `none` (0x0201) nor 0x0000, else `ENVELOPE_INVALID`; (e) the
+  WRAPPED_DEK decodes (unknown sub-TLVs refused), else `ENVELOPE_INVALID`; (f) row 8: its `RELEASE_MODE` is in the
+  policy's `modes`, else `MODE_NOT_PERMITTED`, so the KMS never mints an envelope under a mode the policy no longer
+  permits; (g) `to` is later than the source version, else `PROTOCOL_VIOLATION`: a rewrap moves forward along the
+  lineage; (h) the source version (the WRAPPED_DEK's key ID and version) is looked up **within the session's
+  namespace** (another namespace's key is `KEY_UNAVAILABLE`, like a missing one); a version of the same namespace
+  with another security domain, purpose or authority is `NAMESPACE_MISMATCH`; `DecryptOnly` passes (§3.7: the only
+  rewrap source), `Revoked` is `KEY_REVOKED`, any other state, `Active` included, is `KEY_UNAVAILABLE`; (i) the
+  target is the same key ID at `to`, looked up the same way: missing is `KEY_UNAVAILABLE`, another domain or
+  authority `NAMESPACE_MISMATCH`, `Active` passes (§3.7: the only rewrap target), `Revoked` is `KEY_REVOKED`, any
+  other state `KEY_UNAVAILABLE`; one key ID is one lineage, so provider, purpose, domain and wrap construction are
+  unchanged (§3.7); (j) both `WrapContext v1` values are derived by the KMS from the session scope, the BEP record's
+  security domain, suite code and suite version, the KEY_CONTEXT and the WRAPPED_DEK, the target's with
+  `key_version = to` and the same `key_id` and `wrap_alg` (SEAM-15 §3.7.2), else `ENVELOPE_INVALID`. A `wrap_alg`
+  other than the lineage's fails integrity when the member opens the source at row 13.
 
 [PROPOSED] (0.2) **Renewal.** A `Renew` needs an `Active` lease `lease_id` in the session scope with the same
 recipient (`node_id`, `instance_id`, `role`) and the same key, ops and mode as the proposal; a missing or
@@ -1896,3 +1933,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease`, CT-KMS-06). §3.10: `LeaseProposal.lease_id` (the leader's fresh ID for `Acquire`, the renewed lease for `Renew`; `LeaseKind::Renew` carries no ID), because a pure apply-time decision cannot draw a random ID and SEAM-02 INV-DM-24 forbids deriving one; the leader's nv-stx-kms draws it through the kernel route (OD-KMS-27, closed: the nv-stx-kernel allocation API of SEAM-01 §3.5, enforced by `ct_ws_23_kms_mints_through_the_kernel`; SEAM-02 OD-DM-17 (c)), and `nv-stx-kms-core` mints nothing; `SessionFacts.evidence_expires` for the row 9 evidence term and `admitted_role` in `Recipient`; `SessionScope` = `NamespaceScope`; `Granted { record, renew_after_ms }`; `DenyDetail { row, code }`; `StateView` reads listed; apply-time rows (1, 2 expiry, 2a, 3, 4, 5, 6, 8, 9, 12) evaluated in table order with the first refusal returned; renewal rules; the exact row 9 jitter function; row 6 looks a key version up only within the session's namespace scope, so another namespace's key reads as missing (no cross-namespace disclosure); `DekBatch`, `Unwrap`, `Rewrap` named as a later slice. §12: OD-KMS-27 (`LeaseId` issuance route) recorded and closed by XO ruling (1 November 2026): the kernel route, no `mint-ids` grant to nv-stx-kms. No record, wire or ID change; no INV or CT added or renumbered |
 | 0.3 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 2, CT-KMS-06). §3.10: `LeaseKind::DekBatch { count, bep, suite_code, wrapped_digest }` and a "Pool batches" paragraph: the leader generates and wraps the batch before proposing (plaintext DEKs never in the log; only the proposing leader answers; a lost batch is replaced by the client's retry), `selector = Exact`, the `wrapped_digest` definition, the shape checks (`ops = WRAP`, `mode = prewrapped-pool`, `count` within `pool.max_batch` and 256), row 5 BEP checks (namespace-scoped lookup, security domain, a `none` (0x0201) or 0x0000 BEP suite refused per SEAM-02 INV-DM-13/-14, `suite_code` mismatch → `ENVELOPE_INVALID`), row 6 `Active` only, no restore-staging batch and no pool-lease renewal; `StateView` gains the namespace-scoped BEP read and `PolicyView` `pool.max_batch`. A missing blank line before the row table is restored. No record, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.4 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 3, CT-KMS-06). §3.10: `LeaseKind::Unwrap { items }` and `LeaseDecision::Unwrapped` with a "Remote unwrap" paragraph: whole-entry shape (`ops = UNWRAP`, `mode = prewrapped-pool`, 1..=64 items, a purpose that requires a security domain), rows 1, 2, 2a, 3 (`Active` only: never a restore-staging lease, §3.8), 4, 5, 8 and 12, the row 9 evidence term without a clamp; per-item checks (a)-(h) in order (KEY_CONTEXT decode, BEP consistency, purpose, authority, the namespace-scoped BEP, WRAPPED_DEK decode and `RELEASE_MODE`, the namespace-scoped version lookup so another namespace's key reads as missing (SEAM-15 INV-KEY-10, CT-KEY-09), and `WrapContext v1` derived from KMS-held facts (SEAM-15 INV-KEY-14)); no lease record, one K1 record per entry, no `RequestDedup` row. `StateView`'s BEP projection gains the suite version. The "later slice" sentence now names only `Rewrap`. No record, wire or ID change; no INV, CT or OD added or renumbered |
+| 0.5 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 4, CT-KMS-06). §3.10: `LeaseKind::Rewrap { to, items }` and `LeaseDecision::Rewrapped` with a "Same-profile rewrap" paragraph: whole-entry shape (`ops = WRAP | UNWRAP`, 1..=64 items, a purpose that requires a security domain; `mode` not read), rows 1, 2, 2a, 3 (`Active` only), 4, 5 and 12, the row 9 evidence term; per-item checks (a)-(j) in order (KEY_CONTEXT decode, purpose, authority, the namespace-scoped BEP, WRAPPED_DEK decode, the item's release mode in policy (row 8), `to` later than the source, the namespace-scoped source (`DecryptOnly` only) and target (same key ID, `Active` only) per the §3.7 table, and both `WrapContext v1` values derived from KMS-held facts); the new WRAPPED_DEK keeps `wrap_alg` and `RELEASE_MODE`; no DEK leaves the KMS. The `LeaseKind` sentence no longer defers `Rewrap`. No record, wire or ID change; no INV, CT or OD added or renumbered |
