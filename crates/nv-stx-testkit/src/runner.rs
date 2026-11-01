@@ -242,6 +242,34 @@ pub enum Target {
     OffCardDryRun,
 }
 
+/// Errors in a guard's T2 idle rate and margin (the bounds of `guard::validate_definition`).
+pub fn t2_rate_errors(idle_rate: Option<f64>, margin: f64) -> Vec<String> {
+    let mut e = Vec::new();
+    if let Some(r) = idle_rate
+        && !(r.is_finite() && (0.0..=crate::guard::MAX_T2_IDLE_RATE).contains(&r))
+    {
+        e.push(format!(
+            "guard.nvme_t2_idle_rate {r} is not a rate in [0, {}] seconds per second",
+            crate::guard::MAX_T2_IDLE_RATE
+        ));
+    }
+    if !(margin.is_finite() && margin >= 0.0) {
+        e.push("guard.nvme_t2_rate_margin is negative or not finite".to_owned());
+    }
+    e
+}
+
+/// Sets the window's measured T2 idle rate on a plan's guard (the window pre-check's value, passed by the CLI's
+/// `--nvme-t2-idle-rate`); refuses a value outside the guard's bounds.
+pub fn set_nvme_t2_idle_rate(p: &mut RunPlan, rate: f64) -> Result<(), String> {
+    let e = t2_rate_errors(Some(rate), p.guard.nvme_t2_rate_margin);
+    if !e.is_empty() {
+        return Err(e.join("; "));
+    }
+    p.guard.nvme_t2_idle_rate = Some(rate);
+    Ok(())
+}
+
 /// Validates a plan before anything reaches the card. Every value that is interpolated into a card script is
 /// restricted to a safe character set, so a plan can never inject shell. A card run must carry build provenance
 /// (`interim-pre-0.5` until SEAM-01 0.6 build records; XO decision, 1 November 2026); an off-card dry run may omit it.
@@ -338,6 +366,12 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
             pv.status
         ));
     }
+    // The guard's T2 idle-rate fields (operator decision, 1 November 2026, 13:28) are checked here too, so a bad value
+    // is refused before anything is copied to the card, not only by card-guard at start.
+    e.extend(t2_rate_errors(
+        p.guard.nvme_t2_idle_rate,
+        p.guard.nvme_t2_rate_margin,
+    ));
     // SEAM-01 INV-WS-48: one purpose per plan, the same rule as the run record's.
     e.extend(crate::evidence::purpose_errors(
         p.purpose,
@@ -1822,6 +1856,36 @@ mod tests {
         let x = execute(&m, &mut f, &FixedClock, &reader(bin.clone(), recs(&|_| {})));
         assert!(x.transport_error.is_none(), "{:?}", x.transport_error);
         assert_eq!(assemble(&m, &x).raw_results.len(), 1);
+    }
+
+    #[test]
+    fn t2_idle_rate_is_set_on_the_guard_and_checked_before_the_card() {
+        let mut p = plan();
+        assert_eq!(
+            p.guard.nvme_t2_idle_rate, None,
+            "committed plans keep the old rule"
+        );
+        // PRESERVE: a measured rate is set and the plan stays valid.
+        assert!(set_nvme_t2_idle_rate(&mut p, 0.98).is_ok());
+        assert_eq!(p.guard.nvme_t2_idle_rate, Some(0.98));
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_ok());
+        // DENY: an impossible rate is refused by the setter, and by plan validation if written into a plan.
+        for bad in [-0.5, 1.5, f64::NAN] {
+            assert!(set_nvme_t2_idle_rate(&mut p, bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            p.guard.nvme_t2_idle_rate,
+            Some(0.98),
+            "a refused value leaves the plan as it was"
+        );
+        p.guard.nvme_t2_idle_rate = Some(3.0);
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("nvme_t2_idle_rate")), "{e:?}");
+        // DENY: execute refuses it with no card command.
+        let mut f = fake(r#"{"kind":"Completed","exit_code":0}"#);
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        assert!(x.transport_error.unwrap_or_default().starts_with("plan:"));
+        assert!(f.log.lock().unwrap().is_empty());
     }
 
     #[test]

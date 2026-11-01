@@ -11,7 +11,7 @@
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
     RunPlan, STAGE_CHUNK_BYTES, ScriptOutput, Session, SystemClock, Target, Transport, assemble,
-    execute, stage_file, unstage, validate_plan,
+    execute, set_nvme_t2_idle_rate, stage_file, unstage, validate_plan,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -162,7 +162,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         eprintln!(
-            "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--out <dir>] [--publish]\n       \
+            "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>] [--publish]\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
@@ -261,7 +261,7 @@ fn main() -> ExitCode {
     let (Some(plan_path), Some(cfg)) = (arg(&args, "--plan"), arg(&args, "--ssh-config")) else {
         return usage();
     };
-    let plan: RunPlan = match std::fs::read_to_string(&plan_path)
+    let mut plan: RunPlan = match std::fs::read_to_string(&plan_path)
         .map_err(|e| e.to_string())
         .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
     {
@@ -271,6 +271,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The window pre-check's measured boot-NVMe T2 idle rate (operator decision, 1 November 2026, 13:28); the value
+    // reaches the run record through the guard result's `nvme_t2`.
+    if let Some(r) = arg(&args, "--nvme-t2-idle-rate") {
+        let set = r
+            .parse::<f64>()
+            .map_err(|e| e.to_string())
+            .and_then(|v| set_nvme_t2_idle_rate(&mut plan, v));
+        if let Err(e) = set {
+            eprintln!("nv-stx-scenarios: --nvme-t2-idle-rate {r}: {e}");
+            return ExitCode::from(2);
+        }
+    }
     // The CLI always reaches the card over SSH, so a plan without build provenance is refused here (XO decision,
     // 1 November 2026); `execute` checks it again through `Transport::target`.
     if let Err(e) = validate_plan(&plan, Target::Card) {

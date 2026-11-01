@@ -41,6 +41,17 @@ fn default_grace() -> u64 {
 fn default_psi_full() -> f64 {
     10.0
 }
+/// The stated margin above the T2 idle rate [PROPOSED; operator decision, 1 November 2026, 13:28].
+pub const DEFAULT_T2_RATE_MARGIN: f64 = 0.10;
+
+fn default_t2_margin() -> f64 {
+    DEFAULT_T2_RATE_MARGIN
+}
+
+/// Largest accepted T2 idle rate: T2 time cannot grow faster than wall time; 5 % covers the pre-check's ±1 s
+/// counter quantisation over 60 s.
+pub const MAX_T2_IDLE_RATE: f64 = 1.05;
+
 fn default_patterns() -> Vec<String> {
     DEFAULT_KLOG_THROTTLE_PATTERNS
         .iter()
@@ -100,6 +111,15 @@ pub struct RunDefinition {
     /// growth is a throttle signal, the XO rule of 1 November 2026).
     #[serde(default)]
     pub nvme_t1_idle_rate: f64,
+    /// Pre-window idle growth rate of the boot-NVMe T2 thermal-management time (seconds per second), measured by the
+    /// window pre-check (two smart-log reads 60 s apart). `None` keeps the earlier rule: any T2-time growth is a
+    /// throttle signal. With a rate, the signal is T2 time growing faster than `rate + nvme_t2_rate_margin` (operator
+    /// decision, 1 November 2026, /blockers 13:28 "Relax the guard").
+    #[serde(default)]
+    pub nvme_t2_idle_rate: Option<f64>,
+    /// The stated margin above the T2 idle rate, in seconds per second [PROPOSED 0.10].
+    #[serde(default = "default_t2_margin")]
+    pub nvme_t2_rate_margin: f64,
     /// What a throttle signal does: `stop` pulls the run back (D25 pull-back; the run is NoData through its guard
     /// probe), `label` keeps going and labels the run `throttled` (a functional CT keeps its outcome and the run is
     /// excluded from statistics only, SEAM-01 §3.20 `labels`; SEAM-01 owner re-review of #47).
@@ -189,6 +209,16 @@ pub fn validate_definition(d: &RunDefinition) -> Result<(), Vec<String>> {
     if d.nvme_t1_idle_rate < 0.0 || !d.nvme_t1_idle_rate.is_finite() {
         e.push("nvme_t1_idle_rate is negative or not finite".to_owned());
     }
+    if let Some(r) = d.nvme_t2_idle_rate
+        && !(r.is_finite() && (0.0..=MAX_T2_IDLE_RATE).contains(&r))
+    {
+        e.push(format!(
+            "nvme_t2_idle_rate {r} is not a rate in [0, {MAX_T2_IDLE_RATE}] seconds per second"
+        ));
+    }
+    if !(d.nvme_t2_rate_margin.is_finite() && d.nvme_t2_rate_margin >= 0.0) {
+        e.push("nvme_t2_rate_margin is negative or not finite".to_owned());
+    }
     if d.klog_throttle_patterns.iter().any(|p| p.trim().is_empty()) {
         e.push("klog_throttle_patterns has an empty pattern".to_owned());
     }
@@ -230,13 +260,29 @@ pub fn parse_smart_log(json: &str) -> Option<NvmeThermal> {
     })
 }
 
+/// The T2-time allowance of a run with a measured idle rate: `(idle_rate + margin) × elapsed + 1 s` of growth since
+/// the baseline sample. `elapsed_s` is measured from the baseline sample, which the guard reads up to 3 s before
+/// the workload starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct T2Allowance {
+    /// Pre-window idle rate (seconds per second).
+    pub idle_rate: f64,
+    /// Stated margin (seconds per second).
+    pub margin: f64,
+    /// Seconds since the baseline sample.
+    pub elapsed_s: f64,
+}
+
 /// D25 boot-NVMe throttle rule (XO, 1 November 2026): a new T1 or T2 transition, growth of the T2, warning or
-/// critical time, or T1 time growing faster than the idle baseline. Returns the counter that fired.
+/// critical time, or T1 time growing faster than the idle baseline. With `t2` set (operator decision, 1 November
+/// 2026, 13:28 "Relax the guard"), T2-time growth is a signal only above the pre-window idle rate plus the margin;
+/// every other counter is unchanged. Returns the counter that fired.
 pub fn nvme_throttled(
     start: &NvmeThermal,
     now: &NvmeThermal,
     elapsed_s: f64,
     t1_idle_rate: f64,
+    t2: Option<T2Allowance>,
 ) -> Option<&'static str> {
     if now.t1_count > start.t1_count {
         return Some("nvme-t1-transition");
@@ -244,8 +290,14 @@ pub fn nvme_throttled(
     if now.t2_count > start.t2_count {
         return Some("nvme-t2-transition");
     }
-    if now.t2_time > start.t2_time {
-        return Some("nvme-t2-time");
+    let t2_grown = now.t2_time.saturating_sub(start.t2_time) as f64;
+    match t2 {
+        None if now.t2_time > start.t2_time => return Some("nvme-t2-time"),
+        // One second of slack for counter granularity, as for T1.
+        Some(a) if t2_grown > (a.idle_rate + a.margin) * a.elapsed_s + 1.0 => {
+            return Some("nvme-t2-time-above-idle-rate");
+        }
+        _ => {}
     }
     if now.warning_time > start.warning_time {
         return Some("nvme-warning-temperature-time");
@@ -468,10 +520,53 @@ pub struct GuardResult {
     /// Throttle signals seen while `on_throttle = label` kept the run going (`trigger@source`, first of each).
     #[serde(default)]
     pub throttle_signals: Vec<String>,
+    /// Boot-NVMe T2 time over the run, against the pre-window idle rate (`None` when the smart-log source never ran).
+    #[serde(default)]
+    pub nvme_t2: Option<NvmeT2Rates>,
     /// The fixture root, when the run was a host fixture run (never set on a card run).
     pub fixture_root: Option<String>,
     /// The last samples before the end (at most 5).
     pub last_samples: Vec<Sample>,
+}
+
+/// The T2 thermal-management time of a run, recorded in every result (operator decision, 1 November 2026: the window
+/// record states the idle and in-window rates).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmeT2Rates {
+    /// Pre-window idle rate from the definition (`None`: the any-growth rule applied).
+    pub idle_rate: Option<f64>,
+    /// Margin from the definition.
+    pub margin: f64,
+    /// T2 total time at the baseline sample.
+    pub baseline_t2_time: u64,
+    /// T2 total time at the last sample.
+    pub end_t2_time: u64,
+    /// Seconds from the baseline sample to the last sample.
+    pub elapsed_s: f64,
+    /// In-window growth rate (seconds per second), `None` when no time elapsed.
+    pub window_rate: Option<f64>,
+}
+
+impl NvmeT2Rates {
+    /// The rates between two samples.
+    pub fn new(
+        idle_rate: Option<f64>,
+        margin: f64,
+        start: &NvmeThermal,
+        end: &NvmeThermal,
+        elapsed_s: f64,
+    ) -> Self {
+        let grown = end.t2_time.saturating_sub(start.t2_time) as f64;
+        NvmeT2Rates {
+            idle_rate,
+            margin,
+            baseline_t2_time: start.t2_time,
+            end_t2_time: end.t2_time,
+            elapsed_s,
+            window_rate: (elapsed_s > 0.0).then(|| grown / elapsed_s),
+        }
+    }
 }
 
 impl GuardResult {
@@ -589,7 +684,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            nvme_throttled(&s, &s, 30.0, 0.0),
+            nvme_throttled(&s, &s, 30.0, 0.0, None),
             None,
             "unchanged counters are not a signal"
         );
@@ -604,19 +699,93 @@ mod tests {
         for (bump, name) in cases {
             let mut n = s;
             bump(&mut n);
-            assert_eq!(nvme_throttled(&s, &n, 30.0, 0.0), Some(name));
+            assert_eq!(nvme_throttled(&s, &n, 30.0, 0.0, None), Some(name));
         }
         let mut n = s;
         n.t1_time += 10;
         assert_eq!(
-            nvme_throttled(&s, &n, 30.0, 0.0),
+            nvme_throttled(&s, &n, 30.0, 0.0, None),
             Some("nvme-t1-time-above-idle-baseline")
         );
         assert_eq!(
-            nvme_throttled(&s, &n, 30.0, 0.5),
+            nvme_throttled(&s, &n, 30.0, 0.5, None),
             None,
             "within the idle baseline (0.5 s/s over 30 s)"
         );
+    }
+
+    fn allow(idle_rate: f64, elapsed_s: f64) -> Option<T2Allowance> {
+        Some(T2Allowance {
+            idle_rate,
+            margin: DEFAULT_T2_RATE_MARGIN,
+            elapsed_s,
+        })
+    }
+
+    #[test]
+    fn t2_time_against_the_pre_window_idle_rate() {
+        let s = NvmeThermal {
+            t2_time: 293_342,
+            t2_count: 20_951,
+            ..Default::default()
+        };
+        // Window 4's series: T2 time grew 1 s per second with the card idle.
+        let mut n = s;
+        n.t2_time += 30;
+        // PRESERVE (old rule): without an idle rate any growth still trips.
+        assert_eq!(
+            nvme_throttled(&s, &n, 30.0, 0.0, None),
+            Some("nvme-t2-time")
+        );
+        // An idle-rate series (1.0 s/s measured before the window) does not trip.
+        assert_eq!(nvme_throttled(&s, &n, 30.0, 0.0, allow(1.0, 30.0)), None);
+        // An above-idle series trips: 1 s/s against an idle rate of 0.5 s/s (allowance 0.6 × 30 + 1 = 19 s).
+        assert_eq!(
+            nvme_throttled(&s, &n, 30.0, 0.0, allow(0.5, 30.0)),
+            Some("nvme-t2-time-above-idle-rate")
+        );
+        // The boundary: (0.5 + 0.1) × 30 + 1 = 19 s passes, 20 s trips.
+        let mut b = s;
+        b.t2_time += 19;
+        assert_eq!(nvme_throttled(&s, &b, 30.0, 0.0, allow(0.5, 30.0)), None);
+        b.t2_time += 1;
+        assert_eq!(
+            nvme_throttled(&s, &b, 30.0, 0.0, allow(0.5, 30.0)),
+            Some("nvme-t2-time-above-idle-rate")
+        );
+        // Every other counter is unchanged by an idle rate: a T2 transition still trips at once.
+        let mut t = s;
+        t.t2_count += 1;
+        assert_eq!(
+            nvme_throttled(&s, &t, 30.0, 0.0, allow(1.0, 30.0)),
+            Some("nvme-t2-transition")
+        );
+        let mut w = s;
+        w.warning_time += 1;
+        assert_eq!(
+            nvme_throttled(&s, &w, 30.0, 0.0, allow(1.0, 30.0)),
+            Some("nvme-warning-temperature-time")
+        );
+    }
+
+    #[test]
+    fn t2_idle_rate_and_margin_validation() {
+        let mut d = def();
+        assert!(validate_definition(&d).is_ok());
+        d.nvme_t2_idle_rate = Some(1.0);
+        assert!(validate_definition(&d).is_ok());
+        for bad in [-0.1, 1.2, f64::NAN, f64::INFINITY] {
+            d.nvme_t2_idle_rate = Some(bad);
+            assert!(validate_definition(&d).is_err(), "{bad}");
+        }
+        d.nvme_t2_idle_rate = Some(0.5);
+        d.nvme_t2_rate_margin = -0.01;
+        assert!(validate_definition(&d).is_err());
+        // The default margin is the stated one.
+        let d: RunDefinition =
+            serde_json::from_value(serde_json::to_value(def()).unwrap()).unwrap();
+        assert_eq!(d.nvme_t2_rate_margin, DEFAULT_T2_RATE_MARGIN);
+        assert_eq!(d.nvme_t2_idle_rate, None);
     }
 
     #[test]

@@ -265,6 +265,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         memory_locked: false,
         privileged_sampler_exited: None,
         throttle_signals: Vec::new(),
+        nvme_t2: None,
         fixture_root: def.fixture_root.clone(),
         last_samples: Vec::new(),
     };
@@ -411,11 +412,16 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     }
     // Wait up to 3 s for the first smart-log document: the throttle baseline.
     let mut smart0: Option<NvmeThermal> = None;
+    // When the baseline was read: the T2 allowance is measured from here, not from workload start (up to 3 s later).
+    let mut smart0_at = 0.0f64;
     let mut early = Vec::new();
     let tw = Instant::now();
     while smart.is_some() && smart0.is_none() && tw.elapsed() < Duration::from_secs(3) {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ev::Smart(Some(t))) => smart0 = Some(t),
+            Ok(Ev::Smart(Some(t))) => {
+                smart0 = Some(t);
+                smart0_at = now();
+            }
             Ok(Ev::SmartEnded) => break,
             Ok(e) => early.push(e),
             Err(_) => {}
@@ -470,6 +476,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     let mut unit_watch = Watch { last_ok: now() };
     let mut pres_watch = Watch { last_ok: now() };
     let mut smart_now = smart0;
+    let mut smart_now_at = smart0_at;
     let mut next_tick = 0.0f64;
     let mut pending = early;
     let mut throttle_signals: Vec<String> = Vec::new();
@@ -524,12 +531,20 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
                 Ev::Smart(Some(t)) => {
                     smart_watch.last_ok = now();
                     smart_now = Some(t);
+                    smart_now_at = now();
+                    // Operator decision, 1 November 2026 (13:28): T2-time growth against the pre-window idle rate.
+                    let t2 = def.nvme_t2_idle_rate.map(|idle_rate| guard::T2Allowance {
+                        idle_rate,
+                        margin: def.nvme_t2_rate_margin,
+                        elapsed_s: smart_now_at - smart0_at,
+                    });
                     if let (Some(s0), Some(t1)) = (&smart0, &smart_now)
                         && let Some(trig) = guard::nvme_throttled(
                             s0,
                             t1,
                             w0.elapsed().as_secs_f64(),
                             def.nvme_t1_idle_rate,
+                            t2,
                         )
                         && let Some(e) = on_signal(
                             def.on_throttle,
@@ -728,6 +743,16 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     }
     result.last_samples = last;
     result.throttle_signals = throttle_signals;
+    // The window record states the idle and in-window T2 rates (operator decision, 1 November 2026).
+    if let (Some(s0), Some(sn)) = (&smart0, &smart_now) {
+        result.nvme_t2 = Some(guard::NvmeT2Rates::new(
+            def.nvme_t2_idle_rate,
+            def.nvme_t2_rate_margin,
+            s0,
+            sn,
+            smart_now_at - smart0_at,
+        ));
+    }
     finish(result, end, duration)
 }
 
@@ -1092,6 +1117,84 @@ mod tests {
                 .iter()
                 .any(|s| s.temps_mc.values().any(|t| *t == 99_000)),
             "temperatures are recorded"
+        );
+    }
+
+    /// A smart-log loop whose T2 total time grows 1 s per second, as on fsp01 in window 4 with the card idle.
+    fn t2_growing(fx: &Fx, name: &str) -> Vec<String> {
+        let prefix = SMART.trim_end_matches("292610}");
+        fx.script(
+            name,
+            &format!(
+                "i=292610; while :; do printf '%s%s}}\\n' '{prefix}' \"$i\" || exit 3; echo -- || exit 4; sleep 1; i=$((i+1)); done"
+            ),
+        )
+    }
+
+    #[test]
+    fn t2_idle_rate_series_does_not_trip() {
+        // Operator decision, 1 November 2026 (13:28): T2-time growth at the pre-window idle rate is not throttling.
+        let fx = Fx::new("t2idle", 92_000);
+        let mut env = fx.env();
+        env.nvme_loop = t2_growing(&fx, "smart-t2-idle");
+        let mut d = fx.def(&["sleep", "6"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert!(r.labels.is_empty());
+        let t2 = r.nvme_t2.expect("the T2 rates are recorded");
+        assert_eq!(t2.idle_rate, Some(1.0));
+        assert_eq!(t2.margin, guard::DEFAULT_T2_RATE_MARGIN);
+        let rate = t2.window_rate.expect("an in-window rate");
+        assert!(
+            (0.5..=1.2).contains(&rate),
+            "the in-window rate is about 1 s/s: {t2:?}"
+        );
+        assert!(t2.end_t2_time > t2.baseline_t2_time);
+    }
+
+    #[test]
+    fn t2_above_idle_rate_series_trips() {
+        let fx = Fx::new("t2above", 92_000);
+        let mut env = fx.env();
+        env.nvme_loop = t2_growing(&fx, "smart-t2-above");
+        let mut d = fx.def(&["sleep", "20"], 30);
+        d.nvme_t2_idle_rate = Some(0.1); // measured idle rate well below the 1 s/s the series grows at
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::PulledBack {
+                trigger: "nvme-t2-time-above-idle-rate".into(),
+                source: "nvme-smart-log".into()
+            },
+            "DENY: {r:?}"
+        );
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
+        assert!(r.survivors.is_empty());
+        assert_eq!(r.nvme_t2.and_then(|t| t.idle_rate), Some(0.1));
+    }
+
+    #[test]
+    fn temp_warn_still_trips_with_an_idle_rate_set() {
+        // Every other trigger is unchanged: a new mlx5 temp_warn pulls back at once, idle rate or not.
+        let fx = Fx::new("t2warn", 92_000);
+        let mut env = fx.env();
+        env.nvme_loop = t2_growing(&fx, "smart-t2-warn");
+        env.journalctl = fx.script("klog-hot-t2", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors with bit set 0 1'; exec sleep 600");
+        let mut d = fx.def(&["sleep", "20"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::PulledBack {
+                trigger: "kernel-thermal-message".into(),
+                source: "kernel-log".into()
+            },
+            "DENY: {r:?}"
         );
     }
 
