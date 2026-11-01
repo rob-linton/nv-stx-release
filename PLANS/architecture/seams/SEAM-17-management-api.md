@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.6 (draft for M0 freeze) |
+| Version | 0.7 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -731,6 +731,9 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 | 13 | `MGT_VALIDATION_UNAVAILABLE` | `dependency_unavailable` | 503 | `backoff` | Dynamic options or semantic validation need an absent, failed or over-budget provider; never an accepted value | [ARCH] (ADMIN §1.1 L40; MKT §9 L318) |
 | 14 | `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` | `unsupported_feature` | 501 | `no` | A configuration descriptor uses a keyword, format or required feature outside the admitted profile (§3.16.3) | [ARCH] (PCFG §2 L23) |
 | 15 | `MGT_OPERATION_NOT_APPROVABLE` | `state_conflict` | 409 | `no` | `POST /v1/operations/{operation_id}/approve` or `/reject` on an operation whose kind declares no approval step, or that is no longer awaiting approval (§3.20) | [PROPOSED] |
+| 16 | `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` | `validation_failed` | 422 | `no` | Field-error code: the SEAM-09 `generic` transport profile on a node that is not `generic-host` (§3.20 "Transport profiles", 0.7) | [PROPOSED] (SEAM-09 OD-TR-19 (a); SEAM-19 INV-DEP-58) |
+| 17 | `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` | `validation_failed` | 422 | `no` | Field-error code: a relay-only transport profile (`compat-only`, `generic`) on a node with an admitted RDMA provider (§3.20, 0.7) | [ARCH] no bypass of an admitted RDMA path (MVP §12 L942); refusal mechanism [PROPOSED] (OD-TR-19 (a)) |
+| 18 | `MGT_TRANSPORT_PROFILE_CONFLICT` | `state_conflict` | 409 | `after_change` | Admitting or enabling a `RemoteBulkTransport` provider on a node configured with a relay-only profile; `params.node_id`, `params.profile` (§3.20, 0.7) | [ARCH] (MVP §12 L942); mechanism [PROPOSED] (OD-TR-19 (a)) |
 
 Former catalogue names map onto kinds and registered codes as follows (no former name is emitted on the wire):
 
@@ -1424,7 +1427,9 @@ pub struct ReleaseDescriptor {
     pub descriptor_version: String,           // "1"
     pub schema_version: String,               // author-controlled
     pub schema_digest: Sha256Digest,          // over canonical bytes of all scope schemas (JCS, RFC 8785) [PROPOSED]
-    pub package_id: String, pub release_id: String, pub artifact_digest: Sha256Digest,
+    pub package_id: String,                   // packed form: must equal the artifact manifest's, else refused
+    pub release_id: String,                   // registered form only: filled from the verified release (0.7)
+    pub artifact_digest: Sha256Digest,        // registered form only: filled from the verified release (0.7)
     pub required_features: Vec<String>,       // descriptor features the broker must support, e.g. "x-nv-stx-step"
     pub scopes: Vec<ScopeSchema>,             // one per supported scope
     pub fields: Vec<FieldDescriptor>,
@@ -1449,6 +1454,20 @@ pub struct FieldDescriptor {
 }
 pub enum Widget { Toggle, Select, NumericInput, Slider, SecretReferencePicker, Text, TextArea, List, Group }
 ```
+
+**Packed form and registered form** [PROPOSED] (0.7; owner ruling of 2 November 2026 on nv-stx4's WP-D1-06 task 4
+Q5). The descriptor file packed inside an artifact (SEAM-16 §3.4 manifest `config` (`descriptor_path`), pinned by the artifact
+digest) cannot carry the artifact digest: that digest is computed over the manifest that lists the descriptor.
+
+- **Packed form.** It omits `release_id` and `artifact_digest`. If either is present, the release is refused at
+  descriptor registration (`MGT_FIELD_INVALID`). It may carry `package_id`, and then it must equal the artifact
+  manifest's, or it is refused the same way.
+- **Registered form.** The `ReleaseDescriptor` registered at import or install takes `package_id`, `release_id`
+  and `artifact_digest` from the verified release (SEAM-19 §3.15 verification). It never takes them from the
+  author.
+- **Binding.** The binding the [ARCH] rule above requires (PCFG §2 L23; MKT §9 L316; CPD §4 L167) holds. The
+  descriptor's bytes are pinned by the artifact digest, and the identity is attached by the verifier, never
+  self-declared.
 
 #### 3.16.3 Supported schema keywords and nv-stx extensions
 
@@ -2118,11 +2137,11 @@ CP-021 in nv-stx-lb) have no such session. The agent reaches them over the SCC p
 | Protection and maintenance | `N/protection-policies`, `B/protection-policy`, `N/placement-policy`, `S/maintenance-policies`, `S/maintenance-jobs` [ARCH] (ADMIN §9.3 L298-L299) | TOP, IO | CP-012/013/016/017 | M1 essential, M2 advanced |
 | Metadata health | `S/metadata/health`, `/topology`, `/gc-status`, `/maintenance-policies`, `N/reclamation-status` [ARCH] (ADMIN §9.3 L300) | MD | CP-019 | M1 |
 | Ingress and routing | `S/ingress-groups` + members, `/routing-policy`, `/capacity`, `/health`, `/frontend-config`, `/routing-diagnostics` [ARCH] (ADMIN §9.3 L301) | TOP, NET, RPC | CP-023 + agents | M1 |
-| Transport | `S/transport-profiles`, node `/accelerators` [ARCH] (ADMIN §9.3 L302) | TR, FFI | agents | M1 |
+| Transport | `S/transport-profiles`, node `/accelerators` [ARCH] (ADMIN §9.3 L302); the configuration-time profile check below (0.7) | TR, FFI | agents | M1 |
 | Observability | `S/observability/config`, `N/observability/config`, `/logs`, `/metrics`, `/traces`, `/alerts`, support bundles, `S/audit`, `T/audit`, `N/observability/racks/snapshot` and `/stream`, `S/observability/racks` [ARCH] (ADMIN §9.3 L303-L304; MVP §16 L1157); fast-session tickets `POST N/observability/racks/sessions` [PROPOSED] (SEAM-18 §3.22; resolves SEAM-18 OD-TEL-19 for this path) | TEL | CP-006 (`ProductDispatch(TelemetryExport)`)/CP-020 (`ProductDispatch(RackTelemetry)`) | M1 |
 | Configuration and upgrades | `S/config` export/validate/apply, `S/upgrades` cluster rollout [ARCH] (ADMIN §9.3 L305) | DEP, CON | CP-023 | M1 |
 | Qualification | `S/qualification-manifests`, `/{manifest_id}/artifacts` [ARCH] (ADMIN §9.3 L306; COV §2 L34) | MGT (route, feature-state gating), NVP (platform rows), DEP | agent + CP-023 | M0 format, M1 inspection, M3 qualification |
-| NVIDIA integrations | system installations + node `/capabilities`, `/services` projections [ARCH] (ADMIN §9.3 L307; §9.7 L358-L368). [PROPOSED] node-authority routes requested by SEAM-26 §3.26 (OD-NVP-03): `/v1/system/nodes/{node_id}/resource-ownership` (GET; PUT/PATCH with `If-Match` and `Idempotency-Key`) and `/v1/system/nodes/{node_id}/platform-baseline` (GET/PUT), `Builtin` at node authority, served by the agent; enforcement proposals approved or rejected through `POST /v1/operations/{operation_id}/approve` and `/reject` (§3.12) | NVP | agents | per integration |
+| NVIDIA integrations | system installations + node `/capabilities`, `/services` projections [ARCH] (ADMIN §9.3 L307; §9.7 L358-L368). [PROPOSED] node-authority routes requested by SEAM-26 §3.26 (OD-NVP-03, closed in draft at (a) by SEAM-26 0.4; confirmed by this seam's owner on #265): `/v1/system/nodes/{node_id}/resource-ownership` (GET; PUT/PATCH with `If-Match` and `Idempotency-Key`) and `/v1/system/nodes/{node_id}/platform-baseline` (GET/PUT), `Builtin` at node authority, served by the agent; enforcement proposals approved or rejected through `POST /v1/operations/{operation_id}/approve` and `/reject` (§3.12) | NVP | agents | per integration |
 | Time | `S/time-policy`, `S/time-status`, `S/time-verifications` and scoped retention-expiry-blocked status [ARCH] (ADMIN §9.4 L313); the latter as `GET N/retention-status` [PROPOSED] (SEAM-06 §3.15.5) | LK | agents + CP-023 | M1 |
 | Admission | `S/admission/policies`, `/reference-sets`, `/evidence-challenges`, `/verifications`, `/decisions`, `/revocations`, `/v1/system/admission` [ARCH] (ADMIN §9.4 L314; COV §9 L221) | ID | cluster endpoint stores policy; `nv-stx-verifier` decides (OD-MGT-11) | M1 |
 | Keys | `S/key-providers`, KMS member/status/quorum views, `N/keys`, `N/key-policies` + actions [ARCH] (ADMIN §9.4 L315; ADMIN §4 L150) | KMS, KEY | §3.21.3 | M1 where used |
@@ -2130,6 +2149,55 @@ CP-021 in nv-stx-lb) have no such session. The agent reaches them over the SCC p
 | Backup and restore | `N/backup-policies`, `N/backups`, `N/restores`, `S/recovery-plans` [ARCH] (ADMIN §9.4 L317-L319). [PROPOSED] action sub-routes requested by SEAM-24 §3.18: `N/backup-policies/{policy_id}/pause`, `/resume`, `/status`; `N/backups/{checkpoint_id}/verify`, `/inventory`, `/export`; `N/restores/{restore_id}/validate`, `/start`, `/promote`, `/abort`, `/reconcile-protection`, `/fence-evidence`; and `N/imports` (POST, GET list/item). These names resolve SEAM-24 OD-BAK-16. Operation names [PROPOSED] (§3.2 spelling): `namespaces.backup_policies.{list,get,create,update,delete,pause,resume,status}`, `namespaces.backups.{list,get,create,verify,inventory,export}`, `namespaces.restores.{list,get,create,validate,start,promote,abort,reconcile_protection,fence_evidence}`, `namespaces.imports.{list,get,create}`. Each uses `ActionSelector::Fixed` = `mgmt:` + the name (SEAM-24 §3.18.1 mirrors these IDs; SEAM-14 §3.9 sets `separation_of_duties` on `.promote` and `.fence_evidence`) | BAK, TOP | CP-005 | M1 initial, M2 PITR |
 | Future families | `N/vector-indexes`, `N/vector-queries`, `N/rag-queries`, `N/context-caches`, `N/datasets`, `N/dataset-preparations`, `N/resource-reservations` [ARCH] (ADMIN §9.6 L352; MKT §9 L469) | EXT (FP-01..FP-04) | `Reserved` → `unsupported_feature` | FF/A stages |
 | Confidential families | `N/confidential/admissions` and others [ARCH] (COV §9 L221) | future | `Reserved` | C-stages |
+
+**Transport profiles: the configuration-time refusal (SEAM-09 OD-TR-19 (a), XO ruling R-J)** [PROPOSED] (0.7).
+[ARCH] Remote internal bulk must not bypass an available, qualified and admitted RDMA path (MVP §12 L942). A
+relay-only profile (`compat-only`, `generic`) on such a node could only be refused request by request
+(`ProfileBypassesRdma`). It is therefore refused when it is configured, by the one check SEAM-09 owns,
+`nv_stx_transport::check_profile_config(profile, &NodeTransportFacts)` (SEAM-09 0.4). This seam calls it and never
+re-implements it.
+
+- **Edge 1, setting a profile.**
+  - Any mutation that sets or changes the transport profile a node runs runs the check for every node the change
+    covers. That includes `S/transport-profiles` at system scope and a scoped profile selection (ADMIN §9.3 L302,
+    "scoped profile validation/selection").
+  - If any node is refused, the whole change is refused before any state changes (`effect = none`, never applied
+    in part). The response is kind `validation_failed` (422), `detail_code` `MGT_FIELD_INVALID`, with one
+    `field_errors[]` entry per refused node.
+  - Each entry carries the profile field's `field_id` and `pointer`, `params.node_id`, and the field-error code:
+    - `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` for `generic` on a node that is not `generic-host`
+      (`ProfileConfigError::GenericOnBluefield`);
+    - `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` for a relay-only profile on a node with an admitted RDMA provider
+      (`BypassesAdmittedRdma`).
+- **Edge 2, admitting a provider.**
+  - Admitting or enabling a `RemoteBulkTransport` provider on a node runs the same check with the facts as they
+    would be after admission. That means `system.plugin_installations.create` and the item `PATCH` that enables
+    an installation on `/v1/system/plugin-installations/{installation_id}` (§3.14.3, which lists enable among the
+    item routes; operation names per §3.2).
+  - If the node's configured profile is relay-only, the admission is refused with kind `state_conflict` (409),
+    `MGT_TRANSPORT_PROFILE_CONFLICT`, `params.node_id` and `params.profile`: change the profile first, then admit.
+  - Removing or disabling a provider never conflicts.
+- **Facts come from authority, never the request.**
+  - `generic_host_node` is the node's single deployment profile (SEAM-19 INV-DEP-58; the §3.28.2 `PlatformFacts`
+    host class).
+  - `admitted_rdma_provider` is the node's installation state: an admitted, enabled `RemoteBulkTransport`
+    installation. It is never taken from a capability report.
+  - Unreadable or unavailable facts fail closed with kind `dependency_unavailable`, `MGT_VALIDATION_UNAVAILABLE`.
+    They are never read as "no provider".
+- **One atomic step.**
+  - Each edge reads the facts, runs the check and commits against the node's configuration revision in one step:
+    one host-journal batch at node authority, or one CP-019 transaction with the revision guard at cluster
+    authority.
+  - A concurrent change to the other edge makes the later commit fail with `revision_conflict`
+    (`ERR_REVISION_CONFLICT`, 412) and re-check. So a profile and a provider admitted at the same time never both
+    commit on stale facts.
+- **Defence in depth and stage.**
+  - SEAM-09's per-request `ProfileBypassesRdma` stays.
+  - The route code is M1, so the call site is not implemented yet. Until it is, no configuration names `generic`
+    (SEAM-09 §3.19; §3.29).
+  - **Disclosure.** `params.node_id`, `params.profile` and the per-node entries are returned only to a caller
+    authorized at system scope. A scoped (tenant or namespace) caller gets one `field_errors[]` entry with the field
+    code and no node ID, node count, provider kind or inventory detail (INV-MGT-09: errors never disclose another scope).
 
 ### 3.21 Management surfaces of `nv-stx-lb`, `nv-stx-storage` and `nv-stx-kms`
 
@@ -2852,7 +2920,7 @@ card-specific path (§3.12). The agent/console split is unchanged: `nv-stx-conso
 | §1.3 diagram, "One BlueField card" | As written | One generic-host node, with the same processes |
 | §3.28.1 "One signed ARM64 core-only package" | As written: `aarch64-unknown-linux-gnu` | One signed core-only package per (profile, architecture): `generic-host` on `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, with no DOCA, NVIDIA shim or native provider (SEAM-19 §3.28.2). Installing a package of the other profile is refused at SEAM-19 §3.28.2 step 5 with `DEP_TARGET_MISMATCH`, and `/v1/system/upgrades` surfaces that refusal unchanged [PROPOSED, D35 item 2] |
 | §3.20 node `/accelerators` | As written | Reports no accelerators: a generic host has no CP-015, DOCA engine or NVIDIA adapter (MVP §24 L1775) |
-| §3.20 `S/transport-profiles` | As written | Offers only the profiles SEAM-09 defines for `generic-host`. The SEAM-09 `generic` profile becomes selectable only once the SEAM-09 OD-TR-19 configuration-time refusal exists here (R-J) [PROPOSED, D35 item 2] |
+| §3.20 `S/transport-profiles` | As written | Offers only the profiles SEAM-09 defines for `generic-host`. The SEAM-09 OD-TR-19 configuration-time refusal is specified in §3.20 "Transport profiles" (0.7; R-J): both edges run SEAM-09's `check_profile_config`. The SEAM-09 `generic` profile becomes selectable once that call site is implemented (M1 route code); until then no configuration names `generic` [PROPOSED, D35 item 2] |
 | §3.28.2 replacement enrollment with "fresh NVIDIA evidence" | As written | No NVIDIA evidence exists; a replacement generic node is admitted only as `DevelopmentNone` until D35.2 (SEAM-13 §3.27, OD-ID-26) [ARCH] (MVP §24 L1776) |
 | §3.28.8 NVIDIA adapter `SoftwareIntegrationDescriptor` and the optional DMS adapter | As written | Not present: no SEAM-26 NVIDIA adapter runs on a generic host (SEAM-19 §3.28.1) |
 | §3.28.11 "The PDK requires an actual dedicated BF3/BF4 ... a VM ... is never an integration target" | As written: card PDK evidence is unchanged | PDK use on a generic host is allowed for development, and its results are generic-host evidence only, never card or BlueField PDK evidence [ARCH] (MVP §24 L1777) |
@@ -3476,3 +3544,29 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   dev`). No ID added. No BlueField rule is relaxed. The rules tagged "D35 item 2" (per-profile packages and the
   install refusal, the `generic` transport-profile gate behind OD-TR-19, the repro-bundle fields) are not
   implemented yet.
+- 0.7 (2 November 2026, lane nv-stx as owner; the XO's queue item (2); MASTER_PLAN S0.7 and the §2 D35 track):
+  - **The OD-TR-19 configuration-time refusal** (SEAM-09 OD-TR-19 (a); XO ruling R-J, which makes it a hard
+    precondition of SEAM-09's `generic` profile). It is a new paragraph after the §3.20 table, "Transport profiles".
+    - Both edges call SEAM-09 0.4's `check_profile_config`: setting a profile on `S/transport-profiles`, and
+      admitting or enabling a `RemoteBulkTransport` provider through `/v1/system/plugin-installations`.
+    - The facts come from authority state: the node's one deployment profile (SEAM-19 INV-DEP-58) and its
+      installation state. Unavailable facts fail closed with `MGT_VALIDATION_UNAVAILABLE`.
+    - Each edge is one atomic read, check and commit against the node configuration revision, so a concurrent
+      change gets `revision_conflict`. A multi-node change is all or nothing.
+    - SEAM-09's per-request `ProfileBypassesRdma` stays as defence in depth.
+  - **The §6.1 MGT codes** append ordinals 16-18: `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` and
+    `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` (field-error codes, `validation_failed`, 422) and
+    `MGT_TRANSPORT_PROFILE_CONFLICT` (`state_conflict`, 409). SEAM-20 0.8 classifies them in its §3.6 MGT table.
+  - **§3.29.** The `S/transport-profiles` row points at the new paragraph. `generic` stays unconfigurable until the
+    M1 route code implements the call site.
+  - **§3.16.2: the packed form of the release descriptor** (owner ruling of 2 November 2026 on nv-stx4's
+    WP-D1-06 task 4 Q5). The descriptor packed in an artifact omits `release_id` and `artifact_digest`, which are
+    circular with the artifact digest, and its `package_id` must equal the manifest's. The registered form takes all
+    three from the verified release.
+  - **§3.20 NVIDIA-integrations row.** It records OD-NVP-03 as closed in draft at (a) by SEAM-26 0.4 (#265,
+    merged), which I confirmed as owner on #265. The routes were already registered here.
+  - **Out of scope.**
+    - The OD-TR-19 row state in SEAM-09 §12 and the schedule is SEAM-09's owner's.
+    - The route code and `schemas/errors/mgt.v1.toml` come with the first code that raises MGT codes.
+  - No INV, CT or OD is added, renumbered or retired. Existing ordinals are unchanged. `nv-stx-mgmt-api`
+    `SEAM_VERSION` moves to 0.7.
