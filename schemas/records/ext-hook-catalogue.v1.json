@@ -1,0 +1,52 @@
+{
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "0.9",
+  "schema": "nv-stx.ext.hook-catalogue.v1",
+  "description": "SEAM-16 §3.9, §3.9.1 and §3.10.4 in machine-readable form: each hook's code, name, subscribability, byte access and declarable modes with their class, and each class's default and allowed failure policies for required and optional declarations. A class without `required` refuses a required declaration (§3.10.4). CT-EXT-81 holds this file equal to the seam document. Callbacks (0x0100-0x01FF) are declared in `callbacks[]` and are not listed.",
+  "classes": {
+    "gate": {
+      "required": {"default": "deny", "allowed": ["deny"]},
+      "optional": {"default": "skip-on-timeout", "allowed": ["skip-on-timeout"]}
+    },
+    "quarantine": {
+      "required": {"default": "queue", "allowed": ["queue"]},
+      "optional": {"default": "retry-then-dead-letter", "allowed": ["retry-then-dead-letter"]}
+    },
+    "async": {
+      "required": {"default": "retry-then-dead-letter", "allowed": ["retry-then-dead-letter"]},
+      "optional": {"default": "retry-then-dead-letter", "allowed": ["retry-then-dead-letter"]}
+    },
+    "best-effort": {
+      "optional": {"default": "best-effort", "allowed": ["best-effort"]}
+    }
+  },
+  "hooks": [
+    {"code": 1, "name": "put.admit", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 2, "name": "put.inspect", "subscribable": true, "byte_access": "windows", "modes": [{"mode": "streaming", "class": "gate"}]},
+    {"code": 3, "name": "multipart.initiated", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}, {"mode": "async", "class": "async"}]},
+    {"code": 4, "name": "multipart.part-ready", "subscribable": true, "byte_access": "part-windows", "modes": [{"mode": "sync", "class": "gate"}, {"mode": "async", "class": "async"}]},
+    {"code": 5, "name": "object.validate", "subscribable": true, "byte_access": "full-candidate", "modes": [{"mode": "sync", "class": "gate"}, {"mode": "job", "class": "quarantine"}]},
+    {"code": 6, "name": "object.pre-publish", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 7, "name": "object.commit-check", "subscribable": false, "byte_access": "none", "modes": []},
+    {"code": 8, "name": "object.committed", "subscribable": true, "byte_access": "source-read", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 9, "name": "get.admit", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 10, "name": "get.prepare", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 11, "name": "get.represent", "subscribable": true, "byte_access": "source-read", "modes": [{"mode": "sync", "class": "gate"}, {"mode": "job", "class": "async"}]},
+    {"code": 12, "name": "get.inspect", "subscribable": true, "byte_access": "windows", "modes": [{"mode": "streaming", "class": "gate"}]},
+    {"code": 13, "name": "get.completed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}, {"mode": "best-effort", "class": "best-effort"}]},
+    {"code": 14, "name": "object.metadata-changed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 15, "name": "object.acl-changed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 16, "name": "object.deleted", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 17, "name": "object.retention-changed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 18, "name": "mutation.admit", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 19, "name": "upload.aborted", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}, {"mode": "best-effort", "class": "best-effort"}]},
+    {"code": 20, "name": "request.failed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "best-effort", "class": "best-effort"}]},
+    {"code": 21, "name": "job.cancelled", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 22, "name": "job.requested", "subscribable": true, "byte_access": "per-capability", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 23, "name": "schedule.tick", "subscribable": true, "byte_access": "per-capability", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 24, "name": "head.admit", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 25, "name": "list.admit", "subscribable": true, "byte_access": "none", "modes": [{"mode": "sync", "class": "gate"}]},
+    {"code": 26, "name": "head.completed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]},
+    {"code": 27, "name": "list.completed", "subscribable": true, "byte_access": "none", "modes": [{"mode": "async", "class": "async"}]}
+  ]
+}

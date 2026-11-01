@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/worker_resources/output_ratio",
+  "keyword": "type"
+}

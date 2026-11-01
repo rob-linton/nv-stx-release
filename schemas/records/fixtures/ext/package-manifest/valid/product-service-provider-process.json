@@ -1,0 +1,92 @@
+{
+  "artifact_kind": "provider",
+  "execution_class": "product-service-provider",
+  "extension": {
+    "extension_version": 1,
+    "required_features": [],
+    "class": "product-service",
+    "hosting": {
+      "modes": [
+        "provider-process"
+      ],
+      "entry": "cp-023"
+    },
+    "native_dependencies": [],
+    "hooks": [],
+    "bundles": [],
+    "provides": [
+      {
+        "family": "nv-stx.mgmt-handler.v1",
+        "versions": [
+          {
+            "major": 1,
+            "minor": 2
+          }
+        ],
+        "descriptor": {
+          "path": "data/descriptor.json",
+          "sha256": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+        }
+      }
+    ],
+    "capabilities": [],
+    "egress": [],
+    "callbacks": [
+      {
+        "name": "config.validate",
+        "kind": "validate",
+        "input_schema": {
+          "path": "config/schemas/bucket.schema.json",
+          "sha256": "0101010101010101010101010101010101010101010101010101010101010101"
+        },
+        "output_schema": {
+          "path": "schemas/output/validate.json",
+          "sha256": "0202020202020202020202020202020202020202020202020202020202020202"
+        },
+        "budget": {
+          "cpu_ms": 200,
+          "wall_ms": 2000,
+          "memory_bytes": 67108864,
+          "output_bytes": 262144
+        }
+      }
+    ],
+    "output_schemas": [],
+    "properties": {
+      "deterministic": true,
+      "range_independent": true,
+      "streaming": true
+    },
+    "processing_profiles": [],
+    "state_schemas": [],
+    "failure_modes": [],
+    "errors": [],
+    "compatible_profiles": {
+      "security": [],
+      "transport": []
+    },
+    "unsafe_inventory": {
+      "forbid_unsafe": false,
+      "unsafe_crates": [
+        {
+          "name": "nix",
+          "version": "0.29.0"
+        }
+      ],
+      "ffi": [
+        {
+          "library": "libc.so.6",
+          "reason": "process controls"
+        }
+      ]
+    },
+    "product_service_kind": "management-handler"
+  },
+  "privileges": {
+    "class": "product-service",
+    "capabilities": [],
+    "egress_profiles": [],
+    "native_operations": [],
+    "unsafe_exception": true
+  }
+}

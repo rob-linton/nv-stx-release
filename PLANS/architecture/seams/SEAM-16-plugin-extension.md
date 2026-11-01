@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -362,9 +362,51 @@ entry    = "bin/metadata-check"      # path inside the package
 request = ["metadata.read", "state.private", "metric.emit"]
 ```
 
+Optional keys (0.9) [PROPOSED]. The minimal form above stays valid; the keys below let an author state what `pack`
+would otherwise fill with a default, and the SDK template writes them all with explicit values:
+
+```toml
+[hooks]
+"object.validate" = { bundle = "scan", required = true, mode = "job", failure_mode = "queue" }
+
+[capabilities."source.read"]          # long form: one table per capability
+version = "1"
+reason  = "read the candidate being validated"
+
+[properties]
+deterministic     = true
+range_independent = false
+streaming         = true
+
+[[errors]]
+code    = "dataset.missing"
+kind    = "validation_failed"
+retry   = "no"
+message = "dataset-id is required"
+
+[compatible_profiles]
+security  = [{ id = "trusted-infrastructure", version = 1 }]
+transport = ["accelerated-strict"]
+```
+
+| Key | Default when absent | Rule |
+|---|---|---|
+| `[hooks."<hook>"].mode` | the one mode the §3.9.1 catalogue offers for the hook | Required when the catalogue offers more than one; must be an offered mode |
+| `[hooks."<hook>"].failure_mode` | the default of the hook's class (§3.10.4) for its `required` flag | One policy applied to timeout, error and crash; accepted only inside the class's allowed set, so a required gate can never be given `skip-on-timeout` or `best-effort` |
+| `[capabilities] request = [...]` | - | Short form: each name means `version = "1"`, `reason = ""` |
+| `[capabilities."<name>"]` | - | Long form: `version` (decimal string) and `reason` (plain text, §3.4.2); a name given in both forms is refused |
+| `[properties]` | all three `false` | `false` claims the least: a range-dependent transform is materialized (§3.17) |
+| `[[errors]]` | none | Each entry becomes an `extension.errors[]` entry (checked by V12) |
+| `[compatible_profiles]` | both lists empty | Same meaning as the `extension.compatible_profiles` row (§3.4.2) |
+
+`nv-stx-plugin.toml` is authoritative for the package `name` and `version`: `pack` refuses a project whose
+`Cargo.toml` package name or version differs (SEAM-16 owner ruling on #275 Q4, 2 November 2026) [PROPOSED].
+
 `nv-stx-plugin pack` generates the full `manifest.json` (the SEAM-19 §3.14 core plus the `extension` object of
 §3.4.2), the configuration descriptor (empty object schema when there are no settings), digests, SBOM and
-unsafe/dependency inventory [ARCH] (MKT §9 L491; PCFG §7 L193; MVP §4 L314).
+unsafe/dependency inventory [ARCH] (MKT §9 L491; PCFG §7 L193; MVP §4 L314). Every `extension` array is written,
+empty when it has no entries, so a manifest has one canonical form; the `failure_modes[]` entry of each declared hook
+is written from its `failure_mode` (§3.4.2) [PROPOSED].
 
 #### 3.4.2 The `extension` object of `manifest.json`
 
@@ -461,24 +503,55 @@ pub struct ExtensionManifest {                    // ArtifactManifest.extension
 | `required_features` | set of `[a-z0-9.-]{1,64}` | yes (may be empty) | Unknown entry ⇒ rejected at SEAM-19 step 3, which validates the `extension` object against this seam's schema (`DEP_MANIFEST_UNKNOWN_REQUIRED`; §3.6 V3) | [ARCH] (MKT §9 L493; PCFG §2 L23) |
 | `class` | enum | yes | Must be admissible by the installing authority (§3.7) and match the core `artifact_kind`/`execution_class` (V10) | [ARCH] (MVP §20 L1442) |
 | `product_service_kind` | enum | product services | Selects the core `execution_class` (mapping above) | [PROPOSED] |
-| `hosting.modes` | set of `HostingMode` kinds | yes | Bucket plugins: `sandboxed-worker` and optionally `remote-worker` only | [ARCH] (MVP §4 L312) |
+| `hosting.modes` | set of `HostingMode` kinds (`static-linked`, `c-abi-module`, `provider-process`, `sandboxed-worker`, `remote-worker`), at least one | yes | Bucket plugins: `sandboxed-worker` and optionally `remote-worker` only; every other class: never those two (the §3.2 class × hosting table, checked by V10 from 0.9) | [ARCH] (MVP §4 L312) |
+| `hosting.service` | `lb` \| `storage` \| `kms` | exactly when `static-linked` or `c-abi-module` is listed | The data service that links or loads the provider (`HostingMode::{StaticLinked, CAbiModule}{service}`, §3.2); V10 | [PROPOSED, 0.9] |
 | `hosting.entry` | entrypoint name or C symbol | yes | Names a core `entrypoints[]` entry (a `0555` ELF64 aarch64 executable in `files[]`) or, for `CAbiModule`, the exported symbol of a `0555` ELF64 aarch64 shared object in `files[]` | [PROPOSED] |
 | `native_dependencies[]` | `{name, version, sha256, qualification_ref}` | when used | Only separately qualified dependencies; never a C/C++ plugin-owned worker | [ARCH] (MVP §18 L1362; MVP §20 L1521) |
-| `hooks[]` | §3.9 | bucket plugins | Each with bundle, required flag, supported modes, byte access | [ARCH] (MVP §20 L1507-L1509) |
-| `bundles[]` | `{id, required, hooks, valid_with}` | bucket plugins | Required bundles activate atomically | [ARCH] (MKT §6 L218) |
-| `provides[]` | `{family: ContractFamilyId, versions, descriptor}` | providers | §3.19 | [ARCH] (MVP §20 L1487-L1501) |
-| `capabilities[]` | `{name, version, reason ≤ 256}` | yes | Request only; effective set = intersection (§3.14) | [ARCH] (MKT §9 L493) |
+| `hooks[]` | `HookDeclaration` `{hook, bundle, required, mode}` (below) | bucket plugins | Each hook declared once, under one bundle, in a mode the §3.9.1 catalogue offers; byte access is the catalogue's, never declared; `required` makes the hook a required gate of the binding (§3.10.2) | [ARCH] (MVP §20 L1507-L1509); shape [PROPOSED, 0.9] |
+| `bundles[]` | `{id, required, hooks, valid_with}` | bucket plugins | Required bundles activate atomically; `hooks` lists exactly the declared hooks that name the bundle (V10) | [ARCH] (MKT §6 L218) |
+| `provides[]` | `{family: ContractFamilyId, versions: [{major, minor}], descriptor: SchemaRef}` | providers | §3.19; each `versions` entry is a family major and the highest minor implemented | [ARCH] (MVP §20 L1487-L1501); shape [PROPOSED, 0.9] |
+| `capabilities[]` | `{name, version, reason}`: `version` a decimal string (`"1"`); `reason` plain text as for `errors[].message` (at most 256 UTF-8 bytes, no Cc or Cf character) [PROPOSED, 0.9] | yes | Request only; effective set = intersection (§3.14). `reason` is author text shown to approving administrators, so it is held to the plain-text rule; checked with V12 (§3.6) | [ARCH] (MKT §9 L493) |
 | `egress[]` | `{destination_profile, operations, max_bytes_per_invocation}` | when used | Broker-enforced (§3.24) | [ARCH] (MKT §9 L491; MKT §14 L673) |
 | `callbacks[]` | `{name, kind: validate\|options, input_schema, output_schema, budget}` | optional | Bound callbacks only (§3.22.5) | [ARCH] (PCFG §2 L23) |
-| `worker_resources` | `{pids, fds, scratch_bytes, output_ratio}` | workers | Worker-only extras beside the core `resources`; requests capped by ceilings (SEAM-21 `WorkerPoolSpec`) | [ARCH] (MKT §5 L188) |
+| `worker_resources` | `{pids, fds, scratch_bytes, output_ratio}`; `output_ratio` is an integer in permille (output bytes per 1000 input bytes; I-JSON has no floats) [PROPOSED, 0.9] | exactly for `bucket-plugin` (V10) | Worker-only extras beside the core `resources`; requests capped by ceilings (SEAM-21 `WorkerPoolSpec`) | [ARCH] (MKT §5 L188) |
 | `properties` | `{deterministic: bool, range_independent: bool, streaming: bool}` | yes | Range-dependent transforms need materialization (§3.17) | [ARCH] (MKT §8 L273) |
 | `state_schemas[]` | `StateSchemaId` (name + version) | when state used | Recorded with checkpoints; no compatibility promised | [ARCH] (MKT §9 L491; MVP §20 L1458) |
-| `failure_modes[]` | `{hook, on_timeout, on_error, on_crash}` | yes for each hook | Defaults per hook class (§3.10.4) | [ARCH] (MKT §9 L491) |
+| `failure_modes[]` | `{hook, on_timeout, on_error, on_crash}`, each a `FailurePolicy` (§3.10.4) | yes for each hook | Exactly one entry per declared hook and none for another; each policy within the allowed set of the hook's class (§3.9.1) for the declaration's `required` flag, so a required gate never fails open; `pack` writes the class default unless the author overrides it (§3.4.1); V10 | [ARCH] (MKT §9 L491; MKT §6 L226); allowed sets [PROPOSED, 0.9] |
 | `errors[]` | `{code: ^[a-z][a-z0-9_.-]{1,63}$, kind, retry, message ≤ 256}`; `message` is plain text: at most 256 UTF-8 bytes, with no character of Unicode general category Cc (control) or Cf (format: bidi overrides and isolates, zero-width and other invisible characters) and no `{` or `}` (so no `{param}` placeholder) [PROPOSED, 0.5] | optional | `kind` limited to SEAM-20 §3.24's set (`invalid_argument`, `validation_failed`, `limit_exceeded`, `not_found`, `state_conflict`, `dependency_unavailable`, `overloaded`, `deadline_exceeded`, `internal`); `retry` a SEAM-20 §3.10 class; codes unique per package; checked by V12; the extension host registers them as domain `0x7F` package-local codes at installation and renders the declared string as param `plugin_code`; a code a worker raises without a declaration becomes `ERR_PLUGIN_CODE_UNDECLARED` | [ARCH] manifests declare errors (FPC §3 L48); shape [PROPOSED] (SEAM-20 §3.24, OD-ERR-14) |
-| `compatible_profiles` | security, transport, processing profile IDs | yes | Unknown required profile ⇒ reject | [ARCH] (MVP §4 L333) |
-| `unsafe_inventory` | `{forbid_unsafe: bool, unsafe_crates: [...], ffi: [...]}` | yes | Undeclared unsafe/FFI rejected in production | [ARCH] (MKT §17 L741; MVP §4 L314) |
+| `compatible_profiles` | `{security: [ProfileRef {id, version}], transport: [TransportProfileId]}` (SEAM-02 §3.12 `ProfileRef`; SEAM-09 `TransportProfileId`) [PROPOSED, 0.9] | yes | The profiles under which a binding of the package may activate; an empty list places no restriction. A listed profile this node does not implement rejects the package (V3), never dropped. Processing-profile compatibility is `processing_profiles` | [ARCH] (MVP §4 L333) |
+| `processing_profiles[]` | set of `ProcessingProfile` (§3.2: `metadata-only`, `streaming`, `brokered-native`, `native-mapped`, `remote`) | bucket plugins (at least one); empty for other classes (V10) | The profiles the worker can run under; binding admission picks one (§3.2) | [ARCH] (MVP §20 L1517-L1522); field rule [PROPOSED, 0.9] |
+| `unsafe_inventory` | `{forbid_unsafe: bool, unsafe_crates: [{name, version}], ffi: [{library, reason}]}` | yes | Undeclared unsafe/FFI rejected in production | [ARCH] (MKT §17 L741; MVP §4 L314); item shapes [PROPOSED, 0.9] |
 | `integration` | `SchemaRef` | NVIDIA adapters | Content owned by SEAM-26 | [ARCH] (MVP §20 L1540; CPD §4 L173) |
+| `upgrade_guidance` | string, at most 4096 UTF-8 bytes, plain text as for `errors[].message` except that LF (U+000A) is allowed | optional | Informational only; never a migration or confirmation step (§3.23); checked with V12 | [PROPOSED, 0.9] |
 | `extensions` | map name → `{critical: bool, value}` | optional | Unknown critical entry ⇒ rejected (V3); unknown non-critical entry ignored | [PROPOSED] (INV-EXT-75) |
+
+Schema and shared shapes [PROPOSED, 0.9]. `schemas/records/ext-package-manifest.v1.schema.json` is the normative form
+of the `extension` object (its root) and of the core `privileges` field (`$defs/privileges`); SEAM-19 step 3
+validates both against it (V3). In the table, "Required" says when a field carries entries: every array field is
+always present, empty when unused (§3.4.1), and the schema requires it. The schema holds shape only (types, enums,
+patterns, bounds, required and unknown keys) and uses only the keywords of the reference validator
+(`tools/fixture-ref/nvx.py`): every rule that relates two fields is a V10 consistency check at step 8, as the class
+rules already are. Shapes the struct above names:
+
+```rust
+// crates/nv-stx-package/src/extension.rs   [PROPOSED, 0.9]
+pub struct HookDeclaration {        // ExtensionManifest.hooks[]
+    pub hook: HookName,             // a subscribable §3.9 hook (`object.commit-check` and unknown names: V3)
+    pub bundle: BundleId,           // [a-z0-9][a-z0-9-]{0,63}; listed in that bundle's `hooks` (V10)
+    pub required: bool,             // a required gate of the binding (§3.10.2)
+    pub mode: HookModeDecl,         // sync | streaming | async | job | best-effort; offered by §3.9.1 for `hook` (V10)
+}
+pub struct SchemaRef { pub path: PackagePath, pub sha256: Sha256Hex }   // a `files[]` entry (SEAM-19 path rule)
+pub struct StateSchemaId { pub name: String, pub version: u16 }        // name [a-z0-9][a-z0-9._-]{0,63}, version ≥ 1
+```
+
+| Shape | Fields |
+|---|---|
+| `HookDeclaration` | as above |
+| `SchemaRef` (`output_schemas[]`, `provides[].descriptor`, `callbacks[].input_schema`/`output_schema`, `integration`) | `path`: a package path under the SEAM-19 §3.14 path rule, listed in core `files[]`; `sha256`: 64 lowercase hex, equal to that entry's digest |
+| `NativeDependency` | `name` `[a-z0-9][a-z0-9._+-]{0,63}`, `version` (≤ 64), `sha256` (64 hex), `qualification_ref` (≤ 256) |
+| `CallbackDecl.budget` | `{cpu_ms, wall_ms, memory_bytes, output_bytes}`, each capped by SEAM-17 §3.16.7 |
+| `EgressRequest` | `destination_profile` `[a-z0-9][a-z0-9.-]{0,63}`, `operations` (set of `[a-z][a-z0-9-]{0,31}`), `max_bytes_per_invocation` ≥ 1 |
 
 [ARCH] A Cargo `.crate`, a checkout, an `.rlib`, install scripts or a mutable build command are never a
 package (ADMIN §5.2 L196; PDE §5 L105; DIST §1 L9, L23); the card runs no Cargo or compiler (PDE §5 L105).
@@ -570,9 +643,9 @@ own preset-fit check, and raise `EXT_PACKAGE_REJECTED` with the listed subcode. 
 | V7 | ABI versions supported by this node's runtime (`nvwk`, provider C ABI, management/supervisor ABI) | SEAM-19 step 6: `DEP_ABI_INCOMPATIBLE` | [ARCH] (ADMIN §3 L102 "incompatible runtime ABI") |
 | V8 | Source-only content (`.crate`, source tree), build hooks and install scripts: SEAM-19 step 9. Extension part (step 8): packaged interpreters or scripting engines, C/C++ plugin-owned workers, native dependencies not declared in `extension.native_dependencies[]` | SEAM-19 step 9: `DEP_SOURCE_ARTIFACT_REJECTED`; extension part: `EXT_PACKAGE_REJECTED` (`foreign_language_worker`, `undeclared_native_dependency`) | [ARCH] (PDE §3 L62; MVP §18 L1362; MKT §5 L178) |
 | V9 | Configuration descriptor lint: SEAM-17's descriptor lint (profile and limits of SEAM-17 §3.16.3-§3.16.8) run as a `PackageVerifier` admission check (§3.22.6): supported keywords, bounds, regex/recursion limits, no executable content, schema digest matches the core `config.schema_sha256` | `EXT_PACKAGE_REJECTED` (`descriptor_invalid`, `schema_digest_mismatch`) | [ARCH] (PCFG §5 L111) |
-| V10 | Class admissible by the installing authority; tenant authority cannot admit privileged classes, an unsafe exception or a native dependency that is not already system-qualified (it may install a package whose declared native dependencies are system-qualified). An **unsafe exception** is a package whose `extension.unsafe_inventory.forbid_unsafe` is `false`; it is recorded as `privileges.unsafe_exception = true` (§3.4.2) [PROPOSED, 0.4]. `extension.class` agrees with the core `artifact_kind`/`execution_class`, and `privileges` equals its projection of `extension` (§3.4.2) | `EXT_PACKAGE_REJECTED` (`class_not_permitted`, `manifest_inconsistent`) | [ARCH] (ADMIN §2 L85; ADMIN §5 L176; MKT §5 L180; MVP §18 L1362); consistency rule and the unsafe-exception definition [PROPOSED] |
+| V10 | Class admissible by the installing authority; tenant authority cannot admit privileged classes, an unsafe exception or a native dependency that is not already system-qualified (it may install a package whose declared native dependencies are system-qualified). An **unsafe exception** is a package whose `extension.unsafe_inventory.forbid_unsafe` is `false`; it is recorded as `privileges.unsafe_exception = true` (§3.4.2) [PROPOSED, 0.4]. `extension.class` agrees with the core `artifact_kind`/`execution_class`, and `privileges` equals its projection of `extension` (§3.4.2). Cross-field consistency of `extension` [PROPOSED, 0.9]: `product_service_kind` present exactly for `product-service`; `worker_resources` exactly for `bucket-plugin`; `hosting.modes` within the §3.2 class × hosting table and `hosting.service` present exactly when `static-linked` or `c-abi-module` is listed; `hooks`, `bundles` and `processing_profiles` empty for every class except `bucket-plugin`, `processing_profiles` non-empty and `provides` empty for it; each hook declared once, in a mode the §3.9.1 catalogue offers for it; each bundle's `hooks` exactly the declared hooks that name it; exactly one `failure_modes[]` entry per declared hook, each policy within the allowed set of the hook's class for its `required` flag (§3.10.4) | `EXT_PACKAGE_REJECTED` (`class_not_permitted`, `manifest_inconsistent`) | [ARCH] (ADMIN §2 L85; ADMIN §5 L176; MKT §5 L180; MVP §18 L1362; a required gate never fails open, MKT §6 L226); consistency rules and the unsafe-exception definition [PROPOSED] |
 | V11 | Requested capabilities and resources within current ceilings (installation step re-checks) | `EXT_PACKAGE_REJECTED` (`capability_ceiling`, `resource_ceiling`) | [ARCH] (ADMIN §1.3 L72) |
-| V12 | Declared `errors[]`: code syntax and uniqueness, `kind` within the SEAM-20 §3.24 set, `retry` a SEAM-20 §3.10 class, `message` ≤ 256 bytes of plain text with no `{param}` placeholders. Plain text: no Unicode Cc or Cf character and no `{` or `}` (§3.4.2 `errors[]` row) [PROPOSED, 0.5] | `EXT_PACKAGE_REJECTED` (`error_declaration_invalid`) | [ARCH] manifests declare errors (FPC §3 L48); check [PROPOSED] (SEAM-20 §3.24) |
+| V12 | Declared `errors[]`: code syntax and uniqueness, `kind` within the SEAM-20 §3.24 set, `retry` a SEAM-20 §3.10 class, `message` ≤ 256 bytes of plain text with no `{param}` placeholders. Plain text: no Unicode Cc or Cf character and no `{` or `}` (§3.4.2 `errors[]` row) [PROPOSED, 0.5]. Other declared author text [PROPOSED, 0.9]: each `capabilities[].reason` (≤ 256 UTF-8 bytes) and `upgrade_guidance` (≤ 4096 UTF-8 bytes, LF allowed) has no Cc or Cf character, because administrators read it when they approve the package | `EXT_PACKAGE_REJECTED` (`error_declaration_invalid`; `declared_text_invalid` for the other author text) | [ARCH] manifests declare errors (FPC §3 L48); check [PROPOSED] (SEAM-20 §3.24) |
 
 [ARCH] Upload completion means verified staging only; execution needs a separately authorized installation
 and current activation checks (ADMIN §5.2 L200; DIST §6 L149). [ARCH] Production rejects unsigned and
@@ -777,7 +850,7 @@ this table owns what each hook receives, may do and returns. Codes are [PROPOSED
 | 0x000A | `get.prepare` | R2 | Version, range, representation | Advisory hints, private state | sync | none | 50 ms | storage | [ARCH] (MKT §6 L204) |
 | 0x000B | `get.represent` | Explicit derived view only | Source version, view definition | Resolve/materialize separately identified output | sync or job | `source.read` | view budget | storage | [ARCH] (MKT §6 L205) |
 | 0x000C | `get.inspect` | R6, after integrity checks, before emission | Response windows | Observation or qualified stream decision | streaming | granted windows | 100 ms per window | storage | [ARCH] (MKT §6 L206) |
-| 0x000D | `get.completed` | R7 | Observed outcome, byte count | Audit/workflow event | async | none | - | storage | [ARCH] (MKT §6 L207) |
+| 0x000D | `get.completed` | R7 | Observed outcome, byte count | Audit/workflow event | async, or declared best-effort | none | - | storage | [ARCH] (MKT §6 L207); best-effort declaration (MKT §12 L622; §3.10.4) |
 | 0x000E | `object.metadata-changed` | Outbox | Committed metadata or tag change (§3.18.4 mapping) | Reindex, invalidate derived grants | async | none | job lease | storage | [ARCH] (MKT §6 L208) |
 | 0x000F | `object.acl-changed` | Outbox | Committed change | Same | async | none | job lease | storage | [ARCH] (MKT §6 L208) |
 | 0x0010 | `object.deleted` | Outbox | Committed delete marker or permanent version deletion (§3.18.4 mapping) | Scoped cleanup | async | none | job lease | storage | [ARCH] (MKT §6 L209) |
@@ -834,6 +907,40 @@ pub enum GateOutcome {
 | Cleanup hooks are advisory; core resource reclamation never depends on a plugin callback | [ARCH] (MVP §9 L599; MKT §6 L211) |
 | TLS early data cannot run any hook before handshake completion | [ARCH] (MVP §18 L1305) |
 | Unselected future services add no ordinary S3 callback | [ARCH] (MVP §20 L1552) |
+
+#### 3.9.1 Declarable modes, hook classes and the machine-readable catalogue
+
+[PROPOSED, 0.9] A package declares each hook in one mode (`HookDeclaration.mode`, §3.4.2). The modes a hook offers
+are those of its §3.9 Mode cell, and each (hook, mode) pair has a class that fixes the failure policies the
+declaration may choose (§3.10.4). `schemas/records/ext-hook-catalogue.v1.json` is the machine-readable form of this
+table and of the §3.9 codes, names and byte access; `nv-stx-plugin pack` and V10 read it, and CT-EXT-81 holds it equal
+to this section. Callbacks (0x0100-0x01FF) are declared in `callbacks[]`, not as hooks, and are not in the catalogue.
+
+| Class | Meaning |
+|---|---|
+| `gate` | Synchronous or streaming hook whose failure can fail the request or stream |
+| `quarantine` | Validation run as a job in the `store-then-quarantine` profile: its verdict moves release state, never the acknowledged PUT (§3.10.3) |
+| `async` | After-commit, outbox, job and durable cleanup delivery, at least once; never vetoes (INV-EXT-24) |
+| `best-effort` | Declared best-effort observer; dropped after bounded attempts and counted |
+
+| Hook | Mode → class | Byte access |
+|---|---|---|
+| `put.admit`, `object.pre-publish`, `get.admit`, `get.prepare`, `mutation.admit`, `head.admit`, `list.admit` | `sync` → `gate` | none |
+| `put.inspect`, `get.inspect` | `streaming` → `gate` | windows |
+| `multipart.initiated` | `sync` → `gate`; `async` → `async` | none |
+| `multipart.part-ready` | `sync` → `gate`; `async` → `async` | part windows |
+| `object.validate` | `sync` → `gate`; `job` → `quarantine` | full candidate |
+| `object.committed` | `async` → `async` | `source.read` |
+| `get.represent` | `sync` → `gate`; `job` → `async` | `source.read` |
+| `get.completed` | `async` → `async`; `best-effort` → `best-effort` | none |
+| `object.metadata-changed`, `object.acl-changed`, `object.deleted`, `object.retention-changed`, `job.cancelled`, `head.completed`, `list.completed` | `async` → `async` | none |
+| `upload.aborted` | `async` → `async` (declared durable); `best-effort` → `best-effort` | none |
+| `request.failed` | `best-effort` → `best-effort` | none |
+| `job.requested`, `schedule.tick` | `async` → `async` | per capability |
+| `object.commit-check` | none: core only, never subscribable | - |
+
+A `job`-mode `object.validate` declaration is bindable only under the `store-then-quarantine` publication profile;
+the binding resolver checks that at bind time (§3.10.3), the package cannot.
 
 ### 3.10 Subscriptions, bundles, ordering and the pipeline plan
 
@@ -911,13 +1018,20 @@ requirements and revocations [ARCH] (MKT §6 L237).
 
 #### 3.10.4 Failure policies
 
-| `FailurePolicy` | Allowed for | On timeout / error / worker crash | Source |
+| `FailurePolicy` | Allowed for (0.9: by §3.9.1 class and the declaration's `required` flag) | On timeout / error / worker crash | Source |
 |---|---|---|---|
-| `deny` (default for required sync gates) | required gates | Request fails with `EXT_HOOK_*`; nothing published | [ARCH] a required gate never silently fails open (MKT §6 L226) |
-| `queue` | required gates in `store-then-quarantine` | Version committed with release `Pending`; job retries | [ARCH] reject or queue per declared policy (CONF §14 L557) |
-| `skip-on-timeout` | optional observers only | Skips; grants no security permission | [ARCH] (MKT §6 L226) |
-| `retry-then-dead-letter` | async hooks and jobs | Retries with backoff (SEAM-20 §3.12 profile `ext.job`), then dead letter | [ARCH] example (MKT §9 L372); retry semantics (MKT §10 L503) |
-| `best-effort` | `request.failed`, `get.completed` (declared) | Dropped after bounded attempts; counted | [ARCH] (MKT §6 L211; MKT §12 L622) |
+| `deny` | required declarations of class `gate` (the default there) | Request fails with `EXT_HOOK_*`; nothing published | [ARCH] a required gate never silently fails open (MKT §6 L226) |
+| `queue` | required declarations of class `quarantine` (the default there), which bind only in `store-then-quarantine` | Version committed with release `Pending`; job retries | [ARCH] reject or queue per declared policy (CONF §14 L557) |
+| `skip-on-timeout` | optional declarations of class `gate` (the default there) | Skips; grants no security permission | [ARCH] optional observers only (MKT §6 L226) |
+| `retry-then-dead-letter` | every declaration of class `async`, and optional declarations of class `quarantine` (the default in both) | Retries with backoff (SEAM-20 §3.12 profile `ext.job`), then dead letter | [ARCH] example (MKT §9 L372); retry semantics (MKT §10 L503) |
+| `best-effort` | optional declarations of class `best-effort` (`get.completed`, `upload.aborted` or `request.failed` declared best-effort; the default there) | Dropped after bounded attempts; counted | [ARCH] (MKT §6 L211; MKT §12 L622) |
+
+[PROPOSED, 0.9] Each class's allowed set is exactly the rows above, with no other policy: a required `gate` allows
+only `deny`, an optional `gate` only `skip-on-timeout`, a required `quarantine` only `queue`. A `required`
+declaration in mode `best-effort` is refused (V10), because only optional observation may be lossy and committed
+required work is never dropped [ARCH] (MKT §12 L622). `upload.aborted` joins `best-effort` because §3.9 lets it be
+declared so and cleanup hooks are advisory [ARCH] (MKT §6 L211). The catalogue
+(`schemas/records/ext-hook-catalogue.v1.json`, §3.9.1) carries these sets.
 
 [ARCH] An enabled required hook with no admitted runtime rejects or queues under its declared policy and
 never disappears from the pipeline (CONF §14 L557). [ARCH] Commit-hook or read-hook failure never yields an
@@ -2724,7 +2838,7 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_PROVIDER_MISSING` | A selected or required provider, plugin or package is absent; never a silent `none` | `after_change` | `plugin_missing` | `503 ServiceUnavailable` |
 | `EXT_PROVIDER_UNAVAILABLE` | Selected or required provider failed or fail-stopped | `backoff` (`after_change`) | `provider_unavailable` | `503 ServiceUnavailable` |
 | `EXT_DEPENDENCY_UNAVAILABLE` | Installation waiting for dependencies | `backoff` | `dependency_unavailable` | `503` |
-| `EXT_PACKAGE_REJECTED` | An extension check V8 (extension part), V9, V10, V11 or V12 failed inside SEAM-19 step 8 (§3.6); the subcode (`foreign_language_worker`, `undeclared_native_dependency`, `descriptor_invalid`, `schema_digest_mismatch`, `class_not_permitted`, `manifest_inconsistent`, `capability_ceiling`, `resource_ceiling`, `error_declaration_invalid`) is a detail param only | `no` | `validation_failed` | - |
+| `EXT_PACKAGE_REJECTED` | An extension check V8 (extension part), V9, V10, V11 or V12 failed inside SEAM-19 step 8 (§3.6); the subcode (`foreign_language_worker`, `undeclared_native_dependency`, `descriptor_invalid`, `schema_digest_mismatch`, `class_not_permitted`, `manifest_inconsistent`, `capability_ceiling`, `resource_ceiling`, `error_declaration_invalid`, `declared_text_invalid` (0.9)) is a detail param only | `no` | `validation_failed` | - |
 | `EXT_CHECKS_NOT_IMPLEMENTED` | A `plugin` or `provider` artifact passed every extension check the verifier implements, but the verifier does not implement all of V8 (extension part), V9, V10 and V11 (§3.6); SEAM-19 step 8 refuses it, so the staged bytes stay unexecutable (INV-EXT-08) and nothing is admitted on a partial check. Interim [PROPOSED, 0.7]: retired once the verifier implements the full set | `no` | `unsupported_feature` | - |
 | `EXT_ABI_INCOMPATIBLE` | Runtime/family ABI unsupported at activation (provider family major/minor, §3.19.1); verification-time ABI failures are SEAM-19 `DEP_ABI_INCOMPATIBLE` | `after_change` (retry only after a compatible provider or host release is installed; never an on-card rebuild, MKT §5 L182) | `runtime_abi_incompatible` | - |
 | `EXT_UNSUPPORTED` | Reserved or unsupported feature/method | `no` | `unsupported_feature` | `501` |
@@ -2952,6 +3066,8 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-78 | `nvpv/1` large bodies: a 1 MiB `nv-stx.mgmt-handler.v1` request and a 4 MiB response cross as `BODY_FOLLOWS` + `DATA` under `CREDIT`; `body_total` above `body_bound` is refused before credit; byte count ≠ `body_total`, `DATA` without `BODY_FOLLOWS` and reserved flag bits are `protocol_violation`; golden fixtures for every frame type; fuzzing as CT-EXT-19 | unit (fuzz) + golden-fixture | M0 |
 | CT-EXT-79 | Manifest `errors[]`: invalid syntax, duplicate code, kernel-only kind or unknown retry class rejected by V12 (`error_declaration_invalid`); declared codes registered as domain `0x7F` at installation and rendered as `plugin_code`; an undeclared worker code becomes `ERR_PLUGIN_CODE_UNDECLARED` | unit + real-card | DEV-2 |
 | CT-EXT-80 | Agent session to a data-service-hosted management handler: with `nv-stx-provider@cp-020` hosted by nv-stx-lb and declaring `nv-stx.mgmt-handler.v1`, nv-stx-agent is refused on `providers/cp-020/nvpv.sock` and accepted on `provider-mgmt/cp-020/mgmt.sock`; nv-stx-lb is refused on `mgmt.sock`; a `HELLO` on `mgmt.sock` that lists any family other than `nv-stx.mgmt-handler.v1` gets `SESSION_ERROR` (`protocol_violation`); the lb host refuses `nv-stx.mgmt-handler.v1` on `nvpv.sock`; a CP-020 management route dispatches over the agent session; `nv-stx-provider@cp-023` (agent-hosted) and a data-service-hosted provider that does not declare the family have no `mgmt.sock` | real-card | DEV-3 |
+| CT-EXT-81 | Hook catalogue (0.9): `schemas/records/ext-hook-catalogue.v1.json` equals §3.9 (codes, names, subscribability, byte access), §3.9.1 (modes and classes) and §3.10.4 (each class's default and allowed policies for required and optional declarations); every default is in its allowed set, no required declaration allows `skip-on-timeout` or `best-effort`, and `object.commit-check` offers no mode. The Rust loader reads the same file | golden-fixture | M0 |
+| CT-EXT-82 | Package-manifest schema (0.9): valid `extension` and `privileges` fixtures pass `schemas/records/ext-package-manifest.v1.schema.json` under an independent JSON Schema 2020-12 validator and the existing V10/V12 checks; each invalid fixture fails at its recorded instance path and keyword; the schema uses only the reference subset's keywords | golden-fixture | M0 |
 
 
 ## 11 Related seams
@@ -3263,3 +3379,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.6 | 1 November 2026 | OD-EXT-27 (the `nvpv/1` channel between a provider unit and its host) closed at its recommended default (a), including the second socket unit, the row keeping its default text; §12.1 S-08 marked closed. A WP-M0-15 tasks 1-2 Gate A input (M0 plan Gate A inputs), closed by this seam's owner at the XO's direction rather than at WP-M0-08 as S-08 proposed. No neighbour text changes: SEAM-12 0x0062/0x0063, SEAM-19 §3.5's two socket units and SEAM-17 §3.20 already state (a). No code site is tagged OD-EXT-27 (`check-seams --od-report`). No INV, CT or OD added, renumbered or retired. `SEAM_VERSION` 0.6 in the six owning crates and `nv-stx-package::SEAM_VERSIONS`; the catalogue and the `ext-worker` schema headers are 0.6 |
 | 0.7 | 1 November 2026 | SEAM-16's error fragment `schemas/errors/ext.v1.toml` (domain `0x10`) is created with two codes, scoped by nv-stx for nv-stx4's plugin exit-code mapping: `EXT_PACKAGE_REJECTED` (`validation_failed`, `no`; its §6.1 row unchanged) and the new §6.1 row `EXT_CHECKS_NOT_IMPLEMENTED` (`unsupported_feature`, `no`), the interim step-8 refusal `nv-stx-package` already raises when an artifact passes the implemented extension checks but V8 (extension part), V9, V11 or V10's authority half is not implemented. It fails closed (INV-EXT-08) and is distinct from `EXT_UNSUPPORTED`. The other §6.1 codes are registered when code first raises them (ordinals in registration order). With SEAM-20 0.6 (§3.6 row; 0.5 is #233). `EXT_PACKAGE_REJECTED`'s subcode stays a message field until SEAM-20's `detail-keys.v1.toml` exists. No INV, CT or OD added, renumbered or retired. `SEAM_VERSION` 0.7 in the six owning crates and `nv-stx-package::SEAM_VERSIONS`; the catalogue, the `ext-worker` schema headers and the fragment header are 0.7 |
 | 0.8 | 2 November 2026 | D35 contract PR (a), lane nv-stx (numbered after #251's 0.7). Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.32 lists how each BlueField-only statement of this seam reads in `generic-host`. It states that CP-015 stays `static` but optional and is absent from every generic artifact. It adds the CP-010/011/012 split rule [PROPOSED, D35 item 3]: a portable software provider plus an optional DOCA engine, whose records are interchangeable (each decodes the other's; byte-identical only for the deterministic CP-011 and CP-012 transforms, never required of CP-010 compression), with the engine pinned and failing closed on a BlueField and proven by golden vectors, and no engine in generic artifacts. Software CP-011 comes first, and no data-at-rest DEV-0 exit row is graded on a generic host before it. Same-line markers are added to the §3.19.3 CP-015 link-mode row, the §3.31 single-deployment-target and PDK rows, INV-EXT-68 and OD-EXT-03 (whose BF3 measurement is NOT_AVAILABLE and is re-scoped to generic hosts). One ID is added: OD-EXT-31, on the split mechanism. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The rules tagged D35 item 2 and item 3 are not implemented yet; the `SEAM_VERSION` constants and the catalogue are stamped by the lead. Open PR #251 also takes 0.7, so whichever lands second renumbers |
+| 0.9 | 2 November 2026 | Package-manifest schema and hook catalogue, lane nv-stx6 (numbered after #260's 0.8), unblocking nv-stx4's `pack` (#275 B3, B4, Q1, Q4) at the XO's priority call. §3.4.1: optional author-manifest keys (`[hooks."<hook>"] mode`/`failure_mode`, `[capabilities."<name>"] version`/`reason` beside the `request = [...]` short form, `[properties]`, `[[errors]]`, `[compatible_profiles]`) with their defaults, and `nv-stx-plugin.toml` authoritative over `Cargo.toml` for name and version. §3.4.2: `HookDeclaration {hook, bundle, required, mode}`, `SchemaRef`, `StateSchemaId` and the other item shapes defined; new rows `hosting.service`, `processing_profiles[]`, `upgrade_guidance`; `compatible_profiles` is `{security: [ProfileRef], transport: [TransportProfileId]}`; `output_ratio` in permille; capability `reason` is plain text. The new schema `schemas/records/ext-package-manifest.v1.schema.json` (shape only, reference-subset keywords) and catalogue `schemas/records/ext-hook-catalogue.v1.json` are created. New §3.9.1 (declarable modes, four hook classes); §3.9's `get.completed` mode cell adds "declared best-effort"; §3.10.4's "Allowed for" stated by class and `required` flag, `upload.aborted` added to `best-effort`, and a required declaration in mode `best-effort` refused (MKT §12 L622). §3.6: V10 gains the cross-field consistency rules, V12 the plain-text rule for `capabilities[].reason` and `upgrade_guidance` (subcode `declared_text_invalid`, also in §6.1). CT-EXT-81 and CT-EXT-82 added. The rules are contract text before code: the typed `ExtensionManifest`, step-3 schema validation and the new V10/V12 rules land in the WP-M0-15 follow-up, and step 8 still refuses every `plugin`/`provider` artifact meanwhile (`EXT_CHECKS_NOT_IMPLEMENTED`), so nothing is admitted unchecked |

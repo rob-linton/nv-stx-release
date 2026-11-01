@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/hooks/0/mode",
+  "keyword": "enum"
+}

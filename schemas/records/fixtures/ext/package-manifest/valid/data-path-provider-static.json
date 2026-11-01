@@ -1,0 +1,64 @@
+{
+  "artifact_kind": "provider",
+  "execution_class": "data-path-provider",
+  "extension": {
+    "extension_version": 1,
+    "required_features": [],
+    "class": "data-path-provider",
+    "hosting": {
+      "modes": [
+        "static-linked",
+        "c-abi-module"
+      ],
+      "service": "storage",
+      "entry": "nvstx_provider_api_v1"
+    },
+    "native_dependencies": [],
+    "hooks": [],
+    "bundles": [],
+    "provides": [
+      {
+        "family": "nv-stx.transform.codec.v1",
+        "versions": [
+          {
+            "major": 1,
+            "minor": 0
+          }
+        ],
+        "descriptor": {
+          "path": "data/provider-descriptor.json",
+          "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    ],
+    "capabilities": [],
+    "egress": [],
+    "callbacks": [],
+    "output_schemas": [],
+    "properties": {
+      "deterministic": true,
+      "range_independent": true,
+      "streaming": true
+    },
+    "processing_profiles": [],
+    "state_schemas": [],
+    "failure_modes": [],
+    "errors": [],
+    "compatible_profiles": {
+      "security": [],
+      "transport": []
+    },
+    "unsafe_inventory": {
+      "forbid_unsafe": true,
+      "unsafe_crates": [],
+      "ffi": []
+    }
+  },
+  "privileges": {
+    "class": "data-path-provider",
+    "capabilities": [],
+    "egress_profiles": [],
+    "native_operations": [],
+    "unsafe_exception": false
+  }
+}

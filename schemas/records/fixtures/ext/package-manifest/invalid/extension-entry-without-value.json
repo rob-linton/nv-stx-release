@@ -1,0 +1,203 @@
+{
+  "artifact_kind": "plugin",
+  "execution_class": "processing-worker",
+  "extension": {
+    "extension_version": 1,
+    "required_features": [],
+    "class": "bucket-plugin",
+    "hosting": {
+      "modes": [
+        "sandboxed-worker"
+      ],
+      "entry": "metadata-check"
+    },
+    "native_dependencies": [],
+    "hooks": [
+      {
+        "hook": "put.admit",
+        "bundle": "core",
+        "required": true,
+        "mode": "sync"
+      },
+      {
+        "hook": "object.validate",
+        "bundle": "scan",
+        "required": true,
+        "mode": "job"
+      },
+      {
+        "hook": "object.committed",
+        "bundle": "describe",
+        "required": false,
+        "mode": "async"
+      },
+      {
+        "hook": "get.completed",
+        "bundle": "describe",
+        "required": false,
+        "mode": "best-effort"
+      }
+    ],
+    "bundles": [
+      {
+        "id": "core",
+        "required": true,
+        "hooks": [
+          "put.admit"
+        ],
+        "valid_with": []
+      },
+      {
+        "id": "scan",
+        "required": false,
+        "hooks": [
+          "object.validate"
+        ],
+        "valid_with": [
+          "core"
+        ]
+      },
+      {
+        "id": "describe",
+        "required": false,
+        "hooks": [
+          "object.committed",
+          "get.completed"
+        ],
+        "valid_with": [
+          "core"
+        ]
+      }
+    ],
+    "provides": [],
+    "capabilities": [
+      {
+        "name": "source.read",
+        "version": "1",
+        "reason": "read the candidate being validated"
+      },
+      {
+        "name": "native.op:sha256",
+        "version": "1",
+        "reason": "hash"
+      },
+      {
+        "name": "egress:https-audit",
+        "version": "1",
+        "reason": "post the verdict to the audit sink"
+      }
+    ],
+    "egress": [
+      {
+        "destination_profile": "https-audit",
+        "operations": [
+          "post"
+        ],
+        "max_bytes_per_invocation": 4096
+      }
+    ],
+    "callbacks": [],
+    "output_schemas": [
+      {
+        "path": "schemas/output/verdict.json",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    ],
+    "worker_resources": {
+      "pids": 8,
+      "fds": 64,
+      "scratch_bytes": 16777216,
+      "output_ratio": 50
+    },
+    "properties": {
+      "deterministic": true,
+      "range_independent": false,
+      "streaming": true
+    },
+    "processing_profiles": [
+      "streaming"
+    ],
+    "state_schemas": [
+      {
+        "name": "scan-state",
+        "version": 1
+      }
+    ],
+    "failure_modes": [
+      {
+        "hook": "put.admit",
+        "on_timeout": "deny",
+        "on_error": "deny",
+        "on_crash": "deny"
+      },
+      {
+        "hook": "object.validate",
+        "on_timeout": "queue",
+        "on_error": "queue",
+        "on_crash": "queue"
+      },
+      {
+        "hook": "object.committed",
+        "on_timeout": "retry-then-dead-letter",
+        "on_error": "retry-then-dead-letter",
+        "on_crash": "retry-then-dead-letter"
+      },
+      {
+        "hook": "get.completed",
+        "on_timeout": "best-effort",
+        "on_error": "best-effort",
+        "on_crash": "best-effort"
+      }
+    ],
+    "errors": [
+      {
+        "code": "dataset.missing",
+        "kind": "validation_failed",
+        "retry": "no",
+        "message": "dataset-id is required"
+      }
+    ],
+    "compatible_profiles": {
+      "security": [
+        {
+          "id": "trusted-infrastructure",
+          "version": 1
+        }
+      ],
+      "transport": [
+        "accelerated-strict"
+      ]
+    },
+    "unsafe_inventory": {
+      "forbid_unsafe": true,
+      "unsafe_crates": [
+        {
+          "name": "memchr",
+          "version": "2.7.4"
+        }
+      ],
+      "ffi": []
+    },
+    "upgrade_guidance": "Rebind after upgrading.\nNo state migration is needed.",
+    "extensions": {
+      "vendor.note": {
+        "critical": false
+      }
+    }
+  },
+  "privileges": {
+    "class": "bucket-plugin",
+    "capabilities": [
+      "egress:https-audit",
+      "native.op:sha256",
+      "source.read"
+    ],
+    "egress_profiles": [
+      "https-audit"
+    ],
+    "native_operations": [
+      "sha256"
+    ],
+    "unsafe_exception": false
+  }
+}

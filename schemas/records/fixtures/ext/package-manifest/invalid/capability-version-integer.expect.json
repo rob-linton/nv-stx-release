@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/capabilities/0/version",
+  "keyword": "type"
+}

@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/failure_modes/0/on_timeout",
+  "keyword": "enum"
+}

@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/extension_version",
+  "keyword": "const"
+}
