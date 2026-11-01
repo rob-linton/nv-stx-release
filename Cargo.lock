@@ -1553,6 +1553,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-topology"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-transport"

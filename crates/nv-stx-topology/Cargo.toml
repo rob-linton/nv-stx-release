@@ -6,6 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+nv-stx-types = { workspace = true }
+
+[dev-dependencies]
+# the probe-record JSON is read by the tests only; the crate itself takes typed facts (no I/O)
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
 
