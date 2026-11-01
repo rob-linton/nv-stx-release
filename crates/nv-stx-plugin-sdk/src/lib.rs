@@ -23,7 +23,7 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
-pub const SEAM_VERSION: &str = "0.5";
+pub const SEAM_VERSION: &str = "0.6";
 
 pub mod context;
 pub mod decision;

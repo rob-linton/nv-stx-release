@@ -50,4 +50,4 @@ pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 pub const SEAM_VERSION: &str = "0.14";
 
 /// Every seam this crate owns, with the document version it implements (SEAM-01 §3.8).
-pub const SEAM_VERSIONS: &[(&str, &str)] = &[("SEAM-16", "0.5"), ("SEAM-19", "0.14")];
+pub const SEAM_VERSIONS: &[(&str, &str)] = &[("SEAM-16", "0.6"), ("SEAM-19", "0.14")];
