@@ -27,6 +27,17 @@ pub(crate) struct FitConfig {
     /// TLS on every PD and TiKV listener (WP-M0-11 task 2a); `None` renders the plain-text fit configuration
     /// byte for byte as before.
     pub(crate) tls: Option<crate::pki::TlsFiles>,
+    /// OD-ID-16 qualification: `security.cert-allowed-cn` on PD and TiKV (rendered only with TLS and when non-empty).
+    pub(crate) cert_allowed_cn: Vec<String>,
+    /// OD-ID-16 qualification: `false` renders TiKV `status-addr = ""` (whether that disables the status server on
+    /// the pinned build is what the run shows).
+    pub(crate) tikv_status: bool,
+}
+
+/// `cert-allowed-cn = ["a", "b"]` (TOML strings; the CNs are run-generated and contain no quote or backslash).
+fn cn_list(cns: &[String]) -> String {
+    let items: Vec<String> = cns.iter().map(|c| format!("\"{c}\"")).collect();
+    format!("cert-allowed-cn = [{}]", items.join(", "))
 }
 
 impl FitConfig {
@@ -50,6 +61,8 @@ impl FitConfig {
             max_total_wal: "1GiB".into(),
             pd_quota_backend: "8GiB".into(),
             tls: None,
+            cert_allowed_cn: Vec::new(),
+            tikv_status: true,
         }
     }
 
@@ -95,6 +108,9 @@ impl FitConfig {
             let _ = writeln!(s, "cacert-path = \"{}\"", t.ca);
             let _ = writeln!(s, "cert-path = \"{}\"", t.cert);
             let _ = writeln!(s, "key-path = \"{}\"", t.key);
+            if !self.cert_allowed_cn.is_empty() {
+                let _ = writeln!(s, "{}", cn_list(&self.cert_allowed_cn));
+            }
         }
         s
     }
@@ -105,7 +121,11 @@ impl FitConfig {
         let _ = writeln!(s, "memory-usage-limit = \"{}\"", self.memory_usage_limit);
         let _ = writeln!(s, "\n[server]");
         let _ = writeln!(s, "addr = \"127.0.0.1:{}\"", self.tikv_port);
-        let _ = writeln!(s, "status-addr = \"127.0.0.1:{}\"", self.tikv_status_port);
+        if self.tikv_status {
+            let _ = writeln!(s, "status-addr = \"127.0.0.1:{}\"", self.tikv_status_port);
+        } else {
+            let _ = writeln!(s, "status-addr = \"\"");
+        }
         let _ = writeln!(s, "grpc-concurrency = {}", self.grpc_concurrency);
         let _ = writeln!(
             s,
@@ -143,6 +163,9 @@ impl FitConfig {
             let _ = writeln!(s, "ca-path = \"{}\"", t.ca);
             let _ = writeln!(s, "cert-path = \"{}\"", t.cert);
             let _ = writeln!(s, "key-path = \"{}\"", t.key);
+            if !self.cert_allowed_cn.is_empty() {
+                let _ = writeln!(s, "{}", cn_list(&self.cert_allowed_cn));
+            }
         }
         s
     }
@@ -283,6 +306,40 @@ mod tests {
         };
         assert_eq!(strip(&pd).trim_end(), plain.render_pd().trim_end());
         assert_eq!(strip(&tikv).trim_end(), plain.render_tikv().trim_end());
+    }
+
+    /// OD-ID-16 qualification options: `cert-allowed-cn` is rendered on both only with TLS and a non-empty list, and
+    /// the status switch changes only TiKV's `status-addr`. The defaults render exactly as before (PRESERVE).
+    #[test]
+    fn qualification_options_render_only_when_set() {
+        let files = crate::pki::TlsFiles {
+            ca: "/r/ca.pem".into(),
+            cert: "/r/s.pem".into(),
+            key: "/r/k.pem".into(),
+        };
+        let mut t = FitConfig::starting("/r");
+        t.tls = Some(files);
+        let (pd0, tikv0) = (t.render_pd(), t.render_tikv());
+        assert!(!pd0.contains("cert-allowed-cn") && !tikv0.contains("cert-allowed-cn"));
+        assert!(tikv0.contains("status-addr = \"127.0.0.1:20180\""));
+        let mut q = t.clone();
+        q.cert_allowed_cn = vec!["tikv-pd.r".into(), "storage/q/cp-019.r".into()];
+        let line = "cert-allowed-cn = [\"tikv-pd.r\", \"storage/q/cp-019.r\"]";
+        assert!(q.render_pd().contains(line) && q.render_tikv().contains(line));
+        assert!(missing_keys(&q.render_pd(), &[("security", "cert-allowed-cn")]).is_empty());
+        assert!(missing_keys(&q.render_tikv(), &[("security", "cert-allowed-cn")]).is_empty());
+        // without TLS the list is never rendered
+        let mut plain = FitConfig::starting("/r");
+        plain.cert_allowed_cn = q.cert_allowed_cn.clone();
+        assert_eq!(plain.render_pd(), FitConfig::starting("/r").render_pd());
+        // status off changes exactly the one line
+        let mut off = t.clone();
+        off.tikv_status = false;
+        assert_eq!(
+            off.render_tikv(),
+            tikv0.replace("status-addr = \"127.0.0.1:20180\"", "status-addr = \"\"")
+        );
+        assert_eq!(off.render_pd(), pd0);
     }
 
     #[test]
