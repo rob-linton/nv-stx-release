@@ -11,6 +11,7 @@
 //! block takes the 0.11 `debug-tool` meanings.
 
 use crate::digest::{hex, sha256};
+use crate::json::parse_strict;
 use crate::manifest::{ArtifactManifest, FileMode};
 use serde_json::{Value, json};
 use std::fmt;
@@ -109,8 +110,10 @@ pub fn dev_package_from_dist(
     d: &DistInputs<'_>,
     o: &DevPackOptions,
 ) -> Result<DevPackage, AssembleError> {
-    let rec: Value = serde_json::from_slice(d.build_record)
-        .map_err(|e| AssembleError::Record(format!("not JSON: {e}")))?;
+    // the same strict I-JSON parse the verifier applies at step 4 (null allowed: records carry `native_sdk: null`), so
+    // `pack` refuses a duplicate key, a float or a noncharacter here rather than at its self-verify
+    let rec: Value = parse_strict(d.build_record, true)
+        .map_err(|e| AssembleError::Record(format!("not I-JSON: {e}")))?;
     let package = text(&rec, &["package"])?;
     let version = text(&rec, &["version"])?;
     let profile = text(&rec, &["profile"])?;
@@ -320,10 +323,10 @@ pub fn dev_package_from_debug_tool(
     d: &DebugToolInputs<'_>,
     o: &DebugToolOptions,
 ) -> Result<DevPackage, AssembleError> {
-    let note: Value = serde_json::from_slice(d.build_note)
-        .map_err(|e| AssembleError::Record(format!("build note is not JSON: {e}")))?;
-    let recipe: Value = serde_json::from_slice(d.recipe)
-        .map_err(|e| AssembleError::Record(format!("recipe is not JSON: {e}")))?;
+    let note: Value = parse_strict(d.build_note, false)
+        .map_err(|e| AssembleError::Record(format!("build note is not I-JSON: {e}")))?;
+    let recipe: Value = parse_strict(d.recipe, false)
+        .map_err(|e| AssembleError::Record(format!("recipe is not I-JSON: {e}")))?;
     let schema = text(&note, &["schema"])?;
     if schema != DEBUG_NOTE_SCHEMA {
         return Err(AssembleError::Record(format!(
@@ -616,6 +619,25 @@ mod tests {
         let r = recipe("gdbserver", &"cd".repeat(32), "18.1");
         let ok = note(&r, |_| {});
         assert!(pack(BIN, &ok, &r).is_ok());
+        // the note and the recipe are strict I-JSON: a duplicate key or a float is refused at parse
+        let dup = |b: &[u8]| {
+            let s = String::from_utf8(b.to_vec()).unwrap();
+            s.replacen('{', "{\"dup\":1,\"dup\":1,", 1).into_bytes()
+        };
+        let float = |b: &[u8]| {
+            let s = String::from_utf8(b.to_vec()).unwrap();
+            s.replacen('{', "{\"f\":1.5,", 1).into_bytes()
+        };
+        for (n, rr) in [
+            (dup(&ok), r.clone()),
+            (float(&ok), r.clone()),
+            (ok.clone(), dup(&r)),
+            (ok.clone(), float(&r)),
+        ] {
+            assert!(
+                matches!(pack(BIN, &n, &rr), Err(AssembleError::Record(m)) if m.contains("not I-JSON"))
+            );
+        }
         // a different binary, recipe byte or upstream digest
         assert!(matches!(
             pack(b"other", &ok, &r),

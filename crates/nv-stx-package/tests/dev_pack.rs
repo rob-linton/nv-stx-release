@@ -315,3 +315,47 @@ fn debug_tool_build_note_packs_and_verifies_in_development() {
     );
     assert!(m.files.iter().any(|f| f.path == DEBUG_NOTE_PATH));
 }
+
+/// `pack` parses the build record as strict I-JSON (the verifier's step-4 parse), so a record that is valid JSON but
+/// not I-JSON is refused before any binding check, never only at the self-verify.
+#[test]
+fn build_record_is_parsed_as_strict_ijson() {
+    let bin = elf();
+    let good = serde_json::to_vec(&record(&bin, "release", &[], false)).unwrap();
+    let raw = |rec: &[u8]| {
+        let (sbom, inv) = (
+            b"{\"bomFormat\":\"CycloneDX\"}".to_vec(),
+            b"{\"blocks\":[]}".to_vec(),
+        );
+        dev_package_from_dist(
+            &DistInputs {
+                artifact: "nv-stxctl",
+                binary: &bin,
+                build_record: rec,
+                sbom: &sbom,
+                unsafe_inventory: &inv,
+            },
+            &opts(),
+        )
+    };
+    // PRESERVE: the real record shape, including `native_sdk: null`
+    assert!(String::from_utf8_lossy(&good).contains("\"native_sdk\":null"));
+    assert!(raw(&good).is_ok());
+    // DENY: a duplicate key and a float, each refused as a malformed record (noncharacters follow from parse_strict
+    // itself, json.rs, once its noncharacter rule is on main)
+    let text = String::from_utf8(good.clone()).unwrap();
+    for bad in [
+        text.replacen(
+            "\"profile\":\"release\"",
+            "\"profile\":\"release\",\"profile\":\"release\"",
+            1,
+        ),
+        text.replacen("\"size_bytes\":", "\"size_bytes\":1.5,\"x\":", 1),
+    ] {
+        assert_ne!(bad, text, "the fixture edit applied");
+        assert!(
+            matches!(raw(bad.as_bytes()), Err(AssembleError::Record(m)) if m.contains("not I-JSON")),
+            "{bad}"
+        );
+    }
+}
