@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.6 (draft for M0 freeze) |
+| Version | 0.7 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -531,6 +531,7 @@ Worker-template rules [PROPOSED] (D-9):
 | `StartTransientUnit` uses the same `manage-units` action with verb `start`, so the rule alone cannot tell starting the template instance from creating a transient unit with that name and the caller's own `User=` and `ExecStart=`. The route relies on systemd refusing a transient unit whose name has a unit-file fragment ("already loaded or has a fragment file"), which every in-range name has through this template. That is to be qualified on the card (CT-DEP-65). If it does not hold, this route is not safe as written, and OD-DEP-06 returns to its owners | [PROPOSED]; systemd behaviour: qualify in M0 |
 | The rule grants no other verb (`reload`, `restart`, `set-property`, ...) and never grants `org.freedesktop.systemd1.manage-unit-files` (enable, link, mask). `KillUnit` on a worker is allowed so storage can end a worker that ignores `StopUnit` | [PROPOSED] |
 | Which details systemd passes to polkit for `manage-units` (`unit`, `verb`) on the D26 systemd, and that polkitd is present in the fsp01 platform baseline, are qualified on the card (CT-DEP-65; §3.23) | [PROPOSED]; qualify in M0 |
+| No worker runs on the card under this route until CT-DEP-65's `StartTransientUnit` deny has passed there: that refusal is a precondition of the route, not one result among others (nv-stx's SEAM-01 note on #129) | [PROPOSED] (0.7) |
 
 Supervision rules:
 
@@ -1481,6 +1482,10 @@ malformed `files` table is `DEP_ARTIFACT_LAYOUT_INVALID`, and the full manifest 
 `binary.sha256` equals the decoded SHA-256 of the named entrypoint's file; its `source.revision`,
 `source.tree_sha256`, `lockfile_sha256` and `toolchain.rustc` equal the manifest `build` projection. A mismatch is
 `DEP_ARTIFACT_DIGEST_MISMATCH`. A dirty-tree record is accepted in development and refused in production at step 11.
+"The whole schema" is the current SEAM-01 version's, including SEAM-01 0.6's optional `artifact_kind` (`bin` when
+absent). A record with `artifact_kind = "example"` is test tooling built with `xtask dist --example`. It is
+schema-valid but never packaged (SEAM-01 INV-WS-50), so it is `DEP_ARTIFACT_DIGEST_MISMATCH` at step 4 in both modes
+(INV-DEP-56, CT-DEP-69), and `nv-stx-plugin pack` refuses to produce one [PROPOSED] (0.7).
 The release signature binds `artifact_digest`, the manifest binds each record's bytes, and each record binds its
 binary's digest and source, so a signed release names exactly the binaries the admitted builder produced.
 
@@ -2214,6 +2219,7 @@ pub struct BomLimits {
 | INV-DEP-53 | No byte of a `.nvx` that is neither covered by a digest nor ignored by `schemas/formats/artifact-container.v1.md` §1 may vary: each entry's padding up to its 512-byte boundary is zero, as is everything after the end-of-archive blocks, and a verifier refuses an artifact that breaks this (`DEP_ARTIFACT_LAYOUT_INVALID`, step 2), so two different files never verify under one digest through those bytes. The header fields §1 ignores are OD-DEP-31 | [ARCH] one immutable package format with a preserved identity (DIST §2 L27); rule [PROPOSED] (XO decision, 1 November 2026; 0.5) |
 | INV-DEP-54 | No thermal value in a BOM (`BomLimits`), a preset or the configuration is an abort limit or a start condition: thermal run control pulls back only on a throttle signal (§3.23 Guards, §3.27), and every run keeps its `card-guard` heartbeat timeout and the non-thermal aborts | Operator decision, 1 November 2026 (D25); rule text [PROPOSED] (0.5) |
 | INV-DEP-55 | `nv-stx-storage` holds no capability (empty bounding and ambient sets). A plugin or preview worker's uid and gid are set only by systemd starting an in-range `nvstx-worker@<uid>.service` instance of the root-owned template (§3.4 slot map, §3.5). No nv-stx process calls `setuid`/`setgid` or writes a uid map for a worker, and the polkit rule grants storage nothing beyond start, stop and kill of those instances | [PROPOSED] (0.6, D-9; OD-DEP-06 open) |
+| INV-DEP-56 | No `.nvx` whose build record says `artifact_kind = "example"` is accepted: such a record is test tooling (SEAM-01 INV-WS-50), refused at step 4 with `DEP_ARTIFACT_DIGEST_MISMATCH` in both modes, and no SEAM-19 producer packs one. A record without the field, or with `"bin"`, binds as before | [PROPOSED] (0.7; SEAM-01 0.6 INV-WS-50) |
 
 ## 5 Versioning and compatibility
 
@@ -2436,29 +2442,11 @@ about BF4, and a production KMS or verifier boundary that needs other cards.
 | CT-DEP-62 | DSSE (§3.15): PAE bytes; Ed25519 accept, and a payload changed after signing ⇒ `DEP_SIGNER_NOT_TRUSTED` in both modes; a validly signed statement for another digest ⇒ `DEP_SIGNER_NOT_TRUSTED`; no release envelope in production ⇒ `DEP_SIGNATURE_REQUIRED`; two envelopes of one `payloadType` ⇒ `DEP_ARTIFACT_LAYOUT_INVALID`; a trust timestamp past `expires_at_s` ⇒ `DEP_REVOCATION_STALE`; the recorded statuses `verified`/`not_required_development` and `verified`/`unverified`; ECDSA P-256 DER cases join when the Rust verifier lands | golden-fixture |
 | CT-DEP-63 | Zero padding (INV-DEP-53): `nonzero-entry-padding` (`valid-unsigned-development` with the first padding byte after `nvx-layout` set to 1) ⇒ `DEP_ARTIFACT_LAYOUT_INVALID` at step 2, next to its positive pair `valid-unsigned-development` (accepted); the byte-flip falsification of every positive includes an entry-padding byte and must change the outcome; the Rust verifier and the reference agree; a unit test refuses non-zero pax-header padding and accepts the same stream with zeros | golden-fixture + unit |
 | CT-DEP-64 | `BomLimits` is information only (INV-DEP-54): a BOM whose `limits.published` values lie below the observed temperatures still passes preflight (the CT-DEP-43 path), and no run is refused, delayed or aborted for a temperature alone; each D25 throttle signal (cpufreq below maximum under load, a cooling device > 0, a kernel/mlx5 thermal message, an NVMe thermal-transition or T2/warning/critical counter increase, or T1 time above the idle baseline) makes the guard pull back and labels the run `throttled` (paired positive: an idle-baseline T1 count alone does not); a missed `card-guard` heartbeat still aborts the run as `NO DATA` | unit + real-card (BF3) |
-| CT-DEP-65 | Worker polkit rule (INV-DEP-55), as `nvstx-storage`:
-- **PRESERVE:** start, stop and kill of `nvstx-worker@1000000.service` and `@1065535.service` succeed.
-- **DENY:** `start` of `ssh.service` and of a non-worker nv-stx unit; `reload`, `restart` and `set-property` on a worker; `manage-unit-files` (enable, link, mask) on the template; and a `StartTransientUnit` named `nvstx-worker@1000001.service` with `User=0` and its own `ExecStart=` are each refused, and the system state is unchanged.
-- **Qualification facts recorded:** the `unit` and `verb` details systemd passes, and whether polkitd is in the platform baseline.
-
-Planned for the next card window (SEAM-16 §12.2 T-02, T-03) | real-card (BF3) |
-| CT-DEP-66 | Instance validation (§3.4 slot map):
-- **DENY:** `0`, `999999`, `1065536`, `01000000`, `+1000000`, `1000000/../x`, `nv-stx-agent` and `1000001.service` are refused by storage's check and by the polkit expression, and no worker process starts.
-- **PRESERVE:** `1000000` and `1065535` are accepted.
-- The launcher's own check exits 78 when its uid or gid differs from `--slot-uid`.
-- The expression's range is also checked off card, exhaustively.
-
-The storage-side check becomes a unit test with the SEAM-16 code. The card half is planned for the next window (SEAM-16 §12.2 T-01) | unit + real-card (BF3) |
-| CT-DEP-67 | Storage holds no capability (INV-DEP-55):
-- **DENY:** `CapEff`, `CapPrm` and `CapAmb` are 0 in `/proc/<storage pid>/status`.
-- **PRESERVE:** the same storage process still starts a worker through the rule.
-
-Planned for the next card window | real-card (BF3) |
-| CT-DEP-68 | The uid switch:
-- **PRESERVE:** a started instance's process runs with uid = gid = its slot, `CapEff` = 0 and `NoNewPrivs` = 1. systemd starts it although the numeric `User=` has no passwd entry; if it does not, sysusers range entries are the fallback, a document change.
-- **DENY:** the W.3 path (a CAP_SETUID/SETGID-only parent) is rerun with `journalctl -k` captured around the `setresuid` and the `kernel.apparmor_restrict_unprivileged_userns` value recorded, which proves or refutes the EPERM cause that keeps OD-DEP-06 open.
-
-Planned for the next card window (SEAM-16 §12.2 T-03, T-05) | real-card (BF3) |
+| CT-DEP-65 | Worker polkit rule (INV-DEP-55), as `nvstx-storage`. **PRESERVE:** start, stop and kill of `nvstx-worker@1000000.service` and `@1065535.service` succeed. **DENY:** `start` of `ssh.service` and of a non-worker nv-stx unit; `reload`, `restart` and `set-property` on a worker; `manage-unit-files` (enable, link, mask) on the template; and a `StartTransientUnit` named `nvstx-worker@1000001.service` with `User=0` and its own `ExecStart=` are each refused, and the system state is unchanged. **Precondition (0.7):** the `StartTransientUnit` deny must pass before any worker runs on the card under this route. **Recorded:** the `unit` and `verb` details systemd passes, and whether polkitd is in the platform baseline. Planned for the next card window (SEAM-16 §12.2 T-02, T-03) | real-card (BF3) |
+| CT-DEP-66 | Instance validation (§3.4 slot map). **DENY:** `0`, `999999`, `1065536`, `01000000`, `+1000000`, `1000000/../x`, `nv-stx-agent` and `1000001.service` are refused by storage's check and by the polkit expression, and no worker process starts. **PRESERVE:** `1000000` and `1065535` are accepted. The launcher's own check exits 78 when its uid or gid differs from `--slot-uid`, and the expression's range is also checked off card, exhaustively. The storage-side check becomes a unit test with the SEAM-16 code; the card half is planned for the next window (SEAM-16 §12.2 T-01) | unit + real-card (BF3) |
+| CT-DEP-67 | Storage holds no capability (INV-DEP-55). **DENY:** `CapEff`, `CapPrm` and `CapAmb` are 0 in `/proc/<storage pid>/status`. **PRESERVE:** the same storage process still starts a worker through the rule. Planned for the next card window (SEAM-16 §12.2 T-04) | real-card (BF3) |
+| CT-DEP-68 | The uid switch. **PRESERVE:** a started instance's process runs with uid = gid = its slot, `CapEff` = 0 and `NoNewPrivs` = 1; systemd starts it although the numeric `User=` has no passwd entry (if it does not, sysusers range entries are the fallback, a document change). **DENY (0.7):** inside the worker, `setuid(0)` and `setresuid(0,0,0)` fail with EPERM. **DENY:** the W.3 path (a CAP_SETUID/SETGID-only parent) is rerun with `journalctl -k` captured around the `setresuid` and the `kernel.apparmor_restrict_unprivileged_userns` value recorded, which proves or refutes the EPERM cause that keeps OD-DEP-06 open. Planned for the next card window (SEAM-16 §12.2 T-03, T-05) | real-card (BF3) |
+| CT-DEP-69 | Example build records (INV-DEP-56). **DENY:** golden `build-record-kind-example` (`valid-unsigned-development` whose record says `artifact_kind = "example"`) ⇒ `DEP_ARTIFACT_DIGEST_MISMATCH` at step 4, in the Rust verifier and the reference alike; `nv-stx-plugin pack --dist` refuses an example record before writing anything. **DENY:** golden `build-record-kind-null` (`artifact_kind: null`, outside the schema enum) ⇒ the same, because a present field must be one of the enum's strings. **PRESERVE:** golden `build-record-kind-bin` (`"bin"`) is accepted, as is every record without the field. **Falsification:** removing the check from either verifier alone fails its golden suite on `build-record-kind-example` | golden-fixture + unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2468,7 +2456,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 
 | Seam | Relationship | Shared types/rules |
 |---|---|---|
-| SEAM-01 workspace-crates (WS) | WS builds; DEP packages. WS proposes `nv-stx-runtime`, `nv-stx-package` and the panic policy installer used by every service main; WS homes `devmode::NodeMode` and the readiness record types in L1 `nv-stx-config` and lists the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`; `nv-stx-agent` links no `nv-stx-rpc` | Build record bound into `manifest.build` (field meanings of SEAM-01 §3.16); ELF/glibc checks; OD-WS-09, OD-WS-14; `nv-stx-helper` links only runtime, config, package, types and errors (§3.6 there), so `HelperRequest` carries no `nv-stx-platform` type: `OwnershipClaim` uses `ResourceOwnerRef` from `nv-stx-types` (OD-WS-20 (b)); `ArtifactDigest` home `nv-stx-types` (SEAM-01 §3.4; SEAM-02 §3.7b). D-9 (0.6): SEAM-01 signed off on the worker template route with no new root binary and `unsafe` only in `sandbox::spawn`; the trusted launcher's artifact row is SEAM-16 §12.2 R-30 (Q1) with SEAM-01 |
+| SEAM-01 workspace-crates (WS) | WS builds; DEP packages. WS proposes `nv-stx-runtime`, `nv-stx-package` and the panic policy installer used by every service main; WS homes `devmode::NodeMode` and the readiness record types in L1 `nv-stx-config` and lists the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`; `nv-stx-agent` links no `nv-stx-rpc` | Build record bound into `manifest.build` (field meanings of SEAM-01 §3.16); ELF/glibc checks; OD-WS-09, OD-WS-14; `nv-stx-helper` links only runtime, config, package, types and errors (§3.6 there), so `HelperRequest` carries no `nv-stx-platform` type: `OwnershipClaim` uses `ResourceOwnerRef` from `nv-stx-types` (OD-WS-20 (b)); `ArtifactDigest` home `nv-stx-types` (SEAM-01 §3.4; SEAM-02 §3.7b). D-9 (0.6): SEAM-01 signed off on the worker template route with no new root binary and `unsafe` only in `sandbox::spawn`; the trusted launcher's artifact row is SEAM-16 §12.2 R-30 (Q1) with SEAM-01. 0.7: when R-30 settles the `nv-stx-worker-launch` artifact form, that same change carries its SEAM-01 §3.2/§3.6 row, with minimal links and no `unsafe` outside `sandbox::spawn` (nv-stx's note on #129). SEAM-01 0.6 `artifact_kind` (INV-WS-50) is consumed at step 4 (INV-DEP-56) |
 | SEAM-02 domain-model (DM) | Base types; declares and encodes `ArtifactDigest` in `nv-stx-types` (SEAM-02 §3.7b; DEP owns its meaning and text form, §3.14); the `HelperRequest` `OwnershipClaim` (§3.6) embeds `ResourceOwnerRef` (§3.7a there) | `NodeId`, `ServiceRole`, `DevelopmentEpoch` (`Generation`, `NonZeroU64`, first value 1), `ConfigGeneration`, `CredentialGeneration`, custody labels; `ArtifactDigest` (SEAM-02 §3.7b), `ResourceOwnerRef` (§3.7a) |
 | SEAM-03 metadata-store (MD) | DEP runs TiKV/PD processes, data dirs, presets, startup order; MD owns content and the rolling procedure | Starting TiKV/PD preset; host journal is not MD; fsp01 TiKV/PD data directories on the 1 TB NVMe beside the pool root, not the boot SSD (§3.26; operator decision, 31 October 2026 (D24)) |
 | SEAM-04 persistence-format (PF) | DEP owns mountpoints, service UID, provisioning helper; PF owns pool format, verification and the pool record vocabulary (`attachment`, `qualification`) that DEP's BOM and fsp01 mapping use | `ProvisionPool`/`MountPool` helper verbs; OD-PF-06; fsp01 development storage OD-PF-20 (OD-DEP-20 points to it; both closed 31 October 2026, D5, D7; placement of the pool and TiKV/PD state on the 1 TB NVMe, D24) |
@@ -2566,7 +2554,10 @@ When this seam changes, the following change together in one commit or pull requ
    (`billing.metering_enabled`). Any change to the §3.20 registry or framing updates every
    payload owner's citation of it. A change to the worker template, the slot map, the broker socket path or the
    polkit rule (§3.4, §3.5, §3.9; D-9) moves together with SEAM-16 §12.2 (the launcher, peer check and confinement
-   controls) and the SEAM-12 local-socket registry row for `/run/nv-stx/workers/<uid>.sock`.
+   controls) and the SEAM-12 local-socket registry row for `/run/nv-stx/workers/<uid>.sock`; settling the launcher's
+   artifact form (SEAM-16 R-30) also brings its SEAM-01 §3.2/§3.6 row. A change to SEAM-01's build-record schema is
+   followed at step 4 (`verify.rs` `BuildRecord`, `tools/fixture-ref/nvx.py`) and in `pack` in the same change, with a
+   golden case for each new field value (the 0.6 → 0.7 lag on `artifact_kind` is why).
 8. Rerun CT-DEP tests at the listed levels; contract changes rerun real consumers [ARCH] (PDE §7 L148).
 9. This document never edits `PLANS/architecture/*.md`; a needed architecture change is recorded as an open
    decision until the architecture owner makes it.
@@ -2961,3 +2952,31 @@ When this seam changes, the following change together in one commit or pull requ
     and `nv-stx-package` (and its `SEAM_VERSIONS`), the six schema headers, `generated/dep.rs` (codegen) and the
     guarding skill. The registry README's OD-DEP-06 line and the open-decision schedule row change; no count
     changes, because OD-DEP-06 is still open.
+- 0.7, 1 November 2026: step 4 follows SEAM-01 0.6's `artifact_kind`, plus the D-9 follow-ups. Drafted by lane
+  nv-stx4 for nv-stx review.
+  - **Why:** #146's test found that the Rust step-4 verifier's typed record (`verify.rs` `BuildRecord`) predated
+    SEAM-01 0.6, so it refused every record with `artifact_kind`, `"bin"` included. That broke §3.15's "conforming
+    to that whole schema" and CT-DEP-60's accepted positive. The F24 reference validates against the live schema and
+    accepted both `bin` and `example`, so the two verifiers disagreed, and no golden case covered it.
+  - **§3.15 build-record binding and container spec §5:** the record conforms to the current SEAM-01 schema;
+    `"example"` is refused at step 4 with `DEP_ARTIFACT_DIGEST_MISMATCH` in both modes (SEAM-01 INV-WS-50); `pack`
+    refuses to produce one (#146).
+  - **New IDs:** INV-DEP-56 and CT-DEP-69, with goldens `build-record-kind-bin` (accepted),
+    `build-record-kind-example` (refused) and `build-record-kind-null` (refused: a plain Rust `Option` would have
+    read `null` as absent and accepted what the schema refuses; found in self-review) from
+    `tools/fixture-ref/nvx.py`.
+  - **The reference** moves to `REFERENCE_VERSION 2` and `SEAM_VERSION 0.7`. Its `SEAM_VERSION` had stayed at 0.5
+    through 0.6. All 48 earlier `.nvx` fixtures keep their bytes; their expect files change only in `seam_version`
+    and `reference`, with every verdict unchanged.
+  - **D-9 follow-ups (nv-stx's non-blocking notes on #129):**
+    - CT-DEP-68 gains the in-worker `setuid(0)`/`setresuid(0,0,0)` ⇒ EPERM deny line;
+    - CT-DEP-65's `StartTransientUnit` deny becomes a precondition, in the row and in the §3.5 worker-template
+      rules;
+    - §11 SEAM-01 and §13 note that settling the launcher's artifact form (SEAM-16 R-30) brings its SEAM-01
+      §3.2/§3.6 row.
+  - **Editorial:** CT-DEP-65..68 were written in 0.6 with multi-line table cells, which break the §10 table in
+    GFM. They are now single-line rows with the same content (plus the notes above), and CT-DEP-67 cites SEAM-16
+    T-04.
+  - **§13:** a SEAM-01 build-record schema change is followed at step 4 and in `pack` in the same change.
+  - **Moving together:** `seam-catalogue.toml`, the `SEAM_VERSION` constants and `SEAM_VERSIONS`, the six schema
+    headers, `generated/dep.rs` (codegen) and the guarding skill. No open decision changes.

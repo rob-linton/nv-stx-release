@@ -1,0 +1,1 @@
+{"description":"the build record says artifact_kind example (test tooling)","reference":"tools/fixture-ref/nvx.py v2","runs":[{"expect":"DEP_ARTIFACT_DIGEST_MISMATCH","expected_digest":"sha256:0ddf38b4df6e87a89935e89f48892f6e92b45b614dfa036436a359b73ad3d071","mode":"development","step":4}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.7"}

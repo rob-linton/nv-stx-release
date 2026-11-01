@@ -10,8 +10,8 @@
 import base64, hashlib, json, os, re, struct, sys
 from compression import zstd
 
-REFERENCE_VERSION = "1"
-SEAM_VERSION = "0.5"
+REFERENCE_VERSION = "2"
+SEAM_VERSION = "0.7"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -524,6 +524,8 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             validate(rec, BUILD_RECORD_SCHEMA, BUILD_RECORD_SCHEMA)
         except (ValueError, UnicodeDecodeError, SchemaError) as e:
             raise Reject(DIGEST, 4, f"{r['path']} is not a build record: {e}")
+        if rec.get("artifact_kind") == "example":  # SEAM-19 INV-DEP-56 / SEAM-01 INV-WS-50: test tooling, never packaged
+            raise Reject(DIGEST, 4, f"{r['path']}: an example build record is never packaged")
         ep = decoded[eps[r["entrypoint"]]["path"]][1]
         b = m["build"]
         if rec["binary"]["sha256"] != hashlib.sha256(ep).hexdigest(): raise Reject(DIGEST, 4, "build record binary digest")
@@ -945,6 +947,17 @@ def cases():
     big_rec["builder"]["image"] = "x" * (64 << 10)
     a = Art(record=jcs(big_rec)).build()
     add("build-record-too-large", "a schema-valid build record larger than 64 KiB", assemble(a[0]), [D], a[1])
+    # SEAM-19 0.7 (INV-DEP-56, CT-DEP-69): SEAM-01 0.6's optional artifact_kind. "bin" is schema-valid and accepted;
+    # "example" is schema-valid too but is test tooling (SEAM-01 INV-WS-50) and refused at step 4
+    for kind, name, desc, runs in (
+            ("bin", "build-record-kind-bin", "the build record says artifact_kind bin (SEAM-01 0.6; accepted)",
+             [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")]),
+            ("example", "build-record-kind-example", "the build record says artifact_kind example (test tooling)", [D]),
+            (None, "build-record-kind-null", "the build record says artifact_kind null (not in the schema enum)", [D])):
+        kind_rec = json.loads(build_record(elf_stub()))
+        kind_rec["artifact_kind"] = kind
+        a = Art(record=jcs(kind_rec)).build()
+        add(name, desc, assemble(a[0]), runs, a[1])
     add("artifact-digest-not-reserved", "valid bytes under a reservation for another digest", assemble(base_entries),
         [dict(D, expected_digest="sha256:" + "cd" * 32)], base_digest)
     # ---- steps 5, 9, 11, 14

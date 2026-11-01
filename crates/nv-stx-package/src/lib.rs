@@ -44,7 +44,7 @@ pub use verify::{
 pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-19-deployment-runtime.md`).
-pub const SEAM_VERSION: &str = "0.6";
+pub const SEAM_VERSION: &str = "0.7";
 
 /// Every seam this crate owns, with the document version it implements (SEAM-01 §3.8).
-pub const SEAM_VERSIONS: &[(&str, &str)] = &[("SEAM-16", "0.3"), ("SEAM-19", "0.6")];
+pub const SEAM_VERSIONS: &[(&str, &str)] = &[("SEAM-16", "0.3"), ("SEAM-19", "0.7")];

@@ -23,7 +23,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 48;
+const CASES: usize = 51;
 const POLICIES: usize = 3;
 
 fn dir() -> PathBuf {

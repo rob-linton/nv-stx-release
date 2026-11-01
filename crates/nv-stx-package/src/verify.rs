@@ -533,6 +533,22 @@ enum RecordProfile {
     Dev,
 }
 
+/// SEAM-01 0.6 `artifact_kind` (INV-WS-50): `bin` when absent; an unknown value is a schema violation.
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum RecordKind {
+    Bin,
+    Example,
+}
+
+/// A present `artifact_kind` must be one of the enum's strings: the schema has no `null`, so `null` is refused here
+/// too (a plain `Option` would read it as absent). Absent stays `None` through `#[serde(default)]`.
+fn record_kind_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RecordKind>, D::Error> {
+    RecordKind::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RecordCheck {
@@ -547,6 +563,8 @@ enum RecordCheck {
 struct BuildRecord {
     schema: String,
     artifact: String,
+    #[serde(default, deserialize_with = "record_kind_present")]
+    artifact_kind: Option<RecordKind>,
     package: String,
     version: String,
     artifact_class: RecordClass,
@@ -696,6 +714,16 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             return reject(
                 DepCode::ArtifactDigestMismatch,
                 format!("{} is not a build-record.v1: {what}", r.path),
+            );
+        }
+        // SEAM-19 INV-DEP-56: an `xtask dist --example` record is test tooling, never an artifact (SEAM-01 INV-WS-50)
+        if rec.artifact_kind == Some(RecordKind::Example) {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!(
+                    "{}: an example build record (artifact_kind = \"example\") is never packaged (SEAM-01 INV-WS-50)",
+                    r.path
+                ),
             );
         }
         let ep_sha = eps

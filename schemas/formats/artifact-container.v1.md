@@ -1,6 +1,6 @@
 <!--
 x-nv-stx-seam: SEAM-19
-x-nv-stx-seam-version: 0.6
+x-nv-stx-seam-version: 0.7
 -->
 # `.nvx` artifact container v1
 
@@ -73,7 +73,11 @@ document conforming to that whole schema; its `binary.sha256` equals the decoded
 `source.revision`, `source.tree_sha256`, `lockfile_sha256` and `toolchain.rustc` equal `build.source_revision`,
 `build.source_tree_sha256`, `build.lockfile_sha256` and `build.toolchain_rustc`. Any mismatch is
 `DEP_ARTIFACT_DIGEST_MISMATCH`. A record with `source.dirty = true` is accepted in development and rejected in
-production at step 11 (`DEP_PROVENANCE_INVALID`). Entrypoints that are not first-party Rust (`debug-tool`,
+production at step 11 (`DEP_PROVENANCE_INVALID`). "That whole schema" includes SEAM-01 0.6's optional
+`artifact_kind` (`bin` when absent): a record with `artifact_kind = "example"` (test tooling, SEAM-01 INV-WS-50) is
+`DEP_ARTIFACT_DIGEST_MISMATCH` in both modes (SEAM-19 0.7 INV-DEP-56; golden `build-record-kind-example`, paired with
+`build-record-kind-bin`). A present `artifact_kind` must be one of the enum's strings: `null` is a schema violation
+(golden `build-record-kind-null`). Entrypoints that are not first-party Rust (`debug-tool`,
 `third-party-runtime`, `native-dependency`) will carry SEAM-01's sibling upstream-build record (its own schema ID,
 never a wider `build-record.v1`; OD-DEP-30) under the same binding; until SEAM-01 defines that schema they carry no
 record and production relies on provenance.
