@@ -286,6 +286,15 @@ fn p41_plans_write_only_inside_allowed_scratch() {
             p.run_id
         );
         assert!(!dir.contains("nv-stx-meta") && !dir.starts_with("/var/lib/nv-stx"));
+        // D35: the probe has no built-in card path, so the card plans must name fsp01's data-pool root for the
+        // probe's run-time pool-root refusal; without it the refusal would guard nothing on the card
+        let roots: Vec<&String> = w
+            .iter()
+            .zip(w.iter().skip(1))
+            .filter(|(k, _)| *k == "--pool-root")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(roots, ["/mnt/kingston1tb"], "{}: --pool-root", p.run_id);
         let s = arg(w, "--seconds").unwrap_or(60);
         assert!((10..=60).contains(&s), "{}: --seconds {s}", p.run_id);
         // (S x 5 + 20 control batches) x 256 KiB <= 80 MiB

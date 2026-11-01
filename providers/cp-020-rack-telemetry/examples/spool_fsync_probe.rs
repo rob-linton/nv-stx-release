@@ -9,14 +9,16 @@
 //!
 //! **Where it writes:**
 //! - Only a subdirectory the probe creates (0700) inside `--dir`. It is removed with every file on every exit path.
-//! - It never writes `/var/lib/nv-stx`, `/run/nv-stx`, the pool root `/mnt/kingston1tb` itself, or any `nv-stx-meta`
-//!   tree.
+//! - It never writes `/var/lib/nv-stx`, `/run/nv-stx`, any `nv-stx-meta` tree, or a data-pool root itself. The pool
+//!   roots come from `--pool-root` (repeatable; the fsp01 card plans pass `/mnt/kingston1tb`), so nothing card-specific
+//!   is built in and the probe runs the same on a generic host (D35).
 //! - It never touches the SEAM-19 spool path `/var/lib/nv-stx/spool/<role>/`, only a directory on the same
 //!   filesystem. The JSON records which filesystem, from `/proc/self/mountinfo`.
 //!
 //! **Bound:** at most 80 MiB per run.
 //!
-//! **Usage and outcomes:** `spool_fsync_probe --dir <path> [--seconds 10..=60]` prints one JSON line and
+//! **Usage and outcomes:** `spool_fsync_probe --dir <path> [--seconds 10..=60] [--pool-root <path>]...` prints one
+//! JSON line and
 //! `nv-stx-p41-done` (exit 0).
 //! - Exit 1, `nv-stx-p41-fail:<what>`: a refused path or bad arguments.
 //! - Exit 2, `nv-stx-p41-unhealthy:<reason>`: an I/O error, an unreadable `mountinfo`, or a sync the timer cannot
@@ -52,7 +54,6 @@ const FORBIDDEN_PREFIXES: [&str; 8] = [
     "/dev",
     "/usr",
 ];
-const POOL_ROOT: &str = "/mnt/kingston1tb";
 
 #[derive(Debug)]
 struct Unhealthy(String);
@@ -94,14 +95,14 @@ fn main() -> std::process::ExitCode {
 }
 
 /// Why a canonical directory may not hold the probe's files, or `None` if it may.
-fn refusal(canonical: &Path) -> Option<&'static str> {
+fn refusal(canonical: &Path, pool_roots: &[PathBuf]) -> Option<&'static str> {
     if canonical == Path::new("/") {
         return Some("root");
     }
     if FORBIDDEN_PREFIXES.iter().any(|p| canonical.starts_with(p)) {
         return Some("system-or-nv-stx-path");
     }
-    if canonical == Path::new(POOL_ROOT) {
+    if pool_roots.iter().any(|r| canonical == r) {
         return Some("pool-root");
     }
     if canonical
@@ -113,13 +114,19 @@ fn refusal(canonical: &Path) -> Option<&'static str> {
     None
 }
 
+/// A `--pool-root` as compared: its real path when it exists (so a symlinked spelling still matches), otherwise as
+/// given.
+fn pool_root(p: &str) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))
+}
+
 /// Canonicalizes `--dir` (following symlinks) and applies [`refusal`] to the real path.
-fn check_dir(dir: &str) -> Result<PathBuf, Error> {
+fn check_dir(dir: &str, pool_roots: &[PathBuf]) -> Result<PathBuf, Error> {
     let canonical = std::fs::canonicalize(dir).map_err(|e| failed(&format!("dir:{e}")))?;
     if !canonical.is_dir() {
         return Err(failed("dir-not-a-directory"));
     }
-    if let Some(why) = refusal(&canonical) {
+    if let Some(why) = refusal(&canonical, pool_roots) {
         return Err(failed(&format!("dir-refused:{why}")));
     }
     Ok(canonical)
@@ -288,6 +295,7 @@ fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut dir = None;
     let mut seconds = SECONDS_MAX;
+    let mut pool_roots: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let v = it
@@ -301,10 +309,19 @@ fn run() -> Result<(), Error> {
                     return Err(failed("--seconds must be 10..=60"));
                 }
             }
+            "--pool-root" => {
+                if !v.starts_with('/') {
+                    return Err(failed("--pool-root must be an absolute path"));
+                }
+                pool_roots.push(pool_root(v));
+            }
             _ => return Err(failed(&format!("unknown argument {a}"))),
         }
     }
-    let dir = check_dir(&dir.ok_or_else(|| failed("--dir is required"))?)?;
+    let dir = check_dir(
+        &dir.ok_or_else(|| failed("--dir is required"))?,
+        &pool_roots,
+    )?;
     let batches = seconds.saturating_mul(5);
     let total = batches
         .saturating_add(CONTROL_BATCHES)
@@ -320,8 +337,14 @@ fn run() -> Result<(), Error> {
     let synced = phase(&ws.0.join("spool-sync.bin"), batches, true)?;
     let control = phase(&ws.0.join("spool-nosync.bin"), CONTROL_BATCHES, false)?;
     drop(ws);
+    let roots = pool_roots
+        .iter()
+        .map(|r| json_str(&r.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(",");
     println!(
-        "{{\"probe\":\"P-41\",\"dir\":{},\"mount\":{{\"point\":{},\"fstype\":{},\"source\":{}}},\
+        "{{\"probe\":\"P-41\",\"dir\":{},\"pool_roots\":[{roots}],\
+         \"mount\":{{\"point\":{},\"fstype\":{},\"source\":{}}},\
          \"batch_bytes\":{BATCH_BYTES},\"period_ms\":{},\"sync\":{},\"control_nosync\":{}}}",
         // strings from the file system are JSON-escaped, so an odd path never breaks the evidence line
         json_str(&dir.display().to_string()),
@@ -346,6 +369,8 @@ mod tests {
 
     #[test]
     fn p41_refuses_system_pool_root_and_meta_paths() {
+        // the fsp01 card plans pass this pool root (`--pool-root /mnt/kingston1tb`)
+        let card = [PathBuf::from("/mnt/kingston1tb")];
         for p in [
             "/",
             "/var/lib/nv-stx",
@@ -357,7 +382,7 @@ mod tests {
             "/mnt/kingston1tb/nv-stx-meta/tikv",
             "/home/ubuntu/nv-stx-meta/x",
         ] {
-            assert!(refusal(Path::new(p)).is_some(), "{p}");
+            assert!(refusal(Path::new(p), &card).is_some(), "{p}");
         }
         // the permitted half: a run scratch directory and a subdirectory of the pool filesystem
         for p in [
@@ -366,8 +391,26 @@ mod tests {
             "/tmp/x",
             "/var/lib/nv-stx-other",
         ] {
-            assert_eq!(refusal(Path::new(p)), None, "{p}");
+            assert_eq!(refusal(Path::new(p), &card), None, "{p}");
         }
+    }
+
+    #[test]
+    fn p41_generic_host_refusals_hold_without_a_pool_root() {
+        // D35: with no --pool-root (a generic host) the system and nv-stx-meta refusals still hold
+        for p in ["/", "/var/lib/nv-stx/x", "/etc", "/srv/data/nv-stx-meta/pd"] {
+            assert!(refusal(Path::new(p), &[]).is_some(), "{p}");
+        }
+        // and nothing card-specific is refused: the fsp01 pool root is an ordinary path there
+        assert_eq!(refusal(Path::new("/mnt/kingston1tb"), &[]), None);
+        assert_eq!(refusal(Path::new("/srv/data/nv-stx-scratch"), &[]), None);
+        // a generic host's own pool root, when given, is refused and its subdirectories are allowed
+        let generic = [PathBuf::from("/srv/data")];
+        assert_eq!(refusal(Path::new("/srv/data"), &generic), Some("pool-root"));
+        assert_eq!(
+            refusal(Path::new("/srv/data/nv-stx-scratch"), &generic),
+            None
+        );
     }
 
     #[test]
@@ -376,13 +419,23 @@ mod tests {
         std::fs::create_dir_all(base.join("nv-stx-meta/a")).unwrap();
         // a spelling with `..` that resolves into nv-stx-meta is refused
         let sneaky = base.join("nv-stx-meta/a/../a");
-        assert!(check_dir(sneaky.to_str().unwrap()).is_err());
+        assert!(check_dir(sneaky.to_str().unwrap(), &[]).is_err());
         // the base itself is fine
-        assert!(check_dir(base.to_str().unwrap()).is_ok());
+        assert!(check_dir(base.to_str().unwrap(), &[]).is_ok());
         // a symlink pointing into nv-stx-meta is refused after canonicalization
         let link = base.join("link");
         std::os::unix::fs::symlink(base.join("nv-stx-meta"), &link).unwrap();
-        assert!(check_dir(link.to_str().unwrap()).is_err());
+        assert!(check_dir(link.to_str().unwrap(), &[]).is_err());
+        // a --pool-root given through a symlink still refuses the real pool root
+        let pool = base.join("pool");
+        std::fs::create_dir_all(&pool).unwrap();
+        let pool_link = base.join("pool-link");
+        std::os::unix::fs::symlink(&pool, &pool_link).unwrap();
+        let roots = [pool_root(pool_link.to_str().unwrap())];
+        assert!(check_dir(pool.to_str().unwrap(), &roots).is_err());
+        assert!(check_dir(pool.join(".").to_str().unwrap(), &roots).is_err());
+        std::fs::create_dir_all(pool.join("scratch")).unwrap();
+        assert!(check_dir(pool.join("scratch").to_str().unwrap(), &roots).is_ok());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
