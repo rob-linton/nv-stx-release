@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -1037,6 +1037,11 @@ checks the administrative principal state (§3.7).
 
 [PROPOSED] `PolicyGeneration` (DM) in the `RequestContext` is the `NsPolicy` generation value (all stripes carry it).
 `PolicyGuardSet` digest = first 16 bytes of SHA-256(DM-CBE(sorted guard pairs)); it travels in capabilities (§3.15).
+[PROPOSED] (0.4) The two types and their DM-CBE bytes are SEAM-02 §3.13b's, declared in `nv-stx-types` and
+re-exported by `nv-stx-auth::guard` (SEAM-03 OD-MD-25 (a), closed): one `PolicyGuardKey` variant code per kind of the
+table above (`NsPolicy` `0x0001` … `System` `0x000A`), with no namespace in the key (the decision or transaction
+carries the scope) and no code for `ObjectSecurity`, which the head guard covers; a set holds one generation per key.
+The digest above is computed over `PolicyGuardSet`'s DM-CBE bytes.
 Inherited changes: a folder change bumps `Folder(prefix)` only; descendants depend on it because their decisions
 list every explicit ancestor folder guard they used (§3.14). K (= SEAM-03's S), stripe hashing and lock mode are
 SEAM-03 OD-MD-07 (S = 16, benchmarked with CP-019), which owns the decision OD-AUZ-06 depends on; the
@@ -2237,3 +2242,4 @@ follow the same append-only rule.
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §9 fsp01 facts follow D26 (DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39); session lifetimes unchanged; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-AUZ-02 (a) (aligned with SEAM-02 OD-DM-08 (d); ring custody stays SEAM-13 OD-ID-21), OD-AUZ-18 (audience-bound tokens, `Audience::Dev` retired), OD-AUZ-23 (a) and OD-AUZ-24 (a) closed, each row keeping its default text. Three Gate A rows stay open: OD-AUZ-03 waits for the WP-M0-10 task 4 Argon2id measurement on the A78AE (ms per hash and peak RSS at both parameter sets), not yet in committed evidence; OD-AUZ-14 (token shape with SEAM-17) needs the product-owner confirmation this seam's skill requires, routed through the XO; OD-AUZ-14's twin, SEAM-17 OD-MGT-20, is recorded closed in SEAM-17 0.4 and is raised with the XO for the same confirmation. No action, role, code, invariant or test changed |
 | 0.3 | 1 November 2026 | WP-M0-10 Gate A input (lane nv-stx6, lent to WP-M0-10 by the XO; owner nv-stx7): OD-AUZ-03 closed at its recommended default (a), with (b) a selectable named policy, the row keeping its default text. The provider qualification the default asked for is done (`aws-lc-rs` 1.18.2 has no Argon2, WP-M0-10 fact A9), so Argon2id is the pinned pure-Rust `argon2` 0.6.0 (#122). The row's decide-by input, the A78AE timing, is not in committed evidence and is NOT_AVAILABLE while fsp01 is down; the closure records it as owed. Closing before it is safe because the measurement can change only m and t, within the default-to-floor range and the §8 budget, and that change is compatible: §3.4's PHC verifier carries its parameters and stale ones are rehashed at the next login. §3.4's Hash row cites the closure. No action, role, code, invariant or test changed; no code site is tagged OD-AUZ-03 (`check-seams --od-report`). OD-AUZ-14 stays open |
+| 0.4 | 1 November 2026 | Guard-key type home (lane nv-stx, WP-M0-07; the XO's order; SEAM-03 OD-MD-25 closed (a) with nv-stx5, SEAM-03 0.4). §3.12 records that `PolicyGuardKey` and `PolicyGuardSet` are declared with their DM-CBE bytes in SEAM-02 §3.13b (0.7, `nv-stx-types` module `guard`), one variant code per guard kind of the §3.12 table except `ObjectSecurity`, and that the digest is computed over the set's DM-CBE bytes. `nv-stx-auth::guard` re-exports the types (new `nv-stx-auth` → `nv-stx-types` edge, L0 below the contract layer, SEAM-01 §3.3); the stripe function and digest arrive with the first evaluator slice, which adds the hash dependency under SEAM-01 review. No kind, action, role, code, invariant or test changed |

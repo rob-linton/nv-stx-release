@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-03 OD-MD-25 (a): PolicyGuardKey and PolicyGuardSet are declared in nv-stx-types and re-exported by `guard`
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 

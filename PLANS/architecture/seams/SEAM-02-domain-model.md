@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.6 (draft for M0 freeze) |
+| Version | 0.7 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -1201,6 +1201,44 @@ pub struct ExtensionEntry { pub critical: bool, pub schema: u16, pub value: Box<
 Unknown `critical` entry ⇒ reject; unknown non-critical entry ⇒ carried verbatim and included in every
 MAC/AAD over the context, never stripped (INV-DM-10).
 
+### 3.13b Policy guard keys (0.7)
+
+[PROPOSED] (SEAM-03 OD-MD-25 (a); SEAM-14 §3.12) SEAM-14's authorization decision lists the policy records it read
+as a `PolicyGuardSet`. The evaluator emits it, the kernel hands it to the publication guard (SEAM-05 G2, SEAM-03
+`Guard::PolicyGuards`), nv-stx-lb sends it on C2 method 8 (`ReadPolicyState`), and the capability digest covers it
+(SEAM-14 §3.15). This seam declares both types in `nv-stx-types` (module `guard`) with their DM-CBE encoding, so
+that `nv-stx-metadata` names them without an edge to `nv-stx-auth` (SEAM-01 §3.3). SEAM-14 owns the guard kinds,
+their semantics, the stripe function and the digest; `nv-stx-auth::guard` re-exports the types.
+
+`PolicyGuardKey` is an enum (§3.16: 2-byte variant code + payload). It names one guard of SEAM-14's §3.12 table
+without the namespace: a set belongs to one namespace-scoped decision or one administrative-domain transaction,
+and a SEAM-03 transaction has exactly one scope (INV-MD-04), so the namespace is the transaction's.
+
+| Code | Variant | Payload (DM-CBE) | SEAM-14 §3.12 kind |
+|---|---|---|---|
+| `0x0001` | `NsPolicy { stripe }` | `stripe` u16 (SEAM-14 checks `stripe < K`, K = 16, SEAM-03 OD-MD-07) | `NsPolicy(ns, stripe)` |
+| `0x0002` | `BucketPolicy { bucket }` | `BucketId` | `BucketPolicy(ns, bucket)` |
+| `0x0003` | `Folder { bucket, prefix }` | `BucketId`, then `FolderPrefix` (§3.3) | `Folder(ns, bucket, prefix)` |
+| `0x0004` | `Credential { credential }` | `CredentialId` | `Credential(c)` |
+| `0x0005` | `PrincipalMirror { principal }` | `PrincipalId` | `PrincipalMirror(ns, p)` |
+| `0x0006` | `TenantMirror` | none | `TenantMirror(ns)` |
+| `0x0007` | `SystemMirror` | none | `SystemMirror(ns)` (reserved: no v1 emitter) |
+| `0x0008` | `Principal { principal }` | `PrincipalId` | administrative `Principal(p)` |
+| `0x0009` | `Tenant { tenant }` | `TenantId` | administrative `Tenant(t)` |
+| `0x000A` | `System` | none | administrative `System` |
+
+Code `0x0000` and every unassigned code are rejected on decode, never mapped to a neighbour. Codes are append-only.
+SEAM-14's `ObjectSecurity` kind has no code: it is covered by the head guard (SEAM-03 HeadCondition), not by a
+policy guard key; a later SEAM-14 change that needs it takes the next code.
+
+`PolicyGuardSet` is the set of `(PolicyGuardKey, generation)` pairs a decision read: the generation is the non-zero
+`u64` value of that kind's generation as read (each kind's generation type is SEAM-14's; the pair carries the
+value). DM-CBE is the §3.16 set form, with each pair encoded as the key then the generation u64: a 4-byte count, the
+pairs sorted by their own bytes, no struct header (an embedded value). One key appears at most once, even with two
+different generations, so a set never claims two generations of one guard; a zero generation, a duplicate key, a
+duplicate or unsorted pair and more than 1,024 pairs are rejected. The digest (SEAM-14 §3.12: first 16 bytes of
+SHA-256 over these bytes) is SEAM-14's, computed in `nv-stx-auth`; `nv-stx-types` holds no cryptography.
+
 ### 3.14 Namespace-bound scoped tokens and object references
 
 [ARCH] Continuation tokens, upload IDs, lock tokens and restore handles cannot be replayed in another
@@ -1344,6 +1382,7 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | `ArtifactDigest` | 32 raw bytes; no length prefix, no struct header (§3.7b) |
 | `ProfileRef` | the profile ID as a name type (1-byte length + bytes) then `version` u16; no struct header (an embedded value, like `TypedId`) |
 | `TenantScope`, `NamespaceScope` | their IDs in declared order (16 / 32 bytes); no struct header (fixed composites of IDs) |
+| `PolicyGuardKey`, `PolicyGuardSet` | the enum and set forms below, with the variant codes and rules of §3.13b; no struct header (0.7) |
 | `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
 | set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject; a count that the remaining bytes cannot hold ⇒ reject before any allocation |
@@ -1468,6 +1507,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | `platform` | `PlatformResourceKind`, `Selector`, `ResourceId`, `OwnerId`, `DelegationId`, `ResourceOwnerRef`, `SyncState`, `EvidenceProvenance`, `ClockQualityObservation` (semantics SEAM-26; home per SEAM-01 OD-WS-20 (b)) (§3.7a) |
 | `artifact` | `ArtifactDigest` (semantics SEAM-19 §3.14; home recorded in SEAM-01 §3.4; re-exported by `nv-stx-package`) (§3.7b) |
 | `generation` | `Generation<K>` and all aliases, `LockTokenKeyGeneration`, `FencingCounter`, `LockSessionId`, `WriterFenceRef`, `GenerationPins` (§3.8) |
+| `guard` | `PolicyGuardKey`, `PolicyGuardSet` (semantics SEAM-14 §3.12; re-exported by `nv-stx-auth::guard`; SEAM-03 OD-MD-25 (a)) (§3.13b) |
 | `profile` | `NamespaceSecurityProfile`, `BucketEncryptionProfile`, `BucketTransformConfig`, profile and capability registries (§3.9-§3.12) |
 | `repr` | `ReprTag`, `RecordRepresentation`, registry (§3.11) |
 | `context` | `RequestContext`, `ContextClaim`, `ExtensionContext`, `CapabilityBinding`, `EndpointBinding` (§3.13) |
@@ -2024,3 +2064,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.4 | 1 November 2026 | WP-M0-07 DM slice 3b (lane nv-stx; slice 3a, the generated ID registry, implemented 0.3 as written). Three [PROPOSED] details filled and one registry row: §3.9 `HardwareClass` syntax, a name type `[a-z0-9][a-z0-9._-]{0,62}` that admits qualified SKU/BSP/vendor-pin class names (values stay SEAM-11/SEAM-26 qualification's; SEAM-13 and SEAM-26 owners notified); §3.7 `ClaimClass` text form `hardware_measured`/`administrator_authorized`/`runtime_observed`, the spelling SEAM-18, SEAM-17 and SEAM-10 already use (SEAM-10 0.2 S23); §3.16a records SEAM-15's `0x1502` `KeyTransportReport v1` (assigned by SEAM-15 0.3 under owner-assigns); §6 names `schemas/errors/dm.v1.toml` (domain 0x02) as the registration of its codes and `From<DomainError>` as an exhaustive mapping. No existing code, kind or encoding changed |
 | 0.5 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-DM-05 (c) closed together with SEAM-11 OD-TOP-24 (c) (SEAM-11 0.2); OD-DM-20 (a) closed, enforced by `id-kinds.v1.json`, `dm-registry` and CT-DM-26. OD-DM-08 stays open: its default leaves the key custody for console-scoped tokens (`authority_scope` 3), and for node-scoped tokens before a cluster ring exists, to settle with SEAM-13, SEAM-17 and SEAM-23, and no neighbour row carries that remainder. Each row keeps its default text as the record. No type, code or encoding changed |
 | 0.6 | 1 November 2026 | XO ruling on OD-DM-08 (lane nv-stx; WP-M0-07 Gate A): the custody 0.5 left open (console-scoped tokens, and node-scoped tokens on a node with no cluster ring yet) is split out as SEAM-13 OD-ID-25 (SEAM-13 0.4), owned with SEAM-17 and SEAM-23 and decided at Gate B, and OD-DM-08 closes at (d). §3.14 points to OD-ID-25. With OD-DM-05, -17 and -20, every SEAM-02 Gate A decision is now closed. No type, code or encoding changed |
+| 0.7 | 1 November 2026 | Policy guard keys (lane nv-stx, WP-M0-07; the XO's order; SEAM-03 OD-MD-25 closed (a) with nv-stx5, the SEAM-03 owner lane, on #220). New §3.13b [PROPOSED]: `PolicyGuardKey` (variant codes `0x0001`-`0x000A`, one per SEAM-14 §3.12 kind except `ObjectSecurity`, which the head guard covers; the namespace is the transaction's) and `PolicyGuardSet` (sorted `(key, generation)` pairs, one generation per key, non-zero generations, at most 1,024 pairs), declared in `nv-stx-types` module `guard` with their DM-CBE form; §3.16 encoding row; §3.18 `guard` module. SEAM-14 keeps kinds, semantics, stripe function and digest; `nv-stx-auth::guard` re-exports (SEAM-14 0.4); SEAM-03 0.4 records the closure. Also implements §3.3 `FolderPrefix` (0-1,024 bytes of UTF-8, raw bytes, redacted `Debug`, no `Display`), which `Folder` carries. No existing type, code or encoding changed |

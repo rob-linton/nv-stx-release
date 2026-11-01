@@ -1544,6 +1544,9 @@ dependencies = [
 [[package]]
 name = "nv-stx-auth"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-authn-reference"
