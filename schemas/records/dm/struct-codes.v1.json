@@ -1,6 +1,6 @@
 {
   "x-nv-stx-seam": "SEAM-02",
-  "x-nv-stx-seam-version": "0.5",
+  "x-nv-stx-seam-version": "0.6",
   "description": "DM-CBE struct-code registry (SEAM-02 §3.16a). High byte: the owning seam's number written as hex digits; low byte assigned by that seam, append-only, 0x00 reserved; 0x0000 invalid. Each entry is a code or an inclusive range in one seam's block. The owning seam lists its codes in its own document and adds them here in the same change. nv-stx-types canon tests check every entry against the rules and for overlap (CT-DM-26 unit half).",
   "codes": [
     { "from": "0x0201", "to": "0x02FF", "owner_seam": 2, "struct": "DM structs (profile records, ContextClaim, lifecycle record, WriterFenceRef, CapabilityBinding, §3.7a ResourceOwnerRef, ResourceId, ClockQualityObservation, EvidenceProvenance); individual codes assigned at the M0 freeze", "status": "reserved" },
