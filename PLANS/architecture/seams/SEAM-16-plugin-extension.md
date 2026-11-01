@@ -223,6 +223,52 @@ Processing profiles for bucket plugins [ARCH] (MVP §20 L1517-L1522; MVP §18 L1
 | `native-mapped` | fixed range-limited mapping from a `RegisteredBufferLease` | `map_window` (SEAM-09) | M2 [ARCH] (MVP §21 L1572; COV §5 L135) | Qualified profile only [ARCH] (MVP §20 L1521) |
 | `remote` | large payloads through negotiated cuObject/NIXL/native helper | SEAM-09 | M2 [ARCH] (MVP §21 L1572; COV §5 L135) | Exact endpoint/namespace/range/transport admission [ARCH] (MVP §20 L1522) |
 
+#### 3.2.1 Scoped-provider trust model: privilege tiers
+
+The tiers below view the classes and hosting modes above by privilege. They add no rule: each row restates an
+architecture statement or an invariant of this seam, cited in its last column (WP-M0-15 task 3; reviewed at
+WP-M0-23). `link-mode` is SEAM-01 §3.6's value for the provider crate.
+
+| Tier | Who | Hosting (§3.2) | Address space | Admitted by | `link-mode` | Reaches | Never reaches | Failure blast radius | Source |
+|---|---|---|---|---|---|---|---|---|---|
+| T0 kernel | nv-stx-storage, nv-stx-lb and nv-stx-kms core | - | its service | release build and node admission (SEAM-13) | - | Authority, scoped capabilities, publication, guards, fencing, buffers | - | its service | [ARCH] (MVP §1 L12; MVP §20 L1432-L1440) |
+| T1 static trusted provider | foundation providers linked into a data service (CP-013..CP-019, CP-021; CP-022 in nv-stx-kms only) | `StaticLinked` | the data service (or nv-stx-kms) | signed system profile; matching-build release | `static` | Direct typed calls, broker-owned buffers, its admitted service identity | Tenant choice of hosting; per-chunk RPC (INV-EXT-41) | its service; fail-stop makes the affected operations unavailable | [ARCH] (MVP §20 L1446, L1448; MKT §3 L80) |
+| T2 C-ABI trusted provider | optional data-path providers CP-009..CP-012 | `CAbiModule` | the data service | signed system profile; provider C ABI v1; the digest re-hashed on the fd before `dlopen` | `cdylib` | As T1, through `nvstx_provider_api_v1_t`; buffers borrowed between `submit_batch` and completion | Rust trait objects across builds, unwinding across the ABI, `dlclose` | As T1. A panic returns `NVSTX_E_PANIC`, the provider is fail-stopped, and borrowed buffers stay pinned until completion or fence | [ARCH] (MVP §4 L292, L304; MVP §20 L1448); membership [PROPOSED] (OD-EXT-03 (b), D20) |
+| T3 provider process | CP-023, CP-005, CP-006, CP-020, authentication providers, NVIDIA integration adapters | `ProviderProcess` | its own unit and account (SEAM-19) | signed system or namespace profile through the management API | `process` | `nvpv/1` with its host; other services only with its own admitted service identity and their existing APIs | TiKV credentials, root keys, management-host credentials, a TCP listener for `nvpv/1` | its unit; host login and package management are unaffected | [ARCH] (CPD §1 L45, L53; MVP §6 L387; ADMIN §1.1 L44); the product-service default [PROPOSED] (table above) |
+| T4 sandboxed worker | bucket plugins (CP-001..CP-004, CP-007, CP-008, tenant packages); configuration-callback preview workers (§3.22) | `SandboxedWorker` (`RemoteWorker` M2+) | a confined process serving one `(binding, generation)` (INV-EXT-29) | tenant installation, then owner activation (§3.7) | none: a package, never linked | `nvwk/1` host calls on its allowlist; session handles (§3.14) | Paths, TiKV sessions, keys, devices, shell, network interfaces, other namespaces (INV-EXT-31, INV-EXT-28) | that worker; required gates fail closed (INV-EXT-18, §3.10.4) | [ARCH] (MVP §4 L302, L312; MKT §5 L186; MKT §14 L675) |
+
+The rules that join the tiers:
+- A package never moves up a tier by declaring itself fast, nor through installation or configuration (the [ARCH]
+  rules of §3.2 above: MVP §20 L1448; CPD §6 L257).
+- No provider of any tier is hosted in the management host (§3.2 above: CPD intro L31; MKT §5 L184).
+- **The scoped-provider rule.** "Trusted" (T1-T3) means the code's integrity has been admitted. It never means a
+  wider data scope.
+  - Every call into a provider carries its scoped context, for example `TransformContext { scope: NamespaceScope,
+    security_domain, .. }` (§3.20).
+  - The kernel rechecks reuse, protection, retention and fencing on whatever a provider proposes [ARCH] (MVP §10
+    L633; INV-EXT-26).
+
+#### 3.2.2 What a bucket binding can and cannot grant
+
+A binding only selects and narrows. The effective rights are the intersection of the manifest, platform, tenant
+ceiling, namespace policy, binding and hook mask [ARCH] (INV-EXT-14; MKT §4 L155; MKT §9 L493). §3.14 defines that
+algebra and §3.10.4 the failure policies; this table only lists their consequences for a binding, with the invariant
+and its conformance tests.
+
+| A bucket binding can | A bucket binding can never | Invariant (CTs) |
+|---|---|---|
+| Activate a tenant-installed, pinned release on this one bucket (owner or delegate) | Activate any other bucket, or let distribution or S3 bucket configuration activate one | INV-EXT-04, INV-EXT-73 (CT-EXT-10, CT-EXT-76) |
+| Choose which of the package's declared hooks run, and their order within the bundle rules (§3.10) | Subscribe a hook the package does not declare [ARCH] (MKT §6 L218) | §3.9 rule (CT-EXT-11 covers bundles; no CT yet refuses an undeclared hook: a gap for the WP-M0-23 review) |
+| Set configuration within the release's descriptor (§3.22) | Set a key outside the descriptor (`additionalProperties: false`) | INV-EXT-45 (CT-EXT-50) |
+| Mark a gate required or optional within the package's declared `failure_modes` | Make a required gate fail open or `skip-on-timeout` | INV-EXT-18 (CT-EXT-23) |
+| Narrow capabilities, resources and egress below the tenant ceiling | Add a capability, raise a resource ceiling, or add a destination outside the tenant-approved egress grants | INV-EXT-14 (CT-EXT-16) |
+| Name derived-output destinations it holds SEAM-14 destination grants for | Write outside those grants, or into another namespace | INV-EXT-28 (CT-EXT-33) |
+| Select the bucket's optional transforms from the namespace's admitted providers, or explicit `none` | Change a provider's class, hosting mode or `link-mode`; admit a provider; select a digest outside the namespace or service-role provider profile [ARCH] (MKT §9 L418) | INV-EXT-42 (CT-EXT-47) |
+| - | Grant `native.map-window`, `transfer.remote` or any qualified native or remote profile; these come from system qualification only [ARCH] (MKT §14 L675) | INV-EXT-14 (CT-EXT-16) |
+| - | Give a worker keys, TiKV access, paths, devices or a listener | INV-EXT-31, INV-EXT-50 (CT-EXT-36, CT-EXT-54) |
+| - | Switch off required backup, audit, authorization or retention | INV-EXT-53 (CT-EXT-57) |
+| - | Turn `Continue` into an allow, or enable unsigned code (that comes only from the card-local `development_epoch`) | INV-EXT-16, INV-EXT-06 (CT-EXT-18, CT-EXT-04, CT-EXT-58) |
+
 ### 3.3 Identities, generations and kind codes
 
 ID kinds registered in the EXT range 0x0040-0x005F that SEAM-02 §3.2 allocates to this seam [PROPOSED].
@@ -3127,3 +3173,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.3 | 1 November 2026 | New §12.1 holds the M0 resolution proposals that lane nv-stx6 drafted for nv-stx's review. Table 12.1.1 covers the ten rows WP-M0-18 closes: P-01 to P-10, each with a proposed resolution, its reason, evidence and readiness; 01, 02, 18 and 28 stay open until Gate B2. Table 12.1.2 covers the other eight open M0 rows, naming who decides and what is missing (card, operator or another seam owner). Editorial only: no OD changes state, and no contract text changes. So the version, `SEAM_VERSION`, the catalogue and the OD counts in the registry and the schedule are unchanged. The rows of §12.1 start with `P-NN` or `S-NN`, never with an OD ID, so neither the router recount nor `cargo xtask check-seams --od-report` counts them |
 | 0.3 | 1 November 2026 | New §12.2: the SEAM-16 half of the drafted OD-EXT-05 resolution (D-9). The route is a systemd worker-template instance `nvstx-worker@<uid>.service` (the slot's uid in decimal), storage holding no capabilities, and a polkit rule for start, stop and kill only (R-01 to R-05). It adds a control-by-control mapping (R-10 to R-17), a per-slot broker socket with `SO_PEERCRED` and cgroup checks and the executable and package fds passed by `SCM_RIGHTS` to a trusted launcher (R-20 to R-23), the open questions Q1-Q6 (R-30 to R-35) and the card test plan T-01 to T-05. The OD-EXT-05 recommended-default cell and §12.1 S-02 point to it. **Proposed, not in force:** OD-EXT-05 stays open until card evidence, and §3.21 and §3.12.1 are unchanged. The SEAM-19 half (OD-DEP-06) is lane nv-stx4's. This draft is aligned with SEAM-19's 0.6 draft:<br>- the instance is the slot uid;<br>- the instance is refused three ways (the storage validator, the polkit pattern and the launcher's first-action self-check);<br>- the socket is `/run/nv-stx/workers/<uid>.sock`, with the peer check as the boundary;<br>- the open memlock exception is R-34;<br>- the transient-unit deny is R-35/T-02;<br>- the T rows map to SEAM-19's draft CT-DEP-65/66/68.<br>Version, `SEAM_VERSION` and the catalogue are unchanged; the registry changes only its own §9 OD-EXT-05 row (INV-WS-47) |
 | 0.3 | 1 November 2026 | §12.2 citations resolved after SEAM-19 0.6 (#129) merged: the "draft" CT-DEP-65/66/68 citations now name the merged rows, T-04 maps to CT-DEP-67 (INV-DEP-55), and R-34 records lane nv-stx4's proposed default for the native-worker memlock exception (a per-binding drop-in, settled when the case arrives). Editorial: OD-EXT-05 stays open; version, `SEAM_VERSION`, the catalogue and the registry are unchanged |
+| 0.3 | 1 November 2026 | WP-M0-15 task 3, the scoped-provider trust model, written for the WP-M0-23 review. New §3.2.1 gives privilege tiers T0-T4 (kernel, static provider, C-ABI provider, provider process, sandboxed worker): hosting, `link-mode` (SEAM-01 §3.6), admission, what each reaches and never reaches, and the failure blast radius. It also states the scoped-provider rule: trust admits integrity, never a wider data scope, and the kernel rechecks proposals (INV-EXT-26). New §3.2.2 lists what a bucket binding can and can never grant, each row with its invariant and conformance tests. No new rule: every row restates an [ARCH] statement or an existing invariant of this seam, cited in place. The [PROPOSED] cells are T2 membership (OD-EXT-03 (b), D20) and the product-service default hosting. One gap is recorded for the review: no CT yet refuses an undeclared hook (§3.2.2). No ID added, renumbered or retired. Version, `SEAM_VERSION`, the catalogue and the registry are unchanged (the precedent of the rows above). The PR asks the XO whether a 0.4 bump is wanted instead |
