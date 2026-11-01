@@ -5,3 +5,22 @@
 #![forbid(unsafe_code)]
 
 fn main() {}
+
+/// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or
+/// vendor library, locks no memory and holds no device context. CP-015 is never activated here, so its being linked
+/// must change nothing. The test binary links this crate's graph with the same features.
+#[cfg(all(test, target_os = "linux"))]
+mod ct_ffi_11 {
+    use nv_stx_testkit::native_absence::observe_self;
+
+    #[test]
+    fn ct_ffi_11_idle_lb_loads_no_native_code() {
+        super::main();
+        let o = observe_self().unwrap();
+        assert!(
+            o.harness_healthy(),
+            "harness: NO DATA, /proc/self unreadable: {o:?}"
+        );
+        assert!(o.is_clean(), "idle lb holds native state: {o:?}");
+    }
+}

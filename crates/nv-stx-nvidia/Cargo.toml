@@ -18,6 +18,7 @@ serde_json        = { workspace = true }
 
 [dev-dependencies]
 loom              = { workspace = true }   # loom models of the lifecycle (part B3b, plan R9); dev-dependency only
+nv-stx-testkit    = { workspace = true }   # D35 CT-FFI-11 positive control (tests/ct_ffi_11_positive_control.rs)
 
 [lints]
 workspace = true

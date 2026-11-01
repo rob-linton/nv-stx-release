@@ -48,6 +48,10 @@ nv-stx-cp-017-gc = { workspace = true, optional = true }
 nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 
+# D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
+[dev-dependencies]
+nv-stx-testkit = { workspace = true }
+
 [lints]
 workspace = true
 
