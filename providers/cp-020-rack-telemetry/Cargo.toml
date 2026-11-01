@@ -65,6 +65,13 @@ name = "rack_publisher_proto"
 required-features = ["quic"]
 
 [[example]]
+# WP-M0-14 task 1 P-13 browser WebTransport API qualification (workstation loopback only; browser behaviour only,
+# never card evidence). Its unit tests (`ct_tel_37_*`) run with `cargo test --features quic --example browser_wt_probe`.
+name = "browser_wt_probe"
+required-features = ["quic"]
+test = true
+
+[[example]]
 # WP-M0-14 task 2a reliable 1 Hz baseline prototype (P-23: NVTC -> baseline -> snapshot + SSE; card loopback). Its
 # unit tests (`ct_tel_35_*`) run with `cargo test --features baseline --example baseline_proto`.
 name = "baseline_proto"
