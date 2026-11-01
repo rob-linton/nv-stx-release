@@ -12,6 +12,7 @@
 
 #[cfg(feature = "dev")]
 pub mod dev;
+pub mod upgrade;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-17-management-api.md`).
 pub const SEAM_VERSION: &str = "0.7";
