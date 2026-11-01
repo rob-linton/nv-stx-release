@@ -290,6 +290,145 @@ def dump(p, obj):
         f.write("\n")
 
 
+MUTATIONS = os.path.join(FIXTURES, "mutations.v1.json")
+
+
+def resolve(s, root):
+    while isinstance(s, dict) and "$ref" in s:
+        s = root["$defs"][s["$ref"][len("#/$defs/"):]]
+    return s
+
+
+def child_schema(s, root, key):
+    s = resolve(s, root)
+    if isinstance(key, int):
+        return resolve(s.get("items", {}), root)
+    if key in s.get("properties", {}):
+        return resolve(s["properties"][key], root)
+    ap = s.get("additionalProperties")
+    return resolve(ap, root) if isinstance(ap, dict) else {}
+
+
+def ptr(tokens):
+    return "".join("/" + str(t).replace("~", "~0").replace("/", "~1") for t in tokens)
+
+
+def candidates(s, cur):
+    """Boundary values for one node, from its schema keywords. Never an integral float (JSON Schema reads 1.0 as an
+    integer, I-JSON refuses floats) and never a string ending in LF (Python `re`'s `$` matches before a final LF,
+    ECMA-262's does not)."""
+    out = []
+    if "enum" in s or "const" in s:
+        out += ["zz-not-listed", 7]
+    t = s.get("type")
+    if t == "string" or (t is None and isinstance(cur, str)):
+        mx, mn = s.get("maxLength"), s.get("minLength", 0)
+        out += ["", "a", "A", "a b", "-a", ".a", "a.", "a:b", "a::b", "1", "9", "0", "é", "a/b", "_a", "a_b",
+                "nv-stx.x.v1", "nv-stx.v1", "nv-stx.a.b.v0", "nv-stx.a.v10000", "v1", "a" * 63, "a" * 64,
+                "a" * 65, "0" * 64, "A" * 64, "0" * 63, 5, True]
+        pattern = s.get("pattern", "")
+        if mx == 128 or "{0,127}" in pattern or "{1,128}" in pattern:
+            out += ["a" * 128, "a" * 129]
+        if isinstance(cur, str) and cur:
+            out += [cur.upper(), cur + "-", cur + "!", cur[:-1], cur + cur[-1]]
+        if mx is not None and mx > 129:
+            out += ["a" * mx, "a" * (mx + 1)]
+        if mn:
+            out += ["a" * (mn - 1)]
+    elif t == "integer" or (t is None and isinstance(cur, int) and not isinstance(cur, bool)):
+        lo, hi = s.get("minimum"), s.get("maximum")
+        out += [0, 1, -1, 2 ** 53 - 1, 2 ** 53, 0.5, "1", False]
+        for b in (lo, hi):
+            if b is not None:
+                out += [b - 1, b, b + 1]
+    elif t == "boolean" or isinstance(cur, bool):
+        out += ["true", 1, 0]
+    elif t == "array" or isinstance(cur, list):
+        mx, mn = s.get("maxItems"), s.get("minItems", 0)
+        out += [{}, "x", []]
+        if cur:
+            out += [cur + [cur[0]], cur[:1]]
+            if mx is not None and mx <= 64:
+                out += [(cur * (mx // len(cur) + 2))[: mx + 1], (cur * (mx // len(cur) + 2))[:mx]]
+        if mn:
+            out += [cur[: mn - 1]]
+    elif t == "object" or isinstance(cur, dict):
+        out += [[], "x"]
+    return out
+
+
+def mutations_of(base_name, target, inst, schema, root):
+    """(pointer, op, value) patches over every node of `inst`. `extensions[*].value` is any JSON except null."""
+    out = []
+
+    def walk(node, s, tokens, in_any):
+        s = resolve(s, root)
+        p = ptr(tokens)
+        if tokens and not in_any:
+            for v in candidates(s, node):
+                out.append((p, "set", v))
+            out.append((p, "set", None))
+        if isinstance(node, dict):
+            out.append((ptr(tokens + ["zz_unknown"]), "set", 1))
+            for k, v in node.items():
+                if not in_any:
+                    out.append((ptr(tokens + [k]), "remove", None))
+                any_here = in_any or (tokens[-2:-1] == ["extensions"] and k == "value")
+                walk(v, child_schema(s, root, k), tokens + [k], any_here)
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, child_schema(s, root, i), tokens + [i], in_any)
+
+    walk(inst, schema, [], False)
+    seen, uniq = set(), []
+    for p, op, v in out:
+        key = (p, op, json.dumps(v, sort_keys=True))
+        if key not in seen:
+            seen.add(key)
+            uniq.append({"base": base_name, "target": target, "pointer": p, "op": op, "value": v})
+    return uniq
+
+
+def apply_patch(inst, pointer, op, value):
+    toks = [t.replace("~1", "/").replace("~0", "~") for t in pointer.split("/")[1:]]
+    doc = json.loads(json.dumps(inst))
+    if not toks:
+        return value
+    parent = doc
+    for t in toks[:-1]:
+        parent = parent[int(t)] if isinstance(parent, list) else parent[t]
+    last = toks[-1]
+    if isinstance(parent, list):
+        if op == "remove":
+            del parent[int(last)]
+        else:
+            parent[int(last)] = value
+    elif op == "remove":
+        del parent[last]
+    else:
+        parent[last] = value
+    return doc
+
+
+def build_mutations(schema):
+    ext_v, priv_v = validators(schema)
+    entries = []
+    for name, fn in VALID.items():
+        m = fn()
+        for target, s in (("extension", schema), ("privileges", schema["$defs"]["privileges"])):
+            for e in mutations_of(name, target, m[target], s, schema):
+                inst = apply_patch(m[target], e["pointer"], e["op"], e["value"])
+                v = ext_v if target == "extension" else priv_v
+                e["valid"] = v.is_valid(inst)
+                entries.append(e)
+    return entries
+
+
+def validators(schema):
+    priv_schema = dict(schema["$defs"]["privileges"], **{"$defs": schema["$defs"]})
+    return jsonschema.Draft202012Validator(schema), jsonschema.Draft202012Validator(priv_schema)
+
+
 def generate():
     for name, fn in VALID.items():
         dump(os.path.join(FIXTURES, "valid", f"{name}.json"), fn())
@@ -297,6 +436,22 @@ def generate():
         dump(os.path.join(FIXTURES, "invalid", f"{name}.json"), fn())
         dump(os.path.join(FIXTURES, "invalid", f"{name}.expect.json"),
              {"target": target, "instance_path": path, "keyword": kw})
+    with open(MUTATIONS, "w", encoding="utf-8") as f:
+        json.dump({"schema": "nv-stx.ext.manifest-mutations.v1", "entries": build_mutations(load(SCHEMA))}, f,
+                  ensure_ascii=False, separators=(",", ":"))
+        f.write("\n")
+
+
+def check_mutations(schema):
+    """Every committed corpus entry is re-derived and its verdict re-decided by jsonschema."""
+    corpus = load(MUTATIONS)
+    want = build_mutations(schema)
+    if corpus.get("schema") != "nv-stx.ext.manifest-mutations.v1" or corpus.get("entries") != want:
+        raise Fail("mutations.v1.json differs from the reference corpus or its jsonschema verdicts (run generate)")
+    n_valid = sum(e["valid"] for e in want)
+    if len(want) < 300 or n_valid == 0 or n_valid == len(want):
+        raise Fail(f"NO DATA: corpus of {len(want)} entries with {n_valid} valid")
+    return len(want), n_valid
 
 
 def keywords(node, out):
@@ -396,6 +551,8 @@ def main(argv):
         nv, ni = check_fixtures(load(SCHEMA), nvx())
         print(f"CT-EXT-82: {nv} valid and {ni} invalid fixtures agree with jsonschema {importlib.metadata.version('jsonschema')}, "
               f"the nvx.py subset validator and nvx.py V10/V12")
+        nm, nmv = check_mutations(load(SCHEMA))
+        print(f"CT-EXT-82: mutation corpus of {nm} entries ({nmv} valid) re-decided by jsonschema")
     except Fail as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1
