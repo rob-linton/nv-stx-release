@@ -199,8 +199,9 @@ pub fn record_kind(example: bool) -> Option<ArtifactKind> {
 
 /// Builds one artifact into `out` (which the caller created empty): binary, `.build-id` debug file, SBOM,
 /// unsafe/FFI inventory and, last, `build-record.v1.json`. `Ok(false)` means a gate or the compiler failed after
-/// reporting; the caller removes `out`.
-#[allow(clippy::print_stdout)] // CLI report
+/// reporting; the caller removes `out`. Progress goes to stderr: a caller's stdout stays its own (`nv-stx-plugin`
+/// prints one JSON summary there).
+#[allow(clippy::print_stderr)] // progress report
 pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool> {
     let root = spec.root.as_path();
     let artifact = spec.artifact.as_str();
@@ -350,7 +351,7 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
         b.args(["--features", &spec.features.join(",")]);
     }
     if !b.status().context("running cargo build")?.success() {
-        println!("dist: cargo build failed");
+        eprintln!("dist: cargo build failed");
         return Ok(false);
     }
     let built = built_path(
@@ -509,7 +510,7 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
     let tmp = out.join("build-record.v1.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&record)?)?;
     std::fs::rename(&tmp, out.join("build-record.v1.json"))?;
-    println!("dist: wrote {}", out.join("build-record.v1.json").display());
+    eprintln!("dist: wrote {}", out.join("build-record.v1.json").display());
     Ok(true)
 }
 

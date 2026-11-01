@@ -1,0 +1,949 @@
+//! `pack --dir <project> --target <triple> --build-only` (WP-D1-06 task 4 slice 2b): builds one plugin project
+//! through the one build pipeline, `nv_stx_build::pipeline::build` (SEAM-01 0.15, INV-WS-56), with the plugin's own
+//! [`Gates`], and writes the binary, the `.build-id` debug file, the SBOM, the unsafe/FFI inventory and a
+//! `build-record.v1` into `<project>/target/dist/<target>/<name>/`. It writes no `.nvx` (the package is slice 3).
+//!
+//! Owner rulings applied (2 November 2026; WP-D1-06 task 4 scoping, #275): Q3 (SEAM-01/19) a project without a git
+//! commit, or with uncommitted or untracked files, is refused (provenance is never invented); Q4 (SEAM-16)
+//! `nv-stx-plugin.toml` is authoritative for name and version, and a different `Cargo.toml` is refused; Q6
+//! (SEAM-01, D35) `--target` is required, and only `aarch64-unknown-linux-gnu` is accepted until #269 lands.
+
+use crate::failure::Failure;
+use nv_stx_build::graph::{Node, forbidden_feature, rustc_matches_pin};
+use nv_stx_build::pipeline::{BuildSpec, Check, Gates, build};
+use nv_stx_errors::ErrorKind;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The one target a plugin build accepts until the step-9 verifiers accept x86_64 (#269, SEAM-19 §3.28.2).
+pub(crate) const PLUGIN_TARGET: &str = "aarch64-unknown-linux-gnu";
+
+/// The first-party crates a plugin's resolved graph may contain besides the project itself (SEAM-01 INV-WS-17,
+/// SEAM-16 INV-EXT-58).
+const SDK_CRATES: [&str; 3] = [
+    "nv-stx-plugin-sdk",
+    "nv-stx-plugin-sdk-rt",
+    "nv-stx-plugin-sdk-macros",
+];
+
+/// The gates a plugin build runs, in the record's `checks` (SEAM-01 INV-WS-56: exactly these, never more or fewer).
+/// `cargo-deny` is not among them: a plugin project carries no dependency policy yet (plan §6), so the record never
+/// claims it.
+const DECLARED: [&str; 6] = [
+    "forbid-unsafe",
+    "sdk-only",
+    "release-feature-audit",
+    "toolchain-pin",
+    "elf",
+    "unsafe-inventory",
+];
+
+/// Parsed `pack --dir … --build-only`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BuildArgs {
+    pub(crate) dir: PathBuf,
+    pub(crate) target: String,
+    pub(crate) builder_kind: String,
+    pub(crate) builder_image: String,
+    pub(crate) allow_cargo_offline: bool,
+    pub(crate) jobs: Option<String>,
+}
+
+/// Parses the `pack --dir` form. `--build-only` is required until slice 3 adds the package itself.
+pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
+    let (mut dir, mut target, mut kind, mut image, mut jobs) = (None, None, None, None, None);
+    let (mut build_only, mut offline) = (false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |slot: &mut Option<String>| -> Result<(), String> {
+            let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+            if slot.replace(v.clone()).is_some() {
+                return Err(format!("{a} given twice"));
+            }
+            Ok(())
+        };
+        match a.as_str() {
+            "--dir" => value(&mut dir)?,
+            "--target" => value(&mut target)?,
+            "--builder-kind" => value(&mut kind)?,
+            "--builder-image" => value(&mut image)?,
+            "-j" => value(&mut jobs)?,
+            "--build-only" => build_only = true,
+            "--allow-cargo-offline" => offline = true,
+            other => return Err(format!("unknown pack --dir argument {other:?}")),
+        }
+    }
+    if !build_only {
+        return Err(
+            "pack --dir needs --build-only: the plugin package itself (manifest, payload, .nvx) arrives with \
+             WP-D1-06 task 4 slice 3"
+                .to_owned(),
+        );
+    }
+    Ok(BuildArgs {
+        dir: PathBuf::from(dir.ok_or("pack --dir needs a project directory")?),
+        // Q6 (SEAM-01, D35): no default target
+        target: target.ok_or("pack --dir needs --target (no default; SEAM-01 §3.22)")?,
+        // one of the record's builder kinds (SEAM-01 §3.16): the target is aarch64 (Q6), so an aarch64 host builds
+        // natively and an x86_64 host cross-builds
+        builder_kind: kind.unwrap_or_else(|| {
+            if cfg!(target_arch = "aarch64") {
+                "native-aarch64"
+            } else {
+                "x86_64-cross"
+            }
+            .to_owned()
+        }),
+        builder_image: image.unwrap_or_else(|| "unknown".to_owned()),
+        allow_cargo_offline: offline,
+        jobs,
+    })
+}
+
+/// Q6: only aarch64 until both step-9 verifiers accept x86_64 (#269).
+pub(crate) fn check_target(target: &str) -> Result<(), Failure> {
+    if target == PLUGIN_TARGET {
+        return Ok(());
+    }
+    Err(Failure::new(
+        ErrorKind::UnsupportedFeature,
+        format!(
+            "--target {target}: a plugin builds only for {PLUGIN_TARGET} until the step-9 verifiers accept \
+             x86_64 (#269, SEAM-19 §3.28.2)"
+        ),
+    ))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Q3 (SEAM-01/19): the 40-hex revision must describe the bytes that are built, so the project is a git repository
+/// with a commit and nothing uncommitted or untracked (an untracked `src/x.rs` reached by a tracked `mod x;` would
+/// be compiled without being described). Returns HEAD.
+pub(crate) fn check_git(dir: &Path) -> Result<String, Failure> {
+    let fix = "run `git init`, then `git add -A` and `git commit` in the project (nv-stx-plugin new does both)";
+    if git(dir, &["rev-parse", "--is-inside-work-tree"]).is_none() {
+        return Err(Failure::invalid(format!(
+            "{} is not a git repository; {fix}",
+            dir.display()
+        )));
+    }
+    let head = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map(|s| s.trim().to_owned())
+        .filter(|h| h.len() == 40 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| Failure::invalid(format!("{} has no commit; {fix}", dir.display())))?;
+    let status = git(dir, &["status", "--porcelain", "--untracked-files=normal"])
+        .ok_or_else(|| Failure::internal("git status failed"))?;
+    if let Some(first) = status.lines().next() {
+        return Err(Failure::invalid(format!(
+            "{} has uncommitted or untracked files (first: {first:?}); commit or stash them: the build \
+             record's source revision must describe exactly the bytes built",
+            dir.display()
+        )));
+    }
+    Ok(head)
+}
+
+fn read_toml(path: &Path) -> Result<toml::Value, Failure> {
+    let text = std::fs::read_to_string(path).map_err(|e| Failure::io(path, &e))?;
+    toml::from_str(&text).map_err(|e| Failure::invalid(format!("{}: {e}", path.display())))
+}
+
+fn package_str(v: &toml::Value, key: &str, path: &Path) -> Result<String, Failure> {
+    v.get("package")
+        .and_then(|p| p.get(key))
+        .and_then(|x| x.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::invalid(format!("{}: no [package] {key}", path.display())))
+}
+
+/// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
+pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
+    let (plugin_path, cargo_path) = (dir.join("nv-stx-plugin.toml"), dir.join("Cargo.toml"));
+    let (plugin, cargo) = (read_toml(&plugin_path)?, read_toml(&cargo_path)?);
+    let name = package_str(&plugin, "name", &plugin_path)?;
+    let version = package_str(&plugin, "version", &plugin_path)?;
+    let (cname, cversion) = (
+        package_str(&cargo, "name", &cargo_path)?,
+        package_str(&cargo, "version", &cargo_path)?,
+    );
+    if (cname.as_str(), cversion.as_str()) != (name.as_str(), version.as_str()) {
+        return Err(Failure::invalid(format!(
+            "nv-stx-plugin.toml says {name} {version} but Cargo.toml says {cname} {cversion}; \
+             nv-stx-plugin.toml is authoritative (SEAM-16 §3.4.1), so change Cargo.toml"
+        )));
+    }
+    for f in ["Cargo.lock", "rust-toolchain.toml"] {
+        let p = dir.join(f);
+        if !p.is_file() {
+            return Err(Failure::new(
+                ErrorKind::NotFound,
+                format!("{}: missing", p.display()),
+            ));
+        }
+    }
+    Ok((name, version))
+}
+
+/// The `channel` of a `rust-toolchain.toml`.
+pub(crate) fn channel(text: &str) -> Option<String> {
+    let v: toml::Value = toml::from_str(text).ok()?;
+    v.get("toolchain")?
+        .get("channel")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// SEAM-01 INV-WS-03: the crate forbids `unsafe` through `[lints.rust]` or its bin root.
+pub(crate) fn forbids_unsafe(cargo_toml: &str, main_rs: &str) -> bool {
+    lint_forbids_unsafe(cargo_toml) || root_attribute_forbids_unsafe(main_rs)
+}
+
+/// `[lints.rust] unsafe_code = "forbid"`, or its table form `unsafe_code = { level = "forbid", priority = … }`.
+pub(crate) fn lint_forbids_unsafe(cargo_toml: &str) -> bool {
+    toml::from_str::<toml::Value>(cargo_toml)
+        .ok()
+        .and_then(|v| {
+            let l = v.get("lints")?.get("rust")?.get("unsafe_code")?;
+            l.as_str()
+                .or_else(|| l.get("level").and_then(toml::Value::as_str))
+                .map(str::to_owned)
+        })
+        .is_some_and(|l| l == "forbid")
+}
+
+/// Rust source without comments and string literals (`//`, nested `/* */`, `"…"` with escapes, `r#"…"#`), so a
+/// commented-out or quoted attribute does not count (#294 review R2).
+fn strip_noncode(src: &str) -> String {
+    let b = src.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(src.len()), 0);
+    while i < b.len() {
+        match (b[i], b.get(i + 1).copied()) {
+            (b'/', Some(b'/')) => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            (b'/', Some(b'*')) => {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            (b'r', Some(b'"' | b'#')) if i == 0 || !b[i - 1].is_ascii_alphanumeric() => {
+                let mut j = i + 1;
+                while b.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if b.get(j) != Some(&b'"') {
+                    out.push('r');
+                    i += 1;
+                    continue;
+                }
+                let close: Vec<u8> = std::iter::once(b'"')
+                    .chain(std::iter::repeat_n(b'#', j - i - 1))
+                    .collect();
+                i = j + 1;
+                while i < b.len() && !b[i..].starts_with(&close) {
+                    i += 1;
+                }
+                i += close.len();
+            }
+            (b'"', _) => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            (c, _) => {
+                out.push(c as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-03: an inner `#![forbid(…)]` attribute of the crate root that lists `unsafe_code`, in code (not a
+/// comment or string).
+pub(crate) fn root_attribute_forbids_unsafe(main_rs: &str) -> bool {
+    let code: String = strip_noncode(main_rs)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    // #294 review R3: only the leading run of inner attributes is crate-level; `mod m { #![forbid(unsafe_code)] }`
+    // forbids unsafe in `m` only. Walk `#![…]` attributes from the start (brackets matched) and stop at the first
+    // item.
+    let mut rest = code.as_str();
+    while let Some(after) = rest.strip_prefix("#![") {
+        let mut depth = 1usize;
+        let Some(end) = after.char_indices().find_map(|(i, c)| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        }) else {
+            return false;
+        };
+        let attr = &after[..end];
+        if let Some(list) = attr
+            .strip_prefix("forbid(")
+            .and_then(|l| l.strip_suffix(')'))
+            && list.split(',').any(|lint| lint == "unsafe_code")
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+/// #294 review R1 and R4: classifies every source a build read (cargo's dep-info for the binary) and returns the ones
+/// nothing describes. An input is accepted when it is
+/// - inside the project and tracked by git (a gitignored `src/gen.rs` reached by `mod gen;` passes `git status` but
+///   is compiled, and the record's revision and `tree_digest` would not describe it), or the project's own `target/`
+///   output (build-script `OUT_DIR` files, generated from tracked sources);
+/// - or under one of `allowed`: CARGO_HOME's `registry/` and `git/` (pinned by `Cargo.lock`), the SDK path
+///   dependencies' directories, and the toolchain sysroot.
+///
+/// Anything else is refused: an absolute `#[path]` or `include!` from outside, and any relative path (a project
+/// `.cargo/config.toml` `build.dep-info-basedir` makes them relative, and a relative path cannot be classified).
+pub(crate) fn untracked_inputs(
+    root: &Path,
+    dep_info: &str,
+    tracked: &std::collections::BTreeSet<String>,
+    allowed: &[PathBuf],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in dep_info.lines() {
+        let Some((_, deps)) = line.split_once(": ") else {
+            continue;
+        };
+        // paths are separated by unescaped spaces; `\ ` is a space inside a path
+        let mut cur = String::new();
+        let mut paths = Vec::new();
+        let mut chars = deps.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&' ') => {
+                    cur.push(' ');
+                    chars.next();
+                }
+                ' ' => paths.push(std::mem::take(&mut cur)),
+                c => cur.push(c),
+            }
+        }
+        paths.push(cur);
+        for p in paths.into_iter().filter(|p| !p.is_empty()) {
+            let path = Path::new(&p);
+            let finding = if !path.is_absolute() {
+                Some(format!(
+                    "{p} (a relative dep-info path cannot be classified)"
+                ))
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let rel = rel.to_string_lossy().into_owned();
+                (!rel.starts_with("target/") && !tracked.contains(&rel)).then_some(rel)
+            } else if allowed.iter().any(|a| path.starts_with(a)) {
+                None
+            } else {
+                Some(format!(
+                    "{p} (outside the project, CARGO_HOME's registry and git, the SDK and the sysroot)"
+                ))
+            };
+            if let Some(f) = finding.filter(|f| !out.contains(f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// R4's allowed input directories, each in its given and its canonical form: CARGO_HOME's `registry/` and `git/`
+/// (as the pipeline passes CARGO_HOME to the build), the SDK path dependencies, and `rustc --print sysroot` run in
+/// the project (the pinned toolchain).
+fn allowed_input_dirs(root: &Path, gates: &PluginGates) -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cargo_home =
+        PathBuf::from(std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo")));
+    let mut dirs = vec![cargo_home.join("registry"), cargo_home.join("git")];
+    dirs.extend(gates.sdk_dirs.iter().cloned());
+    if let Ok(o) = Command::new("rustc")
+        .current_dir(root)
+        .args(["--print", "sysroot"])
+        .output()
+        && o.status.success()
+    {
+        dirs.push(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    }
+    let canonical: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
+    dirs.extend(canonical);
+    dirs.retain(|d| d.is_absolute() && d.components().count() > 1); // never `/` itself
+    dirs
+}
+
+/// SEAM-01 INV-WS-17, SEAM-16 INV-EXT-58: the first-party crates of the graph other than the SDK and the project.
+pub(crate) fn non_sdk_first_party(project: &str, nodes: &[Node]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| n.name != project && n.name.starts_with("nv-stx-"))
+        .filter(|n| !SDK_CRATES.contains(&n.name.as_str()))
+        .map(|n| n.name.clone())
+        .collect()
+}
+
+#[allow(clippy::print_stderr)] // the CLI's per-gate report, on stderr so stdout stays the JSON summary
+fn report(gate: &str, errors: &[String]) -> bool {
+    for e in errors {
+        eprintln!("  error: {e}");
+    }
+    eprintln!(
+        "pack: {gate}: {} ({} errors)",
+        if errors.is_empty() { "pass" } else { "FAIL" },
+        errors.len()
+    );
+    errors.is_empty()
+}
+
+/// The plugin policy for the one pipeline (SEAM-01 INV-WS-56).
+struct PluginGates {
+    root: PathBuf,
+    package: String,
+    /// `cargo metadata` packages, loaded with the graph: `(name, version) -> (path source?, links)`.
+    meta: Vec<(String, String, bool, Option<String>)>,
+    /// The forbid-unsafe gate's finding, for the inventory.
+    forbid_unsafe: bool,
+    /// The directories of the SDK path dependencies (`cargo metadata`), for the dep-info classification.
+    sdk_dirs: Vec<PathBuf>,
+}
+
+impl PluginGates {
+    fn load_meta(&mut self) -> anyhow::Result<()> {
+        let out = Command::new("cargo")
+            .current_dir(&self.root)
+            .args(["metadata", "--locked", "--format-version", "1"])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "cargo metadata failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let v: Value = serde_json::from_slice(&out.stdout)?;
+        // #294 review R4: the SDK path dependencies' directories, whose sources a build may read
+        self.sdk_dirs = v["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p.get("source").is_none_or(Value::is_null))
+            .filter(|p| {
+                p.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| SDK_CRATES.contains(&n))
+            })
+            .filter_map(|p| p.get("manifest_path").and_then(Value::as_str))
+            .filter_map(|m| Path::new(m).parent().map(Path::to_path_buf))
+            .collect();
+        self.meta = v["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_owned);
+                (
+                    s("name").unwrap_or_default(),
+                    s("version").unwrap_or_default(),
+                    p.get("source").is_none_or(Value::is_null),
+                    s("links"),
+                )
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn meta_of(&self, n: &Node) -> Option<&(String, String, bool, Option<String>)> {
+        self.meta
+            .iter()
+            .find(|(name, version, _, _)| *name == n.name && *version == n.version)
+    }
+}
+
+impl Gates for PluginGates {
+    fn before_graph(&mut self) -> anyhow::Result<Vec<Check>> {
+        let cargo = std::fs::read_to_string(self.root.join("Cargo.toml"))?;
+        let main = std::fs::read_to_string(self.root.join("src/main.rs")).unwrap_or_default();
+        let ok = forbids_unsafe(&cargo, &main);
+        self.forbid_unsafe = ok;
+        let errors = if ok {
+            vec![]
+        } else {
+            vec!["INV-WS-03: the plugin crate does not forbid unsafe code ([lints.rust] unsafe_code = \"forbid\" \
+                  or #![forbid(unsafe_code)])"
+                .to_owned()]
+        };
+        Ok(vec![(
+            "forbid-unsafe".to_owned(),
+            report("forbid-unsafe", &errors),
+        )])
+    }
+
+    fn graph(&mut self, nodes: &[Node]) -> anyhow::Result<Vec<Check>> {
+        self.load_meta()?;
+        let sdk: Vec<String> = non_sdk_first_party(&self.package, nodes)
+            .into_iter()
+            .map(|c| format!("INV-WS-17: the plugin graph contains first-party crate {c}; a plugin depends only on the public SDK"))
+            .collect();
+        let features: Vec<String> = nodes
+            .iter()
+            .flat_map(|n| {
+                n.features
+                    .iter()
+                    .filter(|f| forbidden_feature(f))
+                    .map(move |f| {
+                        format!(
+                            "INV-WS-15: {}/{f} is resolved in the artifact graph",
+                            n.name
+                        )
+                    })
+            })
+            .collect();
+        Ok(vec![
+            ("sdk-only".to_owned(), report("sdk-only", &sdk)),
+            (
+                "release-feature-audit".to_owned(),
+                report("release-feature-audit", &features),
+            ),
+        ])
+    }
+
+    fn toolchain_pin(&mut self, rustc_v: &str) -> anyhow::Result<Vec<Check>> {
+        // CT-WS-14 parity: the project's pin is the PDK's template pin, and the toolchain that builds is that pin
+        let mut errors = Vec::new();
+        let project = std::fs::read_to_string(self.root.join("rust-toolchain.toml"))?;
+        let pdk = channel(&String::from_utf8_lossy(crate::scaffold::TOOLCHAIN));
+        match (channel(&project), pdk) {
+            (Some(p), Some(want)) if p == want => {
+                if !rustc_matches_pin(rustc_v, &p) {
+                    errors.push(format!(
+                        "INV-WS-12: `rustc -V` is not the pinned {p} (CT-WS-14)"
+                    ));
+                }
+            }
+            (p, want) => errors.push(format!(
+                "INV-WS-12: the project pins {p:?}, the PDK pins {want:?} (CT-WS-14)"
+            )),
+        }
+        Ok(vec![(
+            "toolchain-pin".to_owned(),
+            report("toolchain-pin", &errors),
+        )])
+    }
+
+    fn elf(&mut self, elf_errors: Vec<String>, _raw: &[u8]) -> bool {
+        report("ELF checks", &elf_errors)
+    }
+
+    fn source_of(&self, n: &Node) -> &'static str {
+        match self.meta_of(n) {
+            Some((_, _, true, _)) => "path",
+            _ => "crates.io",
+        }
+    }
+
+    fn sbom_component(&self, _n: &Node, _c: &mut Value) {}
+
+    fn inventory(&mut self, nodes: &[Node]) -> anyhow::Result<Option<Value>> {
+        // SEAM-16 INV-EXT-10: a plugin carries no native dependency until one is declared and system-qualified
+        let native: Vec<String> = nodes
+            .iter()
+            .filter_map(|n| {
+                self.meta_of(n)
+                    .and_then(|m| m.3.clone())
+                    .map(|l| format!("{} (links {l})", n.name))
+            })
+            .collect();
+        let errors: Vec<String> = native
+            .iter()
+            .map(|c| {
+                format!(
+                    "INV-EXT-10: {c} links native code, which a plugin may not carry undeclared"
+                )
+            })
+            .collect();
+        // the plugin crate is the one first-party crate with code of its own here (the SDK is checked as itself);
+        // the forbid-unsafe gate stops a build that allows unsafe, so this lists it only if that ever changes
+        let first_party_unsafe = if self.forbid_unsafe {
+            json!([])
+        } else {
+            json!([{"crate": self.package, "policy": "unsafe-allowed"}])
+        };
+        let inventory = json!({"artifact": self.package, "first_party_unsafe": first_party_unsafe,
+                               "third_party_native": [], "third_party_vendored": []});
+        Ok(report("unsafe/FFI inventory", &errors).then_some(inventory))
+    }
+
+    fn declared(&self) -> Vec<String> {
+        DECLARED.map(str::to_owned).to_vec()
+    }
+}
+
+/// Runs `pack --dir … --build-only`; returns the summary JSON.
+pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
+    check_target(&a.target)?;
+    let root = std::fs::canonicalize(&a.dir).map_err(|e| Failure::io(&a.dir, &e))?;
+    let (name, version) = identity(&root)?;
+    let head = check_git(&root)?;
+    let spec = BuildSpec {
+        root: root.clone(),
+        package: name.clone(),
+        version,
+        artifact: name.clone(),
+        bin: None,
+        example: None,
+        target: a.target.clone(),
+        profile: "release".to_owned(),
+        features: vec![],
+        no_default_features: false,
+        jobs: a.jobs.clone(),
+        source_revision: Some(head),
+        builder_kind: a.builder_kind.clone(),
+        builder_image: a.builder_image.clone(),
+        allow_cargo_offline: a.allow_cargo_offline,
+        // Q2 (SEAM-01): a plugin runs on the node, so its record is `card`; `bluefield` is the absent profile
+        artifact_class: "card".to_owned(),
+        deployment_profile: None,
+    };
+    let out = root.join("target/dist").join(&a.target).join(&name);
+    if out.exists() {
+        std::fs::remove_dir_all(&out).map_err(|e| Failure::io(&out, &e))?;
+    }
+    std::fs::create_dir_all(&out).map_err(|e| Failure::io(&out, &e))?;
+    let mut gates = PluginGates {
+        root: root.clone(),
+        package: name.clone(),
+        meta: vec![],
+        forbid_unsafe: false,
+        sdk_dirs: vec![],
+    };
+    let built = build(&spec, &mut gates, &out);
+    match built {
+        // #294 review R1: every project source the build read is tracked by git (an ignored file passes `git status`)
+        Ok(true) => {
+            let dep_info = root
+                .join("target")
+                .join(&a.target)
+                .join("release")
+                .join(format!("{name}.d"));
+            let text = std::fs::read_to_string(&dep_info).map_err(|e| {
+                std::fs::remove_dir_all(&out).ok();
+                Failure::internal(format!(
+                    "{}: {e}; cannot prove which sources were built",
+                    dep_info.display()
+                ))
+            })?;
+            let tracked = git(&root, &["ls-files", "-z"])
+                .ok_or_else(|| Failure::internal("git ls-files failed"))?
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let untracked =
+                untracked_inputs(&root, &text, &tracked, &allowed_input_dirs(&root, &gates));
+            if let Some(first) = untracked.first() {
+                std::fs::remove_dir_all(&out).ok();
+                return Err(Failure::invalid(format!(
+                    "{first} (and {} more) was compiled but nothing describes it: a project source must be tracked \
+                     by git, and every other input must come from CARGO_HOME's registry or git checkouts, the SDK \
+                     or the toolchain sysroot; the build record's source revision must describe every source built",
+                    untracked.len() - 1
+                )));
+            }
+        }
+        Ok(false) => {
+            std::fs::remove_dir_all(&out).ok();
+            return Err(Failure::invalid(
+                "the plugin build failed a gate or did not compile; partial outputs removed",
+            ));
+        }
+        Err(e) => {
+            std::fs::remove_dir_all(&out).ok();
+            return Err(Failure::internal(format!("plugin build: {e:#}")));
+        }
+    }
+    let record_path = out.join("build-record.v1.json");
+    let record: Value = std::fs::read(&record_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| Failure::internal("the build record could not be read back"))?;
+    Ok(json!({
+        "dist": out,
+        "record": record_path,
+        "binary_sha256": record["binary"]["sha256"],
+        "build_id": record["binary"]["build_id"],
+        "checks": record["checks"],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| (*x).to_owned()).collect()
+    }
+    fn n(name: &str, feats: &[&str]) -> Node {
+        Node {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            features: feats.iter().map(|f| (*f).to_owned()).collect(),
+        }
+    }
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "harness: git {args:?}");
+    }
+    fn tmp(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("nvstx-plugin-build-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).expect("harness: temp dir");
+        d
+    }
+
+    #[test]
+    fn q6_target_is_required_and_only_aarch64() {
+        let base = ["--dir", "/p", "--build-only"];
+        assert!(parse_build(&v(&base)).unwrap_err().contains("--target"));
+        let a = parse_build(&v(&[&base[..], &["--target", PLUGIN_TARGET]].concat())).unwrap();
+        check_target(&a.target).unwrap();
+        let e = check_target("x86_64-unknown-linux-gnu").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UnsupportedFeature);
+        // --build-only is required until slice 3
+        assert!(
+            parse_build(&v(&["--dir", "/p", "--target", PLUGIN_TARGET]))
+                .unwrap_err()
+                .contains("slice 3")
+        );
+    }
+
+    #[test]
+    fn q3_git_commit_and_clean_tree_required() {
+        let d = tmp("git");
+        std::fs::write(d.join("a.txt"), "1").unwrap();
+        // DENY: not a repository
+        assert!(check_git(&d).unwrap_err().detail.contains("git init"));
+        sh(&d, &["init", "-q"]);
+        // DENY: no commit
+        assert!(check_git(&d).unwrap_err().detail.contains("no commit"));
+        sh(&d, &["add", "-A"]);
+        sh(&d, &["commit", "-q", "-m", "x"]);
+        // PRESERVE: committed and clean
+        let head = check_git(&d).unwrap();
+        assert_eq!(head.len(), 40);
+        // DENY: an untracked file counts (it could be compiled without being described)
+        std::fs::write(d.join("b.rs"), "fn x() {}").unwrap();
+        assert!(check_git(&d).unwrap_err().detail.contains("untracked"));
+        std::fs::remove_file(d.join("b.rs")).unwrap();
+        // DENY: a modified tracked file
+        std::fs::write(d.join("a.txt"), "2").unwrap();
+        assert_eq!(check_git(&d).unwrap_err().kind, ErrorKind::ValidationFailed);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn q4_plugin_toml_is_authoritative() {
+        let d = tmp("id");
+        let plugin = "[package]\nname = \"demo\"\nversion = \"0.3.1\"\n";
+        std::fs::write(d.join("nv-stx-plugin.toml"), plugin).unwrap();
+        std::fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.3.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("Cargo.lock"), "").unwrap();
+        // DENY: the toolchain file is missing
+        assert_eq!(identity(&d).unwrap_err().kind, ErrorKind::NotFound);
+        std::fs::write(d.join("rust-toolchain.toml"), "").unwrap();
+        // PRESERVE
+        assert_eq!(
+            identity(&d).unwrap(),
+            ("demo".to_owned(), "0.3.1".to_owned())
+        );
+        // DENY: a Cargo.toml version that differs
+        std::fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.3.2\"\n",
+        )
+        .unwrap();
+        let e = identity(&d).unwrap_err();
+        assert!(e.detail.contains("authoritative"), "{e}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn sdk_only_and_forbidden_features() {
+        let sdk = [
+            n("demo", &[]),
+            n("nv-stx-plugin-sdk", &[]),
+            n("serde", &["derive"]),
+        ];
+        assert!(non_sdk_first_party("demo", &sdk).is_empty());
+        let bad = [n("demo", &[]), n("nv-stx-kernel", &[])];
+        assert_eq!(
+            non_sdk_first_party("demo", &bad),
+            vec!["nv-stx-kernel".to_owned()]
+        );
+        assert!(forbidden_feature("insecure-x") && !forbidden_feature("derive"));
+    }
+
+    #[test]
+    fn forbid_unsafe_ignores_comments_and_strings() {
+        // #294 review R2. PRESERVE: the real attribute, also in a list and with spacing; the lint's table form
+        assert!(root_attribute_forbids_unsafe(
+            "//! doc\n#![forbid(unsafe_code)]\nfn main() {}"
+        ));
+        assert!(root_attribute_forbids_unsafe(
+            "#![ forbid( missing_docs, unsafe_code ) ]\nfn main() {}"
+        ));
+        // R3 PRESERVE: later in the leading run of crate attributes, after one with nested brackets
+        assert!(root_attribute_forbids_unsafe(
+            "#![cfg_attr(test, allow(dead_code))]\n#![doc = \"x\"]\n#![forbid(unsafe_code)]\nfn main() {}"
+        ));
+        assert!(lint_forbids_unsafe(
+            "[lints.rust]\nunsafe_code = { level = \"forbid\", priority = -1 }\n"
+        ));
+        // DENY: commented out (line, block, nested block), quoted in a string or a raw string, or another lint
+        for src in [
+            "// #![forbid(unsafe_code)]\nfn main() {}",
+            "/* #![forbid(unsafe_code)] */\nfn main() {}",
+            "/* outer /* inner */ #![forbid(unsafe_code)] */\nfn main() {}",
+            "fn main() { let _ = \"#![forbid(unsafe_code)]\"; }",
+            "fn main() { let _ = r#\"#![forbid(unsafe_code)]\"#; }",
+            "#![forbid(missing_docs)]\nfn main() {}",
+            // R3: an inline module's inner attribute is not crate-level
+            "fn main() {}\nmod m { #![forbid(unsafe_code)] }",
+            "mod m {\n    #![forbid(unsafe_code)]\n}\nfn main() {}",
+        ] {
+            assert!(!root_attribute_forbids_unsafe(src), "{src}");
+        }
+        assert!(!lint_forbids_unsafe(
+            "[lints.rust]\nunsafe_code = { level = \"warn\" }\n"
+        ));
+    }
+
+    #[test]
+    fn untracked_inputs_finds_ignored_project_sources() {
+        // #294 review R1: cargo dep-info (`target: dep dep …`, `\ ` escapes a space in a path)
+        let root = Path::new("/p/demo");
+        let d = "/p/demo/target/aarch64-unknown-linux-gnu/release/demo: /p/demo/src/main.rs \
+                 /p/demo/src/gen.rs /p/demo/src/with\\ space.rs /home/u/.cargo/registry/x/lib.rs \
+                 /p/demo/target/build/out.rs\n/p/demo/src/main.rs:\n";
+        let tracked = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        let allowed = [
+            PathBuf::from("/home/u/.cargo/registry"),
+            PathBuf::from("/home/u/.cargo/git"),
+            PathBuf::from("/src/nv-stx/crates/nv-stx-plugin-sdk"),
+            PathBuf::from("/home/u/.rustup/toolchains/1.98.1-aarch64-unknown-linux-gnu"),
+        ];
+        // DENY: an ignored or untracked project source is reported (each once)
+        assert_eq!(
+            untracked_inputs(root, d, &tracked(&["src/main.rs"]), &allowed),
+            ["src/gen.rs", "src/with space.rs"]
+        );
+        // PRESERVE: every project source tracked; registry and target/ inputs pass
+        let all = tracked(&["src/main.rs", "src/gen.rs", "src/with space.rs"]);
+        assert!(untracked_inputs(root, d, &all, &allowed).is_empty());
+        // PRESERVE (R4): the SDK path dependency, a registry crate, a git checkout and the sysroot
+        let ok = "/p/demo/x: /p/demo/src/main.rs /src/nv-stx/crates/nv-stx-plugin-sdk/src/lib.rs \
+                  /home/u/.cargo/registry/src/index/serde-1.0/src/lib.rs /home/u/.cargo/git/checkouts/a/b.rs \
+                  /home/u/.rustup/toolchains/1.98.1-aarch64-unknown-linux-gnu/lib/rustlib/src/core.rs\n";
+        assert!(untracked_inputs(root, ok, &all, &allowed).is_empty());
+        // DENY (R4): an absolute `#[path]`/`include!` from outside, a lookalike of an allowed directory, and a
+        // relative path (`build.dep-info-basedir`)
+        let bad =
+            "/p/demo/x: /etc/passwd /src/nv-stx/crates/nv-stx-plugin-sdk-evil/lib.rs src/main.rs\n";
+        let f = untracked_inputs(root, bad, &all, &allowed);
+        assert_eq!(f.len(), 3, "{f:?}");
+        assert!(f[0].starts_with("/etc/passwd") && f[0].contains("outside the project"));
+        assert!(f[1].contains("nv-stx-plugin-sdk-evil"));
+        assert!(f[2].contains("relative"));
+    }
+
+    #[test]
+    fn forbid_unsafe_both_ways() {
+        let lint = "[package]\nname=\"d\"\n[lints.rust]\nunsafe_code = \"forbid\"\n";
+        assert!(forbids_unsafe(lint, ""));
+        assert!(forbids_unsafe(
+            "[package]\n",
+            "#![forbid(unsafe_code)]\nfn main() {}"
+        ));
+        assert!(!forbids_unsafe(
+            "[package]\n[lints.rust]\nunsafe_code = \"warn\"\n",
+            "fn main() {}"
+        ));
+    }
+
+    #[test]
+    fn toolchain_channel_matches_the_pdk_pin() {
+        let pdk = channel(&String::from_utf8_lossy(crate::scaffold::TOOLCHAIN)).unwrap();
+        assert!(rustc_matches_pin(
+            &format!("rustc {pdk} (abc 2026-09-01)"),
+            &pdk
+        ));
+        assert!(!rustc_matches_pin("rustc 1.98.0 (abc 2026-09-01)", &pdk));
+        assert_eq!(
+            channel("[toolchain]\nchannel = \"1.98.0\"\n").as_deref(),
+            Some("1.98.0")
+        );
+    }
+
+    #[test]
+    fn the_declared_set_is_what_the_gates_report() {
+        // every name a PluginGates method reports is declared, and nothing else is (SEAM-01 INV-WS-56)
+        let reported = [
+            "forbid-unsafe",
+            "sdk-only",
+            "release-feature-audit",
+            "toolchain-pin",
+            "elf",
+            "unsafe-inventory",
+        ];
+        let mut d: Vec<&str> = DECLARED.to_vec();
+        d.sort_unstable();
+        let mut r = reported.to_vec();
+        r.sort_unstable();
+        assert_eq!(d, r);
+    }
+}

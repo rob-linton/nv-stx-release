@@ -14,6 +14,12 @@ nv-stx-config = { workspace = true }
 nv-stx-errors = { workspace = true }
 # `pack` summary and the `.nvx.json` sidecar
 serde_json = { workspace = true }
+# SEAM-01 0.15 (INV-WS-56): `pack --dir … --build-only` builds a plugin project through the one build pipeline
+nv-stx-build = { workspace = true }
+# the `Gates` trait's error type (nv-stx-build's own), and reading nv-stx-plugin.toml, Cargo.toml and
+# rust-toolchain.toml (both `[tool]` class, schemas/workspace/dependency-policy.toml)
+anyhow = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 # the run-outcome taxonomy owner (SEAM-01 §3.20): tests map `RunOutcome` to it one-to-one, both ways; never shipped
@@ -24,7 +30,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20"]
+seams-consumed = ["SEAM-01", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20"]
 layer          = "tool"
 role           = "tool"
 unsafe-policy  = "forbid"

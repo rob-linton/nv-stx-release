@@ -29,7 +29,10 @@ pub(crate) const TEMPLATE: &str = "rust-multi-hook";
 pub(crate) const SDK_VERSION: &str = "0.1.0";
 
 const CARGO_TMPL: &str = include_str!("../templates/rust-multi-hook/Cargo.toml.tmpl");
-const TOOLCHAIN: &[u8] = include_bytes!("../templates/rust-multi-hook/rust-toolchain.toml");
+/// The PDK's toolchain pin, the bytes `new` writes; also the pin `pack --build-only` checks a project against
+/// (CT-WS-14 parity).
+pub(crate) const TOOLCHAIN: &[u8] =
+    include_bytes!("../templates/rust-multi-hook/rust-toolchain.toml");
 const MAIN_RS: &str = include_str!("../templates/rust-multi-hook/src/main.rs");
 const TEMPLATE_ENTRY: &str = "plugin!(\"rust-multi-hook\"";
 
@@ -455,6 +458,38 @@ pub(crate) fn render(
             CONFIGLESS_SCHEMA.to_vec(),
         ),
     ])
+}
+
+/// Q3 (SEAM-01/19 owner ruling, 2 November 2026): a new project becomes a git repository with one commit, so that
+/// `pack` can describe what it builds by a 40-hex revision. Writes `.gitignore` (`/target/`), then `git init`,
+/// `git add -A` and `git commit`. Never invents an author identity: if git is missing or has no identity, the
+/// project stays as written and the returned note tells the author what to run (`pack` refuses it until then).
+pub(crate) fn git_init(dir: &Path, name: &str) -> Result<(), String> {
+    std::fs::write(dir.join(".gitignore"), "/target/\n")
+        .map_err(|e| format!("could not write .gitignore: {e}"))?;
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+    };
+    let step = |args: &[&str], what: &str| -> Result<(), String> {
+        match run(args) {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!(
+                "{what} failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(format!("{what} failed: git is not available ({e})")),
+        }
+    };
+    step(&["init", "-q", "-b", "main"], "git init")?;
+    step(&["add", "-A"], "git add")?;
+    step(
+        &["commit", "-q", "-m", &format!("nv-stx-plugin new {name}")],
+        "git commit (set `git config user.name` and `user.email`, then run `git commit` in the project)",
+    )
 }
 
 /// Writes `files` as `<parent>/<name>/`, refusing an existing target. The files go to a fresh temporary sibling

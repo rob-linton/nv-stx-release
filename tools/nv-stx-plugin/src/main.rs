@@ -4,12 +4,15 @@
 //! the seams in `seams-consumed`). Implemented so far: `pack --dist`, which packs one `cargo xtask dist` output
 //! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14), and `pack --debug-tool`, which packs
 //! one `offcard_build.py debug-tool` output (GDB `gdbserver`) as a development-only `debug-tool` `.nvx` (WP-D1-05
-//! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. `new` writes a project from the
+//! task 5, SEAM-19 0.11), and `pack --dir <project> --target <t> --build-only`, which builds a plugin project
+//! through the one build pipeline into a build record (WP-D1-06 task 4 slice 2b, `build.rs`, SEAM-01 0.15 INV-WS-56).
+//! It never signs, never uses the network and never reads a key. `new` writes a project from the
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
 //! the physical suite separately (WP-D1-06 task 2, `run.rs`); `dev` arrives with WP-D1-06.
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
+mod build;
 mod failure;
 mod run;
 mod scaffold;
@@ -35,6 +38,8 @@ nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class>
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-min <major.minor> \
 --memory-bytes <n> --cpu-milli <n> [--security-version <n>] [--out <file.nvx>] [--force]\n       \
+nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-only [--builder-kind <k>] \
+[--builder-image <id>] [--allow-cargo-offline] [-j <n>]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]";
 
 /// Parsed `pack` arguments.
@@ -356,6 +361,13 @@ fn new_project(a: &NewArgs) -> Result<PathBuf, Failure> {
              <nv-stx checkout>/crates/nv-stx-plugin-sdk to lock the project offline"
         );
     }
+    // Q3: the project is a git repository with its first commit, or the author is told what to run
+    if let Err(note) = scaffold::git_init(&out, &a.name) {
+        eprintln!(
+            "nv-stx-plugin new: {note}; `pack` refuses the project until it is a git repository with a commit \
+             and no uncommitted or untracked files"
+        );
+    }
     Ok(out)
 }
 
@@ -478,6 +490,22 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(f) => fail("new", f),
+            }
+        }
+        // WP-D1-06 task 4 slice 2b: a plugin project through the one build pipeline (SEAM-01 INV-WS-56)
+        Some((verb, rest)) if verb == "pack" && rest.iter().any(|a| a == "--dir") => {
+            match build::parse_build(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| build::run_build(&a))
+            {
+                Ok(summary) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(f) => fail("pack", f),
             }
         }
         Some((verb, rest)) if verb == "pack" => match parse_cmd(rest) {
