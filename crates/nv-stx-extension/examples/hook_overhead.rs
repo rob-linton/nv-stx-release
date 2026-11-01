@@ -1,0 +1,415 @@
+//! Hook-overhead harness (WP-M0-15 task 5; design note §5.1-§5.3). Test tooling: an example target, built off card,
+//! never packaged. This slice measures M3, the empty-plan overhead: the per-request cost of a `PlanCache` lookup that
+//! lands on the shared empty plan for a bucket with no binding, plus its `is_empty` branch (SEAM-16 INV-EXT-38,
+//! CT-EXT-43 M0 measure), against the same request-path stand-in without the call.
+//!
+//! - `hook_overhead m3 [--batches N] [--batch-size K] [--out FILE]`: a JSON summary on stdout; raw per-batch
+//!   per-call nanoseconds, one `arm,ns` line each, to `FILE`.
+//! - `hook_overhead selftest`: checks the statistics functions against known values; non-zero exit on a mismatch.
+//!
+//! Method (§5.2, §5.3): batches of K calls timed with `Instant` (per call = batch time / K, the clock-pair overhead
+//! subtracted); 10 % warm-up discarded; nearest-rank percentiles; 95 % bootstrap CIs (fixed-seed xorshift64, so a
+//! run is reproducible); a difference counts only when the CIs do not overlap. A harness self-test runs before and
+//! after the arms, and a falsification arm adds a 1 µs busy-wait that must show up as +1 µs ± 20 % at p50; either
+//! failing makes the run `NoData` for performance. A debug build is a smoke run and always `NoData`.
+//!
+//! Not here (open points, design note §5.2): CPU pinning (the window pins with `taskset`), the zero-allocation half
+//! of M3 (a counting allocator needs `unsafe`), and M1/M4-M6 (a sandboxed spawn from outside the crate needs a plan
+//! type the public API does not offer).
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)] // test tooling reports on stdout and stderr (SEAM-01 §3.11)
+
+use std::fmt::Write as _;
+use std::hint::black_box;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use nv_stx_extension::resolver::PlanCache;
+
+/// SEAM-16 §8 [PROPOSED] target for the empty-plan path.
+const TARGET_P99_ADDED_NS: f64 = 1000.0;
+const SPIN: Duration = Duration::from_micros(1);
+const BOOTSTRAP_RESAMPLES: usize = 1000;
+const SEED: u64 = 0x5EED_0015;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("m3") => match Options::parse(&args[1..]) {
+            Ok(o) => m3(&o),
+            Err(e) => usage(&e),
+        },
+        Some("selftest") => stats::selftest(),
+        _ => usage("missing subcommand"),
+    }
+}
+
+fn usage(e: &str) -> ExitCode {
+    eprintln!(
+        "hook_overhead: {e}\nusage: hook_overhead m3 [--batches N] [--batch-size K] [--out FILE] | selftest"
+    );
+    ExitCode::from(2)
+}
+
+struct Options {
+    batches: usize,
+    batch_size: usize,
+    out: Option<String>,
+}
+
+impl Options {
+    fn parse(a: &[String]) -> Result<Options, String> {
+        let mut o = Options {
+            batches: 10_000,
+            batch_size: 1_000,
+            out: None,
+        };
+        let mut it = a.iter();
+        while let Some(flag) = it.next() {
+            let v = it.next().ok_or(format!("{flag} needs a value"))?;
+            match flag.as_str() {
+                "--batches" => o.batches = v.parse().map_err(|_| format!("bad {flag}"))?,
+                "--batch-size" => o.batch_size = v.parse().map_err(|_| format!("bad {flag}"))?,
+                "--out" => o.out = Some(v.clone()),
+                _ => return Err(format!("unknown option {flag}")),
+            }
+        }
+        if o.batches < 100 || o.batch_size == 0 {
+            return Err("need --batches >= 100 and --batch-size >= 1".to_owned());
+        }
+        Ok(o)
+    }
+}
+
+/// Median cost of one `Instant::now()` pair, in ns.
+fn clock_pair_ns() -> f64 {
+    let mut v: Vec<f64> = (0..10_000)
+        .map(|_| {
+            let t0 = Instant::now();
+            let t1 = Instant::now();
+            nanos(t1 - t0)
+        })
+        .collect();
+    stats::sort(&mut v);
+    stats::percentile(&v, 0.5)
+}
+
+fn nanos(d: Duration) -> f64 {
+    // a run never approaches 2^53 ns (104 days), so the conversion is exact for every value seen here
+    d.as_nanos() as f64
+}
+
+/// Harness self-test (§5.3): the same fixed no-op loop, timed twice (median of 11 each), must agree within ±10 %.
+fn self_test() -> (bool, f64, f64) {
+    let loop_ns = || {
+        let mut v: Vec<f64> = (0..11)
+            .map(|_| {
+                let t0 = Instant::now();
+                for i in 0..100_000u64 {
+                    black_box(i);
+                }
+                nanos(t0.elapsed())
+            })
+            .collect();
+        stats::sort(&mut v);
+        stats::percentile(&v, 0.5)
+    };
+    let a = loop_ns();
+    let b = loop_ns();
+    (a > 0.0 && (b - a).abs() <= 0.10 * a, a, b)
+}
+
+/// Per-call ns of `batches` batches of `k` calls (after a 10 % warm-up), the clock-pair cost subtracted.
+fn time_arm(batches: usize, k: usize, clock: f64, mut f: impl FnMut()) -> Vec<f64> {
+    let per = |f: &mut dyn FnMut()| {
+        let t0 = Instant::now();
+        for _ in 0..k {
+            f();
+        }
+        (nanos(t0.elapsed()) - clock).max(0.0) / k as f64
+    };
+    for _ in 0..batches / 10 {
+        black_box(per(&mut f));
+    }
+    (0..batches).map(|_| per(&mut f)).collect()
+}
+
+fn spin(d: Duration) {
+    let t0 = Instant::now();
+    while t0.elapsed() < d {
+        std::hint::spin_loop();
+    }
+}
+
+fn m3(o: &Options) -> ExitCode {
+    let debug = cfg!(debug_assertions);
+    let (pre_ok, pre_a, pre_b) = self_test();
+    let clock = clock_pair_ns();
+
+    // a bucket with no binding: its key maps to the shared empty plan after the first lookup
+    let mut cache: PlanCache<u64, ()> =
+        PlanCache::new(nv_stx_extension::resolver::DEFAULT_CAPACITY);
+    let mut lookup_failed = false;
+    let empty_plan = |c: &mut PlanCache<u64, ()>, failed: &mut bool| {
+        let key = black_box(7u64);
+        match c.get_or_build(&key, Vec::new) {
+            Ok(plan) => {
+                black_box(plan.is_empty());
+            }
+            Err(_) => *failed = true,
+        }
+    };
+
+    let baseline = time_arm(o.batches, o.batch_size, clock, || {
+        let key = black_box(7u64);
+        black_box(key == 0);
+    });
+    let empty = time_arm(o.batches, o.batch_size, clock, || {
+        empty_plan(&mut cache, &mut lookup_failed)
+    });
+    let spun = time_arm(o.batches, o.batch_size, clock, || {
+        empty_plan(&mut cache, &mut lookup_failed);
+        spin(SPIN);
+    });
+    let (post_ok, post_a, post_b) = self_test();
+
+    let b = stats::Arm::new(baseline, SEED);
+    let e = stats::Arm::new(empty, SEED ^ 1);
+    let s = stats::Arm::new(spun, SEED ^ 2);
+    let added_p50 = e.p50 - b.p50;
+    let added_p99 = e.p99 - b.p99;
+    let verdict_p50 = stats::ci_verdict(e.p50_ci, b.p50_ci);
+    let verdict_p99 = stats::ci_verdict(e.p99_ci, b.p99_ci);
+    let spin_shift = s.p50 - e.p50;
+    let spin_ns = nanos(SPIN);
+    let falsification_detected = (spin_shift - spin_ns).abs() <= 0.2 * spin_ns;
+    let healthy = pre_ok && post_ok && !lookup_failed;
+    let performance_outcome = if debug || !healthy || !falsification_detected {
+        "NoData"
+    } else {
+        "Measured"
+    };
+
+    let mut j = String::new();
+    let _ = write!(
+        j,
+        "{{\"schema\":\"nv-stx.wp-m0-15.hook-overhead.m3.v0\",\"quantity\":\"M3\",\
+         \"build\":\"{}\",\"batches\":{},\"batch_size\":{},\"warmup_batches\":{},\
+         \"clock_pair_ns\":{clock:.1},\
+         \"self_test\":{{\"pre\":{{\"ok\":{pre_ok},\"a_ns\":{pre_a:.0},\"b_ns\":{pre_b:.0}}},\
+         \"post\":{{\"ok\":{post_ok},\"a_ns\":{post_a:.0},\"b_ns\":{post_b:.0}}}}},\
+         \"lookup_failed\":{lookup_failed},\
+         \"arms\":{{\"baseline\":{},\"empty_plan\":{},\"falsify_spin_1us\":{}}},\
+         \"added_ns\":{{\"p50\":{added_p50:.2},\"p50_verdict\":\"{verdict_p50}\",\
+         \"p99\":{added_p99:.2},\"p99_verdict\":\"{verdict_p99}\"}},\
+         \"falsification\":{{\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{spin_shift:.1},\"detected\":{falsification_detected}}},\
+         \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"zero_allocation\":\"pending (counting allocator not built)\",\
+         \"cpu_pinning\":\"not set by the harness (window pins with taskset)\",\
+         \"performance_outcome\":\"{performance_outcome}\"}}",
+        if debug { "debug" } else { "release" },
+        o.batches,
+        o.batch_size,
+        o.batches / 10,
+        b.json(),
+        e.json(),
+        s.json(),
+    );
+    println!("{j}");
+
+    if let Some(path) = &o.out {
+        let mut raw = String::new();
+        for (name, arm) in [
+            ("baseline", &b),
+            ("empty_plan", &e),
+            ("falsify_spin_1us", &s),
+        ] {
+            for v in &arm.samples {
+                let _ = writeln!(raw, "{name},{v:.3}");
+            }
+        }
+        if let Err(err) = std::fs::write(path, raw) {
+            eprintln!("hook_overhead: cannot write {path}: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if lookup_failed {
+        eprintln!("hook_overhead: a plan lookup failed");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Pure statistics, checked by `selftest` against known values.
+mod stats {
+    use std::fmt::Write as _;
+    use std::process::ExitCode;
+
+    pub(crate) fn sort(v: &mut [f64]) {
+        v.sort_by(f64::total_cmp);
+    }
+
+    /// Nearest-rank percentile of a sorted, non-empty slice (`q` in 0..=1).
+    pub(crate) fn percentile(sorted: &[f64], q: f64) -> f64 {
+        let n = sorted.len();
+        if n == 0 {
+            return f64::NAN;
+        }
+        let rank = (q * n as f64).ceil() as usize;
+        sorted[rank.clamp(1, n) - 1]
+    }
+
+    /// xorshift64 (Marsaglia); deterministic for a seed.
+    pub(crate) struct XorShift(u64);
+
+    impl XorShift {
+        pub(crate) fn new(seed: u64) -> XorShift {
+            XorShift(seed.max(1))
+        }
+
+        pub(crate) fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    /// 95 % bootstrap CIs of the p50 and p99 of `v` (one resample feeds both).
+    pub(crate) fn bootstrap(v: &[f64], resamples: usize, seed: u64) -> ((f64, f64), (f64, f64)) {
+        let n = v.len();
+        if n == 0 || resamples == 0 {
+            return ((f64::NAN, f64::NAN), (f64::NAN, f64::NAN));
+        }
+        let mut rng = XorShift::new(seed);
+        let mut p50s = Vec::with_capacity(resamples);
+        let mut p99s = Vec::with_capacity(resamples);
+        let mut buf = vec![0.0; n];
+        for _ in 0..resamples {
+            for slot in buf.iter_mut() {
+                *slot = v[(rng.next() % n as u64) as usize];
+            }
+            sort(&mut buf);
+            p50s.push(percentile(&buf, 0.50));
+            p99s.push(percentile(&buf, 0.99));
+        }
+        sort(&mut p50s);
+        sort(&mut p99s);
+        (
+            (percentile(&p50s, 0.025), percentile(&p50s, 0.975)),
+            (percentile(&p99s, 0.025), percentile(&p99s, 0.975)),
+        )
+    }
+
+    /// "distinct" when the two CIs do not overlap, otherwise "inconclusive" (design note §5.2).
+    pub(crate) fn ci_verdict(a: (f64, f64), b: (f64, f64)) -> &'static str {
+        if a.0 > b.1 || b.0 > a.1 {
+            "distinct"
+        } else {
+            "inconclusive"
+        }
+    }
+
+    /// One arm's samples and summary.
+    pub(crate) struct Arm {
+        pub(crate) samples: Vec<f64>,
+        min: f64,
+        pub(crate) p50: f64,
+        p95: f64,
+        pub(crate) p99: f64,
+        p999: f64,
+        max: f64,
+        pub(crate) p50_ci: (f64, f64),
+        pub(crate) p99_ci: (f64, f64),
+    }
+
+    impl Arm {
+        pub(crate) fn new(samples: Vec<f64>, seed: u64) -> Arm {
+            let mut s = samples.clone();
+            sort(&mut s);
+            let (p50_ci, p99_ci) = bootstrap(&s, super::BOOTSTRAP_RESAMPLES, seed);
+            Arm {
+                min: percentile(&s, 0.0),
+                p50: percentile(&s, 0.50),
+                p95: percentile(&s, 0.95),
+                p99: percentile(&s, 0.99),
+                p999: percentile(&s, 0.999),
+                max: percentile(&s, 1.0),
+                p50_ci,
+                p99_ci,
+                samples,
+            }
+        }
+
+        pub(crate) fn json(&self) -> String {
+            let mut j = String::new();
+            let _ = write!(
+                j,
+                "{{\"min\":{:.2},\"p50\":{:.2},\"p95\":{:.2},\"p99\":{:.2},\"p999\":{:.2},\"max\":{:.2},\
+                 \"p50_ci\":[{:.2},{:.2}],\"p99_ci\":[{:.2},{:.2}]}}",
+                self.min,
+                self.p50,
+                self.p95,
+                self.p99,
+                self.p999,
+                self.max,
+                self.p50_ci.0,
+                self.p50_ci.1,
+                self.p99_ci.0,
+                self.p99_ci.1
+            );
+            j
+        }
+    }
+
+    /// Known-value checks; non-zero exit on the first mismatch.
+    pub(crate) fn selftest() -> ExitCode {
+        let hundred: Vec<f64> = (1..=100).map(f64::from).collect();
+        let mut rng = XorShift::new(1);
+        let constant = vec![5.0; 100];
+        let ((c50a, c50b), (c99a, c99b)) = bootstrap(&constant, 200, 9);
+        let ((e50, _), _) = bootstrap(&[], 10, 9);
+        let checks: [(&str, bool); 11] = [
+            (
+                "bootstrap of an empty sample is NaN, not a panic",
+                e50.is_nan(),
+            ),
+            ("p0 of 1..=100 is 1", percentile(&hundred, 0.0) == 1.0),
+            ("p50 of 1..=100 is 50", percentile(&hundred, 0.50) == 50.0),
+            ("p99 of 1..=100 is 99", percentile(&hundred, 0.99) == 99.0),
+            (
+                "p99.9 of 1..=100 is 100",
+                percentile(&hundred, 0.999) == 100.0,
+            ),
+            ("p100 of 1..=100 is 100", percentile(&hundred, 1.0) == 100.0),
+            ("xorshift64(1) first output", rng.next() == 1_082_269_761),
+            (
+                "bootstrap CI of a constant is a point",
+                (c50a, c50b, c99a, c99b) == (5.0, 5.0, 5.0, 5.0),
+            ),
+            (
+                "disjoint CIs are distinct",
+                ci_verdict((1.0, 2.0), (3.0, 4.0)) == "distinct",
+            ),
+            (
+                "overlapping CIs are inconclusive",
+                ci_verdict((1.0, 3.0), (2.0, 4.0)) == "inconclusive",
+            ),
+            (
+                "empty slice has no percentile",
+                percentile(&[], 0.5).is_nan(),
+            ),
+        ];
+        let mut ok = true;
+        for (name, pass) in checks {
+            println!("{} {name}", if pass { "ok  " } else { "FAIL" });
+            ok &= pass;
+        }
+        if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+}

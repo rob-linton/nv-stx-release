@@ -31,8 +31,23 @@ const WATCHDOG: Duration = Duration::from_secs(15);
 
 /// The example executable in `<target>/<profile>/examples/`, next to the test binary's `deps` directory. A normal
 /// `cargo test` build links `seccomp_worker-<hash>` and uplifts it to the plain name, which is therefore this build's;
-/// without the plain name the newest hashed executable is used. A missing example is a failure, never a skip.
+/// without the plain name the newest hashed executable is used. A missing example is a failure, never a skip, and
+/// so is a stale one: a build that skips examples (`cargo test --test …`, `--lib`) can leave an executable older than
+/// its source, and a test run against it would prove nothing about the current code.
 fn example_path() -> PathBuf {
+    let exe = find_example();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/seccomp_worker.rs");
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+    assert!(
+        mtime(&exe) >= mtime(&src),
+        "{} is older than {}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)",
+        exe.display(),
+        src.display()
+    );
+    exe
+}
+
+fn find_example() -> PathBuf {
     let me = std::env::current_exe().unwrap();
     let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
     if dir.join(EXAMPLE).is_file() {
