@@ -1,0 +1,190 @@
+//! CT-MD-65 (unit half, invalidation stream): SEAM-03 §3.12 "Frontier v1 and stream consistency" (0.3) and §3.16
+//! `SubscribeInvalidations`. Each refusal is built by hand from the seam rules, never from the checker's own output,
+//! and is paired with the permitted case it differs from. The real-card half (a broker streaming from the real outbox)
+//! is NOT_AVAILABLE while the card is held.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use nv_stx_metadata::outbox::{
+    EventClass, Frontier, InvalidationEvent, MAX_EVENT_DATA, Start, check_batch, start,
+};
+
+fn f(orders: &[u64]) -> Frontier {
+    Frontier::from_orders(orders.to_vec()).unwrap()
+}
+
+fn ev(partition: u16, commit_order: u64, class: EventClass) -> InvalidationEvent {
+    InvalidationEvent {
+        partition,
+        commit_order,
+        class,
+        data: b"{}".to_vec(),
+    }
+}
+
+/// PRESERVE: a consistent batch is accepted and the consumer moves to `reached`, including when the class filter
+/// skipped commit orders between events and between the last event and `reached`.
+#[test]
+fn ct_md_65_consistent_batches_with_filtered_skips_are_accepted() {
+    let prev = f(&[3, 0, 7]);
+    // partition 0: 4 then 9 (5-8 filtered out), reached 12 (10-12 filtered); partition 1: nothing new; partition 2:
+    // 8 only
+    let events = [
+        ev(0, 4, EventClass::RoutingInvalidate),
+        ev(2, 8, EventClass::LimitsChanged),
+        ev(0, 9, EventClass::RoutingInvalidate),
+    ];
+    let reached = f(&[12, 0, 8]);
+    assert_eq!(
+        check_batch(&prev, &prev, &events, &reached),
+        Ok(reached.clone())
+    );
+    // an empty batch that only advances the frontier (every event filtered) is consistent too
+    let advanced = f(&[20, 5, 8]);
+    assert_eq!(
+        check_batch(&reached, &reached, &[], &advanced),
+        Ok(advanced)
+    );
+    // a batch that reaches nothing new is consistent
+    assert_eq!(check_batch(&prev, &prev, &[], &prev), Ok(prev.clone()));
+}
+
+/// DENY: every way a batch can break the §3.12 rules is a gap, never applied.
+#[test]
+fn ct_md_65_inconsistent_batches_are_gaps() {
+    let prev = f(&[3, 0, 7]);
+    let reached = f(&[12, 0, 8]);
+    let ok = [ev(0, 4, EventClass::RoutingInvalidate)];
+    // the paired control
+    assert!(check_batch(&prev, &prev, &ok, &reached).is_ok());
+
+    let cases: Vec<(&str, Frontier, Vec<InvalidationEvent>, Frontier)> = vec![
+        // a batch that starts after a lost one: consistent within itself (event 6 lies in (5, 12]), so only the
+        // from == previous-reached rule can refuse it
+        (
+            "from is not the previous reached",
+            f(&[5, 0, 7]),
+            vec![ev(0, 6, EventClass::RoutingInvalidate)],
+            reached.clone(),
+        ),
+        // an event already read, or replayed at the frontier
+        (
+            "event at the frontier",
+            prev.clone(),
+            vec![ev(0, 3, EventClass::RoutingInvalidate)],
+            reached.clone(),
+        ),
+        (
+            "event behind the frontier",
+            prev.clone(),
+            vec![ev(2, 6, EventClass::RoutingInvalidate)],
+            reached.clone(),
+        ),
+        // an event the batch claims it did not reach
+        (
+            "event beyond reached",
+            prev.clone(),
+            vec![ev(2, 9, EventClass::RoutingInvalidate)],
+            reached.clone(),
+        ),
+        // order not strictly increasing inside a partition
+        (
+            "orders out of order",
+            prev.clone(),
+            vec![
+                ev(0, 9, EventClass::RoutingInvalidate),
+                ev(0, 4, EventClass::RoutingInvalidate),
+            ],
+            reached.clone(),
+        ),
+        (
+            "duplicate order",
+            prev.clone(),
+            vec![
+                ev(0, 4, EventClass::RoutingInvalidate),
+                ev(0, 4, EventClass::LimitsChanged),
+            ],
+            reached.clone(),
+        ),
+        // partition outside the namespace
+        (
+            "partition >= P",
+            prev.clone(),
+            vec![ev(3, 1, EventClass::RoutingInvalidate)],
+            reached.clone(),
+        ),
+        // reached behind from in one partition
+        ("reached behind from", prev.clone(), vec![], f(&[12, 0, 6])),
+        // partition count changed between from and reached
+        (
+            "partition count changed",
+            prev.clone(),
+            vec![],
+            f(&[12, 0, 8, 0]),
+        ),
+        // a class the LB stream never carries (object events can carry keys)
+        (
+            "object.committed on the LB stream",
+            prev.clone(),
+            vec![ev(0, 4, EventClass::ObjectCommitted)],
+            reached.clone(),
+        ),
+        (
+            "metering.evidence on the LB stream",
+            prev.clone(),
+            vec![ev(0, 4, EventClass::MeteringEvidence)],
+            reached.clone(),
+        ),
+        // data above 16 KiB
+        (
+            "data above 16 KiB",
+            prev.clone(),
+            vec![InvalidationEvent {
+                data: vec![0; MAX_EVENT_DATA + 1],
+                ..ev(0, 4, EventClass::RoutingInvalidate)
+            }],
+            reached.clone(),
+        ),
+    ];
+    for (name, from, events, reached) in cases {
+        assert!(
+            check_batch(&prev, &from, &events, &reached).is_err(),
+            "{name} was accepted"
+        );
+    }
+    // data at exactly 16 KiB is accepted (the bound, paired)
+    let at = InvalidationEvent {
+        data: vec![0; MAX_EVENT_DATA],
+        ..ev(0, 4, EventClass::RoutingInvalidate)
+    };
+    assert!(check_batch(&prev, &prev, &[at], &reached).is_ok());
+}
+
+/// PRESERVE and RESET: the adapter streams from a `from` inside `[floor, heads]`; a backlog overflow, a `from` behind
+/// the retained floor or ahead of the head, or a partition-count mismatch resets to the heads.
+#[test]
+fn ct_md_65_subscription_start_reads_or_resets_to_the_heads() {
+    let floor = f(&[2, 0, 5]);
+    let heads = f(&[40, 3, 9]);
+    // permitted: inside the retained range, at the floor, and at the heads
+    assert_eq!(start(&f(&[10, 1, 7]), &floor, &heads, false), Start::Read);
+    assert_eq!(start(&floor, &floor, &heads, false), Start::Read);
+    assert_eq!(start(&heads, &floor, &heads, false), Start::Read);
+    let reset = Start::Reset(heads.clone());
+    // backlog overflow
+    assert_eq!(start(&f(&[10, 1, 7]), &floor, &heads, true), reset);
+    // behind the retained outbox in one partition (the MD_FEED_GAP condition)
+    assert_eq!(start(&f(&[10, 1, 4]), &floor, &heads, false), reset);
+    // ahead of the head (a forged or foreign position)
+    assert_eq!(start(&f(&[10, 4, 7]), &floor, &heads, false), reset);
+    // another partition count
+    assert_eq!(start(&f(&[10, 1]), &floor, &heads, false), reset);
+    assert_eq!(
+        start(&Frontier::new(1).unwrap(), &floor, &heads, false),
+        reset
+    );
+}
