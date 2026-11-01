@@ -1354,8 +1354,21 @@ def generate(d):
     print(f"wrote {len(cases())} cases and {len(policies())} policies to {d}")
 
 
+def catalogue_version(seam):
+    """The `version` of `seam` in schemas/workspace/seam-catalogue.toml (SEAM-01 §3.8), the source every seam-version
+    stamp must equal; None if the seam is not listed."""
+    import tomllib
+    with open(os.path.join(ROOT, "schemas", "workspace", "seam-catalogue.toml"), "rb") as f:
+        return next((s.get("version") for s in tomllib.load(f).get("seam", []) if s.get("id") == seam), None)
+
+
 def check(d):
     fails, runs = [], 0
+    # every expect file carries the SEAM-19 document version it was generated under; a stamp the catalogue no longer
+    # has means the set was not regenerated with the seam (F24), and a reference at another version would write one
+    want_version = catalogue_version("SEAM-19")
+    if SEAM_VERSION != want_version:
+        fails.append(f"nvx.py SEAM_VERSION {SEAM_VERSION!r} is not the SEAM-19 catalogue version {want_version!r}")
     with open(os.path.join(d, "policies.expect.json"), "rb") as f:
         pexp = ijson_loads(f.read())["policies"]
     for name, want in pexp.items():
@@ -1371,6 +1384,9 @@ def check(d):
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()
         with open(os.path.join(d, name + ".expect.json"), "rb") as f: meta = ijson_loads(f.read())
+        if meta.get("seam") != "SEAM-19" or meta.get("seam_version") != want_version:
+            fails.append(f"{name}: seam {meta.get('seam')!r} version {meta.get('seam_version')!r}, want SEAM-19 "
+                         f"{want_version!r} (the catalogue); regenerate the set with the seam version")
         if meta.get("unidata_version", unicodedata.unidata_version) != unicodedata.unidata_version:
             fails.append(f"{name}: generated with Unicode {meta['unidata_version']}, this Python has "
                          f"{unicodedata.unidata_version}; the V12 Cf answer may differ (regenerate deliberately)")
