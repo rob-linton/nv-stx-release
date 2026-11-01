@@ -113,7 +113,7 @@ nv-stx-authn-reference         = { path = "providers/authn-reference", version =
 # OD-WS-15 closed) but no nv-stx crate selects it. Crates not used by any member yet do not enter Cargo.lock.
 aws-lc-rs     = { version = "=1.18.2", default-features = false, features = ["aws-lc-sys", "alloc"] }
 rustls        = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }   # security floor (RUSTSEC-2026-0349)
-rustls-webpki = { version = "=0.103.15", default-features = false, features = ["std", "aws-lc-rs"] }  # -> =0.103.16 on/after 2026-11-03 (RUSTSEC-2026-0382)
+rustls-webpki = { version = "=0.103.16", default-features = false, features = ["std", "aws-lc-rs"] }  # 0.103.16 (2026-10-20) fixes RUSTSEC-2026-0382
 tokio-rustls  = { version = "=0.26.6", default-features = false }
 cryptoki      = { version = "=0.12.1" }                                                               # CP-022 only (deny.toml wrappers; MVP §10 L734)
 argon2        = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
