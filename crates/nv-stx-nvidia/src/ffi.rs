@@ -412,6 +412,28 @@ pub(crate) fn engine_fence(
     (check(st, &d), r)
 }
 
+/// `CLOCK_MONOTONIC` in nanoseconds (task 2a part ii, plan R3: `CapabilityReport::observed_monotonic_ns`). An error,
+/// never a made-up zero, if the clock cannot be read.
+pub(crate) fn monotonic_ns() -> Result<u64, std::io::Error> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ownership: `ts` is a local the call writes; bounds: exactly one timespec; aliasing: a unique &mut for
+    // the call only; lifetime: `ts` outlives the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let secs = u64::try_from(ts.tv_sec)
+        .map_err(|_| std::io::Error::other("negative monotonic seconds"))?;
+    let nanos = u64::try_from(ts.tv_nsec)
+        .map_err(|_| std::io::Error::other("negative monotonic nanoseconds"))?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(nanos))
+        .ok_or_else(|| std::io::Error::other("monotonic clock overflow"))
+}
+
 /// A pure-Rust mock function table (SEAM-10 §3.19 Miri row; plan R5): runs in `cargo test --workspace` without the
 /// CMake-built shim. Behaviour is set per test through the atomics below. Unit tests only.
 #[cfg(test)]

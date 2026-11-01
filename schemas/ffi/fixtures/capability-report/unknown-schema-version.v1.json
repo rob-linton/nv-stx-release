@@ -1,0 +1,22 @@
+{
+  "schema": "nv-stx.ffi.capability-report/2",
+  "node_id": "nd_0123456789abcdefghjkmnpqrs",
+  "boot_id": "0123456789abcdef0123456789abcdef",
+  "observed_monotonic_ns": 1000000000,
+  "observed_wall_clock_advisory": null,
+  "shim": {
+    "abi": "1.0",
+    "build_flags": 2,
+    "null_backend": true,
+    "tree_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "vendor_pins_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "seam_version": "0.1",
+    "vendor_profile": "dev-bf3-b3220-doca-3_5_0098",
+    "compiler": "15.2.0"
+  },
+  "source": { "service": "storage", "provider": "capability-probe", "provider_generation": 0 },
+  "vendor_pins_profile": "dev-bf3-b3220-doca-3_5_0098",
+  "devices": [],
+  "cuobject_client_limits": null,
+  "claim_class": "runtime_observed"
+}

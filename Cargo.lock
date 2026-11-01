@@ -1547,6 +1547,9 @@ dependencies = [
  "libc",
  "loom",
  "nv-stx-nvidia-sys",
+ "nv-stx-types",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

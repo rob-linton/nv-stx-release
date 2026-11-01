@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/ffi/capability-report.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-10",
+  "x-nv-stx-seam-version": "0.1",
+  "title": "nv-stx native capability report (nv-stx.ffi.capability-report/1), SEAM-10 §3.12",
+  "description": "What nv-stx-nvidia observed on one node, joined with the qualification manifest and admission policy (crates/nv-stx-nvidia/src/report.rs). A runtime observation, never device evidence (INV-FFI-23). It never contains addresses, keys, tokens, export blobs or tenant identifiers. Fields the vendor API does not expose are absent, never guessed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "node_id", "boot_id", "observed_monotonic_ns", "observed_wall_clock_advisory", "shim", "source", "vendor_pins_profile", "devices", "cuobject_client_limits", "claim_class"],
+  "properties": {
+    "schema": { "const": "nv-stx.ffi.capability-report/1" },
+    "node_id": { "type": "string", "pattern": "^nd_[0-9a-z]+$" },
+    "boot_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "observed_monotonic_ns": { "type": "integer", "minimum": 0 },
+    "observed_wall_clock_advisory": { "type": ["integer", "null"], "minimum": 0 },
+    "shim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["abi", "build_flags", "null_backend", "tree_digest", "vendor_pins_digest", "seam_version", "vendor_profile", "compiler"],
+      "properties": {
+        "abi": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+        "build_flags": { "type": "integer", "minimum": 0 },
+        "null_backend": { "type": "boolean" },
+        "tree_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "vendor_pins_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "seam_version": { "type": "string" },
+        "vendor_profile": { "type": "string" },
+        "compiler": { "type": "string" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service", "provider", "provider_generation"],
+      "properties": {
+        "service": { "enum": ["storage", "lb"] },
+        "provider": { "type": "string", "minLength": 1 },
+        "provider_generation": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "vendor_pins_profile": { "type": "string" },
+    "devices": { "type": "array", "items": { "$ref": "#/$defs/device" } },
+    "cuobject_client_limits": { "type": "null", "description": "Task 3 (cuObject) fills this; always null in report version 1 as built today." },
+    "claim_class": { "const": "runtime_observed" }
+  },
+  "$defs": {
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "link_layer", "engines"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 31 },
+        "pci_bdf": { "type": "string", "maxLength": 15 },
+        "fw_version": { "type": "string", "maxLength": 31 },
+        "psid": { "type": "string", "maxLength": 31 },
+        "part_number": { "type": "string", "maxLength": 31 },
+        "link_layer": { "enum": ["eth", "ib", "unknown"] },
+        "engines": { "type": "array", "items": { "$ref": "#/$defs/engine" } }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "kind_code", "observed", "qualification", "policy", "effective", "limits", "directions", "algorithms", "plaintext_exposure"],
+      "properties": {
+        "kind": { "type": "string", "pattern": "^(doca_ec|doca_compress|doca_aes_gcm|doca_dma|doca_rdma|nixl|cuobj_server|doca_sha|unknown_[0-9]+)$" },
+        "kind_code": { "type": "integer", "minimum": 0 },
+        "observed": { "enum": ["absent", "present", "not_implemented", "probe_failed", "simulated", "unknown"] },
+        "qualification": {
+          "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["state", "manifest_row"], "properties": { "state": { "const": "qualified" }, "manifest_row": { "type": "string", "minLength": 1 } } },
+            { "type": "object", "additionalProperties": false, "required": ["state", "reason"], "properties": { "state": { "const": "unqualified" }, "reason": { "type": "string" } } }
+          ]
+        },
+        "policy": { "enum": ["admitted", "disabled_by_policy", "not_selected"] },
+        "effective": {
+          "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["state"], "properties": { "state": { "enum": ["usable", "present_unqualified", "simulated", "not_implemented", "unsupported", "probe_failed", "disabled"] } } },
+            { "type": "object", "additionalProperties": false, "required": ["state", "label"], "properties": { "state": { "const": "usable_development_only" }, "label": { "enum": ["simulated", "present_unqualified"] } } }
+          ]
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "0 means unavailable, not unlimited. limit_source bit set: taken from vendor-pins.toml, not queried.",
+          "required": ["max_task_bytes", "max_sge", "max_outstanding", "max_ec_k", "max_ec_m", "min_alignment", "block_size_multiple", "max_token_len", "max_aad_len", "limit_source"],
+          "properties": {
+            "max_task_bytes": { "type": "integer", "minimum": 0 },
+            "max_sge": { "type": "integer", "minimum": 0 },
+            "max_outstanding": { "type": "integer", "minimum": 0 },
+            "max_ec_k": { "type": "integer", "minimum": 0 },
+            "max_ec_m": { "type": "integer", "minimum": 0 },
+            "min_alignment": { "type": "integer", "minimum": 0 },
+            "block_size_multiple": { "type": "integer", "minimum": 0 },
+            "max_token_len": { "type": "integer", "minimum": 0 },
+            "max_aad_len": { "type": "integer", "minimum": 0 },
+            "limit_source": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "directions": { "type": "array", "items": { "type": "string", "pattern": "^(encode|decode|encrypt|decrypt|compress|decompress|read|write|pull|push|unknown_bit_[0-9]+)$" } },
+        "algorithms": { "type": "array", "items": { "type": "string", "pattern": "^(lz4|deflate|aes256_gcm|ec_matrix_[0-9]+|unknown_bit_[0-9]+)$" } },
+        "plaintext_exposure": { "type": "string", "pattern": "^(none|ordinary_device_memory|unknown_[0-9]+)$" },
+        "vendor_lib_version": { "type": "string", "minLength": 1, "maxLength": 31 }
+      }
+    }
+  }
+}

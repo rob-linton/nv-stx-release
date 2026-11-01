@@ -22,6 +22,8 @@ mod device;
 mod engine;
 pub mod lifecycle;
 mod region;
+// Task 2a part ii (SEAM-10 §3.12): the capability report.
+pub mod report;
 mod status;
 
 // Part B3b (SEAM-10 §3.14): devices, regions, engines and tasks over the shim.
@@ -42,4 +44,8 @@ pub use context::{
     ShimLibrary, Support,
 };
 pub use ffi::CallError;
+pub use report::{
+    AdmissionPolicy, CAPABILITY_REPORT_SCHEMA, CapabilityReport, Effective, QualificationManifest,
+    ReportContext, ReportSource, ServiceKind,
+};
 pub use status::ShimStatus;

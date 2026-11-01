@@ -205,14 +205,31 @@ impl Support {
     }
 }
 
-/// One engine's observed capability. A runtime observation, never device evidence (§3.12).
+/// One engine's observed capability: every `nvstx_engine_caps_t` field (task 2a part ii, plan R1). A runtime
+/// observation, never device evidence (§3.12). A limit of 0 means unavailable, not "no limit".
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EngineObservation {
     pub engine_kind: u32,
     pub support: Support,
     pub max_task_bytes: u64,
     pub max_sge: u32,
     pub max_outstanding: u32,
+    /// `NVSTX_DIR_*` bits (§3.12 order).
+    pub directions: u32,
+    /// LZ4=bit0, DEFLATE=bit1, AES256_GCM=bit8, EC_MATRIX_<n>=bit16+n.
+    pub algorithms: u64,
+    pub max_ec_k: u16,
+    pub max_ec_m: u16,
+    pub min_alignment: u32,
+    pub block_size_multiple: u32,
+    pub max_token_len: u32,
+    pub max_aad_len: u32,
+    /// Per-limit bitmask: set = taken from the pinned `vendor-pins.toml` profile, not queried.
+    pub limit_source: u32,
+    pub plaintext_exposure: u32,
+    /// Empty = the vendor library exposes none.
+    pub vendor_lib_version: String,
 }
 
 impl EngineObservation {
@@ -226,12 +243,22 @@ impl EngineObservation {
     }
 }
 
-/// One discovered device.
+/// One discovered device. Fields the vendor API does not expose are `None` (or empty `pci_bdf`): unavailable, never
+/// guessed (§3.12).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeviceObservation {
     pub name: String,
     pub link_layer: u32,
     pub engines: Vec<EngineObservation>,
+    pub pci_bdf: String,
+    pub fw_version: Option<String>,
+    pub psid: Option<String>,
+    pub part_number: Option<String>,
+}
+
+fn non_empty(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// The process's single native context (§3.2 step 5). Devices, regions and engines share it (part B3b), so it is
@@ -398,8 +425,23 @@ impl NativeContext {
                         max_task_bytes: c.max_task_bytes,
                         max_sge: c.max_sge,
                         max_outstanding: c.max_outstanding,
+                        directions: c.directions,
+                        algorithms: c.algorithms,
+                        max_ec_k: c.max_ec_k,
+                        max_ec_m: c.max_ec_m,
+                        min_alignment: c.min_alignment,
+                        block_size_multiple: c.block_size_multiple,
+                        max_token_len: c.max_token_len,
+                        max_aad_len: c.max_aad_len,
+                        limit_source: c.limit_source,
+                        plaintext_exposure: c.plaintext_exposure,
+                        vendor_lib_version: c_string(&c.vendor_lib_version),
                     })
                     .collect(),
+                pci_bdf: c_string(&info.pci_bdf),
+                fw_version: non_empty(c_string(&info.fw_version)),
+                psid: non_empty(c_string(&info.psid)),
+                part_number: non_empty(c_string(&info.part_number)),
             });
         }
         Ok(out)

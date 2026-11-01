@@ -1,0 +1,54 @@
+{
+  "schema": "nv-stx.ffi.capability-report/1",
+  "node_id": "nd_0123456789abcdefghjkmnpqrs",
+  "boot_id": "0123456789abcdef0123456789abcdef",
+  "observed_monotonic_ns": 1000000000,
+  "observed_wall_clock_advisory": null,
+  "shim": {
+    "abi": "1.0",
+    "build_flags": 2,
+    "null_backend": true,
+    "tree_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "vendor_pins_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "seam_version": "0.1",
+    "vendor_profile": "dev-bf3-b3220-doca-3_5_0098",
+    "compiler": "15.2.0"
+  },
+  "source": { "service": "storage", "provider": "capability-probe", "provider_generation": 0 },
+  "vendor_pins_profile": "dev-bf3-b3220-doca-3_5_0098",
+  "devices": [
+    {
+      "name": "nvstx_null0",
+      "link_layer": "eth",
+      "engines": [
+        {
+          "kind": "doca_dma",
+          "kind_code": 4,
+          "observed": "simulated",
+          "qualification": { "state": "unqualified", "reason": "no qualification row for profile dev-bf3-b3220-doca-3_5_0098" },
+          "policy": "admitted",
+          "effective": { "state": "usable_development_only", "label": "simulated" },
+          "limits": { "max_task_bytes": 1073741824, "max_sge": 1, "max_outstanding": 256, "max_ec_k": 0, "max_ec_m": 0, "min_alignment": 1, "block_size_multiple": 1, "max_token_len": 0, "max_aad_len": 0, "limit_source": 0 },
+          "directions": ["read", "write"],
+          "algorithms": [],
+          "plaintext_exposure": "ordinary_device_memory",
+          "vendor_lib_version": "null-backend"
+        },
+        {
+          "kind": "doca_aes_gcm",
+          "kind_code": 3,
+          "observed": "not_implemented",
+          "qualification": { "state": "unqualified", "reason": "no qualification row for profile dev-bf3-b3220-doca-3_5_0098" },
+          "policy": "admitted",
+          "effective": { "state": "not_implemented" },
+          "limits": { "max_task_bytes": 0, "max_sge": 0, "max_outstanding": 0, "max_ec_k": 0, "max_ec_m": 0, "min_alignment": 0, "block_size_multiple": 0, "max_token_len": 0, "max_aad_len": 0, "limit_source": 0 },
+          "directions": [],
+          "algorithms": [],
+          "plaintext_exposure": "none"
+        }
+      ]
+    }
+  ],
+  "cuobject_client_limits": null,
+  "claim_class": "runtime_observed"
+}
