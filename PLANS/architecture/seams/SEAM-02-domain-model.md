@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (derives the trusted RequestContext at ingress, keys its placement cache by DM identities); **nv-stx-storage** (re-validates context claims, resolves public versions to internal generations, stamps ownership and representation tags on every record); **nv-stx-kms** (consumes namespace, security-domain, bucket-encryption-profile and key-profile identities; rejects unknown or weaker profiles); **nv-stx-agent** with its built-in management host (serves DM identities over `/v1/...`, node scope `authority_scope=node` plus `node_id`, allocates tenant/namespace/bucket IDs through CP-023 and the metadata authority); **nv-stx-console** (stores node identity, binding and credential generations; never customer identities); **nv-stx-verifier** (issues admission results keyed by node identity, service role and admission generation); **extension host and plugin workers** (receive broker-derived invocation context built from DM types; cannot mint or widen it); **nv-stxctl** (parses and prints DM text encodings, sends object keys only in request bodies); **nv-stx-plugin** and the **PDK MCP adapter** (SDK re-exports DM types, golden fixtures, templates). Third parties: TiKV/PD store DM identities inside MD-encoded keys without interpreting them; HAProxy never sees them; NVIDIA DOCA/NIXL/cuObject see only opaque handles; identity providers supply issuer/subject inputs; external HSM/KMS and backup/telemetry destinations receive scoped references |
 | Owning crates | `crates/nv-stx-types/` (sole owner; `seams-owned = ["SEAM-02"]`) |
 | Consuming crates/services | Every workspace crate except `crates/nv-stx-errors/`, which `nv-stx-types` itself depends on (SEAM-01 §3.3 L0 row; SEAM-20 OD-ERR-01 (a)): `crates/nv-stx-kernel/` (the only crate allowed to mint a RequestContext or a `ResolvedVersion`, and the minter of every authority-issued ID kind; OD-DM-17), `crates/nv-stx-metadata/`, `crates/nv-stx-format/`, `crates/nv-stx-encoded-store/`, `crates/nv-stx-object-io/`, `crates/nv-stx-locks/`, `crates/nv-stx-s3/`, `crates/nv-stx-rpc/`, `crates/nv-stx-transport/`, `crates/nv-stx-topology/`, `crates/nv-stx-net/`, `crates/nv-stx-identity/`, `crates/nv-stx-auth/`, `crates/nv-stx-kms-client/`, `crates/nv-stx-kms-proto/`, `crates/nv-stx-kms-core/`, `crates/nv-stx-console-proto/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-mgmt-api/`, `crates/nv-stx-telemetry/`, `crates/nv-stx-config/`, `crates/nv-stx-admission/`, `crates/nv-stx-testkit/`; services `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`; providers `providers/cp-0xx-*`; plugins `plugins/*`; tools `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/` |
-| Machine-readable schemas | `schemas/records/dm/id-kinds.v1.json`, `schemas/records/dm/names.v1.json`, `schemas/records/dm/generations.v1.json`, `schemas/records/dm/namespace-security-profile.v1.json`, `schemas/records/dm/bucket-encryption-profile.v1.json`, `schemas/records/dm/bucket-transform-config.v1.json`, `schemas/records/dm/representation-codes.v1.json`, `schemas/records/dm/profile-registry.v1.json`, `schemas/records/dm/request-context-claim.v1.json`, `schemas/records/dm/scoped-token.v1.json`, `schemas/records/dm/lifecycle.v1.json`, `schemas/records/dm/struct-codes.v1.json`, `schemas/records/dm/capabilities.v1.json`, `schemas/openapi/components/dm.v1.json`, golden fixtures under `schemas/records/dm/fixtures/` (all to be created); `schemas/errors/dm.v1.toml` (the §6 codes, domain 0x02, SEAM-20 fragment format; 0.4) |
+| Machine-readable schemas | `schemas/records/dm/id-kinds.v1.json`, `schemas/records/dm/names.v1.json`, `schemas/records/dm/generations.v1.json`, `schemas/records/dm/namespace-security-profile.v1.json`, `schemas/records/dm/bucket-encryption-profile.v1.json`, `schemas/records/dm/bucket-transform-config.v1.json`, `schemas/records/dm/representation-codes.v1.json`, `schemas/records/dm/profile-registry.v1.json`, `schemas/records/dm/request-context-claim.v1.json`, `schemas/records/dm/scoped-token.v1.json`, `schemas/records/dm/lifecycle.v1.json`, `schemas/records/dm/struct-codes.v1.json`, `schemas/records/dm/capabilities.v1.json`, `schemas/openapi/components/dm.v1.json`, golden fixtures under `schemas/records/dm/fixtures/`; `schemas/errors/dm.v1.toml` (the §6 codes, domain 0x02, SEAM-20 fragment format; 0.4). As of 0.9, `id-kinds.v1.json`, `struct-codes.v1.json` and `schemas/errors/dm.v1.toml` exist; the other files listed are still to be created |
 | Architecture sources | MVP §1 (L18, L24, L34, L40, L47), §3 (L177, L218, L256, L258-L283), §4 (L322-L349), §5 (L357-L375), §6 (L385-L501), §7 (L528-L572), §8 (L576-L584), §9 (L590-L613), §10 (L619-L653, L671-L674, L726-L738), §11 (L758-L808), §12 (L822, L840, L866, L882, L954, L971, L973), §13 (L977-L985), §14 (L1001), §15 (L1047), §16 (L1089, L1111, L1129, L1137), §17 (L1203), §18 (L1250-L1337), §20 (L1428-L1511), §21 (L1554-L1585), §23 (L1688, L1764); ADMIN §1.1 L34, §1.3 L64, §2 L89, §3 L98-L102, §3.1 L116, §4 L141-L154, §5 L176-L180, §6 L206-L210, §9.1 L271, §9.4 L316; MKT §1, §3, §4, §6, §7, §9; CPD §1, §2, §4, §7; PDE §2, §3, §7; DIST §4 L115; PCFG §2 L28-L50, §3 L54, §4 L97; COV §1-§9; CONF preamble L5, §1 L15-L19, §1.2-§1.4, §5.2, §8 L330, §13.2 L499, §14 C1 L533-L539, §14 C6 L589, §15; FPC §2 L30, §3, §5; FUTURE-FEATURES §Shared requirements L208; FUTURE-AI-DATA-CENTER-PLAN §3 L42, L51; CHECK L11, L145, L154; later additions in this draft: MVP §6 L420, §7 L540, §18 L1303, L1364; cross-seam audit additions: MVP §3 L262, §7 L550-L552, L566, §15 L1017, ADMIN §1.1 L38, MKT §4 L151, §6 L226 |
 
 ## 1 Purpose and boundary
@@ -363,13 +363,13 @@ halfway (MVP §6 L494).
 | `InternalGenerationId` | `Id128`, kind `gn` | When the storage kernel creates a write candidate (PUT, COPY destination, multipart completion candidate, metadata replacement, restore/import publication); one candidate publishes at most once; an abandoned candidate's ID is never reused [PROPOSED] | Binding tuple for pins, hints, capabilities, manifests |
 | `VersionSeq` | `u64` (`NonZeroU64`), strictly increasing per `(bucket, key)` | Inside the publication transaction as `head.last_seq + 1` [PROPOSED] | Newest-first ordering of versions and delete markers; distinguishes successive `null` versions |
 | `PublicVersionId` | `Null` or `Versioned(token)`; text `null` or `1` followed by the 26-character base32 of the generation ID (27 characters) [PROPOSED, OD-DM-02] | At publication: `Versioned` when the bucket's versioning state is `Enabled`, `Null` when `Unversioned` or `Suspended` | S3 API alias only |
-| `PublicVersionSelector` | `Current`, `Null`, `Id(PublicVersionId)` | From the request | Input to resolution |
+| `PublicVersionSelector` | `Current`, `Null`, `Id(VersionToken)` (0.9: `Id` carries the token, so `Null` has one spelling only) | From the request | Input to resolution |
 | `VersionKind` | `Object` or `DeleteMarker` | At publication | S3 semantics (SEAM-07) |
 
 ```rust
 // crates/nv-stx-types/src/version.rs
 pub enum PublicVersionId { Null, Versioned(VersionToken) }
-pub enum PublicVersionSelector { Current, Null, Id(PublicVersionId) }
+pub enum PublicVersionSelector { Current, Null, Id(VersionToken) }   // 0.9: was Id(PublicVersionId), which let Id(Null) duplicate Null
 
 /// Output of the kernel after SEAM-03 resolution: SEAM-03 returns an unminted `VersionRecordView`, and
 /// nv-stx-kernel (the only crate allowed to call this constructor, OD-DM-17) builds this after the ownership check.
@@ -388,6 +388,19 @@ lookup without a separate alias index. Because the token is checked against the 
 the request's own `(namespace, bucket, exact key)`, a token copied from another key, bucket or namespace
 resolves to `NoSuchVersion` and discloses nothing. Internal code never keys anything by `PublicVersionId`:
 the type has no `Hash` impl.
+
+[PROPOSED] (0.9) DM-CBE variant codes. These follow the §3.16 enum rule: a 2-byte variant code then the payload, no
+struct header (embedded values), and code `0x0000` or any unlisted code is `MalformedEncoding`. A `VersionToken`
+payload is the generation's 16 bytes and decodes through `VersionToken`'s own refusals, so an all-zero generation
+is `InvalidId`.
+
+| Type | `0x0001` | `0x0002` | `0x0003` |
+|---|---|---|---|
+| `VersionKind` | `Object` | `DeleteMarker` | - |
+| `PublicVersionId` | `Null` | `Versioned` + token (16 B) | - |
+| `PublicVersionSelector` | `Current` | `Null` | `Id` + token (16 B) |
+
+Codes are append-only. Each value has exactly one encoding, and decoding an encoding gives the value back (CT-DM-29).
 
 ### 3.5 Uploads, parts, manifests, records and opaque handles
 
@@ -1239,6 +1252,22 @@ different generations, so a set never claims two generations of one guard; a zer
 duplicate or unsorted pair and more than 1,024 pairs are rejected. The digest (SEAM-14 §3.12: first 16 bytes of
 SHA-256 over these bytes) is SEAM-14's, computed in `nv-stx-auth`; `nv-stx-types` holds no cryptography.
 
+### 3.13c Action IDs (0.9)
+
+[PROPOSED] `ActionId` (module `action`) is the type of a SEAM-14 §3.9 action identifier. SEAM-14 owns its meaning,
+its planes and the `actions.v1.json` registry. DM hosts the text type for the same reason as §3.13b: SEAM-03's
+`nv-stx-metadata` names it (`CredentialAnswer.restriction`, SEAM-03 §3.16) and has no same-layer edge to
+`nv-stx-auth` (SEAM-03 §3.2). `nv-stx-auth::action` re-exports it.
+
+| Rule | Text |
+|---|---|
+| Grammar | `<plane>:<name>` with exactly one `:`. `plane` is one of `s3`, `nvstx`, `mgmt`, `console` or `dev`. The retired `node` and `recovery` planes are refused (SEAM-14 §3.9) |
+| Name | 1..=120 bytes of `[A-Za-z0-9._]`. It neither starts nor ends with `.` and contains no `..`. SEAM-17 operation names keep their underscores (SEAM-14 OD-AUZ-09) |
+| Length | The whole text is at most 128 bytes (`ACTION_ID_MAX`) |
+| Refusal | Any other text is `DomainError::InvalidName { kind: NameKind::ActionId }`, which maps to `DM_INVALID_NAME`. No normalisation, case folding or trimming: the bytes are the identity |
+| Forms | Text: the identifier itself, also in JSON. DM-CBE: 2-byte big-endian length then the bytes; a length above 128, or bytes that break a rule above, are refused on decode |
+| Not here | Registry membership. Whether an action exists (`actions.v1.json`), and its plane-specific semantics, are checked by `nv-stx-auth`, not by the text type |
+
 ### 3.14 Namespace-bound scoped tokens and object references
 
 [ARCH] Continuation tokens, upload IDs, lock tokens and restore handles cannot be replayed in another
@@ -1383,6 +1412,8 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | `ProfileRef` | the profile ID as a name type (1-byte length + bytes) then `version` u16; no struct header (an embedded value, like `TypedId`) |
 | `TenantScope`, `NamespaceScope` | their IDs in declared order (16 / 32 bytes); no struct header (fixed composites of IDs) |
 | `PolicyGuardKey`, `PolicyGuardSet` | the enum and set forms below, with the variant codes and rules of §3.13b; no struct header (0.7) |
+| `VersionKind`, `PublicVersionId`, `PublicVersionSelector` | the enum form with the variant codes of §3.4; no struct header (0.9) |
+| `ActionId` | 2-byte big-endian length (at most 128) then the bytes, re-validated against §3.13c on decode; no struct header (0.9) |
 | `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
 | set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject; a count that the remaining bytes cannot hold ⇒ reject before any allocation |
@@ -1509,6 +1540,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | `generation` | `Generation<K>` and all aliases, `LockTokenKeyGeneration`, `FencingCounter`, `LockSessionId`, `WriterFenceRef`, `GenerationPins` (§3.8) |
 | `guard` | `PolicyGuardKey`, `PolicyGuardSet` (semantics SEAM-14 §3.12; re-exported by `nv-stx-auth::guard`; SEAM-03 OD-MD-25 (a)) (§3.13b) |
 | `processing` | `ReleaseState` (semantics SEAM-16 §3.16.3; home per SEAM-16 OD-EXT-02 recommended default (a), still open; no DM-CBE form: SEAM-03 §3.6.7 encodes it in the `0x81` body; 0.8) |
+| `action` | `ActionId`, `ACTION_ID_MAX` (semantics SEAM-14 §3.9; re-exported by `nv-stx-auth::action`) (§3.13c, 0.9) |
 | `profile` | `NamespaceSecurityProfile`, `BucketEncryptionProfile`, `BucketTransformConfig`, profile and capability registries (§3.9-§3.12) |
 | `repr` | `ReprTag`, `RecordRepresentation`, registry (§3.11) |
 | `context` | `RequestContext`, `ContextClaim`, `ExtensionContext`, `CapabilityBinding`, `EndpointBinding` (§3.13) |
@@ -1565,6 +1597,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | INV-DM-39 | No DM type models a per-namespace dedicated volume/filesystem, database, service instance, node, device or LB pool | [ARCH] (MVP §5 L361; MKT §3 L84; PCFG §3 L54; MVP §12 L822) | CT-DM-18 |
 | INV-DM-40 | Every ID-kind prefix and every ID Rust type name is unique across the §3.2 registry, each type has exactly one kind, and each code lies in its owning range; every DM-CBE struct code is unique, non-zero and inside its owning seam's block (§3.16a) | [PROPOSED] | CT-DM-26 |
 | INV-DM-41 | A `Suspended` namespace carries exactly one `suspension_reason`, and no other state carries one. While it is `dr_fenced`, `reactivate` and restore promotion are refused, so a DR-fenced old authority does not resume as writer authority for its `NamespaceId` (it can leave only as OD-DM-21 allows) | [ARCH] DR promotion fences the old authority and there is no second writer authority without a global quorum; restore never revives old writer ownership; a returning old node stays quarantined until reconciled (MVP §7 L572; MVP §6 L466; MVP §17 L1208) + [PROPOSED] reason field and delete-only exit (OD-DM-21) | CT-DM-27 |
+| INV-DM-42 | Each `VersionKind`, `PublicVersionId`, `PublicVersionSelector` and `ActionId` value has exactly one DM-CBE encoding, and a decoder refuses every other byte string (an unknown variant code, a zero or truncated token, an `ActionId` breaking §3.13c). A selector never spells `Null` twice | [PROPOSED] (0.9) | CT-DM-29 |
 
 ## 5 Versioning and compatibility
 
@@ -1639,6 +1672,11 @@ Rules:
 
 - [ARCH] Missing, inconsistent or stale ownership causes rejection (MVP §6 L413); a cached route never grants
   object access (MVP §6 L426); a cached miss never proves `NoSuchKey` (MVP §12 L882).
+- [PROPOSED] (0.9) The registered messages of `DM_OWNERSHIP` ("Access denied.") and `DM_TOMBSTONED` ("The resource
+  does not exist.") are neutral. They say nothing about another scope, about the resource existing elsewhere, or
+  about it having been deleted, so a tombstoned resource reads like one that never existed [ARCH] (MVP §18 L1298;
+  ADMIN §3 L102). Rendering still goes through SEAM-20's concealment table; the neutral text keeps
+  `NvStxError`'s `Display` and every log line from disclosing what the rendered response conceals.
 - [ARCH] A required decoder/provider missing for an existing record causes an explicit error, never
   reinterpretation as raw data (MVP §9 L605).
 - [PROPOSED] `StaleGeneration` during claim re-validation: the receiver re-reads current authority once; if
@@ -1798,9 +1836,10 @@ row); the DM-specific items mapped onto each stage are [PROPOSED].
 | CT-DM-23 | Principal binding: two identities with same email/username from different providers or realms map to different principals; authentication result carrying roles is rejected by type | unit |
 | CT-DM-24 | Redaction: `format!("{:?}", key)` contains no key bytes; DM ID types do not implement SEAM-18's metric-label trait; `ContextClaim` serialization contains no secret-typed field | unit + compile-fail |
 | CT-DM-25 | Node identity: `NodeId` unchanged across development enable/disable on the card; replacement media registered with new `MediaId` | real-card |
-| CT-DM-26 | Registry consistency (`cargo xtask codegen --check`): duplicate ID prefix, duplicate ID Rust type name, ID code outside its owning range, duplicate or zero struct code, struct code outside the owning seam's block, duplicate or zero capability `compact_code` each fail; a retired ID row (0x001C, 0x00F1) emits no Rust type and its code and prefix stay reserved; the generated registries match `id-kinds.v1.json`, `struct-codes.v1.json` and `capabilities.v1.json` (INV-DM-40) | unit (static) |
+| CT-DM-26 | Registry consistency (`cargo xtask codegen --check`): duplicate ID prefix, duplicate ID Rust type name, ID code outside its owning range, duplicate or zero struct code, struct code outside the owning seam's block, duplicate or zero capability `compact_code` each fail; a retired ID row (0x001C, 0x00F1) emits no Rust type and its code and prefix stay reserved; the generated registries match `id-kinds.v1.json`, `struct-codes.v1.json` and `capabilities.v1.json` (INV-DM-40). Since 0.9 the row also states the printable-line rule the generator already enforces: each registry `semantics` text and the `x-nv-stx-seam-version` header are one printable line, with no control character and no `*/`, because they are rendered into `///` comments of the generated file (`tools/xtask/src/dm_registry.rs`) | unit (static) |
 | CT-DM-27 | Suspension reason. `suspend` and `Restoring → Suspended` set `operator`. The DR fence from `Unavailable`, `Active` and `Suspended` (`operator`) sets `dr_fenced`, advances `NamespaceEpoch`, sets LK `fence_state = fenced{successor_ref}` and issues `SetKeyDomainState(Suspended)` (fixture KMS). On a `dr_fenced` namespace, `reactivate`, restore promotion and a second DR fence return `IllegalTransition`, and `delete` succeeds. Every transition out of `Suspended` clears the reason. A lifecycle record that is `Suspended` with no reason, or carries a reason in any other state, is rejected on decode, and so is a reason code of `0x0000` or an unknown code. DM-CBE golden bytes for both reasons | unit + golden-fixture + real-card |
 | CT-DM-28 | `ArtifactDigest` (§3.7b): `"sha256:"` + 64 lowercase hex round-trips through text and JSON. Uppercase hex, a missing or other algorithm prefix, 63 or 65 hex digits and a non-string JSON value are rejected. DM-CBE is exactly the 32 bytes. A unit test in `nv-stx-package` assigns a `nv_stx_package::ArtifactDigest` to a `nv_stx_types::ArtifactDigest` binding, which proves they are the same type | unit + golden-fixture |
+| CT-DM-29 | Version-type and `ActionId` encodings (INV-DM-42). **PRESERVE:** each variant of `VersionKind`, `PublicVersionId` and `PublicVersionSelector` encodes to the hand-written §3.4 bytes and decodes back; `s3:GetObject`, `mgmt:system.plugin_installations.create`, `console:devices.approve`, `nvstx:derived.create`, `dev:x` and a 128-byte identifier parse, round-trip as text and DM-CBE, and serialise as the JSON string. **DENY:** code `0x0000` and the first unlisted code of each enum; a truncated token, trailing bytes, an all-zero token under `Versioned`/`Id`; `node:x`, `recovery:x`, `foo:x`, `s3:`, `:x`, `s3`, `s3:a:b`, `s3:a..b`, `s3:.a`, `s3:a.`, `s3:a b`, `s3:a*`, `s3:a-b`, a 129-byte identifier and a DM-CBE length of 129. **Falsification:** removing the plane check makes `node:x` parse | unit + golden-fixture |
 
 ## 11 Related seams
 
@@ -2067,3 +2106,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.6 | 1 November 2026 | XO ruling on OD-DM-08 (lane nv-stx; WP-M0-07 Gate A): the custody 0.5 left open (console-scoped tokens, and node-scoped tokens on a node with no cluster ring yet) is split out as SEAM-13 OD-ID-25 (SEAM-13 0.4), owned with SEAM-17 and SEAM-23 and decided at Gate B, and OD-DM-08 closes at (d). §3.14 points to OD-ID-25. With OD-DM-05, -17 and -20, every SEAM-02 Gate A decision is now closed. No type, code or encoding changed |
 | 0.7 | 1 November 2026 | Policy guard keys (lane nv-stx, WP-M0-07; the XO's order; SEAM-03 OD-MD-25 closed (a) with nv-stx5, the SEAM-03 owner lane, on #220). New §3.13b [PROPOSED]: `PolicyGuardKey` (variant codes `0x0001`-`0x000A`, one per SEAM-14 §3.12 kind except `ObjectSecurity`, which the head guard covers; the namespace is the transaction's) and `PolicyGuardSet` (sorted `(key, generation)` pairs, one generation per key, non-zero generations, at most 1,024 pairs), declared in `nv-stx-types` module `guard` with their DM-CBE form; §3.16 encoding row; §3.18 `guard` module. SEAM-14 keeps kinds, semantics, stripe function and digest; `nv-stx-auth::guard` re-exports (SEAM-14 0.4); SEAM-03 0.4 records the closure. Also implements §3.3 `FolderPrefix` (0-1,024 bytes of UTF-8, raw bytes, redacted `Debug`, no `Display`), which `Folder` carries. No existing type, code or encoding changed |
 | 0.8 | 2 November 2026 | §3.14 allocates `token_kind` 8 "read plan (MD)" for the SEAM-03 §3.16 `ReadPlanToken` (lane nv-stx5, WP-M0-11 task 7; owner ruling of 1 November 2026 by lane nv-stx; SEAM-03 0.5 defines the payload). Sealed and opened inside CP-019 with the `cp019-token-root` ring like kind 1; the envelope always sets has-bucket. Reserved kinds become 9-255. The §3.18 `token` row and the §11 MD row name kind 8. §3.18 gains the `processing` module, which hosts SEAM-16's `ReleaseState` under OD-EXT-02's recommended default (a) without closing it. No existing kind, field or encoding changed |
+| 0.9 | 2 November 2026 | Follow-ups from the #180 retro-gate review and the DM slice 4 plan (lane nv-stx, WP-M0-07; XO order of 2 November 2026). 0.8 is #254's (token kind 8). **§6:** the `DM_OWNERSHIP` and `DM_TOMBSTONED` messages become neutral ("Access denied.", "The resource does not exist."), so neither discloses foreign scope, existence elsewhere or deletion; names, ordinals, kinds and `message_id`s are unchanged. **§3.4:** `PublicVersionSelector::Id` carries a `VersionToken` (was `PublicVersionId`, which let `Id(Null)` duplicate `Null`); DM-CBE variant codes for `VersionKind`, `PublicVersionId` and `PublicVersionSelector`. **New §3.13c:** `ActionId`, the SEAM-14 §3.9 action identifier hosted here for SEAM-03's metadata crate (grammar, 128-byte bound, `NameKind::ActionId` → `DM_INVALID_NAME`, DM-CBE length-prefixed form); SEAM-14 0.5 re-exports it. **§3.16** and **§3.18:** rows for both. **CT-DM-26** now states the printable-line rule the generator enforces. **Header L13:** says which listed files exist. **Added:** INV-DM-42, CT-DM-29. The selector change is a source-level change with no stored encoding before 0.9 (the type had no DM-CBE form), so no stored byte changes |

@@ -113,12 +113,11 @@ fn ct_dm_06_selector_from_the_version_id_parameter() {
         PublicVersionSelector::Null
     );
     let s = PublicVersionSelector::from_version_id_param(Some(EXAMPLE)).unwrap();
-    assert_eq!(s, PublicVersionSelector::Id(EXAMPLE.parse().unwrap()));
-    // `null` is never wrapped as Id(Null)
-    assert_ne!(
-        PublicVersionSelector::from_version_id_param(Some("null")).unwrap(),
-        PublicVersionSelector::Id(PublicVersionId::Null)
-    );
+    let PublicVersionId::Versioned(token) = EXAMPLE.parse::<PublicVersionId>().unwrap() else {
+        panic!("the example is versioned")
+    };
+    assert_eq!(s, PublicVersionSelector::Id(token));
+    // SEAM-02 INV-DM-42: since 0.9 `Id` carries a `VersionToken`, so `Id(Null)` cannot even be written; `null` is only `Null`
     assert_eq!(
         PublicVersionSelector::from_version_id_param(Some("latest")),
         Err(DomainError::NonCanonicalText)

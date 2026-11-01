@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-02"
-x-nv-stx-seam-version = "0.8"
+x-nv-stx-seam-version = "0.9"
 
 # SEAM-02 domain-model codes, domain 0x02 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings and table order: SEAM-02 §6 (ordinals 1-20 in that order, codes listed left to right within a row). Kind
@@ -190,7 +190,7 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "dm.ownership"
-message        = "The resource is not in the caller's scope."
+message        = "Access denied."
 status         = "active"
 since          = "0.4"
 source         = "(MVP §6 L413); SEAM-02 §6, §3.1 (INV-DM-18, INV-DM-33); SEAM-20 §3.6, rendered through §3.9 concealment"
@@ -242,7 +242,7 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "dm.tombstoned"
-message        = "The resource no longer exists."
+message        = "The resource does not exist."
 status         = "active"
 since          = "0.4"
 source         = "SEAM-02 §6 (INV-DM-27); SEAM-20 §3.6"

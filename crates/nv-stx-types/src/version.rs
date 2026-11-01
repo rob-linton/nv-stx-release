@@ -175,13 +175,13 @@ pub enum PublicVersionSelector {
     Current,
     /// `versionId=null`.
     Null,
-    /// A versioned `versionId`.
-    Id(PublicVersionId),
+    /// A versioned `versionId` (SEAM-02 0.9: the token itself, so `Null` has one spelling only).
+    Id(VersionToken),
 }
 
 impl PublicVersionSelector {
     /// The selector for an S3 `versionId` query parameter: absent is `Current`, `null` is `Null`, any other value
-    /// must be a canonical versioned `versionId` (never `Id(PublicVersionId::Null)`).
+    /// must be a canonical versioned `versionId`.
     ///
     /// # Errors
     /// The [`PublicVersionId`] parse error for any other spelling.
@@ -190,7 +190,7 @@ impl PublicVersionSelector {
             None => Ok(Self::Current),
             Some(s) => match s.parse::<PublicVersionId>()? {
                 PublicVersionId::Null => Ok(Self::Null),
-                v @ PublicVersionId::Versioned(_) => Ok(Self::Id(v)),
+                PublicVersionId::Versioned(t) => Ok(Self::Id(t)),
             },
         }
     }
@@ -203,6 +203,75 @@ pub enum VersionKind {
     Object,
     /// A delete marker (no manifest, no logical length).
     DeleteMarker,
+}
+
+impl Cbe for VersionToken {
+    /// The generation's 16 bytes; an all-zero generation is `InvalidId` (SEAM-02 §3.4, 0.9).
+    fn encode(&self, w: &mut Writer) {
+        self.0.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self(InternalGenerationId::decode(r)?))
+    }
+}
+
+// SEAM-02 INV-DM-42: one encoding per value; `0x0000` and every unlisted variant code are refused, never mapped
+impl Cbe for VersionKind {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(match self {
+            Self::Object => 0x0001,
+            Self::DeleteMarker => 0x0002,
+        });
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::Object),
+            0x0002 => Ok(Self::DeleteMarker),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+// SEAM-02 INV-DM-42: one encoding per value; unlisted variant codes are refused
+impl Cbe for PublicVersionId {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Null => w.u16(0x0001),
+            Self::Versioned(t) => {
+                w.u16(0x0002);
+                t.encode(w);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::Null),
+            0x0002 => Ok(Self::Versioned(VersionToken::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+// SEAM-02 INV-DM-42: one encoding per value, and `Null` has one spelling (`Id` carries a token, never `Null`)
+impl Cbe for PublicVersionSelector {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Current => w.u16(0x0001),
+            Self::Null => w.u16(0x0002),
+            Self::Id(t) => {
+                w.u16(0x0003);
+                t.encode(w);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::Current),
+            0x0002 => Ok(Self::Null),
+            0x0003 => Ok(Self::Id(VersionToken::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
 }
 
 #[cfg(test)]

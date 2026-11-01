@@ -124,6 +124,36 @@ mod tests {
         out
     }
 
+    /// SEAM-02 §6 (0.9), against oracles the DM fragment is not the source of: the SEAM-20 concealed codes
+    /// (`err.v1.toml`) and the quoted text of the SEAM-02 §6 rule.
+    /// DENY: `DM_OWNERSHIP` and `DM_TOMBSTONED` say exactly what a concealed denial and a concealed absence say, so
+    /// their text tells a caller nothing about another scope or a deletion. PRESERVE: a non-concealing code keeps its
+    /// own message, so the comparison is not vacuously equal for every code.
+    #[test]
+    fn dm_ownership_and_tombstoned_messages_are_neutral() {
+        let msg = |n: &str| {
+            registry::lookup_name(n)
+                .unwrap_or_else(|| panic!("{n} is not registered"))
+                .message()
+        };
+        assert_eq!(msg("DM_OWNERSHIP"), msg("ERR_CONCEALED_DENIED"));
+        assert_eq!(msg("DM_TOMBSTONED"), msg("ERR_CONCEALED_NOT_FOUND"));
+        for (code, text) in [
+            ("DM_OWNERSHIP", "(\"Access denied.\")"),
+            ("DM_TOMBSTONED", "(\"The resource"),
+        ] {
+            assert!(
+                SEAM02.contains(&format!("`{code}` {text}")),
+                "SEAM-02 §6 quotes {code}'s neutral message"
+            );
+        }
+        // PRESERVE
+        let other = msg("DM_ILLEGAL_TRANSITION");
+        assert!(!other.is_empty());
+        assert_ne!(other, msg("ERR_CONCEALED_DENIED"));
+        assert_ne!(other, msg("ERR_CONCEALED_NOT_FOUND"));
+    }
+
     /// SEAM-02 §6 (0.4), against documents the fragment is not generated from: every `DM_*` code of SEAM-02 §6 is
     /// registered with that row's kind and retry class, SEAM-20 §3.6 agrees wherever it lists the code, and the
     /// registry holds no `DM_*` code the table lacks.

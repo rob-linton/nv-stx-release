@@ -15,6 +15,8 @@ pub enum NameKind {
     HardwareClass,
     /// A folder prefix: 0-1,024 bytes of UTF-8 (SEAM-02 §3.3, 0.7).
     FolderPrefix,
+    /// An action identifier `<plane>:<name>`, at most 128 bytes (SEAM-02 §3.13c, 0.9).
+    ActionId,
 }
 
 impl fmt::Display for NameKind {
@@ -23,6 +25,7 @@ impl fmt::Display for NameKind {
             Self::ProfileId => f.write_str("profile identifier"),
             Self::HardwareClass => f.write_str("hardware class"),
             Self::FolderPrefix => f.write_str("folder prefix"),
+            Self::ActionId => f.write_str("action identifier"),
         }
     }
 }

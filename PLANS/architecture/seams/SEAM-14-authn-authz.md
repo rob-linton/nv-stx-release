@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -126,7 +126,8 @@ crates/nv-stx-auth/                 [package.metadata.nv-stx] seams-owned = ["SE
   src/s3cred.rs                     S3CredentialRecord, CredentialRestriction, CredentialAuthority, DerivedSigningKey;
                                     no nv-stx-s3 or nv-stx-net edge (SEAM-01 §3.3): SEAM-07's SigningKeyProvider
                                     is implemented in services/nv-stx-lb (below)
-  src/action.rs                     ActionId registry, generated from schemas/records/auz/actions.v1.json
+  src/action.rs                     re-exports nv_stx_types::action::ActionId (the text type, SEAM-02 §3.13c, 0.5);
+                                    the ActionDescriptor registry, generated from schemas/records/auz/actions.v1.json
   src/rbac.rs                       Role, RoleBinding, ResourceScope, Condition, effective permission, delegation check
   src/bucket_policy.rs              BucketPolicy grammar, validation, evaluation helper
   src/decision.rs                   AuthorizationEvaluator trait, AuthzRequest, AuthzDecision, DecisionBinding
@@ -763,8 +764,19 @@ Node-scoped roles bind the same `mgmt:` IDs with `ScopeKind::Node`; the first dr
 + console operation name` (SEAM-23, for example `console:devices.approve`). Consumers spell actions only in these
 forms: SEAM-17 (`RouteSpec.action`), SEAM-23 (`console:`), SEAM-24 (backup and restore `mgmt:` IDs), SEAM-25 (billing
 `mgmt:` IDs) and SEAM-13 (separately authorized evidence reads as `mgmt:` IDs); a bare `billing.invoice.finalize` or
-`attestation.evidence.read` is not an `ActionId`. Registry entry (`actions.v1.json`, append-only, `mgmt:` rows
-written by SEAM-17's `xtask codegen`):
+`attestation.evidence.read` is not an `ActionId`.
+
+[PROPOSED] (0.5) The text bounds, enforced by the type for every action (SEAM-02 §3.13c, INV-AUZ-61, CT-AUZ-60):
+- exactly one `:`, and a plane from the five above;
+- a name of 1..=120 bytes of `[A-Za-z0-9._]`, which neither starts nor ends with `.` and contains no `..`;
+- at most 128 bytes in total.
+
+The type is `nv_stx_types::action::ActionId`, declared in `nv-stx-types` because SEAM-03's `nv-stx-metadata` carries
+action identifiers (`CredentialAnswer.restriction`) and has no edge to this crate (the same reason as SEAM-03
+OD-MD-25 (a)); `nv-stx-auth::action` re-exports it. The type checks the grammar only: whether an action exists is
+the registry's question, below.
+
+Registry entry (`actions.v1.json`, append-only, `mgmt:` rows written by SEAM-17's `xtask codegen`):
 
 ```rust
 // crates/nv-stx-auth/src/action.rs
@@ -1342,7 +1354,7 @@ pub struct DestinationGrant {                    // destination-grant.v1.json
     pub grant_id: DestinationGrantId, pub scope: NamespaceScope,
     pub source_binding: (BindingId, BindingGeneration),
     pub destination: (BucketId, Option<FolderPrefix>),
-    pub actions: Vec<ActionId>,                  // e.g. derived.create, s3:PutObject
+    pub actions: Vec<ActionId>,                  // e.g. nvstx:derived.create, s3:PutObject
     pub granted_by: PrincipalId,                 // destination owner / policy authority
     pub expires_at_ms: Option<u64>, pub generation: u64, pub state: GrantState,
 }
@@ -1760,6 +1772,7 @@ policy, nv-stx-storage workers, transports):
 | INV-AUZ-58 | Namespace credentials, policy and service assignments exist before its endpoint is published; suspension denies new access and fences capabilities; deletion expires credentials; administering two namespaces creates no data-sharing relationship | [ARCH] (MVP §6 L450, L464) | CT-AUZ-55 |
 | INV-AUZ-59 | Limit authority is hierarchical: super administrators set tenant ceilings, tenant administrators namespace/user ceilings, bucket owners bucket limits within parent and owner allocations; no principal raises its own ceiling or parent allocation | [ARCH] (MVP §6 L456; ADMIN §6 L208; ADMIN §4 L144; MVP §1 L28) | CT-AUZ-56 |
 | INV-AUZ-60 | Card registration, console residency, artifact distribution and tenant installation confer no tenant/object authority, no bucket activation and no hardware privilege | [ARCH] (CPD §2 L74; DIST §5 L129-L136; MKT §16 L712; MKT §17 L743) | CT-AUZ-35, CT-AUZ-57 |
+| INV-AUZ-61 | Every `ActionId` passes the §3.9 text bounds when it is built or decoded: one of the five live planes, never the retired `node` or `recovery`, a name of 1..=120 bytes of `[A-Za-z0-9._]` without a leading, trailing or doubled `.`, and at most 128 bytes in all. No surface normalises an action's text | [PROPOSED] (0.5) | CT-AUZ-60 |
 
 ## 5 Versioning and compatibility
 
@@ -1999,6 +2012,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-57 | Configuration authority: system/tenant/namespace/bucket view/edit/reset grants, option pagination/search, foreign IDs, policy revocation and scoped cache reuse; a formerly valid preview is revalidated after a permission, quota or choice change; a tenant template cannot reuse a namespace's secret handle elsewhere; card registration grants no tenant/object authority (PCFG §7 L209; MVP §18 L1348; CPD §2 L74) | golden-fixture + real-card |
 | CT-AUZ-58 | Telemetry authorization: cross-namespace subscription, forged cursor and unauthorized physical-counter access rejected; revocation terminates both channels within the deadline; baseline publisher failure preserves valid fresh contributions only until control/authorization validity expires (MVP §18 L1313, L1315; MVP §16 L1151) | real-card (one card, one rack) |
 | CT-AUZ-59 | Login-attempt throttle (§3.5.1). Unit part, on a simulated monotonic clock: after 5 failures for (account A, source S) the next attempt fails `AUZ_RATE_LIMITED` with `Retry-After` equal to the remaining backoff, takes no hash permit and never reaches the verifier; the backoff doubles per further failure and caps at 900 s; 21 failures for A spread over distinct sources trigger the per-account backoff; an unknown login name gets the same body, status and timing as an existing one; the first backoff emits one `mgt.session.login_throttled` with no login name in clear. Paired permitted controls on the same fixture: account B logs in from S during A's backoff, and A logs in from S with the correct password once the backoff ends; while A's per-account backoff is active, a login of A over `agent.mgmt.local` and a recovery challenge-response login both succeed. Real-card part (DEV-0, against nv-stx-agent): repeated failed `POST /v1/auth/sessions` over management TLS return HTTP 429 with `Retry-After`, paired with a successful login of another account during the backoff and of the same account after it, and a successful local-socket login during the backoff | unit + real-card (DEV-0) |
+| CT-AUZ-60 | `ActionId` text bounds (INV-AUZ-61), run by SEAM-02 CT-DM-29 through `nv_stx_auth::action::ActionId`. **PRESERVE:** `s3:GetObject`, `mgmt:system.plugin_installations.create`, `console:devices.approve`, `nvstx:derived.create`, `dev:x` and a 128-byte identifier. **DENY:** `node:x`, `recovery:x`, an unknown plane, an empty name, a missing or second `:`, a leading, trailing or doubled `.`, a space, `*` or `-`, and 129 bytes | unit |
 
 ## 11 Related seams
 
@@ -2243,3 +2257,4 @@ follow the same append-only rule.
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-AUZ-02 (a) (aligned with SEAM-02 OD-DM-08 (d); ring custody stays SEAM-13 OD-ID-21), OD-AUZ-18 (audience-bound tokens, `Audience::Dev` retired), OD-AUZ-23 (a) and OD-AUZ-24 (a) closed, each row keeping its default text. Three Gate A rows stay open: OD-AUZ-03 waits for the WP-M0-10 task 4 Argon2id measurement on the A78AE (ms per hash and peak RSS at both parameter sets), not yet in committed evidence; OD-AUZ-14 (token shape with SEAM-17) needs the product-owner confirmation this seam's skill requires, routed through the XO; OD-AUZ-14's twin, SEAM-17 OD-MGT-20, is recorded closed in SEAM-17 0.4 and is raised with the XO for the same confirmation. No action, role, code, invariant or test changed |
 | 0.3 | 1 November 2026 | WP-M0-10 Gate A input (lane nv-stx6, lent to WP-M0-10 by the XO; owner nv-stx7): OD-AUZ-03 closed at its recommended default (a), with (b) a selectable named policy, the row keeping its default text. The provider qualification the default asked for is done (`aws-lc-rs` 1.18.2 has no Argon2, WP-M0-10 fact A9), so Argon2id is the pinned pure-Rust `argon2` 0.6.0 (#122). The row's decide-by input, the A78AE timing, is not in committed evidence and is NOT_AVAILABLE while fsp01 is down; the closure records it as owed. Closing before it is safe because the measurement can change only m and t, within the default-to-floor range and the §8 budget, and that change is compatible: §3.4's PHC verifier carries its parameters and stale ones are rehashed at the next login. §3.4's Hash row cites the closure. No action, role, code, invariant or test changed; no code site is tagged OD-AUZ-03 (`check-seams --od-report`). OD-AUZ-14 stays open |
 | 0.4 | 1 November 2026 | Guard-key type home (lane nv-stx, WP-M0-07; the XO's order; SEAM-03 OD-MD-25 closed (a) with nv-stx5, SEAM-03 0.4). §3.12 records that `PolicyGuardKey` and `PolicyGuardSet` are declared with their DM-CBE bytes in SEAM-02 §3.13b (0.7, `nv-stx-types` module `guard`), one variant code per guard kind of the §3.12 table except `ObjectSecurity`, and that the digest is computed over the set's DM-CBE bytes. `nv-stx-auth::guard` re-exports the types (new `nv-stx-auth` → `nv-stx-types` edge, L0 below the contract layer, SEAM-01 §3.3); the stripe function and digest arrive with the first evaluator slice, which adds the hash dependency under SEAM-01 review. No kind, action, role, code, invariant or test changed |
+| 0.5 | 2 November 2026 | `ActionId` gets its text bounds and a type (lane nv-stx, WP-M0-07; the AUZ gap logged on 2 November 2026: `CredentialAnswer.restriction` carried unbounded action texts). §3.9 states the bounds (five live planes, a name of 1..=120 bytes of `[A-Za-z0-9._]` without a leading, trailing or doubled `.`, 128 bytes in all). The type is `nv_stx_types::action::ActionId` (SEAM-02 0.9 §3.13c), re-exported by `nv-stx-auth::action`, because SEAM-03's metadata crate needs it without an auth edge (as OD-MD-25 (a)). §3.1 layout updated. The §3.16 `DestinationGrant` example now spells `nvstx:derived.create`. **Added:** INV-AUZ-61, CT-AUZ-60. No action ID, role, code or registry entry changed. A scan of every seam document found 84 concrete action IDs, and all of them meet the bounds. The other plane-prefixed spellings are not action IDs: selector patterns (`*`, `{list,get,…}`, `<…>`, `|`, which are `ActionSelector` or prose shorthand), `nvstx://` URIs, SEAM-02 CT-DM-29's own DENY examples, and one SEAM-24 changelog row quoting the retired hyphen form |
