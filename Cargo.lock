@@ -1630,6 +1630,7 @@ dependencies = [
 name = "nv-stx-cp-011-crypto-at-rest"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-nvidia",
 ]
 
