@@ -1,7 +1,7 @@
 //! Evidence publication (WP-M0-03 task 6): writes one run's record and raw files to `evidence/runs/<run_id>/`.
 //!
 //! - Files over 1 MiB go under `evidence/runs/<run_id>/lfs/`, which `.gitattributes` routes to Git LFS in this
-//!   repository (SEAM-01 OD-WS-10 default (c)).
+//!   repository (SEAM-01 INV-WS-39; OD-WS-10 closed (c)).
 //! - Every text file and the record are scanned with the shared deny patterns (`crate::secrets`, M0 §6.2). Any hit
 //!   refuses publication and names the file and line, never the match. `secrets_removed` is set only after a clean
 //!   scan.
@@ -13,7 +13,7 @@ use crate::evidence::{BlobRef, RunRecord, validate};
 use crate::runner::sha256_hex;
 use std::path::{Path, PathBuf};
 
-/// Files larger than this go to Git LFS (OD-WS-10 default (c): "files over 1 MiB in Git LFS").
+/// Files larger than this go to Git LFS (INV-WS-39; OD-WS-10 closed (c): "files over 1 MiB in Git LFS").
 pub const LFS_THRESHOLD_BYTES: u64 = 1 << 20;
 
 /// One raw file of a run.
@@ -34,7 +34,7 @@ fn safe_name(s: &str) -> bool {
 
 /// Repository-relative path a blob is published at.
 pub fn blob_path(run_id: &str, b: &Blob) -> String {
-    // SEAM-01 OD-WS-10: files over 1 MiB in Git LFS of this repository (default (c)).
+    // SEAM-01 INV-WS-39 OD-WS-10: files over 1 MiB in Git LFS of this repository (OD-WS-10 closed (c)).
     if b.bytes.len() as u64 > LFS_THRESHOLD_BYTES {
         format!("evidence/runs/{run_id}/lfs/{}", b.name)
     } else {

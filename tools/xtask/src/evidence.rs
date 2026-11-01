@@ -241,7 +241,31 @@ pub fn validate_or_exempt(
     validate_value(at, v, f);
 }
 
-/// Entry point: validates every `.json` under `path`.
+/// SEAM-01 INV-WS-39: committed files over `LFS_THRESHOLD_BYTES` that are not under an `lfs/` directory.
+pub fn large_outside_lfs(root: &Path, files: &[std::path::PathBuf]) -> Vec<String> {
+    let limit = nv_stx_testkit::publish::LFS_THRESHOLD_BYTES;
+    let mut e = Vec::new();
+    for p in files {
+        // Only the repository-relative part counts: a checkout under a directory named `lfs` must not exempt
+        // every file.
+        let r = rel(root, p);
+        if r.split('/').any(|c| c == "lfs") {
+            continue;
+        }
+        match std::fs::metadata(p) {
+            Ok(m) if m.len() > limit => e.push(format!(
+                "INV-WS-39: {r} is {} bytes, over {limit}, and not under an lfs/ directory (Git LFS, OD-WS-10)",
+                m.len()
+            )),
+            Ok(_) => {}
+            // fail closed: a file whose size cannot be read is not assumed small
+            Err(err) => e.push(format!("INV-WS-39: {r}: size unreadable: {err}")),
+        }
+    }
+    e
+}
+
+/// Entry point: validates every `.json` (and `benchmark.toml`) under `path`, and the INV-WS-39 size rule.
 pub fn run(root: &Path, path: &str) -> Result<bool> {
     let exemptions = load_exemptions(root)?;
     let base = root.join(path);
@@ -262,6 +286,16 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
             Ok(v) => validate_or_exempt(&at, &v, &exemptions, &mut f),
             Err(e) => f.err(format!("{at}: not JSON: {e}")),
         }
+    }
+    // SEAM-01 INV-WS-39: a large committed file lives under an `lfs/` directory, which `.gitattributes` routes to Git
+    // LFS (OD-WS-10 closed (c)); one placed elsewhere would go into plain git unnoticed.
+    let every = if base.is_file() {
+        vec![base.clone()]
+    } else {
+        crate::util::walk_all(&base)
+    };
+    for e in large_outside_lfs(root, &every) {
+        f.err(e);
     }
     // Benchmark definitions (CT-WS-45, SEAM-01 0.6) are TOML, dispatched on their `schema` ID like the JSON records.
     for p in files
@@ -334,6 +368,37 @@ mod tests {
         let mut v = ws_fixture("build-record.valid.json");
         v["surprise"] = serde_json::json!(1);
         assert!(!errs(&v).ok(), "unknown fields are rejected");
+    }
+
+    #[test]
+    fn ct_ws_45_large_file_outside_lfs_is_refused_inside_lfs_accepted() {
+        // The checkout itself sits under a directory named `lfs`: only repository-relative components may exempt.
+        let top = std::env::temp_dir().join(format!("nvstx-inv-ws-39-{}", std::process::id()));
+        let root = top.join("lfs/repo");
+        let _ = std::fs::remove_dir_all(&top);
+        let big = vec![b'x'; (nv_stx_testkit::publish::LFS_THRESHOLD_BYTES + 1) as usize];
+        let out = root.join("evidence/runs/r1/raw.bin");
+        let inl = root.join("evidence/runs/r1/lfs/raw.bin");
+        let small = root.join("evidence/runs/r1/small.txt");
+        for p in [&out, &inl, &small] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&inl, &big).unwrap();
+        std::fs::write(&small, b"ok").unwrap();
+        // PRESERVE: the large file under lfs/ and a small file elsewhere pass
+        let files = crate::util::walk_all(&root.join("evidence"));
+        assert!(large_outside_lfs(&root, &files).is_empty());
+        // DENY: the same bytes outside lfs/
+        std::fs::write(&out, &big).unwrap();
+        let files = crate::util::walk_all(&root.join("evidence"));
+        let e = large_outside_lfs(&root, &files);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("evidence/runs/r1/raw.bin"));
+        // the boundary: exactly the threshold is not over it
+        std::fs::write(&out, &big[1..]).unwrap();
+        let files = crate::util::walk_all(&root.join("evidence"));
+        assert!(large_outside_lfs(&root, &files).is_empty());
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

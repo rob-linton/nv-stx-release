@@ -7,7 +7,7 @@
 //! one-card topology (D24: fsp01 is one card), and a threshold is never `achieved` without a run record.
 
 use crate::util::{Findings, read};
-use nv_stx_testkit::evidence::{Purpose, purpose_errors};
+use nv_stx_testkit::evidence::{DEV_LIMITATIONS, Purpose, purpose_errors};
 use nv_stx_testkit::runner::{RunPlan, Target, validate_plan};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -24,6 +24,9 @@ pub struct Threshold {
     pub metric: String,
     /// Comparison, for example `<= 2.0`.
     pub bound: String,
+    /// Unit of the bound (SEAM-01 0.7), for example `ms`.
+    #[serde(default)]
+    pub unit: Option<String>,
     /// `proposed` or `achieved`.
     pub state: String,
     /// Repository path of the run record that achieved it (required for `achieved`).
@@ -63,6 +66,62 @@ pub struct Benchmark {
     pub thresholds: Vec<Threshold>,
     /// Repository paths of the run plans the benchmark consists of.
     pub runs: Vec<String>,
+    /// Workload seed, or `"none"` for a deterministic workload (SEAM-01 0.7; required for `ct`).
+    #[serde(default)]
+    pub seed: Option<String>,
+    /// Warm-up runs discarded before measurement (SEAM-01 0.7).
+    #[serde(default)]
+    pub warmup_runs: u32,
+    /// Measured repetitions, at least 1 (SEAM-01 0.7; named explicitly for `ct`).
+    #[serde(default)]
+    pub repetitions: Option<u32>,
+    /// Duration cap over every run's `guard.max_duration_s` (SEAM-01 0.7; required for `ct`).
+    #[serde(default)]
+    pub max_duration_s: Option<u64>,
+    /// `dev_limitations` every listed run plan must carry (SEAM-01 0.7).
+    #[serde(default)]
+    pub required_dev_limitations: Vec<String>,
+    /// The committed BOM the benchmark ran on (SEAM-01 0.7; required for `ct`).
+    #[serde(default)]
+    pub bom: Option<BomRef>,
+}
+
+/// `bom = { path, sha256 }`: a committed `evidence/bom/**/bom.json.raw` and the SHA-256 of its bytes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BomRef {
+    /// Repository path under `evidence/bom/`, ending in `bom.json.raw`.
+    pub path: String,
+    /// Lower-case SHA-256 of the committed file bytes.
+    pub sha256: String,
+}
+
+/// Errors binding `bom` to the file under `root`: the path is confined to `evidence/bom/**/bom.json.raw` and the
+/// SHA-256 is computed from the file's bytes, never read from the BOM or the benchmark.
+pub fn bom_errors(root: &Path, bom: &BomRef) -> Vec<String> {
+    if !repo_relative(&bom.path)
+        || !bom.path.starts_with("evidence/bom/")
+        || !bom.path.ends_with("/bom.json.raw")
+    {
+        return vec![format!(
+            "bom.path {} is not a committed evidence/bom/**/bom.json.raw",
+            bom.path
+        )];
+    }
+    match std::fs::read(root.join(&bom.path)) {
+        Ok(bytes) => {
+            let sha = crate::util::sha256_hex(&bytes);
+            if sha == bom.sha256 {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "bom {}: file bytes hash to {sha}, not bom.sha256 {}",
+                    bom.path, bom.sha256
+                )]
+            }
+        }
+        Err(e) => vec![format!("bom {}: {e}", bom.path)],
+    }
 }
 
 /// A repository-relative path: not absolute, no `..` or empty component (a benchmark never reads outside the tree).
@@ -80,8 +139,41 @@ pub fn check(root: &Path, at: &str, b: &Benchmark, f: &mut Findings) {
     if b.schema != BENCHMARK {
         err(format!("schema `{}` is not {BENCHMARK}", b.schema));
     }
-    if b.id.trim().is_empty() {
-        err("id is empty".into());
+    if b.id.is_empty()
+        || !b
+            .id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        err(format!("id `{}` is not [A-Za-z0-9._-]+", b.id));
+    }
+    // Methodology fields (SEAM-01 0.7): a ct benchmark produces counted evidence and must name all four.
+    if b.purpose == Purpose::Ct {
+        for (name, missing) in [
+            ("seed", b.seed.is_none()),
+            ("repetitions", b.repetitions.is_none()),
+            ("max_duration_s", b.max_duration_s.is_none()),
+            ("bom", b.bom.is_none()),
+        ] {
+            if missing {
+                err(format!("a ct benchmark must name {name}"));
+            }
+        }
+    }
+    if b.repetitions == Some(0) {
+        err("repetitions must be at least 1".into());
+    }
+    for l in &b.required_dev_limitations {
+        if !DEV_LIMITATIONS.contains(&l.as_str()) {
+            err(format!(
+                "required dev_limitation `{l}` is not registered (SEAM-01 §3.20)"
+            ));
+        }
+    }
+    if let Some(bom) = &b.bom {
+        for e in bom_errors(root, bom) {
+            err(e);
+        }
     }
     for e in purpose_errors(b.purpose, &b.ct_ids, &b.qualifies) {
         err(e);
@@ -153,6 +245,19 @@ pub fn check(root: &Path, at: &str, b: &Benchmark, f: &mut Findings) {
             err(format!(
                 "run plan {r}: qualifies differ from the benchmark's"
             ));
+        }
+        if let Some(cap) = b.max_duration_s
+            && plan.guard.max_duration_s > cap
+        {
+            err(format!(
+                "run plan {r}: guard.max_duration_s {} exceeds the cap {cap}",
+                plan.guard.max_duration_s
+            ));
+        }
+        for l in &b.required_dev_limitations {
+            if !plan.dev_limitations.contains(l) {
+                err(format!("run plan {r}: does not carry dev_limitation `{l}`"));
+            }
         }
         let cards: BTreeSet<&str> = plan.topology.iter().map(|n| n.card.as_str()).collect();
         if b.level == "multi-card" && cards.len() < 2 {
@@ -235,7 +340,7 @@ mod tests {
     #[test]
     fn ct_ws_45_benchmark_rules_deny() {
         let base = committed();
-        let cases: [(&str, String); 8] = [
+        let cases: [(&str, String); 15] = [
             (
                 "repository-relative",
                 base.replace(
@@ -272,11 +377,116 @@ mod tests {
                 base.replace("benchmark.v1", "benchmark.v9"),
             ),
             ("not a valid", format!("{base}\nsurprise = 1\n")),
+            // the methodology rules of SEAM-01 0.7
+            (
+                "is not [A-Za-z0-9._-]+",
+                base.replace("id = \"m0-cg-qual\"", "id = \"m0 cg qual\""),
+            ),
+            (
+                "at least 1",
+                base.replace("repetitions = 1", "repetitions = 0"),
+            ),
+            (
+                "exceeds the cap",
+                base.replace("max_duration_s = 400", "max_duration_s = 300"),
+            ),
+            (
+                "is not registered",
+                base.replace(
+                    "\"thermal-guarded\"]",
+                    "\"thermal-guarded\", \"no-such-limitation\"]",
+                ),
+            ),
+            (
+                "does not carry dev_limitation `no-bf4`",
+                base.replace("\"thermal-guarded\"]", "\"thermal-guarded\", \"no-bf4\"]"),
+            ),
+            (
+                "not bom.sha256",
+                base.replace("sha256 = \"2a16dbb8", "sha256 = \"3a16dbb8"),
+            ),
+            (
+                "is not a committed evidence/bom",
+                base.replace(
+                    "path = \"evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw\"",
+                    "path = \"tests/benchmarks/m0/runs/cg-qual-r1-positive.json\"",
+                ),
+            ),
         ];
         for (want, text) in cases {
             let f = errs(&text);
             assert!(f.has(want), "{want}: {f:?}");
         }
         assert!(errs("id = \"x\"").has("no `schema`"));
+    }
+
+    #[test]
+    fn ct_ws_45_a_ct_benchmark_must_name_seed_repetitions_cap_and_bom() {
+        // A ct definition over a ct plan (the committed TiKV/PD version plan, CT-MD-38), with every field present.
+        let ct = |drop: &str| -> String {
+            let mut s = String::from(
+                "schema = \"nv-stx.evidence.benchmark.v1\"\nid = \"m0-md-version\"\npurpose = \"ct\"\n\
+                 ct_ids = [\"CT-MD-38\"]\nprofile = \"m0-lab\"\ncards = [\"bf3\"]\nnodes = 1\nlevel = \"real-card\"\n\
+                 metrics = [\"exit_code\"]\nruns = [\"tests/benchmarks/m0/runs/m0-md-tikv-pd-version-1.plan.json\"]\n",
+            );
+            for (k, line) in [
+                ("seed", "seed = \"none\"\n"),
+                ("repetitions", "repetitions = 1\n"),
+                ("max_duration_s", "max_duration_s = 3600\n"),
+            ] {
+                if k != drop {
+                    s.push_str(line);
+                }
+            }
+            if drop != "bom" {
+                s.push_str(
+                    "[bom]\npath = \"evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw\"\n\
+                     sha256 = \"2a16dbb8fd472e61beba6b69e9322879a7c027599779eac377a0de67bb1f24fe\"\n",
+                );
+            }
+            s
+        };
+        // PRESERVE: the complete ct definition is valid
+        let f = errs(&ct(""));
+        assert!(f.ok(), "{f:?}");
+        // DENY: each of the four missing
+        for k in ["seed", "repetitions", "max_duration_s", "bom"] {
+            assert!(errs(&ct(k)).has(&format!("must name {k}")), "{k}");
+        }
+    }
+
+    #[test]
+    fn ct_ws_45_bom_binding_follows_the_file_bytes() {
+        let root = std::env::temp_dir().join(format!("nvstx-bom-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rel = "evidence/bom/card-x/bom.json.raw";
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let bytes = br#"{"schema":"nv-stx.platform-bom.v1"}"#.to_vec();
+        std::fs::write(&p, &bytes).unwrap();
+        let bom = BomRef {
+            path: rel.into(),
+            sha256: crate::util::sha256_hex(&bytes),
+        };
+        // PRESERVE: the committed bytes match
+        assert!(bom_errors(&root, &bom).is_empty());
+        // DENY: one byte changed in the file
+        let mut changed = bytes.clone();
+        changed[3] ^= 1;
+        std::fs::write(&p, &changed).unwrap();
+        assert!(bom_errors(&root, &bom)[0].contains("not bom.sha256"));
+        // DENY: a path outside evidence/bom, and a missing file
+        for path in [
+            "../bom.json.raw",
+            "evidence/runs/x/bom.json.raw",
+            "evidence/bom/none/bom.json.raw",
+        ] {
+            let b = BomRef {
+                path: path.into(),
+                sha256: bom.sha256.clone(),
+            };
+            assert!(!bom_errors(&root, &b).is_empty(), "{path}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
