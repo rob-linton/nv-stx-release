@@ -90,6 +90,36 @@ pub fn syscall_nr(name: &str) -> Option<u32> {
         "exit" => libc::SYS_exit,
         "exit_group" => libc::SYS_exit_group,
         "getpid" => libc::SYS_getpid,
+        // the SDK worker allowlist (`policy::WORKER_ALLOW`, derived by trace; design note §3.5 step 3)
+        "brk" => libc::SYS_brk,
+        "execveat" => libc::SYS_execveat,
+        "fcntl" => libc::SYS_fcntl,
+        "fstat" => libc::SYS_fstat,
+        "getrandom" => libc::SYS_getrandom,
+        "gettid" => libc::SYS_gettid,
+        "mmap" => libc::SYS_mmap,
+        "mprotect" => libc::SYS_mprotect,
+        "munmap" => libc::SYS_munmap,
+        "newfstatat" => libc::SYS_newfstatat,
+        "openat" => libc::SYS_openat,
+        "pread64" => libc::SYS_pread64,
+        "prlimit64" => libc::SYS_prlimit64,
+        "recvfrom" => libc::SYS_recvfrom,
+        "rseq" => libc::SYS_rseq,
+        "rt_sigaction" => libc::SYS_rt_sigaction,
+        "set_robust_list" => libc::SYS_set_robust_list,
+        "set_tid_address" => libc::SYS_set_tid_address,
+        "sigaltstack" => libc::SYS_sigaltstack,
+        "tgkill" => libc::SYS_tgkill,
+        // x86_64-only numbers (aarch64 has only the `*at` and `ppoll` forms)
+        #[cfg(target_arch = "x86_64")]
+        "access" => libc::SYS_access,
+        #[cfg(target_arch = "x86_64")]
+        "arch_prctl" => libc::SYS_arch_prctl,
+        #[cfg(target_arch = "x86_64")]
+        "poll" => libc::SYS_poll,
+        #[cfg(target_arch = "x86_64")]
+        "readlink" => libc::SYS_readlink,
         _ => return None,
     };
     u32::try_from(nr).ok()
@@ -169,7 +199,7 @@ pub fn compile(p: &SeccompPolicy) -> Result<Vec<sock_filter>, CompileError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::policy::{ALWAYS_KILL, DEFAULT_LIMITS, SandboxPolicy};
+    use super::super::policy::{ALWAYS_KILL, DEFAULT_LIMITS, SandboxPolicy, WORKER_ALLOW};
     use super::*;
 
     /// The action the program returns for syscall `nr` with arg0 `a0` (a tiny BPF interpreter for the opcodes
@@ -231,8 +261,13 @@ mod tests {
             run(&prog, AUDIT_ARCH, nr("clone3"), 0),
             RET_ERRNO | libc::ENOSYS as u32
         );
-        // the production default kills anything not allowed
-        assert_eq!(run(&prog, AUDIT_ARCH, nr("getpid"), 0), RET_KILL_PROCESS);
+        // the production default kills anything not allowed (`socket` is outside WORKER_ALLOW) ...
+        let socket = u32::try_from(libc::SYS_socket).unwrap();
+        assert_eq!(run(&prog, AUDIT_ARCH, socket, 0), RET_KILL_PROCESS);
+        // ... and allows what the list names (empty, so nothing, on an arch not yet derived)
+        for a in WORKER_ALLOW {
+            assert_eq!(run(&prog, AUDIT_ARCH, nr(a), 0), RET_ALLOW, "{a}");
+        }
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
             run(&prog, AUDIT_ARCH, 0x4000_0000 | nr("getpid"), 0),
