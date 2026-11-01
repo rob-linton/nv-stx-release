@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -479,38 +480,89 @@ void test_relabel_vs_submit() {
   nvstx_handle_t ra = f.reg(a, sizeof a, RW, 1), rb = f.reg(b, sizeof b, RW, 1);
   std::atomic<bool> stop{false};
   std::atomic<int> bad{0}, accepted{0}, relabelled{0};
+  // Handshake windows (plan WP-M0-09-relabel-test-sync). On a loaded CPU the two threads interleave coarsely, and
+  // in a fixed loop either side could miss every chance: relabel always BUSY because a task is in flight whenever it
+  // runs, or every submit finding the tags mid-flip (both captured under load). The windows give each side a turn;
+  // between them the race runs free and `bad` is accounted exactly as before. All waits are bounded.
+  std::atomic<int> idle_req{0}, idle_ack{0}, submit_req{0}, submit_ack{0};
+  std::atomic<int> idle_windows{0}, submit_windows{0}, attempts{0}, owner_refused{0};
+  using clock = std::chrono::steady_clock;
+  const auto window = std::chrono::milliseconds(200);
   std::thread relabeller([&]() {
     uint64_t tag = 1;
     while (!stop.load()) {
+      const int want_idle = idle_req.load();  // read before the attempt: a pending window means nothing is in flight
       const uint64_t next = tag == 1 ? 2 : 1;
+      attempts.fetch_add(1);
       const nvstx_status_t s1 = T.region_relabel(ra, next, nullptr);
       const nvstx_status_t s2 = T.region_relabel(rb, next, nullptr);
       if ((s1 != NVSTX_OK && s1 != NVSTX_E_BUSY) || (s2 != NVSTX_OK && s2 != NVSTX_E_BUSY)) bad.fetch_add(1);
-      if (s1 == NVSTX_OK && s2 == NVSTX_OK) {
+      const bool both = s1 == NVSTX_OK && s2 == NVSTX_OK;
+      if (both) {
         tag = next;
-        relabelled.fetch_add(1);
+        const int r = relabelled.fetch_add(1) + 1;
+        if (tag == 1 && r % 256 == 0) {
+          // Submit window: park with both regions at tag 1 until main has submitted once (bounded). Idle requests
+          // are acknowledged meanwhile, so main never waits on a parked thread.
+          const int req = submit_req.fetch_add(1) + 1;
+          const auto until = clock::now() + window;
+          while (submit_ack.load() < req && !stop.load() && clock::now() < until) {
+            const int pending = idle_req.load();
+            if (idle_ack.load() < pending) idle_ack.store(pending);
+            std::this_thread::yield();
+          }
+        }
       } else {  // put both back in step
         T.region_relabel(ra, tag, nullptr);
         T.region_relabel(rb, tag, nullptr);
       }
+      if (idle_ack.load() < want_idle) {  // this pair ran inside main's idle window
+        if (both) idle_windows.fetch_add(1);
+        idle_ack.store(want_idle);
+      }
     }
   });
   nvstx_completion_t c[16];
-  for (int i = 0; i < 5000; ++i) {
+  const auto submit_once = [&]() {
     nvstx_range_t s{ra, 0, 64}, t{rb, 0, 64};
     nvstx_op_t op = dma(&s, &t, 1);
     nvstx_handle_t h{};
     const nvstx_status_t st = T.submit(f.eng, &op, &h, nullptr);
     if (st == NVSTX_OK) accepted.fetch_add(1);
-    else if (st != NVSTX_E_OWNER_MISMATCH && st != NVSTX_E_BUSY && st != NVSTX_E_QUEUE_FULL) bad.fetch_add(1);
+    else if (st == NVSTX_E_OWNER_MISMATCH) owner_refused.fetch_add(1);
+    else if (st != NVSTX_E_BUSY && st != NVSTX_E_QUEUE_FULL) bad.fetch_add(1);
     uint32_t n = 0;
     if (T.poll(f.eng, c, 16, &n, nullptr) != NVSTX_OK) bad.fetch_add(1);
+    return st;
+  };
+  // At least 5000 iterations, and until both sides have run (10 s deadline: a miss fails the check below).
+  const auto deadline = clock::now() + std::chrono::seconds(10);
+  for (int i = 0; (i < 5000 || accepted.load() == 0 || relabelled.load() == 0) && clock::now() < deadline; ++i) {
+    const int sreq = submit_req.load();
+    if (submit_ack.load() < sreq) {  // the relabel thread is parked with both tags at 1
+      if (submit_once() == NVSTX_OK) submit_windows.fetch_add(1);
+      submit_ack.store(sreq);
+      continue;
+    }
+    if (i % 256 == 255) {  // idle window: nothing in flight while the relabel thread takes a turn
+      std::vector<nvstx_completion_t> done;
+      drain(f.eng, &done);
+      const int req = idle_req.fetch_add(1) + 1;
+      const auto until = clock::now() + window;
+      while (idle_ack.load() < req && clock::now() < until) std::this_thread::yield();
+    }
+    submit_once();
   }
   stop.store(true);
   relabeller.join();
   std::vector<nvstx_completion_t> rest;
   drain(f.eng, &rest);
   CHECK(bad.load() == 0);
+  if (!(accepted.load() > 0 && relabelled.load() > 0))
+    std::printf("DIAG relabel_vs_submit accepted=%d relabelled=%d attempts=%d owner_refused=%d idle_windows=%d/%d "
+                "submit_windows=%d/%d\n",
+                accepted.load(), relabelled.load(), attempts.load(), owner_refused.load(), idle_windows.load(),
+                idle_req.load(), submit_windows.load(), submit_req.load());
   CHECK(accepted.load() > 0 && relabelled.load() > 0);  // both sides really ran
   CHECK(T.region_deregister(ra, nullptr) == NVSTX_OK && T.region_deregister(rb, nullptr) == NVSTX_OK);
   f.forget(ra);
