@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -1106,6 +1106,24 @@ The token is the SEAM-02 §3.14 envelope; MD defines only its payload. Envelope 
 
 Tenant, namespace, bucket, issue and expiry times are not repeated in the payload: they are envelope header fields. Issue time is `expires_at_ms - 24 h`.
 
+Payload v1 byte rules [PROPOSED] (0.2):
+- **Layout.** Integers are big-endian, as in the envelope. The fields appear in the table's order with no padding.
+- **`resume`.** It may be empty. `resume_len` is bounded only by the payload limit.
+- **`resume_flags`.** Bit 0 *exclusive*: resume strictly after `resume`. Bit 1 *after-common-prefix*: `resume` ends
+  a common prefix the previous page emitted, so seek past every key that starts with it. The other bits are zero.
+- **`snapshot_lease_id`.** Present exactly when `token_kind` is 7, and never all zero: it is a SEAM-02 `TypedId` of
+  kind `MvccLeaseId` (`0x0021`), and an all-zero ID is invalid in every kind (SEAM-02 INV-DM-24, CT-DM-02).
+- **`policy_generation`.** Never 0: it is a SEAM-02 `PolicyGeneration`, and DM generations start at 1 (SEAM-02
+  INV-DM-22, CT-DM-16).
+- **`sub_kind`.** 1-5 for `token_kind` 1 and 0 for kinds 6 and 7. Any other `token_kind` does not carry an MD
+  payload.
+- **Size.** The payload ends exactly at its last field and is at most 2,048 bytes.
+- **Errors.** Any violation, like any verification mismatch, is `MD_TOKEN_INVALID`, with no detail.
+- **Hashes.** `principal_hash` and `query_fingerprint` are SHA-256 values that CP-019 computes. `nv-stx-metadata`
+  stays crypto-free (INV-MD-59) and only carries and compares them. Their canonical input encodings are fixed with the
+  CP-019 broker (WP-M0-11 task 3).
+- **Golden vectors.** `schemas/records/md/fixtures/list-token/v1/`, produced by `tools/fixture-ref/md_token.py`.
+
 Sealing and custody (OD-MD-18; SEAM-02 OD-DM-08): the envelope header (bytes `0..93`, every field from `envelope_version` to `payload_len`, including `tenant_id`, `namespace_id`, `bucket_id`, `expires_at_ms` and `sealing_key_id`) is the AEAD associated data and the payload is the AEAD plaintext, as SEAM-02 §3.14 defines; text form is base64url without padding. `sealing_key_id` names the per-namespace key, which is HKDF-SHA-256 of the SEAM-13 §3.19 ring key of purpose `cp019-token-root` (delivered only to the CP-019 identity; never to nv-stx-lb) with info `tenant_id ‖ namespace_id ‖ "list-token"`. Ring rotation is SEAM-13's (a new `Active` key every 7 days, the previous one `VerifyOnly` for at least one token lifetime). Nonces are 96-bit random values; CP-019 keeps a per-derived-key seal counter and raises an alarm at 2^31 seals so the ring can be rotated early, well below the 2^32 random-nonce bound. Verification checks the envelope (`token_kind` against the route, scope fields against the current scope, expiry, `scope_generation`) and then `sub_kind`, `principal_hash` and `query_fingerprint`; any mismatch returns `MD_TOKEN_INVALID` without saying which check failed.
 
 ### 3.11 Typed indexes and search
@@ -2081,3 +2099,4 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze); §12 OD-MD-20 closed at (a) by operator decision, 31 October 2026 (D15): MVP §6 L477 now splits the mandatory record directory (keyed by record ID) from the optional CP-009 fingerprint index, so the §3.4.4 `0x21`/`0x22` rows cite it as [ARCH] and the §14 trace row adds it; §12 OD-MD-21 closed at (a) by operator decision, 31 October 2026 (D5): fsp01 TiKV/PD development state lives in a directory on the boot SSD's root ext4 with a free-space floor alarm, option (b) is not available because repartitioning or reformatting the boot NVMe stays prohibited, and the §9 fsp01 metadata-directory note says so. Guarding skill updated. No ID renumbered, retired or added.
 - 0.1 | 31 October 2026 | 31 October 2026: operator decision D24 recorded (single card, 1 TB NVMe development storage); §12 OD-MD-21 outcome replaced (D24 supersedes D5 for development data): TiKV/PD development state lives on the 1 TB NVMe `/mnt/kingston1tb`, not on the card's boot SSD, which carries only the OS, installed nv-stx software, configuration and host journal, and option (c) is appended; §9 M0 and DEV-0 rows and the fsp01 metadata-directory note move TiKV/PD to the 1 TB NVMe, label every result from it development storage evidence only, record that metadata WAL/SST on DPU-owned NVMe isolated from bulk writes (MVP §5 L365; §18 L1232) is not shown on fsp01, and state that multi-card, BF4 and card-owned-disk items are release-gate evidence that never gates a development stage; §14 trace row added. Version unchanged (pre-freeze); no ID renumbered, retired or added. Guarding skill updated.
 - 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the §9 fsp01 storage note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); its boot-NVMe sentence and the OD-MD-21 outcome's boot-SSD sentence add the colocated development KMS state at `/var/lib/nv-stx/dev/kms` (D28 (a)); the outcome is otherwise unchanged; the off-card glibc 2.35 build target and the 64 KiB value bounds are unchanged; version unchanged (editorial, no contract change) |
+- 0.2 | 1 November 2026 | WP-M0-11 task 3 (continuation tokens, MD side), by lane nv-stx5; [PROPOSED]. §3.10 gains the payload v1 byte rules: big-endian, table order without padding, empty `resume` allowed, the `resume_flags` bits (0 exclusive, 1 after-common-prefix; others zero), `snapshot_lease_id` present exactly for `token_kind` 7 and never all zero (SEAM-02 INV-DM-24), `policy_generation` never 0 (SEAM-02 INV-DM-22), `sub_kind` per token kind, no trailing bytes, at most 2,048 bytes, every violation `MD_TOKEN_INVALID` with no detail. `principal_hash` and `query_fingerprint` are SHA-256 values computed by CP-019; their canonical inputs are fixed with the broker. Implemented in `nv-stx-metadata::token`, with golden vectors from `tools/fixture-ref/md_token.py`. CT-MD-17's payload-side unit half is covered. No family tag, key byte, error code or ID is added or renumbered |

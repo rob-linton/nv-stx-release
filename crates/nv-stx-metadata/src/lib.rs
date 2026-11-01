@@ -15,9 +15,10 @@ pub mod crc32c;
 pub mod error;
 pub mod families;
 pub mod key;
+pub mod token;
 pub mod value;
 
 pub use error::MdCodecError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-03-metadata-store.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
