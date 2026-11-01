@@ -123,6 +123,8 @@ def privileges_projection(ext):
     # an absent inventory, or one without a boolean forbid_unsafe, is refused, never read as "no exception"
     if not isinstance(inv, dict) or not isinstance(inv.get("forbid_unsafe"), bool):
         raise Malformed("extension.unsafe_inventory: malformed")
+    # SEAM-16 OD-EXT-30 (open; recommended (b) refuses duplicates at V10): interim, set() folds duplicate entries, as
+    # the Rust verifier's extension::canonical does
     canon = lambda xs: sorted(set(xs))  # noqa: E731  (Python str order is code-point order)
     return {"class": ext.get("class"), "capabilities": canon(caps),
             "egress_profiles": canon(_names(ext, "egress", "destination_profile")),
@@ -131,7 +133,11 @@ def privileges_projection(ext):
 
 
 def v10_consistency(m):
-    """None, or why SEAM-16 §3.6 V10's consistency half refuses (subcode `manifest_inconsistent`)."""
+    """None, or why SEAM-16 §3.6 V10's consistency half refuses (subcode `manifest_inconsistent`).
+
+    Shape checks here (an unknown class or product_service_kind) and in v12_errors (a non-array `errors`, entries with
+    extra keys) become SEAM-19 step-3 schema failures once `ext-package-manifest.v1.schema.json` exists (SEAM-19 §3.15
+    row 3); no golden pins those cases yet, so add them when the schema lands."""
     ext = m.get("extension")
     if not isinstance(ext, dict): return "a plugin or provider artifact has no extension object"
     cls, psk = ext.get("class"), ext.get("product_service_kind")
@@ -705,7 +711,9 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
     for d in m["dependencies"]:
         if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
     # ---- step 8 (reference subset). plugin/provider: SEAM-16 §3.6 V10's consistency half, then V12; V8, V9, V11 and
-    # V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). Others: privileges and the staging budget
+    # V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). §3.6 runs V8 and V9 before V10: until they
+    # exist, this reference and the Rust verifier both evaluate V10/V12 first, so landing V8 or V9 must re-check every
+    # plugin-* golden (its expected verdict may move to the earlier check). Others: privileges and the staging budget
     if m["artifact_kind"] in ("plugin", "provider"):
         why = v10_consistency(m)
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"manifest_inconsistent: {why}")
