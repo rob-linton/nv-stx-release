@@ -85,6 +85,12 @@ impl RunPki {
 /// Today as whole days since 1970-01-01 on the host's wall clock. Certificate validity is checked by PD, TiKV and
 /// webpki against that same wall clock, so the test leaves must be dated from it; nothing nv-stx decides depends on
 /// it, so trusted time (SEAM-06) is not involved (the reasoning of CP-020's `baseline_proto.rs`).
+/// The subject CNs of the run's `meta` leaves that PD and TiKV must accept as clients: the server leaf (PD and TiKV
+/// present it to each other) and the CP-019 client leaf of case (d). Same form as [`leaf`]'s `"{role}.{run}"`.
+pub(crate) fn meta_cns(run: &str) -> Vec<String> {
+    vec![format!("tikv-pd.{run}"), format!("storage/q/cp-019.{run}")]
+}
+
 fn days_since_epoch_now() -> Result<i64, String> {
     #[allow(clippy::disallowed_methods)]
     let s = std::time::SystemTime::now()

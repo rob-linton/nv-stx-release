@@ -30,7 +30,8 @@ const USAGE: &str = "usage:
   tikv-pd-fit check-config <bin-dir> <cfg-dir>
   tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
   tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]
-  tikv-pd-fit tls <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]";
+  tikv-pd-fit tls <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
+                  [--cert-allowed-cn] [--tikv-status off]   (OD-ID-16 qualification variants)";
 
 /// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
 /// (the full mount gate, never `/`).
@@ -88,9 +89,9 @@ fn main() -> ExitCode {
             (Err(_), _) => Err(format!("idle-seconds must be an integer\n{USAGE}")),
             (_, Err(e)) => Err(e),
         },
-        Some("tls") if args.len() >= 4 => {
-            mode(&args).and_then(|m| cmd_tls(Path::new(&args[1]), &args[2], &args[3], m))
-        }
+        Some("tls") if args.len() >= 4 => mode(&args).and_then(|m| {
+            tls_opts(&args).and_then(|o| cmd_tls(Path::new(&args[1]), &args[2], &args[3], m, o))
+        }),
         _ => Err(USAGE.to_string()),
     };
     match r {
@@ -521,7 +522,34 @@ fn spawn_member(bin: &Path, name: &str, cfg: &Path, root: &str) -> Result<Child,
 /// listener under a run-scoped `meta` CA, census their listeners, probe each with the four client identities, check
 /// certificate reload without restart (OD-ID-16), stop, and remove the keys. Preconditions as `fit`: unmet means NO
 /// DATA with exit 0; a start failure after they held is an error.
-fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), String> {
+/// OD-ID-16 qualification variants of `tls` (purpose `qualification`, never a CT pass rule change).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TlsOpts {
+    /// `security.cert-allowed-cn` = the run's `meta` CNs on PD and TiKV.
+    cert_allowed_cn: bool,
+    /// TiKV `status-addr = ""`; the expected ports then omit 20180.
+    tikv_status_off: bool,
+}
+
+fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
+    let mut o = TlsOpts::default();
+    let mut i = 4;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "--cert-allowed-cn" => o.cert_allowed_cn = true,
+            "--tikv-status" if args.get(i + 1).map(String::as_str) == Some("off") => {
+                o.tikv_status_off = true;
+                i += 1;
+            }
+            "--allow-offcard-dir" | "--generic-host" => {}
+            other => return Err(format!("unknown tls option {other}\n{USAGE}")),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> Result<(), String> {
     let pre = match preflight(root, source, mode) {
         Ok(p) => p,
         Err(why) => {
@@ -559,6 +587,15 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), Strin
     let files = tls_dir.write(&pki)?;
     let mut c = config::FitConfig::starting(root);
     c.tls = Some(files.clone());
+    if opts.cert_allowed_cn {
+        c.cert_allowed_cn = pki::meta_cns(&run_tag);
+    }
+    c.tikv_status = !opts.tikv_status_off;
+    let expected: Vec<u16> = TLS_EXPECTED_PORTS
+        .iter()
+        .copied()
+        .filter(|p| !(opts.tikv_status_off && *p == c.tikv_status_port))
+        .collect();
     let (pd_cfg, tikv_cfg) = write_configs(&c, Path::new(&format!("{root}/nv-stx-meta/cfg-tls")))?;
     for d in [c.pd_dir(), c.tikv_dir()] {
         std::fs::create_dir_all(&d).map_err(|e| format!("{d}: {e}"))?;
@@ -610,10 +647,23 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), Strin
         for (k, o) in &results {
             cases.insert(k.name().into(), o.to_json());
         }
+        // OD-ID-16 qualification: on a listener that served a client with no certificate, which status endpoints
+        // answer it (status line and size only, never a body)
+        let anonymous_ok = results
+            .iter()
+            .any(|(k, o)| *k == probe::Case::NoCert && o.accepted());
+        let endpoints: Option<serde_json::Map<String, serde_json::Value>> =
+            anonymous_ok.then(|| {
+                probe::endpoint_census(target, &clients.anonymous_http1, probe::STATUS_PATHS)
+                    .into_iter()
+                    .map(|(p, o)| (p, o.to_json()))
+                    .collect()
+            });
         listeners.push(
             serde_json::json!({"process": l.process, "bind": l.bind.to_string(),
             "loopback_only": l.loopback_only(), "probed": target.to_string(),
-            "verdict": v.name(), "reason": v.reason(), "cases": cases}),
+            "verdict": v.name(), "reason": v.reason(), "cases": cases,
+            "unauthenticated_endpoints": endpoints}),
         );
         verdicts.push((l.bind, v));
     }
@@ -653,7 +703,7 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), Strin
     let stop_s = kids.stop(Duration::from_secs(30));
     let keys_removed = tls_dir.remove();
     let healthy = post_start.is_ok() && pre_stop.is_ok();
-    let v = tls_final(probe::run_verdict(&verdicts, &TLS_EXPECTED_PORTS), healthy);
+    let v = tls_final(probe::run_verdict(&verdicts, &expected), healthy);
     let mut out = tls_head(&v, healthy, mode);
     let extra = serde_json::json!({
         "pins": verify::PINS.iter().map(|p| format!("{} {}", p.component, p.version)).collect::<Vec<_>>(),
@@ -663,7 +713,9 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), Strin
         "pki": {"ca_alg": pki::CA_ALG, "leaf_alg": pki::LEAF_ALG, "client_tls": "TLSv1_3 and TLSv1_2 offered, aws-lc-rs",
                 "meta_ca_sha256": pki::sha256_hex(&pki.meta_ca_der), "svc_ca_sha256": pki::sha256_hex(&pki.svc_ca_der),
                 "server_sha256": pki::sha256_hex(&pki.server.cert_der), "server_next_sha256": next_sha},
-        "expected_ports": TLS_EXPECTED_PORTS, "listeners": listeners, "reload": reload,
+        "expected_ports": expected, "listeners": listeners, "reload": reload,
+        "variant": {"purpose": if opts == TlsOpts::default() { "ct" } else { "qualification" },
+                    "cert_allowed_cn": c.cert_allowed_cn, "tikv_status_addr": if c.tikv_status { "127.0.0.1:20180" } else { "" }},
         "pd_ready_s": pd_ready_s, "tikv_up_after_pd_s": tikv_up_s, "started_s": started_s,
         "stop_s": stop_s, "keys_removed": keys_removed,
     });
@@ -825,6 +877,7 @@ mod tests {
             base.to_str().unwrap(),
             "/dev/x",
             Mode::Offcard,
+            TlsOpts::default(),
         );
         assert_eq!(r, Ok(()));
         assert!(leftover.join("marker").exists(), "never removed or reused");
@@ -833,11 +886,39 @@ mod tests {
                 Path::new("/nonexistent-bin"),
                 base.join("missing").to_str().unwrap(),
                 "/dev/x",
-                Mode::Offcard
+                Mode::Offcard,
+                TlsOpts::default()
             ),
             Ok(())
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The qualification flags parse; anything else after the three positionals is refused (no silent typo).
+    #[test]
+    fn tls_options_parse_and_refuse_unknowns() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let base = ["tls", "b", "r", "d"];
+        assert_eq!(tls_opts(&a(&base)), Ok(TlsOpts::default()));
+        let all = [
+            &base[..],
+            &[
+                "--generic-host",
+                "--cert-allowed-cn",
+                "--tikv-status",
+                "off",
+            ],
+        ]
+        .concat();
+        assert_eq!(
+            tls_opts(&a(&all)),
+            Ok(TlsOpts {
+                cert_allowed_cn: true,
+                tikv_status_off: true
+            })
+        );
+        assert!(tls_opts(&a(&[&base[..], &["--tikv-status", "on"]].concat())).is_err());
+        assert!(tls_opts(&a(&[&base[..], &["--cert-allowed"]].concat())).is_err());
     }
 
     /// Window 3 both halves: a data root that is missing or not writable fails the preflight (so `cmd_fit` reports

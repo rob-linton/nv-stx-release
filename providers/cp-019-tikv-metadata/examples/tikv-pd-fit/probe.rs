@@ -217,6 +217,8 @@ pub(crate) fn run_verdict(listeners: &[(SocketAddr, Verdict)], expected_ports: &
 pub(crate) struct Clients {
     cases: Vec<(Case, Arc<ClientConfig>)>,
     pub(crate) health: Arc<ClientConfig>,
+    /// Case (a)'s identity (no certificate) with HTTP/1.1 only: the status-endpoint census.
+    pub(crate) anonymous_http1: Arc<ClientConfig>,
 }
 
 impl Clients {
@@ -236,6 +238,7 @@ impl Clients {
                 Some(&pki.client_meta),
                 &[b"http/1.1".to_vec()],
             )?,
+            anonymous_http1: client_config(&pki.meta_ca_der, None, &[b"http/1.1".to_vec()])?,
         })
     }
 
@@ -313,6 +316,45 @@ fn open(addr: SocketAddr, cfg: Arc<ClientConfig>) -> Result<(TcpStream, ClientCo
 /// Connects to `addr` with `cfg`, completes the handshake, sends one request (the h2 preface when `h2` was
 /// negotiated, else an HTTP/1.1 GET) and reports what the server did.
 pub(crate) fn probe(addr: SocketAddr, cfg: Arc<ClientConfig>) -> Outcome {
+    probe_request(addr, cfg, None)
+}
+
+/// The status-endpoint census paths (OD-ID-16 qualification, nv-stx's list plus the root): which of them a client
+/// with no certificate can reach on a listener that accepted case (a). Only the status line is recorded.
+pub(crate) const STATUS_PATHS: &[&str] = &[
+    "/",
+    "/metrics",
+    "/status",
+    "/config",
+    "/debug/pprof/heap",
+    "/debug/pprof/profile?seconds=1",
+    "/engine_type",
+];
+
+/// GETs each of `paths` on `addr` with `cfg` (an HTTP/1.1-only client), one connection per path.
+pub(crate) fn endpoint_census(
+    addr: SocketAddr,
+    cfg: &Arc<ClientConfig>,
+    paths: &[&str],
+) -> Vec<(String, Outcome)> {
+    paths
+        .iter()
+        .map(|p| {
+            let req = format!("GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            (
+                (*p).to_string(),
+                probe_request(addr, Arc::clone(cfg), Some(req.as_bytes())),
+            )
+        })
+        .collect()
+}
+
+/// [`probe`] with an explicit request (`None`: the h2 preface or `GET /` by the negotiated ALPN).
+pub(crate) fn probe_request(
+    addr: SocketAddr,
+    cfg: Arc<ClientConfig>,
+    request: Option<&[u8]>,
+) -> Outcome {
     let (mut sock, mut conn) = match open(addr, cfg) {
         Ok(x) => x,
         Err(detail) => return Outcome::Transport { detail },
@@ -322,10 +364,10 @@ pub(crate) fn probe(addr: SocketAddr, cfg: Arc<ClientConfig>) -> Outcome {
             return classify(&e, "handshake");
         }
     }
-    let req = if conn.alpn_protocol() == Some(b"h2") {
-        H2_PREFACE
-    } else {
-        HTTP1_GET
+    let req = match request {
+        Some(r) => r,
+        None if conn.alpn_protocol() == Some(b"h2") => H2_PREFACE,
+        None => HTTP1_GET,
     };
     let mut buf = [0u8; 512];
     let r = {
@@ -649,6 +691,8 @@ mod tests {
         Http200,
         /// Complete the handshake, then send `close_notify` without reading or answering.
         CloseNotify,
+        /// `GET /metrics` gets a 200, every other path a 404 (the endpoint-census oracle).
+        ByPath,
     }
 
     const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
@@ -702,6 +746,19 @@ mod tests {
                         // a refused client certificate surfaces here; rustls writes the alert before returning
                         if st.read(&mut buf).is_ok() {
                             let _ = st.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+                            let _ = st.flush();
+                        }
+                    }
+                    Reply::ByPath => {
+                        let mut st = rustls::Stream::new(&mut c, &mut s);
+                        let mut buf = [0u8; 256];
+                        if let Ok(k) = st.read(&mut buf) {
+                            let reply: &[u8] = if buf[..k].starts_with(b"GET /metrics ") {
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                            };
+                            let _ = st.write_all(reply);
                             let _ = st.flush();
                         }
                     }
@@ -859,6 +916,34 @@ mod tests {
             "{m:?}"
         );
         assert_eq!(listener_verdict(&m), Verdict::Pass, "{m:?}");
+    }
+
+    /// OD-ID-16 qualification: the endpoint census reports, per path, exactly what an unauthenticated listener
+    /// answers (oracle: a server that serves `/metrics` and 404s the rest); against a verifying listener every path is
+    /// refused, so the census never invents an answer.
+    #[test]
+    fn endpoint_census_reports_what_each_path_answers() {
+        let pki = RunPki::generate("t").unwrap();
+        let c = Clients::new(&pki).unwrap();
+        let n = STATUS_PATHS.len();
+        let addr = tls_server_with(&pki.server, Auth::None, n, TLS13, Reply::ByPath);
+        let got = endpoint_census(addr, &c.anonymous_http1, STATUS_PATHS);
+        assert_eq!(got.len(), n);
+        for (p, o) in &got {
+            let want = if p == "/metrics" {
+                "HTTP/1.1 200 OK"
+            } else {
+                "HTTP/1.1 404 Not Found"
+            };
+            assert!(
+                matches!(o, Outcome::Accepted { head: Some(h), .. } if h == want),
+                "{p}: {o:?}"
+            );
+        }
+        // DENY half: a verifying listener answers no path to a client without a certificate
+        let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der), n);
+        let got = endpoint_census(addr, &c.anonymous_http1, STATUS_PATHS);
+        assert!(got.iter().all(|(_, o)| !o.accepted()), "{got:?}");
     }
 
     /// Falsification (ii): a plaintext listener is not TLS, which fails the listener.
