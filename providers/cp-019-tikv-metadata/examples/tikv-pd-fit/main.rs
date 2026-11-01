@@ -25,6 +25,12 @@ const USAGE: &str = "usage:
   tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir]";
 
 fn main() -> ExitCode {
+    // SEAM-01 INV-WS-52: this binary links CP-019's TiKV client stack, so its rustls has the ring and aws-lc-rs
+    // providers; it installs aws-lc-rs as the process default at startup, before anything could build a TLS client
+    if let Err(e) = nv_stx_cp_019_tikv_metadata::client::install_crypto_provider() {
+        eprintln!("tikv-pd-fit: {e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("verify") if args.len() == 3 => cmd_verify(Path::new(&args[1]), Path::new(&args[2])),

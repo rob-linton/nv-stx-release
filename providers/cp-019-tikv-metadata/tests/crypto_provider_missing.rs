@@ -11,6 +11,9 @@ fn cp019_client_tls_without_installed_provider_panics() {
         rustls::crypto::CryptoProvider::get_default().is_none(),
         "harness: no provider may be installed in this test binary"
     );
+    // SEAM-01 INV-WS-52: the process-default builder is the hazard under test (what tonic 0.12 calls), so first-party
+    // code's ban on it is lifted for this one statement
+    #[allow(clippy::disallowed_methods)]
     let built = std::panic::catch_unwind(|| {
         rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())

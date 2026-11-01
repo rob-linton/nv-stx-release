@@ -291,6 +291,88 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
     }
 }
 
+/// Whether the artifact's rustls is built with the `ring` provider (a third-party feature, e.g. tonic 0.12's
+/// `tokio-rustls/ring`). rustls then has two providers (aws-lc-rs is always there, INV-WS-11) and its process-default
+/// entry points cannot choose one, so the artifact must install aws-lc-rs as the default itself (SEAM-01 INV-WS-52).
+pub fn needs_default_provider(nodes: &[Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.name == "rustls" && n.features.iter().any(|f| f == "ring"))
+}
+
+/// Whether `src` calls (not defines) an aws-lc-rs process-default installer: CP-019's `install_crypto_provider()`, or
+/// rustls's `CryptoProvider::install_default()` (first-party code can name only aws-lc-rs providers, INV-WS-11).
+/// Comments and strings do not count.
+pub fn calls_installer(src: &str) -> bool {
+    let code = crate::util::strip_rust_noncode(src);
+    let Ok(re) = Regex::new(r"\binstall_crypto_provider\s*\(|\.\s*install_default\s*\(") else {
+        return false;
+    };
+    re.find_iter(&code)
+        .any(|m| !code[..m.start()].trim_end().ends_with("fn"))
+}
+
+/// The source files of one build target: its root file and every file its `mod name;` declarations reach (`name.rs`
+/// or `name/mod.rs` beside a `main.rs`/`lib.rs`/`mod.rs`, else in the directory named after the file). `#[path]`
+/// attributes are not followed. Used so that one binary's call cannot satisfy another target (plan-check M1).
+pub fn target_sources(root_file: &Path) -> Vec<PathBuf> {
+    let Ok(mod_decl) =
+        Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+    else {
+        return vec![root_file.to_path_buf()];
+    };
+    let mut out = Vec::new();
+    let mut todo = vec![root_file.to_path_buf()];
+    while let Some(f) = todo.pop() {
+        if out.contains(&f) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let parent = f.parent().unwrap_or(Path::new("."));
+        let dir = if ["main", "lib", "mod"].contains(&stem) {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        for c in mod_decl.captures_iter(&crate::util::strip_rust_noncode(&text)) {
+            let name = &c[1];
+            for cand in [
+                dir.join(format!("{name}.rs")),
+                dir.join(name).join("mod.rs"),
+            ] {
+                if cand.is_file() {
+                    todo.push(cand);
+                    break;
+                }
+            }
+        }
+        out.push(f);
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-52 (CT-WS-48): an artifact whose rustls has the `ring` provider must call an aws-lc-rs installer in
+/// its own target sources. This proves the call is present, not that it runs before the first TLS client is built;
+/// that ordering is the service's own startup test.
+pub fn audit_default_provider(
+    artifact: &str,
+    nodes: &[Node],
+    sources: &[(PathBuf, String)],
+    f: &mut Findings,
+) {
+    if needs_default_provider(nodes) && !sources.iter().any(|(_, s)| calls_installer(s)) {
+        f.err(format!(
+            "INV-WS-52: {artifact} links rustls with the `ring` provider (a third-party feature), so rustls has two \
+             providers; its sources ({} file(s)) must install aws-lc-rs as the process default (CP-019 \
+             `install_crypto_provider()`) before any TLS client is built",
+            sources.len()
+        ));
+    }
+}
+
 /// First-party crate names referenced by symbols of a binary (legacy and v0 mangling carry the crate name).
 pub fn symbol_crates(data: &[u8]) -> BTreeSet<String> {
     use object::{Object, ObjectSymbol};
@@ -628,6 +710,33 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
     let nodes = parse_tree(&run_capture(&mut tree)?);
     let mut audit = Findings::default();
     audit_graph(&o.package, class, &nodes, &layers, &mut audit);
+    // SEAM-01 INV-WS-52: the built target's own sources (not the package's other targets) install aws-lc-rs as the
+    // process default when its rustls also has the ring provider; an unresolvable target leaves no source, so it fails
+    let (kind, tname) = match &o.example {
+        Some(e) => ("example", e.clone()),
+        None => ("bin", o.bin.clone().unwrap_or_else(|| o.package.clone())),
+    };
+    let bins: Vec<&crate::workspace::Target> = ws
+        .pkgs
+        .get(&o.package)
+        .map(|p| {
+            p.targets
+                .iter()
+                .filter(|t| t.kind.iter().any(|k| k == kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    let target = bins
+        .iter()
+        .find(|t| t.name == tname)
+        .or(if bins.len() == 1 { bins.first() } else { None });
+    let sources: Vec<(PathBuf, String)> = target
+        .map(|t| target_sources(&t.src_path))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| std::fs::read_to_string(&p).ok().map(|s| (p, s)))
+        .collect();
+    audit_default_provider(artifact, &nodes, &sources, &mut audit);
     ok &= gate("release-feature-audit", audit.report("dist: feature audit"));
     // CT-WS-14: the toolchain that builds is the pinned one, so the record's toolchain.rustc equals the pin of its
     // own revision (checked here at build time, never against a later pin)
@@ -1266,5 +1375,147 @@ mod tests {
         let aws = g.iter().find(|x| x.name == "aws-lc-rs").unwrap();
         assert_eq!(aws.features, vec!["alloc", "aws-lc-sys"]);
         assert_eq!(aws.version, "1.18.2");
+    }
+
+    /// CT-WS-48: only a rustls with the `ring` provider needs the installer; aws-lc-rs alone or no rustls does not.
+    #[test]
+    fn ct_ws_48_needs_default_provider() {
+        assert!(needs_default_provider(&[n(
+            "rustls",
+            &["aws_lc_rs", "ring", "std"]
+        )]));
+        assert!(needs_default_provider(&[n("rustls", &["ring"])]));
+        assert!(!needs_default_provider(&[n(
+            "rustls",
+            &["aws-lc-rs", "aws_lc_rs", "std"]
+        )]));
+        assert!(!needs_default_provider(&[n("tokio-rustls", &["ring"])]));
+        assert!(!needs_default_provider(&[]));
+    }
+
+    /// CT-WS-48: a call counts, a definition, a comment or a string does not.
+    #[test]
+    fn ct_ws_48_calls_installer() {
+        assert!(calls_installer(
+            "fn main() { nv_stx_cp_019_tikv_metadata::client::install_crypto_provider()?; }"
+        ));
+        assert!(calls_installer(
+            "let _ = rustls::crypto::aws_lc_rs::default_provider()\n    .install_default();"
+        ));
+        assert!(!calls_installer(
+            "pub fn install_crypto_provider() -> Result<(), E> { Ok(()) }"
+        ));
+        assert!(!calls_installer(
+            "// install_crypto_provider() runs in task 3\nfn main() {}"
+        ));
+        assert!(!calls_installer(
+            "const S: &str = \"x.install_default()\";\nfn main() {}"
+        ));
+        assert!(!calls_installer("fn main() {}"));
+    }
+
+    /// CT-WS-48 DENY and PRESERVE: the storage-like graph (rustls with ring and aws_lc_rs) without the call fails;
+    /// with the call, or without the ring provider, it passes.
+    #[test]
+    fn ct_ws_48_audit_default_provider() {
+        let storage = [
+            n("rustls", &["aws_lc_rs", "ring", "std"]),
+            n("tonic", &["tls"]),
+        ];
+        let empty = [(PathBuf::from("src/main.rs"), "fn main() {}".to_owned())];
+        let mut f = Findings::default();
+        audit_default_provider("nv-stx-storage", &storage, &empty, &mut f);
+        assert!(f.has("INV-WS-52: nv-stx-storage"), "{f:?}");
+        let mut f = Findings::default();
+        audit_default_provider("nv-stx-storage", &storage, &[], &mut f);
+        assert!(
+            f.has("INV-WS-52"),
+            "no resolvable source fails closed: {f:?}"
+        );
+        let called = [(
+            PathBuf::from("src/main.rs"),
+            "fn main() { cp019::client::install_crypto_provider().ok(); }".to_owned(),
+        )];
+        let mut f = Findings::default();
+        audit_default_provider("nv-stx-storage", &storage, &called, &mut f);
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        audit_default_provider(
+            "nv-stx-agent",
+            &[n("rustls", &["aws_lc_rs", "std"])],
+            &empty,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-48 (plan-check M1): a target's sources are its root file and the modules it declares, never a sibling
+    /// binary or the library's modules.
+    #[test]
+    fn ct_ws_48_target_sources_follow_mod_declarations() {
+        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-48-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/bin/helper")).unwrap();
+        std::fs::create_dir_all(d.join("src/boot")).unwrap();
+        std::fs::write(
+            d.join("src/main.rs"),
+            "mod boot;\n// mod ghost;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("src/boot/mod.rs"), "pub mod tls;\n").unwrap();
+        std::fs::write(
+            d.join("src/boot/tls.rs"),
+            "pub fn f() { install_crypto_provider(); }\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("src/lib.rs"), "pub mod client;\n").unwrap();
+        std::fs::write(d.join("src/client.rs"), "x.install_default();\n").unwrap();
+        std::fs::write(
+            d.join("src/bin/helper/main.rs"),
+            "mod args;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("src/bin/helper/args.rs"), "\n").unwrap();
+        let mut main: Vec<PathBuf> = target_sources(&d.join("src/main.rs"));
+        main.sort();
+        assert_eq!(
+            main,
+            vec![
+                d.join("src/boot/mod.rs"),
+                d.join("src/boot/tls.rs"),
+                d.join("src/main.rs")
+            ]
+        );
+        let mut helper = target_sources(&d.join("src/bin/helper/main.rs"));
+        helper.sort();
+        assert_eq!(
+            helper,
+            vec![
+                d.join("src/bin/helper/args.rs"),
+                d.join("src/bin/helper/main.rs")
+            ]
+        );
+        let read = |v: Vec<PathBuf>| -> Vec<(PathBuf, String)> {
+            v.into_iter()
+                .map(|p| {
+                    let s = std::fs::read_to_string(&p).unwrap();
+                    (p, s)
+                })
+                .collect()
+        };
+        let g = [n("rustls", &["aws_lc_rs", "ring"])];
+        let mut f = Findings::default();
+        audit_default_provider("svc", &g, &read(main), &mut f);
+        assert!(
+            f.ok(),
+            "the main binary reaches the call through its modules: {f:?}"
+        );
+        let mut f = Findings::default();
+        audit_default_provider("helper", &g, &read(helper), &mut f);
+        assert!(
+            f.has("INV-WS-52"),
+            "the main binary's or the library's call does not count for the helper: {f:?}"
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -30,7 +30,9 @@ fn cp019_installed_provider_is_aws_lc_and_client_tls_builds() {
     };
     assert_eq!(suites(got), suites(&ours));
 
-    // the call tonic 0.12 makes for the meta-plane client now succeeds
+    // the call tonic 0.12 makes for the meta-plane client now succeeds; SEAM-01 INV-WS-52 bans it in first-party code,
+    // and this statement makes it on purpose to show the installed default is what it picks
+    #[allow(clippy::disallowed_methods)]
     let cfg = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
