@@ -4,8 +4,12 @@
 //! belong to which class, and that a class is never upgraded) is SEAM-13's (§3.7 there), and `nv-stx-identity`
 //! re-exports it. DM-CBE encodes it like every enum: the 2-byte big-endian variant code, equal to the discriminant,
 //! with no payload (SEAM-02 §3.16). Code 0 and every unregistered code are rejected, never mapped to a class.
-//! SEAM-02 §3.16 has no text form for it, so this module offers none; SEAM-18's audit field renders its own
-//! `snake_case` strings.
+//! Its text form (SEAM-02 §3.7, 0.4) is `hardware_measured`, `administrator_authorized`, `runtime_observed`: the
+//! spelling SEAM-18's audit field `claim_class`, SEAM-17 and SEAM-10's capability report use, shared here so no crate
+//! keeps its own copy. Only the exact spelling parses.
+
+use core::fmt;
+use core::str::FromStr;
 
 use crate::DomainError;
 
@@ -72,5 +76,70 @@ impl TryFrom<u16> for ClaimClass {
 
     fn try_from(code: u16) -> Result<Self, DomainError> {
         Self::from_code(code)
+    }
+}
+
+impl ClaimClass {
+    /// The text form (SEAM-02 §3.7, 0.4).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareMeasured => "hardware_measured",
+            Self::AdministratorAuthorized => "administrator_authorized",
+            Self::RuntimeObserved => "runtime_observed",
+        }
+    }
+}
+
+impl FromStr for ClaimClass {
+    type Err = DomainError;
+
+    /// The exact text form only; any other spelling is `NonCanonicalText`.
+    fn from_str(s: &str) -> Result<Self, DomainError> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.as_str() == s)
+            .ok_or(DomainError::NonCanonicalText)
+    }
+}
+
+impl fmt::Display for ClaimClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEAM18: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-18-telemetry-audit.md");
+
+    /// SEAM-02 §3.7 (0.4): the text forms round-trip, equal the spelling SEAM-18's `claim_class` audit field uses
+    /// (an independent document), and every other spelling is refused.
+    #[test]
+    fn claim_class_text_form() {
+        for c in ClaimClass::ALL {
+            assert_eq!(c.as_str().parse::<ClaimClass>(), Ok(c));
+            assert_eq!(c.to_string(), c.as_str());
+            assert!(
+                SEAM18.contains(&format!("`{}`", c.as_str())),
+                "SEAM-18 lacks {c}"
+            );
+        }
+        for bad in [
+            "",
+            "Runtime_Observed",
+            "runtime-observed",
+            "runtime_observed ",
+            "RuntimeObserved",
+        ] {
+            assert_eq!(
+                bad.parse::<ClaimClass>(),
+                Err(DomainError::NonCanonicalText),
+                "{bad:?}"
+            );
+        }
     }
 }

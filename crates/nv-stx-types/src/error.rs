@@ -1,10 +1,13 @@
 //! `DomainError`, the error type of `nv-stx-types` (SEAM-02 §6).
 //!
 //! Variants arrive with the types that raise them; the enum is `#[non_exhaustive]` so adding one is compatible.
-//! SEAM-20 §3.6 fixes each variant's registered code, kind and retry class. `From<DomainError> for NvStxError`
-//! lands with the DM fragment `schemas/errors/dm.v1.toml` (SEAM-20 OD-ERR-01 (a)).
+//! SEAM-20 §3.6 fixes each variant's registered code, kind and retry class; the codes are registered in the DM
+//! fragment `schemas/errors/dm.v1.toml` (domain 0x02), and `From<DomainError> for NvStxError` below maps every
+//! variant to one of them (SEAM-02 §6, 0.4; SEAM-20 OD-ERR-01 (a)).
 
 use core::fmt;
+
+use nv_stx_errors::{ErrorCode, NvStxError, dm};
 
 use crate::name::NameKind;
 
@@ -67,3 +70,133 @@ impl fmt::Display for DomainError {
 }
 
 impl std::error::Error for DomainError {}
+
+impl DomainError {
+    /// The registered SEAM-20 code of this variant (SEAM-02 §6). An exhaustive match: a new variant does not compile
+    /// until it is mapped here and registered in `schemas/errors/dm.v1.toml`.
+    pub const fn code(self) -> ErrorCode {
+        match self {
+            Self::InvalidId => dm::DM_INVALID_ID,
+            Self::NonCanonicalText => dm::DM_NON_CANONICAL_TEXT,
+            Self::InvalidName { .. } => dm::DM_INVALID_NAME,
+            Self::UnknownRepresentation { .. } => dm::DM_REPRESENTATION_UNKNOWN,
+            // SEAM-02 INV-DM-18: every ownership failure is the one concealed code, so the cause is not disclosed.
+            Self::OwnershipMissing | Self::OwnershipMismatch | Self::ScopeMismatch => {
+                dm::DM_OWNERSHIP
+            }
+            Self::StaleGeneration => dm::DM_STALE_GENERATION,
+            Self::GenerationOverflow => dm::DM_GENERATION_OVERFLOW,
+            Self::UnsupportedSchema => dm::DM_UNSUPPORTED_SCHEMA,
+            Self::MalformedEncoding => dm::DM_MALFORMED_ENCODING,
+        }
+    }
+}
+
+impl From<DomainError> for NvStxError {
+    /// The variant's registered code, with the variant as the never-rendered source (SEAM-20 INV-ERR-05).
+    fn from(e: DomainError) -> Self {
+        NvStxError::builder(e.code()).source(e).build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_stx_errors::registry;
+
+    const SEAM02: &str = include_str!("../../../PLANS/architecture/seams/SEAM-02-domain-model.md");
+    const SEAM20: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-20-errors-retries.md");
+
+    /// `(code, kind, retry)` from a §6-style table row "| variants | `DM_A`, `DM_B` | `kind` ... | `retry` ... |".
+    fn dm_rows(doc: &str) -> Vec<(String, String, String)> {
+        let first_tick = |s: &str| s.split('`').nth(1).unwrap_or_default().to_owned();
+        let mut out = vec![];
+        for l in doc.lines() {
+            let c: Vec<&str> = l.split('|').map(str::trim).collect();
+            if c.len() < 5 || !c[2].starts_with("`DM_") {
+                continue;
+            }
+            for code in c[2].split('`').filter(|t| t.starts_with("DM_")) {
+                out.push((code.to_owned(), first_tick(c[3]), first_tick(c[4])));
+            }
+        }
+        out
+    }
+
+    /// SEAM-02 §6 (0.4), against documents the fragment is not generated from: every `DM_*` code of SEAM-02 §6 is
+    /// registered with that row's kind and retry class, SEAM-20 §3.6 agrees wherever it lists the code, and the
+    /// registry holds no `DM_*` code the table lacks.
+    #[test]
+    fn dm_fragment_matches_seam02_and_seam20() {
+        let s02 = dm_rows(SEAM02);
+        assert_eq!(s02.len(), 20, "SEAM-02 §6 lists 20 DM codes: {s02:?}");
+        for (code, kind, retry) in &s02 {
+            let e =
+                registry::lookup_name(code).unwrap_or_else(|| panic!("{code} is not registered"));
+            assert_eq!(e.kind().public_code(), kind, "{code}: kind");
+            assert_eq!(e.retry().name(), retry, "{code}: retry");
+        }
+        for (code, kind, retry) in dm_rows(SEAM20) {
+            let ours = s02.iter().find(|r| r.0 == code);
+            assert_eq!(
+                ours.map(|r| (&r.1, &r.2)),
+                Some((&kind, &retry)),
+                "SEAM-20 §3.6 disagrees on {code}"
+            );
+        }
+        let registered = registry::entries()
+            .filter(|e| e.name().starts_with("DM_"))
+            .count();
+        assert_eq!(
+            registered,
+            s02.len(),
+            "the registry holds a DM code SEAM-02 §6 lacks"
+        );
+    }
+
+    /// Every current variant maps to its §6 code, kind and retry; the three ownership variants share the one
+    /// concealed code, and the rendered error never shows the variant's own text.
+    #[test]
+    fn from_domain_error_maps_every_variant() {
+        let cases = [
+            (DomainError::InvalidId, "DM_INVALID_ID"),
+            (DomainError::NonCanonicalText, "DM_NON_CANONICAL_TEXT"),
+            (
+                DomainError::InvalidName {
+                    kind: NameKind::HardwareClass,
+                },
+                "DM_INVALID_NAME",
+            ),
+            (
+                DomainError::UnknownRepresentation { code: 9 },
+                "DM_REPRESENTATION_UNKNOWN",
+            ),
+            (DomainError::OwnershipMissing, "DM_OWNERSHIP"),
+            (DomainError::OwnershipMismatch, "DM_OWNERSHIP"),
+            (DomainError::ScopeMismatch, "DM_OWNERSHIP"),
+            (DomainError::StaleGeneration, "DM_STALE_GENERATION"),
+            (DomainError::GenerationOverflow, "DM_GENERATION_OVERFLOW"),
+            (DomainError::UnsupportedSchema, "DM_UNSUPPORTED_SCHEMA"),
+            (DomainError::MalformedEncoding, "DM_MALFORMED_ENCODING"),
+        ];
+        for (d, name) in cases {
+            let entry = registry::lookup_name(name).unwrap_or_else(|| panic!("{name}"));
+            let n: NvStxError = d.into();
+            assert_eq!(n.code(), entry.code(), "{d:?}");
+            assert_eq!(n.kind(), entry.kind(), "{d:?}");
+            assert_eq!(n.retry(), entry.retry(), "{d:?}");
+            let shown = n.to_string();
+            assert!(
+                !shown.contains(&d.to_string()),
+                "{d:?}: source text rendered: {shown}"
+            );
+        }
+        assert_eq!(
+            NvStxError::from(DomainError::StaleGeneration)
+                .retry()
+                .name(),
+            "refresh"
+        );
+    }
+}

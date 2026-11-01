@@ -24,9 +24,9 @@ pub use error::DomainError;
 pub use generation::{GenKind, Generation, LockTokenKeyGeneration};
 pub use id::{Id128, IdEntropy, IdKind, TypedId};
 pub use name::NameKind;
-pub use profile::{ProfileId, ProfileRef};
+pub use profile::{HardwareClass, ProfileId, ProfileRef};
 pub use scope::{BucketScope, NamespaceScope, TenantScope};
 pub use topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.4";

@@ -1,0 +1,274 @@
+x-nv-stx-seam = "SEAM-02"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-02 domain-model codes, domain 0x02 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Meanings and table order: SEAM-02 §6 (ordinals 1-20 in that order, codes listed left to right within a row). Kind
+# and retry: SEAM-02 §6, which reproduces SEAM-20 §3.6's DM table (SEAM-20 wins on any difference); DM_MALFORMED_ENCODING
+# is SEAM-02's owner proposal (`payload_invalid`), which SEAM-20 §3.6 does not override. Effect `none` for every code: a
+# domain-value refusal happens before any side effect. `From<DomainError> for NvStxError` in nv-stx-types maps every
+# variant to one of these (an exhaustive match). Concealed rendering of DM_OWNERSHIP is the renderers' job (SEAM-20
+# §3.9). Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`)
+# validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/dm.rs; never edit it by hand.
+
+domain = 0x02
+prefix = "DM"
+
+[[code]]
+name           = "DM_INVALID_ID"
+ordinal        = 1
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.invalid_id"
+message        = "The identifier is invalid."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.2 (all-zero, wrong prefix or length); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_NON_CANONICAL_TEXT"
+ordinal        = 2
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.non_canonical_text"
+message        = "The value is not in its canonical text form."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.2, §3.16; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_INVALID_UTF8"
+ordinal        = 3
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.invalid_utf8"
+message        = "The value is not valid UTF-8."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.3; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_INVALID_NAME"
+ordinal        = 4
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.invalid_name"
+message        = "The name does not follow its naming rule."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.3; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_KEY_TOO_LONG"
+ordinal        = 5
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.key_too_long"
+message        = "The object key is longer than the protocol limit."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §8 L582); SEAM-02 §6, §3.17; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_LENGTH_OVERFLOW"
+ordinal        = 6
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.length_overflow"
+message        = "A length or offset is beyond its limit."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §8 L584); SEAM-02 §6, §3.5; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_RANGE_INVALID"
+ordinal        = 7
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.range_invalid"
+message        = "The byte range is invalid."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.5; SEAM-20 §3.6 (S3 InvalidRange 416)"
+
+[[code]]
+name           = "DM_REPRESENTATION_UNKNOWN"
+ordinal        = 8
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.representation_unknown"
+message        = "The stored representation is missing or unknown."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §9 L605, never served as raw); SEAM-02 §6, §3.11; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_PROFILE_UNSUPPORTED"
+ordinal        = 9
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.profile_unsupported"
+message        = "The profile is unknown, not implemented or not admitted."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.12 (UnknownProfile, ProfileNotImplemented, ProfileNotAdmitted); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_UNKNOWN_REQUIRED_CAPABILITY"
+ordinal        = 10
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.unknown_required_capability"
+message        = "A required capability or critical extension is unknown."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.12, §3.13; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_UNSUPPORTED_SCHEMA"
+ordinal        = 11
+kind           = "unsupported_feature"
+retry          = "reselect"
+retry_allowed  = ["reselect", "no"]
+effect         = "none"
+message_id     = "dm.unsupported_schema"
+message        = "The schema version is not supported."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §5 (reselect a compatible peer; the sender never downgrades); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_IMMUTABLE"
+ordinal        = 12
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.immutable"
+message        = "The field cannot be changed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.9, §3.10 (downgrade, trust class, encryption profile); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_ILLEGAL_TRANSITION"
+ordinal        = 13
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.illegal_transition"
+message        = "The lifecycle transition is not allowed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.15; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_OWNERSHIP"
+ordinal        = 14
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.ownership"
+message        = "The resource is not in the caller's scope."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §6 L413); SEAM-02 §6, §3.1 (INV-DM-18, INV-DM-33); SEAM-20 §3.6, rendered through §3.9 concealment"
+
+[[code]]
+name           = "DM_TOKEN_INVALID"
+ordinal        = 15
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.token_invalid"
+message        = "The token is invalid."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §18 L1298, one uniform error); SEAM-02 §6, §3.14; SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_MALFORMED_ENCODING"
+ordinal        = 16
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.malformed_encoding"
+message        = "The canonical encoding is malformed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.16 (owner proposal; SEAM-20 §3.6 lists no override)"
+
+[[code]]
+name           = "DM_STALE_GENERATION"
+ordinal        = 17
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "dm.stale_generation"
+message        = "The generation is stale; refresh and retry once."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.8 (one refresh); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_TOMBSTONED"
+ordinal        = 18
+kind           = "not_found"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.tombstoned"
+message        = "The resource no longer exists."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6 (INV-DM-27); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_GENERATION_OVERFLOW"
+ordinal        = 19
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.generation_overflow"
+message        = "A generation counter cannot advance."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.8 (INV-DM-22); SEAM-20 §3.6"
+
+[[code]]
+name           = "DM_CONTEXT_WIDENING"
+ordinal        = 20
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dm.context_widening"
+message        = "An internal security check failed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-02 §6, §3.13 (a security alarm); SEAM-20 §3.6"

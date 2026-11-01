@@ -19,7 +19,7 @@ pub use code::ErrorCode;
 pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
 pub use generated::kinds::{ErrorFamily, ErrorKind};
-pub use generated::{dep, err, md, pf};
+pub use generated::{dep, dm, err, md, pf};
 pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 
