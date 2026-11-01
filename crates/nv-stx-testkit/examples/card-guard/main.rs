@@ -438,15 +438,26 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             Err(_) => {}
         }
     }
+    // Fail closed (D25's abort "a guard source unsampled > 2 s = NoData"; retro gate of #137/#158/#175): with no
+    // baseline the drive rules (T1/T2, D32, D33, D34) could not run, so the workload never starts, as for the kernel
+    // log. A readable baseline makes the source required, so going stale mid-run aborts below (`source-stale`).
     let smart_required = smart0.is_some();
-    result.sources.insert(
-        "nvme-smart-log".into(),
-        if smart_required {
-            "ok".into()
-        } else {
-            "unreadable".into()
-        },
-    );
+    if !smart_required {
+        result
+            .sources
+            .insert("nvme-smart-log".into(), "unreadable".into());
+        stop.store(true, Ordering::SeqCst);
+        end_kernel_log(&mut klog);
+        return finish(
+            result,
+            EndReason::Aborted {
+                trigger: "source-unreadable".into(),
+                source: "nvme-smart-log".into(),
+            },
+            0.0,
+        );
+    }
+    result.sources.insert("nvme-smart-log".into(), "ok".into());
     heartbeat_thread(hb, tx.clone());
     drop(tx);
 
@@ -1237,6 +1248,54 @@ mod tests {
                  echo -- || exit 4; sleep 1; i=$((i+1)); w=$((w+1)); k=$((k+1)); done"
             ),
         )
+    }
+
+    #[test]
+    fn an_unreadable_smart_log_never_runs_the_workload() {
+        // Fail closed (retro gate of #137/#158/#175; D25's source abort): no baseline document → no drive rules →
+        // the workload never starts, in either mode. The workload would leave a marker if it ran.
+        for mode in [OnThrottle::Stop, OnThrottle::Label] {
+            for (name, body) in [
+                ("smart-fails", "exit 1".to_owned()),
+                (
+                    "smart-garbage",
+                    "while :; do echo 'not json'; echo --; sleep 0.3; done".to_owned(),
+                ),
+            ] {
+                let fx = Fx::new(&format!("{name}-{mode:?}"), 96_000);
+                let mut env = fx.env();
+                env.nvme_loop = fx.script(name, &body);
+                let marker = fx.dir.join("ran");
+                let mut d = fx.def(&["touch", marker.to_str().unwrap()], 30);
+                d.on_throttle = mode;
+                let r = run(&d, &env, hb());
+                assert_eq!(
+                    r.end,
+                    EndReason::Aborted {
+                        trigger: "source-unreadable".into(),
+                        source: "nvme-smart-log".into()
+                    },
+                    "DENY ({name}, {mode:?}): {r:?}"
+                );
+                assert_eq!(
+                    r.sources.get("nvme-smart-log").map(String::as_str),
+                    Some("unreadable")
+                );
+                assert!(!marker.exists(), "{name}: the workload ran");
+            }
+        }
+        // PRESERVE: a readable smart-log runs the workload (the default fixture source).
+        let fx = Fx::new("smart-ok", 96_000);
+        let env = fx.env();
+        let marker = fx.dir.join("ran");
+        let d = fx.def(&["touch", marker.to_str().unwrap()], 30);
+        let r = run(&d, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert!(marker.exists());
+        assert_eq!(
+            r.sources.get("nvme-smart-log").map(String::as_str),
+            Some("ok")
+        );
     }
 
     #[test]

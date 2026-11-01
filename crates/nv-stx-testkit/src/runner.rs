@@ -1288,6 +1288,30 @@ pub fn run_set(
     out
 }
 
+/// The guard sources whose rules a run needs (D25's aborts and the D31-D34 drive rules): each must read `ok`.
+/// `cooling`, `cpufreq` and `temperatures` may be `not-exposed`/`cannot-signal` on a card that has none (fsp01's B3220).
+pub const REQUIRED_GUARD_SOURCES: [&str; 5] = [
+    "kernel-log",
+    "nvme-smart-log",
+    "pressure",
+    "devlink",
+    "units",
+];
+
+/// The `guard-sources` probe: healthy only when every [`REQUIRED_GUARD_SOURCES`] entry reads `ok`.
+pub fn guard_sources_probe(sources: &std::collections::BTreeMap<String, String>) -> ProbeRecord {
+    let missing: Vec<String> = REQUIRED_GUARD_SOURCES
+        .iter()
+        .filter(|s| sources.get(**s).map(String::as_str) != Some("ok"))
+        .map(|s| format!("{s}={}", sources.get(*s).map_or("absent", String::as_str)))
+        .collect();
+    probe(
+        "guard-sources",
+        missing.is_empty(),
+        format!("required guard source(s) not ok: {}", missing.join(", ")),
+    )
+}
+
 /// SEAM-01 §3.20 outcome for an execution (WP-M0-03 part C plan, table C.2). The record still has
 /// `secrets_removed = false`: only `publish` sets it, after its scan.
 pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
@@ -1333,6 +1357,11 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
     // NoData; only a completed workload reports (a stopped or lost run is classified by its end reason below)
     if completed {
         post.extend(plan.workload_health.iter().map(|h| h.check(&stdout)));
+        // Fail closed (retro gate of #137/#158/#175): a run whose guard could not read a required source ran without
+        // that source's rules, so it is never a Pass; NoData at best.
+        if let Some(g) = &x.guard {
+            post.push(guard_sources_probe(&g.sources));
+        }
     }
     let mut harness_failure = None;
     let outcome = if let Some(e) = &x.transport_error {
@@ -1459,9 +1488,66 @@ mod tests {
 
     fn guard_line(end: &str, labels: &[&str]) -> String {
         format!(
-            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"m0-ws-version-1","end":{end},"labels":{},"duration_s":1.0,"sources":{{}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
+            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"m0-ws-version-1","end":{end},"labels":{},"duration_s":1.0,"sources":{SOURCES_OK},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
             serde_json::to_string(labels).unwrap()
         )
+    }
+
+    /// The five required guard sources, all readable (fsp01's state in windows 4 and 5).
+    const SOURCES_OK: &str = r#"{"kernel-log":"ok","nvme-smart-log":"ok","pressure":"ok","devlink":"ok","units":"ok","cpufreq":"not-exposed","cooling":"cannot-signal","temperatures":"ok"}"#;
+
+    #[test]
+    fn a_completed_run_without_a_required_guard_source_is_never_a_pass() {
+        // PRESERVE: every required source readable → the run can Pass (the healthy fake).
+        let mut f = fake(DONE);
+        let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+            Ok(b"\x7fELF-binary".to_vec())
+        });
+        assert_eq!(assemble(&plan(), &x).outcome, Outcome::Pass);
+        // DENY: each required source unreadable (or absent) → NoData through the guard-sources probe, never Pass.
+        for missing in REQUIRED_GUARD_SOURCES {
+            for value in [Some("unreadable"), None] {
+                let mut s: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(SOURCES_OK).unwrap();
+                match value {
+                    Some(v) => {
+                        s.insert(missing.into(), v.into());
+                    }
+                    None => {
+                        s.remove(missing);
+                    }
+                }
+                let mut f = fake(DONE);
+                f.guard_lines = vec![
+                    "card-guard: starting".into(),
+                    guard_line(DONE, &[])
+                        .replace(SOURCES_OK, &serde_json::Value::Object(s).to_string()),
+                ];
+                let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+                    Ok(b"\x7fELF-binary".to_vec())
+                });
+                let r = assemble(&plan(), &x);
+                assert_eq!(r.outcome, Outcome::NoData, "{missing}={value:?}");
+                let why = r
+                    .health_post
+                    .iter()
+                    .find(|p| p.name == "guard-sources")
+                    .map(|p| format!("{:?}", p.result))
+                    .unwrap_or_default();
+                assert!(why.contains(missing), "{missing}: {why}");
+            }
+        }
+        // Sources a card may not expose do not block a Pass.
+        let only = SOURCES_OK.replace(r#""cooling":"cannot-signal""#, r#""cooling":"not-exposed""#);
+        let mut f = fake(DONE);
+        f.guard_lines = vec![
+            "card-guard: starting".into(),
+            guard_line(DONE, &[]).replace(SOURCES_OK, &only),
+        ];
+        let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+            Ok(b"\x7fELF-binary".to_vec())
+        });
+        assert_eq!(assemble(&plan(), &x).outcome, Outcome::Pass);
     }
 
     /// Scripted card: answers by matching the script text; records every script it was sent.
