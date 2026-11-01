@@ -10,6 +10,8 @@ publish.workspace = true
 nv-stx-mgmt-api = { workspace = true, features = ["client", "dev"] }
 nv-stx-package = { workspace = true }
 nv-stx-config = { workspace = true }
+# SEAM-20 §3.26 exit codes (`map::cli::exit_code`) and the registered kinds of DEP codes (SEAM-01 0.13 §3.6)
+nv-stx-errors = { workspace = true }
 # `pack` summary and the `.nvx.json` sidecar
 serde_json = { workspace = true }
 
@@ -18,7 +20,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19"]
+seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20"]
 layer          = "tool"
 role           = "tool"
 unsafe-policy  = "forbid"

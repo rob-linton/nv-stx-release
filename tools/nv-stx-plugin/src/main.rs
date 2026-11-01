@@ -6,10 +6,14 @@
 //! one `offcard_build.py debug-tool` output (GDB `gdbserver`) as a development-only `debug-tool` `.nvx` (WP-D1-05
 //! task 5, SEAM-19 0.11). It never signs, never uses the network and never reads a key. `new` writes a project from the
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` and `dev` arrive with WP-D1-06.
+//! Every failure exits with its SEAM-20 §3.26 code, through `failure.rs` (WP-D1-06 task 8).
 #![forbid(unsafe_code)]
 
+mod failure;
 mod scaffold;
 
+use failure::Failure;
+use nv_stx_errors::ErrorKind;
 use nv_stx_package::assemble::{
     DEBUG_TOOL_NAME, DebugToolInputs, DebugToolOptions, DevPackOptions, DevPackage, DistInputs,
     dev_package_from_debug_tool, dev_package_from_dist,
@@ -141,8 +145,9 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
     })
 }
 
-fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()))
+fn read(dir: &Path, name: &str) -> Result<Vec<u8>, Failure> {
+    let p = dir.join(name);
+    std::fs::read(&p).map_err(|e| Failure::io(&p, &e))
 }
 
 /// The platform the self-verify checks against: exactly the declared target (circular on purpose; the independent
@@ -244,7 +249,7 @@ fn parse_cmd(args: &[String]) -> Result<PackCmd, String> {
 
 /// Packs and self-verifies one `offcard_build.py debug-tool` output: `<dir>/out/gdbserver`, `<dir>/build-note.json`
 /// and `<dir>/recipe.json` (the recipe bytes the builder used, read from git at `recipe_revision`).
-fn pack_debug_tool(a: &DebugToolArgs) -> Result<(PathBuf, serde_json::Value), String> {
+fn pack_debug_tool(a: &DebugToolArgs) -> Result<(PathBuf, serde_json::Value), Failure> {
     let (binary, note, recipe) = (
         read(&a.dir.join("out"), DEBUG_TOOL_NAME)?,
         read(&a.dir, "build-note.json")?,
@@ -263,7 +268,7 @@ fn pack_debug_tool(a: &DebugToolArgs) -> Result<(PathBuf, serde_json::Value), St
             security_version: a.security_version,
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| Failure::invalid(e.to_string()))?;
     let out = a
         .out
         .clone()
@@ -312,7 +317,7 @@ fn parse_new(args: &[String]) -> Result<NewArgs, String> {
 /// `new`: checks the SDK path (when given) before anything is written, renders, writes, and with `--sdk-path` locks
 /// the project offline against the checkout's root lock before the final rename.
 #[allow(clippy::print_stderr)] // the one-line note that no lockfile was written
-fn new_project(a: &NewArgs) -> Result<PathBuf, String> {
+fn new_project(a: &NewArgs) -> Result<PathBuf, Failure> {
     let sdk = a
         .sdk_path
         .as_deref()
@@ -332,13 +337,13 @@ fn new_project(a: &NewArgs) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Packs and self-verifies; returns (output path, summary JSON). Exit code 1 on any refusal.
-fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
+/// Packs and self-verifies; returns (output path, summary JSON). A refusal carries its SEAM-20 kind (`failure.rs`).
+fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), Failure> {
     let artifact = a
         .dist
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or("--dist must name the artifact directory")?
+        .ok_or_else(|| Failure::usage("--dist must name the artifact directory"))?
         .to_owned();
     let (binary, record, sbom, inventory) = (
         read(&a.dist, &artifact)?,
@@ -353,7 +358,9 @@ fn pack(a: &PackArgs) -> Result<(PathBuf, serde_json::Value), String> {
         sbom: &sbom,
         unsafe_inventory: &inventory,
     };
-    let pkg = dev_package_from_dist(&inputs, &a.opts.to_options()).map_err(|e| e.to_string())?;
+    // an AssembleError: the inputs exist but do not bind or are malformed
+    let pkg = dev_package_from_dist(&inputs, &a.opts.to_options())
+        .map_err(|e| Failure::invalid(e.to_string()))?;
     let out = a
         .out
         .clone()
@@ -366,7 +373,7 @@ fn write_package(
     pkg: DevPackage,
     out: PathBuf,
     force: bool,
-) -> Result<(PathBuf, serde_json::Value), String> {
+) -> Result<(PathBuf, serde_json::Value), Failure> {
     let files: Vec<WriterFile<'_>> = pkg
         .files
         .iter()
@@ -376,11 +383,13 @@ fn write_package(
             source: bytes,
         })
         .collect();
-    let writer = ArtifactWriter::new(pkg.manifest, files).map_err(|e| format!("writer: {e}"))?;
+    // the writer refuses package content that does not satisfy the container rules
+    let writer = ArtifactWriter::new(pkg.manifest, files)
+        .map_err(|e| Failure::invalid(format!("writer: {e}")))?;
     let mut bytes = Vec::new();
     writer
         .write_to(&mut bytes, &[])
-        .map_err(|e| format!("writer: {e}"))?;
+        .map_err(|e| Failure::invalid(format!("writer: {e}")))?;
     let digest = writer.artifact_digest();
     // self-verify before anything is written: steps 2-4 (layout, manifest, digest, build-record binding) are real
     let pf = declared_platform(writer.manifest());
@@ -394,18 +403,19 @@ fn write_package(
         expected_digest: Some(digest),
         now_unix_s: None,
     };
-    let verified = verify_slice(&bytes, &policy)
-        .map_err(|e| format!("self-verify refused the package: {e}"))?;
+    // a refusal takes its code's registered kind, never a hand-picked exit (failure.rs)
+    let verified = verify_slice(&bytes, &policy).map_err(|e| Failure::self_verify(&e))?;
     let m = writer.manifest();
     if out.exists() && !force {
-        return Err(format!(
-            "{} exists (pass --force to replace it)",
-            out.display()
+        return Err(Failure::new(
+            ErrorKind::AlreadyExists,
+            format!("{} exists (pass --force to replace it)", out.display()),
         ));
     }
     let tmp = out.with_extension("nvx.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // a missing `--out` directory surfaces here as NotFound
+    std::fs::write(&tmp, &bytes).map_err(|e| Failure::io(&tmp, &e))?;
+    std::fs::rename(&tmp, &out).map_err(|e| Failure::io(&out, &e))?;
     let summary = serde_json::json!({
         "artifact_digest": verified.artifact_digest.to_string(),
         "name": m.name, "version": m.version, "release_id": m.release_id,
@@ -417,32 +427,39 @@ fn write_package(
     });
     let sidecar = PathBuf::from(format!("{}.json", out.display()));
     // the sidecar records the artifact digest (task 3): a failure is reported, never written as an empty file
-    let sidecar_bytes = serde_json::to_vec_pretty(&summary).map_err(|e| format!("summary: {e}"))?;
-    std::fs::write(&sidecar, sidecar_bytes).map_err(|e| format!("{}: {e}", sidecar.display()))?;
+    let sidecar_bytes = serde_json::to_vec_pretty(&summary)
+        .map_err(|e| Failure::internal(format!("summary: {e}")))?;
+    std::fs::write(&sidecar, sidecar_bytes).map_err(|e| Failure::io(&sidecar, &e))?;
     Ok((out, summary))
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)] // CLI report
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // SEAM-20 INV-ERR-01: a failure always exits with its §3.26 code (never 0); usage failures also print the usage
+    let fail = |verb: &str, f: Failure| {
+        let sep = if verb.is_empty() { "" } else { " " };
+        eprintln!("nv-stx-plugin{sep}{verb}: {f}");
+        if f.kind == ErrorKind::InvalidArgument {
+            eprintln!("{USAGE}");
+        }
+        ExitCode::from(f.exit())
+    };
     match args.split_first() {
         Some((verb, rest)) if verb == "new" => {
-            match parse_new(rest).and_then(|a| new_project(&a)) {
+            match parse_new(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| new_project(&a))
+            {
                 Ok(dir) => {
                     println!("{}", dir.display());
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("nv-stx-plugin new: {e}\n{USAGE}");
-                    ExitCode::from(2)
-                }
+                Err(f) => fail("new", f),
             }
         }
         Some((verb, rest)) if verb == "pack" => match parse_cmd(rest) {
-            Err(e) => {
-                eprintln!("nv-stx-plugin: {e}\n{USAGE}");
-                ExitCode::from(2)
-            }
+            Err(e) => fail("pack", Failure::usage(e)),
             Ok(cmd) => match match &cmd {
                 PackCmd::Dist(a) => pack(a),
                 PackCmd::DebugTool(a) => pack_debug_tool(a),
@@ -454,18 +471,15 @@ fn main() -> ExitCode {
                     );
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("nv-stx-plugin pack: {e}");
-                    ExitCode::from(1)
-                }
+                Err(f) => fail("pack", f),
             },
         },
-        _ => {
-            eprintln!(
-                "{USAGE}\n(`new`, `pack --dist` and `pack --debug-tool` exist so far; test and dev arrive with WP-D1-06)"
-            );
-            ExitCode::from(2)
-        }
+        _ => fail(
+            "",
+            Failure::usage(
+                "`new`, `pack --dist` and `pack --debug-tool` exist so far; test and dev arrive with WP-D1-06",
+            ),
+        ),
     }
 }
 

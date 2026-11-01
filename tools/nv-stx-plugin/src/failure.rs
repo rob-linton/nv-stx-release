@@ -1,0 +1,202 @@
+//! Why a non-run command failed, as an `ErrorKind`, and the exit code it gives (SEAM-20 §3.26: nv-stx-plugin's
+//! non-run commands use the nv-stxctl table through `nv_stx_errors::map::cli::exit_code`; WP-D1-06 task 8).
+//!
+//! The tool's own failures take the kind of what failed (usage, missing input, existing target, ...). A self-verify
+//! refusal takes its code's registered kind from the SEAM-20 registry, never a hand-picked exit. A code with no
+//! registry entry (today `EXT_PACKAGE_REJECTED` and `EXT_CHECKS_NOT_IMPLEMENTED`, which SEAM-16 has not registered
+//! yet) exits as `internal`, and its name stays on stderr so the cause is visible (owner ruling, 1 Nov 2026).
+
+use nv_stx_errors::map::cli::exit_code;
+use nv_stx_errors::{Effect, ErrorKind, registry};
+use nv_stx_package::{DepCode, VerifyError};
+use std::fmt;
+use std::path::Path;
+
+/// One failed command: its kind and the operator-facing detail (paths and field names only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) kind: ErrorKind,
+    pub(crate) detail: String,
+}
+
+impl Failure {
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        Failure {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// A malformed command line: unknown or repeated flag, missing value, bad number or name.
+    pub(crate) fn usage(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidArgument, detail)
+    }
+
+    /// An input that exists but is not what it must be (build record, lockfile, SDK checkout, package content).
+    pub(crate) fn invalid(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::ValidationFailed, detail)
+    }
+
+    /// A fault of the tool itself or of the local system that no input change fixes.
+    pub(crate) fn internal(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Internal, detail)
+    }
+
+    /// An I/O failure on `path`. Missing means `NotFound` on the error itself, never a match on message text.
+    pub(crate) fn io(path: &Path, e: &std::io::Error) -> Self {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Internal
+        };
+        Self::new(kind, format!("{}: {e}", path.display()))
+    }
+
+    /// A self-verify refusal: a verdict takes its code's registered kind; a stream or sink failure is `internal`.
+    pub(crate) fn self_verify(e: &VerifyError) -> Self {
+        match e.rejection() {
+            Some(r) => match registered_kind(r.code) {
+                Some(kind) => Self::new(kind, format!("self-verify refused the package: {e}")),
+                None => Self::internal(format!(
+                    "self-verify refused the package: {e} ({} is not a registered code yet)",
+                    r.code.as_str()
+                )),
+            },
+            None => Self::internal(format!("self-verify could not run: {e}")),
+        }
+    }
+
+    /// The process exit code. Every failure here happens before any visible side effect, so the effect is `none`.
+    pub(crate) fn exit(&self) -> u8 {
+        // `None` is unreachable: only (cancelled, committed) has no exit (SEAM-20 §3.26); a failure never exits 0
+        exit_code(self.kind, Effect::None).unwrap_or(1)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.detail, self.kind.public_code())
+    }
+}
+
+/// The kind the SEAM-20 registry gives a verification code, or `None` when the code is not registered.
+pub(crate) fn registered_kind(code: DepCode) -> Option<ErrorKind> {
+    registry::lookup_name(code.as_str()).map(|entry| entry.kind())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_stx_package::Rejection;
+
+    /// Every `DepCode` the verifier can raise today (`crates/nv-stx-package/src/error.rs`).
+    const ALL: [DepCode; 18] = [
+        DepCode::ArtifactLayoutInvalid,
+        DepCode::ManifestUnknownRequired,
+        DepCode::ArtifactDigestMismatch,
+        DepCode::TargetMismatch,
+        DepCode::AbiIncompatible,
+        DepCode::DependencyMissing,
+        DepCode::PrivilegeExceeded,
+        DepCode::PresetUnfit,
+        DepCode::ExtPackageRejected,
+        DepCode::ExtensionChecksNotImplemented,
+        DepCode::SourceArtifactRejected,
+        DepCode::SignatureRequired,
+        DepCode::SignerNotTrusted,
+        DepCode::ProvenanceInvalid,
+        DepCode::RevocationStale,
+        DepCode::ArtifactRevoked,
+        DepCode::RollbackRefused,
+        DepCode::DevOnlyArtifact,
+    ];
+
+    fn refused(code: DepCode) -> VerifyError {
+        VerifyError::Rejected(Rejection {
+            code,
+            detail: "test detail".into(),
+        })
+    }
+
+    #[test]
+    fn unregistered_codes_are_exactly_the_two_seam_16_has_not_registered() {
+        // the pin (owner condition b): registering EXT_* in schemas/errors/ext.v1.toml flips this test
+        let unregistered: Vec<&str> = ALL
+            .into_iter()
+            .filter(|c| registered_kind(*c).is_none())
+            .map(DepCode::as_str)
+            .collect();
+        assert_eq!(
+            unregistered,
+            ["EXT_PACKAGE_REJECTED", "EXT_CHECKS_NOT_IMPLEMENTED"]
+        );
+    }
+
+    #[test]
+    fn a_registered_refusal_takes_the_registry_kind() {
+        for code in ALL {
+            let Some(kind) = registered_kind(code) else {
+                continue;
+            };
+            let f = Failure::self_verify(&refused(code));
+            assert_eq!(f.kind, kind, "{}", code.as_str());
+            assert!(f.detail.contains(code.as_str()), "{}", f.detail);
+            assert_ne!(f.exit(), 0);
+        }
+        // and one against the §3.26 table text (an oracle independent of exit_code): DEP_ARTIFACT_LAYOUT_INVALID is
+        // registered `validation_failed`, which §3.26 row 2 ("Usage or request invalid") lists
+        let f = Failure::self_verify(&refused(DepCode::ArtifactLayoutInvalid));
+        assert_eq!(f.kind, ErrorKind::ValidationFailed);
+        assert_eq!(f.exit(), 2);
+    }
+
+    #[test]
+    fn an_unregistered_refusal_exits_internal_and_names_its_code() {
+        // owner condition (a): the cause stays visible on stderr
+        for code in [
+            DepCode::ExtPackageRejected,
+            DepCode::ExtensionChecksNotImplemented,
+        ] {
+            let f = Failure::self_verify(&refused(code));
+            assert_eq!(f.kind, ErrorKind::Internal);
+            assert_eq!(f.exit(), 1);
+            let shown = f.to_string();
+            assert!(
+                shown.contains(code.as_str()) && shown.contains("test detail"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_failure_is_internal_not_a_verdict() {
+        let e = VerifyError::Io(std::io::Error::other("short read"));
+        assert_eq!(Failure::self_verify(&e).kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn io_not_found_is_5_and_other_io_is_1() {
+        let p = Path::new("/x");
+        let nf = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(Failure::io(p, &nf).exit(), 5);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(Failure::io(p, &denied).exit(), 1);
+    }
+
+    #[test]
+    fn the_tool_kinds_exit_as_section_3_26_lists_them() {
+        // literal numbers from the §3.26 table text, not from exit_code
+        let cases = [
+            (Failure::usage("x"), 2),
+            (Failure::invalid("x"), 2),
+            (Failure::new(ErrorKind::NotFound, "x"), 5),
+            (Failure::new(ErrorKind::AlreadyExists, "x"), 6),
+            (Failure::new(ErrorKind::UnsupportedFeature, "x"), 9),
+            (Failure::new(ErrorKind::DependencyUnavailable, "x"), 10),
+            (Failure::internal("x"), 1),
+        ];
+        for (f, want) in cases {
+            assert_eq!(f.exit(), want, "{f}");
+        }
+    }
+}

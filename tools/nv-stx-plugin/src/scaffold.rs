@@ -17,6 +17,8 @@
 //!
 //! See `PLANS/implementation/notes/WP-D1-06-task1-plugin-new{,-slice2}.md`.
 
+use crate::failure::Failure;
+use nv_stx_errors::ErrorKind;
 use nv_stx_package::assemble::CONFIGLESS_SCHEMA;
 use std::path::{Path, PathBuf};
 
@@ -94,21 +96,21 @@ const RESERVED: &[&str] = &[
 
 /// `^[a-z][a-z0-9-]{0,63}$`, not reserved: SEAM-19 §3.14's `name` rule, narrowed because Cargo refuses a package name
 /// that starts with a digit.
-pub(crate) fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), Failure> {
     let ok_shape = name.len() <= 64
         && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !ok_shape {
-        return Err(format!(
+        return Err(Failure::usage(format!(
             "plugin name {name:?} must match [a-z][a-z0-9-]{{0,63}} (lowercase, digits and '-', starting with a letter)"
-        ));
+        )));
     }
     if RESERVED.contains(&name) {
-        return Err(format!(
+        return Err(Failure::usage(format!(
             "plugin name {name:?} is a Rust keyword or a name Cargo reserves"
-        ));
+        )));
     }
     Ok(())
 }
@@ -192,17 +194,19 @@ impl SdkPath {
     /// Fails closed on every missing piece: the directory must canonicalize, hold the `nv-stx-plugin-sdk` manifest of
     /// version `SDK_VERSION`, and sit two levels below a `[workspace]` root that lists `crates/nv-stx-plugin-sdk` and
     /// has a `Cargo.lock`. A missing oracle is a refusal, never a skipped check.
-    pub(crate) fn check(dir: &Path) -> Result<SdkPath, String> {
-        let dir =
-            std::fs::canonicalize(dir).map_err(|e| format!("--sdk-path {}: {e}", dir.display()))?;
+    pub(crate) fn check(dir: &Path) -> Result<SdkPath, Failure> {
+        let dir = std::fs::canonicalize(dir).map_err(|e| {
+            let f = Failure::io(dir, &e);
+            Failure::new(f.kind, format!("--sdk-path {}", f.detail))
+        })?;
         let s = dir.to_string_lossy();
         if s.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
-            return Err(format!(
+            return Err(Failure::usage(format!(
                 "--sdk-path {s:?} cannot be written into a TOML string as is"
-            ));
+            )));
         }
         let manifest = std::fs::read_to_string(dir.join("Cargo.toml"))
-            .map_err(|e| format!("{}: {e}", dir.join("Cargo.toml").display()))?;
+            .map_err(|e| Failure::io(&dir.join("Cargo.toml"), &e))?;
         let field = |key: &str| {
             manifest
                 .lines()
@@ -215,30 +219,37 @@ impl SdkPath {
         if field("name").as_deref() != Some("nv-stx-plugin-sdk")
             || field("version").as_deref() != Some(SDK_VERSION)
         {
-            return Err(format!(
+            return Err(Failure::invalid(format!(
                 "{} is not the nv-stx-plugin-sdk {SDK_VERSION} manifest",
                 dir.join("Cargo.toml").display()
-            ));
+            )));
         }
-        let root = dir
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| format!("{} has no workspace root two levels up", dir.display()))?;
-        let root_manifest = std::fs::read_to_string(root.join("Cargo.toml"))
-            .map_err(|e| format!("workspace root {}: {e}", root.join("Cargo.toml").display()))?;
+        let root = dir.parent().and_then(Path::parent).ok_or_else(|| {
+            Failure::new(
+                ErrorKind::NotFound,
+                format!("{} has no workspace root two levels up", dir.display()),
+            )
+        })?;
+        let root_manifest = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| {
+            let f = Failure::io(&root.join("Cargo.toml"), &e);
+            Failure::new(f.kind, format!("workspace root {}", f.detail))
+        })?;
         if !root_manifest.lines().any(|l| l.trim() == "[workspace]")
             || !root_manifest.contains("\"crates/nv-stx-plugin-sdk\"")
         {
-            return Err(format!(
+            return Err(Failure::invalid(format!(
                 "{} is not the nv-stx workspace that builds the SDK",
                 root.join("Cargo.toml").display()
-            ));
+            )));
         }
         let root_lock = root.join("Cargo.lock");
         if !root_lock.is_file() {
-            return Err(format!(
-                "{} is missing: the lockfile oracle is required",
-                root_lock.display()
+            return Err(Failure::new(
+                ErrorKind::NotFound,
+                format!(
+                    "{} is missing: the lockfile oracle is required",
+                    root_lock.display()
+                ),
             ));
         }
         Ok(SdkPath { dir, root_lock })
@@ -356,13 +367,15 @@ pub(crate) fn check_lock(new: &[LockPkg], root: &[LockPkg], project: &str) -> Re
 
 /// Runs `cargo generate-lockfile --offline` in the not-yet-renamed project and checks the result against the root
 /// lock. Run before the final rename, so a failure leaves no project.
-pub(crate) fn lock_project(project_dir: &Path, name: &str, sdk: &SdkPath) -> Result<(), String> {
+pub(crate) fn lock_project(project_dir: &Path, name: &str, sdk: &SdkPath) -> Result<(), Failure> {
+    // cargo, the toolchain or the offline registry cache missing is a dependency the tool needs, not bad input
+    let unavailable = |d: String| Failure::new(ErrorKind::DependencyUnavailable, d);
     let out = std::process::Command::new("cargo")
         .args(["generate-lockfile", "--offline", "--manifest-path"])
         .arg(project_dir.join("Cargo.toml"))
         .env_remove("CARGO_TARGET_DIR")
         .output()
-        .map_err(|e| format!("cargo generate-lockfile could not run: {e}"))?;
+        .map_err(|e| unavailable(format!("cargo generate-lockfile could not run: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let tail: String = err
@@ -373,15 +386,16 @@ pub(crate) fn lock_project(project_dir: &Path, name: &str, sdk: &SdkPath) -> Res
             .into_iter()
             .rev()
             .collect();
-        return Err(format!(
+        return Err(unavailable(format!(
             "cargo generate-lockfile --offline failed: {}",
             tail.trim()
-        ));
+        )));
     }
-    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    let new = parse_lock(&read(&project_dir.join("Cargo.lock"))?)?;
-    let root = parse_lock(&read(&sdk.root_lock)?)?;
-    check_lock(&new, &root, name)
+    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| Failure::io(p, &e));
+    // the lockfile cargo just wrote is the tool's own output; the root lock is the checkout's input
+    let new = parse_lock(&read(&project_dir.join("Cargo.lock"))?).map_err(Failure::internal)?;
+    let root = parse_lock(&read(&sdk.root_lock)?).map_err(Failure::invalid)?;
+    check_lock(&new, &root, name).map_err(Failure::invalid)
 }
 
 /// The project's files for `name`, as (relative path, bytes). Pure: nothing is read from or written to disk. With
@@ -390,22 +404,26 @@ pub(crate) fn render(
     name: &str,
     template: &str,
     sdk: Option<&SdkPath>,
-) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
     check_name(name)?;
     if template != TEMPLATE {
-        return Err(format!(
-            "unknown template {template:?} (available: {TEMPLATE})"
+        return Err(Failure::new(
+            ErrorKind::UnsupportedFeature,
+            format!("unknown template {template:?} (available: {TEMPLATE})"),
         ));
     }
+    // the template is compiled into the tool: a template that does not fit is a tool fault
     if MAIN_RS.matches(TEMPLATE_ENTRY).count() != 1 {
-        return Err("the template's plugin! entry name is not where the tool expects it".into());
+        return Err(Failure::internal(
+            "the template's plugin! entry name is not where the tool expects it",
+        ));
     }
-    let hooks = template_hooks(MAIN_RS)?;
+    let hooks = template_hooks(MAIN_RS).map_err(Failure::internal)?;
     let registry_dep = "nv-stx-plugin-sdk = \"={{sdk_version}}\"";
     if CARGO_TMPL.matches(registry_dep).count() != 1 {
-        return Err(
-            "the Cargo.toml template's SDK dependency is not where the tool expects it".into(),
-        );
+        return Err(Failure::internal(
+            "the Cargo.toml template's SDK dependency is not where the tool expects it",
+        ));
     }
     let dep = match sdk {
         None => format!("nv-stx-plugin-sdk = \"={SDK_VERSION}\""),
@@ -419,7 +437,9 @@ pub(crate) fn render(
         .replace("{{name}}", name)
         .replace("{{sdk_version}}", SDK_VERSION);
     if cargo.contains("{{") {
-        return Err("the Cargo.toml template has a placeholder the tool does not fill".into());
+        return Err(Failure::internal(
+            "the Cargo.toml template has a placeholder the tool does not fill",
+        ));
     }
     let main_rs = MAIN_RS.replace(TEMPLATE_ENTRY, &format!("plugin!(\"{name}\""));
     Ok(vec![
@@ -444,27 +464,34 @@ pub(crate) fn write_project(
     parent: &Path,
     name: &str,
     files: &[(PathBuf, Vec<u8>)],
-    before_rename: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<PathBuf, String> {
+    before_rename: impl FnOnce(&Path) -> Result<(), Failure>,
+) -> Result<PathBuf, Failure> {
     check_name(name)?;
     let target = parent.join(name);
     if target.exists() {
-        return Err(format!("{} already exists", target.display()));
+        return Err(Failure::new(
+            ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        ));
     }
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    std::fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let written = (|| -> Result<(), String> {
+    // a missing `--dir` surfaces here as NotFound
+    std::fs::create_dir(&tmp).map_err(|e| Failure::io(&tmp, &e))?;
+    let written = (|| -> Result<(), Failure> {
+        // every file goes under the temporary directory this call created, so only the tool's own writes can fail
+        // here: an I/O fault, never a missing input
+        let ours = |p: &Path, e: std::io::Error| Failure::internal(format!("{}: {e}", p.display()));
         for (rel, bytes) in files {
             let p = tmp.join(rel);
             if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                std::fs::create_dir_all(dir).map_err(|e| ours(dir, e))?;
             }
-            std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+            std::fs::write(&p, bytes).map_err(|e| ours(&p, e))?;
         }
         before_rename(&tmp)?;
         // a target that appeared since the check: rename fails on a non-empty directory (nothing of it is lost) and
         // replaces only an empty one
-        std::fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))
+        std::fs::rename(&tmp, &target).map_err(|e| ours(&target, e))
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_dir_all(&tmp); // best effort; the error below is what is reported
@@ -581,7 +608,14 @@ mod tests {
         for good in ["a", "demo-check", "cp-007", &"a".repeat(64)] {
             assert!(check_name(good).is_ok(), "{good:?}");
         }
-        assert!(render("demo", "async-worker", None).is_err());
+        assert_eq!(
+            render("demo", "async-worker", None).unwrap_err().kind,
+            ErrorKind::UnsupportedFeature
+        );
+        assert_eq!(
+            check_name("9x").unwrap_err().kind,
+            ErrorKind::InvalidArgument
+        );
     }
 
     #[test]
@@ -608,11 +642,9 @@ mod tests {
         );
         assert!(out.join("src/main.rs").is_file());
         // an existing target is refused, and nothing else appears
-        assert!(
-            write_project(&dir, "demo-check", &files, |_| Ok(()))
-                .unwrap_err()
-                .contains("already exists")
-        );
+        let exists = write_project(&dir, "demo-check", &files, |_| Ok(())).unwrap_err();
+        assert!(exists.detail.contains("already exists"));
+        assert_eq!(exists.kind, ErrorKind::AlreadyExists);
         // a failing write (a file path that is a directory) leaves no target and no temporary directory
         let bad = vec![
             (PathBuf::from("x"), b"1".to_vec()),
@@ -620,7 +652,15 @@ mod tests {
         ];
         assert!(write_project(&dir, "other", &bad, |_| Ok(())).is_err());
         // a failing lockfile step (before the rename) also leaves nothing
-        assert!(write_project(&dir, "third", &files, |_| Err("lock refused".into())).is_err());
+        assert!(
+            write_project(&dir, "third", &files, |_| Err(Failure::internal(
+                "lock refused"
+            )))
+            .is_err()
+        );
+        // a missing parent directory is NotFound (exit 5), not an internal fault
+        let missing = write_project(&dir.join("no-such-dir"), "fourth", &files, |_| Ok(()));
+        assert_eq!(missing.unwrap_err().kind, ErrorKind::NotFound);
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -777,8 +817,37 @@ name = \"nv-stx-plugin-sdk\"\nversion = \"0.1.0\"\ndependencies = [\n \"bytes\",
             );
             std::fs::remove_dir_all(&t).unwrap();
         }
-        assert!(SdkPath::check(Path::new("/nonexistent/nv-stx-plugin-sdk")).is_err());
+        assert_eq!(
+            SdkPath::check(Path::new("/nonexistent/nv-stx-plugin-sdk"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
         std::fs::remove_dir_all(&ok).unwrap();
+    }
+
+    #[test]
+    fn a_lockfile_cargo_cannot_produce_offline_is_dependency_unavailable() {
+        // WP-D1-06 task 8: cargo, the toolchain or the offline cache failing is exit 10, never usage or success.
+        // A dependency no offline cache holds makes `cargo generate-lockfile --offline` fail without the network.
+        let dir = std::env::temp_dir().join(format!("nvstx-lock-unavail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n\
+             nvstx-no-such-crate-in-any-cache = \"=9.9.9\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let sdk = SdkPath {
+            dir: dir.clone(),
+            root_lock: dir.join("unused.lock"),
+        };
+        let err = lock_project(&dir, "probe", &sdk).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::DependencyUnavailable, "{err}");
+        assert!(err.detail.contains("--offline failed"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
