@@ -19,6 +19,12 @@ rustls-webpki = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+# examples/crypto-bench.rs only (WP-M0-10 task 4): Argon2id (OD-AUZ-03), MD5 (OD-S3-20) and two CRC32C candidates
+# (OD-PF-02 / OD-TR-03), which aws-lc-rs 1.18.2 lacks; no normal dependency of this crate changes
+argon2 = { workspace = true }
+md-5 = { workspace = true }
+crc32c = { workspace = true }
+crc-fast = { workspace = true }
 
 # crypto-probe carries the WP-M0-10 task 3 loopback TLS tests; examples are `test = false` by default, so this makes
 # `cargo test --workspace` (xtask ci, the build train) run them.

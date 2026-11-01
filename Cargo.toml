@@ -117,6 +117,13 @@ rustls-webpki = { version = "=0.103.16", default-features = false, features = ["
 tokio-rustls  = { version = "=0.26.6", default-features = false }
 cryptoki      = { version = "=0.12.1" }                                                               # CP-022 only (deny.toml wrappers; MVP §10 L734)
 argon2        = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+# WP-M0-10 task 4 bench-only primitives that aws-lc-rs 1.18.2 lacks (pins note A8): dev-dependencies of the
+# crypto-bench example, never a normal dependency. Candidates only: the OD owners choose the product crate
+# (MD5: SEAM-07 OD-S3-20; CRC32C: SEAM-04 OD-PF-02 / SEAM-09 OD-TR-03). crc-fast without its default `ffi` C ABI
+# and `panic-handler`.
+md-5          = { version = "=0.11.0", default-features = false }
+crc32c        = { version = "=0.6.8" }
+crc-fast      = { version = "=1.10.0", default-features = false, features = ["std"] }
 # test-only certificate generation for in-process TLS tests (dev-dependency only; aws-lc-rs backend, no `ring`):
 # 0.14.10 published 2026-08-28. Keys are generated in memory per test run and never persisted (WP-M0-10 task 1).
 rcgen         = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }

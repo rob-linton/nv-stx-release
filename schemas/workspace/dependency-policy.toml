@@ -117,6 +117,15 @@ crates = [
   "x509-parser", "asn1-rs", "asn1-rs-derive", "asn1-rs-impl", "der-parser", "oid-registry", "nom", "minimal-lexical",
   "rusticata-macros", "data-encoding", "lazy_static", "num-bigint", "num-integer", "num-traits", "autocfg",
   "displaydoc", "synstructure",
+  # test-only (layer T): dev-dependencies of nv-stx-identity for the crypto-bench example (WP-M0-10 task 4), never a
+  # normal dependency. They supply the primitives aws-lc-rs 1.18.2 lacks: argon2 0.6.0 (OD-AUZ-03 Argon2id), md-5 0.11.0
+  # (OD-S3-20) and two CRC32C candidates, crc32c 0.6.8 and crc-fast 1.10.0 (OD-PF-02 / OD-TR-03). Both CRC crates
+  # select the Arm CRC/PMULL paths by run-time detection, not -C target-cpu; crc-fast's source has 361 lines naming
+  # `unsafe` (SIMD intrinsics, pure Rust, not [native]) and builds with default features off (no `ffi` C ABI). The PR that makes
+  # one of them a normal dependency of a product crate reclassifies it (argon2 for CP-018 / nv-stx-auth). Their chains:
+  # crc-fast adds a second digest/crypto-common major (digest 0.10.7, crypto-common 0.1.7, already classified here).
+  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c", "crc-fast",
+  "generic-array", "version_check", "spin",
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
@@ -137,7 +146,10 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           "generator", "icu_normalizer_data", "icu_properties_data", "jni", "jni-macros", "libm", "portable-atomic",
           "quinn", "quinn-udp", "valuable",
           # CBOR/COSE qualification (#80): crunchy's build.rs (lockfile-only, spirv target of half)
-          "crunchy"]
+          "crunchy",
+          # WP-M0-10 task 4 bench-only dev-dependencies: crc32c writes its CRC tables to OUT_DIR and sets cfg(armsimd)
+          # from the rustc version; generic-array (crc-fast's digest 0.10 chain) probes the rustc version
+          "crc32c", "generic-array"]
 
 [proc-macros]
 crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",

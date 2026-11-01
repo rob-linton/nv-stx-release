@@ -7,8 +7,14 @@
 //! negative checks run **first**; if any fails, the process prints the `kat` line and exits 1 without measuring, so
 //! numbers from a broken build never exist.
 //!
-//! Not covered here: MD5, CRC32C and Argon2id are not in aws-lc-rs 1.18.2 and need dependency adoption. HPKE has no
-//! aws-lc-rs 1.18.2 API.
+//! MD5, CRC32C and Argon2id are not in aws-lc-rs 1.18.2. They come from bench-only dev-dependencies:
+//! - `md-5` (OD-S3-20);
+//! - two CRC32C candidates, `crc32c` and `crc-fast` (OD-PF-02 / OD-TR-03);
+//! - `argon2` (OD-AUZ-03, at the recommended (m 64 MiB, t 3, p 1) and the floor (m 19 MiB, t 2)), including two
+//!   concurrent hashes for the two hash permits.
+//!
+//! The Argon2id lines carry the process peak RSS (`vmhwm_kib`, Linux). Argon2id runs last so that its 64 MiB peak
+//! cannot hide an earlier case. HPKE has no aws-lc-rs 1.18.2 API (a SEAM-13 §3.19 proposal for it is pending).
 //!
 //! Results are labelled `off-card-reference` by default. Host timings never qualify a hardware claim (SEAM-01 §3.20);
 //! the card run passes `--label single-card-development` through the WP-M0-03 runner, which also samples throttle
@@ -26,15 +32,19 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, Version};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, ECDH_P256, PrivateKey, X25519};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, ML_KEM_768};
+use aws_lc_rs::rand::SecureRandom;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1,
     ECDSA_P384_SHA384_ASN1_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair, KeyPair, ML_DSA_65,
     ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
 };
 use aws_lc_rs::{digest, hmac, rand};
+use crc_fast::CrcAlgorithm;
+use md5::{Digest, Md5};
 use nv_stx_identity::tls::{TlsProfile, kms_client_config, kms_server_config, verify_negotiated};
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair as RcKeyPair, KeyUsagePurpose,
@@ -57,6 +67,27 @@ const SIGV4_CHAIN_KAT: &str = "fb6abcffea91647ac6246ef27148dbd15a4dabfdbfaffff5f
 /// Fixed public test inputs (not a credential; not AWS's documented example key).
 const CHAIN_KEY_INPUT: &[u8] = b"nv-stx-bench-chain-input-v1";
 const CANONICAL_REQUEST: &str = "GET\n/bench-bucket/object-0001\n\nhost:s3.nv-dev-1.test\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261101T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD";
+
+// Known answers for the bench-only primitives. Each is also computed independently by
+// `tools/fixture-ref/crypto_bench_kat.py`, whose `--check` reads every constant below:
+// - Argon2id with Python `cryptography` (OpenSSL backend);
+// - MD5 with `hashlib`;
+// - CRC-32C with a bit-serial reference over polynomial 0x82F63B78.
+/// RFC 9106 §5.3 Argon2id vector: password 32 x 0x01, salt 16 x 0x02, secret 8 x 0x03, associated data 12 x 0x04,
+/// m 32 KiB, t 3, p 4, tag 32 bytes.
+const ARGON2ID_RFC9106_KAT: &str =
+    "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659";
+/// RFC 1321 §A.5 test suite.
+const MD5_EMPTY_KAT: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const MD5_ABC_KAT: &str = "900150983cd24fb0d6963f7d28e17f72";
+const MD5_MESSAGE_DIGEST_KAT: &str = "f96b697d7cb7938d525a2f31aaf161d0";
+/// CRC-32C (iSCSI) check value of "123456789", and RFC 3720 §B.4: 32 x 0x00, 32 x 0xFF, bytes 0x00..=0x1F.
+const CRC32C_CHECK_KAT: u32 = 0xe306_9283;
+const CRC32C_RFC3720_ZEROS_KAT: u32 = 0x8a91_36aa;
+const CRC32C_RFC3720_ONES_KAT: u32 = 0x62a8_ab43;
+const CRC32C_RFC3720_INC_KAT: u32 = 0x46dd_794e;
+/// Fixed public bench password (not a credential).
+const BENCH_PASSWORD: &[u8] = b"nv-stx-bench-password-v1";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -87,6 +118,48 @@ fn sigv4_chain(canonical_request: &str) -> String {
         hex(creq.as_ref())
     );
     hex(step(k_signing.as_ref(), sts.as_bytes()).as_ref())
+}
+
+/// Argon2id tag for the RFC 9106 §5.3 inputs, with the associated data given as `ad` (the negative twin changes it).
+fn argon2id_rfc9106(ad: &[u8]) -> R<String> {
+    let params = ParamsBuilder::new()
+        .m_cost(32)
+        .t_cost(3)
+        .p_cost(4)
+        .output_len(32)
+        .data(AssociatedData::new(ad).map_err(e2s)?)
+        .build()
+        .map_err(e2s)?;
+    let secret = [0x03u8; 8];
+    let a2 = Argon2::new_with_secret(&secret, Algorithm::Argon2id, Version::V0x13, params)
+        .map_err(e2s)?;
+    let mut tag = [0u8; 32];
+    a2.hash_password_into(&[0x01; 32], &[0x02; 16], &mut tag)
+        .map_err(e2s)?;
+    Ok(hex(&tag))
+}
+
+/// Argon2id context at `m_kib`, `t`, `p = 1`, 32-byte tag (the OD-AUZ-03 shapes; no secret, no associated data).
+fn argon2id(m_kib: u32, t: u32) -> R<Argon2<'static>> {
+    let params = Params::new(m_kib, t, 1, Some(32)).map_err(e2s)?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    hex(&Md5::digest(data))
+}
+
+/// CRC-32C from the `crc-fast` candidate (its `checksum` returns the 32-bit value widened to u64).
+fn crc_fast_32c(data: &[u8]) -> u64 {
+    crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, data)
+}
+
+/// Process peak resident set (`VmHWM`, KiB) from `/proc/self/status`; `None` where that file does not exist.
+fn vmhwm_kib() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
 fn gcm_key() -> R<LessSafeKey> {
@@ -363,6 +436,60 @@ fn kats() -> Vec<(&'static str, R)> {
     ));
 
     out.push(("tls13_kms_mtls_v1_handshake", (|| tls_handshake(&pki()?))()));
+
+    out.push((
+        "argon2id_rfc9106_5_3",
+        (|| {
+            ensure(
+                argon2id_rfc9106(&[0x04; 12])? == ARGON2ID_RFC9106_KAT,
+                "Argon2id RFC 9106 §5.3",
+            )?;
+            ensure(
+                argon2id_rfc9106(&[0x05; 12])? != ARGON2ID_RFC9106_KAT,
+                "Argon2id negative twin (other associated data)",
+            )
+        })(),
+    ));
+
+    out.push((
+        "md5_rfc1321",
+        (|| {
+            ensure(md5_hex(b"") == MD5_EMPTY_KAT, "MD5(\"\")")?;
+            ensure(md5_hex(b"abc") == MD5_ABC_KAT, "MD5(abc)")?;
+            ensure(
+                md5_hex(b"message digest") == MD5_MESSAGE_DIGEST_KAT,
+                "MD5(message digest)",
+            )?;
+            ensure(md5_hex(b"abd") != MD5_ABC_KAT, "MD5 negative twin")
+        })(),
+    ));
+
+    out.push((
+        "crc32c_iscsi_both_candidates",
+        (|| {
+            let inc: Vec<u8> = (0u8..32).collect();
+            for (input, want) in [
+                (&b"123456789"[..], CRC32C_CHECK_KAT),
+                (&[0u8; 32][..], CRC32C_RFC3720_ZEROS_KAT),
+                (&[0xffu8; 32][..], CRC32C_RFC3720_ONES_KAT),
+                (inc.as_slice(), CRC32C_RFC3720_INC_KAT),
+            ] {
+                ensure(crc32c::crc32c(input) == want, "crc32c crate vector")?;
+                ensure(
+                    crc_fast_32c(input) == u64::from(want),
+                    "crc-fast CRC-32/ISCSI vector",
+                )?;
+            }
+            ensure(
+                crc32c::crc32c(b"123456780") != CRC32C_CHECK_KAT,
+                "crc32c negative twin",
+            )?;
+            ensure(
+                crc_fast_32c(b"123456780") != u64::from(CRC32C_CHECK_KAT),
+                "crc-fast negative twin",
+            )
+        })(),
+    ));
     out
 }
 
@@ -448,7 +575,20 @@ fn cpu_features_json() -> String {
 }
 
 /// Runs `op` `iters` times per repetition and prints one JSON line with ns/op min, median and max.
-fn measure(o: &Opts, case: &str, bytes: usize, iters: u64, mut op: impl FnMut(u64) -> R) -> R {
+fn measure(o: &Opts, case: &str, bytes: usize, iters: u64, op: impl FnMut(u64) -> R) -> R {
+    measure_with(o, case, bytes, iters, String::new, op)
+}
+
+/// As [`measure`], with `extra()` (evaluated after the last repetition) appended to the JSON object; it must be empty
+/// or start with a comma.
+fn measure_with(
+    o: &Opts,
+    case: &str,
+    bytes: usize,
+    iters: u64,
+    extra: impl Fn() -> String,
+    mut op: impl FnMut(u64) -> R,
+) -> R {
     let iters = if o.quick { (iters / 10).max(1) } else { iters };
     for i in 0..iters.min(16) {
         op(i)?; // warm-up
@@ -470,13 +610,14 @@ fn measure(o: &Opts, case: &str, bytes: usize, iters: u64, mut op: impl FnMut(u6
         String::new()
     };
     println!(
-        "{{\"kind\":\"case\",\"case\":\"{case}\",\"bytes\":{bytes},\"iters\":{iters},\"reps\":{},\"ns_per_op\":{{\"min\":{:.1},\"median\":{med:.1},\"max\":{:.1}}}{mbps},\"label\":\"{}\",\"arch\":\"{}\",\"build\":\"{}\"}}",
+        "{{\"kind\":\"case\",\"case\":\"{case}\",\"bytes\":{bytes},\"iters\":{iters},\"reps\":{},\"ns_per_op\":{{\"min\":{:.1},\"median\":{med:.1},\"max\":{:.1}}}{mbps},\"label\":\"{}\",\"arch\":\"{}\",\"build\":\"{}\"{}}}",
         o.reps,
         ns[0],
         ns[ns.len() - 1],
         o.label,
         std::env::consts::ARCH,
-        BUILD
+        BUILD,
+        extra()
     );
     Ok(())
 }
@@ -615,6 +756,78 @@ fn run_cases(o: &Opts) -> R {
     let p = pki()?;
     measure(o, "tls13_kms_mtls_v1_full_handshake", 0, 200, |_| {
         tls_handshake(&p)
+    })?;
+
+    // Bench-only primitives (dev-dependencies; candidates for their OD owners, see the header).
+    for (case, size, iters) in [("md5_4k", 4096usize, 20_000u64), ("md5_1m", 1 << 20, 100)] {
+        let data = vec![0x5au8; size];
+        measure(o, case, size, iters, |_| {
+            black_box(Md5::digest(black_box(&data)));
+            Ok(())
+        })?;
+    }
+    for (case, size, iters) in [
+        ("crc32c_4k", 4096usize, 200_000u64),
+        ("crc32c_1m", 1 << 20, 1_000),
+    ] {
+        let data = vec![0x5au8; size];
+        measure(o, case, size, iters, |_| {
+            black_box(crc32c::crc32c(black_box(&data)));
+            Ok(())
+        })?;
+    }
+    for (case, size, iters) in [
+        ("crcfast_crc32c_4k", 4096usize, 200_000u64),
+        ("crcfast_crc32c_1m", 1 << 20, 1_000),
+    ] {
+        let data = vec![0x5au8; size];
+        measure(o, case, size, iters, |_| {
+            black_box(crc_fast_32c(black_box(&data)));
+            Ok(())
+        })?;
+    }
+
+    // Argon2id last: its memory peak is reported as the process high-water mark after each case.
+    let mut salt = [0u8; 16];
+    rng.fill(&mut salt).map_err(e2s)?;
+    let rss = || match vmhwm_kib() {
+        Some(k) => format!(",\"vmhwm_kib\":{k}"),
+        None => ",\"vmhwm_kib\":null".to_string(),
+    };
+    for (case, m_kib, t, iters) in [
+        ("argon2id_m19m_t2_p1", 19 * 1024u32, 2u32, 10u64),
+        ("argon2id_m64m_t3_p1", 64 * 1024, 3, 4),
+    ] {
+        let a2 = argon2id(m_kib, t)?;
+        measure_with(o, case, 0, iters, rss, |_| {
+            let mut tag = [0u8; 32];
+            a2.hash_password_into(black_box(BENCH_PASSWORD), &salt, &mut tag)
+                .map_err(e2s)?;
+            black_box(tag);
+            Ok(())
+        })?;
+    }
+    // Two concurrent hashes (the two hash permits of OD-AUZ-03): wall time per pair.
+    let a2 = argon2id(64 * 1024, 3)?;
+    measure_with(o, "argon2id_m64m_t3_p1_x2", 0, 4, rss, |_| {
+        std::thread::scope(|s| -> R {
+            let h: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| -> R {
+                        let mut tag = [0u8; 32];
+                        a2.hash_password_into(black_box(BENCH_PASSWORD), &salt, &mut tag)
+                            .map_err(e2s)?;
+                        black_box(tag);
+                        Ok(())
+                    })
+                })
+                .collect();
+            for j in h {
+                j.join()
+                    .map_err(|_| "argon2 worker panicked".to_string())??;
+            }
+            Ok(())
+        })
     })?;
     Ok(())
 }
