@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.16 (draft for M0 freeze) |
+| Version | 0.17 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1242,7 +1242,7 @@ the independent reference `tools/fixture-ref/nvx.py`:
 | `release_id` | string ≤ 128 | yes | Publisher-scoped immutable release identity | [ARCH] (DIST §2 L31) |
 | `publisher` | `{ id, display }` | yes | `id = "dev-local"` for unsigned development builds; never a fabricated publisher identity | [ARCH] publisher identity (DIST §2 L31); no fabricated publisher evidence (ADMIN §5.2 L196); `dev-local` value [PROPOSED] |
 | `execution_class` | enum `core`, `data-service`, `kms-service`, `management-service`, `product-service-provider`, `data-path-provider`, `processing-worker`, `auth-provider`, `integration-adapter`, `third-party-runtime`, `debug-tool`, `profile` | yes | Privilege class of the same native target | [ARCH] classes are privilege classes, not formats (MVP §4 L312; DIST §1 L21); enum values [PROPOSED] |
-| `target` | `{ triple, cpu_features[], glibc_max, kernel_min, os[], bsp[], doca?, cards[] }` | yes | `triple = "aarch64-unknown-linux-gnu"`; checked against the card | [ARCH] CPU/Linux/BSP/ABI checks (MVP §4 L310; ADMIN §1.3 L72) |
+| `target` | `{ triple, deployment_profile?, cpu_features[], glibc_max, kernel_min, os[], bsp[], doca?, cards[] }` | yes | `triple` is one of `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` (step 3); `deployment_profile` is `bluefield` or `generic-host`, absent = `bluefield` (step 3, 0.17); the (profile, triple) pair, the node's host class and the rest are checked against the node at step 5 (§3.28.2); a `generic-host` target carries no `cards` and no `doca` | [ARCH] CPU/Linux/BSP/ABI checks (MVP §4 L310; ADMIN §1.3 L72); profile and triple [ARCH] (MVP §24 L1775), mechanism [PROPOSED, D35 item 2] |
 | `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked against the installed host/services | [ARCH] (ADMIN §5.2 L196) |
 | `entrypoints` | `[{ name, path, kind: service\|worker\|tool }]` | per kind | Executables; `path` must be a `0555` file | [PROPOSED] |
 | `units` | `[{ unit, path, sha256 }]` | data-service, third-party | Unit text shipped with the release (§3.5) | [PROPOSED] |
@@ -1271,13 +1271,15 @@ library, SEAM-10), `third-party-runtime` (TiKV, PD, HAProxy), `debug-tool` (deve
 [ARCH] MVP §3 L175).
 
 Content rules for every kind [ARCH] unless tagged: entrypoints are prebuilt native ARM64 Linux executables
+(for a `generic-host` x86_64 target, x86-64 Linux executables; §3.28.2, MVP §24 L1775)
 built from Rust (or, for `third-party-runtime` and `native-dependency`, the declared vendor/third-party binaries,
 and for `debug-tool` the third-party GDB `gdbserver` binary under the rule below);
 interpreters, embedded scripting engines, arbitrary scripts, Python/C/C++ worker implementations and install
 scripts are rejected as a way around the Rust-only rule; schemas, rules and model data are non-executable package
 data (MKT §5 L178; DIST §1 L11; MKT §5 L169). Mechanically [PROPOSED] (0.4): every `entrypoints[].path` file is
 `0555` and starts with an ELF64 little-endian header, otherwise `DEP_SOURCE_ARTIFACT_REJECTED` (step 9); its
-`e_machine` must be AArch64 (183), otherwise `DEP_TARGET_MISMATCH` (step 5); a `.crate`, `.rs` or `Cargo.toml` file
+`e_machine` must be the manifest triple's machine (AArch64 183, x86-64 62; §3.28.2, 0.17), otherwise
+`DEP_TARGET_MISMATCH` (step 5); a `.crate`, `.rs` or `Cargo.toml` file
 anywhere in `files` is `DEP_SOURCE_ARTIFACT_REJECTED`.
 
 `debug-tool` content rule [PROPOSED] (operator answer, 1 November 2026: the on-card debugger is GDB via the
@@ -1470,7 +1472,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
 | 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48) | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
-| 5 | Target: triple, CPU features ⊆ card features, `glibc_max` ≤ card glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint is AArch64 | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
+| 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
 | 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
@@ -1494,6 +1496,8 @@ malformed `files` table is `DEP_ARTIFACT_LAYOUT_INVALID`, and the full manifest 
 absent). A record with `artifact_kind = "example"` is test tooling built with `xtask dist --example`. It is
 schema-valid but never packaged (SEAM-01 INV-WS-50), so it is `DEP_ARTIFACT_DIGEST_MISMATCH` at step 4 in both modes
 (INV-DEP-56, CT-DEP-69), and `nv-stx-plugin pack` refuses to produce one [PROPOSED] (0.7).
+A record's optional `deployment_profile` (SEAM-01 0.14 §3.22) must equal the manifest's `target.deployment_profile`,
+absent meaning `bluefield` on both sides; otherwise `DEP_ARTIFACT_DIGEST_MISMATCH` (§3.28.2) [PROPOSED] (0.17).
 The release signature binds `artifact_digest`, the manifest binds each record's bytes, and each record binds its
 binary's digest and source, so a signed release names exactly the binaries the admitted builder produced.
 
@@ -2181,6 +2185,12 @@ install-time host-class match, the host guard, and SEAM-01's named feature set a
 involving data at rest is graded on a generic host before the software CP-011 provider exists (SEAM-16 §3.32,
 D35 item 3).
 
+Progress (0.17): the verifier half of the §3.28.2 rules is implemented in both verifiers (the closed triple list,
+the profile field, the host-class match, the build-record profile binding, and the ELF checks keyed by triple;
+CT-DEP-71 and CT-DEP-72 run as golden fixtures). Still owed: the §3.28.2 step 7 rule, the producer side
+(`nv-stx-plugin pack` and `xtask dist` writing generic artifacts), the host guard (CT-DEP-73), the EC2
+classification (CT-DEP-74) and SEAM-01's feature set and graph audit. The status above holds until all of them land.
+
 #### 3.28.1 Profiles and host classes
 
 | Profile | Host classes | Execution domain | Data storage | Payload transport | Artifacts |
@@ -2221,19 +2231,35 @@ D35 item 3).
   - a `generic-host` artifact on a BlueField node is refused;
   - an artifact of the node's own profile and triple installs.
 
-  The refusal code is `DEP_TARGET_MISMATCH`, and nothing is staged.
-- **The step 9 ELF checks are keyed by the manifest triple** (R-C):
-  - `aarch64`: `e_machine` 183 and `PT_INTERP` `/lib/ld-linux-aarch64.so.1`, as today;
+  The refusal code is `DEP_TARGET_MISMATCH`, and nothing is staged: the verdict is an error, so the agent discards
+  everything the verifier streamed (INV-DEP-13).
+- **The node's facts** (0.17). `PlatformFacts` carries `deployment_profile` (`bluefield` | `generic-host`) and
+  `host_class` (`generic-x86_64-nvme` | `generic-aarch64-nvme`, or absent). They must be consistent, or step 5 fails
+  closed with `DEP_TARGET_MISMATCH` and installs nothing:
+  - `bluefield` ⇒ `card` present and `host_class` absent;
+  - `generic-host` ⇒ `host_class` present, `card` absent, and the host class's architecture equal to the node's
+    triple.
+
+  Step 5 then checks, in this order: the manifest's (profile, triple) pair is allowed; the node's facts are
+  consistent; the manifest profile equals the node's; a `generic-host` manifest names no `target.cards` and no
+  `target.doca`; then the §3.14 target fields as before. The verification record's `platform_match` lists
+  `deployment_profile` always, `card` for a `bluefield` node and `host_class` for a `generic-host` node.
+- **Build record** (0.17; SEAM-01 §3.22). A build record's optional `deployment_profile` must equal the manifest's
+  `target.deployment_profile`, absent meaning `bluefield` on both sides, otherwise `DEP_ARTIFACT_DIGEST_MISMATCH` at
+  step 4, as for the other build-record bindings.
+- **The ELF checks are keyed by the manifest triple** (R-C): `e_machine` at step 5 and `PT_INTERP` at step 9:
+  - `aarch64`: `e_machine` 183 and `PT_INTERP` `/lib/ld-linux-aarch64.so.1`, as before;
   - `x86_64`: `e_machine` 62 and `PT_INTERP` `/lib64/ld-linux-x86-64.so.2`.
 
   Both verifiers (`nv-stx-package` `verify.rs`/`elf.rs` and the F24 reference `tools/fixture-ref/nvx.py`) change
-  together. The manifest check that today accepts only `aarch64-unknown-linux-gnu` (`manifest.rs`) is relaxed only
-  in the same change as the host-class match, never before it.
+  together. Since 0.17 the manifest check (`manifest.rs`) accepts the closed list of the two triples, in the same
+  change as the host-class match (CT-DEP-71, CT-DEP-72).
 - **No NVIDIA code in generic artifacts** [ARCH] (MVP §24 L1775). A `generic-host` artifact contains no
   `nv-stx-nvidia*` crate, no CP-015, no NVIDIA shim and no DOCA library on either architecture. CP-010..CP-012 appear
   only as their portable software providers, without the DOCA engine feature (SEAM-16 OD-EXT-31 (a)). SEAM-01 §3.22's graph audit
   enforces this at build time. Step 7 refuses a `native-dependency` on DOCA or the shim for a `generic-host`
-  manifest.
+  manifest. **Not yet implemented (0.17, D35 item 2):** this step 7 rule; the intended rule is that any
+  `native-dependency` whose name is in the SEAM-10 vendor-pins set is `DEP_PRIVILEGE_EXCEEDED`.
 
 #### 3.28.3 Host guard profile [PROPOSED, D35 item 2]
 
@@ -3304,3 +3330,27 @@ When this seam changes, the following change together in one commit or pull requ
   - **Moving together:** the 0.16 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
     `tools/fixture-ref/nvx.py` and the artifact expect files' `seam_version`, regenerated). No contract rule changes
     beyond §3.28.4's mapping-file sentence.
+- 0.17, 2 November 2026 (lane nv-stx3, #269, D35 item 2, the package couplings C1, C2 and C9; rulings of the SEAM-19
+  owner nv-stx, 2 November 2026; drafted as 0.16 and renumbered after #266 took 0.16, XO's order):
+  - **Why:** the verifier half of §3.28.2. Both verifiers (`nv-stx-package` and the F24 reference) must refuse a
+    card artifact on a generic host and a generic artifact on a card, and still install an artifact of the node's own
+    profile and triple.
+  - **§3.14 `target`:** gains the optional `deployment_profile` (`bluefield` | `generic-host`, absent = `bluefield`);
+    `triple` is a closed list of `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`; a `generic-host` target
+    carries no `cards` and no `doca`. The content rule's `e_machine` follows the triple. The
+    `artifact-manifest.v1` schema follows (`triple` enum, `deployment_profile` enum).
+  - **§3.28.2:** the `PlatformFacts` fields `deployment_profile` and `host_class` with their fail-closed consistency
+    rule; the step 5 order; `platform_match` gains `deployment_profile` (always) and `host_class` (generic nodes),
+    so the `verification-record.v1` enum gains both values and every card record now also lists
+    `deployment_profile`; the step 4 build-record `deployment_profile` binding (`DEP_ARTIFACT_DIGEST_MISMATCH`);
+    `e_machine` at step 5 and `PT_INTERP` at step 9, both keyed by the triple. The status paragraph records what
+    0.17 implements and what is still owed.
+  - **Recorded, not implemented:** §3.28.2 step 7 rule not yet implemented (D35 item 2).
+  - **Code and fixtures:** `manifest.rs` (`TargetTriple`, `DeploymentProfile`), `verify.rs`, `elf.rs`, every
+    `PlatformFacts` constructor, `tools/fixture-ref/nvx.py` (reference v7) with two generated generic platform
+    fixtures and a per-run `platform` key, new goldens for CT-DEP-71 and CT-DEP-72 and the build-record binding, the
+    whole artifact set regenerated and stamped 0.17, and `ct_dep_11`.
+  - **Moving together:** the 0.17 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `nvx.py`), the guarding skill.
+  - No INV, CT or OD added, renumbered or retired; no journal record, ID kind or error code touched. No BlueField
+    rule is relaxed: every existing golden keeps its verdict.

@@ -93,10 +93,98 @@ pub struct Publisher {
     pub display: String,
 }
 
+/// `target.deployment_profile` and the node's profile (SEAM-19 §3.28; absent in a manifest = `bluefield`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeploymentProfile {
+    #[default]
+    Bluefield,
+    GenericHost,
+}
+
+impl DeploymentProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bluefield => "bluefield",
+            Self::GenericHost => "generic-host",
+        }
+    }
+}
+
+/// The closed list of `target.triple` values (SEAM-19 0.16 §3.14, §3.28.2) and the facts keyed by each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetTriple {
+    Aarch64,
+    X86_64,
+}
+
+impl TargetTriple {
+    /// `None` for any triple outside the closed list (step 3 refuses it).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "aarch64-unknown-linux-gnu" => Some(Self::Aarch64),
+            "x86_64-unknown-linux-gnu" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64-unknown-linux-gnu",
+            Self::X86_64 => "x86_64-unknown-linux-gnu",
+        }
+    }
+
+    /// ELF `e_machine` an entrypoint for this triple must carry (step 5).
+    pub fn elf_machine(self) -> u16 {
+        match self {
+            Self::Aarch64 => 183,
+            Self::X86_64 => 62,
+        }
+    }
+
+    /// The one glibc loader an entrypoint for this triple may name in `PT_INTERP` (step 9).
+    pub fn elf_loader(self) -> &'static [u8] {
+        match self {
+            Self::Aarch64 => b"/lib/ld-linux-aarch64.so.1",
+            Self::X86_64 => b"/lib64/ld-linux-x86-64.so.2",
+        }
+    }
+
+    /// Human name of the architecture in refusal details.
+    pub fn arch_name(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "AArch64",
+            Self::X86_64 => "x86-64",
+        }
+    }
+
+    /// The `generic-host` host class of a node with this triple (SEAM-19 §3.28.1).
+    pub fn generic_host_class(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "generic-aarch64-nvme",
+            Self::X86_64 => "generic-x86_64-nvme",
+        }
+    }
+
+    /// Whether (profile, triple) is one of the three allowed pairs (SEAM-19 §3.28.2).
+    pub fn pair_allowed(self, profile: DeploymentProfile) -> bool {
+        matches!(
+            (profile, self),
+            (DeploymentProfile::Bluefield, Self::Aarch64)
+                | (DeploymentProfile::GenericHost, Self::Aarch64)
+                | (DeploymentProfile::GenericHost, Self::X86_64)
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetSpec {
     pub triple: String,
+    /// SEAM-19 0.16: absent = `bluefield`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_profile: Option<DeploymentProfile>,
     pub cpu_features: Vec<String>,
     pub glibc_max: String,
     pub kernel_min: String,
@@ -427,7 +515,7 @@ impl ArtifactManifest {
             "publisher.display",
         )?;
         let t = &self.target;
-        check(t.triple == "aarch64-unknown-linux-gnu", "target.triple")?;
+        check(TargetTriple::parse(&t.triple).is_some(), "target.triple")?;
         items(&t.cpu_features, 64, "target.cpu_features", |s| {
             cpu_feature_ok(s)
         })?;
@@ -684,6 +772,50 @@ mod tests {
             dotted("2.35", 2, 3, Some("2"))
                 && !dotted("3.1", 2, 3, Some("2"))
                 && !dotted("2.1000", 2, 3, Some("2"))
+        );
+    }
+
+    /// SEAM-19 0.16 §3.28.2: the closed triple list and the three allowed (profile, triple) pairs.
+    #[test]
+    fn triples_and_pairs() {
+        use DeploymentProfile::{Bluefield, GenericHost};
+        let a = TargetTriple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let x = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!((a.elf_machine(), x.elf_machine()), (183, 62));
+        assert_eq!(x.elf_loader(), b"/lib64/ld-linux-x86-64.so.2");
+        assert_eq!(a.as_str(), "aarch64-unknown-linux-gnu");
+        for bad in [
+            "riscv64gc-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "",
+        ] {
+            assert!(TargetTriple::parse(bad).is_none(), "{bad}");
+        }
+        assert!(
+            a.pair_allowed(Bluefield) && a.pair_allowed(GenericHost) && x.pair_allowed(GenericHost)
+        );
+        assert!(!x.pair_allowed(Bluefield));
+    }
+
+    /// The profile is a closed enum: an unknown value fails to parse (step 3), absent means `bluefield`.
+    #[test]
+    fn profile_closed_enum() {
+        let base = r#""triple":"x86_64-unknown-linux-gnu","cpu_features":[],"glibc_max":"2.35","kernel_min":"6.8","os":[],"bsp":[],"cards":[]"#;
+        let t: TargetSpec = serde_json::from_str(&format!(
+            r#"{{{base},"deployment_profile":"generic-host"}}"#
+        ))
+        .unwrap();
+        assert_eq!(t.deployment_profile, Some(DeploymentProfile::GenericHost));
+        let t: TargetSpec = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert_eq!(
+            t.deployment_profile.unwrap_or_default(),
+            DeploymentProfile::Bluefield
+        );
+        assert!(
+            serde_json::from_str::<TargetSpec>(&format!(
+                r#"{{{base},"deployment_profile":"dpu"}}"#
+            ))
+            .is_err()
         );
     }
 }

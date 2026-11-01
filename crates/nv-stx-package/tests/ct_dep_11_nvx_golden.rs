@@ -9,7 +9,8 @@
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests (the run counts go to stderr)
 
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, PlatformFacts, TrustPolicy, VerificationPolicy, verify_slice,
+    AdmissionMode, ArtifactDigest, DeploymentProfile, PlatformFacts, TrustPolicy,
+    VerificationPolicy, verify_slice,
 };
 
 /// Strict artifact-digest text parse (`ArtifactDigest`'s `FromStr`, SEAM-02 §3.7b).
@@ -23,7 +24,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 82;
+const CASES: usize = 94;
 const POLICIES: usize = 3;
 /// The Rust codes allowed where the reference says `REFERENCE_UNSUPPORTED` (an explicit set, agreed with nv-stx3 and
 /// nv-stx4): at step 8 a plugin/provider artifact that passes V10 and V12 must be refused for the checks this
@@ -38,8 +39,21 @@ fn json(p: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
-fn platform(d: &Path) -> PlatformFacts {
-    let v = json(&d.join("platform-fixture.json"));
+/// The platform file a run names (`"platform"`, SEAM-19 0.16 CT-DEP-71), else the card fixture.
+fn platform_file(r: &Value) -> &str {
+    r.get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("platform-fixture.json")
+}
+
+fn platform(d: &Path, file: &str) -> PlatformFacts {
+    let v = json(&d.join(file));
+    let opt = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let deployment_profile = match v["deployment_profile"].as_str().unwrap() {
+        "bluefield" => DeploymentProfile::Bluefield,
+        "generic-host" => DeploymentProfile::GenericHost,
+        other => panic!("{file}: unknown deployment_profile {other:?}"),
+    };
     let strs = |k: &str| {
         v[k].as_array()
             .unwrap()
@@ -49,14 +63,17 @@ fn platform(d: &Path) -> PlatformFacts {
     };
     let s = |k: &str| v[k].as_str().unwrap().to_owned();
     PlatformFacts {
+        deployment_profile,
+        host_class: opt("host_class"),
         triple: s("triple"),
         cpu_features: strs("cpu_features"),
         glibc: s("glibc"),
         kernel: s("kernel"),
         os: s("os"),
-        bsp: s("bsp"),
-        doca: v.get("doca").and_then(Value::as_str).map(str::to_owned),
-        card: s("card"),
+        // a generic host has no BSP and no card (SEAM-19 0.16 §3.28.2)
+        bsp: opt("bsp").unwrap_or_default(),
+        doca: opt("doca"),
+        card: opt("card").unwrap_or_default(),
         installed_abis: v["installed_abis"]
             .as_object()
             .unwrap()
@@ -162,10 +179,6 @@ fn flip_points(blob: &[u8]) -> Vec<(&'static str, usize)> {
 #[test]
 fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
     let d = dir();
-    let pf = platform(&d);
-    let budget = json(&d.join("platform-fixture.json"))["staging_budget_bytes"]
-        .as_u64()
-        .unwrap();
     let mut names: Vec<String> = std::fs::read_dir(&d)
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -195,10 +208,15 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
         }
         for r in meta["runs"].as_array().unwrap() {
             runs += 1;
+            let pf_file = platform_file(r);
+            let pf = platform(&d, pf_file);
+            let budget = json(&d.join(pf_file))["staging_budget_bytes"]
+                .as_u64()
+                .unwrap();
             let got = run(&blob, r, &d, &pf, budget);
             let want = r["expect"].as_str().unwrap();
             let ctx = format!(
-                "{name} [{} / {}]",
+                "{name} [{} / {} / {pf_file}]",
                 r["mode"],
                 r.get("policy").and_then(Value::as_str).unwrap_or("-")
             );

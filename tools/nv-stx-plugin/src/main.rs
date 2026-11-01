@@ -157,7 +157,26 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>, Failure> {
 /// reference against a real card's facts is the oracle for the target checks, see the WP-D1-05 task 3 note).
 fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
     let t = &m.target;
+    // the declared profile's node: a BlueField names a card (the first declared one, or a stand-in, since an empty
+    // `cards` list admits every card); a generic host names its triple's host class (SEAM-19 0.16 §3.28.2)
+    let profile = t.deployment_profile.unwrap_or_default();
+    let (card, host_class) = match profile {
+        nv_stx_package::DeploymentProfile::Bluefield => (
+            t.cards
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "declared-target".to_owned()),
+            None,
+        ),
+        nv_stx_package::DeploymentProfile::GenericHost => (
+            String::new(),
+            nv_stx_package::TargetTriple::parse(&t.triple)
+                .map(|tr| tr.generic_host_class().to_owned()),
+        ),
+    };
     PlatformFacts {
+        deployment_profile: profile,
+        host_class,
         triple: t.triple.clone(),
         cpu_features: t.cpu_features.clone(),
         glibc: t.glibc_max.clone(),
@@ -165,7 +184,7 @@ fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
         os: String::new(),
         bsp: String::new(),
         doca: None,
-        card: String::new(),
+        card,
         installed_abis: BTreeMap::new(),
         installed_dependencies: Vec::new(),
     }

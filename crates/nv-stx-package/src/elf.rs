@@ -5,6 +5,9 @@
 //! string table) plus the bytes of `PT_DYNAMIC` wherever it lies, at most [`DYN_MAX`]. There is never a second full
 //! copy. A layout the bounded capture cannot see (program headers or the string table outside the prefix) is refused,
 //! never skipped. `tools/fixture-ref/nvx.py` applies the same bounds, so both verifiers give the same verdict.
+//! Since SEAM-19 0.16 the one `PT_INTERP` loader is keyed by the manifest triple (§3.28.2).
+
+use crate::manifest::TargetTriple;
 
 /// Decoded bytes kept from the start of every entrypoint (measured: `.dynstr` ends below 8 KiB in the real binaries).
 pub(crate) const ELF_PREFIX: usize = 256 << 10;
@@ -13,8 +16,6 @@ pub(crate) const HEAD: usize = 64;
 /// Largest `PT_DYNAMIC` accepted (real binaries: 512 bytes).
 const DYN_MAX: u64 = 64 << 10;
 const PH_SIZE: u64 = 56;
-/// The one loader an aarch64 glibc entrypoint may name (`PT_INTERP`).
-const INTERP_OK: &[u8] = b"/lib/ld-linux-aarch64.so.1";
 /// `DT_NEEDED` prefixes of embedded interpreter runtimes (a heuristic: a static interpreter is out of scope).
 const INTERPRETER_RUNTIMES: [&str; 7] = [
     "libpython",
@@ -114,16 +115,29 @@ enum DynState {
 }
 
 /// What [`crate::verify`] keeps of one entrypoint while it streams.
-#[derive(Default)]
 pub(crate) struct ElfCapture {
     pub(crate) prefix: Vec<u8>,
     pos: u64,
     state: DynState,
     /// Bytes of `PT_DYNAMIC` at file offsets at or beyond `ELF_PREFIX`.
     tail: Vec<u8>,
+    /// The manifest triple, which keys the one loader `PT_INTERP` may name (SEAM-19 0.16 §3.28.2). `None` when the
+    /// manifest's triple is outside the closed list: every `PT_INTERP` is then refused (fail closed), and step 3
+    /// refuses the artifact before step 9 reads this verdict.
+    triple: Option<TargetTriple>,
 }
 
 impl ElfCapture {
+    pub(crate) fn new(triple: Option<TargetTriple>) -> Self {
+        Self {
+            prefix: Vec::new(),
+            pos: 0,
+            state: DynState::default(),
+            tail: Vec::new(),
+            triple,
+        }
+    }
+
     pub(crate) fn push(&mut self, data: &[u8]) {
         let start = self.pos;
         let room = ELF_PREFIX.saturating_sub(self.prefix.len()).min(data.len());
@@ -199,10 +213,16 @@ impl ElfCapture {
                 .and_then(|a| Some(a..a.checked_add(usize::try_from(len).ok()?)?))
                 .and_then(|r| self.prefix.get(r))
                 .ok_or("PT_INTERP outside the bounded prefix")?;
-            match path.split_last() {
-                Some((0, name)) if name == INTERP_OK => {}
-                Some((0, _)) => {
+            match (path.split_last(), self.triple) {
+                (Some((0, name)), Some(t)) if name == t.elf_loader() => {}
+                (Some((0, _)), Some(TargetTriple::Aarch64)) => {
                     return Err("PT_INTERP names a loader other than the aarch64 glibc loader");
+                }
+                (Some((0, _)), Some(TargetTriple::X86_64)) => {
+                    return Err("PT_INTERP names a loader other than the x86-64 glibc loader");
+                }
+                (Some((0, _)), None) => {
+                    return Err("PT_INTERP cannot be checked: the target triple is not supported");
                 }
                 _ => return Err("PT_INTERP is not a terminated path"),
             }
@@ -338,15 +358,45 @@ mod tests {
         b
     }
 
-    fn verdict(b: &[u8], chunk: usize) -> Result<(), &'static str> {
-        let mut c = ElfCapture::default();
+    fn verdict_for(t: Option<TargetTriple>, b: &[u8], chunk: usize) -> Result<(), &'static str> {
+        let mut c = ElfCapture::new(t);
         for part in b.chunks(chunk) {
             c.push(part);
         }
         c.check()
     }
 
+    fn verdict(b: &[u8], chunk: usize) -> Result<(), &'static str> {
+        verdict_for(Some(TargetTriple::Aarch64), b, chunk)
+    }
+
     const LOADER: &[u8] = b"/lib/ld-linux-aarch64.so.1\0";
+    const X86_LOADER: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+
+    /// SEAM-19 0.16 §3.28.2 (CT-DEP-72, step 9): the loader is keyed by the manifest triple, both ways, and an
+    /// unsupported triple refuses every `PT_INTERP`.
+    #[test]
+    fn loader_is_keyed_by_the_triple() {
+        let x86 = Some(TargetTriple::X86_64);
+        let x86_ok = stub(&["libc.so.6"], Some(X86_LOADER), None);
+        let arm_ok = stub(&["libc.so.6"], Some(LOADER), None);
+        assert_eq!(verdict_for(x86, &x86_ok, 4096), Ok(()));
+        assert_eq!(
+            verdict_for(x86, &arm_ok, 4096),
+            Err("PT_INTERP names a loader other than the x86-64 glibc loader")
+        );
+        assert_eq!(
+            verdict(&x86_ok, 4096),
+            Err("PT_INTERP names a loader other than the aarch64 glibc loader")
+        );
+        assert!(verdict_for(None, &arm_ok, 4096).is_err());
+        assert!(verdict_for(None, &x86_ok, 4096).is_err());
+        // no PT_INTERP at all: nothing keyed by the triple to refuse
+        assert_eq!(
+            verdict_for(x86, &stub(&["libc.so.6"], None, None), 4096),
+            Ok(())
+        );
+    }
 
     #[test]
     fn real_layouts_pass_and_interpreter_runtimes_are_refused() {
@@ -400,7 +450,7 @@ mod tests {
         let mut retained = Vec::new();
         let mut peak = 0usize;
         for _ in 0..64 {
-            let mut c = ElfCapture::default();
+            let mut c = ElfCapture::new(Some(TargetTriple::Aarch64));
             for part in big.chunks(64 << 10) {
                 c.push(part);
             }

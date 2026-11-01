@@ -1,0 +1,1 @@
+{"description":"a deployment_profile outside bluefield and generic-host","reference":"tools/fixture-ref/nvx.py v7","runs":[{"expect":"DEP_MANIFEST_UNKNOWN_REQUIRED","expected_digest":"sha256:18e7851739cb223da647591d204cfe4570d682da61bdee6e0c223b7da333c603","mode":"development","step":3}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.17"}

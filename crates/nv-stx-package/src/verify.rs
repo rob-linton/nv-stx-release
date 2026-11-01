@@ -21,8 +21,8 @@ use crate::elf::ElfCapture;
 use crate::error::{DepCode, Rejection, VerifyError, reject};
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
-    ArtifactKind, ArtifactManifest, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES, buffered_paths,
-    file_shapes,
+    ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES,
+    TargetTriple, buffered_paths, file_shapes,
 };
 use crate::tar::{TarError, TarReader};
 use crate::trust::{SigAlg, TrustKeyRef, TrustPolicy};
@@ -51,9 +51,14 @@ pub enum AdmissionMode {
     Development { epoch: NonZeroU64 },
 }
 
-/// Facts of the card the artifact is verified for.
+/// Facts of the node (a card, or a generic host) the artifact is verified for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlatformFacts {
+    /// The node's deployment profile (SEAM-19 0.16 §3.28.2).
+    pub deployment_profile: DeploymentProfile,
+    /// `generic-x86_64-nvme` or `generic-aarch64-nvme` on a `generic-host` node; `None` on a BlueField. Step 5 refuses
+    /// facts where this, `card`, the profile and the triple disagree (fail closed).
+    pub host_class: Option<String>,
     pub triple: String,
     pub cpu_features: Vec<String>,
     pub glibc: String,
@@ -66,6 +71,19 @@ pub struct PlatformFacts {
     pub installed_abis: BTreeMap<String, Vec<String>>,
     /// Admitted dependency artifact digests.
     pub installed_dependencies: Vec<ArtifactDigest>,
+}
+
+/// SEAM-19 0.16 §3.28.2: `bluefield` ⇒ a card and no host class; `generic-host` ⇒ no card and the host class of the
+/// node's own triple. Anything else is refused at step 5 (fail closed).
+fn platform_consistent(pf: &PlatformFacts) -> bool {
+    match pf.deployment_profile {
+        DeploymentProfile::Bluefield => pf.host_class.is_none() && !pf.card.is_empty(),
+        DeploymentProfile::GenericHost => {
+            pf.card.is_empty()
+                && TargetTriple::parse(&pf.triple)
+                    .is_some_and(|t| pf.host_class.as_deref() == Some(t.generic_host_class()))
+        }
+    }
 }
 
 /// Everything one verification uses; never accepted from a request.
@@ -315,6 +333,12 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
     let digest = artifact_digest(&mb);
     let shapes = file_shapes(&mv).ok_or_else(|| layout("files table malformed"))?;
     let (record_paths, ep_paths) = buffered_paths(&mv);
+    // the manifest triple keys step 9's loader; step 3 has not run yet, so an unknown triple gives `None` (fail closed)
+    let triple = mv
+        .get("target")
+        .and_then(|t| t.get("triple"))
+        .and_then(Value::as_str)
+        .and_then(TargetTriple::parse);
     let mut files: HashMap<String, FileSeen> = HashMap::new();
     let mut stored_total: u64 = 0;
     let mut buf = vec![0u8; CHUNK];
@@ -348,7 +372,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             sink: &mut *sink,
             decoded: Hasher::new(),
             full: keep_full.then(Vec::new),
-            elf: ep_paths.contains(&e.path).then(ElfCapture::default),
+            elf: ep_paths.contains(&e.path).then(|| ElfCapture::new(triple)),
             out: 0,
             limit: shape.size,
         };
@@ -577,6 +601,9 @@ struct BuildRecord {
     package: String,
     version: String,
     artifact_class: RecordClass,
+    /// SEAM-01 0.14 §3.22: optional, absent = `bluefield`; bound to the manifest's profile at step 4.
+    #[serde(default)]
+    deployment_profile: Option<DeploymentProfile>,
     profile: RecordProfile,
     target: String,
     cpu_baseline: String,
@@ -759,6 +786,18 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                 format!("{}: differs from the manifest build projection", r.path),
             );
         }
+        // SEAM-19 INV-DEP-58: the record's profile is the manifest's (absent = bluefield on both sides, 0.16 §3.28.2)
+        if rec.deployment_profile.unwrap_or_default()
+            != m.target.deployment_profile.unwrap_or_default()
+        {
+            return reject(
+                DepCode::ArtifactDigestMismatch,
+                format!(
+                    "{}: build record deployment_profile differs from the manifest",
+                    r.path
+                ),
+            );
+        }
         dirty |= rec.source.dirty;
     }
     // ---- step 5
@@ -768,15 +807,54 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             .map(|x| x.parse::<u64>().unwrap_or(u64::MAX))
             .collect()
     };
+    // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
+    // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
+    let profile = t.deployment_profile.unwrap_or_default();
+    let Some(triple) = TargetTriple::parse(&t.triple).filter(|tr| tr.pair_allowed(profile)) else {
+        return reject(
+            DepCode::TargetMismatch,
+            format!(
+                "target pair ({}, {}) is not allowed",
+                profile.as_str(),
+                t.triple
+            ),
+        );
+    };
+    if !platform_consistent(pf) {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's platform facts are inconsistent",
+        );
+    }
+    if profile != pf.deployment_profile {
+        return reject(
+            DepCode::TargetMismatch,
+            format!(
+                "deployment profile {} does not match the node ({})",
+                profile.as_str(),
+                pf.deployment_profile.as_str()
+            ),
+        );
+    }
+    if profile == DeploymentProfile::GenericHost && (!t.cards.is_empty() || t.doca.is_some()) {
+        return reject(
+            DepCode::TargetMismatch,
+            "a generic-host target names cards or doca",
+        );
+    }
     let mut matched = vec![
+        "deployment_profile",
         "triple",
         "cpu_features",
         "glibc",
         "kernel",
         "os",
         "bsp",
-        "card",
     ];
+    matched.push(match profile {
+        DeploymentProfile::Bluefield => "card",
+        DeploymentProfile::GenericHost => "host_class",
+    });
     if t.triple != pf.triple
         || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
         || ver(&t.glibc_max) > ver(&pf.glibc)
@@ -803,10 +881,18 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                     b.get(1).copied().unwrap_or(0),
                 ])
             });
-            if head.get(4) != Some(&2) || head.get(5) != Some(&1) || machine != Some(183) {
+            // SEAM-19 INV-DEP-58: e_machine keyed by the manifest triple (0.16 §3.28.2)
+            if head.get(4) != Some(&2)
+                || head.get(5) != Some(&1)
+                || machine != Some(triple.elf_machine())
+            {
                 return reject(
                     DepCode::TargetMismatch,
-                    format!("{} is not an AArch64 ELF64 LE executable", e.path),
+                    format!(
+                        "{} is not an {} ELF64 LE executable",
+                        e.path,
+                        triple.arch_name()
+                    ),
                 );
             }
         }

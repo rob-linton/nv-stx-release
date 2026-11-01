@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/formats/artifact-manifest.v1.schema.json",
   "title": "nv-stx artifact manifest v1, core (SEAM-19 §3.14)",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.16",
+  "x-nv-stx-seam-version": "0.17",
   "description": "The `manifest.json` entry of an `.nvx` v1 container. Stored as its RFC 8785 (JCS) canonical bytes; artifact_digest = \"sha256:\" + lowercase hex SHA-256 of those bytes. I-JSON profile: integers 0..2^53-1, no floats, no null, no duplicate keys, at most 1 MiB. Unknown top-level fields are rejected; new optional data travels as `extensions` entries (critical entries an older verifier does not know are rejected). The `extension` object and the schema of `privileges` belong to SEAM-16 (schemas/records/ext-package-manifest.v1.schema.json) and are validated there.",
   "type": "object",
   "additionalProperties": false,
@@ -32,7 +32,8 @@
       "type": "object", "additionalProperties": false,
       "required": ["triple", "cpu_features", "glibc_max", "kernel_min", "os", "bsp", "cards"],
       "properties": {
-        "triple": {"const": "aarch64-unknown-linux-gnu"},
+        "triple": {"enum": ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"], "description": "SEAM-19 0.17 §3.28.2: the (deployment_profile, triple) pair is checked at step 5"},
+        "deployment_profile": {"enum": ["bluefield", "generic-host"], "description": "absent = bluefield (SEAM-19 0.17 §3.14, §3.28.2); a generic-host target carries no cards and no doca (step 5)"},
         "cpu_features": {"type": "array", "maxItems": 64, "items": {"type": "string", "pattern": "^[a-z0-9_+.-]{1,32}$"}},
         "glibc_max": {"type": "string", "pattern": "^2\\.[0-9]{1,3}$", "description": "highest GLIBC symbol version needed; must be <= the card's glibc"},
         "kernel_min": {"type": "string", "pattern": "^[0-9]{1,3}\\.[0-9]{1,3}$"},

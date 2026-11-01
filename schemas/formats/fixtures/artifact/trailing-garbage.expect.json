@@ -1,1 +1,1 @@
-{"description":"a non-zero byte after the end-of-archive blocks","reference":"tools/fixture-ref/nvx.py v6","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.16"}
+{"description":"a non-zero byte after the end-of-archive blocks","reference":"tools/fixture-ref/nvx.py v7","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"0.17"}

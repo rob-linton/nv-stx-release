@@ -10,8 +10,8 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "6"
-SEAM_VERSION = "0.16"
+REFERENCE_VERSION = "7"
+SEAM_VERSION = "0.17"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -23,9 +23,15 @@ MAX_RECORD = 64 << 10  # a build-record file listed in build.records (container 
 ELF_PREFIX, DYN_MAX = 256 << 10, 64 << 10
 INTERP_OK = b"/lib/ld-linux-aarch64.so.1"
 INTERPRETER_RUNTIMES = (b"libpython", b"libperl", b"libruby", b"libnode", b"liblua", b"libtcl", b"libjvm")
+# SEAM-19 0.16 §3.28.1/§3.28.2: the closed triple list, and per triple the ELF e_machine (step 5), the one PT_INTERP
+# loader (step 9), the architecture's name in refusals and the generic-host host class
+TRIPLES = {"aarch64-unknown-linux-gnu": (183, INTERP_OK, "aarch64", "AArch64", "generic-aarch64-nvme"),
+           "x86_64-unknown-linux-gnu": (62, b"/lib64/ld-linux-x86-64.so.2", "x86-64", "x86-64", "generic-x86_64-nvme")}
+ALLOWED_PAIRS = {("bluefield", "aarch64-unknown-linux-gnu"), ("generic-host", "aarch64-unknown-linux-gnu"),
+                 ("generic-host", "x86_64-unknown-linux-gnu")}
 
 
-def elf_dynamic_refusal(b):
+def elf_dynamic_refusal(b, triple):
     """None, or why step 9 refuses this ELF entrypoint (an interpreter runtime, a foreign loader, a malformed or
     unseeable dynamic section). Only b[:ELF_PREFIX] and PT_DYNAMIC's bytes are read."""
     p = b[:ELF_PREFIX]
@@ -51,7 +57,9 @@ def elf_dynamic_refusal(b):
         if off + n > len(p): return "PT_INTERP outside the bounded prefix"
         path = p[off:off + n]
         if not path or path[-1] != 0: return "PT_INTERP is not a terminated path"
-        if path[:-1] != INTERP_OK: return "PT_INTERP names a loader other than the aarch64 glibc loader"
+        if triple not in TRIPLES: return "PT_INTERP cannot be checked: the target triple is not supported"
+        if path[:-1] != TRIPLES[triple][1]:
+            return f"PT_INTERP names a loader other than the {TRIPLES[triple][2]} glibc loader"
     if dyn is None: return None
     off, n = dyn
     if n > DYN_MAX: return "PT_DYNAMIC is larger than 64 KiB"
@@ -700,22 +708,38 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if (rec["source"]["revision"], rec["source"]["tree_sha256"], rec["lockfile_sha256"], rec["toolchain"]["rustc"]) != \
                 (b["source_revision"], b["source_tree_sha256"], b["lockfile_sha256"], b["toolchain_rustc"]):
             raise Reject(DIGEST, 4, "build record differs from the manifest build projection")
+        # SEAM-19 0.16 §3.28.2 (SEAM-01 §3.22): the record's deployment_profile is the manifest's, absent = bluefield
+        if rec.get("deployment_profile", "bluefield") != m["target"].get("deployment_profile", "bluefield"):
+            raise Reject(DIGEST, 4, f"{r['path']}: build record deployment_profile differs from the manifest")
         records.append(rec)
-    # ---- step 5: target
+    # ---- step 5: target (SEAM-19 0.16 §3.28.2: pair, node facts, profile match, generic cards/doca, then the fields)
     t, pf = m["target"], platform
-    matched = ["triple", "cpu_features", "glibc", "kernel", "os", "bsp", "card"]
+    profile = t.get("deployment_profile", "bluefield")
+    if (profile, t["triple"]) not in ALLOWED_PAIRS:
+        raise Reject("DEP_TARGET_MISMATCH", 5, f"target pair ({profile}, {t['triple']}) is not allowed")
+    node = pf["deployment_profile"]
+    consistent = (pf.get("host_class") is None and pf.get("card", "") != "") if node == "bluefield" else \
+        (node == "generic-host" and pf.get("card", "") == "" and pf["triple"] in TRIPLES
+         and pf.get("host_class") == TRIPLES[pf["triple"]][4])
+    if not consistent: raise Reject("DEP_TARGET_MISMATCH", 5, "the node's platform facts are inconsistent")
+    if profile != node: raise Reject("DEP_TARGET_MISMATCH", 5, f"deployment profile {profile} does not match the node ({node})")
+    if profile == "generic-host" and (t["cards"] or "doca" in t):
+        raise Reject("DEP_TARGET_MISMATCH", 5, "a generic-host target names cards or doca")
+    machine, _, _, arch, _ = TRIPLES[t["triple"]]
+    matched = ["deployment_profile", "triple", "cpu_features", "glibc", "kernel", "os", "bsp",
+               "card" if profile == "bluefield" else "host_class"]
     if t["triple"] != pf["triple"] or not set(t["cpu_features"]) <= set(pf["cpu_features"]) \
             or ver_tuple(t["glibc_max"]) > ver_tuple(pf["glibc"]) or ver_tuple(t["kernel_min"]) > ver_tuple(pf["kernel"]) \
-            or (t["os"] and pf["os"] not in t["os"]) or (t["bsp"] and pf["bsp"] not in t["bsp"]) \
-            or (t["cards"] and pf["card"] not in t["cards"]) or ("doca" in t and t["doca"] != pf.get("doca")):
+            or (t["os"] and pf["os"] not in t["os"]) or (t["bsp"] and pf.get("bsp", "") not in t["bsp"]) \
+            or (t["cards"] and pf.get("card", "") not in t["cards"]) or ("doca" in t and t["doca"] != pf.get("doca")):
         raise Reject("DEP_TARGET_MISMATCH", 5, "target does not match the card")
     if "doca" in t: matched.append("doca")
     for e in eps.values():
         b = decoded[e["path"]][1]
         if b[:4] == b"\x7fELF" and len(b) >= 20:
             matched.append("elf_machine")
-            if b[4] != 2 or b[5] != 1 or struct.unpack_from("<H", b, 18)[0] != 183:
-                raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} is not an AArch64 ELF64 LE executable")
+            if b[4] != 2 or b[5] != 1 or struct.unpack_from("<H", b, 18)[0] != machine:  # keyed by the triple (0.16)
+                raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} is not an {arch} ELF64 LE executable")
     # ---- step 6: ABI; step 7: dependencies
     for k, v in m["abi"].items():
         if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
@@ -742,7 +766,7 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"source content {f['path']}")
     for e in eps.values():
         if decoded[e["path"]][1][:4] != b"\x7fELF": raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"{e['path']} is not ELF")
-        why = elf_dynamic_refusal(decoded[e["path"]][1])  # SEAM-19 0.9 INV-DEP-10, CT-DEP-48
+        why = elf_dynamic_refusal(decoded[e["path"]][1], t["triple"])  # SEAM-19 0.9 INV-DEP-10, CT-DEP-48; 0.16 loader
         if why: raise Reject("DEP_SOURCE_ARTIFACT_REJECTED", 9, f"{e['path']}: {why}")
     # ---- step 10: release signature
     sig_status, signers = "not_required_development", []
@@ -862,10 +886,26 @@ def policy(cls, keys=True, fixture_key_in_pre_release=False):
 
 
 PLATFORM = {"note": "fixture card facts modelled on fsp01 (BF3 B3220, Ubuntu 24.04, glibc 2.39); not a measurement",
-            "triple": "aarch64-unknown-linux-gnu", "cpu_features": ["aes", "crc", "lse", "neon", "sha2"],
+            "deployment_profile": "bluefield", "triple": "aarch64-unknown-linux-gnu", "cpu_features": ["aes", "crc", "lse", "neon", "sha2"],
             "glibc": "2.39", "kernel": "6.8", "os": "ubuntu-24.04", "bsp": "BF-BSP-4.16.0", "doca": "3.5.0",
             "card": "bf3-b3220", "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]},
             "installed_dependencies": [], "staging_budget_bytes": 2147483648}
+# SEAM-19 0.16 §3.28 (CT-DEP-71): generic-host nodes (no card, no BSP, no DOCA), selected by a run's "platform" key
+GENERIC_PLATFORMS = {
+    "platform-generic-x86_64-nvme.json": {
+        "note": "fixture generic-host facts (x86_64, Ubuntu 22.04, glibc 2.35); not a measurement",
+        "deployment_profile": "generic-host", "host_class": "generic-x86_64-nvme", "triple": "x86_64-unknown-linux-gnu",
+        "cpu_features": ["aes", "avx2", "sse4.2"], "glibc": "2.35", "kernel": "6.8", "os": "ubuntu-22.04",
+        "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]}, "installed_dependencies": [],
+        "staging_budget_bytes": 2147483648},
+    "platform-generic-aarch64-nvme.json": {
+        "note": "fixture generic-host facts (aarch64, Ubuntu 22.04, glibc 2.35); not a measurement",
+        "deployment_profile": "generic-host", "host_class": "generic-aarch64-nvme", "triple": "aarch64-unknown-linux-gnu",
+        "cpu_features": ["aes", "crc", "lse", "neon", "sha2"], "glibc": "2.35", "kernel": "6.8", "os": "ubuntu-22.04",
+        "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]}, "installed_dependencies": [],
+        "staging_budget_bytes": 2147483648}}
+GX86, GARM = "platform-generic-x86_64-nvme.json", "platform-generic-aarch64-nvme.json"
+X86_TRIPLE = "x86_64-unknown-linux-gnu"
 
 
 def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
@@ -875,13 +915,13 @@ def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
     return bytes(h) + text
 
 
-def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None):
-    """An AArch64 ELF64 LE with PT_LOAD over the file, PT_INTERP and PT_DYNAMIC (DT_NEEDED, DT_STRTAB, DT_STRSZ):
-    the layout of a real dynamic entrypoint, small. vaddr = file offset."""
+def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=183):
+    """An ELF64 LE (AArch64 unless `machine` says otherwise) with PT_LOAD over the file, PT_INTERP and PT_DYNAMIC
+    (DT_NEEDED, DT_STRTAB, DT_STRSZ): the layout of a real dynamic entrypoint, small. vaddr = file offset."""
     nph = 3 if interp is not None else 2
     b = bytearray(64 + nph * 56)
     b[0:4] = b"\x7fELF"; b[4] = 2; b[5] = 1; b[6] = 1
-    struct.pack_into("<HHI", b, 16, 3, 183, 1)
+    struct.pack_into("<HHI", b, 16, 3, machine, 1)
     struct.pack_into("<Q", b, 0x20, 64); struct.pack_into("<HH", b, 0x36, 56, nph)
     interp_off = len(b)
     if interp is not None: b += interp
@@ -903,22 +943,25 @@ def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None):
     return bytes(b)
 
 
-def build_record(ep_bytes, dirty=False, revision=REV):
-    return jcs({"schema": "nv-stx.workspace.build-record.v1", "artifact": "nv-stxctl-fixture", "package": "nv-stxctl-fixture",
-                "version": "0.3.0", "artifact_class": "card", "profile": "release", "target": "aarch64-unknown-linux-gnu",
-                "cpu_baseline": "neon", "features": [],
-                "source": {"revision": revision, "dirty": dirty, "tree_sha256": TREE},
-                "lockfile_sha256": LOCK, "dependency_closure_sha256": "33" * 32,
-                "toolchain": {"rustc": RUSTC, "cargo": "cargo 1.98.1", "host": "aarch64-unknown-linux-gnu",
-                              "linker": "aarch64-linux-gnu-gcc 11.4.0"},
-                "builder": {"image": "fixture", "network": "offline", "kind": "native-aarch64"},
-                "native_sdk": None,
-                "binary": {"sha256": hashlib.sha256(ep_bytes).hexdigest(), "size_bytes": len(ep_bytes),
-                           "build_id": "44" * 20, "elf_machine": "AArch64", "glibc_max": "GLIBC_2.34",
-                           "needed": ["libc.so.6", "libgcc_s.so.1"]},
-                "debug": {"path": ".build-id/44/" + "44" * 19 + ".debug", "sha256": "55" * 32},
-                "sbom": {"sha256": "66" * 32}, "unsafe_inventory": {"sha256": "77" * 32},
-                "checks": {"cargo-deny": "pass", "elf": "pass"}})
+def build_record(ep_bytes, dirty=False, revision=REV, target="aarch64-unknown-linux-gnu", deployment_profile=None):
+    x86 = target == X86_TRIPLE
+    rec = {"schema": "nv-stx.workspace.build-record.v1", "artifact": "nv-stxctl-fixture", "package": "nv-stxctl-fixture",
+           "version": "0.3.0", "artifact_class": "card", "profile": "release", "target": target,
+           "cpu_baseline": "sse2" if x86 else "neon", "features": [],
+           "source": {"revision": revision, "dirty": dirty, "tree_sha256": TREE},
+           "lockfile_sha256": LOCK, "dependency_closure_sha256": "33" * 32,
+           "toolchain": {"rustc": RUSTC, "cargo": "cargo 1.98.1", "host": target,
+                         "linker": "cc" if x86 else "aarch64-linux-gnu-gcc 11.4.0"},
+           "builder": {"image": "fixture", "network": "offline", "kind": "x86_64-native" if x86 else "native-aarch64"},
+           "native_sdk": None,
+           "binary": {"sha256": hashlib.sha256(ep_bytes).hexdigest(), "size_bytes": len(ep_bytes),
+                      "build_id": "44" * 20, "elf_machine": "X86-64" if x86 else "AArch64", "glibc_max": "GLIBC_2.34",
+                      "needed": ["libc.so.6", "libgcc_s.so.1"]},
+           "debug": {"path": ".build-id/44/" + "44" * 19 + ".debug", "sha256": "55" * 32},
+           "sbom": {"sha256": "66" * 32}, "unsafe_inventory": {"sha256": "77" * 32},
+           "checks": {"cargo-deny": "pass", "elf": "pass"}}
+    if deployment_profile is not None: rec["deployment_profile"] = deployment_profile  # SEAM-01 0.14 §3.22
+    return jcs(rec)
 
 
 class Art:
@@ -1033,7 +1076,9 @@ def cases():
     prod = {"mode": "production", "policy": "policy-fixture.json"}
     base_entries, base_digest = Art().build()
     add("valid-unsigned-development", "core artifact, zstd entrypoint, one build record, no signatures",
-        assemble(base_entries), [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")],
+        assemble(base_entries), [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified"),
+                                 # SEAM-19 0.16 CT-DEP-71 DENY: the card artifact on a generic host of the same triple
+                                 dict(dev, platform="platform-generic-aarch64-nvme.json", expect="DEP_TARGET_MISMATCH", step=5)],
         base_digest)
     se, sd = Art(sign=True, provenance=True).build()
     add("valid-signed-fixture", "release + provenance envelopes by the fixture publisher and builder keys", assemble(se), [
@@ -1230,6 +1275,54 @@ def cases():
     x86 = elf_stub(machine=62)
     a = Art(ep=x86, record=build_record(x86)).build()
     add("x86-64-entrypoint", "the entrypoint is an x86-64 ELF", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
+    # ---- SEAM-19 0.16 §3.28.2 (D35 item 2): CT-DEP-71 host-class match, CT-DEP-72 ELF keyed by triple, and the
+    # build-record profile binding; each DENY differs from a PRESERVE in one property (the platform or one field)
+    gok = dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")
+    TM = dict(dev, expect="DEP_TARGET_MISMATCH", step=5)
+    x86_ep = elf_stub(machine=62)
+
+    def generic_art(triple, ep, record_profile="generic-host", target_extra=None, **kw):
+        tgt = {"triple": triple, "deployment_profile": "generic-host",
+               "cpu_features": ["sse4.2"] if triple == X86_TRIPLE else ["neon"], "glibc_max": "2.35",
+               "kernel_min": "5.15", "os": [], "bsp": [], "cards": []}
+        tgt.update(target_extra or {})
+        return Art(ep=ep, record=build_record(ep, target=triple, deployment_profile=record_profile),
+                   manifest_patch={"target": tgt}, **kw).build()
+    a = generic_art(X86_TRIPLE, x86_ep)
+    add("generic-x86-64-valid", "a generic-host x86_64 artifact: installs on a generic-x86_64-nvme node only",
+        assemble(a[0]), [dict(gok, platform=GX86), dict(TM), dict(TM, platform=GARM)], a[1])
+    a = generic_art("aarch64-unknown-linux-gnu", elf_stub())
+    add("generic-aarch64-valid", "a generic-host aarch64 artifact: installs on a generic-aarch64-nvme node only",
+        assemble(a[0]), [dict(gok, platform=GARM), dict(TM), dict(TM, platform=GX86)], a[1])
+    a = Art(ep=x86_ep, record=build_record(x86_ep, target=X86_TRIPLE),
+            manifest_patch={"target": lambda t: dict(t, triple=X86_TRIPLE, cpu_features=[])}).build()
+    add("bluefield-x86-64-pair", "a (bluefield, x86_64) manifest: not an allowed pair",
+        assemble(a[0]), [dict(TM), dict(TM, platform=GX86)], a[1])
+    a = generic_art(X86_TRIPLE, x86_ep, target_extra={"cards": ["bf3-b3220"]})
+    add("generic-host-with-cards", "a generic-host target naming a card", assemble(a[0]), [dict(TM, platform=GX86)], a[1])
+    a = generic_art(X86_TRIPLE, x86_ep, target_extra={"doca": "3.5.0"})
+    add("generic-host-with-doca", "a generic-host target naming a DOCA version", assemble(a[0]), [dict(TM, platform=GX86)], a[1])
+    x86_dyn = elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"], interp=TRIPLES[X86_TRIPLE][1] + b"\0", machine=62)
+    a = generic_art(X86_TRIPLE, x86_dyn)
+    add("generic-x86-64-dynamic", "a dynamic x86-64 entrypoint naming /lib64/ld-linux-x86-64.so.2 (accepted)",
+        assemble(a[0]), [dict(gok, platform=GX86)], a[1])
+    a = generic_art(X86_TRIPLE, elf_stub())
+    add("aarch64-entrypoint-under-x86-manifest", "an AArch64 ELF under a generic-host x86_64 manifest",
+        assemble(a[0]), [dict(TM, platform=GX86)], a[1])
+    a = generic_art(X86_TRIPLE, elf_stub_dyn(["libc.so.6"], machine=62))
+    add("x86-64-interp-aarch64-loader", "an x86-64 entrypoint naming the aarch64 loader",
+        assemble(a[0]), [dict(dev, platform=GX86, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, triple="riscv64gc-unknown-linux-gnu")}).build()
+    add("target-triple-riscv64", "a triple outside the closed list", assemble(a[0]), [dict(dev, expect=MANIFEST, step=3)], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, deployment_profile="dpu")}).build()
+    add("target-profile-unknown", "a deployment_profile outside bluefield and generic-host", assemble(a[0]),
+        [dict(dev, expect=MANIFEST, step=3)], a[1])
+    a = Art(record=build_record(elf_stub(), deployment_profile="generic-host")).build()
+    add("build-record-profile-mismatch", "a generic-host build record under a bluefield manifest",
+        assemble(a[0]), [dict(dev, expect=DIGEST, step=4)], a[1])
+    a = generic_art("aarch64-unknown-linux-gnu", elf_stub(), record_profile=None)
+    add("build-record-profile-absent-under-generic", "a build record with no profile (bluefield) under a generic-host manifest",
+        assemble(a[0]), [dict(dev, platform=GARM, expect=DIGEST, step=4)], a[1])
     a = Art(files_extra=[("share/vendor.crate", b"crate bytes", "0444", False)]).build()
     add("crate-file", "a .crate file in the payload", assemble(a[0]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)], a[1])
     sh = b"#!/bin/sh\necho installed\n"
@@ -1328,7 +1421,7 @@ def run_case(blob, run, d):
     if run.get("policy"):
         with open(os.path.join(d, run["policy"]), "rb") as f:
             pol = load_policy(ijson_loads(f.read()))
-    with open(os.path.join(d, "platform-fixture.json"), "rb") as f:
+    with open(os.path.join(d, run.get("platform", "platform-fixture.json")), "rb") as f:  # SEAM-19 0.16 CT-DEP-71
         pf = ijson_loads(f.read())
     try:
         return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"))
@@ -1341,6 +1434,8 @@ def generate(d):
     for name, (p, _) in policies().items():
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
     with open(os.path.join(d, "platform-fixture.json"), "wb") as f: f.write(jcs(PLATFORM) + b"\n")
+    for name, p in GENERIC_PLATFORMS.items():
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
     for name, desc, blob, runs in cases():

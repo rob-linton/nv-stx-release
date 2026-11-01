@@ -300,6 +300,106 @@ fn unsigned_development_round_trip() {
     );
 }
 
+/// SEAM-19 0.16 §3.28.2 (CT-DEP-71, INV-DEP-58): the node's facts must be consistent or step 5 refuses (fail closed),
+/// and a card artifact installs on a BlueField node but not on a consistent generic node of the same triple.
+#[test]
+fn ct_dep_71_node_facts_fail_closed_and_profile_match() {
+    use nv_stx_package::DeploymentProfile::{Bluefield, GenericHost};
+    let bin = elf(183);
+    let a = build(&bin, &record(&bin, false), false, |_| vec![]);
+    let refusal = |pf: &PlatformFacts| {
+        let e = verify_slice(&a.bytes, &dev(pf, a.digest)).expect_err("refused");
+        let r = e.rejection().expect("a verdict");
+        (r.code, r.step(), r.detail.clone())
+    };
+    // PRESERVE: the BlueField node of the card artifact's own triple
+    let card = platform();
+    let v = verify_slice(&a.bytes, &dev(&card, a.digest)).unwrap();
+    assert!(v.platform_match.contains(&"deployment_profile") && v.platform_match.contains(&"card"));
+    assert!(!v.platform_match.contains(&"host_class"));
+    // DENY: a consistent generic-aarch64 node refuses the card artifact (the profile match)
+    let generic = PlatformFacts {
+        deployment_profile: GenericHost,
+        host_class: Some("generic-aarch64-nvme".into()),
+        card: String::new(),
+        bsp: String::new(),
+        ..platform()
+    };
+    let (c, step, detail) = refusal(&generic);
+    assert_eq!((c, step), (DepCode::TargetMismatch, 5));
+    assert!(detail.contains("does not match the node"), "{detail}");
+    // DENY: every inconsistent shape is refused before the profile is compared
+    let inconsistent = [
+        (
+            "bluefield with a host class",
+            PlatformFacts {
+                host_class: Some("generic-aarch64-nvme".into()),
+                ..platform()
+            },
+        ),
+        (
+            "bluefield without a card",
+            PlatformFacts {
+                card: String::new(),
+                ..platform()
+            },
+        ),
+        (
+            "generic with a card",
+            PlatformFacts {
+                card: "bf3-b3220".into(),
+                ..generic.clone()
+            },
+        ),
+        (
+            "generic without a host class",
+            PlatformFacts {
+                host_class: None,
+                ..generic.clone()
+            },
+        ),
+        (
+            "generic host class of the other arch",
+            PlatformFacts {
+                host_class: Some("generic-x86_64-nvme".into()),
+                ..generic.clone()
+            },
+        ),
+        (
+            "generic unknown host class",
+            PlatformFacts {
+                host_class: Some("generic-riscv-nvme".into()),
+                ..generic.clone()
+            },
+        ),
+    ];
+    for (what, pf) in inconsistent {
+        let (c, step, detail) = refusal(&pf);
+        assert_eq!((c, step), (DepCode::TargetMismatch, 5), "{what}");
+        assert!(detail.contains("inconsistent"), "{what}: {detail}");
+    }
+    assert_eq!(card.deployment_profile, Bluefield);
+}
+
+/// SEAM-19 0.16 §3.28.2 (nv-stx's request): a build record's `deployment_profile` binds to the manifest's at step 4.
+#[test]
+fn build_record_profile_binds_to_the_manifest() {
+    let bin = elf(183);
+    let pf = platform();
+    // PRESERVE: an explicit bluefield record under a manifest with no profile (absent = bluefield on both sides)
+    let mut v = record_value(&bin, false);
+    v["deployment_profile"] = json!("bluefield");
+    let a = build(&bin, &serde_json::to_vec(&v).unwrap(), false, |_| vec![]);
+    assert!(verify_slice(&a.bytes, &dev(&pf, a.digest)).is_ok());
+    // DENY: a generic-host record under the bluefield manifest
+    v["deployment_profile"] = json!("generic-host");
+    let a = build(&bin, &serde_json::to_vec(&v).unwrap(), false, |_| vec![]);
+    assert_eq!(
+        code(verify_slice(&a.bytes, &dev(&pf, a.digest))),
+        DepCode::ArtifactDigestMismatch
+    );
+}
+
 #[test]
 fn signed_production_round_trip_and_denials() {
     let k = keys();
