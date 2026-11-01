@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-10 / native-ffi / FFI |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 (0.3; 0.2 the same day); first draft 31 October 2026 |
+| Date | 2 November 2026 (0.5); 1 November 2026 (0.3; 0.2 the same day); first draft 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-native-ffi/SKILL.md` |
 | nv-stx services and tools involved | **Loads the shim (consumers):** `nv-stx-storage` (in-process trusted providers CP-010 decompression, CP-011 AES-GCM, CP-012 EC, CP-015 NIXL/cuObject/DOCA transfer) and `nv-stx-lb` (CP-015 relay windows for remote RDMA). **Optional, gated consumer:** `nv-stx-kms` (DOCA AES-GCM/SHA/PKA only after qualification, OD-FFI-12). **Must never load it (enforcers and projectors):** `nv-stx-agent` with its built-in management host (projects capability reports on node `/accelerators` and `S/transport-profiles`, verifies the shim artifact during package admission), `nv-stx-console` (name: [PROPOSED] decision, named by product owner 31 Oct 2026; carries the signed shim artifact and qualification rows, never executes it), `nv-stx-verifier` (name: [PROPOSED] decision, named by product owner 31 Oct 2026; treats capability reports as runtime observations, never device evidence), the extension host and ordinary isolated plugin workers (broker-mediated `request_native_operation` only; qualified native processing workers are an M2 profile, OD-FFI-10), `nv-stxctl` (displays capability and diagnostics), `nv-stx-plugin` (pack rejects C/C++ worker packages and undeclared FFI), `tools/pdk-mcp` (RDMA diagnostic views). **Third parties:** NVIDIA DOCA SDK libraries, cuObject server library, NIXL and its UCX backend, Linux kernel RDMA/driver stack |
 | Owning crates | `native/nvidia-shim/` (C/C++ shim, C header, CMake build, vendor pins), `crates/nv-stx-nvidia-sys/` (raw generated bindings, loader), `crates/nv-stx-nvidia/` (safe wrappers, capability discovery, ownership tracking) |
@@ -129,8 +129,9 @@ RPC). The crate edge CP-010/011/012 → `nv-stx-nvidia` stays as SEAM-01 lists i
 
 Seam tagging [PROPOSED, brief convention]: both Rust crates declare
 `[package.metadata.nv-stx] seams-owned = ["SEAM-10"]`, `seams-consumed = ["SEAM-01", "SEAM-02", "SEAM-18", "SEAM-20"]`;
-both `nv-stx-nvidia-sys` and `nv-stx-nvidia` expose `pub const SEAM_VERSION: &str = "0.3";` (each owns SEAM-10); the
-header defines `#define NVSTX_SHIM_SEAM_VERSION "0.3"` and a test asserts all three are equal (CT-FFI-01). Every
+both `nv-stx-nvidia-sys` and `nv-stx-nvidia` expose `pub const SEAM_VERSION: &str = "0.5";` (each owns SEAM-10, as do
+`nv-stx-fabric-sys` and `nv-stx-fabric` since 0.5); the
+header defines `#define NVSTX_SHIM_SEAM_VERSION "0.5"` and a test asserts all three are equal (CT-FFI-01). Every
 commit that changes this document's Version also updates `NVSTX_SHIM_SEAM_VERSION` in
 `native/nvidia-shim/include/nvstx_nvidia_shim.h`, rebuilds the shim and reruns CT-FFI-01 (§13); the stamped value is
 diagnostic at load time and never decides compatibility (§3.2 step 4) [PROPOSED; M0 §11 F50, applied by operator
@@ -288,7 +289,7 @@ Exported symbol (the only one, enforced by `nvstx_shim.map`):
 ```c
 #define NVSTX_SHIM_ABI_MAJOR 1u
 #define NVSTX_SHIM_ABI_MINOR 0u
-#define NVSTX_SHIM_SEAM_VERSION "0.3"
+#define NVSTX_SHIM_SEAM_VERSION "0.5"
 
 NVSTX_EXPORT nvstx_status_t nvstx_shim_query_api(uint16_t abi_major, uint16_t min_abi_minor,
                                                  nvstx_api_v1_t *out, uint32_t out_size) NVSTX_NOEXCEPT;
@@ -756,7 +757,7 @@ Build rules:
 
 ```rust
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
-pub const SEAM_VERSION: &str = "0.3";
+pub const SEAM_VERSION: &str = "0.5";
 
 /// Produced by the EXT package verifier; the only way to obtain a loadable path.
 pub struct AdmittedArtifact { pub path: PathBuf, pub sha256: [u8; 32],
@@ -1050,7 +1051,32 @@ never satisfies CT-FFI-11's real-card half.
 | §3.12 capability discovery and reports, including "ARM64 availability does not establish BlueField compatibility" | Unchanged | The shim reports nothing, because it is absent. Neither aarch64 nor a ConnectX NIC with DOCA establishes a BlueField (MVP §24 L1775) |
 | §3.13 build and pins: off-card ARM64 build box, `vendor-pins.toml`, the DOCA backend | Unchanged | Not built for `generic-host` artifacts |
 | INV-FFI-13: the empty core and the listed services never load the shim | Unchanged | Holds unchanged; in `generic-host` it also holds for `nv-stx-storage`, `nv-stx-lb` and `nv-stx-kms` |
+| §3.24 fabric shim (0.5) | Unchanged; not built for `bluefield` artifacts | The only native boundary a `generic-host` artifact may carry, and only when the build enables `provider-fabric` (off in every default and `generic` set) |
 | §9 fsp01 limits, including the data-disk row (MVP §1 L48), and the real-card and multi-card levels of §10 | Unchanged; BlueField `NOT_AVAILABLE` rows stay open (D35.5) | A generic-host run is recorded at level `generic-host` or `multi-host` and never ticks a real-card or multi-card row [ARCH] (MVP §24 L1777, L1779; SEAM-19 §3.28.5) |
+
+### 3.24 Fabric shim: vendor-neutral RDMA (D35 item 4, 0.5)
+
+[PROPOSED] The non-NVIDIA RDMA plugin of D35 item 4 has its own native boundary, `native/fabric-shim/`, beside the
+NVIDIA shim. It is separate so that a `generic-host` artifact never contains `nv-stx-nvidia*` (§3.23; SEAM-19 §3.28),
+and so that the NVIDIA shim's vendor pins, DOCA backend and engine catalogue stay unchanged. The design record is
+lane nv-stx8's D35 EFA plugin design note, accepted by the XO on 2 November 2026: NIXL's LIBFABRIC backend first, with
+direct libfabric kept as the documented fallback. This version adds only the scaffolding.
+
+| Item | Statement |
+|---|---|
+| Files | `include/nvstx_fabric_shim.h` (the normative ABI text), `src/api.cpp`, `src/guard.hpp`, `src/backend_null.cpp`, `nvstx_fabric_shim.map` (version script, one exported symbol), `CMakeLists.txt`, `tests/fabric_tests.cpp` |
+| ABI | `NVSTX_FABRIC_ABI_MAJOR 0`, `NVSTX_FABRIC_ABI_MINOR 1`. 0.x is pre-freeze; ABI 1.0 freezes with the libfabric backend. Soname `libnvstx_fabric_shim.so.0`. One exported symbol: `nvstx_fabric_status_t nvstx_fabric_query_api(uint32_t abi_major, uint32_t abi_minor, const nvstx_fabric_api_v0_t **out)`. A major other than 0, or a minor above the shim's, returns `NVSTX_FABRIC_E_ABI_MISMATCH` |
+| Conventions | The §3.20 set unchanged: C11 header with `<stdint.h>`/`<stddef.h>` only and fixed-width fields; every crossing struct leads with `uint32_t struct_size`; `0` is the only success, and an unknown status is an error; every entry is `noexcept` inside `NVSTX_FABRIC_GUARD`, which maps `std::bad_alloc` to `NVSTX_FABRIC_E_NO_MEMORY` and anything else to `NVSTX_FABRIC_E_INTERNAL_EXCEPTION` (§3.11); Rust imports `extern "C"` only, and ABI v0 has no callback (INV-FFI-02, INV-FFI-03) |
+| Statuses | `NVSTX_FABRIC_OK` 0, `_E_INVALID_ARGUMENT` 1, `_E_ABI_MISMATCH` 2, `_E_NO_MEMORY` 3, `_E_INTERNAL_EXCEPTION` 4, `_E_NOT_IMPLEMENTED` 5 |
+| Table v0 | `nvstx_fabric_api_v0_t { uint32_t struct_size; uint32_t abi_major; uint32_t abi_minor; uint32_t reserved0; nvstx_fabric_status_t (*build_info)(nvstx_fabric_build_info_t *out); nvstx_fabric_status_t (*probe)(nvstx_fabric_report_t *out); }`. A caller's `out` must carry a `struct_size` of at least the shim's, else `_E_INVALID_ARGUMENT` |
+| Build info | `nvstx_fabric_build_info_t { uint32_t struct_size; uint32_t build_flags; char backend[16]; char seam_version[8]; }`. `build_flags` bit 0 `NVSTX_FABRIC_BUILD_NULL_BACKEND` |
+| Probe report | `nvstx_fabric_report_t { uint32_t struct_size; uint32_t device_count; char provider[32]; uint8_t write_emulated; uint8_t read_emulated; uint8_t reserved[6]; }`. Emulation is `0` real, `1` emulated, `2` unknown; strings are NUL-terminated and zero-padded |
+| Layout (the oracle) | `api_v0`: 32 bytes on LP64 (four `u32`, two function pointers). `build_info`: 32 bytes (`struct_size` 0, `build_flags` 4, `backend` 8, `seam_version` 24). `report`: 48 bytes (`struct_size` 0, `device_count` 4, `provider` 8, `write_emulated` 40, `read_emulated` 41, `reserved` 42). The header's `_Static_assert`s and the Rust `const` asserts both check these numbers |
+| Backends | `NVSTX_FABRIC_BACKEND=null` only. The null backend opens nothing and reports `device_count = 0`, `provider = ""` and emulation unknown (`2`). `libfabric` is a configure-time error until the PR that adds it (NIXL LIBFABRIC first) |
+| Loading | The same as §3.2 for the NVIDIA shim: load only an admitted artifact (open, re-hash the fd, refuse a group- or world-writable file, `dlopen("/proc/self/fd/N", RTLD_NOW \| RTLD_LOCAL)`), never `dlclose`. Production refuses a `NULL_BACKEND` build (as INV-FFI-24) |
+| Crates | `crates/nv-stx-fabric-sys` (checked-in `#[repr(C)]` bindings and the loader; `unsafe` throughout; **no `build.rs`**; `libc` only) and `crates/nv-stx-fabric` (the safe API: `FabricShim::load`, `probe() -> FabricReport`; `unsafe` only in module `ffi`). Both own SEAM-10, are layer `native` and `portable`, and are reached only by SEAM-01 `[fabric-providers]` |
+| Qualification (rulings of 2 November 2026) | The fabric provider (`providers/fabric-transport`, package `nv-stx-fabric-transport`) registers `RdmaKind::Libfabric` (SEAM-09 `TransportKind::RdmaLibfabric` 0x09) only if (i) the report's provider is exactly `efa`, (ii) `device_count ≥ 1`, (iii) `write_emulated == 0` (pull-only is a later step, SEAM-09 OD-TR-08), and (iv) the build is not a null backend outside development. Otherwise it refuses with a typed reason, and never reports `RdmaLibfabric` over libfabric's `tcp`, `sockets` or any other provider. The kind names the mechanism; qualification and admission key on the provider recorded in `BackendId` (`fabric-shim-<abi>/<backend>/<provider>`), never on the kind alone. This is the no-silent-fallback rule (SEAM-09 INV-TR-08, INV-TR-20) applied to NIXL's provider fallthrough (cxi, efa, tcp, sockets) |
+| Scope | The provider is off by default: the services' feature `provider-fabric` is in no default and no `generic` set. With the null backend only, it cannot register on any host. Its SEAM-09, SEAM-12, SEAM-16 and SEAM-26 rows are nv-stx's D35 item-4 contract follow-up |
 
 ## 4 Invariants
 
@@ -1095,7 +1121,7 @@ never satisfies CT-FFI-11's real-card half.
 
 | Aspect | Rule | Tag |
 |---|---|---|
-| ABI version | `NVSTX_SHIM_ABI_MAJOR.MINOR` starting at 1.0; independent of `SEAM_VERSION` (document version, 0.3). Load-time compatibility is decided by ABI major/minor, `required_flags` and `vendor_pins_digest`; the build's `seam_version` is diagnostic only (§3.2 step 4) | [PROPOSED]; diagnostic seam version: M0 §11 F50, applied by operator decision, 31 October 2026 (D22) |
+| ABI version | `NVSTX_SHIM_ABI_MAJOR.MINOR` starting at 1.0; independent of `SEAM_VERSION` (document version, 0.5). Load-time compatibility is decided by ABI major/minor, `required_flags` and `vendor_pins_digest`; the build's `seam_version` is diagnostic only (§3.2 step 4) | [PROPOSED]; diagnostic seam version: M0 §11 F50, applied by operator decision, 31 October 2026 (D22) |
 | Minor bump | Additive only: new function-table members appended, new optional struct fields appended (struct size grows), new status codes, new op/engine kinds, new optional flags. Old Rust callers keep working; new Rust callers request `min_abi_minor` and treat absent members as unsupported | [PROPOSED] |
 | Major bump | Any removal, reordering, size shrink or semantic change of an existing member/field/status. A major bump ships a new soname (`libnvstx_nvidia_shim.so.2`), a new entry contract and new golden layout; both majors may be packaged during a transition | [PROPOSED] |
 | Required behaviour | Expressed only through `required_flags`; a callee that does not understand a bit rejects | [ARCH] reject unknown required capabilities (MVP §4 L333) |
@@ -1243,6 +1269,9 @@ What a single fsp01 card can and cannot prove for this seam (applies to every ro
 | CT-FFI-34 | Public API audit of `nv-stx-nvidia`: no `unsafe fn`, no raw pointer or handle type outside `RegistrableMemory`; ownership, cancellation and failure guarantees exercised through the safe API only | unit |
 | CT-FFI-35 | cuObject: a second task on the same (token, client registration) while one is outstanding is rejected; registrations stay alive until the offload completes; a copied token past descriptor lifetime fails | real-card + client system |
 | CT-FFI-36 | Operation-catalogue audit: no function-table member or op kind changes firmware, device configuration, eSwitch/OVS forwarding, routing or offloads; loading the shim changes no OVS flow, link or offload setting on the card (before/after snapshot) | unit + real-card |
+| CT-FFI-37 | Fabric shim ABI v0 (§3.24): `nvstx_fabric_query_api` returns the table for major 0 and refuses another major or a higher minor with `_E_ABI_MISMATCH`; the layout matches the §3.24 table (header `_Static_assert`s, Rust `const` asserts); an undersized `struct_size` is `_E_INVALID_ARGUMENT`; the null probe reports 0 devices, provider `""` and emulation unknown; the guard maps an exception to `_E_INTERNAL_EXCEPTION`; development admits the null build and production refuses it | unit + golden (native ctest and Rust; x86_64 and aarch64) |
+| CT-FFI-38 | Fabric qualification (§3.24): DENY for provider `tcp`, `sockets`, `verbs` or `""`, `device_count = 0`, emulated or unknown write, and a null build outside development, each with a typed refusal and never `RdmaLibfabric`; PRESERVE for `efa` with real write and ≥ 1 device ⇒ `RdmaKind::Libfabric` with a `BackendId` ending `/efa`; end to end, the built null shim's report is refused | unit |
+
 
 ## 11 Related seams
 
@@ -1493,3 +1522,4 @@ are rerun on every contract change [ARCH] (MVP §18 L1270; PDE §7 L148).
 | 0.3 | 1 November 2026 | WP-M0-09 task 2b-ii (lane nv-stx8, #178), recorded before the task 7 freeze; plan `PLANS/implementation/notes/WP-M0-09-seam10-0.3-plan.md`:<br>(1) S26 fences: §3.6 row 25, §3.10 (a new DRAIN row, the STOP row) and the engine state diagram: a DRAIN fence returns `BUSY` and changes nothing while a healthy engine's device still holds tasks, and STOP (or any fence on a fail-stopped engine) completes them `FENCE_UNPROVEN` without `QUIESCED`; §3.5's `BUSY` row gains that meaning; §3.14 `FenceOutcome::Draining`, which `Engine::fence` returns for it, so it never reaches SEAM-20's mapping; CT-FFI-09 gains the DRAIN case;<br>(2) S30 error completions and teardown: §3.8 (a vendor error completion without vendor-documented fence proof is not `QUIESCED`; a refusal before the device saw the task is), §3.6 row 11 (`region_deregister` `DEVICE_ERROR`, `region_release_failed`, quarantine) and row 17 (`backend_open_failed`; a discovered `max_outstanding` of 0 means unavailable);<br>(3) S27 §3.19 "Fake DOCA" row: the test-only fake and its build separation;<br>(4) §3.22 S25 (the DOCA EC engine as built, its assumptions and refusals; the vendor facts owed to 2b-card), S26, S27, S30;<br>(5) nv-stx's #161 review: §3.22's intro and S20 no longer call the code "the reference" (S28: the rows record what the code does, the document is the contract); §3.13's elided digests say `<elided; see vendor-pins.toml>` (S29);<br>(6) §11 SEAM-20 row; §14 rows; `SEAM_VERSION`, `NVSTX_SHIM_SEAM_VERSION` and the in-document version literals (§3.1, §3.6, §3.14, §5) set to 0.3.<br>No status code, struct, function-table member, OD, INV or CT ID is added, removed or renumbered. The `engine_fence` and `region_deregister` results are refinements before the ABI 1.0 freeze (the golden layout does not exist yet; it freezes at task 7, S7) with no released consumer, so the ABI stays 1.0 with no soname change; after the freeze such a change needs §5's major bump. Dependent seams unchanged (SEAM-20 and SEAM-09 checked: §11) |
 | 0.3 | 2 November 2026 | Editorial, version unchanged (lane nv-stx8, found in nv-stx6's software CP-011 work and checked by nv-stx). §3.7 rule 7's sizing note gave the SEAM-04 §3.11 fixed AAD prefix as 108 bytes; counted from §3.11 it is 110 (`"NVSTX-AAD-v1"` 12 + three u16 6 + four 16-byte IDs 64 + two u64 16 + six u16 12). Only the note changes: the proposed 1024-byte shim limit and the engine-reported `max_aad_len` are unchanged, and no wire, ABI, schema, fixture or code value depends on the figure |
 | 0.4 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only. New §3.23 lists this seam's BlueField-only statements and how each reads in `generic-host`: the shim and every NVIDIA engine exist only in `bluefield` artifacts (MVP §24 L1775; SEAM-19 §3.28.2, INV-DEP-58), so no `generic-host` process loads the shim, and generic transforms come from software providers, never the null backend. The §3.3 "Single target" row is marked as the shim's target (`bluefield` artifacts). §3.23 also records XO ruling R-G for CT-FFI-11: off-card evidence that idle storage maps no shim needs a positive control on Graviton with the shim on the library path, because an x86_64-only run passes trivially (owner: lane nv-stx8); CT-FFI-11's text gains that sentence, and its ID and level are unchanged. No ID is added or renumbered, and the ABI, header and status table do not change. No BlueField rule is relaxed. The §9 fsp01 data-disk row and the §14 source-trace rows are unchanged. The rules tagged "D35 item 2" in SEAM-19 §3.28 (the generic artifact contents, the install-time refusal of a shim dependency) are not implemented yet |
+| 0.5 | 2 November 2026 | D35 item 4 scaffolding (lane nv-stx8, SEAM-10 owner; held for review, stacked on SEAM-09 0.4 #273 and 0.4 #260). New §3.24: the fabric shim, a second, separately versioned native boundary (`native/fabric-shim`, ABI 0.1, null backend only) applying the §3.20 convention set; the crates `nv-stx-fabric-sys` and `nv-stx-fabric`; the qualification rule for the fabric provider (efa with real write only; never `RdmaLibfabric` over tcp or sockets; qualification keys on `BackendId`), per nv-stx's rulings of 2 November 2026. CT-FFI-37 and CT-FFI-38 added; the §3.23 table gains the fabric-shim row. The NVIDIA shim's ABI, header layout and status table do not change; only its `NVSTX_SHIM_SEAM_VERSION` stamp moves to 0.5. The in-document version literals (§3.1, §3.6, §3.14, §5), which 0.4 left at 0.3, now read 0.5. No INV or OD is added, and no ID is renumbered |

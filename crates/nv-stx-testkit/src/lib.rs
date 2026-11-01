@@ -19,4 +19,4 @@ pub mod runner;
 pub mod secrets;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.15";
+pub const SEAM_VERSION: &str = "0.16";

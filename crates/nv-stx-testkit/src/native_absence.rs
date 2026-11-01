@@ -9,15 +9,17 @@
 //!   life of the real binary. It covers DT_NEEDED and `dlopen` alike.
 //!
 //! nv-stx's only `dlopen` is `dlopen("/proc/self/fd/N")` of an admitted artifact
-//! (`nv-stx-nvidia-sys::loader::ShimHandle::open`), so the loader never sees the shim's file name. A
+//! (`nv-stx-nvidia-sys::loader::ShimHandle::open`, and `nv-stx-fabric-sys::loader::FabricHandle::open` for the
+//! fabric shim), so the loader never sees the shim's file name. A
 //! `/proc/self/fd/` object therefore counts as a native load too.
 
 use std::path::{Path, PathBuf};
 
-/// File-name markers of the NVIDIA shim and of the vendor and RDMA stacks a data service must not map unless an
-/// admitted profile activates a native provider.
+/// File-name markers of the NVIDIA shim, the fabric shim (SEAM-10 §3.24) and the vendor and RDMA stacks a data
+/// service must not map unless an admitted profile activates a native provider.
 pub const VENDOR_MARKERS: &[&str] = &[
     "nvstx_nvidia_shim",
+    "nvstx_fabric_shim",
     "libdoca",
     "libnixl",
     "libcuobj",
@@ -262,6 +264,9 @@ mod tests {
         );
         // A marker in a directory name alone is not a vendor file.
         assert!(!is_vendor("/home/libdoca_notes/readme.so"));
+        // The fabric shim (SEAM-10 §3.24) is a native load too.
+        assert!(is_vendor("/opt/nv-stx/lib/libnvstx_fabric_shim.so.0"));
+        assert!(!is_vendor("/home/nvstx_fabric_shim_notes/readme.txt"));
     }
 
     #[test]

@@ -1771,6 +1771,31 @@ name = "nv-stx-extension-api"
 version = "0.1.0"
 
 [[package]]
+name = "nv-stx-fabric"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-fabric-sys",
+ "tracing",
+]
+
+[[package]]
+name = "nv-stx-fabric-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "nv-stx-fabric-transport"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-fabric",
+ "nv-stx-transport",
+]
+
+[[package]]
 name = "nv-stx-format"
 version = "0.1.0"
 dependencies = [
@@ -1859,6 +1884,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-extension",
  "nv-stx-extension-api",
+ "nv-stx-fabric-transport",
  "nv-stx-identity",
  "nv-stx-kernel",
  "nv-stx-kms-client",
@@ -2031,6 +2057,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-extension",
  "nv-stx-extension-api",
+ "nv-stx-fabric-transport",
  "nv-stx-identity",
  "nv-stx-kernel",
  "nv-stx-kms-client",

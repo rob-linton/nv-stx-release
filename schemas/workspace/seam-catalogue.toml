@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.15
+# x-nv-stx-seam-version: 0.16
 #
 # Seam catalogue (SEAM-01 §3.8; INV-WS-30). `version` equals the seam document's Version row and every owning
 # crate's SEAM_VERSION; a seam version bump changes this entry, the owning crates' constants and every schema header
@@ -10,7 +10,7 @@
 id      = "SEAM-01"
 slug    = "workspace-crates"
 code    = "WS"
-version = "0.15"
+version = "0.16"
 doc     = "PLANS/architecture/seams/SEAM-01-workspace-crates.md"
 skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
 
@@ -82,7 +82,7 @@ skill   = ".claude/skills/nv-stx-seam-data-transport/SKILL.md"
 id      = "SEAM-10"
 slug    = "native-ffi"
 code    = "FFI"
-version = "0.4"
+version = "0.5"
 doc     = "PLANS/architecture/seams/SEAM-10-native-ffi.md"
 skill   = ".claude/skills/nv-stx-seam-native-ffi/SKILL.md"
 
