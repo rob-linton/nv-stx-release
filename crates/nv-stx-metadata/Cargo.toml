@@ -24,6 +24,8 @@ owner          = "identity-metadata"
 [dependencies]
 nv-stx-errors = { workspace = true }
 nv-stx-types  = { workspace = true }
+# Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
+zeroize       = { workspace = true }
 
 # Test-only: tests/ct_md_registry.rs reads schemas/records/md/key-layout.v1.toml (tool-class crate, dev only).
 [dev-dependencies]

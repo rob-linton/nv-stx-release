@@ -1,0 +1,108 @@
+//! CT-MD-65 (unit half, adapter answers): the SEAM-03 §3.16 `CredentialAnswer` and `CandidateHolder` as written.
+//! The signing key is never logged (redacted `Debug`, DENY) but still usable (`expose()` returns the real bytes,
+//! PRESERVE), and it is wiped on zeroize. The restriction bounds are accepted at 64 and refused at 65. An answer for
+//! another namespace than the endpoint's is refused. The bounds are written out by hand from §3.16.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use nv_stx_metadata::lb_adapter::{CANDIDATES_MAX, CandidateHolder, CredentialAnswer, SigningKey};
+use nv_stx_types::CredentialRef;
+use nv_stx_types::InstanceRef;
+use nv_stx_types::generation::{CredentialGeneration, InstanceGeneration};
+use nv_stx_types::id::{BucketId, CredentialId, InstanceId, NamespaceId, PrincipalId};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// A key whose bytes are easy to spot in any rendering: 0xA5 repeated, i.e. "a5a5..." in hex and "165" in decimal.
+const KEY: [u8; 32] = [0xA5; 32];
+
+fn answer(buckets: usize, actions: usize, ns: [u8; 16]) -> CredentialAnswer {
+    CredentialAnswer {
+        k_signing: SigningKey::new(KEY),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x18; 16]).unwrap(),
+            generation: CredentialGeneration::new(4).unwrap(),
+        },
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        namespace_id: NamespaceId::from_bytes(ns).unwrap(),
+        restriction: Some((
+            (0..buckets)
+                .map(|i| BucketId::from_bytes([u8::try_from(i % 250).unwrap() + 1; 16]).unwrap())
+                .collect(),
+            (0..actions).map(|i| format!("s3:GetObject{i}")).collect(),
+        )),
+        not_after_ms: 1_793_491_200_000,
+    }
+}
+
+#[test]
+fn ct_md_65_signing_key_is_never_rendered_but_still_usable() {
+    let a = answer(1, 1, [0x22; 16]);
+    let shown = format!("{a:?}");
+    // DENY: no rendering of the key bytes, in hex (either case) or as Rust's decimal array form
+    for needle in ["a5a5", "A5A5", "165, 165"] {
+        assert!(!shown.contains(needle), "key leaked via Debug: {shown}");
+    }
+    assert!(shown.contains("SigningKey(<redacted>)"), "{shown}");
+    // the rest of the answer still renders (the redaction is targeted, not a blanket)
+    assert!(shown.contains("not_after_ms"), "{shown}");
+    // PRESERVE: the holder still gets the real key for the HMAC
+    assert_eq!(a.k_signing.expose(), &KEY);
+}
+
+#[test]
+fn ct_md_65_signing_key_is_wiped_on_zeroize_and_drop() {
+    fn zeroize_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+    let mut k = SigningKey::new(KEY);
+    zeroize_on_drop(&k); // the type promises wipe-on-drop (its Drop calls zeroize)
+    assert_eq!(k.expose(), &KEY, "positive control");
+    k.zeroize();
+    assert_eq!(k.expose(), &[0u8; 32]);
+}
+
+#[test]
+fn ct_md_65_credential_answer_restriction_bounds() {
+    // PRESERVE: no restriction, and the 64/64 limits
+    let mut none = answer(0, 0, [0x22; 16]);
+    none.restriction = None;
+    assert!(none.check_shape().is_ok());
+    assert!(answer(64, 64, [0x22; 16]).check_shape().is_ok());
+    // DENY: one past either limit
+    assert!(answer(65, 1, [0x22; 16]).check_shape().is_err());
+    assert!(answer(1, 65, [0x22; 16]).check_shape().is_err());
+}
+
+#[test]
+fn ct_md_65_credential_answer_namespace_must_be_the_endpoints() {
+    let endpoint_ns = NamespaceId::from_bytes([0x22; 16]).unwrap();
+    // PRESERVE: the endpoint's own namespace
+    assert!(
+        answer(1, 1, [0x22; 16])
+            .check_namespace(&endpoint_ns)
+            .is_ok()
+    );
+    // DENY: any other namespace
+    let r = answer(1, 1, [0x23; 16]).check_namespace(&endpoint_ns);
+    assert!(r.is_err());
+    assert!(!r.unwrap_err().is_evidence_rejection());
+}
+
+#[test]
+fn ct_md_65_candidate_holder_from_an_instance_ref() {
+    let worker = InstanceRef {
+        id: InstanceId::from_bytes([0x2B; 16]).unwrap(),
+        generation: InstanceGeneration::new(7).unwrap(),
+    };
+    let c = CandidateHolder {
+        worker,
+        local_encoded_bytes: 1 << 20,
+    };
+    assert_eq!(c.worker, worker);
+    assert_eq!(
+        CANDIDATES_MAX, 4,
+        "§3.16: at most 4 useful holders per page"
+    );
+}
