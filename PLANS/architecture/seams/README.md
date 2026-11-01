@@ -1075,7 +1075,7 @@ Source: [SEAM-18 §12](SEAM-18-telemetry-audit.md#12-open-decisions). Skill: `nv
 | OD-TEL-13 | `bucket` label in namespace metrics | Opt-in per namespace, bounded by bucket limit and series budget | M1 | open |
 | OD-TEL-14 | Audit batch signature algorithm and key | Service identity key per SEAM-13; sealing cadence 256 events/256 KiB/200 ms | M0 with SEAM-13 | open |
 | OD-TEL-15 | Browser rendering budget (30 FPS paint, decode, resume) has no catalogue seam | Leave to the M4 console design; TEL keeps only stream-side obligations | M4 planning | open |
-| OD-TEL-16 | Fast-channel client in the core-only `nv-stxctl` | Feature-gated: included only if the measured core-only installed size stays within MVP §3 L195 … | M0 with SEAM-19 | closed in draft |
+| OD-TEL-16 | Fast-channel client in the core-only `nv-stxctl` | Feature-gated: included only if the measured core-only installed size stays within MVP §3 L195 …; P-10 selects "included" (client ≤ 5.05 MiB stripped) | M0 with SEAM-19 | closed in draft |
 | OD-TEL-17 | Split of the 16 MiB empty-host state budget and log sink | Own bounded files with SEAM-19's proposed split (identity/config 1 MiB, journal 4 MiB, audit 6 MiB … | M0 with SEAM-19, SEAM-20 | closed in draft |
 | OD-TEL-18 | OS audit source for SSH/OS reconciliation on the card | Discover on the qualified image; journald + sshd records as minimum, recorded as … | DEV-1 | open |
 | OD-TEL-19 | Route paths for fast-session tickets and causal explanations | `POST /v1/namespaces/{id}/observability/racks/sessions`; `D/requests/{id}/explanation` per PDE | M0 with SEAM-17 | open |
