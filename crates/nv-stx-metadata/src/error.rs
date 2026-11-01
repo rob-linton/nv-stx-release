@@ -17,6 +17,9 @@ pub enum MdCodecError {
     UnknownRequiredCapability(u16),
     /// `MD_BOUND_EXCEEDED`: a key above 4,096 bytes, a value above 64 KiB, or a typed value above 512 bytes.
     BoundExceeded(&'static str),
+    /// `MD_SCOPE_VIOLATION`: a scan bound, transaction member or continuation outside the scope's family header
+    /// (INV-MD-04, INV-MD-07). The reason never reaches a caller; concealed rendering is SEAM-20 §3.9's.
+    ScopeViolation(&'static str),
 }
 
 impl MdCodecError {
@@ -28,6 +31,7 @@ impl MdCodecError {
             Self::OwnershipMismatch => "MD_OWNERSHIP_MISMATCH",
             Self::UnknownRequiredCapability(_) => "MD_UNKNOWN_REQUIRED_CAPABILITY",
             Self::BoundExceeded(_) => "MD_BOUND_EXCEEDED",
+            Self::ScopeViolation(_) => "MD_SCOPE_VIOLATION",
         }
     }
 
@@ -39,6 +43,7 @@ impl MdCodecError {
             Self::OwnershipMismatch => md::MD_OWNERSHIP_MISMATCH,
             Self::UnknownRequiredCapability(_) => md::MD_UNKNOWN_REQUIRED_CAPABILITY,
             Self::BoundExceeded(_) => md::MD_BOUND_EXCEEDED,
+            Self::ScopeViolation(_) => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -55,7 +60,10 @@ impl From<MdCodecError> for NvStxError {
 impl fmt::Display for MdCodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyMalformed(w) | Self::ValueMalformed(w) | Self::BoundExceeded(w) => {
+            Self::KeyMalformed(w)
+            | Self::ValueMalformed(w)
+            | Self::BoundExceeded(w)
+            | Self::ScopeViolation(w) => {
                 write!(f, "{}: {w}", self.code())
             }
             Self::OwnershipMismatch => f.write_str(self.code()),
@@ -88,6 +96,10 @@ mod tests {
                 ErrorKind::UnsupportedFeature,
             ),
             (MdCodecError::BoundExceeded("x"), ErrorKind::LimitExceeded),
+            (
+                MdCodecError::ScopeViolation("x"),
+                ErrorKind::PermissionDenied,
+            ),
         ];
         for (e, kind) in cases {
             let name = e.code();

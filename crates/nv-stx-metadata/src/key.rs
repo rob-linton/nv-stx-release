@@ -504,6 +504,83 @@ pub fn delimiter_skip(h: &[u8], common_prefix: &[u8]) -> Result<Vec<u8>, MdCodec
     strinc(&with(h, |v| esc_into(v, common_prefix, false)))
 }
 
+fn scope_violation(w: &'static str) -> MdCodecError {
+    MdCodecError::ScopeViolation(w)
+}
+
+/// The key header one namespace scope may address: `key_format, 0x30, tenant_id, namespace_id` (§3.4.1). Built only
+/// from the scope's own IDs, never from a request field (INV-MD-02). Every scan, transaction member and continuation the
+/// broker accepts for the scope is checked against it here (INV-MD-04, INV-MD-07).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeHeader(Vec<u8>);
+
+impl ScopeHeader {
+    /// A namespace-domain scope (`0x30`); zero IDs are rejected.
+    pub fn namespace(tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<Self, MdCodecError> {
+        let mut k = KeyBuf::start(DomainClass::Namespace);
+        k.id(tenant)?.id(namespace)?;
+        Ok(Self(k.0))
+    }
+
+    /// The scope bytes (header without a family).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The family header `H` of family `f` inside this scope.
+    pub fn family(&self, f: u8) -> Vec<u8> {
+        with(&self.0, |v| v.push(f))
+    }
+
+    /// A prefix scan of family `f`: `[H + esc_unterminated(P), strinc(..))`; the empty prefix is `[H, strinc(H))`.
+    pub fn prefix_scan(&self, f: u8, prefix: &[u8]) -> Result<KeyRange, MdCodecError> {
+        prefix_range(&self.family(f), prefix)
+    }
+
+    /// Confines a requested scan `[start, end)` to family `f` of this scope.
+    pub fn confine_scan(&self, f: u8, start: &[u8], end: &[u8]) -> Result<KeyRange, MdCodecError> {
+        let h = self.family(f);
+        let limit = strinc(&h)?;
+        // SEAM-03 INV-MD-07: both bounds inside the family header; no reverse, empty, boundary or foreign scan
+        if !start.starts_with(&h) {
+            return Err(scope_violation(
+                "scan start outside the scope's family header",
+            ));
+        }
+        if start >= end {
+            return Err(scope_violation("reverse or empty scan"));
+        }
+        if end > limit.as_slice() {
+            return Err(scope_violation("scan end beyond strinc(header)"));
+        }
+        Ok(KeyRange {
+            start: start.to_vec(),
+            end: end.to_vec(),
+        })
+    }
+
+    /// A transaction member must carry exactly this scope's header and a family byte.
+    pub fn check_member(&self, key: &[u8]) -> Result<(), MdCodecError> {
+        // SEAM-03 INV-MD-04: a transaction has one scope; a member of another namespace or domain is forged
+        if key.len() <= self.0.len() || !key.starts_with(&self.0) {
+            return Err(scope_violation("transaction member outside the scope"));
+        }
+        Ok(())
+    }
+
+    /// A continuation's resume key must lie inside family `f` of this scope (`[H, strinc(H))`).
+    pub fn check_resume(&self, f: u8, resume: &[u8]) -> Result<(), MdCodecError> {
+        let h = self.family(f);
+        // SEAM-03 INV-MD-07: a foreign continuation never resumes a scan
+        if !resume.starts_with(&h) {
+            return Err(scope_violation(
+                "continuation outside the scope's family header",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
