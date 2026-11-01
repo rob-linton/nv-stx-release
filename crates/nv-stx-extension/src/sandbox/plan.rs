@@ -248,6 +248,63 @@ mod tests {
         assert_eq!(p.landlock.len(), 3);
     }
 
+    /// T2-16 (design note §6): each path gets the rights SEAM-16 §3.21 states, "read and execute beneath the package
+    /// tree and the runtime-library set, read and write beneath scratch, nothing else". The expectations are written
+    /// from that sentence with the kernel's right bits, never from `landlock::access` (the code under test).
+    #[test]
+    fn landlock_rules_bind_each_path_to_its_rights() {
+        use super::super::landlock::{EXECUTE, HANDLED_V1, READ_DIR, READ_FILE, WRITE_FILE};
+        let paths = WorkerPaths {
+            package: "/pkg".into(),
+            libraries: vec![
+                "/lib/aarch64-linux-gnu".into(),
+                "/usr/lib/aarch64-linux-gnu".into(),
+            ],
+            scratch: "/scratch".into(),
+        };
+        let p = SpawnPlan::from_policy(&SandboxPolicy::for_worker(DEFAULT_LIMITS), &paths, "w")
+            .unwrap();
+        let rights = |path: &str| -> Vec<u64> {
+            p.landlock
+                .iter()
+                .filter(|r| r.path == std::path::Path::new(path))
+                .map(|r| r.access)
+                .collect()
+        };
+        // "nothing else": exactly one rule per path, and no other path
+        let mut got: Vec<_> = p.landlock.iter().map(|r| r.path.clone()).collect();
+        got.sort();
+        let mut want: Vec<PathBuf> = [
+            "/pkg",
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/scratch",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        want.sort();
+        assert_eq!(got, want);
+        let read_execute = EXECUTE | READ_FILE | READ_DIR;
+        for path in [
+            "/pkg",
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+        ] {
+            let r = rights(path);
+            assert_eq!(r.len(), 1, "{path}");
+            // PRESERVE: read and execute
+            assert_eq!(r[0] & (EXECUTE | READ_FILE), EXECUTE | READ_FILE, "{path}");
+            // DENY: no right beyond read and execute (no write, remove or create)
+            assert_eq!(r[0] & HANDLED_V1 & !read_execute, 0, "{path}: {:#x}", r[0]);
+        }
+        let s = rights("/scratch");
+        assert_eq!(s.len(), 1);
+        // PRESERVE: read and write; DENY: never execute
+        assert_eq!(s[0] & (READ_FILE | WRITE_FILE), READ_FILE | WRITE_FILE);
+        assert_eq!(s[0] & EXECUTE, 0, "{:#x}", s[0]);
+    }
+
     #[test]
     fn weakened_policy_is_refused() {
         let mut pol = SandboxPolicy::for_worker(DEFAULT_LIMITS);
