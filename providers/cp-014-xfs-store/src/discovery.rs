@@ -1,11 +1,15 @@
-//! Read-only pool discovery, the pure half (SEAM-04 §3.2, 0.4).
+//! Read-only pool discovery (SEAM-04 §3.2, 0.5).
 //!
-//! The functions here take facts already gathered from `/proc/self/mountinfo`, sysfs and each candidate's superblock,
-//! and turn them into `StorageDiscovery` records. They write nothing and act on nothing (CT-PF-30). Gathering the facts
-//! is the card half (WP-M0-12 task 3); the classification rules are the §3.2 step 3 table and the Never-candidates
-//! table.
+//! The functions here take facts gathered from `/proc/self/mountinfo`, sysfs and each candidate's superblock, and turn
+//! them into `StorageDiscovery` records. They write nothing and act on nothing (CT-PF-30). The classification rules are
+//! the §3.2 step 3 table and the Never-candidates table. `sysfs::read_disks` and `read_mountinfo` gather the block
+//! device and mount facts; the per-candidate probe (fs UUID, sizes, descriptor) is still to come.
+
+pub mod sysfs;
 
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
 
 use nv_stx_encoded_store::pool::{
     Attachment, DescriptorPresence, DeviceIdentity, Exclusion, FabricTransport, MediaClass,
@@ -87,6 +91,16 @@ pub enum DiscoveryError {
     CandidateDeviceUnresolved,
     /// No probe result was supplied for an XFS candidate.
     CandidateProbeMissing,
+    /// `/proc/self/mountinfo` (or the given path) could not be read.
+    MountinfoUnreadable,
+    /// A sysfs directory, link or required attribute could not be read.
+    SysfsUnreadable,
+    /// A sysfs attribute was larger than `sysfs::MAX_ATTR` bytes.
+    SysfsAttributeTooLarge,
+    /// More than `sysfs::MAX_ENTRIES` entries in a sysfs class directory.
+    SysfsTooManyEntries,
+    /// A required sysfs attribute (`dev`) did not parse.
+    SysfsMalformed,
 }
 
 impl std::fmt::Display for DiscoveryError {
@@ -97,7 +111,7 @@ impl std::fmt::Display for DiscoveryError {
 
 impl std::error::Error for DiscoveryError {}
 
-fn io_err(e: DiscoveryError) -> NvStxError {
+pub(crate) fn io_err(e: DiscoveryError) -> NvStxError {
     NvStxError::builder(pf::PF_IO).source(e).build()
 }
 
@@ -173,6 +187,23 @@ pub fn parse_mountinfo(text: &str) -> Result<Vec<MountEntry>, NvStxError> {
         out.push(parse_line(line).ok_or(io_err(DiscoveryError::MountinfoMalformed(n)))?);
     }
     Ok(out)
+}
+
+/// Reads and parses a mountinfo file (normally `/proc/self/mountinfo`), reading at most what `parse_mountinfo` could
+/// accept plus one byte, so an oversized table is refused without being buffered whole.
+pub fn read_mountinfo(path: &Path) -> Result<Vec<MountEntry>, NvStxError> {
+    let cap = MAX_MOUNTINFO_LINES
+        .saturating_mul(MAX_MOUNTINFO_LINE.saturating_add(1))
+        .saturating_add(1);
+    let f = std::fs::File::open(path).map_err(|_| io_err(DiscoveryError::MountinfoUnreadable))?;
+    let mut text = String::new();
+    f.take(u64::try_from(cap).unwrap_or(u64::MAX))
+        .read_to_string(&mut text)
+        .map_err(|_| io_err(DiscoveryError::MountinfoUnreadable))?;
+    if text.len() >= cap {
+        return Err(io_err(DiscoveryError::MountinfoTooLarge));
+    }
+    parse_mountinfo(&text)
 }
 
 /// Classifies a disk's attachment from its NVMe controller `transport` attribute (§3.2 step 3 table, 0.4).
