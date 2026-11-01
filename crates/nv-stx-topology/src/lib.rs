@@ -14,4 +14,4 @@ pub use report::{
 };
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-11-cluster-topology.md`).
-pub const SEAM_VERSION: &str = "0.1";
+pub const SEAM_VERSION: &str = "0.2";
