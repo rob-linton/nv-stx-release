@@ -270,6 +270,10 @@ void test_submit_failures() {
   fake_doca::controls().alloc_fail = 0;
   CHECK(c.size() == 1 && c[0].status == NVSTX_E_NO_MEMORY && is_quiesced(c[0]));
   CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
+  // A block above the device's observed max block size (1 MiB in the fake) is refused at submit, never split.
+  nvstx_op_t big = op;
+  big.params.ec.block_size = 2u << 20;
+  CHECK(T.submit(eng, &big, &task, nullptr) == NVSTX_E_LIMIT_EXCEEDED);
   // Paired positive: the same op succeeds once the injection is off, and the region deregisters.
   CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
   c = poll_all(eng);
