@@ -1151,7 +1151,7 @@ mod tests {
     /// second (window 5's idle card); with `critical_after = Some(n)` the critical-temperature time steps to 1 after
     /// `n` reads.
     fn warning_series(fx: &Fx, name: &str, critical_after: Option<u32>) -> Vec<String> {
-        let crit = critical_after.map_or(1_000_000, |n| n);
+        let crit = critical_after.unwrap_or(1_000_000);
         fx.script(
             name,
             &format!(
