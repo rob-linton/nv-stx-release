@@ -228,12 +228,17 @@ fn a_non_2xx_stops_before_the_next_request_is_sent() {
 #[test]
 fn a_transport_failure_stops_as_status_000_after_one_attempt() {
     need_curl();
-    // A port that was free a moment ago and has no listener now.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A listener that closes every connection without a byte: curl gets an empty reply or a reset (exit 52 or 56), a
+    // transport failure the script records as status 000. The listener stays bound for the whole test, so no other listener can be given
+    // this port. (Binding a port and dropping it raced: the kernel handed the freed port to a sibling test's mock, in
+    // this process or another test binary, which then answered 200 and logged this test's requests as its own.)
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            drop(s);
+        }
+    });
     let c = Case::new("transport", 0o600);
     let (code, out) = c.run(
         &format!("http://127.0.0.1:{port}"),
