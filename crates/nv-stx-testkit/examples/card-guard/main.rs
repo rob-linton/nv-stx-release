@@ -266,6 +266,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         privileged_sampler_exited: None,
         throttle_signals: Vec::new(),
         nvme_t2: None,
+        nvme_warning: None,
         fixture_root: def.fixture_root.clone(),
         last_samples: Vec::new(),
     };
@@ -532,6 +533,15 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
                     smart_watch.last_ok = now();
                     smart_now = Some(t);
                     smart_now_at = now();
+                    // Drive protection (D32): critical-temperature time ends the run in every on_throttle mode.
+                    if let Some(s0) = &smart0
+                        && guard::nvme_critical(s0, &t)
+                    {
+                        break 'run EndReason::Aborted {
+                            trigger: "nvme-critical-temperature-time".into(),
+                            source: "nvme-smart-log".into(),
+                        };
+                    }
                     // Operator decision, 1 November 2026 (13:28): T2-time growth against the pre-window idle rate.
                     let t2 = def.nvme_t2_idle_rate.map(|idle_rate| guard::T2Allowance {
                         idle_rate,
@@ -748,6 +758,12 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         result.nvme_t2 = Some(guard::NvmeT2Rates::new(
             def.nvme_t2_idle_rate,
             def.nvme_t2_rate_margin,
+            s0,
+            sn,
+            smart_now_at - smart0_at,
+        ));
+        // Warning-temperature time: recorded, never a pull-back (D32).
+        result.nvme_warning = Some(guard::NvmeWarningTime::new(
             s0,
             sn,
             smart_now_at - smart0_at,
@@ -1129,6 +1145,77 @@ mod tests {
                 "i=292610; while :; do printf '%s%s}}\\n' '{prefix}' \"$i\" || exit 3; echo -- || exit 4; sleep 1; i=$((i+1)); done"
             ),
         )
+    }
+
+    /// A smart-log loop whose warning-temperature time grows by one every second and whose T2 time grows 1 s per
+    /// second (window 5's idle card); with `critical_after = Some(n)` the critical-temperature time steps to 1 after
+    /// `n` reads.
+    fn warning_series(fx: &Fx, name: &str, critical_after: Option<u32>) -> Vec<String> {
+        let crit = critical_after.map_or(1_000_000, |n| n);
+        fx.script(
+            name,
+            &format!(
+                "i=292610; w=578; k=0; while :; do c=0; [ $k -ge {crit} ] && c=1; \
+                 printf '{{\"critical_warning\":0,\"warning_temp_time\":%s,\"critical_comp_time\":%s,\"thm_temp1_trans_count\":86774,\"thm_temp2_trans_count\":20922,\"thm_temp1_total_time\":1056803,\"thm_temp2_total_time\":%s}}\\n' \"$w\" \"$c\" \"$i\" || exit 3; \
+                 echo -- || exit 4; sleep 1; i=$((i+1)); w=$((w+1)); k=$((k+1)); done"
+            ),
+        )
+    }
+
+    #[test]
+    fn d32_a_warning_time_series_alone_does_not_trip() {
+        // Operator decision, 1 November 2026 (D32): warning-temperature time is recorded, never a pull-back.
+        let fx = Fx::new("warn", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = warning_series(&fx, "smart-warn", None);
+        let mut d = fx.def(&["sleep", "6"], 30);
+        d.nvme_t2_idle_rate = Some(1.0);
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert!(r.labels.is_empty() && r.throttle_signals.is_empty());
+        let w = r.nvme_warning.expect("warning time is recorded");
+        assert!(w.end > w.baseline, "{w:?}");
+        let rate = w.window_rate.expect("a rate");
+        assert!(
+            (30.0..=90.0).contains(&rate),
+            "about 60 per minute in this fixture: {w:?}"
+        );
+    }
+
+    #[test]
+    fn d32_critical_time_aborts_in_stop_and_label_modes() {
+        // Drive protection (D32, XO answer of 1 November 2026): critical time stops the run in every mode.
+        for mode in [OnThrottle::Stop, OnThrottle::Label] {
+            let fx = Fx::new(&format!("crit-{mode:?}"), 96_000);
+            let mut env = fx.env();
+            env.nvme_loop = warning_series(&fx, "smart-crit", Some(2));
+            let mut d = fx.def(&["sleep", "20"], 30);
+            d.nvme_t2_idle_rate = Some(1.0);
+            d.on_throttle = mode;
+            let r = run(&d, &env, hb());
+            assert_eq!(
+                r.end,
+                EndReason::Aborted {
+                    trigger: "nvme-critical-temperature-time".into(),
+                    source: "nvme-smart-log".into()
+                },
+                "DENY ({mode:?}): {r:?}"
+            );
+            assert!(r.survivors.is_empty());
+        }
+        // PRESERVE: in label mode an ordinary throttle signal (a kernel temp_warn) still only labels the run.
+        let fx = Fx::new("crit-label-keep", 96_000);
+        let mut env = fx.env();
+        env.journalctl = fx.script("klog-warn-l", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature'; exec sleep 600");
+        let mut d = fx.def(&["sleep", "3"], 30);
+        d.on_throttle = OnThrottle::Label;
+        let r = run(&d, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(r.labels, vec!["throttled".to_owned()]);
     }
 
     #[test]
