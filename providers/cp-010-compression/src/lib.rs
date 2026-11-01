@@ -1,8 +1,258 @@
-//! `nv-stx-cp-010-compression`: CP-010 provider (cdylib); implements SEAM-16.
+//! `nv-stx-cp-010-compression`: CP-010, record compression (SEAM-16 §3.20.1 `CodecProvider`, §3.32 split).
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate.
+//! The record-level LZ4 codec of D35 item 3b. The **software codec** runs on every node, generic host or BlueField:
+//! BF3 has no hardware compression, so compression is always on the CPU cores (SEAM-10 "No hardware compression on
+//! BF3; LZ4 compression is budgeted on Arm CPU", [ARCH] MVP §2 L70, §10 L635). A **DOCA decoder** is selected only
+//! explicitly and, until SEAM-10's DOCA LZ4 decompression is qualified (OD-FFI-15), selecting it fails closed: it never
+//! falls back to the software decoder (SEAM-16 §3.32, XO ruling R-J). Its dependency, `nv-stx-nvidia`, exists only with
+//! Cargo feature `doca` (OD-EXT-31 (a)), so a generic-host build carries no NVIDIA crate.
+//!
+//! **Both LZ4 forms, never a default.** SEAM-04 code `0x0102 lz4` leaves "the exact frame/block form" to CP-010
+//! qualification, and SEAM-10 OD-FFI-15 asks which form DOCA decompression accepts; the record's form is carried by its
+//! `compression_version` (`ReprTag.version`), whose values SEAM-02's registry assigns after OD-FFI-15. So every call
+//! names an [`Lz4Form`] and this crate decides neither the form nor the version mapping.
+//!
+//! Frame form parameters are explicit and recorded in the golden vectors, because OD-FFI-15's DOCA answer may depend on
+//! them (whether DOCA's `lz4_stream` task is the LZ4 frame format is itself unconfirmed, SEAM-10's owner): 64 KiB
+//! maximum blocks, independent blocks, content size in the header, no dictionary, and either no checksums
+//! ([`FrameChecks::None`]) or block and content checksums ([`FrameChecks::BlockAndContent`]). The card run can then pick
+//! the variant DOCA accepts without regenerating anything.
+//!
+//! **No deployment writes LZ4 records yet.** A record must name its form in `compression_version`, and those values
+//! are not assigned (SEAM-02 registry). Until they are, the provider is decode-only: `encode` exists for the vectors and
+//! tests, and the provider wiring (later) must not store an LZ4 record whose form no `ReprTag` version names, or it
+//! could become unreadable when OD-FFI-15 is decided.
+//!
+//! Interchangeable, not byte-identical (SEAM-16 §3.32): an LZ4 stream may differ between encoders and still decode the
+//! same. The golden vectors (`schemas/records/fixtures/ext/cp-010/`, `tools/fixture-ref/cp010_ref.py`) prove it both
+//! ways against liblz4: this codec decodes liblz4's output, and liblz4 decodes this codec's output.
+//!
+//! The codec reads untrusted on-disk bytes. lz4_flex is built with `safe-encode` and `safe-decode`, under which it is
+//! `#![forbid(unsafe_code)]` and its decoder checks every bound; the output is limited to the record's
+//! `logical_length` and never above [`MAX_LOGICAL_LEN`].
 #![forbid(unsafe_code)]
 
 // SEAM-01 OD-WS-04: declared link-mode "cdylib" (default (b)); the export shim crate nv-stx-provider-abi is
 // created only when SEAM-16 OD-EXT-03 selects cdylib, so no service depends on this crate yet.
+
+use std::fmt;
+use std::io::{Read, Write};
+
+use lz4_flex::frame::{BlockMode, BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
+
+// The DOCA decoder's crate, linked only with feature `doca`; nothing calls it until the decoder exists (SEAM-10).
+#[cfg(feature = "doca")]
+use nv_stx_nvidia as _;
+
+/// The largest logical (uncompressed) record length the decoder accepts: SEAM-04 §3.22's `max_record_payload` upper
+/// bound (16 MiB). A record's payload never exceeds it, so a larger `logical_length` is refused before any allocation.
+pub const MAX_LOGICAL_LEN: usize = 16 << 20;
+
+/// The LZ4 form of a record, named by every call (SEAM-10 OD-FFI-15 decides which one records use).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lz4Form {
+    /// The LZ4 block format (no header, no checksum).
+    Block,
+    /// The LZ4 frame format: 64 KiB independent blocks, content size in the header, no dictionary, these checksums.
+    Frame(FrameChecks),
+}
+
+/// The checksums of the frame form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameChecks {
+    /// No block checksum, no content checksum.
+    None,
+    /// A checksum per block and one for the whole content.
+    BlockAndContent,
+}
+
+/// Which decoder a provider profile selects. Selection is always explicit (SEAM-16 §3.32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecoderChoice {
+    /// lz4_flex on the CPU cores, on any node.
+    Software,
+    /// DOCA Compress decompression on a BlueField (SEAM-10 `DOCA_COMPRESS`).
+    Doca,
+}
+
+/// What encoding produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Encoded {
+    /// The compressed payload, strictly shorter than the input.
+    Compressed(Vec<u8>),
+    /// Compression would not shrink the input: the record is stored with `compression = none` (SEAM-04 INV-PF-31).
+    Incompressible,
+}
+
+/// Why a codec operation failed. Every failure is explicit; nothing falls back to raw bytes or another decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CodecError {
+    /// The selected decoder is not available in this build or on this node. The provider surfaces it as SEAM-16
+    /// `EXT_PROVIDER_UNAVAILABLE` (§3.32 R-J; registered when the provider wiring first raises it).
+    Unavailable(DecoderChoice),
+    /// The record's `logical_length` is above [`MAX_LOGICAL_LEN`].
+    LogicalLengthTooLarge(usize),
+    /// The compressed bytes are malformed, decode to another length than `logical_length`, carry trailing bytes or fail
+    /// a frame checksum. No bytes are returned.
+    Malformed,
+    /// The encoder failed (frame form only; I/O into a `Vec` does not fail in practice).
+    Encode,
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodecError::Unavailable(d) => write!(f, "the {d:?} CP-010 decoder is not available"),
+            CodecError::LogicalLengthTooLarge(n) => {
+                write!(f, "logical length {n} exceeds {MAX_LOGICAL_LEN}")
+            }
+            CodecError::Malformed => write!(f, "malformed LZ4 record payload"),
+            CodecError::Encode => write!(f, "LZ4 encoding failed"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+fn frame_info(checks: FrameChecks, len: usize) -> FrameInfo {
+    let both = checks == FrameChecks::BlockAndContent;
+    let mut fi = FrameInfo::new();
+    fi.block_size = BlockSize::Max64KB;
+    fi.block_mode = BlockMode::Independent;
+    fi.block_checksums = both;
+    fi.content_checksum = both;
+    fi.content_size = u64::try_from(len).ok();
+    fi
+}
+
+/// The software LZ4 codec (lz4_flex).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareCodec;
+
+impl SoftwareCodec {
+    /// Compresses one record payload in the given form. Returns [`Encoded::Incompressible`] when the output would not
+    /// be strictly shorter than the input; the caller then stores the record uncompressed.
+    pub fn encode(&self, form: Lz4Form, plaintext: &[u8]) -> Result<Encoded, CodecError> {
+        let out = match form {
+            Lz4Form::Block => lz4_flex::block::compress(plaintext),
+            Lz4Form::Frame(checks) => {
+                let mut enc =
+                    FrameEncoder::with_frame_info(frame_info(checks, plaintext.len()), Vec::new());
+                enc.write_all(plaintext).map_err(|_| CodecError::Encode)?;
+                enc.finish().map_err(|_| CodecError::Encode)?
+            }
+        };
+        // SEAM-04 INV-PF-31: the representation records what was applied; no larger "compressed" payload is stored
+        if out.len() >= plaintext.len() {
+            return Ok(Encoded::Incompressible);
+        }
+        Ok(Encoded::Compressed(out))
+    }
+
+    /// Decompresses one record payload to exactly `logical_len` bytes, or refuses it.
+    pub fn decode(
+        &self,
+        form: Lz4Form,
+        compressed: &[u8],
+        logical_len: usize,
+    ) -> Result<Vec<u8>, CodecError> {
+        if logical_len > MAX_LOGICAL_LEN {
+            return Err(CodecError::LogicalLengthTooLarge(logical_len));
+        }
+        match form {
+            Lz4Form::Block => {
+                let mut out = vec![0u8; logical_len];
+                let n = lz4_flex::block::decompress_into(compressed, &mut out)
+                    .map_err(|_| CodecError::Malformed)?;
+                if n != logical_len {
+                    return Err(CodecError::Malformed);
+                }
+                Ok(out)
+            }
+            Lz4Form::Frame(_) => {
+                // lz4_flex 0.14 accepts a frame whose end mark is cut short; a truncated frame is malformed, so the
+                // structure is checked first, from the LZ4 frame format itself
+                if !frame_ends_exactly(compressed) {
+                    return Err(CodecError::Malformed);
+                }
+                // the frame header carries its own flags, so both checksum variants decode the same way. Read at most
+                // one byte past the expected length, so an over-long stream is seen without being decoded in full;
+                // reaching EOF also verifies a content checksum when the frame has one
+                let limit = u64::try_from(logical_len)
+                    .ok()
+                    .and_then(|l| l.checked_add(1))
+                    .ok_or(CodecError::Malformed)?;
+                let mut out = Vec::with_capacity(logical_len);
+                FrameDecoder::new(compressed)
+                    .take(limit)
+                    .read_to_end(&mut out)
+                    .map_err(|_| CodecError::Malformed)?;
+                if out.len() != logical_len {
+                    return Err(CodecError::Malformed);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Walks one LZ4 frame by the frame format (magic, FLG, BD, optional content size and dictionary ID, header checksum,
+/// then size-prefixed blocks with optional block checksums, the zero end mark and an optional content checksum) and
+/// says whether it ends exactly at the end of `c`. It checks structure only; lz4_flex decodes and verifies checksums.
+fn frame_ends_exactly(c: &[u8]) -> bool {
+    const MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
+    if c.get(..4) != Some(&MAGIC[..]) {
+        return false;
+    }
+    let Some(&flg) = c.get(4) else {
+        return false;
+    };
+    let block_checksum = flg & 0x10 != 0;
+    let content_checksum = flg & 0x04 != 0;
+    // magic, FLG, BD, then content size (8) and dictionary ID (4) when flagged, then the header checksum byte
+    let mut pos: usize =
+        6 + if flg & 0x08 != 0 { 8 } else { 0 } + if flg & 0x01 != 0 { 4 } else { 0 } + 1;
+    loop {
+        let Some(word) = pos.checked_add(4).and_then(|end| c.get(pos..end)) else {
+            return false;
+        };
+        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        pos += 4;
+        if word == 0 {
+            break; // the end mark
+        }
+        let size = (word & 0x7fff_ffff) as usize;
+        if size == 0 {
+            return false; // an empty block with the uncompressed bit is not an end mark
+        }
+        let step = size + if block_checksum { 4 } else { 0 };
+        match pos.checked_add(step) {
+            Some(p) => pos = p,
+            None => return false,
+        }
+    }
+    if content_checksum {
+        pos += 4;
+    }
+    pos == c.len()
+}
+
+/// A decoder a profile selected.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Decoder {
+    /// The software decoder.
+    Software(SoftwareCodec),
+}
+
+/// Selects the decoder a provider profile names. `Doca` is refused in every build of this version: without feature
+/// `doca` the decoder is not compiled in, and with it SEAM-10's DOCA LZ4 decompression is not yet qualified. A refusal
+/// is never answered with the software decoder.
+pub fn select_decoder(choice: DecoderChoice) -> Result<Decoder, CodecError> {
+    match choice {
+        DecoderChoice::Software => Ok(Decoder::Software(SoftwareCodec)),
+        // SEAM-16 INV-EXT-39: a selected engine that is missing fails explicitly, never a silent switch (R-J)
+        DecoderChoice::Doca => Err(CodecError::Unavailable(DecoderChoice::Doca)),
+    }
+}

@@ -131,6 +131,9 @@ rcgen         = { version = "=0.14.10", default-features = false, features = ["a
 # secret zeroization for nv-stx-kms-core (SEAM-22 INV-KMS-13/-31); 1.9.1 is already in Cargo.lock through aws-lc-rs
 # and rustls, so this pin adds no new crate (WP-M0-16 task 2a)
 zeroize       = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+# D35 item 3b: the software LZ4 codec of CP-010 (SEAM-16 §3.32; SEAM-04 0x0102 `lz4`), pure Rust, independent of the
+# liblz4 reference the golden vectors come from. Features fixed after reading the crate source (see CP-010's docs).
+lz4_flex      = { version = "=0.14.0", default-features = false, features = ["safe-encode", "safe-decode", "frame", "std"] }
 # WP-M0-09 task 1 part B1 (SEAM-10 §3.13, §3.14; OD-FFI-07): the shim loader's dlopen/dlsym/fstat, and the layout
 # probe build of nv-stx-nvidia-sys. Both versions are the ones already in Cargo.lock (no new package).
 # libc is also used by the worker sandbox (SEAM-16 §3.21; WP-M0-15 slice 3) in nv-stx-extension. It supplies syscall
