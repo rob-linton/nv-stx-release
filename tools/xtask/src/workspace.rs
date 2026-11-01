@@ -29,9 +29,14 @@ pub struct Dep {
     pub optional: bool,
     /// Features the edge enables directly.
     pub features: Vec<String>,
-    /// A path dependency inside the repository (first-party).
+    /// A path dependency inside the repository (first-party), except vendored third-party source.
     pub first_party: bool,
+    /// A path dependency into `vendor/rust/` (vendored third-party source, SEAM-01 INV-WS-51).
+    pub vendored: bool,
 }
+
+/// Repository directory that holds vendored third-party Rust source (SEAM-01 §3.1, INV-WS-51).
+pub const VENDOR_RUST: &str = "vendor/rust";
 
 /// A build target of a package.
 #[derive(Debug, Clone)]
@@ -122,8 +127,10 @@ pub struct ThirdParty {
     pub proc_macro: bool,
     /// `links` key (native library it builds or links).
     pub links: Option<String>,
-    /// Manifest directory (registry source).
+    /// Manifest directory (registry source, or the vendored tree).
     pub dir: PathBuf,
+    /// Vendored third-party source under `vendor/rust/` (a path package that is not first-party, INV-WS-51).
+    pub vendored: bool,
 }
 
 /// The repository's first-party packages and the third-party packages they resolve to.
@@ -182,7 +189,10 @@ impl Workspace {
                 })
                 .collect();
             let links = p["links"].as_str().map(str::to_owned);
-            if p["source"].is_null() && dir.starts_with(&self.root) {
+            let vendor = self.root.join(VENDOR_RUST);
+            // SEAM-01 INV-WS-51: a path package under vendor/rust/ is third-party, never first-party.
+            let vendored = p["source"].is_null() && dir.starts_with(&vendor);
+            if p["source"].is_null() && dir.starts_with(&self.root) && !vendored {
                 let deps = p["dependencies"]
                     .as_array()
                     .into_iter()
@@ -196,9 +206,13 @@ impl Workspace {
                         },
                         optional: d["optional"].as_bool().unwrap_or(false),
                         features: strs(&d["features"]),
-                        first_party: d["path"]
+                        first_party: d["path"].as_str().is_some_and(|x| {
+                            Path::new(x).starts_with(&self.root)
+                                && !Path::new(x).starts_with(&vendor)
+                        }),
+                        vendored: d["path"]
                             .as_str()
-                            .is_some_and(|x| Path::new(x).starts_with(&self.root)),
+                            .is_some_and(|x| Path::new(x).starts_with(&vendor)),
                     })
                     .collect();
                 let features = p["features"]
@@ -231,6 +245,7 @@ impl Workspace {
                     version: version.clone(),
                     links,
                     dir,
+                    vendored,
                 };
                 self.third_party.insert(format!("{name} {version}"), tp);
             }
@@ -288,6 +303,7 @@ pub fn test_pkg(name: &str, meta: Value, deps: &[&str]) -> Pkg {
                         .map(str::to_owned)
                         .collect(),
                     first_party: n.starts_with("nv-stx") || n == "xtask",
+                    vendored: false,
                 }
             })
             .collect(),

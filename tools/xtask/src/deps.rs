@@ -367,13 +367,15 @@ pub fn lock_without_manifest(changed: &[String]) -> Vec<String> {
     v
 }
 
-/// CT-WS-26: no first-party C/C++ source outside `native/`.
+/// CT-WS-26: no first-party C/C++ source outside `native/`. Vendored third-party trees under `vendor/rust/` are
+/// not first-party; their native code is declared in `vendored.toml` (`native`, checked by CT-WS-46).
 pub fn check_native_sources(root: &Path, files: &[String], f: &mut Findings) {
     let _ = root;
     for r in files {
         let ext = r.rsplit('.').next().unwrap_or_default();
         if ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"].contains(&ext)
             && !r.starts_with("native/")
+            && !r.starts_with(&format!("{}/", crate::workspace::VENDOR_RUST))
         {
             f.err(format!("INV-WS-02: C/C++ source {r} outside native/"));
         }
@@ -567,6 +569,14 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
         lock_names.len()
     );
     check_classes(&ws, &layers, &policy, &lock_names, &mut f);
+    let vendored = crate::vendored::Registry::load(root)?;
+    crate::vendored::check(
+        root,
+        &ws,
+        &vendored,
+        crate::vendored::advisory_db().as_deref(),
+        &mut f,
+    );
     let mut manifests = Vec::new();
     let mut sources = Vec::new();
     for p in ws.pkgs.values() {
@@ -766,6 +776,22 @@ mod tests {
             &mut f,
         );
         assert!(f.ok());
+        // Vendored third-party trees are exempt (declared via vendored.toml `native`, CT-WS-46) ...
+        let mut f = Findings::default();
+        check_native_sources(
+            Path::new("/"),
+            &["vendor/rust/toy-0000000/csrc/x.c".into()],
+            &mut f,
+        );
+        assert!(f.ok());
+        // ... but only under vendor/rust/, not vendor/ in general or a lookalike prefix.
+        let mut f = Findings::default();
+        check_native_sources(
+            Path::new("/"),
+            &["vendor/rustish/x.c".into(), "vendor/nvidia/x.c".into()],
+            &mut f,
+        );
+        assert!(f.has("vendor/rustish/x.c") && f.has("vendor/nvidia/x.c"));
     }
 
     #[test]

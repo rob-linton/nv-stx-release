@@ -347,6 +347,18 @@ pub fn check_linked(bin: &str, crates: &BTreeSet<String>, layers: &Layers, f: &m
     }
 }
 
+/// INV-WS-51: SBOM provenance of a vendored crate: the upstream repository and commit, and the registered tree
+/// digest (crates.io checksums do not exist for path packages).
+pub fn vendored_provenance(component: &mut serde_json::Value, t: &crate::vendored::Tree) {
+    component["externalReferences"] =
+        json!([{"type": "vcs", "url": t.upstream, "comment": format!("commit {}", t.commit)}]);
+    component["properties"] = json!([
+        {"name": "nv-stx:source", "value": "vendored"},
+        {"name": "nv-stx:vendored-path", "value": t.path},
+        {"name": "nv-stx:tree-sha256", "value": t.tree_sha256}
+    ]);
+}
+
 /// CT-WS-32 / INV-WS-44: every closure crate with a `links` key or a declared native library is in the inventory.
 pub fn inventory_complete(
     inventory: &serde_json::Value,
@@ -784,11 +796,24 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
         .iter()
         .filter_map(|e| Some(((e.name.clone(), e.version.clone()), e.checksum.clone()?)))
         .collect();
+    let vendored = crate::vendored::Registry::load(root)?;
+    let vendored_tree = |name: &str, version: &str| -> Option<&crate::vendored::Tree> {
+        let tp = ws
+            .third_party
+            .values()
+            .find(|t| t.vendored && t.name == name && t.version == version)?;
+        vendored
+            .tree
+            .iter()
+            .find(|t| t.crates.iter().any(|c| c == name) && tp.dir.starts_with(root.join(&t.path)))
+    };
     let closure_lines: Vec<String> = nodes
         .iter()
         .map(|n| {
             let src = if ws.pkgs.contains_key(&n.name) {
                 "path"
+            } else if vendored_tree(&n.name, &n.version).is_some() {
+                "vendored"
             } else {
                 "crates.io"
             };
@@ -803,6 +828,9 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
                                "purl": format!("pkg:cargo/{}@{}", n.name, n.version)});
             if let Some(s) = sums.get(&(n.name.clone(), n.version.clone())) {
                 c["hashes"] = json!([{"alg": "SHA-256", "content": s}]);
+            }
+            if let Some(t) = vendored_tree(&n.name, &n.version) {
+                vendored_provenance(&mut c, t);
             }
             c
         })
@@ -838,11 +866,28 @@ fn build(root: &Path, o: &Opts, artifact: &str, class: &str, out: &Path) -> Resu
             }
         }
     }
-    let inventory = json!({"artifact": artifact, "first_party_unsafe": first_party_unsafe, "third_party_native": third});
+    // SEAM-01 INV-WS-51: vendored third-party source is listed with its pin; native vendored code joins the
+    // native inventory (INV-WS-44).
+    let mut third_vendored = Vec::new();
+    for n in &nodes {
+        if let Some(t) = vendored_tree(&n.name, &n.version) {
+            third_vendored.push(json!({"crate": n.name, "version": n.version, "upstream": t.upstream,
+                                       "commit": t.commit, "tree_sha256": t.tree_sha256, "native": t.native}));
+            if t.native && closure_native.insert(n.name.clone()) {
+                third.push(json!({"crate": n.name, "version": n.version, "links": null,
+                                  "library": format!("vendored native code ({})", t.path)}));
+            }
+        }
+    }
+    let inventory = json!({"artifact": artifact, "first_party_unsafe": first_party_unsafe, "third_party_native": third,
+                           "third_party_vendored": third_vendored});
     let mut inv = Findings::default();
     inventory_complete(&inventory, &closure_native, &mut inv);
     for c in &closure_native {
-        if !policy.native().contains_key(c) {
+        let vendored_native = nodes
+            .iter()
+            .any(|n| &n.name == c && vendored_tree(&n.name, &n.version).is_some_and(|t| t.native));
+        if !policy.native().contains_key(c) && !vendored_native {
             inv.err(format!("INV-WS-44: {c} links native code but is not declared in dependency-policy.toml [native]"));
         }
     }
@@ -1098,6 +1143,28 @@ mod tests {
         let mut f = Findings::default();
         inventory_complete(&json!({"third_party_native": []}), &closure, &mut f);
         assert!(f.has("aws-lc-sys"));
+    }
+
+    #[test]
+    fn ct_ws_46_sbom_vendored_provenance() {
+        let t = crate::vendored::Registry::parse(
+            "[[tree]]\npath = \"vendor/rust/toy-0000000\"\nupstream = \"https://example.invalid/toy\"\ncommit = \"0123456789abcdef0123456789abcdef01234567\"\ncommit-date = \"2026-10-01\"\nlicense = \"MIT\"\ntree-sha256 = \"ab\"\ncrates = [\"toy\"]\nconsumers = [\"c\"]\nnative = false\nreason = \"t\"\n",
+        )
+        .expect("registry")
+        .tree
+        .remove(0);
+        let mut c = json!({"type": "library", "name": "toy", "version": "0.4.0"});
+        vendored_provenance(&mut c, &t);
+        assert_eq!(c["externalReferences"][0]["type"], "vcs");
+        assert_eq!(
+            c["externalReferences"][0]["url"],
+            "https://example.invalid/toy"
+        );
+        assert_eq!(
+            c["externalReferences"][0]["comment"],
+            "commit 0123456789abcdef0123456789abcdef01234567"
+        );
+        assert_eq!(c["properties"][2]["value"], "ab");
     }
 
     #[test]

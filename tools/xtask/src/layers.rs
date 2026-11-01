@@ -790,6 +790,7 @@ mod tests {
             optional: false,
             features: vec![],
             first_party: false,
+            vendored: false,
         });
         assert!(check_forbidden(&ws(vec![p]), &l).has("tokio"));
         assert!(

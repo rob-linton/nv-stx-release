@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-01 / workspace-crates / WS |
-| Version | 0.7 (draft for M0 freeze) |
+| Version | 0.8 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-workspace-crates/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component is a party, because every first-party crate is built in this workspace under these rules: `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-agent` (with its built-in management host, plus `nv-stx-helper`, the privileged oneshot helper and core updater built as a second bin target of `services/nv-stx-agent`, SEAM-19 §3.2), `nv-stx-console` (headless console and PDK console backend), `nv-stx-verifier` (device verifier and service-admission workers; both service names are a [PROPOSED] decision, named by product owner 31 Oct 2026, because the architecture describes the components without naming them), the extension host (`nv-stx-extension`) and its isolated plugin workers (`plugins/*`), trusted providers (`providers/cp-*`, including provider processes such as CP-023), `nv-stxctl`, `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (`tools/pdk-mcp/`). Enforcers: `cargo xtask` checks, clippy, cargo-deny and the off-card builder. Consumers of WS outputs: SEAM-19 packaging (build records), the PDK `D/builds` flow, and every seam's conformance tests (evidence contract) |
 | Owning crates | Workspace root files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`); `tools/xtask/` (package `xtask`); `crates/nv-stx-testkit/` (evidence, health-gate and golden-fixture conventions only; it owns no runtime seam); `tests/scenarios/` (package `nv-stx-scenarios`, layout and driver conventions only); `fuzz/` and `plugins/` nested-workspace roots (layout only) |
 | Consuming crates/services | All workspace members (each declares `[package.metadata.nv-stx]` and inherits workspace lints, profiles and dependency policy); `services/*`; `tools/*`; nested workspaces `plugins/` and `fuzz/` |
-| Machine-readable schemas | `schemas/workspace/seam-catalogue.toml`, `schemas/workspace/layers.toml`, `schemas/workspace/crate-metadata.v1.schema.json`, `schemas/workspace/unsafe-allowlist.toml`, `schemas/workspace/dependency-policy.toml`, `schemas/workspace/build-record.v1.schema.json`, `schemas/evidence/run-record.v1.schema.json`, `schemas/evidence/verification-manifest.v1.schema.json`, `schemas/evidence/scenario.v1.schema.json`, `schemas/evidence/benchmark.v1.schema.json`, `schemas/evidence/bundle.v1.schema.json`, `schemas/evidence/fixtures/` (all to be created) |
+| Machine-readable schemas | `schemas/workspace/seam-catalogue.toml`, `schemas/workspace/layers.toml`, `schemas/workspace/crate-metadata.v1.schema.json`, `schemas/workspace/unsafe-allowlist.toml`, `schemas/workspace/dependency-policy.toml`, `schemas/workspace/vendored.toml`, `schemas/workspace/build-record.v1.schema.json`, `schemas/evidence/run-record.v1.schema.json`, `schemas/evidence/verification-manifest.v1.schema.json`, `schemas/evidence/scenario.v1.schema.json`, `schemas/evidence/benchmark.v1.schema.json`, `schemas/evidence/bundle.v1.schema.json`, `schemas/evidence/fixtures/` (all to be created) |
 | Architecture sources | MVP §1 (L10-L22, L48-L50), §3 (L159-L177, L183-L201, L206, L218, L230, L240, L254), §4 (L286-L349), §5 (L353), §6 (L395), §10 (L676, L691, L720-L734), §15 (L1035), §16 (L1085), §18 (L1268-L1291, L1325, L1333, L1342, L1354-L1366), §20 (L1412-L1552), §21 (L1556-L1584), §22 (L1592, L1620, L1646, L1671-L1673), §23 (L1682-L1692, L1708, L1736-L1748); CPD intro (L5-L31), §1 (L35-L55), §2 (L69-L91), §3 (L129), §4 (L155-L159), §5 (L187-L234), §6 (L242-L275), §7 (L281, L296); MKT §1 (L21-L35), §3 (L123-L129), §5 (L169-L188), §9 (L304, L337, L388-L432, L491-L493), §11 (L511-L592), §12 (L620-L624), §13 (L661), §17 (L741, L771, L776); PDE §1 (L13), §2 (L23-L45), §4 (L72-L97), §5 (L103-L111), §6 (L133), §7 (L139-L153); DIST §1 (L5, L9-L23), §2 (L27-L39), §2.1 (L53, L61); PCFG §1 (L13), §2 (L21), §7 (L193-L203); ADMIN §1 (L17), §1.1 (L21), §1.3 (L72), §3 (L95), §5.2 (L196), §8 (L245), §10 (L374); COV §2 (L63, L66), §3 (L77, L85), §5 (L137); CHECK (L35, L74-L78, L87-L88, L248-L259); CONF preamble (L7), §1 (L15, L42, L60, L74, L80), §5.2 (L187), §7 (L314-L320), §14-§15 (L533, L641); NVI §1 (L9-L13), §2 (L107), §3 (L138), §6 (L164); FPC (L9, L17, L82, L158); FUTURE-AI-DATA-CENTER-PLAN §3 (L46) |
 
 ## 1 Purpose and boundary
@@ -138,6 +138,8 @@ schemas/   rpc/ records/ formats/ openapi/ config/ telemetry/ errors/  workspace
 tests/     scenarios/ (package nv-stx-scenarios)  benchmarks/ (hardware benchmark definitions)
 fuzz/      Cargo.toml (nested workspace, pinned nightly for cargo-fuzz) (proposed here)
 evidence/  verification/  runs/  benchmarks/  advisories/ (committed evidence, §3.20) (proposed here)
+vendor/    rust/<upstream>-<short-rev>/ vendored third-party Rust source, never a member (§3.14, INV-WS-51);
+           nvidia/ captured NVIDIA docs and packages (WP-M0-09, Git LFS)
 ```
 
 Rationale for the additions [PROPOSED]:
@@ -639,7 +641,9 @@ inherits = "release"
 Every member manifest uses `version.workspace = true` (except SDK crates, §5), `edition.workspace = true`,
 `rust-version.workspace = true`, `[lints] workspace = true` and `[package.metadata.nv-stx]` [PROPOSED].
 `[patch]` sections, git dependencies and path dependencies outside the repository are forbidden in the root
-and nested workspaces [PROPOSED].
+and nested workspaces [PROPOSED]. A path dependency into `vendor/rust/` is third-party, not first-party, and is
+allowed only for a crate registered in `schemas/workspace/vendored.toml` (§3.14 "Vendored third-party source",
+INV-WS-51); the root `exclude` lists `vendor` so no vendored crate becomes a member [PROPOSED].
 
 ### 3.8 Crate metadata and seam tags
 
@@ -933,6 +937,38 @@ Supply-chain rules [PROPOSED unless tagged]:
   reference immutable versions or commits; moving branches are discovery references only [ARCH] (NVI §1 L13).
   `deny.toml` `unknown-git = "deny"` enforces this for Rust crates; the shim's vendor pins (SEAM-10) do for
   native code [PROPOSED].
+
+**Vendored third-party source** [PROPOSED; requested for SEAM-03 OD-MD-02 (a), the pinned `tikv/client-rust`
+commit; WP-M0-02 follow-up]. Git dependencies and `[patch]` are forbidden (§3.7), so an unreleased upstream commit is
+used by vendoring its source under `vendor/rust/<upstream>-<short-rev>/`, unmodified except for a patch series
+recorded in that tree's `.nv-stx/patches/`. Vendored crates are third-party code in the repository:
+
+- They are never workspace members (root `exclude = [..., "vendor"]`), so first-party lints, `cargo fmt` and tests
+  do not run on them, and `cargo xtask` does not treat them as first-party: no layer row, no
+  `[package.metadata.nv-stx]` or `SEAM_VERSION`, no `#![forbid(unsafe_code)]` demand, no banned-direct source scan,
+  no CT-WS-26 C/C++ location rule and no CT-WS-14 pin on a `rust-toolchain.toml` inside the tree (vendored crates
+  build with the workspace toolchain).
+- Each tree is registered in `schemas/workspace/vendored.toml` (unversioned append-only registry, §3.18 case (c)) with
+  its upstream URL, full commit SHA (the exact pin), upstream commit date, licence, tree digest (sha256 over sorted
+  `relpath\0sha256(file)\n` lines of every file except `.nv-stx/`), crate names, the first-party crates allowed to
+  depend on them directly, whether it has native code, the reason (OD or WP) and reviewed advisory dispositions.
+- `cargo xtask check-deps` checks (CT-WS-46): the digest matches (no unrecorded edit); every vendored package in the
+  graph is registered; only registered consumers depend on it; the upstream commit date is recorded as `YYYY-MM-DD`
+  (provenance only: no minimum age applies, operator decision, 1 November 2026 (D30)); a tree with a build script or C/C++/assembly source says `native = true`; and
+  no vendored crate is affected by a RustSec advisory without a recorded disposition.
+- cargo-deny still covers what it can see: the vendored crates' crates.io dependencies (classified in
+  `dependency-policy.toml` like any other, INV-WS-38), licences, sources and `bans`, whose `wrappers` confine path
+  crates too (qualified 1 November 2026, cargo-deny 0.20.2: a second consumer of a wrapped path crate is
+  `error[banned]`). cargo-deny does **not** check advisories of path packages (same qualification: a path crate with
+  the name and version of an affected crates.io release reports `advisories ok`), so `check-deps` matches each
+  vendored crate's name and version against the advisory database cargo-deny fetched (`$CARGO_HOME/advisory-dbs/`,
+  or `NV_STX_ADVISORY_DB`); with a vendored crate and no database it fails closed. CI runs `cargo deny fetch` before
+  `check-deps` once a vendored tree exists, so both use the same database.
+- `xtask dist` labels vendored crates `vendored` in the dependency closure, gives their SBOM component the upstream
+  repository and commit (`externalReferences` `vcs`) and the tree digest, and lists them in the unsafe/FFI inventory
+  (`third_party_vendored`; native trees also under `third_party_native`, INV-WS-44).
+- The consumer's own rules still apply: a vendored `tikv-client` is still CP-019 only (INV-WS-13, `deny.toml`
+  wrappers), and "pinned exactly" means the registered commit SHA and tree digest.
 
 ### 3.15 Toolchain, target and platforms
 
@@ -1424,6 +1460,7 @@ All commands are [PROPOSED]; they implement the invariants of §4.
 | INV-WS-48 | A run record and a run plan have one purpose: a `ct` run names at least one CT and nothing it qualifies; a `qualification` run names no CT and at least one `WP-`/`M0-F`/`OD-`/`EX-` reference; a qualification record never satisfies a CT at any level and never enters a statistic | [PROPOSED; SEAM-01 0.6]; product evidence only from the run that proves it [ARCH] (MVP §18 L1289) |
 | INV-WS-49 | A run-plan artifact that names an `xtask dist` build record is bound to it: the runner refuses the plan, before any card command, unless the binary's SHA-256, the artifact name, the `aarch64-unknown-linux-gnu` target, the `release` profile and the source revision all match; a plan with no build records keeps the interim provenance block for either purpose until OD-WS-21 is decided | [PROPOSED; SEAM-01 0.6]; every card artifact carries Rust source/build provenance [ARCH] (MVP §18 L1362) |
 | INV-WS-50 | Test tooling built with `xtask dist --example` carries `artifact_kind = "example"`, passes the same gates and ELF checks as an artifact, is never packaged by SEAM-19, has no `[artifacts]` row and is never compared with a `bin` record | [PROPOSED; SEAM-01 0.6] |
+| INV-WS-51 | Vendored third-party Rust source lives only under `vendor/rust/`, is never a workspace member or first-party crate, and is registered in `schemas/workspace/vendored.toml` with an exact pin (upstream commit SHA and tree digest) that matches the committed tree; only its registered consumers depend on it; its native code is declared; and it carries no RustSec advisory without a recorded disposition (checked by `check-deps`, since cargo-deny does not check advisories of path packages). No minimum age applies to the upstream commit (operator decision, 1 November 2026 (D30)); its date is recorded as provenance | [ARCH] immutable pins and advisory checks for every dependency (MVP §10 L724; NVI §1 L13; MKT §13 L661), [PROPOSED] mechanism (§3.14; SEAM-01 0.8) |
 ## 5 Versioning and compatibility
 
 | Item | Rule | Tag |
@@ -1563,6 +1600,7 @@ show for SEAM-01.
 | CT-WS-43 | INV-WS-49 build-record binding | unit | A plan whose build record's `binary.sha256`, `artifact`, `target`, `profile` or `source.revision` differs is refused with no card command; a matching record runs to `Pass` and the record lists the build record in `raw_results` (positive control); a CT plan and a qualification plan with interim provenance and no build record are both accepted (PRESERVE until OD-WS-21) | M0 |
 | CT-WS-44 | INV-WS-50 `dist --example` | unit, plus a builder run | `--example` with `--bin` is refused; an example builds from `target/<t>/<profile>/examples/<name>` and its record says `artifact_kind = "example"`; `dist-compare` of a `bin` and an `example` record reports a finding; the build-record schema accepts a record without `artifact_kind` and each enum value and rejects others; `xtask dist -p nv-stx-testkit --example card-guard --target aarch64-unknown-linux-gnu` on the native aarch64 builder (or the x86 cross builder) produces a record `evidence validate` accepts. A workstation build is not that half: its GLIBC (2.39 on the development workstation) exceeds the 2.35 floor, so `dist` refuses the record there and the half is NoData until the builder record lands, which it must before the first card plan binds an example build record (the binding fails closed meanwhile) | M0 |
 | CT-WS-45 | `benchmark.v1` validation | unit, golden-fixture | A benchmark with a missing run plan, a run with another purpose or other CT IDs, a `multi-card` level over a one-card topology, or an `achieved` threshold without a run record is rejected; the committed `tests/benchmarks/m0/cg-qual/benchmark.toml` is accepted (positive control); an unknown `schema` is rejected (CT-WS-40). Since 0.7: an `id` outside `[A-Za-z0-9._-]+`, `repetitions = 0`, a run over the `max_duration_s` cap, an unregistered or missing required limitation, a `ct` benchmark without `seed`, `repetitions`, `max_duration_s` or `bom`, and a `bom` whose file is outside `evidence/bom/` or whose bytes differ by one byte from `bom.sha256` are each rejected, while the matching file passes; and for INV-WS-39 a committed file over 1 MiB under `evidence/` outside an `lfs/` directory is rejected while the same file under `lfs/` is accepted | M0 |
+| CT-WS-46 | `check-deps` enforces INV-WS-51 on vendored trees | unit (static) | Against a toy tree under `vendor/rust/` consumed by one provider: an edited vendored byte (digest mismatch), an unregistered vendored crate, a non-registered consumer, a `commit-date` that is not `YYYY-MM-DD`, a build script with `native = false`, and an affected RustSec advisory without a disposition are each rejected; the registered tree with its consumer, a patched version, a recorded disposition and a note under `.nv-stx/` pass; with a vendored crate and no advisory database the check fails closed; a `rust-toolchain.toml` inside the tree is not compared with the workspace pin; first-party crates outside `vendor/rust/` are still checked as first-party | M0 |
 ## 11 Related seams
 
 | Seam | Relationship | Shared types and rules |
@@ -1674,6 +1712,7 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | Trusted context; reject unknown required profiles; versioned formats from the first object | MVP §4 L333, L339 |
 | Pin CP-019 Rust client, TiKV, PD in M0 | MVP §6 L395 |
 | `aws-lc-rs` default provider, `rustls` TLS, ML-KEM/ML-DSA qualification, zeroisation, SBOM, advisory checks | MVP §10 L720-L724 |
+| Vendored third-party source pinned by immutable commit with SBOM and advisory checks (INV-WS-51) | MVP §10 L724; NVI §1 L13 |
 | `cryptoki` ≥ 0.12.1 (RUSTSEC-2026-0286) | MVP §10 L734; CHECK L248 |
 | Greenfield; versioned verification manifest; consumers re-run | MVP §18 L1270 |
 | Hardened checks: consumers, harness health before and after, NO DATA, paired positives | MVP §18 L1272-L1291 |
@@ -1818,3 +1857,4 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 0.5 | 1 November 2026 | Merge-safe registry (super-tick order of 1 November 2026; adversary panel wf_c02e741a-da5: build trains 1 and 2 dropped 8 of 9 contract PRs on `PLANS/architecture/seams/README.md`, because every seam change edited its version header, section 3 cells, section 9 counts and changelog end). New INV-WS-47: the registry README and the open-decision schedule carry no per-seam version or open-decision count, and a seam change records itself only in its own document's Changelog. New CT-WS-41: the `check-seams` guard (deny/preserve) and a merge-order test (two seam changes on SEAM-01/SEAM-02 and on SEAM-07/SEAM-08 merge cleanly in both orders; the old shared edits conflict). New `cargo xtask seam-status` generates the versions and counts (its totals equal the removed README table and the router skill's Python recount: 622, 550 open, 71 closed in draft, 1 retired, 432 open by M0, 118 later, after nv-stx6's stack closed OD-EXT-08 in draft). `seam-catalogue.toml` needs no change: each seam's version line sits in its own block and two seams' edits are never adjacent (measured by CT-WS-41). Edited: §3.21 `check-seams` and `seam-status` rows, §4 INV-WS-47, §10 CT-WS-41, §13 version and OD rows. No OD change |
 | 0.6 | 1 November 2026 | WP-M0-03 follow-up (lane nv-stx2; after 0.5, #115, which took INV-WS-47 and CT-WS-41). (1) Run purpose: the run record and run plan gain `purpose` (`ct` default, `qualification`) and `qualifies`; a qualification run names no CT and never satisfies one or enters a statistic (INV-WS-48, CT-WS-42); this retires the placeholder use of `CT-WS-15` (a live CT) in the first card windows' plans. (2) Build-record binding: a run-plan artifact may name its `xtask dist` build record, which the runner checks before any card command; a plan without build records keeps the interim provenance block (status `interim-pre-0.5`) for either purpose, and OD-WS-21 (opened) decides when `ct` plans must bind every artifact and what records third-party artifacts (INV-WS-49, CT-WS-43). (3) `xtask dist --example` builds test tooling through the artifact pipeline, recorded with the new build-record field `artifact_kind = "example"`; §3.6 states that test tooling is not an artifact (INV-WS-50, CT-WS-44). (4) `benchmark.v1`: `tests/benchmarks/<profile>/benchmark.toml`, `schemas/evidence/benchmark.v1.schema.json`, validated by `evidence validate` (CT-WS-45). §3.6, §3.16, §3.20, §3.21, §4, §5, §10, §12 and §13 updated; all additions are optional fields with pre-0.6 defaults (§5). §12 opens OD-WS-21. No [ARCH] statement changed |
 | 0.7 | 1 November 2026 | WP-M0-03 task 4 (lane nv-stx2; owner input from nv-stx). (1) `benchmark.v1` methodology fields, additive: `seed`, `warmup_runs`, `repetitions`, `max_duration_s` (the cap over every run's `guard.max_duration_s`), `required_dev_limitations` (every run carries them) and `bom = { path, sha256 }` bound to the SHA-256 of a committed `evidence/bom/**/bom.json.raw` computed from the file; a `ct` benchmark must name `seed`, `repetitions`, `max_duration_s` and `bom` (a tightening for `ct` benchmarks; none was committed, and qualification definitions such as `cg-qual` stay valid). (2) Doc correction of 0.6: the §3.20 `thresholds` row now states the shipped form `{ metric, bound, state, record }` (0.6 said `{ metric, value, unit, state }`) plus an optional `unit`, and the stated `id` charset is enforced. (3) OD-WS-10 closed in draft as (c), with the evidence in its §12 row; `evidence validate` refuses a committed file over 1 MiB under `evidence/` outside `lfs/` (INV-WS-39); the `publish.rs` sites are retagged to INV-WS-39. CT-WS-45 extended; §3.20 and §12 edited. No ID added, no [ARCH] statement changed |
+| 0.8 | 1 November 2026 | Vendored third-party Rust source (lane nv-stx; requested by the XO for SEAM-03 OD-MD-02 (a), the pinned `tikv/client-rust`; rebased onto 0.7, #133). §3.1 adds `vendor/rust/<upstream>-<short-rev>/`, never a workspace member (root `exclude` gains `vendor`); §3.7 allows a path dependency into `vendor/rust/` only for a crate registered in the new `schemas/workspace/vendored.toml`; §3.14 "Vendored third-party source" defines the registry (upstream URL, full commit SHA, commit date as provenance, licence, tree digest, crates, consumers, `native`, reason, advisory dispositions) and what `check-deps` checks instead of the first-party layer, metadata, `forbid(unsafe_code)` and lint checks: the digest, registered crates, registered consumers only, declared native code, and RustSec advisories against the advisory database cargo-deny fetched, because cargo-deny does not check advisories of path packages (qualified 1 November 2026, cargo-deny 0.20.2). New INV-WS-51 and CT-WS-46 (first drafted as INV-WS-47 and CT-WS-41, renumbered because 0.5 and 0.6 took those IDs). The draft's 14-day minimum age for the upstream commit is dropped under operator decision, 1 November 2026 (D30): `commit-date` is provenance only. `dist` labels vendored crates in the closure and the SBOM. The registry is empty: no tree is vendored yet. No [ARCH] statement changed |

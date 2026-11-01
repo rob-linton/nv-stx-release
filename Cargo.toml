@@ -38,7 +38,8 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask",
   "tests/scenarios",
 ]
-exclude = ["plugins", "fuzz"]          # nested workspaces (OD-WS-05 default (a); cargo-fuzz needs nightly)
+exclude = ["plugins", "fuzz", "vendor"] # nested workspaces (OD-WS-05 default (a); cargo-fuzz needs nightly) and vendored
+                                        # third-party source, which is never a member (SEAM-01 INV-WS-51)
 
 [workspace.package]
 version      = "0.1.0"                 # internal crates share one version; SDK crates override (SEAM-01 §5)

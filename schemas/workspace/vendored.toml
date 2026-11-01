@@ -1,0 +1,26 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.8
+#
+# Vendored third-party Rust source (SEAM-01 §3.1, §3.14; INV-WS-51; CT-WS-46). Each [[tree]] is one upstream tree
+# under vendor/rust/<upstream-name>-<short-rev>/, unmodified except for a recorded patch series in its
+# .nv-stx/patches/ directory. Vendored crates are third-party: never workspace members (root `exclude`), outside the
+# first-party layer, metadata and forbid(unsafe) checks; `cargo xtask check-deps` checks this registry instead:
+#   path        repository-relative tree directory (under vendor/rust/)
+#   upstream    https URL of the upstream repository
+#   commit      full 40-character upstream commit SHA (the exact pin)
+#   commit-date upstream commit date YYYY-MM-DD (UTC); provenance only, no minimum age (D30, SEAM-01 0.4)
+#   license     SPDX expression
+#   tree-sha256 sha256 over sorted "relpath\0sha256(file)\n" lines of every file in the tree except .nv-stx/
+#               (`cargo xtask check-deps` prints the current digest when it differs)
+#   crates      package names in the tree the workspace may resolve
+#   consumers   first-party crates allowed to depend on them directly (their own rules still apply, e.g.
+#               tikv-client only in CP-019, INV-WS-13; deny.toml `wrappers` also confine path crates)
+#   native      true when the tree has a build script or C/C++/assembly source (INV-WS-44; listed in the inventory)
+#   reason      OD or WP that decided the vendoring
+#   patches     patch file names under .nv-stx/patches/, applied in order (optional)
+#   advisory-dispositions  [{ id = "RUSTSEC-...", reason = "..." }] reviewed exceptions (optional); cargo-deny does
+#               not check advisories of path packages, so check-deps matches each vendored crate's name and version
+#               against the advisory database cargo-deny fetched
+# Unversioned append-only registry (SEAM-01 §3.18 case (c)); a new tree is reviewed with the PR that vendors it.
+
+tree = []

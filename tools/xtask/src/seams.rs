@@ -658,10 +658,14 @@ pub fn compare_bootstrap_fuzz_pin(fuzz_toolchain: &str, bootstrap: &str, f: &mut
 }
 
 /// Every stable `rust-toolchain.toml` carries the root pin; the workspaces' `rust-version` matches it (CT-WS-14).
+/// Upstream toolchain files inside vendored trees (`vendor/rust/`) are not workspace pins and are skipped: vendored
+/// crates build with the workspace toolchain (INV-WS-51).
 pub fn check_pins(root: &Path, f: &mut Findings) -> Result<()> {
+    let vendor = root.join(crate::workspace::VENDOR_RUST);
     let files: Vec<(String, String)> = walk(root)
         .into_iter()
         .filter(|p| p.file_name().is_some_and(|n| n == "rust-toolchain.toml"))
+        .filter(|p| !p.starts_with(&vendor))
         .map(|p| Ok((rel(root, &p), read(&p)?)))
         .collect::<Result<_>>()?;
     let fuzz_pin = root.join("fuzz/rust-toolchain.toml");
