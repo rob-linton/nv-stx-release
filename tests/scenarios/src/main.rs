@@ -744,12 +744,16 @@ fn run_and_report(plan: &RunPlan, t: &mut dyn Transport, args: &[String]) -> Exi
 mod tests {
     use super::*;
 
-    /// SEAM-19 INV-DEP-60: the committed EC2 mapping parses and is empty until phase 0 qualifies a model, so no host
-    /// device is eligible today; a malformed mapping is an error, never an empty list taken as fine.
+    /// SEAM-19 INV-DEP-60: the committed EC2 mapping parses to the model string EC2 phase 0 read on i4i.2xlarge and
+    /// i8g.2xlarge (evidence/runs/d35-ec2-phase0-0a-20261101/); a malformed mapping is an error, never an empty list
+    /// taken as fine.
     #[test]
     fn ec2_mapping_parses_and_fails_closed() {
         let committed = std::fs::read_to_string(mapping_path()).unwrap();
-        assert_eq!(instance_store_models(&committed), Ok(Vec::new()));
+        assert_eq!(
+            instance_store_models(&committed),
+            Ok(vec!["Amazon EC2 NVMe Instance Storage".to_owned()])
+        );
         assert_eq!(
             instance_store_models("instance_store_model_strings = [\"A\", \"B\"]"),
             Ok(vec!["A".to_owned(), "B".to_owned()])
@@ -1042,6 +1046,38 @@ mod tests {
             }
         }
         assert!(card >= 1 && generic >= 2, "card {card}, generic {generic}");
+    }
+
+    /// The committed mapping applied to the raw sysfs values the beds reported (40 bytes, space-padded): PRESERVE, the
+    /// instance-store namespace is instance store; DENY, the EBS root stays EBS even with EBS listed, and a model the
+    /// mapping does not name is unknown.
+    #[test]
+    fn ec2_mapping_classifies_the_phase0_model_strings() {
+        use nv_stx_testkit::guard::{DeviceClass, classify_nvme_model};
+        let models =
+            instance_store_models(&std::fs::read_to_string(mapping_path()).unwrap()).unwrap();
+        let raw_is = "Amazon EC2 NVMe Instance Storage        ";
+        let raw_ebs = "Amazon Elastic Block Store              ";
+        assert_eq!((raw_is.len(), raw_ebs.len()), (40, 40));
+        assert_eq!(
+            classify_nvme_model(Some(raw_is), &models),
+            DeviceClass::InstanceStore
+        );
+        assert_eq!(
+            classify_nvme_model(Some(raw_ebs), &models),
+            DeviceClass::Ebs
+        );
+        let mut with_ebs = models.clone();
+        with_ebs.push("Amazon Elastic Block Store".to_owned());
+        assert_eq!(
+            classify_nvme_model(Some(raw_ebs), &with_ebs),
+            DeviceClass::Ebs
+        );
+        assert_eq!(
+            classify_nvme_model(Some("Some Other NVMe"), &models),
+            DeviceClass::Unknown
+        );
+        assert_eq!(classify_nvme_model(None, &models), DeviceClass::Unknown);
     }
 
     #[test]

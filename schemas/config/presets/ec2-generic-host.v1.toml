@@ -7,7 +7,11 @@ x-nv-stx-seam-version = "0.17"
 # the EBS model ("Amazon Elastic Block Store") is refused even if it is listed. The runner fills the guard's list
 # from this file only; a run plan never authors it.
 #
-# Empty means no device is eligible, so every host-profile run fails closed until EC2 phase 0 captures the
-# instance-store model strings (`nvme id-ctrl`) on each qualified instance type and commits them as evidence. Each
-# entry added here cites that evidence.
-instance_store_model_strings = []
+# Empty means no device is eligible. Each entry cites the EC2 phase 0 evidence that read it on a qualified instance
+# type, through `/sys/block/<ns>/device/model` (`host-facts facts`); the guard compares trimmed values, and the raw
+# value is space-padded.
+#
+# - "Amazon EC2 NVMe Instance Storage": read on i4i.2xlarge (x86_64) and i8g.2xlarge (arm64), 1 November 2026, as
+#   the 1,875 GB instance-store namespace on both (raw value 40 bytes). The EBS root on both read "Amazon Elastic
+#   Block Store". Evidence: evidence/runs/d35-ec2-phase0-0a-20261101/ ({x86_64,arm64}-host-facts.json.raw).
+instance_store_model_strings = ["Amazon EC2 NVMe Instance Storage"]
