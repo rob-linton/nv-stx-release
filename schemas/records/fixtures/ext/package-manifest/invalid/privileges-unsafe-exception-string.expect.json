@@ -1,0 +1,5 @@
+{
+  "target": "privileges",
+  "instance_path": "/unsafe_exception",
+  "keyword": "type"
+}

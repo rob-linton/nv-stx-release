@@ -1,0 +1,5 @@
+{
+  "target": "extension",
+  "instance_path": "/hosting/modes",
+  "keyword": "uniqueItems"
+}

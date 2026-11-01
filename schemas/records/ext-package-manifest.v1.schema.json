@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/records/ext-package-manifest.v1.schema.json",
+  "title": "nv-stx package manifest v1, the `extension` object and the core `privileges` field (SEAM-16 §3.4.2)",
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "0.9",
+  "description": "Root: the `extension` object (`ExtensionManifest`) of a SEAM-19 `manifest.json` whose artifact_kind is plugin or provider. `$defs/privileges` is the schema of the core `privileges` field. SEAM-19 step 3 validates both (SEAM-16 §3.6 V3). Shape only: every rule relating two fields (class and product_service_kind, class and hosting, hooks against the hook catalogue, failure_modes against the hook classes, bundles against hooks, privileges against its projection) is a V10 consistency check at step 8, and the plain-text rules for author text are V12. Uses only the keywords of the reference validator in tools/fixture-ref/nvx.py. Every array field is required and may be empty, so a manifest has one canonical form. Unknown fields are rejected; new optional data travels in `extensions` (INV-EXT-75).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["extension_version", "required_features", "class", "hosting", "native_dependencies", "hooks", "bundles",
+               "provides", "capabilities", "egress", "callbacks", "output_schemas", "properties", "processing_profiles",
+               "state_schemas", "failure_modes", "errors", "compatible_profiles", "unsafe_inventory"],
+  "properties": {
+    "extension_version": {"const": 1},
+    "required_features": {"type": "array", "maxItems": 64, "uniqueItems": true,
+                          "items": {"type": "string", "pattern": "^[a-z0-9.-]{1,64}$"},
+                          "description": "v1 defines no feature: any entry is unknown and rejected at step 3 (DEP_MANIFEST_UNKNOWN_REQUIRED)"},
+    "class": {"$ref": "#/$defs/extension_class"},
+    "product_service_kind": {"enum": ["general", "authentication-provider", "integration-adapter", "management-handler"],
+                             "description": "present exactly for class product-service (V10)"},
+    "hosting": {
+      "type": "object", "additionalProperties": false, "required": ["modes", "entry"],
+      "properties": {
+        "modes": {"type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true,
+                  "items": {"enum": ["static-linked", "c-abi-module", "provider-process", "sandboxed-worker", "remote-worker"]}},
+        "service": {"enum": ["lb", "storage", "kms"],
+                    "description": "present exactly when modes lists static-linked or c-abi-module (V10)"},
+        "entry": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+                  "description": "a core entrypoints[] name, or the exported C symbol of a c-abi-module"}
+      }
+    },
+    "native_dependencies": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/native_dependency"}},
+    "hooks": {"type": "array", "maxItems": 26, "items": {"$ref": "#/$defs/hook_declaration"}},
+    "bundles": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/bundle"}},
+    "provides": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/provided_contract"}},
+    "capabilities": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/capability_request"}},
+    "egress": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/egress_request"}},
+    "callbacks": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/callback"}},
+    "output_schemas": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/schema_ref"}},
+    "worker_resources": {
+      "type": "object", "additionalProperties": false, "required": ["pids", "fds", "scratch_bytes", "output_ratio"],
+      "description": "present exactly for class bucket-plugin (V10); output_ratio in permille (output bytes per 1000 input bytes)",
+      "properties": {
+        "pids": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "fds": {"type": "integer", "minimum": 1, "maximum": 1048576},
+        "scratch_bytes": {"$ref": "#/$defs/u53"},
+        "output_ratio": {"type": "integer", "minimum": 0, "maximum": 1000000}
+      }
+    },
+    "properties": {
+      "type": "object", "additionalProperties": false, "required": ["deterministic", "range_independent", "streaming"],
+      "properties": {
+        "deterministic": {"type": "boolean"},
+        "range_independent": {"type": "boolean"},
+        "streaming": {"type": "boolean"}
+      }
+    },
+    "processing_profiles": {"type": "array", "maxItems": 5, "uniqueItems": true,
+                            "items": {"enum": ["metadata-only", "streaming", "brokered-native", "native-mapped", "remote"]}},
+    "state_schemas": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/state_schema_id"}},
+    "failure_modes": {"type": "array", "maxItems": 26, "items": {"$ref": "#/$defs/failure_mode"}},
+    "errors": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/error_decl"}},
+    "compatible_profiles": {
+      "type": "object", "additionalProperties": false, "required": ["security", "transport"],
+      "properties": {
+        "security": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/profile_ref"}},
+        "transport": {"type": "array", "maxItems": 32, "uniqueItems": true,
+                      "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
+                      "description": "SEAM-09 TransportProfileId"}
+      }
+    },
+    "unsafe_inventory": {
+      "type": "object", "additionalProperties": false, "required": ["forbid_unsafe", "unsafe_crates", "ffi"],
+      "properties": {
+        "forbid_unsafe": {"type": "boolean"},
+        "unsafe_crates": {"type": "array", "maxItems": 1024, "items": {
+          "type": "object", "additionalProperties": false, "required": ["name", "version"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+            "version": {"type": "string", "minLength": 1, "maxLength": 128}
+          }}},
+        "ffi": {"type": "array", "maxItems": 256, "items": {
+          "type": "object", "additionalProperties": false, "required": ["library", "reason"],
+          "properties": {
+            "library": {"type": "string", "pattern": "^[A-Za-z0-9_.+-]{1,128}$"},
+            "reason": {"type": "string", "maxLength": 256}
+          }}}
+      }
+    },
+    "integration": {"$ref": "#/$defs/schema_ref"},
+    "upgrade_guidance": {"type": "string", "maxLength": 4096,
+                         "description": "at most 4096 UTF-8 bytes of plain text, LF allowed (V12)"},
+    "extensions": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["critical", "value"],
+        "properties": {"critical": {"type": "boolean"}, "value": {}}
+      },
+      "description": "INV-EXT-75: an unknown critical entry is rejected (V3), an unknown non-critical entry ignored. v1 defines no entries."
+    }
+  },
+  "$defs": {
+    "extension_class": {"enum": ["bucket-plugin", "product-service", "data-path-provider"]},
+    "u53": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "maxLength": 255,
+             "pattern": "^(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+)(?:/(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+))*$",
+             "description": "the SEAM-19 §3.14 package path rule (same pattern as artifact-manifest.v1 $defs/path)"},
+    "schema_ref": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+      "description": "a package file listed in the core files[], with that entry's digest",
+      "properties": {"path": {"$ref": "#/$defs/path"}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "hook_name": {"enum": ["put.admit", "put.inspect", "multipart.initiated", "multipart.part-ready", "object.validate",
+                           "object.pre-publish", "object.committed", "get.admit", "get.prepare", "get.represent",
+                           "get.inspect", "get.completed", "object.metadata-changed", "object.acl-changed",
+                           "object.deleted", "object.retention-changed", "mutation.admit", "upload.aborted",
+                           "request.failed", "job.cancelled", "job.requested", "schedule.tick", "head.admit",
+                           "list.admit", "head.completed", "list.completed"],
+                  "description": "the subscribable hooks of SEAM-16 §3.9 (object.commit-check is core only)"},
+    "bundle_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+    "hook_declaration": {
+      "type": "object", "additionalProperties": false, "required": ["hook", "bundle", "required", "mode"],
+      "properties": {
+        "hook": {"$ref": "#/$defs/hook_name"},
+        "bundle": {"$ref": "#/$defs/bundle_id"},
+        "required": {"type": "boolean"},
+        "mode": {"enum": ["sync", "streaming", "async", "job", "best-effort"],
+                 "description": "a mode the hook catalogue offers for this hook (V10)"}
+      }
+    },
+    "bundle": {
+      "type": "object", "additionalProperties": false, "required": ["id", "required", "hooks", "valid_with"],
+      "properties": {
+        "id": {"$ref": "#/$defs/bundle_id"},
+        "required": {"type": "boolean"},
+        "hooks": {"type": "array", "minItems": 1, "maxItems": 26, "uniqueItems": true, "items": {"$ref": "#/$defs/hook_name"}},
+        "valid_with": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/bundle_id"}}
+      }
+    },
+    "provided_contract": {
+      "type": "object", "additionalProperties": false, "required": ["family", "versions", "descriptor"],
+      "properties": {
+        "family": {"type": "string", "pattern": "^nv-stx\\.[a-z0-9-]+(\\.[a-z0-9-]+)*\\.v[1-9][0-9]{0,3}$",
+                   "description": "a ContractFamilyId (SEAM-16 §3.19.2)"},
+        "versions": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": {
+          "type": "object", "additionalProperties": false, "required": ["major", "minor"],
+          "properties": {
+            "major": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "minor": {"type": "integer", "minimum": 0, "maximum": 65535}
+          }}},
+        "descriptor": {"$ref": "#/$defs/schema_ref"}
+      }
+    },
+    "capability_name": {"type": "string", "pattern": "^[a-z][a-z0-9.-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?$"},
+    "capability_request": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version", "reason"],
+      "properties": {
+        "name": {"$ref": "#/$defs/capability_name"},
+        "version": {"type": "string", "pattern": "^[1-9][0-9]{0,4}$"},
+        "reason": {"type": "string", "maxLength": 256, "description": "at most 256 UTF-8 bytes of plain text (V12)"}
+      }
+    },
+    "egress_profile": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"},
+    "egress_request": {
+      "type": "object", "additionalProperties": false, "required": ["destination_profile", "operations", "max_bytes_per_invocation"],
+      "properties": {
+        "destination_profile": {"$ref": "#/$defs/egress_profile"},
+        "operations": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                       "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}},
+        "max_bytes_per_invocation": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "callback": {
+      "type": "object", "additionalProperties": false, "required": ["name", "kind", "input_schema", "output_schema", "budget"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$"},
+        "kind": {"enum": ["validate", "options"]},
+        "input_schema": {"$ref": "#/$defs/schema_ref"},
+        "output_schema": {"$ref": "#/$defs/schema_ref"},
+        "budget": {
+          "type": "object", "additionalProperties": false, "required": ["cpu_ms", "wall_ms", "memory_bytes", "output_bytes"],
+          "description": "each capped by SEAM-17 §3.16.7 at verification and binding",
+          "properties": {
+            "cpu_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "wall_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "memory_bytes": {"$ref": "#/$defs/u53"},
+            "output_bytes": {"$ref": "#/$defs/u53"}
+          }
+        }
+      }
+    },
+    "native_dependency": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version", "sha256", "qualification_ref"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._+-]{0,63}$"},
+        "version": {"type": "string", "minLength": 1, "maxLength": 64},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "qualification_ref": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "state_schema_id": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "version": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "failure_policy": {"enum": ["deny", "queue", "skip-on-timeout", "retry-then-dead-letter", "best-effort"]},
+    "failure_mode": {
+      "type": "object", "additionalProperties": false, "required": ["hook", "on_timeout", "on_error", "on_crash"],
+      "description": "one per declared hook, each policy within the hook class's allowed set (V10)",
+      "properties": {
+        "hook": {"$ref": "#/$defs/hook_name"},
+        "on_timeout": {"$ref": "#/$defs/failure_policy"},
+        "on_error": {"$ref": "#/$defs/failure_policy"},
+        "on_crash": {"$ref": "#/$defs/failure_policy"}
+      }
+    },
+    "error_decl": {
+      "type": "object", "additionalProperties": false, "required": ["code", "kind", "retry", "message"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{1,63}$"},
+        "kind": {"enum": ["invalid_argument", "validation_failed", "limit_exceeded", "not_found", "state_conflict",
+                          "dependency_unavailable", "overloaded", "deadline_exceeded", "internal"]},
+        "retry": {"enum": ["no", "after_change", "backoff", "reselect", "refresh", "reconcile", "client_restart"]},
+        "message": {"type": "string", "maxLength": 256, "description": "plain text, at most 256 UTF-8 bytes (V12)"}
+      }
+    },
+    "profile_ref": {
+      "type": "object", "additionalProperties": false, "required": ["id", "version"],
+      "description": "SEAM-02 §3.12 ProfileRef",
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$"},
+        "version": {"type": "integer", "minimum": 0, "maximum": 65535}
+      }
+    },
+    "privileges": {
+      "type": "object", "additionalProperties": false,
+      "required": ["class", "capabilities", "egress_profiles", "native_operations", "unsafe_exception"],
+      "description": "The core `privileges` field: exactly the V10 projection of `extension` (SEAM-16 §3.4.2), lists in code-point order without duplicates (checked by V10)",
+      "properties": {
+        "class": {"$ref": "#/$defs/extension_class"},
+        "capabilities": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/capability_name"}},
+        "egress_profiles": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/egress_profile"}},
+        "native_operations": {"type": "array", "maxItems": 64, "uniqueItems": true,
+                              "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}},
+        "unsafe_exception": {"type": "boolean"}
+      }
+    }
+  }
+}

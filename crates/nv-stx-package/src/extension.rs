@@ -11,9 +11,15 @@
 //!   the SEAM-20 §3.24 plugin set, `retry` a SEAM-20 §3.10 class, `message` at most 256 bytes of plain text (no
 //!   control or format character) with no `{param}` placeholder.
 //!
+//! - The hook catalogue (SEAM-16 0.9 §3.9.1, [`HookCatalogue`]): each hook's declarable modes, their classes and each
+//!   class's failure policies, loaded from `schemas/records/ext-hook-catalogue.v1.json` for `pack` and V10.
+//!
 //! Not yet: V8, V9, V11 and V10's authority half, so step 8 still refuses every `plugin`/`provider` artifact after
-//! these pass (fail closed). The `extension` object stays a `serde_json` map until the typed `ExtensionManifest`
-//! exists.
+//! these pass (fail closed). Also not yet, though SEAM-16 0.9 states them: step-3 validation of `extension` and
+//! `privileges` against `schemas/records/ext-package-manifest.v1.schema.json`, V10's cross-field consistency rules
+//! (class × hosting, `hooks` against the catalogue, `failure_modes` against the class policies, bundles) and V12's
+//! plain-text rule for `capabilities[].reason` and `upgrade_guidance`. The `extension` object stays a `serde_json`
+//! map until the typed `ExtensionManifest` exists.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -380,6 +386,140 @@ pub fn check_error_declarations(
         out.push(d);
     }
     Ok(out)
+}
+
+/// The SEAM-16 hook catalogue (0.9 §3.9.1, `schemas/records/ext-hook-catalogue.v1.json`), as committed.
+pub const HOOK_CATALOGUE_V1_JSON: &str =
+    include_str!("../../../schemas/records/ext-hook-catalogue.v1.json");
+
+/// A hook's declarable mode (`HookDeclaration.mode`, SEAM-16 0.9 §3.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookMode {
+    Sync,
+    Streaming,
+    Async,
+    Job,
+    BestEffort,
+}
+
+/// The class of a (hook, mode) pair, which fixes its failure policies (SEAM-16 0.9 §3.9.1, §3.10.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookClass {
+    Gate,
+    Quarantine,
+    Async,
+    BestEffort,
+}
+
+/// `FailurePolicy` (SEAM-16 §3.10.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailurePolicy {
+    Deny,
+    Queue,
+    SkipOnTimeout,
+    RetryThenDeadLetter,
+    BestEffort,
+}
+
+/// What a hook may touch of object bytes (SEAM-16 §3.9 "Byte access").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ByteAccess {
+    None,
+    Windows,
+    PartWindows,
+    FullCandidate,
+    SourceRead,
+    PerCapability,
+}
+
+/// The default and allowed policies for one kind of declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySet {
+    pub default: FailurePolicy,
+    pub allowed: Vec<FailurePolicy>,
+}
+
+/// A class's policies for required and optional declarations. `required` is `None` for a class that refuses a
+/// required declaration (`best-effort`: only optional observation may be lossy, SEAM-16 0.9 §3.10.4).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassPolicies {
+    #[serde(default)]
+    pub required: Option<PolicySet>,
+    pub optional: PolicySet,
+}
+
+/// One declarable mode of a hook and its class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeClass {
+    pub mode: HookMode,
+    pub class: HookClass,
+}
+
+/// One catalogue hook (SEAM-16 §3.9 code and name).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogueHook {
+    pub code: u16,
+    pub name: String,
+    pub subscribable: bool,
+    pub byte_access: ByteAccess,
+    pub modes: Vec<ModeClass>,
+}
+
+/// The machine-readable hook catalogue `nv-stx-plugin pack` and V10 read (SEAM-16 0.9 §3.9.1). Every enum is closed
+/// and every object `deny_unknown_fields`, so a catalogue this code does not understand fails to load.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookCatalogue {
+    #[serde(rename = "x-nv-stx-seam")]
+    pub seam: String,
+    #[serde(rename = "x-nv-stx-seam-version")]
+    pub seam_version: String,
+    pub schema: String,
+    pub description: String,
+    pub classes: std::collections::BTreeMap<HookClass, ClassPolicies>,
+    pub hooks: Vec<CatalogueHook>,
+}
+
+/// The catalogue's `schema` tag.
+pub const HOOK_CATALOGUE_SCHEMA: &str = "nv-stx.ext.hook-catalogue.v1";
+
+impl HookCatalogue {
+    /// The committed catalogue ([`HOOK_CATALOGUE_V1_JSON`]); an unknown `schema` tag is an error.
+    pub fn v1() -> Result<Self, String> {
+        let c: Self = serde_json::from_str(HOOK_CATALOGUE_V1_JSON).map_err(|e| e.to_string())?;
+        if c.schema != HOOK_CATALOGUE_SCHEMA {
+            return Err(format!("unknown hook catalogue schema {}", c.schema));
+        }
+        Ok(c)
+    }
+
+    /// The hook named `name`, if the catalogue lists it.
+    pub fn hook(&self, name: &str) -> Option<&CatalogueHook> {
+        self.hooks.iter().find(|h| h.name == name)
+    }
+
+    /// The failure policies a declaration of `hook` in `mode` may choose, given its `required` flag. `None` when the
+    /// hook is unknown or not subscribable, the mode is not offered for it, or the class refuses a required
+    /// declaration: every such declaration is refused (SEAM-16 0.9 §3.6 V10), never given a default.
+    pub fn policies(&self, hook: &str, mode: HookMode, required: bool) -> Option<&PolicySet> {
+        let h = self.hook(hook).filter(|h| h.subscribable)?;
+        let class = h.modes.iter().find(|m| m.mode == mode)?.class;
+        let p = self.classes.get(&class)?;
+        // SEAM-16 INV-EXT-18: a required gate never fails open, so a class without a required set refuses it
+        if required {
+            p.required.as_ref()
+        } else {
+            Some(&p.optional)
+        }
+    }
 }
 
 #[cfg(test)]
