@@ -725,7 +725,7 @@ pub struct SegmentPlan { /* range, call and registration bounds */ }
 impl SegmentPlan {
     pub fn range(&self) -> ByteRange;
     pub fn call_count(&self) -> u64;
-    pub fn calls(&self) -> impl Iterator<Item = ServerCall>;
+    pub fn calls(&self) -> Calls;              // Iterator<Item = ServerCall>, lazy
 }
 /// One cuObject server library call: an object range and its scatter/gather entries, each ≤ `window`.
 #[derive(Clone, Copy)]
@@ -733,7 +733,7 @@ pub struct ServerCall { /* range, entry bound */ }
 impl ServerCall {
     pub fn range(&self) -> ByteRange;
     pub fn entry_count(&self) -> u64;
-    pub fn entries(&self) -> impl Iterator<Item = ByteRange>;
+    pub fn entries(&self) -> Entries;          // Iterator<Item = ByteRange>, lazy
 }
 ```
 
