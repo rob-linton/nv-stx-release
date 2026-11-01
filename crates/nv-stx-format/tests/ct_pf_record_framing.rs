@@ -342,6 +342,34 @@ fn read_record(buf: &[u8]) -> Result<Vec<u8>, nv_stx_format::FormatError> {
     Ok(payload.to_vec())
 }
 
+/// SEAM-04 0.3 §3.7 (lane nv-stx's review on #113), both halves at the record level: a seal index is decoded only from
+/// a complete kind-5 record, so a wrong magic or an `entry_count` that disagrees with the length inside a CRC-valid
+/// record is `PF_FORMAT_UNSUPPORTED` (reported, never truncated), while the same record torn fails its framing first
+/// (`PF_CHECKSUM_MISMATCH`) and never reaches the decoder. The valid record decodes to its two entries.
+#[test]
+fn seal_index_rule_breaks_in_a_verified_record_are_unsupported() {
+    let sha256 = |b: &[u8]| -> [u8; 32] {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    let fx = load("seal-index-record/v1");
+    assert_eq!(fx.len(), 5, "fixture set changed or missing");
+    let mut seen = 0;
+    for f in &fx {
+        let r = read_record(&f.bytes).and_then(|p| {
+            nv_stx_format::segment::decode_seal_index(&p, &sha256).map(|ix| ix.entries.len())
+        });
+        match meta(f, "expect") {
+            "ok" => assert_eq!(r.unwrap(), 2, "{}", f.name),
+            code => assert_eq!(r.err().map(|e| e.code()), Some(code), "{}", f.name),
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 5);
+}
+
 #[test]
 fn ct_pf_12_torn_and_corrupt_records_are_never_complete() {
     let p = valid_prefix();

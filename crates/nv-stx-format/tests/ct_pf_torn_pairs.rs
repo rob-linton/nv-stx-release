@@ -83,6 +83,7 @@ fn every_torn_tail_fixture_pairs_a_crc_valid_rule_break() {
         ("record-trailer", 0),
         ("seal-block", 8),
         ("seal-index", 4),
+        ("seal-index-record", 2),
         ("segment-header", 12),
     ]
     .into_iter()

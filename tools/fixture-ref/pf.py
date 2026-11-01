@@ -2,7 +2,7 @@
 # SEAM-04 §3.8/§3.9 tables, CRC32C computed here, never by the Rust codec under test.
 # Regenerate: python3 -I tools/fixture-ref/pf.py schemas/formats/fixtures/pf
 # A fixture rewritten together with its codec is rejected unless the seam document version changes too (F24).
-import sys, os, struct
+import sys, os, struct, hashlib
 def crc32c(data):
     c = 0xFFFFFFFF
     for b in data:
@@ -28,20 +28,23 @@ def tlv(t, flags, value, name):
 def profile(trust=1):
     v = bytes([0x55]*16) + struct.pack("<QHHIQ", 1, trust, 0, 0, 9)
     return tlv(0x0001, 0x0003, v, "PROFILE_CONTEXT (critical, in AAD)")
+KIND_NAMES = {1: "data chunk", 2: "manifest page", 5: "segment seal index"}
 def prefix(req=0, comp=0x0101, enc=0x0201, extra_tlvs=(), trust=1, corrupt=False, r158=0, r188=0,
-           stored=len(PAYLOAD), cbs=4096, rid=bytes([0x66]*16), pc=None, kind=1):
+           stored=None, cbs=4096, rid=bytes([0x66]*16), pc=None, kind=1, payload=PAYLOAD):
+    stored = len(payload) if stored is None else stored
     tl = (profile(trust) if pc is None else list(pc)) + list(extra_tlvs)
     total = 192 + sum(len(b) for b, _ in tl)
     fixed = [(b"NVSTXREC", "magic"), (struct.pack("<HHI", 1, 192, total), f"header_format_version 1, fixed_header_len 192, total_header_len {total}"),
              (struct.pack("<II", req, 0), f"required_features 0x{req:08X}, optional_features 0"),
-             (struct.pack("<HHHH", kind, 1, 0x0301, 1), f"record_kind {kind} {'data chunk' if kind == 1 else 'manifest page'}, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked"),
+             (struct.pack("<HHHH", kind, 1, 0x0301, 1), f"record_kind {kind} {KIND_NAMES[kind]}, representation_version 1, chunking_code 0x0301 raw-framing, checksum_code 1 crc32c-blocked"),
              (bytes([0x11]*16), "tenant_id"), (bytes([0x22]*16), "namespace_id"), (bytes([0x44]*16), "security_domain_id"),
              (rid, "record_id"), (bytes([0x77]*16), "allocation_id"),
-             (struct.pack("<QQQQ", 3, 4, len(PAYLOAD), stored), f"allocation_generation 3, segment_generation 4, logical_length 8, stored_length {stored}"),
+             (struct.pack("<QQQQ", 3, 4, len(payload), stored), f"allocation_generation 3, segment_generation 4, logical_length {len(payload)}, stored_length {stored}"),
              (struct.pack("<HHHH", comp, 1, enc, 1), f"compression_code 0x{comp:04X} v1, encryption_code 0x{enc:04X} v1"),
              (struct.pack("<IHH", cbs, 1, r158), f"check_block_size {cbs}, chunking_version 1, reserved u16 {r158}"),
              (struct.pack("<Q", 1), "record_sequence 1"), (bytes([0x88]*16), "staging_lease_id")]
-    blocks = [(struct.pack("<I", crc32c(PAYLOAD)) + bytes(4), "block table: CRC32C of block 0 + 4 B pad to 8")]
+    assert len(payload) <= cbs, "one-block payloads only"
+    blocks = [(struct.pack("<I", crc32c(payload)) + bytes(4), "block table: CRC32C of block 0 + 4 B pad to 8")]
     body_wo_crc = b"".join(b for b, _ in fixed) + bytes(4) + struct.pack("<I", r188) + b"".join(b for b, _ in tl) + b"".join(b for b, _ in blocks)
     pcrc = crc32c(body_wo_crc) ^ (1 if corrupt else 0)
     rows = fixed + [(struct.pack("<II", pcrc, r188), f"prefix_crc32c 0x{pcrc:08X} (over the prefix with this field zeroed" + (", deliberately wrong" if corrupt else "") + f"), reserved u32 {r188}")] + tl + blocks
@@ -98,14 +101,35 @@ rf = tlv(0x1000, 0x0004, b"ext", "unknown non-critical, reserved flag bit 2")
 write(f"{pd}/reserved-tlv-flag-bit.hex", ["CRC-valid prefix with a TLV whose reserved flag bit 2 is set", "expect: PF_FORMAT_UNSUPPORTED", pl], prefix(extra_tlvs=rf)[0])
 write(f"{pd}/torn-tail-reserved-flag.hex", ["reserved-tlv-flag-bit.hex with its prefix CRC off by one bit (a torn tail)", "expect: PF_CHECKSUM_MISMATCH", pl], prefix(extra_tlvs=rf, corrupt=True)[0])
 write(f"{pd}/confidential-trust-class.hex",["PROFILE_CONTEXT trust_class 2 (confidential-namespace) in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED", pl], prefix(trust=2)[0])
-def trailer(pcrc, corrupt=False):
-    body = b"NVXT" + struct.pack("<I", 1) + bytes([0x66]*16) + struct.pack("<QIII", 1, pcrc, crc32c(PAYLOAD), 0)
+def trailer(pcrc, corrupt=False, payload=PAYLOAD):
+    body = b"NVXT" + struct.pack("<I", 1) + bytes([0x66]*16) + struct.pack("<QIII", 1, pcrc, crc32c(payload), 0)
     tc = crc32c(body) ^ (1 if corrupt else 0)
     return [(b"NVXT", "magic"), (struct.pack("<I", 1), "n_blocks 1"), (bytes([0x66]*16), "record_id (= header)"),
             (struct.pack("<Q", 1), "record_sequence 1 (= header)"), (struct.pack("<I", pcrc), "prefix_crc32c copy"),
-            (struct.pack("<I", crc32c(PAYLOAD)), "payload_crc32c"), (bytes(4), "reserved"),
+            (struct.pack("<I", crc32c(payload)), "payload_crc32c"), (bytes(4), "reserved"),
             (struct.pack("<I", tc), "trailer_crc32c over bytes 0..44" + (" (deliberately wrong)" if corrupt else ""))]
 tm = "prefix-fixture: raw-data-chunk.hex"
 write(f"{td}/raw-data-chunk.hex", ["Trailer of the raw data chunk", "expect: ok", tm, pl], trailer(pcrc))
 write(f"{td}/trailer-crc-mismatch.hex", ["Trailer CRC off by one bit", "expect: PF_CHECKSUM_MISMATCH", tm, pl], trailer(pcrc, corrupt=True))
+# SEAM-04 0.3 (lane nv-stx's review on #113): the seal index is decoded only from a complete kind-5 record, so its pairs
+# are whole records: a CRC-valid record whose seal-index payload breaks a rule (PF_FORMAT_UNSUPPORTED) and the same
+# record with its prefix CRC off by one bit, which fails the record framing before the seal index is ever decoded.
+def seal_index_payload(magic=b"NVSTXSIX", count=None):
+    entries = [(0x61, 4096, 4096), (0x62, 8192, 8192)]
+    body = b"".join(bytes([rid] * 16) + struct.pack("<QIHHII", off, span, 1, 0, 0x11111111 * (i + 1), 0x22222222 * (i + 1))
+                    for i, (rid, off, span) in enumerate(entries))
+    n = len(entries) if count is None else count
+    return magic + struct.pack("<HHI", 1, 0, n) + bytes([0x0A] * 16) + struct.pack("<QQ", 4, 16384) + hashlib.sha256(body).digest() + body
+def kind5_record(payload, corrupt=False):
+    rows, pcrc = prefix(kind=5, payload=payload, corrupt=corrupt)
+    prefix_len = sum(len(b) for b, _ in rows)
+    span = (prefix_len + len(payload) + 48 + 4095) // 4096 * 4096
+    pad = span - prefix_len - len(payload) - 48
+    return rows + [(payload, f"payload: seal index ({len(payload)} B)"), (bytes(pad), f"zero pad to span - 48 ({pad} B)")] + trailer(pcrc, payload=payload)
+sd = os.path.join(out, "seal-index-record/v1")
+write(f"{sd}/sealed-index.hex", ["complete kind-5 record carrying the seal index of segment 0x0A.. (two data records)", "expect: ok"], kind5_record(seal_index_payload()))
+for name, what, p in [("bad-magic", "seal-index magic NVSTXSIY inside a CRC-valid kind-5 record", seal_index_payload(magic=b"NVSTXSIY")),
+                      ("count-mismatch", "seal-index entry_count 3 with two entries inside a CRC-valid kind-5 record", seal_index_payload(count=3))]:
+    write(f"{sd}/{name}.hex", [what, "expect: PF_FORMAT_UNSUPPORTED"], kind5_record(p))
+    write(f"{sd}/torn-tail-{name}.hex", [f"{name}.hex with its prefix CRC off by one bit (a torn record)", "expect: PF_CHECKSUM_MISMATCH"], kind5_record(p, corrupt=True))
 print("ok")

@@ -329,8 +329,9 @@ pub fn encode_seal_index(
 /// Decodes the seal index payload and verifies its SHA-256 over the entry array.
 ///
 /// Precondition: `payload` is the payload of a complete kind-5 record (§3.8: prefix CRC, block table and trailer
-/// verified). Its bytes were therefore written as they are: a broken field rule is `PF_FORMAT_UNSUPPORTED`. The
-/// magic and the `entry_count`/length agreement stay torn, as structure identity and length evidence (SEAM-04 0.3 §3.7).
+/// verified). Its bytes were therefore written as they are, so every broken rule is `PF_FORMAT_UNSUPPORTED`. That
+/// includes the magic and the `entry_count`/length agreement: neither locates nor identifies bytes a check depends on
+/// (SEAM-04 0.3 §3.7, lane nv-stx's review on #113). A torn record never reaches this function.
 pub fn decode_seal_index(payload: &[u8], sha256: Sha256<'_>) -> Result<SealIndexV1, FormatError> {
     if u64::try_from(payload.len())
         .ok()
@@ -342,7 +343,8 @@ pub fn decode_seal_index(payload: &[u8], sha256: Sha256<'_>) -> Result<SealIndex
     }
     let mut c = Cur { b: payload, at: 0 };
     if c.arr::<8>()? != SEAL_INDEX_MAGIC {
-        return Err(torn("bad seal index magic"));
+        // inside a payload the kind-5 record already verified: a wrong magic was written that way (review on #113)
+        return Err(malformed("bad seal index magic"));
     }
     if c.u16()? != SEAL_INDEX_V1 {
         return Err(FormatError::Unsupported("unknown seal index version"));
@@ -361,7 +363,9 @@ pub fn decode_seal_index(payload: &[u8], sha256: Sha256<'_>) -> Result<SealIndex
         .and_then(|n| n.checked_add(SEAL_INDEX_HEADER_LEN))
         .ok_or(FormatError::LengthOverflow("entry_count"))?;
     if want != payload.len() {
-        return Err(torn("seal index length differs from entry_count"));
+        // the payload length is the verified record's; `entry_count` locates nothing a check depends on (review on
+        // #113), so a disagreement is a rule break in verified bytes, never length evidence
+        return Err(malformed("seal index length differs from entry_count"));
     }
     let body = payload
         .get(SEAL_INDEX_HEADER_LEN..)
