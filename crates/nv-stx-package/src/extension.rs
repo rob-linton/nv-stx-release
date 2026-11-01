@@ -251,7 +251,8 @@ fn strings_of(
 
 /// The core `privileges` object projected from `extension` (SEAM-16 0.4 §3.4.2): `class`; the `capabilities[]`
 /// names; the `egress[]` destination profiles; the operations of `native.op:<op>` capabilities; `unsafe_exception`
-/// = not `unsafe_inventory.forbid_unsafe` (absent: `false`). Lists are canonical; absent arrays project to `[]`.
+/// = not `unsafe_inventory.forbid_unsafe`. Lists are canonical; absent arrays project to `[]`. `unsafe_inventory`
+/// is required (§3.4.2 field table): an absent one is refused, never read as "no exception" (nv-stx's #187 ruling).
 pub fn privileges_projection(
     ext: &Map<String, Value>,
     class: &str,
@@ -267,13 +268,12 @@ pub fn privileges_projection(
             native.push(op.to_owned());
         }
     }
-    let unsafe_exception = match ext.get("unsafe_inventory") {
-        None => false,
-        Some(inv) => !inv
-            .get("forbid_unsafe")
-            .and_then(Value::as_bool)
-            .ok_or(ClassProblem::MalformedSource("unsafe_inventory"))?,
-    };
+    // SEAM-16 INV-EXT-08: a missing inventory fails closed; it never counts as "no unsafe exception"
+    let unsafe_exception = !ext
+        .get("unsafe_inventory")
+        .and_then(|inv| inv.get("forbid_unsafe"))
+        .and_then(Value::as_bool)
+        .ok_or(ClassProblem::MalformedSource("unsafe_inventory"))?;
     let mut p = Map::new();
     p.insert("class".to_owned(), Value::String(class.to_owned()));
     p.insert("capabilities".to_owned(), canonical(capabilities));
@@ -572,14 +572,20 @@ mod class_tests {
         class: &str,
         psk: Option<&str>,
     ) -> Result<(), ClassProblem> {
-        let mut ext = obj(json!({ "class": class }));
+        let mut ext = minimal_extension(class);
         if let Some(k) = psk {
             ext.insert("product_service_kind".to_owned(), json!(k));
         }
         check_class_consistency(kind, exec, &minimal(class), Some(&ext))
     }
 
-    /// The canonical projection of an extension that declares only its class, written out (not computed).
+    /// An extension with its class and the required `unsafe_inventory` (no unsafe code), nothing else.
+    fn minimal_extension(class: &str) -> Map<String, Value> {
+        obj(json!({ "class": class,
+                    "unsafe_inventory": {"forbid_unsafe": true, "unsafe_crates": [], "ffi": []} }))
+    }
+
+    /// The canonical projection of `minimal_extension`, written out (not computed).
     fn minimal(class: &str) -> Map<String, Value> {
         obj(
             json!({ "class": class, "capabilities": [], "egress_profiles": [],
@@ -764,8 +770,8 @@ mod class_tests {
             check_class_consistency(k, e, &full_privileges(), Some(&ext)),
             Ok(())
         );
-        // the class-only extension projects to empty lists and no exception
-        let bare = obj(json!({ "class": "bucket-plugin" }));
+        // an extension with only its class and an inventory projects to empty lists and no exception
+        let bare = minimal_extension("bucket-plugin");
         assert_eq!(
             check_class_consistency(k, e, &minimal("bucket-plugin"), Some(&bare)),
             Ok(())
@@ -848,6 +854,12 @@ mod class_tests {
             ),
             (
                 json!({ "class": "bucket-plugin", "unsafe_inventory": {} }),
+                "unsafe_inventory",
+            ),
+            // nv-stx's #187 ruling: an absent inventory fails closed, never "no exception"
+            (json!({ "class": "bucket-plugin" }), "unsafe_inventory"),
+            (
+                json!({ "class": "bucket-plugin", "unsafe_inventory": true }),
                 "unsafe_inventory",
             ),
         ];

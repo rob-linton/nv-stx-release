@@ -67,7 +67,8 @@ fn manifest_json(errors: Value) -> Value {
         "sbom": {"path": "share/sbom.json", "format": "cyclonedx-json"},
         "license": {"spdx": "LicenseRef-test", "redistribution": false},
         "development_only": true, "security_version": 1, "total_size_bytes": 0,
-        "extension": {"class": "bucket-plugin", "errors": errors}
+        "extension": {"class": "bucket-plugin", "errors": errors,
+                      "unsafe_inventory": {"forbid_unsafe": true, "unsafe_crates": [], "ffi": []}}
     })
 }
 
@@ -208,7 +209,7 @@ type V10Case = (&'static str, fn(&mut Value), &'static str);
 #[test]
 fn v10_inconsistent_class_is_refused_at_step_8_before_v12() {
     let good_errors = json!([decl("a1", "internal", "no")]);
-    let cases: [V10Case; 5] = [
+    let cases: [V10Case; 6] = [
         (
             "provider with a bucket-plugin class",
             |m| {
@@ -233,6 +234,17 @@ fn v10_inconsistent_class_is_refused_at_step_8_before_v12() {
             "a capability requested in privileges only",
             |m| m["privileges"]["capabilities"] = json!(["source.read"]),
             "privileges: not the canonical projection of extension (SEAM-16 §3.4.2)",
+        ),
+        (
+            // nv-stx's #187 ruling: omitting the required inventory fails closed
+            "no unsafe_inventory",
+            |m| {
+                m["extension"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("unsafe_inventory");
+            },
+            "extension.unsafe_inventory: malformed",
         ),
         (
             "unknown class",
