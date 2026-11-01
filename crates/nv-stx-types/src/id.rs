@@ -278,185 +278,10 @@ macro_rules! define_id {
     };
 }
 
-// The §3.2 rows declared so far (each cross-checked against SEAM-02 §3.2, SEAM-15 §3.3 and SEAM-22 §3.4 by the
-// tests below). Semantics: DM unless noted.
-define_id!(/// Tenant (DM).
-    TenantId, TenantKind, "tn", 0x0001);
-define_id!(/// Namespace (DM).
-    NamespaceId, NamespaceKind, "ns", 0x0002);
-define_id!(/// Encryption/dedup security domain (DM).
-    SecurityDomainId, SecurityDomainKind, "sd", 0x000C);
-define_id!(/// A bucket's creation-time encryption profile (DM).
-    BucketEncryptionProfileId, BucketEncryptionProfileKind, "be", 0x000E);
-define_id!(/// One BlueField card running nv-stx (semantics SEAM-11 / SEAM-13).
-    NodeId, NodeKind, "nd", 0x0010);
-define_id!(/// An admission result (semantics SEAM-13).
-    AdmissionId, AdmissionKind, "ad", 0x0019);
-define_id!(/// One service-role instance per `(NodeId, ServiceRole)` assignment (semantics SEAM-11).
-    InstanceId, InstanceKind, "is", 0x002B);
-define_id!(/// A logical key lineage (semantics SEAM-15).
-    KeyId, KeyKind, "ky", 0x0060);
-define_id!(/// One lease grant (semantics SEAM-15).
-    LeaseId, LeaseKind, "kl", 0x0061);
-define_id!(/// One key authority (semantics SEAM-15).
-    KeyAuthorityId, KeyAuthorityKind, "ka", 0x0062);
-define_id!(/// Client request identity for idempotent retry (semantics SEAM-15).
-    KeyRequestId, KeyRequestKind, "kq", 0x0063);
-define_id!(/// A namespace's key hierarchy root reference (semantics SEAM-15).
-    KeyHierarchyId, KeyHierarchyKind, "kh", 0x0064);
-define_id!(/// One member of a KMS authority (semantics SEAM-22).
-    KmsMemberId, KmsMemberKind, "km", 0x0070);
-define_id!(/// One admitted custody-provider instance (semantics SEAM-22).
-    CustodyProviderId, CustodyProviderKind, "kv", 0x0071);
-define_id!(/// One enrolled recovery officer (semantics SEAM-22).
-    OfficerId, OfficerKind, "ko", 0x0072);
-define_id!(/// One KMS backup bundle (semantics SEAM-22).
-    KmsBackupId, KmsBackupKind, "kb", 0x0073);
-define_id!(/// One approval request (semantics SEAM-22).
-    KmsApprovalId, KmsApprovalKind, "kx", 0x0074);
-define_id!(/// One unseal, share-delivery or recovery-test ceremony (semantics SEAM-22).
-    CeremonyId, CeremonyKind, "kc", 0x0075);
-define_id!(/// One rewrap campaign after rotation (semantics SEAM-22).
-    RewrapCampaignId, RewrapCampaignKind, "kz", 0x0076);
-define_id!(/// One attestation challenge (semantics SEAM-13).
-    ChallengeId, ChallengeKind, "ac", 0x00E0);
-define_id!(/// One received evidence bundle (semantics SEAM-13).
-    EvidenceId, EvidenceKind, "ev", 0x00E1);
-define_id!(/// An approved reference-value set (semantics SEAM-13).
-    ReferenceSetId, ReferenceSetKind, "rs", 0x00E2);
-define_id!(/// An admission policy document (semantics SEAM-13).
-    AdmissionPolicyId, AdmissionPolicyKind, "ap", 0x00E3);
-define_id!(/// An issued certificate record; the serial is separate (semantics SEAM-13).
-    IssuedCertId, IssuedCertKind, "sc", 0x00E4);
-define_id!(/// A verifier member (semantics SEAM-13).
-    VerifierMemberId, VerifierMemberKind, "vm", 0x00E5);
-define_id!(/// A revocation entry (semantics SEAM-13).
-    RevocationId, RevocationKind, "rx", 0x00E6);
-define_id!(/// A trust bundle lineage (semantics SEAM-13).
-    TrustBundleId, TrustBundleKind, "tb", 0x00E7);
-
-/// `(code, prefix, name)` of every kind declared here, in code order.
-pub const DECLARED_KINDS: &[(u16, &str, &str)] = &[
-    (TenantKind::KIND_CODE, TenantKind::PREFIX, TenantKind::NAME),
-    (
-        NamespaceKind::KIND_CODE,
-        NamespaceKind::PREFIX,
-        NamespaceKind::NAME,
-    ),
-    (
-        SecurityDomainKind::KIND_CODE,
-        SecurityDomainKind::PREFIX,
-        SecurityDomainKind::NAME,
-    ),
-    (
-        BucketEncryptionProfileKind::KIND_CODE,
-        BucketEncryptionProfileKind::PREFIX,
-        BucketEncryptionProfileKind::NAME,
-    ),
-    (NodeKind::KIND_CODE, NodeKind::PREFIX, NodeKind::NAME),
-    (
-        AdmissionKind::KIND_CODE,
-        AdmissionKind::PREFIX,
-        AdmissionKind::NAME,
-    ),
-    (
-        InstanceKind::KIND_CODE,
-        InstanceKind::PREFIX,
-        InstanceKind::NAME,
-    ),
-    (KeyKind::KIND_CODE, KeyKind::PREFIX, KeyKind::NAME),
-    (LeaseKind::KIND_CODE, LeaseKind::PREFIX, LeaseKind::NAME),
-    (
-        KeyAuthorityKind::KIND_CODE,
-        KeyAuthorityKind::PREFIX,
-        KeyAuthorityKind::NAME,
-    ),
-    (
-        KeyRequestKind::KIND_CODE,
-        KeyRequestKind::PREFIX,
-        KeyRequestKind::NAME,
-    ),
-    (
-        KeyHierarchyKind::KIND_CODE,
-        KeyHierarchyKind::PREFIX,
-        KeyHierarchyKind::NAME,
-    ),
-    (
-        KmsMemberKind::KIND_CODE,
-        KmsMemberKind::PREFIX,
-        KmsMemberKind::NAME,
-    ),
-    (
-        CustodyProviderKind::KIND_CODE,
-        CustodyProviderKind::PREFIX,
-        CustodyProviderKind::NAME,
-    ),
-    (
-        OfficerKind::KIND_CODE,
-        OfficerKind::PREFIX,
-        OfficerKind::NAME,
-    ),
-    (
-        KmsBackupKind::KIND_CODE,
-        KmsBackupKind::PREFIX,
-        KmsBackupKind::NAME,
-    ),
-    (
-        KmsApprovalKind::KIND_CODE,
-        KmsApprovalKind::PREFIX,
-        KmsApprovalKind::NAME,
-    ),
-    (
-        CeremonyKind::KIND_CODE,
-        CeremonyKind::PREFIX,
-        CeremonyKind::NAME,
-    ),
-    (
-        RewrapCampaignKind::KIND_CODE,
-        RewrapCampaignKind::PREFIX,
-        RewrapCampaignKind::NAME,
-    ),
-    (
-        ChallengeKind::KIND_CODE,
-        ChallengeKind::PREFIX,
-        ChallengeKind::NAME,
-    ),
-    (
-        EvidenceKind::KIND_CODE,
-        EvidenceKind::PREFIX,
-        EvidenceKind::NAME,
-    ),
-    (
-        ReferenceSetKind::KIND_CODE,
-        ReferenceSetKind::PREFIX,
-        ReferenceSetKind::NAME,
-    ),
-    (
-        AdmissionPolicyKind::KIND_CODE,
-        AdmissionPolicyKind::PREFIX,
-        AdmissionPolicyKind::NAME,
-    ),
-    (
-        IssuedCertKind::KIND_CODE,
-        IssuedCertKind::PREFIX,
-        IssuedCertKind::NAME,
-    ),
-    (
-        VerifierMemberKind::KIND_CODE,
-        VerifierMemberKind::PREFIX,
-        VerifierMemberKind::NAME,
-    ),
-    (
-        RevocationKind::KIND_CODE,
-        RevocationKind::PREFIX,
-        RevocationKind::NAME,
-    ),
-    (
-        TrustBundleKind::KIND_CODE,
-        TrustBundleKind::PREFIX,
-        TrustBundleKind::NAME,
-    ),
-];
+// The §3.2 registry: every active kind, `DECLARED_KINDS` and `ID_REGISTRY` (retired rows included), generated by
+// `cargo xtask codegen` (dm-registry) from `schemas/records/dm/id-kinds.v1.json`. The tests below check it against
+// §3.2 of SEAM-02 and the owning seams' tables (CT-DM-26).
+include!("generated/id_kinds.rs");
 
 #[cfg(test)]
 mod tests {
@@ -468,6 +293,139 @@ mod tests {
     const SEAM22: &str = include_str!("../../../PLANS/architecture/seams/SEAM-22-kms-service.md");
     const SEAM13: &str =
         include_str!("../../../PLANS/architecture/seams/SEAM-13-service-identity.md");
+    const SEAM12: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-12-network-topology.md");
+    const SEAM14: &str = include_str!("../../../PLANS/architecture/seams/SEAM-14-authn-authz.md");
+    const SEAM16: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-16-plugin-extension.md");
+    const SEAM18: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-18-telemetry-audit.md");
+    const SEAM21: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-21-admission-quotas.md");
+    const SEAM23: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-23-console-distribution.md");
+    const SEAM24: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-24-backup-recovery.md");
+    const SEAM25: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-25-billing-metering.md");
+
+    /// The allocating seam of a code block (SEAM-02 §3.2): `(from, to, owner document, has its own ID table)`.
+    fn block_owner(code: u16) -> Option<(u16, u16, &'static str, bool)> {
+        [
+            (0x0001, 0x003F, SEAM02, true),
+            (0x0040, 0x005F, SEAM16, true),
+            (0x0060, 0x006F, SEAM15, true),
+            (0x0070, 0x007F, SEAM22, true),
+            (0x0080, 0x008F, SEAM24, true),
+            (0x0090, 0x009F, SEAM25, true),
+            (0x00A0, 0x00AF, SEAM18, false),
+            (0x00B0, 0x00BF, SEAM21, false),
+            (0x00C0, 0x00C0, SEAM02, true),
+            (0x00C1, 0x00CF, SEAM23, true),
+            (0x00D0, 0x00DF, SEAM14, true),
+            (0x00E0, 0x00EF, SEAM13, true),
+            (0x00F0, 0x00FF, SEAM12, false),
+        ]
+        .into_iter()
+        .find(|(f, t, _, _)| (*f..=*t).contains(&code))
+    }
+
+    /// CT-DM-26 (unit half), both directions, against documents the registry is not generated from: every
+    /// generated row (retired included) is a row of SEAM-02 §3.2 and of its allocating seam's own table (for TEL,
+    /// ADM and NET, which keep no such table, the owner names the code and the type); and every row of those tables
+    /// inside its block, and every `0x.... `Name`` pair of SEAM-02 §3.2's range rows, is in the generated registry.
+    #[test]
+    fn ct_dm_26_generated_registry_matches_every_seam_document() {
+        let reg: Vec<(u16, String, String)> = ID_REGISTRY
+            .iter()
+            .map(|(c, p, n, _)| (*c, (*p).to_owned(), (*n).to_owned()))
+            .collect();
+        for (code, prefix, name) in &reg {
+            let (_, _, owner, has_table) =
+                block_owner(*code).unwrap_or_else(|| panic!("{name}: {code:#06x} in no block"));
+            let row = |doc: &str| {
+                rows(doc)
+                    .iter()
+                    .any(|(c, p, n)| c == code && p == prefix && n == name)
+            };
+            let retired_row = SEAM02.contains(&format!("| `{prefix}` | `{name}` (retired"));
+            if core::ptr::eq(owner, SEAM02) {
+                assert!(row(SEAM02) || retired_row, "{name}: not a SEAM-02 §3.2 row");
+            } else {
+                // the SEAM-02 range row lists the prefix, and names the code unless it abbreviates the block
+                assert!(
+                    SEAM02.contains(&format!("`{prefix}`")),
+                    "{name}: prefix `{prefix}` missing from SEAM-02 §3.2"
+                );
+                if !(0x0090..=0x009F).contains(code) {
+                    assert!(
+                        SEAM02.contains(&format!("0x{code:04X} `{name}`")),
+                        "{name}: SEAM-02 §3.2 range row lacks 0x{code:04X} `{name}`"
+                    );
+                }
+                if has_table {
+                    assert!(
+                        row(owner),
+                        "{name} ({code:#06x}, `{prefix}`): not a row of its owning seam's table"
+                    );
+                } else {
+                    assert!(
+                        owner.contains(&format!("0x{code:04X}")) && owner.contains(name.as_str()),
+                        "{name}: its owning seam does not name 0x{code:04X} and the type"
+                    );
+                }
+            }
+        }
+        // reverse: every owning-table row inside its block is registered
+        for doc in [
+            SEAM02, SEAM13, SEAM14, SEAM15, SEAM16, SEAM22, SEAM23, SEAM24, SEAM25,
+        ] {
+            for (code, prefix, name) in rows(doc) {
+                if block_owner(code).is_some_and(|(_, _, o, _)| core::ptr::eq(o, doc)) {
+                    assert!(
+                        reg.contains(&(code, prefix.clone(), name.clone())),
+                        "{name} ({code:#06x}, `{prefix}`) is a seam-document row missing from id-kinds.v1.json"
+                    );
+                }
+            }
+        }
+        // reverse: every `0x.... `Name`` pair in SEAM-02 §3.2 is registered
+        let sec = SEAM02
+            .split("\n### 3.2 ")
+            .nth(1)
+            .and_then(|s| s.split("\n### 3.3 ").next())
+            .unwrap_or_default();
+        for w in sec.split("0x00").skip(1) {
+            let (hexs, rest) = w.split_at(w.len().min(2));
+            let Some(n) = rest.strip_prefix(" `").and_then(|r| r.split('`').next()) else {
+                continue;
+            };
+            if let (Ok(c), true) = (u16::from_str_radix(hexs, 16), n.ends_with("Id")) {
+                assert!(
+                    reg.iter().any(|(rc, _, rn)| *rc == c && rn == n),
+                    "SEAM-02 §3.2 names 0x00{hexs} `{n}`, which is not in id-kinds.v1.json"
+                );
+            }
+        }
+        // the declared types carry exactly the active rows
+        let active: Vec<(u16, &str, &str)> = ID_REGISTRY
+            .iter()
+            .filter(|r| r.3)
+            .map(|r| (r.0, r.1, r.2))
+            .collect();
+        assert_eq!(DECLARED_KINDS, active.as_slice());
+        // non-vacuity without a hot count line (two seams adding kinds must not conflict, INV-WS-47's reason): the
+        // registry spans every allocating block
+        for probe in [
+            0x0001, 0x0040, 0x0060, 0x0070, 0x0080, 0x0090, 0x00A0, 0x00B0, 0x00C0, 0x00D0, 0x00E0,
+            0x00F0,
+        ] {
+            assert!(
+                ID_REGISTRY.iter().any(|r| r.0 == probe),
+                "no kind at {probe:#06x}"
+            );
+        }
+    }
 
     /// `(code, prefix, name)` rows of the form "| 0x0001 | `tn` | `TenantId` |" in a seam document.
     fn rows(doc: &str) -> Vec<(u16, String, String)> {
@@ -483,39 +441,9 @@ mod tests {
             .collect()
     }
 
-    /// CT-DM-26 (unit half) and the cross-seam oracle: each declared kind matches its registry row, in SEAM-02 §3.2
-    /// for the DM-range kinds and in the owning seam's table for the KEY (SEAM-15 §3.3), KMS (SEAM-22 §3.4) and ID
-    /// (SEAM-13 §3.3) kinds, whose SEAM-02 row is a range summary that is also checked; codes, prefixes and names are
-    /// unique.
+    /// CT-DM-26: declared codes, prefixes and names are unique and non-zero.
     #[test]
-    fn ct_dm_26_declared_kinds_match_the_registries() {
-        let dm = rows(SEAM02);
-        let owned: Vec<_> = rows(SEAM15)
-            .into_iter()
-            .chain(rows(SEAM22))
-            .chain(rows(SEAM13))
-            .collect();
-        let range_owned =
-            |code: u16| (0x0060..=0x007F).contains(&code) || (0x00E0..=0x00EF).contains(&code);
-        for &(code, prefix, name) in DECLARED_KINDS {
-            let src = if range_owned(code) { &owned } else { &dm };
-            assert!(
-                src.iter()
-                    .any(|(c, p, n)| *c == code && p == prefix && n == name),
-                "{name} ({code:#06x}, `{prefix}`) is not a registry row"
-            );
-            if range_owned(code) {
-                let needle = format!("0x{code:04X} `{name}`");
-                assert!(
-                    SEAM02.contains(&needle),
-                    "SEAM-02 §3.2 range row lacks {needle}"
-                );
-                assert!(
-                    SEAM02.contains(&format!("`{prefix}`")),
-                    "SEAM-02 §3.2 lacks prefix {prefix}"
-                );
-            }
-        }
+    fn ct_dm_26_declared_kinds_are_unique() {
         let codes: BTreeSet<_> = DECLARED_KINDS.iter().map(|k| k.0).collect();
         let prefixes: BTreeSet<_> = DECLARED_KINDS.iter().map(|k| k.1).collect();
         let names: BTreeSet<_> = DECLARED_KINDS.iter().map(|k| k.2).collect();

@@ -3,7 +3,7 @@
 
 use crate::canon::{Cbe, Reader, Writer};
 use crate::error::DomainError;
-use crate::id::{NamespaceId, TenantId};
+use crate::id::{BucketId, NamespaceId, TenantId};
 
 /// A tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,6 +54,37 @@ impl NamespaceScope {
         } else {
             Err(DomainError::ScopeMismatch)
         }
+    }
+}
+
+/// A bucket inside its namespace (SEAM-02 §3.1). Carries the whole ancestry, so `ns` is the bucket's owner stamp and
+/// a two-bucket operation checks `ns.require_same` (INV-DM-33).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BucketScope {
+    /// The owning tenant and namespace.
+    pub ns: NamespaceScope,
+    /// The bucket (immutable `BucketId`, never the name).
+    pub bucket: BucketId,
+}
+
+impl BucketScope {
+    /// The namespace this bucket belongs to.
+    pub const fn namespace_scope(&self) -> NamespaceScope {
+        self.ns
+    }
+}
+
+impl Cbe for BucketScope {
+    /// Tenant ID, namespace ID, then bucket ID (48 bytes, no struct header; SEAM-02 §3.16).
+    fn encode(&self, w: &mut Writer) {
+        self.ns.encode(w);
+        self.bucket.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            ns: NamespaceScope::decode(r)?,
+            bucket: BucketId::decode(r)?,
+        })
     }
 }
 
@@ -124,6 +155,38 @@ mod tests {
             Err(DomainError::ScopeMismatch)
         );
         assert_eq!(me.require_same(&scope(1, 2)), Ok(()));
+    }
+
+    /// CT-DM-22: `BucketScope` is tenant, namespace and bucket IDs (48 bytes) and refuses a nil bucket; two buckets
+    /// in different namespaces are caught by `ns.require_same` (INV-DM-33, DENY), the same namespace passes (PRESERVE).
+    #[test]
+    fn ct_dm_22_bucket_scope_cbe_and_same_namespace() {
+        let b = |t: u8, n: u8, k: u8| BucketScope {
+            ns: scope(t, n),
+            bucket: BucketId::from_bytes([k; 16]).unwrap(),
+        };
+        let x = b(0x11, 0x22, 0x33);
+        let bytes = x.to_cbe_vec();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(&bytes[32..], &[0x33; 16]);
+        assert_eq!(BucketScope::from_cbe_slice(&bytes), Ok(x));
+        assert_eq!(x.namespace_scope(), scope(0x11, 0x22));
+        let mut nil_bucket = bytes.clone();
+        nil_bucket[32..].fill(0);
+        assert_eq!(
+            BucketScope::from_cbe_slice(&nil_bucket),
+            Err(DomainError::InvalidId)
+        );
+        assert!(BucketScope::from_cbe_slice(&bytes[..47]).is_err());
+        assert_eq!(
+            x.ns.require_same(&b(0x11, 0x23, 0x33).ns),
+            Err(DomainError::ScopeMismatch)
+        );
+        assert_eq!(x.ns.require_same(&b(0x11, 0x22, 0x44).ns), Ok(()));
+        assert_eq!(
+            BucketId::from_bytes([0x33; 16]).unwrap().to_text()[..3],
+            *"bk_"
+        );
     }
 
     #[test]

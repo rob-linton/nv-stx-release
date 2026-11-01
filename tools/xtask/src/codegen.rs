@@ -6,7 +6,8 @@
 //! edit, and additionally re-runs every registered generator in memory and compares its output byte for byte with
 //! the committed files (so a stale output is caught even when its header was edited to match), and flags files in a
 //! generator's output directory that it no longer produces. Generators register in [`GENERATORS`]: since WP-M0-07,
-//! `errors-registry` (SEAM-20, `schemas/errors/` → `crates/nv-stx-errors/src/generated/`).
+//! `errors-registry` (SEAM-20, `schemas/errors/` → `crates/nv-stx-errors/src/generated/`); since DM slice 3a,
+//! `dm-registry` (SEAM-02 §3.2, `schemas/records/dm/id-kinds.v1.json` → `crates/nv-stx-types/src/generated/`).
 
 use crate::util::{Findings, read, rel, sha256_file, sha256_hex, walk};
 use anyhow::Result;
@@ -29,12 +30,20 @@ pub struct Generator {
 }
 
 /// Every generator of the workspace.
-pub const GENERATORS: &[Generator] = &[Generator {
-    name: crate::errors_registry::NAME,
-    version: crate::errors_registry::VERSION,
-    out_dir: crate::errors_registry::OUT_DIR,
-    generate: crate::errors_registry::generate,
-}];
+pub const GENERATORS: &[Generator] = &[
+    Generator {
+        name: crate::errors_registry::NAME,
+        version: crate::errors_registry::VERSION,
+        out_dir: crate::errors_registry::OUT_DIR,
+        generate: crate::errors_registry::generate,
+    },
+    Generator {
+        name: crate::dm_registry::NAME,
+        version: crate::dm_registry::VERSION,
+        out_dir: crate::dm_registry::OUT_DIR,
+        generate: crate::dm_registry::generate,
+    },
+];
 
 /// Compares freshly generated outputs with the files on disk (CT-WS-13; CT-ERR-02 for `errors-registry`).
 pub fn compare_outputs(
