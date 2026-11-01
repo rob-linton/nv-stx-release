@@ -59,9 +59,10 @@ fn bdf(s: &str) -> bool {
         && hex_lower(&s[11..12], 1)
 }
 
-/// `nqn = 1*223(sel-char without "/")` (SEAM-26 0.2 defines it; the NVMe NQN limit is 223 bytes).
+/// `nqn = 1*178(sel-char without "/")` (SEAM-26 0.2): "blk/nvmeof." (11) + 178 + "/" + 10 digits is the 200-byte
+/// SEAM-02 §3.7a selector cap; a longer NQN (NVMe allows 223) is refused, never truncated.
 fn nqn(s: &str) -> bool {
-    (1..=223).contains(&s.len()) && s.bytes().all(|c| sel_char(c) && c != b'/')
+    (1..=178).contains(&s.len()) && s.bytes().all(|c| sel_char(c) && c != b'/')
 }
 
 fn fn_or_sf(s: &str) -> Option<&str> {
@@ -321,6 +322,13 @@ fn wp_m0_04_selector_grammar_accepts_canonical_and_refuses_the_rest() {
     ] {
         assert!(!selector_ok(bad), "{bad}");
     }
+    // nqn is bounded at 178 bytes: with the longest nsid that is exactly the 200-byte selector cap (nv-stx review)
+    let at = format!("blk/nvmeof.{}/1234567890", "n".repeat(178));
+    assert_eq!(at.len(), 200);
+    assert!(selector_ok(&at));
+    assert!(!selector_ok(&format!("blk/nvmeof.{}/1", "n".repeat(179))));
+    assert!(selector_ok(&format!("ctrl/nvmeof.{}", "n".repeat(178))));
+    assert!(!selector_ok(&format!("ctrl/nvmeof.{}", "n".repeat(179))));
     assert!(!selector_ok(&format!("blk/mmc.dt.{}", "a".repeat(151))));
     assert!(selector_ok(&format!("blk/mmc.dt.{}", "a".repeat(150))));
     for bad in [
