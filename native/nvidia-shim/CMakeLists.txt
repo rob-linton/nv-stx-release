@@ -134,6 +134,7 @@ else()
 endif()
 set(shim_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp ${backend_source}
                  src/doca_caps.cpp                                           # task 2a pure mapping (every build)
+                 src/doca_ec_plan.cpp                                        # task 2b-ii pure EC task plan
                  src/debug_snapshot.cpp src/fault.cpp
                  src/codec_ec.cpp src/codec_lz4.cpp src/codec_inflate.cpp)  # part B3a reference codecs
 set(fi_def "")
@@ -192,6 +193,14 @@ if(BUILD_TESTING)
   target_compile_options(nvstx_doca_caps_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
   target_link_options(nvstx_doca_caps_tests PRIVATE ${nvstx_san_ldflags})
   add_test(NAME doca_caps_tests COMMAND nvstx_doca_caps_tests)
+
+  # Task 2b-ii (plan E1, V1): the DOCA EC task plan against the reference codec, on every host.
+  add_executable(nvstx_doca_ec_plan_tests tests/doca_ec_plan_tests.cpp src/doca_ec_plan.cpp src/codec_ec.cpp)
+  target_include_directories(nvstx_doca_ec_plan_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_doca_ec_plan_tests PRIVATE ${nvstx_san_ldflags})
+  add_test(NAME doca_ec_plan_tests COMMAND nvstx_doca_ec_plan_tests)
 endif()
 
 # The null-backend suites (unit, backend, codec, dlopen, ...) assume the null device; a DOCA build runs only the
