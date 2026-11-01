@@ -17,3 +17,4 @@ pub mod admin;
 pub mod keyref;
 pub mod lease_types;
 pub mod registry;
+pub mod wrap_context;
