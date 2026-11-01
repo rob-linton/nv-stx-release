@@ -1,0 +1,7 @@
+HPKE vector for SEAM-13 CT-ID-53 part (1) (OD-ID-24), trimmed by tools/fixture-ref/hpke_ref.py --trim.
+upstream: https://raw.githubusercontent.com/cfrg/draft-irtf-cfrg-hpke/master/test-vectors.json
+upstream sha256: 61fc662f01996cd06d713dacf5e133167bd309a1f329442d53f1e21a47b3ede6
+entry: the single object with mode 0, kem_id 16, kdf_id 1, aead_id 2
+kept: the first 16 of 257 encryptions
+licence: the cfrg/draft-irtf-cfrg-hpke repository states that all its material is a Contribution to the IETF Standards Process under BCP 78/79 and the IETF Trust Legal Provisions (code components under the Simplified BSD License)
+cfrg-base-p256-sha256-aes256gcm.txt sha256: 3c278a7ec4837e4ffb32cdf853cbc7393e781b1659775bcdce494c40c5ee4d66

@@ -14,7 +14,12 @@
 //!   concurrent hashes for the two hash permits.
 //!
 //! The Argon2id lines carry the process peak RSS (`vmhwm_kib`, Linux). Argon2id runs last so that its 64 MiB peak
-//! cannot hide an earlier case. HPKE has no aws-lc-rs 1.18.2 API (a SEAM-13 §3.19 proposal for it is pending).
+//! cannot hide an earlier case.
+//!
+//! HPKE has no aws-lc-rs 1.18.2 API. SEAM-13 OD-ID-24 recommends the pinned rustls module
+//! (`aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256`, base mode), which the `hpke_*` cases measure: single-shot
+//! seal and open of 1 KiB, roughly a secret-ring envelope. The known-answer check opens the first message of the
+//! CFRG vector for that suite (`tests/vectors/hpke/`, CT-ID-53 part (1)).
 //!
 //! Results are labelled `off-card-reference` by default. Host timings never qualify a hardware claim (SEAM-01 §3.20);
 //! the card run passes `--label single-card-development` through the WP-M0-03 runner, which also samples throttle
@@ -49,6 +54,8 @@ use nv_stx_identity::tls::{TlsProfile, kms_client_config, kms_server_config, ver
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair as RcKeyPair, KeyUsagePurpose,
 };
+use rustls::crypto::aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256 as HPKE;
+use rustls::crypto::hpke::{EncapsulatedSecret, Hpke, HpkePrivateKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 
@@ -88,6 +95,38 @@ const CRC32C_RFC3720_ONES_KAT: u32 = 0x62a8_ab43;
 const CRC32C_RFC3720_INC_KAT: u32 = 0x46dd_794e;
 /// Fixed public bench password (not a credential).
 const BENCH_PASSWORD: &[u8] = b"nv-stx-bench-password-v1";
+/// The CFRG HPKE vector for KEM 0x0010 / KDF 0x0001 / AEAD 0x0002, trimmed by `tools/fixture-ref/hpke_ref.py`.
+const HPKE_CFRG_VECTOR: &str =
+    include_str!("../tests/vectors/hpke/cfrg-base-p256-sha256-aes256gcm.txt");
+
+/// Value of `key=hex` in section `[section]` of the HPKE fixture line format.
+fn fixture_field(text: &str, section: &str, key: &str) -> R<Vec<u8>> {
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            inside = name == section;
+        } else if inside && let Some(v) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+            return (0..v.len())
+                .step_by(2)
+                .map(|i| {
+                    v.get(i..i + 2)
+                        .and_then(|b| u8::from_str_radix(b, 16).ok())
+                        .ok_or_else(|| format!("bad hex in [{section}] {key}"))
+                })
+                .collect();
+        }
+    }
+    Err(format!("[{section}] {key} not found"))
+}
+
+/// Opens message 0 of the CFRG vector with `ct` (the negative twin passes a modified ciphertext).
+fn hpke_cfrg_open0(ct: &[u8]) -> R<Vec<u8>> {
+    let sk = HpkePrivateKey::from(fixture_field(HPKE_CFRG_VECTOR, "vector", "skRm")?);
+    let enc = EncapsulatedSecret(fixture_field(HPKE_CFRG_VECTOR, "vector", "enc")?);
+    let info = fixture_field(HPKE_CFRG_VECTOR, "vector", "info")?;
+    let aad = fixture_field(HPKE_CFRG_VECTOR, "enc 0", "aad")?;
+    HPKE.open(&enc, &info, &aad, ct, &sk).map_err(e2s)
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -490,6 +529,23 @@ fn kats() -> Vec<(&'static str, R)> {
             )
         })(),
     ));
+
+    out.push((
+        "hpke_cfrg_p256_sha256_aes256gcm",
+        (|| {
+            let ct = fixture_field(HPKE_CFRG_VECTOR, "enc 0", "ct")?;
+            let pt = fixture_field(HPKE_CFRG_VECTOR, "enc 0", "pt")?;
+            ensure(hpke_cfrg_open0(&ct)? == pt, "HPKE CFRG vector message 0")?;
+            let mut bad = ct.clone();
+            if let Some(b) = bad.first_mut() {
+                *b ^= 1;
+            }
+            ensure(
+                hpke_cfrg_open0(&bad).is_err(),
+                "HPKE negative twin (flipped ciphertext)",
+            )
+        })(),
+    ));
     out
 }
 
@@ -786,6 +842,25 @@ fn run_cases(o: &Opts) -> R {
             Ok(())
         })?;
     }
+
+    // HPKE (OD-ID-24): single-shot base-mode seal and open of 1 KiB to a P-256 recipient; each seal makes a fresh
+    // ephemeral key (one DH and one key-pair generation), each open one DH.
+    let (hpk, hsk) = HPKE.generate_key_pair().map_err(e2s)?;
+    let hinfo = b"nv-stx/bench/hpke/v1";
+    let haad = b"ring/cp019-token-root/gen-1";
+    let hpt = [0x5au8; 1024];
+    measure(o, "hpke_seal_1k", 1024, 2_000, |_| {
+        black_box(HPKE.seal(hinfo, haad, black_box(&hpt), &hpk).map_err(e2s)?);
+        Ok(())
+    })?;
+    let (henc, hct) = HPKE.seal(hinfo, haad, &hpt, &hpk).map_err(e2s)?;
+    measure(o, "hpke_open_1k", 1024, 2_000, |_| {
+        black_box(
+            HPKE.open(&henc, hinfo, haad, black_box(&hct), &hsk)
+                .map_err(e2s)?,
+        );
+        Ok(())
+    })?;
 
     // Argon2id last: its memory peak is reported as the process high-water mark after each case.
     let mut salt = [0u8; 16];
