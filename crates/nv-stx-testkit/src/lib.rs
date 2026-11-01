@@ -4,12 +4,14 @@
 //! `nv-stx.evidence.run.v1`, the five outcomes, the `HealthProbe` trait and the §3.20 classification rules that
 //! `cargo xtask evidence validate` applies (WP-M0-03 task 1); [`guard`] the `card-guard` rules (task 3); [`runner`]
 //! the driver-side runner (task 5); [`publish`] evidence publication (task 6); [`secrets`] the deny patterns shared
-//! with `cargo xtask check-secrets`.
+//! with `cargo xtask check-secrets`; [`native_absence`] the CT-FFI-11 oracle (no shim, vendor library, pinned
+//! memory or device context in a process).
 #![forbid(unsafe_code)]
 
 pub mod build_record;
 pub mod evidence;
 pub mod guard;
+pub mod native_absence;
 pub mod publish;
 pub mod runner;
 pub mod secrets;
