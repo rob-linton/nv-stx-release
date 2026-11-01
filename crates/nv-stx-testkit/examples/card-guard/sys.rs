@@ -175,15 +175,18 @@ pub(crate) fn nvme0_present(r: &Root) -> bool {
     r.at("/sys/class/nvme/nvme0").exists() && r.at("/dev/nvme0n1").exists()
 }
 
-/// A host-profile guard device present: its controller in sysfs and its namespace block device (`ctrl` and `ns` come
-/// from `guard::nvme_namespace`, so neither holds a `/` or `..`).
-pub(crate) fn guard_device_present(r: &Root, ctrl: &str, ns: &str) -> bool {
-    r.at(&format!("/sys/class/nvme/{ctrl}")).exists() && r.at(&format!("/dev/{ns}")).exists()
+/// A host-profile guard device present: its block device in sysfs (with its `device` link) and its `/dev` node. `ns`
+/// comes from `guard::nvme_namespace`, so it holds no `/` or `..`.
+pub(crate) fn guard_device_present(r: &Root, ns: &str) -> bool {
+    r.at(&format!("/sys/block/{ns}/device")).exists() && r.at(&format!("/dev/{ns}")).exists()
 }
 
-/// The NVMe controller's model string (`/sys/class/nvme/<ctrl>/model`, trimmed), or `None` if unreadable.
-pub(crate) fn nvme_model(r: &Root, ctrl: &str) -> Option<String> {
-    r.read(&format!("/sys/class/nvme/{ctrl}/model"))
+/// The model string of the device behind namespace `ns` (`/sys/block/<ns>/device/model`, trimmed), or `None` if
+/// unreadable. Read through the block device, never from a controller named after the namespace's index: under native
+/// NVMe multipath the `X` of `nvmeXnY` is the subsystem instance, not a controller number, so `/sys/class/nvme/nvmeX`
+/// can be another device.
+pub(crate) fn nvme_model(r: &Root, ns: &str) -> Option<String> {
+    r.read(&format!("/sys/block/{ns}/device/model"))
         .map(|m| m.trim().to_owned())
 }
 

@@ -69,7 +69,7 @@ fn guard_device_ok(def: &RunDefinition, r: &Root) -> bool {
             .guard_device
             .as_deref()
             .and_then(guard::nvme_namespace)
-            .is_some_and(|(c, n)| sys::guard_device_present(r, &c, &n)),
+            .is_some_and(|(_, n)| sys::guard_device_present(r, &n)),
     }
 }
 
@@ -371,16 +371,16 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         );
     }
     // SEAM-19 INV-DEP-60: on a host the guard device is the data device the run writes to, and only a device
-    // positively classified as instance store by its controller model may be one (fail closed).
+    // positively classified as instance store by its own model (read through the block device) may be one (fail closed).
     if def.guard_profile == GuardProfile::Host {
-        let ctrl = def
+        let ns = def
             .guard_device
             .as_deref()
             .and_then(guard::nvme_namespace)
-            .map(|(c, _)| c)
+            .map(|(_, n)| n)
             .unwrap_or_default();
         let class = guard::classify_nvme_model(
-            sys::nvme_model(r, &ctrl).as_deref(),
+            sys::nvme_model(r, &ns).as_deref(),
             &def.instance_store_models,
         );
         if class != guard::DeviceClass::InstanceStore {
@@ -1844,8 +1844,16 @@ mod tests {
         fs::remove_dir_all(fx.dir.join("sys/class/nvme/nvme0")).unwrap();
         fs::remove_file(fx.dir.join("dev/nvme0n1")).unwrap();
         fs::write(fx.dir.join("dev/nvme1n1"), "").unwrap();
+        fs::create_dir_all(fx.dir.join("sys/block/nvme1n1/device")).unwrap();
+        // Without multipath the block device's and the same-index controller's models agree; the mismatch case
+        // overrides the controller's.
         if let Some(m) = model {
-            fs::write(fx.dir.join("sys/class/nvme/nvme1/model"), format!("{m}\n")).unwrap();
+            for p in [
+                "sys/block/nvme1n1/device/model",
+                "sys/class/nvme/nvme1/model",
+            ] {
+                fs::write(fx.dir.join(p), format!("{m}\n")).unwrap();
+            }
         }
         fx
     }
@@ -1999,6 +2007,24 @@ mod tests {
             hb(),
         );
         assert!(not_is(&r, "unknown"), "{r:?}");
+        drop(fx);
+        // DENY (mismatched index, native multipath): the namespace nvme1n1's own device is EBS while the controller
+        // named after its index, nvme1, reports an instance-store model. The block device's model decides.
+        let fx = host_fx("ct74-mismatch", Some(guard::EBS_NVME_MODEL));
+        fs::write(
+            fx.dir.join("sys/class/nvme/nvme1/model"),
+            format!("{IS_MODEL}\n"),
+        )
+        .unwrap();
+        let r = run(
+            &host_def(&fx, &["sleep", "1"], &[IS_MODEL]),
+            &host_env(&fx),
+            hb(),
+        );
+        assert!(
+            not_is(&r, "ebs"),
+            "DENY: the namespace's own model, not nvme<index>'s: {r:?}"
+        );
         drop(fx);
         let fx = host_fx("ct74-empty", Some(IS_MODEL));
         let r = run(&host_def(&fx, &["sleep", "1"], &[]), &host_env(&fx), hb());
