@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-09 / data-transport / TR |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-data-transport/SKILL.md` |
@@ -132,7 +132,7 @@ clients; TR only classifies "external backup/export" bytes). [ARCH as cited]
 
 ```rust
 // crates/nv-stx-transport/src/profile.rs
-pub const SEAM_VERSION: &str = "0.5";
+pub const SEAM_VERSION: &str = "0.6";
 
 /// The concrete mechanism that moved the bytes. Reported per leg (INV-TR-20).
 #[repr(u8)]
@@ -959,7 +959,7 @@ IDs are never metric labels (MVP §16 L1129).
 ```text
 crates/nv-stx-transport/            (L2) [package.metadata.nv-stx] seams-owned = ["SEAM-09"]
                                     seams-consumed = ["SEAM-02", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
-  src/lib.rs        pub const SEAM_VERSION: &str = "0.5";  #![deny(unsafe_code)]
+  src/lib.rs        pub const SEAM_VERSION: &str = "0.6";  #![deny(unsafe_code)]
   src/buffer/raw.rs the only #[allow(unsafe_code)] module (SEAM-01 unsafe allowlist entry `buffer::raw`):
                     pinned slot allocation (mmap/mlock/madvise) and, behind feature "ipc-loans", the memfd
                     mmap/seal calls that local_ipc::loan uses; every unsafe block carries `// SAFETY:`.
@@ -1115,7 +1115,7 @@ table and the rules below are its full definition.
 
 | Item | Rule | Tag |
 |---|---|---|
-| Seam version | `nv-stx-transport::SEAM_VERSION = "0.5"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
+| Seam version | `nv-stx-transport::SEAM_VERSION = "0.6"`; equals this document's version; bumped with any contract change | [PROPOSED] (brief §4 convention) |
 | Wire structures | Descriptor, window grant/notice events, window header and channel bind each carry their own `*_version`; a receiver rejects unknown versions. The descriptor (inside `TransportPlan`), window grant and window events are SEAM-08 messages in `schemas/rpc/v1/exec.proto`, generated into `nv-stx-rpc` (L1) with SEAM-08's envelope; the window header and `PayloadChannelBind` are TR byte formats in `schemas/formats/`; `nv-stx-transport` (L2) owns semantics and conversion (OD-TR-17). The permit's version is SEAM-08's | [PROPOSED] |
 | Required vs optional | Window-header flag bits 0-7 and capabilities marked required ⇒ reject when unknown; optional bits and capabilities ignored; missing required fields never default | [ARCH] (MVP §4 L333, L339) |
 | Negotiation | Payload channels and RDMA streams negotiate `{header_versions, required_caps: Vec<u16>, optional_caps: Vec<u16>, max_window}` at open, where the capability lists are SEAM-02 §3.12 `compact_code` values (u16, `0` invalid; an unregistered code in a required list is an unknown required capability), for example `transport.rdma.plaintext` (0x0002); the intersection must contain every required capability of the namespace profile. Bit flags remain only for window-header features that are not SEAM-02 capabilities | [PROPOSED] |
@@ -1348,6 +1348,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | CT-TR-50 | Loaned memfd regions: write-sealed before passing, borrower verifies seals, loaned slot retired not reused, held until explicit release across a peer crash | real-card | M1 (if loans enabled) |
 | CT-TR-51 | Compatibility relay (§3.15), for lb-dialled (TL-01/TL-02) and storage-dialled (TL-03/TL-04) connections: rejected without negotiated `transport.tcp-compat`, with a missing or wrong ALPN, a replayed or foreign `PayloadChannelBind` token, a TLS peer identity different from the SEAM-08 session peer, or a `stream_id` of another namespace's stream; every accepted stream counts in the degraded-transport metric | real-card (protocol mechanics, development evidence) / multi-card | M1 |
 | CT-TR-52 | Selection by the registered provider's kind and the `generic` profile (0.4; OD-TR-20, §3.19): step 4 reports each `RdmaKind`'s `TransportKind`; no provider registered is unavailable; under `generic` every TL-01..TL-04 without an admitted RDMA path uses the relay as `Use` (never `Degraded`), and an admitted RDMA path is refused with `ProfileBypassesRdma` while `accelerated-*` select it; `check_profile_config` refuses `generic` on a BlueField node and `compat-only`/`generic` beside an admitted RDMA provider, and accepts the paired cases | unit | M0 (D35) |
+| CT-TR-53 | `RdmaLibfabric` end to end through the fabric provider (0.6; SEAM-10 §3.24; D35 item 4, off hardware, with mock backends and the real null fabric shim). A registration, and only a registration, sets `PathFacts.rdma_provider = Some(Libfabric)`; every refusal sets `None` (provider `tcp` or `sockets`, emulated or unknown write, no device, a null build, every backend refused, a fatal fault). With `Some`: `accelerated-strict` and `accelerated-compat` select `Use{RdmaLibfabric}`; `compat-only` and `generic` reject with `ProfileBypassesRdma`; `check_profile_config` refuses `generic` and `compat-only` with `BypassesAdmittedRdma` and accepts `accelerated-*`. With `None`: no profile selects `RdmaLibfabric`; `accelerated-strict` rejects (after one other worker); `accelerated-compat` degrades to the relay with a reason; `generic` uses the relay as its declared path. A NIXL-to-libfabric backend fallback still yields `RdmaLibfabric`, with the serving backend named in `BackendId`. End to end, the real null shim yields `None` | unit | M0 (D35) |
 
 ## 11 Related seams
 
@@ -1588,3 +1589,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.3 | 2 November 2026 | D35 contract PR (a), lane nv-stx. Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.19 lists how each BlueField-only statement of this seam reads in `generic-host`, and it defines the `generic` transport profile [PROPOSED, D35 item 2]. In that profile the §3.15 TCP/mTLS relay is the declared path: it is reported `CompatTlsTcp`/`TlsStream` and is not counted as degraded. Local IPC is used only for a same-node worker, and clients use HTTPS only. `generic` is refused where an admitted RDMA path exists, and it ships only after the OD-TR-19 configuration-time refusal exists (XO ruling R-J). INV-TR-09 gains a same-line marker: in `generic-host`, "same-DPU" means "same node". One ID is added: OD-TR-20, on vendor-neutral RDMA transport kinds and a provider-driven selection step 4. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The rules tagged D35 item 2 are not implemented yet; the `SEAM_VERSION` constant and the catalogue are stamped by the lead |
 | 0.4 | 2 November 2026 | D35 study R14 (lane nv-stx8, SEAM-09 owner), stacked on 0.3 (#260); held for review. Selection follows the registered provider's kind: `TransportKind` appends `RdmaVerbs` 0x08 and `RdmaLibfabric` 0x09, `PathFacts` carries the registered internal-bulk provider (`RdmaKind`) and whether a cuObject server is registered, and §3.3 step 4 reports the provider's kind; no provider registered is unavailable. OD-TR-20 closed in draft (a). The `generic` profile gets its code (`TransportProfileId::Generic`, `RemoteBulkPolicy::RelayBaseline`) and a §3.2 row: the relay is the declared `Use`, never `Degraded`; an admitted RDMA path is refused with `ProfileBypassesRdma`. `check_profile_config` supplies OD-TR-19's configuration-time refusal for SEAM-17/PCFG to call; R-J holds until that wiring exists. CT-TR-52 added. §3.19 rows updated. `SEAM_VERSION` 0.4, and the document's §3.2, §3.18 and §5 version literals, which 0.3 left at 0.2, now read 0.4. No INV is added, and no ID is renumbered or retired; no `bluefield` rule is relaxed |
 | 0.5 | 2 November 2026 | OD-TR-19 closed in draft as (a) (lane nv-stx8, SEAM-09 owner; agreed with nv-stx, the SEAM-17 owner; held for review). SEAM-17 0.7 §3.20 "Transport profiles" (#284) now specifies the configuration-time call of `check_profile_config` on both edges, so the decision's remaining half is in contract. Edited: the §3.3 note under `check_profile_config`, the §3.19 R-J precondition (contract in place, route code M1, `generic` still unconfigurable until it lands) and the §12 row. No code, CT or INV changes; `SEAM_VERSION` moves to 0.5 with the catalogue, the schema header and the skill |
+| 0.6 | 2 November 2026 | D35 item 4, step 2 (lane nv-stx8, SEAM-09 owner; held for review; stacked on 0.5, #300, and on SEAM-10 0.5, #297). CT-TR-53 adds the `RdmaLibfabric` kind's end-to-end contract tests: the fabric provider's registration outcome is the only source of `PathFacts.rdma_provider`. They run off hardware against mock backends and the real null fabric shim, so the EFA session later has to prove only the real transport. The NIXL-first backend selection they exercise is SEAM-10 0.6 §3.24. No INV, OD or §3 rule changes. The §3.19 qualifier ("no NVIDIA RDMA provider") and the §3.14 provider rows stay in nv-stx's D35 item-4 follow-up. `SEAM_VERSION` moves to 0.6 with the catalogue, the schema header and the skill |

@@ -7,7 +7,7 @@ use core::mem::{offset_of, size_of};
 
 pub const NVSTX_FABRIC_ABI_MAJOR: u32 = 0;
 pub const NVSTX_FABRIC_ABI_MINOR: u32 = 1;
-pub const NVSTX_FABRIC_SEAM_VERSION: &[u8; 4] = b"0.5\0";
+pub const NVSTX_FABRIC_SEAM_VERSION: &[u8; 4] = b"0.6\0";
 
 pub type nvstx_fabric_status_t = u32;
 pub const NVSTX_FABRIC_OK: u32 = 0;

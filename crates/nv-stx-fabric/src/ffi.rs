@@ -77,7 +77,7 @@ pub(crate) mod mock {
         let mut b = nvstx_fabric_build_info_t::sized();
         b.build_flags = NVSTX_FABRIC_BUILD_NULL_BACKEND;
         put(&mut b.backend, b"null");
-        put(&mut b.seam_version, b"0.5");
+        put(&mut b.seam_version, b"0.6");
         write_bi(out, b);
         0
     }
@@ -87,7 +87,7 @@ pub(crate) mod mock {
     ) -> nvstx_fabric_status_t {
         let mut b = nvstx_fabric_build_info_t::sized();
         put(&mut b.backend, b"mock");
-        put(&mut b.seam_version, b"0.5");
+        put(&mut b.seam_version, b"0.6");
         write_bi(out, b);
         0
     }

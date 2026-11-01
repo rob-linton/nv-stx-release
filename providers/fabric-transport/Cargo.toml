@@ -11,7 +11,8 @@ nv-stx-fabric    = { workspace = true }
 nv-stx-transport = { workspace = true }   # RdmaKind / TransportKind (SEAM-09 0.4)
 
 [dev-dependencies]
-aws-lc-rs = { workspace = true }          # digest of the null shim in the live end-to-end refusal test
+aws-lc-rs    = { workspace = true }       # digest of the null shim in the live end-to-end refusal test
+nv-stx-types = { workspace = true }       # ConfigGeneration for the SEAM-09 profiles in CT-TR-53
 
 [lints]
 workspace = true
