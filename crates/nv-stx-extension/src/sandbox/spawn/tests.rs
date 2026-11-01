@@ -241,6 +241,98 @@ fn p_sleep() -> i32 {
     0
 }
 
+/// i386 `getpid` (number 20) through the 32-bit `int 0x80` entry. 0 when the syscall ran (it returned a pid), 1 when
+/// it returned an error. The seccomp filter sees `AUDIT_ARCH_I386` here; without the arch check its number 20 would be
+/// read as x86_64 `writev`.
+#[cfg(target_arch = "x86_64")]
+fn p_int80_getpid() -> i32 {
+    let ret: i32;
+    // SAFETY: ownership: no resource is passed or returned, i386 getpid takes no arguments. bounds: no memory is
+    // read or written by the call. aliasing: only eax is an operand; r8-r11, which the compat entry may clear, are
+    // declared clobbered, and no Rust value lives in them. lifetime: nothing outlives the instruction.
+    unsafe {
+        std::arch::asm!(
+            "int 0x80",
+            inlateout("eax") 20i32 => ret,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+            options(nostack),
+        );
+    }
+    i32::from(ret <= 0)
+}
+
+/// `getpid` with the x32 bit (bit 30) set. Not killed: ENOSYS on a kernel without x32, a pid on one with it.
+#[cfg(target_arch = "x86_64")]
+fn p_x32_getpid() -> i32 {
+    let (r, e) = probe_syscall(libc::SYS_getpid | 0x4000_0000, 0, 0);
+    i32::from(!(r > 0 || (r == -1 && e == libc::ENOSYS)))
+}
+
+/// `0 <outer uid> 1`, built by the parent before the spawn (the child does not allocate).
+static UID_MAP_LINE: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// What an unprivileged process gets from a new user namespace on this kernel, as the exit code: 0 mapped and uid 0
+/// inside; 64 + errno the uid_map write was refused (the AppArmor userns restriction gives EPERM); 128 + errno
+/// `unshare(CLONE_NEWUSER)` was refused; 40 the map was written but did not take effect (an anomaly).
+fn p_userns() -> i32 {
+    let Some(line) = UID_MAP_LINE.get() else {
+        return 41;
+    };
+    let (r, e) = probe_syscall(libc::SYS_unshare, libc::CLONE_NEWUSER as c_long, 0);
+    if r != 0 {
+        return 128 + e.min(127);
+    }
+    let fd = match rustix::fs::open(
+        c"/proc/self/uid_map",
+        OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => return 64 + e.raw_os_error().min(63),
+    };
+    if let Err(e) = rustix::io::write(&fd, line) {
+        return 64 + e.raw_os_error().min(63);
+    }
+    if rustix::process::getuid().is_root() {
+        0
+    } else {
+        40
+    }
+}
+
+/// The user-namespace probe outcome in words, for the facts file.
+fn userns_outcome(exit: WorkerExit) -> String {
+    match exit {
+        WorkerExit::Exited(0) => "mapped (uid 0 inside)".into(),
+        WorkerExit::Exited(c) if (64..128).contains(&c) => {
+            format!("unshare ok, uid_map write refused errno {}", c - 64)
+        }
+        WorkerExit::Exited(c) if c >= 128 => format!("unshare refused errno {}", c - 128),
+        other => format!("anomaly {other:?}"),
+    }
+}
+
+/// The Landlock ABI version of this kernel (`landlock_create_ruleset(NULL, 0, VERSION)`), or the negative errno.
+fn landlock_abi() -> i64 {
+    // SAFETY: ownership: no resource is passed; the VERSION query returns an integer and creates no fd. bounds: the
+    // attribute pointer is null with size 0, which the VERSION flag requires. aliasing: none. lifetime: n/a.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<u8>(),
+            0usize,
+            1u32, // LANDLOCK_CREATE_RULESET_VERSION
+        )
+    };
+    if r < 0 { -i64::from(errno()) } else { r }
+}
+
+/// A one-line file (or "absent"), trimmed.
+fn read_line(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map_or_else(|_| "absent".into(), |s| s.trim().replace('\n', " | "))
+}
+
 #[test]
 fn seccomp_kill_list_runtime() {
     type Probe = fn() -> i32;
@@ -589,4 +681,136 @@ fn exec_runs_worker_and_peer_check() {
     );
     assert_eq!(child.wait().unwrap(), WorkerExit::Exited(0));
     let _ = Duration::ZERO;
+}
+
+/// The plan of the slice-3 controls without seccomp: the unconfined half of each arch-bypass pair.
+#[cfg(target_arch = "x86_64")]
+fn without_seccomp(probe: fn() -> i32) -> SpawnPlan {
+    let controls: Vec<Control> = IMPLEMENTED
+        .into_iter()
+        .filter(|c| *c != Control::Seccomp)
+        .collect();
+    plan(&controls, Some(probe))
+}
+
+/// D35 R-I (x86_64 is a deployment target): the 32-bit `int 0x80` entry cannot bypass the filter. The filter's first
+/// rule kills any `AUDIT_ARCH` other than x86_64; this proves it on a real kernel, not only in `seccomp.rs`'s BPF
+/// interpreter. It can fail: the test plan's filter is the production kill list over a default-ALLOW, so without the
+/// arch rule i386 getpid (20) would be read as x86_64 `writev` and allowed.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn seccomp_kills_the_i386_entry() {
+    let unconfined = run(&without_seccomp(p_int80_getpid));
+    let confined = run(&plan(&IMPLEMENTED, Some(p_int80_getpid)));
+    if unconfined == WorkerExit::Signaled(libc::SIGSEGV) {
+        // a kernel without ia32 emulation faults `int 0x80` before any syscall entry: the confined run cannot be a
+        // success either, but this host cannot show the filter's arch rule at work (NO DATA for the kill half; the
+        // facts file's compat_config line records the kernel's ia32 setting)
+        assert_ne!(confined, WorkerExit::Exited(0));
+        return;
+    }
+    // paired positive: unconfined, the i386 syscall really runs
+    assert_eq!(unconfined, WorkerExit::Exited(0), "unconfined int 0x80");
+    assert_eq!(
+        confined,
+        WorkerExit::Signaled(libc::SIGSYS),
+        "confined int 0x80"
+    );
+}
+
+/// D35 R-I: an x32 syscall number (x86_64 audit arch, bit 30 set) is killed, not looked up in the x86_64 table.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn seccomp_kills_x32_numbers() {
+    // paired positive: unconfined, the call reaches the kernel (ENOSYS without x32 support, a pid with it)
+    assert_eq!(
+        run(&without_seccomp(p_x32_getpid)),
+        WorkerExit::Exited(0),
+        "unconfined x32 getpid"
+    );
+    assert_eq!(
+        run(&plan(&IMPLEMENTED, Some(p_x32_getpid))),
+        WorkerExit::Signaled(libc::SIGSYS),
+        "confined x32 getpid"
+    );
+}
+
+/// D35 R-I: on this kernel, (1) a spawn with every implemented control works, whatever the AppArmor unprivileged
+/// user-namespace restriction says (today's spawn creates no user namespace), and (2) what an unprivileged process
+/// gets from `unshare(CLONE_NEWUSER)` plus its own uid map, which slice 4 (namespaces, uid map) would need. The outcome
+/// must be one of the three consistent states; a written map that does not take effect fails the test. With
+/// `NVSTX_SANDBOX_FACTS=<file>` the raw facts are written there (generic-host evidence, D35; not a CT run record).
+#[test]
+fn generic_host_sandbox_facts() {
+    let uid = rustix::process::getuid().as_raw();
+    UID_MAP_LINE.get_or_init(|| format!("0 {uid} 1\n").into_bytes());
+    let full = run(&plan(&IMPLEMENTED, Some(p_ok)));
+    assert_eq!(
+        full,
+        WorkerExit::Exited(0),
+        "spawn with every implemented control"
+    );
+    let userns = run(&plan(&[Control::ParentDeath], Some(p_userns)));
+    assert!(
+        matches!(userns, WorkerExit::Exited(c) if c == 0 || (64..256).contains(&c)),
+        "user-namespace probe: {}",
+        userns_outcome(userns)
+    );
+    let Some(path) = std::env::var_os("NVSTX_SANDBOX_FACTS") else {
+        return;
+    };
+    let os = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("PRETTY_NAME=")
+                    .map(|v| v.trim_matches('"').to_owned())
+            })
+        })
+        .unwrap_or_else(|| "absent".into());
+    let release = read_line("/proc/sys/kernel/osrelease");
+    let config = std::fs::read_to_string(format!("/boot/config-{release}")).map_or_else(
+        |_| "unreadable".into(),
+        |s| {
+            s.lines()
+                .filter(|l| {
+                    [
+                        "CONFIG_IA32_EMULATION",
+                        "CONFIG_X86_X32_ABI",
+                        "CONFIG_COMPAT=",
+                        "CONFIG_COMPAT ",
+                    ]
+                    .iter()
+                    .any(|k| l.contains(k))
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        },
+    );
+    let facts = [
+        ("arch", std::env::consts::ARCH.to_owned()),
+        ("os", os),
+        ("uname_r", release),
+        ("lsm", read_line("/sys/kernel/security/lsm")),
+        (
+            "apparmor_restrict_unprivileged_userns",
+            read_line("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        ),
+        (
+            "unprivileged_userns_clone",
+            read_line("/proc/sys/kernel/unprivileged_userns_clone"),
+        ),
+        (
+            "max_user_namespaces",
+            read_line("/proc/sys/user/max_user_namespaces"),
+        ),
+        ("own_uid_map", read_line("/proc/self/uid_map")),
+        ("uid", uid.to_string()),
+        ("landlock_abi", landlock_abi().to_string()),
+        ("compat_config", config),
+        ("spawn_all_implemented_controls", format!("{full:?}")),
+        ("userns_probe", userns_outcome(userns)),
+    ];
+    let text: String = facts.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    std::fs::write(path, text).unwrap();
 }
