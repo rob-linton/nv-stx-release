@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# WP-M0-13 PR 3: `TransportProfile.generation` is SEAM-02's `ConfigGeneration` (L2 -> L0).
+[dependencies]
+nv-stx-types = { workspace = true }
+
 # WP-M0-13 (design note D3, D5): test-only. The CRC-32C implementation for tests and for the `ipc-probe` example
 # (crc32c stays test-only in dependency-policy.toml; the product CRC crate is SEAM-04 OD-PF-02), and rustix `net` for
 # the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library itself has no socket code).
