@@ -262,9 +262,10 @@ definition (format from WP-M0-03 task 4) names seed, warm-up, duration cap, rate
 - **Thermal (operator ruling, 1 November 2026):** run as hard as the work needs; never stop or slow a run because of
   temperature alone. `card-guard` samples every 1 s and pulls back only on a throttle signal: CPU `scaling_cur_freq`
   below `scaling_max_freq` under load, any thermal `cooling_device*/cur_state` > 0, kernel or mlx5 thermal/throttle
-  messages, or the boot NVMe's thermal-management transition counters or warning/critical-temperature time
-  increasing. On a signal: stop or reduce the run, record it, wait until the signal clears, continue. Temperatures are
-  still recorded in every run record.
+  messages, or the boot NVMe's thermal-management transition counters or T2 time above the measured idle rate (D31)
+  increasing. On a signal: stop or reduce the run, record it, wait until the signal clears, continue. Temperatures and
+  the boot NVMe's warning-temperature time are still recorded in every run record, never a pull-back; any
+  critical-temperature time growth aborts the run in every mode (operator decision, 1 November 2026 (D32)).
 - **Run length (operator ruling, 1 November 2026, superseding D2):** no run-length cap on fsp01; 24-hour, drift and
   soak runs are allowed and in scope. Every run, short or long, carries a per-run heartbeat source and a heartbeat
   timeout that covers its whole length, enforced by `card-guard` (M0 §11 V05). Card time is still one heavy run at a

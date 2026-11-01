@@ -144,7 +144,8 @@ pub enum OnThrottle {
     /// Pull the run back: stop the workload (performance, fit and footprint runs).
     #[default]
     Stop,
-    /// Keep going and label the run `throttled` (functional CTs).
+    /// Keep going and label the run `throttled` (functional CTs). Aborts still end the run, the boot NVMe's
+    /// critical-temperature time among them (D32).
     Label,
 }
 
@@ -273,10 +274,17 @@ pub struct T2Allowance {
     pub elapsed_s: f64,
 }
 
-/// D25 boot-NVMe throttle rule (XO, 1 November 2026): a new T1 or T2 transition, growth of the T2, warning or
-/// critical time, or T1 time growing faster than the idle baseline. With `t2` set (operator decision, 1 November
-/// 2026, 13:28 "Relax the guard"), T2-time growth is a signal only above the pre-window idle rate plus the margin;
-/// every other counter is unchanged. Returns the counter that fired.
+/// Drive protection (operator decision, 1 November 2026 (D32)): growth of the boot-NVMe critical composite
+/// temperature time ends the run as an abort in every `on_throttle` mode, `stop` and `label` alike. Trigger
+/// `nvme-critical-temperature-time`.
+pub fn nvme_critical(start: &NvmeThermal, now: &NvmeThermal) -> bool {
+    now.critical_time > start.critical_time
+}
+
+/// Boot-NVMe throttle rule (D25 as corrected by D32, 1 November 2026): a new T1 or T2 transition, growth of the T2
+/// time, or T1 time growing faster than the idle baseline. With `t2` set (D31, "Relax the guard"), T2-time growth is a
+/// signal only above the pre-window idle rate plus the margin. Warning-temperature time is recorded, never a signal,
+/// and critical time is the [`nvme_critical`] abort (D32). Returns the counter that fired.
 pub fn nvme_throttled(
     start: &NvmeThermal,
     now: &NvmeThermal,
@@ -299,12 +307,10 @@ pub fn nvme_throttled(
         }
         _ => {}
     }
-    if now.warning_time > start.warning_time {
-        return Some("nvme-warning-temperature-time");
-    }
-    if now.critical_time > start.critical_time {
-        return Some("nvme-critical-temperature-time");
-    }
+    // Warning composite temperature time is a temperature counter, not a throttle signal, so it is recorded
+    // (`GuardResult.nvme_warning`) and never pulls a run back (operator decision, 1 November 2026 (D32), correcting
+    // D25: "Don't arbitrarily throttle yourself based on the temperature"). Critical time is not a throttle signal
+    // either: it is a drive-protection abort in every mode ([`nvme_critical`]).
     let grown = now.t1_time.saturating_sub(start.t1_time) as f64;
     // One second of slack for counter granularity.
     if grown > t1_idle_rate * elapsed_s + 1.0 {
@@ -523,6 +529,10 @@ pub struct GuardResult {
     /// Boot-NVMe T2 time over the run, against the pre-window idle rate (`None` when the smart-log source never ran).
     #[serde(default)]
     pub nvme_t2: Option<NvmeT2Rates>,
+    /// Boot-NVMe warning composite temperature time over the run: recorded, never a pull-back (D32; `None` when the
+    /// smart-log source never ran).
+    #[serde(default)]
+    pub nvme_warning: Option<NvmeWarningTime>,
     /// The fixture root, when the run was a host fixture run (never set on a card run).
     pub fixture_root: Option<String>,
     /// The last samples before the end (at most 5).
@@ -546,6 +556,35 @@ pub struct NvmeT2Rates {
     pub elapsed_s: f64,
     /// In-window growth rate (seconds per second), `None` when no time elapsed.
     pub window_rate: Option<f64>,
+}
+
+/// The warning composite temperature time of a run (minutes, as the drive counts it): recorded in every result and
+/// never a pull-back (operator decision, 1 November 2026 (D32)).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmeWarningTime {
+    /// Warning-temperature time at the baseline sample (minutes).
+    pub baseline: u64,
+    /// At the last sample (minutes).
+    pub end: u64,
+    /// Seconds from the baseline sample to the last sample.
+    pub elapsed_s: f64,
+    /// Growth in minutes per minute of the run, `None` when no time elapsed (about 1 when the drive stays above its
+    /// warning temperature the whole run).
+    pub window_rate: Option<f64>,
+}
+
+impl NvmeWarningTime {
+    /// The warning time between two samples.
+    pub fn new(start: &NvmeThermal, end: &NvmeThermal, elapsed_s: f64) -> Self {
+        let grown = end.warning_time.saturating_sub(start.warning_time) as f64;
+        NvmeWarningTime {
+            baseline: start.warning_time,
+            end: end.warning_time,
+            elapsed_s,
+            window_rate: (elapsed_s > 0.0).then(|| grown / (elapsed_s / 60.0)),
+        }
+    }
 }
 
 impl NvmeT2Rates {
@@ -689,12 +728,10 @@ mod tests {
             "unchanged counters are not a signal"
         );
         type Bump = fn(&mut NvmeThermal);
-        let cases: [(Bump, &str); 5] = [
+        let cases: [(Bump, &str); 3] = [
             (|t| t.t1_count += 1, "nvme-t1-transition"),
             (|t| t.t2_count += 1, "nvme-t2-transition"),
             (|t| t.t2_time += 1, "nvme-t2-time"),
-            (|t| t.warning_time += 1, "nvme-warning-temperature-time"),
-            (|t| t.critical_time += 1, "nvme-critical-temperature-time"),
         ];
         for (bump, name) in cases {
             let mut n = s;
@@ -760,12 +797,56 @@ mod tests {
             nvme_throttled(&s, &t, 30.0, 0.0, allow(1.0, 30.0)),
             Some("nvme-t2-transition")
         );
-        let mut w = s;
-        w.warning_time += 1;
-        assert_eq!(
-            nvme_throttled(&s, &w, 30.0, 0.0, allow(1.0, 30.0)),
-            Some("nvme-warning-temperature-time")
+        let mut c = s;
+        c.critical_time += 1;
+        assert!(
+            nvme_critical(&s, &c),
+            "critical time is the drive-protection abort"
         );
+    }
+
+    #[test]
+    fn d32_warning_time_is_recorded_never_a_signal() {
+        // Window 5's series: warning time grew about one minute per minute and T2 time 1 s/s with the card idle.
+        let s = NvmeThermal {
+            t1_count: 89_052,
+            t2_count: 21_519,
+            t1_time: 1_067_000,
+            t2_time: 302_701,
+            warning_time: 637,
+            ..Default::default()
+        };
+        let mut n = s;
+        n.warning_time += 3;
+        n.t2_time += 180;
+        // PRESERVE: warning-time growth alone, with T2 at its idle rate, is not a signal (with or without an idle
+        // rate's allowance for T2, it is never the warning counter that fires).
+        assert_eq!(nvme_throttled(&s, &n, 180.0, 0.0, allow(1.0, 180.0)), None);
+        let mut w = s;
+        w.warning_time += 50;
+        assert_eq!(nvme_throttled(&s, &w, 30.0, 0.0, None), None);
+        assert!(
+            !nvme_critical(&s, &n),
+            "a warning-only series is not critical"
+        );
+        // DENY: each throttle signal still fires beside the growing warning time, and critical time is the abort.
+        let mut c = n;
+        c.critical_time += 1;
+        assert!(nvme_critical(&s, &c));
+        type Bump = fn(&mut NvmeThermal);
+        let still: [(Bump, &str); 3] = [
+            (|t| t.t1_count += 1, "nvme-t1-transition"),
+            (|t| t.t2_count += 1, "nvme-t2-transition"),
+            (|t| t.t2_time += 400, "nvme-t2-time-above-idle-rate"),
+        ];
+        for (bump, name) in still {
+            let mut t = n;
+            bump(&mut t);
+            assert_eq!(
+                nvme_throttled(&s, &t, 180.0, 0.0, allow(1.0, 180.0)),
+                Some(name)
+            );
+        }
     }
 
     #[test]
