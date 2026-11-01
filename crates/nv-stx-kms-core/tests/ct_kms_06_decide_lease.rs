@@ -11,9 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_kms_core::policy::{
-    AuditIndex, AuditReserveTier, DenyDetail, DenyRow, DomainState, DomainView, KeyVersionState,
-    LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, LeaseState, PolicyView, Recipient,
-    RestorePhase, RevocationSeq, SessionFacts, StateView, VersionView, decide_lease, renew_after,
+    AuditIndex, AuditReserveTier, BepView, DenyDetail, DenyRow, DomainState, DomainView,
+    KeyVersionState, LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, LeaseState, PolicyView,
+    PoolInfo, Recipient, RestorePhase, RevocationSeq, SessionFacts, StateView, VersionView,
+    decide_lease, renew_after,
 };
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
@@ -24,8 +25,8 @@ use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, R
 use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration, TimePolicyGeneration};
 use nv_stx_types::id::{
-    AdmissionId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId, KmsMemberId, LeaseId,
-    NamespaceId, NodeId, SecurityDomainId, TenantId,
+    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId,
+    KmsMemberId, LeaseId, NamespaceId, NodeId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -172,6 +173,7 @@ struct TestState {
     assigned: bool,
     lb_configured: Vec<KeyPurpose>,
     restore_target: bool,
+    beps: Vec<(NamespaceScope, BucketEncryptionProfileId, BepView)>,
 }
 
 fn policy_view() -> PolicyView {
@@ -182,8 +184,14 @@ fn policy_view() -> PolicyView {
         export_permitted: true,
         max_ttl_ms: 900_000,
         required_transport: profile("hybrid-kms"),
+        pool_max_batch: 256,
     }
 }
+fn bep_a() -> BucketEncryptionProfileId {
+    BucketEncryptionProfileId::from_bytes(id16(0xbe)).unwrap()
+}
+/// aes-256-gcm (SEAM-02 §3.11).
+const SUITE_AES_256_GCM: u16 = 0x0202;
 fn version_view(r: KeyRef, state: KeyVersionState) -> VersionView {
     VersionView {
         key: r,
@@ -216,6 +224,14 @@ fn baseline() -> TestState {
         assigned: true,
         lb_configured: Vec::new(),
         restore_target: false,
+        beps: vec![(
+            a,
+            bep_a(),
+            BepView {
+                security_domain: sd(),
+                suite_code: SUITE_AES_256_GCM,
+            },
+        )],
     }
 }
 
@@ -277,6 +293,13 @@ impl StateView for TestState {
     }
     fn is_restore_target(&self, _scope: &NamespaceScope, _r: &Recipient) -> bool {
         self.restore_target
+    }
+    fn bep(&self, scope: &NamespaceScope, bep: BucketEncryptionProfileId) -> Option<BepView> {
+        // Namespace-scoped lookup, as SEAM-22 §3.10 "Pool batches" requires.
+        self.beps
+            .iter()
+            .find(|(s, b, _)| s == scope && *b == bep)
+            .map(|(_, _, v)| *v)
     }
 }
 
@@ -893,7 +916,7 @@ fn ct_kms_06_rows_are_evaluated_in_table_order() {
 #[test]
 fn ct_kms_06_same_state_and_entry_give_the_same_decision_on_every_member() {
     // Three members build their applied state independently from the same log; every decision matches.
-    let members = [baseline(), baseline(), baseline()];
+    let members = [pool_state(), pool_state(), pool_state()];
     let proposals = [
         proposal(),
         LeaseProposal {
@@ -905,6 +928,8 @@ fn ct_kms_06_same_state_and_entry_give_the_same_decision_on_every_member() {
             ..proposal()
         },
         renewal(T0 + 300_000, T0 + 301_000),
+        batch(64),
+        batch(0),
     ];
     for _ in 0..100 {
         for p in &proposals {
@@ -914,4 +939,233 @@ fn ct_kms_06_same_state_and_entry_give_the_same_decision_on_every_member() {
             }
         }
     }
+}
+
+// ---- pool batches (SEAM-22 0.3 §3.10 "Pool batches") -----------------------------------------------------------
+
+const DIGEST: [u8; 32] = [0xd1; 32];
+
+/// The baseline state with pool mode allowed by the policy.
+fn pool_state() -> TestState {
+    let mut v = baseline();
+    v.policies[0].1.modes = vec![ReleaseMode::LeasedWorkingKey, ReleaseMode::PrewrappedPool];
+    v
+}
+/// A pool batch proposal wrapped by the leader under version 1 of the object-record key.
+fn batch(count: u16) -> LeaseProposal {
+    LeaseProposal {
+        kind: LeaseKind::DekBatch {
+            count,
+            bep: bep_a(),
+            suite_code: SUITE_AES_256_GCM,
+            wrapped_digest: DIGEST,
+        },
+        ops: KeyOps::WRAP,
+        mode: ReleaseMode::PrewrappedPool,
+        ..proposal()
+    }
+}
+fn with_batch_kind(count: u16, bep: BucketEncryptionProfileId, suite_code: u16) -> LeaseProposal {
+    LeaseProposal {
+        kind: LeaseKind::DekBatch {
+            count,
+            bep,
+            suite_code,
+            wrapped_digest: DIGEST,
+        },
+        ..batch(count)
+    }
+}
+
+#[test]
+fn ct_kms_06_dek_batch_is_granted_with_its_pool_record() {
+    let (rec, _) = granted(&pool_state(), &batch(64));
+    assert_eq!(
+        rec.pool,
+        Some(PoolInfo {
+            count: 64,
+            wrapped_digest: DIGEST
+        })
+    );
+    assert_eq!(rec.ops, KeyOps::WRAP);
+    assert_eq!(rec.mode, ReleaseMode::PrewrappedPool);
+    assert_eq!(
+        rec.key,
+        kref(scope_a(), KeyPurpose::ObjectRecord, key_id(), 1)
+    );
+    // The largest batch the policy allows is granted; the policy cap, not 256, bounds it.
+    let mut v = pool_state();
+    v.policies[0].1.pool_max_batch = 16;
+    assert_eq!(granted(&v, &batch(16)).0.pool.unwrap().count, 16);
+    granted(&pool_state(), &batch(256));
+}
+
+#[test]
+fn ct_kms_06_dek_batch_shape() {
+    let v = pool_state();
+    for p in [
+        LeaseProposal {
+            ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+            ..batch(8)
+        },
+        LeaseProposal {
+            mode: ReleaseMode::LeasedWorkingKey,
+            ..batch(8)
+        },
+        LeaseProposal {
+            selector: KeySelector::CurrentForWrite,
+            ..batch(8)
+        },
+        batch(0),
+    ] {
+        denied(&v, &p, KeyStatus::ProtocolViolation, DenyRow::Proposal);
+    }
+    // Over the policy's max_batch, and over the protocol cap even when the policy says more.
+    let mut capped = pool_state();
+    capped.policies[0].1.pool_max_batch = 16;
+    denied(
+        &capped,
+        &batch(17),
+        KeyStatus::ProtocolViolation,
+        DenyRow::PoolBatch,
+    );
+    let mut wide = pool_state();
+    wide.policies[0].1.pool_max_batch = 1000;
+    denied(
+        &wide,
+        &batch(257),
+        KeyStatus::ProtocolViolation,
+        DenyRow::PoolBatch,
+    );
+    granted(&wide, &batch(256));
+    // Pool mode must be allowed by the policy (row 8).
+    denied(
+        &baseline(),
+        &batch(8),
+        KeyStatus::ModeNotPermitted,
+        DenyRow::Mode,
+    );
+}
+
+#[test]
+fn ct_kms_06_dek_batch_bep_belongs_to_the_namespace_and_domain() {
+    let v = pool_state();
+    // Missing BEP, and another namespace's BEP: both read the same.
+    let missing = BucketEncryptionProfileId::from_bytes(id16(0xbf)).unwrap();
+    let mut with_foreign = pool_state();
+    let foreign = BucketEncryptionProfileId::from_bytes(id16(0xb0)).unwrap();
+    with_foreign.beps.push((
+        scope_b(),
+        foreign,
+        BepView {
+            security_domain: sd(),
+            suite_code: SUITE_AES_256_GCM,
+        },
+    ));
+    let a = decide_lease(
+        &with_foreign,
+        &with_batch_kind(8, foreign, SUITE_AES_256_GCM),
+    );
+    let b = decide_lease(
+        &with_foreign,
+        &with_batch_kind(8, missing, SUITE_AES_256_GCM),
+    );
+    assert_eq!(a, b);
+    denied(
+        &v,
+        &with_batch_kind(8, missing, SUITE_AES_256_GCM),
+        KeyStatus::NamespaceMismatch,
+        DenyRow::Namespace,
+    );
+    // A BEP bound to another security domain.
+    let mut other_sd = pool_state();
+    other_sd.beps[0].2.security_domain = SecurityDomainId::from_bytes(id16(0x5e)).unwrap();
+    denied(
+        &other_sd,
+        &batch(8),
+        KeyStatus::NamespaceMismatch,
+        DenyRow::Namespace,
+    );
+    // A suite other than the BEP's.
+    denied(
+        &v,
+        &with_batch_kind(8, bep_a(), 0x0203),
+        KeyStatus::EnvelopeInvalid,
+        DenyRow::Namespace,
+    );
+}
+
+#[test]
+fn ct_kms_06_dek_batch_never_for_a_none_or_invalid_suite_bep() {
+    // PRESERVE: the aes-256-gcm BEP with a matching proposal is granted.
+    granted(&pool_state(), &batch(8));
+    // DENY: a BEP whose own suite is `none` (0x0201) or the invalid 0x0000 is refused even when the proposal carries
+    // the same code (SEAM-02 INV-DM-13, INV-DM-14: a `none` bucket never receives payload keys).
+    for suite in [0x0201, 0x0000] {
+        let mut v = pool_state();
+        v.beps[0].2.suite_code = suite;
+        denied(
+            &v,
+            &with_batch_kind(8, bep_a(), suite),
+            KeyStatus::EnvelopeInvalid,
+            DenyRow::Namespace,
+        );
+    }
+}
+
+#[test]
+fn ct_kms_06_dek_batch_needs_an_active_version_and_an_active_domain() {
+    // §3.7: no IssueDekBatch on DecryptOnly (a rotation between wrapping and apply refuses the batch).
+    let mut v = pool_state();
+    v.versions[0].1.state = KeyVersionState::DecryptOnly;
+    denied(
+        &v,
+        &batch(8),
+        KeyStatus::KeyUnavailable,
+        DenyRow::KeyVersion,
+    );
+    // Never a restore-staging lease, even for the restore target.
+    let mut v = pool_state();
+    let d = v.domains.get_mut(&scope_a()).unwrap();
+    d.state = DomainState::Restoring;
+    d.restore_phase = Some(RestorePhase::Staging);
+    v.restore_target = true;
+    denied(
+        &v,
+        &batch(8),
+        KeyStatus::NamespaceInactive,
+        DenyRow::DomainState,
+    );
+}
+
+#[test]
+fn ct_kms_06_pool_lease_is_not_renewed() {
+    let mut v = pool_state();
+    let (rec, _) = granted(&v, &batch(8));
+    v.leases.push((scope_a(), rec));
+    v.feed_valid_until = Some(UnixMillis::from_millis(T0 + 900_000));
+    let renew = LeaseProposal {
+        kind: LeaseKind::Renew,
+        leader_received_at: now(T0 + 300_000, T0 + 301_000),
+        ..batch(8)
+    };
+    denied(&v, &renew, KeyStatus::ProtocolViolation, DenyRow::Renewal);
+    // A working-key lease of the same state still renews.
+    let (wk, _) = granted(
+        &v,
+        &LeaseProposal {
+            lease_id: LeaseId::from_bytes(id16(0x23)).unwrap(),
+            ..proposal()
+        },
+    );
+    v.leases.push((scope_a(), wk));
+    granted(
+        &v,
+        &LeaseProposal {
+            kind: LeaseKind::Renew,
+            lease_id: LeaseId::from_bytes(id16(0x23)).unwrap(),
+            leader_received_at: now(T0 + 300_000, T0 + 301_000),
+            ..proposal()
+        },
+    );
 }

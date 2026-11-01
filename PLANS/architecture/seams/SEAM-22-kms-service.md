@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -600,7 +600,7 @@ pub struct LeaseProposal {                        // log entry payload (encrypte
     pub request_id: KeyRequestId, pub body_digest: [u8; 32], // body_digest serves RequestDedup, not decide_lease
     pub lease_id: LeaseId,                        // (0.2) Acquire: a fresh ID drawn by the leader through the kernel route (OD-KMS-27, closed); Renew: the lease renewed
     pub session: SessionFacts,
-    pub kind: LeaseKind,                          // Acquire | Renew | DekBatch{count} | Unwrap{items} | Rewrap{to}
+    pub kind: LeaseKind,                          // Acquire | Renew | DekBatch{count, bep, suite_code, wrapped_digest} (0.3) | Unwrap{items} | Rewrap{to}
     pub domain: KeyDomain, pub selector: KeySelector, pub ops: KeyOps, pub mode: ReleaseMode,
     pub requested_ttl_ms: u32,
     pub leader_received_at: QualifiedNow,         // SEAM-06 interval at the leader; audit, and rows 2 and 9 use its upper bound
@@ -621,11 +621,30 @@ SPKI), row 2b (session, at HELLO), row 7 (consensus), rows 10-11 (leader pre-che
 K1 `AuditIndex`; the current `RevocationSeq`; the K1 audit reserve tier; whether an admission is in `AdmissionFloor`;
 the time until which the verifier feed counts as fresh (none ⇒ stale, refused); the domain projection (state,
 restore phase, security domains, `required_transport`); the policy projection (`policy_generation`, `allowed_roles`,
-`modes`, `export_permitted`, `max_ttl_ms`, `required_transport`); the current version of a `KeyDomain`; a key version
-**looked up within one namespace scope** by `(key_id, version)`; a lease by `(scope, lease_id)`; whether the
-instance is assigned to the namespace; the LB's configured purposes; whether the recipient is the admitted restore
-target. In the first M0 slice `LeaseKind` is `Acquire | Renew`; `DekBatch`, `Unwrap` and `Rewrap` are decided by the
-same rows plus their own item checks (random DEK generation, `WrapContext v1` re-derivation) in a later slice.
+`modes`, `export_permitted`, `max_ttl_ms`, `required_transport`, and (0.3) `pool.max_batch`); the current version of a
+`KeyDomain`; a key version **looked up within one namespace scope** by `(key_id, version)`; (0.3) a
+`BucketEncryptionProfile` looked up within one namespace scope (its security domain and suite code); a lease by
+`(scope, lease_id)`; whether the instance is assigned to the namespace; the LB's configured purposes; whether the
+recipient is the admitted restore target. `LeaseKind` is `Acquire | Renew` (0.2) and `DekBatch` (0.3); `Unwrap` and
+`Rewrap` are decided by the same rows plus their own item checks (`WrapContext v1` re-derivation, an unchanged
+provider and profile) in a later slice.
+
+[PROPOSED] (0.3) **Pool batches** (`IssueDekBatch`, SEAM-15 mode 2). Random DEKs cannot be drawn at apply, where every
+member must decide alike, so **the leader generates the batch and wraps it before proposing**, under the exact key
+version it resolved (`selector = Exact`; a `CurrentForWrite` batch proposal is refused). The proposal carries
+`DekBatch { count, bep, suite_code, wrapped_digest }`; the plaintext DEKs stay in the proposing leader's locked memory
+and never enter the log, so only that leader answers (row 13); if it loses leadership the batch is lost and the
+client's retry yields a new batch (SEAM-15 `IssueDekBatch`: not idempotent). `wrapped_digest` = SHA-256(`count` u16 ‖
+for each item: length u16 ‖ `wrapped_dek_value`), big-endian, recorded in `LeaseRecord.pool` for audit. Shape
+(`PROTOCOL_VIOLATION`): `ops = WRAP` exactly, `mode = prewrapped-pool`, `count` in `1..=min(256, pool.max_batch)`.
+Row 5 adds the BEP: missing in the session's namespace (another namespace's BEP reads as missing) or bound to another
+security domain is `NAMESPACE_MISMATCH`; a BEP whose `suite_code` is `none` (0x0201) or 0x0000 is refused
+(`ENVELOPE_INVALID`): a `none` bucket never receives payload keys (SEAM-02 INV-DM-13, INV-DM-14); a `suite_code` other
+than the BEP's is `ENVELOPE_INVALID`. Row 6 requires the
+wrapping version to be `Active` at apply (§3.7: no `IssueDekBatch` on `DecryptOnly`), so a rotation between wrapping and
+apply refuses the batch. A batch is never a restore-staging lease (row 3), and a pool lease is not renewed
+(`PROTOCOL_VIOLATION`): its DEKs end with it, and a new batch replaces it. The grant records
+`pool = {count, wrapped_digest}`.
 
 [PROPOSED] (0.2) **Renewal.** A `Renew` needs an `Active` lease `lease_id` in the session scope with the same
 recipient (`node_id`, `instance_id`, `role`) and the same key, ops and mode as the proposal; a missing or
@@ -635,6 +654,7 @@ against the lease's key version; the renewed record keeps `lease_id`, takes `ren
 `issued_at` and `ttl_ms`. A row 9 clamp that leaves no lease time is refused: `DENIED_ADMISSION` when the evidence
 term is 0, `DENIED_POLICY` when the policy's `max_ttl_ms` is 0. An `Acquire` whose `lease_id` already names a lease
 of the scope is `PROTOCOL_VIOLATION`.
+
 | # | Check (SEAM-15 §3.13 row) | Where | Failure (`KeyStatus`) | Tag |
 |---|---|---|---|---|
 | 1 | Negotiated TLS version/suite/group meets the scope's required transport profile | session (at HELLO) and apply (policy may have tightened) | `TRANSPORT_PROFILE_MISMATCH` | [ARCH] (MVP §10 L714, L730) |
@@ -1842,3 +1862,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §2 and §9 fsp01 facts name the D26 pin (firmware 32.50.1002, BFB `bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod`, DOCA 3.5.0098, Ubuntu 24.04.4, glibc 2.39); the §9 thermal note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); the development state location `/var/lib/nv-stx/dev/kms` already matches D28 (a); share expiry and unseal window unchanged; version unchanged (editorial, no contract change) |
 | 0.1 | 1 November 2026 | OD-KMS-25 closed (a) by the SEAM-22 document owner: the §3.6 `NXK1` Bytes column corrected to 60 (StoreValueContext), 80 (BackupSectionContext) and 66 (TpmBundleContext); a future `authority_epoch` binding would be new kinds 0x0502/0x0602; OD-KMS-26 records the XO decision that (a) is the recorded default (still open until the OD-KMS-04 review); WP-M0-16 task 2b implements the three contexts, `kms-store-gcm-v1` and CT-KMS-37; version unchanged (0.1, pre-freeze) |
 | 0.2 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease`, CT-KMS-06). §3.10: `LeaseProposal.lease_id` (the leader's fresh ID for `Acquire`, the renewed lease for `Renew`; `LeaseKind::Renew` carries no ID), because a pure apply-time decision cannot draw a random ID and SEAM-02 INV-DM-24 forbids deriving one; the leader's nv-stx-kms draws it through the kernel route (OD-KMS-27, closed: the nv-stx-kernel allocation API of SEAM-01 §3.5, enforced by `ct_ws_23_kms_mints_through_the_kernel`; SEAM-02 OD-DM-17 (c)), and `nv-stx-kms-core` mints nothing; `SessionFacts.evidence_expires` for the row 9 evidence term and `admitted_role` in `Recipient`; `SessionScope` = `NamespaceScope`; `Granted { record, renew_after_ms }`; `DenyDetail { row, code }`; `StateView` reads listed; apply-time rows (1, 2 expiry, 2a, 3, 4, 5, 6, 8, 9, 12) evaluated in table order with the first refusal returned; renewal rules; the exact row 9 jitter function; row 6 looks a key version up only within the session's namespace scope, so another namespace's key reads as missing (no cross-namespace disclosure); `DekBatch`, `Unwrap`, `Rewrap` named as a later slice. §12: OD-KMS-27 (`LeaseId` issuance route) recorded and closed by XO ruling (1 November 2026): the kernel route, no `mint-ids` grant to nv-stx-kms. No record, wire or ID change; no INV or CT added or renumbered |
+| 0.3 | 1 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`decide_lease` slice 2, CT-KMS-06). §3.10: `LeaseKind::DekBatch { count, bep, suite_code, wrapped_digest }` and a "Pool batches" paragraph: the leader generates and wraps the batch before proposing (plaintext DEKs never in the log; only the proposing leader answers; a lost batch is replaced by the client's retry), `selector = Exact`, the `wrapped_digest` definition, the shape checks (`ops = WRAP`, `mode = prewrapped-pool`, `count` within `pool.max_batch` and 256), row 5 BEP checks (namespace-scoped lookup, security domain, a `none` (0x0201) or 0x0000 BEP suite refused per SEAM-02 INV-DM-13/-14, `suite_code` mismatch → `ENVELOPE_INVALID`), row 6 `Active` only, no restore-staging batch and no pool-lease renewal; `StateView` gains the namespace-scoped BEP read and `PolicyView` `pool.max_batch`. A missing blank line before the row table is restored. No record, wire or ID change; no INV, CT or OD added or renumbered |

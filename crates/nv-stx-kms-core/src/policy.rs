@@ -9,7 +9,8 @@
 //!
 //! Rows decided here (in table order, first refusal returned): 1, 2 (expiry), 2a, 3, 4, 5, 6, 8, 9 and 12. Rows 2
 //! (signature, audience, SPKI), 2b, 7, 10, 11 and 13 are decided at the session, by consensus or by the leader.
-//! First slice: [`LeaseKind::Acquire`] and [`LeaseKind::Renew`]; `DekBatch`, `Unwrap` and `Rewrap` follow.
+//! Kinds: [`LeaseKind::Acquire`] and [`LeaseKind::Renew`] (slice 1, SEAM-22 0.2) and [`LeaseKind::DekBatch`] (slice 2,
+//! 0.3); `Unwrap` and `Rewrap` follow.
 
 use std::collections::BTreeSet;
 
@@ -23,7 +24,8 @@ use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::canon::Cbe;
 use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration};
 use nv_stx_types::id::{
-    AdmissionId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId, LeaseId, NodeId, SecurityDomainId,
+    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId,
+    LeaseId, NodeId, SecurityDomainId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -152,7 +154,36 @@ pub enum LeaseKind {
     Acquire,
     /// Renewal of the lease `lease_id`.
     Renew,
+    /// A pool batch (SEAM-22 §3.10 "Pool batches", 0.3): generated and wrapped by the leader before proposing, under
+    /// the `Exact` version selected; the plaintext DEKs never enter the log.
+    DekBatch {
+        /// DEKs in the batch, `1..=min(256, pool.max_batch)`.
+        count: u16,
+        /// The bucket encryption profile the batch's wrap contexts bind (one BEP per pool).
+        bep: BucketEncryptionProfileId,
+        /// The record encryption suite code (`ReprTag.code`, SEAM-02 §3.11) the wrap contexts bind.
+        suite_code: u16,
+        /// SHA-256(`count` u16 ‖ for each item: length u16 ‖ `wrapped_dek_value`), computed by the leader.
+        wrapped_digest: [u8; 32],
+    },
 }
+
+/// Projection of a `BucketEncryptionProfile` (SEAM-02 §3.10) that a pool batch is checked against (row 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BepView {
+    /// The security domain the profile is bound to.
+    pub security_domain: SecurityDomainId,
+    /// Its record encryption suite code.
+    pub suite_code: u16,
+}
+
+/// The largest batch any policy may allow (SEAM-15 `IssueDekBatch`, count ≤ 256).
+pub const MAX_DEK_BATCH: u16 = 256;
+
+/// Encryption suite code `none` (SEAM-02 §3.11): such a bucket never receives payload keys.
+pub const SUITE_NONE: u16 = 0x0201;
+/// Code 0x0000 is invalid in every representation family (SEAM-02 §3.11).
+pub const SUITE_INVALID: u16 = 0x0000;
 
 /// The `IssueLease` log-entry payload (SEAM-22 §3.10 `LeaseProposal`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +241,8 @@ pub struct PolicyView {
     pub max_ttl_ms: u32,
     /// Transport profile the policy requires.
     pub required_transport: ProfileRef,
+    /// `pool.max_batch` (mode 2 only).
+    pub pool_max_batch: u16,
 }
 
 /// Projection of a `KeyVersionRecord` (SEAM-22 §3.7) that [`decide_lease`] reads.
@@ -304,6 +337,8 @@ pub trait StateView {
     fn lb_configured(&self, scope: &NamespaceScope) -> Vec<KeyPurpose>;
     /// Whether the recipient is the admitted target of the namespace's restore (SEAM-24 V6).
     fn is_restore_target(&self, scope: &NamespaceScope, recipient: &Recipient) -> bool;
+    /// A bucket encryption profile, looked up **only within `scope`** (row 5 for pool batches).
+    fn bep(&self, scope: &NamespaceScope, bep: BucketEncryptionProfileId) -> Option<BepView>;
 }
 
 /// The step that refused (SEAM-22 §3.10 row numbers in the variant docs).
@@ -333,6 +368,8 @@ pub enum DenyRow {
     Ttl,
     /// Row 12: K1 audit reserve.
     AuditReserve,
+    /// Pool batch count outside `1..=min(256, pool.max_batch)`.
+    PoolBatch,
 }
 
 /// Why a proposal was refused.
@@ -394,10 +431,17 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
         // SEAM-22 INV-KMS-05: a session decides only for its own namespace scope.
         return Err(refuse(KeyStatus::NamespaceMismatch, DenyRow::Proposal));
     }
+    if let LeaseKind::DekBatch { count, .. } = p.kind {
+        // Pool batch shape (SEAM-22 §3.10 "Pool batches"): wrap only, pool mode, a version fixed by the leader.
+        let exact = matches!(p.selector, KeySelector::Exact { .. });
+        if p.ops != KeyOps::WRAP || p.mode != ReleaseMode::PrewrappedPool || !exact || count == 0 {
+            return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Proposal));
+        }
+    }
 
     // Renewal resolution (SEAM-22 §3.10 "Renewal").
     let prior = match p.kind {
-        LeaseKind::Acquire => {
+        LeaseKind::Acquire | LeaseKind::DekBatch { .. } => {
             if view.lease(&scope, p.lease_id).is_some() {
                 return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Proposal));
             }
@@ -472,6 +516,33 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
         && !domain.security_domains.contains(&sd)
     {
         return Err(refuse(KeyStatus::NamespaceMismatch, DenyRow::Namespace));
+    }
+    // Row 5, pool batches: the BEP belongs to this namespace (another namespace's reads as missing) and to the domain.
+    if let LeaseKind::DekBatch {
+        count,
+        bep,
+        suite_code,
+        ..
+    } = p.kind
+    {
+        let profile = view
+            .bep(&scope, bep)
+            .ok_or(refuse(KeyStatus::NamespaceMismatch, DenyRow::Namespace))?;
+        if Some(profile.security_domain) != p.domain.security_domain() {
+            return Err(refuse(KeyStatus::NamespaceMismatch, DenyRow::Namespace));
+        }
+        // SEAM-15 INV-KEY-01: a `none` bucket (or an invalid suite) never receives payload keys, whatever the proposal
+        // says (SEAM-02 INV-DM-13, INV-DM-14); checked before the suite comparison so a matching `none` is refused.
+        if matches!(profile.suite_code, SUITE_NONE | SUITE_INVALID) {
+            return Err(refuse(KeyStatus::EnvelopeInvalid, DenyRow::Namespace));
+        }
+        // SEAM-15 INV-KEY-14: every wrapped DEK binds the BEP and its suite; a batch for another suite is refused.
+        if profile.suite_code != suite_code {
+            return Err(refuse(KeyStatus::EnvelopeInvalid, DenyRow::Namespace));
+        }
+        if count > policy.pool_max_batch.min(MAX_DEK_BATCH) {
+            return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::PoolBatch));
+        }
     }
 
     // Row 6: the selected version, looked up only within this namespace (another namespace's key reads as missing).
@@ -565,7 +636,17 @@ fn decide<V: StateView + ?Sized>(view: &V, p: &LeaseProposal) -> Result<LeaseDec
             revocation_seq_at_issue: view.revocation_seq(),
             policy_generation: policy.policy_generation,
             transport_digest,
-            pool: None,
+            pool: match p.kind {
+                LeaseKind::DekBatch {
+                    count,
+                    wrapped_digest,
+                    ..
+                } => Some(PoolInfo {
+                    count,
+                    wrapped_digest,
+                }),
+                LeaseKind::Acquire | LeaseKind::Renew => None,
+            },
             audit,
         }),
         renew_after_ms,
@@ -588,6 +669,11 @@ fn resolve_renewal<V: StateView + ?Sized>(
                 && l.recipient.role == r.role
         })
         .ok_or(refuse(KeyStatus::LeaseUnknown, DenyRow::Renewal))?;
+    // A pool lease is not renewed: its single-use DEKs end with it and a new batch replaces it (SEAM-22 §3.10).
+    // SEAM-15 INV-KEY-13: each DEK is fresh and used once; extending a batch would stretch pre-drawn DEKs.
+    if lease.pool.is_some() {
+        return Err(refuse(KeyStatus::ProtocolViolation, DenyRow::Renewal));
+    }
     // SEAM-15 INV-KEY-07: a timeout or uncertainty never extends a lease: possibly expired means refused.
     let earliest_end = lease
         .issued_at
