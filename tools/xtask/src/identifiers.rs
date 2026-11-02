@@ -315,10 +315,10 @@ pub fn check(
     Ok(f)
 }
 
-/// The files of the tree as remote-cargo syncs them (`git ls-files -c -o --exclude-standard`), read from disk. A
-/// listing without `Cargo.toml` and the grandfather list, or a failed `git`, is an error (NO DATA), never an empty
-/// pass.
-pub fn tracked_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+/// The files under `scope` of the tree as remote-cargo syncs them (`git ls-files -c -o --exclude-standard`), read from
+/// disk; files outside `scope` are never read. The whole listing must contain `Cargo.toml` and the grandfather list, so
+/// a missing listing or a failed `git` is an error (NO DATA), never an empty pass.
+pub fn tracked_files(root: &Path, scope: &str) -> Result<Vec<(String, Vec<u8>)>> {
     let out = run_capture(Command::new("git").current_dir(root).args([
         "ls-files",
         "-z",
@@ -336,8 +336,8 @@ pub fn tracked_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
             );
         }
     }
-    let mut files = Vec::with_capacity(paths.len());
-    for p in paths {
+    let mut files = Vec::new();
+    for p in paths.into_iter().filter(|p| in_scope(p, scope)) {
         let full = root.join(p);
         // A path deleted from the work tree but still in the index, a submodule or a symlink is not file content.
         match std::fs::symlink_metadata(&full) {
@@ -356,14 +356,10 @@ pub fn tracked_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
 
 /// Entry point: scans `scope` (default `evidence/`) against the committed list and the baked ceiling.
 pub fn run(root: &Path, scope: Option<&str>) -> Result<bool> {
-    let files = tracked_files(root)?;
+    let scope = scope.unwrap_or(DEFAULT_SCOPE);
+    let files = tracked_files(root, scope)?;
     let entries = parse_exemptions(&read(&root.join(EXEMPTIONS_PATH))?)?;
-    let f = check(
-        &files,
-        &entries,
-        INITIAL_IDENTIFIER_EXEMPTIONS,
-        scope.unwrap_or(DEFAULT_SCOPE),
-    )?;
+    let f = check(&files, &entries, INITIAL_IDENTIFIER_EXEMPTIONS, scope)?;
     Ok(f.report("check-secrets (identifiers)"))
 }
 
@@ -604,7 +600,7 @@ mod tests {
         std::fs::write(d.join("Cargo.toml"), "[workspace]\n").unwrap();
         // Outside any repository `git ls-files` fails; inside some other checkout it does not list our files. Either
         // way the floor refuses.
-        let r = tracked_files(&d);
+        let r = tracked_files(&d, DEFAULT_SCOPE);
         std::fs::remove_dir_all(&d).ok();
         assert!(r.is_err(), "an unlisted tree must be NO DATA");
     }
@@ -631,7 +627,10 @@ mod tests {
                 e.path
             );
         }
-        let files = tracked_files(&root).expect("HARNESS: git ls-files of the repository");
+        let files =
+            tracked_files(&root, DEFAULT_SCOPE).expect("HARNESS: git ls-files of the repository");
+        // Only the scope is read: nothing outside evidence/ is returned.
+        assert!(!files.is_empty() && files.iter().all(|(p, _)| in_scope(p, DEFAULT_SCOPE)));
         let f = check(
             &files,
             &entries,

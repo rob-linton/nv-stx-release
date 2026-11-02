@@ -17,7 +17,8 @@ pub fn compiled() -> Result<Vec<(&'static str, Regex)>> {
 }
 
 /// Entry point: the deny-pattern scan of `path` (default `evidence/`), then the identifier scan (SEAM-01 0.22,
-/// INV-WS-58) of every tracked text file, or of `path` when one is given. Both always run; the gate passes only when
+/// INV-WS-58) of the tracked text files under `evidence/`, or under `path` when one is given. Both always run; the gate
+/// passes only when
 /// both do. An identifier scan that cannot list the tree is an error, never a pass.
 pub fn run(root: &Path, path: Option<&str>) -> Result<bool> {
     let deny = scan_evidence(root, path)?;

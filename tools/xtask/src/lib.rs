@@ -41,7 +41,8 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
-                                    identifier scan of every tracked text file (or PATH) (§3.21, INV-WS-58)
+                                    identifier scan of the tracked text files under evidence/ (or PATH)
+                                    (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
