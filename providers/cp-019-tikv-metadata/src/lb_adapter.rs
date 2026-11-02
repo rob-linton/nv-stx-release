@@ -125,7 +125,8 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C: CredentialAuthority> LbAdap
             .derive(scope, &req.access_key_id, req.date, &req.region, peer)
             .map_err(auth_error)?;
         let answer = CredentialAnswer {
-            k_signing: SigningKey::new(*derived.k_signing),
+            // borrowed from the authority's Zeroizing key; no by-value temporary of the key (nv-stx review on #493)
+            k_signing: SigningKey::from_bytes(&derived.k_signing),
             credential: derived.credential,
             principal: derived.principal,
             namespace_id: derived.namespace_id,
@@ -138,11 +139,25 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C: CredentialAuthority> LbAdap
             not_after_ms: derived.not_after_ms,
         };
         // SEAM-03 INV-MD-34: an answer never crosses into another namespace's endpoint
-        answer
-            .check_namespace(&scope.namespace)
-            .map_err(|_| not_assigned())?;
-        wire::encode_credential_answer(&answer).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))
+        if answer.check_namespace(&scope.namespace).is_err() {
+            // the authority answered for a namespace other than the one it was asked for: an invariant broke. The
+            // record names the endpoint and both namespaces, never the key
+            tracing::error!(
+                endpoint = ?req.endpoint,
+                endpoint_namespace = ?scope.namespace,
+                answer_namespace = ?answer.namespace_id,
+                "md.lb_adapter: credential answer for another namespace refused"
+            );
+            return Err(not_assigned());
+        }
+        encode_answer(&answer)
     }
+}
+
+/// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists
+/// are bounded at the source), so it is an internal error, not a malformed request (nv-stx review on #493).
+fn encode_answer(answer: &CredentialAnswer) -> Result<Zeroizing<Vec<u8>>, NvStxError> {
+    wire::encode_credential_answer(answer).map_err(|_| error(err::ERR_INTERNAL))
 }
 
 #[cfg(test)]

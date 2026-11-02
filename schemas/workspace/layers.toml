@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.41
+# x-nv-stx-seam-version: 0.42
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -83,6 +83,9 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 # 0.39: AuthenticatedNamespaceAuthority::for_test, the walking skeleton's tests (D36 S2b-2 B1). A sealed kernel feature
 # is exempt from [kernel-features] (INV-WS-09), because this table's rule is stricter
 "nv-stx-kernel/test-doubles"   = ["nv-stx-storage", "nv-stx-object-io"]
+# 0.42: LbAdapterFixture::for_test, the LB adapter's skeleton stand-ins (SEAM-03 §3.16 (c), OD-MD-29; D36 D12 part 2b).
+# Only nv-stx-storage's tests (the skeleton harness, D9's exec-server tests); object-io never links a provider
+"nv-stx-cp-019-tikv-metadata/test-doubles" = ["nv-stx-storage"]
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes

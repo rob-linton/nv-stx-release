@@ -223,6 +223,13 @@ impl SigningKey {
     pub fn new(k: [u8; 32]) -> Self {
         Self(k)
     }
+    /// A key copied from a borrowed buffer straight into this key's own storage: no by-value temporary of the key is
+    /// made, and the source stays with its owner to wipe (for example a SEAM-14 `Zeroizing` key).
+    pub fn from_bytes(k: &[u8; 32]) -> Self {
+        let mut s = Self([0; 32]);
+        s.0.copy_from_slice(k);
+        s
+    }
     /// The key bytes, for the HMAC that signs the request; never for logs, audit or errors.
     pub fn expose(&self) -> &[u8; 32] {
         &self.0
