@@ -1,0 +1,8 @@
+{
+  "description": "Hand-written golden values for the ADM domain, partial (SEAM-20 §3.4 layout: domain 0x15 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0). Only the two codes SEAM-20 §3.21 approves a per-code http override for are registered, at their SEAM-21 §6.1 table positions (ADM_RATE_LIMITED row 6, ADM_PREAUTH_BUDGET row 8); the other §6.1 rows wait for SEAM-21's own fragment. Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from SEAM-20 §3.6's ADM rows (overloaded, backoff) and SEAM-21 §6.1 (retry backoff; every refusal before work, effect none). Independent of the generator and of schemas/errors/adm.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x15",
+  "codes": {
+    "ADM_RATE_LIMITED": "0x15000006 overloaded backoff none",
+    "ADM_PREAUTH_BUDGET": "0x15000008 overloaded backoff none"
+  }
+}

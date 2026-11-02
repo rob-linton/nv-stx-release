@@ -28,6 +28,10 @@ pub struct CodeEntry {
     message_id: &'static str,
     message: &'static str,
     status: CodeStatus,
+    /// The approved per-code management HTTP status (SEAM-20 §3.21), or 0 for the kind's status. The
+    /// `errors-registry` generator sets it only for a row of §3.21's "Approved per-code `http` overrides" table, read
+    /// from the seam document (CT-ERR-01).
+    http: u16,
 }
 
 impl CodeEntry {
@@ -54,6 +58,24 @@ impl CodeEntry {
             message_id,
             message,
             status,
+            http: 0,
+        }
+    }
+
+    /// Used by the generated tables only, for a code with a SEAM-20 §3.21 approved `http` override (the generator
+    /// emits it for no other code).
+    pub(crate) const fn with_http(mut self, status: u16) -> Self {
+        self.http = status;
+        self
+    }
+
+    /// The approved per-code management HTTP status (SEAM-20 §3.21), or `None` when the code renders its kind's
+    /// status. It applies to the management problem document only: S3, RPC and CLI renderings stay kind-based.
+    pub const fn http_override(&self) -> Option<u16> {
+        if self.http == 0 {
+            None
+        } else {
+            Some(self.http)
         }
     }
 
@@ -319,6 +341,12 @@ mod tests {
                 "NET_",
                 0x0C,
                 25,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/adm/codes.v1.json"),
+                "ADM_",
+                0x15,
+                2,
             ),
         ] {
             let mut seen = 0;

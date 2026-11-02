@@ -89,6 +89,56 @@ struct Code {
     message: String,
     status: String,
     source: String,
+    /// The SEAM-20 §3.21 approved management HTTP status, or 0 for the kind's.
+    http: i64,
+}
+
+/// One row of SEAM-20 §3.21's "Approved per-code `http` overrides" table: (code name, kind public code, status).
+pub type ApprovedHttp = (String, String, i64);
+
+/// SEAM-20's document, whose §3.21 table is the only source of approved per-code `http` overrides (CT-ERR-01).
+pub const SEAM20_DOC: &str = "PLANS/architecture/seams/SEAM-20-errors-retries.md";
+
+/// Reads §3.21's "Approved per-code `http` overrides" table: every row's code names (a row may list several, each in
+/// backticks), its kind and its status. A missing table, an empty one or a status outside 400-599 is an error, never
+/// an empty list taken as "nothing approved".
+pub fn parse_approved_http(doc: &str) -> Result<Vec<ApprovedHttp>, String> {
+    let start = doc
+        .find("Approved per-code `http` overrides")
+        .ok_or("SEAM-20 §3.21: no \"Approved per-code `http` overrides\" table")?;
+    let rest = &doc[start..];
+    let head = rest.find("| Code | Kind | HTTP | Reason |").ok_or(
+        "SEAM-20 §3.21: the approved table has no `| Code | Kind | HTTP | Reason |` header",
+    )?;
+    let mut out = vec![];
+    for line in rest[head..]
+        .lines()
+        .skip(2)
+        .take_while(|l| l.starts_with("| "))
+    {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [codes, kind, http, _reason] = cells.as_slice() else {
+            return Err(format!(
+                "SEAM-20 §3.21: an approved row is not four cells: {line}"
+            ));
+        };
+        let status: i64 = http
+            .parse()
+            .map_err(|_| format!("SEAM-20 §3.21: status `{http}` is not a number: {line}"))?;
+        if !(400..=599).contains(&status) {
+            return Err(format!(
+                "SEAM-20 §3.21: status {status} is not 400-599: {line}"
+            ));
+        }
+        let kind = kind.trim_matches('`').to_owned();
+        for name in codes.split(',').map(|n| n.trim().trim_matches('`')) {
+            out.push((name.to_owned(), kind.clone(), status));
+        }
+    }
+    if out.is_empty() {
+        return Err("SEAM-20 §3.21: the approved per-code `http` table has no rows".to_owned());
+    }
+    Ok(out)
 }
 
 /// One validated fragment.
@@ -352,6 +402,7 @@ fn parse_fragment(
     text: &str,
     kinds: &Kinds,
     catalogue_code: &dyn Fn(&str) -> Option<String>,
+    approved: &[ApprovedHttp],
     errs: &mut Vec<String>,
 ) -> Option<Fragment> {
     let t: toml::Table = match toml::from_str(text) {
@@ -474,7 +525,7 @@ fn parse_fragment(
             &what,
             errs,
         );
-        let c = Code {
+        let mut c = Code {
             name: get_str(row, "name", &what, errs),
             ordinal: get_int(row, "ordinal", &what, errs),
             kind: get_str(row, "kind", &what, errs),
@@ -486,6 +537,7 @@ fn parse_fragment(
             message: get_str(row, "message", &what, errs),
             status: get_str(row, "status", &what, errs),
             source: get_str(row, "source", &what, errs),
+            http: 0,
         };
         if row.get("retry_allowed").is_none() {
             errs.push(format!("{what}: `retry_allowed` is required"));
@@ -572,11 +624,21 @@ fn parse_fragment(
                 "{what}: a per-code s3 override needs the §3.20 mapping table, which is not registered yet"
             )),
         }
-        match row.get("http") {
-            None => {}
-            Some(Value::Integer(0)) => {}
-            Some(_) => errs.push(format!(
-                "{what}: a per-code http override must be on the §3.21 approved list (none approved in this registry version)"
+        // SEAM-20 OD-ERR-04: §3.21 (CT-ERR-01), a per-code management status only as a row of the approved table, with the row's
+        // kind and status; an approved code must declare it, or it would render its kind's status.
+        let row_ok = approved.iter().find(|(n, _, _)| *n == c.name);
+        match (row.get("http"), row_ok) {
+            (None | Some(Value::Integer(0)), None) => {}
+            (None | Some(Value::Integer(0)), Some((_, _, s))) => errs.push(format!(
+                "{what}: SEAM-20 §3.21 approves http = {s} for this code, so the fragment must declare it"
+            )),
+            (Some(Value::Integer(h)), Some((_, k, s))) if h == s && *k == c.kind => c.http = *h,
+            (Some(v), Some((_, k, s))) => errs.push(format!(
+                "{what}: http = {v} with kind `{}` is not SEAM-20 §3.21's approved row (kind `{k}`, http {s})",
+                c.kind
+            )),
+            (Some(_), None) => errs.push(format!(
+                "{what}: a per-code http override must be a row of SEAM-20 §3.21's approved table"
             )),
         }
         if row.get("sdk").is_some_and(|v| !v.is_bool()) {
@@ -867,7 +929,13 @@ fn render_fragment(fr: &Fragment) -> Result<String> {
         writeln!(b, "        {:?},", c.message_id)?;
         writeln!(b, "        {:?},", c.message)?;
         writeln!(b, "        CodeStatus::{},", camel(&c.status))?;
-        writeln!(b, "    ),")?;
+        if c.http == 0 {
+            writeln!(b, "    ),")?;
+        } else {
+            // SEAM-20 OD-ERR-04: §3.21, only an approved row reaches here (parse_fragment); every other entry is unchanged.
+            writeln!(b, "    )")?;
+            writeln!(b, "    .with_http({}),", c.http)?;
+        }
     }
     writeln!(b, "];")?;
     let h = header_for(NAME, VERSION, &fr.path, &fr.sha, &b);
@@ -895,13 +963,14 @@ pub fn generate_from(
     fragments: &[(String, String)],
     wiring: &str,
     catalogue_code: &dyn Fn(&str) -> Option<String>,
+    approved: &[ApprovedHttp],
 ) -> Result<Vec<(String, String)>> {
     let mut errs = vec![];
     let kinds = parse_kinds(KINDS, kinds_text, &mut errs);
     let mut frags = vec![];
     let mut domains = BTreeMap::new();
     for (p, t) in fragments {
-        if let Some(f) = parse_fragment(p, t, &kinds, catalogue_code, &mut errs) {
+        if let Some(f) = parse_fragment(p, t, &kinds, catalogue_code, approved, &mut errs) {
             if let Some(prev) = domains.insert(f.domain, p.clone()) {
                 errs.push(format!(
                     "{p}: domain {:#04x} already used by {prev}",
@@ -970,9 +1039,15 @@ pub fn generate(root: &Path) -> Result<Vec<(String, String)>> {
         }
     }
     let wiring = read(&root.join(WIRING)).unwrap_or_default();
-    generate_from(&kinds_text, &fragments, &wiring, &|seam| {
-        cat.get(seam).map(|e| e.code.clone())
-    })
+    let approved = parse_approved_http(&read(&root.join(SEAM20_DOC))?)
+        .map_err(|e| anyhow::anyhow!("CT-ERR-01: {e}"))?;
+    generate_from(
+        &kinds_text,
+        &fragments,
+        &wiring,
+        &|seam| cat.get(seam).map(|e| e.code.clone()),
+        &approved,
+    )
 }
 
 #[cfg(test)]
@@ -1036,12 +1111,93 @@ note = "never used"
     }
 
     fn run(kinds: &str, frag: &str, wiring: &str) -> Result<Vec<(String, String)>> {
+        run_approved(kinds, frag, wiring, &[])
+    }
+
+    fn run_approved(
+        kinds: &str,
+        frag: &str,
+        wiring: &str,
+        approved: &[ApprovedHttp],
+    ) -> Result<Vec<(String, String)>> {
         generate_from(
             kinds,
             &[("schemas/errors/err.v1.toml".to_owned(), frag.to_owned())],
             wiring,
             &cat,
+            approved,
         )
+    }
+
+    /// SEAM-20 §3.21 (CT-ERR-01), both halves. PRESERVE: an approved row's code with the row's kind and status is
+    /// accepted and emitted with `.with_http(N)`, and the other entry of the same fragment is emitted unchanged. DENY:
+    /// another status, another kind, an approved code without its `http`, and an `http` on a code the table does not
+    /// list are each refused.
+    #[test]
+    fn ct_err_01_http_only_from_the_approved_table() {
+        let approved = vec![("ERR_INTERNAL".to_owned(), "internal".to_owned(), 503)];
+        let with = |h: &str| {
+            FRAG_OK.replacen(
+                "status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"",
+                &format!("status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"\n{h}"),
+                1,
+            )
+        };
+        let out = run_approved(KINDS_OK, &with("http = 503"), WIRING_OK, &approved).unwrap();
+        let err_rs = &out.iter().find(|(p, _)| p.ends_with("/err.rs")).unwrap().1;
+        assert_eq!(err_rs.matches(".with_http(").count(), 1, "{err_rs}");
+        assert!(err_rs.contains("    )\n    .with_http(503),\n"), "{err_rs}");
+        let plain = run(KINDS_OK, FRAG_OK, WIRING_OK).unwrap();
+        assert!(!plain.iter().any(|(_, t)| t.contains(".with_http(")));
+        for (frag, approved, needle) in [
+            (
+                with("http = 429"),
+                approved.clone(),
+                "not SEAM-20 §3.21's approved row",
+            ),
+            (
+                with("http = 503"),
+                vec![("ERR_INTERNAL".to_owned(), "outcome_unknown".to_owned(), 503)],
+                "not SEAM-20 §3.21's approved row",
+            ),
+            (FRAG_OK.to_owned(), approved.clone(), "must declare it"),
+            (with("http = 503"), vec![], "approved table"),
+        ] {
+            let e = run_approved(KINDS_OK, &frag, WIRING_OK, &approved).expect_err(needle);
+            assert!(e.to_string().contains(needle), "{needle} not in: {e}");
+        }
+    }
+
+    /// The §3.21 table reader: a row may name several codes; a missing table, an empty one or a status that is not an
+    /// HTTP error is an error, never "nothing approved".
+    #[test]
+    fn ct_err_01_reads_the_approved_table() {
+        let doc = "x\nApproved per-code `http` overrides [PROPOSED] (y):\n\n| Code | Kind | HTTP | Reason |\n|---|---|---|---|\n| `A_X`, `A_Y` | `overloaded` | 429 | r |\n| `B_Z` | `not_ready` | 400 | r |\n\nAfter.\n";
+        assert_eq!(
+            parse_approved_http(doc).unwrap(),
+            vec![
+                ("A_X".to_owned(), "overloaded".to_owned(), 429),
+                ("A_Y".to_owned(), "overloaded".to_owned(), 429),
+                ("B_Z".to_owned(), "not_ready".to_owned(), 400),
+            ]
+        );
+        assert!(parse_approved_http("no table here").is_err());
+        assert!(
+            parse_approved_http(
+                &doc.replace("| `B_Z` | `not_ready` | 400 | r |\n", "")
+                    .replace("| `A_X`, `A_Y` | `overloaded` | 429 | r |\n", "")
+            )
+            .is_err()
+        );
+        assert!(parse_approved_http(&doc.replace("429", "200")).is_err());
+    }
+
+    /// The real document: SEAM-20 §3.21 approves exactly the seven codes of its table.
+    #[test]
+    fn ct_err_01_the_seam_document_approves_seven_codes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let a = parse_approved_http(&read(&root.join(SEAM20_DOC)).unwrap()).unwrap();
+        assert_eq!(a.len(), 7, "{a:?}");
     }
 
     #[test]

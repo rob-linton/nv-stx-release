@@ -1,0 +1,46 @@
+x-nv-stx-seam = "SEAM-21"
+x-nv-stx-seam-version = "0.3"
+
+# SEAM-21 admission-quotas codes, domain 0x15 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)). PARTIAL DOMAIN.
+# Meanings: the SEAM-21 §6.1 table; kind and retry: SEAM-20 §3.6's ADM rows (`overloaded`, `backoff`), which match
+# §6.1's retry and management columns. Only the two codes with a SEAM-20 §3.21 approved per-code `http = 429` override
+# are registered here (XO order, 3 November 2026, with SEAM-20's per-code http support): ADM_RATE_LIMITED and
+# ADM_PREAUTH_BUDGET, at their §6.1 table positions, ordinals 6 and 8. The other 20 §6.1 rows wait for SEAM-21's own
+# fragment, which registers them at their table positions (1-5, 7, 9-22), so that completion is additive: no ordinal
+# here moves, and no other 0x15 ordinal is registered until then. Effect `none`: each refuses before any work. The
+# override is the management problem document's status only; the S3 rendering stays SEAM-07's (`503 SlowDown`, or a
+# refused connection or handshake for ADM_PREAUTH_BUDGET at those stages). Messages name no tenant, principal, account
+# or source, and a pre-authentication refusal reveals nothing about any account (INV-ERR-07). Names, ordinals and kinds
+# are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01)
+# and emits crates/nv-stx-errors/src/generated/adm.rs; never edit the generated file by hand.
+
+domain = 0x15
+prefix = "ADM"
+
+[[code]]
+name           = "ADM_RATE_LIMITED"
+ordinal        = 6
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "adm.rate_limited"
+message        = "Rate limit reached; retry later."
+status         = "active"
+since          = "0.3"
+http           = 429
+source         = "[PROPOSED]; SEAM-21 §6.1 row 6 (rate or concurrency share exhausted; honour Retry-After); SEAM-20 §3.6 ADM row; SEAM-20 §3.21 approved http = 429"
+
+[[code]]
+name           = "ADM_PREAUTH_BUDGET"
+ordinal        = 8
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "adm.preauth_budget"
+message        = "Too many requests; retry later."
+status         = "active"
+since          = "0.3"
+http           = 429
+source         = "[PROPOSED]; SEAM-21 §6.1 row 8, §3.16 (pre-authentication budget exhausted; also raised by SEAM-12 PreAuthGate); SEAM-20 §3.6 ADM row; SEAM-20 §3.21 approved http = 429"
