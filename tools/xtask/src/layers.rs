@@ -770,6 +770,10 @@ pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
         "nv-stx-kernel/test-doubles",
         "AuthenticatedNamespaceAuthority",
     ),
+    (
+        "nv-stx-cp-019-tikv-metadata/test-doubles",
+        "LbAdapterFixture",
+    ),
 ];
 
 /// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
@@ -1292,6 +1296,8 @@ mod tests {
         cp019
             .deps
             .extend(test_pkg(CP019, json!({}), &["nv-stx-metadata"]).deps);
+        // CP-019 owns a sealed feature too since 0.40 (LbAdapterFixture); the owner declares it, as the real one does
+        cp019.features.insert("test-doubles".into(), vec![]);
         let ok = ws(vec![owner(), cp019]);
         let f = check_dev_only_features(&ok, &l);
         assert!(f.ok(), "{f:?}");
@@ -1428,6 +1434,78 @@ mod tests {
             .collect();
         assert_eq!(sealed, ruled);
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
+    }
+
+    /// CT-WS-23 (SEAM-01 0.40, D36 D12 part 2b): `nv-stx-cp-019-tikv-metadata/test-doubles` (`LbAdapterFixture::for_test`,
+    /// SEAM-03 OD-MD-29) is sealed to nv-stx-storage's `[dev-dependencies]` only, and its constructor stays in CP-019
+    /// and storage's test code.
+    #[test]
+    fn ct_ws_23_cp019_test_doubles_are_sealed_to_storage() {
+        const SEALED: &str = "nv-stx-cp-019-tikv-metadata/test-doubles";
+        const FIX: &str = "let f = LbAdapterFixture::for_test(parts);\n";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get(SEALED),
+            Some(&vec!["nv-stx-storage".to_owned()])
+        );
+        let cp019 = || {
+            let mut p = test_pkg(
+                "nv-stx-cp-019-tikv-metadata",
+                json!({}),
+                &["nv-stx-metadata"],
+            );
+            p.features.insert("test-doubles".into(), vec![]);
+            p
+        };
+        let with_dev = |pkg: &str, normal: &str, dev: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[normal]);
+            let mut d = test_pkg(pkg, json!({}), &[dev]).deps;
+            d[0].kind = DepKind::Dev;
+            p.deps.extend(d);
+            p
+        };
+        // PRESERVE: storage enables it on its [dev-dependencies] edge, beside its product edge to CP-019
+        let ok = ws(vec![
+            cp019(),
+            with_dev("nv-stx-storage", "nv-stx-cp-019-tikv-metadata", SEALED),
+        ]);
+        let f = check_dev_only_features(&ok, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: storage's normal edge, object-io's and lb's dev edges, and a [features] entry naming it
+        let mut normal = test_pkg("nv-stx-storage", json!({}), &[]);
+        normal.deps = test_pkg(
+            "nv-stx-storage",
+            json!({}),
+            &["nv-stx-cp-019-tikv-metadata/test-doubles"],
+        )
+        .deps;
+        let mut feature_entry = test_pkg(
+            "nv-stx-storage",
+            json!({}),
+            &["nv-stx-cp-019-tikv-metadata"],
+        );
+        feature_entry
+            .features
+            .insert("skeleton".into(), vec![SEALED.into()]);
+        for (name, p) in [
+            ("storage normal edge", normal),
+            (
+                "object-io dev edge",
+                with_dev("nv-stx-object-io", "nv-stx-types", SEALED),
+            ),
+            ("lb dev edge", with_dev("nv-stx-lb", "nv-stx-types", SEALED)),
+            ("storage [features] entry", feature_entry),
+        ] {
+            let bad = ws(vec![cp019(), p]);
+            assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
+        }
+        // call sites. PRESERVE: CP-019 itself and storage's tests; DENY: storage's product code and lb's tests
+        let check =
+            |pkg: &str, rel: &str| dev_only_constructor_violations(pkg, rel, FIX, false, &l);
+        assert!(check("nv-stx-cp-019-tikv-metadata", "src/lb_adapter.rs").is_empty());
+        assert!(check("nv-stx-storage", "tests/skeleton.rs").is_empty());
+        assert!(!check("nv-stx-storage", "src/main.rs").is_empty());
+        assert!(!check("nv-stx-lb", "tests/gateway.rs").is_empty());
     }
 
     /// CT-WS-23 (SEAM-01 0.39, #463 review F1): a `[mint.dev-only]` constructor is named only by its owner and in the
