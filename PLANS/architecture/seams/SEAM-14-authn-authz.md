@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.11 (draft for M0 freeze) |
+| Version | 0.12 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -1340,8 +1340,8 @@ pub struct CapHeader {
     pub flags: u16,                           // bit0 attenuated, bit1 renewable; other bits must be 0
     pub capability_id: ScopedCapabilityId,    // 16 B CSPRNG (OD-AUZ-25: not DM's feature `CapabilityId`)
     pub parent: Option<ScopedCapabilityId>,   // set when attenuated; chain depth ≤ 3
-    pub issuer: ServiceInstanceRef,           // DM (NodeId + ServiceRole)
-    pub holder: HolderBinding,                // worker + instance generation + execution generation + device context
+    pub issuer: InstanceRef,                  // (0.12) SEAM-11 InstanceId + InstanceGeneration of the issuing kernel
+    pub holder: HolderBinding,                // (0.12) holder instance + device context digest
     pub session_key_id: u32,                  // = SEAM-08 HELLO_ACK `cap_key_id` of the carrying session (§3.15.1)
     pub issued_at_ms: u64,                    // issuer TrustedClock, or 0 when untrusted (OD-AUZ-05)
     pub ttl_ms: u32,                          // default 30_000, max 300_000
@@ -1360,14 +1360,29 @@ pub struct CapBody {
 // DM-CBE struct codes (SEAM-02 §3.16a, SEAM-14 block 0x14xx): 0x1401 `CapHeader v1`, 0x1402 `CapBody v1`;
 // each struct is encoded as 2-byte struct code + 2-byte schema version (1) + fields in declared order.
 
-pub struct HolderBinding {
-    pub worker: ServiceInstanceRef,
-    pub instance_generation: InstanceGeneration,     // SEAM-11/SEAM-02: +1 on every process start, re-admission
-                                                     //   or role re-authorization
-    pub execution_generation: ExecutionGeneration,   // SEAM-08 ExecutionRef
-    pub device_context_digest: [u8; 16],
+pub struct HolderBinding {                          // (0.12)
+    pub instance: InstanceRef,                       // SEAM-11 InstanceId + InstanceGeneration: +1 on every process
+                                                     //   start, re-admission or role re-authorization
+    pub device_context_digest: [u8; 16],             // below; never all zero
 }
+// The encoded token (header + body + tag) is at most 4,096 bytes, at the encoder and at the decoder (step 1), which is
+// SEAM-08 `Dispatch.capability`'s bound (0.12).
 ```
+
+[PROPOSED] (0.12, D36 D4b) **Holder.** The holder is named by SEAM-11 `InstanceRef`, as SEAM-08 `ExecutionRef` names
+it, which settles OD-TOP-24 for capabilities; the issuer likewise. The execution binding is not in the token: the
+SEAM-08 stream binds the `ExecutionRef`, and SEAM-08 §3.8 check 3 compares it there. **Device context digest:**
+`device_context_digest = SHA-256("nvstx-cap-device-v1" ‖ node_id (16) ‖ device_decision.admission_id (16) ‖
+service_key_spki_sha256 (32))[..16]`, over three fields of the holder's current SEAM-13 `ServiceAdmissionDecision`
+(keys 7, 30 and 33, §3.10 there). The issuer computes it from the holder's verified HELLO `admission_result`; the
+holder computes it from its own decision, so no new HELLO field is needed. It names the card, the admitted device
+lineage (stable across renewals; admission currency is step 6, so the generation is not hashed) and the holder's
+service key (non-transferable). An all-zero digest is refused at mint and at step 3a. A later device-context term
+(for example the SEAM-09/SEAM-26 RDMA device ownership) is a new label `nvstx-cap-device-v2`, never a silent change.
+
+[PROPOSED] (0.12) **`CapOps` bits** (u32; append-only; an unknown bit is refused at step 1; attenuation only clears
+bits): 0 `READ`, 1 `STAGE`, 2 `PUBLISH`, 3 `RECONSTRUCT`, 4 `DECODE`, 5 `DELETE`, 6 `LIST`, 7 `HEAD`. A token's ops
+must be non-empty and allowed for its kind (table below).
 
 [ARCH] Removed or replaced instances are fenced and writes under old epochs are rejected (MVP §12 L973); SEAM-11
 advances `InstanceGeneration` on every process start and rejects messages carrying an old one. [PROPOSED]
@@ -1378,7 +1393,7 @@ SEAM-11 name the worker by SEAM-11 `InstanceId`; reconciling that with SEAM-02 `
 | `CapKind` | Code | Issuer → holder | Typical ops |
 |---|---|---|---|
 | `ObjectRead` | 1 | lb kernel → storage worker | read range, reconstruct, decode |
-| `ObjectStage` | 2 | lb kernel → storage worker | stage PUT / part bytes |
+| `ObjectStage` | 2 | lb kernel → storage worker | stage PUT / part bytes; (0.12) a single-shot PUT `Dispatch` carries one `ObjectStage` token whose ops are `STAGE` and `PUBLISH`, because a `Dispatch` carries one capability. That grants nothing a permit does not also gate: the worker publishes only after its own permit match on the same `ExecutionRef` (SEAM-08 INV-RPC-06, SEAM-09 INV-TR-12), and step 5 re-runs at publication |
 | `ObjectPublish` | 3 | lb kernel → storage worker | publish under G1-G13 (SEAM-05) |
 | `MetadataRead` | 4 | lb kernel → storage worker | HEAD, LIST page, search page |
 | `ObjectDelete` | 5 | lb kernel → storage worker | delete marker / version delete |
@@ -1399,8 +1414,8 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
 |---|---|---|---|
 | 1 | Decode with DM-CBE/1 bounds (≤ 4 KiB); unknown version, kind, flag bit, struct code or critical extension ⇒ reject | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 | 2 | MAC under the receiving session's key for `session_key_id` (§3.15.1), constant-time | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
-| 3a | `holder.worker` and `holder.device_context_digest` equal this worker and its device context: a mismatch is a security event, audited, and the same token is never presented again | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
-| 3b | `holder.instance_generation` equals this worker's current instance generation from the session HELLO and `execution_generation` matches the `ExecutionRef`: a stale value means the holder restarted or the execution was re-dispatched (reselect) | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
+| 3a | `holder.instance.id` and `holder.device_context_digest` equal this worker's `InstanceId` and its device context digest (0.12): a mismatch is a security event, audited, and the same token is never presented again | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+| 3b | `holder.instance.generation` equals this worker's current instance generation from the session HELLO: a stale value means the holder restarted (reselect). (0.12) The execution generation is the SEAM-08 stream's `ExecutionRef` check, not a token field | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
 | 4 | Lifetime: `now_local - first_seen_local ≤ ttl_ms` on the holder's monotonic clock, and, when both issuer and holder have trusted time, `issued_at_ms + ttl_ms ≥ trusted_now` | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 | 5 | Request fields (tenant, namespace, bucket, key, generation, range, operation) ⊆ body | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 | 6 | `admission` current for the holder (SEAM-13), `policy` and `guard_digest` current or refreshable by re-reading the guard set; writer fence current where present | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
@@ -1907,7 +1922,7 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_ASSURANCE_INSUFFICIENT` | Step-up required | after step-up | n/a | 401 + required AAL |
 | `AUZ_PROVIDER_UNAVAILABLE` | External provider failed or timed out | yes, same provider | n/a | 503 `provider_unavailable` |
 | `AUZ_TXN_EXPIRED`, `AUZ_TXN_FENCED`, `AUZ_REPLAY` | Login transaction expired, fenced by provider change, or replayed | restart login | n/a | 401 |
-| `AUZ_RATE_LIMITED` | Login-attempt throttle (§3.5.1): a per-account or per-(account, source) backoff is active; the same response for existing and unknown accounts; pre-authentication budgets raise SEAM-21 `ADM_PREAUTH_BUDGET` instead | after `Retry-After` (whole seconds until the backoff ends, §3.5.1) | n/a (S3 pre-authentication budgets are `ADM_PREAUTH_BUDGET`) | 429: kind `overloaded` with a per-code `http = 429` override, as SEAM-20 §3.6 registers for `ADM_PREAUTH_BUDGET` (requested from SEAM-20) |
+| `AUZ_RATE_LIMITED` | Login-attempt throttle (§3.5.1): a per-account or per-(account, source) backoff is active; the same response for existing and unknown accounts; pre-authentication budgets raise SEAM-21 `ADM_PREAUTH_BUDGET` instead | after `Retry-After` (whole seconds until the backoff ends, §3.5.1) | n/a (S3 pre-authentication budgets are `ADM_PREAUTH_BUDGET`) | 429: kind `overloaded` with a per-code `http = 429` override, as SEAM-20 §3.6 registers for `ADM_PREAUTH_BUDGET` (registered: SEAM-20 0.16, AUZ ordinal 30, #488) |
 | `AUZ_TOKEN_INVALID`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED` | Token MAC/audience wrong, expired, or session revoked | refresh or re-login | n/a | 401 |
 | `AUZ_TIME_UNTRUSTED` | Trusted time unavailable for an expiry decision | yes | `503 ServiceUnavailable` | 503 |
 | `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED` | AKID not found in this namespace, or not active | no | `403 InvalidAccessKeyId` | 401 |
@@ -2187,7 +2202,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | SEAM-17 management-api (MGT) | Routes, OpenAPI action requirements, `ProductDispatch(Authorization)` to CP-018 in nv-stx-storage over the SCC pair `ProductDispatch`/`ProductDispatchResult`, including the host-internal operation `internal.auz.evaluate` (§3.2.1, §3.21.1; cross-card reach OD-MGT-19), `/v1/auth`, `/v1/me`, `/v1/recovery`, `/dev/v1`; owns the token wire shape (§3.10.2), the first-node-administrator claim sequence and `POST /local/v1/node/claim` on `agent.mgmt.local` (§3.10.3), the `node-root` local principal (§3.10.4, OD-MGT-13), the CLI grammar (`--local --authority node`, groups `login`/`logout`/`me`/`user`/`role`/`identity`, §3.24) and the expanded identity `/s3-credentials` paths (§3.20); AUZ owns the session semantics and lifetimes behind them (OD-AUZ-14); every `RouteSpec.action` is `mgmt:` + `OperationName` (§3.9, OD-AUZ-09); `Audience` text forms include `Kms` and drop the retired `Dev` (OD-AUZ-18) | `ActionDescriptor`, error rendering, `LoginTransactionId` = `challenge_id`, `nvx1*_` token prefixes, `EnrollmentClaimId` |
 | SEAM-18 telemetry-audit (TEL) | Audit envelope and ordering, redaction, the kind registry `audit-kinds.v1.yaml` to which AUZ contributes rows (§3.21) | `auz.*`, `s3.access.*`, `mgt.session.*`, `mgt.credential.*`, `mgt.break_glass.*` kinds; `auz-audit-details.v1.json` |
 | SEAM-19 deployment-runtime (DEP) | Host-journal layout and record registry; AUZ is payload owner of `0x8060` `LocalAccountVerifier` and `0x0061` `SessionRevocation` and co-owner of `0x8012` `RecoveryPolicy` (§3.19) | `host-journal-auz.v1.cddl` |
-| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` needs the `http = 429` override (requested); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18) | `AUZ_*` codes |
+| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` carries the `http = 429` override (registered in SEAM-20 0.16, AUZ 30); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18) | `AUZ_*` codes |
 | SEAM-21 admission-quotas (ADM) | Actor attribution after identity is established; pre-authentication budgets (`ADM_PREAUTH_BUDGET`, §6), checked before the §3.5.1 login-attempt throttle, which keys its source window on the encoded SEAM-21 `SourceKey` (OD-ADM-16) without a crate edge; `budget.extend` is `CapKind::BudgetExtend` (12, §3.15), which the storage kernel mints for its in-process CP-019 `InfraCatalog` under SEAM-21 OD-ADM-09 (b1) | `PrincipalId` in reservations; `CapKind::BudgetExtend` (12), OD-ADM-09 |
 | SEAM-22 kms-service (KMS) | Key-administrator role separation; nv-stx-kms never sees AUZ sessions or tokens: every `KmsAdminRequest` carries a `KmsAdminAssertion` that the KMS verifies itself (§3.20.1; OD-AUZ-27 shared with OD-KMS-15) | `namespace.key-admin`, `system.kms-admin`, `node.kms-officer`, `Audience::Kms(KeyAuthorityId)` |
 | SEAM-23 console-distribution (CON) | Console authority, device grants (`console:` + console operation name, §3.9), delegated node grant, console enrollment claims (`EnrollmentClaimId`, §3.2) | `node.console-delegate`, `ConsoleMgmt` audience |
@@ -2418,3 +2433,4 @@ follow the same append-only rule.
 | 0.9 | 2 November 2026 | AUZ codes become registrable (lane nv-stx7, owner; D36, prerequisite of the WP-D0-16 `SigningKeyProvider` sub-slice; HELD for the XO's GO and nv-stx's SEAM-20 cross-check). §6 gains a [PROPOSED] kind-and-retry table. It gives every `AUZ_*` code a SEAM-20 §3.3 kind whose §3.21 management status equals the existing "Management rendering" column, and a §3.10 `RetryClass`. It agrees with each SEAM-20 §3.6 seed row, so it supersedes those seeds. SEAM-20 §3.6 makes owner codes unregistrable without both. New `schemas/errors/auz.v1.toml` (domain `0x0E`) registers 29 codes in table order. `AUZ_RATE_LIMITED` waits for the generator to express SEAM-20 §3.21's approved `http = 429` override, then takes the next free ordinal. No code meaning, rendering, INV, CT or OD changes. `SEAM_VERSION` is 0.9 |
 | 0.10 | 2 November 2026 | D35.2 slice 1 (lane nv-stx7, owner; text only; with SEAM-13 0.12, SEAM-15 0.13, SEAM-22 0.12 and SEAM-02 0.17), from the reviewed addendum #385. §3.8: production custody of the `s3-credential-seal` ring (delivered members in memory only, process-wide protection, re-delivery after current admission; the `sealed_secret` bytes and AAD unchanged); the ring-outage concealment rule for the nv-stx-lb grant cache (refetch on a signature failure, single-flight and ≤ 1 s reuse keyed by the full grant-cache key `(endpoint namespace, access key ID, date, region)`, a refetch replaces or evicts the entry, valid requests served only within the ≤ 5 s deadline, the pre-authentication budget charged before the lookup, waiters bounded by the head deadline; both residuals named; nv-stx8's review of #412; implemented in WP-D0-16 S2). New OD-AUZ-29 (ring availability; default (a) with (c), operator decision). No code beyond `SEAM_VERSION` 0.10 and the `auz.v1.toml` header |
 | 0.11 | 3 November 2026 | WP-D0-05 slice S3a (lane nv-stx3; HELD for nv-stx7's review). §3.4 gains the implementation of the verify path, in `nv_stx_auth::local`: `PasswordPolicy` (default and floor, a below-floor policy refused at construction), Argon2id-only `PhcString` verification with `needs_rehash`, the 2 hash permits, the dummy verifier for unknown logins, and one `AUZ_LOGIN_FAILED` for every failure after one computation (INV-AUZ-41). After nv-stx7's review of #457: stored costs outside the floor and a new ceiling (m 262,144 KiB, t 10, p 4) are `Malformed`, never authenticated or computed (F1, INV-AUZ-44; memory bound under the hash permits); a malformed verifier computes the dummy (A1); a post-match store failure is `AUZ_LOGIN_FAILED`, never a distinct answer (A2); the permit wait is bounded by the broker's `PreAuthGate` budget (A3). `verify(realm, &LoginName, &SecretBytes)` takes the broker's `LoginTransaction` when §3.5 lands; the record's `policy_id` is the verifier's own PHC parameters. `AuthError::LoginFailed` (`AUZ_LOGIN_FAILED`, already registered). CT-AUZ-04's unit part, with the RFC 9106 §5.3 Argon2id vector as oracle. Uses argon2 0.6.0 as a normal dependency, allowed by SEAM-01 0.29. `SEAM_VERSION` 0.11 |
+| 0.12 | 3 November 2026 | D36 D4b (lane nv-stx7, routed by the XO on 3 November 2026; HELD; reviewer nv-stx or nv-stx3 per the XO; consumer nv-stx8; builds on SEAM-02 0.22 `CapabilityBinding`, #498). §3.15: the holder and the issuer are SEAM-11 `InstanceRef` (OD-TOP-24 settled for capabilities); `execution_generation` leaves the token because the SEAM-08 stream binds the `ExecutionRef` (step 3b); `device_context_digest` is defined over three fields of the holder's SEAM-13 `ServiceAdmissionDecision`, so no HELLO field is added; the encoded token is ≤ 4,096 bytes at both ends; the `CapOps` bit table; a single-shot PUT `Dispatch` carries one `ObjectStage` token with `STAGE` and `PUBLISH` (publication still gated by the permit, SEAM-08 INV-RPC-06). §6 and §11: `AUZ_RATE_LIMITED` registered (SEAM-20 0.16, AUZ 30). No INV, OD, error code or [ARCH] statement changed. `SEAM_VERSION` 0.12 |
