@@ -71,6 +71,12 @@ pub struct SeccompPolicy {
 /// `seccomp_worker` runs, not chosen by hand (design note §3.5 step 3 holds the command and the counts). It must be
 /// re-derived whenever the SDK runtime changes. `execveat` stays allowed after exec because the filter is inherited;
 /// Landlock `EXECUTE` limits what can be exec'd to the package tree and the runtime libraries.
+///
+/// The trace was taken on the development workstation (glibc 2.43), whose `abort()` makes no `rt_sigprocmask` call.
+/// glibc 2.35's abort path does (x86_64 syscall 14): on the x86_64 builder (Ubuntu 22.04, glibc 2.35) a panicking
+/// worker was killed with SIGSYS instead of aborting (kernel audit `syscall=14`; `allowlist_keeps_a_panic_a_panic`
+/// red at f4b6a410, 2 November 2026), so it is on the list, as on the aarch64 list derived on glibc 2.35. It changes
+/// only the calling thread's signal mask and cannot hold off the broker's kill, which is `SIGKILL` through a pidfd.
 #[cfg(target_arch = "x86_64")]
 pub const WORKER_ALLOW: &[&str] = &[
     "access",
@@ -97,6 +103,7 @@ pub const WORKER_ALLOW: &[&str] = &[
     "recvfrom",
     "rseq",
     "rt_sigaction",
+    "rt_sigprocmask",
     "set_robust_list",
     "set_tid_address",
     "sigaltstack",
@@ -329,6 +336,25 @@ impl SandboxPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin panic must end in SIGABRT, not a sandbox kill, on every glibc the product runs on: the abort path's
+    /// calls are on each derived list, `rt_sigprocmask` included (glibc 2.35's `abort()` makes it; glibc 2.43's does
+    /// not, so a list traced on 2.43 alone misses it). This guard fails on any host if the rule is removed. Its
+    /// behavioural oracle is `allowlist_keeps_a_panic_a_panic` on a glibc 2.35 host (the x86_64 builder: SIGSYS without
+    /// the rule, SIGABRT with it).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn abort_path_syscalls_are_on_every_qualified_list() {
+        for s in [
+            "rt_sigprocmask",
+            "rt_sigaction",
+            "tgkill",
+            "getpid",
+            "gettid",
+        ] {
+            assert!(WORKER_ALLOW.contains(&s), "{s} missing from WORKER_ALLOW");
+        }
+    }
 
     #[test]
     fn ct_ext_36_policy_defaults_match_seam_16() {
