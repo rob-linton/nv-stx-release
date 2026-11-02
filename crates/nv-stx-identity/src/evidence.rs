@@ -39,6 +39,34 @@ pub trait IdentityTypes {
     /// Whether `requester` is the verifier role hosted on `node` (SEAM-13 §3.17: the signer refuses
     /// "any decision requested by the subject's own verifier role").
     fn is_verifier_on(requester: &Self::Requester, node: &Self::NodeId) -> bool;
+
+    /// The deployment profile a hardware class belongs to (SEAM-19 §3.28; SEAM-13 §3.27, 0.13). The admission table
+    /// refuses a row whose evidence format is not one of that profile's (INV-ID-52). This is the only place a class's
+    /// profile is decided.
+    fn class_profile(class: &Self::HardwareClass) -> DeploymentProfile;
+}
+
+/// The deployment profile of a hardware class (SEAM-19 §3.28 `bluefield` | `generic-host`), as SEAM-13 §3.8 (0.13)
+/// reads it for evidence admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeploymentProfile {
+    /// A BlueField card: NVIDIA device evidence (`Bf3SpdmRedfishV1`, `Bf4Pending`) or `DevelopmentNone`.
+    Bluefield,
+    /// A generic host: `Tpm20QuoteV1` or `DevelopmentNone`; never NVIDIA evidence.
+    GenericHost,
+}
+
+impl DeploymentProfile {
+    /// Whether `format` may be admitted for a class of this profile (SEAM-13 §3.8 0.13; INV-ID-52).
+    pub const fn admits(self, format: EvidenceFormat) -> bool {
+        match format {
+            EvidenceFormat::DevelopmentNone => true,
+            EvidenceFormat::Bf3SpdmRedfishV1 | EvidenceFormat::Bf4Pending => {
+                matches!(self, DeploymentProfile::Bluefield)
+            }
+            EvidenceFormat::Tpm20QuoteV1 => matches!(self, DeploymentProfile::GenericHost),
+        }
+    }
 }
 
 /// The `ID_*` codes this crate raises (SEAM-13 §6.1; kinds and retry classes are the §6.1 rows).
@@ -123,6 +151,9 @@ pub enum EvidenceFormat {
     Bf4Pending,
     /// Development trust domain only; yields no `HardwareMeasured` claim (INV-ID-45).
     DevelopmentNone,
+    /// A TPM 2.0 (or AWS NitroTPM) `TPM2_Quote` on a generic host (SEAM-13 §3.27.1, 0.13; container v1 in
+    /// `crate::tpm2`, feature `verify-tpm`). Admitted only for a qualified generic-host class (INV-ID-52).
+    Tpm20QuoteV1,
 }
 
 /// Why a challenge was issued (SEAM-13 §3.8).
@@ -476,7 +507,7 @@ impl<T: IdentityTypes> fmt::Debug for EvidenceBundle<T> {
 
 #[cfg(test)]
 pub(crate) mod test_types {
-    use super::IdentityTypes;
+    use super::{DeploymentProfile, IdentityTypes};
 
     /// Test-only identity types: plain integers and strings stand in for the SEAM-02 types.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,6 +528,15 @@ pub(crate) mod test_types {
 
         fn is_verifier_on(requester: &Req, node: &u32) -> bool {
             requester.0 == *node && requester.1 == "verifier"
+        }
+
+        /// Test rule: a class named `generic-…` is a generic host, every other one a BlueField card.
+        fn class_profile(class: &String) -> DeploymentProfile {
+            if class.starts_with("generic-") {
+                DeploymentProfile::GenericHost
+            } else {
+                DeploymentProfile::Bluefield
+            }
         }
     }
 }

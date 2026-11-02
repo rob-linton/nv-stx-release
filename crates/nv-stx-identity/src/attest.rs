@@ -41,6 +41,9 @@ pub enum TrustDomainKind {
 pub enum AdmissionRowError {
     /// The class already has a row; rows are replaced only by a new policy generation.
     DuplicateClass,
+    /// The format does not belong to the class's deployment profile: a TPM quote for a BlueField class, or NVIDIA
+    /// evidence for a generic host (SEAM-13 §3.8 0.13, INV-ID-52).
+    ProfileMismatch,
 }
 
 /// The exact `HardwareClass → EvidenceFormat` admission table (SEAM-13 §3.8 check 1, §3.9).
@@ -65,12 +68,17 @@ impl<T: IdentityTypes> FormatAdmission<T> {
         Self::default()
     }
 
-    /// Add one exact row.
+    /// Add one exact row. The format must belong to the class's deployment profile.
     pub fn admit(
         &mut self,
         class: T::HardwareClass,
         format: EvidenceFormat,
     ) -> Result<(), AdmissionRowError> {
+        // SEAM-13 INV-ID-52: a BlueField class never admits a TPM quote and a generic host never admits NVIDIA
+        // evidence; the row is refused when it is added, so no lookup can ever resolve across profiles.
+        if !T::class_profile(&class).admits(format) {
+            return Err(AdmissionRowError::ProfileMismatch);
+        }
         if self.rows.contains_key(&class) {
             return Err(AdmissionRowError::DuplicateClass);
         }
@@ -1031,6 +1039,43 @@ mod tests {
         assert_eq!(
             a.admit("x".into(), EvidenceFormat::Bf4Pending),
             Err(AdmissionRowError::DuplicateClass)
+        );
+    }
+
+    /// CT-ID-55 / INV-ID-52 (SEAM-13 §3.8, 0.13): an admission row's format must belong to its class's deployment
+    /// profile.
+    #[test]
+    fn ct_id_55_admission_rows_stay_within_their_profile() {
+        let mut a = FormatAdmission::<T>::new();
+        // DENY: a TPM quote for a BlueField class; NVIDIA evidence (BF3, BF4) for a generic host.
+        assert_eq!(
+            a.admit("bf3-b3220".into(), EvidenceFormat::Tpm20QuoteV1),
+            Err(AdmissionRowError::ProfileMismatch)
+        );
+        for f in [EvidenceFormat::Bf3SpdmRedfishV1, EvidenceFormat::Bf4Pending] {
+            assert_eq!(
+                a.admit("generic-x86_64-nvme".into(), f),
+                Err(AdmissionRowError::ProfileMismatch),
+                "{f:?}"
+            );
+        }
+        // A refused row leaves nothing behind: the class still resolves to no format.
+        assert_eq!(
+            a.resolve(&"generic-x86_64-nvme".into(), TrustDomainKind::Production),
+            Err(IdCode::UnsupportedEvidenceFormat)
+        );
+        // PRESERVE: each profile's own formats, and DevelopmentNone for either.
+        a.admit("generic-x86_64-nvme".into(), EvidenceFormat::Tpm20QuoteV1)
+            .expect("generic tpm");
+        a.admit("bf3-b3220".into(), EvidenceFormat::Bf3SpdmRedfishV1)
+            .expect("bf3");
+        a.admit("generic-dev".into(), EvidenceFormat::DevelopmentNone)
+            .expect("generic dev");
+        a.admit("bf3-dev".into(), EvidenceFormat::DevelopmentNone)
+            .expect("bf3 dev");
+        assert_eq!(
+            a.resolve(&"generic-x86_64-nvme".into(), TrustDomainKind::Production),
+            Ok(EvidenceFormat::Tpm20QuoteV1)
         );
     }
 

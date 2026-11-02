@@ -11,6 +11,7 @@ verifier = []
 endpoint = []
 collect-bf3 = []
 verify-bf3 = ["verifier"]   # the BF3 parser implements attest::EvidenceParser
+verify-tpm = ["verifier"]   # the Tpm20QuoteV1 parser implements attest::EvidenceParser (SEAM-13 §3.27.1, 0.13)
 
 [dependencies]
 # SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0

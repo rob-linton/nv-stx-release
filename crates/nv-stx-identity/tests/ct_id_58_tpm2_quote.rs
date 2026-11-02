@@ -1,0 +1,681 @@
+//! SEAM-13 CT-ID-58 (0.13): the `Tpm20QuoteV1` parser (§3.27.1 item 1) and its mapping into the §3.8 pipeline,
+//! both halves, at **unit / golden-vector level**. These are specification vectors, not captured TPM or NitroTPM
+//! evidence: CT-ID-54 (qualified fixtures from a real TPM) stays open, and nothing here admits a hardware class.
+//!
+//! Oracles:
+//! - `tests/vectors/tpm2-quote-v1.txt`, written by the independent reference `tools/fixture-ref/tpm2_quote_ref.py`
+//!   from the TPM 2.0 Part 2 layouts (`--check` reproduces the file and re-verifies every committed signature with
+//!   the published test AK). The parser tests compare against it field by field and verify each signature with
+//!   aws-lc-rs over the DER the parser produced.
+//! - The pipeline tests build quotes at test time (the challenge store issues random nonces). Their builder is pinned
+//!   to the reference by `builder_matches_the_reference_attest`: for the reference nonce it must reproduce the
+//!   reference `TPMS_ATTEST` and PCR list byte for byte.
+#![cfg(feature = "verify-tpm")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
+    EcdsaKeyPair, KeyPair, UnparsedPublicKey,
+};
+
+use nv_stx_identity::attest::{
+    AdmissionRowError, ChainVerifier, DeviceAssociation, DeviceIdentity, DeviceKey, EvidenceParser,
+    FormatAdmission, ParseError, SigAlg, TrustDomainKind, VerifiedEvidence, VerifyError,
+    VerifyInputs, verify_evidence,
+};
+use nv_stx_identity::evidence::{
+    ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
+    EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, MemChallengeStore,
+};
+use nv_stx_identity::policy::{Measurement, ReferenceSet};
+use nv_stx_identity::tpm2::{TPM_ALG_SHA256, Tpm20QuoteV1Parser, requested_task};
+
+const VECTORS: &str = include_str!("vectors/tpm2-quote-v1.txt");
+
+// ---------------------------------------------------------------------------------------------------------------
+// The vectors file
+// ---------------------------------------------------------------------------------------------------------------
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert!(s.len().is_multiple_of(2), "odd hex length");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+struct Case {
+    name: String,
+    container: Vec<u8>,
+    expect: String,
+}
+
+/// `ak=<hex>` once, then `[case name]`, `container=<hex>`, `expect=<…>` per case; `#` comments.
+fn vectors() -> (Vec<u8>, Vec<Case>) {
+    let mut ak = None;
+    let mut cases: Vec<Case> = Vec::new();
+    for line in VECTORS.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(hex) = line.strip_prefix("ak=") {
+            ak = Some(unhex(hex));
+        } else if let Some(name) = line
+            .strip_prefix("[case ")
+            .and_then(|l| l.strip_suffix(']'))
+        {
+            cases.push(Case {
+                name: name.to_owned(),
+                container: Vec::new(),
+                expect: String::new(),
+            });
+        } else if let Some(hex) = line.strip_prefix("container=") {
+            cases.last_mut().expect("a case first").container = unhex(hex);
+        } else if let Some(e) = line.strip_prefix("expect=") {
+            cases.last_mut().expect("a case first").expect = e.to_owned();
+        } else {
+            panic!("unexpected vectors line: {line}");
+        }
+    }
+    (ak.expect("ak= line"), cases)
+}
+
+/// `key=value` fields of an `expect=ok …` line.
+fn expect_field<'a>(c: &'a Case, key: &str) -> &'a str {
+    c.expect
+        .split(' ')
+        .find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .unwrap_or_else(|| panic!("[{}] lacks {key}", c.name))
+}
+
+/// The `TPMS_ATTEST` bytes a v1 container carries (its first length-prefixed field).
+fn attest_of(container: &[u8]) -> &[u8] {
+    let n = usize::from(u16::from_be_bytes([container[0], container[1]]));
+    &container[2..2 + n]
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Parser, golden vectors
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn ct_id_58_vectors_cover_both_halves() {
+    let (ak, cases) = vectors();
+    assert_eq!(ak.len(), 65, "SEC1 uncompressed P-256");
+    let valid = cases.iter().filter(|c| c.name.starts_with("v-")).count();
+    let invalid = cases.iter().filter(|c| c.name.starts_with("x-")).count();
+    assert_eq!(valid, 8, "PRESERVE cases");
+    assert_eq!(invalid, 26, "DENY cases");
+    assert_eq!(valid + invalid, cases.len());
+}
+
+#[test]
+fn ct_id_58_valid_quotes_parse_to_the_reference_fields() {
+    let (ak, cases) = vectors();
+    let ak = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, ak);
+    for c in cases.iter().filter(|c| c.name.starts_with("v-")) {
+        let p = Tpm20QuoteV1Parser
+            .parse(&c.container)
+            .unwrap_or_else(|e| panic!("[{}] refused: {e:?}", c.name));
+        // The signed bytes are exactly the container's TPMS_ATTEST.
+        assert_eq!(
+            p.signed_bytes,
+            attest_of(&c.container),
+            "[{}] signed bytes",
+            c.name
+        );
+        // Check 3 reads the nonce from the signed bytes at the reported offset.
+        let off: usize = expect_field(c, "nonce_offset").parse().unwrap();
+        assert_eq!(p.nonce_offset, off, "[{}] nonce offset", c.name);
+        assert_eq!(
+            &p.signed_bytes[off..off + 32],
+            unhex(expect_field(c, "nonce")).as_slice(),
+            "[{}] nonce",
+            c.name
+        );
+        assert_eq!(
+            p.security_version,
+            expect_field(c, "fw").parse::<u64>().unwrap(),
+            "[{}] firmwareVersion",
+            c.name
+        );
+        assert_eq!(p.task.task_id, "tpm2-quote", "[{}] task", c.name);
+        assert_eq!(
+            p.task.target,
+            expect_field(c, "task"),
+            "[{}] target",
+            c.name
+        );
+        let want: Vec<Measurement> = expect_field(c, "pcrs")
+            .split(',')
+            .map(|iv| {
+                let (i, v) = iv.split_once(':').unwrap();
+                Measurement {
+                    index: i.parse().unwrap(),
+                    alg: TPM_ALG_SHA256,
+                    digest: unhex(v),
+                }
+            })
+            .collect();
+        assert_eq!(p.measurements, want, "[{}] PCR measurements", c.name);
+        assert_eq!(p.signature_alg, SigAlg::EcdsaP256Sha256, "[{}]", c.name);
+        // The DER the parser built from TPMT_SIGNATURE verifies with the reference AK.
+        ak.verify(&p.signed_bytes, &p.signature)
+            .unwrap_or_else(|_| panic!("[{}] AK signature does not verify", c.name));
+    }
+}
+
+/// The two DER `INTEGER` contents (`r`, `s`) of the parser's `ECDSA-Sig-Value`, read back independently.
+fn der_ints(sig: &[u8]) -> (&[u8], &[u8]) {
+    assert_eq!(sig[0], 0x30, "SEQUENCE");
+    assert_eq!(
+        usize::from(sig[1]),
+        sig.len() - 2,
+        "one-byte SEQUENCE length"
+    );
+    assert_eq!(sig[2], 0x02, "INTEGER r");
+    let r_end = 4 + usize::from(sig[3]);
+    assert_eq!(sig[r_end], 0x02, "INTEGER s");
+    let s_end = r_end + 2 + usize::from(sig[r_end + 1]);
+    assert_eq!(s_end, sig.len(), "nothing after s");
+    (&sig[4..r_end], &sig[r_end + 2..s_end])
+}
+
+/// The raw `signatureR` / `signatureS` TPM2B bodies of a v1 container's `TPMT_SIGNATURE`.
+fn tpm_rs(container: &[u8]) -> (&[u8], &[u8]) {
+    let a = 2 + attest_of(container).len();
+    let sig = &container[a + 2..];
+    let rl = usize::from(u16::from_be_bytes([sig[4], sig[5]]));
+    let r = &sig[6..6 + rl];
+    let sl = usize::from(u16::from_be_bytes([sig[6 + rl], sig[7 + rl]]));
+    (r, &sig[8 + rl..8 + rl + sl])
+}
+
+/// DER (X.690 §8.3.2) for a positive integer: minimal, so a leading 0x00 only before a high-bit byte, and the
+/// value equals the TPM parameter with its leading zero bytes removed.
+fn assert_der_of(name: &str, der: &[u8], tpm: &[u8]) {
+    assert!(!der.is_empty(), "[{name}] empty INTEGER");
+    assert!(der[0] & 0x80 == 0, "[{name}] negative INTEGER");
+    let value = if der[0] == 0x00 && der.len() > 1 {
+        assert!(der[1] & 0x80 != 0, "[{name}] non-minimal INTEGER");
+        &der[1..]
+    } else {
+        der
+    };
+    let first = tpm.iter().position(|b| *b != 0).unwrap_or(tpm.len());
+    assert_eq!(value, &tpm[first..], "[{name}] INTEGER value");
+}
+
+#[test]
+fn ct_id_58_der_conversion_edges() {
+    let (_, cases) = vectors();
+    for c in cases.iter().filter(|c| c.name.starts_with("v-")) {
+        let p = Tpm20QuoteV1Parser.parse(&c.container).unwrap();
+        let (dr, ds) = der_ints(&p.signature);
+        let (tr, ts) = tpm_rs(&c.container);
+        assert_der_of(&c.name, dr, tr);
+        assert_der_of(&c.name, ds, ts);
+    }
+    let get = |n: &str| cases.iter().find(|c| c.name == n).unwrap();
+    // r with its high bit set: DER needs a 0x00 sign pad (33 bytes).
+    let c = get("v-r-highbit");
+    let p = Tpm20QuoteV1Parser.parse(&c.container).unwrap();
+    let (r, _) = der_ints(&p.signature);
+    assert_eq!((r.len(), r[0]), (33, 0x00));
+    // r padded to 32 bytes by the TPM with a leading zero: the zero is stripped (a pad returns only before a
+    // high-bit byte), so the DER value is shorter than 32 bytes.
+    let c = get("v-r-leading-zero-pad32");
+    let (tr, _) = tpm_rs(&c.container);
+    assert_eq!((tr.len(), tr[0]), (32, 0x00));
+    // r sent short (31 bytes or fewer) by the TPM: accepted as is.
+    let c = get("v-r-short");
+    assert!(tpm_rs(&c.container).0.len() < 32);
+}
+
+#[test]
+fn ct_id_58_malformed_quotes_are_refused() {
+    let (_, cases) = vectors();
+    for c in cases.iter().filter(|c| c.name.starts_with("x-")) {
+        assert_eq!(c.expect, "err Malformed", "[{}]", c.name);
+        assert_eq!(
+            Tpm20QuoteV1Parser.parse(&c.container).err(),
+            Some(ParseError::Malformed),
+            "[{}] must be refused as Malformed",
+            c.name
+        );
+    }
+}
+
+#[test]
+fn ct_id_58_every_truncation_of_a_valid_quote_is_refused() {
+    let (_, cases) = vectors();
+    let good = &cases
+        .iter()
+        .find(|c| c.name == "v-sparse")
+        .unwrap()
+        .container;
+    for n in 0..good.len() {
+        assert_eq!(
+            Tpm20QuoteV1Parser.parse(&good[..n]).err(),
+            Some(ParseError::Malformed),
+            "truncated to {n} bytes"
+        );
+    }
+    assert!(Tpm20QuoteV1Parser.parse(good).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The test-time quote builder, pinned to the reference
+// ---------------------------------------------------------------------------------------------------------------
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    digest(&SHA256, b).as_ref().try_into().unwrap()
+}
+
+/// The reference's PCR value for `i` (`sha256(b"pcr-%d")`).
+fn pcr_value(i: u8) -> [u8; 32] {
+    sha256(format!("pcr-{i}").as_bytes())
+}
+
+fn b2(out: &mut Vec<u8>, body: &[u8]) {
+    out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+const FW: u64 = 0x0001_0002_0003_0004;
+
+/// `TPMS_ATTEST` for a quote over `pcrs` (ascending), with the reference's fixed signer and clock fields.
+fn build_attest(pcrs: &[(u8, [u8; 32])], nonce: &[u8; 32], fw: u64) -> Vec<u8> {
+    let mut a = Vec::new();
+    a.extend_from_slice(&0xFF54_4347u32.to_be_bytes());
+    a.extend_from_slice(&0x8018u16.to_be_bytes());
+    let mut signer = vec![0x00, 0x0b];
+    signer.extend_from_slice(&[0x5a; 32]);
+    b2(&mut a, &signer);
+    b2(&mut a, nonce);
+    a.extend_from_slice(&0x0000_0001_0000_0000u64.to_be_bytes());
+    a.extend_from_slice(&7u32.to_be_bytes());
+    a.extend_from_slice(&3u32.to_be_bytes());
+    a.push(1);
+    a.extend_from_slice(&fw.to_be_bytes());
+    a.extend_from_slice(&1u32.to_be_bytes());
+    a.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    a.push(3);
+    let mut bitmap = [0u8; 3];
+    for (i, _) in pcrs {
+        bitmap[usize::from(*i / 8)] |= 1 << (*i % 8);
+    }
+    a.extend_from_slice(&bitmap);
+    let concat: Vec<u8> = pcrs.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+    b2(&mut a, &sha256(&concat));
+    a
+}
+
+fn pcr_list(pcrs: &[(u8, [u8; 32])]) -> Vec<u8> {
+    let mut out = vec![u8::try_from(pcrs.len()).unwrap()];
+    for (i, v) in pcrs {
+        out.push(*i);
+        out.extend_from_slice(v);
+    }
+    out
+}
+
+/// A v1 container: `attest` signed by `ak` (ECDSA P-256 SHA-256, `r`/`s` as 32-byte TPM2B parameters).
+fn build_container(ak: &EcdsaKeyPair, attest: &[u8], pcrs: &[(u8, [u8; 32])]) -> Vec<u8> {
+    let rs = ak.sign(&SystemRandom::new(), attest).unwrap();
+    let rs = rs.as_ref();
+    assert_eq!(rs.len(), 64);
+    let mut sig = Vec::new();
+    sig.extend_from_slice(&0x0018u16.to_be_bytes());
+    sig.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    b2(&mut sig, &rs[..32]);
+    b2(&mut sig, &rs[32..]);
+    let mut c = Vec::new();
+    b2(&mut c, attest);
+    b2(&mut c, &sig);
+    c.extend_from_slice(&pcr_list(pcrs));
+    c
+}
+
+#[test]
+fn ct_id_58_builder_matches_the_reference_attest() {
+    let (_, cases) = vectors();
+    let r = cases.iter().find(|c| c.name == "v-eight-pcrs").unwrap();
+    let pcrs: Vec<(u8, [u8; 32])> = (0u8..8).map(|i| (i, pcr_value(i))).collect();
+    let nonce = sha256(b"nonce-1");
+    assert_eq!(build_attest(&pcrs, &nonce, FW), attest_of(&r.container));
+    assert!(r.container.ends_with(&pcr_list(&pcrs)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pipeline (§3.8 checks 1-9 through verify_evidence)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Test identity types: integers and strings stand in for the SEAM-02 types; a class named `generic-…` is a generic
+/// host, every other one a BlueField card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct G;
+
+impl IdentityTypes for G {
+    type NodeId = u32;
+    type ChallengeId = u64;
+    type EvidenceId = u64;
+    type VerifierMemberId = u8;
+    type KeyEpoch = u32;
+    type PolicyGeneration = u64;
+    type HardwareClass = String;
+    type Requester = (u32, &'static str);
+
+    fn is_verifier_on(requester: &Self::Requester, node: &u32) -> bool {
+        requester.0 == *node && requester.1 == "verifier"
+    }
+
+    fn class_profile(class: &String) -> DeploymentProfile {
+        if class.starts_with("generic-") {
+            DeploymentProfile::GenericHost
+        } else {
+            DeploymentProfile::Bluefield
+        }
+    }
+}
+
+const GENERIC: &str = "generic-test-tpm-row";
+const BF3: &str = "test-bf3-row";
+const NODE: u32 = 7;
+const EPOCH: u32 = 3;
+const FLOOR: u64 = FW;
+const SELECTION: [u8; 3] = [0, 4, 7];
+
+/// A test-only stand-in for the slice-2b AK binding: the pinned "root" marker last, then it yields the AK key.
+struct TestAkChain {
+    ak_pub: Vec<u8>,
+}
+
+impl ChainVerifier for TestAkChain {
+    fn verify_chain(&self, chain: &[Vec<u8>], _now_ms: u64) -> Result<DeviceKey, IdCode> {
+        if chain.last().map(Vec::as_slice) != Some(b"pinned-test-root".as_slice()) {
+            return Err(IdCode::CertChainInvalid);
+        }
+        Ok(DeviceKey {
+            identity: DeviceIdentity(b"host-ak-7".to_vec()),
+            public_key: self.ak_pub.clone(),
+        })
+    }
+}
+
+struct World {
+    ak: EcdsaKeyPair,
+    mk: EcdsaKeyPair,
+    admission: FormatAdmission<G>,
+    store: MemChallengeStore<G>,
+    refs: ReferenceSet,
+    association: DeviceAssociation<G>,
+    now: u64,
+    next_id: u64,
+}
+
+fn reference_pcrs() -> Vec<(u8, [u8; 32])> {
+    SELECTION.iter().map(|i| (*i, pcr_value(*i))).collect()
+}
+
+/// One field of the honest quote changed; each DENY differs from the PRESERVE in exactly one.
+#[derive(Default, Clone, Copy)]
+struct Fault {
+    nonce: bool,
+    flip_attest_bit_after_signing: bool,
+    request_other_selection: bool,
+    pcr_outside_references: bool,
+    below_floor: bool,
+    bluefield_class: bool,
+    truncate: bool,
+}
+
+impl World {
+    fn new() -> Self {
+        let ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let mut admission = FormatAdmission::new();
+        admission
+            .admit(GENERIC.into(), EvidenceFormat::Tpm20QuoteV1)
+            .unwrap();
+        admission
+            .admit(BF3.into(), EvidenceFormat::Bf3SpdmRedfishV1)
+            .unwrap();
+        let refs = ReferenceSet::new(
+            reference_pcrs()
+                .into_iter()
+                .map(|(i, v)| Measurement {
+                    index: u32::from(i),
+                    alg: TPM_ALG_SHA256,
+                    digest: v.to_vec(),
+                })
+                .collect(),
+            FLOOR,
+        )
+        .unwrap();
+        let association = DeviceAssociation {
+            node: NODE,
+            device_identity: DeviceIdentity(b"host-ak-7".to_vec()),
+            mk_public_key: mk.public_key().as_ref().to_vec(),
+            key_epoch: EPOCH,
+        };
+        Self {
+            ak,
+            mk,
+            admission,
+            store: MemChallengeStore::new(64, ChallengeTtl::default()),
+            refs,
+            association,
+            now: 9_000_000,
+            next_id: 1,
+        }
+    }
+
+    fn run(&mut self, f: Fault) -> Result<VerifiedEvidence, VerifyError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let challenge = self
+            .store
+            .issue(
+                ChallengeRequest {
+                    id,
+                    node: NODE,
+                    purpose: ChallengePurpose::Boot,
+                    format: EvidenceFormat::Tpm20QuoteV1,
+                    verifier: 1,
+                    policy_generation: 1,
+                },
+                self.now,
+            )
+            .unwrap();
+        let mut nonce = challenge.nonce;
+        if f.nonce {
+            nonce[0] ^= 1;
+        }
+        let mut pcrs = reference_pcrs();
+        if f.pcr_outside_references {
+            // Signed and digest-consistent, but not the approved value.
+            pcrs[2].1 = sha256(b"pcr-7-unapproved");
+        }
+        let fw = if f.below_floor { FLOOR - 1 } else { FW };
+        let attest = build_attest(&pcrs, &nonce, fw);
+        let mut container = build_container(&self.ak, &attest, &pcrs);
+        if f.flip_attest_bit_after_signing {
+            // The low bit of clockInfo.clock, which the parser reads but does not judge: only the signature can catch it.
+            let clock_last = 2 + attest.len() - (32 + 2 + 3 + 1 + 2 + 4 + 8 + 1 + 4 + 4) - 1;
+            container[clock_last] ^= 1;
+        }
+        if f.truncate {
+            container.pop();
+        }
+        let digest_bytes = sha256(&container);
+        let forwarder_sig = self
+            .mk
+            .sign(&SystemRandom::new(), &digest_bytes)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let bundle = EvidenceBundle::<G> {
+            id: 1000 + id,
+            challenge: id,
+            format: EvidenceFormat::Tpm20QuoteV1,
+            format_version: 1,
+            node: NODE,
+            key_epoch: EPOCH,
+            vendor_evidence: container,
+            vendor_cert_chain: vec![b"ak-cert".to_vec(), b"pinned-test-root".to_vec()],
+            forwarder_sig,
+        };
+        let requested = if f.request_other_selection {
+            requested_task(&SELECTION[..2])
+        } else {
+            requested_task(&SELECTION)
+        };
+        let class: String = if f.bluefield_class { BF3 } else { GENERIC }.into();
+        let chain = TestAkChain {
+            ak_pub: self.ak.public_key().as_ref().to_vec(),
+        };
+        let inputs = VerifyInputs {
+            domain: TrustDomainKind::Production,
+            admission: &self.admission,
+            hardware_class: &class,
+            now_ms: self.now + 1,
+            bundle: &bundle,
+            bundle_digest: &digest_bytes,
+            parser: &Tpm20QuoteV1Parser,
+            chain: &chain,
+            requested: &requested,
+            references: &self.refs,
+            association: &self.association,
+        };
+        verify_evidence(&mut self.store, &inputs)
+    }
+}
+
+fn denied(r: Result<VerifiedEvidence, VerifyError>) -> (IdCode, u8) {
+    let e = r.expect_err("must be refused");
+    (e.code, e.check)
+}
+
+#[test]
+fn ct_id_58_pipeline_preserve_admits_the_honest_quote() {
+    let mut w = World::new();
+    let v = w.run(Fault::default()).expect("the honest quote verifies");
+    assert_eq!(v.format, EvidenceFormat::Tpm20QuoteV1);
+    assert_eq!(
+        v.device_identity,
+        Some(DeviceIdentity(b"host-ak-7".to_vec()))
+    );
+    assert!(v.hardware_measured);
+    assert_eq!(v.signature_alg, Some(SigAlg::EcdsaP256Sha256));
+    let indices: Vec<u32> = v.measurements.iter().map(|m| m.index).collect();
+    assert_eq!(indices, vec![0, 4, 7]);
+    assert!(w.refs.matches(&v.measurements));
+}
+
+#[test]
+fn ct_id_58_pipeline_deny_each_check() {
+    let mut w = World::new();
+    // Each DENY beside the PRESERVE it differs from in one field.
+    assert!(w.run(Fault::default()).is_ok());
+    assert_eq!(
+        denied(w.run(Fault {
+            nonce: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceNonceMismatch, 3)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            flip_attest_bit_after_signing: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceSignatureInvalid, 5)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            request_other_selection: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceTaskMismatch, 6)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            pcr_outside_references: true,
+            ..Fault::default()
+        })),
+        (IdCode::ReferenceMismatch, 7)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            below_floor: true,
+            ..Fault::default()
+        })),
+        (IdCode::SecurityVersionBelowFloor, 7)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            bluefield_class: true,
+            ..Fault::default()
+        })),
+        (IdCode::UnsupportedEvidenceFormat, 1)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            truncate: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceMalformed, 3)
+    );
+    assert!(
+        w.run(Fault::default()).is_ok(),
+        "the PRESERVE still holds after the DENYs"
+    );
+}
+
+#[test]
+/// CT-ID-55 (INV-ID-52), the admission-table part, through the public API.
+fn ct_id_55_tpm_and_nvidia_never_cross() {
+    let mut a = FormatAdmission::<G>::new();
+    // DENY: a BlueField class never admits a TPM quote, a generic host never admits NVIDIA evidence.
+    assert_eq!(
+        a.admit("bf3-other".into(), EvidenceFormat::Tpm20QuoteV1),
+        Err(AdmissionRowError::ProfileMismatch)
+    );
+    assert_eq!(
+        a.admit("generic-other".into(), EvidenceFormat::Bf3SpdmRedfishV1),
+        Err(AdmissionRowError::ProfileMismatch)
+    );
+    assert_eq!(
+        a.admit("generic-other".into(), EvidenceFormat::Bf4Pending),
+        Err(AdmissionRowError::ProfileMismatch)
+    );
+    // PRESERVE: the matching rows, and DevelopmentNone in either profile.
+    assert_eq!(
+        a.admit("generic-other".into(), EvidenceFormat::Tpm20QuoteV1),
+        Ok(())
+    );
+    assert_eq!(
+        a.admit("bf3-other".into(), EvidenceFormat::Bf3SpdmRedfishV1),
+        Ok(())
+    );
+    assert_eq!(
+        a.admit("generic-dev".into(), EvidenceFormat::DevelopmentNone),
+        Ok(())
+    );
+    assert_eq!(
+        a.admit("bf3-dev".into(), EvidenceFormat::DevelopmentNone),
+        Ok(())
+    );
+    assert_eq!(
+        a.resolve(&"generic-other".to_owned(), TrustDomainKind::Production),
+        Ok(EvidenceFormat::Tpm20QuoteV1)
+    );
+}
