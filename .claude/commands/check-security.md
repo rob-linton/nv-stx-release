@@ -102,8 +102,15 @@ graph (`cargo tree -i <crate>`) before rating it.
 echo "== added unsafe (read each for a // SAFETY: invariant on the same or preceding line):"
 grep -nE '\.rs:.*[^A-Za-z0-9_]unsafe([^A-Za-z0-9_]|$)' "$OUT/added.txt" || echo "  none"
 echo "== removed #![forbid(unsafe_code)] (CRIT):"
-git diff "$BASE" -- '*.rs' 2>/dev/null | grep -nE '^-[^-].*#!\[[[:space:]]*forbid\([[:space:]]*unsafe_code' || echo "  none"
+git diff "$BASE" -- '*.rs' 2>/dev/null | grep -nE '^-[[:space:]]*#!\[[[:space:]]*forbid\([^)]*unsafe_code' || echo "  none"
 ```
+
+The forbid-drop pattern matches a removed line (`-` then optional indentation) that starts the
+`#![forbid(...)]` attribute and lists `unsafe_code` anywhere inside it. It never matches the `--- a/…`
+file header, an unchanged context line or an added line. An earlier form, `^-[^-].*#!\[`, could never fire,
+because `[^-]` consumed the `#`. `cargo xtask ci` runs `check_security_forbid_drop_pattern_matches_a_removed_forbid`
+(tools/xtask), which reads this pattern from this file and runs it through `grep -E` against diff fixtures, so the
+gate cannot silently stop matching again.
 
 For each added `unsafe`, read the source around it: a `// SAFETY:` comment stating an invariant that
 actually holds → MED (recorded); no justification, or one that does not hold → HIGH.

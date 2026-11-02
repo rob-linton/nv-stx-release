@@ -18,6 +18,7 @@ pub mod dist;
 pub mod dm_registry;
 pub mod errors_registry;
 pub mod evidence;
+mod gate_patterns;
 pub mod layers;
 pub mod schemas;
 pub mod seams;
