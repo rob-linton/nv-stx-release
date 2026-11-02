@@ -4,7 +4,8 @@
 Reuses the WP-D1-05 runner's Builder session (.claude/skills/nv-stx-dev-deploy/scripts/offcard_build.py): the SSH key
 comes from SSM into a 0600 temp dir, no agent and no forwarding, strict host-key pinning, a ~/<lane>/.in-use marker,
 budgets (timeout, MemoryMax, TasksMax), and the builder is stopped only when no other marker, login or build remains;
-every start and stop is logged. The only things uploaded are native/nvidia-shim and the vendor packages
+every start and stop is logged. The only things uploaded are native/nvidia-shim, native/include (the shared
+convention header the shim header includes, SEAM-10 0.7) and the vendor packages
 tools/make-sysroot.sh reads (no secret, D12); make-sysroot re-verifies every package on the builder.
 
 Usage: builder_qualify.py OUT_LOG [--jobs N] [--timeout-s S] [--keep-running] [--trust-first-use]
@@ -38,7 +39,8 @@ VENDOR_FILES = ["vendor/nvidia/packages/cuobjserver/2.0.0/local_installers/SHA25
 
 def upload_files():
     shim = subprocess.run(["git", "-C", str(REPO), "ls-files", "--cached", "--others", "--exclude-standard",
-                           "native/nvidia-shim"], capture_output=True, check=True).stdout.decode().split()
+                           "native/nvidia-shim", "native/include"],  # the shim header includes native/include (0.7)
+                          capture_output=True, check=True).stdout.decode().split()
     files = sorted(set(shim))
     for d in VENDOR_DIRS:
         files += sorted(str(p.relative_to(REPO)) for p in (REPO / d).iterdir() if p.is_file())
