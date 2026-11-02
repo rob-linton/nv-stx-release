@@ -2342,6 +2342,7 @@ name = "nv-stx-kernel"
 version = "0.1.0"
 dependencies = [
  "nv-stx-alloc-count",
+ "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-metadata",
  "nv-stx-transport",

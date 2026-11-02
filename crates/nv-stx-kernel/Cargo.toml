@@ -28,6 +28,9 @@ nv-stx-alloc-count = { workspace = true }
 # SEAM-03 §3.7a: the kernel-side test that `MetadataScope::from_verified` maps a kernel-minted `RequestContext` field
 # for field (only the kernel can mint one, so nv-stx-metadata cannot test this mapping itself; CT-MD-58, INV-WS-40)
 nv-stx-metadata = { workspace = true }
+# SEAM-14 §3.15 (0.12, D36 D4b): mint and verify a scoped-capability token end to end. Only the kernel can build the
+# `CapabilityBinding` a token binds and enable `nv-stx-auth/mint`, so nv-stx-auth cannot test this itself (CT-AUZ-62)
+nv-stx-auth = { workspace = true, features = ["mint"] }
 
 [lints]
 workspace = true
