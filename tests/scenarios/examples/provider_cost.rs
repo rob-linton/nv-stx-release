@@ -85,12 +85,12 @@ fn compressible(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-/// A batch of `count` records of `size` bytes.
-fn batch(size: usize, count: usize, content: &str) -> Vec<Vec<u8>> {
+/// A batch of `count` records of `size` bytes, record `i` from `seed + i` (`--seed`, recorded on every row).
+fn batch(size: usize, count: usize, content: &str, seed: u64) -> Vec<Vec<u8>> {
     (0..count)
         .map(|i| match content {
-            "compressible" => compressible(size, 7 + i as u64),
-            _ => seeded(size, 7 + i as u64),
+            "compressible" => compressible(size, seed.wrapping_add(i as u64)),
+            _ => seeded(size, seed.wrapping_add(i as u64)),
         })
         .collect()
 }
@@ -415,6 +415,18 @@ struct Opts {
     min: Duration,
     batch_bytes: usize,
     json: Option<String>,
+    /// Row-name prefixes to run (`--rows none,null,cp011`); empty runs every row.
+    rows: Vec<String>,
+    /// First record seed (`--seed`); record `i` of thread `t` uses `seed + t * 1_000_000 + i`.
+    seed: u64,
+    /// Worker threads per row (`--threads`), each on its own batch; rates are summed over a common window.
+    threads: usize,
+    /// `--pair <row>`: alternate `null` and this row `--pairs` times (T2 paired design); `--pair null` is the A/A.
+    pair: Option<String>,
+    pairs: usize,
+    /// `--hold <dir>`: wait at `ready`/`go` before timing and at `done`/`release` after it (host-facts snapshots).
+    hold: Option<std::path::PathBuf>,
+    hold_max: Duration,
 }
 
 fn opts() -> Opts {
@@ -424,6 +436,13 @@ fn opts() -> Opts {
         min: Duration::from_millis(200),
         batch_bytes: 64 << 20,
         json: None,
+        rows: Vec::new(),
+        seed: 7,
+        threads: 1,
+        pair: None,
+        pairs: 10,
+        hold: None,
+        hold_max: Duration::from_secs(120),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -443,11 +462,129 @@ fn opts() -> Opts {
             "--min-ms" => o.min = Duration::from_millis(v.parse().unwrap()),
             "--batch-bytes" => o.batch_bytes = v.parse().unwrap(),
             "--json" => o.json = Some(v),
+            "--rows" => o.rows = v.split(',').map(str::to_owned).collect(),
+            "--seed" => o.seed = v.parse().unwrap(),
+            "--threads" => o.threads = v.parse::<usize>().unwrap().max(1),
+            "--pair" => o.pair = Some(v),
+            "--pairs" => o.pairs = v.parse::<usize>().unwrap().max(2),
+            "--hold" => o.hold = Some(v.into()),
+            "--hold-max-s" => o.hold_max = Duration::from_secs(v.parse().unwrap()),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
     }
     o
+}
+
+/// Writes `<dir>/<mark>` and waits (bounded) for `<dir>/<go>`; `false` on a timeout. `t2.sh` takes a host-facts
+/// snapshot between the two, while this process is alive, so the before and after snapshots see the same pid.
+fn hold(dir: &std::path::Path, mark: &str, go: &str, max: Duration) -> bool {
+    std::fs::write(dir.join(mark), b"").unwrap();
+    println!("nv-stx-provider-cost-hold: {mark}");
+    let start = Instant::now();
+    while start.elapsed() < max {
+        if dir.join(go).exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+// ---- known-answer gate (before any timing; nv-stx2's stage E "Known-answer checks precede timing")
+
+const CP010_VECTORS: &str =
+    include_str!("../../../schemas/records/fixtures/ext/cp-010/lz4-records.v1.txt");
+const CP011_VECTORS: &str =
+    include_str!("../../../schemas/records/fixtures/ext/cp-011/aes-256-gcm-records.v1.txt");
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The `key = value` blocks of a vector file.
+fn blocks(text: &str) -> Vec<Vec<(&str, &str)>> {
+    text.split("\n\n")
+        .map(|b| {
+            b.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| l.split_once(" = "))
+                .collect::<Vec<_>>()
+        })
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+fn field<'a>(b: &[(&str, &'a str)], k: &str) -> Option<&'a str> {
+    b.iter().find(|(n, _)| *n == k).map(|(_, v)| *v)
+}
+
+/// The three providers against their independent vectors: CP-010 decodes liblz4's block blob of `text-4k`, CP-011
+/// seals the first Python `cryptography` vector to its ciphertext and tag, CP-012 encodes the ISO/IEC 18004 Annex I
+/// data to its published codewords. A failure names the provider; nothing is timed after it.
+fn known_answers() -> Result<(), &'static str> {
+    let lz = blocks(CP010_VECTORS);
+    let plain = lz
+        .iter()
+        .find(|b| field(b, "case") == Some("text-4k"))
+        .and_then(|b| field(b, "plaintext"))
+        .map(unhex)
+        .ok_or("cp010")?;
+    let reference = lz
+        .iter()
+        .find(|b| field(b, "vector") == Some("block/text-4k"))
+        .and_then(|b| field(b, "reference"))
+        .map(unhex)
+        .ok_or("cp010")?;
+    let mut out = vec![0u8; plain.len()];
+    if SoftwareCodec
+        .decode_into(Lz4Form::Block, &reference, &mut out)
+        .is_err()
+        || out != plain
+    {
+        return Err("cp010");
+    }
+    let v = blocks(CP011_VECTORS).into_iter().next().ok_or("cp011")?;
+    let get = |k| field(&v, k).map(unhex).ok_or("cp011");
+    let (k, n, aad, pt, ct, tag) = (
+        get("key")?,
+        get("nonce")?,
+        get("aad")?,
+        get("plaintext")?,
+        get("ciphertext")?,
+        get("tag")?,
+    );
+    let mut buf = pt.clone();
+    let key = UnboundKey::new(&AES_256_GCM, &k).map_err(|_| "cp011")?;
+    let nonce: [u8; 12] = n.try_into().map_err(|_| "cp011")?;
+    let p = AesEngine
+        .seal_in_place(key, nonce, &aad, &mut buf)
+        .map_err(|_| "cp011")?;
+    if buf != ct || p.tag[..] != tag[..] {
+        return Err("cp011");
+    }
+    let qr = blocks(EC_VECTORS)
+        .into_iter()
+        .find(|b| field(b, "case") == Some("qr-1m-annex-i"))
+        .ok_or("cp012")?;
+    let list = |k| -> Vec<Vec<u8>> {
+        field(&qr, k)
+            .unwrap_or("")
+            .split(',')
+            .map(unhex)
+            .collect()
+    };
+    let (data, published) = (list("data"), list("parity"));
+    let mx = matrix("qr-1m-annex-i");
+    let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    let mut parity = vec![vec![0u8; 1]; published.len()];
+    let mut out: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+    if EcEngine.encode_into(&mx, &refs, &mut out).is_err() || parity != published {
+        return Err("cp012");
+    }
+    Ok(())
 }
 
 /// One row's result: logical bytes/s (median, min, max over the repetitions) and the median seconds per pass.
@@ -494,143 +631,218 @@ fn measure(e: &mut dyn BatchEngine, o: &Opts) -> Option<Measured> {
     })
 }
 
+/// Times every engine of `es` (one per thread) over a common window, `reps` times: logical bytes/s summed over the
+/// threads. One engine is [`measure`]. `None` when a check or a run fails (NO DATA).
+fn measure_threads(es: &mut [Box<dyn BatchEngine + Send>], o: &Opts) -> Option<Measured> {
+    if es.len() == 1 {
+        return measure(es[0].as_mut(), o);
+    }
+    for e in es.iter_mut() {
+        if !e.run() || !e.check() {
+            return None;
+        }
+    }
+    let mut rates = Vec::with_capacity(o.reps);
+    let mut per_pass = Vec::with_capacity(o.reps);
+    for _ in 0..o.reps {
+        let barrier = std::sync::Barrier::new(es.len());
+        let results: Vec<Option<(u64, f64, u64)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = es
+                .iter_mut()
+                .map(|e| {
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        let start = Instant::now();
+                        let mut passes = 0u64;
+                        while start.elapsed() < o.min {
+                            if !e.run() {
+                                return None;
+                            }
+                            passes += 1;
+                        }
+                        Some((passes, start.elapsed().as_secs_f64(), e.logical_bytes()))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let results: Option<Vec<(u64, f64, u64)>> = results.into_iter().collect();
+        let results = results?;
+        let window = results.iter().map(|r| r.1).fold(0.0, f64::max);
+        let bytes: f64 = results.iter().map(|r| r.0 as f64 * r.2 as f64).sum();
+        let passes: u64 = results.iter().map(|r| r.0).sum();
+        if window < o.min.as_secs_f64() || passes == 0 {
+            return None;
+        }
+        rates.push(bytes / window);
+        per_pass.push(window * es.len() as f64 / passes as f64);
+    }
+    for e in es.iter_mut() {
+        if !e.check() {
+            return None;
+        }
+    }
+    rates.sort_by(f64::total_cmp);
+    per_pass.sort_by(f64::total_cmp);
+    Some(Measured {
+        median: rates[rates.len() / 2],
+        min: rates[0],
+        max: rates[rates.len() - 1],
+        secs_per_pass: per_pass[per_pass.len() / 2],
+    })
+}
+
+type Rows = Vec<(String, Box<dyn BatchEngine + Send>)>;
+
+/// Two-sided 95 % Student t critical values for 1..=30 degrees of freedom (then 1.96).
+const T95: [f64; 30] = [
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120,
+    2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+];
+
+/// Mean, 95 % t confidence interval and median of the per-pair relative differences.
+fn paired_ci(d: &[f64]) -> (f64, f64, f64, f64) {
+    let n = d.len() as f64;
+    let mean = d.iter().sum::<f64>() / n;
+    let var = d.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
+    let t = T95.get(d.len() - 2).copied().unwrap_or(1.96);
+    let half = t * (var / n).sqrt();
+    let mut s = d.to_vec();
+    s.sort_by(f64::total_cmp);
+    (mean, mean - half, mean + half, s[s.len() / 2])
+}
+
+/// The row's policy fields for its JSON line: provider (the name's first segment), operation (the rest), size and
+/// content. Within a pair both sides share everything but the provider.
+fn policy(name: &str, size: usize, content: &str) -> String {
+    let (provider, op) = name.split_once('.').unwrap_or((name, "-"));
+    format!(
+        "\"stage\":\"E\",\"policy\":{{\"provider\":\"{provider}\",\"op\":\"{op}\",\"size\":{size},\"content\":\"{content}\"}}"
+    )
+}
+
 fn main() -> std::process::ExitCode {
     let o = opts();
     let mut json = String::new();
     let mut no_data = 0usize;
+    // no timing before the known answers hold (nv-stx2's stage E rule)
+    if let Err(p) = known_answers() {
+        println!("nv-stx-provider-cost-nodata: known-answer {p}");
+        return std::process::ExitCode::from(2);
+    }
+    if let Some(dir) = &o.hold
+        && !hold(dir, "ready", "go", o.hold_max)
+    {
+        println!("nv-stx-provider-cost-nodata: hold ready/go timed out");
+        return std::process::ExitCode::from(2);
+    }
+    let host = std::env::consts::ARCH;
+    let wanted = |name: &str| o.rows.is_empty() || o.rows.iter().any(|p| name.starts_with(p.as_str()));
     println!(
         "{:<34} {:>10} {:>14} {:>12} {:>15} {:>12}",
         "row", "size", "content", "median MB/s", "range MB/s", "ns/record"
     );
+    let mut paired_any = false;
     for &size in &o.sizes {
         let count = (o.batch_bytes / size).max(1);
         for content in ["incompressible", "compressible"] {
-            let recs = batch(size, count, content);
-            let mut rows: Vec<(String, Box<dyn BatchEngine>)> = Vec::new();
-            if content == "incompressible" {
-                rows.push(("none".into(), Box::new(NoneRow(recs.clone()))));
-                rows.push(("null".into(), Box::new(NullRow(recs.clone(), recs.clone()))));
-                rows.push((
-                    "memcpy".into(),
-                    Box::new(MemcpyRow(recs.clone(), vec![vec![0; size]; count])),
-                ));
-                rows.push(("cp011.key-setup".into(), Box::new(KeySetup(count))));
-                rows.push((
-                    "cp011.seal-in-place".into(),
-                    Box::new(AesSeal {
-                        plain: recs.clone(),
-                        buf: recs.clone(),
-                        params: vec![None; count],
-                    }),
-                ));
-                let sealed: Vec<(Vec<u8>, AeadParams)> = recs
-                    .iter()
-                    .map(|r| {
-                        let mut b = r.clone();
-                        let p = AesEngine.seal_in_place(key(), NONCE, AAD, &mut b).unwrap();
-                        (b, p)
-                    })
-                    .collect();
-                // the copy the open row also pays (restoring the ciphertext), timed alone on the same buffers
-                rows.push((
-                    "cp011.open-restore-copy".into(),
-                    Box::new(MemcpyRow(
-                        sealed.iter().map(|(c, _)| c.clone()).collect(),
-                        vec![vec![0; size]; count],
-                    )),
-                ));
-                rows.push((
-                    "cp011.open-in-place+restore-copy".into(),
-                    Box::new(AesOpen {
-                        sealed,
-                        plain: recs.clone(),
-                        buf: vec![vec![0; size]; count],
-                    }),
-                ));
-                for (case, losses) in [
-                    ("cauchy-4+2", vec![vec![], vec![0], vec![0, 1]]),
-                    ("cauchy-8+3", vec![vec![], vec![0], vec![0, 1]]),
-                ] {
-                    let mx = matrix(case);
-                    rows.push((
-                        format!("cp012.{case}.encode-into"),
-                        Box::new(EcEncode {
-                            mx: mx.clone(),
-                            s: stripes(&mx, &recs),
-                        }),
-                    ));
-                    for lost in losses {
-                        let name = match lost.len() {
-                            0 => "healthy-read".to_owned(),
-                            n => format!("reconstruct-{n}-lost"),
-                        };
-                        rows.push((
-                            format!("cp012.{case}.{name}"),
-                            Box::new(EcReconstruct {
-                                mx: mx.clone(),
-                                s: stripes(&mx, &recs),
-                                lost,
-                            }),
-                        ));
-                    }
-                }
-            }
-            for (fname, form) in [
-                ("block", Lz4Form::Block),
-                ("frame-plain", Lz4Form::Frame(FrameChecks::None)),
-                (
-                    "frame-checked",
-                    Lz4Form::Frame(FrameChecks::BlockAndContent),
-                ),
-            ] {
-                // a CP-010 record is at most MAX_LOGICAL_LEN (16 MiB): larger objects are chunked into records first,
-                // so the row is not applicable, which is not NO DATA
-                if size > MAX_LOGICAL_LEN {
-                    println!(
-                        "cp010.{fname}.*  {size:>10} {content:>14}  not applicable: above the CP-010 record bound"
-                    );
+            if let Some(target) = &o.pair {
+                // T2's paired design: null and the target alternate, each pair on its own fresh batches
+                let side = |name: &str, t: usize| -> Option<Box<dyn BatchEngine + Send>> {
+                    let seed = o.seed.wrapping_add(t as u64 * 1_000_000);
+                    build_rows(size, count, content, seed, &|n| n == name, &mut Vec::new())
+                        .into_iter()
+                        .next()
+                        .map(|(_, e)| e)
+                };
+                let sides = |name: &str| -> Option<Vec<Box<dyn BatchEngine + Send>>> {
+                    (0..o.threads).map(|t| side(name, t)).collect()
+                };
+                let (Some(mut a), Some(mut b)) = (sides("null"), sides(target)) else {
+                    continue;
+                };
+                paired_any = true;
+                let mut diffs = Vec::with_capacity(o.pairs);
+                for p in 0..o.pairs {
+                    let first_null = p % 2 == 0;
+                    let (ra, rb) = if first_null {
+                        let ra = measure_threads(&mut a, &o);
+                        (ra, measure_threads(&mut b, &o))
+                    } else {
+                        let rb = measure_threads(&mut b, &o);
+                        (measure_threads(&mut a, &o), rb)
+                    };
+                    let (Some(ra), Some(rb)) = (ra, rb) else {
+                        no_data += 1;
+                        println!("nv-stx-provider-cost-nodata: pair {target} {size} {content} {p}");
+                        break;
+                    };
+                    let rel = (rb.median - ra.median) / ra.median;
+                    diffs.push(rel);
                     let _ = writeln!(
                         json,
-                        "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"cp010.{fname}\",\"size\":{size},\"content\":\"{content}\",\"outcome\":\"not applicable: above the CP-010 record bound\"}}"
+                        "{{\"schema\":\"nv-stx.provider-cost.v1\",\"pair\":{p},\"order\":\"{}\",\"row\":\"{target}\",{},\"seed\":{},\"threads\":{},\"null_bytes_per_s\":{:.0},\"row_bytes_per_s\":{:.0},\"null_ns_per_record\":{:.1},\"row_ns_per_record\":{:.1},\"rel_diff\":{rel:.6},\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
+                        if first_null { "null-first" } else { "row-first" },
+                        policy(target, size, content),
+                        o.seed,
+                        o.threads,
+                        ra.median,
+                        rb.median,
+                        ra.secs_per_pass * 1e9 / count as f64,
+                        rb.secs_per_pass * 1e9 / count as f64,
                     );
-                    continue;
                 }
-                let need = max_encoded_len(form, size).unwrap();
-                rows.push((
-                    format!("cp010.{fname}.encode-into"),
-                    Box::new(Lz4Encode {
-                        form,
-                        input: recs.clone(),
-                        out: vec![vec![0; need]; count],
-                        lens: vec![None; count],
-                    }),
-                ));
-                let encoded: Vec<Vec<u8>> = recs
-                    .iter()
-                    .map(|r| {
-                        let mut out = vec![0; need];
-                        match SoftwareCodec.encode_into(form, r, &mut out).unwrap() {
-                            EncodedLen::Compressed(n) => out[..n].to_vec(),
-                            // an incompressible record is stored raw: decoding it is not a provider call
-                            EncodedLen::Incompressible => Vec::new(),
-                        }
-                    })
-                    .collect();
-                if encoded.iter().all(|e| !e.is_empty()) {
-                    rows.push((
-                        format!("cp010.{fname}.decode-into"),
-                        Box::new(Lz4Decode {
-                            form,
-                            encoded,
-                            expect: recs.clone(),
-                            out: vec![vec![0; size]; count],
-                        }),
-                    ));
+                if diffs.len() == o.pairs {
+                    let (mean, lo, hi, median) = paired_ci(&diffs);
+                    println!(
+                        "pair {target} vs null {size:>10} {content:>14}  mean {:+.2} % (95 % CI {:+.2} .. {:+.2} %), median {:+.2} %",
+                        mean * 100.0,
+                        lo * 100.0,
+                        hi * 100.0,
+                        median * 100.0
+                    );
+                    // the A/A noise rule: null vs null must not differ (CI holds 0, |median| <= 2 %)
+                    let noisy = target == "null" && (lo > 0.0 || hi < 0.0 || median.abs() > 0.02);
+                    if noisy {
+                        no_data += 1;
+                        println!("nv-stx-provider-cost-aa-noisy: {size} {content}");
+                    }
+                    let _ = writeln!(
+                        json,
+                        "{{\"schema\":\"nv-stx.provider-cost.v1\",\"summary\":\"pair\",\"row\":\"{target}\",{},\"seed\":{},\"threads\":{},\"pairs\":{},\"mean_rel_diff\":{mean:.6},\"ci95_low\":{lo:.6},\"ci95_high\":{hi:.6},\"median_rel_diff\":{median:.6},\"aa_noisy\":{noisy},\"arch\":\"{host}\"}}",
+                        policy(target, size, content),
+                        o.seed,
+                        o.threads,
+                        o.pairs
+                    );
+                }
+                continue;
+            }
+            let mut na = Vec::new();
+            let mut per_thread: Vec<Rows> = (0..o.threads)
+                .map(|t| {
+                    let seed = o.seed.wrapping_add(t as u64 * 1_000_000);
+                    build_rows(size, count, content, seed, &wanted, &mut na)
+                })
+                .collect();
+            na.dedup();
+            for (row, note) in &na {
+                println!("{row}.*  {size:>10} {content:>14}  {note}");
+                let _ = writeln!(
+                    json,
+                    "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{row}\",\"size\":{size},\"content\":\"{content}\",\"outcome\":\"{note}\"}}"
+                );
+            }
+            let names: Vec<String> = per_thread[0].iter().map(|(n, _)| n.clone()).collect();
+            let mut engines: Vec<Vec<Box<dyn BatchEngine + Send>>> = names.iter().map(|_| Vec::new()).collect();
+            for rows in per_thread.drain(..) {
+                for (i, (_, e)) in rows.into_iter().enumerate() {
+                    engines[i].push(e);
                 }
             }
-            for (name, mut e) in rows {
-                let host = std::env::consts::ARCH;
-                match measure(e.as_mut(), &o) {
+            for (name, mut es) in names.into_iter().zip(engines) {
+                match measure_threads(&mut es, &o) {
                     Some(r) => {
                         // per record: the honest unit for rows with no per-byte work (none, null, key setup)
                         let ns_per_record = r.secs_per_pass * 1e9 / count as f64;
@@ -642,13 +854,20 @@ fn main() -> std::process::ExitCode {
                         );
                         let _ = writeln!(
                             json,
-                            "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{name}\",\"size\":{size},\"content\":\"{content}\",\"records\":{count},\"reps\":{},\"median_bytes_per_s\":{:.0},\"min_bytes_per_s\":{:.0},\"max_bytes_per_s\":{:.0},\"ns_per_record\":{ns_per_record:.1},\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
-                            o.reps, r.median, r.min, r.max
+                            "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{name}\",\"size\":{size},\"content\":\"{content}\",{},\"seed\":{},\"threads\":{},\"records\":{count},\"reps\":{},\"median_bytes_per_s\":{:.0},\"min_bytes_per_s\":{:.0},\"max_bytes_per_s\":{:.0},\"ns_per_record\":{ns_per_record:.1},\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
+                            policy(&name, size, content),
+                            o.seed,
+                            o.threads,
+                            o.reps,
+                            r.median,
+                            r.min,
+                            r.max
                         );
                     }
                     None => {
                         no_data += 1;
                         println!("{name:<34} {size:>10} {content:>14} {:>12}", "NO DATA");
+                        println!("nv-stx-provider-cost-nodata: {name} {size} {content}");
                         let _ = writeln!(
                             json,
                             "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{name}\",\"size\":{size},\"content\":\"{content}\",\"outcome\":\"NO DATA\",\"allocation\":\"not measured\",\"arch\":\"{host}\"}}"
@@ -658,12 +877,170 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    if o.pair.is_some() && !paired_any {
+        no_data += 1;
+        println!("nv-stx-provider-cost-nodata: the pair target names no row");
+    }
+    if let Some(dir) = &o.hold
+        && !hold(dir, "done", "release", o.hold_max)
+    {
+        println!("nv-stx-provider-cost-hold: done/release timed out (results kept)");
+    }
     if let Some(p) = &o.json {
         std::fs::write(p, json).unwrap();
     }
+    println!("nv-stx-provider-cost-done");
     if no_data > 0 {
         println!("{no_data} row(s) NO DATA");
         return std::process::ExitCode::from(2);
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// Every row for one (size, content) on its own batch, keeping the rows `keep` accepts; `na` collects the rows that do
+/// not apply at this size (with the reason), which are not NO DATA.
+fn build_rows(
+    size: usize,
+    count: usize,
+    content: &str,
+    seed: u64,
+    keep: &dyn Fn(&str) -> bool,
+    na: &mut Vec<(String, String)>,
+) -> Rows {
+    let recs = batch(size, count, content, seed);
+    let mut rows: Rows = Vec::new();
+    // build an engine only for a kept row: a 64 MiB row per thread is large, so unkept rows cost nothing
+    macro_rules! add {
+        ($name:expr, $engine:expr) => {{
+            let name: String = $name.into();
+            if keep(&name) {
+                rows.push((name, Box::new($engine)));
+            }
+        }};
+    }
+    if content == "incompressible" {
+        add!("none", NoneRow(recs.clone()));
+        add!("null", NullRow(recs.clone(), recs.clone()));
+        add!(
+            "memcpy",
+            MemcpyRow(recs.clone(), vec![vec![0; size]; count])
+        );
+        add!("cp011.key-setup", KeySetup(count));
+        add!(
+            "cp011.seal-in-place",
+            AesSeal {
+                plain: recs.clone(),
+                buf: recs.clone(),
+                params: vec![None; count],
+            }
+        );
+        if keep("cp011.open-restore-copy") || keep("cp011.open-in-place+restore-copy") {
+            let sealed: Vec<(Vec<u8>, AeadParams)> = recs
+                .iter()
+                .map(|r| {
+                    let mut b = r.clone();
+                    let p = AesEngine.seal_in_place(key(), NONCE, AAD, &mut b).unwrap();
+                    (b, p)
+                })
+                .collect();
+            // the copy the open row also pays (restoring the ciphertext), timed alone on the same buffers
+            add!(
+                "cp011.open-restore-copy",
+                MemcpyRow(
+                    sealed.iter().map(|(c, _)| c.clone()).collect(),
+                    vec![vec![0; size]; count],
+                )
+            );
+            add!(
+                "cp011.open-in-place+restore-copy",
+                AesOpen {
+                    sealed,
+                    plain: recs.clone(),
+                    buf: vec![vec![0; size]; count],
+                }
+            );
+        }
+        for (case, losses) in [
+            ("cauchy-4+2", vec![vec![], vec![0], vec![0, 1]]),
+            ("cauchy-8+3", vec![vec![], vec![0], vec![0, 1]]),
+        ] {
+            let mx = matrix(case);
+            add!(
+                format!("cp012.{case}.encode-into"),
+                EcEncode {
+                    mx: mx.clone(),
+                    s: stripes(&mx, &recs),
+                }
+            );
+            for lost in losses {
+                let name = match lost.len() {
+                    0 => "healthy-read".to_owned(),
+                    n => format!("reconstruct-{n}-lost"),
+                };
+                add!(
+                    format!("cp012.{case}.{name}"),
+                    EcReconstruct {
+                        mx: mx.clone(),
+                        s: stripes(&mx, &recs),
+                        lost,
+                    }
+                );
+            }
+        }
+    }
+    for (fname, form) in [
+        ("block", Lz4Form::Block),
+        ("frame-plain", Lz4Form::Frame(FrameChecks::None)),
+        (
+            "frame-checked",
+            Lz4Form::Frame(FrameChecks::BlockAndContent),
+        ),
+    ] {
+        // a CP-010 record is at most MAX_LOGICAL_LEN (16 MiB): larger objects are chunked into records first,
+        // so the row is not applicable, which is not NO DATA
+        if size > MAX_LOGICAL_LEN {
+            if keep(&format!("cp010.{fname}.encode-into")) {
+                na.push((
+                    format!("cp010.{fname}"),
+                    "not applicable: above the CP-010 record bound".to_owned(),
+                ));
+            }
+            continue;
+        }
+        let need = max_encoded_len(form, size).unwrap();
+        add!(
+            format!("cp010.{fname}.encode-into"),
+            Lz4Encode {
+                form,
+                input: recs.clone(),
+                out: vec![vec![0; need]; count],
+                lens: vec![None; count],
+            }
+        );
+        if keep(&format!("cp010.{fname}.decode-into")) {
+            let encoded: Vec<Vec<u8>> = recs
+                .iter()
+                .map(|r| {
+                    let mut out = vec![0; need];
+                    match SoftwareCodec.encode_into(form, r, &mut out).unwrap() {
+                        EncodedLen::Compressed(n) => out[..n].to_vec(),
+                        // an incompressible record is stored raw: decoding it is not a provider call
+                        EncodedLen::Incompressible => Vec::new(),
+                    }
+                })
+                .collect();
+            if encoded.iter().all(|e| !e.is_empty()) {
+                add!(
+                    format!("cp010.{fname}.decode-into"),
+                    Lz4Decode {
+                        form,
+                        encoded,
+                        expect: recs.clone(),
+                        out: vec![vec![0; size]; count],
+                    }
+                );
+            }
+        }
+    }
+    rows
 }
