@@ -1041,6 +1041,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-32 | Is a dependency-policy (cargo-deny) gate required to admit a plugin artifact, and against which policy? | (a) required in Production, optional (recorded not run) in Development, against the SEAM-01 floor `plugin-deny.v1.toml` (OD-WS-22) | M0, with OD-WS-22 | open |
 | OD-EXT-33 | How does V8 match a `DT_NEEDED` name to a declared native dependency? | (a) a required `soname` in `native_dependency`, matched exactly | M0 | open |
 | OD-EXT-34 | Where does the verifier get V11's ceilings at staging? | (a) SEAM-19 `VerificationPolicy` gains agent-supplied ceilings against a SEAM-16 capability registry; absent ceilings refuse | M0 | open |
+| OD-EXT-35 | Can the zero-plugin path skip the plan lookup? | (a′) SEAM-02 `BucketContext` carries `binding_set: BindingSetPin { generation, empty }` (no sentinel, INV-DM-22); `empty` takes `PlanRef::Empty` without a lookup, and G5 re-checks the generation as today (nv-stx's ruling; SEAM-02/05 text pending) | M0 | open |
 
 ### SEAM-17 MGT: Management API, CLI and console channel
 

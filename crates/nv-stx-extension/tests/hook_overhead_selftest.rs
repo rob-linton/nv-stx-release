@@ -131,7 +131,24 @@ fn hook_overhead_m3c_smoke_run_reports_every_arm_and_no_data_in_debug() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"quantity\":\"M3c\""), "{text}");
-    for arm in ["mutex_cache", "arc_clone", "borrowed", "falsify_spin_1us"] {
+    // `plan_cache` is the arm CT-EXT-43's concurrency criterion judges (since SEAM-16 0.14)
+    assert!(
+        text.contains("\"ct_ext_43_concurrency\":{\"arm\":\"plan_cache\""),
+        "{text}"
+    );
+    if cfg!(debug_assertions) {
+        assert!(
+            text.contains("\"verdict\":\"NoData\",\"evidence\":\"builder evidence"),
+            "{text}"
+        );
+    }
+    for arm in [
+        "plan_cache",
+        "mutex_cache",
+        "arc_clone",
+        "borrowed",
+        "falsify_spin_1us",
+    ] {
         // one entry per thread count
         assert_eq!(
             text.matches(&format!("\"{arm}\":{{")).count(),

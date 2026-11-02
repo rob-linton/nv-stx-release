@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/records/ext-package-manifest.v1.schema.json",
   "title": "nv-stx package manifest v1, the `extension` object and the core `privileges` field (SEAM-16 §3.4.2)",
   "x-nv-stx-seam": "SEAM-16",
-  "x-nv-stx-seam-version": "0.13",
+  "x-nv-stx-seam-version": "0.14",
   "description": "Root: the `extension` object (`ExtensionManifest`) of a SEAM-19 `manifest.json` whose artifact_kind is plugin or provider. `$defs/privileges` is the schema of the core `privileges` field. SEAM-19 step 3 validates both (SEAM-16 §3.6 V3). Shape only: every rule relating two fields (class and product_service_kind, class and hosting, hooks against the hook catalogue, failure_modes against the hook classes, bundles against hooks, privileges against its projection) is a V10 consistency check at step 8, and the plain-text rules for author text are V12. Uses only the keywords of the reference validator in tools/fixture-ref/nvx.py. Every array field is required and may be empty, so a manifest has one canonical form. Unknown fields are rejected; new optional data travels in `extensions` (INV-EXT-75).",
   "type": "object",
   "additionalProperties": false,

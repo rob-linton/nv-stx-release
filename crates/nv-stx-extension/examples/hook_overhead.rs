@@ -208,11 +208,10 @@ fn m3(o: &Options) -> ExitCode {
     let (pre_ok, pre_a, pre_b) = self_test();
     let clock = clock_pair_ns();
 
-    // a bucket with no binding: its key maps to the shared empty plan after the first lookup
-    let mut cache: PlanCache<u64, ()> =
-        PlanCache::new(nv_stx_extension::resolver::DEFAULT_CAPACITY);
+    // a bucket with no binding: its key resolves to the empty plan (`PlanRef::Empty`) after the first lookup
+    let cache: PlanCache<u64, ()> = PlanCache::new(nv_stx_extension::resolver::DEFAULT_CAPACITY);
     let mut lookup_failed = false;
-    let empty_plan = |c: &mut PlanCache<u64, ()>, failed: &mut bool| {
+    let empty_plan = |c: &PlanCache<u64, ()>, failed: &mut bool| {
         let key = black_box(7u64);
         match c.get_or_build(&key, Vec::new) {
             Ok(plan) => {
@@ -227,10 +226,10 @@ fn m3(o: &Options) -> ExitCode {
         black_box(key == 0);
     });
     let empty = time_arm(o.batches, o.batch_size, clock, || {
-        empty_plan(&mut cache, &mut lookup_failed)
+        empty_plan(&cache, &mut lookup_failed)
     });
     let spun = time_arm(o.batches, o.batch_size, clock, || {
-        empty_plan(&mut cache, &mut lookup_failed);
+        empty_plan(&cache, &mut lookup_failed);
         spin(SPIN);
     });
     let (post_ok, post_a, post_b) = self_test();
@@ -239,7 +238,7 @@ fn m3(o: &Options) -> ExitCode {
     let control_pre = counter_live();
     let ((), za) = count(|| {
         for _ in 0..ZERO_ALLOC_CALLS {
-            empty_plan(&mut cache, &mut lookup_failed);
+            empty_plan(&cache, &mut lookup_failed);
         }
     });
     let control_post = counter_live();
@@ -325,9 +324,12 @@ fn m3(o: &Options) -> ExitCode {
 /// M3c (design note OP-5): the empty-plan lookup under concurrency. Every request on a zero-plugin cluster resolves to
 /// the same empty plan, so the arms run on 1, 2, 4, ... threads started together and measure what the shared state
 /// costs per request:
-/// - `mutex_cache`: today's `PlanCache` behind a `Mutex`, the only way to share it (`get_or_build` takes `&mut self`);
-/// - `arc_clone`: an `Arc::clone` of the shared empty plan, which SEAM-16 §3.20.2's `plan() -> Arc<PipelinePlan>`
-///   adds per request even with a lock-free cache;
+/// - `plan_cache`: SEAM-16 0.14's `PlanCache` (per-thread LRU, `PlanRef::Empty` as a value) on four cached unbound
+///   buckets, the arm CT-EXT-43's concurrency criterion judges (INV-EXT-77);
+/// - `mutex_cache`: 0.13's design, emulated (one shared map behind a `Mutex`, returning an `Arc` of the shared empty
+///   plan), kept as the reference the change is measured against;
+/// - `arc_clone`: an `Arc::clone` of a shared empty plan, which 0.13's `plan() -> Arc<PipelinePlan>` added per
+///   request even with a lock-free cache;
 /// - `borrowed`: a borrow of the plan, the floor (no shared write);
 /// - `falsify_spin_1us`: the borrow plus a 1 µs busy-wait, which must show at p50 as 1 µs ± 20 % or that thread
 ///   count's row is NoData.
@@ -336,13 +338,14 @@ fn m3(o: &Options) -> ExitCode {
 /// borrow's, judged against SEAM-16 §8's 1 µs. Not card evidence: run on a builder or workstation, unpinned and
 /// possibly shared; the top thread count may share physical cores (SMT). A debug build is always NoData.
 mod m3c {
+    use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::hint::black_box;
     use std::process::ExitCode;
     use std::sync::{Arc, Barrier, Mutex, PoisonError};
     use std::time::Instant;
 
-    use nv_stx_extension::resolver::{DEFAULT_CAPACITY, PlanCache};
+    use nv_stx_extension::resolver::{DEFAULT_CAPACITY, PipelinePlan, PlanCache};
 
     use super::{
         M3cOptions, SPIN, TARGET_P99_ADDED_NS, clock_pair_ns, nanos, self_test, spin, stats,
@@ -350,7 +353,19 @@ mod m3c {
 
     type Lookup = Arc<dyn Fn(u64) + Send + Sync>;
 
-    const ARMS: [&str; 4] = ["mutex_cache", "arc_clone", "borrowed", "falsify_spin_1us"];
+    const ARMS: [&str; 5] = [
+        "plan_cache",
+        "mutex_cache",
+        "arc_clone",
+        "borrowed",
+        "falsify_spin_1us",
+    ];
+    const PLAN_CACHE: usize = 0;
+    const ARC: usize = 2;
+    const FLOOR: usize = 3;
+    const SPUN: usize = 4;
+    /// CT-EXT-43 (SEAM-16 0.14): the concurrency criterion is checked at 1-32 threads off card.
+    const CT_MAX_THREADS: usize = 32;
 
     /// `f` on `threads` threads started together: every thread's per-call ns per batch, the first 10 % dropped.
     /// `None` when a thread panicked (the run is then NoData).
@@ -398,20 +413,32 @@ mod m3c {
         let (pre_ok, _, _) = self_test();
         let clock = clock_pair_ns();
 
-        // four cached buckets, each with the shared empty plan, as a zero-plugin service would hold them
-        let mut cache = PlanCache::<u64, u32>::new(DEFAULT_CAPACITY);
+        // four unbound buckets, as a zero-plugin service would see them; each thread caches them on first use (the
+        // first 10 % of batches, which hold those misses, are dropped)
+        let cache = Arc::new(PlanCache::<u64, u32>::new(DEFAULT_CAPACITY));
         let mut warmed = true;
         for k in 0..4u64 {
-            warmed &= cache.get_or_build(&k, Vec::new).is_ok();
+            warmed &= cache.get_or_build(&k, Vec::new).is_ok_and(|p| p.is_empty());
         }
-        let empty = cache.empty_plan();
-        let shared = Arc::new(Mutex::new(cache));
-        let arms: [Lookup; 4] = [
+        // 0.13's shape: one shared map of `Arc`s behind a lock, every unbound bucket pointing at one shared empty plan
+        let empty: Arc<PipelinePlan<u32>> = Arc::new(PipelinePlan::default());
+        let legacy: Arc<Mutex<HashMap<u64, Arc<PipelinePlan<u32>>>>> = Arc::new(Mutex::new(
+            (0..4u64).map(|k| (k, Arc::clone(&empty))).collect(),
+        ));
+        let arms: [Lookup; 5] = [
             {
-                let c = Arc::clone(&shared);
+                let c = Arc::clone(&cache);
                 Arc::new(move |k| {
-                    let mut g = c.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Ok(p) = g.get_or_build(&k, Vec::new) {
+                    if let Ok(p) = c.get_or_build(&k, Vec::new) {
+                        black_box(p.is_empty());
+                    }
+                })
+            },
+            {
+                let m = Arc::clone(&legacy);
+                Arc::new(move |k| {
+                    let g = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(p) = g.get(&k).map(Arc::clone) {
                         black_box(p.is_empty());
                     }
                 })
@@ -443,11 +470,13 @@ mod m3c {
         // every thread count's method must see the 1 µs spin, or the run as a whole is NoData
         let mut all_detected = true;
         let (mut arc_first, mut arc_last) = (None, None);
+        // CT-EXT-43 (0.14) off card: `plan_cache` within 1 µs at every thread count up to 32, every such row detected
+        let (mut ct_rows, mut ct_within, mut ct_16) = (Vec::new(), true, None);
         let counts: Vec<usize> = std::iter::successors(Some(1usize), |t| t.checked_mul(2))
             .take_while(|t| *t <= o.max_threads.min(parallelism))
             .collect();
         for &threads in &counts {
-            let mut p = [(0.0f64, 0.0f64); 4];
+            let mut p = [(0.0f64, 0.0f64); 5];
             for (i, f) in arms.iter().enumerate() {
                 let Some(v) = time_concurrent(threads, o, clock, f) else {
                     harness_ok = false;
@@ -455,14 +484,22 @@ mod m3c {
                 };
                 p[i] = (stats::percentile(&v, 0.5), stats::percentile(&v, 0.99));
             }
-            let floor = p[2];
-            let shift = p[3].0 - floor.0;
+            let floor = p[FLOOR];
+            let shift = p[SPUN].0 - floor.0;
             let detected = (shift - 1000.0).abs() <= 200.0;
             all_detected &= detected;
             if arc_first.is_none() {
-                arc_first = Some(p[1].0);
+                arc_first = Some(p[ARC].0);
             }
-            arc_last = Some(p[1].0);
+            arc_last = Some(p[ARC].0);
+            let plan_added = p[PLAN_CACHE].1 - floor.1;
+            if threads <= CT_MAX_THREADS {
+                ct_rows.push(threads);
+                ct_within &= detected && plan_added <= TARGET_P99_ADDED_NS;
+            }
+            if threads == 16 {
+                ct_16 = Some(detected && plan_added <= TARGET_P99_ADDED_NS);
+            }
             if !rows.is_empty() {
                 rows.push(',');
             }
@@ -497,6 +534,20 @@ mod m3c {
         } else {
             "Measured"
         };
+        let ct_threads = ct_rows
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let ct_16 = ct_16.map_or_else(|| "null".to_owned(), |b| b.to_string());
+        // a verdict only from a measured release run; otherwise the criterion has no data
+        let ct_verdict = if outcome != "Measured" {
+            "NoData"
+        } else if ct_within {
+            "pass"
+        } else {
+            "fail"
+        };
         println!(
             "{{\"schema\":\"nv-stx.wp-m0-15.hook-overhead.m3c.v0\",\"quantity\":\"M3c\",\"build\":\"{}\",\
              \"host\":{{\"available_parallelism\":{parallelism},\"target\":\"{}-{}\"}},\
@@ -504,6 +555,8 @@ mod m3c {
              \"batches\":{},\"batch_size\":{},\"clock_pair_ns\":{clock:.1},\
              \"self_test\":{{\"pre\":{pre_ok},\"post\":{post_ok}}},\"loadavg\":{{\"pre\":{load_pre},\"post\":{load_post}}},\
              \"rows\":[{rows}],\"arc_clone_cost_rises_with_threads\":{arc_scales},\
+             \"ct_ext_43_concurrency\":{{\"arm\":\"plan_cache\",\"threads\":[{ct_threads}],\"within_at_16\":{ct_16},\
+             \"verdict\":\"{ct_verdict}\",\"evidence\":\"builder evidence, not card evidence\"}},\
              \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"performance_outcome\":\"{outcome}\"}}",
             if debug { "debug" } else { "release" },
             std::env::consts::ARCH,
