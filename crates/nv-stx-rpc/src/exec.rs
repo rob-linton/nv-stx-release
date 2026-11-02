@@ -1,0 +1,931 @@
+//! Structural rules of the exec service (C1) messages (SEAM-08 0.5, §3.4-§3.14).
+//!
+//! Each check refuses a malformed or unbound message before any execution, in the style of
+//! [`crate::hello::validate_hello`]. These checks are structural: they never authorize anything. The receiving worker's
+//! §3.8 checks (capability, namespace authority, gates) and SEAM-09's permit matcher run after them (INV-RPC-03).
+//! Opaque carried values (S3OperationWire, ContextClaim, ScopedCapability, WriterFenceRef, AuditRef, provider window
+//! references) are checked only for their carriage bound here; their owners decode them.
+
+use crate::features::FeatureSet;
+use crate::proto;
+use crate::proto::exec as px;
+use crate::status::RpcStatus;
+
+/// SEAM-02 identifier length.
+pub const ID_LEN: usize = 16;
+/// `Dispatch.op` (S3OperationWire) carriage bound.
+pub const MAX_OP: usize = 16 * 1024;
+/// `Dispatch.context` (ContextClaim v1) carriage bound.
+pub const MAX_CONTEXT: usize = 8 * 1024;
+/// `Dispatch.capability` (ScopedCapability) carriage bound.
+pub const MAX_CAPABILITY: usize = 4096;
+/// `ObjectKey` bound (SEAM-02 §3.3).
+pub const MAX_KEY: usize = 1024;
+/// `OriginalRequestEvidence.method` bound.
+pub const MAX_METHOD: usize = 16;
+/// `OriginalRequestEvidence.host` bound.
+pub const MAX_HOST: usize = 255;
+/// `OriginalRequestEvidence.raw_path` bound.
+pub const MAX_RAW_PATH: usize = 4096;
+/// `OriginalRequestEvidence.raw_query` bound.
+pub const MAX_RAW_QUERY: usize = 8192;
+/// Signed header count bound.
+pub const MAX_SIGNED_HEADERS: usize = 64;
+/// Signed header name bound.
+pub const MAX_HEADER_NAME: usize = 128;
+/// Signed header value bound.
+pub const MAX_HEADER_VALUE: usize = 8192;
+/// Credential scope bound.
+pub const MAX_CREDENTIAL_SCOPE: usize = 128;
+/// `PinnedGenerations.writer_fence` (WriterFenceRef DM-CBE) bound.
+pub const MAX_WRITER_FENCE: usize = 64;
+/// `TransportPlan.release_token` bound.
+pub const MAX_RELEASE_TOKEN: usize = 256;
+/// Provider window reference bound (`RemoteWindowRef`, `WindowRef`).
+pub const MAX_WINDOW_REF: usize = 4096;
+/// `ETag` bound.
+pub const MAX_ETAG: usize = 64;
+/// `PublicVersionId` text bound (SEAM-02: `null` or 27 characters).
+pub const MAX_PUBLIC_VERSION_ID: usize = 27;
+/// `HeadConfirm.representation` and `AuditEvidence.persisted` bound.
+pub const MAX_SMALL_REF: usize = 64;
+/// `TraceContext` v1 length (SEAM-18 §3.13).
+pub const TRACE_LEN: usize = 32;
+/// Payload-channel token length.
+pub const PAYLOAD_TOKEN_LEN: usize = 32;
+/// Payload-channel token lifetime bound (SEAM-09 §3.13).
+pub const MAX_PAYLOAD_TOKEN_TTL_MS: u32 = 10_000;
+/// SHA-256 digest length.
+pub const SHA256_LEN: usize = 32;
+/// MD5 length.
+pub const MD5_LEN: usize = 16;
+/// Checksum entries bound.
+pub const MAX_CHECKSUMS: usize = 8;
+/// Checksum algorithm name bound.
+pub const MAX_CHECKSUM_ALGORITHM: usize = 16;
+/// Checksum value bound.
+pub const MAX_CHECKSUM_VALUE: usize = 64;
+/// Permit `key_ref` bound.
+pub const MAX_PERMIT_KEY_REF: usize = 64;
+/// Permit `auth.value` bound.
+pub const MAX_PERMIT_AUTH: usize = 512;
+/// `Cancel.detail` bound.
+pub const MAX_CANCEL_DETAIL: usize = 256;
+/// §3.11 `MAX_CANDIDATES`.
+pub const MAX_CANDIDATES: u32 = 8;
+/// SEAM-09 window size bounds (§3.9).
+pub const MIN_WINDOW: u32 = 64 * 1024;
+/// SEAM-09 maximum window size.
+pub const MAX_WINDOW: u32 = 16 * 1024 * 1024;
+/// `WindowGrant` entries bound (u16 credits).
+pub const MAX_GRANTS: usize = 65_535;
+
+/// `Envelope.service` codes (§3.4).
+pub mod service {
+    /// C1.
+    pub const EXEC: u32 = 1;
+}
+
+/// EXEC method IDs (§3.9).
+pub mod method {
+    /// `ReserveCredits`.
+    pub const RESERVE_CREDITS: u32 = 1;
+    /// `ReleaseCredits`.
+    pub const RELEASE_CREDITS: u32 = 2;
+    /// `Dispatch`.
+    pub const DISPATCH: u32 = 3;
+    /// `Reconcile`.
+    pub const RECONCILE: u32 = 4;
+}
+
+/// `ReserveCredits.op_class` codes (SEAM-08 0.5).
+pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
+/// SEAM-09 `TransportKind::LocalIpc`.
+pub const TRANSPORT_LOCAL_IPC: u32 = 0x01;
+/// SEAM-09 `TransportKind` codes this release knows (0x01-0x09).
+pub const KNOWN_TRANSPORT_KINDS: core::ops::RangeInclusive<u32> = 1..=9;
+/// SEAM-09 `FabricProtection::LocalProcess`.
+pub const PROTECTION_LOCAL_PROCESS: u32 = 0x01;
+/// SEAM-09 `FabricProtection` codes this release knows (0x01-0x05).
+pub const KNOWN_PROTECTIONS: core::ops::RangeInclusive<u32> = 1..=5;
+/// SEAM-09 `FabricProtection::EncryptedFabric`, the only one with a suite.
+pub const PROTECTION_ENCRYPTED_FABRIC: u32 = 0x03;
+/// SEAM-02 payload-class codes (family 0x04).
+pub const PAYLOAD_CLASSES: core::ops::RangeInclusive<u32> = 0x0401..=0x0404;
+/// Permit digest algorithm SHA-256 (OD-RPC-12).
+pub const DIGEST_SHA256: u32 = 1;
+/// SEAM-05 `ValidatedChecks` bits 0-4.
+pub const VALIDATED_KNOWN: u32 = 0x1F;
+/// `CancelReason::TRANSPORT`.
+pub const CANCEL_TRANSPORT: u32 = 6;
+
+/// Why an exec message was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExecError {
+    /// A required field or message is absent.
+    Missing {
+        /// The field.
+        field: &'static str,
+    },
+    /// A SEAM-02 identifier is not 16 bytes or is all zeros.
+    BadId {
+        /// The field.
+        field: &'static str,
+    },
+    /// A SEAM-02 generation, epoch or counter that is never 0 is 0.
+    Zero {
+        /// The field.
+        field: &'static str,
+    },
+    /// A byte field is empty where it must not be, or above its bound.
+    Length {
+        /// The field.
+        field: &'static str,
+    },
+    /// A code is 0 or not one this release knows.
+    BadCode {
+        /// The field.
+        field: &'static str,
+        /// The code received.
+        code: u32,
+    },
+    /// A `oneof` holds no variant this release knows (INV-RPC-05: refused, never ignored).
+    UnknownVariant {
+        /// The field.
+        field: &'static str,
+    },
+    /// The service is unknown, reserved (5 `BROKER`, OD-RPC-18) or not served here, or the method is unknown.
+    MethodUnsupported {
+        /// The service.
+        service: u32,
+        /// The method.
+        method: u32,
+    },
+    /// The body does not belong to `(service, method)`.
+    BodyMismatch,
+    /// `required` holds a feature bit this release does not know (INV-RPC-05).
+    RequiredFeatureUnknown,
+    /// `delegation_depth` is not 1 (INV-RPC-08).
+    DelegationDepth,
+    /// A field that must be absent is present (for example `ids.commit_id` on a `Dispatch`, OD-RPC-10).
+    Unexpected {
+        /// The field.
+        field: &'static str,
+    },
+    /// A carried namespace differs from the envelope scope (INV-RPC-01).
+    NamespaceMismatch,
+    /// Two fields that must be equal differ, or an order rule fails (for example `start > end_exclusive`).
+    Inconsistent {
+        /// The rule.
+        rule: &'static str,
+    },
+    /// The plan names a known transport this release does not serve on this path (no silent substitute,
+    /// INV-RPC-04).
+    TransportUnsupported {
+        /// The `TransportKind` code.
+        kind: u32,
+    },
+    /// The permit's `auth.alg` is not one this release implements. In 0.5 none is registered, so every permit is
+    /// refused until OD-RPC-08's form is decided (never an unauthenticated default).
+    PermitAuthUnsupported {
+        /// The algorithm code.
+        alg: u32,
+    },
+    /// The permit is bound to another stream, execution, commit or length.
+    PermitBinding {
+        /// The binding that failed.
+        field: &'static str,
+    },
+}
+
+impl ExecError {
+    /// The §6.1 status of the refusal.
+    pub fn status(self) -> RpcStatus {
+        match self {
+            ExecError::MethodUnsupported { .. } => RpcStatus::MethodUnsupported,
+            ExecError::RequiredFeatureUnknown => RpcStatus::RequiredFeatureUnknown,
+            ExecError::NamespaceMismatch => RpcStatus::NamespaceMismatch,
+            ExecError::TransportUnsupported { .. } => RpcStatus::TransportUnavailable,
+            ExecError::PermitAuthUnsupported { .. } | ExecError::PermitBinding { .. } => {
+                RpcStatus::PermitMismatch
+            }
+            _ => RpcStatus::ProtocolViolation,
+        }
+    }
+
+    /// A stable short name (used by the golden fixtures).
+    pub fn name(self) -> &'static str {
+        match self {
+            ExecError::Missing { .. } => "Missing",
+            ExecError::BadId { .. } => "BadId",
+            ExecError::Zero { .. } => "Zero",
+            ExecError::Length { .. } => "Length",
+            ExecError::BadCode { .. } => "BadCode",
+            ExecError::UnknownVariant { .. } => "UnknownVariant",
+            ExecError::MethodUnsupported { .. } => "MethodUnsupported",
+            ExecError::BodyMismatch => "BodyMismatch",
+            ExecError::RequiredFeatureUnknown => "RequiredFeatureUnknown",
+            ExecError::DelegationDepth => "DelegationDepth",
+            ExecError::Unexpected { .. } => "Unexpected",
+            ExecError::NamespaceMismatch => "NamespaceMismatch",
+            ExecError::Inconsistent { .. } => "Inconsistent",
+            ExecError::TransportUnsupported { .. } => "TransportUnsupported",
+            ExecError::PermitAuthUnsupported { .. } => "PermitAuthUnsupported",
+            ExecError::PermitBinding { .. } => "PermitBinding",
+        }
+    }
+}
+
+type Result<T> = core::result::Result<T, ExecError>;
+
+// A SEAM-02 TypedId is 16 bytes and never all zeros.
+fn id(b: &[u8], field: &'static str) -> Result<[u8; ID_LEN]> {
+    <[u8; ID_LEN]>::try_from(b)
+        .ok()
+        .filter(|v| v.iter().any(|x| *x != 0))
+        .ok_or(ExecError::BadId { field })
+}
+
+// Every SEAM-02 generation carried in a frame is a NonZeroU64; 0 is malformed (SEAM-08 §3.5).
+fn nonzero(v: u64, field: &'static str) -> Result<u64> {
+    if v == 0 {
+        Err(ExecError::Zero { field })
+    } else {
+        Ok(v)
+    }
+}
+
+fn bounded(b: &[u8], min: usize, max: usize, field: &'static str) -> Result<()> {
+    if b.len() < min || b.len() > max {
+        Err(ExecError::Length { field })
+    } else {
+        Ok(())
+    }
+}
+
+fn need<'a, T>(v: &'a Option<T>, field: &'static str) -> Result<&'a T> {
+    v.as_ref().ok_or(ExecError::Missing { field })
+}
+
+/// The kind of a dispatch target, as later messages of the stream must match it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    /// `TargetIdentity::Read`.
+    Read,
+    /// `TargetIdentity::Put`.
+    Put,
+}
+
+/// A structurally valid request body, borrowed from its envelope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExecRequest<'a> {
+    /// EXEC 1.
+    ReserveCredits(&'a px::ReserveCredits),
+    /// EXEC 2.
+    ReleaseCredits(&'a px::ReleaseCredits),
+    /// EXEC 3, with its target kind.
+    Dispatch(&'a px::Dispatch, TargetKind),
+    /// EXEC 4.
+    Reconcile(&'a px::Reconcile),
+}
+
+/// Checks a `REQUEST` body for the exec service (§3.4) and its exec body (§3.9-§3.10), on a session whose negotiated
+/// feature set is `negotiated`.
+///
+/// The order is: service and method, `required` features, the envelope fields, then the body. A service other than
+/// EXEC, including the reserved 5 `BROKER` (OD-RPC-18), is `METHOD_UNSUPPORTED` here: the META, LOAD and PEER bodies
+/// arrive with later slices.
+pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<ExecRequest<'_>> {
+    if e.service != service::EXEC
+        || !(method::RESERVE_CREDITS..=method::RECONCILE).contains(&e.method)
+    {
+        return Err(ExecError::MethodUnsupported {
+            service: e.service,
+            method: e.method,
+        });
+    }
+    // SEAM-08 INV-RPC-05: a required feature outside the session's negotiated set rejects the message, never stripped
+    if let Some(r) = e.required
+        && !FeatureSet::from(r).is_subset_of(negotiated)
+    {
+        return Err(ExecError::RequiredFeatureUnknown);
+    }
+    let ids = need(&e.ids, "ids")?;
+    id(&ids.request_id, "ids.request_id")?;
+    if ids.route_attempt == 0 {
+        return Err(ExecError::Zero {
+            field: "ids.route_attempt",
+        });
+    }
+    // SEAM-08 INV-RPC-08: delegation depth is 1; a worker never re-delegates
+    if ids.delegation_depth != 1 {
+        return Err(ExecError::DelegationDepth);
+    }
+    let scope = need(&e.scope, "scope")?;
+    validate_scope(scope)?;
+    // SEAM-08 INV-RPC-27: deadlines cross the wire only as a relative budget, never 0
+    if e.budget_ms == 0 {
+        return Err(ExecError::Zero { field: "budget_ms" });
+    }
+    if e.trace.len() != TRACE_LEN {
+        return Err(ExecError::Length { field: "trace" });
+    }
+    nonzero(e.config_generation, "config_generation")?;
+    if !e.ext.is_empty() {
+        return Err(ExecError::Unexpected { field: "ext" });
+    }
+    let body = need(&e.body, "body")?;
+    use proto::envelope::Body;
+    match (e.method, body) {
+        (method::RESERVE_CREDITS, Body::ReserveCredits(r)) => {
+            no_commit_id(ids)?;
+            validate_reserve_credits(r, scope)?;
+            Ok(ExecRequest::ReserveCredits(r))
+        }
+        (method::RELEASE_CREDITS, Body::ReleaseCredits(r)) => {
+            no_commit_id(ids)?;
+            if r.grant_id == 0 {
+                return Err(ExecError::Zero { field: "grant_id" });
+            }
+            Ok(ExecRequest::ReleaseCredits(r))
+        }
+        (method::DISPATCH, Body::Dispatch(d)) => {
+            // OD-RPC-10: the storage kernel allocates the CommitId at W1; a Dispatch never carries one
+            no_commit_id(ids)?;
+            let kind = validate_dispatch(d, ids, scope)?;
+            Ok(ExecRequest::Dispatch(d, kind))
+        }
+        (method::RECONCILE, Body::Reconcile(r)) => {
+            let c = id(&r.commit_id, "commit_id")?;
+            if id(&ids.commit_id, "ids.commit_id")? != c {
+                return Err(ExecError::Inconsistent {
+                    rule: "ids.commit_id == commit_id",
+                });
+            }
+            Ok(ExecRequest::Reconcile(r))
+        }
+        _ => Err(ExecError::BodyMismatch),
+    }
+}
+
+fn no_commit_id(ids: &proto::RequestIds) -> Result<()> {
+    if ids.commit_id.is_empty() {
+        Ok(())
+    } else {
+        Err(ExecError::Unexpected {
+            field: "ids.commit_id",
+        })
+    }
+}
+
+/// Checks an `EnvelopeScope` (§3.4).
+pub fn validate_scope(s: &proto::EnvelopeScope) -> Result<()> {
+    id(&s.tenant, "scope.tenant")?;
+    id(&s.namespace, "scope.namespace")?;
+    id(&s.profile_id, "scope.profile_id")?;
+    nonzero(s.profile_version, "scope.profile_version")?;
+    nonzero(s.policy_generation, "scope.policy_generation")?;
+    nonzero(s.namespace_epoch, "scope.namespace_epoch")?;
+    if s.storage_format_version == 0 || s.storage_format_version > u32::from(u16::MAX) {
+        return Err(ExecError::BadCode {
+            field: "scope.storage_format_version",
+            code: s.storage_format_version,
+        });
+    }
+    Ok(())
+}
+
+fn validate_reserve_credits(r: &px::ReserveCredits, scope: &proto::EnvelopeScope) -> Result<()> {
+    if !KNOWN_OP_CLASSES.contains(&r.op_class) {
+        return Err(ExecError::BadCode {
+            field: "op_class",
+            code: r.op_class,
+        });
+    }
+    // SEAM-08 INV-RPC-01: each stream binds exactly one namespace, the envelope's
+    if id(&r.namespace, "namespace")? != id(&scope.namespace, "scope.namespace")? {
+        return Err(ExecError::NamespaceMismatch);
+    }
+    Ok(())
+}
+
+/// Checks a `CreditGrant` (§3.9).
+pub fn validate_credit_grant(g: &px::CreditGrant) -> Result<()> {
+    if g.grant_id == 0 {
+        return Err(ExecError::Zero { field: "grant_id" });
+    }
+    if g.credits == 0 {
+        return Err(ExecError::Zero { field: "credits" });
+    }
+    if g.ttl_ms == 0 {
+        return Err(ExecError::Zero { field: "ttl_ms" });
+    }
+    Ok(())
+}
+
+/// Checks a `Dispatch` (§3.10) against its envelope's ids and scope, and returns its target kind.
+pub fn validate_dispatch(
+    d: &px::Dispatch,
+    ids: &proto::RequestIds,
+    scope: &proto::EnvelopeScope,
+) -> Result<TargetKind> {
+    bounded(&d.op, 1, MAX_OP, "op")?;
+    bounded(&d.context, 1, MAX_CONTEXT, "context")?;
+    bounded(&d.capability, 1, MAX_CAPABILITY, "capability")?;
+    id(&d.capability_id, "capability_id")?;
+    validate_evidence(need(&d.evidence, "evidence")?)?;
+    validate_pins(need(&d.pins, "pins")?, scope)?;
+    let kind = validate_target(need(&d.target, "target")?)?;
+    match need(&d.credit, "credit")?.kind {
+        Some(px::credit_ref::Kind::GrantId(g)) => {
+            nonzero(g, "credit.grant_id")?;
+        }
+        None => return Err(ExecError::UnknownVariant { field: "credit" }),
+    }
+    validate_plan(need(&d.transport, "transport")?, kind)?;
+    let route = need(&d.route, "route")?;
+    if route.attempt != ids.route_attempt {
+        return Err(ExecError::Inconsistent {
+            rule: "route.attempt == ids.route_attempt",
+        });
+    }
+    let chosen = need(&route.chosen, "route.chosen")?;
+    id(&chosen.instance_id, "route.chosen.instance_id")?;
+    nonzero(chosen.generation, "route.chosen.generation")?;
+    if route.reason == 0 {
+        return Err(ExecError::BadCode {
+            field: "route.reason",
+            code: 0,
+        });
+    }
+    if route.band_ceiling_us < route.band_floor_us {
+        return Err(ExecError::Inconsistent {
+            rule: "band_floor_us <= band_ceiling_us",
+        });
+    }
+    if route.candidates_considered == 0 || route.candidates_considered > MAX_CANDIDATES {
+        return Err(ExecError::BadCode {
+            field: "route.candidates_considered",
+            code: route.candidates_considered,
+        });
+    }
+    Ok(kind)
+}
+
+// SEAM-08 INV-RPC-20: the evidence is byte-exact and bounded; an `Authorization` header is never signed evidence
+fn validate_evidence(ev: &px::OriginalRequestEvidence) -> Result<()> {
+    bounded(&ev.method, 1, MAX_METHOD, "evidence.method")?;
+    bounded(&ev.host, 1, MAX_HOST, "evidence.host")?;
+    bounded(&ev.raw_path, 1, MAX_RAW_PATH, "evidence.raw_path")?;
+    bounded(&ev.raw_query, 0, MAX_RAW_QUERY, "evidence.raw_query")?;
+    bounded(
+        &ev.credential_scope,
+        1,
+        MAX_CREDENTIAL_SCOPE,
+        "evidence.credential_scope",
+    )?;
+    if ev.signed_header_names.len() > MAX_SIGNED_HEADERS {
+        return Err(ExecError::Length {
+            field: "evidence.signed_header_names",
+        });
+    }
+    if ev.signed_header_values.len() != ev.signed_header_names.len() {
+        return Err(ExecError::Inconsistent {
+            rule: "one signed header value per name",
+        });
+    }
+    for n in &ev.signed_header_names {
+        bounded(n, 1, MAX_HEADER_NAME, "evidence.signed_header_names")?;
+        // SEAM-08 INV-RPC-19: the Authorization value is never forwarded (it is not a signed header in SigV4)
+        if n.eq_ignore_ascii_case(b"authorization") {
+            return Err(ExecError::Unexpected {
+                field: "evidence.authorization",
+            });
+        }
+    }
+    for v in &ev.signed_header_values {
+        bounded(v, 0, MAX_HEADER_VALUE, "evidence.signed_header_values")?;
+    }
+    Ok(())
+}
+
+fn validate_pins(p: &px::PinnedGenerations, scope: &proto::EnvelopeScope) -> Result<()> {
+    nonzero(p.bucket_pipeline, "pins.bucket_pipeline")?;
+    nonzero(p.provider_profile, "pins.provider_profile")?;
+    nonzero(p.policy, "pins.policy")?;
+    nonzero(p.binding, "pins.binding")?;
+    nonzero(p.placement, "pins.placement")?;
+    nonzero(p.topology, "pins.topology")?;
+    nonzero(p.configuration, "pins.configuration")?;
+    nonzero(p.namespace_epoch, "pins.namespace_epoch")?;
+    if let Some(l) = p.lock_policy {
+        nonzero(l, "pins.lock_policy")?;
+    }
+    bounded(&p.writer_fence, 0, MAX_WRITER_FENCE, "pins.writer_fence")?;
+    // Both name the SEAM-06 namespace epoch the operation runs under
+    if p.namespace_epoch != scope.namespace_epoch {
+        return Err(ExecError::Inconsistent {
+            rule: "pins.namespace_epoch == scope.namespace_epoch",
+        });
+    }
+    Ok(())
+}
+
+fn key(k: &[u8], field: &'static str) -> Result<()> {
+    // SEAM-02 INV-DM-05: an ObjectKey is 1..=1024 bytes of valid UTF-8, never normalized
+    bounded(k, 1, MAX_KEY, field)?;
+    core::str::from_utf8(k)
+        .map(|_| ())
+        .map_err(|_| ExecError::Length { field })
+}
+
+fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
+    match &t.kind {
+        Some(px::target_identity::Kind::Read(r)) => {
+            id(&r.bucket, "target.bucket")?;
+            key(&r.key, "target.key")?;
+            id(&r.generation, "target.generation")?;
+            if let Some(range) = r.range
+                && range.start > range.end_exclusive
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "range.start <= range.end_exclusive",
+                });
+            }
+            Ok(TargetKind::Read)
+        }
+        Some(px::target_identity::Kind::Put(p)) => {
+            id(&p.bucket, "target.bucket")?;
+            key(&p.key, "target.key")?;
+            Ok(TargetKind::Put)
+        }
+        // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
+        None => Err(ExecError::UnknownVariant { field: "target" }),
+    }
+}
+
+/// Checks a `TransportPlan` (SEAM-09 §3.9) for a target of `kind`.
+///
+/// Only `local_ipc` with `LocalProcess` protection is served in 0.5. A known other kind is
+/// `TransportUnsupported` (`TRANSPORT_UNAVAILABLE`), never served over another path (INV-RPC-04).
+pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
+    if !KNOWN_TRANSPORT_KINDS.contains(&p.kind) {
+        return Err(ExecError::BadCode {
+            field: "transport.kind",
+            code: p.kind,
+        });
+    }
+    if !KNOWN_PROTECTIONS.contains(&p.protection) {
+        return Err(ExecError::BadCode {
+            field: "transport.protection",
+            code: p.protection,
+        });
+    }
+    if (p.suite != 0) != (p.protection == PROTECTION_ENCRYPTED_FABRIC) {
+        return Err(ExecError::Inconsistent {
+            rule: "suite present exactly with EncryptedFabric",
+        });
+    }
+    // SEAM-08 INV-RPC-04: no transport is substituted silently; a path this release does not serve is refused
+    if p.kind != TRANSPORT_LOCAL_IPC {
+        return Err(ExecError::TransportUnsupported { kind: p.kind });
+    }
+    if p.protection != PROTECTION_LOCAL_PROCESS {
+        return Err(ExecError::Inconsistent {
+            rule: "local_ipc carries LocalProcess protection",
+        });
+    }
+    if !p.window_size.is_power_of_two() || !(MIN_WINDOW..=MAX_WINDOW).contains(&p.window_size) {
+        return Err(ExecError::BadCode {
+            field: "transport.window_size",
+            code: p.window_size,
+        });
+    }
+    if p.initial_window_credits == 0 || p.initial_window_credits > u32::from(u16::MAX) {
+        return Err(ExecError::BadCode {
+            field: "transport.initial_window_credits",
+            code: p.initial_window_credits,
+        });
+    }
+    if !PAYLOAD_CLASSES.contains(&p.class) {
+        return Err(ExecError::BadCode {
+            field: "transport.class",
+            code: p.class,
+        });
+    }
+    if p.digest_alg != DIGEST_SHA256 {
+        return Err(ExecError::BadCode {
+            field: "transport.digest_alg",
+            code: p.digest_alg,
+        });
+    }
+    match kind {
+        TargetKind::Read => bounded(
+            &p.release_token,
+            1,
+            MAX_RELEASE_TOKEN,
+            "transport.release_token",
+        ),
+        TargetKind::Put if p.release_token.is_empty() => Ok(()),
+        TargetKind::Put => Err(ExecError::Unexpected {
+            field: "transport.release_token",
+        }),
+    }
+}
+
+fn validate_exec_ref(e: &px::ExecutionRef, field: &'static str) -> Result<()> {
+    id(&e.worker, field)?;
+    nonzero(e.instance_generation, field)?;
+    nonzero(e.execution_generation, field)?;
+    Ok(())
+}
+
+/// Checks an `Accepted` for a dispatch of `kind` on a `local_ipc` plan, in namespace `scope` (§3.9).
+pub fn validate_accepted(
+    a: &px::Accepted,
+    kind: TargetKind,
+    scope: &proto::EnvelopeScope,
+) -> Result<()> {
+    validate_exec_ref(need(&a.exec, "exec")?, "exec")?;
+    match kind {
+        TargetKind::Put => {
+            id(&a.commit_id, "commit_id")?;
+            if a.head.is_some() {
+                return Err(ExecError::Unexpected { field: "head" });
+            }
+        }
+        TargetKind::Read => {
+            if !a.commit_id.is_empty() {
+                return Err(ExecError::Unexpected { field: "commit_id" });
+            }
+            if !a.windows.is_empty() {
+                return Err(ExecError::Unexpected { field: "windows" });
+            }
+            let h = need(&a.head, "head")?;
+            id(&h.internal_generation, "head.internal_generation")?;
+            bounded(&h.representation, 0, MAX_SMALL_REF, "head.representation")?;
+            bounded(&h.etag, 1, MAX_ETAG, "head.etag")?;
+        }
+    }
+    validate_grants(&a.windows)?;
+    // Every Accepted of a local_ipc plan carries the payload-channel token for its namespace (SEAM-09 §3.13)
+    let t = need(&a.payload_bind, "payload_bind")?;
+    if id(&t.namespace, "payload_bind.namespace")? != id(&scope.namespace, "scope.namespace")? {
+        return Err(ExecError::NamespaceMismatch);
+    }
+    if t.token.len() != PAYLOAD_TOKEN_LEN {
+        return Err(ExecError::Length {
+            field: "payload_bind.token",
+        });
+    }
+    if t.ttl_ms == 0 || t.ttl_ms > MAX_PAYLOAD_TOKEN_TTL_MS {
+        return Err(ExecError::BadCode {
+            field: "payload_bind.ttl_ms",
+            code: t.ttl_ms,
+        });
+    }
+    Ok(())
+}
+
+fn validate_grants(g: &[px::WindowGrantEntry]) -> Result<()> {
+    if g.len() > MAX_GRANTS {
+        return Err(ExecError::Length { field: "windows" });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for w in g {
+        // A duplicate window_seq aborts the stream (SEAM-09 §3.9)
+        if !seen.insert(w.window_seq) {
+            return Err(ExecError::Inconsistent {
+                rule: "window_seq unique",
+            });
+        }
+        // On local_ipc, windows are framed on the payload channel, so there is no provider reference (SEAM-09 §3.13)
+        if !w.remote_window.is_empty() {
+            return Err(ExecError::Unexpected {
+                field: "remote_window",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks a `StreamEvent` on a `local_ipc` stream whose plan has `window_size`. The order rules (an `Accepted`
+/// first, a permit only after `StreamEnd`) belong to the stream machines.
+pub fn validate_event(e: &px::StreamEvent, window_size: u32) -> Result<()> {
+    use px::stream_event::Event;
+    match need(&e.event, "event")? {
+        Event::Accepted(_) | Event::FinalValidationPermit(_) => Ok(()), // checked with their stream context
+        Event::WindowGrant(g) => {
+            if g.grants.is_empty() {
+                return Err(ExecError::Length { field: "grants" });
+            }
+            validate_grants(&g.grants)
+        }
+        Event::WindowPosted(w) => {
+            if w.len == 0 || w.len > window_size {
+                return Err(ExecError::Length { field: "len" });
+            }
+            if !w.window.is_empty() {
+                return Err(ExecError::Unexpected { field: "window" });
+            }
+            // Offsets use checked 64-bit arithmetic (SEAM-08 §3.5)
+            w.logical_offset
+                .checked_add(u64::from(w.len))
+                .map(|_| ())
+                .ok_or(ExecError::Inconsistent {
+                    rule: "logical_offset + len fits u64",
+                })
+        }
+        Event::WindowReleased(_) | Event::StreamEnd(_) => Ok(()),
+    }
+}
+
+/// What a permit is checked against: the stream's scope, `Accepted` and `StreamEnd`.
+#[derive(Clone, Copy, Debug)]
+pub struct PermitContext<'a> {
+    /// The stream's envelope scope.
+    pub scope: &'a proto::EnvelopeScope,
+    /// `Accepted.exec`.
+    pub exec: &'a px::ExecutionRef,
+    /// `Accepted.commit_id`.
+    pub commit_id: &'a [u8],
+    /// `StreamEnd.total_len`.
+    pub total_len: u64,
+}
+
+/// Checks a `FinalValidationPermit`'s structure and its binding to the stream (§3.14), everything but `auth`.
+///
+/// This is not the SEAM-09 §3.10 match: the worker still compares `actual_len` and `digest` with its own stream
+/// summary before publication (INV-RPC-06). [`validate_permit`] adds the `auth` check.
+pub fn validate_permit_binding(
+    p: &px::FinalValidationPermit,
+    cx: &PermitContext<'_>,
+) -> Result<()> {
+    id(&p.permit_id, "permit_id")?;
+    // SEAM-08 INV-RPC-06: the permit binds namespace, commit and ExecutionRef
+    if id(&p.tenant, "tenant")? != id(&cx.scope.tenant, "scope.tenant")?
+        || id(&p.namespace, "namespace")? != id(&cx.scope.namespace, "scope.namespace")?
+    {
+        return Err(ExecError::NamespaceMismatch);
+    }
+    match &need(&p.target, "target")?.kind {
+        Some(px::permit_target::Kind::Put(t)) => {
+            if id(&t.commit_id, "target.commit_id")?.as_slice() != cx.commit_id {
+                return Err(ExecError::PermitBinding { field: "commit_id" });
+            }
+        }
+        None => return Err(ExecError::UnknownVariant { field: "target" }),
+    }
+    let e = need(&p.exec, "exec")?;
+    validate_exec_ref(e, "exec")?;
+    if e != cx.exec {
+        return Err(ExecError::PermitBinding { field: "exec" });
+    }
+    if p.actual_len != cx.total_len {
+        return Err(ExecError::PermitBinding {
+            field: "actual_len",
+        });
+    }
+    let d = need(&p.digest, "digest")?;
+    if d.alg != DIGEST_SHA256 {
+        return Err(ExecError::BadCode {
+            field: "digest.alg",
+            code: d.alg,
+        });
+    }
+    if d.value.len() != SHA256_LEN {
+        return Err(ExecError::Length {
+            field: "digest.value",
+        });
+    }
+    if p.content_md5.len() != MD5_LEN {
+        return Err(ExecError::Length {
+            field: "content_md5",
+        });
+    }
+    if p.checksums.len() > MAX_CHECKSUMS {
+        return Err(ExecError::Length { field: "checksums" });
+    }
+    for c in &p.checksums {
+        bounded(
+            &c.algorithm,
+            1,
+            MAX_CHECKSUM_ALGORITHM,
+            "checksums.algorithm",
+        )?;
+        if !c.algorithm.is_ascii() {
+            return Err(ExecError::Length {
+                field: "checksums.algorithm",
+            });
+        }
+        bounded(&c.value, 1, MAX_CHECKSUM_VALUE, "checksums.value")?;
+    }
+    if p.validated & !VALIDATED_KNOWN != 0 {
+        return Err(ExecError::BadCode {
+            field: "validated",
+            code: p.validated,
+        });
+    }
+    let i = need(&p.issuer, "issuer")?;
+    id(&i.instance_id, "issuer.instance_id")?;
+    nonzero(i.generation, "issuer.generation")?;
+    let a = need(&p.auth, "auth")?;
+    bounded(&a.key_ref, 1, MAX_PERMIT_KEY_REF, "auth.key_ref")?;
+    bounded(&a.value, 1, MAX_PERMIT_AUTH, "auth.value")?;
+    Ok(())
+}
+
+/// Permit `auth.alg` codes this release implements. Empty in 0.5: OD-RPC-08 leaves MAC or signature, and its key,
+/// open with SEAM-13/05.
+pub const PERMIT_AUTH_ALGS: [u32; 0] = [];
+
+/// Checks a permit completely: [`validate_permit_binding`], then `auth.alg`. In 0.5 no algorithm is registered, so
+/// every permit is refused here: there is no unauthenticated default (SEAM-08 OD-RPC-08; INV-RPC-06). Verifying the
+/// MAC or signature itself arrives with the registered algorithm.
+pub fn validate_permit(p: &px::FinalValidationPermit, cx: &PermitContext<'_>) -> Result<()> {
+    validate_permit_binding(p, cx)?;
+    let alg = need(&p.auth, "auth")?.alg;
+    if PERMIT_AUTH_ALGS.contains(&alg) {
+        Ok(())
+    } else {
+        Err(ExecError::PermitAuthUnsupported { alg })
+    }
+}
+
+/// Checks a `Completed` for a dispatch of `kind` (§3.9).
+pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8]) -> Result<()> {
+    match (&need(&c.outcome, "outcome")?.kind, kind) {
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Put) => {
+            validate_committed(o)?;
+            if o.commit_id.as_slice() != commit_id {
+                return Err(ExecError::Inconsistent {
+                    rule: "Completed.commit_id == Accepted.commit_id",
+                });
+            }
+        }
+        (Some(px::outcome::Kind::ReadDone(_)), TargetKind::Read) => {}
+        (Some(_), _) => return Err(ExecError::BodyMismatch),
+        (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
+    }
+    let a = need(&c.audit, "audit")?;
+    bounded(&a.persisted, 0, MAX_SMALL_REF, "audit.persisted")?;
+    // MVP §12 L854: success only after the required audit evidence
+    if a.required && a.persisted.is_empty() {
+        return Err(ExecError::Missing {
+            field: "audit.persisted",
+        });
+    }
+    Ok(())
+}
+
+fn validate_committed(o: &px::CommittedOutcome) -> Result<()> {
+    id(&o.internal_generation, "internal_generation")?;
+    id(&o.commit_id, "commit_id")?;
+    bounded(&o.etag, 1, MAX_ETAG, "etag")?;
+    bounded(
+        &o.public_version_id,
+        0,
+        MAX_PUBLIC_VERSION_ID,
+        "public_version_id",
+    )
+}
+
+/// Checks a `ReconcileResult` for a `Reconcile` with `fence_if_unpublished` (§3.9).
+pub fn validate_reconcile_result(
+    r: &px::ReconcileResult,
+    fence_if_unpublished: bool,
+) -> Result<()> {
+    use px::reconcile_result::Outcome;
+    match need(&r.outcome, "outcome")? {
+        Outcome::Committed(o) => validate_committed(o),
+        Outcome::Fenced(_) => Ok(()),
+        // §3.9: Pending only when the caller did not ask for a fence
+        Outcome::Pending(_) if fence_if_unpublished => Err(ExecError::Inconsistent {
+            rule: "no Pending after fence_if_unpublished",
+        }),
+        Outcome::Pending(_) => Ok(()),
+    }
+}
+
+/// Checks a `Cancel` (§3.3, §3.17). An unknown nonzero reason is still a cancel (§5 staged rollout).
+pub fn validate_cancel(c: &px::Cancel) -> Result<()> {
+    if c.reason == 0 {
+        return Err(ExecError::BadCode {
+            field: "reason",
+            code: 0,
+        });
+    }
+    if c.transport_reason.is_some() != (c.reason == CANCEL_TRANSPORT) {
+        return Err(ExecError::Inconsistent {
+            rule: "transport_reason present exactly with TRANSPORT",
+        });
+    }
+    if c.detail.len() > MAX_CANCEL_DETAIL {
+        return Err(ExecError::Length { field: "detail" });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

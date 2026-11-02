@@ -1,0 +1,675 @@
+//! The exec service (C1) bodies, `schemas/rpc/v1/exec.proto` (SEAM-08 0.5, §3.9-§3.14).
+//!
+//! [DESIGN] interim, as the rest of [`crate::proto`]: written by hand from the `.proto` file until an `xtask codegen`
+//! generator is registered. The golden fixtures in `schemas/rpc/v1/fixtures/exec.v1/`, written by an independent
+//! encoder, hold this file to the schema, and `tests/ct_rpc_01_exec_bodies.rs` checks every field name and tag here
+//! against the `.proto` file. Structural rules are in [`crate::exec`].
+
+use super::InstanceRef;
+
+/// EXEC method 1.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ReserveCredits {
+    /// `OpClass` code: 1 READ, 2 WRITE, 3 META.
+    #[prost(uint32, tag = "1")]
+    pub op_class: u32,
+    /// Estimated bytes.
+    #[prost(uint64, tag = "2")]
+    pub est_bytes: u64,
+    /// Estimated CPU microseconds.
+    #[prost(uint64, tag = "3")]
+    pub est_cpu_us: u64,
+    /// 16-byte `NamespaceId`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub namespace: Vec<u8>,
+}
+
+/// The `ReserveCredits` result.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct CreditGrant {
+    /// `CreditGrantId`, never 0.
+    #[prost(uint64, tag = "1")]
+    pub grant_id: u64,
+    /// Credits, at least 1.
+    #[prost(uint32, tag = "2")]
+    pub credits: u32,
+    /// Staging bytes the execution may hold in flight.
+    #[prost(uint64, tag = "3")]
+    pub staging_bytes: u64,
+    /// Relative lifetime, never 0.
+    #[prost(uint32, tag = "4")]
+    pub ttl_ms: u32,
+}
+
+/// EXEC method 2.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct ReleaseCredits {
+    /// The grant to release, never 0.
+    #[prost(uint64, tag = "1")]
+    pub grant_id: u64,
+}
+
+/// EXEC method 3: `DelegatedOperation` (§3.10).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Dispatch {
+    /// `S3OperationWire` (SEAM-07 §3.9), opaque here.
+    #[prost(bytes = "vec", tag = "1")]
+    pub op: Vec<u8>,
+    /// `ContextClaim` v1 (SEAM-02 §3.13), opaque here.
+    #[prost(bytes = "vec", tag = "2")]
+    pub context: Vec<u8>,
+    /// `ScopedCapability` token bytes (SEAM-14 §3.15).
+    #[prost(bytes = "vec", tag = "3")]
+    pub capability: Vec<u8>,
+    /// 16-byte `ScopedCapabilityId`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub capability_id: Vec<u8>,
+    /// The original request.
+    #[prost(message, optional, tag = "5")]
+    pub evidence: Option<OriginalRequestEvidence>,
+    /// The pinned generations.
+    #[prost(message, optional, tag = "6")]
+    pub pins: Option<PinnedGenerations>,
+    /// The dispatch-time target.
+    #[prost(message, optional, tag = "7")]
+    pub target: Option<TargetIdentity>,
+    /// The credit reference.
+    #[prost(message, optional, tag = "8")]
+    pub credit: Option<CreditRef>,
+    /// The transport plan.
+    #[prost(message, optional, tag = "9")]
+    pub transport: Option<TransportPlan>,
+    /// The route record.
+    #[prost(message, optional, tag = "10")]
+    pub route: Option<RouteDecisionRecord>,
+}
+
+/// The original request, byte-exact (§3.10).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct OriginalRequestEvidence {
+    /// HTTP method.
+    #[prost(bytes = "vec", tag = "1")]
+    pub method: Vec<u8>,
+    /// Host, as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub host: Vec<u8>,
+    /// Raw path.
+    #[prost(bytes = "vec", tag = "3")]
+    pub raw_path: Vec<u8>,
+    /// Raw query.
+    #[prost(bytes = "vec", tag = "4")]
+    pub raw_query: Vec<u8>,
+    /// Signed header names, as signed.
+    #[prost(bytes = "vec", repeated, tag = "5")]
+    pub signed_header_names: Vec<Vec<u8>>,
+    /// Signed header values, in the same order.
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    pub signed_header_values: Vec<Vec<u8>>,
+    /// The SigV4 credential scope.
+    #[prost(bytes = "vec", tag = "7")]
+    pub credential_scope: Vec<u8>,
+}
+
+/// The pinned generations (§3.10).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PinnedGenerations {
+    /// Bucket pipeline generation.
+    #[prost(uint64, tag = "1")]
+    pub bucket_pipeline: u64,
+    /// Provider profile generation.
+    #[prost(uint64, tag = "2")]
+    pub provider_profile: u64,
+    /// Authorization policy generation.
+    #[prost(uint64, tag = "3")]
+    pub policy: u64,
+    /// Binding generation.
+    #[prost(uint64, tag = "4")]
+    pub binding: u64,
+    /// Placement generation.
+    #[prost(uint64, tag = "5")]
+    pub placement: u64,
+    /// Topology generation.
+    #[prost(uint64, tag = "6")]
+    pub topology: u64,
+    /// Configuration generation.
+    #[prost(uint64, tag = "7")]
+    pub configuration: u64,
+    /// Namespace epoch.
+    #[prost(uint64, tag = "8")]
+    pub namespace_epoch: u64,
+    /// Prefix lock-policy generation, when one applies.
+    #[prost(uint64, optional, tag = "9")]
+    pub lock_policy: Option<u64>,
+    /// SEAM-02 `WriterFenceRef` DM-CBE; empty when no writer lock.
+    #[prost(bytes = "vec", tag = "10")]
+    pub writer_fence: Vec<u8>,
+}
+
+/// The dispatch-time target (§3.10).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct TargetIdentity {
+    /// The variant; `None` when absent or unknown to this release.
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2")]
+    pub kind: Option<target_identity::Kind>,
+}
+
+/// `TargetIdentity` variants.
+pub mod target_identity {
+    /// A `TargetIdentity` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Kind {
+        /// A read of one resolved generation.
+        #[prost(message, tag = "1")]
+        Read(super::ReadTarget),
+        /// A PUT.
+        #[prost(message, tag = "2")]
+        Put(super::PutTarget),
+    }
+}
+
+/// A read target.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ReadTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 16-byte `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub generation: Vec<u8>,
+    /// The range; absent for the whole object.
+    #[prost(message, optional, tag = "4")]
+    pub range: Option<ByteRange>,
+}
+
+/// A PUT target.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PutTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The declared decoded length, when known.
+    #[prost(uint64, optional, tag = "3")]
+    pub declared_len: Option<u64>,
+}
+
+/// SEAM-02 `ByteRange`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct ByteRange {
+    /// First byte.
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    /// One past the last byte.
+    #[prost(uint64, tag = "2")]
+    pub end_exclusive: u64,
+}
+
+/// The credit reference.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct CreditRef {
+    /// The variant; `None` when absent or unknown to this release.
+    #[prost(oneof = "credit_ref::Kind", tags = "1")]
+    pub kind: Option<credit_ref::Kind>,
+}
+
+/// `CreditRef` variants.
+pub mod credit_ref {
+    /// A `CreditRef` variant.
+    #[derive(Clone, Copy, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Kind {
+        /// An explicit `CreditGrant`.
+        #[prost(uint64, tag = "1")]
+        GrantId(u64),
+    }
+}
+
+/// The SEAM-09 transport plan (§3.9).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct TransportPlan {
+    /// SEAM-09 `TransportKind` code.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// SEAM-09 `FabricProtection` code.
+    #[prost(uint32, tag = "2")]
+    pub protection: u32,
+    /// `FabricSuiteId`, `EncryptedFabric` only.
+    #[prost(uint32, tag = "3")]
+    pub suite: u32,
+    /// Window size in bytes.
+    #[prost(uint32, tag = "4")]
+    pub window_size: u32,
+    /// Initial window credits.
+    #[prost(uint32, tag = "5")]
+    pub initial_window_credits: u32,
+    /// SEAM-02 payload-class code.
+    #[prost(uint32, tag = "6")]
+    pub class: u32,
+    /// Permit digest algorithm.
+    #[prost(uint32, tag = "7")]
+    pub digest_alg: u32,
+    /// TL-01 release token.
+    #[prost(bytes = "vec", tag = "8")]
+    pub release_token: Vec<u8>,
+}
+
+/// The §3.11 route record.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RouteDecisionRecord {
+    /// The route attempt.
+    #[prost(uint32, tag = "1")]
+    pub attempt: u32,
+    /// The chosen worker.
+    #[prost(message, optional, tag = "2")]
+    pub chosen: Option<InstanceRef>,
+    /// `SelectionReason` code.
+    #[prost(uint32, tag = "3")]
+    pub reason: u32,
+    /// Lowest estimate.
+    #[prost(uint64, tag = "4")]
+    pub band_floor_us: u64,
+    /// Band ceiling.
+    #[prost(uint64, tag = "5")]
+    pub band_ceiling_us: u64,
+    /// Candidates considered.
+    #[prost(uint32, tag = "6")]
+    pub candidates_considered: u32,
+    /// `FallbackReason` code; 0 none.
+    #[prost(uint32, tag = "7")]
+    pub fallback: u32,
+}
+
+/// EXEC method 4.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Reconcile {
+    /// 16-byte `CommitId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// Fence the commit when it is not published.
+    #[prost(bool, tag = "2")]
+    pub fence_if_unpublished: bool,
+}
+
+/// The `Reconcile` result.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ReconcileResult {
+    /// The definitive outcome; `None` when absent or unknown to this release.
+    #[prost(oneof = "reconcile_result::Outcome", tags = "1, 2, 3")]
+    pub outcome: Option<reconcile_result::Outcome>,
+}
+
+/// `ReconcileResult` variants.
+pub mod reconcile_result {
+    /// A `ReconcileResult` outcome.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Outcome {
+        /// Published once.
+        #[prost(message, tag = "1")]
+        Committed(super::CommittedOutcome),
+        /// Fenced: never published.
+        #[prost(message, tag = "2")]
+        Fenced(super::Fenced),
+        /// Not yet decided (`fence_if_unpublished = false` only).
+        #[prost(message, tag = "3")]
+        Pending(super::Pending),
+    }
+}
+
+/// `Fenced`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct Fenced {}
+
+/// `Pending`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct Pending {}
+
+/// The terminal OK response body of a `Dispatch`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Completed {
+    /// The outcome.
+    #[prost(message, optional, tag = "1")]
+    pub outcome: Option<Outcome>,
+    /// The audit evidence.
+    #[prost(message, optional, tag = "2")]
+    pub audit: Option<AuditEvidence>,
+}
+
+/// A `Completed` outcome.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Outcome {
+    /// The variant; `None` when absent or unknown to this release.
+    #[prost(oneof = "outcome::Kind", tags = "1, 2")]
+    pub kind: Option<outcome::Kind>,
+}
+
+/// `Outcome` variants.
+pub mod outcome {
+    /// An `Outcome` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Kind {
+        /// A published mutation.
+        #[prost(message, tag = "1")]
+        Committed(super::CommittedOutcome),
+        /// A completed read.
+        #[prost(message, tag = "2")]
+        ReadDone(super::ReadDone),
+    }
+}
+
+/// A published mutation.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct CommittedOutcome {
+    /// 16-byte `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// SEAM-02 `PublicVersionId` text; empty for none.
+    #[prost(bytes = "vec", tag = "2")]
+    pub public_version_id: Vec<u8>,
+    /// SEAM-02 `ETag` bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub etag: Vec<u8>,
+    /// 16-byte `CommitId`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub commit_id: Vec<u8>,
+}
+
+/// A completed read.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct ReadDone {
+    /// Bytes sent.
+    #[prost(uint64, tag = "1")]
+    pub bytes_sent: u64,
+    /// The stored checksums verified.
+    #[prost(bool, tag = "2")]
+    pub checksum_verified: bool,
+}
+
+/// SEAM-18 audit evidence.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct AuditEvidence {
+    /// An audit event is required.
+    #[prost(bool, tag = "1")]
+    pub required: bool,
+    /// SEAM-18 `AuditRef` bytes; empty for none.
+    #[prost(bytes = "vec", tag = "2")]
+    pub persisted: Vec<u8>,
+}
+
+/// An exec stream event (`EVENT` frame).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StreamEvent {
+    /// The event; `None` when absent or unknown to this release.
+    #[prost(oneof = "stream_event::Event", tags = "1, 2, 3, 4, 5, 7")]
+    pub event: Option<stream_event::Event>,
+}
+
+/// `StreamEvent` variants.
+pub mod stream_event {
+    /// A `StreamEvent` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Event {
+        /// Worker: the execution started.
+        #[prost(message, tag = "1")]
+        Accepted(super::Accepted),
+        /// Receiver: windows granted.
+        #[prost(message, tag = "2")]
+        WindowGrant(super::WindowGrant),
+        /// Producer: a window holds bytes.
+        #[prost(message, tag = "3")]
+        WindowPosted(super::WindowPosted),
+        /// Consumer: a window is free.
+        #[prost(message, tag = "4")]
+        WindowReleased(super::WindowReleased),
+        /// Producer: the payload ended.
+        #[prost(message, tag = "5")]
+        StreamEnd(super::StreamEnd),
+        /// LB: the final-validation permit.
+        #[prost(message, tag = "7")]
+        FinalValidationPermit(super::FinalValidationPermit),
+    }
+}
+
+/// The §3.5 execution reference.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ExecutionRef {
+    /// 16-byte `InstanceId` of the worker.
+    #[prost(bytes = "vec", tag = "1")]
+    pub worker: Vec<u8>,
+    /// `InstanceGeneration`, never 0.
+    #[prost(uint64, tag = "2")]
+    pub instance_generation: u64,
+    /// `ExecutionGeneration`, never 0.
+    #[prost(uint64, tag = "3")]
+    pub execution_generation: u64,
+}
+
+/// `Accepted`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Accepted {
+    /// The execution.
+    #[prost(message, optional, tag = "1")]
+    pub exec: Option<ExecutionRef>,
+    /// 16-byte `CommitId`, a Put only.
+    #[prost(bytes = "vec", tag = "2")]
+    pub commit_id: Vec<u8>,
+    /// The first staging grant (PUT).
+    #[prost(message, repeated, tag = "3")]
+    pub windows: Vec<WindowGrantEntry>,
+    /// The head (GET).
+    #[prost(message, optional, tag = "4")]
+    pub head: Option<HeadConfirm>,
+    /// The payload-channel token (local IPC).
+    #[prost(message, optional, tag = "5")]
+    pub payload_bind: Option<PayloadChannelToken>,
+}
+
+/// The GET head.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct HeadConfirm {
+    /// 16-byte `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// Logical length.
+    #[prost(uint64, tag = "2")]
+    pub length: u64,
+    /// SEAM-02 representation tag DM-CBE.
+    #[prost(bytes = "vec", tag = "3")]
+    pub representation: Vec<u8>,
+    /// `ETag` bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub etag: Vec<u8>,
+}
+
+/// The local payload-channel token.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PayloadChannelToken {
+    /// 16-byte `NamespaceId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace: Vec<u8>,
+    /// 32-byte single-use token.
+    #[prost(bytes = "vec", tag = "2")]
+    pub token: Vec<u8>,
+    /// Relative lifetime.
+    #[prost(uint32, tag = "3")]
+    pub ttl_ms: u32,
+}
+
+/// One granted window.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WindowGrantEntry {
+    /// The window sequence number.
+    #[prost(uint32, tag = "1")]
+    pub window_seq: u32,
+    /// SEAM-09 `RemoteWindowRef`; empty on local IPC.
+    #[prost(bytes = "vec", tag = "2")]
+    pub remote_window: Vec<u8>,
+}
+
+/// `WindowGrant`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WindowGrant {
+    /// The grants.
+    #[prost(message, repeated, tag = "1")]
+    pub grants: Vec<WindowGrantEntry>,
+}
+
+/// `WindowPosted`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WindowPosted {
+    /// The window sequence number.
+    #[prost(uint32, tag = "1")]
+    pub seq: u32,
+    /// Logical offset of the window's first byte.
+    #[prost(uint64, tag = "2")]
+    pub logical_offset: u64,
+    /// Bytes in the window.
+    #[prost(uint32, tag = "3")]
+    pub len: u32,
+    /// SEAM-09 `WindowRef`; empty on local IPC.
+    #[prost(bytes = "vec", tag = "4")]
+    pub window: Vec<u8>,
+    /// CRC-32C of the window's bytes.
+    #[prost(uint32, tag = "5")]
+    pub crc32c: u32,
+}
+
+/// `WindowReleased`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct WindowReleased {
+    /// The window sequence number.
+    #[prost(uint32, tag = "1")]
+    pub seq: u32,
+}
+
+/// `StreamEnd`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct StreamEnd {
+    /// Total payload length.
+    #[prost(uint64, tag = "1")]
+    pub total_len: u64,
+}
+
+/// The §3.14 final-validation permit.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct FinalValidationPermit {
+    /// 16-byte `PermitNonce`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub permit_id: Vec<u8>,
+    /// 16-byte `TenantId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant: Vec<u8>,
+    /// 16-byte `NamespaceId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace: Vec<u8>,
+    /// The target.
+    #[prost(message, optional, tag = "4")]
+    pub target: Option<PermitTarget>,
+    /// The execution.
+    #[prost(message, optional, tag = "5")]
+    pub exec: Option<ExecutionRef>,
+    /// Decoded payload length.
+    #[prost(uint64, tag = "6")]
+    pub actual_len: u64,
+    /// Digest of the decoded payload.
+    #[prost(message, optional, tag = "7")]
+    pub digest: Option<Digest>,
+    /// MD5 of the decoded payload.
+    #[prost(bytes = "vec", tag = "8")]
+    pub content_md5: Vec<u8>,
+    /// Validated `x-amz-checksum-*` values.
+    #[prost(message, repeated, tag = "9")]
+    pub checksums: Vec<ChecksumValue>,
+    /// SEAM-05 `ValidatedChecks` bits.
+    #[prost(uint32, tag = "10")]
+    pub validated: u32,
+    /// The issuing LB instance.
+    #[prost(message, optional, tag = "11")]
+    pub issuer: Option<InstanceRef>,
+    /// The permit authenticator.
+    #[prost(message, optional, tag = "12")]
+    pub auth: Option<PermitAuth>,
+}
+
+/// The permit target.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PermitTarget {
+    /// The variant; `None` when absent or unknown to this release.
+    #[prost(oneof = "permit_target::Kind", tags = "1")]
+    pub kind: Option<permit_target::Kind>,
+}
+
+/// `PermitTarget` variants.
+pub mod permit_target {
+    /// A `PermitTarget` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Kind {
+        /// A PUT.
+        #[prost(message, tag = "1")]
+        Put(super::PermitPut),
+    }
+}
+
+/// A PUT permit target.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PermitPut {
+    /// 16-byte `CommitId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+}
+
+/// A digest.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Digest {
+    /// Algorithm: 1 SHA-256.
+    #[prost(uint32, tag = "1")]
+    pub alg: u32,
+    /// The digest bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+/// A validated checksum value.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ChecksumValue {
+    /// The algorithm's S3 name.
+    #[prost(bytes = "vec", tag = "1")]
+    pub algorithm: Vec<u8>,
+    /// The value.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+/// The permit authenticator (OD-RPC-08 (b)).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PermitAuth {
+    /// Algorithm code; none is registered in 0.5.
+    #[prost(uint32, tag = "1")]
+    pub alg: u32,
+    /// Key reference.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_ref: Vec<u8>,
+    /// MAC or signature.
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: Vec<u8>,
+}
+
+/// `CANCEL` (0x20).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Cancel {
+    /// `CancelReason` code.
+    #[prost(uint32, tag = "1")]
+    pub reason: u32,
+    /// SEAM-09 TR code, `TRANSPORT` only.
+    #[prost(uint32, optional, tag = "2")]
+    pub transport_reason: Option<u32>,
+    /// SEAM-09 fence sequence.
+    #[prost(uint64, tag = "3")]
+    pub fence_seq: u64,
+    /// Operator detail.
+    #[prost(string, tag = "4")]
+    pub detail: String,
+}

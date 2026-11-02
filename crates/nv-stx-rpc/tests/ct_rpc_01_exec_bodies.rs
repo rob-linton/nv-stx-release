@@ -1,0 +1,424 @@
+//! CT-RPC-01 (SEAM-08 §10, golden-fixture), exec half (SEAM-08 0.5): the §3.4 request envelope and the exec service
+//! bodies (`schemas/rpc/v1/envelope.proto`, `exec.proto`) against `schemas/rpc/v1/fixtures/exec.v1/cases.tsv`,
+//! written by the independent encoder `tools/fixture-ref/nvrpc_exec.py` (M0 rule F24). Every case decodes, re-encodes
+//! byte for byte, and gets the verdict the reference states for it from the matching `nv_stx_rpc::exec` validator,
+//! under the reference's fixed context. A second test checks the prost mirror against both `.proto` files.
+#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)] // test file (SEAM-01 §3.11)
+
+use nv_stx_rpc::exec::{self as ex, ExecError, PermitContext, TargetKind};
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::proto::{Envelope, EnvelopeScope, ResponseEnvelope};
+use prost::Message;
+
+const CASES: &str = include_str!("../../../schemas/rpc/v1/fixtures/exec.v1/cases.tsv");
+const COMMIT: [u8; 16] = [0xC0; 16];
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2).expect("even hex"), 16).expect("fixture hex"))
+        .collect()
+}
+
+// The reference's fixed context.
+fn negotiated() -> FeatureSet {
+    FeatureSet::default()
+        .with(Feature::CORE_V1)
+        .with(Feature::TRANSPORT_LOCAL_OWNED)
+        .with(Feature::PERMIT_SHA256)
+}
+
+fn scope() -> EnvelopeScope {
+    EnvelopeScope {
+        tenant: vec![0x11; 16],
+        namespace: vec![0x22; 16],
+        ..Default::default()
+    }
+}
+
+fn exec_ref() -> px::ExecutionRef {
+    px::ExecutionRef {
+        worker: vec![0x99; 16],
+        instance_generation: 3,
+        execution_generation: (1 << 40) + 41,
+    }
+}
+
+fn verdict(r: Result<(), ExecError>) -> String {
+    match r {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => e.name().to_owned(),
+    }
+}
+
+fn round<M: Message + Default>(name: &str, bytes: &[u8]) -> M {
+    let m = M::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let re = m.encode_to_vec();
+    if name.ends_with("unknown-variant") {
+        // The case carries a field number this release does not know (a reserved oneof member). prost drops it
+        // (§5: a decoded message is never re-encoded and forwarded), so the re-encoding is strictly shorter.
+        assert!(
+            re.len() < bytes.len(),
+            "{name}: the unknown field is dropped"
+        );
+    } else {
+        assert_eq!(re, bytes, "{name} re-encodes byte-exact");
+    }
+    m
+}
+
+#[test]
+fn ct_rpc_01_exec_bodies_golden_fixtures() {
+    let s = scope();
+    let x = exec_ref();
+    let cx = PermitContext {
+        scope: &s,
+        exec: &x,
+        commit_id: &COMMIT,
+        total_len: 5,
+    };
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for line in CASES
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let [name, message, body, want] = cols[..] else {
+            panic!("bad fixture line {line:?}");
+        };
+        let bytes = hex(body);
+        let got = match message {
+            "envelope" => {
+                let e: Envelope = round(name, &bytes);
+                verdict(ex::validate_envelope(&e, negotiated()).map(|_| ()))
+            }
+            "response" => {
+                let _: ResponseEnvelope = round(name, &bytes);
+                "-".to_owned()
+            }
+            "accepted-put" | "accepted-read" => {
+                let a: px::Accepted = round(name, &bytes);
+                let k = if message == "accepted-put" {
+                    TargetKind::Put
+                } else {
+                    TargetKind::Read
+                };
+                verdict(ex::validate_accepted(&a, k, &s))
+            }
+            "event" => verdict(ex::validate_event(&round(name, &bytes), 1 << 20)),
+            "permit" => verdict(ex::validate_permit(&round(name, &bytes), &cx)),
+            "permit-binding" => verdict(ex::validate_permit_binding(&round(name, &bytes), &cx)),
+            "completed-put" => verdict(ex::validate_completed(
+                &round(name, &bytes),
+                TargetKind::Put,
+                &COMMIT,
+            )),
+            "completed-read" => verdict(ex::validate_completed(
+                &round(name, &bytes),
+                TargetKind::Read,
+                &COMMIT,
+            )),
+            "reconcile-fence" => verdict(ex::validate_reconcile_result(&round(name, &bytes), true)),
+            "reconcile-nofence" => {
+                verdict(ex::validate_reconcile_result(&round(name, &bytes), false))
+            }
+            "credit-grant" => verdict(ex::validate_credit_grant(&round(name, &bytes))),
+            "cancel" => verdict(ex::validate_cancel(&round(name, &bytes))),
+            other => panic!("{name}: message {other}"),
+        };
+        assert_eq!(got, want, "{name}");
+        *seen.entry(message.to_owned()).or_default() += 1;
+    }
+    assert_eq!(seen.len(), 13, "{seen:?}");
+}
+
+fn truncations<M: Message + Default + PartialEq>(name: &str, bytes: &[u8]) {
+    let full = M::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    for n in 0..bytes.len() {
+        // Never a panic, and never the full message: a cut inside a field is a decode error, and a cut at a field
+        // boundary decodes to a smaller message that the validators then judge on its own.
+        if let Ok(m) = M::decode(bytes.get(..n).unwrap_or_default()) {
+            assert!(
+                m != full,
+                "{name}: a {n}-byte prefix decodes to the whole message"
+            );
+        }
+    }
+}
+
+/// CT-RPC-02 (SEAM-08 §10, unit half for the exec bodies): every prefix of every golden body is refused or decodes to a
+/// different, smaller message, never panicking and never allocating beyond the input (prost bounds lengths by the
+/// buffer).
+#[test]
+fn ct_rpc_02_exec_bodies_truncated() {
+    let mut n = 0;
+    for line in CASES
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let [name, message, body, _] = cols[..] else {
+            panic!("bad fixture line {line:?}");
+        };
+        if name.ends_with("unknown-variant") {
+            continue; // the decoded message drops the unknown field, so it is smaller than the body by design
+        }
+        let bytes = hex(body);
+        match message {
+            "envelope" => truncations::<Envelope>(name, &bytes),
+            "response" => truncations::<ResponseEnvelope>(name, &bytes),
+            "accepted-put" | "accepted-read" => truncations::<px::Accepted>(name, &bytes),
+            "event" => truncations::<px::StreamEvent>(name, &bytes),
+            "permit" | "permit-binding" => truncations::<px::FinalValidationPermit>(name, &bytes),
+            "completed-put" | "completed-read" => truncations::<px::Completed>(name, &bytes),
+            "reconcile-fence" | "reconcile-nofence" => {
+                truncations::<px::ReconcileResult>(name, &bytes)
+            }
+            "credit-grant" => truncations::<px::CreditGrant>(name, &bytes),
+            "cancel" => truncations::<px::Cancel>(name, &bytes),
+            other => panic!("{name}: message {other}"),
+        }
+        n += 1;
+    }
+    assert_eq!(n, 59, "every golden case but the two unknown-variant ones");
+}
+
+/// (file, message, field, tag) for every field of the mirrored messages.
+const FIELDS: &[(&str, &str, &str, u32)] = &[
+    ("common", "InstanceRef", "instance_id", 1),
+    ("common", "InstanceRef", "generation", 2),
+    ("envelope", "RequestIds", "request_id", 1),
+    ("envelope", "RequestIds", "route_attempt", 2),
+    ("envelope", "RequestIds", "delegation_depth", 3),
+    ("envelope", "RequestIds", "commit_id", 4),
+    ("envelope", "EnvelopeScope", "tenant", 1),
+    ("envelope", "EnvelopeScope", "namespace", 2),
+    ("envelope", "EnvelopeScope", "profile_id", 3),
+    ("envelope", "EnvelopeScope", "profile_version", 4),
+    ("envelope", "EnvelopeScope", "policy_generation", 5),
+    ("envelope", "EnvelopeScope", "namespace_epoch", 6),
+    ("envelope", "EnvelopeScope", "storage_format_version", 7),
+    ("envelope", "Envelope", "service", 1),
+    ("envelope", "Envelope", "method", 2),
+    ("envelope", "Envelope", "required", 3),
+    ("envelope", "Envelope", "ids", 4),
+    ("envelope", "Envelope", "scope", 5),
+    ("envelope", "Envelope", "budget_ms", 6),
+    ("envelope", "Envelope", "trace", 7),
+    ("envelope", "Envelope", "config_generation", 8),
+    ("envelope", "Envelope", "reserve_credits", 16),
+    ("envelope", "Envelope", "release_credits", 17),
+    ("envelope", "Envelope", "dispatch", 18),
+    ("envelope", "Envelope", "reconcile", 19),
+    ("envelope", "Envelope", "ext", 15),
+    ("envelope", "ResponseEnvelope", "status", 1),
+    ("envelope", "ResponseEnvelope", "error", 2),
+    ("envelope", "ResponseEnvelope", "required", 3),
+    ("envelope", "ResponseEnvelope", "credit_grant", 16),
+    ("envelope", "ResponseEnvelope", "completed", 17),
+    ("envelope", "ResponseEnvelope", "reconcile_result", 18),
+    ("exec", "ReserveCredits", "op_class", 1),
+    ("exec", "ReserveCredits", "est_bytes", 2),
+    ("exec", "ReserveCredits", "est_cpu_us", 3),
+    ("exec", "ReserveCredits", "namespace", 4),
+    ("exec", "CreditGrant", "grant_id", 1),
+    ("exec", "CreditGrant", "credits", 2),
+    ("exec", "CreditGrant", "staging_bytes", 3),
+    ("exec", "CreditGrant", "ttl_ms", 4),
+    ("exec", "ReleaseCredits", "grant_id", 1),
+    ("exec", "Dispatch", "op", 1),
+    ("exec", "Dispatch", "context", 2),
+    ("exec", "Dispatch", "capability", 3),
+    ("exec", "Dispatch", "capability_id", 4),
+    ("exec", "Dispatch", "evidence", 5),
+    ("exec", "Dispatch", "pins", 6),
+    ("exec", "Dispatch", "target", 7),
+    ("exec", "Dispatch", "credit", 8),
+    ("exec", "Dispatch", "transport", 9),
+    ("exec", "Dispatch", "route", 10),
+    ("exec", "OriginalRequestEvidence", "method", 1),
+    ("exec", "OriginalRequestEvidence", "host", 2),
+    ("exec", "OriginalRequestEvidence", "raw_path", 3),
+    ("exec", "OriginalRequestEvidence", "raw_query", 4),
+    ("exec", "OriginalRequestEvidence", "signed_header_names", 5),
+    ("exec", "OriginalRequestEvidence", "signed_header_values", 6),
+    ("exec", "OriginalRequestEvidence", "credential_scope", 7),
+    ("exec", "PinnedGenerations", "bucket_pipeline", 1),
+    ("exec", "PinnedGenerations", "provider_profile", 2),
+    ("exec", "PinnedGenerations", "policy", 3),
+    ("exec", "PinnedGenerations", "binding", 4),
+    ("exec", "PinnedGenerations", "placement", 5),
+    ("exec", "PinnedGenerations", "topology", 6),
+    ("exec", "PinnedGenerations", "configuration", 7),
+    ("exec", "PinnedGenerations", "namespace_epoch", 8),
+    ("exec", "PinnedGenerations", "lock_policy", 9),
+    ("exec", "PinnedGenerations", "writer_fence", 10),
+    ("exec", "TargetIdentity", "read", 1),
+    ("exec", "TargetIdentity", "put", 2),
+    ("exec", "ReadTarget", "bucket", 1),
+    ("exec", "ReadTarget", "key", 2),
+    ("exec", "ReadTarget", "generation", 3),
+    ("exec", "ReadTarget", "range", 4),
+    ("exec", "PutTarget", "bucket", 1),
+    ("exec", "PutTarget", "key", 2),
+    ("exec", "PutTarget", "declared_len", 3),
+    ("exec", "ByteRange", "start", 1),
+    ("exec", "ByteRange", "end_exclusive", 2),
+    ("exec", "CreditRef", "grant_id", 1),
+    ("exec", "TransportPlan", "kind", 1),
+    ("exec", "TransportPlan", "protection", 2),
+    ("exec", "TransportPlan", "suite", 3),
+    ("exec", "TransportPlan", "window_size", 4),
+    ("exec", "TransportPlan", "initial_window_credits", 5),
+    ("exec", "TransportPlan", "class", 6),
+    ("exec", "TransportPlan", "digest_alg", 7),
+    ("exec", "TransportPlan", "release_token", 8),
+    ("exec", "RouteDecisionRecord", "attempt", 1),
+    ("exec", "RouteDecisionRecord", "chosen", 2),
+    ("exec", "RouteDecisionRecord", "reason", 3),
+    ("exec", "RouteDecisionRecord", "band_floor_us", 4),
+    ("exec", "RouteDecisionRecord", "band_ceiling_us", 5),
+    ("exec", "RouteDecisionRecord", "candidates_considered", 6),
+    ("exec", "RouteDecisionRecord", "fallback", 7),
+    ("exec", "Reconcile", "commit_id", 1),
+    ("exec", "Reconcile", "fence_if_unpublished", 2),
+    ("exec", "ReconcileResult", "committed", 1),
+    ("exec", "ReconcileResult", "fenced", 2),
+    ("exec", "ReconcileResult", "pending", 3),
+    ("exec", "Completed", "outcome", 1),
+    ("exec", "Completed", "audit", 2),
+    ("exec", "Outcome", "committed", 1),
+    ("exec", "Outcome", "read_done", 2),
+    ("exec", "CommittedOutcome", "internal_generation", 1),
+    ("exec", "CommittedOutcome", "public_version_id", 2),
+    ("exec", "CommittedOutcome", "etag", 3),
+    ("exec", "CommittedOutcome", "commit_id", 4),
+    ("exec", "ReadDone", "bytes_sent", 1),
+    ("exec", "ReadDone", "checksum_verified", 2),
+    ("exec", "AuditEvidence", "required", 1),
+    ("exec", "AuditEvidence", "persisted", 2),
+    ("exec", "StreamEvent", "accepted", 1),
+    ("exec", "StreamEvent", "window_grant", 2),
+    ("exec", "StreamEvent", "window_posted", 3),
+    ("exec", "StreamEvent", "window_released", 4),
+    ("exec", "StreamEvent", "stream_end", 5),
+    ("exec", "StreamEvent", "final_validation_permit", 7),
+    ("exec", "ExecutionRef", "worker", 1),
+    ("exec", "ExecutionRef", "instance_generation", 2),
+    ("exec", "ExecutionRef", "execution_generation", 3),
+    ("exec", "Accepted", "exec", 1),
+    ("exec", "Accepted", "commit_id", 2),
+    ("exec", "Accepted", "windows", 3),
+    ("exec", "Accepted", "head", 4),
+    ("exec", "Accepted", "payload_bind", 5),
+    ("exec", "HeadConfirm", "internal_generation", 1),
+    ("exec", "HeadConfirm", "length", 2),
+    ("exec", "HeadConfirm", "representation", 3),
+    ("exec", "HeadConfirm", "etag", 4),
+    ("exec", "PayloadChannelToken", "namespace", 1),
+    ("exec", "PayloadChannelToken", "token", 2),
+    ("exec", "PayloadChannelToken", "ttl_ms", 3),
+    ("exec", "WindowGrantEntry", "window_seq", 1),
+    ("exec", "WindowGrantEntry", "remote_window", 2),
+    ("exec", "WindowGrant", "grants", 1),
+    ("exec", "WindowPosted", "seq", 1),
+    ("exec", "WindowPosted", "logical_offset", 2),
+    ("exec", "WindowPosted", "len", 3),
+    ("exec", "WindowPosted", "window", 4),
+    ("exec", "WindowPosted", "crc32c", 5),
+    ("exec", "WindowReleased", "seq", 1),
+    ("exec", "StreamEnd", "total_len", 1),
+    ("exec", "FinalValidationPermit", "permit_id", 1),
+    ("exec", "FinalValidationPermit", "tenant", 2),
+    ("exec", "FinalValidationPermit", "namespace", 3),
+    ("exec", "FinalValidationPermit", "target", 4),
+    ("exec", "FinalValidationPermit", "exec", 5),
+    ("exec", "FinalValidationPermit", "actual_len", 6),
+    ("exec", "FinalValidationPermit", "digest", 7),
+    ("exec", "FinalValidationPermit", "content_md5", 8),
+    ("exec", "FinalValidationPermit", "checksums", 9),
+    ("exec", "FinalValidationPermit", "validated", 10),
+    ("exec", "FinalValidationPermit", "issuer", 11),
+    ("exec", "FinalValidationPermit", "auth", 12),
+    ("exec", "PermitTarget", "put", 1),
+    ("exec", "PermitPut", "commit_id", 1),
+    ("exec", "Digest", "alg", 1),
+    ("exec", "Digest", "value", 2),
+    ("exec", "ChecksumValue", "algorithm", 1),
+    ("exec", "ChecksumValue", "value", 2),
+    ("exec", "PermitAuth", "alg", 1),
+    ("exec", "PermitAuth", "key_ref", 2),
+    ("exec", "PermitAuth", "value", 3),
+    ("exec", "Cancel", "reason", 1),
+    ("exec", "Cancel", "transport_reason", 2),
+    ("exec", "Cancel", "fence_seq", 3),
+    ("exec", "Cancel", "detail", 4),
+];
+
+fn proto(file: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../../schemas/rpc/v1/{file}.proto",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("proto file")
+}
+
+fn numbered(block: &str) -> Vec<String> {
+    block
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim().to_owned())
+        .filter(|l| l.ends_with(';') && l.contains(" = ") && !l.starts_with("reserved"))
+        .collect()
+}
+
+#[test]
+fn the_mirror_matches_the_proto_files() {
+    for file in ["common", "exec"] {
+        let p = proto(file);
+        assert!(p.contains("// x-nv-stx-seam: SEAM-08\n"), "{file}");
+        assert!(
+            p.contains(&format!(
+                "// x-nv-stx-seam-version: {}\n",
+                nv_stx_rpc::SEAM_VERSION
+            )),
+            "{file}"
+        );
+    }
+    let envelope = proto("envelope");
+    assert!(envelope.contains(&format!(
+        "// x-nv-stx-seam-version: {}\n",
+        nv_stx_rpc::SEAM_VERSION
+    )));
+    for (file, message, field, tag) in FIELDS {
+        let p = proto(file);
+        let block = p
+            .split(&format!("\nmessage {message} {{"))
+            .nth(1)
+            .and_then(|b| b.split("\n}").next())
+            .unwrap_or_else(|| panic!("{file}: message {message}"));
+        let found = numbered(block)
+            .iter()
+            .any(|l| l.ends_with(&format!(" {field} = {tag};")));
+        assert!(
+            found,
+            "{file}.proto {message}.{field} = {tag} is not in the proto file"
+        );
+    }
+    // Every numbered field of common.proto and exec.proto is mirrored (the session messages of envelope.proto are
+    // held by the hello and session fixtures).
+    for file in ["common", "exec"] {
+        let p = proto(file);
+        let all = p
+            .split("\nmessage ")
+            .skip(1)
+            .map(|m| numbered(m.split("\n}").next().unwrap_or("")).len())
+            .sum::<usize>();
+        let mirrored = FIELDS.iter().filter(|f| f.0 == file).count();
+        assert_eq!(all, mirrored, "{file}.proto fields vs mirror");
+    }
+    // The InstanceRef move kept the wire: envelope.proto no longer defines it and imports common.proto.
+    assert!(!envelope.contains("\nmessage InstanceRef {"));
+    assert!(envelope.contains("import \"rpc/v1/common.proto\";"));
+    assert!(envelope.contains("import \"rpc/v1/exec.proto\";"));
+}

@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Independent reference for the SEAM-08 0.5 nvrpc/1 request envelope and exec bodies (schemas/rpc/v1/envelope.proto
+Envelope / ResponseEnvelope / RequestIds / EnvelopeScope, and schemas/rpc/v1/exec.proto): golden fixtures for CT-RPC-01
+(exec half) in crates/nv-stx-rpc.
+
+Written from the protobuf encoding rules and the two .proto files, not from prost or the Rust code. proto3: a scalar
+equal to zero (or false, or empty bytes) is omitted; a field declared `optional` is written whenever present, even when
+zero; a present nested message is written even when empty; each element of a repeated field is written, even an empty
+one; fields go in ascending tag order. Values are chosen to expose mirror mistakes: uint64 fields carry values above
+2^32, bytes fields carry non-UTF-8 bytes, optional fields carry a present zero.
+
+Each case also states, by construction, the verdict the SEAM-08 0.5 structural rules give it: `ok`, or the one rule
+it breaks (the error name). The verdict is part of the case design (one valid message, or that message with a single
+defect), not computed from any implementation. The Rust side decodes every case, re-encodes it byte for byte, and runs
+the matching validator under the fixed context below. A case whose name ends in `unknown-variant` carries a field
+number this release does not know (a reserved oneof member): a decoder drops it, so its re-encoding is strictly
+shorter, never byte-equal (§5).
+
+Context (both sides): negotiated features {0 core.v1, 1 transport.local-owned, 5 permit.sha256}; scope tenant 11*16,
+namespace 22*16; Accepted.exec = worker 99*16, instance generation 3, execution generation 2^40 + 41; commit C0*16;
+StreamEnd.total_len 5; window size 1 MiB.
+
+Output: one case per line, tab-separated: name, message, body hex, verdict.
+  message: envelope | response | accepted-put | accepted-read | event | permit | permit-binding | completed-put |
+           completed-read | reconcile-fence | reconcile-nofence | credit-grant | cancel
+Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
+Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
+"""
+import struct
+import sys
+
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def key(tag, wt):
+    return varint(tag << 3 | wt)
+
+
+def u(tag, v):  # uint32 / uint64 / bool, proto3 implicit presence
+    return key(tag, 0) + varint(int(v)) if v else b""
+
+
+def opt_u(tag, v):  # `optional` scalar: written whenever present
+    return b"" if v is None else key(tag, 0) + varint(int(v))
+
+
+def f64(tag, v):
+    return key(tag, 1) + struct.pack("<Q", v) if v else b""
+
+
+def f32(tag, v):
+    return key(tag, 5) + struct.pack("<I", v) if v else b""
+
+
+def ld(tag, data):  # length-delimited, always written (nested message present, or repeated element)
+    return key(tag, 2) + varint(len(data)) + data
+
+
+def b(tag, data):  # bytes / string, implicit presence
+    return ld(tag, data) if data else b""
+
+
+def msg(tag, data):  # an optional nested message: None = absent
+    return b"" if data is None else ld(tag, data)
+
+
+def rep_b(tag, items):
+    return b"".join(ld(tag, x) for x in items)
+
+
+def rep_m(tag, items):
+    return b"".join(ld(tag, x) for x in items)
+
+
+# ------------------------------------------------------------------ the fixed context
+TENANT = bytes([0x11] * 16)
+NS = bytes([0x22] * 16)
+COMMIT = bytes([0xC0] * 16)
+WORKER = bytes([0x99] * 16)
+EXEC_GEN = (1 << 40) + 41
+FEATURES = (1 << 0) | (1 << 1) | (1 << 5)
+
+
+# ------------------------------------------------------------------ messages (envelope.proto)
+def feature_set(lo, hi=0):
+    return f64(1, lo) + f64(2, hi)
+
+
+def instance_ref(iid, gen):
+    return b(1, iid) + u(2, gen)
+
+
+def request_ids(rid=bytes([0x44] * 16), attempt=1, depth=1, commit=b""):
+    return b(1, rid) + u(2, attempt) + u(3, depth) + b(4, commit)
+
+
+def scope(tenant=TENANT, ns=NS, profile=bytes([0x33] * 16), pver=1 << 33, policy=4, epoch=(1 << 35) + 2, fmt=1):
+    return b(1, tenant) + b(2, ns) + b(3, profile) + u(4, pver) + u(5, policy) + u(6, epoch) + u(7, fmt)
+
+
+def envelope(body_tag, body, service=1, method=3, required=feature_set(FEATURES), ids=None, scope_=None,
+             budget=2000, trace=bytes([0xAA] * 32), config=(1 << 34) + 7, ext=b""):
+    ids = request_ids() if ids is None else ids
+    scope_ = scope() if scope_ is None else scope_
+    return (u(1, service) + u(2, method) + msg(3, required) + msg(4, ids) + msg(5, scope_) + u(6, budget)
+            + b(7, trace) + u(8, config) + b(15, ext) + (b"" if body is None else ld(body_tag, body)))
+
+
+def error_status(code, kind, retry, effect, message_id):  # SEAM-20 error-status.v1.proto fields used here
+    return f32(1, code) + u(2, kind) + u(3, retry) + u(4, effect) + b(11, message_id)
+
+
+def response(status, error=None, required=None, body_tag=None, body=None):
+    return u(1, status) + msg(2, error) + msg(3, required) + (b"" if body is None else ld(body_tag, body))
+
+
+# ------------------------------------------------------------------ messages (exec.proto)
+def reserve_credits(op_class=2, est_bytes=(1 << 33) + 5, est_cpu=0, ns=NS):
+    return u(1, op_class) + u(2, est_bytes) + u(3, est_cpu) + b(4, ns)
+
+
+def credit_grant(gid=(1 << 40) + 9, credits=4, staging=(1 << 32) + 1, ttl=30000):
+    return u(1, gid) + u(2, credits) + u(3, staging) + u(4, ttl)
+
+
+def evidence(names=(b"host", b"x-amz-date", b"x-amz-meta-e"), values=(b"bk.s3.example", b"20261103T000000Z", b""),
+             query=b""):
+    return (b(1, b"PUT") + b(2, b"bk.s3.example") + b(3, b"/photos/a%20b.jpg") + b(4, query) + rep_b(5, names)
+            + rep_b(6, values) + b(7, b"20261103/us-east-1/s3/aws4_request"))
+
+
+def pins(lock=None, epoch=(1 << 35) + 2, fence=b""):
+    return (u(1, 1) + u(2, 1 << 36) + u(3, 4) + u(4, 1) + u(5, 1) + u(6, 1) + u(7, (1 << 34) + 7) + u(8, epoch)
+            + opt_u(9, lock) + b(10, fence))
+
+
+def byte_range(start, end):
+    return u(1, start) + u(2, end)
+
+
+# Keys are raw bytes, exactly as signed: here valid UTF-8 with a space and a non-ASCII letter (U+00E9).
+KEY = "photos/a bé.jpg".encode()
+
+
+def read_target(generation=bytes([0x77] * 16), rng=None):
+    return b(1, bytes([0x66] * 16)) + b(2, KEY) + b(3, generation) + msg(4, rng)
+
+
+def put_target(declared=None, k=KEY):
+    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared)
+
+
+def target(kind_tag, body):
+    return b"" if kind_tag is None else ld(kind_tag, body)
+
+
+def credit_ref(gid=(1 << 40) + 9):
+    return u(1, gid) if gid is not None else b""
+
+
+def plan(read, kind=1, protection=1, window=1 << 20, credits=8, cls=0x0401, digest=1):
+    token = bytes([0x55, 0xFF, 0xFE]) + bytes(29) if read else b""
+    return (u(1, kind) + u(2, protection) + u(3, 0) + u(4, window) + u(5, credits) + u(6, cls) + u(7, digest)
+            + b(8, token))
+
+
+def route(attempt=1, reason=3, floor=(1 << 33), ceiling=(1 << 33) + 10, cands=1):
+    return (u(1, attempt) + msg(2, instance_ref(WORKER, 3)) + u(3, reason) + u(4, floor) + u(5, ceiling) + u(6, cands)
+            + u(7, 0))
+
+
+def dispatch(read=False, tgt=None, ev=None, pn=None, credit=None, pl=None, rt=None, cap_id=bytes([0x88] * 16)):
+    if tgt is None:
+        tgt = target(1, read_target(rng=byte_range(0, (1 << 33)))) if read else target(2, put_target(declared=0))
+    return (b(1, bytes([0xC3, 0x28]) + bytes(38)) + b(2, bytes([0xFF] * 300)) + b(3, bytes([0x80] * 120))
+            + b(4, cap_id) + msg(5, evidence() if ev is None else ev) + msg(6, pins() if pn is None else pn)
+            + msg(7, tgt) + msg(8, credit_ref() if credit is None else credit) + msg(9, plan(read) if pl is None else pl)
+            + msg(10, route() if rt is None else rt))
+
+
+def exec_ref(worker=WORKER, igen=3, egen=EXEC_GEN):
+    return b(1, worker) + u(2, igen) + u(3, egen)
+
+
+def grant_entry(seq, remote=b""):
+    return u(1, seq) + b(2, remote)
+
+
+def head_confirm():
+    return b(1, bytes([0x77] * 16)) + u(2, 1 << 33) + b(3, bytes([0xFE])) + b(4, b'"5d41402abc4b2a76b9719d911017c592"')
+
+
+def token(ns=NS, ttl=10000):
+    return b(1, ns) + b(2, bytes([0xBB] * 32)) + u(3, ttl)
+
+
+def accepted(put, windows=None, head=None, commit=None, tok=None):
+    if windows is None:
+        windows = [grant_entry(s) for s in range(8)] if put else []
+    return (msg(1, exec_ref()) + b(2, (COMMIT if put else b"") if commit is None else commit) + rep_m(3, windows)
+            + msg(4, (None if put else head_confirm()) if head is None else head)
+            + msg(5, token() if tok is None else tok))
+
+
+def window_posted(seq, offset, length, crc, window=b""):
+    return u(1, seq) + u(2, offset) + u(3, length) + b(4, window) + u(5, crc)
+
+
+def event(tag, body):
+    return ld(tag, body)
+
+
+def permit(commit=COMMIT, actual=5, egen=EXEC_GEN, alg=1, ns=NS, validated=0b11):
+    tgt = ld(1, b(1, commit))
+    checks = [b(1, b"CRC32C") + b(2, bytes([1, 2, 3, 4]))]
+    return (b(1, bytes([0xDD] * 16)) + b(2, TENANT) + b(3, ns) + msg(4, tgt) + msg(5, exec_ref(egen=egen))
+            + u(6, actual) + msg(7, u(1, 1) + b(2, bytes([0xEE] * 32))) + b(8, bytes([0x5D] * 16)) + rep_m(9, checks)
+            + u(10, validated) + msg(11, instance_ref(bytes([0x12] * 16), 1)) + msg(12, u(1, alg) + b(2, bytes([1] * 8))
+                                                                                       + b(3, bytes([2] * 32))))
+
+
+def committed_outcome(commit=COMMIT, version=b"null"):
+    return b(1, bytes([0x77] * 16)) + b(2, version) + b(3, b'"e"') + b(4, commit)
+
+
+def completed(kind_tag, kind_body, required=False, persisted=b""):
+    return msg(1, ld(kind_tag, kind_body)) + msg(2, u(1, required) + b(2, persisted))
+
+
+def cancel(reason, transport_reason=None, fence=0, detail=""):
+    return u(1, reason) + opt_u(2, transport_reason) + u(3, fence) + b(4, detail.encode())
+
+
+def cases():
+    put_env = envelope(18, dispatch())
+    c = [
+        # --- envelopes (REQUEST bodies): verdicts of validate_envelope
+        ("dispatch-put", "envelope", put_env, "ok"),
+        ("dispatch-read-range", "envelope", envelope(18, dispatch(read=True)), "ok"),
+        ("dispatch-put-no-required", "envelope", envelope(18, dispatch(), required=None), "ok"),
+        ("dispatch-put-lock-policy", "envelope", envelope(18, dispatch(pn=pins(lock=1 << 37))), "ok"),
+        ("dispatch-put-max-key", "envelope", envelope(18, dispatch(tgt=target(2, put_target(k=b"k" * 1024)))), "ok"),
+        ("reserve-credits", "envelope", envelope(16, reserve_credits(), method=1), "ok"),
+        ("release-credits", "envelope", envelope(17, u(1, (1 << 40) + 9), method=2), "ok"),
+        ("reconcile-fence", "envelope",
+         envelope(19, b(1, COMMIT) + u(2, True), method=4, ids=request_ids(commit=COMMIT)), "ok"),
+        ("broker-service", "envelope", envelope(18, dispatch(), service=5), "MethodUnsupported"),
+        ("unknown-method", "envelope", envelope(18, dispatch(), method=5), "MethodUnsupported"),
+        ("body-method-mismatch", "envelope", envelope(18, dispatch(), method=4), "BodyMismatch"),
+        ("required-not-negotiated", "envelope", envelope(18, dispatch(), required=feature_set(FEATURES | 1 << 8)),
+         "RequiredFeatureUnknown"),
+        ("delegation-depth-2", "envelope", envelope(18, dispatch(), ids=request_ids(depth=2)), "DelegationDepth"),
+        ("commit-id-on-dispatch", "envelope", envelope(18, dispatch(), ids=request_ids(commit=COMMIT)), "Unexpected"),
+        ("zero-budget", "envelope", envelope(18, dispatch(), budget=0), "Zero"),
+        ("ext-set", "envelope", envelope(18, dispatch(), ext=b"\x01"), "Unexpected"),
+        ("reserve-other-namespace", "envelope", envelope(16, reserve_credits(ns=bytes([0x23] * 16)), method=1),
+         "NamespaceMismatch"),
+        ("target-unknown-variant", "envelope", envelope(18, dispatch(tgt=ld(3, b""))), "UnknownVariant"),
+        ("rdma-plan-no-substitute", "envelope", envelope(18, dispatch(pl=plan(False, kind=2, protection=2))),
+         "TransportUnsupported"),
+        ("authorization-in-evidence", "envelope",
+         envelope(18, dispatch(ev=evidence(names=(b"host", b"Authorization"), values=(b"h", b"AWS4 x")))),
+         "Unexpected"),
+        ("pins-epoch-differs", "envelope", envelope(18, dispatch(pn=pins(epoch=3))), "Inconsistent"),
+        ("zero-capability-id", "envelope", envelope(18, dispatch(cap_id=bytes(16))), "BadId"),
+        # --- responses: decode and re-encode only (no validator: the status rules are the session's)
+        ("response-credit-grant", "response", response(0, body_tag=16, body=credit_grant()), "-"),
+        ("response-completed-committed", "response",
+         response(0, body_tag=17, body=completed(1, committed_outcome(), required=True, persisted=bytes([0xA1] * 8))),
+         "-"),
+        ("response-reconcile-fenced", "response", response(0, body_tag=18, body=ld(2, b"")), "-"),
+        ("response-declined-overload", "response",
+         response(1, error=error_status(0x08000001, 30, 4, 1, b"rpc.declined_overload")), "-"),
+        ("response-release-ok-empty", "response", response(0), "-"),
+        # --- stream events and bodies: verdicts of the matching validator under the fixed context
+        ("accepted-put", "accepted-put", accepted(True), "ok"),
+        ("accepted-read", "accepted-read", accepted(False), "ok"),
+        ("accepted-put-token-other-ns", "accepted-put", accepted(True, tok=token(ns=bytes([0x23] * 16))),
+         "NamespaceMismatch"),
+        ("accepted-read-commit-id", "accepted-read", accepted(False, commit=COMMIT), "Unexpected"),
+        ("accepted-put-duplicate-window", "accepted-put", accepted(True, windows=[grant_entry(0), grant_entry(0)]),
+         "Inconsistent"),
+        ("event-window-grant", "event", event(2, rep_m(1, [grant_entry(8), grant_entry((1 << 32) - 1)])), "ok"),
+        ("event-window-posted", "event", event(3, window_posted(7, (1 << 40) + 4096, 1 << 20, 0xFFFFFFFF)), "ok"),
+        ("event-window-posted-crc-zero", "event", event(3, window_posted(0, 0, 1, 0)), "ok"),
+        ("event-window-posted-over-window", "event", event(3, window_posted(0, 0, (1 << 20) + 1, 1)), "Length"),
+        ("event-window-released", "event", event(4, u(1, 7)), "ok"),
+        ("event-stream-end", "event", event(5, u(1, (1 << 36) + 5)), "ok"),
+        ("event-stream-end-empty", "event", event(5, b""), "ok"),
+        ("event-unknown-variant", "event", event(6, b""), "Missing"),
+        ("permit-binding-ok", "permit-binding", permit(), "ok"),
+        ("permit-refused-no-registered-auth", "permit", permit(), "PermitAuthUnsupported"),
+        ("permit-other-commit", "permit-binding", permit(commit=bytes([0xC1] * 16)), "PermitBinding"),
+        ("permit-stale-execution", "permit-binding", permit(egen=EXEC_GEN - 1), "PermitBinding"),
+        ("permit-length-not-stream-end", "permit-binding", permit(actual=6), "PermitBinding"),
+        ("permit-other-namespace", "permit-binding", permit(ns=bytes([0x23] * 16)), "NamespaceMismatch"),
+        ("permit-unknown-validated-bit", "permit-binding", permit(validated=1 << 5), "BadCode"),
+        ("completed-put", "completed-put", completed(1, committed_outcome(), required=True, persisted=b"\xA1" * 8), "ok"),
+        ("completed-put-audit-missing", "completed-put", completed(1, committed_outcome(), required=True), "Missing"),
+        ("completed-read", "completed-read", completed(2, u(1, (1 << 33) + 1) + u(2, True)), "ok"),
+        ("completed-read-committed", "completed-read", completed(1, committed_outcome()), "BodyMismatch"),
+        ("reconcile-committed", "reconcile-fence", ld(1, committed_outcome(version=b"1" + b"0" * 26)), "ok"),
+        ("reconcile-fenced", "reconcile-fence", ld(2, b""), "ok"),
+        ("reconcile-pending-after-fence", "reconcile-fence", ld(3, b""), "Inconsistent"),
+        ("reconcile-pending-no-fence", "reconcile-nofence", ld(3, b""), "ok"),
+        ("credit-grant", "credit-grant", credit_grant(), "ok"),
+        ("credit-grant-zero-ttl", "credit-grant", credit_grant(ttl=0), "Zero"),
+        ("cancel-client-abort", "cancel", cancel(1, detail="client closed"), "ok"),
+        ("cancel-transport-zero-reason", "cancel", cancel(6, transport_reason=0, fence=(1 << 33) + 1), "ok"),
+        ("cancel-transport-without-reason", "cancel", cancel(6), "Inconsistent"),
+        ("cancel-unknown-reason", "cancel", cancel(99), "ok"),
+    ]
+    return c
+
+
+def render():
+    out = ["# name\tmessage\tbody\tverdict"]
+    for name, message, body, verdict in cases():
+        out.append(f"{name}\t{message}\t{body.hex()}\t{verdict}")
+    return "\n".join(out) + "\n"
+
+
+def main(argv):
+    # A bare `--check`, or a path starting with `-`, is a usage error: it must never write a file named after a flag.
+    if len(argv) == 3 and argv[1] == "--check" and not argv[2].startswith("-"):
+        with open(argv[2], encoding="utf-8") as f:
+            if f.read() != render():
+                print("cases.tsv differs from the reference", file=sys.stderr)
+                return 1
+        print(f"ok: {len(cases())} cases")
+        return 0
+    if len(argv) != 2 or argv[1].startswith("-"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    with open(argv[1], "w", encoding="utf-8") as f:
+        f.write(render())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

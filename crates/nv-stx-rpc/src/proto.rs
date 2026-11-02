@@ -1,4 +1,5 @@
-//! `nvrpc/1` protobuf bodies (`schemas/rpc/v1/envelope.proto`, SEAM-08 0.2 §3.6).
+//! `nvrpc/1` protobuf bodies (`schemas/rpc/v1/envelope.proto`, SEAM-08 0.2 §3.6; 0.5 adds the §3.4 request envelope
+//! and, in [`exec`], `schemas/rpc/v1/exec.proto`; `InstanceRef` is `common.proto`'s, unchanged).
 //!
 //! [DESIGN] interim: written by hand from the `.proto` file until an `xtask codegen` generator is registered (SEAM-01
 //! §3.17; SEAM-08 §3.2 names `src/generated/`). The golden fixtures in `schemas/rpc/v1/fixtures/hello.v1/`, written by
@@ -208,6 +209,143 @@ pub struct SessionError {
     #[prost(message, optional, tag = "2")]
     pub error: Option<errors::ErrorStatus>,
 }
+
+/// §3.5 request identity (SEAM-08 0.5).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RequestIds {
+    /// 16-byte SEAM-02 `RequestId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// `RouteAttemptId`, never 0.
+    #[prost(uint32, tag = "2")]
+    pub route_attempt: u32,
+    /// Exactly 1 for lb to storage.
+    #[prost(uint32, tag = "3")]
+    pub delegation_depth: u32,
+    /// 16-byte `CommitId`: absent on `Dispatch`, set on `Reconcile`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub commit_id: Vec<u8>,
+}
+
+/// §3.4 envelope scope (SEAM-08 0.5).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct EnvelopeScope {
+    /// 16-byte `TenantId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant: Vec<u8>,
+    /// 16-byte `NamespaceId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace: Vec<u8>,
+    /// 16-byte `NamespaceProfileId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub profile_id: Vec<u8>,
+    /// `ProfileVersion`, never 0.
+    #[prost(uint64, tag = "4")]
+    pub profile_version: u64,
+    /// `PolicyGeneration`, never 0.
+    #[prost(uint64, tag = "5")]
+    pub policy_generation: u64,
+    /// `NamespaceEpoch`, never 0.
+    #[prost(uint64, tag = "6")]
+    pub namespace_epoch: u64,
+    /// `StorageFormatVersion` (u16), never 0.
+    #[prost(uint32, tag = "7")]
+    pub storage_format_version: u32,
+}
+
+/// The `REQUEST` (0x10) body (§3.4, SEAM-08 0.5).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Envelope {
+    /// `Service` code.
+    #[prost(uint32, tag = "1")]
+    pub service: u32,
+    /// Method within the service.
+    #[prost(uint32, tag = "2")]
+    pub method: u32,
+    /// Features this message relies on.
+    #[prost(message, optional, tag = "3")]
+    pub required: Option<FeatureSet>,
+    /// Request identity.
+    #[prost(message, optional, tag = "4")]
+    pub ids: Option<RequestIds>,
+    /// The stream's namespace scope.
+    #[prost(message, optional, tag = "5")]
+    pub scope: Option<EnvelopeScope>,
+    /// Remaining budget in milliseconds, never 0.
+    #[prost(uint32, tag = "6")]
+    pub budget_ms: u32,
+    /// SEAM-18 binary `TraceContext` v1, 32 bytes.
+    #[prost(bytes = "vec", tag = "7")]
+    pub trace: Vec<u8>,
+    /// `ConfigGeneration`, never 0.
+    #[prost(uint64, tag = "8")]
+    pub config_generation: u64,
+    /// Reserved `ExtensionContext`; empty in baseline.
+    #[prost(bytes = "vec", tag = "15")]
+    pub ext: Vec<u8>,
+    /// The request body.
+    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19")]
+    pub body: Option<envelope::Body>,
+}
+
+/// `Envelope` bodies.
+pub mod envelope {
+    /// An `Envelope` body.
+    // A wire mirror, decoded once per request into a value that lives for the request: `Dispatch` is large by design
+    // (the full delegated operation), and boxing it would only add an allocation on the hot path.
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Body {
+        /// EXEC 1.
+        #[prost(message, tag = "16")]
+        ReserveCredits(super::exec::ReserveCredits),
+        /// EXEC 2.
+        #[prost(message, tag = "17")]
+        ReleaseCredits(super::exec::ReleaseCredits),
+        /// EXEC 3.
+        #[prost(message, tag = "18")]
+        Dispatch(super::exec::Dispatch),
+        /// EXEC 4.
+        #[prost(message, tag = "19")]
+        Reconcile(super::exec::Reconcile),
+    }
+}
+
+/// The `RESPONSE` (0x11) body (§3.4, SEAM-08 0.5).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResponseEnvelope {
+    /// `RpcStatus` (§6.1).
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// SEAM-20 `ErrorStatus`; required whenever `status` is not OK.
+    #[prost(message, optional, tag = "2")]
+    pub error: Option<errors::ErrorStatus>,
+    /// Features this message relies on.
+    #[prost(message, optional, tag = "3")]
+    pub required: Option<FeatureSet>,
+    /// The result body.
+    #[prost(oneof = "response_envelope::Body", tags = "16, 17, 18")]
+    pub body: Option<response_envelope::Body>,
+}
+
+/// `ResponseEnvelope` bodies.
+pub mod response_envelope {
+    /// A `ResponseEnvelope` body.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Body {
+        /// EXEC 1.
+        #[prost(message, tag = "16")]
+        CreditGrant(super::exec::CreditGrant),
+        /// EXEC 3, terminal.
+        #[prost(message, tag = "17")]
+        Completed(super::exec::Completed),
+        /// EXEC 4.
+        #[prost(message, tag = "18")]
+        ReconcileResult(super::exec::ReconcileResult),
+    }
+}
+
+pub mod exec;
 
 /// The prost mirror of `schemas/errors/error-status.v1.proto` (package `nvstx.errors.v1`, SEAM-20 0.14), with the
 /// conversions to and from the dependency-free model `nv_stx_errors::map::rpc`, which owns the decoding rules.
