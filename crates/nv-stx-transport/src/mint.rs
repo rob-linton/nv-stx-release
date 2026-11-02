@@ -26,6 +26,25 @@
 //!     nv_stx_transport::mint::mint::<Raw>(slot, 0, 4096, scope, 0)
 //! }
 //! ```
+//!
+//! The kernel's write count (0.9, rule (g)) exists only on `Unverified` buffers, so a length cannot move after a
+//! sealed verifier typed the buffer `Verified`:
+//!
+//! ```compile_fail,E0599
+//! use nv_stx_transport::class::{Raw, TypedBuf, Verified};
+//! fn grow(b: &mut TypedBuf<Raw, Verified>) {
+//!     let _ = b.set_written(10);
+//! }
+//! ```
+//!
+//! The paired positive: on an `Unverified` buffer the call compiles.
+//!
+//! ```
+//! use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+//! fn grow(b: &mut TypedBuf<Raw, Unverified>) {
+//!     let _ = b.set_written(10);
+//! }
+//! ```
 
 use crate::class::{BufferClass, OwnerScope, SlotRef, TypedBuf, Unverified};
 use crate::state::{Event, Refused, Slot, SlotState};
@@ -41,6 +60,8 @@ pub enum MintError {
     LenExceedsCapacity { len: u64, capacity: u64 },
     /// The slot's generation cannot increase any further; it is retired, never relabelled.
     GenerationExhausted,
+    /// `TypedBuf::set_written` was asked to lower the length (0.9, rule (g)): the count only grows.
+    WrittenBelowLen { len: u64, n: u64 },
 }
 
 /// Allocate `slot` (index `index`, `capacity` bytes) to `scope` and return its buffer, `len` bytes valid.
@@ -83,6 +104,7 @@ pub fn mint<C: BufferClass>(
         SlotRef::new(index, scope.owner_gen),
         scope,
         len,
+        capacity,
     ))
 }
 
@@ -212,6 +234,69 @@ mod tests {
         // The largest values do not overflow the check.
         let mut t = Slot::new();
         assert!(mint::<Raw>(&mut t, 0, u64::MAX, scope(2, 1), u64::MAX).is_ok());
+    }
+
+    // Rule (g), 0.9: the write count only grows (a decrease is refused; equal and larger are accepted), with the
+    // buffer unchanged on a refusal.
+    #[test]
+    fn ct_tr_54_set_written_is_monotonic() {
+        let mut s = Slot::new();
+        let mut b = mint::<Raw>(&mut s, 0, 4096, scope(2, 1), 0).unwrap();
+        b.set_written(100).unwrap();
+        assert_eq!(b.len(), 100);
+        assert_eq!(
+            b.set_written(99),
+            Err(MintError::WrittenBelowLen { len: 100, n: 99 })
+        );
+        assert_eq!(b.len(), 100);
+        // the paired positives: the same value, then a larger one
+        b.set_written(100).unwrap();
+        b.set_written(101).unwrap();
+        assert_eq!(b.len(), 101);
+    }
+
+    // Rule (g): the bound is the capacity mint recorded, not a caller argument: capacity + 1 is refused and the buffer
+    // is unchanged; capacity itself is accepted. A buffer minted with a smaller slot cannot be raised past that slot.
+    #[test]
+    fn ct_tr_54_set_written_is_bounded_by_the_recorded_capacity() {
+        let mut s = Slot::new();
+        let mut b = mint::<Raw>(&mut s, 0, 4096, scope(2, 1), 10).unwrap();
+        assert_eq!(
+            b.set_written(4097),
+            Err(MintError::LenExceedsCapacity {
+                len: 4097,
+                capacity: 4096
+            })
+        );
+        assert_eq!(b.len(), 10);
+        b.set_written(4096).unwrap();
+        assert_eq!(b.len(), 4096);
+        let mut t = Slot::new();
+        let mut small = mint::<Raw>(&mut t, 1, 16, scope(2, 1), 0).unwrap();
+        assert!(small.set_written(17).is_err());
+        small.set_written(16).unwrap();
+        // the largest values do not overflow the checks
+        let mut u = Slot::new();
+        let mut big = mint::<Raw>(&mut u, 2, u64::MAX, scope(2, 1), 0).unwrap();
+        big.set_written(u64::MAX).unwrap();
+    }
+
+    // Rules (e) and (g): a view taken after set_written is bounded by the new length, never by the slot memory.
+    #[test]
+    fn ct_tr_54_a_view_after_set_written_is_bounded_by_the_new_len() {
+        let mut mem = vec![0u8; 4096];
+        let mut s = Slot::new();
+        let mut b = mint::<Raw>(&mut s, 0, 4096, scope(2, 1), 0).unwrap();
+        assert_eq!(b.view(&mem).unwrap(), &[] as &[u8]);
+        mem[..5].copy_from_slice(b"hello");
+        b.set_written(5).unwrap();
+        assert_eq!(b.view(&mem).unwrap(), b"hello");
+        mem[5..11].copy_from_slice(b" world");
+        b.set_written(11).unwrap();
+        assert_eq!(b.view(&mem).unwrap(), b"hello world");
+        // a slot memory shorter than the new len is refused, never read short; exactly len is fine
+        assert!(b.view(&mem[..10]).is_none());
+        assert_eq!(b.view(&mem[..11]).unwrap(), b"hello world");
     }
 
     // Rules (e) and (f): a view is exactly the bytes the owner wrote. A reused slot still holding the previous
