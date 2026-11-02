@@ -849,7 +849,7 @@ mod tests {
         );
     }
 
-    // SEAM-08 0.6 §3.6 rule 14, both halves: the permit key on the Storage -> Lb pairing only.
+    // SEAM-08 OD-RPC-08: both halves of the permit-key pairing rule (Storage -> Lb only)
     #[test]
     fn hello_ack_permit_key_pairing() {
         let ack = |key_ref: Vec<u8>, key: Vec<u8>, generation| proto::HelloAck {

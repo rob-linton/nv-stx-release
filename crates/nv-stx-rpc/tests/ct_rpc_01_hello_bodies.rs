@@ -42,8 +42,8 @@ fn ct_rpc_01_hello_bodies_golden_fixtures() {
                 let re = h.encode_to_vec();
                 (validate_hello(h, t).map(|_| ()), re)
             }
-            // SEAM-08 0.6 §3.6 rule 14: the receiver of `hello_ack` is an Lb initiator, of `hello_ack_peer` a
-            // Storage initiator.
+            // SEAM-08 OD-RPC-08: the receiver of `hello_ack` is an Lb initiator, of `hello_ack_peer` a Storage
+            // initiator (the permit-key pairing rule)
             "hello_ack" | "hello_ack_peer" => {
                 let a =
                     HelloAck::decode(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
