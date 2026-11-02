@@ -676,3 +676,33 @@ fn matched_protection_and_the_uncached_get_row() {
     );
     done(ob);
 }
+
+/// A3.14: the profiling kit's own CPU is subtracted from the background before the 0.5 CPU-s/s test. PRESERVE: 0.6
+/// non-nv-stx CPU of which the kit is 0.2 stays a valid window. DENY: 0.8 of which the kit is 0.2 is excluded.
+#[test]
+fn the_profiling_kits_cpu_is_not_background() {
+    let bg = |other: f64| {
+        [
+            json!({"arm": "nvstx", "file": "nvstx--put-64m-c32.jsonl", "index": 3, "steal_pct": 0.0,
+                "other_cpu": other, "kit_cpu": 0.2, "nic_err_delta": 0}),
+        ]
+    };
+    let ob = outbox(
+        "kit-ok",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |_| {},
+        &bg(0.6),
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "put")["valid_windows"], 10);
+    done(ob);
+    let ob = outbox(
+        "kit-excl",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |_| {},
+        &bg(0.8),
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "put")["valid_windows"], 9);
+    done(ob);
+}
