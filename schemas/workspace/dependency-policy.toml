@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.32
+# x-nv-stx-seam-version: 0.33
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -31,6 +31,12 @@ crates = [
   # Pure Rust with `unsafe` SIMD intrinsics (not [native], no build script, no `links`); CPU features are detected at
   # run time (std OnceLock cache), never with -C target-cpu. `std` implies `alloc` and so its digest 0.10 chain.
   # Correctness oracle: the byte-table CRC kept in nv-stx-format (differential tests on x86_64 and native aarch64).
+  # SEAM-01 0.33 exception (§3.10, §3.14): aws-smithy-checksums 0.65.0 (the DEV-0 S3 test driver's chain, [tool]
+  # test-only) depends on crc-fast with its default features and has no feature to turn them off, so `ffi` (Rust
+  # `extern "C"` exports, crc-fast's own `unsafe`, no C code and no native library) and `panic-handler` (compiled out
+  # under `std`, src/lib.rs) are on in any build whose graph holds the driver, i.e. nv-stx-scenarios' test and example
+  # targets and a workspace-wide build that unifies them. Never in a release graph: check-deps refuses crc-fast with
+  # `ffi` or `panic-handler` in the dist build graph of every `[artifacts]` package (INV-WS-59), as does `xtask dist`.
   "crc-fast",
   # crc-fast's transitive chain, [library] per SEAM-01 §3.14 ("product crates L1-L7 and their transitive
   # dependencies"; lane nv-stx's review of #384). `cargo tree -i`: digest 0.10.7 and spin 0.10.1 <- crc-fast <-
@@ -164,6 +170,23 @@ crates = [
   # to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02; SEAM-01 §3.14, lane nv-stx's review of #384); argon2 and its chain
   # moved to [library] for nv-stx-auth in SEAM-01 0.29 (nv-stx ruling, 3 November 2026), confined below.
   "md-5", "crc32c",
+  # test-only (layer T): the DEV-0 S3 test driver (WP-D0-03 task 4; OQ-D0-11 working default: per-process resolver,
+  # AWS SDK test driver; XO ruling, 3 November 2026; SEAM-01 0.33). Dev-dependencies of nv-stx-scenarios only
+  # (examples/s3drv), never a normal dependency and never in a release graph: INV-WS-59, checked by check-deps over
+  # every `[artifacts]` package's dist builds and by the `xtask dist` graph audit. aws-sdk-s3 1.157.0,
+  # aws-smithy-http-client 1.5.2 (`rustls-aws-lc`: hyper 1 + rustls on aws-lc-rs) and aws-smithy-runtime-api 1.19.2,
+  # all with default features off, and their chain (`cargo tree -p nv-stx-scenarios -e normal,dev`). Licences Apache-2.0
+  # and MIT (ryu: Apache-2.0 OR BSL-1.0). aws-smithy-types and aws-sigv4 depend on `time`, so they are `time`
+  # wrappers in deny.toml and fuzz/deny.toml (INV-WS-57). aws-smithy-checksums enables crc-fast's default `ffi` and
+  # `panic-handler` in this test graph only (see crc-fast in [library]). rustls-native-certs arrives through
+  # aws-smithy-http-client and hyper-rustls (`native-tokio`): the INV-WS-53 audit is in clippy.toml and
+  # `[first-party] banned-calls` below.
+  "aws-sdk-s3", "aws-smithy-http-client", "aws-smithy-runtime-api", "aws-smithy-runtime-api-macros",
+  "aws-credential-types", "aws-runtime", "aws-sigv4", "aws-smithy-async", "aws-smithy-checksums",
+  "aws-smithy-eventstream", "aws-smithy-http", "aws-smithy-json", "aws-smithy-observability", "aws-smithy-runtime",
+  "aws-smithy-schema", "aws-smithy-types", "aws-smithy-xml", "aws-types", "hyper-rustls", "arc-swap", "base64-simd",
+  "bytes-utils", "fastrand", "hex", "hmac", "ipnet", "lru", "outref", "regex-lite", "ryu", "sha1", "uuid", "vsimd",
+  "xmlparser",
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
@@ -191,7 +214,10 @@ crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2
           # CP-019 TiKV client stack (WP-M0-11 task 1): crc32fast, httparse and syn 1 probe the rustc version for cfg
           # flags; indexmap 1 runs autocfg; parking_lot_core sets cfg(tsan_enabled) from CARGO_CFG_SANITIZE;
           # prometheus 0.13's build.rs generates protobuf code only with feature `gen` (off), otherwise it is empty
-          "crc32fast", "httparse", "indexmap", "parking_lot_core", "prometheus", "syn"]
+          "crc32fast", "httparse", "indexmap", "parking_lot_core", "prometheus", "syn",
+          # the DEV-0 S3 test driver (SEAM-01 0.33, test-only): aws-types 1.7.0's build.rs writes the rustc version
+          # (rustc_version) to OUT_DIR/build_env.rs; nothing else
+          "aws-types"]
 
 [proc-macros]
 crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "asn1-rs-impl", "displaydoc",
@@ -204,7 +230,9 @@ crates = ["serde_derive", "thiserror-impl", "time-macros", "asn1-rs-derive", "as
           # WP-M0-15 slice 2 (nvwk/1 bodies)
           "prost-derive",
           # CP-019 TiKV client stack (WP-M0-11 task 1)
-          "async-recursion", "async-stream-impl", "async-trait", "derive-new"]
+          "async-recursion", "async-stream-impl", "async-trait", "derive-new",
+          # the DEV-0 S3 test driver (SEAM-01 0.33, test-only)
+          "aws-smithy-runtime-api-macros"]
 
 [native]        # third-party native code in release graphs (INV-WS-44; listed in every artifact's unsafe/FFI inventory)
 "aws-lc-sys" = { library = "AWS-LC libcrypto (C, built from the bundled source by the crate's build script)", links = "aws_lc_0_46_0", source = "crates.io aws-lc-sys 0.46.0 (immutable registry release)" }
@@ -221,7 +249,8 @@ banned-direct = [
   # web-transport-quinn's quinn `platform-verifier` feature (CP-020 `quic`, root Cargo.toml).
   "rustls-platform-verifier",
   # SEAM-01 0.11 INV-WS-53: loads the operating system's certificate store (`load_native_certs`); it arrives only
-  # transitively, through web-transport-quinn (`ClientBuilder::with_system_roots`, which clippy.toml bans)
+  # transitively, through web-transport-quinn (`ClientBuilder::with_system_roots`, which clippy.toml bans) and, since
+  # 0.33, through the test-only S3 driver's aws-smithy-http-client and hyper-rustls (audit in banned-calls below)
   "rustls-native-certs",
 ]
 # SEAM-01 0.17 INV-WS-57 (nv-stx #80 review R3): crates only the listed first-party packages may name, in a manifest
@@ -248,6 +277,20 @@ banned-features = { quinn = ["platform-verifier"], quinn-proto = ["platform-veri
 crate   = "web-transport-quinn"
 pattern = 'Client\s*::\s*default\s*\('
 reason  = "`impl Default for web_transport_quinn::Client` trusts the OS certificate store; build the client from ClientBuilder with nv-stx roots or pinned certificate hashes"
+
+# SEAM-01 0.33 INV-WS-53 audit of aws-smithy-http-client 1.5.2 (the DEV-0 S3 test driver, test-only): `impl Default for
+# TrustStore` sets `enable_native_roots: true` (src/client/tls.rs L147-L153), and `impl Default for TlsContext` builds
+# on it (L41-L45 through TlsContextBuilder::new, L55-L60), so both load the OS store through
+# rustls_native_certs::load_native_certs (src/client/tls/rustls_provider.rs L117-L118, added to the roots at
+# L158-L163). `Builder::tls_provider` starts from `TlsContext::default()` (src/client.rs L1136, and L208 for
+# ConnectorBuilder) until `tls_context(..)` replaces it. They are trait-impl methods clippy cannot name.
+# `TrustStore::empty()` (L109-L114) sets it false; the driver uses it with the given CA only, and its tests read the
+# built context back (`enable_native_roots: false`). The inherent entry points (TrustStore::with_native_roots,
+# Builder::build_https, ConnectorBuilder::build, default_connector, hyper-rustls with_native_roots) are in clippy.toml.
+[[first-party.banned-calls]]
+crate   = "aws-smithy-http-client"
+pattern = '\b(TrustStore|TlsContext)\s*::\s*default\s*\('
+reason  = "`impl Default` for aws_smithy_http_client::tls::TrustStore and TlsContext trusts the OS certificate store; use TrustStore::empty().with_pem_certificate(<nv-stx CA>) in TlsContext::builder().with_trust_store(..)"
 
 # SEAM-01 INV-WS-57 confined crates (rules in the comment above `banned-features`). 0.17: the CBOR/COSE libraries,
 # nv-stx-dcbor only. 0.29: argon2 for nv-stx-auth; rcgen for nv-stx-identity (yasna and time by deny.toml wrappers).

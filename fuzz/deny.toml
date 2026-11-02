@@ -68,7 +68,9 @@ deny = [
   { crate = "password-hash", wrappers = ["argon2"] },
   { crate = "rcgen",         wrappers = ["nv-stx-identity", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] },
   { crate = "yasna",         wrappers = ["rcgen"] },
-  { crate = "time",          wrappers = ["rcgen", "yasna", "asn1-rs", "x509-parser"] },
+  # SEAM-01 0.33: aws-smithy-types and aws-sigv4 (the test-only DEV-0 S3 driver's chain, INV-WS-59) depend on `time`
+  # unconditionally; still third-party parents only
+  { crate = "time",          wrappers = ["rcgen", "yasna", "asn1-rs", "x509-parser", "aws-smithy-types", "aws-sigv4"] },
 ]
 
 [sources]

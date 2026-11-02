@@ -25,4 +25,18 @@ disallowed-methods = [
   { path = "web_transport_quinn::DangerousClientBuilder::with_no_certificate_verification", reason = "SEAM-01 INV-WS-53: disables certificate verification" },
   { path = "quinn::ClientConfig::with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store; build the rustls config with builder_with_provider(aws-lc-rs) and nv-stx roots", allow-invalid = true },
   { path = "quinn::ClientConfig::try_with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store; build the rustls config with builder_with_provider(aws-lc-rs) and nv-stx roots", allow-invalid = true },
+  # SEAM-01 0.33 INV-WS-53: the test-only S3 driver's HTTP stack (aws-smithy-http-client 1.5.2, hyper-rustls 0.27.10).
+  # Each resolves only where the crate is in the graph (nv-stx-scenarios' examples), hence allow-invalid. The default
+  # trust store of aws-smithy-http-client is the OS store (`TrustStore::default`, `TlsContext::default`: trait impls,
+  # banned in check-deps banned-calls); build_https, ConnectorBuilder::build and default_connector use the default
+  # context unless one is set, and the driver must use build_with_resolver anyway (OQ-D0-11). hyper-rustls's
+  # with_platform_verifier exists only with its `rustls-platform-verifier` feature (off).
+  { path = "aws_smithy_http_client::tls::TrustStore::with_native_roots", reason = "SEAM-01 INV-WS-53: `true` trusts the OS certificate store; use TrustStore::empty() with the nv-stx CA", allow-invalid = true },
+  { path = "aws_smithy_http_client::Builder::build_https", reason = "SEAM-01 INV-WS-53: uses the OS-store default TlsContext unless one is set; use build_with_resolver with an explicit tls_context", allow-invalid = true },
+  { path = "aws_smithy_http_client::ConnectorBuilder::build", reason = "SEAM-01 INV-WS-53: uses the OS-store default TlsContext unless one is set; use build_with_resolver with an explicit tls_context", allow-invalid = true },
+  { path = "aws_smithy_http_client::default_connector", reason = "SEAM-01 INV-WS-53: the default connector trusts the OS certificate store", allow-invalid = true },
+  { path = "hyper_rustls::HttpsConnectorBuilder::with_native_roots", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store", allow-invalid = true },
+  { path = "hyper_rustls::ConfigBuilderExt::with_native_roots", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store", allow-invalid = true },
+  { path = "hyper_rustls::HttpsConnectorBuilder::with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store", allow-invalid = true },
+  { path = "hyper_rustls::ConfigBuilderExt::with_platform_verifier", reason = "SEAM-01 INV-WS-53: trusts the OS certificate store", allow-invalid = true },
 ]

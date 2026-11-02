@@ -614,6 +614,51 @@ pub fn check_banned_calls(sources: &[(String, String)], banned: &[BannedCall], f
     }
 }
 
+/// SEAM-01 0.33 (INV-WS-59, CT-WS-59): no release graph holds a test-tier crate (the AWS SDK of the DEV-0 S3 test
+/// driver) or a feature only it enables (crc-fast `ffi`, `panic-handler`). Every `[artifacts]` entry that is a
+/// workspace package is resolved per build `xtask dist` accepts for it (`dist::build_matrix`, dist's own `cargo tree`
+/// arguments, normal edges: the linked graph). It fails closed: a package with no accepted build, a resolution error or
+/// a graph without the package itself is a finding, never a pass. (`nv-stx-helper` is a bin of the agent package.)
+pub fn check_test_tier_out_of_release(
+    ws: &Workspace,
+    layers: &Layers,
+    resolve: &mut crate::unsafe_check::Resolver<'_>,
+    f: &mut Findings,
+) {
+    for pkg in layers.artifacts.keys() {
+        let Some(p) = ws.pkgs.get(pkg) else {
+            continue;
+        };
+        let matrix = crate::dist::build_matrix(p);
+        if matrix.is_empty() {
+            f.err(format!(
+                "INV-WS-59: release package {pkg} has no build dist accepts, so its graph cannot be checked"
+            ));
+        }
+        for b in &matrix {
+            let what = format!(
+                "{pkg} ({} {} {})",
+                b.class,
+                b.target,
+                b.deployment_profile.as_deref().unwrap_or("default")
+            );
+            match resolve(pkg, b) {
+                Err(e) => f.err(format!(
+                    "INV-WS-59: could not resolve release {what}: {e:#}"
+                )),
+                Ok(nodes) if !nodes.iter().any(|n| n.name == *pkg) => f.err(format!(
+                    "INV-WS-59: the resolved graph of release {what} lacks the package itself"
+                )),
+                Ok(nodes) => {
+                    for e in nv_stx_build::graph::test_tier_findings(&nodes) {
+                        f.err(format!("INV-WS-59: release {what}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// CT-WS-14: a lockfile that changed against the base ref without any manifest change of its workspace is rejected
 /// (a lock-only `cargo update`, including a `--precise` change, must be pinned in the manifest that adopts the
 /// version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
@@ -888,6 +933,8 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     check_banned_features(&manifests, policy.banned_features(), &mut f);
     check_banned_calls(&sources, policy.banned_calls(), &mut f);
+    let mut resolve = crate::unsafe_check::cargo_tree_resolver(root);
+    check_test_tier_out_of_release(&ws, &layers, &mut resolve, &mut f);
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
     let fuzz_deny = root.join(FUZZ_DENY);
@@ -1476,6 +1523,155 @@ mod tests {
     /// CT-WS-49 (SEAM-01 0.11): the committed policy bans `rustls-native-certs` directly, quinn's and quinn-proto's
     /// `platform-verifier` feature and `web_transport_quinn::Client::default`; each rule refuses its case and passes the
     /// neighbouring allowed one, and the real policy parses (dist reads the same file).
+    fn tt_node(name: &str, feats: &[&str]) -> nv_stx_build::graph::Node {
+        nv_stx_build::graph::Node {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            features: feats.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn tt_real() -> (Workspace, Layers) {
+        let root = crate::root();
+        (
+            Workspace::load(&root).expect("workspace metadata loads (harness)"),
+            Layers::load(&root).expect("layers.toml loads (harness)"),
+        )
+    }
+
+    /// CT-WS-59 (SEAM-01 0.33, INV-WS-59) on synthetic graphs over the real workspace metadata. DENY: a release
+    /// package whose graph holds `aws-sdk-s3` (or an `aws-smithy-*` crate), or crc-fast with `ffi`, is refused on every
+    /// build in its matrix. PRESERVE: the same graph without them passes, and every `[artifacts]` package is resolved.
+    /// Fail-closed: a resolution error and a graph without the package are findings, never a pass.
+    #[test]
+    fn ct_ws_59_test_tier_crates_never_in_a_release_graph() {
+        let (ws, layers) = tt_real();
+        let mut with_sdk =
+            |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                let mut g = vec![tt_node(pkg, &[]), tt_node("crc-fast", &["std", "alloc"])];
+                if pkg == "nv-stx-lb" {
+                    g.push(tt_node("aws-sdk-s3", &["rt-tokio"]));
+                }
+                if pkg == "nv-stx-storage" {
+                    g.push(tt_node("aws-smithy-types", &[]));
+                    g.push(tt_node("crc-fast", &["std", "ffi"]));
+                }
+                Ok(g)
+            };
+        let mut f = Findings::default();
+        check_test_tier_out_of_release(&ws, &layers, &mut with_sdk, &mut f);
+        assert!(f.has("INV-WS-59: release nv-stx-lb (card aarch64-unknown-linux-gnu default): test-tier crate aws-sdk-s3"), "{f:?}");
+        assert!(f.has("INV-WS-59: release nv-stx-storage (card x86_64-unknown-linux-gnu generic-host): test-tier crate aws-smithy-types"), "{f:?}");
+        assert!(f.has("crc-fast/ffi is resolved"), "{f:?}");
+        assert!(
+            !f.has("release nv-stx-kms"),
+            "only the packages given the crates are refused: {f:?}"
+        );
+
+        let mut calls = Vec::new();
+        let mut clean =
+            |pkg: &str, b: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                calls.push((pkg.to_owned(), b.target.clone()));
+                Ok(vec![
+                    tt_node(pkg, &[]),
+                    tt_node("aws-lc-rs", &["aws-lc-sys"]),
+                ])
+            };
+        let mut f = Findings::default();
+        check_test_tier_out_of_release(&ws, &layers, &mut clean, &mut f);
+        assert!(!f.has("INV-WS-59"), "{f:?}");
+        // non-vacuous: every [artifacts] package that is a workspace package was resolved
+        for pkg in layers.artifacts.keys().filter(|p| ws.pkgs.contains_key(*p)) {
+            assert!(
+                calls.iter().any(|(p, _)| p == pkg),
+                "{pkg} not resolved: {calls:?}"
+            );
+        }
+        for pkg in [
+            "nv-stx-agent",
+            "nv-stx-lb",
+            "nv-stx-storage",
+            "nv-stx-kms",
+            "nv-stxctl",
+        ] {
+            assert!(
+                calls.iter().any(|(p, _)| p == pkg),
+                "{pkg} not resolved: {calls:?}"
+            );
+        }
+
+        let mut failing =
+            |_: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                anyhow::bail!("cargo tree failed")
+            };
+        let mut f = Findings::default();
+        check_test_tier_out_of_release(&ws, &layers, &mut failing, &mut f);
+        assert!(
+            f.has("INV-WS-59: could not resolve release nv-stx-lb"),
+            "{f:?}"
+        );
+
+        let mut empty = |_: &str,
+                         _: &crate::dist::DistBuild|
+         -> Result<Vec<nv_stx_build::graph::Node>> { Ok(vec![]) };
+        let mut f = Findings::default();
+        check_test_tier_out_of_release(&ws, &layers, &mut empty, &mut f);
+        assert!(f.has("lacks the package itself"), "{f:?}");
+    }
+
+    /// CT-WS-59 with real Cargo resolution. PRESERVE: today's release packages pass on every build dist accepts, through
+    /// dist's own `cargo tree` arguments, and the check is not vacuous: the storage graph holds crc-fast (with its
+    /// pinned features, not `ffi`), and the SDK is really in the tree, as nv-stx-scenarios' dev-dependency
+    /// (`-e normal,dev`). A `cargo tree` failure here is a harness refusal (NO DATA), not a result.
+    #[test]
+    fn ct_ws_59_real_release_graphs_hold_no_test_tier_crate() {
+        let (ws, layers) = tt_real();
+        let root = crate::root();
+        let mut real = crate::unsafe_check::cargo_tree_resolver(&root);
+        let mut storage_crc = Vec::new();
+        let mut resolved = 0usize;
+        let mut recording =
+            |pkg: &str, b: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                let g = real(pkg, b)?;
+                if pkg == "nv-stx-storage" {
+                    storage_crc.extend(g.iter().filter(|n| n.name == "crc-fast").cloned());
+                }
+                resolved += 1;
+                Ok(g)
+            };
+        let mut f = Findings::default();
+        check_test_tier_out_of_release(&ws, &layers, &mut recording, &mut f);
+        assert!(f.ok(), "{f:?}");
+        assert!(resolved >= 5, "harness: {resolved} graphs resolved");
+        assert!(
+            !storage_crc.is_empty(),
+            "harness: nv-stx-storage's graph has no crc-fast"
+        );
+        assert!(
+            storage_crc
+                .iter()
+                .all(|n| !n.features.iter().any(|x| x == "ffi")),
+            "{storage_crc:?}"
+        );
+        // the SDK is in the workspace (so the PRESERVE is not vacuous): nv-stx-scenarios' dev graph holds it
+        let out = run_capture(Command::new("cargo").current_dir(&root).args(
+            nv_stx_build::pipeline::tree_args(
+                "nv-stx-scenarios",
+                "x86_64-unknown-linux-gnu",
+                "normal,dev",
+                false,
+                &[],
+            ),
+        ))
+        .expect("cargo tree runs (harness)");
+        let dev = nv_stx_build::graph::parse_tree(&out);
+        assert!(
+            dev.iter().any(|n| n.name == "aws-sdk-s3"),
+            "harness: the driver's SDK is not in the dev graph"
+        );
+        assert!(!nv_stx_build::graph::test_tier_findings(&dev).is_empty());
+    }
+
     #[test]
     fn ct_ws_49_no_os_trust_store_and_no_disabled_verification() {
         let policy = Policy::load(&crate::root()).unwrap();

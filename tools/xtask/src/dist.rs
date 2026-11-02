@@ -710,6 +710,14 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
                 &self.layers,
                 &mut audit,
             );
+            // SEAM-01 INV-WS-59: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver) and no feature only it
+            // enables is in an artifact's graph; an example is test tooling and may hold them (INV-WS-50)
+            for e in nv_stx_build::graph::test_tier_findings(nodes) {
+                audit.err(format!(
+                    "INV-WS-59: the artifact graph of {}: {e}",
+                    o.package
+                ));
+            }
         }
         if self.class == "card" {
             audit_profile(
