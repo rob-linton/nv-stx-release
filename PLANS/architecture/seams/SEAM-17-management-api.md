@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.7 (draft for M0 freeze) |
+| Version | 0.8 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -1351,8 +1351,8 @@ in state `planned`, so `{upgrade_id}` in the routes is that operation ID and no 
 ```rust
 // crates/nv-stx-mgmt-api/src/upgrade.rs
 pub struct UpgradePlanRequest {
-    pub artifact_kind: ArtifactKind,          // must be Core; anything else -> kind validation_failed
-    pub staged_artifact_digest: Sha256Digest,
+    pub artifact_kind: ArtifactKind,          // SEAM-02 §3.7c (0.8); must be Core; anything else -> kind validation_failed
+    pub staged_artifact_digest: ArtifactDigest, // SEAM-02 §3.7b; the staged artifact's identity (0.8)
     pub expected_core_generation: u64,        // current loaded core generation
     pub expected_config_generation: u64,      // node desired-config generation
     pub expected_development_epoch: DevelopmentEpoch, // SEAM-02; §3.18
@@ -1375,6 +1375,22 @@ pub struct UpgradeView {
 `state` wire values (SEAM-19 `CoreUpgradeState`, snake case): `planned`, `started`, `draining`, `installing`,
 `restarting`, `committing`, `completed`, `cancelled`, `failed_before_boundary`, `activation_uncertain`,
 `failed_after_boundary`, `reverted_uncommitted`. `installing` is the unsafe boundary.
+
+Request and check JSON [PROPOSED] (0.8; nv-stx owner ruling D-B of 2 November 2026). Every object below refuses
+unknown fields.
+
+- `artifact_kind` is SEAM-02 §3.7c's text form. Any value other than `"core"` is kind `validation_failed`.
+  `staged_artifact_digest` is SEAM-02 §3.7b's `"sha256:"` + 64 lowercase hex.
+- `drain` is an internally tagged object:
+  - `{"mode": "required", "deadline_s": <u32>}`, where `deadline_s` is at least 1. `0` is kind `validation_failed`
+    with field error `drain.deadline_s`.
+  - `{"mode": "not_required"}`.
+  - Any other `mode` is refused.
+- A `PlanCheck` is `{"name": <string>, "result": "pass" | "fail", "detail"?: <string>}`.
+  - `name` takes one of `target_identity`, `cpu_bsp_abi`, `generations`, `signature_policy`, `resources`, `drain`.
+    The set is append-only: a client MUST tolerate an unknown `name`, and the server never sends a name outside it.
+  - `result` is a closed set.
+  - `detail` is at most 1024 UTF-8 bytes. It never carries a secret (INV-MGT-13), and it is omitted when empty.
 
 | Transition | Trigger | Rule |
 |---|---|---|
@@ -3238,6 +3254,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-68 | KMS administration: a cluster key route reaches `nv-stx-kms` only as CP-023 → `POST /v1/system/kms/admin-requests` on a KMS card's `agent.mgmt` → SCC `KmsAdmin`; a request without a valid SEAM-14 assertion, or from any identity other than CP-023's provider identity, is rejected; `KMS_NOT_LEADER` is retried at the leader; `kms.client` carries no administration | real-card (development KMS) + multi-card |
 | CT-MGT-69 | Node trust route: `PUT /v1/system/trust` without `If-Match` → 428, with a stale revision → 412; a committed change writes record `0x8011` and its audit record in one batch; the same `PUT` over the console channel is refused while `GET` succeeds in group `observe` | real-card |
 | CT-MGT-70 | Authenticated health (OD-MGT-27 (b)): an unauthenticated `GET /v1/health` on `agent.mgmt` gets the §3.8 `authentication_required` problem (kind `unauthenticated`, 401) with no pass/fail body, while the same request with a `system.read-only` session gets `{"status":"pass"}`; an expired session is refused like no session | unit + real-card |
+| CT-MGT-71 | Core-upgrade plan request JSON (§3.15, 0.8). **PRESERVE:** `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` round-trip against literal fixtures copied from the §3.15 text. Both `drain` forms and every registered check `name` are accepted. A client accepts an unknown check `name`. **DENY:** each of these is refused: an unknown field in each object, `deadline_s = 0` (field error `drain.deadline_s`), an unknown `mode`, an unknown `result`, a `detail` over 1024 bytes, and a non-`core` `artifact_kind` (`validation_failed`). **Falsification:** accepting `deadline_s = 0`, or dropping `deny_unknown_fields`, fails it | unit |
 
 ## 11 Related seams
 
@@ -3570,3 +3587,17 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
     - The route code and `schemas/errors/mgt.v1.toml` come with the first code that raises MGT codes.
   - No INV, CT or OD is added, renumbered or retired. Existing ordinals are unchanged. `nv-stx-mgmt-api`
     `SEAM_VERSION` moves to 0.7.
+- 0.8 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 3a; nv-stx owner rulings D-A and D-B of 2 November 2026):
+  - **§3.15 request and check JSON.** The `UpgradePlanRequest` sketch's `drain` and `PlanCheck` comments become
+    normative JSON.
+    - `drain` is internally tagged, `required` with `deadline_s ≥ 1` or `not_required`.
+    - A `PlanCheck` has an append-only `name` (clients tolerate unknown names), a closed `result` and an optional
+      `detail` of at most 1024 bytes with no secret.
+    - Unknown fields are refused.
+  - **Types.** `artifact_kind` is SEAM-02 §3.7c's `ArtifactKind` (new in SEAM-02 0.15, the §3.7b precedent).
+    `staged_artifact_digest` is SEAM-02 §3.7b's `ArtifactDigest`, in place of the sketch's `Sha256Digest`: the staged
+    artifact's identity is SEAM-19's `artifact_digest`.
+  - **Added:** CT-MGT-71. No INV or OD is added, renumbered or retired.
+  - **Code.** `nv-stx-mgmt-api` gains an L0 edge to `nv-stx-types` (feature `serde`), and its `upgrade` module gains
+    `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck`. `SEAM_VERSION` moves to 0.8. `UpgradeView` waits for
+    WP-D0-06's `ResourceMeta`/`Problem`.
