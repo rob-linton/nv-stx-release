@@ -91,8 +91,8 @@ pub struct CreditScheduler {
     index: BTreeMap<u64, NamespaceId>,
     namespaces: BTreeMap<NamespaceId, NsState>,
     /// The last namespace granted, for round robin across namespaces.
-    // SEAM-21: interim equal-weight fair share (deficit round robin with a quantum of one slot), until
-    // nv-stx-admission's `FairQueue` (SEAM-21 §3.13) provides weights and `min_share_permille`.
+    // SEAM-21 INV-ADM-30: interim equal-weight fair share across namespaces (deficit round robin with a quantum of one
+    // slot), until nv-stx-admission's `FairQueue` (SEAM-21 §3.13) provides weights and `min_share_permille`.
     ns_cursor: Option<NamespaceId>,
 }
 
@@ -150,6 +150,7 @@ impl CreditScheduler {
             .held_total
             .checked_add(n)
             .is_some_and(|t| t <= self.pool_slots);
+        // SEAM-21 INV-ADM-24: the control floor is never usable by a data stream.
         let class_ok = match class {
             StreamClass::Control => true,
             StreamClass::Data => self
