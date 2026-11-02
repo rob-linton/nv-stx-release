@@ -1,0 +1,491 @@
+//! CT-AUZ-04 unit part (SEAM-14 0.11 §3.4; INV-AUZ-41, INV-AUZ-44): Argon2id verifiers, the floor, rehash, and the
+//! `LocalAccountAuthenticator` verify path. Each refusal is paired with the success it must not break. The A78AE
+//! timing stays real-card (OD-AUZ-03).
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code; clippy.toml's allow-in-tests covers only #[test] bodies
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordHasher, Version};
+use nv_stx_auth::AuthError;
+use nv_stx_auth::local::{
+    CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
+    LoginName, PasswordPolicy, PhcString, PolicyError, SecretBytes, StoreError, Verified,
+};
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
+use nv_stx_types::principal::AuthorityScope;
+
+/// RFC 9106 §5.3, the Argon2id test vector (the RFC text is the oracle, independent of this crate's wrapper):
+/// m = 32 KiB, t = 3, p = 4, a 32-byte tag, password 32 × 0x01, salt 16 × 0x02, secret 8 × 0x03, AD 12 × 0x04.
+const RFC9106_ARGON2ID_TAG: [u8; 32] = [
+    0x0d, 0x64, 0x0d, 0xf5, 0x8d, 0x78, 0x76, 0x6c, 0x08, 0xc0, 0x37, 0xa3, 0x4a, 0x8b, 0x53, 0xc9,
+    0xd0, 0x1e, 0xf0, 0x45, 0x2d, 0x75, 0xb6, 0x5e, 0xb5, 0x25, 0x20, 0xe9, 0x6b, 0x01, 0xe6, 0x59,
+];
+
+#[test]
+fn ct_auz_04_the_pinned_argon2_computes_rfc9106_argon2id() {
+    let params = ParamsBuilder::new()
+        .m_cost(32)
+        .t_cost(3)
+        .p_cost(4)
+        .output_len(32)
+        .data(AssociatedData::new(&[0x04; 12]).unwrap())
+        .build()
+        .unwrap();
+    let secret = [0x03u8; 8];
+    let a = Argon2::new_with_secret(&secret, Algorithm::Argon2id, Version::V0x13, params).unwrap();
+    let mut out = [0u8; 32];
+    a.hash_password_into(&[0x01; 32], &[0x02; 16], &mut out)
+        .unwrap();
+    assert_eq!(out, RFC9106_ARGON2ID_TAG);
+}
+
+fn id16(n: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    b
+}
+
+/// The floor policy: the cheapest policy the contract allows, so the tests stay fast without going below it.
+fn floor() -> PasswordPolicy {
+    PasswordPolicy::new(19_456, 2, 1).unwrap()
+}
+
+#[test]
+fn ct_auz_04_policy_floor_and_phc_round_trip() {
+    // DENY: nothing below the floor, in any parameter (INV-AUZ-44)
+    for (m, t, p) in [(19_455, 2, 1), (19_456, 1, 1), (19_456, 2, 0), (8, 1, 1)] {
+        assert_eq!(
+            PasswordPolicy::new(m, t, p),
+            Err(PolicyError::BelowFloor),
+            "m={m} t={t} p={p}"
+        );
+    }
+    // PRESERVE: the floor itself and the default are valid; the default is m=65536, t=3, p=1
+    assert_eq!(PasswordPolicy::new(19_456, 2, 1), Ok(PasswordPolicy::FLOOR));
+    let d = PasswordPolicy::DEFAULT;
+    assert_eq!((d.m_kib(), d.t(), d.p()), (65_536, 3, 1));
+    // PRESERVE: hash then verify; the PHC string is Argon2id v=19 with the policy's parameters
+    let pol = floor();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let phc = pol.hash(&pw).unwrap();
+    assert!(
+        phc.as_str().starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+        "{}",
+        phc.as_str()
+    );
+    assert_eq!(
+        pol.verify(&phc, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    // DENY: a wrong secret never matches; a salt is fresh per hash
+    assert_eq!(
+        pol.verify(
+            &phc,
+            &SecretBytes::submitted(b"correct horse battery stapl")
+        ),
+        Verified::Mismatch
+    );
+    assert_ne!(pol.hash(&pw).unwrap(), phc, "a fresh salt per verifier");
+    // DENY: a non-Argon2id or truncated verifier is malformed, never a match
+    let argon2i = phc.as_str().replacen("$argon2id$", "$argon2i$", 1);
+    assert_eq!(
+        pol.verify(&PhcString::from_stored(argon2i), &pw),
+        Verified::Malformed
+    );
+    assert_eq!(
+        pol.verify(
+            &PhcString::from_stored("$argon2id$v=19$m=19456".into()),
+            &pw
+        ),
+        Verified::Malformed
+    );
+    // the PHC Debug shows the parameters, never the salt or hash
+    let shown = format!("{phc:?}");
+    let hash_part = phc.as_str().rsplit('$').next().unwrap();
+    assert!(
+        shown.contains("m=19456") && !shown.contains(hash_part),
+        "{shown}"
+    );
+}
+
+#[test]
+fn ct_auz_04_a_verifier_below_the_policy_verifies_and_is_rehashed() {
+    // PRESERVE: a verifier made at the floor verifies under a stronger policy, and asks for a rehash
+    let pw = SecretBytes::new_password(b"another long passphrase").unwrap();
+    let old = floor().hash(&pw).unwrap();
+    let stronger = PasswordPolicy::new(19_456, 3, 1).unwrap();
+    assert_eq!(
+        stronger.verify(&old, &pw),
+        Verified::Match { needs_rehash: true }
+    );
+    // DENY: the same check without the right password asks for nothing
+    assert_eq!(
+        stronger.verify(&old, &SecretBytes::submitted(b"x")),
+        Verified::Mismatch
+    );
+    // and a verifier at the policy's own parameters needs none
+    let current = stronger.hash(&pw).unwrap();
+    assert_eq!(
+        stronger.verify(&current, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+}
+
+#[test]
+fn ct_auz_04_login_names_and_new_passwords() {
+    for ok in ["a", "admin", "node-root", "ops.team_1", "0day"] {
+        assert!(LoginName::new(ok).is_ok(), "{ok}");
+    }
+    for bad in ["", "Admin", "-lead", ".x", "a b", "ä", &"a".repeat(65)] {
+        assert_eq!(LoginName::new(bad), Err(AuthError::InvalidInput), "{bad:?}");
+    }
+    assert!(LoginName::new(&"a".repeat(64)).is_ok());
+    // a new password is 15-256 bytes of UTF-8
+    assert_eq!(
+        SecretBytes::new_password(&[b'x'; 14]).err(),
+        Some(AuthError::InvalidInput)
+    );
+    assert_eq!(
+        SecretBytes::new_password(&[b'x'; 257]).err(),
+        Some(AuthError::InvalidInput)
+    );
+    assert_eq!(
+        SecretBytes::new_password(&[0xff; 20]).err(),
+        Some(AuthError::InvalidInput)
+    );
+    assert!(
+        SecretBytes::new_password(&[b'x'; 15]).is_ok()
+            && SecretBytes::new_password(&[b'x'; 256]).is_ok()
+    );
+    // INV-AUZ-42: the secret is never printed
+    assert_eq!(
+        format!("{:?}", SecretBytes::submitted(b"hunter2hunter2hunter2")),
+        "SecretBytes(<redacted>)"
+    );
+}
+
+/// A genuine Argon2id verifier of `pw` with sub-floor costs (m = 8 KiB, t = 1), made directly with the crate, as a
+/// tampered or legacy record would hold.
+fn sub_floor(pw: &[u8]) -> PhcString {
+    let a = Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(8, 1, 1, Some(32)).unwrap(),
+    );
+    PhcString::from_stored(
+        a.hash_password_with_salt(pw, &[7u8; 16])
+            .unwrap()
+            .to_string(),
+    )
+}
+
+/// CT-AUZ-04 with nv-stx7's review F1, A1 and A2 of #457: stored costs outside the floor and the ceiling never
+/// authenticate and are never computed; the work stays one computation; a post-match store failure confirms nothing.
+#[test]
+fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    // DENY (F1): a genuine sub-floor verifier of the right password is Malformed, not a rehashable match
+    assert_eq!(
+        floor().verify(&sub_floor(pw_bytes(&pw)), &pw),
+        Verified::Malformed
+    );
+    // DENY (F1): costs above the ceiling are refused without being computed (4,000,000 KiB would take ~4 GiB)
+    let at_floor = floor().hash(&pw).unwrap();
+    let huge = at_floor.as_str().replacen("m=19456", "m=4000000", 1);
+    let started = Instant::now();
+    assert_eq!(
+        floor().verify(&PhcString::from_stored(huge), &pw),
+        Verified::Malformed
+    );
+    assert!(
+        started.elapsed().as_secs_f64() < 1.0,
+        "refused before any computation"
+    );
+    let many_lanes = at_floor.as_str().replacen("p=1", "p=64", 1);
+    assert_eq!(
+        floor().verify(&PhcString::from_stored(many_lanes), &pw),
+        Verified::Malformed
+    );
+    // DENY: no policy above the ceiling
+    for (m, t, p) in [(262_145, 3, 1), (65_536, 11, 1), (65_536, 3, 5)] {
+        assert_eq!(
+            PasswordPolicy::new(m, t, p),
+            Err(PolicyError::AboveCeiling),
+            "m={m} t={t} p={p}"
+        );
+    }
+    // PRESERVE: the ceiling and the floor are themselves valid, and a verifier at the floor still verifies
+    assert_eq!(
+        PasswordPolicy::new(262_144, 10, 4),
+        Ok(PasswordPolicy::CEILING)
+    );
+    assert_eq!(
+        floor().verify(&at_floor, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    // DENY (F1 + A1): frank's sub-floor record with the right password fails after exactly one computation
+    let before = auth.hash_stats().computed;
+    assert_eq!(
+        auth.verify(realm, &name("frank"), &pw),
+        Err(AuthError::LoginFailed)
+    );
+    assert_eq!(auth.hash_stats().computed - before, 1);
+    assert!(
+        auth.store().verified.lock().unwrap().is_empty(),
+        "nothing recorded for frank"
+    );
+    // A1: frank's refused verifier costs a real computation (the dummy), like alice with a wrong password
+    let wrong_a = SecretBytes::submitted(b"not the password at all");
+    let median = |who: &str, s: &SecretBytes| {
+        let mut t: Vec<f64> = (0..5)
+            .map(|_| {
+                let st = Instant::now();
+                let _ = auth.verify(realm, &name(who), s);
+                st.elapsed().as_secs_f64()
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[2]
+    };
+    let ratio = median("frank", &pw) / median("alice", &wrong_a);
+    assert!(
+        (0.5..=2.0).contains(&ratio),
+        "malformed-verifier work ratio {ratio:.3}"
+    );
+    // DENY (A2): with the store failing after the match, the right password answers exactly like a wrong one
+    auth.store().fail_record.store(true, Ordering::Relaxed);
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    assert_eq!(
+        auth.verify(realm, &name("alice"), &pw),
+        Err(AuthError::LoginFailed)
+    );
+    assert_eq!(
+        auth.verify(realm, &name("alice"), &wrong),
+        Err(AuthError::LoginFailed)
+    );
+    // PRESERVE: the store back, alice verifies again
+    auth.store().fail_record.store(false, Ordering::Relaxed);
+    assert!(auth.verify(realm, &name("alice"), &pw).is_ok());
+}
+
+/// An in-memory store: a list of login → record, and a log of `record_verified` calls.
+struct MemStore {
+    records: Vec<(LoginName, LocalCredentialRecord)>,
+    verified: Mutex<Vec<(CredentialId, Option<PhcString>)>>,
+    /// When set, `record_verified` fails (a read-only journal or an unreachable CP-019).
+    fail_record: AtomicBool,
+}
+
+impl LocalCredentialStore for MemStore {
+    fn store_scope(&self) -> AuthorityScope {
+        AuthorityScope::Cluster(ClusterId::from_bytes(id16(9)).unwrap())
+    }
+    fn lookup(
+        &self,
+        realm: RealmId,
+        login: &LoginName,
+    ) -> Result<Option<LocalCredentialRecord>, StoreError> {
+        // a deliberately leaky store that ignores the realm: the authenticator must refuse a foreign record itself
+        let _ = realm;
+        Ok(self
+            .records
+            .iter()
+            .find(|(l, _)| l == login)
+            .map(|(_, r)| r.clone()))
+    }
+    fn record_verified(
+        &self,
+        credential: CredentialId,
+        rehash: Option<PhcString>,
+    ) -> Result<(), StoreError> {
+        if self.fail_record.load(Ordering::Relaxed) {
+            return Err(StoreError::Unavailable);
+        }
+        self.verified.lock().unwrap().push((credential, rehash));
+        Ok(())
+    }
+}
+
+fn record(
+    n: u8,
+    realm: RealmId,
+    verifier: PhcString,
+    state: CredentialState,
+) -> LocalCredentialRecord {
+    LocalCredentialRecord {
+        credential_id: CredentialId::from_bytes(id16(n)).unwrap(),
+        principal_id: PrincipalId::from_bytes(id16(100 + n)).unwrap(),
+        realm,
+        verifier,
+        generation: CredentialGeneration::new(1).unwrap(),
+        must_change: false,
+        state,
+    }
+}
+
+fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let other = RealmId::from_bytes(id16(2)).unwrap();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    // every verifier is made at the authenticator's policy (t = 3), except erin's, made at the floor (t = 2: stale)
+    let pol = PasswordPolicy::new(19_456, 3, 1).unwrap();
+    let stale = floor().hash(&pw).unwrap();
+    let records = vec![
+        (
+            LoginName::new("alice").unwrap(),
+            record(1, realm, pol.hash(&pw).unwrap(), CredentialState::Active),
+        ),
+        (
+            LoginName::new("bob").unwrap(),
+            record(2, realm, pol.hash(&pw).unwrap(), CredentialState::Disabled),
+        ),
+        (
+            LoginName::new("carol").unwrap(),
+            record(3, other, pol.hash(&pw).unwrap(), CredentialState::Active),
+        ),
+        (
+            LoginName::new("dave").unwrap(),
+            record(4, realm, pol.hash(&pw).unwrap(), CredentialState::Revoked),
+        ),
+        (
+            LoginName::new("erin").unwrap(),
+            record(5, realm, stale, CredentialState::Active),
+        ),
+        (
+            LoginName::new("frank").unwrap(),
+            record(6, realm, sub_floor(pw_bytes(&pw)), CredentialState::Active),
+        ),
+    ];
+    let store = MemStore {
+        records,
+        verified: Mutex::new(Vec::new()),
+        fail_record: AtomicBool::new(false),
+    };
+    // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
+    let auth =
+        LocalAccountAuthenticator::new(store, PasswordPolicy::new(19_456, 3, 1).unwrap()).unwrap();
+    (auth, realm, pw)
+}
+
+#[test]
+fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
+    let (auth, realm, pw) = fixture();
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    let name = |s: &str| LoginName::new(s).unwrap();
+    let mut computed = auth.hash_stats().computed;
+    let mut once = |auth: &LocalAccountAuthenticator<MemStore>, what: &str| {
+        let now = auth.hash_stats().computed;
+        assert_eq!(
+            now - computed,
+            1,
+            "{what}: exactly one Argon2id computation"
+        );
+        computed = now;
+    };
+    // PRESERVE: alice with the right password is verified, and the store records it without a rehash
+    let ok = auth.verify(realm, &name("alice"), &pw).unwrap();
+    once(&auth, "alice ok");
+    assert_eq!(ok.credential_id, CredentialId::from_bytes(id16(1)).unwrap());
+    assert_eq!(ok.principal_id, PrincipalId::from_bytes(id16(101)).unwrap());
+    // DENY: each failure is the same answer after the same work, and nothing is recorded
+    for (who, secret, what) in [
+        ("alice", &wrong, "wrong password"),
+        ("zed", &pw, "unknown login (dummy verifier)"),
+        ("bob", &pw, "disabled credential, right password"),
+        ("dave", &pw, "revoked credential, right password"),
+        ("carol", &pw, "another realm's credential, right password"),
+    ] {
+        assert_eq!(
+            auth.verify(realm, &name(who), secret),
+            Err(AuthError::LoginFailed),
+            "{what}"
+        );
+        once(&auth, what);
+    }
+    let log = auth.store().verified.lock().unwrap().clone();
+    assert_eq!(log.len(), 1, "record_verified only on success: {log:?}");
+    assert!(log[0].1.is_none(), "alice's verifier is at the policy");
+    // PRESERVE: erin's stale verifier verifies, and the store receives a rehash at the current policy
+    auth.verify(realm, &name("erin"), &pw).unwrap();
+    let log = auth.store().verified.lock().unwrap().clone();
+    let rehash = log[1].1.clone().expect("a rehash for the stale verifier");
+    assert!(
+        rehash
+            .as_str()
+            .starts_with("$argon2id$v=19$m=19456,t=3,p=1$"),
+        "{rehash:?}"
+    );
+    assert_eq!(
+        PasswordPolicy::new(19_456, 3, 1)
+            .unwrap()
+            .verify(&rehash, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+}
+
+#[test]
+fn ct_auz_04_unknown_login_timing_matches_a_known_wrong_password() {
+    let (auth, realm, _) = fixture();
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    let median = |who: &str| {
+        let n = LoginName::new(who).unwrap();
+        let mut t: Vec<f64> = (0..5)
+            .map(|_| {
+                let s = Instant::now();
+                let _ = auth.verify(realm, &n, &wrong);
+                s.elapsed().as_secs_f64()
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[2]
+    };
+    let (unknown, known) = (median("nobody-here"), median("alice"));
+    let ratio = unknown / known;
+    // SEAM-14 INV-AUZ-41: within the noise bound; the counted single computation above is the exact proof
+    assert!(
+        (0.5..=2.0).contains(&ratio),
+        "unknown {unknown:.4}s vs known {known:.4}s"
+    );
+}
+
+#[test]
+fn ct_auz_04_at_most_two_hashes_in_flight() {
+    let (auth, realm, pw) = fixture();
+    let auth = Arc::new(auth);
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let a = Arc::clone(&auth);
+            let pw = SecretBytes::submitted(pw_bytes(&pw));
+            std::thread::spawn(move || {
+                a.verify(realm, &LoginName::new("alice").unwrap(), &pw)
+                    .is_ok()
+            })
+        })
+        .collect();
+    assert!(
+        threads.into_iter().all(|t| t.join().unwrap()),
+        "every concurrent login succeeds"
+    );
+    let stats = auth.hash_stats();
+    assert_eq!(stats.computed, 4);
+    // never a third computation in flight (the scheduler decides whether both permits were ever used at once)
+    assert!((1..=2).contains(&stats.peak_in_flight), "{stats:?}");
+}
+
+fn pw_bytes(_: &SecretBytes) -> &'static [u8] {
+    b"correct horse battery staple"
+}

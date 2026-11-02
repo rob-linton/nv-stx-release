@@ -24,6 +24,9 @@ pub enum AuthError {
     /// a signing scope already past its validity. nv-stx-lb checks those bounds before it calls, so the host renders
     /// this as a SEAM-20 invalid-argument fault.
     InvalidInput,
+    /// `AUZ_LOGIN_FAILED`: a login did not verify (§3.4). The same answer, after the same work, for a wrong password,
+    /// an unknown login and a disabled, revoked or other-realm credential (INV-AUZ-41).
+    LoginFailed,
 }
 
 impl AuthError {
@@ -36,17 +39,19 @@ impl AuthError {
             Self::TimeUntrusted => Some("AUZ_TIME_UNTRUSTED"),
             Self::DependencyUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
             Self::InvalidInput => None,
+            Self::LoginFailed => Some("AUZ_LOGIN_FAILED"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 6] = [
+    pub const ALL: [AuthError; 7] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
         Self::TimeUntrusted,
         Self::DependencyUnavailable,
         Self::InvalidInput,
+        Self::LoginFailed,
     ];
 }
 

@@ -3,15 +3,17 @@
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-14-authn-authz.md`.
 //! Bodies arrive with the work packages that own this crate; so far `guard` (§3.12, the re-exported guard types),
 //! `action` (§3.9, the re-exported `ActionId`), `s3cred` (§3.8, the `CredentialAuthority` and SigV4 key derivation,
-//! with `s3cred::seal` for dev-only sealed test credentials; WP-D0-17 slice 1) and `error` (§3.1, `AuthError`).
+//! with `s3cred::seal` for dev-only sealed test credentials; WP-D0-17 slice 1), `error` (§3.1, `AuthError`) and
+//! `local` (§3.4, the Argon2id password policy and `LocalAccountAuthenticator::verify`; WP-D0-05 slice S3a).
 #![forbid(unsafe_code)]
 
 pub mod action;
 pub mod error;
 pub mod guard;
+pub mod local;
 pub mod s3cred;
 
 pub use error::AuthError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-14-authn-authz.md`).
-pub const SEAM_VERSION: &str = "0.10";
+pub const SEAM_VERSION: &str = "0.11";

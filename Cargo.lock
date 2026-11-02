@@ -1612,6 +1612,7 @@ version = "0.1.0"
 name = "nv-stx-auth"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",

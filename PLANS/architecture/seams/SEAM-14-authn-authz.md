@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.10 (draft for M0 freeze) |
+| Version | 0.11 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -345,6 +345,41 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
 | Own change | `/v1/me/login-credentials` requires the current password or an authentication within the last 300 s | Route [ARCH] (ADMIN §3 L97); window [PROPOSED] |
 | Administrative reset | `CredentialReset { credential_id, target, issued_by, expires_at_ms (default 1 h, max 24 h), secret_hash, single_use }`; consuming it sets a new password, bumps `CredentialGeneration` and revokes every session and refresh token of the principal | Single-use expiring scoped resets that revoke sessions and reveal no old password or verifier [ARCH] (ADMIN §3 L97); field set [PROPOSED] |
 | Recovery | Follows enrolled recovery policy, never possession of a guessed user ID | [ARCH] (ADMIN §3 L97) |
+
+**Implementation of the verify path (0.11, WP-D0-05 S3a; `nv_stx_auth::local`)** [PROPOSED]:
+1. **Policy.** `PasswordPolicy::new(m, t, p)` refuses any parameter below the floor or above the **ceiling**
+   (m = 262,144 KiB, t = 10, p = 4). Both are construction errors, not wire codes, because no request carries a
+   policy. Tests use the floor itself, never less.
+2. **Verifier.** `PasswordPolicy::verify` accepts only an Argon2id v1.3 PHC string with a 32-byte output whose cost
+   parameters lie within the floor and the ceiling.
+   - Any other algorithm, version or length is `Malformed`, which never matches: it fails closed and is not treated
+     as a stale form to rehash.
+   - A stored verifier below the floor never authenticates (INV-AUZ-44).
+   - A stored verifier above the ceiling is never computed, so a record cannot make a login allocate without bound
+     while it holds one of the two hash permits. Both are `Malformed`.
+   - A match below the current policy, but within bounds, returns `needs_rehash`.
+   (nv-stx7's review F1 of #457.)
+   - The record carries no separate `policy_id`: the verifier's own PHC parameters are the policy it was made under.
+3. **`verify` signature.** `LocalAccountAuthenticator::verify(realm, &LoginName, &SecretBytes)` returns
+   `LocalVerified { principal_id, credential_id, generation, must_change }`. The `&LoginTransaction` parameter of
+   the sketch above arrives with the broker slice (§3.5), which calls this.
+4. **Hash permits and the dummy.** The whole check holds one of the 2 hash permits.
+   - An unknown login is verified against a dummy verifier computed once, at construction, under the same policy, so
+     it costs one Argon2id computation like a known login.
+   - A malformed or out-of-bounds stored verifier computes nothing itself, so the dummy is computed in its place (A1).
+   - The permit wait has no deadline of its own. The broker calls `verify` only within the SEAM-12 `PreAuthGate`
+     budget (`ADM_PREAUTH_BUDGET`, SEAM-21), which bounds the queue and the wait (A3; §3.5.1 "Hash permits").
+5. **Same answer every time.** A wrong password, an unknown login, a malformed verifier, and a disabled, revoked or
+   other-realm credential all give `AUZ_LOGIN_FAILED` after that one computation (INV-AUZ-41).
+   - After a match, a failure to rehash or to record the verification is still `AUZ_LOGIN_FAILED`. A caller who can
+     make the store fail must not have a correct password confirmed (A2).
+   - Only a failed credential lookup, before any secret is checked, is `AUZ_DEPENDENCY_UNAVAILABLE`.
+6. **Success.** A successful verify calls `record_verified`, with a new verifier when it needs a rehash.
+7. **Secrets.** `SecretBytes` is zeroized and never printed. A new password must be 15–256 bytes of UTF-8; a
+   submitted one has no length rule, because it simply never matches. `PhcString` prints only its parameter fields.
+   The bundled-blocklist check of the "Password length" row belongs to `set_password`, which arrives with the
+   broker slice; 0.11 implements only the length and UTF-8 rule of `SecretBytes::new_password`.
+8. **`LoginName`** follows the §3.3 grammar exactly: no case folding and no trimming.
 
 ### 3.5 Authentication broker and login transactions
 
@@ -2072,7 +2107,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-01 | Physically empty plugin directory, no TiKV/disks/KMS/RDMA: bootstrap first node admin locally, log in over TLS, `/v1/me`, revoke session, restart, log in again; no hidden provider loaded (MVP §18 L1354; MKT §16 L727) | real-card |
 | CT-AUZ-02 | Bootstrap closes after first use; a second `sudo nv-stxctl node claim` (SEAM-17 §3.10.3) fails `AUZ_BOOTSTRAP_CLOSED`, rendered `not_found`; no default password exists in the artifact | real-card + unit |
 | CT-AUZ-03 | Product realm configured, then CP-019 stopped: tenant login fails `dependency_unavailable`, journal unchanged (no user import), node-local login works; restore CP-019 and login works (CPD §6 L263) | real-card |
-| CT-AUZ-04 | Argon2id PHC round trip, rehash on stale parameters, floor enforced, dummy-verifier timing for unknown users within noise bound | unit + real-card |
+| CT-AUZ-04 | Argon2id PHC round trip, rehash on stale parameters, floor enforced, dummy-verifier timing for unknown users within noise bound. Unit part (0.11, `crates/nv-stx-auth/tests/ct_auz_04_local_password.rs`): the pinned argon2 reproduces the RFC 9106 §5.3 Argon2id vector; PHC round trip; a floor-parameter verifier verifies and is rehashed to the policy; a policy below the floor is refused; an unknown login, a wrong password and a disabled or other-realm credential each give `AUZ_LOGIN_FAILED` after exactly one Argon2id computation (counted), with `record_verified` called only on success; at most 2 computations in flight; unknown-vs-wrong timing within a ratio of 2. The A78AE timing stays real-card (OD-AUZ-03) | unit + real-card |
 | CT-AUZ-05 | Malicious provider returns role/grant/namespace fields or forged assurance: decode rejects; session gets no role; access denied with paired allowed control (MVP §18 L1356) | unit + real-card |
 | CT-AUZ-06 | Same username in local and external realms, same subject at two issuers, same display name on a new provider instance: three distinct principals, no shared grants | real-card |
 | CT-AUZ-07 | Wrong realm/issuer/subject/audience, nonce/CSRF mismatch, replayed challenge, cross-client completion, expired transaction, incomplete MFA: each fails; no fallback to local or another provider (CPD §6 L263) | unit + real-card |
@@ -2382,3 +2417,4 @@ follow the same append-only rule.
 | 0.8 | 2 November 2026 | WP-D0-17 slice 1 (lane nv-stx7, owner; D36; HELD with SEAM-01 0.19 for nv-stx's review). §3.8 [PROPOSED] makes two additions. First, the `derive` refusal order: the caller check first (INV-AUZ-19, binding check 5), date and region bounds, trusted time (OD-AUZ-05, before the lookup, so an outage gives the same answer for every key), then a scoped lookup in which a malformed access key ID is the unknown-key answer, then state, scope window and secret open, with their §6 codes. Second, the `sealed_secret` AEAD: AES-256-GCM under the `s3-credential-seal` member `key_id` names, and a 72-byte AAD that binds the label, tenant, namespace, credential and key ID. That AAD is a new persisted byte form. The slice uses dev-only test credentials, with no production-custody claim (D36 M3); production ring delivery is deferred. §10 adds CT-AUZ-61 (unit). Code: `nv_stx_auth::s3cred` (with `seal`), `nv_stx_auth::error::AuthError` (§3.1 `src/error.rs`), `tests/ct_auz_61_credential_authority_derive.rs` and `examples/auth-cost.rs` (the D36 per-request cost). `SEAM_VERSION` is 0.8. No [ARCH] statement, INV or OD changes |
 | 0.9 | 2 November 2026 | AUZ codes become registrable (lane nv-stx7, owner; D36, prerequisite of the WP-D0-16 `SigningKeyProvider` sub-slice; HELD for the XO's GO and nv-stx's SEAM-20 cross-check). §6 gains a [PROPOSED] kind-and-retry table. It gives every `AUZ_*` code a SEAM-20 §3.3 kind whose §3.21 management status equals the existing "Management rendering" column, and a §3.10 `RetryClass`. It agrees with each SEAM-20 §3.6 seed row, so it supersedes those seeds. SEAM-20 §3.6 makes owner codes unregistrable without both. New `schemas/errors/auz.v1.toml` (domain `0x0E`) registers 29 codes in table order. `AUZ_RATE_LIMITED` waits for the generator to express SEAM-20 §3.21's approved `http = 429` override, then takes the next free ordinal. No code meaning, rendering, INV, CT or OD changes. `SEAM_VERSION` is 0.9 |
 | 0.10 | 2 November 2026 | D35.2 slice 1 (lane nv-stx7, owner; text only; with SEAM-13 0.12, SEAM-15 0.13, SEAM-22 0.12 and SEAM-02 0.17), from the reviewed addendum #385. §3.8: production custody of the `s3-credential-seal` ring (delivered members in memory only, process-wide protection, re-delivery after current admission; the `sealed_secret` bytes and AAD unchanged); the ring-outage concealment rule for the nv-stx-lb grant cache (refetch on a signature failure, single-flight and ≤ 1 s reuse keyed by the full grant-cache key `(endpoint namespace, access key ID, date, region)`, a refetch replaces or evicts the entry, valid requests served only within the ≤ 5 s deadline, the pre-authentication budget charged before the lookup, waiters bounded by the head deadline; both residuals named; nv-stx8's review of #412; implemented in WP-D0-16 S2). New OD-AUZ-29 (ring availability; default (a) with (c), operator decision). No code beyond `SEAM_VERSION` 0.10 and the `auz.v1.toml` header |
+| 0.11 | 3 November 2026 | WP-D0-05 slice S3a (lane nv-stx3; HELD for nv-stx7's review). §3.4 gains the implementation of the verify path, in `nv_stx_auth::local`: `PasswordPolicy` (default and floor, a below-floor policy refused at construction), Argon2id-only `PhcString` verification with `needs_rehash`, the 2 hash permits, the dummy verifier for unknown logins, and one `AUZ_LOGIN_FAILED` for every failure after one computation (INV-AUZ-41). After nv-stx7's review of #457: stored costs outside the floor and a new ceiling (m 262,144 KiB, t 10, p 4) are `Malformed`, never authenticated or computed (F1, INV-AUZ-44; memory bound under the hash permits); a malformed verifier computes the dummy (A1); a post-match store failure is `AUZ_LOGIN_FAILED`, never a distinct answer (A2); the permit wait is bounded by the broker's `PreAuthGate` budget (A3). `verify(realm, &LoginName, &SecretBytes)` takes the broker's `LoginTransaction` when §3.5 lands; the record's `policy_id` is the verifier's own PHC parameters. `AuthError::LoginFailed` (`AUZ_LOGIN_FAILED`, already registered). CT-AUZ-04's unit part, with the RFC 9106 §5.3 Argon2id vector as oracle. Uses argon2 0.6.0 as a normal dependency, allowed by SEAM-01 0.29. `SEAM_VERSION` 0.11 |
