@@ -1,7 +1,7 @@
 //! The D36 T1 S3 load driver (pre-registration `tests/benchmarks/d36-raw-s3/t1/PREREGISTRATION.md`).
 //!
 //! `concurrency` connections each issue requests in turn on one keep-alive connection, signed by [`crate::sigv4`]
-//! with `UNSIGNED-PAYLOAD` (over TLS; plain HTTP only for tests that ask for it explicitly). Operations are assigned
+//! with `UNSIGNED-PAYLOAD`, always over verified TLS. Operations are assigned
 //! to windows by completion time; the warm-up is discarded. Bytes are credited only by [`super::count`]:
 //! - a PUT is acknowledged on 200 with the exact MD5 ETag, and credited only after its read-back matches. Every
 //!   object at ≤ 64 MiB is read back; above that, a seeded 10 % sample of at least 64;
@@ -39,8 +39,9 @@ pub struct Target {
     pub addr: SocketAddr,
     /// The `Host` header and the TLS server name.
     pub host: String,
-    /// `None` is plain HTTP: tests only (the CLI refuses it unless `NVSTX_S3LOAD_TEST=1`).
-    pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// The client TLS config from [`super::tls::client`]: verifies the server against the given CAs only. Not optional:
+    /// the driver has no plain-HTTP or no-verify path (SEAM-01 INV-WS-53).
+    pub tls: Arc<rustls::ClientConfig>,
     pub bucket: String,
     pub region: String,
     pub creds: Credentials,
@@ -115,18 +116,13 @@ async fn connect(t: &Target) -> Result<Conn, String> {
         .await
         .map_err(|e| format!("connect {}: {e}", t.addr))?;
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
-    let io: Box<dyn Io> = match &t.tls {
-        Some(cfg) => {
-            let name = rustls::pki_types::ServerName::try_from(t.host.clone())
-                .map_err(|e| format!("server name: {e}"))?;
-            let s = tokio_rustls::TlsConnector::from(cfg.clone())
-                .connect(name, tcp)
-                .await
-                .map_err(|e| format!("TLS handshake with {}: {e}", t.host))?;
-            Box::new(s)
-        }
-        None => Box::new(tcp),
-    };
+    let name = rustls::pki_types::ServerName::try_from(t.host.clone())
+        .map_err(|e| format!("server name: {e}"))?;
+    let s = tokio_rustls::TlsConnector::from(t.tls.clone())
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake with {}: {e}", t.host))?;
+    let io: Box<dyn Io> = Box::new(s);
     Ok(BufStream::with_capacity(BLOCK, BLOCK, io))
 }
 
@@ -141,6 +137,10 @@ fn signed_head(
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
+    // x-amz-date is the S3 client's own wall clock by definition (SigV4): this test client decides nothing with it,
+    // the server judges the skew. Trusted time (SEAM-06) is a product runtime concern; same reasoning as
+    // nv-stx-testkit's `SystemClock`.
+    #[allow(clippy::disallowed_methods)]
     let date = amz_date(SystemTime::now());
     let p = SigningParams {
         region: &t.region,

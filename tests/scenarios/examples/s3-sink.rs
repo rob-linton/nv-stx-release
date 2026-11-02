@@ -78,7 +78,7 @@ fn main() -> ExitCode {
             size,
             faults: faults(&a)?,
             stats: Arc::new(Stats::default()),
-            tls: Some(tls::server(chain, key)?),
+            tls: tls::server(chain, key)?,
         };
         Ok((listen, Arc::new(s)))
     })();

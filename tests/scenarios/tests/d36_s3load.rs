@@ -58,7 +58,7 @@ fn bed(faults: Faults) -> Bed {
         size: SIZE,
         faults,
         stats: stats.clone(),
-        tls: Some(tls::server(chain, key).unwrap()),
+        tls: tls::server(chain, key).unwrap(),
     });
     let l = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -68,7 +68,7 @@ fn bed(faults: Faults) -> Bed {
     let target = Target {
         addr,
         host: "localhost".into(),
-        tls: Some(tls::client(vec![ca]).unwrap()),
+        tls: tls::client(vec![ca]).unwrap(),
         bucket: "d36".into(),
         region: "us-east-1".into(),
         creds: Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
@@ -210,7 +210,7 @@ fn a_server_the_driver_cannot_verify_is_never_sent_a_request() {
     // DENY: a different CA; the TLS handshake fails, so no request is ever written
     let (other_ca, _, _) = pki();
     let mut t = b.target.clone();
-    t.tls = Some(tls::client(vec![other_ca]).unwrap());
+    t.tls = tls::client(vec![other_ca]).unwrap();
     let r =
         b.rt.block_on(driver::run(t, cfg(Mode::Put, 0, Some(3), 1)))
             .unwrap();

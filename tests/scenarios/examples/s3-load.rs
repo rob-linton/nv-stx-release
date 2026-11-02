@@ -10,7 +10,7 @@
 //! Before and after the run it probes `HEAD /health` (a failed probe exits 3: NO DATA). It writes one JSON line per
 //! window and a summary line, and exits 0 on a clean run, 1 on a product failure (a read-back mismatch), 2 on a usage
 //! error and 3 on NO DATA. Credentials come only from the 0600 file, never from argv or the environment. There is no
-//! way to skip server verification; plain HTTP exists for tests only (`--plain` with `NVSTX_S3LOAD_TEST=1`).
+//! way to skip server verification and no plain-HTTP mode.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
@@ -51,10 +51,6 @@ fn main() -> ExitCode {
         Some("populate") => Mode::Populate,
         _ => return usage("--mode must be put, get or populate"),
     };
-    let plain = a.iter().any(|x| x == "--plain");
-    if plain && std::env::var("NVSTX_S3LOAD_TEST").as_deref() != Ok("1") {
-        return usage("--plain is test-only (NVSTX_S3LOAD_TEST=1)");
-    }
     let parsed = (|| -> Result<(Target, Config, PathBuf), String> {
         let addr = arg(&a, "--connect")
             .ok_or("--connect is required")?
@@ -65,13 +61,10 @@ fn main() -> ExitCode {
             arg(&a, "--creds").ok_or("--creds is required")?,
         ))
         .map_err(|e| e.to_string())?;
-        let tls = if plain {
-            None
-        } else {
-            Some(tls::client(tls::certs_pem(&PathBuf::from(
-                arg(&a, "--ca").ok_or("--ca is required")?,
-            ))?)?)
-        };
+        // server verification is not optional: the CLI has no plain or no-verify path (SEAM-01 INV-WS-53)
+        let tls = tls::client(tls::certs_pem(&PathBuf::from(
+            arg(&a, "--ca").ok_or("--ca is required")?,
+        ))?)?;
         let t = Target {
             addr,
             host,
@@ -144,7 +137,7 @@ fn main() -> ExitCode {
         "concurrency": c.concurrency, "seed": c.seed, "credited_bytes": r.total.credited_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
-        "product_failure": r.product_failure, "verifies_server": t.tls.is_some(),
+        "product_failure": r.product_failure,
     }));
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     if let Err(e) = std::fs::write(&out, &text) {

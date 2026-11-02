@@ -33,7 +33,8 @@ pub struct Sink {
     pub size: u64,
     pub faults: Faults,
     pub stats: Arc<Stats>,
-    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The server TLS config from [`super::tls::server`]; not optional, like the driver's.
+    pub tls: Arc<rustls::ServerConfig>,
 }
 
 /// Serves until the listener fails; each connection on its own task.
@@ -43,15 +44,12 @@ pub async fn serve(l: TcpListener, s: Arc<Sink>) -> std::io::Result<()> {
         let s = s.clone();
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
-            let r = match &s.tls {
-                Some(cfg) => match tokio_rustls::TlsAcceptor::from(cfg.clone())
-                    .accept(tcp)
-                    .await
-                {
-                    Ok(t) => conn(BufStream::with_capacity(1 << 20, 1 << 20, t), &s).await,
-                    Err(_) => Ok(()), // a failed handshake is the client's verdict, not a sink error
-                },
-                None => conn(BufStream::with_capacity(1 << 20, 1 << 20, tcp), &s).await,
+            let r = match tokio_rustls::TlsAcceptor::from(s.tls.clone())
+                .accept(tcp)
+                .await
+            {
+                Ok(t) => conn(BufStream::with_capacity(1 << 20, 1 << 20, t), &s).await,
+                Err(_) => Ok(()), // a failed handshake is the client's verdict, not a sink error
             };
             drop(r);
         });
