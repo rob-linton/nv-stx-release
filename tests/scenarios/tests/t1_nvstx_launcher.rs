@@ -133,11 +133,7 @@ impl Bed {
         std::fs::write(&bin, STUB).unwrap();
         chmod(&bin, "755");
         let creds = root.join("creds");
-        std::fs::write(
-            &creds,
-            "access_key_id=t1test\nsecret_access_key=NOTsecretTEST0042\n",
-        )
-        .unwrap();
+        std::fs::write(&creds, "access_key_id=t1test\nsecret_access_key=fixture\n").unwrap();
         chmod(&creds, "600");
         let b = Bed { root, rem, bin };
         std::fs::write(b.rem.join("nvstx/binary.sha256"), sha256(&b.bin) + "\n").unwrap();
