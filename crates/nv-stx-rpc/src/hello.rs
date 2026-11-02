@@ -1,0 +1,805 @@
+//! HELLO / HELLO_ACK: structural validation and negotiation (SEAM-08 0.2 §3.6).
+//!
+//! [`validate_hello`] checks every §3.6 field of a received body, in field order, and builds the SEAM-02 domain types
+//! through their own constructors (nothing of SEAM-02's rules is re-implemented here). Its result, [`ValidHello`], is
+//! **structurally valid and unauthenticated**: `admission_result`, the `admission_ref` lineage, the
+//! `channel_binding_proof` and the `cap_key_share` are verified by SEAM-13 and SEAM-14 before a session reaches
+//! `Ready`. [`negotiate_hello`] then applies the P3b-0 decisions: highest common major, features under the §5 staged
+//! rollout, and the minimum of each limit. Each side calls it on the other's body, so whichever side finds a required
+//! feature the other lacks sends status 7 (§3.6, §6.1).
+
+use core::num::{NonZeroU32, NonZeroU64};
+
+use nv_stx_types::context::AdmissionRef;
+use nv_stx_types::generation::{
+    AdmissionGeneration, InstanceGeneration, TopologyGeneration, TrustBundleGeneration,
+};
+use nv_stx_types::id::{AdmissionId, InstanceId, NodeId};
+use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
+
+use crate::features::FeatureSet;
+use crate::proto;
+use crate::session::{
+    Limits, NegotiationError, Offer, Versions, agree_limits, negotiate_features, negotiate_major,
+};
+use crate::status::RpcStatus;
+
+/// `admission_result` bound (§3.6; the same field and bound as the SEAM-15 KMS HELLO).
+pub const MAX_ADMISSION_RESULT: usize = 4096;
+/// `service_cert_chain` bound, all certificates together (§3.6).
+pub const MAX_CERT_CHAIN: usize = 8 * 1024;
+/// `cap_key_share` bound (§3.6).
+pub const MAX_CAP_KEY_SHARE: usize = 256;
+/// `nonce` length.
+pub const NONCE_LEN: usize = 32;
+/// `schema_bundle_digest` length (SHA-256).
+pub const DIGEST_LEN: usize = 32;
+/// SEAM-02 §3.3 label length bound (`SiteName`, `RackName`, `ServerName`). The character rule is SEAM-02's.
+pub const MAX_LABEL: usize = 63;
+/// The SEAM-09 `TransportKind` codes this release knows (0x01-0x09). Others are ignored (§5 staged rollout).
+pub const KNOWN_TRANSPORT_KINDS: core::ops::RangeInclusive<u32> = 1..=9;
+
+/// The session transport, which decides whether HELLO carries a certificate chain and a key share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// A Unix-domain session: the chain and the key share are required.
+    Uds,
+    /// A mutual-TLS session: TLS supplies the chain and the exporter the key; both fields are absent.
+    Mtls,
+}
+
+/// Why a HELLO or HELLO_ACK was refused. Every refusal ends the session ([`HelloError::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelloError {
+    /// A protocol version field is above `u16`.
+    VersionOutOfRange,
+    /// `schema_bundle_digest` is not 32 bytes.
+    DigestLength,
+    /// `role` (or the admitted service's role) is not `Lb` or `Storage`.
+    BadRole {
+        /// The code received.
+        code: u32,
+    },
+    /// The admitted service's role differs from the HELLO `role`.
+    AdmissionRoleMismatch,
+    /// A required message field is absent.
+    Missing {
+        /// The field.
+        field: &'static str,
+    },
+    /// A SEAM-02 identifier is not 16 bytes or is all-zero.
+    BadId {
+        /// The field.
+        field: &'static str,
+    },
+    /// A generation is 0.
+    ZeroGeneration {
+        /// The field.
+        field: &'static str,
+    },
+    /// A topology label is empty or longer than 63 bytes.
+    LabelLength {
+        /// The field.
+        field: &'static str,
+    },
+    /// `admission_result` is empty or above 4 096 bytes.
+    AdmissionResultLength,
+    /// A limit is 0.
+    ZeroLimit {
+        /// The field.
+        field: &'static str,
+    },
+    /// `payload_transports` holds code 0.
+    ZeroTransportKind,
+    /// `nonce` is not 32 bytes.
+    NonceLength,
+    /// `channel_binding_proof` is empty.
+    MissingProof,
+    /// On a Unix-domain session the chain is absent, holds an empty certificate or exceeds 8 KiB.
+    CertChain,
+    /// On a mutual-TLS session a chain is present.
+    UnexpectedCertChain,
+    /// On a Unix-domain session the key share is absent or above 256 bytes.
+    KeyShareLength,
+    /// On a mutual-TLS session a key share is present.
+    UnexpectedKeyShare,
+    /// `HELLO_ACK.cap_key_id` is 0.
+    ZeroCapKeyId,
+    /// Version or feature negotiation failed.
+    Negotiation(NegotiationError),
+}
+
+impl HelloError {
+    /// The §6.1 status of the `SESSION_ERROR`.
+    pub fn status(self) -> RpcStatus {
+        match self {
+            HelloError::Negotiation(e) => e.status(),
+            _ => RpcStatus::ProtocolViolation,
+        }
+    }
+
+    /// A stable short name (used by the golden fixtures).
+    pub fn name(self) -> &'static str {
+        match self {
+            HelloError::VersionOutOfRange => "VersionOutOfRange",
+            HelloError::DigestLength => "DigestLength",
+            HelloError::BadRole { .. } => "BadRole",
+            HelloError::AdmissionRoleMismatch => "AdmissionRoleMismatch",
+            HelloError::Missing { .. } => "Missing",
+            HelloError::BadId { .. } => "BadId",
+            HelloError::ZeroGeneration { .. } => "ZeroGeneration",
+            HelloError::LabelLength { .. } => "LabelLength",
+            HelloError::AdmissionResultLength => "AdmissionResultLength",
+            HelloError::ZeroLimit { .. } => "ZeroLimit",
+            HelloError::ZeroTransportKind => "ZeroTransportKind",
+            HelloError::NonceLength => "NonceLength",
+            HelloError::MissingProof => "MissingProof",
+            HelloError::CertChain => "CertChain",
+            HelloError::UnexpectedCertChain => "UnexpectedCertChain",
+            HelloError::KeyShareLength => "KeyShareLength",
+            HelloError::UnexpectedKeyShare => "UnexpectedKeyShare",
+            HelloError::ZeroCapKeyId => "ZeroCapKeyId",
+            HelloError::Negotiation(_) => "Negotiation",
+        }
+    }
+}
+
+/// SEAM-11 topology, informational.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidTopology {
+    /// SEAM-02 `SiteName` (length-checked; syntax applied where it is interpreted).
+    pub site: String,
+    /// SEAM-02 `RackName`.
+    pub rack: String,
+    /// SEAM-02 `ServerName`.
+    pub server: String,
+    /// The generation.
+    pub generation: TopologyGeneration,
+}
+
+/// A structurally valid, **unauthenticated** HELLO body (see the module doc).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidHello {
+    /// Protocol majors and minor.
+    pub versions: Versions,
+    /// SHA-256 of the sender's schema bundle (logged; a mismatch at an equal minor is a build alarm, not a refusal).
+    pub schema_bundle_digest: [u8; DIGEST_LEN],
+    /// Supported features, as sent; read through [`Offer::from_peer`] by [`negotiate_hello`].
+    pub features_supported: FeatureSet,
+    /// Required features, as sent.
+    pub features_required: FeatureSet,
+    /// `Lb` or `Storage`.
+    pub role: ServiceRole,
+    /// The sender's instance.
+    pub instance: InstanceRef,
+    /// The sender's topology.
+    pub topology: ValidTopology,
+    /// SEAM-13 COSE_Sign1 admission decision (unverified here).
+    pub admission_result: Vec<u8>,
+    /// Names the decision in `admission_result` (lineage unverified here).
+    pub admission_ref: AdmissionRef,
+    /// The authorized-namespaces snapshot counter.
+    pub authorized_namespaces_generation: NonZeroU64,
+    /// The sender's limits.
+    pub limits: Limits,
+    /// The `TransportKind` codes this release knows, in the order sent; unknown codes are dropped.
+    pub payload_transports: Vec<u32>,
+    /// The sender's nonce.
+    pub nonce: [u8; NONCE_LEN],
+    /// SEAM-13 §3.14 proof (unverified here).
+    pub channel_binding_proof: Vec<u8>,
+    /// The trust bundle generation the sender verifies peers against.
+    pub trust_bundle_generation: TrustBundleGeneration,
+    /// DER certificates (Unix-domain sessions; empty on mTLS).
+    pub service_cert_chain: Vec<Vec<u8>>,
+    /// Ephemeral public key (Unix-domain sessions; empty on mTLS). Never logged.
+    pub cap_key_share: Vec<u8>,
+}
+
+/// A structurally valid, unauthenticated HELLO_ACK body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidHelloAck {
+    /// The acceptor's HELLO fields.
+    pub hello: ValidHello,
+    /// This session's capability MAC key ID.
+    pub cap_key_id: NonZeroU32,
+}
+
+fn u16_field(v: u32) -> Result<u16, HelloError> {
+    u16::try_from(v).map_err(|_| HelloError::VersionOutOfRange)
+}
+
+fn id16(b: &[u8], field: &'static str) -> Result<[u8; 16], HelloError> {
+    <[u8; 16]>::try_from(b).map_err(|_| HelloError::BadId { field })
+}
+
+fn role(code: u32) -> Result<ServiceRole, HelloError> {
+    match u16::try_from(code).ok().map(ServiceRole::from_code) {
+        Some(Ok(r @ (ServiceRole::Lb | ServiceRole::Storage))) => Ok(r),
+        _ => Err(HelloError::BadRole { code }),
+    }
+}
+
+fn label(s: String, field: &'static str) -> Result<String, HelloError> {
+    if s.is_empty() || s.len() > MAX_LABEL {
+        return Err(HelloError::LabelLength { field });
+    }
+    Ok(s)
+}
+
+fn nonzero_limit(v: u32, field: &'static str) -> Result<u32, HelloError> {
+    if v == 0 {
+        return Err(HelloError::ZeroLimit { field });
+    }
+    Ok(v)
+}
+
+/// Validates a received HELLO body (or the HELLO fields of a HELLO_ACK), in §3.6 field order.
+pub fn validate_hello(h: proto::Hello, transport: Transport) -> Result<ValidHello, HelloError> {
+    let versions = Versions {
+        major_min: u16_field(h.protocol_major_min)?,
+        major_max: u16_field(h.protocol_major_max)?,
+        minor: u16_field(h.protocol_minor)?,
+    };
+    let schema_bundle_digest = <[u8; DIGEST_LEN]>::try_from(h.schema_bundle_digest.as_slice())
+        .map_err(|_| HelloError::DigestLength)?;
+    let features_supported = h
+        .features_supported
+        .map(FeatureSet::from)
+        .unwrap_or_default();
+    let features_required = h
+        .features_required
+        .map(FeatureSet::from)
+        .unwrap_or_default();
+    let role = role(h.role)?;
+
+    let inst = h
+        .instance
+        .ok_or(HelloError::Missing { field: "instance" })?;
+    let instance = InstanceRef {
+        id: InstanceId::from_bytes(id16(&inst.instance_id, "instance.instance_id")?).map_err(
+            |_| HelloError::BadId {
+                field: "instance.instance_id",
+            },
+        )?,
+        generation: InstanceGeneration::new(inst.generation).ok_or(HelloError::ZeroGeneration {
+            field: "instance.generation",
+        })?,
+    };
+
+    let topo = h
+        .topology
+        .ok_or(HelloError::Missing { field: "topology" })?;
+    let topology = ValidTopology {
+        site: label(topo.site, "topology.site")?,
+        rack: label(topo.rack, "topology.rack")?,
+        server: label(topo.server, "topology.server")?,
+        generation: TopologyGeneration::new(topo.topology_generation).ok_or(
+            HelloError::ZeroGeneration {
+                field: "topology.topology_generation",
+            },
+        )?,
+    };
+
+    if h.admission_result.is_empty() || h.admission_result.len() > MAX_ADMISSION_RESULT {
+        return Err(HelloError::AdmissionResultLength);
+    }
+
+    let adm = h.admission_ref.ok_or(HelloError::Missing {
+        field: "admission_ref",
+    })?;
+    let admission = AdmissionId::from_bytes(id16(&adm.admission_id, "admission_ref.admission_id")?)
+        .map_err(|_| HelloError::BadId {
+            field: "admission_ref.admission_id",
+        })?;
+    let generation =
+        AdmissionGeneration::new(adm.generation).ok_or(HelloError::ZeroGeneration {
+            field: "admission_ref.generation",
+        })?;
+    let svc = adm.service.ok_or(HelloError::Missing {
+        field: "admission_ref.service",
+    })?;
+    let node =
+        NodeId::from_bytes(id16(&svc.node_id, "admission_ref.service.node_id")?).map_err(|_| {
+            HelloError::BadId {
+                field: "admission_ref.service.node_id",
+            }
+        })?;
+    let admitted_role = self::role(svc.role)?;
+    // §3.6 `role`: checked against the peer's admitted role; the admission reference names that role.
+    if admitted_role != role {
+        return Err(HelloError::AdmissionRoleMismatch);
+    }
+    let admission_ref = AdmissionRef {
+        admission,
+        generation,
+        service: ServiceInstanceRef {
+            node,
+            role: admitted_role,
+        },
+    };
+
+    let authorized_namespaces_generation = NonZeroU64::new(h.authorized_namespaces_generation)
+        .ok_or(HelloError::ZeroGeneration {
+            field: "authorized_namespaces_generation",
+        })?;
+    let limits = Limits {
+        max_frame_body: nonzero_limit(h.max_frame_body, "max_frame_body")?,
+        max_streams: nonzero_limit(h.max_streams, "max_streams")?,
+        initial_event_credits: nonzero_limit(h.initial_event_credits, "initial_event_credits")?,
+    };
+    if h.payload_transports.contains(&0) {
+        return Err(HelloError::ZeroTransportKind);
+    }
+    // §5 staged rollout: a newer peer may name a transport kind this release does not know; it is ignored.
+    let payload_transports = h
+        .payload_transports
+        .into_iter()
+        .filter(|c| KNOWN_TRANSPORT_KINDS.contains(c))
+        .collect();
+    let nonce =
+        <[u8; NONCE_LEN]>::try_from(h.nonce.as_slice()).map_err(|_| HelloError::NonceLength)?;
+    if h.channel_binding_proof.is_empty() {
+        return Err(HelloError::MissingProof);
+    }
+    let trust_bundle_generation = TrustBundleGeneration::new(h.trust_bundle_generation).ok_or(
+        HelloError::ZeroGeneration {
+            field: "trust_bundle_generation",
+        },
+    )?;
+    match transport {
+        Transport::Uds => {
+            let total = h
+                .service_cert_chain
+                .iter()
+                .fold(0usize, |n, c| n.saturating_add(c.len()));
+            if h.service_cert_chain.is_empty()
+                || h.service_cert_chain.iter().any(Vec::is_empty)
+                || total > MAX_CERT_CHAIN
+            {
+                return Err(HelloError::CertChain);
+            }
+            if h.cap_key_share.is_empty() || h.cap_key_share.len() > MAX_CAP_KEY_SHARE {
+                return Err(HelloError::KeyShareLength);
+            }
+        }
+        Transport::Mtls => {
+            if !h.service_cert_chain.is_empty() {
+                return Err(HelloError::UnexpectedCertChain);
+            }
+            if !h.cap_key_share.is_empty() {
+                return Err(HelloError::UnexpectedKeyShare);
+            }
+        }
+    }
+    Ok(ValidHello {
+        versions,
+        schema_bundle_digest,
+        features_supported,
+        features_required,
+        role,
+        instance,
+        topology,
+        admission_result: h.admission_result,
+        admission_ref,
+        authorized_namespaces_generation,
+        limits,
+        payload_transports,
+        nonce,
+        channel_binding_proof: h.channel_binding_proof,
+        trust_bundle_generation,
+        service_cert_chain: h.service_cert_chain,
+        cap_key_share: h.cap_key_share,
+    })
+}
+
+/// Validates a received HELLO_ACK body.
+pub fn validate_hello_ack(
+    a: proto::HelloAck,
+    transport: Transport,
+) -> Result<ValidHelloAck, HelloError> {
+    let hello = validate_hello(
+        a.hello.ok_or(HelloError::Missing { field: "hello" })?,
+        transport,
+    )?;
+    let cap_key_id = NonZeroU32::new(a.cap_key_id).ok_or(HelloError::ZeroCapKeyId)?;
+    Ok(ValidHelloAck { hello, cap_key_id })
+}
+
+/// What this side offers in its own HELLO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalHello {
+    /// Our protocol majors and minor.
+    pub versions: Versions,
+    /// Our feature offer (strict).
+    pub offer: Offer,
+    /// Our limits.
+    pub limits: Limits,
+}
+
+/// The agreed session parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Negotiated {
+    /// The protocol major in use.
+    pub major: u16,
+    /// The enabled features.
+    pub features: FeatureSet,
+    /// The agreed limits.
+    pub limits: Limits,
+}
+
+/// Negotiates the session from our offer and the peer's validated body (§3.6). Called by the acceptor on the HELLO
+/// and by the initiator on the HELLO_ACK, so either side refuses a required feature the other lacks with status 7.
+pub fn negotiate_hello(ours: &LocalHello, theirs: &ValidHello) -> Result<Negotiated, HelloError> {
+    let major = negotiate_major(ours.versions, theirs.versions).map_err(HelloError::Negotiation)?;
+    let peer = Offer::from_peer(theirs.features_supported, theirs.features_required)
+        .map_err(HelloError::Negotiation)?;
+    let features = negotiate_features(ours.offer, peer).map_err(HelloError::Negotiation)?;
+    Ok(Negotiated {
+        major,
+        features,
+        limits: agree_limits(ours.limits, theirs.limits),
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
+mod tests {
+    use super::*;
+    use crate::features::Feature;
+
+    fn id(b: u8) -> Vec<u8> {
+        vec![b; 16]
+    }
+
+    /// A valid HELLO from a storage instance over Unix-domain IPC.
+    pub(crate) fn sample(transport: Transport) -> proto::Hello {
+        let uds = transport == Transport::Uds;
+        proto::Hello {
+            protocol_major_min: 1,
+            protocol_major_max: 1,
+            protocol_minor: 0,
+            schema_bundle_digest: vec![0xAB; 32],
+            features_supported: Some(
+                FeatureSet::EMPTY
+                    .with(Feature::CORE_V1)
+                    .with(Feature::TRANSPORT_LOCAL_OWNED)
+                    .with(Feature::PERMIT_SHA256)
+                    .into(),
+            ),
+            features_required: Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into()),
+            role: 3,
+            instance: Some(proto::InstanceRef {
+                instance_id: id(0x11),
+                generation: 4,
+            }),
+            topology: Some(proto::Topology {
+                site: "melbourne-dc1".into(),
+                rack: "rack-07".into(),
+                server: "storage-server-012".into(),
+                topology_generation: 9,
+            }),
+            admission_result: vec![0xD2; 300],
+            admission_ref: Some(proto::AdmissionRef {
+                admission_id: id(0x22),
+                generation: 2,
+                service: Some(proto::ServiceInstanceRef {
+                    node_id: id(0x33),
+                    role: 3,
+                }),
+            }),
+            authorized_namespaces_generation: 5,
+            max_frame_body: 65_536,
+            max_streams: 256,
+            initial_event_credits: 16,
+            payload_transports: vec![1, 9],
+            nonce: vec![0x5A; 32],
+            channel_binding_proof: vec![0x77; 96],
+            trust_bundle_generation: 3,
+            service_cert_chain: if uds {
+                vec![vec![0x30; 700], vec![0x30; 600]]
+            } else {
+                vec![]
+            },
+            cap_key_share: if uds { vec![0x04; 65] } else { vec![] },
+        }
+    }
+
+    type Break = (&'static str, fn(&mut proto::Hello), &'static str);
+
+    /// Each structural rule: the field broken, and the reason expected.
+    fn breaks() -> Vec<Break> {
+        // A typed array literal: each tuple, and each closure in it, is a coercion site to `Break`.
+        let table: [Break; 29] = [
+            (
+                "major-above-u16",
+                |h| h.protocol_major_max = 70_000,
+                "VersionOutOfRange",
+            ),
+            (
+                "minor-above-u16",
+                |h| h.protocol_minor = 65_536,
+                "VersionOutOfRange",
+            ),
+            (
+                "digest-31",
+                |h| h.schema_bundle_digest.truncate(31),
+                "DigestLength",
+            ),
+            ("role-agent", |h| h.role = 1, "BadRole"),
+            ("role-unknown", |h| h.role = 99, "BadRole"),
+            ("no-instance", |h| h.instance = None, "Missing"),
+            (
+                "instance-id-15",
+                |h| h.instance.as_mut().unwrap().instance_id.truncate(15),
+                "BadId",
+            ),
+            (
+                "instance-id-zero",
+                |h| h.instance.as_mut().unwrap().instance_id = vec![0; 16],
+                "BadId",
+            ),
+            (
+                "instance-gen-0",
+                |h| h.instance.as_mut().unwrap().generation = 0,
+                "ZeroGeneration",
+            ),
+            ("no-topology", |h| h.topology = None, "Missing"),
+            (
+                "site-empty",
+                |h| h.topology.as_mut().unwrap().site.clear(),
+                "LabelLength",
+            ),
+            (
+                "rack-64",
+                |h| h.topology.as_mut().unwrap().rack = "r".repeat(64),
+                "LabelLength",
+            ),
+            (
+                "topology-gen-0",
+                |h| h.topology.as_mut().unwrap().topology_generation = 0,
+                "ZeroGeneration",
+            ),
+            (
+                "admission-empty",
+                |h| h.admission_result.clear(),
+                "AdmissionResultLength",
+            ),
+            (
+                "admission-4097",
+                |h| h.admission_result = vec![1; 4097],
+                "AdmissionResultLength",
+            ),
+            ("no-admission-ref", |h| h.admission_ref = None, "Missing"),
+            (
+                "admission-id-zero",
+                |h| h.admission_ref.as_mut().unwrap().admission_id = vec![0; 16],
+                "BadId",
+            ),
+            (
+                "admission-gen-0",
+                |h| h.admission_ref.as_mut().unwrap().generation = 0,
+                "ZeroGeneration",
+            ),
+            (
+                "no-admitted-service",
+                |h| h.admission_ref.as_mut().unwrap().service = None,
+                "Missing",
+            ),
+            (
+                "node-id-17",
+                |h| {
+                    h.admission_ref
+                        .as_mut()
+                        .unwrap()
+                        .service
+                        .as_mut()
+                        .unwrap()
+                        .node_id = vec![1; 17]
+                },
+                "BadId",
+            ),
+            (
+                "admitted-role-lb",
+                |h| {
+                    h.admission_ref
+                        .as_mut()
+                        .unwrap()
+                        .service
+                        .as_mut()
+                        .unwrap()
+                        .role = 2
+                },
+                "AdmissionRoleMismatch",
+            ),
+            (
+                "namespaces-gen-0",
+                |h| h.authorized_namespaces_generation = 0,
+                "ZeroGeneration",
+            ),
+            ("max-frame-body-0", |h| h.max_frame_body = 0, "ZeroLimit"),
+            ("max-streams-0", |h| h.max_streams = 0, "ZeroLimit"),
+            (
+                "event-credits-0",
+                |h| h.initial_event_credits = 0,
+                "ZeroLimit",
+            ),
+            (
+                "transport-0",
+                |h| h.payload_transports.push(0),
+                "ZeroTransportKind",
+            ),
+            ("nonce-33", |h| h.nonce.push(0), "NonceLength"),
+            (
+                "no-proof",
+                |h| h.channel_binding_proof.clear(),
+                "MissingProof",
+            ),
+            (
+                "trust-gen-0",
+                |h| h.trust_bundle_generation = 0,
+                "ZeroGeneration",
+            ),
+        ];
+        table.to_vec()
+    }
+
+    #[test]
+    fn every_hello_rule_has_both_halves() {
+        for t in [Transport::Uds, Transport::Mtls] {
+            // The permitted half.
+            let v = validate_hello(sample(t), t).expect("the sample is valid");
+            assert_eq!(v.role, ServiceRole::Storage);
+            assert_eq!(v.instance.generation.get(), 4);
+            assert_eq!(v.payload_transports, vec![1, 9]);
+            // The refused half, one field at a time.
+            for (name, f, want) in breaks() {
+                let mut h = sample(t);
+                f(&mut h);
+                let e = validate_hello(h, t).expect_err(name);
+                assert_eq!(e.name(), want, "{name} over {t:?}");
+                assert_eq!(e.status(), RpcStatus::ProtocolViolation, "{name}");
+            }
+        }
+        // Transport-specific fields.
+        let uds = |f: fn(&mut proto::Hello)| {
+            let mut h = sample(Transport::Uds);
+            f(&mut h);
+            validate_hello(h, Transport::Uds)
+                .map(|_| ())
+                .map_err(HelloError::name)
+        };
+        assert_eq!(uds(|h| h.service_cert_chain.clear()), Err("CertChain"));
+        assert_eq!(uds(|h| h.service_cert_chain.push(vec![])), Err("CertChain"));
+        assert_eq!(uds(|h| h.service_cert_chain = vec![vec![1; 8192]]), Ok(()));
+        assert_eq!(
+            uds(|h| h.service_cert_chain = vec![vec![1; 8192], vec![1]]),
+            Err("CertChain")
+        );
+        assert_eq!(uds(|h| h.cap_key_share.clear()), Err("KeyShareLength"));
+        assert_eq!(uds(|h| h.cap_key_share = vec![4; 256]), Ok(()));
+        assert_eq!(
+            uds(|h| h.cap_key_share = vec![4; 257]),
+            Err("KeyShareLength")
+        );
+        assert_eq!(uds(|h| h.admission_result = vec![1; 4096]), Ok(()));
+        assert_eq!(
+            uds(|h| h.topology.as_mut().unwrap().rack = "r".repeat(63)),
+            Ok(())
+        );
+        let mtls = |f: fn(&mut proto::Hello)| {
+            let mut h = sample(Transport::Mtls);
+            f(&mut h);
+            validate_hello(h, Transport::Mtls)
+                .map(|_| ())
+                .map_err(HelloError::name)
+        };
+        assert_eq!(
+            mtls(|h| h.service_cert_chain = vec![vec![0x30; 10]]),
+            Err("UnexpectedCertChain")
+        );
+        assert_eq!(
+            mtls(|h| h.cap_key_share = vec![4; 65]),
+            Err("UnexpectedKeyShare")
+        );
+        // §5 staged rollout: an unknown transport kind is dropped, never refused.
+        let mut h = sample(Transport::Uds);
+        h.payload_transports = vec![9, 0x42, 1];
+        assert_eq!(
+            validate_hello(h, Transport::Uds)
+                .unwrap()
+                .payload_transports,
+            vec![9, 1]
+        );
+        // Absent feature sets are empty sets, not a refusal.
+        let mut h = sample(Transport::Uds);
+        h.features_supported = None;
+        h.features_required = None;
+        let v = validate_hello(h, Transport::Uds).unwrap();
+        assert!(v.features_supported.is_empty() && v.features_required.is_empty());
+    }
+
+    #[test]
+    fn hello_ack_needs_its_hello_and_a_key_id() {
+        let ack = |cap_key_id, hello| proto::HelloAck { hello, cap_key_id };
+        let v = validate_hello_ack(ack(7, Some(sample(Transport::Uds))), Transport::Uds).unwrap();
+        assert_eq!(v.cap_key_id.get(), 7);
+        assert_eq!(
+            validate_hello_ack(ack(0, Some(sample(Transport::Uds))), Transport::Uds),
+            Err(HelloError::ZeroCapKeyId)
+        );
+        assert_eq!(
+            validate_hello_ack(ack(7, None), Transport::Uds),
+            Err(HelloError::Missing { field: "hello" })
+        );
+        let mut bad = sample(Transport::Uds);
+        bad.nonce.clear();
+        assert_eq!(
+            validate_hello_ack(ack(7, Some(bad)), Transport::Uds),
+            Err(HelloError::NonceLength)
+        );
+    }
+
+    #[test]
+    fn hello_negotiation_end_to_end() {
+        let ours = LocalHello {
+            versions: Versions {
+                major_min: 1,
+                major_max: 2,
+                minor: 3,
+            },
+            offer: Offer::new(
+                FeatureSet::EMPTY
+                    .with(Feature::CORE_V1)
+                    .with(Feature::PERMIT_SHA256)
+                    .with(Feature::RECONCILE_FENCE),
+                FeatureSet::EMPTY.with(Feature::CORE_V1),
+            )
+            .unwrap(),
+            limits: Limits {
+                max_frame_body: 1 << 20,
+                max_streams: 128,
+                initial_event_credits: 32,
+            },
+        };
+        let theirs = validate_hello(sample(Transport::Uds), Transport::Uds).unwrap();
+        let n = negotiate_hello(&ours, &theirs).unwrap();
+        assert_eq!(n.major, 1);
+        assert_eq!(
+            n.features,
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::PERMIT_SHA256)
+        );
+        assert_eq!(
+            n.limits,
+            Limits {
+                max_frame_body: 65_536,
+                max_streams: 128,
+                initial_event_credits: 16
+            }
+        );
+        // A newer peer: an unknown supported bit negotiates without it; an unknown required bit is status 7.
+        let mut h = sample(Transport::Uds);
+        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 17).into());
+        let n = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap();
+        assert_eq!(n.features, FeatureSet::EMPTY.with(Feature::CORE_V1));
+        let mut h = sample(Transport::Uds);
+        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 17).into());
+        h.features_required = Some(FeatureSet::from_bits(1 << 17).into());
+        let e = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap_err();
+        assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
+        // No common major: status 6.
+        let mut h = sample(Transport::Uds);
+        h.protocol_major_min = 3;
+        h.protocol_major_max = 3;
+        let e = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap_err();
+        assert_eq!(e.status(), RpcStatus::VersionUnsupported);
+    }
+}

@@ -108,6 +108,9 @@ def cases():
     add("peer-major-inverted", side(BASE, CORE), side(BASE, CORE, (3, 2, 0)))
     add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(17), b(17), (2, 2, 0)))
     add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 17), b(8)))
+    # nv-stx7's #422 advisory (a): an unknown required bit the peer does not even list as supported is status 7, so the
+    # unknown-required check runs before the required-within-supported check
+    add("peer-requires-unknown-unlisted", side(BASE, CORE), side(BASE, b(17)))
     add("newer-minor-peer", side(BASE, CORE), side(BASE | b(17), CORE, (1, 1, 1)))
     add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(17), b(0, 17), (1, 1, 1)))
     add("our-reserved-required", side(BASE | b(17), b(17)), side(BASE, CORE))

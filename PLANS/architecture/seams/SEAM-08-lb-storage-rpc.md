@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
@@ -167,7 +167,12 @@ crates/nv-stx-rpc/
                     #   SEAM-07, SEAM-09, SEAM-11, SEAM-13, SEAM-14, SEAM-16, SEAM-18, SEAM-21
   src/generated/    # produced by `cargo xtask codegen` from schemas/rpc/v1/*.proto and checked by
                     # `codegen --check` (SEAM-01 §3.17, OD-WS-12); no build.rs; codec choice OD-RPC-01
-  src/lib.rs        # pub const SEAM_VERSION: &str = "0.1";
+                    # 0.2: until a generator is registered, the bodies are hand-written prost derives in
+                    # src/proto.rs and FeatureSet in src/features.rs, each held to its schema by golden fixtures
+                    # from an independent reference ([DESIGN] interim, as nv-stx-extension's nvwk/1 bodies)
+  src/lib.rs        # pub const SEAM_VERSION: &str = "0.2";
+  src/proto.rs      # 0.2: Hello, HelloAck and the carried wire forms (envelope.proto)
+  src/hello.rs      # 0.2: HELLO / HELLO_ACK structural validation and negotiation (§3.6 rules 6-7)
   src/frame.rs      # 24-byte header codec, FrameType, FrameFlags
   src/envelope.rs   # Envelope, RequestIds, EnvelopeScope (RemainingBudget is nv_stx_errors')
   src/ids.rs        # RouteAttemptId, ExecutionRef, PermitNonce, StageNonce, SessionNonce, CreditGrantId (§3.5)
@@ -217,6 +222,14 @@ protobuf body (OD-RPC-01). All integers are big-endian. Over Unix-domain sockets
 
 Flags: `0x0001 END_STREAM` (sender's half closed), `0x0002 INLINE_PAYLOAD` (feature `inline.small-payload`
 only, OD-RPC-04). All other bits reserved.
+
+[PROPOSED] (0.2; nv-stx7's review of #411) Flag scope:
+- `END_STREAM` is defined only on a stream frame on a non-zero stream: `REQUEST`, `RESPONSE`, `EVENT`, `CANCEL`, and
+  `STREAM_CREDIT` when it names a stream. A session frame, or `STREAM_CREDIT` on stream 0, has no stream half to
+  close, so `END_STREAM` there is `PROTOCOL_VIOLATION`.
+- `INLINE_PAYLOAD` is defined only on `REQUEST` and `RESPONSE`, and only when the feature is enabled. Elsewhere it is
+  `PROTOCOL_VIOLATION`.
+- Both are header checks, applied before the stream-class check, so they are refused before any body is read.
 
 ```rust
 // crates/nv-stx-rpc/src/frame.rs
@@ -407,6 +420,39 @@ Rules:
    Rotation opens a new session (new HELLO, new `cap_key_id`) and drains the old one with `GOAWAY`; capabilities
    MACed under the old `cap_key_id` stop verifying when the old session ends (SEAM-14 §3.15 revocation on session
    teardown). Key material is never sent in a frame and never logged.
+6. [PROPOSED] (0.2) **Wire form and structural validation.**
+   - The bodies are `Hello` and `HelloAck` in `schemas/rpc/v1/envelope.proto`. A `HelloAck` is the acceptor's own
+     `Hello` plus `cap_key_id`, which is never 0.
+   - Before negotiating, a receiver checks every field in field order and refuses the session with
+     `PROTOCOL_VIOLATION` on the first failure:
+     - the versions fit `u16`, and the digest is 32 bytes;
+     - `role` is the SEAM-02 `ServiceRole` code 2 (`Lb`) or 3 (`Storage`), and equals the role of
+       `admission_ref.service` (the structural half of "checked against the peer's admitted role");
+     - the identifiers are 16 bytes and not all-zero, and every generation is non-zero, built through the SEAM-02
+       types' own constructors. `authorized_namespaces_generation` is a `u64` snapshot counter (SEAM-02 names no
+       kind for it) and is never 0 either;
+     - each topology label is 1-63 bytes, SEAM-02 §3.3's bound. The label character rule is SEAM-02's and is applied
+       where the label is interpreted;
+     - `admission_result` is 1-4 096 bytes;
+     - `max_frame_body`, `max_streams` and `initial_event_credits` are never 0 (nv-stx7's review of #422, F2);
+     - `payload_transports` holds no code 0. A SEAM-09 `TransportKind` code this release does not know is ignored
+       (§5 staged rollout);
+     - `nonce` is 32 bytes and `channel_binding_proof` is non-empty;
+     - on a Unix-domain session, `service_cert_chain` is non-empty, has no empty certificate and totals at most
+       8 KiB, and `cap_key_share` is 1-256 bytes. On an mTLS session both are absent.
+   - A body that passes is structurally valid and still unauthenticated. The SEAM-13 §3.15 checks 5-6 of
+     `admission_result`, the `admission_ref` lineage, the `channel_binding_proof` and the SEAM-14 §3.15.1 key
+     derivation run before `Ready`.
+7. [PROPOSED] (0.2) **Feature rule and status 7, by side.**
+   - Our own offer is strict.
+   - A peer's supported bit that this release does not know is ignored. The enabled set is the intersection, so such
+     a bit can never be enabled.
+   - A peer's required bit that this release does not know or support is `REQUIRED_FEATURE_UNKNOWN` (§3.4 `required`
+     row; INV-RPC-05).
+   - Whichever side finds that the other's required set is not inside its own supported set sends
+     `SESSION_ERROR(REQUIRED_FEATURE_UNKNOWN)`: the acceptor on the HELLO, the initiator on the HELLO_ACK
+     (nv-stx7's review of #422, F3).
+   - A version mismatch is `VERSION_UNSUPPORTED` from either side in the same way.
 
 ### 3.7 Peer authentication per transport
 
@@ -1252,7 +1298,7 @@ code. S3-facing mapping is SEAM-07.
 | 4 | `CAPABILITY_INVALID` | capability MAC, holder identity or device context, lifetime, scope or revocation check failed (§3.8 checks 2-5) | per `ErrorStatus.retry`: SEAM-14 `AUZ_CAPABILITY_INVALID` is SEAM-20 `refresh` (SEAM-20 §3.6, §3.22), so the issuing kernel (the nv-stx-lb kernel for a `Dispatch`) re-issues once before execution, then the request fails (SEAM-14 §6); `RPC_CAPABILITY_INVALID` is `no`; always audited | SEAM-14 `AUZ_CAPABILITY_INVALID` for §3.8 checks 2-5; `RPC_CAPABILITY_INVALID` only when a message that requires a capability carries none | [ARCH] (MVP §9 L613); retry SEAM-14 [PROPOSED] |
 | 5 | `NAMESPACE_MISMATCH` | scope not authorized for peer or capability | none; audit | `RPC_NAMESPACE_MISMATCH` | [ARCH] (MVP §12 L874) |
 | 6 | `VERSION_UNSUPPORTED` | no common protocol major | none on this peer | `RPC_VERSION_UNSUPPORTED` | [ARCH] (MVP §4 L333) |
-| 7 | `REQUIRED_FEATURE_UNKNOWN` | unknown required bit | none on this peer | `RPC_REQUIRED_FEATURE_UNKNOWN` | [ARCH] (MVP §4 L333) |
+| 7 | `REQUIRED_FEATURE_UNKNOWN` | unknown required bit; sent by whichever side finds the other's required set outside its own supported set (§3.6 rule 7, 0.2) | none on this peer | `RPC_REQUIRED_FEATURE_UNKNOWN` | [ARCH] (MVP §4 L333); side rule [PROPOSED] |
 | 8 | `METHOD_UNSUPPORTED` | unknown method | none | `RPC_METHOD_UNSUPPORTED` | [PROPOSED] |
 | 9 | `DEADLINE_EXCEEDED` | budget spent | reads: reselect if no bytes sent; writes: reconcile | `RPC_DEADLINE_EXCEEDED` | [PROPOSED] |
 | 10 | `CANCELLED` | | none | — (SEAM-20 `ERR_CANCELLED`) | [PROPOSED] |
@@ -1334,6 +1380,7 @@ descriptors or client tokens inside hints [ARCH] (MVP §12 L882, L952); another 
 | Route decision CPU for 8 candidates | target p99 ≤ 50 µs on one BF3 Arm core; measure in M0 | [PROPOSED] |
 | Envelope size for `Dispatch` without large signed-header sets | target ≤ 4 KiB | [PROPOSED] |
 | Load-report traffic | ≤ 512 B x 4 Hz per worker per subscribing LB; at 64 workers about 128 KiB/s per LB | [PROPOSED] |
+| Frame-decoder memory per session (0.2; nv-stx7's review of #411) | One buffer of `24 + max_frame_body` bytes per session: 64 KiB + 24 before HELLO completes, at most 1 MiB + 24 after. The pre-HELLO buffer counts against the listener's pre-authentication connection budget (SEAM-12 `PreAuthGate`, SEAM-21's pre-auth model), so an unauthenticated peer can hold at most that much per accepted connection | [PROPOSED] |
 | Relay pool and window sizes | window size and count per SEAM-09 §3.9 / OD-TR-02; registered relay memory per SEAM-21 §3.12 and SEAM-19 presets (SEAM-09 §8 proposes 128 MiB of relay windows); must fit the role's resource preset and memlock limit (fsp01: about 4 GB memlock, no hugepages) | [PROPOSED]; measure M0 |
 | All numbers here are proposed engineering targets, not achieved benchmarks | | [ARCH] framing (MVP §1 L50) |
 
@@ -1378,9 +1425,9 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 
 | ID | What | Level |
 |---|---|---|
-| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact | golden-fixture |
+| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`, each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
 | CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection | unit (fuzz) |
-| CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session | golden-fixture |
+| CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
 | CT-RPC-05 | Forged local peer (wrong uid, missing or invalid identity proof, wrong role) rejected on the UDS socket | real-card |
 | CT-RPC-06 | Remote session without client certificate, with an unadmitted device, wrong role or early data rejected; resumed full handshakes still work | real-card (smoke) / multi-card |
@@ -1689,3 +1736,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | Cross-seam convergence round 2: C2 `AppendMeterCheckpoint` `producer_kind` is a plain `u8` SEAM-18 code (1 = `LbRelay`) mirroring SEAM-03 §3.16, `producer_id` noted as SEAM-02 TypedId 0x00A0; §3.20 prose and CT-RPC-48 aligned; no OD, method ID or crate edge changed |
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze draft); §12 OD-RPC-03 closed at (b), a pooled nv-stx-lb with namespace-bound contexts, keys, caches and buffers, with MVP §9 L611 "namespace-private load balancer" read as namespace-bound context, an interpretation with the MVP text unchanged (operator decision, 31 October 2026 (D16); SEAM-11 OD-TOP-01 is the same decision); the §9 M0 row and the §14 source-trace row for MVP §19 L1392 now cite the closure. D16 is the only decision routed to this seam; no M0 §11 recommendation applies here; no ID added, renumbered or removed |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the `doca_queue_depth` qualification, the §9 fsp01 heading and the evidence label name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); records from before 1 November 2026 keep 3.0.0058; version unchanged (editorial, no contract change) |
+| 0.2 | 3 November 2026 | WP-D0-16 P3b-1 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b1-hello-bodies.md`; HELD). The P3a frame layer (#411) and the P3b-0 feature registry and negotiation (#422) implemented 0.1 as written. This version fixes the HELLO wire form and four rules. **(1)** `schemas/rpc/v1/envelope.proto` holds `Hello` and `HelloAck` (field numbers 1-21, and `cap_key_id` 2 in `HelloAck`) with the carried SEAM-02, SEAM-09 and SEAM-11 wire forms; `nv-stx-rpc::proto` is its hand-written prost mirror ([DESIGN] interim, §3.2). **(2)** §3.6 rule 6: the structural validation of every HELLO field, including 0 being `PROTOCOL_VIOLATION` for the three limits (nv-stx7's review of #422, F2), unknown `TransportKind` codes being ignored (§5 staged rollout), and the topology labels' 1-63-byte bound with the character rule left to SEAM-02. **(3)** §3.6 rule 7 and §6.1 row 7: the receiver's feature rule (our offer strict, a peer's unknown supported bit ignored, its unknown required bit status 7), and status 7 from whichever side detects it (F3). **(4)** §3.3 flag scope: `END_STREAM` only on stream frames on a non-zero stream, `INLINE_PAYLOAD` only on `REQUEST`/`RESPONSE` (nv-stx7's review of #411, advisories 1-2). **(5)** §8: the per-session decoder buffer, with the pre-HELLO buffer counted in the pre-auth connection budget (advisory 3). §10 CT-RPC-01 and CT-RPC-03 name their fixture directories. Admission and proof verification stay SEAM-13/SEAM-14's (P5). GOAWAY, PING, STREAM_CREDIT and SESSION_ERROR bodies follow in a later minor, with SEAM-20's `ErrorStatus`. No INV, CT, OD, method ID, status number or feature bit changes. `SEAM_VERSION` 0.2 with the catalogue and the `features.toml` and `envelope.proto` headers |

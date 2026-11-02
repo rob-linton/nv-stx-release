@@ -113,7 +113,8 @@ crates = [
   # protobuf bodies of the nvwk/1 worker RPC (SEAM-16 §3.12.1; WP-M0-15 slice 2): nv-stx-plugin-sdk-rt (worker side,
   # also linked by plugins/) and nv-stx-extension (broker side). prost-derive is a proc macro; its own dependencies
   # anyhow, proc-macro2, quote and syn are already classified ([tool]), which constrains only direct first-party edges.
-  # `bytes` is classified above (WP-M0-16 task 1).
+  # `bytes` is classified above (WP-M0-16 task 1). Also the nvrpc/1 bodies in nv-stx-rpc (SEAM-08 0.2, OD-RPC-01 (a);
+  # WP-D0-16 P3b-1).
   "prost", "prost-derive", "itertools", "either",
   # CP-019 TiKV client stack (SEAM-03 OD-MD-02 (a), WP-M0-11 task 1, nv-stx5): the vendored tikv-client 547a216
   # (schemas/workspace/vendored.toml) with default-features = false -> tonic 0.12.3 (features tls, gzip and its

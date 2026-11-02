@@ -2133,6 +2133,10 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-rpc"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+ "prost 0.14.4",
+]
 
 [[package]]
 name = "nv-stx-runtime"
