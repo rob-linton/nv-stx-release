@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# WP-D0-16 P4a: SEAM-02 identity, generation and role types and the SEAM-20 NET_* codes (L2 -> L0, SEAM-01 §3.3).
+[dependencies]
+nv-stx-errors = { workspace = true }
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 

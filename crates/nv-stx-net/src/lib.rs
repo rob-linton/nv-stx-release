@@ -1,8 +1,17 @@
 //! `nv-stx-net`: listener binding, port registry and endpoint resolution (SEAM-12).
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-12-network-topology.md`.
-//! Bodies arrive with the work packages that own this crate.
+//! Bodies arrive with the work packages that own this crate. WP-D0-16 P4a adds the pure modules: the §3.1-§3.2 plane
+//! model ([`plane`]), the §3.3 registry row types ([`registry`]), the pure half of the §3.4 bind procedure ([`bind`])
+//! and the `NET_*` refusals ([`error`]). The generated `LISTENERS` table and the socket-creating `Binder` follow.
 #![forbid(unsafe_code)]
+// Pure modules that judge configuration must not panic on it (SEAM-01 §3.11).
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+pub mod bind;
+pub mod error;
+pub mod plane;
+pub mod registry;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-12-network-topology.md`).
 pub const SEAM_VERSION: &str = "0.4";
