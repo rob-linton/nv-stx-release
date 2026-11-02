@@ -4,6 +4,13 @@
 //! Bodies arrive with the work packages that own this crate.
 #![forbid(unsafe_code)]
 
+// D36 D7: the SEAM-07 §3.6.4 SigningKeyProvider; the lb pipeline (WP-D0-16 P5-3) wires it into CP-021
+#[allow(
+    dead_code,
+    reason = "constructed by the lb pipeline in WP-D0-16 P5-3; unit-tested here"
+)]
+mod signing;
+
 fn main() {}
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or

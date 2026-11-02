@@ -1,0 +1,1104 @@
+//! The nv-stx-lb `SigningKeyProvider` (SEAM-07 §3.6.4; SEAM-14 §3.8, :693; D36 D7): CP-021 asks for the SigV4
+//! `kSigning` of (endpoint, access key, date, region), and this adapter answers from a bounded, namespace-keyed grant
+//! cache or from C2 `LookupCredential` (SEAM-03 §3.16, method 4), building each `SigningKeyGrant` field for field from
+//! the `CredentialAnswer`. The lb never holds a client secret, only date-scoped keys (INV-AUZ-19).
+//!
+//! - **Cache.** At most [`MAX_ENTRIES`] (65 536) entries, LRU, keyed by the endpoint binding with its namespace scope
+//!   plus the access key, date and region (SEAM-14 :683, MVP §6 L440). An entry is served for at most
+//!   [`MAX_STALENESS_NS`] (5 s) on the node's monotonic clock: a revocation or rotation reaches new requests within the
+//!   SEAM-14 §3.18 deadline. A stale entry is never served, even when the fresh lookup fails (fail closed).
+//! - **No negative caching** on the signing path. A lookup error is returned unchanged and never cached;
+//!   pre-authentication budgets (SEAM-21) bound abusive retries. A lookup that finds the credential unknown or revoked
+//!   evicts any entry for the key at once.
+//! - **Generation-checked insert.** A grant never replaces a cached grant of the same credential with a higher
+//!   `CredentialGeneration`, so a stale answer never outlives a newer one.
+//! - **No recency oracle (SEAM-14 §3.8, "No recency oracle during a ring outage", INV-AUZ-41).** A signature failure on
+//!   a cached grant is never answered from the cache: CP-021's mismatch branch calls
+//!   [`LbSigningKeyProvider::refetch_after_mismatch`] (wired by WP-D0-16 P5-3) and answers from the refetch. The
+//!   refetch is single-flight and its outcome is reused for at most [`REFETCH_REUSE_NS`] (1 s), both keyed by the
+//!   full grant-cache key, so a probe on one namespace's endpoint never joins or reuses another namespace's refetch. A
+//!   successful refetch replaces the cached grant (generation-checked); an unknown or revoked answer evicts it. Waiters
+//!   past the request's head budget get `AUZ_DEPENDENCY_UNAVAILABLE`, the same 503 as the uncached path in an outage.
+//!   The seam's two named residuals (first-probe timing, the 1 s reuse window) are not claimed closed.
+//! - **Lock scope.** The cache and flight locks are held only to read or update, never across the C2 lookup, so one
+//!   slow lookup delays no other key. Two concurrent misses for one key on the signing path may both look up; both
+//!   grants are valid.
+//! - **Namespace.** The answer's namespace must equal the endpoint's (INV-S3-03, `AUZ_NAMESPACE_MISMATCH`). The third
+//!   part of INV-S3-03, the serving member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
+//! - **Not here.** `not_after_ms` is wall-clock time; this adapter has only the monotonic clock, so CP-021 checks the
+//!   request time against it under SEAM-06 `TrustedTime`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{ErrorCode, NvStxError, auz};
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
+use nv_stx_s3::sigv4::{
+    AccessKeyId, CredentialRestrictionView, EndpointBindingRef, SigV4Date, SigningKeyError,
+    SigningKeyGrant, SigningKeyProvider, SigningRegion,
+};
+use nv_stx_types::CredentialRef;
+use nv_stx_types::id::{NamespaceId, PrincipalId};
+use zeroize::Zeroizing;
+
+/// SEAM-14 :683: signing-key grant cache entries per lb member.
+pub(crate) const MAX_ENTRIES: usize = 65_536;
+/// SEAM-14 §3.18: an entry is served for at most 5 s without a fresh lookup.
+pub(crate) const MAX_STALENESS_NS: u64 = 5_000_000_000;
+/// SEAM-14 §3.8 "No recency oracle": a refetch's outcome is reused for at most 1 s per grant-cache key.
+pub(crate) const REFETCH_REUSE_NS: u64 = 1_000_000_000;
+/// Bound on the refetch flight table: in-flight and recently completed refetches (one per grant-cache key).
+pub(crate) const MAX_FLIGHTS: usize = MAX_ENTRIES;
+
+/// The C2 `LookupCredential` call (SEAM-03 §3.16, method 4). The lb's META client implements it (WP-D0-16 P5-3).
+pub(crate) trait CredentialLookup: Send + Sync {
+    /// The date- and region-scoped signing key for one access key at one endpoint generation, or the registered
+    /// SEAM-20 error the adapter received (`AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED`, an availability code).
+    ///
+    /// # Errors
+    /// The error the C2 answer carried; the provider returns it unchanged.
+    fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError>;
+}
+
+impl<T: CredentialLookup + ?Sized> CredentialLookup for &T {
+    fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+        (**self).lookup(req)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    endpoint: EndpointBindingRef,
+    akid: Box<str>,
+    date: [u8; 8],
+    region: Box<str>,
+}
+
+struct Entry {
+    k_signing: Zeroizing<[u8; 32]>,
+    credential: CredentialRef,
+    principal: PrincipalId,
+    namespace_id: NamespaceId,
+    restriction: Option<CredentialRestrictionView>,
+    not_after_ms: u64,
+    fetched_at_ns: u64,
+    tick: u64,
+}
+
+impl Entry {
+    fn grant(&self) -> SigningKeyGrant {
+        SigningKeyGrant {
+            k_signing: Zeroizing::new(*self.k_signing),
+            credential: self.credential,
+            principal: self.principal,
+            namespace_id: self.namespace_id,
+            restriction: self.restriction.clone(),
+            not_after_ms: self.not_after_ms,
+        }
+    }
+
+    /// A second owned copy (the key copied into its own `Zeroizing`), for a refetch outcome shared with waiters.
+    fn duplicate(&self) -> Self {
+        Self {
+            k_signing: Zeroizing::new(*self.k_signing),
+            credential: self.credential,
+            principal: self.principal,
+            namespace_id: self.namespace_id,
+            restriction: self.restriction.clone(),
+            not_after_ms: self.not_after_ms,
+            fetched_at_ns: self.fetched_at_ns,
+            tick: 0,
+        }
+    }
+}
+
+/// One refetch for one grant-cache key: running, or finished with an outcome reusable for 1 s.
+enum Flight {
+    Running,
+    Done {
+        at_ns: u64,
+        outcome: Result<Entry, ErrorCode>,
+    },
+}
+
+/// The SEAM-20 codes after which a refetch or lookup evicts the cached grant at once (SEAM-14 §3.8).
+fn evicts(code: ErrorCode) -> bool {
+    code == auz::AUZ_CREDENTIAL_UNKNOWN || code == auz::AUZ_CREDENTIAL_REVOKED
+}
+
+#[derive(Default)]
+struct GrantCache {
+    entries: HashMap<Key, Entry>,
+    /// LRU order: tick -> key.
+    order: BTreeMap<u64, Key>,
+    next_tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl GrantCache {
+    fn touch(&mut self, key: &Key) {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        if let Some(e) = self.entries.get_mut(key) {
+            self.order.remove(&e.tick);
+            e.tick = tick;
+            self.order.insert(tick, key.clone());
+        }
+    }
+
+    fn insert(&mut self, key: Key, mut entry: Entry) {
+        // SEAM-14 INV-AUZ-30: a stale answer never replaces a newer grant of the same credential (generation-checked)
+        let newer_cached = self.entries.get(&key).is_some_and(|old| {
+            old.credential.id == entry.credential.id
+                && old.credential.generation > entry.credential.generation
+        });
+        if newer_cached {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.order.remove(&old.tick);
+        }
+        while self.entries.len() >= MAX_ENTRIES {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        entry.tick = tick;
+        self.order.insert(tick, key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn evict(&mut self, key: &Key) {
+        if let Some(old) = self.entries.remove(key) {
+            self.order.remove(&old.tick);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+/// The lb's `SigningKeyProvider`: a namespace-keyed grant cache over C2 `LookupCredential`.
+pub(crate) struct LbSigningKeyProvider<L, C> {
+    lookup: L,
+    clock: C,
+    cache: Mutex<GrantCache>,
+    flights: Mutex<HashMap<Key, Flight>>,
+    flight_done: Condvar,
+}
+
+/// Clears a `Running` flight that ends without an outcome (an unwinding lookup), so its key is never wedged.
+struct FlightGuard<'a> {
+    flights: &'a Mutex<HashMap<Key, Flight>>,
+    done: &'a Condvar,
+    key: Option<Key>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut f = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(f.get(&key), Some(Flight::Running)) {
+                f.remove(&key);
+            }
+            drop(f);
+            self.done.notify_all();
+        }
+    }
+}
+
+impl<L, C> core::fmt::Debug for LbSigningKeyProvider<L, C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-42: no key material in diagnostics; sizes and counters only
+        let (len, hits, misses, evictions) = self
+            .cache
+            .lock()
+            .map(|c| (c.entries.len(), c.hits, c.misses, c.evictions))
+            .unwrap_or_default();
+        f.debug_struct("LbSigningKeyProvider")
+            .field("entries", &len)
+            .field("hits", &hits)
+            .field("misses", &misses)
+            .field("evictions", &evictions)
+            .finish_non_exhaustive()
+    }
+}
+
+fn refuse(code: ErrorCode) -> SigningKeyError {
+    SigningKeyError(NvStxError::builder(code).build())
+}
+
+impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
+    /// A provider with an empty cache.
+    pub(crate) fn new(lookup: L, clock: C) -> Self {
+        Self {
+            lookup,
+            clock,
+            cache: Mutex::new(GrantCache::default()),
+            flights: Mutex::new(HashMap::new()),
+            flight_done: Condvar::new(),
+        }
+    }
+
+    /// (entries, hits, misses, evictions), for the lb's telemetry (no labels; SEAM-18 rows are P5-3's).
+    pub(crate) fn counters(&self) -> (usize, u64, u64, u64) {
+        self.cache
+            .lock()
+            .map(|c| (c.entries.len(), c.hits, c.misses, c.evictions))
+            .unwrap_or_default()
+    }
+
+    fn cached(&self, key: &Key, now_ns: u64) -> Option<SigningKeyGrant> {
+        let mut c = match self.cache.lock() {
+            Ok(c) => c,
+            Err(poisoned) => {
+                // a poisoned map is never served: drop it, start empty, and look up afresh
+                let mut c = poisoned.into_inner();
+                c.clear();
+                self.cache.clear_poison();
+                return None;
+            }
+        };
+        let fresh = c
+            .entries
+            .get(key)
+            // SEAM-14 INV-AUZ-30: a revocation reaches new requests within 5 s; a stale entry is never served
+            .filter(|e| now_ns.saturating_sub(e.fetched_at_ns) <= MAX_STALENESS_NS)
+            .map(Entry::grant);
+        if fresh.is_some() {
+            c.hits = c.hits.saturating_add(1);
+            c.touch(key);
+        } else {
+            c.misses = c.misses.saturating_add(1);
+        }
+        fresh
+    }
+
+    fn with_cache<R>(&self, f: impl FnOnce(&mut GrantCache) -> R) -> R {
+        let mut c = match self.cache.lock() {
+            Ok(c) => c,
+            Err(poisoned) => {
+                let mut c = poisoned.into_inner();
+                c.clear();
+                self.cache.clear_poison();
+                c
+            }
+        };
+        f(&mut c)
+    }
+
+    /// One C2 read and its checks, then the cache update: a valid grant is stored (generation-checked), and an
+    /// unknown or revoked credential evicts the key at once. Never called with a lock held.
+    fn fetch(
+        &self,
+        endpoint: &EndpointBindingRef,
+        key: &Key,
+        asked_at_ns: u64,
+    ) -> Result<Entry, NvStxError> {
+        let req = LookupCredential {
+            endpoint: endpoint.binding.endpoint,
+            endpoint_generation: endpoint.binding.generation,
+            access_key_id: key.akid.as_bytes().to_vec(),
+            date: key.date,
+            region: key.region.to_string(),
+        };
+        let answer = match self.lookup.lookup(&req) {
+            Ok(a) => a,
+            Err(e) => {
+                if evicts(e.code()) {
+                    // SEAM-14 INV-AUZ-30: an unknown or revoked credential is evicted at once (§3.8), never served again
+                    self.with_cache(|c| c.evict(key));
+                }
+                return Err(e);
+            }
+        };
+        let fail = |code| NvStxError::builder(code).build();
+        // SEAM-03 INV-MD-34: an answer outside its fixed shape is a failed read, and the request fails closed
+        answer
+            .check_shape()
+            .map_err(|_| fail(auz::AUZ_PROVIDER_UNAVAILABLE))?;
+        // SEAM-07 INV-S3-03: the credential's namespace must be the endpoint's
+        if answer.namespace_id != endpoint.scope.namespace {
+            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+        }
+        let restriction = match &answer.restriction {
+            None => None,
+            Some((buckets, actions)) => Some(
+                CredentialRestrictionView::new(
+                    buckets.clone(),
+                    actions.iter().map(|a| a.as_str().into()).collect(),
+                )
+                .ok_or_else(|| fail(auz::AUZ_PROVIDER_UNAVAILABLE))?,
+            ),
+        };
+        let entry = Entry {
+            // SEAM-14 INV-AUZ-19: only the date-scoped key is held, zeroized on drop
+            k_signing: Zeroizing::new(*answer.k_signing.expose()),
+            credential: answer.credential,
+            principal: answer.principal,
+            namespace_id: answer.namespace_id,
+            restriction,
+            not_after_ms: answer.not_after_ms,
+            fetched_at_ns: asked_at_ns,
+            tick: 0,
+        };
+        let stored = entry.duplicate();
+        self.with_cache(|c| c.insert(key.clone(), stored));
+        Ok(entry)
+    }
+
+    /// SEAM-14 §3.8 "No recency oracle during a ring outage": CP-021's answer to a signature mismatch on a cached
+    /// grant. The grant is refetched over C2 and the request is answered from the refetch, never from the cache.
+    ///
+    /// - Single-flight per full grant-cache key: concurrent callers join one lookup.
+    /// - A finished refetch's outcome (grant or error) is reused for at most [`REFETCH_REUSE_NS`] for the same key.
+    /// - A caller still waiting when `budget` (what is left of the request's head deadline) runs out gets
+    ///   `AUZ_DEPENDENCY_UNAVAILABLE`, the uncached path's 503 in an outage.
+    /// - The flight table is bounded ([`MAX_FLIGHTS`]); when it is full of live refetches the call fails closed with
+    ///   the same 503.
+    ///
+    /// # Errors
+    /// The refetch's own error (`AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED`, an availability code, the shape and
+    /// namespace refusals), or `AUZ_DEPENDENCY_UNAVAILABLE` as above.
+    pub(crate) fn refetch_after_mismatch(
+        &self,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+        budget: Duration,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        let key = key_of(endpoint, akid, date, region);
+        let deadline = Instant::now().checked_add(budget);
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let now_ns = self.clock.boottime_ns();
+            match flights.get(&key) {
+                Some(Flight::Done { at_ns, outcome })
+                    if now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS =>
+                {
+                    return match outcome {
+                        Ok(entry) => Ok(entry.grant()),
+                        Err(code) => Err(refuse(*code)),
+                    };
+                }
+                Some(Flight::Running) => {
+                    let left = deadline
+                        .map(|d| d.saturating_duration_since(Instant::now()))
+                        .unwrap_or(Duration::ZERO);
+                    if left.is_zero() {
+                        return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                    }
+                    flights = self
+                        .flight_done
+                        .wait_timeout(flights, left)
+                        .map(|(g, _)| g)
+                        .unwrap_or_else(|p| p.into_inner().0);
+                }
+                _ => {
+                    flights.retain(|_, f| match f {
+                        Flight::Running => true,
+                        Flight::Done { at_ns, .. } => {
+                            now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS
+                        }
+                    });
+                    if flights.len() >= MAX_FLIGHTS && !flights.contains_key(&key) {
+                        // fail closed: a full table never evicts a live refetch or skips the refetch rule
+                        return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                    }
+                    flights.insert(key.clone(), Flight::Running);
+                    break;
+                }
+            }
+        }
+        drop(flights);
+        let mut guard = FlightGuard {
+            flights: &self.flights,
+            done: &self.flight_done,
+            key: Some(key.clone()),
+        };
+        // the flight lock is released: the C2 lookup never runs under it
+        let asked_at_ns = self.clock.boottime_ns();
+        let result = self.fetch(endpoint, &key, asked_at_ns);
+        let shared = match &result {
+            Ok(entry) => Ok(entry.duplicate()),
+            Err(e) => Err(e.code()),
+        };
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        flights.insert(
+            key,
+            Flight::Done {
+                at_ns: self.clock.boottime_ns(),
+                outcome: shared,
+            },
+        );
+        drop(flights);
+        guard.key = None;
+        self.flight_done.notify_all();
+        match result {
+            Ok(entry) => Ok(entry.grant()),
+            Err(e) => Err(SigningKeyError(e)),
+        }
+    }
+}
+
+fn key_of(
+    endpoint: &EndpointBindingRef,
+    akid: &AccessKeyId,
+    date: SigV4Date,
+    region: &SigningRegion,
+) -> Key {
+    Key {
+        endpoint: *endpoint,
+        akid: akid.as_str().into(),
+        date: *date.as_bytes(),
+        region: region.as_str().into(),
+    }
+}
+
+impl<L: CredentialLookup, C: MonotonicClock> SigningKeyProvider for LbSigningKeyProvider<L, C> {
+    fn signing_key(
+        &self,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        let key = key_of(endpoint, akid, date, region);
+        // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, so a slow lookup cannot stretch the 5 s window
+        let asked_at_ns = self.clock.boottime_ns();
+        if let Some(grant) = self.cached(&key, asked_at_ns) {
+            return Ok(grant);
+        }
+        // the lock is released here: the C2 lookup never runs under it
+        self.fetch(endpoint, &key, asked_at_ns)
+            .map(|entry| entry.grant())
+            .map_err(SigningKeyError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use nv_stx_metadata::lb_adapter::SigningKey;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::context::EndpointBinding;
+    use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
+    use nv_stx_types::id::{BucketId, TypedId};
+
+    use super::*;
+
+    fn tid<K: nv_stx_types::id::IdKind>(n: u8) -> TypedId<K> {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        TypedId::from_bytes(b).unwrap()
+    }
+
+    fn endpoint(ns: u8) -> EndpointBindingRef {
+        EndpointBindingRef {
+            binding: EndpointBinding {
+                endpoint: tid::<_>(ns.wrapping_add(100)),
+                generation: EndpointGeneration::new(1).unwrap(),
+            },
+            scope: NamespaceScope {
+                tenant: tid::<_>(1),
+                namespace: tid::<_>(ns),
+            },
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Ok {
+            ns: u8,
+            restricted: bool,
+            oversize: bool,
+        },
+        Unknown,
+        Revoked,
+        Down,
+        Panic,
+    }
+
+    struct Double {
+        reply: Mutex<Reply>,
+        calls: AtomicUsize,
+        gate: Option<Arc<Barrier>>,
+        generation: AtomicU64,
+    }
+
+    impl Double {
+        fn new(reply: Reply) -> Self {
+            Self {
+                reply: Mutex::new(reply),
+                calls: AtomicUsize::new(0),
+                gate: None,
+                generation: AtomicU64::new(4),
+            }
+        }
+        fn gated(reply: Reply, gate: Arc<Barrier>) -> Self {
+            Self {
+                gate: Some(gate),
+                ..Self::new(reply)
+            }
+        }
+        fn set(&self, r: Reply) {
+            *self.reply.lock().unwrap() = r;
+        }
+    }
+
+    impl CredentialLookup for Double {
+        fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let (true, Some(g)) = (req.access_key_id == b"SLOW", &self.gate) {
+                g.wait();
+                g.wait();
+            }
+            let reply = *self.reply.lock().unwrap();
+            match reply {
+                Reply::Unknown => Err(NvStxError::builder(auz::AUZ_CREDENTIAL_UNKNOWN).build()),
+                Reply::Revoked => Err(NvStxError::builder(auz::AUZ_CREDENTIAL_REVOKED).build()),
+                Reply::Down => Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build()),
+                Reply::Panic => panic!("lookup double panics"),
+                Reply::Ok {
+                    ns,
+                    restricted,
+                    oversize,
+                } => Ok(CredentialAnswer {
+                    k_signing: SigningKey::new([0xA5; 32]),
+                    credential: CredentialRef {
+                        id: tid::<_>(9),
+                        generation: CredentialGeneration::new(
+                            self.generation.load(Ordering::SeqCst),
+                        )
+                        .unwrap(),
+                    },
+                    principal: tid::<_>(7),
+                    namespace_id: tid::<_>(ns),
+                    restriction: restricted.then(|| {
+                        let n = if oversize { 65 } else { 2 };
+                        (
+                            (1..=n).map(tid::<_>).collect::<Vec<BucketId>>(),
+                            vec!["s3:GetObject".to_owned()],
+                        )
+                    }),
+                    not_after_ms: 1_900_000_000_000,
+                }),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Clock(AtomicU64);
+    impl Clock {
+        fn advance(&self, ns: u64) {
+            self.0.fetch_add(ns, Ordering::SeqCst);
+        }
+    }
+    impl MonotonicClock for &Clock {
+        fn boottime_ns(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn ask<L: CredentialLookup, C: MonotonicClock>(
+        p: &LbSigningKeyProvider<L, C>,
+        ep: &EndpointBindingRef,
+        akid: &str,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        p.signing_key(
+            ep,
+            &AccessKeyId::new(akid.as_bytes()).unwrap(),
+            SigV4Date::new(*b"20261103").unwrap(),
+            &SigningRegion::new(b"us-east-1").unwrap(),
+        )
+    }
+
+    const OK2: Reply = Reply::Ok {
+        ns: 2,
+        restricted: false,
+        oversize: false,
+    };
+
+    fn refetch<L: CredentialLookup, C: MonotonicClock>(
+        p: &LbSigningKeyProvider<L, C>,
+        ep: &EndpointBindingRef,
+        akid: &str,
+        budget: Duration,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        p.refetch_after_mismatch(
+            ep,
+            &AccessKeyId::new(akid.as_bytes()).unwrap(),
+            SigV4Date::new(*b"20261103").unwrap(),
+            &SigningRegion::new(b"us-east-1").unwrap(),
+            budget,
+        )
+    }
+
+    const BUDGET: Duration = Duration::from_secs(2);
+
+    fn code(r: Result<SigningKeyGrant, SigningKeyError>) -> ErrorCode {
+        match r {
+            Ok(_) => panic!("granted where a refusal was expected"),
+            Err(e) => e.0.code(),
+        }
+    }
+
+    /// PRESERVE: the grant equals the answer field for field; a second call within 5 s makes no lookup.
+    #[test]
+    fn the_grant_is_the_answer_field_for_field_and_cached() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: true,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let g = ask(&p, &endpoint(2), "NXAKID").unwrap();
+        assert_eq!(*g.k_signing, [0xA5; 32]);
+        assert_eq!(g.credential.generation.get(), 4);
+        assert_eq!(g.principal, tid::<_>(7));
+        assert_eq!(g.namespace_id, tid::<_>(2));
+        assert_eq!(g.not_after_ms, 1_900_000_000_000);
+        let r = g.restriction.unwrap();
+        assert_eq!(r.buckets().len(), 2);
+        assert_eq!(&*r.actions()[0], "s3:GetObject");
+        clock.advance(MAX_STALENESS_NS);
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            1,
+            "served from the cache within 5 s"
+        );
+    }
+
+    /// DENY: an answer for another namespace is refused and not cached (INV-S3-03).
+    #[test]
+    fn a_namespace_mismatch_is_refused_and_not_cached() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 3,
+            restricted: false,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_NAMESPACE_MISMATCH
+        );
+        assert_eq!(p.counters().0, 0);
+        // paired positive: the endpoint of the answer's namespace gets its grant
+        assert!(ask(&p, &endpoint(3), "NXAKID").is_ok());
+    }
+
+    /// DENY: an answer outside its shape (65 buckets) fails closed.
+    #[test]
+    fn an_answer_outside_its_shape_fails_closed() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: true,
+            oversize: true,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_PROVIDER_UNAVAILABLE
+        );
+        assert_eq!(p.counters().0, 0);
+    }
+
+    /// DENY: a lookup error passes through unchanged and is never cached.
+    #[test]
+    fn errors_pass_through_and_are_not_cached() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Unknown);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_CREDENTIAL_UNKNOWN
+        );
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_CREDENTIAL_UNKNOWN
+        );
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            2,
+            "an error is looked up again, never cached"
+        );
+        d.set(Reply::Ok {
+            ns: 2,
+            restricted: false,
+            oversize: false,
+        });
+        assert!(
+            ask(&p, &endpoint(2), "NXAKID").is_ok(),
+            "a new credential is visible at once"
+        );
+    }
+
+    /// Staleness: after 5 s the entry is looked up again, and a failed refresh is never answered from the stale entry.
+    #[test]
+    fn a_stale_entry_is_never_served() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: false,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
+        clock.advance(MAX_STALENESS_NS + 1);
+        d.set(Reply::Unknown);
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_CREDENTIAL_UNKNOWN
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// The 5 s window runs from before the C2 read: a 3 s lookup leaves the entry 2 s of life, not 5.
+    #[test]
+    fn a_slow_lookup_does_not_stretch_the_window() {
+        struct Slow<'a> {
+            clock: &'a Clock,
+            inner: Double,
+        }
+        impl CredentialLookup for Slow<'_> {
+            fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+                self.clock.advance(3_000_000_000);
+                self.inner.lookup(req)
+            }
+        }
+        let clock = Clock::default();
+        let slow = Slow {
+            clock: &clock,
+            inner: Double::new(Reply::Ok {
+                ns: 2,
+                restricted: false,
+                oversize: false,
+            }),
+        };
+        let p = LbSigningKeyProvider::new(&slow, &clock);
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok()); // read began at 0, returned at 3 s
+        clock.advance(2_000_000_000 + 1); // 5 s + 1 ns after the read began
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
+        assert_eq!(
+            slow.inner.calls.load(Ordering::SeqCst),
+            2,
+            "an entry older than 5 s from its read is looked up again"
+        );
+    }
+
+    /// Isolation: the same access key, date and region on two namespaces never share an entry.
+    #[test]
+    fn namespaces_never_share_an_entry() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: false,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            ask(&p, &endpoint(2), "NXAKID").unwrap().namespace_id,
+            tid::<_>(2)
+        );
+        d.set(Reply::Ok {
+            ns: 3,
+            restricted: false,
+            oversize: false,
+        });
+        assert_eq!(
+            ask(&p, &endpoint(3), "NXAKID").unwrap().namespace_id,
+            tid::<_>(3)
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2, "no cross-namespace hit");
+        assert_eq!(p.counters().0, 2);
+    }
+
+    /// The bound: at most 65 536 entries, the least recently used evicted.
+    #[test]
+    fn the_cache_is_bounded_lru() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: false,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        for i in 0..=MAX_ENTRIES {
+            assert!(ask(&p, &endpoint(2), &format!("K{i}")).is_ok());
+        }
+        let (len, _, _, evictions) = p.counters();
+        assert_eq!((len, evictions), (MAX_ENTRIES, 1));
+        let before = d.calls.load(Ordering::SeqCst);
+        assert!(ask(&p, &endpoint(2), "K0").is_ok());
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            before + 1,
+            "the oldest entry was evicted"
+        );
+    }
+
+    /// The lock is never held across a lookup: a slow lookup for one key does not block another key's cached grant.
+    #[test]
+    fn the_lock_is_free_during_a_lookup() {
+        let clock = Clock::default();
+        let gate = Arc::new(Barrier::new(2));
+        let d = Double::gated(OK2, gate.clone());
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "FAST").is_ok());
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| ask(&p, &endpoint(2), "SLOW").is_ok());
+            gate.wait(); // the slow lookup is in progress
+            assert!(
+                ask(&p, &endpoint(2), "FAST").is_ok(),
+                "a cached key is served meanwhile"
+            );
+            gate.wait(); // let the slow lookup finish
+            assert!(slow.join().unwrap());
+        });
+    }
+
+    // ---- SEAM-14 §3.8 "No recency oracle during a ring outage" (nv-stx8's review of #489) ----
+
+    /// PRESERVE: a refetch answers from C2, replaces the cached grant at once (a rotation is visible before 5 s), and
+    /// the signing path then serves the new grant from the cache.
+    #[test]
+    fn a_refetch_replaces_the_cached_grant() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            ask(&p, &endpoint(2), "AK")
+                .unwrap()
+                .credential
+                .generation
+                .get(),
+            4
+        );
+        d.generation.store(5, Ordering::SeqCst);
+        let g = refetch(&p, &endpoint(2), "AK", BUDGET).unwrap();
+        assert_eq!(
+            g.credential.generation.get(),
+            5,
+            "answered from the refetch, never the cache"
+        );
+        assert_eq!(
+            ask(&p, &endpoint(2), "AK")
+                .unwrap()
+                .credential
+                .generation
+                .get(),
+            5
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// DENY: a refetch that finds the credential unknown or revoked evicts the entry at once; the signing path looks
+    /// up again instead of serving the cached grant.
+    #[test]
+    fn an_unknown_or_revoked_refetch_evicts_at_once() {
+        for (reply, want) in [
+            (Reply::Unknown, auz::AUZ_CREDENTIAL_UNKNOWN),
+            (Reply::Revoked, auz::AUZ_CREDENTIAL_REVOKED),
+        ] {
+            let clock = Clock::default();
+            let d = Double::new(OK2);
+            let p = LbSigningKeyProvider::new(&d, &clock);
+            assert!(ask(&p, &endpoint(2), "AK").is_ok());
+            d.set(reply);
+            assert_eq!(code(refetch(&p, &endpoint(2), "AK", BUDGET)), want);
+            assert_eq!(p.counters().0, 0, "evicted");
+            assert_eq!(code(ask(&p, &endpoint(2), "AK")), want);
+            assert_eq!(
+                d.calls.load(Ordering::SeqCst),
+                3,
+                "the signing path looked up again"
+            );
+        }
+    }
+
+    /// PRESERVE: an outage refetch returns the uncached path's 503 and evicts nothing, so a validly signed request on
+    /// the cached grant is still served within the 5 s deadline.
+    #[test]
+    fn an_outage_refetch_keeps_the_valid_path() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "AK").is_ok());
+        d.set(Reply::Down);
+        assert_eq!(
+            code(refetch(&p, &endpoint(2), "AK", BUDGET)),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        );
+        assert!(
+            ask(&p, &endpoint(2), "AK").is_ok(),
+            "the valid path is still served"
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A refetch's outcome is reused for at most 1 s per grant-cache key, grant or error; after 1 s + 1 ns it is
+    /// fetched again.
+    #[test]
+    fn a_refetch_outcome_is_reused_for_one_second() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Down);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(refetch(&p, &endpoint(2), "AK", BUDGET).is_err());
+        clock.advance(REFETCH_REUSE_NS);
+        d.set(OK2);
+        assert_eq!(
+            code(refetch(&p, &endpoint(2), "AK", BUDGET)),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            "the outcome of the last second is reused"
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        clock.advance(1);
+        assert!(refetch(&p, &endpoint(2), "AK", BUDGET).is_ok());
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// DENY: the reuse is keyed by the full grant-cache key, so a probe on another namespace's endpoint never reuses
+    /// this namespace's refetch.
+    #[test]
+    fn refetch_reuse_is_keyed_by_namespace() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(
+            refetch(&p, &endpoint(2), "AK", BUDGET)
+                .unwrap()
+                .namespace_id,
+            tid::<_>(2)
+        );
+        d.set(Reply::Ok {
+            ns: 3,
+            restricted: false,
+            oversize: false,
+        });
+        assert_eq!(
+            refetch(&p, &endpoint(3), "AK", BUDGET)
+                .unwrap()
+                .namespace_id,
+            tid::<_>(3)
+        );
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            2,
+            "no cross-namespace reuse"
+        );
+    }
+
+    /// Concurrent refetches for one key make one lookup and share its outcome (single-flight).
+    #[test]
+    fn concurrent_refetches_are_single_flight() {
+        let clock = Clock::default();
+        let gate = Arc::new(Barrier::new(2));
+        let d = Double::gated(OK2, gate.clone());
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| refetch(&p, &endpoint(2), "SLOW", BUDGET).is_ok());
+            gate.wait(); // the first refetch is inside its lookup
+            let second = s.spawn(|| refetch(&p, &endpoint(2), "SLOW", BUDGET).is_ok());
+            std::thread::sleep(Duration::from_millis(50)); // let the second join the flight
+            gate.wait(); // release the lookup
+            assert!(first.join().unwrap());
+            assert!(second.join().unwrap());
+        });
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1, "one lookup for both");
+    }
+
+    /// DENY: a waiter whose head budget runs out gets `AUZ_DEPENDENCY_UNAVAILABLE`, never the cached grant.
+    #[test]
+    fn a_waiter_past_its_budget_gets_the_outage_503() {
+        let clock = Clock::default();
+        let gate = Arc::new(Barrier::new(2));
+        let d = Double::gated(OK2, gate.clone());
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| refetch(&p, &endpoint(2), "SLOW", BUDGET).is_ok());
+            gate.wait();
+            assert_eq!(
+                code(refetch(&p, &endpoint(2), "SLOW", Duration::from_millis(20))),
+                auz::AUZ_DEPENDENCY_UNAVAILABLE
+            );
+            gate.wait();
+            assert!(first.join().unwrap());
+        });
+    }
+
+    /// DENY: an older generation never replaces a newer cached grant of the same credential.
+    #[test]
+    fn an_older_generation_never_replaces_a_newer_grant() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        d.generation.store(5, Ordering::SeqCst);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "AK").is_ok());
+        d.generation.store(4, Ordering::SeqCst);
+        assert!(refetch(&p, &endpoint(2), "AK", BUDGET).is_ok());
+        assert_eq!(
+            ask(&p, &endpoint(2), "AK")
+                .unwrap()
+                .credential
+                .generation
+                .get(),
+            5,
+            "the cache kept the newer grant"
+        );
+    }
+
+    /// A refetch whose lookup panics leaves no running flight behind: the next refetch for the key proceeds.
+    #[test]
+    fn a_panicking_refetch_does_not_wedge_the_key() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Panic);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            refetch(&p, &endpoint(2), "AK", BUDGET)
+        }));
+        assert!(r.is_err());
+        d.set(OK2);
+        let started = Instant::now();
+        assert!(refetch(&p, &endpoint(2), "AK", BUDGET).is_ok());
+        assert!(started.elapsed() < BUDGET, "did not wait on a dead flight");
+    }
+
+    /// INV-AUZ-42: diagnostics never show key material.
+    #[test]
+    fn debug_shows_no_key() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: false,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
+        let shown = format!("{p:?}");
+        assert!(
+            !shown.contains("165") && !shown.to_lowercase().contains("a5"),
+            "{shown}"
+        );
+        assert!(shown.contains("entries: 1"), "{shown}");
+    }
+}

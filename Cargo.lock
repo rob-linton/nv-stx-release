@@ -2423,6 +2423,7 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
