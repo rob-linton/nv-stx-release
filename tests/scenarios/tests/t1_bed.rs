@@ -1,0 +1,482 @@
+//! The T1 bed procedure (`tests/benchmarks/d36-raw-s3/t1/bed/`): the A2.4 schedule and cut order, the fail-closed
+//! bed preconditions, §6 background rows from two hosts, the address redaction, the SSH transport's options, and the
+//! outbox the procedure writes, read by the real `t1_analyse.py`. Each oracle is independent of the code under test:
+//! the pre-registration's own numbers, hand-computed fixtures, or the analysis that consumes the output.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bed() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/d36-raw-s3/t1/bed")
+}
+
+/// Runs a python snippet with the bed module importable and returns its stdout as JSON.
+fn py(code: &str) -> Value {
+    let out = Command::new("python3")
+        .args(["-I", "-B", "-c"])
+        .arg(format!(
+            "import sys, json; sys.path.insert(0, {:?}); {code}",
+            bed().display()
+        ))
+        .output()
+        .expect("python3 runs (harness)");
+    assert!(
+        out.status.success(),
+        "python: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn cli(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(bed().join("t1_bed.py"))
+        .args(args)
+        .output()
+        .expect("python3 runs (harness)");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("nvstx-t1bed-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The A2.4 schedule against the pre-registration's own figures. A3.14 says the schedule "becomes about 177 of 180
+/// minutes" without Tier 4, which A3.9 cuts first; A2.4's Tier 3 needs >= 35 min before the closing reserve, so on
+/// the static estimates it runs only with a cap of 186 or more (it runs at 180 when the session is ahead of them).
+#[test]
+fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
+    let p = |cap: f64| {
+        py(&format!(
+            "from t1_bed import plan; print(json.dumps(plan({cap})))"
+        ))
+    };
+    assert_eq!(p(200.0)["total_min"], 197, "everything, Tier 4 included");
+    assert_eq!(p(200.0)["cuts"], json!([]));
+    let a = p(186.0);
+    assert_eq!(a["total_min"], 177, "A3.14's 177 minutes: Tier 4 cut first");
+    assert_eq!(a["cuts"], json!(["tier4"]));
+    // the cut order as the cap shrinks: Tier 4, the profile window, Tier 3, Tier 2 to 5 windows, then Tier 2
+    let cuts = |cap: f64| {
+        p(cap)["cuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cuts(170.0), ["tier4", "profile", "tier3"]);
+    assert_eq!(cuts(140.0), ["tier4", "profile", "tier3", "tier2-5w"]);
+    assert_eq!(
+        cuts(120.0),
+        ["tier4", "profile", "tier3", "tier2-5w", "tier2"]
+    );
+    let steps: Vec<String> = p(140.0)["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(steps.contains(&"tier1".to_owned()) && steps.contains(&"closing".to_owned()));
+    assert_eq!(
+        p(140.0)["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step"] == "tier2")
+            .unwrap()["windows"],
+        5
+    );
+    // Tier 1 is never cut: at 105 min it still runs; at 104 the comparison is NoData (exit 3), never one arm alone
+    assert!(p(105.0)["nodata"].is_null());
+    let (rc, out, _) = cli(&["plan", "--cap-min", "104"]);
+    assert_eq!(rc, 3);
+    assert!(out.contains("Tier 1 cannot complete for both arms"));
+    // the closing reserve is never spent: every plan that runs ends with the 20 min closing step
+    for cap in [105.0, 140.0, 186.0, 200.0] {
+        let s = p(cap)["steps"].as_array().unwrap().clone();
+        assert_eq!(s.last().unwrap()["step"], "closing");
+        assert_eq!(s.last().unwrap()["min"], 20);
+    }
+}
+
+/// At run time the procedure re-plans from what is left: Tier 3 runs when the session is ahead of the estimates and
+/// is cut, with A2.4's reason, when fewer than 35 min remain before the closing reserve.
+#[test]
+fn tier_3_needs_35_minutes_before_the_closing_reserve_at_run_time() {
+    let done = "{'preflight','stages','tier1','profile','tier2'}";
+    let ahead = py(&format!(
+        "from t1_bed import plan; print(json.dumps(plan(180, 120, {done})))"
+    ));
+    assert!(
+        ahead["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["step"] == "tier3")
+    );
+    let late = py(&format!(
+        "from t1_bed import plan; print(json.dumps(plan(180, 131, {done})))"
+    ));
+    assert!(
+        late["cuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().contains("fewer than 35 min"))
+    );
+    // after Tier 1, running out of time is never NoData: the closing steps still run
+    let out = py(&format!(
+        "from t1_bed import plan; print(json.dumps(plan(180, 175, {done})))"
+    ));
+    assert!(out["nodata"].is_null());
+    assert_eq!(
+        out["steps"].as_array().unwrap().last().unwrap()["step"],
+        "closing"
+    );
+}
+
+/// The XO recorded D1, D11 and D12 (nv-stx3) as T1-37 bed preconditions, with the warp pin, the nv-stx launcher and
+/// its release build record, the SSH key and the SSM credential. DENY: a bed precheck missing them exits 3 and names
+/// each. PRESERVE: with fakes that provide D1, D11 and D12, those three pass, and rehearsal mode proceeds either way.
+#[test]
+fn bed_preconditions_fail_closed_and_name_what_is_missing() {
+    let d = scratch("pre");
+    let cfg = |minio: &Path, kit: &Path| {
+        let c = d.join("cfg.json");
+        std::fs::write(
+            &c,
+            json!({"hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d,
+                   "minio_script": minio, "kit": kit})
+            .to_string(),
+        )
+        .unwrap();
+        c
+    };
+    let (old_m, old_k) = (d.join("old.sh"), d.join("old.py"));
+    std::fs::write(&old_m, "case $1 in\n  start) ;;\n  stop) ;;\nesac\n").unwrap();
+    std::fs::write(&old_k, "# t1_profile.py start --arm nv-stx|minio\n").unwrap();
+    let c = cfg(&old_m, &old_k);
+    let (rc, _, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+    assert_eq!(rc, 3, "{err}");
+    for id in [
+        "D1 ",
+        "D11 ",
+        "D12 ",
+        "warp ",
+        "nvstx-launcher ",
+        "A3.1 ",
+        "ssh-key ",
+        "A2.2 ",
+    ] {
+        assert!(err.contains(id), "{id} not named: {err}");
+    }
+    // rehearsal mode reports the same gaps but proceeds (glue, recorded)
+    let (rc, out, _) = cli(&[
+        "precheck",
+        "--mode",
+        "rehearsal",
+        "--config",
+        c.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("\"D1\"") && out.contains("false"));
+    // PRESERVE: the three subcommand and spelling checks pass once the tools have them
+    let (new_m, new_k) = (d.join("new.sh"), d.join("new.py"));
+    std::fs::write(&new_m, "case $1 in\n  bucket) ;;\n  empty) ;;\nesac\n").unwrap();
+    std::fs::write(&new_k, "# t1_profile.py start --arm nvstx|minio\n").unwrap();
+    let c = cfg(&new_m, &new_k);
+    let (rc, _, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+    assert_eq!(rc, 3, "the launcher, warp, key and SSM are still missing");
+    for id in ["D1 ", "D11 ", "D12 "] {
+        assert!(!err.contains(id), "{id} is present now: {err}");
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// §6 holds if it holds on either host (PREREGISTRATION §6): steal is the max over the hosts, other CPU and NIC
+/// errors are summed, and kit_cpu is both kits' sum. Hand-computed: 100 ticks/s, a 1 s bracket.
+#[test]
+fn background_rows_combine_both_hosts_and_fail_closed() {
+    let samples = json!({
+        // storage: 2 CPU-s/s busy, 1.5 of it the server (pid 7); steal 1 of 1000 ticks; 3 NIC errors
+        "storage": [{"t": 10.0, "busy": 1000, "steal": 0, "total": 0, "nic": {"eth0": 0}, "pids": {"7": 500}, "clk_tck": 100},
+                    {"t": 11.0, "busy": 1200, "steal": 1, "total": 1000, "nic": {"eth0": 3}, "pids": {"7": 650}, "clk_tck": 100}],
+        // client: 1 CPU-s/s busy, 0.9 of it the driver (pid 9); no steal; no NIC errors
+        "client": [{"t": 10.0, "busy": 0, "steal": 0, "total": 0, "nic": {"eth0": 0}, "pids": {"9": 0}, "clk_tck": 100},
+                   {"t": 11.0, "busy": 100, "steal": 0, "total": 1000, "nic": {"eth0": 0}, "pids": {"9": 90}, "clk_tck": 100}]
+    });
+    let rows = py(&format!(
+        "from t1_bed import bg_rows; s = {samples}; w = [{{'index': 0, 't_start_unix': 10.2, 't_end_unix': 10.8}}, \
+         {{'index': 1, 't_start_unix': 10.5, 't_end_unix': 11.5}}]; \
+         k = {{('storage', 0): 0.01, ('client', 0): 0.02}}; \
+         print(json.dumps([bg_rows(s, w, 'minio', 'f.jsonl', kit_cpu=k), bg_rows(s, w[:1], 'minio', 'f.jsonl', skew_s=0.4)]))"
+    ));
+    let r0 = &rows[0][0];
+    assert!(
+        (r0["steal_pct"].as_f64().unwrap() - 0.1).abs() < 1e-9,
+        "{r0}"
+    );
+    assert!(
+        (r0["other_cpu"].as_f64().unwrap() - (0.5 + 0.1)).abs() < 1e-9,
+        "{r0}"
+    );
+    assert_eq!(r0["nic_err_delta"], 3);
+    assert!((r0["kit_cpu"].as_f64().unwrap() - 0.03).abs() < 1e-9);
+    // a window no sample brackets on a host is bg_unavailable, never clean (A3.12)
+    assert!(
+        rows[0][1]["bg_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("storage")
+    );
+    // hosts whose clocks differ by more than one sampler period cannot be bracketed together
+    assert!(
+        rows[1][0]["bg_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("clock skew")
+    );
+}
+
+/// No host address reaches a record: every file under the outbox has the known addresses replaced by role tokens,
+/// and the pass fails (exit 3) if any is left (it cannot be, here; the PRESERVE half is loopback, which is kept).
+#[test]
+fn host_addresses_are_replaced_in_every_pulled_file() {
+    let d = scratch("redact");
+    std::fs::write(
+        d.join("minio-start-1.json"),
+        r#"{"listen": "10.0.4.17:9000", "x": "10.0.4.170"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("s3load.jsonl"),
+        "connect 10.0.4.23:19000 and 127.0.0.1\n",
+    )
+    .unwrap();
+    let (rc, out, _) = cli(&[
+        "redact",
+        "--addr",
+        "storage=10.0.4.17,client=10.0.4.23",
+        "--dir",
+        d.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{out}");
+    let a = std::fs::read_to_string(d.join("minio-start-1.json")).unwrap();
+    let b = std::fs::read_to_string(d.join("s3load.jsonl")).unwrap();
+    assert!(
+        !a.contains("10.0.4.17:") && a.contains("<storage-ip>:9000"),
+        "{a}"
+    );
+    assert!(
+        !b.contains("10.0.4.23") && b.contains("<client-ip>:19000"),
+        "{b}"
+    );
+    assert!(b.contains("127.0.0.1"), "loopback is not a host address");
+    // a different address that shares the prefix is left whole (a substring replace made it "<storage-ip>0")
+    assert!(a.contains("\"x\": \"10.0.4.170\""), "{a}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The bed's SSH transport: BatchMode, no password authentication, its own known_hosts, the alias only, and the
+/// argv shell-quoted; an environment (where a secret could ride) is refused. A fake `ssh` records what it was given.
+#[test]
+fn the_ssh_transport_uses_batch_mode_aliases_and_quoting() {
+    let d = scratch("ssh");
+    let fake = d.join("ssh");
+    let log = d.join("argv.json");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/usr/bin/env python3\nimport json, subprocess, sys\nopen({:?}, 'w').write(json.dumps(sys.argv[1:]))\n\
+             sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]]).returncode)\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let r = py(&format!(
+        "from t1_bed import SshTransport; t = SshTransport('/k', '/kh', ssh={:?}); \
+         rc, out, err = t.run('storage-a', ['echo', 'a b', \"it's\"]); \
+         refused = False\ntry:\n    t.run('storage-a', ['true'], env={{'X': '1'}})\nexcept ValueError:\n    refused = True\n\
+print(json.dumps({{'rc': rc, 'out': out, 'refused': refused}}))",
+        fake.display()
+    ));
+    assert_eq!(r["rc"], 0);
+    assert_eq!(
+        r["out"], "a b it's\n",
+        "the quoted argv survives the remote shell"
+    );
+    assert_eq!(r["refused"], true);
+    let argv: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
+    let joined = argv.join(" ");
+    for o in [
+        "-i /k",
+        "BatchMode=yes",
+        "PasswordAuthentication=no",
+        "UserKnownHostsFile=/kh",
+    ] {
+        assert!(joined.contains(o), "{o} missing: {joined}");
+    }
+    assert_eq!(
+        argv[argv.len() - 2],
+        "storage-a",
+        "the alias, never an address"
+    );
+    // the pull at the end of a session: a directory's contents arrive as a tar stream over the same options
+    let src = d.join("remote-out");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.jsonl"), "one\n").unwrap();
+    std::fs::write(src.join("sub").join("b.json"), "{}").unwrap();
+    let dst = d.join("pulled");
+    let r = py(&format!(
+        "from t1_bed import SshTransport; t = SshTransport('/k', '/kh', ssh={:?}); t.get('client-b', {:?}, {:?}); \
+         print(json.dumps(True))",
+        fake.display(),
+        format!("{}/.", src.display()),
+        dst.display()
+    ));
+    assert_eq!(r, true);
+    assert_eq!(
+        std::fs::read_to_string(dst.join("a.jsonl")).unwrap(),
+        "one\n"
+    );
+    assert!(dst.join("sub").join("b.json").exists());
+    let argv: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
+    assert!(argv.join(" ").contains("BatchMode=yes") && argv[argv.len() - 2] == "client-b");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The §7 oracle's figure is warp 1.3.1's report line, captured from the pinned binary against the pinned MinIO on
+/// loopback (3 November 2026): 931.58 MiB/s is 931.58 × 1,048,576 = 976,832,430 B/s = 0.976832 GB/s, and 1871.62 MiB/s
+/// is 1,962,535,813 B/s = 1.962536 GB/s (worked by hand).
+#[test]
+fn the_warp_report_is_read_in_gb_per_s() {
+    let report = "\nReport: PUT. Concurrency: 8. Ran: 5s\n * Average: 931.58 MiB/s, 14.56 obj/s\n * Reqs: Avg: 569.0ms\n\
+                  \nReport: GET. Concurrency: 8. Ran: 5s\n * Average: 1871.62 MiB/s, 29.24 obj/s\n";
+    let r = py(&format!(
+        "from t1_bed import parse_warp; t = {report:?}; \
+         print(json.dumps([parse_warp(t, 'PUT'), parse_warp(t, 'GET'), parse_warp('no report', 'PUT')]))"
+    ));
+    assert!((r[0].as_f64().unwrap() - 0.976_832).abs() < 1e-6, "{r}");
+    assert!((r[1].as_f64().unwrap() - 1.962_536).abs() < 1e-6, "{r}");
+    assert!(
+        r[2].is_null(),
+        "no report, no figure (A3.12 then fails the arm closed)"
+    );
+}
+
+/// fetch-warp installs only the pinned bytes. With a test pin and a tarball built here: PRESERVE, the matching pair
+/// installs `warp` 0755; DENY, a tarball whose own hash matches but whose binary does not is refused, and so is a
+/// tarball with one byte appended. The real pin's three-way match is recorded in `warp/pins.tsv`.
+#[test]
+fn fetch_warp_installs_only_the_pinned_bytes() {
+    let d = scratch("warp");
+    let r = py(&format!(
+        "import hashlib, io, os, tarfile\nfrom t1_bed import fetch_warp\nd = {d:?}\n\
+def tgz(path, data):\n    with tarfile.open(path, 'w:gz') as t:\n        i = tarfile.TarInfo('warp'); i.size = len(data); i.mode = 0o755\n        t.addfile(i, io.BytesIO(data))\n\
+def h(b): return hashlib.sha256(b).hexdigest()\n\
+good = os.path.join(d, 'good.tgz'); tgz(good, b'binary-v1')\n\
+th = h(open(good, 'rb').read())\n\
+pin = os.path.join(d, 'pins.tsv')\n\
+open(pin, 'w').write('# test\\nwarp\\tamd64\\tv0\\tgood.tgz\\t' + th + '\\t' + h(b'binary-v1') + '\\t2025-01-01T00:00:00Z\\tgithub-release\\n')\n\
+ok1 = fetch_warp('amd64', good, os.path.join(d, 'out'), pin)\n\
+mode = oct(os.stat(os.path.join(d, 'out', 'warp')).st_mode & 0o777)\n\
+open(pin, 'w').write('warp\\tamd64\\tv0\\tgood.tgz\\t' + th + '\\t' + h(b'other') + '\\t2025-01-01T00:00:00Z\\tgithub-release\\n')\n\
+ok2 = fetch_warp('amd64', good, os.path.join(d, 'out2'), pin)\n\
+bad = os.path.join(d, 'bad.tgz'); open(bad, 'wb').write(open(good, 'rb').read() + b'x')\n\
+ok3 = fetch_warp('amd64', bad, os.path.join(d, 'out3'), pin)\n\
+print(json.dumps({{'ok1': ok1, 'mode': mode, 'ok2': ok2, 'ok3': ok3, 'out2': os.path.exists(os.path.join(d, 'out2', 'warp'))}}))"
+    ));
+    assert_eq!(r["ok1"][0], true, "{r}");
+    assert_eq!(r["mode"], "0o755");
+    assert_eq!(r["ok2"][0], false);
+    assert!(r["ok2"][1].as_str().unwrap().contains("extracted binary"));
+    assert_eq!(
+        r["out2"], false,
+        "nothing is installed when the binary does not match"
+    );
+    assert_eq!(r["ok3"][0], false);
+    assert!(r["ok3"][1].as_str().unwrap().contains("tarball"));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The cap watchdog (§9, A2.4 step 5): a configuration that would eat into the 20 min closing reserve is never
+/// started. DENY: with 15 min left of a 30 min cap, `config` raises CapReached before any host is touched. PRESERVE:
+/// with 60 min left it starts (its first remote call is the kit's start). An injected clock and a recording transport.
+#[test]
+fn the_cap_watchdog_never_spends_the_closing_reserve() {
+    let d = scratch("watchdog");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n    def __init__(self): self.calls = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, *a): pass\n    def get(self, *a): pass\n\
+now = [0.0]\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['minio'], 'cap_min': 30}}\n\
+out = {{}}\n\
+for left, key in ((15, 'deny'), (60, 'preserve')):\n    cfg['cap_min'] = 30 if key == 'deny' else 75\n    now[0] = 0.0\n    t = T()\n    s = t1_bed.Session('rehearsal', cfg, transport=t, clock=lambda: now[0])\n    now[0] = 15 * 60.0\n    r = t1_bed_run.Run(s); r.bg = []; r.cuts = []; r.iface = {{'l': 'lo'}}; r.skew = 0.0\n    try:\n        r.config(1, 'minio', 'put', 64 << 20, 32, 10)\n        out[key] = ('ran', len(t.calls))\n    except t1_bed_run.CapReached:\n        out[key] = ('cap', len(t.calls))\n    except Exception as e:\n        out[key] = ('started', len(t.calls), type(e).__name__)\n\
+print(json.dumps(out))"
+    ));
+    assert_eq!(r["deny"], json!(["cap", 0]), "no host touched: {r}");
+    assert_ne!(r["preserve"][0], "cap", "{r}");
+    assert!(
+        r["preserve"][1].as_u64().unwrap() > 0,
+        "the configuration started: {r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The procedure's writer (`Run.write_outbox`, the code the session calls) produces an outbox the real
+/// `t1_analyse.py` accepts: the consumer test. A MinIO-only Tier 1 with ten windows per configuration, a background
+/// row for each, and warp figures equal to the driver's means; the analysis must score the rows (no NoData from a
+/// missing or malformed record) and exit 0.
+#[test]
+fn the_written_outbox_is_read_by_the_t1_analysis() {
+    let d = scratch("writer");
+    let r = py(&format!(
+        "import os, subprocess\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+rem = os.path.join(d, 'remote'); os.makedirs(os.path.join(rem, 'out'))\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), \
+'bed_arch': 't1-37-x86_64', 'bed': 'T1-37', 'run_dir': d, 'remote_dir': rem, 'bindir': rem, 'profile': 'rehearsal', \
+'arms': ['minio'], 'session': 'writer-fixture', 'src': 'evidence/runs/x/README.md (fixture)'}}\n\
+s = t1_bed.Session('rehearsal', cfg)\nr = t1_bed_run.Run(s); r.bg = []\n\
+for mix in ('put', 'get'):\n    f = f'minio-t1-{{mix}}-64m-c32.jsonl'\n    with open(os.path.join(rem, 'out', f), 'w') as o:\n        for i in range(10):\n            o.write(json.dumps({{'kind': 's3load.window', 'index': i, 'gb_per_s': 4.0 + 0.001 * (i % 2), 't_start_unix': i, 't_end_unix': i + 1}}) + '\\n')\n            r.bg.append({{'arm': 'minio', 'file': f, 'index': i, 'steal_pct': 0.0, 'other_cpu': 0.0, 'nic_err_delta': 0, 'kit_cpu': 0.0}})\n        o.write(json.dumps({{'kind': 's3load.summary', 'refused': {{}}, 'product_failure': False, 'content': 'random'}}) + '\\n')\n    s.session['configs'].append({{'arm': 'minio', 'mix': mix, 'size': 64 << 20, 'concurrency': 32, 'tier': 1, 'file': f}})\n\
+s.session.update(health_pre=True, health_post=True, falsification_ok=True, L_pre_gbit=36.0, L_post_gbit=36.0, \
+stage_c_gb_per_s=6.0, minio={{'release': 'fixture', 'parity': 0}}, stage_a={{'write_gb_per_s': 9.0, 'read_gb_per_s': 9.0}}, \
+instance_restarted=False)\n\
+s.session['tiers'].append({{'tier': 1, 'L_before_gbit': 36.0, 'L_after_gbit': 36.0}})\n\
+s.session['drift_probes'].append({{'tier': 1, 'minio_gb_per_s': 5.0, 'nvstx_gb_per_s': None}})\n\
+left = r.write_outbox([{{'arm': 'minio', 'mix': m, 'warp_gb_per_s': 4.0005}} for m in ('put', 'get')])\n\
+p = subprocess.run([sys.executable, '-I', '-B', os.path.join(t1_bed.T1, 't1_analyse.py'), '--outbox', cfg['outbox'], '--src', cfg['src']], capture_output=True, text=True)\n\
+a = json.load(open(os.path.join(cfg['outbox'], 't1-analysis.json'))) if p.returncode == 0 else {{}}\n\
+rows = a.get('results', [{{}}])[0].get('configs', [])\n\
+print(json.dumps({{'left': left, 'rc': p.returncode, 'err': p.stderr[-300:], 'rows': [[c['mix'], c['valid_windows'], c['nodata']] for c in rows]}}))"
+    ));
+    assert_eq!(r["left"], json!([]));
+    assert_eq!(r["rc"], 0, "{r}");
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{r}");
+    for row in rows {
+        assert_eq!(row[1], 10, "every window has its background row: {row}");
+        assert_eq!(
+            row[2],
+            json!([]),
+            "nothing the writer wrote is missing or malformed: {row}"
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
