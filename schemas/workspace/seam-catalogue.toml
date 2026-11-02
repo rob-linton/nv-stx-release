@@ -58,7 +58,7 @@ skill   = ".claude/skills/nv-stx-seam-locking-fencing/SKILL.md"
 id      = "SEAM-07"
 slug    = "s3-api"
 code    = "S3"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-07-s3-api.md"
 skill   = ".claude/skills/nv-stx-seam-s3-api/SKILL.md"
 

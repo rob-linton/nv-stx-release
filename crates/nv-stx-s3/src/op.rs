@@ -1,0 +1,374 @@
+//! The normalized operation model (SEAM-07 §3.9; wire form §3.9.1, 0.3): what CP-021 submits to the kernel after
+//! verification. It carries evidence and parsed arguments, never trusted authority: the kernel derives the
+//! `RequestContext` from the capability and the session (MVP §4 L333; INV-S3-01).
+//!
+//! **S2b-2 subset (D36, 0.3).** `PutObject` (single shot) and `GetObject` (whole or one range) of one resolved
+//! generation. Every other operation, argument and field is refused explicitly on the wire (INV-S3-22) and arrives
+//! append-only behind a SEAM-08 feature bit or a required capability (§3.9.1 "Forward compatibility").
+
+use core::num::NonZeroU64;
+
+use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
+use nv_stx_types::id::{CredentialId, EndpointId, NamespaceId, PrincipalId, RequestId, TenantId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::{ArtifactDigest, PublicVersionSelector};
+
+/// The SEAM-07 §3.9 operation codes (`u16`, append-only within `0x0001`-`0x7FFF`; INV-S3-43).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum S3OperationId {
+    /// 1
+    ListBuckets,
+    /// 2
+    CreateBucket,
+    /// 3
+    DeleteBucket,
+    /// 4
+    HeadBucket,
+    /// 5
+    GetBucketLocation,
+    /// 6
+    GetBucketVersioning,
+    /// 7
+    PutBucketVersioning,
+    /// 10
+    ListObjectsV2,
+    /// 11
+    ListObjects,
+    /// 12
+    ListObjectVersions,
+    /// 20
+    PutObject,
+    /// 21
+    GetObject,
+    /// 22
+    HeadObject,
+    /// 23
+    DeleteObject,
+    /// 24
+    DeleteObjects,
+    /// 25
+    CopyObject,
+    /// 26
+    GetObjectTagging,
+    /// 27
+    PutObjectTagging,
+    /// 28
+    DeleteObjectTagging,
+    /// 30
+    CreateMultipartUpload,
+    /// 31
+    UploadPart,
+    /// 32
+    UploadPartCopy,
+    /// 33
+    CompleteMultipartUpload,
+    /// 34
+    AbortMultipartUpload,
+    /// 35
+    ListParts,
+    /// 36
+    ListMultipartUploads,
+    /// 40
+    PutObjectLockConfiguration,
+    /// 41
+    GetObjectLockConfiguration,
+    /// 42
+    PutObjectRetention,
+    /// 43
+    GetObjectRetention,
+    /// 44
+    PutObjectLegalHold,
+    /// 45
+    GetObjectLegalHold,
+    /// 50
+    PutBucketLifecycleConfiguration,
+    /// 51
+    GetBucketLifecycleConfiguration,
+    /// 52
+    DeleteBucketLifecycle,
+    /// 53
+    PutBucketNotificationConfiguration,
+    /// 54
+    GetBucketNotificationConfiguration,
+}
+
+const CODES: [(S3OperationId, u16); 37] = [
+    (S3OperationId::ListBuckets, 1),
+    (S3OperationId::CreateBucket, 2),
+    (S3OperationId::DeleteBucket, 3),
+    (S3OperationId::HeadBucket, 4),
+    (S3OperationId::GetBucketLocation, 5),
+    (S3OperationId::GetBucketVersioning, 6),
+    (S3OperationId::PutBucketVersioning, 7),
+    (S3OperationId::ListObjectsV2, 10),
+    (S3OperationId::ListObjects, 11),
+    (S3OperationId::ListObjectVersions, 12),
+    (S3OperationId::PutObject, 20),
+    (S3OperationId::GetObject, 21),
+    (S3OperationId::HeadObject, 22),
+    (S3OperationId::DeleteObject, 23),
+    (S3OperationId::DeleteObjects, 24),
+    (S3OperationId::CopyObject, 25),
+    (S3OperationId::GetObjectTagging, 26),
+    (S3OperationId::PutObjectTagging, 27),
+    (S3OperationId::DeleteObjectTagging, 28),
+    (S3OperationId::CreateMultipartUpload, 30),
+    (S3OperationId::UploadPart, 31),
+    (S3OperationId::UploadPartCopy, 32),
+    (S3OperationId::CompleteMultipartUpload, 33),
+    (S3OperationId::AbortMultipartUpload, 34),
+    (S3OperationId::ListParts, 35),
+    (S3OperationId::ListMultipartUploads, 36),
+    (S3OperationId::PutObjectLockConfiguration, 40),
+    (S3OperationId::GetObjectLockConfiguration, 41),
+    (S3OperationId::PutObjectRetention, 42),
+    (S3OperationId::GetObjectRetention, 43),
+    (S3OperationId::PutObjectLegalHold, 44),
+    (S3OperationId::GetObjectLegalHold, 45),
+    (S3OperationId::PutBucketLifecycleConfiguration, 50),
+    (S3OperationId::GetBucketLifecycleConfiguration, 51),
+    (S3OperationId::DeleteBucketLifecycle, 52),
+    (S3OperationId::PutBucketNotificationConfiguration, 53),
+    (S3OperationId::GetBucketNotificationConfiguration, 54),
+];
+
+impl S3OperationId {
+    /// The §3.9 code.
+    pub fn code(self) -> u16 {
+        CODES
+            .iter()
+            .find_map(|(op, c)| (*op == self).then_some(*c))
+            .unwrap_or(0)
+    }
+
+    /// The operation with §3.9 code `code`; `None` for 0 and every unregistered code.
+    pub fn from_code(code: u64) -> Option<Self> {
+        CODES
+            .iter()
+            .find_map(|(op, c)| (u64::from(*c) == code).then_some(*op))
+    }
+}
+
+/// How the request was authenticated (§3.6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthForm {
+    /// The `Authorization` header.
+    Header,
+    /// A presigned URL with its expiry (Unix milliseconds). S2b-2 does not produce it.
+    Presigned {
+        /// Expiry.
+        expires_at_ms: u64,
+    },
+}
+
+/// The payload mode SigV4 verified (§3.6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadMode {
+    /// `x-amz-content-sha256` is the SHA-256 of the body.
+    SignedSha256([u8; 32]),
+    /// `UNSIGNED-PAYLOAD`.
+    Unsigned,
+    /// aws-chunked streaming.
+    Streaming {
+        /// Each chunk carries a signature.
+        chunk_signed: bool,
+        /// A trailer follows the last chunk.
+        trailer: bool,
+    },
+}
+
+/// Path- or virtual-hosted-style addressing (§3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    /// `https://host/bucket/key`.
+    Path,
+    /// `https://bucket.host/key`.
+    Virtual,
+}
+
+/// The ingress transport facts (§3.6.5). TLS 1.3 only (0-RTT refused, INV-S3-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportFacts {
+    /// Whether the TLS session was resumed.
+    pub resumed: bool,
+}
+
+/// The client address: audit and pre-authentication budgets only, never authority (§3.6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceAddr {
+    /// IPv4 and port.
+    V4([u8; 4], u16),
+    /// IPv6 and port.
+    V6([u8; 16], u16),
+}
+
+/// What CP-021 verified about the request (§3.6.5). Evidence, never authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedRequestEvidence {
+    /// The CP-021 package digest (SEAM-19 `ArtifactDigest`).
+    pub adapter_digest: ArtifactDigest,
+    /// The adapter's instance generation (SEAM-16).
+    pub adapter_instance_generation: NonZeroU64,
+    /// The endpoint the request arrived on.
+    pub endpoint: EndpointId,
+    /// Its generation.
+    pub endpoint_generation: EndpointGeneration,
+    /// The endpoint's tenant.
+    pub tenant: TenantId,
+    /// The endpoint's namespace.
+    pub namespace: NamespaceId,
+    /// The credential.
+    pub credential: CredentialId,
+    /// Its generation.
+    pub credential_generation: CredentialGeneration,
+    /// Its owner.
+    pub principal: PrincipalId,
+    /// Header or presigned.
+    pub auth_form: AuthForm,
+    /// The verified payload mode.
+    pub payload: PayloadMode,
+    /// The signed header names: lowercase, strictly ascending, including `host`.
+    pub signed_headers: Vec<String>,
+    /// The request time (Unix milliseconds).
+    pub request_time_ms: u64,
+    /// The TLS SNI host.
+    pub sni_host: String,
+    /// The `Host` / `:authority` value.
+    pub authority: String,
+    /// The addressing style.
+    pub addressing: Addressing,
+    /// The ingress transport.
+    pub transport: TransportFacts,
+    /// The client address.
+    pub source: SourceAddr,
+}
+
+impl core::fmt::Debug for VerifiedRequestEvidence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: host names and the client address are customer data; only shapes are rendered
+        f.debug_struct("VerifiedRequestEvidence")
+            .field("endpoint", &self.endpoint)
+            .field("credential", &self.credential)
+            .field("auth_form", &self.auth_form)
+            .field("signed_headers", &self.signed_headers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A single byte range (§3.9; one range only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeSpec {
+    /// `bytes=first-last`, `first ≤ last`.
+    FromTo(u64, u64),
+    /// `bytes=first-`.
+    From(u64),
+    /// `bytes=-n`, `n ≥ 1`.
+    Suffix(u64),
+}
+
+/// PutObject arguments, S2b-2 subset (§3.9 `PutArgs`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PutArgs {
+    /// The declared logical length.
+    pub content_length: u64,
+    /// `Content-MD5`.
+    pub content_md5: Option<[u8; 16]>,
+    /// `Content-Type`: printable ASCII, at most 256 bytes.
+    pub content_type: Option<String>,
+    /// `x-amz-meta-*`: names at most 128 bytes, names plus values at most 2,048 bytes (INV-S3-36).
+    pub user_metadata: Vec<(String, String)>,
+}
+
+impl core::fmt::Debug for PutArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: metadata is customer data; lengths only
+        f.debug_struct("PutArgs")
+            .field("content_length", &self.content_length)
+            .field("content_md5", &self.content_md5.is_some())
+            .field("content_type", &self.content_type.as_ref().map(String::len))
+            .field("user_metadata", &self.user_metadata.len())
+            .finish()
+    }
+}
+
+/// GetObject arguments, S2b-2 subset (§3.9 `GetArgs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetArgs {
+    /// One range, or the whole object.
+    pub range: Option<RangeSpec>,
+}
+
+/// Per-operation arguments (§3.9 `OperationArgs`, S2b-2 subset).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationArgs {
+    /// PutObject.
+    PutObject(PutArgs),
+    /// GetObject.
+    GetObject(GetArgs),
+}
+
+impl OperationArgs {
+    /// The operation these arguments belong to.
+    pub fn op(&self) -> S3OperationId {
+        match self {
+            OperationArgs::PutObject(_) => S3OperationId::PutObject,
+            OperationArgs::GetObject(_) => S3OperationId::GetObject,
+        }
+    }
+}
+
+/// The request body (§3.21, S2b-2 subset).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyPlan {
+    /// No request body (GetObject).
+    None,
+    /// The body is relayed over the SEAM-09 payload channel; its declared length.
+    Relay {
+        /// Equals `PutArgs::content_length`.
+        declared_length: u64,
+    },
+}
+
+/// The normalized operation (§3.9), S2b-2 subset. The process-local `deadline` (tag 14) is not here: it never crosses
+/// the wire, and the receiver attaches its own from `Envelope.budget_ms` (SEAM-08 §3.4).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NormalizedOperation {
+    /// The operation (tag 2).
+    pub op: S3OperationId,
+    /// The request (tag 3).
+    pub request_id: RequestId,
+    /// What CP-021 verified (tag 4).
+    pub evidence: VerifiedRequestEvidence,
+    /// The bucket name as the request named it (tag 5); the kernel resolves it.
+    pub bucket: String,
+    /// The key, byte-exact (tag 6).
+    pub key: ObjectKey,
+    /// The version selector (tag 7).
+    pub version: PublicVersionSelector,
+    /// The arguments (tag 8); their operation equals `op`.
+    pub args: OperationArgs,
+    /// The body plan (tag 10).
+    pub body: BodyPlan,
+    /// SEAM-02 capability compact codes the receiver must support (tag 13).
+    pub required_capabilities: Vec<u16>,
+}
+
+impl core::fmt::Debug for NormalizedOperation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: bucket names and keys are customer data (SEAM-18 INV-TEL-10); lengths only
+        f.debug_struct("NormalizedOperation")
+            .field("op", &self.op)
+            .field("request_id", &self.request_id)
+            .field("evidence", &self.evidence)
+            .field("bucket_len", &self.bucket.len())
+            .field("key_len", &self.key.len())
+            .field("version", &self.version)
+            .field("args", &self.args)
+            .field("body", &self.body)
+            .field("required_capabilities", &self.required_capabilities)
+            .finish()
+    }
+}

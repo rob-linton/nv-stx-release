@@ -1,0 +1,68 @@
+x-nv-stx-seam: SEAM-07
+x-nv-stx-seam-version: 0.3
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-07 §3.9.1 NormalizedOperation wire form v1 (0.3; D36 D5): the bytes SEAM-08 `Dispatch.op` carries from nv-stx-lb
+; to the storage exec server. A SEAM-02 §3.16b `nvstx-dcbor-v1` map keyed by the §3.9 tags, at most 16384 bytes, tag 14
+; (deadline) never encoded. S2b-2 subset: PutObject (20) single shot and GetObject (21) with one range. An unknown key is
+; refused, never ignored; a new tag is sent only behind a SEAM-08 HELLO feature bit or a required capability.
+; Codec: crates/nv-stx-s3/src/wire.rs. Independent reference and vectors: tools/fixture-ref/s3_operation_ref.py,
+; crates/nv-stx-s3/tests/vectors/normalized-operation-v1.txt (CT-S3-48).
+
+normalized-operation = put-object / get-object
+
+put-object = {
+  common,
+  2 => 20,                       ; op PutObject
+  8 => [20, put-args],
+  10 => [1, uint],               ; body: relay, declared length == content_length
+}
+
+get-object = {
+  common,
+  2 => 21,                       ; op GetObject
+  8 => [21, get-args],
+  10 => 0,                       ; body: none
+}
+
+common = (
+  1 => 1,                        ; schema_version
+  3 => id16,                     ; request_id (SEAM-02 0x0016)
+  4 => evidence,
+  5 => bucket-name,
+  6 => bstr .size (1..1024),     ; key: a SEAM-02 ObjectKey, UTF-8, byte-exact, never normalised
+  7 => version,
+  ? 13 => [1*16 (1..65535)],     ; required capability compact codes, strictly ascending
+  ; 9 conditions, 11 lock, 12 extensions: reserved (refused); 14 deadline: never encoded
+)
+
+id16 = bstr .size 16             ; never all zero (SEAM-02 INV-DM-24)
+bucket-name = tstr .regexp "[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
+version = 1 / 2 / [3, tstr]      ; Current / Null / versioned SEAM-02 token text ("1" + 26 base32)
+
+put-args = {
+  1 => uint,                     ; content_length
+  ? 2 => bstr .size 16,          ; content_md5
+  ? 3 => tstr .size (1..256),    ; content_type, printable ASCII
+  ? 4 => [* [tstr, tstr]],       ; user metadata: lower-case token names, strictly ascending; names + values <= 2048 bytes
+}
+
+get-args = {
+  ? 1 => [1, uint, uint] / [2, uint] / [3, uint .ge 1],   ; range: first-last (first <= last) / first- / -suffix
+}
+
+evidence = {
+  1 => [bstr .size 32, uint .ge 1],               ; adapter: ArtifactDigest, instance generation
+  2 => [id16, uint .ge 1, id16, id16],            ; endpoint, endpoint generation, tenant, namespace
+  3 => [id16, uint .ge 1],                        ; credential, credential generation
+  4 => id16,                                      ; principal
+  5 => 1 / [2, uint],                             ; auth form: header / presigned with expiry (ms)
+  6 => [1, bstr .size 32] / 2 / [3, bool, bool],  ; payload: signed sha256 / unsigned / streaming (chunk_signed, trailer)
+  7 => [1*64 tstr],                               ; signed header names: lower-case tokens, strictly ascending, with "host"
+  8 => uint,                                      ; request_time_ms
+  9 => tstr .size (1..253),                       ; sni_host (lower-case DNS characters)
+  10 => tstr .size (1..259),                      ; authority
+  11 => 1 / 2,                                    ; addressing: path / virtual
+  12 => [1, bool],                                ; transport: TLS 1.3 (only), resumed
+  13 => [bstr .size 4 / bstr .size 16, uint .le 65535],   ; source address and port (audit only, never authority)
+}

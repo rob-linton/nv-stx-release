@@ -11,6 +11,9 @@ publish.workspace = true
 nv-stx-types  = { workspace = true }
 nv-stx-errors = { workspace = true }
 zeroize       = { workspace = true }
+# SEAM-07 §3.9.1 (0.3): the NormalizedOperation wire form is a nvstx-dcbor-v1 map (SEAM-02 §3.16b); L2 -> L1, and this
+# crate names neither ciborium nor coset (deny.toml wrappers, INV-WS-57)
+nv-stx-dcbor  = { workspace = true }
 
 [lints]
 workspace = true
