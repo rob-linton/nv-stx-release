@@ -269,7 +269,8 @@ fn generation<T>(
     new(v).ok_or_else(|| reject(op, why))
 }
 
-// SEAM-02 §3.16: a DM-CBE field is the owner's canonical bytes, consumed whole (no trailing byte)
+// SEAM-03 INV-MD-34: a DM-CBE field is its owner's canonical bytes (SEAM-02 §3.16), consumed whole; a trailing byte
+// is outside the fixed shape
 fn cbe<T: Cbe>(b: &[u8], op: &'static str, why: &'static str) -> Result<T, ShapeReject> {
     T::from_cbe_slice(b).map_err(|_| reject(op, why))
 }
