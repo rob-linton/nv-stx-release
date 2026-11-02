@@ -75,12 +75,29 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(cuts(170.0), ["tier4", "profile", "tier3"]);
-    assert_eq!(cuts(140.0), ["tier4", "profile", "tier3", "tier2-5w"]);
-    assert_eq!(
-        cuts(120.0),
-        ["tier4", "profile", "tier3", "tier2-5w", "tier2"]
+    // nv-stx6's review of #430: at the real 180 min cap Tier 3's 35-minute rule frees the time Tier 4 was cut for,
+    // so Tier 4 (the uncached GET, A3.9 "where the cap allows") is restored. Worked by hand from A2.4's estimates:
+    // preflight 20 + stages 15 + Tier 1 46 + profile 4 + Tier 2 46 + Tier 4 20 + probes 4 + closing 20 = 175
+    let at180 = p(180.0);
+    assert_eq!(at180["total_min"], 175, "{at180}");
+    let names: Vec<&str> = at180["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"tier4") && !names.contains(&"tier3"),
+        "{names:?}"
     );
+    // a cut step comes back, the most important first, whenever a later cut freed its time
+    assert_eq!(
+        cuts(170.0),
+        ["tier4", "tier3"],
+        "the profile window is restored"
+    );
+    assert_eq!(cuts(140.0), ["tier4", "tier2-5w", "tier3"]);
+    assert_eq!(cuts(120.0), ["tier4", "tier2", "tier3"]);
     let steps: Vec<String> = p(140.0)["steps"]
         .as_array()
         .unwrap()
@@ -201,6 +218,40 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     for id in ["D1 ", "D11 ", "D12 "] {
         assert!(!err.contains(id), "{id} is present now: {err}");
     }
+    // A3.1 is bound to the launched bytes (INV-WS-49): DENY a release record whose binary sha256 is another file's,
+    // PRESERVE the record of exactly that binary
+    let bin = d.join("nv-stx-storage");
+    std::fs::write(&bin, b"the binary the launcher starts").unwrap();
+    let sha = py(&format!(
+        "import hashlib; print(json.dumps(hashlib.sha256(open({:?}, 'rb').read()).hexdigest()))",
+        bin.display()
+    ));
+    let rec = d.join("record.json");
+    let a31 = |sha: &str| {
+        std::fs::write(
+            &rec,
+            json!({"profile": "release", "artifact_kind": "bin", "binary": {"sha256": sha}})
+                .to_string(),
+        )
+        .unwrap();
+        let c = d.join("cfg-a31.json");
+        std::fs::write(
+            &c,
+            json!({"hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d,
+                   "minio_script": new_m, "kit": new_k, "nvstx_build_record": rec, "nvstx_binary": bin})
+            .to_string(),
+        )
+        .unwrap();
+        cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]).2
+    };
+    assert!(
+        a31(&"0".repeat(64)).contains("A3.1 "),
+        "a record of other bytes"
+    );
+    assert!(
+        !a31(sha.as_str().unwrap()).contains("A3.1 "),
+        "the launched binary's record"
+    );
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -240,6 +291,12 @@ fn background_rows_combine_both_hosts_and_fail_closed() {
             .unwrap()
             .contains("storage")
     );
+    // a kit-cpu figure the kit could not give is listed as absent, never recorded as a measured 0
+    assert_eq!(
+        rows[0][1]["kit_cpu_unavailable"],
+        json!(["client", "storage"])
+    );
+    assert!(rows[0][0].get("kit_cpu_unavailable").is_none());
     // hosts whose clocks differ by more than one sampler period cannot be bracketed together
     assert!(
         rows[1][0]["bg_unavailable"]
