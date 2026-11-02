@@ -98,8 +98,12 @@ fn ct_ws_56_nested_counts_are_scoped() {
 
 #[test]
 fn ct_ws_56_a_panic_inside_count_restores_the_outer_scope() {
+    // Many allocations before the panic, so losing them cannot be hidden by the panic machinery's own allocations.
+    const BEFORE: u64 = 200;
     let ((), outer) = count(|| {
-        drop(black_box(Box::new(1u64)));
+        for i in 0..BEFORE {
+            drop(black_box(Box::new(i)));
+        }
         let r = std::panic::catch_unwind(|| {
             count(|| {
                 drop(black_box(Box::new(2u64)));
@@ -109,9 +113,9 @@ fn ct_ws_56_a_panic_inside_count_restores_the_outer_scope() {
         assert!(r.is_err(), "harness: the closure did not panic");
         drop(black_box(Box::new(3u64)));
     });
-    // the outer scope kept its own allocations and the panicked inner one's, and counted the one after the panic
+    // the outer scope kept its own allocations from before the panic, plus the inner one and the one after it
     assert!(
-        outer.allocs >= 3,
+        outer.allocs >= BEFORE + 2,
         "outer totals lost after a panic: {outer:?}"
     );
     // counting is switched off again outside every scope: a later count starts clean and counts only its own
