@@ -168,6 +168,36 @@ pub struct HelloAck {
     pub cap_key_id: u32,
 }
 
+/// `GOAWAY` (0x40).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct GoAway {
+    /// Highest receiver-opened stream the sender accepted; 0 = none.
+    #[prost(uint64, tag = "1")]
+    pub last_accepted_stream: u64,
+    /// `GoAwayReason` code; 0 invalid.
+    #[prost(uint32, tag = "2")]
+    pub reason: u32,
+    /// The sender's drain budget.
+    #[prost(uint32, tag = "3")]
+    pub drain_budget_ms: u32,
+}
+
+/// `PING` (0x30) and `PONG` (0x31).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct Ping {
+    /// Echoed by the PONG.
+    #[prost(fixed64, tag = "1")]
+    pub nonce: u64,
+}
+
+/// `STREAM_CREDIT` (0x21).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct Credit {
+    /// Control-event credits returned, at least 1.
+    #[prost(uint32, tag = "1")]
+    pub events: u32,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

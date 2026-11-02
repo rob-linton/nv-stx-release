@@ -1,0 +1,587 @@
+//! The sans-I/O `nvrpc/1` session state machine (SEAM-08 0.3 §3.6 rules 8-12, §3.12, §3.22).
+//!
+//! The caller owns the socket, decodes frame headers ([`crate::frame`]) and HELLO bodies ([`crate::hello`]), feeds
+//! every received frame to [`Session::on_frame`] with a monotonic time in milliseconds, calls [`Session::poll`] on a
+//! timer, and executes the [`Action`]s it gets back. The machine decides what is allowed in which state, answers PING,
+//! tracks the stream table and the control-event credits, drives GOAWAY drain and liveness, and closes on the first
+//! violation. Ready is reachable only through [`Session::hello_verified`], which the service calls after the SEAM-13
+//! and SEAM-14 checks of the peer's HELLO (§3.6 rule 1: no application work before the authenticated handshake).
+//!
+//! Every peer-driven piece of state is bounded: at most `max_streams` stream entries, one outstanding PING, and `u32`
+//! credits. Nothing here reads a clock (INV-RPC-27).
+
+use std::collections::BTreeMap;
+
+use prost::Message;
+
+use crate::features::Feature;
+use crate::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType};
+use crate::hello::Negotiated;
+use crate::proto;
+use crate::session::{Side, StreamIds};
+use crate::status::RpcStatus;
+
+/// SEAM-08 §3.25 tunables the machine uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// `rpc.hello_timeout_ms`.
+    pub hello_timeout_ms: u64,
+    /// `rpc.ping_interval_ms`.
+    pub ping_interval_ms: u64,
+    /// `rpc.ping_miss_limit`.
+    pub ping_miss_limit: u32,
+    /// `rpc.session_drain_ms`.
+    pub session_drain_ms: u32,
+}
+
+impl Default for SessionConfig {
+    /// The §3.25 defaults: 5 000 ms, 5 000 ms, 3, 30 000 ms.
+    fn default() -> SessionConfig {
+        SessionConfig {
+            hello_timeout_ms: 5_000,
+            ping_interval_ms: 5_000,
+            ping_miss_limit: 3,
+            session_drain_ms: 30_000,
+        }
+    }
+}
+
+/// GOAWAY reason codes (`envelope.proto`, append-only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoAwayReason {
+    /// 1: storage or LB drain (§3.22).
+    Drain,
+    /// 2: admission refresh failed (§3.6 rule 4).
+    AdmissionRefreshFailed,
+    /// 3: capability key rotation (§3.6 rule 5).
+    CapKeyRotation,
+    /// 4: identity, admission or role authorization revoked.
+    Revoked,
+}
+
+impl GoAwayReason {
+    /// The wire code.
+    pub fn code(self) -> u32 {
+        match self {
+            GoAwayReason::Drain => 1,
+            GoAwayReason::AdmissionRefreshFailed => 2,
+            GoAwayReason::CapKeyRotation => 3,
+            GoAwayReason::Revoked => 4,
+        }
+    }
+
+    /// Decodes a received code. 0 is invalid; a code this release does not know is read as `Drain`, since a newer
+    /// peer's new reason still means drain (§5 staged rollout).
+    pub fn from_wire(code: u32) -> Option<GoAwayReason> {
+        match code {
+            0 => None,
+            2 => Some(GoAwayReason::AdmissionRefreshFailed),
+            3 => Some(GoAwayReason::CapKeyRotation),
+            4 => Some(GoAwayReason::Revoked),
+            _ => Some(GoAwayReason::Drain),
+        }
+    }
+}
+
+/// The session's phase (§3.6 diagram).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Before Ready: waiting for the peer's HELLO (acceptor) or HELLO_ACK (initiator), then for `hello_verified`.
+    Handshake,
+    /// Application frames flow.
+    Ready,
+    /// A GOAWAY was sent or received; open streams finish within the drain budget.
+    Draining,
+    /// Ended; every input is ignored.
+    Closed,
+}
+
+/// What the caller must do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Send this frame.
+    Send {
+        /// The header (already valid for the session's limits).
+        header: FrameHeader,
+        /// The encoded body.
+        body: Vec<u8>,
+    },
+    /// After a received GOAWAY: our streams the peer never processed. Safe to reselect, since execution never started
+    /// (§3.17, §3.22).
+    Unprocessed(Vec<u64>),
+    /// The drain budget ran out with these streams still open: the service cancels or reconciles each (§3.22).
+    Abandoned(Vec<u64>),
+    /// End the session with this status (the service sends SESSION_ERROR for a non-OK status once the body exists).
+    Close {
+        /// `OK` after a clean drain, otherwise the reason.
+        status: RpcStatus,
+    },
+}
+
+/// A local call the machine refused. No frame was produced, and the session goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalError {
+    /// The session is not Ready (handshake, draining after a GOAWAY either way, or closed).
+    NotReady,
+    /// `max_streams` streams are open.
+    TooManyStreams,
+    /// Our stream-ID space is exhausted; the session must be replaced.
+    IdsExhausted,
+    /// No such open stream, or our half of it is closed.
+    NoStream,
+    /// No control-event credit left on that stream: wait for the peer's STREAM_CREDIT.
+    NoCredit,
+    /// A credit grant of 0, or one that would overflow the peer's allowance.
+    BadGrant,
+    /// `hello_verified` without the peer's HELLO (or HELLO_ACK) received first.
+    NoHello,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamState {
+    local_open: bool,
+    peer_open: bool,
+    /// EVENTs we may still send on this stream.
+    our_credits: u32,
+    /// EVENTs the peer may still send on this stream.
+    peer_allowance: u32,
+}
+
+/// One `nvrpc/1` session.
+#[derive(Debug)]
+pub struct Session {
+    side: Side,
+    config: SessionConfig,
+    phase: Phase,
+    created_ms: u64,
+    hello_received: bool,
+    negotiated: Option<Negotiated>,
+    ids: StreamIds,
+    last_local: u64,
+    streams: BTreeMap<u64, StreamState>,
+    last_rx_ms: u64,
+    next_nonce: u64,
+    outstanding_ping: Option<(u64, u64)>,
+    goaway_sent_last: Option<u64>,
+    goaway_received_last: Option<u64>,
+    drain_deadline_ms: Option<u64>,
+}
+
+impl Session {
+    /// A new session at `now_ms`, before any frame.
+    pub fn new(side: Side, config: SessionConfig, now_ms: u64) -> Session {
+        Session {
+            side,
+            config,
+            phase: Phase::Handshake,
+            created_ms: now_ms,
+            hello_received: false,
+            negotiated: None,
+            ids: StreamIds::new(side),
+            last_local: 0,
+            streams: BTreeMap::new(),
+            last_rx_ms: now_ms,
+            next_nonce: 1,
+            outstanding_ping: None,
+            goaway_sent_last: None,
+            goaway_received_last: None,
+            drain_deadline_ms: None,
+        }
+    }
+
+    /// The phase.
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The streams open now, ascending.
+    pub fn open_streams(&self) -> Vec<u64> {
+        self.streams.keys().copied().collect()
+    }
+
+    /// The frame-decoder limits for this session (nv-stx7's #432 advisory (c)). Before Ready these are
+    /// `DecodeLimits::PRE_HELLO`; after, the agreed `max_frame_body`, with `INLINE_PAYLOAD` defined only when
+    /// `inline.small-payload` is in the enabled set.
+    pub fn decode_limits(&self) -> DecodeLimits {
+        match self.negotiated {
+            None => DecodeLimits::PRE_HELLO,
+            Some(n) => DecodeLimits {
+                max_body: n.limits.max_frame_body,
+                inline_payload: n.features.contains(Feature::INLINE_SMALL_PAYLOAD),
+            },
+        }
+    }
+
+    fn close(&mut self, status: RpcStatus) -> Vec<Action> {
+        self.phase = Phase::Closed;
+        self.streams.clear();
+        vec![Action::Close { status }]
+    }
+
+    fn violation(&mut self) -> Vec<Action> {
+        self.close(RpcStatus::ProtocolViolation)
+    }
+
+    fn send(&self, t: FrameType, stream_id: u64, body: Vec<u8>) -> Option<Action> {
+        let len = u32::try_from(body.len()).ok()?;
+        let header = FrameHeader::new(t, 0, stream_id, len, self.decode_limits()).ok()?;
+        Some(Action::Send { header, body })
+    }
+
+    /// Feeds one received frame (its header and body bytes) at `now_ms`.
+    pub fn on_frame(&mut self, h: FrameHeader, body: &[u8], now_ms: u64) -> Vec<Action> {
+        if self.phase == Phase::Closed {
+            return Vec::new();
+        }
+        self.last_rx_ms = now_ms;
+        // SESSION_ERROR: the peer ends the session, in any phase (it is how a peer refuses our HELLO). Its body
+        // (SEAM-20 ErrorStatus) is the service's to read.
+        if h.frame_type() == FrameType::SessionError {
+            self.phase = Phase::Closed;
+            self.streams.clear();
+            return Vec::new();
+        }
+        let expected_hello = match self.side {
+            Side::Acceptor => FrameType::Hello,
+            Side::Initiator => FrameType::HelloAck,
+        };
+        if self.phase == Phase::Handshake {
+            // SEAM-08 INV-RPC-18: no application work before the authenticated handshake completes (§3.6 rule 1).
+            if h.frame_type() == expected_hello && !self.hello_received {
+                self.hello_received = true;
+                return Vec::new();
+            }
+            return self.violation();
+        }
+        match h.frame_type() {
+            FrameType::Hello | FrameType::HelloAck => self.violation(),
+            FrameType::Ping => self.on_ping(body),
+            FrameType::Pong => self.on_pong(body),
+            FrameType::GoAway => self.on_goaway(body, now_ms),
+            FrameType::StreamCredit => self.on_credit(h, body),
+            FrameType::Request => self.on_request(h),
+            FrameType::Response | FrameType::Event | FrameType::Cancel => self.on_stream_frame(h),
+            FrameType::SessionError => Vec::new(), // handled above
+        }
+    }
+
+    fn on_ping(&mut self, body: &[u8]) -> Vec<Action> {
+        let Ok(p) = proto::Ping::decode(body) else {
+            return self.violation();
+        };
+        let pong = proto::Ping { nonce: p.nonce }.encode_to_vec();
+        self.send(FrameType::Pong, 0, pong).into_iter().collect()
+    }
+
+    fn on_pong(&mut self, body: &[u8]) -> Vec<Action> {
+        let Ok(p) = proto::Ping::decode(body) else {
+            return self.violation();
+        };
+        match self.outstanding_ping {
+            Some((nonce, _)) if nonce == p.nonce => {
+                self.outstanding_ping = None;
+                Vec::new()
+            }
+            _ => self.violation(),
+        }
+    }
+
+    fn on_goaway(&mut self, body: &[u8], now_ms: u64) -> Vec<Action> {
+        let Ok(g) = proto::GoAway::decode(body) else {
+            return self.violation();
+        };
+        if GoAwayReason::from_wire(g.reason).is_none() {
+            return self.violation();
+        }
+        let last = g.last_accepted_stream;
+        // It names one of our streams (or none), never one we have not opened yet.
+        if last != 0 && (!self.side.opens(last) || last > self.last_local) {
+            return self.violation();
+        }
+        // A later GOAWAY may lower the mark, never raise it.
+        if self.goaway_received_last.is_some_and(|prev| last > prev) {
+            return self.violation();
+        }
+        self.goaway_received_last = Some(last);
+        let unprocessed: Vec<u64> = self
+            .streams
+            .keys()
+            .copied()
+            .filter(|id| self.side.opens(*id) && *id > last)
+            .collect();
+        for id in &unprocessed {
+            self.streams.remove(id);
+        }
+        let budget = u64::from(g.drain_budget_ms.min(self.config.session_drain_ms));
+        let deadline = now_ms.saturating_add(budget);
+        self.drain_deadline_ms = Some(self.drain_deadline_ms.map_or(deadline, |d| d.min(deadline)));
+        self.phase = Phase::Draining;
+        if unprocessed.is_empty() {
+            Vec::new()
+        } else {
+            vec![Action::Unprocessed(unprocessed)]
+        }
+    }
+
+    fn on_credit(&mut self, h: FrameHeader, body: &[u8]) -> Vec<Action> {
+        // OD-RPC-20 default (a): no session-scoped credit is defined, so STREAM_CREDIT on stream 0 is refused.
+        if h.stream_id() == 0 {
+            return self.violation();
+        }
+        let Ok(c) = proto::Credit::decode(body) else {
+            return self.violation();
+        };
+        if c.events == 0 {
+            return self.violation();
+        }
+        // A credit for a stream that has just closed is not an error.
+        let Some(s) = self.streams.get_mut(&h.stream_id()) else {
+            return Vec::new();
+        };
+        match s.our_credits.checked_add(c.events) {
+            Some(v) => {
+                s.our_credits = v;
+                Vec::new()
+            }
+            None => self.violation(),
+        }
+    }
+
+    fn initial_credits(&self) -> u32 {
+        self.negotiated
+            .map_or(0, |n| n.limits.initial_event_credits)
+    }
+
+    fn max_streams(&self) -> usize {
+        self.negotiated.map_or(0, |n| {
+            usize::try_from(n.limits.max_streams).unwrap_or(usize::MAX)
+        })
+    }
+
+    fn on_request(&mut self, h: FrameHeader) -> Vec<Action> {
+        let id = h.stream_id();
+        if self.ids.accept_peer(id).is_err() {
+            return self.violation();
+        }
+        // After our GOAWAY, a stream above the mark we sent is never processed (§3.22).
+        if self.goaway_sent_last.is_some_and(|mark| id > mark) {
+            return Vec::new();
+        }
+        if self.streams.len() >= self.max_streams() {
+            return self.violation();
+        }
+        let credits = self.initial_credits();
+        self.streams.insert(
+            id,
+            StreamState {
+                local_open: true,
+                peer_open: h.flags() & END_STREAM == 0,
+                our_credits: credits,
+                peer_allowance: credits,
+            },
+        );
+        Vec::new()
+    }
+
+    fn on_stream_frame(&mut self, h: FrameHeader) -> Vec<Action> {
+        let id = h.stream_id();
+        // Frames on a peer stream we ignored after our GOAWAY are ignored with it.
+        if !self.streams.contains_key(&id)
+            && self.side.peer().opens(id)
+            && self.goaway_sent_last.is_some_and(|mark| id > mark)
+        {
+            return Vec::new();
+        }
+        let Some(s) = self.streams.get_mut(&id) else {
+            return self.violation();
+        };
+        if !s.peer_open {
+            return self.violation();
+        }
+        if h.frame_type() == FrameType::Event {
+            // §3.12: control-event credits bound the events queued per stream.
+            match s.peer_allowance.checked_sub(1) {
+                Some(v) => s.peer_allowance = v,
+                None => return self.violation(),
+            }
+        }
+        if h.flags() & END_STREAM != 0 {
+            s.peer_open = false;
+        }
+        self.reap(id);
+        Vec::new()
+    }
+
+    fn reap(&mut self, id: u64) {
+        if self
+            .streams
+            .get(&id)
+            .is_some_and(|s| !s.local_open && !s.peer_open)
+        {
+            self.streams.remove(&id);
+        }
+    }
+
+    /// Moves to Ready after the service has verified the peer's HELLO (or HELLO_ACK) and negotiated (SEAM-13/14 checks,
+    /// then [`crate::hello::negotiate_hello`]). The only path to Ready.
+    pub fn hello_verified(
+        &mut self,
+        negotiated: Negotiated,
+        now_ms: u64,
+    ) -> Result<(), LocalError> {
+        if self.phase != Phase::Handshake {
+            return Err(LocalError::NotReady);
+        }
+        if !self.hello_received {
+            return Err(LocalError::NoHello);
+        }
+        self.negotiated = Some(negotiated);
+        self.phase = Phase::Ready;
+        self.last_rx_ms = now_ms;
+        Ok(())
+    }
+
+    /// Opens a stream of ours (the caller then sends its REQUEST). Ready only, and never after a GOAWAY either way.
+    pub fn open_stream(&mut self) -> Result<u64, LocalError> {
+        if self.phase != Phase::Ready {
+            return Err(LocalError::NotReady);
+        }
+        if self.streams.len() >= self.max_streams() {
+            return Err(LocalError::TooManyStreams);
+        }
+        let id = self.ids.next_local().ok_or(LocalError::IdsExhausted)?;
+        self.last_local = id;
+        let credits = self.initial_credits();
+        self.streams.insert(
+            id,
+            StreamState {
+                local_open: true,
+                peer_open: true,
+                our_credits: credits,
+                peer_allowance: credits,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Records that we sent END_STREAM on `stream_id`.
+    pub fn local_end(&mut self, stream_id: u64) -> Result<(), LocalError> {
+        let s = self
+            .streams
+            .get_mut(&stream_id)
+            .filter(|s| s.local_open)
+            .ok_or(LocalError::NoStream)?;
+        s.local_open = false;
+        self.reap(stream_id);
+        Ok(())
+    }
+
+    /// Spends one of our control-event credits before the caller sends an EVENT on `stream_id`.
+    pub fn send_event(&mut self, stream_id: u64) -> Result<(), LocalError> {
+        let s = self
+            .streams
+            .get_mut(&stream_id)
+            .filter(|s| s.local_open)
+            .ok_or(LocalError::NoStream)?;
+        s.our_credits = s.our_credits.checked_sub(1).ok_or(LocalError::NoCredit)?;
+        Ok(())
+    }
+
+    /// Returns `events` control-event credits to the peer on `stream_id`: the STREAM_CREDIT frame to send.
+    pub fn grant_credit(&mut self, stream_id: u64, events: u32) -> Result<Action, LocalError> {
+        if events == 0 {
+            return Err(LocalError::BadGrant);
+        }
+        let limits = self.decode_limits();
+        let s = self
+            .streams
+            .get_mut(&stream_id)
+            .filter(|s| s.peer_open)
+            .ok_or(LocalError::NoStream)?;
+        s.peer_allowance = s
+            .peer_allowance
+            .checked_add(events)
+            .ok_or(LocalError::BadGrant)?;
+        let body = proto::Credit { events }.encode_to_vec();
+        let len = u32::try_from(body.len()).map_err(|_| LocalError::BadGrant)?;
+        let header = FrameHeader::new(FrameType::StreamCredit, 0, stream_id, len, limits)
+            .map_err(|_| LocalError::BadGrant)?;
+        Ok(Action::Send { header, body })
+    }
+
+    /// Starts draining: sends GOAWAY with the highest peer stream we accepted and our drain budget.
+    pub fn start_drain(&mut self, reason: GoAwayReason, now_ms: u64) -> Vec<Action> {
+        if !matches!(self.phase, Phase::Ready | Phase::Draining) {
+            return Vec::new();
+        }
+        let last = self.ids.last_peer();
+        self.goaway_sent_last = Some(self.goaway_sent_last.map_or(last, |m| m.min(last)));
+        let deadline = now_ms.saturating_add(u64::from(self.config.session_drain_ms));
+        self.drain_deadline_ms = Some(self.drain_deadline_ms.map_or(deadline, |d| d.min(deadline)));
+        self.phase = Phase::Draining;
+        let body = proto::GoAway {
+            last_accepted_stream: last,
+            reason: reason.code(),
+            drain_budget_ms: self.config.session_drain_ms,
+        }
+        .encode_to_vec();
+        self.send(FrameType::GoAway, 0, body).into_iter().collect()
+    }
+
+    /// The timer: the hello timeout, liveness and the drain budget (§3.6 rules 2-3, §3.22).
+    pub fn poll(&mut self, now_ms: u64) -> Vec<Action> {
+        match self.phase {
+            Phase::Closed => Vec::new(),
+            Phase::Handshake => {
+                if now_ms.saturating_sub(self.created_ms) >= self.config.hello_timeout_ms {
+                    self.close(RpcStatus::DeadlineExceeded)
+                } else {
+                    Vec::new()
+                }
+            }
+            Phase::Ready | Phase::Draining => {
+                if self.phase == Phase::Draining {
+                    if self.streams.is_empty() {
+                        return self.close(RpcStatus::Ok);
+                    }
+                    if self.drain_deadline_ms.is_some_and(|d| now_ms >= d) {
+                        let open = self.open_streams();
+                        let mut out = vec![Action::Abandoned(open)];
+                        out.extend(self.close(RpcStatus::DeadlineExceeded));
+                        return out;
+                    }
+                }
+                self.liveness(now_ms)
+            }
+        }
+    }
+
+    fn liveness(&mut self, now_ms: u64) -> Vec<Action> {
+        let interval = self.config.ping_interval_ms.max(1);
+        match self.outstanding_ping {
+            Some((_, sent_ms)) => {
+                // Each full interval without the PONG is one miss; the outstanding PING is never replaced, so a late
+                // PONG still matches.
+                let misses = now_ms
+                    .saturating_sub(sent_ms)
+                    .checked_div(interval)
+                    .unwrap_or(u64::MAX);
+                if misses >= u64::from(self.config.ping_miss_limit) {
+                    self.close(RpcStatus::DeadlineExceeded)
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                if now_ms.saturating_sub(self.last_rx_ms) < interval {
+                    return Vec::new();
+                }
+                let nonce = self.next_nonce;
+                self.next_nonce = self.next_nonce.wrapping_add(1);
+                self.outstanding_ping = Some((nonce, now_ms));
+                let body = proto::Ping { nonce }.encode_to_vec();
+                self.send(FrameType::Ping, 0, body).into_iter().collect()
+            }
+        }
+    }
+}

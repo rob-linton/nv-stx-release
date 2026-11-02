@@ -136,7 +136,9 @@ def render():
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "--check":
+    # A bare `--check`, or a path starting with `-`, is a usage error: it must never write a file named after a flag
+    # and exit 0 (nv-stx7's #432 advisory (a)).
+    if len(argv) == 3 and argv[1] == "--check" and not argv[2].startswith("-"):
         with open(argv[2], encoding="utf-8") as f:
             have = f.read()
         if have != render():
@@ -144,7 +146,7 @@ def main(argv):
             return 1
         print(f"ok: {len(cases())} cases")
         return 0
-    if len(argv) != 2:
+    if len(argv) != 2 or argv[1].startswith("-"):
         print(__doc__, file=sys.stderr)
         return 2
     with open(argv[1], "w", encoding="utf-8") as f:

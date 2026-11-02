@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.2
+// x-nv-stx-seam-version: 0.3
 //
 // nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
 // are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and
@@ -7,7 +7,8 @@
 // mirrors this file by hand until an `xtask codegen` generator is registered, and the golden fixtures in
 // fixtures/hello.v1/ hold the two together.
 //
-// GOAWAY, PING/PONG, STREAM_CREDIT and SESSION_ERROR (which carries SEAM-20's ErrorStatus) follow in a later minor.
+// SEAM-08 0.3 adds the GOAWAY, PING/PONG and STREAM_CREDIT bodies. SESSION_ERROR follows once SEAM-20's
+// schemas/errors/error-status.v1.proto exists (it carries ErrorStatus).
 
 syntax = "proto3";
 
@@ -76,4 +77,27 @@ message Hello {
 message HelloAck {
   Hello hello = 1;
   uint32 cap_key_id = 2;                      // never 0; names this session's capability MAC key (SEAM-14 §3.15)
+}
+
+// GOAWAY (0x40, stream 0; §3.6 rule 11, §3.22).
+message GoAway {
+  uint64 last_accepted_stream = 1;            // highest receiver-opened stream the sender accepted; 0 = none
+  uint32 reason = 2;                          // GoAwayReason code; 0 invalid
+  uint32 drain_budget_ms = 3;                 // the sender's drain budget; the receiver uses min(this, its own)
+}
+
+// GoAwayReason codes (append-only; a code this release does not know is read as DRAIN, §5 staged rollout):
+//   1 DRAIN                       storage or LB drain (§3.22)
+//   2 ADMISSION_REFRESH_FAILED    §3.6 rule 4
+//   3 CAP_KEY_ROTATION            §3.6 rule 5
+//   4 REVOKED                     identity, admission or role authorization revoked (§3.6 rule 4)
+
+// PING (0x30) and PONG (0x31), stream 0: a PONG echoes its PING's nonce (§3.6 rule 10).
+message Ping {
+  fixed64 nonce = 1;
+}
+
+// STREAM_CREDIT (0x21): control-event credits returned to the peer for one stream (§3.12, §3.6 rule 9).
+message Credit {
+  uint32 events = 1;                          // >= 1
 }

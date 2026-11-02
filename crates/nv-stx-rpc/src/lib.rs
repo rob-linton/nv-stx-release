@@ -5,7 +5,9 @@
 //! §3.3 stream-ID rules ([`session`]) and the §6.1 status numbering ([`status`]); P3b-0 adds the §5 feature registry
 //! ([`features`]) and the §3.6 HELLO negotiation rules (versions, features, limits, in [`session`]); P3b-1 (SEAM-08
 //! 0.2) adds the HELLO / HELLO_ACK protobuf bodies ([`proto`], `schemas/rpc/v1/envelope.proto`) and their structural
-//! validation and negotiation ([`hello`]). The other session bodies and the session state machine arrive with P3b-2.
+//! validation and negotiation ([`hello`]); P3b-2 (SEAM-08 0.3) adds the GOAWAY, PING/PONG and STREAM_CREDIT bodies and
+//! the sans-I/O session state machine ([`machine`], §3.6 rules 8-12). The SESSION_ERROR body waits for SEAM-20's
+//! `ErrorStatus` wire form.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -17,9 +19,10 @@
 pub mod features;
 pub mod frame;
 pub mod hello;
+pub mod machine;
 pub mod proto;
 pub mod session;
 pub mod status;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md`).
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.3";

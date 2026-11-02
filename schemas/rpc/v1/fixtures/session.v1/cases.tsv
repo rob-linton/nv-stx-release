@@ -1,0 +1,12 @@
+# name	message	body	fields
+goaway-drain	goaway	0807100118b0ea01	7,1,30000
+goaway-none-accepted	goaway	1002188827	0,2,5000
+goaway-cap-key-rotation	goaway	08ffffffffffffffffff011003	18446744073709551615,3,0
+goaway-revoked-max-budget	goaway	088020100418ffffffff0f	4096,4,4294967295
+goaway-empty	goaway		0,0,0
+ping-one	ping	090100000000000000	1
+ping-max	ping	09ffffffffffffffff	18446744073709551615
+ping-pattern	ping	090807060504030201	72623859790382856
+credit-one	credit	0801	1
+credit-16	credit	0810	16
+credit-max	credit	08ffffffff0f	4294967295
