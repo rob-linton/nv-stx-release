@@ -13,9 +13,15 @@
 //! after the arms, and a falsification arm adds a 1 µs busy-wait that must show up as +1 µs ± 20 % at p50; either
 //! failing makes the run `NoData` for performance. A debug build is a smoke run and always `NoData`.
 //!
-//! Not here (open points, design note §5.2): CPU pinning (the window pins with `taskset`), the zero-allocation half
-//! of M3 (a counting allocator needs `unsafe`), and M1/M4-M6 (a sandboxed spawn from outside the crate needs a plan
-//! type the public API does not offer).
+//! M3's zero-allocation half (T5-02): the example installs the counting allocator (`nv-stx-alloc-count`, SEAM-01 0.18,
+//! CT-WS-56) as its global allocator. After the timed arms, with the cache primed, it counts the same empty-plan calls
+//! on this thread, between a positive control (a 4096-byte `Vec` must count) before and after. The report's
+//! `zero_allocation.verdict` is `pass`, `FAIL (allocates)`, or `NoData (counter not live)` when a control fails. The
+//! counter adds work only to allocations, and the timed arms make none, so their timings are unaffected. The example
+//! is never packaged (INV-WS-50).
+//!
+//! Not here (open points, design note §5.2): CPU pinning (the window pins with `taskset`) and M1/M4-M6 (a sandboxed
+//! spawn from outside the crate needs a plan type the public API does not offer).
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // test tooling reports on stdout and stderr (SEAM-01 §3.11)
 
@@ -24,7 +30,21 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_extension::resolver::PlanCache;
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// Empty-plan calls counted for the zero-allocation half (T5-02).
+const ZERO_ALLOC_CALLS: usize = 10_000;
+
+/// The counter's positive control: a 4096-byte `Vec` must count at least one allocation and 4096 bytes.
+fn counter_live() -> bool {
+    let (v, s) = count(|| vec![0u8; 4096]);
+    black_box(&v);
+    s.allocs >= 1 && s.bytes >= 4096
+}
 
 /// SEAM-16 §8 [PROPOSED] target for the empty-plan path.
 const TARGET_P99_ADDED_NS: f64 = 1000.0;
@@ -173,6 +193,23 @@ fn m3(o: &Options) -> ExitCode {
     });
     let (post_ok, post_a, post_b) = self_test();
 
+    // T5-02's zero-allocation half: the same empty-plan calls, counted on this thread with the cache primed
+    let control_pre = counter_live();
+    let ((), za) = count(|| {
+        for _ in 0..ZERO_ALLOC_CALLS {
+            empty_plan(&mut cache, &mut lookup_failed);
+        }
+    });
+    let control_post = counter_live();
+    let control_ok = control_pre && control_post;
+    let za_verdict = if !control_ok {
+        "NoData (counter not live)"
+    } else if za.allocs == 0 && za.reallocs == 0 && za.bytes == 0 {
+        "pass"
+    } else {
+        "FAIL (allocates)"
+    };
+
     let b = stats::Arm::new(baseline, SEED);
     let e = stats::Arm::new(empty, SEED ^ 1);
     let s = stats::Arm::new(spun, SEED ^ 2);
@@ -203,7 +240,8 @@ fn m3(o: &Options) -> ExitCode {
          \"added_ns\":{{\"p50\":{added_p50:.2},\"p50_verdict\":\"{verdict_p50}\",\
          \"p99\":{added_p99:.2},\"p99_verdict\":\"{verdict_p99}\"}},\
          \"falsification\":{{\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{spin_shift:.1},\"detected\":{falsification_detected}}},\
-         \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"zero_allocation\":\"pending (counting allocator not built)\",\
+         \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"zero_allocation\":{{\"calls\":{ZERO_ALLOC_CALLS},\"allocs\":{},\"reallocs\":{},\"bytes\":{},\
+         \"control_ok\":{control_ok},\"verdict\":\"{za_verdict}\"}},\
          \"cpu_pinning\":\"not set by the harness (window pins with taskset)\",\
          \"performance_outcome\":\"{performance_outcome}\"}}",
         if debug { "debug" } else { "release" },
@@ -213,6 +251,9 @@ fn m3(o: &Options) -> ExitCode {
         b.json(),
         e.json(),
         s.json(),
+        za.allocs,
+        za.reallocs,
+        za.bytes,
     );
     println!("{j}");
 

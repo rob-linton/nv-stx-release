@@ -7,20 +7,37 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The built example, which must not be older than its source: a build that skips examples (`--test`, `--lib`) can
-/// leave a stale executable, and a run against it proves nothing about the current code (observed while writing this
-/// test). Missing or stale is a failure, never a skip.
+/// The built example, which must not be older than its source or than any library source it links: a build that skips
+/// examples (`--test`, `--lib`, `--examples`, which builds only the example's test harness) can leave a stale
+/// executable, and a run against it proves nothing about the current code. Observed twice: while writing this test,
+/// and when a `--examples` run left an example built before a `src/resolver.rs` change, so the zero-allocation
+/// falsification read `pass`. Missing or stale is a failure, never a skip.
 fn example() -> PathBuf {
     let exe = find_example();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hook_overhead.rs");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+    let mut sources = vec![dir.join("examples/hook_overhead.rs")];
+    rust_files(&dir.join("src"), &mut sources);
+    let newest = sources.iter().max_by_key(|p| mtime(p)).unwrap();
     assert!(
-        mtime(&exe) >= mtime(&src),
+        mtime(&exe) >= mtime(newest),
         "{} is older than {}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)",
         exe.display(),
-        src.display()
+        newest.display()
     );
     exe
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
 }
 
 /// `<target>/<profile>/examples/hook_overhead` (the uplifted name), else the newest `hook_overhead-<hash>`.
@@ -75,6 +92,13 @@ fn hook_overhead_m3_smoke_run_reports_no_data_in_debug() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"quantity\":\"M3\""), "{text}");
     assert!(text.contains("\"lookup_failed\":false"), "{text}");
+    // T5-02's zero-allocation half (any build): the counter was live and the empty-plan path allocated nothing
+    assert!(
+        text.contains(
+            "\"allocs\":0,\"reallocs\":0,\"bytes\":0,\"control_ok\":true,\"verdict\":\"pass\""
+        ),
+        "{text}"
+    );
     // the test profile is a debug build: never performance evidence
     if cfg!(debug_assertions) {
         assert!(text.contains("\"build\":\"debug\""), "{text}");
