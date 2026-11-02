@@ -1,0 +1,782 @@
+//! SEAM-03 §3.16 "Wire form v1" (0.14): the logical messages of `schemas/rpc/md-lb-adapter.v1.proto` for
+//! `LookupCredential`, `ReadPolicyState` and `ResolveRead`, and their strict conversion to and from the
+//! [`super`] types.
+//!
+//! - **Decode:**
+//!   1. prost wire decode;
+//!   2. a strict conversion: exact ID lengths, IDs and generations never zero, every SEAM-02 DM-CBE field consumed
+//!      whole, only listed codes, explicit presence;
+//!   3. the fixed-shape check of the operation (`check_shape`, or `check_against` for an answer).
+//!
+//!   Every failure is a [`ShapeReject`], refused before any read. Its C2 status is SEAM-08's.
+//! - **Encode:** runs the same shape checks first, so a writer cannot send what a reader refuses.
+//! - **Secret:** `CredentialAnswer.k_signing` is wiped from every buffer this module owns: the decoded prost field
+//!   after it is copied into the [`SigningKey`], and the encoded bytes, which are returned in a [`Zeroizing`].
+//!
+//! The prost mirrors in [`pb`] are hand-written from the proto and held to it by the golden fixtures in
+//! `schemas/rpc/fixtures/md-lb-adapter/v1/` (`tools/fixture-ref/md_lb_adapter.py`).
+
+use nv_stx_types::generation::{EndpointGeneration, InstanceGeneration, PolicyGeneration};
+use nv_stx_types::id::{
+    BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, PrincipalId,
+};
+use nv_stx_types::{
+    BucketContext, ByteRange, Cbe, CredentialRef, DomainError, InstanceRef, NamespaceScope,
+    PolicyGuardKey, PolicyGuardSet, PublicVersionSelector, VersionKind, VersionSeq,
+};
+use prost::Message;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::{
+    CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan, LbVerifiedContext,
+    LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken, ReadPolicyState, ResolveRead,
+    ShapeReject, SigningKey, release_state_code, release_state_from_code,
+};
+
+/// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
+pub const ETAG_MAX: usize = 64;
+/// `GuardAnswer.state` codes.
+pub const GUARD_PRESENT: u32 = 1;
+/// `GuardAnswer.state` codes.
+pub const GUARD_ABSENT: u32 = 2;
+
+/// The prost mirrors of `md-lb-adapter.v1.proto` (package `nvstx.md.lb.v1`), for SEAM-08's `meta.proto` to embed.
+pub mod pb {
+    /// `LookupCredentialRequest`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LookupCredentialRequest {
+        #[prost(bytes = "vec", tag = "1")]
+        pub endpoint: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub endpoint_generation: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub access_key_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub date: Vec<u8>,
+        #[prost(string, tag = "5")]
+        pub region: String,
+    }
+
+    /// `CredentialRestriction`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct CredentialRestriction {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        pub buckets: Vec<Vec<u8>>,
+        #[prost(string, repeated, tag = "2")]
+        pub actions: Vec<String>,
+    }
+
+    /// `CredentialAnswer`. `Debug` is redacted: `k_signing` is a secret.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct CredentialAnswer {
+        #[prost(bytes = "vec", tag = "1")]
+        pub k_signing: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub credential: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub principal: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub namespace_id: Vec<u8>,
+        #[prost(message, optional, tag = "5")]
+        pub restriction: Option<CredentialRestriction>,
+        #[prost(uint64, tag = "6")]
+        pub not_after_ms: u64,
+    }
+
+    impl core::fmt::Debug for CredentialAnswer {
+        // SEAM-03 INV-MD-34: the signing key is never rendered
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("CredentialAnswer")
+                .field("k_signing", &"<redacted>")
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `ReadPolicyStateRequest`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ReadPolicyStateRequest {
+        #[prost(bytes = "vec", tag = "1")]
+        pub endpoint: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub endpoint_generation: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub credential: Vec<u8>,
+        #[prost(bytes = "vec", repeated, tag = "4")]
+        pub guard_keys: Vec<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub bucket: Option<Vec<u8>>,
+    }
+
+    /// `GuardAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct GuardAnswer {
+        #[prost(bytes = "vec", tag = "1")]
+        pub key: Vec<u8>,
+        #[prost(uint32, tag = "2")]
+        pub state: u32,
+        #[prost(uint64, tag = "3")]
+        pub generation: u64,
+    }
+
+    /// `PolicyStateAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PolicyStateAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub guards: Vec<GuardAnswer>,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub bucket_context: Option<Vec<u8>>,
+    }
+
+    /// `LbVerifiedContext`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LbVerifiedContext {
+        #[prost(bytes = "vec", tag = "1")]
+        pub endpoint: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub endpoint_generation: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub scope: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub principal: Vec<u8>,
+        #[prost(bytes = "vec", tag = "5")]
+        pub credential: Vec<u8>,
+        #[prost(uint64, tag = "6")]
+        pub policy_generation: u64,
+        #[prost(bytes = "vec", tag = "7")]
+        pub guards: Vec<u8>,
+    }
+
+    /// `ResolveReadRequest`. The key is customer data: `Debug` shows only its length.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ResolveReadRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub bucket: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub version: Vec<u8>,
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub range: Option<Vec<u8>>,
+        #[prost(uint32, tag = "6")]
+        pub window_pages: u32,
+    }
+
+    impl core::fmt::Debug for ResolveReadRequest {
+        // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ResolveReadRequest")
+                .field("key_len", &self.key.len())
+                .field("window_pages", &self.window_pages)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `InstanceRef`, wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef` (mirrored, not imported).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct InstanceRef {
+        #[prost(bytes = "vec", tag = "1")]
+        pub instance_id: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub generation: u64,
+    }
+
+    /// `CandidateHolder`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct CandidateHolder {
+        #[prost(message, optional, tag = "1")]
+        pub worker: Option<InstanceRef>,
+        #[prost(uint64, tag = "2")]
+        pub local_encoded_bytes: u64,
+    }
+
+    /// `PageSummary`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PageSummary {
+        #[prost(uint32, tag = "1")]
+        pub page: u32,
+        #[prost(uint64, tag = "2")]
+        pub logical_start: u64,
+        #[prost(uint64, tag = "3")]
+        pub logical_len: u64,
+        #[prost(message, repeated, tag = "4")]
+        pub candidates: Vec<CandidateHolder>,
+        #[prost(bytes = "vec", tag = "5")]
+        pub layout: Vec<u8>,
+    }
+
+    /// `LbReadPlan`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LbReadPlan {
+        #[prost(bytes = "vec", tag = "1")]
+        pub plan: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub generation: Vec<u8>,
+        #[prost(uint64, tag = "3")]
+        pub version_seq: u64,
+        #[prost(uint32, tag = "4")]
+        pub kind: u32,
+        #[prost(uint64, tag = "5")]
+        pub logical_length: u64,
+        #[prost(bytes = "vec", tag = "6")]
+        pub etag: Vec<u8>,
+        #[prost(uint32, tag = "7")]
+        pub release_state: u32,
+        #[prost(message, repeated, tag = "8")]
+        pub pages: Vec<PageSummary>,
+        #[prost(uint64, tag = "9")]
+        pub placement_generation: u64,
+        #[prost(uint32, tag = "10")]
+        pub ttl_ms: u32,
+        #[prost(uint32, tag = "11")]
+        pub confidence: u32,
+    }
+}
+
+const OP_CRED: &str = "LookupCredential";
+const OP_POLICY: &str = "ReadPolicyState";
+const OP_RESOLVE: &str = "ResolveRead";
+
+fn reject(op: &'static str, why: &'static str) -> ShapeReject {
+    ShapeReject::shape(op, why)
+}
+
+fn wire<M: Message + Default>(bytes: &[u8], op: &'static str) -> Result<M, ShapeReject> {
+    M::decode(bytes).map_err(|_| reject(op, "not a valid protobuf message"))
+}
+
+// SEAM-03 INV-MD-38: an ID field is exactly 16 bytes and never all zero (R1); never read as a default
+fn id<T>(
+    b: &[u8],
+    from: fn([u8; 16]) -> Result<T, DomainError>,
+    op: &'static str,
+    why: &'static str,
+) -> Result<T, ShapeReject> {
+    let a: [u8; 16] = b.try_into().map_err(|_| reject(op, why))?;
+    from(a).map_err(|_| reject(op, why))
+}
+
+// SEAM-02 INV-DM-22: generations start at 1; a 0 is refused, never read as "absent"
+fn generation<T>(
+    v: u64,
+    new: fn(u64) -> Option<T>,
+    op: &'static str,
+    why: &'static str,
+) -> Result<T, ShapeReject> {
+    new(v).ok_or_else(|| reject(op, why))
+}
+
+// SEAM-02 §3.16: a DM-CBE field is the owner's canonical bytes, consumed whole (no trailing byte)
+fn cbe<T: Cbe>(b: &[u8], op: &'static str, why: &'static str) -> Result<T, ShapeReject> {
+    T::from_cbe_slice(b).map_err(|_| reject(op, why))
+}
+
+fn encode<M: Message>(m: &M) -> Vec<u8> {
+    m.encode_to_vec()
+}
+
+// --- LookupCredential ------------------------------------------------------------------------------------------------
+
+/// Encodes a `LookupCredentialRequest` after the §3.16 shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_lookup_credential(r: &LookupCredential) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::LookupCredentialRequest {
+        endpoint: r.endpoint.as_bytes().to_vec(),
+        endpoint_generation: r.endpoint_generation.get(),
+        access_key_id: r.access_key_id.clone(),
+        date: r.date.to_vec(),
+        region: r.region.clone(),
+    }))
+}
+
+/// Decodes a `LookupCredentialRequest` and checks its §3.16 shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_lookup_credential(bytes: &[u8]) -> Result<LookupCredential, ShapeReject> {
+    let w: pb::LookupCredentialRequest = wire(bytes, OP_CRED)?;
+    let r = LookupCredential {
+        endpoint: id(
+            &w.endpoint,
+            EndpointId::from_bytes,
+            OP_CRED,
+            "endpoint is not a 16-byte non-zero id",
+        )?,
+        endpoint_generation: generation(
+            w.endpoint_generation,
+            EndpointGeneration::new,
+            OP_CRED,
+            "endpoint_generation is 0",
+        )?,
+        access_key_id: w.access_key_id,
+        date: w
+            .date
+            .as_slice()
+            .try_into()
+            .map_err(|_| reject(OP_CRED, "date is not 8 bytes"))?,
+        region: w.region,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+fn restriction_to_pb(
+    r: &Option<(Vec<BucketId>, Vec<String>)>,
+) -> Option<pb::CredentialRestriction> {
+    r.as_ref().map(|(b, a)| pb::CredentialRestriction {
+        buckets: b.iter().map(|x| x.as_bytes().to_vec()).collect(),
+        actions: a.clone(),
+    })
+}
+
+/// Encodes a `CredentialAnswer` after its §3.16 shape check. The bytes hold the signing key and are wiped on drop.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_credential_answer(a: &CredentialAnswer) -> Result<Zeroizing<Vec<u8>>, ShapeReject> {
+    a.check_shape()?;
+    // SEAM-03 INV-MD-34: no secret-bearing buffer of this module outlives the call unwiped
+    let mut m = pb::CredentialAnswer {
+        k_signing: a.k_signing.expose().to_vec(),
+        credential: a.credential.to_cbe_vec(),
+        principal: a.principal.as_bytes().to_vec(),
+        namespace_id: a.namespace_id.as_bytes().to_vec(),
+        restriction: restriction_to_pb(&a.restriction),
+        not_after_ms: a.not_after_ms,
+    };
+    let out = Zeroizing::new(m.encode_to_vec());
+    m.k_signing.zeroize();
+    Ok(out)
+}
+
+/// Decodes a `CredentialAnswer`, checks its §3.16 shape and its namespace against the endpoint's, and wipes the
+/// decoded key bytes once they are in the [`SigningKey`].
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field, shape or namespace violation.
+pub fn decode_credential_answer(
+    bytes: &[u8],
+    endpoint_namespace: &NamespaceId,
+) -> Result<CredentialAnswer, ShapeReject> {
+    let mut w: pb::CredentialAnswer = wire(bytes, OP_CRED)?;
+    let key: Result<[u8; 32], _> = w.k_signing.as_slice().try_into();
+    w.k_signing.zeroize();
+    let k_signing = SigningKey::new(key.map_err(|_| reject(OP_CRED, "k_signing is not 32 bytes"))?);
+    let restriction = match w.restriction.take() {
+        None => None,
+        Some(r) => Some((
+            r.buckets
+                .iter()
+                .map(|b| {
+                    id(
+                        b,
+                        BucketId::from_bytes,
+                        OP_CRED,
+                        "restriction bucket is not a 16-byte non-zero id",
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            r.actions,
+        )),
+    };
+    let a = CredentialAnswer {
+        k_signing,
+        credential: cbe::<CredentialRef>(
+            &w.credential,
+            OP_CRED,
+            "credential is not a CredentialRef",
+        )?,
+        principal: id(
+            &w.principal,
+            PrincipalId::from_bytes,
+            OP_CRED,
+            "principal is not a 16-byte non-zero id",
+        )?,
+        namespace_id: id(
+            &w.namespace_id,
+            NamespaceId::from_bytes,
+            OP_CRED,
+            "namespace_id is not a 16-byte non-zero id",
+        )?,
+        restriction,
+        not_after_ms: if w.not_after_ms == 0 {
+            return Err(reject(OP_CRED, "not_after_ms is 0"));
+        } else {
+            w.not_after_ms
+        },
+    };
+    a.check_shape()?;
+    a.check_namespace(endpoint_namespace)?;
+    Ok(a)
+}
+
+// --- ReadPolicyState -------------------------------------------------------------------------------------------------
+
+/// Encodes a `ReadPolicyStateRequest` after the §3.16 shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ReadPolicyStateRequest {
+        endpoint: r.endpoint.as_bytes().to_vec(),
+        endpoint_generation: r.endpoint_generation.get(),
+        credential: r.credential.to_cbe_vec(),
+        guard_keys: r.guard_keys.iter().map(Cbe::to_cbe_vec).collect(),
+        bucket: r.bucket.clone(),
+    }))
+}
+
+/// Decodes a `ReadPolicyStateRequest` and checks its §3.16 shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeReject> {
+    let w: pb::ReadPolicyStateRequest = wire(bytes, OP_POLICY)?;
+    // SEAM-03 INV-MD-34: the count bound holds before any key is decoded
+    if w.guard_keys.len() > super::POLICY_GUARD_KEYS_MAX {
+        return Err(reject(OP_POLICY, "more than 32 guard keys"));
+    }
+    let r = ReadPolicyState {
+        endpoint: id(
+            &w.endpoint,
+            EndpointId::from_bytes,
+            OP_POLICY,
+            "endpoint is not a 16-byte non-zero id",
+        )?,
+        endpoint_generation: generation(
+            w.endpoint_generation,
+            EndpointGeneration::new,
+            OP_POLICY,
+            "endpoint_generation is 0",
+        )?,
+        credential: cbe(
+            &w.credential,
+            OP_POLICY,
+            "credential is not a CredentialRef",
+        )?,
+        guard_keys: w
+            .guard_keys
+            .iter()
+            .map(|k| cbe::<PolicyGuardKey>(k, OP_POLICY, "a guard key is not a PolicyGuardKey"))
+            .collect::<Result<_, _>>()?,
+        bucket: w.bucket,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+fn guard_to_pb((k, g): &(PolicyGuardKey, GuardRead)) -> pb::GuardAnswer {
+    let (state, generation) = match g {
+        GuardRead::Present(n) => (GUARD_PRESENT, n.get()),
+        GuardRead::Absent => (GUARD_ABSENT, 0),
+    };
+    pb::GuardAnswer {
+        key: k.to_cbe_vec(),
+        state,
+        generation,
+    }
+}
+
+fn guard_from_pb(g: &pb::GuardAnswer) -> Result<(PolicyGuardKey, GuardRead), ShapeReject> {
+    let key = cbe::<PolicyGuardKey>(&g.key, OP_POLICY, "a guard key is not a PolicyGuardKey")?;
+    // SEAM-03 INV-MD-38: the state is explicit; 0 or an unlisted state is refused, and the generation is present
+    // exactly when the state is
+    let read = match (g.state, g.generation) {
+        (GUARD_PRESENT, n) => GuardRead::present(n)?,
+        (GUARD_ABSENT, 0) => GuardRead::Absent,
+        (GUARD_ABSENT, _) => return Err(reject(OP_POLICY, "an absent guard carries a generation")),
+        _ => return Err(reject(OP_POLICY, "guard state unspecified or unknown")),
+    };
+    Ok((key, read))
+}
+
+/// Encodes a `PolicyStateAnswer` after checking it against its request (§3.16).
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_policy_state_answer(
+    a: &PolicyStateAnswer,
+    request: &ReadPolicyState,
+) -> Result<Vec<u8>, ShapeReject> {
+    a.check_against(request)?;
+    Ok(encode(&pb::PolicyStateAnswer {
+        guards: a.guards.iter().map(guard_to_pb).collect(),
+        bucket_context: a.bucket.as_ref().map(Cbe::to_cbe_vec),
+    }))
+}
+
+/// Decodes a `PolicyStateAnswer` and checks it against the request it answers (§3.16).
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or answer violation.
+pub fn decode_policy_state_answer(
+    bytes: &[u8],
+    request: &ReadPolicyState,
+) -> Result<PolicyStateAnswer, ShapeReject> {
+    let w: pb::PolicyStateAnswer = wire(bytes, OP_POLICY)?;
+    if w.guards.len() > super::POLICY_GUARD_KEYS_MAX {
+        return Err(reject(OP_POLICY, "more than 32 guard answers"));
+    }
+    let a = PolicyStateAnswer {
+        guards: w
+            .guards
+            .iter()
+            .map(guard_from_pb)
+            .collect::<Result<_, _>>()?,
+        bucket: w
+            .bucket_context
+            .as_deref()
+            .map(|b| cbe::<BucketContext>(b, OP_POLICY, "bucket_context is not a BucketContext"))
+            .transpose()?,
+    };
+    a.check_against(request)?;
+    Ok(a)
+}
+
+// --- ResolveRead -----------------------------------------------------------------------------------------------------
+
+fn ctx_to_pb(c: &LbVerifiedContext) -> pb::LbVerifiedContext {
+    pb::LbVerifiedContext {
+        endpoint: c.endpoint.as_bytes().to_vec(),
+        endpoint_generation: c.endpoint_generation.get(),
+        scope: c.scope.to_cbe_vec(),
+        principal: c.principal.as_bytes().to_vec(),
+        credential: c.credential.to_cbe_vec(),
+        policy_generation: c.policy_generation.get(),
+        guards: c.guards.to_cbe_vec(),
+    }
+}
+
+fn ctx_from_pb(c: &pb::LbVerifiedContext) -> Result<LbVerifiedContext, ShapeReject> {
+    Ok(LbVerifiedContext {
+        endpoint: id(
+            &c.endpoint,
+            EndpointId::from_bytes,
+            OP_RESOLVE,
+            "ctx endpoint is not a 16-byte non-zero id",
+        )?,
+        endpoint_generation: generation(
+            c.endpoint_generation,
+            EndpointGeneration::new,
+            OP_RESOLVE,
+            "ctx endpoint_generation is 0",
+        )?,
+        scope: cbe::<NamespaceScope>(&c.scope, OP_RESOLVE, "ctx scope is not a NamespaceScope")?,
+        principal: id(
+            &c.principal,
+            PrincipalId::from_bytes,
+            OP_RESOLVE,
+            "ctx principal is not a 16-byte non-zero id",
+        )?,
+        credential: cbe(
+            &c.credential,
+            OP_RESOLVE,
+            "ctx credential is not a CredentialRef",
+        )?,
+        policy_generation: generation(
+            c.policy_generation,
+            PolicyGeneration::new,
+            OP_RESOLVE,
+            "ctx policy_generation is 0",
+        )?,
+        guards: cbe::<PolicyGuardSet>(&c.guards, OP_RESOLVE, "ctx guards is not a PolicyGuardSet")?,
+    })
+}
+
+/// Encodes a `ResolveReadRequest` after the §3.16 shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_resolve_read(r: &ResolveRead) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ResolveReadRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+        bucket: r.bucket.as_bytes().to_vec(),
+        key: r.key.clone(),
+        version: r.version.to_cbe_vec(),
+        range: r.range.as_ref().map(Cbe::to_cbe_vec),
+        window_pages: u32::from(r.window_pages),
+    }))
+}
+
+/// Decodes a `ResolveReadRequest` and checks its §3.16 shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
+    let w: pb::ResolveReadRequest = wire(bytes, OP_RESOLVE)?;
+    let ctx = w
+        .ctx
+        .as_ref()
+        .ok_or_else(|| reject(OP_RESOLVE, "ctx is absent"))?;
+    let r = ResolveRead {
+        ctx: ctx_from_pb(ctx)?,
+        bucket: id(
+            &w.bucket,
+            BucketId::from_bytes,
+            OP_RESOLVE,
+            "bucket is not a 16-byte non-zero id",
+        )?,
+        key: w.key,
+        version: cbe::<PublicVersionSelector>(
+            &w.version,
+            OP_RESOLVE,
+            "version is not a PublicVersionSelector",
+        )?,
+        range: w
+            .range
+            .as_deref()
+            .map(|b| cbe::<ByteRange>(b, OP_RESOLVE, "range is not a ByteRange"))
+            .transpose()?,
+        window_pages: u16::try_from(w.window_pages)
+            .map_err(|_| reject(OP_RESOLVE, "window_pages outside 1..=16"))?,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+fn page_to_pb(p: &PageSummary) -> pb::PageSummary {
+    pb::PageSummary {
+        page: p.page,
+        logical_start: p.logical_start,
+        logical_len: p.logical_len,
+        candidates: p
+            .candidates
+            .iter()
+            .map(|c| pb::CandidateHolder {
+                worker: Some(pb::InstanceRef {
+                    instance_id: c.worker.id.as_bytes().to_vec(),
+                    generation: c.worker.generation.get(),
+                }),
+                local_encoded_bytes: c.local_encoded_bytes,
+            })
+            .collect(),
+        layout: p.layout.as_bytes().to_vec(),
+    }
+}
+
+fn page_from_pb(p: &pb::PageSummary) -> Result<PageSummary, ShapeReject> {
+    // SEAM-03 INV-MD-34: the candidate bound holds before any holder is decoded
+    if p.candidates.len() > super::CANDIDATES_MAX {
+        return Err(reject(OP_RESOLVE, "more than 4 candidates"));
+    }
+    let candidates = p
+        .candidates
+        .iter()
+        .map(|c| {
+            let w = c
+                .worker
+                .as_ref()
+                .ok_or_else(|| reject(OP_RESOLVE, "candidate worker is absent"))?;
+            Ok(CandidateHolder {
+                worker: InstanceRef {
+                    id: id(
+                        &w.instance_id,
+                        InstanceId::from_bytes,
+                        OP_RESOLVE,
+                        "candidate worker is not a 16-byte non-zero id",
+                    )?,
+                    generation: generation(
+                        w.generation,
+                        InstanceGeneration::new,
+                        OP_RESOLVE,
+                        "candidate worker generation is 0",
+                    )?,
+                },
+                local_encoded_bytes: c.local_encoded_bytes,
+            })
+        })
+        .collect::<Result<_, ShapeReject>>()?;
+    Ok(PageSummary {
+        page: p.page,
+        logical_start: p.logical_start,
+        logical_len: p.logical_len,
+        candidates,
+        layout: LayoutTag::new(p.layout.clone())?,
+    })
+}
+
+fn kind_code(k: VersionKind) -> u32 {
+    match k {
+        VersionKind::Object => 1,
+        VersionKind::DeleteMarker => 2,
+    }
+}
+
+fn kind_from_code(c: u32) -> Result<VersionKind, ShapeReject> {
+    // SEAM-03 INV-MD-38: 0 and unlisted codes are refused, never read as a default kind
+    match c {
+        1 => Ok(VersionKind::Object),
+        2 => Ok(VersionKind::DeleteMarker),
+        _ => Err(reject(OP_RESOLVE, "kind unspecified or unknown")),
+    }
+}
+
+/// Encodes an `LbReadPlan` after its §3.16 shape check against the request's `window_pages`.
+///
+/// # Errors
+/// The plan's [`ShapeReject`].
+pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>, ShapeReject> {
+    p.check_shape(window_pages)?;
+    if p.etag.len() > ETAG_MAX {
+        return Err(reject(OP_RESOLVE, "etag above 64 bytes"));
+    }
+    Ok(encode(&pb::LbReadPlan {
+        plan: p.plan.0.clone(),
+        generation: p.generation.as_bytes().to_vec(),
+        version_seq: p.version_seq.get(),
+        kind: kind_code(p.kind),
+        logical_length: p.logical_length,
+        etag: p.etag.clone(),
+        release_state: release_state_code(p.release_state),
+        pages: p.pages.iter().map(page_to_pb).collect(),
+        placement_generation: p.placement_generation,
+        ttl_ms: p.ttl_ms,
+        confidence: u32::from(p.confidence),
+    }))
+}
+
+/// Decodes an `LbReadPlan` and checks its §3.16 shape against the request's `window_pages`.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan, ShapeReject> {
+    let w: pb::LbReadPlan = wire(bytes, OP_RESOLVE)?;
+    // SEAM-03 INV-MD-34: the page bound holds before any page is decoded
+    if w.pages.len() > usize::from(window_pages) {
+        return Err(reject(OP_RESOLVE, "more pages than the window"));
+    }
+    if w.etag.len() > ETAG_MAX {
+        return Err(reject(OP_RESOLVE, "etag above 64 bytes"));
+    }
+    let p = LbReadPlan {
+        plan: ReadPlanToken(w.plan),
+        generation: id(
+            &w.generation,
+            InternalGenerationId::from_bytes,
+            OP_RESOLVE,
+            "generation is not a 16-byte non-zero id",
+        )?,
+        version_seq: VersionSeq::new(w.version_seq)
+            .ok_or_else(|| reject(OP_RESOLVE, "version_seq is 0"))?,
+        kind: kind_from_code(w.kind)?,
+        logical_length: w.logical_length,
+        etag: w.etag,
+        release_state: release_state_from_code(w.release_state)
+            .map_err(|_| reject(OP_RESOLVE, "release_state unspecified or unknown"))?,
+        pages: w.pages.iter().map(page_from_pb).collect::<Result<_, _>>()?,
+        placement_generation: w.placement_generation,
+        ttl_ms: w.ttl_ms,
+        confidence: u8::try_from(w.confidence)
+            .map_err(|_| reject(OP_RESOLVE, "confidence above 100"))?,
+    };
+    p.check_shape(window_pages)?;
+    Ok(p)
+}
