@@ -12,11 +12,17 @@ publish.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
 # SEAM-18 §3.12.1 stage meters (nv_stx_telemetry::stage), the one meter the D36 beds parse; L1, no runtime deps
 nv-stx-telemetry = { workspace = true }
+# X5-a (pipeline::engine): SEAM-02 RequestContext, IDs, ObjectKey and ByteRange; SEAM-20 NvStxError. Both L0
+nv-stx-types  = { workspace = true }
+nv-stx-errors = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
 # the zero-allocation-per-item test of the stage runner (D36 rule (a))
 nv-stx-alloc-count = { workspace = true }
+# X5-a: a kernel-minted RequestContext for the engine's admission tests, through the sealed test authority
+# (SEAM-01 layers.toml [mint.dev-only] "nv-stx-kernel/test-doubles", granted to this crate's dev edge; INV-WS-40)
+nv-stx-kernel = { workspace = true, features = ["test-doubles"] }
 
 [lints]
 workspace = true
