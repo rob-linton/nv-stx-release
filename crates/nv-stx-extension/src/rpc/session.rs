@@ -4,7 +4,9 @@
 //! the worker's `HELLO` within the §3.12.3 step 1 deadline, negotiates (`hello::negotiate`) and answers `HELLO_ACK`.
 //! `invoke` runs one metadata gate and returns its outcome. Every worker frame is untrusted input. It is bounded
 //! by `max_control_body`, checked against the §3.12.2 rules before its body is decoded, and any violation
-//! closes the session. Every failure of a gate is an error, never `Continue` (INV-EXT-18).
+//! closes the session. Every failure of a gate is an error, never `Continue` (INV-EXT-18). Bodies are read in place
+//! from the receive buffer by `recv` (SEAM-16 0.13): no copy, no `extensions` map, and a body with more than
+//! `recv::MAX_WORKER_EXTENSIONS` entries is a protocol violation (INV-EXT-76).
 //!
 //! [DESIGN] After a timeout or a violation the session is closed and every later `invoke` fails with
 //! `EXT_WORKER_CRASHED`. The worker is replaced (supervisor, slice 3), so a late result can never be read as the
@@ -23,7 +25,8 @@ use super::frame::{
     FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
 };
 use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
-use super::proto::{self, has_unknown_critical};
+use super::proto;
+use super::recv::{self, ReadError};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
@@ -101,7 +104,8 @@ pub struct BrokerSession<T: Transport> {
 }
 
 enum Recv {
-    Frame(FrameHeader, Vec<u8>),
+    /// The header and the message's length; the body is `buf[HEADER_LEN..len]`, read in place (INV-EXT-76).
+    Frame(FrameHeader, usize),
     Timeout,
     Eof,
 }
@@ -138,8 +142,8 @@ impl<T: Transport> BrokerSession<T> {
         };
         s.send(FrameType::Launch, 0, &launch.encode_to_vec())
             .map_err(StartFailure::Io)?;
-        let (h, body) = match s.recv_until(Instant::now() + hello_deadline) {
-            Ok(Recv::Frame(h, b)) => (h, b),
+        let (h, n) = match s.recv_until(Instant::now() + hello_deadline) {
+            Ok(Recv::Frame(h, n)) => (h, n),
             Ok(Recv::Timeout) => return Err(StartFailure::HelloTimeout),
             Ok(Recv::Eof) => return Err(StartFailure::Io(io::ErrorKind::UnexpectedEof)),
             Err(SessionFault::Io(k)) => return Err(StartFailure::Io(k)),
@@ -153,11 +157,16 @@ impl<T: Transport> BrokerSession<T> {
                 s.violation("first worker frame is not HELLO"),
             ));
         }
-        let hello = match proto::Hello::decode(body.as_slice()) {
-            Ok(m) if !has_unknown_critical(&m.extensions) => m,
-            _ => return Err(StartFailure::Protocol(s.violation("undecodable HELLO"))),
+        // SEAM-16 INV-EXT-76: HELLO is read in place, and its extensions are counted against the cap, not decoded
+        let w = match recv::read_hello(s.body(n)) {
+            Ok(v) if !v.unknown_critical => hello_offer(&v).map_err(StartFailure::Refused),
+            Err(ReadError::TooManyExtensions) => {
+                return Err(StartFailure::Protocol(s.violation("too many extensions")));
+            }
+            Ok(_) | Err(ReadError::Malformed) => {
+                return Err(StartFailure::Protocol(s.violation("undecodable HELLO")));
+            }
         };
-        let w = hello_offer(&hello).map_err(StartFailure::Refused);
         let agreed = match w.and_then(|w| negotiate(&w, offer).map_err(StartFailure::Refused)) {
             Ok(a) => a,
             Err(e) => {
@@ -227,8 +236,8 @@ impl<T: Transport> BrokerSession<T> {
         }
         let until = Instant::now() + deadline;
         loop {
-            let (h, body) = match self.recv_until(until) {
-                Ok(Recv::Frame(h, b)) => (h, b),
+            let (h, n) = match self.recv_until(until) {
+                Ok(Recv::Frame(h, n)) => (h, n),
                 Ok(Recv::Timeout) => {
                     // SEAM-16 INV-EXT-18: a timeout never passes a gate; the worker is cancelled and replaced.
                     self.cancel(stream);
@@ -246,22 +255,31 @@ impl<T: Transport> BrokerSession<T> {
             };
             match h.frame_type {
                 FrameType::InvokeResult if h.stream_id == stream => {
-                    return self.outcome(&body);
+                    return self.outcome(n);
                 }
-                FrameType::Pong => {
-                    // Unsolicited (this session sends no PING yet): harmless, but it must be well formed.
-                    if self.decode::<proto::Ping>(&body).is_err() {
-                        return Err(ExtError::WorkerCrashed);
-                    }
-                }
-                FrameType::Ping => {
-                    // PING travels either way (§3.12.2): answer it and keep waiting for the result.
-                    let Ok(p) = self.decode::<proto::Ping>(&body) else {
-                        return Err(ExtError::WorkerCrashed);
-                    };
-                    if self.send(FrameType::Pong, 0, &p.encode_to_vec()).is_err() {
-                        self.closed = true;
-                        return Err(ExtError::WorkerCrashed);
+                FrameType::Pong | FrameType::Ping => {
+                    // An unsolicited PONG (this session sends no PING yet) is harmless but must be well formed; a PING
+                    // travels either way (§3.12.2) and is answered with its nonce while the result is awaited.
+                    let nonce =
+                        match read_checked(recv::read_ping(self.body(n)), |p| p.unknown_critical) {
+                            Ok(p) => p.nonce,
+                            Err(why) => {
+                                self.violation(why);
+                                return Err(ExtError::WorkerCrashed);
+                            }
+                        };
+                    if h.frame_type == FrameType::Ping {
+                        let pong = proto::Ping {
+                            nonce,
+                            extensions: Default::default(),
+                        };
+                        if self
+                            .send(FrameType::Pong, 0, &pong.encode_to_vec())
+                            .is_err()
+                        {
+                            self.closed = true;
+                            return Err(ExtError::WorkerCrashed);
+                        }
                     }
                 }
                 FrameType::SessionError => {
@@ -288,34 +306,23 @@ impl<T: Transport> BrokerSession<T> {
         self.closed = true;
     }
 
-    fn outcome(&mut self, body: &[u8]) -> Result<GateOutcome, ExtError> {
-        let Ok(r) = self.decode::<proto::InvokeResult>(body) else {
-            return Err(ExtError::WorkerCrashed);
-        };
-        use proto::decision::Kind;
-        use proto::hook_result::Result as R;
-        match r.outcome.and_then(|o| o.result) {
-            Some(R::Decision(d)) => {
-                let reason = BoundedReason::new(&d.reason);
-                // SEAM-16 INV-EXT-18: an unset or unknown kind is Indeterminate, never Continue (nor a grant,
-                // INV-EXT-16).
-                Ok(match Kind::try_from(d.kind).unwrap_or(Kind::Unspecified) {
-                    Kind::Continue => GateOutcome::Continue,
-                    Kind::Deny => GateOutcome::Deny { reason },
-                    Kind::Restrict => GateOutcome::Restrict {
-                        restriction: reason,
-                    },
-                    Kind::RequireProfile => GateOutcome::RequireProfile { profile: reason },
-                    Kind::Indeterminate | Kind::Unspecified => {
-                        GateOutcome::Indeterminate { reason }
-                    }
-                })
+    fn outcome(&mut self, n: usize) -> Result<GateOutcome, ExtError> {
+        let read = read_checked(recv::read_invoke_result(self.body(n)), |r| {
+            r.unknown_critical
+        })
+        .map(|r| gate_outcome(&r));
+        match read {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                self.violation(why);
+                Err(ExtError::WorkerCrashed)
             }
-            Some(R::Error(_)) => Err(ExtError::HookError),
-            None => Ok(GateOutcome::Indeterminate {
-                reason: BoundedReason::new("empty hook result"),
-            }),
         }
+    }
+
+    /// The body of a received message of length `n`, in the receive buffer.
+    fn body(&self, n: usize) -> &[u8] {
+        self.buf.get(HEADER_LEN..n).unwrap_or(&[])
     }
 
     fn cancel(&mut self, stream: u64) {
@@ -387,18 +394,8 @@ impl<T: Transport> BrokerSession<T> {
                 self.violation("frame on the wrong stream"),
             ));
         }
-        Ok(Recv::Frame(h, self.buf[HEADER_LEN..n].to_vec()))
-    }
-
-    fn decode<M: Message + Default + HasExtensions>(&mut self, body: &[u8]) -> Result<M, ()> {
-        match M::decode(body) {
-            // SEAM-16 INV-EXT-75: an unknown critical extension is never ignored.
-            Ok(m) if !m.has_unknown_critical() => Ok(m),
-            _ => {
-                self.violation("undecodable body or unknown critical extension");
-                Err(())
-            }
-        }
+        // SEAM-16 INV-EXT-76: the body stays in the receive buffer and is read in place, never copied
+        Ok(Recv::Frame(h, n))
     }
 
     fn send(&self, t: FrameType, stream: u64, body: &[u8]) -> Result<(), io::ErrorKind> {
@@ -472,18 +469,54 @@ fn is_session_frame(t: FrameType) -> bool {
     )
 }
 
-/// The negotiation input from a decoded `HELLO`; malformed fields are refusals.
-fn hello_offer(h: &proto::Hello) -> Result<HelloOffer, HelloRefusal> {
+/// A read body, or the §3.12.2 violation it is. SEAM-16 INV-EXT-75: an unknown critical extension is never ignored;
+/// INV-EXT-76: a body over the `extensions` cap is refused before anything is decoded from its 17th entry on.
+fn read_checked<V>(
+    read: Result<V, ReadError>,
+    unknown_critical: impl Fn(&V) -> bool,
+) -> Result<V, &'static str> {
+    match read {
+        Ok(v) if !unknown_critical(&v) => Ok(v),
+        Ok(_) | Err(ReadError::Malformed) => Err("undecodable body or unknown critical extension"),
+        Err(ReadError::TooManyExtensions) => Err("too many extensions"),
+    }
+}
+
+/// The gate outcome of an `INVOKE_RESULT`.
+fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError> {
+    use proto::decision::Kind;
+    match r.outcome.and_then(|o| o.result) {
+        Some(recv::ResultView::Decision(d)) => {
+            let reason = BoundedReason::new(d.reason);
+            // SEAM-16 INV-EXT-18: an unset or unknown kind is Indeterminate, never Continue (nor a grant,
+            // INV-EXT-16).
+            Ok(match Kind::try_from(d.kind).unwrap_or(Kind::Unspecified) {
+                Kind::Continue => GateOutcome::Continue,
+                Kind::Deny => GateOutcome::Deny { reason },
+                Kind::Restrict => GateOutcome::Restrict {
+                    restriction: reason,
+                },
+                Kind::RequireProfile => GateOutcome::RequireProfile { profile: reason },
+                Kind::Indeterminate | Kind::Unspecified => GateOutcome::Indeterminate { reason },
+            })
+        }
+        Some(recv::ResultView::Error(_)) => Err(ExtError::HookError),
+        None => Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("empty hook result"),
+        }),
+    }
+}
+
+/// The negotiation input from a read `HELLO`; malformed fields are refusals.
+fn hello_offer(h: &recv::HelloView<'_>) -> Result<HelloOffer, HelloRefusal> {
     let rpc_min = u16::try_from(h.rpc_min).map_err(|_| HelloRefusal::NoCommonVersion)?;
     let rpc_max = u16::try_from(h.rpc_max).map_err(|_| HelloRefusal::NoCommonVersion)?;
     let spawn_nonce: [u8; 32] = h
         .spawn_nonce
-        .as_slice()
         .try_into()
         .map_err(|_| HelloRefusal::NonceMismatch)?;
     let release_digest: [u8; 32] = h
         .release_digest
-        .as_slice()
         .try_into()
         .map_err(|_| HelloRefusal::DigestMismatch)?;
     Ok(HelloOffer {
@@ -495,24 +528,3 @@ fn hello_offer(h: &proto::Hello) -> Result<HelloOffer, HelloRefusal> {
         spawn_nonce,
     })
 }
-
-trait HasExtensions {
-    fn has_unknown_critical(&self) -> bool;
-}
-
-macro_rules! with_extensions {
-    ($($t:ty),*) => {$(
-        impl HasExtensions for $t {
-            fn has_unknown_critical(&self) -> bool {
-                has_unknown_critical(&self.extensions)
-            }
-        }
-    )*};
-}
-
-with_extensions!(
-    proto::Hello,
-    proto::InvokeResult,
-    proto::Ping,
-    proto::SessionError
-);

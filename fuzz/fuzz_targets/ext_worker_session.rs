@@ -8,12 +8,18 @@
 //!   invocation's stream, and decodes, with no unknown critical extension, to a `Decision` of kind `Continue`.
 //!   Computed from the scripted bytes, not from session state;
 //! - O4: every frame the broker sends is well formed, a type the broker may send, on the right kind of stream.
+//! - O5 (SEAM-16 0.13, CT-EXT-84): the broker's allocation-free reader (`rpc::recv`) reads every worker body as prost
+//!   does. If prost refuses a body, so does the reader. If prost reads it, the reader reads the same fields and
+//!   critical flag, unless the body has more than 16 `extensions` entries on the wire (counted here with prost's own
+//!   `decode_key`/`skip_field`), which the reader refuses as `TooManyExtensions`.
 //!
-//! Input: worker messages, each `[c u8][len u24 BE][len bytes]` (the last one may be short). `c % 4` picks the
-//! kernel-attached credentials: 0-1 the expected peer, 2 another pid, 3 none. After the last message the socket reads
-//! end of file. Allocation bounds are proven in `crates/nv-stx-extension/tests/ct_ext_19_session_fuzz_classes.rs`,
-//! which may take the test-only counting allocator (SEAM-01 CT-WS-56); this binary may not. Seeds: `fuzz/seeds.py`,
-//! one per rejection class.
+//! Input, session mode: worker messages, each `[c u8][len u24 BE][len bytes]` (the last one may be short). `c % 4`
+//! picks the kernel-attached credentials: 0-1 the expected peer, 2 another pid, 3 none. After the last message the
+//! socket reads end of file. Every well-formed worker message is also run through O5. Body mode: `[0xFF][t][body]`
+//! runs O5 alone on `body` as HELLO, INVOKE_RESULT, PING or SESSION_ERROR (`t % 4`). Allocation bounds are proven in
+//! `crates/nv-stx-extension/tests/ct_ext_19_session_fuzz_classes.rs` and `ct_ext_84_extensions_cap.rs`, which may take
+//! the test-only counting allocator (SEAM-01 CT-WS-56); this binary may not. Seeds: `fuzz/seeds.py`, one per
+//! rejection class, plus body-mode seeds for the reader's decoding rules.
 #![no_main]
 
 use std::cell::RefCell;
@@ -25,6 +31,7 @@ use libfuzzer_sys::fuzz_target;
 use nv_stx_extension::rpc::frame::{FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header};
 use nv_stx_extension::rpc::hello::BrokerOffer;
 use nv_stx_extension::rpc::proto::{self as bp, decision::Kind, has_unknown_critical, hook_result};
+use nv_stx_extension::rpc::recv::{self, MAX_WORKER_EXTENSIONS, ReadError, ResultView};
 use nv_stx_extension::rpc::session::{BrokerSession, DEFAULT_MAX_CONTROL_BODY, Transport};
 use nv_stx_extension::sandbox::peer::{ExpectedPeer, PeerCreds};
 use nv_stx_extension_api::errors::ExtError;
@@ -152,7 +159,94 @@ fn check_sent(m: &[u8]) {
     assert_eq!(session_frame, h.stream_id == 0, "O4: {:?} on stream {}", h.frame_type, h.stream_id);
 }
 
+/// The `extensions` entries (field 100) of a body that prost reads, counted with prost's own primitives the way its map
+/// merge reads them (a length, whatever the wire type).
+fn wire_extensions(mut b: &[u8]) -> Option<usize> {
+    use prost::encoding::{DecodeContext, decode_key, decode_varint, skip_field};
+    let mut n = 0;
+    while !b.is_empty() {
+        let (tag, wt) = decode_key(&mut b).ok()?;
+        if tag == 100 {
+            let len = usize::try_from(decode_varint(&mut b).ok()?).ok()?;
+            b = b.get(len..)?;
+            n += 1;
+        } else {
+            skip_field(wt, tag, &mut b, DecodeContext::default()).ok()?;
+        }
+    }
+    Some(n)
+}
+
+/// O5 on one body: the reader against prost.
+fn o5<'a, P: Message + Default + std::fmt::Debug, V: std::fmt::Debug>(
+    what: &str,
+    body: &'a [u8],
+    read: impl Fn(&'a [u8]) -> Result<V, ReadError>,
+    same: impl Fn(&P, &V) -> bool,
+) {
+    match (P::decode(body), read(body)) {
+        (Err(_), Err(_)) => {}
+        (Err(e), Ok(v)) => panic!("O5 {what}: prost refused ({e}), the reader read {v:?}"),
+        (Ok(m), r) => {
+            let entries = wire_extensions(body).expect("O5: a body prost reads has countable extensions");
+            if entries > MAX_WORKER_EXTENSIONS {
+                assert!(matches!(r, Err(ReadError::TooManyExtensions)), "O5 {what}: {entries} entries, reader {r:?}");
+            } else {
+                match r {
+                    Ok(v) => assert!(same(&m, &v), "O5 {what}: prost {m:?}, reader {v:?}"),
+                    Err(e) => panic!("O5 {what}: prost read {m:?}, the reader refused ({e:?})"),
+                }
+            }
+        }
+    }
+}
+
+fn o5_body(t: FrameType, body: &[u8]) {
+    match t {
+        FrameType::Hello => o5::<bp::Hello, _>("HELLO", body, recv::read_hello, |m, v| {
+            (v.sdk_version, v.rpc_min, v.rpc_max, v.entry, v.features, v.features_required)
+                == (m.sdk_version.as_str(), m.rpc_min, m.rpc_max, m.entry.as_str(), m.features, m.features_required)
+                && v.release_digest == m.release_digest.as_slice()
+                && v.spawn_nonce == m.spawn_nonce.as_slice()
+                && v.unknown_critical == has_unknown_critical(&m.extensions)
+        }),
+        FrameType::InvokeResult => o5::<bp::InvokeResult, _>("INVOKE_RESULT", body, recv::read_invoke_result, |m, v| {
+            let outcome = match (m.outcome.as_ref().map(|o| o.result.as_ref()), v.outcome.map(|o| o.result)) {
+                (None, None) | (Some(None), Some(None)) => true,
+                (Some(Some(hook_result::Result::Decision(d))), Some(Some(ResultView::Decision(x)))) => {
+                    (d.kind, d.reason.as_str()) == (x.kind, x.reason)
+                }
+                (Some(Some(hook_result::Result::Error(e))), Some(Some(ResultView::Error(x)))) => {
+                    (e.code.as_str(), e.detail.as_str()) == (x.code, x.detail)
+                }
+                _ => false,
+            };
+            outcome && v.unknown_critical == has_unknown_critical(&m.extensions)
+        }),
+        FrameType::Ping | FrameType::Pong => o5::<bp::Ping, _>("PING", body, recv::read_ping, |m, v| {
+            m.nonce == v.nonce && v.unknown_critical == has_unknown_critical(&m.extensions)
+        }),
+        FrameType::SessionError => o5::<bp::SessionError, _>("SESSION_ERROR", body, recv::read_session_error, |m, v| {
+            (m.status.as_str(), m.detail.as_str()) == (v.status, v.detail)
+                && v.unknown_critical == has_unknown_critical(&m.extensions)
+        }),
+        _ => {}
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
+    if let [0xFF, t, body @ ..] = data {
+        let t = [FrameType::Hello, FrameType::InvokeResult, FrameType::Ping, FrameType::SessionError][usize::from(t % 4)];
+        o5_body(t, body);
+        return;
+    }
+    for (_, m) in parse(data) {
+        if let Ok(h) = decode_header(&m, HARD_MAX_BODY) {
+            if m.len() == HEADER_LEN + h.body_len as usize {
+                o5_body(h.frame_type, &m[HEADER_LEN..]);
+            }
+        }
+    }
     let script = Rc::new(RefCell::new(Script { msgs: parse(data), ..Script::default() }));
     let tx = Tx(Rc::clone(&script));
     if let Ok(mut s) = BrokerSession::start(tx, &offer(), Duration::from_secs(5), &PEER) {
