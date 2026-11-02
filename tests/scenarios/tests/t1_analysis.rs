@@ -966,6 +966,83 @@ fn a4_5_the_get_read_path_is_measured_not_assumed() {
     );
 }
 
+/// A4.5's measure called directly (`t1_analyse.get_read_path`) on hand-built samples: prints one JSON line per case.
+fn read_path_cases(cases: &str) -> Vec<Value> {
+    let d = std::env::temp_dir().join(format!("nvstx-t1ana-{}-a45-unit", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let script = format!(
+        "import importlib.util, json, os, sys\n\
+spec = importlib.util.spec_from_file_location('a', {:?})\n\
+a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)\n\
+d = {:?}\n\
+def disk(name, pairs):\n    with open(os.path.join(d, name), 'w') as f:\n        for t, devs in pairs:\n            f.write(json.dumps({{'t_unix': t, 'disk': {{k: [0, 0, v, 0, 0, 0, 0, 0, 0, 0, 0] for k, v in devs.items()}}}}) + '\\n')\n\
+def wins(t0, n, credited=40_000_000_000):\n    return [{{'index': i, 't_start_unix': t0 + 10 * i, 't_end_unix': t0 + 10 * (i + 1), 'credited_bytes': credited}} for i in range(n)]\n\
+def out(r):\n    print(json.dumps({{'res': r[0], 'why': r[1]}}))\n\
+{cases}",
+        bench().join("d36-raw-s3/t1/t1_analyse.py"),
+        d
+    );
+    let o = Command::new("python3")
+        .args(["-I", "-B", "-c", &script])
+        .output()
+        .expect("python3 runs (harness)");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::remove_dir_all(&d).unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// nv-stx6's review of #458 and the A4.5 clarification (pre-data): the denominator is every window inside the
+/// bracketed span, excluded windows included. Worked by hand: ten 4e10-byte windows over 100..200 s, window 4 excluded
+/// (not scored); the drives read 71,875,000 sectors × 512 = 3.68e10 bytes = 9.2 % of the 4e11 bytes credited in the
+/// span, so "cached". Counting only the nine scored windows gives 3.68e10 / 3.6e11 = 10.2 %, "disk-backed GET": the
+/// lenient error this test catches. Also: a re-run segment is summed (main 4e11 + re-run 4e10 bytes credited, 1 % and
+/// 50 % of them read: (4e9 + 2e10) / 4.4e11 = 5.45 %); counters going backwards and a missing drive are NoData; a drive
+/// listed twice counts once.
+#[test]
+fn a4_5_the_denominator_is_every_window_in_the_span() {
+    let r = read_path_cases(
+        "w = wins(100, 10); scored = [x for x in w if x['index'] != 4]\n\
+disk('m.jsonl', [(99.5, {'nvme1n1': 0}), (200.5, {'nvme1n1': 71_875_000})])\n\
+out(a.get_read_path(d, [('m.jsonl', scored, w)], ['nvme1n1']))\n\
+disk('r.jsonl', [(999.5, {'nvme1n1': 0}), (1010.5, {'nvme1n1': 39_062_500})])\n\
+disk('m1.jsonl', [(99.5, {'nvme1n1': 0}), (200.5, {'nvme1n1': 7_812_500})])\n\
+rr = wins(1000, 1)\n\
+out(a.get_read_path(d, [('m1.jsonl', w, w), ('r.jsonl', rr, rr)], ['nvme1n1']))\n\
+disk('b.jsonl', [(99.5, {'nvme1n1': 500}), (200.5, {'nvme1n1': 100})])\n\
+out(a.get_read_path(d, [('b.jsonl', w, w)], ['nvme1n1']))\n\
+out(a.get_read_path(d, [('m.jsonl', w, w)], ['nvme1n1', 'nvme2n1']))\n\
+out(a.get_read_path(d, [('m.jsonl', scored, w)], ['nvme1n1', 'nvme1n1']))\n",
+    );
+    let res = |i: usize| &r[i]["res"];
+    assert_eq!(res(0)["label"], "cached", "{}", r[0]);
+    assert_eq!(
+        res(0)["credited_bytes"],
+        400_000_000_000u64,
+        "excluded window credited"
+    );
+    assert!((res(0)["ratio"].as_f64().unwrap() - 0.092).abs() < 1e-12);
+    assert_eq!(res(1)["credited_bytes"], 440_000_000_000u64, "{}", r[1]);
+    assert!((res(1)["ratio"].as_f64().unwrap() - 24e9 / 440e9).abs() < 1e-12);
+    assert!(
+        r[2]["why"].as_str().unwrap().contains("went backwards"),
+        "{}",
+        r[2]
+    );
+    assert!(
+        r[3]["why"]
+            .as_str()
+            .unwrap()
+            .contains("drive nvme2n1 missing"),
+        "{}",
+        r[3]
+    );
+    assert_eq!(res(4), res(0), "a duplicated drive counts once");
+}
+
 /// One arm's uncached pass as s3-load writes it: one window line and the verification summary.
 fn write_pass(ob: &Path, name: &str, gbs: f64, refused: Value, product_failure: bool) {
     let text = format!(
