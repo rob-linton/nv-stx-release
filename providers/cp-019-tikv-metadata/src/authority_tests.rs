@@ -10,9 +10,7 @@
 
 use super::*;
 use nv_stx_errors::{Deadline, ErrorCode, ReconcileRef};
-use nv_stx_metadata::authority::{
-    ManifestPageKey, RecordDirectoryKey, TestScopeParts, TxnMode,
-};
+use nv_stx_metadata::authority::{ManifestPageKey, RecordDirectoryKey, TestScopeParts, TxnMode};
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
     ReprTag,
@@ -362,7 +360,9 @@ fn r9_directory_entry_lives_only_under_its_own_record_id() {
         md::MD_VALUE_MALFORMED
     );
     assert_eq!(
-        code(&decode::<RecordDirectoryEntry>(&a, &k2, &stored_record(&a, &k2, &e1, 0)).unwrap_err()),
+        code(
+            &decode::<RecordDirectoryEntry>(&a, &k2, &stored_record(&a, &k2, &e1, 0)).unwrap_err()
+        ),
         md::MD_VALUE_MALFORMED
     );
 }

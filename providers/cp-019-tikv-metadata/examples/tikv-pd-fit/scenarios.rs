@@ -27,14 +27,13 @@ use nv_stx_metadata::authority::{
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, Record, RecordDirectoryKey, RecordKey,
     TestScopeParts, TxnOptions, Versioned,
 };
-use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
-    ReprTag,
-};
-use nv_stx_types::id::{ManifestId, RecordId};
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion, PublicationMarker,
+};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
+    ReprTag,
 };
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_types::PublicVersionSelector;
@@ -42,6 +41,7 @@ use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGener
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, InternalGenerationId, NamespaceId, PrincipalId, TenantId,
 };
+use nv_stx_types::id::{ManifestId, RecordId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
@@ -567,8 +567,8 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
     let s7 = async {
         let manifest = ids(ManifestId::from_bytes(run_bytes(0x4D)?), "manifest")?;
         let record = ids(RecordId::from_bytes(run_bytes(0x5E)?), "record")?;
-        let page = ManifestPageBody::new(page_bytes(&manifest))
-            .map_err(|e| format!("page: {e}"))?;
+        let page =
+            ManifestPageBody::new(page_bytes(&manifest)).map_err(|e| format!("page: {e}"))?;
         let entry = directory_entry(&record);
         let pk = ManifestPageKey { manifest, page: 0 };
         let rk = RecordDirectoryKey { record };

@@ -243,11 +243,7 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
 }
 
 /// §3.6.11 R9 (0.13): a body that names its own key (`Record::self_key`) is stored only under that key.
-fn check_self_key<R: Record>(
-    scope: &MetadataScope,
-    record: &R,
-    key: &[u8],
-) -> Result<(), MdError> {
+fn check_self_key<R: Record>(scope: &MetadataScope, record: &R, key: &[u8]) -> Result<(), MdError> {
     match record.self_key()? {
         Some(k) if k.encode(scope)? != key => Err(malformed()),
         _ => Ok(()),
