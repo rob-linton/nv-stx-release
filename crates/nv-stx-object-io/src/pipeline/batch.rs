@@ -133,6 +133,14 @@ impl<T> Batch<T> {
         &self.items
     }
 
+    /// The records, for the flush to record what its one durable write produced in each of them (S2b-2: the SEAM-04
+    /// `EncodedStore::write_records` receipt of each record), so that each item's publication carries it. A view, not
+    /// a move: the batch keeps every record, in order, and its byte count is the one taken at admission. A record
+    /// still leaves the batch only through `complete`.
+    pub fn items_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+
     /// Hand every record the outcome of the batch's ONE flush: all succeed, or all fail with the same error.
     // SEAM-05 INV-IO-01: nothing in a batch is acknowledged unless the flush covering it succeeded
     pub fn complete<E: Clone>(

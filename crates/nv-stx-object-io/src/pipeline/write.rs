@@ -364,6 +364,82 @@ mod tests {
         log.iter().position(|x| *x == e)
     }
 
+    /// An object whose flush records the number of the batch that made it durable (S2b-2: a durability receipt).
+    type Stamped = (u32, Option<usize>);
+
+    fn ten_stamped(_: &Stamped) -> u64 {
+        10
+    }
+
+    fn key_stamped(s: &Stamped) -> u32 {
+        s.0
+    }
+
+    /// B5 (S2b-2): what the flush records in its batch's items reaches each item's publication. PRESERVE: every
+    /// object is published with a stamp. DENY: no object ever carries the stamp of a batch it was not flushed in (the
+    /// exact `(key, batch)` pair the flush recorded), and an unstamped object fails its publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_flush_stamps_its_items_and_each_publication_carries_its_own_stamp() {
+        let batches = Arc::new(AtomicUsize::new(0));
+        let flushed: Arc<Mutex<Vec<(u32, usize)>>> = Arc::default();
+        let f2 = flushed.clone();
+        let mut path = start_write_path(
+            cfg(4, 2),
+            ten_stamped,
+            key_stamped,
+            |i: u32| async move { Ok::<Stamped, (u32, &'static str)>((i, None)) },
+            move |mut b: Batch<Stamped>| {
+                let nth = batches.fetch_add(1, Ordering::SeqCst);
+                let f2 = f2.clone();
+                async move {
+                    for it in b.items_mut() {
+                        it.1 = Some(nth);
+                        f2.lock().unwrap().push((it.0, nth));
+                    }
+                    (b, Ok(()))
+                }
+            },
+            |s: Stamped| async move { s.1.map(|n| (s.0, n)).ok_or("unstamped") },
+        );
+        let n = 40u32;
+        let input = path.input.clone();
+        let feeder = tokio::spawn(async move {
+            for i in 0..n {
+                input.send(i).await.unwrap();
+            }
+        });
+        drop(path.input);
+        let mut acks = Vec::new();
+        for _ in 0..n {
+            acks.push(
+                path.acks
+                    .recv()
+                    .await
+                    .expect("every object is acknowledged"),
+            );
+        }
+        feeder.await.unwrap();
+        assert!(path.acks.recv().await.is_none());
+        path.tasks.join().await;
+        let flushed = flushed.lock().unwrap().clone();
+        assert_eq!(flushed.len(), 40, "each object flushed exactly once");
+        for a in &acks {
+            let (k, batch) = a.result.expect("every publication saw its stamp");
+            assert_eq!(k, a.key);
+            assert!(
+                flushed.contains(&(k, batch)),
+                "object {k} carries batch {batch}, which did not flush it"
+            );
+        }
+        // more than one batch, so a stamp could have crossed batches
+        let distinct: std::collections::BTreeSet<usize> = flushed.iter().map(|(_, b)| *b).collect();
+        assert!(
+            distinct.len() >= 2,
+            "the run used {} batch(es)",
+            distinct.len()
+        );
+    }
+
     /// INV-IO-01 order for every object: staged < flushed < published < acked. PRESERVE: every object succeeds with
     /// its publication's value and its bytes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
