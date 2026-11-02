@@ -123,6 +123,60 @@ impl Drop for Bed {
     }
 }
 
+/// A stub with its own body (the generic [`stub`] always exits 0).
+fn stub_with(dir: &Path, name: &str, body: &str) {
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+    let st = Command::new("chmod").arg("755").arg(&p).status().unwrap();
+    assert!(st.success());
+}
+
+/// The aarch64 test leg runs workloads in an unmapped user namespace, where `id` reads the overflow id 65534 and
+/// chown to it is EINVAL; there the three admitted-path tests failed at `chown $OUTROOT` (diagnosed on the aarch64
+/// builder at main fb85ee84: "to 65534:65534 failed (owner 65534:65534; uid_map: )"). The chown only hands a
+/// sudo-created output root to the caller.
+/// - PRESERVE: a caller that already owns the output root never calls chown. The stub chown fails like the unmapped
+///   namespace's, and the run still completes.
+/// - DENY: an output root owned by someone else (a stat stub reports 0:0) is chowned to the caller, and a failing
+///   chown still stops the run, naming the ids.
+#[test]
+fn the_output_root_is_chowned_only_when_another_user_owns_it() {
+    let fail_chown = "printf 'chown %s\\n' \"$*\" >> \"$T0_STUB_LOG\"\n\
+                      echo \"chown: changing ownership of '$2': Invalid argument\" >&2; exit 1";
+    let b = bed("chown-own");
+    stub_with(&b.path, "chown", fail_chown);
+    let s = session("storage", arch());
+    let o = b.run(&["storage", b.bin(), &s, "/dev/nvme1n1"], None, true);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "PRESERVE: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!b.log().contains("chown "), "chown was called: {}", b.log());
+
+    let b = bed("chown-other");
+    stub_with(&b.path, "chown", fail_chown);
+    stub_with(&b.path, "stat", "echo 0:0");
+    let o = b.run(&["storage", b.bin(), &s, "/dev/nvme1n1"], None, true);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "DENY: {err}");
+    let id = |f: &str| {
+        let o = Command::new("id").arg(f).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    let want = format!("{}:{}", id("-u"), id("-g"));
+    assert!(
+        b.log().contains(&format!("chown {want} ")),
+        "chown not called with {want}: {}",
+        b.log()
+    );
+    assert!(
+        err.contains(&format!("to {want} failed (owner 0:0")),
+        "{err}"
+    );
+}
+
 fn session(role: &str, a: &str) -> String {
     format!("d36-t0-20261102T0100Z-{role}-{a}")
 }
