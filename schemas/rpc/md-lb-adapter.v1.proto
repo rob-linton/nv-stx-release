@@ -1,0 +1,130 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 0.14
+//
+// SEAM-03 §3.16 "Wire form v1" (0.14): the logical messages of the CP-019 nv-stx-lb metadata adapter. SEAM-08's
+// `schemas/rpc/v1/meta.proto` wraps them in the C2 envelope, assigns the method IDs (ResolveRead 1,
+// LookupCredential 4, ReadPolicyState 8) and owns framing, deadlines and status (SEAM-08 §3.20). This file defines
+// only the messages of the three methods the D36 single-node skeleton serves. The other closed-set operations
+// (PageWindow, SubscribeInvalidations, LookupLimits, ReadTimeState, AppendMeterCheckpoint) are added here in their
+// own slices, additively. Field numbers are never reused.
+//
+// Field rules (§3.16 0.14; every violation is refused before any read, as the operation's fixed-shape refusal):
+// - An ID is exactly 16 bytes and never all zero. A generation is a u64 >= 1.
+// - A SEAM-02 type that has a DM-CBE form crosses as exactly those bytes, consumed whole (one owner encoding,
+//   SEAM-02 §3.16): CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, PublicVersionSelector,
+//   ByteRange, BucketContext.
+// - InstanceRef has no DM-CBE form. It is a message wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef`
+//   (16-byte ID, generation), mirrored here rather than imported.
+// - A code field (VersionKind, ReleaseState, GuardAnswer.state) refuses 0 and every value it does not list. It is
+//   never read as a default.
+// - "Absent" is explicit presence (an unset `optional` or message field), never a sentinel value.
+// - Unknown fields are ignored (proto3) and never echoed. They carry no meaning in v1.
+// - CredentialAnswer.k_signing is a secret: it travels only on the SEAM-08 C2 channel (mutually authenticated or
+//   local IPC), is never logged, and both ends wipe it after use.
+//
+// The Rust mirror is `nv-stx-metadata::lb_adapter::wire`, hand-written from this file and held to it by the golden
+// fixtures in `schemas/rpc/fixtures/md-lb-adapter/v1/` (laid by `tools/fixture-ref/md_lb_adapter.py`).
+syntax = "proto3";
+
+package nvstx.md.lb.v1;
+
+// --- LookupCredential (C2 method 4) ---------------------------------------------------------------------------------
+
+message LookupCredentialRequest {
+  bytes endpoint = 1;             // EndpointId (SEAM-02 0x0015), the namespace endpoint, never a listener
+  uint64 endpoint_generation = 2; // >= 1
+  bytes access_key_id = 3;        // ASCII, <= 128 bytes, as received (SEAM-07 §3.6.4)
+  bytes date = 4;                 // exactly 8 ASCII digits, yyyymmdd
+  string region = 5;              // ASCII, <= 32 bytes
+}
+
+message CredentialRestriction {
+  repeated bytes buckets = 1;     // BucketId each, <= 64
+  repeated string actions = 2;    // SEAM-14 ActionId texts, <= 64
+}
+
+message CredentialAnswer {
+  bytes k_signing = 1;            // exactly 32 bytes; secret (see above)
+  bytes credential = 2;           // CredentialRef, DM-CBE
+  bytes principal = 3;            // PrincipalId
+  bytes namespace_id = 4;         // NamespaceId; equals the endpoint's namespace
+  CredentialRestriction restriction = 5; // absent: no restriction
+  uint64 not_after_ms = 6;        // calendar validity bound, >= 1; not a deadline or TTL
+}
+
+// --- ReadPolicyState (C2 method 8) ----------------------------------------------------------------------------------
+
+message ReadPolicyStateRequest {
+  bytes endpoint = 1;             // EndpointId
+  uint64 endpoint_generation = 2; // >= 1
+  bytes credential = 3;           // CredentialRef, DM-CBE, from the verified SigningKeyGrant
+  repeated bytes guard_keys = 4;  // PolicyGuardKey each, DM-CBE; <= 32, kinds 0x0001-0x0006
+  optional bytes bucket = 5;      // bucket name, <= 63 bytes; absent: no bucket named
+}
+
+message GuardAnswer {
+  bytes key = 1;                  // PolicyGuardKey, DM-CBE
+  uint32 state = 2;               // 1 present, 2 absent; 0 and others refused
+  uint64 generation = 3;          // >= 1 exactly when present; 0 exactly when absent
+}
+
+message PolicyStateAnswer {
+  repeated GuardAnswer guards = 1;      // every requested key exactly once
+  optional bytes bucket_context = 2;    // BucketContext, DM-CBE; absent: no bucket context
+}
+
+// --- ResolveRead (C2 method 1) --------------------------------------------------------------------------------------
+
+message LbVerifiedContext {
+  bytes endpoint = 1;             // EndpointId
+  uint64 endpoint_generation = 2; // >= 1
+  bytes scope = 3;                // NamespaceScope, DM-CBE (carries the tenant)
+  bytes principal = 4;            // PrincipalId
+  bytes credential = 5;           // CredentialRef, DM-CBE
+  uint64 policy_generation = 6;   // >= 1
+  bytes guards = 7;               // PolicyGuardSet, DM-CBE
+}
+
+message ResolveReadRequest {
+  LbVerifiedContext ctx = 1;      // required
+  bytes bucket = 2;               // BucketId
+  bytes key = 3;                  // exact object key, 1..=1024 bytes of UTF-8, never normalised
+  bytes version = 4;              // PublicVersionSelector, DM-CBE
+  optional bytes range = 5;       // ByteRange, DM-CBE; absent: the whole object
+  uint32 window_pages = 6;        // 1..=16
+}
+
+// SEAM-02 InstanceRef, wire-identical to `nvstx.rpc.v1.InstanceRef` (SEAM-08 `schemas/rpc/v1/envelope.proto`, moving
+// to `schemas/rpc/v1/common.proto` in SEAM-08 0.5 with the same fields). It is mirrored, not imported, so
+// nv-stx-metadata gets no nv-stx-rpc edge (SEAM-01 §3.3). The two must keep exactly these fields and numbers.
+message InstanceRef {
+  bytes instance_id = 1;          // InstanceId
+  uint64 generation = 2;          // InstanceGeneration, >= 1
+}
+
+message CandidateHolder {
+  InstanceRef worker = 1;         // required
+  uint64 local_encoded_bytes = 2;
+}
+
+message PageSummary {
+  uint32 page = 1;
+  uint64 logical_start = 2;
+  uint64 logical_len = 3;
+  repeated CandidateHolder candidates = 4; // <= 4
+  bytes layout = 5;               // LayoutTag: 1..=64 bytes, byte 0 the layout version 1..=255
+}
+
+message LbReadPlan {
+  bytes plan = 1;                 // sealed ReadPlanToken (SEAM-02 token_kind 8), opaque to nv-stx-lb
+  bytes generation = 2;           // InternalGenerationId
+  uint64 version_seq = 3;         // >= 1
+  uint32 kind = 4;                // VersionKind: 1 Object, 2 DeleteMarker
+  uint64 logical_length = 5;
+  bytes etag = 6;
+  uint32 release_state = 7;       // ReleaseState, the §3.6.7 codes 1..=6
+  repeated PageSummary pages = 8; // <= the request's window_pages
+  uint64 placement_generation = 9;
+  uint32 ttl_ms = 10;             // validity relative to the response, never an absolute time
+  uint32 confidence = 11;         // 0..=100
+}

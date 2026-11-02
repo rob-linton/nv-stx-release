@@ -626,6 +626,8 @@ Source: [SEAM-03 §12](SEAM-03-metadata-store.md#12-open-decisions). Skill: `nv-
 | OD-MD-25 | How `nv-stx-metadata` names SEAM-14 `PolicyGuardKey`/`PolicyGuardSet` (§3.8 guard, §3.16 `ReadPolicyState`) without an unlisted metadata → auth edge | Closed (1 Nov 2026, WP-M0-18, SEAM-03 0.4): (a); SEAM-02 0.7 §3.13b declares both in `nv-stx-types` (DM-CBE); SEAM-14 0.4 keeps the semantics and `nv-stx-auth::guard` re-exports them | M0 with SEAM-14, SEAM-02, SEAM-01 | closed in draft |
 | OD-MD-26 | Per-bucket version and delete-marker count for CP-023 metering baselines (paired with SEAM-25 OD-BIL-23) | (a): `count_bucket_versions` under `MeteringReconcile`, a whole-bucket `0x19` count by kind at the lease timestamp, counts only, never keys; closes as (b) if OD-BIL-23 does | M0 (with SEAM-25, SEAM-21); count duration measured in M1 | open |
 | OD-MD-27 | Folder discovery bound of `ReadPolicyState` (SEAM-14 OD-AUZ-28 note 5) | (a): a separate bounded `folder_prefixes` list read at the same timestamp, discovery only, bound from a CP-019 benchmark (proposal 128) | M0 (with SEAM-14) | open |
+| OD-MD-28 | RecordDirectory reuse pins and retirement in the §3.7a subset | (a): the existing §3.15 protocol, added with the first slice that reuses or reclaims a record | The first CP-009/COPY or CP-017 slice (DEV-3 at the latest) | open |
+| OD-MD-29 | Single-node skeleton subset of the LB adapter: inline-page `ResolveRead` and fixture-only `LookupCredential` | (a): refuse other plans with `ERR_FEATURE_DISABLED`; fixture sealed to test-doubles until the multi-page slice and the SEAM-14 credential body | DEV-1 | open |
 
 ### SEAM-04 PF: On-disk XFS layout, record framing and EncodedStore
 

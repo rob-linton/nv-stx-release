@@ -24,6 +24,9 @@ use core::num::NonZeroU64;
 
 use crate::error::MdCodecError;
 
+/// The wire form v1 of `md-lb-adapter.v1.proto` (SEAM-03 0.14).
+pub mod wire;
+
 /// SEAM-07 §3.6.4 `AccessKeyId`: ASCII, at most 128 bytes, as received.
 pub const ACCESS_KEY_ID_MAX: usize = 128;
 /// SEAM-07 §3.6.4 `SigningRegion`: ASCII, at most 32 bytes.

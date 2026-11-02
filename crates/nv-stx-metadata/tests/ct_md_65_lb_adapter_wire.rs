@@ -1,0 +1,460 @@
+//! CT-MD-65 wire half, SEAM-03 §3.16 "Wire form v1" (0.14): `schemas/rpc/md-lb-adapter.v1.proto` for
+//! `LookupCredential`, `ReadPolicyState` and `ResolveRead`.
+//!
+//! - **Golden.** `schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex` is laid by `tools/fixture-ref/md_lb_adapter.py`,
+//!   which writes the protobuf wire format and the SEAM-02 DM-CBE bytes itself.
+//!   - Every `ok` case decodes to the value built here (independently of the reference) and re-encodes byte for byte.
+//!   - Every `reject` case is refused by its decoder.
+//! - **Writers refuse what readers refuse:** the encoders run the same shape checks before writing.
+//! - **Non-vacuity:** the case counts are asserted, and every decoder sees both an accepted and a refused input.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use core::num::NonZeroU64;
+use nv_stx_metadata::lb_adapter::wire::{
+    decode_credential_answer, decode_lb_read_plan, decode_lookup_credential,
+    decode_policy_state_answer, decode_read_policy_state, decode_resolve_read,
+    encode_credential_answer, encode_lb_read_plan, encode_lookup_credential,
+    encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
+};
+use nv_stx_metadata::lb_adapter::{
+    CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan, LbVerifiedContext,
+    LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken, ReadPolicyState, ResolveRead,
+    SigningKey,
+};
+use nv_stx_types::generation::{
+    BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration,
+    PipelineGeneration, PolicyGeneration,
+};
+use nv_stx_types::id::{
+    BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, InstanceId,
+    InternalGenerationId, NamespaceId, PrincipalId, SecurityDomainId, TenantId,
+};
+use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::version::VersionToken;
+use nv_stx_types::{
+    BucketContext, BucketEncryptionSummary, ByteRange, CredentialRef, EncryptionSummary,
+    InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, PublicVersionSelector, ReprTag,
+    Selection, VersionKind, VersionSeq,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+struct Case {
+    name: String,
+    op: String,
+    ctx: String,
+    ok: bool,
+    bytes: Vec<u8>,
+}
+
+fn cases() -> Vec<Case> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut out = Vec::new();
+    for block in text.split("\n\n").filter(|b| b.contains("# name: ")) {
+        let mut f: BTreeMap<&str, String> = BTreeMap::new();
+        let mut hex = String::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("# ") {
+                if let Some((k, v)) = rest.split_once(": ") {
+                    f.insert(k, v.to_string());
+                }
+            } else if line != "-" {
+                hex.push_str(line.trim());
+            }
+        }
+        let expect = f["expect"].clone();
+        assert!(expect == "ok" || expect == "reject", "{expect}");
+        out.push(Case {
+            name: f["name"].clone(),
+            op: f["op"].clone(),
+            ctx: f["ctx"].clone(),
+            ok: expect == "ok",
+            bytes: (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect(),
+        });
+    }
+    out
+}
+
+// --- the values the reference lays, built here independently -------------------------------------------------------
+
+fn b16(b: u8) -> [u8; 16] {
+    [b; 16]
+}
+
+fn endpoint() -> EndpointId {
+    EndpointId::from_bytes(b16(0x45)).unwrap()
+}
+
+fn cred_ref() -> CredentialRef {
+    CredentialRef {
+        id: CredentialId::from_bytes(b16(0x43)).unwrap(),
+        generation: CredentialGeneration::new(3).unwrap(),
+    }
+}
+
+fn bucket() -> BucketId {
+    BucketId::from_bytes(b16(0x42)).unwrap()
+}
+
+fn ns() -> NamespaceId {
+    NamespaceId::from_bytes(b16(0x22)).unwrap()
+}
+
+fn lookup_credential() -> LookupCredential {
+    LookupCredential {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        access_key_id: b"NXAAAAAAAAAAAAAAAAAA".to_vec(),
+        date: *b"20261103",
+        region: "us-east-1".to_string(),
+    }
+}
+
+fn credential_answer(restricted: bool) -> CredentialAnswer {
+    let mut k = [0u8; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::try_from(i).unwrap();
+    }
+    CredentialAnswer {
+        k_signing: SigningKey::new(k),
+        credential: cred_ref(),
+        principal: PrincipalId::from_bytes(b16(0x50)).unwrap(),
+        namespace_id: ns(),
+        restriction: restricted.then(|| (vec![bucket()], vec!["s3:GetObject".to_string()])),
+        not_after_ms: 1_800_000_000_000,
+    }
+}
+
+fn policy_keys() -> Vec<PolicyGuardKey> {
+    vec![
+        PolicyGuardKey::NsPolicy { stripe: 3 },
+        PolicyGuardKey::BucketPolicy { bucket: bucket() },
+        PolicyGuardKey::Credential {
+            credential: CredentialId::from_bytes(b16(0x43)).unwrap(),
+        },
+        PolicyGuardKey::TenantMirror,
+    ]
+}
+
+fn read_policy_state(with_bucket: bool) -> ReadPolicyState {
+    ReadPolicyState {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        credential: cred_ref(),
+        guard_keys: policy_keys(),
+        bucket: with_bucket.then(|| b"photos".to_vec()),
+    }
+}
+
+fn bucket_context(encrypted: bool) -> BucketContext {
+    BucketContext {
+        bucket: bucket(),
+        bucket_generation: BucketGeneration::new(5).unwrap(),
+        pipeline_generation: PipelineGeneration::new(2).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes(b16(0x4B)).unwrap(),
+            mode: if encrypted {
+                EncryptionSummary::encrypted(ReprTag {
+                    code: 0x0202,
+                    version: 1,
+                })
+                .unwrap()
+            } else {
+                EncryptionSummary::None
+            },
+            security_domain: SecurityDomainId::from_bytes(b16(0x53)).unwrap(),
+        },
+    }
+}
+
+fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
+    let gens = [11, 12, 3, 4];
+    PolicyStateAnswer {
+        guards: policy_keys()
+            .into_iter()
+            .zip(gens)
+            .map(|(k, g)| (k, GuardRead::present(g).unwrap()))
+            .collect(),
+        bucket: bucket_ctx,
+    }
+}
+
+fn ctx() -> LbVerifiedContext {
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    LbVerifiedContext {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes(b16(0x11)).unwrap(),
+            namespace: ns(),
+        },
+        principal: PrincipalId::from_bytes(b16(0x50)).unwrap(),
+        credential: cred_ref(),
+        policy_generation: PolicyGeneration::new(9).unwrap(),
+        guards: PolicyGuardSet::new(vec![
+            (PolicyGuardKey::NsPolicy { stripe: 3 }, nz(11)),
+            (PolicyGuardKey::BucketPolicy { bucket: bucket() }, nz(12)),
+            (
+                PolicyGuardKey::Credential {
+                    credential: CredentialId::from_bytes(b16(0x43)).unwrap(),
+                },
+                nz(3),
+            ),
+        ])
+        .unwrap(),
+    }
+}
+
+fn resolve_read(id_range: bool) -> ResolveRead {
+    ResolveRead {
+        ctx: ctx(),
+        bucket: bucket(),
+        key: b"photos/cat.jpg".to_vec(),
+        version: if id_range {
+            PublicVersionSelector::Id(VersionToken::of(
+                InternalGenerationId::from_bytes(b16(0x47)).unwrap(),
+            ))
+        } else {
+            PublicVersionSelector::Current
+        },
+        range: id_range.then(|| ByteRange::new(0, 100).unwrap()),
+        window_pages: if id_range { 16 } else { 4 },
+    }
+}
+
+fn plan_token() -> ReadPlanToken {
+    let mut t = vec![0x01, 0x08];
+    t.extend(0u8..64);
+    ReadPlanToken(t)
+}
+
+fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
+    let page = PageSummary {
+        page: 0,
+        logical_start: 0,
+        logical_len: 5,
+        candidates: vec![CandidateHolder {
+            worker: InstanceRef {
+                id: InstanceId::from_bytes(b16(0x49)).unwrap(),
+                generation: InstanceGeneration::new(2).unwrap(),
+            },
+            local_encoded_bytes: 4096,
+        }],
+        layout: LayoutTag::new(vec![1]).unwrap(),
+    };
+    LbReadPlan {
+        plan: plan_token(),
+        generation: InternalGenerationId::from_bytes(b16(0x47)).unwrap(),
+        version_seq: VersionSeq::new(3).unwrap(),
+        kind: if delete_marker {
+            VersionKind::DeleteMarker
+        } else {
+            VersionKind::Object
+        },
+        logical_length: if delete_marker { 0 } else { 5 },
+        etag: if delete_marker {
+            vec![]
+        } else {
+            vec![0x9a; 16]
+        },
+        release_state: ReleaseState::Released,
+        pages: if delete_marker { vec![] } else { vec![page] },
+        placement_generation: 6,
+        ttl_ms: 30_000,
+        confidence: if delete_marker { 100 } else { 90 },
+    }
+}
+
+fn request_for(name: &str) -> ReadPolicyState {
+    match name {
+        "read-policy-state" => read_policy_state(true),
+        "read-policy-state-no-bucket" => read_policy_state(false),
+        other => panic!("no request {other}"),
+    }
+}
+
+fn endpoint_ns(ctx: &str) -> NamespaceId {
+    NamespaceId::from_bytes(b16(u8::from_str_radix(ctx, 16).unwrap())).unwrap()
+}
+
+fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
+    a.k_signing.expose() == b.k_signing.expose()
+        && a.credential == b.credential
+        && a.principal == b.principal
+        && a.namespace_id == b.namespace_id
+        && a.restriction == b.restriction
+        && a.not_after_ms == b.not_after_ms
+}
+
+/// Decodes one case with its decoder; for an `ok` case, also checks the value and the byte-for-byte re-encode.
+fn run(c: &Case) -> Result<(), String> {
+    let e = |r: nv_stx_metadata::lb_adapter::ShapeReject| format!("{}: {}", r.op, r.why);
+    match c.op.as_str() {
+        "lookup-credential" => {
+            let v = decode_lookup_credential(&c.bytes).map_err(e)?;
+            assert_eq!(v, lookup_credential(), "{}", c.name);
+            assert_eq!(encode_lookup_credential(&v).unwrap(), c.bytes, "{}", c.name);
+        }
+        "credential-answer" => {
+            let v = decode_credential_answer(&c.bytes, &endpoint_ns(&c.ctx)).map_err(e)?;
+            let want = credential_answer(c.name == "credential-answer-restricted");
+            assert!(same_answer(&v, &want), "{}", c.name);
+            assert_eq!(
+                *encode_credential_answer(&v).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
+        "read-policy-state" => {
+            let v = decode_read_policy_state(&c.bytes).map_err(e)?;
+            assert_eq!(v, request_for(&c.name), "{}", c.name);
+            assert_eq!(encode_read_policy_state(&v).unwrap(), c.bytes, "{}", c.name);
+        }
+        "policy-state-answer" => {
+            let req = request_for(&c.ctx);
+            let v = decode_policy_state_answer(&c.bytes, &req).map_err(e)?;
+            let want = match c.name.as_str() {
+                "policy-state-answer" => policy_answer(Some(bucket_context(false))),
+                "policy-state-answer-encrypted" => policy_answer(Some(bucket_context(true))),
+                "policy-state-answer-no-bucket" => policy_answer(None),
+                other => panic!("no expected value for {other}"),
+            };
+            assert_eq!(v, want, "{}", c.name);
+            assert_eq!(
+                encode_policy_state_answer(&v, &req).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
+        "resolve-read" => {
+            let v = decode_resolve_read(&c.bytes).map_err(e)?;
+            assert_eq!(
+                v,
+                resolve_read(c.name == "resolve-read-id-range"),
+                "{}",
+                c.name
+            );
+            assert_eq!(encode_resolve_read(&v).unwrap(), c.bytes, "{}", c.name);
+        }
+        "lb-read-plan" => {
+            let window: u16 = c.ctx.parse().unwrap();
+            let v = decode_lb_read_plan(&c.bytes, window).map_err(e)?;
+            assert_eq!(
+                v,
+                lb_read_plan(c.name == "lb-read-plan-delete-marker"),
+                "{}",
+                c.name
+            );
+            assert_eq!(
+                encode_lb_read_plan(&v, window).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
+        other => panic!("unknown op {other}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn ct_md_65_lb_adapter_wire_golden() {
+    let all = cases();
+    let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
+    assert_eq!((ok.len(), bad.len()), (12, 48), "case set changed");
+    for c in &ok {
+        run(c).unwrap_or_else(|e| panic!("{}: refused: {e}", c.name));
+    }
+    for c in &bad {
+        assert!(run(c).is_err(), "{}: accepted", c.name);
+    }
+    // non-vacuity: every decoder has both an accepted and a refused case
+    for op in [
+        "lookup-credential",
+        "credential-answer",
+        "read-policy-state",
+        "policy-state-answer",
+        "resolve-read",
+        "lb-read-plan",
+    ] {
+        assert!(ok.iter().any(|c| c.op == op), "{op}: no ok case");
+        assert!(bad.iter().any(|c| c.op == op), "{op}: no reject case");
+    }
+}
+
+#[test]
+fn writers_refuse_what_readers_refuse() {
+    // a request outside its shape is never encoded (the reader would refuse it)
+    let mut lc = lookup_credential();
+    lc.access_key_id = vec![b'A'; 129];
+    assert!(encode_lookup_credential(&lc).is_err());
+    let mut rp = read_policy_state(true);
+    rp.guard_keys = (0..33)
+        .map(|s| PolicyGuardKey::NsPolicy { stripe: s })
+        .collect();
+    assert!(encode_read_policy_state(&rp).is_err());
+    let mut rr = resolve_read(false);
+    rr.window_pages = 17;
+    assert!(encode_resolve_read(&rr).is_err());
+    let mut plan = lb_read_plan(false);
+    plan.confidence = 101;
+    assert!(encode_lb_read_plan(&plan, 4).is_err());
+    let mut plan = lb_read_plan(false);
+    plan.etag = vec![0; 65];
+    assert!(encode_lb_read_plan(&plan, 4).is_err());
+    // an answer that does not answer its request is never encoded
+    let mut ans = policy_answer(None);
+    ans.guards.pop();
+    assert!(encode_policy_state_answer(&ans, &read_policy_state(true)).is_err());
+    let mut ca = credential_answer(true);
+    ca.restriction = Some((
+        (0..65)
+            .map(|i| BucketId::from_bytes(b16(i + 1)).unwrap())
+            .collect(),
+        vec![],
+    ));
+    assert!(encode_credential_answer(&ca).is_err());
+    // PRESERVE: the valid values encode
+    encode_lookup_credential(&lookup_credential()).unwrap();
+    encode_read_policy_state(&read_policy_state(true)).unwrap();
+    encode_resolve_read(&resolve_read(false)).unwrap();
+    encode_lb_read_plan(&lb_read_plan(false), 4).unwrap();
+    encode_credential_answer(&credential_answer(true)).unwrap();
+}
+
+#[test]
+fn the_signing_key_is_never_rendered() {
+    // SEAM-03 INV-MD-34: the decoded answer and its wire mirror both redact the key
+    let c = cases()
+        .into_iter()
+        .find(|c| c.name == "credential-answer-unrestricted")
+        .unwrap();
+    let v = decode_credential_answer(&c.bytes, &ns()).unwrap();
+    let shown = format!("{v:?}");
+    assert!(shown.contains("redacted"), "{shown}");
+    assert!(!shown.contains("0, 1, 2, 3"), "{shown}");
+    let w = <nv_stx_metadata::lb_adapter::wire::pb::CredentialAnswer as prost::Message>::decode(
+        c.bytes.as_slice(),
+    )
+    .unwrap();
+    let shown = format!("{w:?}");
+    assert!(
+        shown.contains("redacted") && !shown.contains("[0, 1, 2"),
+        "{shown}"
+    );
+}
