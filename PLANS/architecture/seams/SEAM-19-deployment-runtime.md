@@ -1351,6 +1351,9 @@ its DM-CBE and JSON encodings; this seam owns its meaning and text form (the Art
 `nv-stx-config` (`HelperRequest`, `EffectiveConfig`, the §3.11 readiness record, `PlatformBom`) and
 `nv-stx-console-proto` (SEAM-23) can therefore use it without an L1 → L2 edge. SEAM-16's release digest
 (`nv-stx-extension-api`), SEAM-24, SEAM-26 and SEAM-13 use the same type. SEAM-01 §3.4 records the home [PROPOSED].
+`ArtifactKind` (OD-DEP-09) is declared and encoded in SEAM-02 §3.7c (`nv-stx-types::artifact`, re-exported by
+`nv-stx-package`); SEAM-19 keeps its meaning and the set of kinds (0.19, nv-stx's ruling for nv-stx4's WP-D1-03 task 2
+slice 3a; no rename, no wire change) [PROPOSED].
 
 ### 3.15 Signatures, trust policy and verification
 
@@ -3380,6 +3383,9 @@ When this seam changes, the following change together in one commit or pull requ
   - **§3.14 `config`:** the meaning of `schema_sha256` for extension artifacts (the packed `ReleaseDescriptor`'s
     `schema_digest` as bare hex, checked by SEAM-16 V9) and for other kinds (the schema file's SHA-256), nv-stx's ruling
     D2. No new check.
+  - **§3.14 `ArtifactKind` home:** declared and encoded in SEAM-02 §3.7c and re-exported by `nv-stx-package`, as
+    `ArtifactDigest` is (§3.7b); SEAM-19 keeps the meaning, the set of kinds and OD-DEP-09 (nv-stx's ruling for nv-stx4's
+    WP-D1-03 task 2 slice 3a, so that change needs no SEAM-19 bump or golden restamp). No rename, no wire change.
   - **F24:** the Rust verifier and the reference `tools/fixture-ref/nvx.py` (reference v9, by its owner lane nv-stx4,
     from the rule text) change together. `plugin-*` goldens bind a build record to their entrypoint so they keep their
     verdicts; new goldens cover each V8 rule. The whole set is regenerated and stamped 0.19.
