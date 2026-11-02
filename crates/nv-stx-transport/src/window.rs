@@ -1,8 +1,12 @@
 //! Window header v1 (SEAM-09 §3.13; `schemas/formats/transport-window-header.v1.md`): the 48-byte little-endian frame
 //! header of the local IPC payload channel and the compatibility relay. Pure: no I/O.
 //!
-//! Credit accounting (§3.9) arrives with WP-M0-13 PR 2. The mapping of [`HeaderError`] to the `TR_*` registry
-//! (SEAM-20, `schemas/errors/tr.v1.toml`) arrives with `error.rs`.
+//! Credit accounting (§3.9): [`GrantLedger`] and [`SenderWindows`] are the per-stream wire credit loop (WP-M0-13
+//! PR 2). [`credit::CreditScheduler`] is the lb's policy above it, deciding which stream takes the next window slot
+//! of the instance's pool (WP-D0-16 P2a). The mapping of [`HeaderError`] to the `TR_*` registry (SEAM-20,
+//! `schemas/errors/tr.v1.toml`) arrives with `error.rs`.
+
+pub mod credit;
 
 /// `NVTW`.
 pub const MAGIC: [u8; 4] = *b"NVTW";
