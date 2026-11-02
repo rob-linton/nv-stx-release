@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-16
-// x-nv-stx-seam-version: 0.15
+// x-nv-stx-seam-version: 0.16
 //
 // nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
 // body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
