@@ -184,10 +184,57 @@ pub enum EncodedLen {
 ///
 /// It holds no state and no per-object registration: a caller selects it once per plan and calls it per record or
 /// per batch (SEAM-16 INV-EXT-41). The `_into` calls write into caller-owned buffers (for example from a reusable
-/// pool), so the block form allocates nothing per record; the frame forms allocate inside lz4_flex's frame encoder
-/// and decoder, which the provider-cost benchmark reports rather than hides.
+/// pool). The block form allocates nothing per record when the caller also owns the compressor's hash table
+/// ([`EncodeScratch`], through [`SoftwareCodec::encode_into_with`]; D36 counting-allocator test
+/// `tests/scenarios/tests/d36_provider_alloc.rs`); [`SoftwareCodec::encode_into`] builds a fresh table on every call
+/// (one allocation of the table, about 16 KiB). Block decoding allocates nothing. The frame forms allocate inside
+/// lz4_flex's frame encoder and decoder, which the counting-allocator test and the provider-cost benchmark report
+/// rather than hide.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareCodec;
+
+/// The block compressor's hash table, owned by the caller and reused across records (one per worker thread), so a
+/// block encode allocates nothing per record. It holds no record data between calls: lz4_flex clears it at the start
+/// of every compression, so one record's bytes never influence another's output.
+///
+/// It keeps both of lz4_flex's tables and picks one by input length exactly as `lz4_flex::block::compress_into` does
+/// (16-bit entries below `u16::MAX` bytes, 32-bit otherwise), so the compressed bytes are identical to that call's
+/// and the committed software blobs keep matching.
+pub struct EncodeScratch {
+    small: lz4_flex::block::CompressTable,
+    large: lz4_flex::block::CompressTable,
+}
+
+impl std::fmt::Debug for EncodeScratch {
+    // lz4_flex's tables are not Debug, and their contents are only hash slots
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncodeScratch { .. }")
+    }
+}
+
+impl EncodeScratch {
+    /// Both tables, allocated once here and never again.
+    pub fn new() -> Self {
+        Self {
+            small: lz4_flex::block::CompressTable::small(),
+            large: lz4_flex::block::CompressTable::large(),
+        }
+    }
+
+    fn table_for(&mut self, len: usize) -> &mut lz4_flex::block::CompressTable {
+        if len < usize::from(u16::MAX) {
+            &mut self.small
+        } else {
+            &mut self.large
+        }
+    }
+}
+
+impl Default for EncodeScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl SoftwareCodec {
     /// Compresses one record payload in the given form. Returns [`Encoded::Incompressible`] when the output would not
@@ -206,12 +253,25 @@ impl SoftwareCodec {
     }
 
     /// Compresses one record payload into `out`, which must hold at least [`max_encoded_len`] bytes. No copy of the
-    /// input is made; the block form allocates nothing.
+    /// input is made. It builds a fresh block hash table per call; the data path holds an [`EncodeScratch`] and calls
+    /// [`SoftwareCodec::encode_into_with`], which allocates nothing in the block form.
     pub fn encode_into(
         &self,
         form: Lz4Form,
         plaintext: &[u8],
         out: &mut [u8],
+    ) -> Result<EncodedLen, CodecError> {
+        self.encode_into_with(form, plaintext, out, &mut EncodeScratch::new())
+    }
+
+    /// [`SoftwareCodec::encode_into`] with the caller's reusable block hash table: the block form allocates nothing
+    /// per record. The output bytes are identical to [`SoftwareCodec::encode_into`]'s (the table is cleared first).
+    pub fn encode_into_with(
+        &self,
+        form: Lz4Form,
+        plaintext: &[u8],
+        out: &mut [u8],
+        scratch: &mut EncodeScratch,
     ) -> Result<EncodedLen, CodecError> {
         let need = max_encoded_len(form, plaintext.len()).ok_or(CodecError::Encode)?;
         if out.len() < need {
@@ -222,7 +282,9 @@ impl SoftwareCodec {
         }
         let n = match form {
             Lz4Form::Block => {
-                lz4_flex::block::compress_into(plaintext, out).map_err(|_| CodecError::Encode)?
+                let table = scratch.table_for(plaintext.len());
+                lz4_flex::block::compress_into_with_table(plaintext, out, table)
+                    .map_err(|_| CodecError::Encode)?
             }
             Lz4Form::Frame(checks) => {
                 let mut enc = FrameEncoder::with_frame_info(
