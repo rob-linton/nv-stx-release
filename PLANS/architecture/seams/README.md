@@ -934,6 +934,7 @@ Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `n
 | OD-ID-27 | Generic production `MK` custody and the TPM software stack | (a) TPM-resident non-exportable `MK` via a pure-Rust TPM command layer; no native TSS without a SEAM-01 change | M0 (with SEAM-01) | open |
 | OD-ID-28 | TPM-backed HPKE decap path for the generic-production ring-recipient key | (a) `nv-stx-identity::secrets` beside the rustls path; TPM does the ECDH only; qualified against rustls on the CFRG vector | M0 (with OD-ID-27) | open |
 | OD-ID-29 | Generic production measurement past boot (IMA) for the nv-stx binaries | (a) not in v1: PCRs cover boot, SEAM-19 signature verification covers the binaries | M1 | open |
+| OD-ID-30 | Decision signer-key selection without a COSE `kid` (`nvstx-dcbor-v1` has none) | (a) try the current member keys (at most 16), exactly one must verify, key 16 names that member | M0 | closed in draft |
 
 ### SEAM-14 AUZ: Authentication, principals and authorization
 

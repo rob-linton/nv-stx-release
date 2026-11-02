@@ -1,11 +1,17 @@
 //! Admission decisions (SEAM-13 §3.2 `src/decision.rs`, §3.10, §3.17).
 //!
-//! This slice holds the self-approval rule the admission signer re-checks before signing
-//! (SEAM-13 §3.17, [ARCH] MVP §3 L169, L274; ADMIN §1.1 L46; NVI §2 L91; INV-ID-02, INV-ID-41).
-//! The `Device`/`ServiceAdmissionDecision` types, the COSE_Sign1 codec and `DecisionVerifier`
-//! arrive with the CBOR codec and the `schemas/records/id/` golden fixtures; the
-//! `verifier-prototype` example of the WP-M0-17 method note §6 wraps this guard once the codec can
-//! sign a decision.
+//! It holds the self-approval rule the admission signer re-checks before signing
+//! (SEAM-13 §3.17, [ARCH] MVP §3 L169, L274; ADMIN §1.1 L46; NVI §2 L91; INV-ID-02, INV-ID-41), and since SEAM-13
+//! 0.17 the decision codec ([`codec`]): the device and service decision types, COSE_Sign1 signing and the §3.10
+//! rule 2 verification (CT-ID-03, CT-ID-39).
+
+pub mod codec;
+
+pub use codec::{
+    AdmissionDecision, DecisionClaim, DecisionCommon, DecisionError, DecisionKind, DecisionMode,
+    MemberKey, NamespaceScope, Separation, ServiceScope, ServiceTerms, VerifiedDecision,
+    VerifyContext, sign_decision, verify_decision,
+};
 
 use crate::evidence::{IdCode, IdentityTypes};
 

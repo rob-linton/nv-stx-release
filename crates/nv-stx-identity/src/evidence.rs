@@ -106,6 +106,17 @@ pub enum IdCode {
     SelfApprovalForbidden,
     /// Verifier member queue full.
     VerifierOverloaded,
+    /// `dev` vs `prod`, or the wrong cluster (§6.1; decision rule 2, 0.17).
+    TrustDomainMismatch,
+    /// Our audience is not listed in the decision (§6.1; decision rule 2, 0.17).
+    AudienceMismatch,
+    /// No current decision presented: missing, malformed, or not verifiable with exactly one current member key
+    /// (§6.1; decision rule 2, 0.17).
+    AdmissionMissing,
+    /// The decision is past `not_after` (§6.1; decision rule 2, 0.17).
+    AdmissionExpired,
+    /// The decision's lineage is revoked at the consumer's feed generation (§6.1; decision rule 2, 0.17).
+    AdmissionRevoked,
 }
 
 impl IdCode {
@@ -128,6 +139,11 @@ impl IdCode {
             IdCode::DevelopmentModeForbidden => "ID_DEVELOPMENT_MODE_FORBIDDEN",
             IdCode::SelfApprovalForbidden => "ID_SELF_APPROVAL_FORBIDDEN",
             IdCode::VerifierOverloaded => "ID_VERIFIER_OVERLOADED",
+            IdCode::TrustDomainMismatch => "ID_TRUST_DOMAIN_MISMATCH",
+            IdCode::AudienceMismatch => "ID_AUDIENCE_MISMATCH",
+            IdCode::AdmissionMissing => "ID_ADMISSION_MISSING",
+            IdCode::AdmissionExpired => "ID_ADMISSION_EXPIRED",
+            IdCode::AdmissionRevoked => "ID_ADMISSION_REVOKED",
         }
     }
 }

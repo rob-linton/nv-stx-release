@@ -16,6 +16,9 @@ verify-tpm = ["verifier"]   # the Tpm20QuoteV1 parser implements attest::Evidenc
 [dependencies]
 # SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0
 nv-stx-types = { workspace = true }
+# SEAM-13 §3.10 (0.17): the admission-decision codec is a nvstx-dcbor-v1 COSE_Sign1 (SEAM-02 §3.16b); L2 -> L1, and
+# this crate names neither coset nor ciborium (deny.toml wrappers, INV-WS-57)
+nv-stx-dcbor = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls = { workspace = true }
 rustls-webpki = { workspace = true }

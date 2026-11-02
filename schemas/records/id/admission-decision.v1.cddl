@@ -1,0 +1,74 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.17
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.10 admission decisions, v1 (0.17). The signed object is an untagged COSE_Sign1 under the SEAM-02
+; §3.16b `nvstx-dcbor-v1` profile: protected header { 1: -7 (ES256), 3: "application/nvstx-admission+cbor;v=1" },
+; an empty unprotected header, this payload embedded, a 64-byte r || s signature, external_aad empty; the whole
+; object is at most 4096 bytes. No `kid`: the consumer tries its current member keys (at most 16) and exactly one
+; must verify; key 16's member ID must be that member (OD-ID-30 (a)).
+; Encoder and verifier: crates/nv-stx-identity/src/decision/codec.rs. Independent reference and vectors:
+; tools/fixture-ref/admission_decision_ref.py, crates/nv-stx-identity/tests/vectors/admission-decision-v1.txt.
+
+admission-decision = device-admission-decision / service-admission-decision
+
+device-admission-decision = {
+  common,
+}
+
+service-admission-decision = {
+  common,
+  30 => id-gen,                  ; device_decision: AdmissionId + generation of the device decision
+  31 => uint,                    ; role: SEAM-02 ServiceRole code
+  32 => tstr / null,             ; qualifier
+  33 => bstr .size 32,           ; service_key_spki_sha256 (INV-ID-08)
+  34 => bstr .size (0..20),      ; cert_serial
+  35 => [* claim],               ; software
+  36 => service-scope,           ; scope
+  37 => uint,                    ; config_generation
+  38 => uint,                    ; development_epoch
+}
+
+common = (
+  1 => 1,                        ; version
+  2 => 1 / 2,                    ; kind: 1 device, 2 service (3 and others are refused, CT-ID-39)
+  3 => bstr .size 16,            ; admission_id
+  4 => uint,                     ; generation (AdmissionGeneration)
+  5 => tstr,                     ; trust_domain: "prod" / "dev-<id>"
+  6 => bstr .size 16,            ; cluster_id
+  7 => bstr .size 16,            ; node_id
+  8 => uint,                     ; key_epoch
+  9 => tstr,                     ; hardware_class
+  10 => bstr .size 32,           ; evidence_digest
+  11 => bstr .size 16,           ; challenge_id
+  12 => [* claim],               ; claims
+  13 => id-gen,                  ; policy
+  14 => id-gen,                  ; reference_set
+  15 => uint,                    ; collateral_generation
+  16 => [bstr .size 16, tstr],   ; verifier: member ID (must be the verifying member), software version
+  17 => uint,                    ; issued_at_ms (<= not_after_ms)
+  18 => uint,                    ; not_after_ms
+  19 => [* tstr],                ; audience
+  20 => 1 / 2,                   ; mode: 1 production, 2 development (always 2 in a dev-* domain)
+  ? 21 => extensions,            ; omitted when empty
+  22 => 1 / 2,                   ; separation: 1 dpu, 2 host (§3.27.1 item 6)
+  ? 23 => 1 / 2,                 ; trust_root: 1 tpm-vendor, 2 aws (§3.27.1 item 8); never with separation 1
+)
+
+id-gen = [bstr .size 16, uint]
+
+; A negative-integer key is critical; v1 defines none, so any critical entry is refused (INV-ID-37).
+extensions = { * (uint / tstr) => any }
+
+claim = {
+  "key" => tstr,                 ; a SEAM-13 §3.6 registry key (claim-keys.v1.toml)
+  "class" => 1 / 2 / 3,          ; must equal the key's registry class (INV-ID-04)
+  "coverage" => 1 / 2 / 3,       ; 1 covered, 2 not covered, 3 unknown
+  "value" => bstr / tstr / uint / bool / [uint, bstr],   ; [alg, digest] for a digest value
+}
+
+service-scope = {
+  "pools" => [* bstr .size 16],
+  "namespaces" => "pool" / [* bstr .size 16],
+  "scope_generation" => uint,
+}
