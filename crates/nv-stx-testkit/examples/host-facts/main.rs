@@ -17,6 +17,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
+// D36 server-side counters: the `counters` and `delta` subcommands
+mod counters;
 mod sys;
 
 use nv_stx_testkit::guard::DeviceClass;
@@ -42,7 +44,9 @@ const MIN_ROOT_FREE_PCT: f64 = 5.0;
 const USAGE: &str = "usage:
   host-facts facts --out <dir> [--mapping <toml>]
   host-facts classify <dev> --mapping <toml>
-  host-facts health --out <dir> --phase pre|post --outbox <dir> [--mapping <toml>] [--expect-instance-store]";
+  host-facts health --out <dir> --phase pre|post --outbox <dir> [--mapping <toml>] [--expect-instance-store]
+  host-facts counters --out <dir> --label <[a-z0-9-]+> [--device <ns>]... [--iface <if>]... [--role <comm>]...
+  host-facts delta <before.json> <after.json> [--clk-tck <n>] [--logical-bytes <n> --direction write|read --epsilon <e>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,11 +81,115 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("counters") => match counters_cmd(&root, &args[1..]) {
+            Ok(path) => {
+                println!("nv-stx-host-counters-done {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("host-facts: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("delta") => match delta_cmd(&args[1..]) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("host-facts: {e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(EXIT_UNHEALTHY)
         }
     }
+}
+
+/// Every value of a repeatable `--flag value`; a flag without a value is an error.
+fn opts(args: &[String], flag: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == flag {
+            let v = args
+                .get(i.saturating_add(1))
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            out.push(v.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// D36 server-side counters: one snapshot of the named devices, interfaces and roles, written create-new as
+/// `<out>/counters-<label>.json` (the bed driver takes one before and one after each window).
+fn counters_cmd(r: &Root, args: &[String]) -> Result<PathBuf, String> {
+    let out = opt(args, "--out")?.ok_or(USAGE)?;
+    let label = opt(args, "--label")?.ok_or(USAGE)?;
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!("--label {label:?} is not [a-z0-9-]+"));
+    }
+    let (devices, ifaces, roles) = (
+        opts(args, "--device")?,
+        opts(args, "--iface")?,
+        opts(args, "--role")?,
+    );
+    if devices.is_empty() && ifaces.is_empty() && roles.is_empty() {
+        return Err("name at least one --device, --iface or --role".into());
+    }
+    counters::check_names(&devices, &ifaces, &roles)?;
+    write_new(
+        Path::new(out),
+        &format!("counters-{label}.json"),
+        &counters::snapshot(r, &devices, &ifaces, &roles),
+    )
+}
+
+/// D36: the delta of two snapshots, with rates and, given the driver's logical bytes, the reconciliation.
+fn delta_cmd(args: &[String]) -> Result<Value, String> {
+    let (Some(b), Some(a)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let load = |p: &str| -> Result<Value, String> {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+        serde_json::from_str(&t).map_err(|e| format!("{p}: {e}"))
+    };
+    let num = |flag: &str| -> Result<Option<u64>, String> {
+        opt(args, flag)?
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| format!("{flag} {v:?} is not a number"))
+            })
+            .transpose()
+    };
+    let clk = num("--clk-tck")?;
+    let logical = match num("--logical-bytes")? {
+        None => None,
+        Some(n) => {
+            let dir = match opt(args, "--direction")? {
+                Some("write") => counters::Direction::Write,
+                Some("read") => counters::Direction::Read,
+                _ => return Err("--logical-bytes needs --direction write|read".into()),
+            };
+            Some((n, dir))
+        }
+    };
+    let epsilon = match opt(args, "--epsilon")? {
+        Some(e) => e
+            .parse::<f64>()
+            .ok()
+            .filter(|e| e.is_finite() && *e >= 0.0)
+            .ok_or_else(|| format!("--epsilon {e:?} is not a non-negative number"))?,
+        None if logical.is_some() => return Err("--logical-bytes needs --epsilon".into()),
+        None => 0.0,
+    };
+    counters::delta(&load(b)?, &load(a)?, clk, logical, epsilon)
 }
 
 /// `--flag value` lookup; a flag given twice or without a value is an error.
