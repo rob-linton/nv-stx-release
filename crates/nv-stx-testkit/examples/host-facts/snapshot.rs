@@ -2,8 +2,11 @@
 //! the read-only host baseline and its before/after comparison, and the clock gate that no TLS, enrollment or
 //! credential step may pass before (OD-CON-22 on the generic host).
 //!
-//! A snapshot holds no hostname, IP address or MAC address: every token that looks like one becomes `<addr>` (its
-//! prefix length is kept, which says nothing about the host), and listeners keep only protocol, port and process.
+//! A snapshot holds no IP address, MAC address or EC2 private DNS name (`ip-a-b-c-d`): every token that looks like one
+//! becomes `<addr>` (its prefix length is kept, which says nothing about the host), and listeners keep only protocol,
+//! port and process. Other host names are not recognised. The no-hostname guarantee rests on the sections read:
+//! none reads the hostname, `/etc/hosts` or DNS names. A process command line or a network mount source that names
+//! another host by name would keep that name (nv-stx7's review of #436).
 //! Raw host facts only: never a run record and no CT claim (as the rest of host-facts).
 
 use serde_json::{Value, json};
@@ -76,6 +79,50 @@ fn redact_token(t: &str) -> String {
         }
     }
     flush(&mut run, &mut out);
+    redact_ec2_names(&out)
+}
+
+/// EC2's private DNS names carry the address with dashes (`ip-10-0-4-17`, `ip-10-0-4-17.ec2.internal`): the
+/// `ip-a-b-c-d` part becomes `<addr>` (nv-stx7's review of #436). Other host names are not recognised, so the
+/// no-hostname guarantee rests on the sections a snapshot reads (see the module doc).
+fn redact_ec2_names(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i + 3 <= b.len() {
+        let starts_word = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if starts_word && &b[i..i + 3] == b"ip-" {
+            // four groups of 1-3 digits joined by '-', not followed by another digit
+            let mut j = i + 3;
+            let mut groups = 0;
+            loop {
+                let g0 = j;
+                while j < b.len() && b[j].is_ascii_digit() && j - g0 < 4 {
+                    j += 1;
+                }
+                let len = j - g0;
+                if !(1..=3).contains(&len) {
+                    groups = 0;
+                    break;
+                }
+                groups += 1;
+                if groups == 4 || j >= b.len() || b[j] != b'-' {
+                    break;
+                }
+                j += 1;
+            }
+            if groups == 4 && (j >= b.len() || !b[j].is_ascii_digit()) {
+                out.push_str(&s[copied..i]);
+                out.push_str("<addr>");
+                copied = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[copied..]);
     out
 }
 
@@ -280,28 +327,75 @@ pub(crate) fn diff(a: &Value, b: &Value) -> Value {
            "inventory_changed": inventory, "sections": out})
 }
 
-/// The clock gate on `chronyc -c tracking` output (CSV): passes only with leap `Normal` and |offset| ≤ `max_s`.
+/// chrony's reference ID when it serves its own local clock (`local` directive, 127.127.1.1): it follows no source.
+const CHRONY_LOCAL_REF_ID: &str = "7F7F0101";
+/// A stratum this high is a local reference or an unsynchronised server (16), never a real time source.
+const MAX_STRATUM: u32 = 10;
+
+/// The clock gate on `chronyc -c tracking` output (CSV, 0-based fields: 0 reference ID, 2 stratum, 4 system time
+/// offset, 10 root delay, 11 root dispersion, 13 leap status). It passes only when all of these hold:
+/// - leap is `Normal`;
+/// - the clock follows a real source: not chrony's local reference, and stratum below 10;
+/// - the worst-case error |offset| + root dispersion + root delay / 2 is at most `max_s`. This is chrony's own
+///   bound on the distance from the source's true time, not the offset alone (nv-stx7's review of #436).
 pub(crate) fn clock_preflight(csv: Option<&str>, max_s: f64) -> Value {
     let Some(csv) = csv else {
         return json!({"ok": false, "why": "chronyc unavailable: the clock cannot be shown in bounds"});
     };
-    let Some((_, off, leap)) = super::sys::parse_chrony_tracking(csv) else {
+    let f: Vec<&str> = csv.trim().split(',').map(str::trim).collect();
+    if f.len() < 14 {
         return json!({"ok": false, "why": "chronyc output not understood"});
+    }
+    let num = |i: usize, name: &str| -> Result<f64, String> {
+        f[i].parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{name} {:?} is not a number", f[i]))
     };
-    let Ok(offset) = off.trim().parse::<f64>() else {
-        return json!({"ok": false, "why": format!("offset {off:?} is not a number")});
+    let (offset, delay, dispersion) = match (
+        num(4, "offset"),
+        num(10, "root delay"),
+        num(11, "root dispersion"),
+    ) {
+        (Ok(o), Ok(d), Ok(p)) => (o, d, p),
+        (o, d, p) => {
+            let why: Vec<String> = [o, d, p].into_iter().filter_map(Result::err).collect();
+            return json!({"ok": false, "why": why});
+        }
     };
-    let leap = leap.trim().to_owned();
+    let ref_id = f[0].to_ascii_uppercase();
+    let stratum = f[2].parse::<u32>().ok();
+    let leap = f[13].to_owned();
+    let max_error = offset.abs() + dispersion.abs() + delay.abs() / 2.0;
     let mut why = Vec::new();
     if leap != "Normal" {
         why.push(format!(
             "leap status {leap:?} is not Normal (not synchronised)"
         ));
     }
-    if offset.abs() > max_s {
-        why.push(format!("|offset| {:.6} s > {max_s} s", offset.abs()));
+    if ref_id == CHRONY_LOCAL_REF_ID {
+        why.push(format!(
+            "reference ID {ref_id} is chrony's local clock: it follows no time source"
+        ));
     }
-    json!({"ok": why.is_empty(), "offset_s": offset, "leap": leap, "max_offset_s": max_s, "why": why})
+    match stratum {
+        Some(s) if s < MAX_STRATUM => {}
+        Some(s) => why.push(format!(
+            "stratum {s} >= {MAX_STRATUM}: not a real time source"
+        )),
+        None => why.push(format!("stratum {:?} is not a number", f[2])),
+    }
+    if max_error > max_s {
+        why.push(format!(
+            "worst-case error {max_error:.6} s (|offset| {:.6} + root dispersion {:.6} + root delay/2 {:.6}) > {max_s} s",
+            offset.abs(),
+            dispersion.abs(),
+            delay.abs() / 2.0
+        ));
+    }
+    json!({"ok": why.is_empty(), "offset_s": offset, "root_delay_s": delay, "root_dispersion_s": dispersion,
+           "max_error_s": max_error, "stratum": stratum, "ref_id": ref_id, "leap": leap, "max_offset_s": max_s,
+           "why": why})
 }
 
 #[cfg(test)]
@@ -313,7 +407,7 @@ mod tests {
     /// colon groups of hex) or MAC address may survive.
     fn leaks(s: &str) -> Vec<String> {
         let re = regex::Regex::new(
-            r"\b\d{1,3}(\.\d{1,3}){3}\b|\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){2,7}\b|\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b",
+            r"\b\d{1,3}(\.\d{1,3}){3}\b|\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){2,7}\b|\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b|\bip-\d{1,3}(-\d{1,3}){3}\b",
         )
         .unwrap();
         re.find_iter(s).map(|m| m.as_str().to_owned()).collect()
@@ -341,7 +435,9 @@ mod tests {
             r.contains("default via <addr> dev ens5 proto dhcp src <addr> metric 100"),
             "{r:?}"
         );
-        let mounts = "/mnt/nfs 10.0.9.2:/export nfs4 rw,addr=10.0.9.2,clientaddr=10.0.4.17\n/ /dev/nvme0n1p1 ext4 rw\n";
+        // an EC2 private DNS name in a mount source (nv-stx7's review of #436), bare and fully qualified
+        let mounts = "/mnt/nfs 10.0.9.2:/export nfs4 rw,addr=10.0.9.2,clientaddr=10.0.4.17\n/ /dev/nvme0n1p1 ext4 rw\n\
+                      /mnt/b ip-10-0-9-3.ec2.internal:/b nfs4 rw\n/mnt/c ip-10-0-9-4:/c nfs4 rw\n";
         let m = redacted_lines(mounts);
         let link = "ens5 UP 02:4f:aa:10:9c:01 <BROADCAST,MULTICAST,UP>\n";
         let all = [l, a, r, m, redacted_lines(link)]
@@ -359,8 +455,14 @@ mod tests {
             "/dev/nvme0n1p1",
             "22",
             "9000",
+            "<addr>.ec2.internal:/b",
+            "<addr>:/c",
         ] {
             assert!(all.contains(keep), "{keep} lost: {all}");
+        }
+        // PRESERVE: words that only contain "ip-" are not names
+        for kept in ["vip-1-2-3-4", "ip-route", "ip-1-2-3"] {
+            assert_eq!(redact_token(kept), kept);
         }
     }
 
@@ -441,5 +543,69 @@ mod tests {
         assert!(unsync["why"][0].as_str().unwrap().contains("not Normal"));
         assert_eq!(clock_preflight(None, 0.25)["ok"], false);
         assert_eq!(clock_preflight(Some("garbage"), 0.25)["ok"], false);
+    }
+
+    /// nv-stx7's review of #436: a clock that follows no source, or whose root distance takes it out of bounds,
+    /// is refused even with offset ~0 and leap Normal. The bounds are worked by hand here, never by the gate's
+    /// own arithmetic.
+    #[test]
+    fn the_clock_gate_refuses_a_local_reference_and_counts_root_distance() {
+        // fields: 0 ref id, 1 name, 2 stratum, 3 ref time, 4 offset, 5..9, 10 root delay, 11 root dispersion, 13 leap
+        let line = |id: &str, stratum: &str, off: &str, delay: &str, disp: &str| {
+            format!(
+                "{id},src,{stratum},1730592000.1,{off},0.0,0.1,1.2,0.0,0.0,{delay},{disp},64.0,Normal\n"
+            )
+        };
+        // PRESERVE: Amazon Time Sync-like, 0.0001 + 0.0002 + 0.001/2 = 0.0008 s
+        let good = clock_preflight(
+            Some(&line("A9FEA97B", "4", "0.000100", "0.001", "0.0002")),
+            0.25,
+        );
+        assert_eq!(good["ok"], true, "{good}");
+        // DENY: chrony serving its own local clock (local stratum 10 is chrony's default)
+        let local = clock_preflight(
+            Some(&line("7F7F0101", "10", "0.000000", "0.0", "0.0")),
+            0.25,
+        );
+        assert_eq!(local["ok"], false);
+        let why = local["why"].to_string();
+        assert!(
+            why.contains("local clock") && why.contains("stratum 10"),
+            "{why}"
+        );
+        // DENY: the local reference at a configured low stratum is still refused by its reference ID
+        let local3 = clock_preflight(Some(&line("7f7f0101", "3", "0.000000", "0.0", "0.0")), 0.25);
+        assert_eq!(local3["ok"], false);
+        // DENY: an unsynchronised server (stratum 16) with a real-looking reference ID
+        assert_eq!(
+            clock_preflight(Some(&line("A9FEA97B", "16", "0.0", "0.0", "0.0")), 0.25)["ok"],
+            false
+        );
+        // DENY: offset 0.10 alone is in bounds, but 0.10 + dispersion 0.12 + delay 0.08/2 = 0.26 s > 0.25 s
+        let far = clock_preflight(
+            Some(&line("A9FEA97B", "4", "0.100000", "0.08", "0.12")),
+            0.25,
+        );
+        assert_eq!(far["ok"], false);
+        assert!(
+            far["why"][0]
+                .as_str()
+                .unwrap()
+                .contains("worst-case error 0.26"),
+            "{far}"
+        );
+        // PRESERVE at the edge: 0.10 + 0.10 + 0.08/2 = 0.24 s <= 0.25 s
+        assert_eq!(
+            clock_preflight(
+                Some(&line("A9FEA97B", "4", "-0.100000", "0.08", "0.10")),
+                0.25
+            )["ok"],
+            true
+        );
+        // a field that is not a number fails closed
+        assert_eq!(
+            clock_preflight(Some(&line("A9FEA97B", "4", "0.0", "nan", "0.0")), 0.25)["ok"],
+            false
+        );
     }
 }

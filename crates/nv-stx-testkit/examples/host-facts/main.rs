@@ -51,7 +51,9 @@ const USAGE: &str = "usage:
   host-facts delta <before.json> <after.json> [--clk-tck <n>] [--logical-bytes <n> --direction write|read --epsilon <e>]
   host-facts snapshot --out <file>                        (read-only baseline: listeners, addr, route, mounts, units, procs, libs)
   host-facts snapdiff <before.json> <after.json>          (exit 0 identical, 1 changed)
-  host-facts clock-preflight [--max-offset-s <s>]         (exit 0 in bounds, 3 NO DATA; default 0.25 s)";
+  host-facts clock-preflight [--max-offset-s <s>]         (exit 0 when chrony follows a real source and its worst-case
+                                                          error |offset| + dispersion + delay/2 is in bounds, 3 NO DATA;
+                                                          default 0.25 s)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
