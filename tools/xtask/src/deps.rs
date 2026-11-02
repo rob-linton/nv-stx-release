@@ -686,19 +686,155 @@ pub fn lock_without_manifest(changed: &[String]) -> Vec<String> {
     v
 }
 
-/// CT-WS-26: no first-party C/C++ source outside `native/`. Vendored third-party trees under `vendor/rust/` are
-/// not first-party; their native code is declared in `vendored.toml` (`native`, checked by CT-WS-46).
+/// The trees where first-party C/C++ of any kind may live (INV-WS-02).
+const NATIVE_SHIM_TREES: [&str; 2] = ["native/nvidia-shim/", "native/fabric-shim/"];
+/// Header-only interface directories (INV-WS-02, SEAM-01 0.37): direct-child `*.h` files with declarations only.
+const NATIVE_INCLUDE: &str = "native/include/";
+const SCHEMAS_FFI: &str = "schemas/ffi/";
+/// Build files never allowed beside header-only interface files.
+const BUILD_FILES: [&str; 4] = ["CMakeLists.txt", "Makefile", "build.rs", "meson.build"];
+
+/// CT-WS-26: first-party C/C++ lives only in the two shim trees, plus header-only interface files in
+/// `native/include/` and `schemas/ffi/` (SEAM-01 0.37). Vendored third-party trees under `vendor/rust/` are not
+/// first-party; their native code is declared in `vendored.toml` (`native`, checked by CT-WS-46).
 pub fn check_native_sources(root: &Path, files: &[String], f: &mut Findings) {
-    let _ = root;
     for r in files {
-        let ext = r.rsplit('.').next().unwrap_or_default();
-        if ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"].contains(&ext)
-            && !r.starts_with("native/")
-            && !r.starts_with(&format!("{}/", crate::workspace::VENDOR_RUST))
+        let name = r.rsplit('/').next().unwrap_or_default();
+        let ext = if name.contains('.') {
+            name.rsplit('.').next().unwrap_or_default()
+        } else {
+            ""
+        };
+        let c_cpp = ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"].contains(&ext);
+        let build = BUILD_FILES.contains(&name) || ext == "cmake";
+        if NATIVE_SHIM_TREES.iter().any(|t| r.starts_with(t))
+            || r.starts_with(&format!("{}/", crate::workspace::VENDOR_RUST))
         {
-            f.err(format!("INV-WS-02: C/C++ source {r} outside native/"));
+            continue;
+        }
+        // SEAM-01 INV-WS-02: native/include holds direct-child header-only *.h files and nothing else
+        if let Some(rest) = r.strip_prefix(NATIVE_INCLUDE) {
+            if rest.contains('/') || ext != "h" {
+                f.err(format!(
+                    "INV-WS-02: {r} in native/include/, which holds only direct-child header-only *.h files"
+                ));
+            } else {
+                check_header_only(root, r, f);
+            }
+            continue;
+        }
+        if let Some(rest) = r.strip_prefix(SCHEMAS_FFI) {
+            if build {
+                f.err(format!(
+                    "INV-WS-02: build file {r} beside header-only interface files"
+                ));
+            } else if c_cpp && (rest.contains('/') || ext != "h") {
+                f.err(format!(
+                    "INV-WS-02: C/C++ file {r} in schemas/ffi/, which admits only direct-child header-only *.h files"
+                ));
+            } else if c_cpp {
+                check_header_only(root, r, f);
+            }
+            continue;
+        }
+        if c_cpp {
+            f.err(format!(
+                "INV-WS-02: C/C++ source {r} outside native/nvidia-shim, native/fabric-shim and the header-only \
+                 interface files"
+            ));
         }
     }
+}
+
+fn check_header_only(root: &Path, r: &str, f: &mut Findings) {
+    match std::fs::read_to_string(root.join(r)) {
+        Ok(text) => {
+            if let Some(why) = header_body(&text) {
+                f.err(format!("INV-WS-02: {r} is not header-only: {why}"));
+            }
+        }
+        Err(e) => f.err(format!(
+            "INV-WS-02: cannot read {r} to check it is header-only: {e}"
+        )),
+    }
+}
+
+/// Why a header is not declarations only, if it is not: a function body (`)` then `{`, outside comments and
+/// preprocessor lines) or an `inline` function. Struct, union and enum bodies follow a name or keyword, not `)`.
+fn header_body(text: &str) -> Option<String> {
+    let code = strip_c_comments(text);
+    let mut kept = String::new();
+    let mut continued = false;
+    for line in code.lines() {
+        let directive = continued || line.trim_start().starts_with('#');
+        continued = directive && line.trim_end().ends_with('\\');
+        if !directive {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    // fail closed: a pattern that does not compile reports the header instead of passing it
+    let (inline, body) = match (
+        Regex::new(r"\binline\b"),
+        Regex::new(r"\)\s*(__attribute__\s*\(\(.*?\)\)\s*)?\{"),
+    ) {
+        (Ok(i), Ok(b)) => (i, b),
+        (Err(e), _) | (_, Err(e)) => return Some(format!("the header check could not run ({e})")),
+    };
+    if inline.is_match(&kept) {
+        return Some("an inline function".to_owned());
+    }
+    body.find(&kept).map(|m| {
+        let line = kept[..m.start()].lines().count();
+        format!("a function body (code line {line} after comments and directives are removed)")
+    })
+}
+
+/// `text` with `/* */` and `//` comments, and the contents of string and character literals, replaced by spaces
+/// (newlines kept).
+fn strip_c_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                i += 2;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            q @ (b'"' | b'\'') => {
+                // a literal's contents are blanked too, so a `) {` inside a string is not read as code
+                out.push(q);
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                if i < b.len() {
+                    out.push(q);
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The advisory canary's crate: smallvec 1.6.0 is affected by RUSTSEC-2021-0003 (buffer overflow in
@@ -1135,6 +1271,132 @@ mod tests {
             &mut f,
         );
         assert!(f.has("vendor/rustish/x.c") && f.has("vendor/nvidia/x.c"));
+        // since SEAM-01 0.37, native/ outside the two shim trees and native/include is refused
+        let mut f = Findings::default();
+        check_native_sources(
+            Path::new("/"),
+            &[
+                "native/other/x.c".into(),
+                "native/fabric-shim/src/y.c".into(),
+            ],
+            &mut f,
+        );
+        assert!(f.has("native/other/x.c") && !f.has("native/fabric-shim/src/y.c"));
+    }
+
+    /// A scratch tree for the header-only cases, removed on drop.
+    struct HeaderTree(std::path::PathBuf);
+    impl HeaderTree {
+        fn new(tag: &str, files: &[(&str, &str)]) -> HeaderTree {
+            let d =
+                std::env::temp_dir().join(format!("nvstx-ct-ws-26-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            for (p, text) in files {
+                let path = d.join(p);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            HeaderTree(d)
+        }
+        fn check(&self, files: &[&str]) -> Findings {
+            let mut f = Findings::default();
+            let v: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
+            check_native_sources(&self.0, &v, &mut f);
+            f
+        }
+    }
+    impl Drop for HeaderTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const DECLARATIONS_ONLY: &str = "/* a header { with braces in a comment ) { */\n\
+        // x-nv-stx-seam-version: 0.37 ) {\n\
+        #ifndef X_H\n#define X_H\n#include <stdint.h>\n\
+        #define NVSTX_CHECK(a) do { (void)(a); } while (0)\n\
+        #define NVSTX_MULTI(a) \\\n  do { (void)(a); } \\\n  while (0)\n\
+        #ifdef __cplusplus\nextern \"C\" {\n#endif\n\
+        typedef int32_t nvstx_status_t;\n\
+        typedef struct nvstx_hdr { uint32_t struct_size; uint32_t struct_version; uint64_t required_flags; } nvstx_hdr_t;\n\
+        typedef enum { NVSTX_A = 0, NVSTX_B = 1 } nvstx_e_t;\n\
+        typedef union { uint64_t u; double d; } nvstx_u_t;\n\
+        typedef struct {\n  nvstx_hdr_t hdr;\n  int32_t (*submit)(void *ctx, const void *in, size_t n);\n} nvstx_api_t;\n\
+        int32_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_api_t *out, size_t out_size);\n\
+        _Static_assert(sizeof(nvstx_hdr_t) == 16, \"hdr is 16 bytes ) {\");\n\
+        #ifdef __cplusplus\n}\n#endif\n#endif\n";
+
+    #[test]
+    fn ct_ws_26_header_only_interface_files_are_admitted() {
+        // PRESERVE: declarations-only headers in both globs, and the schemas next to them
+        let t = HeaderTree::new(
+            "ok",
+            &[
+                ("native/include/nvstx_common.h", DECLARATIONS_ONLY),
+                ("schemas/ffi/ext-provider-abi.v1.h", DECLARATIONS_ONLY),
+                ("schemas/ffi/capability-report.v1.schema.json", "{}"),
+            ],
+        );
+        let f = t.check(&[
+            "native/include/nvstx_common.h",
+            "schemas/ffi/ext-provider-abi.v1.h",
+            "schemas/ffi/capability-report.v1.schema.json",
+            "native/nvidia-shim/src/x.c",
+        ]);
+        assert!(f.ok(), "declarations-only headers are admitted");
+    }
+
+    #[test]
+    fn ct_ws_26_header_only_dirs_refuse_code_build_files_and_other_types() {
+        let body = "int g(void) { return 1; }\n";
+        let inline = "static inline int f(void) { return 0; }\n";
+        let t = HeaderTree::new(
+            "deny",
+            &[
+                ("native/include/x.c", "int x;\n"),
+                ("native/include/CMakeLists.txt", "add_library(x)\n"),
+                ("native/include/sub/y.h", "int y;\n"),
+                ("native/include/f.h", inline),
+                ("native/include/g.h", body),
+                ("schemas/ffi/x.cc", "int x;\n"),
+                ("schemas/ffi/build.rs", "fn main() {}\n"),
+                ("schemas/ffi/h.h", body),
+                ("schemas/ffi/k.cmake", "set(X 1)\n"),
+            ],
+        );
+        let cases = [
+            "native/include/x.c",
+            "native/include/CMakeLists.txt",
+            "native/include/sub/y.h",
+            "native/include/f.h",
+            "native/include/g.h",
+            "schemas/ffi/x.cc",
+            "schemas/ffi/build.rs",
+            "schemas/ffi/h.h",
+            "schemas/ffi/k.cmake",
+        ];
+        for c in cases {
+            // DENY: each case alone is refused, so one refusal cannot hide behind another
+            assert!(!t.check(&[c]).ok(), "{c} was admitted");
+        }
+        let f = t.check(&["native/include/f.h"]);
+        assert!(f.has("an inline function"));
+        let f = t.check(&["schemas/ffi/h.h"]);
+        assert!(f.has("a function body"));
+    }
+
+    #[test]
+    fn ct_ws_26_the_real_tree_has_no_misplaced_native_code() {
+        // PRESERVE on the real repository: every file walk() finds passes
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let files: Vec<String> = walk(&root).iter().map(|p| rel(&root, p)).collect();
+        assert!(
+            files.iter().any(|p| p.starts_with("native/nvidia-shim/")),
+            "harness: the walk found the shim"
+        );
+        let mut f = Findings::default();
+        check_native_sources(&root, &files, &mut f);
+        assert!(f.ok(), "the real tree passes CT-WS-26");
     }
 
     #[test]
