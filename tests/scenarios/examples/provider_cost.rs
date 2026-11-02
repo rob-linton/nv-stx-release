@@ -38,7 +38,8 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{AES_256_GCM, LessSafeKey, UnboundKey};
 use nv_stx_cp_010_compression::{
-    EncodedLen, FrameChecks, Lz4Form, MAX_LOGICAL_LEN, SoftwareCodec, max_encoded_len,
+    EncodeScratch, EncodedLen, FrameChecks, Lz4Form, MAX_LOGICAL_LEN, SoftwareCodec,
+    max_encoded_len,
 };
 use nv_stx_cp_011_crypto_at_rest::{AeadParams, SoftwareEngine as AesEngine};
 use nv_stx_cp_012_ec::{Field, ParityMatrix, Reconstruction, SoftwareEngine as EcEngine};
@@ -160,11 +161,13 @@ struct Lz4Encode {
     input: Vec<Vec<u8>>,
     out: Vec<Vec<u8>>,
     lens: Vec<Option<usize>>,
+    /// The worker's reusable block hash table, as the data path holds one (allocated once, before timing).
+    scratch: EncodeScratch,
 }
 impl BatchEngine for Lz4Encode {
     fn run(&mut self) -> bool {
         for ((i, o), l) in self.input.iter().zip(&mut self.out).zip(&mut self.lens) {
-            match SoftwareCodec.encode_into(self.form, i, o) {
+            match SoftwareCodec.encode_into_with(self.form, i, o, &mut self.scratch) {
                 Ok(EncodedLen::Compressed(n)) => *l = Some(n),
                 Ok(EncodedLen::Incompressible) => *l = None,
                 Err(_) => return false,
@@ -1102,6 +1105,7 @@ fn build_rows(
                 input: recs.clone(),
                 out: vec![vec![0; need]; count],
                 lens: vec![None; count],
+                scratch: EncodeScratch::new(),
             }
         );
         if keep(&format!("cp010.{fname}.decode-into")) {
