@@ -35,6 +35,8 @@ pub struct Sink {
     pub stats: Arc<Stats>,
     /// The server TLS config from [`super::tls::server`]; not optional, like the driver's.
     pub tls: Arc<rustls::ServerConfig>,
+    /// The bytes GET serves (`--content`); it must match the driver's, or every GET is a digest mismatch.
+    pub content: gen_data::Content,
 }
 
 /// Serves until the listener fails; each connection on its own task.
@@ -133,7 +135,7 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                 let mut off = 0u64;
                 while off < s.size {
                     let k = (s.size - off).min(buf.len() as u64) as usize;
-                    gen_data::fill(seed, i, off, &mut buf[..k]);
+                    gen_data::fill_as(s.content, seed, i, off, &mut buf[..k]);
                     if let Some(f) = flip_at
                         && (off..off + k as u64).contains(&f)
                     {

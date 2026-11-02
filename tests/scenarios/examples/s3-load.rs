@@ -4,8 +4,11 @@
 //! ```text
 //! s3-load --connect <ip:port> --host <tls name> --ca <pem> --creds <0600 file> --bucket <b>
 //!         --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N]
-//!         [--warmup-s S] [--windows N] [--window-s S] [--limit N] [--region R] --out <jsonl>
+//!         [--warmup-s S] [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P]
+//!         [--content random|compressible:<ratio>] --out <jsonl>
 //! ```
+//!
+//! `--content` (default `random`) picks the object bytes (`s3load::data::Content`); the summary records it.
 //!
 //! Before and after the run it probes `HEAD /health` (a failed probe exits 3: NO DATA). It writes one JSON line per
 //! window and a summary line, and exits 0 on a clean run, 1 on a product failure (a read-back mismatch), 2 on a usage
@@ -14,6 +17,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
+use nv_stx_scenarios::s3load::data::Content;
 use nv_stx_scenarios::s3load::driver::{self, Config, Mode, Target};
 use nv_stx_scenarios::s3load::tls;
 use nv_stx_scenarios::sigv4::Credentials;
@@ -38,7 +42,8 @@ fn usage(e: &str) -> ExitCode {
     eprintln!(
         "s3-load: {e}\nusage: s3-load --connect <ip:port> --host <name> --ca <pem> --creds <0600 file> --bucket <b> \
          --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N] [--warmup-s S] \
-         [--windows N] [--window-s S] [--limit N] [--region R] --out <jsonl>"
+         [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P] \
+         [--content random|compressible:<ratio>] --out <jsonl>"
     );
     ExitCode::from(2)
 }
@@ -87,6 +92,10 @@ fn main() -> ExitCode {
             warmup: Duration::from_secs_f64(num(&a, "--warmup-s", Some(60.0))?),
             windows: num(&a, "--windows", Some(10))?,
             window: Duration::from_secs_f64(num(&a, "--window-s", Some(120.0))?),
+            content: arg(&a, "--content")
+                .map(|v| v.parse::<Content>().map_err(|e| format!("--content: {e}")))
+                .transpose()?
+                .unwrap_or_default(),
         };
         Ok((
             t,
@@ -135,7 +144,7 @@ fn main() -> ExitCode {
     }
     lines.push(serde_json::json!({
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
-        "concurrency": c.concurrency, "seed": c.seed, "credited_bytes": r.total.credited_bytes,
+        "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "credited_bytes": r.total.credited_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,

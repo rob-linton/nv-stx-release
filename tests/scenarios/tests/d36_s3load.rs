@@ -4,6 +4,7 @@
 //! verify must never be talked to.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use nv_stx_scenarios::s3load::data::{self, Content};
 use nv_stx_scenarios::s3load::driver::{self, Config, Mode, Target};
 use nv_stx_scenarios::s3load::sink::{self, Faults, Sink, Stats};
 use nv_stx_scenarios::s3load::tls;
@@ -47,6 +48,11 @@ struct Bed {
 const SIZE: u64 = 300 << 10; // not a multiple of the 1 MiB block or of 8: tail handling is exercised
 
 fn bed(faults: Faults) -> Bed {
+    bed_as(faults, Content::Random)
+}
+
+/// A bed whose sink serves `content` on GET.
+fn bed_as(faults: Faults, content: Content) -> Bed {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -59,6 +65,7 @@ fn bed(faults: Faults) -> Bed {
         faults,
         stats: stats.clone(),
         tls: tls::server(chain, key).unwrap(),
+        content,
     });
     let l = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -94,7 +101,66 @@ fn cfg(mode: Mode, objects: u64, limit: Option<u64>, concurrency: usize) -> Conf
         warmup: Duration::ZERO,
         windows: 1,
         window: Duration::from_secs(1),
+        content: Content::Random,
     }
+}
+
+/// `--content compressible:<ratio>` (T2-delta). PRESERVE: a compressible driver against a compressible sink is
+/// credited in full. DENY: the same driver against a sink serving random bytes credits nothing; every GET is a digest
+/// mismatch, so a content mix-up can never pass. The DENY half is also the falsification: if `fill_as` ignored the
+/// content, both sides would send random bytes and the "mismatched" sink would be credited. The page layout itself is
+/// checked by a direct byte count in `data`'s unit tests.
+#[test]
+fn compressible_content_round_trips_and_a_mismatched_sink_is_refused() {
+    let c: Content = "compressible:4".parse().unwrap();
+    let mut pc = cfg(Mode::Populate, 6, None, 2);
+    pc.content = c;
+    let mut gc = cfg(Mode::Get, 6, Some(12), 3);
+    gc.content = c;
+
+    let b = bed_as(Faults::default(), c);
+    let pop =
+        b.rt.block_on(driver::run(b.target.clone(), pc.clone()))
+            .unwrap();
+    assert_eq!(
+        (
+            pop.total.credited_objects,
+            pop.readback_checked,
+            pop.readback_failed,
+            pop.product_failure
+        ),
+        (6, 6, 0, false)
+    );
+    let get =
+        b.rt.block_on(driver::run(b.target.clone(), gc.clone()))
+            .unwrap();
+    assert_eq!(
+        (get.total.credited_objects, get.total.refused_total()),
+        (12, 0)
+    );
+    assert_eq!(b.stats.bytes_in.load(Ordering::Relaxed), 6 * SIZE);
+    // the content really differs on the wire: the digest the driver expects is not the random object's
+    assert_ne!(
+        data::sha256_as(c, 20261110, 0, SIZE),
+        data::sha256(20261110, 0, SIZE)
+    );
+
+    // DENY: the sink serves random bytes; the PUT ETag is still the MD5 of what the driver sent, so populate's PUTs are
+    // acknowledged, but every read-back is refused and the run is a product failure
+    let r = bed(Faults::default());
+    let pop = r.rt.block_on(driver::run(r.target.clone(), pc)).unwrap();
+    assert_eq!(pop.total.credited_objects, 0, "{:?}", pop.total.refused);
+    assert_eq!((pop.readback_checked, pop.readback_failed), (6, 6));
+    assert!(pop.product_failure);
+    assert_eq!(pop.total.refused.get("readback-digest-mismatch"), Some(&6));
+    let get = r.rt.block_on(driver::run(r.target.clone(), gc)).unwrap();
+    assert_eq!(get.total.credited_objects, 0);
+    assert_eq!(get.total.refused.get("digest-mismatch"), Some(&12));
+    // PRESERVE on the same random sink: the default content is unchanged
+    let ok =
+        r.rt.block_on(driver::run(r.target.clone(), cfg(Mode::Get, 6, Some(6), 1)))
+            .unwrap();
+    assert_eq!(ok.total.credited_objects, 6);
 }
 
 #[test]

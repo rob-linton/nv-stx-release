@@ -63,6 +63,9 @@ pub struct Config {
     pub warmup: Duration,
     pub windows: u32,
     pub window: Duration,
+    /// The object bytes (`--content`): PUT writes them, GET and the read-back expect them. `Random` is the T1
+    /// workload; `Compressible` is T2-delta's.
+    pub content: gen_data::Content,
 }
 
 /// One window's figures.
@@ -170,7 +173,14 @@ fn signed_head(
     Ok((format!("{method} {path} HTTP/1.1"), headers))
 }
 
-async fn put(c: &mut Conn, t: &Target, seed: u64, i: u64, size: u64) -> Result<(), Refusal> {
+async fn put(
+    c: &mut Conn,
+    t: &Target,
+    content: gen_data::Content,
+    seed: u64,
+    i: u64,
+    size: u64,
+) -> Result<(), Refusal> {
     use md5::Digest;
     let tr = |e: String| Refusal::Transport(e);
     let (first, headers) =
@@ -183,7 +193,7 @@ async fn put(c: &mut Conn, t: &Target, seed: u64, i: u64, size: u64) -> Result<(
     let mut off = 0u64;
     while off < size {
         let n = (size - off).min(BLOCK as u64) as usize;
-        gen_data::fill(seed, i, off, &mut buf[..n]);
+        gen_data::fill_as(content, seed, i, off, &mut buf[..n]);
         h.update(&buf[..n]);
         c.write_all(&buf[..n])
             .await
@@ -280,7 +290,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     // expected digests for GET are computed before any timing, never inside a window
     let expected: Arc<BTreeMap<u64, [u8; 32]>> = Arc::new(if cfg.mode == Mode::Get {
         (0..cfg.objects)
-            .map(|i| (i, gen_data::sha256(cfg.seed, i, cfg.size)))
+            .map(|i| (i, gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size)))
             .collect()
     } else {
         BTreeMap::new()
@@ -327,7 +337,9 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                 let outcome = match outcome {
                     Err(e) => Err(Refusal::Transport(e)),
                     Ok(c) => match cfg.mode {
-                        Mode::Put | Mode::Populate => put(c, &t, cfg.seed, i, cfg.size).await,
+                        Mode::Put | Mode::Populate => {
+                            put(c, &t, cfg.content, cfg.seed, i, cfg.size).await
+                        }
                         Mode::Get => get(c, &t, cfg.seed, i, cfg.size, &expected[&i]).await,
                     },
                 };
@@ -375,7 +387,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         if !sample.is_empty() {
             let mut c = connect(&t).await?;
             for i in sample {
-                let want = gen_data::sha256(cfg.seed, i, cfg.size);
+                let want = gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size);
                 rep.readback_checked += 1;
                 if let Err(r) = get(&mut c, &t, cfg.seed, i, cfg.size, &want).await {
                     rep.readback_failed += 1;
