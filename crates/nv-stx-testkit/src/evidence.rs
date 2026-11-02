@@ -846,6 +846,247 @@ pub fn statistics_eligible(r: &RunRecord) -> bool {
         && validate(r).is_valid()
 }
 
+// ---- the evidence bundle (SEAM-01 0.20 §3.20; WP-D2-11; owner rulings B1-B3 of 2 November 2026)
+
+/// Schema ID of an evidence-bundle manifest.
+pub const BUNDLE: &str = "nv-stx.evidence.bundle.v1";
+
+/// A file the bundle carries, bound by its SHA-256 (bundle-relative path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// A run record the bundle carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleResult {
+    /// Bundle-relative path to a `nv-stx.evidence.run.v1` file.
+    pub run_record: String,
+    pub sha256: String,
+}
+
+/// What a bundle claims its runs prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaimKind {
+    /// A CT at `level`, satisfied by every named run.
+    Ct,
+    /// Plugin integration evidence (SEAM-16 INV-EXT-68): never from a unit, golden-fixture or generic-host run.
+    PluginIntegration,
+    /// Multi-card evidence: never from one card.
+    MultiCard,
+}
+
+/// One claim, checked against the runs it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    pub kind: ClaimKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    pub runs: Vec<String>,
+}
+
+/// `nv-stx.evidence.bundle.v1`: the manifest of a repeatable evidence bundle. It holds only what the records cannot:
+/// the card profile and topology are the run records' own (B2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    pub schema: String,
+    pub bundle_id: String,
+    pub source_revision: String,
+    pub build_records: Vec<BundleFile>,
+    pub seeds: std::collections::BTreeMap<String, String>,
+    pub secrets_removed: bool,
+    pub results: Vec<BundleResult>,
+    pub claims: Vec<Claim>,
+}
+
+fn bundle_path_ok(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// SEAM-01 §3.20 bundle rules 1-6 (CT-WS-57; the bundle half of SEAM-16 CT-EXT-72). `read` returns a bundle-relative
+/// file's bytes, or `None` when it is absent. Claims are checked with [`satisfies`], so the evidence classes stay
+/// exactly the run record's: only a valid `Pass` counts, and `HarnessFailure`/`NoData` never satisfy a claim.
+pub fn validate_bundle(v: &serde_json::Value, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Verdict {
+    let mut verdict = Verdict::default();
+    let mut err = |m: String| verdict.errors.push(m);
+    let b: Bundle = match serde_json::from_value(v.clone()) {
+        Ok(b) => b,
+        Err(e) => {
+            err(format!("not a valid {BUNDLE}: {e}"));
+            return verdict;
+        }
+    };
+    if b.schema != BUNDLE {
+        err(format!("schema `{}` is not {BUNDLE}", b.schema));
+    }
+    if b.bundle_id.is_empty() {
+        err("bundle_id is empty".to_owned());
+    }
+    if !is_hex(&b.source_revision, 40) {
+        err("source_revision is not a 40-character lower-case git SHA".to_owned());
+    }
+    // rule 1: a bundle with secrets is never evidence
+    if !b.secrets_removed {
+        err("secrets_removed is false: a bundle with secrets is never evidence".to_owned());
+    }
+    for (k, s) in &b.seeds {
+        if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+            err(format!("seed {k} is not a decimal string"));
+        }
+    }
+    // rule 1: every carried file is the file its digest names
+    let mut fetch = |path: &str, want: &str, what: &str| -> Option<Vec<u8>> {
+        if !bundle_path_ok(path) {
+            err(format!("{what} {path}: not a bundle-relative path"));
+            return None;
+        }
+        match read(path) {
+            None => {
+                err(format!("{what} {path}: missing from the bundle"));
+                None
+            }
+            Some(bytes) if crate::runner::sha256_hex(&bytes) != want => {
+                err(format!("{what} {path}: sha256 differs from the manifest"));
+                None
+            }
+            Some(bytes) => Some(bytes),
+        }
+    };
+    // rule 2: every result is a valid run record; run IDs are unique
+    let mut runs: std::collections::BTreeMap<String, RunRecord> = std::collections::BTreeMap::new();
+    let mut parse_errors = Vec::new();
+    for r in &b.results {
+        let Some(bytes) = fetch(&r.run_record, &r.sha256, "result") else {
+            continue;
+        };
+        let rec = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|j| parse(&j));
+        match rec {
+            Ok(rec) if !validate(&rec).is_valid() => {
+                parse_errors.push(format!("result {}: not a valid run record", r.run_record));
+            }
+            Ok(rec) => {
+                if runs.insert(rec.run_id.clone(), rec).is_some() {
+                    parse_errors.push(format!("result {}: duplicate run_id", r.run_record));
+                }
+            }
+            Err(e) => parse_errors.push(format!("result {}: {e}", r.run_record)),
+        }
+    }
+    // rule 2: build records are the INV-WS-49 files the runs bind (their binary is one of the runs' artifacts)
+    let artifacts: BTreeSet<&str> = runs
+        .values()
+        .flat_map(|r| r.artifacts.iter().map(|a| a.sha256.as_str()))
+        .collect();
+    let mut build_errors = Vec::new();
+    for f in &b.build_records {
+        let Some(bytes) = fetch(&f.path, &f.sha256, "build record") else {
+            continue;
+        };
+        match serde_json::from_slice::<crate::build_record::BuildRecord>(&bytes) {
+            Ok(br) if !artifacts.contains(br.binary.sha256.as_str()) => build_errors.push(format!(
+                "build record {}: binds no artifact of the bundle's runs (INV-WS-49)",
+                f.path
+            )),
+            Ok(_) => {}
+            Err(e) => {
+                build_errors.push(format!("build record {}: not a build record: {e}", f.path))
+            }
+        }
+    }
+    drop(fetch);
+    for m in parse_errors.into_iter().chain(build_errors) {
+        err(m);
+    }
+    // rules 3-6: each claim against the runs it names
+    for (i, c) in b.claims.iter().enumerate() {
+        if c.runs.is_empty() {
+            err(format!("claim {i}: names no run"));
+        }
+        let named: Vec<Option<&RunRecord>> = c.runs.iter().map(|id| runs.get(id)).collect();
+        for (id, r) in c.runs.iter().zip(&named) {
+            if r.is_none() {
+                err(format!("claim {i}: run {id} is not in results"));
+            }
+        }
+        let all = |level: Level| named.iter().all(|r| r.is_some_and(|r| satisfies(r, level)));
+        // rule 7 (SEAM-16 CT-EXT-72 "every result records hardware identity"; nv-stx6 as owner, 2 Nov 2026): a run
+        // behind an integration or multi-card claim names the hardware it ran on
+        if matches!(c.kind, ClaimKind::PluginIntegration | ClaimKind::MultiCard) {
+            for r in named.iter().flatten() {
+                let t = r.target.as_ref();
+                let set = |f: fn(&TargetProfile) -> &Option<String>| {
+                    t.is_some_and(|t| f(t).as_deref().is_some_and(|s| !s.is_empty()))
+                };
+                let identified = if r.level.is_generic_host() {
+                    set(|t| &t.host_class) && set(|t| &t.instance_type)
+                } else {
+                    set(|t| &t.card_model) && set(|t| &t.part) && set(|t| &t.node_id)
+                };
+                if !identified {
+                    err(format!(
+                        "claim {i}: run {} does not record its hardware identity (card_model, part and node_id; \
+                         host_class and instance_type on a generic host)",
+                        r.run_id
+                    ));
+                }
+            }
+        }
+        match c.kind {
+            ClaimKind::Ct => match (&c.ct_id, c.level) {
+                (Some(ct), Some(level)) => {
+                    if !is_ct_id(ct) {
+                        err(format!("claim {i}: ct_id `{ct}` is not CT-<CODE>-<NN>"));
+                    }
+                    if !all(level) {
+                        err(format!(
+                            "claim {i}: {ct} at {level:?} is not satisfied by every named run"
+                        ));
+                    }
+                    if !named
+                        .iter()
+                        .all(|r| r.is_some_and(|r| r.ct_ids.iter().any(|x| x == ct)))
+                    {
+                        err(format!("claim {i}: a named run does not record {ct}"));
+                    }
+                }
+                _ => err(format!("claim {i}: a ct claim needs ct_id and level")),
+            },
+            // rule 5 (SEAM-16 INV-EXT-68): plugin integration is real-card evidence; `satisfies` keeps unit,
+            // golden-fixture and generic-host records out (SEAM-01 INV-WS-54)
+            ClaimKind::PluginIntegration => {
+                if !all(Level::RealCard) {
+                    err(format!(
+                        "claim {i}: plugin-integration needs a real-card or multi-card Pass for every run; a unit, \
+                         golden-fixture, host-only or generic-host run is never integration evidence (INV-EXT-68)"
+                    ));
+                }
+            }
+            // rule 6: multi-card evidence never comes from one card
+            ClaimKind::MultiCard => {
+                if !all(Level::MultiCard) {
+                    err(format!(
+                        "claim {i}: multi-card needs a multi-card Pass over at least two cards for every run"
+                    ));
+                }
+            }
+        }
+    }
+    verdict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,5 +1887,183 @@ mod tests {
             !satisfies(&m, Level::MultiCard),
             "two hosts are not two cards"
         );
+    }
+
+    // ---- CT-WS-57: the evidence-bundle linter (SEAM-01 §3.20 rules 1-6; SEAM-16 CT-EXT-72's bundle half)
+
+    /// An in-memory bundle: its files and its manifest.
+    struct B {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        manifest: Value,
+    }
+
+    impl B {
+        fn put(&mut self, path: &str, v: &Value) -> String {
+            let bytes = serde_json::to_vec(v).unwrap();
+            let sha = crate::runner::sha256_hex(&bytes);
+            self.files.insert(path.to_owned(), bytes);
+            sha
+        }
+        fn verdict(&self) -> Verdict {
+            validate_bundle(&self.manifest, &|p| self.files.get(p).cloned())
+        }
+    }
+
+    fn build_record() -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/workspace/fixtures/build-record.valid.json");
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// A passing bundle: two real-card runs of CT-AUZ-01 bound to one build record, with a `ct` claim at real-card
+    /// and a `plugin-integration` claim. `runs` replaces the run records when given.
+    fn bundle_with(runs: Vec<Value>) -> B {
+        let mut b = B {
+            files: Default::default(),
+            manifest: Value::Null,
+        };
+        let br = build_record();
+        let bin = br["binary"]["sha256"].clone();
+        let br_sha = b.put("build/agent.build-record.json", &br);
+        let mut results = Vec::new();
+        let mut ids = Vec::new();
+        for (i, mut r) in runs.into_iter().enumerate() {
+            r["artifacts"][0]["sha256"] = bin.clone();
+            // rule 7: the card's hardware identity (the run-record fixture leaves part and node_id unset)
+            if r["target"].get("card_model").is_some() {
+                r["target"]["part"] = json!("900-9D3B6-00CV-AA0");
+                r["target"]["node_id"] = json!("nd_0d6x3k9qv1n4h8t2r7m5w0yb6c");
+            }
+            let id = format!("bundle-run-{i}");
+            r["run_id"] = json!(id);
+            let path = format!("runs/{id}.json");
+            let sha = b.put(&path, &r);
+            results.push(json!({"run_record": path, "sha256": sha}));
+            ids.push(json!(id));
+        }
+        b.manifest = json!({
+            "schema": BUNDLE,
+            "bundle_id": "bundle-ct-ws-57",
+            "source_revision": "0123456789abcdef0123456789abcdef01234567",
+            "build_records": [{"path": "build/agent.build-record.json", "sha256": br_sha}],
+            "seeds": {"workload": "42"},
+            "secrets_removed": true,
+            "results": results,
+            "claims": [
+                {"kind": "ct", "ct_id": "CT-AUZ-01", "level": "real-card", "runs": ids},
+                {"kind": "plugin-integration", "runs": ids}
+            ]
+        });
+        b
+    }
+
+    fn good() -> B {
+        bundle_with(vec![valid(), valid()])
+    }
+
+    fn refused(b: &B, needle: &str) {
+        let v = b.verdict();
+        assert!(
+            v.errors.iter().any(|e| e.contains(needle)),
+            "expected an error containing {needle:?}, got {:?}",
+            v.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_57_valid_bundle_passes() {
+        let v = good().verdict();
+        assert!(v.is_valid(), "{:?}", v.errors);
+    }
+
+    #[test]
+    fn ct_ws_57_integration_never_from_unit_or_generic_host() {
+        // rule 5: a unit run behind a plugin-integration claim (the ct claim stays satisfiable at unit level)
+        let mut unit = valid();
+        unit["level"] = json!("unit");
+        let mut b = bundle_with(vec![unit]);
+        b.manifest["claims"][0]["level"] = json!("unit");
+        assert!(
+            parse(&serde_json::from_slice(&b.files["runs/bundle-run-0.json"]).unwrap()).is_ok()
+        );
+        refused(&b, "plugin-integration needs a real-card");
+        // rule 5 through INV-WS-54: a valid generic-host Pass is never integration evidence
+        let mut b = bundle_with(vec![generic("generic-host")]);
+        b.manifest["claims"][0]["level"] = json!("generic-host");
+        refused(&b, "plugin-integration needs a real-card");
+        assert!(
+            !b.verdict()
+                .errors
+                .iter()
+                .any(|e| e.contains("CT-AUZ-01 at")),
+            "the generic-host ct claim itself is satisfied; only the integration claim is refused"
+        );
+    }
+
+    #[test]
+    fn ct_ws_57_multi_card_never_from_one_card() {
+        // rule 6: a real-card run behind a multi-card claim
+        let mut b = good();
+        b.manifest["claims"] = json!([{"kind": "multi-card", "runs": ["bundle-run-0"]}]);
+        refused(&b, "multi-card needs a multi-card Pass");
+    }
+
+    #[test]
+    fn ct_ws_57_integration_runs_record_their_hardware() {
+        // rule 7 DENY: an otherwise valid real-card run without node_id behind a plugin-integration claim
+        let mut b = good();
+        let mut r: Value = serde_json::from_slice(&b.files["runs/bundle-run-1.json"]).unwrap();
+        r["target"].as_object_mut().unwrap().remove("node_id");
+        let sha = b.put("runs/bundle-run-1.json", &r);
+        b.manifest["results"][1]["sha256"] = json!(sha);
+        refused(&b, "does not record its hardware identity");
+        // PRESERVE: the same run is fine behind a ct claim alone (rule 7 binds integration and multi-card claims)
+        b.manifest["claims"] = json!([b.manifest["claims"][0].clone()]);
+        assert!(b.verdict().is_valid(), "{:?}", b.verdict().errors);
+    }
+
+    #[test]
+    fn ct_ws_57_each_rule_refuses_alone() {
+        // rule 4: a ct claim at a level its runs do not reach
+        let mut b = good();
+        b.manifest["claims"][0]["level"] = json!("multi-card");
+        refused(&b, "is not satisfied by every named run");
+        // rule 3: a claim naming a run not in results, and a claim naming no run
+        let mut b = good();
+        b.manifest["claims"][1]["runs"] = json!(["bundle-run-9"]);
+        refused(&b, "is not in results");
+        let mut b = good();
+        b.manifest["claims"][1]["runs"] = json!([]);
+        refused(&b, "names no run");
+        // rule 1: a digest mismatch, a missing file, a bundle with secrets
+        let mut b = good();
+        b.files
+            .get_mut("runs/bundle-run-1.json")
+            .unwrap()
+            .push(b' ');
+        refused(&b, "sha256 differs");
+        let mut b = good();
+        b.files.remove("build/agent.build-record.json");
+        refused(&b, "missing from the bundle");
+        let mut b = good();
+        b.manifest["secrets_removed"] = json!(false);
+        refused(&b, "secrets_removed is false");
+        // rule 2: a build record that binds none of the runs' artifacts (INV-WS-49)
+        let mut b = good();
+        let mut other = build_record();
+        other["binary"]["sha256"] = json!("ab".repeat(32));
+        let sha = b.put("build/agent.build-record.json", &other);
+        b.manifest["build_records"][0]["sha256"] = json!(sha);
+        refused(&b, "binds no artifact");
+        // paths stay inside the bundle
+        let mut b = good();
+        b.manifest["results"][0]["run_record"] = json!("../outside.json");
+        refused(&b, "not a bundle-relative path");
+        // a NoData run satisfies no claim, whatever its level (OD-WS-17: never a pass)
+        let mut nd = valid();
+        nd["outcome"] = json!("NoData");
+        nd["health_post"] = json!([]);
+        let b = bundle_with(vec![nd]);
+        refused(&b, "plugin-integration needs a real-card");
     }
 }
