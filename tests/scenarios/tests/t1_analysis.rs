@@ -764,3 +764,37 @@ fn the_bar_is_min_of_line_rate_and_media() {
     assert_eq!(conf(&a, "nvstx", "get")["verdict"], "meets");
     done(ob);
 }
+
+/// A3.4 (XO confirmation): the uncached GET reaches the disks, so its bar is min(L, the read ceiling); one pass, no CI,
+/// so it is never "meets". Read ceiling 3.0 < L: 2.9 GB/s is 97 % of the media bar (not demonstrated), 2.0 GB/s is
+/// 67 % (defect candidate). Read ceiling 9.2 > L: the bar is L. No read ceiling: NoData.
+#[test]
+fn the_uncached_get_bar_is_min_of_line_rate_and_the_read_ceiling() {
+    let run = |name: &str, read: Value, nv: f64| {
+        let ob = outbox(
+            name,
+            &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+            |s| {
+                s["stage_a"]["read_gb_per_s"] = read;
+                s["uncached_get"] = json!({"nvstx": nv, "minio": 2.8});
+            },
+            &[],
+        );
+        let (_, a, _) = analyse(&ob);
+        let asm = a["results"][0]["uncached_get_assessment"].clone();
+        done(ob);
+        asm
+    };
+    let ok = run("unc-media", json!(3.0), 2.9);
+    assert_eq!(
+        (ok["bar_basis"].as_str(), ok["status"].as_str()),
+        (Some("media"), Some("not demonstrated (single pass, no CI)")),
+        "{ok}"
+    );
+    let low = run("unc-defect", json!(3.0), 2.0);
+    assert_eq!(low["status"], "defect candidate (single pass)");
+    let nic = run("unc-nic", json!(9.2), 4.5);
+    assert_eq!(nic["bar_basis"], "L");
+    let none = run("unc-none", Value::Null, 4.5);
+    assert!(none["status"].as_str().unwrap().starts_with("NoData"));
+}
