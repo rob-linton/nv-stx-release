@@ -300,6 +300,9 @@ fn random_traffic_never_breaks_the_invariants() {
             );
         }
         // The run exercised both outcomes.
-        assert!(grants > 0 && refusals > 0, "seed {seed}: grants {grants} refusals {refusals}");
+        assert!(
+            grants > 0 && refusals > 0,
+            "seed {seed}: grants {grants} refusals {refusals}"
+        );
     }
 }
