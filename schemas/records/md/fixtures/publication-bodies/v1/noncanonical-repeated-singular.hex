@@ -1,0 +1,5 @@
+# name: noncanonical-repeated-singular
+# message: PolicyStripe
+# expect: MD_VALUE_MALFORMED
+# why: R4 singular field twice
+08050806

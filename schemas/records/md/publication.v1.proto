@@ -1,0 +1,147 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 0.9
+//
+// SEAM-03 §3.6.11 (0.9): body schemas v1 of the publication key set. Each message is the `body` of one §3.5 value
+// whose header names its `schema_id` (0x0301-0x0306) and `schema_version` 1. proto3, no `map`, field numbers never
+// reused. Decode rules R1-R8 are in §3.6.11; every refusal is MD_VALUE_MALFORMED. The Rust mirror is
+// `nv-stx-metadata::records::publication`, hand-written from this file and held to it by the golden fixtures in
+// `fixtures/publication-bodies/v1/` (laid by `tools/fixture-ref/md_bodies.py`).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// §3.6.2 `current_kind` / `kind`.
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  ENTRY_KIND_OBJECT = 1;
+  ENTRY_KIND_DELETE_MARKER = 2;
+}
+
+// R7: the SEAM-02 `PublicVersionId` variant only.
+enum PublicVersionKind {
+  PUBLIC_VERSION_KIND_UNSPECIFIED = 0;
+  PUBLIC_VERSION_KIND_NULL = 1;
+  PUBLIC_VERSION_KIND_VERSIONED = 2;
+}
+
+enum ChecksumScope {
+  CHECKSUM_SCOPE_UNSPECIFIED = 0;
+  CHECKSUM_SCOPE_FULL = 1;
+  CHECKSUM_SCOPE_COMPOSITE = 2;
+}
+
+// §3.6.2 PublicationMarker `outcome`.
+enum MarkerOutcome {
+  MARKER_OUTCOME_UNSPECIFIED = 0;
+  MARKER_OUTCOME_COMMITTED = 1;
+  MARKER_OUTCOME_ABANDONED = 2;
+}
+
+// SEAM-16 §3.16.3 `ReleaseState`, codes fixed by SEAM-03 0.5 (§3.6.7).
+enum ReleaseState {
+  RELEASE_STATE_UNSPECIFIED = 0;
+  RELEASE_STATE_RELEASED = 1;
+  RELEASE_STATE_PENDING = 2;
+  RELEASE_STATE_DENIED = 3;
+  RELEASE_STATE_INDETERMINATE = 4;
+  RELEASE_STATE_ERROR = 5;
+  RELEASE_STATE_EXPIRED = 6;
+}
+
+// §3.6.3.
+message ManifestRootRef {
+  bytes manifest_id = 1;          // SEAM-02 ManifestId (kind 0x0007), 16 B
+  uint32 page_count = 2;          // >= 1
+  bytes root_digest = 3;          // SHA-256, 32 B
+  uint32 page_format_version = 4; // SEAM-04, 1..=65535
+}
+
+message HeadSummary {
+  uint64 logical_length = 1;
+  bytes etag = 2;                 // <= 64 B
+  int64 last_modified_ns = 3;
+  uint32 storage_class = 4;       // <= 255
+}
+
+// 0x0301, family 0x10.
+message ObjectHead {
+  bytes current = 1;              // optional InternalGenerationId
+  EntryKind current_kind = 2;     // present exactly when `current` is
+  uint64 last_version_seq = 3;    // >= 1
+  bytes null_version = 4;         // optional InternalGenerationId
+  ManifestRootRef manifest_root = 5; // present exactly when current_kind = OBJECT
+  HeadSummary summary = 6;        // present exactly when `current` is
+  uint64 head_revision = 7;       // equals the §3.5 header record_revision
+  bytes last_commit_id = 8;       // SEAM-02 CommitId (kind 0x0006)
+}
+
+message Checksum {
+  uint32 alg = 1;                 // 1..=255
+  ChecksumScope scope = 2;
+  bytes value = 3;                // 1..=64 B
+}
+
+message MetadataEntry {
+  bytes name = 1;
+  bytes value = 2;
+}
+
+message Representation {
+  bytes encryption_profile = 1;   // SEAM-02 BucketEncryptionProfileId, 16 B
+  uint32 pipeline_digest_alg = 2; // 0x01 SHA-256
+  bytes pipeline_digest = 3;      // 32 B
+  uint32 record_format_version = 4; // 1..=65535
+}
+
+// 0x0302, family 0x11. Fields 1-19 are the immutable section; 64 is the protection section.
+message ObjectVersion {
+  bytes generation = 1;           // InternalGenerationId
+  uint64 version_seq = 2;         // >= 1
+  PublicVersionKind public_version = 3;
+  EntryKind kind = 4;
+  bytes commit_id = 5;
+  int64 committed_at_ns = 6;
+  uint64 logical_length = 7;
+  bytes etag = 8;                 // <= 64 B
+  repeated Checksum checksums = 9; // <= 8
+  bytes content_type = 10;        // <= 1 KiB
+  repeated MetadataEntry system_metadata = 11; // <= 2 KiB in total
+  repeated MetadataEntry user_metadata = 12;   // <= 2 KiB in total (MVP §7 L526)
+  ManifestRootRef manifest_root = 13; // present exactly for kind OBJECT
+  Representation representation = 14; // always present
+  uint64 policy_generation = 15;  // >= 1
+  uint64 pipeline_generation = 16;
+  uint64 placement_generation = 17;
+  uint64 binding_set_generation = 18;
+  bytes owner_principal = 19;     // SEAM-02 PrincipalId (kind 0x000F)
+  bytes protection = 64;          // R5: SEAM-06 version-protection.v1, verbatim, 1..=1024 B
+}
+
+// 0x0303, family 0x19.
+message ObjectVersionOrder {
+  bytes generation = 1;
+  EntryKind kind = 2;
+}
+
+// 0x0304, family 0x16.
+message PublicationMarker {
+  bytes commit_id = 1;
+  MarkerOutcome outcome = 2;
+  bytes bucket_id = 3;
+  bytes key = 4;                  // <= 4096 B
+  bytes generation = 5;
+  int64 expires_after_ns = 6;
+}
+
+// 0x0305, family 0x05.
+message PolicyStripe {
+  uint64 policy_generation = 1;   // >= 1
+}
+
+// 0x0306, family 0x81, version release row only.
+message VersionReleaseRow {
+  ReleaseState release_state = 1;
+  repeated bytes required_receipts = 2; // R6: empty in v1
+  uint64 binding_set_generation = 3;
+  int64 changed_at_ns = 4;
+}

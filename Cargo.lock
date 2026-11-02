@@ -1995,6 +1995,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
+ "prost 0.14.4",
  "toml",
  "zeroize",
 ]

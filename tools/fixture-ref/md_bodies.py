@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Independent reference for SEAM-03 §3.6.11 (0.9): the six publication body schemas v1.
+
+Lays the protobuf wire bytes by hand (varint, zig-zag-free int64 as two's-complement varint, length-delimited fields,
+proto3 defaults omitted, fields in tag order). It imports no protobuf library and never calls the Rust codec, so a
+defect in either side shows up as a golden mismatch.
+
+    python3 -I tools/fixture-ref/md_bodies.py --write   regenerate schemas/records/md/fixtures/publication-bodies/v1/
+    python3 -I tools/fixture-ref/md_bodies.py --check   fail if a committed fixture differs
+
+Positive fixtures (`expect: ok`) must decode in the Rust mirror to the values listed here and re-encode byte for byte.
+Negatives (`expect: MD_VALUE_MALFORMED`) break one §3.6.11 rule each (the `why` line names it). The protection bytes
+are test filler: MD carries SEAM-06's encoding verbatim and never decodes it (R5), so any non-empty bytes stand in.
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+FIX = os.path.join(ROOT, "schemas/records/md/fixtures/publication-bodies/v1")
+
+# ---- wire format (protobuf encoding, written out) ----
+
+
+def varint(v):
+    v &= (1 << 64) - 1  # int64 negatives: two's complement, 10 bytes
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def key(field, wire):
+    return varint((field << 3) | wire)
+
+
+def f_varint(field, v):
+    """A scalar varint field; proto3 omits the default 0."""
+    return b"" if v == 0 else key(field, 0) + varint(v)
+
+
+def f_bytes(field, b):
+    """A bytes field; proto3 omits the empty default."""
+    return b"" if len(b) == 0 else key(field, 2) + varint(len(b)) + b
+
+
+def f_msg(field, body):
+    """A singular message field: present (even if empty) unless None."""
+    return b"" if body is None else key(field, 2) + varint(len(body)) + body
+
+
+def f_rep_msg(field, bodies):
+    return b"".join(key(field, 2) + varint(len(b)) + b for b in bodies)
+
+
+def f_rep_bytes(field, items):
+    return b"".join(key(field, 2) + varint(len(b)) + b for b in items)
+
+
+# ---- messages (publication.v1.proto) ----
+
+
+def manifest_root(m):
+    if m is None:
+        return None
+    return f_bytes(1, m["id"]) + f_varint(2, m["pages"]) + f_bytes(3, m["digest"]) + f_varint(4, m["fmt"])
+
+
+def head(h):
+    s = h.get("summary")
+    summary = None if s is None else (f_varint(1, s["len"]) + f_bytes(2, s["etag"]) + f_varint(3, s["mtime"])
+                                      + f_varint(4, s["class"]))
+    return (f_bytes(1, h.get("current", b"")) + f_varint(2, h.get("kind", 0)) + f_varint(3, h.get("last_seq", 0))
+            + f_bytes(4, h.get("null", b"")) + f_msg(5, manifest_root(h.get("manifest")))
+            + f_msg(6, summary) + f_varint(7, h.get("rev", 0)) + f_bytes(8, h.get("commit", b"")))
+
+
+def version(v):
+    cks = [f_varint(1, c[0]) + f_varint(2, c[1]) + f_bytes(3, c[2]) for c in v.get("checksums", [])]
+    meta = lambda es: [f_bytes(1, n) + f_bytes(2, x) for n, x in es]
+    r = v.get("repr")
+    rep = None if r is None else (f_bytes(1, r["profile"]) + f_varint(2, r["alg"]) + f_bytes(3, r["digest"])
+                                  + f_varint(4, r["fmt"]))
+    return (f_bytes(1, v.get("gen", b"")) + f_varint(2, v.get("seq", 0)) + f_varint(3, v.get("public", 0))
+            + f_varint(4, v.get("kind", 0)) + f_bytes(5, v.get("commit", b"")) + f_varint(6, v.get("at", 0))
+            + f_varint(7, v.get("len", 0)) + f_bytes(8, v.get("etag", b"")) + f_rep_msg(9, cks)
+            + f_bytes(10, v.get("ctype", b"")) + f_rep_msg(11, meta(v.get("sys", [])))
+            + f_rep_msg(12, meta(v.get("user", []))) + f_msg(13, manifest_root(v.get("manifest")))
+            + f_msg(14, rep) + f_varint(15, v.get("policy", 0)) + f_varint(16, v.get("pipeline", 0))
+            + f_varint(17, v.get("placement", 0)) + f_varint(18, v.get("bindings", 0))
+            + f_bytes(19, v.get("owner", b"")) + f_bytes(64, v.get("protection", b"")))
+
+
+def order(o):
+    return f_bytes(1, o.get("gen", b"")) + f_varint(2, o.get("kind", 0))
+
+
+def marker(m):
+    return (f_bytes(1, m.get("commit", b"")) + f_varint(2, m.get("outcome", 0)) + f_bytes(3, m.get("bucket", b""))
+            + f_bytes(4, m.get("key", b"")) + f_bytes(5, m.get("gen", b"")) + f_varint(6, m.get("expires", 0)))
+
+
+def stripe(s):
+    return f_varint(1, s.get("gen", 0))
+
+
+def release(r):
+    return (f_varint(1, r.get("state", 0)) + f_rep_bytes(2, r.get("receipts", [])) + f_varint(3, r.get("bindings", 0))
+            + f_varint(4, r.get("at", 0)))
+
+
+# ---- values (the Rust test builds the same values independently) ----
+
+G1, G2, COMMIT, MANIFEST = bytes([0x61] * 16), bytes([0x62] * 16), bytes([0x63] * 16), bytes([0x64] * 16)
+BUCKET, OWNER, PROFILE = bytes([0x65] * 16), bytes([0x66] * 16), bytes([0x67] * 16)
+ROOT_DIGEST, PIPE_DIGEST = bytes([0x68] * 32), bytes([0x69] * 32)
+T0 = 1793664000000000000  # 2026-11-02T00:00:00Z in ns
+MAN = {"id": MANIFEST, "pages": 3, "digest": ROOT_DIGEST, "fmt": 1}
+REPR = {"profile": PROFILE, "alg": 1, "digest": PIPE_DIGEST, "fmt": 1}
+
+HEAD_OBJECT = {"current": G1, "kind": 1, "last_seq": 7, "null": G2, "manifest": MAN,
+               "summary": {"len": 1048576, "etag": b'"abc"', "mtime": T0, "class": 1}, "rev": 9, "commit": COMMIT}
+HEAD_DM = {"current": G1, "kind": 2, "last_seq": 8, "summary": {"len": 0, "etag": b"", "mtime": T0, "class": 0},
+           "rev": 10, "commit": COMMIT}
+HEAD_NONE = {"last_seq": 8, "rev": 11, "commit": COMMIT}
+VER_OBJECT = {"gen": G1, "seq": 7, "public": 2, "kind": 1, "commit": COMMIT, "at": T0, "len": 1048576,
+              "etag": b'"abc"', "checksums": [(1, 1, bytes([0x6A] * 4))], "ctype": b"image/jpeg",
+              "user": [(b"color", b"blue")], "manifest": MAN, "repr": REPR, "policy": 3, "pipeline": 1,
+              "placement": 2, "owner": OWNER, "protection": bytes([0xA5] * 4)}
+VER_DM = {"gen": G1, "seq": 8, "public": 2, "kind": 2, "commit": COMMIT, "at": T0, "repr": REPR, "policy": 3,
+          "owner": OWNER, "protection": bytes([0xA6] * 2)}
+VER_BOUNDS = dict(VER_OBJECT, etag=bytes([0x45] * 64), ctype=bytes([0x74] * 1024),
+                  checksums=[(i + 1, 2, bytes([0x40 + i] * 64)) for i in range(8)],
+                  user=[(bytes([0x6B] * 16), bytes([0x76] * 2032))], sys=[(b"x-sys", bytes([0x73] * 2043))],
+                  protection=bytes([0xA7] * 1024))
+ORDER = {"gen": G1, "kind": 1}
+MARKER = {"commit": COMMIT, "outcome": 1, "bucket": BUCKET, "key": b"photos/a\x00b.jpg", "gen": G1,
+          "expires": T0 + 7 * 86400 * 10**9}
+STRIPE = {"gen": 5}
+RELEASE = {"state": 1, "bindings": 4, "at": T0}
+
+
+def d(base, **kw):
+    return dict(base, **kw)
+
+
+def drop(base, k):
+    x = dict(base)
+    del x[k]
+    return x
+
+
+OK = {
+    "object-head-object": ("ObjectHead", head(HEAD_OBJECT)),
+    "object-head-delete-marker": ("ObjectHead", head(HEAD_DM)),
+    "object-head-no-current": ("ObjectHead", head(HEAD_NONE)),
+    "object-version-object": ("ObjectVersion", version(VER_OBJECT)),
+    "object-version-delete-marker": ("ObjectVersion", version(VER_DM)),
+    "object-version-at-bounds": ("ObjectVersion", version(VER_BOUNDS)),
+    "object-version-order": ("ObjectVersionOrder", order(ORDER)),
+    "publication-marker-committed": ("PublicationMarker", marker(MARKER)),
+    "publication-marker-abandoned": ("PublicationMarker", marker(d(MARKER, outcome=2))),
+    "policy-stripe": ("PolicyStripe", stripe(STRIPE)),
+    "release-row-released": ("VersionReleaseRow", release(RELEASE)),
+    "release-row-negative-time": ("VersionReleaseRow", release(d(RELEASE, state=2, at=-5))),
+}
+
+BAD = {
+    "head-current-kind-unspecified": ("ObjectHead", head(drop(HEAD_OBJECT, "kind")), "R2 current_kind 0"),
+    "head-zero-current": ("ObjectHead", head(d(HEAD_OBJECT, current=bytes(16))), "R1 all-zero optional id"),
+    "head-short-commit-id": ("ObjectHead", head(d(HEAD_OBJECT, commit=COMMIT[:15])), "R1 15-byte id"),
+    "head-no-current-with-summary": ("ObjectHead", head(d(HEAD_NONE, summary=HEAD_DM["summary"])), "R8 coupling"),
+    "head-manifest-on-delete-marker": ("ObjectHead", head(d(HEAD_DM, manifest=MAN)), "R8 coupling"),
+    "head-last-version-seq-0": ("ObjectHead", head(drop(HEAD_OBJECT, "last_seq")), "R3 last_version_seq 0"),
+    "head-etag-65": ("ObjectHead", head(d(HEAD_OBJECT, summary=d(HEAD_OBJECT["summary"], etag=bytes(65)))),
+                     "R3 etag above 64 B"),
+    "head-truncated": ("ObjectHead", head(HEAD_OBJECT)[:-1], "wire: truncated"),
+    "version-protection-absent": ("ObjectVersion", version(drop(VER_OBJECT, "protection")), "R5 absent"),
+    "version-protection-1025": ("ObjectVersion", version(d(VER_OBJECT, protection=bytes([0xA5] * 1025))),
+                                "R5 above 1 KiB"),
+    "version-etag-65": ("ObjectVersion", version(d(VER_OBJECT, etag=bytes([0x45] * 65))), "R3 etag"),
+    "version-user-metadata-2049": ("ObjectVersion",
+                                   version(d(VER_OBJECT, user=[(bytes([0x6B] * 16), bytes([0x76] * 2033))])),
+                                   "R3 user metadata above 2 KiB"),
+    "version-content-type-1025": ("ObjectVersion", version(d(VER_OBJECT, ctype=bytes([0x74] * 1025))), "R3"),
+    "version-public-version-3": ("ObjectVersion", version(d(VER_OBJECT, public=3)), "R2 unknown code"),
+    "version-kind-unspecified": ("ObjectVersion", version(drop(VER_OBJECT, "kind")), "R2 kind 0"),
+    "version-manifest-missing": ("ObjectVersion", version(drop(VER_OBJECT, "manifest")), "R8 Object needs it"),
+    "version-manifest-on-delete-marker": ("ObjectVersion", version(d(VER_DM, manifest=MAN)), "R8 coupling"),
+    "version-policy-generation-0": ("ObjectVersion", version(drop(VER_OBJECT, "policy")), "R3 INV-DM-22"),
+    "version-seq-0": ("ObjectVersion", version(drop(VER_OBJECT, "seq")), "R3 VersionSeq is non-zero"),
+    "version-representation-absent": ("ObjectVersion", version(drop(VER_OBJECT, "repr")), "R3/INV-MD-38"),
+    "version-pipeline-digest-alg-2": ("ObjectVersion", version(d(VER_OBJECT, repr=d(REPR, alg=2))), "R3"),
+    "version-checksums-9": ("ObjectVersion",
+                            version(d(VER_OBJECT, checksums=[(1, 1, bytes([0x6A] * 4))] * 9)), "R3 > 8"),
+    "version-checksum-scope-0": ("ObjectVersion", version(d(VER_OBJECT, checksums=[(1, 0, bytes([0x6A] * 4))])),
+                                 "R2 scope 0"),
+    "version-owner-zero": ("ObjectVersion", version(d(VER_OBJECT, owner=bytes(16))), "R1 zero id"),
+    "version-manifest-page-count-0": ("ObjectVersion", version(d(VER_OBJECT, manifest=d(MAN, pages=0))), "R3"),
+    "order-kind-3": ("ObjectVersionOrder", order(d(ORDER, kind=3)), "R2 unknown code"),
+    "marker-outcome-unspecified": ("PublicationMarker", marker(drop(MARKER, "outcome")), "R2 outcome 0"),
+    "marker-key-4097": ("PublicationMarker", marker(d(MARKER, key=bytes([0x6B] * 4097))), "R3 key bound"),
+    "stripe-generation-0": ("PolicyStripe", stripe({}), "R3 INV-DM-22 (empty body)"),
+    "release-state-0": ("VersionReleaseRow", release(drop(RELEASE, "state")), "R2 / 0.5 release rule"),
+    "release-state-7": ("VersionReleaseRow", release(d(RELEASE, state=7)), "R2 unknown code"),
+    "release-required-receipts": ("VersionReleaseRow", release(d(RELEASE, receipts=[bytes([0x52] * 16)])), "R6"),
+    "noncanonical-unknown-field": ("VersionReleaseRow", release(RELEASE) + f_varint(99, 1), "R4 unknown field"),
+    "noncanonical-field-order": ("ObjectVersionOrder", f_varint(2, 1) + f_bytes(1, G1), "R4 out of order"),
+    "noncanonical-overlong-varint": ("PolicyStripe", key(1, 0) + b"\x85\x00", "R4 non-minimal varint"),
+    "noncanonical-explicit-default": ("VersionReleaseRow", release(d(RELEASE, bindings=0))[:2] + key(3, 0) + b"\x00"
+                                      + release(d(RELEASE, bindings=0))[2:],
+                                      "R4 binding_set_generation 0 encoded explicitly"),
+    "noncanonical-repeated-singular": ("PolicyStripe", f_varint(1, 5) + f_varint(1, 6), "R4 singular field twice"),
+}
+
+
+def render(name, message, expect, why, body):
+    lines = [f"# name: {name}", f"# message: {message}", f"# expect: {expect}"]
+    if why:
+        lines.append(f"# why: {why}")
+    lines += [body[i:i + 32].hex() for i in range(0, len(body), 32)] or ["-"]
+    return "\n".join(lines) + "\n"
+
+
+def want():
+    out = {f"{n}.hex": render(n, m, "ok", "", b) for n, (m, b) in OK.items()}
+    out.update({f"{n}.hex": render(n, m, "MD_VALUE_MALFORMED", w, b) for n, (m, b, w) in BAD.items()})
+    return out
+
+
+def main(mode):
+    files = want()
+    if mode == "--write":
+        os.makedirs(FIX, exist_ok=True)
+        for n, text in files.items():
+            open(os.path.join(FIX, n), "w", encoding="utf-8").write(text)
+        print(f"wrote {len(files)} fixtures ({len(OK)} ok, {len(BAD)} negative)")
+        return 0
+    have = set(os.listdir(FIX)) if os.path.isdir(FIX) else set()
+    bad = [n for n, t in files.items() if n not in have or open(os.path.join(FIX, n), encoding="utf-8").read() != t]
+    extra = sorted(have - set(files))
+    for n in bad:
+        print("DIFFERS:", n)
+    for n in extra:
+        print("UNEXPECTED:", n)
+    print("check:", "FAIL" if bad or extra else f"ok ({len(files)} fixtures match)")
+    return 1 if bad or extra else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "--check"))

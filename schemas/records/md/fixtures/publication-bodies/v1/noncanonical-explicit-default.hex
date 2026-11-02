@@ -1,0 +1,5 @@
+# name: noncanonical-explicit-default
+# message: VersionReleaseRow
+# expect: MD_VALUE_MALFORMED
+# why: R4 binding_set_generation 0 encoded explicitly
+08011800208080a0f3f9fc97f218

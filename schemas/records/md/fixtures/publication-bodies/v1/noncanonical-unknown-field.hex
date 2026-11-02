@@ -1,0 +1,5 @@
+# name: noncanonical-unknown-field
+# message: VersionReleaseRow
+# expect: MD_VALUE_MALFORMED
+# why: R4 unknown field
+08011804208080a0f3f9fc97f218980601

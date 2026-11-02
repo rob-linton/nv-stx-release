@@ -86,23 +86,60 @@ def rows():
     return out
 
 
+def doc_version():
+    text = open(DOC, encoding="utf-8").read()
+    m = re.search(r"^\| Version \| (\d+\.\d+) ", text, re.M)
+    assert m, "no Version row in the seam document"
+    return m.group(1)
+
+
+def body_schemas(fams):
+    """§3.6.11 (0.9): `family -> [(schema_id, schema_version, message)]`, namespace domain. Refuses a duplicate
+    schema_id, a high byte other than SEAM-03's 0x03 (every §3.6.11 body is MD-owned), and an unregistered family."""
+    text = open(DOC, encoding="utf-8").read()
+    s = text.split("#### 3.6.11 ", 1)[1].split("\n#### ", 1)[0].split("\n### ", 1)[0]
+    tags = {f["tag"] for f in fams if f["domain"] == "namespace"}
+    out, seen = {}, set()
+    for line in s.split("\n"):
+        c = [x.strip() for x in re.split(r"(?<!\\)\|", line)]
+        if len(c) > 5 and re.fullmatch(r"`0x[0-9A-Fa-f]{2}`", c[1]) and re.fullmatch(r"`0x[0-9A-Fa-f]{4}`", c[3]):
+            tag, sid, ver, msg = int(c[1].strip("`"), 16), int(c[3].strip("`"), 16), int(c[4]), c[5].strip("`")
+            assert tag in tags, f"§3.6.11 body for unregistered family 0x{tag:02X}"
+            assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+            assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
+            assert 1 <= ver <= 0xFFFF, f"schema_version {ver} out of range"
+            seen.add(sid)
+            out.setdefault(tag, []).append((sid, ver, msg))
+    assert out, "§3.6.11 lists no body schema"
+    return out
+
+
 def q(xs):
     return "[" + ", ".join(f'"{x}"' for x in xs) + "]"
 
 
+def render_schemas(entries):
+    if not entries:
+        return "[]"
+    return "[" + ", ".join(f'{{ id = 0x{sid:04X}, version = {ver}, file = "publication.v1.proto", message = "{msg}" }}'
+                           for sid, ver, msg in entries) + "]"
+
+
 def render_toml(fams):
-    lines = ["# x-nv-stx-seam: SEAM-03", "# x-nv-stx-seam-version: 0.1",
+    bodies = body_schemas(fams)
+    lines = ["# x-nv-stx-seam: SEAM-03", f"# x-nv-stx-seam-version: {doc_version()}",
              "#", "# SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by",
              "# tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).",
              "# NamespaceStaging (domain 0x31) uses the namespace tags verbatim. `schemas` lists the (schema_id,",
-             "# schema_version) pairs a writer may use for the family; it stays empty until the body schema is registered.",
+             "# schema_version) pairs a writer may use for the family, from SEAM-03 §3.6.11; it stays empty until the body",
+             "# schema is registered.",
              "", "format = 1", "", "reserved = [",
              '  { domain = "administrative", from = 0x10, to = 0x1F, owner = "SEAM-25" },', "]", "", "family = ["]
     for f in fams:
         alt = f", alt_tuple = {q(f['alt'])}" if f["alt"] else ""
         lines.append(f'  {{ domain = "{f["domain"]}", tag = 0x{f["tag"]:02X}, name = "{f["name"]}", '
                      f'tuple = {q(f["tuple"])}{alt}, shape = "{f["shape"]}", optional = {str(f["optional"]).lower()}, '
-                     f'schemas = [] }},')
+                     f'schemas = {render_schemas(bodies.get(f["tag"], []) if f["domain"] == "namespace" else [])} }},')
     lines.append("]")
     return "\n".join(lines) + "\n"
 
