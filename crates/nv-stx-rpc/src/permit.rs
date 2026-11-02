@@ -231,15 +231,22 @@ pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecEr
     Ok(m)
 }
 
-/// Signs a permit (the lb): sets `auth` to `alg` 1 under `key` and fills `auth.value` with the 32-byte tag.
+/// Signs a permit (the lb): sets `auth` to `alg` 1 under `key` and fills `auth.value` with the 32-byte tag. On an
+/// error the permit's previous `auth` is restored, so a half-signed permit never leaves this function.
 pub fn sign_permit(p: &mut px::FinalValidationPermit, key: &PermitKey) -> Result<(), ExecError> {
-    p.auth = Some(px::PermitAuth {
+    let previous = p.auth.replace(px::PermitAuth {
         alg: PERMIT_ALG_HMAC_SHA256,
         key_ref: key.key_ref.to_vec(),
         value: Vec::new(),
         key_generation: key.generation.get(),
     });
-    let input = permit_mac_input(p)?;
+    let input = match permit_mac_input(p) {
+        Ok(input) => input,
+        Err(e) => {
+            p.auth = previous;
+            return Err(e);
+        }
+    };
     let tag = hmac::sign(&key.hmac_key(), &input);
     if let Some(a) = p.auth.as_mut() {
         a.value = tag.as_ref().to_vec();

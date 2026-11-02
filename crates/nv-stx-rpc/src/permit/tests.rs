@@ -234,6 +234,14 @@ fn the_input_rejects_what_it_cannot_encode() {
         let e = permit_mac_input(&p).expect_err(what);
         assert_eq!(e.name(), *name, "{what}: {e:?}");
     }
+    // Signing a malformed permit fails and leaves its previous auth in place, never a half-signed one.
+    let mut p = unsigned();
+    p.content_md5.push(0);
+    assert_eq!(
+        sign_permit(&mut p, &key()).map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(p.auth, None);
 }
 
 #[test]
