@@ -209,7 +209,7 @@ pub struct SessionError {
     pub error: Option<errors::ErrorStatus>,
 }
 
-/// The prost mirror of `schemas/errors/error-status.v1.proto` (package `nvstx.errors.v1`, SEAM-20 0.11), with the
+/// The prost mirror of `schemas/errors/error-status.v1.proto` (package `nvstx.errors.v1`, SEAM-20 0.14), with the
 /// conversions to and from the dependency-free model `nv_stx_errors::map::rpc`, which owns the decoding rules.
 pub mod errors {
     use nv_stx_errors::map::rpc as model;
