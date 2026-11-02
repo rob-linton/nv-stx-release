@@ -56,3 +56,7 @@ NOTTRACKED/
 # Local nv-stx development sessions, traces and diagnostic captures.
 # This prevents accidental commits; the PDK must also enforce file permissions.
 .nv-stx-dev/
+
+# The off-card runner's tracked-file manifest at the root of a `git archive` tree (SEAM-01 0.36 §3.21): a listing of
+# the tree, never part of it.
+/.nv-stx-tracked-files

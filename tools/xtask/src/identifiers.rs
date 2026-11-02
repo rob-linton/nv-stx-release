@@ -7,6 +7,7 @@
 
 use crate::util::{Findings, read, run_capture, sha256_hex};
 use anyhow::{Context, Result, bail};
+use nv_stx_build::pipeline::{TRACKED_FILES_HEADER, TRACKED_FILES_MANIFEST};
 use nv_stx_testkit::secrets::{identifier_compiled, scan_with};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,23 +316,54 @@ pub fn check(
     Ok(f)
 }
 
-/// The files under `scope` of the tree as remote-cargo syncs them (`git ls-files -c -o --exclude-standard`), read from
-/// disk; files outside `scope` are never read. The whole listing must contain `Cargo.toml` and the grandfather list, so
-/// a missing listing or a failed `git` is an error (NO DATA), never an empty pass.
+/// The tree's listing. A checkout (`.git` present, a directory or a worktree file) is listed with
+/// `git ls-files -c -o --exclude-standard`, as remote-cargo syncs it; a failed `git` there is an error, never a fall
+/// back to the manifest. A tree without `.git` (the off-card runner's `git archive`) is listed by its
+/// [`TRACKED_FILES_MANIFEST`]: the committed paths of the archived revision. Without either, NO DATA.
+fn listing(root: &Path) -> Result<(String, &'static str)> {
+    if std::fs::symlink_metadata(root.join(".git")).is_ok() {
+        let out = run_capture(Command::new("git").current_dir(root).args([
+            "ls-files",
+            "-z",
+            "-c",
+            "-o",
+            "--exclude-standard",
+        ]))
+        .context("NO DATA: `git ls-files` failed, so the identifier scan cannot run")?;
+        return Ok((out, "`git ls-files`"));
+    }
+    let path = root.join(TRACKED_FILES_MANIFEST);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "NO DATA: {} has no .git and no {TRACKED_FILES_MANIFEST} (the off-card runner's tracked-file manifest), \
+             so the identifier scan cannot list the tree",
+            root.display()
+        ),
+        Err(e) => {
+            return Err(e).with_context(|| format!("NO DATA: reading {TRACKED_FILES_MANIFEST}"));
+        }
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("NO DATA: {TRACKED_FILES_MANIFEST} is not UTF-8"))?;
+    let Some(body) = text.strip_prefix(&format!("{TRACKED_FILES_HEADER}\0")) else {
+        bail!("NO DATA: {TRACKED_FILES_MANIFEST} does not start with `{TRACKED_FILES_HEADER}`");
+    };
+    Ok((body.to_owned(), TRACKED_FILES_MANIFEST))
+}
+
+/// The files under `scope` of the tree's [`listing`], read from disk; files outside `scope` are never read. The whole
+/// listing must contain `Cargo.toml` and the grandfather list, so a missing listing, a failed `git` or a malformed
+/// manifest is an error (NO DATA), never an empty pass. A manifest path that is missing on disk is an error too: the
+/// tree is not the archive the manifest describes.
 pub fn tracked_files(root: &Path, scope: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let out = run_capture(Command::new("git").current_dir(root).args([
-        "ls-files",
-        "-z",
-        "-c",
-        "-o",
-        "--exclude-standard",
-    ]))
-    .context("NO DATA: `git ls-files` failed, so the identifier scan cannot run")?;
+    let (out, source) = listing(root)?;
+    let manifest = source == TRACKED_FILES_MANIFEST;
     let paths: BTreeSet<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
     for needed in ["Cargo.toml", EXEMPTIONS_PATH] {
         if !paths.contains(needed) {
             bail!(
-                "NO DATA: `git ls-files` in {} does not list {needed}; refusing an empty scan",
+                "NO DATA: {source} in {} does not list {needed}; refusing an empty scan",
                 root.display()
             );
         }
@@ -340,10 +372,14 @@ pub fn tracked_files(root: &Path, scope: &str) -> Result<Vec<(String, Vec<u8>)>>
     for p in paths.into_iter().filter(|p| in_scope(p, scope)) {
         let full = root.join(p);
         // A path deleted from the work tree but still in the index, a submodule or a symlink is not file content.
+        // SEAM-01 INV-WS-58: without git, a listed path that is absent means the tree is not the listed archive.
         match std::fs::symlink_metadata(&full) {
             Ok(m) if m.is_file() => {}
             Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !manifest => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "NO DATA: {TRACKED_FILES_MANIFEST} lists {p}, which is not in the tree; refusing a partial scan"
+            ),
             Err(e) => return Err(e).with_context(|| format!("reading {p}")),
         }
         files.push((
@@ -598,11 +634,131 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nvstx-iid-nogit-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("Cargo.toml"), "[workspace]\n").unwrap();
-        // Outside any repository `git ls-files` fails; inside some other checkout it does not list our files. Either
-        // way the floor refuses.
+        // No .git and no tracked-file manifest: nothing lists the tree, so the scan refuses.
         let r = tracked_files(&d, DEFAULT_SCOPE);
         std::fs::remove_dir_all(&d).ok();
-        assert!(r.is_err(), "an unlisted tree must be NO DATA");
+        let e = r.expect_err("an unlisted tree must be NO DATA");
+        assert!(
+            format!("{e:#}").contains(TRACKED_FILES_MANIFEST),
+            "the error names the missing manifest: {e:#}"
+        );
+    }
+
+    /// A temp tree without `.git`, laid out like the off-card runner's `git archive`: `Cargo.toml`, the exemption
+    /// list, a clean and a dirty evidence file and an out-of-scope tool that names an ID.
+    fn archive_tree(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nvstx-iid-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        for dir in ["schemas/workspace", "evidence/runs", "tools"] {
+            std::fs::create_dir_all(d.join(dir)).unwrap();
+        }
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(d.join(EXEMPTIONS_PATH), "").unwrap();
+        std::fs::write(d.join("evidence/runs/a.md"), "x86-builder\n").unwrap();
+        std::fs::write(d.join("evidence/runs/b.md"), format!("on {}\n", id(1))).unwrap();
+        std::fs::write(d.join("tools/t.py"), format!("START = \"{}\"\n", id(2))).unwrap();
+        d
+    }
+
+    const ARCHIVE_PATHS: &[&str] = &[
+        "Cargo.toml",
+        EXEMPTIONS_PATH,
+        "evidence/runs/a.md",
+        "evidence/runs/b.md",
+        "tools/t.py",
+    ];
+
+    fn write_manifest(d: &Path, header: &str, paths: &[&str]) {
+        let mut m = format!("{header}\0");
+        for p in paths {
+            m.push_str(p);
+            m.push('\0');
+        }
+        std::fs::write(d.join(TRACKED_FILES_MANIFEST), m).unwrap();
+    }
+
+    /// CT-WS-57 PRESERVE (SEAM-01 0.36): without `.git` the runner's manifest lists the tree, and the scan reads and
+    /// judges the listed evidence files, so a dirty one still fails.
+    #[test]
+    fn ct_ws_57_without_git_the_archive_manifest_lists_the_tree() {
+        let d = archive_tree("manifest");
+        write_manifest(&d, TRACKED_FILES_HEADER, ARCHIVE_PATHS);
+        let files = tracked_files(&d, DEFAULT_SCOPE);
+        let out_of_scope = tracked_files(&d, "tools");
+        std::fs::remove_dir_all(&d).ok();
+        let files = files.expect("the manifest lists the archive tree");
+        let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["evidence/runs/a.md", "evidence/runs/b.md"]);
+        assert_eq!(files[1].1, format!("on {}\n", id(1)).into_bytes());
+        let f = check(&files, &[], INITIAL_IDENTIFIER_EXEMPTIONS, DEFAULT_SCOPE).unwrap();
+        assert!(
+            !f.ok() && f.has("evidence/runs/b.md"),
+            "the listed dirty file fails: {:?}",
+            f.errors
+        );
+        assert_eq!(f.errors.len(), 1, "a.md is clean: {:?}", f.errors);
+        let tools = out_of_scope.unwrap();
+        assert_eq!(tools.len(), 1, "a path argument scans its own scope");
+    }
+
+    /// CT-WS-57 DENY (SEAM-01 0.36): a manifest that cannot be trusted to describe the tree is NO DATA, and a `.git`
+    /// that git cannot read never falls back to a manifest.
+    #[test]
+    fn ct_ws_57_a_bad_manifest_or_a_broken_git_is_no_data() {
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "header",
+                "nv-stx-tracked-files/0",
+                ARCHIVE_PATHS,
+                "does not start with",
+            ),
+            (
+                "empty",
+                TRACKED_FILES_HEADER,
+                &[],
+                "does not list Cargo.toml",
+            ),
+            (
+                "floor",
+                TRACKED_FILES_HEADER,
+                &["Cargo.toml", "evidence/runs/a.md", "evidence/runs/b.md"],
+                "does not list schemas/workspace/identifier-exemptions.toml",
+            ),
+            (
+                "missing",
+                TRACKED_FILES_HEADER,
+                &[
+                    "Cargo.toml",
+                    EXEMPTIONS_PATH,
+                    "evidence/runs/a.md",
+                    "evidence/runs/b.md",
+                    "evidence/runs/gone.md",
+                ],
+                "lists evidence/runs/gone.md, which is not in the tree",
+            ),
+        ];
+        for (tag, header, paths, want) in cases {
+            let d = archive_tree(tag);
+            write_manifest(&d, header, paths);
+            let r = tracked_files(&d, DEFAULT_SCOPE);
+            std::fs::remove_dir_all(&d).ok();
+            let e = r.expect_err(tag);
+            assert!(format!("{e:#}").contains(want), "{tag}: {e:#}");
+        }
+        // A .git that is not a repository, beside a valid manifest: git fails and nothing falls back.
+        let d = archive_tree("badgit");
+        write_manifest(&d, TRACKED_FILES_HEADER, ARCHIVE_PATHS);
+        std::fs::write(d.join(".git"), "gitdir: /nonexistent/nv-stx-ct-ws-57\n").unwrap();
+        let r = tracked_files(&d, DEFAULT_SCOPE);
+        std::fs::remove_dir_all(&d).ok();
+        let e = r.expect_err("a broken .git is NO DATA");
+        assert!(format!("{e:#}").contains("`git ls-files` failed"), "{e:#}");
+        // Not UTF-8
+        let d = archive_tree("utf8");
+        std::fs::write(d.join(TRACKED_FILES_MANIFEST), [0xff, 0xfe, 0]).unwrap();
+        let r = tracked_files(&d, DEFAULT_SCOPE);
+        std::fs::remove_dir_all(&d).ok();
+        assert!(format!("{:#}", r.expect_err("utf8")).contains("not UTF-8"));
     }
 
     #[test]
@@ -628,7 +784,9 @@ mod tests {
             );
         }
         let files =
-            tracked_files(&root, DEFAULT_SCOPE).expect("HARNESS: git ls-files of the repository");
+            tracked_files(&root, DEFAULT_SCOPE).expect(
+                "HARNESS: the repository listing (`git ls-files`, or the runner's tracked-file manifest)",
+            );
         // Only the scope is read: nothing outside evidence/ is returned.
         assert!(!files.is_empty() && files.iter().all(|(p, _)| in_scope(p, DEFAULT_SCOPE)));
         let f = check(

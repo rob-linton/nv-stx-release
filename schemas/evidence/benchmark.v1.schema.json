@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/evidence/benchmark.v1.schema.json",
   "title": "nv-stx benchmark definition v1 (SEAM-01 §3.20)",
   "x-nv-stx-seam": "SEAM-01",
-  "x-nv-stx-seam-version": "0.33",
+  "x-nv-stx-seam-version": "0.36",
   "description": "A benchmark definition, written as TOML at tests/benchmarks/<profile>/**/benchmark.toml and described here as its JSON data model. Validated by `cargo xtask evidence validate` and the `xtask ci` step \"evidence validate (benchmarks)\" (CT-WS-45): every listed run plan exists, passes the runner's plan validation and has the benchmark's purpose and the same CT IDs or qualification references; a multi-card benchmark is refused over a one-card topology; a threshold is achieved only with a run record. A missing or unknown `schema` is rejected (CT-WS-40).",
   "type": "object",
   "additionalProperties": false,

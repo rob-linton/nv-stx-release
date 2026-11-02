@@ -115,8 +115,18 @@ fn cmd_out_in(dir: &Path, args: &[&str]) -> String {
     run_capture(Command::new(c).current_dir(dir).args(rest)).unwrap_or_default()
 }
 
-/// Digest of the tracked source tree: `git ls-files` when `.git` exists, otherwise every file except `target/`
-/// (a `git archive` tree), as sorted `path\0sha256\n` lines; identical for a checkout and its archive.
+/// The tracked-file manifest the off-card runner adds at the root of a `git archive` tree (SEAM-01 0.36, §3.21):
+/// `nv-stx-tracked-files/1` NUL, then each path of `git ls-tree -r -z --name-only <rev>` NUL-terminated. It stands in
+/// for `git ls-files` where the tree has no `.git` (`xtask check-secrets`). It is not a tracked file, so it is never
+/// part of [`tree_digest`].
+pub const TRACKED_FILES_MANIFEST: &str = ".nv-stx-tracked-files";
+
+/// The manifest's first NUL-terminated field.
+pub const TRACKED_FILES_HEADER: &str = "nv-stx-tracked-files/1";
+
+/// Digest of the tracked source tree: `git ls-files` when `.git` exists, otherwise every file except `target/` and
+/// the root [`TRACKED_FILES_MANIFEST`] (a `git archive` tree), as sorted `path\0sha256\n` lines; identical for a
+/// checkout and its archive.
 pub fn tree_digest(root: &Path) -> Result<String> {
     let files: Vec<String> = if root.join(".git").exists() {
         run_capture(
@@ -132,6 +142,8 @@ pub fn tree_digest(root: &Path) -> Result<String> {
         crate::util::walk(root)
             .iter()
             .map(|p| crate::util::rel(root, p))
+            // SEAM-01 INV-WS-58: the runner's listing of the tree is not part of the tree.
+            .filter(|p| p != TRACKED_FILES_MANIFEST)
             .collect()
     };
     let mut lines = Vec::new();
@@ -683,5 +695,33 @@ mod tests {
         );
         assert_eq!(record_kind(true), Some(ArtifactKind::Example));
         assert_eq!(record_kind(false), None);
+    }
+
+    /// CT-WS-57 (SEAM-01 0.36): the runner's tracked-file manifest in a `git archive` tree (no `.git`) leaves
+    /// `source.tree_sha256` unchanged, and a tracked file still moves it.
+    #[test]
+    fn ct_ws_57_the_tracked_files_manifest_is_not_part_of_the_tree_digest() {
+        let d = std::env::temp_dir().join(format!("nvstx-tree-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(d.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let before = tree_digest(&d).unwrap();
+        // PRESERVE: adding the manifest does not change the digest
+        std::fs::write(
+            d.join(TRACKED_FILES_MANIFEST),
+            format!("{TRACKED_FILES_HEADER}\0Cargo.toml\0src/a.rs\0"),
+        )
+        .unwrap();
+        let with_manifest = tree_digest(&d).unwrap();
+        // DENY: the same name below the root is an ordinary file, and a tracked change moves the digest
+        std::fs::write(d.join("src").join(TRACKED_FILES_MANIFEST), "x").unwrap();
+        let nested = tree_digest(&d).unwrap();
+        std::fs::remove_file(d.join("src").join(TRACKED_FILES_MANIFEST)).unwrap();
+        std::fs::write(d.join("src/a.rs"), "fn b() {}\n").unwrap();
+        let edited = tree_digest(&d).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+        assert_eq!(before, with_manifest);
+        assert_ne!(before, nested);
+        assert_ne!(before, edited);
     }
 }
