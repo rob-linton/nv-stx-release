@@ -1,0 +1,41 @@
+; x-nv-stx-seam: SEAM-19
+; x-nv-stx-seam-version: 0.23
+;
+; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
+; framed by the journal with its record_type and payload_version. Codec: nv_stx_config::upgrade_record (0x8041).
+; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py.
+
+; record_type 0x8041 CoreUpgrade, payload_version 1 (SEAM-19 §3.18.1). Unknown keys are refused; a new field is
+; payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.
+core-upgrade-v1 = {
+  1 => bstr .size 16,             ; upgrade_id: SEAM-02 OperationId raw bytes
+  2 => digest,                    ; to_digest: the staged core's ArtifactDigest
+  3 => digest,                    ; from_digest: the loaded core's ArtifactDigest when planned
+  4 => uint,                      ; expected_core_generation (0 allowed)
+  5 => uint .ge 1,                ; expected_config_generation
+  6 => uint .ge 1,                ; expected_development_epoch
+  7 => state-code,                ; state
+  ? 8 => dep-code,                ; dep_code: present iff state is 9 or 11
+  9 => drain,
+  10 => [6*6 plan-check],         ; in SEAM-17 plan-check partition order
+  ? 11 => digest,                 ; loaded_digest_after_restart: required in 6, 7; optional in 10, 11, 12; else absent
+}
+
+digest = bstr .size 32
+
+; SEAM-19 §3.18.1 state table (append-only, never 0): 1 planned, 2 started, 3 draining, 4 installing, 5 restarting,
+; 6 committing, 7 completed, 8 cancelled, 9 failed_before_boundary, 10 activation_uncertain,
+; 11 failed_after_boundary, 12 reverted_uncommitted
+state-code = 1..12
+
+dep-code = tstr .regexp "DEP_[A-Z0-9_]+"
+
+drain = { 1 => 1 } / { 1 => 2, 2 => 1..4294967295 }   ; not required / required with deadline_s
+
+; [name_code, result, ? detail]: name_code equals the 1-based position (1 target_identity, 2 cpu_bsp_abi,
+; 3 generations, 4 signature_policy, 5 resources, 6 drain); result 1 pass, 2 fail
+plan-check = [
+  name_code: 1..6,
+  result: 1 / 2,
+  ? detail: tstr .size (1..1024),
+]

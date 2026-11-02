@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# L1 same-layer edge (SEAM-01 §3.3): the 0x8041 CoreUpgrade payload is nvstx-dcbor-v1 (SEAM-19 §3.18.1, SEAM-02 §3.16b)
+nv-stx-dcbor = { workspace = true }
+# L0: upgrade_id decodes through SEAM-02 `OperationId::from_bytes`, so an all-zero ID is refused (INV-DM-24)
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19"]
-seams-consumed = []
+seams-consumed = ["SEAM-02"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"

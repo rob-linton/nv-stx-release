@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.20 (draft for M0 freeze) |
+| Version | 0.23 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 |
+| Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx runtime component is deployed, supervised, configured and budgeted under this seam. **Producers/enforcers:** `nv-stx-agent` with its built-in management host (the one resident core process; owner of the host installation journal, development-mode state machine, role lifecycle, footprint reporting, and the lazily launched privileged helper/updater oneshots); the off-card builder (`cargo xtask dist`, SEAM-01) and `nv-stx-plugin pack` (artifact producers). **Supervised processes:** `nv-stx-lb`, `nv-stx-storage` (with the extension host and its isolated plugin workers and configuration preview workers), `nv-stx-kms` (dedicated KMS cards, or a separate development process), `nv-stx-verifier` (device verifier and service-admission workers; name confirmed by the product owner 31 Oct 2026, not named by the architecture), `nv-stx-console` (headless console and PDK console backend; name confirmed by the product owner 31 Oct 2026, not named by the architecture), trusted provider processes (CP-023 administration, CP-020 rack telemetry publisher and 1 Hz baseline, CP-005 backup, CP-006 telemetry export, authentication providers, SEAM-26 NVIDIA adapters `nv-stx-provider@nvi-NN-<name>`). **Tools:** `nv-stxctl` (local enable/disable, `development enable/disable`, `console register`, footprint and status inspection), `nv-stx-plugin` and the PDK MCP adapter `nv-stx-pdk-mcp` (deploy through the production path, read mode/epoch and supervision state), the Claude Code `nv-stx-dev-*` skills (SSH/OS recovery that must discover the published supervision profile). **Third parties under this seam's process model:** systemd and the OS package manager, TiKV and PD (shared metadata), HAProxy when it runs on a BlueField, on-demand GDB `gdbserver` from a `debug-tool` artifact (development only), and the pre-existing NVIDIA/OEM platform services (OVS, DOCA Telemetry Service, DMS, kubelet) as the protected platform baseline |
 | Owning crates | `crates/nv-stx-config/` (L1: config schema, layering, paths, resource presets, helper request, BOM record; `devmode::NodeMode` and the readiness record types `readiness::{NodeReadiness, RoleReadiness, RoleDesired, ProcessState, DataReady, AdmissionView, FootprintState}`, homed at L1 so L1/L2 consumers can use them: SEAM-13 §3.3, SEAM-17 §3.18.3, SEAM-11 OD-TOP-25 (a); brief §4); `crates/nv-stx-runtime/` (L4: shared service main, panic policy, signals, `sd_notify`, supervisor channel, readiness behaviour, re-exporting the `nv-stx-config` readiness types; proposed by SEAM-01 §3.1); `crates/nv-stx-package/` (artifact container, digests, signature envelope, trust policy, verification policy and records; co-owned with SEAM-16, which owns the extension sections of the manifest, SEAM-01 §3.4); agent modules `services/nv-stx-agent/src/{journal,devmode,lifecycle,supervisor,footprint,upgrade,hardening,bom}/` and the helper binary `services/nv-stx-agent/src/bin/nv-stx-helper.rs` (proposed); `packaging/` (systemd units, `sysusers.d`/`tmpfiles.d`, core-only `.deb` recipe; proposed top-level directory, OD-DEP-19) |
 | Consuming crates/services | `services/nv-stx-agent/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`; `crates/nv-stx-extension/` (worker spawn placement, cgroup and UID rules, `PackageVerifier` use), `crates/nv-stx-mgmt-api/` (upgrade, footprint, readiness, mode status resources; `NodeMode` through the L1 edge `nv-stx-mgmt-api` → `nv-stx-config`, SEAM-01 §3.3), `crates/nv-stx-console-proto/` (artifact digests and kinds in transfer), `crates/nv-stx-identity/` (identity key location, credential rotation at re-entry, `NodeMode`), `crates/nv-stx-telemetry/` (log/audit locations and budgets), `crates/nv-stx-admission/` (preset budgets, rendered `ResourceEnvelope` values), `crates/nv-stx-topology/` (instance tags from bootstrap config, per-role readiness record), `crates/nv-stx-net/` (bind addresses), `crates/nv-stx-kms-core/` (state directory), `crates/nv-stx-transport/` and `crates/nv-stx-rpc/` (socket paths), `crates/nv-stx-nvidia/` (memlock/hugepage limits); `providers/cp-0xx-*`; `plugins/*` (artifact format); `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tools/xtask/`; `tests/scenarios/` |
-| Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/effective-config.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json`, `schemas/config/presets/*.toml`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created). The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
+| Machine-readable schemas | `schemas/config/node-bootstrap.v1.schema.json`, `schemas/config/effective-config.v1.schema.json`, `schemas/config/resource-preset.v1.schema.json`, `schemas/config/presets/*.toml`, `schemas/config/supervision-profile.v1.schema.json`, `schemas/config/helper-request.v1.schema.json`, `schemas/config/platform-bom.v1.schema.json`, `schemas/formats/artifact-container.v1.md`, `schemas/formats/artifact-manifest.v1.schema.json`, `schemas/formats/dsse-artifact-statement.v1.schema.json`, `schemas/formats/trust-policy.v1.schema.json`, `schemas/formats/verification-record.v1.schema.json`, `schemas/formats/host-journal.v1.md`, `schemas/formats/fixtures/{artifact,host-journal}/`, `schemas/records/dep/{devmode,core-upgrade,installation,card-hardening}.v1.schema.json`, `schemas/records/dep/host-journal-dep.v1.cddl` (DEP's host-journal payloads; 0.23 holds `0x8041`, §3.18.1), `schemas/telemetry/footprint-report.v1.schema.json` (shared with SEAM-18), `schemas/errors/dep.v1.toml` (shared with SEAM-20) (all to be created). The supervisor channel's message schema is SEAM-17's `schemas/rpc/mgmt/v1/service-control.proto` (§3.7) |
 | Architecture sources | MVP §1 (L6-L22, L36-L40, L48-L50), §2 (L56-L57), §3 (L80-L82, L155-L283), §4 (L288-L314, L343), §5 (L355-L367), §6 (L391-L397, L428-L440), §10 (L663-L682, L720-L724), §11 (L762, L783-L788, L814), §12 (L822-L866, L908, L934-L938, L956), §15 (L1017-L1081), §16 (L1141-L1195), §17 (L1199-L1208), §18 (L1221, L1230-L1237, L1243-L1249, L1282-L1291, L1299, L1309-L1310, L1316-L1364), §19 (L1370-L1408), §20 (L1416-L1420, L1448, L1530-L1546), §21 (L1556-L1584), §22 (L1592-L1674), §23 (L1678-L1756); ADMIN §1 (L17), §1.1 (L21-L46), §1.2 (L50-L54), §1.3 (L58-L74), §3 (L95-L106), §4 (L140), §5.2 (L196-L202), §8 (L256), §9.3 (L295-L307), §9.4 (L313-L322), §9.5 (L328-L346), §9.7 (L360-L368); PDE §1-§8 (L11-L176); DIST §1-§6 (L9-L155); CPD intro (L9-L31), §1 (L35-L61), §4 (L162-L183), §6 (L249-L277); MKT §1 (L21-L35), §2 (L65-L66), §3 (L74-L129), §5 (L169-L188), §13 (L628, L661), §16 (L712-L724), §17 (L741-L776); PCFG §1 (L13-L15), §2 (L38), §3 (L56-L81), §7 (L193-L213); COV §2 (L33-L62), §3 (L75-L91), §5 (L136-L148); NVI §1-§6 (L9-L179); CONF §1 (L15-L23), §5.6 (L247), §12 (L465), §15.1 (L621); CHECK (L98, L218, L228); FUTURE-FEATURES (L207); FUTURE-AI-DATA-CENTER-PLAN §3 (L45); brief §6 (dev-card facts) |
 
 ## 1 Purpose and boundary
@@ -1620,16 +1620,17 @@ OS supervision; node/console identity, revocation floors and durable development
 operations reconcile by stable IDs and the digests actually loaded (ADMIN §1.1 L30, L38; COV §2 L60).
 
 ```rust
-// services/nv-stx-agent/src/upgrade.rs (sketch; journal record 0x8041, §3.20)
+// services/nv-stx-agent/src/upgrade.rs (sketch). The journal record 0x8041 is the payload of §3.18.1, encoded and
+// decoded by `nv_stx_config::upgrade_record` (0.23); whether the unsafe boundary has passed is derived from `state`
+// (§3.18.1 state table), never stored.
 pub struct CoreUpgrade {
     pub upgrade_id: OperationId,
-    pub artifact: ArtifactDigest,               // staged, verified core artifact
-    pub from_artifact: ArtifactDigest,          // currently loaded core
+    pub artifact: ArtifactDigest,               // staged, verified core artifact (payload key 2, to_digest)
+    pub from_artifact: ArtifactDigest,          // currently loaded core (payload key 3, from_digest)
     pub expected_core_generation: u64,
     pub expected_config_generation: ConfigGeneration,
     pub expected_development_epoch: DevelopmentEpoch,   // OD-DEP-12
     pub state: CoreUpgradeState,
-    pub unsafe_boundary_passed: bool,
 }
 pub enum CoreUpgradeState {
     Planned, Started, Draining, Installing /* unsafe boundary */, Restarting,
@@ -1661,11 +1662,76 @@ sequenceDiagram
 | Rule | Tag |
 |---|---|
 | Upload or restart success is never reported as completed activation; completion requires the new process to report the expected loaded digest | [ARCH] (DIST §2.2 L71; ADMIN §1.1 L38) |
-| `cancel` is refused once `unsafe_boundary_passed` (`DEP_UNSAFE_BOUNDARY_PASSED`) | [ARCH] (ADMIN §1.1 L38) |
+| `cancel` is refused once the unsafe boundary has passed, that is in every state whose "Boundary passed" cell in §3.18.1 is yes (`DEP_UNSAFE_BOUNDARY_PASSED`) | [ARCH] (ADMIN §1.1 L38) |
 | Development unsigned core debug builds use this same operation, only after local development enablement and bound to the current epoch | [ARCH] (ADMIN §9.5 L330; DIST §2.2 L69) |
 | Older `security_version` is refused (anti-rollback). A new core that never reaches readiness is reported as explicit failure/recovery status; it is never reverted automatically. Reinstalling the uncommitted `from_artifact` is a separate, explicitly requested and audited recovery operation, refused if that digest is below the current anti-rollback floor; because the failed core's APIs may be unavailable, it runs through the supported bootstrap/provisioning path (operator-authorized SSH or out-of-band provisioning installing the previously verified core package, §3.16), and the restarted core reconciles the updater step journal (§6) | [ARCH] rollback/freeze protection (MKT §13 L667) and revocation floors preserved across core upgrade (ADMIN §1.1 L38); failure after an authorized activation follows explicit failure/recovery status, not an invented rollback (DIST §5 L140; CPD §6 L255); explicit revert operation [PROPOSED] (OD-DEP-03) |
 | The built-in core-upgrade path is separate from CP-023 cluster rollout | [ARCH] (ADMIN §1.1 L38) |
 | Console interruption during a core update is expected; reconcile the same operation and loaded digest after reconnect | [ARCH] (DIST §2.2 L71) |
+
+#### 3.18.1 The `0x8041 CoreUpgrade` payload, version 1
+
+[PROPOSED] (0.23; nv-stx owner rulings D1-D4 and (a)-(g), 2 November 2026; home agreed with nv-stx3, who builds
+nv-stx-agent.)
+- **Codec:** `nv_stx_config::upgrade_record`, the only encoder and decoder of this payload. The journal store calls
+  its `encode` and `decode` for record type `0x8041`, and nothing under `services/nv-stx-agent` reads the bytes
+  itself. It uses SEAM-02 §3.16b's `nvstx-dcbor-v1` through `nv-stx-dcbor`: the L1 edge
+  `nv-stx-config` → `nv-stx-dcbor` (SEAM-01 §3.3).
+- **Encoding:** an `nvstx-dcbor-v1` map with uint keys, decoded strictly (SEAM-02 §3.16b D1-D6) with the cap
+  `MAX_CAP`, the journal's `payload_len` bound. `payload_version` is 1.
+- **Refusals:**
+  - an unknown key, at the top level, is refused;
+  - adding a field means `payload_version` 2;
+  - a `payload_version` other than 1 is a typed refusal, never a panic, so the journal goes `ReadOnly` (§3.20; §5);
+  - `encode` refuses a record that `decode` would refuse, so the codec never writes a payload it cannot read
+    (INV-DEP-62).
+- **Schema:** `schemas/records/dep/host-journal-dep.v1.cddl`.
+- **Fixtures:** the golden vectors in `crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt` come from the
+  independent reference `tools/fixture-ref/core_upgrade_ref.py`, written from this text on `dcbor_ref.py`. They are
+  never generated by the codec (CT-DEP-76).
+
+| Key | Field | CBOR | Rule |
+|---|---|---|---|
+| 1 | `upgrade_id` | bstr, 16 bytes | a SEAM-02 `OperationId`, decoded through `OperationId::from_bytes`: all-zero is refused (SEAM-02 §3.2, INV-DM-24) |
+| 2 | `to_digest` | bstr, 32 bytes | the staged core's `ArtifactDigest` (SEAM-02 §3.7b) |
+| 3 | `from_digest` | bstr, 32 bytes | the loaded core's `ArtifactDigest` when the plan was made |
+| 4 | `expected_core_generation` | uint | the journal `core_generation`; 0 allowed |
+| 5 | `expected_config_generation` | uint ≥ 1 | SEAM-02 `ConfigGeneration` |
+| 6 | `expected_development_epoch` | uint ≥ 1 | `DevelopmentEpoch` |
+| 7 | `state` | uint 1..12 | a code of the state table below |
+| 8 | `dep_code` | tstr matching `DEP_[A-Z0-9_]+` | present if and only if `state` is `failed_before_boundary` (9) or `failed_after_boundary` (11) |
+| 9 | `drain` | map | `{1: 1}` for not required, or `{1: 2, 2: deadline_s}` for required with `deadline_s` in 1..2^32−1. Any other key or mode is refused |
+| 10 | `checks` | array of exactly 6 | in the order of the SEAM-17 plan-check partition. Each is `[name_code, result]` or `[name_code, result, detail]`: `name_code` equals its 1-based position (code table below), `result` is 1 (pass) or 2 (fail), and `detail` is a non-empty tstr of at most 1024 bytes |
+| 11 | `loaded_digest_after_restart` | bstr, 32 bytes | required in `committing` and `completed`; optional in `failed_after_boundary`, `activation_uncertain` and `reverted_uncommitted`; forbidden in every other state |
+
+Keys 1-7, 9 and 10 are required. `unsafe_boundary_passed` is not stored: it is the state table's last column.
+
+**State codes.** This table owns the codes. It is append-only, and no code is 0. SEAM-17's `state` wire strings map
+to it by name, and no code is derived from another seam's ordering:
+
+<!-- core-upgrade-state-codes:start -->
+| Code | State | Boundary passed |
+|---|---|---|
+| 1 | `planned` | no |
+| 2 | `started` | no |
+| 3 | `draining` | no |
+| 4 | `installing` | yes |
+| 5 | `restarting` | yes |
+| 6 | `committing` | yes |
+| 7 | `completed` | yes |
+| 8 | `cancelled` | no |
+| 9 | `failed_before_boundary` | no |
+| 10 | `activation_uncertain` | yes |
+| 11 | `failed_after_boundary` | yes |
+| 12 | `reverted_uncommitted` | yes |
+<!-- core-upgrade-state-codes:end -->
+
+**Check name codes.** A check's code is its position in SEAM-17's plan-check partition. Read it from there: 1
+`target_identity`, 2 `cpu_bsp_abi`, 3 `generations`, 4 `signature_policy`, 5 `resources`, 6 `drain`. A new check
+appends a code and needs `payload_version` 2.
+
+**Reading `loaded_digest_after_restart`.** It is optional after the boundary because whether the new core reported
+before a failure is a fact of the run, so the record must be able to say both. In `activation_uncertain` a present
+digest is evidence and never a resolved outcome: the state stays uncertain until the operation reconciles it.
 
 ### 3.19 Role, provider and third-party upgrades
 
@@ -1746,7 +1812,10 @@ Record frame (little-endian; every segment starts with a `JournalHeader` record)
 
 Payload encoding [PROPOSED]: deterministic CBOR (OD-DEP-10) is the only body encoding for every state record type;
 no record has a protobuf variant. Payload owners publish CDDL for their payloads (for example SEAM-23
-`host-journal-con.v1.cddl`; SEAM-17 publishes its MGT payloads as `schemas/records/mgmt/host-journal-mgt.v1.cddl`). The one
+`host-journal-con.v1.cddl`; SEAM-17 publishes its MGT payloads as `schemas/records/mgmt/host-journal-mgt.v1.cddl`; DEP
+publishes its own as `schemas/records/dep/host-journal-dep.v1.cddl`, first `0x8041`, §3.18.1, 0.23). A payload whose
+CBOR is decoded by code uses SEAM-02 §3.16b's `nvstx-dcbor-v1` through `nv-stx-dcbor`, never a CBOR crate of its own
+(SEAM-01 INV-WS-57). The one
 exception is record type `0x0100`: it carries the exact `nvstx.audit.v1` protobuf bytes of SEAM-18 §3.5, because
 the SEAM-18 §3.8 batch digests cover the exact stored event bytes and a re-encoding would break them.
 
@@ -1781,7 +1850,7 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | `0x8032` | `InstallationRecord` (including `Revoked { floor }`) | DEP / EXT | yes | SEAM-17 `Installation` |
 | `0x8033` | `LocalConfigGeneration` (node-local installation configuration) | DEP / MGT | yes | SEAM-17 `InstallationConfig` |
 | `0x0040` | `OperationRecord` | MGT | no | SEAM-17 `Operation` |
-| `0x8041` | `CoreUpgrade` (§3.18) | DEP | yes | SEAM-17 `CoreUpgrade` |
+| `0x8041` | `CoreUpgrade` (§3.18; payload v1 §3.18.1, codec `nv_stx_config::upgrade_record`) | DEP | yes | SEAM-17 `CoreUpgrade` |
 | `0x0042` | `IdempotencyRecord` (fields of SEAM-20 §3.16) | MGT / ERR | no | SEAM-17 §3.6, §3.13.1 |
 | `0x0043` | `ExternalEvidence` (SSH/OS evidence reconciled after a core outage, with original source and timestamps) | MGT / TEL | no | SEAM-17 §3.13.1 [ARCH] (ADMIN §3 L106) |
 | `0x8050` | `DevelopmentModeTransition` (§3.21) | DEP | yes | SEAM-17 `DevelopmentMode` |
@@ -2370,6 +2439,7 @@ The `host` profile:
 | INV-DEP-59 | The card guard profile keeps every BlueField source and abort (`devlink`, mlx5 `fw_fatal`, the boot-NVMe rules of D25 and D31-D34). The host guard is a separate profile and never relaxes the card profile (§3.28.3) | [PROPOSED, D35 item 2] |
 | INV-DEP-60 | On EC2, no data pool or TiKV/PD state is placed on EBS or on a device not positively classified as instance store, and no generic-host result claims power-loss durability (§3.28.4) | [ARCH] (MVP §24 L1778); classification [PROPOSED] |
 | INV-DEP-61 | Generic-host results are recorded only as generic-host evidence. They never satisfy or close a card, multi-card or BlueField row: re-targeting adds a generic-host row and keeps the card row (§3.28.5) | [ARCH] (MVP §24 L1777, L1779) |
+| INV-DEP-62 | The `0x8041` payload is read and written only by `nv_stx_config::upgrade_record` (§3.18.1). It decodes only an `nvstx-dcbor-v1` map of `payload_version` 1 that meets every §3.18.1 rule. An unknown key, a broken rule or an unknown `payload_version` is a typed refusal, never a panic, a default or a skipped field. `encode` refuses every record that `decode` would refuse | [PROPOSED] (0.23; nv-stx rulings D2, D4) |
 
 ## 5 Versioning and compatibility
 
@@ -2380,7 +2450,7 @@ The `host` profile:
 | Artifact manifest | `schema = "nv-stx.artifact.v1"` | Unknown required fields or capabilities ⇒ reject; optional fields may be added, and because the core is `deny_unknown_fields` an optional addition first ships as a non-critical `extensions` entry, then becomes a field only in a new major; an unknown critical entry ⇒ reject | [ARCH] (MKT §9 L493); mechanism [PROPOSED] (0.4) |
 | Signature payload types | `application/vnd.nv-stx.release-statement.v1+json`, in-toto statement | New algorithms are added to `SigAlg` and admitted per trust-policy generation; actual algorithms recorded | [PROPOSED] (recording mirrors MVP §3 L280, which concerns hardware-evidence algorithms) |
 | Trust policy | `generation: u64` | Monotonic; changed only by the separately authorized trust route | [ARCH] (DIST §4 L121) |
-| Host journal | `JournalHeader.format = 1`; per-record `payload_version`; record-type registry of §3.20 (append-only) | Unknown non-critical record types skipped; unknown critical types ⇒ `ReadOnly`; a core upgrade that changes a critical payload writes the new version only after commit, and keeps a reader for the previous version for one release. Payload owners (SEAM-13/14/17/18/23/26) version their payloads; only this seam changes framing, batch flags, encoding or codes | [PROPOSED] |
+| Host journal | `JournalHeader.format = 1`; per-record `payload_version`; record-type registry of §3.20 (append-only) | Unknown non-critical record types skipped; unknown critical types ⇒ `ReadOnly`; a core upgrade that changes a critical payload writes the new version only after commit, and keeps a reader for the previous version for one release. Payload owners (SEAM-13/14/17/18/23/26) version their payloads; only this seam changes framing, batch flags, encoding or codes. DEP's own `0x8041` is at `payload_version` 1 (§3.18.1): a new field or check means version 2, and the v1 decoder refuses any other version with a typed error (golden `refuse-version` vectors, CT-DEP-76) | [PROPOSED] |
 | Bootstrap and effective config | `nv-stx.node-bootstrap.v1`, `nv-stx.effective-config.v1`, per-role release schema | Unknown keys rejected; new keys need defaults; renames are add-new + deprecate-old over one release | [PROPOSED] |
 | Resource presets | `name@revision` | A revision is immutable; changing a value creates a new revision with new evidence | [PROPOSED] |
 | Supervisor channel | Socket path, direction, peer check and packetization (one protobuf message per packet, no `nvrpc/1`) here; message set and SCC versions (`Hello.protocol`) per SEAM-17 §3.21.1 (`service-control.proto`) | No common SCC version ⇒ the agent refuses to manage that role (`DEP_SUPERVISOR_INCOMPATIBLE`) and reports it; a path or direction change is a rename (row below) | [PROPOSED] |
@@ -2611,6 +2681,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-73 | Guard profiles stay separate (INV-DEP-59, §3.28.3). **PRESERVE:** the card profile still requires `devlink` and aborts on a synthetic mlx5 `fw_fatal` and on each D33 bit; the host profile runs with no `devlink` and a configured guard device that is not `nvme0`. **DENY:** a card-profile run without `devlink` gives no `Pass`; a host-profile run with an unreadable required source aborts `source-unreadable`. **Falsification:** dropping `devlink` from the card set fails the first DENY case | unit (D35 item 2) |
 | CT-DEP-74 | EC2 device classification fails closed (INV-DEP-60, §3.28.4). **PRESERVE:** a device whose model string is the qualified instance-store string is eligible and labelled `ephemeral`. **DENY:** an EBS model string, an unknown model string and an unreadable model are not eligible for a pool or TiKV/PD state; a generic-host run record missing `host_class`, `virtualization` or `crash-consistency-only` is refused by `evidence validate` (SEAM-01 CT-WS-50). **Falsification:** treating unknown as eligible makes the unknown-model DENY case pass | unit + generic-host (D35 item 2) |
 | CT-DEP-75 | The §3.23 core-counter statistic (OD-DEP-33 (a)), in the footprint scorer. **PRESERVE:** a fixture of slice measurements whose one-sided 95 % upper bound (`m + t(0.95; n − 1)·s/√n`) is ≤ the budget scores `met`. **DENY:** a mean above the budget scores `not met`; a mean within the budget with an upper bound above it scores `not demonstrated`, never `met`; a margin above 50 % of the budget scores `inconclusive`, never `met`; a fixture where only the two-sided quantile (2.262 at n = 10) would push the bound over the budget scores `met`, so the scorer is proven to use the one-sided 1.833; a relative ±1 % criterion applied to a core counter is refused by the scorer; a window above the pre-registered background threshold scores `NO DATA`, never dropped. **Falsification:** scoring the half-width rule against 100 % instead of 50 % turns the inconclusive fixture into `met` | unit (scorer) + real-card / generic-host |
+| CT-DEP-76 | The `0x8041` payload codec (§3.18.1, INV-DEP-62), against the golden vectors of the independent reference `core_upgrade_ref.py` (`--check` keeps the file equal to it). **PRESERVE:** every `accept` vector decodes to its state and re-encodes byte for byte: each of the 12 states; a required drain and the largest `deadline_s`; a failed check with a `detail` of exactly 1024 bytes; `expected_core_generation` 0; `loaded_digest_after_restart` present in `committing` and `completed`, and both present and absent in each of `failed_after_boundary`, `activation_uncertain` and `reverted_uncommitted`. **DENY:** every `refuse` vector is refused with its class. `UnknownKey`: keys 12 and 0. `Rule`: `dep_code` on `planned` and on `activation_uncertain`, missing on either failed state, lowercase or without `DEP_`; a loaded digest in `planned` or `restarting`, missing in `completed` or `committing`, or 31 bytes long; state 0, 13 or text; 5 or 7 checks, checks out of order, `result` 0 or 3, a `detail` of 1025 bytes or empty, a 4-element check; each malformed drain; a 15-byte or all-zero `upgrade_id` and a 33-byte digest; configuration generation or epoch 0; a missing required key; a non-map. `Malformed`: keys out of order, a non-shortest head, an indefinite-length map, a trailing byte, a duplicate key. `refuse-version`: `payload_version` 0 and 2 are `UnknownPayloadVersion`. `encode` refuses each record whose rule `decode` refuses, and refuses a record whose payload would pass `MAX_CAP` (65 536 bytes; a 60 000-byte `dep_code` still round-trips). **Oracles:** the state table between the `core-upgrade-state-codes` markers of this document equals the codec's code, name and boundary, and the check name codes equal the order of SEAM-17's `plan-check-partition` table. **Falsification:** skipping the `dep_code` rule, skipping the loaded-digest presence rule, accepting an unknown key, or giving one state a wrong code each turns a test red | unit + golden |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -3415,3 +3486,24 @@ When this seam changes, the following change together in one commit or pull requ
     OD-DEP-33 rows; the guarding skill.
   - No budget value changes: the CPU, wakeup, memory and network targets keep their [ARCH] values. No INV changes and
     no error code is touched. Every golden keeps its verdict.
+- 0.23, 3 November 2026 (lane nv-stx4; XO GO "CoreUpgrade codec (0x8041)"; nv-stx owner rulings D1-D4 and (a)-(g),
+  2 November 2026, (f) confirmed 3 November; home agreed with nv-stx3; numbered after #437's 0.21 and nv-stx3's
+  NodeMode 0.22, renumbered at merge in merge order):
+  - **Why:** the core-upgrade journal record `0x8041` had a Rust sketch and no bytes. nv-stx-agent's journal store
+    needs one codec it can call, and a payload owner must publish its CDDL (§3.20).
+  - **§3.18.1 (new):** the version-1 payload. It is an `nvstx-dcbor-v1` map with uint keys 1-11, and the state code
+    table (1-12, append-only, with the derived "Boundary passed" column) is owned here. Check name codes come from
+    SEAM-17's partition order. `loaded_digest_after_restart` is required in `committing` and `completed` and
+    optional in the three after-boundary failure states; in `activation_uncertain` a present digest is evidence,
+    never a resolved outcome. `unsafe_boundary_passed` is dropped from storage, because it derives from `state`.
+  - **Other sections:** the §3.18 sketch and cancel rule now read the boundary from the state table. §3.20 cites
+    `schemas/records/dep/host-journal-dep.v1.cddl` and the `nvstx-dcbor-v1` rule, and its registry row names the
+    codec.
+  - **Added:** INV-DEP-62, a §5 note on `0x8041`'s `payload_version`, and CT-DEP-76.
+  - **Code:** `nv_stx_config::upgrade_record`, with the edge `nv-stx-config` → `nv-stx-dcbor` (SEAM-01, same PR).
+    `upgrade_id` decodes through SEAM-02 `OperationId::from_bytes` (L1 → L0), so an all-zero ID is refused. That was
+    nv-stx's #459 review, which cited INV-DM-24.
+  - **Fixtures:** the vectors and `tools/fixture-ref/core_upgrade_ref.py`.
+  - **Moving together:** the 0.23 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `nvx.py` and the regenerated artifact goldens' `seam_version`) and the guarding skill.
+  - Every artifact golden keeps its verdict. No error code changes.

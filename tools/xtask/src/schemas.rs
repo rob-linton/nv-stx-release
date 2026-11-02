@@ -24,9 +24,10 @@ pub fn header(path: &str, text: &str) -> Option<(String, String)> {
             return Some((s[1].to_owned(), v[1].to_owned()));
         }
     }
-    let seam = Regex::new(r"(?m)^\s*(#|//|<!--|\*|--)?\s*x-nv-stx-seam:\s*(SEAM-\d{2})").ok()?;
-    let ver =
-        Regex::new(r"(?m)^\s*(#|//|<!--|\*|--)?\s*x-nv-stx-seam-version:\s*([0-9][0-9.]*)").ok()?;
+    // Header comment forms (§3.18 "header comment otherwise"): `#`, `//`, `<!--`, `*`, `--`, and CDDL's `;`.
+    let seam = Regex::new(r"(?m)^\s*(#|//|<!--|\*|--|;)?\s*x-nv-stx-seam:\s*(SEAM-\d{2})").ok()?;
+    let ver = Regex::new(r"(?m)^\s*(#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*([0-9][0-9.]*)")
+        .ok()?;
     Some((
         seam.captures(&head)?[2].to_owned(),
         ver.captures(&head)?[2].to_owned(),
@@ -305,6 +306,22 @@ mod tests {
         );
         assert_eq!(
             header("schemas/errors/err.v1.toml", "domain = 0x14\n"),
+            None
+        );
+        // CDDL comments start with `;` (RFC 8610 §3.1): the header is read from them ...
+        assert_eq!(
+            header(
+                "schemas/records/dep/host-journal-dep.v1.cddl",
+                "; x-nv-stx-seam: SEAM-19\n; x-nv-stx-seam-version: 0.23\n\nrecord = {}\n"
+            ),
+            Some(("SEAM-19".into(), "0.23".into()))
+        );
+        // ... and a CDDL file without them still declares nothing.
+        assert_eq!(
+            header(
+                "schemas/records/dep/host-journal-dep.v1.cddl",
+                "; SEAM-19 host journal\nrecord = {}\n"
+            ),
             None
         );
         assert_eq!(

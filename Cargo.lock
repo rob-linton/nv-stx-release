@@ -2058,6 +2058,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-config"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-dcbor",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-console"
