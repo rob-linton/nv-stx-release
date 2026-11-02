@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.19 (draft for M0 freeze) |
+| Version | 0.20 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -163,7 +163,7 @@ names are aliases, not reusable authority (ADMIN §3 L98); immutable IDs come fr
 | Property | Value |
 |---|---|
 | Width | 128 bits (`[u8; 16]`) |
-| Generation | 16 bytes from the OS CSPRNG (`getrandom`) by the issuing authority; never derived from names, content, time or counters |
+| Generation | 16 bytes from the OS CSPRNG (`getrandom`) by the issuing authority; never derived from names, content, time or counters. The kinds the storage kernel issues, or that another component draws through it, are minted by `nv-stx-kernel::ids::mint` (feature `object`) from an `IdEntropy` the caller supplies: in production the OS CSPRNG (`aws_lc_rs::rand::SystemRandom`, implemented once, in nv-stx-storage), a deterministic source only in tests (0.20) |
 | Reserved value | All-zero is invalid and never issued; decoding it fails with `DomainError::InvalidId` |
 | Non-recycling | The issuing transaction inserts the ID into the kind's catalog with "must not exist, live or tombstoned" (MD enforces); tombstones are retained for the cluster lifetime. Uniqueness is therefore guaranteed by the authority, not by probability |
 | Canonical binary form | The 16 bytes, unchanged; byte-wise comparison |
@@ -233,7 +233,7 @@ names the seam that defines what the entity is; DM owns only the type and encodi
 | 0x0006 | `cm` | `CommitId` | Publication attempt identity for idempotent reconciliation | Storage kernel | IO |
 | 0x0007 | `mf` | `ManifestId` | Immutable manifest (root and pages) | Storage kernel | PF / MD |
 | 0x0008 | `rc` | `RecordId` | Immutable record/chunk | CP-014 via kernel allocation | PF |
-| 0x0009 | `sg` | `SegmentId` | Segment file | CP-014 | PF |
+| 0x0009 | `sg` | `SegmentId` | Segment file | CP-014, drawn through the storage kernel (CP-014 holds no `mint-ids` grant; its SEAM-04 `SegmentIdSource` is wired by nv-stx-storage over `nv-stx-kernel::ids`, 0.20) | PF |
 | 0x000A | `al` | `AllocationId` | Namespace-owned allocation | Kernel / CP-013 | PF |
 | 0x000B | `ec` | `EcGroupId` | EC group/stripe set | CP-012 | PF / IO |
 | 0x000C | `sd` | `SecurityDomainId` | Encryption/dedup security domain | Kernel at namespace or bucket creation | DM |
@@ -2290,3 +2290,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.16 | 2 November 2026 | D36 WP-D0-13 S1 (lane nv-stx, owner). Drafted as 0.14 and renumbered 0.16 after nv-stx4's 0.15 (#359) landed first: the first code of §3.3, §3.4, §3.6, §3.8 and §3.13, the commit/IO side nv-stx5's #334 S1 waits on. **§3.3:** the `ObjectKey` row names its refusals: empty is `InvalidName { kind: NameKind::ObjectKey }` (`DM_INVALID_NAME`), the one rule the text lacked; over 1,024 bytes `KeyTooLong`; invalid UTF-8 `InvalidUtf8`. `NameKind` gains `ObjectKey`. **Code** (implementing the text as written): `ObjectKey`; `DomainError` gains the §6 variants `KeyTooLong`, `InvalidUtf8` and `ContextWidening` (codes already registered in `dm.v1.toml`); `ObjectIdentity`, `ObjectVersionIdentity`, `ResolvedVersion`, `LogicalLength`; `PrincipalKind`, `PrincipalHome`, `AuthorityScope`, `PrincipalContext`; `TrustClass`, `NamespaceProfileRef`; `WriterFenceRef`; the §3.13 `RequestContext` and its field types, with constructors behind `mint-context` (kernel only). `ContextClaim` and the DM-CBE context encoding follow in a later slice. No encoding, code value, INV, CT or OD changed |
 | 0.17 | 2 November 2026 | D35.2 slice 1 (drafted by lane nv-stx7, SEAM-15/-22 owner; reviewer nv-stx, SEAM-02 owner). §3.12 profile registry gains `kms-custody-dedicated-host` (key-custody; SEAM-22 §3.25.1; reported only in SEAM-15 `KeyTransportReport v2` with `separation = host`). `schemas/records/dm/struct-codes.v1.json`: struct `0x1502` now names "KeyTransportReport v1, v2"; the v2 encoding itself is SEAM-15's (§3.19, 0.13). No ID kind, encoding, INV, CT or OD changed. `SEAM_VERSION` 0.17 in `nv-stx-types` and `nv-stx-dcbor` |
 | 0.19 | 3 November 2026 | OD-DM-17 allowlist gains `services/nv-stx-agent` for 0x0010 `NodeId` only (nv-stx ruling, 3 November 2026; drafted by lane nv-stx3 with SEAM-01 0.29, HELD for nv-stx). The §3.2 "Issued by" column already names nv-stx-agent at activation (SEAM-13 §3.5), but no `[mint]` grant let it draw the bytes. Edited: the allowlist sentence under the ID-kind registry, the `TypedId::generate` sketch comment, and the nv-stx-agent row of the services table. Enforced by SEAM-01 `layers.toml` `[mint]`/`[mint.kinds]` and CT-WS-23 (`ct_ws_23_agent_mints_node_id_only`). No ID kind, encoding, INV, CT or OD changed. `SEAM_VERSION` 0.19 in `nv-stx-types` and `nv-stx-dcbor` |
+| 0.20 | 3 November 2026 | WP-D0-13 S2b-2 prep B2 (lane nv-stx, SEAM-02 owner and WP-D0-13 owner; drafted as 0.18, renumbered 0.20 after 0.19 (#448) merged first: numbers follow merge order). §3.2: the `Generation` row names the kernel minter. `nv-stx-kernel::ids::mint` (feature `object`) mints exactly the kinds whose "Issued by" cell in the §3.2 table names the kernel (20 kinds today, from `BucketId` 0x0003 to `MetadataDeploymentId` 0x002C, 0x0009 included). A kernel test parses this table and requires the minter's sealed set to equal that list, so a new kernel-issued row and the minter change together, and a kind with another issuer (`NodeId`, `PrincipalId`, `ConsoleId`, …) cannot be minted through it. It uses an `IdEntropy` supplied by the caller (production: the OS CSPRNG, implemented once in nv-stx-storage; deterministic sources in tests only). The 0x0009 `SegmentId` issuer cell now says how CP-014, which holds no `mint-ids` grant (OD-DM-17 (c)), gets its IDs: through its SEAM-04 `SegmentIdSource`, wired by nv-stx-storage over the kernel minter. No ID kind, prefix, encoding, mint grant, INV, CT or OD changed; INV-DM-24 and INV-DM-32 unchanged; consistent with 0.19 (the agent mints 0x0010 `NodeId`, which is not kernel-issued). `SEAM_VERSION` 0.20 in `nv-stx-types` and `nv-stx-dcbor` |
