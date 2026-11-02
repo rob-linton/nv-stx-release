@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-07 / s3-api / S3 |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-s3-api/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (hosts the CP-021 adapter in process: TLS termination, pre-authentication budgets, SigV4, normalization, response rendering, cuObject control and completion); **nv-stx-storage** (executes normalized operations through the kernel, enforces gates and validates direct cuObject payloads at the data-serving worker); **nv-stx-agent** with its built-in management host (serves `N/s3-capabilities`, `N/endpoints`, `/s3-credentials`, readiness for HAProxy; installs CP-021; must start without it); **nv-stx-kms** (never on the raw S3 path; consulted by storage only for selected key-using features; future SSE headers); **nv-stx-console** (distributes the CP-021 package and the compatibility manifest; never an S3 request dependency; service name is a [PROPOSED] decision "named by product owner 31 Oct 2026", the architecture describes only the headless console function, MVP §15, §21; DIST); **nv-stx-verifier** (admits the devices and service identities that hold endpoint TLS keys; never per S3 operation; service name is a [PROPOSED] decision "named by product owner 31 Oct 2026", the architecture describes the device verifier and service-admission workers, MVP §3 L258-L283); **extension host and plugin workers** (CP-021 itself as a trusted product provider; CP-001..CP-004 bucket-configuration handlers; CP-007/CP-008 and other bucket packages through hooks after verification; FF-015/018/022/023 extend CP-021); **nv-stxctl** (credential, endpoint and capability administration through the management API); **nv-stx-plugin** and the **PDK MCP adapter** (real S3 scenarios, traces and conformance runs on the development card). Third parties: HAProxy, standard S3 clients/SDKs, cuObject client and NIXL OBJ backend, TiKV/PD (indirect, via CP-019), the pinned Cloudian HyperStore reference release, optional Tower inspection gateway |
 | Owning crates | `crates/nv-stx-s3/` (the `ProtocolAdapter` trait and its S3 associated types, normalized operation model, operation IDs, S3 error codes, header constants, protocol limits, manifest types). Implementing provider, which owns no seam (SEAM-01 §3.2): `providers/cp-021-s3/` (CP-021: HTTP/XML parser, SigV4 verifier, body validators, response/error renderer, `ProtocolAdapter` implementation) |
 | Consuming crates/services | `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-agent/`, `crates/nv-stx-kernel/`, `crates/nv-stx-object-io/`, `crates/nv-stx-rpc/`, `crates/nv-stx-auth/`, `crates/nv-stx-metadata/`, `crates/nv-stx-locks/`, `crates/nv-stx-errors/`, `crates/nv-stx-transport/`, `crates/nv-stx-net/`, `crates/nv-stx-identity/`, `crates/nv-stx-admission/`, `crates/nv-stx-telemetry/`, `crates/nv-stx-mgmt-api/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-testkit/`, `providers/cp-015-nvidia-transport/`, `providers/cp-018-authz/`, `providers/cp-019-tikv-metadata/`, `providers/cp-023-admin/`, CP-001..CP-004 and CP-007/CP-008 packages under `plugins/`, `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tests/scenarios/s3/` |
-| Machine-readable schemas | `schemas/s3/compatibility-manifest.v1.schema.json`, `schemas/s3/compatibility-manifest.json` (the published instance), `schemas/s3/normalized-operation.v1.schema.json`, `schemas/s3/s3-capabilities.v1.schema.json` (body of `GET N/s3-capabilities`), `schemas/errors/s3-error-codes.v1.json` (the S3 wire catalogue of §3.23; the taxonomy mapping is co-owned with SEAM-20), `schemas/errors/s3.v1.toml` (nv-stx S3-domain codes, domain `0x07`, prefix `S3`, SEAM-20 §3.4; §3.23), golden fixtures under `schemas/s3/fixtures/{sigv4,xml,keys}/` (continuation-token fixtures live with SEAM-02/SEAM-03, §3.13) (all to be created; the `schemas/s3/` folder is proposed, see OD-S3-19) |
+| Machine-readable schemas | `schemas/s3/compatibility-manifest.v1.schema.json`, `schemas/s3/compatibility-manifest.json` (the published instance), `schemas/s3/normalized-operation.v1.schema.json`, `schemas/s3/normalized-operation.v1.cddl` (0.3: the §3.9.1 wire form), `schemas/s3/s3-capabilities.v1.schema.json` (body of `GET N/s3-capabilities`), `schemas/errors/s3-error-codes.v1.json` (the S3 wire catalogue of §3.23; the taxonomy mapping is co-owned with SEAM-20), `schemas/errors/s3.v1.toml` (nv-stx S3-domain codes, domain `0x07`, prefix `S3`, SEAM-20 §3.4; §3.23), golden fixtures under `schemas/s3/fixtures/{sigv4,xml,keys}/` (continuation-token fixtures live with SEAM-02/SEAM-03, §3.13) (all to be created; the `schemas/s3/` folder is proposed, see OD-S3-19) |
 | Architecture sources | MVP §1 (L10, L50), §2 (L52-L77), §3 (L80, L86-L177, L218, L258-L283), §4 (L288, L328-L341), §5 (L373), §6 (L411-L500), §7 (L502-L573), §8 (L574-L585), §9 (L586-L614), §10 (L655, L722, L730), §12 (L816-L974), §13 (L975-L994), §14 (L1003), §15 (L1061, L1067), §16 (L1083-L1195), §18 (L1231-L1360), §19 (L1370, L1406), §20 (L1420-L1552), §21 (L1554-L1585), §22 (L1593-L1633), §23 (L1676-L1720); ADMIN §1-§3.1 (L15-L128), §4 (L146-L147), §7 (L239), §9 (L265-L283), §10 (L374-L376); MKT intro (L7), §1-§13 (L27-L628), §16 (L730), §17 (L745-L747); CPD intro (L7), §1-§7 (L51-L292); PDE §2-§7 (L35-L145); DIST §4 (L123); PCFG §5 (L101); COV §1-§10 (L19-L246); CONF preamble (L11), §1-§15 (L19-L633); NVI §2, §5, §6 (L29, L97, L152, L175); FPC §1-§3, §7 (L15, L42, L48, L125-L140); FUTURE-FEATURES §FF-009, §FF-018, §FF-023 (L108, L164, L192-L194); FUTURE-AI-DATA-CENTER-PLAN §4 (L60); AI-DATA-FACTORY-FEATURE-GAPS §3.1 (L67); CHECK §H2, §Recommendations M1, §Amendments Applied (L60-L93), §Local Anchor Table L155, §External Anchor Table (L202-L239) |
 
 ## 1 Purpose and boundary
@@ -827,6 +827,65 @@ pub struct FinalValidation {
     pub received_digest: [u8; 32],               // SHA-256 of decoded bytes, bound into the permit
 }
 ```
+
+#### 3.9.1 Wire form v1 (0.3)
+
+[PROPOSED] (D36 D5, lane nv-stx7; consumer nv-stx8's `Dispatch.op`, SEAM-08 §3.28)
+`nv_stx_s3::wire::{encode_operation, decode_operation}` carry `NormalizedOperation` between nv-stx-lb (which encodes)
+and the storage exec server (which decodes). Schema: `schemas/s3/normalized-operation.v1.cddl`. CT-S3-48.
+
+- **Encoding.** A SEAM-02 §3.16b `nvstx-dcbor-v1` map whose integer keys are the §3.9 tags, at most 16 384 bytes (the
+  `Dispatch.op` bound). The limit is checked before any parsing, and tag 14 is never encoded.
+- **S2b-2 subset.** `op` 20 PutObject (single shot) and 21 GetObject (whole or one range). Any other registered §3.9
+  code is refused `UnsupportedOperation`, and an unregistered one `Malformed`.
+- **Keys:**
+  - 1 `schema_version` = 1;
+  - 2 `op`;
+  - 3 `request_id`: bstr 16;
+  - 4 `evidence` (below);
+  - 5 `bucket`: text under the S3 bucket rules, 3-63 bytes of `[a-z0-9.-]` with alphanumeric ends. SEAM-02 has no
+    `BucketName` type yet; this switches to it when one exists;
+  - 6 `key`: bstr, a SEAM-02 `ObjectKey` (1-1,024 bytes, UTF-8), byte-exact and never normalised (INV-S3-10,
+    SEAM-08 INV-RPC-20);
+  - 7 `version`: 1 `Current`, 2 `Null`, or `[3, text]` with the SEAM-02 versioned token text;
+  - 8 `args`: `[op, map]`, where the op equals key 2.
+    - PutObject `{1 content_length, ?2 content_md5 bstr 16, ?3 content_type printable ASCII ≤ 256, ?4 user_metadata
+      [[name, value], …]}`: names are lower-case tokens of at most 128 bytes in strictly ascending order; values are
+      printable ASCII and may be empty, as S3 accepts; names plus values total at most 2,048 bytes (INV-S3-36).
+    - GetObject `{?1 range: [1, first, last] | [2, first] | [3, suffix ≥ 1]}`, with `first ≤ last`;
+  - 10 `body`: PutObject `[1, declared_length]`, equal to `content_length`; GetObject `0`;
+  - 13 `required_capabilities`: at most 16 non-zero SEAM-02 `compact_code`s in ascending order.
+  - **One encoding per operation.** An optional array (key 13, PutObject `user_metadata`) is absent when it has no
+    elements. A present but empty array is refused (`Malformed`), so the same operation never has two encodings.
+  - Keys 9 (`conditions`), 11 (`lock`) and 12 (`extensions`) are reserved, and refused (`UnsupportedField`) until a
+    later version defines them.
+- **`evidence`** (§3.6.5):
+  - 1 `[ArtifactDigest bstr 32, instance_generation ≥ 1]`;
+  - 2 `[EndpointId, EndpointGeneration ≥ 1, TenantId, NamespaceId]`;
+  - 3 `[CredentialId, CredentialGeneration ≥ 1]`;
+  - 4 `PrincipalId`;
+  - 5 `1` header or `[2, expires_at_ms]` presigned;
+  - 6 `[1, sha256 bstr 32]` signed, `2` unsigned, or `[3, chunk_signed, trailer]` streaming;
+  - 7 signed header names: at most 64 lower-case tokens, strictly ascending, including `host`;
+  - 8 `request_time_ms`;
+  - 9 `sni_host`;
+  - 10 `authority`;
+  - 11 addressing: `1` path, `2` virtual;
+  - 12 `[1 = TLS 1.3, resumed]` (any other TLS version is `UnsupportedField`, INV-S3-06);
+  - 13 `[IPv4 bstr 4 | IPv6 bstr 16, port]`.
+
+  No identifier is all zero and no generation is 0 (SEAM-02 INV-DM-24, INV-DM-22).
+- **Fail closed and symmetric.** Every key known, required keys present, and every value typed and bounded. The
+  arguments and body must match the operation. The encoder applies the same rules, so nv-stx-lb never sends an
+  operation the storage refuses. `Debug` renders no bucket name, key, host or metadata value (INV-S3-39).
+- **Evidence is not authority.** The decoded evidence is what CP-021 verified. Storage derives the `RequestContext`
+  from the capability and the session, never from these fields (§3.9; MVP §4 L333; INV-S3-01).
+- **Forward compatibility.** An unknown key is refused, never ignored: ignoring it could drop meaning, for example an
+  unknown `conditions` tag would make a conditional write unconditional, against §5's rule that an older kernel
+  "never strips fields". So §5's "new optional fields use new tags" works as follows:
+  - a sender emits a new tag only after the receiver has advertised it in the SEAM-08 HELLO feature bits, or behind a
+    `required_capabilities` entry that an older kernel rejects;
+  - `schema_version` 2 is reserved for a change to an existing tag's meaning.
 
 ### 3.10 Header catalogue
 
@@ -1756,6 +1815,7 @@ offline unit work is supplementary [ARCH] (MVP §23 L1720; PDE §7 L141).
 | CT-S3-45 | Telemetry isolation: drop or congest the 30 Hz fast channel while running S3 load; S3 stays available and unstarved (MVP §16 L1173, L1193) | real-card |
 | CT-S3-46 | CP-021 physical-card integration: combined load, ownership collisions, restart/drain, stale observations, namespace-sensitive logs, TLS/SigV4 behaviour and actual RDMA coverage; NVIDIA integration TLS/SigV4 compatibility and truthful inspection coverage (CPD §4 L183; MVP §18 test 43 L1360; NVI §6 L175; CHECK §Follow-up L29) | real-card; multi-card for RDMA |
 | CT-S3-47 | INV-S3-25 for every `x-nv-stx-*` header (0.2), both halves on one signed request: with an `x-nv-stx-*` header outside `SignedHeaders`, Authorization parsing itself refuses with `S3_AUTHORITY_HEADER_UNSIGNED` (`400 InvalidRequest`) and no credential lookup happens; the same request with the header listed in `SignedHeaders` (and signed) parses and verifies. Also: every CP-021 refusal's registered code name and S3 code/HTTP status equal this document's §3.23 rows and `schemas/errors/s3.v1.toml` (read from both files, never from the code under test) | unit |
+| CT-S3-48 | (0.3) `NormalizedOperation` wire form v1 (§3.9.1; INV-S3-10, INV-S3-22, INV-S3-36, INV-S3-39; SEAM-08 INV-RPC-20; SEAM-02 INV-DM-24). Oracle: `crates/nv-stx-s3/tests/vectors/normalized-operation-v1.txt`, written by the independent `tools/fixture-ref/s3_operation_ref.py` (its own deterministic-CBOR encoder; `--check` reproduces it). **PRESERVE:** an unsigned PUT, a signed PUT with MD5, content-type, metadata and required capabilities, a whole GET, GET ranges of all three forms (one with a versioned selector and one with `null`), a non-ASCII UTF-8 key byte-exact, a virtual-hosted IPv6 presigned streaming PUT, a metadata entry with an empty value (as S3 accepts), a 1,024-byte key and 2,048 bytes of metadata all decode, and our encoder reproduces each byte for byte. **DENY:** version 2, unknown key 15, key 14 present, reserved key 9, a non-map, op 22 (`UnsupportedOperation`) and 999, arguments of another op, a PUT body length unlike `content_length`, a GET with a relay body, an all-zero request or principal ID, a zero endpoint generation, an empty, invalid-UTF-8 or 1,025-byte key, an upper-case or too-short bucket, unsorted, host-less or upper-case signed headers, a backwards range, suffix 0, unsorted metadata or more than 2,048 bytes of it, a present but empty `required_capabilities` or metadata array (one encoding per operation), TLS 1.2, `null` as versioned text, more than 16,384 bytes, every truncation; the encoder refuses the same; `Debug` shows no bucket, key, host or metadata value. **Falsification (run):** dropping the body/args pairing accepts a PUT body length unlike `content_length`; sorting unsorted signed headers instead of refusing them accepts the unsorted case; accepting any TLS version accepts TLS 1.2; accepting an empty optional array accepts both empty-array cases | unit / golden-vector |
 
 Every negative test is paired with a positive operation on the same fixture, and harness failures are
 reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1291).
@@ -1770,7 +1830,7 @@ reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1
 | SEAM-04 persistence-format (PF) | Indirect | Representation tags behind GET; none on the wire |
 | SEAM-05 object-io-protocol (IO) | Executes S3 mutations and reads | Publication profiles, multipart assembly, COPY, crash states |
 | SEAM-06 locking-fencing (LK) | Owns Object Lock and writer-lock semantics and trusted time | Lock headers, lock token, `TrustedTime` / `QualifiedNow` / `TimeUnavailable` (§3.15.4 there), retention checks; `TrustedTime` placement on nv-stx-lb (OD-S3-23, OD-LK-08) |
-| SEAM-08 lb-storage-rpc (RPC) | Carries `NormalizedOperation`, outcomes and the final-validation permit; `Dispatch` to the storage worker that performs W1 before `Accepted` (§3.2 step 6b) | Field tags of §3.9 (tag 14 not encoded; remaining budget in `Envelope.budget_ms`); permit binding fields |
+| SEAM-08 lb-storage-rpc (RPC) | Carries `NormalizedOperation`, outcomes and the final-validation permit; `Dispatch` to the storage worker that performs W1 before `Accepted` (§3.2 step 6b) | Field tags of §3.9 (tag 14 not encoded; remaining budget in `Envelope.budget_ms`); (0.3) `Dispatch.op` carries the §3.9.1 wire form, ≤ 16,384 bytes, and a new tag is sent only after the peer advertises it in HELLO; permit binding fields |
 | SEAM-09 data-transport (TR) | Moves bodies and cuObject payloads | `BodyPlan`, relay windows, descriptor validation, no silent fallback; descriptor `operation` is a SEAM-02 `OperationCode`; `TR_REQUIRES_HTTPS` / `TR_PATH_UNAVAILABLE` on the wire (§3.20) |
 | SEAM-10 native-ffi (FFI) | Indirect via CP-015 | cuObject server calls |
 | SEAM-11 cluster-topology (TOP) | Worker choice for D/M/C routing classes | Rack-local PUT preference, placement hints |
@@ -2033,3 +2093,4 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
 | 0.1 | 31 October 2026 | Citation correction (no contract change): three references to a SEAM-21 subsection 1.2 now cite SEAM-21 §1, which has no numbered subsections |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): `libcuobjserver` qualification and the §9 fsp01 description name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); the §9 DEV-1 flood note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
 | 0.2 | 2 November 2026 | WP-D0-16 P1b (lane nv-stx8, held for review; reviewer nv-stx, SEAM-20 owner). Three new S3-domain codes ruled by the SEAM-20 owner: §3.23 ordinal 33 `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` and 34 `S3_PRESIGNED_NOT_IMPLEMENTED` (`unsupported_feature`, `501 NotImplemented`: the trailer modes and presigned authentication before DEV-1, refused before any lookup, §3.6.1), and 35 `S3_AUTHORITY_HEADER_UNSIGNED` (`invalid_argument`, `400 InvalidRequest`), all non-retryable. INV-S3-25 is widened from the writer-lock token ([ARCH] unchanged) to every `x-nv-stx-*` request header [PROPOSED]: an unsigned one refuses the request at Authorization parse time with code 35, before any credential lookup (the `x-nv-stx-processing-state` row of §3.10 says so too). New CT-S3-47 (both halves, plus the code and status pins read from this section and the fragment). `schemas/errors/s3.v1.toml` is created (domain `0x07`, ordinals 1-30 and 32-35, ordinal 31 `reserved`, kinds as §3.23, retry and effect each kind's default); it carries no per-code `s3` field yet because the SEAM-20 generator refuses one until §3.20's table is registered, so this section's `s3` column stays the source (note under the §3.23 table). `crates/nv-stx-s3` `SEAM_VERSION` 0.2; CP-021's `SigV4Error` renders 33, 34 and 35 |
+| 0.3 | 3 November 2026 | D36 D5 (lane nv-stx7, routed by the XO on 3 November 2026; consumer nv-stx8's `Dispatch.op`, SEAM-08 0.5 §3.28). **§3.9.1, the `NormalizedOperation` wire form v1:** a `nvstx-dcbor-v1` map keyed by the §3.9 tags, ≤ 16,384 bytes, tag 14 never encoded, covering the S2b-2 subset: PutObject single shot and GetObject with one range. The decoder fails closed and the encoder holds the same rules. The key is byte-exact. Evidence is not authority. An unknown key is refused, so new tags are sent only behind a SEAM-08 feature bit or a required capability (§5 "new optional fields use new tags" made precise). One encoding per operation: an empty optional array is absent, never present and empty (nv-stx8's consumer review). New code `nv_stx_s3::{op, wire}`, with the edge `nv-stx-s3` → `nv-stx-dcbor` (L2 → L1). **Added:** CT-S3-48 (oracle `tools/fixture-ref/s3_operation_ref.py`), `schemas/s3/normalized-operation.v1.cddl`. No INV, OD, error code, operation ID or [ARCH] statement changed |
