@@ -56,6 +56,49 @@ pub fn forbidden_feature(name: &str) -> bool {
         || ["dev-mode", "test-doubles", "hazmat", "deterministic-rng"].contains(&name)
 }
 
+/// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test
+/// driver. They are dev-dependencies of `nv-stx-scenarios` and may never be resolved in a release graph. `aws-lc-rs`
+/// and `aws-lc-sys` (the workspace's crypto provider) are not SDK crates and never match.
+pub fn test_tier_crate(name: &str) -> bool {
+    name.starts_with("aws-sdk-")
+        || name.starts_with("aws-smithy-")
+        || [
+            "aws-sigv4",
+            "aws-runtime",
+            "aws-types",
+            "aws-credential-types",
+            "aws-config",
+        ]
+        .contains(&name)
+}
+
+/// Features of a release-graph crate that only a test-tier crate turns on (SEAM-01 0.33, §3.10, §3.14):
+/// aws-smithy-checksums enables crc-fast's default `ffi` (C ABI exports) and `panic-handler`, which the workspace pin
+/// keeps off.
+pub fn test_tier_feature(name: &str, feature: &str) -> bool {
+    name == "crc-fast" && (feature == "ffi" || feature == "panic-handler")
+}
+
+/// The INV-WS-59 findings of one resolved release graph: every test-tier crate and test-tier feature in it.
+pub fn test_tier_findings(nodes: &[Node]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes {
+        if test_tier_crate(&n.name) {
+            out.push(format!(
+                "test-tier crate {} {} is in the graph",
+                n.name, n.version
+            ));
+        }
+        for feat in n.features.iter().filter(|f| test_tier_feature(&n.name, f)) {
+            out.push(format!(
+                "{}/{feat} is resolved (only the test-tier S3 driver's aws-smithy-checksums enables it)",
+                n.name
+            ));
+        }
+    }
+    out
+}
+
 /// True when the first line of `rustc -V`/`-vV` is exactly release `channel` (`rustc 1.98.1 (…)`, not `1.98.10`).
 pub fn rustc_matches_pin(rustc_v: &str, channel: &str) -> bool {
     rustc_v
@@ -64,4 +107,60 @@ pub fn rustc_matches_pin(rustc_v: &str, channel: &str) -> bool {
         .and_then(|l| l.strip_prefix("rustc "))
         .and_then(|l| l.split_whitespace().next())
         .is_some_and(|v| v == channel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, features: &[&str]) -> Node {
+        Node {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            features: features.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    /// CT-WS-59 (SEAM-01 0.33, INV-WS-59), the predicate. DENY: every SDK crate of the driver's graph, and crc-fast
+    /// with `ffi` or `panic-handler`. PRESERVE: the workspace's crypto provider (`aws-lc-rs`, `aws-lc-sys`, whose names
+    /// also start with `aws-`), crc-fast with its pinned `std`/`alloc` features, and an unrelated `ffi` feature.
+    #[test]
+    fn ct_ws_59_test_tier_predicate() {
+        for n in [
+            "aws-sdk-s3",
+            "aws-sdk-kms",
+            "aws-smithy-http-client",
+            "aws-smithy-types",
+            "aws-smithy-runtime-api-macros",
+            "aws-sigv4",
+            "aws-runtime",
+            "aws-types",
+            "aws-credential-types",
+            "aws-config",
+        ] {
+            assert!(test_tier_crate(n), "{n}");
+            assert_eq!(test_tier_findings(&[node(n, &[])]).len(), 1, "{n}");
+        }
+        for n in [
+            "aws-lc-rs",
+            "aws-lc-sys",
+            "aws-lc-fips-sys",
+            "rustls",
+            "hyper",
+            "crc-fast",
+        ] {
+            assert!(!test_tier_crate(n), "{n}");
+        }
+        let f = test_tier_findings(&[node("crc-fast", &["std", "ffi", "panic-handler"])]);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f[0].contains("crc-fast/ffi"), "{f:?}");
+        assert!(
+            test_tier_findings(&[
+                node("crc-fast", &["std", "alloc", "digest"]),
+                node("aws-lc-rs", &["aws-lc-sys", "alloc"]),
+                node("other", &["ffi", "panic-handler"]),
+            ])
+            .is_empty()
+        );
+    }
 }

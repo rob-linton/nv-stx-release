@@ -205,6 +205,16 @@ coset       = { version = "=0.4.2", default-features = false, features = ["std"]
 # (worker side) and nv-stx-extension (broker side) (WP-M0-15 slice 2). prost and prost-derive 0.14.4 (2026-06-07,
 # Apache-2.0); bytes 1.x (MIT). Derive only: no prost-build or protoc at build time, no TLS, no crypto, no `ring`.
 prost         = { version = "=0.14.4", default-features = false, features = ["std", "derive"] }
+# The DEV-0 S3 test driver (WP-D0-03 task 4; OQ-D0-11 working default: the AWS SDK for Rust with a per-process
+# resolver; XO ruling, 3 November 2026): dev-dependencies of the test-tier nv-stx-scenarios only, never a normal
+# dependency of any package and never in a release graph (SEAM-01 0.33 INV-WS-59, `cargo xtask check-deps` and the
+# `xtask dist` graph audit). An independent client oracle: AWS's own SigV4, checksums and XML, sharing no code with
+# CP-021 or the D36 signer. Default features off: no default HTTPS client, no sigv4a, no `ring` provider, no native-tls
+# or openssl. The HTTP client is hyper 1 + rustls on aws-lc-rs (`rustls-aws-lc`); the driver's trust store is
+# `TrustStore::empty()` plus the given CA (INV-WS-53). aws-smithy-runtime-api names the `ResolveDns` trait.
+aws-sdk-s3             = { version = "=1.157.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "=1.5.2", default-features = false, features = ["rustls-aws-lc", "rt-tokio"] }
+aws-smithy-runtime-api = { version = "=1.19.2", default-features = false, features = ["client"] }
 # tool-only (xtask, never shipped; SEAM-01 §3.3 T row)
 anyhow      = "1.0.104"
 regex       = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
