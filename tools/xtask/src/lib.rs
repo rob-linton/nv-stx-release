@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.39";
+pub const SEAM_VERSION: &str = "0.40";
 
 pub mod benchmark;
 pub mod ci;
@@ -38,7 +38,7 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-seams [--od-report]         metadata, SEAM_VERSION, tags, toolchain pins, registry files (§3.8)
   seam-status                       per-seam versions and open-decision counts, generated (INV-WS-47)
   check-unsafe                      forbid/allowlist and // SAFETY: clauses (§3.10)
-  check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside native/, no direct ring,
+  check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside the shim trees and header-only interface files, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
