@@ -9,16 +9,22 @@
 //!   `reconstruct_into`) on buffers allocated once before timing, as a pooled data path would.
 //! - Logical bytes: encode and seal count input bytes, decode and open count output bytes, EC counts the k data
 //!   fragments' bytes.
-//! - Allocation is not measured (`"allocation": "not measured"` on every row, never 0) until nv-stx's allowlisted
-//!   `nv-stx-testkit::alloc_count` lands (SEAM-01 ruling, 2 Nov 2026); the caller-buffer calls are allocation-free by
+//! - Allocation is not measured (`"allocation": "not measured"` on every row, never 0) until this example adopts
+//!   nv-stx's `nv-stx-alloc-count` (#341, SEAM-01 ruling, 2 Nov 2026); the caller-buffer calls are allocation-free by
 //!   their shape (they return no owned buffer), which review and the sentinel tests check.
 //! - Harness health: every row checks its result before and after timing (round trip, or equality with the expected
 //!   bytes) and must run for at least `--min-ms`; a row that fails either is NO DATA, prints no number, and the run
 //!   exits 2. Numbers from a shared workstation or builder are indicative only; the published figures come from the
 //!   generic-host beds, labelled with their evidence class.
 //!
+//! - Line rate (operator ruling, 2 Nov 2026): every provider row also reports `line_pct`, `cores_for_95` and the
+//!   `below_95`/`below_90` flags against each `--line-gbit` rate, and prints `nv-stx-provider-cost-below-95:` when it
+//!   is under 95 % (`single-core` at `--threads 1`, `all-cores` above). The T2 definition is
+//!   `tests/benchmarks/d36-raw-s3/t2/PREREGISTRATION.md`.
+//!
 //! Usage: `cargo run --release -p nv-stx-scenarios --example provider_cost -- [--quick] [--sizes 4096,1048576]
-//! [--reps 5] [--min-ms 200] [--json FILE]`
+//! [--reps 5] [--min-ms 200] [--batch-bytes N] [--json FILE] [--rows none,null,cp011] [--seed N] [--threads N]
+//! [--pair <row> --pairs N] [--hold DIR --hold-max-s N] [--line-gbit 37.5,100]`
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -427,6 +433,8 @@ struct Opts {
     /// `--hold <dir>`: wait at `ready`/`go` before timing and at `done`/`release` after it (host-facts snapshots).
     hold: Option<std::path::PathBuf>,
     hold_max: Duration,
+    /// Network line rates in decimal Gbit/s for the line-rate view (`--line-gbit`, default 37.5 and 100).
+    line_gbit: Vec<f64>,
 }
 
 fn opts() -> Opts {
@@ -443,6 +451,7 @@ fn opts() -> Opts {
         pairs: 10,
         hold: None,
         hold_max: Duration::from_secs(120),
+        line_gbit: vec![37.5, 100.0],
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -469,6 +478,7 @@ fn opts() -> Opts {
             "--pairs" => o.pairs = v.parse::<usize>().unwrap().max(2),
             "--hold" => o.hold = Some(v.into()),
             "--hold-max-s" => o.hold_max = Duration::from_secs(v.parse().unwrap()),
+            "--line-gbit" => o.line_gbit = v.split(',').map(|s| s.parse().unwrap()).collect(),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -525,7 +535,12 @@ fn field<'a>(b: &[(&str, &'a str)], k: &str) -> Option<&'a str> {
 /// seals the first Python `cryptography` vector to its ciphertext and tag, CP-012 encodes the ISO/IEC 18004 Annex I
 /// data to its published codewords. A failure names the provider; nothing is timed after it.
 fn known_answers() -> Result<(), &'static str> {
-    let lz = blocks(CP010_VECTORS);
+    known_answers_from(CP010_VECTORS, CP011_VECTORS, EC_VECTORS)
+}
+
+/// [`known_answers`] over the given vector texts (a unit test feeds corrupted copies).
+fn known_answers_from(cp010: &str, cp011: &str, cp012: &str) -> Result<(), &'static str> {
+    let lz = blocks(cp010);
     let plain = lz
         .iter()
         .find(|b| field(b, "case") == Some("text-4k"))
@@ -546,7 +561,7 @@ fn known_answers() -> Result<(), &'static str> {
     {
         return Err("cp010");
     }
-    let v = blocks(CP011_VECTORS).into_iter().next().ok_or("cp011")?;
+    let v = blocks(cp011).into_iter().next().ok_or("cp011")?;
     let get = |k| field(&v, k).map(unhex).ok_or("cp011");
     let (k, n, aad, pt, ct, tag) = (
         get("key")?,
@@ -565,17 +580,11 @@ fn known_answers() -> Result<(), &'static str> {
     if buf != ct || p.tag[..] != tag[..] {
         return Err("cp011");
     }
-    let qr = blocks(EC_VECTORS)
+    let qr = blocks(cp012)
         .into_iter()
         .find(|b| field(b, "case") == Some("qr-1m-annex-i"))
         .ok_or("cp012")?;
-    let list = |k| -> Vec<Vec<u8>> {
-        field(&qr, k)
-            .unwrap_or("")
-            .split(',')
-            .map(unhex)
-            .collect()
-    };
+    let list = |k| -> Vec<Vec<u8>> { field(&qr, k).unwrap_or("").split(',').map(unhex).collect() };
     let (data, published) = (list("data"), list("parity"));
     let mx = matrix("qr-1m-annex-i");
     let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
@@ -697,8 +706,9 @@ type Rows = Vec<(String, Box<dyn BatchEngine + Send>)>;
 
 /// Two-sided 95 % Student t critical values for 1..=30 degrees of freedom (then 1.96).
 const T95: [f64; 30] = [
-    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120,
-    2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+    2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+    2.052, 2.048, 2.045, 2.042,
 ];
 
 /// Mean, 95 % t confidence interval and median of the per-pair relative differences.
@@ -722,6 +732,22 @@ fn policy(name: &str, size: usize, content: &str) -> String {
     )
 }
 
+/// The row against one network line rate (operator ruling, 2 Nov 2026 17:3x: "≥ 95 % of network line rate for large
+/// objects; below 90 % is a defect to chase"). `rate` is the row's logical bytes/s with `threads` threads; the line rate
+/// is decimal Gbit/s on the raw link. Returns the share of line rate in percent, the cores a linear per-core estimate
+/// needs for 95 %, and the below-95 % and below-90 % flags.
+fn line_view(rate: f64, threads: usize, gbit: f64) -> (f64, u64, bool, bool) {
+    let line = gbit * 1e9 / 8.0;
+    let pct = rate / line * 100.0;
+    let per_core = rate / threads as f64;
+    let cores = if per_core > 0.0 {
+        (0.95 * line / per_core).ceil() as u64
+    } else {
+        u64::MAX
+    };
+    (pct, cores, pct < 95.0, pct < 90.0)
+}
+
 fn main() -> std::process::ExitCode {
     let o = opts();
     let mut json = String::new();
@@ -738,7 +764,8 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     let host = std::env::consts::ARCH;
-    let wanted = |name: &str| o.rows.is_empty() || o.rows.iter().any(|p| name.starts_with(p.as_str()));
+    let wanted =
+        |name: &str| o.rows.is_empty() || o.rows.iter().any(|p| name.starts_with(p.as_str()));
     println!(
         "{:<34} {:>10} {:>14} {:>12} {:>15} {:>12}",
         "row", "size", "content", "median MB/s", "range MB/s", "ns/record"
@@ -783,7 +810,11 @@ fn main() -> std::process::ExitCode {
                     let _ = writeln!(
                         json,
                         "{{\"schema\":\"nv-stx.provider-cost.v1\",\"pair\":{p},\"order\":\"{}\",\"row\":\"{target}\",{},\"seed\":{},\"threads\":{},\"null_bytes_per_s\":{:.0},\"row_bytes_per_s\":{:.0},\"null_ns_per_record\":{:.1},\"row_ns_per_record\":{:.1},\"rel_diff\":{rel:.6},\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
-                        if first_null { "null-first" } else { "row-first" },
+                        if first_null {
+                            "null-first"
+                        } else {
+                            "row-first"
+                        },
                         policy(target, size, content),
                         o.seed,
                         o.threads,
@@ -835,7 +866,8 @@ fn main() -> std::process::ExitCode {
                 );
             }
             let names: Vec<String> = per_thread[0].iter().map(|(n, _)| n.clone()).collect();
-            let mut engines: Vec<Vec<Box<dyn BatchEngine + Send>>> = names.iter().map(|_| Vec::new()).collect();
+            let mut engines: Vec<Vec<Box<dyn BatchEngine + Send>>> =
+                names.iter().map(|_| Vec::new()).collect();
             for rows in per_thread.drain(..) {
                 for (i, (_, e)) in rows.into_iter().enumerate() {
                     engines[i].push(e);
@@ -852,16 +884,42 @@ fn main() -> std::process::ExitCode {
                             r.min / 1e6,
                             r.max / 1e6
                         );
+                        // the line-rate view for provider rows: not the baselines, key setup (no data-path bytes) or
+                        // the restore copy (harness work); `open-in-place+restore-copy` keeps its copy, so its view is
+                        // a lower bound on open's rate. One thread is the single-core view, more the all-cores view
+                        let scope = if o.threads == 1 {
+                            "single-core"
+                        } else {
+                            "all-cores"
+                        };
+                        let mut lines = Vec::new();
+                        if name.starts_with("cp0")
+                            && name != "cp011.key-setup"
+                            && name != "cp011.open-restore-copy"
+                        {
+                            for &g in &o.line_gbit {
+                                let (pct, cores, b95, b90) = line_view(r.median, o.threads, g);
+                                if b95 {
+                                    println!(
+                                        "nv-stx-provider-cost-below-95: {name} {size} {g}G {scope}"
+                                    );
+                                }
+                                lines.push(format!(
+                                    "{{\"gbit\":{g},\"scope\":\"{scope}\",\"line_pct\":{pct:.2},\"cores_for_95\":{cores},\"below_95\":{b95},\"below_90\":{b90}}}"
+                                ));
+                            }
+                        }
                         let _ = writeln!(
                             json,
-                            "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{name}\",\"size\":{size},\"content\":\"{content}\",{},\"seed\":{},\"threads\":{},\"records\":{count},\"reps\":{},\"median_bytes_per_s\":{:.0},\"min_bytes_per_s\":{:.0},\"max_bytes_per_s\":{:.0},\"ns_per_record\":{ns_per_record:.1},\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
+                            "{{\"schema\":\"nv-stx.provider-cost.v1\",\"row\":\"{name}\",\"size\":{size},\"content\":\"{content}\",{},\"seed\":{},\"threads\":{},\"records\":{count},\"reps\":{},\"median_bytes_per_s\":{:.0},\"min_bytes_per_s\":{:.0},\"max_bytes_per_s\":{:.0},\"ns_per_record\":{ns_per_record:.1},\"line\":[{}],\"allocation\":\"not measured\",\"arch\":\"{host}\"}}",
                             policy(&name, size, content),
                             o.seed,
                             o.threads,
                             o.reps,
                             r.median,
                             r.min,
-                            r.max
+                            r.max,
+                            lines.join(",")
                         );
                     }
                     None => {
@@ -918,13 +976,15 @@ fn build_rows(
             }
         }};
     }
+    // the baselines exist for both content classes, so every provider row has a `null` partner on the same policy
+    // (CP-010's compressible rows included); the copy and identity costs do not depend on the bytes
+    add!("none", NoneRow(recs.clone()));
+    add!("null", NullRow(recs.clone(), recs.clone()));
+    add!(
+        "memcpy",
+        MemcpyRow(recs.clone(), vec![vec![0; size]; count])
+    );
     if content == "incompressible" {
-        add!("none", NoneRow(recs.clone()));
-        add!("null", NullRow(recs.clone(), recs.clone()));
-        add!(
-            "memcpy",
-            MemcpyRow(recs.clone(), vec![vec![0; size]; count])
-        );
         add!("cp011.key-setup", KeySetup(count));
         add!(
             "cp011.seal-in-place",
@@ -1043,4 +1103,75 @@ fn build_rows(
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CP010_VECTORS, CP011_VECTORS, EC_VECTORS, known_answers_from, line_view, paired_ci,
+    };
+
+    /// `text` with the first hex digit of `key`'s value after `anchor` changed (0 to 1, anything else to 0).
+    fn flip(text: &str, anchor: &str, key: &str) -> String {
+        let a = text.find(anchor).unwrap();
+        let at = a + text[a..].find(key).unwrap() + key.len();
+        let new = if &text[at..=at] == "0" { "1" } else { "0" };
+        format!("{}{new}{}", &text[..at], &text[at + 1..])
+    }
+
+    /// DENY: one corrupted digit in any provider's known answer stops the gate and names that provider; PRESERVE: the
+    /// committed vectors pass.
+    #[test]
+    fn the_known_answer_gate_refuses_a_corrupted_vector_and_passes_the_committed_ones() {
+        assert_eq!(
+            known_answers_from(CP010_VECTORS, CP011_VECTORS, EC_VECTORS),
+            Ok(())
+        );
+        let lz = flip(CP010_VECTORS, "vector = block/text-4k", "reference = ");
+        assert_eq!(
+            known_answers_from(&lz, CP011_VECTORS, EC_VECTORS),
+            Err("cp010")
+        );
+        let aes = flip(CP011_VECTORS, "ciphertext = ", "ciphertext = ");
+        assert_eq!(
+            known_answers_from(CP010_VECTORS, &aes, EC_VECTORS),
+            Err("cp011")
+        );
+        let ec = flip(EC_VECTORS, "case = qr-1m-annex-i", "parity = ");
+        assert_eq!(
+            known_answers_from(CP010_VECTORS, CP011_VECTORS, &ec),
+            Err("cp012")
+        );
+    }
+
+    #[test]
+    fn line_view_matches_hand_computed_cases() {
+        // 10.5 GB/s on one core at 100 Gbit/s (12.5 GB/s): 84 %, 2 cores for 95 % (11.875 / 10.5), flagged both ways
+        let (pct, cores, b95, b90) = line_view(10.5e9, 1, 100.0);
+        assert!((pct - 84.0).abs() < 1e-9);
+        assert_eq!((cores, b95, b90), (2, true, true));
+        // 13 GB/s: 104 %, one core, no flag
+        let (pct, cores, b95, b90) = line_view(13e9, 1, 100.0);
+        assert!((pct - 104.0).abs() < 1e-9);
+        assert_eq!((cores, b95, b90), (1, false, false));
+        // 4.6 GB/s at 37.5 Gbit/s (4.6875 GB/s): 98.13 %, one core, no flag
+        let (pct, cores, b95, _) = line_view(4.6e9, 1, 37.5);
+        assert!((pct - 98.133_333).abs() < 1e-3);
+        assert_eq!((cores, b95), (1, false));
+        // 24 GB/s on 4 threads at 100 Gbit/s: 192 %, 6 GB/s per core so 2 cores for 95 %
+        let (pct, cores, b95, _) = line_view(24e9, 4, 100.0);
+        assert!((pct - 192.0).abs() < 1e-9);
+        assert_eq!((cores, b95), (2, false));
+        // between 90 and 95 %: below 95 only
+        let (_, _, b95, b90) = line_view(11.5e9, 1, 100.0);
+        assert_eq!((b95, b90), (true, false));
+    }
+
+    #[test]
+    fn paired_ci_matches_a_hand_computed_interval() {
+        // differences 1, 2, 3: mean 2, sd 1, n 3, t(2) = 4.303, half-width 4.303 / sqrt(3) = 2.4843
+        let (mean, lo, hi, median) = paired_ci(&[1.0, 2.0, 3.0]);
+        assert!((mean - 2.0).abs() < 1e-12 && (median - 2.0).abs() < 1e-12);
+        assert!((lo - (2.0 - 2.484_29)).abs() < 1e-4 && (hi - (2.0 + 2.484_29)).abs() < 1e-4);
+    }
 }

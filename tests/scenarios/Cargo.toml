@@ -21,6 +21,12 @@ nv-stx-cp-010-compression    = { path = "../../providers/cp-010-compression" }
 nv-stx-cp-011-crypto-at-rest = { path = "../../providers/cp-011-crypto-at-rest" }
 nv-stx-cp-012-ec             = { path = "../../providers/cp-012-ec" }
 
+# the provider-cost microbenchmark is test tooling (D36 T2); `test = true` runs its unit tests (the line-rate view and
+# the paired CI) under `cargo test -p nv-stx-scenarios`
+[[example]]
+name = "provider_cost"
+test = true
+
 [lints]
 workspace = true
 
