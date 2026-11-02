@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-13 / service-identity / ID |
-| Version | 0.18 (draft for M0 freeze) |
+| Version | 0.19 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-service-identity/SKILL.md` |
@@ -655,10 +655,10 @@ pub struct EvidenceBundle {
     pub key_epoch: KeyEpoch,
     pub vendor_evidence: Bytes,          // opaque, ≤ 256 KiB; parsed only inside the verifier worker
     pub vendor_cert_chain: Vec<Bytes>,   // DER, ≤ 8 certs, each ≤ 8 KiB
-    pub collection: CollectionReport,    // path, BMC identity as observed, task id, timings (RuntimeObserved)
+    pub collection: CollectionReport,    // (0.19) elapsed time, task id, source as observed (RuntimeObserved); the path is an observation
     pub observations: Vec<Claim>,        // RuntimeObserved only: loaded digests, mode, epoch, inventory hints
-    pub forwarder_sig: Bytes,            // MK signature over the bundle digest (binds the forwarding card, not a hardware claim)
-}
+    pub forwarder_sig: Bytes,            // (0.19) MK ES256, fixed r || s, over the forwarder message of the bundle digest (binds the forwarding card, not a hardware claim)
+}                                        // (0.19) wire form: "Evidence bundle wire form" below
 pub trait EvidenceSource: Send + Sync {
     fn formats(&self) -> &[EvidenceFormat];
     /// Bounded: overall deadline from the challenge; no retries beyond `max_attempts`.
@@ -674,7 +674,7 @@ pub struct AttestationProviderDescriptor {
     pub collateral: Vec<CollateralKind>,      // NvidiaCertChain | ReferenceManifest | Revocation
 }
 pub struct VerifiedClaims {
-    pub evidence_digest: [u8; 32],       // SHA-256 over the canonical bundle
+    pub evidence_digest: [u8; 32],       // SHA-256 over the canonical bundle: (0.19) the bundle digest, SHA-256 of the manifest
     pub device_identity: DeviceIdentity, // from the NVIDIA chain
     pub claims: Vec<Claim>,              // HardwareMeasured from evidence + carried RuntimeObserved, never merged
     pub signature_algorithms: Vec<SigAlgReport>, // actual hardware-signature algorithms (MVP §3 L280)
@@ -712,6 +712,43 @@ CT-ID-62). The bytes `OpenChallenge` returns (§3.17) are a SEAM-02 §3.16b `nvs
 - **The collector's duties:** compare `node_id` with its own `NodeId` before collecting, and never compare the times
   with its own wall clock (a card's clock can be far behind after a reboot; the times are the verifier's).
 
+(0.19) [PROPOSED] **Evidence bundle wire form** (`evidence::bundle`, feature-free;
+`schemas/records/id/evidence-bundle.v1.cddl`; CT-ID-63). A bundle carries up to 256 KiB of vendor evidence and eight
+8 KiB certificates, more than any `nvstx-dcbor-v1` item may hold (SEAM-02 §3.16b D1, 64 KiB). It therefore travels as
+four parts: a **manifest**, the **forwarder signature**, the **vendor evidence** and the **certificate chain**.
+`verifier.proto` `SubmitEvidence` carries them as four fields.
+- **Manifest:** a `nvstx-dcbor-v1` map of at most 8192 bytes. The keys are:
+  - 1 `version` = 1;
+  - 2 `evidence_id` bstr 16; 3 `challenge_id` bstr 16; 4 `node_id` bstr 16;
+  - 5 `format` (the codes above); 6 `format_version` 1-65535; 7 `key_epoch`;
+  - 8 `vendor_evidence` and 9 `vendor_cert_chain` (at most 8 entries) as descriptors `[length, SHA-256]`;
+  - 10 `collection`: 1 `elapsed_ms` (required; the collector's monotonic clock, never its wall clock), 2 `task_id`
+    and 3 `source` (optional, printable ASCII, 1-128 and 1-256 bytes). It is RuntimeObserved and informational, and
+    never decides anything; the collection path itself is the observation `device.collection_path`;
+  - 11 `observations`: at most 32 claims, in the decision's claim form (§3.10 key 12). Every key's registry class must
+    be `RuntimeObserved`, so an agent can never report a measured or authorized claim (INV-ID-04). A key may repeat,
+    for example several loaded digests;
+  - 21 `extensions` (a negative key is critical and refused, §5 item 2).
+- **Bundle digest:** SHA-256 of the manifest bytes. This is "the canonical evidence bundle": `VerifiedClaims.
+  evidence_digest`, the decision's key 10 and `VerifyInputs.bundle_digest`. The manifest commits to each blob, so the
+  digest identifies the blobs too.
+- **Forwarder signature (row 9):** `MK`'s ES256 signature, fixed 64-byte `r || s` (RFC 9053 §2.1), over the forwarder
+  message `"nv-stx/evidence-bundle/v1" || 0x00 || bundle digest`. The context string separates it from every other
+  `MK` signature. A signature over the bare digest, or a DER signature, is refused.
+- **Opening (the verifier worker, before any vendor parser; INV-ID-32), first failure wins:**
+  1. the size limits, before any parsing: manifest ≤ 8192 bytes, signature exactly 64 bytes, evidence ≤ 262 144
+     bytes, at most 8 certificates of 1-8192 bytes;
+  2. a strict manifest decode, with every rule above;
+  3. each blob bound to its descriptor: the same length and SHA-256, and the same certificate count.
+
+  A bundle that does not open is `ID_EVIDENCE_MALFORMED` (row 3's malformed clause) and consumes no challenge, because
+  row 2 runs later. An empty `vendor_evidence` opens: `DevelopmentNone` has none, and row 3 refuses empty evidence for
+  every other format.
+- **The encoder (the agent, `seal_bundle`) holds the same rules,** so the agent never forwards a bundle the verifier
+  refuses. A signer that fails is a refusal, never an unsigned bundle.
+- **The verifier service's duty:** it fills `VerifyInputs.bundle` and `VerifyInputs.bundle_digest` from the same
+  opened bundle, so row 9 is checked over the digest of the manifest whose fields rows 1-8 read.
+
 Verification checklist for `Bf3SpdmRedfishV1` [ARCH items cited; vendor details qualify in M0 on the dev
 card's firmware 32.50.1002 (since 1 November 2026, operator decision D26) and BMC]:
 
@@ -725,7 +762,7 @@ card's firmware 32.50.1002 (since 1 November 2026, operator decision D26) and BM
 | 6 | Redfish task/target correlation matches the requested component | `ID_EVIDENCE_TASK_MISMATCH` | [ARCH] "mismatched device/task results" (MVP §18 L1323) |
 | 7 | measurements equal the approved reference set; security version ≥ floor | `ID_REFERENCE_MISMATCH` / `ID_SECURITY_VERSION_BELOW_FLOOR` | [ARCH] (MVP §3 L266; §10 L698) |
 | 8 | `device_identity` equals the inventory association for `node` | `ID_DEVICE_ASSOCIATION_MISMATCH` | [ARCH] (MVP §3 L274) |
-| 9 | `forwarder_sig` verifies with the node's current `MK` and `key_epoch` | `ID_KEY_POSSESSION_FAILED` | [PROPOSED] |
+| 9 | `forwarder_sig` verifies with the node's current `MK` and `key_epoch`: (0.19) ES256, fixed `r || s`, over the forwarder message of the bundle digest ("Evidence bundle wire form" above) | `ID_KEY_POSSESSION_FAILED` | [PROPOSED] |
 | 10 | an HTTP 2xx from the BMC is never treated as evidence | `ID_EVIDENCE_MALFORMED` (a 2xx without a signed response fails the row 3 parse; code [PROPOSED]) | [ARCH] (CONF §5.7 L266) |
 
 [ARCH] BF3 SPDM measurements cover firmware and security configuration only and do not identify an nv-stx
@@ -879,7 +916,7 @@ the SEAM-15 KMS HELLO `admission_result` field (≤ 4096 B); claims beyond that 
 | 7 | `node_id` | bstr 16 | |
 | 8 | `key_epoch` | uint | MK epoch at admission |
 | 9 | `hardware_class` | tstr | platform-matrix row (SEAM-26) |
-| 10 | `evidence_digest` | bstr 32 | SHA-256 of the canonical evidence bundle |
+| 10 | `evidence_digest` | bstr 32 | SHA-256 of the canonical evidence bundle: (0.19) the bundle digest, SHA-256 of the manifest (§3.8 "Evidence bundle wire form") |
 | 11 | `challenge_id` | bstr 16 | |
 | 12 | `claims` | [* claim] | `{ key: tstr, class: uint, coverage: uint, value }`; raw device identifiers replaced by a keyed digest unless the audience holds raw-evidence access (MVP §16 L1095) |
 | 13 | `policy` | [bstr 16, uint] | policy ID, generation |
@@ -2347,6 +2384,7 @@ actions.
 | CT-ID-60 | (0.15) AK public area v1 and the signer binding (INV-ID-53). Oracle: `tests/vectors/tpm2-ak-public-v1.txt`, written by `tools/fixture-ref/tpm2_quote_ref.py --print-ak` from the Part 2 `TPMT_PUBLIC` layout (`--check` reproduces it). **Parser PRESERVE:** the test AK, with and without an `authPolicy`, without `userWithAuth`, and with a 31-byte x parse to the reference TPM name and SEC 1 point. **Parser DENY**, each `Malformed`: RSA type; SHA-1 `nameAlg`; each of `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `restricted`, `sign` cleared; `decrypt` set; a 31-byte policy; AES symmetric; ECDAA scheme; SHA-384 scheme hash; P-384 curve; a KDF set; an empty x; a 33-byte y; a trailing byte; truncation (every prefix); empty. **Pipeline** (CT-ID-58's world; the test AK public area builder is pinned to the reference's `v-ak`): PRESERVE a quote naming its own AK with the root `tpm-vendor` and `aws` returned as reached; DENY a quote naming another AK (row 5), a chain pairing another AK's public area with the signing key (row 5), a chain with no public area for a signer-named quote (row 5), and a chain naming no root (row 4) | unit / golden-vector |
 | CT-ID-61 | (0.16) Challenge-side PCR selection (§3.27.1 item 1; INV-ID-06). **Selection:** DENY empty, index 24 and a duplicate; PRESERVE PCRs 0-23 and ascending `indices()` from any order. **Marshal:** `marshal` equals the `TPMS_PCR_SELECTION` inside the `v-eight-pcrs` and `v-one-pcr` quotes of `tests/vectors/tpm2-quote-v1.txt` (the independent reference `tools/fixture-ref/tpm2_quote_ref.py`; the offset is walked in the test from the Part 2 `TPMS_ATTEST` layout, not by the parser), and {0, 7, 8, 23} gives the hand-derived `00 0B 03 81 01 80`. **From the reference set:** DENY a measurement outside the SHA-256 bank, index 24 or 300, and a 31-byte digest; PRESERVE exactly the set's indices. **Issue:** DENY `Tpm20QuoteV1` without a selection, and a selection on a BF3 or `DevelopmentNone` challenge (`RequestMismatch`, the ID stays free); PRESERVE each fitting pair, carried by the challenge; the request is part of the challenge's equality. **Pipeline** (CT-ID-58's world, the challenge built from the approved set): PRESERVE the honest quote; DENY at row 6 a challenge asking for {0, 4} against a quote over the approved {0, 4, 7}, a caller `requested` beside the challenge's request (equal to the quote's own selection, so a row 6 that read the caller would pass), and a BF3 challenge with no caller task (`ct_id_05_pipeline_negatives`). **Falsification:** row 6 falling back to the caller's value fails the pipeline DENY; reversed bit order in `marshal` fails both marshal tests | unit / golden-vector |
 | CT-ID-62 | (0.18) Challenge wire form (§3.8 "Challenge wire form"; INV-ID-06). Oracle: `tests/vectors/challenge-v1.txt`, written by the independent `tools/fixture-ref/challenge_ref.py` (its own deterministic-CBOR encoder, the Part 2 `TPMS_PCR_SELECTION` layout; `--check` reproduces it). **PRESERVE:** a TPM challenge over {0, 7, 8, 23}, a BF3 challenge, a development challenge and one with a non-critical extension decode to the reference fields, and our encoder reproduces each byte for byte; a challenge `MemChallengeStore` issues for a TPM node, its request built from the approved reference set, round-trips unchanged; codes round-trip and `from_tpms` inverts `marshal`. **DENY:** version 2, unknown key 12, purpose 0 and 8, format 5 (and code 0), a TPM challenge without a selection, a selection on a BF3 challenge, a SHA-1 bank, `sizeofSelect` 4, an empty selection, a 31-byte nonce, an all-zero `challenge_id`, `node_id` or `verifier` (SEAM-02 INV-DM-24), `expires <= issued`, a critical extension, 513 bytes, every truncation of a valid challenge; the encoder refuses an unfit request, `expires <= issued` and each all-zero identifier (a one-byte identifier still encodes). **Falsification:** dropping the request-fits-format check accepts the TPM challenge without a selection; accepting any hash bank accepts the SHA-1 selection | unit / golden-vector |
+| CT-ID-63 | (0.19) Evidence bundle wire form (§3.8 "Evidence bundle wire form"; INV-ID-04, INV-ID-06, INV-ID-32, INV-ID-35). Oracle: `tests/vectors/evidence-bundle-v1.txt`, written by the independent `tools/fixture-ref/evidence_bundle_ref.py` (its own deterministic-CBOR encoder, `hashlib` SHA-256, the forwarder message from this text; `--check` reproduces it). **PRESERVE:** a BF3-shaped, a TPM-shaped, a development (empty evidence, no certificates) and an extension bundle open with the reference digest and forwarder message, and our encoder reproduces each manifest byte for byte; a bundle sealed with a real `MK` opens unchanged and its signature verifies over the forwarder message; row 9 accepts that signature. **DENY:** version 2, unknown keys 12 and collection 4, a missing collection or `elapsed_ms`, format 0 and 5, `format_version` 0 and 65536, an evidence length or digest mismatch, a certificate count or digest mismatch, an empty certificate, 9 certificates, a `HardwareMeasured` or `AdministratorAuthorized` observation, a stated class unlike the registry's, an unknown claim key, 33 observations, a `task_id` that is empty, 129 bytes or has a control character, a non-ASCII `source`, a critical extension, a manifest that is not a map, every part over its limit, a 63- or 65-byte signature, a blob changed after sealing, every manifest truncation; the encoder refuses the same; row 9 refuses another `MK`, a signature over the bare digest and a DER signature. Each refusal is `ID_EVIDENCE_MALFORMED` (row 9's are `ID_KEY_POSSESSION_FAILED`). **Falsification:** skipping the evidence digest comparison accepts the digest mismatch; accepting any claim class accepts the `HardwareMeasured` observation; dropping the context from row 9 accepts the bare-digest signature | unit / golden-vector |
 
 ## 11 Related seams
 
@@ -2665,3 +2703,4 @@ A change to this seam updates, in the same change set:
 | 0.16 | 3 November 2026 | D35.2 slice 3a (lane nv-stx7, owner; reviewer nv-stx; XO order of 3 November 2026). §3.27.1 item 1: **challenge-side PCR selection.** The verifier asks for exactly the PCRs of the class's approved reference set (`evidence::PcrSelection`, SHA-256 bank, PCRs 0-23, non-empty; its `marshal` is the Part 2 `TPMS_PCR_SELECTION`). The single-use challenge carries it (§3.8 `Challenge.request`, `EvidenceRequest`), a challenge is issued only with a request that fits its format (`IssueError::RequestMismatch`), and row 6 reads the request from the challenge taken at row 2, never from the caller. `VerifyInputs.requested` is now optional and only for a challenge without a request (BF3); exactly one source must be present. **Added:** CT-ID-61 (marshal against the independent reference's vector quotes). No INV, OD, error code, ID kind or [ARCH] statement changed; INV-ID-06 gains this enforcement point. Still not done: the EK chain and credential activation (qualify in M0), the agent's TPM collector, the decision codec (slice 3b); no `HardwareClass` row admits the format |
 | 0.17 | 3 November 2026 | D35.2 slice 3b (lane nv-stx7, owner; reviewer per XO routing; XO order and OD-ID-30 ruling of 3 November 2026; stacked on 0.16). §3.10: **the admission-decision codec** (`decision::codec`, feature-free): a SEAM-02 `nvstx-dcbor-v1` COSE_Sign1, ES256, empty `external_aad`, ≤ 4096 B. The protected header loses `kid`, which the profile cannot carry; a consumer tries its current member keys (at most 16), exactly one must verify (no match and an ambiguous match both refuse) and key 16 must name that member (**OD-ID-30**, closed in draft (a)). Keys 22 `separation` and 23 `trust_root` fix the bytes §3.27.1 items 6 and 8 left open. Claim encoding with coverage codes; the decode rules (unknown keys, `kind = 3`, critical extensions, registry claim keys and classes); the verification order and the §6.1 code of each refusal. `evidence::IdCode` gains `TrustDomainMismatch`, `AudienceMismatch`, `AdmissionMissing`, `AdmissionExpired` and `AdmissionRevoked`, existing §6.1 rows. **Added:** OD-ID-30; CT-ID-03 and CT-ID-39 (decision part) now run (`tests/ct_id_03_decision.rs`, oracle `tools/fixture-ref/admission_decision_ref.py`); `schemas/records/id/admission-decision.v1.cddl`. `nv-stx-identity` gains the L2 → L1 edge to `nv-stx-dcbor` (no coset or ciborium named). No INV, error code or [ARCH] statement changed. Not here: `schemas/errors/id.v1.toml`, which §6.1 names, does not exist yet (a SEAM-20 coordination item); the trust bundle and revocation feed types (caller inputs); the signer's key custody |
 | 0.18 | 3 November 2026 | D35.2 slice 3c (lane nv-stx7, owner; XO order of 3 November 2026; nv-stx4's #451 note that the challenge wire must carry `request`). §3.8: **the challenge wire form** (`evidence::wire`, feature-free): the `nvstx-dcbor-v1` map `OpenChallenge` returns, ≤ 512 bytes, keys 1-11 and 21, with `request` as `[1, TPMS_PCR_SELECTION]` for a TPM quote; wire codes for `ChallengePurpose` (1-7) and `EvidenceFormat` (1-4), append-only with 0 never valid; `PcrSelection::from_tpms`, the inverse of `marshal`; the decode rules (fail closed, including no all-zero identifier, SEAM-02 INV-DM-24, from nv-stx4's review) and the collector's duties (its own `NodeId`, never its own clock). Unsigned, on the session `OpenChallenge` requires; row 6 reads the stored challenge, so a changed request cannot weaken anything. **Added:** CT-ID-62 (oracle `tools/fixture-ref/challenge_ref.py`), `schemas/records/id/challenge.v1.cddl`. No INV, OD, error code, ID kind or [ARCH] statement changed. Not here: `verifier.proto` / the `nvid/1` frame that carries these bytes, the `EvidenceBundle` wire form, the agent's collector |
+| 0.19 | 3 November 2026 | D35.2 slice 3d (lane nv-stx7, owner; XO order of 3 November 2026: "the next off-card D35.2 item"). §3.8: **the evidence bundle wire form** (`evidence::bundle`, feature-free): four parts, because the bundle exceeds SEAM-02's 64 KiB dcbor cap. A manifest (`nvstx-dcbor-v1`, ≤ 8192 bytes, keys 1-11 and 21) commits to the vendor evidence and the certificates by `[length, SHA-256]`; the bundle digest is SHA-256 of the manifest (now the definition of the decision's `evidence_digest`, key 10, and of `VerifiedClaims.evidence_digest`); the forwarder signature is `MK`'s ES256, fixed `r || s`, over `"nv-stx/evidence-bundle/v1" || 0x00 || digest`. Row 9 (`attest::check_forwarder`) now verifies exactly that, where it had verified an ASN.1 signature over the bare digest. Observations are RuntimeObserved claims only, in the decision's claim form; the collection report keeps elapsed time on the monotonic clock and printable-ASCII text. Opening checks the limits before any parsing, then the manifest, then binds each blob; it consumes no challenge. **Added:** CT-ID-63 (oracle `tools/fixture-ref/evidence_bundle_ref.py`), `schemas/records/id/evidence-bundle.v1.cddl` (named in the header since 0.1). No INV, OD, error code, ID kind or [ARCH] statement changed; no other seam reads the bundle bytes or the forwarder signature. Not here: `verifier.proto` / the `nvid/1` frame, the agent's collector |

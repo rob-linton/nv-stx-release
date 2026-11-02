@@ -721,6 +721,7 @@ impl<T: IdentityTypes> ChallengeStore<T> for MemChallengeStore<T> {
     }
 }
 
+pub mod bundle;
 pub mod wire;
 
 /// Size limits applied before any parsing (SEAM-13 §3.8 `EvidenceBundle`; INV-ID-32).

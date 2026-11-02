@@ -25,8 +25,8 @@
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
-    EcdsaKeyPair, KeyPair, UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+    UnparsedPublicKey,
 };
 
 use nv_stx_identity::attest::{
@@ -34,6 +34,7 @@ use nv_stx_identity::attest::{
     FormatAdmission, ParseError, SigAlg, TrustDomainKind, VerifiedEvidence, VerifyError,
     VerifyInputs, verify_evidence,
 };
+use nv_stx_identity::evidence::bundle::forwarder_message;
 use nv_stx_identity::evidence::{
     ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
     EvidenceBundle, EvidenceFormat, EvidenceRequest, IdCode, IdentityTypes, MemChallengeStore,
@@ -524,7 +525,8 @@ impl World {
     fn new() -> Self {
         let ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let other_ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-        let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        // the forwarder signature is fixed `r || s` over the SEAM-13 §3.8 forwarder message (0.19)
+        let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let mut admission = FormatAdmission::new();
         admission
             .admit(GENERIC.into(), EvidenceFormat::Tpm20QuoteV1)
@@ -617,7 +619,7 @@ impl World {
         let digest_bytes = sha256(&container);
         let forwarder_sig = self
             .mk
-            .sign(&SystemRandom::new(), &digest_bytes)
+            .sign(&SystemRandom::new(), &forwarder_message(&digest_bytes))
             .unwrap()
             .as_ref()
             .to_vec();

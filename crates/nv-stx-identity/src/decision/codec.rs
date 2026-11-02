@@ -410,7 +410,8 @@ fn claim_value(v: &ClaimValue) -> DValue {
     }
 }
 
-fn claims_value(claims: &[DecisionClaim]) -> DValue {
+/// The claim form a decision carries (key 12), shared by the evidence bundle's observations (§3.8, 0.19).
+pub(crate) fn claims_value(claims: &[DecisionClaim]) -> DValue {
     DValue::Array(
         claims
             .iter()
@@ -690,7 +691,8 @@ fn as_claim_value(v: &DValue) -> Result<ClaimValue, DecisionError> {
     }
 }
 
-fn as_claims(v: &DValue) -> Result<Vec<DecisionClaim>, DecisionError> {
+/// Decode the claim form of [`claims_value`]: every key registered, every stated class the key's registry class.
+pub(crate) fn as_claims(v: &DValue) -> Result<Vec<DecisionClaim>, DecisionError> {
     let DValue::Array(items) = v else {
         return Err(DecisionError::Malformed("claims not an array"));
     };
