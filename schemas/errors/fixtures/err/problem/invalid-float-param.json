@@ -1,0 +1,11 @@
+{
+  "type": "urn:nv-stx:problem:feature_not_installed",
+  "title": "Feature not installed",
+  "status": 501,
+  "code": "feature_not_installed",
+  "detail": "Tenant administration requires the product administration provider.",
+  "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+  "retry": {"class": "after_change"},
+  "effect": "none",
+  "params": {"ratio": 0.5}
+}

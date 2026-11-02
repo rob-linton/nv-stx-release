@@ -5,8 +5,9 @@
 //! of §3.2-§3.8 (`ErrorKind`, `ErrorCode`, `RetryClass`, `Effect`, `NvStxError`), `ReconcileRef` (§3.17) and the
 //! registry generated from `schemas/errors/` (OD-ERR-02 (a)), and the nv-stxctl exit-code mapping
 //! `map::cli` (§3.26). With the optional `serde` feature, the §3.21 problem document model `map::problem`
-//! (WP-D0-06 slice 1; re-exported by `nv-stx-mgmt-api`). Detail, retry decision, backoff, deadlines, idempotency, partial outcomes and the other
-//! surface mappings arrive with the following WP-M0-07 slices.
+//! (WP-D0-06 slice 1; re-exported by `nv-stx-mgmt-api`), with the per-kind HTTP status, the tenant-audience form
+//! and `schemas/errors/problem.v1.schema.json` (slice 2, CT-ERR-05). Detail, retry decision, backoff, deadlines,
+//! idempotency, partial outcomes and the other surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
 mod code;

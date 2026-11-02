@@ -1,0 +1,16 @@
+{
+  "type": "urn:nv-stx:problem:validation_failed",
+  "title": "Request validation failed",
+  "status": 422,
+  "code": "validation_failed",
+  "detail_code": "MGT_FIELD_INVALID",
+  "detail": "One or more configuration fields are invalid.",
+  "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+  "retry": { "class": "no" },
+  "effect": "none",
+  "field_errors": [
+    { "code": "MGT_FIELD_NOT_INTEGER", "field_id": "batch_size", "pointer": "/batch_size",
+      "schema_digest": "sha256:9f2c…", "constraint": "type integer, minimum 1, maximum 64",
+      "correction": "Use an integer between 1 and 64." }
+  ]
+}

@@ -18,7 +18,7 @@ use serde::de::Error as _;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Effect, RetryClass};
+use crate::{Effect, ErrorKind, RetryClass};
 
 /// Prefix of `type`: the member is `urn:nv-stx:problem:<code>` (SEAM-20 §3.21).
 pub const TYPE_PREFIX: &str = "urn:nv-stx:problem:";
@@ -163,6 +163,80 @@ pub enum ProblemRuleViolation {
     UnknownEffectWithoutReconcile,
     /// `effect = partial` needs the `partial` member, which waits for `PartialOutcome` (SEAM-20 §3.18).
     PartialNotModelled,
+    /// `request_id` is not the SEAM-02 `rq_` canonical text form (INV-ERR-04).
+    RequestIdInvalid,
+    /// `detail_code` names a concealed code, whose name never reaches the caller (SEAM-20 §3.9).
+    ConcealedDetailCode,
+    /// A `commit` reconcile reference is operator-only (SEAM-20 §3.21); a tenant caller needs an own-scope one.
+    OperatorOnlyReconcile,
+}
+
+/// Registered codes whose names are never rendered as `detail_code` (SEAM-20 §3.9; `schemas/errors/err.v1.toml`).
+pub const CONCEALED_CODES: [&str; 2] = ["ERR_CONCEALED_NOT_FOUND", "ERR_CONCEALED_DENIED"];
+
+/// Prefix of a SEAM-02 `RequestId` text form.
+pub const REQUEST_ID_PREFIX: &str = "rq_";
+
+/// `true` for the SEAM-02 canonical text form of a `RequestId` (SEAM-02 §3.2): `rq_` and 26 lowercase Crockford
+/// base32 characters (no `i`, `l`, `o`, `u`), the first one `0`-`7`.
+pub fn is_request_id(s: &str) -> bool {
+    let Some(body) = s.strip_prefix(REQUEST_ID_PREFIX) else {
+        return false;
+    };
+    let crockford = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'h' | b'j' | b'k' | b'm' | b'n' | b'p'..=b't' | b'v'..=b'z');
+    match body.as_bytes().split_first() {
+        Some((first, rest)) => {
+            rest.len() == 25 && matches!(first, b'0'..=b'7') && rest.iter().all(crockford)
+        }
+        None => false,
+    }
+}
+
+/// The management HTTP status of a kind (SEAM-20 §3.21 "Management HTTP status per kind"; OD-ERR-04).
+///
+/// No per-code override is applied: the §3.21 approved-override list needs a fragment `http` field, and this
+/// registry version approves none (the `errors-registry` generator refuses any). No kind maps to 429 by default.
+/// The 400 row's "413 when the body itself is too large" is a call-site choice for `limit_exceeded`, not this table.
+pub const fn http_status(kind: ErrorKind) -> u16 {
+    use ErrorKind as K;
+    match kind {
+        K::InvalidArgument | K::LimitExceeded | K::PayloadInvalid | K::ProtocolViolation => 400,
+        K::Unauthenticated => 401,
+        K::PermissionDenied | K::GateRejected => 403,
+        K::NotFound => 404,
+        K::AlreadyExists
+        | K::StateConflict
+        | K::LockConflict
+        | K::IdempotencyConflict
+        | K::RetentionProtected
+        | K::Fenced
+        | K::StaleGeneration
+        | K::QuotaExceeded
+        | K::ParentLimitExceeded
+        | K::InsufficientCapacity
+        | K::GateIndeterminate
+        | K::NotReleased
+        | K::RuntimeAbiIncompatible => 409,
+        K::RevisionConflict => 412,
+        K::Misdirected => 421,
+        K::ValidationFailed => 422,
+        K::PreconditionRequired => 428,
+        K::Internal | K::IntegrityFailure | K::OutcomeUnknown => 500,
+        K::UnsupportedFeature | K::FeatureNotInstalled => 501,
+        K::PluginMissing
+        | K::ProviderUnavailable
+        | K::DependencyUnavailable
+        | K::AuthorityUnavailable
+        | K::QuorumUnavailable
+        | K::KeyUnavailable
+        | K::FreshnessUnavailable
+        | K::DeviceLost
+        | K::NotReady
+        | K::Overloaded
+        | K::ResourceExhausted
+        | K::Cancelled => 503,
+        K::DeadlineExceeded | K::TransportFailure => 504,
+    }
 }
 
 impl ProblemRuleViolation {
@@ -176,6 +250,9 @@ impl ProblemRuleViolation {
             Self::TooManyFieldErrors => "problem has more than 64 field errors",
             Self::UnknownEffectWithoutReconcile => "effect unknown requires reconcile (INV-ERR-13)",
             Self::PartialNotModelled => "effect partial requires PartialOutcome, not modelled yet",
+            Self::RequestIdInvalid => "problem request_id is not an rq_ RequestId text form",
+            Self::ConcealedDetailCode => "a concealed code is never rendered as detail_code",
+            Self::OperatorOnlyReconcile => "a commit reconcile reference is operator-only",
         }
     }
 }
@@ -198,6 +275,18 @@ impl Problem {
         if self.field_errors.len() > MAX_FIELD_ERRORS {
             return Err(ProblemRuleViolation::TooManyFieldErrors);
         }
+        // SEAM-20 INV-ERR-04: every external error carries the request ID, in its one canonical spelling.
+        if !is_request_id(&self.request_id) {
+            return Err(ProblemRuleViolation::RequestIdInvalid);
+        }
+        // SEAM-20 INV-ERR-06: a concealed rejection never names itself.
+        if self
+            .detail_code
+            .as_deref()
+            .is_some_and(|c| CONCEALED_CODES.contains(&c))
+        {
+            return Err(ProblemRuleViolation::ConcealedDetailCode);
+        }
         match self.effect {
             // SEAM-20 INV-ERR-13: an unknown effect always carries the identity to reconcile by.
             Effect::Unknown if self.reconcile.is_none() => {
@@ -206,6 +295,29 @@ impl Problem {
             Effect::Partial => Err(ProblemRuleViolation::PartialNotModelled),
             _ => Ok(()),
         }
+    }
+
+    /// The form a tenant `ManagementCaller` (or an S3 client) may see (SEAM-20 §3.9, §3.21): `guard`, `origin` and
+    /// `vendor` are removed, and a `commit` reconcile reference is refused rather than dropped, because dropping it
+    /// would leave `effect = unknown` without its identity (INV-ERR-13); the renderer must supply an own-scope one.
+    /// Every other member is kept unchanged.
+    ///
+    /// Not covered here: `params` and `detail`. Per-param sensitivity (`Public`, `OwnScope`, `Operator`) comes from
+    /// the SEAM-20 §3.9 detail-key registry, which does not exist yet, so this function cannot filter them. They must
+    /// already be rendered for the audience before the document gets here; this is not a complete sanitiser.
+    pub fn for_tenant_caller(mut self) -> Result<Problem, ProblemRuleViolation> {
+        // SEAM-20 INV-ERR-05: operator-only members never reach a tenant audience.
+        if self
+            .reconcile
+            .as_ref()
+            .is_some_and(|r| r.kind == ProblemReconcileKind::Commit)
+        {
+            return Err(ProblemRuleViolation::OperatorOnlyReconcile);
+        }
+        self.guard = None;
+        self.origin = None;
+        self.vendor = None;
+        Ok(self)
     }
 }
 
@@ -301,6 +413,7 @@ impl<'de> Deserialize<'de> for Effect {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
 
     /// The SEAM-20 §3.21 example, copied from the seam document (the `schema_digest` ellipsis kept as written).
     const SEAM20_EXAMPLE: &str = r#"{
@@ -531,5 +644,301 @@ mod tests {
             serde_json::to_value(&p2).unwrap()["retry"],
             json!({"class": "after_change", "after_ms": 1500})
         );
+    }
+
+    // ---- CT-ERR-05: problem.v1.schema.json, per-kind status, tenant audience, request ID ------------------------
+
+    const SEAM20_DOC: &str =
+        include_str!("../../../../PLANS/architecture/seams/SEAM-20-errors-retries.md");
+    const SCHEMA: &str = include_str!("../../../../schemas/errors/problem.v1.schema.json");
+
+    /// The §3.21 "Management HTTP status per kind" table, parsed from the seam document (the oracle). A row's
+    /// back-ticked names must all be kind codes; the 429 row is recognised by its "No kind by default" text.
+    fn doc_status_table() -> BTreeMap<String, u16> {
+        let section = SEAM20_DOC
+            .split("Management HTTP status per kind")
+            .nth(1)
+            .expect("§3.21 status table present");
+        let codes: Vec<&str> = ErrorKind::ALL.iter().map(|k| k.public_code()).collect();
+        let mut map = BTreeMap::new();
+        let mut in_table = false;
+        for l in section.lines().skip(1) {
+            if !l.starts_with('|') {
+                if in_table {
+                    break;
+                }
+                continue;
+            }
+            in_table = true;
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            let (Some(status), Some(kinds)) = (cells.get(1), cells.get(2)) else {
+                continue;
+            };
+            let Ok(status) = status.parse::<u16>() else {
+                continue; // header and separator
+            };
+            if kinds.starts_with("No kind by default") {
+                assert_eq!(status, 429, "only the 429 row may name no kind");
+                continue;
+            }
+            for name in kinds.split('`').skip(1).step_by(2) {
+                assert!(
+                    codes.contains(&name),
+                    "§3.21 status {status}: `{name}` is not a kind code"
+                );
+                let prev = map.insert(name.to_owned(), status);
+                assert!(
+                    prev.is_none(),
+                    "§3.21: kind {name} appears in two status rows"
+                );
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn ct_err_05_http_status_matches_the_seam_document_table() {
+        let table = doc_status_table();
+        assert_eq!(
+            table.len(),
+            ErrorKind::ALL.len(),
+            "the §3.21 table must cover every kind"
+        );
+        for k in ErrorKind::ALL {
+            assert_eq!(
+                table.get(k.public_code()),
+                Some(&http_status(k)),
+                "{}",
+                k.public_code()
+            );
+        }
+        assert!(
+            ErrorKind::ALL.iter().all(|k| http_status(*k) != 429),
+            "no kind is 429 by default"
+        );
+    }
+
+    fn schema() -> Value {
+        serde_json::from_str(SCHEMA).unwrap()
+    }
+
+    fn strings(v: &Value) -> BTreeSet<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn names<I: IntoIterator<Item = &'static str>>(i: I) -> BTreeSet<String> {
+        i.into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn ct_err_05_schema_agrees_with_the_code_model() {
+        let s = schema();
+        let p = &s["properties"];
+        let props: BTreeSet<String> = p.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            props,
+            names(MEMBERS),
+            "schema members are exactly the §3.21 list"
+        );
+        assert_eq!(s["additionalProperties"], json!(false));
+        assert_eq!(
+            strings(&s["required"]),
+            names([
+                "type",
+                "title",
+                "status",
+                "code",
+                "detail",
+                "request_id",
+                "retry",
+                "effect"
+            ])
+        );
+        assert_eq!(
+            strings(&p["code"]["enum"]),
+            names(ErrorKind::ALL.map(|k| k.public_code()))
+        );
+        assert_eq!(
+            strings(&p["retry"]["properties"]["class"]["enum"]),
+            names(RetryClass::ALL.map(|r| r.name()))
+        );
+        assert_eq!(
+            strings(&p["effect"]["enum"]),
+            names(Effect::ALL.map(|e| e.name()))
+        );
+        let kinds = [
+            ProblemReconcileKind::Operation,
+            ProblemReconcileKind::Idempotency,
+            ProblemReconcileKind::Upload,
+            ProblemReconcileKind::Job,
+            ProblemReconcileKind::Commit,
+        ];
+        let kind_names: BTreeSet<String> = kinds
+            .iter()
+            .map(|k| {
+                serde_json::to_value(k)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            strings(&p["reconcile"]["properties"]["kind"]["enum"]),
+            kind_names
+        );
+        assert_eq!(p["title"]["maxLength"], json!(MAX_TITLE_CHARS));
+        assert_eq!(p["detail"]["maxLength"], json!(MAX_DETAIL_CHARS));
+        assert_eq!(p["field_errors"]["maxItems"], json!(MAX_FIELD_ERRORS));
+        assert_eq!(
+            strings(&p["detail_code"]["not"]["enum"]),
+            names(CONCEALED_CODES)
+        );
+        assert_eq!(s["x-nv-stx-seam"], json!("SEAM-20"));
+        assert_eq!(s["x-nv-stx-seam-version"], json!(crate::SEAM_VERSION));
+    }
+
+    /// What the code does with each golden fixture. Every fixture file must have a row here.
+    #[derive(Debug)]
+    enum Expect {
+        RoundTrip,
+        DecodeRefused,
+        CheckRefused(ProblemRuleViolation),
+        /// Read tolerantly, but the member is never re-emitted (the schema refuses the document).
+        DroppedOnEmit(&'static str),
+    }
+
+    fn expectation(name: &str) -> Expect {
+        match name {
+            "valid-seam20-validation-failed.json"
+            | "valid-seam17-feature-not-installed.json"
+            | "valid-unknown-with-reconcile.json" => Expect::RoundTrip,
+            "invalid-extra-member-hint.json" => Expect::DroppedOnEmit("hint"),
+            "invalid-float-param.json" | "invalid-retry-class.json" => Expect::DecodeRefused,
+            "invalid-unknown-without-reconcile.json" => {
+                Expect::CheckRefused(ProblemRuleViolation::UnknownEffectWithoutReconcile)
+            }
+            "invalid-request-id.json" => {
+                Expect::CheckRefused(ProblemRuleViolation::RequestIdInvalid)
+            }
+            "invalid-status-200.json" => Expect::CheckRefused(ProblemRuleViolation::StatusNotError),
+            "invalid-title-121.json" => Expect::CheckRefused(ProblemRuleViolation::TitleTooLong),
+            "invalid-concealed-detail-code.json" => {
+                Expect::CheckRefused(ProblemRuleViolation::ConcealedDetailCode)
+            }
+            other => panic!("fixture {other} has no expectation"),
+        }
+    }
+
+    #[test]
+    fn ct_err_05_golden_fixtures_through_the_code() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/errors/fixtures/err/problem");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let original: Value = serde_json::from_str(&text).unwrap();
+            let decoded = serde_json::from_str::<Problem>(&text);
+            match expectation(&name) {
+                Expect::RoundTrip => {
+                    let p = decoded.unwrap();
+                    assert_eq!(p.check(), Ok(()), "{name}");
+                    assert_eq!(serde_json::to_value(&p).unwrap(), original, "{name}");
+                }
+                Expect::DecodeRefused => assert!(decoded.is_err(), "{name} decoded"),
+                Expect::CheckRefused(v) => {
+                    let p = decoded.unwrap();
+                    assert_eq!(p.check(), Err(v), "{name}");
+                    assert!(serde_json::to_value(&p).is_err(), "{name} emitted");
+                }
+                Expect::DroppedOnEmit(member) => {
+                    let out = serde_json::to_value(decoded.unwrap()).unwrap();
+                    assert!(out.get(member).is_none(), "{name}: {member} re-emitted");
+                }
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 11, "fixture count");
+    }
+
+    fn operator_document() -> Problem {
+        let mut p: Problem = serde_json::from_str(include_str!(
+            "../../../../schemas/errors/fixtures/err/problem/valid-unknown-with-reconcile.json"
+        ))
+        .unwrap();
+        p.guard = Some("G7".into());
+        p.origin = Some("nv-stx-agent".into());
+        p.vendor = Some("0x2a".into());
+        p
+    }
+
+    #[test]
+    fn ct_err_05_tenant_form_drops_operator_members_and_keeps_the_rest() {
+        let operator = operator_document();
+        let op_json = serde_json::to_value(&operator).unwrap();
+        for k in ["guard", "origin", "vendor"] {
+            assert!(op_json.get(k).is_some(), "operator form keeps {k}");
+        }
+        // DENY: the tenant form has none of the operator-only members.
+        let tenant = operator.clone().for_tenant_caller().unwrap();
+        let t_json = serde_json::to_value(&tenant).unwrap();
+        for k in ["guard", "origin", "vendor"] {
+            assert!(t_json.get(k).is_none(), "tenant form leaked {k}");
+        }
+        // PRESERVE: every other member is unchanged, the own-scope reconcile included.
+        let mut expected = op_json.clone();
+        for k in ["guard", "origin", "vendor"] {
+            expected.as_object_mut().unwrap().remove(k);
+        }
+        assert_eq!(t_json, expected);
+        assert_eq!(
+            t_json["reconcile"],
+            json!({"kind": "operation", "id": "op_01jbx7q8m2a0n5v3k9t4c6h1pz"})
+        );
+        // DENY: a commit reference is operator-only and is refused, never silently dropped.
+        let mut commit = operator;
+        commit.reconcile = Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Commit,
+            id: "ci_x".into(),
+        });
+        assert_eq!(
+            commit.clone().for_tenant_caller(),
+            Err(ProblemRuleViolation::OperatorOnlyReconcile)
+        );
+        assert_eq!(
+            commit.check(),
+            Ok(()),
+            "the operator may still see a commit reference"
+        );
+    }
+
+    #[test]
+    fn ct_err_05_request_id_is_the_canonical_rq_form() {
+        assert!(is_request_id("rq_01jbx7q8m2a0n5v3k9t4c6h1pz"));
+        assert!(is_request_id("rq_7zzzzzzzzzzzzzzzzzzzzzzzzz"));
+        for bad in [
+            "rq_01jbx7q8m2a0n5v3k9t4c6h1p",   // 25 characters
+            "rq_01jbx7q8m2a0n5v3k9t4c6h1pzz", // 27 characters
+            "rq_01JBX7Q8M2A0N5V3K9T4C6H1PZ",  // uppercase
+            "rq_01ibx7q8m2a0n5v3k9t4c6h1pz",  // i
+            "rq_01lbx7q8m2a0n5v3k9t4c6h1pz",  // l
+            "rq_01obx7q8m2a0n5v3k9t4c6h1pz",  // o
+            "rq_01ubx7q8m2a0n5v3k9t4c6h1pz",  // u
+            "rq_81jbx7q8m2a0n5v3k9t4c6h1pz",  // first character above 7
+            "op_01jbx7q8m2a0n5v3k9t4c6h1pz",  // another kind's prefix
+            "rq_",
+            "",
+        ] {
+            assert!(!is_request_id(bad), "{bad}");
+        }
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.request_id = "rq_81jbx7q8m2a0n5v3k9t4c6h1pz".into();
+        assert_eq!(p.check(), Err(ProblemRuleViolation::RequestIdInvalid));
     }
 }

@@ -1,0 +1,12 @@
+{
+  "type": "urn:nv-stx:problem:outcome_unknown",
+  "title": "Outcome unknown",
+  "status": 500,
+  "code": "outcome_unknown",
+  "detail": "The upgrade outcome is being reconciled.",
+  "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+  "retry": {"class": "reconcile", "after_ms": 1000},
+  "effect": "unknown",
+  "reconcile": {"kind": "operation", "id": "op_01jbx7q8m2a0n5v3k9t4c6h1pz"},
+  "operation_id": "op_01jbx7q8m2a0n5v3k9t4c6h1pz"
+}

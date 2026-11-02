@@ -1,0 +1,11 @@
+{
+  "type": "urn:nv-stx:problem:not_found",
+  "title": "Not found",
+  "status": 404,
+  "code": "not_found",
+  "detail_code": "ERR_CONCEALED_NOT_FOUND",
+  "detail": "The resource does not exist.",
+  "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+  "retry": {"class": "no"},
+  "effect": "none"
+}

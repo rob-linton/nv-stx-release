@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/errors/problem.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-20",
+  "x-nv-stx-seam-version": "0.9",
+  "title": "nv-stx management problem document (application/problem+json), SEAM-20 §3.21",
+  "description": "The document as emitted by the nv-stx-agent management host, CP-023 routes, the /dev/v1 PDK namespace and the nv-stx-console API (SEAM-17 §3.8 uses it unchanged). additionalProperties is false because nothing outside §3.21 is emitted (CT-MGT-65); readers ignore unknown members (SEAM-17 §5), and a future additive member updates this file in the same change. Rules a schema cannot express are enforced by nv_stx_errors::map::problem::Problem::check: `type` ends with the `code`, and `params` integers that fit u64 or i64 with no fraction (JSON Schema 'integer' also admits 1.0). Code model: crates/nv-stx-errors/src/map/problem.rs; golden fixtures: schemas/errors/fixtures/err/problem/ (CT-ERR-05).",
+  "type": "object",
+  "required": ["type", "title", "status", "code", "detail", "request_id", "retry", "effect"],
+  "additionalProperties": false,
+  "properties": {
+    "type": { "type": "string", "pattern": "^urn:nv-stx:problem:[a-z][a-z_]*$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+    "code": {
+      "description": "ErrorKind public code (closed vocabulary, SEAM-20 §3.3; schemas/errors/kinds.v1.toml).",
+      "enum": [
+        "invalid_argument", "validation_failed", "limit_exceeded", "payload_invalid", "protocol_violation",
+        "misdirected", "unauthenticated", "permission_denied", "not_found", "already_exists", "revision_conflict",
+        "precondition_required", "state_conflict", "lock_conflict", "idempotency_conflict", "retention_protected",
+        "fenced", "stale_generation", "quota_exceeded", "parent_limit_exceeded", "insufficient_capacity",
+        "gate_rejected", "gate_indeterminate", "not_released", "unsupported_feature", "feature_not_installed",
+        "plugin_missing", "runtime_abi_incompatible", "provider_unavailable", "dependency_unavailable",
+        "authority_unavailable", "quorum_unavailable", "key_unavailable", "freshness_unavailable", "device_lost",
+        "not_ready", "overloaded", "resource_exhausted", "deadline_exceeded", "cancelled", "outcome_unknown",
+        "transport_failure", "integrity_failure", "internal"
+      ]
+    },
+    "detail_code": {
+      "description": "Registered code name; never a concealed code (SEAM-20 §3.9).",
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]*_[A-Z0-9_]+$",
+      "not": { "enum": ["ERR_CONCEALED_NOT_FOUND", "ERR_CONCEALED_DENIED"] }
+    },
+    "detail": { "type": "string", "maxLength": 512 },
+    "request_id": {
+      "description": "SEAM-02 RequestId canonical text form: rq_ and 26 lowercase Crockford base32 characters, the first 0-7.",
+      "type": "string",
+      "pattern": "^rq_[0-7][0-9a-hjkmnp-tv-z]{25}$"
+    },
+    "retry": {
+      "type": "object",
+      "required": ["class"],
+      "additionalProperties": false,
+      "properties": {
+        "class": { "enum": ["no", "after_change", "backoff", "reselect", "refresh", "reconcile", "client_restart"] },
+        "after_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "effect": { "enum": ["none", "unknown", "partial", "committed"] },
+    "reconcile": {
+      "description": "Own-scope references only for tenant audiences; commit is operator-only.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["operation", "idempotency", "upload", "job", "commit"] },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "operation_id": { "type": "string", "minLength": 1 },
+    "field_errors": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": ["code", "field_id", "pointer", "schema_digest", "constraint", "correction"],
+        "additionalProperties": false,
+        "properties": {
+          "code": { "type": "string" },
+          "field_id": { "type": "string" },
+          "pointer": { "type": "string" },
+          "schema_digest": { "type": "string" },
+          "constraint": { "type": "string" },
+          "correction": { "type": "string" }
+        }
+      }
+    },
+    "partial": {
+      "description": "PartialOutcome summary and cursor (SEAM-20 §3.18); required when effect = partial.",
+      "type": "object"
+    },
+    "params": { "type": "object", "additionalProperties": { "$ref": "#/$defs/param" } },
+    "guard": { "description": "Operator audience only.", "type": "string" },
+    "origin": { "description": "Operator audience only.", "type": "string" },
+    "vendor": { "description": "Operator audience only.", "type": "string" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "effect": { "const": "unknown" } }, "required": ["effect"] },
+      "then": { "required": ["reconcile"] }
+    },
+    {
+      "if": { "properties": { "effect": { "const": "partial" } }, "required": ["effect"] },
+      "then": { "required": ["partial"] }
+    }
+  ],
+  "$defs": {
+    "param": {
+      "description": "Exact values only: no number with a fraction and no null (SEAM-17 §3.3 Numbers).",
+      "anyOf": [
+        { "type": "string" },
+        { "type": "integer", "minimum": -9223372036854775808, "maximum": 18446744073709551615 },
+        { "type": "boolean" },
+        { "type": "array", "items": { "$ref": "#/$defs/param" } },
+        { "type": "object", "additionalProperties": { "$ref": "#/$defs/param" } }
+      ]
+    }
+  }
+}
