@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 # SEAM-03 OD-MD-25 (a): PolicyGuardKey and PolicyGuardSet are declared in nv-stx-types and re-exported by `guard`
 nv-stx-types = { workspace = true }
+# SEAM-14 §3.8 s3cred: HMAC-SHA256 for the SigV4 signing-key derivation (SEAM-01 0.18 §3.14 adds this crate to the
+# aws-lc-rs row) and zeroized buffers for the opened secret and kSigning
+aws-lc-rs    = { workspace = true }
+zeroize      = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,0 +1,137 @@
+//! `sealed_secret` AEAD (SEAM-14 0.8 §3.8; OD-AUZ-02 (a)): AES-256-GCM under a member of the SEAM-13 §3.19 ring
+//! `s3-credential-seal`, `key_id` selecting the member.
+//!
+//! **Dev-only test credentials in this slice; no production-custody claim.** The ring keys are whatever the host
+//! hands to [`RingSecretOpener`] and [`seal_secret`]. Delivery of the production ring (the SEAM-13 §3.19 HPKE envelope
+//! to `storage/q/cp-019`) and the ring states (`Active` seals and opens, `VerifyOnly` only opens, `Retired` neither)
+//! are the host's, and arrive with ring delivery. The host passes only `Active` and `VerifyOnly` members to the opener
+//! and seals only with the `Active` one.
+//!
+//! The AAD binds the record, so a sealed secret copied into another record, namespace or tenant does not open:
+//! `"nvstx-s3cred-seal-v1"` (20 bytes) ‖ tenant (16) ‖ namespace (16) ‖ credential_id (16) ‖ key_id (u32 BE) =
+//! 72 bytes.
+
+use std::collections::BTreeMap;
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::rand::SecureRandom;
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::CredentialId;
+use zeroize::Zeroizing;
+
+use super::{AuthError, SECRET_LEN, SealedSecret, SecretOpener};
+
+/// The AAD domain label.
+pub const SEAL_AAD_LABEL: &[u8; 20] = b"nvstx-s3cred-seal-v1";
+/// AAD length: label, tenant, namespace, credential and key ID.
+pub const SEAL_AAD_LEN: usize = 72;
+
+/// The AAD of one record's sealed secret.
+pub fn seal_aad(
+    scope: NamespaceScope,
+    credential_id: CredentialId,
+    key_id: u32,
+) -> [u8; SEAL_AAD_LEN] {
+    let mut aad = [0u8; SEAL_AAD_LEN];
+    let parts: [&[u8]; 5] = [
+        SEAL_AAD_LABEL,
+        scope.tenant.as_bytes(),
+        scope.namespace.as_bytes(),
+        credential_id.as_bytes(),
+        &key_id.to_be_bytes(),
+    ];
+    let mut at = 0;
+    for p in parts {
+        if let Some(dst) = aad.get_mut(at..at + p.len()) {
+            dst.copy_from_slice(p);
+        }
+        at += p.len();
+    }
+    aad
+}
+
+fn gcm_key(key: &[u8; 32]) -> Result<LessSafeKey, AuthError> {
+    // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside any locked arena.
+    UnboundKey::new(&AES_256_GCM, key)
+        .map(LessSafeKey::new)
+        .map_err(|_| AuthError::DependencyUnavailable)
+}
+
+/// Seal a 30-byte secret for one record under ring member `key_id`, with a fresh nonce from `rng` (the OS-backed
+/// `SystemRandom` in production).
+///
+/// # Errors
+/// [`AuthError::DependencyUnavailable`] if the key or the random source fails.
+pub fn seal_secret(
+    key: &[u8; 32],
+    key_id: u32,
+    scope: NamespaceScope,
+    credential_id: CredentialId,
+    secret: &[u8; SECRET_LEN],
+    rng: &dyn SecureRandom,
+) -> Result<SealedSecret, AuthError> {
+    let mut nonce = [0u8; 12];
+    rng.fill(&mut nonce)
+        .map_err(|_| AuthError::DependencyUnavailable)?;
+    let mut ct = *secret;
+    let tag = gcm_key(key)?
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(seal_aad(scope, credential_id, key_id)),
+            &mut ct,
+        )
+        .map_err(|_| AuthError::DependencyUnavailable)?;
+    let mut t = [0u8; 16];
+    t.copy_from_slice(tag.as_ref());
+    Ok(SealedSecret {
+        key_id,
+        nonce,
+        ct,
+        tag: t,
+    })
+}
+
+/// A [`SecretOpener`] over the ring members the host supplies (see the module note on ring states).
+pub struct RingSecretOpener {
+    keys: BTreeMap<u32, LessSafeKey>,
+}
+
+impl RingSecretOpener {
+    /// An opener over `(key_id, key)` members; the key bytes are dropped (and zeroized) after the schedule is built.
+    ///
+    /// # Errors
+    /// [`AuthError::DependencyUnavailable`] if a key is rejected.
+    pub fn new(
+        members: impl IntoIterator<Item = (u32, Zeroizing<[u8; 32]>)>,
+    ) -> Result<Self, AuthError> {
+        let mut keys = BTreeMap::new();
+        for (id, k) in members {
+            keys.insert(id, gcm_key(&k)?);
+        }
+        Ok(Self { keys })
+    }
+}
+
+impl SecretOpener for RingSecretOpener {
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        // SEAM-14 INV-AUZ-18: the AAD binds tenant, namespace and credential; a secret moved to another record fails.
+        let key = self
+            .keys
+            .get(&sealed.key_id)
+            .ok_or(AuthError::DependencyUnavailable)?;
+        let mut buf = Zeroizing::new(sealed.ct);
+        key.open_in_place_separate_tag(
+            Nonce::assume_unique_for_key(sealed.nonce),
+            Aad::from(seal_aad(scope, credential_id, sealed.key_id)),
+            &sealed.tag,
+            &mut buf[..],
+        )
+        .map_err(|_| AuthError::DependencyUnavailable)?;
+        Ok(buf)
+    }
+}

@@ -1,0 +1,88 @@
+//! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code; the SEAM-20 fragment
+//! `schemas/errors/auz.v1.toml` that registers them does not exist yet, so `code()` is checked against the §6 table.
+//! Variants arrive with the module that raises them; so far `s3cred` (§3.8).
+
+/// Why an authentication or authorization operation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthError {
+    /// `AUZ_CREDENTIAL_UNKNOWN`: no such access key **in this namespace**. The same answer whether the key exists in
+    /// another namespace, exists nowhere or could never exist (credential binding check 1; no existence leak).
+    CredentialUnknown,
+    /// `AUZ_CREDENTIAL_REVOKED`: the key exists in this namespace but is not active (disabled, revoked, expired or a
+    /// reserved temporary kind; binding check 3).
+    CredentialRevoked,
+    /// `AUZ_SERVICE_NOT_ASSIGNED`: the calling service may not receive this authority (binding check 5; only
+    /// nv-stx-lb receives derived signing keys, INV-AUZ-19).
+    ServiceNotAssigned,
+    /// `AUZ_TIME_UNTRUSTED`: trusted time is unavailable for an expiry decision (OD-AUZ-05).
+    TimeUntrusted,
+    /// `AUZ_DEPENDENCY_UNAVAILABLE`: a dependency failed, such as the `s3-credential-seal` ring that opens a sealed
+    /// secret (§6: new derivations fail 503).
+    DependencyUnavailable,
+    /// A caller-contract violation with no `AUZ_*` code: a SigV4 date or region outside its SEAM-07 §3.6.4 bound, or
+    /// a signing scope already past its validity. nv-stx-lb checks those bounds before it calls, so the host renders
+    /// this as a SEAM-20 invalid-argument fault.
+    InvalidInput,
+}
+
+impl AuthError {
+    /// The SEAM-14 §6 machine code, or `None` for [`AuthError::InvalidInput`].
+    pub const fn code(self) -> Option<&'static str> {
+        match self {
+            Self::CredentialUnknown => Some("AUZ_CREDENTIAL_UNKNOWN"),
+            Self::CredentialRevoked => Some("AUZ_CREDENTIAL_REVOKED"),
+            Self::ServiceNotAssigned => Some("AUZ_SERVICE_NOT_ASSIGNED"),
+            Self::TimeUntrusted => Some("AUZ_TIME_UNTRUSTED"),
+            Self::DependencyUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
+            Self::InvalidInput => None,
+        }
+    }
+
+    /// Every variant, for the §6 table test.
+    pub const ALL: [AuthError; 6] = [
+        Self::CredentialUnknown,
+        Self::CredentialRevoked,
+        Self::ServiceNotAssigned,
+        Self::TimeUntrusted,
+        Self::DependencyUnavailable,
+        Self::InvalidInput,
+    ];
+}
+
+impl core::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.code().unwrap_or("invalid input"))
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every code is a row of SEAM-14 §6 (the document, an independent source, not this file).
+    #[test]
+    fn codes_are_section_6_rows() {
+        const SEAM14: &str =
+            include_str!("../../../PLANS/architecture/seams/SEAM-14-authn-authz.md");
+        let codes: Vec<&str> = SEAM14
+            .lines()
+            .filter(|l| l.starts_with("| `AUZ_"))
+            .flat_map(|l| {
+                l.split('|')
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+            })
+            .collect();
+        for e in AuthError::ALL {
+            if let Some(c) = e.code() {
+                assert!(codes.contains(&c), "{c} is not a SEAM-14 §6 code");
+            }
+        }
+    }
+}

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.7 (draft for M0 freeze) |
+| Version | 0.8 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -689,6 +689,28 @@ pub struct DerivedSigningKey {
     pub not_after_ms: u64,   // min(credential expiry, end of scope date + 7 days + 15 min); a validity bound, not a deadline
 }
 ```
+
+[PROPOSED] (0.8) `derive` checks in this order, and the first failure wins:
+1. The caller's role is `Lb`, else `AUZ_SERVICE_NOT_ASSIGNED`. Only nv-stx-lb receives derived keys (INV-AUZ-19).
+   This check runs before any lookup, so a refused caller learns nothing about the key.
+2. The SigV4 date (`yyyymmdd`, 1970 or later, a real calendar date) and the region (SEAM-07 §3.6.4: ASCII, at most
+   32 bytes, printable, no `/`) are valid. A failure is a caller-contract violation with no `AUZ_*` code.
+3. Trusted time is available, else `AUZ_TIME_UNTRUSTED` (OD-AUZ-05). This runs before the lookup, so a time
+   outage gives the same answer for every key.
+4. The access key ID is 1-128 printable ASCII bytes, and the record is looked up under exactly the endpoint's
+   `(tenant, namespace)`, with the record's own scope re-checked. Any miss, including a malformed ID that could
+   never name a record, is `AUZ_CREDENTIAL_UNKNOWN`: one answer for "elsewhere" and "nowhere" (check 1).
+5. The record is `Active`, unexpired and `Permanent`, else `AUZ_CREDENTIAL_REVOKED`.
+6. `not_after_ms` is later than now, else a caller-contract violation.
+7. The sealed secret opens, else `AUZ_DEPENDENCY_UNAVAILABLE`.
+
+`sealed_secret` is AES-256-GCM under the `s3-credential-seal` ring member that `key_id` selects (SEAM-13 §3.19), with
+a 96-bit random nonce. The AAD binds the record, so a sealed secret copied into another record, namespace or tenant
+does not open: `"nvstx-s3cred-seal-v1"` (20 bytes) ‖ `tenant_id` (16) ‖ `namespace_id` (16) ‖ `credential_id` (16) ‖
+`key_id` (u32 big-endian) = 72 bytes. The WP-D0-17 slice 1 code (`nv_stx_auth::s3cred::seal`) seals and opens
+dev-only test credentials under ring keys the host supplies, and makes no production-custody claim. Production ring
+delivery (the SEAM-13 §3.19 HPKE envelope to `storage/q/cp-019`) and ring-state handling (`Active` seals and opens,
+`VerifyOnly` only opens) arrive with ring delivery.
 
 A proxy's or inspection gateway's authenticated workload context may supplement policy but never replaces the
 client's SigV4 verification or namespace authorization [ARCH] (NVI §5 L152). Credential binding check in the
@@ -2023,6 +2045,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-58 | Telemetry authorization: cross-namespace subscription, forged cursor and unauthorized physical-counter access rejected; revocation terminates both channels within the deadline; baseline publisher failure preserves valid fresh contributions only until control/authorization validity expires (MVP §18 L1313, L1315; MVP §16 L1151) | real-card (one card, one rack) |
 | CT-AUZ-59 | Login-attempt throttle (§3.5.1). Unit part, on a simulated monotonic clock: after 5 failures for (account A, source S) the next attempt fails `AUZ_RATE_LIMITED` with `Retry-After` equal to the remaining backoff, takes no hash permit and never reaches the verifier; the backoff doubles per further failure and caps at 900 s; 21 failures for A spread over distinct sources trigger the per-account backoff; an unknown login name gets the same body, status and timing as an existing one; the first backoff emits one `mgt.session.login_throttled` with no login name in clear. Paired permitted controls on the same fixture: account B logs in from S during A's backoff, and A logs in from S with the correct password once the backoff ends; while A's per-account backoff is active, a login of A over `agent.mgmt.local` and a recovery challenge-response login both succeed. Real-card part (DEV-0, against nv-stx-agent): repeated failed `POST /v1/auth/sessions` over management TLS return HTTP 429 with `Retry-After`, paired with a successful login of another account during the backoff and of the same account after it, and a successful local-socket login during the backoff | unit + real-card (DEV-0) |
 | CT-AUZ-60 | `ActionId` text bounds (INV-AUZ-61), run by SEAM-02 CT-DM-29 through `nv_stx_auth::action::ActionId`. **PRESERVE:** `s3:GetObject`, `mgmt:system.plugin_installations.create`, `console:devices.approve`, `nvstx:derived.create`, `dev:x` and a 128-byte identifier. **DENY:** `node:x`, `recovery:x`, an unknown plane, an empty name, a missing or second `:`, a leading, trailing or doubled `.`, a space, `*` or `-`, and 129 bytes | unit |
+| CT-AUZ-61 | `CredentialAuthority::derive` at unit level (§3.8 0.8; INV-AUZ-18, INV-AUZ-19). The oracle is the independent `tools/fixture-ref/sigv4_key_ref.py`, self-checked against the published AWS SigV4 IAM example and the S3 chunked-upload seed signature. **PRESERVE:** an `Lb` caller in the key's own namespace gets the oracle's kSigning, its binding (credential and generation, principal, namespace) and `not_after_ms` = min(expiry, end of the scope date + 7 days + 15 min). The key also comes back end to end through a sealed record. Expiry 1 ms after now and the last valid millisecond of the scope both derive. **DENY:** the same key under another namespace or tenant gives exactly the unknown-key error, and no secret is opened; a store that ignores its scope is still refused; storage, plugin-worker, agent and KMS callers are refused before any lookup; disabled, revoked, expired and temporary records are refused; untrusted time, an unopenable secret, a past scope, malformed dates and regions are refused; malformed access key IDs give the unknown-key error; a sealed secret fails under another namespace, tenant, credential, key ID, ring member or a flipped tag. Falsified by the label `s4`, by a removed record-scope check, by a removed caller check and by a removed AAD tenant. The real-card rows CT-AUZ-16 and CT-AUZ-17 stay owed | unit |
 
 ## 11 Related seams
 
@@ -2271,3 +2294,4 @@ follow the same append-only rule.
 | 0.5 | 2 November 2026 | `ActionId` gets its text bounds and a type (lane nv-stx, WP-M0-07; the AUZ gap logged on 2 November 2026: `CredentialAnswer.restriction` carried unbounded action texts). §3.9 states the bounds (five live planes, a name of 1..=120 bytes of `[A-Za-z0-9._]` without a leading, trailing or doubled `.`, 128 bytes in all). The type is `nv_stx_types::action::ActionId` (SEAM-02 0.9 §3.13c), re-exported by `nv-stx-auth::action`, because SEAM-03's metadata crate needs it without an auth edge (as OD-MD-25 (a)). §3.1 layout updated. The §3.16 `DestinationGrant` example now spells `nvstx:derived.create`. **Added:** INV-AUZ-61, CT-AUZ-60. No action ID, role, code or registry entry changed. A scan of every seam document found 84 concrete action IDs, and all of them meet the bounds. The other plane-prefixed spellings are not action IDs: selector patterns (`*`, `{list,get,…}`, `<…>`, `|`, which are `ActionSelector` or prose shorthand), `nvstx://` URIs, SEAM-02 CT-DM-29's own DENY examples, and one SEAM-24 changelog row quoting the retired hyphen form |
 | 0.6 | 2 November 2026 | Guarding absence (lane nv-stx, WP-M0-07; the XO's order; owed to nv-stx5 since the #261 ruling; shape agreed with nv-stx5 as SEAM-03 owner on 2 November 2026). SEAM-03 0.7 §3.16 answers `GuardRead::Absent` and left "how a decision binds an absent guard" to this seam. **Added: OD-AUZ-28** (open, M0 with SEAM-03), recommended default (b): no guard is ever bound absent. Non-folder kinds exist by construction, mirrors are created at the current administrative generation through a two-step fenced against pending propagation, and an absent non-folder key is a failed read. A folder create or delete bumps the nearest explicit ancestor's `guard_generation`, or `BucketPolicy`. §3.12 gains a pointer paragraph. My first recommendation, (a) an explicit `Absent` pair, is not the default: it is unbounded in key depth and would change SEAM-02 §3.13b's bytes and the capability digest. No INV, CT, type, encoding or code changes; `SEAM_VERSION` is 0.6 |
 | 0.7 | 2 November 2026 | WP-M0-19 S1 (lane nv-stx; co-deciders SEAM-22 owner nv-stx7 and SEAM-17 owner nv-stx). **OD-AUZ-27 closed in draft at (a)**, with SEAM-22 OD-KMS-15. Every part it names is already contract text: §3.20.1 `KmsAdminAssertion`, `system.kms-admin`/`node.kms-officer`, SEAM-13 §3.19.1 `authz-assertion` (INV-ID-49), and SEAM-17's `KmsAdmin` relay. The row records that the KMS signer check ships in code only with CT-ID-52 proving both halves (WP-M0-19 task 4). No other row, INV, CT, type or code changes; `SEAM_VERSION` is 0.7 |
+| 0.8 | 2 November 2026 | WP-D0-17 slice 1 (lane nv-stx7, owner; D36; HELD with SEAM-01 0.19 for nv-stx's review). §3.8 [PROPOSED] makes two additions. First, the `derive` refusal order: the caller check first (INV-AUZ-19, binding check 5), date and region bounds, trusted time (OD-AUZ-05, before the lookup, so an outage gives the same answer for every key), then a scoped lookup in which a malformed access key ID is the unknown-key answer, then state, scope window and secret open, with their §6 codes. Second, the `sealed_secret` AEAD: AES-256-GCM under the `s3-credential-seal` member `key_id` names, and a 72-byte AAD that binds the label, tenant, namespace, credential and key ID. That AAD is a new persisted byte form. The slice uses dev-only test credentials, with no production-custody claim (D36 M3); production ring delivery is deferred. §10 adds CT-AUZ-61 (unit). Code: `nv_stx_auth::s3cred` (with `seal`), `nv_stx_auth::error::AuthError` (§3.1 `src/error.rs`), `tests/ct_auz_61_credential_authority_derive.rs` and `examples/auth-cost.rs` (the D36 per-request cost). `SEAM_VERSION` is 0.8. No [ARCH] statement, INV or OD changes |

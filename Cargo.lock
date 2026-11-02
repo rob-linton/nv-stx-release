@@ -1612,7 +1612,9 @@ version = "0.1.0"
 name = "nv-stx-auth"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
