@@ -367,6 +367,41 @@ fn r9_directory_entry_lives_only_under_its_own_record_id() {
     );
 }
 
+/// The `expect: ok` key bytes of a `schemas/records/md/fixtures/family-keys/v1` fixture (laid by md.py, an independent
+/// reference for the §3.4 key layout).
+fn family_key_fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/md/fixtures/family-keys/v1")
+        .join(name);
+    let text = std::fs::read_to_string(path).unwrap();
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(|l| l.split_whitespace())
+        .map(|t| u8::from_str_radix(t, 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn ct_md_01_b4_typed_keys_match_the_family_key_fixtures() {
+    // the fixtures' tuple: tenant 0x11.., namespace 0x22.., id 0x5A.., page 3
+    let s = scope(0x11, 0x22);
+    let page = ManifestPageKey {
+        manifest: ManifestId::from_bytes([0x5A; 16]).unwrap(),
+        page: 3,
+    };
+    assert_eq!(
+        page.encode(&s).unwrap(),
+        family_key_fixture("namespace-20-ManifestPage.hex")
+    );
+    let dir = RecordDirectoryKey {
+        record: RecordId::from_bytes([0x5A; 16]).unwrap(),
+    };
+    assert_eq!(
+        dir.encode(&s).unwrap(),
+        family_key_fixture("namespace-22-RecordDirectory.hex")
+    );
+}
+
 #[test]
 fn r12_inline_pages_only_both_halves() {
     let a = scope(1, 2);
