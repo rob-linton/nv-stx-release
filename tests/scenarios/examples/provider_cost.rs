@@ -433,8 +433,11 @@ struct Opts {
     /// `--hold <dir>`: wait at `ready`/`go` before timing and at `done`/`release` after it (host-facts snapshots).
     hold: Option<std::path::PathBuf>,
     hold_max: Duration,
-    /// Network line rates in decimal Gbit/s for the line-rate view (`--line-gbit`, default 37.5 and 100).
+    /// Nominal network line rates in decimal Gbit/s (`--line-gbit`, default 37.5 and 100): the ceiling view.
     line_gbit: Vec<f64>,
+    /// Measured line rates in Gbit/s (`--line-measured-gbit`, from T0/T1's iperf3 at 32 flows on the same bed pair):
+    /// the basis the operator ruling's 95 % judgement uses. Empty when none is given.
+    line_measured_gbit: Vec<f64>,
 }
 
 fn opts() -> Opts {
@@ -452,6 +455,7 @@ fn opts() -> Opts {
         hold: None,
         hold_max: Duration::from_secs(120),
         line_gbit: vec![37.5, 100.0],
+        line_measured_gbit: Vec::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -479,6 +483,9 @@ fn opts() -> Opts {
             "--hold" => o.hold = Some(v.into()),
             "--hold-max-s" => o.hold_max = Duration::from_secs(v.parse().unwrap()),
             "--line-gbit" => o.line_gbit = v.split(',').map(|s| s.parse().unwrap()).collect(),
+            "--line-measured-gbit" => {
+                o.line_measured_gbit = v.split(',').map(|s| s.parse().unwrap()).collect();
+            }
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -736,6 +743,12 @@ fn policy(name: &str, size: usize, content: &str) -> String {
 /// objects; below 90 % is a defect to chase"). `rate` is the row's logical bytes/s with `threads` threads; the line rate
 /// is decimal Gbit/s on the raw link. Returns the share of line rate in percent, the cores a linear per-core estimate
 /// needs for 95 %, and the below-95 % and below-90 % flags.
+/// The A/A rule (nv-stx2's review of #364): `null` against `null` passes when the paired 95 % CI lies inside ±2 % and
+/// |median| ≤ 2 %. It scores precision: a tight CI that excludes 0 by a tiny real offset passes, and a wide CI fails.
+fn aa_noisy(ci_low: f64, ci_high: f64, median: f64) -> bool {
+    ci_low < -0.02 || ci_high > 0.02 || median.abs() > 0.02
+}
+
 fn line_view(rate: f64, threads: usize, gbit: f64) -> (f64, u64, bool, bool) {
     let line = gbit * 1e9 / 8.0;
     let pct = rate / line * 100.0;
@@ -833,8 +846,7 @@ fn main() -> std::process::ExitCode {
                         hi * 100.0,
                         median * 100.0
                     );
-                    // the A/A noise rule: null vs null must not differ (CI holds 0, |median| <= 2 %)
-                    let noisy = target == "null" && (lo > 0.0 || hi < 0.0 || median.abs() > 0.02);
+                    let noisy = target == "null" && aa_noisy(lo, hi, median);
                     if noisy {
                         no_data += 1;
                         println!("nv-stx-provider-cost-aa-noisy: {size} {content}");
@@ -897,15 +909,17 @@ fn main() -> std::process::ExitCode {
                             && name != "cp011.key-setup"
                             && name != "cp011.open-restore-copy"
                         {
-                            for &g in &o.line_gbit {
+                            let nominal = o.line_gbit.iter().map(|g| (*g, "nominal"));
+                            let measured = o.line_measured_gbit.iter().map(|g| (*g, "measured"));
+                            for (g, basis) in nominal.chain(measured) {
                                 let (pct, cores, b95, b90) = line_view(r.median, o.threads, g);
                                 if b95 {
                                     println!(
-                                        "nv-stx-provider-cost-below-95: {name} {size} {g}G {scope}"
+                                        "nv-stx-provider-cost-below-95: {name} {size} {g}G {scope} {basis}"
                                     );
                                 }
                                 lines.push(format!(
-                                    "{{\"gbit\":{g},\"scope\":\"{scope}\",\"line_pct\":{pct:.2},\"cores_for_95\":{cores},\"below_95\":{b95},\"below_90\":{b90}}}"
+                                    "{{\"gbit\":{g},\"basis\":\"{basis}\",\"scope\":\"{scope}\",\"line_pct\":{pct:.2},\"cores_for_95\":{cores},\"below_95\":{b95},\"below_90\":{b90}}}"
                                 ));
                             }
                         }
@@ -1108,7 +1122,8 @@ fn build_rows(
 #[cfg(test)]
 mod tests {
     use super::{
-        CP010_VECTORS, CP011_VECTORS, EC_VECTORS, known_answers_from, line_view, paired_ci,
+        CP010_VECTORS, CP011_VECTORS, EC_VECTORS, aa_noisy, known_answers_from, line_view,
+        paired_ci,
     };
 
     /// `text` with the first hex digit of `key`'s value after `anchor` changed (0 to 1, anything else to 0).
@@ -1165,6 +1180,19 @@ mod tests {
         // between 90 and 95 %: below 95 only
         let (_, _, b95, b90) = line_view(11.5e9, 1, 100.0);
         assert_eq!((b95, b90), (true, false));
+    }
+
+    /// PRESERVE: a CI inside ±2 % passes, including a tight one that excludes 0 (a tiny real offset); DENY: a CI
+    /// reaching past ±2 % on either side, or a median beyond 2 %, is noisy.
+    #[test]
+    fn the_aa_rule_scores_precision() {
+        assert!(!aa_noisy(-0.01, 0.015, 0.002));
+        assert!(!aa_noisy(0.001, 0.004, 0.0025));
+        assert!(!aa_noisy(-0.02, 0.02, 0.0));
+        assert!(aa_noisy(-0.0201, 0.01, 0.0));
+        assert!(aa_noisy(-0.01, 0.0201, 0.0));
+        assert!(aa_noisy(-0.01, 0.01, 0.021));
+        assert!(aa_noisy(-0.5, 0.4, 0.0));
     }
 
     #[test]

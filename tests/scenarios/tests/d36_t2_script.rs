@@ -58,10 +58,14 @@ waitf() { for _ in $(seq 400); do [ -e "$1" ] && return 0; sleep 0.05; done; ret
 : > "$hold/ready"; echo 'nv-stx-provider-cost-hold: ready'
 waitf "$hold/go" || exit 2
 printf 'timing %s\n' "$g" >> "$T2_STUB_LOG"
-if [ "$g" = "${T2_STUB_BUSY:-none}" ]; then
-  awk '{ if ($1 == "cpu") $2 += 1000000; print }' "$T2_PROC/stat" > "$T2_PROC/stat.n" && mv "$T2_PROC/stat.n" "$T2_PROC/stat"
+if [ "$g" = "${T2_STUB_STEAL:-none}" ]; then
+  awk '{ if ($1 == "cpu") $9 += 1000000; print }' "$T2_PROC/stat" > "$T2_PROC/stat.n" && mv "$T2_PROC/stat.n" "$T2_PROC/stat"
 fi
-[ "$rows" = cp011 ] && echo 'nv-stx-provider-cost-below-95: cp011.seal-in-place 1048576 100G single-core'
+if [ "$g" = "${T2_STUB_BUSY:-none}" ]; then
+  sleep "${T2_STUB_BUSY_SLEEP:-0}"
+  awk -v n="${T2_STUB_BUSY_TICKS:-1000000}" '{ if ($1 == "cpu") $2 += n; print }' "$T2_PROC/stat" > "$T2_PROC/stat.n" && mv "$T2_PROC/stat.n" "$T2_PROC/stat"
+fi
+[ "$rows" = cp011 ] && echo 'nv-stx-provider-cost-below-95: cp011.seal-in-place 1048576 100G single-core nominal'
 rc=0
 if [ "$pair" = null ] && [ "${T2_STUB_PC:-}" = aa-noisy ]; then echo 'nv-stx-provider-cost-aa-noisy: 4096 incompressible'; rc=2; fi
 echo '{"schema":"nv-stx.provider-cost.v1"}' > "$json"
@@ -178,6 +182,9 @@ impl Drop for Bed {
     }
 }
 
+/// The measured line rate every run passes (T0's x86_64 32-flow figure).
+const M: &str = "36.94";
+
 fn session(a: &str) -> String {
     format!("d36-t2-20261102T0100Z-e-{a}")
 }
@@ -199,24 +206,45 @@ fn front_gates_refuse_before_any_tool_runs() {
     let b = bed("gates");
     let s = session(arch());
     let bin = b.bin().to_owned();
+    let m = M.to_owned();
     let cases: Vec<Vec<String>> = vec![
-        vec!["bogus".into(), bin.clone(), s.clone()],
-        vec!["delta".into(), bin.clone(), s.clone()],
-        vec!["e".into(), bin.clone(), "d36-t2-bad".into()],
+        vec!["bogus".into(), bin.clone(), s.clone(), m.clone()],
+        vec!["delta".into(), bin.clone(), s.clone(), m.clone()],
+        vec!["e".into(), bin.clone(), "d36-t2-bad".into(), m.clone()],
         vec![
             "e".into(),
             bin.clone(),
             "d36-t0-20261102T0100Z-e-x86_64".into(),
+            m.clone(),
         ],
         vec![
             "e".into(),
             bin.clone(),
             "d36-t2-20261102T0100Z-storage-x86_64".into(),
+            m.clone(),
         ],
-        vec!["e".into(), bin.clone(), session(other_arch())],
+        vec!["e".into(), bin.clone(), session(other_arch()), m.clone()],
         vec!["e".into(), bin.clone()],
-        vec!["e".into(), bin.clone(), s.clone(), "extra".into()],
-        vec!["e".into(), "/nonexistent-t2-bindir".into(), s.clone()],
+        // the measured line rate is required, and only one or two plain decimal Gbit/s values pass
+        vec!["e".into(), bin.clone(), s.clone()],
+        vec!["e".into(), bin.clone(), s.clone(), "abc".into()],
+        vec!["e".into(), bin.clone(), s.clone(), "0.5".into()],
+        vec!["e".into(), bin.clone(), s.clone(), "-36".into()],
+        vec!["e".into(), bin.clone(), s.clone(), "36.94,".into()],
+        vec!["e".into(), bin.clone(), s.clone(), "36.94,98.7,12".into()],
+        vec![
+            "e".into(),
+            bin.clone(),
+            s.clone(),
+            m.clone(),
+            "extra".into(),
+        ],
+        vec![
+            "e".into(),
+            "/nonexistent-t2-bindir".into(),
+            s.clone(),
+            m.clone(),
+        ],
     ];
     for c in &cases {
         let args: Vec<&str> = c.iter().map(String::as_str).collect();
@@ -224,11 +252,11 @@ fn front_gates_refuse_before_any_tool_runs() {
         assert_eq!(code(&o), Some(2), "{c:?}: {}", why(&o));
     }
     // a non-numeric cap
-    let o = b.run(&["e", b.bin(), &s], &[("T2_CAP_S", "soon")]);
+    let o = b.run(&["e", b.bin(), &s, M], &[("T2_CAP_S", "soon")]);
     assert_eq!(code(&o), Some(2), "{}", why(&o));
     // a shipped file that differs from SHA256SUMS
     std::fs::write(b.bin.join("membw"), "#!/usr/bin/env bash\nexit 0\n").unwrap();
-    let o = b.run(&["e", b.bin(), &s], &[]);
+    let o = b.run(&["e", b.bin(), &s, M], &[]);
     assert_eq!(code(&o), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("SHA256SUMS"));
     assert_eq!(b.log(), "", "no tool ran on any refused front gate");
@@ -242,7 +270,7 @@ fn test_only_overrides_are_refused_on_a_bed() {
     for var in ["T2_OUTROOT", "T2_SUDO", "T2_CAP_S", "T2_PC_ARGS", "T2_PROC"] {
         let o = Command::new("bash")
             .arg(script())
-            .args(["e", b.bin(), &s])
+            .args(["e", b.bin(), &s, M])
             .env(var, "x")
             .env("T2_STUB_LOG", &b.log)
             .output()
@@ -260,7 +288,7 @@ fn test_only_overrides_are_refused_on_a_bed() {
 fn a_clean_session_runs_aa_rows_then_pairs_with_held_snapshots() {
     let b = bed("ok");
     let s = session(arch());
-    let o = b.run(&["e", b.bin(), &s], &[]);
+    let o = b.run(&["e", b.bin(), &s, M], &[]);
     assert_eq!(code(&o), Some(0), "{}", why(&o));
     let log = b.log();
     let pos = |needle: &str| {
@@ -278,6 +306,8 @@ fn a_clean_session_runs_aa_rows_then_pairs_with_held_snapshots() {
         // every process gets the session seed, the scaled batch, the line rates and a hold directory
         assert!(line.contains("--seed 202611020100"), "{line}");
         assert!(line.contains("--line-gbit 37.5,100"), "{line}");
+        assert!(line.contains("--line-measured-gbit 36.94"), "{line}");
+        assert!(line.contains("--threads "), "{line}");
         assert!(line.contains("--batch-bytes "), "{line}");
         assert!(line.contains("--hold "), "{line}");
     }
@@ -317,9 +347,25 @@ fn a_clean_session_runs_aa_rows_then_pairs_with_held_snapshots() {
         groups.len(),
         "{gt}"
     );
+    // the background limit is 0.25 core for a single-core group and 1 core for an all-cores one, in the TSV and in
+    // each group's JSON
+    for line in gt.lines().skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let want = if f[0].ends_with("-t1") { "0.25" } else { "1.0" };
+        assert_eq!(f.get(7).copied(), Some(want), "{line}");
+        let j = b.file(&s, &format!("{}.group.json", f[0]));
+        assert!(
+            j.contains(&format!("\"background_limit\":{want}")) && j.contains("\"verdict\":\"ok\""),
+            "{j}"
+        );
+    }
     assert!(
         b.file(&s, "below-95.txt")
-            .contains("cp011.seal-in-place 1048576 100G single-core")
+            .contains("cp011.seal-in-place 1048576 100G single-core nominal")
+    );
+    assert!(
+        b.file(&s, "params.tsv")
+            .contains("line_gbit_measured\t36.94")
     );
     assert!(b.file(&s, "params.tsv").contains("seed\t202611020100"));
     assert!(b.file(&s, "steps.tsv").contains("verdict\te complete"));
@@ -332,7 +378,7 @@ fn a_clean_session_runs_aa_rows_then_pairs_with_held_snapshots() {
         .unwrap();
     assert!(st.success());
     // a session directory is never reused
-    let o = b.run(&["e", b.bin(), &s], &[]);
+    let o = b.run(&["e", b.bin(), &s, M], &[]);
     assert_eq!(code(&o), Some(2));
 }
 
@@ -344,7 +390,7 @@ fn a_failed_known_answer_or_noisy_aa_ends_the_session_before_any_row() {
     ] {
         let b = bed(mode);
         let s = session(arch());
-        let o = b.run(&["e", b.bin(), &s], &[("T2_STUB_PC", mode)]);
+        let o = b.run(&["e", b.bin(), &s, M], &[("T2_STUB_PC", mode)]);
         assert_eq!(code(&o), Some(3), "{mode}: {}", why(&o));
         let log = b.log();
         assert!(log.contains("--pair null"), "{mode}: {log}");
@@ -363,7 +409,10 @@ fn a_restarted_or_loaded_group_is_excluded_and_three_exclusions_are_no_data() {
     // one restarted group: excluded, the session is partial
     let b = bed("restart");
     let s = session(arch());
-    let o = b.run(&["e", b.bin(), &s], &[("T2_STUB_RESTART", "rows-cp011-t1")]);
+    let o = b.run(
+        &["e", b.bin(), &s, M],
+        &[("T2_STUB_RESTART", "rows-cp011-t1")],
+    );
     assert_eq!(code(&o), Some(4), "{}", why(&o));
     let gt = b.file(&s, "groups.tsv");
     let row = gt
@@ -379,7 +428,7 @@ fn a_restarted_or_loaded_group_is_excluded_and_three_exclusions_are_no_data() {
     drop(b);
     // background CPU above one core over the group's window: excluded
     let b = bed("busy");
-    let o = b.run(&["e", b.bin(), &s], &[("T2_STUB_BUSY", "rows-base-t1")]);
+    let o = b.run(&["e", b.bin(), &s, M], &[("T2_STUB_BUSY", "rows-base-t1")]);
     assert_eq!(code(&o), Some(4), "{}", why(&o));
     let gt = b.file(&s, "groups.tsv");
     let row = gt
@@ -395,7 +444,7 @@ fn a_restarted_or_loaded_group_is_excluded_and_three_exclusions_are_no_data() {
     drop(b);
     // the restarted pattern on every cp012 pair group (4 per thread count): more than 2 exclusions, NO DATA
     let b = bed("many");
-    let o = b.run(&["e", b.bin(), &s], &[("T2_STUB_RESTART", "pair-cp012")]);
+    let o = b.run(&["e", b.bin(), &s, M], &[("T2_STUB_RESTART", "pair-cp012")]);
     assert_eq!(code(&o), Some(3), "{}", why(&o));
     assert!(
         b.file(&s, "steps.tsv")
@@ -403,11 +452,88 @@ fn a_restarted_or_loaded_group_is_excluded_and_three_exclusions_are_no_data() {
     );
 }
 
+/// The background limit depends on the group's scope. About half a core of background (60 ticks at USER_HZ 100 over a
+/// window of 1-1.4 s) is above the single-core limit (0.25) and below the all-cores one (1.0): DENY for `rows-base-t1`,
+/// PRESERVE for `rows-base-t<ncpu>` (on a multi-core host).
+#[test]
+fn the_background_limit_is_a_quarter_core_single_and_one_core_all_cores() {
+    let clk = Command::new("getconf").arg("CLK_TCK").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&clk.stdout).trim(),
+        "100",
+        "harness: USER_HZ"
+    );
+    let half_core = [("T2_STUB_BUSY_TICKS", "60"), ("T2_STUB_BUSY_SLEEP", "1")];
+    let b = bed("limit1");
+    let s = session(arch());
+    let mut env = vec![("T2_STUB_BUSY", "rows-base-t1")];
+    env.extend(half_core);
+    let o = b.run(&["e", b.bin(), &s, M], &env);
+    assert_eq!(code(&o), Some(4), "{}", why(&o));
+    let gt = b.file(&s, "groups.tsv");
+    let row = gt
+        .lines()
+        .find(|l| l.starts_with("rows-base-t1\t"))
+        .unwrap();
+    assert!(
+        row.contains("excluded: background") && row.contains("above 0.25"),
+        "{gt}"
+    );
+    let ncpu: usize = b
+        .file(&s, "params.tsv")
+        .lines()
+        .find_map(|l| l.strip_prefix("ncpu\t"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(b);
+    if ncpu > 1 {
+        let b = bed("limitn");
+        let g = format!("rows-base-t{ncpu}");
+        let mut env = vec![("T2_STUB_BUSY", g.as_str())];
+        env.extend(half_core);
+        let o = b.run(&["e", b.bin(), &s, M], &env);
+        assert_eq!(code(&o), Some(0), "{}", why(&o));
+        let gt = b.file(&s, "groups.tsv");
+        let row: Vec<&str> = gt
+            .lines()
+            .find(|l| l.starts_with(&format!("{g}\t")))
+            .unwrap()
+            .split('\t')
+            .collect();
+        let bg: f64 = row[6].parse().unwrap();
+        assert!(row[2] == "ok" && bg > 0.25 && bg < 1.0, "{gt}");
+    }
+}
+
+/// PRESERVE: hypervisor steal during a single-core group (0.25-core limit) is recorded but is not this host's CPU, so
+/// the group keeps its data; the DENY half (real background CPU excludes) is the busy case of the test above.
+#[test]
+fn steal_is_recorded_and_never_counted_as_background() {
+    let b = bed("steal");
+    let s = session(arch());
+    let o = b.run(&["e", b.bin(), &s, M], &[("T2_STUB_STEAL", "rows-base-t1")]);
+    assert_eq!(code(&o), Some(0), "{}", why(&o));
+    let gt = b.file(&s, "groups.tsv");
+    let row: Vec<&str> = gt
+        .lines()
+        .find(|l| l.starts_with("rows-base-t1\t"))
+        .unwrap()
+        .split('\t')
+        .collect();
+    assert_eq!(row[2], "ok", "{gt}");
+    assert_eq!((row[7], row[8]), ("0.25", "1000000"), "{gt}");
+    assert!(
+        b.file(&s, "rows-base-t1.group.json")
+            .contains("\"steal_ticks\":1000000")
+    );
+}
+
 #[test]
 fn a_cap_with_no_room_for_the_aa_is_no_data_and_runs_nothing() {
     let b = bed("cap");
     let s = session(arch());
-    let o = b.run(&["e", b.bin(), &s], &[("T2_CAP_S", "599")]);
+    let o = b.run(&["e", b.bin(), &s, M], &[("T2_CAP_S", "599")]);
     assert_eq!(code(&o), Some(3), "{}", why(&o));
     assert!(!b.log().contains("provider_cost"), "{}", b.log());
     assert!(b.file(&s, "groups.tsv").contains("not run: session cap"));
