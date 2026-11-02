@@ -31,6 +31,36 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
     c
 }
 
+/// The arguments of ci's default-feature test step: every workspace member's tests, with the features the members
+/// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it.
+pub(crate) const DEFAULT_TEST_ARGS: &[&str] = &["test", "--workspace", "--locked"];
+
+/// Which feature-package step (SEAM-01 §3.21, CT-WS-47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureStep {
+    /// `clippy` over every target (0.9).
+    Clippy,
+    /// `test` (0.26).
+    Test,
+}
+
+/// The cargo arguments of a feature-package step: every package of `pkgs` (from `Workspace::feature_packages`) with
+/// `--all-features`. Both steps take their list from here, so the lint and the tests always cover the same packages.
+pub(crate) fn feature_step_args(step: FeatureStep, pkgs: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = match step {
+        FeatureStep::Clippy => ["clippy", "--locked", "--all-targets", "--all-features"],
+        FeatureStep::Test => ["test", "--locked", "--all-features", "--no-fail-fast"],
+    }
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    for p in pkgs {
+        args.push("-p".to_owned());
+        args.push(p.clone());
+    }
+    args
+}
+
 /// Files changed against `base`, including uncommitted and untracked files.
 pub fn changed_files(root: &Path, base: &str) -> Vec<String> {
     let git = |args: &[&str]| {
@@ -77,18 +107,22 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     // CT-WS-47: feature-gated code (CP-020 `quic`, the KMS `rustcrypto-pqc` feature, ...) is compiled and linted too;
     // the workspace clippy above sees default features only
     let feature_pkgs = crate::workspace::Workspace::load(root)?.feature_packages();
-    let mut args: Vec<&str> = vec!["clippy", "--locked", "--all-targets", "--all-features"];
-    for p in &feature_pkgs {
-        args.extend(["-p", p.as_str()]);
-    }
+    let clippy_args = feature_step_args(FeatureStep::Clippy, &feature_pkgs);
+    let clippy_args: Vec<&str> = clippy_args.iter().map(String::as_str).collect();
     step(
         "clippy (feature packages, all features)",
         feature_pkgs.is_empty()
-            || run_status(cargo(root, &args, j).args(["--", "-D", "warnings"]))?,
+            || run_status(cargo(root, &clippy_args, j).args(["--", "-D", "warnings"]))?,
     );
+    step("test", run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))?);
+    // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
+    // features some member enables, so a test behind a feature nobody enables (`nv-stx-identity`'s `verify-tpm`) never
+    // ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
+    let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
+    let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
     step(
-        "test",
-        run_status(&mut cargo(root, &["test", "--workspace", "--locked"], j))?,
+        "test (feature packages, all features)",
+        feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?,
     );
     step("check-layers", crate::layers::run(root)?);
     step("check-seams", crate::seams::run(root, false)?);
@@ -200,4 +234,50 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         failed.len()
     );
     Ok(failed.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkgs() -> Vec<String> {
+        vec!["nv-stx-identity".to_owned(), "nv-stx-types".to_owned()]
+    }
+
+    fn selected(args: &[String]) -> Vec<&str> {
+        args.windows(2)
+            .filter(|w| w[0] == "-p")
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    /// CT-WS-47 (SEAM-01 0.26): ci tests the feature packages with `--all-features`, over exactly the packages it
+    /// lints, from the one list.
+    #[test]
+    fn ct_ws_47_ci_tests_the_feature_packages_it_lints() {
+        let lint = feature_step_args(FeatureStep::Clippy, &pkgs());
+        let test = feature_step_args(FeatureStep::Test, &pkgs());
+        assert_eq!(test.first().map(String::as_str), Some("test"));
+        assert_eq!(lint.first().map(String::as_str), Some("clippy"));
+        for a in [&lint, &test] {
+            assert!(a.iter().any(|x| x == "--all-features"), "{a:?}");
+            assert!(a.iter().any(|x| x == "--locked"), "{a:?}");
+        }
+        assert_eq!(selected(&test), ["nv-stx-identity", "nv-stx-types"]);
+        assert_eq!(
+            selected(&test),
+            selected(&lint),
+            "the lint and the tests cover the same packages"
+        );
+        // `--all-targets` is the lint's; `cargo test` already builds the test targets it runs.
+        assert!(!test.iter().any(|x| x == "--all-targets"));
+        // An empty list selects nothing (the step itself is skipped as passing, as the lint step is).
+        assert!(selected(&feature_step_args(FeatureStep::Test, &[])).is_empty());
+    }
+
+    /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step is unchanged.
+    #[test]
+    fn ct_ws_47_default_test_step_is_unchanged() {
+        assert_eq!(DEFAULT_TEST_ARGS, ["test", "--workspace", "--locked"]);
+    }
 }
