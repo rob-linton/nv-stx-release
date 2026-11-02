@@ -1,0 +1,70 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 0.13
+//
+// SEAM-03 §3.6.3 / §3.6.11 (0.13): the RecordDirectory `0x22` value body v1 (`schema_id` 0x0307, `schema_version` 1).
+// One entry per record a published manifest references, written in the publication transaction at SEAM-05 E9 from the
+// record's SEAM-04 DurabilityReceipt. Decode rules R1-R4 and R9-R11 (§3.6.11); every refusal is MD_VALUE_MALFORMED.
+// Ownership is in the §3.5 value header, never in the body (INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// SEAM-02 §3.11 representation tag: `code` non-zero, high byte = the field's family (R10).
+message ReprTag {
+  uint32 code = 1;     // u16
+  uint32 version = 2;  // u16
+}
+
+// SEAM-02 §3.11 RecordRepresentation plus the SEAM-04 §3.8 header codes MD carries but never interprets.
+message RecordRepresentation {
+  ReprTag compression = 1;               // family 0x01
+  ReprTag encryption = 2;                // family 0x02
+  ReprTag chunking = 3;                  // family 0x03
+  uint32 representation_version = 4;     // SEAM-04, 1..=65535
+  uint32 checksum_code = 5;              // SEAM-04, 1..=65535
+}
+
+enum ProtectionState {
+  PROTECTION_STATE_UNSPECIFIED = 0;
+  STAGED = 1;
+  PROTECTED = 2;
+  UNDER_PROTECTED = 3;
+  RETIRING = 4;
+  RETIRED = 5;
+}
+
+// One physical copy. v1 has kind-1 (segment copy) locators only (R11).
+message Placement {
+  bytes node_id = 1;                 // NodeId, 16 bytes, non-zero
+  bytes pool_id = 2;                 // PoolId, 16 bytes, non-zero
+  bytes locator = 3;                 // SEAM-04 §3.14 RecordLocatorV1, exactly 80 bytes; only CP-014 interprets it
+  uint64 placement_generation = 4;
+  uint64 allocation_generation = 5;  // >= 1, from the DurabilityReceipt
+  uint32 flush_profile = 6;          // SEAM-04 §3.15 code, 1..=65535
+  uint32 qualification = 7;          // SEAM-04 §3.5 code, 1..=65535
+  uint64 writer_epoch = 8;           // >= 1
+}
+
+// Reserved for EC (M2): must be absent in v1 (R11).
+message StripeRef {
+  bytes stripe_id = 1;      // EcGroupId
+  uint32 member_index = 2;  // u8
+}
+
+message RecordDirectoryEntry {
+  bytes record_id = 1;                         // RecordId; equals the key's record_id (R9)
+  bytes security_domain = 2;                   // SecurityDomainId
+  RecordRepresentation representation = 3;     // required
+  uint64 logical_length = 4;
+  uint64 stored_length = 5;                    // >= 1
+  repeated Placement placements = 6;           // 1..=8
+  ProtectionState protection_state = 7;        // required (R2)
+  uint64 live_generation = 8;                  // >= 1
+  optional uint64 retiring_since_ts = 9;       // present exactly for RETIRING / RETIRED
+  uint32 pin_count_hint = 10;
+  bytes key_ref = 11;                          // absent or exactly 96 bytes (SEAM-15 KeyRef v1)
+  bytes fingerprint = 12;                      // absent or 1..=64 bytes
+  StripeRef stripe = 13;                       // absent in v1
+  uint64 protection_receipt_generation = 14;
+  uint32 payload_crc32c = 15;
+}

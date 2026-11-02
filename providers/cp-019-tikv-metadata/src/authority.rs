@@ -46,7 +46,9 @@ use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
 };
-use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+use nv_stx_metadata::value::{
+    FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
+};
 use nv_stx_types::id::{CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
@@ -240,8 +242,20 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Decodes the stored `bytes` of `key` as an `R`, with every §3.5 check before a field is used.
-fn decode<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versioned<R>, MdError> {
+/// §3.6.11 R9 (0.13): a body that names its own key (`Record::self_key`) is stored only under that key.
+fn check_self_key<R: Record>(scope: &MetadataScope, record: &R, key: &[u8]) -> Result<(), MdError> {
+    match record.self_key()? {
+        Some(k) if k.encode(scope)? != key => Err(malformed()),
+        _ => Ok(()),
+    }
+}
+
+/// Decodes the stored `bytes` of `key` as an `R` under `scope`, with every §3.5 check before a field is used.
+fn decode<R: Record>(
+    scope: &MetadataScope,
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<Versioned<R>, MdError> {
     // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
     // under (MD_OWNERSHIP_MISMATCH), before any field is used
     let (kh, _) = validate_key(key)?;
@@ -249,8 +263,14 @@ fn decode<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versioned<R>, MdError> 
     if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
         return Err(malformed());
     }
+    if v.header.flags & FLAG_EXTERNAL_BODY != 0 {
+        // §3.6.11 R12 (0.13): the §3.7a subset stores inline pages only; an external_page body is a locator, never
+        // read as page bytes
+        return Err(unsupported());
+    }
     check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
+    check_self_key(scope, &record, key)?;
     Ok(Versioned {
         record,
         revision: v.header.record_revision,
@@ -331,7 +351,7 @@ impl MetadataAuthority for TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?
             .ok_or_else(not_found)?;
-        let head = decode::<ObjectHead>(&head_key, &head_bytes)?.record;
+        let head = decode::<ObjectHead>(scope, &head_key, &head_bytes)?.record;
         let generation = match &sel.version {
             PublicVersionSelector::Current => head.current.clone(),
             PublicVersionSelector::Null => head.null_version.clone(),
@@ -350,7 +370,7 @@ impl MetadataAuthority for TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?
             .ok_or_else(not_found)?;
-        let v = decode::<ObjectVersion>(&version_key, &version_bytes)?.record;
+        let v = decode::<ObjectVersion>(scope, &version_key, &version_bytes)?.record;
         let kind = match EntryKind::try_from(v.kind) {
             Ok(EntryKind::Object) => VersionKind::Object,
             Ok(EntryKind::DeleteMarker) => VersionKind::DeleteMarker,
@@ -393,7 +413,8 @@ impl TikvTxn<'_> {
             self.txn.get(key.clone()).await
         }
         .map_err(|e| map_client_error(&e, None))?;
-        got.map(|bytes| decode::<R>(&key, &bytes)).transpose()
+        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+            .transpose()
     }
 
     fn queue<R: Record>(
@@ -405,6 +426,8 @@ impl TikvTxn<'_> {
         let key = k.encode(&self.scope)?;
         let (op, size) = match v {
             Some(v) => {
+                // §3.6.11 R9 (0.13): a writer never stores a body under a key other than the one it names
+                check_self_key(&self.scope, v, &key)?;
                 let mut body = Vec::new();
                 v.encode_body(&mut body)?;
                 let size = key.len().saturating_add(body.len());

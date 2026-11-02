@@ -105,11 +105,19 @@ def body_schemas(fams):
         if len(c) > 5 and re.fullmatch(r"`0x[0-9A-Fa-f]{2}`", c[1]) and re.fullmatch(r"`0x[0-9A-Fa-f]{4}`", c[3]):
             tag, sid, ver, msg = int(c[1].strip("`"), 16), int(c[3].strip("`"), 16), int(c[4]), c[5].strip("`")
             assert tag in tags, f"§3.6.11 body for unregistered family 0x{tag:02X}"
-            assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+            # §3.5: an MD body's high byte is 0x03; the two verbatim SEAM-04 bodies (ManifestPage 0x20,
+            # StripeDescriptor 0x25) carry SEAM-04's 0x04 (0.13), and nothing else may
+            if sid >> 8 == 0x04:
+                assert tag in (0x20, 0x25), f"schema_id 0x{sid:04X}: 0x04xx only for the verbatim SEAM-04 bodies"
+                src = "SEAM-04-persistence-format.md §3.13"
+            else:
+                assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+                m = re.search(r"`([a-z0-9-]+\.v1\.proto)`", c[2])
+                src = m.group(1) if m else "publication.v1.proto"
             assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
             assert 1 <= ver <= 0xFFFF, f"schema_version {ver} out of range"
             seen.add(sid)
-            out.setdefault(tag, []).append((sid, ver, msg))
+            out.setdefault(tag, []).append((sid, ver, msg, src))
     assert out, "§3.6.11 lists no body schema"
     return out
 
@@ -121,8 +129,8 @@ def q(xs):
 def render_schemas(entries):
     if not entries:
         return "[]"
-    return "[" + ", ".join(f'{{ id = 0x{sid:04X}, version = {ver}, file = "publication.v1.proto", message = "{msg}" }}'
-                           for sid, ver, msg in entries) + "]"
+    return "[" + ", ".join(f'{{ id = 0x{sid:04X}, version = {ver}, file = "{src}", message = "{msg}" }}'
+                           for sid, ver, msg, src in entries) + "]"
 
 
 def render_toml(fams):

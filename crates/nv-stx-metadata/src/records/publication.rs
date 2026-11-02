@@ -29,12 +29,12 @@ pub const MAX_MARKER_KEY_LEN: usize = 4096;
 /// `pipeline_digest_alg` 0x01: SHA-256 (§3.4.2 `digest`).
 pub const DIGEST_ALG_SHA256: u32 = 0x01;
 
-fn bad(why: &'static str) -> MdCodecError {
+pub(crate) fn bad(why: &'static str) -> MdCodecError {
     MdCodecError::ValueMalformed(why)
 }
 
 /// R1: exactly 16 bytes, not all zero.
-fn id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
+pub(crate) fn id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
     if b.len() == 16 && b.iter().any(|x| *x != 0) {
         Ok(())
     } else {
@@ -43,11 +43,11 @@ fn id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
 }
 
 /// R1: absent (empty), or a valid id.
-fn opt_id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
+pub(crate) fn opt_id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
     if b.is_empty() { Ok(()) } else { id(b, what) }
 }
 
-fn at_most(b: &[u8], max: usize, what: &'static str) -> Result<(), MdCodecError> {
+pub(crate) fn at_most(b: &[u8], max: usize, what: &'static str) -> Result<(), MdCodecError> {
     if b.len() <= max {
         Ok(())
     } else {
@@ -55,7 +55,7 @@ fn at_most(b: &[u8], max: usize, what: &'static str) -> Result<(), MdCodecError>
     }
 }
 
-fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(), MdCodecError> {
+pub(crate) fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(), MdCodecError> {
     if (lo..=hi).contains(&v) {
         Ok(())
     } else {
@@ -64,7 +64,10 @@ fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(), MdCodecE
 }
 
 /// R2: a required enum is a listed, non-zero code.
-fn required_enum<E: TryFrom<i32>>(v: i32, what: &'static str) -> Result<E, MdCodecError> {
+pub(crate) fn required_enum<E: TryFrom<i32>>(
+    v: i32,
+    what: &'static str,
+) -> Result<E, MdCodecError> {
     if v == 0 {
         return Err(bad(what));
     }

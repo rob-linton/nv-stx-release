@@ -1,0 +1,313 @@
+//! CT-MD-04 body half, SEAM-03 0.13 §3.6.11: RecordDirectory `0x22` (`0x0307`) and the inline ManifestPage `0x20`
+//! (`0x0401`).
+//!
+//! - **Golden.** `schemas/records/md/fixtures/record-bodies/v1/cases.hex` is laid by
+//!   `tools/fixture-ref/md_record_bodies.py`, which writes the protobuf wire format itself.
+//!   - Every `ok` case decodes to the value built here (independently of the reference) and re-encodes byte for byte.
+//!   - Every negative is `MD_VALUE_MALFORMED` (R1-R4, R9-R11), and `encode_body` refuses the same values.
+//! - **ManifestPage:** the SEAM-04 page fixtures go in and out verbatim. Empty, 32 KiB + 1 and an unknown
+//!   `schema_version` are refused (R12).
+//! - **Registry:** `key-layout.v1.toml` lists exactly these two schemas for `0x20` and `0x22`, with the `Record`
+//!   constants.
+//! - **Non-vacuity:** the case counts are asserted.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use nv_stx_errors::md;
+use nv_stx_metadata::authority::{
+    FAMILY_RECORD_DIRECTORY, ManifestPageKey, Record, RecordDirectoryKey,
+};
+use nv_stx_metadata::records::publication::{Body, decode_body, encode_body};
+use nv_stx_metadata::records::record_directory::{
+    MANIFEST_PAGE_SCHEMA_ID, MAX_MANIFEST_PAGE_BYTES, ManifestPageBody, Placement, ProtectionState,
+    RecordDirectoryEntry, RecordRepresentation, ReprTag,
+};
+use nv_stx_metadata::value::FAMILY_MANIFEST_PAGE;
+use std::path::PathBuf;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+struct Case {
+    name: String,
+    ok: bool,
+    bytes: Vec<u8>,
+}
+
+fn cases() -> Vec<Case> {
+    let text = std::fs::read_to_string(
+        root().join("schemas/records/md/fixtures/record-bodies/v1/cases.hex"),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    for block in text.split("\n\n").filter(|b| b.contains("# name: ")) {
+        let (mut name, mut expect, mut hex) = (None, None, String::new());
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("# name: ") {
+                name = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("# expect: ") {
+                expect = Some(v.to_string());
+            } else if !line.starts_with('#') && line != "-" {
+                hex.push_str(line.trim());
+            }
+        }
+        let expect = expect.unwrap();
+        assert!(expect == "ok" || expect == "MD_VALUE_MALFORMED", "{expect}");
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        out.push(Case {
+            name: name.unwrap(),
+            ok: expect == "ok",
+            bytes,
+        });
+    }
+    out
+}
+
+fn tag(code: u32) -> Option<ReprTag> {
+    Some(ReprTag { code, version: 1 })
+}
+
+fn placement(node: u8, flush: u32, qual: u32) -> Placement {
+    Placement {
+        node_id: vec![node; 16],
+        pool_id: vec![0x50; 16],
+        locator: (0u8..80).collect(),
+        placement_generation: 3,
+        allocation_generation: 7,
+        flush_profile: flush,
+        qualification: qual,
+        writer_epoch: 2,
+    }
+}
+
+fn live() -> RecordDirectoryEntry {
+    RecordDirectoryEntry {
+        record_id: vec![0x52; 16],
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+            chunking: tag(0x0301),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 1 << 20,
+        stored_length: (1 << 20) + 4096,
+        placements: vec![placement(0x4E, 1, 1)],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        retiring_since_ts: None,
+        pin_count_hint: 0,
+        key_ref: vec![],
+        fingerprint: vec![],
+        stripe: None,
+        protection_receipt_generation: 9,
+        payload_crc32c: 0x1EDC_6F41,
+    }
+}
+
+fn expected(name: &str) -> RecordDirectoryEntry {
+    match name {
+        "live-protected" => live(),
+        "retiring-with-key-ref" => RecordDirectoryEntry {
+            protection_state: ProtectionState::Retiring as i32,
+            retiring_since_ts: Some(0),
+            key_ref: vec![0x4B; 96],
+            fingerprint: vec![0x46; 32],
+            placements: vec![placement(0x4E, 1, 1), placement(0x4F, 99, 2)],
+            ..live()
+        },
+        other => panic!("no expected value for ok case {other}"),
+    }
+}
+
+#[test]
+fn ct_md_04_record_directory_golden() {
+    let all = cases();
+    let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
+    assert_eq!((ok.len(), bad.len()), (2, 25), "case set changed");
+    for c in ok {
+        let e: RecordDirectoryEntry =
+            decode_body(&c.bytes).unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
+        assert_eq!(e, expected(&c.name), "{}", c.name);
+        assert_eq!(encode_body(&e).unwrap(), c.bytes, "{}: re-encode", c.name);
+        // through the Record trait as a store would
+        let mut out = Vec::new();
+        Record::encode_body(&e, &mut out).unwrap();
+        assert_eq!(out, c.bytes, "{}", c.name);
+        assert_eq!(
+            <RecordDirectoryEntry as Record>::decode_body(&out, 1).unwrap(),
+            e
+        );
+    }
+    for c in bad {
+        let r: Result<RecordDirectoryEntry, _> = decode_body(&c.bytes);
+        let err = r.expect_err(&c.name);
+        assert_eq!(
+            nv_stx_errors::NvStxError::from(err).code(),
+            md::MD_VALUE_MALFORMED,
+            "{}",
+            c.name
+        );
+    }
+}
+
+#[test]
+fn writers_refuse_what_readers_refuse() {
+    // a few rule breaks built in Rust: encode_body applies the same check before writing (R9-R11)
+    let mut no_place = live();
+    no_place.placements.clear();
+    let mut short_loc = live();
+    short_loc.placements[0].locator.pop();
+    let mut stripe = live();
+    stripe.stripe = Some(Default::default());
+    let mut wrong_family = live();
+    wrong_family.representation.as_mut().unwrap().chunking = tag(0x0101);
+    for (what, e) in [
+        ("no placements", no_place),
+        ("short locator", short_loc),
+        ("stripe", stripe),
+        ("wrong family", wrong_family),
+    ] {
+        assert!(encode_body(&e).is_err(), "{what}");
+        let mut out = Vec::new();
+        assert!(Record::encode_body(&e, &mut out).is_err(), "{what}");
+        assert!(out.is_empty(), "{what}: nothing written");
+    }
+    // PRESERVE: the valid entry writes
+    encode_body(&live()).unwrap();
+}
+
+#[test]
+fn r9_self_key_names_the_record() {
+    let e = live();
+    let k = e.self_key().unwrap().unwrap();
+    assert_eq!(k.record.as_bytes(), &[0x52; 16]);
+    let _: RecordDirectoryKey = k;
+    // a body without a usable record_id has no key (the body check refuses it before any store)
+    let mut z = live();
+    z.record_id = vec![0x52; 15];
+    assert!(z.self_key().is_err());
+    assert!(e.state().unwrap() == ProtectionState::Protected);
+}
+
+fn pf_fixture(name: &str) -> Vec<u8> {
+    let text = std::fs::read_to_string(
+        root()
+            .join("schemas/formats/fixtures/pf/manifest-page/v1")
+            .join(name),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let data = line.split('#').next().unwrap();
+        for tok in data.split_whitespace() {
+            out.push(u8::from_str_radix(tok, 16).unwrap());
+        }
+    }
+    out
+}
+
+#[test]
+fn r12_manifest_page_is_verbatim_and_bounded() {
+    for name in ["leaf-root.hex", "max-entries.hex"] {
+        let page = pf_fixture(name);
+        assert!(
+            !page.is_empty() && page.len() <= MAX_MANIFEST_PAGE_BYTES,
+            "{name}"
+        );
+        let body = ManifestPageBody::new(page.clone()).unwrap();
+        let mut out = Vec::new();
+        Record::encode_body(&body, &mut out).unwrap();
+        // PRESERVE: written and read back byte for byte, never re-encoded
+        assert_eq!(out, page, "{name}");
+        let back = <ManifestPageBody as Record>::decode_body(&out, 1).unwrap();
+        assert_eq!(back.as_bytes(), page.as_slice(), "{name}");
+    }
+    // DENY: empty, one byte over 32 KiB, a newer and an unknown schema_version
+    assert!(ManifestPageBody::new(vec![]).is_err());
+    assert!(ManifestPageBody::new(vec![0; MAX_MANIFEST_PAGE_BYTES + 1]).is_err());
+    assert!(ManifestPageBody::new(vec![0; MAX_MANIFEST_PAGE_BYTES]).is_ok());
+    let page = pf_fixture("leaf-root.hex");
+    assert_eq!(
+        <ManifestPageBody as Record>::decode_body(&page, 2)
+            .unwrap_err()
+            .code(),
+        md::MD_SCHEMA_TOO_NEW
+    );
+    assert_eq!(
+        <ManifestPageBody as Record>::decode_body(&page, 0)
+            .unwrap_err()
+            .code(),
+        md::MD_VALUE_MALFORMED
+    );
+    assert!(<ManifestPageBody as Record>::decode_body(&[], 1).is_err());
+}
+
+#[test]
+fn registry_lists_both_bodies() {
+    // the second, independent check of the registry (the first is md_registry.py at generation)
+    let text =
+        std::fs::read_to_string(root().join("schemas/records/md/key-layout.v1.toml")).unwrap();
+    let v: toml::Table = text.parse().unwrap();
+    let schemas = |tag: u8| -> Vec<(u16, u16, String)> {
+        let f = v["family"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_table().unwrap())
+            .find(|t| {
+                t["domain"].as_str() == Some("namespace")
+                    && t["tag"].as_integer() == Some(i64::from(tag))
+            })
+            .unwrap();
+        f["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let s = s.as_table().unwrap();
+                (
+                    u16::try_from(s["id"].as_integer().unwrap()).unwrap(),
+                    u16::try_from(s["version"].as_integer().unwrap()).unwrap(),
+                    s["file"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        schemas(FAMILY_RECORD_DIRECTORY),
+        vec![(
+            <RecordDirectoryEntry as Record>::SCHEMA_ID,
+            <RecordDirectoryEntry as Record>::SCHEMA_VERSION,
+            "record-directory.v1.proto".to_string()
+        )]
+    );
+    assert_eq!(
+        <RecordDirectoryEntry as Record>::SCHEMA_ID,
+        <RecordDirectoryEntry as Body>::SCHEMA_ID
+    );
+    assert_eq!(
+        schemas(FAMILY_MANIFEST_PAGE),
+        vec![(
+            MANIFEST_PAGE_SCHEMA_ID,
+            <ManifestPageBody as Record>::SCHEMA_VERSION,
+            "SEAM-04-persistence-format.md §3.13".to_string()
+        )]
+    );
+    assert_eq!(<ManifestPageBody as Record>::FAMILY, FAMILY_MANIFEST_PAGE);
+    // the key types are the §3.6.3 tuples (checked byte for byte in the authority tests)
+    let _ = ManifestPageKey {
+        manifest: nv_stx_types::id::ManifestId::from_bytes([0x4D; 16]).unwrap(),
+        page: 0,
+    };
+}

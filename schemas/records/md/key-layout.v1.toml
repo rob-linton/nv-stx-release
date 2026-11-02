@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-03
-# x-nv-stx-seam-version: 0.12
+# x-nv-stx-seam-version: 0.13
 #
 # SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by
 # tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).
@@ -39,9 +39,9 @@ family = [
   { domain = "namespace", tag = 0x17, name = "DerivedArtifact", tuple = ["bucket_id:id128", "key:esc", "generation:id128", "artifact_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x18, name = "WriterLockStateIndex", tuple = ["state:u8", "bucket_id:id128", "key:esc"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x19, name = "ObjectVersionOrder", tuple = ["bucket_id:id128", "key:esc", "version_seq:inv_u64"], shape = "plain", optional = false, schemas = [{ id = 0x0303, version = 1, file = "publication.v1.proto", message = "ObjectVersionOrder" }] },
-  { domain = "namespace", tag = 0x20, name = "ManifestPage", tuple = ["manifest_id:id128", "page:u32"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x20, name = "ManifestPage", tuple = ["manifest_id:id128", "page:u32"], shape = "plain", optional = false, schemas = [{ id = 0x0401, version = 1, file = "SEAM-04-persistence-format.md §3.13", message = "SEAM-04 page body" }] },
   { domain = "namespace", tag = 0x21, name = "FingerprintIndex", tuple = ["security_domain:id128", "digest:digest", "encoding_version:u16"], shape = "plain", optional = true, schemas = [] },
-  { domain = "namespace", tag = 0x22, name = "RecordDirectory", tuple = ["record_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x22, name = "RecordDirectory", tuple = ["record_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0307, version = 1, file = "record-directory.v1.proto", message = "RecordDirectoryEntry" }] },
   { domain = "namespace", tag = 0x23, name = "RecordPin", tuple = ["record_id:id128", "pin_kind:u8", "holder:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x24, name = "StagingLease", tuple = ["staging_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x25, name = "StripeDescriptor", tuple = ["stripe_id:id128"], shape = "plain", optional = false, schemas = [] },

@@ -14,18 +14,26 @@
 //! - S6 ownership on real TiKV, both halves: namespace B's correctly stamped head, written by a raw client **at A's
 //!   key** (a misplaced or tampered record), is refused to A by `get` and `resolve` with `MD_OWNERSHIP_MISMATCH` and
 //!   never released (INV-MD-05); after the planted value is removed, A's own publication there resolves.
+//! - S7 (SEAM-03 0.13, B4): one publication transaction also writes the inline manifest page 0 (ManifestPage `0x20`)
+//!   and the record's RecordDirectory `0x22` entry. A reads the page bytes back verbatim and the entry field for field
+//!   (PRESERVE); namespace B finds neither key (DENY); the same entry under another record's key is refused (R9).
 
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, MdError, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectSelector, ObjectVersionKey, Record, RecordKey, TestScopeParts, TxnOptions, Versioned,
+    CommitOutcome, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
+    ObjectHeadKey, ObjectSelector, ObjectVersionKey, Record, RecordDirectoryKey, RecordKey,
+    TestScopeParts, TxnOptions, Versioned,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion, PublicationMarker,
+};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
+    ReprTag,
 };
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_types::PublicVersionSelector;
@@ -33,6 +41,7 @@ use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGener
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, InternalGenerationId, NamespaceId, PrincipalId, TenantId,
 };
+use nv_stx_types::id::{ManifestId, RecordId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
@@ -553,7 +562,131 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
     }
     .await;
     out.push(("s6_foreign_stamp_refused", s6));
+
+    // S7: the inline page and the RecordDirectory entry, written in the publication transaction (SEAM-05 E3, E9)
+    let s7 = async {
+        let manifest = ids(ManifestId::from_bytes(run_bytes(0x4D)?), "manifest")?;
+        let record = ids(RecordId::from_bytes(run_bytes(0x5E)?), "record")?;
+        let page =
+            ManifestPageBody::new(page_bytes(&manifest)).map_err(|e| format!("page: {e}"))?;
+        let entry = directory_entry(&record);
+        let pk = ManifestPageKey { manifest, page: 0 };
+        let rk = RecordDirectoryKey { record };
+        let commit = run_bytes(0xC7)?;
+        let g = generation(0x67)?;
+        let mut t = auth
+            .begin(&a, TxnOptions::publication(a.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let hk = ObjectHeadKey {
+            bucket,
+            key: key("s7")?,
+        };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: key("s7")?,
+            generation: g,
+        };
+        let staged = t
+            .put(&vk, &version(&g, 1, &commit))
+            .and_then(|()| t.put_if_revision(&hk, &head(&g, 1, 1, &commit), None))
+            .and_then(|()| t.put_if_revision(&pk, &page, None))
+            .and_then(|()| t.put_if_revision(&rk, &entry, None));
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("stage: {:?}", e.code()));
+        }
+        step_ok(
+            t.commit(Some(marker(&commit, bucket, "s7", &g))).await,
+            "commit",
+        )?;
+        // PRESERVE: A reads both back exactly
+        let mut r = auth
+            .begin(&a, TxnOptions::publication(a.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let got_page: Result<Option<Versioned<ManifestPageBody>>, MdError> = r.get(&pk).await;
+        let got_entry: Result<Option<Versioned<RecordDirectoryEntry>>, MdError> = r.get(&rk).await;
+        let _ = r.rollback().await;
+        match got_page.map_err(|e| format!("A page: {:?}", e.code()))? {
+            Some(v) if v.record == page => {}
+            other => return Err(format!("A page read back {:?}", other.map(|v| v.revision))),
+        }
+        match got_entry.map_err(|e| format!("A entry: {:?}", e.code()))? {
+            Some(v) if v.record == entry => {}
+            other => return Err(format!("A entry read back {:?}", other.map(|v| v.revision))),
+        }
+        same(resolve(auth, &a, bucket, "s7").await?, &g, "A resolve")?;
+        // DENY: B finds neither key (its keys are other keys; no discovery)
+        let mut rb = auth
+            .begin(&b, TxnOptions::publication(b.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let b_page: Result<Option<Versioned<ManifestPageBody>>, MdError> = rb.get(&pk).await;
+        let b_entry: Result<Option<Versioned<RecordDirectoryEntry>>, MdError> = rb.get(&rk).await;
+        let _ = rb.rollback().await;
+        if !matches!(b_page, Ok(None)) || !matches!(b_entry, Ok(None)) {
+            return Err("B found A's page or entry".into());
+        }
+        // DENY (R9): the entry under another record's key is refused before anything is written
+        let other = RecordDirectoryKey {
+            record: ids(RecordId::from_bytes(run_bytes(0x5F)?), "record")?,
+        };
+        let mut w = auth
+            .begin(&a, TxnOptions::publication(a.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let refused = w.put_if_revision(&other, &entry, None);
+        let _ = w.rollback().await;
+        match refused {
+            Err(e) if e.code() == md::MD_VALUE_MALFORMED => Ok(()),
+            Err(e) => Err(format!("R9 refusal {:?}", e.code())),
+            Ok(()) => Err("an entry was accepted under another record's key".into()),
+        }
+    }
+    .await;
+    out.push(("s7_inline_page_and_directory", s7));
     out
+}
+
+/// A SEAM-04 §3.13-shaped page for `manifest`: MD stores the bytes verbatim and never decodes them (R12), so the
+/// scenario needs only stable, bounded bytes, not a decodable page.
+fn page_bytes(manifest: &ManifestId) -> Vec<u8> {
+    let mut b = b"NVSTXMPG".to_vec();
+    b.extend_from_slice(manifest.as_bytes());
+    b.extend_from_slice(&[0xE7; 200]);
+    b
+}
+
+fn directory_entry(record: &RecordId) -> RecordDirectoryEntry {
+    let tag = |code| Some(ReprTag { code, version: 1 });
+    RecordDirectoryEntry {
+        record_id: record.as_bytes().to_vec(),
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+            chunking: tag(0x0301),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 5,
+        stored_length: 4096,
+        placements: vec![Placement {
+            node_id: vec![0x4E; 16],
+            pool_id: vec![0x50; 16],
+            locator: vec![0xAA; 80],
+            placement_generation: 1,
+            allocation_generation: 1,
+            flush_profile: 1,
+            qualification: 2,
+            writer_epoch: 1,
+        }],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        payload_crc32c: 0x1EDC_6F41,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
