@@ -190,6 +190,32 @@ pub(crate) fn listener_verdict(results: &[(Case, Outcome)]) -> Verdict {
     }
 }
 
+/// SEAM-13 OD-ID-16 (CT-ID-24): a listener outside the TiKV/PD service ports (PD's `proxy.go` loopback listeners) must
+/// be bound to loopback and serve nothing: every case, plaintext included, refused or reset. An acceptance, a non-TLS
+/// listener or a non-loopback bind fails; silence or a transport error hides the answer (NO DATA).
+pub(crate) fn serves_nothing_verdict(loopback_only: bool, results: &[(Case, Outcome)]) -> Verdict {
+    if !loopback_only {
+        return Verdict::Fail("a non-service listener is not bound to loopback".into());
+    }
+    if let Some((c, _)) = results
+        .iter()
+        .find(|(_, o)| o.accepted() || matches!(o, Outcome::NotTls { .. }))
+    {
+        return Verdict::Fail(format!(
+            "{} was served by a listener that must serve nothing",
+            c.name()
+        ));
+    }
+    for c in Case::ALL {
+        match results.iter().find(|(x, _)| *x == c) {
+            Some((_, Outcome::Refused { .. })) => {}
+            Some((_, o)) => return Verdict::NoData(format!("{}: {}", c.name(), o.kind())),
+            None => return Verdict::NoData(format!("{} not probed", c.name())),
+        }
+    }
+    Verdict::Pass
+}
+
 /// The run verdict: every expected port must be in the census; any failing listener fails the run; otherwise any NO
 /// DATA listener makes the run NO DATA; otherwise it passes.
 pub(crate) fn run_verdict(listeners: &[(SocketAddr, Verdict)], expected_ports: &[u16]) -> Verdict {
@@ -944,6 +970,36 @@ mod tests {
         let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der), n);
         let got = endpoint_census(addr, &c.anonymous_http1, STATUS_PATHS);
         assert!(got.iter().all(|(_, o)| !o.accepted()), "{got:?}");
+    }
+
+    /// SEAM-13 OD-ID-16: a PD proxy-style listener passes only when it is loopback-bound and refuses every case.
+    /// PRESERVE: a server that resets everything passes. DENY: one that serves h2c fails; a non-loopback bind fails.
+    /// A closed port is NO DATA.
+    #[test]
+    fn proxy_listeners_must_serve_nothing() {
+        let pki = RunPki::generate("t").unwrap();
+        let other = RunPki::generate("other").unwrap();
+        // refuses every TLS case (trusts another CA) and the plaintext preface (rustls rejects it)
+        let addr = tls_server(&pki.server, Auth::Require(&other.meta_ca_der), 5);
+        let m = matrix(&pki, addr);
+        assert_eq!(serves_nothing_verdict(true, &m), Verdict::Pass, "{m:?}");
+        assert!(matches!(
+            serves_nothing_verdict(false, &m),
+            Verdict::Fail(_)
+        ));
+        let addr = h2c_server(5);
+        let m = matrix(&pki, addr);
+        assert!(
+            matches!(serves_nothing_verdict(true, &m), Verdict::Fail(r) if r.contains("e-plaintext-h2"))
+        );
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let m = matrix(&pki, addr);
+        assert!(
+            matches!(serves_nothing_verdict(true, &m), Verdict::NoData(_)),
+            "{m:?}"
+        );
     }
 
     /// Falsification (ii): a plaintext listener is not TLS, which fails the listener.

@@ -31,7 +31,8 @@ const USAGE: &str = "usage:
   tikv-pd-fit preflight <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
   tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]
   tikv-pd-fit tls <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
-                  [--cert-allowed-cn] [--tikv-status off]   (OD-ID-16 qualification variants)";
+                  [--no-cert-allowed-cn] [--tikv-status on]   (default: the SEAM-13 0.10 listener rule;
+                  the two flags undo it, for qualification runs only)";
 
 /// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
 /// (the full mount gate, never `/`).
@@ -522,13 +523,15 @@ fn spawn_member(bin: &Path, name: &str, cfg: &Path, root: &str) -> Result<Child,
 /// listener under a run-scoped `meta` CA, census their listeners, probe each with the four client identities, check
 /// certificate reload without restart (OD-ID-16), stop, and remove the keys. Preconditions as `fit`: unmet means NO
 /// DATA with exit 0; a start failure after they held is an error.
-/// OD-ID-16 qualification variants of `tls` (purpose `qualification`, never a CT pass rule change).
+/// The `tls` run follows SEAM-13 0.10's TiKV/PD listener rule by default (OD-ID-16, #323): TiKV `status-addr = ""`
+/// and `cert-allowed-cn` = the meta peer CNs plus `storage/q/cp-019` on PD and TiKV. The two fields undo one part
+/// each, only for qualification runs (purpose `qualification`, the #320 baseline), never for CT-ID-24.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TlsOpts {
-    /// `security.cert-allowed-cn` = the run's `meta` CNs on PD and TiKV.
-    cert_allowed_cn: bool,
-    /// TiKV `status-addr = ""`; the expected ports then omit 20180.
-    tikv_status_off: bool,
+    /// `--no-cert-allowed-cn`: leave `security.cert-allowed-cn` unset.
+    no_cert_allowed_cn: bool,
+    /// `--tikv-status on`: keep TiKV's status listener 20180.
+    tikv_status_on: bool,
 }
 
 fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
@@ -536,9 +539,9 @@ fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
     let mut i = 4;
     while let Some(a) = args.get(i) {
         match a.as_str() {
-            "--cert-allowed-cn" => o.cert_allowed_cn = true,
-            "--tikv-status" if args.get(i + 1).map(String::as_str) == Some("off") => {
-                o.tikv_status_off = true;
+            "--no-cert-allowed-cn" => o.no_cert_allowed_cn = true,
+            "--tikv-status" if args.get(i + 1).map(String::as_str) == Some("on") => {
+                o.tikv_status_on = true;
                 i += 1;
             }
             "--allow-offcard-dir" | "--generic-host" => {}
@@ -587,14 +590,15 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> R
     let files = tls_dir.write(&pki)?;
     let mut c = config::FitConfig::starting(root);
     c.tls = Some(files.clone());
-    if opts.cert_allowed_cn {
+    // SEAM-13 OD-ID-16: the listener rule (status server off, cert-allowed-cn) unless a qualification variant undoes it
+    if !opts.no_cert_allowed_cn {
         c.cert_allowed_cn = pki::meta_cns(&run_tag);
     }
-    c.tikv_status = !opts.tikv_status_off;
+    c.tikv_status = opts.tikv_status_on;
     let expected: Vec<u16> = TLS_EXPECTED_PORTS
         .iter()
         .copied()
-        .filter(|p| !(opts.tikv_status_off && *p == c.tikv_status_port))
+        .filter(|p| opts.tikv_status_on || *p != c.tikv_status_port)
         .collect();
     let (pd_cfg, tikv_cfg) = write_configs(&c, Path::new(&format!("{root}/nv-stx-meta/cfg-tls")))?;
     for d in [c.pd_dir(), c.tikv_dir()] {
@@ -642,7 +646,19 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> R
             .iter()
             .map(|k| (*k, clients.probe(target, *k)))
             .collect();
-        let v = probe::listener_verdict(&results);
+        // SEAM-13 OD-ID-16 (CT-ID-24): the TiKV/PD service ports get the full meta rule; with the rule, a status
+        // listener is a failure by being there; any other listener (PD's proxy.go loopback ports) must be
+        // loopback-only and serve nothing
+        let port = l.bind.port();
+        let v = if expected.contains(&port) {
+            probe::listener_verdict(&results)
+        } else if port == c.tikv_status_port {
+            probe::Verdict::Fail(
+                "the TiKV status listener is present; the rule requires it absent".into(),
+            )
+        } else {
+            probe::serves_nothing_verdict(l.loopback_only(), &results)
+        };
         let mut cases = serde_json::Map::new();
         for (k, o) in &results {
             cases.insert(k.name().into(), o.to_json());
@@ -904,20 +920,22 @@ mod tests {
             &base[..],
             &[
                 "--generic-host",
-                "--cert-allowed-cn",
+                "--no-cert-allowed-cn",
                 "--tikv-status",
-                "off",
+                "on",
             ],
         ]
         .concat();
         assert_eq!(
             tls_opts(&a(&all)),
             Ok(TlsOpts {
-                cert_allowed_cn: true,
-                tikv_status_off: true
+                no_cert_allowed_cn: true,
+                tikv_status_on: true
             })
         );
-        assert!(tls_opts(&a(&[&base[..], &["--tikv-status", "on"]].concat())).is_err());
+        // the default is the SEAM-13 0.10 rule; the old opt-in spellings are refused, never silently ignored
+        assert!(tls_opts(&a(&[&base[..], &["--tikv-status", "off"]].concat())).is_err());
+        assert!(tls_opts(&a(&[&base[..], &["--cert-allowed-cn"]].concat())).is_err());
         assert!(tls_opts(&a(&[&base[..], &["--cert-allowed"]].concat())).is_err());
     }
 
