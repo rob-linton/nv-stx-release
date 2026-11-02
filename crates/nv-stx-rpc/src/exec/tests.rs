@@ -1,0 +1,844 @@
+//! Both halves of every exec structural rule (SEAM-08 0.5): a valid message passes (PRESERVE), and each single defect
+//! is refused with its documented status (DENY).
+#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use super::*;
+use crate::features::Feature;
+use crate::proto::envelope::Body;
+use crate::proto::exec::*;
+use crate::proto::{Envelope, EnvelopeScope, InstanceRef, RequestIds};
+
+const NS: [u8; 16] = [0x22; 16];
+const TENANT: [u8; 16] = [0x11; 16];
+const COMMIT: [u8; 16] = [0xC0; 16];
+
+fn negotiated() -> FeatureSet {
+    FeatureSet::default()
+        .with(Feature::CORE_V1)
+        .with(Feature::TRANSPORT_LOCAL_OWNED)
+        .with(Feature::PERMIT_SHA256)
+}
+
+fn scope() -> EnvelopeScope {
+    EnvelopeScope {
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        profile_id: vec![0x33; 16],
+        profile_version: 1,
+        policy_generation: 4,
+        namespace_epoch: 2,
+        storage_format_version: 1,
+    }
+}
+
+fn ids() -> RequestIds {
+    RequestIds {
+        request_id: vec![0x44; 16],
+        route_attempt: 1,
+        delegation_depth: 1,
+        commit_id: vec![],
+    }
+}
+
+fn plan(read: bool) -> TransportPlan {
+    TransportPlan {
+        kind: TRANSPORT_LOCAL_IPC,
+        protection: PROTECTION_LOCAL_PROCESS,
+        suite: 0,
+        window_size: 1 << 20,
+        initial_window_credits: 8,
+        class: 0x0401,
+        digest_alg: DIGEST_SHA256,
+        release_token: if read { vec![0x55; 32] } else { vec![] },
+    }
+}
+
+fn dispatch(read: bool) -> Dispatch {
+    let kind = if read {
+        target_identity::Kind::Read(ReadTarget {
+            bucket: vec![0x66; 16],
+            key: b"photos/a b.jpg".to_vec(),
+            generation: vec![0x77; 16],
+            range: Some(ByteRange {
+                start: 0,
+                end_exclusive: 10,
+            }),
+        })
+    } else {
+        target_identity::Kind::Put(PutTarget {
+            bucket: vec![0x66; 16],
+            key: b"photos/a b.jpg".to_vec(),
+            declared_len: Some(5),
+        })
+    };
+    Dispatch {
+        op: vec![1; 40],
+        context: vec![2; 300],
+        capability: vec![3; 120],
+        capability_id: vec![0x88; 16],
+        evidence: Some(OriginalRequestEvidence {
+            method: b"PUT".to_vec(),
+            host: b"bk.s3.example".to_vec(),
+            raw_path: b"/photos/a%20b.jpg".to_vec(),
+            raw_query: vec![],
+            signed_header_names: vec![b"host".to_vec(), b"x-amz-date".to_vec()],
+            signed_header_values: vec![b"bk.s3.example".to_vec(), b"20261103T000000Z".to_vec()],
+            credential_scope: b"20261103/us-east-1/s3/aws4_request".to_vec(),
+        }),
+        pins: Some(PinnedGenerations {
+            bucket_pipeline: 1,
+            provider_profile: 1,
+            policy: 4,
+            binding: 1,
+            placement: 1,
+            topology: 1,
+            configuration: 7,
+            namespace_epoch: 2,
+            lock_policy: None,
+            writer_fence: vec![],
+        }),
+        target: Some(TargetIdentity { kind: Some(kind) }),
+        credit: Some(CreditRef {
+            kind: Some(credit_ref::Kind::GrantId(9)),
+        }),
+        transport: Some(plan(read)),
+        route: Some(RouteDecisionRecord {
+            attempt: 1,
+            chosen: Some(InstanceRef {
+                instance_id: vec![0x99; 16],
+                generation: 3,
+            }),
+            reason: 3,
+            band_floor_us: 10,
+            band_ceiling_us: 11,
+            candidates_considered: 1,
+            fallback: 0,
+        }),
+    }
+}
+
+fn envelope(body: Body, method: u32) -> Envelope {
+    Envelope {
+        service: service::EXEC,
+        method,
+        required: Some(negotiated().into()),
+        ids: Some(ids()),
+        scope: Some(scope()),
+        budget_ms: 2000,
+        trace: vec![0xAA; 32],
+        config_generation: 7,
+        ext: vec![],
+        body: Some(body),
+    }
+}
+
+fn put() -> Envelope {
+    envelope(Body::Dispatch(dispatch(false)), method::DISPATCH)
+}
+
+fn read() -> Envelope {
+    envelope(Body::Dispatch(dispatch(true)), method::DISPATCH)
+}
+
+fn dmut(e: &mut Envelope) -> &mut Dispatch {
+    match e.body.as_mut() {
+        Some(Body::Dispatch(d)) => d,
+        _ => panic!("the test envelope carries a Dispatch body"),
+    }
+}
+
+fn refuse(e: &Envelope, name: &str, status: RpcStatus) {
+    let r = validate_envelope(e, negotiated()).expect_err("refused");
+    assert_eq!((r.name(), r.status()), (name, status), "{r:?}");
+}
+
+#[test]
+fn valid_requests_pass() {
+    assert_eq!(
+        validate_envelope(&put(), negotiated()).map(|r| match r {
+            ExecRequest::Dispatch(_, k) => k,
+            _ => panic!(),
+        }),
+        Ok(TargetKind::Put)
+    );
+    assert!(matches!(
+        validate_envelope(&read(), negotiated()),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Read))
+    ));
+    let rc = envelope(
+        Body::ReserveCredits(ReserveCredits {
+            op_class: 2,
+            est_bytes: 5,
+            est_cpu_us: 0,
+            namespace: NS.to_vec(),
+        }),
+        method::RESERVE_CREDITS,
+    );
+    assert!(matches!(
+        validate_envelope(&rc, negotiated()),
+        Ok(ExecRequest::ReserveCredits(_))
+    ));
+    let rel = envelope(
+        Body::ReleaseCredits(ReleaseCredits { grant_id: 9 }),
+        method::RELEASE_CREDITS,
+    );
+    assert!(validate_envelope(&rel, negotiated()).is_ok());
+    let mut rec = envelope(
+        Body::Reconcile(Reconcile {
+            commit_id: COMMIT.to_vec(),
+            fence_if_unpublished: true,
+        }),
+        method::RECONCILE,
+    );
+    if let Some(i) = rec.ids.as_mut() {
+        i.commit_id = COMMIT.to_vec();
+    }
+    assert!(validate_envelope(&rec, negotiated()).is_ok());
+    // A whole-object read, an unknown informational reason, a lock policy, an empty required set: all still pass.
+    let mut e = read();
+    if let Some(target_identity::Kind::Read(r)) =
+        dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        r.range = None;
+    }
+    dmut(&mut e).route.as_mut().expect("route").reason = 4000;
+    dmut(&mut e).pins.as_mut().expect("pins").lock_policy = Some(5);
+    e.required = None;
+    assert!(validate_envelope(&e, negotiated()).is_ok());
+}
+
+#[test]
+fn service_method_and_features() {
+    let mut e = put();
+    e.service = 5; // BROKER, reserved and unused (OD-RPC-18)
+    refuse(&e, "MethodUnsupported", RpcStatus::MethodUnsupported);
+    let mut e = put();
+    e.service = 2; // META: not served by this slice
+    refuse(&e, "MethodUnsupported", RpcStatus::MethodUnsupported);
+    let mut e = put();
+    e.method = 5;
+    refuse(&e, "MethodUnsupported", RpcStatus::MethodUnsupported);
+    let mut e = put();
+    e.method = method::RECONCILE; // the body is a Dispatch
+    refuse(&e, "BodyMismatch", RpcStatus::ProtocolViolation);
+    let mut e = put();
+    e.required = Some(negotiated().with(Feature::DIRECT_CUOBJECT).into());
+    refuse(
+        &e,
+        "RequiredFeatureUnknown",
+        RpcStatus::RequiredFeatureUnknown,
+    );
+    let mut e = put();
+    e.body = None;
+    refuse(&e, "Missing", RpcStatus::ProtocolViolation);
+}
+
+#[test]
+fn envelope_fields() {
+    type M = fn(&mut Envelope);
+    #[rustfmt::skip]
+    let cases: &[(&str, M, &str)] = &[
+        ("no ids", |e| e.ids = None, "Missing"),
+        ("zero request id", |e| e.ids.as_mut().expect("ids").request_id = vec![0; 16], "BadId"),
+        ("short request id", |e| e.ids.as_mut().expect("ids").request_id = vec![1; 15], "BadId"),
+        ("route attempt 0", |e| e.ids.as_mut().expect("ids").route_attempt = 0, "Zero"),
+        ("depth 2", |e| e.ids.as_mut().expect("ids").delegation_depth = 2, "DelegationDepth"),
+        ("depth 0", |e| e.ids.as_mut().expect("ids").delegation_depth = 0, "DelegationDepth"),
+        ("commit id on dispatch", |e| e.ids.as_mut().expect("ids").commit_id = COMMIT.to_vec(), "Unexpected"),
+        ("no scope", |e| e.scope = None, "Missing"),
+        ("zero tenant", |e| e.scope.as_mut().expect("s").tenant = vec![0; 16], "BadId"),
+        ("profile version 0", |e| e.scope.as_mut().expect("s").profile_version = 0, "Zero"),
+        ("policy 0", |e| e.scope.as_mut().expect("s").policy_generation = 0, "Zero"),
+        ("epoch 0", |e| e.scope.as_mut().expect("s").namespace_epoch = 0, "Zero"),
+        ("format 0", |e| e.scope.as_mut().expect("s").storage_format_version = 0, "BadCode"),
+        ("format > u16", |e| e.scope.as_mut().expect("s").storage_format_version = 65_536, "BadCode"),
+        ("budget 0", |e| e.budget_ms = 0, "Zero"),
+        ("trace 31", |e| e.trace = vec![1; 31], "Length"),
+        ("config 0", |e| e.config_generation = 0, "Zero"),
+        ("ext set", |e| e.ext = vec![1], "Unexpected"),
+    ];
+    for (what, m, name) in cases {
+        let mut e = put();
+        m(&mut e);
+        let r = validate_envelope(&e, negotiated()).expect_err(what);
+        assert_eq!(r.name(), *name, "{what}: {r:?}");
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+}
+
+#[test]
+fn dispatch_fields() {
+    type M = fn(&mut Dispatch);
+    #[rustfmt::skip]
+    let cases: &[(&str, M, &str)] = &[
+        ("empty op", |d| d.op.clear(), "Length"),
+        ("op over bound", |d| d.op = vec![1; MAX_OP + 1], "Length"),
+        ("context over bound", |d| d.context = vec![1; MAX_CONTEXT + 1], "Length"),
+        ("empty capability", |d| d.capability.clear(), "Length"),
+        ("capability over bound", |d| d.capability = vec![1; MAX_CAPABILITY + 1], "Length"),
+        ("zero capability id", |d| d.capability_id = vec![0; 16], "BadId"),
+        ("no evidence", |d| d.evidence = None, "Missing"),
+        ("value count", |d| {
+            d.evidence.as_mut().expect("e").signed_header_values.pop();
+        }, "Inconsistent"),
+        ("authorization signed", |d| {
+            let e = d.evidence.as_mut().expect("e");
+            e.signed_header_names.push(b"Authorization".to_vec());
+            e.signed_header_values.push(b"AWS4-HMAC-SHA256 x".to_vec());
+        }, "Unexpected"),
+        ("too many headers", |d| {
+            let e = d.evidence.as_mut().expect("e");
+            e.signed_header_names = vec![b"h".to_vec(); MAX_SIGNED_HEADERS + 1];
+            e.signed_header_values = vec![vec![]; MAX_SIGNED_HEADERS + 1];
+        }, "Length"),
+        ("empty host", |d| d.evidence.as_mut().expect("e").host.clear(), "Length"),
+        ("query over bound", |d| d.evidence.as_mut().expect("e").raw_query = vec![b'a'; MAX_RAW_QUERY + 1], "Length"),
+        ("no pins", |d| d.pins = None, "Missing"),
+        ("pin 0", |d| d.pins.as_mut().expect("p").placement = 0, "Zero"),
+        ("lock policy 0", |d| d.pins.as_mut().expect("p").lock_policy = Some(0), "Zero"),
+        ("epoch differs", |d| d.pins.as_mut().expect("p").namespace_epoch = 3, "Inconsistent"),
+        ("fence over bound", |d| d.pins.as_mut().expect("p").writer_fence = vec![1; MAX_WRITER_FENCE + 1], "Length"),
+        ("no target", |d| d.target = None, "Missing"),
+        ("unknown target", |d| d.target = Some(TargetIdentity { kind: None }), "UnknownVariant"),
+        ("no credit", |d| d.credit = None, "Missing"),
+        ("unknown credit", |d| d.credit = Some(CreditRef { kind: None }), "UnknownVariant"),
+        ("grant 0", |d| d.credit = Some(CreditRef { kind: Some(credit_ref::Kind::GrantId(0)) }), "Zero"),
+        ("no route", |d| d.route = None, "Missing"),
+        ("route attempt differs", |d| d.route.as_mut().expect("r").attempt = 2, "Inconsistent"),
+        ("no chosen", |d| d.route.as_mut().expect("r").chosen = None, "Missing"),
+        ("chosen generation 0", |d| d.route.as_mut().expect("r").chosen.as_mut().expect("c").generation = 0, "Zero"),
+        ("reason 0", |d| d.route.as_mut().expect("r").reason = 0, "BadCode"),
+        ("band inverted", |d| d.route.as_mut().expect("r").band_ceiling_us = 9, "Inconsistent"),
+        ("9 candidates", |d| d.route.as_mut().expect("r").candidates_considered = 9, "BadCode"),
+        ("0 candidates", |d| d.route.as_mut().expect("r").candidates_considered = 0, "BadCode"),
+        ("no plan", |d| d.transport = None, "Missing"),
+    ];
+    for (what, m, name) in cases {
+        let mut e = put();
+        m(dmut(&mut e));
+        let r = validate_envelope(&e, negotiated()).expect_err(what);
+        assert_eq!(r.name(), *name, "{what}: {r:?}");
+    }
+}
+
+#[test]
+fn targets() {
+    fn read_mut(e: &mut Envelope) -> &mut ReadTarget {
+        match dmut(e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Read(r)) => r,
+            _ => panic!("the test dispatch carries a Read target"),
+        }
+    }
+    let mut e = read();
+    read_mut(&mut e).range = Some(ByteRange {
+        start: 11,
+        end_exclusive: 10,
+    });
+    refuse(&e, "Inconsistent", RpcStatus::ProtocolViolation);
+    let mut e = read();
+    read_mut(&mut e).range = Some(ByteRange {
+        start: 10,
+        end_exclusive: 10,
+    }); // empty range: valid (SEAM-02)
+    assert!(validate_envelope(&e, negotiated()).is_ok());
+    let mut e = read();
+    read_mut(&mut e).generation = vec![0; 16];
+    refuse(&e, "BadId", RpcStatus::ProtocolViolation);
+    let mut e = read();
+    read_mut(&mut e).key = vec![b'k'; MAX_KEY];
+    assert!(validate_envelope(&e, negotiated()).is_ok(), "1024-byte key");
+    let mut e = read();
+    read_mut(&mut e).key = vec![b'k'; MAX_KEY + 1];
+    refuse(&e, "Length", RpcStatus::ProtocolViolation);
+    let mut e = read();
+    read_mut(&mut e).key = vec![0xFF, 0xFE];
+    refuse(&e, "Length", RpcStatus::ProtocolViolation);
+    let mut e = put();
+    if let Some(target_identity::Kind::Put(p)) =
+        dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        p.key.clear();
+    }
+    refuse(&e, "Length", RpcStatus::ProtocolViolation);
+}
+
+#[test]
+fn transport_plans() {
+    type M = fn(&mut TransportPlan);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str, RpcStatus)] = &[
+        ("kind 0", |p| p.kind = 0, "BadCode", RpcStatus::ProtocolViolation),
+        ("kind unknown", |p| p.kind = 0x0A, "BadCode", RpcStatus::ProtocolViolation),
+        ("rdma: no silent substitute", |p| { p.kind = 0x02; p.protection = 0x02 }, "TransportUnsupported", RpcStatus::TransportUnavailable),
+        ("tcp compat", |p| { p.kind = 0x05; p.protection = 0x05 }, "TransportUnsupported", RpcStatus::TransportUnavailable),
+        ("protection 0", |p| p.protection = 0, "BadCode", RpcStatus::ProtocolViolation),
+        ("local with plaintext fabric", |p| p.protection = 0x02, "Inconsistent", RpcStatus::ProtocolViolation),
+        ("suite without encryption", |p| p.suite = 1, "Inconsistent", RpcStatus::ProtocolViolation),
+        ("window not power of two", |p| p.window_size = 3 << 18, "BadCode", RpcStatus::ProtocolViolation),
+        ("window below 64 KiB", |p| p.window_size = 32 * 1024, "BadCode", RpcStatus::ProtocolViolation),
+        ("window above 16 MiB", |p| p.window_size = 32 << 20, "BadCode", RpcStatus::ProtocolViolation),
+        ("credits 0", |p| p.initial_window_credits = 0, "BadCode", RpcStatus::ProtocolViolation),
+        ("credits above u16", |p| p.initial_window_credits = 65_536, "BadCode", RpcStatus::ProtocolViolation),
+        ("class outside 0x04", |p| p.class = 0x0301, "BadCode", RpcStatus::ProtocolViolation),
+        ("digest unknown", |p| p.digest_alg = 2, "BadCode", RpcStatus::ProtocolViolation),
+        ("release token on put", |p| p.release_token = vec![1], "Unexpected", RpcStatus::ProtocolViolation),
+    ];
+    for (what, m, name, status) in deny {
+        let mut p = plan(false);
+        m(&mut p);
+        let r = validate_plan(&p, TargetKind::Put).expect_err(what);
+        assert_eq!((r.name(), r.status()), (*name, *status), "{what}");
+    }
+    assert!(validate_plan(&plan(false), TargetKind::Put).is_ok());
+    assert!(validate_plan(&plan(true), TargetKind::Read).is_ok());
+    for w in [MIN_WINDOW, MAX_WINDOW] {
+        let mut p = plan(false);
+        p.window_size = w;
+        assert!(validate_plan(&p, TargetKind::Put).is_ok(), "window {w}");
+    }
+    let mut p = plan(true);
+    p.release_token.clear();
+    assert_eq!(
+        validate_plan(&p, TargetKind::Read).map_err(ExecError::name),
+        Err("Length")
+    );
+}
+
+#[test]
+fn reserve_reconcile_and_grants() {
+    let rc = |op_class, ns: &[u8]| {
+        envelope(
+            Body::ReserveCredits(ReserveCredits {
+                op_class,
+                est_bytes: 0,
+                est_cpu_us: 0,
+                namespace: ns.to_vec(),
+            }),
+            method::RESERVE_CREDITS,
+        )
+    };
+    refuse(&rc(0, &NS), "BadCode", RpcStatus::ProtocolViolation);
+    refuse(&rc(4, &NS), "BadCode", RpcStatus::ProtocolViolation);
+    refuse(
+        &rc(1, &[0x23; 16]),
+        "NamespaceMismatch",
+        RpcStatus::NamespaceMismatch,
+    );
+    for c in 1..=3 {
+        assert!(validate_envelope(&rc(c, &NS), negotiated()).is_ok());
+    }
+    let rel = envelope(
+        Body::ReleaseCredits(ReleaseCredits { grant_id: 0 }),
+        method::RELEASE_CREDITS,
+    );
+    refuse(&rel, "Zero", RpcStatus::ProtocolViolation);
+    let mut rec = envelope(
+        Body::Reconcile(Reconcile {
+            commit_id: COMMIT.to_vec(),
+            fence_if_unpublished: true,
+        }),
+        method::RECONCILE,
+    );
+    refuse(&rec, "BadId", RpcStatus::ProtocolViolation); // ids.commit_id absent
+    if let Some(i) = rec.ids.as_mut() {
+        i.commit_id = vec![0xC1; 16];
+    }
+    refuse(&rec, "Inconsistent", RpcStatus::ProtocolViolation);
+    let g = CreditGrant {
+        grant_id: 1,
+        credits: 1,
+        staging_bytes: 0,
+        ttl_ms: 1,
+    };
+    assert!(validate_credit_grant(&g).is_ok());
+    for (m, f) in [
+        (CreditGrant { grant_id: 0, ..g }, "grant_id"),
+        (CreditGrant { credits: 0, ..g }, "credits"),
+        (CreditGrant { ttl_ms: 0, ..g }, "ttl_ms"),
+    ] {
+        assert_eq!(validate_credit_grant(&m), Err(ExecError::Zero { field: f }));
+    }
+}
+
+fn exec_ref() -> ExecutionRef {
+    ExecutionRef {
+        worker: vec![0x99; 16],
+        instance_generation: 3,
+        execution_generation: 41,
+    }
+}
+
+fn accepted(kind: TargetKind) -> Accepted {
+    Accepted {
+        exec: Some(exec_ref()),
+        commit_id: if kind == TargetKind::Put {
+            COMMIT.to_vec()
+        } else {
+            vec![]
+        },
+        windows: if kind == TargetKind::Put {
+            (0..8)
+                .map(|s| WindowGrantEntry {
+                    window_seq: s,
+                    remote_window: vec![],
+                })
+                .collect()
+        } else {
+            vec![]
+        },
+        head: (kind == TargetKind::Read).then(|| HeadConfirm {
+            internal_generation: vec![0x77; 16],
+            length: 10,
+            representation: vec![1],
+            etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),
+        }),
+        payload_bind: Some(PayloadChannelToken {
+            namespace: NS.to_vec(),
+            token: vec![0xBB; 32],
+            ttl_ms: 10_000,
+        }),
+    }
+}
+
+#[test]
+fn accepted_both_halves() {
+    let s = scope();
+    for k in [TargetKind::Put, TargetKind::Read] {
+        assert!(validate_accepted(&accepted(k), k, &s).is_ok(), "{k:?}");
+    }
+    type M = fn(&mut Accepted);
+    #[rustfmt::skip]
+    let put_deny: &[(&str, M, &str)] = &[
+        ("no exec", |a| a.exec = None, "Missing"),
+        ("execution generation 0", |a| a.exec.as_mut().expect("e").execution_generation = 0, "Zero"),
+        ("zero worker", |a| a.exec.as_mut().expect("e").worker = vec![0; 16], "BadId"),
+        ("no commit id", |a| a.commit_id.clear(), "BadId"),
+        ("head on put", |a| a.head = accepted(TargetKind::Read).head, "Unexpected"),
+        ("duplicate window", |a| a.windows[1].window_seq = 0, "Inconsistent"),
+        ("remote window on local", |a| a.windows[0].remote_window = vec![1], "Unexpected"),
+        ("no token", |a| a.payload_bind = None, "Missing"),
+        ("token for another namespace", |a| a.payload_bind.as_mut().expect("t").namespace = vec![0x23; 16], "NamespaceMismatch"),
+        ("short token", |a| a.payload_bind.as_mut().expect("t").token = vec![1; 31], "Length"),
+        ("ttl 0", |a| a.payload_bind.as_mut().expect("t").ttl_ms = 0, "BadCode"),
+        ("ttl over 10 s", |a| a.payload_bind.as_mut().expect("t").ttl_ms = 10_001, "BadCode"),
+    ];
+    for (what, m, name) in put_deny {
+        let mut a = accepted(TargetKind::Put);
+        m(&mut a);
+        let r = validate_accepted(&a, TargetKind::Put, &s).expect_err(what);
+        assert_eq!(r.name(), *name, "{what}: {r:?}");
+    }
+    #[rustfmt::skip]
+    let read_deny: &[(&str, M, &str)] = &[
+        ("no head", |a| a.head = None, "Missing"),
+        ("commit id on read", |a| a.commit_id = COMMIT.to_vec(), "Unexpected"),
+        ("windows on read", |a| a.windows = accepted(TargetKind::Put).windows, "Unexpected"),
+        ("empty etag", |a| a.head.as_mut().expect("h").etag.clear(), "Length"),
+        ("zero generation", |a| a.head.as_mut().expect("h").internal_generation = vec![0; 16], "BadId"),
+    ];
+    for (what, m, name) in read_deny {
+        let mut a = accepted(TargetKind::Read);
+        m(&mut a);
+        let r = validate_accepted(&a, TargetKind::Read, &s).expect_err(what);
+        assert_eq!(r.name(), *name, "{what}: {r:?}");
+    }
+}
+
+#[test]
+fn window_events() {
+    let ev = |e| StreamEvent { event: Some(e) };
+    use stream_event::Event;
+    let posted = |len, offset| {
+        ev(Event::WindowPosted(WindowPosted {
+            seq: 0,
+            logical_offset: offset,
+            len,
+            window: vec![],
+            crc32c: 0,
+        }))
+    };
+    assert!(validate_event(&posted(1 << 20, 0), 1 << 20).is_ok());
+    assert!(validate_event(&posted(1, u64::MAX - 1), 1 << 20).is_ok());
+    assert_eq!(
+        validate_event(&posted(0, 0), 1 << 20).map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(
+        validate_event(&posted((1 << 20) + 1, 0), 1 << 20).map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(
+        validate_event(&posted(2, u64::MAX), 1 << 20).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    let mut w = posted(5, 0);
+    if let Some(Event::WindowPosted(p)) = w.event.as_mut() {
+        p.window = vec![1];
+    }
+    assert_eq!(
+        validate_event(&w, 1 << 20).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    let grant = |g: Vec<u32>| {
+        ev(Event::WindowGrant(WindowGrant {
+            grants: g
+                .into_iter()
+                .map(|s| WindowGrantEntry {
+                    window_seq: s,
+                    remote_window: vec![],
+                })
+                .collect(),
+        }))
+    };
+    assert!(validate_event(&grant(vec![8, 9]), 1 << 20).is_ok());
+    assert_eq!(
+        validate_event(&grant(vec![]), 1 << 20).map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(
+        validate_event(&grant(vec![8, 8]), 1 << 20).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        validate_event(&StreamEvent { event: None }, 1 << 20).map_err(ExecError::name),
+        Err("Missing")
+    );
+}
+
+fn permit() -> FinalValidationPermit {
+    FinalValidationPermit {
+        permit_id: vec![0xDD; 16],
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        target: Some(PermitTarget {
+            kind: Some(permit_target::Kind::Put(PermitPut {
+                commit_id: COMMIT.to_vec(),
+            })),
+        }),
+        exec: Some(exec_ref()),
+        actual_len: 5,
+        digest: Some(Digest {
+            alg: DIGEST_SHA256,
+            value: vec![0xEE; 32],
+        }),
+        content_md5: vec![0x5D; 16],
+        checksums: vec![ChecksumValue {
+            algorithm: b"CRC32C".to_vec(),
+            value: vec![1, 2, 3, 4],
+        }],
+        validated: 0b11,
+        issuer: Some(InstanceRef {
+            instance_id: vec![0x12; 16],
+            generation: 1,
+        }),
+        auth: Some(PermitAuth {
+            alg: 1,
+            key_ref: vec![1; 8],
+            value: vec![2; 32],
+        }),
+    }
+}
+
+#[test]
+fn permit_binding_both_halves() {
+    let s = scope();
+    let x = exec_ref();
+    let cx = PermitContext {
+        scope: &s,
+        exec: &x,
+        commit_id: &COMMIT,
+        total_len: 5,
+    };
+    assert!(validate_permit_binding(&permit(), &cx).is_ok());
+    type M = fn(&mut FinalValidationPermit);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str, RpcStatus)] = &[
+        ("zero permit id", |p| p.permit_id = vec![0; 16], "BadId", RpcStatus::ProtocolViolation),
+        ("other tenant", |p| p.tenant = vec![0x10; 16], "NamespaceMismatch", RpcStatus::NamespaceMismatch),
+        ("other namespace", |p| p.namespace = vec![0x23; 16], "NamespaceMismatch", RpcStatus::NamespaceMismatch),
+        ("other commit", |p| p.target = Some(PermitTarget { kind: Some(permit_target::Kind::Put(PermitPut { commit_id: vec![0xC1; 16] })) }), "PermitBinding", RpcStatus::PermitMismatch),
+        ("unknown target", |p| p.target = Some(PermitTarget { kind: None }), "UnknownVariant", RpcStatus::ProtocolViolation),
+        ("stale execution generation", |p| p.exec.as_mut().expect("e").execution_generation = 40, "PermitBinding", RpcStatus::PermitMismatch),
+        ("other worker", |p| p.exec.as_mut().expect("e").worker = vec![0x98; 16], "PermitBinding", RpcStatus::PermitMismatch),
+        ("length differs from StreamEnd", |p| p.actual_len = 6, "PermitBinding", RpcStatus::PermitMismatch),
+        ("digest alg", |p| p.digest.as_mut().expect("d").alg = 2, "BadCode", RpcStatus::ProtocolViolation),
+        ("digest 31 bytes", |p| p.digest.as_mut().expect("d").value = vec![1; 31], "Length", RpcStatus::ProtocolViolation),
+        ("md5 15 bytes", |p| p.content_md5 = vec![1; 15], "Length", RpcStatus::ProtocolViolation),
+        ("9 checksums", |p| p.checksums = vec![p.checksums[0].clone(); 9], "Length", RpcStatus::ProtocolViolation),
+        ("non-ascii algorithm", |p| p.checksums[0].algorithm = vec![0xC3, 0xA9], "Length", RpcStatus::ProtocolViolation),
+        ("unknown validated bit", |p| p.validated = 0x20, "BadCode", RpcStatus::ProtocolViolation),
+        ("no issuer", |p| p.issuer = None, "Missing", RpcStatus::ProtocolViolation),
+        ("no auth", |p| p.auth = None, "Missing", RpcStatus::ProtocolViolation),
+        ("empty auth", |p| p.auth.as_mut().expect("a").value.clear(), "Length", RpcStatus::ProtocolViolation),
+    ];
+    for (what, m, name, status) in deny {
+        let mut p = permit();
+        m(&mut p);
+        let r = validate_permit_binding(&p, &cx).expect_err(what);
+        assert_eq!((r.name(), r.status()), (*name, *status), "{what}: {r:?}");
+    }
+}
+
+#[test]
+fn no_permit_is_accepted_until_an_auth_algorithm_is_registered() {
+    // SEAM-08 OD-RPC-08: no unauthenticated default (plan D14). A permit that binds correctly is still refused, for every
+    // algorithm code, because 0.5 registers none.
+    let s = scope();
+    let x = exec_ref();
+    let cx = PermitContext {
+        scope: &s,
+        exec: &x,
+        commit_id: &COMMIT,
+        total_len: 5,
+    };
+    for alg in [0, 1, 2, u32::MAX] {
+        let mut p = permit();
+        p.auth.as_mut().expect("a").alg = alg;
+        assert!(validate_permit_binding(&p, &cx).is_ok());
+        assert_eq!(
+            validate_permit(&p, &cx),
+            Err(ExecError::PermitAuthUnsupported { alg })
+        );
+        assert_eq!(
+            ExecError::PermitAuthUnsupported { alg }.status(),
+            RpcStatus::PermitMismatch
+        );
+    }
+    // A binding defect is reported before the algorithm.
+    let mut p = permit();
+    p.actual_len = 6;
+    assert_eq!(
+        validate_permit(&p, &cx).map_err(ExecError::name),
+        Err("PermitBinding")
+    );
+}
+
+#[test]
+fn completed_and_reconcile() {
+    let committed = || CommittedOutcome {
+        internal_generation: vec![0x77; 16],
+        public_version_id: b"null".to_vec(),
+        etag: b"\"e\"".to_vec(),
+        commit_id: COMMIT.to_vec(),
+    };
+    let done = |kind: outcome::Kind, required: bool, persisted: Vec<u8>| Completed {
+        outcome: Some(Outcome { kind: Some(kind) }),
+        audit: Some(AuditEvidence {
+            required,
+            persisted,
+        }),
+    };
+    assert!(
+        validate_completed(
+            &done(outcome::Kind::Committed(committed()), true, vec![1; 8]),
+            TargetKind::Put,
+            &COMMIT
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_completed(
+            &done(
+                outcome::Kind::ReadDone(ReadDone {
+                    bytes_sent: 10,
+                    checksum_verified: true
+                }),
+                false,
+                vec![]
+            ),
+            TargetKind::Read,
+            &COMMIT
+        )
+        .is_ok()
+    );
+    let err = |c: Completed, k| validate_completed(&c, k, &COMMIT).map_err(ExecError::name);
+    // MVP §12 L854: no success without the required audit evidence
+    assert_eq!(
+        err(
+            done(outcome::Kind::Committed(committed()), true, vec![]),
+            TargetKind::Put
+        ),
+        Err("Missing")
+    );
+    assert_eq!(
+        err(
+            done(outcome::Kind::Committed(committed()), false, vec![]),
+            TargetKind::Read
+        ),
+        Err("BodyMismatch")
+    );
+    let mut other = committed();
+    other.commit_id = vec![0xC1; 16];
+    assert_eq!(
+        err(
+            done(outcome::Kind::Committed(other), false, vec![]),
+            TargetKind::Put
+        ),
+        Err("Inconsistent")
+    );
+    let mut long = committed();
+    long.public_version_id = vec![b'1'; 28];
+    assert_eq!(
+        err(
+            done(outcome::Kind::Committed(long), false, vec![]),
+            TargetKind::Put
+        ),
+        Err("Length")
+    );
+    assert_eq!(
+        err(
+            Completed {
+                outcome: Some(Outcome { kind: None }),
+                audit: None
+            },
+            TargetKind::Put
+        ),
+        Err("UnknownVariant")
+    );
+    use reconcile_result::Outcome as R;
+    let rr = |o| ReconcileResult { outcome: Some(o) };
+    assert!(validate_reconcile_result(&rr(R::Committed(committed())), true).is_ok());
+    assert!(validate_reconcile_result(&rr(R::Fenced(Fenced {})), true).is_ok());
+    assert!(validate_reconcile_result(&rr(R::Pending(Pending {})), false).is_ok());
+    assert_eq!(
+        validate_reconcile_result(&rr(R::Pending(Pending {})), true).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        validate_reconcile_result(&ReconcileResult { outcome: None }, true)
+            .map_err(ExecError::name),
+        Err("Missing")
+    );
+}
+
+#[test]
+fn cancels() {
+    let c = |reason, tr: Option<u32>, detail: &str| Cancel {
+        reason,
+        transport_reason: tr,
+        fence_seq: 0,
+        detail: detail.to_owned(),
+    };
+    assert!(validate_cancel(&c(1, None, "client gone")).is_ok());
+    assert!(validate_cancel(&c(CANCEL_TRANSPORT, Some(7), "")).is_ok());
+    assert!(
+        validate_cancel(&c(99, None, "")).is_ok(),
+        "an unknown reason still cancels"
+    );
+    assert_eq!(
+        validate_cancel(&c(0, None, "")).map_err(ExecError::name),
+        Err("BadCode")
+    );
+    assert_eq!(
+        validate_cancel(&c(CANCEL_TRANSPORT, None, "")).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        validate_cancel(&c(3, Some(1), "")).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        validate_cancel(&c(1, None, &"x".repeat(257))).map_err(ExecError::name),
+        Err("Length")
+    );
+}

@@ -1,0 +1,346 @@
+// x-nv-stx-seam: SEAM-08
+// x-nv-stx-seam-version: 0.5
+//
+// nvrpc/1 exec service (C1) bodies, SEAM-08 0.5 (§3.9-§3.14): the walking-skeleton subset of ReserveCredits,
+// ReleaseCredits, Dispatch (DelegatedOperation) and Reconcile, the exec stream events, CANCEL, and the
+// FinalValidationPermit (OD-RPC-17: this seam owns that message). The SEAM-09 wire forms (TransportPlan, window events,
+// StreamEnd, PayloadChannelToken) are here per SEAM-09 OD-TR-17 (a); their semantics are SEAM-09's. Members not yet
+// fixed are `reserved` field numbers, so later slices add them without renumbering. Field numbers are append-only and
+// never reused (§5). `nv-stx-rpc::proto::exec` mirrors this file by hand until an `xtask codegen` generator is
+// registered, and the golden fixtures in fixtures/exec.v1/ hold the two together.
+//
+// Foreign types are carried as their owners' encodings in bounded `bytes` (§3.2): S3OperationWire (SEAM-07 §3.9),
+// ContextClaim v1 (SEAM-02 §3.13), ScopedCapability (SEAM-14 §3.15), WriterFenceRef, PublicVersionId, ETag and the
+// representation tag (SEAM-02), AuditRef (SEAM-18), RemoteWindowRef and WindowRef (SEAM-09, provider-private). This
+// file fixes only their carriage and size bounds; each owner's decoder enforces its own, possibly tighter, bounds.
+// Every 16-byte identity is a SEAM-02 TypedId's bytes (all zeros invalid). Every SEAM-02 generation is a uint64 and
+// 0 is malformed (§3.5).
+
+syntax = "proto3";
+
+package nvstx.rpc.v1;
+
+import "rpc/v1/common.proto";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Requests (Envelope.body) and their responses (ResponseEnvelope.body)
+// ---------------------------------------------------------------------------------------------------------------
+
+// EXEC method 1 (§3.9). Response: CreditGrant, or DECLINED_OVERLOAD / DECLINED_INELIGIBLE with no body.
+message ReserveCredits {
+  uint32 op_class = 1;                        // OpClass: 1 READ, 2 WRITE, 3 META (the §3.12 reserved share); 0 and
+                                              // unknown codes are PROTOCOL_VIOLATION
+  uint64 est_bytes = 2;
+  uint64 est_cpu_us = 3;
+  bytes namespace = 4;                        // 16-byte NamespaceId; equals Envelope.scope.namespace
+}
+
+message CreditGrant {
+  uint64 grant_id = 1;                        // CreditGrantId, never 0; single use
+  uint32 credits = 2;                         // >= 1
+  uint64 staging_bytes = 3;                   // bounds the payload windows in flight for the execution
+  uint32 ttl_ms = 4;                          // relative; never 0
+}
+
+// EXEC method 2. Response: OK with no body.
+message ReleaseCredits {
+  uint64 grant_id = 1;                        // never 0
+}
+
+// EXEC method 3: DelegatedOperation (§3.10). Response: the stream events below, then a terminal ResponseEnvelope:
+// OK with Completed, or a failure status with its ErrorStatus.
+message Dispatch {
+  bytes op = 1;                               // S3OperationWire (SEAM-07 §3.9), 1..=16384 bytes
+  bytes context = 2;                          // ContextClaim v1 (SEAM-02 §3.13), 1..=8192 bytes
+  bytes capability = 3;                       // ScopedCapability token (SEAM-14 §3.15), 1..=2048 bytes
+  bytes capability_id = 4;                    // 16-byte ScopedCapabilityId (SEAM-02 0x00D6)
+  OriginalRequestEvidence evidence = 5;       // required
+  PinnedGenerations pins = 6;                 // required
+  TargetIdentity target = 7;                  // required
+  CreditRef credit = 8;                       // required
+  TransportPlan transport = 9;                // required
+  RouteDecisionRecord route = 10;             // required
+  reserved 11;                                // hooks: HookCorrelation (SEAM-16 wire form)
+  reserved 12;                                // direct: DirectClientTransfer (M2, feature bit 8)
+}
+
+// The original request (§3.10, INV-RPC-19/-20): byte-exact, never normalized; no Authorization header value and no
+// secret key. A presigned query keeps X-Amz-Signature byte-exact as secret-class data (OD-RPC-16 default).
+message OriginalRequestEvidence {
+  bytes method = 1;                           // 1..=16 bytes
+  bytes host = 2;                             // 1..=255 bytes, as signed
+  bytes raw_path = 3;                         // 1..=4096 bytes
+  bytes raw_query = 4;                        // 0..=8192 bytes
+  repeated bytes signed_header_names = 5;     // <= 64 entries, each 1..=128 bytes, as signed
+  repeated bytes signed_header_values = 6;    // the same count, in the same order; each <= 8192 bytes
+  bytes credential_scope = 7;                 // 1..=128 bytes: <date>/<region>/<service>/aws4_request
+}
+
+// The pinned generations (§3.10). Each is a SEAM-02 generation; 0 is malformed.
+message PinnedGenerations {
+  uint64 bucket_pipeline = 1;
+  uint64 provider_profile = 2;
+  uint64 policy = 3;
+  uint64 binding = 4;
+  uint64 placement = 5;
+  uint64 topology = 6;
+  uint64 configuration = 7;
+  uint64 namespace_epoch = 8;                 // equals Envelope.scope.namespace_epoch
+  optional uint64 lock_policy = 9;            // present only when a prefix lock policy applies; 0 is malformed
+  bytes writer_fence = 10;                    // SEAM-02 WriterFenceRef DM-CBE, <= 64 bytes; empty when no writer lock
+}
+
+// Dispatch-time target (§3.10). A mutation carries no CommitId here: the storage kernel allocates it at W1 and
+// returns it in Accepted.commit_id (OD-RPC-10). A message with no known variant is refused, never ignored (INV-RPC-05).
+message TargetIdentity {
+  oneof kind {
+    ReadTarget read = 1;
+    PutTarget put = 2;
+  }
+  reserved 3 to 7;                            // part, complete, copy, delete, metadata (§3.10, §3.15)
+}
+
+message ReadTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
+  bytes generation = 3;                       // 16-byte InternalGenerationId, resolved before the capability (§3.8)
+  ByteRange range = 4;                        // absent = the whole object
+}
+
+message PutTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes
+  optional uint64 declared_len = 3;           // the request's declared decoded length, when known
+}
+
+// SEAM-02 ByteRange [start, end_exclusive); start <= end_exclusive.
+message ByteRange {
+  uint64 start = 1;
+  uint64 end_exclusive = 2;
+}
+
+// §3.10 credit reference. Baseline: an explicit grant (OD-RPC-15).
+message CreditRef {
+  oneof kind {
+    uint64 grant_id = 1;                      // a CreditGrant.grant_id, never 0
+  }
+  reserved 2;                                 // ReserveInline, feature bit 12 only (OD-RPC-15)
+}
+
+// SEAM-09 §3.9 transport plan, SEAM-09 wire form (OD-TR-17). On local_ipc the plan carries no TransferDescriptor:
+// the descriptor's bindings are this Dispatch's own fields (Envelope scope and ids, target, pins, route.chosen) and
+// Accepted.exec, and its only further content, provider addressing, does not exist on a local channel (SEAM-09 0.11
+// §3.7). Field 9 holds the descriptor for remote legs.
+message TransportPlan {
+  uint32 kind = 1;                            // SEAM-09 TransportKind code; 0 and unknown codes are refused
+  uint32 protection = 2;                      // SEAM-09 FabricProtection code; 0 and unknown codes are refused
+  uint32 suite = 3;                           // FabricSuiteId, only with EncryptedFabric; otherwise 0
+  uint32 window_size = 4;                     // bytes: a power of two, 65536..=16777216 (SEAM-09 §3.9)
+  uint32 initial_window_credits = 5;          // 1..=65535
+  uint32 class = 6;                           // SEAM-02 payload-class code, 0x0401..=0x0404
+  uint32 digest_alg = 7;                      // permit digest algorithm: 1 SHA-256 (OD-RPC-12); unknown refused
+  bytes release_token = 8;                    // TL-01 (GET) only, <= 256 bytes; empty otherwise (SEAM-09 §3.9)
+  reserved 9;                                 // descriptor: TransferDescriptor (SEAM-09 §3.7), remote legs
+}
+
+// §3.11 route record: diagnostic, no hint contents. An unknown nonzero reason or fallback code is kept (a newer LB
+// may know more reasons); 0 for `reason` is malformed.
+message RouteDecisionRecord {
+  uint32 attempt = 1;                         // equals Envelope.ids.route_attempt
+  InstanceRef chosen = 2;                     // required; the receiving worker
+  uint32 reason = 3;                          // SelectionReason 1..=10 (§3.11)
+  uint64 band_floor_us = 4;
+  uint64 band_ceiling_us = 5;                 // >= band_floor_us
+  uint32 candidates_considered = 6;           // 1..=8 (MAX_CANDIDATES)
+  uint32 fallback = 7;                        // 0 none, 1 HintMiss, 2 HintStale, 3 IndexLag, 4 ScorerUnavailable
+}
+
+// EXEC method 4 (§3.9, §3.19). Idempotent: repeated calls return the same definitive outcome.
+// Response: ReconcileResult.
+message Reconcile {
+  bytes commit_id = 1;                        // 16-byte CommitId; also in Envelope.ids.commit_id
+  bool fence_if_unpublished = 2;
+}
+
+message ReconcileResult {
+  oneof outcome {
+    CommittedOutcome committed = 1;
+    Fenced fenced = 2;
+    Pending pending = 3;                      // only when fence_if_unpublished = false
+  }
+}
+
+message Fenced {}
+
+message Pending {}
+
+// The terminal OK response body of a Dispatch (§3.9 Completed): success only after the required audit and validation
+// evidence (MVP §12 L854).
+message Completed {
+  Outcome outcome = 1;                        // required
+  AuditEvidence audit = 2;                    // required
+}
+
+message Outcome {
+  oneof kind {
+    CommittedOutcome committed = 1;
+    ReadDone read_done = 2;
+  }
+  reserved 3, 4;                              // part_staged, meta (§3.9)
+}
+
+message CommittedOutcome {
+  bytes internal_generation = 1;              // 16-byte InternalGenerationId
+  bytes public_version_id = 2;                // SEAM-02 text form ("null" or 27 characters); empty = none
+  bytes etag = 3;                             // SEAM-02 ETag bytes, 1..=64
+  bytes commit_id = 4;                        // 16-byte CommitId
+}
+
+message ReadDone {
+  uint64 bytes_sent = 1;
+  bool checksum_verified = 2;
+}
+
+// SEAM-18 audit evidence (§3.9).
+message AuditEvidence {
+  bool required = 1;
+  bytes persisted = 2;                        // SEAM-18 AuditRef bytes, <= 64; empty = none; required when `required`
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Exec stream events (EVENT frames, §3.3, §3.9)
+// ---------------------------------------------------------------------------------------------------------------
+
+message StreamEvent {
+  oneof event {
+    Accepted accepted = 1;                    // worker
+    WindowGrant window_grant = 2;             // receiver: LB for GET, worker for PUT
+    WindowPosted window_posted = 3;           // producer: worker for GET, LB for PUT
+    WindowReleased window_released = 4;       // consumer
+    StreamEnd stream_end = 5;                 // payload producer, before the permit (PUT) or Completed (GET)
+    FinalValidationPermit final_validation_permit = 7;  // LB (§3.14)
+  }
+  reserved 6;                                 // progress
+  reserved 8 to 15;                           // load and invalidation events of other services
+}
+
+// §3.5 execution reference, minted by the worker at Accepted.
+message ExecutionRef {
+  bytes worker = 1;                           // 16-byte InstanceId
+  uint64 instance_generation = 2;             // never 0
+  uint64 execution_generation = 3;            // never 0; strictly increasing per worker instance
+}
+
+message Accepted {
+  ExecutionRef exec = 1;                      // required
+  bytes commit_id = 2;                        // 16-byte CommitId: present exactly for a Put target, absent for Read
+  repeated WindowGrantEntry windows = 3;      // the first staging grant (PUT); empty for GET
+  HeadConfirm head = 4;                       // present exactly for a Read target
+  PayloadChannelToken payload_bind = 5;       // present on every Accepted of a local_ipc plan (SEAM-09 §3.13)
+}
+
+// GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).
+message HeadConfirm {
+  bytes internal_generation = 1;              // 16-byte InternalGenerationId; equals the dispatched generation
+  uint64 length = 2;                          // logical length
+  bytes representation = 3;                   // SEAM-02 representation tag DM-CBE, <= 64 bytes
+  bytes etag = 4;                             // 1..=64 bytes
+}
+
+message PayloadChannelToken {
+  bytes namespace = 1;                        // 16-byte NamespaceId; equals Envelope.scope.namespace
+  bytes token = 2;                            // 32 bytes, single use
+  uint32 ttl_ms = 3;                          // 1..=10000
+}
+
+message WindowGrantEntry {
+  uint32 window_seq = 1;
+  bytes remote_window = 2;                    // SEAM-09 RemoteWindowRef, provider-private, <= 4096 bytes; empty on
+                                              // local_ipc, where windows are framed on the payload channel
+}
+
+message WindowGrant {
+  repeated WindowGrantEntry grants = 1;       // 1..=65535 entries
+}
+
+message WindowPosted {
+  uint32 seq = 1;
+  uint64 logical_offset = 2;
+  uint32 len = 3;                             // 1..=window_size
+  bytes window = 4;                           // SEAM-09 WindowRef, <= 4096 bytes; empty on local_ipc
+  uint32 crc32c = 5;
+}
+
+message WindowReleased {
+  uint32 seq = 1;
+}
+
+message StreamEnd {
+  uint64 total_len = 1;
+}
+
+// §3.14 final-validation permit (OD-RPC-17). No wall-clock expiry: the worker applies the relative permit wait on its
+// own monotonic clock (INV-RPC-27).
+message FinalValidationPermit {
+  bytes permit_id = 1;                        // 16-byte PermitNonce, random; not a SEAM-02 ID kind
+  bytes tenant = 2;                           // 16-byte TenantId; equals the stream scope
+  bytes namespace = 3;                        // 16-byte NamespaceId; equals the stream scope
+  PermitTarget target = 4;                    // required
+  ExecutionRef exec = 5;                      // required; equals Accepted.exec
+  uint64 actual_len = 6;                      // equals StreamEnd.total_len
+  Digest digest = 7;                          // required
+  bytes content_md5 = 8;                      // 16 bytes
+  repeated ChecksumValue checksums = 9;       // <= 8 entries
+  uint32 validated = 10;                      // SEAM-05 ValidatedChecks bits 0-4; any other bit is malformed
+  InstanceRef issuer = 11;                    // required; the LB instance
+  PermitAuth auth = 12;                       // required (OD-RPC-08 (b))
+}
+
+message PermitTarget {
+  oneof kind {
+    PermitPut put = 1;
+  }
+  reserved 2;                                 // part
+}
+
+message PermitPut {
+  bytes commit_id = 1;                        // 16-byte CommitId; equals Accepted.commit_id
+}
+
+message Digest {
+  uint32 alg = 1;                             // 1 SHA-256 (OD-RPC-12); equals TransportPlan.digest_alg
+  bytes value = 2;                            // 32 bytes
+}
+
+// A validated x-amz-checksum-* value (SEAM-07 vocabulary): the algorithm's S3 name, e.g. "CRC32C".
+message ChecksumValue {
+  bytes algorithm = 1;                        // 1..=16 bytes, ASCII
+  bytes value = 2;                            // 1..=64 bytes
+}
+
+// OD-RPC-08 (b): a MAC or signature under the LB service identity, verifiable after the session ends. No algorithm is
+// registered in 0.5, so a receiver refuses every permit until one is (SEAM-08 OD-RPC-08; never an unauthenticated
+// default).
+message PermitAuth {
+  uint32 alg = 1;
+  bytes key_ref = 2;                          // 1..=64 bytes
+  bytes value = 3;                            // 1..=512 bytes
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// CANCEL (0x20, §3.3, §3.17)
+// ---------------------------------------------------------------------------------------------------------------
+
+// CancelReason codes (append-only; an unknown code still cancels and is read as CLIENT_ABORT, §5 staged rollout):
+//   1 CLIENT_ABORT    client disconnect or abort
+//   2 DEADLINE        the LB's deadline expired
+//   3 PAYLOAD_INVALID signature, trailer, checksum or length invalid; the worker abandons and never publishes
+//   4 DRAIN           worker drain
+//   5 REVOKED         capability, admission or session revoked
+//   6 TRANSPORT       SEAM-09 StreamAbort; transport_reason carries the TR code
+message Cancel {
+  uint32 reason = 1;                          // 0 is malformed
+  optional uint32 transport_reason = 2;       // SEAM-09 TR code; present exactly when reason is TRANSPORT
+  uint64 fence_seq = 3;                       // SEAM-09 §3.9; 0 on a cancel that is not a transport abort
+  string detail = 4;                          // <= 256 bytes; operator detail, never a secret
+}

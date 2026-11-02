@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (RPC client: selects the execution worker, mints and attaches scoped capabilities, owns relay windows, issues final-validation permits, consumes load reports and placement hints). **nv-stx-storage** (RPC server: execution worker, host of the CP-019 metadata adapter endpoint, load-report producer, both ends of storage-to-storage protection and source-fetch messages). **nv-stx-agent** with its built-in management host (supervises both roles, delivers the configuration generations this seam pins, triggers drain; never on the request path). **nv-stx-verifier** (issues the signed scoped admission results that session authentication checks; never per request). **nv-stx-kms** (indirect only: key availability and key-cache readiness feed worker eligibility; it is never reached over, and no key material is carried by, this seam). **nv-stx-console** (distributes the signed core packages whose RPC versions must interoperate during rollout; no request-path role). **Extension host** (`crates/nv-stx-extension`, inside nv-stx-lb and nv-stx-storage) and **isolated plugin workers** (binding and runtime requirements feed eligibility; gates are enforced at the data-serving worker; plugin workers never speak this protocol). **nv-stxctl** (reads routing diagnostics and sets routing/transport configuration through SEAM-17). **nv-stx-plugin** and **pdk-mcp** (run real-card scenarios and named channel faults that exercise this seam through the PDK; never speak it directly). The service names `nv-stx-console` and `nv-stx-verifier` are a [PROPOSED] decision (named by product owner 31 Oct 2026); the architecture describes these services (MVP §3 L169; MVP §21 L1566) without naming them |
 | Owning crates | `crates/nv-stx-rpc` (frame codec, envelope, message schemas, sans-I/O session state machine, feature registry, status codes) |
 | Consuming crates/services | `services/nv-stx-lb` (route engine, exec client, meta client, load consumer), `services/nv-stx-storage` (exec server, meta server host, load producer, peer client and server), `crates/nv-stx-transport` (carries frames over Unix-domain and mTLS channels; payload windows), `crates/nv-stx-kernel` (capability minting/validation, guards), `crates/nv-stx-object-io` (write/read engine behind `Dispatch`), `crates/nv-stx-admission` (credits), `crates/nv-stx-telemetry` (trace context, metrics), `crates/nv-stx-topology` (worker identity, load model, CP-013 scorer trait), `providers/cp-013-placement`, `providers/cp-015-nvidia-transport`, `providers/cp-019-tikv-metadata`, `providers/cp-021-s3`, `crates/nv-stx-testkit` |
-| Machine-readable schemas | `schemas/rpc/v1/envelope.proto`, `schemas/rpc/v1/exec.proto`, `schemas/rpc/v1/meta.proto`, `schemas/rpc/v1/load.proto`, `schemas/rpc/v1/peer.proto`, `schemas/rpc/features.toml` (feature-bit registry), `schemas/rpc/v1/fixtures/` (golden frames), `schemas/errors/rpc.v1.toml` (registered `RPC_*` codes, SEAM-20 registry fragment, §6.1), `schemas/errors/rpc-status.toml` (`RpcStatus` to SEAM-20 kind mapping, shared with ERR), `schemas/config/rpc.v1.schema.json` (tunables, shared with DEP) (all to be created). Imported, owned elsewhere: `schemas/errors/error-status.v1.proto` (SEAM-20 `ErrorStatus`), `schemas/rpc/md-lb-adapter.v1.proto` (SEAM-03 C2 logical messages), `schemas/records/pf-durability-receipt.v1.toml` (SEAM-04 `DurabilityReceipt` encoding carried in C4 `StageReceipt`). The permit is message `FinalValidationPermit` in `schemas/rpc/v1/exec.proto` |
+| Machine-readable schemas | `schemas/rpc/v1/envelope.proto`, `schemas/rpc/v1/common.proto` (0.5: `InstanceRef`, shared by `envelope.proto` and `exec.proto`), `schemas/rpc/v1/exec.proto` (0.5: the walking-skeleton subset), `schemas/rpc/v1/meta.proto`, `schemas/rpc/v1/load.proto`, `schemas/rpc/v1/peer.proto`, `schemas/rpc/features.toml` (feature-bit registry), `schemas/rpc/v1/fixtures/` (golden frames), `schemas/errors/rpc.v1.toml` (registered `RPC_*` codes, SEAM-20 registry fragment, §6.1), `schemas/errors/rpc-status.toml` (`RpcStatus` to SEAM-20 kind mapping, shared with ERR), `schemas/config/rpc.v1.schema.json` (tunables, shared with DEP) (all to be created). Imported, owned elsewhere: `schemas/errors/error-status.v1.proto` (SEAM-20 `ErrorStatus`), `schemas/rpc/md-lb-adapter.v1.proto` (SEAM-03 C2 logical messages), `schemas/records/pf-durability-receipt.v1.toml` (SEAM-04 `DurabilityReceipt` encoding carried in C4 `StageReceipt`). The permit is message `FinalValidationPermit` in `schemas/rpc/v1/exec.proto` |
 | Architecture sources | MVP §1 (L10, L34, L38); §3 (L106-L129, L155-L174, L218-L236, L258-L283); §4 (L288-L302, L333-L339); §6 (L387, L420-L500); §7 (L504, L511, L562-L570); §8 (L582); §9 (L590-L613); §11 (L756, L770, L776, L810); §12 (L816-L973); §15 (L1077); §16 (L1099, L1163); §17 (L1199); §18 (L1233-L1234, L1253, L1303-L1317, L1340, L1364); §19 (L1392, L1400); §20 (L1473, L1509, L1524); §21 (L1554-L1585, incl. L1566, L1576, L1582); §22 (L1600-L1641); §23 (L1678, L1684); CONF L11, §1.1-§1.4, §5-§5.2, §6, §12, §14, §15.4; MKT §2, §3, §5, §6, §9, §12, §16, §17; CPD L7, L76, L153-L161, L242-L244; COV L22, L33, L51-L52, L63, L91, L121; ADMIN L128, L214, L253, L301; PDE L35, L41-L45, L131, L139-L155 (L145-L149); DIST L123, L136; PCFG L93, L111; NVI §5 L152; CHECK L66, L86, L99; FPC L108; FUTURE-AI-DATA-CENTER-PLAN §3 L50, §6 L91-L97 |
 
 ## 1 Purpose and boundary
@@ -171,16 +171,19 @@ crates/nv-stx-rpc/
                     # src/proto.rs and FeatureSet in src/features.rs, each held to its schema by golden fixtures
                     # from an independent reference ([DESIGN] interim, as nv-stx-extension's nvwk/1 bodies)
   src/lib.rs        # pub const SEAM_VERSION: &str = "0.3";
-  src/proto.rs      # 0.2: Hello, HelloAck and the carried wire forms (envelope.proto)
+  src/proto.rs      # 0.2: Hello, HelloAck and the carried wire forms (envelope.proto); 0.5: RequestIds,
+                    # EnvelopeScope, Envelope, ResponseEnvelope; src/proto/exec.rs mirrors exec.proto
   src/hello.rs      # 0.2: HELLO / HELLO_ACK structural validation and negotiation (§3.6 rules 6-7)
   src/machine.rs    # 0.3: the sans-I/O session state machine (§3.6 rules 8-12): handshake gate, stream table,
                     # event credits, PING/PONG, GOAWAY drain; time is a caller-supplied monotonic millisecond count
   src/frame.rs      # 24-byte header codec, FrameType, FrameFlags
-  src/envelope.rs   # Envelope, RequestIds, EnvelopeScope (RemainingBudget is nv_stx_errors')
+  src/envelope.rs   # Envelope, RequestIds, EnvelopeScope (RemainingBudget is nv_stx_errors'); 0.5: the prost
+                    # forms are in src/proto.rs and the EXEC rules in src/exec.rs; this module arrives with META
   src/ids.rs        # RouteAttemptId, ExecutionRef, PermitNonce, StageNonce, SessionNonce, CreditGrantId (§3.5)
   src/features.rs   # FeatureSet (u128) generated from schemas/rpc/features.toml
   src/session.rs    # sans-I/O session: handshake, stream table, credits, ping, goaway
-  src/exec.rs       # exec messages + LB-side and worker-side operation state machines
+  src/exec.rs       # exec messages + LB-side and worker-side operation state machines; 0.5: the structural
+                    # rules (§3.28); the state machines follow (WP-D0-16 P5-2)
   src/meta.rs       # C2 envelope wrappers for the SEAM-03 md-lb-adapter.v1 logical messages (§3.20)
   src/load.rs       # LoadReport
   src/peer.rs       # storage-to-storage messages
@@ -1273,6 +1276,128 @@ state, negotiated feature set per peer, frames rejected by reason, reconcile out
 | Local placement is a measured-cost candidate, not automatic affinity; `nv-stx-lb` may still choose a remote worker | [ARCH] (MVP §12 L934) |
 | If the local storage role fails, the LB may choose eligible remote workers only while namespace authority and required metadata stay healthy; a single-node development installation becomes unavailable when those are lost | [ARCH] (MVP §3 L236) |
 
+### 3.28 Exec wire forms and structural rules (0.5)
+
+0.5 fixes the field numbers that §3.4 and §3.9-§3.14 leave to the schema (WP-D0-16 P5-1). It covers the request
+envelope (`envelope.proto`: `RequestIds`, `EnvelopeScope`, `Envelope`, `ResponseEnvelope`) and the walking-skeleton
+subset of the exec service (`exec.proto`). The subset is:
+- `ReserveCredits`/`CreditGrant`, `ReleaseCredits`, `Dispatch` with targets `Read` and `Put`, and `Reconcile`/`ReconcileResult`;
+- the events `Accepted`, `WindowGrant`, `WindowPosted`, `WindowReleased`, `StreamEnd` and `FinalValidationPermit`;
+- the terminal `Completed`, and `CANCEL`.
+
+Every member not yet fixed is a `reserved` field number (the targets part, complete, copy, delete and metadata; the
+`progress` event; `ReserveInline`; hooks; direct cuObject), so later slices add members without renumbering.
+`InstanceRef` moves unchanged to `common.proto`, so that `envelope.proto` can import `exec.proto`: the package, name
+and field numbers are the same, and the wire does not change. Field numbers are append-only (§5). All of §3.28 is
+[PROPOSED].
+
+**Framing rules**
+- **Responses.** `Completed` is the body of the terminal `OK` `ResponseEnvelope` of a `Dispatch`. A failure is a
+  terminal `ResponseEnvelope` with a non-`OK` status, its `ErrorStatus` and no body (§3.9 "terminal Completed or
+  failure status"). `ReleaseCredits` answers `OK` with no body.
+- **Body numbering.** The `Envelope` body members are 16-19 (EXEC 1-4) and the `ResponseEnvelope` members 16-18.
+  Numbers 20-63 (19-63 in the response) are reserved for the META, LOAD and PEER bodies. A body that does not belong
+  to `(service, method)` is `PROTOCOL_VIOLATION`.
+- **Services served.** In 0.5, `nv-stx-rpc` serves EXEC (service 1) only. Every other service, including the
+  reserved 5 `BROKER` (OD-RPC-18), and every unknown method is `METHOD_UNSUPPORTED`.
+
+**Request envelope rules**
+- `required` lies within the session's negotiated feature set, else `REQUIRED_FEATURE_UNKNOWN` (INV-RPC-05).
+- `delegation_depth` is exactly 1 (INV-RPC-08). `route_attempt`, `budget_ms` (INV-RPC-27), `config_generation`,
+  and every scope generation and epoch are nonzero.
+- `storage_format_version` is 1..=65535. `trace` is exactly 32 bytes. `ext` is empty.
+- `ids.commit_id` is absent on `ReserveCredits`, `ReleaseCredits` and `Dispatch` (OD-RPC-10), and on `Reconcile`
+  equals the body's `commit_id`. `ReserveCredits.namespace` equals the scope's namespace (INV-RPC-01).
+- `op_class` is 1 `READ`, 2 `WRITE` or 3 `META` (the §3.12 reserved share). 0 and unknown codes are malformed.
+
+**Dispatch rules**
+- **Carriage bounds** for the opaque owner encodings. Each owner's decoder enforces its own bound, which may be
+  tighter.
+
+  | Field | Bound |
+  |---|---|
+  | `op` (S3OperationWire) | 1-16 384 bytes |
+  | `context` (ContextClaim v1) | 1-8 192 bytes |
+  | `capability` | 1-2 048 bytes |
+  | `writer_fence` (WriterFenceRef DM-CBE) | ≤ 64 bytes |
+  | `release_token` | ≤ 256 bytes |
+  | `RemoteWindowRef` / `WindowRef` | ≤ 4 096 bytes |
+  | ETag | 1-64 bytes |
+  | `PublicVersionId` text | ≤ 27 bytes |
+  | `representation`, `AuditRef` | ≤ 64 bytes |
+
+- **Original request evidence.**
+  - Bounds: method 1-16 bytes, host 1-255, raw path 1-4 096, raw query ≤ 8 192, credential scope 1-128.
+  - Signed headers: at most 64, each name 1-128 bytes and each value ≤ 8 192 bytes, with exactly one value per name.
+  - A signed header named `authorization` (any case) is refused: its value is never forwarded (INV-RPC-19). Byte
+    values are not normalized (INV-RPC-20).
+- **Identities and generations.** Every 16-byte identity is a SEAM-02 `TypedId`, so it is not all zeros. Every
+  pinned generation is nonzero, `lock_policy` is present only when a prefix lock policy applies, and
+  `pins.namespace_epoch` equals the scope's epoch.
+- **Targets.** A target with no known variant is refused, never ignored (INV-RPC-05). A read target carries its
+  resolved `InternalGenerationId` (§3.8: version aliases are resolved before the capability). An `ObjectKey` is
+  1-1 024 bytes of valid UTF-8, never normalized (SEAM-02 INV-DM-05). A `ByteRange` has `start <= end_exclusive`.
+- **Credit.** `credit` is an explicit `grant_id` (OD-RPC-15). `route.attempt` equals `ids.route_attempt`.
+- **Route record.** `route.chosen` is a valid `InstanceRef`; `reason` is nonzero, and an unknown nonzero
+  `reason` or `fallback` is kept, because the record is diagnostic. `band_floor_us <= band_ceiling_us`, and
+  `candidates_considered` is 1-8.
+
+**Transport plan rules (SEAM-09 wire form, OD-TR-17)**
+- `kind`, `protection` and `digest_alg` (1 SHA-256, OD-RPC-12) are known codes. `suite` is present exactly with
+  `EncryptedFabric`.
+- 0.5 serves `local_ipc` with `LocalProcess` protection only. A known other kind is refused with
+  `TRANSPORT_UNAVAILABLE` and is never served over another path (INV-RPC-04).
+- `window_size` is a power of two from 64 KiB to 16 MiB, and `initial_window_credits` is 1-65535 (SEAM-09 §3.9).
+  `class` is a SEAM-02 payload class, 0x0401-0x0404.
+- A Read plan carries a `release_token`, and a Put plan carries none.
+- On `local_ipc` the plan carries no `TransferDescriptor` (SEAM-09 0.11 §3.7). The descriptor's bindings are the
+  Dispatch's own fields and `Accepted.exec`. Field 9 holds the descriptor for remote legs.
+
+**Stream event rules**
+- **`Accepted` (all targets):**
+  - a valid `ExecutionRef`;
+  - on `local_ipc`, a `payload_bind` for the stream's namespace: a 32-byte token with a `ttl_ms` of 1-10 000.
+- **`Accepted` for a Put:** a `CommitId`, and no `head`.
+- **`Accepted` for a Read:** a `head`, and no `CommitId` and no windows.
+- **`WindowGrant`:** `window_seq` values are unique (a duplicate aborts, SEAM-09 §3.9), and on `local_ipc` every
+  provider window reference is empty.
+- **`WindowPosted`:** `len` is 1..=`window_size`, and `logical_offset + len` fits in a u64.
+- **`CANCEL`:** a reason 0 is malformed. An unknown reason still cancels (read as `CLIENT_ABORT`).
+  `transport_reason` is present exactly with `TRANSPORT`, and `detail` is ≤ 256 bytes.
+
+The order of events (an `Accepted` first, the permit after `StreamEnd`) belongs to the stream machines (WP-D0-16
+P5-2).
+
+**Permit rules (§3.14, INV-RPC-06)**
+- **Binding.** The permit binds tenant and namespace (the scope), `target.commit_id` (`Accepted.commit_id`),
+  `exec` (`Accepted.exec`) and `actual_len` (`StreamEnd.total_len`). A binding mismatch is `PERMIT_MISMATCH`, and a
+  foreign scope is `NAMESPACE_MISMATCH`.
+- **Field rules.**
+  - `digest` is SHA-256 (32 bytes) and `content_md5` is 16 bytes.
+  - At most 8 checksums, each with an ASCII algorithm name of 1-16 bytes and a value of 1-64 bytes.
+  - `validated` sets only the SEAM-05 bits 0-4.
+  - `issuer` is a valid `InstanceRef`.
+  - `auth` is `{ alg, key_ref (1-64 bytes), value (1-512 bytes) }`.
+- **No registered `auth` algorithm.** 0.5 registers no `auth.alg` (OD-RPC-08: the choice between MAC and signature,
+  and its key, is open with SEAM-13/05). A receiver therefore refuses every permit with `PERMIT_MISMATCH`, and
+  nothing publishes through a relayed upload until that decision registers an algorithm. There is never an
+  unauthenticated default.
+- **Scope.** These are structural checks only. The worker's own length and digest match is SEAM-09 §3.10, and it
+  still runs before publication.
+
+**Completion and reconciliation**
+- `Completed.outcome` matches the target: `Committed` for a Put, carrying the stream's `CommitId`, and `ReadDone`
+  for a Read.
+- `audit.required` with no `persisted` reference is refused: there is no success without the required audit
+  evidence (MVP §12 L854).
+- `ReconcileResult` `Pending` is refused after `fence_if_unpublished = true`.
+
+**Where the rules are enforced.** `nv-stx-rpc::exec` implements them: `validate_envelope`, `validate_scope`,
+`validate_dispatch`, `validate_plan`, `validate_accepted`, `validate_event`, `validate_permit_binding`,
+`validate_permit`, `validate_completed`, `validate_reconcile_result`, `validate_cancel` and
+`validate_credit_grant`. Every refusal names its §6.1 status. They are structural checks that never authorize: the
+receiving worker's §3.8 checks run after them (INV-RPC-03).
+
 ## 4 Invariants
 
 | ID | Invariant | Tag | Test |
@@ -1504,7 +1629,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 
 | ID | What | Level |
 |---|---|---|
-| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
+| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
 | CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection | unit (fuzz) |
 | CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
@@ -1597,7 +1722,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-05 | Where the CP-019 metadata adapter endpoint runs (MVP §12 L880; diagram L128-L129) | (a) inside nv-stx-storage; (b) separate process; (c) in-process in nv-stx-lb with broker credentials | (a); (c) contradicts "no raw database/PD credential" for the LB, so it is excluded unless the broker boundary is proven equivalent | M0 with SEAM-03 |
 | OD-RPC-06 | Load report distribution at 64 nodes | (a) direct push over existing sessions; (b) rack-level aggregation | (a) up to 64 storage nodes; measure; must not reuse the CP-020 telemetry path (MVP §16 L1163) | M3 scale test |
 | OD-RPC-07 | Capability issuer | (a) LB-side kernel mints, bound to the worker; (b) metadata adapter mints | (a), with format owned by SEAM-14 | M0 with SEAM-14 |
-| OD-RPC-08 | Permit authentication form | (a) only the authenticated session; (b) MAC/signature under LB service identity, persisted with staged manifest | (b), so reconcile and recovery can prove delivery after session loss; (b) adopted by OD-RPC-17 (31 October 2026); the choice between MAC and signature and its key management stay open | M0 with SEAM-13/05 |
+| OD-RPC-08 | Permit authentication form | (a) only the authenticated session; (b) MAC/signature under LB service identity, persisted with staged manifest | (b), so reconcile and recovery can prove delivery after session loss; (b) adopted by OD-RPC-17 (31 October 2026); the choice between MAC and signature and its key management stay open. 0.5 fixes only the carriage `PermitAuth { alg, key_ref, value }` and registers no `alg`, so every permit is refused (`PERMIT_MISMATCH`) until this decision registers one (§3.29); a key that lives only for the session is not acceptable, because reconcile after a lost session could not verify it | M0 with SEAM-13/05 |
 | OD-RPC-09 | Capability expiry time base on cards with unreliable clocks | (a) wall-clock with bounded skew policy; (b) issuer-relative TTL checked against receive time | defer to SEAM-14/06 time policy; this seam uses relative budgets only | M0 |
 | OD-RPC-10 | Who mints `CommitId` | (a) LB at pin; (b) worker at accept | Decided (b): the storage kernel allocates the CommitId at W1 when it accepts the Dispatch (SEAM-05 §3.5, SEAM-02 ID 0x0006); it is returned in `Accepted.commit_id`, and the LB reconciles with it after `Accepted` | Decided 31 October 2026 (cross-seam audit) |
 | OD-RPC-11 | Protection write topology | (a) coordinator fan-out to each target; (b) chained replication | (a): no forwarding chains, simpler fencing | M0 with SEAM-05/11 |
@@ -1819,3 +1944,4 @@ A change to this seam updates, in the same change set:
 | 0.2 | 3 November 2026 | WP-D0-16 P3b-1 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b1-hello-bodies.md`; HELD). The P3a frame layer (#411) and the P3b-0 feature registry and negotiation (#422) implemented 0.1 as written. This version fixes the HELLO wire form and four rules. **(1)** `schemas/rpc/v1/envelope.proto` holds `Hello` and `HelloAck` (field numbers 1-21, and `cap_key_id` 2 in `HelloAck`) with the carried SEAM-02, SEAM-09 and SEAM-11 wire forms; `nv-stx-rpc::proto` is its hand-written prost mirror ([DESIGN] interim, §3.2). **(2)** §3.6 rule 6: the structural validation of every HELLO field, including 0 being `PROTOCOL_VIOLATION` for the three limits (nv-stx7's review of #422, F2), unknown `TransportKind` codes being ignored (§5 staged rollout), and the topology labels' 1-63-byte bound with the character rule left to SEAM-02. **(3)** §3.6 rule 7 and §6.1 row 7: the receiver's feature rule (our offer strict, a peer's unknown supported bit ignored, its unknown required bit status 7), and status 7 from whichever side detects it (F3). **(4)** §3.3 flag scope: `END_STREAM` only on stream frames on a non-zero stream, `INLINE_PAYLOAD` only on `REQUEST`/`RESPONSE` (nv-stx7's review of #411, advisories 1-2). **(5)** §8: the per-session decoder buffer, with the pre-HELLO buffer counted in the pre-auth connection budget (advisory 3). §10 CT-RPC-01 and CT-RPC-03 name their fixture directories. Admission and proof verification stay SEAM-13/SEAM-14's (P5). GOAWAY, PING, STREAM_CREDIT and SESSION_ERROR bodies follow in a later minor, with SEAM-20's `ErrorStatus`. No INV, CT, OD, method ID, status number or feature bit changes. `SEAM_VERSION` 0.2 with the catalogue and the `features.toml` and `envelope.proto` headers |
 | 0.3 | 3 November 2026 | WP-D0-16 P3b-2 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b2-session-machine.md`; HELD; stacked on 0.2's #432). **(1)** `envelope.proto` gains the `GoAway` (fields 1-3), `Ping` (`fixed64` field 1) and `Credit` (field 1) bodies and the GOAWAY reason codes 1-4. A code this release does not know reads as `DRAIN`, and 0 is invalid. **(2)** §3.6 rules 8-12: the handshake gate (one HELLO or HELLO_ACK, or a SESSION_ERROR, before `Ready`; the decoder limits follow the session, so `INLINE_PAYLOAD` is defined only when negotiated), streams and control-event credits (`max_streams` counts both sides; EVENT spends a credit; STREAM_CREDIT returns them), liveness (one outstanding PING, misses counted per interval, so a late PONG matches), GOAWAY (the last-accepted mark, unprocessed streams safe to reselect, budget = the minimum, a mark that only lowers, drain-to-empty closes OK) and closed-is-final. All are implemented once, in `nv-stx-rpc::machine`. **(3)** Rule 6 adds the role pairing: `Lb` with `Lb` is never a session, and C4 is `Storage` with `Storage` (nv-stx7's #432 advisory (d)). **(4)** OD-RPC-20 (STREAM_CREDIT on stream 0), default (a) refused. **(5)** §10 CT-RPC-01 names `session.v1/`, and §3.22 points its drain rows at rule 11. **(6)** Fixes from nv-stx7's non-author review of #446: the GOAWAY sender opens no new stream, and a peer REQUEST after its own GOAWAY is a violation; `max_streams` is counted per side (F1); a later GOAWAY encodes the lowest mark sent (F2); a RESPONSE comes only from the non-opener (F3); frames and credits for never-opened streams are violations (A1); `drain_budget_ms` 0 means no drain time (A3). The `SESSION_ERROR` body is still not defined, because SEAM-20's `schemas/errors/error-status.v1.proto` is not on main; the machine emits `Close { status }`, and the service renders SESSION_ERROR once the body exists. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.3 with the catalogue and the `features.toml` and `envelope.proto` headers |
 | 0.4 | 3 November 2026 | WP-D0-16 P3b-3 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b3-session-error.md`; HELD; stacked on SEAM-20 0.14's #462). It closes the 0.3 gap with the SESSION_ERROR body. `envelope.proto` gains `SessionError { status = 1; ErrorStatus error = 2 }` (the §3.4 sketch, unchanged), importing `errors/error-status.v1.proto`. New §3.6 rule 13: a received SESSION_ERROR reports open streams as abandoned, then the peer's error classified by the SEAM-20 decoder (never success); a sent one leaves out the operator fields before `Ready`; and the default SEAM-20 codes for session-level statuses. Rule 12 covers rules 8-13. `nv-stx-rpc` gains the `nv-stx-errors` edge (L1 → L0; SEAM-20 was already consumed), prost mirrors of the SEAM-20 messages (`proto::errors`), `Action::PeerError`, `Session::session_error` and `session_error_for`. CT-RPC-01's `session.v1/` gains the SESSION_ERROR cases. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.4 with the catalogue and the `features.toml` and `envelope.proto` headers |
+| 0.5 | 3 November 2026 | WP-D0-16 P5-1 (lane nv-stx8; D36, the gateway leg of the S2b-2 walking skeleton; plan `PLANS/implementation/notes/WP-D0-16-P5-gateway-walking-skeleton.md`; HELD; stacked on 0.4's #468). It fixes the field numbers §3.4 and §3.9-§3.14 leave to the schema (new §3.28, all [PROPOSED]). `envelope.proto` gains `RequestIds`, `EnvelopeScope`, `Envelope` and `ResponseEnvelope`, with body members 16-19 and 16-18 and 20-63 reserved. New `exec.proto` holds the walking-skeleton subset: `ReserveCredits`/`CreditGrant`, `ReleaseCredits`, `Dispatch` (targets `Read`/`Put`), `Reconcile`/`ReconcileResult`, the events `Accepted`, `WindowGrant`, `WindowPosted`, `WindowReleased`, `StreamEnd` and `FinalValidationPermit`, `Completed` and `Cancel`; every later member is a `reserved` number. New `common.proto` takes `InstanceRef`, moved from `envelope.proto` unchanged (same package, name and field numbers, so the wire is unchanged), which avoids an import cycle. §3.28 states the structural rules. `Completed` is the terminal `OK` response body. `OpClass` and `CancelReason` codes are given. The carriage bounds of the opaque owner encodings are given. `local_ipc` only in 0.5, so another known transport is `TRANSPORT_UNAVAILABLE`, never substituted. Every permit is refused until OD-RPC-08 registers an `auth` algorithm (`PermitAuth { alg, key_ref, value }`). §3.2's layout notes where 0.5 put the code. CT-RPC-01 gains `exec.v1/` (61 cases from the independent `tools/fixture-ref/nvrpc_exec.py`, each with the verdict it is built to have) and a mirror-against-proto test. `nv-stx-rpc::exec` implements the rules with both-halves unit tests. SEAM-09 0.11 records the `local_ipc` descriptor reading and corrects its PUT diagram. No INV, CT ID, status number, method ID or feature bit changes. `SEAM_VERSION` 0.5 with the catalogue and the `features.toml`, `envelope.proto`, `exec.proto` and `common.proto` headers |
