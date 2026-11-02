@@ -407,3 +407,57 @@ fn test_only_tlvs_need_fixture_mode_and_a_non_production_pool() {
 fn crc32c_of(b: &[u8]) -> u32 {
     nv_stx_format::crc32c::crc32c(b)
 }
+
+/// SEAM-04 0.9 §3.7: the first record starts at `max(4096, record_alignment)`.
+/// - PRESERVE: a 65536-aligned seal whose records start at 65536 verifies, and the golden 4096 seal is also accepted
+///   under a 512 alignment.
+/// - DENY: under a 512 alignment, an entry inside the header block (512 or 2048) is aligned, so only the first-record
+///   bound refuses it. At 65536 every aligned offset ≥ 4096 is already ≥ 65536, so no DENY case exists there.
+#[test]
+fn ct_pf_01_first_record_offset() {
+    for (align, want) in [
+        (512, 4096),
+        (1024, 4096),
+        (4096, 4096),
+        (8192, 8192),
+        (16384, 16384),
+        (65536, 65536),
+    ] {
+        assert_eq!(first_record_offset(align), want, "alignment {align}");
+    }
+
+    // PRESERVE at 65536: two 64 KiB records from 65536, the seal index at 196608, the seal block ends the file
+    let mut h = seg();
+    h.record_alignment = 65536;
+    let a = 65536u64;
+    let mut ix = index();
+    ix.entries[0].offset = a;
+    ix.entries[0].span = 65536;
+    ix.entries[1].offset = 2 * a;
+    ix.entries[1].span = 65536;
+    ix.sealed_length = 3 * a;
+    let b = SealBlockV1 {
+        seal_index_offset: 3 * a,
+        seal_index_span: 65536,
+        sealed_length: 3 * a,
+        ..block()
+    };
+    verify_seal(&h, &b, &ix, 4 * a + 4096).unwrap();
+
+    // PRESERVE at 512: the golden seal (records from 4096) is valid under a smaller alignment too
+    let mut h = seg();
+    h.record_alignment = 512;
+    verify_seal(&h, &block(), &index(), 24576).unwrap();
+
+    // DENY at 512: a record inside the header block, aligned to 512, is refused as malformed
+    for at in [512u64, 2048] {
+        let mut ix = index();
+        ix.entries[0].offset = at;
+        ix.entries[0].span = 512;
+        assert_eq!(
+            verify_seal(&h, &block(), &ix, 24576).unwrap_err().code(),
+            "PF_FORMAT_UNSUPPORTED",
+            "entry at {at}"
+        );
+    }
+}

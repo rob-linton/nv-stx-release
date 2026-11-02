@@ -6,7 +6,7 @@
 use crate::crc32c::crc32c;
 use crate::error::FormatError;
 use crate::record::{Cur, malformed, torn, zero};
-use crate::segment::{FIRST_RECORD_OFFSET, SegmentHeaderV1};
+use crate::segment::{FIRST_RECORD_OFFSET, SegmentHeaderV1, first_record_offset};
 
 pub const LOCATOR_LEN: usize = 80;
 pub const LOCATOR_V1: u8 = 1;
@@ -137,6 +137,12 @@ impl RecordLocatorV1 {
             // a verified locator against a verified header: a disagreement is malformed, never a torn record
             return Err(malformed(
                 "locator offset or span not aligned to the segment",
+            ));
+        }
+        // §3.14 (0.9): implied by the alignment rule above for every power-of-two alignment, checked explicitly
+        if self.offset < first_record_offset(h.record_alignment) {
+            return Err(malformed(
+                "locator offset below the segment's first record offset",
             ));
         }
         Ok(())
