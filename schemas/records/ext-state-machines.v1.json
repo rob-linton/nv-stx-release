@@ -1,0 +1,111 @@
+{
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "0.16",
+  "schema": "nv-stx.ext.state-machines.v1",
+  "description": "SEAM-16's installation (§3.7.2), binding (§3.7.3), evidence (§3.16.2), job (§3.18.1) and release (§3.16.3) state machines in machine-readable form. `initial` lists the entries from `[*]`, `final` the exits to `[*]`, and `transitions` every other edge, each with the document's label in `on`. Release has no diagram: its edges are the §3.16.3 table's event rows, and an authorised disposition is a separate rule (`disposition`), never an event edge. CT-EXT-09 holds this file equal to the seam document and to `nv-stx-extension-api::lifecycle`.",
+  "machines": {
+    "installation": {
+      "source": "SEAM-16 §3.7.2",
+      "states": ["Staged", "WaitingForDependencies", "Active", "Failed", "Revoked", "Removed"],
+      "initial": [{ "state": "Staged", "on": "POST installation (pinned release, ceilings)" }],
+      "final": [],
+      "transitions": [
+        { "from": "Staged", "to": "WaitingForDependencies", "on": "enable; dependency or executor not ready" },
+        { "from": "WaitingForDependencies", "to": "Active", "on": "dependencies ready on eligible executors" },
+        { "from": "Staged", "to": "Active", "on": "enable; ready" },
+        { "from": "Active", "to": "Staged", "on": "disable (drain or cancel completes)" },
+        { "from": "Active", "to": "Failed", "on": "crash loop, admission loss, provider failure" },
+        { "from": "Failed", "to": "Active", "on": "explicit retry / new generation" },
+        { "from": "Active", "to": "Revoked", "on": "revoke (immediate fence)" },
+        { "from": "Staged", "to": "Revoked", "on": "revoke" },
+        { "from": "Revoked", "to": "Staged", "on": "higher authority re-admits through a new generation" },
+        { "from": "Staged", "to": "Removed", "on": "DELETE (drain/cancel parameters)" },
+        { "from": "Failed", "to": "Removed", "on": "DELETE" },
+        { "from": "Revoked", "to": "Removed", "on": "DELETE" }
+      ]
+    },
+    "binding": {
+      "source": "SEAM-16 §3.7.3",
+      "states": ["Pending", "Disabled", "Active", "Suspended", "Draining", "Cancelling"],
+      "initial": [
+        { "state": "Pending", "on": "create (desired=enabled)" },
+        { "state": "Disabled", "on": "create (desired=disabled)" }
+      ],
+      "final": [{ "state": "Disabled", "on": "remove" }],
+      "transitions": [
+        { "from": "Pending", "to": "Active", "on": "bundle validated atomically, runtime ready on eligible executors" },
+        { "from": "Pending", "to": "Suspended", "on": "runtime/profile unavailable" },
+        { "from": "Active", "to": "Draining", "on": "desired=disabled, mode=drain (new generation, no new dispatch)" },
+        { "from": "Active", "to": "Cancelling", "on": "desired=disabled, mode=cancel (new generation, output commits fenced)" },
+        { "from": "Draining", "to": "Disabled", "on": "recorded old-generation work finished" },
+        { "from": "Cancelling", "to": "Disabled", "on": "leases fenced, DMA drained" },
+        { "from": "Active", "to": "Suspended", "on": "parent revoked, profile unavailable, feed gap" },
+        { "from": "Suspended", "to": "Pending", "on": "cause cleared by a new generation" },
+        { "from": "Disabled", "to": "Pending", "on": "re-enable (new generation; future-events-only or authorised catch-up)" },
+        { "from": "Active", "to": "Pending", "on": "update / reconfigure (new generation)" }
+      ]
+    },
+    "evidence": {
+      "source": "SEAM-16 §3.16.2",
+      "states": ["pending", "clean", "malicious", "indeterminate", "error", "expired"],
+      "initial": [{ "state": "pending", "on": "gate required by plan" }],
+      "final": [],
+      "transitions": [
+        { "from": "pending", "to": "clean", "on": "receipt verdict Allow with required coverage" },
+        { "from": "pending", "to": "malicious", "on": "receipt verdict Deny" },
+        { "from": "pending", "to": "indeterminate", "on": "receipt verdict Indeterminate" },
+        { "from": "pending", "to": "error", "on": "receipt verdict Error, timeout, worker crash" },
+        { "from": "clean", "to": "expired", "on": "receipt expiry passes" },
+        { "from": "indeterminate", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "error", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "expired", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "malicious", "to": "pending", "on": "authorised revalidation (new evidence only)" }
+      ]
+    },
+    "job": {
+      "source": "SEAM-16 §3.18.1",
+      "states": ["queued", "leased", "running", "staged_output", "succeeded", "retryable", "dead_letter", "indeterminate", "cancelled"],
+      "initial": [{ "state": "queued", "on": "" }],
+      "final": [],
+      "transitions": [
+        { "from": "queued", "to": "leased", "on": "claim (CP-019 conditional update, fence+1)" },
+        { "from": "leased", "to": "running", "on": "worker accepted invocation" },
+        { "from": "running", "to": "staged_output", "on": "finish_output proposals recorded" },
+        { "from": "staged_output", "to": "succeeded", "on": "kernel published every output (fenced by job fence)" },
+        { "from": "running", "to": "succeeded", "on": "no output, ack" },
+        { "from": "running", "to": "retryable", "on": "retryable error, lease expiry, worker death" },
+        { "from": "leased", "to": "retryable", "on": "lease expiry" },
+        { "from": "retryable", "to": "queued", "on": "backoff elapsed and attempts < max" },
+        { "from": "retryable", "to": "dead_letter", "on": "attempts exhausted" },
+        { "from": "running", "to": "indeterminate", "on": "external side effect outcome unknown" },
+        { "from": "indeterminate", "to": "queued", "on": "authorised reconcile/replay" },
+        { "from": "queued", "to": "cancelled", "on": "cancel" },
+        { "from": "leased", "to": "cancelled", "on": "cancel (fence+1)" },
+        { "from": "running", "to": "cancelled", "on": "cancel (fence+1, outputs no longer publishable)" },
+        { "from": "staged_output", "to": "cancelled", "on": "cancel before publication" },
+        { "from": "dead_letter", "to": "queued", "on": "authorised replay (current grants rechecked)" }
+      ]
+    },
+    "release": {
+      "source": "SEAM-16 §3.16.3",
+      "states": ["Released", "Pending", "Denied", "Indeterminate", "Error", "Expired"],
+      "initial": [
+        { "state": "Released", "on": "Commit under `validate-before-publication`" },
+        { "state": "Pending", "on": "Commit under `store-then-quarantine`" }
+      ],
+      "final": [],
+      "transitions": [
+        { "from": "Pending", "to": "Released", "on": "All required gates `clean`" },
+        { "from": "Pending", "to": "Denied", "on": "Any required gate `malicious`" },
+        { "from": "Pending", "to": "Indeterminate", "on": "Any gate `indeterminate`/`error` and none `malicious`" },
+        { "from": "Pending", "to": "Error", "on": "Any gate `indeterminate`/`error` and none `malicious`" },
+        { "from": "Released", "to": "Expired", "on": "Receipt expiry with `revalidate-on-expiry` policy" }
+      ],
+      "disposition": {
+        "from": "any",
+        "to": "any",
+        "rule": "Only through the kernel's authorised disposition path (`POST .../processing/dispositions`), which runs the kernel state machine, retention and all-required-receipts rules; it cannot forge a verdict or undo a legal hold. Never an event edge."
+      }
+    }
+  }
+}

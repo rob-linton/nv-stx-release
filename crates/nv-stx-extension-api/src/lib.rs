@@ -15,5 +15,6 @@ pub mod dispatch;
 pub mod errors;
 pub mod future;
 pub mod hooks;
+pub mod lifecycle;
 pub mod plan;
 pub mod provider_channel;
