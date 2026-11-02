@@ -12,9 +12,14 @@ Written from the SEAM-08 text, not from the Rust code:
 - §3.6 limits: max_frame_body, max_streams and initial_event_credits agree on the minimum of both; max_frame_body is
   also capped at 1 MiB (§3.3).
 
-Evaluation order (one failure reported): versions (ours, then theirs, then overlap); each offer (ours, then theirs:
-reserved bits, then required within supported); features (the peer's required against our supported, then ours
-against the peer's); then limits.
+- §5 staged rollout ([ARCH], CONF §1.3 L74): a newer peer advertises bits this release does not know. Our own offer
+  is strict (a bit outside the registry is a build defect, ReservedBit). In the peer's offer an unknown REQUIRED bit
+  is RequiredFeatureUnknown (status 7, §3.4 `required` row: "reject ... never ignore") and an unknown SUPPORTED bit is
+  ignored: the enabled set is an intersection with our registered-only supported set, so it can never be enabled.
+
+Evaluation order (one failure reported): versions (ours, then theirs, then overlap); our offer (reserved bits, then
+required within supported); the peer's offer (unknown required bits, then required within supported); features (the
+peer's required against our supported, then ours against the peer's); then limits.
 
 Output: one case per line, tab-separated: name, our supported, our required, our versions (min,max,minor), our limits
 (body,streams,credits), their supported, their required, their versions, their limits, expectation. Feature sets are
@@ -45,11 +50,17 @@ def evaluate(ours, theirs):
     lo = max(ours["ver"][0], theirs["ver"][0])
     if lo > hi:
         return "err NoCommonMajor"
-    for side in (ours, theirs):
-        if (side["sup"] | side["req"]) & ~REGISTERED:
-            return "err ReservedBit"
-        if side["req"] & ~side["sup"]:
-            return "err RequiredNotSupported"
+    # Our own offer is strict: a bit outside the registry is our build defect.
+    if (ours["sup"] | ours["req"]) & ~REGISTERED:
+        return "err ReservedBit"
+    if ours["req"] & ~ours["sup"]:
+        return "err RequiredNotSupported"
+    # The peer's offer under the §5 staged rollout: an unknown required bit is status 7 (§3.4 `required` row,
+    # INV-RPC-05); an unknown supported bit is ignored (the intersection could never enable it).
+    if theirs["req"] & ~REGISTERED:
+        return "err RequiredFeatureUnknown"
+    if theirs["req"] & ~theirs["sup"]:
+        return "err RequiredNotSupported"
     if theirs["req"] & ~ours["sup"]:
         return "err RequiredFeatureUnknown"
     if ours["req"] & ~theirs["sup"]:
@@ -96,7 +107,10 @@ def cases():
     add("our-major-min-zero", side(BASE, CORE, (0, 1, 0)), side(BASE, CORE))
     add("peer-major-inverted", side(BASE, CORE), side(BASE, CORE, (3, 2, 0)))
     add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(17), b(17), (2, 2, 0)))
-    add("reserved-wins-over-required", side(BASE, CORE), side(b(0, 8, 17), b(8)))
+    add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 17), b(8)))
+    add("newer-minor-peer", side(BASE, CORE), side(BASE | b(17), CORE, (1, 1, 1)))
+    add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(17), b(0, 17), (1, 1, 1)))
+    add("our-reserved-required", side(BASE | b(17), b(17)), side(BASE, CORE))
     add("limits-minimum", side(BASE, CORE, lim=(65536, 100, 8)), side(BASE, CORE, lim=(200000, 50, 16)))
     add("limits-body-capped", side(BASE, CORE, lim=(4294967295, 10, 1)), side(BASE, CORE, lim=(4294967295, 20, 2)))
     add("limits-zero-passes", side(BASE, CORE, lim=(0, 0, 0)), side(BASE, CORE, lim=(10, 10, 10)))
@@ -118,14 +132,16 @@ def render():
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "--check":
+    # A bare `--check`, or a path starting with `-`, is a usage error: it must never write a file named after a flag
+    # and exit 0, which a runner would score as a pass (nv-stx7's review of #422, F4).
+    if len(argv) == 3 and argv[1] == "--check" and not argv[2].startswith("-"):
         with open(argv[2], encoding="utf-8") as f:
             if f.read() != render():
                 print("cases.tsv differs from the reference", file=sys.stderr)
                 return 1
         print(f"ok: {len(cases())} cases")
         return 0
-    if len(argv) != 2:
+    if len(argv) != 2 or argv[1].startswith("-"):
         print(__doc__, file=sys.stderr)
         return 2
     with open(argv[1], "w", encoding="utf-8") as f:

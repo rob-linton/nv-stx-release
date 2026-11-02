@@ -164,7 +164,9 @@ impl FeatureSet {
         self.0 == 0
     }
 
-    /// The reserved (unregistered) bits this set carries; they must be zero on the wire (§5).
+    /// The bits this set carries that this release's registry does not know. A sender of this release never sets
+    /// them (§5 "must be zero"); from a newer peer they are its own new features (§5 staged rollout), read by
+    /// [`crate::session::Offer::from_peer`].
     pub fn unregistered(self) -> FeatureSet {
         self.difference(FeatureSet::REGISTERED)
     }

@@ -118,7 +118,8 @@ impl StreamIds {
 /// the `SESSION_ERROR` status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NegotiationError {
-    /// An offer sets a reserved (unregistered) bit, which must be zero (§5).
+    /// Our own offer sets a bit outside this build's registry: a build defect (§5). A peer's unknown bits are handled
+    /// by [`Offer::from_peer`] instead.
     ReservedBit {
         /// The reserved bits set.
         bits: FeatureSet,
@@ -160,8 +161,9 @@ impl NegotiationError {
     }
 }
 
-/// One side's feature offer (HELLO `features_supported`, `features_required`). Built only by [`Offer::new`], so every
-/// offer, ours or the peer's, has no reserved bit and requires only what it supports.
+/// One side's feature offer (HELLO `features_supported`, `features_required`). Our offer is built by [`Offer::new`],
+/// which is strict; the peer's by [`Offer::from_peer`], which follows the §5 staged rollout. Either way an `Offer`
+/// carries no bit outside this build's registry and requires only what it supports.
 ///
 /// A service puts in `supported` only the bits it implements: a registered future-stage bit it has not built stays
 /// out, so the peer sees it as unsupported rather than accepted as a no-op (SEAM-08 §5).
@@ -172,7 +174,8 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// Validates an offer.
+    /// Our own offer, strict: a bit outside this build's registry is our build defect (`ReservedBit`), and so is
+    /// requiring what we do not support.
     pub fn new(supported: FeatureSet, required: FeatureSet) -> Result<Offer, NegotiationError> {
         let reserved = supported.union(required).unregistered();
         if !reserved.is_empty() {
@@ -185,6 +188,33 @@ impl Offer {
         }
         Ok(Offer {
             supported,
+            required,
+        })
+    }
+
+    /// The peer's offer, read under the §5 staged rollout ([ARCH], CONF §1.3 L74): a newer release advertises bits
+    /// this build does not know while both are in the fleet, so a bit "reserved" here is only reserved in this release.
+    /// - A required bit this build does not know is `RequiredFeatureUnknown` (status 7; SEAM-08 §3.4 `required`
+    ///   row, INV-RPC-05): rejected, never ignored.
+    /// - Requiring what one does not itself support is a malformed offer (`RequiredNotSupported`).
+    /// - A supported bit this build does not know is dropped. It could never be enabled anyway, since the enabled set
+    ///   is the intersection with our supported set, which holds registered bits only; so nothing is smuggled in.
+    pub fn from_peer(
+        supported: FeatureSet,
+        required: FeatureSet,
+    ) -> Result<Offer, NegotiationError> {
+        // SEAM-08 INV-RPC-05: an unknown required feature rejects the session; it is never stripped.
+        let unknown = required.unregistered();
+        if !unknown.is_empty() {
+            return Err(NegotiationError::RequiredFeatureUnknown { bits: unknown });
+        }
+        if !required.is_subset_of(supported) {
+            return Err(NegotiationError::RequiredNotSupported {
+                bits: required.difference(supported),
+            });
+        }
+        Ok(Offer {
+            supported: supported.intersection(FeatureSet::REGISTERED),
             required,
         })
     }
@@ -378,7 +408,7 @@ mod tests {
         )
         .unwrap();
         // A registered bit we have not built, required by the peer: refused with status 7, and not stripped.
-        let peer = Offer::new(
+        let peer = Offer::from_peer(
             set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
             set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
         )
@@ -392,7 +422,7 @@ mod tests {
         );
         assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
         // The same peer offering it only as supported negotiates, without it.
-        let peer = Offer::new(
+        let peer = Offer::from_peer(
             set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
             set(&[Feature::CORE_V1]),
         )
@@ -400,23 +430,44 @@ mod tests {
         let enabled = negotiate_features(ours, peer).unwrap();
         assert_eq!(enabled, set(&[Feature::CORE_V1]));
         assert!(!enabled.contains(Feature::DIRECT_CUOBJECT));
-        // A reserved bit, required or merely supported, is a protocol violation, never ignored.
+        // §5 staged rollout: a newer peer's bit this build does not know.
+        let newer = FeatureSet::from_bits(1 | 1 << 17 | 1 << 100);
+        // Required by the peer: status 7, never ignored.
+        let e = Offer::from_peer(newer, FeatureSet::from_bits(1 << 17)).unwrap_err();
+        assert_eq!(
+            e,
+            NegotiationError::RequiredFeatureUnknown {
+                bits: FeatureSet::from_bits(1 << 17)
+            }
+        );
+        assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
+        // Merely supported by the peer: dropped, the session negotiates, and the bit is never enabled.
+        let peer = Offer::from_peer(newer, FeatureSet::from_bits(1)).unwrap();
+        assert_eq!(peer.supported(), FeatureSet::from_bits(1));
+        let enabled = negotiate_features(ours, peer).unwrap();
+        assert_eq!(enabled, set(&[Feature::CORE_V1]));
+        assert!(enabled.unregistered().is_empty());
+        // The same bit in OUR offer is our build defect.
         for (sup, req) in [
-            (
-                FeatureSet::from_bits(1 | 1 << 17),
-                FeatureSet::from_bits(1 << 17),
-            ),
-            (FeatureSet::from_bits(1 | 1 << 17), FeatureSet::from_bits(1)),
+            (newer, FeatureSet::from_bits(1 << 17)),
+            (newer, FeatureSet::from_bits(1)),
         ] {
             let e = Offer::new(sup, req).unwrap_err();
             assert_eq!(
                 e,
                 NegotiationError::ReservedBit {
-                    bits: FeatureSet::from_bits(1 << 17)
+                    bits: FeatureSet::from_bits(1 << 17 | 1 << 100)
                 }
             );
             assert_eq!(e.status(), RpcStatus::ProtocolViolation);
         }
+        // A peer requiring what it does not support is malformed.
+        assert_eq!(
+            Offer::from_peer(set(&[Feature::CORE_V1]), set(&[Feature::RECONCILE_FENCE])),
+            Err(NegotiationError::RequiredNotSupported {
+                bits: set(&[Feature::RECONCILE_FENCE])
+            })
+        );
         // Requiring what one does not support is refused.
         assert_eq!(
             Offer::new(set(&[Feature::CORE_V1]), set(&[Feature::RECONCILE_FENCE])),

@@ -10,9 +10,9 @@ peer-requires-unbuilt-registered	823	1	1,1,0	65536,128,8	923	101	1,1,0	65536,128
 peer-requires-bit-64	823	1	1,1,0	65536,128,8	10000000000000823	10000000000000000	1,1,0	65536,128,8	err RequiredFeatureUnknown
 we-require-peer-lacks	2823	2000	1,1,0	65536,128,8	823	1	1,1,0	65536,128,8	err PeerLacksRequired
 both-require-each-lacks	2823	2000	1,1,0	65536,128,8	4823	4000	1,1,0	65536,128,8	err RequiredFeatureUnknown
-peer-reserved-supported	823	1	1,1,0	65536,128,8	20823	1	1,1,0	65536,128,8	err ReservedBit
-peer-reserved-required	823	1	1,1,0	65536,128,8	80000000000000000000000000000823	80000000000000000000000000000000	1,1,0	65536,128,8	err ReservedBit
-peer-reserved-bit-63	823	1	1,1,0	65536,128,8	8000000000000823	1	1,1,0	65536,128,8	err ReservedBit
+peer-reserved-supported	823	1	1,1,0	65536,128,8	20823	1	1,1,0	65536,128,8	ok enabled=823 major=1 limits=65536,128,8
+peer-reserved-required	823	1	1,1,0	65536,128,8	80000000000000000000000000000823	80000000000000000000000000000000	1,1,0	65536,128,8	err RequiredFeatureUnknown
+peer-reserved-bit-63	823	1	1,1,0	65536,128,8	8000000000000823	1	1,1,0	65536,128,8	ok enabled=823 major=1 limits=65536,128,8
 our-reserved-supported	20000000000000823	1	1,1,0	65536,128,8	823	1	1,1,0	65536,128,8	err ReservedBit
 peer-requires-not-supported	823	1	1,1,0	65536,128,8	1	800	1,1,0	65536,128,8	err RequiredNotSupported
 we-require-not-supported	1	20	1,1,0	65536,128,8	823	1	1,1,0	65536,128,8	err RequiredNotSupported
@@ -24,7 +24,10 @@ major-touching	823	1	1,2,0	65536,128,8	823	1	2,3,0	65536,128,8	ok enabled=823 ma
 our-major-min-zero	823	1	0,1,0	65536,128,8	823	1	1,1,0	65536,128,8	err BadVersionRange
 peer-major-inverted	823	1	1,1,0	65536,128,8	823	1	3,2,0	65536,128,8	err BadVersionRange
 version-wins-over-features	823	1	1,1,0	65536,128,8	20823	20000	2,2,0	65536,128,8	err NoCommonMajor
-reserved-wins-over-required	823	1	1,1,0	65536,128,8	20101	100	1,1,0	65536,128,8	err ReservedBit
+peer-unknown-supported-and-unbuilt-required	823	1	1,1,0	65536,128,8	20101	100	1,1,0	65536,128,8	err RequiredFeatureUnknown
+newer-minor-peer	823	1	1,1,0	65536,128,8	20823	1	1,1,1	65536,128,8	ok enabled=823 major=1 limits=65536,128,8
+newer-peer-requires-new-bit	823	1	1,1,0	65536,128,8	20823	20001	1,1,1	65536,128,8	err RequiredFeatureUnknown
+our-reserved-required	20823	20000	1,1,0	65536,128,8	823	1	1,1,0	65536,128,8	err ReservedBit
 limits-minimum	823	1	1,1,0	65536,100,8	823	1	1,1,0	200000,50,16	ok enabled=823 major=1 limits=65536,50,8
 limits-body-capped	823	1	1,1,0	4294967295,10,1	823	1	1,1,0	4294967295,20,2	ok enabled=823 major=1 limits=1048576,10,1
 limits-zero-passes	823	1	1,1,0	0,0,0	823	1	1,1,0	10,10,10	ok enabled=823 major=1 limits=0,0,0

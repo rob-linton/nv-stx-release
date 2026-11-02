@@ -2,8 +2,11 @@ x-nv-stx-seam = "SEAM-08"
 x-nv-stx-seam-version = "0.1"
 
 # SEAM-08 §5 feature registry of nvrpc/1 (§3.6 HELLO `features_supported` / `features_required`). Bits are append-only
-# and never reused; every bit not listed here is reserved and must be zero (§5 "others reserved"). A receiver rejects a
-# session or message that requires a bit it does not support, and never strips it (INV-RPC-05). A service advertises in
+# and never reused; every bit not listed here is reserved and a sender of this release sets it to zero (§5 "others
+# reserved"). Under the §5 staged rollout a newer peer may advertise a bit this release does not know: a receiver
+# ignores it in `features_supported` (it can never be enabled, the enabled set being an intersection) and rejects it in
+# `features_required` with REQUIRED_FEATURE_UNKNOWN (§3.4 `required` row). A receiver rejects a session or message
+# that requires a bit it does not support, and never strips it (INV-RPC-05). A service advertises in
 # `features_supported` only the bits it implements: a future-stage bit it has not built reports unsupported rather than
 # being accepted as a no-op (§5, API completeness). `nv-stx-rpc::features` mirrors this file (held to it and to the
 # seam's §5 table by `registry_matches_features_toml_and_the_seam_table`).
