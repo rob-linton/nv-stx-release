@@ -2486,7 +2486,10 @@ name = "nv-stx-object-io"
 version = "0.1.0"
 dependencies = [
  "nv-stx-alloc-count",
+ "nv-stx-errors",
+ "nv-stx-kernel",
  "nv-stx-telemetry",
+ "nv-stx-types",
  "tokio",
 ]
 
