@@ -646,7 +646,7 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> R
             .iter()
             .map(|k| (*k, clients.probe(target, *k)))
             .collect();
-        // SEAM-13 OD-ID-16 (CT-ID-24): the TiKV/PD service ports get the full meta rule; with the rule, a status
+        // SEAM-13 OD-ID-16: (CT-ID-24) the TiKV/PD service ports get the full meta rule; with the rule, a status
         // listener is a failure by being there; any other listener (PD's proxy.go loopback ports) must be
         // loopback-only and serve nothing
         let port = l.bind.port();
