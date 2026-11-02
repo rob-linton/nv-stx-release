@@ -925,7 +925,7 @@ Decode rules (every failure is `MD_VALUE_MALFORMED`; a record is never read with
     re-encodes them.
   - The §3.7a subset writes the value header with `flags` 0. It refuses a value with `flags` bit 2 (`external_page`)
     with `ERR_FEATURE_DISABLED`, never reading it as inline bytes.
-  - The reader decodes the bytes with SEAM-04 (`nv_stx_format::decode_manifest_page`). It checks the page header's
+  - The reader decodes the bytes with SEAM-04 (`nv_stx_format::manifest::decode_manifest_page`). It checks the page header's
     tenant and namespace against its scope, and the SHA-256 of the bytes against `ManifestRootRef.root_digest` (page 0)
     or the parent's `child_sha256` (§3.6.3).
 
