@@ -3,8 +3,9 @@
 //! `TxnOptions`, `ObjectSelector`, `VersionRecordView` and the `MetadataAuthority`/`GuardedTxn` traits.
 //!
 //! Deferred by §3.7a and never stood in for: `Guard::WriterLock` (SEAM-06 `LockOwnerRef`), `TxnOptions.idempotency`
-//! (SEAM-20 `IdempotencyRef`), `MetadataScope.trace` (SEAM-18 `TraceContext`), `MetadataScope.capability`, the
-//! non-`ObjectIo` purposes, `scan`/`emit`, and the query, snapshot, outbox, metering and health methods.
+//! (SEAM-20 `IdempotencyRef`), `MetadataScope.capability`, the non-`ObjectIo` purposes, `scan`/`emit`, and the query,
+//! snapshot, outbox, metering and health methods. Trace context is not a scope field (§3.7a, 0.11): in process it is
+//! the current `tracing` span (SEAM-18 §3.13).
 //!
 //! Pure and crypto-free (INV-MD-59): the stripe selection takes the SHA-256 digest from the caller, as the token codec
 //! does (CP-019 computes it with aws-lc-rs). No mint feature (INV-WS-40): a scope is built only from a kernel-minted
@@ -222,7 +223,8 @@ pub const OBJECT_IO_BUDGET: QueryBudget = QueryBudget {
 
 /// §3.3 `MetadataScope`, the §3.7a subset: a namespace-domain `ObjectIo` scope. The fields are private: a scope is
 /// built only from a kernel-minted `RequestContext` ([`MetadataScope::from_verified`]), never from a request field
-/// (INV-MD-02). `trace`, `capability` and `restore_id` are deferred (§3.7a).
+/// (INV-MD-02). `capability` and `restore_id` are deferred (§3.7a). There is no `trace` field: CP-019 parents its spans
+/// from the current `tracing` span, because the kernel → CP-019 hop is in-process (§3.7a 0.11; SEAM-18 §3.13).
 #[derive(Clone, Debug)]
 pub struct MetadataScope {
     domain: DomainClass,
