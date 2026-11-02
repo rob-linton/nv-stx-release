@@ -9,7 +9,7 @@ fn main() {
     let probe = "../../native/nvidia-shim/tests/layout_probe.c";
     println!("cargo:rerun-if-changed={probe}");
     println!("cargo:rerun-if-changed={header_dir}/nvstx_nvidia_shim.h");
-    // SEAM-10 0.7: the shared convention header, which the shim header includes relative to itself
+    // the shared convention header (since SEAM-10 0.7), which the shim header includes relative to itself
     println!("cargo:rerun-if-changed=../../native/include/nvstx_common.h");
     cc::Build::new()
         .file(probe)
