@@ -16,7 +16,7 @@ nv-stx-types = { workspace = true }
 # the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library itself has no socket code).
 [dev-dependencies]
 crc32c = { workspace = true }
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "param"] }
 
 # The probe's own tests (its self-test over real Unix sockets) run under `cargo test`.
 [[example]]
@@ -25,6 +25,11 @@ test = true
 
 [[example]]
 name = "relay-probe"
+test = true
+
+# D36 (WP-D0-16 plan §3.6): N streams over one payload channel vs N channels. `param` is for clock ticks only.
+[[example]]
+name = "mux-probe"
 test = true
 
 [lints]
