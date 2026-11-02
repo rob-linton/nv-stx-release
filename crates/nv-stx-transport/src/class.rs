@@ -162,7 +162,7 @@ impl SlotRef {
     pub fn owner_gen(&self) -> OwnershipGeneration {
         self.owner_gen
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mint"))]
     pub(crate) fn new(index: u32, owner_gen: OwnershipGeneration) -> Self {
         Self { index, owner_gen }
     }
@@ -204,6 +204,26 @@ impl<C: BufferClass, V> TypedBuf<C, V> {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    /// This buffer's bytes in its slot memory: exactly the first `len` bytes, never more. `None` when `slot_mem` is
+    /// shorter than `len` (or `len` does not fit `usize`).
+    // SEAM-09 INV-TR-05: a view never reaches past what the current owner wrote, so a reused slot's earlier bytes
+    // stay out of reach (§3.4 rule, 0.7, (e) and (f)).
+    pub fn view<'m>(&self, slot_mem: &'m [u8]) -> Option<&'m [u8]> {
+        slot_mem.get(..usize::try_from(self.len).ok()?)
+    }
+}
+
+impl<C: BufferClass> TypedBuf<C, Unverified> {
+    /// The broker constructor's body (`crate::mint::mint`): `Unverified` only, so no build can mint `Verified`.
+    #[cfg(any(test, feature = "mint"))]
+    pub(crate) fn unverified(slot: SlotRef, scope: OwnerScope, len: u64) -> Self {
+        Self {
+            slot,
+            scope,
+            len,
+            _p: PhantomData,
+        }
     }
 }
 

@@ -11,6 +11,11 @@ publish.workspace = true
 [dependencies]
 nv-stx-types = { workspace = true }
 
+# SEAM-09 0.7 §3.4: `mint` exposes the broker's sealed `TypedBuf` constructor (`mint::mint`). Only nv-stx-kernel may
+# enable it (schemas/workspace/layers.toml [mint] "*/mint"; SEAM-01 INV-WS-40, checked by `cargo xtask check-layers`).
+[features]
+mint = []
+
 # WP-M0-13 (design note D3, D5): test-only. The CRC-32C implementation for tests and for the `ipc-probe` example
 # (crc32c stays test-only in dependency-policy.toml; the product CRC crate is SEAM-04 OD-PF-02), and rustix `net` for
 # the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library itself has no socket code).
