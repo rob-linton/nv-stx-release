@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.16 (draft for M0 freeze) |
+| Version | 0.17 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
@@ -705,6 +705,29 @@ SEAM-12 §6 and `net.v1.toml`):
   override is added.
 - **Params:** none yet. SEAM-17's `params.reasons[]`, `params.node_id` and `params.profile` wait for
   `detail-keys.v1.toml`.
+
+**CON registration** [PROPOSED] (0.17):
+- **Fragment:** `schemas/errors/con.v1.toml`, domain `0x17`, header SEAM-23.
+- **What it registers:** SEAM-23 §6.1 gives a §3.3 kind and a `RetryClass` name for all 32 ordinals, and the fragment
+  registers all **32**, in the owner's table order.
+- **Per-code `http`:** ordinals 6, 7, 9 and 12 (`CON_AUTHORIZATION_PENDING`, `CON_AUTHORIZATION_SLOW_DOWN`,
+  `CON_AUTHORIZATION_EXPIRED` and `CON_ENROLLMENT_BUDGET_EXHAUSTED`) carry their §3.21 approved overrides, `http` =
+  400, 400, 410 and 429, through the 0.16 per-code support. The other 28 render their kind's §3.21 status and carry
+  no override.
+- **Classification:** the six CON rows above agree with SEAM-23. The other 26 codes are accepted as SEAM-23 §6.1
+  proposes them.
+  - The owner's retry stands over the kind default for `CON_BINDING_STALE`, `CON_CREDENTIAL_REVOKED` and
+    `CON_MODE_EPOCH_STALE` (`fenced`, `no` over `refresh`): a stale binding or epoch cannot become current by
+    re-reading.
+  - It also stands for `CON_WRONG_CONSOLE` (`misdirected`, `no` over `client_restart`), `CON_REQUEST_EXPIRED`
+    (`deadline_exceeded`, `no` over `backoff`; nothing executed, and the console reconciles by `operation_key`),
+    `CON_CHANNEL_DISCONNECTED` (`transport_failure`, `reconcile`, as above) and `CON_SESSION_SUPERSEDED`
+    (`transport_failure`, `client_restart`).
+- **Effect:** default `none` for all 32; every row refuses before a side effect or, for `CON_REQUEST_EXPIRED`, before
+  dispatch. `CON_CHANNEL_DISCONNECTED` also allows `unknown`, so a raise site with requests in flight reports
+  `Effect::Unknown` with `ReconcileRef::ChannelOperation` (INV-ERR-13) and never `none` for work that may have run.
+- **HTTP:** the four codes above render their approved per-code status; every other CON code renders its kind's
+  §3.21 status. **Params:** none until `detail-keys.v1.toml`.
 
 ### 3.7 `NvStxError`: the error value
 
@@ -1604,8 +1627,8 @@ yet (CT-ERR-01). `CodeEntry::http_override` carries the status, `map::problem::h
 the kind's status), and `Problem::check` refuses a document whose `status` is not the registered `detail_code`'s
 override when it has one, or else the status of its `code` kind (413 allowed for `limit_exceeded`; `StatusMismatch`).
 The override is the problem document's `status` only: S3 (§3.20), RPC `ErrorStatus` (§3.22) and CLI exits (§3.26)
-stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET`; the four `CON_*`
-rows register with SEAM-23's `con.v1.toml` (CT-ERR-01, CT-ERR-05):
+stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET` (0.16) and the
+four `CON_*` rows in SEAM-23's `con.v1.toml` (CON ordinals 6, 7, 9, 12; 0.17) (CT-ERR-01, CT-ERR-05):
 
 | Code | Kind | HTTP | Reason |
 |---|---|---|---|
@@ -2363,3 +2386,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.14 | 3 November 2026 | The `ErrorStatus` wire form (lane nv-stx8; drafted as 0.11 and renumbered after #460 merged 0.12 and #469 merged 0.13; XO order of 3 November 2026; D36, needed for the SEAM-08 SESSION_ERROR body; HELD; reviewers nv-stx, plus nv-stx5 for the MD side). New `schemas/errors/error-status.v1.proto` (the §3.22 messages, unchanged), with golden encodings in `schemas/errors/fixtures/error-status.v1/` from the independent encoder `tools/fixture-ref/error_status.py`. §3.22 now numbers the `ReconcileRef` wire kinds (1-9) with their field rows, and makes the decoding rules exact: the `Internal`-only audience, a peer's effect never weakened, `partial` read as `unknown` until §3.18, the caller's reconcile identity, the bounds, and malformed or missing statuses. `err.v1.toml`: `ERR_UNKNOWN_CODE` and `ERR_MALFORMED_MESSAGE` gain `effect_allowed = ["unknown"]`, which these rules and §3.27 need. `nv_stx_errors::map::rpc` implements them (CT-ERR-03, unit and golden halves). `SEAM_VERSION` and the five SEAM-20 schema headers move to 0.14. No kind, ordinal, exit number, INV, CT or OD changed |
 | 0.15 | 3 November 2026 | SEAM-12's error fragment `schemas/errors/net.v1.toml` (domain `0x0C`, header SEAM-12 0.4), drafted by lane nv-stx2 on the XO's order because the WP-D0-03 DEV-0 runner refuses a negative assertion whose expected code is not registered (Milestone A). SEAM-12 0.4's §6 table gives a §3.3 kind and a §3.10 `RetryClass` name for every live row, and §3.6 accepts it as written, with no override row: the fragment registers the 25 live codes, ordinals 1-26 in table order, effect `none` (every §6 refusal precedes any work), `retry_allowed` the row's class alone, messages naming no address, interface, port holder, host, endpoint, alias or tenant (INV-ERR-05). Ordinal 7, `NET_PREAUTH_EXHAUSTED`, retired before first use in favour of SEAM-21 `ADM_PREAUTH_BUDGET`, is a `[[reserved]]` ordinal and its name is never registered, as for SEAM-07's ordinal 31. §3.6: SEAM-12 leaves the "no kind" list, and the `NET_MISDIRECTED` seed row is removed because the owner's row now states the same `misdirected`, `client_restart`; §11 SEAM-12 row updated. Every kind the fragment uses already has a §3.20 S3 row and a §3.21 status, and no NET code carries an `s3` or `http` override: the listener codes reach S3 clients only as a TLS alert, a closed connection or SEAM-07's `421`, never an error document. Golden fixture `schemas/errors/fixtures/net/codes.v1.json`, hand-written from SEAM-12 §6 (CT-ERR-02), generated `generated/net.rs`; `ct_err_02_net_codes_resolve` (every fixture code resolves Active with its kind and retry; ordinal 7, `NET_PREAUTH_EXHAUSTED` and an invented name do not); the `nv-stx-testkit` runner accepts `NET_TLS_SNI_UNKNOWN` as an expected guard and still refuses unregistered NET names. `ct_err_02_net_registry_equals_seam12_table` reads SEAM-12 §6 itself, so the owner's table, not the fragment or the fixture, is its oracle (as `ct_err_02_mgt_registry_equals_seam17_table` does for MGT). Drafted as 0.13 and renumbered twice: #469 merged 0.13 (MGT) and nv-stx8's `ErrorStatus` wire form (#462) merged 0.14. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.15. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 0.16 | 3 November 2026 | Per-code management HTTP status (lane nv-stx2, XO order of 3 November 2026; HELD; SEAM-20 owner review nv-stx). §3.21's approved per-code `http` overrides become registrable. The `errors-registry` generator reads the §3.21 table from this document and accepts a fragment's `http` only as a row of it, with the row's kind and status, refuses an approved code whose fragment omits it, and allows a row whose code is not registered yet (CT-ERR-01). `CodeEntry` carries the status (`http_override`), an overridden entry is generated as `CodeEntry::new(...).with_http(N)` (every other generated file is byte-unchanged), and `map::problem::http_status_for` / `http_status_of` render it, otherwise the kind's status, which `http_status(kind)` keeps unchanged (no kind maps to 429). `Problem::check` gains `StatusMismatch`: the `status` is the registered `detail_code`'s override when it has one, otherwise the status of the `code` kind (413 for `limit_exceeded`) (CT-ERR-05). The override is the problem document's status only: S3, RPC `ErrorStatus` and CLI exits stay kind-based. Registered: `AUZ_RATE_LIMITED` as AUZ ordinal 30 (`overloaded`, `backoff`, `http = 429`; the next free ordinal, signed off by the SEAM-14 owner; `auz.v1.toml` header comment only, no SEAM-14 change), and the new partial `schemas/errors/adm.v1.toml` (domain `0x15`, header SEAM-21 0.3) with `ADM_RATE_LIMITED` and `ADM_PREAUTH_BUDGET` at their SEAM-21 §6.1 table positions, ordinals 6 and 8 (`overloaded`, `backoff`, `http = 429`). The other 20 ADM rows wait for SEAM-21's own fragment, an additive completion (§3.6). The four `CON_*` rows register with SEAM-23's `con.v1.toml`. Oracles: `tests/ct_err_01_http_overrides.rs` reads the §3.21 table itself (every approved registered code carries the row; every other code has no override and keeps its kind's status; a per-code status shows on the wire), the golden fixture `fixtures/adm/`, and SEAM-14's `auz_error_registry.rs` (ordinal 30, `http` 429). `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.16. No kind, existing code's classification, ordinal, mapping, exit number, INV or OD changed |
+| 0.17 | 3 November 2026 | SEAM-23's error fragment `schemas/errors/con.v1.toml` (domain `0x17`, header SEAM-23 0.4). Drafted by lane nv-stx3 on the XO's order; HELD for nv-stx, the SEAM-20 owner and SEAM-23 reviewer. Drafted as 0.15 behind #473 (NET, merged 0.15) and nv-stx2's per-code `http` (#488, merged 0.16), then renumbered. **What it registers:** a §3.6 "CON registration" paragraph. SEAM-23 §6.1 classifies all 32 ordinals and the fragment registers all 32 in table order. Ordinals 6, 7, 9 and 12 (`CON_AUTHORIZATION_PENDING` 400, `CON_AUTHORIZATION_SLOW_DOWN` 400, `CON_AUTHORIZATION_EXPIRED` 410, `CON_ENROLLMENT_BUDGET_EXHAUSTED` 429) carry their §3.21 approved `http` overrides through the 0.16 generator, which now finds every approved row registered; §3.21's "Registered" sentence names them. **Classification:** the 26 codes §3.6 did not list are accepted as SEAM-23 proposes them; the owner's retry stands over the kind default for the three `fenced` rows, `CON_WRONG_CONSOLE`, `CON_REQUEST_EXPIRED` and the two `transport_failure` rows. Effect `none`; `CON_CHANNEL_DISCONNECTED` also allows `unknown` (requests in flight, `ReconcileRef::ChannelOperation`). **Moving together:** `schemas/errors/fixtures/con/codes.v1.json` (hand-copied golden of all 32, CT-ERR-02); `generated/con.rs` (codegen) wired into `DOMAINS`; `tests/ct_err_02_con_seam23_table.rs`, a document oracle that reads SEAM-23 §6.1 (every row registered with its kind and retry) and its §6.1 HTTP paragraph (the four statuses as `http_override`, none on the other 28); `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header at 0.17; both skills. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |

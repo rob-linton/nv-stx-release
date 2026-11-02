@@ -71,10 +71,18 @@ fn ct_err_01_registered_overrides_equal_the_seam20_table() {
             ),
         }
     }
-    // the three registered today (AUZ_RATE_LIMITED, ADM_RATE_LIMITED, ADM_PREAUTH_BUDGET); the four CON rows
-    // register with the CON fragment
-    assert_eq!(overridden, 3);
-    for name in ["AUZ_RATE_LIMITED", "ADM_RATE_LIMITED", "ADM_PREAUTH_BUDGET"] {
+    // every approved row is registered: AUZ_RATE_LIMITED, ADM_RATE_LIMITED, ADM_PREAUTH_BUDGET (0.16) and the four
+    // CON rows with SEAM-23's fragment (0.17)
+    assert_eq!(overridden, rows.len());
+    for name in [
+        "AUZ_RATE_LIMITED",
+        "ADM_RATE_LIMITED",
+        "ADM_PREAUTH_BUDGET",
+        "CON_AUTHORIZATION_PENDING",
+        "CON_AUTHORIZATION_SLOW_DOWN",
+        "CON_AUTHORIZATION_EXPIRED",
+        "CON_ENROLLMENT_BUDGET_EXHAUSTED",
+    ] {
         assert!(lookup_name(name).is_some(), "{name} is not registered");
     }
 }

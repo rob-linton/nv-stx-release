@@ -46,6 +46,9 @@ pub mod s3;
 #[rustfmt::skip]
 pub mod adm;
 
+#[rustfmt::skip]
+pub mod con;
+
 /// Every registered domain's entries, each sorted by ordinal.
 pub(crate) static DOMAINS: &[&[CodeEntry]] = &[
     &dm::ENTRIES,
@@ -60,4 +63,5 @@ pub(crate) static DOMAINS: &[&[CodeEntry]] = &[
     &dep::ENTRIES,
     &err::ENTRIES,
     &adm::ENTRIES,
+    &con::ENTRIES,
 ];

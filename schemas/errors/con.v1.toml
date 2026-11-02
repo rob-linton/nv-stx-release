@@ -1,0 +1,437 @@
+x-nv-stx-seam = "SEAM-23"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-23 console-distribution codes, domain 0x17 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Names, meanings, kinds and retry classes: SEAM-23 §6.1, which classifies all 32 ordinals; SEAM-20 §3.6 approves them
+# ("CON registration", SEAM-20 0.17). All 32 are registered, in the owner's table order. Ordinals 6
+# CON_AUTHORIZATION_PENDING, 7 CON_AUTHORIZATION_SLOW_DOWN, 9 CON_AUTHORIZATION_EXPIRED and 12
+# CON_ENROLLMENT_BUDGET_EXHAUSTED carry their SEAM-20 §3.21 approved per-code `http` overrides (400, 400, 410, 429;
+# SEAM-23 §6.1); every other code renders its kind's §3.21 status. Effect `none` for every code;
+# CON_CHANNEL_DISCONNECTED also allows `unknown` (requests in flight, ReconcileRef::ChannelOperation, INV-ERR-13).
+# No `params` until schemas/errors/detail-keys.v1.toml exists. Names, ordinals and kinds are append-only (INV-ERR-03).
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/con.rs; never edit the generated file by hand.
+
+domain = 0x17
+prefix = "CON"
+
+[[code]]
+name           = "CON_CHANNEL_DISCONNECTED"
+ordinal        = 1
+kind           = "transport_failure"
+retry          = "reconcile"
+retry_allowed  = ["reconcile"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "con.channel_disconnected"
+message        = "The console channel was lost while requests were in flight; reconcile them by operation key before any resend."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §1.3 L74); SEAM-23 §6.1 ordinal 1; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_BINDING_STALE"
+ordinal        = 2
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.binding_stale"
+message        = "The console binding generation, delegation revision or binding state is no longer current."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §1.3 L74; DIST §4 L115); SEAM-23 §6.1 ordinal 2; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_CREDENTIAL_REVOKED"
+ordinal        = 3
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.credential_revoked"
+message        = "The console management credential generation has been revoked."
+status         = "active"
+since          = "0.4"
+source         = "(ADMIN §1.3 L74; DIST §4 L115); SEAM-23 §6.1 ordinal 3; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_CREDENTIAL_EXPIRED"
+ordinal        = 4
+kind           = "unauthenticated"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.credential_expired"
+message        = "The console management credential has expired; local re-authorization is required."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 4, §3.6.3"
+
+[[code]]
+name           = "CON_AUTHORIZATION_CONSUMED"
+ordinal        = 5
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.authorization_consumed"
+message        = "The single-use enrollment authorization has already been consumed."
+status         = "active"
+since          = "0.4"
+source         = "(MVP §15 L1023); SEAM-23 §6.1 ordinal 5; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_AUTHORIZATION_PENDING"
+ordinal        = 6
+kind           = "not_ready"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "con.authorization_pending"
+message        = "The enrollment request is not approved yet; poll again after the interval."
+status         = "active"
+since          = "0.4"
+http           = 400
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 6, §3.4.4 (RFC 8628 §3.5 polling, OD-CON-04); SEAM-20 §3.21 approved http = 400"
+
+[[code]]
+name           = "CON_AUTHORIZATION_SLOW_DOWN"
+ordinal        = 7
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "con.authorization_slow_down"
+message        = "The enrollment request was polled faster than its interval; widen the polling interval."
+status         = "active"
+since          = "0.4"
+http           = 400
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 7, §3.4.4 (RFC 8628 §3.5 polling, OD-CON-04); SEAM-20 §3.21 approved http = 400"
+
+[[code]]
+name           = "CON_AUTHORIZATION_DENIED"
+ordinal        = 8
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.authorization_denied"
+message        = "An administrator denied the enrollment request."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 8"
+
+[[code]]
+name           = "CON_AUTHORIZATION_EXPIRED"
+ordinal        = 9
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.authorization_expired"
+message        = "The enrollment request expired before it was approved; start a new request."
+status         = "active"
+since          = "0.4"
+http           = 410
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 9, §3.4.4; SEAM-20 §3.21 approved http = 410"
+
+[[code]]
+name           = "CON_FINGERPRINT_MISMATCH"
+ordinal        = 10
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.fingerprint_mismatch"
+message        = "The approval or request fingerprint does not match the card key."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 10"
+
+[[code]]
+name           = "CON_WRONG_CONSOLE"
+ordinal        = 11
+kind           = "misdirected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.wrong_console"
+message        = "The expected console identity differs from this console."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 11"
+
+[[code]]
+name           = "CON_ENROLLMENT_BUDGET_EXHAUSTED"
+ordinal        = 12
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "con.enrollment_budget_exhausted"
+message        = "Too many enrollment requests; retry later."
+status         = "active"
+since          = "0.4"
+http           = 429
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 12, §3.4.6 (per-caller pre-authentication budget, no state created); SEAM-20 §3.21 approved http = 429"
+
+[[code]]
+name           = "CON_OWNER_CONFLICT"
+ordinal        = 13
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.owner_conflict"
+message        = "The card is owned by another console and no transfer authority was given."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 13"
+
+[[code]]
+name           = "CON_TARGET_MISMATCH"
+ordinal        = 14
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.target_mismatch"
+message        = "The request targets another node."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 14"
+
+[[code]]
+name           = "CON_REPLAY_REJECTED"
+ordinal        = 15
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.replay_rejected"
+message        = "The request sequence or request identifier was already used."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 15"
+
+[[code]]
+name           = "CON_REQUEST_EXPIRED"
+ordinal        = 16
+kind           = "deadline_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.request_expired"
+message        = "The request time to live elapsed before dispatch; nothing was executed."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 16"
+
+[[code]]
+name           = "CON_ACTION_NOT_DELEGATED"
+ordinal        = 17
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.action_not_delegated"
+message        = "The route is not delegable over the console channel or its action group is not in effect."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 17"
+
+[[code]]
+name           = "CON_AUTHORITY_MISMATCH"
+ordinal        = 18
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.authority_mismatch"
+message        = "A cluster-authority operation cannot run over a node console channel."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 18"
+
+[[code]]
+name           = "CON_MODE_EPOCH_STALE"
+ordinal        = 19
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.mode_epoch_stale"
+message        = "The development epoch changed; the work was bound to an older one."
+status         = "active"
+since          = "0.4"
+source         = "(DIST §2.1 L55); SEAM-23 §6.1 ordinal 19; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_ARTIFACT_UNVERIFIED"
+ordinal        = 20
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.artifact_unverified"
+message        = "The artifact is not verified or staged for this mode."
+status         = "active"
+since          = "0.4"
+source         = "(DIST §4 L123); SEAM-23 §6.1 ordinal 20; SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_UNSIGNED_REJECTED"
+ordinal        = 21
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.unsigned_rejected"
+message        = "Unsigned or development-only artifacts are refused by a production-role console."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 21"
+
+[[code]]
+name           = "CON_IMPORT_REFERENCE_MUTABLE"
+ordinal        = 22
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.import_reference_mutable"
+message        = "Imports are by digest only; a tag or a reference without a digest is refused."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 22"
+
+[[code]]
+name           = "CON_IMPORT_SOURCE_POLICY"
+ordinal        = 23
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.import_source_policy"
+message        = "The host, redirect or size is outside the package source policy."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 23"
+
+[[code]]
+name           = "CON_IMPORT_UNAVAILABLE"
+ordinal        = 24
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "con.import_unavailable"
+message        = "The package source is unreachable."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 24"
+
+[[code]]
+name           = "CON_TARGET_INCOMPATIBLE"
+ordinal        = 25
+kind           = "runtime_abi_incompatible"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.target_incompatible"
+message        = "The console precheck found that the target platform facts do not match the artifact."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 25"
+
+[[code]]
+name           = "CON_TARGET_INELIGIBLE"
+ordinal        = 26
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.target_ineligible"
+message        = "The target is not registered, not delegated, or in the wrong mode or role."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 26"
+
+[[code]]
+name           = "CON_SAFETY_UNSAFE"
+ordinal        = 27
+kind           = "insufficient_capacity"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.safety_unsafe"
+message        = "The offline-safety verdict is unsafe or unknown."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 27"
+
+[[code]]
+name           = "CON_CHANNEL_BUSY"
+ordinal        = 28
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "con.channel_busy"
+message        = "The console channel queue or stream limit is reached."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 28"
+
+[[code]]
+name           = "CON_PROTOCOL_VERSION"
+ordinal        = 29
+kind           = "protocol_violation"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.protocol_version"
+message        = "The frame or protocol version is not supported."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 29"
+
+[[code]]
+name           = "CON_SCHEMA_UNSUPPORTED"
+ordinal        = 30
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.schema_unsupported"
+message        = "The enrollment schema major version is not supported."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 30"
+
+[[code]]
+name           = "CON_SESSION_SUPERSEDED"
+ordinal        = 31
+kind           = "transport_failure"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "con.session_superseded"
+message        = "A newer console channel session for this device took over."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 31"
+
+[[code]]
+name           = "CON_CACHE_EXHAUSTED"
+ordinal        = 32
+kind           = "resource_exhausted"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.cache_exhausted"
+message        = "The package cache cannot admit the artifact without evicting pinned entries."
+status         = "active"
+since          = "0.4"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 32"

@@ -285,12 +285,14 @@ mod tests {
         }
     }
 
-    /// MD, PF, DEP, EXT, S3, ID, MGT and NET: the generated constants, kinds, default retry classes and default
-    /// effects equal the values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net}/codes.v1.json
-    /// (from the SEAM-20 §3.6 tables; for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the
-    /// SEAM-13 §6.1 table; for MGT from the SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration; for NET from the
-    /// SEAM-12 §6 table), and every registered code of the domain is in the fixture (CT-ERR-02). The name predates
-    /// DEP, EXT, S3, ID, MGT and NET and is kept because committed verification manifests cite it.
+    /// MD, PF, DEP, EXT, S3, ID, MGT, NET, ADM and CON: the generated constants, kinds, default retry classes and
+    /// default effects equal the values hand-copied into
+    /// schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net,adm,con}/codes.v1.json (from the SEAM-20 §3.6 tables; for S3
+    /// from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1 table; for MGT from the
+    /// SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration; for NET from the SEAM-12 §6 table; for CON from the
+    /// SEAM-23 §6.1 table and the SEAM-20 §3.6 CON registration), and every registered code of the domain is in the
+    /// fixture (CT-ERR-02). The name predates the later domains and is kept because committed verification manifests
+    /// cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
         for (fixture, prefix, domain, count) in [
@@ -347,6 +349,12 @@ mod tests {
                 "ADM_",
                 0x15,
                 2,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
+                "CON_",
+                0x17,
+                32,
             ),
         ] {
             let mut seen = 0;

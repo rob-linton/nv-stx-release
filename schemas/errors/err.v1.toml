@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-20"
-x-nv-stx-seam-version = "0.16"
+x-nv-stx-seam-version = "0.17"
 
 # SEAM-20 §3.5: ERR-owned codes, domain 0x14 (registry fragment, §3.4 format; OD-ERR-02 (a)).
 # Names, ordinals and kinds are append-only (INV-ERR-03): a reclassification adds a new code and retires the old
