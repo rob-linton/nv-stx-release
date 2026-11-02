@@ -1,0 +1,775 @@
+//! One write lane of one segment, and verified range reads (SEAM-04 §3.7, §3.15, §3.17; D36 WP-D0-15 slice S4a).
+//!
+//! The synchronous core that the OD-PF-05 worker pool and the `EncodedStore` impl (slice S4b) drive, and that S5's
+//! `pool-bench` measures against `fio` stage A.
+//!
+//! - [`Lane::create`] resolves `a/<aa>/<allocation>/s/<ss>/<segment>.seg` with `openat2` beneath the verified pool root
+//!   (RESOLVE_BENEATH | NO_XDEV | NO_SYMLINKS | NO_MAGICLINKS). The allocation directory must already exist: it is
+//!   created with its `ALLOC.desc` by allocation creation (§3.6), never by a lane. The segment header is made durable
+//!   before any record (`fdatasync`, then `fsync` of every directory that gained an entry; §3.15 step 6).
+//! - [`Lane::append`] encodes and checks the whole batch first, with no I/O. It then writes each span with
+//!   `pwritev([prefix, payload, padding, trailer])` from the caller's payload buffer (no copy), and issues one
+//!   `fdatasync` for the batch. Receipts are emitted only after that sync succeeds (§3.15 steps 5 and 7). Any write or
+//!   sync failure poisons the lane: no receipt, every later append refused, `fdatasync` never retried (step 8).
+//! - [`SegmentReader::read_range`] checks the segment owner on open, then for each read: the locator against the
+//!   segment, the prefix CRC against the locator, and the record's identity. It reads only the check blocks covering
+//!   the range, verifies them, and copies the range out. A full read also checks the trailer and the payload CRC.
+//!   Bytes that fail are never returned (§3.17).
+//!
+//! In steady state neither path allocates: the prefix, block table, pending list, receipts and read buffers are
+//! reused scratch (D36: allocation-free body path; proven with the CT-WS-56 counting allocator in
+//! `tests/lane_alloc.rs`).
+//!
+//! Not here (D36 S4a dependency table): the `StoreScope` capability check and the SEAM-04 `DurabilityReceipt` (S4b,
+//! with the SEAM-09 buffer traits), the OD-PF-15 group-commit window and the worker pool (S4b), preallocation, sealing
+//! and recovery (S8). Payload buffers are in-process `&[u8]` borrows, which nothing can mutate during the call. A
+//! buffer that another process or a remote peer can write (SEAM-09) is copied into a store-owned buffer first
+//! (§3.15 step 2) when S4b admits one.
+
+use std::io::IoSlice;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use nv_stx_errors::{NvStxError, pf};
+use nv_stx_format::FormatError;
+use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::{
+    DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
+    decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
+    verify_blocks, verify_trailer,
+};
+use nv_stx_format::segment::{
+    FIRST_RECORD_OFFSET, SegmentHeaderV1, decode_segment_header, encode_segment_header,
+};
+use rustix::fs::{Mode, OFlags, ResolveFlags, fdatasync, fsync, mkdirat, openat2};
+use rustix::io::{Errno, pread, pwritev};
+
+/// The segment header block (§3.7).
+const SEGMENT_HEADER_LEN: usize = 4096;
+/// The largest record prefix: 8 KiB of header and TLVs (`MAX_TOTAL_HEADER_LEN`) plus one 4-byte block CRC per
+/// 4 KiB block (the minimum `check_block_size`) of a 16 MiB payload (`MAX_RECORD_PAYLOAD`), padded to 8:
+/// 8192 + 16384 + 8 (`max_prefix_len_matches_the_codec_bounds` checks it).
+pub const MAX_PREFIX_LEN: usize = 24_584;
+/// Zero padding source between a payload and its trailer; padding is below the record alignment (≤ 64 KiB, §3.22).
+static ZEROS: [u8; 65_536] = [0; 65_536];
+
+fn resolve() -> ResolveFlags {
+    ResolveFlags::BENEATH
+        | ResolveFlags::NO_XDEV
+        | ResolveFlags::NO_SYMLINKS
+        | ResolveFlags::NO_MAGICLINKS
+}
+
+fn err(code: nv_stx_errors::ErrorCode, e: Errno) -> NvStxError {
+    NvStxError::builder(code).source(e).build()
+}
+
+/// A failed `openat2` beneath the pool root. A missing allocation directory, a symlink or a mount crossing is an
+/// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is `PF_IO`.
+fn open_err(e: Errno) -> NvStxError {
+    match e {
+        Errno::NOENT | Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
+            err(pf::PF_OWNERSHIP_MISMATCH, e)
+        }
+        e => err(pf::PF_IO, e),
+    }
+}
+
+fn hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `a/<aa>/<allocation-hex>`: opaque hex IDs only (§3.4).
+pub fn allocation_dir(allocation: &[u8; 16]) -> String {
+    let [aa, ..] = *allocation;
+    format!("a/{aa:02x}/{}", hex(allocation))
+}
+
+/// `a/<aa>/<allocation-hex>/s/<ss>/<segment-hex>.seg` (§3.4).
+pub fn segment_path(allocation: &[u8; 16], segment: &[u8; 16]) -> String {
+    let [ss, ..] = *segment;
+    format!(
+        "{}/s/{ss:02x}/{}.seg",
+        allocation_dir(allocation),
+        hex(segment)
+    )
+}
+
+fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, NvStxError> {
+    // SEAM-04 INV-PF-10: every path resolves beneath the verified root, never through a symlink or another mount
+    openat2(
+        parent,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)
+}
+
+/// Opens `name` under `parent`, creating it (0700) if absent. Returns whether this call created it.
+fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxError> {
+    let created = match mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(err(pf::PF_IO, e)),
+    };
+    Ok((open_dir(parent.as_fd(), name)?, created))
+}
+
+fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> Result<(), Errno> {
+    while !buf.is_empty() {
+        let n = rustix::io::pwrite(fd, buf, off)?;
+        if n == 0 {
+            return Err(Errno::IO);
+        }
+        buf = buf.get(n..).unwrap_or(&[]);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
+            .ok_or(Errno::OVERFLOW)?;
+    }
+    Ok(())
+}
+
+/// Writes the parts back to back at `off`, looping on short `pwritev` returns. No allocation: the slices live on the
+/// stack.
+fn write_parts_at(fd: BorrowedFd<'_>, parts: &[&[u8]; 4], mut off: u64) -> Result<(), Errno> {
+    let total = parts
+        .iter()
+        .map(|p| p.len())
+        .fold(0usize, usize::saturating_add);
+    let mut done = 0usize;
+    while done < total {
+        let mut slices = [
+            IoSlice::new(&[]),
+            IoSlice::new(&[]),
+            IoSlice::new(&[]),
+            IoSlice::new(&[]),
+        ];
+        let mut k = 0usize;
+        let mut skip = done;
+        for p in parts {
+            if skip >= p.len() {
+                skip = skip.saturating_sub(p.len());
+                continue;
+            }
+            if let Some(slot) = slices.get_mut(k) {
+                *slot = IoSlice::new(p.get(skip..).unwrap_or(&[]));
+            }
+            skip = 0;
+            k = k.saturating_add(1);
+        }
+        let n = pwritev(fd, slices.get(..k).unwrap_or(&[]), off)?;
+        if n == 0 {
+            return Err(Errno::IO);
+        }
+        done = done.saturating_add(n);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
+            .ok_or(Errno::OVERFLOW)?;
+    }
+    Ok(())
+}
+
+fn read_exact_at(fd: BorrowedFd<'_>, mut buf: &mut [u8], mut off: u64) -> Result<(), NvStxError> {
+    while !buf.is_empty() {
+        let n = pread(fd, &mut *buf, off).map_err(|e| err(pf::PF_IO, e))?;
+        if n == 0 {
+            // the file ends before the span the locator names: length evidence of an incomplete record
+            return Err(FormatError::Torn("segment ends inside the record").into());
+        }
+        buf = buf.get_mut(n..).unwrap_or(&mut []);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| overflow())?)
+            .ok_or_else(overflow)?;
+    }
+    Ok(())
+}
+
+fn overflow() -> NvStxError {
+    FormatError::LengthOverflow("offset").into()
+}
+
+fn mismatch(why: &'static str) -> NvStxError {
+    FormatError::OwnershipMismatch(why).into()
+}
+
+/// One record of a batch: the caller's header (its identity, kind, codes, TLVs and lengths) and its stored payload.
+/// The lane sets the physical fields (`record_sequence`, `segment_generation`, `check_block_size`, `stored_length`)
+/// and refuses a record whose owner fields differ from the segment's.
+pub struct RecordWrite<'a> {
+    pub header: RecordHeaderV1,
+    pub payload: &'a [u8],
+}
+
+/// What CP-014 knows when a record is durable: the PF-local fields of SEAM-04 §3.16. The SEAM-04 `DurabilityReceipt`
+/// (with node, flush profile, provider digest and scope capability) is assembled from it in slice S4b.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneReceipt {
+    pub record_id: [u8; 16],
+    pub record_sequence: u64,
+    pub locator: RecordLocatorV1,
+    pub logical_length: u64,
+    pub stored_length: u64,
+    pub prefix_crc32c: u32,
+    pub payload_crc32c: u32,
+    /// The lane's successful `fdatasync` count that made this record durable.
+    pub sync_seq: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    prefix_start: usize,
+    prefix_len: usize,
+    offset: u64,
+    span: u64,
+    trailer: [u8; TRAILER_LEN],
+    receipt: LaneReceipt,
+}
+
+/// One open, writable segment of one allocation (single writer: `&mut self`).
+pub struct Lane {
+    seg: OwnedFd,
+    header: SegmentHeaderV1,
+    /// End of the last written span; equals `synced_len` between batches.
+    end: u64,
+    synced_len: u64,
+    sync_seq: u64,
+    next_sequence: u64,
+    poisoned: bool,
+    one_prefix: Vec<u8>,
+    prefixes: Vec<u8>,
+    crcs: Vec<u32>,
+    pending: Vec<Pending>,
+}
+
+impl Lane {
+    /// Creates a new segment in an existing allocation directory and makes its header durable (§3.15 step 6).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` if the allocation directory is missing or any path component is a symlink or crosses a
+    /// mount; `PF_FORMAT_UNSUPPORTED` for a header that breaks a §3.7 rule or a `record_alignment` above the 4096-byte
+    /// header block; `PF_IO` for a filesystem failure.
+    pub fn create(pool_root: BorrowedFd<'_>, header: SegmentHeaderV1) -> Result<Self, NvStxError> {
+        let image = encode_segment_header(&header)?;
+        // §3.8 "every record starts at a multiple of record_alignment" and §3.7 (the first record follows the
+        // 4096-byte header block, `verify_seal` walks from FIRST_RECORD_OFFSET) agree only for alignments up to 4096.
+        // The v1 default is 4096 (SEAM-04 OD-PF-03); a larger alignment is refused until SEAM-04 says where its first
+        // record starts, never written at an offset a reader would reject
+        if u64::from(header.record_alignment) > FIRST_RECORD_OFFSET {
+            return Err(FormatError::Unsupported(
+                "record_alignment above the segment header block (SEAM-04 §3.7/§3.8 open for > 4096)",
+            )
+            .into());
+        }
+        let alloc = open_dir(pool_root, &allocation_dir(&header.allocation_id))?;
+        let (s, s_created) = ensure_dir(&alloc, "s")?;
+        let [ss_byte, ..] = header.segment_id;
+        let (ss, ss_created) = ensure_dir(&s, &format!("{ss_byte:02x}"))?;
+        let name = format!("{}.seg", hex(&header.segment_id));
+        // SEAM-04 INV-PF-10: created beneath the verified root, exclusive (a fresh segment ID never reuses a file)
+        let seg = openat2(
+            &ss,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+            resolve(),
+        )
+        .map_err(open_err)?;
+        write_all_at(seg.as_fd(), &image, 0).map_err(|e| err(pf::PF_IO, e))?;
+        // SEAM-04 INV-PF-11: the segment header and every new directory entry are durable before any record is
+        fdatasync(&seg).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+        fsync(&ss).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+        if ss_created {
+            fsync(&s).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+        }
+        if s_created {
+            fsync(&alloc).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+        }
+        Ok(Self {
+            seg,
+            header,
+            end: FIRST_RECORD_OFFSET,
+            synced_len: FIRST_RECORD_OFFSET,
+            sync_seq: 0,
+            next_sequence: 1,
+            poisoned: false,
+            one_prefix: Vec::with_capacity(MAX_PREFIX_LEN),
+            prefixes: Vec::new(),
+            crcs: Vec::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    /// The segment header this lane writes under.
+    pub fn header(&self) -> &SegmentHeaderV1 {
+        &self.header
+    }
+
+    /// Bytes from the segment start that a successful `fdatasync` covers.
+    pub fn synced_len(&self) -> u64 {
+        self.synced_len
+    }
+
+    /// Writes `batch` and makes it durable with one `fdatasync`, then appends one receipt per record to `out` (cleared
+    /// first). On error `out` holds no receipt of this batch.
+    ///
+    /// # Errors
+    /// Before any I/O (the lane stays usable): `PF_OWNERSHIP_MISMATCH` for a record of another owner,
+    /// `PF_NO_CAPACITY` when the batch would pass the segment's `target_size_bytes`, codec errors for a header that
+    /// breaks a §3.8-§3.10 rule. After I/O began: `PF_FLUSH_FAILED`, and the lane is poisoned.
+    pub fn append(
+        &mut self,
+        batch: &mut [RecordWrite<'_>],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<(), NvStxError> {
+        out.clear();
+        if self.poisoned {
+            return Err(NvStxError::builder(pf::PF_FLUSH_FAILED).build());
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.prepare(batch, reg)?;
+        // I/O: from here a failure poisons the lane (§3.15 step 8)
+        if let Err(e) = self.write_pending(batch) {
+            self.poisoned = true;
+            return Err(err(pf::PF_FLUSH_FAILED, e));
+        }
+        // SEAM-04 INV-PF-11: one fdatasync covers every span of the batch; it is never retried to manufacture success
+        if let Err(e) = fdatasync(&self.seg) {
+            self.poisoned = true;
+            return Err(err(pf::PF_FLUSH_FAILED, e));
+        }
+        let end = self
+            .pending
+            .last()
+            .map_or(self.end, |p| p.offset.saturating_add(p.span));
+        self.sync_seq = self.sync_seq.saturating_add(1);
+        self.synced_len = end;
+        self.end = end;
+        let count = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        self.next_sequence = self.next_sequence.saturating_add(count);
+        // SEAM-04 INV-PF-43: receipts only for records wholly below the synced length, after the sync returned
+        let seq = self.sync_seq;
+        out.extend(self.pending.iter().map(|p| LaneReceipt {
+            sync_seq: seq,
+            ..p.receipt
+        }));
+        Ok(())
+    }
+
+    /// Pass 1, no I/O: owner checks, physical fields, block table, prefix and trailer for every record.
+    fn prepare(
+        &mut self,
+        batch: &mut [RecordWrite<'_>],
+        reg: &dyn ReprRegistry,
+    ) -> Result<(), NvStxError> {
+        self.pending.clear();
+        self.prefixes.clear();
+        let h = &self.header;
+        let mut off = self.end;
+        let mut seq = self.next_sequence;
+        for r in batch.iter_mut() {
+            let rh = &mut r.header;
+            // SEAM-04 INV-PF-06: one namespace and one security domain per segment; a record of another owner is
+            // refused before anything is written
+            if rh.tenant != h.tenant_id
+                || rh.namespace != h.namespace_id
+                || rh.security_domain != h.security_domain_id
+                || rh.allocation_id != h.allocation_id
+                || rh.allocation_generation != h.allocation_generation
+            {
+                return Err(mismatch("record owner differs from the segment"));
+            }
+            let stored = u64::try_from(r.payload.len()).map_err(|_| overflow())?;
+            rh.stored_length = stored;
+            rh.check_block_size = h.check_block_size;
+            rh.segment_generation = h.segment_generation;
+            rh.record_sequence = seq;
+            block_crcs_into(r.payload, h.check_block_size, &mut self.crcs)?;
+            let payload_crc = crc32c(r.payload);
+            let prefix_crc = encode_record_prefix_into(rh, &self.crcs, reg, &mut self.one_prefix)?;
+            let prefix_len = self.one_prefix.len();
+            let span = span_len(
+                u64::try_from(prefix_len).map_err(|_| overflow())?,
+                stored,
+                h.record_alignment,
+            )?;
+            let end = off.checked_add(span).ok_or_else(overflow)?;
+            if end > h.target_size_bytes {
+                // sealing and rolling to a new segment is S4b/S8; the batch is refused before any write
+                return Err(NvStxError::builder(pf::PF_NO_CAPACITY).build());
+            }
+            let n = n_blocks(stored, h.check_block_size)?;
+            let span_u32 = u32::try_from(span).map_err(|_| overflow())?;
+            let prefix_start = self.prefixes.len();
+            self.prefixes.extend_from_slice(&self.one_prefix);
+            self.pending.push(Pending {
+                prefix_start,
+                prefix_len,
+                offset: off,
+                span,
+                trailer: encode_trailer(rh, prefix_crc, payload_crc, n),
+                receipt: LaneReceipt {
+                    record_id: rh.record_id,
+                    record_sequence: seq,
+                    locator: RecordLocatorV1 {
+                        span_len: span_u32,
+                        offset: off,
+                        segment_generation: h.segment_generation,
+                        pool_id: h.pool_id,
+                        allocation_id: h.allocation_id,
+                        segment_id: h.segment_id,
+                        prefix_crc,
+                    },
+                    logical_length: rh.logical_length,
+                    stored_length: stored,
+                    prefix_crc32c: prefix_crc,
+                    payload_crc32c: payload_crc,
+                    sync_seq: 0,
+                },
+            });
+            off = end;
+            seq = seq.checked_add(1).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+
+    /// Pass 2: each span as `[prefix, payload, zero padding, trailer]`.
+    fn write_pending(&self, batch: &[RecordWrite<'_>]) -> Result<(), Errno> {
+        for (p, r) in self.pending.iter().zip(batch) {
+            let prefix = self
+                .prefixes
+                .get(p.prefix_start..p.prefix_start.saturating_add(p.prefix_len))
+                .ok_or(Errno::INVAL)?;
+            let body = u64::try_from(prefix.len().saturating_add(r.payload.len()))
+                .map_err(|_| Errno::OVERFLOW)?
+                .saturating_add(u64::try_from(TRAILER_LEN).map_err(|_| Errno::OVERFLOW)?);
+            let pad = usize::try_from(p.span.checked_sub(body).ok_or(Errno::INVAL)?)
+                .map_err(|_| Errno::OVERFLOW)?;
+            let zeros = ZEROS.get(..pad).ok_or(Errno::INVAL)?;
+            write_parts_at(
+                self.seg.as_fd(),
+                &[prefix, r.payload, zeros, &p.trailer],
+                p.offset,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The owner a reader expects of a segment: the allocation it was granted, as the scope and descriptors name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentOwner {
+    pub pool_id: [u8; 16],
+    pub allocation_id: [u8; 16],
+    pub tenant_id: [u8; 16],
+    pub namespace_id: [u8; 16],
+    pub security_domain_id: [u8; 16],
+    pub allocation_generation: u64,
+}
+
+/// Reusable read buffers: once warm, reads of records with the same shape allocate nothing.
+#[derive(Default)]
+pub struct ReadScratch {
+    buf: Vec<u8>,
+    prefix: Option<DecodedPrefix>,
+}
+
+/// An open segment, verified against its expected owner (§3.17 step 2).
+pub struct SegmentReader {
+    seg: OwnedFd,
+    header: SegmentHeaderV1,
+}
+
+impl SegmentReader {
+    /// Opens a segment beneath the pool root and checks its header against `owner`.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for any owner disagreement, a missing file or a symlinked path; header decode errors;
+    /// `PF_IO`.
+    pub fn open(
+        pool_root: BorrowedFd<'_>,
+        segment_id: &[u8; 16],
+        owner: &SegmentOwner,
+    ) -> Result<Self, NvStxError> {
+        let seg = openat2(
+            pool_root,
+            segment_path(&owner.allocation_id, segment_id).as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            resolve(),
+        )
+        .map_err(open_err)?;
+        let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+        read_exact_at(seg.as_fd(), &mut image, 0)?;
+        let header = decode_segment_header(&image, DecodeOptions::default())?;
+        // SEAM-04 INV-PF-09: ownership is verified on every open, against what the caller was granted
+        if header.segment_id != *segment_id
+            || header.pool_id != owner.pool_id
+            || header.allocation_id != owner.allocation_id
+            || header.tenant_id != owner.tenant_id
+            || header.namespace_id != owner.namespace_id
+            || header.security_domain_id != owner.security_domain_id
+            || header.allocation_generation > owner.allocation_generation
+        {
+            return Err(mismatch("segment owner differs from the reader's grant"));
+        }
+        Ok(Self { seg, header })
+    }
+
+    /// The verified segment header.
+    pub fn header(&self) -> &SegmentHeaderV1 {
+        &self.header
+    }
+
+    /// Reads `out.len()` payload bytes of the record at `loc` from payload offset `start` into `out`, verifying every
+    /// check block the range touches. A read of the whole payload also verifies the trailer and the payload CRC.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` (locator, segment or record identity disagree), `PF_STALE_GENERATION`,
+    /// `PF_CHECKSUM_MISMATCH` (no byte of a failing block is returned), `PF_TORN_RECORD`, `PF_LENGTH_OVERFLOW` for a
+    /// range past the payload, `PF_IO`.
+    pub fn read_range(
+        &self,
+        loc: &RecordLocatorV1,
+        record_id: &[u8; 16],
+        start: u64,
+        out: &mut [u8],
+        reg: &dyn ReprRegistry,
+        scratch: &mut ReadScratch,
+    ) -> Result<(), NvStxError> {
+        loc.check_segment(&self.header)?;
+        let ReadScratch { buf, prefix } = scratch;
+        let span = u64::from(loc.span_len);
+        let head = usize::try_from(span.min(u64::try_from(MAX_PREFIX_LEN).unwrap_or(u64::MAX)))
+            .map_err(|_| overflow())?;
+        buf.clear();
+        buf.resize(head, 0);
+        read_exact_at(self.seg.as_fd(), buf, loc.offset)?;
+        let d = decode_record_prefix_into(buf, reg, DecodeOptions::default(), prefix)?;
+        loc.check_prefix_crc(d.prefix_crc)?;
+        let h = &d.header;
+        // SEAM-04 INV-PF-09: the record is the one the caller resolved, of this segment's owner
+        if h.record_id != *record_id
+            || h.tenant != self.header.tenant_id
+            || h.namespace != self.header.namespace_id
+            || h.security_domain != self.header.security_domain_id
+            || h.allocation_id != self.header.allocation_id
+            || h.segment_generation != self.header.segment_generation
+        {
+            return Err(mismatch("record identity differs from the locator's"));
+        }
+        let prefix_len = u64::try_from(d.prefix_len).map_err(|_| overflow())?;
+        if span_len(prefix_len, h.stored_length, self.header.record_alignment)? != span {
+            return Err(FormatError::Torn("locator span differs from the record").into());
+        }
+        let stored = h.stored_length;
+        let len = u64::try_from(out.len()).map_err(|_| overflow())?;
+        let end = start.checked_add(len).ok_or_else(overflow)?;
+        if end > stored {
+            return Err(FormatError::LengthOverflow("range past the payload").into());
+        }
+        let cbs = u64::from(h.check_block_size);
+        let first = start.checked_div(cbs).ok_or_else(overflow)?;
+        let win_start = first.checked_mul(cbs).ok_or_else(overflow)?;
+        let blocks_end = end
+            .div_ceil(cbs)
+            .checked_mul(cbs)
+            .ok_or_else(overflow)?
+            .min(stored);
+        let win_len =
+            usize::try_from(blocks_end.saturating_sub(win_start)).map_err(|_| overflow())?;
+        let file_off = loc
+            .offset
+            .checked_add(prefix_len)
+            .and_then(|x| x.checked_add(win_start))
+            .ok_or_else(overflow)?;
+        let full = start == 0 && end == stored;
+        let trailer_off = loc
+            .offset
+            .checked_add(span)
+            .and_then(|x| x.checked_sub(u64::try_from(TRAILER_LEN).ok()?))
+            .ok_or_else(overflow)?;
+        let first_u32 = u32::try_from(first).map_err(|_| overflow())?;
+        // the decoded prefix lives in `prefix`; `buf` is reused for the block window
+        buf.clear();
+        buf.resize(win_len, 0);
+        read_exact_at(self.seg.as_fd(), buf, file_off)?;
+        let d = prefix.as_ref().ok_or_else(overflow)?;
+        // SEAM-04 INV-PF-13: every block the range touches verifies before any byte is returned (§3.17 steps 4, 6)
+        verify_blocks(d, first_u32, buf)?;
+        if full {
+            let mut t = [0u8; TRAILER_LEN];
+            read_exact_at(self.seg.as_fd(), &mut t, trailer_off)?;
+            let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
+            if crc32c(buf) != tr.payload_crc {
+                return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+            }
+        }
+        let from = usize::try_from(start.saturating_sub(win_start)).map_err(|_| overflow())?;
+        let src = buf
+            .get(from..from.saturating_add(out.len()))
+            .ok_or_else(overflow)?;
+        out.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use nv_stx_format::record::{MAX_RECORD_PAYLOAD, MAX_TOTAL_HEADER_LEN};
+
+    #[test]
+    fn max_prefix_len_matches_the_codec_bounds() {
+        let table = usize::try_from(MAX_RECORD_PAYLOAD / 4096).unwrap() * 4;
+        assert_eq!(MAX_PREFIX_LEN, MAX_TOTAL_HEADER_LEN + table + 8);
+    }
+
+    /// T5 (§3.15 step 8): a write failure poisons the lane. No receipt is emitted, the synced length does not move,
+    /// and every later append is refused, even a valid one. `fdatasync` is never retried to manufacture success.
+    #[test]
+    fn t5_a_failed_write_poisons_the_lane() {
+        use nv_stx_format::desc::MediaClass;
+        use nv_stx_format::record::{
+            CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, ENCRYPTION_NONE, RecordKind, ReprField,
+            TLV_CRITICAL, TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv,
+        };
+        use nv_stx_format::segment::LaneClass;
+
+        struct Raw;
+        impl ReprRegistry for Raw {
+            fn accepts(&self, f: ReprField, c: u16, v: u16) -> bool {
+                v == 1
+                    && match f {
+                        ReprField::Compression => c == COMPRESSION_NONE,
+                        ReprField::Encryption => c == ENCRYPTION_NONE,
+                        ReprField::Chunking => c == 0x0301,
+                    }
+            }
+        }
+        let mut pc = vec![0u8; 40];
+        pc.get_mut(..16).unwrap().copy_from_slice(&[0x77; 16]);
+        pc.get_mut(16..24)
+            .unwrap()
+            .copy_from_slice(&1u64.to_le_bytes());
+        pc.get_mut(24..26)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        let tlv = Tlv {
+            typ: TLV_PROFILE_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: pc,
+        };
+        let id = |b: u8| [b; 16];
+        let dir = std::env::temp_dir().join(format!("cp014-t5-{}", std::process::id()));
+        let alloc = id(0x72);
+        std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
+        let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let sh = SegmentHeaderV1 {
+            optional_features: 0,
+            record_alignment: 4096,
+            check_block_size: 4096,
+            segment_id: id(0x70),
+            pool_id: id(0x71),
+            allocation_id: alloc,
+            tenant_id: id(0x73),
+            namespace_id: id(0x74),
+            security_domain_id: id(0x75),
+            segment_generation: 1,
+            allocation_generation: 1,
+            target_size_bytes: 1 << 30,
+            media_class: MediaClass::Nvme,
+            lane_class: LaneClass::LargeSequential,
+            created_by_node_id: id(0x76),
+            writer_epoch: 1,
+            tlvs: vec![tlv.clone()],
+        };
+        let mut lane = Lane::create(root.as_fd(), sh).unwrap();
+        let payload = vec![0x5Au8; 9000];
+        let header = RecordHeaderV1 {
+            required_features: 0,
+            optional_features: 0,
+            kind: RecordKind::DataChunk,
+            representation_version: 1,
+            chunking_code: 0x0301,
+            chunking_version: 1,
+            checksum_code: CHECKSUM_CRC32C_BLOCKED,
+            compression_code: COMPRESSION_NONE,
+            compression_version: 1,
+            encryption_code: ENCRYPTION_NONE,
+            encryption_version: 1,
+            tenant: id(0x73),
+            namespace: id(0x74),
+            security_domain: id(0x75),
+            record_id: id(0x78),
+            allocation_id: alloc,
+            allocation_generation: 1,
+            segment_generation: 0,
+            logical_length: 9000,
+            stored_length: 0,
+            check_block_size: 0,
+            record_sequence: 0,
+            staging_lease_id: id(0x79),
+            tlvs: vec![tlv],
+        };
+        let mut out = Vec::new();
+        // PRESERVE: a healthy lane writes and receipts
+        let mut ok = [RecordWrite {
+            header: header.clone(),
+            payload: &payload,
+        }];
+        lane.append(&mut ok, &Raw, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        let synced = lane.synced_len();
+        // DENY: swap in a read-only descriptor of the same segment; the pwritev fails (EBADF)
+        let ro = openat2(
+            root.as_fd(),
+            segment_path(&alloc, &id(0x70)).as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+        .unwrap();
+        lane.seg = ro;
+        let mut again = [RecordWrite {
+            header: RecordHeaderV1 {
+                record_id: id(0x7A),
+                ..header.clone()
+            },
+            payload: &payload,
+        }];
+        let e = lane.append(&mut again, &Raw, &mut out).unwrap_err();
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        assert!(out.is_empty(), "no receipt after a failed write");
+        assert_eq!(lane.synced_len(), synced);
+        assert!(lane.poisoned);
+        // still refused even with a valid descriptor back: a poisoned lane is sealed, never resumed (§3.15 step 8)
+        lane.seg = openat2(
+            root.as_fd(),
+            segment_path(&alloc, &id(0x70)).as_str(),
+            OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+        .unwrap();
+        let e = lane.append(&mut again, &Raw, &mut out).unwrap_err();
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        assert!(out.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_are_opaque_hex_ids() {
+        let a = [0xABu8; 16];
+        let s = [0x01u8; 16];
+        assert_eq!(
+            segment_path(&a, &s),
+            format!("a/ab/{}/s/01/{}.seg", "ab".repeat(16), "01".repeat(16))
+        );
+    }
+}

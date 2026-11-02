@@ -35,6 +35,9 @@ rustix               = { workspace = true }
 [dev-dependencies]
 aws-lc-rs  = { workspace = true }   # tests/discovery_io.rs: sha256 of the committed window-5 capture (harness check)
 serde_json = { workspace = true }
+# D36 WP-D0-15 S4a: tests/lane_alloc.rs proves the lane's body path allocation-free (SEAM-01 0.18, CT-WS-56; T layer,
+# dev-dependency only, so no release graph links it).
+nv-stx-alloc-count = { workspace = true }
 
 [[example]]
 name = "xfs-durability-probe"
