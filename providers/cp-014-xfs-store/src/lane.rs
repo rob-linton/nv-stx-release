@@ -134,7 +134,10 @@ fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> Result<(), 
 /// Writes the parts back to back at `off`, looping on short `pwritev` returns. No allocation: the slices live on the
 /// stack.
 fn write_parts_at(fd: BorrowedFd<'_>, parts: &[&[u8]; 4], mut off: u64) -> Result<(), Errno> {
-    let total = parts.iter().map(|p| p.len()).fold(0usize, usize::saturating_add);
+    let total = parts
+        .iter()
+        .map(|p| p.len())
+        .fold(0usize, usize::saturating_add);
     let mut done = 0usize;
     while done < total {
         let mut slices = [
@@ -325,9 +328,10 @@ impl Lane {
             self.poisoned = true;
             return Err(err(pf::PF_FLUSH_FAILED, e));
         }
-        let end = self.pending.last().map_or(self.end, |p| {
-            p.offset.saturating_add(p.span)
-        });
+        let end = self
+            .pending
+            .last()
+            .map_or(self.end, |p| p.offset.saturating_add(p.span));
         self.sync_seq = self.sync_seq.saturating_add(1);
         self.synced_len = end;
         self.end = end;
@@ -343,7 +347,11 @@ impl Lane {
     }
 
     /// Pass 1, no I/O: owner checks, physical fields, block table, prefix and trailer for every record.
-    fn prepare(&mut self, batch: &mut [RecordWrite<'_>], reg: &dyn ReprRegistry) -> Result<(), NvStxError> {
+    fn prepare(
+        &mut self,
+        batch: &mut [RecordWrite<'_>],
+        reg: &dyn ReprRegistry,
+    ) -> Result<(), NvStxError> {
         self.pending.clear();
         self.prefixes.clear();
         let h = &self.header;
@@ -606,6 +614,139 @@ mod tests {
     fn max_prefix_len_matches_the_codec_bounds() {
         let table = usize::try_from(MAX_RECORD_PAYLOAD / 4096).unwrap() * 4;
         assert_eq!(MAX_PREFIX_LEN, MAX_TOTAL_HEADER_LEN + table + 8);
+    }
+
+    /// T5 (§3.15 step 8): a write failure poisons the lane. No receipt is emitted, the synced length does not move,
+    /// and every later append is refused, even a valid one. `fdatasync` is never retried to manufacture success.
+    #[test]
+    fn t5_a_failed_write_poisons_the_lane() {
+        use nv_stx_format::desc::MediaClass;
+        use nv_stx_format::record::{
+            CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, ENCRYPTION_NONE, RecordKind, ReprField,
+            TLV_CRITICAL, TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv,
+        };
+        use nv_stx_format::segment::LaneClass;
+
+        struct Raw;
+        impl ReprRegistry for Raw {
+            fn accepts(&self, f: ReprField, c: u16, v: u16) -> bool {
+                v == 1
+                    && match f {
+                        ReprField::Compression => c == COMPRESSION_NONE,
+                        ReprField::Encryption => c == ENCRYPTION_NONE,
+                        ReprField::Chunking => c == 0x0301,
+                    }
+            }
+        }
+        let mut pc = vec![0u8; 40];
+        pc.get_mut(..16).unwrap().copy_from_slice(&[0x77; 16]);
+        pc.get_mut(16..24)
+            .unwrap()
+            .copy_from_slice(&1u64.to_le_bytes());
+        pc.get_mut(24..26)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        let tlv = Tlv {
+            typ: TLV_PROFILE_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: pc,
+        };
+        let id = |b: u8| [b; 16];
+        let dir = std::env::temp_dir().join(format!("cp014-t5-{}", std::process::id()));
+        let alloc = id(0x72);
+        std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
+        let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let sh = SegmentHeaderV1 {
+            optional_features: 0,
+            record_alignment: 4096,
+            check_block_size: 4096,
+            segment_id: id(0x70),
+            pool_id: id(0x71),
+            allocation_id: alloc,
+            tenant_id: id(0x73),
+            namespace_id: id(0x74),
+            security_domain_id: id(0x75),
+            segment_generation: 1,
+            allocation_generation: 1,
+            target_size_bytes: 1 << 30,
+            media_class: MediaClass::Nvme,
+            lane_class: LaneClass::LargeSequential,
+            created_by_node_id: id(0x76),
+            writer_epoch: 1,
+            tlvs: vec![tlv.clone()],
+        };
+        let mut lane = Lane::create(root.as_fd(), sh).unwrap();
+        let payload = vec![0x5Au8; 9000];
+        let header = RecordHeaderV1 {
+            required_features: 0,
+            optional_features: 0,
+            kind: RecordKind::DataChunk,
+            representation_version: 1,
+            chunking_code: 0x0301,
+            chunking_version: 1,
+            checksum_code: CHECKSUM_CRC32C_BLOCKED,
+            compression_code: COMPRESSION_NONE,
+            compression_version: 1,
+            encryption_code: ENCRYPTION_NONE,
+            encryption_version: 1,
+            tenant: id(0x73),
+            namespace: id(0x74),
+            security_domain: id(0x75),
+            record_id: id(0x78),
+            allocation_id: alloc,
+            allocation_generation: 1,
+            segment_generation: 0,
+            logical_length: 9000,
+            stored_length: 0,
+            check_block_size: 0,
+            record_sequence: 0,
+            staging_lease_id: id(0x79),
+            tlvs: vec![tlv],
+        };
+        let mut out = Vec::new();
+        // PRESERVE: a healthy lane writes and receipts
+        let mut ok = [RecordWrite {
+            header: header.clone(),
+            payload: &payload,
+        }];
+        lane.append(&mut ok, &Raw, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        let synced = lane.synced_len();
+        // DENY: swap in a read-only descriptor of the same segment; the pwritev fails (EBADF)
+        let ro = openat2(
+            root.as_fd(),
+            segment_path(&alloc, &id(0x70)).as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+        .unwrap();
+        lane.seg = ro;
+        let mut again = [RecordWrite {
+            header: RecordHeaderV1 {
+                record_id: id(0x7A),
+                ..header.clone()
+            },
+            payload: &payload,
+        }];
+        let e = lane.append(&mut again, &Raw, &mut out).unwrap_err();
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        assert!(out.is_empty(), "no receipt after a failed write");
+        assert_eq!(lane.synced_len(), synced);
+        assert!(lane.poisoned);
+        // still refused even with a valid descriptor back: a poisoned lane is sealed, never resumed (§3.15 step 8)
+        lane.seg = openat2(
+            root.as_fd(),
+            segment_path(&alloc, &id(0x70)).as_str(),
+            OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+            resolve(),
+        )
+        .unwrap();
+        let e = lane.append(&mut again, &Raw, &mut out).unwrap_err();
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        assert!(out.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
