@@ -275,7 +275,14 @@ impl Link {
             && !href
                 .chars()
                 .any(|c| c == '\\' || c == '?' || c == '#' || c.is_control())
-            && href.split('/').all(|seg| seg != "." && seg != "..")
+            && href.split('/').all(|seg| !Self::is_dot_segment(seg))
+    }
+
+    /// `.` or `..`, also when percent-encoded (`%2e`, `.%2E`, ...), which RFC 3986 normalization decodes.
+    fn is_dot_segment(seg: &str) -> bool {
+        let lower = seg.to_ascii_lowercase();
+        let decoded = lower.replace("%2e", ".");
+        decoded == "." || decoded == ".."
     }
 
     /// The relation (`self`, `parent`, `operations`, `status`, `config-schema`, `events`).
@@ -561,6 +568,8 @@ mod tests {
     fn link_href_is_a_same_authority_path() {
         assert!(Link::new("self", "/v1/system/upgrades/op_x").is_ok());
         assert!(Link::new("config-schema", "/").is_ok());
+        // Dots inside a segment are not dot segments.
+        assert!(Link::new("self", "/v1/files/a.b/...x/%2e.txt").is_ok());
         let long_ok = format!("/{}", "a".repeat(MAX_HREF_BYTES - 1));
         assert!(Link::new("self", long_ok).is_ok());
         for bad in [
@@ -571,6 +580,9 @@ mod tests {
             "/v1/../x",
             "/v1/./x",
             "/v1/..",
+            "/v1/%2e%2e/x",
+            "/v1/.%2E/x",
+            "/v1/%2E",
             "/a\\b",
             "/a?b=1",
             "/a#f",
