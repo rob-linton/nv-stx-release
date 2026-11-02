@@ -18,7 +18,7 @@ pub const MAX_OP: usize = 16 * 1024;
 /// `Dispatch.context` (ContextClaim v1) carriage bound.
 pub const MAX_CONTEXT: usize = 8 * 1024;
 /// `Dispatch.capability` (ScopedCapability) carriage bound.
-pub const MAX_CAPABILITY: usize = 2048;
+pub const MAX_CAPABILITY: usize = 4096;
 /// `ObjectKey` bound (SEAM-02 §3.3).
 pub const MAX_KEY: usize = 1024;
 /// `OriginalRequestEvidence.method` bound.

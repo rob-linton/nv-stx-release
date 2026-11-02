@@ -1318,7 +1318,7 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   |---|---|
   | `op` (S3OperationWire) | 1-16 384 bytes |
   | `context` (ContextClaim v1) | 1-8 192 bytes |
-  | `capability` | 1-2 048 bytes |
+  | `capability` | 1-4 096 bytes (SEAM-14 §3.15 step 1) |
   | `writer_fence` (WriterFenceRef DM-CBE) | ≤ 64 bytes |
   | `release_token` | ≤ 256 bytes |
   | `RemoteWindowRef` / `WindowRef` | ≤ 4 096 bytes |

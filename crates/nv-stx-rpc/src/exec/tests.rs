@@ -205,6 +205,11 @@ fn valid_requests_pass() {
     dmut(&mut e).pins.as_mut().expect("pins").lock_policy = Some(5);
     e.required = None;
     assert!(validate_envelope(&e, negotiated()).is_ok());
+    // The largest capability SEAM-14 §3.15 step 1 admits (4 KiB) is carried; one byte more is refused below.
+    let mut e = put();
+    dmut(&mut e).capability = vec![3; MAX_CAPABILITY];
+    assert_eq!(MAX_CAPABILITY, 4096);
+    assert!(validate_envelope(&e, negotiated()).is_ok());
 }
 
 #[test]
