@@ -1,7 +1,13 @@
 //! Session-level rules that the frame layer needs before the HELLO state machine exists (SEAM-08 §3.3 `stream_id`).
 //!
 //! The initiator opens odd stream IDs, the acceptor even ones; within a session each side's IDs are strictly
-//! increasing and never reused. The rest of the session state machine (§3.6) arrives with the HELLO messages.
+//! increasing and never reused. HELLO negotiation (§3.6, §5) is the pure decision over both sides' offers:
+//! [`negotiate_major`], [`negotiate_features`] and [`agree_limits`]. The HELLO bodies and the session state machine
+//! arrive with P3b.
+
+use crate::features::FeatureSet;
+use crate::frame::agree_max_frame_body;
+use crate::status::RpcStatus;
 
 /// Which end of the session this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +114,154 @@ impl StreamIds {
     }
 }
 
+/// Why HELLO negotiation failed (SEAM-08 §3.6, §5). Every failure ends the session; [`NegotiationError::status`] is
+/// the `SESSION_ERROR` status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegotiationError {
+    /// An offer sets a reserved (unregistered) bit, which must be zero (§5).
+    ReservedBit {
+        /// The reserved bits set.
+        bits: FeatureSet,
+    },
+    /// An offer requires a bit it does not itself support.
+    RequiredNotSupported {
+        /// The required bits missing from the same offer's supported set.
+        bits: FeatureSet,
+    },
+    /// The peer requires bits this side does not support (INV-RPC-05: rejected, never stripped).
+    RequiredFeatureUnknown {
+        /// The peer's required bits this side lacks.
+        bits: FeatureSet,
+    },
+    /// This side requires bits the peer does not support.
+    PeerLacksRequired {
+        /// Our required bits the peer lacks.
+        bits: FeatureSet,
+    },
+    /// A version range with `major_min` 0 or `major_min > major_max`.
+    BadVersionRange,
+    /// No protocol major both sides speak.
+    NoCommonMajor,
+}
+
+impl NegotiationError {
+    /// The §6.1 status sent in `SESSION_ERROR`.
+    pub fn status(self) -> RpcStatus {
+        match self {
+            NegotiationError::ReservedBit { .. }
+            | NegotiationError::RequiredNotSupported { .. }
+            | NegotiationError::BadVersionRange => RpcStatus::ProtocolViolation,
+            // Interpretation recorded for P3b's SEAM-08 text: a required bit the other side lacks is status 7 from
+            // whichever side detects it.
+            NegotiationError::RequiredFeatureUnknown { .. }
+            | NegotiationError::PeerLacksRequired { .. } => RpcStatus::RequiredFeatureUnknown,
+            NegotiationError::NoCommonMajor => RpcStatus::VersionUnsupported,
+        }
+    }
+}
+
+/// One side's feature offer (HELLO `features_supported`, `features_required`). Built only by [`Offer::new`], so every
+/// offer, ours or the peer's, has no reserved bit and requires only what it supports.
+///
+/// A service puts in `supported` only the bits it implements: a registered future-stage bit it has not built stays
+/// out, so the peer sees it as unsupported rather than accepted as a no-op (SEAM-08 §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offer {
+    supported: FeatureSet,
+    required: FeatureSet,
+}
+
+impl Offer {
+    /// Validates an offer.
+    pub fn new(supported: FeatureSet, required: FeatureSet) -> Result<Offer, NegotiationError> {
+        let reserved = supported.union(required).unregistered();
+        if !reserved.is_empty() {
+            return Err(NegotiationError::ReservedBit { bits: reserved });
+        }
+        if !required.is_subset_of(supported) {
+            return Err(NegotiationError::RequiredNotSupported {
+                bits: required.difference(supported),
+            });
+        }
+        Ok(Offer {
+            supported,
+            required,
+        })
+    }
+
+    /// The supported bits.
+    pub fn supported(&self) -> FeatureSet {
+        self.supported
+    }
+
+    /// The required bits.
+    pub fn required(&self) -> FeatureSet {
+        self.required
+    }
+}
+
+/// The enabled feature set: the intersection of both supported sets, after each side's required set is found inside
+/// the other's supported set (§3.6).
+pub fn negotiate_features(ours: Offer, theirs: Offer) -> Result<FeatureSet, NegotiationError> {
+    // SEAM-08 INV-RPC-05: an unknown required feature rejects the session; it is never stripped.
+    let unknown = theirs.required.difference(ours.supported);
+    if !unknown.is_empty() {
+        return Err(NegotiationError::RequiredFeatureUnknown { bits: unknown });
+    }
+    let lacking = ours.required.difference(theirs.supported);
+    if !lacking.is_empty() {
+        return Err(NegotiationError::PeerLacksRequired { bits: lacking });
+    }
+    Ok(ours.supported.intersection(theirs.supported))
+}
+
+/// HELLO `protocol_major_min`, `protocol_major_max`, `protocol_minor` (u16 each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Versions {
+    /// Lowest major spoken.
+    pub major_min: u16,
+    /// Highest major spoken.
+    pub major_max: u16,
+    /// This side's minor: it informs optional fields only and never rejects (§3.6).
+    pub minor: u16,
+}
+
+/// The highest protocol major both sides speak (§3.6).
+pub fn negotiate_major(ours: Versions, theirs: Versions) -> Result<u16, NegotiationError> {
+    for v in [ours, theirs] {
+        if v.major_min == 0 || v.major_min > v.major_max {
+            return Err(NegotiationError::BadVersionRange);
+        }
+    }
+    let hi = ours.major_max.min(theirs.major_max);
+    let lo = ours.major_min.max(theirs.major_min);
+    if lo > hi {
+        return Err(NegotiationError::NoCommonMajor);
+    }
+    Ok(hi)
+}
+
+/// HELLO `max_frame_body`, `max_streams`, `initial_event_credits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest frame body this side accepts.
+    pub max_frame_body: u32,
+    /// Most concurrent streams.
+    pub max_streams: u32,
+    /// Control-event credits granted at the start of a stream.
+    pub initial_event_credits: u32,
+}
+
+/// The agreed limits: the minimum of both for each, `max_frame_body` also at most the hard cap (§3.6, §3.3). Whether
+/// a zero value is acceptable is HELLO validation's to decide.
+pub fn agree_limits(ours: Limits, theirs: Limits) -> Limits {
+    Limits {
+        max_frame_body: agree_max_frame_body(ours.max_frame_body, theirs.max_frame_body),
+        max_streams: ours.max_streams.min(theirs.max_streams),
+        initial_event_credits: ours.initial_event_credits.min(theirs.initial_event_credits),
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -207,5 +361,138 @@ mod tests {
         assert!(Side::Initiator.opens(u64::MAX));
         assert!(Side::Acceptor.opens(u64::MAX - 1));
         assert!(!Side::Initiator.opens(0) && !Side::Acceptor.opens(0));
+    }
+
+    use crate::features::Feature;
+
+    fn set(fs: &[Feature]) -> FeatureSet {
+        fs.iter().copied().collect()
+    }
+
+    /// INV-RPC-05, both halves.
+    #[test]
+    fn unknown_required_bit_is_rejected_never_stripped() {
+        let ours = Offer::new(
+            set(&[Feature::CORE_V1, Feature::PERMIT_SHA256]),
+            set(&[Feature::CORE_V1]),
+        )
+        .unwrap();
+        // A registered bit we have not built, required by the peer: refused with status 7, and not stripped.
+        let peer = Offer::new(
+            set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
+            set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
+        )
+        .unwrap();
+        let e = negotiate_features(ours, peer).unwrap_err();
+        assert_eq!(
+            e,
+            NegotiationError::RequiredFeatureUnknown {
+                bits: set(&[Feature::DIRECT_CUOBJECT])
+            }
+        );
+        assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
+        // The same peer offering it only as supported negotiates, without it.
+        let peer = Offer::new(
+            set(&[Feature::CORE_V1, Feature::DIRECT_CUOBJECT]),
+            set(&[Feature::CORE_V1]),
+        )
+        .unwrap();
+        let enabled = negotiate_features(ours, peer).unwrap();
+        assert_eq!(enabled, set(&[Feature::CORE_V1]));
+        assert!(!enabled.contains(Feature::DIRECT_CUOBJECT));
+        // A reserved bit, required or merely supported, is a protocol violation, never ignored.
+        for (sup, req) in [
+            (
+                FeatureSet::from_bits(1 | 1 << 17),
+                FeatureSet::from_bits(1 << 17),
+            ),
+            (FeatureSet::from_bits(1 | 1 << 17), FeatureSet::from_bits(1)),
+        ] {
+            let e = Offer::new(sup, req).unwrap_err();
+            assert_eq!(
+                e,
+                NegotiationError::ReservedBit {
+                    bits: FeatureSet::from_bits(1 << 17)
+                }
+            );
+            assert_eq!(e.status(), RpcStatus::ProtocolViolation);
+        }
+        // Requiring what one does not support is refused.
+        assert_eq!(
+            Offer::new(set(&[Feature::CORE_V1]), set(&[Feature::RECONCILE_FENCE])),
+            Err(NegotiationError::RequiredNotSupported {
+                bits: set(&[Feature::RECONCILE_FENCE])
+            })
+        );
+        // We require what the peer lacks: refused from our side too.
+        let ours_req = Offer::new(
+            set(&[Feature::CORE_V1, Feature::RECONCILE_FENCE]),
+            set(&[Feature::RECONCILE_FENCE]),
+        )
+        .unwrap();
+        let bare = Offer::new(set(&[Feature::CORE_V1]), FeatureSet::EMPTY).unwrap();
+        let e = negotiate_features(ours_req, bare).unwrap_err();
+        assert_eq!(
+            e,
+            NegotiationError::PeerLacksRequired {
+                bits: set(&[Feature::RECONCILE_FENCE])
+            }
+        );
+        assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
+        // The reverse direction is the peer-side error.
+        assert!(matches!(
+            negotiate_features(bare, ours_req),
+            Err(NegotiationError::RequiredFeatureUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn version_and_limit_edges() {
+        let v = |major_min, major_max, minor| Versions {
+            major_min,
+            major_max,
+            minor,
+        };
+        assert_eq!(
+            negotiate_major(v(1, 1, 0), v(1, 1, 7)),
+            Ok(1),
+            "the minor never rejects"
+        );
+        assert_eq!(negotiate_major(v(1, 3, 0), v(2, 5, 0)), Ok(3));
+        assert_eq!(negotiate_major(v(2, 5, 0), v(1, 3, 0)), Ok(3));
+        assert_eq!(negotiate_major(v(1, 1, 0), v(1, u16::MAX, 0)), Ok(1));
+        assert_eq!(
+            negotiate_major(v(1, 1, 0), v(2, 2, 0)),
+            Err(NegotiationError::NoCommonMajor)
+        );
+        assert_eq!(
+            NegotiationError::NoCommonMajor.status(),
+            RpcStatus::VersionUnsupported
+        );
+        for bad in [v(0, 1, 0), v(3, 2, 0)] {
+            assert_eq!(
+                negotiate_major(v(1, 1, 0), bad),
+                Err(NegotiationError::BadVersionRange)
+            );
+            assert_eq!(
+                negotiate_major(bad, v(1, 1, 0)),
+                Err(NegotiationError::BadVersionRange)
+            );
+        }
+        let l = |max_frame_body, max_streams, initial_event_credits| Limits {
+            max_frame_body,
+            max_streams,
+            initial_event_credits,
+        };
+        assert_eq!(
+            agree_limits(l(65_536, 100, 8), l(200_000, 50, 16)),
+            l(65_536, 50, 8)
+        );
+        assert_eq!(
+            agree_limits(l(u32::MAX, 1, 1), l(u32::MAX, 2, 2)),
+            l(1 << 20, 1, 1),
+            "max_frame_body is capped at 1 MiB"
+        );
+        assert_eq!(agree_limits(l(0, 0, 0), l(10, 10, 10)), l(0, 0, 0));
     }
 }
