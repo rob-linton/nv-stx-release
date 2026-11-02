@@ -74,7 +74,7 @@ skill   = ".claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md"
 id      = "SEAM-09"
 slug    = "data-transport"
 code    = "TR"
-version = "0.7"
+version = "0.8"
 doc     = "PLANS/architecture/seams/SEAM-09-data-transport.md"
 skill   = ".claude/skills/nv-stx-seam-data-transport/SKILL.md"
 
