@@ -61,7 +61,10 @@ mod tests {
     fn append_equals_one_shot() {
         let a = super::crc32c(b"12345");
         assert_eq!(super::crc32c_append(a, b"6789"), 0xE306_9283);
-        assert_eq!(super::crc32c_append(super::crc32c(b""), b"123456789"), 0xE306_9283);
+        assert_eq!(
+            super::crc32c_append(super::crc32c(b""), b"123456789"),
+            0xE306_9283
+        );
         assert_ne!(super::crc32c_append(a, b"6788"), 0xE306_9283);
     }
 }

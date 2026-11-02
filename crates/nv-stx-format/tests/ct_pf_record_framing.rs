@@ -404,3 +404,75 @@ fn ct_pf_12_torn_and_corrupt_records_are_never_complete() {
         assert!(read_record(&b).is_err(), "corruption at {i} accepted");
     }
 }
+
+/// D36 WP-D0-15 S4a: the caller-buffer variants are the same codec. Over every record-prefix fixture (positive and
+/// negative), the `_into` decoder with a warm scratch returns exactly what `decode_record_prefix` returns, and
+/// re-encoding through a reused buffer reproduces the reference bytes.
+#[test]
+fn into_variants_equal_the_allocating_codec_on_every_fixture() {
+    let fx = load("record-prefix/v1");
+    assert!(fx.len() > 20, "fixture set present");
+    let warm =
+        decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let mut out = Vec::with_capacity(8192);
+    let (mut ok, mut refused) = (0, 0);
+    for f in &fx {
+        let want = decode_record_prefix(&f.bytes, &V1Codes, DecodeOptions::default());
+        let mut scratch = Some(warm.clone());
+        let got =
+            decode_record_prefix_into(&f.bytes, &V1Codes, DecodeOptions::default(), &mut scratch)
+                .cloned();
+        assert_eq!(got, want, "{}", f.name);
+        if let Ok(d) = want {
+            let crc =
+                encode_record_prefix_into(&d.header, &d.block_crcs, &V1Codes, &mut out).unwrap();
+            assert_eq!(out, f.bytes[..d.prefix_len], "{}", f.name);
+            assert_eq!(crc, d.prefix_crc, "{}", f.name);
+            ok += 1;
+        } else {
+            assert!(scratch.is_none(), "{}: scratch left empty on error", f.name);
+            refused += 1;
+        }
+    }
+    assert!(
+        ok >= 1 && refused >= 20,
+        "both halves exercised: {ok} ok, {refused} refused"
+    );
+    // block_crcs_into equals block_crcs and reuses its table
+    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let mut table = Vec::with_capacity(8);
+    block_crcs_into(&payload, 4096, &mut table).unwrap();
+    assert_eq!(table, block_crcs(&payload, 4096).unwrap());
+}
+
+/// `verify_blocks` (§3.17 step 4): every whole-block window of a valid payload verifies; a flipped byte fails only
+/// the window that covers it; a short block is accepted only at the end of the payload.
+#[test]
+fn verify_blocks_checks_exactly_the_covering_blocks() {
+    let p = valid_prefix();
+    let mut d = decode_record_prefix(&p.bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 253) as u8).collect();
+    d.header.stored_length = payload.len() as u64;
+    d.block_crcs = block_crcs(&payload, d.header.check_block_size).unwrap();
+    let b = d.header.check_block_size as usize;
+    assert_eq!(d.block_crcs.len(), 3);
+    // PRESERVE: each block alone, and the whole payload
+    verify_blocks(&d, 0, &payload[..b]).unwrap();
+    verify_blocks(&d, 1, &payload[b..2 * b]).unwrap();
+    verify_blocks(&d, 2, &payload[2 * b..]).unwrap();
+    verify_blocks(&d, 0, &payload).unwrap();
+    // DENY: a flipped byte in block 1 fails block 1 and any window containing it, never block 0 or 2
+    let mut bad = payload.clone();
+    bad[b + 7] ^= 1;
+    verify_blocks(&d, 0, &bad[..b]).unwrap();
+    verify_blocks(&d, 2, &bad[2 * b..]).unwrap();
+    assert!(matches!(
+        verify_blocks(&d, 1, &bad[b..2 * b]),
+        Err(nv_stx_format::FormatError::ChecksumMismatch(_))
+    ));
+    assert!(verify_blocks(&d, 0, &bad).is_err());
+    // a short window before the end, a window past the table, and a misaligned start are refused
+    assert!(verify_blocks(&d, 0, &payload[..b - 1]).is_err());
+    assert!(verify_blocks(&d, 3, &payload[..1]).is_err());
+    assert!(verify_blocks(&d, 1, &payload[1..b + 1]).is_err());
+}

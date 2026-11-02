@@ -738,10 +738,7 @@ fn decode_with(
     // the CRC covers the prefix with its own field (184..188) taken as zero, computed across the three slices so no
     // zeroed copy is made
     let crc = crc32c_append(
-        crc32c_append(
-            crc32c(prefix.get(..184).ok_or(torn("prefix"))?),
-            &[0; 4],
-        ),
+        crc32c_append(crc32c(prefix.get(..184).ok_or(torn("prefix"))?), &[0; 4]),
         prefix.get(188..).ok_or(torn("prefix"))?,
     );
     // SEAM-04 INV-PF-13: a torn or corrupt prefix is detected by its CRC and never returned as a record. The CRC is
@@ -881,7 +878,11 @@ pub fn verify_payload(d: &DecodedPrefix, t: &Trailer, payload: &[u8]) -> Result<
 /// Range-read check (§3.17 step 4): `window` holds whole check blocks of the payload starting at block `first_block`
 /// (only the payload's last block may be short). Every block in it must match its entry in the prefix's block table.
 /// Allocation-free (D36 WP-D0-15 S4a).
-pub fn verify_blocks(d: &DecodedPrefix, first_block: u32, window: &[u8]) -> Result<(), FormatError> {
+pub fn verify_blocks(
+    d: &DecodedPrefix,
+    first_block: u32,
+    window: &[u8],
+) -> Result<(), FormatError> {
     let b = usize::try_from(d.header.check_block_size)
         .map_err(|_| FormatError::LengthOverflow("block"))?;
     if b == 0 {
@@ -889,7 +890,9 @@ pub fn verify_blocks(d: &DecodedPrefix, first_block: u32, window: &[u8]) -> Resu
     }
     let first = usize::try_from(first_block).map_err(|_| FormatError::LengthOverflow("block"))?;
     let n = window.len().div_ceil(b);
-    let end = first.checked_add(n).ok_or(FormatError::LengthOverflow("block"))?;
+    let end = first
+        .checked_add(n)
+        .ok_or(FormatError::LengthOverflow("block"))?;
     let table = d
         .block_crcs
         .get(first..end)
