@@ -7,7 +7,7 @@
 
 pub const NVSTX_SHIM_ABI_MAJOR: u32 = 1;
 pub const NVSTX_SHIM_ABI_MINOR: u32 = 0;
-pub const NVSTX_SHIM_SEAM_VERSION: &[u8; 4] = b"0.6\0";
+pub const NVSTX_SHIM_SEAM_VERSION: &[u8; 4] = b"0.7\0";
 pub const NVSTX_OK: u32 = 0;
 pub const NVSTX_E_INVALID_ARGUMENT: i32 = -1;
 pub const NVSTX_E_OUT_OF_BOUNDS: i32 = -2;
@@ -33,6 +33,7 @@ pub const NVSTX_E_FENCE_UNPROVEN: i32 = -51;
 pub const NVSTX_E_INTERNAL_EXCEPTION: i32 = -60;
 pub const NVSTX_E_INTERNAL: i32 = -61;
 pub const NVSTX_E_VENDOR_UNKNOWN: i32 = -62;
+pub const NVSTX_E_PANIC: i32 = -63;
 pub const NVSTX_VC_SHIM: u32 = 1;
 pub const NVSTX_VC_DOCA: u32 = 2;
 pub const NVSTX_VC_NIXL: u32 = 3;
