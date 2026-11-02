@@ -51,18 +51,25 @@ impl ChunkChain {
         }
     }
 
-    /// Verify the next chunk: `chunk_sha256` is SHA-256 of the chunk's data (computed by the caller),
-    /// `declared_signature` the `chunk-signature=` hex from its header. The zero-length final chunk is a step with the
-    /// empty-string hash; nothing may follow it.
+    /// Verify the next chunk. `chunk_len` is the chunk's size from its header (`ChunkStart.size`), `chunk_sha256` the
+    /// SHA-256 of its data (`IngestHasher::end_chunk`), `declared_signature` the `chunk-signature=` hex. The chunk with
+    /// `chunk_len == 0` is the final one, and nothing may follow it.
     ///
     /// # Errors
-    /// [`SigV4Error::ChunkSignatureMismatch`] for a bad signature, malformed hex, or a chunk after the final one.
+    /// [`SigV4Error::ChunkSignatureMismatch`] for a bad signature, malformed hex, a chunk after the final one, or a
+    /// length and digest that disagree (`0` with a digest other than the empty-string hash, or a non-zero length with
+    /// the empty-string hash). A correct hasher never produces that pair; the check is defence in depth.
     pub fn step(
         &mut self,
+        chunk_len: u64,
         chunk_sha256: &[u8; 32],
         declared_signature: &[u8],
     ) -> Result<(), SigV4Error> {
         if self.finished {
+            return Err(SigV4Error::ChunkSignatureMismatch);
+        }
+        let is_final = chunk_len == 0;
+        if is_final != (chunk_sha256 == &EMPTY_SHA256) {
             return Err(SigV4Error::ChunkSignatureMismatch);
         }
         self.sts.clear();
@@ -78,9 +85,8 @@ impl ChunkChain {
         verify_slices_are_equal(tag.as_ref(), &declared)
             .map_err(|_| SigV4Error::ChunkSignatureMismatch)?;
         self.previous = declared;
-        if chunk_sha256 == &EMPTY_SHA256 {
-            self.finished = true;
-        }
+        // finality depends on the length only (the digest was checked consistent above)
+        self.finished = is_final;
         Ok(())
     }
 

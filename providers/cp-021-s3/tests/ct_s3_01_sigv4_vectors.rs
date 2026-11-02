@@ -227,12 +227,53 @@ fn ct_s3_01_s3_chunked_example_end_to_end() {
     ];
     for (data, sig) in &published {
         assert!(!chain.is_finished());
-        chain.step(&sha256(data), sig.as_bytes()).unwrap();
+        chain
+            .step(data.len() as u64, &sha256(data), sig.as_bytes())
+            .unwrap();
     }
     assert!(chain.is_finished());
     // nothing may follow the final chunk
     assert_eq!(
-        chain.step(&EMPTY_SHA256, published[2].1.as_bytes()),
+        chain.step(0, &EMPTY_SHA256, published[2].1.as_bytes()),
+        Err(SigV4Error::ChunkSignatureMismatch)
+    );
+}
+
+/// Defence in depth (nv-stx8's P5 hand-off): a chunk length and digest that disagree are refused fail-closed, and
+/// finality depends on the length only.
+#[test]
+fn ct_s3_01_chunk_length_and_digest_must_agree() {
+    let req = s3_chunked_example();
+    let pairs = req.pairs();
+    let head = req.head(&pairs);
+    let auth = parse_authorization(&head).unwrap();
+    let k = k_signing(EXAMPLE_SECRET, "20130524", "us-east-1", "s3");
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let mut scratch = Scratch::default();
+    let verified = verify_header(
+        &head,
+        &auth,
+        &k,
+        &Expect {
+            region: b"us-east-1",
+            now: &t,
+        },
+        &mut scratch,
+    )
+    .unwrap();
+    let first = "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648";
+    let hash = sha256(&[b'a'; 65_536]);
+    // PRESERVE: the consistent pair (65,536 bytes, its digest) verifies and is not final
+    let mut ok = ChunkChain::new(&k, &verified, &auth);
+    assert!(ok.step(65_536, &hash, first.as_bytes()).is_ok());
+    assert!(!ok.is_finished());
+    // DENY: length 0 with a non-empty digest, and a non-zero length with the empty-string digest
+    assert_eq!(
+        ChunkChain::new(&k, &verified, &auth).step(0, &hash, first.as_bytes()),
+        Err(SigV4Error::ChunkSignatureMismatch)
+    );
+    assert_eq!(
+        ChunkChain::new(&k, &verified, &auth).step(65_536, &EMPTY_SHA256, first.as_bytes()),
         Err(SigV4Error::ChunkSignatureMismatch)
     );
 }
@@ -262,13 +303,13 @@ fn ct_s3_01_chunk_chain_refuses_a_flipped_hash_or_signature() {
     // PRESERVE on a fresh chain: the published first chunk verifies
     assert!(
         ChunkChain::new(&k, &verified, &auth)
-            .step(&hash, good.as_bytes())
+            .step(65_536, &hash, good.as_bytes())
             .is_ok()
     );
     // DENY: a flipped chunk-hash bit, a flipped signature digit, upper-case hex, a short signature
     hash[0] ^= 1;
     assert_eq!(
-        ChunkChain::new(&k, &verified, &auth).step(&hash, good.as_bytes()),
+        ChunkChain::new(&k, &verified, &auth).step(65_536, &hash, good.as_bytes()),
         Err(SigV4Error::ChunkSignatureMismatch)
     );
     hash[0] ^= 1;
@@ -278,7 +319,7 @@ fn ct_s3_01_chunk_chain_refuses_a_flipped_hash_or_signature() {
         "ad80c730",
     ] {
         assert_eq!(
-            ChunkChain::new(&k, &verified, &auth).step(&hash, bad.as_bytes()),
+            ChunkChain::new(&k, &verified, &auth).step(65_536, &hash, bad.as_bytes()),
             Err(SigV4Error::ChunkSignatureMismatch),
             "{bad}"
         );

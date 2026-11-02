@@ -164,7 +164,7 @@ x-amz-storage-class,Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea15
         time(n, || {
             let mut chain = ChunkChain::new(&k, &verified, &auth);
             chain
-                .step(black_box(&hash), sig)
+                .step(65_536, black_box(&hash), sig)
                 .map_err(|e| e.to_string())?;
             Ok(())
         })?,
