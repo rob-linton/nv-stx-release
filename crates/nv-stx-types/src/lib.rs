@@ -29,7 +29,7 @@ pub mod topology;
 pub mod version;
 
 pub use action::ActionId;
-pub use artifact::ArtifactDigest;
+pub use artifact::{ArtifactDigest, ArtifactKind};
 pub use canon::{Cbe, StructCode};
 pub use claims::ClaimClass;
 pub use context::{BucketContext, BucketEncryptionSummary, EncryptionSummary, PayloadSuite};

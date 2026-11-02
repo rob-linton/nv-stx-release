@@ -99,6 +99,80 @@ impl fmt::Debug for ArtifactDigest {
     }
 }
 
+/// SEAM-19's `artifact_kind` (OD-DEP-09), declared here for L1 carriers (SEAM-02 §3.7c, 0.15) and re-exported by
+/// `nv-stx-package`. SEAM-19 owns the meaning and the set; DM owns this declaration and its text/JSON form.
+///
+/// Text and JSON: the kebab-case string of [`Self::as_str`]; any other string is refused (no catch-all variant). The
+/// set is append-only, a new kind being a SEAM-19 decision first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
+pub enum ArtifactKind {
+    Core,
+    DataService,
+    KmsService,
+    ManagementService,
+    Provider,
+    Plugin,
+    NativeDependency,
+    ThirdPartyRuntime,
+    DebugTool,
+    Profile,
+}
+
+impl ArtifactKind {
+    /// Every kind, in SEAM-19's order.
+    pub const ALL: [ArtifactKind; 10] = [
+        Self::Core,
+        Self::DataService,
+        Self::KmsService,
+        Self::ManagementService,
+        Self::Provider,
+        Self::Plugin,
+        Self::NativeDependency,
+        Self::ThirdPartyRuntime,
+        Self::DebugTool,
+        Self::Profile,
+    ];
+
+    /// The text and JSON form (SEAM-02 §3.7c).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::DataService => "data-service",
+            Self::KmsService => "kms-service",
+            Self::ManagementService => "management-service",
+            Self::Provider => "provider",
+            Self::Plugin => "plugin",
+            Self::NativeDependency => "native-dependency",
+            Self::ThirdPartyRuntime => "third-party-runtime",
+            Self::DebugTool => "debug-tool",
+            Self::Profile => "profile",
+        }
+    }
+}
+
+impl fmt::Display for ArtifactKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ArtifactKind {
+    type Err = DomainError;
+
+    /// Exactly one of the ten text forms; another case, separator or value gives `DomainError::NonCanonicalText`.
+    fn from_str(s: &str) -> Result<Self, DomainError> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or(DomainError::NonCanonicalText)
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_impl {
     use core::fmt;
@@ -251,5 +325,68 @@ mod tests {
         let c = ArtifactDigest(c);
         assert!(a < b && b < c);
         assert_eq!(a.to_cbe().cmp(&c.to_cbe()), a.cmp(&c));
+    }
+
+    /// CT-DM-34 PRESERVE: the ten values are SEAM-19 §3.14's `artifact_kind` list (OD-DEP-09), transcribed from the seam
+    /// text, and equal the manifest schema's enum, a second independent source.
+    #[test]
+    fn ct_dm_34_artifact_kind_wire_values() {
+        let seam_19 = "core, data-service, kms-service, management-service, provider, plugin, native-dependency, \
+                       third-party-runtime, debug-tool, profile";
+        let ours: Vec<&str> = ArtifactKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(ours, seam_19.split(", ").collect::<Vec<_>>());
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/formats/artifact-manifest.v1.schema.json"
+        ))
+        .unwrap();
+        let mut from_schema: Vec<String> = schema["$defs"]["artifact_kind"]["enum"]
+            .as_array()
+            .expect("the manifest schema enumerates artifact_kind")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        let mut sorted: Vec<String> = ours.iter().map(|s| (*s).to_owned()).collect();
+        from_schema.sort();
+        sorted.sort();
+        assert_eq!(sorted, from_schema);
+        for k in ArtifactKind::ALL {
+            assert_eq!(k.as_str().parse::<ArtifactKind>(), Ok(k));
+            assert_eq!(k.to_string(), k.as_str());
+        }
+    }
+
+    /// CT-DM-34 DENY: an unknown value, another case and another separator are refused.
+    #[test]
+    fn ct_dm_34_artifact_kind_refuses_other_spellings() {
+        for bad in [
+            "",
+            "Core",
+            "CORE",
+            "data_service",
+            "dataService",
+            "kernel",
+            "core ",
+            "debug-tools",
+        ] {
+            assert_eq!(
+                bad.parse::<ArtifactKind>(),
+                Err(DomainError::NonCanonicalText),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// CT-DM-34 with the `serde` feature: the JSON form is the text form, and other spellings are refused.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn ct_dm_34_artifact_kind_json() {
+        for k in ArtifactKind::ALL {
+            let j = serde_json::to_string(&k).unwrap();
+            assert_eq!(j, format!("\"{}\"", k.as_str()));
+            assert_eq!(serde_json::from_str::<ArtifactKind>(&j).unwrap(), k);
+        }
+        for bad in ["\"Core\"", "\"data_service\"", "\"kernel\"", "1", "null"] {
+            assert!(serde_json::from_str::<ArtifactKind>(bad).is_err(), "{bad}");
+        }
     }
 }
