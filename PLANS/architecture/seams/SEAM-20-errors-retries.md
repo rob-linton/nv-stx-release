@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
@@ -409,9 +409,15 @@ at the M0 freeze] **Kinds, retry and effect proposed in an owning seam's §6 tab
 the rows listed in this section**: a row here is either this seam's override of the owner's proposal (the row
 wins and the owner's table is corrected) or a classification the owner's table does not yet give. Every owner
 fragment (`schemas/errors/<code>.v1.toml`) states `kind` (a §3.3 public code) and `retry` (a §3.10 `RetryClass`
-name) for every code; CT-ERR-01 rejects an entry without them. The §6 tables of SEAM-11 (TOP), SEAM-12 (NET),
+name) for every code; CT-ERR-01 rejects an entry without them. The §6 tables of SEAM-11 (TOP),
 SEAM-14 (AUZ), SEAM-18 (TEL) and SEAM-19 (DEP) give free-text retry and no kind; their codes are
-not registrable until the owner adds both, and until then only the rows below classify them. (0.12) SEAM-13's §6.1
+not registrable until the owner adds both, and until then only the rows below classify them. (0.15) SEAM-12 0.4's §6
+table gives a §3.3 kind and a `RetryClass` name for every live row, and this seam accepts it as written (no override
+row): `schemas/errors/net.v1.toml` (domain `0x0C`) registers its 25 live codes (ordinals 1-26 in table order, effect
+`none`, `retry_allowed` the row's class alone), and ordinal 7, the `NET_PREAUTH_EXHAUSTED` row SEAM-12 retired before
+first use (exhaustion is SEAM-21 `ADM_PREAUTH_BUDGET`, ADM table below), is a reserved ordinal whose name is never
+registered. `NET_MISDIRECTED` keeps this seam's classification (`misdirected`, `client_restart`), which the owner's
+row now states, so its seed row below is removed. (0.12) SEAM-13's §6.1
 table gives a §3.3 kind and a `RetryClass` name for every live row, so `schemas/errors/id.v1.toml` (domain `0x0D`)
 registers its 29 Active codes (ordinals 1-29, in table order, combined rows split in written order, effect `none`);
 the two codes it retires before first use, `ID_ENDPOINT_AUTHORITY_MISMATCH` and `ID_ENDPOINT_UNKNOWN`, are never
@@ -594,14 +600,14 @@ before first use: `ADM_OVERLOADED`/`ADM_RATE_LIMITED` and `ADM_TRANSFER_TARGET_C
 **Seed codes** [PROPOSED]. These seeds predate the owners' §6 tables, which now define each live name below
 (SEAM-16 §6.1 defines `EXT_PROVIDER_MISSING`); `EXT_PACKAGE_UNTRUSTED` and `EXT_ARTIFACT_INCOMPATIBLE` are
 retired before first use (rows below). Where an owner's table gives the same kind and retry, the owner's table supersedes the seed row; a seed row stays in force
-only where the owner gives no kind (TOP, NET, AUZ, TEL, DEP) or a different one, and is removed once the
-owner's table matches (0.12: the ID seeds, now SEAM-13 §6.1 and `id.v1.toml`):
+only where the owner gives no kind (TOP, AUZ, TEL, DEP) or a different one, and is removed once the
+owner's table matches (0.12: the ID seeds, now SEAM-13 §6.1 and `id.v1.toml`; 0.15: the `NET_MISDIRECTED` seed, now
+SEAM-12 §6 and `net.v1.toml`):
 
 | Code | Kind | Retry | Basis |
 |---|---|---|---|
 | `TOP_INSUFFICIENT_DOMAINS` | `insufficient_capacity` | `after_change` | (MVP §11 L770, L808) |
 | `TOP_MEMBER_UNSAFE` | `not_ready` | `reselect` | Moved/retagged member removed from selection (MVP §12 L840) |
-| `NET_MISDIRECTED` | `misdirected` | `client_restart` | (SEAM-07 §3.5) |
 | `AUZ_DENIED` | `permission_denied` | `no` | (ADMIN §3 L102) |
 | `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_TOKEN_INVALID`, `AUZ_SESSION_REVOKED` | `unauthenticated` | `no` | (ADMIN §3.1 L118) |
 | `AUZ_PROVIDER_UNAVAILABLE` | `provider_unavailable` | `backoff` | No same-name local fallback (ADMIN §3.1 L118; CPD §2 L89) |
@@ -2160,7 +2166,7 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 | SEAM-09 data-transport (TR) | `transport.*` → `TR_*`; cancel/fence before reuse | §3.6 TR table; INV-ERR-17/18 |
 | SEAM-10 native-ffi (FFI) | `nvstx_status_t` final classification; vendor detail | §3.23 |
 | SEAM-11 cluster-topology (TOP) | Insufficient domains, unsafe members, reselection eligibility | Seed `TOP_*` codes |
-| SEAM-12 network-topology (NET) | Misdirected requests, readiness for HAProxy; `PreAuthGate` exhaustion raises SEAM-21 `ADM_PREAUTH_BUDGET` | `NET_MISDIRECTED`; `not_ready`; §3.6 ADM table |
+| SEAM-12 network-topology (NET) | Misdirected requests, readiness for HAProxy; `PreAuthGate` exhaustion raises SEAM-21 `ADM_PREAUTH_BUDGET`; the 25 `NET_*` codes SEAM-12 §6 classifies (0.15) | `NET_MISDIRECTED`; `schemas/errors/net.v1.toml`; `not_ready`; §3.6 ADM table |
 | SEAM-13 service-identity (ID) | Admission/evidence expiry, no self-approval | Seed `ID_*` codes |
 | SEAM-14 authn-authz (AUZ) | Authentication vs authorization kinds, provider failure without fallback, pre-auth non-disclosure | Seed `AUZ_*` codes; §3.9 |
 | SEAM-15 key-provider (KEY) | `key_unavailable`, lease rules, no profile weakening on retry; `ErrorStatus` on the KMS wire | Seed `KEY_*` codes plus the twelve SEAM-15 §6 codes classified in §3.6 since 0.9 (SEAM-15 OD-KEY-20 (a)); fragment `schemas/errors/key.v1.toml` and its ordinals still to be registered by the owner; §3.25 |
@@ -2343,3 +2349,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.12 | 3 November 2026 | SEAM-13's error fragment `schemas/errors/id.v1.toml` (domain `0x0D`, header SEAM-13 0.17 after #454), drafted by lane nv-stx7 (SEAM-13 owner) on the XO's order because the WP-D0-03 DEV-0 runner refuses a negative assertion whose expected code is not registered (Milestone A). SEAM-13 §6.1 now gives a §3.3 kind and a `RetryClass` name for every live row, so the fragment registers its 29 Active codes, ordinals 1-29 in table order with combined rows split in written order, effect `none` (every §6.1 refusal precedes a grant), messages naming no node, key, certificate or tenant. The two codes SEAM-13 retired before first use are never registered. §3.6: SEAM-13 leaves the "no kind" list, and the five ID seed rows are removed because the owner's table matches each (§3.6's own rule). Golden fixture `schemas/errors/fixtures/id/codes.v1.json`, hand-written from SEAM-13 §6.1 (CT-ERR-02), generated `generated/id.rs`; `ct_err_02_id_codes_resolve` (named codes resolve, retired and invented names do not); `nv-stx-identity` gains a test-only dev-dependency on `nv-stx-errors` so that every `IdCode` it raises is checked against the registry. 0.11 is reserved for nv-stx8's `ErrorStatus` wire form. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.12. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 0.13 | 3 November 2026 | SEAM-17's error fragment `schemas/errors/mgt.v1.toml` (domain `0x11`, header SEAM-17 0.12). Drafted by lane nv-stx4 on the XO's order, because nv-stx2's WP-D0-03 DEV-0 runner refuses a negative whose expected `detail_code` is not registered (Milestone A). HELD for nv-stx, the SEAM-17 and SEAM-20 owner. Numbered after #462's 0.11 and #460's 0.12, and renumbered at merge in merge order. **What it registers:** a §3.6 "MGT registration" paragraph records that SEAM-17 §3.8 gives a kind and a `RetryClass` for every live row, so the fragment registers 17 codes (ordinals 1-5 and 7-18). Ordinal 6 (`MGT_SESSION_EXPIRED`, retired before first use) is `[[reserved]]`. **Classification:** the nine codes §3.6 did not list are accepted as SEAM-17 proposes them, which approves `MGT_OPERATION_NOT_APPROVABLE`; `MGT_AUTHORITY_MISMATCH` keeps the owner's `no` over the `misdirected` default. Effect is `none` and HTTP is the kind default for all 17, so there is no override. **Moving together:** `schemas/errors/fixtures/mgt/codes.v1.json` (hand-copied golden, CT-ERR-02); `generated/mgt.rs` (codegen) wired into `DOMAINS`; a document oracle test that reads SEAM-17 §3.8's table; `nv-stx-errors` `SEAM_VERSION` and the SEAM-20 schema headers at 0.13; both skills. No kind, existing code, ordinal, exit number, INV, CT or OD changed |
 | 0.14 | 3 November 2026 | The `ErrorStatus` wire form (lane nv-stx8; drafted as 0.11 and renumbered after #460 merged 0.12 and #469 merged 0.13; XO order of 3 November 2026; D36, needed for the SEAM-08 SESSION_ERROR body; HELD; reviewers nv-stx, plus nv-stx5 for the MD side). New `schemas/errors/error-status.v1.proto` (the §3.22 messages, unchanged), with golden encodings in `schemas/errors/fixtures/error-status.v1/` from the independent encoder `tools/fixture-ref/error_status.py`. §3.22 now numbers the `ReconcileRef` wire kinds (1-9) with their field rows, and makes the decoding rules exact: the `Internal`-only audience, a peer's effect never weakened, `partial` read as `unknown` until §3.18, the caller's reconcile identity, the bounds, and malformed or missing statuses. `err.v1.toml`: `ERR_UNKNOWN_CODE` and `ERR_MALFORMED_MESSAGE` gain `effect_allowed = ["unknown"]`, which these rules and §3.27 need. `nv_stx_errors::map::rpc` implements them (CT-ERR-03, unit and golden halves). `SEAM_VERSION` and the five SEAM-20 schema headers move to 0.14. No kind, ordinal, exit number, INV, CT or OD changed |
+| 0.15 | 3 November 2026 | SEAM-12's error fragment `schemas/errors/net.v1.toml` (domain `0x0C`, header SEAM-12 0.4), drafted by lane nv-stx2 on the XO's order because the WP-D0-03 DEV-0 runner refuses a negative assertion whose expected code is not registered (Milestone A). SEAM-12 0.4's §6 table gives a §3.3 kind and a §3.10 `RetryClass` name for every live row, and §3.6 accepts it as written, with no override row: the fragment registers the 25 live codes, ordinals 1-26 in table order, effect `none` (every §6 refusal precedes any work), `retry_allowed` the row's class alone, messages naming no address, interface, port holder, host, endpoint, alias or tenant (INV-ERR-05). Ordinal 7, `NET_PREAUTH_EXHAUSTED`, retired before first use in favour of SEAM-21 `ADM_PREAUTH_BUDGET`, is a `[[reserved]]` ordinal and its name is never registered, as for SEAM-07's ordinal 31. §3.6: SEAM-12 leaves the "no kind" list, and the `NET_MISDIRECTED` seed row is removed because the owner's row now states the same `misdirected`, `client_restart`; §11 SEAM-12 row updated. Every kind the fragment uses already has a §3.20 S3 row and a §3.21 status, and no NET code carries an `s3` or `http` override: the listener codes reach S3 clients only as a TLS alert, a closed connection or SEAM-07's `421`, never an error document. Golden fixture `schemas/errors/fixtures/net/codes.v1.json`, hand-written from SEAM-12 §6 (CT-ERR-02), generated `generated/net.rs`; `ct_err_02_net_codes_resolve` (every fixture code resolves Active with its kind and retry; ordinal 7, `NET_PREAUTH_EXHAUSTED` and an invented name do not); the `nv-stx-testkit` runner accepts `NET_TLS_SNI_UNKNOWN` as an expected guard and still refuses unregistered NET names. `ct_err_02_net_registry_equals_seam12_table` reads SEAM-12 §6 itself, so the owner's table, not the fragment or the fixture, is its oracle (as `ct_err_02_mgt_registry_equals_seam17_table` does for MGT). Drafted as 0.13 and renumbered twice: #469 merged 0.13 (MGT) and nv-stx8's `ErrorStatus` wire form (#462) merged 0.14. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.15. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |

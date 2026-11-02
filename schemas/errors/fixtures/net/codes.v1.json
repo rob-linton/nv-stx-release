@@ -1,0 +1,31 @@
+{
+  "description": "Hand-written golden values for the NET domain (SEAM-20 §3.4 layout: domain 0x0C in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-12 §6 table order, with ordinal 7, the retired-before-first-use NET_PREAUTH_EXHAUSTED, reserved and absent). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-12 0.4 §6 Kind and Retry columns, with effect `none` because every §6 refusal happens before any work is done. Independent of the generator and of schemas/errors/net.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x0C",
+  "codes": {
+    "NET_BIND_PLANE_UNCONFIGURED": "0x0C000001 dependency_unavailable after_change none",
+    "NET_BIND_WILDCARD_FORBIDDEN": "0x0C000002 validation_failed no none",
+    "NET_BIND_ADDRESS_ABSENT": "0x0C000003 dependency_unavailable after_change none",
+    "NET_BIND_PORT_IN_USE": "0x0C000004 state_conflict after_change none",
+    "NET_BIND_PLANE_FORBIDDEN": "0x0C000005 validation_failed no none",
+    "NET_BIND_INTERFACE_UNOWNED": "0x0C000006 permission_denied no none",
+    "NET_TLS_HANDSHAKE_TIMEOUT": "0x0C000008 deadline_exceeded client_restart none",
+    "NET_TLS_SNI_UNKNOWN": "0x0C000009 misdirected no none",
+    "NET_TLS_ALPN_UNSUPPORTED": "0x0C00000A unsupported_feature no none",
+    "NET_TLS_PROFILE_UNSUPPORTED": "0x0C00000B unsupported_feature no none",
+    "NET_TLS_CLOCK_UNTRUSTED": "0x0C00000C freshness_unavailable backoff none",
+    "NET_PROXY_UNTRUSTED_SOURCE": "0x0C00000D permission_denied no none",
+    "NET_PROXY_MALFORMED": "0x0C00000E protocol_violation no none",
+    "NET_ENDPOINT_NOT_ACTIVE": "0x0C00000F misdirected client_restart none",
+    "NET_MISDIRECTED": "0x0C000010 misdirected client_restart none",
+    "NET_ENDPOINT_CERT_COVERAGE": "0x0C000011 state_conflict after_change none",
+    "NET_ENDPOINT_ALIAS_CONFLICT": "0x0C000012 already_exists no none",
+    "NET_INGRESS_RESERVE_VIOLATION": "0x0C000013 state_conflict no none",
+    "NET_INGRESS_REACHABILITY_FAILED": "0x0C000014 dependency_unavailable backoff none",
+    "NET_FRONTEND_RENDER_INVALID": "0x0C000015 validation_failed no none",
+    "NET_FRONTEND_DRIFT": "0x0C000016 stale_generation refresh none",
+    "NET_EGRESS_DENIED": "0x0C000017 permission_denied no none",
+    "NET_EGRESS_REDIRECT_DENIED": "0x0C000018 permission_denied no none",
+    "NET_FABRIC_MTU_MISMATCH": "0x0C000019 dependency_unavailable after_change none",
+    "NET_TELEMETRY_UDP_UNAVAILABLE": "0x0C00001A dependency_unavailable backoff none"
+  }
+}

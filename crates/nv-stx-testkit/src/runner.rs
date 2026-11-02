@@ -2920,6 +2920,26 @@ mod tests {
         assert!(f.log.lock().unwrap().is_empty());
     }
 
+    /// SEAM-20 0.15 (the NET fragment, `schemas/errors/net.v1.toml`), both halves. PRESERVE: a negative may now expect
+    /// a SEAM-12 code such as `NET_TLS_SNI_UNKNOWN`, which the registry resolves Active. DENY: an unregistered NET name
+    /// and the retired-before-first-use `NET_PREAUTH_EXHAUSTED` are still refused before any card command.
+    #[test]
+    fn wp_d0_03_a_negative_may_expect_a_registered_net_code() {
+        assert!(
+            validate_plan(&refused_plan("NET_TLS_SNI_UNKNOWN"), Target::OffCardDryRun).is_ok(),
+            "a registered NET code is a valid expected guard"
+        );
+        for name in ["NET_NOT_A_CODE", "NET_PREAUTH_EXHAUSTED"] {
+            let refused = validate_plan(&refused_plan(name), Target::OffCardDryRun)
+                .err()
+                .is_some_and(|e| {
+                    e.iter()
+                        .any(|m| m.contains("not a registered SEAM-20 code"))
+                });
+            assert!(refused, "{name} must be refused");
+        }
+    }
+
     #[test]
     fn wp_d0_03_observed_guard_reads_only_well_formed_reports_for_its_id() {
         let s =
