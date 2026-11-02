@@ -17,6 +17,15 @@ crates = [
   # D35 item 3b: CP-010's software LZ4 codec (MIT, pure Rust, built with safe-encode + safe-decode, under which the
   # crate is #![forbid(unsafe_code)]) and its frame checksum (xxhash32 only; no build script, optional deps off)
   "lz4_flex", "twox-hash",
+  # D36 WP-D0-15 (SEAM-04 OD-PF-02, approval of the SEAM-01 owner on the PR): crc-fast 1.10.0, the CRC32C of
+  # nv-stx-format (PF block, payload, prefix, trailer and descriptor checksums). It was the WP-M0-10 bench candidate
+  # ([tool] until now); T0 measured 51.7 GB/s x86_64 and 58.9 GB/s arm64 per core. Built with default features off and
+  # `std` only: no `ffi` C ABI, no `panic-handler`, so its no_std stub allocator and panic handler are compiled out.
+  # Pure Rust with `unsafe` SIMD intrinsics (not [native], no build script, no `links`); CPU features are detected at
+  # run time (std OnceLock cache), never with -C target-cpu. `std` implies `alloc` and so its digest 0.10 chain
+  # (digest, crypto-common, generic-array, typenum, version_check), which stays classified where it is: transitive only.
+  # Correctness oracle: the byte-table CRC kept in nv-stx-format (differential tests on x86_64 and native aarch64).
+  "crc-fast",
   # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact). Two of them are also used
   # directly since WP-M0-09 task 1 part B1 (SEAM-10 §3.13-§3.14): `libc` as a runtime dependency of
   # nv-stx-nvidia-sys and nv-stx-nvidia (dlopen/dlsym of the admitted shim, fstat), and `cc` as the build dependency
@@ -139,7 +148,9 @@ crates = [
   # `unsafe` (SIMD intrinsics, pure Rust, not [native]) and builds with default features off (no `ffi` C ABI). The PR that makes
   # one of them a normal dependency of a product crate reclassifies it (argon2 for CP-018 / nv-stx-auth). Their chains:
   # crc-fast adds a second digest/crypto-common major (digest 0.10.7, crypto-common 0.1.7, already classified here).
-  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c", "crc-fast",
+  # crc-fast itself moved to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02); its digest chain stays here because it is
+  # only transitive in product graphs (check-deps classes direct edges).
+  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c",
   "generic-array", "version_check", "spin",
 ]
 

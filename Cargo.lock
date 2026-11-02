@@ -1887,6 +1887,7 @@ name = "nv-stx-format"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "crc-fast",
  "nv-stx-errors",
 ]
 

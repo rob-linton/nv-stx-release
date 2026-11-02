@@ -22,6 +22,10 @@ owner          = "storage-transport"
 # SEAM-20 error core (L0): `FormatError` converts into `NvStxError` at the public API (INV-ERR-02).
 [dependencies]
 nv-stx-errors = { workspace = true }
+# SEAM-04 OD-PF-02 (D36 WP-D0-15): the hardware-accelerated CRC32C behind `crc32c`. The workspace pin =1.10.0 with
+# default features off and `std` only (no `ffi` C ABI, no `panic-handler`); CPU features are detected at run time
+# (x86 PCLMULQDQ/SSE4.2, Arm CRC/PMULL), never with -C target-cpu. Policy class [library] (dependency-policy.toml).
+crc-fast      = { workspace = true }
 
 # Test-only: tests/ct_pf_descriptors_segments.rs hashes the seal index with SHA-256 (OD-PF-02). The library itself
 # takes the hash as a caller-supplied function and has no crypto dependency; aws-lc-rs is the workspace crypto
