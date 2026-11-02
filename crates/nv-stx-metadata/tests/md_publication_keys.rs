@@ -84,7 +84,10 @@ fn stripe_golden_can_fail() {
         let d = sha256(&stripe_hash_input(b, k));
         u16::from_le_bytes([d[0], d[1]]) % STRIPES != *want
     });
-    assert!(le.count() > 0, "a little-endian stripe read must break the golden");
+    assert!(
+        le.count() > 0,
+        "a little-endian stripe read must break the golden"
+    );
     // The raw key instead of `esc(key)`.
     let raw = v.iter().filter(|(b, k, want)| {
         let mut input = b.to_vec();
@@ -148,21 +151,22 @@ fn all(k: &PublicationKeys) -> [(&'static str, &Vec<u8>); 6] {
 #[test]
 fn publication_keys_validate_and_decode() {
     let k = publication_keys(&target(&NS_A, 7), 9).unwrap();
+    // The registry name is the oracle for the FAMILY_* constants (§3.4.4 names, not tags).
     let families = [
-        FAMILY_POLICY_STRIPE,
-        FAMILY_POLICY_STRIPE,
-        FAMILY_OBJECT_HEAD,
-        FAMILY_OBJECT_VERSION,
-        FAMILY_OBJECT_VERSION_ORDER,
-        FAMILY_PROCESSING_STATE,
+        (FAMILY_POLICY_STRIPE, "PolicyStripe"),
+        (FAMILY_POLICY_STRIPE, "PolicyStripe"),
+        (FAMILY_OBJECT_HEAD, "ObjectHead"),
+        (FAMILY_OBJECT_VERSION, "ObjectVersion"),
+        (FAMILY_OBJECT_VERSION_ORDER, "ObjectVersionOrder"),
+        (FAMILY_PROCESSING_STATE, "ProcessingState"),
     ];
-    for ((name, bytes), fam) in all(&k).into_iter().zip(families) {
+    for ((name, bytes), (fam, registry_name)) in all(&k).into_iter().zip(families) {
         let (h, f) = validate_key(bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(h.domain, DomainClass::Namespace, "{name}");
         assert_eq!(h.tenant, Some(TENANT), "{name}");
         assert_eq!(h.namespace, Some(NS_A), "{name}");
         assert_eq!(h.family, fam, "{name}");
-        assert_eq!(f.tag, fam, "{name}");
+        assert_eq!(f.name, registry_name, "{name}");
     }
 
     let (_, mut r) = read_header(&k.policy_stripe_ns).unwrap();

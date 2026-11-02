@@ -102,7 +102,10 @@ pub struct PublicationTarget<'a> {
 ///
 /// # Errors
 /// An `MdCodecError` for an all-zero ID where none is allowed, or a stripe outside `0..S`.
-pub fn publication_keys(t: &PublicationTarget<'_>, stripe: u16) -> Result<PublicationKeys, MdCodecError> {
+pub fn publication_keys(
+    t: &PublicationTarget<'_>,
+    stripe: u16,
+) -> Result<PublicationKeys, MdCodecError> {
     if stripe >= STRIPES {
         return Err(MdCodecError::KeyMalformed("policy stripe outside 0..S"));
     }
