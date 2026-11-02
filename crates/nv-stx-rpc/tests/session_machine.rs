@@ -669,7 +669,7 @@ fn zero_drain_budget_drains_at_the_next_tick() {
 /// Delivers the frame of a `Send` action to `to`.
 fn deliver(to: &mut Session, a: &Action, now: u64) -> Vec<Action> {
     let Action::Send { header, body } = a else {
-        panic!("not a send: {a:?}");
+        panic!("expected a Send action, got {a:?}");
     };
     assert_eq!(header.frame_type(), FrameType::SessionError);
     to.on_frame(*header, body, now)
