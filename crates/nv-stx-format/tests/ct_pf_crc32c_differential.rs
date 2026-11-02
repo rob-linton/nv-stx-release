@@ -1,8 +1,9 @@
 //! SEAM-04 OD-PF-02 (D36 WP-D0-15): the crc-fast CRC32C behind `crc32c`/`crc32c_append` equals the byte-table
 //! reference (`crc32c_table`, the implementation the golden fixtures were verified with) on every input shape the
-//! SIMD paths branch on: every length 0..=4100, unaligned starts, 64 KiB, 1 MiB + 3, and continuation at every split
-//! point. Run on x86_64 here and natively on aarch64 (the plan's P8), so both architectures' vector paths are
-//! compared with one oracle.
+//! SIMD paths branch on: every length 0..=4100, unaligned starts, 64 KiB, 1 MiB + 3, 64 MiB + 3, continuation at
+//! every split point of a short buffer, and continuation split at 4095/4096/4097 and 65535/65536/65537 of a 128 KiB + 3
+//! and a 64 MiB + 3 buffer (lane nv-stx's review of #384). Run on x86_64 and natively on aarch64, so both
+//! architectures' vector paths are compared with one oracle.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -59,7 +60,12 @@ fn every_length_to_4100_and_unaligned_starts() {
 
 #[test]
 fn large_buffers() {
-    for (seed, len) in [(1u64, 64 * 1024), (2, (1 << 20) + 3), (3, 65_537)] {
+    for (seed, len) in [
+        (1u64, 64 * 1024),
+        (2, (1 << 20) + 3),
+        (3, 65_537),
+        (4, (64 << 20) + 3),
+    ] {
         let b = bytes(seed, len);
         assert_eq!(crc32c(&b), crc32c_table(0, &b), "len {len}");
         // a one-bit change anywhere changes the CRC (both sides)
@@ -89,4 +95,41 @@ fn continuation_at_every_split() {
     let (a, rest) = big.split_at(7);
     let (m, z) = rest.split_at(150_001);
     assert_eq!(crc32c_append(crc32c_append(crc32c(a), m), z), want);
+}
+
+/// Continuation split across the 4 KiB and 64 KiB boundaries (lane nv-stx's review of #384): a 128 KiB + 3 buffer and
+/// a 64 MiB + 3 buffer, each split at 4095/4096/4097 and 65535/65536/65537 (the large one also at 32 MiB ± 1). Every
+/// split is checked against the byte-table whole, both fully on crc-fast and with a table-computed first piece, and a
+/// three-way split 4096 / 65536 / rest is checked too.
+#[test]
+fn continuation_across_4k_and_64k_boundaries() {
+    const SPLITS: [usize; 6] = [4095, 4096, 4097, 65_535, 65_536, 65_537];
+    for (seed, len, extra) in [
+        (11u64, (128 << 10) + 3, &[][..]),
+        (
+            12,
+            (64 << 20) + 3,
+            &[(32 << 20) - 1, 32 << 20, (32 << 20) + 1][..],
+        ),
+    ] {
+        let b = bytes(seed, len);
+        let want = crc32c_table(0, &b);
+        assert_eq!(crc32c(&b), want, "whole len {len}");
+        for &k in SPLITS.iter().chain(extra) {
+            let (x, y) = b.split_at(k);
+            assert_eq!(crc32c_append(crc32c(x), y), want, "len {len} split {k}");
+            assert_eq!(
+                crc32c_append(crc32c_table(0, x), y),
+                want,
+                "len {len} mixed split {k}"
+            );
+        }
+        let (a, rest) = b.split_at(4096);
+        let (m, z) = rest.split_at(65_536);
+        assert_eq!(
+            crc32c_append(crc32c_append(crc32c(a), m), z),
+            want,
+            "len {len} three-way 4096/65536"
+        );
+    }
 }
