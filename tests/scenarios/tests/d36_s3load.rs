@@ -146,7 +146,7 @@ fn an_intact_round_trip_is_credited_in_full() {
 fn the_health_probe_path_is_configurable_and_cannot_inject() {
     let b = bed(Faults::default());
     let mut t = b.target.clone();
-    t.health_path = "/minio/health/live".into();
+    t.health_path = "/minio/health/cluster".into();
     assert_eq!(b.rt.block_on(driver::probe(&t)), Ok(400));
     // an independent oracle for "refused before any connection": a listener nobody serves, whose backlog shows
     // whether a TCP connection was ever opened to it

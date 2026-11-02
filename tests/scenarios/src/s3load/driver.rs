@@ -45,8 +45,8 @@ pub struct Target {
     pub bucket: String,
     pub region: String,
     pub creds: Credentials,
-    /// The health probe's path: `/health` for nv-stx and the null sink, `/minio/health/live` for the MinIO arm (T1
-    /// Addendum 2). It must start with `/` and hold only visible ASCII, because it goes into the request line.
+    /// The health probe's path: `/health` for nv-stx and the null sink, `/minio/health/cluster` (503 until write
+    /// quorum) for the MinIO arm (T1 Addendum 2). It must start with `/` and hold only visible ASCII, because it goes into the request line.
     pub health_path: String,
 }
 
