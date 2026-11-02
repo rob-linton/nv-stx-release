@@ -64,8 +64,7 @@ pub enum WindowRefusal {
     },
 }
 
-/// The ledger.
-#[derive(Debug)]
+/// The ledger. Its `Debug` never prints a token (bearer secrets; SEAM-18 never-emit), only how many are live.
 pub struct ChannelSet {
     namespace: NamespaceId,
     expected_uid: u32,
@@ -75,6 +74,18 @@ pub struct ChannelSet {
     tokens: Vec<(BindToken, u64)>,
     open: Vec<bool>,
     streams: BTreeMap<u64, ChannelIdx>,
+}
+
+impl core::fmt::Debug for ChannelSet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChannelSet")
+            .field("namespace", &self.namespace)
+            .field("max", &self.max)
+            .field("live_tokens", &self.tokens.len())
+            .field("open_channels", &self.open_channels())
+            .field("streams", &self.streams.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChannelSet {
@@ -392,6 +403,17 @@ mod tests {
         );
         assert!(ChannelSet::new(ns(1), UID, CONTROL, PAYLOAD_CHANNELS_LIMIT).is_ok());
         assert!(ChannelSet::new(ns(1), UID, CONTROL, PAYLOAD_CHANNELS_DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn debug_never_prints_a_token() {
+        let mut s = set(4);
+        s.issue([0xAB; 32], 10_000, 0);
+        let shown = format!("{s:?}");
+        // The token's bytes in any Debug spelling (decimal array, hex) are absent; the count is shown.
+        assert!(!shown.contains("171"), "{shown}");
+        assert!(!shown.to_ascii_lowercase().contains("ab, ab"), "{shown}");
+        assert!(shown.contains("live_tokens: 1"), "{shown}");
     }
 
     #[test]
