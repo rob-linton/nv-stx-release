@@ -82,6 +82,8 @@ fn outbox(
     let mut s = json!({"session": "d36-t1-fixture", "bed": "T1-37", "arch": "x86_64", "health_pre": true,
         "health_post": true, "falsification_ok": true, "L_pre_gbit": 36.94, "L_post_gbit": 36.94,
         "stage_c_gb_per_s": 6.0, "minio": {"release": "fixture", "parity": 0},
+        "build_profile": "release", "instance_restarted": false,
+        "stage_a": {"write_gb_per_s": 9.0, "read_gb_per_s": 9.2},
         "tiers": [{"tier": 1, "L_before_gbit": 36.94, "L_after_gbit": 36.94}], "configs": configs});
     session_edit(&mut s);
     std::fs::write(d.join("session.json"), s.to_string()).unwrap();
@@ -426,4 +428,89 @@ fn an_invalid_outbox_is_refused_with_exit_2() {
     );
     assert_eq!(run(&ob).status.code(), Some(2));
     done(ob);
+}
+
+/// T1 Addendum 3 (EX-D0-16). PRESERVE: at MinIO EC:0 with no SLOWER row the MinIO condition is met, and the media
+/// figures are recorded (4.50 / 9.0 = 50 % of the write ceiling; min(L, media) is L). DENY: MinIO at EC:2 makes it
+/// NoData; a SLOWER row makes it "not met"; a debug build, an instance restart or a missing record of either makes the
+/// session NoData (A3.1, A3.5).
+#[test]
+fn addendum_3_ex_d0_16_rules() {
+    let ob = outbox(
+        "a3-met",
+        &base(flat(4.50, 0.01), flat(4.30, 0.01)),
+        |_| {},
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    let r = &a["results"][0];
+    assert_eq!(r["ex_d0_16_minio_condition"], "met");
+    let c = conf(&a, "nvstx", "put");
+    assert!(
+        (c["pct_of_media"].as_f64().unwrap() - 50.0).abs() < 0.5,
+        "{}",
+        c["pct_of_media"]
+    );
+    assert!(
+        (c["pct_of_min_L_media"].as_f64().unwrap() - c["pct_of_L"].as_f64().unwrap()).abs() < 1e-9
+    );
+    assert_eq!(
+        conf(&a, "nvstx", "get")["media_note"],
+        "GET set cached (A2.4)"
+    );
+    done(ob);
+    let ob = outbox(
+        "a3-ec2",
+        &base(flat(4.50, 0.01), flat(4.30, 0.01)),
+        |s| s["minio"]["parity"] = json!(2),
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        a["results"][0]["ex_d0_16_minio_condition"]
+            .as_str()
+            .unwrap()
+            .starts_with("NoData")
+    );
+    done(ob);
+    let ob = outbox(
+        "a3-slower",
+        &base(flat(4.20, 0.01), flat(4.50, 0.01)),
+        |_| {},
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        a["results"][0]["ex_d0_16_minio_condition"]
+            .as_str()
+            .unwrap()
+            .starts_with("not met")
+    );
+    done(ob);
+    for (name, edit) in [
+        ("a3-debug", json!({"build_profile": "dev"})),
+        ("a3-restart", json!({"instance_restarted": true})),
+        ("a3-unrecorded", json!({"build_profile": null})),
+    ] {
+        let ob = outbox(
+            name,
+            &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+            |s| {
+                for (k, v) in edit.as_object().unwrap() {
+                    s[k] = v.clone();
+                }
+            },
+            &[],
+        );
+        let (_, a, _) = analyse(&ob);
+        assert!(
+            a["results"][0]["configs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["verdict"] == "NoData"),
+            "{name}"
+        );
+        done(ob);
+    }
 }
