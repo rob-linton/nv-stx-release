@@ -28,6 +28,9 @@ link-mode      = "static"
 # tonic 0.12 builds the meta-plane TLS client with the process-default provider (SEAM-01 INV-WS-10).
 [dependencies]
 nv-stx-errors = { workspace = true }
+# D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
+nv-stx-metadata = { workspace = true }
+nv-stx-types    = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
 
@@ -43,8 +46,13 @@ generic = []
 aws-lc-rs  = { workspace = true }
 object     = { workspace = true }
 rcgen      = { workspace = true }   # run-scoped test CAs of the `tls` subcommand (WP-M0-11 task 2a); test layer only
-rustix     = { workspace = true }
+rustix     = { workspace = true, features = ["process"] }   # tests/tikv_authority.rs raises NOFILE for TiKV
 serde_json = { workspace = true }
+# D36 WP-D0-14 S2-min-a: `MetadataScope::for_test` for the isolation unit tests and the `tikv-pd-fit authority`
+# scenarios. SEAM-01 INV-WS-40: sealed by layers.toml [mint.dev-only] to this [dev-dependencies] edge only.
+nv-stx-metadata = { workspace = true, features = ["test-doubles"] }
+# the `authority` scenarios drive the async TiKV client on a runtime of their own (tikv-client enables rt-multi-thread)
+tokio      = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [[example]]
 name = "tikv-pd-fit"

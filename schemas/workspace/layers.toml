@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.29
+# x-nv-stx-seam-version: 0.30
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -74,6 +74,11 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 "nv-stx-types/mint-context" = ["nv-stx-kernel"]
 "nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console", "nv-stx-agent"]   # never nv-stx-metadata, CP-019 or a provider
 "*/mint"                    = ["nv-stx-kernel"]   # capabilities, buffer leases, fencing tokens
+
+[mint.dev-only]           # SEAM-01 0.30 §3.5, §3.9, INV-WS-40: sealed test features, enabled only by the
+                          # [dev-dependencies] of the listed packages; never a normal or build edge, a [features]
+                          # entry or another feature of the owner (check-layers); `xtask dist` refuses them (INV-WS-15)
+"nv-stx-metadata/test-doubles" = ["nv-stx-cp-019-tikv-metadata"]   # MetadataScope::for_test, CP-019's real-TiKV test
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes

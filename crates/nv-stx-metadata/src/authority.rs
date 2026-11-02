@@ -8,8 +8,8 @@
 //! the current `tracing` span (SEAM-18 §3.13).
 //!
 //! Pure and crypto-free (INV-MD-59): the stripe selection takes the SHA-256 digest from the caller, as the token codec
-//! does (CP-019 computes it with aws-lc-rs). No mint feature (INV-WS-40): a scope is built only from a kernel-minted
-//! `RequestContext`.
+//! does (CP-019 computes it with aws-lc-rs). No mint feature (INV-WS-40): a product scope is built only from a
+//! kernel-minted `RequestContext`. The sealed, dev-dependency-only `test-doubles` feature adds `for_test` (§3.7a, 0.12).
 
 use core::future::Future;
 
@@ -249,6 +249,18 @@ struct ScopeParts {
     deadline: Deadline,
 }
 
+/// The fields of a `MetadataScope::for_test` scope (`test-doubles` only).
+#[cfg(feature = "test-doubles")]
+#[derive(Clone, Debug)]
+pub struct TestScopeParts {
+    pub tenant: TenantId,
+    pub namespace: NamespaceId,
+    pub principal: PrincipalContext,
+    pub policy_generation: PolicyGeneration,
+    pub namespace_epoch: NamespaceEpoch,
+    pub deadline: Deadline,
+}
+
 impl MetadataScope {
     /// The scope of a kernel-minted request context (SEAM-02 §3.13). Every field comes from `ctx`: its namespace scope,
     /// principal, policy generation, namespace epoch (its fencing) and deadline.
@@ -269,6 +281,28 @@ impl MetadataScope {
             },
             purpose,
         )
+    }
+
+    /// A test scope that no kernel minted: `ObjectIo`, with every field from `p` (§3.7a, 0.12).
+    ///
+    /// Exists only with the `test-doubles` feature, for CP-019's real-TiKV test (a provider cannot reach the kernel's
+    /// `mint_request_context`, SEAM-01 §3.3). Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only);
+    // `xtask dist` refuses it in any artifact graph (INV-WS-15)
+    #[cfg(feature = "test-doubles")]
+    pub fn for_test(p: TestScopeParts) -> Self {
+        Self {
+            domain: DomainClass::Namespace,
+            tenant: p.tenant,
+            namespace: p.namespace,
+            principal: p.principal,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ObjectIo,
+            policy_generation: p.policy_generation,
+            namespace_epoch: p.namespace_epoch,
+            budget: OBJECT_IO_BUDGET,
+            deadline: p.deadline,
+        }
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {

@@ -1,0 +1,563 @@
+//! D36 WP-D0-14 S2-min-a: CP-019's `MetadataAuthority`, the SEAM-03 §3.7a subset over the pinned TiKV client.
+//!
+//! - `begin` checks `TxnOptions` (INV-MD-08) and the scope's deadline, then opens a pessimistic TiKV transaction
+//!   (SEAM-05 OD-IO-05).
+//! - Keys come only from `RecordKey::encode` under the scope (INV-MD-02, -06). Every value is decoded with
+//!   `decode_value`, which verifies the CRC and that the value's owner stamp equals the key header (INV-MD-03, -05),
+//!   before any field is used. An ObjectHead body must carry `head_revision` equal to the header's revision (§3.6.11
+//!   R8) on write and on read: the caller sets it to the revision the commit assigns (current + 1, or 1 if absent).
+//! - Writes are buffered: the trait's `put` is synchronous. At `commit`, every buffered key is locked with
+//!   `get_for_update`, and its expectation is checked against the stored revision. `MD_CONFLICT` refuses a mismatch.
+//!   The new value is written with `record_revision = current + 1`, stamped with the scope as owner.
+//! - A commit that writes needs a publication marker: in §3.7a only the marker gives a reconcile identity (SEAM-20
+//!   INV-ERR-13). `commit(None)` with buffered writes is refused with `ERR_FEATURE_DISABLED` before anything is
+//!   written; a read-only `commit(None)` is allowed.
+//! - A publication marker is written in the same transaction, expected absent (INV-MD-60). After an ambiguous commit
+//!   the kernel reconciles by reading the marker (SEAM-05). It never re-commits, and a marker that is already present
+//!   is a conflict here.
+//! - Errors: an undetermined commit is `MD_AMBIGUOUS_COMMIT`, with the commit ID when there is a marker. A lock or
+//!   write conflict is `MD_CONFLICT`. A lost region, leader or transport is `MD_QUORUM_UNAVAILABLE` (INV-MD-18), never
+//!   success, an empty answer or a local fallback (INV-MD-19).
+//! - Guards: `HeadCondition` locks and compares the object head. NamespaceEpoch (needs SEAM-06 `namespace-fence.v1`),
+//!   PolicyGuards, BindingGeneration, ProviderProfile, QuotaReservation and RecordLive need record bodies SEAM-03 does
+//!   not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
+//!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
+//!
+//! Runtime: tikv-client needs a tokio runtime context, so poll these futures inside one (nv-stx-storage runs tokio).
+//! The deadline is checked at `begin` only (not in `resolve`); per-operation deadlines and the 30 s lifetime come with
+//! S2-min-b. Reads do not see the transaction's own buffered writes: the trait's `put` is synchronous and applied at
+//! `commit`, so read every record before writing it (the publication sequence does). A tikv-client `KeyError` maps
+//! to `MD_CONFLICT`, the retryable class, even for key errors that are not write conflicts.
+//! Drop: a transaction must end in `commit` or `rollback`. One that is dropped instead is only logged (drop check
+//! `Warn`), and its pessimistic locks stay until their TTL expires.
+
+use core::marker::PhantomData;
+use std::time::Instant;
+
+use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
+use nv_stx_metadata::authority::{
+    CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
+    ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
+    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, conflict,
+};
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::publication::{
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
+};
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+use nv_stx_types::id::{CommitId, InternalGenerationId, NamespaceId, TenantId};
+use nv_stx_types::{PublicVersionSelector, VersionKind};
+use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
+
+/// What a buffered write expects to find at commit time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expect {
+    /// Any current state (a plain `put` or `delete`).
+    Any,
+    /// No record (`put_if_revision(.., None)`, and every publication marker).
+    Absent,
+    /// The record at exactly this revision.
+    Revision(u64),
+}
+
+/// The revision a write gets, given the stored revision (`None`: absent) and the write's expectation.
+///
+/// # Errors
+/// `MD_CONFLICT` when the expectation does not hold; `MD_BOUND_EXCEEDED` if the revision would overflow.
+pub fn next_revision(current: Option<u64>, expect: Expect) -> Result<u64, MdError> {
+    // SEAM-03 INV-MD-16: a conditional write commits only against the state it was written for
+    let ok = match expect {
+        Expect::Any => true,
+        Expect::Absent => current.is_none(),
+        Expect::Revision(r) => current == Some(r),
+    };
+    if !ok {
+        return Err(conflict());
+    }
+    match current {
+        None => Ok(1),
+        Some(r) => r
+            .checked_add(1)
+            .ok_or_else(|| NvStxError::builder(md::MD_BOUND_EXCEEDED).build()),
+    }
+}
+
+#[derive(Debug)]
+enum Op {
+    Put { header: ValueHeader, body: Vec<u8> },
+    Delete,
+}
+
+#[derive(Debug)]
+struct Mutation {
+    key: Vec<u8>,
+    op: Op,
+    expect: Expect,
+}
+
+/// The buffered writes of one transaction, bounded by its `TxnOptions` (INV-MD-08).
+#[derive(Debug)]
+pub struct WriteBuffer {
+    muts: Vec<Mutation>,
+    bytes: u64,
+    max_mutations: u16,
+    max_bytes: u32,
+}
+
+impl WriteBuffer {
+    pub fn new(opts: &TxnOptions) -> Self {
+        Self {
+            muts: Vec::new(),
+            bytes: 0,
+            max_mutations: opts.max_mutations,
+            max_bytes: opts.max_write_bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.muts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.muts.is_empty()
+    }
+
+    /// Accounts for one more write of `size` bytes, or refuses it.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` past the mutation count or the byte budget.
+    pub fn admit(&mut self, size: usize) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-08: a transaction never exceeds its mutation count or write bytes
+        let bytes = u64::try_from(size)
+            .ok()
+            .and_then(|s| self.bytes.checked_add(s));
+        match bytes {
+            Some(b)
+                if self.muts.len() < usize::from(self.max_mutations)
+                    && b <= u64::from(self.max_bytes) =>
+            {
+                self.bytes = b;
+                Ok(())
+            }
+            _ => Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build()),
+        }
+    }
+
+    fn push(&mut self, m: Mutation, size: usize) -> Result<(), MdError> {
+        self.admit(size)?;
+        self.muts.push(m);
+        Ok(())
+    }
+}
+
+/// Whether `cond` holds for the head read under lock (`None`: no head record).
+pub fn head_condition_holds(head: Option<&Versioned<ObjectHead>>, cond: HeadCondition) -> bool {
+    match cond {
+        HeadCondition::Absent => head.is_none_or(|h| h.record.current.is_empty()),
+        HeadCondition::CurrentGeneration(g) => {
+            head.is_some_and(|h| h.record.current.as_slice() == g.as_bytes())
+        }
+        HeadCondition::Revision(r) => head.is_some_and(|h| h.revision == r),
+    }
+}
+
+/// The SEAM-03 class of a TiKV client failure. Never a success, an empty answer or a fallback (INV-MD-18, -19).
+pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> MdError {
+    use tikv_client::Error as E;
+    match e {
+        // SEAM-03 INV-MD-60: an undetermined commit is ambiguous, reconciled through the marker, never failed
+        E::UndeterminedError(_) => match marker {
+            Some(id) => ambiguous_commit(id),
+            // without a marker no write was committed: `commit(None)` refuses buffered writes, so this is a
+            // read-only commit or a step before the commit; SEAM-20 INV-ERR-13 forbids an unknown effect without a
+            // reconcile identity, and nothing here can have taken effect
+            None => NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build(),
+        },
+        E::KeyError(_)
+        | E::PessimisticLockError { .. }
+        | E::MultipleKeyErrors(_)
+        | E::ExtractedErrors(_)
+        | E::ResolveLockError(_)
+        | E::DuplicateKeyInsertion => conflict(),
+        E::RegionError(_)
+        | E::LeaderNotFound { .. }
+        | E::NoCurrentRegions
+        | E::RegionForKeyNotFound { .. }
+        | E::RegionForRangeNotFound { .. }
+        | E::RegionNotFoundInResponse { .. }
+        | E::EntryNotFoundInRegionCache
+        | E::Grpc(_)
+        | E::GrpcAPI(_)
+        | E::Io(_)
+        | E::Channel(_)
+        | E::Canceled(_) => NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build(),
+        _ => NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build(),
+    }
+}
+
+fn unsupported() -> MdError {
+    NvStxError::builder(err::ERR_FEATURE_DISABLED).build()
+}
+
+fn malformed() -> MdError {
+    NvStxError::builder(md::MD_VALUE_MALFORMED).build()
+}
+
+fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
+    match (scope.tenant_id(), scope.namespace_id()) {
+        (Some(t), Some(n)) => Ok((t, n)),
+        _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+    }
+}
+
+/// The value header a write of `R` carries under `scope`, its revision set at commit.
+fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
+    let (t, n) = owner(scope)?;
+    Ok(ValueHeader {
+        domain: R::DOMAIN,
+        family: R::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: R::SCHEMA_ID,
+        schema_version: R::SCHEMA_VERSION,
+        flags: 0,
+        // SEAM-03 INV-MD-03: the owner stamp is the scope's, never a caller's field
+        owner_tenant: *t.as_bytes(),
+        owner_namespace: *n.as_bytes(),
+        record_revision: 0,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    })
+}
+
+/// The §3.6.11 rules that tie a body to its value header, checked on every write and every read, so CP-019 never
+/// stores what a reader refuses. R8: an ObjectHead's `head_revision` equals the header's `record_revision`.
+fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(), MdError> {
+    if family == FAMILY_OBJECT_HEAD {
+        decode_object_head(body, record_revision)?;
+    }
+    Ok(())
+}
+
+/// Decodes the stored `bytes` of `key` as an `R`, with every §3.5 check before a field is used.
+fn decode<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versioned<R>, MdError> {
+    // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
+    // under (MD_OWNERSHIP_MISMATCH), before any field is used
+    let (kh, _) = validate_key(key)?;
+    let v = decode_value(&kh, bytes, &[])?;
+    if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
+        return Err(malformed());
+    }
+    check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
+    let record = R::decode_body(&v.body, v.header.schema_version)?;
+    Ok(Versioned {
+        record,
+        revision: v.header.record_revision,
+    })
+}
+
+/// The stored revision of `key` (any record type), validating the value it reads.
+fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
+    let (kh, _) = validate_key(key)?;
+    Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
+}
+
+/// CP-019's `MetadataAuthority` (§3.7a) over one TiKV/PD deployment.
+pub struct TikvAuthority {
+    client: TransactionClient,
+}
+
+impl TikvAuthority {
+    /// An authority over `client`, built from `client::client_config` (mTLS only, INV-MD-01).
+    pub fn new(client: TransactionClient) -> Self {
+        Self { client }
+    }
+
+    fn txn_options() -> TransactionOptions {
+        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process
+        TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn)
+    }
+}
+
+/// A §3.7a `GuardedTxn` on one pessimistic TiKV transaction under one scope (INV-MD-04).
+pub struct TikvTxn<'a> {
+    txn: Transaction,
+    scope: MetadataScope,
+    buf: WriteBuffer,
+    _p: PhantomData<&'a ()>,
+}
+
+impl MetadataAuthority for TikvAuthority {
+    type Txn<'a> = TikvTxn<'a>;
+
+    async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<TikvTxn<'_>, MdError> {
+        opts.check()?;
+        if scope.deadline().expired(Instant::now()) {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        let txn = self
+            .client
+            .begin_with_options(Self::txn_options())
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(TikvTxn {
+            txn,
+            scope: scope.clone(),
+            buf: WriteBuffer::new(&opts),
+            _p: PhantomData,
+        })
+    }
+
+    async fn resolve(
+        &self,
+        scope: &MetadataScope,
+        sel: &ObjectSelector,
+    ) -> Result<VersionRecordView, MdError> {
+        let (t, n) = owner(scope)?;
+        let ts = self
+            .client
+            .current_timestamp()
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut snap = self.client.snapshot(ts, Self::txn_options());
+        let head_key = ObjectHeadKey {
+            bucket: sel.bucket,
+            key: sel.key.clone(),
+        }
+        .encode(scope)?;
+        let head_bytes = snap
+            .get(head_key.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .ok_or_else(not_found)?;
+        let head = decode::<ObjectHead>(&head_key, &head_bytes)?.record;
+        let generation = match &sel.version {
+            PublicVersionSelector::Current => head.current.clone(),
+            PublicVersionSelector::Null => head.null_version.clone(),
+            _ => return Err(unsupported()),
+        };
+        let generation: [u8; 16] = generation.as_slice().try_into().map_err(|_| not_found())?;
+        let gen_id = InternalGenerationId::from_bytes(generation).map_err(|_| malformed())?;
+        let version_key = ObjectVersionKey {
+            bucket: sel.bucket,
+            key: sel.key.clone(),
+            generation: gen_id,
+        }
+        .encode(scope)?;
+        let version_bytes = snap
+            .get(version_key.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .ok_or_else(not_found)?;
+        let v = decode::<ObjectVersion>(&version_key, &version_bytes)?.record;
+        let kind = match EntryKind::try_from(v.kind) {
+            Ok(EntryKind::Object) => VersionKind::Object,
+            Ok(EntryKind::DeleteMarker) => VersionKind::DeleteMarker,
+            _ => return Err(malformed()),
+        };
+        let public_version =
+            PublicVersionKind::try_from(v.public_version).map_err(|_| malformed())?;
+        Ok(VersionRecordView {
+            bucket_id: sel.bucket,
+            key: sel.key.clone(),
+            generation,
+            version_seq: v.version_seq,
+            public_version,
+            kind,
+            manifest_root: v.manifest_root,
+            logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
+            owner_tenant: t,
+            owner_namespace: n,
+        })
+    }
+}
+
+fn not_found() -> MdError {
+    // a resolve of a missing head or version. Keys are built under the scope, so another namespace's record and a
+    // record that does not exist look the same (SEAM-20 §3.9 concealment); the kernel maps it to NoSuchKey/Version
+    NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()
+}
+
+impl TikvTxn<'_> {
+    async fn read<R: Record>(
+        &mut self,
+        k: &R::Key,
+        lock: bool,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
+        let key = k.encode(&self.scope)?;
+        let got = if lock {
+            self.txn.get_for_update(key.clone()).await
+        } else {
+            self.txn.get(key.clone()).await
+        }
+        .map_err(|e| map_client_error(&e, None))?;
+        got.map(|bytes| decode::<R>(&key, &bytes)).transpose()
+    }
+
+    fn queue<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: Option<&R>,
+        expect: Expect,
+    ) -> Result<(), MdError> {
+        let key = k.encode(&self.scope)?;
+        let (op, size) = match v {
+            Some(v) => {
+                let mut body = Vec::new();
+                v.encode_body(&mut body)?;
+                let size = key.len().saturating_add(body.len());
+                (
+                    Op::Put {
+                        header: header_of::<R>(&self.scope)?,
+                        body,
+                    },
+                    size,
+                )
+            }
+            None => (Op::Delete, key.len()),
+        };
+        self.buf.push(Mutation { key, op, expect }, size)
+    }
+
+    /// Locks every buffered key, checks its expectation and writes it with its next revision.
+    async fn apply(&mut self) -> Result<(), MdError> {
+        let muts = core::mem::take(&mut self.buf.muts);
+        for m in muts {
+            let current = self
+                .txn
+                .get_for_update(m.key.clone())
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            let current = current
+                .map(|bytes| revision_of(&m.key, &bytes))
+                .transpose()?;
+            let next = next_revision(current, m.expect)?;
+            match m.op {
+                Op::Put { mut header, body } => {
+                    header.record_revision = next;
+                    // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
+                    check_header_rules(header.family, next, &body)?;
+                    let (kh, _) = validate_key(&m.key)?;
+                    let bytes = encode_value(&kh, &header, &body)?;
+                    self.txn
+                        .put(m.key, bytes)
+                        .await
+                        .map_err(|e| map_client_error(&e, None))?;
+                }
+                Op::Delete => {
+                    self.txn
+                        .delete(m.key)
+                        .await
+                        .map_err(|e| map_client_error(&e, None))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn abort(mut self, e: MdError) -> MdError {
+        // the original error wins; a failed rollback leaves locks to their TTL, which the drop check logs
+        let _ = self.txn.rollback().await;
+        e
+    }
+}
+
+impl GuardedTxn for TikvTxn<'_> {
+    fn start_ts(&self) -> u64 {
+        self.txn.start_timestamp().version()
+    }
+
+    async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        self.read(k, false).await
+    }
+
+    async fn get_for_update<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        self.read(k, true).await
+    }
+
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
+        self.queue(k, Some(v), Expect::Any)
+    }
+
+    fn put_if_revision<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
+    ) -> Result<(), MdError> {
+        let expect = expected.map_or(Expect::Absent, Expect::Revision);
+        self.queue(k, Some(v), expect)
+    }
+
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
+        self.queue::<R>(k, None, Expect::Any)
+    }
+
+    async fn guard(&mut self, g: Guard) -> Result<(), MdError> {
+        match g {
+            Guard::HeadCondition { bucket, key, cond } => {
+                // SEAM-03 INV-MD-16: the head is locked, so the guard's key is in the write set
+                let head = self
+                    .read::<ObjectHead>(&ObjectHeadKey { bucket, key }, true)
+                    .await?;
+                if head_condition_holds(head.as_ref(), cond) {
+                    Ok(())
+                } else {
+                    Err(conflict())
+                }
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
+        let commit_id = match &marker {
+            Some(m) => {
+                let id: [u8; 16] = m.commit_id.as_slice().try_into().map_err(|_| malformed())?;
+                Some(CommitId::from_bytes(id).map_err(|_| malformed())?)
+            }
+            None => None,
+        };
+        if marker.is_none() && !self.buf.is_empty() {
+            // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
+            // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
+            let e = unsupported();
+            return Err(self.abort(e).await);
+        }
+        if let (Some(m), Some(id)) = (&marker, commit_id) {
+            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent
+            if let Err(e) = self.queue(
+                &PublicationMarkerKey { commit: id },
+                Some(m),
+                Expect::Absent,
+            ) {
+                return Err(self.abort(e).await);
+            }
+        }
+        if let Err(e) = self.apply().await {
+            return Err(self.abort(e).await);
+        }
+        match self.txn.commit().await {
+            Ok(ts) => Ok(CommitOutcome::Committed {
+                commit_ts: ts.map_or(0, |t| t.version()),
+            }),
+            Err(e) => Err(map_client_error(&e, commit_id.as_ref())),
+        }
+    }
+
+    async fn rollback(mut self) -> Result<(), MdError> {
+        self.txn
+            .rollback()
+            .await
+            .map_err(|e| map_client_error(&e, None))
+    }
+}
+
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod tests;

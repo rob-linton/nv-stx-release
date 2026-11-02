@@ -1,0 +1,587 @@
+//! `tikv-pd-fit authority` (D36 WP-D0-14 S2-min-a, T2): CP-019's `TikvAuthority`, the SEAM-03 §3.7a subset, against
+//! the pinned single-member TiKV/PD with run-scoped mTLS. Test tooling only (MASTER_PLAN §9.2.5).
+//!
+//! Scopes come from `MetadataScope::for_test` (`test-doubles`, CP-019's dev-dependencies only, SEAM-01 `[mint.dev-only]`).
+//! Every scenario uses a bucket ID drawn for this run, so data left by an earlier run on the same data root never
+//! decides a result. Every transaction ends in `commit` or `rollback`.
+//! - S1 publication: version + head + `commit(Some(marker))`, then `resolve(Current)` returns that version.
+//! - S2 duplicate marker: a second commit with the same marker is `MD_CONFLICT`; the first publication still resolves.
+//! - S3 namespace isolation: namespace B's `resolve` and `get` of A's object find nothing
+//!   (`ERR_CONCEALED_NOT_FOUND`, `None`), and A's still resolves (both halves).
+//! - S4 stale revision: `put_if_revision` with a stale revision is `MD_CONFLICT` and changes nothing; with the current
+//!   revision it commits and the revision advances by one.
+//! - S5 `commit(None)` with writes is `ERR_FEATURE_DISABLED`, and nothing is written.
+//! - S6 ownership on real TiKV, both halves: namespace B's correctly stamped head, written by a raw client **at A's
+//!   key** (a misplaced or tampered record), is refused to A by `get` and `resolve` with `MD_OWNERSHIP_MISMATCH` and
+//!   never released (INV-MD-05); after the planted value is removed, A's own publication there resolves.
+
+use std::time::{Duration, Instant};
+
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+use nv_stx_errors::{Deadline, ErrorCode, err, md};
+use nv_stx_metadata::authority::{
+    CommitOutcome, GuardedTxn, MdError, MetadataAuthority, MetadataScope, ObjectHeadKey,
+    ObjectSelector, ObjectVersionKey, Record, RecordKey, TestScopeParts, TxnOptions, Versioned,
+};
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::publication::{
+    EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion, PublicationMarker,
+};
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+use nv_stx_types::PublicVersionSelector;
+use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
+use nv_stx_types::id::{
+    BucketId, ClusterId, CredentialId, InternalGenerationId, NamespaceId, PrincipalId, TenantId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
+
+/// One scenario's result: `Ok` when every assertion held, else what differed.
+pub(crate) type Outcome = (&'static str, Result<(), String>);
+
+/// The run verdict: `no-data` for an unhealthy harness or no scenario run, `fail` if any scenario failed, else `pass`.
+pub(crate) fn verdict(results: &[Outcome], harness_healthy: bool) -> (&'static str, String) {
+    if !harness_healthy {
+        return (
+            "no-data",
+            "harness unhealthy after start or before stop".into(),
+        );
+    }
+    if results.is_empty() {
+        return ("no-data", "no scenario ran".into());
+    }
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{n}: {e}")))
+        .collect();
+    if failed.is_empty() {
+        ("pass", String::new())
+    } else {
+        ("fail", failed.join("; "))
+    }
+}
+
+/// 16 ID bytes for this run: `0x01`, `tag`, then 14 random bytes (aws-lc-rs), so runs never collide. A failed random
+/// source is an error, never zero bytes that could reuse an earlier run's IDs.
+fn run_bytes(tag: u8) -> Result<[u8; 16], String> {
+    let mut b = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut b[2..]).map_err(|_| "random source unavailable".to_owned())?;
+    b[0] = 0x01;
+    b[1] = tag;
+    Ok(b)
+}
+
+fn ids<T>(r: Result<T, impl std::fmt::Debug>, what: &str) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e:?}"))
+}
+
+fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
+    let t = ids(TenantId::from_bytes([tenant; 16]), "tenant")?;
+    Ok(MetadataScope::for_test(TestScopeParts {
+        tenant: t,
+        namespace: ids(NamespaceId::from_bytes([namespace; 16]), "namespace")?,
+        principal: PrincipalContext {
+            principal: ids(PrincipalId::from_bytes([6; 16]), "principal")?,
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(t),
+            credential: CredentialRef {
+                id: ids(CredentialId::from_bytes([7; 16]), "credential")?,
+                generation: CredentialGeneration::new(1).ok_or("credential generation")?,
+            },
+            authority: AuthorityScope::Cluster(ids(ClusterId::from_bytes([18; 16]), "cluster")?),
+        },
+        policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
+        namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
+    }))
+}
+
+fn key(k: &str) -> Result<ObjectKey, String> {
+    ids(ObjectKey::from_wire_bytes(k.as_bytes()), "object key")
+}
+
+fn version(g: &InternalGenerationId, seq: u64, commit: &[u8; 16]) -> ObjectVersion {
+    ObjectVersion {
+        generation: g.as_bytes().to_vec(),
+        version_seq: seq,
+        public_version: 2,
+        kind: EntryKind::Object as i32,
+        commit_id: commit.to_vec(),
+        committed_at_ns: 1,
+        logical_length: 5,
+        etag: b"\"e\"".to_vec(),
+        manifest_root: Some(manifest_root()),
+        representation: Some(nv_stx_metadata::records::publication::Representation {
+            encryption_profile: vec![0x36; 16],
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        owner_principal: vec![6; 16],
+        protection: vec![0xA5; 4], // test filler for SEAM-06's bytes, never decoded by MD
+        ..Default::default()
+    }
+}
+
+fn manifest_root() -> ManifestRootRef {
+    ManifestRootRef {
+        manifest_id: vec![0x34; 16],
+        page_count: 1,
+        root_digest: vec![0x35; 32],
+        page_format_version: 1,
+    }
+}
+
+fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) -> ObjectHead {
+    ObjectHead {
+        current: g.as_bytes().to_vec(),
+        current_kind: EntryKind::Object as i32,
+        last_version_seq: seq,
+        manifest_root: Some(manifest_root()),
+        summary: Some(HeadSummary {
+            logical_length: 5,
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+        }),
+        head_revision: revision,
+        last_commit_id: commit.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn marker(
+    commit: &[u8; 16],
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> PublicationMarker {
+    PublicationMarker {
+        commit_id: commit.to_vec(),
+        outcome: 1,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: k.as_bytes().to_vec(),
+        generation: g.as_bytes().to_vec(),
+        expires_after_ns: 1,
+    }
+}
+
+fn expect_code(r: Result<impl std::fmt::Debug, MdError>, want: ErrorCode) -> Result<(), String> {
+    match r {
+        Err(e) if e.code() == want => Ok(()),
+        Err(e) => Err(format!("want {want:?}, got {:?}", e.code())),
+        Ok(v) => Err(format!("want {want:?}, got Ok({v:?})")),
+    }
+}
+
+fn step_ok(r: Result<impl Sized, MdError>, step: &str) -> Result<(), String> {
+    r.map(|_| ()).map_err(|e| format!("{step}: {:?}", e.code()))
+}
+
+/// One publication of `g` at `bucket`/`k` under `s`, the S2b-2 sequence: lock the head, write the version and the head
+/// at the next revision (`expected` = the head revision this writer read; `None` uses the one it reads now), commit
+/// with the marker.
+async fn publish(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    expected: Option<Option<u64>>,
+) -> Result<CommitOutcome, MdError> {
+    let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let hk = ObjectHeadKey { bucket, key: ok()? };
+    let cur: Option<Versioned<ObjectHead>> = match t.get_for_update(&hk).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = t.rollback().await;
+            return Err(e);
+        }
+    };
+    let base = expected.unwrap_or(cur.as_ref().map(|h| h.revision));
+    let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+    let next = base.map_or(1, |r| r + 1);
+    let vk = ObjectVersionKey {
+        bucket,
+        key: ok()?,
+        generation: *g,
+    };
+    let staged = t
+        .put(&vk, &version(g, seq, commit))
+        .and_then(|()| t.put_if_revision(&hk, &head(g, seq, next, commit), base));
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
+fn md_malformed() -> MdError {
+    nv_stx_errors::NvStxError::builder(md::MD_VALUE_MALFORMED).build()
+}
+
+async fn resolve(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+) -> Result<Result<[u8; 16], MdError>, String> {
+    let sel = ObjectSelector {
+        bucket,
+        key: key(k)?,
+        version: PublicVersionSelector::Current,
+    };
+    Ok(auth.resolve(s, &sel).await.map(|v| v.generation))
+}
+
+/// The head revision under `s` (a read-only transaction, rolled back).
+async fn head_revision(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+) -> Result<Option<u64>, String> {
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key(k)?,
+    };
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = t.get(&hk).await;
+    let rb = t.rollback().await;
+    let got = got.map_err(|e| format!("get: {:?}", e.code()))?;
+    rb.map_err(|e| format!("rollback: {:?}", e.code()))?;
+    Ok(got.map(|h| h.revision))
+}
+
+fn generation(tag: u8) -> Result<InternalGenerationId, String> {
+    ids(
+        InternalGenerationId::from_bytes(run_bytes(tag)?),
+        "generation",
+    )
+}
+
+fn same(
+    got: Result<[u8; 16], MdError>,
+    g: &InternalGenerationId,
+    step: &str,
+) -> Result<(), String> {
+    match got {
+        Ok(b) if &b == g.as_bytes() => Ok(()),
+        Ok(_) => Err(format!("{step}: resolved another generation")),
+        Err(e) => Err(format!("{step}: {:?}", e.code())),
+    }
+}
+
+/// The value bytes CP-019 would store for head `h` of `owner` under `owner`'s own `key` (stamped with `owner`, at
+/// revision `h.head_revision`). S6 plants them at another namespace's key.
+fn stamped(owner: &MetadataScope, key: &[u8], h: &ObjectHead) -> Result<Vec<u8>, String> {
+    let (t, n) = (
+        owner.tenant_id().ok_or("scope without tenant")?,
+        owner.namespace_id().ok_or("scope without namespace")?,
+    );
+    let header = ValueHeader {
+        domain: <ObjectHead as Record>::DOMAIN,
+        family: <ObjectHead as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <ObjectHead as Record>::SCHEMA_ID,
+        schema_version: <ObjectHead as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *t.as_bytes(),
+        owner_namespace: *n.as_bytes(),
+        record_revision: h.head_revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let mut body = Vec::new();
+    h.encode_body(&mut body)
+        .map_err(|e| format!("encode body: {:?}", e.code()))?;
+    let (kh, _) = validate_key(key).map_err(|e| format!("key: {e}"))?;
+    encode_value(&kh, &header, &body).map_err(|e| format!("encode value: {e}"))
+}
+
+/// One raw write outside the authority (`Some`: put, `None`: delete), as a misplaced or tampered record would arrive.
+async fn raw_write(raw: &TransactionClient, k: Vec<u8>, v: Option<Vec<u8>>) -> Result<(), String> {
+    let opts = TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts)
+        .await
+        .map_err(|e| format!("raw begin: {e}"))?;
+    let r = match v {
+        Some(v) => t.put(k, v).await,
+        None => t.delete(k).await,
+    };
+    if let Err(e) = r {
+        let _ = t.rollback().await;
+        return Err(format!("raw write: {e}"));
+    }
+    t.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("raw commit: {e}"))
+}
+
+/// A's `get` of the head at `bucket`/`k` (read-only, rolled back): the error code, or `None` when the read succeeded.
+async fn get_code(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+) -> Result<Option<ErrorCode>, String> {
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key(k)?,
+    };
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = t.get(&hk).await;
+    t.rollback()
+        .await
+        .map_err(|e| format!("rollback: {:?}", e.code()))?;
+    Ok(got.err().map(|e| e.code()))
+}
+
+/// Connects `TikvAuthority` and a second (raw) client to PD at `pd` over the meta-plane mTLS `tls` (INV-MD-01), on a
+/// runtime of its own, and runs S1-S6 within `limit`. A connect failure on a healthy harness is CP-019's own failure,
+/// never NO DATA; the caller applies the harness gate.
+pub(crate) fn connect_and_run(
+    pd: &str,
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    limit: Duration,
+) -> Vec<Outcome> {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return vec![("runtime", Err(format!("tokio runtime: {e}")))],
+    };
+    rt.block_on(async {
+        let connect = || {
+            let cfg =
+                nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
+            TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+        };
+        let all = async {
+            match (connect().await, connect().await) {
+                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw).await,
+                (Err(e), _) | (_, Err(e)) => {
+                    vec![("connect", Err(format!("TransactionClient: {e}")))]
+                }
+            }
+        };
+        tokio::time::timeout(limit, all).await.unwrap_or_else(|_| {
+            vec![(
+                "timeout",
+                Err(format!("scenarios exceeded {} s", limit.as_secs())),
+            )]
+        })
+    })
+}
+
+/// Runs S1-S6 in order and returns each result. `raw` is a second client on the same deployment, used only by S6 to
+/// plant a record outside the authority.
+pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Outcome> {
+    let mut out: Vec<Outcome> = Vec::new();
+    let setup = (|| {
+        Ok::<_, String>((
+            scope(1, 2)?,
+            scope(1, 3)?,
+            ids(BucketId::from_bytes(run_bytes(0xB0)?), "bucket")?,
+            run_bytes(0xC1)?,
+            generation(0x61)?,
+            generation(0x62)?,
+        ))
+    })();
+    let (a, b, bucket, c1, g1, g2) = match setup {
+        Ok(s) => s,
+        Err(e) => return vec![("setup", Err(e))],
+    };
+
+    // S1: publication, then resolve
+    let s1 = async {
+        step_ok(
+            publish(auth, &a, bucket, "s1", &g1, &c1, None).await,
+            "publish",
+        )?;
+        same(resolve(auth, &a, bucket, "s1").await?, &g1, "resolve")?;
+        match head_revision(auth, &a, bucket, "s1").await? {
+            Some(1) => Ok(()),
+            r => Err(format!("head revision {r:?}, want Some(1)")),
+        }
+    }
+    .await;
+    out.push(("s1_publication", s1));
+
+    // S2: a second commit carrying the same marker is a conflict; the first publication stays current
+    let s2 = async {
+        expect_code(
+            publish(auth, &a, bucket, "s1", &g2, &c1, None).await,
+            md::MD_CONFLICT,
+        )?;
+        same(resolve(auth, &a, bucket, "s1").await?, &g1, "resolve after")
+    }
+    .await;
+    out.push(("s2_duplicate_marker", s2));
+
+    // S3: namespace isolation, both halves
+    let s3 = async {
+        expect_code(
+            resolve(auth, &b, bucket, "s1").await?,
+            err::ERR_CONCEALED_NOT_FOUND,
+        )
+        .map_err(|e| format!("B resolve: {e}"))?;
+        match head_revision(auth, &b, bucket, "s1").await? {
+            None => {}
+            Some(r) => return Err(format!("B reads A's head at revision {r}")),
+        }
+        same(resolve(auth, &a, bucket, "s1").await?, &g1, "A resolve")
+    }
+    .await;
+    out.push(("s3_namespace_isolation", s3));
+
+    // S4: a stale revision is refused and changes nothing; the current one commits and advances by one
+    let s4 = async {
+        let r = head_revision(auth, &a, bucket, "s1")
+            .await?
+            .ok_or("no head")?;
+        let stale = r.checked_sub(1).filter(|x| *x > 0).unwrap_or(r + 7);
+        expect_code(
+            publish(
+                auth,
+                &a,
+                bucket,
+                "s1",
+                &g2,
+                &run_bytes(0xC4)?,
+                Some(Some(stale)),
+            )
+            .await,
+            md::MD_CONFLICT,
+        )
+        .map_err(|e| format!("stale: {e}"))?;
+        same(resolve(auth, &a, bucket, "s1").await?, &g1, "after stale")?;
+        step_ok(
+            publish(
+                auth,
+                &a,
+                bucket,
+                "s1",
+                &g2,
+                &run_bytes(0xC5)?,
+                Some(Some(r)),
+            )
+            .await,
+            "current",
+        )?;
+        same(resolve(auth, &a, bucket, "s1").await?, &g2, "after current")?;
+        match head_revision(auth, &a, bucket, "s1").await? {
+            Some(n) if n == r + 1 => Ok(()),
+            n => Err(format!("revision {n:?}, want {}", r + 1)),
+        }
+    }
+    .await;
+    out.push(("s4_stale_revision", s4));
+
+    // S5: commit(None) with buffered writes is refused before anything is written
+    let s5 = async {
+        let mut t = auth
+            .begin(&a, TxnOptions::publication(a.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let hk = ObjectHeadKey {
+            bucket,
+            key: key("s5")?,
+        };
+        if let Err(e) = t.put(&hk, &head(&g1, 1, 1, &c1)) {
+            let _ = t.rollback().await;
+            return Err(format!("put: {:?}", e.code()));
+        }
+        expect_code(t.commit(None).await, err::ERR_FEATURE_DISABLED)?;
+        match head_revision(auth, &a, bucket, "s5").await? {
+            None => Ok(()),
+            Some(r) => Err(format!("a refused commit wrote revision {r}")),
+        }
+    }
+    .await;
+    out.push(("s5_commit_none_refused", s5));
+
+    // S6: ownership on real TiKV. B's correctly stamped head, planted at A's key, is refused to A (DENY); with the
+    // plant removed, A's own publication at that key resolves (PRESERVE)
+    let s6 = async {
+        let at = |s: &MetadataScope| -> Result<Vec<u8>, String> {
+            ObjectHeadKey {
+                bucket,
+                key: key("s6")?,
+            }
+            .encode(s)
+            .map_err(|e| format!("key: {:?}", e.code()))
+        };
+        let (ka, kb) = (at(&a)?, at(&b)?);
+        let planted = stamped(&b, &kb, &head(&g1, 1, 1, &c1))?;
+        raw_write(raw, ka.clone(), Some(planted)).await?;
+        let deny = async {
+            match get_code(auth, &a, bucket, "s6").await? {
+                Some(c) if c == md::MD_OWNERSHIP_MISMATCH => {}
+                other => return Err(format!("A get of the planted record: {other:?}")),
+            }
+            expect_code(
+                resolve(auth, &a, bucket, "s6").await?,
+                md::MD_OWNERSHIP_MISMATCH,
+            )
+            .map_err(|e| format!("A resolve of the planted record: {e}"))
+        }
+        .await;
+        // the plant is removed whatever the DENY showed
+        raw_write(raw, ka, None).await?;
+        deny?;
+        step_ok(
+            publish(auth, &a, bucket, "s6", &g1, &run_bytes(0xC6)?, None).await,
+            "A publish after the plant is removed",
+        )?;
+        same(resolve(auth, &a, bucket, "s6").await?, &g1, "A resolve")
+    }
+    .await;
+    out.push(("s6_foreign_stamp_refused", s6));
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_applies_the_harness_gate() {
+        let ok: Vec<Outcome> = vec![("a", Ok(())), ("b", Ok(()))];
+        let bad: Vec<Outcome> = vec![("a", Ok(())), ("b", Err("x".into()))];
+        // PRESERVE: every scenario held on a healthy harness
+        assert_eq!(verdict(&ok, true).0, "pass");
+        // DENY: a failed scenario on a healthy harness is a failure, and names the scenario
+        let (v, why) = verdict(&bad, true);
+        assert_eq!((v, why.as_str()), ("fail", "b: x"));
+        // an unhealthy harness is NO DATA whatever the scenarios showed, and so is a run with no scenario
+        assert_eq!(verdict(&ok, false).0, "no-data");
+        assert_eq!(verdict(&bad, false).0, "no-data");
+        assert_eq!(verdict(&[], true).0, "no-data");
+    }
+
+    #[test]
+    fn run_ids_are_distinct_and_valid() {
+        let (a, b) = (run_bytes(1).unwrap(), run_bytes(2).unwrap());
+        assert_ne!(a, b);
+        assert!(BucketId::from_bytes(a).is_ok());
+        assert!(InternalGenerationId::from_bytes(b).is_ok());
+        assert!(scope(1, 2).is_ok());
+    }
+}
