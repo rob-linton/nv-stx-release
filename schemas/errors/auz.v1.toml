@@ -1,0 +1,393 @@
+x-nv-stx-seam = "SEAM-14"
+x-nv-stx-seam-version = "0.9"
+
+# SEAM-14 authn-authz codes, domain 0x0E (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Meanings: SEAM-14 §6. Kind and retry: the SEAM-14 0.9 §6 kind-and-retry table. It agrees with each SEAM-20 §3.6 AUZ
+# seed row and supersedes those seeds. Effect `none` for every code: none is raised after execution starts.
+# Ordinals follow that table's order. AUZ_RATE_LIMITED (overloaded, backoff, the SEAM-20 §3.21 approved `http = 429`
+# override) is not registered yet, because this generator accepts no http override. It takes the next free ordinal
+# once the generator supports the §3.21 approved list (SEAM-20 §3.6: "a code classified later takes the next free
+# ordinal"). Messages never name an account, tenant or credential (INV-AUZ-41); concealment of foreign-scope
+# identifiers is the renderers' job (SEAM-20 §3.9). Names, ordinals and kinds are append-only (INV-ERR-03).
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/auz.rs; never edit the generated file by hand.
+
+domain = 0x0E
+prefix = "AUZ"
+
+[[code]]
+name           = "AUZ_LOGIN_FAILED"
+ordinal        = 1
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.login_failed"
+message        = "Login failed."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (one code for a wrong credential, unknown account or unmapped identity; no existence oracle, INV-AUZ-41)"
+
+[[code]]
+name           = "AUZ_ASSURANCE_INSUFFICIENT"
+ordinal        = 2
+kind           = "unauthenticated"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "auz.assurance_insufficient"
+message        = "A stronger authentication step is required."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (step-up required)"
+
+[[code]]
+name           = "AUZ_PROVIDER_UNAVAILABLE"
+ordinal        = 3
+kind           = "provider_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.provider_unavailable"
+message        = "The authentication provider is unavailable; try again later."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (no same-name local fallback, INV-AUZ-05); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_TXN_EXPIRED"
+ordinal        = 4
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.txn_expired"
+message        = "The login transaction expired; start the login again."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.5"
+
+[[code]]
+name           = "AUZ_TXN_FENCED"
+ordinal        = 5
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.txn_fenced"
+message        = "The login transaction is no longer valid; start the login again."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (fenced by a provider change), §3.5"
+
+[[code]]
+name           = "AUZ_REPLAY"
+ordinal        = 6
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.replay"
+message        = "The login step was already used; start the login again."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.5"
+
+[[code]]
+name           = "AUZ_TOKEN_INVALID"
+ordinal        = 7
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.token_invalid"
+message        = "The token is not valid."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (MAC or audience wrong); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_TOKEN_EXPIRED"
+ordinal        = 8
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.token_expired"
+message        = "The token has expired; refresh it or log in again."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6"
+
+[[code]]
+name           = "AUZ_SESSION_REVOKED"
+ordinal        = 9
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.session_revoked"
+message        = "The session is no longer valid; log in again."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6; SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_TIME_UNTRUSTED"
+ordinal        = 10
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.time_untrusted"
+message        = "Trusted time is unavailable; try again later."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (OD-AUZ-05)"
+
+[[code]]
+name           = "AUZ_CREDENTIAL_UNKNOWN"
+ordinal        = 11
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.credential_unknown"
+message        = "The access key is not valid for this endpoint."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.8 binding check 1 (the same answer whether the key exists elsewhere or nowhere); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_CREDENTIAL_REVOKED"
+ordinal        = 12
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.credential_revoked"
+message        = "The access key is not active."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.8 binding check 3"
+
+[[code]]
+name           = "AUZ_NAMESPACE_MISMATCH"
+ordinal        = 13
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.namespace_mismatch"
+message        = "Access denied."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.8 binding check 2 (no foreign detail)"
+
+[[code]]
+name           = "AUZ_SERVICE_NOT_ASSIGNED"
+ordinal        = 14
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.service_not_assigned"
+message        = "Access denied."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.8 binding check 5 (INV-AUZ-19)"
+
+[[code]]
+name           = "AUZ_PRINCIPAL_INACTIVE"
+ordinal        = 15
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.principal_inactive"
+message        = "Access denied."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.8 binding check 4"
+
+[[code]]
+name           = "AUZ_DENIED"
+ordinal        = 16
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.denied"
+message        = "Access denied."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (404 when the caller cannot list the parent is SEAM-20 §3.9 concealment); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_NOT_FOUND"
+ordinal        = 17
+kind           = "not_found"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.not_found"
+message        = "Not found."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (nested ID does not resolve under the authorized parent chain, INV-AUZ-15)"
+
+[[code]]
+name           = "AUZ_ESCALATION_REJECTED"
+ordinal        = 18
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.escalation_rejected"
+message        = "The grant would exceed the granter's own authority."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (INV-AUZ-17, -59; audited); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_POLICY_CHANGED"
+ordinal        = 19
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "auz.policy_changed"
+message        = "Authorization changed while the request was in progress; retry it."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (guard set changed between decision and use or commit: a new decision, INV-AUZ-28)"
+
+[[code]]
+name           = "AUZ_STALE_GENERATION"
+ordinal        = 20
+kind           = "stale_generation"
+retry          = "reselect"
+retry_allowed  = ["reselect"]
+effect         = "none"
+message_id     = "auz.stale_generation"
+message        = "The serving instance is stale; retry the request."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.15 steps 3b and 6 (reselect for a stale holder)"
+
+[[code]]
+name           = "AUZ_CAPABILITY_INVALID"
+ordinal        = 21
+kind           = "permission_denied"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "auz.capability_invalid"
+message        = "The internal capability was refused."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.15 steps 1-2, 3a, 4, 5, 7 (the issuing kernel re-issues once, SEAM-08 §3.8); SEAM-20 §3.6 seed"
+
+[[code]]
+name           = "AUZ_EVALUATOR_UNAVAILABLE"
+ordinal        = 22
+kind           = "provider_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.evaluator_unavailable"
+message        = "Authorization is unavailable; try again later."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (CP-018 missing or failed: never allow-all, INV-AUZ-48)"
+
+[[code]]
+name           = "AUZ_DEPENDENCY_UNAVAILABLE"
+ordinal        = 23
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.dependency_unavailable"
+message        = "An authorization dependency is unavailable; try again later."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (CP-019 or CP-023 missing or failed; metadata quorum loss stays MD_QUORUM_UNAVAILABLE, OD-ERR-18)"
+
+[[code]]
+name           = "AUZ_FEATURE_NOT_INSTALLED"
+ordinal        = 24
+kind           = "feature_not_installed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "auz.feature_not_installed"
+message        = "This identity feature is not installed."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6 (product identity features without CP-023)"
+
+[[code]]
+name           = "AUZ_DESCRIPTOR_UNSUPPORTED"
+ordinal        = 25
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.descriptor_unsupported"
+message        = "The security descriptor uses an unsupported form."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.14 (unsupported forms rejected losslessly, INV-AUZ-25)"
+
+[[code]]
+name           = "AUZ_DESCRIPTOR_REFRESH"
+ordinal        = 26
+kind           = "state_conflict"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.descriptor_refresh"
+message        = "The security descriptor is being refreshed; retry shortly."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.14 (descriptor generation catching up, INV-AUZ-27)"
+
+[[code]]
+name           = "AUZ_SECRET_ALREADY_DELIVERED"
+ordinal        = 27
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.secret_already_delivered"
+message        = "The secret was already returned by the original request; revoke and create a new credential if it was lost."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.7 (OD-AUZ-24; INV-AUZ-42)"
+
+[[code]]
+name           = "AUZ_BOOTSTRAP_CLOSED"
+ordinal        = 28
+kind           = "not_found"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.bootstrap_closed"
+message        = "Not found."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.19 (a second consume reveals nothing about claim state, SEAM-17 §3.10.3)"
+
+[[code]]
+name           = "AUZ_SID_IN_USE"
+ordinal        = 29
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "auz.sid_in_use"
+message        = "This SID is already mapped to a different subject in this namespace."
+status         = "active"
+since          = "0.9"
+source         = "SEAM-14 §6, §3.14"

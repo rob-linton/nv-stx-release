@@ -114,7 +114,7 @@ skill   = ".claude/skills/nv-stx-seam-service-identity/SKILL.md"
 id      = "SEAM-14"
 slug    = "authn-authz"
 code    = "AUZ"
-version = "0.8"
+version = "0.9"
 doc     = "PLANS/architecture/seams/SEAM-14-authn-authz.md"
 skill   = ".claude/skills/nv-stx-seam-authn-authz/SKILL.md"
 

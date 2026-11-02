@@ -21,6 +21,9 @@ pub mod md;
 pub mod pf;
 
 #[rustfmt::skip]
+pub mod auz;
+
+#[rustfmt::skip]
 pub mod ext;
 
 #[rustfmt::skip]
@@ -31,6 +34,7 @@ pub(crate) static DOMAINS: &[&[CodeEntry]] = &[
     &dm::ENTRIES,
     &md::ENTRIES,
     &pf::ENTRIES,
+    &auz::ENTRIES,
     &ext::ENTRIES,
     &dep::ENTRIES,
     &err::ENTRIES,

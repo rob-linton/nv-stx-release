@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-14 / authn-authz / AUZ |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-authn-authz/SKILL.md` |
@@ -1849,6 +1849,51 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_BOOTSTRAP_CLOSED` | Activation claim already consumed or first-administrator bootstrap closed | no | n/a | 404 `not_found` (SEAM-17 §3.10.3: a second consume reveals nothing about claim state) |
 | `AUZ_SID_IN_USE` | An identity-mapping write names a SID that this namespace maps, or once mapped, to a different subject (§3.14) | no | n/a | 409 `already_exists` |
 
+[PROPOSED] (0.9) Kind and retry class per code. With these, the codes become registrable in
+`schemas/errors/auz.v1.toml`, domain `0x0E` (SEAM-20 §3.4, §3.6: an owner table must give both). Each kind is a
+SEAM-20 §3.3 public code whose §3.21 management status equals the "Management rendering" column above. Each retry
+is a SEAM-20 §3.10 `RetryClass` that stands for the free-text "Retry" column. The rows that SEAM-20 §3.6 seeds
+(`AUZ_DENIED`, `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_TOKEN_INVALID`, `AUZ_SESSION_REVOKED`, `AUZ_PROVIDER_UNAVAILABLE`,
+`AUZ_ESCALATION_REJECTED`, `AUZ_CAPABILITY_INVALID`, `AUZ_RATE_LIMITED`) give the seed's kind and retry, so this
+table supersedes those seeds. Effect is `none` for every code (the kind default; none of these is raised after
+execution starts). The fragment registers the codes in this table's order. `AUZ_RATE_LIMITED` needs the SEAM-20
+§3.21 approved `http = 429` override, which the registry generator cannot express yet. It is registered when the
+generator gains that support, and takes the next free ordinal (SEAM-20 §3.6: "a code classified later takes the
+next free ordinal").
+
+| Code | Kind | Retry |
+|---|---|---|
+| `AUZ_LOGIN_FAILED` | `unauthenticated` | `no` |
+| `AUZ_ASSURANCE_INSUFFICIENT` | `unauthenticated` | `after_change` |
+| `AUZ_PROVIDER_UNAVAILABLE` | `provider_unavailable` | `backoff` |
+| `AUZ_TXN_EXPIRED` | `unauthenticated` | `no` |
+| `AUZ_TXN_FENCED` | `unauthenticated` | `no` |
+| `AUZ_REPLAY` | `unauthenticated` | `no` |
+| `AUZ_RATE_LIMITED` | `overloaded` (`http = 429`, SEAM-20 §3.21) | `backoff` |
+| `AUZ_TOKEN_INVALID` | `unauthenticated` | `no` |
+| `AUZ_TOKEN_EXPIRED` | `unauthenticated` | `no` |
+| `AUZ_SESSION_REVOKED` | `unauthenticated` | `no` |
+| `AUZ_TIME_UNTRUSTED` | `freshness_unavailable` | `backoff` |
+| `AUZ_CREDENTIAL_UNKNOWN` | `unauthenticated` | `no` |
+| `AUZ_CREDENTIAL_REVOKED` | `unauthenticated` | `no` |
+| `AUZ_NAMESPACE_MISMATCH` | `permission_denied` | `no` |
+| `AUZ_SERVICE_NOT_ASSIGNED` | `permission_denied` | `no` |
+| `AUZ_PRINCIPAL_INACTIVE` | `permission_denied` | `no` |
+| `AUZ_DENIED` | `permission_denied` | `no` |
+| `AUZ_NOT_FOUND` | `not_found` | `no` |
+| `AUZ_ESCALATION_REJECTED` | `permission_denied` | `no` |
+| `AUZ_POLICY_CHANGED` | `stale_generation` | `refresh` |
+| `AUZ_STALE_GENERATION` | `stale_generation` | `reselect` |
+| `AUZ_CAPABILITY_INVALID` | `permission_denied` | `refresh` |
+| `AUZ_EVALUATOR_UNAVAILABLE` | `provider_unavailable` | `backoff` |
+| `AUZ_DEPENDENCY_UNAVAILABLE` | `dependency_unavailable` | `backoff` |
+| `AUZ_FEATURE_NOT_INSTALLED` | `feature_not_installed` | `after_change` |
+| `AUZ_DESCRIPTOR_UNSUPPORTED` | `validation_failed` | `no` |
+| `AUZ_DESCRIPTOR_REFRESH` | `state_conflict` | `backoff` |
+| `AUZ_SECRET_ALREADY_DELIVERED` | `already_exists` | `no` |
+| `AUZ_BOOTSTRAP_CLOSED` | `not_found` | `no` |
+| `AUZ_SID_IN_USE` | `already_exists` | `no` |
+
 | Condition | Behaviour | Tag |
 |---|---|---|
 | CP-018 absent or failed | Data requests needing authorization fail 503; never allow-all; cluster management fails `provider_unavailable`; node scope unaffected | [ARCH] (CPD §5 L194; ADMIN §1.1 L42; MVP §12 L969) |
@@ -2295,3 +2340,4 @@ follow the same append-only rule.
 | 0.6 | 2 November 2026 | Guarding absence (lane nv-stx, WP-M0-07; the XO's order; owed to nv-stx5 since the #261 ruling; shape agreed with nv-stx5 as SEAM-03 owner on 2 November 2026). SEAM-03 0.7 §3.16 answers `GuardRead::Absent` and left "how a decision binds an absent guard" to this seam. **Added: OD-AUZ-28** (open, M0 with SEAM-03), recommended default (b): no guard is ever bound absent. Non-folder kinds exist by construction, mirrors are created at the current administrative generation through a two-step fenced against pending propagation, and an absent non-folder key is a failed read. A folder create or delete bumps the nearest explicit ancestor's `guard_generation`, or `BucketPolicy`. §3.12 gains a pointer paragraph. My first recommendation, (a) an explicit `Absent` pair, is not the default: it is unbounded in key depth and would change SEAM-02 §3.13b's bytes and the capability digest. No INV, CT, type, encoding or code changes; `SEAM_VERSION` is 0.6 |
 | 0.7 | 2 November 2026 | WP-M0-19 S1 (lane nv-stx; co-deciders SEAM-22 owner nv-stx7 and SEAM-17 owner nv-stx). **OD-AUZ-27 closed in draft at (a)**, with SEAM-22 OD-KMS-15. Every part it names is already contract text: §3.20.1 `KmsAdminAssertion`, `system.kms-admin`/`node.kms-officer`, SEAM-13 §3.19.1 `authz-assertion` (INV-ID-49), and SEAM-17's `KmsAdmin` relay. The row records that the KMS signer check ships in code only with CT-ID-52 proving both halves (WP-M0-19 task 4). No other row, INV, CT, type or code changes; `SEAM_VERSION` is 0.7 |
 | 0.8 | 2 November 2026 | WP-D0-17 slice 1 (lane nv-stx7, owner; D36; HELD with SEAM-01 0.19 for nv-stx's review). §3.8 [PROPOSED] makes two additions. First, the `derive` refusal order: the caller check first (INV-AUZ-19, binding check 5), date and region bounds, trusted time (OD-AUZ-05, before the lookup, so an outage gives the same answer for every key), then a scoped lookup in which a malformed access key ID is the unknown-key answer, then state, scope window and secret open, with their §6 codes. Second, the `sealed_secret` AEAD: AES-256-GCM under the `s3-credential-seal` member `key_id` names, and a 72-byte AAD that binds the label, tenant, namespace, credential and key ID. That AAD is a new persisted byte form. The slice uses dev-only test credentials, with no production-custody claim (D36 M3); production ring delivery is deferred. §10 adds CT-AUZ-61 (unit). Code: `nv_stx_auth::s3cred` (with `seal`), `nv_stx_auth::error::AuthError` (§3.1 `src/error.rs`), `tests/ct_auz_61_credential_authority_derive.rs` and `examples/auth-cost.rs` (the D36 per-request cost). `SEAM_VERSION` is 0.8. No [ARCH] statement, INV or OD changes |
+| 0.9 | 2 November 2026 | AUZ codes become registrable (lane nv-stx7, owner; D36, prerequisite of the WP-D0-16 `SigningKeyProvider` sub-slice; HELD for the XO's GO and nv-stx's SEAM-20 cross-check). §6 gains a [PROPOSED] kind-and-retry table. It gives every `AUZ_*` code a SEAM-20 §3.3 kind whose §3.21 management status equals the existing "Management rendering" column, and a §3.10 `RetryClass`. It agrees with each SEAM-20 §3.6 seed row, so it supersedes those seeds. SEAM-20 §3.6 makes owner codes unregistrable without both. New `schemas/errors/auz.v1.toml` (domain `0x0E`) registers 29 codes in table order. `AUZ_RATE_LIMITED` waits for the generator to express SEAM-20 §3.21's approved `http = 429` override, then takes the next free ordinal. No code meaning, rendering, INV, CT or OD changes. `SEAM_VERSION` is 0.9 |
