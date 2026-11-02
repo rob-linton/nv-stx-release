@@ -329,18 +329,24 @@ fn goaway_both_directions() {
     }
     .encode_to_vec();
     let mut t = ready(8, 4);
-    t.open_stream().unwrap();
+    for _ in 0..3 {
+        t.open_stream().unwrap();
+    }
     let lower = proto::GoAway {
         last_accepted_stream: 0,
         reason: 1,
         drain_budget_ms: 10_000,
     }
     .encode_to_vec();
-    assert_eq!(frame(&mut t, FrameType::GoAway, 0, 0, &g, 10), vec![]);
+    assert_eq!(
+        frame(&mut t, FrameType::GoAway, 0, 0, &g, 10),
+        vec![Action::Unprocessed(vec![4, 6])]
+    );
     assert_eq!(
         frame(&mut t, FrameType::GoAway, 0, 0, &lower, 11),
         vec![Action::Unprocessed(vec![2])]
     );
+    // Stream 6 is one we opened, so only the never-raise rule refuses this mark.
     assert!(closed_with(
         &frame(&mut t, FrameType::GoAway, 0, 0, &raise, 12),
         RpcStatus::ProtocolViolation

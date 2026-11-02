@@ -423,7 +423,8 @@ impl Session {
     }
 
     /// Moves to Ready after the service has verified the peer's HELLO (or HELLO_ACK) and negotiated (SEAM-13/14 checks,
-    /// then [`crate::hello::negotiate_hello`]). The only path to Ready.
+    /// then [`crate::hello::negotiate_hello`]). The only path to Ready. The caller calls it before it feeds the next
+    /// frame: any frame other than SESSION_ERROR that arrives before Ready is a `PROTOCOL_VIOLATION`.
     pub fn hello_verified(
         &mut self,
         negotiated: Negotiated,
