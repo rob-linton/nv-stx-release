@@ -15,8 +15,9 @@
 //! Clock: every instant given to the batcher comes from `tokio::time::Instant`, so the linger works under a paused
 //! test clock and the batcher compares instants from one source only.
 //!
-//! Meter: `bytes` counts acknowledged durable bytes only (a failed flush adds busy time, no bytes), and one op is one
-//! flush, not one record.
+//! Meter: `bytes` counts acknowledged durable logical bytes only (a failed flush adds busy time, no bytes). One op is
+//! one flush, not one record, and `ops` counts failed flushes too (a conservative flush rate: it never hides a flush
+//! that cost time).
 
 use std::future::Future;
 use std::sync::Arc;
