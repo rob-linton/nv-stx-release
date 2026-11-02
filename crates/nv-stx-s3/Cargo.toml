@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-07 §3.6.4: the call-contract types are built from nv-stx-types and nv-stx-errors only (plus zeroize for kSigning)
+nv-stx-types  = { workspace = true }
+nv-stx-errors = { workspace = true }
+zeroize       = { workspace = true }
+
 [lints]
 workspace = true
 
