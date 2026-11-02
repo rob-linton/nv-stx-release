@@ -84,12 +84,22 @@ fn outbox(
         "stage_c_gb_per_s": 6.0, "minio": {"release": "fixture", "parity": 0},
         "build_profile": "release", "instance_restarted": false,
         "stage_a": {"write_gb_per_s": 9.0, "read_gb_per_s": 9.2},
-        "tiers": [{"tier": 1, "L_before_gbit": 36.94, "L_after_gbit": 36.94}], "configs": configs});
+        "tiers": [{"tier": 1, "L_before_gbit": 36.94, "L_after_gbit": 36.94}],
+        "drift_probes": [{"tier": 1, "minio_gb_per_s": 5.0, "nvstx_gb_per_s": 5.0}], "configs": configs});
     session_edit(&mut s);
     std::fs::write(d.join("session.json"), s.to_string()).unwrap();
     let bgt: String = bg.iter().map(|b| format!("{b}\n")).collect();
     std::fs::write(d.join("windows-bg.jsonl"), bgt).unwrap();
-    std::fs::write(d.join("oracle.json"), "[]").unwrap();
+    // the warp oracle agrees with the driver: its figure is each config's median window (robust to an outlier)
+    let oracle: Vec<Value> = cfgs
+        .iter()
+        .map(|c| {
+            let mut w = c.windows.clone();
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            json!({"arm": c.arm, "mix": c.mix, "warp_gb_per_s": w[w.len() / 2]})
+        })
+        .collect();
+    std::fs::write(d.join("oracle.json"), Value::Array(oracle).to_string()).unwrap();
     root
 }
 
@@ -513,4 +523,156 @@ fn addendum_3_ex_d0_16_rules() {
         );
         done(ob);
     }
+}
+
+/// A3.11: a read-back product failure is a defect even on a row that is also NoData, and the NoData reason stays
+/// visible beside it.
+#[test]
+fn a_product_failure_is_a_defect_even_when_nodata() {
+    let mut c = base(flat(4.5, 0.01), flat(4.3, 0.01));
+    c[0].product_failure = true;
+    let ob = outbox("pf-nodata", &c, |s| s["L_post_gbit"] = json!(34.0), &[]);
+    let (_, a, _) = analyse(&ob);
+    let r = conf(&a, "nvstx", "put");
+    assert_eq!(r["verdict"], "defect");
+    assert!(
+        r["also"][0].as_str().unwrap().contains("L(pre)"),
+        "{}",
+        r["also"]
+    );
+    done(ob);
+}
+
+/// A3.12 (fail closed) and A3.7. DENY: no warp figure makes that arm NoData; no tier-L record, no drift probe, or
+/// probes more than 5 % apart make the D37 comparison NoData. PRESERVE: the base fixture has all of them and scores.
+#[test]
+fn missing_records_and_drift_fail_closed() {
+    type SessionEdit = fn(&mut Value);
+    let cases: [(&str, SessionEdit); 4] = [
+        ("no-oracle", |s| s["configs"][0]["arm"] = json!("nvstx")),
+        ("no-tier", |s| s["tiers"] = json!([])),
+        ("no-probe", |s| s["drift_probes"] = json!([])),
+        ("probe-drift", |s| {
+            s["drift_probes"][0]["nvstx_gb_per_s"] = json!(4.6)
+        }),
+    ];
+    for (name, edit) in cases {
+        let ob = outbox(name, &base(flat(4.5, 0.01), flat(4.3, 0.01)), edit, &[]);
+        if name == "no-oracle" {
+            std::fs::write(ob.join("t1-37-x86_64/oracle.json"), "[]").unwrap();
+        }
+        let (_, a, _) = analyse(&ob);
+        let put = a["results"][0]["d37"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["mix"] == "put")
+            .unwrap()
+            .clone();
+        assert!(
+            put["verdict"].as_str().unwrap().starts_with("NoData"),
+            "{name}: {put}"
+        );
+        if name == "no-oracle" {
+            assert!(
+                conf(&a, "nvstx", "put")["nodata"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("oracle")
+            );
+        }
+        done(ob);
+    }
+}
+
+/// A3.13: A/A pairs are taken by original window index, so an exclusion drops its pair and never re-pairs the rest.
+/// The windows are equal within each original pair: pairing by index passes (4 pairs, all differences 0); the old
+/// shifted pairing after dropping window 3 would pair across levels and fail.
+#[test]
+fn a_a_pairs_by_original_index_after_an_exclusion() {
+    let w = vec![4.4, 4.4, 4.5, 4.5, 4.3, 4.3, 4.45, 4.45, 4.35, 4.35, 4.4];
+    let bg = [
+        json!({"arm": "nvstx", "file": "nvstx--put-64m-c32.jsonl", "index": 3, "steal_pct": 2.0,
+                     "other_cpu": 0.0, "nic_err_delta": 0}),
+    ];
+    let ob = outbox("aa-index", &base(w, flat(4.3, 0.01)), |_| {}, &bg);
+    let (_, a, _) = analyse(&ob);
+    let aa = &a["results"][0]["aa"]["nvstx-put"];
+    assert_eq!(
+        (aa["pass"].as_bool(), aa["pairs"].as_u64()),
+        (Some(true), Some(4)),
+        "{aa}"
+    );
+    done(ob);
+}
+
+/// A3.8: a configuration whose lag-1 autocorrelation exceeds 0.3 is scored on block means of 2 windows.
+#[test]
+fn autocorrelated_windows_use_block_means() {
+    let ramp: Vec<f64> = (0..10)
+        .map(|i| 4.40 * (0.97 + 0.06 * f64::from(i) / 9.0))
+        .collect();
+    let ob = outbox("blocked", &base(ramp, flat(4.40, 0.01)), |_| {}, &[]);
+    let (_, a, _) = analyse(&ob);
+    let c = conf(&a, "nvstx", "put");
+    assert!(
+        c["lag1"].as_f64().unwrap() > 0.3 && c["blocked"] == true && c["n"] == 5,
+        "{c}"
+    );
+    assert_eq!(conf(&a, "minio", "put")["blocked"], false);
+    let put = a["results"][0]["d37"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mix"] == "put")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        put["blocked"], true,
+        "either arm blocked blocks both (A3.8)"
+    );
+    done(ob);
+}
+
+/// A3.2 under the XO decision: with MinIO above EC:0, EX-D0-16's MinIO half is judged on a matched-protection nv-stx
+/// row; without one it is NoData. A3.9: the uncached GET row is recorded with no CI.
+#[test]
+fn matched_protection_and_the_uncached_get_row() {
+    let matched = |s: &mut Value| {
+        s["minio"]["parity"] = json!(2);
+        s["configs"].as_array_mut().unwrap().push(
+            json!({"arm": "nvstx", "mix": "put", "size": MIB64,
+            "concurrency": 32, "tier": 1, "file": "nvstx--put-64m-c32.jsonl", "rerun_file": null,
+            "protection": "matched"}),
+        );
+        s["uncached_get"] = json!({"nvstx": 3.9, "minio": 3.8});
+    };
+    let ob = outbox(
+        "matched",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        matched,
+        &[],
+    );
+    let (_, a, md) = analyse(&ob);
+    assert_eq!(
+        a["results"][0]["ex_d0_16_minio_condition"], "met",
+        "judged on the matched-protection row"
+    );
+    assert!(md_row(&md, "uncached").contains("not demonstrated (one uncached pass"));
+    assert!(md_row(&md, "S3 64 MiB PUT").contains("MinIO EC:2"));
+    done(ob);
+    let ob = outbox(
+        "unmatched",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |s| s["minio"]["parity"] = json!(2),
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        a["results"][0]["ex_d0_16_minio_condition"]
+            .as_str()
+            .unwrap()
+            .starts_with("NoData")
+    );
+    done(ob);
 }
