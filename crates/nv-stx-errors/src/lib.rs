@@ -27,12 +27,12 @@ pub use deadline::{
 pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
 pub use generated::kinds::{ErrorFamily, ErrorKind};
-pub use generated::{auz, dep, dm, err, ext, id, md, pf, s3};
+pub use generated::{auz, dep, dm, err, ext, id, md, mgt, pf, s3};
 pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-20-errors-retries.md`).
-pub const SEAM_VERSION: &str = "0.12";
+pub const SEAM_VERSION: &str = "0.13";
 
 #[cfg(test)]
 mod tests {

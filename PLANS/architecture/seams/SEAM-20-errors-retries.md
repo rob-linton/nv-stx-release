@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.12 (draft for M0 freeze) |
+| Version | 0.13 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 2 November 2026 |
+| Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component raises, carries, maps or renders errors under this seam. **`nv-stx-lb`** (deadline origin for S3 requests, worker reselection, the single alternate candidate, S3 error rendering through CP-021, `Retry-After`, ambiguous-write reconciliation); **`nv-stx-storage`** (kernel, object I/O, metadata broker, persistence and native adapters raise most data-path codes; reconciliation and abandonment; FFI status translation); **`nv-stx-kms`** (key, lease and policy failures, fail-closed outage behaviour, no profile weakening on retry); **`nv-stx-agent` with its built-in management host** (management problem documents, `feature_not_installed` / `provider_unavailable` / `dependency_unavailable`, idempotency records in the host journal, `202` operations, persistence-failure rejection, reconnect reconciliation); **`nv-stx-console`** (headless console and PDK console backend: channel request identity, idempotent resume by digest and operation ID, rollout partial states, `NOT_AVAILABLE`; [PROPOSED] decision, named by product owner 31 Oct 2026); **`nv-stx-verifier`** (device verifier and service-admission workers: admission and evidence errors, no self-approval, expiry never extended by timeout; [PROPOSED] decision, named by product owner 31 Oct 2026); the **extension host** (`nv-stx-extension`) and **isolated plugin workers** (hook outcomes, plugin-declared errors, job retry/dead-letter/indeterminate, idempotent outputs); **trusted providers** CP-013/014/015/018/019/021/023 and others (map their internal errors into registered codes; CP-021 renders S3 XML errors, CP-019 classifies TiKV/PD client errors, CP-015 maps native status); the **native adapter pool** (`native/nvidia-shim` status codes); **`nv-stxctl`** (problem rendering, exit codes, automatic idempotency keys, never reports a missing response as success); **`nv-stx-plugin`** and the **PDK MCP adapter** (stable SDK errors, run-outcome classes, prerequisite failures, `NOT_AVAILABLE`) |
 | Owning crates | `crates/nv-stx-errors/` (L0, no internal dependencies; SEAM-01 §3.2) |
@@ -664,6 +664,37 @@ owner's table matches (0.12: the ID seeds, now SEAM-13 §6.1 and `id.v1.toml`):
 | `BIL_PROVIDER_UNAVAILABLE` | `provider_unavailable` | `backoff` | CP-023 installed but failed (CPD §4 L163) |
 | `NVP_OWNERSHIP_CONFLICT` | `state_conflict` | `no` | Reject conflicting ownership (ADMIN §9.7 L366) |
 | `NVP_VENDOR_OUTCOME_UNCERTAIN` | `outcome_unknown` | `reconcile` | Never repeat flash/reset (ADMIN §9.7 L366; NVI §2 NVI-16 L119) |
+
+**MGT registration** [PROPOSED] (0.13):
+- **Fragment:** `schemas/errors/mgt.v1.toml`, domain `0x11`, header SEAM-17.
+- **What it registers:** SEAM-17 §3.8's `MGT_*` table gives a §3.3 kind and a `RetryClass` name for every live
+  row, so the fragment registers all 17 live codes: ordinals 1-5 and 7-18, in the owner's table order.
+- **Ordinal 6:** `MGT_SESSION_EXPIRED`, retired before first use because it duplicated SEAM-14's
+  `AUZ_TOKEN_EXPIRED`. It is a `[[reserved]]` ordinal, never raised and never reused.
+- **Classification:** the eight MGT rows above agree with the owner's table. The other nine are accepted as SEAM-17
+  proposes them:
+
+  | Code | Kind | Retry |
+  |---|---|---|
+  | `MGT_FIELD_NOT_INTEGER` | `validation_failed` | `no` |
+  | `MGT_INVALID_CURSOR` | `invalid_argument` | `no` |
+  | `MGT_AUTHORITY_MISMATCH` | `misdirected` | `no` |
+  | `MGT_LOCAL_ONLY_OPERATION` | `permission_denied` | `no` |
+  | `MGT_DEV_MODE_REQUIRED` | `state_conflict` | `no` |
+  | `MGT_UPLOAD_RANGE_CONFLICT` | `state_conflict` | `no` |
+  | `MGT_UPLOAD_EXPIRED` | `state_conflict` | `no` |
+  | `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` | `unsupported_feature` | `no` |
+  | `MGT_OPERATION_NOT_APPROVABLE` | `state_conflict` | `no` |
+
+  - `MGT_OPERATION_NOT_APPROVABLE` is approved here.
+  - `MGT_AUTHORITY_MISMATCH` keeps the owner's `no` over the `misdirected` default `client_restart`: the token's
+    audience is wrong, so a retry to the same endpoint cannot succeed.
+- **Effect:** `none` for all 17. Each one refuses before a side effect; `MGT_LOCAL_PERSIST_FAILED` acknowledges
+  nothing.
+- **HTTP:** each code renders its kind's §3.21 status, which equals every SEAM-17 HTTP cell, so no per-code
+  override is added.
+- **Params:** none yet. SEAM-17's `params.reasons[]`, `params.node_id` and `params.profile` wait for
+  `detail-keys.v1.toml`.
 
 ### 3.7 `NvStxError`: the error value
 
@@ -2257,3 +2288,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.9 | 2 November 2026 | Lane nv-stx as owner, with SEAM-15 0.11 (WP-M0-19 S2b; SEAM-15 OD-KEY-20 closed in draft at (a)). §3.6 KEY table: classifies the twelve codes SEAM-15 §6 proposed (its † rows): `KEY_POLICY_DENIED` (`permission_denied`, `no`; not concealed), `KEY_NAMESPACE_INACTIVE` (`fenced`, `no`), `KEY_OVERLOADED` and `KEY_RATE_LIMITED` (`overloaded`, `backoff`), `KEY_PROFILE_UNSUPPORTED` and `KEY_VERSION_UNSUPPORTED` (`unsupported_feature`, `no`), `KEY_ENVELOPE_INVALID` (`integrity_failure`, `reselect`), `KEY_POLICY_STALE` and `KEY_STALE_AUTHORITY` (`stale_generation`, `refresh`), `KEY_REPLAY_REJECTED` (`idempotency_conflict`, `no`), `KEY_PROTOCOL_VIOLATION` (`protocol_violation`, `no`) and `KEY_DEADLINE_EXCEEDED` (`deadline_exceeded`, `backoff`). Each takes the owner's kind and retry unchanged, under the §3.6 owner-proposal rule; effect `none`. `KEY_PROFILE_UNSUPPORTED` was already raised by `nv-stx-kms-proto` (`registry.rs`). §11 SEAM-15 row updated. The KEY fragment `schemas/errors/key.v1.toml` is not created here: SEAM-15 registers it and assigns ordinals append-only, and then golden fixtures and generated code follow, as for `ext.v1.toml`. No existing kind, code, ordinal, exit number, INV, CT or OD changed |
 | 0.10 | 2 November 2026 | Problem titles per kind (lane nv-stx3, from the WP-D0-06 slice 2 gap report on #362; owner ruling, lane nv-stx, 2 November 2026). §3.21 said `title` is "Fixed per kind" but listed no titles. **Changes:** (1) the new "Problem title per kind" table after the §3.21 status table, one row per kind, because the status table groups several kinds per row and so cannot hold them; (2) one rule with no exceptions: the title is the kind `code` in sentence case (ASCII, ≤ 120 characters, no ID, name or scope datum, fixed per kind; a concealed rejection takes the title of the kind it renders as); (3) `kinds.v1.toml` gains a required `title` key, `cargo xtask codegen` refuses a title that breaks the rule and generates `ErrorKind::title()`, and CT-ERR-05 compares the code with the table; (4) the §3.21 example title is aligned from "Request validation failed" to "Validation failed". Titles are append-only with their kinds, and changing one is a §5 change. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.10. No kind, code, ordinal, exit number, status, INV, CT or OD changed |
 | 0.12 | 3 November 2026 | SEAM-13's error fragment `schemas/errors/id.v1.toml` (domain `0x0D`, header SEAM-13 0.17 after #454), drafted by lane nv-stx7 (SEAM-13 owner) on the XO's order because the WP-D0-03 DEV-0 runner refuses a negative assertion whose expected code is not registered (Milestone A). SEAM-13 §6.1 now gives a §3.3 kind and a `RetryClass` name for every live row, so the fragment registers its 29 Active codes, ordinals 1-29 in table order with combined rows split in written order, effect `none` (every §6.1 refusal precedes a grant), messages naming no node, key, certificate or tenant. The two codes SEAM-13 retired before first use are never registered. §3.6: SEAM-13 leaves the "no kind" list, and the five ID seed rows are removed because the owner's table matches each (§3.6's own rule). Golden fixture `schemas/errors/fixtures/id/codes.v1.json`, hand-written from SEAM-13 §6.1 (CT-ERR-02), generated `generated/id.rs`; `ct_err_02_id_codes_resolve` (named codes resolve, retired and invented names do not); `nv-stx-identity` gains a test-only dev-dependency on `nv-stx-errors` so that every `IdCode` it raises is checked against the registry. 0.11 is reserved for nv-stx8's `ErrorStatus` wire form. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.12. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
+| 0.13 | 3 November 2026 | SEAM-17's error fragment `schemas/errors/mgt.v1.toml` (domain `0x11`, header SEAM-17 0.12). Drafted by lane nv-stx4 on the XO's order, because nv-stx2's WP-D0-03 DEV-0 runner refuses a negative whose expected `detail_code` is not registered (Milestone A). HELD for nv-stx, the SEAM-17 and SEAM-20 owner. Numbered after #462's 0.11 and #460's 0.12, and renumbered at merge in merge order. **What it registers:** a §3.6 "MGT registration" paragraph records that SEAM-17 §3.8 gives a kind and a `RetryClass` for every live row, so the fragment registers 17 codes (ordinals 1-5 and 7-18). Ordinal 6 (`MGT_SESSION_EXPIRED`, retired before first use) is `[[reserved]]`. **Classification:** the nine codes §3.6 did not list are accepted as SEAM-17 proposes them, which approves `MGT_OPERATION_NOT_APPROVABLE`; `MGT_AUTHORITY_MISMATCH` keeps the owner's `no` over the `misdirected` default. Effect is `none` and HTTP is the kind default for all 17, so there is no override. **Moving together:** `schemas/errors/fixtures/mgt/codes.v1.json` (hand-copied golden, CT-ERR-02); `generated/mgt.rs` (codegen) wired into `DOMAINS`; a document oracle test that reads SEAM-17 §3.8's table; `nv-stx-errors` `SEAM_VERSION` and the SEAM-20 schema headers at 0.13; both skills. No kind, existing code, ordinal, exit number, INV, CT or OD changed |

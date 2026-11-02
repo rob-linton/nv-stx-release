@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-20"
-x-nv-stx-seam-version = "0.12"
+x-nv-stx-seam-version = "0.13"
 
 # SEAM-20 §3.3: the closed ErrorKind vocabulary, machine form of the §3.3 table [PROPOSED].
 # `value` is the wire number (u16; 0 invalid on every wire), `code` the stable public management `code` (§3.21),

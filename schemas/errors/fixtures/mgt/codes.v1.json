@@ -1,0 +1,23 @@
+{
+  "description": "Hand-written golden values for the MGT domain (SEAM-20 §3.4 layout: domain 0x11 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-17 §3.8 table order, ordinal 6 retired and never registered). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-17 §3.8 `MGT_*` table (kind and retry columns) and SEAM-20 §3.6 (the eight MGT rows and the 0.13 MGT registration paragraph; effect none for every code). Independent of the generator and of schemas/errors/mgt.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "domain": "0x11",
+  "codes": {
+    "MGT_LOCAL_PERSIST_FAILED": "0x11000001 resource_exhausted after_change none",
+    "MGT_MODE_ENTRY_REJECTED": "0x11000002 state_conflict after_change none",
+    "MGT_FIELD_INVALID": "0x11000003 validation_failed no none",
+    "MGT_FIELD_NOT_INTEGER": "0x11000004 validation_failed no none",
+    "MGT_PATCH_PATH_INVALID": "0x11000005 validation_failed no none",
+    "MGT_INVALID_CURSOR": "0x11000007 invalid_argument no none",
+    "MGT_AUTHORITY_MISMATCH": "0x11000008 misdirected no none",
+    "MGT_LOCAL_ONLY_OPERATION": "0x11000009 permission_denied no none",
+    "MGT_DEV_MODE_REQUIRED": "0x1100000a state_conflict no none",
+    "MGT_UPLOAD_RANGE_CONFLICT": "0x1100000b state_conflict no none",
+    "MGT_UPLOAD_EXPIRED": "0x1100000c state_conflict no none",
+    "MGT_VALIDATION_UNAVAILABLE": "0x1100000d dependency_unavailable backoff none",
+    "MGT_DESCRIPTOR_PROFILE_UNSUPPORTED": "0x1100000e unsupported_feature no none",
+    "MGT_OPERATION_NOT_APPROVABLE": "0x1100000f state_conflict no none",
+    "MGT_TRANSPORT_PROFILE_NOT_FOR_NODE": "0x11000010 validation_failed no none",
+    "MGT_TRANSPORT_PROFILE_BYPASSES_RDMA": "0x11000011 validation_failed no none",
+    "MGT_TRANSPORT_PROFILE_CONFLICT": "0x11000012 state_conflict after_change none"
+  }
+}

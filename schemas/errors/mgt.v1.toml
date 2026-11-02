@@ -1,0 +1,241 @@
+x-nv-stx-seam = "SEAM-17"
+x-nv-stx-seam-version = "0.12"
+
+# SEAM-17 management-api codes, domain 0x11 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# Names, meanings, kinds and retry classes: SEAM-17 §3.8 "`MGT_*` codes" table, which classifies every live row, so all
+# 17 live codes are registered in its table order (ordinals 1-5 and 7-18). SEAM-20 §3.6 approves them ("MGT
+# registration", SEAM-20 0.13). Ordinal 6 (MGT_SESSION_EXPIRED) was retired before first use and is reserved, never
+# raised and never reused. Effect `none` for every code: each refuses before any side effect, and
+# MGT_LOCAL_PERSIST_FAILED acknowledges nothing (SEAM-17 INV-MGT-07). Every code renders its kind's management HTTP
+# status (SEAM-20 §3.21), which equals SEAM-17's HTTP column, so no per-code `http` override. No `params` until
+# schemas/errors/detail-keys.v1.toml exists (SEAM-17's params.reasons[], params.node_id, params.profile wait for it).
+# Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates
+# this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/mgt.rs; never edit the generated file by hand.
+
+domain = 0x11
+prefix = "MGT"
+
+[[code]]
+name           = "MGT_LOCAL_PERSIST_FAILED"
+ordinal        = 1
+kind           = "resource_exhausted"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "mgt.local_persist_failed"
+message        = "The node could not durably record the change or its audit record; nothing was applied."
+status         = "active"
+since          = "0.12"
+source         = "(ADMIN §1.1 L36; MVP §3 L206); SEAM-17 §3.8 ordinal 1, §6.2"
+
+[[code]]
+name           = "MGT_MODE_ENTRY_REJECTED"
+ordinal        = 2
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "mgt.mode_entry_rejected"
+message        = "Development mode cannot be entered until its preconditions are met; nothing was discarded or migrated."
+status         = "active"
+since          = "0.12"
+source         = "(PDE §3 L58; MVP §3 L252); SEAM-17 §3.8 ordinal 2, §3.18.2"
+
+[[code]]
+name           = "MGT_FIELD_INVALID"
+ordinal        = 3
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.field_invalid"
+message        = "One or more fields failed validation."
+status         = "active"
+since          = "0.12"
+source         = "(PCFG §4 L93); SEAM-17 §3.8 ordinal 3"
+
+[[code]]
+name           = "MGT_FIELD_NOT_INTEGER"
+ordinal        = 4
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.field_not_integer"
+message        = "An integer field received a fraction or a non-integer value."
+status         = "active"
+since          = "0.12"
+source         = "(PCFG §2 L29); SEAM-17 §3.8 ordinal 4"
+
+[[code]]
+name           = "MGT_PATCH_PATH_INVALID"
+ordinal        = 5
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.patch_path_invalid"
+message        = "The change list has a duplicate, overlapping, unknown or protected path."
+status         = "active"
+since          = "0.12"
+source         = "(PCFG §4 L87); SEAM-17 §3.8 ordinal 5"
+
+[[reserved]]
+ordinal = 6
+note    = "formerly MGT_SESSION_EXPIRED, retired before first use (31 Oct 2026): it duplicated SEAM-14's AUZ_TOKEN_EXPIRED"
+
+[[code]]
+name           = "MGT_INVALID_CURSOR"
+ordinal        = 7
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.invalid_cursor"
+message        = "The cursor is not valid."
+status         = "active"
+since          = "0.12"
+source         = "scope-bound cursors (MKT §9 L302); SEAM-17 §3.8 ordinal 7"
+
+[[code]]
+name           = "MGT_AUTHORITY_MISMATCH"
+ordinal        = 8
+kind           = "misdirected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.authority_mismatch"
+message        = "The token's audience does not match this endpoint's authority."
+status         = "active"
+since          = "0.12"
+source         = "[PROPOSED]; basis (ADMIN §3.1 L116); SEAM-17 §3.8 ordinal 8, §3.1 rule 2"
+
+[[code]]
+name           = "MGT_LOCAL_ONLY_OPERATION"
+ordinal        = 9
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.local_only_operation"
+message        = "This operation is available only to root on the node's local socket."
+status         = "active"
+since          = "0.12"
+source         = "(ADMIN §9.5 L332; COV §3 L81); SEAM-17 §3.8 ordinal 9"
+
+[[code]]
+name           = "MGT_DEV_MODE_REQUIRED"
+ordinal        = 10
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.dev_mode_required"
+message        = "This operation needs locally enabled development mode."
+status         = "active"
+since          = "0.12"
+source         = "(ADMIN §9.5 L330); SEAM-17 §3.8 ordinal 10"
+
+[[code]]
+name           = "MGT_UPLOAD_RANGE_CONFLICT"
+ordinal        = 11
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.upload_range_conflict"
+message        = "The chunk overlaps a received range with different bytes."
+status         = "active"
+since          = "0.12"
+source         = "(ADMIN §5.2 L202); SEAM-17 §3.8 ordinal 11"
+
+[[code]]
+name           = "MGT_UPLOAD_EXPIRED"
+ordinal        = 12
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.upload_expired"
+message        = "The upload session has expired; start a new upload."
+status         = "active"
+since          = "0.12"
+source         = "bounded sessions (ADMIN §5.2 L200); SEAM-17 §3.8 ordinal 12"
+
+[[code]]
+name           = "MGT_VALIDATION_UNAVAILABLE"
+ordinal        = 13
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "mgt.validation_unavailable"
+message        = "Validation is unavailable because a provider it needs is absent, failed or over budget; nothing was accepted."
+status         = "active"
+since          = "0.12"
+source         = "(ADMIN §1.1 L40; MKT §9 L318); SEAM-17 §3.8 ordinal 13; SEAM-20 §3.6"
+
+[[code]]
+name           = "MGT_DESCRIPTOR_PROFILE_UNSUPPORTED"
+ordinal        = 14
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.descriptor_profile_unsupported"
+message        = "The configuration descriptor uses a keyword, format or feature outside the admitted profile."
+status         = "active"
+since          = "0.12"
+source         = "(PCFG §2 L23); SEAM-17 §3.8 ordinal 14, §3.16.3"
+
+[[code]]
+name           = "MGT_OPERATION_NOT_APPROVABLE"
+ordinal        = 15
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.operation_not_approvable"
+message        = "The operation has no approval step or is no longer awaiting approval."
+status         = "active"
+since          = "0.12"
+source         = "[PROPOSED]; SEAM-17 §3.8 ordinal 15, §3.20; approved by SEAM-20 §3.6 (0.13)"
+
+[[code]]
+name           = "MGT_TRANSPORT_PROFILE_NOT_FOR_NODE"
+ordinal        = 16
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.transport_profile_not_for_node"
+message        = "The generic transport profile is allowed only on a generic-host node."
+status         = "active"
+since          = "0.12"
+source         = "[PROPOSED] (SEAM-09 OD-TR-19 (a); SEAM-19 INV-DEP-58); SEAM-17 §3.8 ordinal 16, §3.20"
+
+[[code]]
+name           = "MGT_TRANSPORT_PROFILE_BYPASSES_RDMA"
+ordinal        = 17
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "mgt.transport_profile_bypasses_rdma"
+message        = "A relay-only transport profile is not allowed on a node with an admitted RDMA provider."
+status         = "active"
+since          = "0.12"
+source         = "no bypass of an admitted RDMA path (MVP §12 L942); refusal mechanism [PROPOSED] (OD-TR-19 (a)); SEAM-17 §3.8 ordinal 17"
+
+[[code]]
+name           = "MGT_TRANSPORT_PROFILE_CONFLICT"
+ordinal        = 18
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "mgt.transport_profile_conflict"
+message        = "A bulk-transport provider cannot be admitted on a node configured with a relay-only profile; change the profile first."
+status         = "active"
+since          = "0.12"
+source         = "(MVP §12 L942); mechanism [PROPOSED] (OD-TR-19 (a)); SEAM-17 §3.8 ordinal 18, §3.20"
