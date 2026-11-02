@@ -252,4 +252,9 @@ fn ct_s3_48_debug_redacts_customer_data() {
         assert!(!shown.contains(secret), "{secret} in {shown}");
     }
     assert!(shown.contains("key_len"), "{shown}");
+    // a versioned selector shows only its kind, never the internal generation ID behind the token (INV-S3-39)
+    let v = decode_operation(&case("ok-get-range-fromto-versioned")).unwrap();
+    let shown = format!("{v:?}");
+    assert!(shown.contains("\"versioned\""), "{shown}");
+    assert!(!shown.contains("gn_") && !shown.contains("Id("), "{shown}");
 }

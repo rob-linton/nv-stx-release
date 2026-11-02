@@ -365,7 +365,15 @@ impl core::fmt::Debug for NormalizedOperation {
             .field("evidence", &self.evidence)
             .field("bucket_len", &self.bucket.len())
             .field("key_len", &self.key.len())
-            .field("version", &self.version)
+            // SEAM-07 INV-S3-39: no internal generation ID in a log, so a versioned selector shows only its kind
+            .field(
+                "version",
+                &match self.version {
+                    PublicVersionSelector::Current => "current",
+                    PublicVersionSelector::Null => "null",
+                    PublicVersionSelector::Id(_) => "versioned",
+                },
+            )
             .field("args", &self.args)
             .field("body", &self.body)
             .field("required_capabilities", &self.required_capabilities)
