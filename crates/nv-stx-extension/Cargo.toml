@@ -24,6 +24,9 @@ rustix = { workspace = true, features = ["net", "process", "thread", "event", "s
 nv-stx-plugin-sdk = { workspace = true }
 nv-stx-plugin-sdk-rt = { workspace = true }
 rustix = { workspace = true, features = ["net"] }
+# the test-only counting allocator (SEAM-01 0.18, CT-WS-56): the empty-plan path's zero-allocation proof
+# (CT-EXT-43, WP-M0-15 T5-02) in `tests/ct_ext_43_empty_plan_alloc.rs` and the `hook_overhead` M3 harness
+nv-stx-alloc-count = { workspace = true }
 
 [lints]
 workspace = true
