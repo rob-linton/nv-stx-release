@@ -62,5 +62,52 @@ for sub in sorted(os.listdir(os.path.join(root, md))):
         else:           # a key fixture
             seed("md-key-value", f"{sub}-{os.path.basename(p)}", struct.pack(">H", len(b)) + b)
 
+# SEAM-16 CT-EXT-19 (WP-M0-15 T1-03): ext-worker-session, worker messages `[c u8][len u24 BE][bytes]`, c 0 = the
+# expected peer, 2 = another pid, 3 = no credentials. One seed per rejection class plus the valid sequences; the same
+# classes, by the same names, are asserted with their errors in crates/nv-stx-extension/tests/
+# ct_ext_19_session_fuzz_classes.rs. The broker offer knows feature 1, which the golden HELLO requires.
+xw = "schemas/rpc/fixtures/ext-worker"
+_, hello = load(os.path.join(root, xw, "messages.v1/hello.hex"))
+_, deny = load(os.path.join(root, xw, "messages.v1/invoke-result-deny.hex"))
+_, launch = load(os.path.join(root, xw, "messages.v1/launch.hex"))
+cont = bytes.fromhex("0A04 0A02 0801")          # InvokeResult { outcome: Decision { kind: CONTINUE } }
+crit = bytes.fromhex("A206 07 0A0178 12020801")  # extensions entry "x" with critical = true (tag 100)
+
+def frame(t, stream, body, body_len=None):
+    n = len(body) if body_len is None else body_len
+    return b"NVWK" + bytes([1, t]) + b"\0\0" + struct.pack(">QII", stream, n, 0) + body
+
+def msgs(*ms):
+    return b"".join(bytes([c]) + struct.pack(">I", len(m))[1:] + m for c, m in ms)
+
+H, R, PING, LAUNCH = 0x01, 0x11, 0x30, 0x03
+xs = {
+    "valid-hello-eof": msgs((0, frame(H, 0, hello))),
+    "valid-hello-deny": msgs((0, frame(H, 0, hello)), (0, frame(R, 1, deny))),
+    "valid-hello-ping-deny": msgs((0, frame(H, 0, hello)), (0, frame(PING, 0, b"")), (0, frame(R, 1, deny))),
+    "valid-three-continues": msgs((0, frame(H, 0, hello)), (0, frame(R, 1, cont)), (0, frame(R, 3, cont)),
+                                  (0, frame(R, 5, cont))),
+    "truncated-message": msgs((0, frame(H, 0, hello[:10], body_len=len(hello)))),
+    "first-frame-not-hello": msgs((0, frame(R, 1, deny))),
+    "worker-sends-launch": msgs((0, frame(H, 0, hello)), (0, frame(LAUNCH, 0, launch))),
+    "hello-on-stream-1": msgs((0, frame(H, 1, hello))),
+    "result-on-wrong-stream": msgs((0, frame(H, 0, hello)), (0, frame(R, 3, deny))),
+    "undecodable-result": msgs((0, frame(H, 0, hello)), (0, frame(R, 1, bytes.fromhex("0A7F08")))),
+    "hello-critical-extension": msgs((0, frame(H, 0, hello + crit))),
+    "result-critical-extension": msgs((0, frame(H, 0, hello)), (0, frame(R, 1, deny + crit))),
+    "foreign-sender": msgs((2, frame(H, 0, hello))),
+    "no-credentials": msgs((3, frame(H, 0, hello))),
+}
+for name, data in xs.items():
+    seed("ext-worker-session", name, data)
+# the header rejection classes, each as the worker's first message (header fixtures, with their declared body)
+for p in fixtures(f"{xw}/frame-header.v1"):
+    m, b = load(p)
+    if len(b) >= 24:  # a header fixture holds the header (and maybe a body): pad a short declared body with zeros
+        n, have = struct.unpack(">I", b[16:20])[0], len(b) - 24
+        if have < n <= 65536:
+            b += bytes(n - have)
+    seed("ext-worker-session", f"header-{os.path.basename(p)}", msgs((0, b)))
+
 for t in sorted(counts):
     print(f"{t}: {counts[t]} seeds")

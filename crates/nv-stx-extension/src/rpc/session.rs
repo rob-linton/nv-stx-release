@@ -20,7 +20,7 @@ use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
 use prost::Message;
 
 use super::frame::{
-    FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
+    FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
 };
 use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
 use super::proto::{self, has_unknown_critical};
@@ -357,10 +357,19 @@ impl<T: Transport> BrokerSession<T> {
             }
             Err(e) => return Err(SessionFault::Io(e.kind())),
         };
-        let Ok(h) = decode_header(&self.buf[..n], self.max_body) else {
-            return Err(SessionFault::Protocol(
-                self.violation("invalid frame header"),
-            ));
+        let h = match decode_header(&self.buf[..n], self.max_body) {
+            Ok(h) => h,
+            // Rule (SEAM-16 §3.12.2, header fields as SEAM-08 §3.3 L197): a magic mismatch closes without reply; the
+            // sender is not speaking `nvwk/1`, so it gets no SESSION_ERROR
+            Err(FrameError::BadMagic) => {
+                self.closed = true;
+                return Err(SessionFault::Protocol("bad magic"));
+            }
+            Err(_) => {
+                return Err(SessionFault::Protocol(
+                    self.violation("invalid frame header"),
+                ));
+            }
         };
         // One frame per message (§3.12.2); the extra buffer byte exposes a message the socket truncated.
         if n != HEADER_LEN + h.body_len as usize {
