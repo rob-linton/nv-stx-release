@@ -3,8 +3,9 @@
 
 Written from the SEAM-08 §3.3 tables, not from the Rust code: 24 bytes, big-endian; magic "NVRP", frame_version 1,
 frame_type (0x01 HELLO, 0x02 HELLO_ACK, 0x10 REQUEST, 0x11 RESPONSE, 0x12 EVENT, 0x20 CANCEL, 0x21 STREAM_CREDIT,
-0x30 PING, 0x31 PONG, 0x40 GOAWAY, 0x41 SESSION_ERROR), flags u16 (0x0001 END_STREAM; 0x0002 INLINE_PAYLOAD only with
-the feature inline.small-payload), stream_id u64 (0 for session frames; non-zero for stream frames; either for
+0x30 PING, 0x31 PONG, 0x40 GOAWAY, 0x41 SESSION_ERROR), flags u16 (0x0001 END_STREAM, only on a stream frame on a
+non-zero stream; 0x0002 INLINE_PAYLOAD, only on REQUEST and RESPONSE and only with the feature inline.small-payload;
+SEAM-08 0.2), stream_id u64 (0 for session frames; non-zero for stream frames; either for
 STREAM_CREDIT), body_len u32 (<= the negotiated max_frame_body, clamped to the 1 MiB hard cap), reserved u32 = 0.
 Checks run in offset order (magic, version, type, flags, stream class, body_len, reserved) and stop at the first
 failure (plan PLANS/implementation/notes/WP-D0-16-P3a-nvrpc-frame.md §2.1).
@@ -42,6 +43,12 @@ def reference_decode(h, max_body, inline):
         return "err UnknownType"
     allowed = 0x0001 | (0x0002 if inline else 0)
     if flags & ~allowed & 0xFFFF:
+        return "err UndefinedFlags"
+    # SEAM-08 0.2 §3.3: END_STREAM is defined only on a stream frame on a non-zero stream (never on a session frame or
+    # on STREAM_CREDIT for stream 0); INLINE_PAYLOAD only on REQUEST and RESPONSE.
+    if flags & 0x0001 and (t in SESSION or sid == 0):
+        return "err UndefinedFlags"
+    if flags & 0x0002 and t not in (0x10, 0x11):
         return "err UndefinedFlags"
     if (t in SESSION and sid != 0) or (t in STREAM and sid == 0):
         return "err WrongStream"
@@ -87,6 +94,16 @@ def cases():
     add("undefined-flag-0004", header(0x10, flags=0x0004, sid=1, blen=100), inline=1)
     add("undefined-flag-8000", header(0x10, flags=0x8000, sid=1, blen=100))
     add("end-stream-on-session-frame", header(0x40, flags=0x0001, sid=0, blen=20))
+    # SEAM-08 0.2 §3.3 flag scope
+    add("end-stream-on-hello", header(0x01, flags=0x0001, sid=0, blen=10))
+    add("end-stream-on-credit-stream-0", header(0x21, flags=0x0001, sid=0, blen=4))
+    add("end-stream-on-credit-stream-3", header(0x21, flags=0x0001, sid=3, blen=4))
+    add("end-stream-on-event", header(0x12, flags=0x0001, sid=3, blen=4))
+    add("end-stream-on-cancel", header(0x20, flags=0x0001, sid=3, blen=4))
+    add("inline-on-response", header(0x11, flags=0x0002, sid=3, blen=4), inline=1)
+    add("inline-on-event", header(0x12, flags=0x0002, sid=3, blen=4), inline=1)
+    add("inline-on-ping", header(0x30, flags=0x0002, sid=0, blen=8), inline=1)
+    add("inline-on-cancel", header(0x20, flags=0x0002, sid=5, blen=4), inline=1)
     # stream class
     add("hello-on-stream", header(0x01, sid=1, blen=10))
     add("ping-on-stream", header(0x30, sid=2, blen=8))

@@ -1,0 +1,79 @@
+// x-nv-stx-seam: SEAM-08
+// x-nv-stx-seam-version: 0.2
+//
+// nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
+// are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and
+// SEAM-13 types carried here keep their owners' meaning; this file fixes only their wire form. `nv-stx-rpc::proto`
+// mirrors this file by hand until an `xtask codegen` generator is registered, and the golden fixtures in
+// fixtures/hello.v1/ hold the two together.
+//
+// GOAWAY, PING/PONG, STREAM_CREDIT and SESSION_ERROR (which carries SEAM-20's ErrorStatus) follow in a later minor.
+
+syntax = "proto3";
+
+package nvstx.rpc.v1;
+
+// A 128-bit feature set (§3.2, §5): bit n of `lo` is feature n, bit n of `hi` is feature 64 + n.
+message FeatureSet {
+  fixed64 lo = 1;
+  fixed64 hi = 2;
+}
+
+// SEAM-11 §3.3 instance reference: the 16-byte SEAM-02 InstanceId and its InstanceGeneration (never 0).
+message InstanceRef {
+  bytes instance_id = 1;
+  uint64 generation = 2;
+}
+
+// SEAM-02 ServiceInstanceRef: the 16-byte NodeId and the SEAM-02 ServiceRole code.
+message ServiceInstanceRef {
+  bytes node_id = 1;
+  uint32 role = 2;
+}
+
+// SEAM-02 §3.13 AdmissionRef: the 16-byte AdmissionId, its AdmissionGeneration (never 0) and the admitted instance.
+message AdmissionRef {
+  bytes admission_id = 1;
+  uint64 generation = 2;
+  ServiceInstanceRef service = 3;
+}
+
+// SEAM-11 topology, informational for scoring (the authoritative copy is inventory): SEAM-02 labels (1-63 bytes each)
+// and the TopologyGeneration (never 0).
+message Topology {
+  string site = 1;
+  string rack = 2;
+  string server = 3;
+  uint64 topology_generation = 4;
+}
+
+// HELLO, sent by the initiator (§3.6).
+message Hello {
+  uint32 protocol_major_min = 1;              // u16 range
+  uint32 protocol_major_max = 2;              // u16 range
+  uint32 protocol_minor = 3;                  // u16 range; informs optional fields only
+  bytes schema_bundle_digest = 4;             // 32-byte SHA-256 of schemas/rpc/v1/* as built
+  FeatureSet features_supported = 5;
+  FeatureSet features_required = 6;
+  uint32 role = 7;                            // SEAM-02 ServiceRole code: 2 (Lb) or 3 (Storage) only
+  InstanceRef instance = 8;
+  Topology topology = 9;
+  bytes admission_result = 10;                // SEAM-13 §3.10 COSE_Sign1 ServiceAdmissionDecision, 1-4096 bytes
+  AdmissionRef admission_ref = 11;
+  uint64 authorized_namespaces_generation = 12;   // u64 snapshot counter, never 0
+  uint32 max_frame_body = 13;                 // never 0
+  uint32 max_streams = 14;                    // never 0
+  uint32 initial_event_credits = 15;          // never 0
+  repeated uint32 payload_transports = 16;    // SEAM-09 TransportKind codes; unknown codes are ignored (§5)
+  bytes nonce = 17;                           // 32 bytes
+  bytes channel_binding_proof = 18;           // SEAM-13 §3.14 proof of possession; non-empty
+  uint64 trust_bundle_generation = 19;        // SEAM-02 TrustBundleGeneration, never 0
+  repeated bytes service_cert_chain = 20;     // DER certificates; Unix-domain sessions only, at most 8 KiB in all
+  bytes cap_key_share = 21;                   // Unix-domain sessions only, 1-256 bytes (SEAM-14 §3.15.1)
+}
+
+// HELLO_ACK, sent by the acceptor (§3.6): the acceptor's own HELLO fields and the session's capability key ID.
+message HelloAck {
+  Hello hello = 1;
+  uint32 cap_key_id = 2;                      // never 0; names this session's capability MAC key (SEAM-14 §3.15)
+}

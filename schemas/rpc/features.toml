@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-08"
-x-nv-stx-seam-version = "0.1"
+x-nv-stx-seam-version = "0.2"
 
 # SEAM-08 §5 feature registry of nvrpc/1 (§3.6 HELLO `features_supported` / `features_required`). Bits are append-only
 # and never reused; every bit not listed here is reserved and a sender of this release sets it to zero (§5 "others

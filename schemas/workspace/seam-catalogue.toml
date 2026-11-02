@@ -66,7 +66,7 @@ skill   = ".claude/skills/nv-stx-seam-s3-api/SKILL.md"
 id      = "SEAM-08"
 slug    = "lb-storage-rpc"
 code    = "RPC"
-version = "0.1"
+version = "0.2"
 doc     = "PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md"
 skill   = ".claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md"
 

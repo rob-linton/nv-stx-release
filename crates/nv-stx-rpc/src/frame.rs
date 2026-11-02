@@ -271,6 +271,18 @@ impl FrameHeader {
         if self.flags & !limits.allowed_flags() != 0 {
             return Err(FrameError::UndefinedFlags);
         }
+        // SEAM-08 0.2 §3.3: END_STREAM is defined on stream frames only (a session frame, or STREAM_CREDIT on stream 0,
+        // has no stream half to close), and INLINE_PAYLOAD on REQUEST and RESPONSE only.
+        if self.flags & END_STREAM != 0
+            && (self.frame_type.stream_class() == StreamClass::Session || self.stream_id == 0)
+        {
+            return Err(FrameError::UndefinedFlags);
+        }
+        if self.flags & INLINE_PAYLOAD != 0
+            && !matches!(self.frame_type, FrameType::Request | FrameType::Response)
+        {
+            return Err(FrameError::UndefinedFlags);
+        }
         if !self.frame_type.stream_class().admits(self.stream_id) {
             return Err(FrameError::WrongStream);
         }
@@ -625,6 +637,13 @@ mod tests {
             return Err("UndefinedFlags");
         }
         let sid = u64::from_be_bytes(h[8..16].try_into().unwrap());
+        // 0.2: END_STREAM only on a stream frame on a non-zero stream; INLINE_PAYLOAD only on REQUEST and RESPONSE.
+        if flags & 1 != 0 && (session || sid == 0) {
+            return Err("UndefinedFlags");
+        }
+        if flags & 2 != 0 && t != 0x10 && t != 0x11 {
+            return Err("UndefinedFlags");
+        }
         if (session && sid != 0) || (stream && sid == 0) {
             return Err("WrongStream");
         }

@@ -162,8 +162,9 @@ impl NegotiationError {
 }
 
 /// One side's feature offer (HELLO `features_supported`, `features_required`). Our offer is built by [`Offer::new`],
-/// which is strict; the peer's by [`Offer::from_peer`], which follows the §5 staged rollout. Either way an `Offer`
-/// carries no bit outside this build's registry and requires only what it supports.
+/// which is strict; the peer's by [`Offer::from_peer`], which follows the §5 staged rollout and returns a
+/// [`PeerOffer`]. Either way the offer carries no bit outside this build's registry and requires only what it
+/// supports.
 ///
 /// A service puts in `supported` only the bits it implements: a registered future-stage bit it has not built stays
 /// out, so the peer sees it as unsupported rather than accepted as a no-op (SEAM-08 §5).
@@ -199,10 +200,13 @@ impl Offer {
     /// - Requiring what one does not itself support is a malformed offer (`RequiredNotSupported`).
     /// - A supported bit this build does not know is dropped. It could never be enabled anyway, since the enabled set
     ///   is the intersection with our supported set, which holds registered bits only; so nothing is smuggled in.
+    ///
+    /// It returns a [`PeerOffer`], a distinct type, so that a peer's offer can never be read through the strict
+    /// [`Offer::new`] by mistake (nv-stx7's #422 advisory (b)).
     pub fn from_peer(
         supported: FeatureSet,
         required: FeatureSet,
-    ) -> Result<Offer, NegotiationError> {
+    ) -> Result<PeerOffer, NegotiationError> {
         // SEAM-08 INV-RPC-05: an unknown required feature rejects the session; it is never stripped.
         let unknown = required.unregistered();
         if !unknown.is_empty() {
@@ -213,10 +217,10 @@ impl Offer {
                 bits: required.difference(supported),
             });
         }
-        Ok(Offer {
+        Ok(PeerOffer(Offer {
             supported: supported.intersection(FeatureSet::REGISTERED),
             required,
-        })
+        }))
     }
 
     /// The supported bits.
@@ -230,9 +234,33 @@ impl Offer {
     }
 }
 
+/// A peer's offer, built only by [`Offer::from_peer`] (§5 staged rollout), or from one of our own strict offers (a
+/// strict offer is always a valid peer offer, never the reverse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerOffer(Offer);
+
+impl PeerOffer {
+    /// The supported bits this release knows; a newer peer's unknown bits are already dropped.
+    pub fn supported(&self) -> FeatureSet {
+        self.0.supported
+    }
+
+    /// The required bits.
+    pub fn required(&self) -> FeatureSet {
+        self.0.required
+    }
+}
+
+impl From<Offer> for PeerOffer {
+    fn from(o: Offer) -> PeerOffer {
+        PeerOffer(o)
+    }
+}
+
 /// The enabled feature set: the intersection of both supported sets, after each side's required set is found inside
 /// the other's supported set (§3.6).
-pub fn negotiate_features(ours: Offer, theirs: Offer) -> Result<FeatureSet, NegotiationError> {
+pub fn negotiate_features(ours: Offer, theirs: PeerOffer) -> Result<FeatureSet, NegotiationError> {
+    let theirs = theirs.0;
     // SEAM-08 INV-RPC-05: an unknown required feature rejects the session; it is never stripped.
     let unknown = theirs.required.difference(ours.supported);
     if !unknown.is_empty() {
@@ -482,7 +510,7 @@ mod tests {
         )
         .unwrap();
         let bare = Offer::new(set(&[Feature::CORE_V1]), FeatureSet::EMPTY).unwrap();
-        let e = negotiate_features(ours_req, bare).unwrap_err();
+        let e = negotiate_features(ours_req, bare.into()).unwrap_err();
         assert_eq!(
             e,
             NegotiationError::PeerLacksRequired {
@@ -492,7 +520,7 @@ mod tests {
         assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
         // The reverse direction is the peer-side error.
         assert!(matches!(
-            negotiate_features(bare, ours_req),
+            negotiate_features(bare, ours_req.into()),
             Err(NegotiationError::RequiredFeatureUnknown { .. })
         ));
     }
