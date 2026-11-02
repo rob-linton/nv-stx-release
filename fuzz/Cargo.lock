@@ -286,6 +286,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nv-stx-extension-api",
+ "nv-stx-types",
  "prost",
  "rustix",
 ]
@@ -293,6 +294,9 @@ dependencies = [
 [[package]]
 name = "nv-stx-extension-api"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-format"

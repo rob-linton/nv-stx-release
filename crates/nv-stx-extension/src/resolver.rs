@@ -22,78 +22,11 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use nv_stx_extension_api::hooks::{DispatchMode, FailurePolicy, HookId};
+use nv_stx_extension_api::hooks::DispatchMode;
 
-/// One step of a pipeline plan.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlanStep<B> {
-    /// The binding that subscribed.
-    pub binding: B,
-    /// The hook.
-    pub hook: HookId,
-    /// Whether the gate is required.
-    pub required: bool,
-    /// What happens on timeout, error or crash.
-    pub failure: FailurePolicy,
-}
-
-/// The resolved pipeline plan of one bucket and operation.
-#[derive(Debug, PartialEq, Eq)]
-pub struct PipelinePlan<B> {
-    steps: Vec<PlanStep<B>>,
-}
-
-impl<B> Default for PipelinePlan<B> {
-    fn default() -> Self {
-        PipelinePlan { steps: Vec::new() }
-    }
-}
-
-impl<B> PipelinePlan<B> {
-    /// Whether no binding applies.
-    pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
-    }
-
-    /// The steps in owner order, then hook order.
-    pub fn steps(&self) -> &[PlanStep<B>] {
-        &self.steps
-    }
-}
-
-/// A resolved plan as `plan()` returns it (SEAM-16 0.14 §3.20.2).
-#[derive(Debug, PartialEq, Eq)]
-pub enum PlanRef<B> {
-    /// No enabled binding: the empty plan, as a value. It shares no counter with any other request (INV-EXT-77).
-    Empty,
-    /// A bound bucket's plan.
-    Bound(Arc<PipelinePlan<B>>),
-}
-
-// by hand: cloning a `PlanRef` clones at most an `Arc`, so it needs no `B: Clone`
-impl<B> Clone for PlanRef<B> {
-    fn clone(&self) -> Self {
-        match self {
-            PlanRef::Empty => PlanRef::Empty,
-            PlanRef::Bound(p) => PlanRef::Bound(Arc::clone(p)),
-        }
-    }
-}
-
-impl<B> PlanRef<B> {
-    /// Whether no binding applies (the empty-plan fast path).
-    pub fn is_empty(&self) -> bool {
-        matches!(self, PlanRef::Empty)
-    }
-
-    /// The steps in owner order, then hook order; none for the empty plan.
-    pub fn steps(&self) -> &[PlanStep<B>] {
-        match self {
-            PlanRef::Empty => &[],
-            PlanRef::Bound(p) => p.steps(),
-        }
-    }
-}
+// The plan types live in their §3.1 home, `nv-stx-extension-api::plan`, since SEAM-16 0.15, so the kernel and the
+// object engine can name them; they are re-exported here for the resolver's existing callers.
+pub use nv_stx_extension_api::plan::{PipelinePlan, PlanRef, PlanStep};
 
 /// Why a plan could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +188,7 @@ impl<K: Hash + Eq + Clone + 'static, B: 'static> PlanCache<K, B> {
         let plan = if steps.is_empty() {
             PlanRef::Empty
         } else {
-            PlanRef::Bound(Arc::new(PipelinePlan { steps }))
+            PlanRef::Bound(Arc::new(PipelinePlan::new(steps)))
         };
         let capacity = self.capacity;
         self.with_local(|l| {
@@ -307,6 +240,7 @@ fn evict_oldest<K: Hash + Eq + Clone, V>(entries: &mut HashMap<K, (V, u64)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nv_stx_extension_api::hooks::{FailurePolicy, HookId};
 
     fn hook(name: &str) -> HookId {
         HookId::from_name(name).unwrap()

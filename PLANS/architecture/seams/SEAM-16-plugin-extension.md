@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -117,7 +117,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
                        processes without linking nv-stx-extension (§3.19.5)
   src/class.rs         ExtensionClass, HostingMode, ExecutionProfile, ProcessingProfile
   src/hooks.rs         HookId registry, HookDescriptor, HookMode, FailurePolicy, GateOutcome
-  src/plan.rs          PipelinePlan, PlanStep, PlanOperation, EMPTY_PLAN
+  src/plan.rs          PipelinePlan, PlanStep, PlanOperation, PlanRef (0.14; the empty plan is PlanRef::Empty)
   src/dispatch.rs      HookDispatcher (implemented by nv-stx-extension; called by object-io and lb)
   src/publication.rs   PublicationSink (implemented by nv-stx-object-io; called by the broker)
   src/authority.rs     ProcessingAuthority (implemented by nv-stx-extension; called by kernel guards, §3.15.1)
@@ -1006,12 +1006,20 @@ pub struct PlanStep {
 pub enum PlanRef { Empty, Bound(Arc<PipelinePlan>) }
 ```
 
+[PROPOSED] Staging (0.15): `PlanOperation` and `PlanRef` are complete in `nv-stx-extension-api::plan`. `PipelinePlan`
+and `PlanStep` carry only the fields the resolver prototype builds (`steps`; `binding`, `hook`, `required`, `failure`),
+with the binding identifier a type parameter that defaults to `BindingId`. The other fields above arrive with the
+resolver-backed dispatcher (WP-D1-07).
+
 `BindingResolver` cache [PROPOSED]: key `(namespace, bucket, BindingSetGeneration, PipelineGeneration,
 PlanOperation)`, so a change of either generation invalidates the plan (OD-EXT-18); value `PlanRef`.
-- **Per request thread (0.14):** a bounded LRU of 4,096 entries per request thread, which the runtime's worker
-  count bounds. The hit path takes no exclusive lock and writes no memory shared between request threads: it reads
-  the thread's own map and a shared invalidation epoch that only invalidation writes (INV-EXT-77). A miss builds the
-  plan on the calling thread.
+- **Per request thread (0.14):** a bounded LRU of 4,096 entries per request thread. The hit path takes no exclusive
+  lock and writes no memory shared between request threads: it reads the thread's own map and a shared invalidation
+  epoch that only invalidation writes (INV-EXT-77). A miss builds the plan on the calling thread.
+- **Scope and ceiling (0.15):** one cache per extension host, that is per nv-stx-lb or nv-stx-storage process.
+  `plan()` runs on the runtime's request worker threads, never on a blocking pool, so the cache holds at most
+  `capacity × request worker threads` plans (§3.30). An invalidation costs at most one rebuild per request thread and
+  cached key that is used afterwards.
 - **Invalidation:** by `binding.changed` (emitted by this seam's binding lifecycle transactions, §3.18.4),
   `bucket.config-changed` outbox events (SEAM-03 §3.6.6 event classes) and any generation mismatch observed at a
   guard. Invalidation is coarse: it advances the epoch, and every thread drops its whole map at its next lookup. A
@@ -1494,8 +1502,9 @@ object semantics [ARCH] (MVP §4 L330); both are proposed greenfield contracts [
 // crates/nv-stx-extension-api/src/authority.rs   [PROPOSED shape; name and duties ARCH (MVP §4 L330)]
 pub trait ProcessingAuthority: Send + Sync {
     /// Binding, installation and provider-profile generations named by the plan are still current, admitted
-    /// and above every revocation floor (guard G5).
-    fn check_pipeline(&self, ctx: &RequestContext, plan: &PipelinePlan) -> Result<(), ExtError>;
+    /// and above every revocation floor (guard G5). Called at W6 on every write, the empty plan included (0.15:
+    /// `&PlanRef`, because the empty plan is a value with no `PipelinePlan`, §3.10.1).
+    fn check_pipeline(&self, ctx: &RequestContext, plan: &PlanRef) -> Result<(), ExtError>;
     /// Every required gate of the plan has a valid receipt for this exact candidate (guard G6, INV-EXT-18).
     fn check_required_receipts(&self, ctx: &RequestContext, plan: &PipelinePlan,
                                candidate: &CandidateIdentity, receipts: &[ReceiptRef]) -> Result<ReleaseDecisionInput, ExtError>;
@@ -1513,6 +1522,21 @@ pub trait ProcessingAuthority: Send + Sync {
 depending on the host runtime; `nv-stx-extension` implements it on top of the kernel modules
 `authority::providers`, `publication::release` and `resources::lineage`. SEAM-01 §3.4 currently lists its home as
 `nv-stx-extension`; OD-EXT-28 records the move.
+
+[PROPOSED] Staging and the zero-plugin host (0.15; D36, consumed by the WP-D0-13 write engine at W1 and W6):
+- **Staged methods:** the code has `check_pipeline` (G5) only. `check_required_receipts` (G6) arrives with the receipts
+  (WP-D1-07), `check_lineage` with derived output (DEV-2), `check_provider` with §3.19.1 admission and
+  `check_protected_admission` in the confidential phase.
+- **Fail closed until G6 (INV-EXT-78):** while no implementation has `check_required_receipts`, `check_pipeline`
+  refuses every `PlanRef::Bound` with `EXT_UNSUPPORTED` and passes `PlanRef::Empty` with no lookup. A plan that needs
+  receipts therefore never publishes without the receipt check. The kernel reports the refusal as G5's
+  `IO_PIPELINE_REVOKED` (SEAM-05 §3.14). Under the zero-plugin host it cannot occur, because every plan is empty.
+- **The zero-plugin host (INV-EXT-79):** `nv-stx-extension::zero_plugin::ZeroPluginHost` implements `HookDispatcher`
+  and `ProcessingAuthority`. `plan()` returns `PlanRef::Empty` for every bucket without a lookup, which is sound only
+  while no installation or binding can exist on the node. A service wires it only in that state. The change that
+  makes a binding creatable replaces it with the resolver-backed implementation in that same change; until OD-EXT-35's
+  `BindingSetPin` is in the context, nothing else would notice a binding it ignores. Once the pin exists, the
+  zero-plugin `plan()` refuses a bucket whose pin is not empty.
 
 ### 3.16 Receipts, evidence and release state
 
@@ -2077,6 +2101,11 @@ pub trait ContextCacheProvider     { fn describe(&self) -> CacheCompatibility; /
 pub trait DatasetPreparationProvider { fn describe(&self) -> DatasetCapabilities; /* FP-04 */ }
 ```
 
+[PROPOSED] Staging (0.15): the code has `plan()` only, which the WP-D0-13 write engine calls at W1 on every request
+and holds as `Arc<dyn HookDispatcher>`. The other five methods arrive with their types and the receipts (WP-D1-07).
+The block above gives their logical signatures. When they land, the `async` ones return boxed futures rather than
+using `async fn`, so the trait stays dyn-compatible.
+
 [ARCH] FP-01..FP-04 are reserved during M0/M1, extend existing broker/catalog/job/resource/transfer
 interfaces, add no mandatory kernel services or CP identifiers, and their reserved methods report unsupported
 until their stage (MVP §20 L1546, L1552; FPC §1 L17; CPD §7 L294). Tenant installation never registers routes
@@ -2433,7 +2462,7 @@ achieved benchmark [ARCH framing] (MVP §1).
 
 | Item | Default | Bound | Tag |
 |---|---|---|---|
-| Plan cache entries per service instance | 4,096 | - | [PROPOSED] |
+| Plan cache entries per request thread (one cache per extension host, §3.10.1; 0.14) | 4,096 | at most 4,096 × the runtime's request worker threads per host; `plan()` never runs on a blocking pool (0.15) | [PROPOSED] |
 | `put.admit`/`get.admit`/`get.prepare`/`mutation.admit` deadline | 50 ms | ≤ 1 s | [PROPOSED] |
 | `head.admit`/`list.admit` deadline | 20 ms | ≤ 200 ms | [PROPOSED] |
 | `put.inspect`/`get.inspect` window | 1 MiB | 64 KiB..8 MiB | [PROPOSED] |
@@ -2829,6 +2858,8 @@ readiness. "Mandatory DEV-0 foundation" in §3.19.3 applies to the other provide
 | INV-EXT-75 | The confidential layer reuses the baseline broker, hooks and binding/job/receipt schemas; every EXT record and message reserves a critical-flagged `extensions` map so those additions need no second framework | [ARCH] reuse (CONF preamble L9; MVP §4 L330); extension map [PROPOSED] | CT-EXT-03 |
 | INV-EXT-76 | Receiving and reading one worker frame allocates at most `24 + max_control_body` bytes beyond the session's receive buffer (allocated once per session): the broker reads worker bodies in place, never materializes their `extensions` map, and refuses a message over the 16-entry cap (§3.12.2). Tenant code cannot make the broker allocate in proportion to what it sends | [PROPOSED] (0.13; WP-M0-15 T1-03 OP-4: under prost decoding a 64 KiB `extensions` flood allocated 19.81 × the limit, one entry beside a body-filling string 1.009 ×, a body-filling `bytes` field 1.999 ×) | CT-EXT-84 |
 | INV-EXT-77 | The empty-plan path takes no exclusive lock and writes no memory shared between request threads, so its cost does not grow with request concurrency: `plan()` returns `PlanRef::Empty` as a value, and the resolver's hit path reads only the calling thread's map and a shared invalidation epoch. A bound bucket's plan is outside this rule: its `Arc` refcount is shared by requests to that bucket | [PROPOSED] (0.14; WP-M0-15 OP-5: under 0.13 a locked shared map was over 1 µs p99 from 4 threads and an `Arc` of one shared empty plan from 16, on a 64-thread x86_64 builder) | CT-EXT-43 |
+| INV-EXT-78 | Until an implementation of `ProcessingAuthority::check_required_receipts` (guard G6) exists, `check_pipeline` (guard G5) refuses every non-empty plan with `EXT_UNSUPPORTED` and passes the empty plan with no lookup, so a plan that needs receipts never publishes without the receipt check (§3.15.1) | [PROPOSED] (0.15; fail closed; implements [ARCH] INV-EXT-18 and SEAM-05 G6 (MVP §9 L596) while G6 is staged) | CT-EXT-85 |
+| INV-EXT-79 | The zero-plugin host, whose `plan()` returns the empty plan for every bucket without a lookup, is wired only while no installation or binding can exist on the node; the change that makes a binding creatable replaces it in that same change, and once OD-EXT-35's pin exists its `plan()` refuses a bucket whose pin is not empty (§3.15.1) | [PROPOSED] (0.15; keeps [ARCH] INV-EXT-19: a required gate never vanishes because its runtime is missing) | CT-EXT-85 |
 
 ## 5 Versioning and compatibility
 
@@ -2968,7 +2999,7 @@ Trusted providers in shared processes are part of the baseline TCB [ARCH] (MVP �
 |---|---|---|
 | Empty and metadata-hook overhead | Measured in M0 and part of its exit evidence | [ARCH] (MVP §21 L1570) |
 | No-binding fast path | Cached empty plan; no worker RPC, body copy or lookup; measured | [ARCH] (MKT §12 L600; MVP §18 L1257) |
-| Target for the empty plan | One cache lookup and no heap allocation per request; ≤ 1 µs p99 added on BF3 Arm cores, and not growing with concurrency: ≤ 1 µs p99 added at 16 concurrent request threads, the BF3's core count (0.14) | [PROPOSED], M0 measurement |
+| Target for the empty plan | One cache lookup and no heap allocation per request; ≤ 1 µs p99 added on BF3 Arm cores, and not growing with concurrency: ≤ 1 µs p99 added at 16 concurrent request threads, the BF3's core count (0.14). The p99 is taken over per-call means of batches of K calls (`hook_overhead`: K = 1 000); K = 1 is the stricter per-call form, and every measurement states its K (0.15) | [PROPOSED], M0 measurement |
 | Metadata gates | Small bounded invocation; bulk payload keeps its accelerated route | [ARCH] (MKT §12 L601) |
 | Body inspection | Bounded streaming buffers or qualified mapped windows; copies, memory bandwidth, isolation and compute accounted | [ARCH] (MKT §12 L603) |
 | Trusted providers | Direct/batched, no mandatory per-chunk RPC or cross-process copy; benchmark against the direct path | [ARCH] (MKT §12 L606; MVP §4 L343) |
@@ -3071,7 +3102,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-40 | Fan-out, hop count and cycle bounds; generated prefixes excluded by default; no self-trigger loop | real-card | M1 |
 | CT-EXT-41 | Consumer behind retained outbox history becomes `Suspended(feed-gap)`; no silent skip | real-card | M1 |
 | CT-EXT-42 | LB restart and LB member failover neither erase plugin state nor revive cancelled jobs | real-card (restart), multi-card (failover) | M1 |
-| CT-EXT-43 | No-binding fast path overhead measured; standard DELETE/LIST/GET continue with unrelated packages disabled. Since 0.14 (INV-EXT-77) also under concurrency: ≤ 1 µs p99 added at 16 concurrent request threads (the BF3's cores). Off card, `hook_overhead m3c` checks the same arm at 1-32 threads on a builder; that is builder evidence and never satisfies the real-card row | real-card | M0 (measure), M1 |
+| CT-EXT-43 | No-binding fast path overhead measured; standard DELETE/LIST/GET continue with unrelated packages disabled. Since 0.14 (INV-EXT-77) also under concurrency: ≤ 1 µs p99 added at 16 concurrent request threads (the BF3's cores). Off card, `hook_overhead m3c` checks the same arm at 1-32 threads on a builder; that is builder evidence and never satisfies the real-card row. The p99 is over per-call means of batches of K calls, and each run states its K (§8, 0.15) | real-card | M0 (measure), M1 |
 | CT-EXT-44 | Selected but missing provider returns `EXT_PROVIDER_MISSING` (`plugin_missing`) and a failed one `EXT_PROVIDER_UNAVAILABLE` (`provider_unavailable`); no `none`, raw or weaker fallback | real-card | DEV-3 |
 | CT-EXT-45 | Eight dedup/compression/encryption combinations with unselected packages physically absent; no KMS call on `none` (MVP §18 test 34) | real-card | M1 |
 | CT-EXT-46 | Trusted providers: measured dispatch per batch; no per-chunk RPC/copy; `cdylib` vs static comparison | real-card | M0 |
@@ -3113,6 +3144,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-82 | Package-manifest schema (0.9): valid `extension` and `privileges` fixtures pass `schemas/records/ext-package-manifest.v1.schema.json` under an independent JSON Schema 2020-12 validator and the existing V10/V12 checks; each invalid fixture fails at its recorded instance path and keyword; the schema uses only the reference subset's keywords | golden-fixture | M0 |
 | CT-EXT-83 | V8 byte rules (0.11, §3.6.1), each a refusal paired with an acceptance through the real verifier: (a) an entrypoint without a build record ⇒ `foreign_language_worker`, with a bound record ⇒ passes V8; (b) `libstdc++.so.6` needed and not declared ⇒ `foreign_language_worker`, declared with that `soname` ⇒ passes; (c) `libfoo.so.1` needed and not declared ⇒ `undeclared_native_dependency`, declared ⇒ passes, a name-prefix near miss (`libfoo.so.1` vs a declared `libfoo.so.2`) ⇒ refused, the other triple's loader ⇒ refused; (d) a `data/` file starting `#!` or with the ELF magic ⇒ `foreign_language_worker`, a `data/` file of other bytes ⇒ passes. Both verifiers (SEAM-19 F24 goldens) | golden-fixture, unit | M0 |
 | CT-EXT-84 | Worker-message `extensions` cap and allocation bound (0.13, §3.12.2, INV-EXT-76). (a) DENY: a `HELLO`, `INVOKE_RESULT` or `PING` with 17 entries, duplicate keys included, is refused as a protocol violation and closes the session, and the reader allocates nothing for it. (b) PRESERVE: the same messages with 16 entries are read (the session opens, the decision comes back, the `PING` is answered), and a critical entry among 16 is still refused (INV-EXT-75). (c) For every worst-case body at `max_control_body` (a flood, 16 entries beside a body-filling string or reason, a body-filling `bytes` field, growing duplicate strings), receiving the frame allocates at most `24 + max_control_body` bytes beyond the receive buffer. (d) The reader agrees with prost field by field: on the golden fixtures, including `hello-16-extensions.hex` and `hello-17-extensions.hex`, on a table of decoding-rule cases, and in the `ext-worker-session` fuzz target (oracle O5) | golden-fixture, unit, fuzz | M0 |
+| CT-EXT-85 | Zero-plugin host and the staged G5 (0.15, §3.15.1, INV-EXT-78, INV-EXT-79). (a) PRESERVE: `plan()` returns the empty plan for every `PlanOperation`, and G5 passes it. (b) DENY: G5 refuses a non-empty plan, with a required gate or without one, with `EXT_UNSUPPORTED`. (c) The W1 plan plus G5 allocate nothing over 10 000 writes, with the counting-allocator controls of CT-EXT-43. (d) The host is usable as `Arc<dyn HookDispatcher>` and `Arc<dyn ProcessingAuthority>`. The trait-level call with a minted `RequestContext` is the kernel's engine test | unit | DEV-0 |
 
 
 ## 11 Related seams
@@ -3342,6 +3374,7 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 |---|---|
 | Kernel plus versioned extension contracts from the first implementation; kernel functions | MVP §1 L12; MVP §20 L1432-L1438 |
 | The worker-message `extensions` cap and the in-place reader (§3.12.1, §3.12.2, INV-EXT-76, CT-EXT-84) | WP-M0-15 design note OP-4 (T1-03, #434); XO GO, 3 November 2026; allocation measured with `nv-stx-alloc-count` (SEAM-01 CT-WS-56) |
+| The zero-plugin dispatch and authority surface, staged traits and fail-closed G5 (§3.1, §3.10.1, §3.15.1, §3.20.2, §3.30, INV-EXT-78, INV-EXT-79, CT-EXT-85) | `PLANS/implementation/notes/D36-WP-D0-13-engine-plan.md` §1 (consumer); lane nv-stx's answers, 3 November 2026 (G6 staged; refuse a non-empty plan at G5 until it exists); MVP §9 L596 (G5, G6); nv-stx7's #456 review (p99 definition, cache scope) |
 | `PlanRef`, the per-thread plan cache and the concurrency criterion (§3.10.1, §3.20.2, §8, INV-EXT-77, CT-EXT-43, OD-EXT-35) | WP-M0-15 design note OP-5 (M3c, #452); XO GO, 3 November 2026 ("D36 hot-path work"); `hook_overhead m3c` builder runs `evidence/runs/wp-m0-15-m3c-builder-20261103/` and `evidence/runs/seam16-0.14-m3c-builder-20261103/` (builder evidence, not card evidence) |
 | Five subsystem contracts are part of M0/M1 | MVP §4 L300 |
 | Contracts are proposed greenfield | CHECK L140-L144, L153 |
@@ -3436,3 +3469,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.12 | 2 November 2026 | One spelling for the development data-disk qualifier (OQ-D1-10, SEAM-16 half; owed to nv-stx4's WP-D2-11 evidence-bundle linter). §9 and CT-EXT-72 used the label `dev-only:host-nvmeof`, while run records carry SEAM-01 §3.20's registered `dev_limitations` value `data-disk-nvme-of-host-exported` (`nv-stx-testkit::evidence::DEV_LIMITATIONS`); two spellings let a linter and a reader disagree on whether a storage-backed fsp01 result is labelled. §9 (preamble and the DEV-0..DEV-2 rows) and CT-EXT-72 now cite the SEAM-01 value only; CT-EXT-72's labels are `real-card`, `multi-card` and `unit`, plus that limitation for storage-backed results. No INV, CT or OD ID added or retired; CT-EXT-72's level and stage unchanged. OQ-D1-10 stays open for SEAM-17's spelling. The same PR adds DCR-12 (the WP-M0-15 seccomp allowlist card re-run, glibc 2.39) to `PLANS/implementation/DEFERRED-CARD-RERUNS.md` (XO, operator ruling A) |
 | 0.13 | 3 November 2026 | A worker message's `extensions` cap and an allocation bound for worker frames, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-4 (HELD). T1-03 (#434) measured that a 64 KiB worker body made of `extensions` entries made the broker allocate 19.81 × `24 + max_control_body` under prost decoding. The probes for this change showed that no entry cap alone fixes that: one entry beside a body-filling string already allocates 1.009 ×, and a body-filling `bytes` field 1.999 ×. §3.12.2 gains the rule "at most 16 `extensions` entries per worker message, refused at the 17th, as a protocol violation". §3.12.1's code-generation row now says the broker reads worker bodies with an allocation-free reader (`rpc::recv`), held to prost by the golden fixtures and a differential fuzz oracle. New INV-EXT-76 (receiving one worker frame allocates at most `24 + max_control_body` beyond the receive buffer) and CT-EXT-84; new golden fixtures `hello-16-extensions.hex` and `hello-17-extensions.hex` (meta key `cap: over`). Measured after the change: at most 140 bytes more than a golden HELLO, and 337 bytes for an `INVOKE_RESULT` at the cap. No OD, error code or route added; no ID renumbered or retired. The skill checklist's CT-EXT-72 row also reads "a limitation recorded with the result" instead of "beside the label" (nv-stx's LOW on #408) |
 | 0.14 | 3 November 2026 | A concurrent empty-plan path, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-5 ("D36 hot-path work", HELD). M3c (#452) measured that on a zero-plugin cluster every request resolves to one shared empty plan. A shared map behind a lock was over the §8 1 µs p99 from 4 concurrent threads, and 0.13's `plan() -> Arc<PipelinePlan>` was over from 16 (the shared refcount), on a 64-thread x86_64 builder. Changes: §3.10.1 gives `PlanRef` (`Empty` as a value, `Bound(Arc<PipelinePlan>)`) and a per-request-thread LRU whose hit path takes no exclusive lock and writes nothing shared (invalidation by a shared epoch, coarse); §3.20.2 `plan()` returns `PlanRef`; §8 and CT-EXT-43 gain the concurrency criterion at 16 threads; new INV-EXT-77; new OD-EXT-35 (a lookup-free zero-plugin path; lane nv-stx, SEAM-02/05 owner, ruled (a′): a `BindingSetPin { generation, empty }` in SEAM-02 `BucketContext`, with no sentinel because of INV-DM-22; its SEAM-02/05 text follows; not blocking). Measured after the change (`hook_overhead m3c`, two release runs, builder evidence): the `plan_cache` arm's p99 is 23-40 ns at every thread count from 1 to 64. `rpc::recv` gains the comment nv-stx4 asked for on #444. No error code or route added; no ID renumbered or retired |
+| 0.15 | 3 November 2026 | The D36 zero-plugin dispatch and authority surface, lane nv-stx6 (XO: "D36 request-path items first"; consumer lane nv-stx's WP-D0-13 write engine, whose plan §1 listed `ProcessingAuthority` as missing from `nv-stx-extension-api`). (1) §3.1 and §3.10.1: `PlanOperation`, `PlanStep`, `PipelinePlan` and `PlanRef` move to their §3.1 home `nv-stx-extension-api::plan`, so the kernel and object-io can name them; `PipelinePlan`/`PlanStep` are staged to the resolver prototype's fields until WP-D1-07. (2) §3.20.2: `HookDispatcher` with `plan()` only; the other methods arrive with WP-D1-07 as boxed futures, so the trait stays dyn-compatible. (3) §3.15.1: `ProcessingAuthority::check_pipeline` (G5) takes `&PlanRef` (the empty plan is a value); the other methods are staged (nv-stx's ruling: G6 and its types arrive with the receipts). New INV-EXT-78 (G5 refuses every non-empty plan until G6 exists; fail closed) and INV-EXT-79 (the zero-plugin host only while no binding can exist), CT-EXT-85. (4) nv-stx7's #456 advisories: CT-EXT-43 and §8 define the p99 over per-call means of batches of K calls; §3.10.1 and §3.30 name one cache per extension host and its ceiling (`plan()` never on a blocking pool); the §3.30 row no longer says "per service instance". No error code, route or OD added; no ID renumbered or retired |
