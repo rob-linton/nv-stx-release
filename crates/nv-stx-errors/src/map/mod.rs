@@ -2,3 +2,5 @@
 //! no success branch (INV-ERR-01).
 
 pub mod cli;
+#[cfg(feature = "serde")]
+pub mod problem;

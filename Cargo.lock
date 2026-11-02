@@ -1823,6 +1823,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-errors"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-extension"
@@ -1997,6 +2001,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-errors",
  "serde",
  "serde_json",
 ]

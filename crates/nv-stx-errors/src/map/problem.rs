@@ -1,0 +1,535 @@
+//! The management problem document model (SEAM-20 §3.21; SEAM-17 §3.8 uses it unchanged).
+//!
+//! RFC 9457 `application/problem+json` with the nv-stx extension members. This module is the data model with its
+//! serde form only (feature `serde`): rendering an `NvStxError` into a `Problem` for an audience (the per-kind title
+//! and status table, detail templates, redaction) comes with a later slice. Unlike the renderers in `map`, the
+//! model owns `String`s.
+//!
+//! - Reading is tolerant: an unknown member is ignored (SEAM-17 §5 "Response schemas"). That includes `partial`,
+//!   which this model does not carry until `PartialOutcome` exists (SEAM-20 §3.18).
+//! - Emitting is strict: only §3.21 members are written, and a document that breaks a §3.21 rule is refused with a
+//!   serialization error rather than written (see [`Problem::check`]).
+//! - `retry.class`, `effect` and `reconcile.kind` are closed vocabularies; an unknown value is refused on read.
+//!   `code` stays a string, because SEAM-17 §5 has clients treat an unknown code by its HTTP status class.
+
+use std::collections::BTreeMap;
+
+use serde::de::Error as _;
+use serde::ser::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{Effect, RetryClass};
+
+/// Prefix of `type`: the member is `urn:nv-stx:problem:<code>` (SEAM-20 §3.21).
+pub const TYPE_PREFIX: &str = "urn:nv-stx:problem:";
+/// Most `field_errors` entries in one document (SEAM-20 §3.21).
+pub const MAX_FIELD_ERRORS: usize = 64;
+/// Longest `title`, in characters (SEAM-20 §3.21).
+pub const MAX_TITLE_CHARS: usize = 120;
+/// Longest `detail`, in characters (SEAM-20 §3.21).
+pub const MAX_DETAIL_CHARS: usize = 512;
+
+/// A management problem document (SEAM-20 §3.21).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Problem {
+    /// `type`: `urn:nv-stx:problem:<code>`.
+    #[serde(rename = "type")]
+    pub type_uri: String,
+    /// Fixed per kind, at most 120 characters.
+    pub title: String,
+    /// HTTP status (SEAM-20 §3.21 per-kind table, or the code's approved override).
+    pub status: u16,
+    /// `ErrorKind` public code.
+    pub code: String,
+    /// Registered code name (`MGT_FIELD_INVALID`, ...); omitted when it would disclose foreign state.
+    #[serde(default)]
+    pub detail_code: Option<String>,
+    /// Rendered registry template for the audience, at most 512 characters.
+    pub detail: String,
+    /// `rq_` text form of the SEAM-02 `RequestId`.
+    pub request_id: String,
+    /// What the caller may do next.
+    pub retry: ProblemRetry,
+    /// What may already have happened.
+    pub effect: Effect,
+    /// Required when `effect` is `unknown` (INV-ERR-13).
+    #[serde(default)]
+    pub reconcile: Option<ProblemReconcile>,
+    /// The asynchronous operation involved, if any; never grants access to another scope.
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    /// One entry per offending field, for kind `validation_failed`; omitted when empty.
+    #[serde(default)]
+    pub field_errors: Vec<FieldError>,
+    /// Registered parameters rendered for the audience (for example `params.missing`).
+    #[serde(default)]
+    pub params: Option<BTreeMap<String, ParamValue>>,
+    /// Operator audience only: the rejecting guard.
+    #[serde(default)]
+    pub guard: Option<String>,
+    /// Operator audience only: where the error originated.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Operator audience only: the vendor status.
+    #[serde(default)]
+    pub vendor: Option<String>,
+}
+
+/// `retry`: `{class, after_ms?}` (SEAM-20 §3.21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemRetry {
+    /// The SEAM-20 `RetryClass`, snake case.
+    pub class: RetryClass,
+    /// Server hint in milliseconds, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u64>,
+}
+
+/// `reconcile`: `{kind, id}` (SEAM-20 §3.21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemReconcile {
+    /// What `id` names.
+    pub kind: ProblemReconcileKind,
+    /// Own-scope identifier of that kind.
+    pub id: String,
+}
+
+/// The `reconcile.kind` vocabulary (SEAM-20 §3.21). `commit` is operator audience only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemReconcileKind {
+    /// An asynchronous operation.
+    Operation,
+    /// An idempotency record.
+    Idempotency,
+    /// An upload session.
+    Upload,
+    /// A job.
+    Job,
+    /// A commit identity (operator only).
+    Commit,
+}
+
+/// One field error (SEAM-20 §3.21; PCFG §4 L93). Never echoes a credential, foreign ID or sensitive value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldError {
+    /// Registered code (`MGT_FIELD_NOT_INTEGER`, ...).
+    pub code: String,
+    /// Stable field ID.
+    pub field_id: String,
+    /// JSON Pointer into the submitted document.
+    pub pointer: String,
+    /// Digest of the schema the field was checked against.
+    pub schema_digest: String,
+    /// The violated constraint.
+    pub constraint: String,
+    /// Safe correction information.
+    pub correction: String,
+}
+
+/// A `params` value. Exact values only: strings, integers, booleans, lists and maps. A JSON float or `null` is
+/// refused, so no value is ever round-tripped through `f64` (SEAM-17 §3.3 "Numbers").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ParamValue {
+    /// `true` or `false`.
+    Bool(bool),
+    /// A non-negative integer.
+    Unsigned(u64),
+    /// A negative integer.
+    Signed(i64),
+    /// A string.
+    Text(String),
+    /// A list.
+    List(Vec<ParamValue>),
+    /// A map with string keys, in key order.
+    Map(BTreeMap<String, ParamValue>),
+}
+
+/// Why a document may not be emitted (SEAM-20 §3.21 rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProblemRuleViolation {
+    /// `type` is not `urn:nv-stx:problem:<code>`.
+    TypeMismatch,
+    /// `status` is not an HTTP error status (400-599).
+    StatusNotError,
+    /// `title` is longer than 120 characters.
+    TitleTooLong,
+    /// `detail` is longer than 512 characters.
+    DetailTooLong,
+    /// More than 64 field errors.
+    TooManyFieldErrors,
+    /// `effect = unknown` without `reconcile` (INV-ERR-13).
+    UnknownEffectWithoutReconcile,
+    /// `effect = partial` needs the `partial` member, which waits for `PartialOutcome` (SEAM-20 §3.18).
+    PartialNotModelled,
+}
+
+impl ProblemRuleViolation {
+    /// Short description, used as the serialization error text.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::TypeMismatch => "problem type is not urn:nv-stx:problem:<code>",
+            Self::StatusNotError => "problem status is not 400-599",
+            Self::TitleTooLong => "problem title is longer than 120 characters",
+            Self::DetailTooLong => "problem detail is longer than 512 characters",
+            Self::TooManyFieldErrors => "problem has more than 64 field errors",
+            Self::UnknownEffectWithoutReconcile => "effect unknown requires reconcile (INV-ERR-13)",
+            Self::PartialNotModelled => "effect partial requires PartialOutcome, not modelled yet",
+        }
+    }
+}
+
+impl Problem {
+    /// Checks the SEAM-20 §3.21 rules a document must meet before it is emitted.
+    pub fn check(&self) -> Result<(), ProblemRuleViolation> {
+        if self.type_uri.strip_prefix(TYPE_PREFIX) != Some(self.code.as_str()) {
+            return Err(ProblemRuleViolation::TypeMismatch);
+        }
+        if !(400..=599).contains(&self.status) {
+            return Err(ProblemRuleViolation::StatusNotError);
+        }
+        if self.title.chars().count() > MAX_TITLE_CHARS {
+            return Err(ProblemRuleViolation::TitleTooLong);
+        }
+        if self.detail.chars().count() > MAX_DETAIL_CHARS {
+            return Err(ProblemRuleViolation::DetailTooLong);
+        }
+        if self.field_errors.len() > MAX_FIELD_ERRORS {
+            return Err(ProblemRuleViolation::TooManyFieldErrors);
+        }
+        match self.effect {
+            // SEAM-20 INV-ERR-13: an unknown effect always carries the identity to reconcile by.
+            Effect::Unknown if self.reconcile.is_none() => {
+                Err(ProblemRuleViolation::UnknownEffectWithoutReconcile)
+            }
+            Effect::Partial => Err(ProblemRuleViolation::PartialNotModelled),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The emitted form: exactly the §3.21 members, absent options and an empty `field_errors` omitted.
+#[derive(Serialize)]
+struct ProblemOut<'a> {
+    #[serde(rename = "type")]
+    type_uri: &'a str,
+    title: &'a str,
+    status: u16,
+    code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail_code: Option<&'a str>,
+    detail: &'a str,
+    request_id: &'a str,
+    retry: &'a ProblemRetry,
+    effect: Effect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconcile: Option<&'a ProblemReconcile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
+    field_errors: &'a [FieldError],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a BTreeMap<String, ParamValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vendor: Option<&'a str>,
+}
+
+impl Serialize for Problem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.check().map_err(|v| S::Error::custom(v.describe()))?;
+        ProblemOut {
+            type_uri: &self.type_uri,
+            title: &self.title,
+            status: self.status,
+            code: &self.code,
+            detail_code: self.detail_code.as_deref(),
+            detail: &self.detail,
+            request_id: &self.request_id,
+            retry: &self.retry,
+            effect: self.effect,
+            reconcile: self.reconcile.as_ref(),
+            operation_id: self.operation_id.as_deref(),
+            field_errors: &self.field_errors,
+            params: self.params.as_ref(),
+            guard: self.guard.as_deref(),
+            origin: self.origin.as_deref(),
+            vendor: self.vendor.as_deref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for RetryClass {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for RetryClass {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        RetryClass::ALL
+            .into_iter()
+            .find(|c| c.name() == name)
+            .ok_or_else(|| D::Error::custom("unknown retry class"))
+    }
+}
+
+impl Serialize for Effect {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Effect {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Effect::ALL
+            .into_iter()
+            .find(|e| e.name() == name)
+            .ok_or_else(|| D::Error::custom("unknown effect"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// The SEAM-20 §3.21 example, copied from the seam document (the `schema_digest` ellipsis kept as written).
+    const SEAM20_EXAMPLE: &str = r#"{
+      "type": "urn:nv-stx:problem:validation_failed",
+      "title": "Request validation failed",
+      "status": 422,
+      "code": "validation_failed",
+      "detail_code": "MGT_FIELD_INVALID",
+      "detail": "One or more configuration fields are invalid.",
+      "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+      "retry": { "class": "no" },
+      "effect": "none",
+      "field_errors": [
+        { "code": "MGT_FIELD_NOT_INTEGER", "field_id": "batch_size", "pointer": "/batch_size",
+          "schema_digest": "sha256:9f2c…", "constraint": "type integer, minimum 1, maximum 64",
+          "correction": "Use an integer between 1 and 64." }
+      ]
+    }"#;
+
+    /// The SEAM-17 §3.8 example, copied from the seam document.
+    const SEAM17_EXAMPLE: &str = r#"{
+      "type": "urn:nv-stx:problem:feature_not_installed",
+      "title": "Feature not installed",
+      "status": 501,
+      "code": "feature_not_installed",
+      "detail_code": "ERR_FEATURE_NOT_INSTALLED",
+      "detail": "Tenant administration requires the product administration provider.",
+      "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
+      "retry": {"class": "after_change"},
+      "effect": "none",
+      "params": {"missing": [{"feature_id": "API-B04", "provider_role": "product_admin"}]}
+    }"#;
+
+    /// Every top-level member SEAM-20 §3.21 defines.
+    const MEMBERS: [&str; 17] = [
+        "type",
+        "title",
+        "status",
+        "code",
+        "detail_code",
+        "detail",
+        "request_id",
+        "retry",
+        "effect",
+        "reconcile",
+        "operation_id",
+        "field_errors",
+        "partial",
+        "params",
+        "guard",
+        "origin",
+        "vendor",
+    ];
+
+    fn round_trip(doc: &str) -> (Problem, Value) {
+        let original: Value = serde_json::from_str(doc).unwrap();
+        let problem: Problem = serde_json::from_str(doc).unwrap();
+        let emitted = serde_json::to_value(&problem).unwrap();
+        assert_eq!(
+            emitted, original,
+            "emitted document differs from the seam example"
+        );
+        (problem, emitted)
+    }
+
+    #[test]
+    fn seam20_example_round_trips() {
+        let (p, _) = round_trip(SEAM20_EXAMPLE);
+        assert_eq!(p.retry.class, RetryClass::No);
+        assert_eq!(p.effect, Effect::None);
+        assert_eq!(p.field_errors[0].field_id, "batch_size");
+    }
+
+    #[test]
+    fn seam17_example_round_trips_with_params() {
+        let (p, _) = round_trip(SEAM17_EXAMPLE);
+        assert_eq!(p.retry.class, RetryClass::AfterChange);
+        let missing = &p.params.as_ref().unwrap()["missing"];
+        let ParamValue::List(items) = missing else {
+            panic!("missing is not a list")
+        };
+        let ParamValue::Map(first) = &items[0] else {
+            panic!("missing[0] is not a map")
+        };
+        assert_eq!(
+            first["provider_role"],
+            ParamValue::Text("product_admin".into())
+        );
+    }
+
+    #[test]
+    fn emitted_members_are_section_3_21_members_only() {
+        for doc in [SEAM20_EXAMPLE, SEAM17_EXAMPLE] {
+            let (_, v) = round_trip(doc);
+            for k in v.as_object().unwrap().keys() {
+                assert!(
+                    MEMBERS.contains(&k.as_str()),
+                    "member {k} is not a SEAM-20 §3.21 member"
+                );
+            }
+            // The retired members never appear (SEAM-17 §3.8, CT-MGT-65).
+            for gone in [
+                "errors",
+                "hint",
+                "retry_after_ms",
+                "missing",
+                "authority_scope",
+            ] {
+                assert!(v.get(gone).is_none(), "{gone} emitted");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_members_are_ignored_on_read_and_not_re_emitted() {
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["future_member"] = json!({"x": 1});
+        v["partial"] = json!({"succeeded": 1, "failed": 1});
+        let p: Problem = serde_json::from_value(v).unwrap();
+        let out = serde_json::to_value(&p).unwrap();
+        assert!(out.get("future_member").is_none());
+        assert!(out.get("partial").is_none());
+        assert_eq!(out, serde_json::from_str::<Value>(SEAM17_EXAMPLE).unwrap());
+    }
+
+    #[test]
+    fn closed_vocabularies_refuse_unknown_values() {
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["retry"]["class"] = json!("sometimes");
+        assert!(serde_json::from_value::<Problem>(v).is_err());
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["effect"] = json!("maybe");
+        assert!(serde_json::from_value::<Problem>(v).is_err());
+        // PRESERVE: every registered name decodes.
+        for c in RetryClass::ALL {
+            let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+            v["retry"]["class"] = json!(c.name());
+            assert_eq!(serde_json::from_value::<Problem>(v).unwrap().retry.class, c);
+        }
+    }
+
+    #[test]
+    fn unknown_effect_requires_reconcile() {
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.effect = Effect::Unknown;
+        assert_eq!(
+            p.check(),
+            Err(ProblemRuleViolation::UnknownEffectWithoutReconcile)
+        );
+        assert!(serde_json::to_value(&p).is_err());
+        p.reconcile = Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Operation,
+            id: "op_x".into(),
+        });
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["reconcile"], json!({"kind": "operation", "id": "op_x"}));
+        assert_eq!(v["effect"], json!("unknown"));
+    }
+
+    #[test]
+    fn partial_effect_is_read_but_never_emitted() {
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["effect"] = json!("partial");
+        let p: Problem = serde_json::from_value(v).unwrap();
+        assert_eq!(p.effect, Effect::Partial);
+        assert!(serde_json::to_value(&p).is_err());
+    }
+
+    #[test]
+    fn emit_rules_refuse_and_preserve() {
+        let ok: Problem = serde_json::from_str(SEAM20_EXAMPLE).unwrap();
+        assert_eq!(ok.check(), Ok(()));
+        let mut p = ok.clone();
+        p.type_uri = "about:blank".into();
+        assert_eq!(p.check(), Err(ProblemRuleViolation::TypeMismatch));
+        let mut p = ok.clone();
+        p.status = 200;
+        assert_eq!(p.check(), Err(ProblemRuleViolation::StatusNotError));
+        let mut p = ok.clone();
+        p.title = "t".repeat(MAX_TITLE_CHARS + 1);
+        assert_eq!(p.check(), Err(ProblemRuleViolation::TitleTooLong));
+        p.title = "t".repeat(MAX_TITLE_CHARS);
+        assert_eq!(p.check(), Ok(()));
+        let mut p = ok.clone();
+        p.detail = "d".repeat(MAX_DETAIL_CHARS + 1);
+        assert_eq!(p.check(), Err(ProblemRuleViolation::DetailTooLong));
+        let mut p = ok.clone();
+        p.field_errors = vec![ok.field_errors[0].clone(); MAX_FIELD_ERRORS + 1];
+        assert_eq!(p.check(), Err(ProblemRuleViolation::TooManyFieldErrors));
+        p.field_errors.truncate(MAX_FIELD_ERRORS);
+        assert_eq!(p.check(), Ok(()));
+    }
+
+    #[test]
+    fn params_refuse_floats_and_null_and_keep_exact_integers() {
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["params"] = json!({"ratio": 0.5});
+        assert!(serde_json::from_value::<Problem>(v).is_err());
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["params"] = json!({"x": null});
+        assert!(serde_json::from_value::<Problem>(v).is_err());
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["params"] = json!({"big": u64::MAX, "neg": -5, "flag": true});
+        let p: Problem = serde_json::from_value(v.clone()).unwrap();
+        let params = p.params.as_ref().unwrap();
+        assert_eq!(params["big"], ParamValue::Unsigned(u64::MAX));
+        assert_eq!(params["neg"], ParamValue::Signed(-5));
+        assert_eq!(serde_json::to_value(&p).unwrap(), v);
+    }
+
+    #[test]
+    fn empty_field_errors_and_absent_options_are_omitted() {
+        let p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        let v = serde_json::to_value(&p).unwrap();
+        for k in [
+            "field_errors",
+            "reconcile",
+            "operation_id",
+            "guard",
+            "origin",
+            "vendor",
+        ] {
+            assert!(v.get(k).is_none(), "{k} emitted");
+        }
+        let mut p2 = p.clone();
+        p2.retry.after_ms = Some(1500);
+        assert_eq!(
+            serde_json::to_value(&p2).unwrap()["retry"],
+            json!({"class": "after_change", "after_ms": 1500})
+        );
+    }
+}

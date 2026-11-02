@@ -6,6 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# SEAM-20 §3.1: L0 with no internal dependencies; only optional `serde` (and later `rand_core`). The `serde` feature
+# adds the §3.21 problem document model (`map::problem`); nv-stx-mgmt-api enables it (SEAM-17 0.8 §3.8).
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[features]
+serde = ["dep:serde"]
+
 [lints]
 workspace = true
 
