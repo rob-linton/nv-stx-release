@@ -23,6 +23,18 @@ const DATE: &str = "20130524T000000Z";
 /// Sign with #347 and return the request as it goes on the wire: the canonical URI (the once-encoded key) as the raw
 /// path, the signer's headers plus `Authorization`, `x-amz-date` and `x-amz-content-sha256`.
 fn signed(key: &str, query: &str, extra: &[(&str, &str)], payload: Payload) -> Owned {
+    signed_as(key, query, extra, payload, AKID, "us-east-1")
+}
+
+/// [`signed`] with a chosen access key ID and credential-scope region.
+fn signed_as(
+    key: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+    payload: Payload,
+    akid: &str,
+    region: &str,
+) -> Owned {
     let mut headers: Vec<(String, String)> = vec![("host".into(), "s3.amazonaws.com".into())];
     headers.extend(
         extra
@@ -37,14 +49,14 @@ fn signed(key: &str, query: &str, extra: &[(&str, &str)], payload: Payload) -> O
         payload,
     };
     let params = SigningParams {
-        region: "us-east-1",
+        region,
         service: "s3",
         amz_date: DATE,
         uri_mode: UriMode::S3,
         content_sha256_header: true,
         omit_session_token: false,
     };
-    let s = sign(&req, &params, &Credentials::new(AKID, EXAMPLE_SECRET)).unwrap();
+    let s = sign(&req, &params, &Credentials::new(akid, EXAMPLE_SECRET)).unwrap();
     let wire_path = s.canonical_request.split('\n').nth(1).unwrap().to_owned();
     let mut all: Vec<(Vec<u8>, Vec<u8>)> = headers
         .iter()
@@ -368,6 +380,119 @@ fn ct_s3_02_encoding_variants_share_one_canonical_form() {
     assert!(canonical(b"/b/%41", b"").is_ok());
     assert_eq!(canonical(b"/", b"a=1&&b=2"), Err(SigV4Error::UriMalformed));
     assert_eq!(canonical(b"/", b"a=%zz"), Err(SigV4Error::UriMalformed));
+}
+
+/// The signed path and the operation's key share one decoder (SEAM-07 §3.6.2, `http::pct::decode_each`). The same
+/// vectors as the `http::pct` unit suite, seen through the canonical request: each must decode exactly as the key path
+/// decodes it, then re-encode with the AWS rule.
+#[test]
+fn ct_s3_02_canonical_path_uses_the_shared_single_decoding() {
+    use nv_stx_cp_021_s3::http::pct::{PctError, decode_once};
+    let path_line = |path: &[u8]| {
+        let o = Owned {
+            method: b"GET".to_vec(),
+            path: path.to_vec(),
+            query: Vec::new(),
+            headers: vec![(b"host".to_vec(), b"h".to_vec())],
+        };
+        let pairs = o.pairs();
+        canonical_request(
+            &o.head(&pairs),
+            b"host",
+            b"UNSIGNED-PAYLOAD",
+            &mut Scratch::default(),
+        )
+        .map(|c| {
+            c.split(|&b| b == b'\n')
+                .nth(1)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default()
+        })
+    };
+    // (raw path, the key the shared decoder yields, the canonical path line)
+    let vectors: [(&[u8], &[u8], &[u8]); 5] = [
+        (b"/a%2Fb", b"/a/b", b"/a/b"),
+        (b"/%7e%7E~", b"/~~~", b"/~~~"),
+        (b"/a+b", b"/a+b", b"/a%2Bb"),
+        // decoded once: `%252F` is the key `%2F`, never `/`
+        (b"/%252F", b"/%2F", b"/%252F"),
+        // nothing is normalised
+        (b"/a//./b/../c/", b"/a//./b/../c/", b"/a//./b/../c/"),
+    ];
+    for (raw, key, line) in vectors {
+        assert_eq!(decode_once(raw).unwrap(), key, "{raw:?}");
+        assert_eq!(path_line(raw).unwrap(), line, "{raw:?}");
+    }
+    // the refusal set agrees too: every escape the key decoder refuses, the canonical path refuses
+    for bad in [&b"/%"[..], b"/a%", b"/%2", b"/%G1", b"/%1G", b"/%%41"] {
+        assert_eq!(decode_once(bad), Err(PctError::MalformedEscape), "{bad:?}");
+        assert_eq!(path_line(bad), Err(SigV4Error::UriMalformed), "{bad:?}");
+    }
+}
+
+/// The credential-scope bounds are the nv-stx-s3 contract constants (SEAM-07 §3.6.4, INV-S3-11): a request signed by the
+/// independent signer with an access key ID and a region of exactly the bound verifies end to end; one byte more is
+/// refused at parse, before any credential lookup. The lengths come from the constants, so the test follows them.
+#[test]
+fn ct_s3_02_credential_scope_bounds_are_the_nv_stx_s3_constants() {
+    use nv_stx_s3::sigv4::{ACCESS_KEY_ID_MAX, SIGNING_REGION_MAX};
+    let akid = "A".repeat(ACCESS_KEY_ID_MAX);
+    let region = "r".repeat(SIGNING_REGION_MAX);
+    let req = signed_as("/bucket/key", "", &[], Payload::Unsigned, &akid, &region);
+    let verify_in = |r: &Owned| {
+        let pairs = r.pairs();
+        let head = r.head(&pairs);
+        let auth = parse_authorization(&head)?;
+        let k = k_signing(EXAMPLE_SECRET, "20130524", &region, "s3");
+        let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+        verify_header(
+            &head,
+            &auth,
+            &k,
+            &Expect {
+                region: region.as_bytes(),
+                now: &t,
+            },
+            &mut Scratch::default(),
+        )
+        .map(|v| (v.payload, auth.access_key_id.len(), auth.region.len()))
+    };
+    // PRESERVE: exactly the bound, end to end
+    assert_eq!(
+        verify_in(&req),
+        Ok((PayloadMode::Unsigned, ACCESS_KEY_ID_MAX, SIGNING_REGION_MAX))
+    );
+    let swap = |from: &str, to: &str| {
+        let mut r = req.clone();
+        let a = String::from_utf8(r.get("Authorization").unwrap().to_vec())
+            .unwrap()
+            .replacen(from, to, 1);
+        r.set("Authorization", &a);
+        r
+    };
+    // DENY: one byte over either bound is malformed at parse, before any lookup
+    let long_akid = swap(
+        &format!("Credential={akid}/"),
+        &format!("Credential={akid}A/"),
+    );
+    let long_region = swap(&format!("/{region}/"), &format!("/{region}r/"));
+    for r in [&long_akid, &long_region] {
+        let pairs = r.pairs();
+        assert_eq!(
+            parse_authorization(&r.head(&pairs)).map(|_| ()),
+            Err(SigV4Error::AuthHeaderMalformed)
+        );
+    }
+    // the swap itself is not what fails: the same edit at the bound passes. (The access key ID is not in the string to
+    // sign, only in the key lookup, which `SigningKeyProvider` does; this test supplies kSigning directly.)
+    let other_akid = swap(
+        &format!("Credential={akid}/"),
+        &format!("Credential={}/", "B".repeat(ACCESS_KEY_ID_MAX)),
+    );
+    assert_eq!(
+        verify_in(&other_akid),
+        Ok((PayloadMode::Unsigned, ACCESS_KEY_ID_MAX, SIGNING_REGION_MAX))
+    );
 }
 
 /// Secret canary: the signature and kSigning never appear in Debug output or errors (INV-RPC-19, INV-AUZ-42).

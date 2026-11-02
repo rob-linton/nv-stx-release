@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use common::{
     EXAMPLE_SECRET, EXAMPLE_TIME_MS, Owned, hex, k_signing, now, s3_chunked_example, sha256,
 };
+use nv_stx_cp_021_s3::http::aws_chunked::{ChunkError, Decoder, Event};
+use nv_stx_cp_021_s3::ingest::IngestHasher;
 use nv_stx_cp_021_s3::sigv4::{
     ChunkChain, EMPTY_SHA256, Expect, PayloadMode, Scratch, SigV4Error, canonical_request,
     parse_authorization, signature, string_to_sign, verify_header,
@@ -236,6 +238,156 @@ fn ct_s3_01_s3_chunked_example_end_to_end() {
     assert_eq!(
         chain.step(0, &EMPTY_SHA256, published[2].1.as_bytes()),
         Err(SigV4Error::ChunkSignatureMismatch)
+    );
+}
+
+/// The S3 chunked example's published chunks: (data length, chunk signature).
+const EXAMPLE_CHUNKS: [(usize, &str); 3] = [
+    (
+        65_536,
+        "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648",
+    ),
+    (
+        1_024,
+        "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497",
+    ),
+    (
+        0,
+        "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9",
+    ),
+];
+
+/// The aws-chunked wire form of `chunks` (`<hex size>;chunk-signature=<sig>\r\n<data>\r\n`, the final chunk
+/// `0;chunk-signature=<sig>\r\n\r\n`), with the example's data byte `a`.
+fn wire_body(chunks: &[(usize, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (len, sig) in chunks {
+        body.extend_from_slice(format!("{len:x};chunk-signature={sig}\r\n").as_bytes());
+        body.extend(std::iter::repeat_n(b'a', *len));
+        body.extend_from_slice(b"\r\n");
+    }
+    body
+}
+
+/// Why a driven body did not complete.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// The P1a decoder refused the framing.
+    Framing(ChunkError),
+    /// The chunk chain refused a step.
+    Signature(SigV4Error),
+    /// The input ran out before the body was complete: no completion may be claimed.
+    Incomplete,
+    /// The decoder took no bytes from non-empty input (a harness or decoder fault, never a pass).
+    Stalled,
+}
+
+/// Drive `body` through the real P1a pipeline into the chain, the way the lb will: `aws_chunked::Decoder` events,
+/// `IngestHasher` per-chunk digests, `ChunkChain::step` per chunk. `piece` is the network read size. A data chunk is
+/// stepped at its `ChunkEnd`; the final chunk arrives as `ChunkStart { size: 0 }` then `End`, with no `ChunkEnd`, so it
+/// is stepped at its `ChunkStart`. Completion needs the decoder's `End` **and** a finished chain; either alone is not
+/// completion.
+fn drive_example(body: &[u8], piece: usize) -> Result<([u8; 32], u64), Refused> {
+    let req = s3_chunked_example();
+    let pairs = req.pairs();
+    let head = req.head(&pairs);
+    let auth = parse_authorization(&head).unwrap();
+    let k = k_signing(EXAMPLE_SECRET, "20130524", "us-east-1", "s3");
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let expect = Expect {
+        region: b"us-east-1",
+        now: &t,
+    };
+    let verified = verify_header(&head, &auth, &k, &expect, &mut Scratch::default()).unwrap();
+    let mut chain = ChunkChain::new(&k, &verified, &auth);
+    let mut decoder = Decoder::new(66_560);
+    let mut hasher = IngestHasher::new(true);
+    let mut pending: Option<(u64, [u8; 64])> = None;
+    for mut rest in body.chunks(piece.max(1)) {
+        while !rest.is_empty() {
+            let (n, event) = decoder.feed(rest).map_err(Refused::Framing)?;
+            rest = &rest[n..];
+            match event {
+                Some(Event::ChunkStart { size: 0, signature }) => {
+                    let digest = hasher.end_chunk().unwrap();
+                    chain
+                        .step(0, &digest, &signature)
+                        .map_err(Refused::Signature)?;
+                }
+                Some(Event::ChunkStart { size, signature }) => pending = Some((size, signature)),
+                Some(Event::Data(data)) => hasher.absorb(data),
+                Some(Event::ChunkEnd) => {
+                    let (size, signature) = pending.take().unwrap();
+                    let digest = hasher.end_chunk().unwrap();
+                    chain
+                        .step(size, &digest, &signature)
+                        .map_err(Refused::Signature)?;
+                }
+                Some(Event::End) => {}
+                None if n == 0 => return Err(Refused::Stalled),
+                None => {}
+            }
+        }
+    }
+    if decoder.is_done() && chain.is_finished() {
+        Ok(hasher.finish())
+    } else {
+        Err(Refused::Incomplete)
+    }
+}
+
+/// Zero-length chunk finality end to end (WP-D0-16 S1a follow-up; #377 made finality "length 0" inside the chain):
+/// the real decoder and hasher feed the chain, and a body completes only through its final zero-length chunk.
+#[test]
+fn ct_s3_01_chunked_body_completes_only_through_the_zero_length_chunk() {
+    let body = wire_body(&EXAMPLE_CHUNKS);
+    // PRESERVE: whole, and in 7-byte network reads (every header, CRLF and data split), the body completes, and the
+    // stream digest and length equal an independent SHA-256 of the 66,560 decoded bytes
+    let expected = (sha256(&[b'a'; 66_560]), 66_560);
+    assert_eq!(drive_example(&body, body.len()), Ok(expected));
+    assert_eq!(drive_example(&body, 7), Ok(expected));
+
+    // DENY (a): truncated just before the final chunk's header, so no zero-length chunk ever arrives: not complete
+    let final_at = body.len() - wire_body(&EXAMPLE_CHUNKS[2..]).len();
+    assert_eq!(
+        drive_example(&body[..final_at], 7),
+        Err(Refused::Incomplete)
+    );
+    // ... and truncated inside the final chunk's closing CRLF: the chain has finished, the decoder has not
+    assert_eq!(
+        drive_example(&body[..body.len() - 1], 7),
+        Err(Refused::Incomplete)
+    );
+
+    // DENY (b): the data chunk's signature altered by one hex digit (framing still valid)
+    let mut bad = EXAMPLE_CHUNKS;
+    bad[1].1 = "1055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497";
+    assert_eq!(
+        drive_example(&wire_body(&bad), 7),
+        Err(Refused::Signature(SigV4Error::ChunkSignatureMismatch))
+    );
+
+    // DENY (c): a zero-length chunk declared while decoded bytes are still owed is refused at its header
+    let early = [EXAMPLE_CHUNKS[0], EXAMPLE_CHUNKS[2], EXAMPLE_CHUNKS[1]];
+    assert_eq!(
+        drive_example(&wire_body(&early), 7),
+        Err(Refused::Framing(ChunkError::LengthMismatch))
+    );
+    // ... and bytes after the final chunk are refused, never ignored
+    let mut trailing = body.clone();
+    trailing.extend_from_slice(b"0;chunk-signature=");
+    assert_eq!(
+        drive_example(&trailing, 7),
+        Err(Refused::Framing(ChunkError::TrailingBytes))
+    );
+
+    // DENY (d): the final chunk's signature altered while the framing stays valid. The decoder would reach `End`;
+    // the chain refuses the zero-length step, so completion is never claimed
+    let mut bad_final = EXAMPLE_CHUNKS;
+    bad_final[2].1 = "c6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9";
+    assert_eq!(
+        drive_example(&wire_body(&bad_final), 7),
+        Err(Refused::Signature(SigV4Error::ChunkSignatureMismatch))
     );
 }
 

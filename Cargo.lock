@@ -1794,6 +1794,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-locks",
+ "nv-stx-s3",
  "nv-stx-scenarios",
  "nv-stx-types",
 ]

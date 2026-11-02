@@ -1,6 +1,6 @@
 //! SigV4 canonical request, string to sign and signature (SEAM-07 §3.6.2). No normalisation of any kind: the path is
-//! decoded exactly once (the key's single decoding) and re-encoded with the AWS S3 rule, slashes kept; `+` is a
-//! literal plus in path and query. The exact AWS specification revision is the M0 pin (SEAM-07 §3.6.1).
+//! decoded exactly once by the shared decoder [`crate::http::pct`] (the key's single decoding) and re-encoded with
+//! the AWS S3 rule, slashes kept; `+` is a literal plus in path and query. The exact AWS specification revision is the M0 pin (SEAM-07 §3.6.1).
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hmac;
@@ -41,37 +41,6 @@ pub fn push_hex_lower(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn hex_value(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
-        b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
-        b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
-        _ => None,
-    }
-}
-
-/// Decode `%XX` escapes exactly once, calling `emit` per byte; `+` stays a literal plus. A malformed escape is
-/// refused (`S3_URI_INVALID`) before any lookup.
-fn decode_once(raw: &[u8], mut emit: impl FnMut(u8)) -> Result<(), SigV4Error> {
-    let mut it = raw.iter().copied();
-    while let Some(c) = it.next() {
-        if c == b'%' {
-            let hi = it
-                .next()
-                .and_then(hex_value)
-                .ok_or(SigV4Error::UriMalformed)?;
-            let lo = it
-                .next()
-                .and_then(hex_value)
-                .ok_or(SigV4Error::UriMalformed)?;
-            emit(hi.wrapping_shl(4) | lo);
-        } else {
-            emit(c);
-        }
-    }
-    Ok(())
-}
-
 /// AWS UriEncode of one byte: unreserved `A-Za-z0-9-._~` kept, `/` kept when `keep_slash`, everything else `%XX`
 /// in upper-case hex.
 fn encode_byte(b: u8, keep_slash: bool, out: &mut Vec<u8>) {
@@ -87,9 +56,13 @@ fn encode_byte(b: u8, keep_slash: bool, out: &mut Vec<u8>) {
     }
 }
 
-/// Append the canonical form of `raw` (decode once, re-encode) to `out`.
+/// Append the canonical form of `raw` (decode once, re-encode) to `out`. The decoding is CP-021's one percent-decoder,
+/// [`crate::http::pct::decode_each`], so the signed path and the operation's key can never disagree. A malformed escape
+/// is refused (`S3_URI_INVALID`) before any lookup; the bytes already appended are discarded with the error, because
+/// [`canonical_request`] clears its buffer before every build and returns nothing on `Err`.
 fn canonicalize(raw: &[u8], keep_slash: bool, out: &mut Vec<u8>) -> Result<(), SigV4Error> {
-    decode_once(raw, |b| encode_byte(b, keep_slash, out))
+    crate::http::pct::decode_each(raw, |b| encode_byte(b, keep_slash, out))
+        .map_err(|_| SigV4Error::UriMalformed)
 }
 
 fn push_canonical_query(

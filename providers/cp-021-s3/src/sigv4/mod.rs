@@ -23,11 +23,15 @@ pub use time::parse_amz_date;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_locks::time::QualifiedNow;
+use nv_stx_s3::sigv4::{ACCESS_KEY_ID_MAX, SIGNING_REGION_MAX};
 
 /// The skew window: ±15 min (SEAM-07 §3.6.3).
 pub const SKEW_MS: i64 = 900_000;
 /// Credential-scope terminator.
 const TERMINATOR: &[u8] = b"aws4_request";
+/// The credential-scope service's bound. nv-stx-s3 names no constant for it (only `s3` verifies, §3.6.2); the
+/// access-key and region bounds are the contract crate's `nv_stx_s3::sigv4` constants.
+const SERVICE_MAX: usize = 32;
 
 /// A request head exactly as received: method, raw path (before `?`), raw query (after `?`, without it) and header
 /// `(name, value)` byte pairs in received order. The CP-021 HTTP/1.1 head parser (P1) fills it; SigV4 needs the
@@ -153,11 +157,11 @@ impl std::error::Error for SigV4Error {}
 /// The parsed `Authorization: AWS4-HMAC-SHA256 Credential=…, SignedHeaders=…, Signature=…` header.
 #[derive(Clone, Copy)]
 pub struct AuthHeader<'a> {
-    /// The access key ID, as received (≤ 128 printable ASCII bytes).
+    /// The access key ID, as received (≤ [`nv_stx_s3::sigv4::ACCESS_KEY_ID_MAX`] printable ASCII bytes).
     pub access_key_id: &'a [u8],
     /// The credential-scope date `yyyymmdd`.
     pub date: [u8; 8],
-    /// The credential-scope region (≤ 32 printable ASCII bytes, no `/`).
+    /// The credential-scope region (≤ [`nv_stx_s3::sigv4::SIGNING_REGION_MAX`] printable ASCII bytes, no `/`).
     pub region: &'a [u8],
     /// The credential-scope service.
     pub service: &'a [u8],
@@ -288,10 +292,11 @@ pub fn parse_authorization<'a>(head: &RawRequestHead<'a>) -> Result<AuthHeader<'
     let date: [u8; 8] = date
         .try_into()
         .map_err(|_| SigV4Error::AuthHeaderMalformed)?;
-    let ok = printable_ascii(akid, 128)
+    // SEAM-07 INV-S3-11: the bounds are the contract crate's, so the parser and the SigningKeyProvider types agree
+    let ok = printable_ascii(akid, ACCESS_KEY_ID_MAX)
         && date.iter().all(u8::is_ascii_digit)
-        && printable_ascii(region, 32)
-        && printable_ascii(service, 32)
+        && printable_ascii(region, SIGNING_REGION_MAX)
+        && printable_ascii(service, SERVICE_MAX)
         && term == TERMINATOR;
     if !ok || !valid_signed_list(signed) {
         return Err(SigV4Error::AuthHeaderMalformed);
@@ -393,6 +398,11 @@ fn payload_mode(value: &[u8]) -> Result<PayloadMode, SigV4Error> {
 /// within ±15 min of trusted time on both sides of the qualified interval; `host` signed; `x-amz-content-sha256`
 /// present and of a known form; then the canonical request, string to sign and HMAC,
 /// compared in constant time.
+///
+/// **Caller contract:** `auth` is the result of [`parse_authorization`] on this same `head`. The INV-S3-25 refusal of
+/// an unsigned authority-bearing `x-nv-stx-*` header runs there, before any credential lookup (#379), and the signed
+/// header list is read from `auth`. An `auth` parsed from another head would skip that check for this one, so the lb
+/// parses and verifies one `RawRequestHead`, never a copy or a rebuilt one.
 ///
 /// # Errors
 /// [`SigV4Error`] for the first failed check.

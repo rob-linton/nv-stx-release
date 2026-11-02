@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 # SEAM-07 §3.6.3: skew is checked against SEAM-06 `QualifiedNow` (trusted time), never the realtime clock
 nv-stx-locks = { workspace = true }
+# SEAM-07 §3.6.4: the credential-scope bounds (`sigv4::ACCESS_KEY_ID_MAX`, `SIGNING_REGION_MAX`) come from the contract
+# crate, so the parser and the `SigningKeyProvider` types cannot disagree
+nv-stx-s3    = { workspace = true }
 # SEAM-07 §3.6.2: SHA-256 of the canonical request, HMAC-SHA256 and constant-time compare (SEAM-01 §3.14 lists CP-021);
 # WP-D0-16 P1a: SHA-256 for the fused ingest hasher too
 aws-lc-rs    = { workspace = true }
