@@ -147,6 +147,9 @@ def cases():
     out.append(("x-tls12", put({4: evidence({12: [2, False]})}), "UnsupportedField"))
     out.append(("x-version-null-text", get({7: [3, "null"]}), "Malformed"))
     out.append(("x-not-a-map", [1, 20], "Malformed"))
+    # one encoding per operation: an optional array is absent when empty, never present and empty
+    out.append(("x-required-caps-empty", put({13: []}), "Malformed"))
+    out.append(("x-metadata-empty", put({8: [20, {1: 5, 4: []}]}), "Malformed"))
     return out
 
 

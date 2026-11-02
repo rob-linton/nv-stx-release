@@ -452,6 +452,13 @@ fn as_array<'a>(v: &'a DValue, what: &'static str) -> Result<&'a [DValue], S3Wir
         _ => Err(S3WireError::Malformed(what)),
     }
 }
+/// §3.9.1: an optional array is absent when empty, so a present one must hold an element (one encoding per operation).
+fn non_empty<'a>(a: &'a [DValue], what: &'static str) -> Result<&'a [DValue], S3WireError> {
+    if a.is_empty() {
+        return Err(S3WireError::Malformed(what));
+    }
+    Ok(a)
+}
 fn fixed<const N: usize>(v: &DValue, what: &'static str) -> Result<[u8; N], S3WireError> {
     match v {
         DValue::Bytes(x) => x
@@ -591,7 +598,8 @@ fn decode_args(v: &DValue, op: S3OperationId) -> Result<OperationArgs, S3WireErr
             f.only(&[1, 2, 3, 4])?;
             let user_metadata = match f.get(4) {
                 None => Vec::new(),
-                Some(v) => as_array(v, "user_metadata")?
+                // §3.9.1 one encoding per operation: empty metadata is absent, never an empty array
+                Some(v) => non_empty(as_array(v, "user_metadata")?, "user_metadata")?
                     .iter()
                     .map(|pair| match pair {
                         DValue::Array(nv) => match nv.as_slice() {
@@ -704,7 +712,11 @@ pub fn decode_operation(bytes: &[u8]) -> Result<NormalizedOperation, S3WireError
     let required_capabilities = match f.get(T_REQUIRED_CAPS) {
         None => Vec::new(),
         Some(v) => {
-            let a = as_array(v, "required_capabilities")?;
+            // §3.9.1 one encoding per operation: no capabilities is absent, never an empty array
+            let a = non_empty(
+                as_array(v, "required_capabilities")?,
+                "required_capabilities",
+            )?;
             if a.len() > MAX_REQUIRED_CAPABILITIES {
                 return Err(S3WireError::Malformed("required_capabilities"));
             }

@@ -32,7 +32,7 @@ common = (
   5 => bucket-name,
   6 => bstr .size (1..1024),     ; key: a SEAM-02 ObjectKey, UTF-8, byte-exact, never normalised
   7 => version,
-  ? 13 => [1*16 (1..65535)],     ; required capability compact codes, strictly ascending
+  ? 13 => [1*16 (1..65535)],     ; required capability compact codes, strictly ascending; absent when none
   ; 9 conditions, 11 lock, 12 extensions: reserved (refused); 14 deadline: never encoded
 )
 
@@ -44,7 +44,9 @@ put-args = {
   1 => uint,                     ; content_length
   ? 2 => bstr .size 16,          ; content_md5
   ? 3 => tstr .size (1..256),    ; content_type, printable ASCII
-  ? 4 => [* [tstr, tstr]],       ; user metadata: lower-case token names, strictly ascending; names + values <= 2048 bytes
+  ? 4 => [1* [tstr .size (1..128), tstr .size (1..2048)]],
+                                 ; user metadata, absent when none: names are lower-case tokens, strictly ascending;
+                                 ; values printable ASCII (0x20-0x7E); names + values <= 2048 bytes
 }
 
 get-args = {
@@ -58,10 +60,10 @@ evidence = {
   4 => id16,                                      ; principal
   5 => 1 / [2, uint],                             ; auth form: header / presigned with expiry (ms)
   6 => [1, bstr .size 32] / 2 / [3, bool, bool],  ; payload: signed sha256 / unsigned / streaming (chunk_signed, trailer)
-  7 => [1*64 tstr],                               ; signed header names: lower-case tokens, strictly ascending, with "host"
+  7 => [1*64 tstr .size (1..128)],                ; signed header names: lower-case tokens, strictly ascending, with "host"
   8 => uint,                                      ; request_time_ms
   9 => tstr .size (1..253),                       ; sni_host (lower-case DNS characters)
-  10 => tstr .size (1..259),                      ; authority
+  10 => tstr .size (1..259),                      ; authority: printable ASCII (0x20-0x7E) without a space
   11 => 1 / 2,                                    ; addressing: path / virtual
   12 => [1, bool],                                ; transport: TLS 1.3 (only), resumed
   13 => [bstr .size 4 / bstr .size 16, uint .le 65535],   ; source address and port (audit only, never authority)

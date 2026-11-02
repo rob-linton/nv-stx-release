@@ -82,11 +82,11 @@ fn set(m: &mut [(DValue, DValue)], key: u64, v: DValue) {
 #[test]
 fn ct_s3_48_vectors_cover_both_halves() {
     let c = cases();
-    assert_eq!(c.len(), 33);
+    assert_eq!(c.len(), 35);
     assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 8);
     assert_eq!(
         c.iter().filter(|c| c.expect.starts_with("err=")).count(),
-        25
+        27
     );
 }
 
@@ -122,7 +122,7 @@ fn ct_s3_48_reference_negatives_are_refused() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 25);
+    assert_eq!(checked, 27);
 }
 
 /// SEAM-08 INV-RPC-20 / SEAM-07 INV-S3-10: the key crosses byte-exact, never normalised.
