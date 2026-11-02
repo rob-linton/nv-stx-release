@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-13
-# x-nv-stx-seam-version: 0.17
+# x-nv-stx-seam-version: 0.18
 #
 # Claim-key registry (SEAM-13 §3.6; INV-ID-04, INV-ID-05; CT-ID-02). Each key has exactly one class and one source
 # kind; no code path upgrades a class. `Unknown` and `NotCovered` are coverage values, never classes: a

@@ -172,6 +172,31 @@ pub enum EvidenceFormat {
     Tpm20QuoteV1,
 }
 
+impl EvidenceFormat {
+    /// The wire code (SEAM-13 §3.8, 0.18; append-only, 0 never valid): 1 `Bf3SpdmRedfishV1`, 2 `Bf4Pending`,
+    /// 3 `DevelopmentNone`, 4 `Tpm20QuoteV1`.
+    pub const fn code(self) -> u64 {
+        match self {
+            EvidenceFormat::Bf3SpdmRedfishV1 => 1,
+            EvidenceFormat::Bf4Pending => 2,
+            EvidenceFormat::DevelopmentNone => 3,
+            EvidenceFormat::Tpm20QuoteV1 => 4,
+        }
+    }
+
+    /// The format of a wire code; 0 and every code this release does not know are `None` (a newer verifier's format
+    /// is never read as another).
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(EvidenceFormat::Bf3SpdmRedfishV1),
+            2 => Some(EvidenceFormat::Bf4Pending),
+            3 => Some(EvidenceFormat::DevelopmentNone),
+            4 => Some(EvidenceFormat::Tpm20QuoteV1),
+            _ => None,
+        }
+    }
+}
+
 /// The root a generic-host device's evidence chained to (SEAM-13 §3.27.1 item 8, 0.12; reported since 0.15). The
 /// admitting `HardwareClass` row already separates them; the decision records it so every consumer, custody reports
 /// included (SEAM-22 §3.25.1), can see whose word the evidence rests on. On EC2 that is AWS: NitroTPM evidence says
@@ -218,6 +243,8 @@ pub enum PcrSelectionError {
     WrongBank,
     /// A reference measurement whose digest is not 32 bytes.
     WrongDigestLength,
+    /// A `TPMS_PCR_SELECTION` that is not 6 bytes with `sizeofSelect` 3 (0.18, `PcrSelection::from_tpms`).
+    BadEncoding,
 }
 
 impl PcrSelection {
@@ -274,6 +301,26 @@ impl PcrSelection {
         let [b0, b1, b2, _] = self.mask.to_le_bytes();
         let [h0, h1] = TPM_ALG_SHA256.to_be_bytes();
         [h0, h1, 3, b0, b1, b2]
+    }
+
+    /// The selection a `TPMS_PCR_SELECTION` names (the inverse of [`PcrSelection::marshal`], SEAM-13 0.18): exactly
+    /// 6 bytes, `hash` `TPM_ALG_SHA256`, `sizeofSelect` 3 and a non-empty bitmap. Anything else is refused, so a
+    /// challenge can never ask for another bank or for PCRs beyond 23.
+    pub fn from_tpms(bytes: &[u8]) -> Result<Self, PcrSelectionError> {
+        let [h0, h1, size, b0, b1, b2] = bytes else {
+            return Err(PcrSelectionError::BadEncoding);
+        };
+        if u16::from_be_bytes([*h0, *h1]) != TPM_ALG_SHA256 {
+            return Err(PcrSelectionError::WrongBank);
+        }
+        if *size != 3 {
+            return Err(PcrSelectionError::BadEncoding);
+        }
+        let mask = u32::from_le_bytes([*b0, *b1, *b2, 0]);
+        if mask == 0 {
+            return Err(PcrSelectionError::Empty);
+        }
+        Ok(Self { mask })
     }
 
     /// The check-6 target: `sha256:<comma-separated ascending indices>`, the one formatting both the challenge and
@@ -343,6 +390,35 @@ pub enum ChallengePurpose {
     PostUpdate,
     /// Cluster bootstrap.
     Bootstrap,
+}
+
+impl ChallengePurpose {
+    /// The wire code (SEAM-13 §3.8, 0.18; append-only, 0 never valid), in declaration order from 1.
+    pub const fn code(self) -> u64 {
+        match self {
+            ChallengePurpose::Enrollment => 1,
+            ChallengePurpose::Boot => 2,
+            ChallengePurpose::Refresh => 3,
+            ChallengePurpose::FirmwareChange => 4,
+            ChallengePurpose::Replacement => 5,
+            ChallengePurpose::PostUpdate => 6,
+            ChallengePurpose::Bootstrap => 7,
+        }
+    }
+
+    /// The purpose of a wire code; 0 and unknown codes are `None`.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(ChallengePurpose::Enrollment),
+            2 => Some(ChallengePurpose::Boot),
+            3 => Some(ChallengePurpose::Refresh),
+            4 => Some(ChallengePurpose::FirmwareChange),
+            5 => Some(ChallengePurpose::Replacement),
+            6 => Some(ChallengePurpose::PostUpdate),
+            7 => Some(ChallengePurpose::Bootstrap),
+            _ => None,
+        }
+    }
 }
 
 /// One attestation challenge (SEAM-13 §3.8).
@@ -644,6 +720,8 @@ impl<T: IdentityTypes> ChallengeStore<T> for MemChallengeStore<T> {
         Ok(entry.challenge.clone())
     }
 }
+
+pub mod wire;
 
 /// Size limits applied before any parsing (SEAM-13 §3.8 `EvidenceBundle`; INV-ID-32).
 pub mod limits {

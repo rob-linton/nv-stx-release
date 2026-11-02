@@ -1,0 +1,38 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.18
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.8 challenge wire form, v1 (0.18; D35.2 slice 3c): the bytes `OpenChallenge` returns (§3.17), a SEAM-02
+; §3.16b `nvstx-dcbor-v1` map of at most 512 bytes. Unsigned: it travels on the MK-authenticated or svc mTLS session
+; OpenChallenge requires (INV-ID-44), and row 6 reads the verifier's stored challenge, so a changed request cannot
+; weaken anything. Codec: crates/nv-stx-identity/src/evidence/wire.rs. Independent reference and vectors:
+; tools/fixture-ref/challenge_ref.py, crates/nv-stx-identity/tests/vectors/challenge-v1.txt (CT-ID-62).
+
+challenge = {
+  1 => 1,                        ; version
+  2 => bstr .size 16,            ; challenge_id (SEAM-02 kind 0x00E0)
+  3 => bstr .size 32,            ; nonce (CSPRNG, single use; INV-ID-06)
+  4 => bstr .size 16,            ; node_id: the collector checks it is its own
+  5 => purpose,
+  6 => format,
+  ? 7 => tpm2-quote-request,     ; absent for EvidenceRequest::None; required for format 4, forbidden otherwise
+  8 => uint,                     ; issued_at_ms, the verifier's clock
+  9 => uint,                     ; expires_at_ms, the verifier's clock, > issued_at_ms; never compared with the
+                                 ; collector's own clock
+  10 => bstr .size 16,           ; verifier member ID
+  11 => uint,                    ; policy_generation
+  ? 21 => extensions,            ; omitted when empty
+}
+
+; ChallengePurpose: 1 Enrollment, 2 Boot, 3 Refresh, 4 FirmwareChange, 5 Replacement, 6 PostUpdate, 7 Bootstrap
+purpose = 1..7
+
+; EvidenceFormat: 1 Bf3SpdmRedfishV1, 2 Bf4Pending, 3 DevelopmentNone, 4 Tpm20QuoteV1
+format = 1..4
+
+; [1, TPMS_PCR_SELECTION]: u16 hash 0x000B (TPM_ALG_SHA256, big-endian), u8 sizeofSelect 3, 3 bytes of pcrSelect
+; (bit j of byte i selects PCR 8i+j), at least one PCR selected
+tpm2-quote-request = [1, bstr .size 6]
+
+; A negative-integer key is critical; v1 defines none, so any critical entry is refused (SEAM-13 §5 item 2).
+extensions = { * (uint / tstr) => any }
