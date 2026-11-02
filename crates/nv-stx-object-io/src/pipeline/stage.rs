@@ -104,6 +104,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // `bytes_of` is `fn(&O) -> u64` with `O = Vec<u8>`, so the signature must take `&Vec<u8>`
+    #[allow(clippy::ptr_arg)]
     fn len_of(v: &Vec<u8>) -> u64 {
         v.len() as u64
     }

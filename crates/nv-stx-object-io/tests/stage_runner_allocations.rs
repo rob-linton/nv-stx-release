@@ -5,6 +5,7 @@
 //!
 //! Items are `u64` positions standing in for pooled buffer leases. Moving them allocates nothing, so every allocation
 //! counted is the runner's or the channel's.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 

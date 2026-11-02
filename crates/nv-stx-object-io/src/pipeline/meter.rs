@@ -108,26 +108,58 @@ impl StageReport {
         rate(self.bytes, self.elapsed)
     }
 
-    /// One JSON object on one line, stable field order, for the D36 bed parsers. Rates are `null` when undefined.
-    pub fn to_json_line(&self) -> String {
-        let num = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.1}"));
+    /// The `nv-stx.stage-meter.v1` line the D36 beds parse (format agreed with nv-stx3, owner of
+    /// `nv_stx_telemetry::stage`, 2 November 2026). One JSON object per line, fixed key order, no spaces,
+    /// non-negative integers only. Counters are cumulative except `peak_depth` (a level); `t_ns` is monotonic since the
+    /// meter started. Beds take deltas: rate = Δbytes/Δt, utilisation = Δbusy/(Δt × concurrency), service rate =
+    /// Δbytes/(Δbusy/concurrency). When `nv_stx_telemetry::stage` lands, this meter is replaced by it and this line by
+    /// its `StageLine::write`, which writes the same bytes.
+    pub fn to_stage_meter_v1_line(
+        &self,
+        run: &str,
+        seq: u64,
+        t_ns: u64,
+        dir: Direction,
+        concurrency: u64,
+    ) -> String {
         format!(
             concat!(
-                "{{\"stage\":\"{}\",\"items\":{},\"bytes\":{},\"busy_ns\":{},\"wait_in_ns\":{},",
-                "\"blocked_out_ns\":{},\"peak_depth\":{},\"elapsed_ns\":{},",
-                "\"service_rate_bytes_per_s\":{},\"throughput_bytes_per_s\":{}}}"
+                "{{\"schema\":\"nv-stx.stage-meter.v1\",\"run\":\"{}\",\"seq\":{},\"t_ns\":{},\"dir\":\"{}\",",
+                "\"stage\":\"{}\",\"concurrency\":{},\"bytes\":{},\"ops\":{},\"busy_ns\":{},\"wait_in_ns\":{},",
+                "\"blocked_out_ns\":{},\"peak_depth\":{}}}"
             ),
+            run,
+            seq,
+            t_ns,
+            dir.as_str(),
             self.stage,
-            self.items,
+            concurrency,
             self.bytes,
+            self.items,
             self.busy.as_nanos(),
             self.waited_for_input.as_nanos(),
             self.blocked_on_output.as_nanos(),
             self.peak_depth,
-            self.elapsed.as_nanos(),
-            num(self.service_rate_bytes_per_s()),
-            num(self.throughput_bytes_per_s()),
         )
+    }
+}
+
+/// The pipeline a stage belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// The write pipeline (`ingest`, `transform`, `stage`, `durability`, `publish`, `ack`).
+    Write,
+    /// The read pipeline (`resolve`, `plan`, `read`, `verify`, `decode`, `emit`).
+    Read,
+}
+
+impl Direction {
+    /// The line's `dir` value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Read => "read",
+        }
     }
 }
 
@@ -160,24 +192,29 @@ mod tests {
         let r = StageMeter::new("idle").report(Duration::ZERO);
         assert_eq!(r.service_rate_bytes_per_s(), None);
         assert_eq!(r.throughput_bytes_per_s(), None);
-        assert!(
-            r.to_json_line()
-                .contains("\"service_rate_bytes_per_s\":null")
-        );
     }
 
+    /// Byte-exact against nv-stx3's `nv-stx.stage-meter.v1` sample line (2 November 2026; golden fixture
+    /// `schemas/telemetry/fixtures/stage-meter/valid-write.jsonl` on PR/d36-stage-meter-telemetry ac6a5d0d), an oracle
+    /// this meter did not produce. The same counters are reached through the meter's own API.
     #[test]
-    fn json_line_is_one_line_with_stable_fields() {
-        let m = StageMeter::new("verify");
-        m.record(4096, Duration::from_micros(1));
-        m.waited_for_input(Duration::from_nanos(7));
-        m.blocked_on_output(Duration::from_nanos(9));
-        let j = m.report(Duration::from_millis(1)).to_json_line();
-        assert!(!j.contains('\n'));
-        assert!(
-            j.starts_with("{\"stage\":\"verify\",\"items\":1,\"bytes\":4096,\"busy_ns\":1000,")
+    fn stage_meter_v1_line_matches_the_agreed_sample_byte_for_byte() {
+        const SAMPLE: &str = "{\"schema\":\"nv-stx.stage-meter.v1\",\"run\":\"t1-put-16m\",\"seq\":2,\"t_ns\":1000000000,\"dir\":\"write\",\"stage\":\"durability\",\"concurrency\":4,\"bytes\":2147483648,\"ops\":128,\"busy_ns\":3200000000,\"wait_in_ns\":500000000,\"blocked_out_ns\":0,\"peak_depth\":7}";
+        let m = StageMeter::new("durability");
+        for _ in 0..128 {
+            m.record(16 << 20, Duration::from_millis(25));
+        }
+        m.waited_for_input(Duration::from_millis(500));
+        m.observe_depth(7);
+        m.observe_depth(3);
+        let line = m.report(Duration::from_secs(1)).to_stage_meter_v1_line(
+            "t1-put-16m",
+            2,
+            1_000_000_000,
+            Direction::Write,
+            4,
         );
-        assert!(j.contains("\"wait_in_ns\":7,\"blocked_out_ns\":9,"));
-        assert!(j.ends_with('}'));
+        assert_eq!(line, SAMPLE);
+        assert!(!line.contains('\n') && !line.contains(' '));
     }
 }
