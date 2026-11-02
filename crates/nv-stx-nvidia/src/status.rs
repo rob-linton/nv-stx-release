@@ -32,6 +32,9 @@ pub enum ShimStatus {
     InternalException,
     Internal,
     VendorUnknown,
+    /// A Rust panic caught at a provider export (SEAM-10 0.7, §3.5; SEAM-16 §3.19.4). The NVIDIA shim never
+    /// returns it.
+    Panic,
     /// A value outside the §3.5 table (a newer shim, or corruption): always an error.
     Unknown(i32),
 }
@@ -70,6 +73,7 @@ const TABLE: &[(i32, ShimStatus)] = &[
     ),
     (sys::NVSTX_E_INTERNAL, ShimStatus::Internal),
     (sys::NVSTX_E_VENDOR_UNKNOWN, ShimStatus::VendorUnknown),
+    (sys::NVSTX_E_PANIC, ShimStatus::Panic),
 ];
 
 impl ShimStatus {

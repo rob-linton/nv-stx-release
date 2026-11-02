@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nv-stx.invalid/schemas/ffi/capability-report.v1.schema.json",
   "x-nv-stx-seam": "SEAM-10",
-  "x-nv-stx-seam-version": "0.6",
+  "x-nv-stx-seam-version": "0.7",
   "title": "nv-stx native capability report (nv-stx.ffi.capability-report/1), SEAM-10 §3.12",
   "description": "What nv-stx-nvidia observed on one node, joined with the qualification manifest and admission policy (crates/nv-stx-nvidia/src/report.rs). A runtime observation, never device evidence (INV-FFI-23). It never contains addresses, keys, tokens, export blobs or tenant identifiers. Fields the vendor API does not expose are absent, never guessed.",
   "type": "object",
