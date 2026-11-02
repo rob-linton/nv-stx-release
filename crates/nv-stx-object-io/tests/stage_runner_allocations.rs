@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use nv_stx_alloc_count::{CountingAlloc, count};
-use nv_stx_object_io::pipeline::meter::StageMeter;
 use nv_stx_object_io::pipeline::stage::{channel, spawn_stage};
+use nv_stx_telemetry::stage::StageMeter;
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -26,7 +26,7 @@ fn run(items: u64) -> u64 {
             let (mid_tx, mid_rx) = channel::<u64>(16);
             let (out_tx, mut out_rx) = channel::<u64>(16);
             let a = spawn_stage(
-                Arc::new(StageMeter::new("verify")),
+                Arc::new(StageMeter::new()),
                 1,
                 in_rx,
                 mid_tx,
@@ -34,7 +34,7 @@ fn run(items: u64) -> u64 {
                 |x: u64| async move { Ok::<_, ()>(x) },
             );
             let b = spawn_stage(
-                Arc::new(StageMeter::new("media")),
+                Arc::new(StageMeter::new()),
                 1,
                 mid_rx,
                 out_tx,

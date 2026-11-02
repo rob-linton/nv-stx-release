@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 # the async stage runner (pipeline::stage): bounded channels, a shared receiver, worker tasks (SEAM-05 §8 pipelining)
 tokio = { workspace = true, features = ["sync", "rt"] }
+# SEAM-18 §3.12.1 stage meters (nv_stx_telemetry::stage), the one meter the D36 beds parse; L1, no runtime deps
+nv-stx-telemetry = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

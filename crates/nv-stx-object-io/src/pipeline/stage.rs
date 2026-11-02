@@ -26,7 +26,8 @@ use std::time::Instant;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
-use super::meter::StageMeter;
+// SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
+use nv_stx_telemetry::stage::StageMeter;
 
 /// A bounded channel between two stages; `depth` is its capacity, the backpressure point.
 pub fn channel<T>(depth: usize) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
@@ -65,7 +66,7 @@ where
                     meter.observe_depth(guard.len() as u64);
                     guard.recv().await
                 };
-                meter.waited_for_input(waited.elapsed());
+                meter.record_wait_in(waited.elapsed());
                 let Some(item) = item else { return Ok(()) };
                 let busy = Instant::now();
                 let out = f(item).await?;
@@ -75,7 +76,7 @@ where
                     // the downstream stage has ended; nothing more can be delivered
                     return Ok(());
                 }
-                meter.blocked_on_output(blocked.elapsed());
+                meter.record_blocked_out(blocked.elapsed());
             }
         }));
     }
@@ -117,8 +118,8 @@ mod tests {
         let (in_tx, in_rx) = channel::<Vec<u8>>(4);
         let (mid_tx, mid_rx) = channel::<Vec<u8>>(1);
         let (out_tx, mut out_rx) = channel::<Vec<u8>>(1);
-        let up = Arc::new(StageMeter::new("verify"));
-        let down = Arc::new(StageMeter::new("media"));
+        let up = Arc::new(StageMeter::new());
+        let down = Arc::new(StageMeter::new());
         let a = spawn_stage(
             up.clone(),
             1,
@@ -150,14 +151,11 @@ mod tests {
         feeder.await.unwrap();
         assert!(a.await.unwrap().is_ok() && b.await.unwrap().is_ok());
         assert_eq!(got, (0..20).collect::<Vec<_>>(), "one worker keeps order");
-        let (ru, rd) = (
-            up.report(Duration::from_secs(1)),
-            down.report(Duration::from_secs(1)),
-        );
-        assert_eq!((ru.items, ru.bytes), (20, 20 * 64));
-        assert_eq!(rd.items, 20);
+        let (ru, rd) = (up.snapshot(), down.snapshot());
+        assert_eq!((ru.ops, ru.bytes), (20, 20 * 64));
+        assert_eq!(rd.ops, 20);
         assert!(
-            ru.blocked_on_output > Duration::ZERO,
+            ru.blocked_out_ns > 0,
             "the upstream stage must block on the slow one: {ru:?}"
         );
     }
@@ -167,7 +165,7 @@ mod tests {
     async fn an_error_ends_the_stage_and_is_returned() {
         let (in_tx, in_rx) = channel::<u32>(8);
         let (out_tx, mut out_rx) = channel::<u32>(8);
-        let m = Arc::new(StageMeter::new("crypto"));
+        let m = Arc::new(StageMeter::new());
         let h = spawn_stage(
             m,
             1,
@@ -205,7 +203,7 @@ mod tests {
     async fn four_workers_process_every_item_once() {
         let (in_tx, in_rx) = channel::<u32>(16);
         let (out_tx, mut out_rx) = channel::<u32>(16);
-        let m = Arc::new(StageMeter::new("verify"));
+        let m = Arc::new(StageMeter::new());
         let h = spawn_stage(
             m.clone(),
             4,
@@ -227,6 +225,6 @@ mod tests {
         assert!(h.await.unwrap().is_ok());
         got.sort_unstable();
         assert_eq!(got, (0..1000).collect::<Vec<_>>());
-        assert_eq!(m.report(Duration::from_secs(1)).items, 1000);
+        assert_eq!(m.snapshot().ops, 1000);
     }
 }

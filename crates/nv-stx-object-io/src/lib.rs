@@ -2,7 +2,7 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-05-object-io-protocol.md`.
 //! Bodies arrive with the work packages that own this crate. So far (WP-D0-13 S1a, D36): [`pipeline`], the stage
-//! meters and the durability batcher.
+//! runner (metered with `nv_stx_telemetry::stage`) and the durability batcher.
 #![forbid(unsafe_code)]
 
 pub mod pipeline;
