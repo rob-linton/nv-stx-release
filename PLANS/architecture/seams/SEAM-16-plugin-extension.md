@@ -1930,34 +1930,46 @@ per-algorithm support [ARCH] (NVI §2 NVI-13 L101).
 objects never cross unmatched builds (MVP §4 L304; DIST §1 L23). [PROPOSED] The provider ABI adopts SEAM-10's
 conventions (§3.3 of SEAM-10: `nvstx_hdr_t {struct_size, struct_version, required_flags}`, fixed-width fields,
 status 0 only success, unknown `required_flags` ⇒ reject, no native-to-Rust callbacks, completion by poll),
-answering OD-FFI-11 "yes".
+answering OD-FFI-11 "yes" (OD-EXT-07 closed in draft, 0.16).
 
-```c
-/* schemas/ffi/ext-provider-abi.v1.h  (normative header for CAbiModule providers) [PROPOSED] */
-#define NVSTX_PROVIDER_ABI_MAJOR 1u
-#define NVSTX_PROVIDER_ABI_MINOR 0u
-typedef struct { uint64_t hi, lo; } nvstx_handle_t;            /* opaque, owned by the host */
-typedef struct { uint64_t ptr; uint64_t len; uint32_t class_tag; uint32_t flags; } nvstx_buf_t; /* borrowed */
-typedef struct {
-  nvstx_hdr_t hdr;
-  char        family[64];          /* "nv-stx.transform.codec.v1" */
-  uint16_t    family_major, family_minor;
-  uint8_t     release_digest[32];
-  uint32_t    (*describe)(void *out, size_t out_size);                         /* capabilities blob */
-  uint32_t    (*init)(const void *cfg, size_t cfg_len, nvstx_handle_t *ctx);  /* validated typed config */
-  uint32_t    (*submit_batch)(nvstx_handle_t ctx, const nvstx_buf_t *in, size_t n_in,
-                              const nvstx_buf_t *out, size_t n_out, uint64_t op_id);
-  uint32_t    (*poll)(nvstx_handle_t ctx, void *completions, size_t max, size_t *n);
-  uint32_t    (*cancel)(nvstx_handle_t ctx, uint64_t op_id);
-  uint32_t    (*fini)(nvstx_handle_t ctx);                                     /* only when no op in flight */
-} nvstx_provider_api_v1_t;
-/* single exported symbol */
-uint32_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out, size_t out_size);
-```
+The normative text is the header `schemas/ffi/ext-provider-abi.v1.h` (0.16), not a sketch in this document. It
+includes SEAM-10's `native/include/nvstx_common.h` and declares the following [PROPOSED]:
+
+- `NVSTX_PROVIDER_ABI_MAJOR 1` and `NVSTX_PROVIDER_ABI_MINOR 0`.
+- `nvstx_provider_ctx_t {uint64_t hi, lo}` (16 bytes): an opaque context, owned by the host.
+- `nvstx_provider_buf_t {uint64_t ptr, len; uint32_t class_tag, flags}` (24 bytes): a borrowed buffer.
+- The table `nvstx_provider_api_v1_t` (168 bytes):
+
+  | Offset | Fields |
+  |---|---|
+  | 0 | `nvstx_hdr_t hdr` |
+  | 16 | `char family[64]` |
+  | 80 | `uint16_t family_major`, `family_minor` |
+  | 84 | `uint32_t reserved0` |
+  | 88 | `uint8_t release_digest[32]` |
+  | 120-160 | the function pointers `describe`, `init`, `submit_batch`, `poll`, `cancel`, `fini` |
+
+- One exported symbol: `nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out,
+  uint64_t out_size)`.
+
+Every function returns `nvstx_status_t`, and every length and count is fixed-width. 0.16 corrects the earlier sketch
+in four places:
+
+| Defect in the sketch | Why it was wrong | 0.16 |
+|---|---|---|
+| `uint32_t` returns | Cannot carry the negative SEAM-10 codes, -63 among them | `nvstx_status_t` |
+| `nvstx_handle_t` | Collided with the shim's type of that name in a shared translation unit | `nvstx_provider_` names throughout |
+| `size_t` parameters | SEAM-10 §3.3 requires fixed-width integers | `uint64_t` lengths and `uint32_t` counts |
+| Refusals left unstated | — | Stated in the rules below |
+
+Static asserts in the header pin the sizes and offsets. The T5-08 C11 and C++17 units compile it together with the
+shim header (SEAM-10 §3.3).
 
 | Rule | Tag |
 |---|---|
-| The host owns every buffer; the provider borrows `nvstx_buf_t` only between `submit_batch` and its completion and never retains pointers after completion | [ARCH] broker-owned lifetimes (MVP §20 L1446) |
+| `nvstx_provider_query_v1` with a wrong major, or a minor newer than the provider's, returns `NVSTX_E_ABI_MISMATCH` and zeroes `*out`. An `out_size` smaller than the v1 table returns `NVSTX_E_INVALID_ARGUMENT`. An unknown bit in `hdr.required_flags` makes the host refuse the table | [PROPOSED] (SEAM-10 §3.3, adopted) |
+| `release_digest` is the provider's own claim. The host compares it with the digest it verified on the opened file descriptor and refuses activation on any difference; it is never trusted alone (INV-EXT-42) | [PROPOSED] |
+| The host owns every buffer; the provider borrows `nvstx_provider_buf_t` only between `submit_batch` and its completion and never retains pointers after completion | [ARCH] broker-owned lifetimes (MVP §20 L1446) |
 | Loading: verify digest on the opened file descriptor, `dlopen("/proc/self/fd/<n>", RTLD_NOW\|RTLD_LOCAL)`, resolve only `nvstx_provider_query_v1`, never `dlclose` while the process lives (as SEAM-10 §3.2) | [PROPOSED] |
 | A Rust provider exports this ABI through a generated shim crate (`nv-stx-provider-abi`, native, OD-EXT-03); every export wraps `catch_unwind`; a panic returns `NVSTX_E_PANIC` and marks the provider fail-stopped | [ARCH] no unwind across the ABI (MVP §4 L292); shim crate [PROPOSED] |
 | A fail-stopped provider makes dependent operations unavailable; its outstanding buffers stay pinned until completion or qualified fencing | [ARCH] (MVP §20 L1448; MKT §5 L188) |
@@ -3187,7 +3199,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a) link `nv-stx-extension` feature `gate` into lb; (b) lb calls the storage-side broker over local IPC; (c) all gates only at storage | (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive content [ARCH] (MVP §9 L592); storage still verifies (OD-EXT-11). Consequence to settle in the same change: SEAM-19 currently delegates a worker cgroup subtree and UID range only to `nv-stx-storage` (SEAM-19 process catalogue), so (a) also needs a bounded worker subtree for `nv-stx-lb`; if SEAM-19 refuses, fall back to (b) on combined cards and (c) on ingress-only cards, accepting that `put.admit` then runs after the body starts streaming to storage | M0 with SEAM-01/SEAM-08/SEAM-19 |
 | OD-EXT-05 | Worker spawn and confinement mechanism | (a) in-service `clone3` + seccomp + Landlock under a systemd-delegated cgroup subtree; (b) systemd transient units requested from the agent; (c) external helper (bubblewrap-like) | (a), qualified on kernel 6.8 (the D26 pin), for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 (a)); the agent requests no worker (OD-EXT-19 = SEAM-19 OD-DEP-17). Proposed replacement, still open pending card evidence: the systemd worker-template route of §12.2 (W.3 showed that a `CAP_SETUID`/`CAP_SETGID`-only spawner cannot switch to the slot uid) | M0 with SEAM-19 |
 | OD-EXT-06 | Worker RPC encoding | (a) protobuf in `NVWK` frames; (b) postcard/bincode; (c) FlatBuffers | (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 |
-| OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Adopt (answers OD-FFI-11 yes) | M0 with SEAM-10 |
+| OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Closed in draft (0.16): adopt. `schemas/ffi/ext-provider-abi.v1.h` includes SEAM-10's `native/include/nvstx_common.h`, so one status set (including `NVSTX_E_PANIC`, -63), one struct header and one error-detail record serve both boundaries. Paired with SEAM-10 OD-FFI-11 (closed in draft, 0.7) | M0 with SEAM-10 |
 | OD-EXT-08 | Package container, signature and provenance envelope: DIST fixes the bound fields and one immutable format for unsigned development and signed production, but chooses no container, manifest schema or envelope (DIST §2 L27-L35; DIST §6 L153 says M0 freezes them). Tracked by its owner SEAM-19 OD-DEP-07 (container) and OD-DEP-08 (signature envelope); this row only mirrors their default | (a) `.nvx` v1 tar with embedded DSSE signatures (`signatures/*.dsse.json`) and an OCI projection as a transport form; (b) OCI image layout directory as the native form; (c) Cosign bundle only | Closed in draft, following its owner: SEAM-19 0.4 closed OD-DEP-07 and OD-DEP-08 in draft (WP-M0-08 task 2, for nv-stx review), so this mirror row closes with them. If the owner reopens either, this row reopens too. (a), SEAM-19's default: `.nvx` v1 with embedded DSSE and an OCI projection; release digest = `artifact_digest` = SHA-256 of RFC 8785 canonical `manifest.json`; the OCI digest is only a transport handle. Mapping an OCI reference (`name@sha256:<d>` names the OCI manifest digest; MKT §9 L352 writes `@sha256:<release-digest>`) to the release digest is SEAM-23 OD-CON-26 | M0 with SEAM-19 (owner, OD-DEP-07/OD-DEP-08) and SEAM-23 |
 | OD-EXT-09 | Evidence state wire name `malicious` for non-scanner rejects | keep MKT names; rename to `rejected` | Keep MKT names; add closed enum `reject_kind` = `content-policy` \| `malware` \| `schema` \| `format-unsupported` \| `other`, extended only by a new descriptor version | M0 |
 | OD-EXT-10 | Ownership of the secret-reference store and whether scoped tokens may reach workers | (a) EXT owns resolution/binding and broker enforcement, MGT routes, MD records, value protection per metadata encryption profile (KEY/MD); (b) a new seam | (a); `Injected` default, `ScopedTokenToWorker` only for destination-scoped short-lived tokens | M1 with SEAM-03/15/17 |
