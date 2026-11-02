@@ -77,7 +77,11 @@ fn continuation_at_every_split() {
     for k in 0..=b.len() {
         let (x, y) = b.split_at(k);
         assert_eq!(crc32c_append(crc32c(x), y), whole, "split {k}");
-        assert_eq!(crc32c_append(crc32c_table(0, x), y), whole, "mixed split {k}");
+        assert_eq!(
+            crc32c_append(crc32c_table(0, x), y),
+            whole,
+            "mixed split {k}"
+        );
     }
     // three-way, with a large middle piece that takes the vector path
     let big = bytes(10, 200_000);

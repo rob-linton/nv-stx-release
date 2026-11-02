@@ -9,6 +9,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::hint::black_box;
+use std::process::ExitCode;
 use std::time::Instant;
 
 use nv_stx_format::crc32c::{crc32c, crc32c_table};
@@ -39,12 +40,14 @@ fn rate(f: impl Fn(&[u8]) -> u32, buf: &[u8], mib: usize) -> (f64, u32) {
     (mib as f64 * MIB as f64 / s / 1e9, acc)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let fast_mib: usize = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(4096);
-    let buf: Vec<u8> = (0..MIB).map(|i| (i.wrapping_mul(131) % 251) as u8).collect();
+    let buf: Vec<u8> = (0..MIB)
+        .map(|i| (i.wrapping_mul(131) % 251) as u8)
+        .collect();
 
     // harness health: known answer and agreement before any timing
     let ok = crc32c(b"123456789") == 0xE306_9283
@@ -52,11 +55,11 @@ fn main() {
         && crc32c(&buf) == crc32c_table(0, &buf);
     if !ok {
         eprintln!("crc-rate: NO DATA: the known-answer or agreement check failed; nothing timed");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     if fast_mib < 1024 {
         eprintln!("crc-rate: NO DATA: {fast_mib} MiB is below the 1 GiB minimum for a timed run");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     let (fast, a) = rate(crc32c, &buf, fast_mib);
     // the table is ~100x slower: time it on 1/64 of the bytes (at least 16 MiB)
@@ -67,5 +70,8 @@ fn main() {
     println!("crc32c (crc-fast) : {fast:.2} GB/s per core over {fast_mib} MiB");
     println!("crc32c_table      : {table:.2} GB/s per core over {table_mib} MiB");
     println!("speedup           : {:.0}x", fast / table);
-    println!("check             : {:08x} {:08x}", a, b);
+    // `a`/`b` only keep the timed loops observable; the agreement checked before timing is what proves correctness
+    black_box((a, b));
+    println!("crc of the buffer : {:08x}", crc32c(&buf));
+    ExitCode::SUCCESS
 }
