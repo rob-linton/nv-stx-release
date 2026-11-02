@@ -8,10 +8,22 @@ use crate::window::{
     ABORT, END_OF_STREAM, HAS_CRC, HEADER_LEN, HeaderError, LOAN, MAX_WINDOW, WindowHeader,
 };
 
-/// CRC-32C of a payload, supplied by the caller. The crate takes no CRC dependency: choosing the product CRC crate is
-/// SEAM-04 OD-PF-02 ("qualify crate on card"), and the tests and the probe supply one as a dev-dependency.
+/// CRC-32C of a payload. [`Crc32c`] is the product implementation; the trait stays so that a test can inject a
+/// reference and check one against the other (SEAM-09 0.10 §3.18).
 pub trait WindowCrc {
     fn crc32c(&self, data: &[u8]) -> u32;
+}
+
+/// The product per-window CRC-32C: SEAM-04 OD-PF-02's `nv_stx_format::crc32c`, the one CRC32C of the workspace
+/// (`crc-fast`, hardware CRC selected at run time). Zero-sized; one indirect call per window, never per byte. An
+/// integrity check of the transport only: never validation, which is the permit's SHA-256 (SEAM-09 OD-TR-03).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Crc32c;
+
+impl WindowCrc for Crc32c {
+    fn crc32c(&self, data: &[u8]) -> u32 {
+        nv_stx_format::crc32c::crc32c(data)
+    }
 }
 
 /// What a stream carries, fixed when the channel is bound.

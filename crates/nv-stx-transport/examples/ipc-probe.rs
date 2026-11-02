@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nv_stx_transport::local_ipc::channel::{Reader, StreamBinding, WindowCrc, Writer};
+use nv_stx_transport::local_ipc::channel::{Crc32c, Reader, StreamBinding, Writer};
 use nv_stx_transport::local_ipc::peer::{PeerCred, check_payload_peer};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketType, accept, bind, connect, listen,
@@ -36,13 +36,6 @@ type R<T> = Result<T, Box<dyn Error>>;
 const SIZES: [u32; 3] = [64 << 10, 1 << 20, 16 << 20];
 const BIND_MAGIC: &[u8; 4] = b"NVPB";
 const CLASS_RAW: u16 = 0x0401;
-
-struct Crc;
-impl WindowCrc for Crc {
-    fn crc32c(&self, data: &[u8]) -> u32 {
-        crc32c::crc32c(data)
-    }
-}
 
 fn cred(fd: impl AsFd) -> R<PeerCred> {
     let c = sockopt::socket_peercred(fd)?;
@@ -158,7 +151,7 @@ fn serve(dir: &Path, expect_uid: u32, windows: u32, simulate_refusals: u32) -> R
             class: CLASS_RAW,
             window: size,
         };
-        let mut rd = Reader::new(&mut ps, b, Some(&Crc));
+        let mut rd = Reader::new(&mut ps, b, Some(&Crc32c));
         let start = Instant::now();
         let mut bytes = 0u64;
         let mut n = 0u32;
@@ -230,7 +223,7 @@ fn client(dir: &Path, windows: u32, attempts: u32) -> R<ClientReport> {
             class: CLASS_RAW,
             window: size,
         };
-        let mut wr = Writer::new(&mut ps, b, Some(&Crc));
+        let mut wr = Writer::new(&mut ps, b, Some(&Crc32c));
         let mut lat = Vec::with_capacity(windows as usize);
         for w in 0..windows {
             let start = Instant::now();
