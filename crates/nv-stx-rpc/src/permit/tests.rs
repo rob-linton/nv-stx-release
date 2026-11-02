@@ -1,0 +1,252 @@
+//! Both halves of the SEAM-08 0.6 permit MAC (§3.28): a permit signed under the session key verifies (PRESERVE), and
+//! every defect is refused with its named error (DENY). The byte-exact agreement with the independent Python reference
+//! is `tests/ct_rpc_01_exec_bodies.rs`.
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use core::num::NonZeroU64;
+
+use super::*;
+use crate::proto::EnvelopeScope;
+use crate::proto::InstanceRef;
+use crate::proto::exec::*;
+
+const TENANT: [u8; 16] = [0x11; 16];
+const NS: [u8; 16] = [0x22; 16];
+const COMMIT: [u8; 16] = [0xC0; 16];
+
+fn key() -> PermitKey {
+    PermitKey::new(
+        [0x6B; 16],
+        NonZeroU64::new((1 << 33) + 3).expect("non-zero"),
+        [0x4B; 16],
+    )
+}
+
+fn exec_ref() -> ExecutionRef {
+    ExecutionRef {
+        worker: vec![0x99; 16],
+        instance_generation: 3,
+        execution_generation: (1 << 40) + 41,
+    }
+}
+
+fn scope() -> EnvelopeScope {
+    EnvelopeScope {
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn unsigned() -> FinalValidationPermit {
+    FinalValidationPermit {
+        permit_id: vec![0xDD; 16],
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        target: Some(PermitTarget {
+            kind: Some(permit_target::Kind::Put(PermitPut {
+                commit_id: COMMIT.to_vec(),
+            })),
+        }),
+        exec: Some(exec_ref()),
+        actual_len: 5,
+        digest: Some(Digest {
+            alg: 1,
+            value: vec![0xEE; 32],
+        }),
+        content_md5: vec![0x5D; 16],
+        checksums: vec![
+            ChecksumValue {
+                algorithm: b"CRC32C".to_vec(),
+                value: vec![1, 2, 3, 4],
+            },
+            ChecksumValue {
+                algorithm: b"SHA256".to_vec(),
+                value: vec![0x5A; 32],
+            },
+        ],
+        validated: 0b11,
+        issuer: Some(InstanceRef {
+            instance_id: vec![0x12; 16],
+            generation: 1,
+        }),
+        auth: None,
+    }
+}
+
+fn signed() -> FinalValidationPermit {
+    let mut p = unsigned();
+    sign_permit(&mut p, &key()).expect("sign");
+    p
+}
+
+fn check(p: &FinalValidationPermit, keys: &impl PermitKeys) -> Result<(), ExecError> {
+    let (s, x) = (scope(), exec_ref());
+    let cx = PermitContext {
+        scope: &s,
+        exec: &x,
+        commit_id: &COMMIT,
+        total_len: p.actual_len,
+    };
+    verify_permit(p, &cx, keys)
+}
+
+#[test]
+fn a_signed_permit_verifies_and_carries_its_key_name() {
+    let p = signed();
+    let a = p.auth.as_ref().expect("auth");
+    assert_eq!(a.alg, PERMIT_ALG_HMAC_SHA256);
+    assert_eq!(a.key_ref, vec![0x6B; 16]);
+    assert_eq!(a.key_generation, (1 << 33) + 3);
+    assert_eq!(a.value.len(), PERMIT_TAG_LEN);
+    assert_eq!(check(&p, &key()), Ok(()));
+    // The input starts with the label, NUL included, and ends with the key name and generation.
+    let m = permit_mac_input(&p).expect("input");
+    assert_eq!(m.get(..17), Some(PERMIT_MAC_LABEL.as_slice()));
+    assert_eq!(
+        m.get(m.len() - 24..m.len() - 8),
+        Some([0x6B; 16].as_slice())
+    );
+    assert_eq!(
+        m.get(m.len() - 8..),
+        Some(((1u64 << 33) + 3).to_be_bytes().as_slice())
+    );
+}
+
+#[test]
+fn every_covered_field_changes_the_tag() {
+    // One mutation per covered field. The tag is recomputed honestly under the same key, so a field left out of the
+    // input would leave the tag unchanged.
+    let base = signed().auth.expect("auth").value;
+    type M = fn(&mut FinalValidationPermit);
+    #[rustfmt::skip]
+    let fields: &[(&str, M)] = &[
+        ("permit_id", |p| p.permit_id[15] ^= 1),
+        ("tenant", |p| p.tenant[0] ^= 1),
+        ("namespace", |p| p.namespace[0] ^= 1),
+        ("commit_id", |p| p.target = Some(PermitTarget { kind: Some(permit_target::Kind::Put(PermitPut { commit_id: vec![0xC1; 16] })) })),
+        ("exec.worker", |p| p.exec.as_mut().expect("e").worker[0] ^= 1),
+        ("exec.instance_generation", |p| p.exec.as_mut().expect("e").instance_generation += 1),
+        ("exec.execution_generation", |p| p.exec.as_mut().expect("e").execution_generation += 1),
+        ("actual_len", |p| p.actual_len += 1),
+        ("digest.value", |p| p.digest.as_mut().expect("d").value[0] ^= 1),
+        ("content_md5", |p| p.content_md5[0] ^= 1),
+        ("validated", |p| p.validated ^= 0b100),
+        ("checksum algorithm", |p| p.checksums[0].algorithm = b"CRC32".to_vec()),
+        ("checksum value", |p| p.checksums[1].value[0] ^= 1),
+        ("checksum order", |p| p.checksums.swap(0, 1)),
+        ("checksum count", |p| { p.checksums.pop(); }),
+        ("issuer.instance_id", |p| p.issuer.as_mut().expect("i").instance_id[0] ^= 1),
+        ("issuer.generation", |p| p.issuer.as_mut().expect("i").generation += 1),
+    ];
+    for (what, m) in fields {
+        let mut p = unsigned();
+        m(&mut p);
+        sign_permit(&mut p, &key()).expect(what);
+        assert_ne!(p.auth.expect("auth").value, base, "{what} is not covered");
+    }
+    // The key name and generation are covered too: a key that differs only in them gives another tag.
+    for k in [
+        PermitKey::new([0x6C; 16], key().generation(), [0x4B; 16]),
+        PermitKey::new(
+            [0x6B; 16],
+            NonZeroU64::new((1 << 33) + 4).expect("nz"),
+            [0x4B; 16],
+        ),
+    ] {
+        let mut p = unsigned();
+        sign_permit(&mut p, &k).expect("sign");
+        assert_ne!(p.auth.expect("auth").value, base, "{k:?}");
+    }
+}
+
+#[test]
+fn every_auth_defect_is_refused() {
+    let k = key();
+    // PRESERVE first, so the denials below cannot pass vacuously.
+    assert_eq!(check(&signed(), &k), Ok(()));
+    type M = fn(&mut FinalValidationPermit);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str)] = &[
+        ("alg 0", |p| p.auth.as_mut().expect("a").alg = 0, "PermitAuthUnsupported"),
+        ("alg 2", |p| p.auth.as_mut().expect("a").alg = 2, "PermitAuthUnsupported"),
+        ("key_ref 15 bytes", |p| p.auth.as_mut().expect("a").key_ref = vec![0x6B; 15], "PermitAuthMalformed"),
+        ("key_generation 0", |p| p.auth.as_mut().expect("a").key_generation = 0, "PermitAuthMalformed"),
+        ("tag 31 bytes", |p| { p.auth.as_mut().expect("a").value.pop(); }, "PermitAuthMalformed"),
+        ("tag 33 bytes", |p| p.auth.as_mut().expect("a").value.push(0), "PermitAuthMalformed"),
+        ("key_generation + 1", |p| p.auth.as_mut().expect("a").key_generation += 1, "PermitKeyUnknown"),
+        ("unknown key_ref", |p| p.auth.as_mut().expect("a").key_ref = vec![0x6C; 16], "PermitKeyUnknown"),
+        ("tag bit flipped", |p| p.auth.as_mut().expect("a").value[31] ^= 0x80, "PermitTagInvalid"),
+        ("field changed after signing", |p| p.content_md5[3] ^= 1, "PermitTagInvalid"),
+        ("checksums reordered after signing", |p| p.checksums.swap(0, 1), "PermitTagInvalid"),
+    ];
+    for (what, m, name) in deny {
+        let mut p = signed();
+        m(&mut p);
+        let e = check(&p, &k).expect_err(what);
+        assert_eq!(e.name(), *name, "{what}: {e:?}");
+        assert_eq!(
+            e.status(),
+            crate::status::RpcStatus::PermitMismatch,
+            "{what}"
+        );
+    }
+    // A tag made under another session's key, with the same name and generation, does not verify.
+    let other = PermitKey::new([0x6B; 16], k.generation(), [0x4C; 16]);
+    let mut p = unsigned();
+    sign_permit(&mut p, &other).expect("sign");
+    assert_eq!(check(&p, &k), Err(ExecError::PermitTagInvalid));
+    // A missing auth is refused by the binding check before any MAC work.
+    let mut p = signed();
+    p.auth = None;
+    assert_eq!(check(&p, &k).map_err(ExecError::name), Err("Missing"));
+}
+
+#[test]
+fn the_input_rejects_what_it_cannot_encode() {
+    // permit_mac_input validates every field it covers, so a signer cannot MAC a malformed permit.
+    type M = fn(&mut FinalValidationPermit);
+    #[rustfmt::skip]
+    let deny: &[(&str, M, &str)] = &[
+        ("no auth", |p| p.auth = None, "Missing"),
+        ("zero tenant", |p| p.tenant = vec![0; 16], "BadId"),
+        ("no target", |p| p.target = None, "Missing"),
+        ("unknown target", |p| p.target = Some(PermitTarget { kind: None }), "UnknownVariant"),
+        ("execution generation 0", |p| p.exec.as_mut().expect("e").execution_generation = 0, "Zero"),
+        ("digest alg 2", |p| p.digest.as_mut().expect("d").alg = 2, "BadCode"),
+        ("digest 31 bytes", |p| { p.digest.as_mut().expect("d").value.pop(); }, "Length"),
+        ("md5 17 bytes", |p| p.content_md5.push(0), "Length"),
+        ("9 checksums", |p| p.checksums = vec![p.checksums[0].clone(); 9], "Length"),
+        ("empty checksum value", |p| p.checksums[0].value.clear(), "Length"),
+        ("checksum value 65 bytes", |p| p.checksums[0].value = vec![1; 65], "Length"),
+        ("non-ascii algorithm", |p| p.checksums[0].algorithm = vec![0xC3, 0xA9], "Length"),
+        ("unknown validated bit", |p| p.validated = 0x20, "BadCode"),
+        ("issuer generation 0", |p| p.issuer.as_mut().expect("i").generation = 0, "Zero"),
+    ];
+    for (what, m, name) in deny {
+        let mut p = signed();
+        m(&mut p);
+        let e = permit_mac_input(&p).expect_err(what);
+        assert_eq!(e.name(), *name, "{what}: {e:?}");
+    }
+}
+
+#[test]
+fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
+    let k = key();
+    let shown = format!("{k:?}");
+    assert!(!shown.contains("75, 75"), "Debug leaks the key: {shown}");
+    assert!(shown.contains("<redacted>"));
+    assert!(k.permit_key(&[0x6B; 16], (1 << 33) + 3).is_some());
+    assert!(k.permit_key(&[0x6B; 16], (1 << 33) + 2).is_none());
+    assert!(k.permit_key(&[0x6C; 16], (1 << 33) + 3).is_none());
+    assert!(k.permit_key(&[0x6B; 15], (1 << 33) + 3).is_none());
+    // Equality looks at the key bytes as well as the name.
+    assert_eq!(k, key());
+    assert_ne!(k, PermitKey::new([0x6B; 16], k.generation(), [0x4C; 16]));
+}

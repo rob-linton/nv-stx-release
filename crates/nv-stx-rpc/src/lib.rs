@@ -9,7 +9,8 @@
 //! the sans-I/O session state machine ([`machine`], §3.6 rules 8-12); P3b-3 (SEAM-08 0.4) adds the SESSION_ERROR body
 //! with SEAM-20's `ErrorStatus` (`proto::errors`, `Action::PeerError`, `Session::session_error`); WP-D0-16 P5-1
 //! (SEAM-08 0.5) adds the §3.4 request envelope and the exec service bodies (`proto::exec`,
-//! `schemas/rpc/v1/exec.proto`) with their structural rules ([`exec`]).
+//! `schemas/rpc/v1/exec.proto`) with their structural rules ([`exec`]); SEAM-08 0.6 adds the permit MAC
+//! (HMAC-SHA256, OD-RPC-08) and the per-session permit key of `HELLO_ACK` ([`permit`]).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -23,9 +24,10 @@ pub mod features;
 pub mod frame;
 pub mod hello;
 pub mod machine;
+pub mod permit;
 pub mod proto;
 pub mod session;
 pub mod status;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md`).
-pub const SEAM_VERSION: &str = "0.5";
+pub const SEAM_VERSION: &str = "0.6";

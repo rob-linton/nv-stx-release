@@ -18,14 +18,19 @@ shorter, never byte-equal (§5).
 
 Context (both sides): negotiated features {0 core.v1, 1 transport.local-owned, 5 permit.sha256}; scope tenant 11*16,
 namespace 22*16; Accepted.exec = worker 99*16, instance generation 3, execution generation 2^40 + 41; commit C0*16;
-StreamEnd.total_len 5; window size 1 MiB.
+StreamEnd.total_len 5; window size 1 MiB. SEAM-08 0.6: the session permit key (a fixed test vector, never a real key)
+is 4B*16, named 6B*16 at generation 2^33 + 3; a `permit` case is checked by validate_permit under that key, and its tag
+is computed here with Python's hmac/hashlib over the §3.28 input written from the seam text, never by the Rust side.
 
 Output: one case per line, tab-separated: name, message, body hex, verdict.
-  message: envelope | response | accepted-put | accepted-read | event | permit | permit-binding | completed-put |
-           completed-read | reconcile-fence | reconcile-nofence | credit-grant | cancel
+  message: envelope | response | accepted-put | accepted-read | event | permit | permit-binding | permit-mac-input |
+           completed-put | completed-read | reconcile-fence | reconcile-nofence | credit-grant | cancel
+  (permit-mac-input: the body is the raw §3.28 MAC input of permit-signed-ok, not a protobuf message.)
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
+import hashlib
+import hmac
 import struct
 import sys
 
@@ -220,13 +225,53 @@ def event(tag, body):
     return ld(tag, body)
 
 
-def permit(commit=COMMIT, actual=5, egen=EXEC_GEN, alg=1, ns=NS, validated=0b11):
+# SEAM-08 0.6 §3.6 rule 14 / §3.28: the session's permit key (a fixed TEST VECTOR, never a real key), its name and its
+# session epoch (above 2^32, to expose a width mistake).
+PERMIT_KEY = bytes([0x4B] * 16)
+PERMIT_KEY_REF = bytes([0x6B] * 16)
+PERMIT_KEY_GEN = (1 << 33) + 3
+MAC_LABEL = b"nv-stx/permit/v1\x00"
+CHECKSUMS = [(b"CRC32C", bytes([1, 2, 3, 4])), (b"SHA256", bytes([0x5A] * 32))]
+
+
+def mac_input(f, label=MAC_LABEL, swap_ids=False, checks=None):
+    """The §3.28 MAC input, written from the seam text: every integer big-endian at its stated width. `swap_ids`
+    exchanges tenant and namespace (a reordered field); `checks` overrides the checksum order (a moved checksum)."""
+    tenant, ns = (f["ns"], f["tenant"]) if swap_ids else (f["tenant"], f["ns"])
+    out = label + f["permit_id"] + tenant + ns + bytes([1]) + f["commit"]
+    out += WORKER + struct.pack(">QQ", 3, f["egen"]) + struct.pack(">Q", f["actual"])
+    out += struct.pack(">I", 1) + bytes([0xEE] * 32) + bytes([0x5D] * 16) + struct.pack(">I", f["validated"])
+    cs = f["checks"] if checks is None else checks
+    out += bytes([len(cs)])
+    for alg_name, value in cs:
+        out += bytes([len(alg_name)]) + alg_name + bytes([len(value)]) + value
+    out += bytes([0x12] * 16) + struct.pack(">Q", 1) + f["key_ref"] + struct.pack(">Q", f["key_gen"])
+    return out
+
+
+def permit(commit=COMMIT, actual=5, egen=EXEC_GEN, alg=1, ns=NS, validated=0b11, key_ref=PERMIT_KEY_REF,
+           key_gen=PERMIT_KEY_GEN, key=PERMIT_KEY, tag=None, **mac):
+    """A permit signed under `key` over mac_input(**mac), unless `tag` gives the auth value outright."""
+    f = {"permit_id": bytes([0xDD] * 16), "tenant": TENANT, "ns": ns, "commit": commit, "egen": egen, "actual": actual,
+         "validated": validated, "checks": CHECKSUMS, "key_ref": key_ref, "key_gen": key_gen}
+    if tag is None:
+        tag = hmac.new(key, mac_input(f, **mac), hashlib.sha256).digest()
     tgt = ld(1, b(1, commit))
-    checks = [b(1, b"CRC32C") + b(2, bytes([1, 2, 3, 4]))]
-    return (b(1, bytes([0xDD] * 16)) + b(2, TENANT) + b(3, ns) + msg(4, tgt) + msg(5, exec_ref(egen=egen))
+    checks = [b(1, a) + b(2, v) for a, v in CHECKSUMS]
+    return (b(1, f["permit_id"]) + b(2, TENANT) + b(3, ns) + msg(4, tgt) + msg(5, exec_ref(egen=egen))
             + u(6, actual) + msg(7, u(1, 1) + b(2, bytes([0xEE] * 32))) + b(8, bytes([0x5D] * 16)) + rep_m(9, checks)
-            + u(10, validated) + msg(11, instance_ref(bytes([0x12] * 16), 1)) + msg(12, u(1, alg) + b(2, bytes([1] * 8))
-                                                                                       + b(3, bytes([2] * 32))))
+            + u(10, validated) + msg(11, instance_ref(bytes([0x12] * 16), 1))
+            + msg(12, u(1, alg) + b(2, key_ref) + b(3, tag) + u(4, key_gen)))
+
+
+def ok_mac_input():
+    return mac_input({"permit_id": bytes([0xDD] * 16), "tenant": TENANT, "ns": NS, "commit": COMMIT, "egen": EXEC_GEN,
+                      "actual": 5, "validated": 0b11, "checks": CHECKSUMS, "key_ref": PERMIT_KEY_REF,
+                      "key_gen": PERMIT_KEY_GEN})
+
+
+def flip_bit(tag):
+    return bytes([tag[0] ^ 0x01]) + tag[1:]
 
 
 def committed_outcome(commit=COMMIT, version=b"null"):
@@ -299,7 +344,22 @@ def cases():
         ("event-stream-end-empty", "event", event(5, b""), "ok"),
         ("event-unknown-variant", "event", event(6, b""), "Missing"),
         ("permit-binding-ok", "permit-binding", permit(), "ok"),
-        ("permit-refused-no-registered-auth", "permit", permit(), "PermitAuthUnsupported"),
+        # --- 0.6 permit MAC (§3.28): verdicts of validate_permit under the session key above
+        ("permit-signed-ok", "permit", permit(), "ok"),
+        ("permit-mac-input", "permit-mac-input", ok_mac_input(), "-"),
+        ("permit-alg-0", "permit", permit(alg=0), "PermitAuthUnsupported"),
+        ("permit-alg-2", "permit", permit(alg=2), "PermitAuthUnsupported"),
+        ("permit-reordered-field", "permit", permit(swap_ids=True), "PermitTagInvalid"),
+        ("permit-moved-checksum", "permit", permit(checks=list(reversed(CHECKSUMS))), "PermitTagInvalid"),
+        ("permit-key-generation-plus-1", "permit", permit(key_gen=PERMIT_KEY_GEN + 1), "PermitKeyUnknown"),
+        ("permit-label-without-nul", "permit", permit(label=MAC_LABEL[:-1]), "PermitTagInvalid"),
+        ("permit-tag-bit-flipped", "permit",
+         permit(tag=flip_bit(hmac.new(PERMIT_KEY, ok_mac_input(), hashlib.sha256).digest())), "PermitTagInvalid"),
+        ("permit-other-session-key", "permit", permit(key=bytes([0x4C] * 16)), "PermitTagInvalid"),
+        ("permit-unknown-key-ref", "permit", permit(key_ref=bytes([0x6C] * 16)), "PermitKeyUnknown"),
+        ("permit-key-ref-15", "permit", permit(key_ref=bytes([0x6B] * 15)), "PermitAuthMalformed"),
+        ("permit-key-generation-0", "permit", permit(key_gen=0), "PermitAuthMalformed"),
+        ("permit-tag-31-bytes", "permit", permit(tag=bytes([0x77] * 31)), "PermitAuthMalformed"),
         ("permit-other-commit", "permit-binding", permit(commit=bytes([0xC1] * 16)), "PermitBinding"),
         ("permit-stale-execution", "permit-binding", permit(egen=EXEC_GEN - 1), "PermitBinding"),
         ("permit-length-not-stream-end", "permit-binding", permit(actual=6), "PermitBinding"),
