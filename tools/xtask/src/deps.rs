@@ -688,14 +688,14 @@ pub fn lock_without_manifest(changed: &[String]) -> Vec<String> {
 
 /// The trees where first-party C/C++ of any kind may live (INV-WS-02).
 const NATIVE_SHIM_TREES: [&str; 2] = ["native/nvidia-shim/", "native/fabric-shim/"];
-/// Header-only interface directories (INV-WS-02, SEAM-01 0.37): direct-child `*.h` files with declarations only.
+/// Header-only interface directories (INV-WS-02, SEAM-01 0.40): direct-child `*.h` files with declarations only.
 const NATIVE_INCLUDE: &str = "native/include/";
 const SCHEMAS_FFI: &str = "schemas/ffi/";
 /// Build files never allowed beside header-only interface files.
 const BUILD_FILES: [&str; 4] = ["CMakeLists.txt", "Makefile", "build.rs", "meson.build"];
 
 /// CT-WS-26: first-party C/C++ lives only in the two shim trees, plus header-only interface files in
-/// `native/include/` and `schemas/ffi/` (SEAM-01 0.37). Vendored third-party trees under `vendor/rust/` are not
+/// `native/include/` and `schemas/ffi/` (SEAM-01 0.40). Vendored third-party trees under `vendor/rust/` are not
 /// first-party; their native code is declared in `vendored.toml` (`native`, checked by CT-WS-46).
 pub fn check_native_sources(root: &Path, files: &[String], f: &mut Findings) {
     for r in files {
@@ -1287,7 +1287,7 @@ mod tests {
             &mut f,
         );
         assert!(f.has("vendor/rustish/x.c") && f.has("vendor/nvidia/x.c"));
-        // since SEAM-01 0.37, native/ outside the two shim trees and native/include is refused
+        // since SEAM-01 0.40, native/ outside the two shim trees and native/include is refused
         let mut f = Findings::default();
         check_native_sources(
             Path::new("/"),
@@ -1328,7 +1328,7 @@ mod tests {
     }
 
     const DECLARATIONS_ONLY: &str = "/* a header { with braces in a comment ) { */\n\
-        // x-nv-stx-seam-version: 0.37 ) {\n\
+        // x-nv-stx-seam-version: 0.40 ) {\n\
         #ifndef X_H\n#define X_H\n#include <stdint.h>\n\
         #define NVSTX_E_PANIC (-63)\n\
         #define NVSTX_MIN(a, b) ((a) < (b) ? (a) : (b))\n\
