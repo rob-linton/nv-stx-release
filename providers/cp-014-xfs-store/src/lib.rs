@@ -12,5 +12,7 @@
 )]
 
 pub mod discovery;
+// D36 WP-D0-15 S4a: one write lane and verified range reads (SEAM-04 §3.15, §3.17).
+pub mod lane;
 pub mod pool_identity;
 pub mod probe;
