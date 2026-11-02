@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-03
-# x-nv-stx-seam-version: 0.14
+# x-nv-stx-seam-version: 0.15
 #
 # SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by
 # tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).
