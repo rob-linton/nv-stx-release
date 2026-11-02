@@ -112,7 +112,8 @@ mod tests {
 
     #[test]
     fn ct_ffi_02_every_header_status_round_trips() {
-        assert_eq!(TABLE.len(), 24, "§3.5 lists 24 error statuses");
+        // 25 since SEAM-10 0.7 added NVSTX_E_PANIC (-63)
+        assert_eq!(TABLE.len(), 25, "§3.5 lists 25 error statuses");
         for (raw, s) in TABLE {
             assert_eq!(ShimStatus::from_raw(*raw), *s);
             assert_eq!(s.raw(), *raw);

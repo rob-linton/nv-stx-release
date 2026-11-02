@@ -69,7 +69,7 @@ void test_build_info(const nvstx_fabric_api_v0_t *t) {
   CHECK((b.build_flags & NVSTX_FABRIC_BUILD_NULL_BACKEND) != 0);
   CHECK(std::strcmp(b.backend, "null") == 0);
   CHECK(std::strcmp(b.seam_version, NVSTX_FABRIC_SEAM_VERSION) == 0);
-  CHECK(std::strcmp(b.seam_version, "0.6") == 0);
+  CHECK(std::strcmp(b.seam_version, "0.7") == 0);
   bool padded = true;  // zero-padded after the NUL
   for (size_t i = std::strlen(b.backend); i < sizeof(b.backend); ++i) padded = padded && b.backend[i] == 0;
   CHECK(padded);
