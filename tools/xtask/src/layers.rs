@@ -342,11 +342,26 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         let srcs = rust_sources(&p.dir.join("src"));
         // SEAM-02 INV-DM-32: kernel-only constructors, every target of every other package (examples and tests too,
         // since a feature-unified build compiles them all)
+        let mut files = Vec::new();
         for sub in ["src", "examples", "tests", "benches"] {
             for (path, text) in rust_sources(&p.dir.join(sub)) {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                let rel = Path::new(&path)
+                    .strip_prefix(&p.dir)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                files.push((rel, text));
+            }
+        }
+        // SEAM-01 INV-WS-40: [mint.dev-only] constructors only in the owner and in its grantees' dev-only code (0.39)
+        let test_only = test_only_src_files(&files);
+        for (rel, text) in &files {
+            for e in
+                dev_only_constructor_violations(&p.name, rel, text, test_only.contains(rel), layers)
+            {
+                f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
         if layers.mint_kinds().contains_key(&p.name) {
@@ -589,6 +604,7 @@ fn check_fabric_feature_sets(ws: &Workspace, layers: &Layers) -> Findings {
 fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
     let grants = layers.mint_grants();
+    let sealed = layers.dev_only_grants();
     for p in ws.pkgs.values() {
         for (dep, feat) in feature_edges(p) {
             if feat.starts_with("mint") {
@@ -606,7 +622,10 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     ));
                 }
             }
+            // SEAM-01 INV-WS-09: a kernel feature sealed by [mint.dev-only] (0.39: `test-doubles`) is left to
+            // `check_dev_only_features`, whose rule is stricter (listed dev edges only); every other one is checked here
             if dep == "nv-stx-kernel"
+                && !sealed.contains_key(&format!("{dep}/{feat}"))
                 && let Some(allowed) = layers.kernel_features.get(&p.name)
                 && !allowed.contains(&feat)
             {
@@ -739,37 +758,336 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
     v
 }
 
+/// The test-only constructor of each `[mint.dev-only]` sealed feature (SEAM-01 0.39, §3.5, INV-WS-40): the type whose
+/// `for_test` the feature exposes. The edge seal alone is not enough: once a grantee's `[dev-dependencies]` enable the
+/// feature, Cargo unifies it into every crate of a build that also compiles that grantee's tests (`cargo test
+/// --workspace`, `cargo check -p nv-stx-lb -p nv-stx-storage --tests`), so product code naming `for_test` would compile
+/// there and only fail in a lone or `dist` build (#463 review, nv-stx7, 3 November 2026). Every sealed feature needs a
+/// row here (`ct_ws_23_every_dev_only_seal_has_a_call_site_rule`).
+pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
+    ("nv-stx-metadata/test-doubles", "MetadataScope"),
+    (
+        "nv-stx-kernel/test-doubles",
+        "AuthenticatedNamespaceAuthority",
+    ),
+];
+
+/// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
+/// examples are compiled only with `[dev-dependencies]`.
+fn is_dev_target(rel: &str) -> bool {
+    ["tests/", "benches/", "examples/"]
+        .iter()
+        .any(|d| rel.starts_with(d))
+}
+
+/// The byte spans of `code` (already stripped of comments and literals) covered by an inline `#[cfg(test)]` item:
+/// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
+/// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
+fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]") else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    let mut spans = Vec::new();
+    for m in re.find_iter(code) {
+        let mut i = m.end();
+        // skip further attributes `#[...]`
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'#' {
+                while i < b.len() && b[i] != b']' {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(open) = b[i.min(b.len())..]
+            .iter()
+            .position(|&c| c == b'{' || c == b';')
+            .map(|p| i + p)
+        else {
+            continue;
+        };
+        if b[open] != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // an unbalanced item covers nothing (fail closed)
+        if let Some(end) = end {
+            spans.push((m.start(), end));
+        }
+    }
+    spans
+}
+
+/// The `src/` files of one package that only `#[cfg(test)]` builds compile: the targets of `#[cfg(test)] mod x;`
+/// declarations (with or without `#[path = "..."]`), and every file below such a module, minus any file that a
+/// declaration without `#[cfg(test)]` also reaches (a product build compiles it). `files` are (path relative to the
+/// package directory, raw source). Declarations are found in stripped code, so a commented-out `#[cfg(test)] mod x;`
+/// marks nothing. An unresolvable declaration (an inline parent module, an unusual `#[path]`) marks nothing either,
+/// so its file stays product code (fail closed).
+pub fn test_only_src_files(files: &[(String, String)]) -> BTreeSet<String> {
+    let Ok(re) = Regex::new(
+        r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+    ) else {
+        return BTreeSet::new();
+    };
+    let Ok(cfg_test) = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]") else {
+        return BTreeSet::new();
+    };
+    let Ok(path_re) = Regex::new(r#"path\s*=\s*"([^"]+)""#) else {
+        return BTreeSet::new();
+    };
+    // (declaring file, under #[cfg(test)], target candidates)
+    let mut decls: Vec<(String, bool, Vec<String>)> = Vec::new();
+    for (rel, raw) in files.iter().filter(|(r, _)| r.starts_with("src/")) {
+        let code = strip_rust_noncode(raw);
+        let p = Path::new(rel);
+        let dir = p.parent().unwrap_or(Path::new(""));
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let mod_dir = if ["lib.rs", "main.rs", "mod.rs"].contains(&fname) {
+            dir.to_path_buf()
+        } else {
+            dir.join(stem)
+        };
+        for c in re.captures_iter(&code) {
+            let (Some(attrs), Some(name)) = (c.get(1), c.get(2)) else {
+                continue;
+            };
+            let is_test = cfg_test.is_match(attrs.as_str());
+            // the attribute text is read from the raw source at the same offsets (stripping keeps byte positions)
+            let raw_attrs = raw.get(attrs.start()..attrs.end()).unwrap_or_default();
+            let targets: Vec<String> = match path_re.captures(raw_attrs).and_then(|pc| pc.get(1)) {
+                Some(pv) => vec![dir.join(pv.as_str()).to_string_lossy().into_owned()],
+                None => {
+                    let n = name.as_str();
+                    vec![
+                        mod_dir
+                            .join(format!("{n}.rs"))
+                            .to_string_lossy()
+                            .into_owned(),
+                        mod_dir
+                            .join(n)
+                            .join("mod.rs")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ]
+                }
+            };
+            decls.push((rel.clone(), is_test, targets));
+        }
+    }
+    let direct: BTreeSet<String> = decls
+        .iter()
+        .filter(|d| d.1)
+        .flat_map(|d| d.2.iter().cloned())
+        .collect();
+    // the file itself, or a module file of one of its ancestor directories (`a.rs` or `a/mod.rs` for `a/...`)
+    let below_test = |r: &str| {
+        direct.contains(r)
+            || Path::new(r).ancestors().skip(1).any(|a| {
+                let a_str = a.to_string_lossy();
+                direct.contains(&format!("{a_str}.rs"))
+                    || direct.contains(&format!("{a_str}/mod.rs"))
+            })
+    };
+    // a plain `mod x;` reaches product builds only when its declaring file is itself product code
+    let product: BTreeSet<String> = decls
+        .iter()
+        .filter(|d| !d.1 && !below_test(&d.0))
+        .flat_map(|d| d.2.iter().cloned())
+        .collect();
+    files
+        .iter()
+        .map(|(r, _)| r)
+        .filter(|r| r.starts_with("src/") && !product.contains(*r) && below_test(r))
+        .cloned()
+        .collect()
+}
+
+/// SEAM-01 INV-WS-40 (0.39): where `pkg` may name a `[mint.dev-only]` constructor (`<Type>::for_test`). The owner may
+/// anywhere (its own definition and tests). A grantee may only in dev-only code: `tests/`, `benches/`, `examples/`, a
+/// test-only `src/` file, or an inline `#[cfg(test)]` item. Every other package may never. Renaming the type (`Type
+/// as X`, `type X = Type`) is refused outside the owner, because a renamed path escapes the scan. `rel` is the file's
+/// path relative to the package directory.
+pub fn dev_only_constructor_violations(
+    pkg: &str,
+    rel: &str,
+    src: &str,
+    test_only_file: bool,
+    layers: &Layers,
+) -> Vec<String> {
+    let grants = layers.dev_only_grants();
+    let code = scan_code(src);
+    let spans = cfg_test_spans(&code);
+    let mut v = Vec::new();
+    for (sealed, ty) in DEV_ONLY_CONSTRUCTORS {
+        let owner = sealed.split_once('/').map_or(*sealed, |(o, _)| o);
+        if pkg == owner {
+            continue;
+        }
+        let granted = grants
+            .get(*sealed)
+            .is_some_and(|g| g.iter().any(|x| x == pkg));
+        if renames(&code, ty) {
+            v.push(format!(
+                "{pkg} renames {ty}; the {sealed} constructor is checked by name, so no alias is allowed"
+            ));
+        }
+        // every route to the constructor: the type's path, a qualified path, an `impl … for` the type (`Self::`), and a
+        // macro metavariable (`$t::for_test`, `<$t>::for_test`), whose type the scan cannot see (#463 review F2)
+        let mut sites = sealed_ctor_sites(&code, ty, "for_test");
+        sites.extend(
+            metavar_ctor_sites(&code, "for_test")
+                .into_iter()
+                .map(|s| (s, "a macro metavariable")),
+        );
+        for (at, form) in sites {
+            let in_test = is_dev_target(rel)
+                || test_only_file
+                || spans.iter().any(|&(s, e)| s <= at && at <= e);
+            if !granted || !in_test {
+                v.push(format!(
+                    "{pkg} reaches {ty}::for_test ({form}) outside dev-only code ({sealed}: only the tests, \
+                     benches and examples of {:?}, and #[cfg(test)] code)",
+                    grants.get(*sealed).cloned().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    v
+}
+
+/// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
+/// the sealed type `ty`, with the form found (SEAM-01 0.39, INV-WS-40; SEAM-02 INV-DM-32; #463 review F2/F3):
+/// `Ty::ctor` with or without a call (a function pointer reaches it too), a qualified path `<path::Ty as Tr>::ctor`,
+/// and `impl … for Ty`, whose `Self::ctor` names no type. A metavariable route is [`metavar_ctor_sites`].
+fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static str)> {
+    // the constructor's name, or a macro metavariable or repetition standing in for it (`Ty::$c`, #463 review F4)
+    let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
+    let forms = [
+        ("a path", format!(r"\b{ty}\s*::\s*{name}")),
+        (
+            "a qualified path",
+            format!(r"<\s*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
+        ),
+        (
+            "an impl for the type",
+            format!(r"\bimpl\b[^{{;]*\bfor\s+(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
+        ),
+    ];
+    let mut out = Vec::new();
+    for (form, pat) in forms {
+        if let Ok(re) = Regex::new(&pat) {
+            out.extend(re.find_iter(code).map(|m| (m.start(), form)));
+        }
+    }
+    out
+}
+
+/// The offsets of `$t::ctor` and `<$t>::ctor` (a macro metavariable followed by `ctor`): the type is chosen at the call
+/// site, out of the scan's sight, so a sealed constructor is never reached through one (#463 review F2).
+fn metavar_ctor_sites(code: &str, ctor: &str) -> Vec<usize> {
+    Regex::new(&format!(
+        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:[^<>()\[\]{{}};]*>)?\s*::\s*{ctor}\b"
+    ))
+    .map(|re| re.find_iter(code).map(|m| m.start()).collect())
+    .unwrap_or_default()
+}
+
+/// The text the constructor scans read: [`strip_rust_noncode`] (comments and literals blanked), then every raw
+/// identifier prefix `r#` blanked, so `RequestContext::r#mint` reads as `RequestContext::mint` (#463 review F5). Raw
+/// strings are already blanked, so a remaining `r#` before an identifier is a raw identifier. Byte offsets are kept
+/// (two spaces for two bytes), so `#[cfg(test)]` spans computed on this text line up.
+fn scan_code(src: &str) -> String {
+    let code = strip_rust_noncode(src);
+    Regex::new(r"\br#([A-Za-z_])")
+        .map(|re| re.replace_all(&code, "  $1").into_owned())
+        .unwrap_or(code)
+}
+
+/// Whether `code` renames `ty` (`Ty as X`, `type X = Ty`): a renamed path escapes a name scan.
+fn renames(code: &str, ty: &str) -> bool {
+    Regex::new(&format!(
+        r"\b{ty}\s+as\b|\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{ty}\b"
+    ))
+    .is_ok_and(|re| re.is_match(code))
+}
+
+/// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12), as (type, associated function).
+pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
+    ("RequestContext", "mint"),
+    ("RequestContext", "with_resolved"),
+    ("ResolvedVersion", "new"),
+    ("ObjectVersionIdentity", "new"),
+];
+
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
 /// `RequestContext::with_resolved`, `ResolvedVersion::new` and `ObjectVersionIdentity::new`. Their `mint-context` /
 /// `mint-ids` cfg gate is not a seal: the kernel enables both features on `nv-stx-types`, and Cargo feature unification
 /// then compiles them into every crate whose graph contains the kernel (lb, storage, agent, kms). So this static scan is
-/// the seal, run over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026).
+/// the seal, run over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026). Since
+/// SEAM-01 0.39 (#463 review F3) it refuses every route, not only a direct call: a path with or without a call, a
+/// qualified path, an `impl … for` the type (its `Self::`), a rename of the type, and `::mint`, `::with_resolved` or
+/// `::new` on a macro metavariable.
 pub fn kernel_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
     if pkg == "nv-stx-kernel" || pkg == "nv-stx-types" {
         return Vec::new();
     }
-    let code = strip_rust_noncode(src);
-    let mut v = Vec::new();
-    let patterns = [
-        (r"\bRequestContext\s*::\s*mint\s*\(", "RequestContext::mint"),
-        (r"\.\s*with_resolved\s*\(", "RequestContext::with_resolved"),
-        (
-            r"\bRequestContext\s*::\s*with_resolved\b",
-            "RequestContext::with_resolved",
-        ),
-        (r"\bResolvedVersion\s*::\s*new\s*\(", "ResolvedVersion::new"),
-        (
-            r"\bObjectVersionIdentity\s*::\s*new\s*\(",
-            "ObjectVersionIdentity::new",
-        ),
-    ];
-    for (pat, what) in patterns {
-        let Ok(re) = Regex::new(pat) else { continue };
-        if re.is_match(&code) {
-            v.push(format!("{pkg} calls {what} (kernel-only, INV-DM-32)"));
+    let code = scan_code(src);
+    // one finding per route and constructor (an `impl … for RequestContext` is one finding, not one per constructor)
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in KERNEL_ONLY_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its kernel-only constructors"
+                )
+            } else {
+                format!("{pkg} calls {ty}::{ctor} ({form}; kernel-only, INV-DM-32)")
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its kernel-only constructors are checked by name (INV-DM-32)"
+            ));
         }
     }
-    v
+    // the method form of `with_resolved`
+    if Regex::new(r"\.\s*with_resolved\s*\(").is_ok_and(|re| re.is_match(&code)) {
+        v.insert(format!(
+            "{pkg} calls RequestContext::with_resolved (kernel-only, INV-DM-32)"
+        ));
+    }
+    // a macro metavariable hides the type, so `$t::new` is refused too (#463 review F3; no first-party macro uses it)
+    for ctor in ["mint", "with_resolved", "new"] {
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; a kernel-only constructor could hide behind it (INV-DM-32)"
+            ));
+        }
+    }
+    v.into_iter().collect()
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -1015,6 +1333,299 @@ mod tests {
         assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"));
     }
 
+    /// CT-WS-23 (SEAM-01 0.39, D36 S2b-2 B1): `nv-stx-kernel/test-doubles` (`AuthenticatedNamespaceAuthority::for_test`)
+    /// is sealed to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io, and `[kernel-features]`
+    /// (INV-WS-09) leaves a sealed kernel feature to the dev-only rule and still refuses every unsealed one.
+    #[test]
+    fn ct_ws_23_kernel_test_doubles_are_sealed_and_exempt_from_kernel_features() {
+        const SEALED: &str = "nv-stx-kernel/test-doubles";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get(SEALED),
+            Some(&vec![
+                "nv-stx-storage".to_owned(),
+                "nv-stx-object-io".to_owned()
+            ])
+        );
+        let kernel = || {
+            let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
+            for feat in ["object", "keys", "buffers", "test-doubles"] {
+                p.features.insert(feat.into(), vec![]);
+            }
+            p
+        };
+        // `pkg` with its product edge `nv-stx-kernel/<normal>` and a [dev-dependencies] edge `nv-stx-kernel/<dev>`
+        let with_dev = |pkg: &str, normal: &str, dev: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[normal]);
+            let mut d = test_pkg(pkg, json!({}), &[dev]).deps;
+            d[0].kind = DepKind::Dev;
+            p.deps.extend(d);
+            p
+        };
+        let both = |w: &Workspace| {
+            let mut f = check_feature_grants(w, &l);
+            f.extend(check_dev_only_features(w, &l));
+            f
+        };
+        // PRESERVE: storage (listed in [kernel-features]) and object-io (not listed) enable it on their dev edges
+        let ok = ws(vec![
+            kernel(),
+            with_dev(
+                "nv-stx-storage",
+                "nv-stx-kernel/object,keys,buffers",
+                SEALED,
+            ),
+            with_dev("nv-stx-object-io", "nv-stx-kernel/object", SEALED),
+        ]);
+        let f = both(&ok);
+        assert!(f.ok(), "{f:?}");
+        // DENY: storage's normal edge, an unlisted package's dev edge (lb, and the agent whose [kernel-features] is
+        // empty), and a [features] entry naming it are each refused by the dev-only rule
+        let mut normal = test_pkg("nv-stx-storage", json!({}), &[]);
+        normal.deps = test_pkg(
+            "nv-stx-storage",
+            json!({}),
+            &["nv-stx-kernel/object,test-doubles"],
+        )
+        .deps;
+        let mut feature_entry = test_pkg("nv-stx-object-io", json!({}), &["nv-stx-kernel"]);
+        feature_entry
+            .features
+            .insert("testing".into(), vec![SEALED.into()]);
+        for (name, p) in [
+            ("storage normal edge", normal),
+            (
+                "lb dev edge",
+                with_dev("nv-stx-lb", "nv-stx-kernel/keys", SEALED),
+            ),
+            (
+                "agent dev edge",
+                with_dev("nv-stx-agent", "nv-stx-kernel", SEALED),
+            ),
+            ("object-io [features] entry", feature_entry),
+        ] {
+            let bad = ws(vec![kernel(), p]);
+            assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
+        }
+        // DENY: an unsealed kernel feature outside storage's [kernel-features] list is still INV-WS-09, on a dev edge
+        // as on a normal one (the exemption covers sealed features only)
+        for kind in [DepKind::Dev, DepKind::Normal] {
+            let mut p = test_pkg("nv-stx-storage", json!({}), &["nv-stx-kernel/hazmat"]);
+            p.deps[0].kind = kind;
+            let bad = ws(vec![kernel(), p]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-09"), "{kind:?}");
+        }
+    }
+
+    /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
+    /// without a call-site rule fails here (an edge seal alone leaks through feature unification, #463 review).
+    #[test]
+    fn ct_ws_23_every_dev_only_seal_has_a_call_site_rule() {
+        let sealed: BTreeSet<String> = layers().dev_only_grants().into_keys().collect();
+        let ruled: BTreeSet<String> = DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .map(|(s, _)| (*s).to_owned())
+            .collect();
+        assert_eq!(sealed, ruled);
+        assert!(sealed.contains("nv-stx-kernel/test-doubles"));
+    }
+
+    /// CT-WS-23 (SEAM-01 0.39, #463 review F1): a `[mint.dev-only]` constructor is named only by its owner and in the
+    /// dev-only code of its grantees, whatever features a unified build turned on.
+    #[test]
+    fn ct_ws_23_dev_only_constructors_stay_in_dev_only_code() {
+        const AUTH: &str =
+            "let a = AuthenticatedNamespaceAuthority::for_test(s, e, p, f, g, v, n);\n";
+        const SCOPE: &str = "let s = MetadataScope::for_test(parts);\n";
+        let l = layers();
+        let check = |pkg: &str, rel: &str, src: &str, test_only: bool| {
+            dev_only_constructor_violations(pkg, rel, src, test_only, &l)
+        };
+        let in_cfg_test =
+            |body: &str| format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {body} }}\n}}\n");
+        // PRESERVE: the owner anywhere; the grantees' tests, benches, examples, test-only files and #[cfg(test)] items
+        for (pkg, rel, src, test_only) in [
+            ("nv-stx-kernel", "src/authority.rs", AUTH.to_owned(), false),
+            ("nv-stx-storage", "tests/put_get.rs", AUTH.to_owned(), false),
+            (
+                "nv-stx-object-io",
+                "benches/engine.rs",
+                AUTH.to_owned(),
+                false,
+            ),
+            (
+                "nv-stx-object-io",
+                "examples/skeleton.rs",
+                AUTH.to_owned(),
+                false,
+            ),
+            (
+                "nv-stx-object-io",
+                "src/engine_tests.rs",
+                AUTH.to_owned(),
+                true,
+            ),
+            ("nv-stx-storage", "src/lib.rs", in_cfg_test(AUTH), false),
+            (
+                "nv-stx-metadata",
+                "src/authority.rs",
+                SCOPE.to_owned(),
+                false,
+            ),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "src/authority_tests.rs",
+                SCOPE.to_owned(),
+                true,
+            ),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "examples/tikv-pd-fit/scenarios.rs",
+                SCOPE.to_owned(),
+                false,
+            ),
+        ] {
+            let v = check(pkg, rel, &src, test_only);
+            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+        }
+        // DENY: product code of a non-grantee (the reviewer's probe: nv-stx-lb src/main.rs), a non-grantee's tests, a
+        // grantee's product code, product code after a #[cfg(test)] item ends, a grantee of the other seal
+        let after_item = format!("#[cfg(test)]\nfn helper() {{}}\nfn product() {{ {AUTH} }}\n");
+        for (pkg, rel, src) in [
+            ("nv-stx-lb", "src/main.rs", AUTH.to_owned()),
+            ("nv-stx-lb", "tests/forge.rs", AUTH.to_owned()),
+            ("nv-stx-storage", "src/lib.rs", AUTH.to_owned()),
+            ("nv-stx-object-io", "src/engine.rs", after_item),
+            (
+                "nv-stx-object-io",
+                "src/x.rs",
+                "let a = <AuthenticatedNamespaceAuthority>::for_test(x);\n".to_owned(),
+            ),
+            ("nv-stx-storage", "tests/scope.rs", SCOPE.to_owned()),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "tests/auth.rs",
+                AUTH.to_owned(),
+            ),
+        ] {
+            assert!(!check(pkg, rel, &src, false).is_empty(), "{pkg} {rel}");
+        }
+        // DENY (#463 review F2): the routes that name no `Type::for_test` call: `Self::` in an impl for the type, a macro
+        // metavariable, and a function pointer; refused in nv-stx-lb, and in a grantee's product code
+        for (pkg, rel, src) in [
+            (
+                "nv-stx-lb",
+                "src/main.rs",
+                "trait Local { fn f(); }\nimpl Local for AuthenticatedNamespaceAuthority {\n    fn f() { let _ = Self::for_test; }\n}",
+            ),
+            (
+                "nv-stx-lb",
+                "src/main.rs",
+                "macro_rules! r { ($t:ty) => { <$t>::for_test } }",
+            ),
+            (
+                "nv-stx-storage",
+                "src/lib.rs",
+                "macro_rules! r { ($t:ident) => { $t::for_test(a) } }",
+            ),
+            (
+                "nv-stx-lb",
+                "src/main.rs",
+                "let f = AuthenticatedNamespaceAuthority::for_test;",
+            ),
+            // #463 review F4/F5: the constructor's name as a macro token, and a raw identifier
+            (
+                "nv-stx-lb",
+                "src/main.rs",
+                "macro_rules! call { ($c:ident) => { AuthenticatedNamespaceAuthority::$c } }",
+            ),
+            (
+                "nv-stx-lb",
+                "src/main.rs",
+                "let f = AuthenticatedNamespaceAuthority::r#for_test;",
+            ),
+        ] {
+            assert!(!check(pkg, rel, src, false).is_empty(), "{pkg} {src}");
+        }
+        // PRESERVE: `Self::` in an impl for the type, in a grantee's dev-only code
+        let v = check(
+            "nv-stx-storage",
+            "tests/w.rs",
+            "trait Local { fn f(); }\nimpl Local for AuthenticatedNamespaceAuthority { fn f() { let _ = Self::for_test; } }",
+            false,
+        );
+        assert!(v.is_empty(), "{v:?}");
+        // DENY (fail closed): a metavariable hides the type, so it counts against every seal; nv-stx-storage holds the
+        // kernel seal but not the metadata seal, so even its test-only file is refused, while CP-019 holds only the
+        // metadata seal and is refused the same way
+        for pkg in ["nv-stx-storage", "nv-stx-cp-019-tikv-metadata"] {
+            let v = check(
+                pkg,
+                "src/harness.rs",
+                "macro_rules! r { ($t:ty) => { <$t>::for_test } }",
+                true,
+            );
+            assert!(
+                v.iter().any(|e| e.contains("a macro metavariable")),
+                "{pkg}: {v:?}"
+            );
+        }
+        // DENY: a rename escapes a name scan, so it is refused outside the owner, in tests too
+        for (pkg, src) in [
+            (
+                "nv-stx-storage",
+                "use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority as A;\n",
+            ),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "type S = nv_stx_metadata::MetadataScope;\n",
+            ),
+        ] {
+            assert!(
+                !check(pkg, "tests/alias.rs", src, false).is_empty(),
+                "{pkg}"
+            );
+        }
+        // PRESERVE: a mention in a comment or string is not a call
+        let quiet = "// AuthenticatedNamespaceAuthority::for_test is test-only\nlet s = \"MetadataScope::for_test\";\n";
+        assert!(check("nv-stx-lb", "src/main.rs", quiet, false).is_empty());
+    }
+
+    /// CT-WS-23 (SEAM-01 0.39): which `src/` files count as test-only. `#[cfg(test)] mod x;` (plain or with
+    /// `#[path]`) and the files below it do; a commented-out declaration, a `cfg(not(test))` one, and a file that a
+    /// product declaration also reaches do not.
+    #[test]
+    fn ct_ws_23_test_only_src_files_follow_cfg_test_declarations() {
+        let f = |rel: &str, src: &str| (rel.to_owned(), src.to_owned());
+        let files = vec![
+            f(
+                "src/lib.rs",
+                "mod engine;\n#[cfg(test)]\nmod harness;\n// #[cfg(test)] mod product;\nmod product;\n\
+                 #[cfg(not(test))]\nmod real;\n#[cfg(test)]\n#[path = \"product.rs\"]\nmod twice;\n",
+            ),
+            f(
+                "src/engine.rs",
+                "#[cfg(test)]\n#[path = \"engine_tests.rs\"]\nmod tests;\n",
+            ),
+            f("src/engine_tests.rs", ""),
+            f("src/harness/mod.rs", "mod fixtures;\n"),
+            f("src/harness/fixtures.rs", ""),
+            f("src/product.rs", ""),
+            f("src/real.rs", ""),
+            f("tests/x.rs", ""),
+        ];
+        let got = test_only_src_files(&files);
+        let want: BTreeSet<String> = [
+            "src/engine_tests.rs",
+            "src/harness/fixtures.rs",
+            "src/harness/mod.rs",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(got, want);
+    }
+
     /// SEAM-01 §3.5 (L481), XO ruling of 1 November 2026: nv-stx-kms mints its KEY (0x0060-0x0064) and KMS
     /// (0x0070-0x0076) kinds through the nv-stx-kernel it links, never through a mint grant of its own; the
     /// OD-DM-17 allowlist stays kernel, verifier and console.
@@ -1170,6 +1781,52 @@ mod tests {
                 kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
                 "{src}"
             );
+        }
+    }
+
+    /// SEAM-02 INV-DM-32 / CT-DM-12, SEAM-01 0.39 (#463 review F3, nv-stx7): every route to a kernel-only constructor is
+    /// refused, not only a direct call. The reviewer's probes: `Self::mint` inside `impl LocalTrait for RequestContext`
+    /// (a release nv-stx-lb build compiled it) and `let f = RequestContext::mint;`. PRESERVE: using the types, a
+    /// trait impl for a wrapper, and a macro with no metavariable constructor.
+    #[test]
+    fn ct_dm_12_every_route_to_a_kernel_only_constructor_is_refused() {
+        for src in [
+            "trait Forge { fn forge(p: RequestContextParts) -> Self; }\nimpl Forge for RequestContext {\n    fn forge(p: RequestContextParts) -> Self { Self::mint(p).unwrap() }\n}",
+            "impl Forge for nv_stx_types::context::RequestContext { fn forge() {} }",
+            "let f = RequestContext::mint;",
+            "let f = ResolvedVersion::new;",
+            "let c = <RequestContext>::mint(p);",
+            "let c = <nv_stx_types::context::RequestContext as Tr>::with_resolved(c, r);",
+            "use nv_stx_types::context::RequestContext as Rc;",
+            "type Rv = nv_stx_types::version::ResolvedVersion;",
+            "macro_rules! m { ($t:ty) => { <$t>::new(a, b) } }",
+            "macro_rules! m { ($t:ident) => { $t::mint(p) } }",
+            "impl From<u8> for ObjectVersionIdentity { fn from(_: u8) -> Self { todo() } }",
+            // #463 review F4: the constructor's name supplied as a macro token
+            "macro_rules! call { ($c:ident, $p:expr) => { RequestContext::$c($p) } }\nlet c = call!(mint, p);",
+            "macro_rules! call { ($($c:tt)*) => { <RequestContext>::$($c)* } }",
+            // #463 review F5: raw identifiers
+            "let c = RequestContext::r#mint(p);",
+            "let c = r#RequestContext::mint(p);",
+            "let r = ResolvedVersion::r#new(a, b, c, d, e, f);",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+            // the owners stay free
+            assert!(kernel_only_constructor_violations("nv-stx-kernel", src).is_empty());
+        }
+        for src in [
+            "fn f(c: &RequestContext) -> &NamespaceScope { c.scope() }",
+            "struct W(RequestContext);\nimpl core::fmt::Debug for W { fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }",
+            "macro_rules! v { () => { Vec::new() } }\nlet x = Vec::<u8>::new();",
+            "let r: Option<ResolvedVersion> = None;",
+            // a raw identifier that is not a constructor, and a raw string that only mentions one
+            "let r#type = 1; let s = r#\"RequestContext::mint\"#;",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-lb", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
         }
     }
 

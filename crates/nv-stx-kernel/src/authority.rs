@@ -3,8 +3,10 @@
 //! A context is derived only from an [`AuthenticatedNamespaceAuthority`], never from request parts: the request can only
 //! name what the authority already covers, so a request naming another namespace is refused (INV-DM-09). The
 //! authority value has no public constructor. The credential-binding path builds it after SigV4 or session
-//! verification (SEAM-14, CP-021). Until that path exists, only this crate's tests can build one, so no build can
-//! fabricate an authority.
+//! verification (SEAM-14, CP-021). Until that path exists, only tests can build one: this crate's own, and the tests of
+//! nv-stx-storage and nv-stx-object-io through the sealed `test-doubles` feature (SEAM-01 §3.5 `[mint.dev-only]`), which
+//! `check-layers` admits only on their `[dev-dependencies]` and `xtask dist` refuses in every artifact. So no product
+//! build can fabricate an authority.
 //!
 //! `RequestContext::mint` itself is reachable from any crate that links the kernel (Cargo feature unification), so
 //! `cargo xtask check-layers` refuses a call to it, or to the other kernel-only constructors, in every other package
@@ -47,10 +49,14 @@ impl AuthenticatedNamespaceAuthority {
         &self.scope
     }
 
-    /// A test authority: only this crate's own tests can build one (no feature exposes it).
-    #[cfg(test)]
+    /// A test authority, built from parts no credential verified. Only tests can reach it: this crate's own, and those
+    /// of the packages that SEAM-01 `layers.toml` `[mint.dev-only]` lets enable `test-doubles` on a
+    /// `[dev-dependencies]` edge (nv-stx-storage, nv-stx-object-io). Every check of [`mint_request_context`] still
+    /// applies to it.
+    // SEAM-01 INV-WS-40: sealed to listed dev edges; INV-WS-15: never in an artifact
+    #[cfg(any(test, feature = "test-doubles"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_test(
+    pub fn for_test(
         scope: NamespaceScope,
         endpoint: Option<EndpointBinding>,
         principal: PrincipalContext,
