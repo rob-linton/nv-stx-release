@@ -2,11 +2,16 @@
 //! bounded channels, so no stage serialises another, and backpressure reaches the client instead of a buffer growing.
 //!
 //! - [`batch`]: the durability group-commit batcher. One flush per batch, and every record gets that flush's outcome.
-//! - [`stage`]: the async stage runner. Each stage records on its `nv_stx_telemetry::stage::StageMeter` (SEAM-18
-//!   §3.12.1), the workspace's one stage meter; its service rate, Δbytes / (Δbusy / concurrency), names the narrowest
-//!   stage, and its `nv-stx.stage-meter.v1` line is what the D36 beds parse.
+//! - [`stage`]: the async stage runner (bounded channels, N workers per stage). Each stage records on its
+//!   `nv_stx_telemetry::stage::StageMeter` (SEAM-18 §3.12.1), the workspace's one stage meter; its service rate,
+//!   Δbytes / (Δbusy / concurrency), names the narrowest stage, and its `nv-stx.stage-meter.v1` line is what the D36
+//!   beds parse.
+//! - [`durable`]: the durability stage, group commit with a linger timer.
+//! - [`write`]: the write path's wiring, stage → durability → publish → acknowledgement (SEAM-05 INV-IO-01).
 //!
-//! The store and commit stages follow (WP-D0-13 S2).
+//! The CP-014 store and SEAM-03 commit functions plug into [`write`] in WP-D0-13 S2b.
 
 pub mod batch;
+pub mod durable;
 pub mod stage;
+pub mod write;

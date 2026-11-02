@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct Batcher<T> {
     buf: Vec<T>,
+    spare: Option<Vec<T>>,
     bytes: u64,
     oldest: Option<Instant>,
     max_items: usize,
@@ -36,6 +37,7 @@ impl<T> Batcher<T> {
         let max_items = max_items.max(1);
         Self {
             buf: Vec::with_capacity(max_items),
+            spare: None,
             bytes: 0,
             oldest: None,
             max_items,
@@ -86,11 +88,24 @@ impl<T> Batcher<T> {
         self.buf.is_empty()
     }
 
+    /// Give back a completed batch's buffer ([`Completed::into_buffer`]) so the next batch reuses it instead of
+    /// allocating: with one buffer in flight and one filling, the steady state allocates nothing per batch.
+    pub fn recycle(&mut self, mut buffer: Vec<T>) {
+        buffer.clear();
+        if self.spare.is_none() && buffer.capacity() >= self.max_items {
+            self.spare = Some(buffer);
+        }
+    }
+
     fn take(&mut self) -> Option<Batch<T>> {
         if self.buf.is_empty() {
             return None;
         }
-        let items = std::mem::replace(&mut self.buf, Vec::with_capacity(self.max_items));
+        let fresh = self
+            .spare
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(self.max_items));
+        let items = std::mem::replace(&mut self.buf, fresh);
         let bytes = std::mem::take(&mut self.bytes);
         self.oldest = None;
         Some(Batch { items, bytes })
@@ -125,6 +140,48 @@ impl<T> Batch<T> {
         flush: Result<(), E>,
     ) -> impl Iterator<Item = (T, Result<(), E>)> {
         self.items.into_iter().map(move |t| (t, flush.clone()))
+    }
+
+    /// Like [`complete`](Self::complete), but keeps the buffer for [`Batcher::recycle`]: the returned [`Completed`]
+    /// yields every record, in push order, with the one outcome of the batch's flush.
+    // SEAM-05 INV-IO-01: nothing in a batch is acknowledged unless the flush covering it succeeded
+    pub fn finish<E: Clone>(mut self, flush: Result<(), E>) -> Completed<T, E> {
+        // reversed once in place, so `pop` yields push order without moving the rest
+        self.items.reverse();
+        Completed {
+            items: self.items,
+            outcome: flush,
+        }
+    }
+}
+
+/// A flushed batch: every record with the one outcome. Records leave in push order through [`next_record`]; the
+/// emptied buffer goes back to the batcher through [`into_buffer`].
+///
+/// [`next_record`]: Self::next_record
+/// [`into_buffer`]: Self::into_buffer
+#[derive(Debug)]
+pub struct Completed<T, E> {
+    items: Vec<T>,
+    outcome: Result<(), E>,
+}
+
+impl<T, E: Clone> Completed<T, E> {
+    /// The next record and the batch's outcome, or `None` when every record has been handed out.
+    pub fn next_record(&mut self) -> Option<(T, Result<(), E>)> {
+        self.items.pop().map(|t| (t, self.outcome.clone()))
+    }
+
+    /// Records not yet handed out.
+    pub fn remaining(&self) -> usize {
+        self.items.len()
+    }
+
+    /// The buffer, for [`Batcher::recycle`]. Records not yet handed out are dropped unacknowledged (never reported
+    /// as durable), which is the fail-closed outcome when the consumer has gone away.
+    pub fn into_buffer(mut self) -> Vec<T> {
+        self.items.clear();
+        self.items
     }
 }
 
@@ -222,5 +279,35 @@ mod tests {
         }
         let ok: Vec<_> = b.flush().unwrap().complete::<&str>(Ok(())).collect();
         assert!(ok.iter().all(|(_, r)| r.is_ok()));
+    }
+
+    /// `finish` hands out every record in push order with the one outcome, and a recycled buffer is the one the next
+    /// batch fills (same allocation, so no new buffer per batch).
+    #[test]
+    fn finish_keeps_order_and_the_buffer_is_reused() {
+        let mut b = Batcher::new(3, u64::MAX, Duration::from_secs(60));
+        let now = t0();
+        assert!(b.push(10, 1, now).is_none());
+        assert!(b.push(11, 1, now).is_none());
+        let mut done = b.push(12, 1, now).unwrap().finish::<&str>(Err("EIO"));
+        let mut seen = Vec::new();
+        while let Some((t, r)) = done.next_record() {
+            assert_eq!(r, Err("EIO"));
+            seen.push(t);
+        }
+        assert_eq!(seen, [10, 11, 12]);
+        let buf = done.into_buffer();
+        let ptr = buf.as_ptr();
+        b.recycle(buf);
+        // the batch being filled now was allocated before the recycle; the one after it reuses the recycled buffer
+        for i in 0..3 {
+            let _ = b.push(i, 1, now);
+        }
+        assert!(b.push(3, 1, now).is_none());
+        let next = b.flush().unwrap();
+        assert_eq!(next.items().as_ptr(), ptr, "the recycled buffer was reused");
+        let mut done = next.finish::<&str>(Ok(()));
+        assert_eq!(done.next_record(), Some((3, Ok(()))));
+        assert_eq!(done.remaining(), 0);
     }
 }

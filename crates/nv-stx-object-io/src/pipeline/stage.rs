@@ -52,6 +52,30 @@ where
     F: Fn(I) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<O, E>> + Send,
 {
+    spawn_routing_stage(meter, workers, rx, tx, bytes_of, move |item| {
+        let fut = f(item);
+        async move { fut.await.map(Some) }
+    })
+}
+
+/// [`spawn_stage`] for a stage that may route an item elsewhere: `f` returns `Ok(None)` when it has already delivered
+/// the item's outcome itself (the write path sends a per-object failure straight to the acknowledgements), and
+/// nothing goes downstream for it. The meter then records the item's busy time with 0 bytes.
+pub fn spawn_routing_stage<I, O, E, F, Fut>(
+    meter: Arc<StageMeter>,
+    workers: usize,
+    rx: mpsc::Receiver<I>,
+    tx: mpsc::Sender<O>,
+    bytes_of: fn(&O) -> u64,
+    f: F,
+) -> JoinHandle<Result<(), E>>
+where
+    I: Send + 'static,
+    O: Send + 'static,
+    E: Send + 'static,
+    F: Fn(I) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<O>, E>> + Send,
+{
     let rx = Arc::new(Mutex::new(rx));
     let f = Arc::new(f);
     let workers = workers.max(1);
@@ -68,8 +92,15 @@ where
                 };
                 meter.record_wait_in(waited.elapsed());
                 let Some(item) = item else { return Ok(()) };
+                if tx.is_closed() {
+                    // the downstream stage has ended: start no new work whose result nobody can take
+                    return Ok(());
+                }
                 let busy = Instant::now();
-                let out = f(item).await?;
+                let Some(out) = f(item).await? else {
+                    meter.record(0, busy.elapsed());
+                    continue;
+                };
                 meter.record(bytes_of(&out), busy.elapsed());
                 let blocked = Instant::now();
                 if tx.send(out).await.is_err() {

@@ -7,8 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# the async stage runner (pipeline::stage): bounded channels, a shared receiver, worker tasks (SEAM-05 §8 pipelining)
-tokio = { workspace = true, features = ["sync", "rt"] }
+# the async stage runner (pipeline::stage): bounded channels, a shared receiver, worker tasks (SEAM-05 §8 pipelining);
+# `time` for the durability stage's linger timer (pipeline::durable)
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
 # SEAM-18 §3.12.1 stage meters (nv_stx_telemetry::stage), the one meter the D36 beds parse; L1, no runtime deps
 nv-stx-telemetry = { workspace = true }
 
