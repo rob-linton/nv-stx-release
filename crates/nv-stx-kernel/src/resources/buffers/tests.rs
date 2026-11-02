@@ -313,6 +313,32 @@ fn construction_bounds_and_aligned_windows() {
     }
 }
 
+/// The window offset is exact address arithmetic, checked to fit at construction (nv-stx's review LOW: `align_offset`
+/// may return `usize::MAX`). PRESERVE: for every address residue the offset is the distance to the next aligned
+/// address, `< align`, and the window fits a `slot + align - 1` block exactly. DENY: a block one byte short, a zero
+/// alignment, and a window ending past `usize::MAX` are refused, never assumed to fit.
+#[test]
+fn window_offset_is_exact_and_refuses_what_does_not_fit() {
+    let (align, slot) = (64usize, 4096usize);
+    let raw = slot + align - 1;
+    for addr in [0usize, 1, 63, 64, 65, 4096 + 1, usize::MAX - 62] {
+        let off = window_offset(addr, align, raw, slot).unwrap();
+        assert!(off < align, "addr {addr}: offset {off}");
+        assert_eq!(
+            addr.wrapping_add(off) % align,
+            0,
+            "addr {addr}: not aligned"
+        );
+        assert!(off + slot <= raw);
+    }
+    assert_eq!(window_offset(1, align, raw, slot), Some(63));
+    assert_eq!(window_offset(64, align, raw, slot), Some(0));
+    // DENY: one byte short of the worst case
+    assert_eq!(window_offset(1, align, raw - 1, slot), None);
+    assert_eq!(window_offset(1, 0, raw, slot), None);
+    assert_eq!(window_offset(1, align, usize::MAX, usize::MAX), None);
+}
+
 /// `{:?}` of a pool or a lease never prints slot bytes. DENY: a pattern written into a slot (leased, and after its
 /// release) and the free slots' contents never appear, so a logged pool neither leaks nor floods. PRESERVE: the
 /// output still carries the ledger facts (the memory size, the lease's index and `len`).

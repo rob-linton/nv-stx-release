@@ -2,8 +2,8 @@
 //! ledger for pooled host slots.
 //!
 //! - **Pools, allocated once.** A [`HostPool`] is built from a budget (`slots × slot_bytes`) and allocates every slot's
-//!   memory at construction, aligned without `unsafe` (each slot over-allocates `align − 1` bytes and starts at
-//!   `align_offset`). Nothing is allocated or registered per object (SEAM-09 L480, MVP §18 L1229): a grant pops a free
+//!   memory at construction, aligned without `unsafe` (each slot over-allocates `align − 1` bytes; its window's offset
+//!   is exact address arithmetic, checked to fit when the pool is built). Nothing is allocated or registered per object (SEAM-09 L480, MVP §18 L1229): a grant pops a free
 //!   slot, a release pushes it back.
 //! - **Authority.** [`HostPool::grant`] takes a kernel-minted [`RequestContext`] (only the kernel can mint one,
 //!   INV-DM-09) and derives the owner's tenant, namespace and request from it; the pool supplies the slot's next
@@ -40,6 +40,9 @@ pub enum PoolConfigError {
     BadAlign,
     /// `slot_bytes + align - 1` does not fit the platform's sizes.
     Overflow,
+    /// An allocated block holds no `align`-aligned `slot_bytes` window (cannot happen for a block of
+    /// `slot_bytes + align - 1` bytes; refused rather than assumed).
+    NoAlignedWindow,
 }
 
 /// A pool's shape: `slots` slots of `slot_bytes` bytes, each starting at an `align`-aligned address.
@@ -107,10 +110,22 @@ pub struct PoolStats {
     pub stale_refused: u64,
 }
 
-/// One slot of the ledger: its state machine, and its memory while no lease holds it.
+/// One slot of the ledger: its state machine, its memory while no lease holds it, and where its aligned window starts.
 struct Entry {
     machine: Slot,
     mem: Option<Box<[u8]>>,
+    /// The window's first byte inside `mem`, computed once at construction (the heap block never moves).
+    offset: usize,
+}
+
+/// The offset of the first `align`-aligned byte at or after address `addr`, if a `slot`-byte window starting there
+/// fits a `raw`-byte block: exact address arithmetic (`align` is a power of two), never `align_offset`, which may
+/// return `usize::MAX`.
+fn window_offset(addr: usize, align: usize, raw: usize, slot: usize) -> Option<usize> {
+    let mask = align.checked_sub(1)?;
+    let offset = addr.wrapping_neg() & mask;
+    offset.checked_add(slot).filter(|end| *end <= raw)?;
+    Some(offset)
 }
 
 impl std::fmt::Debug for Entry {
@@ -119,6 +134,7 @@ impl std::fmt::Debug for Entry {
         f.debug_struct("Entry")
             .field("machine", &self.machine)
             .field("mem_bytes", &self.mem.as_ref().map(|m| m.len()))
+            .field("offset", &self.offset)
             .finish()
     }
 }
@@ -169,10 +185,16 @@ impl HostPool {
         for i in (0..cfg.slots).rev() {
             free.push(i);
         }
+        let slot = usize::try_from(cfg.slot_bytes).map_err(|_| PoolConfigError::Overflow)?;
         for _ in 0..n {
+            let mem = vec![0u8; raw].into_boxed_slice();
+            // every window is proven to fit its block before the pool exists; a grant never computes an offset
+            let offset = window_offset(mem.as_ptr().addr(), cfg.align, raw, slot)
+                .ok_or(PoolConfigError::NoAlignedWindow)?;
             entries.push(Entry {
                 machine: Slot::new(),
-                mem: Some(vec![0u8; raw].into_boxed_slice()),
+                mem: Some(mem),
+                offset,
             });
         }
         Ok(Self {
@@ -260,12 +282,12 @@ impl HostPool {
         match mint::<Raw>(&mut ledger.entries[i].machine, index, capacity, scope, 0) {
             Ok(buf) => {
                 let mem = ledger.entries[i].mem.take();
+                let offset = ledger.entries[i].offset;
                 drop(ledger);
                 let Some(mem) = mem else {
                     // a Cleared slot always holds its memory; refuse rather than hand out a slot without it
                     return Err(TransportError::Backpressure);
                 };
-                let offset = mem.as_ptr().align_offset(self.inner.cfg.align);
                 self.inner.grants.fetch_add(1, Ordering::Relaxed);
                 self.inner.in_use.fetch_add(1, Ordering::Relaxed);
                 Ok(HostLease {
