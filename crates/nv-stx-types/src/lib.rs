@@ -45,8 +45,8 @@ pub use profile::{
 };
 pub use repr::ReprTag;
 pub use scope::{BucketScope, NamespaceScope, TenantScope};
-pub use topology::{HostClass, InstanceRef, ServiceInstanceRef, ServiceRole};
+pub use topology::{DeploymentRole, HostClass, InstanceRef, ServiceInstanceRef, ServiceRole};
 pub use version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq, VersionToken};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.20";
+pub const SEAM_VERSION: &str = "0.21";

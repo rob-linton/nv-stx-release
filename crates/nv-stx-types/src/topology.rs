@@ -157,6 +157,120 @@ impl core::str::FromStr for HostClass {
     }
 }
 
+/// A deployment role: the view SEAM-11 uses for placement, counting and listener enablement (SEAM-02 §3.7, 0.21).
+/// The meaning, the `u8` codes and the text forms are SEAM-11 §3.8's; it is declared here so that L2 `nv-stx-net`
+/// and `nv-stx-topology` share one type. Codes are append-only and 0 is invalid. Not a `ServiceRole`: several
+/// deployment roles share one process role or have none (SEAM-11 §3.8 mapping).
+#[non_exhaustive]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeploymentRole {
+    /// `ingress`: nv-stx-lb.
+    Ingress = 1,
+    /// `storage`: nv-stx-storage execution and persistence.
+    Storage = 2,
+    /// `metadata-store`: a shared TiKV member.
+    MetadataStore = 3,
+    /// `metadata-coordinator`: a shared PD member.
+    MetadataCoordinator = 4,
+    /// `kms`: an nv-stx-kms member.
+    Kms = 5,
+    /// `rack-telemetry-publisher`: the CP-020 publisher role.
+    RackTelemetryPublisher = 6,
+    /// `telemetry-baseline`: the CP-020 baseline role.
+    TelemetryBaseline = 7,
+    /// `frontend`: nv-stx-frontend (HAProxy on a qualified BlueField).
+    Frontend = 8,
+    /// `verifier`: nv-stx-verifier workers on an admitted card.
+    Verifier = 9,
+    /// `management`: nv-stx-agent, implicit on every enabled node.
+    Management = 10,
+    /// `cluster-management`: hosts the cluster management authority (`agent.mgmt.cluster` with CP-023).
+    ClusterManagement = 11,
+}
+
+impl DeploymentRole {
+    /// Every role, in code order.
+    pub const ALL: [Self; 11] = [
+        Self::Ingress,
+        Self::Storage,
+        Self::MetadataStore,
+        Self::MetadataCoordinator,
+        Self::Kms,
+        Self::RackTelemetryPublisher,
+        Self::TelemetryBaseline,
+        Self::Frontend,
+        Self::Verifier,
+        Self::Management,
+        Self::ClusterManagement,
+    ];
+
+    /// The SEAM-11 §3.8 code.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The role with code `code`.
+    ///
+    /// # Errors
+    /// `UnknownRepresentation { code }` for 0 and every unlisted code; never mapped to a role (SEAM-11 INV-TOP-51).
+    pub const fn from_code(code: u8) -> Result<Self, DomainError> {
+        Ok(match code {
+            1 => Self::Ingress,
+            2 => Self::Storage,
+            3 => Self::MetadataStore,
+            4 => Self::MetadataCoordinator,
+            5 => Self::Kms,
+            6 => Self::RackTelemetryPublisher,
+            7 => Self::TelemetryBaseline,
+            8 => Self::Frontend,
+            9 => Self::Verifier,
+            10 => Self::Management,
+            11 => Self::ClusterManagement,
+            _ => {
+                return Err(DomainError::UnknownRepresentation { code: code as u16 });
+            }
+        })
+    }
+
+    /// The SEAM-11 §3.8 text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Storage => "storage",
+            Self::MetadataStore => "metadata-store",
+            Self::MetadataCoordinator => "metadata-coordinator",
+            Self::Kms => "kms",
+            Self::RackTelemetryPublisher => "rack-telemetry-publisher",
+            Self::TelemetryBaseline => "telemetry-baseline",
+            Self::Frontend => "frontend",
+            Self::Verifier => "verifier",
+            Self::Management => "management",
+            Self::ClusterManagement => "cluster-management",
+        }
+    }
+}
+
+impl core::fmt::Display for DeploymentRole {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for DeploymentRole {
+    type Err = DomainError;
+
+    /// The exact SEAM-11 text form only; any other spelling is `NonCanonicalText` (SEAM-11 INV-TOP-51).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str() == s)
+            .ok_or(DomainError::NonCanonicalText)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +296,34 @@ mod tests {
         assert_eq!(accepted, (1..=10).collect::<Vec<_>>());
         assert_eq!(
             ServiceRole::from_code(0),
+            Err(DomainError::UnknownRepresentation { code: 0 })
+        );
+    }
+
+    /// The §3.7 `DeploymentRole` declaration lists every variant with its code, and exactly codes 1-11 parse (the codes
+    /// and text forms themselves are SEAM-11 §3.8's; `nv-stx-topology`'s CT-TOP-56 checks them against that table).
+    #[test]
+    fn deployment_role_matches_section_3_7() {
+        let decl = SEAM02
+            .lines()
+            .skip_while(|l| !l.starts_with("pub enum DeploymentRole"))
+            .take_while(|l| !l.starts_with('}'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !decl.is_empty(),
+            "§3.7 lacks the DeploymentRole declaration"
+        );
+        for r in DeploymentRole::ALL {
+            let entry = format!("{:?} = {},", r, r.code());
+            assert!(decl.contains(&entry), "§3.7 lacks `{entry}`");
+        }
+        let accepted: Vec<u8> = (0..=u8::MAX)
+            .filter(|c| DeploymentRole::from_code(*c).is_ok())
+            .collect();
+        assert_eq!(accepted, (1..=11).collect::<Vec<_>>());
+        assert_eq!(
+            DeploymentRole::from_code(0),
             Err(DomainError::UnknownRepresentation { code: 0 })
         );
     }
