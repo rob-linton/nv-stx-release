@@ -170,7 +170,7 @@ crates/nv-stx-rpc/
                     # 0.2: until a generator is registered, the bodies are hand-written prost derives in
                     # src/proto.rs and FeatureSet in src/features.rs, each held to its schema by golden fixtures
                     # from an independent reference ([DESIGN] interim, as nv-stx-extension's nvwk/1 bodies)
-  src/lib.rs        # pub const SEAM_VERSION: &str = "0.2";
+  src/lib.rs        # pub const SEAM_VERSION: &str = "0.3";
   src/proto.rs      # 0.2: Hello, HelloAck and the carried wire forms (envelope.proto)
   src/hello.rs      # 0.2: HELLO / HELLO_ACK structural validation and negotiation (§3.6 rules 6-7)
   src/machine.rs    # 0.3: the sans-I/O session state machine (§3.6 rules 8-12): handshake gate, stream table,
@@ -464,10 +464,19 @@ Rules:
    the start of the session. The frame decoder's limits follow the session: `PRE_HELLO` before `Ready`, then the
    agreed `max_frame_body`, with `INLINE_PAYLOAD` defined only when `inline.small-payload` is enabled.
 9. [PROPOSED] (0.3) **Streams and control-event credits.**
-   - `max_streams` bounds the streams open in the session from both sides together. A peer `REQUEST` beyond it is
-     `PROTOCOL_VIOLATION`, since both sides know the agreed value.
-   - `RESPONSE`, `EVENT` and `CANCEL` are valid only on an open stream whose sender half is still open. A stream ends
-     when both halves have sent `END_STREAM`.
+   - `max_streams` bounds, for each side separately, the streams that side has open of its own (as HTTP/2's
+     concurrent-stream limit). A peer `REQUEST` that would take the peer's own count beyond it is
+     `PROTOCOL_VIOLATION`.
+     - A combined count is not used: two conformant sides opening concurrently at the limit would both see a
+       violation.
+     - The per-side count is race-free on the ordered transports. A side ends its stream only after the other side's
+       `END_STREAM`, so both counts of one side's streams agree whenever that side opens another.
+     - The stream table is therefore bounded by 2 × `max_streams`.
+   - `RESPONSE`, `EVENT` and `CANCEL` are valid only on an open stream whose sender half is still open. A `RESPONSE`
+     comes only from the side that did not open the stream; one from the opener is `PROTOCOL_VIOLATION`. A stream
+     ends when both halves have sent `END_STREAM`.
+   - A frame or `STREAM_CREDIT` for a stream that was never opened is `PROTOCOL_VIOLATION`. A stream was never opened
+     when its ID is above the highest ID its opener has used.
    - Each stream starts with `initial_event_credits` in each direction. Sending an `EVENT` spends one of the sender's
      credits; an `EVENT` without one is `PROTOCOL_VIOLATION` (§3.12).
    - The receiver returns credits with `STREAM_CREDIT { events ≥ 1 }` as it frees queue space. A grant that would
@@ -481,10 +490,15 @@ Rules:
     - The sender names in `last_accepted_stream` the highest stream the receiver opened that it accepted (0 = none),
       and gives its `drain_budget_ms`. It processes no receiver stream above that mark, and ignores that stream's
       frames.
-    - The receiver opens no new stream. Its streams above the mark were never processed and are safe to reselect
-      (§3.17). It drains within min(the sender's budget, its own `rpc.session_drain_ms`).
+    - Neither side opens a new stream after a GOAWAY in either direction. A `REQUEST` that opens a new stream,
+      received after the peer's own GOAWAY, is `PROTOCOL_VIOLATION`. This is decidable because the transports are
+      ordered: any REQUEST sent before the GOAWAY arrives before it. Streams opened before the GOAWAY continue to drain.
+    - The receiver's streams above the mark were never processed and are safe to reselect (§3.17). It drains within
+      min(the sender's budget, its own `rpc.session_drain_ms`). A `drain_budget_ms` of 0 means no drain time: the open
+      streams are handed over at the receiver's next tick (for example on `REVOKED`).
     - `reason` 0 is `PROTOCOL_VIOLATION`. A mark naming a stream the receiver never opened is `PROTOCOL_VIOLATION`.
-    - A later GOAWAY may lower the mark, never raise it, and the shortest budget applies.
+    - A later GOAWAY may lower the mark, never raise it, and the shortest budget applies. The sender therefore encodes
+      the lowest mark it has sent, even after a REQUEST it ignored above that mark.
     - A session that drains to no open streams closes with `OK`. One whose budget runs out hands its open streams to
       the service to cancel or reconcile (§3.22), then closes with `DEADLINE_EXCEEDED`.
 12. [PROPOSED] (0.3) **Closed is final.** After the first violation, timeout or SESSION_ERROR, every later frame and
@@ -1781,4 +1795,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 31 October 2026 | 31 October 2026: operator decisions D1-D23 recorded (version unchanged, pre-freeze draft); §12 OD-RPC-03 closed at (b), a pooled nv-stx-lb with namespace-bound contexts, keys, caches and buffers, with MVP §9 L611 "namespace-private load balancer" read as namespace-bound context, an interpretation with the MVP text unchanged (operator decision, 31 October 2026 (D16); SEAM-11 OD-TOP-01 is the same decision); the §9 M0 row and the §14 source-trace row for MVP §19 L1392 now cite the closure. D16 is the only decision routed to this seam; no M0 §11 recommendation applies here; no ID added, renumbered or removed |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the `doca_queue_depth` qualification, the §9 fsp01 heading and the evidence label name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); records from before 1 November 2026 keep 3.0.0058; version unchanged (editorial, no contract change) |
 | 0.2 | 3 November 2026 | WP-D0-16 P3b-1 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b1-hello-bodies.md`; HELD). The P3a frame layer (#411) and the P3b-0 feature registry and negotiation (#422) implemented 0.1 as written. This version fixes the HELLO wire form and four rules. **(1)** `schemas/rpc/v1/envelope.proto` holds `Hello` and `HelloAck` (field numbers 1-21, and `cap_key_id` 2 in `HelloAck`) with the carried SEAM-02, SEAM-09 and SEAM-11 wire forms; `nv-stx-rpc::proto` is its hand-written prost mirror ([DESIGN] interim, §3.2). **(2)** §3.6 rule 6: the structural validation of every HELLO field, including 0 being `PROTOCOL_VIOLATION` for the three limits (nv-stx7's review of #422, F2), unknown `TransportKind` codes being ignored (§5 staged rollout), and the topology labels' 1-63-byte bound with the character rule left to SEAM-02. **(3)** §3.6 rule 7 and §6.1 row 7: the receiver's feature rule (our offer strict, a peer's unknown supported bit ignored, its unknown required bit status 7), and status 7 from whichever side detects it (F3). **(4)** §3.3 flag scope: `END_STREAM` only on stream frames on a non-zero stream, `INLINE_PAYLOAD` only on `REQUEST`/`RESPONSE` (nv-stx7's review of #411, advisories 1-2). **(5)** §8: the per-session decoder buffer, with the pre-HELLO buffer counted in the pre-auth connection budget (advisory 3). §10 CT-RPC-01 and CT-RPC-03 name their fixture directories. Admission and proof verification stay SEAM-13/SEAM-14's (P5). GOAWAY, PING, STREAM_CREDIT and SESSION_ERROR bodies follow in a later minor, with SEAM-20's `ErrorStatus`. No INV, CT, OD, method ID, status number or feature bit changes. `SEAM_VERSION` 0.2 with the catalogue and the `features.toml` and `envelope.proto` headers |
-| 0.3 | 3 November 2026 | WP-D0-16 P3b-2 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b2-session-machine.md`; HELD; stacked on 0.2's #432). **(1)** `envelope.proto` gains the `GoAway` (fields 1-3), `Ping` (`fixed64` field 1) and `Credit` (field 1) bodies and the GOAWAY reason codes 1-4. A code this release does not know reads as `DRAIN`, and 0 is invalid. **(2)** §3.6 rules 8-12: the handshake gate (one HELLO or HELLO_ACK, or a SESSION_ERROR, before `Ready`; the decoder limits follow the session, so `INLINE_PAYLOAD` is defined only when negotiated), streams and control-event credits (`max_streams` counts both sides; EVENT spends a credit; STREAM_CREDIT returns them), liveness (one outstanding PING, misses counted per interval, so a late PONG matches), GOAWAY (the last-accepted mark, unprocessed streams safe to reselect, budget = the minimum, a mark that only lowers, drain-to-empty closes OK) and closed-is-final. All are implemented once, in `nv-stx-rpc::machine`. **(3)** Rule 6 adds the role pairing: `Lb` with `Lb` is never a session, and C4 is `Storage` with `Storage` (nv-stx7's #432 advisory (d)). **(4)** OD-RPC-20 (STREAM_CREDIT on stream 0), default (a) refused. **(5)** §10 CT-RPC-01 names `session.v1/`, and §3.22 points its drain rows at rule 11. The `SESSION_ERROR` body is still not defined, because SEAM-20's `schemas/errors/error-status.v1.proto` is not on main; the machine emits `Close { status }`, and the service renders SESSION_ERROR once the body exists. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.3 with the catalogue and the `features.toml` and `envelope.proto` headers |
+| 0.3 | 3 November 2026 | WP-D0-16 P3b-2 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b2-session-machine.md`; HELD; stacked on 0.2's #432). **(1)** `envelope.proto` gains the `GoAway` (fields 1-3), `Ping` (`fixed64` field 1) and `Credit` (field 1) bodies and the GOAWAY reason codes 1-4. A code this release does not know reads as `DRAIN`, and 0 is invalid. **(2)** §3.6 rules 8-12: the handshake gate (one HELLO or HELLO_ACK, or a SESSION_ERROR, before `Ready`; the decoder limits follow the session, so `INLINE_PAYLOAD` is defined only when negotiated), streams and control-event credits (`max_streams` counts both sides; EVENT spends a credit; STREAM_CREDIT returns them), liveness (one outstanding PING, misses counted per interval, so a late PONG matches), GOAWAY (the last-accepted mark, unprocessed streams safe to reselect, budget = the minimum, a mark that only lowers, drain-to-empty closes OK) and closed-is-final. All are implemented once, in `nv-stx-rpc::machine`. **(3)** Rule 6 adds the role pairing: `Lb` with `Lb` is never a session, and C4 is `Storage` with `Storage` (nv-stx7's #432 advisory (d)). **(4)** OD-RPC-20 (STREAM_CREDIT on stream 0), default (a) refused. **(5)** §10 CT-RPC-01 names `session.v1/`, and §3.22 points its drain rows at rule 11. **(6)** Fixes from nv-stx7's non-author review of #446: the GOAWAY sender opens no new stream, and a peer REQUEST after its own GOAWAY is a violation; `max_streams` is counted per side (F1); a later GOAWAY encodes the lowest mark sent (F2); a RESPONSE comes only from the non-opener (F3); frames and credits for never-opened streams are violations (A1); `drain_budget_ms` 0 means no drain time (A3). The `SESSION_ERROR` body is still not defined, because SEAM-20's `schemas/errors/error-status.v1.proto` is not on main; the machine emits `Close { status }`, and the service renders SESSION_ERROR once the body exists. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.3 with the catalogue and the `features.toml` and `envelope.proto` headers |

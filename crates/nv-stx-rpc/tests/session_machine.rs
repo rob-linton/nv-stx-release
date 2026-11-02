@@ -156,15 +156,17 @@ fn stream_lifecycle_and_limits() {
     assert!(frame(&mut s, FrameType::Request, END_STREAM, 3, b"", 3).is_empty());
     assert_eq!(s.open_stream(), Ok(2), "our first stream is even");
     assert_eq!(s.open_streams(), vec![1, 2, 3]);
-    // max_streams counts both sides' streams.
+    // max_streams bounds each side's own streams: three of ours, whatever the peer holds; a fourth is refused.
+    assert_eq!(s.open_stream(), Ok(4));
+    assert_eq!(s.open_stream(), Ok(6));
     assert_eq!(s.open_stream(), Err(LocalError::TooManyStreams));
     // Half-close and full close: stream 3's peer half is closed; closing ours removes it.
     s.local_end(3).unwrap();
-    assert_eq!(s.open_streams(), vec![1, 2]);
+    assert_eq!(s.open_streams(), vec![1, 2, 4, 6]);
     // A frame on stream 1 after its peer half closes is refused; before, it is fine.
-    assert!(frame(&mut s, FrameType::Response, END_STREAM, 1, b"", 4).is_empty());
+    assert!(frame(&mut s, FrameType::Event, END_STREAM, 1, b"", 4).is_empty());
     assert!(closed_with(
-        &frame(&mut s, FrameType::Response, 0, 1, b"", 5),
+        &frame(&mut s, FrameType::Event, 0, 1, b"", 5),
         RpcStatus::ProtocolViolation
     ));
     // An unknown stream, a reused ID and the wrong parity are refused.
@@ -229,8 +231,12 @@ fn event_credits() {
     }
     assert_eq!(s.send_event(id), Err(LocalError::NoCredit));
     assert_eq!(s.grant_credit(id, 0), Err(LocalError::BadGrant));
-    // A credit for an unknown stream is ignored; events 0 and stream 0 (OD-RPC-20) are refused; overflow is refused.
-    assert!(frame(&mut s, FrameType::StreamCredit, 0, 99, &c, 3).is_empty());
+    // A credit for a stream that has just ended is ignored; events 0 and stream 0 (OD-RPC-20) are refused; overflow is
+    // refused. (A credit for a stream never opened is refused: `frames_on_never_opened_streams`.)
+    s.local_end(id).unwrap();
+    assert!(frame(&mut s, FrameType::Response, END_STREAM, id, b"", 3).is_empty());
+    assert!(s.open_streams().is_empty(), "both halves ended");
+    assert!(frame(&mut s, FrameType::StreamCredit, 0, id, &c, 3).is_empty());
     assert_eq!(s.phase(), Phase::Ready);
     let zero = proto::Credit { events: 0 }.encode_to_vec();
     let mut t = ready(8, 1);
@@ -463,4 +469,188 @@ fn closed_is_sticky() {
     assert!(s.start_drain(GoAwayReason::Drain, 5).is_empty());
     assert_eq!(s.open_stream(), Err(LocalError::NotReady));
     assert_eq!(s.phase(), Phase::Closed);
+}
+
+// nv-stx7's #446 review (rules 9 and 11). Each test pairs the refusal with the permitted case; the probes of the review
+// are adopted here.
+
+/// A session on either side in Ready.
+fn ready_as(side: Side, max_streams: u32) -> Session {
+    let mut s = Session::new(side, CFG, 0);
+    let hello = match side {
+        Side::Acceptor => FrameType::Hello,
+        Side::Initiator => FrameType::HelloAck,
+    };
+    assert!(frame(&mut s, hello, 0, 0, b"", 1).is_empty());
+    s.hello_verified(negotiated(max_streams, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    s
+}
+
+fn violated(a: &[Action]) -> bool {
+    a.contains(&Action::Close {
+        status: RpcStatus::ProtocolViolation,
+    })
+}
+
+fn goaway_of(a: &[Action]) -> proto::GoAway {
+    let (t, _, body) = sent(a).into_iter().next().expect("a frame was sent");
+    assert_eq!(t, FrameType::GoAway);
+    proto::GoAway::decode(body.as_slice()).unwrap()
+}
+
+/// Rule 11: the GOAWAY sender opens no new stream. Its pre-GOAWAY stream keeps working (preserve); a new REQUEST after
+/// its GOAWAY is a violation (deny).
+#[test]
+fn goaway_sender_opens_no_new_stream() {
+    let mut s = ready(8, 4);
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 10).is_empty());
+    let g = proto::GoAway {
+        last_accepted_stream: 0,
+        reason: GoAwayReason::Drain.code(),
+        drain_budget_ms: 30_000,
+    }
+    .encode_to_vec();
+    assert!(frame(&mut s, FrameType::GoAway, 0, 0, &g, 11).is_empty());
+    assert!(frame(&mut s, FrameType::Event, 0, 1, b"", 12).is_empty());
+    assert_eq!(s.open_streams(), vec![1]);
+    let a = frame(&mut s, FrameType::Request, 0, 3, b"", 13);
+    assert!(closed_with(&a, RpcStatus::ProtocolViolation), "{a:?}");
+}
+
+/// Rule 9: `max_streams` bounds each side's own streams, so two conformant sides opening concurrently at the limit
+/// both stay up (preserve); a side opening past its own limit is still refused (deny).
+#[test]
+fn max_streams_counts_each_direction() {
+    let mut a = ready_as(Side::Initiator, 2);
+    let mut b = ready_as(Side::Acceptor, 2);
+    let a1 = a.open_stream().unwrap();
+    let b1 = b.open_stream().unwrap();
+    assert!(frame(&mut b, FrameType::Request, 0, a1, b"", 10).is_empty());
+    assert!(frame(&mut a, FrameType::Request, 0, b1, b"", 10).is_empty());
+    let a2 = a.open_stream().unwrap();
+    let b2 = b.open_stream().unwrap();
+    let at_b = frame(&mut b, FrameType::Request, 0, a2, b"", 11);
+    let at_a = frame(&mut a, FrameType::Request, 0, b2, b"", 11);
+    assert!(at_b.is_empty() && at_a.is_empty(), "{at_b:?} {at_a:?}");
+    assert_eq!((a.phase(), b.phase()), (Phase::Ready, Phase::Ready));
+    // Each side now holds two of its own: a third is refused locally.
+    assert_eq!(a.open_stream(), Err(LocalError::TooManyStreams));
+    // A fully ended stream frees its slot on both sides (the counts never leak).
+    a.local_end(a1).unwrap();
+    assert!(frame(&mut a, FrameType::Response, END_STREAM, a1, b"", 12).is_empty());
+    b.local_end(a1).unwrap();
+    assert!(frame(&mut b, FrameType::Event, END_STREAM, a1, b"", 12).is_empty());
+    assert!(!a.open_streams().contains(&a1) && !b.open_streams().contains(&a1));
+    let a3 = a.open_stream().unwrap();
+    assert!(frame(&mut b, FrameType::Request, 0, a3, b"", 13).is_empty());
+    b.local_end(b1).unwrap();
+    assert!(frame(&mut b, FrameType::Response, END_STREAM, b1, b"", 13).is_empty());
+    assert!(b.open_stream().is_ok(), "our own slot is freed too");
+    // A REQUEST taking the peer beyond its own limit is a violation.
+    let over = a3 + 2;
+    assert!(closed_with(
+        &frame(&mut b, FrameType::Request, 0, over, b"", 14),
+        RpcStatus::ProtocolViolation
+    ));
+}
+
+/// Rule 11: a second GOAWAY sends the stored minimum mark, even after a REQUEST ignored above the first mark (deny the
+/// raise); the peer machine takes both GOAWAYs (preserve).
+#[test]
+fn second_goaway_never_raises_the_sent_mark() {
+    let mut storage = ready_as(Side::Acceptor, 8);
+    let mut lb = ready_as(Side::Initiator, 8);
+    let r1 = lb.open_stream().unwrap();
+    assert!(frame(&mut storage, FrameType::Request, 0, r1, b"", 10).is_empty());
+    let g1 = goaway_of(&storage.start_drain(GoAwayReason::Drain, 11));
+    let r2 = lb.open_stream().unwrap();
+    assert!(frame(&mut storage, FrameType::Request, 0, r2, b"", 12).is_empty());
+    let g2 = goaway_of(&storage.start_drain(GoAwayReason::AdmissionRefreshFailed, 13));
+    assert_eq!((g1.last_accepted_stream, g2.last_accepted_stream), (r1, r1));
+    assert_eq!(
+        frame(&mut lb, FrameType::GoAway, 0, 0, &g1.encode_to_vec(), 14),
+        vec![Action::Unprocessed(vec![r2])]
+    );
+    let x2 = frame(&mut lb, FrameType::GoAway, 0, 0, &g2.encode_to_vec(), 15);
+    assert!(!violated(&x2), "{x2:?}");
+    assert_eq!(lb.phase(), Phase::Draining);
+}
+
+/// Rule 9: a RESPONSE comes only from the side that did not open the stream. The peer's RESPONSE on our stream is
+/// accepted, and so is its EVENT on its own stream (preserve); its RESPONSE on its own stream is a violation (deny).
+#[test]
+fn response_only_from_the_side_that_did_not_open() {
+    let mut s = ready(8, 4);
+    let ours = s.open_stream().unwrap();
+    assert!(frame(&mut s, FrameType::Response, 0, ours, b"", 10).is_empty());
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 10).is_empty());
+    assert!(frame(&mut s, FrameType::Event, 0, 1, b"", 11).is_empty());
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Response, 0, 1, b"", 12),
+        RpcStatus::ProtocolViolation
+    ));
+}
+
+/// Rule 9: a credit or stream frame for a stream that was never opened is a violation (deny); after our GOAWAY, frames
+/// on a peer stream we ignored above the mark are ignored (preserve), but a peer ID it never REQUESTed is not.
+#[test]
+fn frames_on_never_opened_streams() {
+    let c = proto::Credit { events: 1 }.encode_to_vec();
+    let mut s = ready(8, 4);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::StreamCredit, 0, 1001, &c, 10),
+        RpcStatus::ProtocolViolation
+    ));
+    let mut s = ready(8, 4);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::StreamCredit, 0, 2, &c, 10),
+        RpcStatus::ProtocolViolation
+    ));
+    let mut s = ready(8, 4);
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 10).is_empty());
+    s.start_drain(GoAwayReason::Drain, 11);
+    assert!(frame(&mut s, FrameType::Request, 0, 3, b"", 12).is_empty());
+    assert!(frame(&mut s, FrameType::Event, 0, 3, b"", 13).is_empty());
+    assert!(frame(&mut s, FrameType::StreamCredit, 0, 3, &c, 13).is_empty());
+    assert_eq!(s.phase(), Phase::Draining);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Event, 0, 5, b"", 14),
+        RpcStatus::ProtocolViolation
+    ));
+}
+
+/// Rule 11: `drain_budget_ms` 0 means "no drain time": the open streams are handed over at the next tick (the
+/// receiver's own budget does not lengthen it); a positive budget still waits.
+#[test]
+fn zero_drain_budget_drains_at_the_next_tick() {
+    let zero = proto::GoAway {
+        last_accepted_stream: 2,
+        reason: GoAwayReason::Revoked.code(),
+        drain_budget_ms: 0,
+    }
+    .encode_to_vec();
+    let mut s = ready(8, 4);
+    let id = s.open_stream().unwrap();
+    assert!(frame(&mut s, FrameType::GoAway, 0, 0, &zero, 100).is_empty());
+    assert_eq!(
+        s.poll(100),
+        vec![
+            Action::Abandoned(vec![id]),
+            Action::Close {
+                status: RpcStatus::DeadlineExceeded
+            }
+        ]
+    );
+    let one = proto::GoAway {
+        last_accepted_stream: 2,
+        reason: GoAwayReason::Revoked.code(),
+        drain_budget_ms: 1,
+    }
+    .encode_to_vec();
+    let mut s = ready(8, 4);
+    s.open_stream().unwrap();
+    assert!(frame(&mut s, FrameType::GoAway, 0, 0, &one, 100).is_empty());
+    assert!(s.poll(100).is_empty());
+    assert_eq!(s.phase(), Phase::Draining);
 }

@@ -159,6 +159,9 @@ pub struct Session {
     ids: StreamIds,
     last_local: u64,
     streams: BTreeMap<u64, StreamState>,
+    /// Streams in `streams` that we opened, and that the peer opened: `max_streams` bounds each (rule 9).
+    ours_open: usize,
+    theirs_open: usize,
     last_rx_ms: u64,
     next_nonce: u64,
     outstanding_ping: Option<(u64, u64)>,
@@ -180,6 +183,8 @@ impl Session {
             ids: StreamIds::new(side),
             last_local: 0,
             streams: BTreeMap::new(),
+            ours_open: 0,
+            theirs_open: 0,
             last_rx_ms: now_ms,
             next_nonce: 1,
             outstanding_ping: None,
@@ -212,10 +217,46 @@ impl Session {
         }
     }
 
-    fn close(&mut self, status: RpcStatus) -> Vec<Action> {
+    fn end(&mut self) {
         self.phase = Phase::Closed;
         self.streams.clear();
+        self.ours_open = 0;
+        self.theirs_open = 0;
+    }
+
+    fn close(&mut self, status: RpcStatus) -> Vec<Action> {
+        self.end();
         vec![Action::Close { status }]
+    }
+
+    fn insert_stream(&mut self, id: u64, state: StreamState) {
+        if self.streams.insert(id, state).is_none() {
+            if self.side.opens(id) {
+                self.ours_open = self.ours_open.saturating_add(1);
+            } else {
+                self.theirs_open = self.theirs_open.saturating_add(1);
+            }
+        }
+    }
+
+    fn remove_stream(&mut self, id: u64) {
+        if self.streams.remove(&id).is_some() {
+            if self.side.opens(id) {
+                self.ours_open = self.ours_open.saturating_sub(1);
+            } else {
+                self.theirs_open = self.theirs_open.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether `id` was never opened by either side (above the highest ID each side has used): a frame for it cannot
+    /// refer to a stream that has just ended (rule 9; nv-stx7's #446 advisory A1).
+    fn never_opened(&self, id: u64) -> bool {
+        if self.side.opens(id) {
+            id > self.last_local
+        } else {
+            id > self.ids.last_peer()
+        }
     }
 
     fn violation(&mut self) -> Vec<Action> {
@@ -237,8 +278,7 @@ impl Session {
         // SESSION_ERROR: the peer ends the session, in any phase (it is how a peer refuses our HELLO). Its body
         // (SEAM-20 ErrorStatus) is the service's to read.
         if h.frame_type() == FrameType::SessionError {
-            self.phase = Phase::Closed;
-            self.streams.clear();
+            self.end();
             return Vec::new();
         }
         let expected_hello = match self.side {
@@ -310,7 +350,7 @@ impl Session {
             .filter(|id| self.side.opens(*id) && *id > last)
             .collect();
         for id in &unprocessed {
-            self.streams.remove(id);
+            self.remove_stream(*id);
         }
         let budget = u64::from(g.drain_budget_ms.min(self.config.session_drain_ms));
         let deadline = now_ms.saturating_add(budget);
@@ -334,7 +374,10 @@ impl Session {
         if c.events == 0 {
             return self.violation();
         }
-        // A credit for a stream that has just closed is not an error.
+        // A credit for a stream that has just closed is not an error; one for a stream never opened is.
+        if self.never_opened(h.stream_id()) {
+            return self.violation();
+        }
         let Some(s) = self.streams.get_mut(&h.stream_id()) else {
             return Vec::new();
         };
@@ -352,6 +395,8 @@ impl Session {
             .map_or(0, |n| n.limits.initial_event_credits)
     }
 
+    /// `max_streams` bounds the streams each side has open of its own (rule 9, per direction: two conformant sides
+    /// opening concurrently can never exceed it; nv-stx7's #446 F1).
     fn max_streams(&self) -> usize {
         self.negotiated.map_or(0, |n| {
             usize::try_from(n.limits.max_streams).unwrap_or(usize::MAX)
@@ -363,15 +408,20 @@ impl Session {
         if self.ids.accept_peer(id).is_err() {
             return self.violation();
         }
+        // Rule 11: the GOAWAY sender opens no new stream; the transports are ordered, so any REQUEST it sent before its
+        // GOAWAY arrived before it.
+        if self.goaway_received_last.is_some() {
+            return self.violation();
+        }
         // After our GOAWAY, a stream above the mark we sent is never processed (§3.22).
         if self.goaway_sent_last.is_some_and(|mark| id > mark) {
             return Vec::new();
         }
-        if self.streams.len() >= self.max_streams() {
+        if self.theirs_open >= self.max_streams() {
             return self.violation();
         }
         let credits = self.initial_credits();
-        self.streams.insert(
+        self.insert_stream(
             id,
             StreamState {
                 local_open: true,
@@ -385,12 +435,17 @@ impl Session {
 
     fn on_stream_frame(&mut self, h: FrameHeader) -> Vec<Action> {
         let id = h.stream_id();
-        // Frames on a peer stream we ignored after our GOAWAY are ignored with it.
+        // Frames on a peer stream we ignored after our GOAWAY are ignored with it; only a stream the peer did REQUEST.
         if !self.streams.contains_key(&id)
             && self.side.peer().opens(id)
+            && !self.never_opened(id)
             && self.goaway_sent_last.is_some_and(|mark| id > mark)
         {
             return Vec::new();
+        }
+        // Rule 9: a RESPONSE comes only from the side that did not open the stream (nv-stx7's #446 F3).
+        if h.frame_type() == FrameType::Response && self.side.peer().opens(id) {
+            return self.violation();
         }
         let Some(s) = self.streams.get_mut(&id) else {
             return self.violation();
@@ -418,7 +473,7 @@ impl Session {
             .get(&id)
             .is_some_and(|s| !s.local_open && !s.peer_open)
         {
-            self.streams.remove(&id);
+            self.remove_stream(id);
         }
     }
 
@@ -447,13 +502,13 @@ impl Session {
         if self.phase != Phase::Ready {
             return Err(LocalError::NotReady);
         }
-        if self.streams.len() >= self.max_streams() {
+        if self.ours_open >= self.max_streams() {
             return Err(LocalError::TooManyStreams);
         }
         let id = self.ids.next_local().ok_or(LocalError::IdsExhausted)?;
         self.last_local = id;
         let credits = self.initial_credits();
-        self.streams.insert(
+        self.insert_stream(
             id,
             StreamState {
                 local_open: true,
@@ -515,13 +570,16 @@ impl Session {
         if !matches!(self.phase, Phase::Ready | Phase::Draining) {
             return Vec::new();
         }
+        // A later GOAWAY never raises the mark: encode the stored minimum, not the highest ID seen since (a REQUEST
+        // ignored above the first mark still advances `last_peer`; nv-stx7's #446 F2).
         let last = self.ids.last_peer();
-        self.goaway_sent_last = Some(self.goaway_sent_last.map_or(last, |m| m.min(last)));
+        let mark = self.goaway_sent_last.map_or(last, |m| m.min(last));
+        self.goaway_sent_last = Some(mark);
         let deadline = now_ms.saturating_add(u64::from(self.config.session_drain_ms));
         self.drain_deadline_ms = Some(self.drain_deadline_ms.map_or(deadline, |d| d.min(deadline)));
         self.phase = Phase::Draining;
         let body = proto::GoAway {
-            last_accepted_stream: last,
+            last_accepted_stream: mark,
             reason: reason.code(),
             drain_budget_ms: self.config.session_drain_ms,
         }
