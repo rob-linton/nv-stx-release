@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.17 (draft for M0 freeze) |
+| Version | 0.18 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1470,7 +1470,7 @@ Verification steps, in order; each failure stops verification with the listed co
 |---|---|---|---|---|
 | 1 | Upload bound to authenticated authority, target node, expected digest and generation (SEAM-17/23) | ✔ | ✔ | `DEP_UPLOAD_UNBOUND` |
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
-| 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48) | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
+| 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48). Since 0.18 both verifiers run the SEAM-16 half for a `plugin` or `provider` artifact as SEAM-16 0.10 §3.6 V3 states it (`privileges` and a present `extension` against the schema, then any `required_features` entry and any critical `extensions` entry refused); other kinds keep `privileges = {}`, checked at step 8 | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
 | 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
@@ -3354,3 +3354,20 @@ When this seam changes, the following change together in one commit or pull requ
     `generated/dep.rs`, `nvx.py`), the guarding skill.
   - No INV, CT or OD added, renumbered or retired; no journal record, ID kind or error code touched. No BlueField
     rule is relaxed: every existing golden keeps its verdict.
+- 0.18, 2 November 2026 (lane nv-stx6, with SEAM-16 0.10; slot agreed with nv-stx after #269's 0.17, reviewed by
+  nv-stx3). Step 3 (§3.15 row 3) now runs SEAM-16's half for `plugin`/`provider` artifacts in both verifiers. No
+  SEAM-19 rule changes; the rows already named this check.
+  - **Step 3:** `privileges` against `$defs/privileges` and a present `extension` against
+    `schemas/records/ext-package-manifest.v1.schema.json`; then any `required_features` entry and any critical
+    `extensions` entry refused, since v1 defines none. Other kinds keep `privileges = {}`, refused at step 8 as before.
+  - **Step 8:** SEAM-16 0.9's V10 cross-field rules and V12 author-text rule join V10's class consistency and V12's
+    `errors[]` checks. Step 8 still ends `EXT_CHECKS_NOT_IMPLEMENTED` while V8, V9 and V11 are not implemented.
+  - **F24 (a codec and its fixtures changed together, so the version moves):** the Rust verifier (`verify.rs`, through
+    SEAM-16's typed `ExtensionManifest`) and the reference `tools/fixture-ref/nvx.py` (reference v8, written by its
+    owner lane nv-stx4 from the rule text, independently of the Rust) change together. The `plugin-*` goldens are
+    rebuilt on a complete `extension` object; the cases whose first failing check is now the schema move to step 3
+    (`DEP_MANIFEST_UNKNOWN_REQUIRED`); new goldens cover the step-3 checks and the new V10 and V12 rules. The whole
+    set is regenerated and stamped 0.18.
+  - **Moving together:** the 0.18 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `nvx.py`), the guarding skill.
+  - No INV, CT or OD added, renumbered or retired; no error code touched. Every non-extension golden keeps its verdict.

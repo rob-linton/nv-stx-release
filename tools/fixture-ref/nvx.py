@@ -10,8 +10,8 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "7"
-SEAM_VERSION = "0.17"
+REFERENCE_VERSION = "8"
+SEAM_VERSION = "0.18"  # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -185,6 +185,83 @@ def v12_errors(ext):
         if e["kind"] not in PLUGIN_ERROR_KINDS: return f"errors[{i}].kind: not a plugin kind"
         if e["retry"] not in RETRY_CLASSES: return f"errors[{i}].retry: not a retry class"
         if not plain_text(e["message"]): return f"errors[{i}].message: not plain text of at most 256 bytes"
+    return None
+
+
+def _catalogue_hook(name):
+    return next((h for h in HOOK_CATALOGUE["hooks"] if h["name"] == name), None)
+
+
+def v10_cross_field(ext):
+    """None, or why SEAM-16 0.9 §3.6 V10's cross-field rules refuse (subcode `manifest_inconsistent`). The extension
+    already passed the step-3 schema, so every key and type here is the schema's; this checks only what spans fields
+    (§3.2 class x hosting, §3.4.2 rows, §3.9.1 catalogue, §3.10.4 failure policies)."""
+    cls = ext["class"]
+    bucket = cls == "bucket-plugin"
+    if (cls == "product-service") != ("product_service_kind" in ext):
+        return "product_service_kind: present exactly for product-service"
+    if bucket != ("worker_resources" in ext):
+        return "worker_resources: present exactly for bucket-plugin"
+    modes = set(ext["hosting"]["modes"])
+    worker_modes = {"sandboxed-worker", "remote-worker"}
+    if bucket and not modes <= worker_modes:
+        return "hosting.modes: a bucket-plugin is hosted only as sandboxed-worker or remote-worker"
+    if not bucket and modes & worker_modes:
+        return "hosting.modes: only a bucket-plugin is hosted as a worker"
+    if ("service" in ext["hosting"]) != bool(modes & {"static-linked", "c-abi-module"}):
+        return "hosting.service: present exactly when static-linked or c-abi-module is listed"
+    if not bucket:
+        for f in ("hooks", "bundles", "processing_profiles"):
+            if ext[f]: return f"{f}: only a bucket-plugin declares them"
+        return None
+    if not ext["processing_profiles"]: return "processing_profiles: a bucket-plugin needs at least one"
+    if ext["provides"]: return "provides: a bucket-plugin provides no contract family"
+    declared = {}
+    for d in ext["hooks"]:
+        if d["hook"] in declared: return f"hooks: {d['hook']} declared twice"
+        h = _catalogue_hook(d["hook"])
+        if h is None or not h["subscribable"]: return f"hooks: {d['hook']} is not a subscribable catalogue hook"
+        hook_class = next((mc["class"] for mc in h["modes"] if mc["mode"] == d["mode"]), None)
+        if hook_class is None: return f"hooks: {d['hook']} is not offered in mode {d['mode']}"
+        sets = HOOK_CATALOGUE["classes"][hook_class]
+        allowed = sets.get("required") if d["required"] else sets["optional"]
+        if allowed is None: return f"hooks: {d['hook']} in mode {d['mode']} ({hook_class}) cannot be required"
+        declared[d["hook"]] = (d, allowed["allowed"])
+    bundle_ids = [b["id"] for b in ext["bundles"]]
+    if len(set(bundle_ids)) != len(bundle_ids): return "bundles: an id is defined twice"
+    for d, _ in declared.values():
+        if d["bundle"] not in bundle_ids: return f"hooks: {d['hook']} names undefined bundle {d['bundle']}"
+    for b in ext["bundles"]:
+        members = {d["hook"] for d, _ in declared.values() if d["bundle"] == b["id"]}
+        if set(b["hooks"]) != members or len(b["hooks"]) != len(set(b["hooks"])):
+            return f"bundles: {b['id']}.hooks is not exactly the declarations naming it"
+    modes_by_hook = {}
+    for f in ext["failure_modes"]:
+        if f["hook"] in modes_by_hook: return f"failure_modes: {f['hook']} listed twice"
+        if f["hook"] not in declared: return f"failure_modes: {f['hook']} is not a declared hook"
+        modes_by_hook[f["hook"]] = f
+    for name, (d, allowed) in declared.items():
+        f = modes_by_hook.get(name)
+        if f is None: return f"failure_modes: no entry for declared hook {name}"
+        for k in ("on_timeout", "on_error", "on_crash"):
+            if f[k] not in allowed:
+                return f"failure_modes: {name}.{k} {f[k]} is outside the allowed set for a " \
+                       f"{'required' if d['required'] else 'optional'} declaration"
+    return None
+
+
+def v12_declared_text(ext):
+    """None, or why SEAM-16 0.9 §3.6 V12's author-text rule refuses (subcode `declared_text_invalid`):
+    `capabilities[].reason` at most 256 UTF-8 bytes with no Cc or Cf character; `upgrade_guidance` at most 4096
+    bytes with no Cf and no Cc except LF."""
+    for i, c in enumerate(ext.get("capabilities", [])):
+        r = c["reason"]
+        if len(r.encode()) > 256 or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in r):
+            return f"capabilities[{i}].reason: not plain text of at most 256 bytes"
+    g = ext.get("upgrade_guidance")
+    if g is not None and (len(g.encode()) > 4096 or any(
+            unicodedata.category(ch) == "Cf" or (unicodedata.category(ch) == "Cc" and ch != "\n") for ch in g)):
+        return "upgrade_guidance: not plain text (LF allowed) of at most 4096 bytes"
     return None
 
 
@@ -671,6 +748,21 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if ext["critical"]: raise Reject(MANIFEST, 3, f"unknown critical extension {name}")
     if "extension" in m and m["artifact_kind"] not in ("plugin", "provider"):
         raise Reject(MANIFEST, 3, "extension object on a non-extension artifact")
+    # SEAM-19 0.18 step 3 / SEAM-16 0.9 §3.6 V3: a plugin or provider's `privileges` and `extension` against SEAM-16's
+    # schema (shape only; the cross-field rules are V10 at step 8), then the v1 registries: no required feature is
+    # defined, and an unknown critical extension is refused. An absent `extension` is V10's (`plugin-no-extension`).
+    if m["artifact_kind"] in ("plugin", "provider"):
+        try:
+            validate(m["privileges"], EXT_SCHEMA["$defs"]["privileges"], EXT_SCHEMA, "$.privileges")
+            if "extension" in m:
+                validate(m["extension"], EXT_SCHEMA, EXT_SCHEMA, "$.extension")
+        except SchemaError as e:
+            raise Reject(MANIFEST, 3, str(e))
+        ext = m.get("extension", {})
+        if ext.get("required_features"):
+            raise Reject(MANIFEST, 3, f"unknown required feature {ext['required_features'][0]} (v1 defines none)")
+        for name, e in sorted(ext.get("extensions", {}).items()):
+            if e["critical"]: raise Reject(MANIFEST, 3, f"unknown critical extension.extensions entry {name}")
     listed = {f["path"]: f for f in files}
     eps = {e["name"]: e for e in m.get("entrypoints", [])}
     refs = [e["path"] for e in eps.values()] + [r["path"] for r in m["build"]["records"]] + [m["sbom"]["path"], m["config"]["descriptor_path"]]
@@ -750,10 +842,12 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
     # exist, this reference and the Rust verifier both evaluate V10/V12 first, so landing V8 or V9 must re-check every
     # plugin-* golden (its expected verdict may move to the earlier check). Others: privileges and the staging budget
     if m["artifact_kind"] in ("plugin", "provider"):
-        why = v10_consistency(m)
+        why = v10_consistency(m) or v10_cross_field(m["extension"])  # SEAM-19 0.18: + the 0.9 cross-field rules
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"manifest_inconsistent: {why}")
         why = v12_errors(m["extension"])
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"error_declaration_invalid: {why}")
+        why = v12_declared_text(m["extension"])
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"declared_text_invalid: {why}")
         raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this reference")
     if m["artifact_kind"] != "core" and any(u["unit"].endswith(".path") for u in m.get("units", [])):
         raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "a .path trigger unit is beyond this kind's ceiling (0.9, INV-DEP-49)")
@@ -854,6 +948,9 @@ MANIFEST_SCHEMA = load_schema("schemas/formats/artifact-manifest.v1.schema.json"
 DSSE_SCHEMA = load_schema("schemas/formats/dsse-artifact-statement.v1.schema.json")
 TRUST_SCHEMA = load_schema("schemas/formats/trust-policy.v1.schema.json")
 BUILD_RECORD_SCHEMA = load_schema("schemas/workspace/build-record.v1.schema.json")
+# SEAM-16 0.9 §3.4.2 (`extension` and `$defs/privileges`) and §3.9.1 (the hook catalogue V10 reads)
+EXT_SCHEMA = load_schema("schemas/records/ext-package-manifest.v1.schema.json")
+HOOK_CATALOGUE = load_schema("schemas/records/ext-hook-catalogue.v1.json")
 
 
 # ---------------------------------------------------------------- fixture construction
@@ -1360,15 +1457,14 @@ def cases():
     # EXT_PACKAGE_REJECTED run names its §3.6 `subcode`, so a V10 failure reported as V12, or V12 reported first, is
     # caught by ct_dep_11 (which refuses such a run without one)
     def plugin(ext_edit=None, priv_edit=None, **patch):
-        ext = {"class": "bucket-plugin",
-               "capabilities": [{"name": "source.read", "version": "1", "reason": "read the candidate"},
-                                {"name": "native.op:sha256", "version": "1", "reason": "hash"}],
-               "egress": [{"destination_profile": "https-audit", "operations": ["post"], "max_bytes_per_invocation": 4096}],
-               "unsafe_inventory": {"forbid_unsafe": True, "unsafe_crates": [], "ffi": []},
-               "errors": [{"code": "dataset.missing", "kind": "validation_failed", "retry": "no", "message": "dataset-id is required"},
-                          {"code": "sink_down", "kind": "dependency_unavailable", "retry": "backoff", "message": "audit sink unavailable"}]}
-        priv = {"class": "bucket-plugin", "capabilities": ["native.op:sha256", "source.read"],
-                "egress_profiles": ["https-audit"], "native_operations": ["sha256"], "unsafe_exception": False}
+        # v8 (SEAM-19 0.18): a full, schema-valid and V10-consistent bucket plugin, SEAM-16's own fixture with its
+        # hand-written privileges (not computed here), plus a second error declaration the V12 cases edit
+        full = load_schema("schemas/records/fixtures/ext/package-manifest/valid/bucket-plugin-full.json")
+        ext, priv = full["extension"], full["privileges"]
+        ext["errors"] = [{"code": "dataset.missing", "kind": "validation_failed", "retry": "no",
+                          "message": "dataset-id is required"},
+                         {"code": "sink_down", "kind": "dependency_unavailable", "retry": "backoff",
+                          "message": "audit sink unavailable"}]
         if ext_edit: ext_edit(ext)
         if priv_edit: priv_edit(priv)
         p = {"artifact_kind": "plugin", "execution_class": "processing-worker", "extension": ext, "privileges": priv,
@@ -1377,7 +1473,14 @@ def cases():
         return Art(manifest_patch=p).build()
     def ext_rejected(subcode): return [dict(dev, expect="EXT_PACKAGE_REJECTED", step=8, subcode=subcode)]
     V10, V12 = ext_rejected("manifest_inconsistent"), ext_rejected("error_declaration_invalid")
+    TXT = ext_rejected("declared_text_invalid")
+    S3 = [dict(dev, expect=MANIFEST, step=3)]  # v8: the SEAM-16 schema and the v1 registries refuse at step 3
     def first_error(**kv): return lambda e: e["errors"][0].update(kv)
+    def hook(name, **kv):
+        return lambda e: next(d for d in e["hooks"] if d["hook"] == name).update(kv)
+    def failure(name, policy):
+        return lambda e: next(f for f in e["failure_modes"] if f["hook"] == name).update(
+            on_timeout=policy, on_error=policy, on_crash=policy)
     for name, desc, a, runs in (
             ("plugin-v10-v12-pass", "a bucket plugin whose V10 consistency and V12 declarations pass; V8, V9 and V11 are not"
              " implemented, so step 8 still refuses (REFERENCE_UNSUPPORTED)", plugin(),
@@ -1389,22 +1492,50 @@ def cases():
              plugin(priv_edit=lambda p: p.update(capabilities=["native.op:sha256", "source.read", "source.write"])), V10),
             ("plugin-privileges-not-canonical", "privileges lists out of code-point order",
              plugin(priv_edit=lambda p: p.update(capabilities=["source.read", "native.op:sha256"])), V10),
-            ("plugin-no-unsafe-inventory", "an extension without unsafe_inventory (refused, not read as no exception)",
-             plugin(ext_edit=lambda e: e.pop("unsafe_inventory")), V10),
-            ("plugin-unsafe-exception-as-integer", "privileges.unsafe_exception 0 instead of false",
-             plugin(priv_edit=lambda p: p.update(unsafe_exception=0)), V10),
-            ("plugin-error-code-syntax", "an error code with an upper-case letter", plugin(ext_edit=first_error(code="Dataset.missing")), V12),
+            ("plugin-no-unsafe-inventory", "an extension without unsafe_inventory (refused, not read as no exception;"
+             " v8: the schema requires it, step 3)", plugin(ext_edit=lambda e: e.pop("unsafe_inventory")), S3),
+            ("plugin-unsafe-exception-as-integer", "privileges.unsafe_exception 0 instead of false (v8: a schema type"
+             " error, step 3)", plugin(priv_edit=lambda p: p.update(unsafe_exception=0)), S3),
+            ("plugin-error-code-syntax", "an error code with an upper-case letter (v8: the schema pattern, step 3)",
+             plugin(ext_edit=first_error(code="Dataset.missing")), S3),
             ("plugin-error-code-duplicate", "two declarations of one code",
              plugin(ext_edit=lambda e: e["errors"][1].update(code="dataset.missing")), V12),
-            ("plugin-error-kind-kernel-only", "a kernel-only kind (fenced)", plugin(ext_edit=first_error(kind="fenced")), V12),
-            ("plugin-error-retry-unknown", "a retry class SEAM-20 §3.10 does not define", plugin(ext_edit=first_error(retry="always")), V12),
+            ("plugin-error-kind-kernel-only", "a kernel-only kind (fenced) (v8: the schema enum, step 3)",
+             plugin(ext_edit=first_error(kind="fenced")), S3),
+            ("plugin-error-retry-unknown", "a retry class SEAM-20 §3.10 does not define (v8: the schema enum, step 3)",
+             plugin(ext_edit=first_error(retry="always")), S3),
             ("plugin-error-message-format-char", "a zero-width space (U+200B, Cf) in a message",
              plugin(ext_edit=first_error(message="dataset-id​ is required")), V12),
             ("plugin-error-message-placeholder", "a {param} placeholder in a message",
              plugin(ext_edit=first_error(message="dataset {id} is required")), V12),
-            ("plugin-error-message-too-long", "a 257-byte message", plugin(ext_edit=first_error(message="x" * 257)), V12),
-            ("plugin-v10-and-v12-fail", "both checks fail: V10 is reported (the §3.6 order)",
-             plugin(ext_edit=first_error(kind="fenced"), priv_edit=lambda p: p.update(egress_profiles=[])), V10)):
+            ("plugin-error-message-too-long", "a 257-byte message (v8: over the schema's 256-character maxLength, step 3)",
+             plugin(ext_edit=first_error(message="x" * 257)), S3),
+            ("plugin-v10-and-v12-fail", "both checks fail: V10 is reported (the §3.6 order); v8 uses a duplicate code,"
+             " schema-valid, since a kernel-only kind is now a step-3 schema refusal",
+             plugin(ext_edit=lambda e: e["errors"][1].update(code="dataset.missing"),
+                    priv_edit=lambda p: p.update(egress_profiles=[])), V10),
+            # v8 (SEAM-19 0.18): step 3, the SEAM-16 schema and the v1 registries
+            ("plugin-extension-unknown-key", "an extension key the schema does not define",
+             plugin(ext_edit=lambda e: e.update(plugin_debug=True)), S3),
+            ("plugin-privileges-unknown-key", "a privileges key the schema does not define",
+             plugin(priv_edit=lambda p: p.update(root=True)), S3),
+            ("plugin-required-feature", "a required_features entry (v1 defines none)",
+             plugin(ext_edit=lambda e: e.update(required_features=["vendor.feature"])), S3),
+            ("plugin-critical-extension", "a critical extension.extensions entry (unknown)",
+             plugin(ext_edit=lambda e: e["extensions"].update({"vendor.must": {"critical": True, "value": 1}})), S3),
+            # v8: the SEAM-16 0.9 V10 cross-field rules
+            ("plugin-provider-process-hosting", "a bucket-plugin hosted as provider-process",
+             plugin(ext_edit=lambda e: e["hosting"].update(modes=["provider-process"])), V10),
+            ("plugin-required-gate-skip-on-timeout", "a required gate (put.admit) given skip-on-timeout: it would fail open",
+             plugin(ext_edit=failure("put.admit", "skip-on-timeout")), V10),
+            ("plugin-best-effort-required", "get.completed declared required in mode best-effort (that class has no"
+             " required set)", plugin(ext_edit=hook("get.completed", required=True)), V10),
+            ("plugin-bundle-hooks-mismatch", "bundle core also lists object.validate, which names bundle scan",
+             plugin(ext_edit=lambda e: next(b for b in e["bundles"] if b["id"] == "core").update(
+                 hooks=["put.admit", "object.validate"])), V10),
+            # v8: the SEAM-16 0.9 V12 author-text rule
+            ("plugin-reason-bidi-override", "a capability reason with U+202E (right-to-left override, Cf)",
+             plugin(ext_edit=lambda e: e["capabilities"][0].update(reason="read the ‮candidate")), TXT)):
         add(name, desc, assemble(a[0]), runs, a[1])
     return out
 

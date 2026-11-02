@@ -19,6 +19,8 @@ use crate::dsse::{
 };
 use crate::elf::ElfCapture;
 use crate::error::{DepCode, Rejection, VerifyError, reject};
+use crate::extension::HookCatalogue;
+use crate::extension::manifest::{ExtensionManifest, Privileges};
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
     ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES,
@@ -691,6 +693,16 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     m.validate_schema()
         .and_then(|()| m.validate_references())
         .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
+    // V3 of SEAM-16 0.9 §3.6, run inside this step: a plugin's or provider's `privileges` and `extension` against
+    // schemas/records/ext-package-manifest.v1.schema.json, then the two registry checks v1 can decide
+    let extension = if matches!(
+        m.artifact_kind,
+        ArtifactKind::Plugin | ArtifactKind::Provider
+    ) {
+        extension_step3(&m)?
+    } else {
+        None
+    };
     let eps: HashMap<&str, &crate::manifest::Entrypoint> =
         m.entrypoints.iter().map(|e| (e.name.as_str(), e)).collect();
     // ---- step 4
@@ -932,12 +944,38 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                 format!("manifest_inconsistent: {p}"),
             );
         }
+        // check_class_consistency refused a plugin/provider without `extension`, and step 3 parsed every present one
+        let Some(x) = &extension else {
+            return reject(
+                DepCode::ExtPackageRejected,
+                "manifest_inconsistent: extension object missing",
+            );
+        };
+        let catalogue = HookCatalogue::v1().map_err(|e| {
+            Rejection::new(
+                DepCode::ExtPackageRejected,
+                format!("manifest_inconsistent: hook catalogue unavailable: {e}"),
+            )
+        })?;
+        // SEAM-16 INV-EXT-18: hooks, bundles and failure modes against the catalogue; a required gate never fails open
+        if let Err(p) = x.check_consistency(&catalogue) {
+            return reject(
+                DepCode::ExtPackageRejected,
+                format!("manifest_inconsistent: {p}"),
+            );
+        }
         if let Some(ext) = &m.extension
             && let Err(p) = crate::extension::check_error_declarations(ext)
         {
             return reject(
                 DepCode::ExtPackageRejected,
                 format!("error_declaration_invalid: {p}"),
+            );
+        }
+        if let Err(p) = x.check_declared_text() {
+            return reject(
+                DepCode::ExtPackageRejected,
+                format!("declared_text_invalid: {p}"),
             );
         }
         return reject(
@@ -1138,6 +1176,37 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(v, |acc, k| acc.get(*k))?.as_str()
+}
+
+/// SEAM-16 0.9 §3.6 V3 inside SEAM-19 step 3, for a `plugin` or `provider` artifact: `privileges` against the
+/// schema's `$defs/privileges`; a present `extension` against the schema root; then no `required_features` entry and
+/// no critical `extensions` entry, since v1 defines none. Returns the typed `extension` (absent: V10 refuses it at
+/// step 8). Every failure is `DEP_MANIFEST_UNKNOWN_REQUIRED`.
+fn extension_step3(m: &ArtifactManifest) -> Result<Option<ExtensionManifest>, Rejection> {
+    let unknown = |what: String| Rejection::new(DepCode::ManifestUnknownRequired, what);
+    // SEAM-16 INV-EXT-05: unknown fields, values and shapes are refused, never stripped
+    Privileges::from_value(&Value::Object(m.privileges.clone()))
+        .map_err(|e| unknown(format!("privileges: {e}")))?;
+    let Some(ext) = &m.extension else {
+        return Ok(None);
+    };
+    let x = ExtensionManifest::from_value(&Value::Object(ext.clone()))
+        .map_err(|e| unknown(format!("extension: {e}")))?;
+    // SEAM-16 INV-EXT-05: v1 knows no required feature and no critical extension, so any one is unknown
+    if !x.required_features.is_empty() {
+        return Err(unknown(
+            "extension.required_features: an entry this verifier does not know".into(),
+        ));
+    }
+    if x.extensions
+        .as_ref()
+        .is_some_and(|e| e.values().any(|v| v.critical))
+    {
+        return Err(unknown(
+            "extension.extensions: a critical entry this verifier does not know".into(),
+        ));
+    }
+    Ok(Some(x))
 }
 
 /// Step 11: the in-toto envelope, signed by an admitted builder, naming this artifact and an allowed repository.

@@ -24,7 +24,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 94;
+const CASES: usize = 103; // 9 new extension goldens in SEAM-19 0.18 (step 3, V10 and V12 of SEAM-16 0.9)
 const POLICIES: usize = 3;
 /// The Rust codes allowed where the reference says `REFERENCE_UNSUPPORTED` (an explicit set, agreed with nv-stx3 and
 /// nv-stx4): at step 8 a plugin/provider artifact that passes V10 and V12 must be refused for the checks this

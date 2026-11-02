@@ -1034,6 +1034,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-29 | Provider-initiated requests on `nvpv/1`: CP-005 must call the kernel (`RecoveryHost`, `RestoreHost`, `ImportHost`) while `nvpv/1` v1 had only host → … | (a), as SEAM-24 OD-BAK-20 recommends: provider-initiated `REQUEST`/`RESPONSE` scoped to the family's `host_methods[]` (§3.19.5); one authenticated channel | M0 with SEAM-24 | open |
 | OD-EXT-30 | Duplicate `capabilities[]` names or `egress[]` destination profiles in one `extension` (each entry carries its own parameters; the `privileges` projection keeps each name once) | (b) refuse at V10 as `manifest_inconsistent`; interim, the verifier folds (no exposure while step 8 refuses every plugin artifact) | M0 (WP-M0-23) | open |
 | OD-EXT-31 | How CP-010/011/012 split into a portable software provider plus an optional DOCA engine (D35) | (a) one crate per provider with a `doca` feature, off in generic builds; the graph audit proves no engine in generic artifacts | D35 item 3 | open |
+| OD-EXT-32 | Is a dependency-policy (cargo-deny) gate required to admit a plugin artifact, and against which policy? | (a) required in Production, optional (recorded not run) in Development, against the SEAM-01 floor `plugin-deny.v1.toml` (OD-WS-22) | M0, with OD-WS-22 | open |
 
 ### SEAM-17 MGT: Management API, CLI and console channel
 
