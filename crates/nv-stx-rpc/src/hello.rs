@@ -62,6 +62,8 @@ pub enum HelloError {
     },
     /// The admitted service's role differs from the HELLO `role`.
     AdmissionRoleMismatch,
+    /// The two roles cannot form a session (`Lb` with `Lb`; §3.6 rule 6, 0.3).
+    RolePairing,
     /// A required message field is absent.
     Missing {
         /// The field.
@@ -125,6 +127,7 @@ impl HelloError {
             HelloError::DigestLength => "DigestLength",
             HelloError::BadRole { .. } => "BadRole",
             HelloError::AdmissionRoleMismatch => "AdmissionRoleMismatch",
+            HelloError::RolePairing => "RolePairing",
             HelloError::Missing { .. } => "Missing",
             HelloError::BadId { .. } => "BadId",
             HelloError::ZeroGeneration { .. } => "ZeroGeneration",
@@ -157,8 +160,10 @@ pub struct ValidTopology {
     pub generation: TopologyGeneration,
 }
 
-/// A structurally valid, **unauthenticated** HELLO body (see the module doc).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A structurally valid, **unauthenticated** HELLO body (see the module doc). Its `Debug` prints the lengths of
+/// `admission_result`, `channel_binding_proof`, `service_cert_chain` and `cap_key_share`, never their bytes
+/// (nv-stx7's #432 advisory (b)).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidHello {
     /// Protocol majors and minor.
     pub versions: Versions,
@@ -194,6 +199,34 @@ pub struct ValidHello {
     pub service_cert_chain: Vec<Vec<u8>>,
     /// Ephemeral public key (Unix-domain sessions; empty on mTLS). Never logged.
     pub cap_key_share: Vec<u8>,
+}
+
+impl core::fmt::Debug for ValidHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ValidHello")
+            .field("versions", &self.versions)
+            .field("features_supported", &self.features_supported)
+            .field("features_required", &self.features_required)
+            .field("role", &self.role)
+            .field("instance", &self.instance)
+            .field("topology", &self.topology)
+            .field("admission_result_len", &self.admission_result.len())
+            .field("admission_ref", &self.admission_ref)
+            .field(
+                "authorized_namespaces_generation",
+                &self.authorized_namespaces_generation,
+            )
+            .field("limits", &self.limits)
+            .field("payload_transports", &self.payload_transports)
+            .field(
+                "channel_binding_proof_len",
+                &self.channel_binding_proof.len(),
+            )
+            .field("trust_bundle_generation", &self.trust_bundle_generation)
+            .field("service_cert_chain_len", &self.service_cert_chain.len())
+            .field("cap_key_share_len", &self.cap_key_share.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A structurally valid, unauthenticated HELLO_ACK body.
@@ -409,12 +442,25 @@ pub fn validate_hello_ack(
 /// What this side offers in its own HELLO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalHello {
+    /// Our role, `Lb` or `Storage`.
+    pub role: ServiceRole,
     /// Our protocol majors and minor.
     pub versions: Versions,
     /// Our feature offer (strict).
     pub offer: Offer,
     /// Our limits.
     pub limits: Limits,
+}
+
+/// The §3.6 rule 6 role pairing (0.3; nv-stx7's #432 advisory (d)): an lb session pairs `Lb` with `Storage` (C1-C3),
+/// a C4 peer session pairs `Storage` with `Storage`, and `Lb` with `Lb` is never a session.
+pub fn check_role_pairing(ours: ServiceRole, theirs: ServiceRole) -> Result<(), HelloError> {
+    match (ours, theirs) {
+        (ServiceRole::Lb, ServiceRole::Storage)
+        | (ServiceRole::Storage, ServiceRole::Lb)
+        | (ServiceRole::Storage, ServiceRole::Storage) => Ok(()),
+        _ => Err(HelloError::RolePairing),
+    }
 }
 
 /// The agreed session parameters.
@@ -431,6 +477,7 @@ pub struct Negotiated {
 /// Negotiates the session from our offer and the peer's validated body (§3.6). Called by the acceptor on the HELLO
 /// and by the initiator on the HELLO_ACK, so either side refuses a required feature the other lacks with status 7.
 pub fn negotiate_hello(ours: &LocalHello, theirs: &ValidHello) -> Result<Negotiated, HelloError> {
+    check_role_pairing(ours.role, theirs.role)?;
     let major = negotiate_major(ours.versions, theirs.versions).map_err(HelloError::Negotiation)?;
     let peer = Offer::from_peer(theirs.features_supported, theirs.features_required)
         .map_err(HelloError::Negotiation)?;
@@ -749,6 +796,7 @@ mod tests {
     #[test]
     fn hello_negotiation_end_to_end() {
         let ours = LocalHello {
+            role: ServiceRole::Lb,
             versions: Versions {
                 major_min: 1,
                 major_max: 2,
@@ -801,5 +849,61 @@ mod tests {
         h.protocol_major_max = 3;
         let e = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap_err();
         assert_eq!(e.status(), RpcStatus::VersionUnsupported);
+        // §3.6 rule 6 role pairing (0.3): an lb never pairs with an lb; storage pairs with either.
+        let mut h = sample(Transport::Uds);
+        h.role = 2;
+        h.admission_ref
+            .as_mut()
+            .unwrap()
+            .service
+            .as_mut()
+            .unwrap()
+            .role = 2;
+        let lb_peer = validate_hello(h, Transport::Uds).unwrap();
+        let e = negotiate_hello(&ours, &lb_peer).unwrap_err();
+        assert_eq!(e, HelloError::RolePairing);
+        assert_eq!(e.status(), RpcStatus::ProtocolViolation);
+        let storage_us = LocalHello {
+            role: ServiceRole::Storage,
+            ..ours
+        };
+        assert!(
+            negotiate_hello(&storage_us, &lb_peer).is_ok(),
+            "lb to storage"
+        );
+        assert!(
+            negotiate_hello(&storage_us, &theirs).is_ok(),
+            "C4 storage to storage"
+        );
+    }
+
+    #[test]
+    fn role_pairing_table() {
+        use ServiceRole::{Agent, Lb, Storage};
+        assert_eq!(check_role_pairing(Lb, Storage), Ok(()));
+        assert_eq!(check_role_pairing(Storage, Lb), Ok(()));
+        assert_eq!(check_role_pairing(Storage, Storage), Ok(()));
+        assert_eq!(check_role_pairing(Lb, Lb), Err(HelloError::RolePairing));
+        assert_eq!(
+            check_role_pairing(Agent, Storage),
+            Err(HelloError::RolePairing)
+        );
+    }
+
+    /// nv-stx7's #432 advisory (b): the redacted `Debug` shows lengths, never the bytes.
+    #[test]
+    fn debug_never_prints_secret_class_bytes() {
+        let mut h = sample(Transport::Uds);
+        h.cap_key_share = vec![0xC7; 40];
+        h.channel_binding_proof = vec![0xB9; 20];
+        let v = validate_hello(h, Transport::Uds).unwrap();
+        let s = format!("{v:?}");
+        assert!(s.contains("cap_key_share_len: 40"), "{s}");
+        assert!(s.contains("channel_binding_proof_len: 20"), "{s}");
+        // A derived Debug would print the byte vectors as `[199, 199, ...` (0xC7), `[185, 185` (0xB9) and `[210, 210`
+        // (0xD2, the admission result).
+        for leaked in ["199, 199", "185, 185", "210, 210"] {
+            assert!(!s.contains(leaked), "{leaked} in {s}");
+        }
     }
 }
