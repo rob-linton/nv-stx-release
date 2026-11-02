@@ -233,9 +233,9 @@ fn ct_s3_02_auth_forms() {
     // presigned is the DEV-1 row: an explicit 501, never a pass or a 400 (INV-S3-22)
     let mut pre = req.clone();
     pre.query = b"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=00".to_vec();
-    assert_eq!(ok(&pre), Err(SigV4Error::ModeNotImplemented));
+    assert_eq!(ok(&pre), Err(SigV4Error::PresignedNotImplemented));
     assert_eq!(
-        SigV4Error::ModeNotImplemented.s3_error(),
+        SigV4Error::PresignedNotImplemented.s3_error(),
         ("NotImplemented", 501)
     );
     // two Authorization headers
@@ -266,7 +266,25 @@ fn ct_s3_02_payload_modes() {
     assert_eq!(ok(&missing), Err(SigV4Error::AuthHeaderMalformed));
     let mut trailer = req.clone();
     trailer.set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER");
-    assert_eq!(ok(&trailer), Err(SigV4Error::ModeNotImplemented));
+    assert_eq!(ok(&trailer), Err(SigV4Error::PayloadModeNotImplemented));
+    // refused by parse_authorization itself, before any key lookup (SEAM-07 0.2 §3.6.1), for both trailer modes; the
+    // paired positive: the plain streaming mode parses
+    for mode in [
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+    ] {
+        let mut t = req.clone();
+        t.set("x-amz-content-sha256", mode);
+        let pairs = t.pairs();
+        assert_eq!(
+            parse_authorization(&t.head(&pairs)).err(),
+            Some(SigV4Error::PayloadModeNotImplemented),
+            "{mode}"
+        );
+    }
+    let streaming = signed("/b/k", "", &[], Payload::Streaming);
+    let pairs = streaming.pairs();
+    assert!(parse_authorization(&streaming.head(&pairs)).is_ok());
     let mut junk = req.clone();
     junk.set("x-amz-content-sha256", "not-a-digest");
     assert_eq!(ok(&junk), Err(SigV4Error::AuthHeaderMalformed));
@@ -532,9 +550,81 @@ fn ct_s3_02_no_secret_in_debug() {
     assert_eq!(v.payload, PayloadMode::Streaming);
 }
 
-/// The SEAM-07 §3.23 registry names are pinned. Presigned and trailer refusal (`ModeNotImplemented`) and the unsigned
-/// authority header have no §3.23 row yet: their codes are owed by CP-021 P1b (`schemas/errors/s3.v1.toml`, HELD),
-/// so `code_name()` is `None` until then, never a guessed ordinal.
+const SEAM07: &str = include_str!("../../../PLANS/architecture/seams/SEAM-07-s3-api.md");
+const FRAGMENT: &str = include_str!("../../../schemas/errors/s3.v1.toml");
+
+/// The §3.23 S3-domain row of `code`: (ordinal, S3 override code), from the document's pipe table.
+fn domain_row(doc: &str, code: &str) -> Option<(u32, String)> {
+    let row = doc
+        .lines()
+        .find(|l| l.contains(&format!("| `{code}` |")) && l.starts_with("| "))?;
+    let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+    let ordinal = cells.get(1)?.parse().ok()?;
+    let s3 = cells.get(4)?.trim_matches('`').to_owned();
+    Some((ordinal, s3))
+}
+
+/// The §3.23 catalogue's HTTP status for an S3 code (`| `Code` | NNN | ...`).
+fn catalogue_status(doc: &str, s3: &str) -> Option<u16> {
+    let row = doc
+        .lines()
+        .find(|l| l.starts_with(&format!("| `{s3}` | ")))?;
+    row.split('|').nth(2)?.trim().parse().ok()
+}
+
+/// The fragment row of `code`: (ordinal, status), parsed line by line (`name`, `ordinal`, `status` keys).
+fn fragment_row(frag: &str, code: &str) -> Option<(u32, String)> {
+    let mut lines = frag
+        .lines()
+        .skip_while(|l| *l != format!("name           = \"{code}\""));
+    lines.next()?;
+    let value = |key: &str, l: &str| {
+        l.strip_prefix(key).map(|v| {
+            v.trim()
+                .trim_start_matches('=')
+                .trim()
+                .trim_matches('"')
+                .to_owned()
+        })
+    };
+    let (mut ordinal, mut status) = (None, None);
+    for l in lines.take_while(|l| !l.is_empty()) {
+        if let Some(v) = value("ordinal", l) {
+            ordinal = v.parse().ok();
+        }
+        if let Some(v) = value("status", l) {
+            status = Some(v);
+        }
+    }
+    Some((ordinal?, status?))
+}
+
+/// One CT-S3-47 check: `code` is an active fragment row with the ordinal §3.23 gives it, and `rendering` is §3.23's S3
+/// code with the catalogue's HTTP status. Both sources are files, never the code under test.
+fn matches_contract(code: &str, rendering: (&str, u16)) -> Result<(), String> {
+    let (ordinal, s3) = domain_row(SEAM07, code).ok_or(format!("{code}: no §3.23 row"))?;
+    let (frag_ordinal, status) =
+        fragment_row(FRAGMENT, code).ok_or(format!("{code}: not in s3.v1.toml"))?;
+    if frag_ordinal != ordinal || status != "active" {
+        return Err(format!(
+            "{code}: fragment {frag_ordinal}/{status}, §3.23 {ordinal}"
+        ));
+    }
+    if s3 != rendering.0 {
+        return Err(format!("{code}: renders {}, §3.23 says {s3}", rendering.0));
+    }
+    match catalogue_status(SEAM07, &s3) {
+        Some(http) if http == rendering.1 => Ok(()),
+        other => Err(format!(
+            "{code}: status {} vs catalogue {other:?}",
+            rendering.1
+        )),
+    }
+}
+
+/// CT-S3-47 (pin half) and CT-S3-02: every refusal's registered name and S3 rendering equal SEAM-07 §3.23 and
+/// `schemas/errors/s3.v1.toml` (SEAM-07 0.2: ordinals 33-35 cover the presigned and trailer refusals and the unsigned
+/// authority header).
 #[test]
 fn ct_s3_02_code_names_are_the_section_3_23_rows() {
     use SigV4Error::*;
@@ -543,6 +633,21 @@ fn ct_s3_02_code_names_are_the_section_3_23_rows() {
         (
             AuthFormUnsupported,
             "S3_AUTH_FORM_UNSUPPORTED",
+            ("InvalidRequest", 400),
+        ),
+        (
+            PayloadModeNotImplemented,
+            "S3_PAYLOAD_MODE_NOT_IMPLEMENTED",
+            ("NotImplemented", 501),
+        ),
+        (
+            PresignedNotImplemented,
+            "S3_PRESIGNED_NOT_IMPLEMENTED",
+            ("NotImplemented", 501),
+        ),
+        (
+            UnsignedAuthorityHeader,
+            "S3_AUTHORITY_HEADER_UNSIGNED",
             ("InvalidRequest", 400),
         ),
         (
@@ -577,19 +682,19 @@ fn ct_s3_02_code_names_are_the_section_3_23_rows() {
             ("SignatureDoesNotMatch", 403),
         ),
     ];
-    const SEAM07: &str = include_str!("../../../PLANS/architecture/seams/SEAM-07-s3-api.md");
     for (e, code, rendering) in named {
         assert_eq!(e.code_name(), Some(code), "{e:?}");
         assert_eq!(e.s3_error(), rendering, "{e:?}");
-        // the name is a §3.23 registry row whose S3 rendering matches (the document, an independent source)
-        let row = SEAM07
-            .lines()
-            .find(|l| l.contains(&format!("| `{code}` |")))
-            .unwrap_or_else(|| panic!("{code}"));
-        assert!(row.contains(&format!("`{}`", rendering.0)), "{code}: {row}");
+        // the code's name and rendering against the two contract files
+        let r = e.code_name().unwrap();
+        assert_eq!(matches_contract(r, e.s3_error()), Ok(()), "{e:?}");
     }
-    assert_eq!(ModeNotImplemented.code_name(), None);
-    assert_eq!(ModeNotImplemented.s3_error(), ("NotImplemented", 501));
-    assert_eq!(UnsignedAuthorityHeader.code_name(), None);
-    assert_eq!(UnsignedAuthorityHeader.s3_error(), ("AccessDenied", 403));
+    // The paired negatives: the same checker refuses a name in neither file, a rendering §3.23 does not give, a status
+    // the catalogue does not give, and the retired ordinal 31 (a `reserved` row, not an active code).
+    assert!(matches_contract("S3_NOT_A_CODE", ("NotImplemented", 501)).is_err());
+    assert!(matches_contract("S3_AUTHORITY_HEADER_UNSIGNED", ("AccessDenied", 403)).is_err());
+    assert!(matches_contract("S3_AUTHORITY_HEADER_UNSIGNED", ("InvalidRequest", 403)).is_err());
+    assert!(matches_contract("S3_PREAUTH_BUDGET_EXHAUSTED", ("SlowDown", 503)).is_err());
+    assert_eq!(fragment_row(FRAGMENT, "S3_PREAUTH_BUDGET_EXHAUSTED"), None);
+    assert!(FRAGMENT.contains("[[reserved]]\nordinal = 31\n"));
 }

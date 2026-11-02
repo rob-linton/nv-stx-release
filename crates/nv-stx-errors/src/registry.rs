@@ -169,6 +169,14 @@ mod tests {
             assert!(lookup(c).is_none(), "ordinal {o} must stay unused");
         }
         assert!(lookup_name("ERR_IDEMPOTENCY_IN_PROGRESS").is_none());
+        // S3 (SEAM-07 §3.23): ordinal 31 was retired before first use; its name and code are never registered, while
+        // the neighbouring ordinals 30 and 32 are
+        assert_eq!(crate::s3::RESERVED, &[31]);
+        let c = ErrorCode::from_wire(0x0700_001F).expect("valid layout");
+        assert!(lookup(c).is_none(), "S3 ordinal 31 must stay unused");
+        assert!(lookup_name("S3_PREAUTH_BUDGET_EXHAUSTED").is_none());
+        assert!(lookup_name("S3_CUOBJECT_NOT_QUALIFIED").is_some());
+        assert!(lookup_name("S3_LIST_SCAN_BUDGET_EXHAUSTED").is_some());
     }
 
     #[test]
@@ -187,10 +195,11 @@ mod tests {
         assert!(e.static_error().is_some());
     }
 
-    /// MD, PF, DEP and EXT: the generated constants, kinds, default retry classes and default effects equal the values
-    /// hand-copied from the SEAM-20 §3.6 tables into schemas/errors/fixtures/{md,pf,dep,ext}/codes.v1.json, and every
-    /// registered code of the domain is in the fixture (CT-ERR-02). The name predates DEP and EXT and is kept because
-    /// committed verification manifests cite it.
+    /// MD, PF, DEP, EXT and S3: the generated constants, kinds, default retry classes and default effects equal the
+    /// values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3}/codes.v1.json (from the SEAM-20 §3.6 tables;
+    /// for S3 from the SEAM-07 §3.23 kinds and each kind's default), and every registered code of the domain is in the
+    /// fixture (CT-ERR-02). The name predates DEP, EXT and S3 and is kept because committed verification manifests
+    /// cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
         for (fixture, prefix, domain, count) in [
@@ -217,6 +226,12 @@ mod tests {
                 "EXT_",
                 0x10,
                 2,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
+                "S3_",
+                0x07,
+                34,
             ),
         ] {
             let mut seen = 0;

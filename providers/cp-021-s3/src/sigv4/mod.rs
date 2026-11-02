@@ -88,8 +88,12 @@ pub enum SigV4Error {
     Anonymous,
     /// SigV4A, SigV2 or an STS session token (§3.6.1): `S3_AUTH_FORM_UNSUPPORTED`, `400 InvalidRequest`.
     AuthFormUnsupported,
-    /// Presigned SigV4 (SEAM-07 §9 DEV-1) or a trailer payload mode (OD-S3-15): `501 NotImplemented` (INV-S3-22).
-    ModeNotImplemented,
+    /// A `STREAMING-*-TRAILER` payload mode before DEV-1 (SEAM-07 §3.6.1, OD-S3-15): `S3_PAYLOAD_MODE_NOT_IMPLEMENTED`,
+    /// `501 NotImplemented` (INV-S3-22).
+    PayloadModeNotImplemented,
+    /// Presigned query authentication before DEV-1 (SEAM-07 §3.6.1, §9): `S3_PRESIGNED_NOT_IMPLEMENTED`,
+    /// `501 NotImplemented` (INV-S3-22).
+    PresignedNotImplemented,
     /// Malformed `Authorization`, credential scope, `x-amz-date` or `x-amz-content-sha256`, wrong service or region,
     /// `host` unsigned: `S3_AUTH_HEADER_MALFORMED`, `400 AuthorizationHeaderMalformed`.
     AuthHeaderMalformed,
@@ -100,7 +104,8 @@ pub enum SigV4Error {
     /// A signed header is absent, or the signature does not verify: `S3_SIGNATURE_MISMATCH`,
     /// `403 SignatureDoesNotMatch`.
     SignatureMismatch,
-    /// An `x-nv-stx-*` header that is not signed (INV-S3-25): `403 AccessDenied`.
+    /// An `x-nv-stx-*` header that is not signed (INV-S3-25): `S3_AUTHORITY_HEADER_UNSIGNED`, `400 InvalidRequest`,
+    /// refused before any credential lookup.
     UnsignedAuthorityHeader,
     /// A signed header listed but absent from the request: `S3_SIGNATURE_MISMATCH`, `403 SignatureDoesNotMatch`.
     SignedHeaderMissing,
@@ -113,28 +118,32 @@ pub enum SigV4Error {
 }
 
 impl SigV4Error {
-    /// The SEAM-07 §3.23 registry code name, or `None` where §3.23 has no row yet (presigned/trailer refusal and the
-    /// unsigned authority header; to be registered by CP-021 P1 in `schemas/errors/s3.v1.toml`).
+    /// The SEAM-07 §3.23 registry code name (`schemas/errors/s3.v1.toml`, domain `0x07`). Every variant has one
+    /// since SEAM-07 0.2.
     pub const fn code_name(self) -> Option<&'static str> {
         match self {
             Self::Anonymous => Some("S3_ANONYMOUS_REJECTED"),
             Self::AuthFormUnsupported => Some("S3_AUTH_FORM_UNSUPPORTED"),
+            Self::PayloadModeNotImplemented => Some("S3_PAYLOAD_MODE_NOT_IMPLEMENTED"),
+            Self::PresignedNotImplemented => Some("S3_PRESIGNED_NOT_IMPLEMENTED"),
             Self::AuthHeaderMalformed => Some("S3_AUTH_HEADER_MALFORMED"),
             Self::UriMalformed => Some("S3_URI_INVALID"),
             Self::RequestTimeSkewed => Some("S3_REQUEST_TIME_SKEWED"),
             Self::SignatureMismatch | Self::SignedHeaderMissing => Some("S3_SIGNATURE_MISMATCH"),
+            Self::UnsignedAuthorityHeader => Some("S3_AUTHORITY_HEADER_UNSIGNED"),
             Self::ContentSha256Mismatch => Some("S3_CONTENT_SHA256_MISMATCH"),
             Self::ChunkSignatureMismatch => Some("S3_CHUNK_SIGNATURE_MISMATCH"),
-            Self::ModeNotImplemented | Self::UnsignedAuthorityHeader => None,
         }
     }
 
     /// The S3 error code and HTTP status this renders as (SEAM-07 §3.23).
     pub const fn s3_error(self) -> (&'static str, u16) {
         match self {
-            Self::Anonymous | Self::UnsignedAuthorityHeader => ("AccessDenied", 403),
-            Self::AuthFormUnsupported => ("InvalidRequest", 400),
-            Self::ModeNotImplemented => ("NotImplemented", 501),
+            Self::Anonymous => ("AccessDenied", 403),
+            Self::AuthFormUnsupported | Self::UnsignedAuthorityHeader => ("InvalidRequest", 400),
+            Self::PayloadModeNotImplemented | Self::PresignedNotImplemented => {
+                ("NotImplemented", 501)
+            }
             Self::AuthHeaderMalformed => ("AuthorizationHeaderMalformed", 400),
             Self::UriMalformed => ("InvalidURI", 400),
             Self::RequestTimeSkewed => ("RequestTimeTooSkewed", 403),
@@ -227,7 +236,8 @@ pub(crate) fn decode_hex32(text: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// Parse the `Authorization` header. Refuses, before any key lookup:
-/// - presigned query authentication (`X-Amz-Algorithm` / `X-Amz-Signature`): [`SigV4Error::ModeNotImplemented`];
+/// - presigned query authentication (`X-Amz-Algorithm` / `X-Amz-Signature`): [`SigV4Error::PresignedNotImplemented`];
+/// - a `STREAMING-*-TRAILER` `x-amz-content-sha256`: [`SigV4Error::PayloadModeNotImplemented`];
 /// - `x-amz-security-token` (STS, FF-001), SigV4A and SigV2: [`SigV4Error::AuthFormUnsupported`];
 /// - no `Authorization`: [`SigV4Error::Anonymous`];
 /// - anything malformed: [`SigV4Error::AuthHeaderMalformed`];
@@ -241,8 +251,12 @@ pub fn parse_authorization<'a>(head: &RawRequestHead<'a>) -> Result<AuthHeader<'
             || p.starts_with(b"X-Amz-Signature=")
             || p.starts_with(b"X-Amz-Credential=")
     });
+    // SEAM-07 INV-S3-22: presigned authentication and the trailer modes are DEV-1; refused before any lookup (§3.6.1)
     if presigned {
-        return Err(SigV4Error::ModeNotImplemented);
+        return Err(SigV4Error::PresignedNotImplemented);
+    }
+    if head.values(b"x-amz-content-sha256").any(is_trailer_mode) {
+        return Err(SigV4Error::PayloadModeNotImplemented);
     }
     if head.values(b"x-amz-security-token").next().is_some() {
         return Err(SigV4Error::AuthFormUnsupported);
@@ -379,14 +393,21 @@ impl core::fmt::Debug for VerifiedHeader {
     }
 }
 
+/// The two trailer payload modes (SEAM-07 §3.6.1), not implemented before DEV-1.
+fn is_trailer_mode(value: &[u8]) -> bool {
+    matches!(
+        value,
+        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" | b"STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+    )
+}
+
 fn payload_mode(value: &[u8]) -> Result<PayloadMode, SigV4Error> {
     match value {
         b"UNSIGNED-PAYLOAD" => Ok(PayloadMode::Unsigned),
         b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Ok(PayloadMode::Streaming),
-        // trailer modes are DEV-1 (OD-S3-15): refused explicitly, never verified as something else
-        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" | b"STREAMING-UNSIGNED-PAYLOAD-TRAILER" => {
-            Err(SigV4Error::ModeNotImplemented)
-        }
+        // trailer modes are DEV-1 (OD-S3-15): refused explicitly, never verified as something else. parse_authorization
+        // already refused them before any lookup; this second refusal keeps verify_header fail-closed on its own.
+        mode if is_trailer_mode(mode) => Err(SigV4Error::PayloadModeNotImplemented),
         hex => decode_hex32(hex)
             .map(PayloadMode::SignedSha256)
             .ok_or(SigV4Error::AuthHeaderMalformed),
