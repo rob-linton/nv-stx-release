@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.3
+// x-nv-stx-seam-version: 0.4
 //
 // nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
 // are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and
@@ -7,12 +7,14 @@
 // mirrors this file by hand until an `xtask codegen` generator is registered, and the golden fixtures in
 // fixtures/hello.v1/ hold the two together.
 //
-// SEAM-08 0.3 adds the GOAWAY, PING/PONG and STREAM_CREDIT bodies. SESSION_ERROR follows once SEAM-20's
-// schemas/errors/error-status.v1.proto exists (it carries ErrorStatus).
+// SEAM-08 0.3 adds the GOAWAY, PING/PONG and STREAM_CREDIT bodies; 0.4 the SESSION_ERROR body, which carries SEAM-20's
+// ErrorStatus (schemas/errors/error-status.v1.proto; the import path is relative to schemas/).
 
 syntax = "proto3";
 
 package nvstx.rpc.v1;
+
+import "errors/error-status.v1.proto";
 
 // A 128-bit feature set (§3.2, §5): bit n of `lo` is feature n, bit n of `hi` is feature 64 + n.
 message FeatureSet {
@@ -100,4 +102,11 @@ message Ping {
 // STREAM_CREDIT (0x21): control-event credits returned to the peer for one stream (§3.12, §3.6 rule 9).
 message Credit {
   uint32 events = 1;                          // >= 1
+}
+
+// SESSION_ERROR (0x41), 0.4. The sender then closes. `status` is never OK; `error` is required and authoritative
+// (SEAM-20 §3.22). Sent before Ready, `error` carries no guard, origin or vendor detail: the peer is not yet admitted.
+message SessionError {
+  uint32 status = 1;                          // RpcStatus (§6.1)
+  nvstx.errors.v1.ErrorStatus error = 2;
 }

@@ -198,6 +198,233 @@ pub struct Credit {
     pub events: u32,
 }
 
+/// `SESSION_ERROR` (0x41): the sender then closes (SEAM-08 0.4).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionError {
+    /// `RpcStatus` (§6.1); never `OK`.
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// SEAM-20 `ErrorStatus`; required and authoritative.
+    #[prost(message, optional, tag = "2")]
+    pub error: Option<errors::ErrorStatus>,
+}
+
+/// The prost mirror of `schemas/errors/error-status.v1.proto` (package `nvstx.errors.v1`, SEAM-20 0.11), with the
+/// conversions to and from the dependency-free model `nv_stx_errors::map::rpc`, which owns the decoding rules.
+pub mod errors {
+    use nv_stx_errors::map::rpc as model;
+
+    /// `ErrorStatus`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ErrorStatus {
+        /// `ErrorCode`; 0 invalid.
+        #[prost(fixed32, tag = "1")]
+        pub code: u32,
+        /// `ErrorKind` wire value.
+        #[prost(uint32, tag = "2")]
+        pub kind: u32,
+        /// `RetryClass` wire value.
+        #[prost(uint32, tag = "3")]
+        pub retry: u32,
+        /// `Effect` wire value.
+        #[prost(uint32, tag = "4")]
+        pub effect: u32,
+        /// `GuardId`.
+        #[prost(string, tag = "5")]
+        pub guard: String,
+        /// Retry-after hint in milliseconds; 0 = none.
+        #[prost(uint32, tag = "6")]
+        pub retry_after_ms: u32,
+        /// The reconcile identity.
+        #[prost(message, optional, tag = "7")]
+        pub reconcile: Option<ReconcileRef>,
+        /// Detail params.
+        #[prost(message, repeated, tag = "8")]
+        pub params: Vec<DetailParam>,
+        /// Partial-outcome summary.
+        #[prost(message, optional, tag = "9")]
+        pub partial: Option<PartialSummary>,
+        /// Origin (operator audience).
+        #[prost(string, tag = "10")]
+        pub origin: String,
+        /// Registry message ID.
+        #[prost(string, tag = "11")]
+        pub message_id: String,
+        /// Vendor detail (operator audience).
+        #[prost(bytes = "vec", tag = "12")]
+        pub vendor: Vec<u8>,
+    }
+
+    /// `DetailParam`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct DetailParam {
+        /// Registered detail key.
+        #[prost(string, tag = "1")]
+        pub key: String,
+        /// The value.
+        #[prost(oneof = "Value", tags = "2, 3, 4, 5")]
+        pub value: Option<Value>,
+        /// Owner scope of an `OwnScope` param.
+        #[prost(bytes = "vec", tag = "6")]
+        pub owner_scope: Vec<u8>,
+    }
+
+    /// The `DetailParam.value` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Value {
+        /// `uint64`.
+        #[prost(uint64, tag = "2")]
+        U(u64),
+        /// `sint64`.
+        #[prost(sint64, tag = "3")]
+        I(i64),
+        /// `string`.
+        #[prost(string, tag = "4")]
+        S(String),
+        /// `bytes`.
+        #[prost(bytes, tag = "5")]
+        Id(Vec<u8>),
+    }
+
+    /// `ReconcileRef`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ReconcileRef {
+        /// 1 Commit … 9 Checkpoint.
+        #[prost(uint32, tag = "1")]
+        pub kind: u32,
+        /// The ID or fingerprint.
+        #[prost(bytes = "vec", tag = "2")]
+        pub id: Vec<u8>,
+        /// Upload part or VendorTask owner.
+        #[prost(uint32, tag = "3")]
+        pub part: u32,
+        /// ChannelOperation artifact digest.
+        #[prost(bytes = "vec", tag = "4")]
+        pub digest: Vec<u8>,
+        /// Job attempt.
+        #[prost(uint32, tag = "5")]
+        pub attempt: u32,
+    }
+
+    /// `PartialSummary`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PartialSummary {
+        /// Items in total.
+        #[prost(uint64, tag = "1")]
+        pub total: u64,
+        /// Succeeded.
+        #[prost(uint64, tag = "2")]
+        pub succeeded: u64,
+        /// Failed.
+        #[prost(uint64, tag = "3")]
+        pub failed: u64,
+        /// Indeterminate.
+        #[prost(uint64, tag = "4")]
+        pub indeterminate: u64,
+        /// Skipped.
+        #[prost(uint64, tag = "5")]
+        pub skipped: u64,
+        /// Cancelled.
+        #[prost(uint64, tag = "6")]
+        pub cancelled: u64,
+        /// Cursor over the item results.
+        #[prost(bytes = "vec", tag = "7")]
+        pub items_cursor: Vec<u8>,
+    }
+
+    impl From<ErrorStatus> for model::ErrorStatus {
+        fn from(m: ErrorStatus) -> Self {
+            model::ErrorStatus {
+                code: m.code,
+                kind: m.kind,
+                retry: m.retry,
+                effect: m.effect,
+                guard: m.guard,
+                retry_after_ms: m.retry_after_ms,
+                reconcile: m.reconcile.map(|r| model::WireReconcile {
+                    kind: r.kind,
+                    id: r.id,
+                    part: r.part,
+                    digest: r.digest,
+                    attempt: r.attempt,
+                }),
+                params: m
+                    .params
+                    .into_iter()
+                    .map(|p| model::WireParam {
+                        key: p.key,
+                        value: p.value.map(|v| match v {
+                            Value::U(x) => model::WireValue::U(x),
+                            Value::I(x) => model::WireValue::I(x),
+                            Value::S(x) => model::WireValue::S(x),
+                            Value::Id(x) => model::WireValue::Id(x),
+                        }),
+                        owner_scope: p.owner_scope,
+                    })
+                    .collect(),
+                partial: m.partial.map(|p| model::WirePartial {
+                    total: p.total,
+                    succeeded: p.succeeded,
+                    failed: p.failed,
+                    indeterminate: p.indeterminate,
+                    skipped: p.skipped,
+                    cancelled: p.cancelled,
+                    items_cursor: p.items_cursor,
+                }),
+                origin: m.origin,
+                message_id: m.message_id,
+                vendor: m.vendor,
+            }
+        }
+    }
+
+    impl From<model::ErrorStatus> for ErrorStatus {
+        fn from(m: model::ErrorStatus) -> Self {
+            ErrorStatus {
+                code: m.code,
+                kind: m.kind,
+                retry: m.retry,
+                effect: m.effect,
+                guard: m.guard,
+                retry_after_ms: m.retry_after_ms,
+                reconcile: m.reconcile.map(|r| ReconcileRef {
+                    kind: r.kind,
+                    id: r.id,
+                    part: r.part,
+                    digest: r.digest,
+                    attempt: r.attempt,
+                }),
+                params: m
+                    .params
+                    .into_iter()
+                    .map(|p| DetailParam {
+                        key: p.key,
+                        value: p.value.map(|v| match v {
+                            model::WireValue::U(x) => Value::U(x),
+                            model::WireValue::I(x) => Value::I(x),
+                            model::WireValue::S(x) => Value::S(x),
+                            model::WireValue::Id(x) => Value::Id(x),
+                        }),
+                        owner_scope: p.owner_scope,
+                    })
+                    .collect(),
+                partial: m.partial.map(|p| PartialSummary {
+                    total: p.total,
+                    succeeded: p.succeeded,
+                    failed: p.failed,
+                    indeterminate: p.indeterminate,
+                    skipped: p.skipped,
+                    cancelled: p.cancelled,
+                    items_cursor: p.items_cursor,
+                }),
+                origin: m.origin,
+                message_id: m.message_id,
+                vendor: m.vendor,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

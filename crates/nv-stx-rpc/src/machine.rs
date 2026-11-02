@@ -12,6 +12,10 @@
 
 use std::collections::BTreeMap;
 
+use nv_stx_errors::map::rpc::{
+    Call, DecodedStatus, decode_malformed, decode_missing, decode_status,
+};
+use nv_stx_errors::{NvStxError, err};
 use prost::Message;
 
 use crate::features::Feature;
@@ -111,11 +115,55 @@ pub enum Action {
     Unprocessed(Vec<u64>),
     /// The drain budget ran out with these streams still open: the service cancels or reconciles each (§3.22).
     Abandoned(Vec<u64>),
-    /// End the session with this status (the service sends SESSION_ERROR for a non-OK status once the body exists).
+    /// End the session with this status. For a non-OK status the service sends a SESSION_ERROR first, with
+    /// [`Session::session_error`] (which returns this action itself) and its own error or [`session_error_for`].
+    /// Every stream still open is ended; the service cancels or reconciles each it holds (§3.22).
     Close {
         /// `OK` after a clean drain, otherwise the reason.
         status: RpcStatus,
     },
+    /// The peer ended the session with a SESSION_ERROR (§3.6 rule 8; SEAM-08 0.4). Its body classified by SEAM-20's
+    /// decoder as a read, since a session-level refusal is not itself a mutation; never success.
+    PeerError {
+        /// The peer's `RpcStatus`; `None` for an unknown number or `OK` (a SESSION_ERROR is never OK).
+        status: Option<RpcStatus>,
+        /// The peer's `ErrorStatus`, decoded (`ERR_UNKNOWN_CODE` when absent, `ERR_MALFORMED_MESSAGE` when the body
+        /// does not decode).
+        error: DecodedStatus,
+    },
+}
+
+/// The SEAM-20 code a sender uses for a session-level status when it has no more specific error (SEAM-08 0.4). The
+/// machine and the frame decoder raise these; SEAM-08's own `RPC_*` codes are not registered yet (SEAM-20 §3.6).
+pub fn session_error_for(status: RpcStatus) -> NvStxError {
+    let code = match status {
+        RpcStatus::ProtocolViolation => err::ERR_MALFORMED_MESSAGE,
+        RpcStatus::DeadlineExceeded => err::ERR_DEADLINE_EXCEEDED,
+        RpcStatus::VersionUnsupported | RpcStatus::RequiredFeatureUnknown => err::ERR_UNSUPPORTED,
+        _ => err::ERR_INTERNAL,
+    };
+    NvStxError::builder(code).build()
+}
+
+/// Reads a received SESSION_ERROR body (SEAM-08 0.4, SEAM-20 §3.22).
+fn peer_error(body: &[u8]) -> Action {
+    match proto::SessionError::decode(body) {
+        Ok(m) => {
+            let status = RpcStatus::from_wire(m.status).filter(|s| *s != RpcStatus::Ok);
+            let error = match m.error {
+                Some(e) => {
+                    let len = e.encoded_len();
+                    decode_status(&e.into(), len, Call::Read)
+                }
+                None => decode_missing(Call::Read),
+            };
+            Action::PeerError { status, error }
+        }
+        Err(_) => Action::PeerError {
+            status: None,
+            error: decode_malformed(Call::Read),
+        },
+    }
 }
 
 /// A local call the machine refused. No frame was produced, and the session goes on.
@@ -275,11 +323,18 @@ impl Session {
             return Vec::new();
         }
         self.last_rx_ms = now_ms;
-        // SESSION_ERROR: the peer ends the session, in any phase (it is how a peer refuses our HELLO). Its body
-        // (SEAM-20 ErrorStatus) is the service's to read.
+        // SESSION_ERROR: the peer ends the session, in any phase (it is how a peer refuses our HELLO). Streams still
+        // open are handed over first, then the peer's error (SEAM-08 0.4).
         if h.frame_type() == FrameType::SessionError {
+            let mut out = Vec::new();
+            let open = self.open_streams();
+            if !open.is_empty() {
+                // SEAM-20 INV-ERR-13: an interrupted write is reconciled by its identity, never assumed failed.
+                out.push(Action::Abandoned(open));
+            }
+            out.push(peer_error(body));
             self.end();
-            return Vec::new();
+            return out;
         }
         let expected_hello = match self.side {
             Side::Acceptor => FrameType::Hello,
@@ -563,6 +618,33 @@ impl Session {
         let header = FrameHeader::new(FrameType::StreamCredit, 0, stream_id, len, limits)
             .map_err(|_| LocalError::BadGrant)?;
         Ok(Action::Send { header, body })
+    }
+
+    /// Ends the session with a SESSION_ERROR carrying `error` (SEAM-08 0.4): `[Send, Close { status }]`. Nothing for
+    /// a status of `OK` (a SESSION_ERROR is always an error) or on a Closed session. Before Ready the peer is
+    /// transport-authenticated but not yet admitted, so the guard, origin and vendor detail are not sent.
+    pub fn session_error(&mut self, status: RpcStatus, error: &NvStxError) -> Vec<Action> {
+        if self.phase == Phase::Closed || status == RpcStatus::Ok {
+            return Vec::new();
+        }
+        let mut wire = error.to_status();
+        if self.phase == Phase::Handshake {
+            // SEAM-20 INV-ERR-05: operator detail never reaches a lower-trust audience; an unadmitted peer is one.
+            wire.guard.clear();
+            wire.origin.clear();
+            wire.vendor.clear();
+        }
+        let body = proto::SessionError {
+            status: status.to_wire(),
+            error: Some(wire.into()),
+        }
+        .encode_to_vec();
+        let mut out: Vec<Action> = self
+            .send(FrameType::SessionError, 0, body)
+            .into_iter()
+            .collect();
+        out.extend(self.close(status));
+        out
     }
 
     /// Starts draining: sends GOAWAY with the highest peer stream we accepted and our drain budget.

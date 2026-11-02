@@ -9,6 +9,8 @@ publish.workspace = true
 # SEAM-08 0.2 §3.2: the protobuf bodies (OD-RPC-01 (a): prost, derive only; no prost-build, no protoc, no build.rs)
 # and the SEAM-02 identity and generation types HELLO carries (L1 -> L0, the edge §3.2 allows).
 [dependencies]
+# SEAM-08 0.4: the SESSION_ERROR body carries SEAM-20's ErrorStatus, decoded by nv_stx_errors::map::rpc (L1 -> L0)
+nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }
 prost = { workspace = true }
 
