@@ -45,6 +45,9 @@ pub struct Target {
     pub bucket: String,
     pub region: String,
     pub creds: Credentials,
+    /// The health probe's path: `/health` for nv-stx and the null sink, `/minio/health/live` for the MinIO arm (T1
+    /// Addendum 2). It must start with `/` and hold only visible ASCII, because it goes into the request line.
+    pub health_path: String,
 }
 
 #[derive(Clone)]
@@ -234,10 +237,17 @@ async fn get(
 /// The harness probe: `HEAD /health` on a fresh connection; the status, or why it failed. A run whose probe fails
 /// before or after is NO DATA, never a result (T1 pre-registration §7).
 pub async fn probe(t: &Target) -> Result<u16, String> {
+    // the path is placed in the request line, which write_head does not check: refuse anything that could split it
+    let p = &t.health_path;
+    if !p.starts_with('/') || !p.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "health path {p:?} must start with / and hold only visible ASCII"
+        ));
+    }
     let mut c = connect(t).await?;
     http1::write_head(
         &mut c,
-        "HEAD /health HTTP/1.1",
+        &format!("HEAD {p} HTTP/1.1"),
         &[("host".to_owned(), t.host.clone())],
     )
     .await

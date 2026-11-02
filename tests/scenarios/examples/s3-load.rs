@@ -72,6 +72,7 @@ fn main() -> ExitCode {
             bucket: arg(&a, "--bucket").ok_or("--bucket is required")?,
             region: arg(&a, "--region").unwrap_or_else(|| "us-east-1".into()),
             creds,
+            health_path: arg(&a, "--health-path").unwrap_or_else(|| "/health".into()),
         };
         let c = Config {
             mode,

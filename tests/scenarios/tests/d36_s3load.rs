@@ -72,6 +72,7 @@ fn bed(faults: Faults) -> Bed {
         bucket: "d36".into(),
         region: "us-east-1".into(),
         creds: Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+        health_path: "/health".into(),
     };
     // harness health: the sink answers before any counted operation (a run that cannot reach it is NO DATA)
     assert_eq!(
@@ -137,6 +138,35 @@ fn an_intact_round_trip_is_credited_in_full() {
         "read-back GETs plus timed GETs"
     );
     assert_eq!(b.rt.block_on(driver::probe(&b.target)), Ok(200));
+}
+
+/// The probe path is configurable for the MinIO arm. PRESERVE: the sink answers 400 for an unknown path (so the CLI
+/// reports NO DATA, not a pass). DENY: a path that could split the request line is refused before any connection.
+#[test]
+fn the_health_probe_path_is_configurable_and_cannot_inject() {
+    let b = bed(Faults::default());
+    let mut t = b.target.clone();
+    t.health_path = "/minio/health/live".into();
+    assert_eq!(b.rt.block_on(driver::probe(&t)), Ok(400));
+    // an independent oracle for "refused before any connection": a listener nobody serves, whose backlog shows
+    // whether a TCP connection was ever opened to it
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    t.addr = l.local_addr().unwrap();
+    for bad in ["health", "/a b", "/x\r\nX-Evil: 1", "/é"] {
+        t.health_path = bad.into();
+        assert!(b.rt.block_on(driver::probe(&t)).is_err(), "{bad:?}");
+    }
+    assert!(
+        matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a refused path opened a connection"
+    );
+    // positive control: a valid path does connect (the handshake then stalls, so bound it)
+    t.health_path = "/health".into();
+    let _ = b.rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), driver::probe(&t)).await
+    });
+    assert!(l.accept().is_ok(), "the oracle must see a real connection");
 }
 
 #[test]
