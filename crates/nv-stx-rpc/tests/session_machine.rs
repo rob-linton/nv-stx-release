@@ -664,7 +664,7 @@ fn zero_drain_budget_drains_at_the_next_tick() {
     assert_eq!(s.phase(), Phase::Draining);
 }
 
-// SEAM-08 0.4 §3.6 rule 13: the SESSION_ERROR body.
+// The SESSION_ERROR body (§3.6 rule 13, SEAM-08 0.4).
 
 /// Delivers the frame of a `Send` action to `to`.
 fn deliver(to: &mut Session, a: &Action, now: u64) -> Vec<Action> {
