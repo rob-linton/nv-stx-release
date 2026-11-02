@@ -6,6 +6,7 @@
 //! Admission binds every request to the kernel-minted `RequestContext`: the bucket a request names must be the
 //! context's bucket, so a request field can never move an operation into another bucket or namespace.
 
+use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, err};
 use nv_stx_types::ByteRange;
 use nv_stx_types::context::RequestContext;
@@ -180,6 +181,111 @@ pub fn admit_put(
 /// `ERR_CONCEALED_NOT_FOUND`: the request names a bucket other than the context's, or the context has none.
 pub fn admit_get(ctx: &RequestContext, req: &GetRequest) -> Result<(), NvStxError> {
     bind_bucket(ctx.bucket().map(|b| &b.bucket), &req.bucket)
+}
+
+/// Binds the `StoreScope` nv-stx-storage hands in to the request's context (X5-b1), before any record is written or
+/// read: the scope's tenant and namespace are the context's, it grants `needed` (no reserved op bit), and a WRITE scope
+/// names its writer epoch. The engine never builds a scope from a request field (S2b-2 plan, isolation amendment).
+///
+/// # Errors
+/// - `ERR_INTERNAL`: the scope belongs to another tenant or namespace, or a WRITE scope has no writer epoch. Neither is
+///   reachable from a client request, so nothing is concealed.
+/// - `PF_OWNERSHIP_MISMATCH`: the scope does not grant `needed`, or carries a reserved op bit.
+pub fn bind_store_scope(
+    ctx: &RequestContext,
+    scope: &StoreScope,
+    needed: StoreOps,
+) -> Result<(), NvStxError> {
+    let own = ctx.scope();
+    // SEAM-05 INV-IO-14: the records of a request live only in its own namespace's allocation
+    if scope.tenant != own.tenant || scope.namespace != own.namespace {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    scope.ops.check(needed)?;
+    if needed.contains(StoreOps::WRITE) && scope.writer_epoch.is_none() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    Ok(())
+}
+
+/// Cuts a PUT's incoming windows into the records of its [`PutPlan`] (X5-b). It holds at most one record's bytes, and
+/// its buffer is reused, so memory stays at one `record_size` whatever the object length (SEAM-05 INV-IO-40); the
+/// whole object is never buffered.
+#[derive(Debug)]
+pub struct RecordCutter {
+    plan: PutPlan,
+    next: u32,
+    buf: Vec<u8>,
+    received: u64,
+}
+
+impl RecordCutter {
+    /// A cutter for an admitted plan.
+    pub fn new(plan: PutPlan) -> Self {
+        Self {
+            plan,
+            next: 0,
+            buf: Vec::new(),
+            received: 0,
+        }
+    }
+
+    /// The bytes received so far.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Feeds one window. Each record completed by it is passed to `emit` with its index, in order.
+    ///
+    /// # Errors
+    /// - `ERR_MALFORMED_MESSAGE`: more bytes than the declared length (the stream is refused; nothing past the plan is
+    ///   ever written).
+    /// - `ERR_INTERNAL`: a record length the platform cannot address.
+    /// - Any error of `emit`, unchanged.
+    pub fn feed<F>(&mut self, mut data: &[u8], mut emit: F) -> Result<(), NvStxError>
+    where
+        F: FnMut(u32, &[u8]) -> Result<(), NvStxError>,
+    {
+        while !data.is_empty() {
+            // SEAM-05 INV-IO-40: bytes beyond the declared length are refused, never written or truncated
+            let want = self
+                .plan
+                .record_len(self.next)
+                .ok_or_else(|| refuse(err::ERR_MALFORMED_MESSAGE))?;
+            let want = usize::try_from(want).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            if self.buf.capacity() < want {
+                self.buf.reserve_exact(want - self.buf.len());
+            }
+            let take = (want - self.buf.len()).min(data.len());
+            let (head, rest) = data
+                .split_at_checked(take)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            self.buf.extend_from_slice(head);
+            data = rest;
+            self.received = self
+                .received
+                .checked_add(u64::try_from(take).map_err(|_| refuse(err::ERR_INTERNAL))?)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            if self.buf.len() == want {
+                emit(self.next, &self.buf)?;
+                self.next += 1;
+                self.buf.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the body: every planned record has been emitted.
+    ///
+    /// # Errors
+    /// `ERR_MALFORMED_MESSAGE`: fewer bytes arrived than the declared length.
+    pub fn finish(self) -> Result<u64, NvStxError> {
+        if self.next == self.plan.count && self.buf.is_empty() {
+            Ok(self.received)
+        } else {
+            Err(refuse(err::ERR_MALFORMED_MESSAGE))
+        }
+    }
 }
 
 #[cfg(test)]

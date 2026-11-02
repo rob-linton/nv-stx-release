@@ -15,6 +15,8 @@ nv-stx-telemetry = { workspace = true }
 # X5-a (pipeline::engine): SEAM-02 RequestContext, IDs, ObjectKey and ByteRange; SEAM-20 NvStxError. Both L0
 nv-stx-types  = { workspace = true }
 nv-stx-errors = { workspace = true }
+# X5-b1: SEAM-04 StoreScope / StoreOps, which the engine binds to the request context before any I/O (L2)
+nv-stx-encoded-store = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

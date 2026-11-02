@@ -174,3 +174,58 @@ fn deny_a_request_outside_the_minted_contexts_bucket() {
         assert_eq!(c, err::ERR_CONCEALED_NOT_FOUND);
     }
 }
+
+// ---- X5-b1: the store scope is bound to the context before any I/O
+
+use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+use nv_stx_errors::pf;
+use nv_stx_object_io::pipeline::engine::bind_store_scope;
+use nv_stx_types::id::{AllocationId, ScopedCapabilityId};
+
+fn store_scope(tenant: u8, namespace: u8, ops: StoreOps, epoch: Option<u64>) -> StoreScope {
+    StoreScope {
+        capability: ScopedCapabilityId::from_bytes([20; 16]).unwrap(),
+        tenant: TenantId::from_bytes([tenant; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([namespace; 16]).unwrap(),
+        allocation: AllocationId::from_bytes([21; 16]).unwrap(),
+        allocation_generation: 1,
+        ops,
+        writer_epoch: epoch,
+    }
+}
+
+/// PRESERVE: a scope of the context's own tenant and namespace, granting WRITE with an epoch, is bound; READ needs no
+/// epoch.
+#[test]
+fn preserve_the_contexts_own_store_scope_is_bound() {
+    let ctx = context(Some(3));
+    let rw = StoreOps::WRITE.union(StoreOps::READ);
+    bind_store_scope(&ctx, &store_scope(1, 2, rw, Some(1)), StoreOps::WRITE).unwrap();
+    bind_store_scope(
+        &ctx,
+        &store_scope(1, 2, StoreOps::READ, None),
+        StoreOps::READ,
+    )
+    .unwrap();
+}
+
+/// DENY: another tenant, another namespace, a missing op, a reserved op bit, and WRITE without an epoch are each
+/// refused before any I/O.
+#[test]
+fn deny_a_store_scope_not_bound_to_the_context() {
+    let ctx = context(Some(3));
+    let w = StoreOps::WRITE;
+    let code =
+        |s: StoreScope, needed: StoreOps| bind_store_scope(&ctx, &s, needed).unwrap_err().code();
+    assert_eq!(code(store_scope(9, 2, w, Some(1)), w), err::ERR_INTERNAL);
+    assert_eq!(code(store_scope(1, 9, w, Some(1)), w), err::ERR_INTERNAL);
+    assert_eq!(
+        code(store_scope(1, 2, StoreOps::READ, Some(1)), w),
+        pf::PF_OWNERSHIP_MISMATCH
+    );
+    assert_eq!(
+        code(store_scope(1, 2, StoreOps::from_bits(0b101), Some(1)), w),
+        pf::PF_OWNERSHIP_MISMATCH
+    );
+    assert_eq!(code(store_scope(1, 2, w, None), w), err::ERR_INTERNAL);
+}
