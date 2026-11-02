@@ -43,8 +43,18 @@ sha256 equal the manifest, and `NEEDED`, interpreter and `GLIBC` come from `read
 |---|---|---|
 | Length, sha256 | 421 317 318 B, `34eac1f0e794aa72039766174e691af4d4488286d7cabb7c0585766b03ffeed6` | 65 838 166 B, `ab07f7bc2f0285c30c047f933a54b95a6552d8a73e7302e6bf3ddeb567ff5750` |
 | Binary, build-id | `tikv-server` 518 281 896 B, `2548f63e8202af3814868e32d06d9ca9367ca6b1` | `pd-server` 138 478 704 B, `2ea8b4e6bb48f23c0a1fe077d752cf12653233e0` |
+| Binary sha256 (D36 S2-min-a, 3 November 2026) | `e96a21e45487c05a7d5833b3bed5446969038ade8976818a5146597a6a89a94d` | `3b75ad40f13f45858a6b5eeb6bef28c8a5503be83ba71d263ec03337b5e664ea` |
 | ELF | x86-64, interpreter `/lib64/ld-linux-x86-64.so.2`, max symbol `GLIBC_2.17` | x86-64, interpreter `/lib64/ld-linux-x86-64.so.2`, max symbol `GLIBC_2.14` |
 | `NEEDED` | `libdl.so.2`, `libgcc_s.so.1`, `librt.so.1`, `libpthread.so.0`, `libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` | `libresolv.so.2`, `libpthread.so.0`, `libdl.so.2`, `libm.so.6`, `libc.so.6` |
+
+**Binary sha256 row.** The values come from `tikv-pd-fit verify` on the D35 x86_64 bed
+(`evidence/runs/d35-ec2-phase0-0b-20261101/x86_64-tiup-verify.stdout`). A fresh TiUP download on 2 November 2026
+reproduced them (`evidence/runs/wp-m0-11-tikv-pd-tls-rule-offcard-20261102/README.md`).
+
+The live mirror's snapshot now lists TiKV manifest 7329, so the pinned manifest chain (7327) no longer verifies against
+a fresh download. Until the pin is updated, a fresh download is therefore checked against the tarball length and
+sha256 above and these binary digests. `providers/cp-019-tikv-metadata/tests/tikv_authority.rs` refuses to run
+anything on a mismatch, and its `binary_pins_are_the_method_values` test ties its constants to this table.
 
 Selection rationale and rejected alternatives:
 - v8.5.8 is the newest GA release on the supported 8.5 line; `v9.0.0` exists only as `beta.1` (2025-03-31) and

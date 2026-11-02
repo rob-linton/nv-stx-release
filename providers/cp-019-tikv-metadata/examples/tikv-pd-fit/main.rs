@@ -875,31 +875,9 @@ fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(),
         cert: PathBuf::from(client_cert),
         key: PathBuf::from(client_key),
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
     let t1 = Instant::now();
-    let results: Vec<scenarios::Outcome> = rt.block_on(async {
-        let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(&tls, Duration::from_secs(10));
-        let run = async {
-            match tikv_client::TransactionClient::new_with_config(vec![pd_addr.to_string()], cfg)
-                .await
-            {
-                // a connect failure with a healthy harness is CP-019's own failure, never NO DATA
-                Err(e) => vec![("connect", Err(format!("TransactionClient: {e}")))],
-                Ok(client) => {
-                    let auth = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority::new(client);
-                    scenarios::run(&auth).await
-                }
-            }
-        };
-        tokio::time::timeout(AUTHORITY_SCENARIO_LIMIT, run)
-            .await
-            .unwrap_or_else(|_| vec![("timeout", Err("scenarios exceeded 300 s".into()))])
-    });
+    let results = scenarios::connect_and_run(&pd_addr.to_string(), &tls, AUTHORITY_SCENARIO_LIMIT);
     let scenarios_s = t1.elapsed().as_secs_f64();
-    drop(rt);
 
     let pre_stop = health::probe_with(get);
     let stop_s = kids.stop(Duration::from_secs(30));

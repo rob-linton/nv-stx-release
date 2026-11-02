@@ -11,6 +11,9 @@
 //! - S4 stale revision: `put_if_revision` with a stale revision is `MD_CONFLICT` and changes nothing; with the current
 //!   revision it commits and the revision advances by one.
 //! - S5 `commit(None)` with writes is `ERR_FEATURE_DISABLED`, and nothing is written.
+//! - S6 ownership on real TiKV, both halves: namespace B's correctly stamped head, written by a raw client **at A's
+//!   key** (a misplaced or tampered record), is refused to A by `get` and `resolve` with `MD_OWNERSHIP_MISMATCH` and
+//!   never released (INV-MD-05); after the planted value is removed, A's own publication there resolves.
 
 use std::time::{Duration, Instant};
 
@@ -18,11 +21,13 @@ use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MdError, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectSelector, ObjectVersionKey, TestScopeParts, TxnOptions, Versioned,
+    ObjectSelector, ObjectVersionKey, Record, RecordKey, TestScopeParts, TxnOptions, Versioned,
 };
+use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion, PublicationMarker,
 };
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -32,6 +37,7 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
 };
+use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
 
 /// One scenario's result: `Ok` when every assertion held, else what differed.
 pub(crate) type Outcome = (&'static str, Result<(), String>);
@@ -275,8 +281,117 @@ fn same(
     }
 }
 
-/// Runs S1-S5 in order and returns each result.
-pub(crate) async fn run(auth: &TikvAuthority) -> Vec<Outcome> {
+/// The value bytes CP-019 would store for head `h` of `owner` under `owner`'s own `key` (stamped with `owner`, at
+/// revision `h.head_revision`). S6 plants them at another namespace's key.
+fn stamped(owner: &MetadataScope, key: &[u8], h: &ObjectHead) -> Result<Vec<u8>, String> {
+    let (t, n) = (
+        owner.tenant_id().ok_or("scope without tenant")?,
+        owner.namespace_id().ok_or("scope without namespace")?,
+    );
+    let header = ValueHeader {
+        domain: <ObjectHead as Record>::DOMAIN,
+        family: <ObjectHead as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <ObjectHead as Record>::SCHEMA_ID,
+        schema_version: <ObjectHead as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *t.as_bytes(),
+        owner_namespace: *n.as_bytes(),
+        record_revision: h.head_revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let mut body = Vec::new();
+    h.encode_body(&mut body)
+        .map_err(|e| format!("encode body: {:?}", e.code()))?;
+    let (kh, _) = validate_key(key).map_err(|e| format!("key: {e}"))?;
+    encode_value(&kh, &header, &body).map_err(|e| format!("encode value: {e}"))
+}
+
+/// One raw write outside the authority (`Some`: put, `None`: delete), as a misplaced or tampered record would arrive.
+async fn raw_write(raw: &TransactionClient, k: Vec<u8>, v: Option<Vec<u8>>) -> Result<(), String> {
+    let opts = TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts)
+        .await
+        .map_err(|e| format!("raw begin: {e}"))?;
+    let r = match v {
+        Some(v) => t.put(k, v).await,
+        None => t.delete(k).await,
+    };
+    if let Err(e) = r {
+        let _ = t.rollback().await;
+        return Err(format!("raw write: {e}"));
+    }
+    t.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("raw commit: {e}"))
+}
+
+/// A's `get` of the head at `bucket`/`k` (read-only, rolled back): the error code, or `None` when the read succeeded.
+async fn get_code(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+) -> Result<Option<ErrorCode>, String> {
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key(k)?,
+    };
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = t.get(&hk).await;
+    t.rollback()
+        .await
+        .map_err(|e| format!("rollback: {:?}", e.code()))?;
+    Ok(got.err().map(|e| e.code()))
+}
+
+/// Connects `TikvAuthority` and a second (raw) client to PD at `pd` over the meta-plane mTLS `tls` (INV-MD-01), on a
+/// runtime of its own, and runs S1-S6 within `limit`. A connect failure on a healthy harness is CP-019's own failure,
+/// never NO DATA; the caller applies the harness gate.
+pub(crate) fn connect_and_run(
+    pd: &str,
+    tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
+    limit: Duration,
+) -> Vec<Outcome> {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return vec![("runtime", Err(format!("tokio runtime: {e}")))],
+    };
+    rt.block_on(async {
+        let connect = || {
+            let cfg =
+                nv_stx_cp_019_tikv_metadata::client::client_config(tls, Duration::from_secs(10));
+            TransactionClient::new_with_config(vec![pd.to_owned()], cfg)
+        };
+        let all = async {
+            match (connect().await, connect().await) {
+                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw).await,
+                (Err(e), _) | (_, Err(e)) => {
+                    vec![("connect", Err(format!("TransactionClient: {e}")))]
+                }
+            }
+        };
+        tokio::time::timeout(limit, all).await.unwrap_or_else(|_| {
+            vec![(
+                "timeout",
+                Err(format!("scenarios exceeded {} s", limit.as_secs())),
+            )]
+        })
+    })
+}
+
+/// Runs S1-S6 in order and returns each result. `raw` is a second client on the same deployment, used only by S6 to
+/// plant a record outside the authority.
+pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Outcome> {
     let mut out: Vec<Outcome> = Vec::new();
     let setup = (|| {
         Ok::<_, String>((
@@ -400,6 +515,44 @@ pub(crate) async fn run(auth: &TikvAuthority) -> Vec<Outcome> {
     }
     .await;
     out.push(("s5_commit_none_refused", s5));
+
+    // S6: ownership on real TiKV. B's correctly stamped head, planted at A's key, is refused to A (DENY); with the
+    // plant removed, A's own publication at that key resolves (PRESERVE)
+    let s6 = async {
+        let at = |s: &MetadataScope| -> Result<Vec<u8>, String> {
+            ObjectHeadKey {
+                bucket,
+                key: key("s6")?,
+            }
+            .encode(s)
+            .map_err(|e| format!("key: {:?}", e.code()))
+        };
+        let (ka, kb) = (at(&a)?, at(&b)?);
+        let planted = stamped(&b, &kb, &head(&g1, 1, 1, &c1))?;
+        raw_write(raw, ka.clone(), Some(planted)).await?;
+        let deny = async {
+            match get_code(auth, &a, bucket, "s6").await? {
+                Some(c) if c == md::MD_OWNERSHIP_MISMATCH => {}
+                other => return Err(format!("A get of the planted record: {other:?}")),
+            }
+            expect_code(
+                resolve(auth, &a, bucket, "s6").await?,
+                md::MD_OWNERSHIP_MISMATCH,
+            )
+            .map_err(|e| format!("A resolve of the planted record: {e}"))
+        }
+        .await;
+        // the plant is removed whatever the DENY showed
+        raw_write(raw, ka, None).await?;
+        deny?;
+        step_ok(
+            publish(auth, &a, bucket, "s6", &g1, &run_bytes(0xC6)?, None).await,
+            "A publish after the plant is removed",
+        )?;
+        same(resolve(auth, &a, bucket, "s6").await?, &g1, "A resolve")
+    }
+    .await;
+    out.push(("s6_foreign_stamp_refused", s6));
     out
 }
 
