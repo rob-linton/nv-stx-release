@@ -17,3 +17,4 @@
 pub(crate) mod crc32c;
 pub(crate) mod frame;
 pub(crate) mod recover;
+pub(crate) mod store;
