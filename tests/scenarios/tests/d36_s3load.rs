@@ -333,8 +333,27 @@ fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
     c.warmup = Duration::from_millis(150);
     c.windows = 2;
     c.window = Duration::from_millis(250);
+    // the oracle for the window bounds is the wall clock read independently around the run
+    #[allow(clippy::disallowed_methods)]
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    let before = now();
     let r = b.rt.block_on(driver::run(b.target.clone(), c)).unwrap();
+    let after = now();
     assert_eq!(r.windows.len(), 2);
+    // wall-clock bounds (for kit-cpu --from/--to and windows-bg): window 0 starts after the 150 ms warm-up, each lasts
+    // one window, they are contiguous, and both lie inside the run as seen from outside
+    let (w0, w1) = (&r.windows[0], &r.windows[1]);
+    assert!(
+        w0.t_start_unix >= before + 0.14 && w1.t_end_unix <= after + 0.01,
+        "{w0:?} {w1:?} {before} {after}"
+    );
+    assert!((w0.t_end_unix - w0.t_start_unix - 0.25).abs() < 1e-6);
+    assert!((w1.t_start_unix - w0.t_end_unix).abs() < 1e-6);
     assert!(r.warmup_ops > 0, "the warm-up is not counted");
     assert!(
         r.windows.iter().all(|w| w.tally.credited_objects > 0),

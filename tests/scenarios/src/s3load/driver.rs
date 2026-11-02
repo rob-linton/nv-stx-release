@@ -76,6 +76,11 @@ pub struct Window {
     /// PUT: bytes acknowledged before read-back (credited bytes may be lower after read-back).
     pub acked_bytes: u64,
     pub gb_per_s: f64,
+    /// The window's wall-clock bounds, in unix seconds. The bed aligns host samples with them (the profiling kit's
+    /// `kit-cpu --from/--to` and the windows-bg writer). They are derived from one monotonic clock and one wall-clock
+    /// reading taken together at the start, so a clock step during the run cannot reorder or stretch windows.
+    pub t_start_unix: f64,
+    pub t_end_unix: f64,
     pub p50_ms: f64,
     pub p99_ms: f64,
 }
@@ -300,6 +305,13 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         _ => cfg.limit,
     };
     let t0 = Instant::now();
+    // The wall clock is read once, beside t0, only to label window bounds for the bed's host samples (`Window::
+    // t_start_unix`). Nothing here is decided by it; durations all come from Instant.
+    #[allow(clippy::disallowed_methods)]
+    let unix0 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let unix = |t: Instant| unix0 + (t - t0).as_secs_f64();
     let timed = cfg.mode != Mode::Populate && limit.is_none();
     let deadline = timed.then(|| t0 + cfg.warmup + cfg.window * cfg.windows);
     let next = Arc::new(AtomicU64::new(0));
@@ -452,6 +464,8 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     };
     for (w, l) in win.iter_mut().zip(lat.iter_mut()) {
         w.gb_per_s = w.tally.credited_bytes as f64 / span / 1e9;
+        let start = begin + Duration::from_secs_f64(span * f64::from(w.index));
+        (w.t_start_unix, w.t_end_unix) = (unix(start), unix(start) + span);
         l.sort_by(f64::total_cmp);
         let q = |p: f64| {
             l.get(((l.len() as f64 - 1.0) * p).round() as usize)
