@@ -1380,6 +1380,14 @@ lineage (stable across renewals; admission currency is step 6, so the generation
 service key (non-transferable). An all-zero digest is refused at mint and at step 3a. A later device-context term
 (for example the SEAM-09/SEAM-26 RDMA device ownership) is a new label `nvstx-cap-device-v2`, never a silent change.
 
+[PROPOSED] (0.12; XO ruling, 3 November 2026) **Issuance.** For a `Dispatch`, nv-stx-lb issues the token when it
+authorizes, before the `Dispatch` (SEAM-08 INV-RPC-29): its kernel draws the `ScopedCapabilityId` (SEAM-02 0x00D6)
+through the kernel's `mint-ids` minter (`nv-stx-kernel::ids::mint`), builds the `CapabilityBinding` and mints the token
+under the capability key of the storage session that carries the `Dispatch` (§3.15.1; on a Unix-domain session derived
+from that session's `cap_key_share`). nv-stx-storage only verifies it (steps 1-7); it never mints a `Dispatch` token.
+SEAM-02 §3.2 names the kernel as the issuer of 0x00D6 in the same change window (requested; until that row lands the
+minter cannot draw the kind).
+
 [PROPOSED] (0.12) **`CapOps` bits** (u32; append-only; an unknown bit is refused at step 1; attenuation only clears
 bits): 0 `READ`, 1 `STAGE`, 2 `PUBLISH`, 3 `RECONSTRUCT`, 4 `DECODE`, 5 `DELETE`, 6 `LIST`, 7 `HEAD`. A token's ops
 must be non-empty and allowed for its kind (table below).
