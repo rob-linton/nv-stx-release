@@ -13,8 +13,9 @@ Written from the seam documents, not from the Rust code:
 - `meets` gives the expected result of meets_profile(hybrid-kms@1) for each valid case (§3.19 acceptance order:
   profile, pins (TLS 1.3 0x0304, TLS_AES_256_GCM_SHA384 0x1302, X25519MLKEM768 0x11EC), kx_class, resumption).
 
-Run: python3 -I tools/fixture-ref/transport_report.py [--print | --check]
-  --print: the vector file on stdout (commit it through the editor: the path is behind the skill gate)
+Run: python3 -I tools/fixture-ref/transport_report.py [--print | --print-v2 | --check]
+  --print: the v1 vector file on stdout (commit it through the editor: the path is behind the skill gate)
+  --print-v2: the v2 vector file (SEAM-15 0.13, `transport-report-v2.txt`) on stdout; --check compares both
   --check: compare with crates/nv-stx-kms-proto/tests/vectors/transport-report-v1.txt
 """
 
@@ -24,6 +25,15 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "crates", "nv-stx-kms-proto", "tests", "vectors", "transport-report-v1.txt")
+OUT_V2 = os.path.join(ROOT, "crates", "nv-stx-kms-proto", "tests", "vectors", "transport-report-v2.txt")
+
+# SEAM-15 0.13 (D35.2), `KeyTransportReport v2`: schema version 2, fields 0-15 as v1, then field 16 `separation`
+# (enum u16: Dpu 1, Host 2). Rule 8: `kms-custody-dedicated-host` is Host, `kms-custody-dedicated-dpu` is Dpu, the
+# other custody profiles take either; `kms-custody-dedicated-host` is a v2 custody only (a v1 report naming it is
+# refused as an unknown custody). Rule 8's label check runs after rules 1-7 (a missing separation cannot occur in
+# v2 bytes). The separation code is a variant code, checked
+# with the others before the construction rules.
+SEP_DPU, SEP_HOST = 1, 2
 
 TCP, LOCAL_UDS = 1, 2
 HYBRID_PQ, CLASSICAL_KX = 1, 2
@@ -55,10 +65,12 @@ HYBRID = profile("hybrid-kms")
 DEDICATED = profile("kms-custody-dedicated-dpu")
 COLOCATED_DEV = profile("kms-custody-colocated-dev")
 EXTERNAL_HSM = profile("kms-custody-external-hsm")
+TPM_BOOTSTRAP = profile("kms-custody-tpm-bootstrap")
+DEDICATED_HOST = profile("kms-custody-dedicated-host")
 
 BASE = dict(code=0x1502, schema=1, authority=AUTHORITY, profile=HYBRID, transport=TCP, tls=TLS13, suite=AES256,
             group=X25519MLKEM768, kx=HYBRID_PQ, sauth=ECDSA_P256, cauth=ECDSA_P256, auth=AUTH_CLASSICAL,
-            resumed=0, fresh=0, custody=DEDICATED, hops=None, sort_hops=True, count=None, dev=0)
+            resumed=0, fresh=0, custody=DEDICATED, hops=None, sort_hops=True, count=None, dev=0, sep=None)
 
 
 def encode(**over) -> bytes:
@@ -72,7 +84,15 @@ def encode(**over) -> bytes:
             + struct.pack(">HHHHHHHH", f["transport"], f["tls"], f["suite"], f["group"], f["kx"], f["sauth"],
                           f["cauth"], f["auth"])
             + struct.pack(">BB", f["resumed"], f["fresh"]) + f["custody"]
-            + struct.pack(">I", count) + b"".join(hops) + struct.pack(">B", f["dev"]))
+            + struct.pack(">I", count) + b"".join(hops) + struct.pack(">B", f["dev"])
+            + (b"" if f["sep"] is None else struct.pack(">H", f["sep"])))
+
+
+def encode_v2(**over) -> bytes:
+    """A v2 report: schema 2 and a separation (DPU unless overridden)."""
+    kw = dict(schema=2, sep=SEP_DPU)
+    kw.update(over)
+    return encode(**kw)
 
 
 TWO_HOPS = [hop(b"kms-to-hsm", EXTERNAL_HSM), hop(b"hsm-backup", EXTERNAL_HSM)]
@@ -103,7 +123,9 @@ def cases():
     bad("x-wrong-struct-code", "Encoding(UnsupportedSchema)", code=0x1501)
     bad("x-struct-code-zero", "Encoding(UnsupportedSchema)", code=0x0000)
     bad("x-schema-version-0", "UnknownSchemaVersion(0)", schema=0)
-    bad("x-schema-version-2", "UnknownSchemaVersion(2)", schema=2)
+    # 0.13: schema version 2 is now known (v2), so the unknown-version probe uses 3; the case v2 made legal is in the
+    # v2 file as x2-v2-header-on-v1-body.
+    bad("x-schema-version-3", "UnknownSchemaVersion(3)", schema=3)
     bad("x-zero-authority", "Encoding(InvalidId)", authority=bytes(16))
     bad("x-profile-bad-char", "Encoding(InvalidName { kind: ProfileId })", profile=profile("Hybrid-KMS"))
     bad("x-bool-2", "Encoding(MalformedEncoding)", resumed=2)
@@ -141,6 +163,59 @@ def cases():
     return out
 
 
+def cases_v2():
+    out = []
+
+    def ok(name, meets, raw=None, **kw):
+        out.append((name, raw if raw is not None else encode_v2(**kw), ("meets", meets)))
+
+    def bad(name, err, raw=None, **kw):
+        out.append((name, raw if raw is not None else encode_v2(**kw), ("error", err)))
+
+    # Valid: rule 8 both ways for the two pinned custody profiles, either separation for the others.
+    ok("v2-dedicated-dpu", "ok")
+    ok("v2-dedicated-host", "ok", custody=DEDICATED_HOST, sep=SEP_HOST)
+    ok("v2-colocated-dev-host", "ok", transport=LOCAL_UDS, custody=COLOCATED_DEV, dev=1, sep=SEP_HOST)
+    ok("v2-colocated-dev-dpu", "ok", transport=LOCAL_UDS, custody=COLOCATED_DEV, dev=1, sep=SEP_DPU)
+    ok("v2-two-hops-host", "ok", custody=EXTERNAL_HSM, hops=TWO_HOPS, sep=SEP_HOST)
+    ok("v2-tpm-bootstrap-dpu", "ok", custody=TPM_BOOTSTRAP, sep=SEP_DPU)
+    ok("v2-legacy-host", "Profile(LegacyClassicalOnly1)", profile=profile("legacy-classical-only"), group=X25519,
+       kx=CLASSICAL_KX, custody=DEDICATED_HOST, sep=SEP_HOST)
+
+    # Separation variant codes (checked with the other variant codes, before the construction rules).
+    bad("x2-separation-0", "UnknownSeparation(0)", sep=0)
+    bad("x2-separation-3", "UnknownSeparation(3)", sep=3)
+    # Rule 8.
+    bad("x2-host-custody-labelled-dpu", "Report(SeparationLabel)", custody=DEDICATED_HOST, sep=SEP_DPU)
+    bad("x2-dpu-custody-labelled-host", "Report(SeparationLabel)", sep=SEP_HOST)
+    # Rules 1-7 still apply to v2, and are checked before rule 8.
+    bad("x2-host-custody-version-2", "Report(UnknownCustody)", custody=profile("kms-custody-dedicated-host", 2),
+        sep=SEP_HOST)
+    bad("x2-dev-boundary-on-host", "Report(DevelopmentBoundary)", custody=DEDICATED_HOST, sep=SEP_HOST, dev=1)
+    bad("x2-colocated-production", "Report(CustodyNotImplemented)",
+        custody=profile("kms-custody-colocated-production"), sep=SEP_HOST)
+    # Version handling: a v2 header over a v1 body ends early; a v1 report cannot name the host custody.
+    bad("x2-v2-header-on-v1-body", "Encoding(MalformedEncoding)", sep=None)
+    bad("x2-v1-names-dedicated-host", "Report(UnknownCustody)", schema=1, sep=None, custody=DEDICATED_HOST)
+    bad("x2-schema-version-3", "UnknownSchemaVersion(3)", schema=3)
+    good = encode_v2(custody=DEDICATED_HOST, sep=SEP_HOST)
+    bad("x2-truncated", "Encoding(MalformedEncoding)", raw=good[:-1])
+    bad("x2-trailing-byte", "Encoding(MalformedEncoding)", raw=good + b"\x00")
+    return out
+
+
+def render_v2() -> str:
+    lines = ["# SEAM-15 KeyTransportReport v2 golden vectors (DM-CBE struct 0x1502, schema 2, SEAM-15 0.13), generated",
+             "# by tools/fixture-ref/transport_report.py (independent of the Rust codec). `v2-*` decode, re-encode",
+             "# byte-identically and give `meets` for meets_profile(hybrid-kms@1); `x2-*` are refused with `error`."]
+    names = set()
+    for name, b, (kind, value) in cases_v2():
+        assert name not in names, name
+        names.add(name)
+        lines += [f"[case {name}]", f"bytes={b.hex()}", f"{kind}={value}"]
+    return "\n".join(lines) + "\n"
+
+
 def render() -> str:
     lines = ["# SEAM-15 KeyTransportReport v1 golden vectors (DM-CBE struct 0x1502), generated by",
              "# tools/fixture-ref/transport_report.py (independent of the Rust codec). `v-*` decode, re-encode",
@@ -155,15 +230,21 @@ def render() -> str:
 
 def main() -> int:
     want = render()
+    want_v2 = render_v2()
     if "--print" in sys.argv[1:]:
         sys.stdout.write(want)
         return 0
-    if "--check" in sys.argv[1:]:
-        if not os.path.exists(OUT) or open(OUT, encoding="utf-8").read() != want:
-            print(f"{OUT} differs from the reference", file=sys.stderr)
-            return 1
+    if "--print-v2" in sys.argv[1:]:
+        sys.stdout.write(want_v2)
         return 0
-    print("use --print or --check", file=sys.stderr)
+    if "--check" in sys.argv[1:]:
+        rc = 0
+        for path, text in ((OUT, want), (OUT_V2, want_v2)):
+            if not os.path.exists(path) or open(path, encoding="utf-8").read() != text:
+                print(f"{path} differs from the reference", file=sys.stderr)
+                rc = 1
+        return rc
+    print("use --print, --print-v2 or --check", file=sys.stderr)
     return 2
 
 

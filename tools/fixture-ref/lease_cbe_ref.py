@@ -8,7 +8,8 @@ Written from the seam documents, not from the Rust code:
   requested_ttl_ms u32 | leader_received_at (QualifiedNow, 48 B: lower i64 | upper i64 | policy_generation u64 |
   evidence u64 | node[16]; lower <= upper, generation and evidence non-zero; SEAM-06 §3.15.4);
 - session: recipient | admission_expires i64 | evidence_expires i64 | admission_feed_generation u64 | scope
-  (tenant | namespace) | transport (KeyTransportReport v1, struct 0x1502, from tools/fixture-ref/transport_report.py);
+  (tenant | namespace) | transport (KeyTransportReport v1 or v2, struct 0x1502, from
+  tools/fixture-ref/transport_report.py; v2 since SEAM-15 0.13 / SEAM-22 0.12);
 - recipient (92 B): node_id | admitted_role u16 (SEAM-02 ServiceRole) | role u16 (KmsClientRole) | instance_id |
   instance_generation u64 (non-zero) | admission_id | client_spki_sha256[32];
 - kind: u16 0x0001 Acquire, 0x0002 Renew, 0x0003 DekBatch (count u16 | bep | suite_code u16 | wrapped_digest[32]),
@@ -215,6 +216,11 @@ def cases():
        p_summary("Rewrap", 2, "exact:1", 1, "present", 0x0003, 1, 0))
     ok("v-p-namespace-wide-domain", proposal(domain=domain(purpose=6), ops=0x0002),
        p_summary("Acquire", "-", "exact:1", 6, "absent", 0x0002, 1, 600000))
+    # CT-KMS-46 (SEAM-22 0.12): SessionFacts embeds a KeyTransportReport v2 (generic host custody, separation Host);
+    # the report's own header carries its version, and the proposal schema stays 1.
+    ok("v-p-transport-v2-host",
+       proposal(session=session(transport=TR.encode_v2(custody=TR.DEDICATED_HOST, sep=TR.SEP_HOST))),
+       p_summary("Acquire", "-", "exact:1", 1, "present", 0x0003, 1, 600000))
     # ---- LeaseProposal, refused (each differs from a valid case in one field)
     bad("x-p-struct-code", proposal(code=0x2281), "StructCode(0x2281)")
     bad("x-p-record-code", proposal(code=0x2220), "StructCode(0x2220)")
@@ -254,7 +260,8 @@ def cases():
     bad("x-p-time-generation-0", proposal(at=qn(gen=0)), "Invalid(leader_received_at)")
     bad("x-p-transport-code", proposal(session=session(transport=TR.encode(code=0x1503))),
         "Invalid(session.transport)")
-    bad("x-p-transport-schema", proposal(session=session(transport=TR.encode(schema=2))),
+    # SEAM-15 0.13 made report schema 2 known (KeyTransportReport v2), so the unknown-report-version probe uses 3.
+    bad("x-p-transport-schema", proposal(session=session(transport=TR.encode(schema=3))),
         "Invalid(session.transport)")
     bad("x-p-scope-zero-tenant", proposal(session=session(tenant=Z16)), "Invalid(session.scope)")
     bad("x-p-role-0", proposal(session=session(rcpt=recipient(role=0))), "Invalid(recipient.role)")

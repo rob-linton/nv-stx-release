@@ -7,9 +7,10 @@
 //! - [`AuthorityStamp`] (§3.11): the quorum decision a grant was issued under, ordered lexicographically.
 //! - [`KeyTransportReport`] (§3.19): what a session negotiated. It is construct-validated for honesty (labelling
 //!   rules 1-7), and acceptance is the separate [`KeyTransportReport::meets_profile`] check, so a report can describe
-//!   a session that a profile then refuses. Its canonical bytes (`KeyTransportReport v1`, SEAM-15 0.3) are a SEAM-02
-//!   DM-CBE/1 struct with code `0x1502`, embedded by SEAM-22 in `SessionFacts` and hashed for
-//!   `LeaseRecord.transport_digest`.
+//!   a session that a profile then refuses. Its canonical bytes are a SEAM-02 DM-CBE/1 struct with code `0x1502`,
+//!   embedded by SEAM-22 in `SessionFacts` and hashed for `LeaseRecord.transport_digest`. A new report is
+//!   `KeyTransportReport v2` (SEAM-15 0.13: adds [`Separation`], D35.2); `v1` (SEAM-15 0.3) is still read, keeps its
+//!   version and re-encodes to the same bytes, so a stored digest never changes.
 //!
 //! The lease identifiers `LeaseId` (`kl`) and `KeyRequestId` (`kq`) are SEAM-02 types in `nv_stx_types::id` and are
 //! used as they are.
@@ -125,6 +126,35 @@ impl Cbe for AuthorityStamp {
         let term = r.u64()?;
         let commit_index = r.u64()?;
         Ok(Self::new(term, commit_index, KmsMemberId::decode(r)?))
+    }
+}
+
+/// Where the key authority member's trust boundary sits (SEAM-15 §3.19, 0.13, `KeyTransportReport v2` field 16):
+/// on a BlueField DPU, or on a generic host whose OS is inside the trusted computing base (SEAM-22 §3.25.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Separation {
+    /// The member runs on a DPU; the host is outside its boundary.
+    Dpu,
+    /// The member runs on a generic host; the host OS and its root are inside the boundary.
+    Host,
+}
+
+impl Separation {
+    /// DM-CBE variant code (§3.19 table; append-only, `0x0000` invalid).
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Dpu => 0x0001,
+            Self::Host => 0x0002,
+        }
+    }
+
+    /// The variant for a code, if registered.
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0x0001 => Some(Self::Dpu),
+            0x0002 => Some(Self::Host),
+            _ => None,
+        }
     }
 }
 
@@ -300,12 +330,15 @@ pub struct KeyTransportReportParts {
     pub resumed: bool,
     /// Whether a resumption ran a fresh key exchange.
     pub fresh_kx_on_resumption: bool,
-    /// Custody profile (one of the four `kms-custody-*`).
+    /// Custody profile (one of the five `kms-custody-*`; `kms-custody-dedicated-host` only with a separation).
     pub custody: ProfileRef,
     /// Downstream hops from `GetCapabilities`.
     pub downstream_hops: Vec<HopProtection>,
     /// Whether this is a development boundary.
     pub development_boundary: bool,
+    /// Where the member's trust boundary sits. Required for a new report (always `v2`); `None` only in a report
+    /// decoded from `v1` bytes, which never carried it and is never given an inferred value.
+    pub separation: Option<Separation>,
 }
 
 /// What one session with a key authority negotiated (SEAM-15 §3.19), built only through [`KeyTransportReport::new`].
@@ -339,6 +372,11 @@ pub enum TransportReportError {
     DuplicateHop,
     /// Rule 7: more hops than a DM-CBE set count can carry.
     TooManyHops,
+    /// Rule 8 (0.13): a new report must state its separation.
+    SeparationMissing,
+    /// Rule 8 (0.13): the separation contradicts the custody profile (`dedicated-host` is `Host`, `dedicated-dpu` is
+    /// `Dpu`).
+    SeparationLabel,
 }
 
 impl fmt::Display for TransportReportError {
@@ -358,6 +396,8 @@ impl fmt::Display for TransportReportError {
             }
             Self::DuplicateHop => "a downstream hop is listed twice",
             Self::TooManyHops => "more downstream hops than a set count can carry",
+            Self::SeparationMissing => "a new report must state its separation",
+            Self::SeparationLabel => "separation contradicts the custody profile",
         };
         f.write_str(s)
     }
@@ -407,19 +447,23 @@ impl fmt::Display for TransportMismatch {
 
 impl std::error::Error for TransportMismatch {}
 
-/// DM-CBE struct code of `KeyTransportReport v1` (SEAM-02 §3.16a registry, SEAM-15 block).
+/// DM-CBE struct code of `KeyTransportReport` v1 and v2 (SEAM-02 §3.16a registry, SEAM-15 block).
 pub const KEY_TRANSPORT_REPORT_STRUCT_CODE: u16 = 0x1502;
-/// The only schema version this build reads or writes.
-pub const KEY_TRANSPORT_REPORT_SCHEMA_VERSION: u16 = 1;
+/// The schema version this build writes for every new report (`v2`, SEAM-15 0.13).
+pub const KEY_TRANSPORT_REPORT_SCHEMA_VERSION: u16 = 2;
+/// The earlier schema version this build still reads (and re-encodes unchanged) but never builds.
+pub const KEY_TRANSPORT_REPORT_SCHEMA_VERSION_V1: u16 = 1;
 
-/// Why `KeyTransportReport v1` bytes are refused (SEAM-15 §3.19 decode order).
+/// Why `KeyTransportReport` bytes are refused (SEAM-15 §3.19 decode order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportReportDecodeError {
     /// Malformed DM-CBE, a different struct code, a zero ID or an invalid name.
     Encoding(DomainError),
-    /// A schema version other than 1.
+    /// A schema version other than 1 or 2.
     UnknownSchemaVersion(u16),
+    /// An unregistered `Separation` variant code (v2).
+    UnknownSeparation(u16),
     /// An unregistered `TransportKind` variant code.
     UnknownTransportKind(u16),
     /// An unregistered `KxClass` variant code.
@@ -433,7 +477,8 @@ pub enum TransportReportDecodeError {
 impl fmt::Display for TransportReportDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Encoding(e) => write!(f, "malformed KeyTransportReport v1: {e:?}"),
+            Self::Encoding(e) => write!(f, "malformed KeyTransportReport: {e:?}"),
+            Self::UnknownSeparation(c) => write!(f, "unknown separation code {c:#06x}"),
             Self::UnknownSchemaVersion(v) => {
                 write!(f, "unknown KeyTransportReport schema version {v}")
             }
@@ -463,41 +508,59 @@ fn hop_bytes(hop: &str, protection_profile: &ProfileRef) -> Vec<u8> {
 /// Registered hybrid PQ groups (§3.19 rule 3).
 const HYBRID_GROUPS: [u16; 1] = [TLS_GROUP_X25519MLKEM768];
 
-/// The four custody profile IDs SEAM-15 §3.19 accepts (SEAM-02 §3.12).
-const CUSTODY_IDS: [&str; 4] = [
-    "kms-custody-dedicated-dpu",
+/// The four custody profile IDs `KeyTransportReport v1` accepts (SEAM-15 §3.19 rule 1, 0.3; SEAM-02 §3.12).
+const CUSTODY_IDS_V1: [&str; 4] = [
+    CUSTODY_DEDICATED_DPU,
     "kms-custody-external-hsm",
     "kms-custody-tpm-bootstrap",
     CUSTODY_COLOCATED_DEV,
 ];
+const CUSTODY_DEDICATED_DPU: &str = "kms-custody-dedicated-dpu";
+/// SEAM-22 §3.25.1 generic production custody (D35.2): a `v2` report only, never a `v1` one (SEAM-15 0.13).
+const CUSTODY_DEDICATED_HOST: &str = "kms-custody-dedicated-host";
 const CUSTODY_COLOCATED_DEV: &str = "kms-custody-colocated-dev";
 const CUSTODY_COLOCATED_PRODUCTION: &str = "kms-custody-colocated-production";
 /// SEAM-02 §3.12 lists the custody IDs without versions and every registered profile text is `@1`; any other
 /// version is unknown.
 const CUSTODY_VERSION: u16 = 1;
 
-/// Checks a custody profile and returns whether it is the colocated development profile.
-fn custody_is_development(custody: &ProfileRef) -> Result<bool, TransportReportError> {
+/// Checks a custody profile against the list of the report's schema version and returns whether it is the
+/// colocated development profile.
+fn custody_is_development(custody: &ProfileRef, v2: bool) -> Result<bool, TransportReportError> {
     let id = custody.id.as_str();
     if id == CUSTODY_COLOCATED_PRODUCTION {
         // SEAM-15 INV-KEY-39: the reserved colocated production profile is recognised and refused, never reported
         // as another profile.
         return Err(TransportReportError::CustodyNotImplemented);
     }
-    // SEAM-15 INV-KEY-25: an unknown custody profile or version is refused before use.
-    if custody.version != CUSTODY_VERSION || !CUSTODY_IDS.contains(&id) {
+    // SEAM-15 INV-KEY-25: an unknown custody profile or version is refused before use. `dedicated-host` is known
+    // only to v2, so a v1 report never names a host custody without its separation.
+    let known = CUSTODY_IDS_V1.contains(&id) || (v2 && id == CUSTODY_DEDICATED_HOST);
+    if custody.version != CUSTODY_VERSION || !known {
         return Err(TransportReportError::UnknownCustody);
     }
     Ok(id == CUSTODY_COLOCATED_DEV)
 }
 
 impl KeyTransportReport {
-    /// A report, if it is honest and consistent (SEAM-15 §3.19 rules 1-7). It may still fail
-    /// [`meets_profile`](Self::meets_profile). The hops are kept in canonical order (sorted by their encoded bytes).
+    /// A new report, if it is honest and consistent (SEAM-15 §3.19 rules 1-8). It is always `v2`, so
+    /// `parts.separation` is required. It may still fail [`meets_profile`](Self::meets_profile). The hops are kept in
+    /// canonical order (sorted by their encoded bytes).
     ///
     /// # Errors
-    /// The [`TransportReportError`] naming the first rule broken.
-    pub fn new(mut parts: KeyTransportReportParts) -> Result<Self, TransportReportError> {
+    /// The [`TransportReportError`] naming the first rule broken; [`TransportReportError::SeparationMissing`] when
+    /// `parts.separation` is `None`.
+    pub fn new(parts: KeyTransportReportParts) -> Result<Self, TransportReportError> {
+        if parts.separation.is_none() {
+            // SEAM-15 INV-KEY-20: (0.13 rule 8) a new report states where its boundary sits; only a v1 report
+            // decoded from stored bytes lacks it.
+            return Err(TransportReportError::SeparationMissing);
+        }
+        Self::checked(parts)
+    }
+
+    /// Rules 1-8 for a report of either version: `parts.separation` is `Some` for v2, `None` for a decoded v1.
+    fn checked(mut parts: KeyTransportReportParts) -> Result<Self, TransportReportError> {
         // SEAM-15 INV-KEY-25: exact registry match on `id@version`; no default and no prefix match.
         let transport_profile = TransportProfile::parse(&format!(
             "{}@{}",
@@ -505,7 +568,7 @@ impl KeyTransportReport {
             parts.profile.version
         ))
         .map_err(|_| TransportReportError::UnknownProfile)?;
-        let is_dev = custody_is_development(&parts.custody)?;
+        let is_dev = custody_is_development(&parts.custody, parts.separation.is_some())?;
         // SEAM-15 INV-KEY-39: the colocated development profile is always reported as a development boundary, and
         // nothing else is.
         if parts.development_boundary != is_dev {
@@ -543,13 +606,40 @@ impl KeyTransportReport {
         {
             return Err(TransportReportError::DuplicateHop);
         }
+        // SEAM-15 INV-KEY-20: (0.13 rule 8; SEAM-22 INV-KMS-28) host custody is reported as host separation and
+        // never as card separation; dedicated DPU custody is DPU separation. The other custody profiles carry the
+        // member's observed boundary. A v1 report has none (rule 1 already refused `dedicated-host` for it).
+        let custody_id = parts.custody.id.as_str();
+        let label_ok = match parts.separation {
+            None => true,
+            Some(s) if custody_id == CUSTODY_DEDICATED_HOST => s == Separation::Host,
+            Some(s) if custody_id == CUSTODY_DEDICATED_DPU => s == Separation::Dpu,
+            Some(_) => true,
+        };
+        if !label_ok {
+            return Err(TransportReportError::SeparationLabel);
+        }
         Ok(Self {
             parts,
             transport_profile,
         })
     }
 
-    /// Decodes `KeyTransportReport v1` from exactly `bytes` (no trailing bytes).
+    /// The schema version this report encodes as: 2 when it states a separation, 1 for a decoded v1 report.
+    pub const fn schema_version(&self) -> u16 {
+        if self.parts.separation.is_some() {
+            KEY_TRANSPORT_REPORT_SCHEMA_VERSION
+        } else {
+            KEY_TRANSPORT_REPORT_SCHEMA_VERSION_V1
+        }
+    }
+
+    /// Where the member's trust boundary sits; `None` only for a report decoded from `v1` bytes (never inferred).
+    pub const fn separation(&self) -> Option<Separation> {
+        self.parts.separation
+    }
+
+    /// Decodes a `KeyTransportReport` (v1 or v2) from exactly `bytes` (no trailing bytes).
     ///
     /// # Errors
     /// The [`TransportReportDecodeError`] for the first refusal in the §3.19 decode order.
@@ -560,8 +650,8 @@ impl KeyTransportReport {
         Ok(report)
     }
 
-    /// Decodes one `KeyTransportReport v1` from `r`, leaving the reader after it (for embedding in a SEAM-22
-    /// struct).
+    /// Decodes one `KeyTransportReport` (v1 or v2) from `r`, leaving the reader after it (for embedding in a SEAM-22
+    /// struct). A v1 report keeps its version (no separation) and re-encodes to the same bytes.
     ///
     /// Order (SEAM-15 §3.19): struct code and schema version (header), malformed DM-CBE in the fields, variant
     /// codes, then the construction rules, so a refused report is never returned.
@@ -572,9 +662,11 @@ impl KeyTransportReport {
         // SEAM-15 INV-KEY-25: another struct code or an unknown schema version is refused before use.
         let code = StructCode::new(KEY_TRANSPORT_REPORT_STRUCT_CODE)?;
         let version = r.struct_header(code)?;
-        if version != KEY_TRANSPORT_REPORT_SCHEMA_VERSION {
-            return Err(TransportReportDecodeError::UnknownSchemaVersion(version));
-        }
+        let v2 = match version {
+            KEY_TRANSPORT_REPORT_SCHEMA_VERSION_V1 => false,
+            KEY_TRANSPORT_REPORT_SCHEMA_VERSION => true,
+            other => return Err(TransportReportDecodeError::UnknownSchemaVersion(other)),
+        };
         let authority = KeyAuthorityId::decode(r)?;
         let profile = ProfileRef::decode(r)?;
         let transport_code = r.u16()?;
@@ -590,6 +682,8 @@ impl KeyTransportReport {
         let custody = ProfileRef::decode(r)?;
         let raw_hops = decode_hop_set(r)?;
         let development_boundary = r.bool()?;
+        // Field 16 exists only in v2; a v1 body under a v2 header ends early and is refused as malformed.
+        let separation_code = if v2 { Some(r.u16()?) } else { None };
 
         // Variant codes are checked after the whole struct is known to be well-formed.
         let transport = TransportKind::from_code(transport_code).ok_or(
@@ -599,6 +693,12 @@ impl KeyTransportReport {
             .ok_or(TransportReportDecodeError::UnknownKxClass(kx_code))?;
         let auth_class = AuthClass::from_code(auth_code)
             .ok_or(TransportReportDecodeError::UnknownAuthClass(auth_code))?;
+        let separation = match separation_code {
+            None => None,
+            Some(c) => Some(
+                Separation::from_code(c).ok_or(TransportReportDecodeError::UnknownSeparation(c))?,
+            ),
+        };
 
         let mut downstream_hops = Vec::with_capacity(raw_hops.len());
         for (label, protection_profile) in raw_hops {
@@ -607,7 +707,8 @@ impl KeyTransportReport {
                     .map_err(TransportReportDecodeError::Report)?,
             );
         }
-        Self::new(KeyTransportReportParts {
+        // A v1 report goes through the same rules with no separation (`checked`, not `new`), so it is never given one.
+        Self::checked(KeyTransportReportParts {
             authority,
             profile,
             transport,
@@ -623,6 +724,7 @@ impl KeyTransportReport {
             custody,
             downstream_hops,
             development_boundary,
+            separation,
         })
         .map_err(TransportReportDecodeError::Report)
     }
@@ -771,12 +873,13 @@ fn decode_hop_set(r: &mut Reader<'_>) -> Result<Vec<(String, ProfileRef)>, Domai
 }
 
 impl Cbe for KeyTransportReport {
-    /// `KeyTransportReport v1` (SEAM-15 §3.19 table, fields 0-15).
+    /// `KeyTransportReport` in its own schema version (SEAM-15 §3.19 table): v1 is fields 0-15, v2 adds field 16
+    /// `separation`. A decoded v1 report re-encodes to exactly its v1 bytes, so `transport_digest` never changes.
     fn encode(&self, w: &mut Writer) {
         let p = &self.parts;
         // The struct code is a registered SEAM-15 code, so StructCode::new cannot fail; written directly otherwise.
         w.u16(KEY_TRANSPORT_REPORT_STRUCT_CODE);
-        w.u16(KEY_TRANSPORT_REPORT_SCHEMA_VERSION);
+        w.u16(self.schema_version());
         p.authority.encode(w);
         p.profile.encode(w);
         w.u16(p.transport.code());
@@ -796,6 +899,9 @@ impl Cbe for KeyTransportReport {
             h.encode(w);
         }
         w.bool(p.development_boundary);
+        if let Some(s) = p.separation {
+            w.u16(s.code());
+        }
     }
 
     /// As [`KeyTransportReport::decode_from`], with the refusal folded into a [`DomainError`]: `UnsupportedSchema`

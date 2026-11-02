@@ -2,6 +2,8 @@
 //! vectors of `tools/fixture-ref/transport_report.py` (`tests/vectors/transport-report-v1.txt`). Valid cases decode,
 //! re-encode byte-identically and give the reference's `meets_profile(hybrid-kms@1)` result; invalid cases are
 //! refused by name (CT-KEY-25 for the unknown schema version, variant codes and profiles), each beside a valid twin.
+//! Since SEAM-15 0.13 v1 is read-only: every v1 report decodes with no separation, keeps schema version 1 and
+//! re-encodes to its own bytes (CT-KEY-46 compatibility half); construction (always v2) is `transport_report_v2.rs`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -10,14 +12,11 @@
 )]
 
 use nv_stx_kms_proto::lease_types::{
-    AuthClass, HopProtection, KEY_TRANSPORT_REPORT_SCHEMA_VERSION,
-    KEY_TRANSPORT_REPORT_STRUCT_CODE, KeyTransportReport, KeyTransportReportParts, KxClass,
-    TransportKind, TransportMismatch,
+    HopProtection, KEY_TRANSPORT_REPORT_SCHEMA_VERSION_V1, KeyTransportReport, TransportMismatch,
 };
 use nv_stx_kms_proto::registry::TransportProfile;
 use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::error::DomainError;
-use nv_stx_types::id::KeyAuthorityId;
 use nv_stx_types::profile::ProfileRef;
 
 const VECTORS: &str = include_str!("vectors/transport-report-v1.txt");
@@ -93,6 +92,14 @@ fn valid_vectors_round_trip_and_meet_as_the_reference_says() {
         let r = KeyTransportReport::from_cbe_bytes(&c.bytes)
             .unwrap_or_else(|e| panic!("{}: {e:?}", c.name));
         assert_eq!(r.to_cbe_vec(), c.bytes, "{}: re-encode", c.name);
+        // SEAM-15 INV-KEY-20: (0.13) a v1 report keeps its version and is never given a separation it did not carry.
+        assert_eq!(
+            r.schema_version(),
+            KEY_TRANSPORT_REPORT_SCHEMA_VERSION_V1,
+            "{}",
+            c.name
+        );
+        assert_eq!(r.separation(), None, "{}: no inferred separation", c.name);
         assert_eq!(
             meets_text(r.meets_profile(TransportProfile::HybridKms1)),
             *c.meets.as_ref().unwrap(),
@@ -122,53 +129,6 @@ fn vector(name: &str) -> Vec<u8> {
     cases().into_iter().find(|c| c.name == name).unwrap().bytes
 }
 
-fn hybrid_dedicated_parts() -> KeyTransportReportParts {
-    KeyTransportReportParts {
-        authority: KeyAuthorityId::from_bytes(0x0A01u128.to_be_bytes()).unwrap(),
-        profile: profile("hybrid-kms", 1),
-        transport: TransportKind::Tcp,
-        tls_version: 0x0304,
-        cipher_suite: 0x1302,
-        kx_group: 0x11EC,
-        kx_class: KxClass::HybridPq,
-        server_auth_alg: 0x0403,
-        client_auth_alg: 0x0403,
-        auth_class: AuthClass::Classical,
-        resumed: false,
-        fresh_kx_on_resumption: false,
-        custody: profile("kms-custody-dedicated-dpu", 1),
-        downstream_hops: Vec::new(),
-        development_boundary: false,
-    }
-}
-
-#[test]
-fn constructed_reports_encode_to_the_reference_bytes() {
-    // The constructor path, not only decode-then-encode, matches the independent reference.
-    let r = KeyTransportReport::new(hybrid_dedicated_parts()).unwrap();
-    assert_eq!(r.to_cbe_vec(), vector("v-hybrid-dedicated"));
-    // Hops supplied out of canonical order are held sorted, so the bytes are the reference's.
-    let hsm = profile("kms-custody-external-hsm", 1);
-    let two = KeyTransportReport::new(KeyTransportReportParts {
-        custody: hsm.clone(),
-        downstream_hops: vec![
-            HopProtection::new("kms-to-hsm".to_owned(), hsm.clone()).unwrap(),
-            HopProtection::new("hsm-backup".to_owned(), hsm.clone()).unwrap(),
-        ],
-        ..hybrid_dedicated_parts()
-    })
-    .unwrap();
-    assert_eq!(two.to_cbe_vec(), vector("v-two-hops"));
-    assert_eq!(two.downstream_hops()[0].hop(), "hsm-backup");
-    assert_eq!(
-        (
-            KEY_TRANSPORT_REPORT_STRUCT_CODE,
-            KEY_TRANSPORT_REPORT_SCHEMA_VERSION
-        ),
-        (0x1502, 1)
-    );
-}
-
 #[test]
 fn embedded_report_decodes_through_the_cbe_trait_and_leaves_the_reader_after_it() {
     let report = KeyTransportReport::from_cbe_bytes(&vector("v-colocated-dev")).unwrap();
@@ -182,7 +142,7 @@ fn embedded_report_decodes_through_the_cbe_trait_and_leaves_the_reader_after_it(
     r.finish().unwrap();
     // Folded errors: an unknown schema version is UnsupportedSchema; a refused report is MalformedEncoding.
     for (name, want) in [
-        ("x-schema-version-2", DomainError::UnsupportedSchema),
+        ("x-schema-version-3", DomainError::UnsupportedSchema),
         (
             "x-dev-boundary-on-dedicated",
             DomainError::MalformedEncoding,

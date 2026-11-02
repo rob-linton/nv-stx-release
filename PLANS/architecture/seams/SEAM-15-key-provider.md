@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.12 (draft for M0 freeze) |
+| Version | 0.13 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -878,7 +878,8 @@ never disagree (OD-KEY-20).
 rejects)`. Material is protected by the admitted TLS channel only; no extra application-layer KEM envelope is added
 [ARCH] (MVP §10 L718).
 
-`ProviderCapabilities` [PROPOSED]: `{authority_id, authority_generation, custody_profile, admitted_transport_profiles[],
+`ProviderCapabilities` [PROPOSED]: `{authority_id, authority_generation, custody_profile, separation (0.13: Dpu | Host,
+the member's trust boundary, §3.19 rule 8), admitted_transport_profiles[],
 purposes[{purpose, modes[], wrap_algs[], suites[], max_ttl_ms, revocation_class}], sig_algs[], limits, external_provider
 {class: none|hsm|managed-kms, qualified: bool}, downstream_hops[{hop, protection_profile}], pq_conformance_ids[]}`.
 The client rejects an authority whose capabilities miss anything its consumer set needs, or whose `downstream_hops`
@@ -1099,9 +1100,12 @@ pub struct KeyTransportReport {
     pub auth_class: AuthClass,               // Classical | Pq | Hybrid
     pub resumed: bool, pub fresh_kx_on_resumption: bool,
     pub custody: ProfileRef,                 // one of kms-custody-dedicated-dpu, kms-custody-external-hsm,
-                                             // kms-custody-tpm-bootstrap, kms-custody-colocated-dev (SEAM-02 §3.12)
+                                             // kms-custody-tpm-bootstrap, kms-custody-colocated-dev, and (0.13, v2
+                                             // only) kms-custody-dedicated-host (SEAM-02 §3.12)
     pub downstream_hops: Vec<HopProtection>, // from GetCapabilities (KMS-to-HSM)
     pub development_boundary: bool,          // true for kms-custody-colocated-dev
+    pub separation: Option<Separation>,      // (0.13) Dpu | Host: required in every new report (v2); None only in a
+                                             // report decoded from stored v1 bytes, never inferred
 }
 ```
 
@@ -1112,15 +1116,13 @@ Device-evidence algorithms come from SEAM-13 and are never merged into this repo
 the session is acceptable is a separate check. The type lives in `nv-stx-kms-proto` (`lease_types.rs`, §3.1), its
 fields are private, and it is built only through a constructor that refuses a dishonest or inconsistent report:
 
-1. `profile` is a registered transport profile (§3.12.2) and `custody` is one of the four custody profiles above at
+1. `profile` is a registered transport profile (§3.12.2) and `custody` is one of the custody profiles above at
    version 1; anything else is refused before use (INV-KEY-25). `kms-custody-colocated-production` (SEAM-02 §3.12,
-   reserved) is refused as not implemented.
+   reserved) is refused as not implemented. (0.13) `kms-custody-dedicated-host` (SEAM-22 §3.25.1) is a custody of a
+   `v2` report only: a `v1` report naming it is refused as an unknown custody, so a host custody is never reported
+   without its separation.
 2. `development_boundary` is true exactly when `custody` is `kms-custody-colocated-dev` (INV-KEY-39).
-   [PROPOSED] (0.11, D35.2) SEAM-22 §3.25.1's generic-host production custody, `kms-custody-dedicated-host`, is not
-   yet a registered custody here. A follow-up adds it, with goldens, in a new `KeyTransportReport` version that also
-   carries `separation = host | dpu`, so that host separation is reported separately from card separation
-   (INV-KEY-20). Until then, rule 1 refuses it, and no generic-host production report exists before its bytes are
-   fixed. `hybrid-kms@1` is unchanged on generic hosts.
+   `hybrid-kms@1` is unchanged on generic hosts.
 3. `kx_class` is `HybridPq` exactly when `kx_group` is a registered hybrid group (today only `X25519MLKEM768`,
    0x11EC) (INV-KEY-20).
 4. Under `hybrid-kms@1` and `legacy-classical-only@1`, `auth_class` is `Classical` (INV-KEY-20: hybrid transport
@@ -1131,6 +1133,16 @@ fields are private, and it is built only through a constructor that refuses a di
 7. (0.3) A hop label is at most 63 bytes of UTF-8 (a SEAM-02 §3.16 name type), and the hops are distinct. The
    report holds its hops in canonical order (sorted by their encoded bytes), so two reports with the same content
    encode identically whatever order the observer listed them in.
+8. [PROPOSED] (0.13, D35.2, closing the 0.11 follow-up) `separation` says where the key authority member's trust
+   boundary sits: `Dpu`, on a BlueField whose host is outside it, or `Host`, on a generic host whose OS and root are
+   inside it (SEAM-22 §3.25.1). A new report must state it (`SeparationMissing` otherwise; a precondition of
+   construction checked before rules 1-7, which decoding never meets because v2 bytes always carry field 16).
+   `kms-custody-dedicated-host`
+   is always `Host` and `kms-custody-dedicated-dpu` always `Dpu` (`SeparationLabel` otherwise), so host separation is
+   reported separately from card separation and never as card separation (INV-KEY-20; SEAM-22 INV-KMS-28). The other
+   custody profiles carry the member's observed boundary, either value. A report decoded from `v1` bytes has no
+   separation and is never given one. The label check (`SeparationLabel`) runs after rules 1-7. Its wire source is the authority's
+   `ProviderCapabilities.separation` (§3.12).
 
 Acceptance is `KeyTransportReport::meets_profile(required)`. The report's profile equals `required`; `required`
 has wire pins in this build (`hybrid-kms@1` only; an M2 or explicitly selected profile is refused, never relaxed);
@@ -1164,12 +1176,27 @@ SEAM-22 embeds it in `SessionFacts` (inside the `LeaseProposal` log entry) and h
 | 15 | `development_boundary` | bool |
 
 Variant code `0x0000` and every unlisted code are refused; variant codes are append-only. A decoder refuses, in
-order: a different (or invalid) struct code and a schema version other than 1, read from the header; malformed
+order: a different (or invalid) struct code and a schema version other than 1 or 2, read from the header; malformed
 DM-CBE in the fields (truncation, trailing bytes, a zero ID, a bad bool, an invalid name or UTF-8, an unsorted or
-duplicate set, a set count beyond the input); an unknown variant code; then every construction rule 1-7.
+duplicate set, a set count beyond the input); an unknown variant code; then every construction rule 1-8.
 Decoding therefore never yields a report the constructor would refuse (INV-KEY-25), and a valid report has exactly
-one encoding. Golden vectors: `crates/nv-stx-kms-proto/tests/vectors/transport-report-v1.txt`, generated by the
-independent reference `tools/fixture-ref/transport_report.py`.
+one encoding per schema version. Golden vectors: `crates/nv-stx-kms-proto/tests/vectors/transport-report-v1.txt`,
+generated by the independent reference `tools/fixture-ref/transport_report.py`.
+
+**`KeyTransportReport v2` canonical bytes** [PROPOSED] (0.13, D35.2). Same struct code `0x1502`, schema version 2:
+fields 0-15 exactly as v1 (header schema version `0x0002`), then
+
+| # | Field | Encoding |
+|---|---|---|
+| 16 | `separation` | enum u16: `0x0001` `Dpu`, `0x0002` `Host` |
+
+Version policy: every newly constructed report is v2. v1 is read only, for reports already stored (SEAM-22
+`LeaseProposal` log entries). A v1 report decodes with no separation, keeps schema version 1 and re-encodes to its
+own v1 bytes, so a stored `transport_digest` never changes. No API builds a v1 report. A v2 header over a v1 body ends
+before field 16 and is refused as malformed, and an unknown `separation` code is an unknown variant code, refused
+before the construction rules. Golden vectors: `crates/nv-stx-kms-proto/tests/vectors/transport-report-v2.txt`,
+from the same independent reference (CT-KEY-46). The v1 file's unknown-version probe moved from version 2 to 3 when
+2 became known; every other v1 vector is unchanged.
 
 ### 3.20 nv-stx-lb configured ingress key purposes
 
@@ -1515,6 +1542,7 @@ expiry/revocation test pairs with a valid lease [ARCH] (MVP §18 L1291).
 | CT-KEY-43 | Key independence: no key-derivation code path takes a fingerprint, digest or the fingerprint secret as input (static check plus unit test); identical plaintext in two writes gets unrelated DEKs; `fingerprint()` output changes with length and algorithm version (MVP §10 L633, L637) | unit |
 | CT-KEY-44 | Pause a storage process (debugger breakpoint or SIGSTOP) past its lease deadline: on resume no key operation succeeds until re-acquisition with full checks; paired with a pause shorter than the deadline that resumes normally (MVP §3 L252) | real-card |
 | CT-KEY-45 | Key domain `Restoring` (`Staging`) after an R4 import: a `backup-wrap` `UNWRAP` lease for the admitted target `BackupWorker` and a `metadata-value` `OPEN` lease for the admitted target `Storage` identity are granted and bound to the domain's `restore_id`. Paired refusals: in the same domain a `backup-wrap` `WRAP`, a `metadata-value` `SEAL`, an `IssueDekBatch` and an `object-record` lease get `NAMESPACE_INACTIVE`; an unadmitted recipient gets `DENIED_ADMISSION`; every lease while `Promoting` and every new lease in a `Suspended` domain gets `NAMESPACE_INACTIVE` (§3.13 row 3; SEAM-22 §3.8, CT-KMS-34; MVP §6 L464; MVP §14 L1011) | multi-card (M2) |
+| CT-KEY-46 | (0.13, D35.2) `KeyTransportReport v2` and rule 8 against the independent vectors of `tools/fixture-ref/transport_report.py` (`transport-report-v2.txt`). PRESERVE: every valid v2 vector decodes, re-encodes byte-exactly, keeps schema version 2 and its separation, and gives the reference's `meets_profile`; a `dedicated-host`/`Host` and a `dedicated-dpu`/`Dpu` report construct to the reference bytes; `external-hsm`, `tpm-bootstrap` and `colocated-dev` construct with either separation. DENY: `dedicated-host` labelled `Dpu` and `dedicated-dpu` labelled `Host` (`SeparationLabel`); a new report without a separation (`SeparationMissing`); separation codes 0 and 3; a v1 report naming `dedicated-host` (`UnknownCustody`); a v2 header over a v1 body, a truncated and a trailing-byte v2 report (malformed); schema version 3. Compatibility: every v1 vector still decodes with no separation, keeps schema version 1 and re-encodes to its own bytes. Falsified by dropping rule 8, by reading field 16 from v1, by inferring `Dpu` for v1 and by letting v1 accept `dedicated-host` (INV-KEY-20, INV-KEY-25) | unit, golden-fixture |
 
 ## 11 Related seams
 
@@ -1572,7 +1600,8 @@ expiry/revocation test pairs with a valid lease [ARCH] (MVP §18 L1291).
 | OD-KEY-20 | Error envelope on the KMS wire: SEAM-20 §3 says the KMS protocol carries `ErrorStatus`, and seeds only some `KEY_*`/`KMS_*` codes | (a) `Response.status` (KeyStatus) plus `ErrorStatus` as in §3.13, with the † codes of §6 added to SEAM-20 (`KEY_POLICY_DENIED`, `KEY_NAMESPACE_INACTIVE`, `KEY_OVERLOADED`, `KEY_RATE_LIMITED`, `KEY_PROFILE_UNSUPPORTED`, `KEY_ENVELOPE_INVALID`, `KEY_POLICY_STALE`, `KEY_STALE_AUTHORITY`, `KEY_REPLAY_REJECTED`, `KEY_VERSION_UNSUPPORTED`, `KEY_PROTOCOL_VIOLATION`, `KEY_DEADLINE_EXCEEDED`; wire `NOT_AUTHORITATIVE` uses SEAM-22's `KMS_NOT_LEADER` and wire `DEVELOPMENT_MODE_CONFLICT` uses SEAM-22's `KMS_DEV_MODE_CONFLICT`, not KEY codes; the other server-side `KMS_*` codes per status follow SEAM-22 §6) and `schemas/errors/key-status.v1.toml` listed by SEAM-20 as a kept seam file; (b) `ErrorStatus` only | **Closed in draft (2 November 2026, WP-M0-19 S2b): (a).** SEAM-20 0.9 §3.6 classifies the twelve codes (then marked † in §6) with this seam's kind and retry unchanged; `key-status.v1.toml` is already a kept file in SEAM-20 §3.4; `KEY_PROFILE_UNSUPPORTED` is already raised by `nv-stx-kms-proto` (`registry.rs`). Follow-up: register the `KEY` fragment `schemas/errors/key.v1.toml` (ordinals append-only) with golden fixtures and generated code. (a): KeyStatus keeps exhaustive client matching, SEAM-20 stays the single taxonomy | M0 (with SEAM-20) |
 | OD-KEY-21 | Where KMS administration (member/quorum/sealed state, unseal/recovery, `/v1/system/key-providers`, `N/keys`) is served: COV §2 L46 lists it as management API without naming the server, and COV forbids competing HTTP authorities | (a) agent management host routes to nv-stx-kms over `KmsAdmin` (SEAM-22 OD-KMS-01); (b) nv-stx-kms serves HTTP itself | Closed 31 October 2026 with (a) by the owner's decision, SEAM-22 OD-KMS-01 (resolved), and SEAM-17 §3.21.3 (OD-MGT-08 (a)): every `KmsAdmin` request reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the local SCC; there is no `nvkms-admin/1` and no administration traffic on `kms.client`, and nv-stx-kms binds no administration listener (SEAM-12 §3.14, INV-NET-36). `nvkms/1` never carries administration methods | Closed (owner SEAM-22 OD-KMS-01, with SEAM-17 OD-MGT-08) |
 | OD-KEY-22 | Exact `aws-lc-rs`/`rustls` releases, the hybrid group wire specification and the APIs used for group restriction, negotiated-group readout, KWP and HKDF (MVP §23 L1682 asks to pin crypto/provider releases and the hybrid wire version) | pin at M0 after Arm64 qualification; pin later | Pin at M0 in the compatibility manifest after qualifying on the fsp01 BF3 (glibc 2.39 since D26, aarch64) and a BF4 when available; no API detail in this document is assumed before that qualification | M0 |
-| OD-KEY-23 | **Security-relevant.** Key state that `aws-lc-rs` builds from bytes imported through `KeyImportSink` and keeps in aws-lc's own heap, outside the locked arena: AES-GCM key schedules in `UnboundKey`/`LessSafeKey`, HKDF pseudo-random keys, HMAC keys. INV-KEY-12 is [ARCH] (MVP §10 L643, L738: locked, non-dumpable memory, never in swap or dumps). How does it apply to that state? (Raised by lane nv-stx6 for the CP-011 software engine on 2 November 2026; the same holds for this crate's `aws-lc-rs` wrapper and for `nv-stx-kms-core`.) | (a) Accept, with process-wide protections in every process that holds key material: core dumps disabled at start (`PR_SET_DUMPABLE` = 0 and `RLIMIT_CORE` = 0); all memory locked (`mlockall(MCL_CURRENT \| MCL_FUTURE)`) where the memlock budget allows, the process otherwise refusing to obtain or hold keys (fail closed); each protection tested both ways, the protected case (a forced dump produces no core; a process that cannot lock refuses keys) paired with the legitimate case (the protected process still serves keys); library key objects dropped with their container, and whether `aws-lc-rs` zeroizes them on drop qualified in M0 on the pinned release, never assumed. (b) Route aws-lc allocations through the arena, only if AWS-LC/`aws-lc-rs` expose an allocator hook on the pinned release (qualify in M0). (c) The arena holds raw bytes only, and the library state's exposure is accepted as a documented residual risk | (a). **Security-relevant: it is confirmed explicitly in the WP-M0-23 batch, never by silent default.** Until then, code that builds library key state is tagged `// SEAM-15 OD-KEY-23`. The protections land with the first key-serving process and are tested both ways there | M0 |
+| OD-KEY-23 | **Security-relevant.** Key state that `aws-lc-rs` builds from bytes imported through `KeyImportSink` and keeps in aws-lc's own heap, outside the locked arena: AES-GCM key schedules in `UnboundKey`/`LessSafeKey`, HKDF pseudo-random keys, HMAC keys. INV-KEY-12 is [ARCH] (MVP §10 L643, L738: locked, non-dumpable memory, never in swap or dumps). How does it apply to that state? (Raised by lane nv-stx6 for the CP-011 software engine on 2 November 2026; the same holds for this crate's `aws-lc-rs` wrapper and for `nv-stx-kms-core`.) | (a) Accept, with process-wide protections in every process that holds key material: core dumps disabled at start (`PR_SET_DUMPABLE` = 0 and `RLIMIT_CORE` = 0); all memory locked (`mlockall(MCL_CURRENT \| MCL_FUTURE)`) where the memlock budget allows, the process otherwise refusing to obtain or hold keys (fail closed); each protection tested both ways, the protected case (a forced dump produces no core; a process that cannot lock refuses keys) paired with the legitimate case (the protected process still serves keys); library key objects dropped with their container, and whether `aws-lc-rs` zeroizes them on drop qualified in M0 on the pinned release, never assumed. (b) Route aws-lc allocations through the arena, only if AWS-LC/`aws-lc-rs` expose an allocator hook on the pinned release (qualify in M0). (c) The arena holds raw bytes only, and the library state's exposure is accepted as a documented residual risk | (a). **Security-relevant: it is confirmed explicitly in the WP-M0-23 batch, never by silent default.** Until then, code that builds library key state is tagged `// SEAM-15 OD-KEY-23`. The protections land with the first key-serving process and are tested both ways there. **Generic-host row (0.13, D35.2 addendum C2):** on `generic-host` the same default (a) covers the delivered `s3-credential-seal` ring members and the derived kSigning in nv-stx-storage and nv-stx-lb, applied process-wide through safe wrappers (`rustix` 1.1.5 `mlockall`, `set_dumpable_behavior`, `setrlimit`; no new `unsafe`, SEAM-01 §3.10). Host root is inside the trusted computing base there, so these narrow the window but never protect in-use keys from it (addendum T4); nothing claims otherwise | M0 |
+| OD-KEY-24 | (0.13, D35.2 addendum §5) On `generic-host` production, is the `svc` leaf private key a KMS client presents on `kms.client` TPM-resident (one TPM signature per mTLS handshake), or file-backed as on `bluefield`? SEAM-13 owns the `svc` leaf custody rule; this row records the KEY consequence and points there | (a) TPM-resident on generic production, file-backed in development; (b) file-backed everywhere, with the host hardening record; (c) TPM-resident only for `nv-stx-storage` | (a): KMS sessions are long-lived, so the handshake rate is low; the TPM signature latency is **qualify in M0** per platform (NitroTPM and a bare-metal TPM), and a slow TPM moves this to (b) with the reason recorded | M0 (with SEAM-13 OD-ID-27) |
 
 ## 13 Change protocol
 
@@ -1601,6 +1630,7 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | nv-stx-kms is a shared service on dedicated BF3/BF4 cards when selected features need it | MVP header L6; §1 L10 |
 | Client library stays in the other services | MVP §1 L10 |
 | Default custody: dedicated DPU software KMS, qualified PQC, no FIPS/HSM/enclave requirement | MVP §1 L26; §10 L663, L671 |
+| Generic production custody (`kms-custody-dedicated-host`) reported with `separation = host`, never as card separation (§3.19 rule 8, 0.13) | Operator ruling D35.2, 2 November 2026 (MVP §24 item 2); SEAM-22 §3.25.1; custody reported separately: MVP §15 L1075 |
 | Console loss: already-authorized work continues subject to key leases | MVP §3 L80 |
 | Storage ⇄ KMS only when a selected feature requires it; LB only configured ingress purposes | MVP §3 L135-L138 |
 | KMS role description | MVP §3 L165 |
@@ -1746,3 +1776,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.10 | 2 November 2026 | WP-M0-19 S2a (lane nv-stx for the freeze WP; owner consent nv-stx7, contract-only ODs cleared for drafting). **Closed in draft at their recommended defaults:** OD-KEY-01 (b), OD-KEY-04 (a) (empty in v1), OD-KEY-05 (a) (interim on evidence: no `nvkms/1` transport code exists yet), OD-KEY-06 (a) (interim on WP-M0-16 session evidence), OD-KEY-09 (b) (interim until a qualified fabric suite), OD-KEY-10 (b), OD-KEY-15 (a), OD-KEY-17 (a). Each row states the evidence it rests on. **Held:** OD-KEY-02 (needs the crypto review its default names), OD-KEY-12 (needs SEAM-04 `manifest-auth` text), OD-KEY-13 (rests on SEAM-13 OD-ID-17, operator), OD-KEY-14 (owner hold), OD-KEY-20 (needs the twelve `KEY_*` codes in SEAM-20 first). No wire field, registry entry, INV, CT or code changes; `SEAM_VERSION` (`nv-stx-kms-proto`, `nv-stx-kms-client`) is 0.10 |
 | 0.11 | 2 November 2026 | WP-M0-19 S2b (lane nv-stx drafting for owner nv-stx7, with SEAM-20 0.9). **Closed in draft:** OD-KEY-20 (a): the twelve † codes of §6 are classified in SEAM-20 0.9 §3.6 with this table's kind and retry unchanged; the † marks and the "not yet in SEAM-20's seed list" sentence are removed; registering the `KEY` fragment `schemas/errors/key.v1.toml` (ordinals, golden fixtures, generated code) is a named follow-up. OD-KEY-02 (a) `aes256-kwp-ctx-v1`, on nv-stx7's crypto review #315 (861f817) under its §5 conditions C1-C6, with its §6 items left for WP-M0-23's human review; §3.7.3 marks `0x0001` selected and `0x0002` a registered, decodable alternative that is not selected and never written by a v1 writer (owner review, nv-stx7) (the `WrapAlg` code in `nv-stx-kms-proto` is unchanged). No wire field, registry code value, INV, CT or code behaviour changes; `SEAM_VERSION` (`nv-stx-kms-proto`, `nv-stx-kms-client`) is 0.11 |
 | 0.12 | 2 November 2026 | D35.2 (lane nv-stx7, owner; reviewer nv-stx; with SEAM-13 0.11 and SEAM-22 0.11; renumbered from 0.11 after #332 (S2b) landed first; operator ruling of 2 November 2026 recorded in MVP §24 item 2). §3 `KeyTransportReport` rule 2 [PROPOSED]: SEAM-22's generic production custody `kms-custody-dedicated-host` is registered only by a follow-up that fixes a new `KeyTransportReport` version with `separation = host | dpu` and goldens; until then the constructor refuses it. `hybrid-kms@1` is unchanged on generic hosts. No byte, registry entry, INV, CT or code change beyond `SEAM_VERSION` 0.12 |
+| 0.13 | 2 November 2026 | D35.2 slice 1 (lane nv-stx7, owner; with SEAM-22 0.12, SEAM-13 0.12, SEAM-14 0.10 and SEAM-02 0.17, owner nv-stx). Closes the 0.11 follow-up of §3.19 rule 2: `KeyTransportReport v2` (struct `0x1502`, schema 2) adds field 16 `separation` (`Dpu` 1, `Host` 2) and rule 8 (`kms-custody-dedicated-host` is `Host`, `kms-custody-dedicated-dpu` is `Dpu`, the others either; a new report must state it), registering `kms-custody-dedicated-host` as a v2-only custody. v1 is read-only and version-preserving, so a stored `transport_digest` never changes. `ProviderCapabilities` gains `separation`. §12: OD-KEY-23 generic-host row (addendum C2), new OD-KEY-24 (TPM-resident `svc` leaf of a KMS client on generic production). §10: new CT-KEY-46. Code: `nv-stx-kms-proto` `lease_types.rs` (`Separation`, rule 8, v1/v2 codec), `SEAM_VERSION` 0.13 in `nv-stx-kms-proto` and `nv-stx-kms-client`; goldens `transport-report-v2.txt` from the independent `tools/fixture-ref/transport_report.py`, whose v1 unknown-version probe moved from 2 to 3 |

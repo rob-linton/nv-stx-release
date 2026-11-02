@@ -21,7 +21,7 @@ use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
     AuthClass, AuthorityStamp, KeySelector, KeyTransportReport, KeyTransportReportParts, KxClass,
-    TransportKind,
+    Separation, TransportKind,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
 use nv_stx_kms_proto::wrap_context::{WrapAlg, WrapContext, WrapContextFields};
@@ -117,6 +117,7 @@ fn transport(tls_version: u16, kx_group: u16, kx_class: KxClass) -> KeyTransport
         custody: profile("kms-custody-dedicated-dpu"),
         downstream_hops: Vec::new(),
         development_boundary: false,
+        separation: Some(Separation::Dpu),
     })
     .unwrap()
 }

@@ -7,7 +7,8 @@
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{
     AuthClass, AuthorityStamp, HopProtection, KeySelector, KeyTransportReport,
-    KeyTransportReportParts, KxClass, TransportKind, TransportMismatch, TransportReportError,
+    KeyTransportReportParts, KxClass, Separation, TransportKind, TransportMismatch,
+    TransportReportError,
 };
 use nv_stx_kms_proto::registry::{
     ProfileError, TLS_GROUP_X25519MLKEM768, TLS_SUITE_AES_256_GCM_SHA384, TLS_VERSION_1_3,
@@ -54,6 +55,7 @@ fn hybrid_dedicated() -> KeyTransportReportParts {
         custody: profile("kms-custody-dedicated-dpu", 1),
         downstream_hops: Vec::new(),
         development_boundary: false,
+        separation: Some(Separation::Dpu),
     }
 }
 

@@ -931,6 +931,8 @@ Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `n
 | OD-ID-25 | Sealing-key custody for scoped tokens no §3.19 ring reaches: console-scoped tokens (`authority_scope` 3) and node-scoped tokens on a node with no cluster ring yet (split from SEAM-02 OD-DM-08) | (a) issuer-local rings: nv-stx-console holds its console ring, nv-stx-agent a node ring in its role key store; §3.19 rotation; node ring replaced on every `development_epoch` change | M0 Gate B, with SEAM-17, SEAM-23, SEAM-02 | open |
 | OD-ID-26 | What evidence, if any, admits a `generic-host` node to production (no NVIDIA identity, no `EvidenceFormat`)? (D35.2) | Closed in draft (0.11; D35.2 decided 2 November 2026): (a)+(b) `Tpm20QuoteV1` (TPM 2.0, NitroTPM as the same format), EC2 IID as provenance only; qualify in M0 | D35.2 (operator) | closed in draft |
 | OD-ID-27 | Generic production `MK` custody and the TPM software stack | (a) TPM-resident non-exportable `MK` via a pure-Rust TPM command layer; no native TSS without a SEAM-01 change | M0 (with SEAM-01) | open |
+| OD-ID-28 | TPM-backed HPKE decap path for the generic-production ring-recipient key | (a) `nv-stx-identity::secrets` beside the rustls path; TPM does the ECDH only; qualified against rustls on the CFRG vector | M0 (with OD-ID-27) | open |
+| OD-ID-29 | Generic production measurement past boot (IMA) for the nv-stx binaries | (a) not in v1: PCRs cover boot, SEAM-19 signature verification covers the binaries | M1 | open |
 
 ### SEAM-14 AUZ: Authentication, principals and authorization
 
@@ -966,6 +968,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-26 | Whether bucket creation gives the creator a data binding | (c) with default (a) for ordinary namespaces and (b) for Windows-mode namespaces, where the … | M0 | open |
 | OD-AUZ-27 | `KmsAdminAssertion` and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a): this seam owns it; roles `system.kms-admin` and `node.kms-officer` (node authority, so officers act while TiKV or CP-023 are down); signed with the minter's `svc` leaf (SEAM-13 §3.19.1 `authz-assertion`); signer check ships only with CT-ID-52 | M0 with SEAM-22, SEAM-17, SEAM-13 | closed in draft |
 | OD-AUZ-28 | Guarding absence: binding a guard key with no record (SEAM-03 `GuardRead::Absent`) | (b): never bound absent; non-folder kinds exist by construction (mirrors at the current administrative generation, fenced two-step creation); a folder create or delete bumps the nearest explicit ancestor's guard or `BucketPolicy` | M0 with SEAM-03 | open |
+| OD-AUZ-29 | Ring availability: storage restart while the ring holder is unreachable | (a) no local persistence, with (c) verifier HA; (b) a TPM-sealed local ring cache is the fallback; operator decides | M1 (operator) | open |
 
 ### SEAM-15 KEY: KeyProvider and nv-stx-kms client
 
@@ -996,6 +999,7 @@ Source: [SEAM-15 §12](SEAM-15-key-provider.md#12-open-decisions). Skill: `nv-st
 | OD-KEY-21 | Where KMS administration (member/quorum/sealed state, unseal/recovery, `/v1/system/key-providers`, `N/keys`) is served: COV §2 L46 lists it as … | Closed (a), by SEAM-22 OD-KMS-01 and SEAM-17 OD-MGT-08 (a): `KmsAdmin` reaches nv-stx-kms only through the KMS card's `agent.mgmt` and the SCC; nothing on `kms.client` | Closed (owner SEAM-22 OD-KMS-01, with SEAM-17 OD-MGT-08) | closed in draft |
 | OD-KEY-22 | Exact `aws-lc-rs`/`rustls` releases, the hybrid group wire specification and the APIs used for group restriction, negotiated-group readout, KWP and … | Pin at M0 in the compatibility manifest after qualifying on the fsp01 BF3 (glibc 2.39 since D26, aarch64) and … | M0 | open |
 | OD-KEY-23 | **Security-relevant.** `aws-lc-rs` key state (AES-GCM schedules, HKDF pseudo-random keys, HMAC keys) held in aws-lc's heap, outside the locked arena, against INV-KEY-12 [ARCH] | (a) accept with process-wide protections: core dumps disabled; all memory locked where the memlock budget allows, failing closed otherwise; each tested both ways. Confirmed explicitly in WP-M0-23, never silently | M0 | open |
+| OD-KEY-24 | `svc` leaf of a KMS client TPM-resident on generic production, or file-backed | (a) TPM-resident on generic production, file-backed in development; TPM signature latency qualified in M0 | M0 (with SEAM-13 OD-ID-27) | open |
 
 ### SEAM-16 EXT: Extension host, hooks, providers and packages
 

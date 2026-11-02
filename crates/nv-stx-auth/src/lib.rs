@@ -14,4 +14,4 @@ pub mod s3cred;
 pub use error::AuthError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-14-authn-authz.md`).
-pub const SEAM_VERSION: &str = "0.9";
+pub const SEAM_VERSION: &str = "0.10";

@@ -146,8 +146,9 @@ fn ct_kms_06_lease_cbe_vectors_cover_both_halves() {
             .filter(|c| c.name.starts_with(prefix) && c.expect.is_ok() == ok)
             .count()
     };
-    assert_eq!(all.len(), 70);
-    assert_eq!(count("v-p-", true), 8);
+    // 71 and 9 since CT-KMS-46 (SEAM-22 0.12): `v-p-transport-v2-host` embeds a KeyTransportReport v2.
+    assert_eq!(all.len(), 71);
+    assert_eq!(count("v-p-", true), 9);
     assert_eq!(count("v-r-", true), 6);
     assert_eq!(count("x-p-", false), 39);
     assert_eq!(count("x-r-", false), 17);
