@@ -645,7 +645,7 @@ fn matched_protection_and_the_uncached_get_row() {
             "concurrency": 32, "tier": 1, "file": "nvstx--put-64m-c32.jsonl", "rerun_file": null,
             "protection": "matched"}),
         );
-        s["uncached_get"] = json!({"nvstx": 3.9, "minio": 3.8});
+        s["uncached_get"] = json!({"nvstx": "unc-nvstx.jsonl", "minio": "unc-minio.jsonl"});
     };
     let ob = outbox(
         "matched",
@@ -653,6 +653,8 @@ fn matched_protection_and_the_uncached_get_row() {
         matched,
         &[],
     );
+    write_pass(&ob, "unc-nvstx.jsonl", 3.9, json!({}), false);
+    write_pass(&ob, "unc-minio.jsonl", 3.8, json!({}), false);
     let (_, a, md) = analyse(&ob);
     assert_eq!(
         a["results"][0]["ex_d0_16_minio_condition"], "met",
@@ -765,6 +767,16 @@ fn the_bar_is_min_of_line_rate_and_media() {
     done(ob);
 }
 
+/// One arm's uncached pass as s3-load writes it: one window line and the verification summary.
+fn write_pass(ob: &Path, name: &str, gbs: f64, refused: Value, product_failure: bool) {
+    let text = format!(
+        "{}\n{}\n",
+        json!({"kind": "s3load.window", "index": 0, "gb_per_s": gbs}),
+        json!({"kind": "s3load.summary", "refused": refused, "product_failure": product_failure})
+    );
+    std::fs::write(ob.join("t1-37-x86_64").join(name), text).unwrap();
+}
+
 /// A3.4 (XO confirmation): the uncached GET reaches the disks, so its bar is min(L, the read ceiling); one pass, no CI,
 /// so it is never "meets". Read ceiling 3.0 < L: 2.9 GB/s is 97 % of the media bar (not demonstrated), 2.0 GB/s is
 /// 67 % (defect candidate). Read ceiling 9.2 > L: the bar is L. No read ceiling: NoData.
@@ -776,10 +788,12 @@ fn the_uncached_get_bar_is_min_of_line_rate_and_the_read_ceiling() {
             &base(flat(4.5, 0.01), flat(4.3, 0.01)),
             |s| {
                 s["stage_a"]["read_gb_per_s"] = read;
-                s["uncached_get"] = json!({"nvstx": nv, "minio": 2.8});
+                s["uncached_get"] = json!({"nvstx": "unc-nvstx.jsonl", "minio": "unc-minio.jsonl"});
             },
             &[],
         );
+        write_pass(&ob, "unc-nvstx.jsonl", nv, json!({}), false);
+        write_pass(&ob, "unc-minio.jsonl", 2.8, json!({}), false);
         let (_, a, _) = analyse(&ob);
         let asm = a["results"][0]["uncached_get_assessment"].clone();
         done(ob);
@@ -797,4 +811,46 @@ fn the_uncached_get_bar_is_min_of_line_rate_and_the_read_ceiling() {
     assert_eq!(nic["bar_basis"], "L");
     let none = run("unc-none", Value::Null, 4.5);
     assert!(none["status"].as_str().unwrap().starts_with("NoData"));
+}
+
+/// A3.11 on the uncached pass (nv-stx6's review of #391, HIGH). DENY: a digest mismatch in either arm's one pass is a
+/// defect even at a high rate; a product failure too; a missing verification summary is NoData. PRESERVE: a clean
+/// pass at the same rate keeps its bar status.
+#[test]
+fn the_uncached_pass_is_verified_like_any_other() {
+    let run = |name: &str, refused: Value, pf: bool, minio_summary: bool| {
+        let ob = outbox(
+            name,
+            &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+            |s| s["uncached_get"] = json!({"nvstx": "unc-nvstx.jsonl", "minio": "unc-minio.jsonl"}),
+            &[],
+        );
+        write_pass(&ob, "unc-nvstx.jsonl", 4.5, refused, pf);
+        if minio_summary {
+            write_pass(&ob, "unc-minio.jsonl", 4.3, json!({}), false);
+        } else {
+            let w = json!({"kind": "s3load.window", "index": 0, "gb_per_s": 4.3});
+            std::fs::write(ob.join("t1-37-x86_64/unc-minio.jsonl"), format!("{w}\n")).unwrap();
+        }
+        let (_, a, _) = analyse(&ob);
+        let st = a["results"][0]["uncached_get_assessment"]["status"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        done(ob);
+        st
+    };
+    assert!(
+        run("unc-digest", json!({"digest-mismatch": 1}), false, true)
+            .starts_with("defect (product failure")
+    );
+    assert!(run("unc-pf", json!({}), true, true).starts_with("defect (product failure"));
+    assert!(
+        run("unc-nosum", json!({}), false, false)
+            .starts_with("NoData: no s3-load verification summary")
+    );
+    assert_eq!(
+        run("unc-clean", json!({}), false, true),
+        "not demonstrated (single pass, no CI)"
+    );
 }
