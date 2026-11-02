@@ -131,6 +131,11 @@ fn check_aad(aad: &[u8]) -> Result<(), EngineError> {
 }
 
 /// The software AES-256-GCM engine (aws-lc-rs).
+///
+/// It holds no state and no per-object registration: a caller selects it once per plan and calls it per record or per
+/// batch (SEAM-16 INV-EXT-41). The in-place calls ([`SoftwareEngine::seal_in_place`], [`SoftwareEngine::open_in_place`])
+/// work in the caller's buffer and make no copy. The only per-record setup is the key schedule of the record's own DEK
+/// (SEAM-15 INV-KEY-13), which the provider-cost benchmark reports as its own row.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareEngine;
 
