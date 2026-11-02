@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{IoSlice, Read, Write};
 
 use super::channel::{ChannelError, Received, StreamBinding, WindowCrc};
-use crate::window::{
-    ABORT, END_OF_STREAM, HAS_CRC, HEADER_LEN, LOAN, MAX_WINDOW, WindowHeader,
-};
+use crate::window::{ABORT, END_OF_STREAM, HAS_CRC, HEADER_LEN, LOAN, MAX_WINDOW, WindowHeader};
 
 /// The most frames one [`MuxWriter::send_batch`] takes.
 pub const MAX_BATCH: usize = 64;
@@ -183,7 +181,10 @@ impl<'c, W: Write> MuxWriter<'c, W> {
             }
             .encode();
             // SEAM-09 INV-TR-15: window_seq and logical_offset advance per stream, exactly once per window.
-            s.seq = s.seq.checked_add(1).ok_or(refuse(ChannelError::Terminated))?;
+            s.seq = s
+                .seq
+                .checked_add(1)
+                .ok_or(refuse(ChannelError::Terminated))?;
             s.offset = s
                 .offset
                 .checked_add(u64::from(len))
@@ -249,7 +250,10 @@ pub enum Delivery {
     Window { stream_id: u64, received: Received },
     /// `stream_id`'s window was refused and drained; the stream is aborted (SEAM-08 `Cancel` with a TR reason is the
     /// caller's to send). The buffer's contents are not data.
-    StreamAborted { stream_id: u64, reason: ChannelError },
+    StreamAborted {
+        stream_id: u64,
+        reason: ChannelError,
+    },
 }
 
 /// The receiving end of one channel: windows of many streams, one at a time into the caller's buffer.
@@ -488,7 +492,11 @@ mod tests {
         m.into_inner()
     }
 
-    fn demux<'c>(bytes: &[u8], streams: &[u64], crc: Option<&'c dyn WindowCrc>) -> Demux<'c, Cursor<Vec<u8>>> {
+    fn demux<'c>(
+        bytes: &[u8],
+        streams: &[u64],
+        crc: Option<&'c dyn WindowCrc>,
+    ) -> Demux<'c, Cursor<Vec<u8>>> {
         let mut d = Demux::new(Cursor::new(bytes.to_vec()), W, crc).unwrap();
         for s in streams {
             d.open(b(*s)).unwrap();
@@ -509,7 +517,9 @@ mod tests {
                     };
                     out.push((del, bytes));
                 }
-                Err(MuxError::Channel(ChannelError::Io(std::io::ErrorKind::UnexpectedEof))) => return out,
+                Err(MuxError::Channel(ChannelError::Io(std::io::ErrorKind::UnexpectedEof))) => {
+                    return out;
+                }
                 Err(e) => panic!("{e:?}"),
             }
         }
@@ -583,7 +593,12 @@ mod tests {
     }
 
     /// Re-encodes the header of frame `n` (each frame is a header plus `len` payload bytes) after `edit`.
-    fn edit_header(bytes: &mut [u8], frame_starts: &[usize], n: usize, edit: impl FnOnce(&mut WindowHeader)) {
+    fn edit_header(
+        bytes: &mut [u8],
+        frame_starts: &[usize],
+        n: usize,
+        edit: impl FnOnce(&mut WindowHeader),
+    ) {
         let at = frame_starts[n];
         let mut h = WindowHeader::decode(&bytes[at..at + HEADER_LEN], MAX_WINDOW).unwrap();
         edit(&mut h);
@@ -594,7 +609,12 @@ mod tests {
     fn two_streams(crc: Option<&dyn WindowCrc>) -> (Vec<u8>, Vec<usize>) {
         let bytes = channel(
             &[1, 2],
-            &[&[f(1, b"aaaa", false), f(2, b"bbbb", false), f(1, b"AAAA", true), f(2, b"BBBB", true)]],
+            &[&[
+                f(1, b"aaaa", false),
+                f(2, b"bbbb", false),
+                f(1, b"AAAA", true),
+                f(2, b"BBBB", true),
+            ]],
             crc,
         );
         let starts = (0..4).map(|i| i * (HEADER_LEN + 4)).collect();
@@ -605,10 +625,28 @@ mod tests {
     fn a_bad_window_aborts_only_its_stream_and_the_other_continues() {
         type Edit = fn(&mut WindowHeader);
         let cases: [(Edit, ChannelError); 7] = [
-            (|h| h.window_seq = 5, ChannelError::Sequence { expected: 0, got: 5 }),
-            (|h| h.logical_offset = 9, ChannelError::Offset { expected: 0, got: 9 }),
-            (|h| h.class = 0x0402, ChannelError::WrongClass { got: 0x0402 }),
-            (|h| h.execution_gen = 4, ChannelError::WrongGeneration { got: 4 }),
+            (
+                |h| h.window_seq = 5,
+                ChannelError::Sequence {
+                    expected: 0,
+                    got: 5,
+                },
+            ),
+            (
+                |h| h.logical_offset = 9,
+                ChannelError::Offset {
+                    expected: 0,
+                    got: 9,
+                },
+            ),
+            (
+                |h| h.class = 0x0402,
+                ChannelError::WrongClass { got: 0x0402 },
+            ),
+            (
+                |h| h.execution_gen = 4,
+                ChannelError::WrongGeneration { got: 4 },
+            ),
             (|h| h.flags |= ABORT, ChannelError::Aborted),
             (|h| h.flags |= LOAN, ChannelError::LoanRefused),
             (|h| h.crc32c ^= 1, ChannelError::CrcMismatch),
@@ -624,10 +662,16 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    Delivery::StreamAborted { stream_id: 1, reason },
+                    Delivery::StreamAborted {
+                        stream_id: 1,
+                        reason
+                    },
                     window(2, 0, 0, 4, false),
                     // stream 1 stays aborted; stream 2 still continues
-                    Delivery::StreamAborted { stream_id: 1, reason: ChannelError::Terminated },
+                    Delivery::StreamAborted {
+                        stream_id: 1,
+                        reason: ChannelError::Terminated
+                    },
                     window(2, 1, 4, 4, true),
                 ],
                 "{what}"
@@ -635,9 +679,11 @@ mod tests {
         }
         // The paired positive: the unedited channel delivers every window.
         let (bytes, _) = two_streams(Some(&Crc));
-        assert!(drain(&mut demux(&bytes, &[1, 2], Some(&Crc)))
-            .iter()
-            .all(|(d, _)| matches!(d, Delivery::Window { .. })));
+        assert!(
+            drain(&mut demux(&bytes, &[1, 2], Some(&Crc)))
+                .iter()
+                .all(|(d, _)| matches!(d, Delivery::Window { .. }))
+        );
     }
 
     #[test]
@@ -648,9 +694,15 @@ mod tests {
         assert_eq!(
             got.iter().map(|(d, _)| d).collect::<Vec<_>>(),
             vec![
-                &Delivery::StreamAborted { stream_id: 1, reason: ChannelError::WrongStream { got: 1 } },
+                &Delivery::StreamAborted {
+                    stream_id: 1,
+                    reason: ChannelError::WrongStream { got: 1 }
+                },
                 &window(2, 0, 0, 4, false),
-                &Delivery::StreamAborted { stream_id: 1, reason: ChannelError::WrongStream { got: 1 } },
+                &Delivery::StreamAborted {
+                    stream_id: 1,
+                    reason: ChannelError::WrongStream { got: 1 }
+                },
                 &window(2, 1, 4, 4, true),
             ]
         );
@@ -662,13 +714,18 @@ mod tests {
         let got = drain(&mut demux(&bytes, &[1, 2], None));
         assert_eq!(
             got[0].0,
-            Delivery::StreamAborted { stream_id: 1, reason: ChannelError::CrcUnverifiable }
+            Delivery::StreamAborted {
+                stream_id: 1,
+                reason: ChannelError::CrcUnverifiable
+            }
         );
         // Without HAS_CRC no checker is needed (the paired positive).
         let (plain, _) = two_streams(None);
-        assert!(drain(&mut demux(&plain, &[1, 2], None))
-            .iter()
-            .all(|(d, _)| matches!(d, Delivery::Window { .. })));
+        assert!(
+            drain(&mut demux(&plain, &[1, 2], None))
+                .iter()
+                .all(|(d, _)| matches!(d, Delivery::Window { .. }))
+        );
     }
 
     #[test]
@@ -684,7 +741,13 @@ mod tests {
         more.extend_from_slice(b"xyz");
         let got = drain(&mut demux(&more, &[1], None));
         assert_eq!(got[0].0, window(1, 0, 0, 3, true));
-        assert_eq!(got[1].0, Delivery::StreamAborted { stream_id: 1, reason: ChannelError::Ended });
+        assert_eq!(
+            got[1].0,
+            Delivery::StreamAborted {
+                stream_id: 1,
+                reason: ChannelError::Ended
+            }
+        );
         assert_eq!(drain(&mut d).len(), 1);
     }
 
@@ -694,8 +757,14 @@ mod tests {
         bytes[starts[1]..starts[1] + 4].copy_from_slice(&BAD_MAGIC);
         let mut d = demux(&bytes, &[1, 2], None);
         let mut buf = vec![0u8; W as usize];
-        assert!(matches!(d.recv(&mut buf), Ok(Delivery::Window { stream_id: 1, .. })));
-        assert!(matches!(d.recv(&mut buf), Err(MuxError::Channel(ChannelError::Header(_)))));
+        assert!(matches!(
+            d.recv(&mut buf),
+            Ok(Delivery::Window { stream_id: 1, .. })
+        ));
+        assert!(matches!(
+            d.recv(&mut buf),
+            Err(MuxError::Channel(ChannelError::Header(_)))
+        ));
         assert!(d.is_terminated());
         assert_eq!(d.recv(&mut buf), Err(MuxError::Terminated));
         // The paired positive: the same bytes with a good header deliver all four windows.
@@ -713,7 +782,10 @@ mod tests {
         let got = drain(&mut d);
         assert_eq!(
             got[0].0,
-            Delivery::StreamAborted { stream_id: 1, reason: ChannelError::PayloadTooLarge { len: 4, window: 2 } }
+            Delivery::StreamAborted {
+                stream_id: 1,
+                reason: ChannelError::PayloadTooLarge { len: 4, window: 2 }
+            }
         );
         assert_eq!(got[1].0, window(2, 0, 0, 4, false));
         // A payload_len above the channel bound does not decode: the channel ends.
@@ -721,22 +793,40 @@ mod tests {
         let mut small = Demux::new(Cursor::new(bytes), 2, None).unwrap();
         small.open(StreamBinding { window: 2, ..b(1) }).unwrap();
         let mut buf = vec![0u8; 2];
-        assert!(matches!(small.recv(&mut buf), Err(MuxError::Channel(ChannelError::Header(_)))));
+        assert!(matches!(
+            small.recv(&mut buf),
+            Err(MuxError::Channel(ChannelError::Header(_)))
+        ));
         // A short buffer is refused before anything is read; a full one then gets the window.
         let (bytes, _) = two_streams(None);
         let mut d = demux(&bytes, &[1, 2], None);
         let mut short = vec![0u8; W as usize - 1];
-        assert_eq!(d.recv(&mut short), Err(MuxError::BufferTooSmall { need: W, have: W as usize - 1 }));
+        assert_eq!(
+            d.recv(&mut short),
+            Err(MuxError::BufferTooSmall {
+                need: W,
+                have: W as usize - 1
+            })
+        );
         let mut buf = vec![0u8; W as usize];
         assert_eq!(d.recv(&mut buf), Ok(window(1, 0, 0, 4, false)));
         // open: a stream window above the channel bound is refused, one at the bound opens; the bound itself is checked.
         let mut d = Demux::new(Cursor::new(vec![]), W, None).unwrap();
         assert_eq!(
-            d.open(StreamBinding { window: W + 1, ..b(1) }),
-            Err(MuxError::WindowAboveChannel { window: W + 1, channel: W })
+            d.open(StreamBinding {
+                window: W + 1,
+                ..b(1)
+            }),
+            Err(MuxError::WindowAboveChannel {
+                window: W + 1,
+                channel: W
+            })
         );
         assert_eq!(d.open(b(1)), Ok(()));
-        assert_eq!(d.open(b(1)), Err(MuxError::DuplicateStream { stream_id: 1 }));
+        assert_eq!(
+            d.open(b(1)),
+            Err(MuxError::DuplicateStream { stream_id: 1 })
+        );
         assert!(Demux::new(Cursor::new(vec![]), 0, None).is_err());
         assert!(Demux::new(Cursor::new(vec![]), MAX_WINDOW + 1, None).is_err());
         assert!(Demux::new(Cursor::new(vec![]), MAX_WINDOW, None).is_ok());
@@ -775,7 +865,12 @@ mod tests {
     }
 
     fn trickle(max: usize) -> Trickle {
-        Trickle { out: vec![], calls: 0, max, fail_after: None }
+        Trickle {
+            out: vec![],
+            calls: 0,
+            max,
+            fail_after: None,
+        }
     }
 
     #[test]
@@ -812,7 +907,10 @@ mod tests {
         m.open(b(1)).unwrap();
         assert_eq!(
             m.send_batch(&over),
-            Err(MuxError::BatchTooLarge { frames: MAX_BATCH + 1, max: MAX_BATCH })
+            Err(MuxError::BatchTooLarge {
+                frames: MAX_BATCH + 1,
+                max: MAX_BATCH
+            })
         );
         assert_eq!(m.into_inner().calls, 0);
     }
@@ -822,46 +920,87 @@ mod tests {
         let big = vec![0u8; W as usize + 1];
         for (bad, error) in [
             (f(7, b"x", false), ChannelError::WrongStream { got: 7 }),
-            (f(2, &big, false), ChannelError::PayloadTooLarge { len: W as usize + 1, window: W }),
+            (
+                f(2, &big, false),
+                ChannelError::PayloadTooLarge {
+                    len: W as usize + 1,
+                    window: W,
+                },
+            ),
         ] {
             let mut m = MuxWriter::new(trickle(usize::MAX), None);
             m.open(b(1)).unwrap();
             m.open(b(2)).unwrap();
             let batch = [f(1, b"ok", false), bad, f(2, b"ok", false)];
-            assert_eq!(m.send_batch(&batch), Err(MuxError::Refused { stream_id: bad.stream_id, error }));
+            assert_eq!(
+                m.send_batch(&batch),
+                Err(MuxError::Refused {
+                    stream_id: bad.stream_id,
+                    error
+                })
+            );
             // Nothing was written, and the streams' state did not move: the good frames alone go out as seq 0.
-            m.send_batch(&[f(1, b"ok", false), f(2, b"ok", false)]).unwrap();
+            m.send_batch(&[f(1, b"ok", false), f(2, b"ok", false)])
+                .unwrap();
             let t = m.into_inner();
             assert_eq!(t.calls, 1);
-            assert_eq!(t.out, channel(&[1, 2], &[&[f(1, b"ok", false), f(2, b"ok", false)]], None));
+            assert_eq!(
+                t.out,
+                channel(&[1, 2], &[&[f(1, b"ok", false), f(2, b"ok", false)]], None)
+            );
         }
         // A stream that ended (here within the same batch) refuses later frames.
         let mut m = MuxWriter::new(trickle(usize::MAX), None);
         m.open(b(1)).unwrap();
         assert_eq!(
             m.send_batch(&[f(1, b"end", true), f(1, b"more", false)]),
-            Err(MuxError::Refused { stream_id: 1, error: ChannelError::Ended })
+            Err(MuxError::Refused {
+                stream_id: 1,
+                error: ChannelError::Ended
+            })
         );
         m.send_batch(&[f(1, b"end", true)]).unwrap();
         assert_eq!(
             m.send_batch(&[f(1, b"more", false)]),
-            Err(MuxError::Refused { stream_id: 1, error: ChannelError::Ended })
+            Err(MuxError::Refused {
+                stream_id: 1,
+                error: ChannelError::Ended
+            })
         );
-        assert_eq!(m.open(b(1)), Err(MuxError::DuplicateStream { stream_id: 1 }));
+        assert_eq!(
+            m.open(b(1)),
+            Err(MuxError::DuplicateStream { stream_id: 1 })
+        );
     }
 
     #[test]
     fn a_write_error_terminates_the_channel() {
-        let mut m = MuxWriter::new(Trickle { out: vec![], calls: 0, max: 10, fail_after: Some(20) }, None);
+        let mut m = MuxWriter::new(
+            Trickle {
+                out: vec![],
+                calls: 0,
+                max: 10,
+                fail_after: Some(20),
+            },
+            None,
+        );
         m.open(b(1)).unwrap();
         assert!(matches!(
             m.send_batch(&[f(1, &[0u8; 100], false)]),
-            Err(MuxError::Channel(ChannelError::Io(std::io::ErrorKind::BrokenPipe)))
+            Err(MuxError::Channel(ChannelError::Io(
+                std::io::ErrorKind::BrokenPipe
+            )))
         ));
         assert!(m.is_terminated());
-        assert_eq!(m.send_batch(&[f(1, b"x", false)]), Err(MuxError::Terminated));
+        assert_eq!(
+            m.send_batch(&[f(1, b"x", false)]),
+            Err(MuxError::Terminated)
+        );
         assert_eq!(m.open(b(2)), Err(MuxError::Terminated));
         // A fresh channel works (the paired positive).
-        assert_eq!(channel(&[1], &[&[f(1, &[0u8; 100], false)]], None).len(), HEADER_LEN + 100);
+        assert_eq!(
+            channel(&[1], &[&[f(1, &[0u8; 100], false)]], None).len(),
+            HEADER_LEN + 100
+        );
     }
 }
