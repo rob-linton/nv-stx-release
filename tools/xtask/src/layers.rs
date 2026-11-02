@@ -1296,7 +1296,7 @@ mod tests {
         cp019
             .deps
             .extend(test_pkg(CP019, json!({}), &["nv-stx-metadata"]).deps);
-        // CP-019 owns a sealed feature too since 0.41 (LbAdapterFixture); the owner declares it, as the real one does
+        // CP-019 owns a sealed feature too since 0.42 (LbAdapterFixture); the owner declares it, as the real one does
         cp019.features.insert("test-doubles".into(), vec![]);
         let ok = ws(vec![owner(), cp019]);
         let f = check_dev_only_features(&ok, &l);
@@ -1436,7 +1436,7 @@ mod tests {
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
     }
 
-    /// CT-WS-23 (SEAM-01 0.41, D36 D12 part 2b): `nv-stx-cp-019-tikv-metadata/test-doubles` (`LbAdapterFixture::for_test`,
+    /// CT-WS-23 (SEAM-01 0.42, D36 D12 part 2b): `nv-stx-cp-019-tikv-metadata/test-doubles` (`LbAdapterFixture::for_test`,
     /// SEAM-03 OD-MD-29) is sealed to nv-stx-storage's `[dev-dependencies]` only, and its constructor stays in CP-019
     /// and storage's test code.
     #[test]
