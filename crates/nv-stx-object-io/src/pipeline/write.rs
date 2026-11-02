@@ -58,6 +58,9 @@ pub struct WriteMeters {
 }
 
 /// A running write path: send objects on `input`, read outcomes from `acks`.
+///
+/// Read `acks` concurrently with sending on `input` (a separate task). Every channel is bounded, so a caller that
+/// sends everything before reading stalls once the path holds its capacity: that is the backpressure, not a leak.
 #[derive(Debug)]
 pub struct WritePath<I, K, A, E> {
     pub input: mpsc::Sender<I>,

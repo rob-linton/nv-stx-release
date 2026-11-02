@@ -41,6 +41,9 @@ pub struct BatchLimits {
 
 /// Start the durability stage. Returns when the input has closed and the last batch has been flushed and handed on,
 /// or when the downstream has closed (the records not yet handed on are then never acknowledged).
+///
+/// The linger timer needs a Tokio runtime with the time driver enabled (`enable_time` or `enable_all`, as the
+/// service runtimes are built); on a runtime without it Tokio panics at the first linger wait.
 pub fn spawn_batch_stage<I, E, F, Fut>(
     meter: Arc<StageMeter>,
     mut rx: mpsc::Receiver<I>,
