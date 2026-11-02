@@ -37,6 +37,51 @@ fn code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
     e.code()
 }
 
+/// T1b: record alignment. Up to the 4096-byte header block, every record offset is a multiple of the alignment and
+/// reads back (PRESERVE, at 512). Above it, SEAM-04 §3.7 and §3.8 disagree on where the first record starts, so the
+/// lane refuses the segment before writing anything (DENY, at 65536).
+#[test]
+fn t1b_alignment_up_to_the_header_block_only() {
+    let pool = Pool::new(&OWNER);
+    let mut h = segment_header(&OWNER, test_id(0x5A, 1), 1 << 30);
+    h.record_alignment = 65536;
+    h.check_block_size = 65536;
+    let e = Lane::create(pool.fd(), h).err().unwrap();
+    assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
+    assert!(
+        !pool
+            .file(&format!("{}/s", allocation_dir(&OWNER.allocation_id)))
+            .exists()
+    );
+
+    let seg = test_id(0x5A, 2);
+    let mut h = segment_header(&OWNER, seg, 1 << 30);
+    h.record_alignment = 512;
+    let mut lane = Lane::create(pool.fd(), h).unwrap();
+    let p = pattern(5, 9000);
+    let mut b = [RecordWrite {
+        header: record_header(&OWNER, test_id(0xA5, 0), p.len() as u64),
+        payload: &p,
+    }];
+    let mut out = Vec::new();
+    lane.append(&mut b, &RawCodes, &mut out).unwrap();
+    assert_eq!(out[0].locator.offset % 512, 0);
+    assert_eq!(u64::from(out[0].locator.span_len) % 512, 0);
+    let reader = SegmentReader::open(pool.fd(), &seg, &OWNER).unwrap();
+    let mut back = vec![0u8; p.len()];
+    reader
+        .read_range(
+            &out[0].locator,
+            &out[0].record_id,
+            0,
+            &mut back,
+            &RawCodes,
+            &mut ReadScratch::default(),
+        )
+        .unwrap();
+    assert_eq!(back, p);
+}
+
 /// Writes one batch of SIZES and returns (lane, payloads, receipts).
 fn write_sizes(pool: &Pool, seg: [u8; 16]) -> (Lane, Vec<Vec<u8>>, Vec<LaneReceipt>) {
     let mut lane = Lane::create(pool.fd(), segment_header(&OWNER, seg, 1 << 30)).unwrap();

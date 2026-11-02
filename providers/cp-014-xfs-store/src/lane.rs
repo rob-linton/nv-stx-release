@@ -248,9 +248,20 @@ impl Lane {
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` if the allocation directory is missing or any path component is a symlink or crosses a
-    /// mount; `PF_FORMAT_UNSUPPORTED` for a header that breaks a §3.7 rule; `PF_IO` for a filesystem failure.
+    /// mount; `PF_FORMAT_UNSUPPORTED` for a header that breaks a §3.7 rule or a `record_alignment` above the 4096-byte
+    /// header block; `PF_IO` for a filesystem failure.
     pub fn create(pool_root: BorrowedFd<'_>, header: SegmentHeaderV1) -> Result<Self, NvStxError> {
         let image = encode_segment_header(&header)?;
+        // §3.8 "every record starts at a multiple of record_alignment" and §3.7 (the first record follows the
+        // 4096-byte header block, `verify_seal` walks from FIRST_RECORD_OFFSET) agree only for alignments up to 4096.
+        // The v1 default is 4096 (SEAM-04 OD-PF-03); a larger alignment is refused until SEAM-04 says where its first
+        // record starts, never written at an offset a reader would reject
+        if u64::from(header.record_alignment) > FIRST_RECORD_OFFSET {
+            return Err(FormatError::Unsupported(
+                "record_alignment above the segment header block (SEAM-04 §3.7/§3.8 open for > 4096)",
+            )
+            .into());
+        }
         let alloc = open_dir(pool_root, &allocation_dir(&header.allocation_id))?;
         let (s, s_created) = ensure_dir(&alloc, "s")?;
         let [ss_byte, ..] = header.segment_id;
@@ -316,6 +327,9 @@ impl Lane {
         out.clear();
         if self.poisoned {
             return Err(NvStxError::builder(pf::PF_FLUSH_FAILED).build());
+        }
+        if batch.is_empty() {
+            return Ok(());
         }
         self.prepare(batch, reg)?;
         // I/O: from here a failure poisons the lane (§3.15 step 8)
