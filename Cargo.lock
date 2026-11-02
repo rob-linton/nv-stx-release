@@ -1909,6 +1909,7 @@ dependencies = [
  "crc32c",
  "md-5",
  "nv-stx-dcbor",
+ "nv-stx-errors",
  "nv-stx-types",
  "rcgen",
  "rustls",

@@ -17,6 +17,8 @@ pub mod evidence;
 pub mod keystore;
 pub mod node;
 pub mod policy;
+#[cfg(test)]
+mod registry_check;
 pub mod tls;
 #[cfg(feature = "verify-tpm")]
 pub mod tpm2;

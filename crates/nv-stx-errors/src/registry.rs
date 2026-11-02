@@ -195,11 +195,36 @@ mod tests {
         assert!(e.static_error().is_some());
     }
 
-    /// MD, PF, DEP, EXT and S3: the generated constants, kinds, default retry classes and default effects equal the
-    /// values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3}/codes.v1.json (from the SEAM-20 §3.6 tables;
-    /// for S3 from the SEAM-07 §3.23 kinds and each kind's default), and every registered code of the domain is in the
-    /// fixture (CT-ERR-02). The name predates DEP, EXT and S3 and is kept because committed verification manifests
-    /// cite it.
+    /// SEAM-20 0.12, the ID fragment: the codes a DEV-0 runner names as expected guards resolve to Active entries with
+    /// their SEAM-13 §6.1 kind (PRESERVE), while a code SEAM-13 retired before first use and an invented name resolve
+    /// to nothing (DENY), so a negative assertion can never name an unregistered ID code.
+    #[test]
+    fn ct_err_02_id_codes_resolve() {
+        for (name, kind) in [
+            ("ID_TIME_UNTRUSTED", "freshness_unavailable"),
+            ("ID_CERT_EXPIRED", "unauthenticated"),
+            ("ID_ADMISSION_MISSING", "permission_denied"),
+            ("ID_EVIDENCE_REPLAY", "payload_invalid"),
+        ] {
+            let e = lookup_name(name).unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(e.status(), CodeStatus::Active, "{name}");
+            assert_eq!(e.kind().public_code(), kind, "{name}");
+            assert_eq!(e.code().domain(), 0x0D, "{name}");
+        }
+        for name in [
+            "ID_ENDPOINT_AUTHORITY_MISMATCH",
+            "ID_ENDPOINT_UNKNOWN",
+            "ID_NOT_A_CODE",
+        ] {
+            assert!(lookup_name(name).is_none(), "{name} must not resolve");
+        }
+    }
+
+    /// MD, PF, DEP, EXT, S3 and ID: the generated constants, kinds, default retry classes and default effects equal
+    /// the values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3,id}/codes.v1.json (from the SEAM-20 §3.6
+    /// tables; for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1 table), and
+    /// every registered code of the domain is in the fixture (CT-ERR-02). The name predates DEP, EXT, S3 and ID and is
+    /// kept because committed verification manifests cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
         for (fixture, prefix, domain, count) in [
@@ -232,6 +257,12 @@ mod tests {
                 "S3_",
                 0x07,
                 34,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),
+                "ID_",
+                0x0D,
+                29,
             ),
         ] {
             let mut seen = 0;

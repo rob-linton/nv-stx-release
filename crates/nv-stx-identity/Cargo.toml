@@ -26,6 +26,8 @@ rustls-webpki = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# src/registry_check.rs only (SEAM-20 0.12): every IdCode is a registered, Active ID code; a test-only L2 -> L0 edge
+nv-stx-errors = { workspace = true }
 rcgen = { workspace = true }
 # examples/crypto-bench.rs only (WP-M0-10 task 4): Argon2id (OD-AUZ-03), MD5 (OD-S3-20) and two CRC32C candidates
 # (OD-PF-02 / OD-TR-03), which aws-lc-rs 1.18.2 lacks; no normal dependency of this crate changes

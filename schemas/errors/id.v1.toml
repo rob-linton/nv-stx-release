@@ -1,0 +1,397 @@
+x-nv-stx-seam = "SEAM-13"
+x-nv-stx-seam-version = "0.17"
+
+# SEAM-13 service-identity codes, domain 0x0D (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); registered by SEAM-20
+# 0.12; `since` is the SEAM-13 version whose §6.1 table classifies them, 0.16).
+# Meanings, kinds and retry classes: the SEAM-13 §6.1 table, which gives a §3.3 kind and a RetryClass name for every
+# live row (its parenthetical retry notes are guidance, not classes). It agrees with each SEAM-20 §3.6 ID seed row
+# (ID_ADMISSION_EXPIRED/-REVOKED fenced/no, ID_EVIDENCE_STALE freshness_unavailable/backoff, ID_SELF_APPROVAL_FORBIDDEN
+# permission_denied/no, ID_VERIFIER_UNAVAILABLE dependency_unavailable/backoff), so those seeds are superseded.
+# Ordinals follow the §6.1 table order; a combined row (`A` / `B`) is split in its written order. Effect `none` for
+# every code: every §6.1 refusal happens before a grant, key, certificate or decision is issued. The two codes §6.1
+# retires before first use, ID_ENDPOINT_AUTHORITY_MISMATCH (now SEAM-12 NET_MISDIRECTED) and ID_ENDPOINT_UNKNOWN (now
+# SEAM-12 NET_TLS_SNI_UNKNOWN), are never registered. Messages never name a node, key, certificate, tenant or member
+# (SEAM-13 INV-ID-35; SEAM-20 §3.9); handshake failures expose no detail beyond the TLS alert (SEAM-13 §6.1).
+# Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`)
+# validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/id.rs; never edit the generated file
+# by hand.
+
+domain = 0x0D
+prefix = "ID"
+
+[[code]]
+name           = "ID_CERT_CHAIN_INVALID"
+ordinal        = 1
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.cert_chain_invalid"
+message        = "The certificate chain does not reach an allowed authority."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (chain does not reach an allowed CA of the plane, or CA retired) [PROPOSED]"
+
+[[code]]
+name           = "ID_CERT_EXPIRED"
+ordinal        = 2
+kind           = "unauthenticated"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "id.cert_expired"
+message        = "The certificate is outside its validity period."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (outside validity ± skew; retry after renewal) [PROPOSED]"
+
+[[code]]
+name           = "ID_TIME_UNTRUSTED"
+ordinal        = 3
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.time_untrusted"
+message        = "Trusted time is not available."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (local trusted time unavailable, SEAM-06; retry after time recovers) [PROPOSED]"
+
+[[code]]
+name           = "ID_TRUST_DOMAIN_MISMATCH"
+ordinal        = 4
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.trust_domain_mismatch"
+message        = "The peer belongs to another trust domain or cluster."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (dev vs prod, or wrong cluster) [PROPOSED]"
+
+[[code]]
+name           = "ID_ROLE_MISMATCH"
+ordinal        = 5
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.role_mismatch"
+message        = "The peer's role or qualifier is not accepted here."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (wrong role or qualifier) [PROPOSED]"
+
+[[code]]
+name           = "ID_AUDIENCE_MISMATCH"
+ordinal        = 6
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.audience_mismatch"
+message        = "The admission decision is not addressed to this service."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (wrong audience) [PROPOSED]"
+
+[[code]]
+name           = "ID_ADMISSION_MISSING"
+ordinal        = 7
+kind           = "permission_denied"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "id.admission_missing"
+message        = "No current admission decision was presented."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (no current decision presented; retry after admission) [PROPOSED]"
+
+[[code]]
+name           = "ID_ADMISSION_EXPIRED"
+ordinal        = 8
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.admission_expired"
+message        = "The admission decision has expired."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (decision past not_after; an expired role renews through §3.16, not by retrying); [ARCH] MVP §3 L278"
+
+[[code]]
+name           = "ID_ADMISSION_REVOKED"
+ordinal        = 9
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.admission_revoked"
+message        = "The admission decision has been revoked."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (decision revoked); [ARCH] MVP §3 L278"
+
+[[code]]
+name           = "ID_DEVELOPMENT_MODE_FORBIDDEN"
+ordinal        = 10
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.development_mode_forbidden"
+message        = "A development identity or mode is not accepted where production is required."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (development identity or mode where production is required; INV-ID-17) [PROPOSED]"
+
+[[code]]
+name           = "ID_KEY_POSSESSION_FAILED"
+ordinal        = 11
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.key_possession_failed"
+message        = "Proof of key possession failed."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (CSR, forwarder or channel-binding proof, authz-assertion signature, ring-recipient attribute or secret-ring envelope invalid) [PROPOSED]"
+
+[[code]]
+name           = "ID_PROFILE_DOWNGRADE"
+ordinal        = 12
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.profile_downgrade"
+message        = "The negotiated security is weaker than the required profile."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (negotiated security weaker than profile; INV-ID-30) [PROPOSED]"
+
+[[code]]
+name           = "ID_EVIDENCE_STALE"
+ordinal        = 13
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.evidence_stale"
+message        = "The attestation challenge has expired."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (challenge expired; retry with a new challenge); [ARCH] MVP §3 L189, L278"
+
+[[code]]
+name           = "ID_EVIDENCE_REPLAY"
+ordinal        = 14
+kind           = "payload_invalid"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "id.evidence_replay"
+message        = "The attestation challenge was already used."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (challenge already used; one retry with a new challenge; INV-ID-06) [PROPOSED]"
+
+[[code]]
+name           = "ID_EVIDENCE_NONCE_MISMATCH"
+ordinal        = 15
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.evidence_nonce_mismatch"
+message        = "The evidence does not carry the challenge nonce."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (evidence integrity failure, §3.8 row 3); [ARCH] CONF §5.7 L266"
+
+[[code]]
+name           = "ID_EVIDENCE_SIGNATURE_INVALID"
+ordinal        = 16
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.evidence_signature_invalid"
+message        = "The evidence signature is not valid."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (evidence integrity failure, §3.8 row 5); [ARCH] CONF §5.7 L266"
+
+[[code]]
+name           = "ID_EVIDENCE_TASK_MISMATCH"
+ordinal        = 17
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.evidence_task_mismatch"
+message        = "The evidence does not match the requested task."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (evidence integrity failure, §3.8 row 6); [ARCH] MVP §18 L1323"
+
+[[code]]
+name           = "ID_EVIDENCE_MALFORMED"
+ordinal        = 18
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.evidence_malformed"
+message        = "The evidence is empty, too large or not in the admitted format."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (vendor evidence empty, over the §3.8 limits or unparseable; §3.8 rows 3 and 10) [PROPOSED]"
+
+[[code]]
+name           = "ID_REFERENCE_MISMATCH"
+ordinal        = 19
+kind           = "permission_denied"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "id.reference_mismatch"
+message        = "The measurements are not approved."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (measurements not approved; retry after an approved change); [ARCH] MVP §3 L266"
+
+[[code]]
+name           = "ID_SECURITY_VERSION_BELOW_FLOOR"
+ordinal        = 20
+kind           = "permission_denied"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "id.security_version_below_floor"
+message        = "The security version is below the approved floor."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (measurements not approved: security version below the floor); [ARCH] MVP §10 L698"
+
+[[code]]
+name           = "ID_UNSUPPORTED_EVIDENCE_FORMAT"
+ordinal        = 21
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.unsupported_evidence_format"
+message        = "The hardware class has no admitted evidence format."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (hardware class has no admitted format); [ARCH] MVP §3 L272"
+
+[[code]]
+name           = "ID_DEVICE_ASSOCIATION_MISMATCH"
+ordinal        = 22
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.device_association_mismatch"
+message        = "The device identity or management key is not the approved association."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (device identity or MK not the inventory association); [ARCH] MVP §3 L274"
+
+[[code]]
+name           = "ID_COLLATERAL_STALE"
+ordinal        = 23
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.collateral_stale"
+message        = "The verification collateral is older than allowed."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (chain status or reference manifest older than allowed; retry after collateral refresh) [PROPOSED]"
+
+[[code]]
+name           = "ID_REVOCATION_FEED_STALE"
+ordinal        = 24
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.revocation_feed_stale"
+message        = "The revocation feed is older than allowed."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (consumer feed older than identity.feed.max_staleness_s; retry after feed catch-up; INV-ID-10) [PROPOSED]"
+
+[[code]]
+name           = "ID_SELF_APPROVAL_FORBIDDEN"
+ordinal        = 25
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.self_approval_forbidden"
+message        = "A verifier cannot approve its own node or requester."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (subject is the signer's own node or requester; INV-ID-02); [ARCH] MVP §3 L169"
+
+[[code]]
+name           = "ID_FLOOR_ROLLBACK"
+ordinal        = 26
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.floor_rollback"
+message        = "A generation below the stored floor was presented."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (a stored or presented generation below the floor; management-only recovery; INV-ID-12) [PROPOSED]"
+
+[[code]]
+name           = "ID_POLICY_UNAUTHORIZED"
+ordinal        = 27
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "id.policy_unauthorized"
+message        = "The policy change needs security-administrator approval."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (policy, reference or bundle change without security-admin approval; INV-ID-33); [ARCH] MVP §15 L1073"
+
+[[code]]
+name           = "ID_VERIFIER_UNAVAILABLE"
+ordinal        = 28
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.verifier_unavailable"
+message        = "No verifier is reachable."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (no verifier member reachable within deadline; the role continues to expiry); [ARCH] MVP §3 L189"
+
+[[code]]
+name           = "ID_VERIFIER_OVERLOADED"
+ordinal        = 29
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "id.verifier_overloaded"
+message        = "The verifier is busy; retry later."
+status         = "active"
+since          = "0.16"
+source         = "SEAM-13 §6.1 (member queue full; retry with jitter) [PROPOSED]"
