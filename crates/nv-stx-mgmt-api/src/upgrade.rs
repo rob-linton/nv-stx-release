@@ -341,6 +341,27 @@ pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
     }
 }
 
+/// The `committing` gate for [`ReconcileInputs::gate`] (SEAM-17 0.14 §3.15; SEAM-19 0.26 §3.18.2, INV-DEP-64).
+///
+/// `started_ms` is the monotonic time at which *this agent process* moved the record into `committing` (R3), and
+/// `None` when the process found the record already in `committing`. The start is never persisted, so a restart
+/// never gets a fresh gate. Pure: the caller re-evaluates at every readiness change and at the deadline.
+pub fn committing_gate(
+    started_ms: Option<u64>,
+    now_ms: u64,
+    health_gate_s: u32,
+    ready: bool,
+) -> Gate {
+    let gate_ms = u64::from(health_gate_s) * 1000; // u32::MAX * 1000 < u64::MAX
+    // SEAM-19 INV-DEP-64: no start, a clock that ran backwards, or a passed deadline is expired, never pending
+    match started_ms.and_then(|s| now_ms.checked_sub(s)) {
+        None => Gate::Expired,
+        Some(elapsed) if elapsed > gate_ms => Gate::Expired,
+        Some(_) if ready => Gate::Ready,
+        Some(_) => Gate::Pending,
+    }
+}
+
 // ---- slice 3a: the plan request and plan checks (SEAM-17 §3.15 0.8, nv-stx rulings D-A/D-B of 2 November 2026)
 
 /// `POST /v1/system/upgrades` body. Every field is required and unknown fields are refused.
