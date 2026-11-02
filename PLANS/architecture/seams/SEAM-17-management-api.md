@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.7 (draft for M0 freeze) |
+| Version | 0.8 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 |
+| Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-agent** with its built-in management host (one resident process, OD-MGT-30 closed: operator decision, 31 October 2026 (D16); path `services/nv-stx-agent/` proposed; owner and server: the management router on every enabled card, node authentication, discovery, host installation journal, package/upload/install/upgrade lifecycle, configuration broker, enrollment/console-binding endpoints, local sockets `agent.mgmt.local`, `agent.admin.local` and `agent.recovery.local` for `nv-stxctl`, `/v1/recovery`, dispatch to product handlers over `nvpv/1` (provider processes) and over the SCC (CP-018 and CP-019 statically linked in nv-stx-storage, CP-021 in nv-stx-lb, §3.2.1), the supervisor-channel (SCC) message set to local nv-stx services, on the socket SEAM-19 §3.7 provides); **nv-stx-helper** and **nv-stx-updater** (root oneshots of the core package, SEAM-19 §3.6: execute the root-requiring effects of this seam's routes from typed requests the agent queues after journaling them); **nv-stx-lb** (managed service: reports readiness, configuration generations, footprint and diagnostics over the SEAM-19 supervisor channel; answers `ProductDispatch(S3Adapter)` for its statically linked CP-021 over the SCC (§3.2.1); serves the restricted HAProxy readiness endpoint `lb.readiness`; receives drain/config; opens no management HTTP listener of its own); **nv-stx-storage** (managed service, same channel; supplies storage discoveries, pool state and capability reports projected by MGT routes; answers `ProductDispatch(Authorization)` and `ProductDispatch(Metadata)` for its statically linked CP-018 and CP-019 over the SCC, §3.2.1); **nv-stx-kms** (managed service on dedicated cards; KMS administration is reached through MGT route shapes and conventions, semantics in SEAM-22); **nv-stx-console** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client of every card's node API through the console channel; serves its own console-authority routes (SEAM-23) and, in its PDK role, the `/dev/v1` API whose schemas this seam owns); **nv-stx-verifier** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client and server of admission routes `S/admission/*`; never approves a requester through a management call); **extension host and plugin workers** (configuration callbacks executed for the broker; descriptors read from admitted artifacts; product handlers run outside the host: CP-023 and the other provider processes (CP-005, CP-006, CP-020, authentication providers) are reached over `nvpv/1`; CP-018, CP-019 and CP-021, statically linked into nv-stx-storage and nv-stx-lb (SEAM-01 §3.6), are reached through the SCC dispatch pair of the data service that links them (§3.2.1)); **nv-stxctl** (local login console over `agent.mgmt.local`, `development enable/disable` over `agent.admin.local`, recovery over `agent.recovery.local`, and remote CLI over HTTPS, generated from OpenAPI); **nv-stx-plugin** and the **PDK MCP adapter** (`tools/pdk-mcp`, package `nv-stx-pdk-mcp`; clients of `/dev/v1` and of the ordinary node/cluster API through the PDK console); Claude Code `/nv-dev-*` commands and `nv-stx-dev-*` skills (consumers of discovery, `/dev/v1` and `NOT_AVAILABLE` reporting). Third parties: HAProxy (reads the nv-stx-lb readiness endpoint only), TiKV/PD (indirect: cluster-authority records through CP-019; never reachable through a management route), external identity providers (through admitted `AuthenticationProvider` packages behind `/v1/auth`), browsers (the later graphical console, a client of the same API), NVIDIA platform software (projected through node `/capabilities` and `/services`; no vendor-command proxy), BMC/out-of-band tools (outside this API) |
 | Owning crates | `crates/nv-stx-mgmt-api/` (route registry, operation IDs, resource envelope, error codes, warnings, pagination and idempotency types, discovery/readiness/footprint schemas, package/upload/upgrade/enrollment/recovery types, PCFG descriptor profile and pure validation engine, product-dispatch bodies of contract family `nv-stx.mgmt-handler.v1`, the complete supervisor-channel (SCC) message set of `schemas/rpc/mgmt/v1/service-control.proto` (§3.21.1; `nv-stx-runtime::supervisor` implements both ends, SEAM-19 §3.7), host-journal payload types, coverage-manifest types, OpenAPI generation; feature `client` = generated HTTP client; feature `dev` = `/dev/v1` types); `services/nv-stx-agent/src/mgmt/` (proposed path; router, listeners, built-in handlers, MGT host-journal payloads, local sockets, dispatcher, agent side of the SCC, read-only development-mode projection, recovery); `tools/nv-stxctl/`. `crates/nv-stx-mgmt-api/` declares `[package.metadata.nv-stx] seams-owned = ["SEAM-17"]` and exposes `pub const SEAM_VERSION: &str = "0.1";` (brief §4). `services/nv-stx-agent` and `tools/nv-stxctl` declare `seams-owned = []` and list "SEAM-17" in `seams-consumed`. Their SEAM-17 enforcement points carry `// SEAM-17 INV-MGT-NN:` comments (SEAM-01 §3.2) |
@@ -470,11 +470,11 @@ separately from effective state, observed generation and failure reason (ADMIN �
 #[derive(Serialize, Deserialize)]
 pub struct ResourceMeta {
     pub id: String,                       // SEAM-02 text form, e.g. "op_2f...", "in_9c..."; immutable
-    pub kind: &'static str,               // "plugin_installation", "upload_session", ...
-    pub parents: Vec<ParentRef>,          // full chain, outermost first
+    pub kind: ResourceKind,               // "plugin_installation", "upload_session", ... (0.8: was &'static str)
+    pub parents: Vec<ParentRef>,          // full chain, outermost first; empty for a root resource
     pub authority_scope: AuthorityScopeWire, // "node" | "cluster" | "console"
     pub authority_id: String,             // node_id / cluster_id / console_id
-    pub revision: u64,                    // strictly increasing per resource; ETag = "r<revision>"
+    pub revision: Revision,               // u64 >= 1, JSON decimal string; strictly increasing; ETag "r<revision>"
     pub lifecycle_state: String,          // resource-specific enum, documented per schema
     pub created_at: Rfc3339Millis,
     pub updated_at: Rfc3339Millis,
@@ -482,6 +482,13 @@ pub struct ResourceMeta {
     pub links: Vec<Link>,                 // self, operations, config-schema, status ...
     pub permitted_actions: Vec<String>,   // caller-specific; informational, re-checked on use
 }
+
+pub struct ResourceKind(String);          // ^[a-z][a-z0-9_]{0,63}$
+pub struct ParentRef { pub kind: ResourceKind, pub id: String }
+pub enum AuthorityScopeWire { Node, Cluster, Console } // JSON "node" | "cluster" | "console"
+pub struct Rfc3339Millis(String);         // exactly YYYY-MM-DDTHH:MM:SS.sssZ
+pub struct Link { pub rel: String, pub href: String }
+pub struct Revision(NonZeroU64);          // JSON "17"; ETag "r17"
 
 /// Desired versus effective state for configurable resources (ADMIN §3 L103; PCFG §4 L95).
 #[derive(Serialize, Deserialize)]
@@ -494,6 +501,22 @@ pub struct Convergence {
     pub executors: Vec<ExecutorStatus>,   // per worker/node: id, observed, effective, state, as_of, reason
 }
 ```
+
+The `ResourceMeta` member types (0.8). Before 0.8 the sketch left `ParentRef`, `AuthorityScopeWire`, `Rfc3339Millis`
+and `Link` undefined, and its `kind: &'static str` could not be read back from JSON. `Problem` in `Convergence` is the
+SEAM-20 §3.21 document model (§3.8), defined in `nv-stx-errors` and re-exported by `nv-stx-mgmt-api`.
+
+| Type | Definition | Tag |
+|---|---|---|
+| `ResourceKind` | Newtype over `String` matching `^[a-z][a-z0-9_]{0,63}$` (for example `plugin_installation`, `upload_session`, `core_upgrade`). Any other value is refused on read and cannot be constructed. The type accepts kinds it does not know; each resource's schema fixes its own `kind` value | [PROPOSED] |
+| `ParentRef` | `{ "kind": ResourceKind, "id": string }`. `id` is the parent's SEAM-02 text form. `parents` lists the full chain, outermost first, and is empty for a root resource | [PROPOSED] |
+| `AuthorityScopeWire` | The JSON form of the SEAM-02 `AuthorityScope` variant (SEAM-02 §3.6): `"node"`, `"cluster"` or `"console"`. Any other value is refused, never mapped to a default. `authority_id` carries the scope's ID | [PROPOSED] |
+| `Rfc3339Millis` | Newtype over `String`, exactly `YYYY-MM-DDTHH:MM:SS.sssZ`: UTC `Z` (never an offset), exactly three fraction digits, a real calendar date (leap years included), and hour, minute and second in range (no leap second `60`). Any other value is refused on read. Servers build it from Unix milliseconds with a pure civil-date conversion, with no clock read inside the type; the time source is the timestamp rule below | [PROPOSED] |
+| `Link` | `{ "rel": string, "href": string }`. `rel` matches `^[a-z][a-z0-9-]{0,31}$`; the registered values are `self`, `parent`, `operations`, `status`, `config-schema` and `events`. `href` is an absolute path on the authority that served the resource: it starts with one `/` and has no scheme or host, no `//`, no `.` or `..` segment, no `\`, `?`, `#` or control character, and at most 2,048 bytes. A link never points at another authority (INV-MGT-03) | [PROPOSED] |
+| `Revision` | `u64`, at least 1, strictly increasing per resource. In JSON it is a decimal string with no sign and no leading zeros, like every SEAM-02 generation (SEAM-02 §3.16 text forms; INV-DM-22). A JSON number is refused. The ETag is `"r<revision>"` (§3.3) | [PROPOSED] |
+
+Response types tolerate unknown members on read, so an older client reads a newer server's additive members (§5
+"Response schemas"). Servers never emit a member outside the resource's schema. [PROPOSED]
 
 Rules:
 
@@ -3570,3 +3593,20 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
     - The route code and `schemas/errors/mgt.v1.toml` come with the first code that raises MGT codes.
   - No INV, CT or OD is added, renumbered or retired. Existing ordinals are unchanged. `nv-stx-mgmt-api`
     `SEAM_VERSION` moves to 0.7.
+- 0.8 (2 November 2026, lane nv-stx3, WP-D0-06 slice 1, MASTER_PLAN §5 S1.6; reviewer nv-stx as seam owner): the §3.4
+  `ResourceMeta` member types are defined. nv-stx4's WP-D1-03 `UpgradeView` (§3.15) embeds `ResourceMeta` and
+  `Problem` and was blocked on the four gaps.
+  - **Defined:** `ResourceKind` (a validated `String` newtype that replaces the sketch's `&'static str`, which could
+    not deserialize), `ParentRef`, `AuthorityScopeWire`, `Rfc3339Millis` (exactly `YYYY-MM-DDTHH:MM:SS.sssZ`), `Link`
+    (`rel` grammar and a same-authority absolute-path `href`) and `Revision`.
+  - **`revision` on the wire is a decimal string**, not a JSON number, following SEAM-02's generation text form
+    (§3.16, INV-DM-22). The Rust value is still a `u64` of at least 1, and the ETag is unchanged (`"r<revision>"`).
+    There is no code or fixture yet that used the number form.
+  - **Tolerant read** for response types restates the §5 "Response schemas" row at the type level: unknown members
+    are ignored on read and never emitted.
+  - `Problem` in `Convergence` is the SEAM-20 §3.21 model, which SEAM-20 §3.1 places in `nv-stx-errors`
+    (`map/problem.rs`). `nv-stx-mgmt-api` re-exports it, so there is no second definition and no SEAM-20 change.
+    `nv-stx-mgmt-api` gains its edge to `nv-stx-errors` (L1 to L0) and lists SEAM-20 in `seams-consumed`.
+  - **Not in this slice:** `Convergence`, `ExecutorStatus`, the `problem.v1.schema.json` file and the management
+    OpenAPI components. They come with the first route code.
+  - No INV, CT or OD is added, renumbered or retired. `nv-stx-mgmt-api` `SEAM_VERSION` moves to 0.8.
