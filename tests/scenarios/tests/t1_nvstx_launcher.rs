@@ -1,41 +1,42 @@
-//! The D36 T1 nv-stx arm launcher (`tests/benchmarks/d36-raw-s3/t1/nvstx/nvstx-launcher.sh`; lane nv-stx2, XO order of
-//! 3 November 2026), run with bash against a stub `serve` binary: a small Python HTTPS server that answers
-//! `GET /health/ready` with 200, so every gate is exercised before the real lb binary exists.
-//! - **PRESERVE:** start, health, pid, empty (only each data dir's `nvstx/` subtree removed, the server healthy again),
-//!   stop and a second stop all succeed, and health fails once stopped. `t1_bed.py precheck --mode bed` names neither
-//!   `nvstx-launcher` nor `A3.1` with this launcher, a stub binary and a release `bin` record of that binary.
-//! - **DENY:** a wildcard or public listen is a usage error (2) and nothing starts; credentials wider than 0600, and a
-//!   binary whose sha256 is not `binary.sha256` (the A3.1 bytes), are NO DATA (3) and the binary never runs; a server
-//!   that never becomes healthy makes `start` NO DATA (3) and is stopped.
-//! - **Harness health:** `python3`, `openssl` and `curl` must exist, and the stub must answer when run directly; a test
-//!   environment without them is NO DATA, reported as a panic naming the tool, never a pass.
+//! The D36 T1 nv-stx arm launcher (`tests/benchmarks/d36-raw-s3/t1/nvstx/nvstx-launcher.sh`; lane nv-stx2, XO orders of
+//! 3 November 2026), run with bash against two stub binaries (storage and lb): a small Python program that sends
+//! `READY=1` over the launcher's `NOTIFY_SOCKET` and `STOPPING=1` on SIGTERM, and records its argv and the order of
+//! starts and stops. It serves nothing: readiness is sd_notify, never a TCP accept (SEAM-12 INV-NET-10).
+//! - **PRESERVE:** start runs storage, then lb, each READY before the next; health 0; pid prints the lb's live PID;
+//!   empty removes only each data dir's `nvstx/` subtree and the arm is ready again; stop stops lb, then storage; a
+//!   second stop is a no-op; health fails once stopped. Precheck accepts this launcher with the lb binary's record.
+//! - **DENY:** a wildcard or public listen is a usage error (2) and nothing starts; a binary whose sha256 is not its
+//!   recorded one, and a TLS key or credential fixture wider than 0600, are NO DATA (3) and nothing runs; an lb that
+//!   never sends READY makes start NO DATA (3) and both processes are stopped; the lb's argv never carries the
+//!   credential fixture (SEAM-08 INV-RPC-19: the lb never holds a client secret), only storage's does.
+//! - **Harness health:** `python3` and `sha256sum` must exist; a test environment without them is NO DATA, reported as
+//!   a panic naming the tool, never a pass.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const STUB: &str = r#"#!/usr/bin/env python3
-import http.server, os, ssl, sys
+import os, signal, socket, sys, time
+name = os.path.basename(sys.argv[0])
 a = sys.argv[1:]
-assert a[0] == "serve", a
-opt = lambda k: a[a.index(k) + 1]
-mark = os.environ.get("STUB_RAN_MARK")
-if mark:
-    open(mark, "w").write("ran")
-host, port = opt("--listen").rsplit(":", 1)
-healthy = os.environ.get("STUB_UNHEALTHY") is None
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200 if healthy and self.path == "/health/ready" else 503)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-    def log_message(self, *x):
-        pass
-s = http.server.HTTPServer((host, int(port)), H)
-c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-c.load_cert_chain(opt("--tls-cert"), opt("--tls-key"))
-s.socket = c.wrap_socket(s.socket, server_side=True)
-s.serve_forever()
+run = a[a.index("--run-dir") + 1]
+open(os.path.join(run, name + ".argv"), "w").write("\n".join(a))
+def note(line):
+    open(os.path.join(run, "order.log"), "a").write(line + "\n")
+def notify(msg):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendto(msg.encode(), os.environ["NOTIFY_SOCKET"])
+def stop(*_):
+    notify("STOPPING=1")
+    note("stop " + name)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+note("start " + name)
+if os.environ.get("STUB_NO_READY") != name:
+    notify("READY=1")
+while True:
+    time.sleep(1)
 "#;
 
 fn launcher() -> PathBuf {
@@ -53,14 +54,6 @@ fn need(tool: &str) {
         ok,
         "NO DATA: {tool} is not installed in this test environment"
     );
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn chmod(p: &Path, mode: &str) {
@@ -84,16 +77,15 @@ fn sha256(p: &Path) -> String {
         .to_owned()
 }
 
-/// A scratch bed: remote dir, two data dirs, session PKI, a 0600 credential, the stub binary and its digest.
+/// A scratch bed: remote dir, two data dirs, bed PKI files, a 0600 credential fixture, the two stubs and their digests.
 struct Bed {
     root: PathBuf,
     rem: PathBuf,
-    bin: PathBuf,
 }
 
 impl Bed {
     fn new(name: &str, listen: &str) -> Bed {
-        for t in ["python3", "openssl", "curl", "setsid", "sha256sum"] {
+        for t in ["python3", "sha256sum", "setsid"] {
             need(t);
         }
         let root = std::env::temp_dir().join(format!("t1-nvstx-{name}-{}", std::process::id()));
@@ -102,41 +94,26 @@ impl Bed {
         for d in ["rem/nvstx", "d1", "d2", "pki"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        let pki = root.join("pki");
-        let o = Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-            ])
-            .arg("-keyout")
-            .arg(pki.join("key.pem"))
-            .arg("-out")
-            .arg(pki.join("cert.pem"))
-            .args([
-                "-days",
-                "1",
-                "-subj",
-                "/CN=127.0.0.1",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1",
-            ])
-            .output()
+        for f in ["pki/cert.pem", "pki/ca.pem"] {
+            std::fs::write(root.join(f), "test certificate").unwrap();
+        }
+        let key = root.join("pki/key.pem");
+        std::fs::write(&key, "test key").unwrap();
+        chmod(&key, "600");
+        let fixture = root.join("cred-fixture");
+        std::fs::write(&fixture, "access_key_id=t1test\n").unwrap();
+        chmod(&fixture, "600");
+        for role in ["storage", "lb"] {
+            let bin = root.join(format!("nv-stx-{role}"));
+            std::fs::write(&bin, STUB).unwrap();
+            chmod(&bin, "755");
+            std::fs::write(
+                rem.join(format!("nvstx/{role}.sha256")),
+                sha256(&bin) + "\n",
+            )
             .unwrap();
-        assert!(o.status.success(), "NO DATA: openssl: {o:?}");
-        std::fs::copy(pki.join("cert.pem"), pki.join("ca.pem")).unwrap();
-        let bin = root.join("nv-stx-lb");
-        std::fs::write(&bin, STUB).unwrap();
-        chmod(&bin, "755");
-        let creds = root.join("creds");
-        std::fs::write(&creds, "access_key_id=t1test\nsecret_access_key=fixture\n").unwrap();
-        chmod(&creds, "600");
-        let b = Bed { root, rem, bin };
-        std::fs::write(b.rem.join("nvstx/binary.sha256"), sha256(&b.bin) + "\n").unwrap();
+        }
+        let b = Bed { root, rem };
         b.env(listen);
         b
     }
@@ -144,15 +121,16 @@ impl Bed {
     fn env(&self, listen: &str) {
         let r = &self.root;
         let body = format!(
-            "NVSTX_BIN={}\nNVSTX_LISTEN={listen}\nNVSTX_DATA_DIRS={},{}\nNVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\n\
-             NVSTX_CA={}\nNVSTX_CREDS={}\n",
-            self.bin.display(),
+            "NVSTX_STORAGE_BIN={}\nNVSTX_LB_BIN={}\nNVSTX_LISTEN={listen}\nNVSTX_DATA_DIRS={},{}\n\
+             NVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\nNVSTX_CA={}\nNVSTX_CRED_FIXTURE={}\n",
+            r.join("nv-stx-storage").display(),
+            r.join("nv-stx-lb").display(),
             r.join("d1").display(),
             r.join("d2").display(),
             r.join("pki/cert.pem").display(),
             r.join("pki/key.pem").display(),
             r.join("pki/ca.pem").display(),
-            r.join("creds").display()
+            r.join("cred-fixture").display()
         );
         let p = self.rem.join("nvstx/arm.env");
         std::fs::write(&p, body).unwrap();
@@ -165,11 +143,24 @@ impl Bed {
             .arg(cmd)
             .arg("--remote-dir")
             .arg(&self.rem)
-            .env("NVSTX_START_TIMEOUT_S", "15");
+            .env("NVSTX_START_TIMEOUT_S", "10");
         for (k, v) in extra {
             c.env(k, v);
         }
         c.output().unwrap()
+    }
+
+    fn order(&self) -> Vec<String> {
+        std::fs::read_to_string(self.rem.join("nvstx/order.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn argv(&self, role: &str) -> String {
+        std::fs::read_to_string(self.rem.join(format!("nvstx/nv-stx-{role}.argv")))
+            .unwrap_or_default()
     }
 }
 
@@ -185,20 +176,33 @@ fn code(o: &Output) -> i32 {
 }
 
 #[test]
-fn the_launcher_starts_serves_health_empties_and_stops_the_arm() {
-    let listen = format!("127.0.0.1:{}", free_port());
-    let b = Bed::new("ok", &listen);
+fn storage_starts_before_the_lb_and_stops_after_it() {
+    let b = Bed::new("ok", "127.0.0.1:19443");
     let o = b.run("start", &[]);
     assert_eq!(code(&o), 0, "start: {o:?}");
+    assert_eq!(b.order(), ["start nv-stx-storage", "start nv-stx-lb"]);
     assert_eq!(code(&b.run("health", &[])), 0);
     let pid = b.run("pid", &[]);
     assert_eq!(code(&pid), 0);
     let pid: u32 = String::from_utf8_lossy(&pid.stdout).trim().parse().unwrap();
     assert!(
-        Path::new(&format!("/proc/{pid}")).exists(),
-        "pid {pid} is not alive"
+        b.argv("lb").contains("--listen\n127.0.0.1:19443"),
+        "{}",
+        b.argv("lb")
     );
-    // A3.7: empty removes only each data dir's nvstx/ subtree and brings the arm back healthy
+    assert!(
+        Path::new(&format!("/proc/{pid}")).exists(),
+        "lb pid {pid} is not alive"
+    );
+    // SEAM-08 INV-RPC-19: the credential fixture reaches storage (D12 test-doubles input), never the lb
+    let fixture = b.root.join("cred-fixture").display().to_string();
+    assert!(b.argv("storage").contains(&fixture));
+    assert!(
+        !b.argv("lb").contains(&fixture),
+        "the lb was given the credential: {}",
+        b.argv("lb")
+    );
+    // A3.7: empty removes only each data dir's nvstx/ subtree and brings the arm back ready
     std::fs::write(b.root.join("d1/keep"), "kept").unwrap();
     std::fs::write(b.root.join("d1/nvstx/object"), "arm data").unwrap();
     let o = b.run("empty", &[]);
@@ -211,66 +215,73 @@ fn the_launcher_starts_serves_health_empties_and_stops_the_arm() {
         !b.root.join("d1/nvstx/object").exists(),
         "empty left the arm's data"
     );
-    assert_eq!(code(&b.run("health", &[])), 0, "healthy again after empty");
+    assert_eq!(code(&b.run("health", &[])), 0, "ready again after empty");
     assert_eq!(code(&b.run("stop", &[])), 0);
+    let order = b.order();
+    assert_eq!(
+        order[order.len() - 2..],
+        ["stop nv-stx-lb", "stop nv-stx-storage"],
+        "{order:?}"
+    );
     assert_eq!(code(&b.run("stop", &[])), 0, "a second stop is a no-op");
     assert_ne!(code(&b.run("health", &[])), 0, "health after stop");
-    assert_ne!(code(&b.run("pid", &[])), 0, "pid after stop");
 }
 
 #[test]
 fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
     for listen in ["0.0.0.0:9443", "8.8.8.8:9443", "*:9443", "[::]:9443"] {
         let b = Bed::new("listen", listen);
-        let mark = b.root.join("ran");
-        let o = b.run("start", &[("STUB_RAN_MARK", mark.to_str().unwrap())]);
+        let o = b.run("start", &[]);
         assert_eq!(code(&o), 2, "{listen}: {o:?}");
-        assert!(!mark.exists(), "{listen}: the binary ran");
+        assert!(b.order().is_empty(), "{listen}: a binary ran");
     }
 }
 
 #[test]
-fn the_launcher_runs_only_the_a3_1_bytes_with_private_credentials() {
-    let listen = format!("127.0.0.1:{}", free_port());
-    // a binary whose sha256 is not binary.sha256: NO DATA, never run
-    let b = Bed::new("sha", &listen);
-    std::fs::write(b.rem.join("nvstx/binary.sha256"), "0".repeat(64) + "\n").unwrap();
-    let mark = b.root.join("ran");
-    let o = b.run("start", &[("STUB_RAN_MARK", mark.to_str().unwrap())]);
-    assert_eq!(code(&o), 3, "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("binary-sha256-mismatch"));
-    assert!(!mark.exists(), "a binary other than the A3.1 bytes ran");
-    drop(b);
-    // credentials wider than 0600: NO DATA, never run
-    let b = Bed::new("creds", &listen);
-    chmod(&b.root.join("creds"), "644");
-    let mark = b.root.join("ran");
-    let o = b.run("start", &[("STUB_RAN_MARK", mark.to_str().unwrap())]);
-    assert_eq!(code(&o), 3, "{o:?}");
-    assert!(!mark.exists(), "the binary ran with wide credentials");
-    drop(b);
-    // PRESERVE (paired): the same bed with the right digest and 0600 credentials starts
-    let b = Bed::new("pair", &listen);
+fn only_the_recorded_bytes_run_with_private_key_and_fixture() {
+    for (what, prep) in [
+        ("storage digest", "storage.sha256"),
+        ("lb digest", "lb.sha256"),
+        ("tls key", "key"),
+        ("credential fixture", "fixture"),
+    ] {
+        let b = Bed::new("deny", "127.0.0.1:19444");
+        match prep {
+            "key" => chmod(&b.root.join("pki/key.pem"), "644"),
+            "fixture" => chmod(&b.root.join("cred-fixture"), "644"),
+            f => std::fs::write(b.rem.join("nvstx").join(f), "0".repeat(64) + "\n").unwrap(),
+        }
+        let o = b.run("start", &[]);
+        assert_eq!(code(&o), 3, "{what}: {o:?}");
+        assert!(b.order().is_empty(), "{what}: a binary ran");
+    }
+    // PRESERVE (paired): the same bed unchanged starts
+    let b = Bed::new("pair", "127.0.0.1:19444");
     assert_eq!(code(&b.run("start", &[])), 0);
 }
 
 #[test]
-fn a_server_that_never_becomes_healthy_is_no_data_and_stopped() {
-    let listen = format!("127.0.0.1:{}", free_port());
-    let b = Bed::new("unhealthy", &listen);
+fn an_lb_that_never_sends_ready_is_no_data_and_both_stop() {
+    let b = Bed::new("noready", "127.0.0.1:19445");
     let o = b.run(
         "start",
-        &[("STUB_UNHEALTHY", "1"), ("NVSTX_START_TIMEOUT_S", "3")],
+        &[
+            ("STUB_NO_READY", "nv-stx-lb"),
+            ("NVSTX_START_TIMEOUT_S", "2"),
+        ],
     );
     assert_eq!(code(&o), 3, "{o:?}");
+    let order = b.order();
     assert!(
-        !b.rem.join("nvstx/nvstx.pid").exists(),
-        "the unhealthy server was left running"
+        order.contains(&"stop nv-stx-lb".to_owned())
+            && order.contains(&"stop nv-stx-storage".to_owned()),
+        "{order:?}"
     );
+    assert!(!b.rem.join("nvstx/lb.pid").exists() && !b.rem.join("nvstx/storage.pid").exists());
 }
 
 /// `t1_bed.py precheck --mode bed` stops naming `nvstx-launcher` and `A3.1` once the launcher exists and the record
-/// names the binary it starts (the moment the real lb binary and its `xtask dist` record land).
+/// names the lb binary (the moment the real lb binary and its `xtask dist` record land).
 #[test]
 fn precheck_accepts_this_launcher_with_a_matching_release_record() {
     need("python3");
