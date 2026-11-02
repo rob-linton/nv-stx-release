@@ -4,10 +4,14 @@
 //!
 //! ```text
 //! s3-sink --cert <pem> --key <pem> --size <bytes> [--listen <ip:port>] [--fault flip-byte@N] [--fault bad-etag@N]
+//!         [--content random|compressible:<ratio>]
 //! ```
+//!
+//! `--content` (default `random`) must match the driver's, or every GET is a digest mismatch.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
+use nv_stx_scenarios::s3load::data::Content;
 use nv_stx_scenarios::s3load::sink::{self, Faults, Sink, Stats};
 use nv_stx_scenarios::s3load::tls;
 use std::path::PathBuf;
@@ -23,7 +27,7 @@ fn arg(a: &[String], n: &str) -> Option<String> {
 fn usage(e: &str) -> ExitCode {
     eprintln!(
         "s3-sink: {e}\nusage: s3-sink --cert <pem> --key <pem> --size <bytes> [--listen <ip:port>] \
-         [--fault flip-byte@N] [--fault bad-etag@N]"
+         [--fault flip-byte@N] [--fault bad-etag@N] [--content random|compressible:<ratio>]"
     );
     ExitCode::from(2)
 }
@@ -79,6 +83,10 @@ fn main() -> ExitCode {
             faults: faults(&a)?,
             stats: Arc::new(Stats::default()),
             tls: tls::server(chain, key)?,
+            content: arg(&a, "--content")
+                .map(|v| v.parse::<Content>().map_err(|e| format!("--content: {e}")))
+                .transpose()?
+                .unwrap_or_default(),
         };
         Ok((listen, Arc::new(s)))
     })();
