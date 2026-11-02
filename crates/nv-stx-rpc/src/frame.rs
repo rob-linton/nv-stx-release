@@ -271,8 +271,9 @@ impl FrameHeader {
         if self.flags & !limits.allowed_flags() != 0 {
             return Err(FrameError::UndefinedFlags);
         }
-        // SEAM-08 0.2 §3.3: END_STREAM is defined on stream frames only (a session frame, or STREAM_CREDIT on stream 0,
-        // has no stream half to close), and INLINE_PAYLOAD on REQUEST and RESPONSE only.
+        // SEAM-08 INV-RPC-28: a flag outside its scope is refused from the header alone (0.2 §3.3): END_STREAM is
+        // defined on stream frames only (a session frame, or STREAM_CREDIT on stream 0, has no stream half to close),
+        // and INLINE_PAYLOAD on REQUEST and RESPONSE only.
         if self.flags & END_STREAM != 0
             && (self.frame_type.stream_class() == StreamClass::Session || self.stream_id == 0)
         {
