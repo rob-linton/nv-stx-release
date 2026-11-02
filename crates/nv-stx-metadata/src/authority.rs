@@ -17,8 +17,8 @@ use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
-    BindingId, BucketId, CommitId, InternalGenerationId, NamespaceId, RecordId, ReservationId,
-    TenantId,
+    BindingId, BucketId, CommitId, InternalGenerationId, ManifestId, NamespaceId, RecordId,
+    ReservationId, TenantId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -30,6 +30,10 @@ use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
     PolicyStripe, PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
+use crate::records::record_directory::{
+    MANIFEST_PAGE_FORMAT_V1, MANIFEST_PAGE_SCHEMA_ID, ManifestPageBody, RecordDirectoryEntry,
+};
+use crate::value::FAMILY_MANIFEST_PAGE;
 
 /// Policy stripes per scope, S = K = 16 (§3.8; SEAM-14 §3.12).
 // SEAM-03 OD-MD-07: the recommended default S = 16, benchmarked in M1
@@ -486,6 +490,81 @@ impl RecordKey for VersionReleaseRowKey {
 
 /// PublicationMarker family tag (§3.4.4 `0x16`).
 pub const FAMILY_PUBLICATION_MARKER: u8 = 0x16;
+/// RecordDirectory family tag (§3.4.4 `0x22`).
+pub const FAMILY_RECORD_DIRECTORY: u8 = 0x22;
+
+/// ManifestPage `0x20` key (§3.6.3): `(manifest_id, page)`, page 0 the root (0.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestPageKey {
+    pub manifest: ManifestId,
+    pub page: u32,
+}
+
+impl RecordKey for ManifestPageKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_MANIFEST_PAGE)?;
+        k.id(self.manifest.as_bytes())?.u32(self.page);
+        Ok(k.finish()?)
+    }
+}
+
+/// RecordDirectory `0x22` key (§3.6.3): `record_id` (0.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordDirectoryKey {
+    pub record: RecordId,
+}
+
+impl RecordKey for RecordDirectoryKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_RECORD_DIRECTORY)?;
+        k.id(self.record.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for RecordDirectoryEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_RECORD_DIRECTORY;
+    const SCHEMA_ID: u16 = <RecordDirectoryEntry as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = RecordDirectoryKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<RecordDirectoryKey>, MdError> {
+        // SEAM-03 INV-MD-38: R9, the entry names the record it is stored under
+        let b: [u8; 16] = self
+            .record_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("record_id is not 16 bytes"))?;
+        let record = RecordId::from_bytes(b)
+            .map_err(|_| MdCodecError::ValueMalformed("record_id is not a RecordId"))?;
+        Ok(Some(RecordDirectoryKey { record }))
+    }
+}
+
+impl Record for ManifestPageBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_MANIFEST_PAGE;
+    const SCHEMA_ID: u16 = MANIFEST_PAGE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = MANIFEST_PAGE_FORMAT_V1;
+    type Key = ManifestPageKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-38: R12, the SEAM-04 page bytes verbatim; MD never re-encodes them
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, MANIFEST_PAGE_FORMAT_V1)?;
+        Ok(ManifestPageBody::new(body.to_vec())?)
+    }
+}
 
 /// §3.7 `Record`, with §3.7a's fallible `encode_body`: a typed body of one family and schema.
 pub trait Record: Sized + Send + Sync {
@@ -504,6 +583,14 @@ pub trait Record: Sized + Send + Sync {
     /// # Errors
     /// `MD_SCHEMA_TOO_NEW` for a newer schema version (never rewritten, INV-MD-39), `MD_VALUE_MALFORMED` otherwise.
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError>;
+    /// The key a body names for itself, if any (§3.7a, 0.13; R9): RecordDirectoryEntry's `record_id`. The store
+    /// compares its encoding with the key it writes to or reads from, and refuses a mismatch (`MD_VALUE_MALFORMED`).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when the body's own key field cannot form a key.
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        Ok(None)
+    }
 }
 
 fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {

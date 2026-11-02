@@ -64,7 +64,10 @@ pub(crate) fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(
 }
 
 /// R2: a required enum is a listed, non-zero code.
-pub(crate) fn required_enum<E: TryFrom<i32>>(v: i32, what: &'static str) -> Result<E, MdCodecError> {
+pub(crate) fn required_enum<E: TryFrom<i32>>(
+    v: i32,
+    what: &'static str,
+) -> Result<E, MdCodecError> {
     if v == 0 {
         return Err(bad(what));
     }

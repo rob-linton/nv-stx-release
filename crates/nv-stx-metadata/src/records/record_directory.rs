@@ -66,10 +66,19 @@ impl RecordRepresentation {
         let tag = |t: &Option<ReprTag>, family, what| {
             t.as_ref().ok_or_else(|| bad(what))?.check(family, what)
         };
-        tag(&self.compression, 0x01, "compression is not a 0x01xx ReprTag")?;
+        tag(
+            &self.compression,
+            0x01,
+            "compression is not a 0x01xx ReprTag",
+        )?;
         tag(&self.encryption, 0x02, "encryption is not a 0x02xx ReprTag")?;
         tag(&self.chunking, 0x03, "chunking is not a 0x03xx ReprTag")?;
-        in_range(self.representation_version, 1, 0xFFFF, "representation_version")?;
+        in_range(
+            self.representation_version,
+            1,
+            0xFFFF,
+            "representation_version",
+        )?;
         in_range(self.checksum_code, 1, 0xFFFF, "checksum_code")
     }
 }
@@ -109,8 +118,14 @@ pub struct Placement {
 
 impl Placement {
     fn check(&self) -> Result<(), MdCodecError> {
-        id(&self.node_id, "placement node_id is not a 16-byte non-zero id")?;
-        id(&self.pool_id, "placement pool_id is not a 16-byte non-zero id")?;
+        id(
+            &self.node_id,
+            "placement node_id is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.pool_id,
+            "placement pool_id is not a 16-byte non-zero id",
+        )?;
         // SEAM-03 INV-MD-38: R10, the SEAM-04 locator is exactly 80 bytes; MD never interprets it (SEAM-04 §3.14)
         if self.locator.len() != LOCATOR_LEN {
             return Err(bad("placement locator is not 80 bytes"));
@@ -173,7 +188,10 @@ impl RecordDirectoryEntry {
     /// # Errors
     /// `MD_VALUE_MALFORMED` for code 0 or an unknown code.
     pub fn state(&self) -> Result<ProtectionState, MdCodecError> {
-        required_enum(self.protection_state, "protection_state unspecified or unknown")
+        required_enum(
+            self.protection_state,
+            "protection_state unspecified or unknown",
+        )
     }
 }
 

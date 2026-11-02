@@ -10,9 +10,15 @@
 
 use super::*;
 use nv_stx_errors::{Deadline, ErrorCode, ReconcileRef};
-use nv_stx_metadata::authority::{TestScopeParts, TxnMode};
+use nv_stx_metadata::authority::{
+    ManifestPageKey, RecordDirectoryKey, TestScopeParts, TxnMode,
+};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
+    ReprTag,
+};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
-use nv_stx_types::id::{BucketId, ClusterId, CredentialId, PrincipalId};
+use nv_stx_types::id::{BucketId, ClusterId, CredentialId, ManifestId, PrincipalId, RecordId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
@@ -233,7 +239,7 @@ fn namespace_isolation_both_halves() {
     let (ka, kb, kc) = (head_key(&a), head_key(&b), head_key(&c));
     // PRESERVE: a head written under A reads back under A with its fields intact
     let bytes = stored(&a, &ka, &marker_head(1), 1);
-    let got = decode::<ObjectHead>(&ka, &bytes).unwrap();
+    let got = decode::<ObjectHead>(&a, &ka, &bytes).unwrap();
     assert_eq!(got.revision, 1);
     assert_eq!(got.record, marker_head(1));
     // DENY: the same bucket and object key under B or C is another key, so no collision and no discovery
@@ -244,7 +250,7 @@ fn namespace_isolation_both_halves() {
         // DENY (read): B's (or C's) stored value, found under A's key, is refused before any field is used
         let foreign = stored(other, ko, &marker_head(1), 1);
         assert_eq!(
-            code(&decode::<ObjectHead>(&ka, &foreign).unwrap_err()),
+            code(&decode::<ObjectHead>(&a, &ka, &foreign).unwrap_err()),
             md::MD_OWNERSHIP_MISMATCH
         );
         // DENY (write): a value stamped with B's owner cannot even be encoded under A's key
@@ -253,10 +259,13 @@ fn namespace_isolation_both_halves() {
         let (kh, _) = validate_key(&ka).unwrap();
         assert!(encode_value(&kh, &header, &[]).is_err());
         // PRESERVE: under its own key it reads back for its owner
-        assert_eq!(decode::<ObjectHead>(ko, &foreign).unwrap().revision, 1);
+        assert_eq!(
+            decode::<ObjectHead>(other, ko, &foreign).unwrap().revision,
+            1
+        );
     }
     // DENY: a record of another family under the key is malformed, never read as a head
-    let version = decode::<ObjectVersion>(&ka, &bytes).unwrap_err();
+    let version = decode::<ObjectVersion>(&a, &ka, &bytes).unwrap_err();
     assert_eq!(code(&version), md::MD_VALUE_MALFORMED);
 }
 
@@ -269,7 +278,7 @@ fn head_revision_rule_r8_both_halves() {
     // PRESERVE: the write check passes when the body carries the revision the commit assigns, and the read decodes it
     check_header_rules(FAMILY_OBJECT_HEAD, 3, &body).unwrap();
     assert_eq!(
-        decode::<ObjectHead>(&ka, &stored(&a, &ka, &marker_head(3), 3))
+        decode::<ObjectHead>(&a, &ka, &stored(&a, &ka, &marker_head(3), 3))
             .unwrap()
             .revision,
         3
@@ -280,9 +289,103 @@ fn head_revision_rule_r8_both_halves() {
         md::MD_VALUE_MALFORMED
     );
     assert_eq!(
-        code(&decode::<ObjectHead>(&ka, &stored(&a, &ka, &marker_head(3), 4)).unwrap_err()),
+        code(&decode::<ObjectHead>(&a, &ka, &stored(&a, &ka, &marker_head(3), 4)).unwrap_err()),
         md::MD_VALUE_MALFORMED
     );
     // PRESERVE: other families carry no R8 coupling
     check_header_rules(FAMILY_OBJECT_HEAD + 1, 4, &body).unwrap();
+}
+
+fn directory_entry(record: u8) -> RecordDirectoryEntry {
+    RecordDirectoryEntry {
+        record_id: vec![record; 16],
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: Some(ReprTag {
+                code: 0x0101,
+                version: 1,
+            }),
+            encryption: Some(ReprTag {
+                code: 0x0201,
+                version: 1,
+            }),
+            chunking: Some(ReprTag {
+                code: 0x0301,
+                version: 1,
+            }),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 5,
+        stored_length: 4096,
+        placements: vec![Placement {
+            node_id: vec![0x4E; 16],
+            pool_id: vec![0x50; 16],
+            locator: vec![0xAA; 80],
+            placement_generation: 1,
+            allocation_generation: 1,
+            flush_profile: 1,
+            qualification: 2,
+            writer_epoch: 1,
+        }],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        ..Default::default()
+    }
+}
+
+/// The value bytes of `body` (an `R`) stored under `key` for `owner`, with header `flags`.
+fn stored_record<R: Record>(owner: &MetadataScope, key: &[u8], body: &R, flags: u16) -> Vec<u8> {
+    let mut header = header_of::<R>(owner).unwrap();
+    header.record_revision = 1;
+    header.flags = flags;
+    let mut b = Vec::new();
+    body.encode_body(&mut b).unwrap();
+    let (kh, _) = validate_key(key).unwrap();
+    encode_value(&kh, &header, &b).unwrap()
+}
+
+#[test]
+fn r9_directory_entry_lives_only_under_its_own_record_id() {
+    let a = scope(1, 2);
+    let rec = |b: u8| RecordId::from_bytes([b; 16]).unwrap();
+    let k1 = RecordDirectoryKey { record: rec(0x61) }.encode(&a).unwrap();
+    let k2 = RecordDirectoryKey { record: rec(0x62) }.encode(&a).unwrap();
+    let e1 = directory_entry(0x61);
+    // PRESERVE: an entry under its own record_id reads back intact, and the write check passes
+    let got = decode::<RecordDirectoryEntry>(&a, &k1, &stored_record(&a, &k1, &e1, 0)).unwrap();
+    assert_eq!(got.record, e1);
+    check_self_key(&a, &e1, &k1).unwrap();
+    // DENY: the same entry under another record's key is refused on write and on read (R9)
+    assert_eq!(
+        code(&check_self_key(&a, &e1, &k2).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(
+        code(&decode::<RecordDirectoryEntry>(&a, &k2, &stored_record(&a, &k2, &e1, 0)).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
+#[test]
+fn r12_inline_pages_only_both_halves() {
+    let a = scope(1, 2);
+    let key = ManifestPageKey {
+        manifest: ManifestId::from_bytes([0x4D; 16]).unwrap(),
+        page: 0,
+    }
+    .encode(&a)
+    .unwrap();
+    let page = ManifestPageBody::new(b"NVSTXMPG page bytes, verbatim".to_vec()).unwrap();
+    // PRESERVE: an inline page (flags 0) reads back byte for byte
+    let got = decode::<ManifestPageBody>(&a, &key, &stored_record(&a, &key, &page, 0)).unwrap();
+    assert_eq!(got.record.as_bytes(), page.as_bytes());
+    // the writer's header never carries the external flag
+    assert_eq!(header_of::<ManifestPageBody>(&a).unwrap().flags, 0);
+    // DENY: an external_page value (flags bit 2) is ERR_FEATURE_DISABLED, never read as page bytes
+    let external = stored_record(&a, &key, &page, FLAG_EXTERNAL_BODY);
+    assert_eq!(
+        code(&decode::<ManifestPageBody>(&a, &key, &external).unwrap_err()),
+        err::ERR_FEATURE_DISABLED
+    );
 }

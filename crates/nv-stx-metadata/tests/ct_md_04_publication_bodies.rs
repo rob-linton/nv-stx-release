@@ -417,6 +417,9 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
         ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),
         ns(0x19, ObjectVersionOrder::SCHEMA_ID, "ObjectVersionOrder"),
+        // 0.13: the inline ManifestPage (SEAM-04's page body, verbatim) and RecordDirectory
+        ns(0x20, 0x0401, "SEAM-04 page body"),
+        ns(0x22, 0x0307, "RecordDirectoryEntry"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
     ];
     assert_eq!(listed, want);
@@ -424,8 +427,9 @@ fn schema_ids_match_the_generated_registry() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), listed.len(), "duplicate schema_id");
-    assert!(
-        ids.iter().all(|i| i >> 8 == 0x03),
-        "an MD body's high byte is 0x03"
-    );
+    // §3.5: an MD body's high byte is 0x03; only the verbatim SEAM-04 bodies (0x20, 0x25) carry 0x04
+    for r in &listed {
+        let ok = r.2 >> 8 == 0x03 || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25));
+        assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
+    }
 }
