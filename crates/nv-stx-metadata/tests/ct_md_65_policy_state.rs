@@ -242,6 +242,33 @@ fn ct_md_65_policy_guard_values_every_requested_key_exactly_once() {
     assert!(answer(twice).check_against(&request).is_err());
 }
 
+/// SEAM-14 OD-AUZ-28 (b) (SEAM-03 0.8 §3.8, §3.16): only a `Folder` key may be answered `Absent`.
+/// - PRESERVE: `Absent` on the folder key is accepted ("no record at that prefix").
+/// - DENY: `Absent` on each kind that exists by construction (`NsPolicy`, `BucketPolicy`, `Credential`,
+///   `PrincipalMirror`, `TenantMirror`) is refused, so the request fails closed.
+#[test]
+fn ct_md_65_absent_only_for_folder_keys() {
+    let request = req(readable_kinds(), None);
+    let all: Vec<_> = readable_kinds()
+        .into_iter()
+        .map(|k| (k, present(7)))
+        .collect();
+    let mut checked = 0;
+    for i in 0..all.len() {
+        let mut a = all.clone();
+        a[i].1 = GuardRead::Absent;
+        let r = answer(a).check_against(&request);
+        if matches!(all[i].0, PolicyGuardKey::Folder { .. }) {
+            assert!(r.is_ok(), "folder Absent refused: {r:?}");
+        } else {
+            let e = r.expect_err("Absent on a kind that exists by construction");
+            assert!(!e.is_evidence_rejection());
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 5, "harness: five non-folder kinds checked");
+}
+
 #[test]
 fn ct_md_65_guard_read_generation_zero_is_refused() {
     // PRESERVE: the first generation and the largest

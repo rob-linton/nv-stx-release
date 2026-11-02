@@ -609,8 +609,9 @@ impl ReadPolicyState {
 
 /// What one guard read found (owner ruling, lane nv-stx, 2 November 2026): the record's generation, which is
 /// non-zero by type, or an explicit `Absent` when the requested key has no record. Absence is never omitted and never
-/// written as generation 0. It is not a `PolicyGuardSet` pair: how a decision binds absence is an open SEAM-14
-/// decision, so no conversion into a set exists.
+/// written as generation 0. It is never a `PolicyGuardSet` pair: under SEAM-14 OD-AUZ-28 (b) no guard is bound absent
+/// (SEAM-03 0.8 §3.8). Only a `Folder` key may be `Absent` ("no record at that prefix", discovery only); every other
+/// kind exists by construction, so [`PolicyStateAnswer::check_against`] refuses `Absent` for it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuardRead {
     Present(NonZeroU64),
@@ -671,6 +672,18 @@ impl PolicyStateAnswer {
             return Err(ShapeReject::shape(
                 OP,
                 "a bucket context for a request that named no bucket",
+            ));
+        }
+        // SEAM-14 OD-AUZ-28: only a folder record may be absent; every other guard record exists by construction
+        // (SEAM-03 §3.8 (b1)), so its absence is malformed state and the request fails closed
+        if self
+            .guards
+            .iter()
+            .any(|(k, r)| *r == GuardRead::Absent && !matches!(k, PolicyGuardKey::Folder { .. }))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "an absent guard of a kind that exists by construction",
             ));
         }
         Ok(())

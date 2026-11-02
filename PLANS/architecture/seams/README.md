@@ -625,6 +625,7 @@ Source: [SEAM-03 §12](SEAM-03-metadata-store.md#12-open-decisions). Skill: `nv-
 | OD-MD-24 | How a namespace-scope publication guards SEAM-14's cross-domain guard kinds `Principal`, `Tenant` and `System` | (a): namespace-domain mirror rows in PolicyStripe `0x05` kinds `0x03`-`0x05`; (b) contradicts [ARCH] MVP §6 L498; decided with SEAM-14 §3.12 | M0 with SEAM-14 | open |
 | OD-MD-25 | How `nv-stx-metadata` names SEAM-14 `PolicyGuardKey`/`PolicyGuardSet` (§3.8 guard, §3.16 `ReadPolicyState`) without an unlisted metadata → auth edge | Closed (1 Nov 2026, WP-M0-18, SEAM-03 0.4): (a); SEAM-02 0.7 §3.13b declares both in `nv-stx-types` (DM-CBE); SEAM-14 0.4 keeps the semantics and `nv-stx-auth::guard` re-exports them | M0 with SEAM-14, SEAM-02, SEAM-01 | closed in draft |
 | OD-MD-26 | Per-bucket version and delete-marker count for CP-023 metering baselines (paired with SEAM-25 OD-BIL-23) | (a): `count_bucket_versions` under `MeteringReconcile`, a whole-bucket `0x19` count by kind at the lease timestamp, counts only, never keys; closes as (b) if OD-BIL-23 does | M0 (with SEAM-25, SEAM-21); count duration measured in M1 | open |
+| OD-MD-27 | Folder discovery bound of `ReadPolicyState` (SEAM-14 OD-AUZ-28 note 5) | (a): a separate bounded `folder_prefixes` list read at the same timestamp, discovery only, bound from a CP-019 benchmark (proposal 128) | M0 (with SEAM-14) | open |
 
 ### SEAM-04 PF: On-disk XFS layout, record framing and EncodedStore
 
