@@ -8,6 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use nv_stx_extension::rpc::proto::{self, has_unknown_critical};
+use nv_stx_extension::rpc::recv::{self, ReadError};
 use prost::Message;
 
 fn fixture_dir() -> PathBuf {
@@ -20,6 +21,8 @@ struct Fixture {
     message: String,
     expect: String,
     critical: bool,
+    /// `# cap: over`: more `extensions` entries than a worker message may carry (SEAM-16 0.13 §3.12.2).
+    over_cap: bool,
     bytes: Vec<u8>,
 }
 
@@ -29,6 +32,7 @@ fn parse(name: &str, text: &str) -> Fixture {
         message: String::new(),
         expect: String::new(),
         critical: false,
+        over_cap: false,
         bytes: Vec::new(),
     };
     for line in text.lines() {
@@ -39,6 +43,8 @@ fn parse(name: &str, text: &str) -> Fixture {
             f.expect = v.trim().to_owned();
         } else if let Some(v) = line.strip_prefix("# critical:") {
             f.critical = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("# cap:") {
+            f.over_cap = v.trim() == "over";
         } else {
             let data = line.split('#').next().unwrap_or("");
             for tok in data.split_whitespace() {
@@ -176,6 +182,101 @@ fn ct_ext_21_message_golden_fixtures() {
         assert_eq!(same, f.expect == "ok", "{}: round trip", f.name);
         assert_eq!(crit, f.critical, "{}: critical extension", f.name);
     }
+}
+
+/// CT-EXT-84 (§3.12.1 of SEAM-16 0.13): the broker's allocation-free reader of worker bodies is held to the same golden
+/// bytes as prost. For every worker-sent fixture it reads the fields prost reads and the same critical flag, and it
+/// refuses exactly the `cap: over` fixtures (which prost, having no cap, decodes).
+#[test]
+fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
+    let fixtures = load();
+    let mut read = 0;
+    let mut refused = 0;
+    for f in &fixtures {
+        match f.message.as_str() {
+            "Hello" => {
+                let m = proto::Hello::decode(f.bytes.as_slice()).unwrap();
+                match recv::read_hello(&f.bytes) {
+                    Err(ReadError::TooManyExtensions) => {
+                        assert!(f.over_cap, "{}: refused under the cap", f.name);
+                        assert!(
+                            m.extensions.len() > recv::MAX_WORKER_EXTENSIONS,
+                            "{}",
+                            f.name
+                        );
+                        refused += 1;
+                    }
+                    Ok(v) => {
+                        assert!(!f.over_cap, "{}: read over the cap", f.name);
+                        assert_eq!(
+                            (v.sdk_version, v.rpc_min, v.rpc_max, v.entry),
+                            (
+                                m.sdk_version.as_str(),
+                                m.rpc_min,
+                                m.rpc_max,
+                                m.entry.as_str()
+                            ),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(
+                            (v.features, v.features_required),
+                            (m.features, m.features_required)
+                        );
+                        assert_eq!(
+                            (v.release_digest, v.spawn_nonce),
+                            (&m.release_digest[..], &m.spawn_nonce[..])
+                        );
+                        assert_eq!(
+                            v.unknown_critical,
+                            has_unknown_critical(&m.extensions),
+                            "{}",
+                            f.name
+                        );
+                        read += 1;
+                    }
+                    Err(e) => panic!("{}: {e:?}", f.name),
+                }
+            }
+            "InvokeResult" => {
+                let m = proto::InvokeResult::decode(f.bytes.as_slice()).unwrap();
+                let v = recv::read_invoke_result(&f.bytes).unwrap();
+                assert_eq!(
+                    v.unknown_critical,
+                    has_unknown_critical(&m.extensions),
+                    "{}",
+                    f.name
+                );
+                use proto::hook_result::Result as R;
+                let got = v.outcome.and_then(|o| o.result);
+                match (m.outcome.and_then(|o| o.result), got) {
+                    (Some(R::Decision(d)), Some(recv::ResultView::Decision(r))) => {
+                        assert_eq!(
+                            (d.kind, d.reason.as_str()),
+                            (r.kind, r.reason),
+                            "{}",
+                            f.name
+                        );
+                    }
+                    (Some(R::Error(e)), Some(recv::ResultView::Error(r))) => {
+                        assert_eq!(
+                            (e.code.as_str(), e.detail.as_str()),
+                            (r.code, r.detail),
+                            "{}",
+                            f.name
+                        );
+                    }
+                    (None, None) => {}
+                    (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),
+                }
+                read += 1;
+            }
+            _ => {}
+        }
+    }
+    // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
+    assert!(read >= 5, "only {read} worker fixtures read");
+    assert_eq!(refused, 1, "the over-cap fixture");
 }
 
 #[test]

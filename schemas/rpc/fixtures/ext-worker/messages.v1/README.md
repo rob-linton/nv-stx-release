@@ -7,10 +7,15 @@ field by field. They are not produced by the codec under test (M0 rule F24). Eac
   the bytes carry a field the `.proto` does not define);
 - optionally `# critical: true` (the body carries an `extensions` entry with `critical = true`; a receiver must
   reject the frame, INV-EXT-75);
+- optionally `# cap: over` (a worker message with more `extensions` entries than SEAM-16 0.13 §3.12.2 allows, 16;
+  valid protobuf, but the broker refuses it before decoding the 17th entry, INV-EXT-76). `hello-16-extensions.hex` is
+  the same message at the cap;
 - hex bytes, with `#` comments.
 
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
-annotated field values. `proto_mirrors_are_identical` (same file) keeps the worker's copy in
+annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
+(`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the
+critical flag, and refuses exactly the `cap: over` fixtures. `proto_mirrors_are_identical` (same file) keeps the worker's copy in
 `nv-stx-plugin-sdk-rt` byte-identical to the broker's, so both are held to these bytes. They are prototype
 fixtures in the directory that WP-M0-18 task 2 (lane nv-stx) owns, and they are offered for adoption.
 

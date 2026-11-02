@@ -109,5 +109,41 @@ for p in fixtures(f"{xw}/frame-header.v1"):
             b += bytes(n - have)
     seed("ext-worker-session", f"header-{os.path.basename(p)}", msgs((0, b)))
 
+# SEAM-16 0.13 (CT-EXT-84): the extensions cap through the session, and body-mode seeds `[0xFF][t][body]` for the
+# reader's differential oracle O5 (t: 0 HELLO, 1 INVOKE_RESULT, 2 PING, 3 SESSION_ERROR), one per decoding rule the
+# reader copies from prost.
+_, h16 = load(os.path.join(root, xw, "messages.v1/hello-16-extensions.hex"))
+_, h17 = load(os.path.join(root, xw, "messages.v1/hello-17-extensions.hex"))
+seed("ext-worker-session", "hello-at-the-extensions-cap", msgs((0, frame(H, 0, h16)), (0, frame(R, 1, deny))))
+seed("ext-worker-session", "hello-over-the-extensions-cap", msgs((0, frame(H, 0, h17))))
+for p in fixtures(f"{xw}/messages.v1"):
+    m, b = load(p)
+    t = {"Hello": 0, "InvokeResult": 1}.get(m.get("message"))
+    if t is not None:
+        seed("ext-worker-session", f"body-{os.path.basename(p)}", bytes([0xFF, t]) + b)
+entry = lambda k, crit: (b"\xA2\x06" + bytes([3 + (4 if crit else 0)]) + b"\x0A\x01" + k
+                         + (b"\x12\x02\x08\x01" if crit else b""))
+rules = {
+    "duplicate-key-critical-then-not": (0, hello + entry(b"k", True) + entry(b"k", False)),
+    "duplicate-key-not-then-critical": (0, hello + entry(b"k", False) + entry(b"k", True)),
+    "map-key-not-utf8": (0, hello + b"\xA2\x06\x03\x0A\x01\xFF"),
+    "map-entry-without-key": (0, hello + b"\xA2\x06\x04\x12\x02\x08\x01"),
+    "map-field-wire-type-0": (0, hello + b"\xA0\x06\x03\x0A\x01z"),
+    "value-critical-then-cleared": (0, hello + b"\xA2\x06\x09\x0A\x01k\x12\x04\x08\x01\x08\x00"),
+    "unknown-group": (0, hello + b"\x4B\x08\x01\x4C"),
+    "group-wrong-end": (0, hello + b"\x4B\x08\x01\x54"),
+    "groups-deep": (0, hello + b"\x4B" * 120 + b"\x4C" * 120),
+    "field-number-0": (0, hello + b"\x00\x01"),
+    "wrong-wire-type": (0, hello + b"\x08\x01"),
+    "string-not-utf8": (0, hello + b"\x0A\x01\xFF"),
+    "varint-10th-byte-2": (0, hello + b"\x48" + b"\xFF" * 9 + b"\x02"),
+    "decision-merged": (1, b"\x0A\x08\x0A\x06\x08\x02\x12\x02ab" + b"\x0A\x04\x0A\x02\x08\x01"),
+    "oneof-replaced": (1, b"\x0A\x0B\x7A\x03\x12\x01e\x0A\x04\x08\x01\x12\x00"),
+    "ping-with-entries": (2, b"\x08\x07" + entry(b"a", False) + entry(b"b", False)),
+    "session-error": (3, b"\x0A\x02ok\x12\x03bye"),
+}
+for name, (t, b) in rules.items():
+    seed("ext-worker-session", f"body-{name}", bytes([0xFF, t]) + b)
+
 for t in sorted(counts):
     print(f"{t}: {counts[t]} seeds")

@@ -7,11 +7,14 @@
 //!   as SEAM-08 §3.3 L197). An undecodable body or an unknown critical extension (INV-EXT-75) is never ignored.
 //! - **Valid sequences (PRESERVE):** a golden HELLO opens the session; DENY, a PING in between and three CONTINUEs are
 //!   all read as the worker sent them.
-//! - **Allocation bound:** the worst body a worker can send at `max_control_body` is an `extensions` flood (prost
-//!   decodes the map into a `BTreeMap`, about 130 bytes per 6-7 wire bytes; the bodies have no other map or repeated
-//!   field). The pre-registered bound is 32 × (24 + `max_control_body`) per received frame (WP-M0-15 T1-03 plan,
-//!   3 November 2026), and the measured factor is printed. The design note's stricter "no allocation above the limit"
-//!   is not met; see its OP-4. A positive control (a 4096-byte `Vec` counts) runs before and after each count.
+//! - **Allocation bound (INV-EXT-76, SEAM-16 0.13):** receiving and reading one worker frame allocates at most
+//!   `24 + max_control_body` bytes beyond the session's receive buffer, the design note's "no allocation above the
+//!   limit" (OP-4, closed by 0.13). It is asserted for every worst case: an `extensions` flood (refused at its 17th
+//!   entry), 16 entries beside a body-filling string, a body-filling `bytes` field, and growing duplicate strings.
+//!   The broker reads bodies in place (`rpc::recv`), so each frame should allocate nothing proportional to its body:
+//!   that is asserted too, as at most 4 KiB (the fixed per-frame cost of the reply and a 256-byte reason), so a
+//!   regression that copies a body fails. A positive control (a 4096-byte `Vec` counts) runs before and after each
+//!   count. Under 0.12's prost decoding the flood allocated 19.81 × the limit (#434).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -47,8 +50,9 @@ const PEER: ExpectedPeer = ExpectedPeer {
     pid: 4242,
     uid: 1000,
 };
-/// Pre-registered allocation bound per received frame, as a multiple of `24 + max_control_body`.
-const K: u64 = 32;
+/// The most one received frame may allocate when nothing proportional to its body is allocated: the fixed cost of the
+/// broker's own messages around it (an encoded INVOKE or reply frame) and a reason bounded at 256 bytes.
+const FIXED_PER_FRAME: u64 = 4096;
 
 // ---- the scripted transport (the fuzz target's, copied: the target and this test are separate crates) ----
 
@@ -377,55 +381,146 @@ fn limit() -> u64 {
     (HEADER_LEN + DEFAULT_MAX_CONTROL_BODY as usize) as u64
 }
 
+/// A length-delimited field: `key`, the varint length, `data`.
+fn ld(key: u8, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![key];
+    let mut n = data.len();
+    while n >= 0x80 {
+        v.push(u8::try_from(n & 0x7F).unwrap() | 0x80);
+        n >>= 7;
+    }
+    v.push(u8::try_from(n).unwrap());
+    v.extend_from_slice(data);
+    v
+}
+
+/// `n` distinct 1-byte-key `extensions` entries (6 wire bytes each, value omitted).
+fn entries(n: u8) -> Vec<u8> {
+    (0..n)
+        .flat_map(|k| [0xA2, 0x06, 0x03, 0x0A, 0x01, b'a' + k])
+        .collect()
+}
+
+/// `prefix ++ ld(key, filler)`, the filler as long as fits in `max_control_body`.
+fn fill(prefix: &[u8], key: u8, byte: u8) -> Vec<u8> {
+    let max = DEFAULT_MAX_CONTROL_BODY as usize;
+    let mut len = max - prefix.len() - 4; // 1 key byte + 3 length bytes cover every length here
+    loop {
+        let mut b = prefix.to_vec();
+        b.extend_from_slice(&ld(key, &vec![byte; len]));
+        if b.len() <= max {
+            return b;
+        }
+        len -= 1;
+    }
+}
+
+/// Bytes the session allocated for one `start` (the receive buffer, LAUNCH, the HELLO, the reply). The scripted
+/// worker message is built before counting: it is the test's allocation, not the broker's.
+fn start_alloc(body: &[u8]) -> (bool, u64) {
+    let msgs = vec![(0, f(H, 0, body))];
+    control();
+    let (r, s) = count(move || start(msgs));
+    control();
+    (r.0.is_ok(), s.bytes)
+}
+
 #[test]
 fn ct_ext_19_a_worker_frame_allocates_a_bounded_amount() {
-    // baseline: a minimal HELLO costs about the session buffer (24 + max_control_body + 1)
-    control();
-    let (r, base) = count(|| start(vec![(0, f(H, 0, &hello()))]));
-    control();
-    assert!(r.0.is_ok());
-    drop(r);
+    let max = DEFAULT_MAX_CONTROL_BODY as usize;
+    let (ok, base) = start_alloc(&hello());
+    assert!(ok);
     println!(
-        "start, golden HELLO: {base:?} = {:.2} x limit",
-        base.bytes as f64 / limit() as f64
-    );
-    assert!(base.bytes * 10 <= limit() * 11, "{base:?}");
-
-    // worst case: a HELLO that is one extensions flood, accepted (no entry is critical)
-    let (body, n) = flood(hello());
-    assert!(body.len() <= DEFAULT_MAX_CONTROL_BODY as usize);
-    control();
-    let (r, s) = count(|| start(vec![(0, f(H, 0, &body))]));
-    control();
-    assert!(r.0.is_ok(), "the flooded HELLO is valid");
-    drop(r);
-    println!(
-        "start, HELLO flood ({n} entries, {} bytes): {s:?} = {:.2} x limit",
-        body.len(),
-        s.bytes as f64 / limit() as f64
-    );
-    assert!(
-        s.bytes <= K * limit(),
-        "HELLO flood: {s:?} > {K} x {}",
-        limit()
+        "start, golden HELLO: {base} bytes (the receive buffer is {} of them)",
+        HEADER_LEN + max + 1
     );
 
-    // worst case during an invocation: the result is one flood, still read as its DENY
-    let (body, n) = flood(deny());
-    let (r, _) = start(vec![(0, f(H, 0, &hello())), (0, f(R, 1, &body))]);
-    let mut sess = r.unwrap();
-    control();
-    let (out, s) = count(|| invoke(&mut sess));
-    control();
-    assert_eq!(out, Ok(deny_outcome()));
-    println!(
-        "invoke, INVOKE_RESULT flood ({n} entries, {} bytes): {s:?} = {:.2} x limit",
-        body.len(),
-        s.bytes as f64 / limit() as f64
-    );
-    assert!(
-        s.bytes <= K * limit(),
-        "result flood: {s:?} > {K} x {}",
-        limit()
-    );
+    // HELLO worst cases, each against the golden HELLO's start: the extra a worse frame allocates
+    let mut growing = Vec::new(); // duplicate sdk_version strings of growing length (8, 32, 72, ... bytes)
+    for len in (1..).map(|i: usize| i * i * 8) {
+        let field = ld(0x0A, &vec![b'v'; len]);
+        if growing.len() + field.len() > max {
+            break;
+        }
+        growing.extend_from_slice(&field);
+    }
+    let hellos: [(&str, Vec<u8>, bool); 4] = [
+        ("an extensions flood", flood(hello()).0, false),
+        (
+            "16 entries beside a body-filling string",
+            fill(&[hello(), entries(16)].concat(), 0x0A, b's'),
+            true,
+        ),
+        (
+            "a body-filling bytes field",
+            fill(&hello(), 0x22, 0x22),
+            false,
+        ),
+        (
+            "growing duplicate strings",
+            [hello(), growing].concat(),
+            true,
+        ),
+    ];
+    for (name, body, accepted) in hellos {
+        assert!(body.len() <= max, "{name}");
+        let (ok, bytes) = start_alloc(&body);
+        assert_eq!(ok, accepted, "{name}");
+        let extra = bytes.saturating_sub(base);
+        println!(
+            "start, HELLO with {name} ({} bytes): {bytes} bytes, {extra} more than the golden HELLO",
+            body.len()
+        );
+        // SEAM-16 INV-EXT-76: at most the limit, and nothing proportional to the body
+        assert!(extra <= limit(), "{name}: {extra} > {}", limit());
+        assert!(
+            extra <= FIXED_PER_FRAME,
+            "{name}: {extra} bytes: a body was copied or decoded"
+        );
+    }
+
+    // INVOKE_RESULT worst cases: the frame is read during `invoke`, with the receive buffer already allocated
+    let reason_filled = {
+        // outcome { decision { kind: DENY, reason: <as long as fits> } } beside 16 entries
+        let mut len = max - 16 * 6 - 12;
+        loop {
+            let d = [vec![0x08, 0x02], ld(0x12, &vec![b'r'; len])].concat();
+            let b = [ld(0x0A, &ld(0x0A, &d)), entries(16)].concat();
+            if b.len() <= max {
+                break b;
+            }
+            len -= 1;
+        }
+    };
+    let results: [(&str, Vec<u8>, bool); 2] = [
+        ("an extensions flood", flood(deny()).0, false),
+        (
+            "16 entries beside a body-filling reason",
+            reason_filled,
+            true,
+        ),
+    ];
+    for (name, body, accepted) in results {
+        assert!(body.len() <= max, "{name}");
+        let (r, _) = start(vec![(0, f(H, 0, &hello())), (0, f(R, 1, &body))]);
+        let mut sess = r.unwrap();
+        control();
+        let (out, s) = count(|| invoke(&mut sess));
+        control();
+        assert_eq!(
+            matches!(out, Ok(GateOutcome::Deny { .. })),
+            accepted,
+            "{name}: {out:?}"
+        );
+        println!(
+            "invoke, INVOKE_RESULT with {name} ({} bytes): {} bytes",
+            body.len(),
+            s.bytes
+        );
+        assert!(s.bytes <= limit(), "{name}: {s:?} > {}", limit());
+        assert!(
+            s.bytes <= FIXED_PER_FRAME,
+            "{name}: {s:?}: a body was copied or decoded"
+        );
+    }
 }
