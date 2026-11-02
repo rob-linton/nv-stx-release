@@ -175,18 +175,22 @@ pub struct TypedBuf<C: BufferClass, V = Unverified> {
     slot: SlotRef,
     scope: OwnerScope,
     len: u64,
+    /// The slot's capacity, recorded at mint (0.9): the bound of every `set_written`, never a caller argument.
+    capacity: u64,
     _p: PhantomData<(C, V)>,
 }
 
 impl<C: BufferClass, V> TypedBuf<C, V> {
     /// Only this crate's sealed paths will mint buffers (the broker and the sealed verifiers, as they arrive). Until
-    /// then the constructor exists only for this crate's tests, so no build has any way to mint a buffer.
+    /// then the constructor exists only for this crate's tests, so no build has any way to mint a buffer. Its
+    /// capacity is `len`; a test that needs more room mints through `crate::mint::mint`.
     #[cfg(test)]
     pub(crate) fn new(slot: SlotRef, scope: OwnerScope, len: u64) -> Self {
         Self {
             slot,
             scope,
             len,
+            capacity: len,
             _p: PhantomData,
         }
     }
@@ -205,6 +209,10 @@ impl<C: BufferClass, V> TypedBuf<C, V> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// The slot capacity recorded at mint: the bound of `len` (§3.4 rules (d) and (g)).
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
     /// This buffer's bytes in its slot memory: exactly the first `len` bytes, never more. `None` when `slot_mem` is
     /// shorter than `len` (or `len` does not fit `usize`).
     // SEAM-09 INV-TR-05: a view never reaches past what the current owner wrote, so a reused slot's earlier bytes
@@ -217,13 +225,42 @@ impl<C: BufferClass, V> TypedBuf<C, V> {
 impl<C: BufferClass> TypedBuf<C, Unverified> {
     /// The broker constructor's body (`crate::mint::mint`): `Unverified` only, so no build can mint `Verified`.
     #[cfg(any(test, feature = "mint"))]
-    pub(crate) fn unverified(slot: SlotRef, scope: OwnerScope, len: u64) -> Self {
+    pub(crate) fn unverified(slot: SlotRef, scope: OwnerScope, len: u64, capacity: u64) -> Self {
         Self {
             slot,
             scope,
             len,
+            capacity,
             _p: PhantomData,
         }
+    }
+
+    /// The kernel broker's write count (§3.4 rule (g), 0.9): raises `len` to `n`, the bytes the broker has now written
+    /// for this owner, when `len ≤ n ≤ capacity` (the capacity `mint` recorded). A decrease or a value above the
+    /// capacity is refused and the buffer is unchanged. Only on `Unverified` buffers and only behind `mint` (so only
+    /// the kernel can call it); `&mut self`, so no view of this buffer is outstanding while `len` moves.
+    ///
+    /// The buffer cannot know which bytes were written: the kernel raises `len` only over bytes it wrote for this
+    /// owner, and the INV-TR-05 clear before every `mint` means even a wrong value exposes only zeros or this owner's
+    /// bytes, never another owner's.
+    ///
+    /// # Errors
+    /// [`crate::mint::MintError::WrittenBelowLen`] or [`crate::mint::MintError::LenExceedsCapacity`].
+    #[cfg(any(test, feature = "mint"))]
+    pub fn set_written(&mut self, n: u64) -> Result<(), crate::mint::MintError> {
+        // SEAM-09 INV-TR-01: the length only grows, so bytes already handed to this owner's readers never shrink away.
+        if n < self.len {
+            return Err(crate::mint::MintError::WrittenBelowLen { len: self.len, n });
+        }
+        // SEAM-09 INV-TR-05: never more than the slot holds, bounded by the capacity recorded at mint (rule (d)).
+        if n > self.capacity {
+            return Err(crate::mint::MintError::LenExceedsCapacity {
+                len: n,
+                capacity: self.capacity,
+            });
+        }
+        self.len = n;
+        Ok(())
     }
 }
 
