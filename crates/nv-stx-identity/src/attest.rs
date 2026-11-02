@@ -21,7 +21,7 @@ use aws_lc_rs::signature::{
 };
 
 use crate::evidence::{
-    ChallengeStore, EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, limits,
+    ChallengeStore, EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, TrustRoot, limits,
 };
 use crate::policy::{Measurement, ReferenceSet};
 
@@ -155,6 +155,10 @@ pub struct ParsedEvidence {
     pub measurements: Vec<Measurement>,
     /// Security version.
     pub security_version: u64,
+    /// The signer the signed bytes themselves name, for a format that names it (`Tpm20QuoteV1`
+    /// `qualifiedSigner`, SEAM-13 0.15); `None` for a format that does not. Check 5 requires it to equal the name
+    /// [`EvidenceParser::signer_key`] derives from the verifying key's public area (INV-ID-53).
+    pub signer_name: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for ParsedEvidence {
@@ -166,8 +170,19 @@ impl fmt::Debug for ParsedEvidence {
             .field("task", &self.task)
             .field("measurements", &self.measurements.len())
             .field("security_version", &self.security_version)
+            .field("signer_name_len", &self.signer_name.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
+}
+
+/// A signing key as its format names it: the name the signed bytes carry, and the point the signature verifies
+/// with, both derived from one public area (SEAM-13 0.15, INV-ID-53).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerKey {
+    /// The format's name for the key (`Tpm20QuoteV1`: `nameAlg ‖ H(TPMT_PUBLIC)`).
+    pub name: Vec<u8>,
+    /// The verifying key as an uncompressed SEC 1 point.
+    pub sec1_point: Vec<u8>,
 }
 
 /// Why a parser produced nothing.
@@ -187,6 +202,12 @@ pub trait EvidenceParser {
     fn format(&self) -> EvidenceFormat;
     /// Locate the fields of `vendor_evidence`; never succeed on a partial parse.
     fn parse(&self, vendor_evidence: &[u8]) -> Result<ParsedEvidence, ParseError>;
+    /// Derive the signer's name and verifying point from its public area (the chain step's
+    /// [`DeviceKey::signer_public`]), for a format whose signed bytes name their signer. A format that names no
+    /// signer keeps this default, which refuses: the pipeline then fails a chain result that carries a public area.
+    fn signer_key(&self, _public_area: &[u8]) -> Result<SignerKey, ParseError> {
+        Err(ParseError::Malformed)
+    }
 }
 
 /// Opaque device identity from the NVIDIA chain (SEAM-13 §3.8 `VerifiedClaims.device_identity`).
@@ -201,6 +222,12 @@ pub struct DeviceKey {
     /// Device public key in the form `aws_lc_rs::signature::UnparsedPublicKey` takes for ECDSA
     /// (uncompressed SEC 1 point).
     pub public_key: Vec<u8>,
+    /// The signer's public area as the chain step validated it (`Tpm20QuoteV1`: the AK's `TPMT_PUBLIC`), for a
+    /// format whose signed bytes name their signer; `None` otherwise. The pipeline derives the name and the point
+    /// from these bytes itself (INV-ID-53), so a chain step cannot pair one key's name with another key.
+    pub signer_public: Option<Vec<u8>>,
+    /// The root the chain reached (SEAM-13 §3.27.1 item 8); required for `Tpm20QuoteV1`, `None` for NVIDIA evidence.
+    pub trust_root: Option<TrustRoot>,
 }
 
 /// Validates the device certificate chain to a pinned NVIDIA root with collateral within its
@@ -283,6 +310,9 @@ pub struct VerifiedEvidence {
     pub measurements: Vec<Measurement>,
     /// Device evidence signature algorithm (`None` for `DevelopmentNone`).
     pub signature_alg: Option<SigAlg>,
+    /// The root the evidence chained to (SEAM-13 §3.27.1 item 8; always `Some` for `Tpm20QuoteV1`, `None` for
+    /// NVIDIA evidence and `DevelopmentNone`).
+    pub trust_root: Option<TrustRoot>,
 }
 
 const fn fail(code: IdCode, check: u8) -> VerifyError {
@@ -332,6 +362,7 @@ pub fn verify_evidence<T: IdentityTypes>(
             hardware_measured: false,
             measurements: Vec::new(),
             signature_alg: None,
+            trust_root: None,
         });
     }
 
@@ -374,11 +405,38 @@ pub fn verify_evidence<T: IdentityTypes>(
             IdCode::CollateralStale => fail(IdCode::CollateralStale, 4),
             _ => fail(IdCode::CertChainInvalid, 4),
         })?;
+    // SEAM-13 INV-ID-53: a TPM quote's chain must say which root it reached (§3.27.1 item 8); a chain that cannot
+    // name its root is not a validated chain for this format.
+    if b.format == EvidenceFormat::Tpm20QuoteV1 && device.trust_root.is_none() {
+        return Err(fail(IdCode::CertChainInvalid, 4));
+    }
 
     // Check 5: the device signature over the signed bytes.
     UnparsedPublicKey::new(parsed.signature_alg.verification(), &device.public_key)
         .verify(&parsed.signed_bytes, &parsed.signature)
         .map_err(|_| fail(IdCode::EvidenceSignatureInvalid, 5))?;
+    // SEAM-13 INV-ID-53: when the signed bytes name their signer, that name is the verifying key's own. The name and
+    // the point both come from the chain step's public area through this format's parser, so a chain step cannot
+    // pair one key's name with another key; a name or a public area on one side only fails.
+    match (&parsed.signer_name, &device.signer_public) {
+        (None, None) => {}
+        (Some(named), Some(public_area)) => {
+            let signer = v
+                .parser
+                .signer_key(public_area)
+                .map_err(|_| fail(IdCode::EvidenceSignatureInvalid, 5))?;
+            if verify_slices_are_equal(&signer.sec1_point, &device.public_key).is_err()
+                || verify_slices_are_equal(&signer.name, named).is_err()
+            {
+                return Err(fail(IdCode::EvidenceSignatureInvalid, 5));
+            }
+        }
+        _ => return Err(fail(IdCode::EvidenceSignatureInvalid, 5)),
+    }
+    if b.format == EvidenceFormat::Tpm20QuoteV1 && parsed.signer_name.is_none() {
+        // SEAM-13 INV-ID-53: a TPM quote always names its signer; a parser that dropped it is not this format.
+        return Err(fail(IdCode::EvidenceSignatureInvalid, 5));
+    }
 
     // Check 6: task/target correlation.
     if parsed.task != *v.requested {
@@ -409,6 +467,7 @@ pub fn verify_evidence<T: IdentityTypes>(
         hardware_measured: v.domain == TrustDomainKind::Production,
         measurements: parsed.measurements,
         signature_alg: Some(parsed.signature_alg),
+        trust_root: device.trust_root,
     })
 }
 
@@ -500,6 +559,7 @@ mod tests {
                 task: TaskCorrelation { task_id, target },
                 measurements,
                 security_version: sv,
+                signer_name: None,
             })
         }
     }
@@ -524,6 +584,8 @@ mod tests {
             Ok(DeviceKey {
                 identity: DeviceIdentity(self.identity.clone()),
                 public_key: self.device_pub.clone(),
+                signer_public: None,
+                trust_root: None,
             })
         }
     }
