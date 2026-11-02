@@ -207,7 +207,7 @@ fn a_reservation_the_pool_refuses_is_undone() {
 fn streams_are_bounded_by_admission() {
     let mut s = CreditScheduler::new(64, 0).unwrap();
     let mut id = 0;
-    while s.admit(id, ns((id % 5) as u8), D, FREE).is_ok() {
+    while s.admit(id, ns((id % 5) as u8 + 1), D, FREE).is_ok() {
         id += 1;
     }
     assert_eq!(s.streams(), 64 / MIN_GRANTS as usize);
@@ -247,7 +247,8 @@ fn random_traffic_never_breaks_the_invariants() {
             match rng.below(10) {
                 0 | 1 => {
                     let class = if rng.below(4) == 0 { C } else { D };
-                    match s.admit(next_id, ns(rng.below(6) as u8), class, pool_free) {
+                    // Namespace bytes 1..=6: an all-zero ID is invalid (SEAM-02).
+                    match s.admit(next_id, ns(rng.below(6) as u8 + 1), class, pool_free) {
                         Ok(n) => {
                             pool_free -= n;
                             live.push(next_id);
