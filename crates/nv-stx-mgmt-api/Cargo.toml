@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+nv-stx-errors = { workspace = true, features = ["serde"] }  # L0; the SEAM-20 §3.21 Problem model (SEAM-17 §3.8)
 serde = { workspace = true }
 
 [dev-dependencies]
@@ -21,7 +22,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-17"]
-seams-consumed = []
+seams-consumed = ["SEAM-20"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"

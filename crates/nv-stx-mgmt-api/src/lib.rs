@@ -12,7 +12,15 @@
 
 #[cfg(feature = "dev")]
 pub mod dev;
+pub mod meta;
 pub mod upgrade;
 
+/// The management problem document (SEAM-17 §3.8 uses SEAM-20 §3.21 unchanged). Defined once, in `nv-stx-errors`
+/// (SEAM-20 §3.1 `map/problem.rs`), and re-exported here so management code has one import path.
+pub use nv_stx_errors::map::problem::{
+    FieldError, ParamValue, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    ProblemRuleViolation,
+};
+
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-17-management-api.md`).
-pub const SEAM_VERSION: &str = "0.7";
+pub const SEAM_VERSION: &str = "0.8";
