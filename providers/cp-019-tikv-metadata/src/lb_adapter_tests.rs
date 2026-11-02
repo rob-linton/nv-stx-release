@@ -323,3 +323,170 @@ fn deny_a_malformed_request_before_any_lookup() {
     a.lookup_credential(&lb(), &request(0x45, 7, AKID)).unwrap();
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
 }
+
+// --- part 2b: the sealed fixture and the #493 review follow-ups -----------------------------------------------------
+
+fn fixture() -> crate::test_doubles::LbAdapterFixture {
+    use crate::test_doubles::{FixtureCredential, FixtureParts, LbAdapterFixture};
+    LbAdapterFixture::for_test(FixtureParts {
+        endpoints: vec![(
+            endpoint(0x45),
+            EndpointGeneration::new(7).unwrap(),
+            scope(0x11, 0x22),
+        )],
+        assignments: vec![(NodeId::from_bytes([0x4C; 16]).unwrap(), scope(0x11, 0x22))],
+        credentials: vec![FixtureCredential {
+            scope: scope(0x11, 0x22),
+            access_key_id: AKID.to_string(),
+            credential_id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            principal_id: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+            secret: zeroize::Zeroizing::new(secret()),
+        }],
+        now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
+        ring_key: zeroize::Zeroizing::new(RING_KEY),
+    })
+    .unwrap()
+}
+
+#[test]
+fn the_sealed_fixture_serves_the_real_adapter_both_halves() {
+    let fx = fixture();
+    assert_eq!(crate::test_doubles::LbAdapterFixture::marker_len(), 24);
+    let a = LbAdapter::new(&fx, &fx, RecordCredentialAuthority::new(&fx, &fx, &fx));
+    // PRESERVE: the assigned LB gets the fixture credential's real date-scoped key
+    let bytes = a.lookup_credential(&lb(), &request(0x45, 7, AKID)).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    // DENY: an unassigned LB, a stale endpoint generation, an unknown key
+    assert_eq!(
+        code(a.lookup_credential(&peer(0x4D, ServiceRole::Lb), &request(0x45, 7, AKID))),
+        auz::AUZ_SERVICE_NOT_ASSIGNED
+    );
+    assert_eq!(
+        code(a.lookup_credential(&lb(), &request(0x45, 6, AKID))),
+        auz::AUZ_SERVICE_NOT_ASSIGNED
+    );
+    assert_eq!(
+        code(a.lookup_credential(&lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+}
+
+#[test]
+fn follow_up_an_unencodable_answer_is_internal() {
+    // an answer no real CredentialRestriction can produce (65 buckets): the encoder refuses it
+    let mut k = [0u8; 32];
+    k[0] = 1;
+    let bad = CredentialAnswer {
+        k_signing: SigningKey::new(k),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+        },
+        principal: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+        namespace_id: scope(0x11, 0x22).namespace,
+        restriction: Some((
+            (1..=65u8)
+                .map(|b| nv_stx_types::id::BucketId::from_bytes([b; 16]).unwrap())
+                .collect(),
+            vec![],
+        )),
+        not_after_ms: 9,
+    };
+    assert_eq!(
+        super::encode_answer(&bad).expect_err("refused").code(),
+        err::ERR_INTERNAL
+    );
+}
+
+/// An authority that answers for another namespace (an invariant break the adapter must catch and record).
+struct WrongNamespace;
+
+impl CredentialAuthority for WrongNamespace {
+    fn derive(
+        &self,
+        _scope: NamespaceScope,
+        _akid: &[u8],
+        _date: [u8; 8],
+        _region: &str,
+        _caller: &ServiceInstanceRef,
+    ) -> Result<nv_stx_auth::s3cred::DerivedSigningKey, AuthError> {
+        Ok(nv_stx_auth::s3cred::DerivedSigningKey {
+            k_signing: zeroize::Zeroizing::new([0x6b; 32]),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            principal: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+            namespace_id: scope(0x11, 0x23).namespace,
+            restriction: None,
+            not_after_ms: 9,
+        })
+    }
+}
+
+/// A test-only subscriber recording every ERROR event's fields as text.
+#[derive(Default)]
+struct ErrorLog(std::sync::Mutex<Vec<String>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+impl tracing::Subscriber for ErrorLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        if *e.metadata().level() == tracing::Level::ERROR {
+            let mut f = Fields(String::new());
+            e.record(&mut f);
+            self.0.lock().unwrap().push(f.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn follow_up_a_namespace_mismatch_is_recorded_without_the_key() {
+    let log = std::sync::Arc::new(ErrorLog::default());
+    let a = LbAdapter::new(Endpoints, Assignments, WrongNamespace);
+    let r = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        a.lookup_credential(&lb(), &request(0x45, 7, AKID))
+    });
+    // DENY: refused like an unassigned endpoint, never answered
+    assert_eq!(code(r), auz::AUZ_SERVICE_NOT_ASSIGNED);
+    let events = log.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let e = &events[0];
+    assert!(
+        e.contains("endpoint=")
+            && e.contains("endpoint_namespace=")
+            && e.contains("answer_namespace=")
+    );
+    // the key bytes (0x6b = 107) never reach the record
+    assert!(!e.contains("107") && !e.contains("6b6b"), "{e}");
+}
+
+#[test]
+fn follow_up_signing_key_from_bytes_copies_exactly() {
+    let src = zeroize::Zeroizing::new([0x2a; 32]);
+    let k = SigningKey::from_bytes(&src);
+    assert_eq!(k.expose(), &*src);
+    // the source stays with its owner (here a Zeroizing, wiped when it drops)
+    assert_eq!(src[0], 0x2a);
+}

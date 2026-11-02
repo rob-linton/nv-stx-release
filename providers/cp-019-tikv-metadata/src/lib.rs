@@ -11,3 +11,6 @@
 pub mod authority;
 pub mod client;
 pub mod lb_adapter;
+/// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
+#[cfg(any(test, feature = "test-doubles"))]
+pub mod test_doubles;
