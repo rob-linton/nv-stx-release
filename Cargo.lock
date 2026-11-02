@@ -1758,6 +1758,8 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
+ "nv-stx-metadata",
+ "nv-stx-types",
  "object",
  "rcgen",
  "rustix",

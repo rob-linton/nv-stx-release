@@ -28,6 +28,9 @@ link-mode      = "static"
 # tonic 0.12 builds the meta-plane TLS client with the process-default provider (SEAM-01 INV-WS-10).
 [dependencies]
 nv-stx-errors = { workspace = true }
+# D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
+nv-stx-metadata = { workspace = true }
+nv-stx-types    = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
 
