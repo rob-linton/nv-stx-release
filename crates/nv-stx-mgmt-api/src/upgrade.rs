@@ -10,8 +10,8 @@
 
 use crate::Problem;
 use crate::meta::ResourceMeta;
-use nv_stx_errors::Effect;
 use nv_stx_errors::map::problem::ProblemReconcileKind;
+use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
 use nv_stx_types::id::OperationId;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
@@ -409,7 +409,8 @@ pub enum ViewInconsistent {
     ArtifactKind,
     /// A failed or uncertain state without `failure`, or `failure` in any other state.
     FailurePresence,
-    /// `activation_uncertain` whose `failure` is not `effect: unknown` with `reconcile {operation, upgrade_id}`.
+    /// `activation_uncertain` whose `failure` is not an `outcome_unknown` problem with `effect: unknown` and
+    /// `reconcile {operation, upgrade_id}`.
     UncertainOutcome,
 }
 
@@ -445,7 +446,10 @@ impl UpgradeView {
         // SEAM-17 INV-MGT-17: the outcome after the unsafe boundary is established by the loaded digest, never assumed
         if self.state == S::ActivationUncertain {
             let ok = self.failure.as_ref().is_some_and(|p| {
-                p.effect == Effect::Unknown
+                // the kind is outcome_unknown, not merely some kind with an unknown effect (`internal` can carry
+                // one, SEAM-20 §3.17); compared with the generated public code, never a literal (SEAM-17 0.11)
+                p.code == ErrorKind::OutcomeUnknown.public_code()
+                    && p.effect == Effect::Unknown
                     && p.reconcile
                         .as_ref()
                         .is_some_and(|r| r.kind == ProblemReconcileKind::Operation && r.id == id)
@@ -910,6 +914,28 @@ mod tests {
             ))
             .check(),
             Err(ViewInconsistent::UncertainOutcome)
+        );
+        // an unknown effect from another kind (`internal`, SEAM-20 §3.17), reconciled by this operation, is still
+        // not the uncertain outcome (SEAM-17 0.11; nv-stx's follow-up to #428): only the kind (`code`, with its
+        // `type` and `title`) differs from the PRESERVE fixture
+        let pass = view_json("activation_uncertain", true, None);
+        let mut internal = uncertain_problem(pass["id"].as_str().unwrap());
+        internal["type"] = serde_json::json!("urn:nv-stx:problem:internal");
+        internal["title"] = serde_json::json!("Internal error");
+        internal["code"] = serde_json::json!("internal");
+        assert_eq!(
+            decode(&view_json("activation_uncertain", true, Some(internal))).check(),
+            Err(ViewInconsistent::UncertainOutcome)
+        );
+        // PRESERVE twin: the same view with the outcome_unknown fixture passes, so the refusal above is the kind alone
+        assert_eq!(
+            decode(&view_json(
+                "activation_uncertain",
+                true,
+                Some(uncertain_problem(pass["id"].as_str().unwrap()))
+            ))
+            .check(),
+            Ok(())
         );
         // strict member types still refuse at decode
         for (k, bad) in [

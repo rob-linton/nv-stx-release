@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.10 (draft for M0 freeze) |
+| Version | 0.11 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -1430,7 +1430,8 @@ client may report one that does:
 - `unsafe_boundary_passed` equals whether `state` is at or past `installing`, and `request.artifact_kind` is `core`.
 - `failure` is present in exactly three states: `failed_before_boundary`, `failed_after_boundary` and
   `activation_uncertain`.
-  - For `activation_uncertain` it is an `outcome_unknown` problem with `effect: "unknown"` and `reconcile` of
+  - For `activation_uncertain` it is an `outcome_unknown` problem (its `code` is `outcome_unknown`; another kind with
+    `effect: "unknown"`, such as `internal`, is not this outcome, 0.11) with `effect: "unknown"` and `reconcile` of
     `{"kind": "operation", "id": <upgrade_id>}` (SEAM-20 §3.17). It is never reported as success or failure.
   - It is absent in every other state.
 - `from_digest`, `to_digest` and `loaded_digest_after_restart` are SEAM-02 §3.7b `ArtifactDigest`s (SEAM-19's
@@ -3299,7 +3300,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-69 | Node trust route: `PUT /v1/system/trust` without `If-Match` → 428, with a stale revision → 412; a committed change writes record `0x8011` and its audit record in one batch; the same `PUT` over the console channel is refused while `GET` succeeds in group `observe` | real-card |
 | CT-MGT-70 | Authenticated health (OD-MGT-27 (b)): an unauthenticated `GET /v1/health` on `agent.mgmt` gets the §3.8 `authentication_required` problem (kind `unauthenticated`, 401) with no pass/fail body, while the same request with a `system.read-only` session gets `{"status":"pass"}`; an expired session is refused like no session | unit + real-card |
 | CT-MGT-71 | Core-upgrade plan request JSON (§3.15, 0.9). **PRESERVE:** `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` round-trip against literal fixtures copied from the §3.15 text. Both `drain` forms and every registered check `name` are accepted. A client accepts an unknown check `name`. **DENY:** each of these is refused: an unknown field in each object, `deadline_s = 0` (field error `drain.deadline_s`), an unknown `mode`, an unknown `result`, a `detail` over 1024 bytes, and a non-`core` `artifact_kind` (`validation_failed`). **Falsification:** accepting `deadline_s = 0`, or dropping `deny_unknown_fields`, fails it | unit |
-| CT-MGT-72 | Core-upgrade view (§3.15 view rules, §3.4 flattened `ResourceMeta`). **PRESERVE:** literal views in `planned`, `installing`, `completed` (with `loaded_digest_after_restart`), `failed_before_boundary`, `failed_after_boundary` (each with a problem) and `activation_uncertain` (with its `outcome_unknown` problem) decode, pass the view rules and round-trip byte-identically. An unknown member is ignored on read and not re-emitted. **Collision (§3.4):** with every optional member present, the serialized view holds every `ResourceMeta` member and each of the view's own 11 fields as a distinct key. **DENY:** each rule is refused on its own: wrong `kind`, `id` ≠ `upgrade_id`, `lifecycle_state` ≠ `state`, a wrong `unsafe_boundary_passed`, a non-core request, a `failure` in `planned`, a failed state without `failure`, and an `activation_uncertain` whose problem is not `unknown` or reconciles another operation. A malformed digest, an unknown `state` and a numeric `revision` are refused at decode. **Falsification:** dropping the `id` or boundary rule fails it | unit |
+| CT-MGT-72 | Core-upgrade view (§3.15 view rules, §3.4 flattened `ResourceMeta`). **PRESERVE:** literal views in `planned`, `installing`, `completed` (with `loaded_digest_after_restart`), `failed_before_boundary`, `failed_after_boundary` (each with a problem) and `activation_uncertain` (with its `outcome_unknown` problem) decode, pass the view rules and round-trip byte-identically. An unknown member is ignored on read and not re-emitted. **Collision (§3.4):** with every optional member present, the serialized view holds every `ResourceMeta` member and each of the view's own 11 fields as a distinct key. **DENY:** each rule is refused on its own: wrong `kind`, `id` ≠ `upgrade_id`, `lifecycle_state` ≠ `state`, a wrong `unsafe_boundary_passed`, a non-core request, a `failure` in `planned`, a failed state without `failure`, and an `activation_uncertain` whose problem is not `unknown`, reconciles another operation, or has `effect: unknown` with a `code` other than `outcome_unknown` (an `internal` problem, 0.11). A malformed digest, an unknown `state` and a numeric `revision` are refused at decode. **Falsification:** dropping the `id` or boundary rule fails it | unit |
 
 ## 11 Related seams
 
@@ -3679,3 +3680,11 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   - **Added:** CT-MGT-72. No INV or OD is added, renumbered or retired.
   - **Code.** `nv-stx-mgmt-api::upgrade` gains `UpgradeView` (with `ResourceMeta` flattened), `CORE_UPGRADE_KIND`,
     `ViewInconsistent` and `UpgradeView::check()`. `SEAM_VERSION` moves to 0.10.
+- 0.11 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 4a; nv-stx's follow-up from the #428 review):
+  - **§3.15:** an `activation_uncertain` failure must have the `code` `outcome_unknown`. Another kind with
+    `effect: "unknown"`, such as `internal`, is not this outcome. The bullet already named the kind; 0.10's
+    `check()` did not enforce it.
+  - **CT-MGT-72:** the DENY list adds an `activation_uncertain` whose problem has `effect: unknown` and a code other
+    than `outcome_unknown`. No INV, CT or OD is added, renumbered or retired.
+  - **Code:** `UpgradeView::check()` compares the code with SEAM-20's generated
+    `ErrorKind::OutcomeUnknown.public_code()`. `SEAM_VERSION` moves to 0.11.
