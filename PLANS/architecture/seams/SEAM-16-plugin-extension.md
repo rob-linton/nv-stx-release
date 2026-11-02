@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.13 (draft for M0 freeze) |
+| Version | 0.14 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -1000,14 +1000,29 @@ pub struct PlanStep {
     pub capabilities: CapabilitySet,                // already intersected, §3.14
     pub selectors: Arc<Selectors>,
 }
-pub static EMPTY_PLAN_FLAGS: PlanFlags = PlanFlags::EMPTY;  // shared by every bucket with no binding
+// What `HookDispatcher::plan()` returns (0.14, §3.20.2). The empty plan is a value: no plan object, no `Arc`, so
+// resolving it writes no counter shared between requests (INV-EXT-77). A bound plan's refcount is shared only by
+// requests to that bucket.
+pub enum PlanRef { Empty, Bound(Arc<PipelinePlan>) }
 ```
 
 `BindingResolver` cache [PROPOSED]: key `(namespace, bucket, BindingSetGeneration, PipelineGeneration,
-PlanOperation)`, so a change of either generation invalidates the plan (OD-EXT-18); value
-`Arc<PipelinePlan>`; bounded LRU of 4,096 entries per service instance; invalidated by `binding.changed`
-(emitted by this seam's binding lifecycle transactions, §3.18.4) and `bucket.config-changed` outbox events
-(SEAM-03 §3.6.6 event classes) and by any generation mismatch observed at a guard. [ARCH] A stale nv-stx-lb or nv-stx-storage cache refreshes or rejects when its policy generation
+PlanOperation)`, so a change of either generation invalidates the plan (OD-EXT-18); value `PlanRef`.
+- **Per request thread (0.14):** a bounded LRU of 4,096 entries per request thread, which the runtime's worker
+  count bounds. The hit path takes no exclusive lock and writes no memory shared between request threads: it reads
+  the thread's own map and a shared invalidation epoch that only invalidation writes (INV-EXT-77). A miss builds the
+  plan on the calling thread.
+- **Invalidation:** by `binding.changed` (emitted by this seam's binding lifecycle transactions, §3.18.4),
+  `bucket.config-changed` outbox events (SEAM-03 §3.6.6 event classes) and any generation mismatch observed at a
+  guard. Invalidation is coarse: it advances the epoch, and every thread drops its whole map at its next lookup. A
+  plan whose build spans an invalidation serves only the request that built it and is not cached, so a newly bound
+  gate is in the next lookup's plan; that request's writes still meet G5 at W6.
+- **Why:** under 0.13, a shared map behind a lock was over the §8 1 µs from 4 concurrent threads, and an `Arc` of one
+  shared empty plan from 16 (WP-M0-15 design note OP-5).
+- **A lookup-free path is OD-EXT-35:** (a′), ruled by the SEAM-02/05 owner, is a `BindingSetPin { generation,
+  empty }` in `BucketContext`.
+
+ [ARCH] A stale nv-stx-lb or nv-stx-storage cache refreshes or rejects when its policy generation
 cannot authorize the action and never bypasses a newly enabled gate (MKT §16 L716); [PROPOSED] the
 plan's `BindingSetGeneration` is pinned at W1 (SEAM-05 `WriteContext.binding_set_generation`) and re-checked at W6
 (guard G5), and its `PipelineGeneration` is pinned at W1 as SEAM-05 `WriteContext.transform_plan.plan_generation`
@@ -2042,7 +2057,7 @@ pub struct TransformContext {
 ```rust
 // crates/nv-stx-extension-api/src/dispatch.rs   [PROPOSED]
 pub trait HookDispatcher: Send + Sync {
-    fn plan(&self, ctx: &RequestContext, op: PlanOperation) -> Result<Arc<PipelinePlan>, ExtError>;
+    fn plan(&self, ctx: &RequestContext, op: PlanOperation) -> Result<PlanRef, ExtError>; // 0.14: §3.10.1, INV-EXT-77
     async fn metadata_gate(&self, plan: &PipelinePlan, hook: HookId, input: GateInput<'_>)
         -> Result<GateDecision, ExtError>;               // aggregate over steps; first required Deny wins
     fn open_stream(&self, plan: &PipelinePlan, hook: HookId, s: StreamIdentity)
@@ -2813,6 +2828,7 @@ readiness. "Mandatory DEV-0 foundation" in §3.19.3 applies to the other provide
 | INV-EXT-74 | Chunk identifiers and dedup fingerprints exposed outside CP-009 are never unkeyed plaintext content hashes | [ARCH] (CONF §5.2 L202; MVP §10 L633) | CT-EXT-77 |
 | INV-EXT-75 | The confidential layer reuses the baseline broker, hooks and binding/job/receipt schemas; every EXT record and message reserves a critical-flagged `extensions` map so those additions need no second framework | [ARCH] reuse (CONF preamble L9; MVP §4 L330); extension map [PROPOSED] | CT-EXT-03 |
 | INV-EXT-76 | Receiving and reading one worker frame allocates at most `24 + max_control_body` bytes beyond the session's receive buffer (allocated once per session): the broker reads worker bodies in place, never materializes their `extensions` map, and refuses a message over the 16-entry cap (§3.12.2). Tenant code cannot make the broker allocate in proportion to what it sends | [PROPOSED] (0.13; WP-M0-15 T1-03 OP-4: under prost decoding a 64 KiB `extensions` flood allocated 19.81 × the limit, one entry beside a body-filling string 1.009 ×, a body-filling `bytes` field 1.999 ×) | CT-EXT-84 |
+| INV-EXT-77 | The empty-plan path takes no exclusive lock and writes no memory shared between request threads, so its cost does not grow with request concurrency: `plan()` returns `PlanRef::Empty` as a value, and the resolver's hit path reads only the calling thread's map and a shared invalidation epoch. A bound bucket's plan is outside this rule: its `Arc` refcount is shared by requests to that bucket | [PROPOSED] (0.14; WP-M0-15 OP-5: under 0.13 a locked shared map was over 1 µs p99 from 4 threads and an `Arc` of one shared empty plan from 16, on a 64-thread x86_64 builder) | CT-EXT-43 |
 
 ## 5 Versioning and compatibility
 
@@ -2952,7 +2968,7 @@ Trusted providers in shared processes are part of the baseline TCB [ARCH] (MVP �
 |---|---|---|
 | Empty and metadata-hook overhead | Measured in M0 and part of its exit evidence | [ARCH] (MVP §21 L1570) |
 | No-binding fast path | Cached empty plan; no worker RPC, body copy or lookup; measured | [ARCH] (MKT §12 L600; MVP §18 L1257) |
-| Target for the empty plan | One cache lookup and no heap allocation per request; ≤ 1 µs p99 added on BF3 Arm cores | [PROPOSED], M0 measurement |
+| Target for the empty plan | One cache lookup and no heap allocation per request; ≤ 1 µs p99 added on BF3 Arm cores, and not growing with concurrency: ≤ 1 µs p99 added at 16 concurrent request threads, the BF3's core count (0.14) | [PROPOSED], M0 measurement |
 | Metadata gates | Small bounded invocation; bulk payload keeps its accelerated route | [ARCH] (MKT §12 L601) |
 | Body inspection | Bounded streaming buffers or qualified mapped windows; copies, memory bandwidth, isolation and compute accounted | [ARCH] (MKT §12 L603) |
 | Trusted providers | Direct/batched, no mandatory per-chunk RPC or cross-process copy; benchmark against the direct path | [ARCH] (MKT §12 L606; MVP §4 L343) |
@@ -3055,7 +3071,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-40 | Fan-out, hop count and cycle bounds; generated prefixes excluded by default; no self-trigger loop | real-card | M1 |
 | CT-EXT-41 | Consumer behind retained outbox history becomes `Suspended(feed-gap)`; no silent skip | real-card | M1 |
 | CT-EXT-42 | LB restart and LB member failover neither erase plugin state nor revive cancelled jobs | real-card (restart), multi-card (failover) | M1 |
-| CT-EXT-43 | No-binding fast path overhead measured; standard DELETE/LIST/GET continue with unrelated packages disabled | real-card | M0 (measure), M1 |
+| CT-EXT-43 | No-binding fast path overhead measured; standard DELETE/LIST/GET continue with unrelated packages disabled. Since 0.14 (INV-EXT-77) also under concurrency: ≤ 1 µs p99 added at 16 concurrent request threads (the BF3's cores). Off card, `hook_overhead m3c` checks the same arm at 1-32 threads on a builder; that is builder evidence and never satisfies the real-card row | real-card | M0 (measure), M1 |
 | CT-EXT-44 | Selected but missing provider returns `EXT_PROVIDER_MISSING` (`plugin_missing`) and a failed one `EXT_PROVIDER_UNAVAILABLE` (`provider_unavailable`); no `none`, raw or weaker fallback | real-card | DEV-3 |
 | CT-EXT-45 | Eight dedup/compression/encryption combinations with unselected packages physically absent; no KMS call on `none` (MVP §18 test 34) | real-card | M1 |
 | CT-EXT-46 | Trusted providers: measured dispatch per batch; no per-chunk RPC/copy; `cdylib` vs static comparison | real-card | M0 |
@@ -3167,6 +3183,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-32 | Is a third-party dependency-policy (cargo-deny) gate required to admit a plugin artifact, and against which policy (0.10; nv-stx4's question on #294, slice 2b of WP-D1-06 task 4)? A plugin project has no workspace `deny.toml`, so today a plugin build record cannot claim the gate | (a) required in Production and optional in Development (recorded as not run), against the SEAM-01 plugin floor `schemas/workspace/plugin-deny.v1.toml` (SEAM-01 OD-WS-22: the workspace's advisory, ban, licence and source rules at least as strictly, shipped byte for byte by the template, its digest in the build record's `dependency_policy`); (b) required in both modes; (c) not an admission requirement | (a): the third-party graph is part of what an installing authority admits (V8 native dependencies, the unsafe inventory, INV-EXT-58), and a policy the author can edit proves nothing to the verifier. Development keeps the PDK loop usable, and the record says the gate did not run instead of claiming it. Decided with SEAM-01 (OD-WS-22, nv-stx, 2 Nov 2026) | M0, with SEAM-01 OD-WS-22 |
 | OD-EXT-33 | How does V8 match an entrypoint's `DT_NEEDED` name to a declared `native_dependencies[]` entry (0.11, §3.6.1)? | (a) `native_dependency` gains a required `soname`, matched exactly; (b) match `lib<name>.so[.N]` from `name`; (c) match against the dependency file's own `DT_SONAME` | (a): exact and decidable from the manifest alone; (b) guesses a naming convention a library need not follow; (c) needs the dependency bytes, which a package does not carry. Adding a required field inside v1 is safe before the freeze because no package declares a native dependency yet (pack writes `[]`). Slot agreed with nv-stx, 2 Nov 2026 | M0 |
 | OD-EXT-34 | Where does the verifier get V11's "current ceilings" at staging (0.11)? `VerificationPolicy` carries none, `CapabilityCeilings`/`InstallAuthority` exist only in the §3.6 sketch, and no capability registry is machine-readable | (a) SEAM-19 `VerificationPolicy` gains the ceilings (install authority, admissible capabilities per class, worker-resource maxima) supplied by nv-stx-agent from node and system policy, against a machine-readable SEAM-16 capability registry; absent ceilings refuse; (b) the verifier checks only the platform registry and the §3.30 sandbox maxima, and tenant ceilings only at installation; (c) V11 moves wholly to installation | (a): the row says ceilings are checked at verification and again at installation, and only (a) gives the verifier something to check; a missing input refuses instead of passing. Needs SEAM-19 (policy type) and SEAM-21 (resource ceilings). Until decided, V11 is not implemented and step 8 refuses every plugin and provider | M0 |
+| OD-EXT-35 | Can the zero-plugin path skip the plan lookup (0.14)? SEAM-02 `BucketContext` carries no `BindingSetGeneration`, while SEAM-05 `WriteContext` pins one at W1 (SEAM-05 §3.6) and guard G5 re-checks it at W6, so "this bucket has no binding" is learnt only from the resolver's cache | (a) `BucketContext` carries `binding_set_generation` with 0 reserved for "never bound"; (a′) `BucketContext` carries `binding_set: BindingSetPin { generation: BindingSetGeneration, empty: bool }` (DM-CBE): the generation starts at 1 at bucket creation and every bind or unbind advances it, `empty` is derived from the same pinned set at mint, the request path takes `PlanRef::Empty` without a lookup when `empty`, and G5 re-checks the generation at W6 as today, so a bind landing between mint and commit is refused; (b) a separate `has_bindings` flag beside the generation; (c) keep the lookup (INV-EXT-77 already keeps it flat) | **(a′)**, ruled by lane nv-stx as SEAM-02/SEAM-05 owner (3 November 2026): (a)'s single source of truth without a sentinel, because SEAM-02 INV-DM-22 makes every generation a `NonZeroU64` starting at 1. SEAM-02 (the field, DM-CBE, a CT with both halves) and SEAM-05 (the W1 pin names `binding_set`) are nv-stx's to write, after its D36 S2b-2 skeleton PRs; this OD closes against that text. 0.14 does not wait for it | M0 |
 
 ### 12.1 M0 resolution proposals for WP-M0-18 (Gate B) and the other M0 rows
 
@@ -3325,6 +3342,7 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 |---|---|
 | Kernel plus versioned extension contracts from the first implementation; kernel functions | MVP §1 L12; MVP §20 L1432-L1438 |
 | The worker-message `extensions` cap and the in-place reader (§3.12.1, §3.12.2, INV-EXT-76, CT-EXT-84) | WP-M0-15 design note OP-4 (T1-03, #434); XO GO, 3 November 2026; allocation measured with `nv-stx-alloc-count` (SEAM-01 CT-WS-56) |
+| `PlanRef`, the per-thread plan cache and the concurrency criterion (§3.10.1, §3.20.2, §8, INV-EXT-77, CT-EXT-43, OD-EXT-35) | WP-M0-15 design note OP-5 (M3c, #452); XO GO, 3 November 2026 ("D36 hot-path work"); `hook_overhead m3c` builder runs `evidence/runs/wp-m0-15-m3c-builder-20261103/` and `evidence/runs/seam16-0.14-m3c-builder-20261103/` (builder evidence, not card evidence) |
 | Five subsystem contracts are part of M0/M1 | MVP §4 L300 |
 | Contracts are proposed greenfield | CHECK L140-L144, L153 |
 | Plugin authority, mandatory providers, tenant installation, bucket ownership and optional RDMA-compatible execution are consistent across MVP, MKT and CPD | CHECK §Reviewed Areas L103 |
@@ -3417,3 +3435,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.11 | 2 November 2026 | V8's extension part made checkable, lane nv-stx6, with SEAM-19 0.19 (slots agreed with nv-stx). New §3.6.1 gives four byte rules run first in step 8 for plugins and process providers: (a) every entrypoint bound to a SEAM-01 build record, (b) a C++ runtime `DT_NEEDED` only when declared as a native dependency (nv-stx ruling), (c) every other `DT_NEEDED` in the glibc base set or declared, (d) no ELF or `#!` file outside `bin/` and `lib/`. `native_dependencies[]` gains a required `soname` (OD-EXT-33, default (a)). OD-EXT-34 opened for V11's ceiling source at staging; V11 stays unimplemented until it is decided, so step 8 still refuses every plugin and provider. CT-EXT-83 added. §3.4.2 `abi`: while `nvwk` has one version, `abi.worker_rpc` is the single string `"<rpc_version>.0"` (`"1.0"`), reconciling the `{min, max}` wording with SEAM-19's one-string `abi_version` (nv-stx4's D4 on pack slice 3) |
 | 0.12 | 2 November 2026 | One spelling for the development data-disk qualifier (OQ-D1-10, SEAM-16 half; owed to nv-stx4's WP-D2-11 evidence-bundle linter). §9 and CT-EXT-72 used the label `dev-only:host-nvmeof`, while run records carry SEAM-01 §3.20's registered `dev_limitations` value `data-disk-nvme-of-host-exported` (`nv-stx-testkit::evidence::DEV_LIMITATIONS`); two spellings let a linter and a reader disagree on whether a storage-backed fsp01 result is labelled. §9 (preamble and the DEV-0..DEV-2 rows) and CT-EXT-72 now cite the SEAM-01 value only; CT-EXT-72's labels are `real-card`, `multi-card` and `unit`, plus that limitation for storage-backed results. No INV, CT or OD ID added or retired; CT-EXT-72's level and stage unchanged. OQ-D1-10 stays open for SEAM-17's spelling. The same PR adds DCR-12 (the WP-M0-15 seccomp allowlist card re-run, glibc 2.39) to `PLANS/implementation/DEFERRED-CARD-RERUNS.md` (XO, operator ruling A) |
 | 0.13 | 3 November 2026 | A worker message's `extensions` cap and an allocation bound for worker frames, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-4 (HELD). T1-03 (#434) measured that a 64 KiB worker body made of `extensions` entries made the broker allocate 19.81 × `24 + max_control_body` under prost decoding. The probes for this change showed that no entry cap alone fixes that: one entry beside a body-filling string already allocates 1.009 ×, and a body-filling `bytes` field 1.999 ×. §3.12.2 gains the rule "at most 16 `extensions` entries per worker message, refused at the 17th, as a protocol violation". §3.12.1's code-generation row now says the broker reads worker bodies with an allocation-free reader (`rpc::recv`), held to prost by the golden fixtures and a differential fuzz oracle. New INV-EXT-76 (receiving one worker frame allocates at most `24 + max_control_body` beyond the receive buffer) and CT-EXT-84; new golden fixtures `hello-16-extensions.hex` and `hello-17-extensions.hex` (meta key `cap: over`). Measured after the change: at most 140 bytes more than a golden HELLO, and 337 bytes for an `INVOKE_RESULT` at the cap. No OD, error code or route added; no ID renumbered or retired. The skill checklist's CT-EXT-72 row also reads "a limitation recorded with the result" instead of "beside the label" (nv-stx's LOW on #408) |
+| 0.14 | 3 November 2026 | A concurrent empty-plan path, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-5 ("D36 hot-path work", HELD). M3c (#452) measured that on a zero-plugin cluster every request resolves to one shared empty plan. A shared map behind a lock was over the §8 1 µs p99 from 4 concurrent threads, and 0.13's `plan() -> Arc<PipelinePlan>` was over from 16 (the shared refcount), on a 64-thread x86_64 builder. Changes: §3.10.1 gives `PlanRef` (`Empty` as a value, `Bound(Arc<PipelinePlan>)`) and a per-request-thread LRU whose hit path takes no exclusive lock and writes nothing shared (invalidation by a shared epoch, coarse); §3.20.2 `plan()` returns `PlanRef`; §8 and CT-EXT-43 gain the concurrency criterion at 16 threads; new INV-EXT-77; new OD-EXT-35 (a lookup-free zero-plugin path; lane nv-stx, SEAM-02/05 owner, ruled (a′): a `BindingSetPin { generation, empty }` in SEAM-02 `BucketContext`, with no sentinel because of INV-DM-22; its SEAM-02/05 text follows; not blocking). Measured after the change (`hook_overhead m3c`, two release runs, builder evidence): the `plan_cache` arm's p99 is 23-40 ns at every thread count from 1 to 64. `rpc::recv` gains the comment nv-stx4 asked for on #444. No error code or route added; no ID renumbered or retired |

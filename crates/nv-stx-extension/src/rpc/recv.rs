@@ -287,6 +287,9 @@ impl<'a> Extensions<'a> {
         if self.seen > MAX_WORKER_EXTENSIONS {
             return Err(ReadError::TooManyExtensions);
         }
+        // prost reads the entry's length first and checks the recursion limit after; this reader checks the limit
+        // first. Both refuse the same bodies (an error either way), and the difference is unreachable here: an entry
+        // sits at the top level, where ctx is 100 (nv-stx4's review of #444)
         if ctx == 0 {
             return Err(ReadError::Malformed);
         }
