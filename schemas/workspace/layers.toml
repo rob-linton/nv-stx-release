@@ -26,7 +26,7 @@ L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
 L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
 L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp", "nv-stx-build"]   # nv-stx-build: lib, the one build pipeline (0.15)
-T   = ["nv-stx-testkit", "xtask", "nv-stx-scenarios"]
+T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
 
 [conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
 "nv-stx-secret-mem"   = { layer = "L1", decision = "SEAM-15 OD-KEY-07 (b)" }

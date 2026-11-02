@@ -1,18 +1,4 @@
-//! Test-only counting allocator (SEAM-01 0.18, CT-WS-56; WP-D0-13 slice S0).
-//!
-//! [`CountingAlloc`] is a [`GlobalAlloc`] that delegates every call to [`System`] and counts, per thread, the
-//! allocations made while [`count`] runs. Nothing is counted until a test binary installs it as its own allocator:
-//!
-//! ```ignore
-//! #[global_allocator]
-//! static ALLOC: nv_stx_testkit::alloc_count::CountingAlloc = nv_stx_testkit::alloc_count::CountingAlloc;
-//!
-//! let (_, stats) = nv_stx_testkit::alloc_count::count(|| encode_into(&mut buf));
-//! assert_eq!(stats.allocs, 0);
-//! ```
-//!
-//! This module is the only `unsafe` in `nv-stx-testkit` (allowlist row, SEAM-01 §3.10). The crate is T layer and a
-//! dev-dependency only, so no release artifact links it.
+//! The counting allocator and its per-thread counters (SEAM-01 0.18, CT-WS-56). The crate's only `unsafe`.
 //!
 //! **Counts are per thread.** Another thread's allocations are never counted, so the parallel test harness stays
 //! quiet. A multi-threaded async runtime that moves a task between threads therefore undercounts: measure a
@@ -48,7 +34,7 @@ pub struct AllocStats {
     pub bytes: u64,
 }
 
-/// The counting allocator. Install it with `#[global_allocator]` in a test binary.
+/// The counting allocator. Install it with `#[global_allocator]` in a test or benchmark binary.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CountingAlloc;
 

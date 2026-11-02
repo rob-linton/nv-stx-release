@@ -4,9 +4,10 @@
 //!   reallocation. These also serve as the positive control that the allocator is installed, so the zero cases
 //!   below cannot pass vacuously.
 //! - DENY: a closure that does not allocate counts 0; another thread's allocations are not counted; an inner
-//!   `count` reports only its own allocations.
+//!   `count` reports only its own allocations; a panic inside `count` neither leaves counting on nor loses the outer
+//!   scope's totals.
 
-use nv_stx_testkit::alloc_count::{AllocStats, CountingAlloc, count};
+use nv_stx_alloc_count::{AllocStats, CountingAlloc, count};
 use std::hint::black_box;
 
 #[global_allocator]
