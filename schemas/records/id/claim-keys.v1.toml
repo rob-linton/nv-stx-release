@@ -1,0 +1,27 @@
+# x-nv-stx-seam: SEAM-13
+# x-nv-stx-seam-version: 0.10
+#
+# Claim-key registry (SEAM-13 §3.6; INV-ID-04, INV-ID-05; CT-ID-02). Each key has exactly one class and one source
+# kind; no code path upgrades a class. `Unknown` and `NotCovered` are coverage values, never classes: a
+# HardwareMeasured claim counts as a measurement only with coverage `Covered`. Append-only.
+#
+# Line format (parsed by crates/nv-stx-identity tests): key = { class = "...", source = "..." }
+# Sources: DeviceEvidence | Collector | Inventory | Policy | Agent
+
+[keys]
+"device.identity"              = { class = "HardwareMeasured", source = "DeviceEvidence" }
+"device.firmware.measurements" = { class = "HardwareMeasured", source = "DeviceEvidence" }
+"device.security_config"       = { class = "HardwareMeasured", source = "DeviceEvidence" }   # Unknown coverage where not measured
+"device.security_version"      = { class = "HardwareMeasured", source = "DeviceEvidence" }
+"device.collection_path"       = { class = "RuntimeObserved", source = "Collector" }
+"node.device_association"      = { class = "AdministratorAuthorized", source = "Inventory" }
+"node.mk_fingerprint"          = { class = "AdministratorAuthorized", source = "Inventory" }
+"role.assignment"              = { class = "AdministratorAuthorized", source = "Policy" }
+"role.namespace_scope"         = { class = "AdministratorAuthorized", source = "Policy" }
+"software.approved_release"    = { class = "AdministratorAuthorized", source = "Policy" }
+"software.loaded_digest"       = { class = "RuntimeObserved", source = "Agent" }
+"software.signature_verified"  = { class = "RuntimeObserved", source = "Agent" }
+"node.mode"                    = { class = "RuntimeObserved", source = "Agent" }
+"node.development_epoch"       = { class = "RuntimeObserved", source = "Agent" }
+"service.key_spki"             = { class = "RuntimeObserved", source = "Agent" }
+"measured_boot.*"              = { class = "HardwareMeasured", source = "DeviceEvidence" }   # only a qualified measured-boot path; otherwise absent

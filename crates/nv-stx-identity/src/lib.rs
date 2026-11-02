@@ -11,6 +11,7 @@ pub const SEAM_VERSION: &str = "0.10";
 pub mod attest;
 #[cfg(feature = "verify-bf3")]
 pub mod bf3;
+pub mod claims;
 pub mod decision;
 pub mod evidence;
 pub mod node;

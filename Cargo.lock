@@ -1880,6 +1880,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "md-5",
+ "nv-stx-types",
  "rcgen",
  "rustls",
  "rustls-webpki",

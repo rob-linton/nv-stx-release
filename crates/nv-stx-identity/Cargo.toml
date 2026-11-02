@@ -13,6 +13,8 @@ collect-bf3 = []
 verify-bf3 = ["verifier"]   # the BF3 parser implements attest::EvidenceParser
 
 [dependencies]
+# SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0
+nv-stx-types = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls = { workspace = true }
 rustls-webpki = { workspace = true }
