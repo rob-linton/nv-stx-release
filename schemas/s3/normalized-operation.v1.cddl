@@ -44,9 +44,9 @@ put-args = {
   1 => uint,                     ; content_length
   ? 2 => bstr .size 16,          ; content_md5
   ? 3 => tstr .size (1..256),    ; content_type, printable ASCII
-  ? 4 => [1* [tstr .size (1..128), tstr .size (1..2048)]],
+  ? 4 => [1* [tstr .size (1..128), tstr .size (0..2048)]],
                                  ; user metadata, absent when none: names are lower-case tokens, strictly ascending;
-                                 ; values printable ASCII (0x20-0x7E); names + values <= 2048 bytes
+                                 ; values printable ASCII (0x20-0x7E), empty allowed (as S3); names + values <= 2048 bytes
 }
 
 get-args = {

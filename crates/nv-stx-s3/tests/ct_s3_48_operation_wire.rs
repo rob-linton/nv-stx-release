@@ -82,8 +82,8 @@ fn set(m: &mut [(DValue, DValue)], key: u64, v: DValue) {
 #[test]
 fn ct_s3_48_vectors_cover_both_halves() {
     let c = cases();
-    assert_eq!(c.len(), 35);
-    assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 8);
+    assert_eq!(c.len(), 36);
+    assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 9);
     assert_eq!(
         c.iter().filter(|c| c.expect.starts_with("err=")).count(),
         27
@@ -102,7 +102,7 @@ fn ct_s3_48_reference_operations_decode_and_reencode() {
         assert_eq!(encode_operation(&o).unwrap(), c.bytes, "[{}] bytes", c.name);
         checked += 1;
     }
-    assert_eq!(checked, 8);
+    assert_eq!(checked, 9);
 }
 
 /// DENY: each reference negative is refused with its own error.

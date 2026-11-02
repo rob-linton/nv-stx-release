@@ -121,6 +121,8 @@ def cases():
     out.append(("ok-virtual-v6-presigned-streaming", put({4: evidence({
         5: [2, 1_800_000_600_000], 6: [3, True, False], 10: "examplebucket.s3.example.test", 11: 2,
         12: [1, True], 13: [bytes(range(1, 17)), 443]})})))
+    # an empty metadata value is a value (S3 accepts `x-amz-meta-a:`), not an absent field
+    out.append(("ok-put-metadata-empty-value", put({8: [20, {1: 5, 4: [["a", ""]]}]})))
     # DENY, one defect each
     out.append(("x-version-2", put({1: 2}), "UnsupportedVersion"))
     out.append(("x-unknown-key-15", put({15: 0}), "UnknownKey"))
