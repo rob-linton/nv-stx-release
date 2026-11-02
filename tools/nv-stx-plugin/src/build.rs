@@ -48,9 +48,11 @@ pub(crate) struct BuildArgs {
     pub(crate) builder_image: String,
     pub(crate) allow_cargo_offline: bool,
     pub(crate) jobs: Option<String>,
+    /// `--build-only`: stop after the build (slice 2b); without it `pack` goes on to the package (slice 3, pack.rs).
+    pub(crate) build_only: bool,
 }
 
-/// Parses the `pack --dir` form. `--build-only` is required until slice 3 adds the package itself.
+/// Parses the build half of the `pack --dir` form (pack.rs takes the package flags off first).
 pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let (mut dir, mut target, mut kind, mut image, mut jobs) = (None, None, None, None, None);
     let (mut build_only, mut offline) = (false, false);
@@ -74,14 +76,8 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             other => return Err(format!("unknown pack --dir argument {other:?}")),
         }
     }
-    if !build_only {
-        return Err(
-            "pack --dir needs --build-only: the plugin package itself (manifest, payload, .nvx) arrives with \
-             WP-D1-06 task 4 slice 3"
-                .to_owned(),
-        );
-    }
     Ok(BuildArgs {
+        build_only,
         dir: PathBuf::from(dir.ok_or("pack --dir needs a project directory")?),
         // Q6 (SEAM-01, D35): no default target
         target: target.ok_or("pack --dir needs --target (no default; SEAM-01 §3.22)")?,
@@ -750,11 +746,14 @@ mod tests {
         check_target(&a.target).unwrap();
         let e = check_target("x86_64-unknown-linux-gnu").unwrap_err();
         assert_eq!(e.kind, ErrorKind::UnsupportedFeature);
-        // --build-only is required until slice 3
+        assert!(a.build_only);
+        // slice 3: without --build-only the form goes on to the package (pack.rs), with the same Q6 target rule
+        let full = parse_build(&v(&["--dir", "/p", "--target", PLUGIN_TARGET])).unwrap();
+        assert!(!full.build_only);
         assert!(
-            parse_build(&v(&["--dir", "/p", "--target", PLUGIN_TARGET]))
+            parse_build(&v(&["--dir", "/p"]))
                 .unwrap_err()
-                .contains("slice 3")
+                .contains("--target")
         );
     }
 

@@ -15,6 +15,7 @@
 mod build;
 mod check;
 mod failure;
+mod pack;
 mod run;
 mod scaffold;
 
@@ -42,6 +43,8 @@ nv-stx-plugin pack --debug-tool <offcard_build debug-tool build dir> --kernel-mi
 nv-stx-plugin pack --dir <project> --check\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-only [--builder-kind <k>] \
 [--builder-image <id>] [--allow-cargo-offline] [-j <n>]\n       \
+nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
+--cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]";
 
 /// Parsed `pack` arguments.
@@ -192,7 +195,13 @@ fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
         bsp: String::new(),
         doca: None,
         card,
-        installed_abis: BTreeMap::new(),
+        // the declared ABIs, like every other field here (a plugin declares `worker_rpc`; core artifacts declare none)
+        installed_abis: m
+            .abi
+            .declared()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
+            .collect(),
         installed_dependencies: Vec::new(),
     }
 }
@@ -509,10 +518,13 @@ fn main() -> ExitCode {
             }
         }
         Some((verb, rest)) if verb == "pack" && rest.iter().any(|a| a == "--dir") => {
-            match build::parse_build(rest)
+            // WP-D1-06 task 4 slice 3: without --build-only, the package itself (pack.rs)
+            match pack::parse_pack(rest)
                 .map_err(Failure::usage)
-                .and_then(|a| build::run_build(&a))
-            {
+                .and_then(|(b, o)| match o {
+                    None => build::run_build(&b),
+                    Some(o) => pack::run_pack(&b, &o),
+                }) {
                 Ok(summary) => {
                     println!(
                         "{}",

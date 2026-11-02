@@ -347,3 +347,72 @@ fn deny_a_gitignored_source_that_the_build_compiles() {
     assert!(dist.join("build-record.v1.json").is_file());
     cleanup(&p);
 }
+
+const PACK_FLAGS: [&str; 6] = [
+    "--kernel-min",
+    "6.8",
+    "--memory-bytes",
+    "67108864",
+    "--cpu-milli",
+    "100",
+];
+
+fn no_nvx(project: &Path) -> bool {
+    let d = project.join("target/dist").join(AARCH64);
+    !std::fs::read_dir(&d).is_ok_and(|it| {
+        it.flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".nvx"))
+    })
+}
+
+/// Slice 3 DENY, every host: the full form keeps Q6 (x86_64 unsupported, a missing target is usage) and refuses
+/// package flags with `--build-only` and `--check` with `--build-only`, all before any build or write.
+#[test]
+fn pack_writes_nothing_while_step_8_is_unimplemented() {
+    let p = scaffold("s3deny");
+    let (code, _, err) = pack(
+        &p,
+        &[&["--target", "x86_64-unknown-linux-gnu"][..], &PACK_FLAGS].concat(),
+    );
+    assert_eq!(code, 9, "{err}");
+    let (code, _, err) = pack(&p, &PACK_FLAGS);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--target"), "{err}");
+    let (code, _, err) = pack(
+        &p,
+        &["--target", AARCH64, "--build-only", "--out", "/tmp/x.nvx"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--build-only writes no package"), "{err}");
+    let (code, _, err) = pack(&p, &["--check", "--build-only"]);
+    assert_eq!(code, 2, "{err}");
+    // the full form without the resource flags is usage, before any build
+    let (code, _, err) = pack(&p, &["--target", AARCH64]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--kernel-min"), "{err}");
+    assert!(no_dist(&p) && no_nvx(&p));
+    cleanup(&p);
+}
+
+/// Slice 3 on the builder: a committed project checks, builds and assembles, and the self-verify then refuses at
+/// step 8 with exactly the missing SEAM-16 V8/V9/V11 (exit 9), so no `.nvx` or sidecar is written. When those checks
+/// land this test must change to expect the written package: that is the intended signal.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn preserve_a_committed_project_packs_to_the_step_8_refusal() {
+    let p = scaffold("s3ok");
+    let (code, _, err) = pack(
+        &p,
+        &[
+            &["--target", AARCH64, "--allow-cargo-offline", "-j", "2"][..],
+            &PACK_FLAGS,
+        ]
+        .concat(),
+    );
+    assert_eq!(code, 9, "{err}");
+    assert!(err.contains("EXT_CHECKS_NOT_IMPLEMENTED"), "{err}");
+    let dist = p.join("target/dist").join(AARCH64).join("pk-s3ok");
+    assert!(dist.join("build-record.v1.json").is_file(), "the build ran");
+    assert!(no_nvx(&p), "nothing is written that does not self-verify");
+    cleanup(&p);
+}

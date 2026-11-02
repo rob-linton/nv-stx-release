@@ -57,7 +57,7 @@ fn worker_defaults(capabilities: &[CapabilityRequest]) -> WorkerResources {
 
 /// P4 (owner ruling): `forbid_unsafe` is the crate root's `#![forbid(unsafe_code)]` attribute, in code (comments and
 /// strings stripped); a lint setting alone does not prove it. One implementation with `pack --build-only`'s gate.
-fn root_forbids_unsafe(main_rs: &str) -> bool {
+pub(crate) fn root_forbids_unsafe(main_rs: &str) -> bool {
     crate::build::root_attribute_forbids_unsafe(main_rs)
 }
 
