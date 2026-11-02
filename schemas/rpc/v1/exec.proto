@@ -318,13 +318,14 @@ message ChecksumValue {
   bytes value = 2;                            // 1..=64 bytes
 }
 
-// OD-RPC-08 (b): a MAC or signature under the LB service identity, verifiable after the session ends. No algorithm is
-// registered in 0.5, so a receiver refuses every permit until one is (SEAM-08 OD-RPC-08; never an unauthenticated
-// default).
+// OD-RPC-08 (b), decided in 0.6: a MAC under the session's permit key (§3.6 rule 14), verifiable after the session
+// ends because storage retains the key. Registered algs: 1 HMAC_SHA256 (key_ref 16 bytes, value the 32-byte tag over
+// the §3.28 MAC input). Any other alg is refused; there is never an unauthenticated default.
 message PermitAuth {
   uint32 alg = 1;
-  bytes key_ref = 2;                          // 1..=64 bytes
-  bytes value = 3;                            // 1..=512 bytes
+  bytes key_ref = 2;                          // 1..=64 bytes; exactly 16 with alg 1 (HelloAck.permit_key_ref)
+  bytes value = 3;                            // 1..=512 bytes; exactly 32 with alg 1
+  uint64 key_generation = 4;                  // HelloAck.permit_key_generation; never 0 with alg 1
 }
 
 // ---------------------------------------------------------------------------------------------------------------
