@@ -98,8 +98,9 @@ pub struct StageReport {
 }
 
 impl StageReport {
-    /// Logical bytes per busy second: the stage's service rate (capacity per unit of busy time). `None` if never busy.
-    pub fn service_rate_bytes_per_s(&self) -> Option<f64> {
+    /// Logical bytes per busy second of one worker: the per-worker service rate. `None` if never busy. The SEAM-18
+    /// §3.12.1 stage service rate, Δbytes / (Δbusy / concurrency), is this times the stage's worker count.
+    pub fn per_worker_service_rate_bytes_per_s(&self) -> Option<f64> {
         rate(self.bytes, self.busy)
     }
 
@@ -182,15 +183,15 @@ mod tests {
         m.observe_depth(1);
         let r = m.report(Duration::from_secs(1));
         assert_eq!((r.items, r.bytes, r.peak_depth), (2, 2_000_000, 3));
-        // 2 MB in 0.5 s busy: 4 MB/s capacity; 2 MB over 1 s elapsed: 2 MB/s achieved
-        assert_eq!(r.service_rate_bytes_per_s(), Some(4_000_000.0));
+        // 2 MB in 0.5 s busy: 4 MB/s per-worker capacity; 2 MB over 1 s elapsed: 2 MB/s achieved
+        assert_eq!(r.per_worker_service_rate_bytes_per_s(), Some(4_000_000.0));
         assert_eq!(r.throughput_bytes_per_s(), Some(2_000_000.0));
     }
 
     #[test]
     fn an_idle_stage_has_no_rate() {
         let r = StageMeter::new("idle").report(Duration::ZERO);
-        assert_eq!(r.service_rate_bytes_per_s(), None);
+        assert_eq!(r.per_worker_service_rate_bytes_per_s(), None);
         assert_eq!(r.throughput_bytes_per_s(), None);
     }
 
