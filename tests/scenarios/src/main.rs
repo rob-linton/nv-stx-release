@@ -1498,6 +1498,114 @@ mod tests {
         assert!(n >= 2, "found {n} plans in {}", dir.display());
     }
 
+    /// WP-D0-03's real-target check ("one read-only probe run recorded end to end and validated") runs inside the
+    /// T1-37 bed session (XO, 3 November 2026), from the two committed definitions. Each is a WP-D0-03 qualification
+    /// plan, read-only (no data disk; the workload is `host-facts facts`), probes the clock before and after, and
+    /// targets its architecture's T1-37 storage type as the pre-registration's bed table names it (an independent
+    /// source: the table, not the plan). The probe program's staged path is the one the bed README's step stages, so
+    /// the plan and the runbook cannot drift apart.
+    #[test]
+    fn wp_d0_03_probe_plans_are_read_only_and_target_the_t1_37_storage_hosts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let prereg =
+            std::fs::read_to_string(root.join("benchmarks/d36-raw-s3/t1/PREREGISTRATION.md"))
+                .unwrap();
+        let runbook =
+            std::fs::read_to_string(root.join("benchmarks/d36-raw-s3/t1/bed/README.md")).unwrap();
+        let storage_type = |arch: &str| -> String {
+            let row = prereg
+                .lines()
+                .find(|l| l.starts_with(&format!("| T1-37 {arch} |")))
+                .unwrap_or_else(|| panic!("PREREGISTRATION has no T1-37 {arch} row"));
+            row.split('|')
+                .nth(2)
+                .unwrap()
+                .trim()
+                .trim_matches('`')
+                .to_owned()
+        };
+        for (arch, triple) in [
+            ("x86_64", "x86_64-unknown-linux-gnu"),
+            ("arm64", "aarch64-unknown-linux-gnu"),
+        ] {
+            let path = root.join(format!(
+                "benchmarks/dev0/runs/dev0-wp-d0-03-probe-generic-{arch}-1.plan.json"
+            ));
+            let path = path.to_str().unwrap();
+            let plan = read_plan(path).unwrap();
+            // a definition: run-host refuses it for its missing build provenance only; with provenance it is a valid
+            // generic-host plan, the matching bed's preflight admits it and another instance type is refused
+            let err = load_host_plan(path).unwrap_err();
+            assert!(err.contains("needs build provenance"), "{arch}: {err}");
+            let mut g = plan.clone();
+            interim_provenance(&mut g);
+            assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()), "{arch}");
+            apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+            let it = plan.target.as_ref().unwrap().instance_type.clone().unwrap();
+            for (product, admitted) in [(it.as_str(), true), ("i4i.2xlarge", false)] {
+                let out: &'static str = Box::leak(
+                    format!("write_cache=write back\nmodel={IS_RAW}\nproduct_name={product}\nvirt=amazon\n")
+                        .into_boxed_str(),
+                );
+                let mut bed = Bed {
+                    out,
+                    status: Some(0),
+                    calls: 0,
+                };
+                let mut p = g.clone();
+                assert_eq!(
+                    host_preflight(&mut p, &mut bed).is_ok(),
+                    admitted,
+                    "{arch} on {product}"
+                );
+            }
+            assert_eq!(
+                plan.purpose,
+                nv_stx_testkit::evidence::Purpose::Qualification
+            );
+            assert_eq!(plan.qualifies, vec!["WP-D0-03".to_owned()]);
+            assert!(plan.ct_ids.is_empty());
+            assert!(plan.level.is_generic_host());
+            // read-only: no data disk, no unit stopped or created, and the workload only reads host facts
+            assert!(!plan.guard.uses_data_disk, "{arch}: uses the data disk");
+            assert!(plan.guard.data_mount.is_none());
+            assert!(plan.guard.stop_units.is_empty() && plan.guard.created_units.is_empty());
+            assert_eq!(plan.guard.workload[..2], ["./host-facts", "facts"]);
+            let names: Vec<&str> = plan.artifacts.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, ["card-guard", "host-facts"]);
+            assert!(
+                plan.artifacts.iter().all(|a| a.local.contains(triple)),
+                "{arch}: an artifact is not built for {triple}"
+            );
+            // a definition: the session binds its build records; without them run-host refuses it
+            assert!(plan.provenance.is_none());
+            assert!(plan.artifacts.iter().all(|a| a.build_record.is_none()));
+            // the target's own probe, before and after the workload; no pin until a reporter exists (WP-D0-04/-05)
+            assert!(plan.pin.is_none());
+            assert_eq!(plan.probes.len(), 1);
+            assert_eq!(
+                plan.probes[0].name,
+                nv_stx_testkit::runner::ProbeName::ClockPreflight
+            );
+            let probe = &plan.probes[0].argv;
+            assert_eq!(probe[1], "clock-preflight");
+            assert!(
+                !probe[0].starts_with(&plan.scratch_dir),
+                "{arch}: the probe runs before the copy, so it cannot live in the scratch directory"
+            );
+            assert!(
+                runbook.contains(probe[0].as_str()),
+                "{arch}: the bed README does not stage {}",
+                probe[0]
+            );
+            assert_eq!(
+                plan.target.as_ref().unwrap().instance_type.as_deref(),
+                Some(storage_type(arch).as_str()),
+                "{arch}: not the T1-37 storage type"
+            );
+        }
+    }
+
     #[test]
     fn ssh_argv_is_fixed_and_never_carries_a_script() {
         let a = ssh_args("/run/user/1000/w/ssh_config");
