@@ -1,0 +1,6 @@
+# name: head-no-current-with-summary
+# message: ObjectHead
+# expect: MD_VALUE_MALFORMED
+# why: R8 coupling
+1808320a188080a0f3f9fc97f218380b42106363636363636363636363636363
+6363

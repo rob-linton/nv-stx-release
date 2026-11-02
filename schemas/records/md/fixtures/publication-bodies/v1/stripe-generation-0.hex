@@ -1,0 +1,5 @@
+# name: stripe-generation-0
+# message: PolicyStripe
+# expect: MD_VALUE_MALFORMED
+# why: R3 INV-DM-22 (empty body)
+-

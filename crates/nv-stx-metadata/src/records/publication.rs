@@ -48,11 +48,19 @@ fn opt_id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
 }
 
 fn at_most(b: &[u8], max: usize, what: &'static str) -> Result<(), MdCodecError> {
-    if b.len() <= max { Ok(()) } else { Err(bad(what)) }
+    if b.len() <= max {
+        Ok(())
+    } else {
+        Err(bad(what))
+    }
 }
 
 fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(), MdCodecError> {
-    if (lo..=hi).contains(&v) { Ok(()) } else { Err(bad(what)) }
+    if (lo..=hi).contains(&v) {
+        Ok(())
+    } else {
+        Err(bad(what))
+    }
 }
 
 /// R2: a required enum is a listed, non-zero code.
@@ -113,7 +121,10 @@ pub struct ManifestRootRef {
 
 impl ManifestRootRef {
     fn check(&self) -> Result<(), MdCodecError> {
-        id(&self.manifest_id, "manifest_id is not a 16-byte non-zero id")?;
+        id(
+            &self.manifest_id,
+            "manifest_id is not a 16-byte non-zero id",
+        )?;
         if self.page_count == 0 {
             return Err(bad("manifest page_count is 0"));
         }
@@ -311,20 +322,32 @@ impl Body for ObjectHead {
     const SCHEMA_ID: u16 = 0x0301;
     fn check(&self) -> Result<(), MdCodecError> {
         opt_id(&self.current, "current is not a 16-byte non-zero id")?;
-        opt_id(&self.null_version, "null_version is not a 16-byte non-zero id")?;
-        id(&self.last_commit_id, "last_commit_id is not a 16-byte non-zero id")?;
+        opt_id(
+            &self.null_version,
+            "null_version is not a 16-byte non-zero id",
+        )?;
+        id(
+            &self.last_commit_id,
+            "last_commit_id is not a 16-byte non-zero id",
+        )?;
         if self.last_version_seq == 0 {
             return Err(bad("last_version_seq is 0"));
         }
         // SEAM-03 INV-MD-38: R8 presence couplings, never a defaulted current version
         if self.current.is_empty() {
             if self.current_kind != 0 || self.summary.is_some() || self.manifest_root.is_some() {
-                return Err(bad("head without current carries a kind, summary or manifest"));
+                return Err(bad(
+                    "head without current carries a kind, summary or manifest",
+                ));
             }
             return Ok(());
         }
-        let kind: EntryKind = required_enum(self.current_kind, "current_kind unspecified or unknown")?;
-        let s = self.summary.as_ref().ok_or_else(|| bad("head with current has no summary"))?;
+        let kind: EntryKind =
+            required_enum(self.current_kind, "current_kind unspecified or unknown")?;
+        let s = self
+            .summary
+            .as_ref()
+            .ok_or_else(|| bad("head with current has no summary"))?;
         at_most(&s.etag, MAX_ETAG_LEN, "summary etag above 64 bytes")?;
         in_range(s.storage_class, 0, 255, "storage_class above 255")?;
         match (kind, &self.manifest_root) {
@@ -340,7 +363,10 @@ impl Body for ObjectVersion {
     fn check(&self) -> Result<(), MdCodecError> {
         id(&self.generation, "generation is not a 16-byte non-zero id")?;
         id(&self.commit_id, "commit_id is not a 16-byte non-zero id")?;
-        id(&self.owner_principal, "owner_principal is not a 16-byte non-zero id")?;
+        id(
+            &self.owner_principal,
+            "owner_principal is not a 16-byte non-zero id",
+        )?;
         if self.version_seq == 0 {
             return Err(bad("version_seq is 0"));
         }
@@ -351,7 +377,11 @@ impl Body for ObjectVersion {
             required_enum(self.public_version, "public_version unspecified or unknown")?;
         let kind: EntryKind = required_enum(self.kind, "kind unspecified or unknown")?;
         at_most(&self.etag, MAX_ETAG_LEN, "etag above 64 bytes")?;
-        at_most(&self.content_type, MAX_CONTENT_TYPE_LEN, "content_type above 1 KiB")?;
+        at_most(
+            &self.content_type,
+            MAX_CONTENT_TYPE_LEN,
+            "content_type above 1 KiB",
+        )?;
         if self.checksums.len() > MAX_CHECKSUMS {
             return Err(bad("more than 8 checksums"));
         }
@@ -373,7 +403,10 @@ impl Body for ObjectVersion {
             .representation
             .as_ref()
             .ok_or_else(|| bad("representation absent"))?;
-        id(&r.encryption_profile, "encryption_profile is not a 16-byte non-zero id")?;
+        id(
+            &r.encryption_profile,
+            "encryption_profile is not a 16-byte non-zero id",
+        )?;
         if r.pipeline_digest_alg != DIGEST_ALG_SHA256 || r.pipeline_digest.len() != 32 {
             return Err(bad("pipeline_digest is not SHA-256 (alg 0x01, 32 bytes)"));
         }
@@ -411,7 +444,11 @@ impl Body for PublicationMarker {
         id(&self.bucket_id, "bucket_id is not a 16-byte non-zero id")?;
         id(&self.generation, "generation is not a 16-byte non-zero id")?;
         let _: MarkerOutcome = required_enum(self.outcome, "outcome unspecified or unknown")?;
-        at_most(&self.key, MAX_MARKER_KEY_LEN, "marker key above 4,096 bytes")
+        at_most(
+            &self.key,
+            MAX_MARKER_KEY_LEN,
+            "marker key above 4,096 bytes",
+        )
     }
 }
 
@@ -450,7 +487,8 @@ impl VersionReleaseRow {
 
 fn metadata_len(entries: &[MetadataEntry]) -> usize {
     entries.iter().fold(0usize, |acc, e| {
-        acc.saturating_add(e.name.len()).saturating_add(e.value.len())
+        acc.saturating_add(e.name.len())
+            .saturating_add(e.value.len())
     })
 }
 

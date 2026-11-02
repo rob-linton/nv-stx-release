@@ -1,0 +1,431 @@
+//! CT-MD-04 body half (SEAM-03 0.9 §3.6.11): the six publication body schemas v1.
+//!
+//! - Golden: `schemas/records/md/fixtures/publication-bodies/v1/` is laid by `tools/fixture-ref/md_bodies.py`, which
+//!   writes the protobuf wire format itself. Every `ok` fixture decodes to the values built here (independently of the
+//!   reference) and re-encodes byte for byte; every negative is `MD_VALUE_MALFORMED` (R1-R8).
+//! - Writers are held to the same rules: `encode_body` refuses what `decode_body` refuses.
+//! - Non-vacuity: the fixture set is counted, and every `ok` fixture must have an expected value here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use nv_stx_metadata::MdCodecError;
+use nv_stx_metadata::records::publication::{
+    Body, Checksum, HeadSummary, ManifestRootRef, MetadataEntry, ObjectHead, ObjectVersion,
+    ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation, VersionReleaseRow,
+    decode_body, decode_object_head, encode_body,
+};
+use nv_stx_types::processing::ReleaseState;
+use std::path::PathBuf;
+
+struct Fixture {
+    name: String,
+    message: String,
+    ok: bool,
+    bytes: Vec<u8>,
+}
+
+fn load() -> Vec<Fixture> {
+    let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/md/fixtures/publication-bodies/v1");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display())) {
+        let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
+        let (mut name, mut message, mut expect, mut hex) = (None, None, None, String::new());
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("# name: ") {
+                name = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("# message: ") {
+                message = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("# expect: ") {
+                expect = Some(v.to_string());
+            } else if !line.starts_with('#') && line != "-" {
+                hex.push_str(line);
+            }
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let expect = expect.unwrap();
+        assert!(expect == "ok" || expect == "MD_VALUE_MALFORMED", "{expect}");
+        out.push(Fixture {
+            name: name.unwrap(),
+            message: message.unwrap(),
+            ok: expect == "ok",
+            bytes,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+const T0: i64 = 1_793_664_000_000_000_000;
+
+fn b(byte: u8, n: usize) -> Vec<u8> {
+    vec![byte; n]
+}
+
+fn manifest() -> ManifestRootRef {
+    ManifestRootRef {
+        manifest_id: b(0x64, 16),
+        page_count: 3,
+        root_digest: b(0x68, 32),
+        page_format_version: 1,
+    }
+}
+
+fn repr() -> Representation {
+    Representation {
+        encryption_profile: b(0x67, 16),
+        pipeline_digest_alg: 1,
+        pipeline_digest: b(0x69, 32),
+        record_format_version: 1,
+    }
+}
+
+fn head_object() -> ObjectHead {
+    ObjectHead {
+        current: b(0x61, 16),
+        current_kind: 1,
+        last_version_seq: 7,
+        null_version: b(0x62, 16),
+        manifest_root: Some(manifest()),
+        summary: Some(HeadSummary {
+            logical_length: 1_048_576,
+            etag: b"\"abc\"".to_vec(),
+            last_modified_ns: T0,
+            storage_class: 1,
+        }),
+        head_revision: 9,
+        last_commit_id: b(0x63, 16),
+    }
+}
+
+fn version_object() -> ObjectVersion {
+    ObjectVersion {
+        generation: b(0x61, 16),
+        version_seq: 7,
+        public_version: 2,
+        kind: 1,
+        commit_id: b(0x63, 16),
+        committed_at_ns: T0,
+        logical_length: 1_048_576,
+        etag: b"\"abc\"".to_vec(),
+        checksums: vec![Checksum {
+            alg: 1,
+            scope: 1,
+            value: b(0x6A, 4),
+        }],
+        content_type: b"image/jpeg".to_vec(),
+        system_metadata: vec![],
+        user_metadata: vec![MetadataEntry {
+            name: b"color".to_vec(),
+            value: b"blue".to_vec(),
+        }],
+        manifest_root: Some(manifest()),
+        representation: Some(repr()),
+        policy_generation: 3,
+        pipeline_generation: 1,
+        placement_generation: 2,
+        binding_set_generation: 0,
+        owner_principal: b(0x66, 16),
+        protection: b(0xA5, 4),
+    }
+}
+
+fn marker() -> PublicationMarker {
+    PublicationMarker {
+        commit_id: b(0x63, 16),
+        outcome: 1,
+        bucket_id: b(0x65, 16),
+        key: b"photos/a\x00b.jpg".to_vec(),
+        generation: b(0x61, 16),
+        expires_after_ns: T0 + 7 * 86_400 * 1_000_000_000,
+    }
+}
+
+fn release() -> VersionReleaseRow {
+    VersionReleaseRow {
+        release_state: 1,
+        required_receipts: vec![],
+        binding_set_generation: 4,
+        changed_at_ns: T0,
+    }
+}
+
+/// Checks one positive fixture against its expected value: decode equals, re-encode is byte-identical.
+fn expect_ok<B: Body + std::fmt::Debug + PartialEq>(f: &Fixture, want: &B) {
+    let got: B = decode_body(&f.bytes).unwrap_or_else(|e| panic!("{}: {e:?}", f.name));
+    assert_eq!(&got, want, "{}", f.name);
+    assert_eq!(encode_body(want).unwrap(), f.bytes, "{}: encode", f.name);
+}
+
+fn positive(f: &Fixture) {
+    match f.name.as_str() {
+        "object-head-object" => expect_ok(f, &head_object()),
+        "object-head-delete-marker" => expect_ok(
+            f,
+            &ObjectHead {
+                current_kind: 2,
+                last_version_seq: 8,
+                null_version: vec![],
+                manifest_root: None,
+                summary: Some(HeadSummary {
+                    logical_length: 0,
+                    etag: vec![],
+                    last_modified_ns: T0,
+                    storage_class: 0,
+                }),
+                head_revision: 10,
+                ..head_object()
+            },
+        ),
+        "object-head-no-current" => expect_ok(
+            f,
+            &ObjectHead {
+                last_version_seq: 8,
+                head_revision: 11,
+                last_commit_id: b(0x63, 16),
+                ..ObjectHead::default()
+            },
+        ),
+        "object-version-object" => expect_ok(f, &version_object()),
+        "object-version-delete-marker" => expect_ok(
+            f,
+            &ObjectVersion {
+                version_seq: 8,
+                kind: 2,
+                logical_length: 0,
+                etag: vec![],
+                checksums: vec![],
+                content_type: vec![],
+                user_metadata: vec![],
+                manifest_root: None,
+                pipeline_generation: 0,
+                placement_generation: 0,
+                protection: b(0xA6, 2),
+                ..version_object()
+            },
+        ),
+        "object-version-at-bounds" => expect_ok(
+            f,
+            &ObjectVersion {
+                etag: b(0x45, 64),
+                content_type: b(0x74, 1024),
+                checksums: (0..8u8)
+                    .map(|i| Checksum {
+                        alg: u32::from(i) + 1,
+                        scope: 2,
+                        value: b(0x40 + i, 64),
+                    })
+                    .collect(),
+                user_metadata: vec![MetadataEntry {
+                    name: b(0x6B, 16),
+                    value: b(0x76, 2032),
+                }],
+                system_metadata: vec![MetadataEntry {
+                    name: b"x-sys".to_vec(),
+                    value: b(0x73, 2043),
+                }],
+                protection: b(0xA7, 1024),
+                ..version_object()
+            },
+        ),
+        "object-version-order" => expect_ok(
+            f,
+            &ObjectVersionOrder {
+                generation: b(0x61, 16),
+                kind: 1,
+            },
+        ),
+        "publication-marker-committed" => expect_ok(f, &marker()),
+        "publication-marker-abandoned" => expect_ok(
+            f,
+            &PublicationMarker {
+                outcome: 2,
+                ..marker()
+            },
+        ),
+        "policy-stripe" => expect_ok(
+            f,
+            &PolicyStripe {
+                policy_generation: 5,
+            },
+        ),
+        "release-row-released" => expect_ok(f, &release()),
+        "release-row-negative-time" => expect_ok(
+            f,
+            &VersionReleaseRow {
+                release_state: 2,
+                changed_at_ns: -5,
+                ..release()
+            },
+        ),
+        other => panic!("ok fixture {other} has no expected value in this test"),
+    }
+}
+
+fn refused<B: Body + std::fmt::Debug>(f: &Fixture) {
+    match decode_body::<B>(&f.bytes) {
+        Err(MdCodecError::ValueMalformed(_)) => {}
+        other => panic!("{}: expected MD_VALUE_MALFORMED, got {other:?}", f.name),
+    }
+}
+
+fn negative(f: &Fixture) {
+    match f.message.as_str() {
+        "ObjectHead" => refused::<ObjectHead>(f),
+        "ObjectVersion" => refused::<ObjectVersion>(f),
+        "ObjectVersionOrder" => refused::<ObjectVersionOrder>(f),
+        "PublicationMarker" => refused::<PublicationMarker>(f),
+        "PolicyStripe" => refused::<PolicyStripe>(f),
+        "VersionReleaseRow" => refused::<VersionReleaseRow>(f),
+        m => panic!("unknown message {m}"),
+    }
+}
+
+#[test]
+fn ct_md_04_publication_bodies_golden() {
+    let fx = load();
+    let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
+    assert_eq!(
+        (ok.len(), bad.len()),
+        (12, 37),
+        "fixture set changed: update both sides"
+    );
+    ok.iter().for_each(|f| positive(f));
+    bad.iter().for_each(|f| negative(f));
+    // every message appears among the positives
+    for m in [
+        "ObjectHead",
+        "ObjectVersion",
+        "ObjectVersionOrder",
+        "PublicationMarker",
+        "PolicyStripe",
+        "VersionReleaseRow",
+    ] {
+        assert!(ok.iter().any(|f| f.message == m), "{m} has no ok fixture");
+    }
+}
+
+#[test]
+fn writers_are_held_to_the_reader_rules() {
+    // PRESERVE: a valid body encodes.
+    assert!(encode_body(&version_object()).is_ok());
+    // DENY: each body a reader refuses, a writer refuses too.
+    let cases: Vec<ObjectVersion> = vec![
+        ObjectVersion {
+            protection: vec![],
+            ..version_object()
+        },
+        ObjectVersion {
+            kind: 0,
+            ..version_object()
+        },
+        ObjectVersion {
+            manifest_root: None,
+            ..version_object()
+        },
+        ObjectVersion {
+            owner_principal: vec![0; 16],
+            ..version_object()
+        },
+    ];
+    for v in cases {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    assert!(encode_body(&PolicyStripe::default()).is_err());
+    assert!(
+        encode_body(&VersionReleaseRow {
+            required_receipts: vec![vec![1; 16]],
+            ..release()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn head_revision_must_equal_the_header_revision() {
+    let bytes = encode_body(&head_object()).unwrap();
+    assert_eq!(decode_object_head(&bytes, 9).unwrap(), head_object());
+    assert!(matches!(
+        decode_object_head(&bytes, 8),
+        Err(MdCodecError::ValueMalformed(_))
+    ));
+}
+
+#[test]
+fn release_row_state_maps_through_the_one_mapping() {
+    assert_eq!(release().state().unwrap(), ReleaseState::Released);
+    for (code, s) in [
+        (2, ReleaseState::Pending),
+        (3, ReleaseState::Denied),
+        (4, ReleaseState::Indeterminate),
+        (5, ReleaseState::Error),
+        (6, ReleaseState::Expired),
+    ] {
+        let r = VersionReleaseRow {
+            release_state: code,
+            ..release()
+        };
+        assert_eq!(r.state().unwrap(), s);
+    }
+    for code in [0, 7, -1] {
+        let r = VersionReleaseRow {
+            release_state: code,
+            ..release()
+        };
+        assert!(r.state().is_err());
+    }
+}
+
+#[test]
+fn schema_ids_match_the_generated_registry() {
+    // D2b: the second, independent check of the registry (the first is md_registry.py at generation).
+    let text = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/records/md/key-layout.v1.toml"),
+    )
+    .unwrap();
+    let v: toml::Table = text.parse().unwrap();
+    let mut listed = Vec::new();
+    for f in v["family"].as_array().unwrap() {
+        let t = f.as_table().unwrap();
+        for s in t["schemas"].as_array().unwrap() {
+            let s = s.as_table().unwrap();
+            listed.push((
+                t["domain"].as_str().unwrap().to_string(),
+                u8::try_from(t["tag"].as_integer().unwrap()).unwrap(),
+                u16::try_from(s["id"].as_integer().unwrap()).unwrap(),
+                u16::try_from(s["version"].as_integer().unwrap()).unwrap(),
+                s["message"].as_str().unwrap().to_string(),
+            ));
+        }
+    }
+    let ns = |tag: u8, id: u16, m: &str| ("namespace".to_string(), tag, id, 1u16, m.to_string());
+    let want = vec![
+        ns(0x05, PolicyStripe::SCHEMA_ID, "PolicyStripe"),
+        ns(0x10, ObjectHead::SCHEMA_ID, "ObjectHead"),
+        ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
+        ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),
+        ns(0x19, ObjectVersionOrder::SCHEMA_ID, "ObjectVersionOrder"),
+        ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
+    ];
+    assert_eq!(listed, want);
+    let mut ids: Vec<u16> = listed.iter().map(|r| r.2).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), listed.len(), "duplicate schema_id");
+    assert!(
+        ids.iter().all(|i| i >> 8 == 0x03),
+        "an MD body's high byte is 0x03"
+    );
+}
