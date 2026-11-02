@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-20"
-x-nv-stx-seam-version = "0.13"
+x-nv-stx-seam-version = "0.14"
 
 # SEAM-20 §3.5: ERR-owned codes, domain 0x14 (registry fragment, §3.4 format; OD-ERR-02 (a)).
 # Names, ordinals and kinds are append-only (INV-ERR-03): a reclassification adds a new code and retires the old
@@ -356,6 +356,8 @@ kind           = "protocol_violation"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
+# 0.14: an undecodable reply to a mutation leaves the effect unknown (§3.27), with the caller's ReconcileRef
+effect_allowed = ["unknown"]
 message_id     = "err.malformed_message"
 message        = "A message could not be decoded."
 status         = "active"
@@ -369,6 +371,8 @@ kind           = "internal"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
+# 0.14: an unclassifiable reply to a mutation leaves the effect unknown (§3.22), with the caller's ReconcileRef
+effect_allowed = ["unknown"]
 message_id     = "err.unknown_code"
 message        = "Internal error."
 status         = "active"

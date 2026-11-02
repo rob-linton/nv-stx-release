@@ -13,6 +13,9 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# SEAM-20 0.14: the CT-ERR-03 golden test decodes schemas/errors/fixtures/error-status.v1/ with a prost mirror of
+# error-status.v1.proto. Test-only: the library stays codec-free (§3.1 `proto` note; the wire crates mirror the proto).
+prost = { workspace = true }
 
 [features]
 serde = ["dep:serde"]

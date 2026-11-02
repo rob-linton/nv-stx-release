@@ -6,7 +6,9 @@
 //! registry generated from `schemas/errors/` (OD-ERR-02 (a)), and the nv-stxctl exit-code mapping
 //! `map::cli` (§3.26). With the optional `serde` feature, the §3.21 problem document model `map::problem`
 //! (WP-D0-06 slice 1; re-exported by `nv-stx-mgmt-api`), with the per-kind HTTP status, the tenant-audience form
-//! and `schemas/errors/problem.v1.schema.json` (slice 2, CT-ERR-05). Detail, retry decision, backoff, deadlines,
+//! and `schemas/errors/problem.v1.schema.json` (slice 2, CT-ERR-05). SEAM-20 0.14 adds `map::rpc`: the
+//! `ErrorStatus` wire model of `schemas/errors/error-status.v1.proto`, `NvStxError::to_status` and the §3.22
+//! decoding rules (CT-ERR-03); the wire crates mirror the proto in prost. Detail, retry decision, backoff, deadlines,
 //! idempotency, partial outcomes and the other surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
@@ -32,7 +34,7 @@ pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-20-errors-retries.md`).
-pub const SEAM_VERSION: &str = "0.13";
+pub const SEAM_VERSION: &str = "0.14";
 
 #[cfg(test)]
 mod tests {

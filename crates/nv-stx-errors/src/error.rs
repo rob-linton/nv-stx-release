@@ -47,30 +47,38 @@ impl StaticError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GuardId(&'static str);
 
+/// The `GuardId` grammar `^[a-z0-9]{2,4}\.[a-z0-9_.]{1,58}$`, shared by [`GuardId::new`] and the wire decoder
+/// (`map::rpc`), which receives guards as owned strings.
+pub(crate) const fn is_guard_name(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() && b[i] != b'.' {
+        if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit()) {
+            return false;
+        }
+        i += 1;
+    }
+    let rest = b.len().saturating_sub(i + 1);
+    if i < 2 || i > 4 || i == b.len() || rest < 1 || rest > 58 {
+        return false;
+    }
+    i += 1;
+    while i < b.len() {
+        if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'_' || b[i] == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl GuardId {
     /// Validates `^[a-z0-9]{2,4}\.[a-z0-9_.]{1,58}$`; `None` otherwise.
     pub const fn new(s: &'static str) -> Option<Self> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() && b[i] != b'.' {
-            if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit()) {
-                return None;
-            }
-            i += 1;
+        if is_guard_name(s.as_bytes()) {
+            Some(Self(s))
+        } else {
+            None
         }
-        let rest = b.len().saturating_sub(i + 1);
-        if i < 2 || i > 4 || i == b.len() || rest < 1 || rest > 58 {
-            return None;
-        }
-        i += 1;
-        while i < b.len() {
-            if !(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'_' || b[i] == b'.')
-            {
-                return None;
-            }
-            i += 1;
-        }
-        Some(Self(s))
     }
     /// The guard name.
     pub const fn as_str(self) -> &'static str {
