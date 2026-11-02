@@ -27,6 +27,11 @@ pub enum AuthError {
     /// `AUZ_LOGIN_FAILED`: a login did not verify (§3.4). The same answer, after the same work, for a wrong password,
     /// an unknown login and a disabled, revoked or other-realm credential (INV-AUZ-41).
     LoginFailed,
+    /// `AUZ_CAPABILITY_INVALID`: a scoped capability failed §3.15 step 1, 2, 3a, 4, 5 or 7 (0.12).
+    CapabilityInvalid,
+    /// `AUZ_STALE_GENERATION`: a scoped capability's holder instance generation, admission, policy or fence is stale
+    /// (§3.15 steps 3b and 6; 0.12).
+    StaleGeneration,
 }
 
 impl AuthError {
@@ -40,11 +45,13 @@ impl AuthError {
             Self::DependencyUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
             Self::InvalidInput => None,
             Self::LoginFailed => Some("AUZ_LOGIN_FAILED"),
+            Self::CapabilityInvalid => Some("AUZ_CAPABILITY_INVALID"),
+            Self::StaleGeneration => Some("AUZ_STALE_GENERATION"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 7] = [
+    pub const ALL: [AuthError; 9] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -52,6 +59,8 @@ impl AuthError {
         Self::DependencyUnavailable,
         Self::InvalidInput,
         Self::LoginFailed,
+        Self::CapabilityInvalid,
+        Self::StaleGeneration,
     ];
 }
 

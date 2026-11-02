@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod capability;
 pub mod error;
 pub mod guard;
 pub mod local;
