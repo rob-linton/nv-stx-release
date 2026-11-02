@@ -110,12 +110,57 @@ fn hook_overhead_m3_smoke_run_reports_no_data_in_debug() {
 }
 
 #[test]
+fn hook_overhead_m3c_smoke_run_reports_every_arm_and_no_data_in_debug() {
+    // design note OP-5: the empty-plan lookup under concurrency, on 1 and 2 threads
+    let out = Command::new(example())
+        .args([
+            "m3c",
+            "--batches",
+            "20",
+            "--batch-size",
+            "100",
+            "--max-threads",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"quantity\":\"M3c\""), "{text}");
+    for arm in ["mutex_cache", "arc_clone", "borrowed", "falsify_spin_1us"] {
+        // one entry per thread count
+        assert_eq!(
+            text.matches(&format!("\"{arm}\":{{")).count(),
+            2,
+            "{arm}: {text}"
+        );
+    }
+    assert!(
+        text.contains("{\"threads\":1,") && text.contains("{\"threads\":2,"),
+        "{text}"
+    );
+    assert!(text.contains("\"label\":\"not card evidence"), "{text}");
+    if cfg!(debug_assertions) {
+        assert!(
+            text.contains("\"performance_outcome\":\"NoData\""),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn hook_overhead_rejects_bad_usage() {
     // paired negative: a bad subcommand or option is refused with exit 2, not run with defaults
     for args in [
         vec!["nope"],
         vec!["m3", "--batches", "5"],
         vec!["m3", "--bogus", "1"],
+        vec!["m3c", "--max-threads", "0"],
+        vec!["m3c", "--batches", "5"],
     ] {
         let out = Command::new(example()).args(&args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
