@@ -17,6 +17,8 @@ pub enum NameKind {
     FolderPrefix,
     /// An action identifier `<plane>:<name>`, at most 128 bytes (SEAM-02 §3.13c, 0.9).
     ActionId,
+    /// An object key that is empty (SEAM-02 §3.3, 0.16); an over-long key is `KeyTooLong`, invalid UTF-8 `InvalidUtf8`.
+    ObjectKey,
 }
 
 impl fmt::Display for NameKind {
@@ -26,12 +28,81 @@ impl fmt::Display for NameKind {
             Self::HardwareClass => f.write_str("hardware class"),
             Self::FolderPrefix => f.write_str("folder prefix"),
             Self::ActionId => f.write_str("action identifier"),
+            Self::ObjectKey => f.write_str("object key"),
         }
     }
 }
 
 /// The longest folder prefix in bytes, the object-key limit (SEAM-02 §3.3; MVP §8 L580).
 pub const MAX_FOLDER_PREFIX_BYTES: usize = 1024;
+
+/// The exact S3 object key (SEAM-02 §3.3): 1-1,024 bytes of valid UTF-8, stored and compared as raw bytes with no
+/// normalization, trimming, case folding, percent-decoding or slash collapsing. Ordering is unsigned byte order, the
+/// order the metadata store lists in (MVP §6 L492).
+///
+/// Tenant data: no `Display`, no `From<&str>`/`From<String>`/`AsRef<Path>`, and a redacted `Debug` (MVP §16 L1089).
+/// Cheap to clone (shared bytes), because one key travels through many stages of a request.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectKey(std::sync::Arc<[u8]>);
+
+impl ObjectKey {
+    /// The longest key in bytes (SEAM-02 INV-DM-05; MVP §8 L580).
+    pub const MAX_BYTES: usize = 1024;
+
+    /// A key from its exact wire bytes.
+    ///
+    /// # Errors
+    /// `InvalidName { kind: ObjectKey }` for an empty key, `KeyTooLong` above 1,024 bytes (a precise error, never a
+    /// truncation), and `InvalidUtf8` for bytes that are not UTF-8.
+    // SEAM-02 INV-DM-05: 1-1,024 bytes, checked, never truncated
+    pub fn from_wire_bytes(b: &[u8]) -> Result<Self, DomainError> {
+        if b.is_empty() {
+            return Err(DomainError::InvalidName {
+                kind: NameKind::ObjectKey,
+            });
+        }
+        if b.len() > Self::MAX_BYTES {
+            return Err(DomainError::KeyTooLong);
+        }
+        if core::str::from_utf8(b).is_err() {
+            return Err(DomainError::InvalidUtf8);
+        }
+        Ok(Self(b.into()))
+    }
+
+    /// The exact bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The key as text; infallible, because the constructor checked UTF-8.
+    pub fn as_str(&self) -> &str {
+        // validated at construction; the fallback is unreachable and never returns another key's text
+        core::str::from_utf8(&self.0).unwrap_or_default()
+    }
+
+    /// Explicit, auditable exposure for namespace-private logs; SEAM-18 decides when this may be called.
+    pub fn expose_for_namespace_log(&self) -> &str {
+        self.as_str()
+    }
+
+    /// Length in bytes (1..=1024).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always false: an object key has at least one byte. Present so `len` has its usual companion.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for ObjectKey {
+    /// Redacted: the key never reaches a log through `Debug`; only its length shows (MVP §16 L1089).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ObjectKey(<redacted len={}>)", self.0.len())
+    }
+}
 
 /// A folder prefix (SEAM-02 §3.3): 0-1,024 bytes of valid UTF-8 under the object-key byte rules, stored and compared
 /// as raw bytes with no normalization, trimming, case folding, percent-decoding or slash collapsing; the empty prefix

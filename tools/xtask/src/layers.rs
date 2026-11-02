@@ -334,6 +334,15 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     // 6. source-level rules
     for p in ws.pkgs.values() {
         let srcs = rust_sources(&p.dir.join("src"));
+        // SEAM-02 INV-DM-32: kernel-only constructors, every target of every other package (examples and tests too,
+        // since a feature-unified build compiles them all)
+        for sub in ["src", "examples", "tests", "benches"] {
+            for (path, text) in rust_sources(&p.dir.join(sub)) {
+                for e in kernel_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
+            }
+        }
         if layers.mint_kinds().contains_key(&p.name) {
             for (path, text) in &srcs {
                 for e in mint_call_violations(&p.name, text, layers) {
@@ -658,6 +667,39 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
     v
 }
 
+/// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
+/// `RequestContext::with_resolved`, `ResolvedVersion::new` and `ObjectVersionIdentity::new`. Their `mint-context` /
+/// `mint-ids` cfg gate is not a seal: the kernel enables both features on `nv-stx-types`, and Cargo feature unification
+/// then compiles them into every crate whose graph contains the kernel (lb, storage, agent, kms). So this static scan is
+/// the seal, run over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026).
+pub fn kernel_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
+    if pkg == "nv-stx-kernel" || pkg == "nv-stx-types" {
+        return Vec::new();
+    }
+    let code = strip_rust_noncode(src);
+    let mut v = Vec::new();
+    let patterns = [
+        (r"\bRequestContext\s*::\s*mint\s*\(", "RequestContext::mint"),
+        (r"\.\s*with_resolved\s*\(", "RequestContext::with_resolved"),
+        (
+            r"\bRequestContext\s*::\s*with_resolved\b",
+            "RequestContext::with_resolved",
+        ),
+        (r"\bResolvedVersion\s*::\s*new\s*\(", "ResolvedVersion::new"),
+        (
+            r"\bObjectVersionIdentity\s*::\s*new\s*\(",
+            "ObjectVersionIdentity::new",
+        ),
+    ];
+    for (pat, what) in patterns {
+        let Ok(re) = Regex::new(pat) else { continue };
+        if re.is_match(&code) {
+            v.push(format!("{pkg} calls {what} (kernel-only, INV-DM-32)"));
+        }
+    }
+    v
+}
+
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
 pub fn kms_module_violations(src: &str, modules: &[String]) -> Vec<String> {
     let code = strip_rust_noncode(src);
@@ -906,6 +948,49 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,
+    /// including the lb probe nv-stx2 compiled through feature unification. PRESERVE: the kernel's own call, an
+    /// `nv-stx-types` test, the safe accessors and mentions in comments or strings pass.
+    #[test]
+    fn ct_dm_12_kernel_only_constructors_refused_outside_the_kernel() {
+        // DENY: nv-stx2's probe, verbatim shape (services/nv-stx-lb/examples/review_mint_probe.rs)
+        let probe = "fn forge(p: RequestContextParts) {\n    let _ = nv_stx_types::context::RequestContext::mint(p);\n}";
+        let e = kernel_only_constructor_violations("nv-stx-lb", probe);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("RequestContext::mint"));
+        for (pkg, src) in [
+            ("nv-stx-storage", "let c = ctx.with_resolved(r)?;"),
+            (
+                "nv-stx-agent",
+                "let r = ResolvedVersion::new(i, s, p, k, m, l);",
+            ),
+            (
+                "nv-stx-metadata",
+                "let i = ObjectVersionIdentity::new(o, g);",
+            ),
+            ("nv-stx-kms", "RequestContext :: mint (parts)"),
+        ] {
+            assert_eq!(
+                kernel_only_constructor_violations(pkg, src).len(),
+                1,
+                "{pkg}: {src}"
+            );
+        }
+        // PRESERVE: the kernel and the declaring crate may call them; accessors and non-code mentions are fine
+        assert!(kernel_only_constructor_violations("nv-stx-kernel", probe).is_empty());
+        assert!(kernel_only_constructor_violations("nv-stx-types", probe).is_empty());
+        for src in [
+            "let s = ctx.scope(); let v = ctx.object_version();",
+            "// RequestContext::mint is kernel-only\nlet t = \"ResolvedVersion::new\";",
+            "let r = ResolvedVersion::identity(&v);",
+        ] {
+            assert!(
+                kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
     }
 
     #[test]

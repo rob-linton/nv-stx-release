@@ -1014,6 +1014,90 @@ mod tests {
         assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
     }
 
+    /// Whether a package must stay out of the S3-path core graph (D36 XO binding item 5): transform and native
+    /// providers (CP-010 compression, CP-011 crypto, CP-015 NVIDIA transport) and any NVIDIA or fabric shim crate.
+    /// The core path runs with the null provider as its baseline; providers are wired in by the services only.
+    fn s3_core_forbidden(name: &str) -> bool {
+        [
+            "nv-stx-cp-010",
+            "nv-stx-cp-011",
+            "nv-stx-cp-015",
+            "nv-stx-nvidia",
+            "nv-stx-fabric",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+    }
+
+    /// SEAM-01 CT-WS-01 (layering), D36 binding item 5: the S3-path core crates pull in no CP-010, CP-011 or CP-015,
+    /// nor any NVIDIA or fabric code, in their real resolved normal-dependency graph with every feature on.
+    /// PRESERVE (non-vacuous): each graph contains its own crate, and `nv-stx-storage`'s default graph does contain
+    /// CP-015, so the predicate matches a real provider. DENY: a core graph with CP-010 added is caught.
+    #[test]
+    fn ct_ws_01_s3_path_core_graph_has_no_transform_or_native_provider() {
+        // both architectures: an aarch64-only dependency (the bluefield build) must not escape the audit
+        for target in [X86_64, AARCH64] {
+            s3_path_core_graph_audit(target);
+        }
+    }
+
+    fn s3_path_core_graph_audit(target: &str) {
+        let tree = |pkg: &str, all_features: bool| {
+            let root = crate::root();
+            let mut c = Command::new("cargo");
+            c.current_dir(&root).args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}|{f}",
+                "-p",
+                pkg,
+                "--target",
+                target,
+            ]);
+            if all_features {
+                c.arg("--all-features");
+            }
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        for pkg in [
+            "nv-stx-types",
+            "nv-stx-errors",
+            "nv-stx-format",
+            "nv-stx-kernel",
+            "nv-stx-object-io",
+            "nv-stx-s3",
+            "nv-stx-metadata",
+            "nv-stx-encoded-store",
+            "nv-stx-transport",
+        ] {
+            let g = tree(pkg, true);
+            assert!(
+                g.iter().any(|x| x.name == pkg),
+                "harness: empty graph for {pkg} on {target}"
+            );
+            let bad: Vec<_> = g.iter().filter(|x| s3_core_forbidden(&x.name)).collect();
+            assert!(bad.is_empty(), "{pkg} on {target} pulls in {bad:?}");
+            // DENY: the predicate catches a provider added to this real graph
+            let mut with = g.clone();
+            with.push(n("nv-stx-cp-010-compression", &[]));
+            assert!(with.iter().any(|x| s3_core_forbidden(&x.name)));
+        }
+        // PRESERVE: the predicate matches a real provider in a real service graph
+        let storage = tree("nv-stx-storage", false);
+        assert!(
+            storage
+                .iter()
+                .any(|x| x.name == CP015 && s3_core_forbidden(&x.name)),
+            "harness: nv-stx-storage's default graph should hold CP-015 on {target}"
+        );
+    }
+
     #[test]
     fn ct_ws_08_elf_checks() {
         let good = ElfFacts {

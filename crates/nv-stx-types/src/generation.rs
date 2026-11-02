@@ -311,6 +311,22 @@ define_generations! {
     RecoveryGeneration => RecoveryGen,
 }
 
+/// The writer fence a publication or capability carries (SEAM-02 §3.8; meaning SEAM-06 §3.3-§3.5, OD-LK-03): the
+/// writer-lock identity digest, fencing counter, lock session and namespace epoch, all re-checked inside the
+/// publication transaction (MVP §7 L562, L568). The same value is carried by lock tokens, capabilities and the version
+/// record's `published_under`. The owner principal is checked through the lock record `session` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WriterFenceRef {
+    /// SEAM-06 §3.5 canonical digest of (tenant, namespace, bucket, exact key).
+    pub identity_digest: [u8; 32],
+    /// The fencing counter at lock grant.
+    pub fencing_counter: FencingCounter,
+    /// The lock session (ID kind 0x0023 `ls`).
+    pub session: crate::id::LockSessionId,
+    /// The namespace epoch the lock was granted under.
+    pub namespace_epoch: NamespaceEpoch,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

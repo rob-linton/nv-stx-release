@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod code;
+mod deadline;
 mod effect;
 mod error;
 mod generated;
@@ -20,6 +21,9 @@ pub mod registry;
 mod retry;
 
 pub use code::ErrorCode;
+pub use deadline::{
+    Deadline, HopReserve, MAX_WIRE_BUDGET, MIN_FORWARD, ProgressDeadline, RemainingBudget,
+};
 pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
 pub use generated::kinds::{ErrorFamily, ErrorKind};
