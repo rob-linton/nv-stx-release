@@ -760,15 +760,31 @@ fn check_header_only(root: &Path, r: &str, f: &mut Findings) {
 }
 
 /// Why a header is not declarations only, if it is not: a function body (`)` then `{`, outside comments and
-/// preprocessor lines) or an `inline` function. Struct, union and enum bodies follow a name or keyword, not `)`.
+/// preprocessor lines), an `inline` function, or a `#define` whose replacement contains `{` (a body hidden in a
+/// macro). Struct, union and enum bodies follow a name or keyword, not `)`; constant and expression macros pass.
 fn header_body(text: &str) -> Option<String> {
     let code = strip_c_comments(text);
     let mut kept = String::new();
     let mut continued = false;
+    let mut directive_text = String::new();
     for line in code.lines() {
         let directive = continued || line.trim_start().starts_with('#');
         continued = directive && line.trim_end().ends_with('\\');
-        if !directive {
+        if directive {
+            directive_text.push_str(line);
+            directive_text.push(' ');
+            if !continued {
+                // SEAM-01 INV-WS-02: a #define carrying `{` can expand to a function or statement body
+                let d = directive_text
+                    .trim_start()
+                    .trim_start_matches('#')
+                    .trim_start();
+                if d.starts_with("define") && d.contains('{') {
+                    return Some("a #define whose replacement contains `{`".to_owned());
+                }
+                directive_text.clear();
+            }
+        } else {
             kept.push_str(line);
             kept.push('\n');
         }
@@ -1314,8 +1330,9 @@ mod tests {
     const DECLARATIONS_ONLY: &str = "/* a header { with braces in a comment ) { */\n\
         // x-nv-stx-seam-version: 0.37 ) {\n\
         #ifndef X_H\n#define X_H\n#include <stdint.h>\n\
-        #define NVSTX_CHECK(a) do { (void)(a); } while (0)\n\
-        #define NVSTX_MULTI(a) \\\n  do { (void)(a); } \\\n  while (0)\n\
+        #define NVSTX_E_PANIC (-63)\n\
+        #define NVSTX_MIN(a, b) ((a) < (b) ? (a) : (b))\n\
+        #define NVSTX_MULTI(a, b) \\\n  ((a) + \\\n   (b))\n\
         #ifdef __cplusplus\nextern \"C\" {\n#endif\n\
         typedef int32_t nvstx_status_t;\n\
         typedef struct nvstx_hdr { uint32_t struct_size; uint32_t struct_version; uint64_t required_flags; } nvstx_hdr_t;\n\
@@ -1362,6 +1379,15 @@ mod tests {
                 ("schemas/ffi/build.rs", "fn main() {}\n"),
                 ("schemas/ffi/h.h", body),
                 ("schemas/ffi/k.cmake", "set(X 1)\n"),
+                // a body hidden in a macro (nv-stx's #475 review, R1), on one line and across continuations
+                (
+                    "native/include/m.h",
+                    "#define NVSTX_DEFINE_F static int nvstx_f(void) { return 1; }\nNVSTX_DEFINE_F\n",
+                ),
+                (
+                    "schemas/ffi/m2.h",
+                    "#define NVSTX_DEFINE_G \\\n  static int nvstx_g(void) \\\n  { return 2; }\nNVSTX_DEFINE_G\n",
+                ),
             ],
         );
         let cases = [
@@ -1374,6 +1400,8 @@ mod tests {
             "schemas/ffi/build.rs",
             "schemas/ffi/h.h",
             "schemas/ffi/k.cmake",
+            "native/include/m.h",
+            "schemas/ffi/m2.h",
         ];
         for c in cases {
             // DENY: each case alone is refused, so one refusal cannot hide behind another
@@ -1381,6 +1409,12 @@ mod tests {
         }
         let f = t.check(&["native/include/f.h"]);
         assert!(f.has("an inline function"));
+        for m in ["native/include/m.h", "schemas/ffi/m2.h"] {
+            assert!(
+                t.check(&[m]).has("a #define whose replacement contains"),
+                "{m}"
+            );
+        }
         let f = t.check(&["schemas/ffi/h.h"]);
         assert!(f.has("a function body"));
     }
