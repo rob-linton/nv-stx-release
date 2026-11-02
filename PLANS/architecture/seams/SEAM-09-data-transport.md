@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-09 / data-transport / TR |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-data-transport/SKILL.md` |
@@ -961,8 +961,8 @@ IDs are never metric labels (MVP §16 L1129).
 
 ```text
 crates/nv-stx-transport/            (L2) [package.metadata.nv-stx] seams-owned = ["SEAM-09"]
-                                    seams-consumed = ["SEAM-02", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
-  src/lib.rs        pub const SEAM_VERSION: &str = "0.8";  #![deny(unsafe_code)]
+                                    seams-consumed = ["SEAM-02", "SEAM-04", "SEAM-08", "SEAM-18", "SEAM-19", "SEAM-20"]
+  src/lib.rs        pub const SEAM_VERSION: &str = "0.10";  #![deny(unsafe_code)]
   src/buffer/raw.rs the only #[allow(unsafe_code)] module (SEAM-01 unsafe allowlist entry `buffer::raw`):
                     pinned slot allocation (mmap/mlock/madvise) and, behind feature "ipc-loans", the memfd
                     mmap/seal calls that local_ipc::loan uses; every unsafe block carries `// SAFETY:`.
@@ -982,7 +982,9 @@ crates/nv-stx-transport/            (L2) [package.metadata.nv-stx] seams-owned =
   src/profile.rs    TransportKind, FabricProtection, TransportProfile, TransportSelection, select_transport
   src/segment.rs    plan_segments
   src/local_ipc/    owned-buffer channel; channels.rs: ChannelSet, the acceptor's per-(session, namespace) ledger of
-                    1..=K payload channels (0.8); loan.rs behind feature "ipc-loans" (safe code over buffer::raw)
+                    1..=K payload channels (0.8); loan.rs behind feature "ipc-loans" (safe code over buffer::raw);
+                    channel.rs: the WindowCrc trait and Crc32c, its product implementation over SEAM-04 OD-PF-02's
+                    nv_stx_format::crc32c (0.10; the trait stays so tests can inject a reference) [PROPOSED]
   src/compat/       TCP/mTLS relay behind feature "compat-relay"
   src/report.rs     TransportCapabilityReport, RdmaDeviceReport, ActualPath, counters
   src/error.rs      TransportError -> nv-stx-errors `TR_*` (SEAM-20, schemas/errors/tr.v1.toml)
@@ -1365,7 +1367,7 @@ runs carry a `card-guard` heartbeat timeout and pull back only on a throttle sig
 | SEAM-01 WS | Crate layout, layering (rpc L1 < transport L2 < kernel L3), `unsafe` allowlist, feature flags | `nv-stx-transport` restricted `buffer::raw`; kernel module `resources` feature `buffers`; no `nv-stx-transport` → `nv-stx-platform` edge (`ResourceOwnerRef` in `nv-stx-types`, OD-WS-20 (b)); OD-TR-01, OD-TR-17 |
 | SEAM-02 DM | Identity and generation types; payload-class codes; capability codes; object ranges | `TenantId`, `NamespaceId`, `RequestId` (0x0016), `WorkerInstanceId` (0x004A, `FenceScope::Worker`), `ExecutionGeneration`, `OwnershipGeneration`, `CommitId`, `ObjectKey`, `InternalGenerationId`, `AdmissionRef`, `ConfigGeneration`, `ByteRange` (object ranges only; TR's slot-relative type is `BufferRange`); payload-class codes 0x0401-0x0404 (confidential 0x0480-0x04BF proposed); capability `compact_code` (§3.12) in negotiated capability lists (§5); TR's `TransportSelection` is distinct from DM `Selection<T>`; TR's process-local `BufferLeaseId` is not a DM kind and is distinct from KEY's `LeaseId` (0x0061) |
 | SEAM-03 MD | Placement hints exclude raw RDMA descriptors and tokens | INV-TR-14 |
-| SEAM-04 PF | Record checksums verified on received encoded records; class of a stored record | `Verified` minting |
+| SEAM-04 PF | Record checksums verified on received encoded records; class of a stored record; the CRC-32C implementation of the per-window check (OD-PF-02's `nv_stx_format::crc32c`, 0.10) | `Verified` minting; `local_ipc::channel::Crc32c` |
 | SEAM-05 IO | Publication gated on permit match; completion ≠ durability | INV-TR-11, INV-TR-12 |
 | SEAM-06 LK | Writer fence in descriptors; stale owners never publish or free | `writer_fence` |
 | SEAM-07 S3 | cuObject headers (direction/encoding OD-S3-24), part limits, HTTPS path for oversize parts | INV-TR-18, INV-TR-44 |
@@ -1601,3 +1603,4 @@ Changes to this seam follow the router skill `nv-stx-seams` and the guarding ski
 | 0.7 | 2 November 2026 | The broker's sealed constructor (lane nv-stx8, SEAM-09 owner; requested by nv-stx for WP-D0-13 S1, D36, with nv-stx reviewing as consumer and confirming as SEAM-01 owner that `layers.toml` `"*/mint"` already restricts the feature to the kernel; held for review). A new §3.4 rule: Cargo feature `mint` exposes `mint::mint`, which yields only `Unverified` buffers, performs the `Allocate` transition itself from `Cleared` (INV-TR-05), needs the next `owner_gen` (INV-TR-31), bounds `len` by the capacity, and binds `len` to bytes already written for the owner. `TypedBuf::view` bounds every read by `len`. §3.18 lists `src/mint.rs`; CT-TR-54 tests each rule with a refusal paired with an acceptance. No INV or OD changes. `SEAM_VERSION` moves to 0.7 with the catalogue, the schema header and the skill |
 | 0.8 | 2 November 2026 | Several local IPC payload channels per (session, namespace) (lane nv-stx8, SEAM-09 owner; the operator's D36 line-rate ruling of 17:3x and WP-D0-16 plan §5.2; nv-stx reviews as SEAM-08 and SEAM-01 owner; held for review). Measured on generic EC2 hosts (T0 `mux-probe`): one shared payload socket carried 3.2-11.9 GB/s, below the ≈ 11.9 GB/s of 95 % of 100 Gbit/s, while 16 split channels carried 68-86 GB/s. §3.13 "Sockets" now allows 1..=K channels (`payload_channels_max`, default 16, range 1-64), and a new "Channel set" row fixes one token per channel, the bind refusal beyond K, and one channel per stream. The OD-TR-04 default is revised and stays open, because the BF3 measurement is owed. CT-TR-55 is new. Code: `local_ipc::channels::ChannelSet`, a pure acceptor ledger. SEAM-08 is unchanged: its `Accepted.payload_bind` already covers opening a new channel. INV-TR-28 is unchanged. `SEAM_VERSION` moves to 0.8 with the catalogue, the schema header and the skill |
 | 0.9 | 2 November 2026 | The kernel broker's write count (drafted by lane nv-stx6 for WP-D0-13 S1.2, the kernel host-memory buffer broker; nv-stx8, SEAM-09 owner and author of `mint`, ruled option (B) and reviews; nv-stx, WP-D0-13 owner, agreed; held for review). `mint` fixes `len` at the allocation, and §3.5 allows "fill" only in `Owned`, so a host buffer filled after the grant had no sealed way to state its length. §3.4 rule (g): `TypedBuf::<C, Unverified>::set_written(&mut self, n)` behind `mint` raises `len` monotonically up to the capacity `mint` recorded inside the buffer (`TypedBuf.capacity`, new); it refuses a decrease (`MintError::WrittenBelowLen`, new) or a value above the capacity, does not exist on `Verified`, and leaves class, scope and verification state alone. Rule (f) now says `len` is raised by (g); rule (g) states the kernel's duty to raise `len` only over bytes it wrote and why the INV-TR-05 clear keeps a wrong value from exposing another owner's bytes. CT-TR-54 gains the paired cases. No crate outside nv-stx-transport matches on `MintError` or builds a `TypedBuf`. No INV or OD changes. `SEAM_VERSION` moves to 0.9 with the catalogue, the schema header and the skill |
+| 0.10 | 3 November 2026 | The transport's product CRC-32C (lane nv-stx8, SEAM-09 owner; D36; plan `PLANS/implementation/notes/D36-transport-product-crc32c.md`). SEAM-04 OD-PF-02's CRC32C is now implemented in `nv-stx-format` on `crc-fast` (#384), so the transport stops keeping its own: §3.18 names `local_ipc::channel::Crc32c`, the product `WindowCrc`, over `nv_stx_format::crc32c`, and `seams-consumed` gains SEAM-04 (the new L2 → L1 edge `nv-stx-transport` → `nv-stx-format`, no `[same-layer]` entry needed). The `WindowCrc` trait stays, for tests that inject a reference. §11's SEAM-04 row records the dependency. The CRC remains a per-window transport check only, never validation (OD-TR-03; SEAM-04 INV-PF-34). No wire format, INV, CT or OD changes. `SEAM_VERSION` moves to 0.10 with the catalogue, the schema header and the skill |
