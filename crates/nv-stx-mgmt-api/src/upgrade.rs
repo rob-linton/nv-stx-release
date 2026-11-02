@@ -5,6 +5,10 @@
 //! reconciliation by loaded digest (WP-D1-03 tasks 3-4) use this machine; they are not here.
 //! Slice 2: the JSON wire form, the SEAM-17 snake_case string, with every other value refused.
 
+//! Slice 3a: `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` (SEAM-17 0.8 §3.15 JSON).
+
+use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
+use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use serde::{Deserialize, Serialize};
 
 /// SEAM-19 §3.18 `CoreUpgradeState`. The two failed states' `DepCode` travels in SEAM-17 `UpgradeView.failure`, so the
@@ -171,6 +175,180 @@ pub fn next(state: CoreUpgradeState, event: UpgradeEvent) -> Result<CoreUpgradeS
             Ok(S::RevertedUncommitted)
         }
         _ => Err(Refused::InvalidTransition),
+    }
+}
+
+// ---- slice 3a: the plan request and plan checks (SEAM-17 §3.15 0.8, nv-stx rulings D-A/D-B of 2 November 2026)
+
+/// `POST /v1/system/upgrades` body. Every field is required and unknown fields are refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePlanRequest {
+    /// SEAM-02 §3.7c; anything but `core` is refused by [`Self::validate`].
+    pub artifact_kind: ArtifactKind,
+    /// SEAM-02 §3.7b; the staged artifact's SEAM-19 `artifact_digest`.
+    pub staged_artifact_digest: ArtifactDigest,
+    /// SEAM-19's journal `core_generation`, carried as a canonical decimal string (INV-DM-22 form).
+    #[serde(with = "decimal_u64")]
+    pub expected_core_generation: u64,
+    pub expected_config_generation: ConfigGeneration,
+    pub expected_development_epoch: DevelopmentEpoch,
+    pub drain: DrainPolicy,
+}
+
+/// The drain the plan requires, internally tagged by `mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DrainPolicy {
+    /// Drain every role before `installing`, within `deadline_s` seconds (at least 1).
+    Required { deadline_s: u32 },
+    /// An empty struct variant, not a unit one: serde's `deny_unknown_fields` refuses extra fields on an internally
+    /// tagged struct variant but not on a unit variant (`{"mode":"not_required","deadline_s":5}` was accepted).
+    NotRequired {},
+}
+
+/// Why a well-formed plan request is refused (kind `validation_failed`, with this field error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanRefused {
+    /// The JSON path of the field error, e.g. `drain.deadline_s`.
+    pub field: &'static str,
+    pub reason: &'static str,
+}
+
+impl UpgradePlanRequest {
+    /// The rules the types cannot express: a core artifact, and a drain deadline of at least 1 s.
+    pub fn validate(&self) -> Result<(), PlanRefused> {
+        if self.artifact_kind != ArtifactKind::Core {
+            return Err(PlanRefused {
+                field: "artifact_kind",
+                reason: "core upgrades take only artifact_kind \"core\"",
+            });
+        }
+        if self.drain == (DrainPolicy::Required { deadline_s: 0 }) {
+            return Err(PlanRefused {
+                field: "drain.deadline_s",
+                reason: "a required drain needs a deadline of at least 1 s",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The registered plan-check names. The set is append-only: a client keeps an unknown name as [`Self::Unrecognized`]
+/// and the server never sends one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanCheckName {
+    TargetIdentity,
+    CpuBspAbi,
+    Generations,
+    SignaturePolicy,
+    Resources,
+    Drain,
+    /// A name this client does not know (tolerated on receipt, never produced).
+    Unrecognized(String),
+}
+
+/// The registered names, in SEAM-17 §3.15's order.
+pub const PLAN_CHECK_NAMES: [&str; 6] = [
+    "target_identity",
+    "cpu_bsp_abi",
+    "generations",
+    "signature_policy",
+    "resources",
+    "drain",
+];
+
+impl PlanCheckName {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::TargetIdentity => "target_identity",
+            Self::CpuBspAbi => "cpu_bsp_abi",
+            Self::Generations => "generations",
+            Self::SignaturePolicy => "signature_policy",
+            Self::Resources => "resources",
+            Self::Drain => "drain",
+            Self::Unrecognized(s) => s,
+        }
+    }
+
+    fn from_wire(s: &str) -> Self {
+        match s {
+            "target_identity" => Self::TargetIdentity,
+            "cpu_bsp_abi" => Self::CpuBspAbi,
+            "generations" => Self::Generations,
+            "signature_policy" => Self::SignaturePolicy,
+            "resources" => Self::Resources,
+            "drain" => Self::Drain,
+            other => Self::Unrecognized(other.to_owned()),
+        }
+    }
+}
+
+impl Serialize for PlanCheckName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PlanCheckName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Self::from_wire(&s))
+    }
+}
+
+/// A plan check's outcome: a closed set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanCheckResult {
+    Pass,
+    Fail,
+}
+
+/// Largest `detail`, in UTF-8 bytes.
+pub const PLAN_CHECK_DETAIL_MAX: usize = 1024;
+
+/// One plan check. `detail` is omitted when empty, at most 1024 bytes, and never carries a secret (INV-MGT-13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanCheck {
+    pub name: PlanCheckName,
+    pub result: PlanCheckResult,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "bounded_detail"
+    )]
+    pub detail: Option<String>,
+}
+
+fn bounded_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.len() > PLAN_CHECK_DETAIL_MAX {
+        return Err(serde::de::Error::custom("detail is longer than 1024 bytes"));
+    }
+    // an empty detail is omitted on the wire, so it reads back as absent
+    Ok((!s.is_empty()).then_some(s))
+}
+
+/// A `u64` as a canonical decimal string: digits only, no sign, no leading zero (`"0"` itself allowed).
+mod decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(v)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let s = String::deserialize(d)?;
+        let canonical = !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s == "0" || !s.starts_with('0'));
+        if !canonical {
+            return Err(serde::de::Error::custom("not a canonical decimal string"));
+        }
+        s.parse::<u64>()
+            .map_err(|_| serde::de::Error::custom("decimal out of u64 range"))
     }
 }
 
@@ -343,5 +521,118 @@ mod tests {
                 .iter()
                 .all(|(a, _, b)| !a.boundary_passed() || b.boundary_passed())
         );
+    }
+
+    /// A plan request in SEAM-17 §3.15's JSON spelling (literal, not produced by this code).
+    fn request_json(kind: &str, drain: &str) -> String {
+        format!(
+            r#"{{"artifact_kind":"{kind}","staged_artifact_digest":"sha256:{d}","expected_core_generation":"7","expected_config_generation":"12","expected_development_epoch":"3","drain":{drain}}}"#,
+            d = "ab".repeat(32)
+        )
+    }
+
+    #[test]
+    fn ct_mgt_71_plan_request_round_trip() {
+        // PRESERVE: both drain forms, every field in its §3.15 form, and the round trip is byte-identical
+        for drain in [
+            r#"{"mode":"required","deadline_s":300}"#,
+            r#"{"mode":"not_required"}"#,
+        ] {
+            let text = request_json("core", drain);
+            let r: UpgradePlanRequest = serde_json::from_str(&text).unwrap();
+            assert_eq!(r.validate(), Ok(()));
+            assert_eq!(r.expected_core_generation, 7);
+            assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        }
+        let r: UpgradePlanRequest = serde_json::from_str(&request_json(
+            "core",
+            r#"{"mode":"required","deadline_s":1}"#,
+        ))
+        .unwrap();
+        assert_eq!(r.drain, DrainPolicy::Required { deadline_s: 1 });
+    }
+
+    #[test]
+    fn ct_mgt_71_plan_request_refusals() {
+        // DENY at validation: a non-core kind, and a zero deadline (field error drain.deadline_s)
+        let plugin: UpgradePlanRequest =
+            serde_json::from_str(&request_json("plugin", r#"{"mode":"not_required"}"#)).unwrap();
+        assert_eq!(plugin.validate().unwrap_err().field, "artifact_kind");
+        let zero: UpgradePlanRequest = serde_json::from_str(&request_json(
+            "core",
+            r#"{"mode":"required","deadline_s":0}"#,
+        ))
+        .unwrap();
+        assert_eq!(zero.validate().unwrap_err().field, "drain.deadline_s");
+        // DENY at decode: unknown fields, an unknown mode, a missing deadline, numbers for generations, a non-canonical
+        // decimal, an unknown kind
+        let core_nr = request_json("core", r#"{"mode":"not_required"}"#);
+        let bad = [
+            core_nr.replacen('{', r#"{"extra":1,"#, 1),
+            request_json("core", r#"{"mode":"not_required","deadline_s":5}"#),
+            request_json("core", r#"{"mode":"maybe"}"#),
+            request_json("core", r#"{"mode":"required"}"#),
+            core_nr.replace(
+                r#""expected_core_generation":"7""#,
+                r#""expected_core_generation":7"#,
+            ),
+            core_nr.replace(
+                r#""expected_core_generation":"7""#,
+                r#""expected_core_generation":"07""#,
+            ),
+            core_nr.replace(
+                r#""expected_config_generation":"12""#,
+                r#""expected_config_generation":12"#,
+            ),
+            request_json("kernel", r#"{"mode":"not_required"}"#),
+        ];
+        for b in &bad {
+            assert!(
+                serde_json::from_str::<UpgradePlanRequest>(b).is_err(),
+                "{b}"
+            );
+        }
+    }
+
+    #[test]
+    fn ct_mgt_71_plan_checks() {
+        // PRESERVE: every registered name, both results, detail present and absent
+        for name in PLAN_CHECK_NAMES {
+            for result in ["pass", "fail"] {
+                let text = format!(r#"{{"name":"{name}","result":"{result}"}}"#);
+                let c: PlanCheck = serde_json::from_str(&text).unwrap();
+                assert!(!matches!(c.name, PlanCheckName::Unrecognized(_)), "{name}");
+                assert_eq!(serde_json::to_string(&c).unwrap(), text);
+            }
+        }
+        let with = r#"{"name":"drain","result":"fail","detail":"role nv-stx-storage did not drain in 300 s"}"#;
+        let c: PlanCheck = serde_json::from_str(with).unwrap();
+        assert_eq!(serde_json::to_string(&c).unwrap(), with);
+        // a client tolerates an unknown name, and keeps it
+        let c: PlanCheck =
+            serde_json::from_str(r#"{"name":"thermal_budget","result":"pass"}"#).unwrap();
+        assert_eq!(c.name, PlanCheckName::Unrecognized("thermal_budget".into()));
+        // an empty detail is the omitted form
+        let c: PlanCheck =
+            serde_json::from_str(r#"{"name":"drain","result":"pass","detail":""}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"name":"drain","result":"pass"}"#
+        );
+        // DENY: an unknown result, an unknown field, a detail over 1024 bytes (1024 itself accepted)
+        let long = |n: usize| {
+            format!(
+                r#"{{"name":"drain","result":"fail","detail":"{}"}}"#,
+                "x".repeat(n)
+            )
+        };
+        assert!(serde_json::from_str::<PlanCheck>(&long(1024)).is_ok());
+        for b in [
+            r#"{"name":"drain","result":"skipped"}"#.to_owned(),
+            r#"{"name":"drain","result":"pass","why":"x"}"#.to_owned(),
+            long(1025),
+        ] {
+            assert!(serde_json::from_str::<PlanCheck>(&b).is_err(), "{b}");
+        }
     }
 }

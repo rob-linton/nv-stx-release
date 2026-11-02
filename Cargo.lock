@@ -1997,6 +1997,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-types",
  "serde",
  "serde_json",
 ]

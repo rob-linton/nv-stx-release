@@ -1354,7 +1354,7 @@ pub struct UpgradePlanRequest {
     pub artifact_kind: ArtifactKind,          // SEAM-02 §3.7c (0.8); must be Core; anything else -> kind validation_failed
     pub staged_artifact_digest: ArtifactDigest, // SEAM-02 §3.7b; the staged artifact's identity (0.8)
     pub expected_core_generation: u64,        // current loaded core generation
-    pub expected_config_generation: u64,      // node desired-config generation
+    pub expected_config_generation: ConfigGeneration, // node desired-config generation (SEAM-02 §3.8; 0.8)
     pub expected_development_epoch: DevelopmentEpoch, // SEAM-02; §3.18
     pub drain: DrainPolicy,                   // Required{deadline_s} | NotRequired (validated against roles)
 }
@@ -1381,6 +1381,11 @@ unknown fields.
 
 - `artifact_kind` is SEAM-02 §3.7c's text form. Any value other than `"core"` is kind `validation_failed`.
   `staged_artifact_digest` is SEAM-02 §3.7b's `"sha256:"` + 64 lowercase hex.
+- The three expected values travel as decimal strings, never JSON numbers (SEAM-02 INV-DM-22):
+  - `expected_config_generation` is SEAM-02's `ConfigGeneration`.
+  - `expected_development_epoch` is `DevelopmentEpoch`.
+  - `expected_core_generation` is SEAM-19's journal `core_generation` (a `u64`, not a DM generation). It is carried
+    the same way, in canonical decimal: no sign, no leading zero, and `"0"` allowed.
 - `drain` is an internally tagged object:
   - `{"mode": "required", "deadline_s": <u32>}`, where `deadline_s` is at least 1. `0` is kind `validation_failed`
     with field error `drain.deadline_s`.
@@ -3596,7 +3601,10 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
     - Unknown fields are refused.
   - **Types.** `artifact_kind` is SEAM-02 §3.7c's `ArtifactKind` (new in SEAM-02 0.15, the §3.7b precedent).
     `staged_artifact_digest` is SEAM-02 §3.7b's `ArtifactDigest`, in place of the sketch's `Sha256Digest`: the staged
-    artifact's identity is SEAM-19's `artifact_digest`.
+    artifact's identity is SEAM-19's `artifact_digest`. `expected_config_generation` is `ConfigGeneration`.
+  - **Generation JSON form.** The three expected values travel as decimal strings (INV-DM-22). SEAM-19's
+    `core_generation` counter is carried the same way, as canonical decimal. This is nv-stx4's reading of INV-DM-22 and
+    the D-B rulings did not cover it, so it is flagged for the owner's review in the PR.
   - **Added:** CT-MGT-71. No INV or OD is added, renumbered or retired.
   - **Code.** `nv-stx-mgmt-api` gains an L0 edge to `nv-stx-types` (feature `serde`), and its `upgrade` module gains
     `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck`. `SEAM_VERSION` moves to 0.8. `UpgradeView` waits for

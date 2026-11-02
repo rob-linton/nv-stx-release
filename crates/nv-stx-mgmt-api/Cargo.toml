@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# ArtifactKind (SEAM-02 §3.7c), ArtifactDigest (§3.7b) and generations in UpgradePlanRequest (SEAM-17 §3.15)
+nv-stx-types = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 
 [dev-dependencies]
@@ -21,7 +23,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-17"]
-seams-consumed = []
+seams-consumed = ["SEAM-02"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"
