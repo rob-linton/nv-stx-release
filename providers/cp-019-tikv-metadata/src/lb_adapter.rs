@@ -25,8 +25,8 @@ use nv_stx_types::{NamespaceScope, ServiceInstanceRef, ServiceRole};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
-// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementations are sealed test-doubles fixtures until
-// SEAM-12's EndpointRecord body replaces them
+// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementations are sealed test-doubles fixtures until the
+// EndpointRecord body (owner SEAM-12) replaces them
 pub trait EndpointDirectory: Send + Sync {
     /// The `(tenant, namespace)` of `endpoint` if `generation` is its current generation; `None` for an unknown
     /// endpoint or any other generation. Never a guess and never a fallback.
@@ -38,8 +38,8 @@ pub trait EndpointDirectory: Send + Sync {
 }
 
 /// Whether an LB member is assigned to a namespace (SEAM-11 ServiceAssignment; SEAM-03 §3.16 acceptance rule).
-// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementations are sealed test-doubles fixtures until
-// SEAM-11's ServiceAssignment body replaces them
+// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementations are sealed test-doubles fixtures until the
+// ServiceAssignment body (owner SEAM-11) replaces them
 pub trait ServiceAssignments: Send + Sync {
     /// True only when `peer` holds a current assignment for `scope`.
     fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool;
