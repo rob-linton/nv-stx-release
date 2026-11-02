@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-07 / s3-api / S3 |
-| Version | 0.1 (draft for M0 freeze) |
+| Version | 0.2 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-s3-api/SKILL.md` |
@@ -370,6 +370,12 @@ Rules:
 | SigV4A (ECDSA multi-region) | `AWS4-ECDSA-P256-SHA256` | Rejected `400 InvalidRequest` | [PROPOSED] |
 | SigV2 | `Authorization: AWS ...` | Rejected `400 InvalidRequest` | [PROPOSED] |
 | Anonymous | no signature | Rejected `403 AccessDenied` | [PROPOSED] (namespace-bound credentials only, MVP §6 L448; OD-S3-07) |
+
+Until their §9 stage (DEV-1), two forms "Supported" above are refused explicitly, before any credential or key lookup,
+and never verified as another form [PROPOSED, 0.2] ([ARCH] explicit unsupported, MVP §7 L530; INV-S3-22):
+presigned query authentication answers `501 NotImplemented` with `S3_PRESIGNED_NOT_IMPLEMENTED` (§3.23 ordinal 34),
+and the two trailer modes answer `501 NotImplemented` with `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` (ordinal 33). When their
+stage ships, these codes stop being raised; the ordinals stay registered and are never reused or renamed.
 | STS session token | `x-amz-security-token` | Rejected `400 InvalidRequest` until FF-001 | [ARCH] STS out of MVP (MVP §7 L518; COV §6 L163); FF-001 temporary credentials will revalidate authorization through the existing request context and cache verification only within an explicit revocation policy (AI-DATA-FACTORY-FEATURE-GAPS §3.1 L67); [PROPOSED] code |
 | Browser POST policy | `POST` form upload | Rejected until FF-018 | [ARCH] FF-018 (COV §6 L180) |
 
@@ -859,7 +865,7 @@ SEAM-18's `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-07` (SEAM-
 | `x-amz-security-token` | any | Rejected until FF-001 |
 | `x-amz-rdma-token`, `x-amz-rdma-reply` | GET, PUT, UploadPart, range GET | cuObject control headers [ARCH] (MVP §2 L64); which of the two the client sends and which nv-stx returns, their encoding and whether they are signed are not stated by the architecture: qualify in M0 against `libcuobjserver` 2.0 / DOCA 3.5.0098 on fsp01 (D26; OD-S3-24); §3.20 |
 | `x-nv-stx-lock-token` | mutations | Proposed nv-stx writer-lock extension; must be signed [ARCH] (MVP §7 L564); name OD-S3-02 |
-| `x-nv-stx-processing-state` | GET, HEAD (opt-in request), responses | Proposed extension for publication/quarantine state [ARCH] documented extension required (MKT §7 L261); name OD-S3-02 |
+| `x-nv-stx-processing-state` | GET, HEAD (opt-in request), responses | Proposed extension for publication/quarantine state [ARCH] documented extension required (MKT §7 L261); name OD-S3-02. As a request header it must be signed like every `x-nv-stx-*` header (INV-S3-25, 0.2) |
 | `Expect: 100-continue` | bodies | §3.4 |
 | `X-Forwarded-*`, `Forwarded` | any | Ignored for authority [ARCH] (MVP §6 L448) |
 
@@ -1240,8 +1246,9 @@ matrix in M0].
 **nv-stx S3-domain codes** (`schemas/errors/s3.v1.toml`, domain `0x07`, prefix `S3`, SEAM-20 §3.4)
 [PROPOSED; SEAM-20 approves kind, retry and effect defaults]. CP-021 raises these before the kernel (parser,
 SigV4, protocol limits) as `S3Error` values that carry a registered code, so they cross crate boundaries as
-registered codes (SEAM-20 INV-ERR-02). Ordinals are assigned append-only in this order; each entry's `s3` field
-is the per-code override that selects the §3.23 code. Codes other seams own are not duplicated: endpoint
+registered codes (SEAM-20 INV-ERR-02). Ordinals are assigned append-only in this order; each entry's `s3` column
+is the per-code override that selects the §3.23 code (carried in the fragment once SEAM-20 accepts per-code `s3`
+fields; see the note after the table). Codes other seams own are not duplicated: endpoint
 misdirection uses `NET_MISDIRECTED`, transport refusals `TR_*`, credential checks after verification `AUZ_*`,
 lock conflicts `LK_*`, continuation tokens `MD_TOKEN_INVALID`, and pre-authentication budget exhaustion SEAM-21
 `ADM_PREAUTH_BUDGET` (SEAM-21 §6.1; kind `overloaded`, S3 `503 SlowDown`), because the budget mechanism is
@@ -1281,6 +1288,19 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 30 | `S3_CUOBJECT_NOT_QUALIFIED` | `unsupported_feature` | `NotImplemented` | cuObject-selecting request before the manifest marks it qualified (OD-S3-29) |
 | 31 | `S3_PREAUTH_BUDGET_EXHAUSTED` | - | - | **Retired** before first use (ordinal kept, never reused): pre-authentication budget exhaustion, including a full SigV4 queue and the signature-failure penalty (§3.3), raises SEAM-21 `ADM_PREAUTH_BUDGET` (kind `overloaded`, S3 `SlowDown`) |
 | 32 | `S3_LIST_SCAN_BUDGET_EXHAUSTED` | `overloaded` | `SlowDown` | ListObjects v1 / ListObjectVersions hard scan budget exhausted before a visible entry (OD-S3-27) |
+| 33 | `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | A `STREAMING-*-TRAILER` payload mode before DEV-1 (§3.6.1, OD-S3-15) (0.2) |
+| 34 | `S3_PRESIGNED_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | Presigned query authentication before DEV-1 (§3.6.1, §9) (0.2) |
+| 35 | `S3_AUTHORITY_HEADER_UNSIGNED` | `invalid_argument` | `InvalidRequest` | An `x-nv-stx-*` request header absent from `SignedHeaders`, refused at Authorization parse time before any credential or key lookup (INV-S3-25) (0.2) |
+
+Ordinals 33-35 (0.2) were ruled by the SEAM-20 owner on 2 November 2026. Each is non-retryable (`retry = no`,
+`effect = none`). No existing code has exactly their meaning: 27 is a rejected header, not a payload-mode value; 15
+means forms nv-stx never takes and renders 400. 35 is a malformed request refused before authentication, so it is
+400-class (`InvalidRequest`), not 403: the refusal reveals nothing about any credential, bucket or object.
+
+**The `s3` override column and the fragment (0.2).** `schemas/errors/s3.v1.toml` registers every row above (name,
+ordinal, kind, retry, effect, message; ordinal 31 as `reserved`) but carries no per-code `s3` field yet, because the
+SEAM-20 generator refuses one until SEAM-20's §3.20 mapping table is registered. Until then this table's `s3` column
+is the source, and CP-021's renderer applies it, checked by a test that reads this section and the fragment.
 
 ### 3.24 Protocol limits
 
@@ -1525,7 +1545,7 @@ sequenceDiagram
 | INV-S3-22 | A missing capability, provider or handler yields an explicit `501`/`503`, never fake success and never an empty list substituted for unavailable authority | [ARCH] (MVP §20 L1420; ADMIN §1.1 L42; MVP §7 L530) |
 | INV-S3-23 | Object Lock fields outside the verified reference baseline are rejected explicitly | [ARCH] (MVP §7 L556) |
 | INV-S3-24 | A lock-enabled bucket keeps versioning enabled; suspension or disabling Object Lock is rejected | [ARCH] (MVP §7 L548) |
-| INV-S3-25 | The writer-lock token header is honoured only when signed; a mutation conflicting with another session's lock is rejected with the documented retryable response even if the client lacks the extension | [ARCH] (MVP §7 L564) |
+| INV-S3-25 | The writer-lock token header is honoured only when signed; a mutation conflicting with another session's lock is rejected with the documented retryable response even if the client lacks the extension. Since 0.2, the same holds for every `x-nv-stx-*` request header: one absent from `SignedHeaders` refuses the whole request with `S3_AUTHORITY_HEADER_UNSIGNED` (`400 InvalidRequest`, §3.23 ordinal 35) at Authorization parse time, before any credential or key lookup, and is never ignored or honoured | [ARCH] (MVP §7 L564), lock token; [PROPOSED] (0.2), every other `x-nv-stx-*` header |
 | INV-S3-26 | Governance bypass requires both `s3:BypassGovernanceRetention` permission and the literal header `true` | [ARCH] (MVP §7 L544) |
 | INV-S3-27 | No multipart, lock, quota or publication state is held only in an nv-stx-lb member | [ARCH] (MVP §12 L852, L830) |
 | INV-S3-28 | No sticky sessions, no redirects to owners, no rewriting of presigned URLs | [ARCH] (MVP §12 L830, L930) |
@@ -1735,6 +1755,7 @@ offline unit work is supplementary [ARCH] (MVP §23 L1720; PDE §7 L141).
 | CT-S3-44 | Crash/retry correctness: original bytes, checksums, ETags, ranges, conditional requests, COPY, multipart assembly and retained versions stay correct through crashes and retries; quarantine, binding revocation and core ACLs hold on HTTPS, direct endpoints, every accelerated path, exports and derived processing (MKT §17 L745, L747) | real-card; multi-card for accelerated paths |
 | CT-S3-45 | Telemetry isolation: drop or congest the 30 Hz fast channel while running S3 load; S3 stays available and unstarved (MVP §16 L1173, L1193) | real-card |
 | CT-S3-46 | CP-021 physical-card integration: combined load, ownership collisions, restart/drain, stale observations, namespace-sensitive logs, TLS/SigV4 behaviour and actual RDMA coverage; NVIDIA integration TLS/SigV4 compatibility and truthful inspection coverage (CPD §4 L183; MVP §18 test 43 L1360; NVI §6 L175; CHECK §Follow-up L29) | real-card; multi-card for RDMA |
+| CT-S3-47 | INV-S3-25 for every `x-nv-stx-*` header (0.2), both halves on one signed request: with an `x-nv-stx-*` header outside `SignedHeaders`, Authorization parsing itself refuses with `S3_AUTHORITY_HEADER_UNSIGNED` (`400 InvalidRequest`) and no credential lookup happens; the same request with the header listed in `SignedHeaders` (and signed) parses and verifies. Also: every CP-021 refusal's registered code name and S3 code/HTTP status equal this document's §3.23 rows and `schemas/errors/s3.v1.toml` (read from both files, never from the code under test) | unit |
 
 Every negative test is paired with a positive operation on the same fixture, and harness failures are
 reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1291).
@@ -2011,3 +2032,4 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
 | 0.1 | 31 October 2026 | Cross-seam convergence round 1: §3.6.4 adapter builds `SigningKeyGrant` from the SEAM-03 `CredentialAnswer` (filled by nv-stx-storage from SEAM-14 `DerivedSigningKey`) and maps a failed lookup's registered SEAM-14 code, carried as a SEAM-20 `ErrorStatus`, into `SigningKeyError`; §11 SEAM-03 row: `LookupCredential` (C2 method 4) takes access key ID, date and region and returns `CredentialAnswer` as plain values with this seam's bounds; `EndpointAliasBinding` rename and typing (§3.1, §3.5, §11, row above); no OD, INV or CT ID changed |
 | 0.1 | 31 October 2026 | Citation correction (no contract change): three references to a SEAM-21 subsection 1.2 now cite SEAM-21 §1, which has no numbered subsections |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): `libcuobjserver` qualification and the §9 fsp01 description name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); the §9 DEV-1 flood note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
+| 0.2 | 2 November 2026 | WP-D0-16 P1b (lane nv-stx8, held for review; reviewer nv-stx, SEAM-20 owner). Three new S3-domain codes ruled by the SEAM-20 owner: §3.23 ordinal 33 `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` and 34 `S3_PRESIGNED_NOT_IMPLEMENTED` (`unsupported_feature`, `501 NotImplemented`: the trailer modes and presigned authentication before DEV-1, refused before any lookup, §3.6.1), and 35 `S3_AUTHORITY_HEADER_UNSIGNED` (`invalid_argument`, `400 InvalidRequest`), all non-retryable. INV-S3-25 is widened from the writer-lock token ([ARCH] unchanged) to every `x-nv-stx-*` request header [PROPOSED]: an unsigned one refuses the request at Authorization parse time with code 35, before any credential lookup (the `x-nv-stx-processing-state` row of §3.10 says so too). New CT-S3-47 (both halves, plus the code and status pins read from this section and the fragment). `schemas/errors/s3.v1.toml` is created (domain `0x07`, ordinals 1-30 and 32-35, ordinal 31 `reserved`, kinds as §3.23, retry and effect each kind's default); it carries no per-code `s3` field yet because the SEAM-20 generator refuses one until §3.20's table is registered, so this section's `s3` column stays the source (note under the §3.23 table). `crates/nv-stx-s3` `SEAM_VERSION` 0.2; CP-021's `SigV4Error` renders 33, 34 and 35 |

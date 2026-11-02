@@ -1,0 +1,461 @@
+x-nv-stx-seam = "SEAM-07"
+x-nv-stx-seam-version = "0.2"
+
+# SEAM-07 §3.23: nv-stx S3-domain codes, domain 0x07 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
+# CP-021 raises these before the kernel (parser, SigV4, protocol limits) as registered codes (SEAM-20 INV-ERR-02).
+# Names, ordinals and kinds follow the SEAM-07 §3.23 table in order and are append-only (INV-ERR-03): ordinal 31 is
+# retired before first use and never reused. `retry` and `effect` are each kind's default (kinds.v1.toml), the
+# owner's proposal that SEAM-20 approves. The §3.23 `s3` override column is not carried here yet: the generator
+# refuses a per-code `s3` field until SEAM-20's §3.20 mapping table is registered, so CP-021's renderer applies it.
+# Optional keys left at their defaults: params = [], guards = [], s3 = "", http = 0, sdk = false.
+# `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/s3.rs; never edit the generated file by hand.
+
+domain = 0x07
+prefix = "S3"
+
+[[code]]
+name           = "S3_URI_INVALID"
+ordinal        = 1
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.uri_invalid"
+message        = "The request target could not be parsed or exceeds its bound."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 1: Request target unparseable or over 16 KiB (§3.3)"
+
+[[code]]
+name           = "S3_HEADER_SECTION_TOO_LARGE"
+ordinal        = 2
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.header_section_too_large"
+message        = "The request header section exceeds its bound."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 2: Header block, count or single value over bound (§3.3)"
+
+[[code]]
+name           = "S3_XML_MALFORMED"
+ordinal        = 3
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.xml_malformed"
+message        = "The XML request body is malformed or exceeds its bounds."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 3: XML parse failure, DTD/entity/PI, depth or element bound, > 1,000 delete entries"
+
+[[code]]
+name           = "S3_CONTROL_TOO_LARGE"
+ordinal        = 4
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.control_too_large"
+message        = "The request control document exceeds its bound."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 4: Control envelope over its bound (§3.3)"
+
+[[code]]
+name           = "S3_MISSING_CONTENT_LENGTH"
+ordinal        = 5
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.missing_content_length"
+message        = "The request body has no Content-Length or decoded length."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 5: Body without Content-Length or decoded length"
+
+[[code]]
+name           = "S3_MISSING_BODY"
+ordinal        = 6
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.missing_body"
+message        = "The request requires a body."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 6: Empty body where XML is required"
+
+[[code]]
+name           = "S3_DIGEST_MALFORMED"
+ordinal        = 7
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.digest_malformed"
+message        = "The Content-MD5 header is malformed."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 7: Malformed Content-MD5"
+
+[[code]]
+name           = "S3_KEY_TOO_LONG"
+ordinal        = 8
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.key_too_long"
+message        = "The object key exceeds 1,024 bytes after decoding."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 8: Key > 1,024 bytes after decoding (§3.7)"
+
+[[code]]
+name           = "S3_KEY_INVALID"
+ordinal        = 9
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.key_invalid"
+message        = "The object key is not valid UTF-8."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 9: Key not valid UTF-8 (§3.7)"
+
+[[code]]
+name           = "S3_METADATA_TOO_LARGE"
+ordinal        = 10
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.metadata_too_large"
+message        = "The user metadata exceeds 2,048 bytes."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 10: User metadata > 2,048 bytes"
+
+[[code]]
+name           = "S3_ENTITY_TOO_LARGE"
+ordinal        = 11
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.entity_too_large"
+message        = "The declared object, part or copy source exceeds its limit."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 11: Declared single PUT, part or copy source above its limit (§3.24)"
+
+[[code]]
+name           = "S3_STORAGE_CLASS_INVALID"
+ordinal        = 12
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.storage_class_invalid"
+message        = "The requested storage class is not supported."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 12: x-amz-storage-class other than STANDARD"
+
+[[code]]
+name           = "S3_VERSIONING_CONFIG_INVALID"
+ordinal        = 13
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.versioning_config_invalid"
+message        = "The versioning configuration document is malformed."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 13: Malformed versioning document"
+
+[[code]]
+name           = "S3_AUTH_HEADER_MALFORMED"
+ordinal        = 14
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.auth_header_malformed"
+message        = "The Authorization header or credential scope is malformed."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 14: Bad credential scope, wrong region or service (§3.6.2)"
+
+[[code]]
+name           = "S3_AUTH_FORM_UNSUPPORTED"
+ordinal        = 15
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.auth_form_unsupported"
+message        = "The authentication form is not supported."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 15: SigV4A, SigV2, STS session token before FF-001 (§3.6.1)"
+
+[[code]]
+name           = "S3_ANONYMOUS_REJECTED"
+ordinal        = 16
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.anonymous_rejected"
+message        = "Anonymous requests are not accepted."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 16: Unsigned request (OD-S3-07)"
+
+[[code]]
+name           = "S3_SIGNATURE_MISMATCH"
+ordinal        = 17
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.signature_mismatch"
+message        = "The request signature does not match."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 17: Header or presigned signature mismatch"
+
+[[code]]
+name           = "S3_CHUNK_SIGNATURE_MISMATCH"
+ordinal        = 18
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.chunk_signature_mismatch"
+message        = "A streaming chunk signature does not match."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 18: Streaming chunk or trailer signature mismatch"
+
+[[code]]
+name           = "S3_REQUEST_TIME_SKEWED"
+ordinal        = 19
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.request_time_skewed"
+message        = "The request time is outside the allowed skew."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 19: x-amz-date outside the skew window (§3.6.3)"
+
+[[code]]
+name           = "S3_PRESIGNED_EXPIRED"
+ordinal        = 20
+kind           = "unauthenticated"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.presigned_expired"
+message        = "The presigned URL has expired."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 20: Presigned URL expired against QualifiedNow.upper (§3.6.3)"
+
+[[code]]
+name           = "S3_CONTENT_SHA256_MISMATCH"
+ordinal        = 21
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.content_sha256_mismatch"
+message        = "The payload does not match the signed content hash."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 21: Signed payload hash mismatch"
+
+[[code]]
+name           = "S3_CONTENT_MD5_MISMATCH"
+ordinal        = 22
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.content_md5_mismatch"
+message        = "The payload does not match Content-MD5."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 22: Content-MD5 mismatch"
+
+[[code]]
+name           = "S3_CHECKSUM_MISMATCH"
+ordinal        = 23
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.checksum_mismatch"
+message        = "The payload does not match the declared checksum."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 23: x-amz-checksum-* mismatch (§3.11)"
+
+[[code]]
+name           = "S3_INCOMPLETE_BODY"
+ordinal        = 24
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.incomplete_body"
+message        = "The request body is shorter than declared."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 24: Fewer bytes than declared (§3.21)"
+
+[[code]]
+name           = "S3_BODY_PROGRESS_TIMEOUT"
+ordinal        = 25
+kind           = "deadline_exceeded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "s3.body_progress_timeout"
+message        = "The request head or body did not arrive within its deadline."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 25: Head read or body progress deadline expired (§3.3)"
+
+[[code]]
+name           = "S3_ENDPOINT_SUSPENDED"
+ordinal        = 26
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.endpoint_suspended"
+message        = "The endpoint does not accept requests."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 26: Endpoint Suspended (§3.5 step 5)"
+
+[[code]]
+name           = "S3_HEADER_UNSUPPORTED"
+ordinal        = 27
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.header_unsupported"
+message        = "A request header is not supported."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 27: Header in the manifest's fields.rejected[] (§3.10)"
+
+[[code]]
+name           = "S3_OPERATION_UNSUPPORTED"
+ordinal        = 28
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.operation_unsupported"
+message        = "The operation is not supported."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 28: Operation family not in the manifest (§3.8)"
+
+[[code]]
+name           = "S3_RDMA_WRONG_OPERATION"
+ordinal        = 29
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.rdma_wrong_operation"
+message        = "The accelerated-transfer header is not valid for this operation."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 29: cuObject control header on an operation that is not accelerated (§3.20)"
+
+[[code]]
+name           = "S3_CUOBJECT_NOT_QUALIFIED"
+ordinal        = 30
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.cuobject_not_qualified"
+message        = "Accelerated transfer is not available on this endpoint."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 30: cuObject-selecting request before the manifest marks it qualified (OD-S3-29)"
+
+[[reserved]]
+ordinal = 31
+note    = "S3_PREAUTH_BUDGET_EXHAUSTED, retired before first use: pre-authentication budget exhaustion raises SEAM-21 ADM_PREAUTH_BUDGET (SEAM-07 §3.3, §3.23)"
+
+[[code]]
+name           = "S3_LIST_SCAN_BUDGET_EXHAUSTED"
+ordinal        = 32
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "s3.list_scan_budget_exhausted"
+message        = "The listing scan budget was exhausted; retry later."
+status         = "active"
+since          = "0.1"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 32: ListObjects v1 / ListObjectVersions hard scan budget exhausted before a visible entry (OD-S3-27)"
+
+[[code]]
+name           = "S3_PAYLOAD_MODE_NOT_IMPLEMENTED"
+ordinal        = 33
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.payload_mode_not_implemented"
+message        = "The streaming payload mode is not implemented."
+status         = "active"
+since          = "0.2"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 33 (0.2; ruled by the SEAM-20 owner, 2 November 2026): x-amz-content-sha256 is a STREAMING-*-TRAILER mode before DEV-1 (OD-S3-15); explicit unsupported, never verified as another mode [ARCH] (MVP §7 L530; INV-S3-22)"
+
+[[code]]
+name           = "S3_PRESIGNED_NOT_IMPLEMENTED"
+ordinal        = 34
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.presigned_not_implemented"
+message        = "Presigned URL authentication is not implemented."
+status         = "active"
+since          = "0.2"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 34 (0.2; ruled by the SEAM-20 owner, 2 November 2026): presigned query authentication before DEV-1 (SEAM-07 §9); explicit unsupported [ARCH] (MVP §7 L530; INV-S3-22)"
+
+[[code]]
+name           = "S3_AUTHORITY_HEADER_UNSIGNED"
+ordinal        = 35
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.authority_header_unsigned"
+message        = "An x-nv-stx header is present but not signed."
+status         = "active"
+since          = "0.2"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 35 (0.2; ruled by the SEAM-20 owner, 2 November 2026): an x-nv-stx-* header absent from SignedHeaders, refused at Authorization parse time before any credential or key lookup (INV-S3-25); the writer-lock token half is [ARCH] (MVP §7 L564)"
