@@ -85,6 +85,33 @@ pub fn allocation_dir(allocation: &[u8; 16]) -> String {
     format!("a/{aa:02x}/{}", hex(allocation))
 }
 
+/// Reads and decodes an allocation's `ALLOC.desc` (§3.6) beneath the verified pool root.
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing allocation or descriptor, or a symlinked or cross-mount path; the codec's
+/// errors for an image that is not a valid v1 descriptor; `PF_IO`.
+pub(crate) fn read_allocation_descriptor(
+    pool_root: BorrowedFd<'_>,
+    allocation: &[u8; 16],
+) -> Result<nv_stx_format::desc::AllocationDescriptorV1, NvStxError> {
+    let path = format!("{}/ALLOC.desc", allocation_dir(allocation));
+    // SEAM-04 INV-PF-10: resolved beneath the verified root, never through a symlink or another mount
+    let fd = openat2(
+        pool_root,
+        path.as_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)?;
+    let mut image = vec![0u8; nv_stx_format::desc::IMAGE_LEN];
+    read_exact_at(fd.as_fd(), &mut image, 0)?;
+    Ok(nv_stx_format::desc::decode_allocation_descriptor(
+        &image,
+        DecodeOptions::default(),
+    )?)
+}
+
 /// `a/<aa>/<allocation-hex>/s/<ss>/<segment-hex>.seg` (§3.4).
 pub fn segment_path(allocation: &[u8; 16], segment: &[u8; 16]) -> String {
     let [ss, ..] = *segment;
@@ -469,6 +496,13 @@ pub struct SegmentOwner {
 pub struct ReadScratch {
     buf: Vec<u8>,
     prefix: Option<DecodedPrefix>,
+}
+
+impl ReadScratch {
+    /// The header of the record the last successful [`SegmentReader::read_range`] verified, if any.
+    pub fn header(&self) -> Option<&RecordHeaderV1> {
+        self.prefix.as_ref().map(|d| &d.header)
+    }
 }
 
 /// An open segment, verified against its expected owner (§3.17 step 2).

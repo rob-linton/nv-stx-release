@@ -1728,6 +1728,7 @@ dependencies = [
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-format",
+ "nv-stx-types",
  "rustix",
  "serde_json",
 ]
@@ -1828,7 +1829,9 @@ dependencies = [
 name = "nv-stx-encoded-store"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-errors",
  "nv-stx-format",
+ "nv-stx-types",
 ]
 
 [[package]]

@@ -23,3 +23,7 @@ owner          = "storage-transport"
 # from the pure codec crate (L1), so the codes have one home.
 [dependencies]
 nv-stx-format = { workspace = true }
+# SEAM-04 0.10 §3.21a (D36 WP-D0-15 S4b-1): the store contract uses SEAM-02 IDs, ReprTag and ArtifactDigest (L1) and
+# SEAM-20 NvStxError (L0); both are lower layers, so no same-layer edge
+nv-stx-errors = { workspace = true }
+nv-stx-types  = { workspace = true }

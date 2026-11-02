@@ -16,3 +16,5 @@ pub mod discovery;
 pub mod lane;
 pub mod pool_identity;
 pub mod probe;
+// D36 WP-D0-15 S4b-1: the SEAM-04 0.10 §3.21a `EncodedStore` over the lanes (`XfsStore`).
+pub mod store;

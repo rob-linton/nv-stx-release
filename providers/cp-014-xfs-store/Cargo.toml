@@ -26,6 +26,8 @@ link-mode      = "static"
 nv-stx-encoded-store = { workspace = true }
 nv-stx-errors        = { workspace = true }
 nv-stx-format        = { workspace = true }
+# D36 WP-D0-15 S4b-1 (SEAM-04 0.10 §3.21a): the store's config and receipts use SEAM-02 NodeId and ArtifactDigest
+nv-stx-types         = { workspace = true }
 # safe syscall wrappers for the read-only discovery probe (fstat, fstatvfs, openat2 beneath the mount root; §3.2, §3.4);
 # already classified [library] in dependency-policy.toml
 rustix               = { workspace = true }
