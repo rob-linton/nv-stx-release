@@ -37,10 +37,17 @@ fn ct_ws_56_counts_a_reallocation() {
 fn ct_ws_56_a_non_allocating_closure_counts_zero() {
     // positive control in the same binary first: the allocator is installed
     let (_, on) = count(|| black_box(Box::new(7u64)));
-    assert!(on.allocs >= 1, "positive control failed, allocator not installed: {on:?}");
+    assert!(
+        on.allocs >= 1,
+        "positive control failed, allocator not installed: {on:?}"
+    );
     let (r, s) = count(|| black_box(1u64) + black_box(2u64));
     assert_eq!(r, 3);
-    assert_eq!(s, AllocStats::default(), "a non-allocating closure counted {s:?}");
+    assert_eq!(
+        s,
+        AllocStats::default(),
+        "a non-allocating closure counted {s:?}"
+    );
 }
 
 #[test]
@@ -62,7 +69,10 @@ fn ct_ws_56_another_threads_allocations_are_not_counted() {
     worker.join().ok();
     assert!(total > 0, "harness: the worker did not run");
     // the channel itself may allocate on this thread, but never the worker's 2000 vectors
-    assert!(s.allocs < 100, "another thread's allocations were counted: {s:?}");
+    assert!(
+        s.allocs < 100,
+        "another thread's allocations were counted: {s:?}"
+    );
 }
 
 #[test]
@@ -75,7 +85,13 @@ fn ct_ws_56_nested_counts_are_scoped() {
         (inner, a)
     });
     assert_eq!(inner.allocs, 1, "inner count: {inner:?}");
-    assert!(inner.bytes >= 512 && inner.bytes < 768, "inner bytes: {inner:?}");
-    assert_eq!(outer.allocs, 2, "outer count includes the inner one: {outer:?}");
+    assert!(
+        inner.bytes >= 512 && inner.bytes < 768,
+        "inner bytes: {inner:?}"
+    );
+    assert_eq!(
+        outer.allocs, 2,
+        "outer count includes the inner one: {outer:?}"
+    );
     assert!(outer.bytes >= 768, "outer bytes: {outer:?}");
 }
