@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.13 (draft for M0 freeze) |
+| Version | 0.14 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
@@ -145,7 +145,7 @@ crates/nv-stx-errors/src/
   partial.rs       PartialOutcome, ItemResult, ItemStatus (§3.18)
   map/s3.rs        to_s3(): kind/code -> S3 code descriptor (§3.20)
   map/problem.rs   to_problem(): problem document model (§3.21)
-  map/rpc.rs       RpcStatus <-> kind table (§3.22)
+  map/rpc.rs       ErrorStatus wire model, to_status, the decoding rules (0.14); RpcStatus <-> kind table (§3.22)
   map/ffi.rs       nvstx_status_t value -> code table (§3.23)
   map/cli.rs       exit codes (§3.26)
   generated/       registry tables emitted by `cargo xtask codegen` (committed; checked by `codegen --check`)
@@ -1679,6 +1679,59 @@ wire kind, retry and effect; unknown code and unknown/zero kind → `ERR_UNKNOWN
 `effect = unknown` if the call was a mutation, else `none`; `effect = unknown` without `reconcile` →
 `internal` defect plus `outcome_unknown` to the caller.
 
+[PROPOSED] (0.14) **The schema file and the rules made exact.** `schemas/errors/error-status.v1.proto` holds the
+messages above, with these fields unchanged and append-only. `nv_stx_errors::map::rpc` holds the dependency-free
+model: `NvStxError::to_status`, `decode_status`, `decode_missing` and `decode_malformed`. Each wire crate mirrors the
+proto in prost, and `schemas/errors/fixtures/error-status.v1/` holds the golden encodings (CT-ERR-03).
+
+`ReconcileRef` on the wire:
+
+| `kind` | Variant | `id` | `part` | `digest` | `attempt` |
+|---|---|---|---|---|---|
+| 1 | `Commit` | 16-byte `commit_id`, big-endian | 0 | empty | 0 |
+| 2 | `Upload` | 16-byte `upload_id` | part number; 0 = the whole upload | empty | 0 |
+| 3 | `Operation` | 16-byte `operation_id` | 0 | empty | 0 |
+| 4 | `Idempotency` | 8-byte key fingerprint | 0 | empty | 0 |
+| 5 | `Job` | 16-byte `job_id` | 0 | empty | attempt |
+| 6 | `ChannelOperation` | 8-byte `operation_key` fingerprint | 0 | 32-byte artifact digest, or empty | 0 |
+| 7 | `KeyLease` | 16-byte `lease_id` | 0 | empty | 0 |
+| 8 | `VendorTask` | 16-byte task | owner code (≤ 0xFFFF) | empty | 0 |
+| 9 | `Checkpoint` | 16-byte `checkpoint_id` | 0 | empty | 0 |
+
+Kinds are append-only, and 0 is invalid. Kind 0, an unknown kind, or a field outside its row or of the wrong length
+makes the reference invalid: it is treated as absent, and a peer defect is recorded. A 16-byte ID (kinds 1, 2, 3, 5,
+7, 8 and 9) is never all zeros, since no SEAM-02 ID or task identity is zero, so an all-zero ID makes the reference
+invalid too. Otherwise a zero `Commit` would win over the caller's own identity, and CP-019 could never reconcile it
+(nv-stx5's MD review of #462; SEAM-03 R1). The 8-byte fingerprints (kinds 4 and 6) are hashes and are not checked.
+
+Rules:
+- **Audience.** `ErrorStatus` travels only on authenticated internal wires, to the `Internal` audience, where it
+  carries `guard`, `origin` and `message_id`. S3 clients get §3.20 XML and management callers get §3.21 problem
+  documents, never an `ErrorStatus`.
+- **Known codes.** For a known code, a wire `retry` outside `retry_allowed` takes the registry default, with a
+  defect.
+- **A peer's effect is never weakened.** For a known code, a wire effect outside the allowed effects is a defect.
+  For a mutation it decodes as `unknown` unless the wire said `none`; for a read, as the registry default.
+- **`partial`.** `effect = partial` decodes as `unknown` for a mutation, with a defect, until `PartialOutcome`
+  (§3.18) exists.
+- **Reads.** A read's effect is always `none`.
+- **Unknown values.** Wire integers wider than the model (`kind` above `u16`, `retry` or `effect` above `u8`) are
+  unknown values.
+- **Reconcile identity.** A mutation's caller passes the reconcile identity of its own request. An `unknown` effect
+  carries the peer's valid `reconcile`, else the caller's. When the peer sent `unknown` with no valid `reconcile`,
+  or there is no identity at all, the caller sees `ERR_OUTCOME_UNKNOWN`. With no identity, it must not replay
+  (INV-ERR-13).
+- **Bounds:**
+  - an encoding over 2 KiB keeps the code and drops params and partial;
+  - more than 16 params, or more than 1 KiB of them (key, value with 8 for an integer, and owner scope), drops them
+    all;
+  - an invalid or over-long `guard`, an `origin` over 64 bytes and a `vendor` over 128 bytes are each dropped.
+
+  Each is a defect, and an over-bound field is never trusted.
+- **Malformed or missing status.** An undecodable `ErrorStatus` is `ERR_MALFORMED_MESSAGE`, with `effect = unknown`
+  for a mutation (§3.27). A non-OK reply without an `ErrorStatus` is `ERR_UNKNOWN_CODE`. Both codes therefore allow
+  `unknown` in `err.v1.toml`.
+
 ### 3.23 FFI status translation (SEAM-10)
 
 [ARCH] `0` is the only success value; C++ `noexcept` wrappers translate exceptions into bounded status; error
@@ -2041,7 +2094,7 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 |---|---|---|
 | CT-ERR-01 | Registry lint: unique names/ordinals, prefix matches domain byte, every entry declares a valid `kind` and a `RetryClass` `retry` (§3.6), `http` overrides only from the §3.21 approved list, default retry ∈ `retry_allowed`, `effect=unknown` codes declare a reconcile kind, params registered, no retired ordinal reused | unit |
 | CT-ERR-02 | `cargo xtask codegen --check`: generated tables and constants equal the fragments | unit |
-| CT-ERR-03 | `ErrorStatus` golden encodings; decoding rules of §3.22 (unknown code with known kind, unknown kind, oversize, missing reconcile, `FAILED` without `ErrorStatus`); every `FAILED` kind round-trips and none decodes as `INTERNAL` | golden-fixture |
+| CT-ERR-03 | `ErrorStatus` golden encodings; decoding rules of §3.22 (unknown code with known kind, unknown kind, oversize, missing reconcile, `FAILED` without `ErrorStatus`); every `FAILED` kind round-trips and none decodes as `INTERNAL`. 0.14: fixtures `schemas/errors/fixtures/error-status.v1/` from the independent `tools/fixture-ref/error_status.py`; tests `ct_err_03_error_status_golden` (re-encode byte-exact, classification equals the reference) and the `map::rpc` unit tests (each rule with both halves) | golden-fixture + unit |
 | CT-ERR-04 | Every kind and every per-code override renders the expected S3 code/status/XML; HEAD has no body; no `2xx` from any error; protocol-limit errors are precise | golden-fixture |
 | CT-ERR-05 | Problem documents validate against `problem.v1.schema.json`; operator-only members absent for tenant audiences; request ID present | golden-fixture |
 | CT-ERR-06 | Redaction property test: `OwnScope` params dropped for foreign scopes, `Operator` params never rendered to S3/tenant audiences, unregistered params impossible | unit |
@@ -2289,3 +2342,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.10 | 2 November 2026 | Problem titles per kind (lane nv-stx3, from the WP-D0-06 slice 2 gap report on #362; owner ruling, lane nv-stx, 2 November 2026). §3.21 said `title` is "Fixed per kind" but listed no titles. **Changes:** (1) the new "Problem title per kind" table after the §3.21 status table, one row per kind, because the status table groups several kinds per row and so cannot hold them; (2) one rule with no exceptions: the title is the kind `code` in sentence case (ASCII, ≤ 120 characters, no ID, name or scope datum, fixed per kind; a concealed rejection takes the title of the kind it renders as); (3) `kinds.v1.toml` gains a required `title` key, `cargo xtask codegen` refuses a title that breaks the rule and generates `ErrorKind::title()`, and CT-ERR-05 compares the code with the table; (4) the §3.21 example title is aligned from "Request validation failed" to "Validation failed". Titles are append-only with their kinds, and changing one is a §5 change. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.10. No kind, code, ordinal, exit number, status, INV, CT or OD changed |
 | 0.12 | 3 November 2026 | SEAM-13's error fragment `schemas/errors/id.v1.toml` (domain `0x0D`, header SEAM-13 0.17 after #454), drafted by lane nv-stx7 (SEAM-13 owner) on the XO's order because the WP-D0-03 DEV-0 runner refuses a negative assertion whose expected code is not registered (Milestone A). SEAM-13 §6.1 now gives a §3.3 kind and a `RetryClass` name for every live row, so the fragment registers its 29 Active codes, ordinals 1-29 in table order with combined rows split in written order, effect `none` (every §6.1 refusal precedes a grant), messages naming no node, key, certificate or tenant. The two codes SEAM-13 retired before first use are never registered. §3.6: SEAM-13 leaves the "no kind" list, and the five ID seed rows are removed because the owner's table matches each (§3.6's own rule). Golden fixture `schemas/errors/fixtures/id/codes.v1.json`, hand-written from SEAM-13 §6.1 (CT-ERR-02), generated `generated/id.rs`; `ct_err_02_id_codes_resolve` (named codes resolve, retired and invented names do not); `nv-stx-identity` gains a test-only dev-dependency on `nv-stx-errors` so that every `IdCode` it raises is checked against the registry. 0.11 is reserved for nv-stx8's `ErrorStatus` wire form. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.12. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 0.13 | 3 November 2026 | SEAM-17's error fragment `schemas/errors/mgt.v1.toml` (domain `0x11`, header SEAM-17 0.12). Drafted by lane nv-stx4 on the XO's order, because nv-stx2's WP-D0-03 DEV-0 runner refuses a negative whose expected `detail_code` is not registered (Milestone A). HELD for nv-stx, the SEAM-17 and SEAM-20 owner. Numbered after #462's 0.11 and #460's 0.12, and renumbered at merge in merge order. **What it registers:** a §3.6 "MGT registration" paragraph records that SEAM-17 §3.8 gives a kind and a `RetryClass` for every live row, so the fragment registers 17 codes (ordinals 1-5 and 7-18). Ordinal 6 (`MGT_SESSION_EXPIRED`, retired before first use) is `[[reserved]]`. **Classification:** the nine codes §3.6 did not list are accepted as SEAM-17 proposes them, which approves `MGT_OPERATION_NOT_APPROVABLE`; `MGT_AUTHORITY_MISMATCH` keeps the owner's `no` over the `misdirected` default. Effect is `none` and HTTP is the kind default for all 17, so there is no override. **Moving together:** `schemas/errors/fixtures/mgt/codes.v1.json` (hand-copied golden, CT-ERR-02); `generated/mgt.rs` (codegen) wired into `DOMAINS`; a document oracle test that reads SEAM-17 §3.8's table; `nv-stx-errors` `SEAM_VERSION` and the SEAM-20 schema headers at 0.13; both skills. No kind, existing code, ordinal, exit number, INV, CT or OD changed |
+| 0.14 | 3 November 2026 | The `ErrorStatus` wire form (lane nv-stx8; drafted as 0.11 and renumbered after #460 merged 0.12 and #469 merged 0.13; XO order of 3 November 2026; D36, needed for the SEAM-08 SESSION_ERROR body; HELD; reviewers nv-stx, plus nv-stx5 for the MD side). New `schemas/errors/error-status.v1.proto` (the §3.22 messages, unchanged), with golden encodings in `schemas/errors/fixtures/error-status.v1/` from the independent encoder `tools/fixture-ref/error_status.py`. §3.22 now numbers the `ReconcileRef` wire kinds (1-9) with their field rows, and makes the decoding rules exact: the `Internal`-only audience, a peer's effect never weakened, `partial` read as `unknown` until §3.18, the caller's reconcile identity, the bounds, and malformed or missing statuses. `err.v1.toml`: `ERR_UNKNOWN_CODE` and `ERR_MALFORMED_MESSAGE` gain `effect_allowed = ["unknown"]`, which these rules and §3.27 need. `nv_stx_errors::map::rpc` implements them (CT-ERR-03, unit and golden halves). `SEAM_VERSION` and the five SEAM-20 schema headers move to 0.14. No kind, ordinal, exit number, INV, CT or OD changed |

@@ -1,0 +1,60 @@
+// x-nv-stx-seam: SEAM-20
+// x-nv-stx-seam-version: 0.14
+//
+// ErrorStatus, the error carried on every authenticated internal wire (SEAM-20 §3.22): every non-OK nvrpc/1 response
+// and SESSION_ERROR (SEAM-08), the nvwk/1 worker RPC (SEAM-16), the nvcc/1 console channel (SEAM-23) and the nvkms/1
+// KMS protocol (SEAM-15). It reaches only the Internal audience: S3 clients get §3.20 XML and management callers
+// §3.21 problem documents, never an ErrorStatus. Field numbers are append-only; a retired number goes into
+// `reserved`. `nv_stx_errors::map::rpc` holds the dependency-free model and the §3.22 decoding rules; the wire crates
+// mirror this file in prost, and the golden fixtures in fixtures/error-status.v1/ hold them together.
+
+syntax = "proto3";
+
+package nvstx.errors.v1;
+
+message ErrorStatus {
+  fixed32 code = 1;                // ErrorCode; 0 invalid
+  uint32 kind = 2;                 // ErrorKind wire value (authoritative for codes the receiver does not know)
+  uint32 retry = 3;                // RetryClass wire value
+  uint32 effect = 4;               // Effect wire value
+  string guard = 5;                // GuardId, <= 64 bytes
+  uint32 retry_after_ms = 6;       // 0 = none
+  ReconcileRef reconcile = 7;      // required when effect = unknown
+  repeated DetailParam params = 8; // <= 16, <= 1 KiB in total
+  PartialSummary partial = 9;      // required when effect = partial
+  string origin = 10;              // <= 64 bytes, operator audience
+  string message_id = 11;          // registry message ID
+  bytes vendor = 12;               // <= 128 bytes, operator audience
+}
+
+message DetailParam {
+  string key = 1;                  // registered detail key
+  oneof value {
+    uint64 u = 2;
+    sint64 i = 3;
+    string s = 4;
+    bytes id = 5;
+  }
+  bytes owner_scope = 6;           // empty, or a 1-byte ScopeKind and a 16-byte ID for OwnScope params
+}
+
+// `kind`: 1 Commit, 2 Upload, 3 Operation, 4 Idempotency, 5 Job, 6 ChannelOperation, 7 KeyLease, 8 VendorTask,
+// 9 Checkpoint (append-only; 0 invalid). Which fields each kind uses, and their lengths, is the SEAM-20 §3.22 table;
+// any other field set makes the reference invalid.
+message ReconcileRef {
+  uint32 kind = 1;
+  bytes id = 2;                    // 16-byte big-endian ID, or the 8-byte fingerprint (kinds 4 and 6)
+  uint32 part = 3;                 // Upload part (0 = the whole upload); VendorTask owner code
+  bytes digest = 4;                // ChannelOperation artifact digest (32 bytes) or empty
+  uint32 attempt = 5;              // Job attempt
+}
+
+message PartialSummary {
+  uint64 total = 1;
+  uint64 succeeded = 2;
+  uint64 failed = 3;
+  uint64 indeterminate = 4;
+  uint64 skipped = 5;
+  uint64 cancelled = 6;
+  bytes items_cursor = 7;
+}
