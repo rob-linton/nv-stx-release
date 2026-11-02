@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03"]
+seams-consumed = ["SEAM-03", "SEAM-14"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -27,12 +27,14 @@ link-mode      = "static"
 # openssl chain out. `rustls` (aws-lc-rs provider) is named only to install that provider as the process default:
 # tonic 0.12 builds the meta-plane TLS client with the process-default provider (SEAM-01 INV-WS-10).
 [dependencies]
+nv-stx-auth   = { workspace = true }   # SEAM-14 CredentialAuthority behind C2 LookupCredential (SEAM-03 §3.16)
 nv-stx-errors = { workspace = true }
 # D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
 nv-stx-metadata = { workspace = true }
 nv-stx-types    = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
+zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
 # --deployment-profile generic-host, e.g. the `tikv-pd-fit` example for the EC2 beds). CP-019 links no NVIDIA crate in any

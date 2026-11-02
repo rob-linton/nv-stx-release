@@ -5,7 +5,9 @@
 //! process crypto-provider precondition. The broker arrives with WP-M0-11 task 3.
 //! D36 WP-D0-14 S2-min-a adds `authority`: `TikvAuthority`, the SEAM-03 0.11 §3.7a `MetadataAuthority`/`GuardedTxn`
 //! subset over that client.
+//! D36 D12 part 2a adds `lb_adapter`: the nv-stx-lb metadata adapter server (SEAM-03 §3.16), `LookupCredential` first.
 #![forbid(unsafe_code)]
 
 pub mod authority;
 pub mod client;
+pub mod lb_adapter;

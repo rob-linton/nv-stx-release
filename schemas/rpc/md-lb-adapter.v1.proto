@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.14
+// x-nv-stx-seam-version: 0.15
 //
 // SEAM-03 §3.16 "Wire form v1" (0.14): the logical messages of the CP-019 nv-stx-lb metadata adapter. SEAM-08's
 // `schemas/rpc/v1/meta.proto` wraps them in the C2 envelope, assigns the method IDs (ResolveRead 1,
