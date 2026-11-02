@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.11 (draft for M0 freeze) |
+| Version | 0.12 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -1420,6 +1420,40 @@ unknown fields.
     The set is append-only: a client MUST tolerate an unknown `name`, and the server never sends a name outside it.
   - `result` is a closed set.
   - `detail` is at most 1024 UTF-8 bytes. It never carries a secret (INV-MGT-13), and it is omitted when empty.
+
+Plan-check evaluation [PROPOSED] (0.12; nv-stx owner rulings Q1-Q8 of 2 November 2026, slice 4b).
+
+**What the checks cover.** The six checks partition SEAM-19 §3.15's verification steps 1-14 exactly. That table
+defines each step and its code; this one only assigns them. So all six pass if and only if the staged core verifies
+under the node's current mode. Step 15 (persist) is not a plan check.
+
+<!-- plan-check-partition:start -->
+| Check | SEAM-19 §3.15 steps | Also | `detail` on fail |
+|---|---|---|---|
+| `target_identity` | 1, 2, 3, 4 | `artifact_kind` is `core` | the step's code, or `artifact_kind` |
+| `cpu_bsp_abi` | 5, 6, 7, 9 | | the step's code |
+| `generations` | none | all three expected values equal the node's current ones | each differing field, with both values |
+| `signature_policy` | 10, 11, 12, 13, 14 | a development acceptance is valid only at the request's `development_epoch` | the step's code, else `DEP_MODE_EPOCH_STALE` |
+| `resources` | 8 | none (SEAM-19 defines no disk-space check) | the step's code |
+| `drain` | none | `not_required` fails while any data role (lb, storage, kms) runs; `required` passes | the running data roles |
+<!-- plan-check-partition:end -->
+
+**How the checks are evaluated.**
+- **Steps run under the node's persisted mode only,** never a mode from the request (SEAM-19 INV-DEP-14).
+- **Inputs are typed per-step outcomes.** The verifier's result enters the evaluator as one outcome per step: pass,
+  fail with its code, or not run. Because each failure stops verification, every step after the first failure is
+  not run.
+- **Pass needs every step to pass.** A not-run step fails its check with "not evaluated", so the evaluation fails
+  closed.
+- **Home:** the evaluator is the pure `nv-stx-mgmt-api::upgrade::plan_checks`, which returns all six checks in the
+  order above. The agent supplies the facts.
+
+**What a fail does.**
+- **At POST:** any failing check refuses `POST /v1/system/upgrades` as `validation_failed`, with all six checks in
+  the problem, and no operation is created. The problem member that carries them is settled with the route,
+  registered under SEAM-20.
+- **At `/start`:** all six are re-evaluated. A newly failing check moves the operation to `failed_before_boundary`,
+  and the view's `checks` carries the six.
 
 The view [PROPOSED] (nv-stx owner rulings Q1-Q4 of 2 November 2026, slice 3b). `UpgradeView` follows §3.4's flattened
 `ResourceMeta`, and reads tolerantly as a response type. A server never sends a view that breaks these rules, and a
@@ -3301,6 +3335,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-70 | Authenticated health (OD-MGT-27 (b)): an unauthenticated `GET /v1/health` on `agent.mgmt` gets the §3.8 `authentication_required` problem (kind `unauthenticated`, 401) with no pass/fail body, while the same request with a `system.read-only` session gets `{"status":"pass"}`; an expired session is refused like no session | unit + real-card |
 | CT-MGT-71 | Core-upgrade plan request JSON (§3.15, 0.9). **PRESERVE:** `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` round-trip against literal fixtures copied from the §3.15 text. Both `drain` forms and every registered check `name` are accepted. A client accepts an unknown check `name`. **DENY:** each of these is refused: an unknown field in each object, `deadline_s = 0` (field error `drain.deadline_s`), an unknown `mode`, an unknown `result`, a `detail` over 1024 bytes, and a non-`core` `artifact_kind` (`validation_failed`). **Falsification:** accepting `deadline_s = 0`, or dropping `deny_unknown_fields`, fails it | unit |
 | CT-MGT-72 | Core-upgrade view (§3.15 view rules, §3.4 flattened `ResourceMeta`). **PRESERVE:** literal views in `planned`, `installing`, `completed` (with `loaded_digest_after_restart`), `failed_before_boundary`, `failed_after_boundary` (each with a problem) and `activation_uncertain` (with its `outcome_unknown` problem) decode, pass the view rules and round-trip byte-identically. An unknown member is ignored on read and not re-emitted. **Collision (§3.4):** with every optional member present, the serialized view holds every `ResourceMeta` member and each of the view's own 11 fields as a distinct key. **DENY:** each rule is refused on its own: wrong `kind`, `id` ≠ `upgrade_id`, `lifecycle_state` ≠ `state`, a wrong `unsafe_boundary_passed`, a non-core request, a `failure` in `planned`, a failed state without `failure`, and an `activation_uncertain` whose problem is not `unknown`, reconciles another operation, or has `effect: unknown` with a `code` other than `outcome_unknown` (an `internal` problem, 0.11). A malformed digest, an unknown `state` and a numeric `revision` are refused at decode. **Falsification:** dropping the `id` or boundary rule fails it | unit |
+| CT-MGT-73 | Core-upgrade plan checks (§3.15 plan-check evaluation, 0.12). **Oracle:** the `plan-check-partition` table parsed from this document (exactly six rows, in order) equals the evaluator's table, and steps 1-14 each appear once. **PRESERVE:** a verified core (every step passes, equal generations, `not_required` with no data role running) gives six passes, in order, with no detail; a development acceptance at the request's epoch passes; `required` with data roles running passes. **DENY:** for every step k, k failing with the steps after it not run fails the check holding k with its code, passes every check wholly before k, and fails every later step-backed check as not evaluated; each differing generation is named with both values; a development acceptance at a stale epoch is `DEP_MODE_EPOCH_STALE`; `not_required` with lb, storage or kms running names them; a non-core kind fails `target_identity`; the all-pass predicate refuses an extra, missing, duplicated or reordered check; a detail never exceeds 1024 bytes. **Falsification:** dropping step 9 from `cpu_bsp_abi`, ignoring kms in `drain`, ignoring the epoch, or treating not run as pass fails it | unit |
 
 ## 11 Related seams
 
@@ -3688,3 +3723,17 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
     than `outcome_unknown`. No INV, CT or OD is added, renumbered or retired.
   - **Code:** `UpgradeView::check()` compares the code with SEAM-20's generated
     `ErrorKind::OutcomeUnknown.public_code()`. `SEAM_VERSION` moves to 0.11.
+- 0.12 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 4b; nv-stx owner rulings Q1-Q8 of 2 November 2026):
+  - **§3.15, plan-check evaluation.** The six checks partition SEAM-19 §3.15 steps 1-14 exactly; the table is
+    marked `plan-check-partition`. Each check carries an extra rule:
+    - `artifact_kind` for `target_identity`;
+    - the three expected values for `generations`;
+    - the epoch for a development acceptance under `signature_policy`;
+    - running data roles against `not_required` for `drain`.
+  - **Evaluation:** per-step outcomes (pass, fail with its code, not run), with a not-run step failing closed. The
+    persisted mode only.
+  - **What a fail does:** a failing check refuses POST, and a newly failing one at `/start` means
+    `failed_before_boundary`. The problem member carrying the checks at POST is left to the route.
+  - **Added:** CT-MGT-73. No INV or OD is added, renumbered or retired. SEAM-19 §3.15 is cited, unchanged.
+  - **Code:** `nv-stx-mgmt-api::upgrade` gains `StepOutcome`, `PlanFacts`, `PLAN_CHECK_STEPS`, `plan_checks()` and
+    `plan_passes()`. `SEAM_VERSION` moves to 0.12.

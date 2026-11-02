@@ -138,7 +138,7 @@ skill   = ".claude/skills/nv-stx-seam-plugin-extension/SKILL.md"
 id      = "SEAM-17"
 slug    = "management-api"
 code    = "MGT"
-version = "0.11"
+version = "0.12"
 doc     = "PLANS/architecture/seams/SEAM-17-management-api.md"
 skill   = ".claude/skills/nv-stx-seam-management-api/SKILL.md"
 

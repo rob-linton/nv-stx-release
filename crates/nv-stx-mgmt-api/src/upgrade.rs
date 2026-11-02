@@ -7,6 +7,7 @@
 
 //! Slice 3a: `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` (SEAM-17 0.8 §3.15 JSON).
 //! Slice 3b: `UpgradeView`, the resource, with its `ResourceMeta` flattened (nv-stx rulings Q1-Q4, 2 November 2026).
+//! Slice 4b: `plan_checks()`, the six plan checks over SEAM-19 §3.15's steps 1-14 (nv-stx rulings Q1-Q8).
 
 use crate::Problem;
 use crate::meta::ResourceMeta;
@@ -14,7 +15,7 @@ use nv_stx_errors::map::problem::ProblemReconcileKind;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
 use nv_stx_types::id::OperationId;
-use nv_stx_types::{ArtifactDigest, ArtifactKind};
+use nv_stx_types::{ArtifactDigest, ArtifactKind, ServiceRole};
 use serde::{Deserialize, Serialize};
 
 /// SEAM-19 §3.18 `CoreUpgradeState`. The two failed states' `DepCode` travels in SEAM-17 `UpgradeView.failure`, so the
@@ -460,6 +461,173 @@ impl UpgradeView {
         }
         Ok(())
     }
+}
+
+// ---- slice 4b: the six plan checks (SEAM-17 0.12 §3.15 plan-check evaluation; nv-stx rulings Q1-Q8, 2 November 2026)
+
+/// SEAM-19 §3.15 steps the plan checks partition: 1-14. Step 15 (persist) is not a plan check.
+pub const VERIFY_STEPS: usize = 14;
+
+/// One SEAM-19 §3.15 step's outcome for the staged core, under the node's persisted mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Pass,
+    /// The step failed with this code (SEAM-19 §3.15, a `DEP_*` code).
+    Fail {
+        code: String,
+    },
+    /// Not run: verification stops at the first failure, so every later step is `NotRun`.
+    NotRun,
+}
+
+/// What the agent knows when it plans (POST) or starts a core upgrade (§3.15 Q1). The verifier's result enters as one
+/// typed outcome per step, never as an `nv-stx-package` type (this crate is L1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanFacts {
+    /// `steps[n - 1]` is SEAM-19 §3.15 step `n`, run under the node's persisted mode only (SEAM-19 INV-DEP-14).
+    pub steps: [StepOutcome; VERIFY_STEPS],
+    /// Steps 10-14 passed only because the persisted mode is development (an unsigned or `development_only` core).
+    pub development_acceptance: bool,
+    /// The node's current values, compared with the request's three expected ones.
+    pub loaded_core_generation: u64,
+    pub config_generation: ConfigGeneration,
+    pub development_epoch: DevelopmentEpoch,
+    /// The roles running now; lb, storage and kms are the data roles a `not_required` drain refuses.
+    pub running_roles: Vec<ServiceRole>,
+}
+
+/// The `plan-check-partition` table of SEAM-17 §3.15: each check with the SEAM-19 §3.15 steps it covers, in §3.15
+/// order. Every step 1-14 appears exactly once (CT-MGT-73).
+pub const PLAN_CHECK_STEPS: [(&str, &[u8]); 6] = [
+    ("target_identity", &[1, 2, 3, 4]),
+    ("cpu_bsp_abi", &[5, 6, 7, 9]),
+    ("generations", &[]),
+    ("signature_policy", &[10, 11, 12, 13, 14]),
+    ("resources", &[8]),
+    ("drain", &[]),
+];
+
+/// The six plan checks, always all six and in §3.15 order. A check fails with a `detail`; a passing one has none.
+pub fn plan_checks(req: &UpgradePlanRequest, facts: &PlanFacts) -> Vec<PlanCheck> {
+    PLAN_CHECK_STEPS
+        .iter()
+        .map(|&(wire, steps)| {
+            let name = PlanCheckName::from_wire(wire);
+            let detail = match name {
+                PlanCheckName::TargetIdentity => steps_failure(facts, steps).or_else(|| {
+                    // SEAM-17 INV-MGT-16: a non-core artifact never plans through /v1/system/upgrades
+                    (req.artifact_kind != ArtifactKind::Core)
+                        .then(|| "artifact_kind: core upgrades take only \"core\"".to_owned())
+                }),
+                PlanCheckName::SignaturePolicy => steps_failure(facts, steps).or_else(|| {
+                    // a development acceptance holds only at the epoch the request was made for (§3.15 Q5)
+                    (facts.development_acceptance && req.expected_development_epoch != facts.development_epoch)
+                        .then(|| {
+                            format!(
+                                "DEP_MODE_EPOCH_STALE: development acceptance at epoch {}, request for epoch {}",
+                                facts.development_epoch, req.expected_development_epoch
+                            )
+                        })
+                }),
+                PlanCheckName::Generations => generations_failure(req, facts),
+                PlanCheckName::Drain => drain_failure(req, facts),
+                PlanCheckName::CpuBspAbi | PlanCheckName::Resources | PlanCheckName::Unrecognized(_) => {
+                    steps_failure(facts, steps)
+                }
+            };
+            let result = if detail.is_some() { PlanCheckResult::Fail } else { PlanCheckResult::Pass };
+            PlanCheck { name, result, detail: detail.map(bounded) }
+        })
+        .collect()
+}
+
+/// True only for exactly the six registered checks, in §3.15 order, each `pass` (the §3.15 Q8 create and start
+/// decision). An unrecognized, missing, duplicated, reordered or failing check is false.
+pub fn plan_passes(checks: &[PlanCheck]) -> bool {
+    checks.len() == PLAN_CHECK_NAMES.len()
+        && checks.iter().zip(PLAN_CHECK_NAMES).all(|(c, n)| {
+            c.name == PlanCheckName::from_wire(n) && c.result == PlanCheckResult::Pass
+        })
+}
+
+/// The first of `steps` that did not pass, as a detail; `None` when all passed. Fails closed: a step that did not run,
+/// or a step number outside 1-14, fails the check.
+fn steps_failure(facts: &PlanFacts, steps: &[u8]) -> Option<String> {
+    for &n in steps {
+        let outcome = usize::from(n)
+            .checked_sub(1)
+            .and_then(|i| facts.steps.get(i));
+        match outcome {
+            Some(StepOutcome::Pass) => {}
+            Some(StepOutcome::Fail { code }) => return Some(format!("{code} (SEAM-19 step {n})")),
+            Some(StepOutcome::NotRun) => {
+                let stopped = facts
+                    .steps
+                    .iter()
+                    .zip(1u8..)
+                    .find(|(o, _)| matches!(o, StepOutcome::Fail { .. }))
+                    .map(|(_, k)| k);
+                return Some(match stopped {
+                    Some(k) => format!("not evaluated: verification stopped at step {k}"),
+                    None => format!("not evaluated: step {n} did not run"),
+                });
+            }
+            None => return Some(format!("not evaluated: no SEAM-19 step {n}")),
+        }
+    }
+    None
+}
+
+fn generations_failure(req: &UpgradePlanRequest, facts: &PlanFacts) -> Option<String> {
+    let mut differ = Vec::new();
+    if req.expected_core_generation != facts.loaded_core_generation {
+        differ.push(format!(
+            "expected_core_generation: expected {}, current {}",
+            req.expected_core_generation, facts.loaded_core_generation
+        ));
+    }
+    if req.expected_config_generation != facts.config_generation {
+        differ.push(format!(
+            "expected_config_generation: expected {}, current {}",
+            req.expected_config_generation, facts.config_generation
+        ));
+    }
+    if req.expected_development_epoch != facts.development_epoch {
+        differ.push(format!(
+            "expected_development_epoch: expected {}, current {}",
+            req.expected_development_epoch, facts.development_epoch
+        ));
+    }
+    (!differ.is_empty()).then(|| differ.join("; "))
+}
+
+fn drain_failure(req: &UpgradePlanRequest, facts: &PlanFacts) -> Option<String> {
+    if !matches!(req.drain, DrainPolicy::NotRequired {}) {
+        return None;
+    }
+    // the data roles in a fixed order, each named once
+    let running: Vec<&str> = [
+        (ServiceRole::Lb, "lb"),
+        (ServiceRole::Storage, "storage"),
+        (ServiceRole::Kms, "kms"),
+    ]
+    .into_iter()
+    .filter(|(r, _)| facts.running_roles.contains(r))
+    .map(|(_, s)| s)
+    .collect();
+    (!running.is_empty()).then(|| format!("data roles running: {}", running.join(", ")))
+}
+
+/// Cuts a detail to at most [`PLAN_CHECK_DETAIL_MAX`] bytes, at a char boundary.
+fn bounded(mut s: String) -> String {
+    if s.len() > PLAN_CHECK_DETAIL_MAX {
+        let mut end = PLAN_CHECK_DETAIL_MAX;
+        while !s.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        s.truncate(end);
+    }
+    s
 }
 
 #[cfg(test)]
@@ -947,5 +1115,300 @@ mod tests {
             v[k] = bad;
             assert!(serde_json::from_value::<UpgradeView>(v).is_err(), "{k}");
         }
+    }
+
+    // ---- CT-MGT-73: the plan checks (SEAM-17 0.12 §3.15 plan-check evaluation)
+
+    const NOT_REQUIRED: &str = r#"{"mode":"not_required"}"#;
+    const REQUIRED: &str = r#"{"mode":"required","deadline_s":300}"#;
+
+    fn req(kind: &str, drain: &str) -> UpgradePlanRequest {
+        serde_json::from_str(&request_json(kind, drain)).unwrap()
+    }
+
+    /// A verified core whose node matches `request_json`'s expected values (core 7, config 12, epoch 3), with only the
+    /// agent running.
+    fn verified() -> PlanFacts {
+        PlanFacts {
+            steps: std::array::from_fn(|_| StepOutcome::Pass),
+            development_acceptance: false,
+            loaded_core_generation: 7,
+            config_generation: ConfigGeneration::new(12).unwrap(),
+            development_epoch: DevelopmentEpoch::new(3).unwrap(),
+            running_roles: vec![ServiceRole::Agent],
+        }
+    }
+
+    fn detail_of<'a>(checks: &'a [PlanCheck], name: &str) -> Option<&'a str> {
+        checks
+            .iter()
+            .find(|c| c.name.as_str() == name)
+            .and_then(|c| c.detail.as_deref())
+    }
+
+    /// The `plan-check-partition` table parsed from the SEAM-17 document: the contract text, an oracle independent of
+    /// `PLAN_CHECK_STEPS`. Exactly six rows between unique markers, or the test fails (never a vacuous pass).
+    fn doc_partition() -> Vec<(String, Vec<u8>)> {
+        let doc = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../PLANS/architecture/seams/SEAM-17-management-api.md"
+        ))
+        .unwrap();
+        let (start, end) = (
+            "<!-- plan-check-partition:start -->",
+            "<!-- plan-check-partition:end -->",
+        );
+        assert_eq!(
+            (doc.matches(start).count(), doc.matches(end).count()),
+            (1, 1),
+            "partition markers"
+        );
+        let body = doc.split(start).nth(1).unwrap().split(end).next().unwrap();
+        let rows: Vec<(String, Vec<u8>)> = body
+            .lines()
+            .filter(|l| l.starts_with("| `"))
+            .map(|l| {
+                let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+                let steps = match cells[2] {
+                    "none" => vec![],
+                    s => s.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+                };
+                (cells[1].trim_matches('`').to_owned(), steps)
+            })
+            .collect();
+        assert_eq!(rows.len(), 6, "the partition table has exactly six rows");
+        rows
+    }
+
+    #[test]
+    fn ct_mgt_73_partition_matches_the_seam_and_covers_steps_1_to_14() {
+        let doc = doc_partition();
+        let code: Vec<(String, Vec<u8>)> = PLAN_CHECK_STEPS
+            .iter()
+            .map(|(n, s)| ((*n).to_owned(), s.to_vec()))
+            .collect();
+        assert_eq!(doc, code, "SEAM-17 §3.15 table vs PLAN_CHECK_STEPS");
+        let names: Vec<&str> = doc.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, PLAN_CHECK_NAMES, "§3.15 order");
+        let mut all: Vec<u8> = doc.iter().flat_map(|(_, s)| s.iter().copied()).collect();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            (1u8..=14).collect::<Vec<_>>(),
+            "every step 1-14 exactly once"
+        );
+    }
+
+    #[test]
+    fn ct_mgt_73_all_six_pass_on_a_verified_core() {
+        let checks = plan_checks(&req("core", NOT_REQUIRED), &verified());
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, PLAN_CHECK_NAMES);
+        assert!(
+            checks
+                .iter()
+                .all(|c| c.result == PlanCheckResult::Pass && c.detail.is_none()),
+            "{checks:?}"
+        );
+        assert!(plan_passes(&checks));
+        // a development acceptance at the request's epoch
+        let mut f = verified();
+        f.development_acceptance = true;
+        assert!(plan_passes(&plan_checks(&req("core", NOT_REQUIRED), &f)));
+        // a required drain with every data role running
+        let mut f = verified();
+        f.running_roles = vec![ServiceRole::Lb, ServiceRole::Storage, ServiceRole::Kms];
+        assert!(plan_passes(&plan_checks(&req("core", REQUIRED), &f)));
+    }
+
+    #[test]
+    fn ct_mgt_73_first_failing_step_fails_its_check_and_later_checks_are_not_evaluated() {
+        let doc = doc_partition();
+        for k in 1u8..=14 {
+            let steps: Vec<StepOutcome> = (1u8..=14)
+                .map(|n| match n.cmp(&k) {
+                    std::cmp::Ordering::Less => StepOutcome::Pass,
+                    std::cmp::Ordering::Equal => StepOutcome::Fail {
+                        code: format!("DEP_STEP_{k}"),
+                    },
+                    std::cmp::Ordering::Greater => StepOutcome::NotRun,
+                })
+                .collect();
+            let mut f = verified();
+            f.steps = steps.try_into().unwrap();
+            let checks = plan_checks(&req("core", NOT_REQUIRED), &f);
+            assert!(!plan_passes(&checks), "step {k}");
+            for (name, steps) in &doc {
+                let want = if steps.contains(&k) {
+                    Some(format!("DEP_STEP_{k} (SEAM-19 step {k})"))
+                } else if steps.iter().all(|s| *s < k) {
+                    None // wholly before k, or backed by no step (generations, drain follow their own facts)
+                } else {
+                    Some(format!("not evaluated: verification stopped at step {k}"))
+                };
+                assert_eq!(
+                    detail_of(&checks, name).map(str::to_owned),
+                    want,
+                    "step {k}, check {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ct_mgt_73_generations_name_each_differing_field() {
+        let r = req("core", NOT_REQUIRED);
+        let core = "expected_core_generation: expected 7, current 8";
+        let config = "expected_config_generation: expected 12, current 13";
+        let epoch = "expected_development_epoch: expected 3, current 4";
+        let mut f = verified();
+        f.loaded_core_generation = 8;
+        assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(core));
+        let mut f = verified();
+        f.config_generation = ConfigGeneration::new(13).unwrap();
+        assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(config));
+        let mut f = verified();
+        f.development_epoch = DevelopmentEpoch::new(4).unwrap();
+        assert_eq!(detail_of(&plan_checks(&r, &f), "generations"), Some(epoch));
+        let mut f = verified();
+        f.loaded_core_generation = 8;
+        f.config_generation = ConfigGeneration::new(13).unwrap();
+        f.development_epoch = DevelopmentEpoch::new(4).unwrap();
+        let all = format!("{core}; {config}; {epoch}");
+        assert_eq!(
+            detail_of(&plan_checks(&r, &f), "generations"),
+            Some(all.as_str())
+        );
+    }
+
+    #[test]
+    fn ct_mgt_73_signature_policy_epoch() {
+        // DENY: a development acceptance made at another epoch than the request's (§3.15 Q5)
+        let mut f = verified();
+        f.development_acceptance = true;
+        f.development_epoch = DevelopmentEpoch::new(4).unwrap();
+        let checks = plan_checks(&req("core", NOT_REQUIRED), &f);
+        assert_eq!(
+            detail_of(&checks, "signature_policy"),
+            Some("DEP_MODE_EPOCH_STALE: development acceptance at epoch 4, request for epoch 3")
+        );
+        // PRESERVE: the same epoch mismatch without a development acceptance leaves signature_policy to its steps
+        f.development_acceptance = false;
+        assert_eq!(
+            detail_of(
+                &plan_checks(&req("core", NOT_REQUIRED), &f),
+                "signature_policy"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ct_mgt_73_drain() {
+        let not_required = req("core", NOT_REQUIRED);
+        for (roles, want) in [
+            (vec![ServiceRole::Lb], Some("data roles running: lb")),
+            (
+                vec![ServiceRole::Storage],
+                Some("data roles running: storage"),
+            ),
+            (vec![ServiceRole::Kms], Some("data roles running: kms")),
+            (
+                vec![
+                    ServiceRole::Kms,
+                    ServiceRole::Agent,
+                    ServiceRole::Lb,
+                    ServiceRole::Storage,
+                    ServiceRole::Lb,
+                ],
+                Some("data roles running: lb, storage, kms"),
+            ),
+            (
+                vec![
+                    ServiceRole::Agent,
+                    ServiceRole::Console,
+                    ServiceRole::Verifier,
+                ],
+                None,
+            ),
+            (vec![], None),
+        ] {
+            let mut f = verified();
+            f.running_roles = roles.clone();
+            assert_eq!(
+                detail_of(&plan_checks(&not_required, &f), "drain"),
+                want,
+                "{roles:?}"
+            );
+            // a required drain passes whatever runs
+            assert_eq!(
+                detail_of(&plan_checks(&req("core", REQUIRED), &f), "drain"),
+                None,
+                "{roles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ct_mgt_73_non_core_kind_fails_target_identity() {
+        let checks = plan_checks(&req("plugin", NOT_REQUIRED), &verified());
+        assert_eq!(
+            detail_of(&checks, "target_identity"),
+            Some("artifact_kind: core upgrades take only \"core\"")
+        );
+        assert!(!plan_passes(&checks));
+    }
+
+    #[test]
+    fn ct_mgt_73_plan_passes_is_exact() {
+        let good = plan_checks(&req("core", NOT_REQUIRED), &verified());
+        assert!(plan_passes(&good));
+        let pass = |name: PlanCheckName| PlanCheck {
+            name,
+            result: PlanCheckResult::Pass,
+            detail: None,
+        };
+        let mut extra = good.clone();
+        extra.push(pass(PlanCheckName::Unrecognized("disk_space".into())));
+        assert!(!plan_passes(&extra), "extra");
+        let mut missing = good.clone();
+        missing.pop();
+        assert!(!plan_passes(&missing), "missing");
+        let mut duplicated = good.clone();
+        duplicated[5] = good[4].clone();
+        assert!(!plan_passes(&duplicated), "duplicated");
+        let mut reordered = good.clone();
+        reordered.swap(0, 1);
+        assert!(!plan_passes(&reordered), "reordered");
+        let mut lookalike = good.clone();
+        lookalike[5] = pass(PlanCheckName::Unrecognized("drain".into()));
+        assert!(
+            !plan_passes(&lookalike),
+            "an unrecognized name spelled like a registered one"
+        );
+        let mut failing = good.clone();
+        failing[2].result = PlanCheckResult::Fail;
+        assert!(!plan_passes(&failing), "failing");
+    }
+
+    #[test]
+    fn ct_mgt_73_detail_is_bounded() {
+        let mut f = verified();
+        f.steps[0] = StepOutcome::Fail {
+            code: "é".repeat(2500),
+        }; // 5,000 bytes, two per char
+        let d = plan_checks(&req("core", NOT_REQUIRED), &f)[0]
+            .detail
+            .clone()
+            .unwrap();
+        assert!(
+            d.len() <= PLAN_CHECK_DETAIL_MAX && d.len() >= PLAN_CHECK_DETAIL_MAX - 1,
+            "{}",
+            d.len()
+        );
+        assert!(
+            d.chars().all(|c| c == 'é'),
+            "cut at a char boundary, before the step suffix"
+        );
     }
 }
