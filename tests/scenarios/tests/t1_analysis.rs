@@ -813,12 +813,14 @@ fn the_uncached_get_bar_is_min_of_line_rate_and_the_read_ceiling() {
     assert!(none["status"].as_str().unwrap().starts_with("NoData"));
 }
 
-/// A3.11 on the uncached pass (nv-stx6's review of #391, HIGH). DENY: a digest mismatch in either arm's one pass is a
-/// defect even at a high rate; a product failure too; a missing verification summary is NoData. PRESERVE: a clean
-/// pass at the same rate keeps its bar status.
+/// A3.11 on the uncached pass (nv-stx6's review of #391), per arm. DENY: a digest mismatch or product failure in
+/// nv-stx's pass is nv-stx's defect even at a high rate. A MinIO integrity failure or a missing MinIO summary flags
+/// MinIO and voids the comparison, while nv-stx's own status is still assessed. A missing nv-stx summary is NoData.
+/// PRESERVE: a clean pass keeps its bar status.
 #[test]
 fn the_uncached_pass_is_verified_like_any_other() {
-    let run = |name: &str, refused: Value, pf: bool, minio_summary: bool| {
+    // (nv-stx refused, nv-stx product failure, MinIO pass: Some(refused) or None for no summary)
+    let run = |name: &str, refused: Value, pf: bool, minio: Option<Value>| {
         let ob = outbox(
             name,
             &base(flat(4.5, 0.01), flat(4.3, 0.01)),
@@ -826,31 +828,52 @@ fn the_uncached_pass_is_verified_like_any_other() {
             &[],
         );
         write_pass(&ob, "unc-nvstx.jsonl", 4.5, refused, pf);
-        if minio_summary {
-            write_pass(&ob, "unc-minio.jsonl", 4.3, json!({}), false);
-        } else {
-            let w = json!({"kind": "s3load.window", "index": 0, "gb_per_s": 4.3});
-            std::fs::write(ob.join("t1-37-x86_64/unc-minio.jsonl"), format!("{w}\n")).unwrap();
+        match minio {
+            Some(r) => write_pass(&ob, "unc-minio.jsonl", 4.3, r, false),
+            None => {
+                let w = json!({"kind": "s3load.window", "index": 0, "gb_per_s": 4.3});
+                std::fs::write(ob.join("t1-37-x86_64/unc-minio.jsonl"), format!("{w}\n")).unwrap();
+            }
         }
         let (_, a, _) = analyse(&ob);
-        let st = a["results"][0]["uncached_get_assessment"]["status"]
+        let asm = a["results"][0]["uncached_get_assessment"].clone();
+        done(ob);
+        asm
+    };
+    let st = |v: &Value| v["status"].as_str().unwrap().to_owned();
+    let clean = Some(json!({}));
+    assert!(
+        st(&run(
+            "unc-digest",
+            json!({"digest-mismatch": 1}),
+            false,
+            clean.clone()
+        ))
+        .starts_with("defect (product failure")
+    );
+    assert!(
+        st(&run("unc-pf", json!({}), true, clean.clone())).starts_with("defect (product failure")
+    );
+    // a MinIO-side failure never masks nv-stx's own result
+    let m = run(
+        "unc-minio-digest",
+        json!({}),
+        false,
+        Some(json!({"digest-mismatch": 2})),
+    );
+    assert_eq!(st(&m), "not demonstrated (single pass, no CI)", "{m}");
+    assert!(
+        m["comparison"]
             .as_str()
             .unwrap()
-            .to_owned();
-        done(ob);
-        st
-    };
-    assert!(
-        run("unc-digest", json!({"digest-mismatch": 1}), false, true)
-            .starts_with("defect (product failure")
+            .starts_with("void: MinIO uncached pass defect"),
+        "{m}"
     );
-    assert!(run("unc-pf", json!({}), true, true).starts_with("defect (product failure"));
-    assert!(
-        run("unc-nosum", json!({}), false, false)
-            .starts_with("NoData: no s3-load verification summary")
-    );
-    assert_eq!(
-        run("unc-clean", json!({}), false, true),
-        "not demonstrated (single pass, no CI)"
-    );
+    let n = run("unc-minio-nosum", json!({}), false, None);
+    assert_eq!(st(&n), "not demonstrated (single pass, no CI)");
+    assert!(n["comparison"].as_str().unwrap().contains("NoData"));
+    // PRESERVE: a clean pass on both arms keeps its status and voids nothing
+    let c = run("unc-clean", json!({}), false, clean);
+    assert_eq!(st(&c), "not demonstrated (single pass, no CI)");
+    assert!(c.get("comparison").is_none());
 }
