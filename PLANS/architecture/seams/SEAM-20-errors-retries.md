@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 1 November 2026 |
+| Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component raises, carries, maps or renders errors under this seam. **`nv-stx-lb`** (deadline origin for S3 requests, worker reselection, the single alternate candidate, S3 error rendering through CP-021, `Retry-After`, ambiguous-write reconciliation); **`nv-stx-storage`** (kernel, object I/O, metadata broker, persistence and native adapters raise most data-path codes; reconciliation and abandonment; FFI status translation); **`nv-stx-kms`** (key, lease and policy failures, fail-closed outage behaviour, no profile weakening on retry); **`nv-stx-agent` with its built-in management host** (management problem documents, `feature_not_installed` / `provider_unavailable` / `dependency_unavailable`, idempotency records in the host journal, `202` operations, persistence-failure rejection, reconnect reconciliation); **`nv-stx-console`** (headless console and PDK console backend: channel request identity, idempotent resume by digest and operation ID, rollout partial states, `NOT_AVAILABLE`; [PROPOSED] decision, named by product owner 31 Oct 2026); **`nv-stx-verifier`** (device verifier and service-admission workers: admission and evidence errors, no self-approval, expiry never extended by timeout; [PROPOSED] decision, named by product owner 31 Oct 2026); the **extension host** (`nv-stx-extension`) and **isolated plugin workers** (hook outcomes, plugin-declared errors, job retry/dead-letter/indeterminate, idempotent outputs); **trusted providers** CP-013/014/015/018/019/021/023 and others (map their internal errors into registered codes; CP-021 renders S3 XML errors, CP-019 classifies TiKV/PD client errors, CP-015 maps native status); the **native adapter pool** (`native/nvidia-shim` status codes); **`nv-stxctl`** (problem rendering, exit codes, automatic idempotency keys, never reports a missing response as success); **`nv-stx-plugin`** and the **PDK MCP adapter** (stable SDK errors, run-outcome classes, prerequisite failures, `NOT_AVAILABLE`) |
 | Owning crates | `crates/nv-stx-errors/` (L0, no internal dependencies; SEAM-01 §3.2) |
@@ -1439,7 +1439,7 @@ nv-stx-agent management host, CP-023 routes, the `/dev/v1` PDK namespace and the
 | Member | Type | Required | Rule | Tag |
 |---|---|---|---|---|
 | `type` | URI string | yes | `urn:nv-stx:problem:<kind public code>` | [PROPOSED] |
-| `title` | string ≤ 120 | yes | Fixed per kind | [PROPOSED] |
+| `title` | string ≤ 120 | yes | Fixed per kind: the kind code in sentence case ("Problem title per kind", below) | [PROPOSED] |
 | `status` | integer | yes | HTTP status (table below) | [PROPOSED] |
 | `code` | string | yes | `ErrorKind` public code, closed vocabulary; includes `feature_not_installed`, `provider_unavailable`, `dependency_unavailable`; quorum loss behind a configured function per OD-ERR-18; SEAM-17 §3.8 uses this shape unchanged (OD-ERR-19 decided (a)) | [ARCH] three names (ADMIN §1.1 L42); others [PROPOSED] |
 | `detail_code` | string | when allowed | Registered code name (`MD_QUORUM_UNAVAILABLE`); omitted when the code itself would disclose foreign state | [PROPOSED] |
@@ -1462,7 +1462,7 @@ values (PCFG §4 L93); it is identical whether submitted by the console, CLI or 
 ```json
 {
   "type": "urn:nv-stx:problem:validation_failed",
-  "title": "Request validation failed",
+  "title": "Validation failed",
   "status": 422,
   "code": "validation_failed",
   "detail_code": "MGT_FIELD_INVALID",
@@ -1496,6 +1496,64 @@ Management HTTP status per kind [PROPOSED] (per-code `http` overrides allowed; O
 | 501 | `unsupported_feature`, `feature_not_installed` |
 | 503 | `plugin_missing`, `provider_unavailable`, `dependency_unavailable`, `authority_unavailable`, `quorum_unavailable`, `key_unavailable`, `freshness_unavailable`, `device_lost`, `not_ready`, `overloaded`, `resource_exhausted`, `cancelled` (server-side drain) |
 | 504 | `deadline_exceeded`, `transport_failure` (upstream lost before response) |
+
+Problem title per kind [PROPOSED] (0.10; SEAM-20 owner ruling, 2 November 2026):
+- **The rule:** a `title` is the kind's public `code` in sentence case. Underscores become spaces and the first
+  letter is upper case, with **no exceptions**, so acronyms are lowercased too ("Runtime abi incompatible").
+- **Form:** ASCII, at most 120 characters, and never an ID, name or scope datum.
+- **Fixed per kind:** it never varies by cause, code or audience, and `detail` carries the instance specifics. A
+  concealed rejection takes the title of the kind it renders as (`not_found`, `permission_denied`), so it stays
+  neutral (§3.9).
+- **Machine form:** the `title` key of `schemas/errors/kinds.v1.toml`, generated into `ErrorKind::title()`.
+  `cargo xtask codegen` refuses a title that breaks the rule, and CT-ERR-05 compares the code with this table.
+- **Change control:** titles are append-only with their kinds, and changing one is a §5 change.
+
+| Kind (`code`) | `title` |
+|---|---|
+| `invalid_argument` | Invalid argument |
+| `validation_failed` | Validation failed |
+| `limit_exceeded` | Limit exceeded |
+| `payload_invalid` | Payload invalid |
+| `protocol_violation` | Protocol violation |
+| `misdirected` | Misdirected |
+| `unauthenticated` | Unauthenticated |
+| `permission_denied` | Permission denied |
+| `not_found` | Not found |
+| `already_exists` | Already exists |
+| `revision_conflict` | Revision conflict |
+| `precondition_required` | Precondition required |
+| `state_conflict` | State conflict |
+| `lock_conflict` | Lock conflict |
+| `idempotency_conflict` | Idempotency conflict |
+| `retention_protected` | Retention protected |
+| `fenced` | Fenced |
+| `stale_generation` | Stale generation |
+| `quota_exceeded` | Quota exceeded |
+| `parent_limit_exceeded` | Parent limit exceeded |
+| `insufficient_capacity` | Insufficient capacity |
+| `gate_rejected` | Gate rejected |
+| `gate_indeterminate` | Gate indeterminate |
+| `not_released` | Not released |
+| `unsupported_feature` | Unsupported feature |
+| `feature_not_installed` | Feature not installed |
+| `plugin_missing` | Plugin missing |
+| `runtime_abi_incompatible` | Runtime abi incompatible |
+| `provider_unavailable` | Provider unavailable |
+| `dependency_unavailable` | Dependency unavailable |
+| `authority_unavailable` | Authority unavailable |
+| `quorum_unavailable` | Quorum unavailable |
+| `key_unavailable` | Key unavailable |
+| `freshness_unavailable` | Freshness unavailable |
+| `device_lost` | Device lost |
+| `not_ready` | Not ready |
+| `overloaded` | Overloaded |
+| `resource_exhausted` | Resource exhausted |
+| `deadline_exceeded` | Deadline exceeded |
+| `cancelled` | Cancelled |
+| `outcome_unknown` | Outcome unknown |
+| `transport_failure` | Transport failure |
+| `integrity_failure` | Integrity failure |
+| `internal` | Internal |
 
 Approved per-code `http` overrides [PROPOSED] (declared in the owning fragment's `http` field, §3.4; any other
 override needs a row here, and every other code renders its kind's status above):
@@ -2197,3 +2255,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.7 | 2 November 2026 | Run-command exit rules for `nv-stx-plugin test` (lane nv-stx4, WP-D1-06 task 2; owner rulings lane nv-stx, 2 Nov 2026; follows 0.6 #251). Four §3.26 rule rows: (1) failures before any suite starts use the nv-stxctl table, and a started suite gives a run outcome; (2) several suites exit with the most severe outcome, product failure > harness failure > `NO DATA` > unsupported > `PASS`, a harness failure keeping NO DATA weight in evidence; (3) an unrequested suite (`--host-only`) is `not_requested` and does not count, a host-only result is `unit` evidence of the named host triple and never card or integration evidence (SEAM-16 INV-EXT-68, D35), and a physical suite with no `D/runs` client is `ERR_NOT_AVAILABLE`, so unsupported; (4) a suite with no executed test is `NO DATA`. `nv_stx_errors::map::cli` gains the run-exit constants 0/20/21/22/23 with a document-row oracle. No kind, code, ordinal, exit number, INV, CT or OD changed |
 | 0.8 | 2 November 2026 | Lane nv-stx as owner, together with SEAM-17 0.7 (the SEAM-09 OD-TR-19 configuration-time refusal; XO ruling R-J). §3.6 MGT table: classifies the three codes SEAM-17 §6.1 appends as ordinals 16-18. `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` and `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` are `validation_failed`, `no` (field-error codes under `MGT_FIELD_INVALID`). `MGT_TRANSPORT_PROFILE_CONFLICT` is `state_conflict`, `after_change`, as for `MGT_MODE_ENTRY_REJECTED`. Effect `none` for all three: the refusal happens before any write. HTTP follows the per-kind table (422, 409), with no §3.21 override. No `mgt.v1.toml` fragment exists yet, so the codes are registered there when code first raises them, as for SEAM-16's `ext.v1.toml`. No existing kind, code, ordinal, exit number, INV, CT or OD changed |
 | 0.9 | 2 November 2026 | Lane nv-stx as owner, with SEAM-15 0.11 (WP-M0-19 S2b; SEAM-15 OD-KEY-20 closed in draft at (a)). §3.6 KEY table: classifies the twelve codes SEAM-15 §6 proposed (its † rows): `KEY_POLICY_DENIED` (`permission_denied`, `no`; not concealed), `KEY_NAMESPACE_INACTIVE` (`fenced`, `no`), `KEY_OVERLOADED` and `KEY_RATE_LIMITED` (`overloaded`, `backoff`), `KEY_PROFILE_UNSUPPORTED` and `KEY_VERSION_UNSUPPORTED` (`unsupported_feature`, `no`), `KEY_ENVELOPE_INVALID` (`integrity_failure`, `reselect`), `KEY_POLICY_STALE` and `KEY_STALE_AUTHORITY` (`stale_generation`, `refresh`), `KEY_REPLAY_REJECTED` (`idempotency_conflict`, `no`), `KEY_PROTOCOL_VIOLATION` (`protocol_violation`, `no`) and `KEY_DEADLINE_EXCEEDED` (`deadline_exceeded`, `backoff`). Each takes the owner's kind and retry unchanged, under the §3.6 owner-proposal rule; effect `none`. `KEY_PROFILE_UNSUPPORTED` was already raised by `nv-stx-kms-proto` (`registry.rs`). §11 SEAM-15 row updated. The KEY fragment `schemas/errors/key.v1.toml` is not created here: SEAM-15 registers it and assigns ordinals append-only, and then golden fixtures and generated code follow, as for `ext.v1.toml`. No existing kind, code, ordinal, exit number, INV, CT or OD changed |
+| 0.10 | 2 November 2026 | Problem titles per kind (lane nv-stx3, from the WP-D0-06 slice 2 gap report on #362; owner ruling, lane nv-stx, 2 November 2026). §3.21 said `title` is "Fixed per kind" but listed no titles. **Changes:** (1) the new "Problem title per kind" table after the §3.21 status table, one row per kind, because the status table groups several kinds per row and so cannot hold them; (2) one rule with no exceptions: the title is the kind `code` in sentence case (ASCII, ≤ 120 characters, no ID, name or scope datum, fixed per kind; a concealed rejection takes the title of the kind it renders as); (3) `kinds.v1.toml` gains a required `title` key, `cargo xtask codegen` refuses a title that breaks the rule and generates `ErrorKind::title()`, and CT-ERR-05 compares the code with the table; (4) the §3.21 example title is aligned from "Request validation failed" to "Validation failed". Titles are append-only with their kinds, and changing one is a §5 change. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.10. No kind, code, ordinal, exit number, status, INV, CT or OD changed |

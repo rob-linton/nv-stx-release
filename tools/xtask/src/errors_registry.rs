@@ -46,7 +46,21 @@ pub struct Kind {
     retry: String,
     effect: String,
     effect_allowed: Vec<String>,
+    title: String,
 }
+
+/// The SEAM-20 §3.21 problem title of a kind code (0.10): the code in sentence case, with no exceptions.
+pub fn sentence_case_title(code: &str) -> String {
+    let spaced = code.replace('_', " ");
+    let mut chars = spaced.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Longest problem title (SEAM-20 §3.21).
+const MAX_TITLE: usize = 120;
 
 /// The validated kind table.
 #[derive(Debug, Clone, Default)]
@@ -246,6 +260,7 @@ pub fn parse_kinds(path: &str, text: &str, errs: &mut Vec<String>) -> Kinds {
                 "retry",
                 "effect",
                 "effect_allowed",
+                "title",
             ],
             &what,
             errs,
@@ -257,8 +272,23 @@ pub fn parse_kinds(path: &str, text: &str, errs: &mut Vec<String>) -> Kinds {
             retry: get_str(row, "retry", &what, errs),
             effect: get_str(row, "effect", &what, errs),
             effect_allowed: str_list(row.get("effect_allowed"), &what, errs),
+            title: get_str(row, "title", &what, errs),
         };
         let what = format!("{path}: kind `{}`", k.code);
+        // The §3.21 title rule (SEAM-20 0.10): no exceptions; ASCII, bounded, derived from the code alone.
+        if row.contains_key("title") {
+            if !k.title.is_ascii() || k.title.len() > MAX_TITLE {
+                errs.push(format!(
+                    "{what}: title must be ASCII and at most {MAX_TITLE} characters"
+                ));
+            } else if k.title != sentence_case_title(&k.code) {
+                errs.push(format!(
+                    "{what}: title {:?} must be the code in sentence case, {:?} (SEAM-20 §3.21)",
+                    k.title,
+                    sentence_case_title(&k.code)
+                ));
+            }
+        }
         if !(1..=1023).contains(&k.value) {
             errs.push(format!("{what}: value {} outside 1..=1023", k.value));
         }
@@ -681,6 +711,18 @@ fn render_kinds(k: &Kinds, source_rel: &str, source_sha: &str) -> Result<String>
     writeln!(b, "        }}")?;
     writeln!(b, "    }}")?;
     writeln!(b)?;
+    writeln!(
+        b,
+        "    /// Problem document `title` (SEAM-20 §3.21 \"Problem title per kind\"): the code in sentence case."
+    )?;
+    writeln!(b, "    pub const fn title(self) -> &'static str {{")?;
+    writeln!(b, "        match self {{")?;
+    for r in &k.rows {
+        writeln!(b, "            Self::{} => {:?},", camel(&r.code), r.title)?;
+    }
+    writeln!(b, "        }}")?;
+    writeln!(b, "    }}")?;
+    writeln!(b)?;
     writeln!(b, "    /// Default retry class of the kind (§3.3).")?;
     writeln!(b, "    pub const fn default_retry(self) -> RetryClass {{")?;
     writeln!(b, "        match self {{")?;
@@ -941,8 +983,8 @@ mod tests {
 x-nv-stx-seam-version = "0.2"
 families = ["internal", "lifecycle"]
 kind = [
-  { value = 1, code = "internal", family = "internal", retry = "no", effect = "none", effect_allowed = [] },
-  { value = 2, code = "outcome_unknown", family = "lifecycle", retry = "reconcile", effect = "unknown" },
+  { value = 1, code = "internal", family = "internal", retry = "no", effect = "none", effect_allowed = [], title = "Internal" },
+  { value = 2, code = "outcome_unknown", family = "lifecycle", retry = "reconcile", effect = "unknown", title = "Outcome unknown" },
 ]
 reserved = [{ from = 45, to = 511, note = "later" }]
 "#;
@@ -1170,6 +1212,68 @@ note = "never used"
         )
         .expect_err("family");
         assert!(e.to_string().contains("unknown family `weather`"), "{e}");
+    }
+
+    #[test]
+    fn ct_err_01_kind_title_rules() {
+        // Paired positive: the titled fixture generates, and title() carries the titles.
+        let out = run(KINDS_OK, FRAG_OK, WIRING_OK).expect("titled kinds generate");
+        let kinds_rs = &out
+            .iter()
+            .find(|(p, _)| p.ends_with("kinds.rs"))
+            .expect("kinds.rs")
+            .1;
+        assert!(
+            kinds_rs.contains("pub const fn title(self) -> &'static str"),
+            "{kinds_rs}"
+        );
+        assert!(
+            kinds_rs.contains("Self::OutcomeUnknown => \"Outcome unknown\","),
+            "{kinds_rs}"
+        );
+        for (bad, why) in [
+            (", title = \"Outcome unknown\"", "`title` is required"),
+            (
+                "title = \"Outcome unknown\"",
+                "must be the code in sentence case",
+            ),
+        ] {
+            let kinds = if why.contains("required") {
+                KINDS_OK.replace(bad, "")
+            } else {
+                KINDS_OK.replace(bad, "title = \"Outcome Unknown\"")
+            };
+            let e = run(&kinds, FRAG_OK, WIRING_OK).expect_err(why);
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        let e = run(
+            &KINDS_OK.replace("title = \"Internal\"", "title = \"Intérnal\""),
+            FRAG_OK,
+            WIRING_OK,
+        )
+        .expect_err("non-ascii");
+        assert!(e.to_string().contains("must be ASCII"), "{e}");
+        let e = run(
+            &KINDS_OK.replace("title = \"Internal\"", "title = \"\""),
+            FRAG_OK,
+            WIRING_OK,
+        )
+        .expect_err("empty");
+        assert!(e.to_string().contains("sentence case"), "{e}");
+    }
+
+    #[test]
+    fn sentence_case_rule() {
+        assert_eq!(
+            sentence_case_title("quorum_unavailable"),
+            "Quorum unavailable"
+        );
+        assert_eq!(
+            sentence_case_title("runtime_abi_incompatible"),
+            "Runtime abi incompatible"
+        );
+        assert_eq!(sentence_case_title("internal"), "Internal");
+        assert_eq!(sentence_case_title(""), "");
     }
 
     #[test]

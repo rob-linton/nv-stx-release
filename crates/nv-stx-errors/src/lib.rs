@@ -28,7 +28,7 @@ pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-20-errors-retries.md`).
-pub const SEAM_VERSION: &str = "0.9";
+pub const SEAM_VERSION: &str = "0.10";
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +105,80 @@ mod tests {
         );
         assert_eq!(ErrorKind::Overloaded.family(), ErrorFamily::Availability);
         assert_eq!(ErrorFamily::Availability.name(), "availability");
+    }
+
+    const SEAM20_DOC: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-20-errors-retries.md");
+
+    /// The §3.21 "Problem title per kind" table, parsed from the seam document (the oracle): `code` → title.
+    fn doc_title_table() -> std::collections::BTreeMap<String, String> {
+        let section = SEAM20_DOC
+            .split("\nProblem title per kind [PROPOSED]")
+            .nth(1)
+            .expect("§3.21 title table present");
+        let mut map = std::collections::BTreeMap::new();
+        let mut in_table = false;
+        for l in section.lines() {
+            if !l.starts_with('|') {
+                if in_table {
+                    break;
+                }
+                continue;
+            }
+            in_table = true;
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            let (Some(kind), Some(title)) = (cells.get(1), cells.get(2)) else {
+                continue;
+            };
+            let Some(code) = kind.strip_prefix('`').and_then(|k| k.strip_suffix('`')) else {
+                continue; // header and separator
+            };
+            let prev = map.insert(code.to_owned(), (*title).to_owned());
+            assert!(prev.is_none(), "§3.21: kind {code} has two title rows");
+        }
+        map
+    }
+
+    /// CT-ERR-05 (title half): the generated titles equal the seam document's table, kind for kind.
+    #[test]
+    fn ct_err_05_titles_match_the_seam_document() {
+        let table = doc_title_table();
+        assert_eq!(
+            table.len(),
+            ErrorKind::ALL.len(),
+            "the title table covers every kind"
+        );
+        for k in ErrorKind::ALL {
+            assert_eq!(
+                table.get(k.public_code()).map(String::as_str),
+                Some(k.title()),
+                "{}",
+                k.public_code()
+            );
+        }
+    }
+
+    /// CT-ERR-05 (rule half): a second, independent oracle derives every title from its code alone.
+    #[test]
+    fn ct_err_05_titles_follow_the_sentence_case_rule() {
+        for k in ErrorKind::ALL {
+            let code = k.public_code();
+            let mut want = String::with_capacity(code.len());
+            for (i, c) in code.chars().enumerate() {
+                want.push(match (i, c) {
+                    (_, '_') => ' ',
+                    (0, c) => c.to_ascii_uppercase(),
+                    (_, c) => c,
+                });
+            }
+            assert_eq!(k.title(), want, "{code}");
+            assert!(k.title().is_ascii() && k.title().len() <= 120, "{code}");
+        }
+        assert_eq!(ErrorKind::ValidationFailed.title(), "Validation failed");
+        assert_eq!(
+            ErrorKind::FeatureNotInstalled.title(),
+            "Feature not installed"
+        );
     }
 
     #[test]

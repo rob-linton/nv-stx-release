@@ -1,6 +1,6 @@
 {
   "type": "urn:nv-stx:problem:validation_failed",
-  "title": "Request validation failed",
+  "title": "Validation failed",
   "status": 422,
   "code": "validation_failed",
   "detail_code": "MGT_FIELD_INVALID",

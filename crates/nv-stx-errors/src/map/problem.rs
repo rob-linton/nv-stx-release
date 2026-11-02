@@ -418,7 +418,7 @@ mod tests {
     /// The SEAM-20 §3.21 example, copied from the seam document (the `schema_digest` ellipsis kept as written).
     const SEAM20_EXAMPLE: &str = r#"{
       "type": "urn:nv-stx:problem:validation_failed",
-      "title": "Request validation failed",
+      "title": "Validation failed",
       "status": 422,
       "code": "validation_failed",
       "detail_code": "MGT_FIELD_INVALID",
