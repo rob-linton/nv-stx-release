@@ -1,4 +1,4 @@
-//! SEAM-13 CT-ID-63 (0.19): the evidence-bundle wire form (§3.8), both halves.
+//! SEAM-13 CT-ID-64 (0.20): the evidence-bundle wire form (§3.8), both halves.
 //!
 //! Oracle: `tests/vectors/evidence-bundle-v1.txt`, written by the independent reference
 //! `tools/fixture-ref/evidence_bundle_ref.py` (its own deterministic-CBOR encoder, `hashlib` SHA-256, the forwarder
@@ -102,7 +102,7 @@ fn ok_bf3() -> BundleWire {
 }
 
 #[test]
-fn ct_id_63_vectors_cover_both_halves() {
+fn ct_id_64_vectors_cover_both_halves() {
     let c = cases();
     assert_eq!(c.len(), 33);
     assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 4);
@@ -115,7 +115,7 @@ fn ct_id_63_vectors_cover_both_halves() {
 /// PRESERVE: each reference bundle opens with the reference digest and forwarder message, and our encoder reproduces
 /// its manifest byte for byte from the opened fields and the same blobs.
 #[test]
-fn ct_id_63_reference_bundles_open_with_the_reference_digest_and_message() {
+fn ct_id_64_reference_bundles_open_with_the_reference_digest_and_message() {
     let mut checked = 0;
     for c in cases().iter().filter(|c| c.expect.starts_with("ok")) {
         let o = open_bundle(&c.wire).unwrap_or_else(|e| panic!("[{}] refused: {e:?}", c.name));
@@ -145,7 +145,7 @@ fn ct_id_63_reference_bundles_open_with_the_reference_digest_and_message() {
 
 /// DENY: each reference negative is refused with its own error, and every refusal is `ID_EVIDENCE_MALFORMED`.
 #[test]
-fn ct_id_63_reference_negatives_are_refused() {
+fn ct_id_64_reference_negatives_are_refused() {
     let mut checked = 0;
     for c in cases().iter().filter(|c| c.expect.starts_with("err=")) {
         let want = c.expect.strip_prefix("err=").unwrap();
@@ -167,7 +167,7 @@ fn ct_id_63_reference_negatives_are_refused() {
 /// DENY: every part over its limit, a signature of the wrong length and every manifest truncation are refused before
 /// the blobs are bound. PRESERVE: the untouched bundle opens.
 #[test]
-fn ct_id_63_oversize_parts_and_truncations_are_refused() {
+fn ct_id_64_oversize_parts_and_truncations_are_refused() {
     let good = ok_bf3();
     assert!(open_bundle(&good).is_ok());
     let tweak = |f: &dyn Fn(&mut BundleWire)| {
@@ -240,7 +240,7 @@ fn manifest() -> BundleManifest {
 /// over the forwarder message of the opened digest. DENY: another key's signature does not verify, and neither does
 /// the right signature over the bare digest.
 #[test]
-fn ct_id_63_sealed_bundle_opens_and_the_forwarder_signature_verifies() {
+fn ct_id_64_sealed_bundle_opens_and_the_forwarder_signature_verifies() {
     let rng = SystemRandom::new();
     let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let other = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
@@ -279,7 +279,7 @@ fn ct_id_63_sealed_bundle_opens_and_the_forwarder_signature_verifies() {
 
 /// DENY at the encoder: the agent can never forward a bundle the verifier refuses.
 #[test]
-fn ct_id_63_the_encoder_refuses_what_the_decoder_refuses() {
+fn ct_id_64_the_encoder_refuses_what_the_decoder_refuses() {
     let seal = |m: &BundleManifest, ev: Vec<u8>, chain: Vec<Vec<u8>>| {
         seal_bundle(m, ev, chain, |_| Some([0; FORWARDER_SIG_LEN]))
     };
@@ -352,7 +352,7 @@ fn ct_id_63_the_encoder_refuses_what_the_decoder_refuses() {
 
 /// Raw evidence needs its own grant (INV-ID-35): `Debug` shows lengths only.
 #[test]
-fn ct_id_63_debug_shows_lengths_only() {
+fn ct_id_64_debug_shows_lengths_only() {
     let w = ok_bf3();
     let shown = format!("{w:?}");
     assert!(shown.contains("vendor_evidence_len: 16"), "{shown}");

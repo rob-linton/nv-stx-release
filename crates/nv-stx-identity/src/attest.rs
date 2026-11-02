@@ -267,7 +267,7 @@ pub struct VerifyInputs<'a, T: IdentityTypes> {
     pub now_ms: u64,
     /// The submitted bundle.
     pub bundle: &'a EvidenceBundle<T>,
-    /// The bundle digest: [`crate::evidence::bundle::OpenedBundle::digest`], SHA-256 of the manifest (§3.8, 0.19).
+    /// The bundle digest: [`crate::evidence::bundle::OpenedBundle::digest`], SHA-256 of the manifest (§3.8, 0.20).
     /// The caller fills `bundle` and this from the same opened bundle. Check 9 verifies the forwarder signature over
     /// [`forwarder_message`] of these 32 bytes.
     pub bundle_digest: &'a [u8; 32],
@@ -496,7 +496,7 @@ pub fn verify_evidence<T: IdentityTypes>(
 }
 
 /// Check 9: `forwarder_sig` is the node's current MK (ECDSA P-256, §3.5) signature, fixed `r || s`, over
-/// [`forwarder_message`] of the bundle digest (§3.8, 0.19), at the association's key epoch.
+/// [`forwarder_message`] of the bundle digest (§3.8, 0.20), at the association's key epoch.
 fn check_forwarder<T: IdentityTypes>(v: &VerifyInputs<'_, T>) -> Result<(), VerifyError> {
     let b = v.bundle;
     if v.association.node != b.node {
@@ -650,7 +650,7 @@ mod tests {
     impl World {
         fn new() -> Self {
             let device = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).expect("dev key");
-            // the forwarder signature is fixed `r || s` over the §3.8 forwarder message (0.19)
+            // the forwarder signature is fixed `r || s` over the §3.8 forwarder message (0.20)
             let mk_pkcs8 = EcdsaKeyPair::generate_pkcs8(
                 &ECDSA_P256_SHA256_FIXED_SIGNING,
                 &SystemRandom::new(),
@@ -1365,7 +1365,7 @@ mod tests {
         assert!(ok.measurements.is_empty());
     }
 
-    /// Check 9 (SEAM-13 §3.8, 0.19): the forwarder signs the domain-separated forwarder message, fixed `r || s`.
+    /// Check 9 (SEAM-13 §3.8, 0.20): the forwarder signs the domain-separated forwarder message, fixed `r || s`.
     /// DENY: the right MK's signature over the bare digest, and a DER signature over the right message, are refused.
     /// PRESERVE: the right signature over the forwarder message verifies (same world, same bundle shape).
     #[test]

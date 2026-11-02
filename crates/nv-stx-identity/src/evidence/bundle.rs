@@ -1,4 +1,4 @@
-//! The evidence-bundle wire form (SEAM-13 §3.8, 0.19; D35.2 slice 3d): the bytes the agent forwards in
+//! The evidence-bundle wire form (SEAM-13 §3.8, 0.20; D35.2 slice 3d): the bytes the agent forwards in
 //! `SubmitEvidence` and the verifier worker opens before any vendor parser runs.
 //!
 //! **Four parts.** A bundle carries up to 256 KiB of vendor evidence and eight 8 KiB certificates, more than the

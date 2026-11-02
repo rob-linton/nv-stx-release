@@ -1,4 +1,4 @@
-# SEAM-13 0.19 evidence-bundle wire form (CT-ID-63), written by tools/fixture-ref/evidence_bundle_ref.py.
+# SEAM-13 0.20 evidence-bundle wire form (CT-ID-64), written by tools/fixture-ref/evidence_bundle_ref.py.
 # Each case: manifest bytes, evidence bytes, one cert= line per certificate, then expect=ok with the bundle
 # digest and the forwarder message, or expect=err=<BundleError variant>.
 [case ok-bf3]

@@ -525,7 +525,7 @@ impl World {
     fn new() -> Self {
         let ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let other_ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-        // the forwarder signature is fixed `r || s` over the SEAM-13 §3.8 forwarder message (0.19)
+        // the forwarder signature is fixed `r || s` over the SEAM-13 §3.8 forwarder message (0.20)
         let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let mut admission = FormatAdmission::new();
         admission

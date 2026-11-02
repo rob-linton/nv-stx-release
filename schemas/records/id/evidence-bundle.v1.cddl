@@ -1,8 +1,8 @@
 x-nv-stx-seam: SEAM-13
-x-nv-stx-seam-version: 0.19
+x-nv-stx-seam-version: 0.20
 ; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
 ;
-; SEAM-13 §3.8 evidence-bundle wire form, v1 (0.19; D35.2 slice 3d). The bundle travels as four parts:
+; SEAM-13 §3.8 evidence-bundle wire form, v1 (0.20; D35.2 slice 3d). The bundle travels as four parts:
 ;   manifest         the `nvstx-dcbor-v1` map below (SEAM-02 §3.16b), at most 8192 bytes;
 ;   forwarder_sig    MK's ES256 signature, fixed 64-byte r || s (RFC 9053 §2.1), over the forwarder message
 ;                    "nv-stx/evidence-bundle/v1" || 0x00 || SHA-256(manifest);
@@ -11,7 +11,7 @@ x-nv-stx-seam-version: 0.19
 ; The bundle digest is SHA-256(manifest): the decision's `evidence_digest`. The manifest commits to each blob by
 ; length and SHA-256, so the digest identifies the blobs too, and a blob changed after sealing does not open.
 ; Codec: crates/nv-stx-identity/src/evidence/bundle.rs. Independent reference and vectors:
-; tools/fixture-ref/evidence_bundle_ref.py, crates/nv-stx-identity/tests/vectors/evidence-bundle-v1.txt (CT-ID-63).
+; tools/fixture-ref/evidence_bundle_ref.py, crates/nv-stx-identity/tests/vectors/evidence-bundle-v1.txt (CT-ID-64).
 
 manifest = {
   1 => 1,                        ; version

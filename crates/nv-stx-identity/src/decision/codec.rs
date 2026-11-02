@@ -410,7 +410,7 @@ fn claim_value(v: &ClaimValue) -> DValue {
     }
 }
 
-/// The claim form a decision carries (key 12), shared by the evidence bundle's observations (§3.8, 0.19).
+/// The claim form a decision carries (key 12), shared by the evidence bundle's observations (§3.8, 0.20).
 pub(crate) fn claims_value(claims: &[DecisionClaim]) -> DValue {
     DValue::Array(
         claims

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Independent reference for the SEAM-13 0.19 evidence-bundle wire form (§3.8; CT-ID-63).
+"""Independent reference for the SEAM-13 0.20 evidence-bundle wire form (§3.8; CT-ID-64).
 
 Written from the specifications, not from the Rust code under test:
 - deterministic CBOR per RFC 8949 §4.2.1 / SEAM-02 §3.16b `nvstx-dcbor-v1` (shortest heads, definite lengths, map keys
   sorted by their encoded bytes), with its own small encoder below;
-- the SEAM-13 §3.8 (0.19) manifest keys: 1 version, 2 evidence_id, 3 challenge_id, 4 node_id, 5 format,
+- the SEAM-13 §3.8 (0.20) manifest keys: 1 version, 2 evidence_id, 3 challenge_id, 4 node_id, 5 format,
   6 format_version, 7 key_epoch, 8 vendor_evidence [len, sha256], 9 vendor_cert_chain [[len, sha256], ...],
   10 collection {1 elapsed_ms, 2 task_id, 3 source}, 11 observations (the §3.10 claim form), 21 extensions; the
   identifiers (keys 2-4) are never all zero (SEAM-02 INV-DM-24);
@@ -163,7 +163,7 @@ def cases():
 
 def render() -> str:
     lines = [
-        "# SEAM-13 0.19 evidence-bundle wire form (CT-ID-63), written by tools/fixture-ref/evidence_bundle_ref.py.",
+        "# SEAM-13 0.20 evidence-bundle wire form (CT-ID-64), written by tools/fixture-ref/evidence_bundle_ref.py.",
         "# Each case: manifest bytes, evidence bytes, one cert= line per certificate, then expect=ok with the bundle",
         "# digest and the forwarder message, or expect=err=<BundleError variant>.",
     ]
