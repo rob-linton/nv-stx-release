@@ -17,6 +17,21 @@ crates = [
   # D35 item 3b: CP-010's software LZ4 codec (MIT, pure Rust, built with safe-encode + safe-decode, under which the
   # crate is #![forbid(unsafe_code)]) and its frame checksum (xxhash32 only; no build script, optional deps off)
   "lz4_flex", "twox-hash",
+  # D36 WP-D0-15 (SEAM-04 OD-PF-02, approval of the SEAM-01 owner on the PR): crc-fast 1.10.0, the CRC32C of
+  # nv-stx-format (PF block, payload, prefix, trailer and descriptor checksums). It was the WP-M0-10 bench candidate
+  # ([tool] until now); T0 measured 51.7 GB/s x86_64 and 58.9 GB/s arm64 per core. Built with default features off and
+  # `std` only: no `ffi` C ABI, no `panic-handler`, so its no_std stub allocator and panic handler are compiled out.
+  # Pure Rust with `unsafe` SIMD intrinsics (not [native], no build script, no `links`); CPU features are detected at
+  # run time (std OnceLock cache), never with -C target-cpu. `std` implies `alloc` and so its digest 0.10 chain.
+  # Correctness oracle: the byte-table CRC kept in nv-stx-format (differential tests on x86_64 and native aarch64).
+  "crc-fast",
+  # crc-fast's transitive chain, [library] per SEAM-01 §3.14 ("product crates L1-L7 and their transitive
+  # dependencies"; lane nv-stx's review of #384). `cargo tree -i`: digest 0.10.7 and spin 0.10.1 <- crc-fast <-
+  # nv-stx-format <- cp-014 <- nv-stx-storage; crypto-common 0.1.7 <- digest; generic-array 0.14.7 and typenum <-
+  # crypto-common; version_check <- generic-array (build). A class names a crate across its versions, so `digest`,
+  # `crypto-common` and `typenum` here also cover the 0.11 majors of xtask's sha2 chain ([library] is usable by L8;
+  # its own block-buffer and hybrid-array stay [tool]).
+  "digest", "crypto-common", "typenum", "generic-array", "version_check", "spin",
   # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact). Two of them are also used
   # directly since WP-M0-09 task 1 part B1 (SEAM-10 §3.13-§3.14): `libc` as a runtime dependency of
   # nv-stx-nvidia-sys and nv-stx-nvidia (dlopen/dlsym of the admitted shim, fstat), and `cc` as the build dependency
@@ -120,7 +135,7 @@ crates = []
 [tool]          # tools/xtask and L8 workstation tools only (never a direct dependency of a product crate)
 crates = [
   "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr",
-  "itoa", "zmij", "sha2", "digest", "block-buffer", "crypto-common", "hybrid-array", "typenum",
+  "itoa", "zmij", "sha2", "block-buffer", "hybrid-array",
   "const-oid", "cpufeatures", "toml", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
   "indexmap", "hashbrown", "equivalent",
   # the serde derive chain, used by tools (serde itself is [library] since nv-stx-types uses it, SEAM-02 §3.18)
@@ -138,9 +153,9 @@ crates = [
   # select the Arm CRC/PMULL paths by run-time detection, not -C target-cpu; crc-fast's source has 361 lines naming
   # `unsafe` (SIMD intrinsics, pure Rust, not [native]) and builds with default features off (no `ffi` C ABI). The PR that makes
   # one of them a normal dependency of a product crate reclassifies it (argon2 for CP-018 / nv-stx-auth). Their chains:
-  # crc-fast adds a second digest/crypto-common major (digest 0.10.7, crypto-common 0.1.7, already classified here).
-  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c", "crc-fast",
-  "generic-array", "version_check", "spin",
+  # crc-fast itself and its digest 0.10 chain moved to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02; SEAM-01 §3.14,
+  # lane nv-stx's review of #384).
+  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c",
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
