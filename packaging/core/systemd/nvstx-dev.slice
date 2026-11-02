@@ -1,0 +1,4 @@
+# nv-stx core-only package (SEAM-19 §3.5, 0.21): child of nvstx.slice. Used only in development mode (on-demand
+# debugger, dump writers); nothing runs here outside development.
+[Unit]
+Description=nv-stx development tools

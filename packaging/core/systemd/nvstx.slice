@@ -1,0 +1,6 @@
+# nv-stx core-only package (SEAM-19 §3.5, 0.21): the parent of every nv-stx process. The names avoid the `nv-stx`
+# prefix because systemd reads every dash of a slice name as a hierarchy step. Limits come from the agent's rendered
+# drop-ins, never from this file.
+[Unit]
+Description=nv-stx processes
+Documentation=file:/usr/lib/nv-stx/core/share/supervision-profile.json

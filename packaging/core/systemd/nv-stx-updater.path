@@ -1,0 +1,11 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-updater.path (SEAM-19 §3.6, 0.21).
+# Identical to nv-stx-helper.path except for the queue. Enabled together with the agent; absent while dormant.
+[Unit]
+Description=nv-stx core updater request queue
+
+[Path]
+DirectoryNotEmpty=/run/nv-stx/updater/queue
+Unit=nv-stx-updater.service
+
+[Install]
+WantedBy=nv-stx-agent.service

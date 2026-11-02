@@ -1,0 +1,3 @@
+# nv-stx core-only package (SEAM-19 §3.5, 0.21): child of nvstx.slice.
+[Unit]
+Description=nv-stx metadata (nv-stx-tikv, nv-stx-pd)

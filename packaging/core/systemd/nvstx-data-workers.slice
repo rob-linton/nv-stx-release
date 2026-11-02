@@ -1,0 +1,4 @@
+# nv-stx core-only package (SEAM-19 §3.5, 0.21): child of nvstx-data.slice. One nvstx-worker@<uid>.service per running
+# worker; the §3.8 pool budget is the agent's drop-in on this slice.
+[Unit]
+Description=nv-stx plugin and preview workers

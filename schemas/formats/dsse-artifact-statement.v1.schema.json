@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/formats/dsse-artifact-statement.v1.schema.json",
   "title": "nv-stx DSSE envelopes and statements for artifacts v1 (SEAM-19 §3.15)",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.23",
+  "x-nv-stx-seam-version": "0.24",
   "description": "A `signatures/NNN.dsse.json` entry of an `.nvx` v1 container is one DSSE v1 envelope (this top-level schema). Signatures are computed over the DSSE v1 pre-authentication encoding PAE(type, body) = \"DSSEv1\" SP LEN(type) SP type SP LEN(body) SP body, with LEN the decimal ASCII byte length. `payload` and `sig` are standard base64 with padding. Ed25519 signatures are the raw 64 bytes; ECDSA P-256/SHA-256 signatures are ASN.1 DER (Cosign-compatible); ML-DSA-65 is reserved and rejected until a trust-policy generation admits it. The decoded payload is validated against the $defs entry for its payloadType. At most one envelope per payloadType in one container.",
   "type": "object",
   "additionalProperties": false,

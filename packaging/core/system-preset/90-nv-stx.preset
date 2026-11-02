@@ -1,0 +1,4 @@
+# nv-stx core-only package (SEAM-19 §3.9, INV-DEP-01): the package is dormant until an operator enables it, so a
+# preset policy or a first-boot `systemctl preset-all` never enables an nv-stx unit. Only `disable` lines belong here
+# (`cargo xtask package-core` refuses anything else).
+disable nv-stx-*

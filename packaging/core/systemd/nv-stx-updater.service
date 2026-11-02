@@ -1,0 +1,15 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-updater.service (SEAM-19 §3.6, 0.21).
+# Identical to nv-stx-helper.service except for the queue, the verb `core-update` and the broader privileges the OS
+# package manager needs to install the verified core `.deb` (OD-DEP-02 (a)): no capability bounding set. It still
+# takes no network (local file, no network sources, §3.16) and gains no privilege by exec.
+[Unit]
+Description=nv-stx core updater (installs a verified core release)
+
+[Service]
+Type=oneshot
+Slice=nvstx-core.slice
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper core-update --queue /run/nv-stx/updater/queue
+NoNewPrivileges=yes
+# the updater installs from a local file with no network sources
+PrivateNetwork=yes
+TimeoutStartSec=300s

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.23 (draft for M0 freeze) |
+| Version | 0.24 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -220,8 +220,12 @@ the role sets per profile are [ARCH] as cited in the rules below.
 
 ### 3.4 Users, groups and permissions
 
-All accounts are system accounts created declaratively from `/usr/lib/sysusers.d/nv-stx.conf` (core-only
-package) and from role releases' `sysusers` fragments installed by the helper [PROPOSED].
+All accounts are system accounts created declaratively from the core-only package's
+`/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf` and from role releases' `sysusers` fragments installed by the
+helper [PROPOSED]. The core fragment is applied by `nv-stx-helper prepare` at first enable (§3.16), never by the boot
+`systemd-sysusers.service`, because a dormant package must not act at boot (INV-DEP-01; 0.24). The core-only fragment
+declares the `nvstx-agent` account and the groups the agent joins (`nvstx-admin`, `nvstx-recovery`, `nvstx-mdadmin`);
+every other account and group in the table below comes with the release that uses it (0.24).
 
 | Account | Used by | Supplementary groups | Notes |
 |---|---|---|---|
@@ -875,12 +879,15 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
 ```text
 /usr/lib/nv-stx/core/                          core-only package payload (dpkg-owned; root:root 0755, files 0555/0444)
   bin/nv-stx-agent  bin/nv-stx-helper  bin/nv-stxctl
-  share/release.json  share/release.dsse.json  share/sbom.cdx.json  share/build-record.v1.json
+  share/sbom/<bin>.cdx.json  share/build-records/<bin>.v1.json  (one per binary, from `cargo xtask dist`)
   share/supervision-profile.json  share/node.toml.example
+                                               (no release manifest or DSSE here: they name the .deb's digest, §3.16)
 /usr/bin/nv-stxctl -> /usr/lib/nv-stx/core/bin/nv-stxctl
 /usr/lib/systemd/system/                       nv-stx-agent.service, nv-stx-helper.{path,service},
                                                nv-stx-updater.{path,service}, nvstx*.slice
-/usr/lib/sysusers.d/nv-stx.conf  /usr/lib/tmpfiles.d/nv-stx.conf
+/usr/lib/systemd/system-preset/90-nv-stx.preset  `disable nv-stx-*` only (INV-DEP-01; 0.24)
+/usr/lib/nv-stx/core/share/{sysusers.d,tmpfiles.d}/nv-stx.conf  core fragments, applied by `prepare` at first enable,
+                                               never scanned at boot (INV-DEP-01; 0.24)
 /usr/local/lib/systemd/system/                 role/provider/third-party units + <unit>.d/50-nv-stx-preset.conf (helper-written)
 /etc/nv-stx/node.toml                          node bootstrap configuration (root:nvstx-agent 0640)
 /etc/nv-stx/trust/                             operator-provisioned bootstrap trust anchors (root 0644)
@@ -891,7 +898,9 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
     log/                                       bounded operational log ring (format SEAM-18)
     identity/                                  node identity and management key material (format SEAM-13), 0700
     recovery/                                  independently provisioned recovery identity/policy (SEAM-17/13)
-  core/                                        root 0700: verified core artifacts kept until commit, updater step journal
+  core/                                        root 0700: verified core artifacts kept until commit, updater step journal;
+                                               <artifact-digest>/manifest.json and release.dsse.json of each verified
+                                               core release (the release manifest and its signature, §3.16; 0.24)
   packages/                                    nvstx-agent 0750
     uploads/<upload-id>/                       resumable upload staging (separate bounded budget)
     staged/<artifact-digest>/                  verified, inert, unpacked trees awaiting installation
@@ -920,7 +929,8 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
     signer/                                    nvstx-verifier 0700, files 0600: decision-signing, issuing CA and feed-signing keys
   dev/                                         nvstx-agent 0750, present only in development mode
     workspace/  dumps/  tools/<debug-tool-digest>/  kms/
-/var/cache/nv-stx/code/                        globally admitted immutable code cache only (bounded) [ARCH] (DIST §4 L119)
+/var/cache/nv-stx/code/                        globally admitted immutable code cache only (bounded) [ARCH] (DIST §4 L119);
+                                               nvstx-agent 0750 under root:root 0755 /var/cache/nv-stx (0.24)
 /srv/nv-stx/pools/<pool-id>/                   data pool mountpoints: root:root 0000 + immutable attribute (SEAM-04 owns content)
   nv-stx-meta/{tikv,pd}/                       development card with one data disk only (fsp01, D24): TiKV/PD data directories on the pool's
                                                filesystem, beside the SEAM-04 pool root `nv-stx/` and never under it; nvstx-tikv 0700
@@ -1533,7 +1543,7 @@ compiler, SDK, VM image or browser console (MVP §3 L183; CPD §1 L37; MKT §1 L
 | `nv-stx-agent` (management host + node agent, built-in TLS/local authentication/signature verification) | `/usr/lib/nv-stx/core/bin/` | ≤ 36 MiB |
 | `nv-stxctl` | same | ≤ 14 MiB |
 | `nv-stx-helper` (prepare, typed actions, `core-update`) | same | ≤ 8 MiB |
-| Units, slices, `sysusers.d`, `tmpfiles.d`, release manifest, signatures, SBOM, build record, supervision profile, example config | `/usr/lib/systemd/system/`, `/usr/lib/sysusers.d/`, `/usr/lib/tmpfiles.d/`, `/usr/lib/nv-stx/core/share/` (§3.9) | ≤ 2 MiB |
+| Units, slices, `sysusers.d`, `tmpfiles.d`, one SBOM and one build record per binary, supervision profile, example config (the release manifest and its signature are outside the `.deb`; see "Container" below) | `/usr/lib/systemd/system/`, `/usr/lib/systemd/system-preset/`, `/usr/lib/nv-stx/core/share/` (with the `sysusers.d`/`tmpfiles.d` fragments; nothing in a boot-scanned directory, INV-DEP-01) (§3.9) | ≤ 2 MiB |
 | Newly required shared libraries beyond the pinned base OS | none targeted; any `NEEDED` entry outside the base-OS manifest counts against the budget | ≤ 4 MiB |
 | **Total uncompressed incremental installed bytes** | | **≤ 64 MiB** [ARCH] (MVP §3 L195) |
 
@@ -1553,9 +1563,42 @@ side effects of installing or enabling the empty core (MVP §3 L183).
 Container [PROPOSED] (OD-DEP-01): on Ubuntu-based BlueField OS images (the dev card runs Ubuntu 24.04.4 since 1 November 2026, operator decision D26), the
 core-only release is published as one `.nvx` artifact whose payload is a Debian package
 `nv-stx-core_<version>_arm64.deb` **with no maintainer scripts**; users and directories are declared in
-`sysusers.d`/`tmpfiles.d` and materialized by `nv-stx-helper prepare` at first enable. The bootstrap tool
+`sysusers.d`/`tmpfiles.d` fragments under `/usr/lib/nv-stx/core/share/` and materialized by `nv-stx-helper prepare`
+at first enable (`systemd-sysusers <file>`, then `systemd-tmpfiles --create <file>`), never by the boot units, so an
+installed but never-enabled package creates no account and no directory (INV-DEP-01; #437 review, 0.24). Until
+`prepare` implements this (the helper's WP), enabling the agent from this package is not supported. The bootstrap tool
 verifies the `.nvx` (§3.15) and then installs the extracted `.deb` from a local file with the OS package
 manager and no network sources. Other OS images are qualified per OS in M0.
+
+Package details [PROPOSED] (0.24, WP-D0-02):
+
+- **Architecture in the name.** The Debian architecture follows the manifest's `target.triple`: `arm64` for
+  `aarch64-unknown-linux-gnu` and `amd64` for `x86_64-unknown-linux-gnu`. A `generic-host` x86_64 core (§3.28.2) is
+  `nv-stx-core_<version>_amd64.deb`; `_arm64` in this section stands for either.
+- **The release manifest and its DSSE are not in the `.deb`.** The `.deb` is the `.nvx` payload, and the manifest and
+  its signature name the `.deb`'s digest, so the `.deb` cannot contain them. The bootstrap tool, or the updater for a
+  core upgrade, keeps the verified `manifest.json` and `release.dsse.json` in `/var/lib/nv-stx/core/<artifact-digest>/`
+  (§3.9). Recovery and inventory read them there.
+- **The `.deb` dialect**, so a producer and an independent reader agree on the bytes:
+  - an `ar` archive (`!<arch>\n`) with exactly three members, in order: `debian-binary` (`2.0\n`), `control.tar` and
+    `data.tar`, both uncompressed (`dpkg` reads them since 1.17.6);
+  - `control.tar` holds only `./control`: no `preinst`, `postinst`, `prerm`, `postrm`, `config`, `triggers`,
+    `conffiles`, `md5sums` or other member. `md5sums` is optional for `dpkg`; the `.nvx` manifest already binds every
+    payload byte by SHA-256, and MD5 would need a second hash library beside `aws-lc-rs` (SEAM-01 INV-WS-10);
+  - `control` names `Package: nv-stx-core`, `Version`, `Architecture`, `Maintainer`, `Installed-Size` (KiB, rounded up),
+    `Section`, `Priority` and `Description`. It has no `Depends`, because `NEEDED` stays within the base-OS allowlist
+    (SEAM-01 INV-WS-09);
+  - `data.tar` entries are ustar, owned by uid and gid 0 (`root`), sorted by path, with every parent directory listed,
+    and with mtime equal to the source commit time (`SOURCE_DATE_EPOCH`);
+  - modes follow §3.9: directories 0755, executables 0555, other files 0444; `/usr/bin/nv-stxctl` is the one symlink;
+  - no debug file (`*.debug`), source or build input enters `data.tar` (the excluded list above).
+- **The core `.nvx` around the `.deb`** is open: OD-DEP-34 asks how its manifest exposes the core executables to step 9
+  while the payload is the `.deb` (recommended default (a): the binaries as entrypoints plus the `.deb`, and a
+  byte-identity check before install). Until it is decided, `cargo xtask package-core` builds the `.deb` and its
+  installed-bytes report only, and no core `.nvx` is produced.
+- **Installed bytes** are the sum of `data.tar` regular-file sizes, reported per budget row above, with `NEEDED`
+  libraries outside the base-OS allowlist counted against their row (none are expected). A build whose total exceeds
+  64 MiB, or whose row exceeds its budget, is refused off card (CT-DEP-41 build half).
 
 Lifecycle of the package itself [PROPOSED] (local CLI verbs owned by SEAM-17; actions owned here):
 
@@ -2754,6 +2797,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-31 | Byte-canonical `.nvx` headers (opened 0.5): INV-DEP-53 fixes the padding and the tail, but `artifact-container.v1.md` §1 still ignores `uid`, `gid`, `mtime`, `mode`, `uname`, `gname`, `devmajor` and `devminor`, and fixes neither the octal spelling of the numeric fields (leading zeros, NUL or space terminator) nor the unused header bytes 500-511, so two different files can still share one digest through header bytes | (a) require the writers' exact canonical header (fixed values for the ignored fields, one octal spelling, zero unused bytes) and have the verifier compare every header with its canonical form; (b) keep those fields ignored and define byte identity as the digest-bound content only | (a), recommended: it completes the XO decision of 1 November 2026 behind INV-DEP-53 (two files must not share one digest); recorded rather than decided because it widens that decision. Both writers (`tools/fixture-ref/nvx.py`, `nv-stx-package` `tar.rs`) already emit fixed values | M0 freeze |
 | OD-DEP-32 | The host match for `generic-host` presets and BOMs (D35, §3.28.4): `ResourcePreset.card` is a `CardMatch` (part, PSID) and `PlatformBom.card` holds card facts, and neither can name a generic host | (a) a `HostMatch { host_class, instance_type: Option, cpu_model: Option }` beside `CardMatch` (one of the two required), and `PlatformBom` host facts (`host_class`, CPU model, kernel, glibc, instance type) beside the card facts; (b) a separate `GenericPreset`/`GenericBom` record | (a): one preset and BOM shape for both profiles keeps `check_fit` and preflight single. Code with D35 item 2 | DEV-0 on generic hosts (D35 item 2) |
 | OD-DEP-33 | The §3.23 statistic for the idle core counters. nv-stx2's G2a A/A re-run (WP-M0-20; scored strictly per its pre-registration, 4876441 + e7baf8c; 10 pairs × 300 s, seed 20261104) differenced **host-wide** counters. It found RULE 3: 10 pairs cannot resolve ±1 % of an idle baseline for CPU (idle ≈ 0.00098 CPU-s/s; predicted 30-min relative half-width 114 %) or context switches (14.9 %); MemAvailable resolves. A relative bound on a near-zero baseline is meaningless, and the [ARCH] idle budgets are absolute (MVP §3 L196-L199) | (a) core counters judged on slice-attributed measurements against the absolute [ARCH] budgets, as a one-sample, one-sided 95 % upper bound (t(0.95; n − 1), 1.833 at n = 10), inconclusive when the margin exceeds 50 % of the budget, with `not demonstrated` reported apart from `not met`; the relative ±1 % paired comparison kept for workload throughput and tail latency only (MVP §3 L202); host-wide deltas as context, with an unattributed-load finding rule; pre-registered per-window background recording and a `NO DATA`-and-re-run threshold; (b) host-wide differencing with absolute bounds and a pair count sized from the A/A noise (about 50 pairs × 30 min for CPU on the measured host); (c) keep the relative ±1 % with more pairs | (a): it is what the architecture states, §3.23's measurement column already names the slice counters, and it removes host background from the comparison instead of averaging it out. The windows and pairs stay at least the §3.23 numbers. Agreed with nv-stx2 (2 November 2026) and pre-registered before any further G2a run: PREREGISTRATION.md addendum 78857e137b3cd891cd71449b6b38cdb81ab0ba6c (reachable from `PR/wp-m0-20-g2a-prereg-original`) records (a), the 50 % floor (≤ 0.0005 CPU-s/s for CPU), the background thresholds of the §3.23 "Noise" row and ≥ 30 min × ≥ 10 pairs. Evidence: nv-stx2's A/A results, `evidence/runs/wp-m0-20-g2a-aa2-20261102/` (5738b7c4; the G2a record merged as #356): 300 s half-widths CPU 0.00273 CPU-s/s, ctxt 37.3/s, MemAvailable 10,483 KiB, all host-wide. If the merged text differs from the addendum, nv-stx2 writes a further addendum before any run. The text as merged adds two points to the addendum, both from nv-stx2's own review of this PR: the one-sided t(0.95) quantile named exactly, with the separate `not demonstrated` verdict; and busy defined without steal. So that further addendum is owed | M0 (WP-M0-20; confirmed at WP-M0-23) |
+| OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 checks while its payload is the `.deb` (§3.16). Step 9 reads each manifest entrypoint's ELF bytes, but executables inside the `.deb` are invisible to it, so installing the `.deb` would install bytes the verifier never read (raised by WP-D0-02 slice A, 0.24) | (a) the core `.nvx` lists `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl` as `entrypoints` (step 9 checks them) and also carries the `.deb` as a payload file; before installing, the bootstrap tool or the updater checks that each `data.tar` executable is byte-identical (SHA-256) to its verified entrypoint, and installs nothing otherwise; (b) step 9 reads the entrypoints from inside the `.deb`'s `data.tar` (the verifier gains an `ar` and a second tar parser); (c) the `.nvx` carries the install tree, not a `.deb`, and the bootstrap tool builds the `.deb` on the node from verified bytes | (a): the verifier stays as it is, every installed executable has passed step 9, and the cost is download size (the binaries twice, compressible per file with `zstd`). (b) puts a second archive parser in the verifier's trusted path; (c) makes the installed package differ from the bytes the builder produced and the publisher signed | DEV-0 (WP-D0-02 slice B, before the first signed core) |
 
 ## 13 Change protocol
 
@@ -3507,3 +3551,33 @@ When this seam changes, the following change together in one commit or pull requ
   - **Moving together:** the 0.23 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
     `generated/dep.rs`, `nvx.py` and the regenerated artifact goldens' `seam_version`) and the guarding skill.
   - Every artifact golden keeps its verdict. No error code changes.
+- 0.24, 3 November 2026 (lane nv-stx, SEAM-19 owner; WP-D0-02 slice A, the core-only package; drafted as 0.21 and
+  renumbered in merge order after 0.22 and #459's 0.23):
+  - **Why:** building the core-only package exposed a circular payload. §3.9 and §3.16 placed `share/release.json` and
+    `share/release.dsse.json` in the dpkg-owned core tree, but the `.deb` is the `.nvx` payload whose manifest and DSSE
+    name the `.deb`'s digest. The section also named only an `arm64` package, while §3.28.2 allows a `generic-host`
+    x86_64 core.
+  - **§3.9 and §3.16:** the release manifest and its DSSE live in `/var/lib/nv-stx/core/<artifact-digest>/`, kept by
+    the bootstrap tool or the updater, never in the `.deb`. The core tree carries one SBOM and one build record per
+    binary (`share/sbom/<bin>.cdx.json`, `share/build-records/<bin>.v1.json`). The budget row is reworded to match.
+  - **§3.16 package details** [PROPOSED]: the Debian architecture follows the manifest triple (`arm64`, `amd64`); the
+    `.deb` dialect (three uncompressed members, a `control.tar` with only `control`, root-owned sorted
+    ustar entries at `SOURCE_DATE_EPOCH`, §3.9 modes, no debug files); installed bytes are the sum of `data.tar`
+    regular-file sizes against the §3.16 budget rows, refused off card above them (CT-DEP-41 build half).
+  - **§3.4:** the core-only `sysusers.d` fragment declares `nvstx-agent` and the groups the agent joins; every other
+    account and group comes with the release that uses it.
+  - **Added: OD-DEP-34** (open, default (a)): how the core `.nvx` exposes the core executables to step 9 while its
+    payload is the `.deb`. Slice A builds no core `.nvx` until it is decided.
+  - **#437 review (nv-stx6), INV-DEP-01:** a dormant package must not act at boot. The core `sysusers.d` and
+    `tmpfiles.d` fragments therefore ship under `/usr/lib/nv-stx/core/share/` for `prepare` at first enable, not in
+    `/usr/lib/sysusers.d/` or `/usr/lib/tmpfiles.d/`, which the boot units scan; a dry run there created the
+    directories and failed on the account. A `disable nv-stx-*` preset keeps preset policy from enabling a unit
+    (§3.4, §3.9, §3.16). `package-core` binds `packaging/core` and `SOURCE_DATE_EPOCH` to the records' revision
+    (HEAD equals it, the tree is clean, the epoch is its commit time).
+  - **Code:** `packaging/core/` (units, slices, `sysusers.d`, `tmpfiles.d`, supervision profile, example config),
+    `nv-stx-build::deb` and `cargo xtask package-core` (SEAM-01 tooling). The §3.5 unit sketches carry trailing
+    comments; systemd reads `#` only at the start of a line, so the shipped units put each comment on its own line.
+  - **Moving together:** the 0.24 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `nvx.py` and the regenerated artifact goldens' `seam_version`); the README §9 and schedule
+    OD-DEP-34 rows; the guarding skill.
+  - No INV or CT added, renumbered or retired; no error code touched. Every golden keeps its verdict.

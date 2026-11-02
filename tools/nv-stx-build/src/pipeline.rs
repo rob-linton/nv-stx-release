@@ -345,17 +345,15 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
     if revision.is_empty() {
         bail!("no source revision: pass --source-revision when building from an archive");
     }
-    let dirty = root.join(".git").exists()
-        && !cmd_out(&[
-            "git",
-            "-C",
-            &root.to_string_lossy(),
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
-        .trim()
-        .is_empty();
+    let changed = tree_changes(root);
+    let dirty = !changed.trim().is_empty();
+    if dirty {
+        // name what makes the tree dirty: a release record from a dirty tree is refused downstream, and the reason
+        // must be visible in the build log, not guessed
+        for l in changed.lines().take(20) {
+            eprintln!("dist: dirty tree: {l}");
+        }
+    }
     let netns = netns_available();
     if !netns && spec.profile == "release" && !spec.allow_cargo_offline {
         bail!(
@@ -547,8 +545,37 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
     Ok(true)
 }
 
+/// What makes `root` dirty for `source.dirty` (SEAM-01 §3.16): `git status --porcelain` of a checkout, nothing for a
+/// tree without `.git` (an archive, whose revision is passed in). Fail closed: a `.git` whose `git status` cannot run
+/// says nothing about the tree, so it is reported as a change and the tree counts as dirty.
+pub(crate) fn tree_changes(root: &Path) -> String {
+    if !root.join(".git").exists() {
+        return String::new();
+    }
+    run_capture(Command::new("git").arg("-C").arg(root).args([
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+    ]))
+    .unwrap_or_else(|e| format!("?? `git status` failed, so the tree counts as dirty: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
+    /// SEAM-01 §3.16 (#437 review N3): a `.git` that git cannot read makes the tree dirty, never clean. PRESERVE: a
+    /// tree without `.git` (an archive) reports nothing.
+    #[test]
+    fn a_failing_git_status_counts_as_dirty() {
+        let d = std::env::temp_dir().join(format!("nvstx-build-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(super::tree_changes(&d).is_empty(), "PRESERVE: no .git");
+        std::fs::write(d.join(".git"), "gitdir: /nonexistent/nv-stx-dirty-probe\n").unwrap();
+        let c = super::tree_changes(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(c.contains("counts as dirty"), "{c}");
+    }
+
     use super::*;
 
     fn checks(names: &[&str]) -> BTreeMap<String, String> {

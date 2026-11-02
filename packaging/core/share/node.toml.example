@@ -1,0 +1,31 @@
+# Example /etc/nv-stx/node.toml (SEAM-19 §3.10; installed as /usr/lib/nv-stx/core/share/node.toml.example).
+# Copy it to /etc/nv-stx/node.toml (root:nvstx-agent 0640) and replace every value for this node before
+# `sudo nv-stxctl core enable`. It holds no secret. Unknown keys are rejected.
+schema = "nv-stx.node-bootstrap.v1"
+instance_id = "bf-instance-017"
+
+[topology]                       # MVP §11 L783-L788; SEAM-11 owns semantics
+site = "melbourne-dc1"
+rack = "rack-07"
+server = "storage-server-012"
+power-domain = "feed-a-b"        # MVP example key kept verbatim (the one exception to snake_case)
+
+[management]                     # SEAM-12 owns planes and the port registry
+bind = ["10.9.1.2:7443"]         # SEAM-12 agent.mgmt default port; explicit address:port only, no wildcard
+interface = "oob_net0"           # wait for this interface/address; never fall back to another
+local_socket = true
+
+# No [enrollment] table: the console URL and expected trust are set only by `sudo nv-stxctl console register --url U
+# [--ca-file F]` and persist in the ConsoleBinding record 0x8021 (SEAM-17 §3.17.3; SEAM-23 §3.5.1). Without a binding
+# the agent opens no outbound channel (MVP §3 L200).
+
+[resources]
+preset = "empty-core@1"
+state_budget_bytes = 16777216            # 16 MiB core-owned mutable state (MVP §3 L197)
+staging_budget_bytes = 2147483648        # separately bounded package staging (DIST §4 L119)
+
+[development]
+dedicated_card = false           # operator declaration required before `development enable` (§3.21)
+
+[time]
+servo_owner = "platform"         # nv-stx never runs a clock servo; must match SEAM-26 clock/system owner (§3.25)
