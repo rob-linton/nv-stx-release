@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
-use nv_stx_testkit::guard::{GuardProfile, nvme_namespace};
+use nv_stx_testkit::guard::{DeviceClass, GuardProfile, classify_nvme_model, nvme_namespace};
 use nv_stx_testkit::publish::{Blob, publish, publish_bundle};
 use nv_stx_testkit::runner::{
     Bit1WaitPolicy, EC2_GENERIC_HOST_MAPPING, ObservedHostFacts, RunPlan, STAGE_CHUNK_BYTES,
@@ -173,9 +173,11 @@ impl Transport for HostSshTransport {
     }
 }
 
-/// The read-only preflight a generic-host run sends before anything else: the guard namespace's volatile write cache,
-/// the DMI product name (the EC2 instance type) and systemd's VM verdict. It writes nothing and reads no serial
-/// number. `ns` comes from `guard::nvme_namespace`, so it is `nvme<N>n<M>` and safe to interpolate.
+/// The read-only preflight a generic-host run sends before anything else: the guard namespace's volatile write cache
+/// and device model (`/sys/block/<ns>/device/model`, the guard's own source, never a controller by index), every NVMe
+/// namespace's model (for the refusal message only), the DMI product name (the EC2 instance type) and systemd's VM
+/// verdict. It writes nothing and reads no serial number. `ns` comes from `guard::nvme_namespace`, so it is
+/// `nvme<N>n<M>` and safe to interpolate.
 fn host_preflight_script(ns: &str) -> String {
     format!(
         r#"set -u
@@ -183,6 +185,13 @@ ns={ns}
 if [ ! -d "/sys/block/$ns" ]; then echo device_absent=1; exit 0; fi
 f="/sys/block/$ns/queue/write_cache"
 if [ -r "$f" ]; then printf 'write_cache=%s\n' "$(cat "$f")"; else echo write_cache_absent=1; fi
+m="/sys/block/$ns/device/model"
+if [ -r "$m" ]; then printf 'model=%s\n' "$(cat "$m")"; else echo model_absent=1; fi
+for b in /sys/block/nvme*; do
+  n=${{b##*/}}
+  [[ "$n" =~ ^nvme[0-9]+n[0-9]+$ ]] || continue
+  [ -r "$b/device/model" ] && printf 'ns=%s %s\n' "$n" "$(cat "$b/device/model")"
+done
 p=/sys/devices/virtual/dmi/id/product_name
 if [ -r "$p" ]; then printf 'product_name=%s\n' "$(cat "$p")"; fi
 if command -v systemd-detect-virt >/dev/null 2>&1; then printf 'virt=%s\n' "$(systemd-detect-virt --vm 2>/dev/null || true)"; else echo virt_absent=1; fi
@@ -190,23 +199,46 @@ if command -v systemd-detect-virt >/dev/null 2>&1; then printf 'virt=%s\n' "$(sy
     )
 }
 
-/// Parses the preflight's output into the observed facts, failing closed:
-/// - an absent guard device, an unknown or repeated key, or a missing or contradictory write-cache answer is an error;
+/// What the preflight observed: the facts that fill the plan, the guard namespace's model (`None` when unreadable)
+/// and every NVMe namespace with its model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Preflight {
+    facts: ObservedHostFacts,
+    guard_model: Option<String>,
+    namespaces: Vec<(String, String)>,
+}
+
+/// Parses the preflight's output, failing closed:
+/// - an absent guard device, an unknown or repeated key, or a missing or contradictory write-cache or model answer is
+///   an error;
 /// - `write back` is `enabled`, `write through` is `disabled`, an absent file is `not-exposed`, and any other value is
 ///   passed on as read, so `apply_observed_host_facts` refuses it as unregistered;
 /// - `none` is `metal`, another VM name is `virtual`, and an empty or missing verdict is `unknown`, which never
-///   matches a plan.
-fn parse_host_preflight(out: &str) -> Result<ObservedHostFacts, String> {
+///   matches a plan;
+/// - `ns=` lines (repeatable) are `<name> <model>`, split at the first space; a name that is not `nvme<N>n<M>` is an
+///   error.
+fn parse_host_preflight(out: &str) -> Result<Preflight, String> {
     let mut kv = std::collections::BTreeMap::new();
+    let mut namespaces = Vec::new();
     for l in out.lines().filter(|l| !l.is_empty()) {
         let (k, v) = l
             .split_once('=')
             .ok_or_else(|| format!("preflight line `{l}` is not key=value"))?;
+        if k == "ns" {
+            let (n, m) = v.split_once(' ').unwrap_or((v, ""));
+            if nvme_namespace(&format!("/dev/{n}")).is_none() {
+                return Err(format!("preflight namespace `{n}` is not nvme<N>n<M>"));
+            }
+            namespaces.push((n.to_owned(), m.trim().to_owned()));
+            continue;
+        }
         if !matches!(
             k,
             "device_absent"
                 | "write_cache"
                 | "write_cache_absent"
+                | "model"
+                | "model_absent"
                 | "product_name"
                 | "virt"
                 | "virt_absent"
@@ -233,14 +265,40 @@ fn parse_host_preflight(out: &str) -> Result<ObservedHostFacts, String> {
         _ => "unknown",
     }
     .to_owned();
-    Ok(ObservedHostFacts {
-        write_cache,
-        instance_type: kv
-            .get("product_name")
-            .filter(|v| !v.is_empty())
-            .map(|v| (*v).to_owned()),
-        virtualization,
+    let guard_model = match (kv.get("model"), kv.contains_key("model_absent")) {
+        (Some(m), false) => Some((*m).to_owned()),
+        (None, true) => None,
+        _ => return Err("preflight model is missing or contradictory".to_owned()),
+    };
+    Ok(Preflight {
+        facts: ObservedHostFacts {
+            write_cache,
+            instance_type: kv
+                .get("product_name")
+                .filter(|v| !v.is_empty())
+                .map(|v| (*v).to_owned()),
+            virtualization,
+        },
+        guard_model,
+        namespaces,
     })
+}
+
+/// `--guard-device`: the bed's guard device, a WINDOW value (phase 0a: the instance-store namespace is `nvme1n1` on
+/// i4i.2xlarge but `nvme0n1` on i8g.2xlarge). It replaces `guard.guard_device` and every workload argument that is
+/// exactly the plan's device (a whole token, never a substring), so the guard and the workload name one device.
+/// Returns the plan's original value.
+fn set_guard_device(plan: &mut RunPlan, dev: &str) -> Result<Option<String>, String> {
+    if nvme_namespace(dev).is_none() {
+        return Err(format!("--guard-device `{dev}` is not /dev/nvme<N>n<M>"));
+    }
+    let old = plan.guard.guard_device.replace(dev.to_owned());
+    if let Some(o) = &old {
+        for a in plan.guard.workload.iter_mut().filter(|a| *a == o) {
+            *a = dev.to_owned();
+        }
+    }
+    Ok(old)
 }
 
 /// Sends SIGTERM to `pid` with kill(1) (this crate forbids `unsafe`); true when kill succeeded.
@@ -358,7 +416,10 @@ fn load_host_plan(path: &str) -> Result<RunPlan, String> {
     Ok(plan)
 }
 
-/// Runs the preflight on the bed and applies its facts to the plan; any failure means the run does not start.
+/// Runs the preflight on the bed and applies its facts to the plan; any failure means the run does not start. The
+/// guard device must be instance store on this bed by the mapping-filled models (SEAM-19 INV-DEP-60), checked here
+/// before anything starts and again by the guard itself; otherwise the refusal names the bed's instance-store
+/// namespaces, the `--guard-device` value to pass.
 fn host_preflight(plan: &mut RunPlan, t: &mut dyn Transport) -> Result<ObservedHostFacts, String> {
     let dev = plan.guard.guard_device.clone().unwrap_or_default();
     let (_, ns) = nvme_namespace(&dev)
@@ -373,9 +434,32 @@ fn host_preflight(plan: &mut RunPlan, t: &mut dyn Transport) -> Result<ObservedH
             String::from_utf8_lossy(&o.stderr).trim()
         ));
     }
-    let facts = parse_host_preflight(&String::from_utf8_lossy(&o.stdout))?;
-    apply_observed_host_facts(plan, &facts).map_err(|e| e.join("; "))?;
-    Ok(facts)
+    let pf = parse_host_preflight(&String::from_utf8_lossy(&o.stdout))?;
+    let models = &plan.guard.instance_store_models;
+    let class = classify_nvme_model(pf.guard_model.as_deref(), models);
+    if class != DeviceClass::InstanceStore {
+        let stores: Vec<String> = pf
+            .namespaces
+            .iter()
+            .filter(|(_, m)| classify_nvme_model(Some(m), models) == DeviceClass::InstanceStore)
+            .map(|(n, _)| format!("/dev/{n}"))
+            .collect();
+        let hint = match stores.as_slice() {
+            [] => "the bed shows no instance-store namespace by the mapping".to_owned(),
+            [one] => format!("its instance store is {one}: pass --guard-device {one}"),
+            many => format!(
+                "its instance-store namespaces are {}: pass one as --guard-device",
+                many.join(", ")
+            ),
+        };
+        return Err(format!(
+            "guard_device {dev} is {} on this bed (model {:?}); {hint}",
+            class.name(),
+            pf.guard_model.as_deref().unwrap_or("unreadable")
+        ));
+    }
+    apply_observed_host_facts(plan, &pf.facts).map_err(|e| e.join("; "))?;
+    Ok(pf.facts)
 }
 
 /// The EC2 generic-host mapping file in this repository.
@@ -660,7 +744,7 @@ fn main() -> ExitCode {
         }
     };
     let mut t = SshTransport { cfg };
-    run_and_report(&plan, &mut t, &args)
+    run_and_report(&plan, &mut t, &args, Vec::new())
 }
 
 /// `run-host`: one generic-host plan on an EC2 bed (D35 phase 1). The plan and the alias are checked before any
@@ -673,7 +757,7 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
         arg(args, "--host-alias"),
     ) else {
         eprintln!(
-            "usage: nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]"
+            "usage: nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--guard-device /dev/nvme<N>n<M>] [--out <dir>] [--publish]"
         );
         return ExitCode::from(2);
     };
@@ -691,6 +775,26 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let flag = arg(args, "--guard-device");
+    if args.iter().any(|a| a == "--guard-device")
+        && flag.as_deref().is_none_or(|v| v.starts_with("--"))
+    {
+        eprintln!(
+            "nv-stx-scenarios: --guard-device needs a /dev/nvme<N>n<M> value; nothing was run"
+        );
+        return ExitCode::from(2);
+    }
+    let window = match window_guard_device(&mut plan, &plan_path, flag.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("nv-stx-scenarios: {e}; nothing was run");
+            return ExitCode::from(2);
+        }
+    };
+    eprintln!(
+        "run-host: {}",
+        String::from_utf8_lossy(&window.bytes).trim()
+    );
     match host_preflight(&mut plan, &mut t) {
         Ok(f) => eprintln!(
             "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
@@ -701,11 +805,47 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    run_and_report(&plan, &mut t, args)
+    run_and_report(&plan, &mut t, args, vec![window])
 }
 
-/// Executes a validated plan, prints its record and honours `--out` and `--publish`.
-fn run_and_report(plan: &RunPlan, t: &mut dyn Transport, args: &[String]) -> ExitCode {
+/// Applies `--guard-device` (when given) and re-validates the plan, before any connection. Returns the
+/// `window-values.json.raw` blob that records the plan path, the plan's `guard_device` and the device this run uses,
+/// so a record whose bytes differ from the committed plan says where.
+fn window_guard_device(
+    plan: &mut RunPlan,
+    plan_path: &str,
+    flag: Option<&str>,
+) -> Result<Blob, String> {
+    let planned = plan.guard.guard_device.clone();
+    if let Some(dev) = flag {
+        set_guard_device(plan, dev)?;
+    }
+    // The models were filled from the mapping after `validate_plan`; every other rule is re-checked here, as `execute`
+    // does.
+    let mut checked = plan.clone();
+    checked.guard.instance_store_models.clear();
+    validate_plan(&checked, Target::GenericHost)
+        .map_err(|e| format!("plan {plan_path} with --guard-device: {}", e.join("; ")))?;
+    let v = serde_json::json!({
+        "plan": plan_path,
+        "plan_guard_device": planned,
+        "guard_device": plan.guard.guard_device,
+        "source": if flag.is_some() { "--guard-device" } else { "plan" },
+    });
+    Ok(Blob {
+        name: "window-values.json.raw".into(),
+        bytes: serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?,
+    })
+}
+
+/// Executes a validated plan, prints its record and honours `--out` and `--publish`; `extra` blobs are written and
+/// published beside the run's own files.
+fn run_and_report(
+    plan: &RunPlan,
+    t: &mut dyn Transport,
+    args: &[String],
+    extra: Vec<Blob>,
+) -> ExitCode {
     let x = execute(plan, t, &SystemClock, &|p| std::fs::read(p));
     let rec = assemble(plan, &x);
     let record_json = match serde_json::to_string_pretty(&rec) {
@@ -716,7 +856,8 @@ fn run_and_report(plan: &RunPlan, t: &mut dyn Transport, args: &[String]) -> Exi
         }
     };
     println!("{record_json}");
-    let blobs = run_blobs(plan, &x);
+    let mut blobs = run_blobs(plan, &x);
+    blobs.extend(extra);
     if let Some(out) = arg(args, "--out") {
         let dir = PathBuf::from(out).join(&plan.run_id);
         match write_out(&dir, &record_json, &blobs) {
@@ -826,7 +967,8 @@ mod tests {
 
     #[test]
     fn host_preflight_parses_both_spellings_and_fails_closed() {
-        let p = |s: &str| parse_host_preflight(s);
+        // the facts half; the model half is `host_preflight_reads_the_guard_model_and_lists_namespaces`
+        let p = |s: &str| parse_host_preflight(&format!("model_absent=1\n{s}")).map(|x| x.facts);
         let ok = p("write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=amazon\n").unwrap();
         assert_eq!(
             ok,
@@ -889,6 +1031,154 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }
+    }
+
+    const IS_RAW: &str = "Amazon EC2 NVMe Instance Storage        ";
+    const EBS_RAW: &str = "Amazon Elastic Block Store              ";
+
+    #[test]
+    fn host_preflight_reads_the_guard_model_and_lists_namespaces() {
+        let out = format!(
+            "write_cache=write through\nmodel={IS_RAW}\nns=nvme0n1 {EBS_RAW}\nns=nvme1n1 {IS_RAW}\nvirt=amazon\n"
+        );
+        let pf = parse_host_preflight(&out).unwrap();
+        assert_eq!(
+            pf.guard_model.as_deref(),
+            Some("Amazon EC2 NVMe Instance Storage")
+        );
+        assert_eq!(
+            pf.namespaces,
+            vec![
+                (
+                    "nvme0n1".to_owned(),
+                    "Amazon Elastic Block Store".to_owned()
+                ),
+                (
+                    "nvme1n1".to_owned(),
+                    "Amazon EC2 NVMe Instance Storage".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            parse_host_preflight("write_cache_absent=1\nmodel_absent=1\n")
+                .unwrap()
+                .guard_model,
+            None
+        );
+        // DENY: no model answer, both answers, a repeated model, a namespace that is not nvme<N>n<M>
+        for bad in [
+            "write_cache_absent=1\n".to_owned(),
+            "write_cache_absent=1\nmodel=A\nmodel_absent=1\n".to_owned(),
+            "write_cache_absent=1\nmodel=A\nmodel=B\n".to_owned(),
+            format!("write_cache_absent=1\nmodel=A\nns=sda {EBS_RAW}\n"),
+            format!("write_cache_absent=1\nmodel=A\nns=../x {EBS_RAW}\n"),
+        ] {
+            assert!(parse_host_preflight(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `--guard-device` replaces the guard device and the workload's exact tokens only, before any connection, and
+    /// records where the run differs from the committed plan.
+    #[test]
+    fn guard_device_window_value_replaces_exact_tokens_and_is_recorded() {
+        let path = runs_dir().join("d35-md-tikv-pd-fit-generic-arm64-1.plan.json");
+        let path = path.to_str().unwrap();
+        let mut g = read_plan(path).unwrap();
+        interim_provenance(&mut g);
+        assert_eq!(g.guard.guard_device.as_deref(), Some("/dev/nvme1n1"));
+        g.guard.workload.push("/dev/nvme1n1p1".into());
+        g.guard.workload.push("x/dev/nvme1n1".into());
+        let before = g.guard.workload.clone();
+        // PRESERVE: the arm64 bed's instance store; the plan stays valid, and the blob records both values
+        let mut ok = g.clone();
+        let blob = window_guard_device(&mut ok, path, Some("/dev/nvme0n1")).unwrap();
+        assert_eq!(ok.guard.guard_device.as_deref(), Some("/dev/nvme0n1"));
+        for (b, a) in before.iter().zip(&ok.guard.workload) {
+            if b == "/dev/nvme1n1" {
+                assert_eq!(a, "/dev/nvme0n1");
+            } else {
+                assert_eq!(a, b, "only exact tokens change");
+            }
+        }
+        assert!(ok.guard.workload.iter().any(|a| a == "/dev/nvme0n1"));
+        assert_eq!(blob.name, "window-values.json.raw");
+        let v: serde_json::Value = serde_json::from_slice(&blob.bytes).unwrap();
+        assert_eq!(v["plan_guard_device"], "/dev/nvme1n1");
+        assert_eq!(v["guard_device"], "/dev/nvme0n1");
+        assert_eq!(v["source"], "--guard-device");
+        // without the flag: the plan's value, recorded as such
+        let mut same = g.clone();
+        let blob = window_guard_device(&mut same, path, None).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&blob.bytes).unwrap();
+        assert_eq!(
+            (v["guard_device"].as_str(), v["source"].as_str()),
+            (Some("/dev/nvme1n1"), Some("plan"))
+        );
+        assert_eq!(same.guard.workload, before);
+        // DENY: a partition, another directory, shell text; nothing changes
+        for bad in ["/dev/nvme0n1p1", "/dev/sda", "/dev/nvme0n1;id", "nvme0n1"] {
+            let mut b = g.clone();
+            assert!(
+                window_guard_device(&mut b, path, Some(bad)).is_err(),
+                "{bad}"
+            );
+            assert_eq!(b.guard.guard_device.as_deref(), Some("/dev/nvme1n1"));
+        }
+    }
+
+    /// A scripted bed whose guard namespace has `model` and whose namespaces are `listing`.
+    fn model_bed(model: &str, listing: &str) -> Bed {
+        let out = format!(
+            "write_cache=write through\nmodel={model}\n{listing}product_name=i8g.2xlarge\nvirt=amazon\n"
+        );
+        Bed {
+            out: Box::leak(out.into_boxed_str()),
+            status: Some(0),
+            calls: 0,
+        }
+    }
+
+    /// The preflight refuses a guard device that is not instance store on this bed (by the mapping-filled models),
+    /// before anything starts, and names the device to pass; the instance-store device passes.
+    #[test]
+    fn host_preflight_refuses_a_guard_device_that_is_not_instance_store() {
+        let path = runs_dir().join("d35-md-tikv-pd-fit-generic-arm64-1.plan.json");
+        let mut g = read_plan(path.to_str().unwrap()).unwrap();
+        interim_provenance(&mut g);
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        let arm64 = format!("ns=nvme0n1 {IS_RAW}\nns=nvme1n1 {EBS_RAW}\n");
+        // DENY: the arm64 plan's nvme1n1 is the EBS root there; the refusal names nvme0n1 and fills nothing
+        let mut bad = g.clone();
+        let e = host_preflight(&mut bad, &mut model_bed(EBS_RAW, &arm64)).unwrap_err();
+        assert!(e.contains("is ebs on this bed"), "{e}");
+        assert!(e.contains("pass --guard-device /dev/nvme0n1"), "{e}");
+        assert_eq!(bad.target.as_ref().unwrap().write_cache, None);
+        // DENY: an unknown or unreadable model; and the instance-store model with an empty mapping
+        let e = host_preflight(&mut g.clone(), &mut model_bed("Other NVMe", &arm64)).unwrap_err();
+        assert!(e.contains("is unknown on this bed"), "{e}");
+        let mut unread = model_bed("", &arm64);
+        unread.out = Box::leak(
+            unread
+                .out
+                .replace("model=\n", "model_absent=1\n")
+                .into_boxed_str(),
+        );
+        assert!(
+            host_preflight(&mut g.clone(), &mut unread)
+                .unwrap_err()
+                .contains("unreadable")
+        );
+        let mut empty = g.clone();
+        apply_instance_store_models(&mut empty, Vec::new());
+        let e = host_preflight(&mut empty, &mut model_bed(IS_RAW, &arm64)).unwrap_err();
+        assert!(e.contains("no instance-store namespace"), "{e}");
+        // PRESERVE: the instance-store model passes and fills write_cache
+        let mut ok = g.clone();
+        host_preflight(&mut ok, &mut model_bed(IS_RAW, &arm64)).unwrap();
+        assert_eq!(
+            ok.target.as_ref().unwrap().write_cache.as_deref(),
+            Some("disabled")
+        );
     }
 
     /// The preflight script itself, run here with bash: a guard namespace that does not exist is reported absent, so
@@ -993,9 +1283,11 @@ mod tests {
             let mut g = plan.clone();
             interim_provenance(&mut g);
             assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()), "{path}");
+            // as `load_host_plan` fills them from the mapping (phase 0a's string)
+            apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
             let it = g.target.as_ref().unwrap().instance_type.clone().unwrap();
             let out: &'static str = Box::leak(
-                format!("write_cache=write back\nproduct_name={it}\nvirt=amazon\n")
+                format!("write_cache=write back\nmodel={IS_RAW}\nproduct_name={it}\nvirt=amazon\n")
                     .into_boxed_str(),
             );
             // PRESERVE: the matching bed fills write_cache and the plan stays valid
@@ -1011,19 +1303,26 @@ mod tests {
                 ok.target.as_ref().unwrap().write_cache.as_deref(),
                 Some("enabled")
             );
-            assert_eq!(validate_plan(&ok, Target::GenericHost), Ok(()), "{path}");
+            // every rule but the fill-only models field, as `execute` checks it
+            let mut checked = ok.clone();
+            checked.guard.instance_store_models.clear();
+            assert_eq!(
+                validate_plan(&checked, Target::GenericHost),
+                Ok(()),
+                "{path}"
+            );
             // DENY: another instance type, a metal verdict, a failed preflight, an absent device
             for (out, status) in [
                 (
-                    "write_cache=write back\nproduct_name=i4i.metal\nvirt=amazon\n",
+                    "write_cache=write back\nmodel=Amazon EC2 NVMe Instance Storage\nproduct_name=i4i.metal\nvirt=amazon\n",
                     Some(0),
                 ),
                 (
-                    "write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=none\n",
+                    "write_cache=write back\nmodel=Amazon EC2 NVMe Instance Storage\nproduct_name=i8g.2xlarge\nvirt=none\n",
                     Some(0),
                 ),
                 (
-                    "write_cache=write back\nproduct_name=i8g.2xlarge\nvirt=amazon\n",
+                    "write_cache=write back\nmodel=Amazon EC2 NVMe Instance Storage\nproduct_name=i8g.2xlarge\nvirt=amazon\n",
                     Some(1),
                 ),
                 ("device_absent=1\n", Some(0)),
