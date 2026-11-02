@@ -534,6 +534,27 @@ struct TlsOpts {
     tikv_status_on: bool,
 }
 
+/// The verdict of one listener under the SEAM-13 0.10 rule (CT-ID-24): an expected service port gets the full meta
+/// rule; the TiKV status port, when the rule removed it, fails by being there; any other listener must be
+/// loopback-only and serve nothing.
+fn rule_verdict(
+    port: u16,
+    expected: &[u16],
+    status_port: u16,
+    loopback_only: bool,
+    results: &[(probe::Case, probe::Outcome)],
+) -> probe::Verdict {
+    if expected.contains(&port) {
+        probe::listener_verdict(results)
+    } else if port == status_port {
+        probe::Verdict::Fail(
+            "the TiKV status listener is present; the rule requires it absent".into(),
+        )
+    } else {
+        probe::serves_nothing_verdict(loopback_only, results)
+    }
+}
+
 fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
     let mut o = TlsOpts::default();
     let mut i = 4;
@@ -649,16 +670,13 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> R
         // SEAM-13 OD-ID-16: (CT-ID-24) the TiKV/PD service ports get the full meta rule; with the rule, a status
         // listener is a failure by being there; any other listener (PD's proxy.go loopback ports) must be
         // loopback-only and serve nothing
-        let port = l.bind.port();
-        let v = if expected.contains(&port) {
-            probe::listener_verdict(&results)
-        } else if port == c.tikv_status_port {
-            probe::Verdict::Fail(
-                "the TiKV status listener is present; the rule requires it absent".into(),
-            )
-        } else {
-            probe::serves_nothing_verdict(l.loopback_only(), &results)
-        };
+        let v = rule_verdict(
+            l.bind.port(),
+            &expected,
+            c.tikv_status_port,
+            l.loopback_only(),
+            &results,
+        );
         let mut cases = serde_json::Map::new();
         for (k, o) in &results {
             cases.insert(k.name().into(), o.to_json());
@@ -908,6 +926,70 @@ mod tests {
             Ok(())
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SEAM-13 0.10 (CT-ID-24) per listener, from synthetic outcomes:
+    /// - DENY: under the rule, a status listener on 20180 fails even though its matrix would pass;
+    /// - PRESERVE: in the `--tikv-status on` variant (20180 expected) the same matrix passes;
+    /// - a service port uses the meta rule, and a proxy port the serve-nothing rule.
+    #[test]
+    fn rule_verdict_requires_the_status_port_absent() {
+        use probe::{Case, Outcome, Verdict};
+        let acc = || Outcome::Accepted {
+            alpn: None,
+            version: String::new(),
+            suite: String::new(),
+            group: None,
+            peer_sha256: None,
+            bytes: 1,
+            head: None,
+        };
+        let refused = || Outcome::Refused {
+            stage: "handshake",
+            alert: None,
+            detail: String::new(),
+        };
+        let meta_ok: Vec<_> = Case::ALL
+            .iter()
+            .map(|c| {
+                (
+                    *c,
+                    if *c == Case::ValidMeta {
+                        acc()
+                    } else {
+                        refused()
+                    },
+                )
+            })
+            .collect();
+        let all_refused: Vec<_> = Case::ALL.iter().map(|c| (*c, refused())).collect();
+        let rule = [2379, 2380, 20160];
+        let variant = [2379, 2380, 20160, 20180];
+        assert!(matches!(
+            rule_verdict(20180, &rule, 20180, true, &meta_ok),
+            Verdict::Fail(r) if r.contains("status listener is present")
+        ));
+        assert_eq!(
+            rule_verdict(20180, &variant, 20180, true, &meta_ok),
+            Verdict::Pass
+        );
+        assert_eq!(
+            rule_verdict(2379, &rule, 20180, true, &meta_ok),
+            Verdict::Pass
+        );
+        // a service port that serves nothing has no positive control: NO DATA, never the proxy pass
+        assert!(matches!(
+            rule_verdict(2380, &rule, 20180, true, &all_refused),
+            Verdict::NoData(_)
+        ));
+        assert_eq!(
+            rule_verdict(41000, &rule, 20180, true, &all_refused),
+            Verdict::Pass
+        );
+        assert!(matches!(
+            rule_verdict(41000, &rule, 20180, true, &meta_ok),
+            Verdict::Fail(_)
+        ));
     }
 
     /// The qualification flags parse; anything else after the three positionals is refused (no silent typo).
