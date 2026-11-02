@@ -152,7 +152,8 @@ fn handmade(out: &Path, label: &str, arm: &str, pre: Value, post: Value, extra: 
     let mut state = json!({
         "schema": "nv-stx.t1.profile-state.v1", "label": label, "arm": arm, "role": "storage",
         "ifaces": ["ens5"], "devices": [], "marker": d.display().to_string(), "host": {"ncpu": 16},
-        "root": "/", "sampler": {"pid": 0}, "perf": {"status": "off"}, "stage_lines": null,
+        // an offline label: no live sampler, so no pid (a recorded pid is always a positive integer, load_state)
+        "root": "/", "sampler": {}, "perf": {"status": "off"}, "stage_lines": null,
         "start_cost_s": 0.0, "stop_cost_s": 0.0
     });
     for (k, v) in extra.as_object().unwrap() {
@@ -895,4 +896,247 @@ fn t1p_perf_window_runs_the_pinned_perf_argv_and_stops_it_with_sigint() {
     );
     assert!(!alive_with(&data), "perf outlived stop");
     assert!(!sudo.exists(), "the kit called sudo");
+}
+
+/// The pid recorded for a label's sampler.
+fn sampler_pid(out: &Path, label: &str) -> u32 {
+    let s: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join(label).join("state.json")).unwrap())
+            .unwrap();
+    u32::try_from(s["sampler"]["pid"].as_u64().unwrap()).unwrap()
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+}
+
+#[test]
+fn t1p_the_last_window_before_stop_gets_a_kit_cpu() {
+    // nv-stx2's review of #405, MED 2: a window that ends just before `stop` (the last scored window of every
+    // configuration) must be bracketed; before the fix it was NO DATA (rc 3)
+    let dir = scratch("lastwin");
+    let out = dir.join("out");
+    let o = out.to_str().unwrap();
+    ok(&kit(
+        &[
+            "start", "--out", o, "--label", "lw", "--arm", "nv-stx", "--role", "client", "--iface",
+            "lo",
+        ],
+        None,
+    ));
+    std::thread::sleep(Duration::from_millis(3300));
+    let end = now_unix();
+    std::thread::sleep(Duration::from_millis(200));
+    ok(&kit(&["stop", "--out", o, "--label", "lw"], None));
+    let r = kit(
+        &[
+            "kit-cpu",
+            "--out",
+            o,
+            "--label",
+            "lw",
+            "--from",
+            &(end - 2.0).to_string(),
+            "--to",
+            &end.to_string(),
+        ],
+        None,
+    );
+    ok(&r);
+    // LOW 6: an unterminated line the sampler was still writing is ignored, never NO DATA
+    let samples = out.join("lw/samples.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&samples)
+        .unwrap();
+    f.write_all(b"{\"k\": 99, \"t_unix\": 1").unwrap();
+    drop(f);
+    ok(&kit(
+        &[
+            "kit-cpu",
+            "--out",
+            o,
+            "--label",
+            "lw",
+            "--from",
+            &(end - 2.0).to_string(),
+            "--to",
+            &end.to_string(),
+        ],
+        None,
+    ));
+}
+
+#[test]
+fn t1p_stop_never_signals_a_process_that_only_mentions_a_longer_label() {
+    // MED 3: `<out>/r` is a prefix of `<out>/r-prof`. A bystander whose argv holds `<out>/r-prof/pull-target`, named
+    // by a forged `r` state, must not be signalled; the match is on whole argv elements
+    let dir = scratch("prefix");
+    let out = dir.join("out");
+    let o = out.to_str().unwrap();
+    std::fs::create_dir_all(out.join("r-prof")).unwrap();
+    let mut bystander = Command::new(python3())
+        .args(["-I", "-c", "import time; time.sleep(60)"])
+        .arg(out.join("r-prof/pull-target"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        alive(bystander.id()),
+        "harness: the bystander did not start"
+    );
+    ok(&kit(
+        &[
+            "start", "--out", o, "--label", "r", "--arm", "nv-stx", "--role", "client", "--iface",
+            "lo",
+        ],
+        None,
+    ));
+    let real = sampler_pid(&out, "r");
+    let sp = out.join("r/state.json");
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+    s["sampler"]["pid"] = json!(bystander.id());
+    std::fs::write(&sp, s.to_string()).unwrap();
+    ok(&kit(&["stop", "--out", o, "--label", "r"], None));
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "stop signalled a process that only mentions <out>/r-prof"
+    );
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    // PRESERVE: the label's own sampler is still recognised by its exact marker
+    assert!(alive(real));
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+    s["sampler"]["pid"] = json!(real);
+    std::fs::write(&sp, s.to_string()).unwrap();
+    ok(&kit(&["cleanup", "--out", o], None));
+    assert!(!alive(real), "cleanup missed the label's own sampler");
+}
+
+#[test]
+fn t1p_a_malformed_state_is_no_data_and_cleanup_still_tears_down_the_rest() {
+    // MED 4: a truncated state.json was a traceback with exit 1, and cleanup skipped every later label
+    let dir = scratch("badstate");
+    let out = dir.join("out");
+    let o = out.to_str().unwrap();
+    ok(&kit(
+        &[
+            "start", "--out", o, "--label", "zz-good", "--arm", "nv-stx", "--role", "client",
+            "--iface", "lo",
+        ],
+        None,
+    ));
+    let good = sampler_pid(&out, "zz-good");
+    std::fs::create_dir_all(out.join("aa-bad")).unwrap();
+    std::fs::write(
+        out.join("aa-bad/state.json"),
+        "{\"label\": \"aa-bad\", \"sam",
+    )
+    .unwrap();
+    let r = kit(&["stop", "--out", o, "--label", "aa-bad"], None);
+    assert_eq!(code(&r), 3);
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("Traceback"));
+    let r = kit(&["report", "--out", o, "--label", "aa-bad"], None);
+    assert_eq!(code(&r), 3);
+    // the bad label sorts first; cleanup must still stop the good one, and report the bad one with exit 3
+    let r = kit(&["cleanup", "--out", o], None);
+    assert_eq!(code(&r), 3);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("aa-bad"));
+    assert!(!alive(good), "cleanup skipped the labels after a bad one");
+}
+
+/// One whole-disk /proc/diskstats line: reads, sectors read, ms reading, writes, sectors written, ms writing,
+/// in flight, io ms, weighted ms (the 11 fields the kit reads, then the 4 discard fields).
+fn diskstats(wr: u64, wsec: u64, wms: u64, io_ms: u64, wq_ms: u64) -> String {
+    format!("   259       0 nvme1n1 0 0 0 0 {wr} 0 {wsec} {wms} 0 {io_ms} {wq_ms} 0 0 0 0\n")
+}
+
+fn disk_label(out: &Path, label: &str, post_disk: &str) {
+    let mut pre = snap(0, None);
+    pre["diskstats"] = json!(diskstats(0, 0, 0, 0, 0));
+    let mut post = snap(10_000_000_000, None);
+    post["diskstats"] = json!(post_disk);
+    handmade(
+        out,
+        label,
+        "nv-stx",
+        pre,
+        post,
+        json!({"devices": ["nvme1n1"]}),
+    );
+}
+
+#[test]
+fn t1p_disks_rank_on_throughput_against_the_stage_a_ceiling_not_on_util() {
+    // MED 5: NVMe %util is not a saturation measure; a disk ranks when the devices' MB/s nears the stage-A ceiling
+    let dir = scratch("disk");
+    let out = dir.join("profile");
+    let o = out.to_str().unwrap();
+    // the bed session's stage A: 1.0 GB/s write, 2.0 GB/s read (t1_analyse's session.json fields)
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(
+        dir.join("session.json"),
+        r#"{"stage_a": {"write_gb_per_s": 1.0, "read_gb_per_s": 2.0}}"#,
+    )
+    .unwrap();
+    // 950 MB/s for 10 s = 9.5e9 bytes = 18,554,688 sectors (950.000 MB/s), at modest util
+    disk_label(
+        &out,
+        "fast",
+        &diskstats(9_000, 18_554_688, 20_000, 6_000, 30_000),
+    );
+    ok(&kit(&["report", "--out", o, "--label", "fast"], None));
+    let p = profile(&out, "fast");
+    assert_eq!(p["disk"]["ceiling_mb_per_s"]["write"], 1000.0);
+    let s: Vec<String> = serde_json::from_value(p["suspects"].clone()).unwrap();
+    assert!(
+        s.iter()
+            .any(|x| x.starts_with("disks: write 950 MB/s is 95 % of the stage-A write ceiling")),
+        "{s:?}"
+    );
+    // DENY: 99 % util at 10 MB/s is busy but not saturated, so it is only a secondary note
+    disk_label(
+        &out,
+        "busy",
+        &diskstats(100, 195_313, 900_000, 9_900, 90_000),
+    );
+    ok(&kit(&["report", "--out", o, "--label", "busy"], None));
+    let s: Vec<String> = serde_json::from_value(profile(&out, "busy")["suspects"].clone()).unwrap();
+    assert!(!s.iter().any(|x| x.starts_with("disks:")), "{s:?}");
+    assert!(
+        s.iter()
+            .any(|x| x.starts_with("(secondary) nvme1n1: util 99.0 %")),
+        "{s:?}"
+    );
+    // the override wins over session.json: at a 10 MB/s ceiling the 10 MB/s disk ranks
+    ok(&kit(
+        &[
+            "report",
+            "--out",
+            o,
+            "--label",
+            "busy",
+            "--disk-ceiling-mbps",
+            "10",
+        ],
+        None,
+    ));
+    let p = profile(&out, "busy");
+    assert_eq!(
+        p["disk"]["ceiling_mb_per_s"]["source"],
+        "--disk-ceiling-mbps"
+    );
+    let s: Vec<String> = serde_json::from_value(p["suspects"].clone()).unwrap();
+    assert!(s.iter().any(|x| x.starts_with("disks: write")), "{s:?}");
+    // without a ceiling, disks are not ranked on throughput, and the profile says so
+    std::fs::remove_file(dir.join("session.json")).unwrap();
+    ok(&kit(&["report", "--out", o, "--label", "fast"], None));
+    let p = profile(&out, "fast");
+    assert!(p["disk"]["ceiling_mb_per_s"].is_null());
+    assert!(
+        p["disk"]["ceiling_note"]
+            .as_str()
+            .unwrap()
+            .contains("not ranked")
+    );
 }
