@@ -82,7 +82,7 @@ fn ordered_i64(v: i64) -> u64 {
     u64::from_be_bytes(v.to_be_bytes()) ^ 0x8000_0000_0000_0000
 }
 
-fn esc_into(out: &mut Vec<u8>, bytes: &[u8], terminate: bool) {
+pub(crate) fn esc_into(out: &mut Vec<u8>, bytes: &[u8], terminate: bool) {
     // SEAM-03 INV-MD-09: object keys stored byte for byte, never normalised; escaping keeps exact S3 byte order
     for b in bytes {
         out.push(*b);

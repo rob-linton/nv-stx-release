@@ -28,5 +28,9 @@ nv-stx-types  = { workspace = true }
 zeroize       = { workspace = true }
 
 # Test-only: tests/ct_md_registry.rs reads schemas/records/md/key-layout.v1.toml (tool-class crate, dev only).
+# Test-only: tests/md_publication_keys.rs hashes the §3.8 stripe input with SHA-256. The library takes the digest from
+# the caller (CP-019) and has no crypto dependency (INV-MD-59); aws-lc-rs is the workspace crypto provider (SEAM-01
+# INV-WS-10), as in nv-stx-format's dev-dependencies.
 [dev-dependencies]
-toml = { workspace = true }
+aws-lc-rs = { workspace = true }
+toml      = { workspace = true }
