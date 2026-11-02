@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.40
+# x-nv-stx-seam-version: 0.41
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -91,6 +91,13 @@ crates = [
   # envelopes and trust policy, and the pure-Rust zstd decoder ruzstd 0.9.1 (no dependency with default features
   # off). Their own dependencies (itoa, memchr, zmij) stay [tool] like the derive chain.
   "serde_json", "ruzstd",
+  # SEAM-01 0.41 (WP-D0-04 task 2; XO ruling, 3 November 2026): `toml` 1.1.8, the parser of SEAM-19's `node.toml`
+  # and its configuration layers in nv-stx-config (L1: it parses bytes the runtime has read; no I/O). Product crates
+  # name it with `default-features = false, features = ["std", "parse", "serde"]` (no `display` writer). Pure Rust, no
+  # build script, no `unsafe` in its parse path, no `links`. Was [tool] (xtask, nv-stx-build, nv-stx-plugin, testkit,
+  # scenarios and nv-stx-metadata's tests keep using it); its chain (toml_parser, toml_datetime, serde_spanned, winnow,
+  # toml_writer) stays [tool], since check-deps classifies direct dependencies only.
+  "toml",
   # WP-M0-14 task 1: QUIC / WebTransport stack of CP-020's `quic` feature (SEAM-18 OD-TEL-06, XO option (B); note
   # PLANS/implementation/notes/WP-M0-14-quic-stack-selection.md). rustls on aws-lc-rs; no ring or openssl on any Linux
   # target. quinn core and UDP:
@@ -150,7 +157,9 @@ crates = []
 crates = [
   "anyhow", "object", "regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr",
   "itoa", "zmij", "sha2", "block-buffer", "hybrid-array",
-  "const-oid", "cpufeatures", "toml", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
+  # `toml` itself moved to [library] in SEAM-01 0.41 (see there); its chain stays [tool] because no product crate
+  # names it directly (check-deps classifies direct dependencies only), like the serde derive chain below
+  "const-oid", "cpufeatures", "toml_datetime", "toml_parser", "toml_writer", "serde_spanned", "winnow",
   "indexmap", "hashbrown", "equivalent",
   # the serde derive chain, used by tools (serde itself is [library] since nv-stx-types uses it, SEAM-02 §3.18)
   "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",

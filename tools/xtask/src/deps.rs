@@ -1588,6 +1588,36 @@ mod tests {
         );
     }
 
+    /// CT-WS-28 (SEAM-01 0.41 §3.14, XO ruling of 3 November 2026): `toml` is `[library]`, so a product crate (the
+    /// `node.toml` parser in nv-stx-config) may name it, while its chain stays `[tool]` and `toml` is not confined.
+    #[test]
+    fn ct_ws_28_toml_is_a_library_and_its_chain_stays_tool() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        let in_class = |crates: &[String], k: &str| crates.iter().any(|c| c == k);
+        assert!(
+            in_class(&policy.library.crates, "toml"),
+            "toml is [library]"
+        );
+        assert!(
+            !in_class(&policy.tool.crates, "toml"),
+            "toml is no longer [tool]"
+        );
+        for k in [
+            "toml_parser",
+            "toml_datetime",
+            "serde_spanned",
+            "winnow",
+            "toml_writer",
+        ] {
+            assert!(in_class(&policy.tool.crates, k), "{k} stays [tool]");
+            assert!(!in_class(&policy.library.crates, k), "{k} is not [library]");
+        }
+        assert!(
+            !policy.confined().contains_key("toml"),
+            "toml is not confined"
+        );
+    }
+
     /// CT-WS-58 (SEAM-01 0.29 INV-WS-57, nv-stx ruling of 3 November 2026): the argon2 and rcgen chains are
     /// `[library]` but confined. A normal dependency only in the named product crate; a dev-dependency also in the
     /// existing test users. The committed policy carries the five entries, and the real tree passes check-deps.
