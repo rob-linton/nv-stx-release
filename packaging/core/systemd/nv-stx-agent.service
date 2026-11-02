@@ -1,0 +1,64 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-agent.service (SEAM-19 §3.5, 0.21).
+# The §3.5 sketch, with each trailing comment moved to its own line: systemd reads a "#" only at the start of a line,
+# so a trailing comment would become part of the value (an ExecStartPre argument, an exit status).
+# Installed disabled: the package is dormant until `sudo nv-stxctl core enable` (§3.16). Directive set qualified per
+# OS in M0 (OD-DEP-23).
+[Unit]
+Description=nv-stx built-in management host and node agent
+Documentation=file:/usr/lib/nv-stx/core/share/supervision-profile.json
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=nvstx-agent
+Group=nvstx-agent
+Slice=nvstx-core.slice
+# idempotent: sysusers/tmpfiles, directory modes
+ExecStartPre=+/usr/lib/nv-stx/core/bin/nv-stx-helper prepare
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-agent --config /etc/nv-stx/node.toml
+Restart=on-failure
+RestartSec=2s
+# usage, platform unsupported, config invalid: explicit failure, no loop
+RestartPreventExitStatus=64 69 78
+# one ping per 30 s (OD-DEP-21)
+WatchdogSec=60s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+RuntimeDirectory=nv-stx/agent
+# admin.sock is 0600 itself; supervision-state.json is world-readable
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=no
+StateDirectory=nv-stx/agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# "-" prefix: /var/lib/nv-stx/dev exists only in development mode; without it the unit would fail to start in production
+ReadWritePaths=/var/lib/nv-stx/packages /var/lib/nv-stx/services -/var/lib/nv-stx/dev /var/cache/nv-stx /run/nv-stx/helper/queue /run/nv-stx/updater/queue
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LimitNOFILE=4096
+TasksMax=64
+CPUWeight=20
+MemoryHigh=112M
+# active-profile cap; idle targets in §3.23
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

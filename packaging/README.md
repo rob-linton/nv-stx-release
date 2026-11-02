@@ -5,8 +5,36 @@ Top-level home for systemd units and slices, `sysusers.d`/`tmpfiles.d` fragments
 
 The directory itself embodies SEAM-19 OD-DEP-19's recommended default ("add" a top-level `packaging/`), which
 SEAM-01 §3.1 confirms for the workspace; the OD stays open until the M0 freeze confirms it (operator decision,
-31 October 2026 (D20)). Its content is SEAM-19's and arrives with the DEV-0 agent and packaging work. Packaging
-consumes only what `cargo xtask dist` hands over by digest (compiled executables, debug files, SBOMs and
-`build-record.v1.json`), never a checkout, a `.crate`, an `.rlib` or a build command (SEAM-01 §3.6).
+31 October 2026 (D20)). Its content is SEAM-19's. Packaging consumes only what `cargo xtask dist` hands over by digest
+(compiled executables, SBOMs and `build-record.v1.json`), never a checkout, a `.crate`, an `.rlib`, a debug file or a
+build command (SEAM-01 §3.6; SEAM-19 §3.16).
 
-Created by WP-M0-02.
+## core/: the core-only package (SEAM-19 §3.16, 0.21; WP-D0-02 slice A)
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `systemd/nv-stx-agent.service` | `/usr/lib/systemd/system/` | §3.5 core unit |
+| `systemd/nv-stx-{helper,updater}.{path,service}` | `/usr/lib/systemd/system/` | §3.6 path-activated oneshots |
+| `systemd/nvstx*.slice` | `/usr/lib/systemd/system/` | §3.5 slice tree |
+| `sysusers.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/sysusers.d/` | §3.4: `nvstx-agent` and the groups the agent joins; applied by `nv-stx-helper prepare` at first enable, never at boot (INV-DEP-01) |
+| `tmpfiles.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/tmpfiles.d/` | §3.9 core directories; applied by `prepare` at first enable, never at boot (INV-DEP-01) |
+| `system-preset/90-nv-stx.preset` | `/usr/lib/systemd/system-preset/` | §3.9: `disable nv-stx-*` only, so preset policy never enables a unit (INV-DEP-01) |
+| `share/supervision-profile.json` | `/usr/lib/nv-stx/core/share/` | §3.22 |
+| `share/node.toml.example` | `/usr/lib/nv-stx/core/share/` | §3.10 |
+
+The unit files are the §3.5/§3.6 sketches with each trailing comment on its own line, because systemd reads `#` only at
+the start of a line. The units are installed disabled: the package is dormant until `sudo nv-stxctl core enable`.
+
+Build the package from the three dist outputs of one revision, target and deployment profile:
+
+```sh
+cargo xtask package-core --agent target/dist/<triple>/nv-stx-agent --helper target/dist/<triple>/nv-stx-helper \
+  --ctl target/dist/<triple>/nv-stxctl --out target/package-core/<triple> --source-date-epoch <commit time>
+```
+
+It refuses records that disagree or do not bind their bytes, and a budget row over its §3.16 limit, before writing
+anything. It writes `nv-stx-core_<version>_<arm64|amd64>.deb` (the `nv_stx_build::deb` dialect: three uncompressed `ar`
+members, a `control.tar` holding only `control`, root-owned sorted ustar) and `package-core.json`. It builds no core
+`.nvx` until SEAM-19 OD-DEP-34 is decided, and it never signs.
+
+Created by WP-M0-02; `core/` added by WP-D0-02.

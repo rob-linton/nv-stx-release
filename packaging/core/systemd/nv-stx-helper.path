@@ -1,0 +1,12 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-helper.path (SEAM-19 §3.6, 0.21).
+# Enabled together with the agent; absent while dormant. The only `.path` units nv-stx ships are in the core
+# (CT-DEP-48).
+[Unit]
+Description=nv-stx privileged helper request queue
+
+[Path]
+DirectoryNotEmpty=/run/nv-stx/helper/queue
+Unit=nv-stx-helper.service
+
+[Install]
+WantedBy=nv-stx-agent.service

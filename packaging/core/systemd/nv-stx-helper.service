@@ -1,0 +1,14 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-helper.service (SEAM-19 §3.6, 0.21).
+# A path-activated root oneshot that drains typed HelperRequests the agent journaled first (OD-DEP-04).
+[Unit]
+Description=nv-stx privileged helper (typed requests from the agent)
+
+[Service]
+Type=oneshot
+Slice=nvstx-core.slice
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper drain-queue --queue /run/nv-stx/helper/queue
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN CAP_KILL
+NoNewPrivileges=yes
+# the helper never uses the network
+PrivateNetwork=yes
+TimeoutStartSec=300s

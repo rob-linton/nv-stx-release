@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.37";
+pub const SEAM_VERSION: &str = "0.38";
 
 pub mod benchmark;
 pub mod ci;
@@ -21,6 +21,7 @@ pub mod evidence;
 mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
+pub mod package_core;
 pub mod schemas;
 pub mod seams;
 pub mod secrets;
@@ -52,6 +53,8 @@ const USAGE: &str = "usage: cargo xtask <command>
        [--features F] [--no-default-features] [-j N]
                                     per-artifact build, ELF checks, debug split, SBOM, inventory, build record (§3.16)
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
+  package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
+                                    core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
   ci [--base REF] [-j N]            every gate";
 
 /// Repository root (two levels above this crate's directory).
@@ -164,6 +167,32 @@ pub fn run(args: &[String]) -> Result<bool> {
                     no_default_features: has("--no-default-features"),
                     allow_cargo_offline: has("--allow-cargo-offline"),
                     jobs: flag(args, "-j"),
+                },
+            )
+        }
+        Some("package-core") => {
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(agent), Some(helper), Some(ctl), Some(out)) =
+                (dir("--agent"), dir("--helper"), dir("--ctl"), dir("--out"))
+            else {
+                bail!("package-core needs --agent, --helper, --ctl and --out\n{USAGE}")
+            };
+            // SOURCE_DATE_EPOCH: the flag, else the environment; never the clock (a reproducible package)
+            let Some(epoch) = flag(args, "--source-date-epoch")
+                .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok())
+            else {
+                bail!("package-core needs --source-date-epoch N (or SOURCE_DATE_EPOCH)")
+            };
+            let source_date_epoch = epoch.parse().map_err(|_| {
+                anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
+            })?;
+            package_core::run(
+                &root,
+                &package_core::Opts {
+                    dists: [agent, helper, ctl],
+                    out,
+                    version: flag(args, "--version"),
+                    source_date_epoch,
                 },
             )
         }

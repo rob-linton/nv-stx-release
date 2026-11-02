@@ -1,0 +1,930 @@
+//! `cargo xtask package-core`: the core-only `.deb` from three `cargo xtask dist` outputs (SEAM-19 §3.16, 0.21;
+//! WP-D0-02 slice A; CT-DEP-41 build half).
+//!
+//! Inputs are the dist output directories of `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl` (each holds the binary,
+//! `build-record.v1.json` and `sbom.cdx.json`) and the `packaging/core/` tree. The three build records must describe
+//! one clean release build of one revision, for one target triple and one deployment profile, as `card` artifacts with
+//! `NEEDED` inside the base-OS allowlist, and each must bind its own binary and SBOM by SHA-256. The package lays the
+//! files out as §3.9 says, sums the installed bytes per §3.16 budget row, refuses a row or a total over budget before
+//! writing anything, and writes `nv-stx-core_<version>_<arch>.deb` (through `nv_stx_build::deb`, the §3.16 dialect)
+//! plus `package-core.json` (digests, sizes and the budget table). Debug files never enter the package.
+//!
+//! No core `.nvx` is built here: SEAM-19 OD-DEP-34 decides how it wraps the `.deb` (WP-D0-02 slice B), and signing
+//! is never done on a builder (SEAM-19 §3.15).
+
+use crate::util::{Findings, sha256_hex};
+use anyhow::{Context, Result, bail};
+use nv_stx_build::deb::{self, Control, DebSpec, EXEC_MODE, Entry, FILE_MODE};
+use nv_stx_build::elf::NEEDED_ALLOW;
+use nv_stx_build::record::{ArtifactKind, BuildRecord, build_record_errors};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+const MIB: u64 = 1 << 20;
+
+/// Where the core's binaries are installed (SEAM-19 §3.9).
+pub const BIN_DIR: &str = "/usr/lib/nv-stx/core/bin";
+/// Where the core's shared files are installed (SEAM-19 §3.9).
+pub const SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
+
+/// Directories that a systemd boot unit scans by itself (sysusers, tmpfiles, generators, sysctl, modules-load,
+/// binfmt, udev) or that hold local configuration (`/etc`). The core package installs nothing there: a dormant package
+/// must not act at boot (SEAM-19 INV-DEP-01), so its `sysusers.d` and `tmpfiles.d` fragments live under
+/// [`SHARE_DIR`] and `nv-stx-helper prepare` applies them at first enable (§3.16; #437 review B2).
+pub const BOOT_SCANNED: &[&str] = &[
+    "/etc/",
+    "/usr/lib/sysusers.d/",
+    "/usr/lib/tmpfiles.d/",
+    "/usr/lib/systemd/system-generators/",
+    "/usr/lib/systemd/user-generators/",
+    "/usr/lib/sysctl.d/",
+    "/usr/lib/modules-load.d/",
+    "/usr/lib/binfmt.d/",
+    "/usr/lib/udev/",
+    "/lib/",
+];
+
+/// The core's systemd preset (SEAM-19 INV-DEP-01): every nv-stx unit is `disable`d, so a preset policy or first-boot
+/// `systemctl preset-all` can never enable one (#437 review N2).
+pub const PRESET_PATH: &str = "/usr/lib/systemd/system-preset/90-nv-stx.preset";
+
+/// The three core binaries: (binary, Cargo package).
+pub const CORE_BINARIES: [(&str, &str); 3] = [
+    ("nv-stx-agent", "nv-stx-agent"),
+    ("nv-stx-helper", "nv-stx-agent"),
+    ("nv-stxctl", "nv-stxctl"),
+];
+
+/// The §3.16 budget rows, in bytes: (row, limit). `share` is units, slices, `sysusers.d`, `tmpfiles.d`, SBOMs, build
+/// records, the supervision profile and the example config; `needed` is shared libraries outside the base-OS
+/// allowlist, which this command refuses outright, so it is always 0.
+pub const BUDGETS: [(&str, u64); 6] = [
+    ("nv-stx-agent", 36 * MIB),
+    ("nv-stxctl", 14 * MIB),
+    ("nv-stx-helper", 8 * MIB),
+    ("share", 2 * MIB),
+    ("needed", 4 * MIB),
+    ("total", 64 * MIB),
+];
+
+/// Command options.
+#[derive(Clone, Debug)]
+pub struct Opts {
+    /// Dist output directories, in [`CORE_BINARIES`] order.
+    pub dists: [PathBuf; 3],
+    /// Output directory (created if absent).
+    pub out: PathBuf,
+    /// Package version; defaults to the agent's crate version.
+    pub version: Option<String>,
+    /// `SOURCE_DATE_EPOCH`: the mtime of every entry.
+    pub source_date_epoch: u64,
+}
+
+/// One dist output, read into memory.
+#[derive(Clone, Debug)]
+pub struct DistOutput {
+    pub record: BuildRecord,
+    pub binary: Vec<u8>,
+    pub sbom: Vec<u8>,
+    pub record_bytes: Vec<u8>,
+}
+
+/// Reads `dir/<bin>`, `dir/build-record.v1.json` and `dir/sbom.cdx.json`. Nothing else in the directory (the
+/// `.build-id` debug tree, the unsafe inventory) is read.
+pub fn read_dist(dir: &Path, bin: &str) -> Result<DistOutput> {
+    let rd = |n: &str| {
+        std::fs::read(dir.join(n)).with_context(|| format!("reading {}", dir.join(n).display()))
+    };
+    let record_bytes = rd("build-record.v1.json")?;
+    let record: BuildRecord = serde_json::from_slice(&record_bytes)
+        .with_context(|| format!("parsing {}/build-record.v1.json", dir.display()))?;
+    Ok(DistOutput {
+        record,
+        binary: rd(bin)?,
+        sbom: rd("sbom.cdx.json")?,
+        record_bytes,
+    })
+}
+
+/// Every reason the three dist outputs cannot become one core package (empty when they can).
+pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
+    let mut f = Findings::default();
+    for ((bin, pkg), o) in CORE_BINARIES.iter().zip(d) {
+        let r = &o.record;
+        for e in build_record_errors(r) {
+            f.err(format!("{bin}: build record: {e}"));
+        }
+        if r.artifact != *bin || r.package != *pkg {
+            f.err(format!(
+                "{bin}: the record describes {}/{}, expected {pkg}/{bin}",
+                r.package, r.artifact
+            ));
+        }
+        if r.kind() != ArtifactKind::Bin {
+            f.err(format!(
+                "{bin}: an example record is test tooling and is never packaged (SEAM-01 INV-WS-50)"
+            ));
+        }
+        if r.profile != "release" || r.source.dirty {
+            f.err(format!(
+                "{bin}: the core package takes clean release builds only (profile {}, dirty {})",
+                r.profile, r.source.dirty
+            ));
+        }
+        if r.artifact_class != "card" {
+            f.err(format!(
+                "{bin}: artifact_class {} is not card",
+                r.artifact_class
+            ));
+        }
+        // SEAM-19 INV-DEP-51: the record binds exactly these bytes
+        if r.binary.sha256 != sha256_hex(&o.binary) {
+            f.err(format!(
+                "{bin}: binary.sha256 does not match the binary in the dist directory"
+            ));
+        }
+        if r.sbom.sha256 != sha256_hex(&o.sbom) {
+            f.err(format!("{bin}: sbom.sha256 does not match sbom.cdx.json"));
+        }
+        // SEAM-01 INV-WS-09: NEEDED inside the base-OS allowlist, so the §3.16 "needed" row is 0
+        for n in &r.binary.needed {
+            if !NEEDED_ALLOW.contains(&n.as_str()) {
+                f.err(format!(
+                    "{bin}: NEEDED {n} is outside the base-OS allowlist; the core package carries no shared library"
+                ));
+            }
+        }
+        if deb::debian_arch(&r.target).is_none() {
+            f.err(format!(
+                "{bin}: target {} has no Debian architecture",
+                r.target
+            ));
+        }
+    }
+    let a = &d[0].record;
+    for (o, (bin, _)) in d.iter().zip(CORE_BINARIES).skip(1) {
+        let r = &o.record;
+        if r.source.revision != a.source.revision {
+            f.err(format!(
+                "{bin}: source revision {} differs from the agent's {}",
+                r.source.revision, a.source.revision
+            ));
+        }
+        if r.target != a.target {
+            f.err(format!(
+                "{bin}: target {} differs from the agent's {}",
+                r.target, a.target
+            ));
+        }
+        if r.deployment_profile != a.deployment_profile {
+            f.err(format!(
+                "{bin}: deployment profile {:?} differs from the agent's {:?}",
+                r.deployment_profile, a.deployment_profile
+            ));
+        }
+    }
+    f
+}
+
+fn is_unit(name: &str) -> bool {
+    [".service", ".path", ".slice"]
+        .iter()
+        .any(|s| name.ends_with(s))
+}
+
+/// The package entries: the binaries, their records and SBOMs, and `packaging/core/` laid out per SEAM-19 §3.9.
+/// A unit file other than `.service`, `.path` or `.slice` (a timer, for one) is refused (SEAM-19 INV-DEP-49).
+pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
+    let mut e = Vec::new();
+    for ((bin, _), o) in CORE_BINARIES.iter().zip(d) {
+        e.push(Entry::File {
+            path: format!("{BIN_DIR}/{bin}"),
+            mode: EXEC_MODE,
+            bytes: o.binary.clone(),
+        });
+        e.push(Entry::File {
+            path: format!("{SHARE_DIR}/build-records/{bin}.v1.json"),
+            mode: FILE_MODE,
+            bytes: o.record_bytes.clone(),
+        });
+        e.push(Entry::File {
+            path: format!("{SHARE_DIR}/sbom/{bin}.cdx.json"),
+            mode: FILE_MODE,
+            bytes: o.sbom.clone(),
+        });
+    }
+    e.push(Entry::Symlink {
+        path: "/usr/bin/nv-stxctl".into(),
+        target: format!("{BIN_DIR}/nv-stxctl"),
+    });
+    // a symlink under packaging/ would pull bytes from outside the reviewed tree (#437 review N5)
+    let read = |rel: &str| -> Result<Vec<u8>> {
+        let p = packaging.join(rel);
+        let m =
+            std::fs::symlink_metadata(&p).with_context(|| format!("reading {}", p.display()))?;
+        if !m.file_type().is_file() {
+            bail!(
+                "{} is not a regular file; packaging/ holds no symlink or special file",
+                p.display()
+            );
+        }
+        std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+    };
+    let preset = read("system-preset/90-nv-stx.preset")?;
+    // SEAM-19 INV-DEP-01: the preset only ever disables
+    if String::from_utf8_lossy(&preset)
+        .lines()
+        .map(str::trim)
+        .any(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("disable "))
+    {
+        bail!("{PRESET_PATH}: every line must be `disable <pattern>` (SEAM-19 INV-DEP-01)");
+    }
+    for (src, dst) in [
+        (
+            "share/supervision-profile.json",
+            format!("{SHARE_DIR}/supervision-profile.json"),
+        ),
+        (
+            "share/node.toml.example",
+            format!("{SHARE_DIR}/node.toml.example"),
+        ),
+        // SEAM-19 INV-DEP-01: applied by `nv-stx-helper prepare` at first enable, never scanned at boot (§3.16)
+        (
+            "sysusers.d/nv-stx.conf",
+            format!("{SHARE_DIR}/sysusers.d/nv-stx.conf"),
+        ),
+        (
+            "tmpfiles.d/nv-stx.conf",
+            format!("{SHARE_DIR}/tmpfiles.d/nv-stx.conf"),
+        ),
+    ] {
+        e.push(Entry::File {
+            path: dst,
+            mode: FILE_MODE,
+            bytes: read(src)?,
+        });
+    }
+    let units = packaging.join("systemd");
+    let mut names: Vec<String> = std::fs::read_dir(&units)
+        .with_context(|| format!("reading {}", units.display()))?
+        .map(|x| x.map(|x| x.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    names.sort();
+    if names.is_empty() {
+        bail!("{} holds no unit", units.display());
+    }
+    for n in names {
+        if !is_unit(&n) {
+            bail!(
+                "{}/{n}: the core package ships only .service, .path and .slice units (SEAM-19 §3.5, INV-DEP-49)",
+                units.display()
+            );
+        }
+        e.push(Entry::File {
+            path: format!("/usr/lib/systemd/system/{n}"),
+            mode: FILE_MODE,
+            bytes: read(&format!("systemd/{n}"))?,
+        });
+    }
+    e.push(Entry::File {
+        path: PRESET_PATH.to_owned(),
+        mode: FILE_MODE,
+        bytes: preset,
+    });
+    // SEAM-19 INV-DEP-01: nothing lands where a boot unit would act on it before first enable
+    if let Some(p) = e.iter().find_map(|x| {
+        let p = match x {
+            Entry::File { path, .. } | Entry::Symlink { path, .. } => path,
+        };
+        BOOT_SCANNED
+            .iter()
+            .any(|d| p.starts_with(d))
+            .then(|| p.clone())
+    }) {
+        bail!(
+            "{p} is in a boot-scanned directory; the core package is inert until first enable (SEAM-19 INV-DEP-01)"
+        );
+    }
+    Ok(e)
+}
+
+/// SEAM-19 §3.16 (#437 review B1): the packaging tree and the mtime must be the records' revision. `head` is
+/// `git rev-parse HEAD`, `porcelain` is `git status --porcelain -- packaging/core` (`None` when git failed, which counts
+/// as dirty), and `commit_ts` is `git log -1 --format=%ct <rev>` (`None` when git failed).
+pub fn check_tree_binding(
+    rev: &str,
+    head: Option<&str>,
+    porcelain: Option<&str>,
+    commit_ts: Option<u64>,
+    epoch: u64,
+) -> Findings {
+    let mut f = Findings::default();
+    match head.map(str::trim) {
+        Some(h) if h == rev => {}
+        Some(h) => f.err(format!(
+            "HEAD {h} is not the records' source revision {rev}: packaging/core would come from another tree"
+        )),
+        None => f.err("`git rev-parse HEAD` failed, so the packaging tree cannot be bound to the revision"),
+    }
+    match porcelain {
+        Some(s) if s.trim().is_empty() => {}
+        Some(s) => f.err(format!(
+            "packaging/core differs from {rev}: {}",
+            s.lines().next().unwrap_or_default()
+        )),
+        None => f.err("`git status` failed for packaging/core, so it counts as dirty"),
+    }
+    match commit_ts {
+        Some(t) if t == epoch => {}
+        Some(t) => f.err(format!(
+            "--source-date-epoch {epoch} is not the commit time {t} of {rev}"
+        )),
+        None => f.err(format!("`git log` could not read the commit time of {rev}")),
+    }
+    f
+}
+
+/// Runs the three git queries of [`check_tree_binding`] in `root`. A failed git command is `None` (refused).
+fn tree_binding(root: &Path, rev: &str, epoch: u64) -> Findings {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let head = git(&["rev-parse", "HEAD"]);
+    let porcelain = git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        "packaging/core",
+    ]);
+    let ts = git(&["log", "-1", "--format=%ct", rev]).and_then(|s| s.trim().parse().ok());
+    check_tree_binding(rev, head.as_deref(), porcelain.as_deref(), ts, epoch)
+}
+
+/// Installed bytes per §3.16 budget row, in [`BUDGETS`] order: (row, bytes, limit).
+pub fn budget_rows(
+    entries: &[Entry],
+    limits: &[(&'static str, u64); 6],
+) -> Vec<(&'static str, u64, u64)> {
+    let size = |pred: &dyn Fn(&str) -> bool| -> u64 {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::File { path, bytes, .. } if pred(path) => bytes.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    };
+    let bin = |b: &'static str| move |p: &str| p == format!("{BIN_DIR}/{b}");
+    let agent = size(&bin("nv-stx-agent"));
+    let ctl = size(&bin("nv-stxctl"));
+    let helper = size(&bin("nv-stx-helper"));
+    let total = deb::installed_bytes(entries);
+    let share = total - agent - ctl - helper;
+    let bytes = [agent, ctl, helper, share, 0, total];
+    limits
+        .iter()
+        .zip(bytes)
+        .map(|((row, limit), b)| (*row, b, *limit))
+        .collect()
+}
+
+/// The rows over their limit.
+pub fn over_budget(rows: &[(&'static str, u64, u64)]) -> Vec<String> {
+    rows.iter()
+        .filter(|(_, b, l)| b > l)
+        .map(|(r, b, l)| format!("{r}: {b} bytes over its budget of {l} (SEAM-19 §3.16)"))
+        .collect()
+}
+
+/// The control fields of the core package.
+pub fn control(version: &str, architecture: &str) -> Control {
+    Control {
+        package: "nv-stx-core".into(),
+        version: version.into(),
+        architecture: architecture.into(),
+        maintainer: "nv-stx core team <nv-stx-core@invalid>".into(),
+        section: "admin".into(),
+        priority: "optional".into(),
+        description: "nv-stx core-only package: management host, node agent, helper and CLI".into(),
+    }
+}
+
+/// Entry point.
+pub fn run(root: &Path, o: &Opts) -> Result<bool> {
+    let d = [
+        read_dist(&o.dists[0], CORE_BINARIES[0].0)?,
+        read_dist(&o.dists[1], CORE_BINARIES[1].0)?,
+        read_dist(&o.dists[2], CORE_BINARIES[2].0)?,
+    ];
+    let mut f = check_dists(&d);
+    if f.ok() {
+        // the units and fragments are the same revision as the binaries, and the mtime is its time (SEAM-19 §3.16)
+        f.extend(tree_binding(
+            root,
+            &d[0].record.source.revision,
+            o.source_date_epoch,
+        ));
+    }
+    if !f.ok() {
+        return Ok(f.report("package-core"));
+    }
+    let entries = layout(&root.join("packaging/core"), &d)?;
+    let rows = budget_rows(&entries, &BUDGETS);
+    let over = over_budget(&rows);
+    for (r, b, l) in &rows {
+        println!("package-core: {r:<14} {b:>10} bytes (budget {l})");
+    }
+    if !over.is_empty() {
+        for m in &over {
+            eprintln!("package-core: {m}");
+        }
+        return Ok(false);
+    }
+    let a = &d[0].record;
+    let arch = deb::debian_arch(&a.target).context("target triple")?;
+    let version = o.version.clone().unwrap_or_else(|| a.version.clone());
+    let spec = DebSpec {
+        control: control(&version, arch),
+        entries,
+        mtime: o.source_date_epoch,
+    };
+    let bytes = deb::build(&spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let name = deb::file_name(&spec.control);
+    std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
+    let files: Vec<_> = spec
+        .entries
+        .iter()
+        .map(|e| match e {
+            Entry::File { path, mode, bytes } => {
+                json!({"path": path, "mode": format!("{mode:o}"), "size_bytes": bytes.len(), "sha256": sha256_hex(bytes)})
+            }
+            Entry::Symlink { path, target } => json!({"path": path, "symlink": target}),
+        })
+        .collect();
+    let report = json!({
+        "schema": "nv-stx.xtask.package-core.v1",
+        "deb": {"file": name, "sha256": sha256_hex(&bytes), "size_bytes": bytes.len()},
+        "package": "nv-stx-core", "version": version, "architecture": arch, "target": a.target,
+        "deployment_profile": a.deployment_profile.clone().unwrap_or_else(|| "bluefield".into()),
+        "source_revision": a.source.revision, "source_date_epoch": o.source_date_epoch,
+        "installed_bytes": rows.iter().map(|(r, b, l)| json!({"row": r, "bytes": b, "budget": l})).collect::<Vec<_>>(),
+        "files": files,
+    });
+    // write the package then the report, each by atomic rename, so a report's presence implies the package
+    let write = |n: &str, b: &[u8]| -> Result<()> {
+        let tmp = o.out.join(format!("{n}.tmp"));
+        std::fs::write(&tmp, b).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, o.out.join(n))
+            .with_context(|| format!("renaming {}", tmp.display()))?;
+        Ok(())
+    };
+    write(&name, &bytes)?;
+    write(
+        "package-core.json",
+        serde_json::to_string_pretty(&report)?.as_bytes(),
+    )?;
+    println!(
+        "package-core: wrote {} ({} bytes, sha256 {})",
+        o.out.join(&name).display(),
+        bytes.len(),
+        sha256_hex(&bytes)
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packaging() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core")
+    }
+
+    /// A clean release record for `bin`, bound to `binary` and `sbom`, from the SEAM-01 golden fixture.
+    fn dist(bin: &str, pkg: &str, binary: &[u8]) -> DistOutput {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/workspace/fixtures/build-record.valid.json");
+        let mut record: BuildRecord =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let sbom = format!("{{\"bomFormat\":\"CycloneDX\",\"bin\":\"{bin}\"}}").into_bytes();
+        record.artifact = bin.into();
+        record.package = pkg.into();
+        record.target = "x86_64-unknown-linux-gnu".into();
+        record.deployment_profile = Some("generic-host".into());
+        record.binary.sha256 = sha256_hex(binary);
+        record.binary.elf_machine = "x86-64".into();
+        record.sbom.sha256 = sha256_hex(&sbom);
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        DistOutput {
+            record,
+            binary: binary.to_vec(),
+            sbom,
+            record_bytes,
+        }
+    }
+
+    fn three() -> [DistOutput; 3] {
+        [
+            dist("nv-stx-agent", "nv-stx-agent", b"\x7fELF agent"),
+            dist("nv-stx-helper", "nv-stx-agent", b"\x7fELF helper"),
+            dist("nv-stxctl", "nv-stxctl", b"\x7fELF ctl"),
+        ]
+    }
+
+    #[test]
+    fn ct_dep_41_budget_rows_are_the_section_3_16_numbers() {
+        let mib = |r: &str| BUDGETS.iter().find(|(n, _)| *n == r).unwrap().1 / MIB;
+        assert_eq!(
+            [
+                mib("nv-stx-agent"),
+                mib("nv-stxctl"),
+                mib("nv-stx-helper"),
+                mib("share"),
+                mib("needed"),
+                mib("total")
+            ],
+            [36, 14, 8, 2, 4, 64]
+        );
+    }
+
+    #[test]
+    fn ct_dep_41_a_row_or_total_over_budget_is_refused_and_at_the_limit_is_accepted() {
+        let d = three();
+        let entries = layout(&packaging(), &d).unwrap();
+        let rows = budget_rows(&entries, &BUDGETS);
+        let total = rows[5].1;
+        let share = rows[3].1;
+        assert_eq!(rows[0].1, 10, "agent row is the agent binary");
+        assert_eq!(rows[1].1, 8, "ctl row is the ctl binary");
+        assert_eq!(rows[2].1, 11, "helper row is the helper binary");
+        assert_eq!(rows[4].1, 0, "no extra shared library");
+        assert_eq!(total, 10 + 8 + 11 + share);
+        // PRESERVE: exactly at every limit
+        let at = [
+            ("nv-stx-agent", 10),
+            ("nv-stxctl", 8),
+            ("nv-stx-helper", 11),
+            ("share", share),
+            ("needed", 0),
+            ("total", total),
+        ];
+        assert!(over_budget(&budget_rows(&entries, &at)).is_empty());
+        // DENY: one byte under each limit in turn
+        for i in 0..6 {
+            if at[i].1 == 0 {
+                continue;
+            }
+            let mut tight = at;
+            tight[i].1 -= 1;
+            let over = over_budget(&budget_rows(&entries, &tight));
+            assert_eq!(over.len(), 1, "row {} one byte over: {over:?}", at[i].0);
+            assert!(over[0].starts_with(at[i].0));
+        }
+    }
+
+    #[test]
+    fn three_matching_clean_records_pass() {
+        let f = check_dists(&three());
+        assert!(f.ok(), "{:?}", f.errors);
+    }
+
+    #[test]
+    fn mismatched_or_unclean_dist_outputs_are_refused() {
+        let refuse = |edit: &dyn Fn(&mut [DistOutput; 3]), want: &str| {
+            let mut d = three();
+            edit(&mut d);
+            let f = check_dists(&d);
+            assert!(f.has(want), "want {want:?} in {:?}", f.errors);
+        };
+        refuse(
+            &|d| d[1].record.source.revision = "1".repeat(40),
+            "nv-stx-helper: source revision",
+        );
+        refuse(
+            &|d| d[2].record.source.revision = "1".repeat(40),
+            "nv-stxctl: source revision",
+        );
+        refuse(
+            &|d| d[2].record.target = "aarch64-unknown-linux-gnu".into(),
+            "nv-stxctl: target",
+        );
+        refuse(
+            &|d| d[1].record.deployment_profile = None,
+            "nv-stx-helper: deployment profile",
+        );
+        refuse(
+            &|d| d[0].record.profile = "dev".into(),
+            "nv-stx-agent: the core package takes clean release builds",
+        );
+        refuse(
+            &|d| d[0].record.source.dirty = true,
+            "nv-stx-agent: the core package takes clean release builds",
+        );
+        refuse(
+            &|d| d[2].record.artifact_class = "ws".into(),
+            "nv-stxctl: artifact_class ws",
+        );
+        refuse(&|d| d[0].binary.push(0), "nv-stx-agent: binary.sha256");
+        refuse(&|d| d[1].sbom.push(b' '), "nv-stx-helper: sbom.sha256");
+        refuse(
+            &|d| d[0].record.binary.needed.push("libssl.so.3".into()),
+            "NEEDED libssl.so.3",
+        );
+        refuse(
+            &|d| d[1].record.artifact = "nv-stxctl".into(),
+            "nv-stx-helper: the record describes",
+        );
+        refuse(
+            &|d| d[0].record.artifact_kind = Some(ArtifactKind::Example),
+            "example record",
+        );
+    }
+
+    #[test]
+    fn the_layout_is_section_3_9_with_no_debug_file() {
+        let entries = layout(&packaging(), &three()).unwrap();
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|e| match e {
+                Entry::File { path, .. } | Entry::Symlink { path, .. } => path.as_str(),
+            })
+            .collect();
+        for want in [
+            "/usr/lib/nv-stx/core/bin/nv-stx-agent",
+            "/usr/lib/nv-stx/core/bin/nv-stx-helper",
+            "/usr/lib/nv-stx/core/bin/nv-stxctl",
+            "/usr/bin/nv-stxctl",
+            "/usr/lib/nv-stx/core/share/build-records/nv-stx-agent.v1.json",
+            "/usr/lib/nv-stx/core/share/sbom/nv-stxctl.cdx.json",
+            "/usr/lib/nv-stx/core/share/supervision-profile.json",
+            "/usr/lib/nv-stx/core/share/node.toml.example",
+            "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
+            "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
+            "/usr/lib/systemd/system-preset/90-nv-stx.preset",
+            "/usr/lib/systemd/system/nv-stx-agent.service",
+            "/usr/lib/systemd/system/nv-stx-helper.path",
+            "/usr/lib/systemd/system/nv-stx-updater.service",
+            "/usr/lib/systemd/system/nvstx.slice",
+            "/usr/lib/systemd/system/nvstx-data-workers.slice",
+        ] {
+            assert!(paths.contains(&want), "{want} missing from {paths:?}");
+        }
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.ends_with(".debug") || p.contains(".build-id"))
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("release.json") || p.contains("release.dsse")),
+            "no release manifest in the .deb (SEAM-19 0.21)"
+        );
+        // the §3.9 modes (SEAM-19): the three binaries 0555, every other file 0444
+        for e in &entries {
+            if let Entry::File { path, mode, .. } = e {
+                let want = if path.starts_with(&format!("{BIN_DIR}/")) {
+                    EXEC_MODE
+                } else {
+                    FILE_MODE
+                };
+                assert_eq!(*mode, want, "{path}");
+            }
+        }
+        // the whole layout builds in the §3.16 dialect
+        let spec = DebSpec {
+            control: control("0.1.0", "amd64"),
+            entries,
+            mtime: 1,
+        };
+        assert!(deb::build(&spec).is_ok());
+    }
+
+    #[test]
+    fn the_shipped_units_carry_no_trailing_comment() {
+        // systemd reads `#` only at the start of a line: a trailing comment would become part of the value
+        for e in std::fs::read_dir(packaging().join("systemd")).unwrap() {
+            let p = e.unwrap().path();
+            for l in std::fs::read_to_string(&p).unwrap().lines() {
+                let t = l.trim_start();
+                assert!(
+                    t.starts_with('#') || !t.contains('#'),
+                    "{}: {l}",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_timer_unit_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-package-core-timer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        scratch_tree(&dir);
+        assert!(
+            layout(&dir, &three()).is_ok(),
+            "PRESERVE: a service-only tree lays out"
+        );
+        std::fs::write(dir.join("systemd/nv-stx-gc.timer"), b"[Timer]\n").unwrap();
+        let e = layout(&dir, &three()).unwrap_err().to_string();
+        assert!(e.contains("INV-DEP-49"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A minimal packaging tree: one service, the share files, both fragments and a disable-only preset.
+    fn scratch_tree(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        for sub in [
+            "systemd",
+            "share",
+            "sysusers.d",
+            "tmpfiles.d",
+            "system-preset",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for f in [
+            "share/supervision-profile.json",
+            "share/node.toml.example",
+            "sysusers.d/nv-stx.conf",
+            "tmpfiles.d/nv-stx.conf",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            dir.join("system-preset/90-nv-stx.preset"),
+            b"# comment\ndisable nv-stx-*\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("systemd/nv-stx-agent.service"), b"[Unit]\n").unwrap();
+    }
+
+    /// SEAM-19 INV-DEP-01 (#437 review B2, N2): the real package installs nothing in a boot-scanned directory, the
+    /// fragments sit under the share directory for `prepare`, and the preset only disables. DENY: a preset line that
+    /// enables, and every boot-scanned prefix, are refused.
+    #[test]
+    fn the_package_is_inert_until_first_enable() {
+        let entries = layout(&packaging(), &three()).unwrap();
+        for e in &entries {
+            let p = match e {
+                Entry::File { path, .. } | Entry::Symlink { path, .. } => path,
+            };
+            assert!(
+                !BOOT_SCANNED.iter().any(|d| p.starts_with(d)),
+                "{p} is boot-scanned"
+            );
+        }
+        let preset = entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::File { path, bytes, .. } if path == PRESET_PATH => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("the preset is shipped");
+        assert!(String::from_utf8_lossy(&preset).contains("disable nv-stx-*"));
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-package-core-inert-{}", std::process::id()));
+        scratch_tree(&dir);
+        for bad in [
+            "enable nv-stx-agent.service\n",
+            "disable nv-stx-*\nenable *\n",
+        ] {
+            std::fs::write(dir.join("system-preset/90-nv-stx.preset"), bad).unwrap();
+            let e = layout(&dir, &three()).unwrap_err().to_string();
+            assert!(e.contains("INV-DEP-01"), "{bad}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for p in BOOT_SCANNED {
+            assert!(p.ends_with('/'), "{p} is a directory prefix");
+        }
+    }
+
+    /// #437 review N5: a symlink under packaging/ is refused, not followed. PRESERVE: the regular file lays out.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_packaging_tree_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-package-core-link-{}", std::process::id()));
+        scratch_tree(&dir);
+        assert!(layout(&dir, &three()).is_ok());
+        std::fs::remove_file(dir.join("share/node.toml.example")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("share/node.toml.example")).unwrap();
+        let e = layout(&dir, &three()).unwrap_err().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEAM-19 §3.16 (#437 review B1), the pure check: HEAD, a clean packaging/core and the commit time must all match.
+    #[test]
+    fn the_packaging_tree_and_epoch_are_bound_to_the_revision() {
+        let rev = "33b754ee779e38f1fea01eb2eebd860e772f260a";
+        // PRESERVE
+        assert!(
+            check_tree_binding(
+                rev,
+                Some(&format!("{rev}\n")),
+                Some(""),
+                Some(1_793_631_764),
+                1_793_631_764
+            )
+            .ok()
+        );
+        // DENY: each binding broken alone, and each git failure
+        for (head, porc, ts) in [
+            (
+                Some("0000000000000000000000000000000000000001"),
+                Some(""),
+                Some(1_793_631_764),
+            ),
+            (
+                Some(rev),
+                Some(" M packaging/core/systemd/nv-stx-agent.service\n"),
+                Some(1_793_631_764),
+            ),
+            (
+                Some(rev),
+                Some("?? packaging/core/systemd/extra.service\n"),
+                Some(1_793_631_764),
+            ),
+            (Some(rev), Some(""), Some(1_793_631_765)),
+            (None, Some(""), Some(1_793_631_764)),
+            (Some(rev), None, Some(1_793_631_764)),
+            (Some(rev), Some(""), None),
+        ] {
+            assert!(
+                !check_tree_binding(rev, head, porc, ts, 1_793_631_764).ok(),
+                "{head:?} {porc:?} {ts:?}"
+            );
+        }
+    }
+
+    /// The same, against a real git repository (the I/O half): PRESERVE at the commit; DENY for a dirty
+    /// packaging/core, another HEAD, a wrong epoch, and a directory that is no repository.
+    #[test]
+    fn the_tree_binding_reads_a_real_repository() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-package-core-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packaging/core")).unwrap();
+        std::fs::write(dir.join("packaging/core/a"), b"a").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", "1793631764 +0000")
+                .env("GIT_AUTHOR_DATE", "1793631764 +0000")
+                .output()
+                .expect("HARNESS: git");
+            assert!(
+                out.status.success(),
+                "HARNESS: git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let rev = git(&["rev-parse", "HEAD"]);
+        assert!(tree_binding(&dir, &rev, 1_793_631_764).ok(), "PRESERVE");
+        assert!(!tree_binding(&dir, &rev, 1_793_631_765).ok(), "DENY: epoch");
+        std::fs::write(dir.join("packaging/core/b"), b"b").unwrap();
+        assert!(
+            !tree_binding(&dir, &rev, 1_793_631_764).ok(),
+            "DENY: untracked file"
+        );
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "two"]);
+        assert!(
+            !tree_binding(&dir, &rev, 1_793_631_764).ok(),
+            "DENY: HEAD moved on"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let plain =
+            std::env::temp_dir().join(format!("nvstx-package-core-nogit-{}", std::process::id()));
+        std::fs::create_dir_all(&plain).unwrap();
+        // inside some other checkout `git` may succeed, but HEAD is never this revision
+        assert!(
+            !tree_binding(&plain, &rev, 1_793_631_764).ok(),
+            "DENY: no repository"
+        );
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+}

@@ -1,0 +1,3 @@
+# nv-stx core-only package (SEAM-19 §3.5, 0.21): child of nvstx.slice.
+[Unit]
+Description=nv-stx core (nv-stx-agent, nv-stx-helper, nv-stx-updater)
