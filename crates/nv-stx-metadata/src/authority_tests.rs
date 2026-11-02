@@ -10,8 +10,6 @@
 //! - T4 the trait is usable for the publication sequence: a TEST-ONLY in-memory transaction (never integration
 //!   evidence, INV-MD-46; CP-019 is the implementation, slice S2-min) runs begin, guard, get_for_update, put ×4,
 //!   commit with the marker, then resolve; a concurrent second publisher conflicts (`MD_CONFLICT`).
-//! - T5 (0.11) trace: hand-laid SEAM-18 §3.13 v1 bytes (and non-v1 bytes) are carried verbatim; a trace naming
-//!   another namespace never changes the scope's keys.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -71,21 +69,7 @@ fn principal() -> PrincipalContext {
     }
 }
 
-/// SEAM-18 §3.13 `TraceContext` v1, laid out by hand from the table (the oracle is the seam text, not the telemetry
-/// codec): version 1, flags (bit0 sampled), scope_kind 3 (namespace), reserved 0, trace_id[16], parent_span_id[8],
-/// sample_rate_ppm u32 big-endian.
-fn v1_trace(trace_id: [u8; 16], parent_span: [u8; 8], ppm: u32) -> [u8; 32] {
-    let mut b = [0u8; 32];
-    b[0] = 0x01;
-    b[1] = 0x01;
-    b[2] = 0x03;
-    b[4..20].copy_from_slice(&trace_id);
-    b[20..28].copy_from_slice(&parent_span);
-    b[28..32].copy_from_slice(&ppm.to_be_bytes());
-    b
-}
-
-fn scope_traced(ns: u8, purpose: ScopePurpose, trace: [u8; 32]) -> Result<MetadataScope, MdError> {
+fn scope(ns: u8, purpose: ScopePurpose) -> Result<MetadataScope, MdError> {
     MetadataScope::from_parts(
         ScopeParts {
             tenant: id(1),
@@ -94,14 +78,9 @@ fn scope_traced(ns: u8, purpose: ScopePurpose, trace: [u8; 32]) -> Result<Metada
             policy_generation: PolicyGeneration::new(4).unwrap(),
             namespace_epoch: NamespaceEpoch::new(2).unwrap(),
             deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
-            trace: TraceContextBytes::from_v1_bytes(trace),
         },
         purpose,
     )
-}
-
-fn scope(ns: u8, purpose: ScopePurpose) -> Result<MetadataScope, MdError> {
-    scope_traced(ns, purpose, v1_trace([0x77; 16], [0x88; 8], 1_000_000))
 }
 
 fn code(e: &MdError) -> ErrorCode {
@@ -143,46 +122,6 @@ fn t1_scope_isolation_both_halves() {
     ] {
         assert_eq!(code(&scope(0x2A, p).unwrap_err()), md::MD_SCOPE_VIOLATION);
     }
-}
-
-/// T5 (0.11): the trace is carried verbatim and never scopes anything (§3.7a `TraceContextBytes`; INV-MD-02).
-/// - PRESERVE: hand-laid SEAM-18 §3.13 v1 bytes come back byte for byte. Bytes that are not a valid v1 come back too:
-///   MD does not decode, so it does not refuse.
-/// - DENY: a trace naming namespace B (`scope_kind` 3, `trace_id` = B's ID) on a namespace-A scope still builds A's
-///   keys. Two A scopes that differ only in their trace build identical keys.
-#[test]
-fn t5_trace_is_carried_verbatim_and_never_scopes() {
-    let t = v1_trace(
-        [0x4B; 16],
-        [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80],
-        250_000,
-    );
-    assert_eq!(&t[..4], &[0x01, 0x01, 0x03, 0x00]);
-    assert_eq!(&t[28..], &[0x00, 0x03, 0xD0, 0x90]);
-    let s = scope_traced(0x2A, ScopePurpose::ObjectIo, t).unwrap();
-    assert_eq!(s.trace().as_bytes(), &t);
-    assert_eq!(s.trace(), TraceContextBytes::from_v1_bytes(t));
-    let mut not_v1 = t;
-    not_v1[0] = 0x02;
-    not_v1[3] = 0xFF;
-    let s2 = scope_traced(0x2A, ScopePurpose::ObjectIo, not_v1).unwrap();
-    assert_eq!(s2.trace().as_bytes(), &not_v1);
-
-    let k = ObjectHeadKey {
-        bucket: id(0x30),
-        key: okey(b"photos/a.jpg"),
-    };
-    let claims_b = v1_trace([0x2B; 16], [0x2B; 8], 1);
-    let a_claims_b = scope_traced(0x2A, ScopePurpose::ObjectIo, claims_b).unwrap();
-    let ka = k.encode(&a_claims_b).unwrap();
-    assert_eq!(validate_key(&ka).unwrap().0.namespace, Some([0x2A; 16]));
-    assert_ne!(
-        ka,
-        k.encode(&scope(0x2B, ScopePurpose::ObjectIo).unwrap())
-            .unwrap()
-    );
-    assert_eq!(ka, k.encode(&s).unwrap());
-    assert_eq!(ka, k.encode(&s2).unwrap());
 }
 
 #[test]
