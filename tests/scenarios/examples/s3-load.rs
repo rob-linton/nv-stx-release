@@ -140,6 +140,7 @@ fn main() -> ExitCode {
             "size": c.size, "concurrency": c.concurrency, "credited_bytes": w.tally.credited_bytes,
             "credited_objects": w.tally.credited_objects, "acked_bytes": w.acked_bytes, "refused": w.tally.refused,
             "gb_per_s": w.gb_per_s, "p50_ms": w.p50_ms, "p99_ms": w.p99_ms,
+            "t_start_unix": w.t_start_unix, "t_end_unix": w.t_end_unix,
         }));
     }
     lines.push(serde_json::json!({

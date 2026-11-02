@@ -71,7 +71,8 @@ fn outbox(
         }
         text += &format!(
             "{}\n",
-            json!({"kind": "s3load.summary", "refused": c.refused, "product_failure": c.product_failure})
+            json!({"kind": "s3load.summary", "refused": c.refused, "product_failure": c.product_failure,
+                   "content": "random"})
         );
         std::fs::write(d.join(&file), text).unwrap();
         configs.push(
@@ -88,7 +89,19 @@ fn outbox(
         "drift_probes": [{"tier": 1, "minio_gb_per_s": 5.0, "nvstx_gb_per_s": 5.0}], "configs": configs});
     session_edit(&mut s);
     std::fs::write(d.join("session.json"), s.to_string()).unwrap();
-    let bgt: String = bg.iter().map(|b| format!("{b}\n")).collect();
+    // a clean background row for every window (A3.12 requires one), then the test's own rows, which win per window
+    let mut bgt = String::new();
+    for c in cfgs {
+        let file = format!("{}--{}-64m-c32.jsonl", c.arm, c.mix);
+        for i in 0..c.windows.len() {
+            bgt += &format!(
+                "{}\n",
+                json!({"arm": c.arm, "file": file, "index": i, "steal_pct": 0.0, "other_cpu": 0.0,
+                       "nic_err_delta": 0, "kit_cpu": 0.0})
+            );
+        }
+    }
+    bgt += &bg.iter().map(|b| format!("{b}\n")).collect::<String>();
     std::fs::write(d.join("windows-bg.jsonl"), bgt).unwrap();
     // the warp oracle agrees with the driver: its figure is each config's median window (robust to an outlier)
     let oracle: Vec<Value> = cfgs
@@ -772,7 +785,8 @@ fn write_pass(ob: &Path, name: &str, gbs: f64, refused: Value, product_failure: 
     let text = format!(
         "{}\n{}\n",
         json!({"kind": "s3load.window", "index": 0, "gb_per_s": gbs}),
-        json!({"kind": "s3load.summary", "refused": refused, "product_failure": product_failure})
+        json!({"kind": "s3load.summary", "refused": refused, "product_failure": product_failure,
+               "content": "random"})
     );
     std::fs::write(ob.join("t1-37-x86_64").join(name), text).unwrap();
 }
@@ -876,4 +890,221 @@ fn the_uncached_pass_is_verified_like_any_other() {
     let c = run("unc-clean", json!({}), false, clean);
     assert_eq!(st(&c), "not demonstrated (single pass, no CI)");
     assert!(c.get("comparison").is_none());
+}
+
+/// Found by the local T1 rehearsal (3 November 2026), A3.12 "missing records fail closed". PRESERVE: the complete
+/// outbox scores (10 valid windows, no NoData). DENY, each on its own: no windows-bg.jsonl; one window with no
+/// background row; one window whose background is unavailable; a summary whose content is not random; and a warp
+/// figure with no 64 MiB, concurrency 32 configuration to hold it against.
+#[test]
+fn missing_background_wrong_content_and_no_oracle_reference_fail_closed() {
+    let cfgs = base(flat(4.5, 0.01), flat(4.3, 0.01));
+    let nodata = |a: &Value| -> String {
+        conf(a, "nvstx", "put")["nodata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    // PRESERVE
+    let ob = outbox("fc-ok", &cfgs, |_| {}, &[]);
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "put")["valid_windows"], 10);
+    assert_eq!(nodata(&a), "");
+    done(ob);
+    // DENY: no windows-bg.jsonl at all
+    let ob = outbox("fc-nobg", &cfgs, |_| {}, &[]);
+    std::fs::remove_file(ob.join("t1-37-x86_64/windows-bg.jsonl")).unwrap();
+    let (_, a, _) = analyse(&ob);
+    assert!(nodata(&a).contains("no windows-bg.jsonl"), "{}", nodata(&a));
+    assert_eq!(conf(&a, "nvstx", "put")["verdict"], "NoData");
+    done(ob);
+    // DENY: one window has no background row, and another's background is unavailable; each is excluded
+    for (name, unavailable) in [("fc-gap", false), ("fc-unavail", true)] {
+        let ob = outbox(name, &cfgs, |_| {}, &[]);
+        let p = ob.join("t1-37-x86_64/windows-bg.jsonl");
+        let keep: String = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .filter(|l| !(l.contains("nvstx--put-64m-c32.jsonl") && l.contains("\"index\":4")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let extra = if unavailable {
+            format!(
+                "{}\n",
+                json!({"arm": "nvstx", "file": "nvstx--put-64m-c32.jsonl", "index": 4,
+                       "bg_unavailable": "no sampler bracket"})
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(&p, keep + &extra).unwrap();
+        let (_, a, _) = analyse(&ob);
+        let c = conf(&a, "nvstx", "put");
+        assert_eq!(c["valid_windows"], 9, "{name}");
+        let why = c["excluded"]["4"].as_str().unwrap();
+        assert!(
+            why.contains(if unavailable {
+                "no background measurement"
+            } else {
+                "no background record"
+            }),
+            "{name}: {why}"
+        );
+        assert_eq!(c["verdict"], "NoData", "{name}: 9 windows, fewer than 10");
+        done(ob);
+    }
+    // DENY: a compressible-content file scored as T1
+    let ob = outbox("fc-content", &cfgs, |_| {}, &[]);
+    let f = ob.join("t1-37-x86_64/nvstx--put-64m-c32.jsonl");
+    let t = std::fs::read_to_string(&f).unwrap().replace(
+        "\"content\":\"random\"",
+        "\"content\":\"compressible:4.000\"",
+    );
+    std::fs::write(&f, t).unwrap();
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        nodata(&a).contains("is not T1's random workload"),
+        "{}",
+        nodata(&a)
+    );
+    done(ob);
+    // a MinIO-only session at EC:0 (the rehearsal's shape): EX-D0-16's MinIO condition is NoData for the right reason
+    let minio_only: Vec<Cfg> = base(flat(4.5, 0.01), flat(4.3, 0.01))
+        .into_iter()
+        .filter(|c| c.arm == "minio")
+        .collect();
+    let ob = outbox("fc-minio-only", &minio_only, |_| {}, &[]);
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(
+        a["results"][0]["ex_d0_16_minio_condition"],
+        "NoData: no nv-stx row was compared with MinIO (A2.5, A3.2)"
+    );
+    done(ob);
+    // DENY: warp figures exist, but no configuration is 64 MiB at concurrency 32
+    let ob = outbox(
+        "fc-noref",
+        &cfgs,
+        |s| {
+            for c in s["configs"].as_array_mut().unwrap() {
+                c["size"] = json!(1 << 20);
+            }
+        },
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        nodata(&a).contains("no 64 MiB, concurrency 32 configuration"),
+        "{}",
+        nodata(&a)
+    );
+    done(ob);
+}
+
+/// Found by the local T1 rehearsal (3 November 2026): the uncached GET page row read "not demonstrated" whatever its
+/// assessment. PRESERVE: both arms' passes clean → "not demonstrated". DENY: no nv-stx pass → line NoData and a NoData
+/// vs-MinIO; an nv-stx digest mismatch → line defect (A3.11) and no comparison; a MinIO failure → comparison NoData.
+#[test]
+fn the_uncached_page_row_shows_what_its_assessment_found() {
+    let row = |name: &str, nv: Option<Value>, mn: Value| -> Value {
+        let unc = if nv.is_some() {
+            json!({"nvstx": "unc-nvstx.jsonl", "minio": "unc-minio.jsonl"})
+        } else {
+            json!({"minio": "unc-minio.jsonl"})
+        };
+        let ob = outbox(
+            name,
+            &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+            |s| s["uncached_get"] = unc,
+            &[],
+        );
+        if let Some(r) = nv {
+            write_pass(&ob, "unc-nvstx.jsonl", 3.9, r, false);
+        }
+        write_pass(&ob, "unc-minio.jsonl", 3.8, mn, false);
+        analyse(&ob);
+        let data: Value =
+            serde_json::from_str(&std::fs::read_to_string(ob.join("page/perf-data.json")).unwrap())
+                .unwrap();
+        let r = data["end_to_end"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "t1-37-get-uncached-64m")
+            .unwrap()
+            .clone();
+        done(ob);
+        json!({"line": r["verdicts"]["line"], "vs_minio_forced": r["verdicts"]["vs_minio_forced"],
+               "minio": r["minio"]["x86_64"], "nvstx": r["x86_64"]})
+    };
+    let v = row("unc-row-ok", Some(json!({})), json!({}));
+    assert!(
+        v["vs_minio_forced"]["x86_64"]
+            .as_str()
+            .unwrap()
+            .starts_with("not demonstrated")
+    );
+    assert!(v["line"]["x86_64"].is_null());
+    let v = row("unc-row-nonv", None, json!({}));
+    assert_eq!(v["line"]["x86_64"], "NoData");
+    assert!(
+        v["vs_minio_forced"]["x86_64"]
+            .as_str()
+            .unwrap()
+            .starts_with("NoData")
+    );
+    let v = row(
+        "unc-row-bad",
+        Some(json!({"digest-mismatch": 1})),
+        json!({}),
+    );
+    assert_eq!(v["line"]["x86_64"], "defect");
+    assert!(
+        v["vs_minio_forced"]["x86_64"]
+            .as_str()
+            .unwrap()
+            .starts_with("NoData")
+    );
+    let v = row(
+        "unc-row-mnbad",
+        Some(json!({})),
+        json!({"digest-mismatch": 1}),
+    );
+    assert!(v["line"]["x86_64"].is_null(), "nv-stx's own pass is clean");
+    assert!(
+        v["vs_minio_forced"]["x86_64"]
+            .as_str()
+            .unwrap()
+            .contains("comparison void")
+    );
+    assert_eq!(v["nvstx"], 3.9, "nv-stx's verified figure is shown");
+    assert!(v["minio"].is_null(), "a failed MinIO pass shows no figure");
+    // DENY (A3.9 shape): an "uncached" pass run as timed windows re-reads the set from cache, so it is NoData
+    let ob = outbox(
+        "unc-row-timed",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |s| s["uncached_get"] = json!({"nvstx": "unc-nvstx.jsonl", "minio": "unc-minio.jsonl"}),
+        &[],
+    );
+    write_pass(&ob, "unc-minio.jsonl", 3.8, json!({}), false);
+    let timed = format!(
+        "{}\n{}\n{}\n",
+        json!({"kind": "s3load.window", "index": 0, "gb_per_s": 3.9}),
+        json!({"kind": "s3load.window", "index": 1, "gb_per_s": 9.9}),
+        json!({"kind": "s3load.summary", "refused": {}, "product_failure": false, "content": "random"})
+    );
+    std::fs::write(ob.join("t1-37-x86_64/unc-nvstx.jsonl"), timed).unwrap();
+    let (_, a, _) = analyse(&ob);
+    let asm = &a["results"][0]["uncached_get_assessment"];
+    assert!(
+        asm["integrity"]["nvstx"]
+            .as_str()
+            .unwrap()
+            .contains("2 windows, not one untimed read"),
+        "{asm}"
+    );
+    assert!(asm["status"].as_str().unwrap().starts_with("NoData"));
+    done(ob);
 }
