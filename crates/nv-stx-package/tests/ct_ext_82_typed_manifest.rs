@@ -130,7 +130,8 @@ fn ct_ext_82_invalid_fixtures_are_refused_where_the_schema_refuses_them() {
         parse(other, &m[other]).unwrap_or_else(|e| panic!("{name}: {other}: {e}"));
         n += 1;
     }
-    assert_eq!(n, 19, "harness: the invalid fixtures are present");
+    // 20 since SEAM-16 0.11: native-dependency-missing-soname
+    assert_eq!(n, 20, "harness: the invalid fixtures are present");
 }
 
 #[test]

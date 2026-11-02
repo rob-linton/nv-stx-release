@@ -17,10 +17,10 @@ use crate::dsse::{
     Envelope, PROVENANCE_TYPE, RELEASE_STATEMENT_SCHEMA, RELEASE_STATEMENT_TYPE, ReleaseStatement,
     pae, verify_signature,
 };
-use crate::elf::ElfCapture;
+use crate::elf::{ElfCapture, NeededClass};
 use crate::error::{DepCode, Rejection, VerifyError, reject};
 use crate::extension::HookCatalogue;
-use crate::extension::manifest::{ExtensionManifest, Privileges};
+use crate::extension::manifest::{ExtensionManifest, HostingModeKind, Privileges};
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
     ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES,
@@ -241,6 +241,12 @@ struct FileSeen {
     head: Vec<u8>,
     /// Entrypoints only: step 9's verdict, decided when the file ended (the bounded capture is already dropped).
     elf_check: Option<Result<(), &'static str>>,
+    /// Every file: its first (up to) four decoded bytes, for SEAM-16 V8 rule d (§3.6.1).
+    magic: Vec<u8>,
+    /// Entrypoints only: the first `DT_NEEDED` C++ runtime and the first other name that is neither in the V8 base set
+    /// nor a declared `soname` (V8 rules b and c), decided when the file ended.
+    undeclared_cxx: Option<String>,
+    undeclared_other: Option<String>,
 }
 
 impl FileSeen {
@@ -272,6 +278,7 @@ struct Collect<'a> {
     decoded: Hasher,
     full: Option<Vec<u8>>,
     elf: Option<ElfCapture>,
+    magic: Vec<u8>,
     out: u64,
     limit: u64,
 }
@@ -286,6 +293,11 @@ impl Collect<'_> {
             ));
         }
         self.decoded.update(data);
+        let want = 4usize.saturating_sub(self.magic.len());
+        if want > 0 {
+            self.magic
+                .extend_from_slice(data.get(..want.min(data.len())).unwrap_or(&[]));
+        }
         if let Some(f) = self.full.as_mut() {
             f.extend_from_slice(data);
         }
@@ -341,6 +353,19 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         .and_then(|t| t.get("triple"))
         .and_then(Value::as_str)
         .and_then(TargetTriple::parse);
+    // V8 (SEAM-16 §3.6.1) classes each entrypoint's DT_NEEDED names while it streams, against the declared sonames;
+    // read before step 3, so a malformed entry here only ever narrows what is declared (V8 runs after step 3)
+    let declared: Vec<Vec<u8>> = mv
+        .get("extension")
+        .and_then(|x| x.get("native_dependencies"))
+        .and_then(Value::as_array)
+        .map(|deps| {
+            deps.iter()
+                .filter_map(|d| d.get("soname").and_then(Value::as_str))
+                .map(|s| s.as_bytes().to_vec())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut files: HashMap<String, FileSeen> = HashMap::new();
     let mut stored_total: u64 = 0;
     let mut buf = vec![0u8; CHUNK];
@@ -375,6 +400,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             decoded: Hasher::new(),
             full: keep_full.then(Vec::new),
             elf: ep_paths.contains(&e.path).then(|| ElfCapture::new(triple)),
+            magic: Vec::with_capacity(4),
             out: 0,
             limit: shape.size,
         };
@@ -422,14 +448,25 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         let stored_sha = hashing.hasher.finish();
         tr.finish_data(0, e.size).map_err(tar_err)?;
         let Collect {
-            decoded, full, elf, ..
+            decoded,
+            full,
+            elf,
+            magic,
+            ..
         } = col;
         sink.end_file().map_err(VerifyError::Sink)?;
-        // decide the entrypoint's ELF verdict now and drop its capture: one capture at a time (SEAM-19 §3.23)
-        let (head, elf_check) = match elf.map(ElfCapture::finish) {
-            Some((head, verdict)) => (head, Some(verdict)),
-            None => (Vec::new(), None),
-        };
+        // decide the entrypoint's ELF verdict and V8 classes now and drop its capture: one capture at a time (SEAM-19
+        // §3.23)
+        let (head, elf_check, undeclared_cxx, undeclared_other) =
+            match elf.map(|c| c.finish_classified(|name| v8_class(name, triple, &declared))) {
+                Some(f) => (
+                    f.head,
+                    Some(f.verdict),
+                    f.undeclared_cxx,
+                    f.undeclared_other,
+                ),
+                None => (Vec::new(), None, None, None),
+            };
         files.insert(
             e.path,
             FileSeen {
@@ -438,6 +475,9 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
                 full,
                 head,
                 elf_check,
+                magic,
+                undeclared_cxx,
+                undeclared_other,
             },
         );
     }
@@ -933,6 +973,10 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         m.artifact_kind,
         ArtifactKind::Plugin | ArtifactKind::Provider
     ) {
+        // V8's extension part runs first in step 8 (SEAM-16 §3.6 order; §3.6.1 byte rules, 0.11)
+        if v8_applies(m.artifact_kind, extension.as_ref()) {
+            extension_v8(&m, &seen)?;
+        }
         if let Err(p) = crate::extension::check_class_consistency(
             m.artifact_kind,
             m.execution_class,
@@ -1172,6 +1216,110 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         trust_timestamp_sequence: p.trust.map(|t| t.freshness.sequence),
         platform_match: matched,
     })
+}
+
+/// The libraries a glibc Rust binary needs, for SEAM-16 V8 rule c (§3.6.1): the triple's loader, then `libc`, `libm`,
+/// `libgcc_s` and the four libraries glibc 2.34 merged into `libc` (an older link still names them).
+const V8_BASE: [&[u8]; 7] = [
+    b"libc.so.6",
+    b"libm.so.6",
+    b"libgcc_s.so.1",
+    b"libpthread.so.0",
+    b"libdl.so.2",
+    b"librt.so.1",
+    b"libutil.so.1",
+];
+/// `DT_NEEDED` prefixes of C++ runtimes, V8 rule b.
+const V8_CXX_RUNTIMES: [&[u8]; 3] = [b"libstdc++.so", b"libc++.so", b"libc++abi.so"];
+
+/// V8's class for one `DT_NEEDED` name: `None` when it is in the base set or names a declared `soname` exactly
+/// (OD-EXT-33 (a)), else a C++ runtime (rule b) or another library (rule c). The loader is the triple's own; with no
+/// supported triple no loader is in the base set (step 5 refuses that artifact anyway).
+fn v8_class(
+    name: &[u8],
+    triple: Option<TargetTriple>,
+    declared: &[Vec<u8>],
+) -> Option<NeededClass> {
+    let loader = triple.and_then(|t| t.elf_loader().rsplit(|c| *c == b'/').next());
+    if V8_BASE.contains(&name) || loader == Some(name) || declared.iter().any(|d| d == name) {
+        return None;
+    }
+    if V8_CXX_RUNTIMES.iter().any(|r| name.starts_with(r)) {
+        Some(NeededClass::CxxRuntime)
+    } else {
+        Some(NeededClass::Other)
+    }
+}
+
+/// V8's extension part covers plugins, and providers unless every declared hosting mode is in-process (§3.6.1). A
+/// provider with no `extension` object is covered (V10 refuses it next).
+fn v8_applies(kind: ArtifactKind, extension: Option<&ExtensionManifest>) -> bool {
+    match kind {
+        ArtifactKind::Plugin => true,
+        ArtifactKind::Provider => extension.is_none_or(|x| {
+            x.hosting.modes.iter().any(|h| {
+                !matches!(
+                    h,
+                    HostingModeKind::StaticLinked | HostingModeKind::CAbiModule
+                )
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// SEAM-16 V8, extension part (§3.6.1): (a) every entrypoint bound to a build record, (b) no undeclared C++ runtime,
+/// (c) every other `DT_NEEDED` in the base set or declared, per entrypoint in manifest order; then (d) no ELF or `#!`
+/// file outside `bin/` and `lib/`, in `files[]` order. The first failure decides.
+fn extension_v8<'a>(
+    m: &ArtifactManifest,
+    seen: &impl Fn(&str) -> Option<&'a FileSeen>,
+) -> Result<(), Rejection> {
+    let refuse = |subcode: &str, why: String| {
+        Rejection::new(DepCode::ExtPackageRejected, format!("{subcode}: {why}"))
+    };
+    for e in &m.entrypoints {
+        // SEAM-16 INV-EXT-10: a worker that is not first-party Rust (no build record) is a foreign-language worker
+        if !m.build.records.iter().any(|r| r.entrypoint == e.name) {
+            return Err(refuse(
+                "foreign_language_worker",
+                format!("entrypoint {} is not bound to a build record", e.name),
+            ));
+        }
+        let f = seen(&e.path);
+        if let Some(name) = f.and_then(|f| f.undeclared_cxx.as_deref()) {
+            return Err(refuse(
+                "foreign_language_worker",
+                format!(
+                    "entrypoint {} needs the C++ runtime {name}, which no native dependency declares",
+                    e.name
+                ),
+            ));
+        }
+        // SEAM-16 INV-EXT-10: native dependencies are admitted only when declared
+        if let Some(name) = f.and_then(|f| f.undeclared_other.as_deref()) {
+            return Err(refuse(
+                "undeclared_native_dependency",
+                format!("entrypoint {} needs {name}, which is not declared", e.name),
+            ));
+        }
+    }
+    for file in &m.files {
+        if file.path.starts_with("bin/") || file.path.starts_with("lib/") {
+            continue;
+        }
+        let magic = seen(&file.path).map(|f| f.magic.as_slice()).unwrap_or(&[]);
+        if magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!") {
+            return Err(refuse(
+                "foreign_language_worker",
+                format!(
+                    "{} outside bin/ and lib/ is an executable or script (packaged interpreter)",
+                    file.path
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {

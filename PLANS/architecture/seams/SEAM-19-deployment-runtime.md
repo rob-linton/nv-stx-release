@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.18 (draft for M0 freeze) |
+| Version | 0.19 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1250,7 +1250,7 @@ the independent reference `tools/fixture-ref/nvx.py`:
 | `dependencies` | `[{ name, artifact_kind, artifact_digest }]` | yes (may be empty) | Exact digests only; no ranges, tags or "latest" | [ARCH] exact compatible versions (DIST §4 L119; MVP §15 L1079) |
 | `privileges` | object (class ceiling request; detail SEAM-16) | yes | Requests are not permissions | [ARCH] (MKT §9 L493) |
 | `resources` | `{ memory_bytes, memlock_bytes, cpu_milli, hugepages_2m, disk_bytes, workers? }` | yes | Input to preset fit (§3.8) and SEAM-21 | [ARCH] declared resource requirements (DIST §2 L32) |
-| `config` | `{ descriptor_path, schema_sha256 }` | yes (empty schema allowed) | Configuration descriptor | [ARCH] (PCFG §1 L13) |
+| `config` | `{ descriptor_path, schema_sha256 }` | yes (empty schema allowed) | Configuration descriptor. For `plugin` and `provider` artifacts `descriptor_path` holds a packed `ReleaseDescriptor` (SEAM-17 §3.16.2) and `schema_sha256` is its `schema_digest` as bare lowercase hex, checked by SEAM-16 V9 (`schema_digest_mismatch`, step 8); for other kinds it is the SHA-256 of the schema file (0.19, nv-stx ruling D2; no new check here) | [ARCH] (PCFG §1 L13); encoding [PROPOSED, 0.19] |
 | `build` | `{ source_revision, source_tree_sha256, lockfile_sha256, toolchain_rustc?, records: [{ entrypoint, path }] }` | yes | Projection of the SEAM-01 §3.16 build records with their field meanings: `source_revision` = `source.revision` (git commit; a dirty tree is rejected for release), `source_tree_sha256` = `source.tree_sha256`, `lockfile_sha256` = digest of `Cargo.lock`, `toolchain_rustc` = `toolchain.rustc` (full `rustc -vV` output; required when `records` is non-empty). `records` (0.4, replacing the single `build_record_path`, because one build record covers one binary and the core release has several) has exactly one entry per entrypoint built from first-party Rust, naming the record file listed in `files`; the §3.15 build-record binding checks each one. Entrypoints that are not first-party Rust (`debug-tool`, `third-party-runtime`, `native-dependency`) will carry SEAM-01's sibling upstream-build record (own schema ID, OD-DEP-30 closed in draft) under the same binding; until SEAM-01 defines it they carry no record. For `artifact_kind` `debug-tool` (0.11, interim until that sibling record, OD-DEP-30), `records` is empty, `toolchain_rustc` is absent, and the three strings mean: `source_revision` = an nv-stx commit on `main` holding the build recipe (reachable after a squash merge), `source_tree_sha256` = SHA-256 of the pinned upstream source archive the builder checked, `lockfile_sha256` = SHA-256 of the recipe's bytes at that commit; every other kind keeps the meanings above | [ARCH] (DIST §2 L31; PDE §5 L105); field names and `records` [PROPOSED] (SEAM-01 §3.16); `debug-tool` meanings [PROPOSED] (nv-stx owner ruling, 1 November 2026) |
 | `sbom` | `{ path, format }` | yes | CycloneDX or SPDX inventory | [ARCH] (MVP §10 L724; ADMIN §5.2 L196; MKT §13 L661) |
 | `vex` | `{ path, format }` | no | Vulnerability disposition for the SBOM (CycloneDX VEX) | [ARCH] vulnerability disposition (MKT §13 L661); field [PROPOSED] |
@@ -1351,6 +1351,9 @@ its DM-CBE and JSON encodings; this seam owns its meaning and text form (the Art
 `nv-stx-config` (`HelperRequest`, `EffectiveConfig`, the §3.11 readiness record, `PlatformBom`) and
 `nv-stx-console-proto` (SEAM-23) can therefore use it without an L1 → L2 edge. SEAM-16's release digest
 (`nv-stx-extension-api`), SEAM-24, SEAM-26 and SEAM-13 use the same type. SEAM-01 §3.4 records the home [PROPOSED].
+`ArtifactKind` (OD-DEP-09) is declared and encoded in SEAM-02 §3.7c (`nv-stx-types::artifact`, re-exported by
+`nv-stx-package`); SEAM-19 keeps its meaning and the set of kinds (0.19, nv-stx's ruling for nv-stx4's WP-D1-03 task 2
+slice 3a; no rename, no wire change) [PROPOSED].
 
 ### 3.15 Signatures, trust policy and verification
 
@@ -1475,7 +1478,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
-| 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
+| 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). V8's extension part (SEAM-16 §3.6.1, 0.19) reads only the `DT_NEEDED` names row 9's bounded capture already holds and the first four decoded bytes of every file, so it adds no bound. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
 | 9 | Source-only content (`.crate`, `.rs`, `Cargo.toml`, source tree), build hooks, install scripts, an entrypoint that is not an ELF; and, read from the entrypoint's bytes (never the build record) within a bounded capture (the first 256 KiB plus `PT_DYNAMIC` of at most 64 KiB, no second full copy): a `PT_INTERP` other than `/lib/ld-linux-aarch64.so.1`, a `DT_NEEDED` interpreter runtime (`libpython*`, `libperl*`, `libruby*`, `libnode*`, `liblua*`, `libtcl*`, `libjvm*`), or a dynamic section that is malformed or lies outside that capture (refused, never skipped). Every artifact kind, `third-party-runtime` included: such a runtime is built without an embedded interpreter (0.9, INV-DEP-10, CT-DEP-48) | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
 | 10 | Release signature by an admitted publisher key for this kind/class (outcome rules below) | required | optional (verified and recorded if present) | `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED` |
 | 11 | Builder provenance: subject = digest, builder admitted, source repo allowed, every bound build record clean (`source.dirty = false`) | required | not required (`unverified`; `verified` when a present envelope passes) | `DEP_PROVENANCE_INVALID` |
@@ -3369,5 +3372,23 @@ When this seam changes, the following change together in one commit or pull requ
     (`DEP_MANIFEST_UNKNOWN_REQUIRED`); new goldens cover the step-3 checks and the new V10 and V12 rules. The whole
     set is regenerated and stamped 0.18.
   - **Moving together:** the 0.18 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
+    `generated/dep.rs`, `nvx.py`), the guarding skill.
+  - No INV, CT or OD added, renumbered or retired; no error code touched. Every non-extension golden keeps its verdict.
+- 0.19, 2 November 2026 (lane nv-stx6, with SEAM-16 0.11; slot agreed with nv-stx after 0.18, reviewed by nv-stx and
+  nv-stx3). Step 8 (§3.15 row 8) now runs V8's extension part, SEAM-16 §3.6.1, in both verifiers.
+  - **Step 8:** for plugins and process providers, every entrypoint bound to a build record, no undeclared C++
+    runtime, every other `DT_NEEDED` in the glibc base set or declared by `soname`, no ELF or `#!` file outside `bin/`
+    and `lib/`. Reads only row 9's capture and each file's first four decoded bytes; no new bound. Step 8 still ends
+    `EXT_CHECKS_NOT_IMPLEMENTED` while V9 and V11 are not implemented.
+  - **§3.14 `config`:** the meaning of `schema_sha256` for extension artifacts (the packed `ReleaseDescriptor`'s
+    `schema_digest` as bare hex, checked by SEAM-16 V9) and for other kinds (the schema file's SHA-256), nv-stx's ruling
+    D2. No new check.
+  - **§3.14 `ArtifactKind` home:** declared and encoded in SEAM-02 §3.7c and re-exported by `nv-stx-package`, as
+    `ArtifactDigest` is (§3.7b); SEAM-19 keeps the meaning, the set of kinds and OD-DEP-09 (nv-stx's ruling for nv-stx4's
+    WP-D1-03 task 2 slice 3a, so that change needs no SEAM-19 bump or golden restamp). No rename, no wire change.
+  - **F24:** the Rust verifier and the reference `tools/fixture-ref/nvx.py` (reference v9, by its owner lane nv-stx4,
+    from the rule text) change together. `plugin-*` goldens bind a build record to their entrypoint so they keep their
+    verdicts; new goldens cover each V8 rule. The whole set is regenerated and stamped 0.19.
+  - **Moving together:** the 0.19 stamps (catalogue, schema headers, `SEAM_VERSION` constants and `SEAM_VERSIONS`,
     `generated/dep.rs`, `nvx.py`), the guarding skill.
   - No INV, CT or OD added, renumbered or retired; no error code touched. Every non-extension golden keeps its verdict.

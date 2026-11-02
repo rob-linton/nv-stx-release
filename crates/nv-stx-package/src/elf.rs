@@ -192,21 +192,93 @@ impl ElfCapture {
 
     /// Ends the capture when the file ends: the first [`HEAD`] bytes (step 5) and step 9's verdict. The capture is
     /// dropped here, so at most one exists at a time and the verifier stays within SEAM-19 §3.23's 4 MiB of buffers.
+    #[cfg(test)]
     pub(crate) fn finish(self) -> (Vec<u8>, Result<(), &'static str>) {
-        let verdict = self.check();
+        let f = self.finish_classified(|_| None);
+        (f.head, f.verdict)
+    }
+
+    /// Ends the capture: the 64-byte head (step 5), step 9's verdict, and, for SEAM-16 V8 (§3.6.1, step 8), the first
+    /// `DT_NEEDED` name `classify` puts in each class. Only those two names survive the file, each at most
+    /// [`NEEDED_NAME_MAX`] bytes, so the retained state stays bounded however many names the entrypoint lists. When the
+    /// dynamic section cannot be read no name is reported and step 9 refuses the entrypoint.
+    pub(crate) fn finish_classified(
+        self,
+        classify: impl Fn(&[u8]) -> Option<NeededClass>,
+    ) -> Finished {
+        let (verdict, names) = self.inspect();
+        let mut first = [None, None];
+        for name in names {
+            if let Some(class) = classify(name) {
+                let slot = match class {
+                    NeededClass::CxxRuntime => &mut first[0],
+                    NeededClass::Other => &mut first[1],
+                };
+                if slot.is_none() {
+                    let shown = name.get(..NEEDED_NAME_MAX).unwrap_or(name);
+                    *slot = Some(String::from_utf8_lossy(shown).into_owned());
+                }
+            }
+        }
+        let [cxx, other] = first;
         let mut head = self.prefix;
         head.truncate(HEAD);
-        (head, verdict)
+        Finished {
+            head,
+            verdict,
+            undeclared_cxx: cxx,
+            undeclared_other: other,
+        }
     }
 
     /// Step 9's interpreter rules (SEAM-19 INV-DEP-10, CT-DEP-48): a reason when the entrypoint is refused.
+    #[cfg(test)]
     pub(crate) fn check(&self) -> Result<(), &'static str> {
+        self.inspect().0
+    }
+
+    /// Step 9's verdict and the `DT_NEEDED` names for V8.
+    ///
+    /// The verdict keeps step 9's order (SEAM-19 0.9): the `PT_INTERP` value, then the dynamic section, then each name
+    /// in order (a malformed name or an interpreter runtime, whichever comes first). The names are the complete list
+    /// whenever the program headers and the dynamic section parse and every name resolves, whatever the `PT_INTERP`
+    /// value; otherwise none, so V8 never acts on a partial list (agreed with the `nvx.py` reference, nv-stx4).
+    fn inspect(&self) -> (Result<(), &'static str>, Vec<&[u8]>) {
         let phdrs = match program_headers(&self.prefix) {
-            Ok(None) => return Ok(()),
+            Ok(None) => return (Ok(()), Vec::new()),
             Ok(Some(p)) => p,
-            Err(PhErr::Incomplete) => return Err("program headers outside the bounded prefix"),
-            Err(PhErr::Bad(why)) => return Err(why),
+            Err(PhErr::Incomplete) => {
+                return (
+                    Err("program headers outside the bounded prefix"),
+                    Vec::new(),
+                );
+            }
+            Err(PhErr::Bad(why)) => return (Err(why), Vec::new()),
         };
+        let dynamic = self.dynamic_names(&phdrs);
+        let names = match &dynamic {
+            Ok(items) if items.iter().all(Result::is_ok) => {
+                items.iter().filter_map(|r| r.ok()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let verdict = self.interp_verdict(&phdrs).and_then(|()| {
+            for item in dynamic? {
+                let name = item?;
+                if INTERPRETER_RUNTIMES
+                    .iter()
+                    .any(|r| name.starts_with(r.as_bytes()))
+                {
+                    return Err("the entrypoint links an interpreter runtime (DT_NEEDED)");
+                }
+            }
+            Ok(())
+        });
+        (verdict, names)
+    }
+
+    /// Step 9's `PT_INTERP` rule: the triple's glibc loader, as a terminated path inside the prefix.
+    fn interp_verdict(&self, phdrs: &Phdrs) -> Result<(), &'static str> {
         if let Some((off, len)) = phdrs.interp {
             let path = usize::try_from(off)
                 .ok()
@@ -227,8 +299,18 @@ impl ElfCapture {
                 _ => return Err("PT_INTERP is not a terminated path"),
             }
         }
+        Ok(())
+    }
+
+    /// The `DT_NEEDED` names in order, each resolved or the reason it cannot be; `Err` when the dynamic section itself
+    /// cannot be read.
+    #[allow(clippy::type_complexity)] // one use; a named alias would hide the two error layers
+    fn dynamic_names(
+        &self,
+        phdrs: &Phdrs,
+    ) -> Result<Vec<Result<&[u8], &'static str>>, &'static str> {
         let (off, len) = match self.state {
-            DynState::Absent => return Ok(()),
+            DynState::Absent => return Ok(Vec::new()),
             DynState::Bad(why) => return Err(why),
             DynState::Unknown => return Err("program headers outside the bounded prefix"),
             DynState::Range { off, len } => (off, len),
@@ -256,7 +338,7 @@ impl ElfCapture {
             return Err("PT_DYNAMIC has no DT_NULL");
         }
         if needed.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (Some(vaddr), Some(size)) = (strtab, strsz) else {
             return Err("DT_NEEDED without DT_STRTAB and DT_STRSZ");
@@ -272,25 +354,41 @@ impl ElfCapture {
             .and_then(|a| Some(a..a.checked_add(usize::try_from(size).ok()?)?))
             .and_then(|r| self.prefix.get(r))
             .ok_or("the dynamic string table lies outside the bounded prefix")?;
-        for at in needed {
-            let name = usize::try_from(at)
-                .ok()
-                .and_then(|a| table.get(a..))
-                .ok_or("a DT_NEEDED offset lies outside the string table")?;
-            let end = name
-                .iter()
-                .position(|c| *c == 0)
-                .ok_or("a DT_NEEDED name is not terminated")?;
-            let name = name.get(..end).unwrap_or(&[]);
-            if INTERPRETER_RUNTIMES
-                .iter()
-                .any(|r| name.starts_with(r.as_bytes()))
-            {
-                return Err("the entrypoint links an interpreter runtime (DT_NEEDED)");
-            }
-        }
-        Ok(())
+        Ok(needed
+            .into_iter()
+            .map(|at| {
+                let name = usize::try_from(at)
+                    .ok()
+                    .and_then(|a| table.get(a..))
+                    .ok_or("a DT_NEEDED offset lies outside the string table")?;
+                let end = name
+                    .iter()
+                    .position(|c| *c == 0)
+                    .ok_or("a DT_NEEDED name is not terminated")?;
+                Ok(name.get(..end).unwrap_or(&[]))
+            })
+            .collect())
     }
+}
+
+/// The longest `DT_NEEDED` name kept for a V8 refusal detail.
+pub(crate) const NEEDED_NAME_MAX: usize = 128;
+
+/// How SEAM-16 V8 (§3.6.1) classes a `DT_NEEDED` name that is neither in the base set nor declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeededClass {
+    /// A C++ runtime (rule b).
+    CxxRuntime,
+    /// Any other library (rule c).
+    Other,
+}
+
+/// What survives an entrypoint's capture.
+pub(crate) struct Finished {
+    pub(crate) head: Vec<u8>,
+    pub(crate) verdict: Result<(), &'static str>,
+    pub(crate) undeclared_cxx: Option<String>,
+    pub(crate) undeclared_other: Option<String>,
 }
 
 #[cfg(test)]
@@ -439,6 +537,46 @@ mod tests {
         let n = open.len();
         open[n - 16..n - 8].copy_from_slice(&DT_NEEDED.to_le_bytes());
         assert!(verdict(&open, 4096).is_err());
+    }
+
+    fn classified(b: &[u8]) -> Finished {
+        let mut c = ElfCapture::new(Some(TargetTriple::Aarch64));
+        c.push(b);
+        c.finish_classified(|name| (name != b"libc.so.6").then_some(NeededClass::Other))
+    }
+
+    /// The V8 name rule agreed with the `nvx.py` reference: names survive whenever the program headers and the dynamic
+    /// section parse and every name resolves, whatever `PT_INTERP` holds; a partial list is never reported. Step 9's
+    /// verdict keeps its order (`PT_INTERP`, the dynamic section, then each name in order).
+    #[test]
+    fn v8_names_need_a_complete_list_and_ignore_the_interp_value() {
+        // a foreign loader is step 9's refusal, but the complete name list still reaches V8
+        let foreign = classified(&stub(
+            &["libc.so.6", "libfoo.so.1"],
+            Some(b"/opt/x/ld.so\0"),
+            None,
+        ));
+        assert!(foreign.verdict.is_err());
+        assert_eq!(foreign.undeclared_other.as_deref(), Some("libfoo.so.1"));
+        // paired positive: the same names under the right loader
+        let ok = classified(&stub(&["libc.so.6", "libfoo.so.1"], Some(LOADER), None));
+        assert_eq!(ok.verdict, Ok(()));
+        assert_eq!(ok.undeclared_other.as_deref(), Some("libfoo.so.1"));
+        // an interpreter runtime followed by a name whose offset is outside the string table: step 9 refuses on the
+        // runtime (it comes first), and V8 gets no names because the list is incomplete
+        let mut broken = stub(&["libpython3.12.so.1.0", "libfoo.so.1"], Some(LOADER), None);
+        let n = broken.len();
+        broken[n - 56..n - 48].copy_from_slice(&0xffff_u64.to_le_bytes()); // the second DT_NEEDED's value
+        let f = classified(&broken);
+        assert_eq!(
+            f.verdict,
+            Err("the entrypoint links an interpreter runtime (DT_NEEDED)")
+        );
+        assert_eq!(f.undeclared_other, None);
+        // a complete list with an interpreter runtime keeps its names
+        let py = classified(&stub(&["libpython3.12.so.1.0"], Some(LOADER), None));
+        assert!(py.verdict.is_err());
+        assert_eq!(py.undeclared_other.as_deref(), Some("libpython3.12.so.1.0"));
     }
 
     /// SEAM-19 §3.23 [ARCH]: verification buffers stay within 4 MiB. The verifier drives one capture at a time and
