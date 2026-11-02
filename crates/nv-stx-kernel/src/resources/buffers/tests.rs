@@ -1,0 +1,384 @@
+//! The host buffer broker's tests (WP-D0-13 S1.2; nv-stx's list of 2 Nov 2026). Each refusal is paired with an
+//! acceptance on the same pool. Request contexts come from the kernel's own minting path
+//! (`authority::mint_request_context`), as every real grant's does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, RequestParts, mint_request_context,
+};
+use nv_stx_alloc_count::{CountingAlloc, count};
+use nv_stx_errors::Deadline;
+use nv_stx_types::context::{AccessClass, AdmissionRef, OperationCode, StorageFormatVersion};
+use nv_stx_types::generation::{
+    AdmissionGeneration, CredentialGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{
+    AdmissionId, ClusterId, CredentialId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
+    RequestId, TenantId,
+};
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+use std::time::{Duration, Instant};
+
+// The kernel's unit-test binary counts allocations only inside `count`, per thread; every other test is unaffected.
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+fn local() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes([8; 16]).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: AdmissionId::from_bytes([10; 16]).unwrap(),
+            generation: AdmissionGeneration::new(1).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// A kernel-minted request context for namespace `n`, request `r`.
+fn ctx(n: u8, r: u8) -> Arc<RequestContext> {
+    let auth = AuthenticatedNamespaceAuthority::for_test(
+        ns(n),
+        None,
+        PrincipalContext {
+            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes([1; 16]).unwrap()),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([7; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+        },
+        NamespaceProfileRef {
+            profile_id: NamespaceProfileId::from_bytes([9; 16]).unwrap(),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    );
+    let parts = RequestParts {
+        request_id: RequestId::from_bytes([r; 16]).unwrap(),
+        target_scope: ns(n),
+        operation: OperationCode(1),
+        access: AccessClass::Write,
+        bucket: None,
+        object: None,
+        authorized_range: None,
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    mint_request_context(&auth, &local(), parts).unwrap()
+}
+
+fn exec() -> ExecutionGeneration {
+    ExecutionGeneration::new(1).unwrap()
+}
+
+fn pool(slots: u32, slot_bytes: u64) -> HostPool {
+    HostPool::new(PoolConfig {
+        slots,
+        slot_bytes,
+        align: 64,
+    })
+    .unwrap()
+}
+
+/// The free slot `i`'s window, read through the ledger (the bytes a next owner would get).
+fn free_window(p: &HostPool, i: u32) -> Vec<u8> {
+    let ledger = p.inner.ledger();
+    let mem = ledger.entries[i as usize].mem.as_deref().unwrap();
+    let off = mem.as_ptr().align_offset(p.inner.cfg.align);
+    mem[off..off + p.inner.cfg.slot_bytes as usize].to_vec()
+}
+
+/// Test 1. Reuse isolation. DENY: namespace B, granted the slot namespace A wrote and released, sees exactly its own
+/// `len`, and none of A's bytes, also after writing fewer bytes than A. PRESERVE: B reads back exactly what it wrote.
+#[test]
+fn reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes() {
+    let p = pool(1, 4096);
+    let mut a = p.grant(&ctx(1, 1), exec()).unwrap();
+    a.write(&[0xA5; 1000]).unwrap();
+    assert_eq!(a.view(), &[0xA5; 1000][..]);
+    let slot = a.index();
+    a.release();
+    let mut b = p.grant(&ctx(2, 2), exec()).unwrap();
+    assert_eq!(b.index(), slot, "the same slot is reused");
+    assert_eq!(b.view(), &[] as &[u8], "a fresh grant shows nothing");
+    b.write(b"namespace-B").unwrap();
+    assert_eq!(b.view(), b"namespace-B");
+    assert_eq!(b.buf().len(), 11);
+    // the whole window holds no byte of A's (B wrote fewer bytes than A did)
+    assert!(!b.window().contains(&0xA5), "an A byte survived the clear");
+}
+
+/// Test 2. INV-TR-31. DENY: a stale (replayed) and a skipped ownership generation are refused with the slot unchanged
+/// and still grantable. PRESERVE: the next generation is accepted, and every real grant of one slot carries a strictly
+/// higher generation than the last.
+#[test]
+fn stale_and_skipped_generations_are_refused_and_the_next_is_accepted() {
+    let p = pool(1, 64);
+    let c = ctx(1, 1);
+    let scope = |g: OwnershipGeneration| OwnerScope {
+        tenant: c.scope().tenant,
+        namespace: c.scope().namespace,
+        request: c.request_id(),
+        execution_gen: exec(),
+        owner_gen: g,
+    };
+    let first = p.grant(&c, exec()).unwrap();
+    assert_eq!(first.buf().slot().owner_gen().get(), 1);
+    first.release();
+    // generation 1 again (a replay) and generation 5 (a skip): both refused, nothing changes
+    for g in [1, 5] {
+        assert_eq!(
+            p.grant_scope(scope, Some(g)).err(),
+            Some(TransportError::StaleGeneration)
+        );
+        assert_eq!(p.available(), 1, "the slot stays free");
+    }
+    assert_eq!(p.stats().stale_refused, 2);
+    // the next one is accepted
+    let second = p.grant_scope(scope, Some(2)).unwrap();
+    assert_eq!(second.buf().slot().owner_gen().get(), 2);
+    second.release();
+    let third = p.grant(&c, exec()).unwrap();
+    assert_eq!(third.buf().slot().owner_gen().get(), 3);
+}
+
+/// Test 3. DENY: a write or a spare region beyond the slot is refused and the lease is unchanged. PRESERVE: exactly
+/// the capacity is accepted.
+#[test]
+fn writes_beyond_the_slot_are_refused_and_exactly_the_capacity_fits() {
+    let p = pool(1, 128);
+    let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
+    l.write(&[1; 100]).unwrap();
+    assert_eq!(
+        l.write(&[2; 29]).err(),
+        Some(TransportError::DescriptorInvalid)
+    );
+    assert_eq!(l.spare(29).err(), Some(TransportError::DescriptorInvalid));
+    assert_eq!(l.view(), &[1; 100][..], "unchanged after the refusals");
+    // a commit larger than the spare region is refused
+    l.spare(10).unwrap().fill(3);
+    assert_eq!(l.commit(11).err(), Some(TransportError::DescriptorInvalid));
+    l.commit(10).unwrap();
+    // exactly the capacity
+    l.write(&[4; 18]).unwrap();
+    assert_eq!(l.buf().len(), 128);
+    assert_eq!(l.view().len(), 128);
+}
+
+/// Test 4. DENY: with every slot leased a grant is refused with TR_BACKPRESSURE, counted, and allocates nothing.
+/// PRESERVE: after one release, a grant succeeds.
+#[test]
+fn an_exhausted_pool_refuses_without_allocating_and_grants_after_a_release() {
+    let p = pool(2, 64);
+    let a = p.grant(&ctx(1, 1), exec()).unwrap();
+    let _b = p.grant(&ctx(1, 2), exec()).unwrap();
+    assert_eq!(p.available(), 0);
+    let c = ctx(1, 3);
+    let (r, s) = count(|| p.grant(&c, exec()).map(|_| ()));
+    assert_eq!(r, Err(TransportError::Backpressure));
+    assert_eq!(
+        (s.allocs, s.reallocs),
+        (0, 0),
+        "the refusal allocated: {s:?}"
+    );
+    assert_eq!(p.stats().refusals, 1);
+    drop(a);
+    assert!(p.grant(&c, exec()).is_ok());
+}
+
+/// Test 5. INV-TR-05. After a release the slot's bytes read zero before the next grant, including bytes a provider
+/// wrote into a spare region beyond what was committed. PRESERVE: bytes past the high-water mark were never written.
+#[test]
+fn a_released_slot_is_zero_including_uncommitted_spare_bytes() {
+    let p = pool(1, 256);
+    let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
+    l.write(&[7; 40]).unwrap();
+    // a provider fills 100 bytes of spare but only 30 count
+    l.spare(100).unwrap().fill(9);
+    l.commit(30).unwrap();
+    assert_eq!(l.buf().len(), 70);
+    let i = l.index();
+    l.release();
+    assert!(
+        free_window(&p, i).iter().all(|b| *b == 0),
+        "a written byte survived release"
+    );
+    assert_eq!(p.stats().in_use, 0);
+}
+
+/// Test 6. MVP §18 L1229. With the counting allocator, a steady-state grant → write → view → release allocates
+/// nothing. The positive control (a 4096-byte Vec is counted) runs before and after, so an inert counter fails here
+/// rather than reading zero.
+#[test]
+fn the_steady_state_grant_write_release_allocates_nothing() {
+    let control = || {
+        let (v, s) = count(|| vec![0u8; 4096]);
+        assert!(s.allocs >= 1 && s.bytes >= 4096, "harness: {s:?}");
+        drop(v);
+    };
+    control();
+    let p = pool(4, 4096);
+    let c = ctx(1, 1);
+    let payload = [0x5Au8; 1000];
+    // warm: one full cycle outside the count (first-touch effects of the pool itself)
+    p.grant(&c, exec()).unwrap().write(&payload).unwrap();
+    let (r, s) = count(|| {
+        for _ in 0..16 {
+            let mut l = p.grant(&c, exec())?;
+            l.write(&payload)?;
+            assert_eq!(l.view().len(), 1000);
+            let spare = l.spare(100)?;
+            spare[0] = 1;
+            l.commit(1)?;
+            l.release();
+        }
+        Ok::<(), TransportError>(())
+    });
+    r.unwrap();
+    assert_eq!(
+        (s.allocs, s.reallocs),
+        (0, 0),
+        "steady state allocated: {s:?}"
+    );
+    control();
+}
+
+/// Test 7. Construction. DENY: an empty budget, an empty slot, a non-power-of-two alignment and an overflowing size are
+/// refused. PRESERVE: every slot window of a built pool is aligned and exactly `slot_bytes` long.
+#[test]
+fn construction_bounds_and_aligned_windows() {
+    assert_eq!(
+        PoolConfig::from_budget(100, 4096, 64),
+        Err(PoolConfigError::ZeroSlots)
+    );
+    assert_eq!(
+        PoolConfig::from_budget(4096, 0, 64),
+        Err(PoolConfigError::ZeroSlots)
+    );
+    assert_eq!(
+        PoolConfig::from_budget(8192, 4096, 48),
+        Err(PoolConfigError::BadAlign)
+    );
+    assert_eq!(
+        PoolConfig::from_budget(u64::MAX, 1, 64),
+        Err(PoolConfigError::TooManySlots)
+    );
+    assert_eq!(
+        HostPool::new(PoolConfig {
+            slots: 1,
+            slot_bytes: u64::MAX,
+            align: 64
+        })
+        .err(),
+        Some(PoolConfigError::Overflow)
+    );
+    let cfg = PoolConfig::from_budget(4 * 4096 + 7, 4096, 4096).unwrap();
+    assert_eq!(cfg.slots, 4);
+    let p = HostPool::new(cfg).unwrap();
+    let mut held = Vec::new();
+    for r in 1..=4 {
+        let l = p.grant(&ctx(1, r), exec()).unwrap();
+        let w = l.window();
+        assert_eq!(w.len(), 4096);
+        assert_eq!(
+            w.as_ptr() as usize % 4096,
+            0,
+            "slot {} unaligned",
+            l.index()
+        );
+        held.push(l);
+    }
+}
+
+/// `{:?}` of a pool or a lease never prints slot bytes. DENY: a pattern written into a slot (leased, and after its
+/// release) and the free slots' contents never appear, so a logged pool neither leaks nor floods. PRESERVE: the
+/// output still carries the ledger facts (the memory size, the lease's index and `len`).
+#[test]
+fn debug_never_prints_slot_bytes() {
+    let p = pool(2, 4096);
+    let mut a = p.grant(&ctx(1, 1), exec()).unwrap();
+    a.write(&[0xAB; 64]).unwrap();
+    let lease = format!("{a:?}");
+    let leased = format!("{p:?}");
+    a.release();
+    let freed = format!("{p:?}");
+    for s in [&lease, &leased, &freed] {
+        assert!(
+            !s.contains("171"),
+            "a slot byte (0xAB = 171) was printed: {s}"
+        );
+        assert!(
+            s.len() < 4096,
+            "the Debug output grows with the pool's memory: {} bytes",
+            s.len()
+        );
+    }
+    assert!(
+        leased.contains("mem_bytes") && freed.contains("mem_bytes"),
+        "{freed}"
+    );
+    assert!(
+        lease.contains("len: 64") && lease.contains("index"),
+        "{lease}"
+    );
+}
+
+/// Test 8. Authority (SEAM-09 L77). Each lease's owner scope is its request context's tenant, namespace and request;
+/// no API names a namespace. DENY: B's lease does not carry A's namespace or request. PRESERVE: each carries its own.
+#[test]
+fn a_lease_carries_its_contexts_scope_and_request() {
+    let p = pool(1, 64);
+    let (ca, cb) = (ctx(1, 11), ctx(2, 22));
+    let a = p.grant(&ca, exec()).unwrap();
+    assert_eq!(a.buf().scope().namespace, ca.scope().namespace);
+    assert_eq!(a.buf().scope().request, ca.request_id());
+    a.release();
+    let b = p.grant(&cb, exec()).unwrap();
+    assert_eq!(b.buf().scope().tenant, cb.scope().tenant);
+    assert_eq!(b.buf().scope().namespace, cb.scope().namespace);
+    assert_ne!(b.buf().scope().namespace, ca.scope().namespace);
+    assert_eq!(b.buf().scope().request, cb.request_id());
+    assert_eq!(b.buf().scope().execution_gen, exec());
+}
+
+/// A release after another thread panicked while holding the ledger lock still zeroes and returns the slot.
+#[test]
+fn a_release_after_a_poisoning_panic_still_clears_and_frees_the_slot() {
+    let p = pool(1, 64);
+    let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
+    l.write(&[8; 64]).unwrap();
+    let inner = Arc::clone(&p.inner);
+    let _ = std::thread::spawn(move || {
+        let _g = inner.ledger.lock().unwrap();
+        panic!("poison the ledger");
+    })
+    .join();
+    assert!(p.inner.ledger.is_poisoned());
+    let i = l.index();
+    l.release();
+    assert_eq!(p.available(), 1);
+    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+}

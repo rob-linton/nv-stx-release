@@ -9,11 +9,18 @@ publish.workspace = true
 [features]
 object = []
 keys = []
-buffers = []
+# the host-memory buffer broker (`resources::buffers`, WP-D0-13 S1.2): the only crate allowed to enable
+# `nv-stx-transport/mint` (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40)
+buffers = ["dep:nv-stx-transport", "nv-stx-transport/mint"]
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }
 nv-stx-errors = { workspace = true }
+nv-stx-transport = { workspace = true, optional = true }
+
+[dev-dependencies]
+# the test-only counting allocator (SEAM-01 0.18, CT-WS-56): the broker's zero-allocation test (MVP §18 L1229)
+nv-stx-alloc-count = { workspace = true }
 
 [lints]
 workspace = true
