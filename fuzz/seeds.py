@@ -15,7 +15,11 @@ def load(path):
                 if v:
                     meta[k] = v
             else:
-                data += bytes(int(t, 16) for t in line.split("#")[0].split())
+                # space-separated byte pairs (pf fixtures) or contiguous hex (SEAM-03 publication bodies, #357); a lone
+                # "-" is an empty body (ct_md_04_publication_bodies). Identical bytes for every older fixture.
+                body = line.split("#")[0].strip()
+                if body != "-":
+                    data += bytes.fromhex("".join(body.split()))
     return meta, bytes(data)
 
 def fixtures(rel):
