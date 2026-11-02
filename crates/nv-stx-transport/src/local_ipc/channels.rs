@@ -197,9 +197,19 @@ impl ChannelSet {
 
     /// Remove `token` from the issued list; its deadline if it was there.
     fn consume(&mut self, token: &BindToken) -> Option<u64> {
-        let at = self.tokens.iter().position(|(t, _)| t == token)?;
+        let at = self
+            .tokens
+            .iter()
+            .position(|(t, _)| tokens_equal(t, token))?;
         Some(self.tokens.swap_remove(at).1)
     }
+}
+
+/// Compare two bind tokens in time independent of where they differ: a token is a bearer secret, and a presenter
+/// must learn nothing from how long a refusal took (OD-TR-05).
+fn tokens_equal(a: &BindToken, b: &BindToken) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -382,5 +392,18 @@ mod tests {
         );
         assert!(ChannelSet::new(ns(1), UID, CONTROL, PAYLOAD_CHANNELS_LIMIT).is_ok());
         assert!(ChannelSet::new(ns(1), UID, CONTROL, PAYLOAD_CHANNELS_DEFAULT).is_ok());
+    }
+
+    #[test]
+    fn token_comparison_matches_only_the_identical_token() {
+        let t = [0x5Au8; 32];
+        assert!(tokens_equal(&t, &t));
+        for at in [0usize, 15, 31] {
+            let mut other = t;
+            if let Some(b) = other.get_mut(at) {
+                *b ^= 1;
+            }
+            assert!(!tokens_equal(&t, &other), "differs at {at}");
+        }
     }
 }
