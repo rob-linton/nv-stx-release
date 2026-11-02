@@ -4,7 +4,8 @@
 //!   (SEAM-05 OD-IO-05).
 //! - Keys come only from `RecordKey::encode` under the scope (INV-MD-02, -06). Every value is decoded with
 //!   `decode_value`, which verifies the CRC and that the value's owner stamp equals the key header (INV-MD-03, -05),
-//!   before any field is used.
+//!   before any field is used. An ObjectHead body must carry `head_revision` equal to the header's revision (§3.6.11
+//!   R8) on write and on read: the caller sets it to the revision the commit assigns (current + 1, or 1 if absent).
 //! - Writes are buffered: the trait's `put` is synchronous. At `commit`, every buffered key is locked with
 //!   `get_for_update`, and its expectation is checked against the stored revision. `MD_CONFLICT` refuses a mismatch.
 //!   The new value is written with `record_revision = current + 1`, stamped with the scope as owner.
@@ -35,6 +36,7 @@ use core::marker::PhantomData;
 use std::time::Instant;
 
 use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
@@ -42,7 +44,7 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
-    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker,
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
 };
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 use nv_stx_types::id::{CommitId, InternalGenerationId, NamespaceId, TenantId};
@@ -229,13 +231,25 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
     })
 }
 
+/// The §3.6.11 rules that tie a body to its value header, checked on every write and every read, so CP-019 never
+/// stores what a reader refuses. R8: an ObjectHead's `head_revision` equals the header's `record_revision`.
+fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(), MdError> {
+    if family == FAMILY_OBJECT_HEAD {
+        decode_object_head(body, record_revision)?;
+    }
+    Ok(())
+}
+
 /// Decodes the stored `bytes` of `key` as an `R`, with every §3.5 check before a field is used.
 fn decode<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versioned<R>, MdError> {
+    // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
+    // under (MD_OWNERSHIP_MISMATCH), before any field is used
     let (kh, _) = validate_key(key)?;
     let v = decode_value(&kh, bytes, &[])?;
     if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
         return Err(malformed());
     }
+    check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
     Ok(Versioned {
         record,
@@ -423,6 +437,8 @@ impl TikvTxn<'_> {
             match m.op {
                 Op::Put { mut header, body } => {
                     header.record_revision = next;
+                    // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
+                    check_header_rules(header.family, next, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
                     let bytes = encode_value(&kh, &header, &body)?;
                     self.txn

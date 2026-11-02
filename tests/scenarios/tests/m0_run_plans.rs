@@ -47,6 +47,8 @@ const KNOWN_MARKERS: &[&str] = &[
     // WP-M0-11 task 2a listener TLS (`tikv-pd-fit tls`, the same marker test)
     "\"verdict\": \"pass\"",
     "\"harness\": \"healthy\"",
+    // D36 WP-D0-14 S2-min-a (`tikv-pd-fit authority`, tikv-pd-fit::tests::authority_markers_match_the_run_plan)
+    "\"step\": \"authority\"",
     "\"harness\": \"unhealthy\"",
     "\"durable\": true",
     "\"durable\": false",
@@ -71,7 +73,7 @@ fn plans() -> Vec<(String, RunPlan)> {
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(v.len(), 12, "plan set changed or missing (gen.py --check)");
+    assert_eq!(v.len(), 13, "plan set changed or missing (gen.py --check)");
     v
 }
 
@@ -402,10 +404,11 @@ fn dry_run_expected_outcome_product_failure_and_no_data_paths() {
         write_out(&p, "no-data-throttle", &r);
         cases += 1;
     }
-    assert_eq!(cases, 12, "every plan exercised in every scenario");
+    assert_eq!(cases, 13, "every plan exercised in every scenario");
 }
 
-/// The D35 generic-host plans (gen.py `generic_fit` and `generic_tls`), one of each per architecture.
+/// The D35 generic-host plans (gen.py `generic_fit` and `generic_tls`, one of each per architecture) and the D36
+/// `generic_authority` qualification plan (x86_64 bed only).
 fn generic_plans() -> Vec<(String, RunPlan)> {
     let g: Vec<_> = plans()
         .into_iter()
@@ -418,9 +421,10 @@ fn generic_plans() -> Vec<(String, RunPlan)> {
             "d35-md-tikv-pd-fit-generic-arm64-1.plan.json",
             "d35-md-tikv-pd-fit-generic-x86_64-1.plan.json",
             "d35-md-tikv-pd-tls-generic-arm64-1.plan.json",
-            "d35-md-tikv-pd-tls-generic-x86_64-1.plan.json"
+            "d35-md-tikv-pd-tls-generic-x86_64-1.plan.json",
+            "d36-md-tikv-authority-generic-x86_64-1.plan.json"
         ],
-        "both architectures, nothing else"
+        "fit and tls on both architectures, authority on x86_64, nothing else"
     );
     g
 }
@@ -559,12 +563,16 @@ fn generic_tls_plans_are_the_fit_bed_with_the_tls_workload() {
 #[test]
 fn generic_host_plans_are_generic_host_runs_with_no_card_path() {
     for (name, p) in generic_plans() {
-        let ct = match p.guard.workload.get(1).map(String::as_str) {
-            Some("fit") => "CT-MD-39",
-            Some("tls") => "CT-ID-24",
+        match p.guard.workload.get(1).map(String::as_str) {
+            Some("fit") => assert_eq!(p.ct_ids, ["CT-MD-39"], "{name}"),
+            Some("tls") => assert_eq!(p.ct_ids, ["CT-ID-24"], "{name}"),
+            // D36 S2-min-a T2: a WP-D0-14 qualification run, no CT (the CT-MD rows are real-card, SEAM-01 §3.22)
+            Some("authority") => {
+                assert!(p.ct_ids.is_empty(), "{name}");
+                assert_eq!(p.qualifies, ["WP-D0-14"], "{name}");
+            }
             other => panic!("{name}: unexpected subcommand {other:?}"),
-        };
-        assert_eq!(p.ct_ids, [ct], "{name}");
+        }
         assert_eq!(p.guard.guard_profile, GuardProfile::Host, "{name}");
         assert_eq!(
             p.guard.guard_device.as_deref(),

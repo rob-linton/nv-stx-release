@@ -15,6 +15,7 @@ mod config;
 mod health;
 mod pki;
 mod probe;
+mod scenarios;
 mod sys;
 mod verify;
 
@@ -32,7 +33,9 @@ const USAGE: &str = "usage:
   tikv-pd-fit fit <bin-dir> <data-root> <expected-source> <idle-seconds> [--allow-offcard-dir | --generic-host]
   tikv-pd-fit tls <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
                   [--no-cert-allowed-cn] [--tikv-status on]   (default: the SEAM-13 0.10 listener rule;
-                  the two flags undo it, for qualification runs only)";
+                  the two flags undo it, for qualification runs only)
+  tikv-pd-fit authority <bin-dir> <data-root> <expected-source> [--allow-offcard-dir | --generic-host]
+                  (D36 S2-min-a T2: CP-019 TikvAuthority scenarios over run-scoped mTLS)";
 
 /// Where the fit runs: the card (the full mount gate), an off-card dry run (no mount gate), or a D35 generic host
 /// (the full mount gate, never `/`).
@@ -93,6 +96,9 @@ fn main() -> ExitCode {
         Some("tls") if args.len() >= 4 => mode(&args).and_then(|m| {
             tls_opts(&args).and_then(|o| cmd_tls(Path::new(&args[1]), &args[2], &args[3], m, o))
         }),
+        Some("authority") if args.len() >= 4 => {
+            mode(&args).and_then(|m| cmd_authority(Path::new(&args[1]), &args[2], &args[3], m))
+        }
         _ => Err(USAGE.to_string()),
     };
     match r {
@@ -760,10 +766,195 @@ fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> R
     Ok(())
 }
 
+/// Every scenario of one `authority` run completes within this (method §4: a bounded run).
+const AUTHORITY_SCENARIO_LIMIT: Duration = Duration::from_secs(300);
+
+/// The head of the `authority` result: the fields the run plan keys on (`gen.py` `generic_authority`).
+fn authority_head(
+    v: &str,
+    reason: &str,
+    harness_healthy: bool,
+    mode: Mode,
+    results: &[scenarios::Outcome],
+) -> serde_json::Value {
+    let cases: serde_json::Map<String, serde_json::Value> = results
+        .iter()
+        .map(|(n, r)| {
+            let s = match r {
+                Ok(()) => "pass".to_owned(),
+                Err(e) => format!("fail: {e}"),
+            };
+            ((*n).to_owned(), serde_json::Value::String(s))
+        })
+        .collect();
+    serde_json::json!({"tool": "tikv-pd-fit", "step": "authority", "verdict": v, "reason": reason,
+        "harness": if harness_healthy { "healthy" } else { "unhealthy" },
+        "labels": mode.labels(), "host": mode.name(), "offcard": mode != Mode::Card, "scenarios": cases})
+}
+
+/// D36 WP-D0-14 S2-min-a T2: start single-member PD and TiKV with TLS under a run-scoped `meta` CA and the SEAM-13
+/// listener rule (as `tls`, with its own key and config directories; `cmd_tls` is untouched), connect CP-019's
+/// `TikvAuthority` with the run's `storage/q/cp-019` client leaf (mTLS only, INV-MD-01), run the scenarios S1-S5
+/// (`scenarios.rs`), stop, and remove the keys. Harness gate: unhealthy with nothing started, healthy after start and
+/// before stop; anything else is NO DATA. Preconditions as `fit`: unmet means NO DATA with exit 0.
+fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), String> {
+    const STEP: &str = "authority";
+    let pre = match preflight(root, source, mode) {
+        Ok(p) => p,
+        Err(why) => {
+            emit(&no_data_in(STEP, &format!("precondition: {why}")));
+            return Ok(());
+        }
+    };
+    if let Some(why) = foreign_running() {
+        emit(&no_data_in(
+            STEP,
+            &format!(
+                "refusing to start: {why} (the harness never adopts or stops a foreign process)"
+            ),
+        ));
+        return Ok(());
+    }
+    let tls_path = PathBuf::from(format!("{root}/nv-stx-meta/tls-authority"));
+    if tls_path.exists() {
+        emit(&no_data_in(
+            STEP,
+            &format!(
+                "precondition: {} exists from an earlier run",
+                tls_path.display()
+            ),
+        ));
+        return Ok(());
+    }
+    let run_tag = format!("authority-{}", std::process::id());
+    let pki = pki::RunPki::generate(&run_tag)?;
+    std::fs::create_dir_all(format!("{root}/nv-stx-meta")).map_err(|e| format!("{root}: {e}"))?;
+    // declared before the children, so it drops after them: the processes stop before their keys go
+    let tls_dir = pki::TlsDir::create(&tls_path)?;
+    let files = tls_dir.write(&pki)?;
+    let (client_cert, client_key) = tls_dir.write_client(&pki.client_meta)?;
+    let mut c = config::FitConfig::starting(root);
+    c.tls = Some(files.clone());
+    // SEAM-13 OD-ID-16: the CT-ID-24 listener rule (status server off, cert-allowed-cn)
+    c.cert_allowed_cn = pki::meta_cns(&run_tag);
+    c.tikv_status = false;
+    let (pd_cfg, tikv_cfg) =
+        write_configs(&c, Path::new(&format!("{root}/nv-stx-meta/cfg-authority")))?;
+    for d in [c.pd_dir(), c.tikv_dir()] {
+        std::fs::create_dir_all(&d).map_err(|e| format!("{d}: {e}"))?;
+    }
+    run_check(&bin.join("pd-server"), &pd_cfg)?;
+    run_check(&bin.join("tikv-server"), &tikv_cfg)?;
+
+    let clients = probe::Clients::new(&pki)?;
+    let pd_addr = std::net::SocketAddr::from(([127, 0, 0, 1], c.pd_client_port));
+    let get = |p: &str| probe::tls_http_get(pd_addr, p, std::sync::Arc::clone(&clients.health));
+    // harness-health falsification: with nothing started the TLS probe must report unhealthy, else NO DATA
+    if health::probe_with(get).is_ok() {
+        emit(&no_data_in(STEP, "pre-probe healthy with nothing started"));
+        return Ok(());
+    }
+    let mut kids = Spawned(Vec::new());
+    let t0 = Instant::now();
+    kids.0
+        .push(("pd-server", spawn_member(bin, "pd-server", &pd_cfg, root)?));
+    wait_until(Duration::from_secs(60), || health::pd_healthy_with(get))
+        .ok_or("PD did not become healthy over TLS within 60 s (see pd-server-tls.log)")?;
+    kids.0.push((
+        "tikv-server",
+        spawn_member(bin, "tikv-server", &tikv_cfg, root)?,
+    ));
+    wait_until(Duration::from_secs(120), || health::probe_with(get).is_ok()).ok_or(
+        "TiKV store did not become Up with a leader within 120 s (see tikv-server-tls.log)",
+    )?;
+    let started_s = t0.elapsed().as_secs_f64();
+    let post_start = health::probe_with(get);
+
+    let tls = nv_stx_cp_019_tikv_metadata::client::MetaTls {
+        ca: PathBuf::from(&files.ca),
+        cert: PathBuf::from(client_cert),
+        key: PathBuf::from(client_key),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    let t1 = Instant::now();
+    let results: Vec<scenarios::Outcome> = rt.block_on(async {
+        let cfg = nv_stx_cp_019_tikv_metadata::client::client_config(&tls, Duration::from_secs(10));
+        let run = async {
+            match tikv_client::TransactionClient::new_with_config(vec![pd_addr.to_string()], cfg)
+                .await
+            {
+                // a connect failure with a healthy harness is CP-019's own failure, never NO DATA
+                Err(e) => vec![("connect", Err(format!("TransactionClient: {e}")))],
+                Ok(client) => {
+                    let auth = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority::new(client);
+                    scenarios::run(&auth).await
+                }
+            }
+        };
+        tokio::time::timeout(AUTHORITY_SCENARIO_LIMIT, run)
+            .await
+            .unwrap_or_else(|_| vec![("timeout", Err("scenarios exceeded 300 s".into()))])
+    });
+    let scenarios_s = t1.elapsed().as_secs_f64();
+    drop(rt);
+
+    let pre_stop = health::probe_with(get);
+    let stop_s = kids.stop(Duration::from_secs(30));
+    let keys_removed = tls_dir.remove();
+    let healthy = post_start.is_ok() && pre_stop.is_ok();
+    let (v, reason) = scenarios::verdict(&results, healthy);
+    let mut out = authority_head(v, &reason, healthy, mode, &results);
+    let extra = serde_json::json!({
+        "pins": verify::PINS.iter().map(|p| format!("{} {}", p.component, p.version)).collect::<Vec<_>>(),
+        "preflight": pre,
+        "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
+                  "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
+        "client": {"identity": "storage/q/cp-019", "tls": "mTLS, aws-lc-rs process default"},
+        "started_s": started_s, "scenarios_s": scenarios_s, "stop_s": stop_s, "keys_removed": keys_removed,
+    });
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    emit(&out);
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The `authority` plan (`gen.py` `generic_authority`) keys on these exact pretty-printed lines.
+    #[test]
+    fn authority_markers_match_the_run_plan() {
+        let gh = Mode::GenericHost;
+        let ok: Vec<scenarios::Outcome> = vec![("s1_publication", Ok(()))];
+        let (v, r) = scenarios::verdict(&ok, true);
+        let pass = serde_json::to_string_pretty(&authority_head(v, &r, true, gh, &ok)).unwrap();
+        for m in [
+            "\"verdict\": \"pass\"",
+            "\"step\": \"authority\"",
+            "\"host\": \"generic-host\"",
+            "\"offcard\": true",
+            "\"harness\": \"healthy\"",
+            "\"s1_publication\": \"pass\"",
+        ] {
+            assert!(pass.contains(m), "{m} not in {pass}");
+        }
+        // the harness gate: unhealthy turns passing scenarios into NO DATA, never a pass
+        let (v, r) = scenarios::verdict(&ok, false);
+        let nd = serde_json::to_string_pretty(&authority_head(v, &r, false, gh, &ok)).unwrap();
+        assert!(nd.contains("\"verdict\": \"no-data\"") && !nd.contains("\"verdict\": \"pass\""));
+        // a failed scenario on a healthy harness is a failure that names it
+        let bad: Vec<scenarios::Outcome> = vec![("s3_namespace_isolation", Err("leak".into()))];
+        let (v, r) = scenarios::verdict(&bad, true);
+        let f = authority_head(v, &r, true, gh, &bad);
+        assert_eq!(f["verdict"], "fail");
+        assert_eq!(f["scenarios"]["s3_namespace_isolation"], "fail: leak");
+    }
 
     /// The run plan keys on these exact pretty-printed lines (tests/benchmarks/m0/runs/README.md).
     #[test]

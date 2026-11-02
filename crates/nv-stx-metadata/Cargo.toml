@@ -30,6 +30,13 @@ prost         = { workspace = true }
 # Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
 zeroize       = { workspace = true }
 
+# SEAM-01 §3.9 (0.30), INV-WS-40: `test-doubles` adds `MetadataScope::for_test`, a scope without a kernel-minted
+# context, for CP-019's real-TiKV test only. Sealed by `layers.toml [mint.dev-only]`: only CP-019's [dev-dependencies]
+# may enable it, never a normal edge, a build edge or another feature; `xtask dist` refuses it in any artifact
+# (INV-WS-15). Never on by default.
+[features]
+test-doubles = []
+
 # Test-only: tests/ct_md_registry.rs reads schemas/records/md/key-layout.v1.toml (tool-class crate, dev only).
 # Test-only: tests/md_publication_keys.rs hashes the §3.8 stripe input with SHA-256. The library takes the digest from
 # the caller (CP-019) and has no crypto dependency (INV-MD-59); aws-lc-rs is the workspace crypto provider (SEAM-01

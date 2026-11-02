@@ -3,12 +3,20 @@
 //! - expectations: `next_revision` for absent, exact-revision and any, both halves;
 //! - bounds: `WriteBuffer` admits up to the mutation count and byte budget, then refuses with `MD_BOUND_EXCEEDED`;
 //! - `HeadCondition` against decoded heads, both halves;
-//! - error mapping: each tikv-client class to its SEAM-03 code.
+//! - error mapping: each tikv-client class to its SEAM-03 code;
+//! - namespace isolation, both halves, through CP-019's own key, stamp and decode path with two `for_test` scopes;
+//! - §3.6.11 R8 on CP-019's write and read checks, both halves.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
 use nv_stx_errors::{Deadline, ErrorCode, ReconcileRef};
-use nv_stx_metadata::authority::TxnMode;
+use nv_stx_metadata::authority::{TestScopeParts, TxnMode};
+use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
+use nv_stx_types::id::{BucketId, ClusterId, CredentialId, PrincipalId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
 use std::time::Duration;
 
 fn code(e: &MdError) -> ErrorCode {
@@ -158,4 +166,123 @@ fn client_errors_map_to_their_seam_03_class() {
         code(&map_client_error(&E::StringError("x".into()), None)),
         md::MD_AUTHORITY_UNAVAILABLE
     );
+}
+
+fn scope(tenant: u8, namespace: u8) -> MetadataScope {
+    MetadataScope::for_test(TestScopeParts {
+        tenant: TenantId::from_bytes([tenant; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([namespace; 16]).unwrap(),
+        principal: PrincipalContext {
+            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes([tenant; 16]).unwrap()),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([7; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        namespace_epoch: NamespaceEpoch::new(2).unwrap(),
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    })
+}
+
+/// A valid head body (a delete marker, so no manifest root) at `head_revision`.
+fn marker_head(head_revision: u64) -> ObjectHead {
+    ObjectHead {
+        current: generation(9).as_bytes().to_vec(),
+        current_kind: EntryKind::DeleteMarker as i32,
+        last_version_seq: 2,
+        summary: Some(nv_stx_metadata::records::publication::HeadSummary {
+            logical_length: 0,
+            etag: vec![],
+            last_modified_ns: 2,
+            storage_class: 0,
+        }),
+        head_revision,
+        last_commit_id: vec![0x52; 16],
+        ..Default::default()
+    }
+}
+
+/// The value CP-019 stores for `head` under `key`, stamped with `owner`'s scope at `revision` (`queue` + `apply`).
+fn stored(owner: &MetadataScope, key: &[u8], head: &ObjectHead, revision: u64) -> Vec<u8> {
+    let mut header = header_of::<ObjectHead>(owner).unwrap();
+    header.record_revision = revision;
+    let mut body = Vec::new();
+    head.encode_body(&mut body).unwrap();
+    let (kh, _) = validate_key(key).unwrap();
+    encode_value(&kh, &header, &body).unwrap()
+}
+
+fn head_key(s: &MetadataScope) -> Vec<u8> {
+    ObjectHeadKey {
+        bucket: BucketId::from_bytes([0x30; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"same/key").unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+
+#[test]
+fn namespace_isolation_both_halves() {
+    let a = scope(1, 2);
+    let b = scope(1, 3); // same tenant, other namespace
+    let c = scope(4, 2); // other tenant, same namespace byte
+    let (ka, kb, kc) = (head_key(&a), head_key(&b), head_key(&c));
+    // PRESERVE: a head written under A reads back under A with its fields intact
+    let bytes = stored(&a, &ka, &marker_head(1), 1);
+    let got = decode::<ObjectHead>(&ka, &bytes).unwrap();
+    assert_eq!(got.revision, 1);
+    assert_eq!(got.record, marker_head(1));
+    // DENY: the same bucket and object key under B or C is another key, so no collision and no discovery
+    assert_ne!(ka, kb);
+    assert_ne!(ka, kc);
+    assert_ne!(kb, kc);
+    for (other, ko) in [(&b, &kb), (&c, &kc)] {
+        // DENY (read): B's (or C's) stored value, found under A's key, is refused before any field is used
+        let foreign = stored(other, ko, &marker_head(1), 1);
+        assert_eq!(
+            code(&decode::<ObjectHead>(&ka, &foreign).unwrap_err()),
+            md::MD_OWNERSHIP_MISMATCH
+        );
+        // DENY (write): a value stamped with B's owner cannot even be encoded under A's key
+        let mut header = header_of::<ObjectHead>(other).unwrap();
+        header.record_revision = 1;
+        let (kh, _) = validate_key(&ka).unwrap();
+        assert!(encode_value(&kh, &header, &[]).is_err());
+        // PRESERVE: under its own key it reads back for its owner
+        assert_eq!(decode::<ObjectHead>(ko, &foreign).unwrap().revision, 1);
+    }
+    // DENY: a record of another family under the key is malformed, never read as a head
+    let version = decode::<ObjectVersion>(&ka, &bytes).unwrap_err();
+    assert_eq!(code(&version), md::MD_VALUE_MALFORMED);
+}
+
+#[test]
+fn head_revision_rule_r8_both_halves() {
+    let a = scope(1, 2);
+    let ka = head_key(&a);
+    let mut body = Vec::new();
+    marker_head(3).encode_body(&mut body).unwrap();
+    // PRESERVE: the write check passes when the body carries the revision the commit assigns, and the read decodes it
+    check_header_rules(FAMILY_OBJECT_HEAD, 3, &body).unwrap();
+    assert_eq!(
+        decode::<ObjectHead>(&ka, &stored(&a, &ka, &marker_head(3), 3))
+            .unwrap()
+            .revision,
+        3
+    );
+    // DENY: a head whose head_revision differs from the assigned revision is refused on write and on read
+    assert_eq!(
+        code(&check_header_rules(FAMILY_OBJECT_HEAD, 4, &body).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(
+        code(&decode::<ObjectHead>(&ka, &stored(&a, &ka, &marker_head(3), 4)).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    // PRESERVE: other families carry no R8 coupling
+    check_header_rules(FAMILY_OBJECT_HEAD + 1, 4, &body).unwrap();
 }

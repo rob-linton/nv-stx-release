@@ -263,6 +263,15 @@ impl TlsDir {
         Ok(f)
     }
 
+    /// Writes `leaf` as the meta-plane client credentials `client.pem` and `client-key.pem` (key 0600) for the
+    /// `authority` run's CP-019 client; they go with the directory.
+    pub(crate) fn write_client(&self, leaf: &Leaf) -> Result<(String, String), String> {
+        let (cert, key) = (self.path("client.pem"), self.path("client-key.pem"));
+        write_mode(&key, pem("PRIVATE KEY", &leaf.key_pkcs8).as_bytes(), 0o600)?;
+        write_mode(&cert, pem("CERTIFICATE", &leaf.cert_der).as_bytes(), 0o644)?;
+        Ok((cert, key))
+    }
+
     fn path(&self, name: &str) -> String {
         self.0.join(name).to_string_lossy().into_owned()
     }

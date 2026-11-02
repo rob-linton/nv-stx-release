@@ -123,6 +123,11 @@ impl Layers {
     fn mint_kinds(&self) -> BTreeMap<String, Vec<String>> {
         sub_list_table(self.mint.get("kinds"))
     }
+    /// `[mint.dev-only]` (SEAM-01 0.30): sealed feature `package/feature` → the packages whose `[dev-dependencies]`
+    /// may enable it. No normal or build edge, `[features]` entry or other owner feature may.
+    fn dev_only_grants(&self) -> BTreeMap<String, Vec<String>> {
+        sub_list_table(self.mint.get("dev-only"))
+    }
     fn kind_codes(&self) -> BTreeMap<String, String> {
         self.mint
             .get("kind-codes")
@@ -329,8 +334,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_forbidden(ws, layers));
     // 4b. the fabric provider stays out of every default and generic feature set (CT-WS-54)
     f.extend(check_fabric_feature_sets(ws, layers));
-    // 5. mint features and kernel features
+    // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
+    f.extend(check_dev_only_features(ws, layers));
     // 6. source-level rules
     for p in ws.pkgs.values() {
         let srcs = rust_sources(&p.dir.join("src"));
@@ -614,6 +620,72 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
     f
 }
 
+/// `[mint.dev-only]` (§3.5, §3.9, INV-WS-40; SEAM-01 0.30): a sealed test feature such as
+/// `nv-stx-metadata/test-doubles` is enabled only by a `[dev-dependencies]` edge of a listed package. Cargo unifies
+/// features, so any other route would compile its constructor into a product build:
+/// (a) a normal or build edge, for every package; (b) a dev edge of an unlisted package; (c) a `[features]` entry naming
+/// it (a feature reaches normal builds); (d) an owner feature, other than the sealed one, whose closure contains it.
+fn check_dev_only_features(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    for (sealed, allowed) in layers.dev_only_grants() {
+        let Some((owner, feat)) = sealed.split_once('/') else {
+            f.err(format!(
+                "INV-WS-40: layers.toml [mint.dev-only] key {sealed} is not <package>/<feature>"
+            ));
+            continue;
+        };
+        if let Some(o) = ws.pkgs.get(owner)
+            && !o.features.contains_key(feat)
+        {
+            f.err(format!(
+                "INV-WS-40: [mint.dev-only] seals {sealed}, which {owner} does not declare"
+            ));
+        }
+        for p in ws.pkgs.values() {
+            for d in p
+                .deps
+                .iter()
+                .filter(|d| d.name == owner && d.features.iter().any(|x| x == feat))
+            {
+                // SEAM-01 INV-WS-40: (a) and (b), only a listed package's [dev-dependencies]
+                if d.kind != DepKind::Dev || !allowed.contains(&p.name) {
+                    f.err(format!(
+                        "INV-WS-40: {} enables {sealed} on a {:?} edge; [mint.dev-only] allows only the \
+                         [dev-dependencies] of {allowed:?}",
+                        p.name, d.kind
+                    ));
+                }
+            }
+            for (name, vals) in &p.features {
+                for v in vals {
+                    // SEAM-01 INV-WS-40: (c) a feature entry reaches normal builds
+                    if let Some((dep, fe)) = v.split_once('/')
+                        && dep.trim_end_matches('?') == owner
+                        && fe == feat
+                    {
+                        f.err(format!(
+                            "INV-WS-40: {} feature {name} enables {sealed}; a dev-only feature is never \
+                             enabled through [features]",
+                            p.name
+                        ));
+                    }
+                }
+            }
+            if p.name == owner {
+                for name in p.features.keys().filter(|n| n.as_str() != feat) {
+                    // SEAM-01 INV-WS-40: (d) no owner feature (default, generic, any other) chains to it
+                    if feature_closure(p, name).contains(feat) {
+                        f.err(format!(
+                            "INV-WS-40: {owner} feature {name} enables its sealed feature {feat}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    f
+}
+
 fn parse_code(s: &str) -> Option<u32> {
     u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
 }
@@ -875,6 +947,72 @@ mod tests {
             test_pkg("nv-stx-console", json!({}), &["nv-stx-types/mint-ids"]),
         ]);
         assert!(check_feature_grants(&ok, &l).ok());
+    }
+
+    /// CT-WS-23 (SEAM-01 0.30): `[mint.dev-only]` seals `nv-stx-metadata/test-doubles` to CP-019's
+    /// `[dev-dependencies]`.
+    #[test]
+    fn ct_ws_23_dev_only_features_are_sealed() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get("nv-stx-metadata/test-doubles"),
+            Some(&vec![CP019.to_owned()])
+        );
+        let owner = || {
+            let mut p = test_pkg("nv-stx-metadata", json!({}), &["nv-stx-types"]);
+            p.features.insert("test-doubles".into(), vec![]);
+            p
+        };
+        let with_kind = |pkg: &str, kind: DepKind| {
+            let mut p = test_pkg(pkg, json!({}), &["nv-stx-metadata/test-doubles"]);
+            p.deps[0].kind = kind;
+            p
+        };
+        // PRESERVE: the owner declares the feature, and CP-019's [dev-dependencies] enable it beside its normal edge
+        let mut cp019 = with_kind(CP019, DepKind::Dev);
+        cp019
+            .deps
+            .extend(test_pkg(CP019, json!({}), &["nv-stx-metadata"]).deps);
+        let ok = ws(vec![owner(), cp019]);
+        let f = check_dev_only_features(&ok, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY (a): a normal or build edge enabling it, even CP-019's own
+        for kind in [DepKind::Normal, DepKind::Build] {
+            for pkg in [CP019, "nv-stx-storage"] {
+                let bad = ws(vec![owner(), with_kind(pkg, kind)]);
+                assert!(
+                    check_dev_only_features(&bad, &l).has("INV-WS-40"),
+                    "{pkg} {kind:?}"
+                );
+            }
+        }
+        // DENY (b): another package's [dev-dependencies]
+        let bad = ws(vec![owner(), with_kind("nv-stx-kernel", DepKind::Dev)]);
+        assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"));
+        // DENY (c): a [features] entry naming it, plain or weak
+        for entry in [
+            "nv-stx-metadata/test-doubles",
+            "nv-stx-metadata?/test-doubles",
+        ] {
+            let mut p = test_pkg(CP019, json!({}), &["nv-stx-metadata"]);
+            p.features.insert("testing".into(), vec![entry.into()]);
+            let bad = ws(vec![owner(), p]);
+            assert!(
+                check_dev_only_features(&bad, &l).has("INV-WS-40"),
+                "{entry}"
+            );
+        }
+        // DENY (d): an owner feature chaining to it (default, or any name a normal edge could enable)
+        for name in ["default", "doubles"] {
+            let mut o = owner();
+            o.features.insert(name.into(), vec!["test-doubles".into()]);
+            let bad = ws(vec![o]);
+            assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
+        }
+        // DENY: a sealed feature the owner does not declare (a stale table)
+        let bad = ws(vec![test_pkg("nv-stx-metadata", json!({}), &[])]);
+        assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"));
     }
 
     /// SEAM-01 §3.5 (L481), XO ruling of 1 November 2026: nv-stx-kms mints its KEY (0x0060-0x0064) and KMS
