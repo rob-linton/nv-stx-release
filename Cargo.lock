@@ -2109,6 +2109,7 @@ version = "0.1.0"
 name = "nv-stx-scenarios"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-testkit",
  "serde_json",
  "toml",
