@@ -278,72 +278,147 @@ fn invert(mut a: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
     Some(inv_m)
 }
 
+/// What [`SoftwareEngine::reconstruct_into`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reconstruction {
+    /// Every data fragment was present: the caller reads them where they are, and `out` was not touched (a healthy
+    /// read needs no reconstruction and no copy, MVP §9 L609).
+    DataPresent,
+    /// `out` holds the `k` data fragments, rebuilt from the first `k` present fragments.
+    Rebuilt,
+}
+
 /// The software erasure-coding engine.
+///
+/// It holds no state and no per-object registration: a caller selects it once per plan and calls it per stripe or
+/// per batch (SEAM-16 INV-EXT-41). The `_into` calls write into caller-owned buffers (for example from a reusable
+/// pool) and allocate nothing per stripe except, on a degraded read, the small `k × k` system and the list of the `k`
+/// fragments chosen to solve it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareEngine;
 
+/// Checks that `out` is exactly `n` buffers of `len` bytes each.
+fn check_out(out: &[&mut [u8]], n: usize, len: usize) -> Result<(), EcError> {
+    if out.len() != n {
+        return Err(EcError::FragmentCount);
+    }
+    if out.iter().any(|o| o.len() != len) {
+        return Err(EcError::FragmentLength);
+    }
+    Ok(())
+}
+
 impl SoftwareEngine {
-    /// Computes the `m` parity fragments of exactly `k` equal-length data fragments.
+    /// Computes the `m` parity fragments of exactly `k` equal-length data fragments. Allocates the parity; the data
+    /// path uses [`SoftwareEngine::encode_into`].
     pub fn encode(&self, matrix: &ParityMatrix, data: &[&[u8]]) -> Result<Vec<Vec<u8>>, EcError> {
         if data.len() != usize::from(matrix.k) {
             return Err(EcError::FragmentCount);
         }
         let len = fragment_len(data.iter().copied())?;
         let mut parity = vec![vec![0u8; len]; usize::from(matrix.m)];
+        let mut out: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+        self.encode_into(matrix, data, &mut out)?;
+        Ok(parity)
+    }
+
+    /// Computes the `m` parity fragments of exactly `k` equal-length data fragments into `parity`: `m` caller-owned
+    /// buffers of the fragment length, overwritten. Nothing is allocated and no data fragment is copied.
+    pub fn encode_into(
+        &self,
+        matrix: &ParityMatrix,
+        data: &[&[u8]],
+        parity: &mut [&mut [u8]],
+    ) -> Result<(), EcError> {
+        if data.len() != usize::from(matrix.k) {
+            return Err(EcError::FragmentCount);
+        }
+        let len = fragment_len(data.iter().copied())?;
+        check_out(parity, usize::from(matrix.m), len)?;
         for (i, p) in parity.iter_mut().enumerate() {
+            p.fill(0);
             for (j, d) in data.iter().enumerate() {
                 mul_add(p, matrix.coefficient(i, j), d);
             }
         }
-        Ok(parity)
+        Ok(())
     }
 
     /// Recovers the `k` data fragments from `k + m` slots, of which at least `k` are present. With every data fragment
     /// present they are returned unchanged (a healthy read needs no reconstruction, MVP §9 L609). Otherwise the first `k`
-    /// present fragments are used; if their system is singular the call is refused ([`EcError::Singular`]).
+    /// present fragments are used; if their system is singular the call is refused ([`EcError::Singular`]). Allocates
+    /// the output; the data path uses [`SoftwareEngine::reconstruct_into`], which copies nothing on a healthy read.
     pub fn reconstruct(
         &self,
         matrix: &ParityMatrix,
         fragments: &[Option<&[u8]>],
     ) -> Result<Vec<Vec<u8>>, EcError> {
         let k = usize::from(matrix.k);
-        if fragments.len() != k + usize::from(matrix.m) {
-            return Err(EcError::FragmentCount);
-        }
-        let present: Vec<(usize, &[u8])> = fragments
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| f.map(|b| (i, b)))
-            .collect();
-        if present.len() < k {
-            return Err(EcError::TooFewFragments {
-                present: present.len(),
-                k: matrix.k,
-            });
-        }
-        let len = fragment_len(present.iter().map(|(_, b)| *b))?;
-        if fragments[..k].iter().all(Option::is_some) {
-            return Ok(fragments[..k]
+        let len = check_fragments(matrix, fragments)?;
+        let mut data = vec![vec![0u8; len]; k];
+        let mut out: Vec<&mut [u8]> = data.iter_mut().map(Vec::as_mut_slice).collect();
+        match self.reconstruct_into(matrix, fragments, &mut out)? {
+            Reconstruction::DataPresent => Ok(fragments[..k]
                 .iter()
                 .flatten()
                 .map(|b| b.to_vec())
-                .collect());
+                .collect()),
+            Reconstruction::Rebuilt => Ok(data),
         }
-        let chosen = &present[..k];
+    }
+
+    /// Recovers the `k` data fragments into `out` (`k` caller-owned buffers of the fragment length) when a data
+    /// fragment is missing, and reports [`Reconstruction::DataPresent`] without touching `out` when none is: the
+    /// healthy read uses the stored fragments directly. Every count and length is checked before any write; a
+    /// singular system is refused ([`EcError::Singular`]) and `out` holds nothing the caller may use.
+    pub fn reconstruct_into(
+        &self,
+        matrix: &ParityMatrix,
+        fragments: &[Option<&[u8]>],
+        out: &mut [&mut [u8]],
+    ) -> Result<Reconstruction, EcError> {
+        let k = usize::from(matrix.k);
+        let len = check_fragments(matrix, fragments)?;
+        if fragments[..k].iter().all(Option::is_some) {
+            return Ok(Reconstruction::DataPresent);
+        }
+        check_out(out, k, len)?;
+        let chosen: Vec<(usize, &[u8])> = fragments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.map(|b| (i, b)))
+            .take(k)
+            .collect();
         let system: Vec<Vec<u8>> = chosen
             .iter()
             .map(|(r, _)| matrix.generator_row(*r))
             .collect();
         // SEAM-16 INV-EXT-39: an unrecoverable pattern is an explicit refusal, never guessed bytes
         let inverse = invert(system).ok_or(EcError::Singular)?;
-        let mut out = vec![vec![0u8; len]; k];
         for (j, o) in out.iter_mut().enumerate() {
+            o.fill(0);
             for (t, (_, frag)) in chosen.iter().enumerate() {
                 mul_add(o, inverse[j][t], frag);
             }
         }
-        Ok(out)
+        Ok(Reconstruction::Rebuilt)
     }
+}
+
+/// Checks the `k + m` slots: the count, at least `k` present, and the present fragments' common length.
+fn check_fragments(matrix: &ParityMatrix, fragments: &[Option<&[u8]>]) -> Result<usize, EcError> {
+    let k = usize::from(matrix.k);
+    if fragments.len() != k + usize::from(matrix.m) {
+        return Err(EcError::FragmentCount);
+    }
+    let present = fragments.iter().filter(|f| f.is_some()).count();
+    if present < k {
+        return Err(EcError::TooFewFragments {
+            present,
+            k: matrix.k,
+        });
+    }
+    fragment_len(fragments.iter().flatten().copied())
 }
 
 /// An engine a profile selected.
@@ -378,6 +453,30 @@ impl Engine {
     ) -> Result<Vec<Vec<u8>>, EcError> {
         match self {
             Engine::Software(e) => e.reconstruct(matrix, fragments),
+        }
+    }
+
+    /// [`SoftwareEngine::encode_into`]'s contract on the selected engine.
+    pub fn encode_into(
+        &self,
+        matrix: &ParityMatrix,
+        data: &[&[u8]],
+        parity: &mut [&mut [u8]],
+    ) -> Result<(), EcError> {
+        match self {
+            Engine::Software(e) => e.encode_into(matrix, data, parity),
+        }
+    }
+
+    /// [`SoftwareEngine::reconstruct_into`]'s contract on the selected engine.
+    pub fn reconstruct_into(
+        &self,
+        matrix: &ParityMatrix,
+        fragments: &[Option<&[u8]>],
+        out: &mut [&mut [u8]],
+    ) -> Result<Reconstruction, EcError> {
+        match self {
+            Engine::Software(e) => e.reconstruct_into(matrix, fragments, out),
         }
     }
 }

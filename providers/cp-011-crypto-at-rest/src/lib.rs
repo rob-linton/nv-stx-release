@@ -131,6 +131,11 @@ fn check_aad(aad: &[u8]) -> Result<(), EngineError> {
 }
 
 /// The software AES-256-GCM engine (aws-lc-rs).
+///
+/// It holds no state and no per-object registration: a caller selects it once per plan and calls it per record or per
+/// batch (SEAM-16 INV-EXT-41). The in-place calls ([`SoftwareEngine::seal_in_place`], [`SoftwareEngine::open_in_place`])
+/// work in the caller's buffer and make no copy. The only per-record setup is the key schedule of the record's own DEK
+/// (SEAM-15 INV-KEY-13), which the provider-cost benchmark reports as its own row.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareEngine;
 
@@ -149,18 +154,38 @@ impl SoftwareEngine {
             return Err(EngineError::KeyAlgorithm);
         }
         check_aad(aad)?;
-        let key = LessSafeKey::new(key);
         let mut buf = plaintext.to_vec();
-        let tag = key
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad),
-                &mut buf,
-            )
-            .map_err(|_| EngineError::Seal)?;
+        let params = self.seal_in_place(key, nonce, aad, &mut buf)?;
+        Ok((buf, params))
+    }
+
+    /// Seals one record payload in place: `buf` holds the plaintext on entry and the ciphertext (the same length) on
+    /// success; no copy is made. The key is consumed: one key seals exactly one record (SEAM-15 INV-KEY-13). On a
+    /// failure `buf` is zeroed and must not be stored.
+    pub fn seal_in_place(
+        &self,
+        key: UnboundKey,
+        nonce: [u8; NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<AeadParams, EngineError> {
+        // SEAM-15 INV-KEY-13: the key is taken by value and dropped after this one record.
+        if key.algorithm() != &AES_256_GCM {
+            return Err(EngineError::KeyAlgorithm);
+        }
+        check_aad(aad)?;
+        let key = LessSafeKey::new(key);
+        let Ok(tag) = key.seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            buf,
+        ) else {
+            buf.fill(0);
+            return Err(EngineError::Seal);
+        };
         let mut t = [0u8; TAG_LEN];
         t.copy_from_slice(tag.as_ref());
-        Ok((buf, AeadParams { nonce, tag: t }))
+        Ok(AeadParams { nonce, tag: t })
     }
 
     /// Opens one record payload. Plaintext is returned only after the tag verifies; any mismatch is
@@ -176,19 +201,39 @@ impl SoftwareEngine {
             return Err(EngineError::KeyAlgorithm);
         }
         check_aad(aad)?;
-        let mut buf = Vec::with_capacity(ciphertext.len() + TAG_LEN);
-        buf.extend_from_slice(ciphertext);
-        buf.extend_from_slice(&params.tag);
-        let n = key
-            .open_in_place(
+        let mut buf = ciphertext.to_vec();
+        self.open_in_place(key, params, aad, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Opens one record payload in place: `buf` holds the ciphertext on entry and the plaintext on success; no copy is
+    /// made. The tag is verified before success is returned. On any failure `buf` is zeroed (aws-lc-rs leaves it
+    /// "overwritten in an unspecified way"), so no unauthenticated plaintext survives in the caller's buffer.
+    pub fn open_in_place(
+        &self,
+        key: &LessSafeKey,
+        params: &AeadParams,
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<(), EngineError> {
+        if key.algorithm() != &AES_256_GCM {
+            return Err(EngineError::KeyAlgorithm);
+        }
+        check_aad(aad)?;
+        // SEAM-15 INV-KEY-28: decrypted bytes leave only after AEAD verification; a failure leaves zeros, not plaintext
+        if key
+            .open_in_place_separate_tag(
                 Nonce::assume_unique_for_key(params.nonce),
                 Aad::from(aad),
-                &mut buf,
+                &params.tag,
+                buf,
             )
-            .map_err(|_| EngineError::Open)?
-            .len();
-        buf.truncate(n);
-        Ok(buf)
+            .is_err()
+        {
+            buf.fill(0);
+            return Err(EngineError::Open);
+        }
+        Ok(())
     }
 }
 
@@ -233,6 +278,32 @@ impl Engine {
     ) -> Result<Vec<u8>, EngineError> {
         match self {
             Engine::Software(e) => e.open(key, params, aad, ciphertext),
+        }
+    }
+
+    /// [`SoftwareEngine::seal_in_place`]'s contract on the selected engine.
+    pub fn seal_in_place(
+        &self,
+        key: UnboundKey,
+        nonce: [u8; NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<AeadParams, EngineError> {
+        match self {
+            Engine::Software(e) => e.seal_in_place(key, nonce, aad, buf),
+        }
+    }
+
+    /// [`SoftwareEngine::open_in_place`]'s contract on the selected engine.
+    pub fn open_in_place(
+        &self,
+        key: &LessSafeKey,
+        params: &AeadParams,
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<(), EngineError> {
+        match self {
+            Engine::Software(e) => e.open_in_place(key, params, aad, buf),
         }
     }
 }
