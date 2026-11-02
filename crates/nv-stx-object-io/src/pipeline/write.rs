@@ -1,0 +1,521 @@
+//! The write path's stage wiring (SEAM-05 §8 "Pipelining"; W1-W7; D36 rule (b)):
+//!
+//! ```text
+//! input ─► stage (N workers) ─► durability (one group-commit task) ─► publish (M workers) ─► acks
+//!              │ per-object failure ─────────────────────────────────────────────────────────►┘
+//! ```
+//!
+//! Each arrow is a bounded channel, so a slow stage pushes back instead of a queue growing, and each stage has its
+//! own meter. The stage functions are the caller's: in S2b they are CP-014's lane append and `fdatasync` (stage and
+//! flush) and the SEAM-03 `GuardedTxn` publication (publish). This module only orders them.
+//!
+//! - An object is acknowledged only after the flush covering it returned success AND its publication returned
+//!   (SEAM-05 INV-IO-01). A failed flush fails every object of its batch, and none of them is published.
+//! - A per-object failure is a value on the ack channel, never a stage error, so one object never stops the path.
+//! - Publish is called at most once per object, and only after a successful flush. The engine never retries it: an
+//!   ambiguous commit is resolved by the caller's `CommitId` reconciliation (SEAM-05 OD-IO-19 (a)).
+//! - If the ack receiver is dropped, the path stops taking new work. Objects already flushed but not yet published
+//!   are never published or acknowledged; they remain staged data for abandoned-staging cleanup (WP-D0-13 task 6).
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::batch::Batch;
+use super::durable::{BatchLimits, spawn_batch_stage};
+// SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
+use super::stage::{channel, spawn_routing_stage, spawn_stage};
+use nv_stx_telemetry::stage::StageMeter;
+
+/// One object's outcome: its key, its logical bytes and the publication's result (or the failure that stopped it).
+#[derive(Debug, Eq, PartialEq)]
+pub struct Ack<K, A, E> {
+    pub key: K,
+    pub bytes: u64,
+    pub result: Result<A, E>,
+}
+
+/// Concurrency and queue depth of each stage.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteConfig {
+    pub stage_workers: usize,
+    pub publish_workers: usize,
+    /// Capacity of each inter-stage channel.
+    pub depth: usize,
+    pub batch: BatchLimits,
+}
+
+/// The three stage meters, named by SEAM-18 §3.12.1's closed write set: a bench line reports them as
+/// `Stage::{Stage, Durability, Publish}` with `Dir::Write` (`nv_stx_telemetry::stage::StageLine`).
+#[derive(Clone, Debug)]
+pub struct WriteMeters {
+    pub stage: Arc<StageMeter>,
+    pub durability: Arc<StageMeter>,
+    pub publish: Arc<StageMeter>,
+}
+
+/// A running write path: send objects on `input`, read outcomes from `acks`.
+///
+/// Read `acks` concurrently with sending on `input` (a separate task). Every channel is bounded, so a caller that
+/// sends everything before reading stalls once the path holds its capacity: that is the backpressure, not a leak.
+#[derive(Debug)]
+pub struct WritePath<I, K, A, E> {
+    pub input: mpsc::Sender<I>,
+    pub acks: mpsc::Receiver<Ack<K, A, E>>,
+    pub meters: WriteMeters,
+    pub tasks: WriteTasks,
+}
+
+/// The path's tasks. They end once `input` is dropped and every object has been handed on.
+#[derive(Debug)]
+pub struct WriteTasks {
+    stage: JoinHandle<Result<(), Infallible>>,
+    durability: JoinHandle<()>,
+    publish: JoinHandle<Result<(), Infallible>>,
+}
+
+impl WriteTasks {
+    /// Wait for every stage to end. A stage that panicked re-raises its panic here.
+    pub async fn join(self) {
+        let resume = |e: tokio::task::JoinError| std::panic::resume_unwind(e.into_panic());
+        if let Err(e) = self.stage.await {
+            resume(e);
+        }
+        if let Err(e) = self.durability.await {
+            resume(e);
+        }
+        if let Err(e) = self.publish.await {
+            resume(e);
+        }
+    }
+}
+
+fn acked_bytes<K, A, E>(a: &Ack<K, A, E>) -> u64 {
+    if a.result.is_ok() { a.bytes } else { 0 }
+}
+
+/// Start the write path.
+///
+/// - `stage` writes one object's records (not yet durable) and returns the staged record, or the object's key and
+///   failure.
+/// - `flush` makes a batch of staged records durable with one flush and returns the batch with the outcome.
+/// - `publish` publishes one durable object and returns its acknowledgement value.
+/// - `bytes_of` and `key_of` read a staged record's logical bytes and key.
+#[allow(clippy::too_many_arguments)]
+pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
+    cfg: WriteConfig,
+    bytes_of: fn(&S) -> u64,
+    key_of: fn(&S) -> K,
+    stage: St,
+    flush: Fl,
+    publish: Pu,
+) -> WritePath<I, K, A, E>
+where
+    I: Send + 'static,
+    S: Send + 'static,
+    K: Send + 'static,
+    A: Send + 'static,
+    E: Clone + Send + 'static,
+    St: Fn(I) -> StFut + Send + Sync + 'static,
+    StFut: Future<Output = Result<S, (K, E)>> + Send,
+    Fl: Fn(Batch<S>) -> FlFut + Send + Sync + 'static,
+    FlFut: Future<Output = (Batch<S>, Result<(), E>)> + Send,
+    Pu: Fn(S) -> PuFut + Send + Sync + 'static,
+    PuFut: Future<Output = Result<A, E>> + Send,
+{
+    let meters = WriteMeters {
+        stage: Arc::new(StageMeter::new()),
+        durability: Arc::new(StageMeter::new()),
+        publish: Arc::new(StageMeter::new()),
+    };
+    let (input, in_rx) = channel::<I>(cfg.depth);
+    let (dur_tx, dur_rx) = channel::<S>(cfg.depth);
+    let (pub_tx, pub_rx) = channel::<(S, Result<(), E>)>(cfg.depth);
+    let (ack_tx, acks) = channel::<Ack<K, A, E>>(cfg.depth);
+
+    let failed = ack_tx.clone();
+    let stage = spawn_routing_stage(
+        meters.stage.clone(),
+        cfg.stage_workers,
+        in_rx,
+        dur_tx,
+        bytes_of,
+        move |item| {
+            let fut = stage(item);
+            let failed = failed.clone();
+            async move {
+                match fut.await {
+                    Ok(staged) => Ok::<_, Infallible>(Some(staged)),
+                    Err((key, e)) => {
+                        // a closed ack channel means nobody is waiting: the failure has nobody to tell
+                        let _ = failed
+                            .send(Ack {
+                                key,
+                                bytes: 0,
+                                result: Err(e),
+                            })
+                            .await;
+                        Ok(None)
+                    }
+                }
+            }
+        },
+    );
+
+    let durability = spawn_batch_stage(
+        meters.durability.clone(),
+        dur_rx,
+        pub_tx,
+        bytes_of,
+        cfg.batch,
+        flush,
+    );
+
+    let publish = spawn_stage(
+        meters.publish.clone(),
+        cfg.publish_workers,
+        pub_rx,
+        ack_tx,
+        acked_bytes::<K, A, E>,
+        move |(staged, flushed): (S, Result<(), E>)| {
+            let key = key_of(&staged);
+            let bytes = bytes_of(&staged);
+            // SEAM-05 INV-IO-01: publish only what the covering flush made durable; a failed flush publishes nothing
+            let published = flushed.map(|()| publish(staged));
+            async move {
+                let result = match published {
+                    Ok(fut) => fut.await,
+                    Err(e) => Err(e),
+                };
+                Ok::<_, Infallible>(Ack { key, bytes, result })
+            }
+        },
+    );
+
+    WritePath {
+        input,
+        acks,
+        meters,
+        tasks: WriteTasks {
+            stage,
+            durability,
+            publish,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Ev {
+        Staged(u32),
+        Flushed(u32),
+        Published(u32),
+        Acked(u32),
+    }
+
+    type Log = Arc<Mutex<Vec<Ev>>>;
+
+    fn cfg(max_items: usize, workers: usize) -> WriteConfig {
+        WriteConfig {
+            stage_workers: workers,
+            publish_workers: workers,
+            depth: 8,
+            batch: BatchLimits {
+                max_items,
+                max_bytes: u64::MAX,
+                linger: Duration::from_millis(1),
+            },
+        }
+    }
+
+    fn ten(_: &u32) -> u64 {
+        10
+    }
+
+    fn key(s: &u32) -> u32 {
+        *s
+    }
+
+    /// Run `n` objects through a path whose flush fails for the batches in `fail_batches` and whose publish fails for
+    /// the keys in `fail_publish`; returns the event log, the acks by key and the publish call count.
+    async fn run(
+        n: u32,
+        max_items: usize,
+        workers: usize,
+        fail_batches: &'static [usize],
+        fail_publish: &'static [u32],
+    ) -> (Vec<Ev>, Vec<Ack<u32, u32, &'static str>>, usize) {
+        let log: Log = Arc::default();
+        let batches = Arc::new(AtomicUsize::new(0));
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (l1, l2, l3) = (log.clone(), log.clone(), log.clone());
+        let p2 = publishes.clone();
+        let mut path = start_write_path(
+            cfg(max_items, workers),
+            ten,
+            key,
+            move |i: u32| {
+                l1.lock().unwrap().push(Ev::Staged(i));
+                async move { Ok::<u32, (u32, &'static str)>(i) }
+            },
+            move |b: Batch<u32>| {
+                let nth = batches.fetch_add(1, Ordering::SeqCst);
+                let fail = fail_batches.contains(&nth);
+                let l2 = l2.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    if !fail {
+                        l2.lock()
+                            .unwrap()
+                            .extend(b.items().iter().map(|i| Ev::Flushed(*i)));
+                    }
+                    (b, if fail { Err("EIO") } else { Ok(()) })
+                }
+            },
+            move |s: u32| {
+                p2.fetch_add(1, Ordering::SeqCst);
+                let l3 = l3.clone();
+                async move {
+                    l3.lock().unwrap().push(Ev::Published(s));
+                    if fail_publish.contains(&s) {
+                        Err("COMMIT")
+                    } else {
+                        Ok(s * 100)
+                    }
+                }
+            },
+        );
+        let input = path.input.clone();
+        let feeder = tokio::spawn(async move {
+            for i in 0..n {
+                input.send(i).await.unwrap();
+            }
+        });
+        drop(path.input);
+        let mut acks = Vec::new();
+        let mut seen = 0;
+        while seen < n {
+            let a = path
+                .acks
+                .recv()
+                .await
+                .expect("every object is acknowledged");
+            log.lock().unwrap().push(Ev::Acked(a.key));
+            acks.push(a);
+            seen += 1;
+        }
+        feeder.await.unwrap();
+        // the feeder's sender was the last input: the path drains and ends
+        assert!(path.acks.recv().await.is_none());
+        path.tasks.join().await;
+        acks.sort_by_key(|a| a.key);
+        let events = log.lock().unwrap().clone();
+        (events, acks, publishes.load(Ordering::SeqCst))
+    }
+
+    fn pos(log: &[Ev], e: Ev) -> Option<usize> {
+        log.iter().position(|x| *x == e)
+    }
+
+    /// INV-IO-01 order for every object: staged < flushed < published < acked. PRESERVE: every object succeeds with
+    /// its publication's value and its bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_ack_follows_its_flush_and_its_publication() {
+        let (log, acks, publishes) = run(200, 8, 4, &[], &[]).await;
+        assert_eq!(acks.len(), 200);
+        assert_eq!(publishes, 200, "publish exactly once per object");
+        for (i, a) in acks.iter().enumerate() {
+            let k = u32::try_from(i).unwrap();
+            assert_eq!(a.key, k);
+            assert_eq!((a.bytes, &a.result), (10, &Ok(k * 100)));
+            let s = pos(&log, Ev::Staged(k)).unwrap();
+            let f = pos(&log, Ev::Flushed(k)).expect("flushed");
+            let p = pos(&log, Ev::Published(k)).unwrap();
+            let c = pos(&log, Ev::Acked(k)).unwrap();
+            assert!(s < f && f < p && p < c, "object {k}: {s} {f} {p} {c}");
+        }
+    }
+
+    /// DENY: the objects of a failed flush are all failed with its error and none is published. PRESERVE: every other
+    /// object is published and succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_flush_fails_its_objects_and_publishes_none() {
+        // one worker per stage and batches of exactly 4, so batch 1 is objects 4..8
+        let (log, acks, publishes) = run(12, 4, 1, &[1], &[]).await;
+        for a in &acks {
+            let in_failed = (4..8).contains(&a.key);
+            if in_failed {
+                assert_eq!(a.result, Err("EIO"), "object {}", a.key);
+                assert!(pos(&log, Ev::Published(a.key)).is_none());
+            } else {
+                assert_eq!(a.result, Ok(a.key * 100), "object {}", a.key);
+            }
+        }
+        assert_eq!(publishes, 8);
+    }
+
+    /// DENY: a failed publication fails only its object. PRESERVE: the rest of its batch succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_publication_fails_only_its_object() {
+        let (_, acks, publishes) = run(16, 4, 2, &[], &[5]).await;
+        assert_eq!(publishes, 16, "no retry: one call per object");
+        for a in &acks {
+            if a.key == 5 {
+                assert_eq!(a.result, Err("COMMIT"));
+            } else {
+                assert_eq!(a.result, Ok(a.key * 100));
+            }
+        }
+    }
+
+    /// A staging failure goes straight to the acks and never reaches the flush or the publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staging_failure_is_acknowledged_as_failed_and_never_flushed() {
+        let flushed = Arc::new(Mutex::new(Vec::new()));
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (f2, p2) = (flushed.clone(), publishes.clone());
+        let mut path = start_write_path(
+            cfg(2, 1),
+            ten,
+            key,
+            |i: u32| async move { if i == 1 { Err((i, "ENOSPC")) } else { Ok(i) } },
+            move |b: Batch<u32>| {
+                f2.lock().unwrap().extend_from_slice(b.items());
+                async move { (b, Ok(())) }
+            },
+            move |s: u32| {
+                p2.fetch_add(1, Ordering::SeqCst);
+                async move { Ok::<u32, &'static str>(s) }
+            },
+        );
+        for i in 0..3 {
+            path.input.send(i).await.unwrap();
+        }
+        drop(path.input);
+        let mut acks = Vec::new();
+        while let Some(a) = path.acks.recv().await {
+            acks.push(a);
+        }
+        path.tasks.join().await;
+        acks.sort_by_key(|a| a.key);
+        assert_eq!(
+            acks,
+            vec![
+                Ack {
+                    key: 0,
+                    bytes: 10,
+                    result: Ok(0)
+                },
+                Ack {
+                    key: 1,
+                    bytes: 0,
+                    result: Err("ENOSPC")
+                },
+                Ack {
+                    key: 2,
+                    bytes: 10,
+                    result: Ok(2)
+                },
+            ]
+        );
+        assert_eq!(*flushed.lock().unwrap(), vec![0, 2]);
+        assert_eq!(publishes.load(Ordering::SeqCst), 2);
+    }
+
+    /// With nobody reading the acks, nothing is published: the publish stage sees its output closed and stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_published_once_the_acks_are_dropped() {
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let p2 = publishes.clone();
+        let path = start_write_path(
+            cfg(2, 2),
+            ten,
+            key,
+            |i: u32| async move { Ok::<u32, (u32, ())>(i) },
+            |b: Batch<u32>| async move { (b, Ok(())) },
+            move |s: u32| {
+                p2.fetch_add(1, Ordering::SeqCst);
+                async move { Ok::<u32, ()>(s) }
+            },
+        );
+        drop(path.acks);
+        for i in 0..20 {
+            // the input may close early once the path has stopped; that is the expected outcome
+            if path.input.send(i).await.is_err() {
+                break;
+            }
+        }
+        drop(path.input);
+        path.tasks.join().await;
+        assert_eq!(publishes.load(Ordering::SeqCst), 0);
+    }
+
+    /// Backpressure: while the flush is stalled, the path takes only a bounded number of objects (the channels, the
+    /// workers and two batches), and the stage records time blocked on its output. PRESERVE: once the flush is
+    /// released, every object is acknowledged.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_flush_bounds_what_the_path_takes() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let g2 = gate.clone();
+        let c = cfg(4, 2);
+        let mut path = start_write_path(
+            c,
+            ten,
+            key,
+            |i: u32| async move { Ok::<u32, (u32, ())>(i) },
+            move |b: Batch<u32>| {
+                let g = g2.clone();
+                async move {
+                    g.acquire().await.unwrap().forget();
+                    (b, Ok(()))
+                }
+            },
+            |s: u32| async move { Ok::<u32, ()>(s) },
+        );
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (input, s2) = (path.input.clone(), sent.clone());
+        drop(path.input);
+        let feeder = tokio::spawn(async move {
+            for i in 0..1_000 {
+                input.send(i).await.unwrap();
+                s2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // the paused clock advances only once every task is idle, so the feeder is blocked by now
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let taken = sent.load(Ordering::SeqCst);
+        // input channel + stage workers + stage→durability channel + the batch being flushed + the batch filling
+        let bound = c.depth + c.stage_workers + c.depth + 2 * c.batch.max_items;
+        assert!(
+            taken > 0 && taken <= bound,
+            "took {taken} objects with the flush stalled; bound {bound}"
+        );
+        gate.add_permits(10_000);
+        let mut acked = 0;
+        while let Some(a) = path.acks.recv().await {
+            assert!(a.result.is_ok());
+            acked += 1;
+        }
+        feeder.await.unwrap();
+        path.tasks.join().await;
+        assert_eq!(acked, 1_000);
+        // blocked time is recorded when a blocked send completes, so it is read after the release: the stage's sends
+        // into the full stage→durability channel waited on the stalled flush
+        let s = path.meters.stage.snapshot();
+        assert!(
+            s.blocked_out_ns > 0,
+            "the stage never saw backpressure: {s:?}"
+        );
+        assert_eq!(s.ops, 1_000);
+    }
+}
