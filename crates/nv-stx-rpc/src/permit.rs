@@ -5,6 +5,7 @@
 //! ([`sign_permit`], the lb) and the verifier ([`verify_permit`], storage) both call it, so the two cannot drift.
 
 use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroize;
 
 use crate::exec::{
@@ -25,6 +26,10 @@ pub const PERMIT_KEY_REF_LEN: usize = 16;
 pub const PERMIT_TAG_LEN: usize = 32;
 /// `PermitTarget` kind code of a Put in the MAC input.
 const TARGET_PUT: u8 = 1;
+
+/// The system RNG failed while generating a permit key ([`PermitKey::generate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RandomUnavailable;
 
 /// A session's permit key, named by (`key_ref`, `generation`). The key bytes are secret: `Debug` never shows them,
 /// and they are zeroized on drop (§3.6 rule 14, §7).
@@ -47,6 +52,21 @@ impl PermitKey {
             generation,
             key,
         }
+    }
+
+    /// A fresh key for a new session (storage, the acceptor): a random name and a random key from the system RNG
+    /// (aws-lc-rs `SystemRandom`), at the given session epoch. An RNG failure is an error, never a fallback: the
+    /// session then has no permit key and storage must not accept the session (§3.6 rule 14).
+    pub fn generate(generation: core::num::NonZeroU64) -> Result<Self, RandomUnavailable> {
+        let rng = SystemRandom::new();
+        let mut key = Self {
+            key_ref: [0; PERMIT_KEY_REF_LEN],
+            generation,
+            key: [0; PERMIT_KEY_LEN],
+        };
+        rng.fill(&mut key.key_ref).map_err(|_| RandomUnavailable)?;
+        rng.fill(&mut key.key).map_err(|_| RandomUnavailable)?;
+        Ok(key)
     }
 
     /// The key's name (`HELLO_ACK.permit_key_ref`, `PermitAuth.key_ref`).

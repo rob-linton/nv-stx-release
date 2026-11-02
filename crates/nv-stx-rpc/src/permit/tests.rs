@@ -245,6 +245,26 @@ fn the_input_rejects_what_it_cannot_encode() {
 }
 
 #[test]
+fn generated_keys_are_fresh_and_sign() {
+    let g = NonZeroU64::new(9).expect("nz");
+    let (a, b) = (
+        PermitKey::generate(g).expect("rng"),
+        PermitKey::generate(g).expect("rng"),
+    );
+    assert_eq!(a.generation(), g);
+    // Two sessions never share a name or a key (2^-128 odds of a false failure).
+    assert_ne!(a.key_ref(), b.key_ref());
+    assert_ne!(a, b);
+    assert_ne!(a.key_ref(), &[0; 16]);
+    assert!(format!("{a:?}").contains("<redacted>"));
+    // A permit signed with a generated key verifies under it and not under another.
+    let mut p = unsigned();
+    sign_permit(&mut p, &a).expect("sign");
+    assert_eq!(check(&p, &a), Ok(()));
+    assert_eq!(check(&p, &b), Err(ExecError::PermitKeyUnknown));
+}
+
+#[test]
 fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
     let k = key();
     let shown = format!("{k:?}");
