@@ -268,6 +268,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nv-stx-cp-021-s3"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-locks",
+ "nv-stx-s3",
+]
+
+[[package]]
 name = "nv-stx-dcbor"
 version = "0.1.0"
 dependencies = [
@@ -310,14 +319,26 @@ dependencies = [
 name = "nv-stx-fuzz"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "libfuzzer-sys",
+ "nv-stx-cp-021-s3",
  "nv-stx-dcbor",
  "nv-stx-extension",
  "nv-stx-extension-api",
  "nv-stx-format",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-nvidia",
+ "nv-stx-s3",
+ "nv-stx-types",
  "prost",
+]
+
+[[package]]
+name = "nv-stx-locks"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -349,6 +370,15 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "nv-stx-s3"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]

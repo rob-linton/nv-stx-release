@@ -6,7 +6,9 @@
 #
 # Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
 # (sources in fuzz_targets/<name with underscores>.rs); SEAM-02 §3.16b: dcbor-decode, cose-sign1-parse; SEAM-16
-# CT-EXT-19: ext-worker-session (the broker side of an `nvwk/1` session, WP-M0-15 T1-03).
+# CT-EXT-19: ext-worker-session (the broker side of an `nvwk/1` session, WP-M0-15 T1-03); SEAM-07 CT-S3-09 (CP-021, the
+# operator's nightly-fuzz GO for the S3 parsers): s3-http-head, s3-pct-decode, s3-aws-chunked (#376),
+# s3-sigv4-parse-authorization (#379), s3-sigv4-verify (#366).
 # Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
 # `xtask ci` checks this graph with cargo-deny against fuzz/deny.toml. No publication-age rule (SEAM-01 0.4).
 [workspace]
@@ -36,6 +38,14 @@ nv-stx-dcbor    = { path = "../crates/nv-stx-dcbor" }
 nv-stx-extension     = { path = "../crates/nv-stx-extension" }
 nv-stx-extension-api = { path = "../crates/nv-stx-extension-api" }
 prost                = { version = "=0.14.4", default-features = false, features = ["std", "derive"] }
+# SEAM-07 CT-S3-09: the CP-021 S3 parsers and SigV4 verifier. nv-stx-s3 for the SigV4 bounds; nv-stx-locks and
+# nv-stx-types to build `QualifiedNow`; aws-lc-rs (already in this graph through CP-021) for the independent kSigning
+# HMAC chain of the AWS example in s3-sigv4-verify.
+nv-stx-cp-021-s3 = { path = "../providers/cp-021-s3" }
+nv-stx-s3        = { path = "../crates/nv-stx-s3" }
+nv-stx-locks     = { path = "../crates/nv-stx-locks" }
+nv-stx-types     = { path = "../crates/nv-stx-types" }
+aws-lc-rs        = { version = "=1.18.2", default-features = false, features = ["aws-lc-sys", "alloc"] }   # the root pin
 
 # Historical (1 Nov 2026, before SEAM-01 0.4 removed the 14-day quarantine): libfuzzer-sys's build chain resolved to
 # cc 1.10.0 and find-msvc-tools 0.1.15; fuzz/Cargo.lock holds them at the root lockfile's versions instead
@@ -105,6 +115,41 @@ bench = false
 [[bin]]
 name  = "ext-worker-session"
 path  = "fuzz_targets/ext_worker_session.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "s3-http-head"
+path  = "fuzz_targets/s3_http_head.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "s3-pct-decode"
+path  = "fuzz_targets/s3_pct_decode.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "s3-aws-chunked"
+path  = "fuzz_targets/s3_aws_chunked.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "s3-sigv4-parse-authorization"
+path  = "fuzz_targets/s3_sigv4_parse_authorization.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "s3-sigv4-verify"
+path  = "fuzz_targets/s3_sigv4_verify.rs"
 test  = false
 doc   = false
 bench = false
