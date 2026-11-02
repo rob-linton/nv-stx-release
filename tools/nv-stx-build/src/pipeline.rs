@@ -197,6 +197,68 @@ pub fn record_kind(example: bool) -> Option<ArtifactKind> {
     example.then_some(ArtifactKind::Example)
 }
 
+/// The `cargo tree` arguments of the resolved graph that `build` audits: one package (`-p`), one target, `--locked`,
+/// and the caller's feature selection. `check-unsafe` resolves the core-only packages with the same arguments, so its
+/// graph is the one dist builds (SEAM-01 0.21, INV-WS-09).
+pub fn tree_args(
+    package: &str,
+    target: &str,
+    edges: &str,
+    no_default_features: bool,
+    features: &[String],
+) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "tree", "--locked", "-e", edges, "--prefix", "none", "-f", "{p}|{f}", "-p", package,
+        "--target", target,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if no_default_features {
+        a.push("--no-default-features".to_owned());
+    }
+    if !features.is_empty() {
+        a.extend(["--features".to_owned(), features.join(",")]);
+    }
+    a
+}
+
+/// The `cargo build` arguments of one artifact: exactly one package, never `--workspace`, because Cargo unifies
+/// features across the packages of one invocation (SEAM-01 §3.6, INV-WS-09).
+pub fn build_args(spec: &BuildSpec) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "build",
+        "--locked",
+        "--offline",
+        "-p",
+        &spec.package,
+        "--target",
+        &spec.target,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if spec.profile == "release" {
+        a.push("--release".to_owned());
+    } else {
+        a.extend(["--profile".to_owned(), "dev".to_owned()]);
+    }
+    if let Some(bin) = &spec.bin {
+        a.extend(["--bin".to_owned(), bin.clone()]);
+    }
+    if let Some(ex) = &spec.example {
+        a.extend(["--example".to_owned(), ex.clone()]);
+    }
+    if let Some(j) = &spec.jobs {
+        a.extend(["-j".to_owned(), j.clone()]);
+    }
+    if spec.no_default_features {
+        a.push("--no-default-features".to_owned());
+    }
+    if !spec.features.is_empty() {
+        a.extend(["--features".to_owned(), spec.features.join(",")]);
+    }
+    a
+}
+
 /// Builds one artifact into `out` (which the caller created empty): binary, `.build-id` debug file, SBOM,
 /// unsafe/FFI inventory and, last, `build-record.v1.json`. `Ok(false)` means a gate or the compiler failed after
 /// reporting; the caller removes `out`. Progress goes to stderr: a caller's stdout stays its own (`nv-stx-plugin`
@@ -225,26 +287,13 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
         "normal"
     };
     let mut tree = Command::new("cargo");
-    tree.current_dir(root).args([
-        "tree",
-        "--locked",
-        "-e",
-        edges,
-        "--prefix",
-        "none",
-        "-f",
-        "{p}|{f}",
-        "-p",
+    tree.current_dir(root).args(tree_args(
         &spec.package,
-        "--target",
         &spec.target,
-    ]);
-    if spec.no_default_features {
-        tree.arg("--no-default-features");
-    }
-    if !spec.features.is_empty() {
-        tree.args(["--features", &spec.features.join(",")]);
-    }
+        edges,
+        spec.no_default_features,
+        &spec.features,
+    ));
     let nodes = parse_tree(&run_capture(&mut tree)?);
     ok &= record_all(gates.graph(&nodes)?);
     // CT-WS-14: the toolchain that builds is the pinned one, so the record's toolchain.rustc equals the pin of its
@@ -321,35 +370,7 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
         .env("NV_STX_BUILD_PROFILE", &spec.profile)
         .env("NV_STX_LOCK_SHA256", &lock_sha)
         .env("NV_STX_TOOLCHAIN", &rustc_v);
-    b.args([
-        "build",
-        "--locked",
-        "--offline",
-        "-p",
-        &spec.package,
-        "--target",
-        &spec.target,
-    ]);
-    b.args(if spec.profile == "release" {
-        vec!["--release"]
-    } else {
-        vec!["--profile", "dev"]
-    });
-    if let Some(bin) = &spec.bin {
-        b.args(["--bin", bin]);
-    }
-    if let Some(ex) = &spec.example {
-        b.args(["--example", ex]);
-    }
-    if let Some(j) = &spec.jobs {
-        b.args(["-j", j]);
-    }
-    if spec.no_default_features {
-        b.arg("--no-default-features");
-    }
-    if !spec.features.is_empty() {
-        b.args(["--features", &spec.features.join(",")]);
-    }
+    b.args(build_args(spec));
     if !b.status().context("running cargo build")?.success() {
         eprintln!("dist: cargo build failed");
         return Ok(false);
@@ -549,6 +570,104 @@ mod tests {
             e.to_string().contains("`x` reported but is not declared"),
             "{e}"
         );
+    }
+
+    fn spec(features: &[&str], no_default: bool) -> BuildSpec {
+        BuildSpec {
+            package: "nv-stx-agent".into(),
+            target: "aarch64-unknown-linux-gnu".into(),
+            profile: "release".into(),
+            bin: Some("nv-stx-helper".into()),
+            jobs: Some("2".into()),
+            features: declared(features),
+            no_default_features: no_default,
+            ..BuildSpec::default()
+        }
+    }
+
+    /// The non-test part of a source file (everything before its `#[cfg(test)]` module).
+    fn non_test(src: &str) -> &str {
+        src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src)
+    }
+
+    /// CT-WS-07 guard (SEAM-01 0.21, INV-WS-09): the per-package truth of the core-only check rests on dist building
+    /// one package per Cargo invocation. The argument lists are compared with the literal pre-0.21 command lines (an
+    /// independent oracle), each holds exactly one `-p`, followed by the package, and no `--workspace`, `--all` or
+    /// `--exclude`; a source scan proves no other `-p` or `--workspace` literal exists outside the two helpers.
+    #[test]
+    fn ct_ws_07_dist_builds_one_package_per_invocation() {
+        let s = spec(&["generic"], true);
+        assert_eq!(
+            build_args(&s),
+            declared(&[
+                "build",
+                "--locked",
+                "--offline",
+                "-p",
+                "nv-stx-agent",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--release",
+                "--bin",
+                "nv-stx-helper",
+                "-j",
+                "2",
+                "--no-default-features",
+                "--features",
+                "generic",
+            ])
+        );
+        assert_eq!(
+            tree_args(
+                "nv-stx-agent",
+                "x86_64-unknown-linux-gnu",
+                "normal",
+                false,
+                &[]
+            ),
+            declared(&[
+                "tree",
+                "--locked",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}|{f}",
+                "-p",
+                "nv-stx-agent",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ])
+        );
+        let t = tree_args("p", "t", "normal,dev", true, &declared(&["a", "b"]));
+        assert_eq!(
+            t[t.len() - 3..],
+            declared(&["--no-default-features", "--features", "a,b"])
+        );
+        for args in [build_args(&s), build_args(&spec(&[], false)), t] {
+            let ps: Vec<usize> = (0..args.len()).filter(|&i| args[i] == "-p").collect();
+            assert_eq!(ps.len(), 1, "exactly one -p: {args:?}");
+            assert!(
+                !args[ps[0] + 1].starts_with('-'),
+                "-p names a package: {args:?}"
+            );
+            for banned in ["--workspace", "--all", "--exclude"] {
+                assert!(!args.iter().any(|a| a == banned), "{banned} in {args:?}");
+            }
+        }
+        // the source scan: the two helpers hold the only `-p` literals, and nothing names `--workspace`
+        let src = non_test(include_str!("pipeline.rs"));
+        assert_eq!(
+            src.matches("\"-p\"").count(),
+            2,
+            "a cargo invocation outside tree_args/build_args"
+        );
+        assert!(!src.contains("\"--workspace\""));
+        let dist = non_test(include_str!("../../xtask/src/dist.rs"));
+        assert!(!dist.contains("\"--workspace\"") && !dist.contains("\"-p\""));
+        // PRESERVE (the scan can fire): the test half of dist.rs does hold `-p` literals
+        assert!(include_str!("../../xtask/src/dist.rs").contains("\"-p\""));
     }
 
     #[test]

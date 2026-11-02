@@ -192,6 +192,78 @@ pub fn resolve_profile(
     }
 }
 
+/// The Cargo feature selection of one dist build: a generic-host build is the package's named `generic` feature set
+/// (`--no-default-features --features generic`); extra `--features` stay additive and audited (XO ruling R-H).
+pub fn profile_features(
+    record_profile: Option<&str>,
+    no_default_features: bool,
+    features: &[String],
+) -> (bool, Vec<String>) {
+    let mut fs = features.to_vec();
+    if record_profile.is_some() {
+        if !fs.iter().any(|f| f == "generic") {
+            fs.insert(0, "generic".to_owned());
+        }
+        return (true, fs);
+    }
+    (no_default_features, fs)
+}
+
+/// One build `xtask dist` accepts for a package, with no caller-supplied features.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistBuild {
+    /// `card` or `ws`.
+    pub class: String,
+    /// Target triple.
+    pub target: String,
+    /// The record's `deployment_profile` (`None` for `ws` and `bluefield`).
+    pub deployment_profile: Option<String>,
+    /// `--no-default-features`.
+    pub no_default_features: bool,
+    /// `--features`.
+    pub features: Vec<String>,
+}
+
+/// SEAM-01 0.21 (INV-WS-09): every build `xtask dist` accepts for `pkg` on the two server triples: each runs-on class
+/// the package declares, × aarch64 and x86_64, × `bluefield` and `generic-host`, kept exactly when `resolve_class` and
+/// `resolve_profile` accept it, with the features `run` derives. `check-unsafe` resolves the core-only packages over
+/// this matrix, so it checks the graphs dist builds rather than every manifest edge.
+pub fn build_matrix(pkg: &crate::workspace::Pkg) -> Vec<DistBuild> {
+    let declared = pkg.meta_list("targets");
+    let mut out = Vec::new();
+    for class in ["card", "ws"] {
+        if !declared.iter().any(|t| t == class) {
+            continue;
+        }
+        let Ok(class) = resolve_class(Some(class), &declared) else {
+            continue;
+        };
+        for target in [AARCH64, X86_64] {
+            for asked in [None, Some("generic-host")] {
+                let Ok(record) = resolve_profile(
+                    &pkg.name,
+                    &class,
+                    asked,
+                    target,
+                    pkg.features.contains_key("generic"),
+                ) else {
+                    continue;
+                };
+                let (no_default_features, features) =
+                    profile_features(record.as_deref(), false, &[]);
+                out.push(DistBuild {
+                    class: class.clone(),
+                    target: target.to_owned(),
+                    deployment_profile: record,
+                    no_default_features,
+                    features,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// SEAM-01 INV-WS-55 (§3.22, XO rulings R-D and R-H): the per-profile graph audit, both ways. A `generic-host` card
 /// artifact contains no CP-015 and no `nv-stx-nvidia*` crate on either architecture. The other `[native-providers]`
 /// crates (the CP-010..012 software providers) are allowed, since SEAM-16 OD-EXT-31 (a) keeps them with an optional
@@ -498,14 +570,12 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         &o.target,
         pkg.features.contains_key("generic"),
     )?;
-    // a generic-host build is the package's named `generic` feature set; extra --features stay additive and audited
     let mut eo = o.clone();
-    if record_profile.is_some() {
-        eo.no_default_features = true;
-        if !eo.features.iter().any(|f| f == "generic") {
-            eo.features.insert(0, "generic".to_owned());
-        }
-    }
+    (eo.no_default_features, eo.features) = profile_features(
+        record_profile.as_deref(),
+        o.no_default_features,
+        &o.features,
+    );
     let profile = Profile {
         record: record_profile,
         declares_cp015: pkg.features.contains_key("provider-cp-015"),
@@ -630,6 +700,17 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
         let o = self.o;
         let mut audit = Findings::default();
         audit_graph(&o.package, self.class, nodes, &self.layers, &mut audit);
+        // SEAM-01 INV-WS-09: the built graph itself, so features the caller adds are covered too (0.21). A binary
+        // only: an example is never packaged (INV-WS-50) and its `normal,dev` graph may hold test-only unsafe crates.
+        if o.example.is_none() {
+            crate::unsafe_check::audit_core_only_unsafe(
+                &o.package,
+                nodes,
+                &self.ws,
+                &self.layers,
+                &mut audit,
+            );
+        }
         if self.class == "card" {
             audit_profile(
                 &o.package,
@@ -822,6 +903,57 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// SEAM-01 0.21 (CT-WS-07): the matrix `check-unsafe` resolves is exactly the set of builds dist accepts. The
+    /// oracle is the hand-written list from §3.22 (bluefield is aarch64 only; generic-host on both triples needs the
+    /// `generic` set; a ws build names no profile), not `resolve_profile` itself. PRESERVE: every entry is accepted by
+    /// `resolve_profile`. DENY: a package without `generic` gets no generic-host entry, and one with no runs-on class
+    /// gets none at all (which `check-unsafe` reports).
+    #[test]
+    fn ct_ws_07_build_matrix_is_what_dist_accepts() {
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let b = |class: &str, target: &str, generic: bool| DistBuild {
+            class: class.into(),
+            target: target.into(),
+            deployment_profile: generic.then(|| "generic-host".to_owned()),
+            no_default_features: generic,
+            features: if generic { s(&["generic"]) } else { vec![] },
+        };
+        let card = vec![
+            b("card", AARCH64, false),
+            b("card", AARCH64, true),
+            b("card", X86_64, true),
+        ];
+        assert_eq!(build_matrix(&ws.pkgs["nv-stx-agent"]), card);
+        let mut ctl = card.clone();
+        ctl.extend([b("ws", AARCH64, false), b("ws", X86_64, false)]);
+        assert_eq!(build_matrix(&ws.pkgs["nv-stxctl"]), ctl);
+        for e in &ctl {
+            assert_eq!(
+                resolve_profile(
+                    "nv-stxctl",
+                    &e.class,
+                    e.deployment_profile.as_deref(),
+                    &e.target,
+                    true
+                )
+                .unwrap(),
+                e.deployment_profile
+            );
+        }
+        // the derivation `run` uses: a generic-host build is `--no-default-features --features generic,...`
+        assert_eq!(
+            profile_features(Some("generic-host"), false, &s(&["x"])),
+            (true, s(&["generic", "x"]))
+        );
+        assert_eq!(profile_features(None, true, &s(&["x"])), (true, s(&["x"])));
+        // DENY
+        let mut p = ws.pkgs["nv-stx-agent"].clone();
+        p.features.remove("generic");
+        assert_eq!(build_matrix(&p), vec![b("card", AARCH64, false)]);
+        p.meta = Some(serde_json::json!({"targets": []}));
+        assert!(build_matrix(&p).is_empty());
     }
 
     #[test]
