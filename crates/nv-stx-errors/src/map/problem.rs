@@ -18,7 +18,8 @@ use serde::de::Error as _;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Effect, ErrorKind, RetryClass};
+use crate::registry::{CodeEntry, lookup, lookup_name};
+use crate::{Effect, ErrorKind, NvStxError, RetryClass};
 
 /// Prefix of `type`: the member is `urn:nv-stx:problem:<code>` (SEAM-20 §3.21).
 pub const TYPE_PREFIX: &str = "urn:nv-stx:problem:";
@@ -169,6 +170,10 @@ pub enum ProblemRuleViolation {
     ConcealedDetailCode,
     /// A `commit` reconcile reference is operator-only (SEAM-20 §3.21); a tenant caller needs an own-scope one.
     OperatorOnlyReconcile,
+    /// `status` is not the document's management status (SEAM-20 §3.21): the registered `detail_code`'s approved
+    /// per-code override when it has one, otherwise the status of the `code` kind (413 is also allowed for
+    /// `limit_exceeded`, the §3.21 400 row's call-site choice).
+    StatusMismatch,
 }
 
 /// Registered codes whose names are never rendered as `detail_code` (SEAM-20 §3.9; `schemas/errors/err.v1.toml`).
@@ -192,11 +197,29 @@ pub fn is_request_id(s: &str) -> bool {
     }
 }
 
+/// The management HTTP status of a registered code (SEAM-20 §3.21): its approved per-code override, else its kind's
+/// status ([`http_status`]). This is the problem document's `status` only; S3, RPC and CLI renderings stay kind-based.
+pub const fn http_status_for(entry: &CodeEntry) -> u16 {
+    match entry.http_override() {
+        Some(s) => s,
+        None => http_status(entry.kind()),
+    }
+}
+
+/// The management HTTP status of an error: [`http_status_for`] its registered code, or its kind's status when the code
+/// is not registered here (a peer's newer code decodes to its kind, SEAM-20 §3.22).
+pub fn http_status_of(err: &NvStxError) -> u16 {
+    match lookup(err.code()) {
+        Some(e) => http_status_for(e),
+        None => http_status(err.kind()),
+    }
+}
+
 /// The management HTTP status of a kind (SEAM-20 §3.21 "Management HTTP status per kind"; OD-ERR-04).
 ///
-/// No per-code override is applied: the §3.21 approved-override list needs a fragment `http` field, and this
-/// registry version approves none (the `errors-registry` generator refuses any). No kind maps to 429 by default.
-/// The 400 row's "413 when the body itself is too large" is a call-site choice for `limit_exceeded`, not this table.
+/// Kind-only: a code's approved per-code override (§3.21 approved list, the fragment's `http` field) is applied by
+/// [`http_status_for`], never here, so no kind maps to 429. The 400 row's "413 when the body itself is too large" is a
+/// call-site choice for `limit_exceeded`, not this table.
 pub const fn http_status(kind: ErrorKind) -> u16 {
     use ErrorKind as K;
     match kind {
@@ -253,6 +276,9 @@ impl ProblemRuleViolation {
             Self::RequestIdInvalid => "problem request_id is not an rq_ RequestId text form",
             Self::ConcealedDetailCode => "a concealed code is never rendered as detail_code",
             Self::OperatorOnlyReconcile => "a commit reconcile reference is operator-only",
+            Self::StatusMismatch => {
+                "problem status is not the detail_code's management status (SEAM-20 §3.21)"
+            }
         }
     }
 }
@@ -286,6 +312,23 @@ impl Problem {
             .is_some_and(|c| CONCEALED_CODES.contains(&c))
         {
             return Err(ProblemRuleViolation::ConcealedDetailCode);
+        }
+        // SEAM-20 OD-ERR-04: §3.21, the status is the registered detail_code's approved per-code override when it has one, and
+        // otherwise the status of the kind the document renders as `code` (which may differ from the detail_code's own
+        // kind, as OD-ERR-18 renders quorum loss), with the 400 row's 413 for a body too large.
+        let overridden = self
+            .detail_code
+            .as_deref()
+            .and_then(lookup_name)
+            .and_then(CodeEntry::http_override);
+        let kind = ErrorKind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.public_code() == self.code);
+        let expected = overridden.or(kind.map(http_status));
+        let body_too_large = kind == Some(ErrorKind::LimitExceeded) && self.status == 413;
+        if expected.is_some_and(|s| s != self.status) && !(overridden.is_none() && body_too_large) {
+            return Err(ProblemRuleViolation::StatusMismatch);
         }
         match self.effect {
             // SEAM-20 INV-ERR-13: an unknown effect always carries the identity to reconcile by.

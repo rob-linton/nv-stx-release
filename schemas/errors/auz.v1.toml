@@ -4,10 +4,9 @@ x-nv-stx-seam-version = "0.11"
 # SEAM-14 authn-authz codes, domain 0x0E (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-14 §6. Kind and retry: the SEAM-14 0.9 §6 kind-and-retry table. It agrees with each SEAM-20 §3.6 AUZ
 # seed row and supersedes those seeds. Effect `none` for every code: none is raised after execution starts.
-# Ordinals follow that table's order. AUZ_RATE_LIMITED (overloaded, backoff, the SEAM-20 §3.21 approved `http = 429`
-# override) is not registered yet, because this generator accepts no http override. It takes the next free ordinal
-# once the generator supports the §3.21 approved list (SEAM-20 §3.6: "a code classified later takes the next free
-# ordinal"). Messages never name an account, tenant or credential (INV-AUZ-41); concealment of foreign-scope
+# Ordinals 1-29 follow that table's order. AUZ_RATE_LIMITED (overloaded, backoff, the SEAM-20 §3.21 approved
+# `http = 429` override) waited for the generator's §3.21 support and took the next free ordinal, 30 (SEAM-20 §3.6:
+# "a code classified later takes the next free ordinal"; signed off by the SEAM-14 owner). Messages never name an account, tenant or credential (INV-AUZ-41); concealment of foreign-scope
 # identifiers is the renderers' job (SEAM-20 §3.9). Names, ordinals and kinds are append-only (INV-ERR-03).
 # `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/auz.rs; never edit the generated file by hand.
@@ -391,3 +390,17 @@ message        = "This SID is already mapped to a different subject in this name
 status         = "active"
 since          = "0.9"
 source         = "SEAM-14 §6, §3.14"
+
+[[code]]
+name           = "AUZ_RATE_LIMITED"
+ordinal        = 30
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "auz.rate_limited"
+message        = "Too many sign-in attempts; retry later."
+status         = "active"
+since          = "0.11"
+http           = 429
+source         = "SEAM-14 §6, §3.5.1 (the same response for existing and unknown accounts); the next free ordinal, signed off by the SEAM-14 owner (nv-stx7, 3 November 2026); SEAM-20 §3.21 approved http = 429"

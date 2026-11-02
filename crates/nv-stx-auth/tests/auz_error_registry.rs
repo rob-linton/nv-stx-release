@@ -41,15 +41,19 @@ fn auz_codes_are_registered_with_the_section_6_kind_and_retry() {
     );
     let mut ordinal = 0u16;
     for (code, kind, retry) in &table {
+        let e = lookup_name(code).unwrap_or_else(|| panic!("{code} is not registered"));
         if code == "AUZ_RATE_LIMITED" {
-            // waits for the generator's SEAM-20 §3.21 `http = 429` support; never registered without it
-            assert!(
-                lookup_name(code).is_none(),
-                "{code} registered before its http override exists"
-            );
+            // classified later, so it took the next free ordinal (30) once the generator gained SEAM-20 §3.21
+            // per-code http support, and it carries the approved `http = 429` (signed off by the SEAM-14 owner)
+            assert_eq!(e.kind().public_code(), kind, "{code}: kind");
+            assert_eq!(e.retry().name(), retry, "{code}: retry");
+            assert_eq!(e.code().domain(), 0x0E, "{code}: domain");
+            assert_eq!(e.code().ordinal(), 30, "{code}: ordinal");
+            assert_eq!(e.http_override(), Some(429), "{code}: http");
             continue;
         }
-        let e = lookup_name(code).unwrap_or_else(|| panic!("{code} is not registered"));
+        // every other AUZ code renders its kind's management status
+        assert_eq!(e.http_override(), None, "{code}: http");
         assert_eq!(e.kind().public_code(), kind, "{code}: kind");
         assert_eq!(e.retry().name(), retry, "{code}: retry");
         assert!(
@@ -57,7 +61,7 @@ fn auz_codes_are_registered_with_the_section_6_kind_and_retry() {
             "{code}: retry_allowed"
         );
         assert_eq!(e.code().domain(), 0x0E, "{code}: domain");
-        // ordinals follow the table order (AUZ_RATE_LIMITED skipped, next free later)
+        // ordinals 1-29 follow the table order (AUZ_RATE_LIMITED skipped: it took the next free, 30)
         ordinal += 1;
         assert_eq!(e.code().ordinal(), ordinal, "{code}: ordinal");
     }
@@ -66,7 +70,7 @@ fn auz_codes_are_registered_with_the_section_6_kind_and_retry() {
         .filter(|e| e.code().domain() == 0x0E)
         .map(|e| e.name())
         .collect();
-    assert_eq!(registered.len(), 29);
+    assert_eq!(registered.len(), 30);
     for name in registered {
         assert!(
             table.iter().any(|(c, _, _)| c == name),
