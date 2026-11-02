@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/telemetry/stage-meter.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-18",
+  "x-nv-stx-seam-version": "0.9",
+  "title": "nv-stx stage-meter bench line (nv-stx.stage-meter.v1), SEAM-18 §3.12.1",
+  "description": "One JSON object per stdout line from a benchmark or bed probe. Counters are cumulative from the meter's start; peak_depth is a level; t_ns is the emitter's monotonic time. The key order (schema, run, seq, t_ns, dir, stage, concurrency, bytes, ops, busy_ns, wait_in_ns, blocked_out_ns, peak_depth) is fixed by the writer, nv_stx_telemetry::stage::write_line; JSON Schema cannot express it, so readers must not depend on it. Derivations and NO DATA rules are in SEAM-18 §3.12.1. Golden lines: schemas/telemetry/fixtures/stage-meter/.",
+  "type": "object",
+  "required": ["schema", "run", "seq", "t_ns", "dir", "stage", "concurrency", "bytes", "ops", "busy_ns", "wait_in_ns", "blocked_out_ns", "peak_depth"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "nv-stx.stage-meter.v1" },
+    "run": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+    "seq": { "$ref": "#/$defs/u64" },
+    "t_ns": { "$ref": "#/$defs/u64" },
+    "dir": { "enum": ["write", "read"] },
+    "stage": { "enum": ["ingest", "transform", "stage", "durability", "publish", "ack", "resolve", "plan", "read", "verify", "decode", "emit"] },
+    "concurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "bytes": { "$ref": "#/$defs/u64" },
+    "ops": { "$ref": "#/$defs/u64" },
+    "busy_ns": { "$ref": "#/$defs/u64" },
+    "wait_in_ns": { "$ref": "#/$defs/u64" },
+    "blocked_out_ns": { "$ref": "#/$defs/u64" },
+    "peak_depth": { "$ref": "#/$defs/u64" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "dir": { "const": "write" } }, "required": ["dir"] },
+      "then": { "properties": { "stage": { "enum": ["ingest", "transform", "stage", "durability", "publish", "ack"] } } }
+    },
+    {
+      "if": { "properties": { "dir": { "const": "read" } }, "required": ["dir"] },
+      "then": { "properties": { "stage": { "enum": ["resolve", "plan", "read", "verify", "decode", "emit"] } } }
+    }
+  ],
+  "$defs": {
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+  }
+}

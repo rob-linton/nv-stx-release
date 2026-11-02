@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-18 / telemetry-audit / TEL |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-telemetry-audit/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (S3 root spans and request IDs, namespace-private LB metrics, access/authentication audit through the kernel, relay transfer counters as a producer; its BlueField hosts the CP-020 rack fast publisher as a resource-bounded companion process). **nv-stx-storage** (kernel mandatory audit admission and ordering, outbox audit events, the audit sealer, protected spool, storage/worker/adapter transfer counters, placement-aggregate events). **nv-stx-kms** (durable KMS audit committed through its quorum, namespace-private KMS/HSM metrics with bounded labels, key-operation spans without secrets). **nv-stx-agent** with the built-in management host (node host audit journal, local logs, footprint/health reporting, observability and audit routes, SSE relay of the reliable 1 Hz stream, fast-session ticket issue, SSH/OS audit reconciliation, development captures; starts no collector by default). **nv-stx-console** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; headless console and PDK backend: console registry/rollout audit, carries development traces/logs/bundles over the registered channel; not on the 30 Hz path, OD-TEL-02). **nv-stx-verifier** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; attestation and admission audit, reliable admission telemetry; never a 30 Hz source). **nv-stx-helper** and **nv-stx-updater** (SEAM-19 §3.5 root oneshots launched by systemd path units for nv-stx-agent: nv-stx-agent records their privileged-action outcomes on the host journal as `dep.helper.*` and `dep.upgrade.*`; the updater's step journal is reconciled into it after restart). **`nv-stx-provider@nvi-*`** NVIDIA adapter processes (SEAM-26: vendor observations and `nvp.*` audit producers through nv-stx-agent). **Extension host and isolated plugin workers** (hook spans and metrics, `host.emit_metric`/`host.log`, scoped audit provenance; plugin output is untrusted). **CP-006** telemetry export and **CP-020** rack telemetry product-service providers (`nv-stx-provider@cp-006`, `nv-stx-provider@cp-020` in its collector, publisher and baseline roles). **CP-023** (management authority that commits the assignment descriptor and serves product-scope audit queries), **CP-005** (backup checkpoint audit and RPO lag). **nv-stxctl** (audit/log/metric/trace queries; the MVP CLI consumer of both live channels). **nv-stx-plugin** and **pdk-mcp** (causal explanations, bounded trace/log queries, reproduction bundles). Third parties: TiKV/PD (metrics source; stores outbox and sealed audit through CP-019), HAProxy (measured separately, opaque health only, cannot carry QUIC), NVIDIA DOCA counters, DOCA Telemetry Service/Exporter, Flow Inspector and Firefly (vendor sources through SEAM-26 adapters), OTLP/Prometheus collectors and audit sinks, browsers (later graphical console) |
 | Owning crates | `crates/nv-stx-telemetry/` (owner, L1: record/envelope/registry types, codecs, trace context, traffic accounting types, live-stream frame codecs, rate/merge rules, `TelemetrySource`/`Publisher`/`ExportSink` traits); `crates/nv-stx-kernel/` module `resources::audit` (co-owner: mandatory audit admission, ordering, protected spool, reserve tiers, sealing; MVP §16 L1085, §20 L1438); `providers/cp-006-telemetry-export/` (implementing provider: export, formatting, reports, alerts, audit delivery); `providers/cp-020-rack-telemetry/` (implementing provider: collectors, assignment planner, rack fast publishers, reliable 1 Hz baseline service) |
 | Consuming crates/services | Every crate that emits telemetry, notably `crates/nv-stx-runtime/` (installs the only tracing subscriber and log sink, SEAM-01 §3.13), `crates/nv-stx-object-io/`, `crates/nv-stx-metadata/`, `crates/nv-stx-format/`, `crates/nv-stx-locks/`, `crates/nv-stx-s3/`, `crates/nv-stx-rpc/` (carries `TraceContext` v1 as 32 opaque bytes and `AuditRef` as a wire message generated into `nv-stx-rpc`; no crate edge to `nv-stx-telemetry`, SEAM-08 §3.2), `crates/nv-stx-transport/` (consumes `TrafficClass`, `TransferPurpose`, `ByteBasis`), `crates/nv-stx-nvidia/`, `crates/nv-stx-topology/`, `crates/nv-stx-identity/`, `crates/nv-stx-auth/`, `crates/nv-stx-kms-client/`, `crates/nv-stx-kms-core/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-mgmt-api/` (route payloads), `crates/nv-stx-console-proto/`, `crates/nv-stx-admission/`, `crates/nv-stx-backup/`, `crates/nv-stx-billing/` (display only), `crates/nv-stx-platform/`; providers `cp-005-backup/`, `cp-013-placement/`, `cp-014-xfs-store/`, `cp-015-nvidia-transport/`, `cp-019-tikv-metadata/`, `cp-021-s3/`, `cp-022-kms-adapters/`, `cp-023-admin/`; services `nv-stx-agent`, `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-console`, `nv-stx-verifier`; tools `nv-stxctl`, `nv-stx-plugin`, `pdk-mcp`; `tests/scenarios/` |
-| Machine-readable schemas | `schemas/telemetry/sensitivity-classes.v1.yaml`, `log-record.v1.schema.json`, `audit-event.v1.proto`, `audit-kinds.v1.yaml`, `audit-batch.v1.layout.md`, `metrics.v1.yaml`, `histogram-buckets.v1.yaml`, `prometheus-mapping.v1.yaml`, `otlp-export-profile.v1.md`, `trace-context.v1.layout.md`, `span-names.v1.yaml`, `telemetry-frames.v1.layout.md` (NVTB, NVTC, NVTF), `racks-assignment.v1.schema.json`, `racks-snapshot.v1.schema.json`, `racks-stream.v1.schema.json`, `racks-session.v1.schema.json`, `footprint-report.v1.schema.json`, `observation.v1.schema.json`, `causal-explanation.v1.schema.json`, golden fixtures under `schemas/telemetry/fixtures/`; `schemas/errors/tel.v1.toml` (all to be created) |
+| Machine-readable schemas | `schemas/telemetry/sensitivity-classes.v1.yaml`, `log-record.v1.schema.json`, `audit-event.v1.proto`, `audit-kinds.v1.yaml`, `audit-batch.v1.layout.md`, `metrics.v1.yaml`, `histogram-buckets.v1.yaml`, `prometheus-mapping.v1.yaml`, `otlp-export-profile.v1.md`, `trace-context.v1.layout.md`, `span-names.v1.yaml`, `telemetry-frames.v1.layout.md` (NVTB, NVTC, NVTF), `stage-meter.v1.schema.json` (the §3.12.1 bench line, 0.9), `racks-assignment.v1.schema.json`, `racks-snapshot.v1.schema.json`, `racks-stream.v1.schema.json`, `racks-session.v1.schema.json`, `footprint-report.v1.schema.json`, `observation.v1.schema.json`, `causal-explanation.v1.schema.json`, golden fixtures under `schemas/telemetry/fixtures/`; `schemas/errors/tel.v1.toml` (all to be created) |
 | Architecture sources | MVP §1 (L22, L24, L46, L50), §2 (L74), §3 (L82, L147-L152, L162, L171-L172, L189, L197-L206, L230-L236, L250, L260-L280), §4 (L310, L345, L349), §6 (L407, L413, L422, L434, L440, L456-L460, L482), §7 (L552, L570), §9 (L607), §10 (L649, L663, L667, L676, L678, L708, L726-L740), §11 (L762, L776-L778, L808-L814), §12 (L824, L828, L852-L854, L882, L892-L898, L910, L930, L938, L958, L973), §13 (L983), §14 (L1009), §15 (L1023-L1029, L1047, L1067, L1071, L1075), §16 (L1085-L1195), §18 (L1212, L1235, L1239, L1255, L1264, L1289, L1300-L1360), §19 (L1392, L1398, L1400), §20 (L1416, L1438, L1476-L1478, L1499, L1511, L1520, L1526, L1534-L1540), §21 (L1560-L1585), §22 (L1636-L1639), §23 (L1684-L1686, L1740); ADMIN §1 L17, §1.1 L31-L36, §1.2 L52-L54, §2 L85, §3 L97-L106, §3.1 L126, §4 L152, §5 L169, §5.1 L188, §6 L218, §7 L229-L241, §8 L254-L255, §9.3 L303-L304, §9.5 L338-L340, §9.7 L360-L364, §10 L374; MKT §1 L29-L52, §3 L79, L129, §4 L153, L165, §6 L207-L222, §8 L269, §9 L302-L454, §11 L549-L590, §12 L596-L624, §13 L669, §14 L675-L677, §16 L718-L729, §17 L753-L771; CPD intro L7-L9, L27, §1 L39, L53-L55, §2 L73, §3 L97, L123-L129, §4 L160-L163, L178-L183, §5 L194-L195, L220, §6 L261-L275; PDE §1 L17, §2 L25-L45, §3 L60-L66, §4 L74-L89, §5 L105-L125, §6 L135, §7 L139-L155, §8 L165-L171; DIST §2.1 L55-L63, §3 L86, §4 L121, §5 L134-L138; PCFG §1 L13-L15, §3 L56-L75, §4 L93-L95, §5 L107, §7 L197-L210; COV §1 L21, §2 L58-L62, §3 L73-L87, §4 L101-L120, §5 L136-L143, §6 L166-L186, §9 L220-L230; CONF §1.1 L40, §1.2 L50, §1.3 L71, §2 L86, §5.6 L241-L247, §5.7 L282, §9 L341-L353, §10 L361-L363, §12 L455-L456, §13 L499-L511, §14 L559-L585, §15.1 L617; NVI §2 L23-L97, §3 L128-L136, §4 L148, §5 L154-L160, §6 L166-L176; FPC §3 L52, §4.2 L74, §5 L100, §7 L139, §8 L160; FUTURE-FEATURES L17, FF-024 L200; CHECK §H3 L74, §Reviewed Areas L102, §Local Anchor Table L169, §External Anchor Table L224-L226; FUTURE-AI-DATA-CENTER-PLAN §1 L23, §3 L48, §4 L58; AI-DATA-FACTORY-FEATURE-GAPS §3.18 L201, §4 L267, §5 L282; for consistency only: SEAM-03 §3.4.5-§3.4.6 family registry, SEAM-12 listener registry |
 
 ## 1 Purpose and boundary
@@ -682,12 +682,69 @@ widens scope.
 | `nvstx_rack_*` publisher and baseline self-metrics | mixed | §3.27 | sys / ns | CP-020 | (MVP §16 L1105) |
 | `nvstx_ext_cache_*` (hit/miss/compatibility, evictions, leased/physical bytes, pin pressure, amplification, fill/read latency, fallback, transport, rack/cross-rack bytes) | mixed | `profile` | ns | FP-03 provider | Cache telemetry (FPC §5 L100), reserved |
 | `nvstx_core_*` footprint fields (§3.30) | gauge | - | sys (node) | agent | Footprint (ADMIN §1.2 L52; COV §3 L85) |
+| `nvstx_io_stage_bytes_total`, `nvstx_io_stage_ops_total`, `nvstx_io_stage_busy_seconds_total`, `nvstx_io_stage_wait_in_seconds_total`, `nvstx_io_stage_blocked_out_seconds_total` | counter | `dir` (`write`, `read`), `stage` (the §3.12.1 set for that `dir`) | sys (node) | storage (lb when it meters its own stages) | Per-stage measurements and the narrowest stage (MVP §18 L1239); §3.12.1 (0.9) |
+| `nvstx_io_stage_peak_depth` | gauge | `dir`, `stage` | sys (node) | storage (lb as above) | Where a queue builds, per stage (MVP §18 L1239); §3.12.1 (0.9) |
 
 [ARCH] Per-rack capacity, fragment counts, under-protected stripes, quorum risk and rebuild progress are
 exposed through console, CLI and telemetry (MVP §11 L810). [ARCH] Provisioned versus used/reserved/burst
 capacity, idle overhead, per-namespace costs, fragmentation, noisy-neighbour effects and correlated
 recovery cost are tracked and reported (MVP §6 L440); [PROPOSED] SEAM-21 contributes `nvstx_adm_*` rows (names
 and labels fixed in SEAM-21 §3.23 under the naming rules of §3.11).
+
+#### 3.12.1 Stage meters and the bench line (0.9)
+
+[ARCH] The first tuning target is set against the narrowest stage, and per-stage measurements are published (MVP §18
+L1239). [PROPOSED] The data path meters each pipeline stage. Format agreed with lane nv-stx, the WP-D0-13 engine
+owner, on 2 November 2026; D36.
+
+**Stage sets.** Closed per direction; a stage name is valid only with its direction, and a new stage is a §5 change.
+
+| `dir` | Stages, in pipeline order |
+|---|---|
+| `write` | `ingest`, `transform`, `stage`, `durability`, `publish`, `ack` |
+| `read` | `resolve`, `plan`, `read`, `verify`, `decode`, `emit` |
+
+**Meter.** `nv_stx_telemetry::stage::StageMeter`, one per stage of a pipeline instance:
+- Updates are `Relaxed` atomic operations on the meter itself (INV-TEL-31): no allocation, lock, I/O or message.
+- The crate reads no clock. Callers time with their own monotonic clock and pass durations.
+
+| Field | Kind | Meaning |
+|---|---|---|
+| `bytes` | counter | Logical bytes leaving the stage. For `durability`: acknowledged durable bytes, counted only after the batch's flush returned. For read `verify`: verified bytes |
+| `ops` | counter | Units of work the stage completed |
+| `busy_ns` | counter | Time inside the stage's work |
+| `wait_in_ns` | counter | Time starved, waiting for input: the stage upstream is slower |
+| `blocked_out_ns` | counter | Time blocked on a full output: the stage downstream is slower |
+| `peak_depth` | level | The deepest input queue seen since the meter started |
+
+**The bench line `nv-stx.stage-meter.v1`.** Benchmarks and bed probes print one JSON object per line on stdout. A
+reader selects lines by their `schema` value and ignores all other output.
+- The keys are fixed and in this order: `schema`, `run`, `seq`, `t_ns`, `dir`, `stage`, `concurrency`, `bytes`,
+  `ops`, `busy_ns`, `wait_in_ns`, `blocked_out_ns`, `peak_depth`.
+- Every number is a non-negative integer. `run` matches `^[a-z0-9][a-z0-9-]{0,63}$`. `concurrency` is the stage's
+  configured worker count, at least 1.
+- `seq` increases by line within a run. `t_ns` is the emitter's monotonic time since the run's meters started; wall
+  time is never used for a rate.
+- Counters are cumulative and `peak_depth` is a level.
+- Machine form: `schemas/telemetry/stage-meter.v1.schema.json`, with golden lines in
+  `schemas/telemetry/fixtures/stage-meter/`.
+
+**Derivations**, between two lines of the same run and stage:
+- rate = Δ`bytes` / Δ`t_ns`;
+- utilisation = Δ`busy_ns` / (Δ`t_ns` × `concurrency`);
+- **service rate = Δ`bytes` / (Δ`busy_ns` / `concurrency`)**, the figure that names the narrowest stage.
+
+**NO DATA, never a value:**
+- A counter that goes backwards, or a `peak_depth` that drops, is a reset.
+- A `seq` or `t_ns` that does not increase.
+- A `concurrency` that changed between the two lines.
+- A service rate with Δ`busy_ns` = 0 is undefined.
+
+The §3.12 `nvstx_io_stage_*` rows are the same counters in production, labelled `{dir, stage}`.
+- Their scope is system (node): a meter aggregates every namespace's work on the node, so it is never shown to a
+  namespace audience. Showing it would let one tenant infer others' activity (INV-TEL-09).
+- A namespace view would need per-namespace meters, which this version does not define.
+- A bench line names no tenant. It is printed by a benchmark or bed probe and read by operators.
 
 ### 3.13 Trace context format and propagation
 
@@ -2010,6 +2067,7 @@ L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
 | CT-TEL-56 | Combined development profile on each declared combined SKU: nv-stx-lb and nv-stx-storage together with real XFS, namespace metadata, the protected logical infrastructure catalog, encryption and both telemetry channel types (fsp01 proves the BF3 B3220 only; BF4 needs its own card) | real-card | DEV-3, M1 [ARCH] (MVP §18 L1317) |
 | CT-TEL-57 | Producer epoch persistence (OD-TEL-11): a normal restart of a producer process gives `boot_seq` + 1 with no `reset_seen`, while the same restart after its `producers/<account>/boot-seq` file is removed gives `boot_seq` = 1 with `reset_seen` (and SEAM-25 records a `producer-restart` gap); a leftover temporary file from a crash between write and rename never becomes the counter | unit + real-card | DEV-0 (lb, storage), DEV-3 (CP-020) |
 | CT-TEL-58 | Certificate archive retention (0.5, INV-TEL-53): DENY compaction of a chain-carrying R1 batch while a retained batch of its stream references its `sealer_cert_sha256`; PRESERVE compaction of that batch once no retained batch references it; a newly attached R2 sink is delivered from the latest chain-carrying batch at or before its start and verifies every batch it receives | golden-fixture + real-card | M0, DEV-3 |
+| CT-TEL-59 | Stage meters and the `nv-stx.stage-meter.v1` line (0.9, §3.12.1, INV-TEL-31). (1) Concurrent `record` calls lose no update, and `peak_depth` keeps the maximum. (2) The writer reproduces the golden lines byte for byte. (3) The parser and the JSON Schema refuse each invalid golden: unknown stage, stage under the wrong `dir`, missing or extra key, negative or fractional number, wrong `schema`, `concurrency` 0, bad `run`. (4) Every one of the 12 stages round-trips. (5) The delta gives the hand-computed rate, utilisation and service rate, and refuses a reset, a `peak_depth` drop, a non-increasing `seq` or `t_ns`, another run and another stage | unit + golden-fixture | DEV-0 |
 
 ## 11 Related seams
 
@@ -2285,3 +2343,4 @@ feed.
 | 0.6 | 2 November 2026 | Co-decision of SEAM-05 OD-IO-18 (Gate A pass, WP-M0-18 task 8; lane nv-stx5, lane nv-stx as document owner). Lands after 0.4 (lane nv-stx3, OD-TEL-16) and 0.5 (lane nv-stx6, OD-TEL-14), by agreement among the three lanes. The §11 SEAM-05 row records the closure: a publication's audit source is its T1 `audit.required` outbox event in the commit transaction (§3.7, as the T1 row already states), and export stays this seam's R1 sealing (`audit-sealer`) and R2 copies. `SEAM_VERSION` 0.6 and the `telemetry-frames.v1.layout.md` header follow. No envelope, registry, kind, metric, invariant, test or open decision of this seam changed |
 | 0.7 | 2 November 2026 | D35 contract PR (a) (numbered after #242's 0.6), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.34 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The §10 rule "no VM substitutes" is unchanged for BlueField evidence, and generic-host results form their own evidence class (SEAM-01 §3.22). The physical BF3/BF4 footprint comparisons stay BlueField evidence, and a generic-host footprint is generic-host evidence. NIC counters on a generic host come from its own NIC (for example ENA, qualified in phase 0) or are `unavailable`, never 0. The CP-020 "nv-stx-lb BlueField" wording reads "an lb node". Same-line `bluefield` markers are on the §3.15 rack fast publisher row, the §3.16 NIC-counter row and the §3.30 BF3/BF4 comparison row. No ID added. No BlueField rule is relaxed. No rule here is tagged D35 item 2 or 3; the generic host itself is not deployable until SEAM-19 §3.28's item-2 rules land |
 | 0.8 | 1 November 2026 | Lane nv-stx7: the K1 follow-up this document's OD-TEL-22 named, with SEAM-13 0.8 and SEAM-22 0.8. (Written as 0.6; renumbered 0.8 at the rebase after #242's 0.6 and #260's 0.7 landed, per the "whoever lands second renumbers" rule.) §3.8 Signers: K1 is sealed by nv-stx-kms's `svc` leaf `kms`, held by the unsealed leader. INV-TEL-53 maps K1 → `kms`. The verification row names the revocation's effective time as the feed entry's new `effective_from_ms` (SEAM-13 §3.16 rule 7). CT-TEL-10 gains two pairs: the K1 wrong-role pair (DENY a `storage` leaf, PRESERVE the `kms` leaf) and the backdated-revocation pair. OD-TEL-22 drops nv-stx-kms; the agent before admission, V1 and C1 stay open at (a). The closed OD-TEL-14 row notes the `kms` sealer. No layout, registry, ID or code change; no INV, CT or OD added or renumbered |
+| 0.9 | 2 November 2026 | D36 per-stage throughput telemetry (lane nv-stx3; line format agreed with lane nv-stx, the WP-D0-13 engine owner, 2 November 2026). Changes: (1) new §3.12.1 "Stage meters and the bench line": the closed write and read stage sets, the `StageMeter` fields (`bytes` as logical bytes leaving the stage, acknowledged durable bytes for `durability` and verified bytes for read `verify`; `ops`, `busy_ns`; the wait split at nv-stx's request into `wait_in_ns` (starved) and `blocked_out_ns` (backpressured); `peak_depth` as a level), the `nv-stx.stage-meter.v1` JSON line, and the rate, utilisation and service-rate derivations with their NO DATA refusals; (2) six §3.12 rows, `nvstx_io_stage_{bytes,ops}_total`, `nvstx_io_stage_{busy,wait_in,blocked_out}_seconds_total` and `nvstx_io_stage_peak_depth`, labelled `{dir, stage}`, system (node) scope because a meter aggregates all namespaces (INV-TEL-09); (3) CT-TEL-59; (4) `schemas/telemetry/stage-meter.v1.schema.json` with golden fixtures, added to the header row; (5) `nv-stx-telemetry` gains the `stage` module. One meter: lane nv-stx's S1a meter emits this line until it is replaced by this module. No existing layout, registry row, ID, code, INV or OD changed; CT-TEL-59 appended |

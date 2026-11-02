@@ -1,0 +1,4 @@
+{"schema":"nv-stx.stage-meter.v1","run":"t1-put-16m","seq":1,"t_ns":1000000000,"dir":"write","stage":"ingest","concurrency":2,"bytes":4294967296,"ops":256,"busy_ns":900000000,"wait_in_ns":0,"blocked_out_ns":300000000,"peak_depth":3}
+{"schema":"nv-stx.stage-meter.v1","run":"t1-put-16m","seq":2,"t_ns":1000000000,"dir":"write","stage":"durability","concurrency":4,"bytes":2147483648,"ops":128,"busy_ns":3200000000,"wait_in_ns":500000000,"blocked_out_ns":0,"peak_depth":7}
+{"schema":"nv-stx.stage-meter.v1","run":"t1-put-16m","seq":3,"t_ns":2000000000,"dir":"write","stage":"ingest","concurrency":2,"bytes":8589934592,"ops":512,"busy_ns":1800000000,"wait_in_ns":0,"blocked_out_ns":700000000,"peak_depth":4}
+{"schema":"nv-stx.stage-meter.v1","run":"t1-put-16m","seq":4,"t_ns":2000000000,"dir":"write","stage":"durability","concurrency":4,"bytes":4294967296,"ops":256,"busy_ns":6400000000,"wait_in_ns":900000000,"blocked_out_ns":100000000,"peak_depth":9}

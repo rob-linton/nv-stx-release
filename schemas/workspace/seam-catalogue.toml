@@ -146,7 +146,7 @@ skill   = ".claude/skills/nv-stx-seam-management-api/SKILL.md"
 id      = "SEAM-18"
 slug    = "telemetry-audit"
 code    = "TEL"
-version = "0.8"
+version = "0.9"
 doc     = "PLANS/architecture/seams/SEAM-18-telemetry-audit.md"
 skill   = ".claude/skills/nv-stx-seam-telemetry-audit/SKILL.md"
 

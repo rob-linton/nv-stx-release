@@ -2180,6 +2180,9 @@ dependencies = [
 [[package]]
 name = "nv-stx-telemetry"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-testkit"
