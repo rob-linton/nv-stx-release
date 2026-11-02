@@ -1,5 +1,5 @@
 ---
-allowed-tools: Bash(git rev-parse*), Bash(git fetch*), Bash(git merge-base*), Bash(git diff*), Bash(git status*), Bash(git log*), Bash(git ls-files*), Bash(gitleaks*), Bash(cargo deny*), Bash(cargo tree*), Bash(shellcheck*), Bash(bash -n*), Bash(grep*), Bash(rg*), Bash(sed*), Bash(awk*), Bash(sort*), Bash(wc*), Bash(mktemp*), Bash(echo*), Bash(printf*), Read, Grep, Glob
+allowed-tools: Bash(git rev-parse*), Bash(git fetch*), Bash(git merge-base*), Bash(git diff*), Bash(git status*), Bash(git log*), Bash(git ls-files*), Bash(gitleaks*), Bash(cargo deny*), Bash(cargo tree*), Bash(tools/build-train/remote-cargo*), Bash(shellcheck*), Bash(bash -n*), Bash(grep*), Bash(rg*), Bash(sed*), Bash(awk*), Bash(sort*), Bash(wc*), Bash(mktemp*), Bash(echo*), Bash(printf*), Read, Grep, Glob
 description: Execute real security detectors (secrets, cargo-deny, unsafe/FFI, shellcheck + authz both-halves) on the merge-base change-set and emit the machine-verdict line. Non-interactive, unattended.
 argument-hint: "(no args — scans the current branch's change-set vs origin/main)"
 ---
