@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-20"
-x-nv-stx-seam-version = "0.8"
+x-nv-stx-seam-version = "0.9"
 
 # SEAM-20 §3.26: nv-stxctl process exit codes (OD-ERR-15, closed: the custom table), also used by nv-stx-plugin's
 # non-run commands. Machine form of the §3.26 table and its resolution-order rule, implemented by
