@@ -1,11 +1,12 @@
 # Nested workspace for cargo-fuzz targets (SEAM-01 §3.1, §3.19; MVP §4 L294). It uses the pinned nightly in
 # fuzz/rust-toolchain.toml and is excluded from the root workspace (`[workspace]` below keeps it its own root, with
 # its own Cargo.lock). `cargo xtask ci` runs `cargo deny` on this graph and `cargo fuzz build` here; every build host
-# has the toolchain and cargo-fuzz from tools/builder/bootstrap.sh (#59). Fuzz runs are local smoke runs only
-# (XO decision, 1 November 2026: no nightly job); `fuzz/seeds.py` builds a seed corpus from the golden fixtures.
+# has the toolchain and cargo-fuzz from tools/builder/bootstrap.sh (#59). Every target also runs in the nightly fuzz
+# job on the aarch64 builder (#413, OPS nightly-fuzz); `fuzz/seeds.py` builds a seed corpus from the golden fixtures.
 #
 # Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
-# (sources in fuzz_targets/<name with underscores>.rs); SEAM-02 §3.16b: dcbor-decode, cose-sign1-parse.
+# (sources in fuzz_targets/<name with underscores>.rs); SEAM-02 §3.16b: dcbor-decode, cose-sign1-parse; SEAM-16
+# CT-EXT-19: ext-worker-session (the broker side of an `nvwk/1` session, WP-M0-15 T1-03).
 # Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
 # `xtask ci` checks this graph with cargo-deny against fuzz/deny.toml. No publication-age rule (SEAM-01 0.4).
 [workspace]
@@ -30,6 +31,11 @@ nv-stx-nvidia   = { path = "../crates/nv-stx-nvidia" }
 # SEAM-02 §3.16b (nv-stx #80 review R7): nvstx-dcbor-v1 strict decode and COSE_Sign1 parse. It pulls ciborium and
 # coset into this graph; fuzz/deny.toml confines them like the root policy.
 nv-stx-dcbor    = { path = "../crates/nv-stx-dcbor" }
+# SEAM-16 CT-EXT-19 (WP-M0-15 T1-03): the broker's `nvwk/1` session (`ext-worker-session`). prost at the root pin, to
+# decode the scripted INVOKE_RESULT bytes for the fail-closed oracle.
+nv-stx-extension     = { path = "../crates/nv-stx-extension" }
+nv-stx-extension-api = { path = "../crates/nv-stx-extension-api" }
+prost                = { version = "=0.14.4", default-features = false, features = ["std", "derive"] }
 
 # Historical (1 Nov 2026, before SEAM-01 0.4 removed the 14-day quarantine): libfuzzer-sys's build chain resolved to
 # cc 1.10.0 and find-msvc-tools 0.1.15; fuzz/Cargo.lock holds them at the root lockfile's versions instead
@@ -92,6 +98,13 @@ bench = false
 [[bin]]
 name  = "cose-sign1-parse"
 path  = "fuzz_targets/cose_sign1_parse.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "ext-worker-session"
+path  = "fuzz_targets/ext_worker_session.rs"
 test  = false
 doc   = false
 bench = false
