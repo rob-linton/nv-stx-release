@@ -6,6 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-07 §3.6.3: skew is checked against SEAM-06 `QualifiedNow` (trusted time), never the realtime clock
+nv-stx-locks = { workspace = true }
+# SEAM-07 §3.6.2: SHA-256 of the canonical request, HMAC-SHA256 and constant-time compare (SEAM-01 §3.14 lists CP-021)
+aws-lc-rs    = { workspace = true }
+
+[dev-dependencies]
+# test inputs only: QualifiedNow's node and policy-generation types
+nv-stx-types     = { workspace = true }
+# the independent client SigV4 signer (#347), the oracle of the CT-S3-02 positives
+nv-stx-scenarios = { workspace = true }
+
 [lints]
 workspace = true
 

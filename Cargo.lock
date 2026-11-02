@@ -1789,6 +1789,12 @@ dependencies = [
 [[package]]
 name = "nv-stx-cp-021-s3"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-locks",
+ "nv-stx-scenarios",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-cp-022-kms-adapters"

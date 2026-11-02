@@ -1,0 +1,91 @@
+//! `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` chunk-signature chain (SEAM-07 §3.6.1). The caller (the fused `IngestHasher`,
+//! CP-021 P1) hashes each chunk; this only steps the HMAC chain, so chunk hashing can run wherever the bytes are,
+//! and the chain itself is cheap (one HMAC per chunk). No allocation per chunk.
+
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::hmac;
+
+use super::canonical::{EMPTY_SHA256_HEX, push_hex_lower};
+use super::{AuthHeader, SigV4Error, VerifiedHeader, decode_hex32};
+
+/// SHA-256 of the empty string: the hash of the zero-length final chunk.
+pub const EMPTY_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
+/// The chunk-signature chain of one streaming request, seeded by its verified header signature.
+pub struct ChunkChain {
+    key: hmac::Key,
+    /// `AWS4-HMAC-SHA256-PAYLOAD\n<amz_date>\n<scope>\n`
+    prefix: Vec<u8>,
+    previous: [u8; 32],
+    finished: bool,
+    sts: Vec<u8>,
+}
+
+impl core::fmt::Debug for ChunkChain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChunkChain")
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChunkChain {
+    /// A chain for the request whose header `verified`/`auth` passed [`super::verify_header`] with `k_signing`.
+    pub fn new(k_signing: &[u8; 32], verified: &VerifiedHeader, auth: &AuthHeader<'_>) -> Self {
+        let mut prefix = Vec::with_capacity(128);
+        prefix.extend_from_slice(b"AWS4-HMAC-SHA256-PAYLOAD\n");
+        prefix.extend_from_slice(&verified.amz_date);
+        prefix.push(b'\n');
+        auth.scope_into(&mut prefix);
+        prefix.push(b'\n');
+        Self {
+            // SEAM-15 OD-KEY-23: the HMAC key state lives in aws-lc's heap, outside any locked arena.
+            key: hmac::Key::new(hmac::HMAC_SHA256, k_signing),
+            prefix,
+            previous: verified.seed_signature,
+            finished: false,
+            sts: Vec::with_capacity(256),
+        }
+    }
+
+    /// Verify the next chunk: `chunk_sha256` is SHA-256 of the chunk's data (computed by the caller),
+    /// `declared_signature` the `chunk-signature=` hex from its header. The zero-length final chunk is a step with the
+    /// empty-string hash; nothing may follow it.
+    ///
+    /// # Errors
+    /// [`SigV4Error::ChunkSignatureMismatch`] for a bad signature, malformed hex, or a chunk after the final one.
+    pub fn step(
+        &mut self,
+        chunk_sha256: &[u8; 32],
+        declared_signature: &[u8],
+    ) -> Result<(), SigV4Error> {
+        if self.finished {
+            return Err(SigV4Error::ChunkSignatureMismatch);
+        }
+        self.sts.clear();
+        self.sts.extend_from_slice(&self.prefix);
+        push_hex_lower(&self.previous, &mut self.sts);
+        self.sts.push(b'\n');
+        self.sts.extend_from_slice(EMPTY_SHA256_HEX);
+        self.sts.push(b'\n');
+        push_hex_lower(chunk_sha256, &mut self.sts);
+        let declared =
+            decode_hex32(declared_signature).ok_or(SigV4Error::ChunkSignatureMismatch)?;
+        let tag = hmac::sign(&self.key, &self.sts);
+        verify_slices_are_equal(tag.as_ref(), &declared)
+            .map_err(|_| SigV4Error::ChunkSignatureMismatch)?;
+        self.previous = declared;
+        if chunk_sha256 == &EMPTY_SHA256 {
+            self.finished = true;
+        }
+        Ok(())
+    }
+
+    /// Whether the zero-length final chunk has verified.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+}

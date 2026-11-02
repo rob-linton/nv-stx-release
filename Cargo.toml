@@ -93,6 +93,7 @@ nv-stx-plugin-sdk-rt           = { path = "crates/nv-stx-plugin-sdk-rt", version
 nv-stx-plugin-sdk-macros       = { path = "crates/nv-stx-plugin-sdk-macros", version = "=0.1.0" }
 nv-stx-testkit                 = { path = "crates/nv-stx-testkit", version = "=0.1.0" }
 nv-stx-alloc-count             = { path = "crates/nv-stx-alloc-count", version = "=0.1.0" }   # SEAM-01 0.18, dev-dependency only
+nv-stx-scenarios               = { path = "tests/scenarios", version = "=0.1.0" }   # T layer; dev-dependency only (CP-021's SigV4 oracle, #347)
 nv-stx-build                   = { path = "tools/nv-stx-build", version = "=0.1.0" }
 nv-stx-cp-005-backup           = { path = "providers/cp-005-backup", version = "=0.1.0" }
 nv-stx-cp-006-telemetry-export = { path = "providers/cp-006-telemetry-export", version = "=0.1.0" }
