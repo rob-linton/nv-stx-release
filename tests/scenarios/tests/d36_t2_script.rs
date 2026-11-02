@@ -573,3 +573,55 @@ fn a_cap_with_no_room_for_the_aa_is_no_data_and_runs_nothing() {
             .contains("the session cap left no time")
     );
 }
+
+/// t2.sh's output root is chowned only when another user owns it, the same rule as t0.sh. The aarch64 test leg's
+/// unmapped user namespace made chown to the caller's own overflow id EINVAL (found on the aarch64 builder once
+/// d36_t0_script passed: every admitted d36_t2_script path stopped at `chown $OUTROOT`).
+/// - PRESERVE: the caller owns the root, so chown is never called, and a clean session completes with a failing chown
+///   stub on PATH.
+/// - DENY: a stat stub reports 0:0, so chown is called with the caller's ids, and its failure exits 2, naming them.
+#[test]
+fn the_output_root_is_chowned_only_when_another_user_owns_it() {
+    let fail_chown = "#!/usr/bin/env bash\nprintf 'chown %s\\n' \"$*\" >> \"$T2_STUB_LOG\"\n\
+                      echo \"chown: changing ownership of '$2': Invalid argument\" >&2; exit 1\n";
+    let s = session(arch());
+    let path_with = |b: &Bed, extra: &[(&str, &str)]| {
+        let dir = b.root.join("path");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in extra {
+            write_exec(&dir.join(name), body);
+        }
+        format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+    };
+    let b = bed("chown-own");
+    let p = path_with(&b, &[("chown", fail_chown)]);
+    let o = b.run(&["e", b.bin(), &s, M], &[("PATH", &p)]);
+    assert_eq!(code(&o), Some(0), "PRESERVE: {}", why(&o));
+    assert!(!b.log().contains("chown "), "chown was called: {}", b.log());
+
+    let b = bed("chown-other");
+    let p = path_with(
+        &b,
+        &[
+            ("chown", fail_chown),
+            ("stat", "#!/usr/bin/env bash\necho 0:0\n"),
+        ],
+    );
+    let o = b.run(&["e", b.bin(), &s, M], &[("PATH", &p)]);
+    assert_eq!(code(&o), Some(2), "DENY: {}", why(&o));
+    let id = |f: &str| {
+        let o = Command::new("id").arg(f).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_owned()
+    };
+    let want = format!("{}:{}", id("-u"), id("-g"));
+    assert!(
+        b.log().contains(&format!("chown {want} ")),
+        "chown not called with {want}: {}",
+        b.log()
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(&format!("to {want} failed (owner 0:0")),
+        "{err}"
+    );
+}
