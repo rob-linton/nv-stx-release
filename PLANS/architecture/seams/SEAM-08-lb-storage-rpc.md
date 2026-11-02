@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
@@ -502,8 +502,30 @@ Rules:
     - A session that drains to no open streams closes with `OK`. One whose budget runs out hands its open streams to
       the service to cancel or reconcile (§3.22), then closes with `DEADLINE_EXCEEDED`.
 12. [PROPOSED] (0.3) **Closed is final.** After the first violation, timeout or SESSION_ERROR, every later frame and
-    timer is ignored. The sans-I/O machine in `nv-stx-rpc::machine` is the one implementation of rules 8-12;
+    timer is ignored. The sans-I/O machine in `nv-stx-rpc::machine` is the one implementation of rules 8-13;
     services drive it and never re-implement them (INV-RPC-02).
+13. [PROPOSED] (0.4) **SESSION_ERROR.** The body is
+    `SessionError { uint32 status = 1; nvstx.errors.v1.ErrorStatus error = 2; }` (`envelope.proto`, importing SEAM-20's
+    `error-status.v1.proto`). `status` is never `OK`, and `error` is required and authoritative.
+    - **Received** in any phase, it ends the session. Streams still open are reported first, as when the drain
+      budget runs out, and the service cancels or reconciles each (§3.22; SEAM-20 INV-ERR-13). The body is then
+      classified by the SEAM-20 §3.22 decoder as a read:
+      - a missing `error` gives `ERR_UNKNOWN_CODE`;
+      - an undecodable body gives `ERR_MALFORMED_MESSAGE`;
+      - an unknown status number, or `OK`, is no status.
+
+      It is never success.
+    - **Sent**, it carries the sender's `NvStxError` for the `Internal` audience. Before `Ready` the peer is
+      transport-authenticated but not yet admitted, so the guard, origin and vendor detail are left out (SEAM-20
+      INV-ERR-05). The sender then closes.
+    - **Default codes.** A sender without a more specific error uses SEAM-20's codes for the session-level statuses
+      the machine and the frame decoder raise:
+      - `PROTOCOL_VIOLATION` → `ERR_MALFORMED_MESSAGE`;
+      - `DEADLINE_EXCEEDED` → `ERR_DEADLINE_EXCEEDED`;
+      - `VERSION_UNSUPPORTED` and `REQUIRED_FEATURE_UNKNOWN` → `ERR_UNSUPPORTED`;
+      - any other status → `ERR_INTERNAL`.
+
+      These hold until this seam's `RPC_*` codes are registered (SEAM-20 §3.6).
 
 ### 3.7 Peer authentication per transport
 
@@ -1482,7 +1504,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 
 | ID | What | Level |
 |---|---|---|
-| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`; each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
+| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
 | CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection | unit (fuzz) |
 | CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
@@ -1796,3 +1818,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the `doca_queue_depth` qualification, the §9 fsp01 heading and the evidence label name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); records from before 1 November 2026 keep 3.0.0058; version unchanged (editorial, no contract change) |
 | 0.2 | 3 November 2026 | WP-D0-16 P3b-1 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b1-hello-bodies.md`; HELD). The P3a frame layer (#411) and the P3b-0 feature registry and negotiation (#422) implemented 0.1 as written. This version fixes the HELLO wire form and four rules. **(1)** `schemas/rpc/v1/envelope.proto` holds `Hello` and `HelloAck` (field numbers 1-21, and `cap_key_id` 2 in `HelloAck`) with the carried SEAM-02, SEAM-09 and SEAM-11 wire forms; `nv-stx-rpc::proto` is its hand-written prost mirror ([DESIGN] interim, §3.2). **(2)** §3.6 rule 6: the structural validation of every HELLO field, including 0 being `PROTOCOL_VIOLATION` for the three limits (nv-stx7's review of #422, F2), unknown `TransportKind` codes being ignored (§5 staged rollout), and the topology labels' 1-63-byte bound with the character rule left to SEAM-02. **(3)** §3.6 rule 7 and §6.1 row 7: the receiver's feature rule (our offer strict, a peer's unknown supported bit ignored, its unknown required bit status 7), and status 7 from whichever side detects it (F3). **(4)** §3.3 flag scope: `END_STREAM` only on stream frames on a non-zero stream, `INLINE_PAYLOAD` only on `REQUEST`/`RESPONSE` (nv-stx7's review of #411, advisories 1-2). **(5)** §8: the per-session decoder buffer, with the pre-HELLO buffer counted in the pre-auth connection budget (advisory 3). §10 CT-RPC-01 and CT-RPC-03 name their fixture directories. Admission and proof verification stay SEAM-13/SEAM-14's (P5). GOAWAY, PING, STREAM_CREDIT and SESSION_ERROR bodies follow in a later minor, with SEAM-20's `ErrorStatus`. No INV, CT, OD, method ID, status number or feature bit changes. `SEAM_VERSION` 0.2 with the catalogue and the `features.toml` and `envelope.proto` headers |
 | 0.3 | 3 November 2026 | WP-D0-16 P3b-2 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b2-session-machine.md`; HELD; stacked on 0.2's #432). **(1)** `envelope.proto` gains the `GoAway` (fields 1-3), `Ping` (`fixed64` field 1) and `Credit` (field 1) bodies and the GOAWAY reason codes 1-4. A code this release does not know reads as `DRAIN`, and 0 is invalid. **(2)** §3.6 rules 8-12: the handshake gate (one HELLO or HELLO_ACK, or a SESSION_ERROR, before `Ready`; the decoder limits follow the session, so `INLINE_PAYLOAD` is defined only when negotiated), streams and control-event credits (`max_streams` counts both sides; EVENT spends a credit; STREAM_CREDIT returns them), liveness (one outstanding PING, misses counted per interval, so a late PONG matches), GOAWAY (the last-accepted mark, unprocessed streams safe to reselect, budget = the minimum, a mark that only lowers, drain-to-empty closes OK) and closed-is-final. All are implemented once, in `nv-stx-rpc::machine`. **(3)** Rule 6 adds the role pairing: `Lb` with `Lb` is never a session, and C4 is `Storage` with `Storage` (nv-stx7's #432 advisory (d)). **(4)** OD-RPC-20 (STREAM_CREDIT on stream 0), default (a) refused. **(5)** §10 CT-RPC-01 names `session.v1/`, and §3.22 points its drain rows at rule 11. **(6)** Fixes from nv-stx7's non-author review of #446: the GOAWAY sender opens no new stream, and a peer REQUEST after its own GOAWAY is a violation; `max_streams` is counted per side (F1); a later GOAWAY encodes the lowest mark sent (F2); a RESPONSE comes only from the non-opener (F3); frames and credits for never-opened streams are violations (A1); `drain_budget_ms` 0 means no drain time (A3). The `SESSION_ERROR` body is still not defined, because SEAM-20's `schemas/errors/error-status.v1.proto` is not on main; the machine emits `Close { status }`, and the service renders SESSION_ERROR once the body exists. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.3 with the catalogue and the `features.toml` and `envelope.proto` headers |
+| 0.4 | 3 November 2026 | WP-D0-16 P3b-3 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b3-session-error.md`; HELD; stacked on SEAM-20 0.14's #462). It closes the 0.3 gap with the SESSION_ERROR body. `envelope.proto` gains `SessionError { status = 1; ErrorStatus error = 2 }` (the §3.4 sketch, unchanged), importing `errors/error-status.v1.proto`. New §3.6 rule 13: a received SESSION_ERROR reports open streams as abandoned, then the peer's error classified by the SEAM-20 decoder (never success); a sent one leaves out the operator fields before `Ready`; and the default SEAM-20 codes for session-level statuses. Rule 12 covers rules 8-13. `nv-stx-rpc` gains the `nv-stx-errors` edge (L1 → L0; SEAM-20 was already consumed), prost mirrors of the SEAM-20 messages (`proto::errors`), `Action::PeerError`, `Session::session_error` and `session_error_for`. CT-RPC-01's `session.v1/` gains the SESSION_ERROR cases. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.4 with the catalogue and the `features.toml` and `envelope.proto` headers |

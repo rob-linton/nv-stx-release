@@ -1,10 +1,11 @@
 //! CT-RPC-01 (SEAM-08 §10, golden-fixture), session-body half: the GOAWAY, PING/PONG and STREAM_CREDIT bodies
-//! (`schemas/rpc/v1/envelope.proto`, SEAM-08 0.3) against `schemas/rpc/v1/fixtures/session.v1/cases.tsv`, written by
+//! (`schemas/rpc/v1/envelope.proto`, SEAM-08 0.3) and the SESSION_ERROR body with SEAM-20's `ErrorStatus` (0.4)
+//! against `schemas/rpc/v1/fixtures/session.v1/cases.tsv`, written by
 //! the independent encoder `tools/fixture-ref/nvrpc_session.py` (M0 rule F24). Every case decodes to the reference's
 //! field values and re-encodes byte for byte.
 #![allow(clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use nv_stx_rpc::proto::{Credit, GoAway, Ping};
+use nv_stx_rpc::proto::{Credit, GoAway, Ping, SessionError};
 use prost::Message;
 
 const CASES: &str = include_str!("../../../schemas/rpc/v1/fixtures/session.v1/cases.tsv");
@@ -52,11 +53,27 @@ fn ct_rpc_01_session_bodies_golden_fixtures() {
                 let c = Credit::decode(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
                 (vec![u64::from(c.events)], c.encode_to_vec())
             }
+            "session_error" => {
+                let s = SessionError::decode(bytes.as_slice())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let e = s.error.clone().unwrap_or_default();
+                (
+                    vec![
+                        u64::from(s.status),
+                        u64::from(e.code),
+                        u64::from(e.kind),
+                        u64::from(e.retry),
+                        u64::from(e.effect),
+                        u64::from(s.error.is_some()),
+                    ],
+                    s.encode_to_vec(),
+                )
+            }
             other => panic!("{name}: message {other}"),
         };
         assert_eq!(got, want, "{name}");
         assert_eq!(re, bytes, "{name} re-encodes byte-exact");
         *seen.entry(message).or_default() += 1;
     }
-    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
 }

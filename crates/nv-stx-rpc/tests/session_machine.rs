@@ -1,11 +1,15 @@
-//! The `nvrpc/1` session machine (SEAM-08 0.3 §3.6 rules 8-12, §3.12, §3.22), through its public API only. Every
+//! The `nvrpc/1` session machine (SEAM-08 0.4 §3.6 rules 8-13, §3.12, §3.22), through its public API only. Every
 //! refusal is paired with the permitted case on the same session.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
+use nv_stx_errors::map::rpc::PeerDefect;
+use nv_stx_errors::{Effect, GuardId, NvStxError, ReconcileRef, RetryClass, err};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, INLINE_PAYLOAD};
 use nv_stx_rpc::hello::Negotiated;
-use nv_stx_rpc::machine::{Action, GoAwayReason, LocalError, Phase, Session, SessionConfig};
+use nv_stx_rpc::machine::{
+    Action, GoAwayReason, LocalError, Phase, Session, SessionConfig, session_error_for,
+};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Side};
 use nv_stx_rpc::status::RpcStatus;
@@ -128,9 +132,14 @@ fn handshake_gate() {
         &frame(&mut s, FrameType::Hello, 0, 0, b"", 3),
         RpcStatus::ProtocolViolation
     ));
-    // A SESSION_ERROR ends the session in any phase without a violation of our own.
+    // A SESSION_ERROR ends the session in any phase without a violation of our own; an empty body is a peer error
+    // with no status and no ErrorStatus (SEAM-08 0.4).
     let mut s = Session::new(Side::Initiator, CFG, 0);
-    assert!(frame(&mut s, FrameType::SessionError, 0, 0, b"", 1).is_empty());
+    let a = frame(&mut s, FrameType::SessionError, 0, 0, b"", 1);
+    assert!(
+        matches!(&a[..], [Action::PeerError { status: None, error }] if error.code == err::ERR_UNKNOWN_CODE),
+        "{a:?}"
+    );
     assert_eq!(s.phase(), Phase::Closed);
 }
 
@@ -653,4 +662,171 @@ fn zero_drain_budget_drains_at_the_next_tick() {
     assert!(frame(&mut s, FrameType::GoAway, 0, 0, &one, 100).is_empty());
     assert!(s.poll(100).is_empty());
     assert_eq!(s.phase(), Phase::Draining);
+}
+
+// The SESSION_ERROR body (§3.6 rule 13, SEAM-08 0.4).
+
+/// Delivers the frame of a `Send` action to `to`.
+fn deliver(to: &mut Session, a: &Action, now: u64) -> Vec<Action> {
+    let Action::Send { header, body } = a else {
+        panic!("expected a Send action, got {a:?}");
+    };
+    assert_eq!(header.frame_type(), FrameType::SessionError);
+    to.on_frame(*header, body, now)
+}
+
+fn peer_error(a: &[Action]) -> (Option<RpcStatus>, nv_stx_errors::map::rpc::DecodedStatus) {
+    match a.last() {
+        Some(Action::PeerError { status, error }) => (*status, error.clone()),
+        other => panic!("no PeerError: {other:?}"),
+    }
+}
+
+#[test]
+fn session_error_round_trip() {
+    let r = ReconcileRef::Commit { commit_id: 42 };
+    let e = NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+        .retry(RetryClass::Reconcile)
+        .effect(Effect::Unknown)
+        .reconcile(r)
+        .guard(GuardId::new("rpc.liveness").unwrap())
+        .origin("nv-stx-storage/rpc.session")
+        .retry_after(100)
+        .build();
+    // PRESERVE: after Ready the sender's whole error reaches the peer, and both sides end Closed.
+    let mut lb = ready_as(Side::Initiator, 8);
+    let mut storage = ready_as(Side::Acceptor, 8);
+    let out = storage.session_error(RpcStatus::DeadlineExceeded, &e);
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out[1],
+        Action::Close {
+            status: RpcStatus::DeadlineExceeded
+        }
+    );
+    assert_eq!(storage.phase(), Phase::Closed);
+    let (status, d) = peer_error(&deliver(&mut lb, &out[0], 10));
+    assert_eq!(status, Some(RpcStatus::DeadlineExceeded));
+    assert_eq!(d.code, err::ERR_DEADLINE_EXCEEDED);
+    assert_eq!(d.guard.as_deref(), Some("rpc.liveness"));
+    assert_eq!(d.origin.as_deref(), Some("nv-stx-storage/rpc.session"));
+    assert_eq!(d.retry_after.map(|x| x.as_millis()), Some(100));
+    assert_eq!(
+        d.effect,
+        Effect::None,
+        "a session-level refusal is classified as a read"
+    );
+    assert!(d.defects.is_empty(), "{:?}", d.defects);
+    assert_eq!(lb.phase(), Phase::Closed);
+    // DENY: OK is never a SESSION_ERROR, and a Closed session sends nothing.
+    let mut s = ready_as(Side::Acceptor, 8);
+    assert!(s.session_error(RpcStatus::Ok, &e).is_empty());
+    assert_eq!(s.phase(), Phase::Ready);
+    assert_eq!(s.session_error(RpcStatus::Internal, &e).len(), 2);
+    assert!(s.session_error(RpcStatus::Internal, &e).is_empty());
+}
+
+#[test]
+fn session_error_before_ready_strips_operator_fields() {
+    let e = NvStxError::builder(err::ERR_UNSUPPORTED)
+        .guard(GuardId::new("rpc.hello").unwrap())
+        .origin("nv-stx-storage/rpc.hello")
+        .build();
+    // DENY: in the Handshake phase the peer is not yet admitted; no guard or origin is sent.
+    let mut acceptor = Session::new(Side::Acceptor, CFG, 0);
+    assert!(frame(&mut acceptor, FrameType::Hello, 0, 0, b"", 1).is_empty());
+    let out = acceptor.session_error(RpcStatus::RequiredFeatureUnknown, &e);
+    let Action::Send { body, .. } = &out[0] else {
+        panic!("{out:?}");
+    };
+    let wire = proto::SessionError::decode(body.as_slice()).unwrap();
+    let es = wire.error.unwrap();
+    assert!(es.guard.is_empty() && es.origin.is_empty() && es.vendor.is_empty());
+    // PRESERVE: the classification still reaches the peer.
+    let mut initiator = Session::new(Side::Initiator, CFG, 0);
+    let (status, d) = peer_error(&deliver(&mut initiator, &out[0], 2));
+    assert_eq!(status, Some(RpcStatus::RequiredFeatureUnknown));
+    assert_eq!(d.code, err::ERR_UNSUPPORTED);
+    assert!(d.guard.is_none() && d.defects.is_empty());
+    // After Ready the same error carries its guard.
+    let mut s = ready_as(Side::Acceptor, 8);
+    let out = s.session_error(RpcStatus::Internal, &e);
+    let Action::Send { body, .. } = &out[0] else {
+        panic!("{out:?}");
+    };
+    let es = proto::SessionError::decode(body.as_slice())
+        .unwrap()
+        .error
+        .unwrap();
+    assert_eq!(es.guard, "rpc.hello");
+}
+
+#[test]
+fn session_error_body_faults() {
+    // A missing ErrorStatus: ERR_UNKNOWN_CODE with MissingStatus.
+    let none = proto::SessionError {
+        status: RpcStatus::Internal.to_wire(),
+        error: None,
+    }
+    .encode_to_vec();
+    let mut s = ready(8, 4);
+    let (status, d) = peer_error(&frame(&mut s, FrameType::SessionError, 0, 0, &none, 3));
+    assert_eq!(status, Some(RpcStatus::Internal));
+    assert_eq!(d.code, err::ERR_UNKNOWN_CODE);
+    assert!(d.defects.contains(&PeerDefect::MissingStatus));
+    // Garbage: ERR_MALFORMED_MESSAGE with Malformed, no status.
+    let mut s = ready(8, 4);
+    let (status, d) = peer_error(&frame(&mut s, FrameType::SessionError, 0, 0, &[0xFF; 3], 3));
+    assert_eq!(status, None);
+    assert_eq!(d.code, err::ERR_MALFORMED_MESSAGE);
+    assert!(d.defects.contains(&PeerDefect::Malformed));
+    // An unknown status number, and OK, are no status; the error is still decoded.
+    for bad in [99, RpcStatus::Ok.to_wire()] {
+        let body = proto::SessionError {
+            status: bad,
+            error: Some(session_error_for(RpcStatus::Internal).to_status().into()),
+        }
+        .encode_to_vec();
+        let mut s = ready(8, 4);
+        let (status, d) = peer_error(&frame(&mut s, FrameType::SessionError, 0, 0, &body, 3));
+        assert_eq!(status, None, "{bad}");
+        assert_eq!(d.code, err::ERR_INTERNAL);
+    }
+}
+
+#[test]
+fn session_error_abandons_open_streams() {
+    let body = proto::SessionError {
+        status: RpcStatus::Draining.to_wire(),
+        error: Some(session_error_for(RpcStatus::Internal).to_status().into()),
+    }
+    .encode_to_vec();
+    // With streams open: Abandoned(ids), then PeerError.
+    let mut s = ready(8, 4);
+    let ours = s.open_stream().unwrap();
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 3).is_empty());
+    let a = frame(&mut s, FrameType::SessionError, 0, 0, &body, 4);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!(a[0], Action::Abandoned(vec![1, ours]));
+    assert!(matches!(a[1], Action::PeerError { .. }));
+    assert_eq!(s.phase(), Phase::Closed);
+    // With none: only PeerError.
+    let mut s = ready(8, 4);
+    let a = frame(&mut s, FrameType::SessionError, 0, 0, &body, 4);
+    assert_eq!(a.len(), 1);
+    assert!(matches!(a[0], Action::PeerError { .. }));
+}
+
+#[test]
+fn session_error_for_table() {
+    for (status, code) in [
+        (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+        (RpcStatus::DeadlineExceeded, err::ERR_DEADLINE_EXCEEDED),
+        (RpcStatus::VersionUnsupported, err::ERR_UNSUPPORTED),
+        (RpcStatus::RequiredFeatureUnknown, err::ERR_UNSUPPORTED),
+        (RpcStatus::Internal, err::ERR_INTERNAL),
+        (RpcStatus::Draining, err::ERR_INTERNAL),
+    ] {
+        assert_eq!(session_error_for(status).code(), code, "{status:?}");
+    }
 }
