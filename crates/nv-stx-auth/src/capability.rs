@@ -16,9 +16,13 @@ use std::collections::HashMap;
 
 use aws_lc_rs::{digest, hmac};
 use nv_stx_types::Cbe;
-use nv_stx_types::canon::{Reader, StructCode, Writer};
+#[cfg(feature = "mint")]
+use nv_stx_types::canon::Writer;
+use nv_stx_types::canon::{Reader, StructCode};
+#[cfg(feature = "mint")]
+use nv_stx_types::context::CapabilityBinding;
 use nv_stx_types::context::{
-    AdmissionRef, CapabilityBinding, CapabilityBindingClaim, ExtensionContext, OperationCode,
+    AdmissionRef, CapabilityBindingClaim, ExtensionContext, OperationCode,
 };
 use nv_stx_types::error::DomainError;
 use nv_stx_types::handle::ByteRange;
@@ -174,6 +178,7 @@ impl SessionCapKey {
         }
     }
 
+    #[cfg(feature = "mint")]
     fn tag(&self, header: &[u8], body: &[u8]) -> hmac::Tag {
         let k = hmac::Key::new(hmac::HMAC_SHA256, self.key.as_slice());
         let mut ctx = hmac::Context::with_key(&k);
@@ -213,6 +218,7 @@ pub struct HolderBinding {
 }
 
 /// What the issuing kernel puts in a token. The binding is the kernel-built SEAM-02 `CapabilityBinding`.
+#[cfg(feature = "mint")]
 #[derive(Debug)]
 pub struct MintRequest<'a> {
     /// Token kind.
@@ -268,6 +274,8 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
 /// `AUZ_CAPABILITY_INVALID` when a field is out of its bounds (ttl, ops for the kind, an all-zero device digest, `io`
 /// above 1,024 bytes, a key that is not the session's), or when the token would exceed 4,096 bytes: the issuer never
 /// sends what a holder refuses.
+// SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint`, SEAM-01 [mint] "*/mint"); it alone builds the binding
+#[cfg(feature = "mint")]
 pub fn mint(req: &MintRequest<'_>, key: &SessionCapKey) -> Result<Vec<u8>, AuthError> {
     if req.ttl_ms == 0 || req.ttl_ms > MAX_TTL_MS {
         return Err(invalid());
