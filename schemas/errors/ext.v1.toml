@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-16"
-x-nv-stx-seam-version = "0.14"
+x-nv-stx-seam-version = "0.15"
 
 # SEAM-16 plugin-extension codes, domain 0x10 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-16 §6.1. Kind, retry and effect: SEAM-20 §3.6 EXT rows. Only the codes code raises today are

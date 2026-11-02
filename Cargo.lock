@@ -1855,6 +1855,7 @@ dependencies = [
  "nv-stx-extension-api",
  "nv-stx-plugin-sdk",
  "nv-stx-plugin-sdk-rt",
+ "nv-stx-types",
  "prost 0.14.4",
  "rustix",
 ]
@@ -1862,6 +1863,9 @@ dependencies = [
 [[package]]
 name = "nv-stx-extension-api"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-fabric"

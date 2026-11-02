@@ -11,6 +11,7 @@
 //! - **PRESERVE (the path did its work):** every lookup returns `PlanRef::Empty`, with no steps.
 //! - **Paired positive (the counter sees this path):** the first lookup of a bound bucket builds and allocates its
 //!   plan, so a zero on the empty path cannot be blindness.
+//! - **CT-EXT-85 (0.15):** the zero-plugin host's W1 plan plus W6 guard G5 allocate nothing over 10 000 writes.
 //!
 //! The timing half of CT-EXT-43 (≤ 1 µs p99 added, and since 0.14 under concurrency) is `examples/hook_overhead.rs`
 //! M3 and M3c (card-U; builder runs are builder evidence only), not this test.
@@ -25,7 +26,9 @@ use std::hint::black_box;
 
 use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_extension::resolver::{DEFAULT_CAPACITY, PlanCache, PlanRef, PlanStep};
+use nv_stx_extension::zero_plugin::{zero_plugin_check_pipeline, zero_plugin_plan};
 use nv_stx_extension_api::hooks::{FailurePolicy, HookId};
+use nv_stx_extension_api::plan::PlanOperation;
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -70,6 +73,32 @@ fn ct_ext_43_an_unbound_bucket_takes_the_empty_plan_and_allocates_nothing() {
         (s.allocs, s.reallocs, s.bytes),
         (0, 0, 0),
         "the empty-plan path allocated over {CALLS} requests: {s:?}"
+    );
+}
+
+/// CT-EXT-85 (SEAM-16 0.15): on a zero-plugin node, the W1 plan and the W6 guard G5 together allocate nothing.
+#[test]
+fn ct_ext_85_the_zero_plugin_plan_and_g5_allocate_nothing() {
+    control();
+    let mut passed = 0usize;
+    let ((), s) = count(|| {
+        for i in 0..CALLS {
+            let op = PlanOperation::ALL[i % PlanOperation::ALL.len()];
+            let plan = zero_plugin_plan(black_box(op));
+            if plan.is_empty() && zero_plugin_check_pipeline(black_box(&plan)).is_ok() {
+                passed += 1;
+            }
+            black_box(&plan);
+        }
+    });
+    control();
+    // PRESERVE: every write planned no hook and passed G5
+    assert_eq!(passed, CALLS);
+    // DENY: and none of them allocated
+    assert_eq!(
+        (s.allocs, s.reallocs, s.bytes),
+        (0, 0, 0),
+        "the zero-plugin W1 plan + G5 allocated over {CALLS} writes: {s:?}"
     );
 }
 
