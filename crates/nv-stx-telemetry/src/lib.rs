@@ -10,6 +10,9 @@
     clippy::arithmetic_side_effects
 )]
 
+pub mod trace;
+pub use trace::{TraceContext, TraceFlags, TraceScope, W3cTraceparent};
+
 pub mod live;
 pub mod stage;
 

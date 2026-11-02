@@ -1,0 +1,8 @@
+sampled=false
+dev_forced=false
+parent_untrusted=false
+scope=namespace
+trace_id=ffffffffffffffffffffffffffffffff
+parent_span_id=ffffffffffffffff
+sample_rate_ppm=4294967295
+traceparent=00-ffffffffffffffffffffffffffffffff-ffffffffffffffff-00

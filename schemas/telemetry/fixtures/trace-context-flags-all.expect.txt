@@ -1,0 +1,8 @@
+sampled=true
+dev_forced=true
+parent_untrusted=true
+scope=system
+trace_id=00000000000000000000000000000001
+parent_span_id=0000000000000001
+sample_rate_ppm=0
+traceparent=00-00000000000000000000000000000001-0000000000000001-01
