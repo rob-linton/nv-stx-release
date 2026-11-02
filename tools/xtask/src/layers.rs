@@ -719,7 +719,7 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 }
 
 /// `TypedId::generate` call sites of a non-kernel minter must name a kind its `[mint.kinds]` entry grants, and it
-/// may never construct `ResolvedVersion`/`ObjectVersionIdentity` (CT-WS-23).
+/// may never construct `ResolvedVersion`/`ObjectVersionIdentity`/`CapabilityBinding` (CT-WS-23).
 pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
     let mut v = Vec::new();
     let code = strip_rust_noncode(src);
@@ -747,7 +747,9 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
             }
         }
     }
-    if let Ok(re) = Regex::new(r"\b(ResolvedVersion|ObjectVersionIdentity)\s*::\s*[a-z_]+\s*\(") {
+    if let Ok(re) = Regex::new(
+        r"\b(ResolvedVersion|ObjectVersionIdentity|CapabilityBinding)\s*::\s*[a-z_]+\s*\(",
+    ) {
         for c in re.captures_iter(&code) {
             v.push(format!(
                 "{pkg} constructs {} (kernel-only, INV-DM-32)",
@@ -1039,10 +1041,13 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("RequestContext", "with_resolved"),
     ("ResolvedVersion", "new"),
     ("ObjectVersionIdentity", "new"),
+    // since SEAM-02 0.22 (D36 D4a), the capability binding; bytes decode only to `CapabilityBindingClaim`
+    ("CapabilityBinding", "new"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
-/// `RequestContext::with_resolved`, `ResolvedVersion::new` and `ObjectVersionIdentity::new`. Their `mint-context` /
+/// `RequestContext::with_resolved`, `ResolvedVersion::new`, `ObjectVersionIdentity::new` and (0.22)
+/// `CapabilityBinding::new`. Their `mint-context` /
 /// `mint-ids` cfg gate is not a seal: the kernel enables both features on `nv-stx-types`, and Cargo feature unification
 /// then compiles them into every crate whose graph contains the kernel (lb, storage, agent, kms). So this static scan is
 /// the seal, run over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026). Since
@@ -1768,6 +1773,26 @@ mod tests {
                 1,
                 "{pkg}: {src}"
             );
+        }
+        // CT-DM-12 and CT-DM-35 (SEAM-02 0.22, D36 D4a): the capability binding is sealed the same way, every route
+        for src in [
+            "let b = CapabilityBinding::new(v, r, o, w, None, p, None, g);",
+            "let f = nv_stx_types::context::CapabilityBinding::new;",
+            "impl From<CapabilityBindingClaim> for CapabilityBinding { fn from(c: CapabilityBindingClaim) -> Self { todo() } }",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-auth", src).is_empty(),
+                "{src}"
+            );
+            assert!(kernel_only_constructor_violations("nv-stx-kernel", src).is_empty());
+        }
+        // PRESERVE: a holder decodes the claim and compares it; the claim type is not the sealed type
+        for src in [
+            "let c = CapabilityBindingClaim::from_cbe_slice(b)?; let ok = binding.is_claimed_by(&c);",
+            "let bytes = binding.to_cbe_vec(); let w = binding.worker();",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-auth", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
         }
         // PRESERVE: the kernel and the declaring crate may call them; accessors and non-code mentions are fine
         assert!(kernel_only_constructor_violations("nv-stx-kernel", probe).is_empty());

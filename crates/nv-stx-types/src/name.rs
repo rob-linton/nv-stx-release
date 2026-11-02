@@ -151,6 +151,18 @@ impl fmt::Debug for FolderPrefix {
     }
 }
 
+impl Cbe for ObjectKey {
+    /// A 2-byte big-endian length then the exact bytes (SEAM-02 §3.16; 0.22).
+    fn encode(&self, w: &mut Writer) {
+        // At most 1,024 bytes by construction, so the length always fits; a failure is impossible.
+        let _ = w.bytes16(&self.0);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        // SEAM-02 INV-DM-05: the decoded key passes the same 1-1,024-byte UTF-8 rule, byte-exact
+        Self::from_wire_bytes(r.bytes16()?)
+    }
+}
+
 impl Cbe for FolderPrefix {
     /// A 2-byte big-endian length then the bytes (SEAM-02 §3.16).
     fn encode(&self, w: &mut Writer) {

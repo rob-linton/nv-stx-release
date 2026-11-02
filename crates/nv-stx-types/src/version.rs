@@ -310,6 +310,37 @@ impl ObjectVersionIdentity {
     pub fn generation(&self) -> InternalGenerationId {
         self.generation
     }
+
+    /// Appends the DM-CBE encoding: `BucketScope` (48), the key as `ObjectKey`, then the generation (16); no struct
+    /// header (SEAM-02 §3.16; 0.22).
+    ///
+    /// **Encode only.** There is no decoder: bytes never become an identity (INV-DM-32). A decoder of the same bytes
+    /// yields an [`ObjectIdentity`] and an [`InternalGenerationId`], which a holder compares and never converts.
+    ///
+    /// ```compile_fail
+    /// // CT-DM-35: ObjectVersionIdentity is not `Cbe`, so no `decode`/`from_cbe_slice` exists for it
+    /// fn needs_cbe<T: nv_stx_types::Cbe>() {}
+    /// needs_cbe::<nv_stx_types::version::ObjectVersionIdentity>();
+    /// ```
+    pub fn encode_cbe(&self, w: &mut Writer) {
+        self.object.encode(w);
+        self.generation.encode(w);
+    }
+}
+
+impl Cbe for ObjectIdentity {
+    /// `BucketScope` (48) then the key as `ObjectKey`; no struct header (SEAM-02 §3.16; 0.22). Plain data: an
+    /// `ObjectIdentity` names an object and authorizes nothing, so decoding it mints nothing.
+    fn encode(&self, w: &mut Writer) {
+        self.bucket.encode(w);
+        self.key.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            bucket: crate::scope::BucketScope::decode(r)?,
+            key: crate::name::ObjectKey::decode(r)?,
+        })
+    }
 }
 
 /// A version after resolution (SEAM-02 §3.4): SEAM-03 returns an unminted `VersionRecordView`, and nv-stx-kernel,
