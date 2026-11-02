@@ -281,6 +281,15 @@ fn ct_s3_02_authority_headers_count_only_when_signed() {
         .headers
         .push((b"X-NV-STX-Lock-Token".to_vec(), b"t1".to_vec()));
     assert_eq!(ok(&unsigned), Err(SigV4Error::UnsignedAuthorityHeader));
+    // refused by parse_authorization itself, i.e. before the akid is handed to any credential lookup (XO direction);
+    // the signed copy parses
+    let pairs = unsigned.pairs();
+    assert_eq!(
+        parse_authorization(&unsigned.head(&pairs)).unwrap_err(),
+        SigV4Error::UnsignedAuthorityHeader
+    );
+    let pairs = signed_lock.pairs();
+    assert!(parse_authorization(&signed_lock.head(&pairs)).is_ok());
 }
 
 /// The CT-S3-02 key cases nv-stx8 named, through the independent signer: each key verifies on its own bytes, and no

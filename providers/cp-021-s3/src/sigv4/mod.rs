@@ -226,7 +226,8 @@ pub(crate) fn decode_hex32(text: &[u8]) -> Option<[u8; 32]> {
 /// - presigned query authentication (`X-Amz-Algorithm` / `X-Amz-Signature`): [`SigV4Error::ModeNotImplemented`];
 /// - `x-amz-security-token` (STS, FF-001), SigV4A and SigV2: [`SigV4Error::AuthFormUnsupported`];
 /// - no `Authorization`: [`SigV4Error::Anonymous`];
-/// - anything malformed: [`SigV4Error::AuthHeaderMalformed`].
+/// - anything malformed: [`SigV4Error::AuthHeaderMalformed`];
+/// - an `x-nv-stx-*` header absent from `SignedHeaders` (INV-S3-25): [`SigV4Error::UnsignedAuthorityHeader`].
 ///
 /// # Errors
 /// As listed.
@@ -296,14 +297,25 @@ pub fn parse_authorization<'a>(head: &RawRequestHead<'a>) -> Result<AuthHeader<'
         return Err(SigV4Error::AuthHeaderMalformed);
     }
     let signature = decode_hex32(sig).ok_or(SigV4Error::AuthHeaderMalformed)?;
-    Ok(AuthHeader {
+    let auth = AuthHeader {
         access_key_id: akid,
         date,
         region,
         service,
         signed_headers: signed,
         signature,
-    })
+    };
+    // SEAM-07 INV-S3-25: authority-bearing extension headers count only when signed; unsigned copies are rejected,
+    // here, before any credential lookup (the akid is only handed to the SigningKeyProvider after this returns)
+    for &(name, _) in head.headers {
+        let lower_prefix = name
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"x-nv-stx-"));
+        if lower_prefix && !auth.is_signed(name) {
+            return Err(SigV4Error::UnsignedAuthorityHeader);
+        }
+    }
+    Ok(auth)
 }
 
 /// `;`-separated, non-empty, lower-case token names in strictly ascending order.
@@ -378,8 +390,8 @@ fn payload_mode(value: &[u8]) -> Result<PayloadMode, SigV4Error> {
 
 /// Verify the header signature of `head` with `k_signing`, before any body byte (SEAM-07 §3.6.2, §3.6.3). Checks, in
 /// order: service `s3`; region equals the endpoint's; `x-amz-date` present, well formed and on the scope date; skew
-/// within ±15 min of trusted time on both sides of the qualified interval; `host` signed; every `x-nv-stx-*` header
-/// signed; `x-amz-content-sha256` present and of a known form; then the canonical request, string to sign and HMAC,
+/// within ±15 min of trusted time on both sides of the qualified interval; `host` signed; `x-amz-content-sha256`
+/// present and of a known form; then the canonical request, string to sign and HMAC,
 /// compared in constant time.
 ///
 /// # Errors
@@ -413,15 +425,7 @@ pub fn verify_header(
     if !auth.is_signed(b"host") {
         return Err(SigV4Error::AuthHeaderMalformed);
     }
-    // SEAM-07 INV-S3-25: authority-bearing extension headers count only when signed; unsigned copies are rejected
-    for &(name, _) in head.headers {
-        let lower_prefix = name
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"x-nv-stx-"));
-        if lower_prefix && !auth.is_signed(name) {
-            return Err(SigV4Error::UnsignedAuthorityHeader);
-        }
-    }
+    // (unsigned `x-nv-stx-*` headers were already refused by `parse_authorization`, before any lookup)
     let declared = head
         .single(b"x-amz-content-sha256", SigV4Error::AuthHeaderMalformed)?
         .ok_or(SigV4Error::AuthHeaderMalformed)?;
