@@ -561,6 +561,16 @@ is held (D35 R-A). Generic results never satisfy it.
   - **`status-addr = ""`** starts TiKV with no status listener.
   - PD's two `proxy.go` loopback listeners reset every case in every variant, so they are NO DATA.
   - The decision is SEAM-13's.
+- **The CT-ID-24 rule since SEAM-13 0.10** (OD-ID-16 closed in draft, #323, bd07902). `tls` applies it by default:
+  - TiKV `status-addr = ""`;
+  - `cert-allowed-cn` = the meta peer CNs plus `storage/q/cp-019` on PD and TiKV;
+  - 2379, 2380 and 20160 under the full meta rule;
+  - a 20180 listener fails the run;
+  - every other listener (PD's `proxy.go` loopback ports) must be bound to loopback and serve nothing. Every case,
+    plaintext included, must be refused or reset; an acceptance or a non-loopback bind fails it, and silence is NO
+    DATA.
+  - `--no-cert-allowed-cn` and `--tikv-status on` undo the rule for qualification runs only (the #320 baseline).
+  - **Runs before this harness change are not CT-ID-24 evidence** (nv-stx, 2 November 2026).
 
 ## Appendix A. Off-card builder verification, 1 November 2026
 
