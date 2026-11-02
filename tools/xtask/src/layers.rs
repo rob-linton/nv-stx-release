@@ -950,6 +950,48 @@ mod tests {
         );
     }
 
+    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026): nv-stx-agent mints `NodeId` (0x0010) at activation, the issuer
+    /// SEAM-02 §3.2 names (SEAM-13 §3.5), and no other kind. Its sibling binaries in the same package directory
+    /// (`nv-stx-helper`) get no grant.
+    #[test]
+    fn ct_ws_23_agent_mints_node_id_only() {
+        let l = layers();
+        // PRESERVE: the grant and the one call site
+        let agent = ws(vec![test_pkg(
+            "nv-stx-agent",
+            json!({}),
+            &["nv-stx-types/mint-ids"],
+        )]);
+        assert!(check_feature_grants(&agent, &l).ok());
+        let call = |kind: &str| {
+            mint_call_violations(
+                "nv-stx-agent",
+                &format!("fn activate() {{ let id = {kind}::generate(&mut e); }}"),
+                &l,
+            )
+        };
+        assert!(call("NodeId").is_empty(), "{:?}", call("NodeId"));
+        // DENY: any other kind, including the agent-adjacent ones minted by others
+        for k in [
+            "TenantId",
+            "BucketId",
+            "AdmissionId",
+            "RequestId",
+            "ConsoleBindingId",
+        ] {
+            assert!(!call(k).is_empty(), "{k}");
+        }
+        assert!(
+            !mint_call_violations("nv-stx-agent", "let _ = generate::<TenantId>();", &l).is_empty()
+        );
+        // DENY: the helper binary and the CLI have no mint-ids grant
+        for pkg in ["nv-stx-helper", "nv-stxctl"] {
+            let direct = ws(vec![test_pkg(pkg, json!({}), &["nv-stx-types/mint-ids"])]);
+            assert!(check_feature_grants(&direct, &l).has("INV-WS-40"), "{pkg}");
+        }
+        assert_eq!(l.mint_kinds().get("nv-stx-agent").map(Vec::len), Some(1));
+    }
+
     /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,
     /// including the lb probe nv-stx2 compiled through feature unification. PRESERVE: the kernel's own call, an
     /// `nv-stx-types` test, the safe accessors and mentions in comments or strings pass.

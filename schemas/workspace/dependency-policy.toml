@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.26
+# x-nv-stx-seam-version: 0.29
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
@@ -14,6 +14,13 @@ crates = []
 [library]       # general dependencies of L1-L7 product crates (and their transitive dependencies)
 crates = [
   "aws-lc-rs", "aws-lc-sys", "zeroize",
+  # SEAM-01 0.29 (nv-stx ruling, 3 November 2026), each confined in [first-party] below:
+  # - argon2 0.6.0 and its chain: nv-stx-auth's LocalAccountAuthenticator, Argon2id per SEAM-14 OD-AUZ-03 (a WP-M0-10
+  #   sanctioned pin, reclassified, not a new crypto library);
+  # - rcgen 0.14.10 (default features off, aws_lc_rs only, so no `ring`) with yasna and time: nv-stx-identity's
+  #   management certificate, which MK signs through a SigningKey adapter over ServiceKeyStore::sign (SEAM-13 §3.5)
+  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov",
+  "rcgen", "yasna", "time", "time-core", "deranged", "num-conv", "powerfmt",
   # D35 item 3b: CP-010's software LZ4 codec (MIT, pure Rust, built with safe-encode + safe-decode, under which the
   # crate is #![forbid(unsafe_code)]) and its frame checksum (xxhash32 only; no build script, optional deps off)
   "lz4_flex", "twox-hash",
@@ -141,10 +148,10 @@ crates = [
   "indexmap", "hashbrown", "equivalent",
   # the serde derive chain, used by tools (serde itself is [library] since nv-stx-types uses it, SEAM-02 §3.18)
   "serde_derive", "proc-macro2", "quote", "syn", "unicode-ident",
-  # test-only (layer T): rcgen is a dev-dependency of nv-stx-identity for ephemeral in-memory test certificates
-  # (WP-M0-10 task 1), never a normal dependency; its chain (x509-parser and asn1 crates are optional features that
-  # Cargo.lock resolves but the build does not enable)
-  "rcgen", "yasna", "bit-vec", "time", "time-core", "time-macros", "deranged", "num-conv", "powerfmt",
+  # test-only (layer T): the optional parts of rcgen's chain (x509-parser and asn1 crates are optional features that
+  # Cargo.lock resolves but the build does not enable); rcgen, yasna and time themselves moved to [library] in
+  # SEAM-01 0.29 (nv-stx ruling, 3 November 2026), confined below
+  "bit-vec", "time-macros",
   "x509-parser", "asn1-rs", "asn1-rs-derive", "asn1-rs-impl", "der-parser", "oid-registry", "nom", "minimal-lexical",
   "rusticata-macros", "data-encoding", "lazy_static", "num-bigint", "num-integer", "num-traits", "autocfg",
   "displaydoc", "synstructure",
@@ -153,10 +160,10 @@ crates = [
   # (OD-S3-20) and two CRC32C candidates, crc32c 0.6.8 and crc-fast 1.10.0 (OD-PF-02 / OD-TR-03). Both CRC crates
   # select the Arm CRC/PMULL paths by run-time detection, not -C target-cpu; crc-fast's source has 361 lines naming
   # `unsafe` (SIMD intrinsics, pure Rust, not [native]) and builds with default features off (no `ffi` C ABI). The PR that makes
-  # one of them a normal dependency of a product crate reclassifies it (argon2 for CP-018 / nv-stx-auth). Their chains:
-  # crc-fast itself and its digest 0.10 chain moved to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02; SEAM-01 §3.14,
-  # lane nv-stx's review of #384).
-  "argon2", "base64ct", "blake2", "password-hash", "phc", "ctutils", "cmov", "md-5", "crc32c",
+  # one of them a normal dependency of a product crate reclassifies it. crc-fast itself and its digest 0.10 chain moved
+  # to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02; SEAM-01 §3.14, lane nv-stx's review of #384); argon2 and its chain
+  # moved to [library] for nv-stx-auth in SEAM-01 0.29 (nv-stx ruling, 3 November 2026), confined below.
+  "md-5", "crc32c",
 ]
 
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
@@ -222,7 +229,10 @@ banned-direct = [
 # included) or source is refused by check-deps. `banned-direct` cannot say this: it bans every first-party manifest,
 # the root pin and the owning crate included. deny.toml `wrappers` checks the same confinement on the built graph.
 # SEAM-02 §3.16b: nv-stx-dcbor is the one implementation of nvstx-dcbor-v1 and its COSE_Sign1 profile.
-confined = { ciborium = ["nv-stx-dcbor"], ciborium-io = ["nv-stx-dcbor"], ciborium-ll = ["nv-stx-dcbor"], coset = ["nv-stx-dcbor"] }
+# SEAM-01 0.29: an entry `{ normal = [...], dev = [...] }` allows a normal or build dependency only in `normal`, and a
+# dev-dependency in `normal` or `dev` (the existing test users of rcgen keep it for in-memory test certificates).
+# The entries are the `[first-party.confined]` table at the end of this file (a sub-table header here would capture
+# the keys that follow it).
 # SEAM-01 0.11 INV-WS-53: features no first-party manifest may enable on these crates, as a dependency's `features`
 # or as a forward (`"quinn/platform-verifier"`). quinn's `platform-verifier` turns on the OS-store verifier
 # (`ClientConfig::with_platform_verifier`); web-transport-quinn enables it itself, which first-party code cannot change.
@@ -238,3 +248,16 @@ banned-features = { quinn = ["platform-verifier"], quinn-proto = ["platform-veri
 crate   = "web-transport-quinn"
 pattern = 'Client\s*::\s*default\s*\('
 reason  = "`impl Default for web_transport_quinn::Client` trusts the OS certificate store; build the client from ClientBuilder with nv-stx roots or pinned certificate hashes"
+
+# SEAM-01 INV-WS-57 confined crates (rules in the comment above `banned-features`). 0.17: the CBOR/COSE libraries,
+# nv-stx-dcbor only. 0.29: argon2 for nv-stx-auth; rcgen for nv-stx-identity (yasna and time by deny.toml wrappers).
+[first-party.confined]
+ciborium      = ["nv-stx-dcbor"]
+ciborium-io   = ["nv-stx-dcbor"]
+ciborium-ll   = ["nv-stx-dcbor"]
+coset         = ["nv-stx-dcbor"]
+argon2        = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
+password-hash = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
+rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
+# yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
+# third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

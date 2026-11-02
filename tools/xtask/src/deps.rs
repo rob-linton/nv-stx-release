@@ -147,9 +147,44 @@ struct FirstParty {
     #[serde(rename = "banned-calls", default)]
     banned_calls: Vec<BannedCall>,
     /// Crate → the only first-party packages whose manifest or source may name it; the root workspace manifest may
-    /// pin it (SEAM-01 0.17, INV-WS-57; nv-stx #80 review R3).
+    /// pin it (SEAM-01 0.17, INV-WS-57; nv-stx #80 review R3). Since 0.29 an entry may split normal and dev use.
     #[serde(default)]
-    confined: BTreeMap<String, Vec<String>>,
+    confined: BTreeMap<String, Confined>,
+}
+
+/// One `[first-party] confined` entry (SEAM-01 INV-WS-57).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Confined {
+    /// `crate = ["pkg", ...]`: only these packages may name it, in any dependency table (0.17).
+    All(Vec<String>),
+    /// `crate = { normal = [...], dev = [...] }` (0.29): a normal or build dependency only in `normal`; a
+    /// dev-dependency in `normal` or `dev`. Cargo keeps dev-dependencies out of library and binary code, so the
+    /// source scan allows both lists.
+    Split {
+        /// Packages that may name it as a normal or build dependency.
+        normal: Vec<String>,
+        /// Packages that may also name it as a dev-dependency only.
+        #[serde(default)]
+        dev: Vec<String>,
+    },
+}
+
+impl Confined {
+    /// Packages allowed in normal and build dependency tables.
+    pub fn normal(&self) -> &[String] {
+        match self {
+            Confined::All(v) => v,
+            Confined::Split { normal, .. } => normal,
+        }
+    }
+    /// True when `pkg` may name the crate in a dev-dependency table (and in its test, bench and example source).
+    pub fn allows_dev(&self, pkg: &str) -> bool {
+        match self {
+            Confined::All(v) => v.iter().any(|p| p == pkg),
+            Confined::Split { normal, dev } => normal.iter().chain(dev).any(|p| p == pkg),
+        }
+    }
 }
 
 /// A `[[first-party.banned-calls]]` entry: a source naming `crate` (underscored) must not match `pattern`.
@@ -211,7 +246,7 @@ impl Policy {
         &self.first_party.banned_calls
     }
     /// Crates only the listed first-party packages may name, by crate.
-    pub fn confined(&self) -> &BTreeMap<String, Vec<String>> {
+    pub fn confined(&self) -> &BTreeMap<String, Confined> {
         &self.first_party.confined
     }
     /// Native-library declarations (name → table).
@@ -389,36 +424,55 @@ pub struct Owned {
 /// The manifest half carries the rule: a crate cannot use a library its manifest does not declare. The source half
 /// (`<crate>::` outside comments and strings) is defence in depth only, and it misses renames such as
 /// `use coset as c;`, which the manifest half catches because the dependency must still be declared.
+///
+/// Since 0.29 a `{ normal, dev }` entry allows a normal or build dependency only for `normal`, and a dev-dependency
+/// for `normal` or `dev`.
 pub fn check_confined(
     manifests: &[Owned],
     sources: &[Owned],
-    confined: &BTreeMap<String, Vec<String>>,
+    confined: &BTreeMap<String, Confined>,
     f: &mut Findings,
 ) {
-    for (krate, allowed) in confined {
-        let ok = |o: &Owned| o.pkg.as_ref().is_some_and(|p| allowed.contains(p));
+    let names = |tables: &[&toml::Value], krate: &str| {
+        tables.iter().any(|t| {
+            t.as_table().is_some_and(|t| {
+                t.iter().any(|(k, v)| {
+                    k == krate || v.get("package").and_then(|x| x.as_str()) == Some(krate)
+                })
+            })
+        })
+    };
+    for (krate, rule) in confined {
+        let normal_ok = |o: &Owned| {
+            o.pkg
+                .as_ref()
+                .is_some_and(|p| rule.normal().iter().any(|n| n == p))
+        };
+        let dev_ok = |o: &Owned| o.pkg.as_ref().is_some_and(|p| rule.allows_dev(p));
         for m in manifests {
-            if m.pkg.is_none() && m.path == "Cargo.toml" || ok(m) {
+            if m.pkg.is_none() && m.path == "Cargo.toml" {
                 continue;
             }
             let Ok(v) = toml::from_str::<toml::Value>(&m.text) else {
                 continue;
             };
-            let names_it = dep_tables(&v).iter().any(|t| {
-                t.as_table().is_some_and(|t| {
-                    t.iter().any(|(k, v)| {
-                        k == krate || v.get("package").and_then(|x| x.as_str()) == Some(krate)
-                    })
-                })
-            });
-            if names_it {
+            let (normal, dev) = dep_tables_by_kind(&v);
+            let bad =
+                (!normal_ok(m) && names(&normal, krate)) || (!dev_ok(m) && names(&dev, krate));
+            if bad {
                 f.err(format!(
-                    "INV-WS-57: {} names `{krate}`, which only {} may use; see dependency-policy.toml [first-party] confined",
+                    "INV-WS-57: {} names `{krate}`, which only {} may use{}; see dependency-policy.toml [first-party] confined",
                     m.path,
-                    allowed.join(", ")
+                    rule.normal().join(", "),
+                    match rule {
+                        Confined::Split { dev, .. } if !dev.is_empty() =>
+                            format!(" (as a dev-dependency also {})", dev.join(", ")),
+                        _ => String::new(),
+                    }
                 ));
             }
         }
+        let ok = dev_ok;
         let uses = Regex::new(&format!(
             r"\b{}\s*::",
             regex::escape(&krate.replace('-', "_"))
@@ -433,11 +487,37 @@ pub fn check_confined(
                 f.err(format!(
                     "INV-WS-57: {} calls the `{krate}` API, which only {} may use; see dependency-policy.toml [first-party] confined",
                     s.path,
-                    allowed.join(", ")
+                    rule.normal().join(", ")
                 ));
             }
         }
     }
+}
+
+/// The dependency tables of a parsed manifest split by kind: (normal and build tables, dev tables), each with its
+/// `[workspace.*]` and `[target.<cfg>.*]` forms (SEAM-01 0.29 INV-WS-57).
+fn dep_tables_by_kind(v: &toml::Value) -> (Vec<&toml::Value>, Vec<&toml::Value>) {
+    fn take<'a>(
+        t: &'a toml::Value,
+        normal: &mut Vec<&'a toml::Value>,
+        dev: &mut Vec<&'a toml::Value>,
+    ) {
+        for k in ["dependencies", "build-dependencies"] {
+            normal.extend(t.get(k));
+        }
+        dev.extend(t.get("dev-dependencies"));
+    }
+    let (mut normal, mut dev) = (Vec::new(), Vec::new());
+    take(v, &mut normal, &mut dev);
+    if let Some(w) = v.get("workspace") {
+        take(w, &mut normal, &mut dev);
+    }
+    if let Some(t) = v.get("target").and_then(|t| t.as_table()) {
+        for cfg in t.values() {
+            take(cfg, &mut normal, &mut dev);
+        }
+    }
+    (normal, dev)
 }
 
 /// The dependency tables of a parsed manifest: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, their
@@ -1088,8 +1168,8 @@ mod tests {
         let policy = Policy::load(&crate::root()).unwrap();
         for k in ["ciborium", "ciborium-io", "ciborium-ll", "coset"] {
             assert_eq!(
-                policy.confined().get(k).map(Vec::as_slice),
-                Some(&["nv-stx-dcbor".to_owned()][..]),
+                policy.confined().get(k),
+                Some(&Confined::All(vec!["nv-stx-dcbor".to_owned()])),
                 "{k} must be confined to nv-stx-dcbor"
             );
         }
@@ -1163,6 +1243,161 @@ mod tests {
             f.has("crates/nv-stx-identity/src/x.rs calls the `ciborium` API"),
             "{f:?}"
         );
+    }
+
+    /// CT-WS-58 (SEAM-01 0.29 INV-WS-57, nv-stx ruling of 3 November 2026): the argon2 and rcgen chains are
+    /// `[library]` but confined. A normal dependency only in the named product crate; a dev-dependency also in the
+    /// existing test users. The committed policy carries the five entries, and the real tree passes check-deps.
+    #[test]
+    fn ct_ws_58_confined_normal_and_dev() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        let identity_dev = |k: &str| {
+            let c = policy
+                .confined()
+                .get(k)
+                .unwrap_or_else(|| panic!("{k} must be confined"));
+            (
+                c.normal().to_vec(),
+                c.allows_dev("nv-stx-cp-019-tikv-metadata"),
+            )
+        };
+        assert_eq!(
+            identity_dev("rcgen"),
+            (vec!["nv-stx-identity".to_owned()], true)
+        );
+        // yasna and time are confined on the built graph (deny.toml wrappers: only their third-party parents), not
+        // here: first-party crates have local `time` modules (nv-stx-locks, CP-021 sigv4), so a `time::` source scan
+        // cannot tell them from the crate
+        for k in ["yasna", "time"] {
+            assert!(policy.confined().get(k).is_none(), "{k}");
+            assert!(
+                ROOT_DENY.contains(&format!("{{ crate = \"{k}\",")),
+                "{k} has a deny.toml wrappers entry"
+            );
+        }
+        for k in ["argon2", "password-hash"] {
+            let c = &policy.confined()[k];
+            assert_eq!(c.normal(), ["nv-stx-auth".to_owned()], "{k}");
+            assert!(
+                c.allows_dev("nv-stx-identity") && !c.allows_dev("nv-stx-storage"),
+                "{k}"
+            );
+        }
+        for k in ["rcgen", "yasna", "time", "argon2", "password-hash"] {
+            assert!(
+                policy.library.crates.iter().any(|c| c == k),
+                "{k} is [library]"
+            );
+            assert!(
+                !policy.tool.crates.iter().any(|c| c == k),
+                "{k} is no longer [tool]"
+            );
+        }
+        let confined = policy.confined();
+        // PRESERVE: the confined product crates' normal edges, the existing dev users, and the root pin
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nrcgen = \"=0.14.10\"\nargon2 = \"=0.6.0\"\n",
+                ),
+                owned(
+                    Some("nv-stx-identity"),
+                    "crates/nv-stx-identity/Cargo.toml",
+                    "[dependencies]\nrcgen = { workspace = true }\n[dev-dependencies]\nargon2 = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-auth"),
+                    "crates/nv-stx-auth/Cargo.toml",
+                    "[dependencies]\nargon2 = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-cp-019-tikv-metadata"),
+                    "providers/cp-019-tikv-metadata/Cargo.toml",
+                    "[dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-scenarios"),
+                    "tests/scenarios/Cargo.toml",
+                    "[target.'cfg(unix)'.dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-auth"),
+                    "crates/nv-stx-auth/src/local.rs",
+                    "use argon2::Argon2;",
+                ),
+                owned(
+                    Some("nv-stx-cp-020-rack-telemetry"),
+                    "providers/cp-020-rack-telemetry/tests/t.rs",
+                    "let c = rcgen::generate_simple_self_signed(n);",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        // DENY: a normal edge outside the named crate (dev users included), a build edge, a target-specific normal
+        // edge, and a source call from a package on neither list
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dependencies]\nrcgen = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-cp-020-rack-telemetry"),
+                    "providers/cp-020-rack-telemetry/Cargo.toml",
+                    "[dependencies]\nrcgen = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-identity"),
+                    "crates/nv-stx-identity/Cargo.toml",
+                    "[dependencies]\nargon2 = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kms-core"),
+                    "crates/nv-stx-kms-core/Cargo.toml",
+                    "[target.'cfg(unix)'.build-dependencies]\nph = { package = \"password-hash\", version = \"=0.6.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dev-dependencies]\nargon2 = { workspace = true }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/src/x.rs",
+                    "let h = argon2::Argon2::default();",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/t.rs",
+                    "let c = rcgen::CertificateParams::default();",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        for want in [
+            "services/nv-stx-storage/Cargo.toml names `rcgen`",
+            "providers/cp-020-rack-telemetry/Cargo.toml names `rcgen`",
+            "crates/nv-stx-identity/Cargo.toml names `argon2`",
+            "crates/nv-stx-kms-core/Cargo.toml names `password-hash`",
+            "services/nv-stx-lb/Cargo.toml names `argon2`",
+            "services/nv-stx-storage/src/x.rs calls the `argon2` API",
+            "services/nv-stx-lb/src/t.rs calls the `rcgen` API",
+        ] {
+            assert!(f.has(want), "missing `{want}` in {f:?}");
+        }
+        assert_eq!(f.errors.len(), 7, "{f:?}");
     }
 
     const ROOT_DENY: &str = include_str!("../../../deny.toml");

@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.26
+# x-nv-stx-seam-version: 0.29
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -72,13 +72,14 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 
 [mint]                    # SEAM-01 §3.5, INV-WS-40: the only dependency edges that may enable a mint feature
 "nv-stx-types/mint-context" = ["nv-stx-kernel"]
-"nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console"]   # never nv-stx-metadata, CP-019 or a provider
+"nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console", "nv-stx-agent"]   # never nv-stx-metadata, CP-019 or a provider
 "*/mint"                    = ["nv-stx-kernel"]   # capabilities, buffer leases, fencing tokens
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes
 "nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]
 "nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
+"nv-stx-agent"    = ["0x0010"]   # NodeId at activation only (SEAM-02 §3.2 issuer; SEAM-13 §3.5; SEAM-01 0.29)
 
 [mint.kind-codes]         # names used at TypedId::generate call sites -> SEAM-02 §3.2 kind code (registry excerpt)
 TenantId = "0x0001"

@@ -51,6 +51,15 @@ deny = [
   { crate = "ciborium",    wrappers = ["coset"] },   # nv-stx-dcbor reaches it only through coset::cbor
   { crate = "ciborium-io", wrappers = ["nv-stx-dcbor", "ciborium", "ciborium-ll", "coset"] },
   { crate = "ciborium-ll", wrappers = ["nv-stx-dcbor", "ciborium"] },
+  # SEAM-01 0.29 INV-WS-57 (nv-stx ruling, 3 November 2026). This graph includes dev edges, so the first-party lists
+  # name every current direct user; check-deps `confined` separates normal from dev use (argon2 and password-hash only
+  # in nv-stx-auth's normal graph, rcgen only in nv-stx-identity's). yasna and time are confined here alone: only
+  # their third-party parents may depend on them, so no first-party crate can.
+  { crate = "argon2",        wrappers = ["nv-stx-auth", "nv-stx-identity"] },
+  { crate = "password-hash", wrappers = ["argon2"] },
+  { crate = "rcgen",         wrappers = ["nv-stx-identity", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] },
+  { crate = "yasna",         wrappers = ["rcgen"] },
+  { crate = "time",          wrappers = ["rcgen", "yasna", "asn1-rs", "x509-parser"] },
 ]
 
 [sources]
