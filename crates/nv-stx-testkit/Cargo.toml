@@ -13,6 +13,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 # SEAM-01 0.15 (INV-WS-56): the build-record types live in the one build pipeline; `build_record` re-exports them
 nv-stx-build = { workspace = true }
+# WP-D0-03 task 3: a negative assertion's expected guard must be a registered, active SEAM-20 code (T -> L0)
+nv-stx-errors = { workspace = true }
 
 # Dev-dependencies only: the card-guard example (WP-M0-03 task 3, test tooling). `process` for the process-group
 # kill (a syscall, no exec, M0 V09), `mm` for mlockall, `fs` (workspace default) for statvfs.
@@ -41,7 +43,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-01"]
-seams-consumed = []
+seams-consumed = ["SEAM-20"]
 layer          = "test"
 role           = "test-harness"
 unsafe-policy  = "forbid"

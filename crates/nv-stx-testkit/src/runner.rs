@@ -9,8 +9,9 @@
 
 use crate::build_record::{BUILD_RECORD, BuildRecord, build_record_errors};
 use crate::evidence::{
-    ArtifactRef, AssertionRecord, BlobRef, CardClock, Level, NodeRef, Outcome, Polarity,
-    ProbeRecord, ProbeResult, RUN_RECORD, RunRecord, TargetProfile, Timestamps,
+    ArtifactRef, AssertionRecord, BlobRef, CardClock, Falsification, FixtureRef, Level, NodeRef,
+    OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, RUN_RECORD, RunRecord,
+    TargetProfile, Timestamps,
 };
 use crate::guard::{EndReason, GuardProfile, GuardResult, RunDefinition, SMART_LOG_NOT_EXPOSED};
 use serde::{Deserialize, Serialize};
@@ -109,14 +110,230 @@ pub enum AssertionSpec {
         /// Expected substring.
         text: String,
     },
+    /// A negative assertion (WP-D0-03 task 3; SEAM-01 INV-WS-25): the workload attempted a forbidden request and
+    /// reports on stdout either `nvstx-guard <id> <CODE>` (refused, CODE being the SEAM-20 name it read from the
+    /// response, for S3 the `x-nv-stx-error-code` header) or `nvstx-accepted <id>` (the request succeeded with real
+    /// content). No line is an empty response.
+    Refused {
+        /// Assertion ID.
+        id: String,
+        /// A positive assertion of the same plan, on the same fixture.
+        paired_positive: String,
+        /// How the two are paired.
+        pairing: Pairing,
+        /// The registered, active SEAM-20 code that must refuse.
+        expected_guard: String,
+        /// How the assertion was shown able to fail.
+        falsified_by: Falsification,
+    },
 }
 
 impl AssertionSpec {
     fn id(&self) -> &str {
         match self {
-            AssertionSpec::ExitCode { id, .. } | AssertionSpec::StdoutContains { id, .. } => id,
+            AssertionSpec::ExitCode { id, .. }
+            | AssertionSpec::StdoutContains { id, .. }
+            | AssertionSpec::Refused { id, .. } => id,
         }
     }
+    fn is_positive(&self) -> bool {
+        !matches!(self, AssertionSpec::Refused { .. })
+    }
+}
+
+/// What a `Refused` assertion's workload reported: the SEAM-20 name that refused it, [`OBSERVED_ACCEPTED`], or `None`
+/// for no report (an empty response). The last report for the ID wins; a malformed line is ignored.
+pub fn observed_guard(stdout: &str, id: &str) -> Option<String> {
+    let mut seen = None;
+    for l in stdout.lines() {
+        let mut w = l.split_whitespace();
+        match (w.next(), w.next(), w.next(), w.next()) {
+            (Some("nvstx-guard"), Some(i), Some(code), None) if i == id && is_code_name(code) => {
+                seen = Some(code.to_owned());
+            }
+            (Some("nvstx-accepted"), Some(i), None, None) if i == id => {
+                seen = Some(OBSERVED_ACCEPTED.to_owned());
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// A SEAM-20 code name's shape (`PREFIX_NAME`, upper case, digits and underscores); the registry decides the rest.
+fn is_code_name(s: &str) -> bool {
+    s.contains('_')
+        && s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The SEAM-20 check on a negative's expected guard: a registered, active code (WP-D0-03 task 3, "an expected guard
+/// taken from the SEAM-20 detail code"). An unregistered or retired name is refused, so a plan can never expect a
+/// guard the error registry does not define.
+pub fn expected_guard_error(name: &str) -> Option<String> {
+    match nv_stx_errors::registry::lookup_name(name) {
+        None => Some(format!(
+            "expected_guard {name} is not a registered SEAM-20 code"
+        )),
+        Some(e) if e.status() != nv_stx_errors::registry::CodeStatus::Active => {
+            Some(format!("expected_guard {name} is a retired SEAM-20 code"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The most a target observation may print (WP-D0-03 task 1): anything longer is unreadable, never truncated.
+pub const OBSERVE_MAX_BYTES: usize = 64 << 10;
+
+/// What a run is pinned to (WP-D0-03 task 1; PDE §6 L133): the runner observes the target before the workload and
+/// refuses the run if any pinned field differs, and observes it again afterwards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetPin {
+    /// A command run on the target that prints one JSON object ([`ObservedTarget`]); each argument a safe token.
+    pub observe: Vec<String>,
+    /// The node ID, when pinned.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// The mode (`production`, `development`), when pinned.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// The development (mode) epoch, when pinned.
+    #[serde(default)]
+    pub mode_epoch: Option<u64>,
+    /// Artifacts the target must report loaded, by name and SHA-256.
+    #[serde(default)]
+    pub loaded: Vec<ArtifactRef>,
+    /// The fixtures and seeds this run uses; recorded in the run record.
+    #[serde(default)]
+    pub fixtures: Vec<FixtureRef>,
+}
+
+/// What the target reported. Unknown fields are ignored (the reporter is the product, not this harness); a pinned
+/// field that is absent is a mismatch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedTarget {
+    /// Node ID.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Mode.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Mode epoch.
+    #[serde(default)]
+    pub mode_epoch: Option<u64>,
+    /// Loaded artifacts.
+    #[serde(default)]
+    pub loaded: Vec<ArtifactRef>,
+}
+
+impl TargetPin {
+    /// Every way `o` differs from the pin; empty when it matches.
+    pub fn mismatches(&self, o: &ObservedTarget) -> Vec<String> {
+        let mut m = Vec::new();
+        let mut field = |name: &str, pinned: Option<String>, seen: Option<String>| {
+            if let Some(p) = pinned
+                && seen.as_deref() != Some(p.as_str())
+            {
+                m.push(format!(
+                    "{name}: pinned {p}, observed {}",
+                    seen.as_deref().unwrap_or("nothing")
+                ));
+            }
+        };
+        field("node_id", self.node_id.clone(), o.node_id.clone());
+        field("mode", self.mode.clone(), o.mode.clone());
+        field(
+            "mode_epoch",
+            self.mode_epoch.map(|e| e.to_string()),
+            o.mode_epoch.map(|e| e.to_string()),
+        );
+        for l in &self.loaded {
+            if !o
+                .loaded
+                .iter()
+                .any(|x| x.name == l.name && x.sha256 == l.sha256)
+            {
+                m.push(format!(
+                    "loaded {}: pinned sha256 {} not observed",
+                    l.name, l.sha256
+                ));
+            }
+        }
+        m
+    }
+}
+
+/// A target-side health probe's name (WP-D0-03 task 2): a closed vocabulary, recorded as the probe's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeName {
+    /// The node's management readiness.
+    ManagementReadiness,
+    /// The console channel state.
+    ChannelState,
+    /// TiKV and PD health.
+    TikvPdHealth,
+    /// The generic host's chrony gate (`host-facts clock-preflight`, WP-D0-01).
+    ClockPreflight,
+}
+
+impl ProbeName {
+    /// The recorded probe name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeName::ManagementReadiness => "management-readiness",
+            ProbeName::ChannelState => "channel-state",
+            ProbeName::TikvPdHealth => "tikv-pd-health",
+            ProbeName::ClockPreflight => "clock-preflight",
+        }
+    }
+}
+
+/// A target-side health probe: run before and after the workload; exit 0 is Healthy, any other exit Unhealthy, a
+/// transport failure Unreachable. An unhealthy probe before the run means the workload never starts (NoData).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeSpec {
+    /// Which probe.
+    pub name: ProbeName,
+    /// The command, each argument a safe token.
+    pub argv: Vec<String>,
+}
+
+/// A command argument the runner may interpolate into a target script: printable, no shell metacharacters, never
+/// an option where a program is expected (checked by the caller).
+fn safe_arg(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._=:,@+-".contains(&b))
+}
+
+/// Errors in a command the plan asks the runner to run on the target.
+fn argv_errors(what: &str, argv: &[String]) -> Vec<String> {
+    let mut e = Vec::new();
+    match argv.first() {
+        None => e.push(format!("{what}: the command is empty")),
+        Some(p) if p.starts_with('-') => {
+            e.push(format!("{what}: the program {p} looks like an option"))
+        }
+        _ => {}
+    }
+    for a in argv {
+        if !safe_arg(a) {
+            e.push(format!(
+                "{what}: argument {a:?} is not a safe token ([A-Za-z0-9/._=:,@+-])"
+            ));
+        }
+    }
+    e
+}
+
+/// The script that runs one validated command (every argument passed [`safe_arg`], and is single-quoted anyway).
+fn command_script(tag: &str, argv: &[String]) -> String {
+    let q: Vec<String> = argv.iter().map(|a| format!("'{a}'")).collect();
+    format!("# nvstx-{tag}\n{}\n", q.join(" "))
 }
 
 /// A harness-health check the workload reports on its own stdout: an explicit unhealthy marker, for example a tool
@@ -193,6 +410,12 @@ pub struct RunPlan {
     /// Harness-health checks the workload reports on stdout; a failed one makes the run `NoData`.
     #[serde(default)]
     pub workload_health: Vec<HealthSpec>,
+    /// What the run is pinned to (WP-D0-03 task 1): a differing target is refused before the workload starts.
+    #[serde(default)]
+    pub pin: Option<TargetPin>,
+    /// Target-side health probes before and after the workload (WP-D0-03 task 2).
+    #[serde(default)]
+    pub probes: Vec<ProbeSpec>,
     /// Heartbeat interval in seconds (well inside the guard's `heartbeat_timeout_s`).
     #[serde(default = "default_heartbeat")]
     pub heartbeat_every_s: f64,
@@ -520,6 +743,55 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
             ));
         }
     }
+    // WP-D0-03 task 3 (SEAM-01 INV-WS-25): a negative names a positive of the same plan and a registered guard.
+    for a in &p.assertions {
+        if let AssertionSpec::Refused {
+            id,
+            paired_positive,
+            pairing,
+            expected_guard,
+            ..
+        } = a
+        {
+            if !p
+                .assertions
+                .iter()
+                .any(|x| x.id() == paired_positive && x.is_positive())
+            {
+                e.push(format!(
+                    "refused `{id}`: paired_positive `{paired_positive}` is not a positive assertion of this plan"
+                ));
+            }
+            if *pairing == Pairing::InjectedFailureVsIntactRoundTrip {
+                e.push(format!(
+                    "refused `{id}`: InjectedFailureVsIntactRoundTrip needs a fault-injection run, which this runner \
+                     does not record (SEAM-01 INV-WS-43)"
+                ));
+            }
+            e.extend(expected_guard_error(expected_guard).map(|m| format!("refused `{id}`: {m}")));
+        }
+    }
+    // WP-D0-03 tasks 1 and 2: every command run on the target is a list of safe tokens.
+    if let Some(pin) = &p.pin {
+        e.extend(argv_errors("pin.observe", &pin.observe));
+        if pin.node_id.is_none()
+            && pin.mode.is_none()
+            && pin.mode_epoch.is_none()
+            && pin.loaded.is_empty()
+        {
+            e.push("pin names nothing to compare (node_id, mode, mode_epoch or loaded)".to_owned());
+        }
+    }
+    let mut probe_names = std::collections::BTreeSet::new();
+    for pr in &p.probes {
+        if !probe_names.insert(pr.name) {
+            e.push(format!("probe {} is listed twice", pr.name.as_str()));
+        }
+        e.extend(argv_errors(
+            &format!("probe {}", pr.name.as_str()),
+            &pr.argv,
+        ));
+    }
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -696,6 +968,103 @@ pub struct Execution {
     pub workload_started: bool,
     /// Build records the artifacts were bound to (SEAM-01 INV-WS-49), listed in the run record's `raw_results`.
     pub build_records: Vec<BlobRef>,
+    /// The target as observed before the workload, when the plan pins it (WP-D0-03 task 1).
+    pub observed: Option<ObservedTarget>,
+}
+
+/// Observes the target for a pin: one probe record named `target-pin`, and the observation when it was readable.
+/// `before` is the pre-run observation when this is the post-run one: the node, mode and epoch must not have moved.
+fn observe_pin(
+    t: &mut dyn Transport,
+    pin: &TargetPin,
+    before: Option<&ObservedTarget>,
+) -> (ProbeRecord, Option<ObservedTarget>) {
+    const NAME: &str = "target-pin";
+    let out = match t.run_script(&command_script("pin observe", &pin.observe)) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                ProbeRecord {
+                    name: NAME.into(),
+                    result: ProbeResult::Unreachable {
+                        transport: e.to_string(),
+                    },
+                },
+                None,
+            );
+        }
+    };
+    if out.status != Some(0) {
+        return (
+            probe(NAME, false, format!("observe exited {:?}", out.status)),
+            None,
+        );
+    }
+    if out.stdout.len() > OBSERVE_MAX_BYTES {
+        return (
+            probe(
+                NAME,
+                false,
+                format!(
+                    "observe printed {} bytes (> {OBSERVE_MAX_BYTES})",
+                    out.stdout.len()
+                ),
+            ),
+            None,
+        );
+    }
+    let o: ObservedTarget = match serde_json::from_slice(&out.stdout) {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                probe(NAME, false, format!("observe output unreadable: {e}")),
+                None,
+            );
+        }
+    };
+    let mut m = pin.mismatches(&o);
+    if let Some(b) = before {
+        for (what, was, now) in [
+            ("node_id", b.node_id.clone(), o.node_id.clone()),
+            ("mode", b.mode.clone(), o.mode.clone()),
+            (
+                "mode_epoch",
+                b.mode_epoch.map(|e| e.to_string()),
+                o.mode_epoch.map(|e| e.to_string()),
+            ),
+        ] {
+            if was != now {
+                m.push(format!("{what} changed during the run: {was:?} -> {now:?}"));
+            }
+        }
+    }
+    (probe(NAME, m.is_empty(), m.join("; ")), Some(o))
+}
+
+/// Runs one target-side health probe.
+fn run_probe(t: &mut dyn Transport, p: &ProbeSpec) -> ProbeRecord {
+    let name = p.name.as_str();
+    match t.run_script(&command_script(&format!("probe {name}"), &p.argv)) {
+        Ok(o) if o.status == Some(0) => probe(name, true, String::new()),
+        Ok(o) => {
+            let tail = String::from_utf8_lossy(&o.stderr);
+            let tail: String = tail
+                .chars()
+                .rev()
+                .take(200)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            probe(name, false, format!("exit {:?}: {}", o.status, tail.trim()))
+        }
+        Err(e) => ProbeRecord {
+            name: name.into(),
+            result: ProbeResult::Unreachable {
+                transport: e.to_string(),
+            },
+        },
+    }
 }
 
 /// The build a run's declared host takes (SEAM-01 0.14 §3.22; D35 study C3): its target triple, and whether the
@@ -1127,6 +1496,24 @@ pub fn execute(
         ),
         None => probe("clock-offset", false, "card date unreadable".into()),
     });
+    // WP-D0-03 tasks 1 and 2: the target must be the pinned one, and its own health probes must pass, before anything
+    // is copied; otherwise the workload never starts and the run is NoData (assemble: an unhealthy pre probe).
+    let mut refused = false;
+    if let Some(pin) = &plan.pin {
+        let (rec, obs) = observe_pin(t, pin, None);
+        refused |= !matches!(rec.result, ProbeResult::Healthy {});
+        x.pre.push(rec);
+        x.observed = obs;
+    }
+    for p in &plan.probes {
+        let rec = run_probe(t, p);
+        refused |= !matches!(rec.result, ProbeResult::Healthy {});
+        x.pre.push(rec);
+    }
+    if refused {
+        x.ended_s = clock.epoch_s();
+        return x;
+    }
     // Copy the artifacts and the guard definition.
     let mut def = plan.guard.clone();
     def.out_dir = format!("{scratch}/out");
@@ -1179,6 +1566,14 @@ pub fn execute(
             std::thread::sleep(settle_after_lost_stream(&plan.guard));
         }
         x.post.extend(card_probes(t, scratch));
+        // WP-D0-03: the same target afterwards (no node, mode or epoch change during the run), and its probes again.
+        if let Some(pin) = &plan.pin {
+            let before = x.observed.clone();
+            x.post.push(observe_pin(t, pin, before.as_ref()).0);
+        }
+        for p in &plan.probes {
+            x.post.push(run_probe(t, p));
+        }
         for f in [
             "result.json",
             "samples.jsonl",
@@ -1523,6 +1918,19 @@ pub fn guard_sources_probe(
     )
 }
 
+/// The record's target: the plan's profile, with the node, mode and epoch replaced by what the pin observed
+/// (TargetProfile records observed values only; WP-D0-03 task 1). Without a pin the plan's profile is kept, as before.
+fn observed_target(plan: &RunPlan, x: &Execution) -> Option<TargetProfile> {
+    let Some(o) = &x.observed else {
+        return plan.target.clone();
+    };
+    let mut t = plan.target.clone().unwrap_or_default();
+    t.node_id = o.node_id.clone();
+    t.mode = o.mode.clone();
+    t.mode_epoch = o.mode_epoch;
+    Some(t)
+}
+
 /// SEAM-01 §3.20 outcome for an execution (WP-M0-03 part C plan, table C.2). The record still has
 /// `secrets_removed = false`: only `publish` sets it, after its scan.
 pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
@@ -1543,21 +1951,49 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
     let assertions: Vec<AssertionRecord> = if x.workload_started {
         plan.assertions
             .iter()
-            .map(|a| AssertionRecord {
-                id: a.id().to_owned(),
-                polarity: Polarity::Positive,
-                pairing: None,
-                paired_positive: None,
-                expected_guard: None,
-                observed_guard: None,
-                falsified_by: None,
-                passed: completed
-                    && match a {
-                        AssertionSpec::ExitCode { equals, .. } => exit == Some(*equals),
-                        AssertionSpec::StdoutContains { text, .. } => {
-                            stdout.contains(text.as_str())
-                        }
-                    },
+            .map(|a| match a {
+                AssertionSpec::Refused {
+                    id,
+                    paired_positive,
+                    pairing,
+                    expected_guard,
+                    falsified_by,
+                } => {
+                    let observed = if completed {
+                        observed_guard(&stdout, id)
+                    } else {
+                        None
+                    };
+                    AssertionRecord {
+                        id: id.clone(),
+                        polarity: Polarity::Negative,
+                        pairing: Some(*pairing),
+                        paired_positive: Some(paired_positive.clone()),
+                        expected_guard: Some(expected_guard.clone()),
+                        passed: observed.as_deref() == Some(expected_guard.as_str()),
+                        observed_guard: observed,
+                        falsified_by: Some(*falsified_by),
+                    }
+                }
+                AssertionSpec::ExitCode { .. } | AssertionSpec::StdoutContains { .. } => {
+                    AssertionRecord {
+                        id: a.id().to_owned(),
+                        polarity: Polarity::Positive,
+                        pairing: None,
+                        paired_positive: None,
+                        expected_guard: None,
+                        observed_guard: None,
+                        falsified_by: None,
+                        passed: completed
+                            && match a {
+                                AssertionSpec::ExitCode { equals, .. } => exit == Some(*equals),
+                                AssertionSpec::StdoutContains { text, .. } => {
+                                    stdout.contains(text.as_str())
+                                }
+                                AssertionSpec::Refused { .. } => false,
+                            },
+                    }
+                }
             })
             .collect()
     } else {
@@ -1593,7 +2029,14 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
                 Outcome::HarnessFailure
             }
             Some(EndReason::Completed { .. }) => {
-                if !healthy(&post) {
+                // SEAM-01 INV-WS-26: (§3.20) a negative refused by another guard, or with no report at all, cannot
+                // prove its guard (NoData); one that was ACCEPTED is a failed assertion like any other (WP-D0-03).
+                let unproven = assertions.iter().any(|a| {
+                    a.polarity == Polarity::Negative
+                        && a.observed_guard != a.expected_guard
+                        && a.observed_guard.as_deref() != Some(OBSERVED_ACCEPTED)
+                });
+                if !healthy(&post) || unproven {
                     Outcome::NoData
                 } else if assertions.iter().all(|a| a.passed) && !assertions.is_empty() {
                     Outcome::Pass
@@ -1640,7 +2083,7 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         outcome,
         source_revision: plan.source_revision.clone(),
         artifacts: x.artifacts.clone(),
-        target: plan.target.clone(),
+        target: observed_target(plan, x),
         dev_limitations: plan.dev_limitations.clone(),
         labels: x
             .guard
@@ -1650,7 +2093,12 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         topology: plan.topology.clone(),
         health_pre: x.pre.clone(),
         health_post: post,
-        fixtures: Vec::new(),
+        // WP-D0-03 task 1: the pinned fixture identities and seeds (MVP §18 L1289)
+        fixtures: plan
+            .pin
+            .as_ref()
+            .map(|p| p.fixtures.clone())
+            .unwrap_or_default(),
         fault_injection: None,
         assertions,
         raw_results: x.build_records.clone(),
@@ -1989,6 +2437,21 @@ mod tests {
         staged_digest: Option<String>,
         /// `critical_warning` answers to the bit-1 wait's samples, in order (0 once empty).
         bit1: Arc<Mutex<std::collections::VecDeque<u64>>>,
+        /// WP-D0-03: answers for scripts starting with a prefix (`# nvstx-pin observe`, `# nvstx-probe <name>`), in
+        /// order; the last answer repeats.
+        scripted: Scripted,
+    }
+
+    /// Prefix → queued answers (see [`Fake::scripted`]).
+    type Scripted = Arc<Mutex<Vec<(String, VecDeque<ScriptOutput>)>>>;
+
+    /// A script answer for [`Fake::scripted`].
+    fn answer(status: i32, stdout: &str, stderr: &str) -> ScriptOutput {
+        ScriptOutput {
+            status: Some(status),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
     }
 
     impl Transport for Fake {
@@ -2020,6 +2483,16 @@ mod tests {
                     status: Some(255),
                     ..Default::default()
                 });
+            }
+            for (prefix, q) in self.scripted.lock().unwrap().iter_mut() {
+                if s.starts_with(prefix.as_str()) {
+                    let o = if q.len() > 1 {
+                        q.pop_front()
+                    } else {
+                        q.front().cloned()
+                    };
+                    return Ok(o.unwrap_or_default());
+                }
             }
             if s.starts_with("echo nv-stx-reachable") {
                 return ok(b"nv-stx-reachable\n".to_vec());
@@ -2156,6 +2629,310 @@ mod tests {
         let v = validate(&r);
         assert!(v.is_valid(), "assemble output must validate: {v:?} {r:?}");
         r
+    }
+
+    // ---- WP-D0-03: target pinning, target-side probes and negative assertions ----
+
+    const AGENT_SHA: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
+
+    fn pinned_plan() -> RunPlan {
+        let mut p = plan();
+        p.pin = Some(TargetPin {
+            observe: vec![
+                "/usr/bin/nv-stxctl".into(),
+                "node".into(),
+                "show".into(),
+                "--json".into(),
+            ],
+            node_id: Some("node-1".into()),
+            mode: Some("production".into()),
+            mode_epoch: Some(3),
+            loaded: vec![ArtifactRef {
+                name: "nv-stx-agent".into(),
+                sha256: AGENT_SHA.into(),
+                build_id: None,
+            }],
+            fixtures: vec![FixtureRef {
+                id: "fx-two-tenants".into(),
+                seed: Some("42".into()),
+            }],
+        });
+        p
+    }
+
+    fn observation(node: &str, epoch: u64, sha: &str) -> String {
+        format!(
+            r#"{{"node_id":"{node}","mode":"production","mode_epoch":{epoch},"loaded":[{{"name":"nv-stx-agent","sha256":"{sha}"}}],"extra":"ignored"}}"#
+        )
+    }
+
+    fn pinned_fake(answers: &[ScriptOutput]) -> Fake {
+        let f = fake(DONE);
+        f.scripted.lock().unwrap().push((
+            "# nvstx-pin observe".into(),
+            answers.iter().cloned().collect(),
+        ));
+        f
+    }
+
+    fn run_with(p: &RunPlan, f: &mut Fake) -> (Execution, RunRecord) {
+        let x = execute(p, f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        let mut r = assemble(p, &x);
+        r.secrets_removed = true;
+        let v = validate(&r);
+        assert!(v.is_valid(), "assemble output must validate: {v:?} {r:?}");
+        (x, r)
+    }
+
+    fn copied(f: &Fake) -> bool {
+        f.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("base64 -d >"))
+    }
+
+    fn probe_reason<'a>(v: &'a [ProbeRecord], name: &str) -> Option<&'a ProbeResult> {
+        v.iter().find(|p| p.name == name).map(|p| &p.result)
+    }
+
+    /// WP-D0-03 task 1 (PDE §6 L133). PRESERVE: the pinned target runs to Pass and the record carries what was
+    /// observed and the pinned fixtures with their seeds. DENY: a different node, epoch or loaded digest, or an
+    /// unreadable observation, is refused before anything is copied, and the run is NoData.
+    #[test]
+    fn wp_d0_03_pin_refuses_a_differing_target_before_any_copy() {
+        let p = pinned_plan();
+        let mut f = pinned_fake(&[answer(0, &observation("node-1", 3, AGENT_SHA), "")]);
+        let (x, r) = run_with(&p, &mut f);
+        assert_eq!(r.outcome, Outcome::Pass, "PRESERVE: {r:?}");
+        assert!(x.workload_started && copied(&f));
+        let t = r.target.as_ref().unwrap();
+        assert_eq!(
+            (t.node_id.as_deref(), t.mode.as_deref(), t.mode_epoch),
+            (Some("node-1"), Some("production"), Some(3))
+        );
+        assert_eq!(r.fixtures, p.pin.as_ref().unwrap().fixtures);
+        assert!(r.health_post.iter().any(|h| h.name == "target-pin"));
+
+        for (obs, why) in [
+            (
+                answer(0, &observation("node-2", 3, AGENT_SHA), ""),
+                "node_id: pinned node-1, observed node-2",
+            ),
+            (
+                answer(0, &observation("node-1", 4, AGENT_SHA), ""),
+                "mode_epoch: pinned 3, observed 4",
+            ),
+            (
+                answer(0, &observation("node-1", 3, &"0".repeat(64)), ""),
+                "loaded nv-stx-agent",
+            ),
+            (answer(0, "not json", ""), "unreadable"),
+            (answer(2, "", "no such verb"), "observe exited Some(2)"),
+            (answer(0, &" ".repeat(OBSERVE_MAX_BYTES + 1), ""), "bytes"),
+        ] {
+            let mut f = pinned_fake(&[obs]);
+            let (x, r) = run_with(&p, &mut f);
+            assert_eq!(r.outcome, Outcome::NoData, "DENY {why}: {r:?}");
+            assert!(
+                !x.workload_started && !copied(&f),
+                "DENY {why}: copied or started"
+            );
+            match probe_reason(&r.health_pre, "target-pin") {
+                Some(ProbeResult::Unhealthy { reason }) => {
+                    assert!(reason.contains(why), "{reason}")
+                }
+                other => panic!("DENY {why}: {other:?}"),
+            }
+        }
+    }
+
+    /// WP-D0-03 task 1: a node, mode or epoch that changes during the run makes it NoData (the post-run pin).
+    #[test]
+    fn wp_d0_03_an_epoch_change_during_the_run_is_nodata() {
+        let p = pinned_plan();
+        let mut f = pinned_fake(&[
+            answer(0, &observation("node-1", 3, AGENT_SHA), ""),
+            answer(
+                0,
+                &observation("node-1", 3, AGENT_SHA)
+                    .replace("\"mode_epoch\":3", "\"mode_epoch\":5"),
+                "",
+            ),
+        ]);
+        let (x, r) = run_with(&p, &mut f);
+        assert!(x.workload_started);
+        assert_eq!(r.outcome, Outcome::NoData, "{r:?}");
+        match probe_reason(&r.health_post, "target-pin") {
+            Some(ProbeResult::Unhealthy { reason }) => {
+                assert!(
+                    reason.contains("mode_epoch changed during the run"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// WP-D0-03 task 2 (MVP §18 L1283-L1289): an unhealthy target probe before the run means no workload and NoData;
+    /// a healthy one is recorded before and after and the run passes.
+    #[test]
+    fn wp_d0_03_an_unhealthy_probe_yields_nodata_and_no_workload() {
+        let mut p = plan();
+        p.probes = vec![ProbeSpec {
+            name: ProbeName::TikvPdHealth,
+            argv: vec![
+                "/opt/nv-stx/bin/pd-ctl-health".into(),
+                "--pd=127.0.0.1:2379".into(),
+            ],
+        }];
+        let with = |status: i32| {
+            let f = fake(DONE);
+            f.scripted.lock().unwrap().push((
+                "# nvstx-probe tikv-pd-health".into(),
+                [answer(status, "", "pd: no leader")].into_iter().collect(),
+            ));
+            f
+        };
+        let mut f = with(1);
+        let (x, r) = run_with(&p, &mut f);
+        assert_eq!(r.outcome, Outcome::NoData, "DENY: {r:?}");
+        assert!(!x.workload_started && !copied(&f));
+        match probe_reason(&r.health_pre, "tikv-pd-health") {
+            Some(ProbeResult::Unhealthy { reason }) => {
+                assert!(reason.contains("pd: no leader"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut f = with(0);
+        let (_, r) = run_with(&p, &mut f);
+        assert_eq!(r.outcome, Outcome::Pass, "PRESERVE: {r:?}");
+        assert!(probe_reason(&r.health_pre, "tikv-pd-health").is_some());
+        assert!(probe_reason(&r.health_post, "tikv-pd-health").is_some());
+    }
+
+    /// WP-D0-03 tasks 1-2: commands the plan asks the runner to run are safe tokens, a probe is listed once, and a
+    /// pin compares something.
+    #[test]
+    fn wp_d0_03_plan_commands_are_safe_tokens() {
+        let err = |p: &RunPlan, s: &str| {
+            validate_plan(p, Target::OffCardDryRun)
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains(s)))
+        };
+        let mut p = pinned_plan();
+        assert!(validate_plan(&p, Target::OffCardDryRun).is_ok());
+        p.pin.as_mut().unwrap().observe = vec!["nv-stxctl".into(), "node; rm -rf /".into()];
+        assert!(err(&p, "not a safe token"));
+        p.pin.as_mut().unwrap().observe = vec!["--json".into()];
+        assert!(err(&p, "looks like an option"));
+        let mut p = pinned_plan();
+        let pin = p.pin.as_mut().unwrap();
+        (pin.node_id, pin.mode, pin.mode_epoch, pin.loaded) = (None, None, None, vec![]);
+        assert!(err(&p, "pin names nothing to compare"));
+        let mut p = plan();
+        let spec = ProbeSpec {
+            name: ProbeName::ChannelState,
+            argv: vec!["/bin/true".into()],
+        };
+        p.probes = vec![spec.clone(), spec];
+        assert!(err(&p, "probe channel-state is listed twice"));
+    }
+
+    fn refused_plan(expected: &str) -> RunPlan {
+        let mut p = plan();
+        p.assertions.push(AssertionSpec::Refused {
+            id: "n-denied".into(),
+            paired_positive: "a-exit".into(),
+            pairing: Pairing::DeniedVsPermittedSameFixture,
+            expected_guard: expected.into(),
+            falsified_by: Falsification::BrokenDouble,
+        });
+        p
+    }
+
+    /// WP-D0-03 task 3 (SEAM-01 INV-WS-25, §3.20). PRESERVE: the expected guard refuses, so the run passes.
+    /// A seeded broken double is detected: refusing with the wrong code or giving no report is NoData, and accepting
+    /// the forbidden request is ProductFailure. None of them records Pass.
+    #[test]
+    fn wp_d0_03_a_seeded_broken_double_is_detected() {
+        let p = refused_plan("S3_URI_INVALID");
+        let base = "nv-stx-agent 0.1.0 (build ab12)\n";
+        for (line, want) in [
+            ("nvstx-guard n-denied S3_URI_INVALID\n", Outcome::Pass),
+            ("nvstx-guard n-denied S3_XML_MALFORMED\n", Outcome::NoData),
+            ("", Outcome::NoData),
+            ("nvstx-accepted n-denied\n", Outcome::ProductFailure),
+        ] {
+            let mut f = fake(DONE);
+            f.stdout_file = format!("{base}{line}");
+            let (_, r) = run_with(&p, &mut f);
+            assert_eq!(r.outcome, want, "{line:?}: {r:?}");
+            let n = r.assertions.iter().find(|a| a.id == "n-denied").unwrap();
+            assert_eq!(n.polarity, Polarity::Negative);
+            assert_eq!(n.passed, want == Outcome::Pass, "{line:?}");
+            if want == Outcome::ProductFailure {
+                assert_eq!(n.observed_guard.as_deref(), Some(OBSERVED_ACCEPTED));
+            }
+        }
+    }
+
+    /// WP-D0-03 task 3: a negative without a real pairing, or expecting a guard the SEAM-20 registry does not define,
+    /// is refused before any card command.
+    #[test]
+    fn wp_d0_03_a_negative_without_a_pairing_or_registered_guard_fails_validation() {
+        let err = |p: &RunPlan, s: &str| {
+            validate_plan(p, Target::OffCardDryRun)
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains(s)))
+        };
+        assert!(validate_plan(&refused_plan("S3_URI_INVALID"), Target::OffCardDryRun).is_ok());
+        assert!(err(
+            &refused_plan("AUZ_ACCESS_DENIED"),
+            "not a registered SEAM-20 code"
+        ));
+        let mut p = refused_plan("S3_URI_INVALID");
+        if let Some(AssertionSpec::Refused {
+            paired_positive, ..
+        }) = p.assertions.last_mut()
+        {
+            *paired_positive = "n-denied".into();
+        }
+        assert!(err(&p, "is not a positive assertion of this plan"));
+        let mut p = refused_plan("S3_URI_INVALID");
+        if let Some(AssertionSpec::Refused { pairing, .. }) = p.assertions.last_mut() {
+            *pairing = Pairing::InjectedFailureVsIntactRoundTrip;
+        }
+        assert!(err(&p, "needs a fault-injection run"));
+        // the plan refused is never run: execute stops before any card command
+        let mut f = fake(DONE);
+        let x = execute(
+            &refused_plan("AUZ_ACCESS_DENIED"),
+            &mut f,
+            &FixedClock,
+            &|_| Ok(vec![]),
+        );
+        assert!(
+            x.transport_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("plan:"))
+        );
+        assert!(f.log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wp_d0_03_observed_guard_reads_only_well_formed_reports_for_its_id() {
+        let s =
+            "nvstx-guard other S3_URI_INVALID\nnvstx-guard n s3_lower\nnvstx-guard n S3_A extra\n";
+        assert_eq!(observed_guard(s, "n"), None);
+        assert_eq!(
+            observed_guard("nvstx-guard n S3_URI_INVALID\n", "n").as_deref(),
+            Some("S3_URI_INVALID")
+        );
+        assert_eq!(
+            observed_guard("nvstx-guard n S3_URI_INVALID\nnvstx-accepted n\n", "n").as_deref(),
+            Some(OBSERVED_ACCEPTED)
+        );
     }
 
     #[test]

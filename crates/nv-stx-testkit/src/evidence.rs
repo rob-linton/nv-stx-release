@@ -12,6 +12,10 @@ use std::future::Future;
 /// Schema ID of a run record.
 pub const RUN_RECORD: &str = "nv-stx.evidence.run.v1";
 
+/// The reserved `observed_guard` of a negative assertion whose forbidden request succeeded with real content (SEAM-01
+/// §3.20, WP-D0-03). No SEAM-20 name can take it: every registered name carries its domain prefix (`S3_`, `AUZ_`, …).
+pub const OBSERVED_ACCEPTED: &str = "ACCEPTED";
+
 /// Registered `dev_limitations` strings (SEAM-01 §3.20 vocabulary; append-only).
 pub const DEV_LIMITATIONS: &[&str] = &[
     "single-card",
@@ -717,6 +721,17 @@ pub fn validate(r: &RunRecord) -> Verdict {
                 "negative {}: no expected_guard, so the guard is unproven",
                 a.id
             )),
+            // SEAM-01 INV-WS-26: (§3.20, WP-D0-03) the forbidden request succeeded with real content. That is not "the
+            // guard could not be shown", it is the guard failing, so it is a failed assertion (ProductFailure on a
+            // healthy run) and never a NoData reason: recording it as NoData would relabel a security failure.
+            (Some(_), Some(o)) if o == OBSERVED_ACCEPTED => {
+                if a.passed {
+                    err(format!(
+                        "negative {}: observed {OBSERVED_ACCEPTED} but passed is true",
+                        a.id
+                    ));
+                }
+            }
             (Some(_), None) => {
                 no_data.push(format!(
                     "negative {}: empty response, the expected guard was not reached",
@@ -1000,6 +1015,32 @@ mod tests {
         let mut r = valid();
         r["assertions"][1]["expected_guard"] = Value::Null;
         assert!(has(&verdict(&r), "no expected_guard"));
+    }
+
+    /// SEAM-01 §3.20 (WP-D0-03): a negative whose forbidden request was accepted is a product failure, never
+    /// NoData. DENY: recording it as NoData (or Pass) is rejected; PRESERVE: the correct refusal stays Pass, and the
+    /// wrong-guard and empty-response cases stay NoData (the test above).
+    #[test]
+    fn ct_ws_15_accepted_negative_is_product_failure_never_nodata() {
+        let mut r = valid();
+        r["assertions"][1]["observed_guard"] = json!(OBSERVED_ACCEPTED);
+        r["assertions"][1]["passed"] = json!(false);
+        for wrong in ["NoData", "Pass", "HarnessFailure"] {
+            r["outcome"] = json!(wrong);
+            assert!(
+                !verdict(&r).is_valid(),
+                "{wrong} accepted for an ACCEPTED negative"
+            );
+        }
+        r["outcome"] = json!("ProductFailure");
+        let v = verdict(&r);
+        assert!(v.is_valid(), "{v:?}");
+        assert!(v.no_data_reasons.is_empty(), "{v:?}");
+        // an ACCEPTED observation can never be a passed negative
+        r["assertions"][1]["passed"] = json!(true);
+        assert!(has(&verdict(&r), "observed ACCEPTED but passed is true"));
+        // PRESERVE: the valid fixture's correct refusal is still Pass
+        assert!(verdict(&valid()).is_valid());
     }
 
     #[test]
