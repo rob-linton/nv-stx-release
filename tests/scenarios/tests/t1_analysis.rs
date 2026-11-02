@@ -706,3 +706,61 @@ fn the_profiling_kits_cpu_is_not_background() {
     assert_eq!(conf(&a, "nvstx", "put")["valid_windows"], 9);
     done(ob);
 }
+
+/// A3.4 (operator ruling B): the bar is min(L, media). Disk-bound bed (write ceiling 3.0 < L 4.62): a 2.9 GB/s PUT
+/// meets on the media bar, though it is only 63 % of L. NIC-bound bed (ceiling 9.0 > L): the verdict stays on L. The
+/// cached GET is always judged on L. A missing write ceiling makes the PUT verdict NoData and leaves GET alone.
+#[test]
+fn the_bar_is_min_of_line_rate_and_media() {
+    let cfgs = vec![
+        cfg("nvstx", "put", flat(2.9, 0.01)),
+        cfg("minio", "put", flat(2.85, 0.01)),
+        cfg("nvstx", "get", flat(4.45, 0.01)),
+        cfg("minio", "get", flat(4.45, 0.01)),
+    ];
+    let ob = outbox(
+        "disk-bound",
+        &cfgs,
+        |s| s["stage_a"]["write_gb_per_s"] = json!(3.0),
+        &[],
+    );
+    let (_, a, md) = analyse(&ob);
+    let put = conf(&a, "nvstx", "put");
+    assert_eq!(
+        (
+            put["verdict"].as_str(),
+            put["bar_basis"].as_str().unwrap().starts_with("media")
+        ),
+        (Some("meets"), true),
+        "{put}"
+    );
+    assert!(
+        put["pct_of_L"].as_f64().unwrap() < 70.0,
+        "recorded beside it: % of L"
+    );
+    assert!(md_row(&md, "S3 64 MiB PUT").contains("judged on media"));
+    assert_eq!(
+        conf(&a, "nvstx", "get")["bar_basis"],
+        "L (cached GET, A3.4)"
+    );
+    done(ob);
+    let ob = outbox(
+        "nic-bound",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |_| {},
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "put")["bar_basis"], "L");
+    done(ob);
+    let ob = outbox(
+        "no-media",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |s| s["stage_a"] = json!({}),
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "put")["verdict"], "NoData");
+    assert_eq!(conf(&a, "nvstx", "get")["verdict"], "meets");
+    done(ob);
+}
