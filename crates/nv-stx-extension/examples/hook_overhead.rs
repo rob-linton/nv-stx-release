@@ -5,6 +5,9 @@
 //!
 //! - `hook_overhead m3 [--batches N] [--batch-size K] [--out FILE]`: a JSON summary on stdout; raw per-batch
 //!   per-call nanoseconds, one `arm,ns` line each, to `FILE`.
+//! - `hook_overhead m3c [--batches N] [--batch-size K] [--max-threads T]`: M3 under concurrency (design note OP-5):
+//!   the empty-plan lookup through today's shared cache, an `Arc` clone and a borrow, on 1, 2, 4, ... threads; a JSON
+//!   summary on stdout (module `m3c`).
 //! - `hook_overhead selftest`: checks the statistics functions against known values; non-zero exit on a mismatch.
 //!
 //! Method (§5.2, §5.3): batches of K calls timed with `Instant` (per call = batch time / K, the clock-pair overhead
@@ -59,6 +62,10 @@ fn main() -> ExitCode {
             Ok(o) => m3(&o),
             Err(e) => usage(&e),
         },
+        Some("m3c") => match M3cOptions::parse(&args[1..]) {
+            Ok(o) => m3c::run(&o),
+            Err(e) => usage(&e),
+        },
         Some("selftest") => stats::selftest(),
         _ => usage("missing subcommand"),
     }
@@ -66,9 +73,44 @@ fn main() -> ExitCode {
 
 fn usage(e: &str) -> ExitCode {
     eprintln!(
-        "hook_overhead: {e}\nusage: hook_overhead m3 [--batches N] [--batch-size K] [--out FILE] | selftest"
+        "hook_overhead: {e}\nusage: hook_overhead m3 [--batches N] [--batch-size K] [--out FILE] \
+         | m3c [--batches N] [--batch-size K] [--max-threads T] | selftest"
     );
     ExitCode::from(2)
+}
+
+/// `m3c` options: the empty-plan lookup under concurrency.
+struct M3cOptions {
+    batches: usize,
+    batch_size: usize,
+    max_threads: usize,
+}
+
+impl M3cOptions {
+    fn parse(a: &[String]) -> Result<M3cOptions, String> {
+        let mut o = M3cOptions {
+            batches: 200,
+            batch_size: 1_000,
+            max_threads: usize::MAX,
+        };
+        let mut it = a.iter();
+        while let Some(flag) = it.next() {
+            let v = it.next().ok_or(format!("{flag} needs a value"))?;
+            let n: usize = v.parse().map_err(|_| format!("bad {flag}"))?;
+            match flag.as_str() {
+                "--batches" => o.batches = n,
+                "--batch-size" => o.batch_size = n,
+                "--max-threads" => o.max_threads = n,
+                _ => return Err(format!("unknown option {flag}")),
+            }
+        }
+        if o.batches < 10 || o.batch_size == 0 || o.max_threads == 0 {
+            return Err(
+                "need --batches >= 10, --batch-size >= 1 and --max-threads >= 1".to_owned(),
+            );
+        }
+        Ok(o)
+    }
 }
 
 struct Options {
@@ -278,6 +320,204 @@ fn m3(o: &Options) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// M3c (design note OP-5): the empty-plan lookup under concurrency. Every request on a zero-plugin cluster resolves to
+/// the same empty plan, so the arms run on 1, 2, 4, ... threads started together and measure what the shared state
+/// costs per request:
+/// - `mutex_cache`: today's `PlanCache` behind a `Mutex`, the only way to share it (`get_or_build` takes `&mut self`);
+/// - `arc_clone`: an `Arc::clone` of the shared empty plan, which SEAM-16 §3.20.2's `plan() -> Arc<PipelinePlan>`
+///   adds per request even with a lock-free cache;
+/// - `borrowed`: a borrow of the plan, the floor (no shared write);
+/// - `falsify_spin_1us`: the borrow plus a 1 µs busy-wait, which must show at p50 as 1 µs ± 20 % or that thread
+///   count's row is NoData.
+///
+/// Per-call time per batch as in M3; p50 and p99 over every thread's batches. `added_p99` is an arm's p99 minus the
+/// borrow's, judged against SEAM-16 §8's 1 µs. Not card evidence: run on a builder or workstation, unpinned and
+/// possibly shared; the top thread count may share physical cores (SMT). A debug build is always NoData.
+mod m3c {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::process::ExitCode;
+    use std::sync::{Arc, Barrier, Mutex, PoisonError};
+    use std::time::Instant;
+
+    use nv_stx_extension::resolver::{DEFAULT_CAPACITY, PlanCache};
+
+    use super::{
+        M3cOptions, SPIN, TARGET_P99_ADDED_NS, clock_pair_ns, nanos, self_test, spin, stats,
+    };
+
+    type Lookup = Arc<dyn Fn(u64) + Send + Sync>;
+
+    const ARMS: [&str; 4] = ["mutex_cache", "arc_clone", "borrowed", "falsify_spin_1us"];
+
+    /// `f` on `threads` threads started together: every thread's per-call ns per batch, the first 10 % dropped.
+    /// `None` when a thread panicked (the run is then NoData).
+    fn time_concurrent(threads: usize, o: &M3cOptions, clock: f64, f: &Lookup) -> Option<Vec<f64>> {
+        let barrier = Arc::new(Barrier::new(threads));
+        let (batches, k) = (o.batches, o.batch_size);
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let (b, f) = (Arc::clone(&barrier), Arc::clone(f));
+                std::thread::spawn(move || {
+                    let mut out = Vec::with_capacity(batches);
+                    b.wait();
+                    for _ in 0..batches {
+                        let s = Instant::now();
+                        for _ in 0..k {
+                            f(black_box(t as u64 % 4));
+                        }
+                        out.push(((nanos(s.elapsed()) - clock) / k as f64).max(0.0));
+                    }
+                    out.drain(..batches / 10);
+                    out
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(threads * batches);
+        for h in handles {
+            all.extend(h.join().ok()?);
+        }
+        stats::sort(&mut all);
+        Some(all)
+    }
+
+    /// The first field of `/proc/loadavg`, best effort (Linux only).
+    fn loadavg() -> String {
+        std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().map(str::to_owned))
+            .unwrap_or_else(|| "\"unavailable\"".to_owned())
+    }
+
+    pub(crate) fn run(o: &M3cOptions) -> ExitCode {
+        let debug = cfg!(debug_assertions);
+        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let load_pre = loadavg();
+        let (pre_ok, _, _) = self_test();
+        let clock = clock_pair_ns();
+
+        // four cached buckets, each with the shared empty plan, as a zero-plugin service would hold them
+        let mut cache = PlanCache::<u64, u32>::new(DEFAULT_CAPACITY);
+        let mut warmed = true;
+        for k in 0..4u64 {
+            warmed &= cache.get_or_build(&k, Vec::new).is_ok();
+        }
+        let empty = cache.empty_plan();
+        let shared = Arc::new(Mutex::new(cache));
+        let arms: [Lookup; 4] = [
+            {
+                let c = Arc::clone(&shared);
+                Arc::new(move |k| {
+                    let mut g = c.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Ok(p) = g.get_or_build(&k, Vec::new) {
+                        black_box(p.is_empty());
+                    }
+                })
+            },
+            {
+                let e = Arc::clone(&empty);
+                Arc::new(move |_| {
+                    let p = Arc::clone(&e);
+                    black_box(p.is_empty());
+                })
+            },
+            {
+                let e = Arc::clone(&empty);
+                Arc::new(move |_| {
+                    black_box(e.is_empty());
+                })
+            },
+            {
+                let e = Arc::clone(&empty);
+                Arc::new(move |_| {
+                    black_box(e.is_empty());
+                    spin(SPIN);
+                })
+            },
+        ];
+
+        let mut rows = String::new();
+        let mut harness_ok = warmed;
+        // every thread count's method must see the 1 µs spin, or the run as a whole is NoData
+        let mut all_detected = true;
+        let (mut arc_first, mut arc_last) = (None, None);
+        let counts: Vec<usize> = std::iter::successors(Some(1usize), |t| t.checked_mul(2))
+            .take_while(|t| *t <= o.max_threads.min(parallelism))
+            .collect();
+        for &threads in &counts {
+            let mut p = [(0.0f64, 0.0f64); 4];
+            for (i, f) in arms.iter().enumerate() {
+                let Some(v) = time_concurrent(threads, o, clock, f) else {
+                    harness_ok = false;
+                    continue;
+                };
+                p[i] = (stats::percentile(&v, 0.5), stats::percentile(&v, 0.99));
+            }
+            let floor = p[2];
+            let shift = p[3].0 - floor.0;
+            let detected = (shift - 1000.0).abs() <= 200.0;
+            all_detected &= detected;
+            if arc_first.is_none() {
+                arc_first = Some(p[1].0);
+            }
+            arc_last = Some(p[1].0);
+            if !rows.is_empty() {
+                rows.push(',');
+            }
+            let _ = write!(
+                rows,
+                "{{\"threads\":{threads},\"falsification_detected\":{detected},\"spin_p50_shift_ns\":{shift:.1},\"arms\":{{"
+            );
+            for (i, name) in ARMS.iter().enumerate() {
+                let added = p[i].1 - floor.1;
+                let verdict = if !detected {
+                    "NoData"
+                } else if added <= TARGET_P99_ADDED_NS {
+                    "within"
+                } else {
+                    "over"
+                };
+                let sep = if i == 0 { "" } else { "," };
+                let _ = write!(
+                    rows,
+                    "{sep}\"{name}\":{{\"p50\":{:.2},\"p99\":{:.2},\"added_p99\":{added:.2},\"verdict\":\"{verdict}\"}}",
+                    p[i].0, p[i].1
+                );
+            }
+            rows.push_str("}}");
+        }
+        let (post_ok, _, _) = self_test();
+        let load_post = loadavg();
+        // recorded, never asserted: contention on the shared refcount is expected to raise the arc arm's cost
+        let arc_scales = matches!((arc_first, arc_last), (Some(a), Some(b)) if b >= a);
+        let outcome = if debug || !(pre_ok && post_ok && harness_ok && all_detected) {
+            "NoData"
+        } else {
+            "Measured"
+        };
+        println!(
+            "{{\"schema\":\"nv-stx.wp-m0-15.hook-overhead.m3c.v0\",\"quantity\":\"M3c\",\"build\":\"{}\",\
+             \"host\":{{\"available_parallelism\":{parallelism},\"target\":\"{}-{}\"}},\
+             \"label\":\"not card evidence: builder or workstation, unpinned, possibly shared\",\
+             \"batches\":{},\"batch_size\":{},\"clock_pair_ns\":{clock:.1},\
+             \"self_test\":{{\"pre\":{pre_ok},\"post\":{post_ok}}},\"loadavg\":{{\"pre\":{load_pre},\"post\":{load_post}}},\
+             \"rows\":[{rows}],\"arc_clone_cost_rises_with_threads\":{arc_scales},\
+             \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"performance_outcome\":\"{outcome}\"}}",
+            if debug { "debug" } else { "release" },
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            o.batches,
+            o.batch_size,
+        );
+        if harness_ok {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("hook_overhead: an m3c thread failed or the cache did not warm");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Pure statistics, checked by `selftest` against known values.
