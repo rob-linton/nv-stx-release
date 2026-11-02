@@ -1,0 +1,120 @@
+x-nv-stx-seam = "SEAM-08"
+x-nv-stx-seam-version = "0.1"
+
+# SEAM-08 §5 feature registry of nvrpc/1 (§3.6 HELLO `features_supported` / `features_required`). Bits are append-only
+# and never reused; every bit not listed here is reserved and a sender of this release sets it to zero (§5 "others
+# reserved"). Under the §5 staged rollout a newer peer may advertise a bit this release does not know: a receiver
+# ignores it in `features_supported` (it can never be enabled, the enabled set being an intersection) and rejects it in
+# `features_required` with REQUIRED_FEATURE_UNKNOWN (§3.4 `required` row). A receiver rejects a session or message
+# that requires a bit it does not support, and never strips it (INV-RPC-05). A service advertises in
+# `features_supported` only the bits it implements: a future-stage bit it has not built reports unsupported rather than
+# being accepted as a no-op (§5, API completeness). `nv-stx-rpc::features` mirrors this file (held to it and to the
+# seam's §5 table by `registry_matches_features_toml_and_the_seam_table`).
+
+[[feature]]
+bit = 0
+name = "core.v1"
+first_stage = "M0"
+meaning = "Base frames, envelope, exec/meta/load methods"
+
+[[feature]]
+bit = 1
+name = "transport.local-owned"
+first_stage = "DEV-0"
+meaning = "Same-DPU owned-buffer relay"
+
+[[feature]]
+bit = 2
+name = "transport.local-loan"
+first_stage = "after qualification"
+meaning = "Sealed shared-memory loans (MVP §12 L936)"
+
+[[feature]]
+bit = 3
+name = "transport.rdma-relay"
+first_stage = "DEV-4 / M1"
+meaning = "Internal RDMA relay windows"
+
+[[feature]]
+bit = 4
+name = "transport.tcp-compat"
+first_stage = "M1, explicit profile only"
+meaning = "Encrypted TCP/mTLS compatibility relay (MVP §12 L958) on C1 and C4 sessions: SEAM-09 §3.15, SEAM-12 listener 0x0023 nvxfer/1, bound by Accepted.payload_bind (§3.9, §3.23)"
+
+[[feature]]
+bit = 5
+name = "permit.sha256"
+first_stage = "M0"
+meaning = "Permit digest algorithm"
+
+[[feature]]
+bit = 6
+name = "peer.protect-v1"
+first_stage = "DEV-4 / M1"
+meaning = "Storage-to-storage stage/receipt/fetch"
+
+[[feature]]
+bit = 7
+name = "meta.invalidation-stream"
+first_stage = "M1"
+meaning = "Hint invalidation subscription"
+
+[[feature]]
+bit = 8
+name = "direct.cuobject"
+first_stage = "M2"
+meaning = "Direct client RDMA control flows"
+
+[[feature]]
+bit = 9
+name = "read.ec-aware"
+first_stage = "M2"
+meaning = "EC fragment scoring and fetch"
+
+[[feature]]
+bit = 10
+name = "inline.small-payload"
+first_stage = "after M0 measurement"
+meaning = "OD-RPC-04"
+
+[[feature]]
+bit = 11
+name = "reconcile.fence"
+first_stage = "DEV-0"
+meaning = "Reconcile with commit fence"
+
+[[feature]]
+bit = 12
+name = "exec.reserve-inline"
+first_stage = "after OD-RPC-15"
+meaning = "Dispatch.credit = ReserveInline (atomic reserve-on-dispatch)"
+
+[[feature]]
+bit = 13
+name = "meta.lookup-limits"
+first_stage = "schema M0; built with SEAM-21 LB rate terms"
+meaning = "C2 LookupLimits (method 6) and limits.changed events on SubscribeInvalidations"
+
+[[feature]]
+bit = 14
+name = "meta.meter-checkpoint"
+first_stage = "schema M0; built with SEAM-25 LB checkpoints (DEV-3)"
+meaning = "C2 AppendMeterCheckpoint (method 7)"
+
+[[feature]]
+bit = 15
+name = "meta.policy-state"
+first_stage = "schema M0; built with the SEAM-14 LB CP-018 evaluation"
+meaning = "C2 ReadPolicyState (method 8)"
+
+[[feature]]
+bit = 16
+name = "meta.time-state"
+first_stage = "schema M0; built with the SEAM-06 nv-stx-lb time evaluator"
+meaning = "C2 ReadTimeState (method 9)"
+
+[[feature]]
+bit = 64
+name = "conf.ext-context"
+first_stage = "C1 (reserved)"
+meaning = "Confidential extension context claims (CONF §1.3 L74)"
