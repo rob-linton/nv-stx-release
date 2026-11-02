@@ -6,7 +6,8 @@ Written from the specifications, not from the Rust code under test:
   sorted by their encoded bytes), with its own small encoder below;
 - the SEAM-13 §3.8 (0.19) manifest keys: 1 version, 2 evidence_id, 3 challenge_id, 4 node_id, 5 format,
   6 format_version, 7 key_epoch, 8 vendor_evidence [len, sha256], 9 vendor_cert_chain [[len, sha256], ...],
-  10 collection {1 elapsed_ms, 2 task_id, 3 source}, 11 observations (the §3.10 claim form), 21 extensions;
+  10 collection {1 elapsed_ms, 2 task_id, 3 source}, 11 observations (the §3.10 claim form), 21 extensions; the
+  identifiers (keys 2-4) are never all zero (SEAM-02 INV-DM-24);
 - the claim form: a map {"key": text, "class": uint, "coverage": uint, "value": ...}, classes 1 HardwareMeasured,
   2 AdministratorAuthorized, 3 RuntimeObserved (claim-keys.v1.toml), coverage 1 Covered, 2 NotCovered, 3 Unknown;
 - the bundle digest SHA-256(manifest) and the forwarder message "nv-stx/evidence-bundle/v1" || 0x00 || digest.
@@ -124,6 +125,9 @@ def cases():
     m = base(); del m[10]; out.append(case("x-missing-collection", m, err="Malformed"))
     m = base(fmt=0); out.append(case("x-format-0", m, err="UnknownFormat"))
     m = base(fmt=5); out.append(case("x-format-5", m, err="UnknownFormat"))
+    # SEAM-02 INV-DM-24: an all-zero identifier is never valid
+    for key, name in ((2, "evidence-id"), (3, "challenge-id"), (4, "node-id")):
+        m = base(); m[key] = bytes(16); out.append(case(f"x-zero-{name}", m, err="ZeroId"))
     m = base(); m[6] = 0; out.append(case("x-format-version-0", m, err="Malformed"))
     m = base(); m[6] = 65536; out.append(case("x-format-version-65536", m, err="Malformed"))
     m = base(); m[8] = [len(EVIDENCE) + 1, sha(EVIDENCE)]

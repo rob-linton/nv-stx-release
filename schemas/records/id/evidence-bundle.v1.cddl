@@ -15,7 +15,7 @@ x-nv-stx-seam-version: 0.19
 
 manifest = {
   1 => 1,                        ; version
-  2 => bstr .size 16,            ; evidence_id (SEAM-02 kind 0x00E1)
+  2 => bstr .size 16,            ; evidence_id (SEAM-02 kind 0x00E1); keys 2-4 are never all zero (INV-DM-24)
   3 => bstr .size 16,            ; challenge_id
   4 => bstr .size 16,            ; node_id (the forwarding node)
   5 => format,

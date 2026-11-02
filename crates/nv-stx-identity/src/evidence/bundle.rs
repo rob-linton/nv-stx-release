@@ -164,6 +164,8 @@ pub enum BundleError {
     UnknownClaimKey,
     /// A critical (negative-key) extension: v1 knows none (§5 item 2).
     CriticalExtension,
+    /// `evidence_id`, `challenge_id` or `node_id` is all zero, which no SEAM-02 identifier ever is (INV-DM-24).
+    ZeroId,
 }
 
 impl BundleError {
@@ -212,6 +214,13 @@ fn check_sizes(manifest_len: usize, evidence: &[u8], chain: &[Vec<u8>]) -> Resul
 
 /// The manifest rules the encoder and the decoder both hold, so the agent never forwards a bundle the verifier refuses.
 fn check(m: &BundleManifest) -> Result<(), BundleError> {
+    // SEAM-02 INV-DM-24: an all-zero identifier is never valid
+    if [&m.evidence_id, &m.challenge_id, &m.node_id]
+        .iter()
+        .any(|id| id.iter().all(|b| *b == 0))
+    {
+        return Err(BundleError::ZeroId);
+    }
     if m.format_version == 0 {
         return Err(BundleError::Malformed("format_version"));
     }

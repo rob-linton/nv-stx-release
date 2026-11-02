@@ -104,11 +104,11 @@ fn ok_bf3() -> BundleWire {
 #[test]
 fn ct_id_63_vectors_cover_both_halves() {
     let c = cases();
-    assert_eq!(c.len(), 30);
+    assert_eq!(c.len(), 33);
     assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 4);
     assert_eq!(
         c.iter().filter(|c| c.expect.starts_with("err=")).count(),
-        26
+        29
     );
 }
 
@@ -161,7 +161,7 @@ fn ct_id_63_reference_negatives_are_refused() {
         assert_eq!(e.code(), IdCode::EvidenceMalformed, "[{}]", c.name);
         checked += 1;
     }
-    assert_eq!(checked, 26);
+    assert_eq!(checked, 29);
 }
 
 /// DENY: every part over its limit, a signature of the wrong length and every manifest truncation are refused before
@@ -313,6 +313,25 @@ fn ct_id_63_the_encoder_refuses_what_the_decoder_refuses() {
         seal(&m, vec![1], vec![]),
         Err(BundleError::CriticalExtension)
     );
+    // no all-zero identifier is ever forwarded (INV-DM-24, SEAM-02); one non-zero byte is a valid identifier
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    for which in 0..3 {
+        for (value, refused) in [([0u8; 16], true), (one, false)] {
+            let mut m = manifest();
+            match which {
+                0 => m.evidence_id = value,
+                1 => m.challenge_id = value,
+                _ => m.node_id = value,
+            }
+            let got = seal(&m, vec![1], vec![]);
+            if refused {
+                assert_eq!(got, Err(BundleError::ZeroId), "identifier {which}");
+            } else {
+                assert!(got.is_ok(), "identifier {which}");
+            }
+        }
+    }
     assert_eq!(
         seal(
             &manifest(),
