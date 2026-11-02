@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-19"
-x-nv-stx-seam-version = "0.19"
+x-nv-stx-seam-version = "0.20"
 
 # EC2 generic-host mapping (SEAM-19 §3.28.4; INV-DEP-60, CT-DEP-74). The host guard profile (§3.28.3) lets a run
 # write only to an NVMe namespace whose device model string (`/sys/block/<ns>/device/model`, never a controller
