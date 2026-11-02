@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-11 / cluster-topology / TOP |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-cluster-topology/SKILL.md` |
@@ -157,12 +157,14 @@ crates/nv-stx-topology/                 #![forbid(unsafe_code)]; no I/O except t
                # CapacityVector and AdmittedDemand are defined here (§3.16) and consumed by
                # nv-stx-admission through the listed incoming edge nv-stx-admission -> nv-stx-topology
                # (SEAM-01 §3.3; SEAM-21 OD-ADM-12 (a)); nv-stx-topology has no edge to nv-stx-admission
-  src/lib.rs         pub const SEAM_VERSION: &str = "0.1";
+  src/lib.rs         pub const SEAM_VERSION: &str = "0.5";
   src/ids.rs         InstanceRef shape, generation/epoch semantics (types in nv-stx-types, §3.3)
   src/inventory.rs   Site, Rack, Server, PowerDomain, Node, Instance, Dependency, PoolRef records
   src/report.rs      NodeInventoryReport, Claimed<T>, InventoryClaimSource (ClaimClass from nv-stx-types)
   src/tags.rs        TagStatus, validation of SEAM-02 TopologyTags against OperatorInventory
-  src/roles.rs       DeploymentRole, HardwareRackRole, RoleAssignment, AssignmentDesired, profile matrix
+  src/roles.rs       DeploymentRole (0.5: re-exported from nv-stx-types, where SEAM-02 §3.7 declares it, because
+                     L2 nv-stx-net needs it and nv-stx-topology -> nv-stx-net forbids the reverse edge),
+                     HardwareRackRole, RoleAssignment, AssignmentDesired, profile matrix
   src/membership.rs  NodeLifecycle, InstanceMembership, HealthStatus (pure state machines)
   src/domains.rs     DomainLevel, Independence, domain resolution
   src/protection.rs  ProtectionPolicy, catalogue, feasibility evaluator (pure)
@@ -476,6 +478,7 @@ same document as advice (SEAM-26).
 
 ```rust
 #[non_exhaustive]
+#[repr(u8)]                  // 0.5: the codes of the table below; declared in nv-stx-types (SEAM-02 §3.7)
 pub enum DeploymentRole {
     Ingress,                 // nv-stx-lb
     Storage,                 // nv-stx-storage execution + persistence (counts toward the 64-node limit)
@@ -517,6 +520,33 @@ pub struct RoleAssignment { pub node: NodeId, pub role: DeploymentRole, pub inst
 | A functional production deployment selects one signed release/profile manifest, one enrollment workflow and one cluster configuration; installing the core alone does not install that functional profile, so a core-only node holds only `Management` | [ARCH] (MVP §3 L175); `Management`-only consequence [PROPOSED] |
 | `ClusterManagement` is assigned explicitly, only to nodes with CP-023 installed and a cluster association; its nodes are the "management-authority nodes" that serve `agent.mgmt.cluster` (SEAM-12 0x0007, §3.15), receive E-20 reports and send E-21 desired state (SEAM-12 §3.5), and are listed by the cluster DNS name (SEAM-12 OD-NET-13); it adds no data, ingress or voter role; `Management` stays implicit on every enabled node and selects nothing; until SEAM-17 OD-MGT-19 settles cross-card reach (default: relay over a data card's `agent.mgmt` and SCC), such a node serves cluster routes that need CP-018/CP-019 only if it also runs nv-stx-storage, and `S3Adapter` routes only if it also runs nv-stx-lb. The routes that need CP-018 include every route behind SEAM-14 cluster evaluation. The reason is that SEAM-17 §3.2.1 dispatches to those statically linked handlers over the card-local SCC | [ARCH] the cluster endpoint exists when CP-023 and its authorities are available (ADMIN L34); role and selection [PROPOSED] (SEAM-17 OD-MGT-19 (a), whose open decision this role implements); card-local dispatch limit [PROPOSED] (SEAM-17 §3.2.1, OD-MGT-19) |
 | Single-node development may expose the TLS/S3 endpoint directly without HAProxy; it has one publisher, one local baseline service, no independent successor and no production durability claim | [ARCH] (MVP §3 L232) |
+
+**Codes and text forms** (0.5) [PROPOSED]. A `DeploymentRole` crosses a process, record or configuration
+boundary only in one of these forms (INV-TOP-51):
+
+| Code (`u8`) | `DeploymentRole` | Text form |
+|---|---|---|
+| 1 | `Ingress` | `ingress` |
+| 2 | `Storage` | `storage` |
+| 3 | `MetadataStore` | `metadata-store` |
+| 4 | `MetadataCoordinator` | `metadata-coordinator` |
+| 5 | `Kms` | `kms` |
+| 6 | `RackTelemetryPublisher` | `rack-telemetry-publisher` |
+| 7 | `TelemetryBaseline` | `telemetry-baseline` |
+| 8 | `Frontend` | `frontend` |
+| 9 | `Verifier` | `verifier` |
+| 10 | `Management` | `management` |
+| 11 | `ClusterManagement` | `cluster-management` |
+
+- Codes follow the declaration order. They are append-only, and 0 is invalid. A retired role keeps its code and text
+  form, and neither is ever reused.
+- Text forms are lowercase kebab-case, like the profile IDs.
+- An unknown code or text is refused, and is never mapped to another role, because a role enables listeners and
+  counts toward placement (INV-TOP-50). Parsing accepts no case, spacing or alias variant.
+- The type is declared in L0 `nv-stx-types` (SEAM-02 §3.7, 0.21) and re-exported by `nv-stx-topology::roles` (§3.2).
+  Its first consumer, `nv-stx-net` (SEAM-12 `EnableCondition::RoleAssigned`), cannot depend on this crate, because
+  the same-layer edge `nv-stx-topology → nv-stx-net` already exists (SEAM-01 §3.3). This seam still owns its meaning,
+  codes and text forms.
 
 Inventory `HardwareRackRole` is descriptive; only separately admitted services and storage devices confer
 serving/placement eligibility [ARCH] (MVP §11 L778).
@@ -1527,6 +1557,7 @@ profile adds rules and never relaxes one.
 | INV-TOP-48 | Single-card, VM or hardware-free evidence is never reported as qualifying multi-card RDMA, quorum survival, independent failure domains or plugin integration; such reports are labelled with the hardware they ran on | [ARCH] (MVP §1 L22; §20 L1536; PDE L41, L169; DIST L73; MKT L513, L767; CPD L198, L267) | CT-TOP-50 |
 | INV-TOP-49 | Automatic failure handling only fences (allocation/endpoint removal and epoch advance); removal of TiKV/PD/KMS voters, retirement of a `NodeId` or deletion of data needs an explicit, audited operator action | [ARCH] fence on detection (MVP §17 L1201), no membership rewrite on timeout (MVP §3 L278); explicit-action rule [PROPOSED] | CT-TOP-51 |
 | INV-TOP-50 | Every role combination on a node belongs to the profile matrix of §3.8; an ingress-only or embedded-ingress node never hosts a voter or enrolled storage | [ARCH] (MVP §3 L82, L218-L234; §12 L822); matrix [PROPOSED] | CT-TOP-52 |
+| INV-TOP-51 | A `DeploymentRole` crosses a process, record or configuration boundary only as its §3.8 code or text form. An unknown code or text, and any case, spacing or alias variant, is refused and never mapped to another role (0.5) | [PROPOSED] | CT-TOP-56 |
 
 ## 5 Versioning and compatibility
 
@@ -1715,13 +1746,14 @@ card's SSD dropping off the bus is reported as a harness/platform outcome, not a
 | CT-TOP-53 | Operator inventory import rejects labels outside the SEAM-02 grammar, duplicate rack names within a site and a card listed in two servers, naming the offending rows | unit + golden-fixture |
 | CT-TOP-54 | MVP §18 qualification axes for this seam: correct/incorrect/missing tags, multiple instances per server, uneven rack sizes, whole-rack loss, tag changes and rack-constrained rebuild (L1252); 1+N pools per serving rack, same/cross-rack scheduling, uplink pressure, rack-pool loss (L1254); cluster sizes 1, 3, 4, 8, 16, 32, 64 (L1249) | multi-card (M1 subset, full at M3) |
 | CT-TOP-55 | Generic-host inventory report (D35, OD-TOP-26, §3.5 profile shape): PRESERVE a report built from `host-facts` raw facts of an x86_64 and an aarch64 generic host has `host_class` (an `AdministratorAuthorized` claim), no `dpu`, its device-backed NICs only, and equals the independent reference expectation (`tools/fixture-ref/top_inventory.py`); the `bluefield` report (CT-TOP-37) is unchanged. DENY: `dpu` and `host_class` both or neither present, a `host_class` whose architecture differs from the observed machine, and a host class string outside SEAM-19 §3.28.1, each `TOP_REPORT_PROFILE_MISMATCH`. Generic-host evidence only; it never satisfies CT-TOP-37 or CT-TOP-42 (INV-TOP-48, SEAM-19 INV-DEP-61) | unit + golden-fixture (generic-host) |
+| CT-TOP-56 | `DeploymentRole` codes and text forms (0.5, INV-TOP-51), using the §3.8 table of this document as the oracle. PRESERVE: every row parses from its code and from its text, and gives back the same code, text and `Display`; `ALL` equals the table in order. DENY: code 0 and codes 12-255 are refused; case, leading or trailing space, `_` for `-`, the variant name, process-role aliases (`lb`) and the empty string are refused | unit |
 
 ## 11 Related seams
 
 | Seam | Relationship | Shared types / rules |
 |---|---|---|
 | SEAM-01 WS (`SEAM-01-workspace-crates.md`) | crate placement (L2) and dependency direction of `nv-stx-topology`; trait re-export through `nv-stx-extension-api`/`nv-stx-provider-sdk`; L2 cannot link the L4 `nv-stx-runtime`, so `RoleReadiness` comes from L1 `nv-stx-config` (SEAM-01 §3.4) | OD-TOP-05 trait location; same-layer edges to `nv-stx-identity` (admission references), `nv-stx-net` (`ListenerRef`, `ReadinessState`); incoming edge `nv-stx-admission` → `nv-stx-topology` (SEAM-21 OD-ADM-12 (a)), none outgoing to admission; L1 `nv-stx-rpc` (`CandidateRole`); OD-TOP-25 |
-| SEAM-02 DM (`SEAM-02-domain-model.md`) | declares every identity kind, label, `TopologyTags`, the base `ServiceRole` and every `Generation<K>` alias this seam uses; `instance_id` is the per-card `NodeLabel` (OD-DM-05, OD-TOP-24 (c)); taken up from this seam's requests (SEAM-02 §3.2, §3.7, §3.8; OD-DM-20): `TypedId` kinds `SiteId` (`st`, 0x0028), `PowerDomainId` (`pw`, 0x0029), `DependencyId` (`dp`, 0x002A), `InstanceId` (`is`, 0x002B) with `InstanceRef`, stable `ServerId` (`sv`, 0x0027, label `ServerName`) and `Generation<K>` rows `InstanceGeneration`, `NodePlacementEpoch`, `IngressRevision`, `MembershipRevision`; `ServiceRole::Frontend` (code 10) used by the §3.8 mapping; `AdmissionRef` (§3.13) types `Instance.admission_ref` | `NodeId` (`nd`), `RackId` (`rk`), `ServerId` (`sv`), `SiteId` (`st`), `PowerDomainId` (`pw`), `DependencyId` (`dp`), `InstanceId` (`is`), `InstanceRef`, `ServerName`, `NodeLabel`, `RackKey`, `TopologyTags`, `ServiceRole`, `AdmissionRef`, `ClaimClass`, `TopologyGeneration`, `PlacementGeneration`, `ClusterEpoch` and the recorded TOP aliases |
+| SEAM-02 DM (`SEAM-02-domain-model.md`) | declares every identity kind, label, `TopologyTags`, the base `ServiceRole` and every `Generation<K>` alias this seam uses; `instance_id` is the per-card `NodeLabel` (OD-DM-05, OD-TOP-24 (c)); taken up from this seam's requests (SEAM-02 §3.2, §3.7, §3.8; OD-DM-20); declares `DeploymentRole` with this seam's §3.8 codes and text forms (SEAM-02 0.21 §3.7): `TypedId` kinds `SiteId` (`st`, 0x0028), `PowerDomainId` (`pw`, 0x0029), `DependencyId` (`dp`, 0x002A), `InstanceId` (`is`, 0x002B) with `InstanceRef`, stable `ServerId` (`sv`, 0x0027, label `ServerName`) and `Generation<K>` rows `InstanceGeneration`, `NodePlacementEpoch`, `IngressRevision`, `MembershipRevision`; `ServiceRole::Frontend` (code 10) used by the §3.8 mapping; `AdmissionRef` (§3.13) types `Instance.admission_ref` | `NodeId` (`nd`), `RackId` (`rk`), `ServerId` (`sv`), `SiteId` (`st`), `PowerDomainId` (`pw`), `DependencyId` (`dp`), `InstanceId` (`is`), `InstanceRef`, `ServerName`, `NodeLabel`, `RackKey`, `TopologyTags`, `ServiceRole`, `AdmissionRef`, `ClaimClass`, `TopologyGeneration`, `PlacementGeneration`, `ClusterEpoch` and the recorded TOP aliases |
 | SEAM-03 MD (`SEAM-03-metadata-store.md`) | stores cluster routing state (§3.4 infrastructure families `0x07` Node, `0x08` Pool, `0x09` PlacementGeneration, `0x0B` IngressGroup, `0x0C` AggregateHealth, `0x0E` ServiceAssignment, `0x1B`-`0x20` Site, Rack, Server, PowerDomain, Dependency, Instance; RoutingGeneration `0x06` advanced with each change) and routing hints (`0xA0`); the management authority persists inventory reports through CP-019 `InfraCatalog` (§3.2); namespace outboxes carry `routing.invalidate` (infrastructure records have no outbox); TiKV/PD placement mechanics | record families, `InfraCatalog`, outbox `Frontier` (per-partition `commit_order`, §3.12), `routing.invalidate`, `LbReadPlan.ttl_ms` (§3.16), `PageSummary` content, `MD_CATALOG_UNAVAILABLE` |
 | SEAM-04 PF (`SEAM-04-persistence-format.md`) | pool identity, media class, lifecycle state, capacity; receipts carry topology/placement generation and policy ref | `PoolId`, `ProtectionPolicyRef`, OD-PF-17 |
 | SEAM-05 IO (`SEAM-05-object-io-protocol.md`) | write step 1 pins placement generation; protection acknowledged only after policy-satisfying receipts | `PlacementGeneration`, feasibility verdict |
@@ -2023,3 +2055,4 @@ skill `.claude/skills/nv-stx-seam-cluster-topology/SKILL.md`):
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx, seam-document owner): OD-TOP-24 (c) closed together with SEAM-02 OD-DM-05 (c), the identity kinds it needs already registered and generated in SEAM-02 (0x0028-0x002B, `InstanceRef`). No contract text, invariant or test changed |
 | 0.3 | 2 November 2026 | D35 contract PR (a), lane nv-stx. Operator directive D35 adds the `generic-host` deployment profile beside `bluefield`. This version applies the XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026 (MVP §24). D35.2 is still pending, so `generic-host` is for development and test only. The new §3.30 lists how each BlueField-only statement of this seam reads in `generic-host`: a node is one generic host; failure domains are as before; on EC2 a rack tag may map to a placement-group partition or an availability zone, but it is never claimed as a physical rack or power domain; INV-TOP-48 holds, and generic-host results are labelled generic-host evidence. The `dpu_class` and `execution_domain` rows and INV-TOP-21 gain same-line markers scoping them to the `bluefield` profile. The "BF4 only" production pool limit is unchanged. One ID is added: OD-TOP-26, on generic node classes and the `HostCpu` execution domain. No INV or CT is added, and no ID is renumbered or retired. No `bluefield` rule is relaxed. The OD-TOP-26 code is D35 item 2 and is not implemented yet; the `SEAM_VERSION` constant and the catalogue are stamped by the lead |
 | 0.4 | 2 November 2026 | OD-TOP-26 closed, (a) refined (lane nv-stx3, WP-M0-14 task 5 generic-host row; owner ruling of 2 November 2026 by lane nv-stx). `DpuClass` stays DPU-only. §3.4 `Node` gains `host_class: Option<HostClass>` (SEAM-02 §3.7 0.12) and `execution_domain` appends `HostCpu`, each `generic-host` only. §3.5 `NodeInventoryReport.dpu` becomes `Option`, present exactly on `bluefield`, and the report gains `host_class`, present exactly on `generic-host` (an `AdministratorAuthorized` claim); the new profile-shape rule refuses any other combination. §6 adds `TOP_REPORT_PROFILE_MISMATCH`. §3.30's `dpu_class`, `sku`/`execution_mode` and `execution_domain` rows record the outcome. §10 adds CT-TOP-55 (generic-host inventory, unit + golden-fixture). Code: `nv-stx-topology` `report.rs` with `tools/fixture-ref/top_inventory.py` in step; `SEAM_VERSION` 0.4. No `bluefield` rule is relaxed and CT-TOP-37's card fixture is unchanged (R-A); no ID is renumbered or retired |
+| 0.5 | 3 November 2026 | `DeploymentRole` codes and text forms (drafted by lane nv-stx8 at the owner nv-stx3's request; XO order of 3 November 2026; D36 WP-D0-16 P4 prerequisite, since SEAM-12 `EnableCondition::RoleAssigned` needs the type; HELD, reviewer nv-stx3, with nv-stx for SEAM-02 0.21). §3.8 adds `#[repr(u8)]` and the code and text table (1 `ingress` … 11 `cluster-management`; append-only, 0 invalid, unknown values refused). The type's home is L0 `nv-stx-types` (SEAM-02 0.21 §3.7), re-exported by `nv-stx-topology::roles`; §3.2 records why (the existing `nv-stx-topology → nv-stx-net` edge forbids the reverse edge). INV-TOP-51 and CT-TOP-56 are new; the §11 SEAM-02 row is updated, and the §3.2 layout's stale `SEAM_VERSION` 0.1 line now says 0.5. No role, profile-matrix cell or other ID changes. `SEAM_VERSION` 0.5 |

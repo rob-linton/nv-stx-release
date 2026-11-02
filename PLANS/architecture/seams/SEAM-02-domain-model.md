@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.20 (draft for M0 freeze) |
+| Version | 0.21 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -535,6 +535,14 @@ pub struct InstanceRef { pub id: InstanceId, pub generation: InstanceGeneration 
 /// D35 (0.12): the host class of a `generic-host` node. Closed and exhaustive (a new class is a SEAM-19 and SEAM-02
 /// contract change); the text forms are SEAM-19 §3.28.1's, owned there; SEAM-11 §3.5 carries it in the inventory report.
 pub enum HostClass { GenericX86_64Nvme /* "generic-x86_64-nvme" */, GenericAarch64Nvme /* "generic-aarch64-nvme" */ }
+/// 0.21: SEAM-11's deployment role (placement, counting, listener enablement). Meaning, codes and text forms are
+/// SEAM-11 §3.8's; declared here so that L2 nv-stx-net and nv-stx-topology share one type.
+#[non_exhaustive]
+#[repr(u8)]
+pub enum DeploymentRole {
+    Ingress = 1, Storage = 2, MetadataStore = 3, MetadataCoordinator = 4, Kms = 5, RackTelemetryPublisher = 6,
+    TelemetryBaseline = 7, Frontend = 8, Verifier = 9, Management = 10, ClusterManagement = 11,
+}
 ```
 
 [PROPOSED] `HostClass` (0.12; SEAM-11 OD-TOP-26, closed (a) refined, owner ruling of 2 November 2026) is declared
@@ -543,6 +551,18 @@ here so L2 `nv-stx-topology` and any other consumer share one type with SEAM-19'
 a `HostClass` is never derived from a product name, DMI string or model string, only from the node's declared
 SEAM-19 host class (whose architecture SEAM-19 binds to the node's triple). It is not a `DpuClass` value: a generic
 host is not a DPU (SEAM-11 §3.4).
+
+[PROPOSED] (0.21) **`DeploymentRole` is declared here and owned by SEAM-11.**
+- SEAM-11 §3.8 owns the meaning, the `u8` codes and the text forms. This seam declares the type and checks that this
+  declaration lists every variant with its code.
+- It lives in L0 because its first consumer, L2 `nv-stx-net` (SEAM-12 `EnableCondition::RoleAssigned`), cannot depend
+  on `nv-stx-topology`: the same-layer edge `nv-stx-topology → nv-stx-net` already exists, and the reverse would close
+  a cycle (SEAM-01 §3.3). `nv-stx-topology::roles` re-exports it, as SEAM-11 §3.2 records.
+- It is `#[non_exhaustive]` (SEAM-11's enum rule).
+- `from_code` refuses 0 and every unlisted code (`UnknownRepresentation`). `FromStr` accepts only the exact SEAM-11
+  text form (`NonCanonicalText`). An unknown value is never mapped to a role (SEAM-11 INV-TOP-51).
+- It is not `ServiceRole`. SEAM-11 §3.8 maps deployment roles onto process roles, and several deployment roles share
+  one process role or have none.
 
 [PROPOSED] `ServiceRole` is the base enum used in `AdmissionRef` and capability bindings; SEAM-13 and
 SEAM-11 own what each role may do. `Frontend` is the readiness-probe client role of `nv-stx-frontend` on an
@@ -1698,7 +1718,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | `version` | `InternalGenerationId`, `VersionSeq`, `PublicVersionId`, selectors, `ResolvedVersion` (§3.4) |
 | `handle` | upload/part/commit/manifest/record/segment/allocation types, `OpaqueHandle`, lengths, ranges (§3.5) |
 | `principal` | `AuthorityScope`, `ExternalIdentityKey`, `PrincipalContext` (§3.6) |
-| `topology` | `NodeId`, `NodeLabel`, `RackKey`, `ServerName`, `ServerId`, `SiteId`, `PowerDomainId`, `DependencyId`, `InstanceId`, `InstanceRef`, `TopologyTags`, `ServiceRole`, `ServiceInstanceRef`, `HostClass` (0.12) (§3.7) |
+| `topology` | `NodeId`, `NodeLabel`, `RackKey`, `ServerName`, `ServerId`, `SiteId`, `PowerDomainId`, `DependencyId`, `InstanceId`, `InstanceRef`, `TopologyTags`, `ServiceRole`, `ServiceInstanceRef`, `HostClass` (0.12), `DeploymentRole` (0.21; SEAM-11 §3.8's codes and text) (§3.7) |
 | `claims` | `ClaimClass` (semantics SEAM-13) (§3.7) |
 | `platform` | `PlatformResourceKind`, `Selector`, `ResourceId`, `OwnerId`, `DelegationId`, `ResourceOwnerRef`, `SyncState`, `EvidenceProvenance`, `ClockQualityObservation` (semantics SEAM-26; home per SEAM-01 OD-WS-20 (b)) (§3.7a) |
 | `artifact` | `ArtifactDigest` (semantics SEAM-19 §3.14; home recorded in SEAM-01 §3.4; re-exported by `nv-stx-package`) (§3.7b); `ArtifactKind` (semantics SEAM-19 OD-DEP-09; re-exported by `nv-stx-package`) (§3.7c, 0.15) |
@@ -2027,7 +2047,7 @@ row); the DM-specific items mapped onto each stage are [PROPOSED].
 | SEAM-08 RPC | Carries `ContextClaim` in its envelope; owns the final-validation permit message (`nv_stx_rpc::FinalValidationPermit`, `schemas/rpc/v1/exec.proto`, §3.14 there), whose fields bind `CommitId` (OD-RPC-17, decided); owns `ExecutionGeneration` semantics; carries `InstanceId`/`InstanceRef` (`ExecutionRef.worker`, HELLO `instance`, `PlacementDecision.chosen`, permit `issuer`) | Claim re-validation rule, `CommitId`, `InstanceRef` |
 | SEAM-09 TR | Typed buffers use payload-class codes; `OwnershipGeneration`; consumes `nv_stx_rpc::FinalValidationPermit` (message owned by SEAM-08 §3.14, OD-RPC-17) and owns the stream digest and matcher in `crates/nv-stx-transport/src/permit.rs` (§3.10 there) | `0x04xx` codes; namespace-owned buffers |
 | SEAM-10 FFI | Native handles never carry namespace authority; ownership tracked in Rust | Opaque handles only |
-| SEAM-11 TOP | Defines inventory semantics of `NodeId` (created at activation), `NodeLabel`, `RackKey`, `RackId`, `ServerId` (0x0027), `SiteId` (0x0028), `PowerDomainId` (0x0029), `DependencyId` (0x002A), `InstanceId` (0x002B) with `InstanceRef`, `ServerName`, `TopologyGeneration`, `PlacementGeneration`, `InstanceGeneration`, `NodePlacementEpoch`, `IngressRevision`, `MembershipRevision`; its `AllocationEpoch` is DM's `ClusterEpoch`; per-card `NodeLabel` plus per-role `InstanceId` (OD-DM-05 paired with OD-TOP-24 (c), same default); maps `DeploymentRole` onto `ServiceRole` (including `Frontend`); carries `HostClass` in a generic-host node and its inventory report (`host_class`, SEAM-11 §3.4-§3.5, OD-TOP-26 closed (a) refined; 0.12) | Topology base types, `InstanceRef`, `HostClass` |
+| SEAM-11 TOP | Defines inventory semantics of `NodeId` (created at activation), `NodeLabel`, `RackKey`, `RackId`, `ServerId` (0x0027), `SiteId` (0x0028), `PowerDomainId` (0x0029), `DependencyId` (0x002A), `InstanceId` (0x002B) with `InstanceRef`, `ServerName`, `TopologyGeneration`, `PlacementGeneration`, `InstanceGeneration`, `NodePlacementEpoch`, `IngressRevision`, `MembershipRevision`; its `AllocationEpoch` is DM's `ClusterEpoch`; per-card `NodeLabel` plus per-role `InstanceId` (OD-DM-05 paired with OD-TOP-24 (c), same default); maps `DeploymentRole` onto `ServiceRole` (including `Frontend`) and owns `DeploymentRole`'s meaning, codes and text forms (§3.8), which DM declares (§3.7; 0.21); carries `HostClass` in a generic-host node and its inventory report (`host_class`, SEAM-11 §3.4-§3.5, OD-TOP-26 closed (a) refined; 0.12) | Topology base types, `InstanceRef`, `HostClass`, `DeploymentRole` |
 | SEAM-12 NET | Binds names to `EndpointId`/`EndpointGeneration`; composes host names from DM name rules; NET range 0x00F0-0x00FF (`ig` `IngressGroupId`, `fr` `FrontendId`; `mb` 0x00F1 retired because members are keyed by SEAM-11 `InstanceRef`); uses EXT 0x0049 `EgressGrantId` (`xg`) for egress grants (OD-NET-16); `Exposure::Direct` lists `InstanceId`s; `lb.readiness` accepts only `ServiceRole::Frontend` clients | DNS-label syntax for tenant/namespace names |
 | SEAM-13 ID | Owns service identity, admission results (`AdmissionId`, `AdmissionGeneration`), `NodeId` creation at activation (§3.5 there), token-sealing service secret rings (§3.19 there; OD-DM-08) and the semantics of `ClaimClass`; ID range 0x00E0-0x00EF (OD-ID-12), minted under the OD-DM-17 allowlist by `nv-stx-verifier` (0x00E0-0x00E7) and, for the console-issued 0x00E8 `EnrollmentGrantId`, by `nv-stx-console`, and its generations (`KeyEpoch`, `TrustBundleGeneration`, `RevocationFeedGeneration`, `AdmissionPolicyGeneration`, `ReferenceSetGeneration`, `CollateralGeneration`, `ServiceScopeGeneration`); certificate field 31 carries the `ServiceRole` code; role `frontend` (INV-ID-48) | `ServiceRole` (including `Frontend` = 10), `ServiceInstanceRef`, `AdmissionRef`, `ClaimClass`, `RevocationId` `rx` |
 | SEAM-14 AUZ | Owns principals' authentication and authorization; issues capabilities from `CapabilityBinding` and destination grants; owns `PolicyGeneration` semantics and the AUZ generations `PrincipalStateGeneration`, `RealmGeneration`, `ProviderGeneration`, `RoleGeneration`, `DescriptorGeneration` (§3.8); AUZ range 0x00D0-0x00DF (OD-AUZ-25), including `ScopedCapabilityId` (`sk`) and `DestinationGrantId` (0x00D8 `gt`); struct-code block `0x1401`-`0x14FF` for `CapHeader`/`CapBody` (§3.16a); audience-bound console authority (OD-AUZ-18); if SEAM-03 OD-MD-25 keeps default (a), declares `PolicyGuardKey` and `PolicyGuardSet` in `nv-stx-types` with their DM-CBE encoding (kinds, stripe function, digest and semantics SEAM-14 §3.12; `nv-stx-auth` re-exports them), so `nv-stx-metadata` names them without an `nv-stx-auth` edge | `PrincipalContext`, `ExternalIdentityKey`, `AuthorityScope` (including `Console`), `PolicyGuardKey`, `PolicyGuardSet` (SEAM-03 OD-MD-25 (a)) |
@@ -2291,3 +2311,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.17 | 2 November 2026 | D35.2 slice 1 (drafted by lane nv-stx7, SEAM-15/-22 owner; reviewer nv-stx, SEAM-02 owner). §3.12 profile registry gains `kms-custody-dedicated-host` (key-custody; SEAM-22 §3.25.1; reported only in SEAM-15 `KeyTransportReport v2` with `separation = host`). `schemas/records/dm/struct-codes.v1.json`: struct `0x1502` now names "KeyTransportReport v1, v2"; the v2 encoding itself is SEAM-15's (§3.19, 0.13). No ID kind, encoding, INV, CT or OD changed. `SEAM_VERSION` 0.17 in `nv-stx-types` and `nv-stx-dcbor` |
 | 0.19 | 3 November 2026 | OD-DM-17 allowlist gains `services/nv-stx-agent` for 0x0010 `NodeId` only (nv-stx ruling, 3 November 2026; drafted by lane nv-stx3 with SEAM-01 0.29, HELD for nv-stx). The §3.2 "Issued by" column already names nv-stx-agent at activation (SEAM-13 §3.5), but no `[mint]` grant let it draw the bytes. Edited: the allowlist sentence under the ID-kind registry, the `TypedId::generate` sketch comment, and the nv-stx-agent row of the services table. Enforced by SEAM-01 `layers.toml` `[mint]`/`[mint.kinds]` and CT-WS-23 (`ct_ws_23_agent_mints_node_id_only`). No ID kind, encoding, INV, CT or OD changed. `SEAM_VERSION` 0.19 in `nv-stx-types` and `nv-stx-dcbor` |
 | 0.20 | 3 November 2026 | WP-D0-13 S2b-2 prep B2 (lane nv-stx, SEAM-02 owner and WP-D0-13 owner; drafted as 0.18, renumbered 0.20 after 0.19 (#448) merged first: numbers follow merge order). §3.2: the `Generation` row names the kernel minter. `nv-stx-kernel::ids::mint` (feature `object`) mints exactly the kinds whose "Issued by" cell in the §3.2 table names the kernel (20 kinds today, from `BucketId` 0x0003 to `MetadataDeploymentId` 0x002C, 0x0009 included). A kernel test parses this table and requires the minter's sealed set to equal that list, so a new kernel-issued row and the minter change together, and a kind with another issuer (`NodeId`, `PrincipalId`, `ConsoleId`, …) cannot be minted through it. It uses an `IdEntropy` supplied by the caller (production: the OS CSPRNG, implemented once in nv-stx-storage; deterministic sources in tests only). The 0x0009 `SegmentId` issuer cell now says how CP-014, which holds no `mint-ids` grant (OD-DM-17 (c)), gets its IDs: through its SEAM-04 `SegmentIdSource`, wired by nv-stx-storage over the kernel minter. No ID kind, prefix, encoding, mint grant, INV, CT or OD changed; INV-DM-24 and INV-DM-32 unchanged; consistent with 0.19 (the agent mints 0x0010 `NodeId`, which is not kernel-issued). `SEAM_VERSION` 0.20 in `nv-stx-types` and `nv-stx-dcbor` |
+| 0.21 | 3 November 2026 | `DeploymentRole` home (drafted by lane nv-stx8 at the SEAM-11 owner nv-stx3's request; numbered 0.21 after #448 (0.19) and #450 (0.20) merged; XO order of 3 November 2026; D36 WP-D0-16 P4 prerequisite; HELD; reviewers nv-stx (SEAM-02 owner) and nv-stx3 (SEAM-11 owner)). §3.7 declares SEAM-11's `DeploymentRole`: `#[non_exhaustive]`, `#[repr(u8)]`, codes 1-11, with SEAM-11 §3.8 owning the meaning, codes and text forms. It is declared in L0 because L2 `nv-stx-net` needs it and cannot depend on `nv-stx-topology`, which already depends on `nv-stx-net`. §3.18 `topology` module row; §11 SEAM-11 row. No ID kind, encoding, INV, CT or OD changed (SEAM-11 0.5 adds INV-TOP-51 and CT-TOP-56). `SEAM_VERSION` 0.21 in `nv-stx-types` and `nv-stx-dcbor`; the `schemas/records/dm/*` and `schemas/errors/dm.v1.toml` headers at 0.21 |
