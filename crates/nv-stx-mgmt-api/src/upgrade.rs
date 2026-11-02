@@ -185,6 +185,162 @@ pub fn next(state: CoreUpgradeState, event: UpgradeEvent) -> Result<CoreUpgradeS
     }
 }
 
+// ---- WP-D1-03 task 4: reconciliation after a restart (SEAM-17 0.13 §3.15; SEAM-19 0.25 §3.18.2, INV-DEP-63)
+
+/// SEAM-19 §6: the agent restarted before the unsafe boundary (§3.18.2 R1).
+pub const DEP_UPGRADE_INTERRUPTED: &str = "DEP_UPGRADE_INTERRUPTED";
+/// SEAM-19 §6: after the boundary the loaded digest is known and is not `to_digest` (§3.18.2 R4, R6).
+pub const DEP_LOADED_DIGEST_MISMATCH: &str = "DEP_LOADED_DIGEST_MISMATCH";
+/// SEAM-19 §6: as [`DEP_LOADED_DIGEST_MISMATCH`], and the updater's step journal never reached "installed" (§3.18.2 R4).
+pub const DEP_INSTALL_INCOMPLETE: &str = "DEP_INSTALL_INCOMPLETE";
+
+/// The running core's artifact digest, as the agent measured it at start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loaded {
+    /// The executable's SHA-256 mapped through the installed release record to this artifact digest.
+    Known([u8; 32]),
+    /// The mapping failed: what is running cannot be determined.
+    Unknown,
+}
+
+/// Management readiness within SEAM-19 `health_gate_s`, measured from the first entry into `committing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Management-ready within the gate.
+    Ready,
+    /// The gate expired without readiness.
+    Expired,
+    /// Not ready yet, and the gate is still open.
+    Pending,
+}
+
+/// What the agent knows at start, after journal replay (SEAM-19 §3.18.2 "Inputs").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcileInputs {
+    /// The `0x8041` record's state.
+    pub state: CoreUpgradeState,
+    /// The record's `to_digest`.
+    pub to: [u8; 32],
+    /// The record's `from_digest`.
+    pub from: [u8; 32],
+    /// The running core's artifact digest.
+    pub loaded: Loaded,
+    /// `nv-stx-updater.service` is still running.
+    pub updater_active: bool,
+    /// The updater's step journal reached "installed".
+    pub reached_installed: bool,
+    /// Read only in `committing`.
+    pub gate: Gate,
+}
+
+/// The result of [`reconcile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reconciliation {
+    /// No decision yet: reconcile again when an input changes (the updater ends, the gate resolves).
+    Defer,
+    /// The record is settled; it stays as it is.
+    NoOp,
+    /// Apply `events` through [`next`] (they end in `state`), then record `dep_code` and `loaded`.
+    Resolve {
+        /// The §3.15 events, in order.
+        events: Vec<UpgradeEvent>,
+        /// The state they reach.
+        state: CoreUpgradeState,
+        /// Present exactly in `failed_before_boundary` and `failed_after_boundary`.
+        dep_code: Option<&'static str>,
+        /// The loaded digest the record keeps (key 11).
+        loaded: Option<[u8; 32]>,
+    },
+}
+
+/// Reconcile an interrupted core upgrade by the digest actually loaded: SEAM-19 §3.18.2's table, first match wins.
+/// Pure; the agent applies the result. Never reverts, never completes without L == `to` and a ready gate.
+pub fn reconcile(i: &ReconcileInputs) -> Reconciliation {
+    use CoreUpgradeState as S;
+    use UpgradeEvent as E;
+    let resolve = |events: Vec<UpgradeEvent>, state, dep_code, loaded| Reconciliation::Resolve {
+        events,
+        state,
+        dep_code,
+        loaded,
+    };
+    // the installing rows replay the restart that already happened (this core is a new process) before the outcome
+    let restart = |rest: UpgradeEvent| -> Vec<UpgradeEvent> {
+        if i.state == S::Installing {
+            vec![E::UpdaterRestart, rest]
+        } else {
+            vec![rest]
+        }
+    };
+    match i.state {
+        // R7: settled; only an operator acts on these (SEAM-19 OD-DEP-03)
+        S::Completed
+        | S::Cancelled
+        | S::FailedBeforeBoundary
+        | S::RevertedUncommitted
+        | S::ActivationUncertain
+        | S::FailedAfterBoundary => Reconciliation::NoOp,
+        // SEAM-19 INV-DEP-63: R1, a restart before the boundary fails at once and is never resumed silently
+        S::Planned | S::Started | S::Draining => resolve(
+            vec![E::RecheckOrDrainFailed],
+            S::FailedBeforeBoundary,
+            Some(DEP_UPGRADE_INTERRUPTED),
+            None,
+        ),
+        // SEAM-19 INV-DEP-63: R2, nothing resolves while the updater runs
+        S::Installing | S::Restarting if i.updater_active => Reconciliation::Defer,
+        S::Installing | S::Restarting => match i.loaded {
+            // R3
+            Loaded::Known(l) if l == i.to => {
+                resolve(restart(E::NewCoreStarted), S::Committing, None, Some(l))
+            }
+            // R4/R5: the state follows the measured digest; the updater journal only picks the code
+            Loaded::Known(l) => resolve(
+                restart(E::NewCoreFailed),
+                S::FailedAfterBoundary,
+                Some(if i.reached_installed {
+                    DEP_LOADED_DIGEST_MISMATCH
+                } else {
+                    DEP_INSTALL_INCOMPLETE
+                }),
+                Some(l),
+            ),
+            Loaded::Unknown => resolve(
+                restart(E::OutcomeUncertain),
+                S::ActivationUncertain,
+                None,
+                None,
+            ),
+        },
+        S::Committing => match (i.loaded, i.gate) {
+            // SEAM-19 INV-DEP-63: R6, completion only from L == to and readiness within the gate
+            (Loaded::Known(l), Gate::Ready) if l == i.to => {
+                resolve(vec![E::Committed], S::Completed, None, Some(l))
+            }
+            // an expired gate keeps L == to as evidence, never as a completion
+            (Loaded::Known(l), Gate::Expired) if l == i.to => resolve(
+                vec![E::OutcomeUncertain],
+                S::ActivationUncertain,
+                None,
+                Some(l),
+            ),
+            (Loaded::Known(l), Gate::Pending) if l == i.to => Reconciliation::Defer,
+            (Loaded::Known(l), _) => resolve(
+                vec![E::NewCoreFailed],
+                S::FailedAfterBoundary,
+                Some(DEP_LOADED_DIGEST_MISMATCH),
+                Some(l),
+            ),
+            (Loaded::Unknown, _) => resolve(
+                vec![E::OutcomeUncertain],
+                S::ActivationUncertain,
+                None,
+                None,
+            ),
+        },
+    }
+}
+
 // ---- slice 3a: the plan request and plan checks (SEAM-17 §3.15 0.8, nv-stx rulings D-A/D-B of 2 November 2026)
 
 /// `POST /v1/system/upgrades` body. Every field is required and unknown fields are refused.

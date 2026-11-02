@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-19-deployment-runtime.md`).
-pub const SEAM_VERSION: &str = "0.24";
+pub const SEAM_VERSION: &str = "0.25";
 
 pub mod panic;
 

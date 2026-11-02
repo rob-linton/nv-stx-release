@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.12 (draft for M0 freeze) |
+| Version | 0.13 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -1485,6 +1485,20 @@ client may report one that does:
 | `planned` / `started` / `draining` → `failed_before_boundary` | a recheck or the drain fails before `installing` | Drained roles resume |
 | `planned` / `started` / `draining` → `cancelled` | `POST .../cancel` | Drained roles resume |
 | `activation_uncertain` / `failed_after_boundary` → `reverted_uncommitted` | an explicit, audited operator request to reinstall `from_artifact` through the bootstrap/provisioning path (SEAM-19 OD-DEP-03) | Refused below the anti-rollback floor [ARCH] (MVP §18 L1321) |
+
+**Reconciliation after a restart** (0.13). "Reconciled by stable ID and loaded digest" in the rows above is SEAM-19
+§3.18.2's table, implemented by `upgrade::reconcile`. It takes:
+- the record's state, `to_digest` and `from_digest`;
+- the loaded digest (`Loaded::Known` or `Loaded::Unknown`);
+- whether the updater is active, and whether its journal reached "installed";
+- the `committing` gate (`Gate::Ready`, `Expired` or `Pending`).
+
+It returns one of:
+- `Defer`;
+- `NoOp`;
+- `Resolve { events, state, dep_code, loaded }`. Its events are a path this table allows, and they end in `state`.
+
+The function makes no transition outside this table, and nothing reverts by itself.
 
 ### 3.16 Configuration engine (PCFG)
 
@@ -3336,6 +3350,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-71 | Core-upgrade plan request JSON (§3.15, 0.9). **PRESERVE:** `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` round-trip against literal fixtures copied from the §3.15 text. Both `drain` forms and every registered check `name` are accepted. A client accepts an unknown check `name`. **DENY:** each of these is refused: an unknown field in each object, `deadline_s = 0` (field error `drain.deadline_s`), an unknown `mode`, an unknown `result`, a `detail` over 1024 bytes, and a non-`core` `artifact_kind` (`validation_failed`). **Falsification:** accepting `deadline_s = 0`, or dropping `deny_unknown_fields`, fails it | unit |
 | CT-MGT-72 | Core-upgrade view (§3.15 view rules, §3.4 flattened `ResourceMeta`). **PRESERVE:** literal views in `planned`, `installing`, `completed` (with `loaded_digest_after_restart`), `failed_before_boundary`, `failed_after_boundary` (each with a problem) and `activation_uncertain` (with its `outcome_unknown` problem) decode, pass the view rules and round-trip byte-identically. An unknown member is ignored on read and not re-emitted. **Collision (§3.4):** with every optional member present, the serialized view holds every `ResourceMeta` member and each of the view's own 11 fields as a distinct key. **DENY:** each rule is refused on its own: wrong `kind`, `id` ≠ `upgrade_id`, `lifecycle_state` ≠ `state`, a wrong `unsafe_boundary_passed`, a non-core request, a `failure` in `planned`, a failed state without `failure`, and an `activation_uncertain` whose problem is not `unknown`, reconciles another operation, or has `effect: unknown` with a `code` other than `outcome_unknown` (an `internal` problem, 0.11). A malformed digest, an unknown `state` and a numeric `revision` are refused at decode. **Falsification:** dropping the `id` or boundary rule fails it | unit |
 | CT-MGT-73 | Core-upgrade plan checks (§3.15 plan-check evaluation, 0.12). **Oracle:** the `plan-check-partition` table parsed from this document (exactly six rows, in order) equals the evaluator's table, and steps 1-14 each appear once. **PRESERVE:** a verified core (every step passes, equal generations, `not_required` with no data role running) gives six passes, in order, with no detail; a development acceptance at the request's epoch passes; `required` with data roles running passes. **DENY:** for every step k, k failing with the steps after it not run fails the check holding k with its code, passes every check wholly before k, and fails every later step-backed check as not evaluated; each differing generation is named with both values; a development acceptance at a stale epoch is `DEP_MODE_EPOCH_STALE`; `not_required` with lb, storage or kms running names them; a non-core kind fails `target_identity`; the all-pass predicate refuses an extra, missing, duplicated or reordered check; a detail never exceeds 1024 bytes. **Falsification:** dropping step 9 from `cpu_bsp_abi`, ignoring kms in `drain`, ignoring the epoch, or treating not run as pass fails it | unit |
+| CT-MGT-74 | Core-upgrade reconciliation after a restart (§3.15, SEAM-19 §3.18.2 and INV-DEP-63; this test is also SEAM-19's CT-DEP-77). **Oracle:** SEAM-19's `reconcile-table`, applied by the test's own first-match matcher to all 576 input combinations, equals `upgrade::reconcile`. Every resolved path replays through `next`. **DENY:** one or more per row, including an expired gate never completing and an active updater never resolving. **PRESERVE:** the ready path to `committing`, then to `completed`. **Falsification:** reordering R2 after R3, or completing on an expired gate, fails it | unit |
 
 ## 11 Related seams
 
@@ -3737,3 +3752,10 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   - **Added:** CT-MGT-73. No INV or OD is added, renumbered or retired. SEAM-19 §3.15 is cited, unchanged.
   - **Code:** `nv-stx-mgmt-api::upgrade` gains `StepOutcome`, `PlanFacts`, `PLAN_CHECK_STEPS`, `plan_checks()` and
     `plan_passes()`. `SEAM_VERSION` moves to 0.12.
+- 0.13, 3 November 2026 (lane nv-stx4, WP-D1-03 task 4; with SEAM-19 0.25 in the same PR; renumbered at merge in
+  merge order):
+  - **Why:** §3.15 said "reconciled by stable ID and loaded digest", and nothing defined the rule.
+  - **§3.15:** a "Reconciliation after a restart" paragraph names `upgrade::reconcile` and SEAM-19 §3.18.2's table.
+  - **Added:** CT-MGT-74. No INV or OD is added, renumbered or retired.
+  - **Code:** `nv-stx-mgmt-api::upgrade` gains `Loaded`, `Gate`, `ReconcileInputs`, `Reconciliation`, `reconcile()`
+    and the three DEP code constants. `SEAM_VERSION` moves to 0.13.

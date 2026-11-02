@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.24 (draft for M0 freeze) |
+| Version | 0.25 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -1776,6 +1776,62 @@ appends a code and needs `payload_version` 2.
 before a failure is a fact of the run, so the record must be able to say both. In `activation_uncertain` a present
 digest is evidence and never a resolved outcome: the state stays uncertain until the operation reconciles it.
 
+#### 3.18.2 Reconciliation by the loaded digest
+
+[PROPOSED] (0.25; nv-stx owner ruling of 3 November 2026 on the R1-R7 table, with R1 and R4/R5 amended.)
+
+**When it runs.** At agent start, after journal replay, the agent reconciles a `0x8041` record that is not settled.
+`nv_stx_mgmt_api::upgrade::reconcile` is the pure rule. The agent supplies its inputs and applies the result: it
+replays `events` through SEAM-17 §3.15's transition table, writes the new state, `dep_code` and loaded digest into
+the record, and bumps `core_generation` on `completed`.
+
+**Inputs:**
+- the record's `state`, `to_digest` and `from_digest`;
+- **L**, the running core's artifact digest. The agent maps its executable's SHA-256 through the installed release
+  record, and L is `unknown` when that mapping fails. L is classified in this order: `to` if it equals `to_digest`,
+  else `from` if it equals `from_digest`, else `other`;
+- `updater_active`: whether `nv-stx-updater.service` is still running;
+- `reached_installed`: whether the updater's step journal reached "installed";
+- `gate`: whether the core became management-ready within `health_gate_s`, measured from the first entry into
+  `committing`. It is `ready`, `expired` or `pending`, and only `committing` reads it.
+
+**The rule.** The first matching row wins.
+- **Conditions:** `*` matches anything; a comma list matches any of its values.
+- **`events`:** the §3.15 events in order. `defer` means no decision yet: the agent reconciles again when an input
+  changes. `noop` means the record is settled and stays as it is.
+- **`record`:** the loaded digest written to key 11. `to`, `from` or `L` (L's own value); `-` means none.
+
+<!-- reconcile-table:begin -->
+| Row | States | Updater active | Reached installed | L | Gate | Events | State | DEP code | Record |
+|---|---|---|---|---|---|---|---|---|---|
+| R7 | completed, cancelled, failed_before_boundary, reverted_uncommitted, activation_uncertain, failed_after_boundary | * | * | * | * | noop | - | - | - |
+| R1 | planned, started, draining | * | * | * | * | RecheckOrDrainFailed | failed_before_boundary | DEP_UPGRADE_INTERRUPTED | - |
+| R2 | installing, restarting | yes | * | * | * | defer | - | - | - |
+| R3 | installing | no | * | to | * | UpdaterRestart, NewCoreStarted | committing | - | to |
+| R3 | restarting | no | * | to | * | NewCoreStarted | committing | - | to |
+| R4 | installing | no | no | from, other | * | UpdaterRestart, NewCoreFailed | failed_after_boundary | DEP_INSTALL_INCOMPLETE | L |
+| R4 | installing | no | yes | from, other | * | UpdaterRestart, NewCoreFailed | failed_after_boundary | DEP_LOADED_DIGEST_MISMATCH | L |
+| R4 | restarting | no | no | from, other | * | NewCoreFailed | failed_after_boundary | DEP_INSTALL_INCOMPLETE | L |
+| R4 | restarting | no | yes | from, other | * | NewCoreFailed | failed_after_boundary | DEP_LOADED_DIGEST_MISMATCH | L |
+| R5 | installing | no | * | unknown | * | UpdaterRestart, OutcomeUncertain | activation_uncertain | - | - |
+| R5 | restarting | no | * | unknown | * | OutcomeUncertain | activation_uncertain | - | - |
+| R6 | committing | * | * | to | ready | Committed | completed | - | to |
+| R6 | committing | * | * | to | expired | OutcomeUncertain | activation_uncertain | - | to |
+| R6 | committing | * | * | to | pending | defer | - | - | - |
+| R6 | committing | * | * | from, other | * | NewCoreFailed | failed_after_boundary | DEP_LOADED_DIGEST_MISMATCH | L |
+| R6 | committing | * | * | unknown | * | OutcomeUncertain | activation_uncertain | - | - |
+<!-- reconcile-table:end -->
+
+**Why these rows** (the ruling):
+- **R1.** A restart before the boundary lost the agent's in-memory drain and admission state, and nothing was
+  installed. So the operation fails at once and is never resumed silently; the operator re-plans.
+- **R4 and R5.** The state follows the measured loaded digest. The updater journal only chooses the DEP code; it never
+  makes the running core uncertain.
+- **`activation_uncertain`** is kept for what cannot be determined: L `unknown`, or a `committing` gate that expired.
+  In R6 with an expired gate, L == `to` is recorded as evidence, never as a completion.
+- **No automatic revert.** No row reverts (OD-DEP-03). `activation_uncertain` and `failed_after_boundary` leave only
+  through an explicit operator request (`OperatorRevert`).
+
 ### 3.19 Role, provider and third-party upgrades
 
 [ARCH] Appliance updates drain one node at a time, check spare capacity/quorum, install a signed release,
@@ -2483,6 +2539,7 @@ The `host` profile:
 | INV-DEP-60 | On EC2, no data pool or TiKV/PD state is placed on EBS or on a device not positively classified as instance store, and no generic-host result claims power-loss durability (§3.28.4) | [ARCH] (MVP §24 L1778); classification [PROPOSED] |
 | INV-DEP-61 | Generic-host results are recorded only as generic-host evidence. They never satisfy or close a card, multi-card or BlueField row: re-targeting adds a generic-host row and keeps the card row (§3.28.5) | [ARCH] (MVP §24 L1777, L1779) |
 | INV-DEP-62 | The `0x8041` payload is read and written only by `nv_stx_config::upgrade_record` (§3.18.1). It decodes only an `nvstx-dcbor-v1` map of `payload_version` 1 that meets every §3.18.1 rule. An unknown key, a broken rule or an unknown `payload_version` is a typed refusal, never a panic, a default or a skipped field. `encode` refuses every record that `decode` would refuse | [PROPOSED] (0.23; nv-stx rulings D2, D4) |
+| INV-DEP-63 | An interrupted core upgrade is reconciled only by §3.18.2's table (`nv_stx_mgmt_api::upgrade::reconcile`). It reaches `completed` only when L equals `to_digest` and the core became ready within `health_gate_s`. It resolves nothing while the updater runs. It never reverts and never resumes a pre-boundary operation. Every result is a legal §3.15 transition path, and its DEP code and loaded digest meet §3.18.1's presence rules | [PROPOSED] (0.25; nv-stx ruling of 3 November 2026) |
 
 ## 5 Versioning and compatibility
 
@@ -2541,6 +2598,9 @@ SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persiste
 | `TEL_AUDIT_RESERVE_FULL` (SEAM-18 code, listed for completeness) | Journal audit share at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` tier | `after_change` (SEAM-20) | Audited mutations rejected before any side effect; reads and recovery stay available (§3.20) [ARCH] (MVP §16 L1195; MVP §3 L206) |
 | `DEP_UNSAFE_BOUNDARY_PASSED` | Cancel after the core upgrade's unsafe boundary | not retryable | Continue to completion or explicit failure [ARCH] (ADMIN §1.1 L38) |
 | `DEP_ACTIVATION_UNCERTAIN` | Restart/timeout leaves activation state unknown | retry only after reconciliation | Reconcile by operation ID and loaded digest; never repeat blindly [ARCH] (PDE §5 L115) |
+| `DEP_UPGRADE_INTERRUPTED` | (0.25) The agent restarted while a core upgrade was `planned`, `started` or `draining` (§3.18.2 R1): nothing was installed | not retryable; the operator re-plans | The operation goes `failed_before_boundary`, never resumed silently [PROPOSED] (nv-stx ruling, 3 Nov 2026) |
+| `DEP_LOADED_DIGEST_MISMATCH` | (0.25) After the boundary, the running core's loaded digest is known and is not `to_digest` (§3.18.2 R4, R6) | not retryable; operator remediation | `failed_after_boundary` with the loaded digest recorded; never an automatic revert (OD-DEP-03) [PROPOSED] (nv-stx ruling, 3 Nov 2026) |
+| `DEP_INSTALL_INCOMPLETE` | (0.25) As `DEP_LOADED_DIGEST_MISMATCH`, but the updater's step journal never reached "installed" (§3.18.2 R4) | not retryable; operator remediation | `failed_after_boundary` with the loaded digest recorded; never an automatic revert (OD-DEP-03) [PROPOSED] (nv-stx ruling, 3 Nov 2026) |
 | `DEP_SERVICE_START_FAILED`, `DEP_START_LIMIT` | Role exits during start or hits the start limit | operator/desired-state retry | Role `Failed` with reason; other roles untouched |
 | `DEP_NOT_READY` | A role's data readiness is false (§3.11 `DataReady` not `Ready`; includes a healthy empty host asked for data function) | `not_ready` / `reselect` (SEAM-20) | Not routed to; management readiness unaffected [ARCH] (MVP §12 L858; ADMIN §1.1 L42) |
 | `DEP_DRAINING` | A role is draining (§3.13; `ProcessState::Draining`) | `not_ready` / `reselect` (SEAM-20) | Not selected for new work; admitted work completes within the drain bound [ARCH] (MVP §12 L860) |
@@ -2725,6 +2785,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-74 | EC2 device classification fails closed (INV-DEP-60, §3.28.4). **PRESERVE:** a device whose model string is the qualified instance-store string is eligible and labelled `ephemeral`. **DENY:** an EBS model string, an unknown model string and an unreadable model are not eligible for a pool or TiKV/PD state; a generic-host run record missing `host_class`, `virtualization` or `crash-consistency-only` is refused by `evidence validate` (SEAM-01 CT-WS-50). **Falsification:** treating unknown as eligible makes the unknown-model DENY case pass | unit + generic-host (D35 item 2) |
 | CT-DEP-75 | The §3.23 core-counter statistic (OD-DEP-33 (a)), in the footprint scorer. **PRESERVE:** a fixture of slice measurements whose one-sided 95 % upper bound (`m + t(0.95; n − 1)·s/√n`) is ≤ the budget scores `met`. **DENY:** a mean above the budget scores `not met`; a mean within the budget with an upper bound above it scores `not demonstrated`, never `met`; a margin above 50 % of the budget scores `inconclusive`, never `met`; a fixture where only the two-sided quantile (2.262 at n = 10) would push the bound over the budget scores `met`, so the scorer is proven to use the one-sided 1.833; a relative ±1 % criterion applied to a core counter is refused by the scorer; a window above the pre-registered background threshold scores `NO DATA`, never dropped. **Falsification:** scoring the half-width rule against 100 % instead of 50 % turns the inconclusive fixture into `met` | unit (scorer) + real-card / generic-host |
 | CT-DEP-76 | The `0x8041` payload codec (§3.18.1, INV-DEP-62), against the golden vectors of the independent reference `core_upgrade_ref.py` (`--check` keeps the file equal to it). **PRESERVE:** every `accept` vector decodes to its state and re-encodes byte for byte: each of the 12 states; a required drain and the largest `deadline_s`; a failed check with a `detail` of exactly 1024 bytes; `expected_core_generation` 0; `loaded_digest_after_restart` present in `committing` and `completed`, and both present and absent in each of `failed_after_boundary`, `activation_uncertain` and `reverted_uncommitted`. **DENY:** every `refuse` vector is refused with its class. `UnknownKey`: keys 12 and 0. `Rule`: `dep_code` on `planned` and on `activation_uncertain`, missing on either failed state, lowercase or without `DEP_`; a loaded digest in `planned` or `restarting`, missing in `completed` or `committing`, or 31 bytes long; state 0, 13 or text; 5 or 7 checks, checks out of order, `result` 0 or 3, a `detail` of 1025 bytes or empty, a 4-element check; each malformed drain; a 15-byte or all-zero `upgrade_id` and a 33-byte digest; configuration generation or epoch 0; a missing required key; a non-map. `Malformed`: keys out of order, a non-shortest head, an indefinite-length map, a trailing byte, a duplicate key. `refuse-version`: `payload_version` 0 and 2 are `UnknownPayloadVersion`. `encode` refuses each record whose rule `decode` refuses, and refuses a record whose payload would pass `MAX_CAP` (65 536 bytes; a 60 000-byte `dep_code` still round-trips). **Oracles:** the state table between the `core-upgrade-state-codes` markers of this document equals the codec's code, name and boundary, and the check name codes equal the order of SEAM-17's `plan-check-partition` table. **Falsification:** skipping the `dep_code` rule, skipping the loaded-digest presence rule, accepting an unknown key, or giving one state a wrong code each turns a test red | unit + golden |
+| CT-DEP-77 | Reconciliation by the loaded digest (§3.18.2, INV-DEP-63), run as SEAM-17's CT-MGT-74 (`crates/nv-stx-mgmt-api/tests/ct_mgt_74_upgrade_reconcile.rs`). **Oracle:** the table between this document's `reconcile-table` markers, applied by the test's own first-match matcher to every combination of the 12 states, L (`to`, `from`, `other`, `unknown`), updater active, reached installed and gate (576 cases), equals `reconcile`. **Consistency:** every resolved result's events replay through §3.15's `next` and end in its state; the DEP code is present exactly in the two failed states; the loaded digest meets §3.18.1 rule (f). **DENY:** at least one per row; for example, L == `to` with the gate expired never reaches `completed`, and an active updater never resolves. **PRESERVE:** R3 reaches `committing`, and R6 with a ready gate reaches `completed`, both with the loaded digest `to`. **Falsification:** R2 placed after R3, R6's expired gate completing, R1 as a no-op, or one DEP code regardless of the updater journal each turns the test red | unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -3581,3 +3642,23 @@ When this seam changes, the following change together in one commit or pull requ
     `generated/dep.rs`, `nvx.py` and the regenerated artifact goldens' `seam_version`); the README §9 and schedule
     OD-DEP-34 rows; the guarding skill.
   - No INV or CT added, renumbered or retired; no error code touched. Every golden keeps its verdict.
+- 0.25, 3 November 2026 (lane nv-stx4, WP-D1-03 task 4; XO GO; nv-stx owner ruling of 3 November 2026 on the R1-R7
+  table, with R1 and R4/R5 amended; numbered after #437's 0.24, renumbered at merge in merge order):
+  - **Why:** §3.18 and SEAM-17 §3.15 said that an interrupted core upgrade "reconciles by the digests actually
+    loaded", but gave no rule.
+  - **§3.18.2 (new):** reconciliation by the loaded digest, a first-match table between `reconcile-table` markers.
+    - R1: a restart before the boundary fails the operation at once.
+    - R2: an active updater defers.
+    - R3: L == `to` goes to `committing`.
+    - R4: L known and not `to` fails after the boundary, with the DEP code taken from the updater journal.
+    - R5: L unknown is `activation_uncertain`.
+    - R6: in `committing`, the gate decides `completed`, `activation_uncertain` or defer.
+    - R7: settled states are left alone.
+    - It never reverts.
+  - **Added:** INV-DEP-63; CT-DEP-77 (run as SEAM-17's CT-MGT-74); and the §6 rows `DEP_UPGRADE_INTERRUPTED`,
+    `DEP_LOADED_DIGEST_MISMATCH` and `DEP_INSTALL_INCOMPLETE`. These are free-text rows, like
+    `DEP_ACTIVATION_UNCERTAIN`; `dep.v1.toml` registers only the codes SEAM-20 §3.6 classifies.
+  - **Code:** `nv_stx_mgmt_api::upgrade::reconcile` (SEAM-17 0.13, same PR), next to the §3.15 transition function
+    it drives.
+  - **Moving together:** the 0.25 stamps and the guarding skill.
+  - No artifact golden changes its verdict. No registered error code changes.
