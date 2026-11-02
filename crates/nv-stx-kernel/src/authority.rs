@@ -491,4 +491,59 @@ mod tests {
             DomainError::ScopeMismatch
         );
     }
+
+    /// SEAM-03 §3.7a, kernel side (nv-stx-metadata cannot mint a context): `MetadataScope::from_verified` takes
+    /// every field from the kernel-minted context, one to one. PRESERVE: tenant and namespace from `ctx.scope()`,
+    /// principal, policy generation, the fencing's namespace epoch and the deadline; a `Kernel`, namespace-domain
+    /// scope. Two namespaces' contexts give two scopes that differ in exactly the namespace.
+    #[test]
+    fn md_scope_from_verified_maps_the_context_field_for_field() {
+        use nv_stx_metadata::authority::{AuthorityKind, MetadataScope, ScopePurpose};
+        use nv_stx_metadata::key::DomainClass;
+        let a = authority(2, 7);
+        let ctx = mint_request_context(&a, &local(), parts(2)).unwrap();
+        let s = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+        assert_eq!(s.tenant_id(), Some(ctx.scope().tenant));
+        assert_eq!(s.namespace_id(), Some(ctx.scope().namespace));
+        assert_eq!(s.principal(), ctx.principal());
+        assert_eq!(s.policy_generation(), ctx.policy_generation());
+        assert_eq!(s.namespace_epoch(), ctx.fencing().namespace_epoch);
+        assert_eq!(s.namespace_epoch(), NamespaceEpoch::new(7).unwrap());
+        assert_eq!(s.deadline(), ctx.deadline());
+        assert_eq!(s.authority(), AuthorityKind::Kernel);
+        assert_eq!(s.domain(), DomainClass::Namespace);
+        assert_eq!(s.purpose(), ScopePurpose::ObjectIo);
+        // another namespace's context: same tenant, another namespace, never the first one's
+        let other = mint_request_context(&authority(3, 7), &local(), parts(3)).unwrap();
+        let t = MetadataScope::from_verified(&other, ScopePurpose::ObjectIo).unwrap();
+        assert_eq!(t.tenant_id(), s.tenant_id());
+        assert_ne!(t.namespace_id(), s.namespace_id());
+        assert_eq!(t.namespace_id(), Some(ns(3).namespace));
+    }
+
+    /// DENY (SEAM-03 §3.7a): every purpose other than `ObjectIo` is refused with `MD_SCOPE_VIOLATION`, from the
+    /// same kernel-minted context that `ObjectIo` accepts.
+    #[test]
+    fn md_scope_from_verified_refuses_every_other_purpose() {
+        use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+        let ctx = mint_request_context(&authority(2, 1), &local(), parts(2)).unwrap();
+        assert!(MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).is_ok());
+        for purpose in [
+            ScopePurpose::LbAdapter,
+            ScopePurpose::Catalog,
+            ScopePurpose::Management,
+            ScopePurpose::BackupRead,
+            ScopePurpose::Export,
+            ScopePurpose::Restore,
+            ScopePurpose::GcPlanning,
+            ScopePurpose::MeteringReconcile,
+        ] {
+            let e = MetadataScope::from_verified(&ctx, purpose).unwrap_err();
+            assert_eq!(
+                e.code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                "{purpose:?}"
+            );
+        }
+    }
 }

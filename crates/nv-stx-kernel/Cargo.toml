@@ -21,13 +21,16 @@ nv-stx-transport = { workspace = true, optional = true }
 [dev-dependencies]
 # the test-only counting allocator (SEAM-01 0.18, CT-WS-56): the broker's zero-allocation test (MVP §18 L1229)
 nv-stx-alloc-count = { workspace = true }
+# SEAM-03 §3.7a: the kernel-side test that `MetadataScope::from_verified` maps a kernel-minted `RequestContext` field
+# for field (only the kernel can mint one, so nv-stx-metadata cannot test this mapping itself; CT-MD-58, INV-WS-40)
+nv-stx-metadata = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
 layer          = "kernel"
 role           = "library"
 unsafe-policy  = "forbid"

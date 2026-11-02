@@ -19,6 +19,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -26,14 +27,17 @@ use tokio::task::JoinHandle;
 
 use super::batch::Batch;
 use super::durable::{BatchLimits, spawn_batch_stage};
-// SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
+use super::export::StageSource;
 use super::stage::{channel, spawn_routing_stage, spawn_stage};
-use nv_stx_telemetry::stage::StageMeter;
+// SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
+use nv_stx_telemetry::stage::{Stage, StageMeter};
 
-/// One object's outcome: its key, its logical bytes and the publication's result (or the failure that stopped it).
+/// One object's outcome: its key, its acknowledged bytes and the publication's result (or the failure that stopped it).
 #[derive(Debug, Eq, PartialEq)]
 pub struct Ack<K, A, E> {
     pub key: K,
+    /// Acknowledged durable logical bytes: the object's logical size when `result` is `Ok`, and 0 for every failure
+    /// (staging, flush or publication), so a sum of `bytes` over acks counts only what was made durable and published.
     pub bytes: u64,
     pub result: Result<A, E>,
 }
@@ -49,12 +53,41 @@ pub struct WriteConfig {
 }
 
 /// The three stage meters, named by SEAM-18 §3.12.1's closed write set: a bench line reports them as
-/// `Stage::{Stage, Durability, Publish}` with `Dir::Write` (`nv_stx_telemetry::stage::StageLine`).
+/// `Stage::{Stage, Durability, Publish}` with `Dir::Write` (`nv_stx_telemetry::stage::StageLine`). The set's `ack`
+/// stage is metered where acknowledgements are consumed (the S3 response path, WP-D0-13 S2b-2); until then the publish
+/// meter's `blocked_out_ns` is the caller's backpressure, because publish blocks on the ack channel.
 #[derive(Clone, Debug)]
 pub struct WriteMeters {
     pub stage: Arc<StageMeter>,
     pub durability: Arc<StageMeter>,
     pub publish: Arc<StageMeter>,
+}
+
+impl WriteMeters {
+    /// The three meters as exporter sources (`pipeline::export`): `Stage::Stage` with `cfg.stage_workers`,
+    /// `Stage::Durability` with its one group-commit task, `Stage::Publish` with `cfg.publish_workers`.
+    pub fn sources(&self, cfg: &WriteConfig) -> [StageSource; 3] {
+        let workers = |n: usize| {
+            NonZeroU32::new(u32::try_from(n.max(1)).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+        };
+        [
+            StageSource {
+                stage: Stage::Stage,
+                concurrency: workers(cfg.stage_workers),
+                meter: Arc::clone(&self.stage),
+            },
+            StageSource {
+                stage: Stage::Durability,
+                concurrency: NonZeroU32::MIN,
+                meter: Arc::clone(&self.durability),
+            },
+            StageSource {
+                stage: Stage::Publish,
+                concurrency: workers(cfg.publish_workers),
+                meter: Arc::clone(&self.publish),
+            },
+        ]
+    }
 }
 
 /// A running write path: send objects on `input`, read outcomes from `acks`.
@@ -103,7 +136,9 @@ fn acked_bytes<K, A, E>(a: &Ack<K, A, E>) -> u64 {
 ///   failure.
 /// - `flush` makes a batch of staged records durable with one flush and returns the batch with the outcome.
 /// - `publish` publishes one durable object and returns its acknowledgement value.
-/// - `bytes_of` and `key_of` read a staged record's logical bytes and key.
+/// - `bytes_of` and `key_of` read a staged record's logical bytes and key. Logical bytes are the object's payload
+///   as the client sent it, never the encoded record's size (framing, block CRCs, padding), so every stage meter and
+///   `Ack.bytes` count what D36 T1 counts.
 #[allow(clippy::too_many_arguments)]
 pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     cfg: WriteConfig,
@@ -190,6 +225,8 @@ where
                     Ok(fut) => fut.await,
                     Err(e) => Err(e),
                 };
+                // `bytes` counts acknowledged durable logical bytes: a failed flush or publication acknowledges none
+                let bytes = if result.is_ok() { bytes } else { 0 };
                 Ok::<_, Infallible>(Ack { key, bytes, result })
             }
         },
@@ -356,9 +393,11 @@ mod tests {
             let in_failed = (4..8).contains(&a.key);
             if in_failed {
                 assert_eq!(a.result, Err("EIO"), "object {}", a.key);
+                assert_eq!(a.bytes, 0, "a failed flush acknowledges no bytes");
                 assert!(pos(&log, Ev::Published(a.key)).is_none());
             } else {
                 assert_eq!(a.result, Ok(a.key * 100), "object {}", a.key);
+                assert_eq!(a.bytes, 10);
             }
         }
         assert_eq!(publishes, 8);
@@ -372,8 +411,13 @@ mod tests {
         for a in &acks {
             if a.key == 5 {
                 assert_eq!(a.result, Err("COMMIT"));
+                assert_eq!(a.bytes, 0, "a failed publication acknowledges no bytes");
             } else {
                 assert_eq!(a.result, Ok(a.key * 100));
+                assert_eq!(
+                    a.bytes, 10,
+                    "a published object acknowledges its logical bytes"
+                );
             }
         }
     }
