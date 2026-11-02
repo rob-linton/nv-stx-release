@@ -1,0 +1,22 @@
+{
+  "schema": "nv-stx.workspace.build-record.v1",
+  "artifact": "nv-stx-agent",
+  "package": "nv-stx-agent",
+  "version": "0.1.0",
+  "artifact_class": "card",
+  "profile": "release",
+  "target": "aarch64-unknown-linux-gnu",
+  "cpu_baseline": "aes,crc,lse,neon,pmuv3,sha2",
+  "features": [],
+  "source": { "revision": "0000000000000000000000000000000000000000", "dirty": false, "tree_sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+  "lockfile_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "dependency_closure_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "toolchain": { "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)", "cargo": "cargo 1.98.1", "host": "aarch64-unknown-linux-gnu", "linker": "aarch64-linux-gnu-gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0" },
+  "builder": { "image": "fixture; Ubuntu 22.04.5 LTS; dpkg-sha256:fixture", "network": "offline", "kind": "native-aarch64" },
+  "native_sdk": null,
+  "binary": { "sha256": "4444444444444444444444444444444444444444444444444444444444444444", "size_bytes": 1024, "build_id": "abcdef0123456789abcdef0123456789abcdef01", "elf_machine": "AArch64", "glibc_max": "GLIBC_2.34", "needed": ["libc.so.6", "libgcc_s.so.1"] },
+  "debug": { "path": ".build-id/ab/cdef0123456789abcdef0123456789abcdef01.debug", "sha256": "5555555555555555555555555555555555555555555555555555555555555555" },
+  "sbom": { "sha256": "6666666666666666666666666666666666666666666666666666666666666666" },
+  "unsafe_inventory": { "sha256": "7777777777777777777777777777777777777777777777777777777777777777" },
+  "checks": { "check-layers": "pass", "check-seams": "pass", "check-unsafe": "pass", "cargo-deny": "pass", "release-feature-audit": "pass", "elf": "pass", "unsafe-inventory": "pass" }
+}
