@@ -248,11 +248,11 @@ impl<C: BufferClass> TypedBuf<C, Unverified> {
     /// [`crate::mint::MintError::WrittenBelowLen`] or [`crate::mint::MintError::LenExceedsCapacity`].
     #[cfg(any(test, feature = "mint"))]
     pub fn set_written(&mut self, n: u64) -> Result<(), crate::mint::MintError> {
-        // SEAM-09 INV-TR-01: the length only grows, so bytes already handed to this owner's readers never shrink away.
+        // Rule (g) of §3.4 (0.9): the length only grows, so bytes already handed to this owner's readers never shrink.
         if n < self.len {
             return Err(crate::mint::MintError::WrittenBelowLen { len: self.len, n });
         }
-        // SEAM-09 INV-TR-05: never more than the slot holds, bounded by the capacity recorded at mint (rule (d)).
+        // SEAM-09 INV-TR-01: never more bytes than the slot holds, bounded by the capacity recorded at mint (rule (d)).
         if n > self.capacity {
             return Err(crate::mint::MintError::LenExceedsCapacity {
                 len: n,
