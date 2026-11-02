@@ -1416,6 +1416,10 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
   mapping above).
 - `EncodedStore { write_records, read_record }`. In CP-014, `write_records` checks the scope before any I/O, then:
   - a WRITE op is required, with `writer_epoch` present;
+  - the allocation's `ALLOC.desc` (§3.6) must be `Active` and name this pool and the scope's tenant, namespace,
+    allocation and allocation generation, and a new segment's generation must not exceed its
+    `segment_generation_reserved_to`. Record headers are built from the scope, so `ALLOC.desc` is the on-disk owner
+    a write is checked against (INV-PF-09);
   - every record's tenant, namespace, allocation and generation come from the scope;
   - a segment's owner comes from the scope, never from a record;
   - records go to one lane per (allocation, security domain, lane class, PROFILE_CONTEXT), with one `fdatasync` per
