@@ -9,7 +9,8 @@ publish.workspace = true
 [dependencies]
 # SEAM-07 §3.6.3: skew is checked against SEAM-06 `QualifiedNow` (trusted time), never the realtime clock
 nv-stx-locks = { workspace = true }
-# SEAM-07 §3.6.2: SHA-256 of the canonical request, HMAC-SHA256 and constant-time compare (SEAM-01 §3.14 lists CP-021)
+# SEAM-07 §3.6.2: SHA-256 of the canonical request, HMAC-SHA256 and constant-time compare (SEAM-01 §3.14 lists CP-021);
+# WP-D0-16 P1a: SHA-256 for the fused ingest hasher too
 aws-lc-rs    = { workspace = true }
 
 [dev-dependencies]

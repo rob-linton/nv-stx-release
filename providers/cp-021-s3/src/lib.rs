@@ -1,8 +1,16 @@
 //! `nv-stx-cp-021-s3`: CP-021 provider (static); implements SEAM-07.
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate; so far `sigv4` (WP-D0-16 sub-slice S1a: the SigV4 header
-//! verifier and the streaming chunk chain, SEAM-07 §3.6).
+//!
+//! WP-D0-16 P1a (`PLANS/implementation/notes/WP-D0-16-P1a-cp021-http.md`): the sans-I/O request side that runs on
+//! every S3 request before any dispatch.
+//! - `http`: the strict HTTP/1.1 head parser and body framing, the single percent-decoding, and the aws-chunked
+//!   decoder.
+//! - `ingest`: the fused SHA-256 absorber the body path feeds.
+//! - `op`: the DEV-0 operation classification.
+//!
+//! - `sigv4` (WP-D0-16 sub-slice S1a, lane nv-stx7): the SigV4 header verifier and the streaming chunk chain
+//!   (SEAM-07 §3.6). It consumes the hashes `ingest` computes and never hashes body bytes itself.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -11,4 +19,7 @@
     clippy::arithmetic_side_effects
 )]
 
+pub mod http;
+pub mod ingest;
+pub mod op;
 pub mod sigv4;
