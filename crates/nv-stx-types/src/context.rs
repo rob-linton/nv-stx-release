@@ -135,3 +135,341 @@ impl Cbe for BucketContext {
         })
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The trusted RequestContext (SEAM-02 §3.13, 0.16). In-memory only in this slice: `ContextClaim` and the DM-CBE context
+// encoding arrive with the cross-process path (SEAM-08/16).
+// ---------------------------------------------------------------------------------------------------------------
+
+use crate::generation::{
+    AdmissionGeneration, EndpointGeneration, NamespaceEpoch, PlacementGeneration, PolicyGeneration,
+    WriterFenceRef,
+};
+use crate::handle::ByteRange;
+use crate::id::{AdmissionId, EndpointId, RequestId};
+use crate::name::ObjectKey;
+use crate::principal::PrincipalContext;
+use crate::profile::NamespaceProfileRef;
+use crate::scope::NamespaceScope;
+use crate::topology::ServiceInstanceRef;
+use crate::version::{ObjectVersionIdentity, PublicVersionSelector, ResolvedVersion};
+
+/// The storage format version the request runs under; values are owned by SEAM-04 (PF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StorageFormatVersion(pub u16);
+
+/// The operation code; the registry is owned by SEAM-07 (data) and SEAM-17 (management).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OperationCode(pub u16);
+
+/// The access class of the operation (SEAM-02 §3.13). SEAM-02 defines no order between classes, so narrowing keeps the
+/// class unchanged: a different class is widening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccessClass {
+    /// Read object data or metadata.
+    Read,
+    /// Write or publish.
+    Write,
+    /// Delete.
+    Delete,
+    /// List.
+    List,
+    /// Administration.
+    Admin,
+    /// Lock control.
+    LockControl,
+}
+
+/// The namespace endpoint a request arrived on (SEAM-12 §3.8). The only type named `EndpointBinding`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EndpointBinding {
+    /// The endpoint.
+    pub endpoint: EndpointId,
+    /// Its generation.
+    pub generation: EndpointGeneration,
+}
+
+/// The object a request targets: as named by the request, or after the kernel's resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectTarget {
+    /// The exact key and the version selector from the request.
+    Unresolved {
+        /// The exact key.
+        key: ObjectKey,
+        /// The version selector.
+        selector: PublicVersionSelector,
+    },
+    /// One resolved version, which the whole response binds to.
+    Resolved(ResolvedVersion),
+}
+
+/// The fencing references pinned for the request (SEAM-02 §3.13; meaning SEAM-06, SEAM-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FencingRef {
+    /// The namespace epoch at admission.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The writer fence, when the operation holds a writer lock.
+    pub writer: Option<WriterFenceRef>,
+    /// The placement generation, when one is pinned.
+    pub placement: Option<PlacementGeneration>,
+}
+
+/// The admission the issuing service runs under (SEAM-02 §3.13; SEAM-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AdmissionRef {
+    /// The admission decision.
+    pub admission: AdmissionId,
+    /// Its generation.
+    pub generation: AdmissionGeneration,
+    /// The admitted service instance.
+    pub service: ServiceInstanceRef,
+}
+
+/// The reserved authenticated extension context (SEAM-02 §3.13; [ARCH] CONF §1.3 L74). Present from the first
+/// implementation and empty in this slice: entries, their key rule and the 4,096-byte bound arrive with the context
+/// encoding, so nothing can be carried that is not also covered by its MAC/AAD.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExtensionContext {
+    _reserved: (),
+}
+
+impl ExtensionContext {
+    /// The empty context.
+    pub const fn empty() -> Self {
+        Self { _reserved: () }
+    }
+
+    /// Whether it carries no entry (always, in this slice).
+    pub const fn is_empty(&self) -> bool {
+        true
+    }
+}
+
+/// The trusted request context (SEAM-02 §3.13): immutable for the request's lifetime, derived only from authenticated
+/// namespace authority (INV-DM-09), and only ever narrowed. Fields are private; the constructor is behind the
+/// `mint-context` feature, which only nv-stx-kernel enables (INV-DM-32). Passed as `Arc<RequestContext>`.
+///
+/// It never contains SigV4 secrets, KMS credentials, connections, unrestricted URLs, key material, plaintext, ACL
+/// grants or raw RDMA descriptors (SEAM-02 §3.13).
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    request_id: RequestId,
+    issuer: ServiceInstanceRef,
+    scope: NamespaceScope,
+    endpoint: Option<EndpointBinding>,
+    profile: NamespaceProfileRef,
+    policy_generation: PolicyGeneration,
+    storage_format: StorageFormatVersion,
+    principal: PrincipalContext,
+    operation: OperationCode,
+    access: AccessClass,
+    bucket: Option<BucketContext>,
+    object: Option<ObjectTarget>,
+    authorized_range: Option<ByteRange>,
+    fencing: FencingRef,
+    admission: AdmissionRef,
+    deadline: nv_stx_errors::Deadline,
+    extensions: ExtensionContext,
+}
+
+/// Every field of a [`RequestContext`], for the kernel's constructor. Building one is harmless: only
+/// [`RequestContext::mint`] (kernel-only) turns it into a context.
+#[derive(Clone, Debug)]
+pub struct RequestContextParts {
+    /// The request.
+    pub request_id: RequestId,
+    /// Who minted it (node and role).
+    pub issuer: ServiceInstanceRef,
+    /// Tenant and namespace.
+    pub scope: NamespaceScope,
+    /// The endpoint it arrived on (S3: required; management: the target namespace's resolution).
+    pub endpoint: Option<EndpointBinding>,
+    /// The namespace profile.
+    pub profile: NamespaceProfileRef,
+    /// The policy generation.
+    pub policy_generation: PolicyGeneration,
+    /// The storage format version.
+    pub storage_format: StorageFormatVersion,
+    /// The authenticated principal.
+    pub principal: PrincipalContext,
+    /// The operation.
+    pub operation: OperationCode,
+    /// The access class.
+    pub access: AccessClass,
+    /// The bucket, for bucket-scoped operations.
+    pub bucket: Option<BucketContext>,
+    /// The object, for object-scoped operations.
+    pub object: Option<ObjectTarget>,
+    /// The authorized range, when ranged.
+    pub authorized_range: Option<ByteRange>,
+    /// Fencing references.
+    pub fencing: FencingRef,
+    /// The issuing service's admission.
+    pub admission: AdmissionRef,
+    /// The request deadline.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl RequestContext {
+    /// The kernel's constructor (INV-DM-32). Validation of the authority it comes from is the kernel's (INV-DM-09); here
+    /// only the parts' own consistency: an object target needs a bucket.
+    ///
+    /// # Errors
+    /// `ScopeMismatch` when an object is named without a bucket.
+    // SEAM-02 INV-DM-32: only the kernel mints a context
+    #[cfg(feature = "mint-context")]
+    pub fn mint(p: RequestContextParts) -> Result<Self, DomainError> {
+        if p.object.is_some() && p.bucket.is_none() {
+            return Err(DomainError::ScopeMismatch);
+        }
+        Ok(Self {
+            request_id: p.request_id,
+            issuer: p.issuer,
+            scope: p.scope,
+            endpoint: p.endpoint,
+            profile: p.profile,
+            policy_generation: p.policy_generation,
+            storage_format: p.storage_format,
+            principal: p.principal,
+            operation: p.operation,
+            access: p.access,
+            bucket: p.bucket,
+            object: p.object,
+            authorized_range: p.authorized_range,
+            fencing: p.fencing,
+            admission: p.admission,
+            deadline: p.deadline,
+            extensions: ExtensionContext::empty(),
+        })
+    }
+
+    /// The request.
+    pub fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+    /// The minting service instance.
+    pub fn issuer(&self) -> ServiceInstanceRef {
+        self.issuer
+    }
+    /// Tenant and namespace.
+    pub fn scope(&self) -> &NamespaceScope {
+        &self.scope
+    }
+    /// The endpoint binding.
+    pub fn endpoint(&self) -> Option<&EndpointBinding> {
+        self.endpoint.as_ref()
+    }
+    /// The namespace profile.
+    pub fn profile(&self) -> &NamespaceProfileRef {
+        &self.profile
+    }
+    /// The policy generation.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The storage format version.
+    pub fn storage_format(&self) -> StorageFormatVersion {
+        self.storage_format
+    }
+    /// The authenticated principal.
+    pub fn principal(&self) -> &PrincipalContext {
+        &self.principal
+    }
+    /// The operation.
+    pub fn operation(&self) -> OperationCode {
+        self.operation
+    }
+    /// The access class.
+    pub fn access(&self) -> AccessClass {
+        self.access
+    }
+    /// The bucket context.
+    pub fn bucket(&self) -> Option<&BucketContext> {
+        self.bucket.as_ref()
+    }
+    /// The object target.
+    pub fn object(&self) -> Option<&ObjectTarget> {
+        self.object.as_ref()
+    }
+    /// Only after resolution: what capabilities, pins and hints bind to.
+    pub fn object_version(&self) -> Option<&ObjectVersionIdentity> {
+        match &self.object {
+            Some(ObjectTarget::Resolved(r)) => Some(r.identity()),
+            _ => None,
+        }
+    }
+    /// The authorized range.
+    pub fn authorized_range(&self) -> Option<&ByteRange> {
+        self.authorized_range.as_ref()
+    }
+    /// Fencing references.
+    pub fn fencing(&self) -> &FencingRef {
+        &self.fencing
+    }
+    /// The issuing service's admission.
+    pub fn admission(&self) -> &AdmissionRef {
+        &self.admission
+    }
+    /// The request deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+    /// The extension context.
+    pub fn extensions(&self) -> &ExtensionContext {
+        &self.extensions
+    }
+
+    /// A narrower copy: a sub-range of the authorized range, and the same access class. Widening is impossible by
+    /// construction (no setter) and refused here.
+    ///
+    /// # Errors
+    /// `ContextWidening` for a range outside the current one, or a different access class (SEAM-02 defines no order of
+    /// classes, so any change could widen).
+    // SEAM-02 INV-DM-09: a context can only be narrowed
+    pub fn narrowed(
+        &self,
+        range: Option<ByteRange>,
+        access: Option<AccessClass>,
+    ) -> Result<Self, DomainError> {
+        let mut n = self.clone();
+        if let Some(r) = range {
+            if self
+                .authorized_range
+                .as_ref()
+                .is_some_and(|cur| !r.is_within(cur))
+            {
+                return Err(DomainError::ContextWidening);
+            }
+            n.authorized_range = Some(r);
+        }
+        if access.is_some_and(|a| a != self.access) {
+            return Err(DomainError::ContextWidening);
+        }
+        Ok(n)
+    }
+
+    /// The context bound to one resolved version: same scope, bucket and key, else refused.
+    ///
+    /// # Errors
+    /// `ScopeMismatch` (concealed, INV-DM-18) when the version belongs to another namespace, bucket or key, or the
+    /// context names no unresolved object; `ContextWidening` when the context is already resolved.
+    // SEAM-02 INV-DM-18: a resolved version is checked against the context's own scope, bucket and exact key
+    #[cfg(feature = "mint-context")]
+    pub fn with_resolved(mut self, r: ResolvedVersion) -> Result<Self, DomainError> {
+        let key = match &self.object {
+            Some(ObjectTarget::Unresolved { key, .. }) => key,
+            Some(ObjectTarget::Resolved(_)) => return Err(DomainError::ContextWidening),
+            None => return Err(DomainError::ScopeMismatch),
+        };
+        let o = r.identity().object();
+        let same_bucket = self
+            .bucket
+            .as_ref()
+            .is_some_and(|b| b.bucket == o.bucket.bucket);
+        if o.bucket.ns != self.scope || !same_bucket || &o.key != key {
+            return Err(DomainError::ScopeMismatch);
+        }
+        self.object = Some(ObjectTarget::Resolved(r));
+        Ok(self)
+    }
+}

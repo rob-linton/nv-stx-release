@@ -65,6 +65,48 @@ impl ByteRange {
     }
 }
 
+/// An object's logical length in bytes (SEAM-02 §3.5): a `u64` newtype with checked arithmetic only, so a length
+/// never wraps (MVP §8 L582).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogicalLength(u64);
+
+impl LogicalLength {
+    /// A length of `n` bytes.
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    /// The length in bytes.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// `self + n`, or `None` on overflow; never wraps.
+    pub const fn checked_add(self, n: u64) -> Option<Self> {
+        match self.0.checked_add(n) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// The range `[0, len)`, the whole object.
+    pub const fn whole(self) -> ByteRange {
+        ByteRange {
+            start: 0,
+            end_exclusive: self.0,
+        }
+    }
+}
+
+impl Cbe for LogicalLength {
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.0);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self(r.u64()?))
+    }
+}
+
 impl Cbe for ByteRange {
     fn encode(&self, w: &mut Writer) {
         w.u64(self.start);

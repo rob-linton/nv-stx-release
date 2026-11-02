@@ -43,6 +43,14 @@ pub enum DomainError {
     GenerationOverflow,
     /// An unknown struct code or schema version (SEAM-02 §3.16a, §5); `DM_UNSUPPORTED_SCHEMA`.
     UnsupportedSchema,
+    /// An object key longer than 1,024 bytes (SEAM-02 §3.3, INV-DM-05); `DM_KEY_TOO_LONG`, kind `limit_exceeded`:
+    /// a precise error, never truncation.
+    KeyTooLong,
+    /// Bytes that must be UTF-8 are not (SEAM-02 §3.3, OD-DM-07); `DM_INVALID_UTF8`.
+    InvalidUtf8,
+    /// A request context would widen its scope, range or access (SEAM-02 §3.13); `DM_CONTEXT_WIDENING`, kind
+    /// `internal`: widening is a security alarm, never a caller error.
+    ContextWidening,
     /// DM-CBE input that is truncated, has trailing bytes, an out-of-range tag, an unsorted or duplicate set, or a
     /// count beyond the input (SEAM-02 §3.16); `DM_MALFORMED_ENCODING`, kind `payload_invalid`.
     MalformedEncoding,
@@ -65,6 +73,9 @@ impl fmt::Display for DomainError {
             Self::GenerationOverflow => f.write_str("the generation cannot advance"),
             Self::UnsupportedSchema => f.write_str("the schema is not supported"),
             Self::MalformedEncoding => f.write_str("the canonical encoding is malformed"),
+            Self::KeyTooLong => f.write_str("the object key is longer than 1024 bytes"),
+            Self::InvalidUtf8 => f.write_str("the value is not valid UTF-8"),
+            Self::ContextWidening => f.write_str("the request context cannot be widened"),
         }
     }
 }
@@ -88,6 +99,9 @@ impl DomainError {
             Self::GenerationOverflow => dm::DM_GENERATION_OVERFLOW,
             Self::UnsupportedSchema => dm::DM_UNSUPPORTED_SCHEMA,
             Self::MalformedEncoding => dm::DM_MALFORMED_ENCODING,
+            Self::KeyTooLong => dm::DM_KEY_TOO_LONG,
+            Self::InvalidUtf8 => dm::DM_INVALID_UTF8,
+            Self::ContextWidening => dm::DM_CONTEXT_WIDENING,
         }
     }
 }
@@ -209,6 +223,15 @@ mod tests {
             (DomainError::GenerationOverflow, "DM_GENERATION_OVERFLOW"),
             (DomainError::UnsupportedSchema, "DM_UNSUPPORTED_SCHEMA"),
             (DomainError::MalformedEncoding, "DM_MALFORMED_ENCODING"),
+            (DomainError::KeyTooLong, "DM_KEY_TOO_LONG"),
+            (DomainError::InvalidUtf8, "DM_INVALID_UTF8"),
+            (DomainError::ContextWidening, "DM_CONTEXT_WIDENING"),
+            (
+                DomainError::InvalidName {
+                    kind: NameKind::ObjectKey,
+                },
+                "DM_INVALID_NAME",
+            ),
         ];
         for (d, name) in cases {
             let entry = registry::lookup_name(name).unwrap_or_else(|| panic!("{name}"));

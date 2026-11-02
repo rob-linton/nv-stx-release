@@ -1,10 +1,73 @@
-//! Principal and authority types (SEAM-02 §3.6). So far: `CredentialRef`. SEAM-14 owns what a credential
-//! authenticates and when its generation advances.
+//! Principal and authority types (SEAM-02 §3.6): `CredentialRef`, and since 0.16 `AuthorityScope`, `PrincipalKind`,
+//! `PrincipalHome` and `PrincipalContext`. SEAM-14 owns what a credential authenticates and when its generation
+//! advances; a principal is an explicit product principal, never derived from a name or an email (ADMIN §3.1 L116).
 
 use crate::canon::{Cbe, Reader, Writer};
 use crate::error::DomainError;
 use crate::generation::CredentialGeneration;
-use crate::id::CredentialId;
+use crate::id::{ClusterId, ConsoleId, CredentialId, NodeId, PrincipalId, TenantId};
+
+/// Which authority a request acts under (SEAM-02 §3.6; ADMIN §1.1 L34; MKT §9 L283). Wire values 1, 2 and 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuthorityScope {
+    /// One node's local authority (wire value 1).
+    Node(NodeId),
+    /// The cluster's authority (wire value 2).
+    Cluster(ClusterId),
+    /// A console's own scope (wire value 3; [PROPOSED], SEAM-17 OD-MGT-12, SEAM-14 OD-AUZ-18, SEAM-23 OD-CON-05).
+    Console(ConsoleId),
+}
+
+impl AuthorityScope {
+    /// The registered wire value (SEAM-02 §3.6).
+    pub const fn wire_value(&self) -> u16 {
+        match self {
+            Self::Node(_) => 1,
+            Self::Cluster(_) => 2,
+            Self::Console(_) => 3,
+        }
+    }
+}
+
+/// What kind of principal acted (SEAM-02 §3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrincipalKind {
+    /// A local user account.
+    LocalUser,
+    /// A service account.
+    ServiceAccount,
+    /// An external identity mapped to an explicit product principal (MVP §1 L18).
+    MappedExternal,
+    /// A service identity (SEAM-13).
+    ServiceIdentity,
+    /// A node-maintenance principal.
+    NodeMaintenance,
+}
+
+/// Where a principal lives: the system, or one tenant; never a namespace (SEAM-02 INV-DM-30).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrincipalHome {
+    /// A system principal.
+    System,
+    /// A principal of one tenant.
+    Tenant(TenantId),
+}
+
+/// The authenticated principal a request acts as (SEAM-02 §3.6). Built by the authentication path (SEAM-14) and
+/// carried, immutable, in the kernel-minted `RequestContext`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PrincipalContext {
+    /// The product principal.
+    pub principal: PrincipalId,
+    /// Its kind.
+    pub kind: PrincipalKind,
+    /// Its home: system or one tenant, never a namespace (INV-DM-30).
+    pub home: PrincipalHome,
+    /// The credential it authenticated with, and the generation checked.
+    pub credential: CredentialRef,
+    /// The authority it acts under.
+    pub authority: AuthorityScope,
+}
 
 /// The credential a principal authenticated with: the credential's ID and the generation it was checked at
 /// (SEAM-02 §3.6 `PrincipalContext.credential`). DM-CBE: the 16 ID bytes then the generation u64, 24 bytes, no struct

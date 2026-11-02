@@ -290,6 +290,38 @@ impl Cbe for DedupSelection {
     }
 }
 
+/// A namespace's immutable trust class (SEAM-02 §3.9; CONF §1.2 L46). The baseline accepts only
+/// `trusted-infrastructure` (INV-DM-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrustClass {
+    /// `trusted-infrastructure`.
+    TrustedInfrastructure,
+    /// `confidential-namespace`.
+    ConfidentialNamespace,
+}
+
+impl TrustClass {
+    /// The registry text form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedInfrastructure => "trusted-infrastructure",
+            Self::ConfidentialNamespace => "confidential-namespace",
+        }
+    }
+}
+
+/// The namespace security profile a request runs under (SEAM-02 §3.13 `profile`): its identity, version and trust
+/// class, carried in the trusted request context (MVP §4 L333; CONF §1.2 L48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NamespaceProfileRef {
+    /// The profile instance (immutable, OD-DM-03).
+    pub profile_id: crate::id::NamespaceProfileId,
+    /// The profile version the context was derived at.
+    pub profile_version: crate::generation::ProfileVersion,
+    /// The trust class (immutable).
+    pub trust_class: TrustClass,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

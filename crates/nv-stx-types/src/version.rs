@@ -274,6 +274,116 @@ impl Cbe for PublicVersionSelector {
     }
 }
 
+/// Exact object identity (SEAM-02 §3.1): the bucket scope and the exact key. Also the writer-lock identity, which
+/// may name a key that does not exist yet (MVP §7 L562).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectIdentity {
+    /// Tenant, namespace and bucket.
+    pub bucket: crate::scope::BucketScope,
+    /// The exact key.
+    pub key: crate::name::ObjectKey,
+}
+
+/// The binding tuple for pinned reads, placement hints and capabilities (SEAM-02 §3.1; MVP §6 L494): an exact object
+/// and one immutable internal generation. Constructible only behind `mint-ids`, by nv-stx-kernel (OD-DM-17): when it
+/// mints a `ResolvedVersion` after the ownership check, or creates a write candidate with a fresh generation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectVersionIdentity {
+    object: ObjectIdentity,
+    generation: InternalGenerationId,
+}
+
+impl ObjectVersionIdentity {
+    /// The kernel's constructor (OD-DM-17).
+    // SEAM-02 INV-DM-32: only the kernel mints identities
+    #[cfg(feature = "mint-ids")]
+    pub fn new(object: ObjectIdentity, generation: InternalGenerationId) -> Self {
+        Self { object, generation }
+    }
+
+    /// The exact object.
+    pub fn object(&self) -> &ObjectIdentity {
+        &self.object
+    }
+
+    /// The internal generation.
+    pub fn generation(&self) -> InternalGenerationId {
+        self.generation
+    }
+}
+
+/// A version after resolution (SEAM-02 §3.4): SEAM-03 returns an unminted `VersionRecordView`, and nv-stx-kernel,
+/// the only crate allowed to call this constructor (OD-DM-17), builds this after the ownership check. In-flight reads
+/// never switch generation halfway (MVP §6 L494): a response binds to this one value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVersion {
+    identity: ObjectVersionIdentity,
+    seq: VersionSeq,
+    public: PublicVersionId,
+    kind: VersionKind,
+    manifest: Option<crate::id::ManifestId>,
+    logical_length: Option<crate::handle::LogicalLength>,
+}
+
+impl ResolvedVersion {
+    /// The kernel's constructor (OD-DM-17). A delete marker has no manifest and no length, and an object version has
+    /// both.
+    ///
+    /// # Errors
+    /// `MalformedEncoding` when the manifest and length do not match the kind.
+    // SEAM-02 INV-DM-32: only the kernel mints a resolved version
+    #[cfg(feature = "mint-ids")]
+    pub fn new(
+        identity: ObjectVersionIdentity,
+        seq: VersionSeq,
+        public: PublicVersionId,
+        kind: VersionKind,
+        manifest: Option<crate::id::ManifestId>,
+        logical_length: Option<crate::handle::LogicalLength>,
+    ) -> Result<Self, DomainError> {
+        let consistent = match kind {
+            VersionKind::DeleteMarker => manifest.is_none() && logical_length.is_none(),
+            VersionKind::Object => manifest.is_some() && logical_length.is_some(),
+        };
+        if !consistent {
+            return Err(DomainError::MalformedEncoding);
+        }
+        Ok(Self {
+            identity,
+            seq,
+            public,
+            kind,
+            manifest,
+            logical_length,
+        })
+    }
+
+    /// What capabilities, pins and hints bind to.
+    pub fn identity(&self) -> &ObjectVersionIdentity {
+        &self.identity
+    }
+    /// The publication sequence.
+    pub fn seq(&self) -> VersionSeq {
+        self.seq
+    }
+    /// The public `versionId` alias; never a cache or pin key.
+    pub fn public(&self) -> &PublicVersionId {
+        &self.public
+    }
+    /// Object or delete marker.
+    pub fn kind(&self) -> VersionKind {
+        self.kind
+    }
+    /// The manifest; `None` for a delete marker.
+    pub fn manifest(&self) -> Option<crate::id::ManifestId> {
+        self.manifest
+    }
+    /// The logical length; `None` for a delete marker.
+    pub fn logical_length(&self) -> Option<crate::handle::LogicalLength> {
+        self.logical_length
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
