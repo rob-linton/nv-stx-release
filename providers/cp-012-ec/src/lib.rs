@@ -1,8 +1,394 @@
-//! `nv-stx-cp-012-ec`: CP-012 provider (cdylib); implements SEAM-16.
+//! `nv-stx-cp-012-ec`: CP-012 provider (cdylib); implements SEAM-16. D35 item 3c: the software erasure-coding engine.
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate.
+//! **What this engine computes.** SEAM-04 §3.12: "DOCA computes parity and reconstruction on buffers; nv-stx implements
+//! stripe layout, padding, ... persist coding matrix/version, fragment order" [ARCH]. This crate is the parity and
+//! reconstruction half, in software: a systematic code over GF(2^8) whose `k` data fragments are kept as they are and
+//! whose `m` parity fragments are `parity_i = Σ_j c_ij · data_j`. Stripe layout, padding, placement and the
+//! `EC_FRAGMENT`/stripe-descriptor bytes are the caller's (SEAM-04), and EC records are written only from M2.
+//!
+//! **No scheme is chosen here.** SEAM-04 registers `coding_scheme` codes only after the DOCA erasure-coding matrix type
+//! is qualified (OD-PF-14, decide by M2 entry) and "fixes no DOCA buffer-size or matrix fact". So this engine is
+//! matrix-agnostic: the caller names the field ([`Field`]) and supplies the `m × k` parity coefficients
+//! ([`ParityMatrix`]); there is no default field, matrix or scheme. For the same field, matrix and data every engine
+//! must give the same parity bytes (SEAM-16 §3.32, XO ruling R-J: CP-012 outputs are byte-identical), which the golden
+//! vectors pin (`schemas/records/fixtures/ext/cp-012/`, from the independent `tools/fixture-ref/cp012_ref.py`).
+//!
+//! **Engines.** [`EngineChoice::Software`] (this crate, any node) and [`EngineChoice::Doca`] (SEAM-10 DOCA erasure
+//! coding on a BlueField). Selection is explicit and fails closed: the DOCA engine is not written yet, so
+//! [`select_engine`] refuses it and never answers with the software engine (SEAM-16 INV-EXT-39). The DOCA engine's
+//! dependency `nv-stx-nvidia` is optional behind feature `doca` (SEAM-16 OD-EXT-31 (a)); a generic-host build has no
+//! NVIDIA crate in its graph.
 #![forbid(unsafe_code)]
 
 // SEAM-01 OD-WS-04: declared link-mode "cdylib" (default (b)); the export shim crate nv-stx-provider-abi is
 // created only when SEAM-16 OD-EXT-03 selects cdylib, so no service depends on this crate yet.
+
+use std::fmt;
+
+/// Largest fragment this engine accepts, in bytes: a software buffer bound, not a SEAM-04 format limit (SEAM-04
+/// `fragment_length` is a u64). Checked before any allocation.
+pub const MAX_FRAGMENT_LEN: usize = 16 << 20;
+
+/// `k + m` is at most 255: a GF(2^8) code has at most 255 distinct evaluation points.
+pub const MAX_FRAGMENTS: usize = 255;
+
+/// The Galois field the code works over. Named by every caller; there is no default. Which field the DOCA engine uses
+/// is a card-time qualification fact (SEAM-04 OD-PF-14; "qualify in M0"), not assumed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    /// GF(2^8) with reduction polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D) and generator α = 2.
+    Gf256Poly11D,
+}
+
+/// log/exp tables for GF(2^8) under 0x11D, built at compile time. `EXP` is doubled so `EXP[log a + log b]` needs no
+/// modulo.
+const fn tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    let mut i = 0;
+    while i < 255 {
+        exp[i] = x as u8; // x < 256 here: it is reduced below as soon as bit 8 is set
+        log[x as usize] = i as u8; // i < 255
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11D;
+        }
+        i += 1;
+    }
+    while i < 512 {
+        exp[i] = exp[i - 255];
+        i += 1;
+    }
+    (exp, log)
+}
+
+const TABLES: ([u8; 512], [u8; 256]) = tables();
+const EXP: [u8; 512] = TABLES.0;
+const LOG: [u8; 256] = TABLES.1;
+
+/// α^n in GF(2^8)/0x11D, for `n` in 0..255 (exposed so tests can anchor the field to published constants).
+pub fn gf_exp(n: u8) -> u8 {
+    EXP[usize::from(n) % 255]
+}
+
+fn mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        EXP[usize::from(LOG[usize::from(a)]) + usize::from(LOG[usize::from(b)])]
+    }
+}
+
+/// a⁻¹ for a ≠ 0.
+fn inv(a: u8) -> u8 {
+    EXP[255 - usize::from(LOG[usize::from(a)])]
+}
+
+/// `dst ^= c · src`, byte by byte.
+fn mul_add(dst: &mut [u8], c: u8, src: &[u8]) {
+    if c == 0 {
+        return;
+    }
+    let lc = usize::from(LOG[usize::from(c)]);
+    for (d, s) in dst.iter_mut().zip(src) {
+        if *s != 0 {
+            *d ^= EXP[lc + usize::from(LOG[usize::from(*s)])];
+        }
+    }
+}
+
+/// Which engine a provider profile selects. Selection is always explicit (SEAM-16 §3.32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineChoice {
+    /// GF(2^8) arithmetic on the CPU cores, on any node.
+    Software,
+    /// DOCA erasure coding on a BlueField (SEAM-10).
+    Doca,
+}
+
+/// Why an erasure-coding operation failed. Every failure is explicit; nothing returns guessed or partial bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EcError {
+    /// The selected engine is not available in this build or on this node. The provider surfaces it as SEAM-16
+    /// `EXT_PROVIDER_UNAVAILABLE` (§3.32 R-J; registered when the provider wiring first raises it).
+    Unavailable(EngineChoice),
+    /// `k` or `m` is 0, or `k + m` exceeds [`MAX_FRAGMENTS`].
+    Shape,
+    /// The coefficient list is not `m × k` long.
+    MatrixSize,
+    /// Coefficient (row, column) is 0. Every entry of a systematic MDS code's parity matrix is non-zero (each 1×1
+    /// submatrix must be invertible), so a zero is refused before it can lose data.
+    ZeroCoefficient { row: u8, col: u8 },
+    /// The number of fragments given is not what the call needs (`k` to encode, `k + m` slots to reconstruct).
+    FragmentCount,
+    /// Fragments differ in length, or a fragment is empty.
+    FragmentLength,
+    /// A fragment is longer than [`MAX_FRAGMENT_LEN`].
+    FragmentTooLarge(usize),
+    /// Fewer than `k` fragments are present.
+    TooFewFragments { present: usize, k: u8 },
+    /// The `k × k` system for the present fragments is singular (the matrix is not MDS for this erasure pattern):
+    /// refused, never answered with wrong bytes.
+    Singular,
+}
+
+impl fmt::Display for EcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EcError::Unavailable(e) => write!(f, "the {e:?} CP-012 engine is not available"),
+            EcError::Shape => f.write_str("k and m must be at least 1 and k + m at most 255"),
+            EcError::MatrixSize => f.write_str("the parity matrix must have m × k coefficients"),
+            EcError::ZeroCoefficient { row, col } => {
+                write!(f, "parity coefficient ({row}, {col}) is zero")
+            }
+            EcError::FragmentCount => f.write_str("wrong number of fragments for this call"),
+            EcError::FragmentLength => {
+                f.write_str("fragments must be non-empty and of equal length")
+            }
+            EcError::FragmentTooLarge(n) => write!(f, "fragment of {n} bytes exceeds the bound"),
+            EcError::TooFewFragments { present, k } => {
+                write!(f, "{present} fragments present, {k} needed")
+            }
+            EcError::Singular => {
+                f.write_str("the erasure pattern is not recoverable with this matrix")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EcError {}
+
+/// The `m × k` parity coefficients of a systematic code, row-major (row `i` computes parity fragment `i`), over a named
+/// field. Constructed only through [`ParityMatrix::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParityMatrix {
+    field: Field,
+    k: u8,
+    m: u8,
+    coefficients: Vec<u8>,
+}
+
+impl ParityMatrix {
+    /// Checks the shape (`1 ≤ k`, `1 ≤ m`, `k + m ≤ 255`), the length (`m × k`) and that no coefficient is zero.
+    pub fn new(field: Field, k: u8, m: u8, coefficients: Vec<u8>) -> Result<Self, EcError> {
+        if k == 0 || m == 0 || usize::from(k) + usize::from(m) > MAX_FRAGMENTS {
+            return Err(EcError::Shape);
+        }
+        if coefficients.len() != usize::from(k) * usize::from(m) {
+            return Err(EcError::MatrixSize);
+        }
+        if let Some(i) = coefficients.iter().position(|c| *c == 0) {
+            let k_us = usize::from(k);
+            return Err(EcError::ZeroCoefficient {
+                row: u8::try_from(i / k_us).map_err(|_| EcError::Shape)?,
+                col: u8::try_from(i % k_us).map_err(|_| EcError::Shape)?,
+            });
+        }
+        Ok(ParityMatrix {
+            field,
+            k,
+            m,
+            coefficients,
+        })
+    }
+
+    /// The field.
+    pub fn field(&self) -> Field {
+        self.field
+    }
+
+    /// Data fragments.
+    pub fn k(&self) -> u8 {
+        self.k
+    }
+
+    /// Parity fragments.
+    pub fn m(&self) -> u8 {
+        self.m
+    }
+
+    fn coefficient(&self, row: usize, col: usize) -> u8 {
+        self.coefficients[row * usize::from(self.k) + col]
+    }
+
+    /// Row `r` of the generator `[I_k; P]`: a unit vector for a data fragment, a parity row otherwise.
+    fn generator_row(&self, r: usize) -> Vec<u8> {
+        let k = usize::from(self.k);
+        if r < k {
+            let mut row = vec![0u8; k];
+            row[r] = 1;
+            row
+        } else {
+            (0..k).map(|c| self.coefficient(r - k, c)).collect()
+        }
+    }
+}
+
+/// The common fragment length, checked: equal, non-empty and within [`MAX_FRAGMENT_LEN`].
+fn fragment_len<'a>(frags: impl Iterator<Item = &'a [u8]>) -> Result<usize, EcError> {
+    let mut len = None;
+    for f in frags {
+        if f.len() > MAX_FRAGMENT_LEN {
+            return Err(EcError::FragmentTooLarge(f.len()));
+        }
+        match len {
+            None => len = Some(f.len()),
+            Some(l) if l != f.len() => return Err(EcError::FragmentLength),
+            Some(_) => {}
+        }
+    }
+    match len {
+        Some(l) if l > 0 => Ok(l),
+        _ => Err(EcError::FragmentLength),
+    }
+}
+
+/// Inverts a `n × n` matrix over GF(2^8) by Gauss-Jordan elimination; `None` when it is singular.
+fn invert(mut a: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let n = a.len();
+    let mut inv_m: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut r = vec![0u8; n];
+            r[i] = 1;
+            r
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).find(|&r| a[r][col] != 0)?;
+        a.swap(col, pivot);
+        inv_m.swap(col, pivot);
+        let p = inv(a[col][col]);
+        for c in 0..n {
+            a[col][c] = mul(a[col][c], p);
+            inv_m[col][c] = mul(inv_m[col][c], p);
+        }
+        for r in 0..n {
+            let factor = a[r][col];
+            if r != col && factor != 0 {
+                for c in 0..n {
+                    let (ac, ic) = (a[col][c], inv_m[col][c]);
+                    a[r][c] ^= mul(factor, ac);
+                    inv_m[r][c] ^= mul(factor, ic);
+                }
+            }
+        }
+    }
+    Some(inv_m)
+}
+
+/// The software erasure-coding engine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareEngine;
+
+impl SoftwareEngine {
+    /// Computes the `m` parity fragments of exactly `k` equal-length data fragments.
+    pub fn encode(&self, matrix: &ParityMatrix, data: &[&[u8]]) -> Result<Vec<Vec<u8>>, EcError> {
+        if data.len() != usize::from(matrix.k) {
+            return Err(EcError::FragmentCount);
+        }
+        let len = fragment_len(data.iter().copied())?;
+        let mut parity = vec![vec![0u8; len]; usize::from(matrix.m)];
+        for (i, p) in parity.iter_mut().enumerate() {
+            for (j, d) in data.iter().enumerate() {
+                mul_add(p, matrix.coefficient(i, j), d);
+            }
+        }
+        Ok(parity)
+    }
+
+    /// Recovers the `k` data fragments from `k + m` slots, of which at least `k` are present. With every data fragment
+    /// present they are returned unchanged (a healthy read needs no reconstruction, MVP §9 L609). Otherwise the first `k`
+    /// present fragments are used; if their system is singular the call is refused ([`EcError::Singular`]).
+    pub fn reconstruct(
+        &self,
+        matrix: &ParityMatrix,
+        fragments: &[Option<&[u8]>],
+    ) -> Result<Vec<Vec<u8>>, EcError> {
+        let k = usize::from(matrix.k);
+        if fragments.len() != k + usize::from(matrix.m) {
+            return Err(EcError::FragmentCount);
+        }
+        let present: Vec<(usize, &[u8])> = fragments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.map(|b| (i, b)))
+            .collect();
+        if present.len() < k {
+            return Err(EcError::TooFewFragments {
+                present: present.len(),
+                k: matrix.k,
+            });
+        }
+        let len = fragment_len(present.iter().map(|(_, b)| *b))?;
+        if fragments[..k].iter().all(Option::is_some) {
+            return Ok(fragments[..k]
+                .iter()
+                .flatten()
+                .map(|b| b.to_vec())
+                .collect());
+        }
+        let chosen = &present[..k];
+        let system: Vec<Vec<u8>> = chosen
+            .iter()
+            .map(|(r, _)| matrix.generator_row(*r))
+            .collect();
+        // SEAM-16 INV-EXT-39: an unrecoverable pattern is an explicit refusal, never guessed bytes
+        let inverse = invert(system).ok_or(EcError::Singular)?;
+        let mut out = vec![vec![0u8; len]; k];
+        for (j, o) in out.iter_mut().enumerate() {
+            for (t, (_, frag)) in chosen.iter().enumerate() {
+                mul_add(o, inverse[j][t], frag);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An engine a profile selected.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Engine {
+    /// The software engine.
+    Software(SoftwareEngine),
+}
+
+impl Engine {
+    /// The choice this engine was selected by.
+    pub fn choice(&self) -> EngineChoice {
+        match self {
+            Engine::Software(_) => EngineChoice::Software,
+        }
+    }
+
+    /// [`SoftwareEngine::encode`]'s contract on the selected engine. Every engine must give byte-identical parity for
+    /// the same field, matrix and data (SEAM-16 §3.32 R-J).
+    pub fn encode(&self, matrix: &ParityMatrix, data: &[&[u8]]) -> Result<Vec<Vec<u8>>, EcError> {
+        match self {
+            Engine::Software(e) => e.encode(matrix, data),
+        }
+    }
+
+    /// [`SoftwareEngine::reconstruct`]'s contract on the selected engine.
+    pub fn reconstruct(
+        &self,
+        matrix: &ParityMatrix,
+        fragments: &[Option<&[u8]>],
+    ) -> Result<Vec<Vec<u8>>, EcError> {
+        match self {
+            Engine::Software(e) => e.reconstruct(matrix, fragments),
+        }
+    }
+}
+
+/// Selects the engine a provider profile names. `Doca` is refused in every build of this version: without feature
+/// `doca` the engine is not compiled in, and with it SEAM-10's DOCA erasure coding is not yet qualified. A refusal is
+/// never answered with the software engine.
+pub fn select_engine(choice: EngineChoice) -> Result<Engine, EcError> {
+    match choice {
+        EngineChoice::Software => Ok(Engine::Software(SoftwareEngine)),
+        // SEAM-16 INV-EXT-39: a selected engine that is missing fails explicitly, never a silent switch (R-J)
+        EngineChoice::Doca => Err(EcError::Unavailable(EngineChoice::Doca)),
+    }
+}
