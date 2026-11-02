@@ -220,6 +220,51 @@ fn deny_only_the_lb_role_receives_keys() {
     assert_eq!(lookups.load(Ordering::SeqCst), 0);
 }
 
+/// A credential authority that refuses nothing by role and counts every call: the adapter's own role check must
+/// stop a non-LB peer before it (SEAM-14's authority checks the role too; this keeps the adapter's check tested
+/// on its own).
+struct CountingAuthority(Arc<AtomicUsize>);
+
+impl CredentialAuthority for CountingAuthority {
+    fn derive(
+        &self,
+        _scope: NamespaceScope,
+        _akid: &[u8],
+        _date: [u8; 8],
+        _region: &str,
+        _caller: &ServiceInstanceRef,
+    ) -> Result<nv_stx_auth::s3cred::DerivedSigningKey, AuthError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(AuthError::CredentialUnknown)
+    }
+}
+
+#[test]
+fn deny_the_adapter_itself_refuses_a_non_lb_peer() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a = LbAdapter::new(
+        Endpoints,
+        Assignments,
+        CountingAuthority(Arc::clone(&calls)),
+    );
+    // node 0x4C is assigned to namespace A, so only the role tells a storage peer apart
+    assert_eq!(
+        code(a.lookup_credential(&peer(0x4C, ServiceRole::Storage), &request(0x45, 7, AKID))),
+        auz::AUZ_SERVICE_NOT_ASSIGNED
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the authority was never asked"
+    );
+    // PRESERVE pair: an LB peer reaches the authority
+    assert_eq!(
+        code(a.lookup_credential(&lb(), &request(0x45, 7, AKID))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn deny_unassigned_unknown_and_stale_endpoints_answer_alike() {
     let (a, lookups) = adapter();
