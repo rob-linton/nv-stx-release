@@ -1,0 +1,490 @@
+//! SEAM-03 §3.6.11 (0.9): body schemas v1 of the publication key set, mirroring `schemas/records/md/publication.v1.proto`.
+//!
+//! Hand-written from the `.proto` (no xtask protobuf generator exists yet; the nv-stx-extension `rpc::proto` precedent),
+//! held to it by the golden fixtures in `schemas/records/md/fixtures/publication-bodies/v1/`, which the independent
+//! reference `tools/fixture-ref/md_bodies.py` lays without a protobuf library.
+//!
+//! [`decode_body`] decodes, then refuses any body that does not re-encode byte for byte (R4), then applies the
+//! message's own rules (R1-R3, R5-R8). [`encode_body`] applies the same rules before encoding, so a writer can never
+//! store a body a reader would refuse. Every refusal is `MD_VALUE_MALFORMED`.
+
+use crate::error::MdCodecError;
+use crate::lb_adapter::release_state_from_code;
+use nv_stx_types::processing::ReleaseState;
+use prost::Message;
+
+/// `schema_version` of every v1 body (§3.6.11).
+pub const SCHEMA_VERSION: u16 = 1;
+
+/// R5: the SEAM-06 `version-protection.v1` bytes carried verbatim in ObjectVersion field 64.
+pub const MAX_PROTECTION_LEN: usize = 1024;
+/// R3 bounds.
+pub const MAX_ETAG_LEN: usize = 64;
+pub const MAX_USER_METADATA: usize = 2048;
+pub const MAX_SYSTEM_METADATA: usize = 2048;
+pub const MAX_CONTENT_TYPE_LEN: usize = 1024;
+pub const MAX_CHECKSUMS: usize = 8;
+pub const MAX_CHECKSUM_LEN: usize = 64;
+pub const MAX_MARKER_KEY_LEN: usize = 4096;
+/// `pipeline_digest_alg` 0x01: SHA-256 (§3.4.2 `digest`).
+pub const DIGEST_ALG_SHA256: u32 = 0x01;
+
+fn bad(why: &'static str) -> MdCodecError {
+    MdCodecError::ValueMalformed(why)
+}
+
+/// R1: exactly 16 bytes, not all zero.
+fn id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
+    if b.len() == 16 && b.iter().any(|x| *x != 0) {
+        Ok(())
+    } else {
+        Err(bad(what))
+    }
+}
+
+/// R1: absent (empty), or a valid id.
+fn opt_id(b: &[u8], what: &'static str) -> Result<(), MdCodecError> {
+    if b.is_empty() { Ok(()) } else { id(b, what) }
+}
+
+fn at_most(b: &[u8], max: usize, what: &'static str) -> Result<(), MdCodecError> {
+    if b.len() <= max { Ok(()) } else { Err(bad(what)) }
+}
+
+fn in_range(v: u32, lo: u32, hi: u32, what: &'static str) -> Result<(), MdCodecError> {
+    if (lo..=hi).contains(&v) { Ok(()) } else { Err(bad(what)) }
+}
+
+/// R2: a required enum is a listed, non-zero code.
+fn required_enum<E: TryFrom<i32>>(v: i32, what: &'static str) -> Result<E, MdCodecError> {
+    if v == 0 {
+        return Err(bad(what));
+    }
+    E::try_from(v).map_err(|_| bad(what))
+}
+
+/// §3.6.2 `current_kind` / `kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum EntryKind {
+    Unspecified = 0,
+    Object = 1,
+    DeleteMarker = 2,
+}
+
+/// R7: the SEAM-02 `PublicVersionId` variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PublicVersionKind {
+    Unspecified = 0,
+    Null = 1,
+    Versioned = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ChecksumScope {
+    Unspecified = 0,
+    Full = 1,
+    Composite = 2,
+}
+
+/// PublicationMarker `outcome` (SEAM-05 INV-IO-44).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MarkerOutcome {
+    Unspecified = 0,
+    Committed = 1,
+    Abandoned = 2,
+}
+
+/// §3.6.3.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ManifestRootRef {
+    #[prost(bytes = "vec", tag = "1")]
+    pub manifest_id: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub page_count: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub root_digest: Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub page_format_version: u32,
+}
+
+impl ManifestRootRef {
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.manifest_id, "manifest_id is not a 16-byte non-zero id")?;
+        if self.page_count == 0 {
+            return Err(bad("manifest page_count is 0"));
+        }
+        if self.root_digest.len() != 32 {
+            return Err(bad("manifest root_digest is not 32 bytes"));
+        }
+        in_range(
+            self.page_format_version,
+            1,
+            0xFFFF,
+            "page_format_version outside 1..=65535",
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HeadSummary {
+    #[prost(uint64, tag = "1")]
+    pub logical_length: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub etag: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub last_modified_ns: i64,
+    #[prost(uint32, tag = "4")]
+    pub storage_class: u32,
+}
+
+/// `0x0301`, family `0x10`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObjectHead {
+    #[prost(bytes = "vec", tag = "1")]
+    pub current: Vec<u8>,
+    #[prost(enumeration = "EntryKind", tag = "2")]
+    pub current_kind: i32,
+    #[prost(uint64, tag = "3")]
+    pub last_version_seq: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub null_version: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    pub manifest_root: Option<ManifestRootRef>,
+    #[prost(message, optional, tag = "6")]
+    pub summary: Option<HeadSummary>,
+    #[prost(uint64, tag = "7")]
+    pub head_revision: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub last_commit_id: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Checksum {
+    #[prost(uint32, tag = "1")]
+    pub alg: u32,
+    #[prost(enumeration = "ChecksumScope", tag = "2")]
+    pub scope: i32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetadataEntry {
+    #[prost(bytes = "vec", tag = "1")]
+    pub name: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Representation {
+    #[prost(bytes = "vec", tag = "1")]
+    pub encryption_profile: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub pipeline_digest_alg: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub pipeline_digest: Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub record_format_version: u32,
+}
+
+/// `0x0302`, family `0x11`. Fields 1-19 are the immutable section, 64 the SEAM-06 protection section (R5).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObjectVersion {
+    #[prost(bytes = "vec", tag = "1")]
+    pub generation: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub version_seq: u64,
+    #[prost(enumeration = "PublicVersionKind", tag = "3")]
+    pub public_version: i32,
+    #[prost(enumeration = "EntryKind", tag = "4")]
+    pub kind: i32,
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
+    #[prost(int64, tag = "6")]
+    pub committed_at_ns: i64,
+    #[prost(uint64, tag = "7")]
+    pub logical_length: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub etag: Vec<u8>,
+    #[prost(message, repeated, tag = "9")]
+    pub checksums: Vec<Checksum>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub content_type: Vec<u8>,
+    #[prost(message, repeated, tag = "11")]
+    pub system_metadata: Vec<MetadataEntry>,
+    #[prost(message, repeated, tag = "12")]
+    pub user_metadata: Vec<MetadataEntry>,
+    #[prost(message, optional, tag = "13")]
+    pub manifest_root: Option<ManifestRootRef>,
+    #[prost(message, optional, tag = "14")]
+    pub representation: Option<Representation>,
+    #[prost(uint64, tag = "15")]
+    pub policy_generation: u64,
+    #[prost(uint64, tag = "16")]
+    pub pipeline_generation: u64,
+    #[prost(uint64, tag = "17")]
+    pub placement_generation: u64,
+    #[prost(uint64, tag = "18")]
+    pub binding_set_generation: u64,
+    #[prost(bytes = "vec", tag = "19")]
+    pub owner_principal: Vec<u8>,
+    #[prost(bytes = "vec", tag = "64")]
+    pub protection: Vec<u8>,
+}
+
+/// `0x0303`, family `0x19`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObjectVersionOrder {
+    #[prost(bytes = "vec", tag = "1")]
+    pub generation: Vec<u8>,
+    #[prost(enumeration = "EntryKind", tag = "2")]
+    pub kind: i32,
+}
+
+/// `0x0304`, family `0x16`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PublicationMarker {
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    #[prost(enumeration = "MarkerOutcome", tag = "2")]
+    pub outcome: i32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub generation: Vec<u8>,
+    #[prost(int64, tag = "6")]
+    pub expires_after_ns: i64,
+}
+
+/// `0x0305`, family `0x05`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PolicyStripe {
+    #[prost(uint64, tag = "1")]
+    pub policy_generation: u64,
+}
+
+/// `0x0306`, family `0x81`, the version release row only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VersionReleaseRow {
+    #[prost(enumeration = "ReleaseStateCode", tag = "1")]
+    pub release_state: i32,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub required_receipts: Vec<Vec<u8>>,
+    #[prost(uint64, tag = "3")]
+    pub binding_set_generation: u64,
+    #[prost(int64, tag = "4")]
+    pub changed_at_ns: i64,
+}
+
+/// The proto3 codes of the release row's `ReleaseState` (§3.6.7, 0.5); mapped to `nv_stx_types::processing` by
+/// [`VersionReleaseRow::state`] through `lb_adapter::release_state_from_code`, the one mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ReleaseStateCode {
+    Unspecified = 0,
+    Released = 1,
+    Pending = 2,
+    Denied = 3,
+    Indeterminate = 4,
+    Error = 5,
+    Expired = 6,
+}
+
+/// A v1 body: its `schema_id` and its §3.6.11 rules.
+pub trait Body: Message + Default {
+    const SCHEMA_ID: u16;
+    /// The message's own rules (R1-R3, R5-R8 except the header-coupled head revision).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` naming the first rule broken.
+    fn check(&self) -> Result<(), MdCodecError>;
+}
+
+impl Body for ObjectHead {
+    const SCHEMA_ID: u16 = 0x0301;
+    fn check(&self) -> Result<(), MdCodecError> {
+        opt_id(&self.current, "current is not a 16-byte non-zero id")?;
+        opt_id(&self.null_version, "null_version is not a 16-byte non-zero id")?;
+        id(&self.last_commit_id, "last_commit_id is not a 16-byte non-zero id")?;
+        if self.last_version_seq == 0 {
+            return Err(bad("last_version_seq is 0"));
+        }
+        // SEAM-03 INV-MD-38: R8 presence couplings, never a defaulted current version
+        if self.current.is_empty() {
+            if self.current_kind != 0 || self.summary.is_some() || self.manifest_root.is_some() {
+                return Err(bad("head without current carries a kind, summary or manifest"));
+            }
+            return Ok(());
+        }
+        let kind: EntryKind = required_enum(self.current_kind, "current_kind unspecified or unknown")?;
+        let s = self.summary.as_ref().ok_or_else(|| bad("head with current has no summary"))?;
+        at_most(&s.etag, MAX_ETAG_LEN, "summary etag above 64 bytes")?;
+        in_range(s.storage_class, 0, 255, "storage_class above 255")?;
+        match (kind, &self.manifest_root) {
+            (EntryKind::Object, Some(m)) => m.check(),
+            (EntryKind::DeleteMarker, None) => Ok(()),
+            _ => Err(bad("manifest_root present exactly for kind Object")),
+        }
+    }
+}
+
+impl Body for ObjectVersion {
+    const SCHEMA_ID: u16 = 0x0302;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.generation, "generation is not a 16-byte non-zero id")?;
+        id(&self.commit_id, "commit_id is not a 16-byte non-zero id")?;
+        id(&self.owner_principal, "owner_principal is not a 16-byte non-zero id")?;
+        if self.version_seq == 0 {
+            return Err(bad("version_seq is 0"));
+        }
+        if self.policy_generation == 0 {
+            return Err(bad("policy_generation is 0"));
+        }
+        let _: PublicVersionKind =
+            required_enum(self.public_version, "public_version unspecified or unknown")?;
+        let kind: EntryKind = required_enum(self.kind, "kind unspecified or unknown")?;
+        at_most(&self.etag, MAX_ETAG_LEN, "etag above 64 bytes")?;
+        at_most(&self.content_type, MAX_CONTENT_TYPE_LEN, "content_type above 1 KiB")?;
+        if self.checksums.len() > MAX_CHECKSUMS {
+            return Err(bad("more than 8 checksums"));
+        }
+        for c in &self.checksums {
+            in_range(c.alg, 1, 255, "checksum alg outside 1..=255")?;
+            let _: ChecksumScope = required_enum(c.scope, "checksum scope unspecified or unknown")?;
+            if c.value.is_empty() || c.value.len() > MAX_CHECKSUM_LEN {
+                return Err(bad("checksum value outside 1..=64 bytes"));
+            }
+        }
+        if metadata_len(&self.user_metadata) > MAX_USER_METADATA {
+            return Err(bad("user metadata above 2 KiB"));
+        }
+        if metadata_len(&self.system_metadata) > MAX_SYSTEM_METADATA {
+            return Err(bad("system metadata above 2 KiB"));
+        }
+        // SEAM-03 INV-MD-38: the representation is always present; explicit none is a profile mode, never absence
+        let r = self
+            .representation
+            .as_ref()
+            .ok_or_else(|| bad("representation absent"))?;
+        id(&r.encryption_profile, "encryption_profile is not a 16-byte non-zero id")?;
+        if r.pipeline_digest_alg != DIGEST_ALG_SHA256 || r.pipeline_digest.len() != 32 {
+            return Err(bad("pipeline_digest is not SHA-256 (alg 0x01, 32 bytes)"));
+        }
+        in_range(
+            r.record_format_version,
+            1,
+            0xFFFF,
+            "record_format_version outside 1..=65535",
+        )?;
+        match (kind, &self.manifest_root) {
+            (EntryKind::Object, Some(m)) => m.check()?,
+            (EntryKind::DeleteMarker, None) => {}
+            _ => return Err(bad("manifest_root present exactly for kind Object")),
+        }
+        if self.protection.is_empty() || self.protection.len() > MAX_PROTECTION_LEN {
+            return Err(bad("protection section absent or above 1 KiB"));
+        }
+        Ok(())
+    }
+}
+
+impl Body for ObjectVersionOrder {
+    const SCHEMA_ID: u16 = 0x0303;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.generation, "generation is not a 16-byte non-zero id")?;
+        let _: EntryKind = required_enum(self.kind, "kind unspecified or unknown")?;
+        Ok(())
+    }
+}
+
+impl Body for PublicationMarker {
+    const SCHEMA_ID: u16 = 0x0304;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.commit_id, "commit_id is not a 16-byte non-zero id")?;
+        id(&self.bucket_id, "bucket_id is not a 16-byte non-zero id")?;
+        id(&self.generation, "generation is not a 16-byte non-zero id")?;
+        let _: MarkerOutcome = required_enum(self.outcome, "outcome unspecified or unknown")?;
+        at_most(&self.key, MAX_MARKER_KEY_LEN, "marker key above 4,096 bytes")
+    }
+}
+
+impl Body for PolicyStripe {
+    const SCHEMA_ID: u16 = 0x0305;
+    fn check(&self) -> Result<(), MdCodecError> {
+        if self.policy_generation == 0 {
+            return Err(bad("policy_generation is 0"));
+        }
+        Ok(())
+    }
+}
+
+impl Body for VersionReleaseRow {
+    const SCHEMA_ID: u16 = 0x0306;
+    fn check(&self) -> Result<(), MdCodecError> {
+        self.state()?;
+        // SEAM-16 OD-EXT-02: no ReceiptRef bytes exist yet, so a v1 row carries none (R6)
+        if !self.required_receipts.is_empty() {
+            return Err(bad("required_receipts is not empty in v1"));
+        }
+        Ok(())
+    }
+}
+
+impl VersionReleaseRow {
+    /// The row's `ReleaseState`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for code 0 or an unknown code.
+    pub fn state(&self) -> Result<ReleaseState, MdCodecError> {
+        let code = u32::try_from(self.release_state).map_err(|_| bad("release_state negative"))?;
+        release_state_from_code(code)
+    }
+}
+
+fn metadata_len(entries: &[MetadataEntry]) -> usize {
+    entries.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(e.name.len()).saturating_add(e.value.len())
+    })
+}
+
+/// Encodes `b` after applying its rules.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` if `b` breaks a §3.6.11 rule.
+pub fn encode_body<B: Body>(b: &B) -> Result<Vec<u8>, MdCodecError> {
+    b.check()?;
+    Ok(b.encode_to_vec())
+}
+
+/// Decodes a v1 body: wire decode, the canonical re-encode check (R4), then the message's rules.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for bytes that do not decode, are not canonical or break a rule.
+pub fn decode_body<B: Body>(bytes: &[u8]) -> Result<B, MdCodecError> {
+    let b = B::decode(bytes).map_err(|_| bad("body does not decode"))?;
+    // SEAM-03 INV-MD-38: R4, one encoding per body; an unknown field is refused, never stripped
+    if b.encode_to_vec() != bytes {
+        return Err(bad("body is not in canonical form"));
+    }
+    b.check()?;
+    Ok(b)
+}
+
+/// Decodes an ObjectHead and checks R8's `head_revision` against the value header's `record_revision` (§3.5).
+///
+/// # Errors
+/// As [`decode_body`], or `MD_VALUE_MALFORMED` when the two revisions differ.
+pub fn decode_object_head(bytes: &[u8], record_revision: u64) -> Result<ObjectHead, MdCodecError> {
+    let h: ObjectHead = decode_body(bytes)?;
+    if h.head_revision != record_revision {
+        return Err(bad("head_revision differs from the header record_revision"));
+    }
+    Ok(h)
+}

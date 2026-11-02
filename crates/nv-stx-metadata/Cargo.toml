@@ -24,6 +24,9 @@ owner          = "identity-metadata"
 [dependencies]
 nv-stx-errors = { workspace = true }
 nv-stx-types  = { workspace = true }
+# SEAM-03 §3.5/§3.6.11: record bodies are proto3 via prost (pure serialization, INV-MD-59); policy class [product], as
+# for nv-stx-extension's nvwk/1 bodies.
+prost         = { workspace = true }
 # Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
 zeroize       = { workspace = true }
 

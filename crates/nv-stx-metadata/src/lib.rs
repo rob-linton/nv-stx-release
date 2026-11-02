@@ -19,6 +19,7 @@ pub mod families;
 pub mod key;
 pub mod outbox;
 pub mod read_plan;
+pub mod records;
 pub mod token;
 pub mod value;
 
