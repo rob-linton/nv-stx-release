@@ -2455,6 +2455,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-net"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-nvidia"
