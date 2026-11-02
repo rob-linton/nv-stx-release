@@ -169,6 +169,136 @@ pub enum TrustRoot {
     Aws,
 }
 
+/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 item 1, 0.13; moved here in 0.16 so the challenge and
+/// the parser name it alike).
+pub const TPM2_QUOTE_TASK_ID: &str = "tpm2-quote";
+
+/// `TPM_ALG_SHA256`, the one PCR bank `Tpm20QuoteV1` container v1 accepts (SEAM-13 §3.27.1 item 1).
+pub const TPM_ALG_SHA256: u16 = 0x000B;
+
+/// The PCRs a SHA-256 bank selection may name: 0-23 (`sizeofSelect` = 3).
+const PCR_COUNT: u8 = 24;
+
+/// The PCR selection the verifier asks a `Tpm20QuoteV1` to cover (SEAM-13 §3.27.1 item 1, 0.16): the SHA-256 bank,
+/// PCRs 0-23, never empty. Not feature-gated: the challenge carries it to the agent, whose collector builds its
+/// `TPM2_Quote` from [`PcrSelection::marshal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PcrSelection {
+    /// Bit `i` set = PCR `i` selected (bits 0-23).
+    mask: u32,
+}
+
+/// Why a PCR selection could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PcrSelectionError {
+    /// No PCR selected: container v1 refuses an empty selection.
+    Empty,
+    /// A PCR index above 23.
+    IndexOutOfRange,
+    /// The same PCR named twice.
+    Duplicate,
+    /// A reference measurement outside the SHA-256 bank (`alg` ≠ `TPM_ALG_SHA256`).
+    WrongBank,
+    /// A reference measurement whose digest is not 32 bytes.
+    WrongDigestLength,
+}
+
+impl PcrSelection {
+    /// A selection of the given PCR indices (any order; each 0-23, no duplicate, not empty).
+    pub fn from_indices(indices: &[u8]) -> Result<Self, PcrSelectionError> {
+        let mut mask = 0u32;
+        for &i in indices {
+            if i >= PCR_COUNT {
+                return Err(PcrSelectionError::IndexOutOfRange);
+            }
+            let bit = 1u32 << i;
+            if mask & bit != 0 {
+                return Err(PcrSelectionError::Duplicate);
+            }
+            mask |= bit;
+        }
+        if mask == 0 {
+            return Err(PcrSelectionError::Empty);
+        }
+        Ok(Self { mask })
+    }
+
+    /// The selection a reference set approves (SEAM-13 §3.27.1 item 1, 0.16): exactly the set's PCR indices, since
+    /// check 7 compares the quoted values with the set exactly. Every approved measurement must be a SHA-256 bank
+    /// PCR (`alg` `TPM_ALG_SHA256`, index 0-23, a 32-byte digest); anything else is not a TPM reference set.
+    pub fn from_reference_set(
+        refs: &crate::policy::ReferenceSet,
+    ) -> Result<Self, PcrSelectionError> {
+        let mut indices = Vec::new();
+        for m in refs.measurements() {
+            if m.alg != TPM_ALG_SHA256 {
+                return Err(PcrSelectionError::WrongBank);
+            }
+            if m.digest.len() != 32 {
+                return Err(PcrSelectionError::WrongDigestLength);
+            }
+            let i = u8::try_from(m.index).map_err(|_| PcrSelectionError::IndexOutOfRange)?;
+            indices.push(i);
+        }
+        Self::from_indices(&indices)
+    }
+
+    /// The selected PCR indices, ascending.
+    pub fn indices(&self) -> Vec<u8> {
+        (0..PCR_COUNT)
+            .filter(|i| self.mask & (1u32 << i) != 0)
+            .collect()
+    }
+
+    /// The `TPMS_PCR_SELECTION` (TPM 2.0 Library Specification Part 2): `hash` `TPM_ALG_SHA256` (big-endian),
+    /// `sizeofSelect` 3, then `pcrSelect`, where bit `j` of byte `i` selects PCR `8i + j`. The collector sends it as
+    /// the single entry of the quote's `TPML_PCR_SELECTION`.
+    pub fn marshal(&self) -> [u8; 6] {
+        let [b0, b1, b2, _] = self.mask.to_le_bytes();
+        let [h0, h1] = TPM_ALG_SHA256.to_be_bytes();
+        [h0, h1, 3, b0, b1, b2]
+    }
+
+    /// The check-6 target: `sha256:<comma-separated ascending indices>`, the one formatting both the challenge and
+    /// the quote parser use.
+    pub fn target(&self) -> String {
+        pcr_target(&self.indices())
+    }
+}
+
+/// `sha256:<comma-separated indices>`, in the order given (callers pass ascending indices).
+pub(crate) fn pcr_target(indices: &[u8]) -> String {
+    let list: Vec<String> = indices.iter().map(u8::to_string).collect();
+    format!("sha256:{}", list.join(","))
+}
+
+/// What the challenge asks the collector to produce, beyond the nonce (SEAM-13 §3.8, 0.16). The verifier chooses it;
+/// check 6 compares the evidence with it, so the request travels inside the single-use challenge rather than beside
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EvidenceRequest {
+    /// Nothing beyond the nonce: `Bf3SpdmRedfishV1` (its Redfish task is created at collection), `Bf4Pending` and
+    /// `DevelopmentNone`.
+    None,
+    /// A `Tpm20QuoteV1` over exactly these PCRs (SEAM-13 §3.27.1 item 1).
+    Tpm2Quote {
+        /// The PCRs to quote.
+        pcrs: PcrSelection,
+    },
+}
+
+impl EvidenceRequest {
+    /// Whether this request fits `format`: a TPM quote needs a PCR selection, every other format needs none.
+    pub fn fits(&self, format: EvidenceFormat) -> bool {
+        match self {
+            EvidenceRequest::Tpm2Quote { .. } => format == EvidenceFormat::Tpm20QuoteV1,
+            EvidenceRequest::None => format != EvidenceFormat::Tpm20QuoteV1,
+        }
+    }
+}
+
 impl TrustRoot {
     /// The SEAM-13 §3.27.1 item 8 text form.
     pub const fn as_str(self) -> &'static str {
@@ -211,6 +341,9 @@ pub struct Challenge<T: IdentityTypes> {
     pub purpose: ChallengePurpose,
     /// What the verifier expects from this node's admitted hardware class.
     pub format: EvidenceFormat,
+    /// What the collector must produce beyond the nonce (0.16): a TPM quote's PCR selection. Check 6 compares the
+    /// evidence with it.
+    pub request: EvidenceRequest,
     /// Verifier clock, milliseconds.
     pub issued_at_ms: u64,
     /// `issued_at_ms + identity.challenge_ttl_s` (default 120 s, §3.25); valid while `now < expires`.
@@ -230,6 +363,7 @@ impl<T: IdentityTypes> Clone for Challenge<T> {
             node: self.node.clone(),
             purpose: self.purpose,
             format: self.format,
+            request: self.request,
             issued_at_ms: self.issued_at_ms,
             expires_at_ms: self.expires_at_ms,
             verifier: self.verifier.clone(),
@@ -245,6 +379,7 @@ impl<T: IdentityTypes> PartialEq for Challenge<T> {
             && self.node == o.node
             && self.purpose == o.purpose
             && self.format == o.format
+            && self.request == o.request
             && self.issued_at_ms == o.issued_at_ms
             && self.expires_at_ms == o.expires_at_ms
             && self.verifier == o.verifier
@@ -262,6 +397,7 @@ impl<T: IdentityTypes> fmt::Debug for Challenge<T> {
             .field("node", &self.node)
             .field("purpose", &self.purpose)
             .field("format", &self.format)
+            .field("request", &self.request)
             .field("issued_at_ms", &self.issued_at_ms)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("verifier", &self.verifier)
@@ -281,6 +417,9 @@ pub struct ChallengeRequest<T: IdentityTypes> {
     pub purpose: ChallengePurpose,
     /// Expected format (from the node's admitted hardware class).
     pub format: EvidenceFormat,
+    /// What the collector must produce (0.16); must fit `format` ([`EvidenceRequest::fits`]). For `Tpm20QuoteV1`
+    /// the verifier builds it from the class's approved reference set ([`PcrSelection::from_reference_set`]).
+    pub request: EvidenceRequest,
     /// Issuing member.
     pub verifier: T::VerifierMemberId,
     /// Policy generation.
@@ -332,6 +471,9 @@ pub enum IssueError {
     RandomUnavailable,
     /// `now_ms + ttl` overflows.
     ClockOverflow,
+    /// The request does not fit the format (0.16): a TPM quote without a PCR selection, or a selection for another
+    /// format. A caller defect, like `DuplicateId`; nothing is stored.
+    RequestMismatch,
 }
 
 impl IssueError {
@@ -339,9 +481,10 @@ impl IssueError {
     pub const fn code(self) -> Option<IdCode> {
         match self {
             IssueError::Overloaded => Some(IdCode::VerifierOverloaded),
-            IssueError::DuplicateId | IssueError::RandomUnavailable | IssueError::ClockOverflow => {
-                None
-            }
+            IssueError::DuplicateId
+            | IssueError::RandomUnavailable
+            | IssueError::ClockOverflow
+            | IssueError::RequestMismatch => None,
         }
     }
 }
@@ -353,6 +496,7 @@ impl fmt::Display for IssueError {
             IssueError::DuplicateId => "duplicate challenge ID",
             IssueError::RandomUnavailable => "CSPRNG unavailable",
             IssueError::ClockOverflow => "challenge expiry overflows",
+            IssueError::RequestMismatch => "evidence request does not fit the format",
         })
     }
 }
@@ -365,7 +509,8 @@ impl std::error::Error for IssueError {}
 /// `ID_TIME_UNTRUSTED` before calling. A production implementation is the replicated verifier
 /// journal (OD-ID-03), so single use holds across members.
 pub trait ChallengeStore<T: IdentityTypes> {
-    /// Issue a challenge with a fresh 32-byte nonce.
+    /// Issue a challenge with a fresh 32-byte nonce. A request that does not fit the format
+    /// ([`EvidenceRequest::fits`]) is refused with [`IssueError::RequestMismatch`] before anything is stored (0.16).
     fn issue(&mut self, req: ChallengeRequest<T>, now_ms: u64) -> Result<Challenge<T>, IssueError>;
 
     /// Consume the challenge for `node`. Unknown, expired or other-node ⇒ `ID_EVIDENCE_STALE`;
@@ -422,6 +567,11 @@ impl<T: IdentityTypes> MemChallengeStore<T> {
 
 impl<T: IdentityTypes> ChallengeStore<T> for MemChallengeStore<T> {
     fn issue(&mut self, req: ChallengeRequest<T>, now_ms: u64) -> Result<Challenge<T>, IssueError> {
+        // SEAM-13 INV-ID-06: the request travels in the single-use challenge, and only a request that fits the format
+        // is issued (0.16); refused before anything is stored.
+        if !req.request.fits(req.format) {
+            return Err(IssueError::RequestMismatch);
+        }
         self.prune(now_ms);
         if self.entries.contains_key(&req.id) {
             return Err(IssueError::DuplicateId);
@@ -441,6 +591,7 @@ impl<T: IdentityTypes> ChallengeStore<T> for MemChallengeStore<T> {
             node: req.node,
             purpose: req.purpose,
             format: req.format,
+            request: req.request,
             issued_at_ms: now_ms,
             expires_at_ms,
             verifier: req.verifier,
@@ -575,8 +726,117 @@ mod tests {
             node,
             purpose: ChallengePurpose::Enrollment,
             format: EvidenceFormat::Bf3SpdmRedfishV1,
+            request: EvidenceRequest::None,
             verifier: 1,
             policy_generation: 1,
+        }
+    }
+
+    fn tpm_request(indices: &[u8]) -> EvidenceRequest {
+        EvidenceRequest::Tpm2Quote {
+            pcrs: PcrSelection::from_indices(indices).expect("selection"),
+        }
+    }
+
+    /// CT-ID-61 (issue part). DENY: a TPM challenge without a selection, and a selection on a BF3 or development
+    /// challenge, are refused before anything is stored (the ID stays free). PRESERVE: each fitting pair is issued
+    /// and the challenge carries its request; two challenges differing only in the request are not equal (MED-1).
+    #[test]
+    fn ct_id_61_issue_needs_a_fitting_request() {
+        let mut store = MemChallengeStore::<T>::new(8, ChallengeTtl::default());
+        let now = 5_000;
+        let mut tpm_none = req(1, 10);
+        tpm_none.format = EvidenceFormat::Tpm20QuoteV1;
+        assert_eq!(store.issue(tpm_none, now), Err(IssueError::RequestMismatch));
+        let mut bf3_sel = req(1, 10);
+        bf3_sel.request = tpm_request(&[0]);
+        assert_eq!(store.issue(bf3_sel, now), Err(IssueError::RequestMismatch));
+        let mut dev_sel = req(1, 10);
+        dev_sel.format = EvidenceFormat::DevelopmentNone;
+        dev_sel.request = tpm_request(&[0]);
+        assert_eq!(store.issue(dev_sel, now), Err(IssueError::RequestMismatch));
+        assert_eq!(IssueError::RequestMismatch.code(), None);
+
+        // PRESERVE: the refused ID 1 is still free; each fitting pair issues and carries its request.
+        let mut tpm = req(1, 10);
+        tpm.format = EvidenceFormat::Tpm20QuoteV1;
+        tpm.request = tpm_request(&[0, 7]);
+        let c = store.issue(tpm, now).expect("tpm issue");
+        assert_eq!(c.request, tpm_request(&[7, 0]));
+        let b = store.issue(req(2, 10), now).expect("bf3 issue");
+        assert_eq!(b.request, EvidenceRequest::None);
+        let mut dev = req(3, 10);
+        dev.format = EvidenceFormat::DevelopmentNone;
+        assert!(store.issue(dev, now).is_ok());
+
+        let mut other = c.clone();
+        assert_eq!(other, c);
+        other.request = tpm_request(&[0]);
+        assert_ne!(other, c, "the request is part of the challenge's identity");
+        assert_eq!(store.take(&1, &10, now), Ok(c));
+    }
+
+    /// CT-ID-61 (selection part). DENY: empty, an index above 23 and a duplicate. PRESERVE: PCRs 0-23, ascending
+    /// indices from any order, and the marshalled `TPMS_PCR_SELECTION` for a selection spanning all three bytes,
+    /// derived by hand from Part 2 (bit j of byte i = PCR 8i+j): {0, 7, 8, 23} = `00 0B 03 81 01 80`.
+    #[test]
+    fn ct_id_61_pcr_selection_bounds_and_marshal() {
+        assert_eq!(
+            PcrSelection::from_indices(&[]),
+            Err(PcrSelectionError::Empty)
+        );
+        assert_eq!(
+            PcrSelection::from_indices(&[0, 24]),
+            Err(PcrSelectionError::IndexOutOfRange)
+        );
+        assert_eq!(
+            PcrSelection::from_indices(&[3, 3]),
+            Err(PcrSelectionError::Duplicate)
+        );
+        let all: Vec<u8> = (0..24).collect();
+        let s = PcrSelection::from_indices(&all).expect("0-23");
+        assert_eq!(s.indices(), all);
+        assert_eq!(s.marshal(), [0x00, 0x0B, 0x03, 0xFF, 0xFF, 0xFF]);
+        let s = PcrSelection::from_indices(&[23, 8, 0, 7]).expect("span");
+        assert_eq!(s.indices(), [0, 7, 8, 23]);
+        assert_eq!(s.marshal(), [0x00, 0x0B, 0x03, 0x81, 0x01, 0x80]);
+        assert_eq!(s.target(), "sha256:0,7,8,23");
+    }
+
+    /// CT-ID-61 (reference-set part). DENY: a measurement outside the SHA-256 bank, an index above 23 (also one
+    /// beyond `u8`) and a 31-byte digest. PRESERVE: the selection is exactly the set's indices.
+    #[test]
+    fn ct_id_61_selection_follows_the_reference_set() {
+        use crate::policy::{Measurement, ReferenceSet};
+        let m = |index: u32, alg: u16, len: usize| Measurement {
+            index,
+            alg,
+            digest: vec![7; len],
+        };
+        let refs = |ms: Vec<Measurement>| ReferenceSet::new(ms, 0).expect("refs");
+        let ok = refs(vec![m(7, TPM_ALG_SHA256, 32), m(0, TPM_ALG_SHA256, 32)]);
+        assert_eq!(
+            PcrSelection::from_reference_set(&ok).expect("ok").indices(),
+            [0, 7]
+        );
+        let cases = [
+            (m(1, 0x0004, 32), PcrSelectionError::WrongBank),
+            (
+                m(24, TPM_ALG_SHA256, 32),
+                PcrSelectionError::IndexOutOfRange,
+            ),
+            (
+                m(300, TPM_ALG_SHA256, 32),
+                PcrSelectionError::IndexOutOfRange,
+            ),
+            (
+                m(1, TPM_ALG_SHA256, 31),
+                PcrSelectionError::WrongDigestLength,
+            ),
+        ];
+        for (bad, want) in cases {
+            let set = refs(vec![m(0, TPM_ALG_SHA256, 32), bad]);
+            assert_eq!(PcrSelection::from_reference_set(&set), Err(want));
         }
     }
 

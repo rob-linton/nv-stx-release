@@ -21,7 +21,8 @@ use aws_lc_rs::signature::{
 };
 
 use crate::evidence::{
-    ChallengeStore, EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, TrustRoot, limits,
+    ChallengeStore, EvidenceBundle, EvidenceFormat, EvidenceRequest, IdCode, IdentityTypes,
+    TPM2_QUOTE_TASK_ID, TrustRoot, limits,
 };
 use crate::policy::{Measurement, ReferenceSet};
 
@@ -271,8 +272,10 @@ pub struct VerifyInputs<'a, T: IdentityTypes> {
     pub parser: &'a dyn EvidenceParser,
     /// Chain validation.
     pub chain: &'a dyn ChainVerifier,
-    /// The task/target the verifier requested.
-    pub requested: &'a TaskCorrelation,
+    /// The task/target the verifier requested, for a challenge that carries no request (`Bf3SpdmRedfishV1`: its
+    /// Redfish task is created at collection). `None` when the challenge carries one (`Tpm20QuoteV1`, 0.16): check 6
+    /// then reads the challenge itself, and a value here fails check 6, so two sources can never disagree silently.
+    pub requested: Option<&'a TaskCorrelation>,
     /// Approved reference values for the class.
     pub references: &'a ReferenceSet,
     /// The node's inventory association.
@@ -438,8 +441,26 @@ pub fn verify_evidence<T: IdentityTypes>(
         return Err(fail(IdCode::EvidenceSignatureInvalid, 5));
     }
 
-    // Check 6: task/target correlation.
-    if parsed.task != *v.requested {
+    // Check 6: task/target correlation. SEAM-13 INV-ID-06 (0.16): where the challenge carries the verifier's request
+    // (a TPM quote's PCR selection), the request is read from the single-use challenge taken at check 2, never from
+    // the caller; the caller's value is only for a challenge without one, and exactly one source must be present.
+    let challenge_task = match ch.request {
+        EvidenceRequest::Tpm2Quote { pcrs } if ch.request.fits(ch.format) => {
+            Some(TaskCorrelation {
+                task_id: TPM2_QUOTE_TASK_ID.to_owned(),
+                target: pcrs.target(),
+            })
+        }
+        EvidenceRequest::None if ch.request.fits(ch.format) => None,
+        // A store that issued a request unfit for its format: refuse rather than guess.
+        _ => return Err(fail(IdCode::EvidenceTaskMismatch, 6)),
+    };
+    let requested = match (challenge_task.as_ref(), v.requested) {
+        (Some(from_challenge), None) => from_challenge,
+        (None, Some(from_caller)) => from_caller,
+        _ => return Err(fail(IdCode::EvidenceTaskMismatch, 6)),
+    };
+    if parsed.task != *requested {
         return Err(fail(IdCode::EvidenceTaskMismatch, 6));
     }
 
@@ -670,6 +691,7 @@ mod tests {
                         node: 7,
                         purpose: ChallengePurpose::Enrollment,
                         format,
+                        request: EvidenceRequest::None,
                         verifier: 1,
                         policy_generation: 1,
                     },
@@ -697,6 +719,8 @@ mod tests {
         garbage_evidence: bool,
         oversized_evidence: bool,
         nonce_offset_out_of_range: bool,
+        /// A challenge without a request (BF3) and no caller task either (CT-ID-61, 0.16: exactly one source).
+        no_caller_task: bool,
     }
 
     /// A parser that reports a nonce location past the end of the signed bytes (an inconsistent
@@ -819,7 +843,7 @@ mod tests {
                 &SyntheticParser
             },
             chain: &w.chain,
-            requested: &w.requested,
+            requested: (!f.no_caller_task).then_some(&w.requested),
             references: &w.refs,
             association: &association,
         };
@@ -917,6 +941,16 @@ mod tests {
                 },
                 IdCode::CertChainInvalid,
                 4,
+            ),
+            (
+                // CT-ID-61 (0.16): a challenge without a request needs the caller's task; none at all is refused.
+                "no requested task from either source",
+                Fault {
+                    no_caller_task: true,
+                    ..Fault::default()
+                },
+                IdCode::EvidenceTaskMismatch,
+                6,
             ),
             (
                 "stale collateral",
@@ -1055,7 +1089,7 @@ mod tests {
             bundle_digest: &[0u8; 32],
             parser: &SyntheticParser,
             chain: &w.chain,
-            requested: &w.requested,
+            requested: Some(&w.requested),
             references: &w.refs,
             association: &assoc,
         };
@@ -1169,7 +1203,7 @@ mod tests {
             bundle_digest: &[0u8; 32],
             parser: &SyntheticParser,
             chain: &w.chain,
-            requested: &w.requested,
+            requested: Some(&w.requested),
             references: &w.refs,
             association: &assoc,
         };
@@ -1289,7 +1323,7 @@ mod tests {
                 bundle_digest: &d,
                 parser: &SyntheticParser,
                 chain: &w.chain,
-                requested: &w.requested,
+                requested: Some(&w.requested),
                 references: &w.refs,
                 association: &assoc,
             };
@@ -1305,7 +1339,7 @@ mod tests {
             bundle_digest: &d,
             parser: &SyntheticParser,
             chain: &w.chain,
-            requested: &w.requested,
+            requested: Some(&w.requested),
             references: &w.refs,
             association: &assoc,
         };
@@ -1357,7 +1391,7 @@ mod tests {
             bundle_digest: &d,
             parser: &SyntheticParser,
             chain: &w.chain,
-            requested: &w.requested,
+            requested: Some(&w.requested),
             references: &w.refs,
             association: &assoc,
         };

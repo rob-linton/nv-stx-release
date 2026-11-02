@@ -36,7 +36,8 @@ use nv_stx_identity::attest::{
 };
 use nv_stx_identity::evidence::{
     ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
-    EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, MemChallengeStore, TrustRoot,
+    EvidenceBundle, EvidenceFormat, EvidenceRequest, IdCode, IdentityTypes, MemChallengeStore,
+    PcrSelection, TrustRoot,
 };
 use nv_stx_identity::policy::{Measurement, ReferenceSet};
 use nv_stx_identity::tpm2::{TPM_ALG_SHA256, Tpm20QuoteV1Parser, requested_task};
@@ -489,7 +490,11 @@ fn reference_pcrs() -> Vec<(u8, [u8; 32])> {
 struct Fault {
     nonce: bool,
     flip_attest_bit_after_signing: bool,
+    /// The challenge asks for PCRs {0, 4} while the quote covers the approved {0, 4, 7} (CT-ID-61, 0.16: the request
+    /// travels in the challenge).
     request_other_selection: bool,
+    /// The caller also passes a `requested` beside the challenge's own request (CT-ID-61: one source only).
+    caller_requested: bool,
     pcr_outside_references: bool,
     below_floor: bool,
     bluefield_class: bool,
@@ -561,6 +566,12 @@ impl World {
     fn run(&mut self, f: Fault) -> Result<VerifiedEvidence, VerifyError> {
         let id = self.next_id;
         self.next_id += 1;
+        // The verifier's choice (0.16): exactly the approved reference set's PCRs, as the issuing verifier derives it.
+        let pcrs = if f.request_other_selection {
+            PcrSelection::from_indices(&SELECTION[..2]).unwrap()
+        } else {
+            PcrSelection::from_reference_set(&self.refs).unwrap()
+        };
         let challenge = self
             .store
             .issue(
@@ -569,6 +580,7 @@ impl World {
                     node: NODE,
                     purpose: ChallengePurpose::Boot,
                     format: EvidenceFormat::Tpm20QuoteV1,
+                    request: EvidenceRequest::Tpm2Quote { pcrs },
                     verifier: 1,
                     policy_generation: 1,
                 },
@@ -620,11 +632,9 @@ impl World {
             vendor_cert_chain: vec![b"ak-cert".to_vec(), b"pinned-test-root".to_vec()],
             forwarder_sig,
         };
-        let requested = if f.request_other_selection {
-            requested_task(&SELECTION[..2])
-        } else {
-            requested_task(&SELECTION)
-        };
+        // Since 0.16 check 6 reads the challenge; a caller value beside it is a second source and is refused.
+        let caller = requested_task(&SELECTION);
+        let requested = f.caller_requested.then_some(&caller);
         let class: String = if f.bluefield_class { BF3 } else { GENERIC }.into();
         let chain = TestAkChain {
             ak_pub: self.ak.public_key().as_ref().to_vec(),
@@ -652,7 +662,7 @@ impl World {
             bundle_digest: &digest_bytes,
             parser: &Tpm20QuoteV1Parser,
             chain: &chain,
-            requested: &requested,
+            requested,
             references: &self.refs,
             association: &self.association,
         };
@@ -735,6 +745,60 @@ fn ct_id_60_pipeline_signer_binding_and_trust_root() {
         (IdCode::CertChainInvalid, 4)
     );
     assert!(w.run(Fault::default()).is_ok(), "the PRESERVE still holds");
+}
+
+/// CT-ID-61 (0.16), pipeline part: check 6 compares the quoted selection with the selection the single-use challenge
+/// carries. DENY: a challenge asking for {0, 4} against a quote over {0, 4, 7}, with no caller value to fall back on;
+/// and a caller `requested` beside the challenge's request (here equal to the quote's own selection, so a check that
+/// read the caller's value would pass). PRESERVE: the challenge built from the approved reference set admits the
+/// honest quote, before and after.
+#[test]
+fn ct_id_61_pipeline_check_6_reads_the_challenge() {
+    let mut w = World::new();
+    assert!(w.run(Fault::default()).is_ok());
+    assert_eq!(
+        denied(w.run(Fault {
+            request_other_selection: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceTaskMismatch, 6)
+    );
+    assert_eq!(
+        denied(w.run(Fault {
+            caller_requested: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceTaskMismatch, 6)
+    );
+    assert!(w.run(Fault::default()).is_ok(), "the PRESERVE still holds");
+}
+
+/// CT-ID-61 (0.16), marshal part, against the independent reference: the `TPMS_PCR_SELECTION` inside each committed
+/// vector quote (built by `tools/fixture-ref/tpm2_quote_ref.py` from Part 2) equals `PcrSelection::marshal` of the
+/// same selection. The offset is walked here from the Part 2 `TPMS_ATTEST` layout, not by the parser under test.
+#[test]
+fn ct_id_61_marshal_matches_the_reference_quotes() {
+    let mut checked = 0;
+    for (name, selection) in [
+        ("v-eight-pcrs", (0u8..8).collect::<Vec<u8>>()),
+        ("v-one-pcr", vec![0]),
+    ] {
+        let c = vectors().1.into_iter().find(|c| c.name == name).unwrap();
+        let att = attest_of(&c.container);
+        // magic 4 ‖ type 2 ‖ qualifiedSigner (u16 size ‖ bytes)
+        let mut at = 6;
+        let signer_len = usize::from(u16::from_be_bytes([att[at], att[at + 1]]));
+        at += 2 + signer_len;
+        // extraData (u16 size ‖ 32 bytes) ‖ clockInfo 17 ‖ firmwareVersion 8 ‖ TPML_PCR_SELECTION count u32 = 1
+        let extra_len = usize::from(u16::from_be_bytes([att[at], att[at + 1]]));
+        at += 2 + extra_len + 17 + 8;
+        assert_eq!(&att[at..at + 4], &[0, 0, 0, 1], "{name}: one bank");
+        at += 4;
+        let want = PcrSelection::from_indices(&selection).unwrap().marshal();
+        assert_eq!(&att[at..at + 6], &want[..], "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
 }
 
 #[test]

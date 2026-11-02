@@ -17,19 +17,21 @@ use aws_lc_rs::digest::{SHA256, digest};
 use crate::attest::{
     EvidenceParser, ParseError, ParsedEvidence, SigAlg, SignerKey, TaskCorrelation,
 };
-use crate::evidence::EvidenceFormat;
+use crate::evidence::{EvidenceFormat, pcr_target};
 use crate::policy::Measurement;
+
+/// `TPM_ALG_SHA256`, also the measurement algorithm code of a PCR [`Measurement`]; defined beside the challenge's
+/// `PcrSelection` (SEAM-13 0.16), which is not feature-gated.
+pub use crate::evidence::TPM_ALG_SHA256;
+/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 0.13); defined beside the challenge (0.16).
+pub use crate::evidence::TPM2_QUOTE_TASK_ID as QUOTE_TASK_ID;
 
 /// `TPM_GENERATED_VALUE`: every TPM-produced attestation structure starts with it.
 pub const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
 /// `TPM_ST_ATTEST_QUOTE`.
 pub const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
-/// `TPM_ALG_SHA256`, also the measurement algorithm code of a PCR [`Measurement`].
-pub const TPM_ALG_SHA256: u16 = 0x000B;
 /// `TPM_ALG_ECDSA`.
 pub const TPM_ALG_ECDSA: u16 = 0x0018;
-/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 0.13).
-pub const QUOTE_TASK_ID: &str = "tpm2-quote";
 
 /// `sizeof(TPMU_NAME)`: the largest `TPM2B_NAME` body.
 const MAX_NAME: usize = 68;
@@ -108,13 +110,13 @@ impl EvidenceParser for Tpm20QuoteV1Parser {
 }
 
 /// The check-6 correlation for a quote over `selected` SHA-256 PCRs (ascending indices): `tpm2-quote` and
-/// `sha256:<comma-separated indices>`. The verifier builds `VerifyInputs.requested` with this from the selection it
-/// asked for, and the parser reports the selection the quote actually covers, so a different selection fails check 6.
+/// `sha256:<comma-separated indices>`. The parser reports the selection the quote actually covers with it; since 0.16
+/// check 6 builds the requested side from the challenge's `PcrSelection` with the same formatting, so a different
+/// selection fails check 6.
 pub fn requested_task(selected: &[u8]) -> TaskCorrelation {
-    let list: Vec<String> = selected.iter().map(u8::to_string).collect();
     TaskCorrelation {
         task_id: QUOTE_TASK_ID.to_owned(),
-        target: format!("sha256:{}", list.join(",")),
+        target: pcr_target(selected),
     }
 }
 

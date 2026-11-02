@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-13-service-identity.md`).
-pub const SEAM_VERSION: &str = "0.15";
+pub const SEAM_VERSION: &str = "0.16";
 
 #[cfg(feature = "verifier")]
 pub mod attest;

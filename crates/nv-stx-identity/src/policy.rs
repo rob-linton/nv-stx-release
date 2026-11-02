@@ -58,6 +58,12 @@ impl ReferenceSet {
         })
     }
 
+    /// The approved measurements, ascending by index (SEAM-13 0.16: a TPM challenge's PCR selection is built from
+    /// them, `evidence::PcrSelection::from_reference_set`).
+    pub fn measurements(&self) -> impl Iterator<Item = &Measurement> {
+        self.measurements.values()
+    }
+
     /// The security-version floor.
     pub const fn security_version_floor(&self) -> u64 {
         self.security_version_floor

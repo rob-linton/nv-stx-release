@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-13 / service-identity / ID |
-| Version | 0.15 (draft for M0 freeze) |
+| Version | 0.16 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-service-identity/SKILL.md` |
@@ -185,7 +185,7 @@ crates/nv-stx-identity/              # [package.metadata.nv-stx] seams-owned = [
   src/floors.rs                      # IdentityFloors, FloorStore trait (monotonic, crash-safe)
   src/trust.rs                       # TrustBundle, anchors, plane CAs, verifier member certs
   src/claims.rs                      # ClaimKey registry, Claim, Coverage; re-exports nv_stx_types::ClaimClass
-  src/evidence.rs                    # Challenge, EvidenceBundle, EvidenceSource trait
+  src/evidence.rs                    # Challenge, EvidenceBundle, EvidenceSource trait; (0.16) EvidenceRequest, PcrSelection
   src/attest.rs                      # AttestationProvider trait, VerifiedClaims      (feature "verifier")
   src/policy.rs                      # AdmissionPolicy trait, PolicyDocument, ReferenceSet
   src/decision.rs                    # Device/ServiceAdmissionDecision, COSE codec, DecisionVerifier
@@ -627,6 +627,7 @@ pub struct Challenge {
     pub node: NodeId,
     pub purpose: ChallengePurpose,       // Enrollment | Boot | Refresh | FirmwareChange | Replacement | PostUpdate | Bootstrap
     pub format: EvidenceFormat,          // what the verifier expects from this node's admitted hardware class
+    pub request: EvidenceRequest,        // (0.16) what the collector must produce beyond the nonce; fits `format`
     pub issued_at_ms: u64,               // verifier clock
     pub expires_at_ms: u64,              // issued_at + identity.challenge_ttl_s (default 120 s)
     pub verifier: VerifierMemberId,
@@ -638,6 +639,11 @@ pub enum EvidenceFormat {
     Bf4Pending,                          // no schema yet: always ID_UNSUPPORTED_EVIDENCE_FORMAT (MVP §3 L272)
     DevelopmentNone,                     // development trust domain only; yields no HardwareMeasured claims
     Tpm20QuoteV1,                        // (0.13) generic-host TPM 2.0 / NitroTPM quote, container v1 (§3.27.1 item 1)
+}
+#[non_exhaustive]
+pub enum EvidenceRequest {               // (0.16) issued only if it fits the format (IssueError::RequestMismatch)
+    None,                                // Bf3SpdmRedfishV1 (its Redfish task is created at collection), Bf4Pending, DevelopmentNone
+    Tpm2Quote { pcrs: PcrSelection },    // Tpm20QuoteV1 only: SHA-256 bank, PCRs 0-23, non-empty (§3.27.1 item 1)
 }
 pub struct EvidenceBundle {
     pub id: EvidenceId,
@@ -1887,11 +1893,29 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
        or a public area on one side only also fails. Both come from the same bytes, so a chain step cannot pair one
        AK's name with another key;
      - row 6 compares task `tpm2-quote` and target `sha256:<ascending PCR indices>` of the quoted selection with the
-       selection the verifier requested;
+       selection the verifier requested, which (0.16) is the selection the single-use challenge carries;
      - row 7 compares the PCR values (index = PCR index, algorithm `0x000B`) with the reference set, and
        `firmwareVersion` with the security-version floor.
    - The parser never answers "not qualified": no `HardwareClass` row admits the format until its qualification row
      exists (item 3), so check 1 refuses it first.
+   - (0.16) **Challenge-side PCR selection** (`evidence::PcrSelection`, `EvidenceRequest`; CT-ID-61) [PROPOSED]:
+     - **The choice.** The verifier asks for exactly the PCRs of the class's approved reference set
+       (`PcrSelection::from_reference_set`), since row 7 compares the quoted values with that set exactly. Every
+       approved measurement must be a SHA-256 bank PCR (algorithm `0x000B`, index 0-23, a 32-byte digest), or the
+       set is not a TPM reference set and no challenge is built from it. Which PCRs a qualified boot chain covers is
+       qualify in M0, per platform (item 2); this rule only says the challenge follows the approved set.
+     - **The carrier.** The challenge carries the selection (`Challenge.request = Tpm2Quote { pcrs }`), so the request
+       travels inside the single-use, node-bound challenge (INV-ID-06) and reaches the agent's collector with the
+       nonce. `PcrSelection` is not feature-gated; its `marshal` is the `TPMS_PCR_SELECTION` (Part 2: `hash`
+       `0x000B`, `sizeofSelect` 3, bit j of byte i = PCR 8i+j) the collector sends as the single entry of the quote's
+       `TPML_PCR_SELECTION`.
+     - **Issue.** A challenge is issued only with a request that fits its format: `Tpm20QuoteV1` needs a selection,
+       every other format none (`IssueError::RequestMismatch`, a caller defect with no wire code, like
+       `DuplicateId`; nothing is stored).
+     - **Row 6.** For a challenge that carries a request, row 6 reads it from the challenge taken at row 2 and never
+       from the caller. `VerifyInputs.requested` is only for a challenge without one (BF3). Exactly one of the two
+       must be present, else `ID_EVIDENCE_TASK_MISMATCH`, so the two sources can never disagree silently. A quote
+       over any other selection, smaller, larger or different, fails row 6.
    - (0.15) **AK public area v1** (`tpm2::AkPublic`, CT-ID-60) [PROPOSED]. A marshalled `TPMT_PUBLIC` (TPM 2.0 Part
      2) with `type` `TPM_ALG_ECC` (`0x0023`); `nameAlg` `TPM_ALG_SHA256`; `objectAttributes` with `fixedTPM` (bit 1),
      `fixedParent` (4), `sensitiveDataOrigin` (5), `restricted` (16) and `sign` (18) set and `decrypt` (17) clear;
@@ -2265,6 +2289,7 @@ actions.
 | CT-ID-58 | (0.13) `Tpm20QuoteV1` container v1 parser and its §3.8 mapping (§3.27.1 item 1), on specification vectors, not captured evidence (CT-ID-54 stays open). Oracle: `tests/vectors/tpm2-quote-v1.txt`, written by the independent reference `tools/fixture-ref/tpm2_quote_ref.py` from the TPM 2.0 Part 2 layouts with a published test-only AK (`--check` reproduces it and re-verifies every signature). **Parser PRESERVE:** one, eight and sparse PCR selections, a 68-byte and an empty `qualifiedSigner`, `r` with its high bit set, padded with a leading zero, and sent short each parse to the reference nonce offset, firmware version, selection and PCR values, and the DER signature verifies with the AK. **Parser DENY**, each `Malformed`: wrong magic or type; `extraData` of 31 or 33 bytes; a 69-byte signer; `safe` = 2; two banks; a SHA-1 bank; `sizeofSelect` 4; an empty selection; a 31-byte `pcrDigest`; trailing bytes in the attest, the signature or the container; RSA or SHA-384 signatures; `r` of 0 or 33 bytes; a PCR list missing, adding, reordering, duplicating or changing a value; overrunning lengths; and every truncation of a valid quote. **Pipeline** (through `verify_evidence`; the test-time quote builder is pinned to the reference attest): PRESERVE admits the honest quote with its measurements; DENY a wrong nonce (row 3), one attest bit flipped after signing (row 5), another requested selection (row 6), a signed PCR value outside the reference set and a firmware version below the floor (row 7), a bluefield class (row 1) and a truncated container (row 3) | unit / golden-vector |
 | CT-ID-59 | (0.14) File-backed `ServiceKeyStore` and activation key material (§3.5 baseline items 1–4; INV-ID-13, INV-ID-14; OD-ID-14). **DENY:** a store directory with group or other permission bits; a key file with mode other than 0600; a symlinked key file; a second `generate` of an existing name, which leaves the first key unchanged; a second `activate` over an existing `mk`, which leaves `mk` unchanged and creates no new `NodeId`; `Debug` of the store and of the activation result shows no private key bytes. **PRESERVE:** a generated key survives a new store handle over the same directory; its `sign` output verifies under `public_key_spki` with aws-lc-rs's verifier; `derive_secret` is deterministic per key and info and differs between keys and between infos; two activations in fresh stores give different non-zero `NodeId`s; the activation fingerprint equals `NodeFingerprint::compute(node_id, spki)`. **Falsification:** removing the mode check fails the 0600 DENY test, and replacing the no-replace link with a rename fails the second-`generate` test | unit (the real-card store qualification stays with OD-ID-14's WP-D0-05 card run, DCR) |
 | CT-ID-60 | (0.15) AK public area v1 and the signer binding (INV-ID-53). Oracle: `tests/vectors/tpm2-ak-public-v1.txt`, written by `tools/fixture-ref/tpm2_quote_ref.py --print-ak` from the Part 2 `TPMT_PUBLIC` layout (`--check` reproduces it). **Parser PRESERVE:** the test AK, with and without an `authPolicy`, without `userWithAuth`, and with a 31-byte x parse to the reference TPM name and SEC 1 point. **Parser DENY**, each `Malformed`: RSA type; SHA-1 `nameAlg`; each of `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `restricted`, `sign` cleared; `decrypt` set; a 31-byte policy; AES symmetric; ECDAA scheme; SHA-384 scheme hash; P-384 curve; a KDF set; an empty x; a 33-byte y; a trailing byte; truncation (every prefix); empty. **Pipeline** (CT-ID-58's world; the test AK public area builder is pinned to the reference's `v-ak`): PRESERVE a quote naming its own AK with the root `tpm-vendor` and `aws` returned as reached; DENY a quote naming another AK (row 5), a chain pairing another AK's public area with the signing key (row 5), a chain with no public area for a signer-named quote (row 5), and a chain naming no root (row 4) | unit / golden-vector |
+| CT-ID-61 | (0.16) Challenge-side PCR selection (§3.27.1 item 1; INV-ID-06). **Selection:** DENY empty, index 24 and a duplicate; PRESERVE PCRs 0-23 and ascending `indices()` from any order. **Marshal:** `marshal` equals the `TPMS_PCR_SELECTION` inside the `v-eight-pcrs` and `v-one-pcr` quotes of `tests/vectors/tpm2-quote-v1.txt` (the independent reference `tools/fixture-ref/tpm2_quote_ref.py`; the offset is walked in the test from the Part 2 `TPMS_ATTEST` layout, not by the parser), and {0, 7, 8, 23} gives the hand-derived `00 0B 03 81 01 80`. **From the reference set:** DENY a measurement outside the SHA-256 bank, index 24 or 300, and a 31-byte digest; PRESERVE exactly the set's indices. **Issue:** DENY `Tpm20QuoteV1` without a selection, and a selection on a BF3 or `DevelopmentNone` challenge (`RequestMismatch`, the ID stays free); PRESERVE each fitting pair, carried by the challenge; the request is part of the challenge's equality. **Pipeline** (CT-ID-58's world, the challenge built from the approved set): PRESERVE the honest quote; DENY at row 6 a challenge asking for {0, 4} against a quote over the approved {0, 4, 7}, a caller `requested` beside the challenge's request (equal to the quote's own selection, so a row 6 that read the caller would pass), and a BF3 challenge with no caller task (`ct_id_05_pipeline_negatives`). **Falsification:** row 6 falling back to the caller's value fails the pipeline DENY; reversed bit order in `marshal` fails both marshal tests | unit / golden-vector |
 
 ## 11 Related seams
 
@@ -2579,3 +2604,4 @@ A change to this seam updates, in the same change set:
 | 0.13 | 2 November 2026 | D35.2 slice 2a (lane nv-stx7, owner; reviewer nv-stx), the verifier side of `Tpm20QuoteV1`, with no TPM needed. §3.8: `EvidenceFormat::Tpm20QuoteV1`, and the INV-ID-52 rule that an admission row stays within its class's deployment profile, refused when the row is added (`AdmissionRowError::ProfileMismatch`; `IdentityTypes::class_profile`, `DeploymentProfile`). §3.27.1 item 1: container v1, the parser rules and the §3.8 check mapping (task `tpm2-quote`, target `sha256:<indices>`, PCR measurements with algorithm `0x000B`, `firmwareVersion` as the security version). §3.2: `src/tpm2/` under feature `verify-tpm` (implies `verifier`), also in the §11 SEAM-01 row. §3.27 table: the generic-host `EvidenceFormat` cell. INV-ID-52 row: the enforcement point. CT-ID-55: the admission-table part now runs. **Added:** CT-ID-58 (parser and pipeline on specification vectors from the independent reference `tools/fixture-ref/tpm2_quote_ref.py`). No `HardwareClass` row admits the format: AK/EK binding, the TPM `ChainVerifier`, the challenge-side PCR selection and `qualifiedSigner` matching are slice 2b, and agent collection and the TPM-resident `MK` are slice 2c (OD-ID-27). CT-ID-54 stays open until qualification fixtures exist |
 | 0.14 | 3 November 2026 | WP-D0-05 slice S1a (lane nv-stx3; HELD for the SEAM-13 owner's review). §3.5 gains the file-backed `ServiceKeyStore` baseline, the store OD-ID-14 closed at "file 0600 under the role uid". **Store rules:** an owner-only directory; one 0600 PKCS#8 file per key, a symlink or other mode refused; created once through `O_EXCL`, `fsync`, a no-replace `link(2)` and a directory `fsync`. **Surface:** `public_key_spki`, `sign` and `derive_secret` (HKDF-SHA256 over the PKCS#8 document, used for `floor_mac`); no private bytes leave it, and buffers are zeroized. **`node::activate`:** generates `MK` and the 16 `NodeId` bytes; a second activation over an existing `mk` is `AlreadyActivated` (INV-ID-13). The floors record (0x8013) is the next slice, waiting for SEAM-19 `NodeMode`. New CT-ID-59 (unit). §13 item 5 asks SEAM-01 for an nv-stx-agent `mint-ids` grant for kind 0x0010 `NodeId`, because SEAM-02 §3.2 names the agent as its issuer but SEAM-01's `[mint]` table does not grant it. `nv-stx-identity` `SEAM_VERSION` = 0.14. No INV, OD or [ARCH] statement changed |
 | 0.15 | 3 November 2026 | D35.2 slice 2b (lane nv-stx7, owner; reviewer nv-stx, whose #421 review asked for the AK binding as a precondition of the first qualification row; with SEAM-22 0.13; numbered after #433's 0.14 and CT-ID-59). §3.27.1 item 1: **AK public area v1** (`TPMT_PUBLIC` of a restricted, fixedTPM, fixedParent, sensitiveDataOrigin, non-decrypting P-256 ECDSA/SHA-256 key; name `0x000B ‖ SHA-256`), and the row 4/5 mapping now binds `qualifiedSigner` to the verifying AK (name and point both derived from the chain step's public area by the parser, `EvidenceParser::signer_key`) and needs the chain's trust root. §3.8 `VerifiedClaims` gains `trust_root`. §3.27.1 item 8: the value exists from verification on (`evidence::TrustRoot`, not feature-gated). **Added:** INV-ID-53, CT-ID-60 (independent AK vectors `tests/vectors/tpm2-ak-public-v1.txt`; pipeline half in CT-ID-58's world). Still not done here: the EK chain and credential activation (the real TPM `ChainVerifier`, qualify in M0), the challenge-side PCR selection, the decision codec; no `HardwareClass` row admits the format |
+| 0.16 | 3 November 2026 | D35.2 slice 3a (lane nv-stx7, owner; reviewer nv-stx; XO order of 3 November 2026). §3.27.1 item 1: **challenge-side PCR selection.** The verifier asks for exactly the PCRs of the class's approved reference set (`evidence::PcrSelection`, SHA-256 bank, PCRs 0-23, non-empty; its `marshal` is the Part 2 `TPMS_PCR_SELECTION`). The single-use challenge carries it (§3.8 `Challenge.request`, `EvidenceRequest`), a challenge is issued only with a request that fits its format (`IssueError::RequestMismatch`), and row 6 reads the request from the challenge taken at row 2, never from the caller. `VerifyInputs.requested` is now optional and only for a challenge without a request (BF3); exactly one source must be present. **Added:** CT-ID-61 (marshal against the independent reference's vector quotes). No INV, OD, error code, ID kind or [ARCH] statement changed; INV-ID-06 gains this enforcement point. Still not done: the EK chain and credential activation (qualify in M0), the agent's TPM collector, the decision codec (slice 3b); no `HardwareClass` row admits the format |
