@@ -19,6 +19,8 @@ nv-stx-types = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls = { workspace = true }
 rustls-webpki = { workspace = true }
+# keystore: every in-memory copy of a PKCS#8 private key document is zeroized on drop (SEAM-13 §3.5 baseline, 0.14)
+zeroize = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

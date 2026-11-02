@@ -1908,6 +1908,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-webpki",
+ "zeroize",
 ]
 
 [[package]]

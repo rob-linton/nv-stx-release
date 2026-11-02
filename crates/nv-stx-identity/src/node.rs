@@ -232,6 +232,96 @@ fn crockford_decode_256(values: &[u8; DISPLAY_CHARS]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Name of the card management key `MK` in the agent's role key store (SEAM-13 §3.5 baseline item 4).
+pub const MK_KEY_NAME: &str = "mk";
+
+/// The key material and identity bytes one activation produces (SEAM-13 §3.5 steps 1–2 and the key half of step
+/// 3). The node ID is the 16 random bytes SEAM-02 §3.2 types as `NodeId` in nv-stx-agent (§3.5 baseline item 6).
+#[derive(Clone)]
+pub struct ActivatedIdentity {
+    /// The 16 non-zero `NodeId` bytes.
+    pub node_id: [u8; 16],
+    /// The key epoch of the first `MK`: always 1.
+    pub key_epoch: u64,
+    /// The `MK` algorithm (OD-ID-02).
+    pub algorithm: &'static str,
+    /// The `MK` public key, DER SubjectPublicKeyInfo.
+    pub mk_spki_der: Vec<u8>,
+    /// `NodeFingerprint::compute(node_id, mk_spki_der)`.
+    pub fingerprint: NodeFingerprint,
+}
+
+impl fmt::Debug for ActivatedIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Public material only: the private MK never leaves the key store (SEAM-13 INV-ID-14).
+        f.debug_struct("ActivatedIdentity")
+            .field("fingerprint", &self.fingerprint.display())
+            .field("key_epoch", &self.key_epoch)
+            .field("algorithm", &self.algorithm)
+            .finish()
+    }
+}
+
+/// Why activation failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ActivationError {
+    /// An `MK` already exists in the store: activation never creates a second `NodeId` or `MK` (INV-ID-13).
+    AlreadyActivated,
+    /// The system CSPRNG failed.
+    Random,
+    /// The key store refused or failed.
+    KeyStore(crate::keystore::KeyStoreError),
+    /// The fingerprint could not be computed.
+    Fingerprint(FingerprintError),
+}
+
+impl fmt::Display for ActivationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActivationError::AlreadyActivated => f.write_str("card already activated: MK exists"),
+            ActivationError::Random => f.write_str("system CSPRNG failed"),
+            ActivationError::KeyStore(e) => write!(f, "key store: {e}"),
+            ActivationError::Fingerprint(e) => write!(f, "fingerprint: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ActivationError {}
+
+/// Activates a card identity in `store` (SEAM-13 §3.5 baseline item 4): draws the 16 `NodeId` bytes from the
+/// system CSPRNG (an all-zero draw is retried), creates `MK` once, and returns the public identity. An existing
+/// `MK` is [`ActivationError::AlreadyActivated`] and is left unchanged.
+pub fn activate(
+    store: &impl crate::keystore::ServiceKeyStore,
+) -> Result<ActivatedIdentity, ActivationError> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut node_id = [0u8; 16];
+    // aws-lc seeds from getrandom(2), which blocks until the kernel CSPRNG is initialised (§3.5 step 1).
+    while node_id == [0u8; 16] {
+        rng.fill(&mut node_id)
+            .map_err(|_| ActivationError::Random)?;
+    }
+    // SEAM-13 INV-ID-13: one MK and one NodeId per card; the key store's no-replace create is the guard.
+    let mk_spki_der = match store.generate(MK_KEY_NAME) {
+        Ok(spki) => spki,
+        Err(crate::keystore::KeyStoreError::Exists) => {
+            return Err(ActivationError::AlreadyActivated);
+        }
+        Err(e) => return Err(ActivationError::KeyStore(e)),
+    };
+    let fingerprint =
+        NodeFingerprint::compute(&node_id, &mk_spki_der).map_err(ActivationError::Fingerprint)?;
+    Ok(ActivatedIdentity {
+        node_id,
+        key_epoch: 1,
+        algorithm: crate::keystore::KEY_ALGORITHM,
+        mk_spki_der,
+        fingerprint,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
