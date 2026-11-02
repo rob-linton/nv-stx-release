@@ -1,0 +1,299 @@
+//! DEV-0 operation classification, path-style (SEAM-07 §3.8; the §9 DEV-0 row, plus same-namespace CopyObject per
+//! DEV-0 OQ-D0-14).
+//!
+//! Anything outside the subset is [`Classified::NotImplemented`], answered `501`. That covers another operation, any
+//! query parameter the operation does not take, another method, and DEV-1 features such as ListObjects v1,
+//! DeleteObjects, versions and response overrides. Nothing outside the manifest succeeds silently or becomes a no-op
+//! (INV-S3-22).
+//!
+//! **The path is classified after its single decoding** ([`crate::http::pct::decode_once`], SEAM-07 §3.6.2). SigV4
+//! decodes once and re-encodes with `/` kept, so `/b%2Fk` and `/b/k` verify under one signature. Splitting the raw path
+//! would let a request signed as `PUT /b/k` (PutObject) classify as a bucket operation on `b%2Fk`. Classifying the
+//! decoded path gives both encodings one answer. The bucket and key returned are slices of that decoded path.
+//!
+//! Query names are matched as received. That is safe because it fails closed: each operation that takes parameters
+//! has an exact allow-list and every other operation takes none, so an encoded name such as `upload%49d` is
+//! [`Classified::NotImplemented`], never another operation.
+//!
+//! Virtual-hosted-style addressing needs the endpoint binding (SEAM-07 §3.5) and comes with it (P5).
+
+/// The DEV-0 operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    ListBuckets,
+    CreateBucket,
+    DeleteBucket,
+    HeadBucket,
+    ListObjectsV2,
+    PutObject,
+    CopyObject,
+    GetObject,
+    HeadObject,
+    DeleteObject,
+    CreateMultipartUpload,
+    UploadPart,
+    CompleteMultipartUpload,
+    AbortMultipartUpload,
+}
+
+/// The classification of one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Classified<'a> {
+    Op {
+        op: Op,
+        /// The bucket: the decoded path's first segment.
+        bucket: Option<&'a [u8]>,
+        /// The key: everything after the bucket's `/` in the decoded path.
+        key: Option<&'a [u8]>,
+    },
+    /// Outside the DEV-0 subset: `501 NotImplemented`.
+    NotImplemented,
+}
+
+/// The query parameters ListObjectsV2 accepts besides `list-type=2`.
+const LIST_V2_PARAMS: &[&[u8]] = &[
+    b"continuation-token",
+    b"delimiter",
+    b"encoding-type",
+    b"fetch-owner",
+    b"max-keys",
+    b"prefix",
+    b"start-after",
+];
+
+/// Query parameter names and values, raw. `x-id` (an SDK routing hint, never authority) is dropped.
+fn params(query: Option<&[u8]>) -> Vec<(&[u8], Option<&[u8]>)> {
+    query
+        .unwrap_or_default()
+        .split(|b| *b == b'&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.iter().position(|b| *b == b'=') {
+            Some(eq) => (
+                p.get(..eq).unwrap_or_default(),
+                p.get(eq.saturating_add(1)..),
+            ),
+            None => (p, None),
+        })
+        .filter(|(n, _)| *n != b"x-id")
+        .collect()
+}
+
+fn names_within(ps: &[(&[u8], Option<&[u8]>)], allowed: &[&[u8]]) -> bool {
+    ps.iter().all(|(n, _)| allowed.contains(n))
+}
+
+fn has(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
+    ps.iter().any(|(n, _)| *n == name)
+}
+
+/// Classify a request from its method, its **once-decoded** path, its raw query and whether `x-amz-copy-source` is
+/// present.
+pub fn classify<'a>(
+    method: &[u8],
+    decoded_path: &'a [u8],
+    query: Option<&[u8]>,
+    copy_source: bool,
+) -> Classified<'a> {
+    let ps = params(query);
+    let Some(rest) = decoded_path.strip_prefix(b"/") else {
+        return Classified::NotImplemented;
+    };
+    let (bucket, key) = match rest.iter().position(|b| *b == b'/') {
+        Some(slash) => (
+            rest.get(..slash).unwrap_or_default(),
+            rest.get(slash.saturating_add(1)..).unwrap_or_default(),
+        ),
+        None => (rest, &b""[..]),
+    };
+    let none: &[&[u8]] = &[];
+    let op = match (bucket.is_empty(), key.is_empty()) {
+        // The service.
+        (true, true) => match method {
+            b"GET" if ps.is_empty() => Op::ListBuckets,
+            _ => return Classified::NotImplemented,
+        },
+        (true, false) => return Classified::NotImplemented,
+        // A bucket.
+        (false, true) => match method {
+            b"PUT" if ps.is_empty() => Op::CreateBucket,
+            b"DELETE" if ps.is_empty() => Op::DeleteBucket,
+            b"HEAD" if ps.is_empty() => Op::HeadBucket,
+            b"GET"
+                if ps
+                    .iter()
+                    .any(|(n, v)| *n == b"list-type" && *v == Some(&b"2"[..]))
+                    && ps
+                        .iter()
+                        .filter(|(n, _)| *n != b"list-type")
+                        .all(|(n, _)| LIST_V2_PARAMS.contains(n)) =>
+            {
+                Op::ListObjectsV2
+            }
+            _ => return Classified::NotImplemented,
+        },
+        // An object.
+        (false, false) => match method {
+            b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
+                match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
+                    (false, false, false) => Op::PutObject,
+                    (false, false, true) => Op::CopyObject,
+                    (true, true, false) => Op::UploadPart,
+                    // UploadPartCopy is DEV-1; half a multipart pair is not an operation.
+                    _ => return Classified::NotImplemented,
+                }
+            }
+            b"GET" if names_within(&ps, none) => Op::GetObject,
+            b"HEAD" if names_within(&ps, none) => Op::HeadObject,
+            b"DELETE" if ps.is_empty() => Op::DeleteObject,
+            b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
+                Op::AbortMultipartUpload
+            }
+            b"POST" if names_within(&ps, &[b"uploads"]) && has(&ps, b"uploads") => {
+                Op::CreateMultipartUpload
+            }
+            b"POST" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
+                Op::CompleteMultipartUpload
+            }
+            _ => return Classified::NotImplemented,
+        },
+    };
+    Classified::Op {
+        op,
+        bucket: (!bucket.is_empty()).then_some(bucket),
+        key: (!key.is_empty()).then_some(key),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(m: &str, p: &str, q: Option<&str>, copy: bool) -> Option<Op> {
+        match classify(m.as_bytes(), p.as_bytes(), q.map(str::as_bytes), copy) {
+            Classified::Op { op, .. } => Some(op),
+            Classified::NotImplemented => None,
+        }
+    }
+
+    #[test]
+    fn each_dev0_operation_classifies() {
+        for (m, p, q, copy, want) in [
+            ("GET", "/", None, false, Op::ListBuckets),
+            ("PUT", "/b", None, false, Op::CreateBucket),
+            ("DELETE", "/b/", None, false, Op::DeleteBucket),
+            ("HEAD", "/b", None, false, Op::HeadBucket),
+            (
+                "GET",
+                "/b",
+                Some("list-type=2&prefix=a&max-keys=10"),
+                false,
+                Op::ListObjectsV2,
+            ),
+            (
+                "PUT",
+                "/b/k/x",
+                Some("x-id=PutObject"),
+                false,
+                Op::PutObject,
+            ),
+            ("PUT", "/b/k", None, true, Op::CopyObject),
+            ("GET", "/b/k", None, false, Op::GetObject),
+            ("HEAD", "/b/k", None, false, Op::HeadObject),
+            ("DELETE", "/b/k", None, false, Op::DeleteObject),
+            (
+                "POST",
+                "/b/k",
+                Some("uploads"),
+                false,
+                Op::CreateMultipartUpload,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("partNumber=1&uploadId=u"),
+                false,
+                Op::UploadPart,
+            ),
+            (
+                "POST",
+                "/b/k",
+                Some("uploadId=u"),
+                false,
+                Op::CompleteMultipartUpload,
+            ),
+            (
+                "DELETE",
+                "/b/k",
+                Some("uploadId=u"),
+                false,
+                Op::AbortMultipartUpload,
+            ),
+        ] {
+            assert_eq!(op(m, p, q, copy), Some(want), "{m} {p} {q:?}");
+        }
+        // The key keeps every byte after the bucket's `/`, repeated slashes included: nothing is normalised.
+        assert_eq!(
+            classify(b"GET", b"/b/a/b//c", None, false),
+            Classified::Op {
+                op: Op::GetObject,
+                bucket: Some(b"b"),
+                key: Some(b"a/b//c")
+            }
+        );
+    }
+
+    #[test]
+    fn the_encodings_sigv4_treats_as_one_classify_as_one() {
+        use crate::http::pct::decode_once;
+        // SigV4 accepts one signature for both; classification of the decoded path must agree, so a request signed
+        // as PutObject cannot become a bucket operation by encoding its slash.
+        for (a, b) in [(&b"/b%2Fk"[..], &b"/b/k"[..]), (b"/b/a%2fb", b"/b/a/b")] {
+            let (da, db) = (decode_once(a).unwrap(), decode_once(b).unwrap());
+            assert_eq!(
+                classify(b"PUT", &da, None, false),
+                classify(b"PUT", &db, None, false),
+                "{a:?}"
+            );
+            assert!(matches!(
+                classify(b"PUT", &da, None, false),
+                Classified::Op {
+                    op: Op::PutObject,
+                    ..
+                }
+            ));
+        }
+        // An encoded query name fails closed: never another operation.
+        for q in ["upload%49d=u", "partNumber=1&upload%49d=u", "list-typ%65=2"] {
+            let path = if q.starts_with("list") { "/b" } else { "/b/k" };
+            for m in ["GET", "PUT", "POST", "DELETE"] {
+                assert_eq!(op(m, path, Some(q), false), None, "{m} {path}?{q}");
+            }
+        }
+        // The paired positive: the plain names classify.
+        assert_eq!(
+            op("DELETE", "/b/k", Some("uploadId=u"), false),
+            Some(Op::AbortMultipartUpload)
+        );
+    }
+
+    #[test]
+    fn everything_outside_the_subset_is_not_implemented() {
+        for (m, p, q, copy) in [
+            ("GET", "/b", None, false), // ListObjects v1 (DEV-1)
+            ("GET", "/b", Some("list-type=2&versions"), false), // a parameter ListObjectsV2 does not take
+            ("POST", "/b", Some("delete"), false),              // DeleteObjects (DEV-1)
+            ("GET", "/b", Some("acl"), false),                  // bucket subresources
+            ("PUT", "/b", Some("versioning"), false),
+            ("GET", "/b/k", Some("tagging"), false),
+            ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
+            ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
+            ("PUT", "/b/k", Some("partNumber=1&uploadId=u"), true), // UploadPartCopy (DEV-1)
+            ("PUT", "/b/k", Some("partNumber=1"), false),   // half a multipart pair
+            ("PATCH", "/b/k", None, false),
+            ("GET", "//k", None, false),
+            ("GET", "/", Some("max-buckets=5"), false),
+        ] {
+            assert_eq!(op(m, p, q, copy), None, "{m} {p} {q:?}");
+        }
+    }
+}
