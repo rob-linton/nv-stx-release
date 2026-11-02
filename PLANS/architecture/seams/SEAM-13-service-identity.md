@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-13 / service-identity / ID |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-service-identity/SKILL.md` |
@@ -671,6 +671,7 @@ pub struct VerifiedClaims {
     pub device_identity: DeviceIdentity, // from the NVIDIA chain
     pub claims: Vec<Claim>,              // HardwareMeasured from evidence + carried RuntimeObserved, never merged
     pub signature_algorithms: Vec<SigAlgReport>, // actual hardware-signature algorithms (MVP §3 L280)
+    pub trust_root: Option<TrustRoot>,   // (0.15) tpm-vendor | aws for Tpm20QuoteV1 (§3.27.1 item 8); None for NVIDIA
     pub collateral_generation: CollateralGeneration,
     pub reference_set: (ReferenceSetId, ReferenceSetGeneration),
 }
@@ -1865,8 +1866,8 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
      `u16` length ‖ `TPMS_ATTEST` ‖ `u16` length ‖ `TPMT_SIGNATURE` ‖ `u8` count ‖ count × (`u8` PCR index ‖
      32-byte SHA-256 PCR value), with nothing after. Anything else is `ID_EVIDENCE_MALFORMED` (row 3):
      - `TPMS_ATTEST`: `magic` = `TPM_GENERATED_VALUE` (`0xFF544347`); `type` = `TPM_ST_ATTEST_QUOTE` (`0x8018`);
-       `qualifiedSigner` at most 68 bytes (bounded and skipped in v1; matching it to the AK's name comes with the AK
-       binding); `extraData` exactly the 32-byte nonce; `clockInfo.safe` 0 or 1; `pcrSelect` exactly one SHA-256
+       `qualifiedSigner` at most 68 bytes (reported to the pipeline, which binds it to the AK's name, 0.15);
+       `extraData` exactly the 32-byte nonce; `clockInfo.safe` 0 or 1; `pcrSelect` exactly one SHA-256
        bank (`0x000B`) with `sizeofSelect` = 3 (PCRs 0-23) and a non-empty selection; a 32-byte `pcrDigest`; nothing
        after.
      - `TPMT_SIGNATURE`: `TPM_ALG_ECDSA` (`0x0018`) with `TPM_ALG_SHA256`, `r` and `s` each 1-32 bytes, converted to
@@ -1877,14 +1878,31 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
    - (0.13) **Check mapping** (§3.8 rows):
      - row 3 reads the nonce from `extraData` inside the signed `TPMS_ATTEST`, at the offset the parser reports (it
        moves with the length of `qualifiedSigner`);
-     - row 4 is the AK binding: the `ChainVerifier` yields the AK public key (the EK/AK procedure is qualify in M0);
-     - row 5 verifies the AK signature over `TPMS_ATTEST`;
+     - row 4 is the AK binding: the `ChainVerifier` yields the AK's point, its public area (`DeviceKey.signer_public`)
+       and the root it reached (`DeviceKey.trust_root`); (0.15) a chain that names no root is
+       `ID_CERT_CHAIN_INVALID` (the EK/AK procedure itself is qualify in M0);
+     - row 5 verifies the AK signature over `TPMS_ATTEST`, then (0.15, INV-ID-53) binds the signer: the parser derives
+       the AK's TPM name and point from the public area (AK public area v1, below); the point must equal the
+       verifying key and the name must equal `qualifiedSigner`, else `ID_EVIDENCE_SIGNATURE_INVALID`. A signer name
+       or a public area on one side only also fails. Both come from the same bytes, so a chain step cannot pair one
+       AK's name with another key;
      - row 6 compares task `tpm2-quote` and target `sha256:<ascending PCR indices>` of the quoted selection with the
        selection the verifier requested;
      - row 7 compares the PCR values (index = PCR index, algorithm `0x000B`) with the reference set, and
        `firmwareVersion` with the security-version floor.
    - The parser never answers "not qualified": no `HardwareClass` row admits the format until its qualification row
      exists (item 3), so check 1 refuses it first.
+   - (0.15) **AK public area v1** (`tpm2::AkPublic`, CT-ID-60) [PROPOSED]. A marshalled `TPMT_PUBLIC` (TPM 2.0 Part
+     2) with `type` `TPM_ALG_ECC` (`0x0023`); `nameAlg` `TPM_ALG_SHA256`; `objectAttributes` with `fixedTPM` (bit 1),
+     `fixedParent` (4), `sensitiveDataOrigin` (5), `restricted` (16) and `sign` (18) set and `decrypt` (17) clear;
+     `authPolicy` empty or 32 bytes; `symmetric` `TPM_ALG_NULL` (`0x0010`); `scheme` `TPM_ALG_ECDSA` with
+     `TPM_ALG_SHA256`; `curveID` `TPM_ECC_NIST_P256` (`0x0003`); `kdf` `TPM_ALG_NULL`; `unique` x and y each 1-32
+     bytes (left-padded to the 65-byte SEC 1 point); nothing after. Anything else is malformed. Its name is
+     `0x000B ‖ SHA-256(TPMT_PUBLIC bytes)` (34 bytes). **Why restricted:** a restricted signing key signs only digests
+     the TPM itself produced, so no caller can have the AK sign bytes that merely begin with `TPM_GENERATED_VALUE`.
+     Whether the AK really sits in the TPM holding the endorsement key is row 4's to prove (EK chain and credential
+     activation, qualify in M0). **The first `Tpm20QuoteV1` qualification row needs this binding** (nv-stx's #421
+     review).
 2. **Claims** (§3.6 registry):
    - `device.identity` is HardwareMeasured only when the EK chain reaches a pinned root of an admitted
      `HardwareClass`.
@@ -1918,7 +1936,10 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
    computing base. NitroTPM evidence says "AWS says this instance booted this image", and nothing reports it as
    independence from AWS. No decision codec exists yet, so the field's bytes are fixed with the decision codec. The
    threat model behind items 6 and 8 is `PLANS/implementation/notes/D35.2-addendum-threat-model-credential-custody.md`
-   §1 (T1-T8; T3 cloud operator, T4 host root).
+   §1 (T1-T8; T3 cloud operator, T4 host root). (0.15) The value exists from verification on:
+   `evidence::TrustRoot` (`TpmVendor` | `Aws`, not feature-gated so the KMS can name it), reported by the chain step
+   and returned in `VerifiedEvidence.trust_root`; a `Tpm20QuoteV1` without one fails row 4. SEAM-22's member custody
+   decision reads it (SEAM-22 §3.25.1, 0.13).
 7. **Evidence class.** Generic-host production evidence (CT-ID-54..57) is its own class (SEAM-01 §3.22). It never
    satisfies a card row, and a card result never satisfies it.
 
@@ -1994,6 +2015,7 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
 | INV-ID-50 | A secret ring travels only inside a signer-signed HPKE envelope addressed to the recipient's ring-recipient key (§3.12, §3.19). That key opens ring envelopes and does nothing else. The `svc` leaf key never performs ECDH or opens an envelope, and the recipient installs a generation only after the signer's signature verifies, the envelope opens, and the generation exceeds the installed one, which is persisted across a process restart | [ARCH] secrets use protected references and delivery channels (MVP §15 L1027); key release checks recipient identity and device admission (MVP §3 L269); suite, implementation and key separation [PROPOSED] (OD-ID-24) |
 | INV-ID-51 | An audit batch (`audit-seal`, §3.19.2) is signed only by the `svc` leaf of the stream's registered sealer role on the sealing node (`storage` for MD-backed streams, an admitted `agent` for the host journal, (0.8) `kms` for the KMS store K1; another role's leaf fails check (iii)), only over SEAM-18's domain-separated `seal_input`, and only while that leaf is valid at the sealer's clock; a reader judges the leaf at `sealed_unix_ns` with the batch's clock interval, so the batch stays verifiable after the leaf expires, an unqualified time is never a pass, and a revocation effective after sealing is reported, never re-judged | [ARCH] integrity-protected audit batches (MVP §16 L1091); signer set, encoding and after-expiry rule [PROPOSED] (SEAM-18 OD-TEL-14; CT-TEL-10) |
 | INV-ID-52 | A generic-host device decision never claims NVIDIA evidence, a `bluefield` `HardwareClass` never admits a TPM quote, and a generic `HardwareClass` never admits NVIDIA evidence; a generic node reaches production only through `Tpm20QuoteV1` (§3.27.1). (0.13) Enforced when an admission row is added: a row whose format is not one of its class's profile is refused (§3.8) | [ARCH] D35.2 (MVP §24 item 2; INV-ID-36) + [PROPOSED] format (0.11) and enforcement point (0.13) |
+| INV-ID-53 | (0.15) A `Tpm20QuoteV1` is accepted only when its `qualifiedSigner` equals the TPM name of the attestation key that verified it, with name and point derived from one AK public area v1 (a restricted, fixedTPM, fixedParent, sensitiveDataOrigin, non-decrypting P-256 ECDSA signing key), and only when its chain names the root it reached (§3.27.1 items 1 and 8) | [ARCH] fresh, device-bound evidence (MVP §3 L266; §18 L1323; MVP §24 item 2) + [PROPOSED] binding (0.15) |
 
 ## 5 Versioning and compatibility
 
@@ -2242,6 +2264,7 @@ actions.
 | CT-ID-57 | NitroTPM on EC2: a real `Tpm20QuoteV1` collection and verification on a qualified instance family; generic-host evidence class only; EC2 spend needs the operator's approval; an unhealthy bed (SEAM-19 §3.28 preflight) is NO DATA | generic-host |
 | CT-ID-58 | (0.13) `Tpm20QuoteV1` container v1 parser and its §3.8 mapping (§3.27.1 item 1), on specification vectors, not captured evidence (CT-ID-54 stays open). Oracle: `tests/vectors/tpm2-quote-v1.txt`, written by the independent reference `tools/fixture-ref/tpm2_quote_ref.py` from the TPM 2.0 Part 2 layouts with a published test-only AK (`--check` reproduces it and re-verifies every signature). **Parser PRESERVE:** one, eight and sparse PCR selections, a 68-byte and an empty `qualifiedSigner`, `r` with its high bit set, padded with a leading zero, and sent short each parse to the reference nonce offset, firmware version, selection and PCR values, and the DER signature verifies with the AK. **Parser DENY**, each `Malformed`: wrong magic or type; `extraData` of 31 or 33 bytes; a 69-byte signer; `safe` = 2; two banks; a SHA-1 bank; `sizeofSelect` 4; an empty selection; a 31-byte `pcrDigest`; trailing bytes in the attest, the signature or the container; RSA or SHA-384 signatures; `r` of 0 or 33 bytes; a PCR list missing, adding, reordering, duplicating or changing a value; overrunning lengths; and every truncation of a valid quote. **Pipeline** (through `verify_evidence`; the test-time quote builder is pinned to the reference attest): PRESERVE admits the honest quote with its measurements; DENY a wrong nonce (row 3), one attest bit flipped after signing (row 5), another requested selection (row 6), a signed PCR value outside the reference set and a firmware version below the floor (row 7), a bluefield class (row 1) and a truncated container (row 3) | unit / golden-vector |
 | CT-ID-59 | (0.14) File-backed `ServiceKeyStore` and activation key material (§3.5 baseline items 1–4; INV-ID-13, INV-ID-14; OD-ID-14). **DENY:** a store directory with group or other permission bits; a key file with mode other than 0600; a symlinked key file; a second `generate` of an existing name, which leaves the first key unchanged; a second `activate` over an existing `mk`, which leaves `mk` unchanged and creates no new `NodeId`; `Debug` of the store and of the activation result shows no private key bytes. **PRESERVE:** a generated key survives a new store handle over the same directory; its `sign` output verifies under `public_key_spki` with aws-lc-rs's verifier; `derive_secret` is deterministic per key and info and differs between keys and between infos; two activations in fresh stores give different non-zero `NodeId`s; the activation fingerprint equals `NodeFingerprint::compute(node_id, spki)`. **Falsification:** removing the mode check fails the 0600 DENY test, and replacing the no-replace link with a rename fails the second-`generate` test | unit (the real-card store qualification stays with OD-ID-14's WP-D0-05 card run, DCR) |
+| CT-ID-60 | (0.15) AK public area v1 and the signer binding (INV-ID-53). Oracle: `tests/vectors/tpm2-ak-public-v1.txt`, written by `tools/fixture-ref/tpm2_quote_ref.py --print-ak` from the Part 2 `TPMT_PUBLIC` layout (`--check` reproduces it). **Parser PRESERVE:** the test AK, with and without an `authPolicy`, without `userWithAuth`, and with a 31-byte x parse to the reference TPM name and SEC 1 point. **Parser DENY**, each `Malformed`: RSA type; SHA-1 `nameAlg`; each of `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `restricted`, `sign` cleared; `decrypt` set; a 31-byte policy; AES symmetric; ECDAA scheme; SHA-384 scheme hash; P-384 curve; a KDF set; an empty x; a 33-byte y; a trailing byte; truncation (every prefix); empty. **Pipeline** (CT-ID-58's world; the test AK public area builder is pinned to the reference's `v-ak`): PRESERVE a quote naming its own AK with the root `tpm-vendor` and `aws` returned as reached; DENY a quote naming another AK (row 5), a chain pairing another AK's public area with the signing key (row 5), a chain with no public area for a signer-named quote (row 5), and a chain naming no root (row 4) | unit / golden-vector |
 
 ## 11 Related seams
 
@@ -2555,3 +2578,4 @@ A change to this seam updates, in the same change set:
 | 0.12 | 2 November 2026 | D35.2 slice 1 (lane nv-stx7, owner; text only; with SEAM-15 0.13, SEAM-22 0.12, SEAM-14 0.10 and SEAM-02 0.17), from the reviewed addendum `PLANS/implementation/notes/D35.2-addendum-threat-model-credential-custody.md` (#385). §3.19 rule 1: on generic production the ring-recipient key is TPM-resident, with a TPM decap path (`TPM2_ECDH_ZGen` plus software HKDF/AEAD) beside rustls's (C1). §3.27.1: item 6 points to SEAM-15's v2 `separation` bytes; new item 8 records the evidence's `trust_root` (`tpm-vendor` or `aws`) in the device decision, with the threat-model pointer (T3, T4). New OD-ID-28 (decap path, default `nv-stx-identity::secrets`) and OD-ID-29 (IMA, default not in v1). No code beyond `SEAM_VERSION` 0.12; the TPM-backed identity code is slice 2 (TPM stack per OD-ID-27, a qualification TPM) |
 | 0.13 | 2 November 2026 | D35.2 slice 2a (lane nv-stx7, owner; reviewer nv-stx), the verifier side of `Tpm20QuoteV1`, with no TPM needed. §3.8: `EvidenceFormat::Tpm20QuoteV1`, and the INV-ID-52 rule that an admission row stays within its class's deployment profile, refused when the row is added (`AdmissionRowError::ProfileMismatch`; `IdentityTypes::class_profile`, `DeploymentProfile`). §3.27.1 item 1: container v1, the parser rules and the §3.8 check mapping (task `tpm2-quote`, target `sha256:<indices>`, PCR measurements with algorithm `0x000B`, `firmwareVersion` as the security version). §3.2: `src/tpm2/` under feature `verify-tpm` (implies `verifier`), also in the §11 SEAM-01 row. §3.27 table: the generic-host `EvidenceFormat` cell. INV-ID-52 row: the enforcement point. CT-ID-55: the admission-table part now runs. **Added:** CT-ID-58 (parser and pipeline on specification vectors from the independent reference `tools/fixture-ref/tpm2_quote_ref.py`). No `HardwareClass` row admits the format: AK/EK binding, the TPM `ChainVerifier`, the challenge-side PCR selection and `qualifiedSigner` matching are slice 2b, and agent collection and the TPM-resident `MK` are slice 2c (OD-ID-27). CT-ID-54 stays open until qualification fixtures exist |
 | 0.14 | 3 November 2026 | WP-D0-05 slice S1a (lane nv-stx3; HELD for the SEAM-13 owner's review). §3.5 gains the file-backed `ServiceKeyStore` baseline, the store OD-ID-14 closed at "file 0600 under the role uid". **Store rules:** an owner-only directory; one 0600 PKCS#8 file per key, a symlink or other mode refused; created once through `O_EXCL`, `fsync`, a no-replace `link(2)` and a directory `fsync`. **Surface:** `public_key_spki`, `sign` and `derive_secret` (HKDF-SHA256 over the PKCS#8 document, used for `floor_mac`); no private bytes leave it, and buffers are zeroized. **`node::activate`:** generates `MK` and the 16 `NodeId` bytes; a second activation over an existing `mk` is `AlreadyActivated` (INV-ID-13). The floors record (0x8013) is the next slice, waiting for SEAM-19 `NodeMode`. New CT-ID-59 (unit). §13 item 5 asks SEAM-01 for an nv-stx-agent `mint-ids` grant for kind 0x0010 `NodeId`, because SEAM-02 §3.2 names the agent as its issuer but SEAM-01's `[mint]` table does not grant it. `nv-stx-identity` `SEAM_VERSION` = 0.14. No INV, OD or [ARCH] statement changed |
+| 0.15 | 3 November 2026 | D35.2 slice 2b (lane nv-stx7, owner; reviewer nv-stx, whose #421 review asked for the AK binding as a precondition of the first qualification row; with SEAM-22 0.13; numbered after #433's 0.14 and CT-ID-59). §3.27.1 item 1: **AK public area v1** (`TPMT_PUBLIC` of a restricted, fixedTPM, fixedParent, sensitiveDataOrigin, non-decrypting P-256 ECDSA/SHA-256 key; name `0x000B ‖ SHA-256`), and the row 4/5 mapping now binds `qualifiedSigner` to the verifying AK (name and point both derived from the chain step's public area by the parser, `EvidenceParser::signer_key`) and needs the chain's trust root. §3.8 `VerifiedClaims` gains `trust_root`. §3.27.1 item 8: the value exists from verification on (`evidence::TrustRoot`, not feature-gated). **Added:** INV-ID-53, CT-ID-60 (independent AK vectors `tests/vectors/tpm2-ak-public-v1.txt`; pipeline half in CT-ID-58's world). Still not done here: the EK chain and credential activation (the real TPM `ChainVerifier`, qualify in M0), the challenge-side PCR selection, the decision codec; no `HardwareClass` row admits the format |

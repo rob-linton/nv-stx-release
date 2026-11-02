@@ -156,6 +156,29 @@ pub enum EvidenceFormat {
     Tpm20QuoteV1,
 }
 
+/// The root a generic-host device's evidence chained to (SEAM-13 §3.27.1 item 8, 0.12; reported since 0.15). The
+/// admitting `HardwareClass` row already separates them; the decision records it so every consumer, custody reports
+/// included (SEAM-22 §3.25.1), can see whose word the evidence rests on. On EC2 that is AWS: NitroTPM evidence says
+/// "AWS says this instance booted this image", never independence from AWS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TrustRoot {
+    /// `tpm-vendor`: a bare-metal TPM's endorsement-key chain to its vendor's root.
+    TpmVendor,
+    /// `aws`: an AWS NitroTPM, whose endorsement chain ends at AWS.
+    Aws,
+}
+
+impl TrustRoot {
+    /// The SEAM-13 §3.27.1 item 8 text form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TrustRoot::TpmVendor => "tpm-vendor",
+            TrustRoot::Aws => "aws",
+        }
+    }
+}
+
 /// Why a challenge was issued (SEAM-13 §3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

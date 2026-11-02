@@ -8,8 +8,12 @@
 //!   the published test AK). The parser tests compare against it field by field and verify each signature with
 //!   aws-lc-rs over the DER the parser produced.
 //! - The pipeline tests build quotes at test time (the challenge store issues random nonces). Their builder is pinned
-//!   to the reference by `builder_matches_the_reference_attest`: for the reference nonce it must reproduce the
-//!   reference `TPMS_ATTEST` and PCR list byte for byte.
+//!   to the reference by `ct_id_58_builder_matches_the_reference_attest`: for the reference nonce it must reproduce
+//!   the reference `TPMS_ATTEST` and PCR list byte for byte.
+//!
+//! CT-ID-60 (0.15, INV-ID-53) pipeline half lives here too, on the same world: the quote's `qualifiedSigner` must be
+//! the verifying AK's name, derived from the AK public area the chain step hands over, and the chain must name its
+//! trust root. The AK public area builder is pinned to `tests/vectors/tpm2-ak-public-v1.txt` (the reference's `v-ak`).
 #![cfg(feature = "verify-tpm")]
 #![allow(
     clippy::unwrap_used,
@@ -32,7 +36,7 @@ use nv_stx_identity::attest::{
 };
 use nv_stx_identity::evidence::{
     ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
-    EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, MemChallengeStore,
+    EvidenceBundle, EvidenceFormat, IdCode, IdentityTypes, MemChallengeStore, TrustRoot,
 };
 use nv_stx_identity::policy::{Measurement, ReferenceSet};
 use nv_stx_identity::tpm2::{TPM_ALG_SHA256, Tpm20QuoteV1Parser, requested_task};
@@ -124,6 +128,15 @@ fn ct_id_58_valid_quotes_parse_to_the_reference_fields() {
         let p = Tpm20QuoteV1Parser
             .parse(&c.container)
             .unwrap_or_else(|e| panic!("[{}] refused: {e:?}", c.name));
+        // CT-ID-60: the parser reports qualifiedSigner, read here from Part 2's offsets (magic 4, type 2, size 2).
+        let attest = attest_of(&c.container);
+        let signer_len = usize::from(u16::from_be_bytes([attest[6], attest[7]]));
+        assert_eq!(
+            p.signer_name.as_deref(),
+            Some(&attest[8..8 + signer_len]),
+            "[{}] signer name",
+            c.name
+        );
         // The signed bytes are exactly the container's TPMS_ATTEST.
         assert_eq!(
             p.signed_bytes,
@@ -291,14 +304,19 @@ fn b2(out: &mut Vec<u8>, body: &[u8]) {
 
 const FW: u64 = 0x0001_0002_0003_0004;
 
-/// `TPMS_ATTEST` for a quote over `pcrs` (ascending), with the reference's fixed signer and clock fields.
-fn build_attest(pcrs: &[(u8, [u8; 32])], nonce: &[u8; 32], fw: u64) -> Vec<u8> {
+/// The reference quote file's fixed `qualifiedSigner` (a parser vector, not a real AK name).
+fn reference_signer() -> Vec<u8> {
+    let mut signer = vec![0x00, 0x0b];
+    signer.extend_from_slice(&[0x5a; 32]);
+    signer
+}
+
+/// `TPMS_ATTEST` for a quote over `pcrs` (ascending) naming `signer`, with the reference's fixed clock fields.
+fn build_attest(pcrs: &[(u8, [u8; 32])], nonce: &[u8; 32], fw: u64, signer: &[u8]) -> Vec<u8> {
     let mut a = Vec::new();
     a.extend_from_slice(&0xFF54_4347u32.to_be_bytes());
     a.extend_from_slice(&0x8018u16.to_be_bytes());
-    let mut signer = vec![0x00, 0x0b];
-    signer.extend_from_slice(&[0x5a; 32]);
-    b2(&mut a, &signer);
+    b2(&mut a, signer);
     b2(&mut a, nonce);
     a.extend_from_slice(&0x0000_0001_0000_0000u64.to_be_bytes());
     a.extend_from_slice(&7u32.to_be_bytes());
@@ -350,8 +368,43 @@ fn ct_id_58_builder_matches_the_reference_attest() {
     let r = cases.iter().find(|c| c.name == "v-eight-pcrs").unwrap();
     let pcrs: Vec<(u8, [u8; 32])> = (0u8..8).map(|i| (i, pcr_value(i))).collect();
     let nonce = sha256(b"nonce-1");
-    assert_eq!(build_attest(&pcrs, &nonce, FW), attest_of(&r.container));
+    assert_eq!(
+        build_attest(&pcrs, &nonce, FW, &reference_signer()),
+        attest_of(&r.container)
+    );
     assert!(r.container.ends_with(&pcr_list(&pcrs)));
+}
+
+/// The AK public area v1 (`TPMT_PUBLIC`) of a P-256 point, in the reference's default form: attributes
+/// fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign, no policy.
+fn build_ak_public(point: &[u8]) -> Vec<u8> {
+    assert_eq!((point.len(), point[0]), (65, 0x04));
+    let mut p = Vec::new();
+    p.extend_from_slice(&0x0023u16.to_be_bytes()); // TPM_ALG_ECC
+    p.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes()); // nameAlg
+    p.extend_from_slice(&0x0005_0072u32.to_be_bytes()); // objectAttributes
+    b2(&mut p, &[]); // authPolicy
+    for v in [0x0010u16, 0x0018, 0x000B, 0x0003, 0x0010] {
+        p.extend_from_slice(&v.to_be_bytes()); // symmetric NULL, ECDSA, SHA-256, NIST P-256, kdf NULL
+    }
+    b2(&mut p, &point[1..33]);
+    b2(&mut p, &point[33..65]);
+    p
+}
+
+/// The AK vectors file (CT-ID-60) holds the reference's AK public area of the test AK; the Rust builder must
+/// reproduce it byte for byte, so the pipeline's AK public areas are the reference's form.
+#[test]
+fn ct_id_60_ak_public_builder_matches_the_reference() {
+    let (ak, _) = vectors();
+    let text = include_str!("vectors/tpm2-ak-public-v1.txt");
+    let public = text
+        .lines()
+        .skip_while(|l| *l != "[case v-ak]")
+        .find_map(|l| l.strip_prefix("public="))
+        .map(unhex)
+        .expect("v-ak public");
+    assert_eq!(build_ak_public(&ak), public);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -393,9 +446,12 @@ const EPOCH: u32 = 3;
 const FLOOR: u64 = FW;
 const SELECTION: [u8; 3] = [0, 4, 7];
 
-/// A test-only stand-in for the slice-2b AK binding: the pinned "root" marker last, then it yields the AK key.
+/// A test-only stand-in for the EK chain and AK binding (qualify in M0, next slice): the pinned "root" marker last,
+/// then it yields the AK's point, its public area and the root reached.
 struct TestAkChain {
     ak_pub: Vec<u8>,
+    ak_public: Option<Vec<u8>>,
+    trust_root: Option<TrustRoot>,
 }
 
 impl ChainVerifier for TestAkChain {
@@ -406,12 +462,15 @@ impl ChainVerifier for TestAkChain {
         Ok(DeviceKey {
             identity: DeviceIdentity(b"host-ak-7".to_vec()),
             public_key: self.ak_pub.clone(),
+            signer_public: self.ak_public.clone(),
+            trust_root: self.trust_root,
         })
     }
 }
 
 struct World {
     ak: EcdsaKeyPair,
+    other_ak: EcdsaKeyPair,
     mk: EcdsaKeyPair,
     admission: FormatAdmission<G>,
     store: MemChallengeStore<G>,
@@ -435,11 +494,31 @@ struct Fault {
     below_floor: bool,
     bluefield_class: bool,
     truncate: bool,
+    // CT-ID-60 (INV-ID-53) halves:
+    /// The quote's `qualifiedSigner` names another AK (signed by the right one).
+    signer_names_other_ak: bool,
+    /// The chain step hands over another AK's public area beside the right key.
+    chain_public_of_other_ak: bool,
+    /// The chain step hands over no public area.
+    chain_without_public: bool,
+    /// The chain step names no trust root.
+    chain_without_trust_root: bool,
+    /// The chain reached AWS (NitroTPM) rather than a TPM vendor.
+    aws_root: bool,
+}
+
+/// The TPM name of an AK public area, computed here from the Part 2 rule (`TPM_ALG_SHA256` ‖ SHA-256), not by the
+/// code under test.
+fn tpm_name(public: &[u8]) -> Vec<u8> {
+    let mut n = TPM_ALG_SHA256.to_be_bytes().to_vec();
+    n.extend_from_slice(&sha256(public));
+    n
 }
 
 impl World {
     fn new() -> Self {
         let ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let other_ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
         let mut admission = FormatAdmission::new();
         admission
@@ -468,6 +547,7 @@ impl World {
         };
         Self {
             ak,
+            other_ak,
             mk,
             admission,
             store: MemChallengeStore::new(64, ChallengeTtl::default()),
@@ -505,7 +585,14 @@ impl World {
             pcrs[2].1 = sha256(b"pcr-7-unapproved");
         }
         let fw = if f.below_floor { FLOOR - 1 } else { FW };
-        let attest = build_attest(&pcrs, &nonce, fw);
+        let ak_public = build_ak_public(self.ak.public_key().as_ref());
+        let other_public = build_ak_public(self.other_ak.public_key().as_ref());
+        let signer = if f.signer_names_other_ak {
+            tpm_name(&other_public)
+        } else {
+            tpm_name(&ak_public)
+        };
+        let attest = build_attest(&pcrs, &nonce, fw, &signer);
         let mut container = build_container(&self.ak, &attest, &pcrs);
         if f.flip_attest_bit_after_signing {
             // The low bit of clockInfo.clock, which the parser reads but does not judge: only the signature can catch it.
@@ -541,6 +628,20 @@ impl World {
         let class: String = if f.bluefield_class { BF3 } else { GENERIC }.into();
         let chain = TestAkChain {
             ak_pub: self.ak.public_key().as_ref().to_vec(),
+            ak_public: if f.chain_without_public {
+                None
+            } else if f.chain_public_of_other_ak {
+                Some(other_public)
+            } else {
+                Some(ak_public)
+            },
+            trust_root: if f.chain_without_trust_root {
+                None
+            } else if f.aws_root {
+                Some(TrustRoot::Aws)
+            } else {
+                Some(TrustRoot::TpmVendor)
+            },
         };
         let inputs = VerifyInputs {
             domain: TrustDomainKind::Production,
@@ -578,6 +679,62 @@ fn ct_id_58_pipeline_preserve_admits_the_honest_quote() {
     let indices: Vec<u32> = v.measurements.iter().map(|m| m.index).collect();
     assert_eq!(indices, vec![0, 4, 7]);
     assert!(w.refs.matches(&v.measurements));
+    assert_eq!(v.trust_root, Some(TrustRoot::TpmVendor));
+}
+
+/// CT-ID-60 (INV-ID-53), pipeline half: the quote's `qualifiedSigner` is the verifying AK's own name, derived from
+/// the public area the chain step handed over, and the chain names its root. Each DENY beside the PRESERVE.
+#[test]
+fn ct_id_60_pipeline_signer_binding_and_trust_root() {
+    let mut w = World::new();
+    // PRESERVE: the AK signs a quote naming itself; both roots are reported as they were reached.
+    assert_eq!(
+        w.run(Fault::default()).unwrap().trust_root,
+        Some(TrustRoot::TpmVendor)
+    );
+    assert_eq!(
+        w.run(Fault {
+            aws_root: true,
+            ..Fault::default()
+        })
+        .unwrap()
+        .trust_root,
+        Some(TrustRoot::Aws)
+    );
+    // DENY: the quote names another AK, although the right AK signed it.
+    assert_eq!(
+        denied(w.run(Fault {
+            signer_names_other_ak: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceSignatureInvalid, 5)
+    );
+    // DENY: the chain step pairs another AK's public area (whose name it is) with the signing key.
+    assert_eq!(
+        denied(w.run(Fault {
+            signer_names_other_ak: true,
+            chain_public_of_other_ak: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceSignatureInvalid, 5)
+    );
+    // DENY: a signer-named quote with no public area from the chain step.
+    assert_eq!(
+        denied(w.run(Fault {
+            chain_without_public: true,
+            ..Fault::default()
+        })),
+        (IdCode::EvidenceSignatureInvalid, 5)
+    );
+    // DENY: a chain that names no root.
+    assert_eq!(
+        denied(w.run(Fault {
+            chain_without_trust_root: true,
+            ..Fault::default()
+        })),
+        (IdCode::CertChainInvalid, 4)
+    );
+    assert!(w.run(Fault::default()).is_ok(), "the PRESERVE still holds");
 }
 
 #[test]

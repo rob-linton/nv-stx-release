@@ -14,7 +14,9 @@
 
 use aws_lc_rs::digest::{SHA256, digest};
 
-use crate::attest::{EvidenceParser, ParseError, ParsedEvidence, SigAlg, TaskCorrelation};
+use crate::attest::{
+    EvidenceParser, ParseError, ParsedEvidence, SigAlg, SignerKey, TaskCorrelation,
+};
 use crate::evidence::EvidenceFormat;
 use crate::policy::Measurement;
 
@@ -91,6 +93,16 @@ impl EvidenceParser for Tpm20QuoteV1Parser {
                 })
                 .collect(),
             security_version: quote.firmware_version,
+            signer_name: Some(quote.signer.to_vec()),
+        })
+    }
+
+    /// The AK public area v1 (SEAM-13 §3.27.1 item 1, 0.15): its TPM name and its P-256 point (INV-ID-53).
+    fn signer_key(&self, public_area: &[u8]) -> Result<SignerKey, ParseError> {
+        let ak = AkPublic::parse(public_area)?;
+        Ok(SignerKey {
+            name: ak.name().to_vec(),
+            sec1_point: ak.sec1_point().to_vec(),
         })
     }
 }
@@ -108,6 +120,7 @@ pub fn requested_task(selected: &[u8]) -> TaskCorrelation {
 
 /// What the parser takes from `TPMS_ATTEST`.
 struct Quote<'a> {
+    signer: &'a [u8],
     nonce_offset: usize,
     firmware_version: u64,
     selected: Vec<u8>,
@@ -119,12 +132,12 @@ fn parse_attest(attest: &[u8]) -> Result<Quote<'_>, ParseError> {
     if c.u32()? != TPM_GENERATED_VALUE || c.u16()? != TPM_ST_ATTEST_QUOTE {
         return Err(ParseError::Malformed);
     }
-    // qualifiedSigner: TPM2B_NAME, bounded and skipped (its match with the AK's name arrives with the AK binding).
+    // qualifiedSigner: TPM2B_NAME, bounded; the pipeline requires it to equal the verifying AK's name (INV-ID-53).
     let signer_len = usize::from(c.u16()?);
     if signer_len > MAX_NAME {
         return Err(ParseError::Malformed);
     }
-    c.take(signer_len)?;
+    let signer = c.take(signer_len)?;
     // extraData: exactly the verifier's 32-byte nonce; its offset is reported so check 3 reads it from the signed
     // bytes themselves.
     if usize::from(c.u16()?) != NONCE_LEN {
@@ -163,6 +176,7 @@ fn parse_attest(attest: &[u8]) -> Result<Quote<'_>, ParseError> {
     let pcr_digest = c.take(SHA256_LEN)?;
     c.finish()?;
     Ok(Quote {
+        signer,
         nonce_offset,
         firmware_version,
         selected,
@@ -218,6 +232,106 @@ fn der_integer(value: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(trimmed);
     out
+}
+
+/// `TPM_ALG_ECC`.
+pub const TPM_ALG_ECC: u16 = 0x0023;
+/// `TPM_ALG_NULL`.
+pub const TPM_ALG_NULL: u16 = 0x0010;
+/// `TPM_ECC_NIST_P256`.
+pub const TPM_ECC_NIST_P256: u16 = 0x0003;
+
+/// `TPMA_OBJECT` bits of the AK public area v1 (TPM 2.0 Part 2): set, and set to zero.
+const ATTR_FIXED_TPM: u32 = 1 << 1;
+const ATTR_FIXED_PARENT: u32 = 1 << 4;
+const ATTR_SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
+const ATTR_RESTRICTED: u32 = 1 << 16;
+const ATTR_DECRYPT: u32 = 1 << 17;
+const ATTR_SIGN: u32 = 1 << 18;
+const AK_REQUIRED_ATTRS: u32 =
+    ATTR_FIXED_TPM | ATTR_FIXED_PARENT | ATTR_SENSITIVE_DATA_ORIGIN | ATTR_RESTRICTED | ATTR_SIGN;
+
+/// The length of a SHA-256 TPM name: `nameAlg` (2 bytes) ‖ SHA-256 digest.
+pub const AK_NAME_LEN: usize = 2 + SHA256_LEN;
+
+/// An attestation key's public area, AK public area v1 (SEAM-13 §3.27.1 item 1, 0.15): a restricted, fixedTPM,
+/// fixedParent, sensitiveDataOrigin, non-decrypting ECDSA P-256 / SHA-256 signing key.
+///
+/// Why restricted matters: a restricted signing key signs only digests the TPM itself produced, so no caller can
+/// have it sign bytes that merely look like a `TPMS_ATTEST` beginning with `TPM_GENERATED_VALUE`. Whether the key
+/// really lives in the TPM that holds the endorsement key is the chain step's to prove (EK chain and credential
+/// activation, qualify in M0); this type only reads the public area that step hands over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AkPublic {
+    name: [u8; AK_NAME_LEN],
+    point: [u8; 65],
+}
+
+impl AkPublic {
+    /// Parse a marshalled `TPMT_PUBLIC`; anything outside the v1 rules is [`ParseError::Malformed`].
+    pub fn parse(tpmt_public: &[u8]) -> Result<AkPublic, ParseError> {
+        let mut c = Cursor::new(tpmt_public);
+        if c.u16()? != TPM_ALG_ECC || c.u16()? != TPM_ALG_SHA256 {
+            return Err(ParseError::Malformed);
+        }
+        let attrs = c.u32()?;
+        if attrs & AK_REQUIRED_ATTRS != AK_REQUIRED_ATTRS || attrs & ATTR_DECRYPT != 0 {
+            return Err(ParseError::Malformed);
+        }
+        // authPolicy: empty, or one SHA-256 digest.
+        let policy_len = usize::from(c.u16()?);
+        if policy_len != 0 && policy_len != SHA256_LEN {
+            return Err(ParseError::Malformed);
+        }
+        c.take(policy_len)?;
+        // TPMS_ECC_PARMS: symmetric NULL, scheme ECDSA with SHA-256, curve NIST P-256, kdf NULL.
+        if c.u16()? != TPM_ALG_NULL
+            || c.u16()? != TPM_ALG_ECDSA
+            || c.u16()? != TPM_ALG_SHA256
+            || c.u16()? != TPM_ECC_NIST_P256
+            || c.u16()? != TPM_ALG_NULL
+        {
+            return Err(ParseError::Malformed);
+        }
+        // unique: TPMS_ECC_POINT, x and y as TPM2B_ECC_PARAMETER (left-padded to 32 bytes in the SEC 1 point).
+        let x = ecc_parameter(&mut c)?;
+        let y = ecc_parameter(&mut c)?;
+        c.finish()?;
+        let mut point = [0u8; 65];
+        let (tag, coords) = point.split_at_mut(1);
+        tag.copy_from_slice(&[0x04]);
+        let (xs, ys) = coords.split_at_mut(32);
+        left_pad_into(xs, x)?;
+        left_pad_into(ys, y)?;
+        let mut name = [0u8; AK_NAME_LEN];
+        let (alg, hash) = name.split_at_mut(2);
+        alg.copy_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        hash.copy_from_slice(digest(&SHA256, tpmt_public).as_ref());
+        Ok(AkPublic { name, point })
+    }
+
+    /// The TPM name: `TPM_ALG_SHA256` ‖ SHA-256 of the marshalled `TPMT_PUBLIC`, as the quote's `qualifiedSigner`
+    /// carries it.
+    pub fn name(&self) -> &[u8; AK_NAME_LEN] {
+        &self.name
+    }
+
+    /// The verifying key as an uncompressed SEC 1 point.
+    pub fn sec1_point(&self) -> &[u8; 65] {
+        &self.point
+    }
+}
+
+/// Copy `value` (1-32 bytes) right-aligned into the 32-byte `dst`.
+fn left_pad_into(dst: &mut [u8], value: &[u8]) -> Result<(), ParseError> {
+    let start = dst
+        .len()
+        .checked_sub(value.len())
+        .ok_or(ParseError::Malformed)?;
+    dst.get_mut(start..)
+        .ok_or(ParseError::Malformed)?
+        .copy_from_slice(value);
+    Ok(())
 }
 
 /// A bounds-checked big-endian reader; every failure is [`ParseError::Malformed`].
