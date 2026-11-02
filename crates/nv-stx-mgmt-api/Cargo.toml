@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+nv-stx-errors = { workspace = true, features = ["serde"] }  # L0; the SEAM-20 §3.21 Problem model (SEAM-17 §3.8)
 # ArtifactKind (SEAM-02 §3.7c), ArtifactDigest (§3.7b) and generations in UpgradePlanRequest (SEAM-17 §3.15)
 nv-stx-types = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
@@ -23,7 +24,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-17"]
-seams-consumed = ["SEAM-02"]
+seams-consumed = ["SEAM-02", "SEAM-20"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"

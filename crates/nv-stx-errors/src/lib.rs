@@ -4,7 +4,8 @@
 //! (SEAM-01 §3.3; OD-ERR-01 (a)); no I/O, no async runtime. Implemented so far (WP-M0-07 slice 1): the error model
 //! of §3.2-§3.8 (`ErrorKind`, `ErrorCode`, `RetryClass`, `Effect`, `NvStxError`), `ReconcileRef` (§3.17) and the
 //! registry generated from `schemas/errors/` (OD-ERR-02 (a)), and the nv-stxctl exit-code mapping
-//! `map::cli` (§3.26). Detail, retry decision, backoff, deadlines, idempotency, partial outcomes and the other
+//! `map::cli` (§3.26). With the optional `serde` feature, the §3.21 problem document model `map::problem`
+//! (WP-D0-06 slice 1; re-exported by `nv-stx-mgmt-api`). Detail, retry decision, backoff, deadlines, idempotency, partial outcomes and the other
 //! surface mappings arrive with the following WP-M0-07 slices.
 #![forbid(unsafe_code)]
 
