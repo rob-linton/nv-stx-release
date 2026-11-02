@@ -735,8 +735,21 @@ fn paired_ci(d: &[f64]) -> (f64, f64, f64, f64) {
 fn policy(name: &str, size: usize, content: &str) -> String {
     let (provider, op) = name.split_once('.').unwrap_or((name, "-"));
     format!(
-        "\"stage\":\"E\",\"policy\":{{\"provider\":\"{provider}\",\"op\":\"{op}\",\"size\":{size},\"content\":\"{content}\"}}"
+        "\"stage\":\"E\",\"policy\":{{\"provider\":\"{provider}\",\"op\":\"{op}\",\"size\":{size},\"content\":\"{content}\"}}{}",
+        minio_field(name)
     )
+}
+
+/// D37 (operator, 2 Nov 2026: MinIO is the comparator): a provider row states its MinIO counterpart explicitly. Stage E
+/// times one provider in process, per core; MinIO has no per-provider in-process stage tool (D37 names "crypto per
+/// core" as such a stage), so the row says so and is kept. The matched MinIO arms (SSE, compression, erasure layout)
+/// are end to end, in T2-delta. The baselines and the A/A carry no field.
+fn minio_field(name: &str) -> &'static str {
+    if name.starts_with("cp0") {
+        ",\"minio\":\"no MinIO equivalent: stage E is an in-process per-provider figure; the matched MinIO arm is end to end in T2-delta\""
+    } else {
+        ""
+    }
 }
 
 /// The row against one network line rate (operator ruling, 2 Nov 2026 17:3x: "≥ 95 % of network line rate for large
@@ -1123,7 +1136,7 @@ fn build_rows(
 mod tests {
     use super::{
         CP010_VECTORS, CP011_VECTORS, EC_VECTORS, aa_noisy, known_answers_from, line_view,
-        paired_ci,
+        paired_ci, policy,
     };
 
     /// `text` with the first hex digit of `key`'s value after `anchor` changed (0 to 1, anything else to 0).
@@ -1180,6 +1193,25 @@ mod tests {
         // between 90 and 95 %: below 95 only
         let (_, _, b95, b90) = line_view(11.5e9, 1, 100.0);
         assert_eq!((b95, b90), (true, false));
+    }
+
+    /// D37: every provider row (and its pair lines, through `policy`) names its MinIO counterpart; the baselines and
+    /// the A/A's `null` do not claim one.
+    #[test]
+    fn provider_rows_state_their_minio_counterpart_and_baselines_do_not() {
+        for p in [
+            "cp010.block.encode-into",
+            "cp011.seal-in-place",
+            "cp012.cauchy-8+3.healthy-read",
+        ] {
+            assert!(
+                policy(p, 4096, "incompressible").contains("\"minio\":\"no MinIO equivalent"),
+                "{p}"
+            );
+        }
+        for b in ["none", "null", "memcpy"] {
+            assert!(!policy(b, 4096, "incompressible").contains("minio"), "{b}");
+        }
     }
 
     /// PRESERVE: a CI inside ±2 % passes, including a tight one that excludes 0 (a tiny real offset); DENY: a CI

@@ -59,7 +59,8 @@ waitf() { for _ in $(seq 400); do [ -e "$1" ] && return 0; sleep 0.05; done; ret
 waitf "$hold/go" || exit 2
 printf 'timing %s\n' "$g" >> "$T2_STUB_LOG"
 if [ "$g" = "${T2_STUB_STEAL:-none}" ]; then
-  awk '{ if ($1 == "cpu") $9 += 1000000; print }' "$T2_PROC/stat" > "$T2_PROC/stat.n" && mv "$T2_PROC/stat.n" "$T2_PROC/stat"
+  sleep "${T2_STUB_STEAL_SLEEP:-0}"
+  awk -v n="${T2_STUB_STEAL_TICKS:-1000000}" '{ if ($1 == "cpu") $9 += n; print }' "$T2_PROC/stat" > "$T2_PROC/stat.n" && mv "$T2_PROC/stat.n" "$T2_PROC/stat"
 fi
 if [ "$g" = "${T2_STUB_BUSY:-none}" ]; then
   sleep "${T2_STUB_BUSY_SLEEP:-0}"
@@ -506,13 +507,48 @@ fn the_background_limit_is_a_quarter_core_single_and_one_core_all_cores() {
     }
 }
 
-/// PRESERVE: hypervisor steal during a single-core group (0.25-core limit) is recorded but is not this host's CPU, so
-/// the group keeps its data; the DENY half (real background CPU excludes) is the busy case of the test above.
+/// Steal is its own rule, never background CPU (nv-stx2's and nv-stx3's reviews of #364).
+/// - DENY: heavy steal on a single-core group excludes it **for steal** (above 1 % of the host's vCPU-seconds, T1's
+///   rule), with the background figure still 0: steal never enters busy CPU. It counts in the exclusion tally.
+/// - PRESERVE: one tick of steal over a window of at least a second (under 1 % on any host) keeps the group's data.
 #[test]
-fn steal_is_recorded_and_never_counted_as_background() {
+fn steal_above_one_percent_excludes_and_is_never_background() {
     let b = bed("steal");
     let s = session(arch());
     let o = b.run(&["e", b.bin(), &s, M], &[("T2_STUB_STEAL", "rows-base-t1")]);
+    assert_eq!(code(&o), Some(4), "{}", why(&o));
+    let gt = b.file(&s, "groups.tsv");
+    let row: Vec<&str> = gt
+        .lines()
+        .find(|l| l.starts_with("rows-base-t1\t"))
+        .unwrap()
+        .split('\t')
+        .collect();
+    assert!(row[2].starts_with("excluded: steal "), "{gt}");
+    assert_eq!(
+        (row[6], row[7], row[8]),
+        ("0.000", "0.25", "1000000"),
+        "{gt}"
+    );
+    assert!(
+        b.file(&s, "steps.tsv").contains("1 excluded"),
+        "the tally counts it"
+    );
+    let j = b.file(&s, "rows-base-t1.group.json");
+    assert!(
+        j.contains("\"steal_ticks\":1000000") && j.contains("\"steal_pct\":"),
+        "{j}"
+    );
+    drop(b);
+    let b = bed("steal-low");
+    let o = b.run(
+        &["e", b.bin(), &s, M],
+        &[
+            ("T2_STUB_STEAL", "rows-base-t1"),
+            ("T2_STUB_STEAL_TICKS", "1"),
+            ("T2_STUB_STEAL_SLEEP", "1"),
+        ],
+    );
     assert_eq!(code(&o), Some(0), "{}", why(&o));
     let gt = b.file(&s, "groups.tsv");
     let row: Vec<&str> = gt
@@ -521,12 +557,7 @@ fn steal_is_recorded_and_never_counted_as_background() {
         .unwrap()
         .split('\t')
         .collect();
-    assert_eq!(row[2], "ok", "{gt}");
-    assert_eq!((row[7], row[8]), ("0.25", "1000000"), "{gt}");
-    assert!(
-        b.file(&s, "rows-base-t1.group.json")
-            .contains("\"steal_ticks\":1000000")
-    );
+    assert_eq!((row[2], row[8]), ("ok", "1"), "{gt}");
 }
 
 #[test]
