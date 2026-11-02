@@ -3,10 +3,14 @@
 //! WP-D1-03 task 2 slice 1: the state set with its wire values and the transition table, pure and host-independent.
 //! The create route (none → `planned`, WP-D0-07 task 6), the journal record `0x8041`, the updater and the
 //! reconciliation by loaded digest (WP-D1-03 tasks 3-4) use this machine; they are not here.
+//! Slice 2: the JSON wire form, the SEAM-17 snake_case string, with every other value refused.
+
+use serde::{Deserialize, Serialize};
 
 /// SEAM-19 §3.18 `CoreUpgradeState`. The two failed states' `DepCode` travels in SEAM-17 `UpgradeView.failure`, so the
-/// wire enum carries no payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// wire enum carries no payload. On the wire it is exactly `as_str()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CoreUpgradeState {
     Planned,
     Started,
@@ -230,6 +234,33 @@ mod tests {
             "planned ",
         ] {
             assert_eq!(CoreUpgradeState::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ct_mgt_17_serde_wire_equals_as_str() {
+        // as_str is pinned to the SEAM-17 list above, so this checks the derive's spelling against the seam text
+        for s in ALL_STATES {
+            let json = serde_json::to_string(&s).unwrap();
+            assert_eq!(json, format!("\"{}\"", s.as_str()), "{s:?}");
+            assert_eq!(serde_json::from_str::<CoreUpgradeState>(&json).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn ct_mgt_17_serde_refuses_unknown_states() {
+        for bad in [
+            "\"Planned\"",
+            "\"failed-after-boundary\"",
+            "\"installed\"",
+            "\"\"",
+            "1",
+            "null",
+        ] {
+            assert!(
+                serde_json::from_str::<CoreUpgradeState>(bad).is_err(),
+                "{bad} was accepted"
+            );
         }
     }
 
