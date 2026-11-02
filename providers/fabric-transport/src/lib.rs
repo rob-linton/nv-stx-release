@@ -10,15 +10,24 @@
 //! Anything else is a typed refusal: NIXL's LIBFABRIC backend falls through cxi, efa, tcp and sockets, and a
 //! fallthrough must never be reported as RDMA (SEAM-09 INV-TR-08, INV-TR-20). The kind names the mechanism;
 //! qualification keys on the provider recorded in the `backend_id`, never on the kind alone.
+//!
+//! Backend selection (SEAM-10 §3.24 "Backend selection, NIXL first"; module [`selection`]) picks which shim
+//! artifact serves: `nixl` first, then `libfabric`.
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
 pub use nv_stx_fabric::{
-    Emulation, FabricArtifact, FabricBuildInfo, FabricError, FabricReport, FabricShim, NodeMode,
-    SignatureState,
+    AdmissionError, Emulation, FabricArtifact, FabricBuildInfo, FabricError, FabricReport,
+    FabricShim, LoadError, NodeMode, SignatureState,
 };
 use nv_stx_transport::profile::RdmaKind;
+
+pub mod selection;
+pub use selection::{
+    AllRefused, Candidate, FabricBackend, FabricBackendKind, Selected, rdma_provider,
+    select_backend,
+};
 
 /// The one libfabric provider this transport qualifies on (SEAM-10 §3.24 rule (i)).
 pub const QUALIFIED_PROVIDER: &str = "efa";
@@ -48,6 +57,35 @@ pub enum Refusal {
     WriteNotReal(Emulation),
     /// The probe itself failed.
     ProbeFailed(FabricError),
+    /// The candidate artifact did not load (an admission error is fatal; a `dlopen` or ABI-query failure is not).
+    LoadFailed(FabricError),
+    /// The artifact's `build_info.backend` differs from the slot it was offered for (fatal: a mislabelled artifact).
+    BackendMismatch {
+        /// The slot the artifact was offered for.
+        slot: FabricBackendKind,
+        /// The backend its build reports.
+        actual: String,
+    },
+    /// Two artifacts were offered for one slot (fatal: an ambiguous configuration).
+    DuplicateCandidate(FabricBackendKind),
+}
+
+impl Refusal {
+    /// Whether this refusal is an integrity or configuration fault that stops backend selection, rather than a
+    /// capability refusal that lets the next backend be tried (SEAM-10 §3.24 "Backend selection, NIXL first").
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::NullBuildOutsideDevelopment
+            | Self::BackendMismatch { .. }
+            | Self::DuplicateCandidate(_)
+            | Self::LoadFailed(FabricError::Admission(_)) => true,
+            Self::ProviderNotQualified { .. }
+            | Self::NoDevice
+            | Self::WriteNotReal(_)
+            | Self::ProbeFailed(_)
+            | Self::LoadFailed(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -66,6 +104,17 @@ impl fmt::Display for Refusal {
             Self::NoDevice => write!(f, "fabric provider refused: no device"),
             Self::WriteNotReal(e) => write!(f, "fabric provider refused: RDMA write is {e:?}"),
             Self::ProbeFailed(e) => write!(f, "fabric provider refused: probe failed: {e}"),
+            Self::LoadFailed(e) => write!(f, "fabric provider refused: shim did not load: {e}"),
+            Self::BackendMismatch { slot, actual } => write!(
+                f,
+                "fabric provider refused: artifact for slot {:?} reports backend {actual:?}",
+                slot.name()
+            ),
+            Self::DuplicateCandidate(slot) => write!(
+                f,
+                "fabric provider refused: more than one artifact for slot {:?}",
+                slot.name()
+            ),
         }
     }
 }

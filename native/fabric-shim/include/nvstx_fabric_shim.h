@@ -1,4 +1,4 @@
-/* nvstx_fabric_shim.h: nv-stx fabric shim C ABI, version 0.1 (SEAM-10 §3.24, document version 0.5).
+/* nvstx_fabric_shim.h: nv-stx fabric shim C ABI, version 0.1 (SEAM-10 §3.24, document version 0.6).
  *
  * The vendor-neutral RDMA boundary of D35 item 4, separate from the NVIDIA shim (native/nvidia-shim) so that a
  * generic-host artifact never contains nv-stx-nvidia* (SEAM-10 §3.23). Normative text: SEAM-10 §3.24, which applies
@@ -29,7 +29,7 @@ extern "C" {
 /* SEAM-10 §3.24: ABI version and the seam document version (diagnostic only, as §3.2 step 4). */
 #define NVSTX_FABRIC_ABI_MAJOR 0u
 #define NVSTX_FABRIC_ABI_MINOR 1u
-#define NVSTX_FABRIC_SEAM_VERSION "0.5"
+#define NVSTX_FABRIC_SEAM_VERSION "0.6"
 
 /* Statuses: 0 is the only success; any other value, including one this header does not list, is an error. */
 typedef uint32_t nvstx_fabric_status_t;

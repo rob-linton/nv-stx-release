@@ -11,6 +11,9 @@ nv-stx-fabric-sys = { workspace = true }
 aws-lc-rs         = { workspace = true }   # SHA-256 of the admitted artifact's open descriptor (SEAM-10 §3.24 loading)
 tracing           = { workspace = true }   # diagnostic seam_version mismatch (never gates a load)
 
+[dev-dependencies]
+nv-stx-testkit    = { workspace = true }   # CT-FFI-11 positive control for the fabric shim (tests/ct_ffi_11_fabric_positive_control.rs)
+
 [lints]
 workspace = true
 

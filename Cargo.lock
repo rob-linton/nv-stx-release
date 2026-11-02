@@ -1842,6 +1842,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-fabric-sys",
+ "nv-stx-testkit",
  "tracing",
 ]
 
@@ -1859,6 +1860,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-fabric",
  "nv-stx-transport",
+ "nv-stx-types",
 ]
 
 [[package]]

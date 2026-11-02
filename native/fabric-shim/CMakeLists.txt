@@ -7,14 +7,16 @@ project(nvstx_fabric_shim VERSION 0.1.0 LANGUAGES C CXX)
 
 include(CTest)
 
-# SEAM-10 §3.24: exactly one backend per library. `libfabric` (NIXL LIBFABRIC first) is added by its own PR; until
-# then it is a configure-time error, so no build can claim a backend it does not contain.
-set(NVSTX_FABRIC_BACKEND "null" CACHE STRING "Fabric shim backend: null (the only one in this version)")
-if(NVSTX_FABRIC_BACKEND STREQUAL "libfabric")
-  message(FATAL_ERROR "nvstx-fabric: the libfabric backend is not implemented in this version (SEAM-10 §3.24); "
-                      "only NVSTX_FABRIC_BACKEND=null builds")
+# SEAM-10 §3.24: exactly one backend per library. The identifiers are null, nixl (NIXL's LIBFABRIC backend, tried
+# first) and libfabric (direct libfabric, the fallback). nixl and libfabric are each added by their own PR; until then
+# they are configure-time errors, so no build can claim a backend it does not contain.
+set(NVSTX_FABRIC_BACKEND "null" CACHE STRING "Fabric shim backend: null, nixl or libfabric (only null builds here)")
+if(NVSTX_FABRIC_BACKEND STREQUAL "nixl" OR NVSTX_FABRIC_BACKEND STREQUAL "libfabric")
+  message(FATAL_ERROR "nvstx-fabric: the ${NVSTX_FABRIC_BACKEND} backend is not implemented in this version "
+                      "(SEAM-10 §3.24); only NVSTX_FABRIC_BACKEND=null builds")
 elseif(NOT NVSTX_FABRIC_BACKEND STREQUAL "null")
-  message(FATAL_ERROR "nvstx-fabric: NVSTX_FABRIC_BACKEND must be null (got '${NVSTX_FABRIC_BACKEND}')")
+  message(FATAL_ERROR "nvstx-fabric: NVSTX_FABRIC_BACKEND must be null, nixl or libfabric "
+                      "(got '${NVSTX_FABRIC_BACKEND}')")
 endif()
 
 set(CMAKE_C_STANDARD 11)
