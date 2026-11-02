@@ -28,6 +28,9 @@ aws-lc-rs                    = { workspace = true }
 nv-stx-cp-010-compression    = { path = "../../providers/cp-010-compression" }
 nv-stx-cp-011-crypto-at-rest = { path = "../../providers/cp-011-crypto-at-rest" }
 nv-stx-cp-012-ec             = { path = "../../providers/cp-012-ec" }
+# the test-only counting allocator (SEAM-01 0.18, CT-WS-56): `tests/d36_provider_alloc.rs` installs it as that test
+# binary's #[global_allocator] to prove the provider-hook body path allocates nothing (D36)
+nv-stx-alloc-count           = { workspace = true }
 
 # the provider-cost microbenchmark is test tooling (D36 T2); `test = true` runs its unit tests (the line-rate view and
 # the paired CI) under `cargo test -p nv-stx-scenarios`

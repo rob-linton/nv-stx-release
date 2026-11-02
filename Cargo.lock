@@ -2144,6 +2144,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-alloc-count",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
