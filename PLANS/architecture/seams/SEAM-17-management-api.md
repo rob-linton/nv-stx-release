@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -528,6 +528,7 @@ Rules:
 | `unknown`, `stale`, `unsupported`, `unqualified` are distinct from `absent` and `healthy`; live state carries source, observation time and freshness | [ARCH] (ADMIN §9.7 L360) |
 | Timestamps are RFC 3339 UTC with millisecond precision, stamped by the authority's time source (SEAM-06); on the fsp01 card the clock is unsynchronised after reboot, so every development record also carries the host-set time-quality flag from SEAM-06 | [PROPOSED] |
 | IDs in bodies, filters, cursors and referenced destinations must resolve under the same authorised parent chain | [ARCH] (ADMIN §4 L154; COV §6 L157) |
+| `ResourceMeta` is flattened into every resource object: its members sit at the top level of the resource's JSON, and a sketch's `meta.id` is Rust field access, not JSON nesting. A resource schema never declares a member whose name is a `ResourceMeta` member (`id`, `kind`, `parents`, `authority_scope`, `authority_id`, `revision`, `lifecycle_state`, `created_at`, `updated_at`, `display_name`, `links`, `permitted_actions`); a collision is a schema error | [PROPOSED] (nv-stx owner ruling Q1 of 2 November 2026, slice 3b) |
 
 ### 3.5 Lists, filters and cursors
 
@@ -1388,8 +1389,8 @@ pub struct UpgradeView {
     pub state: CoreUpgradeState,              // SEAM-19 §3.18; wire values below
     pub unsafe_boundary_passed: bool,
     pub checks: Vec<PlanCheck>,               // name, result, detail: target_identity, cpu_bsp_abi, generations, signature_policy, resources, drain
-    pub from_digest: Sha256Digest, pub to_digest: Sha256Digest,
-    pub loaded_digest_after_restart: Option<Sha256Digest>,
+    pub from_digest: ArtifactDigest, pub to_digest: ArtifactDigest, // SEAM-02 §3.7b (Q4)
+    pub loaded_digest_after_restart: Option<ArtifactDigest>,
     pub failure: Option<Problem>,             // for failed_before_boundary / failed_after_boundary (SEAM-19 DepCode as detail_code)
     pub signature_status: String, pub provenance_status: String, // development artifacts labelled (PDE §3 L62)
 }
@@ -1419,6 +1420,21 @@ unknown fields.
     The set is append-only: a client MUST tolerate an unknown `name`, and the server never sends a name outside it.
   - `result` is a closed set.
   - `detail` is at most 1024 UTF-8 bytes. It never carries a secret (INV-MGT-13), and it is omitted when empty.
+
+The view [PROPOSED] (nv-stx owner rulings Q1-Q4 of 2 November 2026, slice 3b). `UpgradeView` follows §3.4's flattened
+`ResourceMeta`, and reads tolerantly as a response type. A server never sends a view that breaks these rules, and a
+client may report one that does:
+
+- `meta.kind` is `"core_upgrade"`, `meta.id` is `upgrade_id`'s text form, and `meta.lifecycle_state` is `state`'s wire
+  value.
+- `unsafe_boundary_passed` equals whether `state` is at or past `installing`, and `request.artifact_kind` is `core`.
+- `failure` is present in exactly three states: `failed_before_boundary`, `failed_after_boundary` and
+  `activation_uncertain`.
+  - For `activation_uncertain` it is an `outcome_unknown` problem with `effect: "unknown"` and `reconcile` of
+    `{"kind": "operation", "id": <upgrade_id>}` (SEAM-20 §3.17). It is never reported as success or failure.
+  - It is absent in every other state.
+- `from_digest`, `to_digest` and `loaded_digest_after_restart` are SEAM-02 §3.7b `ArtifactDigest`s (SEAM-19's
+  `artifact_digest`). `loaded_digest_after_restart` is omitted until the new core reports it.
 
 | Transition | Trigger | Rule |
 |---|---|---|
@@ -3283,6 +3299,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-69 | Node trust route: `PUT /v1/system/trust` without `If-Match` → 428, with a stale revision → 412; a committed change writes record `0x8011` and its audit record in one batch; the same `PUT` over the console channel is refused while `GET` succeeds in group `observe` | real-card |
 | CT-MGT-70 | Authenticated health (OD-MGT-27 (b)): an unauthenticated `GET /v1/health` on `agent.mgmt` gets the §3.8 `authentication_required` problem (kind `unauthenticated`, 401) with no pass/fail body, while the same request with a `system.read-only` session gets `{"status":"pass"}`; an expired session is refused like no session | unit + real-card |
 | CT-MGT-71 | Core-upgrade plan request JSON (§3.15, 0.9). **PRESERVE:** `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` round-trip against literal fixtures copied from the §3.15 text. Both `drain` forms and every registered check `name` are accepted. A client accepts an unknown check `name`. **DENY:** each of these is refused: an unknown field in each object, `deadline_s = 0` (field error `drain.deadline_s`), an unknown `mode`, an unknown `result`, a `detail` over 1024 bytes, and a non-`core` `artifact_kind` (`validation_failed`). **Falsification:** accepting `deadline_s = 0`, or dropping `deny_unknown_fields`, fails it | unit |
+| CT-MGT-72 | Core-upgrade view (§3.15 view rules, §3.4 flattened `ResourceMeta`). **PRESERVE:** literal views in `planned`, `installing`, `completed` (with `loaded_digest_after_restart`), `failed_before_boundary`, `failed_after_boundary` (each with a problem) and `activation_uncertain` (with its `outcome_unknown` problem) decode, pass the view rules and round-trip byte-identically. An unknown member is ignored on read and not re-emitted. **Collision (§3.4):** with every optional member present, the serialized view holds every `ResourceMeta` member and each of the view's own 11 fields as a distinct key. **DENY:** each rule is refused on its own: wrong `kind`, `id` ≠ `upgrade_id`, `lifecycle_state` ≠ `state`, a wrong `unsafe_boundary_passed`, a non-core request, a `failure` in `planned`, a failed state without `failure`, and an `activation_uncertain` whose problem is not `unknown` or reconciles another operation. A malformed digest, an unknown `state` and a numeric `revision` are refused at decode. **Falsification:** dropping the `id` or boundary rule fails it | unit |
 
 ## 11 Related seams
 
@@ -3650,3 +3667,15 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   - **Code.** `nv-stx-mgmt-api` gains an L0 edge to `nv-stx-types` (feature `serde`), and its `upgrade` module gains
     `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck`. `SEAM_VERSION` moves to 0.9. `UpgradeView` follows in
     slice 3b, now that WP-D0-06's `ResourceMeta`/`Problem` are on main.
+- 0.10 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 3b; nv-stx owner rulings Q1-Q4 of 2 November 2026):
+  - **§3.4.** A new rule: `ResourceMeta` is flattened into every resource object. A resource schema never declares a
+    member named like a `ResourceMeta` member; a collision is a schema error.
+  - **§3.15 view rules.**
+    - `meta.kind = "core_upgrade"`, `meta.id` = `upgrade_id`, and `lifecycle_state` = `state`.
+    - `unsafe_boundary_passed` follows `state`, and the request is `core`.
+    - `failure` appears in exactly the two failed states and `activation_uncertain`. In `activation_uncertain` it is
+      `outcome_unknown`, `effect: unknown`, reconciled by the operation.
+    - The three digests are `ArtifactDigest`.
+  - **Added:** CT-MGT-72. No INV or OD is added, renumbered or retired.
+  - **Code.** `nv-stx-mgmt-api::upgrade` gains `UpgradeView` (with `ResourceMeta` flattened), `CORE_UPGRADE_KIND`,
+    `ViewInconsistent` and `UpgradeView::check()`. `SEAM_VERSION` moves to 0.10.

@@ -6,8 +6,14 @@
 //! Slice 2: the JSON wire form, the SEAM-17 snake_case string, with every other value refused.
 
 //! Slice 3a: `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck` (SEAM-17 0.8 §3.15 JSON).
+//! Slice 3b: `UpgradeView`, the resource, with its `ResourceMeta` flattened (nv-stx rulings Q1-Q4, 2 November 2026).
 
+use crate::Problem;
+use crate::meta::ResourceMeta;
+use nv_stx_errors::Effect;
+use nv_stx_errors::map::problem::ProblemReconcileKind;
 use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
+use nv_stx_types::id::OperationId;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use serde::{Deserialize, Serialize};
 
@@ -352,7 +358,110 @@ mod decimal_u64 {
     }
 }
 
+// ---- slice 3b: the core-upgrade resource (SEAM-17 §3.15; nv-stx rulings Q1-Q4 of 2 November 2026)
+
+/// `meta.kind` of every core-upgrade resource (Q2).
+pub const CORE_UPGRADE_KIND: &str = "core_upgrade";
+
+/// `GET /v1/system/upgrades/{upgrade_id}`: the management projection of SEAM-19 §3.18's `CoreUpgrade` record.
+///
+/// `ResourceMeta` is flattened into the object (Q1, SEAM-17 §3.4), so no field here may share a name with one of its
+/// members. A response type reads tolerantly: unknown members are ignored and never re-emitted. The cross-field
+/// rules a server must never break are [`Self::check`], run after decoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeView {
+    #[serde(flatten)]
+    pub meta: ResourceMeta,
+    /// SEAM-19 `CoreUpgrade.upgrade_id`; `meta.id` is its text form.
+    pub upgrade_id: OperationId,
+    pub request: UpgradePlanRequest,
+    /// Its wire value is also `meta.lifecycle_state` (Q2).
+    pub state: CoreUpgradeState,
+    /// Equals `state.boundary_passed()`.
+    pub unsafe_boundary_passed: bool,
+    pub checks: Vec<PlanCheck>,
+    /// The loaded core when the plan was made, and the staged one (Q4: SEAM-02 §3.7b).
+    pub from_digest: ArtifactDigest,
+    pub to_digest: ArtifactDigest,
+    /// What the new core reported after the restart; omitted until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_digest_after_restart: Option<ArtifactDigest>,
+    /// Present exactly in `failed_before_boundary`, `failed_after_boundary` and `activation_uncertain` (Q3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Problem>,
+    /// Development artifacts are labelled (PDE §3 L62).
+    pub signature_status: String,
+    pub provenance_status: String,
+}
+
+/// A cross-field rule an `UpgradeView` breaks (a server must never send one; a client may report it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewInconsistent {
+    /// `meta.kind` is not `core_upgrade`.
+    Kind,
+    /// `meta.id` is not `upgrade_id`'s text form.
+    Id,
+    /// `meta.lifecycle_state` is not `state`'s wire value.
+    LifecycleState,
+    /// `unsafe_boundary_passed` disagrees with `state`.
+    Boundary,
+    /// `request.artifact_kind` is not `core`.
+    ArtifactKind,
+    /// A failed or uncertain state without `failure`, or `failure` in any other state.
+    FailurePresence,
+    /// `activation_uncertain` whose `failure` is not `effect: unknown` with `reconcile {operation, upgrade_id}`.
+    UncertainOutcome,
+}
+
+impl UpgradeView {
+    /// The rules of SEAM-17 §3.15 (and Q1-Q3) that the field types cannot express.
+    pub fn check(&self) -> Result<(), ViewInconsistent> {
+        if self.meta.kind.as_str() != CORE_UPGRADE_KIND {
+            return Err(ViewInconsistent::Kind);
+        }
+        let id = self.upgrade_id.to_string();
+        if self.meta.id != id {
+            return Err(ViewInconsistent::Id);
+        }
+        if self.meta.lifecycle_state != self.state.as_str() {
+            return Err(ViewInconsistent::LifecycleState);
+        }
+        if self.unsafe_boundary_passed != self.state.boundary_passed() {
+            return Err(ViewInconsistent::Boundary);
+        }
+        if self.request.artifact_kind != ArtifactKind::Core {
+            return Err(ViewInconsistent::ArtifactKind);
+        }
+        use CoreUpgradeState as S;
+        let needs_failure = matches!(
+            self.state,
+            S::FailedBeforeBoundary | S::FailedAfterBoundary | S::ActivationUncertain
+        );
+        if needs_failure != self.failure.is_some() {
+            return Err(ViewInconsistent::FailurePresence);
+        }
+        // An uncertain activation is reported as unknown, to be reconciled by the operation (the SEAM-20 §3.17 rule),
+        // never as success or failure
+        // SEAM-17 INV-MGT-17: the outcome after the unsafe boundary is established by the loaded digest, never assumed
+        if self.state == S::ActivationUncertain {
+            let ok = self.failure.as_ref().is_some_and(|p| {
+                p.effect == Effect::Unknown
+                    && p.reconcile
+                        .as_ref()
+                        .is_some_and(|r| r.kind == ProblemReconcileKind::Operation && r.id == id)
+            });
+            if !ok {
+                return Err(ViewInconsistent::UncertainOutcome);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
+// the crate denies indexing for parsers of untrusted bytes (SEAM-01 §3.11); these tests index literal JSON fixtures
+// they build, where a panic is a test failure
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use CoreUpgradeState as S;
@@ -633,6 +742,184 @@ mod tests {
             long(1025),
         ] {
             assert!(serde_json::from_str::<PlanCheck>(&b).is_err(), "{b}");
+        }
+    }
+
+    // ---- slice 3b: UpgradeView
+
+    const OP: &str = "op_01jbx7q8m2a0n5v3k9t4c6h1pz";
+
+    /// A core-upgrade resource in SEAM-17 §3.4/§3.15's JSON (flattened meta), written literally.
+    fn view_json(
+        state: &str,
+        boundary: bool,
+        failure: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "id": OP,
+            "kind": "core_upgrade",
+            "parents": [{"kind": "node", "id": "nd_0d6x3k9qv1n4h8t2r7m5w0yb6c"}],
+            "authority_scope": "node",
+            "authority_id": "nd_0d6x3k9qv1n4h8t2r7m5w0yb6c",
+            "revision": "17",
+            "lifecycle_state": state,
+            "created_at": "2026-11-02T10:00:00.123Z",
+            "updated_at": "2026-11-02T10:00:05.000Z",
+            "links": [{"rel": "self", "href": format!("/v1/system/upgrades/{OP}")}],
+            "permitted_actions": ["mgmt:system.upgrades.cancel"],
+            "upgrade_id": OP,
+            "request": serde_json::from_str::<serde_json::Value>(&request_json("core", r#"{"mode":"not_required"}"#)).unwrap(),
+            "state": state,
+            "unsafe_boundary_passed": boundary,
+            "checks": [{"name": "generations", "result": "pass"}],
+            "from_digest": format!("sha256:{}", "11".repeat(32)),
+            "to_digest": format!("sha256:{}", "ab".repeat(32)),
+            "signature_status": "not_required_development",
+            "provenance_status": "unverified"
+        });
+        if let Some(f) = failure {
+            v["failure"] = f;
+        }
+        v
+    }
+
+    fn uncertain_problem(reconcile_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "urn:nv-stx:problem:outcome_unknown", "title": "Outcome unknown", "status": 500,
+            "code": "outcome_unknown", "detail": "The upgrade outcome is being reconciled.",
+            "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": {"class": "reconcile"}, "effect": "unknown",
+            "reconcile": {"kind": "operation", "id": reconcile_id}
+        })
+    }
+
+    fn failed_problem() -> serde_json::Value {
+        serde_json::json!({
+            "type": "urn:nv-stx:problem:validation_failed", "title": "Validation failed", "status": 422,
+            "code": "validation_failed", "detail_code": "DEP_TARGET_MISMATCH",
+            "detail": "The staged core does not match this node's target.",
+            "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz", "retry": {"class": "after_change"}, "effect": "none"
+        })
+    }
+
+    fn decode(v: &serde_json::Value) -> UpgradeView {
+        serde_json::from_value(v.clone()).unwrap()
+    }
+
+    #[test]
+    fn ct_mgt_72_upgrade_view_states_round_trip() {
+        // PRESERVE: one view per state class, each consistent and byte-identical after a round trip
+        let mut completed = view_json("completed", true, None);
+        completed["loaded_digest_after_restart"] =
+            serde_json::json!(format!("sha256:{}", "ab".repeat(32)));
+        for v in [
+            view_json("planned", false, None),
+            view_json("installing", true, None),
+            completed,
+            view_json("failed_before_boundary", false, Some(failed_problem())),
+            view_json("failed_after_boundary", true, Some(failed_problem())),
+            view_json("activation_uncertain", true, Some(uncertain_problem(OP))),
+        ] {
+            let view = decode(&v);
+            assert_eq!(view.check(), Ok(()), "{}", v["state"]);
+            assert_eq!(serde_json::to_value(&view).unwrap(), v);
+        }
+        // tolerant read: an unknown member is ignored and not re-emitted
+        let mut extra = view_json("planned", false, None);
+        extra["future_member"] = serde_json::json!(1);
+        let back = serde_json::to_value(decode(&extra)).unwrap();
+        assert!(back.get("future_member").is_none());
+        assert_eq!(back, view_json("planned", false, None));
+    }
+
+    /// Q1 collision rule, checked mechanically: the flattened object holds every `ResourceMeta` member and every view
+    /// field once, so no view field shares a name with a meta member (a collision would collapse two keys into one).
+    #[test]
+    fn ct_mgt_72_upgrade_view_fields_never_collide_with_meta() {
+        let mut v = view_json("activation_uncertain", true, Some(uncertain_problem(OP)));
+        v["loaded_digest_after_restart"] = serde_json::json!(format!("sha256:{}", "ab".repeat(32)));
+        v["display_name"] = serde_json::json!("nightly");
+        let view = decode(&v);
+        let meta_keys: std::collections::BTreeSet<String> = serde_json::to_value(&view.meta)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let all = serde_json::to_value(&view).unwrap();
+        let all_keys: std::collections::BTreeSet<String> =
+            all.as_object().unwrap().keys().cloned().collect();
+        assert!(meta_keys.is_subset(&all_keys));
+        let own: Vec<&String> = all_keys.difference(&meta_keys).collect();
+        // UpgradeView declares 11 fields besides `meta`; with every optional one present each must survive as its own
+        // key, which it cannot if its name were also a meta member's
+        assert_eq!(own.len(), 11, "own fields {own:?}, meta {meta_keys:?}");
+    }
+
+    #[test]
+    fn ct_mgt_72_upgrade_view_check_refusals() {
+        let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v = view_json("planned", false, None);
+            f(&mut v);
+            decode(&v).check()
+        };
+        assert_eq!(
+            edit(&|v| v["kind"] = "plugin_installation".into()),
+            Err(ViewInconsistent::Kind)
+        );
+        assert_eq!(
+            edit(&|v| v["id"] = "op_01jbx7q8m2a0n5v3k9t4c6h1pa".into()),
+            Err(ViewInconsistent::Id)
+        );
+        assert_eq!(
+            edit(&|v| v["lifecycle_state"] = "started".into()),
+            Err(ViewInconsistent::LifecycleState)
+        );
+        assert_eq!(
+            edit(&|v| v["unsafe_boundary_passed"] = true.into()),
+            Err(ViewInconsistent::Boundary)
+        );
+        assert_eq!(
+            edit(&|v| v["request"]["artifact_kind"] = "plugin".into()),
+            Err(ViewInconsistent::ArtifactKind)
+        );
+        assert_eq!(
+            edit(&|v| v["failure"] = failed_problem()),
+            Err(ViewInconsistent::FailurePresence)
+        );
+        // a failed state without its failure
+        assert_eq!(
+            decode(&view_json("failed_after_boundary", true, None)).check(),
+            Err(ViewInconsistent::FailurePresence)
+        );
+        // an uncertain activation reported as a plain failure, or reconciled by another operation
+        assert_eq!(
+            decode(&view_json(
+                "activation_uncertain",
+                true,
+                Some(failed_problem())
+            ))
+            .check(),
+            Err(ViewInconsistent::UncertainOutcome)
+        );
+        assert_eq!(
+            decode(&view_json(
+                "activation_uncertain",
+                true,
+                Some(uncertain_problem("op_01jbx7q8m2a0n5v3k9t4c6h1pa"))
+            ))
+            .check(),
+            Err(ViewInconsistent::UncertainOutcome)
+        );
+        // strict member types still refuse at decode
+        for (k, bad) in [
+            ("to_digest", serde_json::json!("sha256:AB")),
+            ("state", serde_json::json!("halfway")),
+            ("revision", serde_json::json!(17)),
+        ] {
+            let mut v = view_json("planned", false, None);
+            v[k] = bad;
+            assert!(serde_json::from_value::<UpgradeView>(v).is_err(), "{k}");
         }
     }
 }
