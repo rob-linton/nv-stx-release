@@ -2047,6 +2047,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-object-io"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-alloc-count",
+ "tokio",
+]
 
 [[package]]
 name = "nv-stx-package"
