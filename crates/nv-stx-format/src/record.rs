@@ -5,7 +5,7 @@
 //! registry (INV-PF-02/03, OD-PF-08): the caller passes a [`ReprRegistry`]. The two `none` codes below are named here
 //! only because the §3.10 consistency rules are stated in terms of them.
 
-use crate::crc32c::crc32c;
+use crate::crc32c::{crc32c, crc32c_append};
 use crate::error::FormatError;
 
 pub const RECORD_MAGIC: [u8; 8] = *b"NVSTXREC";
@@ -185,11 +185,25 @@ pub fn n_blocks(stored_length: u64, check_block_size: u32) -> Result<u32, Format
 
 /// CRC32C of each `check_block_size` block of `payload` (last block short).
 pub fn block_crcs(payload: &[u8], check_block_size: u32) -> Result<Vec<u32>, FormatError> {
+    let mut v = Vec::new();
+    block_crcs_into(payload, check_block_size, &mut v)?;
+    Ok(v)
+}
+
+/// [`block_crcs`] into a caller-owned table: `out` is cleared and refilled, reusing its capacity, so a warm table
+/// allocates nothing (D36 WP-D0-15 S4a).
+pub fn block_crcs_into(
+    payload: &[u8],
+    check_block_size: u32,
+    out: &mut Vec<u32>,
+) -> Result<(), FormatError> {
     let b = usize::try_from(check_block_size).map_err(|_| FormatError::LengthOverflow("block"))?;
     if b == 0 {
         return Err(torn("check_block_size 0"));
     }
-    Ok(payload.chunks(b).map(crc32c).collect())
+    out.clear();
+    out.extend(payload.chunks(b).map(crc32c));
+    Ok(())
 }
 
 // SEAM-04 OD-PF-03: record_alignment 4096 in v1 (recommended default, D20; §3.22 range 512..65536)
@@ -217,8 +231,13 @@ pub fn span_len(prefix_len: u64, stored_length: u64, align: u32) -> Result<u64, 
     Ok(span)
 }
 
-fn find(h: &RecordHeaderV1, typ: u16) -> Vec<&Tlv> {
-    h.tlvs.iter().filter(|t| t.typ == typ).collect()
+// No collected Vec: validation runs on every encode and decode, and those paths stay allocation-free (D36 S4a).
+fn first(h: &RecordHeaderV1, typ: u16) -> Option<&Tlv> {
+    h.tlvs.iter().find(|t| t.typ == typ)
+}
+
+fn count(h: &RecordHeaderV1, typ: u16) -> usize {
+    h.tlvs.iter().filter(|t| t.typ == typ).count()
 }
 
 pub(crate) fn le_u16(b: &[u8], at: usize) -> Result<u16, FormatError> {
@@ -312,36 +331,35 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_WRAPPED_DEK,
         ]
         .contains(&t.typ)
-            && find(h, t.typ).len() > 1
+            && count(h, t.typ) > 1
         {
             return Err(malformed("duplicate TLV"));
         }
     }
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
-    let pc = find(h, TLV_PROFILE_CONTEXT);
-    let pc = pc.first().ok_or(malformed("PROFILE_CONTEXT missing"))?;
+    let pc = first(h, TLV_PROFILE_CONTEXT).ok_or(malformed("PROFILE_CONTEXT missing"))?;
     check_profile_context(&pc.value)?;
     // SEAM-04 INV-PF-05: key and envelope TLVs exactly when the record is encrypted (flag consistency: INV-PF-25)
     for typ in [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK] {
-        if find(h, typ).is_empty() == encrypted {
+        if first(h, typ).is_none() == encrypted {
             // a flag/code consistency rule on a CRC-valid prefix: unsupported, never torn (review on #72 item 3)
             return Err(malformed(
                 "key/envelope TLVs present without encryption, or missing with it",
             ));
         }
     }
-    if let Some(a) = find(h, TLV_AEAD_PARAMS).first()
+    if let Some(a) = first(h, TLV_AEAD_PARAMS)
         && !all_zero(&a.value, 28, 32)?
     {
         return Err(malformed("AEAD_PARAMS reserved bytes set"));
     }
-    let mb = find(h, TLV_MANIFEST_BINDING);
-    if mb.is_empty() == (h.kind == RecordKind::ManifestPage) {
+    let mb = first(h, TLV_MANIFEST_BINDING);
+    if mb.is_none() == (h.kind == RecordKind::ManifestPage) {
         return Err(malformed(
             "MANIFEST_BINDING present exactly for manifest-page records",
         ));
     }
-    if let Some(m) = mb.first()
+    if let Some(m) = mb
         && (all_zero(&m.value, 0, 16)?
             || !all_zero(&m.value, 20, 24)?
             || !all_zero(&m.value, 25, 32)?)
@@ -460,6 +478,20 @@ pub fn encode_record_prefix(
     block_crcs: &[u32],
     reg: &dyn ReprRegistry,
 ) -> Result<(Vec<u8>, u32), FormatError> {
+    let mut v = Vec::new();
+    let crc = encode_record_prefix_into(h, block_crcs, reg, &mut v)?;
+    Ok((v, crc))
+}
+
+/// [`encode_record_prefix`] into a caller-owned buffer: `out` is cleared and refilled, reusing its capacity, so a warm
+/// buffer allocates nothing (D36 WP-D0-15 S4a). Returns the `prefix_crc32c`; the bytes are those of
+/// `encode_record_prefix`.
+pub fn encode_record_prefix_into(
+    h: &RecordHeaderV1,
+    block_crcs: &[u32],
+    reg: &dyn ReprRegistry,
+    out: &mut Vec<u8>,
+) -> Result<u32, FormatError> {
     validate(h, reg, DecodeOptions::default())?;
     let n = n_blocks(h.stored_length, h.check_block_size)?;
     if usize::try_from(n).ok() != Some(block_crcs.len()) {
@@ -473,7 +505,9 @@ pub fn encode_record_prefix(
     }
     let total_u32 =
         u32::try_from(total_header).map_err(|_| FormatError::LengthOverflow("header"))?;
-    let mut v = Vec::with_capacity(
+    let v = out;
+    v.clear();
+    v.reserve(
         total_header
             .saturating_add(block_crcs.len().saturating_mul(4))
             .saturating_add(8),
@@ -532,11 +566,11 @@ pub fn encode_record_prefix(
         v.extend_from_slice(&c.to_le_bytes());
     }
     v.resize(pad8(v.len())?, 0);
-    let crc = crc32c(&v);
+    let crc = crc32c(v);
     v.get_mut(184..188)
         .ok_or(torn("prefix"))?
         .copy_from_slice(&crc.to_le_bytes());
-    Ok((v, crc))
+    Ok(crc)
 }
 
 pub(crate) struct Cur<'a> {
@@ -573,6 +607,33 @@ pub fn decode_record_prefix(
     buf: &[u8],
     reg: &dyn ReprRegistry,
     opts: DecodeOptions,
+) -> Result<DecodedPrefix, FormatError> {
+    decode_with(buf, reg, opts, Vec::new(), Vec::new())
+}
+
+/// [`decode_record_prefix`] reusing the TLV and block-table buffers of the prefix previously decoded into `scratch`
+/// (D36 WP-D0-15 S4a): once warm, a prefix with the same TLV count and value capacities decodes without allocating.
+/// The checks and the result are those of `decode_record_prefix`. On error `scratch` is left empty.
+pub fn decode_record_prefix_into<'s>(
+    buf: &[u8],
+    reg: &dyn ReprRegistry,
+    opts: DecodeOptions,
+    scratch: &'s mut Option<DecodedPrefix>,
+) -> Result<&'s DecodedPrefix, FormatError> {
+    let (tlvs, crcs) = match scratch.take() {
+        Some(d) => (d.header.tlvs, d.block_crcs),
+        None => (Vec::new(), Vec::new()),
+    };
+    let d = decode_with(buf, reg, opts, tlvs, crcs)?;
+    Ok(scratch.insert(d))
+}
+
+fn decode_with(
+    buf: &[u8],
+    reg: &dyn ReprRegistry,
+    opts: DecodeOptions,
+    mut tlvs: Vec<Tlv>,
+    mut block_crcs: Vec<u32>,
 ) -> Result<DecodedPrefix, FormatError> {
     let mut c = Cur { b: buf, at: 0 };
     if c.arr::<8>()? != RECORD_MAGIC {
@@ -619,7 +680,7 @@ pub fn decode_record_prefix(
     let staging_lease_id = c.arr::<16>()?;
     let prefix_crc = c.u32()?;
     let reserved_188 = c.u32()?;
-    let mut tlvs = Vec::new();
+    let mut used: usize = 0;
     let mut nonzero_tlv_pad = false;
     // No TLV-count exit here: before the CRC a count is not evidence of anything, and a garbage tail must reach the
     // CRC check (treated as absent) rather than stall recovery on a length error. The walk is bounded by
@@ -634,12 +695,26 @@ pub fn decode_record_prefix(
         if len > total_header.saturating_sub(c.at) {
             return Err(torn("TLV area overruns total_header_len"));
         }
-        let value = c.take(len)?.to_vec();
+        let value = c.take(len)?;
         let padded = pad8(len)?;
         let pad = c.take(padded.checked_sub(len).ok_or(torn("pad"))?)?;
         nonzero_tlv_pad |= pad.iter().any(|b| *b != 0);
-        tlvs.push(Tlv { typ, flags, value });
+        // reuse the scratch entry's value buffer when there is one (no allocation once warm)
+        if let Some(t) = tlvs.get_mut(used) {
+            t.typ = typ;
+            t.flags = flags;
+            t.value.clear();
+            t.value.extend_from_slice(value);
+        } else {
+            tlvs.push(Tlv {
+                typ,
+                flags,
+                value: value.to_vec(),
+            });
+        }
+        used = used.checked_add(1).ok_or(torn("TLV count"))?;
     }
+    tlvs.truncate(used);
     if c.at != total_header {
         return Err(torn("TLV area overruns total_header_len"));
     }
@@ -651,7 +726,8 @@ pub fn decode_record_prefix(
         e => e,
     })?;
     let n = usize::try_from(n).map_err(|_| torn("n_blocks overflows: span not locatable"))?;
-    let mut block_crcs = Vec::with_capacity(n.min(4096));
+    block_crcs.clear();
+    block_crcs.reserve(n.min(4096));
     for _ in 0..n {
         block_crcs.push(c.u32()?);
     }
@@ -659,15 +735,19 @@ pub fn decode_record_prefix(
     let pad_len = table_end.checked_sub(c.at).ok_or(torn("pad"))?;
     let nonzero_table_pad = c.take(pad_len)?.iter().any(|b| *b != 0);
     let prefix = buf.get(..table_end).ok_or(torn("prefix truncated"))?;
-    let mut zeroed = prefix.to_vec();
-    zeroed
-        .get_mut(184..188)
-        .ok_or(torn("prefix"))?
-        .copy_from_slice(&[0; 4]);
+    // the CRC covers the prefix with its own field (184..188) taken as zero, computed across the three slices so no
+    // zeroed copy is made
+    let crc = crc32c_append(
+        crc32c_append(
+            crc32c(prefix.get(..184).ok_or(torn("prefix"))?),
+            &[0; 4],
+        ),
+        prefix.get(188..).ok_or(torn("prefix"))?,
+    );
     // SEAM-04 INV-PF-13: a torn or corrupt prefix is detected by its CRC and never returned as a record. The CRC is
     // checked before any field rule (SEAM-04 0.2 §3.8), so a rule broken below was written on purpose and is
     // malformed (PF_FORMAT_UNSUPPORTED), while an incomplete write stays a checksum or length failure
-    if crc32c(&zeroed) != prefix_crc {
+    if crc != prefix_crc {
         return Err(FormatError::ChecksumMismatch("prefix_crc32c"));
     }
     if reserved_158 != 0 {
@@ -725,19 +805,23 @@ pub fn encode_trailer(
     payload_crc: u32,
     n_blocks: u32,
 ) -> [u8; TRAILER_LEN] {
+    // laid into the fixed array directly, with no intermediate Vec (D36 WP-D0-15 S4a: allocation-free framing)
     let mut t = [0u8; TRAILER_LEN];
-    let mut v = Vec::with_capacity(TRAILER_LEN);
-    v.extend_from_slice(&TRAILER_MAGIC);
-    v.extend_from_slice(&n_blocks.to_le_bytes());
-    v.extend_from_slice(&h.record_id);
-    v.extend_from_slice(&h.record_sequence.to_le_bytes());
-    v.extend_from_slice(&prefix_crc.to_le_bytes());
-    v.extend_from_slice(&payload_crc.to_le_bytes());
-    v.extend_from_slice(&[0; 4]);
-    let crc = crc32c(&v);
-    v.extend_from_slice(&crc.to_le_bytes());
-    for (dst, src) in t.iter_mut().zip(v) {
-        *dst = src;
+    let fields: [&[u8]; 7] = [
+        &TRAILER_MAGIC,
+        &n_blocks.to_le_bytes(),
+        &h.record_id,
+        &h.record_sequence.to_le_bytes(),
+        &prefix_crc.to_le_bytes(),
+        &payload_crc.to_le_bytes(),
+        &[0; 4],
+    ];
+    for (dst, src) in t.iter_mut().zip(fields.iter().flat_map(|f| f.iter())) {
+        *dst = *src;
+    }
+    let crc = crc32c(t.get(..44).unwrap_or(&[]));
+    if let Some(dst) = t.get_mut(44..) {
+        dst.copy_from_slice(&crc.to_le_bytes());
     }
     t
 }
@@ -791,8 +875,35 @@ pub fn verify_payload(d: &DecodedPrefix, t: &Trailer, payload: &[u8]) -> Result<
     if crc32c(payload) != t.payload_crc {
         return Err(FormatError::ChecksumMismatch("payload_crc32c"));
     }
-    if block_crcs(payload, d.header.check_block_size)? != d.block_crcs {
-        return Err(FormatError::ChecksumMismatch("block checksum table"));
+    verify_blocks(d, 0, payload)
+}
+
+/// Range-read check (§3.17 step 4): `window` holds whole check blocks of the payload starting at block `first_block`
+/// (only the payload's last block may be short). Every block in it must match its entry in the prefix's block table.
+/// Allocation-free (D36 WP-D0-15 S4a).
+pub fn verify_blocks(d: &DecodedPrefix, first_block: u32, window: &[u8]) -> Result<(), FormatError> {
+    let b = usize::try_from(d.header.check_block_size)
+        .map_err(|_| FormatError::LengthOverflow("block"))?;
+    if b == 0 {
+        return Err(torn("check_block_size 0"));
+    }
+    let first = usize::try_from(first_block).map_err(|_| FormatError::LengthOverflow("block"))?;
+    let n = window.len().div_ceil(b);
+    let end = first.checked_add(n).ok_or(FormatError::LengthOverflow("block"))?;
+    let table = d
+        .block_crcs
+        .get(first..end)
+        .ok_or(torn("block window beyond the block table"))?;
+    // a short block is valid only as the payload's last block
+    let last_full = window.len().is_multiple_of(b);
+    if !last_full && end != d.block_crcs.len() {
+        return Err(torn("short block before the end of the payload"));
+    }
+    // SEAM-04 INV-PF-13: bytes that fail their block CRC are never returned (§3.17 step 6)
+    for (chunk, want) in window.chunks(b).zip(table) {
+        if crc32c(chunk) != *want {
+            return Err(FormatError::ChecksumMismatch("block checksum table"));
+        }
     }
     Ok(())
 }

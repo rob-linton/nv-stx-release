@@ -34,7 +34,13 @@ static TABLE: [u32; 256] = table();
 
 /// CRC32C of `data`.
 pub fn crc32c(data: &[u8]) -> u32 {
-    let mut c = !0u32;
+    crc32c_append(0, data)
+}
+
+/// Continues a CRC32C: `crc32c_append(crc32c(a), b) == crc32c(a ‖ b)`, so a checksum over several slices needs no
+/// joined copy (the allocation-free paths of D36 WP-D0-15 S4a).
+pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
     for b in data {
         let [lo, ..] = (c ^ u32::from(*b)).to_le_bytes();
         // a u8 index into a 256-entry table is always present
@@ -49,5 +55,13 @@ mod tests {
     fn rfc3720_check_value() {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
         assert_ne!(super::crc32c(b"123456788"), 0xE306_9283);
+    }
+
+    #[test]
+    fn append_equals_one_shot() {
+        let a = super::crc32c(b"12345");
+        assert_eq!(super::crc32c_append(a, b"6789"), 0xE306_9283);
+        assert_eq!(super::crc32c_append(super::crc32c(b""), b"123456789"), 0xE306_9283);
+        assert_ne!(super::crc32c_append(a, b"6788"), 0xE306_9283);
     }
 }
