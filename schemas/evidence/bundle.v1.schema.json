@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/evidence/bundle.v1.schema.json",
+  "title": "nv-stx evidence bundle manifest v1 (SEAM-01 §3.20)",
+  "x-nv-stx-seam": "SEAM-01",
+  "x-nv-stx-seam-version": "0.20",
+  "description": "The manifest of a repeatable evidence bundle (SEAM-01 0.20 §3.20; CPD §6 L267). It holds only what the run records cannot: card profile and topology are the referenced records' own, bound by their digests (owner ruling B2). Shape only; the normative checker is nv_stx_testkit::evidence::validate_bundle (rules 1-7, CT-WS-57; SEAM-16 CT-EXT-72's bundle half), which `cargo xtask evidence validate` runs on this schema ID.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "bundle_id", "source_revision", "build_records", "seeds", "secrets_removed", "results", "claims"],
+  "properties": {
+    "schema": {"const": "nv-stx.evidence.bundle.v1"},
+    "bundle_id": {"type": "string", "minLength": 1},
+    "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "build_records": {
+      "type": "array",
+      "description": "The nv-stx.workspace.build-record.v1 files the runs bind (INV-WS-49): each binary.sha256 is an artifact of a result.",
+      "items": {"$ref": "#/$defs/file"}
+    },
+    "seeds": {
+      "type": "object",
+      "additionalProperties": {"type": "string", "pattern": "^[0-9]+$"}
+    },
+    "secrets_removed": {"const": true},
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_record", "sha256"],
+        "properties": {
+          "run_record": {"$ref": "#/$defs/path"},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "runs"],
+        "properties": {
+          "kind": {"enum": ["ct", "plugin-integration", "multi-card"]},
+          "ct_id": {"type": "string", "pattern": "^CT-[A-Z0-9]+-[0-9]{2,}$"},
+          "level": {"enum": ["unit", "golden-fixture", "real-card", "multi-card", "generic-host", "multi-host"]},
+          "runs": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "path": {"type": "string", "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))[^\\\\]+$", "description": "Bundle-relative, no absolute path, no '.' or '..' component"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {"path": {"$ref": "#/$defs/path"}, "sha256": {"$ref": "#/$defs/sha256"}}
+    }
+  }
+}

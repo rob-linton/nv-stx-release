@@ -1,0 +1,17 @@
+{
+  "schema": "nv-stx.evidence.bundle.v1",
+  "bundle_id": "golden-bundle-valid",
+  "source_revision": "ec61958444a706acdff8439b87792cfbe792bdf3",
+  "build_records": [
+    {"path": "build/nv-stx-agent.build-record.json", "sha256": "e327d93283c5dc9d2a84223bf866c47a9083ec50842d48072c5d6fe890654d16"}
+  ],
+  "seeds": {"bucket-pair-a": "42"},
+  "secrets_removed": true,
+  "results": [
+    {"run_record": "runs/bundle-golden-run-0.json", "sha256": "d036f88afe43b6134850b423ec69a7d309fff7633c6400d7c3f7b6d87a20b539"}
+  ],
+  "claims": [
+    {"kind": "ct", "ct_id": "CT-AUZ-01", "level": "real-card", "runs": ["bundle-golden-run-0"]},
+    {"kind": "plugin-integration", "runs": ["bundle-golden-run-0"]}
+  ]
+}

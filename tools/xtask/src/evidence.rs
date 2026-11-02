@@ -18,6 +18,8 @@ pub use nv_stx_testkit::build_record::{
 };
 /// Schema ID of the verification manifest.
 pub const VERIFICATION_MANIFEST: &str = "nv-stx.evidence.verification-manifest.v1";
+/// The evidence-bundle manifest and its linter (SEAM-01 0.20 §3.20, CT-WS-57) live in `nv-stx-testkit::evidence`.
+pub use nv_stx_testkit::evidence::{BUNDLE, validate_bundle};
 /// Schema ID of a run record (validator in `nv-stx-testkit::evidence`).
 pub const RUN_RECORD: &str = nv_stx_testkit::evidence::RUN_RECORD;
 
@@ -164,6 +166,10 @@ pub fn validate_value(at: &str, v: &serde_json::Value, f: &mut Findings) {
             }
             Err(e) => f.err(format!("{at}: {e}")),
         },
+        // a bundle is only checkable with its files: `run` reads them relative to the manifest (SEAM-01 §3.20)
+        Some(BUNDLE) => f.err(format!(
+            "{at}: a {BUNDLE} manifest is validated with its files (`cargo xtask evidence validate <bundle dir>`)"
+        )),
         Some(other) => f.err(format!(
             "CT-WS-40: {at}: unknown schema `{other}`; rejected, never read as another major"
         )),
@@ -283,6 +289,15 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
         n += 1;
         let at = rel(root, p);
         match serde_json::from_str::<serde_json::Value>(&read(p)?) {
+            // SEAM-01 §3.20 (0.20): a bundle manifest is checked with its files, read relative to its directory
+            Ok(v) if v.get("schema").and_then(|s| s.as_str()) == Some(BUNDLE) => {
+                let dir = p.parent().unwrap_or(root).to_path_buf();
+                let verdict =
+                    validate_bundle(&v, &|rel_path| std::fs::read(dir.join(rel_path)).ok());
+                for e in verdict.errors {
+                    f.err(format!("{at}: {e}"));
+                }
+            }
             Ok(v) => validate_or_exempt(&at, &v, &exemptions, &mut f),
             Err(e) => f.err(format!("{at}: not JSON: {e}")),
         }
@@ -495,5 +510,24 @@ mod tests {
         with.push("evidence/verification/2026/x.json".into());
         assert!(has_manifest(&with));
         assert!(!manifest_required(&["README.md".to_owned()]));
+    }
+
+    /// CT-WS-57 golden half: `evidence validate` checks the committed valid bundle with its files, and refuses a
+    /// manifest that reaches the value dispatch without them.
+    #[test]
+    fn ct_ws_57_golden_bundle_validates_with_its_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(run(&root, "schemas/evidence/fixtures/bundle/valid").unwrap());
+        let p = root.join("schemas/evidence/fixtures/bundle/valid/bundle.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let f = errs(&v);
+        assert!(
+            f.errors
+                .iter()
+                .any(|e| e.contains("validated with its files")),
+            "{:?}",
+            f.errors
+        );
     }
 }
