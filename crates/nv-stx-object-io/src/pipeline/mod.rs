@@ -10,11 +10,13 @@
 //! - [`write`]: the write path's wiring, stage → durability → publish → acknowledgement (SEAM-05 INV-IO-01).
 //! - [`export`]: the stage-line exporter, the canonical `nv-stx.stage-meter.v1` lines a bed reads from a running
 //!   server.
+//! - [`read`]: the read path's wiring, read → verify → decode → in-order emit per stream (SEAM-05 R5-R7, INV-IO-12).
 //!
-//! The CP-014 store and SEAM-03 commit functions plug into [`write`] in WP-D0-13 S2b-2.
+//! The CP-014 store and SEAM-03 commit functions plug into [`write`] and [`read`] in WP-D0-13 S2b-2.
 
 pub mod batch;
 pub mod durable;
 pub mod export;
+pub mod read;
 pub mod stage;
 pub mod write;
