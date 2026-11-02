@@ -19,6 +19,8 @@
 
 // D36 server-side counters: the `counters` and `delta` subcommands
 mod counters;
+// WP-D0-01 generic-EC2 form: the read-only baseline, its before/after diff and the clock gate
+mod snapshot;
 mod sys;
 
 use nv_stx_testkit::guard::DeviceClass;
@@ -46,7 +48,10 @@ const USAGE: &str = "usage:
   host-facts classify <dev> --mapping <toml>
   host-facts health --out <dir> --phase pre|post --outbox <dir> [--mapping <toml>] [--expect-instance-store]
   host-facts counters --out <dir> --label <[a-z0-9-]+> [--device <ns>]... [--iface <if>]... [--role <comm>]...
-  host-facts delta <before.json> <after.json> [--clk-tck <n>] [--logical-bytes <n> --direction write|read --epsilon <e>]";
+  host-facts delta <before.json> <after.json> [--clk-tck <n>] [--logical-bytes <n> --direction write|read --epsilon <e>]
+  host-facts snapshot --out <file>                        (read-only baseline: listeners, addr, route, mounts, units, procs, libs)
+  host-facts snapdiff <before.json> <after.json>          (exit 0 identical, 1 changed)
+  host-facts clock-preflight [--max-offset-s <s>]         (exit 0 in bounds, 3 NO DATA; default 0.25 s)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -101,11 +106,108 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("snapshot") => match snapshot_cmd(&args[1..]) {
+            Ok(path) => {
+                println!("nv-stx-host-snapshot-done {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("host-facts: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("snapdiff") => match snapdiff_cmd(&args[1..]) {
+            Ok(d) => {
+                println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+                if d["changed"].as_u64() == Some(0) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("host-facts: {e}");
+                ExitCode::from(EXIT_UNHEALTHY)
+            }
+        },
+        Some("clock-preflight") => {
+            let max = match opt(&args[1..], "--max-offset-s") {
+                Ok(Some(v)) => match v.parse::<f64>() {
+                    Ok(x) if x > 0.0 && x.is_finite() => x,
+                    _ => {
+                        eprintln!("host-facts: --max-offset-s must be a positive number");
+                        return ExitCode::from(EXIT_UNHEALTHY);
+                    }
+                },
+                Ok(None) => 0.25,
+                Err(e) => {
+                    eprintln!("host-facts: {e}");
+                    return ExitCode::from(EXIT_UNHEALTHY);
+                }
+            };
+            let t = run_tool("chronyc", &["-c", "tracking"]);
+            let csv = match &t {
+                Tool::Ran {
+                    code: Some(0),
+                    stdout,
+                    ..
+                } => Some(stdout.as_str()),
+                _ => None,
+            };
+            let v = snapshot::clock_preflight(csv, max);
+            println!("{v}");
+            if v["ok"] == true {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_REFUSED)
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(EXIT_UNHEALTHY)
         }
     }
+}
+
+/// `snapshot --out <file>`: the read-only baseline, written to a new file (never over an existing one).
+fn snapshot_cmd(args: &[String]) -> Result<PathBuf, String> {
+    let out = opt(args, "--out")?.ok_or("snapshot needs --out <file>")?;
+    let run = |prog: &str, a: &[&str]| -> Result<String, String> {
+        match run_tool(prog, a) {
+            Tool::Ran {
+                code: Some(0),
+                stdout,
+                ..
+            } => Ok(stdout),
+            other => Err(format!("{prog}: {}", tool_json(&other))),
+        }
+    };
+    let v = snapshot::take(&run, Path::new("/proc"));
+    let p = PathBuf::from(out);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    f.write_all(
+        serde_json::to_string_pretty(&v)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+    .map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(p)
+}
+
+/// `snapdiff <before> <after>`: per section, the lines added and removed.
+fn snapdiff_cmd(args: &[String]) -> Result<Value, String> {
+    let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
+        return Err("snapdiff needs <before.json> <after.json>".into());
+    };
+    let read = |p: &str| -> Result<Value, String> {
+        serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?)
+            .map_err(|e| format!("{p}: {e}"))
+    };
+    Ok(snapshot::diff(&read(a)?, &read(b)?))
 }
 
 /// Every value of a repeatable `--flag value`; a flag without a value is an error.
