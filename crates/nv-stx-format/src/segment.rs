@@ -22,8 +22,17 @@ pub const SEAL_INDEX_HEADER_LEN: usize = 80;
 pub const SEAL_INDEX_ENTRY_LEN: usize = 40;
 pub const SEAL_BLOCK_MAGIC: [u8; 8] = *b"NVSTXEND";
 pub const SEAL_BLOCK_V1: u16 = 1;
-/// The segment header block occupies bytes `0..4096`; the first record span starts here.
+/// The segment header block occupies bytes `0..4096`. No record starts below this; the first record span starts at
+/// [`first_record_offset`], which equals this for every alignment up to 4096.
 pub const FIRST_RECORD_OFFSET: u64 = 4096;
+
+/// §3.7 (0.9) `first_record_offset = max(4096, record_alignment)`: the smallest multiple of the segment's
+/// `record_alignment` outside the header block. For an alignment above 4096, `[4096, first_record_offset)` is an
+/// unused gap that is never written or read.
+pub fn first_record_offset(record_alignment: u32) -> u64 {
+    // SEAM-04 OD-PF-03: alignments 512..65536; one definition shared by the writer, `verify_seal`, locators, recovery
+    FIRST_RECORD_OFFSET.max(u64::from(record_alignment))
+}
 
 /// A caller-supplied SHA-256 (OD-PF-02).
 pub type Sha256<'a> = &'a dyn Fn(&[u8]) -> [u8; 32];
@@ -470,7 +479,7 @@ fn aligned(x: u64, align: u32) -> bool {
 }
 
 /// Cross-checks a sealed segment: the header, the seal block, the decoded seal index and the file length agree,
-/// and every entry is a v1 record kind, aligned, non-overlapping and inside `[4096, sealed_length)`.
+/// and every entry is a v1 record kind, aligned, non-overlapping and inside `[first_record_offset, sealed_length)`.
 pub fn verify_seal(
     h: &SegmentHeaderV1,
     b: &SealBlockV1,
@@ -490,7 +499,8 @@ pub fn verify_seal(
         return Err(malformed("sealed_length and seal_index_offset disagree"));
     }
     let align = h.record_alignment;
-    if b.seal_index_offset < FIRST_RECORD_OFFSET
+    let first = first_record_offset(align);
+    if b.seal_index_offset < first
         || !aligned(b.seal_index_offset, align)
         || b.seal_index_span == 0
         || !aligned(u64::from(b.seal_index_span), align)
@@ -505,7 +515,8 @@ pub fn verify_seal(
     if end != file_len {
         return Err(malformed("seal block does not end the file"));
     }
-    let mut next = FIRST_RECORD_OFFSET;
+    // no entry starts below the segment's first record offset (§3.7, 0.9)
+    let mut next = first;
     for e in &ix.entries {
         match e.kind {
             1 | 2 => {}

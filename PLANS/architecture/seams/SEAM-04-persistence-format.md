@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-04 / persistence-format / PF |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-persistence-format/SKILL.md` |
@@ -407,6 +407,8 @@ domain (OD-PF-04) and is written by exactly one write lane.
 offset 0        +-------------------------------+
                 | segment header block (4096 B) |
 4096            +-------------------------------+
+                | unused gap                    |   only when record_alignment > 4096
+F               +-------------------------------+   F = first_record_offset
                 | record 1 span (aligned)       |
                 | record 2 span (aligned)       |
                 | ...                           |
@@ -415,6 +417,21 @@ offset 0        +-------------------------------+
 end-4096        | seal block (4096 B)           |   only when sealed
                 +-------------------------------+
 ```
+
+**First record offset** [PROPOSED] (0.9). The first record span of a segment starts at
+`first_record_offset = max(4096, record_alignment)`. This is the smallest multiple of the segment's `record_alignment`
+that is not inside the header block (§3.8 "every record starts at a multiple of `record_alignment`").
+- For an alignment of 512..4096 it is 4096, so the layout is the one every earlier version described.
+- For an alignment of 8192..65536 (§3.22) it is the alignment itself. The bytes in `[4096, first_record_offset)` carry
+  no structure: writers leave them unwritten, and readers, recovery (§3.19) and inspection (§3.20) never read or
+  check them.
+- A record span, a seal index record or a locator offset below `first_record_offset` is `PF_FORMAT_UNSUPPORTED`
+  (§3.14, `verify_seal`).
+
+No byte layout changes and no format version changes (§5). The two cases:
+- For an alignment up to 4096, `first_record_offset` is the 4096 every earlier version used.
+- For a larger alignment, 0.8 described no layout that could hold: a record at 4096 is not a multiple of the
+  alignment. The only segment writer, the CP-014 lane, refused to create such a segment, so none exists on disk.
 
 **Segment header block** [PROPOSED]
 
@@ -538,7 +555,8 @@ L624-L628). A record header therefore describes, in order, the chunking that bou
 the chunk and the suite applied to the codec output; `stored_length` is the length after the last applied stage and
 `logical_length` the length before the first.
 
-**Record span** (every record starts at a multiple of `record_alignment`):
+**Record span** (every record starts at a multiple of `record_alignment`, the first at the segment's
+`first_record_offset`, §3.7):
 
 ```text
 +--------------------------------------------+  record offset (aligned)
@@ -1007,7 +1025,9 @@ Locator checks [PROPOSED] (0.2, rulings on #57):
 - No `flags` bit is defined in v1, so a set bit in a CRC-valid locator is `PF_FORMAT_UNSUPPORTED` (§5).
 - Since 0.3 (the principle ruled on #72), each of these is `PF_FORMAT_UNSUPPORTED`, never torn:
   - in a CRC-valid locator: a zero identity field, `span_len` 0, or an offset inside the segment header block;
-  - an `offset` or `span_len` not aligned to the record alignment of the segment opened for it.
+  - an `offset` or `span_len` not aligned to the record alignment of the segment opened for it, or an `offset` below
+    that segment's `first_record_offset` (§3.7, 0.9; implied by the alignment rule for every power-of-two
+    alignment, and checked explicitly).
 
   A locator that is not 80 bytes, or whose CRC fails, stays an incomplete-write failure.
 - Against the segment opened for it, a locator whose `segment_generation` is older than the segment header's is
@@ -1232,7 +1252,7 @@ identities and reused media are verified before adoption (MVP §17 L1203, L1208)
    fails `verify_seal` with it (§3.7), is reported and left as it is. It is not scanned, truncated or resealed
    [PROPOSED] (0.3, the principle ruled on #72). Valid seal block ⇒ verify seal index digest lazily (scrub) and
    mark `sealed`. No seal block (CRC or magic fails, §3.7) ⇒
-   scan forward from offset 4096: decode prefix, verify the block table, `payload_crc32c` and trailer (full
+   scan forward from the segment's `first_record_offset` (§3.7; 4096 for an alignment up to 4096, 0.9): decode prefix, verify the block table, `payload_crc32c` and trailer (full
    verification, because unsynced writes can reach the medium out of order, so a valid header and trailer do not prove
    the payload between them); stop at the first incomplete record. A record that decodes as
    `PF_FORMAT_UNSUPPORTED` (a CRC-valid record that this reader cannot accept, §3.8) is not incomplete: the scan stops,
@@ -1975,3 +1995,4 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 0.6 | 1 November 2026 | Lane nv-stx's owner ruling (SEAM-04 and SEAM-19) on the fs-UUID source, written in by lane nv-stx5; all [PROPOSED]. New **OD-PF-22** with recommended default (c). §3.2 step 2: discovery reports the fs UUID from udev (`ID_FS_UUID` of the mounted device number, only with `ID_FS_TYPE=xfs`, source `udev`) and reports it absent when there is no record, never guessed. Discovery opens no block-device node. The authoritative superblock read moves to the helper's provision, adopt and MountPool verbs, checked against the provisioning policy (INV-PF-22). The post-mount §3.4 comparison's unprivileged UUID read is qualified on the card in M0. The `StorageDiscovery` sketch now has `fs_uuid: Option<ReportedUuid>`. SEAM-19 carries the helper-verb pointer row (lane nv-stx, through SEAM-19 0.9). Implemented: `nv-stx-encoded-store::pool::{ReportedUuid, UuidSource}`; CP-014 `probe::udev_fs_uuid` replaces #156's raw device read `fs_uuid_of`. No bytes on disk change, and no error code or existing ID is renumbered |
 | 0.7 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only. New §3.24 lists this seam's BlueField-only statements and how each reads in `generic-host`, and records the generic-host attachment rule: until OD-PF-23 lands no generic-host pool exists, EBS and any network block device are never a pool, and power-loss durability is never claimed on EC2. New **OD-PF-23** (generic-host attachment), recommended default (a): append `host-pcie` = 5 as the generic profile's only pool-eligible attachment, classify EC2 devices from the NVMe model string and fail closed; decide before the first generic-host pool. The code value is not yet in the §3.10 table. The §3.2 step 3 sentence and `pcie` row, the §3.10 `attachment` row, INV-PF-44 and CT-PF-50 carry a profile marker. `dpu-pcie` and `dpu-hba` keep their meaning, no bytes on disk change, and no existing ID is renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (the `host-pcie` code, the model-string classification and the `ephemeral` label) are not implemented yet |
 | 0.8 | 2 November 2026 | Lane nv-stx as doc owner, with SEAM-02 0.11 (the LZ4 representation versions). The §3.10 `compression_code` row's `0x0102` `lz4` cell no longer leaves "the exact frame/block form" to CP-010 qualification: the form is the record's `compression_version` (SEAM-02 §3.11: 1 block, 2 frame without checksums, 3 frame with block and content checksums). A record with any other lz4 version is `PF_FORMAT_UNSUPPORTED` at decode (INV-PF-04), refused by the codec (CP-010 `Lz4Form::from_compression_version`). `nv-stx-format` does not interpret codec versions, so it needs no code change. No byte layout, offset, code or ID changed |
+| 0.9 | 2 November 2026 | Lane nv-stx5 (D36 WP-D0-15), HELD for review by the doc owner, lane nv-stx; all [PROPOSED]. §3.7 and §3.8 disagreed for a `record_alignment` above 4096. §3.8 says every record starts at a multiple of the alignment; §3.7 put the first record at 4096, right after the header block. §3.22 and OD-PF-03 allow 512..65536. §3.19 step 3 scanned from offset 4096, so a recovery of such a segment would have found no record there and truncated acknowledged data. The fixes: §3.7 defines `first_record_offset = max(4096, record_alignment)` and an unused gap `[4096, first_record_offset)` that is never written or read; §3.8, §3.14 and §3.19 step 3 use it. Code: `nv-stx-format::segment::first_record_offset`, which `verify_seal` (its walk's start) and `RecordLocatorV1`'s check against a header use. The CP-014 lane drops its refusal of alignments above 4096 (S4a, #371) and starts at `first_record_offset`. No byte layout or format version changes: for alignments up to 4096 the offset is the old 4096, and no segment with a larger alignment could exist (0.8 admitted none and the lane refused to write one). No code or ID is added or renumbered |

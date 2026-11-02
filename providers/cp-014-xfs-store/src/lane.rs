@@ -39,7 +39,7 @@ use nv_stx_format::record::{
     verify_blocks, verify_trailer,
 };
 use nv_stx_format::segment::{
-    FIRST_RECORD_OFFSET, SegmentHeaderV1, decode_segment_header, encode_segment_header,
+    SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags, fdatasync, fsync, mkdirat, openat2};
 use rustix::io::{Errno, pread, pwritev};
@@ -248,20 +248,13 @@ impl Lane {
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` if the allocation directory is missing or any path component is a symlink or crosses a
-    /// mount; `PF_FORMAT_UNSUPPORTED` for a header that breaks a §3.7 rule or a `record_alignment` above the 4096-byte
-    /// header block; `PF_IO` for a filesystem failure.
+    /// mount; `PF_FORMAT_UNSUPPORTED` for a header that breaks a §3.7 rule (an alignment outside 512..=65536
+    /// included); `PF_IO` for a filesystem failure.
     pub fn create(pool_root: BorrowedFd<'_>, header: SegmentHeaderV1) -> Result<Self, NvStxError> {
         let image = encode_segment_header(&header)?;
-        // §3.8 "every record starts at a multiple of record_alignment" and §3.7 (the first record follows the
-        // 4096-byte header block, `verify_seal` walks from FIRST_RECORD_OFFSET) agree only for alignments up to 4096.
-        // The v1 default is 4096 (SEAM-04 OD-PF-03); a larger alignment is refused until SEAM-04 says where its first
-        // record starts, never written at an offset a reader would reject
-        if u64::from(header.record_alignment) > FIRST_RECORD_OFFSET {
-            return Err(FormatError::Unsupported(
-                "record_alignment above the segment header block (SEAM-04 §3.7/§3.8 open for > 4096)",
-            )
-            .into());
-        }
+        // §3.7 (0.9): the first record starts at max(4096, record_alignment); for an alignment above 4096 the gap
+        // after the header block is never written, and the file stays sparse there
+        let first = first_record_offset(header.record_alignment);
         let alloc = open_dir(pool_root, &allocation_dir(&header.allocation_id))?;
         let (s, s_created) = ensure_dir(&alloc, "s")?;
         let [ss_byte, ..] = header.segment_id;
@@ -289,8 +282,8 @@ impl Lane {
         Ok(Self {
             seg,
             header,
-            end: FIRST_RECORD_OFFSET,
-            synced_len: FIRST_RECORD_OFFSET,
+            end: first,
+            synced_len: first,
             sync_seq: 0,
             next_sequence: 1,
             poisoned: false,

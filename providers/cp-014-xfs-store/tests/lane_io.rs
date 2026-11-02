@@ -37,14 +37,18 @@ fn code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
     e.code()
 }
 
-/// T1b: record alignment. Up to the 4096-byte header block, every record offset is a multiple of the alignment and
-/// reads back (PRESERVE, at 512). Above it, SEAM-04 §3.7 and §3.8 disagree on where the first record starts, so the
-/// lane refuses the segment before writing anything (DENY, at 65536).
+/// T1b: record alignment and the first record offset (SEAM-04 0.9 §3.7: `max(4096, record_alignment)`).
+/// - PRESERVE at 512: the first record starts at 4096, never at 512 inside the header block, and the header still
+///   decodes after the append.
+/// - PRESERVE at 65536: the first record starts at 65536, the gap after the header block is never written (it reads
+///   back as zeros from the sparse file), and every offset and span is a multiple of the alignment.
+/// - In both cases two records read back and the file ends where the last span ends.
+/// - DENY: an alignment outside 512..=65536 is refused before anything is written.
 #[test]
-fn t1b_alignment_up_to_the_header_block_only() {
+fn t1b_first_record_offset_follows_the_alignment() {
     let pool = Pool::new(&OWNER);
     let mut h = segment_header(&OWNER, test_id(0x5A, 1), 1 << 30);
-    h.record_alignment = 65536;
+    h.record_alignment = 131_072;
     h.check_block_size = 65536;
     let e = Lane::create(pool.fd(), h).err().unwrap();
     assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
@@ -54,32 +58,63 @@ fn t1b_alignment_up_to_the_header_block_only() {
             .exists()
     );
 
-    let seg = test_id(0x5A, 2);
-    let mut h = segment_header(&OWNER, seg, 1 << 30);
-    h.record_alignment = 512;
-    let mut lane = Lane::create(pool.fd(), h).unwrap();
-    let p = pattern(5, 9000);
-    let mut b = [RecordWrite {
-        header: record_header(&OWNER, test_id(0xA5, 0), p.len() as u64),
-        payload: &p,
-    }];
-    let mut out = Vec::new();
-    lane.append(&mut b, &RawCodes, &mut out).unwrap();
-    assert_eq!(out[0].locator.offset % 512, 0);
-    assert_eq!(u64::from(out[0].locator.span_len) % 512, 0);
-    let reader = SegmentReader::open(pool.fd(), &seg, &OWNER).unwrap();
-    let mut back = vec![0u8; p.len()];
-    reader
-        .read_range(
-            &out[0].locator,
-            &out[0].record_id,
-            0,
-            &mut back,
-            &RawCodes,
-            &mut ReadScratch::default(),
-        )
-        .unwrap();
-    assert_eq!(back, p);
+    // (alignment, check_block_size, expected first record offset), the offsets written out from §3.7 by hand
+    for (n, (align, cbs, first)) in [(512u32, 4096u32, 4096u64), (65536, 65536, 65536)]
+        .into_iter()
+        .enumerate()
+    {
+        let seg = test_id(0x5A, 2 + n as u64);
+        let mut h = segment_header(&OWNER, seg, 1 << 30);
+        h.record_alignment = align;
+        h.check_block_size = cbs;
+        let mut lane = Lane::create(pool.fd(), h).unwrap();
+        let (p0, p1) = (pattern(5, 9000), pattern(6, 70_000));
+        let mut b = [
+            RecordWrite {
+                header: record_header(&OWNER, test_id(0xA5, 2 * n as u64), p0.len() as u64),
+                payload: &p0,
+            },
+            RecordWrite {
+                header: record_header(&OWNER, test_id(0xA5, 2 * n as u64 + 1), p1.len() as u64),
+                payload: &p1,
+            },
+        ];
+        let mut out = Vec::new();
+        lane.append(&mut b, &RawCodes, &mut out).unwrap();
+        let a = u64::from(align);
+        assert_eq!(out[0].locator.offset, first, "alignment {align}");
+        assert_eq!(
+            out[1].locator.offset,
+            first + u64::from(out[0].locator.span_len)
+        );
+        for r in &out {
+            assert_eq!(r.locator.offset % a, 0);
+            assert_eq!(u64::from(r.locator.span_len) % a, 0);
+        }
+        let end = out[1].locator.offset + u64::from(out[1].locator.span_len);
+        assert_eq!(lane.synced_len(), end);
+        let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, end);
+        assert!(bytes[4096..first as usize].iter().all(|&x| x == 0));
+
+        let reader = SegmentReader::open(pool.fd(), &seg, &OWNER).unwrap();
+        assert_eq!(reader.header().record_alignment, align);
+        for (r, p) in out.iter().zip([&p0, &p1]) {
+            let mut back = vec![0u8; p.len()];
+            reader
+                .read_range(
+                    &r.locator,
+                    &r.record_id,
+                    0,
+                    &mut back,
+                    &RawCodes,
+                    &mut ReadScratch::default(),
+                )
+                .unwrap();
+            assert_eq!(&back, p);
+        }
+    }
 }
 
 /// Writes one batch of SIZES and returns (lane, payloads, receipts).

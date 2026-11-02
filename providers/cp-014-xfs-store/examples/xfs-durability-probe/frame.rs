@@ -12,9 +12,9 @@ use nv_stx_format::record::{
     encode_trailer, n_blocks, span_len, verify_payload, verify_trailer,
 };
 use nv_stx_format::segment::{
-    FIRST_RECORD_OFFSET, LaneClass, SealBlockV1, SealIndexEntry, SegmentHeaderV1,
-    decode_seal_block, decode_seal_index, decode_segment_header, encode_seal_block,
-    encode_seal_index, encode_segment_header, verify_seal,
+    LaneClass, SealBlockV1, SealIndexEntry, SegmentHeaderV1, decode_seal_block, decode_seal_index,
+    decode_segment_header, encode_seal_block, encode_seal_index, encode_segment_header,
+    first_record_offset, verify_seal,
 };
 
 /// `check_block_size` the probe writes: the SEAM-04 §3.5 pool default (65536).
@@ -330,7 +330,7 @@ pub(crate) fn verify_segment(file: &[u8]) -> Result<u64, String> {
     let payload = &file[from + d.prefix_len..from + d.prefix_len + d.header.stored_length as usize];
     let ix = decode_seal_index(payload, &sha256).map_err(|e| format!("seal index: {e}"))?;
     verify_seal(&h, &b, &ix, len).map_err(|e| format!("verify_seal: {e}"))?;
-    if b.seal_index_offset < FIRST_RECORD_OFFSET {
+    if b.seal_index_offset < first_record_offset(h.record_alignment) {
         return Err("seal index before the first record".into());
     }
     let mut n = 0u64;
