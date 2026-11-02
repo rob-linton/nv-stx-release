@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }
+# src/tls.rs: listener rustls ServerConfig builders (SEAM-12 §3.19), aws-lc-rs provider only (SEAM-01 INV-WS-52)
+rustls = { workspace = true }
 
 [lints]
 workspace = true
