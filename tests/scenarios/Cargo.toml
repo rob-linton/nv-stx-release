@@ -12,8 +12,16 @@ aws-lc-rs = { workspace = true }
 nv-stx-testkit = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+# D36 T1 load driver and null sink (src/s3load/): async I/O and TLS on aws-lc-rs (INV-WS-10); md-5 only for the S3
+# single-PUT ETag compatibility check (SEAM-07 §3.11), a [tool]-class crate that layer T may name (check-deps).
+md-5         = { workspace = true }
+rustls       = { workspace = true }
+tokio        = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
+# the D36 driver tests: ephemeral in-memory certificates for the loopback TLS sink
+rcgen = { workspace = true }
 # the provider-cost microbenchmark (examples/provider_cost.rs; D36): the software data-path providers and the key type
 # CP-011's calls take. A test-tier crate may reach any layer (SEAM-01 §3.3); nothing here enters a release graph.
 aws-lc-rs                    = { workspace = true }
