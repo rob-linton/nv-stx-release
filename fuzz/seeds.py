@@ -145,5 +145,52 @@ rules = {
 for name, (t, b) in rules.items():
     seed("ext-worker-session", f"body-{name}", bytes([0xFF, t]) + b)
 
+# SEAM-07 CT-S3-09 (CP-021 S3 parsers). Mode byte: even = arbitrary bytes, odd = the target's generated valid half.
+heads = {
+    "valid-get": b"GET /b/k?list-type=2 HTTP/1.1\r\nHost: h.example\r\nx-amz-date: 20130524T000000Z\r\n\r\n",
+    "valid-put-length": b"PUT /b/k HTTP/1.1\r\nHost: h.example\r\nContent-Length: 5\r\n\r\nhello",
+    "incomplete": b"GET / HTTP/1.1\r\nHost: h",
+    "bare-lf": b"GET / HTTP/1.1\nHost: h\n\n",
+    "obs-fold": b"GET / HTTP/1.1\r\nHost: h\r\nx-a: b\r\n c\r\n\r\n",
+    "no-host": b"GET / HTTP/1.1\r\n\r\n",
+    "two-hosts": b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    "cl-and-te": b"PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "dup-cl": b"PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+    "http10": b"GET / HTTP/1.0\r\nHost: h\r\n\r\n",
+    "expect-other": b"PUT / HTTP/1.1\r\nHost: h\r\nExpect: 200-ok\r\n\r\n",
+    "te-gzip": b"PUT / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n",
+}
+for name, b in heads.items():
+    seed("s3-http-head", name, b"\x00" + b)
+seed("s3-http-head", "generated", b"\x01" + bytes(range(64)))
+
+for name, b in {"plain": b"/b/key.txt", "escapes": b"/b/%41%2f%2F%7e+x", "double": b"%252F",
+                "bad-1": b"%4", "bad-2": b"%zz", "trailing": b"a%", "utf8": "/b/ü%C3%BC".encode()}.items():
+    seed("s3-pct-decode", name, b"\x00" + b)
+seed("s3-pct-decode", "round-trip", b"\x01\x55" + bytes(range(256)))
+
+sig = b"ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648"
+chunked = b"a;chunk-signature=" + sig + b"\r\n" + b"0123456789\r\n0;chunk-signature=" + sig + b"\r\n\r\n"
+seed("s3-aws-chunked", "valid-10", b"\x00" + struct.pack("<Q", 10) + b"\x05" + chunked)
+seed("s3-aws-chunked", "trailing-bytes", b"\x00" + struct.pack("<Q", 10) + b"\x03" + chunked + b"x")
+seed("s3-aws-chunked", "too-long-for-declared", b"\x00" + struct.pack("<Q", 4) + b"\x07" + chunked)
+seed("s3-aws-chunked", "upper-sig", b"\x00" + struct.pack("<Q", 10) + b"\x02" + chunked.replace(b"ad80", b"AD80"))
+seed("s3-aws-chunked", "generated", b"\x01" + bytes(range(1, 200)))
+
+aws_auth = (b"Authorization:AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,"
+            b"SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;"
+            b"x-amz-decoded-content-length;x-amz-storage-class,"
+            b"Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9")
+head_lines = b"PUT\n/examplebucket/chunkObject.txt\n\nHost:s3.amazonaws.com\nx-amz-date:20130524T000000Z\n" + aws_auth
+seed("s3-sigv4-parse-authorization", "aws-example", b"\x00" + head_lines)
+seed("s3-sigv4-parse-authorization", "unsigned-nvstx-header", b"\x00" + head_lines + b"\nx-nv-stx-lock-token:t")
+seed("s3-sigv4-parse-authorization", "presigned", b"\x00GET\n/b/k\nX-Amz-Algorithm=AWS4-HMAC-SHA256\nHost:h")
+seed("s3-sigv4-parse-authorization", "generated", b"\x01" + bytes(range(100)))
+
+seed("s3-sigv4-verify", "unedited", b"\x00")
+seed("s3-sigv4-verify", "edit-signature", b"\x00" + bytes([5, 0, 90, 7]))
+seed("s3-sigv4-verify", "edit-path", b"\x00" + bytes([1, 0, 3, 9]))
+seed("s3-sigv4-verify", "arbitrary-aws-head", b"\x01" + head_lines)
+
 for t in sorted(counts):
     print(f"{t}: {counts[t]} seeds")
