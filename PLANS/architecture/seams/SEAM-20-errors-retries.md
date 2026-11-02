@@ -611,7 +611,7 @@ owner's table matches:
 | `KEY_PROFILE_NOT_SATISFIABLE` | `dependency_unavailable` | `after_change` | No weaker profile on retry (MVP §10 L730) |
 | `KEY_REVOKED` | `fenced` | `no` | (MVP §3 L278; §10 L645) |
 | `KEY_WRONG_PURPOSE`, `KEY_FOREIGN_NAMESPACE` | `permission_denied` (concealed) | `no` | (CONF §14 C1 L539; FUTURE-FEATURES L194) |
-| `KEY_POLICY_DENIED` | `permission_denied` | `no` | Key policy or advisor denial on the caller's own namespace key, so not concealed (CPD §4 L178); SEAM-15 §6 row 3 (0.9, OD-KEY-20 (a)) |
+| `KEY_POLICY_DENIED` | `permission_denied` | `no` | Key policy or advisor denial on the caller's own namespace key (foreign scope is `KEY_FOREIGN_NAMESPACE`, concealed), so not concealed (CPD §4 L178); SEAM-15 §6 row 3 (0.9, OD-KEY-20 (a)) |
 | `KEY_NAMESPACE_INACTIVE` | `fenced` | `no` | Suspended or deleting namespace, or a restoring key domain; the owner's `no` replaces the kind default `refresh`, as for `KEY_REVOKED`; SEAM-15 §6 row 5 (0.9, OD-KEY-20 (a)) |
 | `KEY_OVERLOADED`, `KEY_RATE_LIMITED` | `overloaded` | `backoff` | Honouring `retry_after_ms`; bounded KMS queues and namespace/HSM unwrap budgets (MVP §10 L740, L641); SEAM-15 §6 rows 10-11 (0.9, OD-KEY-20 (a)) |
 | `KEY_PROFILE_UNSUPPORTED`, `KEY_VERSION_UNSUPPORTED` | `unsupported_feature` | `no` | Unknown or unimplemented profile, capability, version or required feature; explicit failure (MVP §18 L1325; §4 L333); SEAM-15 §6 rows 14, 21 (0.9, OD-KEY-20 (a)) |
