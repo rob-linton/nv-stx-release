@@ -206,8 +206,9 @@ impl FrameError {
             | FrameError::BodyTooLarge
             | FrameError::ReservedNonZero
             | FrameError::Truncated
-            | FrameError::TrailingBytes
-            | FrameError::CommitOverrun => Disposition::SessionError(RpcStatus::ProtocolViolation),
+            | FrameError::TrailingBytes => Disposition::SessionError(RpcStatus::ProtocolViolation),
+            // Our own driver's fault, not the peer's: never blame the peer for it.
+            FrameError::CommitOverrun => Disposition::SessionError(RpcStatus::Internal),
         }
     }
 
@@ -772,7 +773,6 @@ mod tests {
             FrameError::ReservedNonZero,
             FrameError::Truncated,
             FrameError::TrailingBytes,
-            FrameError::CommitOverrun,
         ] {
             assert_eq!(
                 e.disposition(),
@@ -780,6 +780,10 @@ mod tests {
                 "{e:?}"
             );
         }
+        assert_eq!(
+            FrameError::CommitOverrun.disposition(),
+            Disposition::SessionError(RpcStatus::Internal)
+        );
     }
 
     #[test]
