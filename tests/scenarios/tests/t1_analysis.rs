@@ -26,6 +26,8 @@ struct Cfg {
     windows: Vec<f64>,
     product_failure: bool,
     refused: Value,
+    /// A4.5: the stage-A drive's sectors read across the scored span; `None` is 1 % of the credited bytes (cached).
+    disk_sectors: Option<u64>,
 }
 
 fn cfg(arm: &'static str, mix: &'static str, windows: Vec<f64>) -> Cfg {
@@ -35,7 +37,28 @@ fn cfg(arm: &'static str, mix: &'static str, windows: Vec<f64>) -> Cfg {
         windows,
         product_failure: false,
         refused: json!({}),
+        disk_sectors: None,
     }
+}
+
+/// A4.5 fixture: each window lasts 10 s and credits `gb_per_s × 10 s` bytes.
+const WIN_S: f64 = 10.0;
+/// The one stage-A drive of the fixture bed.
+const DRIVE: &str = "nvme1n1";
+
+/// The bytes a fixture configuration credits (the oracle side of A4.5's denominator, computed here).
+fn credited(windows: &[f64]) -> u64 {
+    windows
+        .iter()
+        .map(|g| (g * 1e9 * WIN_S).round() as u64)
+        .sum()
+}
+
+/// One kit `samples.jsonl` with two samples bracketing `[t0, t1]` and `sectors` read between them. The other ten
+/// diskstats counters are arbitrary; only index 2 (sectors read) is A4.5's.
+fn disk_samples(t0: f64, t1: f64, sectors: u64) -> String {
+    let at = |t: f64, s: u64| json!({"k": 0, "t_unix": t, "cpu_s": 0.0, "disk": {DRIVE: [7, 0, 1000 + s, 0, 9, 0, 0, 0, 0, 0, 0]}});
+    format!("{}\n{}\n", at(t0 - 0.5, 0), at(t1 + 0.5, sectors))
 }
 
 /// The four Tier 1 configurations (both arms, PUT and GET, 64 MiB, c32); GET arms are flat and equal.
@@ -60,15 +83,26 @@ fn outbox(
     let d = root.join("t1-37-x86_64");
     std::fs::create_dir_all(&d).unwrap();
     let mut configs = Vec::new();
-    for c in cfgs {
+    for (k, c) in cfgs.iter().enumerate() {
         let file = format!("{}--{}-64m-c32.jsonl", c.arm, c.mix);
+        let disk = format!("disk-{}-{}.jsonl", c.arm, c.mix);
+        let t0 = 1_000_000.0 + 1000.0 * k as f64;
         let mut text = String::new();
         for (i, g) in c.windows.iter().enumerate() {
+            let ts = t0 + WIN_S * i as f64;
             text += &format!(
                 "{}\n",
-                json!({"kind": "s3load.window", "index": i, "gb_per_s": g})
+                json!({"kind": "s3load.window", "index": i, "gb_per_s": g,
+                       "credited_bytes": (g * 1e9 * WIN_S).round() as u64,
+                       "t_start_unix": ts, "t_end_unix": ts + WIN_S})
             );
         }
+        let sectors = c.disk_sectors.unwrap_or(credited(&c.windows) / 100 / 512);
+        std::fs::write(
+            d.join(&disk),
+            disk_samples(t0, t0 + WIN_S * c.windows.len() as f64, sectors),
+        )
+        .unwrap();
         text += &format!(
             "{}\n",
             json!({"kind": "s3load.summary", "refused": c.refused, "product_failure": c.product_failure,
@@ -77,14 +111,14 @@ fn outbox(
         std::fs::write(d.join(&file), text).unwrap();
         configs.push(
             json!({"arm": c.arm, "mix": c.mix, "size": MIB64, "concurrency": 32, "tier": 1,
-                            "file": file, "rerun_file": null}),
+                            "file": file, "rerun_file": null, "disk_samples": disk}),
         );
     }
     let mut s = json!({"session": "d36-t1-fixture", "bed": "T1-37", "arch": "x86_64", "health_pre": true,
         "health_post": true, "falsification_ok": true, "L_pre_gbit": 36.94, "L_post_gbit": 36.94,
         "stage_c_gb_per_s": 6.0, "minio": {"release": "fixture", "parity": 0},
         "build_profile": "release", "instance_restarted": false,
-        "stage_a": {"write_gb_per_s": 9.0, "read_gb_per_s": 9.2},
+        "stage_a": {"write_gb_per_s": 9.0, "read_gb_per_s": 9.2, "drives": [DRIVE]},
         "tiers": [{"tier": 1, "L_before_gbit": 36.94, "L_after_gbit": 36.94}],
         "drift_probes": [{"tier": 1, "minio_gb_per_s": 5.0, "nvstx_gb_per_s": 5.0}], "configs": configs});
     session_edit(&mut s);
@@ -479,7 +513,7 @@ fn addendum_3_ex_d0_16_rules() {
     );
     assert_eq!(
         conf(&a, "nvstx", "get")["media_note"],
-        "GET set cached (A2.4)"
+        "GET read path measured cached (A4.5)"
     );
     done(ob);
     let ob = outbox(
@@ -756,7 +790,7 @@ fn the_bar_is_min_of_line_rate_and_media() {
     assert!(md_row(&md, "S3 64 MiB PUT").contains("judged on media"));
     assert_eq!(
         conf(&a, "nvstx", "get")["bar_basis"],
-        "L (cached GET, A3.4)"
+        "L (cached GET, measured: A3.4, A4.5)"
     );
     done(ob);
     let ob = outbox(
@@ -771,13 +805,165 @@ fn the_bar_is_min_of_line_rate_and_media() {
     let ob = outbox(
         "no-media",
         &base(flat(4.5, 0.01), flat(4.3, 0.01)),
-        |s| s["stage_a"] = json!({}),
+        // no media ceilings; the drive list stays, so the GET's read path is still measured (A4.5)
+        |s| s["stage_a"] = json!({"drives": [DRIVE]}),
         &[],
     );
     let (_, a, _) = analyse(&ob);
     assert_eq!(conf(&a, "nvstx", "put")["verdict"], "NoData");
     assert_eq!(conf(&a, "nvstx", "get")["verdict"], "meets");
     done(ob);
+}
+
+/// The four Tier 1 configurations with flat GETs at 4.0 GB/s whose drives read `sectors` (both arms alike).
+fn get_cfgs(sectors: Option<u64>) -> Vec<Cfg> {
+    let mut v = base(flat(4.5, 0.01), flat(4.3, 0.01));
+    for c in v.iter_mut().filter(|c| c.mix == "get") {
+        // 0.1 % jitter keeps a variance for the CIs; each step is a whole 4e6 bytes and they sum to 0, so the credited
+        // total stays exactly 4e11 bytes
+        c.windows = flat(4.0, 0.001);
+        c.disk_sectors = sectors;
+    }
+    v
+}
+
+fn d37<'a>(a: &'a Value, mix: &str) -> &'a Value {
+    a["results"][0]["d37"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["mix"] == mix)
+        .unwrap()
+}
+
+/// T1 Addendum 4 A4.5: each arm's GET read path is measured from the stage-A drives' whole-disk diskstats over the
+/// scored span, against the bytes credited in the scored windows. Every expected value is worked by hand here:
+/// L = 36.94 / 8 = 4.6175 GB/s; the GET credits 10 windows × 4.0 GB/s × 10 s = 4e11 bytes; the read ceiling is 4.1.
+/// - 1 % from the drives (7,812,500 sectors): "cached", bar L, 4.0 / 4.6175 = 86.6 % < 90 % → defect.
+/// - 50 % (390,625,000 sectors): "disk-backed GET", bar min(L, 4.1) = 4.1, 4.0 / 4.1 = 97.6 % ≥ 95 % → meets.
+/// - exactly 10 % (78,125,000 sectors) stays "cached" (the rule is "more than 10 %"); one sector more is disk-backed.
+/// - no record, a partition drive name, an unbracketed span, or a disk-backed GET with no read ceiling: NoData for
+///   the line verdict only. The D37 comparison is unchanged (A4.5), and the PUT rows are untouched.
+#[test]
+fn a4_5_the_get_read_path_is_measured_not_assumed() {
+    assert_eq!(credited(&flat(4.0, 0.001)), 400_000_000_000);
+    let read = |s: &mut Value| s["stage_a"]["read_gb_per_s"] = json!(4.1);
+    let case = |name: &str, sectors: u64| {
+        let ob = outbox(name, &get_cfgs(Some(sectors)), read, &[]);
+        let (_, a, _) = analyse(&ob);
+        done(ob);
+        a
+    };
+    let a = case("a45-cached", 7_812_500);
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(
+        (g["get_read_path"].as_str(), g["verdict"].as_str()),
+        (Some("cached"), Some("defect")),
+        "{g}"
+    );
+    assert!((g["disk_read_ratio"].as_f64().unwrap() - 0.01).abs() < 1e-12);
+    assert_eq!(g["bar_basis"], "L (cached GET, measured: A3.4, A4.5)");
+    assert!((g["bar_gb_per_s"].as_f64().unwrap() - 4.6175).abs() < 1e-9);
+    let put_verdict = conf(&a, "nvstx", "put")["verdict"].clone();
+
+    let a = case("a45-disk", 390_625_000);
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(
+        (g["get_read_path"].as_str(), g["verdict"].as_str()),
+        (Some("disk-backed GET"), Some("meets")),
+        "{g}"
+    );
+    assert!((g["disk_read_ratio"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+    assert!((g["bar_gb_per_s"].as_f64().unwrap() - 4.1).abs() < 1e-12);
+    assert!(g["hw"].is_number(), "the windows and the CI are kept");
+    assert_eq!(
+        conf(&a, "nvstx", "put")["verdict"],
+        put_verdict,
+        "PUT untouched"
+    );
+
+    let a = case("a45-edge", 78_125_000);
+    assert_eq!(conf(&a, "nvstx", "get")["get_read_path"], "cached");
+    let a = case("a45-edge-plus", 78_125_001);
+    assert_eq!(conf(&a, "nvstx", "get")["get_read_path"], "disk-backed GET");
+
+    // NoData for the line verdict only; D37 on GET is still computed from both arms
+    let nodata = |name: &str, edit: &dyn Fn(&mut Value, &Path), why: &str| {
+        let ob = outbox(name, &get_cfgs(Some(390_625_000)), read, &[]);
+        let d = ob.join("t1-37-x86_64");
+        let mut s: Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("session.json")).unwrap())
+                .unwrap();
+        edit(&mut s, &d);
+        std::fs::write(d.join("session.json"), s.to_string()).unwrap();
+        let (_, a, _) = analyse(&ob);
+        let g = conf(&a, "nvstx", "get");
+        assert_eq!(g["verdict"], "NoData", "{name}: {g}");
+        assert!(
+            g["line_nodata"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str().unwrap().contains(why)),
+            "{name}: {g}"
+        );
+        assert!(
+            g["nodata"].as_array().unwrap().is_empty(),
+            "{name}: line only"
+        );
+        assert_ne!(
+            d37(&a, "get")["forced"],
+            json!("NoData: an arm is NoData"),
+            "{name}: D37 unchanged"
+        );
+        done(ob);
+    };
+    let nv_get = |s: &mut Value| -> usize {
+        s["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c["arm"] == "nvstx" && c["mix"] == "get")
+            .unwrap()
+    };
+    nodata(
+        "a45-no-record",
+        &|s, _| {
+            let i = nv_get(s);
+            s["configs"][i]["disk_samples"] = Value::Null;
+        },
+        "no disk-counter record",
+    );
+    nodata(
+        "a45-partition",
+        &|s, _| s["stage_a"]["drives"] = json!(["nvme1n1p1"]),
+        "no whole-disk stage-A drive list",
+    );
+    nodata(
+        "a45-unbracketed",
+        &|s, d| {
+            let i = nv_get(s);
+            let f = s["configs"][i]["disk_samples"].as_str().unwrap().to_owned();
+            let first = std::fs::read_to_string(d.join(&f))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned();
+            std::fs::write(d.join(&f), format!("{first}\n")).unwrap();
+        },
+        "do not bracket",
+    );
+    nodata(
+        "a45-no-read-ceiling",
+        &|s, _| {
+            s["stage_a"]
+                .as_object_mut()
+                .unwrap()
+                .remove("read_gb_per_s");
+        },
+        "no stage-A read ceiling",
+    );
 }
 
 /// One arm's uncached pass as s3-load writes it: one window line and the verification summary.

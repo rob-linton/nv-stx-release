@@ -511,9 +511,9 @@ cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'o
 'bed_arch': 't1-37-x86_64', 'bed': 'T1-37', 'run_dir': d, 'remote_dir': rem, 'bindir': rem, 'profile': 'rehearsal', \
 'arms': ['minio'], 'session': 'writer-fixture', 'src': 'evidence/runs/x/README.md (fixture)'}}\n\
 s = t1_bed.Session('rehearsal', cfg)\nr = t1_bed_run.Run(s); r.bg = []\n\
-for mix in ('put', 'get'):\n    f = f'minio-t1-{{mix}}-64m-c32.jsonl'\n    with open(os.path.join(rem, 'out', f), 'w') as o:\n        for i in range(10):\n            o.write(json.dumps({{'kind': 's3load.window', 'index': i, 'gb_per_s': 4.0 + 0.001 * (i % 2), 't_start_unix': i, 't_end_unix': i + 1}}) + '\\n')\n            r.bg.append({{'arm': 'minio', 'file': f, 'index': i, 'steal_pct': 0.0, 'other_cpu': 0.0, 'nic_err_delta': 0, 'kit_cpu': 0.0}})\n        o.write(json.dumps({{'kind': 's3load.summary', 'refused': {{}}, 'product_failure': False, 'content': 'random'}}) + '\\n')\n    s.session['configs'].append({{'arm': 'minio', 'mix': mix, 'size': 64 << 20, 'concurrency': 32, 'tier': 1, 'file': f}})\n\
+for mix in ('put', 'get'):\n    f = f'minio-t1-{{mix}}-64m-c32.jsonl'\n    with open(os.path.join(rem, 'out', f), 'w') as o:\n        for i in range(10):\n            o.write(json.dumps({{'kind': 's3load.window', 'index': i, 'gb_per_s': 4.0 + 0.001 * (i % 2), 't_start_unix': i, 't_end_unix': i + 1, 'credited_bytes': 4000000000}}) + '\\n')\n            r.bg.append({{'arm': 'minio', 'file': f, 'index': i, 'steal_pct': 0.0, 'other_cpu': 0.0, 'nic_err_delta': 0, 'kit_cpu': 0.0}})\n        o.write(json.dumps({{'kind': 's3load.summary', 'refused': {{}}, 'product_failure': False, 'content': 'random'}}) + '\\n')\n    disk = f'disk-minio-{{mix}}.jsonl'\n    with open(os.path.join(rem, 'out', disk), 'w') as o:\n        for t, sec in ((-0.5, 0), (10.5, 781250)):\n            o.write(json.dumps({{'t_unix': t, 'disk': {{'nvme1n1': [0, 0, sec, 0, 0, 0, 0, 0, 0, 0, 0]}}}}) + '\\n')\n    s.session['configs'].append({{'arm': 'minio', 'mix': mix, 'size': 64 << 20, 'concurrency': 32, 'tier': 1, 'file': f, 'disk_samples': disk}})\n\
 s.session.update(health_pre=True, health_post=True, falsification_ok=True, L_pre_gbit=36.0, L_post_gbit=36.0, \
-stage_c_gb_per_s=6.0, minio={{'release': 'fixture', 'parity': 0}}, stage_a={{'write_gb_per_s': 9.0, 'read_gb_per_s': 9.0}}, \
+stage_c_gb_per_s=6.0, minio={{'release': 'fixture', 'parity': 0}}, stage_a={{'write_gb_per_s': 9.0, 'read_gb_per_s': 9.0, 'drives': ['nvme1n1']}}, \
 instance_restarted=False)\n\
 s.session['tiers'].append({{'tier': 1, 'L_before_gbit': 36.0, 'L_after_gbit': 36.0}})\n\
 s.session['drift_probes'].append({{'tier': 1, 'minio_gb_per_s': 5.0, 'nvstx_gb_per_s': None}})\n\
@@ -521,7 +521,7 @@ left = r.write_outbox([{{'arm': 'minio', 'mix': m, 'warp_gb_per_s': 4.0005}} for
 p = subprocess.run([sys.executable, '-I', '-B', os.path.join(t1_bed.T1, 't1_analyse.py'), '--outbox', cfg['outbox'], '--src', cfg['src']], capture_output=True, text=True)\n\
 a = json.load(open(os.path.join(cfg['outbox'], 't1-analysis.json'))) if p.returncode == 0 else {{}}\n\
 rows = a.get('results', [{{}}])[0].get('configs', [])\n\
-print(json.dumps({{'left': left, 'rc': p.returncode, 'err': p.stderr[-300:], 'rows': [[c['mix'], c['valid_windows'], c['nodata']] for c in rows]}}))"
+print(json.dumps({{'left': left, 'rc': p.returncode, 'err': p.stderr[-300:], 'rows': [[c['mix'], c['valid_windows'], c['nodata'], c.get('line_nodata'), c.get('get_read_path')] for c in rows]}}))"
     ));
     assert_eq!(r["left"], json!([]));
     assert_eq!(r["rc"], 0, "{r}");
@@ -534,6 +534,15 @@ print(json.dumps({{'left': left, 'rc': p.returncode, 'err': p.stderr[-300:], 'ro
             json!([]),
             "nothing the writer wrote is missing or malformed: {row}"
         );
+        // A4.5: the disk record the writer put beside the GET is read (781,250 sectors × 512 = 4e8 bytes against
+        // 10 × 4e9 credited: 1 %, so "cached"); PUT carries no read-path label
+        assert_eq!(row[3], json!([]), "the A4.5 inputs are complete: {row}");
+        let want = if row[0] == "get" {
+            json!("cached")
+        } else {
+            Value::Null
+        };
+        assert_eq!(row[4], want, "{row}");
     }
     std::fs::remove_dir_all(d).unwrap();
 }
