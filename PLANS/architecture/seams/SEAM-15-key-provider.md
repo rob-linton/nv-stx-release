@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-15 / key-provider / KEY |
-| Version | 0.11 (draft for M0 freeze) |
+| Version | 0.12 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-key-provider/SKILL.md` |
@@ -1116,6 +1116,11 @@ fields are private, and it is built only through a constructor that refuses a di
    version 1; anything else is refused before use (INV-KEY-25). `kms-custody-colocated-production` (SEAM-02 §3.12,
    reserved) is refused as not implemented.
 2. `development_boundary` is true exactly when `custody` is `kms-custody-colocated-dev` (INV-KEY-39).
+   [PROPOSED] (0.11, D35.2) SEAM-22 §3.25.1's generic-host production custody, `kms-custody-dedicated-host`, is not
+   yet a registered custody here. A follow-up adds it, with goldens, in a new `KeyTransportReport` version that also
+   carries `separation = host | dpu`, so that host separation is reported separately from card separation
+   (INV-KEY-20). Until then, rule 1 refuses it, and no generic-host production report exists before its bytes are
+   fixed. `hybrid-kms@1` is unchanged on generic hosts.
 3. `kx_class` is `HybridPq` exactly when `kx_group` is a registered hybrid group (today only `X25519MLKEM768`,
    0x11EC) (INV-KEY-20).
 4. Under `hybrid-kms@1` and `legacy-classical-only@1`, `auth_class` is `Classical` (INV-KEY-20: hybrid transport
@@ -1740,3 +1745,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.9 | 2 November 2026 | WP-M0-19 S1 (lane nv-stx for the freeze WP; owner consent nv-stx7). **OD-KEY-16 closed, recorded as done:** ID kinds `0x0060`-`0x0064` and struct codes `0x1501`/`0x1502` are already in SEAM-02 §3.2/§3.16a and its `id-kinds.v1.json`/`struct-codes.v1.json` (#84, #173, #174). No other row, wire field, registry entry, INV, CT or code changes; `SEAM_VERSION` (`nv-stx-kms-proto`, `nv-stx-kms-client`) is 0.9 |
 | 0.10 | 2 November 2026 | WP-M0-19 S2a (lane nv-stx for the freeze WP; owner consent nv-stx7, contract-only ODs cleared for drafting). **Closed in draft at their recommended defaults:** OD-KEY-01 (b), OD-KEY-04 (a) (empty in v1), OD-KEY-05 (a) (interim on evidence: no `nvkms/1` transport code exists yet), OD-KEY-06 (a) (interim on WP-M0-16 session evidence), OD-KEY-09 (b) (interim until a qualified fabric suite), OD-KEY-10 (b), OD-KEY-15 (a), OD-KEY-17 (a). Each row states the evidence it rests on. **Held:** OD-KEY-02 (needs the crypto review its default names), OD-KEY-12 (needs SEAM-04 `manifest-auth` text), OD-KEY-13 (rests on SEAM-13 OD-ID-17, operator), OD-KEY-14 (owner hold), OD-KEY-20 (needs the twelve `KEY_*` codes in SEAM-20 first). No wire field, registry entry, INV, CT or code changes; `SEAM_VERSION` (`nv-stx-kms-proto`, `nv-stx-kms-client`) is 0.10 |
 | 0.11 | 2 November 2026 | WP-M0-19 S2b (lane nv-stx drafting for owner nv-stx7, with SEAM-20 0.9). **Closed in draft:** OD-KEY-20 (a): the twelve † codes of §6 are classified in SEAM-20 0.9 §3.6 with this table's kind and retry unchanged; the † marks and the "not yet in SEAM-20's seed list" sentence are removed; registering the `KEY` fragment `schemas/errors/key.v1.toml` (ordinals, golden fixtures, generated code) is a named follow-up. OD-KEY-02 (a) `aes256-kwp-ctx-v1`, on nv-stx7's crypto review #315 (861f817) under its §5 conditions C1-C6, with its §6 items left for WP-M0-23's human review; §3.7.3 marks `0x0001` selected and `0x0002` a registered, decodable alternative that is not selected and never written by a v1 writer (owner review, nv-stx7) (the `WrapAlg` code in `nv-stx-kms-proto` is unchanged). No wire field, registry code value, INV, CT or code behaviour changes; `SEAM_VERSION` (`nv-stx-kms-proto`, `nv-stx-kms-client`) is 0.11 |
+| 0.12 | 2 November 2026 | D35.2 (lane nv-stx7, owner; reviewer nv-stx; with SEAM-13 0.11 and SEAM-22 0.11; renumbered from 0.11 after #332 (S2b) landed first; operator ruling of 2 November 2026 recorded in MVP §24 item 2). §3 `KeyTransportReport` rule 2 [PROPOSED]: SEAM-22's generic production custody `kms-custody-dedicated-host` is registered only by a follow-up that fixes a new `KeyTransportReport` version with `separation = host | dpu` and goldens; until then the constructor refuses it. `hybrid-kms@1` is unchanged on generic hosts. No byte, registry entry, INV, CT or code change beyond `SEAM_VERSION` 0.12 |

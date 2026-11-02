@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-22 / kms-service / KMS |
-| Version | 0.10 (draft for M0 freeze) |
+| Version | 0.11 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-kms-service/SKILL.md` |
@@ -1556,10 +1556,59 @@ replacement (MVP §24 L1766-L1781). The profiles, host classes, "BlueField exist
 are defined once in SEAM-19 §3.28; this subsection only says how this seam's statements read in each profile.
 Nothing here relaxes a `bluefield` rule.
 
-[ARCH] **D35.2 is pending.** Until the operator decides it, `generic-host` is for development and test only: a
-generic host runs only the colocated development KMS (`kms-custody-colocated-dev`), there is no production key
-release, and no production custody profile is offered on a generic host (MVP §24 L1776). Generic production custody
-is pending D35.2 (SEAM-13 OD-ID-26).
+[ARCH] **D35.2 is decided: `generic-host` is a production profile** (operator, 2 November 2026, 11:05; MVP §24
+item 2). The table below gives each statement's development reading on a generic host. Its rows that say "pending
+D35.2" now read through §3.25.1. The colocated development KMS stays the only development profile.
+
+#### 3.25.1 Generic-host production custody (0.11)
+
+[PROPOSED] (0.11; design note `PLANS/implementation/notes/D35.2-generic-production-identity-design.md`). Every host
+control and TPM fact below is **qualify in M0**.
+
+1. **Profile `kms-custody-dedicated-host`.**
+   - Three (or five) dedicated generic hosts, one voter each, running only `nv-stx-kms` and its agent.
+   - Quorum, the apply-time `decide_lease`, the K1 audit, escrow, ARR k-of-n (OD-KMS-03 D14 terms unchanged),
+     recovery and destruction guards are exactly as `kms-custody-dedicated-dpu`.
+   - A member is admitted only with a SEAM-13 `Tpm20QuoteV1` device decision (§3.27.1 there), a passing generic
+     hardening record and no other nv-stx role on the host (INV-KMS-42).
+   - Reports carry `separation = host`, because the host OS is inside the trusted computing base, unlike the DPU
+     boundary of `kms-custody-dedicated-dpu`. It is never labelled as card separation (INV-KMS-28).
+2. **Generic hardening record** (a SEAM-19 record; its fields are proposed to the SEAM-19 owner, who accepted them in
+   principle on #337 and will define the record in SEAM-19 0.20).
+   - **Shape:** the generic twin of SEAM-19 §3.25's card hardening record. It has the same item shape (`id`, `state`
+     ∈ AdministratorAttested | Observed | NotApplicable | Unknown, `evidence_ref`, `claim_class` ∈
+     AdministratorAuthorized | RuntimeObserved, never HardwareMeasured), keyed by `host_class` instead of
+     `card_class`. The SEAM-19 owner prefers the same host-journal record 0x8090 with a profile discriminator (a
+     `payload_version` bump); that is SEAM-19 0.20's choice.
+   - **Rows.** These host rows replace the BlueField-only ones (restricted host mode and IOMMU/DMA, BMC/RShim debug
+     access), each qualify-in-M0 and tested both ways:
+     - `dedicated-host`: no other nv-stx role on the host;
+     - `core-dumps-off` (consistent with SEAM-19 INV-DEP-46, production `LimitCORE=0` for key-holding roles);
+     - `swap-off-or-encrypted`;
+     - `mlockall-budget`, which also serves SEAM-15 OD-KEY-23. `mlockall` locks the whole process, so the KMS
+       preset's `memlock_bytes` is the process's resident bound, not only the secret arena; it goes through the
+       SEAM-19 §3.8 preset fit and is a preset input for SEAM-19 0.20;
+     - `no-remote-shell-agent`;
+     - on EC2: `ec2-imdsv2-hop1` and, optionally, `ec2-dedicated-tenancy`. These are EC2 facts that become rows of
+       SEAM-19 §3.28.4's EC2 mapping in 0.20.
+   - **Unchanged:** §3.25's generic rows still apply (signed update policy, shell access policy, clock control, disk
+     format tools, key destruction path).
+3. **State placement (OD-KMS-29, recommended default):** for the **production** `kms-custody-dedicated-host`
+   profile only. The development KMS state stays where SEAM-19 §3.28.4 places it: `/var/lib/nv-stx/dev/kms` on the
+   EBS root on EC2, the D28 (a) analogue.
+   - Production KMS state lives on the host's own local NVMe, never on a network or host-exported disk.
+   - The state directory is never a data pool, never shares a pool filesystem (SEAM-19 INV-DEP-60), and never sits
+     beside its unseal secret (INV-DEP-35).
+   - On EC2 that is instance store. Its loss on stop or terminate is a **member replacement**: rebuild from the
+     quorum, and from KMS backups for a whole-group loss (INV-KMS-12, INV-KMS-24). It is never data loss.
+   - Qualification shows one member stopped and replaced while the quorum keeps serving.
+4. **U3 TPM-assisted unseal** (§3.14) becomes available on `generic-host` under `kms-custody-tpm-bootstrap`, after
+   the same qualification and the same check against the three OD-KMS-03 ARR terms. It is never the only copy
+   (INV-KMS-11).
+5. **External custody:** CP-022 adapters stay the only HSM path. A cloud KMS or cloud HSM as an external custody
+   provider is OD-KMS-28 (default: not in v1). Roots never leave custody (INV-KMS-03).
+6. **Evidence class:** generic-host evidence (CT-KMS-44, CT-KMS-45 and EC2 runs, which need operator approval for
+   spend) never counts as dedicated-card, host-isolation, BlueField or card-HA evidence, and the reverse.
 
 | Statement in this seam | `bluefield` | `generic-host` |
 |---|---|---|
@@ -1622,6 +1671,7 @@ until SEAM-19 §3.28's item-2 rules exist.
 | INV-KMS-39 | No lease, key, credential or capability is issued to a recipient before its admission succeeds; an admission result is honoured only on a session whose client certificate SPKI it names, never as a transferable bearer decryption key; existing leases stay bounded by their deadline after an admission failure | [ARCH] (MVP §3 L276; §18 L1323; ADMIN §1.1 L46) | CT-KMS-41 |
 | INV-KMS-40 | Custody-provider credentials (PINs, client keys, API tokens) exist only as protected secret references and are never returned by any API, log, audit record, bundle or log entry | [ARCH] (COV §2 L64; MVP §16 L1097); [PROPOSED] application to CP-022 | CT-KMS-42 |
 | INV-KMS-41 | ARR is used only to restore the KMS itself: it wraps and unwraps only escrow records (SEK, NSK, canary; `EscrowContext` 0x0101) and KMS backup section keys (`BackupSectionContext` 0x0501), at genesis, officer-set change, KMS backup export, unseal (U1-U3), the recovery test, authority restore (R3) and namespace section import (R4). It never wraps or unwraps an NRK, NRSK, KEK, working key or pool DEK; no ARR operation releases ARR, an NSK or any key below it outside the memory of unsealed admitted members, and keys reach clients only through §3.10 lease decisions. After a full seal ARR returns only by reconstruction from k distinct enrolled officer shares (production `k ≥ 2`, `n ≥ 3`); U1 peer unseal only moves an ARR already in use between admitted members (INV-KMS-10). The optional U3 TPM path, which opens a member-held copy without officers, is checked against this rule before `kms-custody-tpm-bootstrap` is offered | Operator decision, 31 October 2026 (D14), closing OD-KMS-03 (an interpretation of MVP §10 L667, L678; MVP text unchanged); [ARCH] approval quorum (MVP §10 L678); [PROPOSED] context list, mechanism and the U3 check | CT-KMS-43, CT-KMS-14, CT-KMS-37 |
+| INV-KMS-42 | A `kms-custody-dedicated-host` member is admitted only with a current SEAM-13 `Tpm20QuoteV1` device decision, a passing generic hardening record and no other nv-stx role on the host; its reports carry `separation = host` and never a card-separation label | [ARCH] D35.2 (MVP §24 item 2) + [PROPOSED] profile and record (0.11) | CT-KMS-44 |
 
 ## 5 Versioning and compatibility
 
@@ -1803,6 +1853,8 @@ lease [ARCH] (MVP §18 L1291).
 | CT-KMS-41 | Admission result replayed on a session with a different client certificate: `DENIED_ADMISSION`; recipient with no admission gets no lease or key; after the verifier revokes an admission, existing leases expire on their deadline and no renewal succeeds; paired with a valid admitted recipient | unit, real-card |
 | CT-KMS-42 | Admit a provider with canary PIN/token values; scan API responses, logs, audit, metrics, bundles and state-store entries: canaries absent; metadata-only inspect shows the reference only | unit, real-card |
 | CT-KMS-43 | ARR restore-only and k-of-n (INV-KMS-41, D14): wrapping or unwrapping under ARR with a `SealContext`, `KekWrapContext`, `WorkingKeyWrapContext` or pool-DEK `WrapContext v1` is refused, paired with a permitted SEK/NSK escrow and backup-section round trip; no `KmsAdmin` op, `nvkms/1` method, status, audit record, metric or bundle carries ARR, an NSK or a key unwrapped with them (canary scan), paired with a permitted metadata-only status read; with k-1 officer shares no unseal, recovery test, `RestoreAuthority` or `ImportNamespaceSection` succeeds and with k it does; a production genesis or officer-set change with `k < 2` or `n < 3` is refused, paired with `k = n = 1` accepted only under `kms-custody-colocated-dev` | unit, golden-fixture, real-card |
+| CT-KMS-44 | Generic-host member admission (INV-KMS-42). **PRESERVE:** a host with a current `Tpm20QuoteV1` decision, a passing hardening record and no other role joins as a voter and reports `separation = host`. **DENY:** no TPM decision, a failing hardening control (each tested), another nv-stx role on the host, or a card-separation label are each refused | unit + generic-host |
+| CT-KMS-45 | Generic-host state and unseal (§3.25.1 items 3-4): one member's local state lost (instance stop) is replaced from the quorum while the group keeps serving; U3 on a generic host is never the only copy and still needs k-of-n where the ARR terms require it | generic-host (EC2 spend needs operator approval) |
 
 ## 11 Related seams
 
@@ -1860,6 +1912,8 @@ lease [ARCH] (MVP §18 L1291).
 | OD-KMS-25 | §3.6 `NXK1` table: the fields of StoreValueContext (0x0401), BackupSectionContext (0x0501) and TpmBundleContext (0x0601) sum to 60, 80 and 66 bytes, but the Bytes column says 62, 92 and 74 (found by WP-M0-16 task 2a, 1 November 2026; the other four rows agree). Which is the contract? | (a) the field lists win; correct the Bytes column to 60/80/66; (b) fields are missing; complete the layouts to 62/92/74 and list the added fields | **Closed (a)** (SEAM-22 document owner nv-stx, 1 November 2026): the field lists win and the Bytes column is corrected to 60/80/66; the fields bind enough (security check by the owner); the former 92/74 figures are recorded only as a hypothesis of an `authority_epoch` binding, which, if the M0 crypto review (OD-KMS-04/-12) wants it, becomes new context kinds 0x0502/0x0602, never a reinterpretation; implemented with `kms-store-gcm-v1` and CT-KMS-37 by WP-M0-16 task 2b | M0 (before `state/codec.rs` and `kms-store-gcm-v1`, WP-M0-16 task 2b) |
 | OD-KMS-26 | `shamir-gf256-v1` field and encoding: §3.6 names GF(2^8) but not the reduction polynomial, the share x encoding or the coefficient order, which fix share compatibility across releases | (a) the AES polynomial x^8+x^4+x^3+x+1 (0x11B, FIPS 197 §4.2), byte-wise per secret byte, coefficient 0 = secret byte, x = officer index 1..=n, evaluation by Horner's rule; (b) another irreducible polynomial named here | (a); conformance vectors in `crates/nv-stx-kms-core/tests/vectors/shamir-gf256-v1.txt` from an independent reference (`tools/fixture-ref/kms_ref.py`); XO decision, 1 November 2026: (a) is the recorded default, tagged `OD-KMS-26` in the code; the OD stays open until the OD-KMS-04 M0 review confirms the implementation | M0 (with OD-KMS-04) |
 | OD-KMS-27 | `LeaseId` issuance: a pure `decide_lease` cannot draw an ID and SEAM-02 INV-DM-24 forbids deriving one, so the fresh `LeaseId` (0x0061) of an `Acquire` is drawn by the leader and carried in `LeaseProposal.lease_id` (§3.10, 0.2). Through which route? | (a) a direct `nv-stx-types/mint-ids` grant to nv-stx-kms for 0x0061 (not taken); (b) the `nv-stx-kernel` allocation API, which nv-stx-kms links (SEAM-01 §3.5, §3.6) | **Closed (1 November 2026, XO ruling): kernel route.** The nv-stx-kms leader draws `LeaseId` through the `nv-stx-kernel` allocation API (SEAM-01 §3.5; SEAM-02 OD-DM-17 (c)) and carries it in `LeaseProposal.lease_id`; no `mint-ids` grant to nv-stx-kms (CT-WS-23 DENY half, `ct_ws_23_kms_mints_through_the_kernel`); `nv-stx-kms-core` mints nothing | DEV-3 (WP-D3-14, with the service) |
+| OD-KMS-28 | A cloud KMS or cloud HSM (for example AWS KMS or CloudHSM) as an external custody provider on generic hosts (§3.25.1 item 5) | (a) not in v1; (b) a CP-022 adapter for a cloud HSM with PKCS#11; (c) a cloud KMS API adapter | (a): roots never leave custody, and a cloud API adapter needs its own qualification and threat review; revisit with evidence | M1 |
+| OD-KMS-29 | KMS state placement on generic production hosts (§3.25.1 item 3) | (a) host-local NVMe (instance store on EC2), loss treated as member replacement; (b) encrypted network block storage (EBS) | (a): matches "never on a network or host-exported disk" and the architecture's independent local key state; qualification shows stop-and-replace under quorum | M0 |
 
 ## 13 Change protocol
 
@@ -2017,3 +2071,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.8 | 1 November 2026 | Lane nv-stx7 (the K1 follow-up of SEAM-18 OD-TEL-22, with SEAM-13 0.8 and SEAM-18 0.8; written as 0.7 and renumbered 0.8 at the rebase after #260). Each member's `svc` leaf (role `kms`) is widened from a `verifier.api` client only to that client use plus the K1 `audit-seal` signer (SEAM-13 §3.19.2), and it is still never presented on `kms.client` or `kms.peer`. This is reflected in the header, §3.5 and the §11 SEAM-13 row. The §3.23 Sealer row now names the key: the unsealed leader signs each K1 `AuditBatch` with its own `kms` leaf over SEAM-18 `seal_input`. With no valid leaf it seals unsigned (SEAM-18 §3.8) and never signs with another key. This replaces the "service identity key (algorithm SEAM-13, OD-TEL-14)" text that predated SEAM-18 0.5. No record, wire or ID change; no INV, CT or OD added or renumbered |
 | 0.9 | 2 November 2026 | Lane nv-stx7, WP-M0-16 task 3 (`kms-feasibility` slice 1b; written as 0.8 and renumbered 0.9 at the rebase after #260 landed, per the "whoever lands second renumbers" rule agreed with nv-stx). §3.14 "Canonical encodings": the DM-CBE/1 bytes of `EscrowRecord` `0x2205` (scope and secret-kind codes, the consistency rules) and of `UnsealManifest`, a new struct code `0x22A0` in a new block `0x22A0-0x22BF` for KMS documents outside the state store (a `schemas/records/dm/struct-codes.v1.json` row, SEAM-02 §3.16a registry class, no SEAM-02 version change). §3.10's command block narrows from `0x2280-0x22FF` to `0x2280-0x229F`; only `0x2280` was assigned, so no code moves. Also: the manifest rules, its signing input, and the refusal order. `ReleaseFloor` is defined as SEAM-19's anti-rollback pair `{artifact_name, security_version}`. `Signature` becomes a list of SEAM-15 §3.18 entries, because M2 adds ML-DSA-65 beside ECDSA P-384. §3.6: a new `NXK1` kind `0x0102 ArrCommitContext` (34 B) fixes the "authority ‖ epoch ‖ gen" widths of `arr_commitment`. INV-KMS-31 points to SEAM-15 OD-KEY-23 (open). Golden vectors come from the independent `tools/fixture-ref/escrow_manifest_ref.py`. No existing byte, wire field or ID changes; no INV, CT or OD added or renumbered |
 | 0.10 | 2 November 2026 | WP-M0-19 S1 (lane nv-stx for the freeze WP; owner consent nv-stx7). **OD-KMS-15 closed in draft at (a)**, following SEAM-14 OD-AUZ-27, which owns the decision. The row adds the CT-ID-52 condition: the signer check ships only with both halves proven. No other row, byte, wire field, INV, CT or code changes; `SEAM_VERSION` (`nv-stx-kms-core`) and `ADMIN_SEAM_VERSION` (`nv-stx-kms-proto::admin`) are 0.10 |
+| 0.11 | 2 November 2026 | D35.2 generic-host production custody (lane nv-stx7, owner; reviewer nv-stx; SEAM-19 owner for the hardening-record fields; operator ruling D35.2 of 2 November 2026, recorded in MVP §24 item 2). **§3.25:** "D35.2 is pending" replaced by the decision; new §3.25.1 [PROPOSED]: profile `kms-custody-dedicated-host` (dedicated generic hosts, same quorum and ARR terms as the card profile, `separation = host` reported); a generic hardening record (fields proposed to SEAM-19); state on host-local NVMe with instance-store loss as member replacement (OD-KMS-29); U3 available on generic hosts after the same qualification; cloud custody deferred (OD-KMS-28). The SEAM-19 owner (lane nv-stx; nv-stx6 reviewing) reviewed items 2 and 3: they accept the record in principle as the generic twin of SEAM-19 §3.25, to be defined in SEAM-19 0.20. Production instance-store placement is kept apart from the development state on the EBS root (§3.28.4). `mlockall` goes through the preset fit, and the EC2 rows move to §3.28.4 in 0.20. Every host and TPM fact is qualify in M0. **Added:** INV-KMS-42, CT-KMS-44, CT-KMS-45, OD-KMS-28, OD-KMS-29. With SEAM-13 0.11 and SEAM-15 0.11. No code beyond the version stamps |

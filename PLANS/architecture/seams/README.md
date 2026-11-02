@@ -929,7 +929,8 @@ Source: [SEAM-13 §12](SEAM-13-service-identity.md#12-open-decisions). Skill: `n
 | OD-ID-23 | Server certificate of `agent.mgmt.cluster` (SEAM-12 0x0007) behind the shared name `mgmt.{cluster_zone}` | (c): `svc` leaf `agent` with that SAN by default; an operator-installed certificate when configured | M1 with SEAM-12 (OD-NET-13) | open |
 | OD-ID-24 | HPKE implementation and recipient key for secret-ring delivery (§3.19); aws-lc-rs 1.18.2 has no HPKE API and the `svc` key is signature-only | (a)+(i): the pinned rustls HPKE module (DHKEM P-256, HKDF-SHA256, AES-256-GCM, base mode) to a dedicated ring-recipient key carried in the CSR; envelope signed by the decision-signing key; CT-ID-53 on the CFRG vector | M0 (WP-M0-10 measures, with OD-ID-21) | open |
 | OD-ID-25 | Sealing-key custody for scoped tokens no §3.19 ring reaches: console-scoped tokens (`authority_scope` 3) and node-scoped tokens on a node with no cluster ring yet (split from SEAM-02 OD-DM-08) | (a) issuer-local rings: nv-stx-console holds its console ring, nv-stx-agent a node ring in its role key store; §3.19 rotation; node ring replaced on every `development_epoch` change | M0 Gate B, with SEAM-17, SEAM-23, SEAM-02 | open |
-| OD-ID-26 | What evidence, if any, admits a `generic-host` node to production (no NVIDIA identity, no `EvidenceFormat`)? (D35.2) | Development and test only (`DevelopmentNone`) until the operator decides D35.2; the format (TPM 2.0 / NitroTPM / EC2 IID) then follows | D35.2 (operator) | open |
+| OD-ID-26 | What evidence, if any, admits a `generic-host` node to production (no NVIDIA identity, no `EvidenceFormat`)? (D35.2) | Closed in draft (0.11; D35.2 decided 2 November 2026): (a)+(b) `Tpm20QuoteV1` (TPM 2.0, NitroTPM as the same format), EC2 IID as provenance only; qualify in M0 | D35.2 (operator) | closed in draft |
+| OD-ID-27 | Generic production `MK` custody and the TPM software stack | (a) TPM-resident non-exportable `MK` via a pure-Rust TPM command layer; no native TSS without a SEAM-01 change | M0 (with SEAM-01) | open |
 
 ### SEAM-14 AUZ: Authentication, principals and authorization
 
@@ -1233,6 +1234,8 @@ Source: [SEAM-22 §12](SEAM-22-kms-service.md#12-open-decisions). Skill: `nv-stx
 | OD-KMS-25 | `NXK1` StoreValue/BackupSection/TpmBundle field lists sum to 60/80/66 bytes, not the 62/92/74 in §3.6 | Closed (a) by the document owner: field lists win, byte column corrected to 60/80/66; an `authority_epoch` binding would be new kinds 0x0502/0x0602 | M0 (before WP-M0-16 task 2b) | closed in draft |
 | OD-KMS-26 | `shamir-gf256-v1` field polynomial, share x encoding and coefficient order | (a) AES polynomial 0x11B (FIPS 197 §4.2), x = officer index, coefficient 0 = secret, Horner; vectors from an independent reference | M0 (with OD-KMS-04) | open |
 | OD-KMS-27 | `LeaseId` issuance for the leader-drawn `LeaseProposal.lease_id` | Closed (XO ruling): kernel route; the nv-stx-kms leader draws `LeaseId` through the `nv-stx-kernel` allocation API (SEAM-01 §3.5), no `mint-ids` grant | DEV-3 | closed in draft |
+| OD-KMS-28 | Cloud KMS or cloud HSM as an external custody provider on generic hosts | (a) not in v1; revisit with qualification and a threat review | M1 | open |
+| OD-KMS-29 | KMS state placement on generic production hosts | (a) host-local NVMe (instance store on EC2), loss treated as member replacement; never a network disk | M0 | open |
 
 ### SEAM-23 CON: Console registry, enrollment channel and package distribution
 
