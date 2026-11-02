@@ -1524,10 +1524,24 @@ mod tests {
                 .trim_matches('`')
                 .to_owned()
         };
-        for (arch, triple) in [
-            ("x86_64", "x86_64-unknown-linux-gnu"),
-            ("arm64", "aarch64-unknown-linux-gnu"),
+        // step 3 of the bed README's WP-D0-03 step: it must stage each pair's own build (nv-stx6's review of #483)
+        let step3 = {
+            let s = runbook
+                .find("3. **Stage the probe program.**")
+                .expect("bed README step 3");
+            let e = runbook[s..]
+                .find("4. **Session plan.**")
+                .expect("bed README step 4");
+            &runbook[s..s + e]
+        };
+        for (arch, triple, machine) in [
+            ("x86_64", "x86_64-unknown-linux-gnu", "x86_64"),
+            ("arm64", "aarch64-unknown-linux-gnu", "aarch64"),
         ] {
+            assert!(
+                step3.contains(&format!("`{triple}`")) && step3.contains(&format!("`{machine}`")),
+                "{arch}: bed README step 3 does not name the {triple} build and `uname -m` {machine}"
+            );
             let path = root.join(format!(
                 "benchmarks/dev0/runs/dev0-wp-d0-03-probe-generic-{arch}-1.plan.json"
             ));
