@@ -263,6 +263,9 @@ impl BatchEngine for AesSeal {
     }
 }
 
+/// Opens each record in place. An in-place open consumes its ciphertext, so every pass first restores it with one copy
+/// per record: this row is "open plus a copy". `cp011.open-restore-copy` times that copy alone, and the open's own cost
+/// is the difference of the two rows' ns/record.
 struct AesOpen {
     sealed: Vec<(Vec<u8>, AeadParams)>,
     plain: Vec<Vec<u8>>,
@@ -528,8 +531,16 @@ fn main() -> std::process::ExitCode {
                         (b, p)
                     })
                     .collect();
+                // the copy the open row also pays (restoring the ciphertext), timed alone on the same buffers
                 rows.push((
-                    "cp011.open-in-place".into(),
+                    "cp011.open-restore-copy".into(),
+                    Box::new(MemcpyRow(
+                        sealed.iter().map(|(c, _)| c.clone()).collect(),
+                        vec![vec![0; size]; count],
+                    )),
+                ));
+                rows.push((
+                    "cp011.open-in-place+restore-copy".into(),
                     Box::new(AesOpen {
                         sealed,
                         plain: recs.clone(),

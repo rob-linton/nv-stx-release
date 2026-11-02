@@ -292,7 +292,8 @@ pub enum Reconstruction {
 ///
 /// It holds no state and no per-object registration: a caller selects it once per plan and calls it per stripe or
 /// per batch (SEAM-16 INV-EXT-41). The `_into` calls write into caller-owned buffers (for example from a reusable
-/// pool) and allocate nothing per stripe except the small `k × k` system of a degraded read.
+/// pool) and allocate nothing per stripe except, on a degraded read, the small `k × k` system and the list of the `k`
+/// fragments chosen to solve it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareEngine;
 
