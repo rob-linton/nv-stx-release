@@ -1,0 +1,256 @@
+//! SEAM-03 §3.6.3 / §3.6.11 (0.13): the RecordDirectory `0x22` body v1 (`schema_id` 0x0307), mirroring
+//! `schemas/records/md/record-directory.v1.proto`, and the ManifestPage `0x20` inline body (`schema_id` 0x0401, the
+//! SEAM-04 §3.13 page bytes verbatim).
+//!
+//! Hand-written from the `.proto`, held to it by the golden fixtures in `schemas/records/md/fixtures/record-bodies/v1/`
+//! (laid without a protobuf library by `tools/fixture-ref/md_record_bodies.py`). Decoding and encoding use
+//! [`super::publication::decode_body`] / [`super::publication::encode_body`]: wire decode, the canonical re-encode
+//! check (R4), then [`Body::check`] (R1-R2, R9-R11). The key half of R9 (`record_id` equals the key's) is
+//! `Record::self_key`, which CP-019 checks against the stored key.
+
+use super::publication::{Body, at_most, bad, id, in_range, required_enum};
+use crate::error::MdCodecError;
+
+/// `schema_id` of RecordDirectoryEntry v1.
+pub const RECORD_DIRECTORY_SCHEMA_ID: u16 = 0x0307;
+/// `schema_id` of the SEAM-04 manifest page body (assigned by SEAM-04 0.11 §3.13); `schema_version` =
+/// `page_format_version`.
+pub const MANIFEST_PAGE_SCHEMA_ID: u16 = 0x0401;
+/// SEAM-04 `page_format_version` 1, the only one this subset stores.
+pub const MANIFEST_PAGE_FORMAT_V1: u16 = 1;
+/// SEAM-04 §3.13 `max_page_bytes` (OD-PF-07, closed).
+pub const MAX_MANIFEST_PAGE_BYTES: usize = 32 * 1024;
+/// R11 bounds.
+pub const MAX_PLACEMENTS: usize = 8;
+pub const LOCATOR_LEN: usize = 80;
+pub const KEY_REF_LEN: usize = 96;
+pub const MAX_FINGERPRINT_LEN: usize = 64;
+
+/// SEAM-02 §3.11 representation tag.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct ReprTag {
+    #[prost(uint32, tag = "1")]
+    pub code: u32,
+    #[prost(uint32, tag = "2")]
+    pub version: u32,
+}
+
+impl ReprTag {
+    /// R10: a non-zero u16 code of `family` (its high byte) and a u16 version.
+    fn check(&self, family: u32, what: &'static str) -> Result<(), MdCodecError> {
+        in_range(self.code, 1, 0xFFFF, what)?;
+        in_range(self.version, 0, 0xFFFF, what)?;
+        if self.code >> 8 != family || self.code & 0xFF == 0 {
+            return Err(bad(what));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordRepresentation {
+    #[prost(message, optional, tag = "1")]
+    pub compression: Option<ReprTag>,
+    #[prost(message, optional, tag = "2")]
+    pub encryption: Option<ReprTag>,
+    #[prost(message, optional, tag = "3")]
+    pub chunking: Option<ReprTag>,
+    #[prost(uint32, tag = "4")]
+    pub representation_version: u32,
+    #[prost(uint32, tag = "5")]
+    pub checksum_code: u32,
+}
+
+impl RecordRepresentation {
+    fn check(&self) -> Result<(), MdCodecError> {
+        let tag = |t: &Option<ReprTag>, family, what| {
+            t.as_ref().ok_or_else(|| bad(what))?.check(family, what)
+        };
+        tag(&self.compression, 0x01, "compression is not a 0x01xx ReprTag")?;
+        tag(&self.encryption, 0x02, "encryption is not a 0x02xx ReprTag")?;
+        tag(&self.chunking, 0x03, "chunking is not a 0x03xx ReprTag")?;
+        in_range(self.representation_version, 1, 0xFFFF, "representation_version")?;
+        in_range(self.checksum_code, 1, 0xFFFF, "checksum_code")
+    }
+}
+
+/// §3.6.3 `protection_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProtectionState {
+    Unspecified = 0,
+    Staged = 1,
+    Protected = 2,
+    UnderProtected = 3,
+    Retiring = 4,
+    Retired = 5,
+}
+
+/// One physical copy (kind-1 segment-copy locator in v1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Placement {
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub pool_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub locator: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub placement_generation: u64,
+    #[prost(uint64, tag = "5")]
+    pub allocation_generation: u64,
+    #[prost(uint32, tag = "6")]
+    pub flush_profile: u32,
+    #[prost(uint32, tag = "7")]
+    pub qualification: u32,
+    #[prost(uint64, tag = "8")]
+    pub writer_epoch: u64,
+}
+
+impl Placement {
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.node_id, "placement node_id is not a 16-byte non-zero id")?;
+        id(&self.pool_id, "placement pool_id is not a 16-byte non-zero id")?;
+        // SEAM-03 INV-MD-38: R10, the SEAM-04 locator is exactly 80 bytes; MD never interprets it (SEAM-04 §3.14)
+        if self.locator.len() != LOCATOR_LEN {
+            return Err(bad("placement locator is not 80 bytes"));
+        }
+        if self.allocation_generation == 0 || self.writer_epoch == 0 {
+            return Err(bad("placement allocation_generation or writer_epoch is 0"));
+        }
+        in_range(self.flush_profile, 1, 0xFFFF, "placement flush_profile")?;
+        in_range(self.qualification, 1, 0xFFFF, "placement qualification")
+    }
+}
+
+/// Reserved for EC (M2); absent in v1 (R11).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StripeRef {
+    #[prost(bytes = "vec", tag = "1")]
+    pub stripe_id: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub member_index: u32,
+}
+
+/// `0x0307`, family `0x22`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordDirectoryEntry {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub security_domain: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub representation: Option<RecordRepresentation>,
+    #[prost(uint64, tag = "4")]
+    pub logical_length: u64,
+    #[prost(uint64, tag = "5")]
+    pub stored_length: u64,
+    #[prost(message, repeated, tag = "6")]
+    pub placements: Vec<Placement>,
+    #[prost(enumeration = "ProtectionState", tag = "7")]
+    pub protection_state: i32,
+    #[prost(uint64, tag = "8")]
+    pub live_generation: u64,
+    #[prost(uint64, optional, tag = "9")]
+    pub retiring_since_ts: Option<u64>,
+    #[prost(uint32, tag = "10")]
+    pub pin_count_hint: u32,
+    #[prost(bytes = "vec", tag = "11")]
+    pub key_ref: Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    pub fingerprint: Vec<u8>,
+    #[prost(message, optional, tag = "13")]
+    pub stripe: Option<StripeRef>,
+    #[prost(uint64, tag = "14")]
+    pub protection_receipt_generation: u64,
+    #[prost(uint32, tag = "15")]
+    pub payload_crc32c: u32,
+}
+
+impl RecordDirectoryEntry {
+    /// The decoded `protection_state`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for code 0 or an unknown code.
+    pub fn state(&self) -> Result<ProtectionState, MdCodecError> {
+        required_enum(self.protection_state, "protection_state unspecified or unknown")
+    }
+}
+
+impl Body for RecordDirectoryEntry {
+    const SCHEMA_ID: u16 = RECORD_DIRECTORY_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        // R9 (body half): ids; the key half is Record::self_key, checked by the store against the stored key
+        id(&self.record_id, "record_id is not a 16-byte non-zero id")?;
+        id(
+            &self.security_domain,
+            "security_domain is not a 16-byte non-zero id",
+        )?;
+        // R10
+        self.representation
+            .as_ref()
+            .ok_or_else(|| bad("representation is absent"))?
+            .check()?;
+        let state = self.state()?;
+        if self.live_generation == 0 {
+            return Err(bad("live_generation is 0"));
+        }
+        if self.stored_length == 0 {
+            return Err(bad("stored_length is 0"));
+        }
+        // R11
+        if self.placements.is_empty() || self.placements.len() > MAX_PLACEMENTS {
+            return Err(bad("placements outside 1..=8"));
+        }
+        for p in &self.placements {
+            p.check()?;
+        }
+        if !(self.key_ref.is_empty() || self.key_ref.len() == KEY_REF_LEN) {
+            return Err(bad("key_ref is not 96 bytes"));
+        }
+        at_most(
+            &self.fingerprint,
+            MAX_FINGERPRINT_LEN,
+            "fingerprint above 64 bytes",
+        )?;
+        let retiring = matches!(state, ProtectionState::Retiring | ProtectionState::Retired);
+        if retiring != self.retiring_since_ts.is_some() {
+            return Err(bad(
+                "retiring_since_ts present exactly for Retiring or Retired",
+            ));
+        }
+        if self.stripe.is_some() {
+            return Err(bad("stripe is not part of v1 (EC is M2)"));
+        }
+        Ok(())
+    }
+}
+
+/// The ManifestPage `0x20` inline body: the SEAM-04 §3.13 page bytes, stored and returned verbatim (R12). MD checks
+/// only the bound; the reader decodes the page with SEAM-04 and checks its owner and digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestPageBody(Vec<u8>);
+
+impl ManifestPageBody {
+    /// Wraps page bytes after the R12 bound check.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for an empty page or one above 32 KiB.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, MdCodecError> {
+        // SEAM-03 INV-MD-38: R12, a SEAM-04 page is 1..=32 KiB (OD-PF-07); never stored truncated or empty
+        if bytes.is_empty() || bytes.len() > MAX_MANIFEST_PAGE_BYTES {
+            return Err(bad("manifest page outside 1..=32 KiB"));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The page bytes, exactly as written.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The page bytes, exactly as written.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
