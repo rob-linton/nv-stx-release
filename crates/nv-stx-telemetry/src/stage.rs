@@ -1,7 +1,7 @@
-//! Stage meters and the `nv-stx.stage-meter.v1` bench line (SEAM-18 §3.12.1, 0.9; D36).
+//! Stage meters and the `nv-stx.stage-meter.v1` bench line (SEAM-18 §3.12.1, 0.9; the emitter 0.10; D36).
 //!
-//! The data path keeps one [`StageMeter`] per pipeline stage. Benchmarks and bed probes print [`StageLine`]s, and
-//! readers derive per-stage rates with [`delta`].
+//! The data path keeps one [`StageMeter`] per pipeline stage. A running process writes [`StageLine`]s through one
+//! [`LineEmitter`], and readers derive per-stage rates with [`delta`].
 //! - Like the `live` module, nothing here reads a clock, allocates on the hot path or does I/O: callers time with
 //!   their own monotonic clock and pass durations and `t_ns`.
 //! - Counters wrap only after 2^64 units (about 18 EB, or 584 years of nanoseconds). A reader that sees a counter
@@ -11,6 +11,7 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -520,6 +521,118 @@ pub fn delta(prev: &StageLine, next: &StageLine) -> Result<StageDelta, DeltaErro
     })
 }
 
+/// Why the emitter refused (SEAM-18 §3.12.1 "The emitter", 0.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmitError {
+    /// No stage was given.
+    NoStages,
+    /// The stage was listed twice.
+    DuplicateStage(Stage),
+    /// The stages are of both directions; one emitter is one pipeline instance.
+    MixedDirections,
+    /// `t_ns` did not increase over the previous emit. Nothing was written and `seq` did not move: a line at an equal
+    /// time has no measurable interval, and the emitter never invents one.
+    TimeNotIncreasing {
+        /// The previous emit's `t_ns`.
+        last_t_ns: u64,
+        /// The refused `t_ns`.
+        given_t_ns: u64,
+    },
+    /// `seq` would pass `u64::MAX`.
+    SeqExhausted,
+}
+
+/// The one writer of `nv-stx.stage-meter.v1` lines in a running process (SEAM-18 §3.12.1, 0.10).
+///
+/// One emitter is one pipeline instance: a run label and its stages, each with its meter and configured worker count.
+/// Each [`LineEmitter::emit`] appends one line per stage, in pipeline order. The caller runs it on a timer, off the
+/// hot path, and passes `t_ns` from its own monotonic clock (the crate reads no clock).
+#[derive(Debug)]
+pub struct LineEmitter {
+    /// Each stage's meter and its line, kept and updated in place so an emit allocates nothing.
+    lines: Vec<(Arc<StageMeter>, StageLine)>,
+    next_seq: u64,
+    last_t_ns: Option<u64>,
+}
+
+impl LineEmitter {
+    /// An emitter for `run` over `stages`. Refuses no stages, a stage listed twice and stages of both directions.
+    pub fn new(
+        run: RunLabel,
+        stages: Vec<(Stage, Arc<StageMeter>, NonZeroU32)>,
+    ) -> Result<Self, EmitError> {
+        let first = stages.first().ok_or(EmitError::NoStages)?.0;
+        let mut lines: Vec<(Arc<StageMeter>, StageLine)> = Vec::with_capacity(stages.len());
+        for (stage, meter, concurrency) in stages {
+            if stage.dir() != first.dir() {
+                return Err(EmitError::MixedDirections);
+            }
+            if lines.iter().any(|(_, l)| l.stage == stage) {
+                return Err(EmitError::DuplicateStage(stage));
+            }
+            let line = StageLine {
+                run: run.clone(),
+                seq: 0,
+                t_ns: 0,
+                stage,
+                concurrency,
+                counters: StageCounters::default(),
+            };
+            lines.push((meter, line));
+        }
+        // §3.12.1: pipeline order, whatever order the caller gave
+        lines.sort_by_key(|(_, l)| Stage::ALL.iter().position(|s| *s == l.stage));
+        Ok(Self {
+            lines,
+            next_seq: 1,
+            last_t_ns: None,
+        })
+    }
+
+    /// The stages, in the order their lines are written.
+    pub fn stages(&self) -> impl Iterator<Item = Stage> + '_ {
+        self.lines.iter().map(|(_, l)| l.stage)
+    }
+
+    /// Appends one line per stage to `out`, each ending with `\n`, and returns how many.
+    ///
+    /// - `t_ns` is the caller's monotonic time since the run's meters started. A `t_ns` that does not increase over
+    ///   the previous emit is refused with [`EmitError::TimeNotIncreasing`]: nothing is written and `seq` does not
+    ///   move. It is never raised to `last + 1`, since that would invent an interval.
+    /// - `seq` increases by one per line across emits, starting at 1.
+    /// - Counters are read field by field ([`StageMeter::snapshot`]), so a line taken during a `record` can be off by
+    ///   the unit in flight, which cumulative lines accept.
+    /// - After the first emit, nothing is allocated as long as the caller reuses `out` (clear it, keep its capacity).
+    pub fn emit(&mut self, t_ns: u64, out: &mut String) -> Result<usize, EmitError> {
+        if let Some(last) = self.last_t_ns
+            && t_ns <= last
+        {
+            return Err(EmitError::TimeNotIncreasing {
+                last_t_ns: last,
+                given_t_ns: t_ns,
+            });
+        }
+        let n = u64::try_from(self.lines.len()).map_err(|_| EmitError::SeqExhausted)?;
+        // the last line's seq is next_seq + n - 1, which must fit in a u64
+        let after = self
+            .next_seq
+            .checked_add(n)
+            .ok_or(EmitError::SeqExhausted)?;
+        let mut seq = self.next_seq;
+        for (meter, line) in &mut self.lines {
+            line.seq = seq;
+            line.t_ns = t_ns;
+            line.counters = meter.snapshot();
+            line.write(out);
+            out.push('\n');
+            seq = seq.saturating_add(1);
+        }
+        self.next_seq = after;
+        self.last_t_ns = Some(t_ns);
+        Ok(self.lines.len())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 mod tests {
@@ -739,5 +852,133 @@ mod tests {
         assert_eq!(delta(a, &x), Err(DeltaError::ConcurrencyChanged));
         // PRESERVE: the untouched pair is a valid interval.
         assert!(delta(a, b).is_ok());
+    }
+
+    fn conc(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    /// An emitter over `durability` (c4) then `ingest` (c2): the reverse of pipeline order, on purpose.
+    fn golden_emitter() -> (LineEmitter, Arc<StageMeter>, Arc<StageMeter>) {
+        let ingest = Arc::new(StageMeter::new());
+        let durability = Arc::new(StageMeter::new());
+        let e = LineEmitter::new(
+            RunLabel::new("t1-put-16m").unwrap(),
+            vec![
+                (Stage::Durability, durability.clone(), conc(4)),
+                (Stage::Ingest, ingest.clone(), conc(2)),
+            ],
+        )
+        .unwrap();
+        (e, ingest, durability)
+    }
+
+    #[test]
+    fn ct_tel_60_emitter_reproduces_the_golden_lines_in_pipeline_order() {
+        let (mut e, ingest, durability) = golden_emitter();
+        assert_eq!(
+            e.stages().collect::<Vec<_>>(),
+            [Stage::Ingest, Stage::Durability]
+        );
+        // tick 1: the counters of valid-write.jsonl lines 1-2
+        ingest.record_batch(4_294_967_296, 256, Duration::from_millis(900));
+        ingest.record_blocked_out(Duration::from_millis(300));
+        ingest.observe_depth(3);
+        durability.record_batch(2_147_483_648, 128, Duration::from_millis(3_200));
+        durability.record_wait_in(Duration::from_millis(500));
+        durability.observe_depth(7);
+        let mut out = String::new();
+        assert_eq!(e.emit(1_000_000_000, &mut out), Ok(2));
+        // tick 2: lines 3-4
+        ingest.record_batch(4_294_967_296, 256, Duration::from_millis(900));
+        ingest.record_blocked_out(Duration::from_millis(400));
+        ingest.observe_depth(4);
+        durability.record_batch(2_147_483_648, 128, Duration::from_millis(3_200));
+        durability.record_wait_in(Duration::from_millis(400));
+        durability.record_blocked_out(Duration::from_millis(100));
+        durability.observe_depth(9);
+        assert_eq!(e.emit(2_000_000_000, &mut out), Ok(2));
+        assert_eq!(out, VALID_WRITE, "the emitter must write the golden bytes");
+        // every emitted line parses, and the interval is the golden one
+        let lines: Vec<StageLine> = out.lines().map(line).collect();
+        let d = delta(&lines[0], &lines[2]).unwrap();
+        assert_eq!(d.t_ns, 1_000_000_000);
+        assert_eq!(d.counters.bytes, 4_294_967_296);
+        assert_eq!(
+            d.utilisation(),
+            Ratio {
+                num: 900_000_000,
+                den: 2_000_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn ct_tel_60_emitter_refuses_a_time_that_does_not_increase() {
+        let (mut e, ingest, _) = golden_emitter();
+        let mut out = String::new();
+        e.emit(2_000_000_000, &mut out).unwrap();
+        let before = out.clone();
+        ingest.record(1, Duration::from_nanos(1));
+        // DENY: an equal or earlier t_ns writes nothing and does not move seq
+        for t in [2_000_000_000, 1_999_999_999, 0] {
+            assert_eq!(
+                e.emit(t, &mut out),
+                Err(EmitError::TimeNotIncreasing {
+                    last_t_ns: 2_000_000_000,
+                    given_t_ns: t
+                })
+            );
+            assert_eq!(out, before, "a refused emit wrote something");
+        }
+        // PRESERVE: the next increasing t_ns continues from the same seq
+        out.clear();
+        assert_eq!(e.emit(2_000_000_001, &mut out), Ok(2));
+        let seqs: Vec<u64> = out.lines().map(|l| line(l).seq).collect();
+        assert_eq!(seqs, [3, 4]);
+        // the first emit may start at t_ns 0 (the run's meters just started)
+        let (mut f, _, _) = golden_emitter();
+        assert_eq!(f.emit(0, &mut String::new()), Ok(2));
+    }
+
+    #[test]
+    fn ct_tel_60_emitter_refuses_a_malformed_stage_set() {
+        let m = || Arc::new(StageMeter::new());
+        let run = || RunLabel::new("r").unwrap();
+        assert_eq!(
+            LineEmitter::new(run(), vec![]).unwrap_err(),
+            EmitError::NoStages
+        );
+        assert_eq!(
+            LineEmitter::new(
+                run(),
+                vec![(Stage::Stage, m(), conc(1)), (Stage::Stage, m(), conc(2))]
+            )
+            .unwrap_err(),
+            EmitError::DuplicateStage(Stage::Stage)
+        );
+        assert_eq!(
+            LineEmitter::new(
+                run(),
+                vec![
+                    (Stage::Publish, m(), conc(1)),
+                    (Stage::Verify, m(), conc(1))
+                ]
+            )
+            .unwrap_err(),
+            EmitError::MixedDirections
+        );
+        // PRESERVE: the full write set, shuffled, is accepted and comes out in pipeline order
+        let shuffled = [
+            Stage::Ack,
+            Stage::Stage,
+            Stage::Ingest,
+            Stage::Publish,
+            Stage::Transform,
+            Stage::Durability,
+        ];
+        let e =
+            LineEmitter::new(run(), shuffled.iter().map(|s| (*s, m(), conc(1))).collect()).unwrap();
+        assert_eq!(e.stages().collect::<Vec<_>>(), Stage::ALL[..6]);
     }
 }

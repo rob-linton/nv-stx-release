@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }  # CT-TEL-59: written stage-meter lines parse as JSON (tests only)
+nv-stx-alloc-count = { workspace = true }  # CT-TEL-60 (5): the emitter allocates nothing after its first emit (T layer, tests only)
 
 [lints]
 workspace = true

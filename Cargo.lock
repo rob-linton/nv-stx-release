@@ -2199,6 +2199,7 @@ dependencies = [
 name = "nv-stx-telemetry"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-alloc-count",
  "serde_json",
 ]
 

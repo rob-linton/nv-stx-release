@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-18 / telemetry-audit / TEL |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-telemetry-audit/SKILL.md` |
@@ -739,6 +739,24 @@ reader selects lines by their `schema` value and ignores all other output.
 - A `seq` or `t_ns` that does not increase.
 - A `concurrency` that changed between the two lines.
 - A service rate with Δ`busy_ns` = 0 is undefined.
+
+**The emitter (0.10).** [PROPOSED] A running process writes its lines through `nv_stx_telemetry::stage::LineEmitter`,
+the one writer of `nv-stx.stage-meter.v1` lines outside a test. The engine (WP-D0-13, lane nv-stx), the LB's own
+stages and benchmarks share it, so `seq` and `t_ns` follow one rule everywhere.
+- One emitter is one pipeline instance: a run label and its stages, each with its meter and its configured worker
+  count. All stages are of one direction and none is listed twice; anything else is refused when it is built.
+- Each `emit(t_ns, out)` appends one line per stage, in pipeline order, each ending with a newline. `seq` increases by
+  one per line across emits, starting at 1. The caller passes `t_ns` from its own monotonic clock; the crate still
+  reads no clock.
+- A `t_ns` that does not increase over the previous emit is refused with `EmitError::TimeNotIncreasing`. Nothing is
+  written and `seq` does not move. The emitter never raises `t_ns` to `last + 1`: a fabricated nanosecond would turn
+  any work done between the two reads into a rate spike up to 10⁹ times its bytes. A line at an equal `t_ns` carries
+  no measurable interval, since a reader already treats Δ`t_ns` = 0 as NO DATA. The caller surfaces the error and
+  never retries with an invented time.
+- After the first emit, an emit allocates nothing: each stage's line is kept and updated in place, and the caller
+  reuses `out`. Counters are read field by field (`StageMeter::snapshot`), so a line taken during a `record` can be off
+  by the unit in flight. Cumulative lines accept that.
+- The emitter is not on the hot path (INV-TEL-31 is unchanged): the caller runs it on a timer, typically 1 Hz.
 
 The §3.12 `nvstx_io_stage_*` rows are the same counters in production, labelled `{dir, stage}`.
 - Their scope is system (node): a meter aggregates every namespace's work on the node, so it is never shown to a
@@ -2068,6 +2086,7 @@ L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
 | CT-TEL-57 | Producer epoch persistence (OD-TEL-11): a normal restart of a producer process gives `boot_seq` + 1 with no `reset_seen`, while the same restart after its `producers/<account>/boot-seq` file is removed gives `boot_seq` = 1 with `reset_seen` (and SEAM-25 records a `producer-restart` gap); a leftover temporary file from a crash between write and rename never becomes the counter | unit + real-card | DEV-0 (lb, storage), DEV-3 (CP-020) |
 | CT-TEL-58 | Certificate archive retention (0.5, INV-TEL-53): DENY compaction of a chain-carrying R1 batch while a retained batch of its stream references its `sealer_cert_sha256`; PRESERVE compaction of that batch once no retained batch references it; a newly attached R2 sink is delivered from the latest chain-carrying batch at or before its start and verifies every batch it receives | golden-fixture + real-card | M0, DEV-3 |
 | CT-TEL-59 | Stage meters and the `nv-stx.stage-meter.v1` line (0.9, §3.12.1, INV-TEL-31). (1) Concurrent `record` calls lose no update, and `peak_depth` keeps the maximum. (2) The writer reproduces the golden lines byte for byte. (3) The parser and the JSON Schema refuse each invalid golden: unknown stage, stage under the wrong `dir`, missing or extra key, negative or fractional number, wrong `schema`, `concurrency` 0, bad `run`. (4) Every one of the 12 stages round-trips. (5) The delta gives the hand-computed rate, utilisation and service rate, and refuses a reset, a `peak_depth` drop, a non-increasing `seq` or `t_ns`, another run and another stage | unit + golden-fixture | DEV-0 |
+| CT-TEL-60 | The stage-line emitter (0.10, §3.12.1). (1) PRESERVE: meters fed to the golden values make `emit` reproduce `valid-write.jsonl` byte for byte, with `seq` continuing across emits, and every emitted line parses and gives the golden delta. (2) DENY: a `t_ns` equal to or below the previous emit is refused with `TimeNotIncreasing`; nothing is written and `seq` does not move, and the next increasing `t_ns` continues from the same `seq`. (3) Building is refused for no stages, a duplicate stage and mixed directions. (4) Lines come out in pipeline order, whatever order the stages were given in. (5) After the first emit, a run of emits allocates nothing (a counting allocator in its own test binary, with a positive control) | unit + golden-fixture | DEV-0 |
 
 ## 11 Related seams
 
@@ -2344,3 +2363,4 @@ feed.
 | 0.7 | 2 November 2026 | D35 contract PR (a) (numbered after #242's 0.6), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.34 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The §10 rule "no VM substitutes" is unchanged for BlueField evidence, and generic-host results form their own evidence class (SEAM-01 §3.22). The physical BF3/BF4 footprint comparisons stay BlueField evidence, and a generic-host footprint is generic-host evidence. NIC counters on a generic host come from its own NIC (for example ENA, qualified in phase 0) or are `unavailable`, never 0. The CP-020 "nv-stx-lb BlueField" wording reads "an lb node". Same-line `bluefield` markers are on the §3.15 rack fast publisher row, the §3.16 NIC-counter row and the §3.30 BF3/BF4 comparison row. No ID added. No BlueField rule is relaxed. No rule here is tagged D35 item 2 or 3; the generic host itself is not deployable until SEAM-19 §3.28's item-2 rules land |
 | 0.8 | 1 November 2026 | Lane nv-stx7: the K1 follow-up this document's OD-TEL-22 named, with SEAM-13 0.8 and SEAM-22 0.8. (Written as 0.6; renumbered 0.8 at the rebase after #242's 0.6 and #260's 0.7 landed, per the "whoever lands second renumbers" rule.) §3.8 Signers: K1 is sealed by nv-stx-kms's `svc` leaf `kms`, held by the unsealed leader. INV-TEL-53 maps K1 → `kms`. The verification row names the revocation's effective time as the feed entry's new `effective_from_ms` (SEAM-13 §3.16 rule 7). CT-TEL-10 gains two pairs: the K1 wrong-role pair (DENY a `storage` leaf, PRESERVE the `kms` leaf) and the backdated-revocation pair. OD-TEL-22 drops nv-stx-kms; the agent before admission, V1 and C1 stay open at (a). The closed OD-TEL-14 row notes the `kms` sealer. No layout, registry, ID or code change; no INV, CT or OD added or renumbered |
 | 0.9 | 2 November 2026 | D36 per-stage throughput telemetry (lane nv-stx3; line format agreed with lane nv-stx, the WP-D0-13 engine owner, 2 November 2026). Changes: (1) new §3.12.1 "Stage meters and the bench line": the closed write and read stage sets, the `StageMeter` fields (`bytes` as logical bytes leaving the stage, acknowledged durable bytes for `durability` and verified bytes for read `verify`; `ops`, `busy_ns`; the wait split at nv-stx's request into `wait_in_ns` (starved) and `blocked_out_ns` (backpressured); `peak_depth` as a level), the `nv-stx.stage-meter.v1` JSON line, and the rate, utilisation and service-rate derivations with their NO DATA refusals; (2) six §3.12 rows, `nvstx_io_stage_{bytes,ops}_total`, `nvstx_io_stage_{busy,wait_in,blocked_out}_seconds_total` and `nvstx_io_stage_peak_depth`, labelled `{dir, stage}`, system (node) scope because a meter aggregates all namespaces (INV-TEL-09); (3) CT-TEL-59; (4) `schemas/telemetry/stage-meter.v1.schema.json` with golden fixtures, added to the header row; (5) `nv-stx-telemetry` gains the `stage` module. One meter: lane nv-stx's S1a meter emits this line until it is replaced by this module. No existing layout, registry row, ID, code, INV or OD changed; CT-TEL-59 appended |
+| 0.10 | 2 November 2026 | D36 WP-D0-11 (lane nv-stx3; split agreed with lane nv-stx, the WP-D0-13 engine owner, 2 November 2026). §3.12.1 gains "The emitter": `nv_stx_telemetry::stage::LineEmitter` is the one writer of `nv-stx.stage-meter.v1` lines in a running process, shared by the engine's 1 Hz exporter (WP-D0-13 S2b), the LB's own stages and benchmarks. Its rules: one pipeline instance per emitter, one direction and no duplicate stage; one line per stage per emit in pipeline order, `seq` +1 per line across emits; a non-increasing `t_ns` is refused (`TimeNotIncreasing`), never raised to `last + 1`, because a fabricated interval would turn in-flight work into a rate spike; no allocation after the first emit; not on the hot path. CT-TEL-60 appended. The line format, the schema file, the golden fixtures, every registry row and every ID are unchanged; the schema headers carry the new version |
