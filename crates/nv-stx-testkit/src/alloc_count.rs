@@ -20,7 +20,12 @@
 //!
 //! The counters are `const`-initialised thread-locals of `Cell` types, which have no destructor. They register
 //! nothing, so the allocator never allocates or recurses through them, and they are read with `try_with`, so
-//! thread teardown never panics inside an allocation.
+//! thread teardown never panics inside an allocation. This relies on the platform's native thread-local storage
+//! (Linux, the only target), where a `const`-initialised, destructor-free thread-local is a plain TLS slot; on a
+//! target that emulates TLS with a heap-allocated key, the first access could allocate.
+//!
+//! A panic inside `count`'s closure restores the enclosing scope (a drop guard), so counting is not left on and an
+//! outer `count` keeps its totals.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -76,19 +81,58 @@ fn restore(s: AllocStats) {
 /// [`CountingAlloc`] is installed as the global allocator, every count is zero, so a caller asserting "zero
 /// allocations" must also assert a positive control in the same binary (CT-WS-56 does).
 pub fn count<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
-    let was_active = ACTIVE.try_with(Cell::get).unwrap_or(false);
-    let outer = snapshot();
-    restore(AllocStats::default());
-    let _ = ACTIVE.try_with(|a| a.set(true));
+    let guard = Scope::enter();
     let r = f();
-    let _ = ACTIVE.try_with(|a| a.set(was_active));
-    let inner = snapshot();
-    restore(AllocStats {
-        allocs: outer.allocs.saturating_add(inner.allocs),
-        reallocs: outer.reallocs.saturating_add(inner.reallocs),
-        bytes: outer.bytes.saturating_add(inner.bytes),
-    });
+    let inner = guard.exit();
     (r, inner)
+}
+
+/// Restores the enclosing scope's flag and counts when dropped, so a panic inside `count`'s closure neither leaves
+/// counting switched on nor loses an outer `count`'s totals.
+struct Scope {
+    was_active: bool,
+    outer: AllocStats,
+    done: bool,
+}
+
+impl Scope {
+    fn enter() -> Self {
+        let was_active = ACTIVE.try_with(Cell::get).unwrap_or(false);
+        let outer = snapshot();
+        restore(AllocStats::default());
+        let _ = ACTIVE.try_with(|a| a.set(true));
+        Self {
+            was_active,
+            outer,
+            done: false,
+        }
+    }
+
+    /// Ends the scope and returns what it counted; the outer scope's totals then include it.
+    fn exit(mut self) -> AllocStats {
+        self.done = true;
+        self.close()
+    }
+
+    fn close(&self) -> AllocStats {
+        let _ = ACTIVE.try_with(|a| a.set(self.was_active));
+        let inner = snapshot();
+        restore(AllocStats {
+            allocs: self.outer.allocs.saturating_add(inner.allocs),
+            reallocs: self.outer.reallocs.saturating_add(inner.reallocs),
+            bytes: self.outer.bytes.saturating_add(inner.bytes),
+        });
+        inner
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if !self.done {
+            // unwinding out of the closure: restore the enclosing scope, discarding nothing it had counted
+            let _ = self.close();
+        }
+    }
 }
 
 // SAFETY:

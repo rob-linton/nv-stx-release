@@ -95,3 +95,26 @@ fn ct_ws_56_nested_counts_are_scoped() {
     );
     assert!(outer.bytes >= 768, "outer bytes: {outer:?}");
 }
+
+#[test]
+fn ct_ws_56_a_panic_inside_count_restores_the_outer_scope() {
+    let ((), outer) = count(|| {
+        drop(black_box(Box::new(1u64)));
+        let r = std::panic::catch_unwind(|| {
+            count(|| {
+                drop(black_box(Box::new(2u64)));
+                panic!("inside count");
+            })
+        });
+        assert!(r.is_err(), "harness: the closure did not panic");
+        drop(black_box(Box::new(3u64)));
+    });
+    // the outer scope kept its own allocations and the panicked inner one's, and counted the one after the panic
+    assert!(
+        outer.allocs >= 3,
+        "outer totals lost after a panic: {outer:?}"
+    );
+    // counting is switched off again outside every scope: a later count starts clean and counts only its own
+    let ((), after) = count(|| drop(black_box(Box::new(4u64))));
+    assert_eq!(after.allocs, 1, "state leaked after a panic: {after:?}");
+}
