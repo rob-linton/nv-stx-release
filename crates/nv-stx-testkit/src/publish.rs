@@ -4,7 +4,8 @@
 //!   repository (SEAM-01 INV-WS-39; OD-WS-10 closed (c)).
 //! - Every text file and the record are scanned with the shared deny patterns (`crate::secrets`, M0 §6.2). Any hit
 //!   refuses publication and names the file and line, never the match. `secrets_removed` is set only after a clean
-//!   scan.
+//!   scan. Since SEAM-01 0.22 the same holds for the identifier patterns (`crate::secrets::IDENTIFIER_PATTERNS`,
+//!   INV-WS-58), with no grandfathering for a new run.
 //! - A published run directory is never rewritten (M0 F76). The directory is staged and renamed into place, so a
 //!   failure leaves nothing half-published.
 //! - The final record must pass `evidence::validate`.
@@ -12,6 +13,19 @@
 use crate::evidence::{BlobRef, RunRecord, validate};
 use crate::runner::sha256_hex;
 use std::path::{Path, PathBuf};
+
+/// Records one refusal per deny-pattern hit (M0 §6.2) and per identifier-pattern hit (SEAM-01 INV-WS-58: a new run has
+/// no grandfathering) in `text`, naming `file`, the line and the pattern, never the match.
+fn refuse_matches(e: &mut Vec<String>, file: &str, text: &str) {
+    for (pat, line) in crate::secrets::scan(text) {
+        e.push(format!("{file}:{line}: deny pattern `{pat}`"));
+    }
+    for (pat, line) in crate::secrets::scan_identifiers(text) {
+        e.push(format!(
+            "{file}:{line}: identifier pattern `{pat}` (name the machine by role, for example `x86-builder`)"
+        ));
+    }
+}
 
 /// Files larger than this go to Git LFS (INV-WS-39; OD-WS-10 closed (c): "files over 1 MiB in Git LFS").
 pub const LFS_THRESHOLD_BYTES: u64 = 1 << 20;
@@ -64,12 +78,10 @@ pub fn publish(root: &Path, mut rec: RunRecord, blobs: &[Blob]) -> Result<PathBu
             dir.display()
         )]);
     }
-    // M0 §6.2 deny patterns over every blob, then the record itself.
+    // M0 §6.2 deny patterns and the SEAM-01 INV-WS-58 identifier patterns over every blob, then the record itself.
     for b in blobs {
         let text = String::from_utf8_lossy(&b.bytes);
-        for (pat, line) in crate::secrets::scan(&text) {
-            e.push(format!("{}:{line}: deny pattern `{pat}`", b.name));
-        }
+        refuse_matches(&mut e, &b.name, &text);
     }
     rec.raw_results = blobs
         .iter()
@@ -84,9 +96,7 @@ pub fn publish(root: &Path, mut rec: RunRecord, blobs: &[Blob]) -> Result<PathBu
         Ok(s) => s,
         Err(err) => return Err(vec![format!("record: {err}")]),
     };
-    for (pat, line) in crate::secrets::scan(&body) {
-        e.push(format!("run-record.json:{line}: deny pattern `{pat}`"));
-    }
+    refuse_matches(&mut e, "run-record.json", &body);
     if !e.is_empty() {
         return Err(e);
     }
@@ -141,9 +151,7 @@ pub fn publish_bundle(
                 b.name
             ));
         }
-        for (pat, line) in crate::secrets::scan(&String::from_utf8_lossy(&b.bytes)) {
-            e.push(format!("{}:{line}: deny pattern `{pat}`", b.name));
-        }
+        refuse_matches(&mut e, &b.name, &String::from_utf8_lossy(&b.bytes));
     }
     if !e.is_empty() {
         return Err(e);
@@ -298,6 +306,49 @@ mod tests {
         assert!(
             publish(&r, record(), &[good]).is_ok(),
             "PRESERVE: the clean blob publishes"
+        );
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// CT-WS-57 (publisher half): an instance ID in a run's blob or a bundle's blob refuses publication and writes
+    /// nothing; the same content naming the machine by role publishes.
+    #[test]
+    fn ct_ws_57_instance_id_refuses_publication_and_role_labels_publish() {
+        let r = root("iid");
+        let id = format!("i-{}", "0123456789abcdef0");
+        let bad = Blob {
+            name: "host.json.raw".into(),
+            bytes: format!("{{\n\"builder\": \"{id}\"\n}}\n").into_bytes(),
+        };
+        let want = "host.json.raw:2: identifier pattern `ec2-instance-id`";
+        let err = publish(&r, record(), std::slice::from_ref(&bad)).unwrap_err();
+        assert!(err.iter().any(|e| e.starts_with(want)), "DENY run: {err:?}");
+        assert!(
+            err.iter().all(|e| !e.contains(&id)),
+            "the match is never printed"
+        );
+        let err = publish_bundle(&r, "fx-iid", &[bad]).unwrap_err();
+        assert!(
+            err.iter().any(|e| e.starts_with(want)),
+            "DENY bundle: {err:?}"
+        );
+        assert!(
+            !r.join("evidence/runs/fx-publish").exists()
+                && !r.join("evidence/runs/fx-iid").exists(),
+            "nothing published"
+        );
+        let good = Blob {
+            name: "host.json.raw".into(),
+            bytes: b"{\n\"builder\": \"x86-builder\", \"instance_type\": \"c7i.16xlarge\"\n}\n"
+                .to_vec(),
+        };
+        assert!(
+            publish(&r, record(), std::slice::from_ref(&good)).is_ok(),
+            "PRESERVE: the run with a role label publishes"
+        );
+        assert!(
+            publish_bundle(&r, "fx-iid", &[good]).is_ok(),
+            "PRESERVE: the bundle with a role label publishes"
         );
         let _ = std::fs::remove_dir_all(r);
     }

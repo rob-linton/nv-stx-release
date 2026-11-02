@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.21
+# x-nv-stx-seam-version: 0.22
 #
 # Named `cargo xtask evidence validate` exemptions (SEAM-01 §3.21). Each entry names one committed record by exact
 # path and exact in-band `schema` ID, why it cannot be validated yet and which work package removes the exemption.

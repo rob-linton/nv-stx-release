@@ -6,7 +6,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
-pub const SEAM_VERSION: &str = "0.21";
+pub const SEAM_VERSION: &str = "0.22";
 
 pub mod benchmark;
 pub mod ci;
@@ -19,6 +19,7 @@ pub mod dm_registry;
 pub mod errors_registry;
 pub mod evidence;
 mod gate_patterns;
+pub mod identifiers;
 pub mod layers;
 pub mod schemas;
 pub mod seams;
@@ -39,7 +40,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside native/, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
-  check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/)
+  check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
+                                    identifier scan of every tracked text file (or PATH) (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)

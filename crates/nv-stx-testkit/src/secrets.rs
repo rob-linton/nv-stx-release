@@ -53,6 +53,33 @@ pub fn scan(text: &str) -> Vec<(&'static str, usize)> {
     }
 }
 
+/// Cloud resource identifiers that no committed file and no published run may name (SEAM-01 INV-WS-58, 0.22). Records
+/// name machines by role (`x86-builder`, `aarch64-builder`) and instance type. Unlike [`PATTERNS`] these are not
+/// secrets: `cargo xtask check-secrets` grandfathers the files that named them before 0.22 by digest, and the
+/// publisher refuses them outright. A new pattern is appended here with its existing matches grandfathered or
+/// scrubbed in the same change (SEAM-01 §13).
+pub const IDENTIFIER_PATTERNS: &[(&str, &str)] = &[
+    // EC2 instance IDs: `i-` and 8 (legacy) or 17 hex digits, lower case as AWS prints them.
+    ("ec2-instance-id", r"\bi-[0-9a-f]{8,17}\b"),
+];
+
+/// Compiles every identifier pattern; a pattern that does not compile is an error, never a silently skipped check.
+pub fn identifier_compiled() -> Result<Vec<(&'static str, Regex)>, regex::Error> {
+    IDENTIFIER_PATTERNS
+        .iter()
+        .map(|(n, p)| Ok((*n, Regex::new(p)?)))
+        .collect()
+}
+
+/// Scans one text for [`IDENTIFIER_PATTERNS`]; returns (pattern name, line number) hits, never the matched text. A
+/// pattern-compile failure is a hit named `identifier-pattern-compile-error` on line 0, so it fails closed.
+pub fn scan_identifiers(text: &str) -> Vec<(&'static str, usize)> {
+    match identifier_compiled() {
+        Ok(res) => scan_with(&res, text),
+        Err(_) => vec![("identifier-pattern-compile-error", 0)],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +112,44 @@ mod tests {
     fn hits_and_clean_text() {
         assert_eq!(scan("ok\npassword=x\n"), vec![("password-assignment", 2)]);
         assert!(scan(r#"{"schema": "nv-stx.evidence.run.v1", "outcome": "Pass"}"#).is_empty());
+    }
+
+    /// CT-WS-57 (pattern half): instance IDs are found on the right lines, and look-alikes are not.
+    #[test]
+    fn ct_ws_57_instance_ids_hit_and_near_misses_do_not() {
+        // Built from parts so this source file never holds a whole ID.
+        let id17 = format!("i-{}", "0123456789abcdef0");
+        let id8 = format!("i-{}", "0a1b2c3d");
+        let text = format!(
+            "role x86-builder\n\"instance_id\": \"{id17}\",\nlegacy {id8} here\n(`{id17}`)\n"
+        );
+        assert_eq!(
+            scan_identifiers(&text),
+            vec![
+                ("ec2-instance-id", 2),
+                ("ec2-instance-id", 3),
+                ("ec2-instance-id", 4)
+            ]
+        );
+        // The deny-only scan is unchanged: an instance ID is not a secret.
+        assert!(scan(&text).is_empty());
+        for clean in [
+            "x86-builder aarch64-builder c7i.16xlarge r7g.4xlarge",
+            "ami-0123456789abcdef0 eni-0123456789abcdef0 vol-0123456789abcdef0",
+            "multi-0123abcd api-deadbeef wifi-0123456789abcdef0",
+            "sha256 662a845aaef68dff1f6d80ea386a753fa7563a4d6c8271c9f42713f16b7d8b07",
+            "i-1234567 is seven digits",
+            "i-0123456789abcdef0g has a trailing letter",
+            "I-0123456789ABCDEF0 upper case",
+        ] {
+            assert!(
+                scan_identifiers(clean).is_empty(),
+                "false positive: {clean}"
+            );
+        }
+        assert_eq!(
+            identifier_compiled().unwrap().len(),
+            IDENTIFIER_PATTERNS.len()
+        );
     }
 }

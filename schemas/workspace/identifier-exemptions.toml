@@ -1,0 +1,256 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.22
+#
+# Grandfathered cloud resource identifiers (SEAM-01 §3.21, INV-WS-58, CT-WS-57). Each entry names one committed evidence
+# file that named an identifier from `nv-stx-testkit::secrets::IDENTIFIER_PATTERNS` (today the EC2 instance ID) before
+# 0.22, by exact path, SHA-256 of its bytes and number of matching lines. Committed records are never rewritten, so
+# these stay; new records name machines by role. `cargo xtask check-secrets` reports each as grandfathered while its
+# digest is unchanged; an edited file must be clean and its entry deleted. Every entry must equal a row of
+# `INITIAL_IDENTIFIER_EXEMPTIONS` in tools/xtask/src/identifiers.rs, so this list only shrinks. Unversioned registry
+# (SEAM-01 §3.18 case (c)). Generated from main c19e1064 (after #414).
+
+[[grandfathered]]
+path   = "evidence/builds/builder-bootstrap/README.md"
+sha256 = "28525c0e9834c8daaecc10193c56c8740578592dfee1bd30527c9856757f236d"
+count  = 2
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/builder-bootstrap/start-stop.txt"
+sha256 = "81ab9359b898924704d370cc224b052394d3c41850148f61c9b64785c53ef157"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/d35/x86-on-aarch64-builder-dist.txt"
+sha256 = "a464b74c78997ea879ab571318e15a7f6f1a20531eea431f0c2ebf45d35e57e2"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/d35/x86-std-first-use.txt"
+sha256 = "8983568500c2b29bdf11d3e264aba058ed654427bb0a1e99f29e96621741c3c0"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-d1-05/README.md"
+sha256 = "25b40f23584164ee53f01840123b7eb7b917e2e40984f235416303fb45de1efe"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-d1-05/builder-start-stop.txt"
+sha256 = "3bae79ad31ca95db6e464e0af5a82e355cabf918cac830f2d4da40249beaf6e7"
+count  = 11
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-02/aarch64-ci/README.md"
+sha256 = "113cf408f0d07b669af82012ea8d9c5725ed6e975fdf025bbaf22dad60abafd1"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-02/builder-start-stop.txt"
+sha256 = "e3df41990ba7736a2bd09c274cd041b8fcb381fda80e9d4a94cd58d50536ba86"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-08-ct-ext-07/builder-start-stop.txt"
+sha256 = "ff3cf232d39553c149957951c4ac9ba60b3c9acb65c05d0b9323cc1b415e8638"
+count  = 2
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-09/README.md"
+sha256 = "8e12fcbcb9720c48379fffe50347c93d6469d627a89f7520343a944eb5086130"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-10-d35-generic-host/host-facts.txt"
+sha256 = "112005b6569156c06a0ba034cfda56eef2ff01cf41e4b2a810a9f0ca20933d2e"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-10-d35-generic-host/start-stop.txt"
+sha256 = "2c6a80cb1d630376facb8e0870efed56d5d736fefd809d5f0719aa89ce0cee6e"
+count  = 5
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-10/builder-start-stop.txt"
+sha256 = "21d6458457da6a78d53c88a1b19ffbf5d7a43f075f7932ecc42bc61a57485b91"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/builds/wp-m0-16/builder-start-stop.txt"
+sha256 = "2c8ffb7dcc85565a261a3bc55b51a9aa9938b98aa047bc1b38cb2a2c609da52a"
+count  = 1
+reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-cg-qual-20261101/README.md"
+sha256 = "8c074d8fe7a3f4250f22ce51b5074cc68dac42e7eb4ab47d94edd5e47879d5e8"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-cg-qual-20261101/build-provenance.json.raw"
+sha256 = "5c82c70e659fe8a6a7346b1ffd984dce4f0ea74f47fcc909601f94ce994b25ea"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-cg-qual-20261101/builder-start-stop.txt"
+sha256 = "0884dffbcf17bcc1c11529c3c5a3a5aa5e754fcef52a6905302bc92024ca07fa"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-2-20261101/build-provenance.json.raw"
+sha256 = "5c82c70e659fe8a6a7346b1ffd984dce4f0ea74f47fcc909601f94ce994b25ea"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-3-20261101/build-provenance.json.raw"
+sha256 = "0e1b039f7ab7548e3178d6775f07ad6e8fed0fecd86c27092a1e78b1765ca362"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-3-20261101/builder-start-stop.txt"
+sha256 = "5f652981f58983bd555bba600080444d4256329a129b2394028b8be07c6b23ee"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/build-provenance.json.raw"
+sha256 = "bad116d68cbbfdf3f0e677a1cf415d321e43058e59580908b8c87cfea27c9cbe"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/builder-start-stop.txt"
+sha256 = "39305f02794258cf80a7dd5b4268390cc3fafb51dcd6c3c3d88054c669ca42ee"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/fit-build-provenance.json.raw"
+sha256 = "8914502f094e5483b2585f7c57a83e8905956094b135092cb5afbc267ff47c9a"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/version-build-provenance.json.raw"
+sha256 = "d1ea3465117fbba58248f62321240cb7cc9914144a5217764044bda647b40e9d"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-5-20261101/build-provenance.json.raw"
+sha256 = "121045209ff0535834b96068cafe871c2eafa48272d10b7229c63e76e4f0d48d"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-5-20261101/builder-start-stop.txt"
+sha256 = "2c5c5ee216db00dd5a1619a0ea879e2c8ec135dd07d1a042328bf14f37864ebf"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-5-20261101/fit-build-provenance.json.raw"
+sha256 = "121045209ff0535834b96068cafe871c2eafa48272d10b7229c63e76e4f0d48d"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-6-20261101/build-provenance.json.raw"
+sha256 = "e430fef55c6b5db8bf36af8a49215c61c29550e2bcc0406ed37bcffc6794a40f"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-03-window-6-20261101/builder-start-stop.txt"
+sha256 = "76d2f7c42ff49e7cb6baa84e2affdb0833c62a51a2eb6628d238d35db075636e"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-12-ct-pf-02-md-06-aarch64-20261101/builder-start-stop.txt"
+sha256 = "37d8344e906b4ae1878e742f23721575490ed84efa3807036b9764f45e18eaa9"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-20-g2a-aa2-20261102/aa2-meta.json.raw"
+sha256 = "cd17ac6079179b64f58b259579bed78fdf8ca048f244bf582db3325edf8b5f0c"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-20-g2a-arms-20261101/aa1-meta.json.raw"
+sha256 = "a99fc8f65c6fb844234efae3dbf8dfaa5c704cd4cad912479d7cd29b1346595b"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-20-g2a-arms-20261101/ab-driver.log"
+sha256 = "c70377593745a5282fe877a38fe777fef94c2858585127d56b7205b1fc05b793"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/runs/wp-m0-20-g2a-arms-20261101/ab-meta.json.raw"
+sha256 = "ad1a66fac88a37bdd9f1d7277f39d4f1b6e85d3f49a819e60d3127a74d691510"
+count  = 1
+reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/ops-remote-cargo.json"
+sha256 = "5bd9be4867d35de75af3da00be9e5a097d7ebfebe49bb71fe027710f6770c72d"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-claim-class.json"
+sha256 = "4f618ee03510a2ee4e02da3af1d6443c9d50e1ccaba94d91ab4bdbb85bac8677"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-inventory-report.json"
+sha256 = "21c8bc0acaa82fe359bf2ed9d383064fbb00d0c593506f3f8183129fcc705c9a"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-p31-run-definition.json"
+sha256 = "94befd55a2d436be45f71ee9f904aa6b378a6055c1b52ebd6965257b3dc39f98"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-publisher-prototype.json"
+sha256 = "3f918595fcadfaed22321b3ee878f6fd07f193cea465a18f76d3d62d99ea3ff5"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-quic-stack-pin.json"
+sha256 = "bd6e8e4d5232e694c8c1612ccd0543c70183caaaaf3655d45e3b1491041d23c1"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"
+
+[[grandfathered]]
+path   = "evidence/verification/2026/wp-m0-14-telemetry-codecs.json"
+sha256 = "1590c9f65d69bbe5eb18bc765c4a6b35ad237fa69091bc90b920c8599a087dcf"
+count  = 1
+reason = "verification manifest written before SEAM-01 0.22; it names a builder by instance ID"

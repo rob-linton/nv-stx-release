@@ -1,6 +1,7 @@
 //! `cargo xtask check-secrets [path]` — the `xtask ci` step that scans committed evidence (smudged Git LFS content
 //! under `evidence/`) with the M0 §6.2 deny patterns (WP-M0-02 task 3, F40). A hit blocks publication. The scan
-//! reports file and line only, never the matched text.
+//! reports file and line only, never the matched text. Since SEAM-01 0.22 it also runs the identifier scan of
+//! `crate::identifiers` (INV-WS-58).
 
 use crate::util::{Findings, rel, walk_all};
 use anyhow::Result;
@@ -15,8 +16,17 @@ pub fn compiled() -> Result<Vec<(&'static str, Regex)>> {
     Ok(nv_stx_testkit::secrets::compiled()?)
 }
 
-/// Entry point: scans `path` (default `evidence/`).
+/// Entry point: the deny-pattern scan of `path` (default `evidence/`), then the identifier scan (SEAM-01 0.22,
+/// INV-WS-58) of every tracked text file, or of `path` when one is given. Both always run; the gate passes only when
+/// both do. An identifier scan that cannot list the tree is an error, never a pass.
 pub fn run(root: &Path, path: Option<&str>) -> Result<bool> {
+    let deny = scan_evidence(root, path)?;
+    let ids = crate::identifiers::run(root, path)?;
+    Ok(deny && ids)
+}
+
+/// The M0 §6.2 deny-pattern scan of `path` (default `evidence/`).
+pub fn scan_evidence(root: &Path, path: Option<&str>) -> Result<bool> {
     let dir = root.join(path.unwrap_or("evidence"));
     let res = compiled()?;
     let mut f = Findings::default();
@@ -57,7 +67,7 @@ mod tests {
             )
             .unwrap();
         }
-        let ok = run(&root, None).unwrap();
+        let ok = scan_evidence(&root, None).unwrap();
         std::fs::remove_dir_all(&root).ok();
         assert!(!ok, "a key under build/ or target/ must fail the scan");
     }
