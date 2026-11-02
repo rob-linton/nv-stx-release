@@ -68,7 +68,7 @@ fn case(name: &str) -> Vec<u8> {
 /// Decode `bytes` as a dcbor map, change it, and re-encode it with the profile encoder.
 fn mutate(bytes: &[u8], f: impl FnOnce(&mut Vec<(DValue, DValue)>)) -> Vec<u8> {
     let DValue::Map(mut m) = nv_stx_dcbor::decode(bytes, 65_536).unwrap() else {
-        panic!("not a map")
+        panic!("a reference operation is always a map")
     };
     f(&mut m);
     nv_stx_dcbor::encode(&DValue::Map(m)).unwrap()
