@@ -13,6 +13,8 @@ use crate::error::MdCodecError;
 
 /// `schema_id` of RecordDirectoryEntry v1.
 pub const RECORD_DIRECTORY_SCHEMA_ID: u16 = 0x0307;
+/// `schema_version` of RecordDirectoryEntry (its own, not the publication bodies').
+pub const RECORD_DIRECTORY_SCHEMA_VERSION: u16 = 1;
 /// `schema_id` of the SEAM-04 manifest page body (assigned by SEAM-04 0.11 §3.13); `schema_version` =
 /// `page_format_version`.
 pub const MANIFEST_PAGE_SCHEMA_ID: u16 = 0x0401;

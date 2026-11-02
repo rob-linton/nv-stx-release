@@ -31,7 +31,8 @@ use crate::records::publication::{
     PolicyStripe, PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use crate::records::record_directory::{
-    MANIFEST_PAGE_FORMAT_V1, MANIFEST_PAGE_SCHEMA_ID, ManifestPageBody, RecordDirectoryEntry,
+    MANIFEST_PAGE_FORMAT_V1, MANIFEST_PAGE_SCHEMA_ID, ManifestPageBody,
+    RECORD_DIRECTORY_SCHEMA_VERSION, RecordDirectoryEntry,
 };
 use crate::value::FAMILY_MANIFEST_PAGE;
 
@@ -526,14 +527,14 @@ impl Record for RecordDirectoryEntry {
     const DOMAIN: DomainClass = DomainClass::Namespace;
     const FAMILY: u8 = FAMILY_RECORD_DIRECTORY;
     const SCHEMA_ID: u16 = <RecordDirectoryEntry as Body>::SCHEMA_ID;
-    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    const SCHEMA_VERSION: u16 = RECORD_DIRECTORY_SCHEMA_VERSION;
     type Key = RecordDirectoryKey;
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
         out.extend_from_slice(&bodies::encode_body(self)?);
         Ok(())
     }
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        check_schema_version(schema_version, RECORD_DIRECTORY_SCHEMA_VERSION)?;
         Ok(bodies::decode_body(body)?)
     }
     fn self_key(&self) -> Result<Option<RecordDirectoryKey>, MdError> {
