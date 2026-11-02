@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -1003,6 +1003,55 @@ pub struct BucketVersionCount {
 
 [PROPOSED] Rule (OD-MD-26 (a); SEAM-25 OD-BIL-23 (a)): `count_bucket_versions` is accepted only for a `ScopePurpose::MeteringReconcile` scope (§3.3) and a snapshot lease whose `owner_scope` is that scope's namespace; any other purpose fails with `MD_SCOPE_VIOLATION`. The broker range-scans ObjectVersionOrder `0x19` of `bucket` inside the scope's namespace header (the range the §3.10 version listing scans) at the lease's protected timestamp, in successive reads of at most 10,000 examined keys (§3.23), checks each entry's header owner against the scope (INV-MD-05) and counts entries by the value's `kind`. It reads no ObjectVersion `0x11` body, because `0x19` is written and removed in the same transactions as `0x11` (§3.6). Only `BucketVersionCount` leaves the broker: no key, version ID, generation or resume position. A bucket with no `0x19` entries in the scope's namespace, including a foreign or non-existent bucket ID, returns zero counts, so the answer discloses nothing about other namespaces. The call returns the whole bucket's count or an error, never a partial count: expiry of the scope's `deadline` returns `MD_DEADLINE`, and a fenced lease returns `MD_LEASE_FENCED`. CP-023 calls it with the lease it passed to `recovery_barrier`, so the counts are at the barrier's timestamp (SEAM-25 §3.13). [ARCH] Counts are bounded broker operations, with scope derived by the broker and ownership validated before release (MVP §6 L387; INV-MD-08); administrative rights are not object-data rights (ADMIN §2 L87); CP-023 uses documented administrative contracts, not undocumented database privileges (CPD §5 L234).
 
+### 3.7a Publication-path subset v1 (0.10)
+
+[PROPOSED] (D36 WP-D0-14 S1c; lane nv-stx's WP-D0-13 S2 commit stage needs it) `nv-stx-metadata::authority` ships the part of §3.3, §3.7 and §3.8 that one simple publication and its read use, exactly as written above, with the definitions below. Every item §3.3/§3.7/§3.8 names and this subset leaves out is **deferred, never stood in for**. Each comes with its owner's type or with its own slice.
+
+**Definitions** (names §3.7/§3.8 use and no section defined). Each reuses the owning seam's type, so nothing has a second owner:
+
+| Name | Definition |
+|---|---|
+| `MdError` | SEAM-20 `NvStxError` carrying a registered `MD_*` code. There is no separate error type. §3.7's `Conflict` is `MD_CONFLICT` (retryable). `AmbiguousCommit` is `MD_AMBIGUOUS_COMMIT` with `Effect::Unknown` and `ReconcileRef::Commit { commit_id }` (INV-MD-60). Codec failures arrive through `From<MdCodecError>` |
+| `RecordKey` | A typed key that encodes its tuple through `KeyBuf` under the scope's `(tenant, namespace)` header: `fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError>`. Keys are still built only by this crate (INV-MD-06), and the header comes only from the scope (INV-MD-02) |
+| `ObjectKeyBytes` (§3.8 before 0.10) | **SEAM-02 `ObjectKey`** (`nv_stx_types::name::ObjectKey`, exact bytes, never normalised). 0.10 renames it in §3.8; MD defines no key type |
+| `ObjectSelector` | `{ bucket: BucketId, key: ObjectKey, version: PublicVersionSelector }`, all SEAM-02 types (`Current`, `Null`, `Id(VersionToken)`). The exact-version and `null` rules are §3.6.2's |
+| `HeadCondition` | MD's **head-state** check: `Absent`, `CurrentGeneration(InternalGenerationId)` or `Revision(u64)` (the head's `record_revision`). The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard G3 is SEAM-05's: the kernel maps a SEAM-05 `Conditional` onto a `HeadCondition` (it resolves an ETag to a generation itself), and MD compares stored head state only |
+| `QueryBudget` | `{ max_examined: u32, max_millis: u32 }`, defaults from §3.23 for the scope's purpose |
+
+**Changed for v1:** `Record::encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError>` is fallible. A §3.6.11 body refuses on encode what a reader would refuse on decode.
+
+**In the subset:**
+- `Record` and `RecordKey`.
+- `MetadataAuthority { type Txn; begin; resolve }`.
+- `GuardedTxn { start_ts, get, get_for_update, put, put_if_revision, delete, guard, commit, rollback }`.
+- `TxnOptions { mode, max_mutations, max_write_bytes, deadline }` (SEAM-20 `Deadline`).
+- `Guard { NamespaceEpoch, PolicyGuards, HeadCondition, BindingGeneration, ProviderProfile, QuotaReservation, RecordLive }`.
+- `MetadataScope`, with `from_verified(&RequestContext, ScopePurpose::ObjectIo)`. It takes:
+  - `domain` = `Namespace`;
+  - `tenant` and `namespace` from `ctx.scope()`;
+  - `principal` from `ctx.principal()`;
+  - `authority` = `Kernel`;
+  - `policy_generation` from `ctx.policy_generation()`;
+  - `namespace_epoch` from `ctx.fencing().namespace_epoch`;
+  - `deadline` from `ctx.deadline()`;
+  - `budget` from the §3.23 defaults.
+
+  Nothing comes from a request field. Any other purpose is `MD_SCOPE_VIOLATION`.
+- The six §3.6.11 records implement `Record` with typed keys.
+
+**Deferred** (named, so no caller expects them):
+- `Guard::WriterLock`, until SEAM-06 `LockOwnerRef`.
+- `TxnOptions.idempotency`, until SEAM-20 `IdempotencyRef`.
+- `MetadataScope.trace`, until SEAM-18 `TraceContext`.
+- `MetadataScope.capability`, until SEAM-02/SEAM-14 name the binding.
+- `MetadataScope.restore_id` and `MetadataScope::infra`.
+- Every `ScopePurpose` other than `ObjectIo`.
+- `Guard::UploadState` (multipart).
+- `GuardedTxn::scan` and `emit` (ranges and the outbox, slice S7).
+- The query, snapshot, outbox, metering and health methods of `MetadataAuthority`.
+
+Adding a deferred item later is a compatible 0.x change: the only implementor, CP-019, lands after this subset.
+
 ### 3.8 Transactions and guards
 
 | Statement | Tag |
@@ -1065,8 +1114,8 @@ pub enum Guard {
     // A namespace or bucket policy change writes all stripes of its scope; a folder change writes
     // only its FolderSecurity record (SEAM-14 §3.12).
     PolicyGuards { set: PolicyGuardSet /* SEAM-14 §3.12; nv_stx_types::PolicyGuardSet, SEAM-02 §3.13b (OD-MD-25 (a), closed 0.4), no nv-stx-auth edge */, expected_digest: [u8; 16] },
-    HeadCondition { bucket: BucketId, key: ObjectKeyBytes, cond: HeadCondition }, // IfMatch/IfNoneMatch/Revision
-    WriterLock { bucket: BucketId, key: ObjectKeyBytes, owner: LockOwnerRef, fencing: u64 }, // semantics SEAM-06
+    HeadCondition { bucket: BucketId, key: ObjectKey, cond: HeadCondition }, // §3.7a: head state (absent, generation, revision); S3 If-Match is SEAM-07/SEAM-05 G3
+    WriterLock { bucket: BucketId, key: ObjectKey, owner: LockOwnerRef, fencing: u64 }, // semantics SEAM-06 (deferred in §3.7a)
     BindingGeneration { binding: BindingId, expected: u64 },
     ProviderProfile { role: u16, expected: u64 },
     QuotaReservation { reservation: ReservationId },                               // semantics SEAM-21
@@ -2272,3 +2321,4 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.7 | 2 November 2026 | WP-M0-11 task 7: three §3.16 items lane nv-stx asked for (lane nv-stx5; owner rulings of 1-2 November 2026; [PROPOSED]). 0.6 is lane nv-stx's D35 contract PR (a) (#260), numbered before this one by agreement. (1) `PolicyStateAnswer.bucket` is SEAM-02 §3.13 `BucketContext`; the stale field comment is replaced, and other bucket state goes through a SEAM-03 open decision, never by widening the answer. (2) The `ReadPolicyState` rule row gains the answer shape (`guards: Vec<(PolicyGuardKey, GuardRead)>`, `GuardRead { Present(NonZeroU64), Absent }`, every distinct requested key exactly once; a missing, extra or duplicate key or a generation 0 is refused and the LB fails the request closed; `Absent` is never folded into a `PolicyGuardSet`, and binding absence is SEAM-14's) and the kind rule (`0x0001`-`0x0006` only; the administrative `0x0008`-`0x000A` and `SystemMirror` `0x0007` are refused). (3) The read-plan key is length-prefixed because `esc` exists only for TiKV key order and a sealed payload is never a sort key. Implemented by `nv-stx-metadata::lb_adapter` (`ReadPolicyState::check_shape`, `GuardRead`, `PolicyGuardValues::check_against`, #261). No family tag, key byte, error code, INV, CT or OD is added or renumbered |
 - 0.8 | 2 November 2026 | SEAM-14 OD-AUZ-28 (b) follow-up (lane nv-stx5, asked by lane nv-stx, SEAM-14 0.6 #302; [PROPOSED]). §3.6 FolderSecurity's `policy_generation` is renamed `guard_generation`, SEAM-14 §3.14's name (document only: no code or schema names the field). §3.8 adds "Guarding absence: write-set rules": (b1) guard records exist by construction, mirrors are created at the current administrative generation by a §3.13 two-step and written monotonically; (b2) a folder create or delete bumps the nearest explicit ancestor's `guard_generation`, else `BucketPolicy` on all S stripes. §3.16: `Absent` is valid only for `Folder`, any other kind is malformed and refused by the answer check (`PolicyStateAnswer::check_against`, code in the same change). New OD-MD-27 (folder discovery bound of `ReadPolicyState`). No family tag, key byte, error code or INV is added or renumbered |
 - 0.9 | 2 November 2026 | D36 WP-D0-14 S1b (lane nv-stx5; HELD; [PROPOSED]). New §3.6.11: the first registered body schemas, the six records one simple publication writes (ObjectHead `0x0301`, ObjectVersion `0x0302`, ObjectVersionOrder `0x0303`, PublicationMarker `0x0304`, PolicyStripe `0x0305`, the version release row `0x0306`) in `schemas/records/md/publication.v1.proto`, with decode rules R1-R8 (canonical form, no read-as-default, bounds, presence couplings); `key-layout.v1.toml` lists them, generated from the §3.6.11 table. §3.5: the registry check is named as it is built (`md_registry.py` and `ct_md_registry.rs`; xtask has none), and one exception to the neighbour rule: an owner body not yet published in any notation is carried verbatim (first case: the SEAM-06 `version-protection.v1` bytes in ObjectVersion field 64, approved as an interim by the SEAM-06 owner, lane nv-stx, 2 November 2026). Lane nv-stx's SEAM-02 rulings of 2 November 2026: `MetadataScope.principal` is SEAM-02 §3.6 `PrincipalContext`, and the persisted `owner_principal` fields (§3.6.1 twice, §3.6.2) are `PrincipalId`; `capability` is unchanged until SEAM-02 names its binding. The header's `golden/` fixture path becomes SEAM-01 §3.18 `fixtures/<name>/v1/`. CT-MD-04 gains its body half for the six bodies. No family tag, key byte, error code, INV, CT or OD is added or renumbered |
+- 0.10 | 2 November 2026 | D36 WP-D0-14 S1c (lane nv-stx5; HELD; [PROPOSED]; asked by lane nv-stx, whose WP-D0-13 S2 commit stage plugs into these traits). New §3.7a defines the publication-path subset of §3.3/§3.7/§3.8. `MdError` is SEAM-20 `NvStxError` with `MD_*` codes (`MD_CONFLICT`; `MD_AMBIGUOUS_COMMIT` with `ReconcileRef::Commit`). `RecordKey` encodes under the scope's header. §3.8's `ObjectKeyBytes` is SEAM-02 `ObjectKey`, renamed there. `ObjectSelector` uses SEAM-02 `PublicVersionSelector`. `HeadCondition` is a head-state check only, with S3 `If-Match` staying SEAM-07/SEAM-05 G3. `QueryBudget` is the §3.23 limits. `Record::encode_body` becomes fallible. `MetadataScope::from_verified` is defined for `ObjectIo` from the kernel-minted `RequestContext` (SEAM-02 0.16, #360). The deferred items are named: WriterLock guard (SEAM-06 `LockOwnerRef`), `TxnOptions.idempotency` (SEAM-20 `IdempotencyRef`), `MetadataScope.trace` (SEAM-18 `TraceContext`), `capability`, `restore_id`/`infra`, other purposes, `UploadState`, `scan`/`emit`, and the query/snapshot/outbox/metering/health methods. No family tag, key byte, error code, INV, CT or OD is added or renumbered |
