@@ -1,15 +1,34 @@
-//! The MD-owned pieces of the SEAM-03 §3.7 `MetadataAuthority` surface and the §3.8/§3.9 publication key set that
-//! need no foreign type (D36 S1a, `PLANS/implementation/notes/D36-WP-D0-14-15-throughput-plan.md`).
+//! The SEAM-03 §3.7 `MetadataAuthority` surface: the §3.8/§3.9 publication key set and stripe selection (D36 S1a),
+//! and the §3.7a publication-path subset (S1c, SEAM-03 0.10): `MetadataScope`, `Record`/`RecordKey`, `Guard`,
+//! `TxnOptions`, `ObjectSelector`, `VersionRecordView` and the `MetadataAuthority`/`GuardedTxn` traits.
 //!
-//! The traits themselves (`MetadataAuthority`, `GuardedTxn`) and `MetadataScope` take SEAM-02 `RequestContext`,
-//! SEAM-18 `TraceContext`, SEAM-06 `LockOwnerRef` and SEAM-20 `IdempotencyRef`. They arrive when those types are on
-//! main; nothing here stands in for them (router rule 4).
+//! Deferred by §3.7a and never stood in for: `Guard::WriterLock` (SEAM-06 `LockOwnerRef`), `TxnOptions.idempotency`
+//! (SEAM-20 `IdempotencyRef`), `MetadataScope.trace` (SEAM-18 `TraceContext`), `MetadataScope.capability`, the
+//! non-`ObjectIo` purposes, `scan`/`emit`, and the query, snapshot, outbox, metering and health methods.
 //!
 //! Pure and crypto-free (INV-MD-59): the stripe selection takes the SHA-256 digest from the caller, as the token codec
-//! does (CP-019 computes it with aws-lc-rs).
+//! does (CP-019 computes it with aws-lc-rs). No mint feature (INV-WS-40): a scope is built only from a kernel-minted
+//! `RequestContext`.
+
+use core::future::Future;
+
+use nv_stx_errors::{Deadline, NvStxError, md};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
+use nv_stx_types::id::{
+    BindingId, BucketId, CommitId, InternalGenerationId, NamespaceId, RecordId, ReservationId,
+    TenantId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::PrincipalContext;
+use nv_stx_types::{PolicyGuardSet, PublicVersionSelector, VersionKind};
 
 use crate::error::MdCodecError;
-use crate::key::{KeyBuf, esc_into};
+use crate::key::{DomainClass, KeyBuf, esc_into};
+use crate::records::publication::{
+    self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
+    PolicyStripe, PublicVersionKind, PublicationMarker, VersionReleaseRow,
+};
 
 /// Policy stripes per scope, S = K = 16 (§3.8; SEAM-14 §3.12).
 // SEAM-03 OD-MD-07: the recommended default S = 16, benchmarked in M1
@@ -142,3 +161,535 @@ pub fn publication_keys(
         release_row: release_row.finish()?,
     })
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// §3.7a publication-path subset v1 (SEAM-03 0.10)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// §3.7a: `MdError` is SEAM-20 `NvStxError` with a registered `MD_*` code; there is no separate error type.
+pub type MdError = NvStxError;
+
+/// §3.7a `MD_CONFLICT`: a guard or write-write conflict (retryable; the kernel re-evaluates every guard).
+pub fn conflict() -> MdError {
+    NvStxError::builder(md::MD_CONFLICT).build()
+}
+
+/// §3.7a `MD_AMBIGUOUS_COMMIT`: the outcome is unknown and carries the `CommitId` to reconcile through the
+/// PublicationMarker. It is never read as a failure, and commit is never inferred from absence (INV-MD-60).
+pub fn ambiguous_commit(commit: &CommitId) -> MdError {
+    NvStxError::builder(md::MD_AMBIGUOUS_COMMIT)
+        .effect(nv_stx_errors::Effect::Unknown)
+        .reconcile(nv_stx_errors::ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit.as_bytes()),
+        })
+        .build()
+}
+
+/// §3.3 `ScopePurpose`: why a scope was built. Only `ObjectIo` is in the §3.7a subset.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopePurpose {
+    ObjectIo = 1,
+    LbAdapter = 2,
+    Catalog = 3,
+    Management = 4,
+    BackupRead = 5,
+    Export = 6,
+    Restore = 7,
+    GcPlanning = 8,
+    MeteringReconcile = 9,
+}
+
+/// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityKind {
+    Kernel,
+}
+
+/// §3.7a `QueryBudget`: the §3.23 limits a scope's reads run under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryBudget {
+    pub max_examined: u32,
+    pub max_millis: u32,
+}
+
+/// §3.23 for an `ObjectIo` scope: a LIST page examines at most 10,000 keys or runs 200 ms.
+pub const OBJECT_IO_BUDGET: QueryBudget = QueryBudget {
+    max_examined: 10_000,
+    max_millis: 200,
+};
+
+/// §3.3 `MetadataScope`, the §3.7a subset: a namespace-domain `ObjectIo` scope. The fields are private: a scope is
+/// built only from a kernel-minted `RequestContext` ([`MetadataScope::from_verified`]), never from a request field
+/// (INV-MD-02). `trace`, `capability` and `restore_id` are deferred (§3.7a).
+#[derive(Clone, Debug)]
+pub struct MetadataScope {
+    domain: DomainClass,
+    tenant: TenantId,
+    namespace: NamespaceId,
+    principal: PrincipalContext,
+    authority: AuthorityKind,
+    purpose: ScopePurpose,
+    policy_generation: PolicyGeneration,
+    namespace_epoch: NamespaceEpoch,
+    budget: QueryBudget,
+    deadline: Deadline,
+}
+
+/// What a scope is built from, all taken from one `RequestContext`.
+struct ScopeParts {
+    tenant: TenantId,
+    namespace: NamespaceId,
+    principal: PrincipalContext,
+    policy_generation: PolicyGeneration,
+    namespace_epoch: NamespaceEpoch,
+    deadline: Deadline,
+}
+
+impl MetadataScope {
+    /// The scope of a kernel-minted request context (SEAM-02 §3.13). Every field comes from `ctx`: its namespace scope,
+    /// principal, policy generation, namespace epoch (its fencing) and deadline.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (the other purposes are deferred, §3.7a).
+    pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
+        let s = ctx.scope();
+        Self::from_parts(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: *ctx.principal(),
+                policy_generation: ctx.policy_generation(),
+                namespace_epoch: ctx.fencing().namespace_epoch,
+                deadline: ctx.deadline(),
+            },
+            purpose,
+        )
+    }
+
+    fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
+        if purpose != ScopePurpose::ObjectIo {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self {
+            domain: DomainClass::Namespace,
+            tenant: p.tenant,
+            namespace: p.namespace,
+            principal: p.principal,
+            authority: AuthorityKind::Kernel,
+            purpose,
+            policy_generation: p.policy_generation,
+            namespace_epoch: p.namespace_epoch,
+            budget: OBJECT_IO_BUDGET,
+            deadline: p.deadline,
+        })
+    }
+
+    pub fn domain(&self) -> DomainClass {
+        self.domain
+    }
+    pub fn tenant_id(&self) -> Option<TenantId> {
+        Some(self.tenant)
+    }
+    pub fn namespace_id(&self) -> Option<NamespaceId> {
+        Some(self.namespace)
+    }
+    pub fn principal(&self) -> &PrincipalContext {
+        &self.principal
+    }
+    pub fn authority(&self) -> AuthorityKind {
+        self.authority
+    }
+    pub fn purpose(&self) -> ScopePurpose {
+        self.purpose
+    }
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    pub fn budget(&self) -> QueryBudget {
+        self.budget
+    }
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
+    }
+
+    /// A key builder under this scope's `(tenant, namespace)` header (INV-MD-02, -04, -06).
+    fn key(&self, family: u8) -> Result<KeyBuf, MdCodecError> {
+        KeyBuf::namespace(self.tenant.as_bytes(), self.namespace.as_bytes(), family)
+    }
+}
+
+/// §3.7a `RecordKey`: a typed key encoded through `KeyBuf` under the scope's header, so every key is built by this
+/// crate (INV-MD-06) and its tenant and namespace come only from the scope (INV-MD-02).
+pub trait RecordKey: Send + Sync {
+    /// The encoded key bytes under `scope`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` or `MD_BOUND_EXCEEDED` from the key codec.
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError>;
+}
+
+/// ObjectHead `0x10` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectHeadKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+/// ObjectVersion `0x11` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectVersionKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+/// ObjectVersionOrder `0x19` key (newest first by `inv_u64(version_seq)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectVersionOrderKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub version_seq: u64,
+}
+
+/// PublicationMarker `0x16` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicationMarkerKey {
+    pub commit: CommitId,
+}
+
+/// The scope of a PolicyStripe `0x05` row (§3.4.4): the namespace (zero `scope_id`) or one bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripeScope {
+    Namespace,
+    Bucket(BucketId),
+}
+
+/// PolicyStripe `0x05` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyStripeKey {
+    pub scope: StripeScope,
+    pub stripe: u16,
+}
+
+/// The version release row: ProcessingState `0x81` with the all-zero binding (§3.6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionReleaseRowKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl RecordKey for ObjectHeadKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_OBJECT_HEAD)?;
+        k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for ObjectVersionKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_OBJECT_VERSION)?;
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for ObjectVersionOrderKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_OBJECT_VERSION_ORDER)?;
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .inv_u64(self.version_seq);
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for PublicationMarkerKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_PUBLICATION_MARKER)?;
+        k.id(self.commit.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for PolicyStripeKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        if self.stripe >= STRIPES {
+            return Err(MdCodecError::KeyMalformed("policy stripe outside 0..S").into());
+        }
+        let mut k = scope.key(FAMILY_POLICY_STRIPE)?;
+        match self.scope {
+            StripeScope::Namespace => k.u8(STRIPE_SCOPE_NAMESPACE).id_or_zero(None)?,
+            StripeScope::Bucket(b) => k.u8(STRIPE_SCOPE_BUCKET).id(b.as_bytes())?,
+        }
+        .u16(self.stripe);
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for VersionReleaseRowKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_PROCESSING_STATE)?;
+        k.id_or_zero(None)?
+            .u64(0)
+            .id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+/// PublicationMarker family tag (§3.4.4 `0x16`).
+pub const FAMILY_PUBLICATION_MARKER: u8 = 0x16;
+
+/// §3.7 `Record`, with §3.7a's fallible `encode_body`: a typed body of one family and schema.
+pub trait Record: Sized + Send + Sync {
+    const DOMAIN: DomainClass;
+    const FAMILY: u8;
+    const SCHEMA_ID: u16;
+    const SCHEMA_VERSION: u16;
+    type Key: RecordKey;
+    /// Appends the body bytes to `out`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a body that breaks a §3.6.11 rule; a writer never stores what a reader refuses.
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError>;
+    /// Decodes a body written under `schema_version`.
+    ///
+    /// # Errors
+    /// `MD_SCHEMA_TOO_NEW` for a newer schema version (never rewritten, INV-MD-39), `MD_VALUE_MALFORMED` otherwise.
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError>;
+}
+
+fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
+    if found > known {
+        return Err(NvStxError::builder(md::MD_SCHEMA_TOO_NEW).build());
+    }
+    if found != known {
+        return Err(MdCodecError::ValueMalformed("unknown body schema_version").into());
+    }
+    Ok(())
+}
+
+macro_rules! publication_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
+publication_record!(ObjectVersion, ObjectVersionKey, FAMILY_OBJECT_VERSION);
+publication_record!(
+    ObjectVersionOrder,
+    ObjectVersionOrderKey,
+    FAMILY_OBJECT_VERSION_ORDER
+);
+publication_record!(
+    PublicationMarker,
+    PublicationMarkerKey,
+    FAMILY_PUBLICATION_MARKER
+);
+publication_record!(PolicyStripe, PolicyStripeKey, FAMILY_POLICY_STRIPE);
+publication_record!(
+    VersionReleaseRow,
+    VersionReleaseRowKey,
+    FAMILY_PROCESSING_STATE
+);
+
+/// §3.7a `HeadCondition`: MD's head-state check. The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard
+/// G3 is SEAM-05's; the kernel maps a `Conditional` onto this, and MD compares stored head state only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadCondition {
+    /// No head, or a head with no current version.
+    Absent,
+    /// The head's current version is this generation.
+    CurrentGeneration(InternalGenerationId),
+    /// The head's `record_revision` is this value.
+    Revision(u64),
+}
+
+/// §3.8 `Guard`, the §3.7a subset. Every guard key enters the transaction's write set (INV-MD-16). `WriterLock` and
+/// `UploadState` are deferred (§3.7a).
+#[derive(Clone, Debug)]
+pub enum Guard {
+    NamespaceEpoch {
+        expected: NamespaceEpoch,
+    },
+    PolicyGuards {
+        set: PolicyGuardSet,
+        expected_digest: [u8; 16],
+    },
+    HeadCondition {
+        bucket: BucketId,
+        key: ObjectKey,
+        cond: HeadCondition,
+    },
+    BindingGeneration {
+        binding: BindingId,
+        expected: u64,
+    },
+    ProviderProfile {
+        role: u16,
+        expected: u64,
+    },
+    QuotaReservation {
+        reservation: ReservationId,
+    },
+    RecordLive {
+        record: RecordId,
+        live_generation: u64,
+    },
+}
+
+/// §3.7 `TxnOptions`, the §3.7a subset (`idempotency` is deferred to SEAM-20 `IdempotencyRef`).
+#[derive(Clone, Copy, Debug)]
+pub struct TxnOptions {
+    pub mode: TxnMode,
+    pub max_mutations: u16,
+    pub max_write_bytes: u32,
+    pub deadline: Deadline,
+}
+
+impl TxnOptions {
+    /// A publication transaction: pessimistic (OD-IO-05), the §3.23 bounds, the request's deadline.
+    // SEAM-05 OD-IO-05: publication uses pessimistic locks on the head and policy-generation keys
+    pub fn publication(deadline: Deadline) -> Self {
+        Self {
+            mode: TxnMode::Pessimistic,
+            max_mutations: MAX_MUTATIONS,
+            max_write_bytes: MAX_WRITE_BYTES,
+            deadline,
+        }
+    }
+
+    /// The §3.23 bounds: a transaction never asks for more than 256 mutations or 1 MiB.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` above either bound.
+    pub fn check(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-08: every transaction is bounded
+        if self.max_mutations > MAX_MUTATIONS || self.max_write_bytes > MAX_WRITE_BYTES {
+            return Err(
+                MdCodecError::BoundExceeded("transaction above 256 mutations or 1 MiB").into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// §3.7a `ObjectSelector`: which version of `(bucket, key)` to resolve, in SEAM-02 types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectSelector {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub version: PublicVersionSelector,
+}
+
+/// §3.7 `VersionRecordView`: an unminted view. The kernel checks the owner against its scope and only then mints
+/// SEAM-02 `ResolvedVersion` (OD-DM-17 (c); no mint feature here, INV-WS-40).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionRecordView {
+    pub bucket_id: BucketId,
+    pub key: ObjectKey,
+    pub generation: [u8; 16],
+    pub version_seq: u64,
+    pub public_version: PublicVersionKind,
+    pub kind: VersionKind,
+    pub manifest_root: Option<ManifestRootRef>,
+    pub logical_length: Option<u64>,
+    pub owner_tenant: TenantId,
+    pub owner_namespace: NamespaceId,
+}
+
+/// §3.7 `MetadataAuthority`, the §3.7a subset: begin a guarded transaction, resolve a version.
+pub trait MetadataAuthority: Send + Sync + 'static {
+    type Txn<'a>: GuardedTxn + Send + 'a
+    where
+        Self: 'a;
+
+    /// Begins a transaction under `scope` (one scope per transaction, INV-MD-04).
+    fn begin(
+        &self,
+        scope: &MetadataScope,
+        opts: TxnOptions,
+    ) -> impl Future<Output = Result<Self::Txn<'_>, MdError>> + Send;
+
+    /// Resolves a version at a fresh read timestamp into an unminted view.
+    fn resolve(
+        &self,
+        scope: &MetadataScope,
+        sel: &ObjectSelector,
+    ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send;
+}
+
+/// §3.7 `GuardedTxn`, the §3.7a subset (`scan` and `emit` are deferred).
+pub trait GuardedTxn {
+    fn start_ts(&self) -> u64;
+    fn get<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    fn get_for_update<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    /// Queues a write.
+    ///
+    /// # Errors
+    /// The record's encode errors, or `MD_BOUND_EXCEEDED` past the transaction's bounds.
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError>;
+    /// Queues a write that commits only if the stored revision is `expected` (`None`: absent).
+    ///
+    /// # Errors
+    /// As [`GuardedTxn::put`].
+    fn put_if_revision<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
+    ) -> Result<(), MdError>;
+    /// Queues a delete.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` past the transaction's bounds.
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
+    /// Adds a guard; its key enters the write set (INV-MD-16).
+    fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
+    /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60).
+    fn commit(
+        self,
+        marker: Option<PublicationMarker>,
+    ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
+    where
+        Self: Sized;
+    fn rollback(self) -> impl Future<Output = Result<(), MdError>> + Send
+    where
+        Self: Sized;
+}
+
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod tests;
