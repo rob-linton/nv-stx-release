@@ -31,6 +31,12 @@ nv-stx-errors = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
 
+# SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
+# --deployment-profile generic-host, e.g. the `tikv-pd-fit` example for the EC2 beds). CP-019 links no NVIDIA crate in any
+# feature set, so it is the empty set; the dist graph audit (INV-WS-55) checks that it pulls in no CP-015/nv-stx-nvidia*.
+[features]
+generic = []
+
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.
 [dev-dependencies]
