@@ -78,9 +78,13 @@ impl FitConfig {
         format!("{}/nv-stx-meta/tikv", self.data_root)
     }
 
-    /// Sum of the RocksDB file-handle budgets; the unit's `LimitNOFILE` must exceed it (method §3.1 item 8).
+    /// The open-file limit the pinned TiKV v8.5.8 requires at start-up for this configuration (method §3.1 item 8):
+    /// `3 * max_open_files + 1000`, with `rocksdb` and `raftdb` both at `max_open_files`. Measured, not derived: the
+    /// pinned binary's own check (`common.rs:454`, "expect greater or equal to N") reports 13288 at 4096 and 7144 at
+    /// 2048 (lane nv-stx5, 2 November 2026, `evidence/runs/wp-m0-11-tikv-open-files-20261102/`), and lane nv-stx2's
+    /// EC2 0b log shows the same 13288. The earlier `2 * max_open_files + 1024` (9216) made every bed run NO DATA.
     pub(crate) fn open_files_needed(&self) -> u64 {
-        u64::from(self.max_open_files) * 2 + 1024
+        u64::from(self.max_open_files) * 3 + 1000
     }
 
     /// PD configuration. Every listener on 127.0.0.1 (SEAM-12 port table check is the caller's).
@@ -340,6 +344,20 @@ mod tests {
             tikv0.replace("status-addr = \"127.0.0.1:20180\"", "status-addr = \"\"")
         );
         assert_eq!(off.render_pd(), pd0);
+    }
+
+    /// The open-file requirement equals what the pinned TiKV demands at both measured points (its own start-up check
+    /// is the oracle), and the old value 9216 that failed on the EC2 beds is short of it.
+    #[test]
+    fn open_files_needed_matches_the_pinned_tikv_check() {
+        let c = FitConfig::starting("/r");
+        assert_eq!(c.max_open_files, 4096, "harness: the starting config");
+        assert_eq!(c.open_files_needed(), 13_288);
+        let mut half = c.clone();
+        half.max_open_files = 2048;
+        assert_eq!(half.open_files_needed(), 7_144);
+        // the EC2 0b NO DATA value: below what TiKV requires
+        assert!(9_216 < c.open_files_needed());
     }
 
     #[test]

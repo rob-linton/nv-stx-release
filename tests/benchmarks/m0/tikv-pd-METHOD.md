@@ -211,8 +211,14 @@ The client fork (§1.2) is built as part of the workspace's `aarch64-unknown-lin
 5. Free space above the floor of §3.6.
 6. No other TiKV/PD process on the card; every M0 probe process stopped (card state rule, §5).
 7. Port check against the WP-M0-04 port table for 2379, 2380, 20160, 20180 and every listener of §4 task 2a.
-8. Open-file limit: the unit's `LimitNOFILE` ≥ the configured RocksDB `max-open-files` sum plus margin; observed
-   off card: soft limit 1024 / hard 1 048 576 for a login shell, so the unit must set it. Any system-wide limit or
+8. Open-file limit: the unit's `LimitNOFILE` ≥ what the pinned TiKV demands at start-up.
+   - That is `3 × max-open-files + 1000` with `rocksdb` and `raftdb` both at `max-open-files`: 13 288 at the §3.3
+     value of 4096.
+   - It was measured from the pinned v8.5.8's own check: "expect greater or equal to 13288" at 4096 and 7144 at
+     2048 (`evidence/runs/wp-m0-11-tikv-open-files-20261102/`), and lane nv-stx2's EC2 0b log agrees.
+   - The earlier `2 × max-open-files + 1024` (9216) made both beds' first fit NO DATA (2 November 2026).
+   - `tikv-pd-fit preflight` reports this value as `open_files_needed`.
+   - Observed off card: soft limit 1024 / hard 1 048 576 for a login shell, so the unit must set it. Any system-wide limit or
    sysctl change is register row R17 with its undo (routine rows: standing approval, 1 November 2026).
 
 ### 3.2 Layout, units and listeners (SEAM-19 §3.9, §3.26; OD-MD-21 closed (D24))
