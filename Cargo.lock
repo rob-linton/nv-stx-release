@@ -1605,6 +1605,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-alloc-count"
+version = "0.1.0"
+
+[[package]]
 name = "nv-stx-auth"
 version = "0.1.0"
 dependencies = [

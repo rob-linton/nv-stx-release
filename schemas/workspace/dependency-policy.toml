@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.17
+# x-nv-stx-seam-version: 0.18
 #
 # Third-party dependency classes (SEAM-01 §3.14; INV-WS-38, INV-WS-44; CT-WS-28). Enforced by `cargo xtask check-deps`:
 # every crates.io package in Cargo.lock (root and plugins/) is in exactly one usage class; every package with a build
