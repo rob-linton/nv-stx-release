@@ -1,10 +1,13 @@
 //! `nv-stx-encoded-store`: EncodedStore and ProtectionProvider (SEAM-04).
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-04-persistence-format.md`.
-//! Bodies arrive with the work packages that own this crate; `pool` carries the §3.2 discovery types (WP-M0-12).
+//! `pool` carries the §3.2 discovery types (WP-M0-12). `store` and `receipt` carry the §3.21a write/read subset of
+//! `EncodedStore` and the §3.16 `DurabilityReceipt` (SEAM-04 0.10, D36 WP-D0-15 S4b-1).
 #![forbid(unsafe_code)]
 
 pub mod pool;
+pub mod receipt;
+pub mod store;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-04-persistence-format.md`).
-pub const SEAM_VERSION: &str = "0.9";
+pub const SEAM_VERSION: &str = "0.10";

@@ -1,0 +1,459 @@
+//! D36 WP-D0-15 S4b-1: CP-014's `EncodedStore`, the SEAM-04 0.10 §3.21a write/read subset, over S4a's lanes.
+//!
+//! Write path (§3.15):
+//! - The scope is checked before any I/O: WRITE granted, `writer_epoch` present, no reserved op bit. The allocation's
+//!   `ALLOC.desc` must be active and name this pool and the scope's tenant, namespace and generation (INV-PF-09). A
+//!   new segment's generation must not exceed the descriptor's reserved bound (§3.6).
+//! - The records are grouped by lane: one per (allocation, security domain, lane class, PROFILE_CONTEXT). A segment
+//!   holds one namespace and one security domain (INV-PF-06, -07).
+//! - Each group is one `Lane::append`, so one `fdatasync`, and every receipt follows it (INV-PF-11).
+//! - A segment's owner comes from the scope; the lane refuses a record whose owner differs.
+//! - A full segment (`PF_NO_CAPACITY` before any write) is replaced by a fresh one and the group retried once.
+//! - A lane that failed I/O is poisoned and dropped, so the next call opens a fresh segment (INV-PF-12).
+//! - When one group fails after an earlier group synced, the call fails as a whole. The earlier records are durable
+//!   but unacknowledged, and are left to staging cleanup (SEAM-05).
+//!
+//! Read path (§3.17): the scope must grant READ. The segment is opened against the scope's owner and the request's
+//! security domain, and only verified blocks are returned.
+//!
+//! Stubbed, labelled:
+//! - `segment_generation` comes from `XfsStoreConfig::first_segment_generation`, counting up; the allocation's
+//!   reserved block arrives with S8 adoption.
+//! - Pool adoption: the store takes an already-verified pool-root descriptor (S4a).
+//!
+//! Deferred (§3.21a): the OD-PF-05 worker pool. These futures do blocking file I/O on the polling thread.
+
+use std::collections::HashMap;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, StoreOps, StoreScope,
+    StoredRange, WriteBatch,
+};
+use nv_stx_errors::{NvStxError, pf};
+use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
+use nv_stx_format::record::{RecordHeaderV1, ReprRegistry, TLV_PROFILE_CONTEXT, Tlv};
+use nv_stx_format::segment::{LaneClass, SegmentHeaderV1};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::NodeId;
+
+use crate::lane::{
+    Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
+    read_allocation_descriptor,
+};
+
+/// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
+pub trait SegmentIdSource: Send + Sync {
+    fn segment_id(&self) -> [u8; 16];
+}
+
+/// What one store instance writes with: the node, the pool's descriptor values (§3.5) and the provider's identity.
+#[derive(Clone, Debug)]
+pub struct XfsStoreConfig {
+    pub node: NodeId,
+    pub pool_id: [u8; 16],
+    pub flush_profile: FlushProfile,
+    pub qualification: Qualification,
+    /// §3.21a `PackageDigest`: the digest of the artifact containing CP-014.
+    pub provider_digest: ArtifactDigest,
+    pub record_alignment: u32,
+    pub check_block_size: u32,
+    pub target_size_bytes: u64,
+    /// Stubbed until S8 adoption reads the allocation's reserved block.
+    pub first_segment_generation: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LaneKey {
+    allocation: [u8; 16],
+    security_domain: [u8; 16],
+    lane_class: u16,
+    profile: Vec<u8>,
+}
+
+/// CP-014's node-local `EncodedStore` (§3.21a) over one verified pool root.
+pub struct XfsStore {
+    root: OwnedFd,
+    cfg: XfsStoreConfig,
+    ids: Arc<dyn SegmentIdSource>,
+    reg: Arc<dyn ReprRegistry + Send + Sync>,
+    next_generation: AtomicU64,
+    lanes: Mutex<HashMap<LaneKey, Arc<Mutex<Lane>>>>,
+}
+
+fn mismatch() -> NvStxError {
+    NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()
+}
+
+fn poisoned_lock() -> NvStxError {
+    // a panic while a lane or the lane map was held; the store fails closed rather than reuse unknown state
+    NvStxError::builder(pf::PF_IO).build()
+}
+
+/// The PROFILE_CONTEXT a record must carry (§3.9).
+fn profile_of(tlvs: &[Tlv]) -> Result<&Tlv, PfError> {
+    tlvs.iter()
+        .find(|t| t.typ == TLV_PROFILE_CONTEXT)
+        .ok_or_else(|| NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build())
+}
+
+impl XfsStore {
+    /// A store over `root`, a pool-root descriptor already verified by the §3.4 pre-write checks.
+    pub fn new(
+        root: OwnedFd,
+        cfg: XfsStoreConfig,
+        ids: Arc<dyn SegmentIdSource>,
+        reg: Arc<dyn ReprRegistry + Send + Sync>,
+    ) -> Self {
+        let next_generation = AtomicU64::new(cfg.first_segment_generation);
+        Self {
+            root,
+            cfg,
+            ids,
+            reg,
+            next_generation,
+            lanes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config(&self) -> &XfsStoreConfig {
+        &self.cfg
+    }
+
+    fn owner(&self, scope: &StoreScope, security_domain: [u8; 16]) -> SegmentOwner {
+        SegmentOwner {
+            pool_id: self.cfg.pool_id,
+            allocation_id: *scope.allocation.as_bytes(),
+            tenant_id: *scope.tenant.as_bytes(),
+            namespace_id: *scope.namespace.as_bytes(),
+            security_domain_id: security_domain,
+            allocation_generation: scope.allocation_generation,
+        }
+    }
+
+    /// SEAM-04 INV-PF-09 on the write side: the scope's allocation exists, is active, and its `ALLOC.desc` names this
+    /// pool and the scope's tenant, namespace and allocation generation. Returns the descriptor's reserved
+    /// segment-generation bound.
+    fn check_allocation(&self, scope: &StoreScope) -> Result<u64, PfError> {
+        let a = read_allocation_descriptor(self.root.as_fd(), scope.allocation.as_bytes())?;
+        if a.allocation_id != *scope.allocation.as_bytes()
+            || a.pool_id != self.cfg.pool_id
+            || a.tenant_id != *scope.tenant.as_bytes()
+            || a.namespace_id != *scope.namespace.as_bytes()
+            || a.allocation_generation != scope.allocation_generation
+            || a.state != AllocationState::Active
+        {
+            return Err(mismatch());
+        }
+        Ok(a.segment_generation_reserved_to)
+    }
+
+    fn new_lane(
+        &self,
+        owner: &SegmentOwner,
+        lane: LaneClass,
+        media: MediaClass,
+        writer_epoch: u64,
+        profile: &Tlv,
+        reserved_to: u64,
+    ) -> Result<Lane, PfError> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        // SEAM-04 INV-PF-09: a segment generation never exceeds the allocation's reserved block (§3.6)
+        if generation > reserved_to {
+            return Err(NvStxError::builder(pf::PF_NO_CAPACITY).build());
+        }
+        let header = SegmentHeaderV1 {
+            optional_features: 0,
+            record_alignment: self.cfg.record_alignment,
+            check_block_size: self.cfg.check_block_size,
+            segment_id: self.ids.segment_id(),
+            pool_id: owner.pool_id,
+            allocation_id: owner.allocation_id,
+            tenant_id: owner.tenant_id,
+            namespace_id: owner.namespace_id,
+            security_domain_id: owner.security_domain_id,
+            segment_generation: generation,
+            allocation_generation: owner.allocation_generation,
+            target_size_bytes: self.cfg.target_size_bytes,
+            media_class: media,
+            lane_class: lane,
+            created_by_node_id: *self.cfg.node.as_bytes(),
+            writer_epoch,
+            tlvs: vec![profile.clone()],
+        };
+        Lane::create(self.root.as_fd(), header)
+    }
+
+    /// The lane for `key`, created on first use.
+    fn lane_for(
+        &self,
+        key: &LaneKey,
+        make: impl FnOnce() -> Result<Lane, PfError>,
+    ) -> Result<Arc<Mutex<Lane>>, PfError> {
+        let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+        if let Some(l) = map.get(key) {
+            return Ok(Arc::clone(l));
+        }
+        let l = Arc::new(Mutex::new(make()?));
+        map.insert(key.clone(), Arc::clone(&l));
+        Ok(l)
+    }
+
+    fn replace_lane(&self, key: &LaneKey, lane: Option<Lane>) -> Result<(), PfError> {
+        let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+        match lane {
+            Some(l) => {
+                map.insert(key.clone(), Arc::new(Mutex::new(l)));
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// The §3.21a write path, synchronously (the future of [`EncodedStore::write_records`] runs this).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` before any I/O for a scope that does not grant WRITE, lacks `writer_epoch` or names
+    /// a reserved op; `PF_FORMAT_UNSUPPORTED` for a record without PROFILE_CONTEXT; the lane's codec, capacity and
+    /// I/O errors.
+    pub fn write_blocking(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants WRITE and names the writer's epoch before any byte is written
+        scope.ops.check(StoreOps::WRITE)?;
+        let writer_epoch = scope.writer_epoch.ok_or_else(mismatch)?;
+        let reserved_to = self.check_allocation(scope)?;
+        // group record indices by lane, in first-seen order; every record is checked before any I/O
+        let mut groups: Vec<(LaneKey, Vec<usize>)> = Vec::new();
+        for (i, r) in batch.records.iter().enumerate() {
+            let key = LaneKey {
+                allocation: *scope.allocation.as_bytes(),
+                security_domain: *r.security_domain.as_bytes(),
+                lane_class: batch.lane.code(),
+                profile: profile_of(r.tlvs)?.value.clone(),
+            };
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => v.push(i),
+                None => groups.push((key, vec![i])),
+            }
+        }
+        let mut out: Vec<(usize, DurabilityReceipt)> = Vec::with_capacity(batch.records.len());
+        let mut lane_out: Vec<LaneReceipt> = Vec::new();
+        for (key, idx) in &groups {
+            let owner = self.owner(scope, key.security_domain);
+            let first = idx
+                .first()
+                .and_then(|&i| batch.records.get(i))
+                .ok_or_else(mismatch)?;
+            let profile = profile_of(first.tlvs)?;
+            let make = || {
+                self.new_lane(
+                    &owner,
+                    batch.lane,
+                    batch.media,
+                    writer_epoch,
+                    profile,
+                    reserved_to,
+                )
+            };
+            let mut writes: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
+            for &i in idx {
+                let r = batch.records.get(i).ok_or_else(mismatch)?;
+                writes.push(RecordWrite {
+                    header: header_for(scope, r)?,
+                    payload: r.payload,
+                });
+            }
+            let mut attempt = 0u8;
+            loop {
+                let lane = self.lane_for(key, make)?;
+                let mut l = lane.lock().map_err(|_| poisoned_lock())?;
+                match l.append(&mut writes, self.reg.as_ref(), &mut lane_out) {
+                    Ok(()) => break,
+                    // a full segment refuses before any write: open the next one and retry once
+                    Err(e) if e.code() == pf::PF_NO_CAPACITY && attempt == 0 => {
+                        attempt = 1;
+                        drop(l);
+                        self.replace_lane(key, Some(make()?))?;
+                    }
+                    Err(e) => {
+                        // SEAM-04 INV-PF-12: a lane that failed I/O is poisoned; drop it so the next call opens a
+                        // fresh segment and never appends after the failure
+                        if e.code() == pf::PF_IO || e.code() == pf::PF_FLUSH_FAILED {
+                            drop(l);
+                            self.replace_lane(key, None)?;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            for (&i, lr) in idx.iter().zip(lane_out.drain(..)) {
+                let r = batch.records.get(i).ok_or_else(mismatch)?;
+                out.push((i, self.receipt(scope, r, &lr, writer_epoch)?));
+            }
+        }
+        out.sort_by_key(|(i, _)| *i);
+        Ok(out.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn receipt(
+        &self,
+        scope: &StoreScope,
+        r: &nv_stx_encoded_store::store::RecordWrite<'_>,
+        lr: &LaneReceipt,
+        writer_epoch: u64,
+    ) -> Result<DurabilityReceipt, PfError> {
+        // SEAM-04 INV-PF-11: built only from the lane's receipt, which exists only after its fdatasync succeeded
+        if lr.record_id != *r.record_id.as_bytes() {
+            return Err(mismatch());
+        }
+        Ok(DurabilityReceipt {
+            receipt_version: RECEIPT_VERSION,
+            record_id: r.record_id,
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            security_domain: r.security_domain,
+            node: self.cfg.node,
+            locator: lr.locator,
+            allocation_generation: scope.allocation_generation,
+            logical_length: lr.logical_length,
+            stored_length: lr.stored_length,
+            prefix_crc32c: lr.prefix_crc32c,
+            payload_crc32c: lr.payload_crc32c,
+            representation: r.representation,
+            flush_profile: self.cfg.flush_profile,
+            qualification: self.cfg.qualification,
+            sync_seq: lr.sync_seq,
+            writer_epoch,
+            staging_lease_id: r.staging_lease,
+            provider_digest: self.cfg.provider_digest,
+            scope_capability: scope.capability,
+        })
+    }
+
+    /// The §3.21a read path, synchronously (the future of [`EncodedStore::read_record`] runs this).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, a locator of another pool or allocation, or a segment or
+    /// record of another owner or domain; `PF_LENGTH_OVERFLOW` for a range past the payload or a short buffer;
+    /// `PF_CHECKSUM_MISMATCH` (no byte of a failing block is returned); `PF_IO`.
+    pub fn read_blocking<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ, and the locator names this pool and the scope's allocation
+        scope.ops.check(StoreOps::READ)?;
+        if req.locator.pool_id != self.cfg.pool_id
+            || req.locator.allocation_id != *scope.allocation.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        let owner = self.owner(scope, *req.security_domain.as_bytes());
+        let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        let mut scratch = ReadScratch::default();
+        let rid = *req.record_id.as_bytes();
+        let range = match req.range {
+            Some(r) => r,
+            None => {
+                // learn the stored length from a verified empty read of the prefix
+                reader.read_range(
+                    &req.locator,
+                    &rid,
+                    0,
+                    &mut [],
+                    self.reg.as_ref(),
+                    &mut scratch,
+                )?;
+                let stored = scratch.header().ok_or_else(mismatch)?.stored_length;
+                StoredRange {
+                    start: 0,
+                    len: stored,
+                }
+            }
+        };
+        let len = usize::try_from(range.len)
+            .map_err(|_| NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build())?;
+        if buf.len() < len {
+            return Err(NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build());
+        }
+        let (payload, _) = buf.split_at_mut(len);
+        reader.read_range(
+            &req.locator,
+            &rid,
+            range.start,
+            payload,
+            self.reg.as_ref(),
+            &mut scratch,
+        )?;
+        let header = scratch.header().ok_or_else(mismatch)?.clone();
+        range.end_within(header.stored_length)?;
+        Ok(EncodedRecord {
+            header,
+            payload,
+            verified: range,
+        })
+    }
+}
+
+/// The header the lane writes for `r`: tenant, namespace and allocation from the scope (never from the record), the
+/// applied representation, the physical fields left for the lane to fill.
+fn header_for(
+    scope: &StoreScope,
+    r: &nv_stx_encoded_store::store::RecordWrite<'_>,
+) -> Result<RecordHeaderV1, PfError> {
+    let rep: Representation = r.representation;
+    Ok(RecordHeaderV1 {
+        required_features: 0,
+        optional_features: 0,
+        kind: r.kind,
+        representation_version: rep.representation_version,
+        chunking_code: rep.chunking.code,
+        chunking_version: rep.chunking.version,
+        checksum_code: rep.checksum_code,
+        compression_code: rep.compression.code,
+        compression_version: rep.compression.version,
+        encryption_code: rep.encryption.code,
+        encryption_version: rep.encryption.version,
+        tenant: *scope.tenant.as_bytes(),
+        namespace: *scope.namespace.as_bytes(),
+        security_domain: *r.security_domain.as_bytes(),
+        record_id: *r.record_id.as_bytes(),
+        allocation_id: *scope.allocation.as_bytes(),
+        allocation_generation: scope.allocation_generation,
+        segment_generation: 0,
+        logical_length: r.logical_length,
+        stored_length: 0,
+        check_block_size: 0,
+        record_sequence: 0,
+        staging_lease_id: *r.staging_lease.as_bytes(),
+        tlvs: r.tlvs.to_vec(),
+    })
+}
+
+impl EncodedStore for XfsStore {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.write_blocking(scope, batch)
+    }
+
+    async fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.read_blocking(scope, req, buf)
+    }
+}

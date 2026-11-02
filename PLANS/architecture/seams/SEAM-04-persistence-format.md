@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-04 / persistence-format / PF |
-| Version | 0.9 (draft for M0 freeze) |
+| Version | 0.10 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-persistence-format/SKILL.md` |
@@ -1390,6 +1390,48 @@ pub trait ProtectionProvider: Send + Sync + 'static {
 }
 ```
 
+### 3.21a Write/read subset v1 (0.10)
+
+[PROPOSED] (D36 WP-D0-15 S4b-1; lane nv-stx's WP-D0-13 S2 engine stages records to CP-014 through it.)
+`nv-stx-encoded-store::store` ships the part of §3.16 and §3.21 that one durable write and its read use. §3.16 and
+§3.21 name types that no seam defines. Each is mapped below onto its owner's existing type, so nothing gets a second
+owner. Everything the subset leaves out is **deferred, never stood in for**.
+
+| §3.16/§3.21 name | v1 subset |
+|---|---|
+| `PfError` | SEAM-20 `NvStxError` carrying a registered `PF_*` code. There is no separate type |
+| `EncodedBuf<'a>` | `&'a [u8]`: the bytes of a SEAM-09 kernel `HostLease` (`view()`), or of any in-process buffer the caller borrows for the whole call. A shared borrow cannot be written by anyone while the call runs, so it meets §3.15 step 2 ("write only from a buffer the store owns"). The caller copies a buffer that a peer, a worker or another process can still write before passing it. No buffer trait is defined here (SEAM-09 owns buffer types) |
+| `AlignedBufMut` | `&mut [u8]` (for example a `HostLease::spare(n)`, committed by the caller afterwards). Buffered I/O (OD-PF-05 (a)) needs no alignment. An aligned buffer type arrives with `O_DIRECT`, which is deferred |
+| `Representation` | `{ representation_version: u16, chunking: ReprTag, checksum_code: u16, compression: ReprTag, encryption: ReprTag }`, using SEAM-02 `ReprTag`s and echoed from the written header (INV-PF-30) |
+| `PackageDigest` | SEAM-02 `ArtifactDigest` (§3.7b there; SEAM-19 owns its meaning): the digest of the artifact containing CP-014, given to the store at construction. SEAM-16 to confirm the alias |
+| `FlushProfileCode` | The §3.5 `flush_profile_code` enum (`nv-stx-format::desc::FlushProfile`), with `Qualification` from the same table |
+| `StoredRange` | `{ start: u64, len: u64 }` within the stored payload, with `start + len ≤ stored_length` (checked) |
+| `VerifiedExtent` | The `StoredRange` actually read and verified |
+| `ReadRequest` | `{ record_id, security_domain: SecurityDomainId, locator, range: Option<StoredRange> }`. §3.21's form lacks the domain. A segment holds one domain (INV-PF-07), and CP-014 checks a segment's owner, domain included, on every open (INV-PF-09). The record directory knows the domain, so the reader names it, and a mismatch is `PF_OWNERSHIP_MISMATCH`. The check is never dropped |
+
+**In the subset:**
+- `StoreScope { capability, tenant, namespace, allocation, allocation_generation, ops, writer_epoch }`.
+- `StoreOps` with `WRITE` and `READ` only. Any other bit is refused (`PF_OWNERSHIP_MISMATCH`).
+- `RecordWrite`, `WriteBatch`, `ReadRequest`, `EncodedRecord` and `DurabilityReceipt` (§3.16's fields, with the
+  mapping above).
+- `EncodedStore { write_records, read_record }`. In CP-014, `write_records` checks the scope before any I/O, then:
+  - a WRITE op is required, with `writer_epoch` present;
+  - every record's tenant, namespace, allocation and generation come from the scope;
+  - a segment's owner comes from the scope, never from a record;
+  - records go to one lane per (allocation, security domain, lane class, PROFILE_CONTEXT), with one `fdatasync` per
+    lane per call, and each receipt is issued after it (INV-PF-11).
+
+**Deferred** (named, so no caller expects them):
+- `descriptor`/`StoreDescriptor`, `verify`, `relocate`, `reclaim`, `seal_lanes`, `recover`, `inspect` and `capacity`.
+- `exact_generations` and the RELOCATE/RECLAIM/VERIFY/INSPECT/RECOVER ops.
+- `PoolLifecycle` and `ProtectionProvider`.
+- The `DurabilityReceipt` wire and on-disk encoding (`schemas/records/pf-durability-receipt.v1.toml`).
+- The OD-PF-05 worker pool. Until it lands, v1's futures do their blocking I/O on the thread that polls them, so a
+  caller drives them from a blocking-capable thread.
+- The OD-PF-15 window: the WP-D0-13 engine's durability stage batches records into one call.
+- `segment_generation` from the allocation's reserved block (S8 adoption). v1 takes a configured start and labels it
+  stubbed.
+
 ### 3.22 Defaults and limits
 
 | Parameter | Default | Range / bound | Tag / source |
@@ -1996,3 +2038,4 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 0.7 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only. New §3.24 lists this seam's BlueField-only statements and how each reads in `generic-host`, and records the generic-host attachment rule: until OD-PF-23 lands no generic-host pool exists, EBS and any network block device are never a pool, and power-loss durability is never claimed on EC2. New **OD-PF-23** (generic-host attachment), recommended default (a): append `host-pcie` = 5 as the generic profile's only pool-eligible attachment, classify EC2 devices from the NVMe model string and fail closed; decide before the first generic-host pool. The code value is not yet in the §3.10 table. The §3.2 step 3 sentence and `pcie` row, the §3.10 `attachment` row, INV-PF-44 and CT-PF-50 carry a profile marker. `dpu-pcie` and `dpu-hba` keep their meaning, no bytes on disk change, and no existing ID is renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (the `host-pcie` code, the model-string classification and the `ephemeral` label) are not implemented yet |
 | 0.8 | 2 November 2026 | Lane nv-stx as doc owner, with SEAM-02 0.11 (the LZ4 representation versions). The §3.10 `compression_code` row's `0x0102` `lz4` cell no longer leaves "the exact frame/block form" to CP-010 qualification: the form is the record's `compression_version` (SEAM-02 §3.11: 1 block, 2 frame without checksums, 3 frame with block and content checksums). A record with any other lz4 version is `PF_FORMAT_UNSUPPORTED` at decode (INV-PF-04), refused by the codec (CP-010 `Lz4Form::from_compression_version`). `nv-stx-format` does not interpret codec versions, so it needs no code change. No byte layout, offset, code or ID changed |
 | 0.9 | 2 November 2026 | Lane nv-stx5 (D36 WP-D0-15), HELD for review by the doc owner, lane nv-stx; all [PROPOSED]. §3.7 and §3.8 disagreed for a `record_alignment` above 4096. §3.8 says every record starts at a multiple of the alignment; §3.7 put the first record at 4096, right after the header block. §3.22 and OD-PF-03 allow 512..65536. §3.19 step 3 scanned from offset 4096, so a recovery of such a segment would have found no record there and truncated acknowledged data. The fixes: §3.7 defines `first_record_offset = max(4096, record_alignment)` and an unused gap `[4096, first_record_offset)` that is never written or read; §3.8, §3.14 and §3.19 step 3 use it. Code: `nv-stx-format::segment::first_record_offset`, which `verify_seal` (its walk's start) and `RecordLocatorV1`'s check against a header use. The CP-014 lane drops its refusal of alignments above 4096 (S4a, #371) and starts at `first_record_offset`. No byte layout or format version changes: for alignments up to 4096 the offset is the old 4096, and no segment with a larger alignment could exist (0.8 admitted none and the lane refused to write one). No code or ID is added or renumbered |
+| 0.10 | 3 November 2026 | D36 WP-D0-15 S4b-1, lane nv-stx5. HELD for review by lane nv-stx: SEAM-04 doc owner, SEAM-09 co-owner of the payload mapping, and WP-D0-13 consumer. All [PROPOSED]. New §3.21a, the write/read subset of §3.16/§3.21.<br>Names §3.16/§3.21 used but no seam defined are mapped onto existing owners' types: `PfError` = SEAM-20 `NvStxError`; `EncodedBuf<'a>` = `&'a [u8]` from a SEAM-09 kernel `HostLease` or another exclusively borrowed in-process buffer (the §3.15 step 2 ownership reading); `AlignedBufMut` = `&mut [u8]`; `Representation` = SEAM-02 `ReprTag`s; `PackageDigest` = SEAM-02 `ArtifactDigest` (SEAM-16 to confirm); `FlushProfileCode` = the §3.5 enum; `StoredRange` and `VerifiedExtent` = a checked range.<br>`ReadRequest` gains `security_domain`, because CP-014's owner check on every open includes the domain (INV-PF-07, INV-PF-09).<br>In the subset: `StoreScope` (WRITE/READ only), `RecordWrite`, `WriteBatch`, `ReadRequest`, `EncodedRecord`, `DurabilityReceipt`, and `EncodedStore { write_records, read_record }`.<br>The rest of §3.21 is deferred by name: the other methods and ops, `PoolLifecycle`, `ProtectionProvider`, the receipt's encoding, the OD-PF-05 worker pool (v1's futures do blocking I/O on the polling thread), the OD-PF-15 window, and the reserved `segment_generation` source. No byte layout, format version, code, INV, CT or OD is added or renumbered |
