@@ -12,6 +12,10 @@ keys = []
 # the host-memory buffer broker (`resources::buffers`, WP-D0-13 S1.2): the only crate allowed to enable
 # `nv-stx-transport/mint` (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40)
 buffers = ["dep:nv-stx-transport", "nv-stx-transport/mint"]
+# `AuthenticatedNamespaceAuthority::for_test` for the walking skeleton's tests (D36 S2b-2 B1). Sealed by SEAM-01
+# `layers.toml` `[mint.dev-only]` to the `[dev-dependencies]` of nv-stx-storage and nv-stx-object-io; no other feature
+# may enable it, and `xtask dist` refuses `test-doubles` in any artifact (INV-WS-15, INV-WS-40)
+test-doubles = []
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }
