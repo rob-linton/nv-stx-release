@@ -13,6 +13,14 @@ nv-stx-testkit = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 
+[dev-dependencies]
+# the provider-cost microbenchmark (examples/provider_cost.rs; D36): the software data-path providers and the key type
+# CP-011's calls take. A test-tier crate may reach any layer (SEAM-01 §3.3); nothing here enters a release graph.
+aws-lc-rs                    = { workspace = true }
+nv-stx-cp-010-compression    = { path = "../../providers/cp-010-compression" }
+nv-stx-cp-011-crypto-at-rest = { path = "../../providers/cp-011-crypto-at-rest" }
+nv-stx-cp-012-ec             = { path = "../../providers/cp-012-ec" }
+
 [lints]
 workspace = true
 

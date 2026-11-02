@@ -122,6 +122,9 @@ pub enum CodecError {
     Malformed,
     /// The encoder failed (frame form only; I/O into a `Vec` does not fail in practice).
     Encode,
+    /// A caller-supplied output buffer is shorter than the call needs ([`max_encoded_len`] for encoding, exactly the
+    /// logical length for decoding); nothing was written that the caller may use.
+    OutputTooSmall { need: usize, have: usize },
 }
 
 impl fmt::Display for CodecError {
@@ -133,6 +136,9 @@ impl fmt::Display for CodecError {
             }
             CodecError::Malformed => write!(f, "malformed LZ4 record payload"),
             CodecError::Encode => write!(f, "LZ4 encoding failed"),
+            CodecError::OutputTooSmall { need, have } => {
+                write!(f, "output buffer of {have} bytes, {need} needed")
+            }
         }
     }
 }
@@ -150,31 +156,93 @@ fn frame_info(checks: FrameChecks, len: usize) -> FrameInfo {
     fi
 }
 
+/// The largest encoding of `len` input bytes in `form`: the output buffer [`SoftwareCodec::encode_into`] needs.
+/// Block: lz4_flex's bound. Frame: the 19-byte maximum header, then per 64 KiB block a 4-byte size, the block stored
+/// uncompressed in the worst case (LZ4 frames keep a block raw when it does not shrink) and a 4-byte block checksum,
+/// then the 4-byte end mark and a 4-byte content checksum. `None` on overflow.
+pub fn max_encoded_len(form: Lz4Form, len: usize) -> Option<usize> {
+    match form {
+        Lz4Form::Block => Some(lz4_flex::block::get_maximum_output_size(len)),
+        Lz4Form::Frame(_) => {
+            let blocks = len.div_ceil(64 << 10).max(1);
+            blocks.checked_mul(8)?.checked_add(len)?.checked_add(19 + 8)
+        }
+    }
+}
+
+/// What [`SoftwareCodec::encode_into`] wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodedLen {
+    /// The first `n` bytes of the output buffer hold the compressed payload, strictly shorter than the input.
+    Compressed(usize),
+    /// Compression would not shrink the input: store the record with `compression = none` (SEAM-04 INV-PF-31). The
+    /// output buffer holds nothing the caller may use.
+    Incompressible,
+}
+
 /// The software LZ4 codec (lz4_flex).
+///
+/// It holds no state and no per-object registration: a caller selects it once per plan and calls it per record or
+/// per batch (SEAM-16 INV-EXT-41). The `_into` calls write into caller-owned buffers (for example from a reusable
+/// pool), so the block form allocates nothing per record; the frame forms allocate inside lz4_flex's frame encoder
+/// and decoder, which the provider-cost benchmark reports rather than hides.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareCodec;
 
 impl SoftwareCodec {
     /// Compresses one record payload in the given form. Returns [`Encoded::Incompressible`] when the output would not
-    /// be strictly shorter than the input; the caller then stores the record uncompressed.
+    /// be strictly shorter than the input; the caller then stores the record uncompressed. Allocates the output; the
+    /// data path uses [`SoftwareCodec::encode_into`].
     pub fn encode(&self, form: Lz4Form, plaintext: &[u8]) -> Result<Encoded, CodecError> {
-        let out = match form {
-            Lz4Form::Block => lz4_flex::block::compress(plaintext),
+        let need = max_encoded_len(form, plaintext.len()).ok_or(CodecError::Encode)?;
+        let mut out = vec![0u8; need];
+        match self.encode_into(form, plaintext, &mut out)? {
+            EncodedLen::Compressed(n) => {
+                out.truncate(n);
+                Ok(Encoded::Compressed(out))
+            }
+            EncodedLen::Incompressible => Ok(Encoded::Incompressible),
+        }
+    }
+
+    /// Compresses one record payload into `out`, which must hold at least [`max_encoded_len`] bytes. No copy of the
+    /// input is made; the block form allocates nothing.
+    pub fn encode_into(
+        &self,
+        form: Lz4Form,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<EncodedLen, CodecError> {
+        let need = max_encoded_len(form, plaintext.len()).ok_or(CodecError::Encode)?;
+        if out.len() < need {
+            return Err(CodecError::OutputTooSmall {
+                need,
+                have: out.len(),
+            });
+        }
+        let n = match form {
+            Lz4Form::Block => {
+                lz4_flex::block::compress_into(plaintext, out).map_err(|_| CodecError::Encode)?
+            }
             Lz4Form::Frame(checks) => {
-                let mut enc =
-                    FrameEncoder::with_frame_info(frame_info(checks, plaintext.len()), Vec::new());
+                let mut enc = FrameEncoder::with_frame_info(
+                    frame_info(checks, plaintext.len()),
+                    std::io::Cursor::new(out),
+                );
                 enc.write_all(plaintext).map_err(|_| CodecError::Encode)?;
-                enc.finish().map_err(|_| CodecError::Encode)?
+                let cursor = enc.finish().map_err(|_| CodecError::Encode)?;
+                usize::try_from(cursor.position()).map_err(|_| CodecError::Encode)?
             }
         };
         // SEAM-04 INV-PF-31: the representation records what was applied; no larger "compressed" payload is stored
-        if out.len() >= plaintext.len() {
-            return Ok(Encoded::Incompressible);
+        if n >= plaintext.len() {
+            return Ok(EncodedLen::Incompressible);
         }
-        Ok(Encoded::Compressed(out))
+        Ok(EncodedLen::Compressed(n))
     }
 
-    /// Decompresses one record payload to exactly `logical_len` bytes, or refuses it.
+    /// Decompresses one record payload to exactly `logical_len` bytes, or refuses it. Allocates the output; the data
+    /// path uses [`SoftwareCodec::decode_into`].
     pub fn decode(
         &self,
         form: Lz4Form,
@@ -184,15 +252,31 @@ impl SoftwareCodec {
         if logical_len > MAX_LOGICAL_LEN {
             return Err(CodecError::LogicalLengthTooLarge(logical_len));
         }
+        let mut out = vec![0u8; logical_len];
+        self.decode_into(form, compressed, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decompresses one record payload into `out`, whose length is the record's `logical_length`: it must decode to
+    /// exactly that many bytes, or it is refused. On a refusal `out` holds nothing the caller may use.
+    pub fn decode_into(
+        &self,
+        form: Lz4Form,
+        compressed: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        let logical_len = out.len();
+        if logical_len > MAX_LOGICAL_LEN {
+            return Err(CodecError::LogicalLengthTooLarge(logical_len));
+        }
         match form {
             Lz4Form::Block => {
-                let mut out = vec![0u8; logical_len];
-                let n = lz4_flex::block::decompress_into(compressed, &mut out)
+                let n = lz4_flex::block::decompress_into(compressed, out)
                     .map_err(|_| CodecError::Malformed)?;
                 if n != logical_len {
                     return Err(CodecError::Malformed);
                 }
-                Ok(out)
+                Ok(())
             }
             Lz4Form::Frame(checks) => {
                 // each frame form is fixed in full (SEAM-02 §3.11, 0.11): a descriptor other than this form's
@@ -202,21 +286,15 @@ impl SoftwareCodec {
                 {
                     return Err(CodecError::Malformed);
                 }
-                // Read at most one byte past the expected length, so an over-long stream is seen without being
-                // decoded in full; reaching EOF also verifies a content checksum when the frame has one
-                let limit = u64::try_from(logical_len)
-                    .ok()
-                    .and_then(|l| l.checked_add(1))
-                    .ok_or(CodecError::Malformed)?;
-                let mut out = Vec::with_capacity(logical_len);
-                FrameDecoder::new(compressed)
-                    .take(limit)
-                    .read_to_end(&mut out)
-                    .map_err(|_| CodecError::Malformed)?;
-                if out.len() != logical_len {
-                    return Err(CodecError::Malformed);
+                // exactly `logical_len` bytes, then end of stream: one more read must return nothing, which is also
+                // where a content checksum is verified when the frame has one
+                let mut dec = FrameDecoder::new(compressed);
+                dec.read_exact(out).map_err(|_| CodecError::Malformed)?;
+                let mut extra = [0u8; 1];
+                match dec.read(&mut extra) {
+                    Ok(0) => Ok(()),
+                    _ => Err(CodecError::Malformed),
                 }
-                Ok(out)
             }
         }
     }
@@ -303,6 +381,18 @@ impl Decoder {
     ) -> Result<Vec<u8>, CodecError> {
         match self {
             Decoder::Software(c) => c.decode(form, compressed, logical_len),
+        }
+    }
+
+    /// [`SoftwareCodec::decode_into`]'s contract on the selected decoder.
+    pub fn decode_into(
+        &self,
+        form: Lz4Form,
+        compressed: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        match self {
+            Decoder::Software(c) => c.decode_into(form, compressed, out),
         }
     }
 }

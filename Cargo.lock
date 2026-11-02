@@ -2111,6 +2111,9 @@ name = "nv-stx-scenarios"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-cp-010-compression",
+ "nv-stx-cp-011-crypto-at-rest",
+ "nv-stx-cp-012-ec",
  "nv-stx-testkit",
  "serde_json",
  "toml",
