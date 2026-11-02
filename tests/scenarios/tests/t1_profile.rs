@@ -1140,3 +1140,54 @@ fn t1p_disks_rank_on_throughput_against_the_stage_a_ceiling_not_on_util() {
             .contains("not ranked")
     );
 }
+
+/// D12 (lane nv-stx2's #418 rehearsal): one arm spelling with t1_analyse (`ARMS = ("nvstx", "minio")`). `nvstx` is
+/// canonical, `nv-stx` stays an alias stored as `nvstx`, and any other arm is a usage error.
+#[test]
+fn t1p_arm_nvstx_is_canonical_and_nv_stx_an_alias() {
+    let dir = scratch("arm");
+    let out = dir.join("out");
+    let o = out.to_str().unwrap();
+    let state_arm = |label: &str| -> String {
+        let s: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join(label).join("state.json")).unwrap(),
+        )
+        .unwrap();
+        s["arm"].as_str().unwrap().to_owned()
+    };
+    for (label, arm) in [("canon", "nvstx"), ("alias", "nv-stx")] {
+        let start = [
+            "start", "--out", o, "--label", label, "--arm", arm, "--role", "storage", "--iface",
+            "lo",
+        ];
+        ok(&kit(&start, None));
+        assert_eq!(state_arm(label), "nvstx", "--arm {arm} is stored as nvstx");
+        ok(&kit(&["stop", "--out", o, "--label", label], None));
+    }
+    // DENY: another arm is a usage error, and nothing is started
+    let bad = [
+        "start", "--out", o, "--label", "bad", "--arm", "s3", "--role", "storage", "--iface", "lo",
+    ];
+    assert_eq!(code(&kit(&bad, None)), 2);
+    assert!(!out.join("bad").join("state.json").exists());
+    // #430's precheck (lane nv-stx2, t1_bed.py L277-L281 at e0e77b85): a line with `--arm` and the word `nvstx`
+    let text = std::fs::read_to_string(kit_dir().join("t1_profile.py")).unwrap();
+    let word = |l: &str| {
+        l.match_indices("nvstx").any(|(i, _)| {
+            let before = l[..i]
+                .chars()
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after = l[i + 5..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            before && after
+        })
+    };
+    assert!(
+        text.lines()
+            .any(|l| l.find("--arm").is_some_and(|p| word(&l[p..]))),
+        "the kit's usage line names --arm ... nvstx"
+    );
+}

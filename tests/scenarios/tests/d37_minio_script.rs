@@ -110,6 +110,8 @@ fn bed(tag: &str) -> Bed {
          case \"${MC_HOST_d37:-}\" in *\"$D37_STUB_PW\"*) echo pw=yes > \"$D37_STUB/mc.env\" ;; *) echo pw=no > \"$D37_STUB/mc.env\" ;; esac\n\
          shift 2\n\
          if [ \"$1 $2\" = 'admin info' ]; then echo '{\"status\":\"success\",\"info\":{\"mode\":\"online\",\"backend\":{\"backendType\":\"Erasure\",\"standardSCParity\":2}}}'; exit 0; fi\n\
+         if [ \"$1\" = mb ]; then echo '{\"status\":\"success\"}'; exit 0; fi\n\
+         if [ \"$1\" = stat ]; then [ -e \"$D37_STUB/statfail\" ] && exit 1; echo '{\"status\":\"success\",\"type\":\"folder\"}'; exit 0; fi\n\
          if [ \"$1 $2\" = 'support perf' ]; then\n\
            if [ -e \"$D37_STUB/gate\" ]; then echo '{\"status\":\"error\",\"error\":{\"cause\":{\"message\":\"Please register the cluster first by running '\\''mc license register d37'\\''\"}}}'; exit 1; fi\n\
            echo '{\"status\":\"ok\"}'; exit 0\n\
@@ -646,4 +648,202 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         !b.root.join("badsum/mc").exists(),
         "a rejected binary is not kept"
     );
+}
+
+fn with(mut a: Vec<String>, extra: &[&str]) -> Vec<String> {
+    a.extend(extra.iter().map(|s| s.to_string()));
+    a
+}
+
+fn pid_of(b: &Bed) -> String {
+    std::fs::read_to_string(b.run.join("minio.pid"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn alive(pid: &str) -> bool {
+    !pid.is_empty()
+        && Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+}
+
+#[test]
+fn d37_bucket_creates_once_and_validates_the_name() {
+    let b = bed("bucket");
+    let o = b.run(&b.start_args(), |_| {});
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    // DENY: names outside the S3 grammar, an IPv4 shape and `..` are usage errors, and no mc runs
+    for bad in ["Bad_Name", "ab", "a..b", "192.168.0.1", "-abc", "abc-"] {
+        let o = b.run(&with(b.common("bucket"), &["--name", bad]), |_| {});
+        assert_eq!(code(&o), 2, "--name {bad}");
+    }
+    assert!(!b.log().contains(" mb "), "no mc call for a bad name");
+    let a = with(b.common("bucket"), &["--name", "d36"]);
+    // DENY: not healthy is NO DATA, before any mc call
+    b.set("cluster", "503");
+    assert_eq!(code(&b.run(&a, |_| {})), 3);
+    assert!(!b.log().contains(" mb "));
+    std::fs::remove_file(b.stub.join("cluster")).unwrap();
+    // PRESERVE: mb then stat; the record names both commands without the password
+    let o = b.run(&a, |_| {});
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let log = b.log();
+    assert!(log.contains(" mb --ignore-existing d37/d36"), "{log}");
+    assert!(log.contains(" stat d37/d36 --json"), "{log}");
+    let r = b.record("bucket", 2);
+    assert_eq!(r["rc"], 0);
+    assert_eq!(r["result"], "bucket d36 exists");
+    assert!(r["mc_command"].as_str().unwrap().contains("stat d37/d36"));
+    // idempotent
+    assert_eq!(code(&b.run(&a, |_| {})), 0);
+    // DENY: a bucket that cannot be found after mb is a product failure (rc 1), never ok
+    b.set("statfail", "1");
+    assert_eq!(code(&b.run(&a, |_| {})), 1);
+    assert_no_password(&b.outbox);
+    assert_no_password(&b.run);
+}
+
+#[test]
+fn d37_empty_wipes_only_our_drive_dirs_and_restarts() {
+    let b = bed("empty");
+    let plant = |b: &Bed| {
+        for d in &b.drives {
+            std::fs::create_dir_all(d.join("minio/.minio.sys/tmp")).unwrap();
+            std::fs::write(d.join("minio/.minio.sys/tmp/lingering"), "x").unwrap();
+            std::fs::write(d.join("keep"), "outside minio/").unwrap();
+        }
+    };
+    let planted = |b: &Bed| {
+        b.drives
+            .iter()
+            .all(|d| d.join("minio/.minio.sys/tmp/lingering").exists())
+    };
+    let e = b.common("empty");
+    plant(&b);
+    // DENY: never started (no server.conf) is NO DATA and nothing is wiped
+    assert_eq!(code(&b.run(&e, |_| {})), 3);
+    assert!(planted(&b));
+    // DENY: a drive with a `..` segment is refused by start
+    let mut bad = b.start_args();
+    let i = bad.iter().position(|s| s == "--drives").unwrap() + 1;
+    bad[i] = format!("{}/x/..", b.drives[0].display());
+    assert_eq!(code(&b.run(&bad, |_| {})), 2);
+    let o = b.run(&b.start_args(), |_| {});
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let first = pid_of(&b);
+    plant(&b);
+
+    // PRESERVE: only <drive>/minio is wiped, the server restarts and is healthy, free space is recorded
+    let o = b.run(&e, |_| {});
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    for d in &b.drives {
+        assert!(d.join("minio").is_dir());
+        assert_eq!(
+            std::fs::read_dir(d.join("minio")).unwrap().count(),
+            0,
+            "{} emptied",
+            d.display()
+        );
+        assert!(d.join("keep").exists(), "a file beside minio/ survives");
+    }
+    let second = pid_of(&b);
+    assert!(
+        alive(&second) && second != first && !alive(&first),
+        "restarted"
+    );
+    let r = b.record("empty", 2);
+    assert_eq!(r["rc"], 0);
+    let free = r["drives_free_bytes"].as_object().unwrap();
+    assert_eq!(free.len(), 4);
+    assert!(free.values().all(|v| v.as_u64().unwrap() > 0));
+    assert_eq!(r["parity_requested"], 2);
+
+    // DENY: another listener than the one start used is a usage error, and nothing is stopped
+    let mut other = e.clone();
+    let i = other.iter().position(|s| s == "--listen").unwrap() + 1;
+    other[i] = "127.0.0.1:19998".into();
+    assert_eq!(code(&b.run(&other, |_| {})), 2);
+    assert!(alive(&second));
+
+    // DENY: a symlinked <drive>/minio is NO DATA; nothing is stopped and the link target is untouched
+    let outside = b.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("precious"), "p").unwrap();
+    std::fs::remove_dir_all(b.drives[1].join("minio")).unwrap();
+    std::os::unix::fs::symlink(&outside, b.drives[1].join("minio")).unwrap();
+    plant(&b);
+    assert_eq!(code(&b.run(&e, |_| {})), 3);
+    assert!(outside.join("precious").exists() && alive(&second));
+    assert!(
+        b.drives[0].join("minio/.minio.sys/tmp/lingering").exists(),
+        "no drive wiped"
+    );
+    std::fs::remove_file(b.drives[1].join("minio")).unwrap();
+    std::fs::create_dir(b.drives[1].join("minio")).unwrap();
+
+    // DENY: a server.conf that is not private is NO DATA and nothing is wiped
+    let conf = b.run.join("server.conf");
+    assert!(
+        Command::new("chmod")
+            .args(["644"])
+            .arg(&conf)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(code(&b.run(&e, |_| {})), 3);
+    assert!(b.drives[0].join("minio/.minio.sys/tmp/lingering").exists() && alive(&second));
+    assert!(
+        Command::new("chmod")
+            .args(["600"])
+            .arg(&conf)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // DENY: a free-space floor no drive can meet is NO DATA after the wipe, and the server stays stopped
+    assert_eq!(
+        code(&b.run(&with(e.clone(), &["--min-free-gb", "999999999"]), |_| {})),
+        3
+    );
+    assert!(!alive(&second) && pid_of(&b).is_empty());
+    // PRESERVE: the next empty (no floor) starts it again
+    assert_eq!(code(&b.run(&e, |_| {})), 0);
+    let third = pid_of(&b);
+    assert!(alive(&third));
+
+    // DENY: a pid file naming a live process that is not our server: NO DATA, nothing killed or wiped
+    assert_eq!(code(&b.run(&b.common("stop"), |_| {})), 0);
+    let mut foreign = Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(b.run.join("minio.pid"), foreign.id().to_string()).unwrap();
+    plant(&b);
+    assert_eq!(code(&b.run(&e, |_| {})), 3);
+    assert!(
+        alive(&foreign.id().to_string()),
+        "the foreign process is never signalled"
+    );
+    assert!(planted(&b));
+    foreign.kill().unwrap();
+    let _ = foreign.wait();
+    std::fs::remove_file(b.run.join("minio.pid")).unwrap();
+    assert_no_password(&b.outbox);
+}
+
+/// #430's precheck (lane nv-stx2, `tests/benchmarks/d36-raw-s3/t1/bed/t1_bed.py` L269-L281 at e0e77b85) finds D1 and
+/// D11 by a case label `^\s*bucket\)` / `^\s*empty\)` (multi-line) in this script; the same test on the real file.
+#[test]
+fn d37_the_t1_bed_precheck_finds_bucket_and_empty() {
+    let text = std::fs::read_to_string(script()).unwrap();
+    for name in ["bucket", "empty"] {
+        let label = format!("{name})");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with(&label)),
+            "no `{label}` case label"
+        );
+    }
 }
