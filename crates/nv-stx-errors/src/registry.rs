@@ -220,12 +220,55 @@ mod tests {
         }
     }
 
-    /// MD, PF, DEP, EXT, S3, ID and MGT: the generated constants, kinds, default retry classes and default effects
-    /// equal the values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt}/codes.v1.json (from the
-    /// SEAM-20 §3.6 tables; for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1
-    /// table; for MGT from the SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration), and every registered code of
-    /// the domain is in the fixture (CT-ERR-02). The name predates DEP, EXT, S3, ID and MGT and is kept because
-    /// committed verification manifests cite it.
+    /// SEAM-20 0.15, the NET fragment. PRESERVE: every code in the hand-written fixture
+    /// schemas/errors/fixtures/net/codes.v1.json (copied from the SEAM-12 0.4 §6 Kind and Retry columns, not from the
+    /// fragment) resolves to an Active entry in domain 0x0C with the fixture's kind and default retry class, and the
+    /// fixture names every registered NET code. DENY: the row SEAM-12 retired before first use (ordinal 7) and an
+    /// invented name resolve to nothing, so a negative assertion can never name an unregistered NET code.
+    #[test]
+    fn ct_err_02_net_codes_resolve() {
+        let fixture = include_str!("../../../schemas/errors/fixtures/net/codes.v1.json");
+        let mut seen = 0;
+        for line in fixture.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(": ") else {
+                continue;
+            };
+            let name = k.trim_matches('"');
+            if !name.starts_with("NET_") {
+                continue;
+            }
+            let f: Vec<&str> = v.trim_matches('"').split(' ').collect();
+            let [_, kind, retry, _] = f[..] else {
+                panic!("{name}: want \"<hex> <kind> <retry> <effect>\"");
+            };
+            let e = lookup_name(name).unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(e.status(), CodeStatus::Active, "{name}");
+            assert_eq!(e.code().domain(), 0x0C, "{name}");
+            assert_eq!(e.kind().public_code(), kind, "{name} kind");
+            assert_eq!(e.retry().name(), retry, "{name} retry");
+            seen += 1;
+        }
+        assert_eq!(seen, 25, "the 25 live SEAM-12 §6 rows");
+        assert_eq!(
+            entries().filter(|e| e.code().domain() == 0x0C).count(),
+            seen,
+            "no registered NET code missing from the fixture"
+        );
+        assert_eq!(crate::net::RESERVED, &[7]);
+        let c = ErrorCode::from_wire(0x0C00_0007).expect("valid layout");
+        assert!(lookup(c).is_none(), "NET ordinal 7 must stay unused");
+        for name in ["NET_PREAUTH_EXHAUSTED", "NET_NOT_A_CODE"] {
+            assert!(lookup_name(name).is_none(), "{name} must not resolve");
+        }
+    }
+
+    /// MD, PF, DEP, EXT, S3, ID, MGT and NET: the generated constants, kinds, default retry classes and default
+    /// effects equal the values hand-copied into schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net}/codes.v1.json
+    /// (from the SEAM-20 §3.6 tables; for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the
+    /// SEAM-13 §6.1 table; for MGT from the SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration; for NET from the
+    /// SEAM-12 §6 table), and every registered code of the domain is in the fixture (CT-ERR-02). The name predates
+    /// DEP, EXT, S3, ID, MGT and NET and is kept because committed verification manifests cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
         for (fixture, prefix, domain, count) in [
@@ -270,6 +313,12 @@ mod tests {
                 "MGT_",
                 0x11,
                 17,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/net/codes.v1.json"),
+                "NET_",
+                0x0C,
+                25,
             ),
         ] {
             let mut seen = 0;

@@ -1,0 +1,350 @@
+x-nv-stx-seam = "SEAM-12"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-12 network codes, domain 0x0C (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); registered by SEAM-20 0.15;
+# `since` is the SEAM-12 version whose §6 table classifies them, 0.4).
+# Meanings, kinds and retry classes: the SEAM-12 §6 table, which gives a SEAM-20 §3.3 kind and a §3.10 RetryClass name
+# for every live row; SEAM-20 §3.6 accepts it as written. NET_MISDIRECTED keeps the classification SEAM-20 §3.6 seeded
+# (misdirected, client_restart), which the §6 row now states, so that seed row is superseded.
+# Ordinals follow the §6 table order (INV-ERR-03). Ordinal 7 is the row SEAM-12 retired before first use,
+# NET_PREAUTH_EXHAUSTED: pre-authentication budget exhaustion raises SEAM-21 ADM_PREAUTH_BUDGET, so the name is never
+# registered and the ordinal is never reused. `retry_allowed` is the §6 class alone. Effect `none` for every code:
+# each refusal happens before a socket is bound, a handshake completes, a request is dispatched, a connection is
+# dialled or a desired state changes. Messages never name an address, interface, port holder, host, endpoint, alias
+# or tenant (SEAM-20 INV-ERR-05, §3.9). No per-code s3 or http override: the S3 surface of the listener codes is a
+# TLS alert, a closed connection or SEAM-07's 421, never an error document, and management statuses follow the
+# §3.21 per-kind table. Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator
+# `errors-registry`) validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/net.rs; never edit
+# the generated file by hand.
+
+domain = 0x0C
+prefix = "NET"
+
+[[code]]
+name           = "NET_BIND_PLANE_UNCONFIGURED"
+ordinal        = 1
+kind           = "dependency_unavailable"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "net.bind_plane_unconfigured"
+message        = "The network plane this listener needs is not configured on this node."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (no binding for the listener's plane; listener absent, feature reported unavailable, no restart loop; ADMIN §1.1 L42) [PROPOSED]"
+
+[[code]]
+name           = "NET_BIND_WILDCARD_FORBIDDEN"
+ordinal        = 2
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.bind_wildcard_forbidden"
+message        = "A wildcard or unspecified listen address is not allowed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (wildcard or unspecified address configured; configuration rejected; INV-NET-01) [PROPOSED]"
+
+[[code]]
+name           = "NET_BIND_ADDRESS_ABSENT"
+ordinal        = 3
+kind           = "dependency_unavailable"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "net.bind_address_absent"
+message        = "The configured listen address is not assigned to its interface."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (address not assigned to the interface; retried after a network change; ADMIN §1.2 L50) [PROPOSED]"
+
+[[code]]
+name           = "NET_BIND_PORT_IN_USE"
+ordinal        = 4
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "net.bind_port_in_use"
+message        = "The listen address and port are held by another process."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (address/port held by another process; the holder is named only to operator audiences) [PROPOSED]"
+
+[[code]]
+name           = "NET_BIND_PLANE_FORBIDDEN"
+ordinal        = 5
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.bind_plane_forbidden"
+message        = "This network plane is not allowed on the configured interface class."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (plane not allowed on the interface class; configuration rejected; INV-NET-23) [PROPOSED]"
+
+[[code]]
+name           = "NET_BIND_INTERFACE_UNOWNED"
+ordinal        = 6
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.bind_interface_unowned"
+message        = "The configured interface is not delegated to nv-stx."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (SF/VF not delegated in the SEAM-26 registry; the same kind and retry as SEAM-26 NVP_NOT_DELEGATED) [PROPOSED]"
+
+[[reserved]]
+ordinal = 7
+note    = "NET_PREAUTH_EXHAUSTED, retired before first use: pre-authentication budget exhaustion at PreAuthGate raises SEAM-21 ADM_PREAUTH_BUDGET (SEAM-12 §3.7, §6; SEAM-20 §3.6)"
+
+[[code]]
+name           = "NET_TLS_HANDSHAKE_TIMEOUT"
+ordinal        = 8
+kind           = "deadline_exceeded"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "net.tls_handshake_timeout"
+message        = "The connection did not complete its handshake in time."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (first byte or handshake deadline; close; the client may reconnect, the server never replays) [PROPOSED]"
+
+[[code]]
+name           = "NET_TLS_SNI_UNKNOWN"
+ordinal        = 9
+kind           = "misdirected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.tls_sni_unknown"
+message        = "The requested server name is missing or not served here."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (missing or unknown SNI; unrecognized_name alert, never a default certificate or namespace; INV-NET-25) [PROPOSED]"
+
+[[code]]
+name           = "NET_TLS_ALPN_UNSUPPORTED"
+ordinal        = 10
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.tls_alpn_unsupported"
+message        = "None of the offered application protocols is supported."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (no supported ALPN; no_application_protocol alert) [PROPOSED]"
+
+[[code]]
+name           = "NET_TLS_PROFILE_UNSUPPORTED"
+ordinal        = 11
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.tls_profile_unsupported"
+message        = "The offered TLS group or cipher suite is not admitted."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (KMS group/cipher not admitted; handshake failure, never a downgrade; MVP §10 L730) [PROPOSED]"
+
+[[code]]
+name           = "NET_TLS_CLOCK_UNTRUSTED"
+ordinal        = 12
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "net.tls_clock_untrusted"
+message        = "Trusted time is not available, so certificates cannot be validated."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (clock outside trusted bounds; readiness ClockUntrusted until trusted time returns; the class of SEAM-13 ID_TIME_UNTRUSTED; INV-NET-32) [PROPOSED]"
+
+[[code]]
+name           = "NET_PROXY_UNTRUSTED_SOURCE"
+ordinal        = 13
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.proxy_untrusted_source"
+message        = "The PROXY protocol header is missing or comes from a source that is not approved."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (PROXY header from a non-approved source, or none where required; close, audited; INV-NET-09) [PROPOSED]"
+
+[[code]]
+name           = "NET_PROXY_MALFORMED"
+ordinal        = 14
+kind           = "protocol_violation"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.proxy_malformed"
+message        = "The PROXY protocol header is malformed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (invalid PROXY v2 header; close) [PROPOSED]"
+
+[[code]]
+name           = "NET_ENDPOINT_NOT_ACTIVE"
+ordinal        = 15
+kind           = "misdirected"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "net.endpoint_not_active"
+message        = "The requested endpoint is not active on this member."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (endpoint Pending/Retired on this member; SEAM-07 421; never retried by the server) [PROPOSED]"
+
+[[code]]
+name           = "NET_MISDIRECTED"
+ordinal        = 16
+kind           = "misdirected"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "net.misdirected"
+message        = "The request was sent on a connection bound to a different endpoint."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (HTTP authority or SNI resolves to another endpoint than the connection's; S3 421 by SEAM-07 §3.5); SEAM-20 §3.6 seed classification [PROPOSED]"
+
+[[code]]
+name           = "NET_ENDPOINT_CERT_COVERAGE"
+ordinal        = 17
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "net.endpoint_cert_coverage"
+message        = "The endpoint cannot be published until its certificate covers every alias."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (publication blocked by SAN coverage; retried after a covering certificate is installed; INV-NET-15) [PROPOSED]"
+
+[[code]]
+name           = "NET_ENDPOINT_ALIAS_CONFLICT"
+ordinal        = 18
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.endpoint_alias_conflict"
+message        = "The alias is already bound or quarantined."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (alias bound or quarantined elsewhere; management 409) [PROPOSED]"
+
+[[code]]
+name           = "NET_INGRESS_RESERVE_VIOLATION"
+ordinal        = 19
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.ingress_reserve_violation"
+message        = "The change would break the ingress group's reserve policy."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (drain/scale-in would break pool/group policy; management 409, member not drained) [PROPOSED]"
+
+[[code]]
+name           = "NET_INGRESS_REACHABILITY_FAILED"
+ordinal        = 20
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "net.ingress_reachability_failed"
+message        = "The member failed its control or RDMA reachability check."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (join validation of control/RDMA reachability failed; member stays Validating/Failed; INV-NET-14) [PROPOSED]"
+
+[[code]]
+name           = "NET_FRONTEND_RENDER_INVALID"
+ordinal        = 21
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.frontend_render_invalid"
+message        = "The frontend configuration failed its lint check."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (lint failure; delivery blocked; INV-NET-07) [PROPOSED]"
+
+[[code]]
+name           = "NET_FRONTEND_DRIFT"
+ordinal        = 22
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "net.frontend_drift"
+message        = "The frontend is probing with an out-of-date ingress revision."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (frontend probes with an old IngressRevision; health event; INV-NET-13) [PROPOSED]"
+
+[[code]]
+name           = "NET_EGRESS_DENIED"
+ordinal        = 23
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.egress_denied"
+message        = "No egress grant allows this outbound connection."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (no matching grant; connection refused locally, audited; INV-NET-28) [PROPOSED]"
+
+[[code]]
+name           = "NET_EGRESS_REDIRECT_DENIED"
+ordinal        = 24
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "net.egress_redirect_denied"
+message        = "The redirect target is outside the egress grant."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (redirect outside the grant; request fails, audited; INV-NET-28) [PROPOSED]"
+
+[[code]]
+name           = "NET_FABRIC_MTU_MISMATCH"
+ordinal        = 25
+kind           = "dependency_unavailable"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "net.fabric_mtu_mismatch"
+message        = "The fabric path MTU is below the declared requirement."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (observed MTU below declared requirement; plane not admitted; NET never sets the MTU, INV-NET-02) [PROPOSED]"
+
+[[code]]
+name           = "NET_TELEMETRY_UDP_UNAVAILABLE"
+ordinal        = 26
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "net.telemetry_udp_unavailable"
+message        = "Fast telemetry datagrams are unavailable; the 1 Hz channel continues."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-12 §6 (WebTransport datagrams unavailable; degraded, 1 Hz continues; MVP §16 L1189) [PROPOSED]"
