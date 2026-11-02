@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.30
+# x-nv-stx-seam-version: 0.32
 #
 # Grandfathered cloud resource identifiers (SEAM-01 §3.21, INV-WS-58, CT-WS-57). Each entry names one committed evidence
 # file that named an identifier from `nv-stx-testkit::secrets::IDENTIFIER_PATTERNS` (today the EC2 instance ID) before

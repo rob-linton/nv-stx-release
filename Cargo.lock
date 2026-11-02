@@ -2227,6 +2227,7 @@ name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
  "nv-stx-build",
+ "nv-stx-errors",
  "regex",
  "rustix",
  "serde",
