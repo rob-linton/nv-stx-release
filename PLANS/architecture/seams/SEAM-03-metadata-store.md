@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-03 / metadata-store / MD |
-| Version | 0.10 (draft for M0 freeze) |
+| Version | 0.11 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-metadata-store/SKILL.md` |
@@ -198,11 +198,12 @@ pub struct MetadataScope {
     capability: CapabilityRef,         // SEAM-02 / SEAM-14
     budget: QueryBudget,               // §3.23 limits
     deadline: Deadline,
-    trace: TraceContext,               // SEAM-18
+    trace: TraceContextBytes,          // SEAM-18 §3.13 v1, 32 opaque bytes (0.11, §3.7a)
 }
 
 impl MetadataScope {
-    pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError>; // SEAM-02 §3.13
+    pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose, trace: TraceContextBytes)
+        -> Result<Self, MdError>;      // SEAM-02 §3.13; `trace` from the kernel (0.11, §3.7a)
     pub fn infra(token: &InfraAuthorityToken, purpose: ScopePurpose) -> Result<Self, MdError>;
     pub fn namespace_id(&self) -> Option<NamespaceId>;
     pub fn tenant_id(&self) -> Option<TenantId>;
@@ -1017,6 +1018,7 @@ pub struct BucketVersionCount {
 | `ObjectSelector` | `{ bucket: BucketId, key: ObjectKey, version: PublicVersionSelector }`, all SEAM-02 types (`Current`, `Null`, `Id(VersionToken)`). The exact-version and `null` rules are §3.6.2's |
 | `HeadCondition` | MD's **head-state** check: `Absent`, `CurrentGeneration(InternalGenerationId)` or `Revision(u64)` (the head's `record_revision`). The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard G3 is SEAM-05's: the kernel maps a SEAM-05 `Conditional` onto a `HeadCondition` (it resolves an ETag to a generation itself), and MD compares stored head state only |
 | `QueryBudget` | `{ max_examined: u32, max_millis: u32 }`, defaults from §3.23 for the scope's purpose |
+| `TraceContextBytes` (0.11) | The SEAM-18 §3.13 `TraceContext` v1, exactly 32 bytes, held as an opaque `[u8; 32]`. This is the same carriage as SEAM-08's envelope field `trace` (SEAM-08 §3.4), and `nv-stx-metadata` takes no `nv-stx-telemetry` edge (INV-MD-59, as `nv-stx-rpc` does, SEAM-18 §3.2).<br>MD carries the bytes verbatim. It never decodes, validates or interprets them, and they are never an input to the scope's tenant or namespace, to keys, guards or authorization: §3.13's `scope_kind` and `trace_id` decide nothing here (INV-MD-02).<br>They are decoded only where spans are emitted, CP-019 with `nv_stx_telemetry::TraceContext`. There a value that does not decode affects tracing only, never the metadata operation.<br>The kernel always supplies a value: the SEAM-08 envelope's `trace`, or its own root span's. No all-zero "absent" sentinel exists. A `TraceContext` version other than 1 is a SEAM-08 feature-bit change first (SEAM-18 §3.13) |
 
 **Changed for v1:** `Record::encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError>` is fallible. A §3.6.11 body refuses on encode what a reader would refuse on decode.
 
@@ -1026,7 +1028,7 @@ pub struct BucketVersionCount {
 - `GuardedTxn { start_ts, get, get_for_update, put, put_if_revision, delete, guard, commit, rollback }`.
 - `TxnOptions { mode, max_mutations, max_write_bytes, deadline }` (SEAM-20 `Deadline`).
 - `Guard { NamespaceEpoch, PolicyGuards, HeadCondition, BindingGeneration, ProviderProfile, QuotaReservation, RecordLive }`.
-- `MetadataScope`, with `from_verified(&RequestContext, ScopePurpose::ObjectIo)`. It takes:
+- `MetadataScope`, with `from_verified(&RequestContext, ScopePurpose::ObjectIo, TraceContextBytes)`. It takes:
   - `domain` = `Namespace`;
   - `tenant` and `namespace` from `ctx.scope()`;
   - `principal` from `ctx.principal()`;
@@ -1034,7 +1036,9 @@ pub struct BucketVersionCount {
   - `policy_generation` from `ctx.policy_generation()`;
   - `namespace_epoch` from `ctx.fencing().namespace_epoch`;
   - `deadline` from `ctx.deadline()`;
-  - `budget` from the §3.23 defaults.
+  - `budget` from the §3.23 defaults;
+  - `trace` from the kernel's argument, verbatim (0.11). `RequestContext` carries no trace, so this is the one field
+    that does not come from `ctx`. It is never authority.
 
   Nothing comes from a request field. Any other purpose is `MD_SCOPE_VIOLATION`.
 - The six §3.6.11 records implement `Record` with typed keys.
@@ -1042,7 +1046,6 @@ pub struct BucketVersionCount {
 **Deferred** (named, so no caller expects them):
 - `Guard::WriterLock`, until SEAM-06 `LockOwnerRef`.
 - `TxnOptions.idempotency`, until SEAM-20 `IdempotencyRef`.
-- `MetadataScope.trace`, until SEAM-18 `TraceContext`.
 - `MetadataScope.capability`, until SEAM-02/SEAM-14 name the binding.
 - `MetadataScope.restore_id` and `MetadataScope::infra`.
 - Every `ScopePurpose` other than `ObjectIo`.
@@ -2116,7 +2119,7 @@ fsp01 notes [PROPOSED unless marked]:
 | SEAM-15 KEY | Key references in records; metadata-value keys | `key_ref` and SupersedingEnvelope `key_ref` as `KeyRef v1`; `encryption_hierarchy_ref` = `KeyHierarchyId` (`0x0064`); `dedup_secret_ref` = `KeyId` of the `fingerprint` lineage; envelope semantics; metadata key hierarchy |
 | SEAM-16 EXT | ScopedCatalog consumers | Bindings (`BindingGeneration`), receipts, jobs, binding state, MutationProposal, PluginPackage records, FP-01..FP-04 provider traits (OD-MD-19); `CatalogCursor` = `token_kind` 7; the version-level `ReleaseState` (§3.16.3 there) in the ProcessingState release row (§3.6.7) and in `object.release-changed`; DestinationGrant family `0x44`; `binding.changed` emitted by EXT; no callbacks in transactions |
 | SEAM-17 MGT | Routes over MD | `S/metadata/*`, `N/reclamation-status`, `/v1/search` route (body schema `search.v1` owned here, OD-MD-19), `N/objects/resolve`, idempotency semantics, CP-023 dispatch from the host router; management cursors are `token_kind` 5 SEAM-17 payloads |
-| SEAM-18 TEL | Metrics and audit | `nvstx_md_*` metrics as `owner_seam = SEAM-03` rows of `schemas/telemetry/metrics.v1.yaml` (§3.11 there; no per-seam file), `audit.required` outbox events, causal trace IDs; audit families namespace `0x90`-`0x93`, infrastructure `0x12`-`0x15`, administrative `0x20`-`0x22` as requested in SEAM-18 §13 (OD-TEL-04); mandatory consumer `audit-sealer` (CP-006 export reads R1 batches, not the outbox); TelemetryAssignment `0x11` keyed by the 16-byte `ShardId` and holding the `ProducerId` mapping (OD-TEL-20); outbox event-class names are registered here; the LB adapter's `AppendMeterCheckpoint` carries `producer_id` as the `nv-stx-types` `ProducerId` and `producer_kind` as the `u8` SEAM-18 §3.18 `ProducerKind` code (must be 1, `LbRelay`), with no `nv-stx-metadata` → `nv-stx-telemetry` edge (§3.2) |
+| SEAM-18 TEL | Metrics and audit | `nvstx_md_*` metrics as `owner_seam = SEAM-03` rows of `schemas/telemetry/metrics.v1.yaml` (§3.11 there; no per-seam file), `audit.required` outbox events, causal trace IDs; audit families namespace `0x90`-`0x93`, infrastructure `0x12`-`0x15`, administrative `0x20`-`0x22` as requested in SEAM-18 §13 (OD-TEL-04); mandatory consumer `audit-sealer` (CP-006 export reads R1 batches, not the outbox); TelemetryAssignment `0x11` keyed by the 16-byte `ShardId` and holding the `ProducerId` mapping (OD-TEL-20); outbox event-class names are registered here; the LB adapter's `AppendMeterCheckpoint` carries `producer_id` as the `nv-stx-types` `ProducerId` and `producer_kind` as the `u8` SEAM-18 §3.18 `ProducerKind` code (must be 1, `LbRelay`), with no `nv-stx-metadata` → `nv-stx-telemetry` edge (§3.2); `MetadataScope.trace` carries SEAM-18 §3.13 `TraceContext` v1 as 32 opaque bytes (`TraceContextBytes`, §3.7a, 0.11), decoded only by CP-019 where it emits spans, again with no crate edge |
 | SEAM-19 DEP | TiKV/PD processes; the CP-019 broker socket path | Data directories, presets, startup order (time preflight), upgrades; `/run/nv-stx/mdbroker/broker.sock` with group `nvstx-mdadmin` for nv-stx-agent and `nvstx-cp023` (§3.9 there; SEAM-12 0x0026) |
 | SEAM-20 ERR | Error codes | `MD_*` codes, kinds and retry classes in `schemas/errors/md.v1.toml` (§3.4, §3.6 there) with renderings derived by §3.20/§3.21; `MD_VALUE_MALFORMED` (`integrity_failure`, `no`) to be registered; relative deadlines and TTLs only (INV-ERR-19) |
 | SEAM-21 ADM | Quota record bytes here | Reservations, grants, usage shards, backpressure; BudgetGrant kinds `0x00`-`0x04` with zero-when-absent `tenant_id`/`namespace_id`/`user_id` per kind (§3.4.2, OD-ADM-10); bucket limits as BucketConfigDocument `config_kind` `0x0100`; LB adapter `LookupLimits` (SEAM-08 C2 method 6; local `QuotaScopeRef`, `u16` dimension codes and record-body-encoded `LimitTerms`, which nv-stx-lb converts to SEAM-21 types; no `nv-stx-metadata` → `nv-stx-admission` edge) and the `limits.changed` invalidation (§3.11 there) |
@@ -2322,3 +2325,4 @@ When this seam changes, the following change together in one commit or pull requ
 - 0.8 | 2 November 2026 | SEAM-14 OD-AUZ-28 (b) follow-up (lane nv-stx5, asked by lane nv-stx, SEAM-14 0.6 #302; [PROPOSED]). §3.6 FolderSecurity's `policy_generation` is renamed `guard_generation`, SEAM-14 §3.14's name (document only: no code or schema names the field). §3.8 adds "Guarding absence: write-set rules": (b1) guard records exist by construction, mirrors are created at the current administrative generation by a §3.13 two-step and written monotonically; (b2) a folder create or delete bumps the nearest explicit ancestor's `guard_generation`, else `BucketPolicy` on all S stripes. §3.16: `Absent` is valid only for `Folder`, any other kind is malformed and refused by the answer check (`PolicyStateAnswer::check_against`, code in the same change). New OD-MD-27 (folder discovery bound of `ReadPolicyState`). No family tag, key byte, error code or INV is added or renumbered |
 - 0.9 | 2 November 2026 | D36 WP-D0-14 S1b (lane nv-stx5; HELD; [PROPOSED]). New §3.6.11: the first registered body schemas, the six records one simple publication writes (ObjectHead `0x0301`, ObjectVersion `0x0302`, ObjectVersionOrder `0x0303`, PublicationMarker `0x0304`, PolicyStripe `0x0305`, the version release row `0x0306`) in `schemas/records/md/publication.v1.proto`, with decode rules R1-R8 (canonical form, no read-as-default, bounds, presence couplings); `key-layout.v1.toml` lists them, generated from the §3.6.11 table. §3.5: the registry check is named as it is built (`md_registry.py` and `ct_md_registry.rs`; xtask has none), and one exception to the neighbour rule: an owner body not yet published in any notation is carried verbatim (first case: the SEAM-06 `version-protection.v1` bytes in ObjectVersion field 64, approved as an interim by the SEAM-06 owner, lane nv-stx, 2 November 2026). Lane nv-stx's SEAM-02 rulings of 2 November 2026: `MetadataScope.principal` is SEAM-02 §3.6 `PrincipalContext`, and the persisted `owner_principal` fields (§3.6.1 twice, §3.6.2) are `PrincipalId`; `capability` is unchanged until SEAM-02 names its binding. The header's `golden/` fixture path becomes SEAM-01 §3.18 `fixtures/<name>/v1/`. CT-MD-04 gains its body half for the six bodies. No family tag, key byte, error code, INV, CT or OD is added or renumbered |
 - 0.10 | 2 November 2026 | D36 WP-D0-14 S1c (lane nv-stx5; HELD; [PROPOSED]; asked by lane nv-stx, whose WP-D0-13 S2 commit stage plugs into these traits). New §3.7a defines the publication-path subset of §3.3/§3.7/§3.8. `MdError` is SEAM-20 `NvStxError` with `MD_*` codes (`MD_CONFLICT`; `MD_AMBIGUOUS_COMMIT` with `ReconcileRef::Commit`). `RecordKey` encodes under the scope's header. §3.8's `ObjectKeyBytes` is SEAM-02 `ObjectKey`, renamed there. `ObjectSelector` uses SEAM-02 `PublicVersionSelector`. `HeadCondition` is a head-state check only, with S3 `If-Match` staying SEAM-07/SEAM-05 G3. `QueryBudget` is the §3.23 limits. `Record::encode_body` becomes fallible. `MetadataScope::from_verified` is defined for `ObjectIo` from the kernel-minted `RequestContext` (SEAM-02 0.16, #360). The deferred items are named: WriterLock guard (SEAM-06 `LockOwnerRef`), `TxnOptions.idempotency` (SEAM-20 `IdempotencyRef`), `MetadataScope.trace` (SEAM-18 `TraceContext`), `capability`, `restore_id`/`infra`, other purposes, `UploadState`, `scan`/`emit`, and the query/snapshot/outbox/metering/health methods. No family tag, key byte, error code, INV, CT or OD is added or renumbered |
+- 0.11 | 2 November 2026 | D36 WP-D0-14 S1d (lane nv-stx5; HELD; [PROPOSED]; XO decision (b), 2 November 2026; owner review lane nv-stx, TEL review lane nv-stx3). `MetadataScope.trace` leaves §3.7a's deferred list. It is `TraceContextBytes`, the SEAM-18 §3.13 `TraceContext` v1 as 32 opaque bytes. This is the carriage `nv-stx-rpc` uses for SEAM-08's envelope `trace`, so `nv-stx-metadata` stays telemetry-free (INV-MD-59 and `layers.toml` unchanged). MD carries the bytes verbatim and never decodes them, and they never feed the scope's tenant or namespace, keys, guards or authorization. Only CP-019 decodes them, where it emits spans, and a bad value there affects tracing only. `from_verified` takes the trace as a third argument, because the SEAM-02 `RequestContext` carries none; the kernel supplies the envelope's trace or its own root span's. §3.3 sketch, §3.7a and §11 SEAM-18 row updated. No family tag, key byte, error code, INV, CT or OD is added or renumbered |

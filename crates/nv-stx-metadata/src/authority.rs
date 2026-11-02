@@ -220,9 +220,27 @@ pub const OBJECT_IO_BUDGET: QueryBudget = QueryBudget {
     max_millis: 200,
 };
 
+/// §3.7a (0.11) `TraceContextBytes`: SEAM-18 §3.13 `TraceContext` v1, exactly 32 bytes, held opaque. This is the
+/// carriage of SEAM-08's envelope field `trace`. MD never decodes, validates or interprets these bytes, and they never
+/// reach a key, guard, scope header or authorization decision. Only CP-019 decodes them, with
+/// `nv_stx_telemetry::TraceContext`, where it emits spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceContextBytes([u8; 32]);
+
+impl TraceContextBytes {
+    /// Wraps the 32 v1 bytes as received (the SEAM-08 envelope's `trace`, or the kernel's own root span).
+    pub const fn from_v1_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    /// The bytes, verbatim.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// §3.3 `MetadataScope`, the §3.7a subset: a namespace-domain `ObjectIo` scope. The fields are private: a scope is
 /// built only from a kernel-minted `RequestContext` ([`MetadataScope::from_verified`]), never from a request field
-/// (INV-MD-02). `trace`, `capability` and `restore_id` are deferred (§3.7a).
+/// (INV-MD-02). `capability` and `restore_id` are deferred (§3.7a).
 #[derive(Clone, Debug)]
 pub struct MetadataScope {
     domain: DomainClass,
@@ -235,9 +253,10 @@ pub struct MetadataScope {
     namespace_epoch: NamespaceEpoch,
     budget: QueryBudget,
     deadline: Deadline,
+    trace: TraceContextBytes,
 }
 
-/// What a scope is built from, all taken from one `RequestContext`.
+/// What a scope is built from: everything but `trace` from one `RequestContext`.
 struct ScopeParts {
     tenant: TenantId,
     namespace: NamespaceId,
@@ -245,15 +264,22 @@ struct ScopeParts {
     policy_generation: PolicyGeneration,
     namespace_epoch: NamespaceEpoch,
     deadline: Deadline,
+    trace: TraceContextBytes,
 }
 
 impl MetadataScope {
-    /// The scope of a kernel-minted request context (SEAM-02 §3.13). Every field comes from `ctx`: its namespace scope,
-    /// principal, policy generation, namespace epoch (its fencing) and deadline.
+    /// The scope of a kernel-minted request context (SEAM-02 §3.13). These fields come from `ctx`: its namespace
+    /// scope, principal, policy generation, namespace epoch (its fencing) and deadline. `trace` is the kernel's (the
+    /// SEAM-08 envelope's, or its own root span's), carried verbatim, because `RequestContext` has none. It is never
+    /// authority.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (the other purposes are deferred, §3.7a).
-    pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
+    pub fn from_verified(
+        ctx: &RequestContext,
+        purpose: ScopePurpose,
+        trace: TraceContextBytes,
+    ) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
         let s = ctx.scope();
         Self::from_parts(
@@ -264,6 +290,7 @@ impl MetadataScope {
                 policy_generation: ctx.policy_generation(),
                 namespace_epoch: ctx.fencing().namespace_epoch,
                 deadline: ctx.deadline(),
+                trace,
             },
             purpose,
         )
@@ -284,6 +311,7 @@ impl MetadataScope {
             namespace_epoch: p.namespace_epoch,
             budget: OBJECT_IO_BUDGET,
             deadline: p.deadline,
+            trace: p.trace,
         })
     }
 
@@ -316,6 +344,10 @@ impl MetadataScope {
     }
     pub fn deadline(&self) -> Deadline {
         self.deadline
+    }
+    /// The trace bytes, verbatim, for the edge that emits spans (§3.7a TraceContextBytes).
+    pub fn trace(&self) -> TraceContextBytes {
+        self.trace
     }
 
     /// A key builder under this scope's `(tenant, namespace)` header (INV-MD-02, -04, -06).
