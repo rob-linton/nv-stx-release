@@ -590,7 +590,9 @@ Rules:
     - **The initiator** sends HELLO_FINISH only after it has verified the HELLO_ACK (the acceptor's proof included)
       and is `Ready` once it has sent it. It may send REQUESTs right behind HELLO_FINISH, as a TLS 1.3 client may after
       Finished: frames arrive in order, the acceptor verifies first, and a failed proof closes the session before any
-      REQUEST is processed (those streams are `Unprocessed`). Its first capability travels behind HELLO_FINISH; it is
+      REQUEST is processed. The initiator's machine reports those streams as it reports every stream open at a peer
+      `SESSION_ERROR`, as `Abandoned` (reconciled by their identity, SEAM-20 INV-ERR-13), never as done; no work was
+      done on them. Its first capability travels behind HELLO_FINISH; it is
       bound to this channel and its key, so it is worthless unless the acceptor's verification succeeds. The initiator
       receives no RESPONSE before the acceptor has verified, so it never acts on unverified acceptor state. A fourth
       message adds no property (the SEAM-13 owner's reading, 3 November 2026).
