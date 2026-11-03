@@ -1,0 +1,78 @@
+{
+  "schema": "nv-stx.trust-policy.v1",
+  "policy_class": "pre-release",
+  "generation": 1,
+  "roots": [
+    {
+      "key_id": "nvstx-prerelease-root-2026-11",
+      "alg": "ed25519",
+      "public_key": "YFglOgy/nBYFAjXk5TV+j+GhZi505VxGudblRQ4URdU=",
+      "fingerprint": "sha256:0cdee5d014a3548e4603f521cfc02244daa0d8c99835e1182f5cf90b044418bf"
+    }
+  ],
+  "publishers": [
+    {
+      "publisher_id": "nv-stx-prerelease",
+      "keys": [
+        {
+          "key_id": "nvstx-prerelease-publisher-2026-11",
+          "alg": "ed25519",
+          "public_key": "1tZRIViYLxnIKoha5zIKaoAdTv5GPcmTtf1hSZ26iTc=",
+          "fingerprint": "sha256:9cc03f5a31f92d7124486ac1c6cfb09d5a2b80c6dcac6946d12709e494c1ca61"
+        }
+      ],
+      "allowed_kinds": [
+        "core",
+        "data-service",
+        "kms-service",
+        "management-service",
+        "provider",
+        "plugin",
+        "native-dependency",
+        "third-party-runtime",
+        "debug-tool",
+        "profile"
+      ],
+      "allowed_classes": [
+        "core",
+        "data-service",
+        "kms-service",
+        "management-service",
+        "product-service-provider",
+        "data-path-provider",
+        "processing-worker",
+        "auth-provider",
+        "integration-adapter",
+        "third-party-runtime",
+        "debug-tool",
+        "profile"
+      ]
+    }
+  ],
+  "builders": [
+    {
+      "builder_id": "nv-stx-prerelease-fleet-signer",
+      "keys": [
+        {
+          "key_id": "nvstx-prerelease-builder-2026-11",
+          "alg": "ed25519",
+          "public_key": "e4GtK7N/Vic5HtQ9LwkpKc7eCet3PBtmDOGTGasttaA=",
+          "fingerprint": "sha256:e9aa6dce96449abe90ba8a346fbf1ee67d1988d16b8c0d12c016107bcf3a4e20"
+        }
+      ],
+      "allowed_source_repos": [
+        "github.com/rob-linton/nv-stx"
+      ]
+    }
+  ],
+  "freshness": {
+    "sequence": 1,
+    "issued_at_s": 1793668057,
+    "expires_at_s": 1796260057,
+    "revoked_digests": [],
+    "revoked_keys": [],
+    "min_security_version": {}
+  },
+  "freshness_max_age_s": 2592000,
+  "anti_rollback": {}
+}
