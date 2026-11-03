@@ -87,6 +87,10 @@ impl SeqpacketSocket {
 
     /// Receives one packet into `buf` and returns its length. A packet larger than `buf` is
     /// [`SeqpacketError::Truncated`]; a closed peer is [`SeqpacketError::Closed`].
+    ///
+    /// The kernel consumes a truncated packet, so the next call returns the packet after it: a caller must treat
+    /// `Truncated` as fatal for the session (one nvrpc/1 frame is gone), never read on. An interrupted call comes back
+    /// as `Io` with [`std::io::ErrorKind::Interrupted`] and is safe to retry.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, SeqpacketError> {
         let cap = buf.len();
         // MSG_TRUNC makes the kernel report the packet's full length, so an oversized packet is detected
@@ -136,7 +140,8 @@ pub struct SeqpacketListener(OwnedFd);
 impl SeqpacketListener {
     /// Binds `path` and listens, with the socket file at `mode` (SEAM-12: 0x0021 is 0660). `path` must not exist: an
     /// existing file is the caller's to judge (a stale socket of a previous instance, or someone else's), never removed
-    /// here.
+    /// here. The mode is set by path (a socket's fd mode does not change its file's mode), so `path`'s parent directory
+    /// must be writable by the service alone; otherwise the file could be swapped between `bind` and the mode change.
     pub fn bind(path: &Path, mode: u32) -> Result<Self, SeqpacketError> {
         let fd = socket_with(
             AddressFamily::UNIX,
