@@ -120,6 +120,18 @@ fn a_credential_answer_is_never_printed_and_is_handed_over_wiped() {
     let b: Zeroizing<Vec<u8>> = take_response_body(&mut r, method::LOOKUP_CREDENTIAL).expect("ok");
     assert_eq!(b.as_slice(), key_bytes.as_slice());
     assert!(r.body.is_none());
+    // Every copy is a Body, which wipes a CredentialAnswer when dropped: a clone is wiped in the same way. Drop
+    // itself cannot be observed without unsafe code (forbidden here), so the method it calls is tested directly.
+    let mut copy = Resp::CredentialAnswer(key_bytes.clone()).clone();
+    copy.wipe_secrets();
+    assert_eq!(copy, Resp::CredentialAnswer(vec![]), "wiped and emptied");
+    let mut other = Resp::LbReadPlan(vec![3; 4]);
+    other.wipe_secrets();
+    assert_eq!(
+        other,
+        Resp::LbReadPlan(vec![3; 4]),
+        "non-secret bodies untouched"
+    );
     // A request body is shown by length too.
     let e = envelope(method::RESOLVE_READ, Req::ResolveRead(vec![7; 12]));
     assert!(format!("{e:?}").contains("ResolveRead(12 bytes)"));

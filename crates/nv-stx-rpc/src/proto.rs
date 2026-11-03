@@ -415,6 +415,24 @@ pub mod response_envelope {
             }
         }
     }
+
+    // SEAM-08 INV-RPC-19: a CredentialAnswer holds the scoped signing key, so every copy of it in this body is wiped
+    // when it is dropped. That covers a decoded response dropped without `meta::take_response_body`, a clone of it
+    // (which is itself a Body), a body put back after a mismatch, and every error path.
+    impl Body {
+        /// Wipes the secret this body may hold (a `CredentialAnswer`'s bytes); every other member is left as is.
+        pub fn wipe_secrets(&mut self) {
+            if let Body::CredentialAnswer(b) = self {
+                zeroize::Zeroize::zeroize(b);
+            }
+        }
+    }
+
+    impl Drop for Body {
+        fn drop(&mut self) {
+            self.wipe_secrets();
+        }
+    }
 }
 
 pub mod exec;

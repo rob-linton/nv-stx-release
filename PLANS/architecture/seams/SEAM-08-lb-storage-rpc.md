@@ -1479,9 +1479,12 @@ minor.
 - **Method 8** requires feature bit 15 `meta.policy-state`: it must be in the negotiated set and in `required`.
 - **Responses.** An `OK` response carries its method's body, within its bound; a non-`OK` response carries none, and
   its `ErrorStatus` is authoritative (an `AUZ_*` code from `LookupCredential` reaches the lb unchanged).
-- **The secret.** `CredentialAnswer` holds the scoped signing key (SEAM-07 §3.6.4). The envelopes' `Debug` prints
-  META bodies as lengths only. `nv-stx-rpc::meta::take_response_body` hands the body to the service in a zeroizing
-  buffer.
+- **The secret.** `CredentialAnswer` holds the scoped signing key (SEAM-07 §3.6.4).
+  - The envelopes' `Debug` prints META bodies as lengths only.
+  - `nv-stx-rpc::meta::take_response_body` moves the body, in place, into a zeroizing buffer for the service.
+  - The response body type wipes a `CredentialAnswer` when dropped. So every copy is wiped: a decoded response
+    dropped without the hand-over, a clone, a body left in place after a mismatch, and every error path.
+  - The transport's read buffer of that frame is the session code's to wipe.
 
 `nv-stx-rpc::meta` implements these rules: `validate_meta_envelope` and `take_response_body`.
 

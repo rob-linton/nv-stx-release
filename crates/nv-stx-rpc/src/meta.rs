@@ -128,22 +128,27 @@ pub fn take_response_body(
             rule: "a non-OK response carries no body; read its ErrorStatus",
         });
     }
-    let (bytes, max, field) = match (method, r.body.take()) {
-        (method::RESOLVE_READ, Some(Body::LbReadPlan(b))) => (b, MAX_LB_READ_PLAN, "lb_read_plan"),
-        (method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(b))) => {
-            (b, MAX_CREDENTIAL_ANSWER, "credential_answer")
+    // The body type wipes a CredentialAnswer on drop, so its bytes are moved out in place (never destructured by
+    // value), straight into a Zeroizing buffer; the emptied body is then dropped.
+    let (max, field) = match (method, r.body.as_ref()) {
+        (method::RESOLVE_READ, Some(Body::LbReadPlan(_))) => (MAX_LB_READ_PLAN, "lb_read_plan"),
+        (method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(_))) => {
+            (MAX_CREDENTIAL_ANSWER, "credential_answer")
         }
-        (method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(b))) => {
-            (b, MAX_POLICY_STATE_ANSWER, "policy_state_answer")
+        (method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(_))) => {
+            (MAX_POLICY_STATE_ANSWER, "policy_state_answer")
         }
         (_, None) => return Err(ExecError::Missing { field: "body" }),
-        (_, Some(other)) => {
-            // Put a foreign body back untouched, and refuse it.
-            r.body = Some(other);
-            return Err(ExecError::BodyMismatch);
-        }
+        // A foreign body stays in place, untouched, and is refused.
+        (_, Some(_)) => return Err(ExecError::BodyMismatch),
     };
-    let bytes = Zeroizing::new(bytes);
+    let bytes = match r.body.as_mut() {
+        Some(Body::LbReadPlan(b) | Body::CredentialAnswer(b) | Body::PolicyStateAnswer(b)) => {
+            Zeroizing::new(core::mem::take(b))
+        }
+        _ => return Err(ExecError::Missing { field: "body" }),
+    };
+    r.body = None;
     bounded(&bytes, max, field)?;
     Ok(bytes)
 }
