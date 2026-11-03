@@ -123,3 +123,103 @@ fn deny_invalid_limits() {
         assert_eq!(code(plan_put(Some(&b), &put(3, 1), &l)), err::ERR_INTERNAL);
     }
 }
+
+fn plan_of(len: u64) -> PutPlan {
+    plan_put(Some(&bucket(3)), &put(3, len), &L).unwrap()
+}
+
+/// Feeds `body` in windows of `w` bytes; returns the emitted records.
+/// The emitted `(index, bytes)` records and the received count.
+type Cut = (Vec<(u32, Vec<u8>)>, u64);
+
+fn cut(len: u64, body: &[u8], w: usize) -> Result<Cut, NvStxError> {
+    let mut c = RecordCutter::new(plan_of(len));
+    let mut out = Vec::new();
+    for chunk in body.chunks(w.max(1)) {
+        c.feed(chunk, |i, r| {
+            out.push((i, r.to_vec()));
+            Ok(())
+        })?;
+    }
+    let n = c.finish()?;
+    Ok((out, n))
+}
+
+fn body(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+/// PRESERVE (X5-b): any window size yields the planned records, in order, whose concatenation is the body.
+#[test]
+fn preserve_windows_of_any_size_cut_into_the_planned_records() {
+    for len in [1usize, 4095, 4096, 4097, 3 * 4096 + 7, 16 * 4096] {
+        let b = body(len);
+        for w in [1, 7, 4096, 5000, len] {
+            let (recs, n) = cut(len as u64, &b, w).unwrap();
+            let p = plan_of(len as u64);
+            assert_eq!(n, len as u64);
+            assert_eq!(recs.len() as u32, p.count, "len {len} w {w}");
+            for (k, (i, r)) in recs.iter().enumerate() {
+                assert_eq!(*i as usize, k);
+                assert_eq!(Some(r.len() as u64), p.record_len(*i));
+            }
+            let joined: Vec<u8> = recs.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+            assert_eq!(joined, b, "len {len} w {w}");
+        }
+    }
+}
+
+/// PRESERVE: an empty body emits nothing and finishes.
+#[test]
+fn preserve_an_empty_body_emits_no_record() {
+    let (recs, n) = cut(0, &[], 1).unwrap();
+    assert!(recs.is_empty());
+    assert_eq!(n, 0);
+}
+
+/// DENY: one byte more than declared is refused; one byte less fails at finish. Neither is truncated or padded.
+#[test]
+fn deny_a_body_longer_or_shorter_than_declared() {
+    let b = body(4097);
+    assert_eq!(
+        cut(4096, &b, 100).unwrap_err().code(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    assert_eq!(
+        cut(4097, &b[..4096], 100).unwrap_err().code(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    assert_eq!(
+        cut(0, &[1], 1).unwrap_err().code(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+}
+
+/// DENY: an `emit` failure (a store error) stops the stream with that error, and no later record is emitted.
+#[test]
+fn deny_an_emit_failure_stops_the_stream() {
+    let mut c = RecordCutter::new(plan_of(3 * 4096));
+    let mut seen = Vec::new();
+    let r = c.feed(&body(3 * 4096), |i, _| {
+        seen.push(i);
+        if i == 1 {
+            Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(r.unwrap_err().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(seen, vec![0, 1]);
+}
+
+/// The buffer never grows beyond one record (INV-IO-40).
+#[test]
+fn the_cutter_holds_at_most_one_record() {
+    let mut c = RecordCutter::new(plan_of(16 * 4096));
+    let b = body(16 * 4096);
+    for chunk in b.chunks(3000) {
+        c.feed(chunk, |_, _| Ok(())).unwrap();
+        assert!(c.buf.capacity() <= 4096, "capacity {}", c.buf.capacity());
+    }
+    assert_eq!(c.finish().unwrap(), 16 * 4096);
+}
