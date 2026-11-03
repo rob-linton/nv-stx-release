@@ -465,8 +465,16 @@ fn cell<P: CAbiProvider>(
         // outputs allocated, outputs copied back, and both staging sets freed before it returns (inside the timing)
         let t0 = Instant::now();
         let staged_in: Vec<Vec<u8>> = inputs.iter().map(|s| s.to_vec()).collect();
-        let staged_out: Vec<Vec<u8>> = outs_c.iter().map(|s| vec![0u8; s.len()]).collect();
+        let mut staged_out: Vec<Vec<u8>> = outs_c.iter().map(|s| vec![0u8; s.len()]).collect();
         black_box(&staged_in);
+        // the provider writes the fresh staged outputs, so each page takes its first-touch fault there (a zeroed
+        // allocation is mapped lazily); one write per 4 KiB page charges those faults to staging, not to dispatch
+        for b in &mut staged_out {
+            for i in (0..b.len()).step_by(4096) {
+                b[i] = 1;
+            }
+            black_box(b.as_slice());
+        }
         for (d, s) in outs_c.iter_mut().zip(&staged_out) {
             d.copy_from_slice(s);
         }
@@ -628,6 +636,9 @@ fn cell<P: CAbiProvider>(
 
 fn run(o: &Options) -> ExitCode {
     let debug = cfg!(debug_assertions);
+    // one discarded self-test first: the process's first timed loop runs cold (page and frequency warm-up), which is
+    // not what the ±10 % agreement check is for; the recorded pre and post checks keep the same bound
+    let _ = stats::self_test();
     let (pre_ok, pre_a, pre_b) = stats::self_test();
     let clock = stats::clock_pair_ns();
     let mut shas = BTreeMap::new();
