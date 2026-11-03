@@ -131,10 +131,9 @@ impl AbandonReason {
 /// How a permit failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermitFailure {
-    /// `verify_permit` refused it (binding, algorithm, key or tag).
+    /// `verify_permit` refused it: its binding (including `actual_len` against the bytes this worker received), its
+    /// algorithm, its key or its tag.
     Refused(ExecError),
-    /// `actual_len` is not the bytes this worker received.
-    Length,
     /// `digest` is not this worker's own SHA-256 of the received bytes.
     Digest,
 }
@@ -308,11 +307,9 @@ impl WorkerPut {
         };
         // SEAM-08 INV-RPC-06: no publication without a permit verified under the session key and matched to the
         // worker's own length and digest
+        // verify_permit's binding check also compares actual_len with the bytes this worker received (total_len).
         if let Err(e) = permit::verify_permit(p, &cx, keys) {
             return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Refused(e)));
-        }
-        if p.actual_len != self.received {
-            return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Length));
         }
         let digest_ok = p
             .digest
