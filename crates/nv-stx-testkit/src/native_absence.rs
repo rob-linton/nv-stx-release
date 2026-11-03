@@ -178,6 +178,141 @@ pub fn run_traced(
     })
 }
 
+/// As [`run_traced`], for a server binary that reports `READY=1` and then serves until `SIGTERM` (D36 D9-1a): the run
+/// gets its own `NOTIFY_SOCKET` (an `AF_UNIX` datagram socket in a scratch directory), waits at most `ready_timeout`
+/// for `READY=1`, sends `SIGTERM`, and waits for the exit. The child is killed on every early return, so a failed test
+/// leaves no server behind.
+///
+/// # Errors
+/// An I/O error for a harness failure (no scratch directory, no notify socket, no spawn). A child that exits before
+/// `READY=1` is an error naming its status (a product failure); one still running without `READY=1` after the timeout
+/// is an error prefixed `harness:` (NO DATA).
+pub fn run_traced_until_ready(
+    exe: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    ready_timeout: std::time::Duration,
+) -> std::io::Result<TracedRun> {
+    use std::io::{Error, Read};
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Instant;
+
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(c) = self.0.as_mut() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    // unique per process and per call (no wall clock: SEAM-01 clippy `disallowed-methods`)
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "nvstx-ready-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let notify_path = dir.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .env("LD_DEBUG", "files")
+        .env_remove("LD_DEBUG_OUTPUT")
+        .env("NOTIFY_SOCKET", &notify_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut guard = KillOnDrop(Some(cmd.spawn()?));
+    let stderr = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| Error::other("harness: no stderr pipe"))?;
+    // drained on its own thread so a chatty loader report can never fill the pipe and block the child
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + ready_timeout;
+    let mut ready = false;
+    let mut buf = [0u8; 4096];
+    while !ready {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        notify.set_read_timeout(Some(left.min(std::time::Duration::from_millis(200))))?;
+        match notify.recv(&mut buf) {
+            Ok(n) => {
+                ready = String::from_utf8_lossy(buf.get(..n).unwrap_or_default())
+                    .lines()
+                    .any(|l| l == "READY=1");
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e),
+        }
+        if !ready
+            && let Some(status) = guard
+                .0
+                .as_mut()
+                .map(std::process::Child::try_wait)
+                .transpose()?
+                .flatten()
+        {
+            return Err(Error::other(format!("exited before READY=1 with {status}")));
+        }
+    }
+    if !ready {
+        return Err(Error::other(format!(
+            "harness: no READY=1 within {ready_timeout:?} from a running child (NO DATA)"
+        )));
+    }
+    // the child stays inside the kill guard on every path, including a failed pid conversion or SIGTERM
+    let id = guard
+        .0
+        .as_ref()
+        .map(std::process::Child::id)
+        .ok_or_else(|| Error::other("harness: child lost"))?;
+    let pid = rustix::process::Pid::from_raw(i32::try_from(id).map_err(Error::other)?)
+        .ok_or_else(|| Error::other("harness: pid 0"))?;
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(Error::from)?;
+    let stop_deadline = Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = guard
+            .0
+            .as_mut()
+            .map(std::process::Child::try_wait)
+            .transpose()?
+            .flatten()
+        {
+            break s;
+        }
+        if Instant::now() >= stop_deadline {
+            return Err(Error::other("did not exit within 20 s of SIGTERM"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    guard.0 = None;
+    let log = reader.join().unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(TracedRun {
+        success: status.success(),
+        code: status.code(),
+        objects: loaded_objects(&log),
+    })
+}
+
 /// What `/proc/self` shows about native state, with the harness-health facts that make it trustworthy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeObservation {
