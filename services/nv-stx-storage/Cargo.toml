@@ -20,6 +20,12 @@ generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
+# D36 D9-1a (the lb's WP-D0-16 P5-3a precedent, a file-backed SEAM-13 identity for the bed and dev profile only): storage
+# accepts the `identity.files` table of its config only in a build with this feature. SEAM-19 §3.10: a development
+# posture is never a configuration key, so a production build refuses the table as an unknown key (exit 78). It carries
+# service and meta-plane identity paths only, never an S3 credential source (D9-1a plan Q1). In no other feature set;
+# never in `default` or `generic`.
+bed-file-identity = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -53,10 +59,16 @@ nv-stx-cp-017-gc = { workspace = true, optional = true }
 nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
+# D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
+# provider crate, as in nv-stx-lb
+serde = { workspace = true }
+tracing = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
 nv-stx-testkit = { workspace = true }
+# D9-1a config tests build effective-config files
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

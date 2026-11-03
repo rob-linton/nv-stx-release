@@ -2,15 +2,24 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! Bodies arrive with the work packages that own this crate. The first startup step is already fixed: the process-wide
-//! rustls provider (SEAM-01 INV-WS-52).
+//! rustls provider (SEAM-01 INV-WS-52). D36 D9-1a adds the CLI (SEAM-19 §3.2: `nv-stx-storage --config <path>`) and the
+//! `nv-stx.storage-config.v1` validation in [`config`]; the exec server and `READY=1` follow in D9-4.
 #![forbid(unsafe_code)]
+
+mod config;
 
 use std::process::ExitCode;
 
 use nv_stx_errors::NvStxError;
 
+/// SEAM-19 L553 exit code `0`: the configuration is valid and the process stopped cleanly.
+const EXIT_OK: u8 = 0;
+/// SEAM-19 L553 exit code `64`, usage: no `--config`, or an extra argument. Never restarted.
+const EXIT_USAGE: u8 = 64;
 /// SEAM-19 §3.5 exit code `70`, internal error: a startup invariant failed and a restart would not fix it.
 const EXIT_INTERNAL: u8 = 70;
+/// SEAM-19 L553 exit code `78`, configuration invalid. Never restarted, never ready (INV-DEP-30).
+const EXIT_CONFIG: u8 = 78;
 
 /// Installs aws-lc-rs as the process-default rustls provider before anything can build a TLS client. CP-019's TiKV
 /// client (tonic 0.12) uses the process default, and this binary's rustls also carries the `ring` provider, so without
@@ -26,7 +35,85 @@ fn main() -> ExitCode {
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
-    ExitCode::SUCCESS
+    ExitCode::from(run(std::env::args_os().skip(1)))
+}
+
+/// Storage's start, from its arguments (SEAM-19 §3.2 L386: `nv-stx-storage --config <path>`, nothing else).
+///
+/// D9-1a validates the configuration and stops. The `storage.rpc.local` and `storage.payload.local` sockets, the exec
+/// server and the sd_notify `READY=1` follow in D9-4. A refusal is a `tracing::error!` event naming the rule and the key
+/// path (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere, and the exit status
+/// alone carries the outcome).
+fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
+    let mut args = args.into_iter();
+    let path = match (args.next(), args.next(), args.next()) {
+        (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
+        _ => {
+            // SEAM-19 INV-DEP-30: a usage error exits 64, never restarted
+            tracing::error!(
+                rule = "usage",
+                "nv-stx-storage takes exactly `--config <path>`"
+            );
+            return EXIT_USAGE;
+        }
+    };
+    match config::load(&path) {
+        Ok(cfg) => {
+            tracing::info!(
+                generation = cfg.generation,
+                pools = ?cfg.pools,
+                pd_endpoints = ?cfg.pd_endpoints,
+                rpc = %cfg.rpc_socket().display(),
+                payload = %cfg.payload_socket().display(),
+                subtrees = ?cfg.pool_subtrees().collect::<Vec<_>>(),
+                "configuration valid"
+            );
+            #[cfg(feature = "bed-file-identity")]
+            tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            EXIT_OK
+        }
+        Err(e) => {
+            // SEAM-19 INV-DEP-30: exit 78 is never restarted and never looks ready
+            tracing::error!(rule = e.rule(), error = %e, "configuration refused");
+            EXIT_CONFIG
+        }
+    }
+}
+
+/// The argv contract: exactly `--config <path>`; everything else is a usage error before any file is read.
+#[cfg(test)]
+mod cli {
+    use std::ffi::OsString;
+
+    fn run(args: &[&str]) -> u8 {
+        super::run(args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_config_and_a_path_is_accepted() {
+        // DENY: no argument, a flag without a value, another flag, and an extra argument are usage errors (64)
+        assert_eq!(run(&[]), super::EXIT_USAGE);
+        assert_eq!(run(&["--config"]), super::EXIT_USAGE);
+        assert_eq!(run(&["--data-dir", "/srv/p"]), super::EXIT_USAGE);
+        assert_eq!(run(&["--config", "/a", "--extra"]), super::EXIT_USAGE);
+        // the placeholder argv the T1 launcher carried before D9-1a is refused, not half-accepted
+        assert_eq!(
+            run(&[
+                "--run-dir",
+                "/r",
+                "--runtime-dir",
+                "/r/run",
+                "--data-dir",
+                "/d"
+            ]),
+            super::EXIT_USAGE
+        );
+        // PRESERVE pair: `--config <path>` passes argv and reaches the configuration (here unreadable: 78, not 64)
+        assert_eq!(
+            run(&["--config", "/nonexistent/nvstx/storage.json"]),
+            super::EXIT_CONFIG
+        );
+    }
 }
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or
