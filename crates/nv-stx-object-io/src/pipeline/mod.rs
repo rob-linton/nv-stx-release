@@ -22,6 +22,7 @@ pub mod durable;
 pub mod engine;
 pub mod export;
 pub mod publication;
+pub mod put;
 pub mod read;
 pub mod stage;
 pub mod write;

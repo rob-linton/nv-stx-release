@@ -44,20 +44,20 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 // ---------------------------------------------------------------- the in-memory MetadataAuthority double
 
 #[derive(Default)]
-struct Store {
+pub(crate) struct Store {
     rows: BTreeMap<Vec<u8>, (Vec<u8>, u64)>, // key bytes -> (body bytes, revision)
-    markers: Vec<PublicationMarker>,
-    fail_commit: bool,
+    pub(crate) markers: Vec<PublicationMarker>,
+    pub(crate) fail_commit: bool,
 }
 
 #[derive(Clone, Default)]
-struct Mem(Arc<Mutex<Store>>);
+pub(crate) struct Mem(pub(crate) Arc<Mutex<Store>>);
 
 enum Op {
     Put(Vec<u8>, Vec<u8>, Option<Option<u64>>), // key, body, expected revision (None = unconditional)
 }
 
-struct MemTxn {
+pub(crate) struct MemTxn {
     store: Arc<Mutex<Store>>,
     scope: MetadataScope,
     ops: Vec<Op>,
@@ -181,7 +181,7 @@ fn ns(n: u8) -> NamespaceScope {
     }
 }
 
-fn bucket_ctx() -> BucketContext {
+pub(crate) fn bucket_ctx() -> BucketContext {
     BucketContext {
         bucket: BucketId::from_bytes([3; 16]).unwrap(),
         bucket_generation: BucketGeneration::new(1).unwrap(),
@@ -196,7 +196,7 @@ fn bucket_ctx() -> BucketContext {
     }
 }
 
-fn context() -> Arc<RequestContext> {
+pub(crate) fn context() -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -328,14 +328,14 @@ fn request<'a>(
     }
 }
 
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(f)
 }
 
-fn head(md: &Mem, ctx: &RequestContext) -> Versioned<ObjectHead> {
+pub(crate) fn head(md: &Mem, ctx: &RequestContext) -> Versioned<ObjectHead> {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let t = MemTxn {
         store: md.0.clone(),

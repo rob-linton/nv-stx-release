@@ -415,4 +415,4 @@ pub async fn publish<Md: MetadataAuthority>(
 
 #[cfg(test)]
 #[path = "publication_tests.rs"]
-mod tests;
+pub(crate) mod tests;
