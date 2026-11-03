@@ -9,6 +9,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+# the provider side of `nvpv/1` (SEAM-16 §3.19.5) over the one codec in `nv-stx-extension-api::provider_channel`
+# (an L2 facade edge, layers.toml [same-layer])
+nv-stx-extension-api = { workspace = true }
+prost = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+# the CT-EXT-87 peer-account cases compare with the test's own uid
+rustix = { workspace = true, features = ["net", "process"] }
+
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-16"]
 seams-consumed = ["SEAM-02", "SEAM-04", "SEAM-09", "SEAM-11", "SEAM-20"]

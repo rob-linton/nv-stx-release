@@ -2286,6 +2286,8 @@ name = "nv-stx-extension-api"
 version = "0.1.0"
 dependencies = [
  "nv-stx-types",
+ "prost 0.14.4",
+ "rustix",
 ]
 
 [[package]]
@@ -2577,6 +2579,11 @@ dependencies = [
 [[package]]
 name = "nv-stx-provider-sdk"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-extension-api",
+ "prost 0.14.4",
+ "rustix",
+]
 
 [[package]]
 name = "nv-stx-rpc"

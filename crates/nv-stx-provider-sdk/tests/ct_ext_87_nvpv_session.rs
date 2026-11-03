@@ -1,0 +1,335 @@
+//! `nvpv/1` sessions end to end (SEAM-16 0.17 §3.19.5): the host side (`nv-stx-extension-api::provider_channel::host`)
+//! against the provider side (`nv-stx-provider-sdk::nvpv`) over real Unix stream sockets.
+//! - CT-EXT-87: HELLO, HELLO_ACK, a dispatch round trip and a clean shutdown, in a thread and across a real process
+//!   boundary (this test binary re-executed as the provider). The DENY cases: a wrong release digest, no common
+//!   family, an unknown required feature, a staged frame type, a wrong peer account and a missed deadline.
+//! - CT-EXT-88: fail-closed connect. No socket is `EXT_PROVIDER_MISSING`; a socket with no listener is
+//!   `EXT_PROVIDER_UNAVAILABLE`. Neither attempts a dispatch.
+//!
+//! Every socket path is unique to the process and the test, so concurrent test runs on one host never share one.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
+
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nv_stx_extension_api::provider_channel::frame::{self, FrameType};
+use nv_stx_extension_api::provider_channel::host::{
+    ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
+};
+use nv_stx_extension_api::provider_channel::proto::{FamilyOffer, Hello};
+use nv_stx_extension_api::provider_channel::write_frame;
+use nv_stx_provider_sdk::nvpv::{ProviderHello, ServeEnd, serve};
+use prost::Message;
+
+const DIGEST: [u8; 32] = [7; 32];
+const ECHO: &str = "nv-stx.test.echo.v1";
+const METHOD_ECHO: u16 = 1;
+const METHOD_SLEEP: u16 = 2;
+const METHOD_REFUSE: u16 = 3;
+const PROVIDER_ENV: &str = "NVPV_TEST_PROVIDER_SOCKET";
+
+fn socket_path() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    std::env::temp_dir().join(format!(
+        "nvpv-test-{}-{}.sock",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn provider_hello(families: &[&str]) -> ProviderHello {
+    ProviderHello {
+        release_digest: DIGEST,
+        families: families.iter().map(|f| ((*f).to_owned(), 1, 0)).collect(),
+        service_identity_ref: "svc:test-echo".into(),
+    }
+}
+
+fn expectation(families: &[&str]) -> ProviderExpectation {
+    ProviderExpectation {
+        admitted_digest: DIGEST,
+        families: families
+            .iter()
+            .map(|f| FamilyRef {
+                id: (*f).to_owned(),
+                major: 1,
+            })
+            .collect(),
+        peer_uid: None,
+    }
+}
+
+/// The echo family's handler: echo, sleep 2 s then echo, or refuse with a registered code.
+fn echo_handler(_family: u16, method: u16, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    match method {
+        METHOD_ECHO => Ok(body.to_vec()),
+        METHOD_SLEEP => {
+            thread::sleep(Duration::from_secs(2));
+            Ok(body.to_vec())
+        }
+        METHOD_REFUSE => Err("ERR_UNSUPPORTED"),
+        _ => Err("ERR_UNSUPPORTED"),
+    }
+}
+
+/// Binds `path`, accepts one host and serves it with the echo handler; returns how the session ended.
+fn spawn_provider(path: PathBuf, hello: ProviderHello) -> thread::JoinHandle<Option<ServeEnd>> {
+    let listener = UnixListener::bind(&path).expect("bind the provider socket");
+    thread::spawn(move || {
+        let (mut s, _) = listener.accept().ok()?;
+        let end = serve(&mut s, &hello, None, echo_handler).ok();
+        let _ = std::fs::remove_file(&path);
+        end
+    })
+}
+
+#[test]
+fn ct_ext_87_hello_dispatch_and_shutdown() {
+    let path = socket_path();
+    let provider = spawn_provider(path.clone(), provider_hello(&["nv-stx.other.v1", ECHO]));
+    let mut s =
+        HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
+    // the host accepted only the family it asked for: index 1, not index 0
+    assert!(s.accepts(1) && !s.accepts(0));
+    let r = s
+        .dispatch(1, METHOD_ECHO, b"challenge", Duration::from_secs(5))
+        .expect("dispatch");
+    assert_eq!(
+        (r.status.as_str(), r.body.as_slice()),
+        ("", &b"challenge"[..])
+    );
+    // a provider refusal is a reported status, not a broken session
+    let r = s
+        .dispatch(1, METHOD_REFUSE, b"", Duration::from_secs(5))
+        .expect("dispatch");
+    assert_eq!(r.status, "ERR_UNSUPPORTED");
+    // a family the session did not accept is refused before anything is sent
+    let e = s
+        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(e, ChannelError::UnknownFamily(_)), "{e:?}");
+    assert_eq!(e.code_name(), "ERR_UNSUPPORTED");
+    // a dispatch over max_body is refused before anything is sent, and the session stays usable
+    let e = s
+        .dispatch(
+            1,
+            METHOD_ECHO,
+            &vec![0u8; 300 * 1024],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert!(matches!(e, ChannelError::TooLarge(_)), "{e:?}");
+    assert_eq!(e.code_name(), "ERR_LIMIT_EXCEEDED");
+    let r = s
+        .dispatch(1, METHOD_ECHO, b"still open", Duration::from_secs(5))
+        .expect("dispatch after a refused one");
+    assert_eq!(r.body, b"still open");
+    s.shutdown(Duration::from_secs(5)).expect("clean shutdown");
+    assert_eq!(provider.join().unwrap(), Some(ServeEnd::Shutdown));
+}
+
+/// The provider half of the process-boundary test: runs only when re-executed with `NVPV_TEST_PROVIDER_SOCKET`.
+#[test]
+fn provider_process_entry() {
+    let Ok(path) = std::env::var(PROVIDER_ENV) else {
+        return;
+    };
+    let listener = UnixListener::bind(&path).expect("bind");
+    let (mut s, _) = listener.accept().expect("accept");
+    let end = serve(&mut s, &provider_hello(&[ECHO]), None, echo_handler).expect("serve");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(end, ServeEnd::Shutdown);
+}
+
+#[test]
+fn ct_ext_87_across_a_real_process_boundary() {
+    let path = socket_path();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "provider_process_entry", "--test-threads=1"])
+        .env(PROVIDER_ENV, &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the provider process");
+    // harness health: the provider's socket must appear; if it never does, the run is NO DATA, not a result
+    let t0 = Instant::now();
+    while !path.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "NO DATA: the provider process never bound its socket"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut s =
+        HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
+    let r = s
+        .dispatch(0, METHOD_ECHO, b"evidence?", Duration::from_secs(5))
+        .expect("dispatch");
+    assert_eq!(r.body, b"evidence?");
+    s.shutdown(Duration::from_secs(5)).expect("shutdown");
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "the provider process exited {status:?}");
+}
+
+#[test]
+fn ct_ext_88_fail_closed_when_the_provider_is_absent() {
+    // no socket at all: missing
+    let path = socket_path();
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(matches!(e, ChannelError::Missing(_)), "{e:?}");
+    assert_eq!(e.code_name(), "EXT_PROVIDER_MISSING");
+    // a socket file with no listener behind it (a stopped unit): unavailable
+    let stale = socket_path();
+    drop(UnixListener::bind(&stale).unwrap());
+    assert!(stale.exists(), "harness: the stale socket file stays");
+    let e = HostSession::connect(&stale, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(matches!(e, ChannelError::Unavailable(_)), "{e:?}");
+    assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
+    let _ = std::fs::remove_file(&stale);
+}
+
+#[test]
+fn ct_ext_87_a_wrong_release_or_no_common_family_is_refused() {
+    // the provider announces another release
+    let path = socket_path();
+    let mut wrong = provider_hello(&[ECHO]);
+    wrong.release_digest = [8; 32];
+    let provider = spawn_provider(path.clone(), wrong);
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("release digest")),
+        "{e:?}"
+    );
+    assert!(matches!(
+        provider.join().unwrap(),
+        Some(ServeEnd::HostError(_))
+    ));
+    // the provider offers nothing the host asked for
+    let path = socket_path();
+    let provider = spawn_provider(path.clone(), provider_hello(&["nv-stx.other.v1"]));
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("no family")),
+        "{e:?}"
+    );
+    let _ = provider.join();
+}
+
+/// A provider written frame by frame, for the protocol violations `serve` never produces.
+fn raw_provider(
+    path: PathBuf,
+    first: impl FnOnce(&mut UnixStream) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            first(&mut s);
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = std::fs::remove_file(&path);
+    })
+}
+
+fn hello_bytes(features_required: u64) -> Vec<u8> {
+    Hello {
+        release_digest: DIGEST.to_vec(),
+        families: vec![FamilyOffer {
+            id: ECHO.into(),
+            major: 1,
+            minor: 0,
+        }],
+        service_identity_ref: "svc:raw".into(),
+        abi_min: 1,
+        abi_max: 1,
+        features_required,
+        features_optional: 0,
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn ct_ext_87_protocol_violations_are_refused() {
+    // an unknown required feature bit is refused, never stripped
+    let path = socket_path();
+    let p = raw_provider(path.clone(), |s| {
+        write_frame(s, FrameType::Hello, 0, 0, &hello_bytes(1 << 5)).unwrap();
+    });
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("feature")),
+        "{e:?}"
+    );
+    p.join().unwrap();
+    // a staged frame type (HEALTH_RESULT) before HELLO
+    let path = socket_path();
+    let p = raw_provider(path.clone(), |s| {
+        write_frame(s, FrameType::HealthResult, 0, 0, b"").unwrap();
+    });
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("not HELLO")),
+        "{e:?}"
+    );
+    p.join().unwrap();
+    // a HELLO header declaring more than HELLO_MAX: refused from the header
+    let path = socket_path();
+    let p = raw_provider(path.clone(), |s| {
+        use std::io::Write;
+        let h = frame::encode_header(&frame::FrameHeader {
+            frame_type: FrameType::Hello,
+            flags: 0,
+            stream_id: 0,
+            body_len: frame::HELLO_MAX + 1,
+        });
+        let _ = s.write_all(&h);
+    });
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("BodyTooLarge")),
+        "{e:?}"
+    );
+    p.join().unwrap();
+    // paired positive: the same raw provider with no required feature completes the handshake
+    let path = socket_path();
+    let p = raw_provider(path.clone(), |s| {
+        write_frame(s, FrameType::Hello, 0, 0, &hello_bytes(0)).unwrap();
+    });
+    assert!(HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).is_ok());
+    p.join().unwrap();
+}
+
+#[test]
+fn ct_ext_87_a_wrong_peer_account_and_a_missed_deadline() {
+    // the host expects the provider to run as another account
+    let path = socket_path();
+    let provider = spawn_provider(path.clone(), provider_hello(&[ECHO]));
+    let mut expect = expectation(&[ECHO]);
+    expect.peer_uid = Some(rustix::process::getuid().as_raw().wrapping_add(1));
+    let e = HostSession::connect(&path, &expect, Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Unavailable(d) if d.contains("uid")),
+        "{e:?}"
+    );
+    let _ = provider.join();
+    // paired positive: the right account passes
+    let path = socket_path();
+    let provider = spawn_provider(path.clone(), provider_hello(&[ECHO]));
+    expect.peer_uid = Some(rustix::process::getuid().as_raw());
+    let mut s =
+        HostSession::connect(&path, &expect, Timeouts::default()).expect("the right account");
+    // a dispatch that outlives its deadline is DeadlineExceeded, and the session is closed after it
+    let e = s
+        .dispatch(0, METHOD_SLEEP, b"slow", Duration::from_millis(200))
+        .unwrap_err();
+    assert_eq!(e, ChannelError::DeadlineExceeded);
+    assert!(matches!(
+        s.dispatch(0, METHOD_ECHO, b"after", Duration::from_secs(1)),
+        Err(ChannelError::Unavailable(_))
+    ));
+    drop(s);
+    let _ = provider.join();
+}
