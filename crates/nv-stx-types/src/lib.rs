@@ -25,6 +25,7 @@ pub mod processing;
 pub mod profile;
 pub mod repr;
 pub mod scope;
+pub mod token;
 pub mod topology;
 pub mod version;
 

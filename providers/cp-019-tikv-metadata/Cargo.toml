@@ -27,7 +27,9 @@ link-mode      = "static"
 # openssl chain out. `rustls` (aws-lc-rs provider) is named only to install that provider as the process default:
 # tonic 0.12 builds the meta-plane TLS client with the process-default provider (SEAM-01 INV-WS-10).
 [dependencies]
-aws-lc-rs     = { workspace = true, optional = true }   # test-doubles only: the fixture seals its secrets (OS RNG)
+# SEAM-01 0.45 / SEAM-03 §3.10: HKDF-SHA-256 and AES-256-GCM of the sealed token envelope (token_seal), and the
+# test-doubles fixture's credential sealing (OS RNG)
+aws-lc-rs     = { workspace = true }
 nv-stx-auth   = { workspace = true }   # SEAM-14 CredentialAuthority behind C2 LookupCredential (SEAM-03 §3.16)
 nv-stx-errors = { workspace = true }
 # D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
@@ -45,7 +47,7 @@ tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break 
 generic = []
 # SEAM-01 INV-WS-40 / SEAM-03 OD-MD-29: the LB adapter's skeleton fixture (`test_doubles::LbAdapterFixture`), sealed by
 # layers.toml [mint.dev-only] to nv-stx-storage's [dev-dependencies]; `xtask dist` refuses it in any artifact
-test-doubles = ["dep:aws-lc-rs"]
+test-doubles = []
 
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.

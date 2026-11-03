@@ -355,8 +355,93 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
             scope(0x11, 0x22),
             PrincipalId::from_bytes([0x5B; 16]).unwrap(),
         )],
+        token_root: vec![(
+            1,
+            crate::token_seal::RingKeyState::Active,
+            u64::MAX,
+            zeroize::Zeroizing::new([0x7C; 32]),
+        )],
+        token_root_active: Some(1),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
     })
     .unwrap()
+}
+
+// The token envelope (SEAM-03 0.19 §3.10): the sealed fixture's cp019-token-root ring seals and opens a kind-8 token end to end (PRESERVE),
+// and the same token never opens in another namespace (DENY); a fixture ring the sealer could misread is refused
+#[test]
+fn the_sealed_fixture_ring_seals_and_opens_a_read_plan_token() {
+    use crate::token_seal::{Expect, RingKeyState, TokenSealer};
+    use nv_stx_types::principal::AuthorityScope;
+    use nv_stx_types::token::{TokenHeader, TokenKind};
+    let fx = fixture();
+    let authority = AuthorityScope::Cluster(fx.cluster());
+    let h = TokenHeader {
+        kind: TokenKind::ReadPlan,
+        authority,
+        scope: scope(0x11, 0x22),
+        bucket: Some(nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap()),
+        scope_generation: 7,
+        expires_at_ms: core::num::NonZeroU64::new(u64::MAX).unwrap(),
+        sealing_key_id: 0,
+    };
+    let s = TokenSealer::new();
+    let t = s.seal(&&fx, &h, b"read-plan payload", 5).unwrap();
+    let e = Expect {
+        kind: TokenKind::ReadPlan,
+        authority,
+        scope: scope(0x11, 0x22),
+        bucket: h.bucket,
+        scope_generation: 7,
+        now_ms: 5,
+    };
+    assert_eq!(
+        s.open(&&fx, &t, &e).unwrap().as_slice(),
+        b"read-plan payload"
+    );
+    let other = Expect {
+        scope: scope(0x11, 0x23),
+        ..e
+    };
+    assert_eq!(
+        s.open(&&fx, &t, &other).unwrap_err().code(),
+        nv_stx_errors::md::MD_TOKEN_INVALID
+    );
+    // a ring listing a key ID twice, or an active ID it does not hold, is refused at construction
+    use crate::test_doubles::{FixtureParts, LbAdapterFixture};
+    let parts =
+        |ring: Vec<(u32, RingKeyState, u64, zeroize::Zeroizing<[u8; 32]>)>, active| FixtureParts {
+            endpoints: vec![],
+            assignments: vec![],
+            credentials: vec![],
+            now_ms: 1,
+            ring_key: zeroize::Zeroizing::new(RING_KEY),
+            principal_mirrors: vec![],
+            tenant_mirrors: vec![],
+            namespace_owners: vec![],
+            token_root: ring,
+            token_root_active: active,
+            cluster: fx.cluster(),
+        };
+    let k = || zeroize::Zeroizing::new([0x7C; 32]);
+    assert!(
+        LbAdapterFixture::for_test(parts(
+            vec![
+                (1, RingKeyState::Active, 9, k()),
+                (1, RingKeyState::VerifyOnly, 9, k())
+            ],
+            Some(1)
+        ))
+        .is_err()
+    );
+    assert!(
+        LbAdapterFixture::for_test(parts(vec![(1, RingKeyState::Active, 9, k())], Some(2)))
+            .is_err()
+    );
+    // PRESERVE pair
+    assert!(
+        LbAdapterFixture::for_test(parts(vec![(1, RingKeyState::Active, 9, k())], Some(1))).is_ok()
+    );
 }
 
 #[test]
@@ -1333,6 +1418,9 @@ mod policy_state {
             principal_mirrors: vec![],
             tenant_mirrors: vec![],
             namespace_owners: owners,
+            token_root: vec![],
+            token_root_active: None,
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         };
         let p = |b| PrincipalId::from_bytes([b; 16]).unwrap();
         assert!(
