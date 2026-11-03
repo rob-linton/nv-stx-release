@@ -350,6 +350,15 @@ impl Window {
     }
 
     fn sample(&self, to: Option<&str>, env: &[(&str, &str)]) -> (i32, Value, String) {
+        self.sample_with(to, env, &[])
+    }
+
+    fn sample_with(
+        &self,
+        to: Option<&str>,
+        env: &[(&str, &str)],
+        extra: &[&str],
+    ) -> (i32, Value, String) {
         let root = self.d.join("cg").display().to_string();
         let hb = self.d.join("hb").display().to_string();
         let net = self.d.join("net").display().to_string();
@@ -369,8 +378,16 @@ impl Window {
             "2",
         ];
         if let Some(t) = to {
-            a.extend(["--network-counter", &net, "--network-canary-to", t]);
+            a.extend([
+                "--network-counter",
+                &net,
+                "--network-canary-to",
+                t,
+                "--network-unit",
+                "packets",
+            ]);
         }
+        a.extend(extra);
         cli(&a, env)
     }
 }
@@ -405,12 +422,60 @@ fn a_window_with_heartbeat_and_canaries_is_measured() {
         m["network_packets"]["value"], 0,
         "the canaries fall outside the window's reads"
     );
+    assert_eq!(
+        m["network_packets"]["unit"], "packets",
+        "the window records its counter's unit"
+    );
     // an absent counter is `unavailable`, never 0
     assert!(
         m["charge_peak_bytes"]["unavailable"].is_string(),
         "{}",
         m["charge_peak_bytes"]
     );
+}
+
+/// #526 review F5 (nv-stx3): the window, not the run definition, carries the card's effective channel heartbeat.
+#[test]
+fn the_window_records_the_cards_effective_channel_heartbeat() {
+    let (w, _) = Window::new("chb", true, false);
+    // PRESERVE: the value and where the driver read it are recorded in the window
+    let src = "agent effective config channel.heartbeat_s";
+    let (rc, doc, err) = w.sample_with(
+        None,
+        &[],
+        &[
+            "--channel-heartbeat-s",
+            "45",
+            "--channel-heartbeat-source",
+            src,
+        ],
+    );
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(doc["channel_heartbeat"]["heartbeat_s"], 45, "{doc}");
+    assert_eq!(doc["channel_heartbeat"]["source"], src);
+    // without the flags the window records none (enrolled.py then calls it unavailable)
+    let (_, doc, _) = w.sample(None, &[]);
+    assert!(doc.get("channel_heartbeat").is_none(), "{doc}");
+    // DENY: a value without its source, a source without a value, or a value outside 10-120 s is refused
+    for extra in [
+        &["--channel-heartbeat-s", "30"][..],
+        &["--channel-heartbeat-source", src][..],
+        &[
+            "--channel-heartbeat-s",
+            "5",
+            "--channel-heartbeat-source",
+            src,
+        ][..],
+        &[
+            "--channel-heartbeat-s",
+            "121",
+            "--channel-heartbeat-source",
+            src,
+        ][..],
+    ] {
+        let (rc, _, err) = w.sample_with(None, &[], extra);
+        assert_eq!(rc, 2, "{extra:?}: {err}");
+    }
 }
 
 #[test]
