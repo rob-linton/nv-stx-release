@@ -345,6 +345,12 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
         }],
         now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
         ring_key: zeroize::Zeroizing::new(RING_KEY),
+        principal_mirrors: vec![(
+            scope(0x11, 0x22),
+            PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+            9,
+        )],
+        tenant_mirrors: vec![(scope(0x11, 0x22), 2)],
     })
     .unwrap()
 }
@@ -489,4 +495,761 @@ fn follow_up_signing_key_from_bytes_copies_exactly() {
     assert_eq!(k.expose(), &*src);
     // the source stays with its owner (here a Zeroizing, wiped when it drops)
     assert_eq!(src[0], 0x2a);
+}
+
+// --- part 3b: ReadPolicyState (SEAM-03 0.17 §3.16 skeleton item (d); OD-MD-29, OD-MD-30) ----------------------------
+
+mod policy_state {
+    use super::*;
+    use crate::authority::decode_record;
+    use nv_stx_metadata::authority::{
+        BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
+        Record, S3CredentialByIdKey, StripeScope,
+    };
+    use nv_stx_metadata::families::validate_key;
+    use nv_stx_metadata::lb_adapter::{
+        BucketPolicyState, GuardRead, PolicyStateAnswer, ReadPolicyState,
+    };
+    use nv_stx_metadata::records::policy_state::{
+        BucketNameEntry, BucketRecord, BucketState, PolicyDocument, S3CredentialById, Versioning,
+    };
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+    use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+    use nv_stx_types::id::{BucketEncryptionProfileId, BucketId, SecurityDomainId};
+    use nv_stx_types::profile::Selection;
+    use nv_stx_types::{
+        BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, PolicyGuardKey,
+    };
+    use std::collections::BTreeMap;
+    use std::task::{Context, Poll, Waker};
+
+    /// The futures here never wait (the store is in memory), so one poll completes them.
+    fn run<F: core::future::Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("an in-memory read waited"),
+        }
+    }
+
+    const NS_A: (u8, u8) = (0x11, 0x22);
+    const NS_B: (u8, u8) = (0x11, 0x23);
+    const PHOTOS: u8 = 0x30;
+    const EMPTY: u8 = 0x31;
+    const POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
+
+    /// Harness: the tests that reach the integrity-failure `tracing::error!` callsite take this lock, so no parallel
+    /// test registers that callsite's interest while the logging test's subscriber is in scope (tracing caches a
+    /// callsite's interest globally). It orders tests; it changes no assertion.
+    static INTEGRITY_CALLSITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn callsite_lock() -> std::sync::MutexGuard<'static, ()> {
+        INTEGRITY_CALLSITE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An in-memory snapshot store of real encoded values; it counts snapshots (a refusal before any read opens none)
+    /// and can fail like a lost quorum.
+    #[derive(Default)]
+    struct Mem {
+        map: BTreeMap<Vec<u8>, Vec<u8>>,
+        snapshots: AtomicUsize,
+        down: bool,
+    }
+
+    struct MemSnap(BTreeMap<Vec<u8>, Vec<u8>>);
+
+    impl PolicySnapshot for MemSnap {
+        async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+            Ok(self.0.get(&key).cloned())
+        }
+    }
+
+    impl PolicyStateStore for Mem {
+        type Snapshot = MemSnap;
+        async fn snapshot(&self) -> Result<MemSnap, MdError> {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            if self.down {
+                return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
+            }
+            Ok(MemSnap(self.map.clone()))
+        }
+    }
+
+    impl Mem {
+        /// Stores `body` at `key` stamped as owned by `owner` (a foreign owner plants a misplaced record).
+        fn put<R: Record>(&mut self, owner: NamespaceScope, key: Vec<u8>, body: &R) {
+            let (kh, _) = validate_key(&key).unwrap();
+            let mut b = Vec::new();
+            body.encode_body(&mut b).unwrap();
+            let h = ValueHeader {
+                domain: R::DOMAIN,
+                family: R::FAMILY,
+                protection: ValueProtection::None,
+                schema_id: R::SCHEMA_ID,
+                schema_version: R::SCHEMA_VERSION,
+                flags: 0,
+                owner_tenant: *owner.tenant.as_bytes(),
+                owner_namespace: *owner.namespace.as_bytes(),
+                record_revision: 1,
+                required_caps: Vec::new(),
+                ext: Vec::new(),
+            };
+            let v = encode_value(&kh, &h, &b).unwrap();
+            // the value round-trips through CP-019's own reader before a test relies on it
+            decode_record::<R>(&key, &v).unwrap();
+            self.map.insert(key, v);
+        }
+    }
+
+    fn ns(s: (u8, u8)) -> NamespaceScope {
+        scope(s.0, s.1)
+    }
+
+    fn bucket(b: u8) -> BucketId {
+        BucketId::from_bytes([b; 16]).unwrap()
+    }
+
+    fn ctx(b: u8, bucket_gen: u64) -> BucketContext {
+        BucketContext {
+            bucket: bucket(b),
+            bucket_generation: BucketGeneration::new(bucket_gen).unwrap(),
+            pipeline_generation: PipelineGeneration::new(2).unwrap(),
+            deduplication: Selection::None,
+            compression: Selection::None,
+            encryption: BucketEncryptionSummary {
+                id: BucketEncryptionProfileId::from_bytes([0x0E; 16]).unwrap(),
+                mode: EncryptionSummary::None,
+                security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+            },
+        }
+    }
+
+    /// One bucket of `owner`: catalog, record, all S bucket stripes at `policy_gen`, and the document if any.
+    fn seed_bucket(
+        m: &mut Mem,
+        owner: (u8, u8),
+        name: &[u8],
+        b: u8,
+        policy_gen: u64,
+        doc: Option<&[u8]>,
+    ) {
+        let s = ns(owner);
+        m.put(
+            s,
+            BucketNameKey {
+                name: name.to_vec(),
+            }
+            .encode_in(&s)
+            .unwrap(),
+            &BucketNameEntry {
+                bucket_id: vec![b; 16],
+                owner_principal: vec![0x50; 16],
+                generation: 5,
+                encryption_profile: vec![0x0E; 16],
+            },
+        );
+        m.put(
+            s,
+            BucketRecordKey { bucket: bucket(b) }.encode_in(&s).unwrap(),
+            &BucketRecord {
+                bucket_id: vec![b; 16],
+                name: name.to_vec(),
+                owner_principal: vec![0x50; 16],
+                created_at_ns: 1,
+                versioning: Versioning::Enabled as i32,
+                encryption_profile: vec![0x0E; 16],
+                pipeline_generation: 2,
+                bucket_policy_generation: policy_gen,
+                state: BucketState::Active as i32,
+                context: ctx(b, 5).to_cbe_vec(),
+            },
+        );
+        for stripe in 0..16 {
+            m.put(
+                s,
+                PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(b)),
+                    stripe,
+                }
+                .encode_in(&s)
+                .unwrap(),
+                &PolicyStripe {
+                    policy_generation: policy_gen,
+                },
+            );
+        }
+        if let Some(d) = doc {
+            m.put(
+                s,
+                BucketPolicyDocumentKey { bucket: bucket(b) }
+                    .encode_in(&s)
+                    .unwrap(),
+                &PolicyDocument {
+                    document: d.to_vec(),
+                },
+            );
+        }
+    }
+
+    /// Namespace A: namespace stripes at 4, `photos` (policy 7, with a document), `empty` (policy 1, no document),
+    /// and credential 0x43's index row. Namespace B: its namespace stripes only.
+    fn seeded() -> Mem {
+        let mut m = Mem::default();
+        for (n, g) in [(NS_A, 4), (NS_B, 6)] {
+            for stripe in 0..16 {
+                m.put(
+                    ns(n),
+                    PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe,
+                    }
+                    .encode_in(&ns(n))
+                    .unwrap(),
+                    &PolicyStripe {
+                        policy_generation: g,
+                    },
+                );
+            }
+        }
+        seed_bucket(&mut m, NS_A, b"photos", PHOTOS, 7, Some(POLICY));
+        seed_bucket(&mut m, NS_A, b"empty", EMPTY, 1, None);
+        m.put(
+            ns(NS_A),
+            S3CredentialByIdKey {
+                credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+            &S3CredentialById {
+                access_key_id: AKID.as_bytes().to_vec(),
+            },
+        );
+        m
+    }
+
+    /// Test stand-ins: credential `AKID` at 3, principal 0x0F's mirror at 9, the tenant mirror at 2, all in A only.
+    struct Stand {
+        tenant: bool,
+    }
+
+    impl GuardStandIns for Stand {
+        fn credential_generation(
+            &self,
+            s: &NamespaceScope,
+            c: &CredentialId,
+            akid: &[u8],
+        ) -> Option<NonZeroU64> {
+            (*s == ns(NS_A) && c.as_bytes() == &[0x43; 16] && akid == AKID.as_bytes())
+                .then(|| NonZeroU64::new(3).unwrap())
+        }
+        fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
+            (*s == ns(NS_A) && p.as_bytes() == &[0x0F; 16]).then(|| NonZeroU64::new(9).unwrap())
+        }
+        fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
+            (self.tenant && *s == ns(NS_A)).then(|| NonZeroU64::new(2).unwrap())
+        }
+    }
+
+    /// LB node 0x4C is assigned to both namespaces (B needs an assigned member to reach its own reads).
+    struct Both;
+
+    impl ServiceAssignments for Both {
+        fn is_assigned(&self, p: &ServiceInstanceRef, s: &NamespaceScope) -> bool {
+            p.node.as_bytes()[0] == 0x4C && (*s == ns(NS_A) || *s == ns(NS_B))
+        }
+    }
+
+    fn adapter_both() -> LbAdapter<Endpoints, Both, ()> {
+        LbAdapter::new(Endpoints, Both, ())
+    }
+
+    fn req(e: u8, g: u64, keys: Vec<PolicyGuardKey>, bucket: Option<&[u8]>) -> ReadPolicyState {
+        ReadPolicyState {
+            endpoint: endpoint(e),
+            endpoint_generation: EndpointGeneration::new(g).unwrap(),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            guard_keys: keys,
+            bucket: bucket.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn all_kinds() -> Vec<PolicyGuardKey> {
+        vec![
+            PolicyGuardKey::NsPolicy { stripe: 3 },
+            PolicyGuardKey::BucketPolicy {
+                bucket: bucket(PHOTOS),
+            },
+            PolicyGuardKey::Credential {
+                credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            },
+            PolicyGuardKey::PrincipalMirror {
+                principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+            },
+            PolicyGuardKey::TenantMirror,
+        ]
+    }
+
+    fn present(g: u64) -> GuardRead {
+        GuardRead::Present(NonZeroU64::new(g).unwrap())
+    }
+
+    fn call<E: EndpointDirectory, S: ServiceAssignments, C>(
+        a: &LbAdapter<E, S, C>,
+        m: &Mem,
+        stand: &Stand,
+        p: &ServiceInstanceRef,
+        r: &ReadPolicyState,
+    ) -> Result<PolicyStateAnswer, nv_stx_errors::ErrorCode> {
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(r).unwrap();
+        run(a.read_policy_state(p, &bytes, m, stand))
+            .map(|b| nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(&b, r).unwrap())
+            .map_err(|e| e.code())
+    }
+
+    #[test]
+    fn preserve_every_guard_kind_and_the_owned_bucket_in_one_snapshot() {
+        let m = seeded();
+        let mut keys = all_kinds();
+        keys.push(PolicyGuardKey::NsPolicy { stripe: 3 }); // a repeated key is answered once
+        let r = req(0x45, 7, keys, Some(b"photos"));
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        let want: Vec<_> = all_kinds()
+            .into_iter()
+            .zip([4, 7, 3, 9, 2])
+            .map(|(k, g)| (k, present(g)))
+            .collect();
+        assert_eq!(a.guards, want);
+        assert_eq!(a.bucket, Some(ctx(PHOTOS, 5)));
+        assert_eq!(
+            a.bucket_policy,
+            Some(BucketPolicyState {
+                generation: NonZeroU64::new(7).unwrap(),
+                document: Some(POLICY.to_vec())
+            })
+        );
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            1,
+            "one snapshot for the whole answer"
+        );
+    }
+
+    #[test]
+    fn preserve_a_bucket_without_a_policy_and_no_bucket_named() {
+        let m = seeded();
+        let st = Stand { tenant: true };
+        let r = req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::BucketPolicy {
+                bucket: bucket(EMPTY),
+            }],
+            Some(b"empty"),
+        );
+        let a = call(&adapter_both(), &m, &st, &lb(), &r).unwrap();
+        assert_eq!(
+            a.guards,
+            vec![(
+                PolicyGuardKey::BucketPolicy {
+                    bucket: bucket(EMPTY)
+                },
+                present(1)
+            )]
+        );
+        assert_eq!(a.bucket, Some(ctx(EMPTY, 5)));
+        assert_eq!(
+            a.bucket_policy,
+            Some(BucketPolicyState {
+                generation: NonZeroU64::new(1).unwrap(),
+                document: None
+            })
+        );
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        let a = call(&adapter_both(), &m, &st, &lb(), &r).unwrap();
+        assert_eq!((a.bucket, a.bucket_policy), (None, None));
+    }
+
+    #[test]
+    fn deny_a_foreign_or_absent_bucket_name_is_concealed() {
+        let _g = callsite_lock();
+        let m = seeded();
+        let st = Stand { tenant: true };
+        let keys = vec![PolicyGuardKey::NsPolicy { stripe: 1 }];
+        // B's endpoint asks for A's bucket name: the same answer as a name that exists nowhere
+        let foreign = call(
+            &adapter_both(),
+            &m,
+            &st,
+            &lb(),
+            &req(0x46, 1, keys.clone(), Some(b"photos")),
+        )
+        .unwrap();
+        let nowhere = call(
+            &adapter_both(),
+            &m,
+            &st,
+            &lb(),
+            &req(0x46, 1, keys.clone(), Some(b"nosuch")),
+        )
+        .unwrap();
+        assert_eq!(
+            (foreign.bucket.clone(), foreign.bucket_policy.clone()),
+            (None, None)
+        );
+        assert_eq!(foreign.bucket_policy, nowhere.bucket_policy);
+        assert_eq!(
+            foreign.guards,
+            vec![(PolicyGuardKey::NsPolicy { stripe: 1 }, present(6))],
+            "B's own stripe"
+        );
+        // A's guard for A's bucket, asked through B's endpoint, has no record there: the uniform concealed refusal (i)
+        let r = req(
+            0x46,
+            1,
+            vec![PolicyGuardKey::BucketPolicy {
+                bucket: bucket(PHOTOS),
+            }],
+            None,
+        );
+        assert_eq!(
+            call(&adapter_both(), &m, &st, &lb(), &r),
+            Err(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN)
+        );
+        // PRESERVE pair: A's own endpoint gets it
+        let r = req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::BucketPolicy {
+                bucket: bucket(PHOTOS),
+            }],
+            None,
+        );
+        assert!(call(&adapter_both(), &m, &st, &lb(), &r).is_ok());
+    }
+
+    #[test]
+    fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
+        let m = seeded();
+        let st = Stand { tenant: true };
+        let k = || vec![PolicyGuardKey::NsPolicy { stripe: 3 }];
+        let a = LbAdapter::new(Endpoints, Assignments, ());
+        let nsa = auz::AUZ_SERVICE_NOT_ASSIGNED;
+        assert_eq!(
+            call(
+                &a,
+                &m,
+                &st,
+                &peer(0x4C, ServiceRole::Storage),
+                &req(0x45, 7, k(), None)
+            ),
+            Err(nsa)
+        );
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &req(0x47, 7, k(), None)),
+            Err(nsa),
+            "unknown endpoint"
+        );
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &req(0x45, 6, k(), None)),
+            Err(nsa),
+            "stale generation"
+        );
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &req(0x46, 1, k(), None)),
+            Err(nsa),
+            "unassigned namespace"
+        );
+        let folder = PolicyGuardKey::Folder {
+            bucket: bucket(PHOTOS),
+            prefix: nv_stx_types::FolderPrefix::new(b"reports/").unwrap(),
+        };
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &req(0x45, 7, vec![folder], None)),
+            Err(err::ERR_FEATURE_DISABLED)
+        );
+        let stripe16 = vec![PolicyGuardKey::NsPolicy { stripe: 16 }];
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &req(0x45, 7, stripe16, None)),
+            Err(err::ERR_MALFORMED_MESSAGE)
+        );
+        assert_eq!(
+            run(a.read_policy_state(&lb(), b"\x0a\x10\x45", &m, &st))
+                .unwrap_err()
+                .code(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            0,
+            "no read was made for any refusal"
+        );
+        // PRESERVE pair: the same adapter answers a well-formed, assigned request
+        assert!(call(&a, &m, &st, &lb(), &req(0x45, 7, k(), None)).is_ok());
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn deny_malformed_or_foreign_stored_state_fails_closed() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let photos = || {
+            req(
+                0x45,
+                7,
+                vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
+                Some(b"photos"),
+            )
+        };
+        let md = nv_stx_errors::md::MD_VALUE_MALFORMED;
+        // a catalog entry without its record
+        let mut m = seeded();
+        m.map.remove(
+            &BucketRecordKey {
+                bucket: bucket(PHOTOS),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+        );
+        assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
+        // the bucket stripe disagrees with the record's bucket_policy_generation
+        let mut m = seeded();
+        m.put(
+            ns(NS_A),
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bucket(PHOTOS)),
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+            &PolicyStripe {
+                policy_generation: 8,
+            },
+        );
+        assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
+        // a stripe value owned by namespace B (B's own correctly stamped value, which the encoder only builds at B's
+        // key), planted at A's key, is never read as A's
+        let mut m = seeded();
+        let stripe0 = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        };
+        let b_value = m.map[&stripe0.encode_in(&ns(NS_B)).unwrap()].clone();
+        m.map.insert(stripe0.encode_in(&ns(NS_A)).unwrap(), b_value);
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &r),
+            Err(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH)
+        );
+        // (ii) a structural key with no record (the tenant mirror is created with the namespace) stays malformed state
+        let m = seeded();
+        let r = req(0x45, 7, vec![PolicyGuardKey::TenantMirror], None);
+        assert_eq!(call(&a, &m, &Stand { tenant: false }, &lb(), &r), Err(md));
+        // PRESERVE pair: with the stand-in present the same request answers
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &r).unwrap().guards,
+            vec![(PolicyGuardKey::TenantMirror, present(2))]
+        );
+    }
+
+    /// nv-stx's owner ruling on #535 (F1): a caller-named ID with no record is (i), the one concealed refusal
+    /// `MD_GUARD_KEY_UNKNOWN` (`stale_generation`, refresh once), identical for an invented, a deleted and a foreign ID,
+    /// and never an error-level log; a present record that fails decode or the owner check stays (ii).
+    #[test]
+    fn a_caller_named_id_with_no_record_is_one_concealed_refusal() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let unknown = nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN;
+        let cred = |b: u8| PolicyGuardKey::Credential {
+            credential: CredentialId::from_bytes([b; 16]).unwrap(),
+        };
+        let log = Arc::new(ErrorLog::default());
+        let (invented, deleted, foreign, mirror, b_bucket, stale_index) =
+            tracing::subscriber::with_default(log.clone(), || {
+                tracing::callsite::rebuild_interest_cache();
+                let m = seeded();
+                // invented: no 0x45 row has ever existed for this ID
+                let invented = call(&a, &m, &st, &lb(), &req(0x45, 7, vec![cred(0x44)], None));
+                // deleted: credential 0x43's index row removed (a delete between LookupCredential and this read)
+                let mut gone = seeded();
+                gone.map.remove(
+                    &S3CredentialByIdKey {
+                        credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+                    }
+                    .encode_in(&ns(NS_A))
+                    .unwrap(),
+                );
+                let deleted = call(&a, &gone, &st, &lb(), &req(0x45, 7, vec![cred(0x43)], None));
+                // foreign: A's credential asked through B's endpoint
+                let foreign = call(&a, &m, &st, &lb(), &req(0x46, 1, vec![cred(0x43)], None));
+                // a principal whose mirror is absent (not a member of this namespace)
+                let other = PolicyGuardKey::PrincipalMirror {
+                    principal: PrincipalId::from_bytes([0x0E; 16]).unwrap(),
+                };
+                let mirror = call(&a, &m, &st, &lb(), &req(0x45, 7, vec![other], None));
+                // a bucket ID of another namespace asked through A's endpoint
+                let b_bucket = call(
+                    &a,
+                    &m,
+                    &st,
+                    &lb(),
+                    &req(
+                        0x45,
+                        7,
+                        vec![PolicyGuardKey::BucketPolicy {
+                            bucket: bucket(0x77),
+                        }],
+                        None,
+                    ),
+                );
+                // advisory 2: a stale 0x45 row for credential 0x44 that names 0x43's access key never answers with
+                // 0x43's generation
+                let mut stale = seeded();
+                stale.put(
+                    ns(NS_A),
+                    S3CredentialByIdKey {
+                        credential: CredentialId::from_bytes([0x44; 16]).unwrap(),
+                    }
+                    .encode_in(&ns(NS_A))
+                    .unwrap(),
+                    &S3CredentialById {
+                        access_key_id: AKID.as_bytes().to_vec(),
+                    },
+                );
+                let stale_index = call(
+                    &a,
+                    &stale,
+                    &st,
+                    &lb(),
+                    &req(0x45, 7, vec![cred(0x44)], None),
+                );
+                (invented, deleted, foreign, mirror, b_bucket, stale_index)
+            });
+        for (what, got) in [
+            ("invented", invented),
+            ("deleted", deleted),
+            ("foreign", foreign),
+            ("mirror", mirror),
+            ("other namespace's bucket", b_bucket),
+            ("stale index row", stale_index),
+        ] {
+            assert_eq!(got, Err(unknown), "{what}");
+        }
+        assert!(
+            log.0.lock().unwrap().is_empty(),
+            "(i) is never an error-level record: {:?}",
+            log.0.lock().unwrap()
+        );
+        // PRESERVE pair: the real credential and bucket answer
+        let m = seeded();
+        let ok = call(
+            &a,
+            &m,
+            &st,
+            &lb(),
+            &req(
+                0x45,
+                7,
+                vec![
+                    cred(0x43),
+                    PolicyGuardKey::BucketPolicy {
+                        bucket: bucket(PHOTOS),
+                    },
+                ],
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(ok.guards.len(), 2);
+    }
+
+    #[test]
+    fn a_store_failure_is_never_an_answer() {
+        let mut m = seeded();
+        m.down = true;
+        let r = req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
+            Some(b"photos"),
+        );
+        assert_eq!(
+            call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r),
+            Err(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn an_integrity_failure_is_logged_without_the_name_or_document() {
+        let _g = callsite_lock();
+        let mut m = seeded();
+        m.map.remove(
+            &BucketRecordKey {
+                bucket: bucket(PHOTOS),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+        );
+        let log = Arc::new(ErrorLog::default());
+        let r = req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
+            Some(b"photos"),
+        );
+        tracing::subscriber::with_default(log.clone(), || {
+            // harness: a parallel test may have cached this callsite's interest with no subscriber; recompute it now
+            // that this test's subscriber is in scope (the assertion below is unchanged)
+            tracing::callsite::rebuild_interest_cache();
+            assert!(call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).is_err());
+        });
+        let lines = log.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("endpoint=") && lines[0].contains("code="),
+            "{lines:?}"
+        );
+        // neither the bucket name ("photos" = 112, 104, 111, ...) nor the document reaches the record
+        let l = &lines[0];
+        assert!(
+            !l.contains("photos")
+                && !l.contains("112, 104, 111")
+                && !l.contains("nv-stx-bucket-policy"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn the_sealed_fixture_serves_read_policy_state() {
+        // XO ruling (3 November 2026): the principal and tenant mirrors come from the sealed fixture, end to end
+        let fx = fixture();
+        let a = LbAdapter::new(&fx, &fx, ());
+        let m = seeded();
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&req(
+            0x45,
+            7,
+            all_kinds(),
+            Some(b"photos"),
+        ))
+        .unwrap();
+        let r = req(0x45, 7, all_kinds(), Some(b"photos"));
+        let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
+            &run(a.read_policy_state(&lb(), &bytes, &m, &&fx)).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let want: Vec<_> = all_kinds()
+            .into_iter()
+            .zip([4, 7, 3, 9, 2])
+            .map(|(k, g)| (k, present(g)))
+            .collect();
+        assert_eq!(ans.guards, want);
+    }
 }

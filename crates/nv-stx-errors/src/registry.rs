@@ -300,7 +300,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/md/codes.v1.json"),
                 "MD_",
                 0x03u8,
-                20usize,
+                // 21 since SEAM-03 0.17 / SEAM-20 0.19 (MD_GUARD_KEY_UNKNOWN)
+                21usize,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),

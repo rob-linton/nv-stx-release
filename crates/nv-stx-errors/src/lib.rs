@@ -34,7 +34,7 @@ pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-20-errors-retries.md`).
-pub const SEAM_VERSION: &str = "0.17";
+pub const SEAM_VERSION: &str = "0.19";
 
 #[cfg(test)]
 mod tests {

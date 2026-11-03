@@ -1,8 +1,8 @@
 x-nv-stx-seam = "SEAM-03"
-x-nv-stx-seam-version = "0.16"
+x-nv-stx-seam-version = "0.17"
 
 # SEAM-03 metadata-store codes, domain 0x03 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
-# Meanings and table order: SEAM-03 §6 (ordinals 1-20 in that order). Kind, retry and effect: SEAM-20 §3.6 MD table
+# Meanings and table order: SEAM-03 §6 (ordinals 1-21 in that order; 21 since SEAM-03 0.17). Kind, retry and effect: SEAM-20 §3.6 MD table
 # (MD_VALUE_MALFORMED on the MD_OWNERSHIP_MISMATCH / MD_KEY_MALFORMED row: integrity_failure / no / none, accepting
 # SEAM-03 §6's proposal). Names, ordinals and kinds are append-only (INV-ERR-03).
 # Concealed rendering of MD_SCOPE_VIOLATION and MD_OWNERSHIP_MISMATCH is the renderers' job (SEAM-20 §3.9).
@@ -271,3 +271,16 @@ message        = "The metadata operation deadline expired."
 status         = "active"
 since          = "0.1"
 source         = "SEAM-03 §6 (after the commit request was sent, MD_AMBIGUOUS_COMMIT is raised instead); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_GUARD_KEY_UNKNOWN"
+ordinal        = 21
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "md.guard_key_unknown"
+message        = "A requested policy guard has no record in this namespace; refresh and retry once."
+status         = "active"
+since          = "0.17"
+source         = "SEAM-03 §6, §3.16 skeleton item (d) (0.17; nv-stx owner ruling of 3 November 2026: a caller-named ID with no record is a uniform concealed refusal, not corruption); SEAM-20 §3.6"

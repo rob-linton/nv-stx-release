@@ -22,7 +22,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
-use nv_stx_types::{PolicyGuardSet, PublicVersionSelector, VersionKind};
+use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, VersionKind};
 
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
@@ -463,20 +463,71 @@ impl RecordKey for PublicationMarkerKey {
     }
 }
 
-impl RecordKey for PolicyStripeKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+impl ReadSetKey for PolicyStripeKey {
+    const FAMILY: u8 = FAMILY_POLICY_STRIPE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         if self.stripe >= STRIPES {
             return Err(MdCodecError::KeyMalformed("policy stripe outside 0..S").into());
         }
-        let mut k = scope.key(FAMILY_POLICY_STRIPE)?;
         match self.scope {
             StripeScope::Namespace => k.u8(STRIPE_SCOPE_NAMESPACE).id_or_zero(None)?,
             StripeScope::Bucket(b) => k.u8(STRIPE_SCOPE_BUCKET).id(b.as_bytes())?,
         }
         .u16(self.stripe);
-        Ok(k.finish()?)
+        Ok(())
     }
 }
+
+/// A namespace-domain key of the `ReadPolicyState` read set: one tail writer behind both [`RecordKey::encode`] (under
+/// a `MetadataScope`) and [`NamespaceKey::encode_in`] (under an endpoint's `NamespaceScope`), so the two give the same
+/// bytes by construction.
+trait ReadSetKey {
+    const FAMILY: u8;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError>;
+}
+
+/// SEAM-03 0.17 (§3.16 skeleton item (d), OD-MD-30): a typed key CP-019's LB adapter builds under the endpoint's
+/// `(tenant, namespace)` after the §3.16 acceptance rule, with no `MetadataScope`. A key confers no authority (only
+/// CP-019 holds TiKV credentials), and every value read under it still passes the §3.5 owner check (INV-MD-05).
+pub trait NamespaceKey: RecordKey {
+    /// The key bytes under `ns`: exactly what [`RecordKey::encode`] gives under a scope of `ns`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` or `MD_BOUND_EXCEEDED` from the key codec.
+    fn encode_in(&self, ns: &NamespaceScope) -> Result<Vec<u8>, MdError>;
+}
+
+macro_rules! read_set_key {
+    ($($key:ty),* $(,)?) => {$(
+        impl RecordKey for $key {
+            fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+                let mut k = scope.key(<$key as ReadSetKey>::FAMILY)?;
+                self.tail(&mut k)?;
+                Ok(k.finish()?)
+            }
+        }
+        impl NamespaceKey for $key {
+            fn encode_in(&self, ns: &NamespaceScope) -> Result<Vec<u8>, MdError> {
+                // SEAM-03 INV-MD-06 OD-MD-30: the same typed builder; the namespace comes from the caller's endpoint
+                let mut k = KeyBuf::namespace(
+                    ns.tenant.as_bytes(),
+                    ns.namespace.as_bytes(),
+                    <$key as ReadSetKey>::FAMILY,
+                )?;
+                self.tail(&mut k)?;
+                Ok(k.finish()?)
+            }
+        }
+    )*};
+}
+
+read_set_key!(
+    PolicyStripeKey,
+    BucketNameKey,
+    BucketRecordKey,
+    BucketPolicyDocumentKey,
+    S3CredentialByIdKey,
+);
 
 impl RecordKey for VersionReleaseRowKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
@@ -665,15 +716,15 @@ impl core::fmt::Debug for BucketNameKey {
     }
 }
 
-impl RecordKey for BucketNameKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+impl ReadSetKey for BucketNameKey {
+    const FAMILY: u8 = FAMILY_BUCKET_NAME_CATALOG;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         // SEAM-03 INV-MD-09: R14's name bound holds for the key too; an empty or long name never forms a key
         if self.name.is_empty() || self.name.len() > policy_state::MAX_BUCKET_NAME_LEN {
             return Err(MdCodecError::KeyMalformed("bucket name is not 1..=63 bytes").into());
         }
-        let mut k = scope.key(FAMILY_BUCKET_NAME_CATALOG)?;
         k.esc(&self.name);
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -683,11 +734,11 @@ pub struct BucketRecordKey {
     pub bucket: BucketId,
 }
 
-impl RecordKey for BucketRecordKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_BUCKET_RECORD)?;
+impl ReadSetKey for BucketRecordKey {
+    const FAMILY: u8 = FAMILY_BUCKET_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.bucket.as_bytes())?;
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -698,13 +749,13 @@ pub struct BucketPolicyDocumentKey {
     pub bucket: BucketId,
 }
 
-impl RecordKey for BucketPolicyDocumentKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_POLICY_DOCUMENT)?;
+impl ReadSetKey for BucketPolicyDocumentKey {
+    const FAMILY: u8 = FAMILY_POLICY_DOCUMENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.u8(policy_state::POLICY_DOC_SCOPE_BUCKET)
             .id(self.bucket.as_bytes())?
             .u8(policy_state::POLICY_DOC_KIND_BUCKET_POLICY);
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -714,11 +765,11 @@ pub struct S3CredentialByIdKey {
     pub credential: CredentialId,
 }
 
-impl RecordKey for S3CredentialByIdKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_S3_CREDENTIAL_BY_ID)?;
+impl ReadSetKey for S3CredentialByIdKey {
+    const FAMILY: u8 = FAMILY_S3_CREDENTIAL_BY_ID;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.credential.as_bytes())?;
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
