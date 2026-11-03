@@ -963,7 +963,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-16 | How a namespace selects Windows ACL mode | (a): an authorization-model change is a migration, never a toggle | M1 with SEAM-02 | open |
 | OD-AUZ-17 | Value-schema ownership split with MD for AUZ record families | AUZ owns logical schemas and descriptor/SID-mapping schema; MD owns key bytes and storage (reader … | M0 with SEAM-03 | open |
 | OD-AUZ-18 | Card versus console authority on the shared `/v1/system/` prefix (DIST §6 L147) | Every token is audience-bound (`NodeMgmt`, `ClusterMgmt`, `ConsoleMgmt`, `Recovery`); `Audience::Dev` retired; `Audience::Kms(KeyAuthorityId)` for assertions only; SEAM-17 owns the text forms | M0 with SEAM-02, SEAM-17, SEAM-23 | closed in draft |
-| OD-AUZ-19 | Behaviour when CP-018 is absent but CP-021 is installed | Refuse S3 readiness until a configured evaluator is admitted; requests 503 | M0 | open |
+| OD-AUZ-19 | Behaviour when a namespace's selected authorization provider (CP-018 or another) is absent but CP-021 is installed | Refuse S3 readiness until that provider is admitted; requests 503, never owner-only (an explicit none is served by owner-only, §3.11.1) | M0 | open |
 | OD-AUZ-20 | First login of an unmapped external identity | (a) default; (b) per realm, off by default, never auto-active | M1 | open |
 | OD-AUZ-21 | Signing-key grant lifetime for long presigned URLs | as §3.8, with credential guard read per request | M0 with SEAM-07 | open |
 | OD-AUZ-22 | Future confidential owner trust/key policy | reserved constraint and extension field; policy defined by the confidential phase (CONF) | Confidential C0 | open |
@@ -974,6 +974,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-27 | `KmsAdminAssertion` and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a): this seam owns it; roles `system.kms-admin` and `node.kms-officer` (node authority, so officers act while TiKV or CP-023 are down); signed with the minter's `svc` leaf (SEAM-13 §3.19.1 `authz-assertion`); signer check ships only with CT-ID-52 | M0 with SEAM-22, SEAM-17, SEAM-13 | closed in draft |
 | OD-AUZ-28 | Guarding absence: binding a guard key with no record (SEAM-03 `GuardRead::Absent`) | (b): never bound absent; non-folder kinds exist by construction (mirrors at the current administrative generation, fenced two-step creation); a folder create or delete bumps the nearest explicit ancestor's guard or `BucketPolicy` | M0 with SEAM-03 | open |
 | OD-AUZ-29 | Ring availability: storage restart while the ring holder is unreachable | (a) no local persistence, with (c) verifier HA; (b) a TPM-sealed local ring cache is the fallback; operator decides | M1 (operator) | open |
+| OD-AUZ-30 | Namespace-scope rights with no authorization provider | Closed: XO ruling D38.1 under operator directive D38. Only the namespace owner (tenant root) may `CreateBucket`; `ListBuckets` filtered to owned buckets; all else denied | M0 (operator) | closed |
 
 ### SEAM-15 KEY: KeyProvider and nv-stx-kms client
 
