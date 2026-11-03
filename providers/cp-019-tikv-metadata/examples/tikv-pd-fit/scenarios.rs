@@ -768,6 +768,12 @@ impl GuardStandIns for S9StandIns {
     fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
         (*s == self.a).then_some(NonZeroU64::MIN.saturating_add(1))
     }
+    // the namespace owner stand-in (SEAM-03 0.18): A's tenant root principal is 0x5B; B holds none
+    fn namespace_owner(&self, s: &NamespaceScope) -> Option<PrincipalId> {
+        (*s == self.a)
+            .then(|| PrincipalId::from_bytes([0x5B; 16]).ok())
+            .flatten()
+    }
 }
 
 /// S9: namespace A's policy-state records written raw (the run's bucket, catalog entry under a run-scoped name,
@@ -955,6 +961,14 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     if ans.bucket_policy != Some(want_policy) {
         return Err("A bucket policy differs".into());
     }
+    // the owners (SEAM-03 0.18): the one both stored bucket records name, and A's tenant root principal
+    let owner = |b: u8| PrincipalId::from_bytes([b; 16]).map_err(|e| format!("{e:?}"));
+    if ans.bucket_owner != Some(owner(0x50)?) || ans.namespace_owner != Some(owner(0x5B)?) {
+        return Err(format!(
+            "A owners {:?} {:?}",
+            ans.bucket_owner, ans.namespace_owner
+        ));
+    }
     // DENY: B's endpoint, the same bucket name: concealed, while B's own stripe still answers (the paired positive)
     put_owned(
         raw,
@@ -974,8 +988,12 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     let b_ans = ask(request(0x46, 1, b_keys.clone(), Some(name.clone()))?)
         .await?
         .map_err(|c| format!("B refused its own read: {c:?}"))?;
-    if b_ans.bucket.is_some() || b_ans.bucket_policy.is_some() {
+    if b_ans.bucket.is_some() || b_ans.bucket_policy.is_some() || b_ans.bucket_owner.is_some() {
         return Err("B saw A's bucket".into());
+    }
+    // DENY (SEAM-03 0.18): A's tenant root never reaches B (B holds none: absent, never A's value)
+    if b_ans.namespace_owner.is_some() {
+        return Err("B saw a namespace owner".into());
     }
     if b_ans.guards != vec![(b_keys[0].clone(), gen_(6)?)] {
         return Err(format!("B guards {:?}", b_ans.guards));

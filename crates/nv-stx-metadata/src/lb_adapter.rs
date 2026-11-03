@@ -673,6 +673,12 @@ pub struct PolicyStateAnswer {
     pub bucket: Option<BucketContext>,
     /// `Some` exactly when `bucket` is (0.16, D13): an owned bucket's policy state, never one of a concealed bucket.
     pub bucket_policy: Option<BucketPolicyState>,
+    /// `Some` exactly when `bucket` is (0.18): the answered bucket's `owner_principal`, which its catalog entry and
+    /// record agree on. Fenced by `BucketPolicy(bucket)`.
+    pub bucket_owner: Option<PrincipalId>,
+    /// The tenant root principal of the endpoint's namespace at the read timestamp (0.18; XO OD-AUZ-30 ruling).
+    /// `None`: no value is held, and nv-stx-lb denies every namespace-scope action. Fenced by `TenantMirror(ns)`.
+    pub namespace_owner: Option<PrincipalId>,
 }
 
 impl PolicyStateAnswer {
@@ -727,6 +733,14 @@ impl PolicyStateAnswer {
     /// its generation.
     fn check_bucket_policy(&self) -> Result<(), ShapeReject> {
         const OP: &str = "ReadPolicyState";
+        // SEAM-03 INV-MD-34: (0.18) the owner travels exactly with an answered (owned) bucket, never with a
+        // concealed one
+        if self.bucket.is_some() != self.bucket_owner.is_some() {
+            return Err(ShapeReject::shape(
+                OP,
+                "bucket_owner is not present exactly with the bucket",
+            ));
+        }
         let (bucket, policy) = match (&self.bucket, &self.bucket_policy) {
             (None, None) => return Ok(()),
             (Some(b), Some(p)) => (b, p),

@@ -155,7 +155,14 @@ fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
         guards,
         bucket: None,
         bucket_policy: None,
+        bucket_owner: None,
+        namespace_owner: None,
     }
+}
+
+/// A principal ID (SEAM-03 0.18 owners).
+fn owner(b: u8) -> PrincipalId {
+    PrincipalId::from_bytes([b; 16]).unwrap()
 }
 
 /// The D13 policy state of an answered bucket (SEAM-03 0.16).
@@ -200,7 +207,9 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
     let with = |bucket: Option<BucketContext>| PolicyStateAnswer {
         guards: guards.clone(),
         bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
+        bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
         bucket,
+        namespace_owner: Some(owner(0x52)),
     };
     // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
     assert!(with(Some(ctx.clone())).check_against(&named).is_ok());
@@ -234,8 +243,10 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
     let answer = |bucket: Option<BucketContext>, p: Option<BucketPolicyState>, bucket_gen| {
         PolicyStateAnswer {
             guards: guards(bucket_gen),
+            bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
             bucket,
             bucket_policy: p,
+            namespace_owner: None,
         }
     };
     let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
@@ -306,6 +317,8 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         )],
         bucket: Some(ctx),
         bucket_policy: Some(policy(9, None)),
+        bucket_owner: Some(owner(0x51)),
+        namespace_owner: None,
     };
     assert!(a.check_against(&other).is_ok());
     // the document is never rendered
@@ -398,4 +411,47 @@ fn ct_md_65_read_policy_state_bucket_name_never_reaches_debug() {
     let shown = format!("{:?}", req(keys(2), Some(b"payroll-archive".to_vec())));
     assert!(!shown.contains("payroll"), "bucket name leaked: {shown}");
     assert!(shown.contains("bucket_len: Some(15)"), "{shown}");
+}
+
+/// SEAM-03 0.18: `bucket_owner` travels exactly with an answered (owned) bucket, and `namespace_owner` is independent
+/// of the bucket (present or absent in any answer).
+#[test]
+fn ct_md_65_policy_state_owners() {
+    let ctx = bucket_context();
+    let named = req(readable_kinds(), Some(b"photos".to_vec()));
+    let guards: Vec<_> = readable_kinds()
+        .into_iter()
+        .map(|k| (k, present(3)))
+        .collect();
+    let a = |bucket: Option<BucketContext>, bo: Option<PrincipalId>, no: Option<PrincipalId>| {
+        PolicyStateAnswer {
+            guards: guards.clone(),
+            bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
+            bucket,
+            bucket_owner: bo,
+            namespace_owner: no,
+        }
+    };
+    // PRESERVE: an owned bucket with its owner, with and without a namespace owner
+    let ok = a(Some(ctx.clone()), Some(owner(0x51)), Some(owner(0x52)));
+    assert!(ok.check_against(&named).is_ok());
+    let ok = a(Some(ctx.clone()), Some(owner(0x51)), None);
+    assert!(ok.check_against(&named).is_ok());
+    // PRESERVE: a concealed bucket with only the namespace owner, and with neither
+    assert!(
+        a(None, None, Some(owner(0x52)))
+            .check_against(&named)
+            .is_ok()
+    );
+    assert!(a(None, None, None).check_against(&named).is_ok());
+    // DENY: a concealed bucket never carries an owner (it would confirm the name exists), and an answered bucket
+    // always does
+    let e = a(None, Some(owner(0x51)), None)
+        .check_against(&named)
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("bucket_owner"), "{e:?}");
+    let e = a(Some(ctx), None, Some(owner(0x52)))
+        .check_against(&named)
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("bucket_owner"), "{e:?}");
 }

@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.17
+// x-nv-stx-seam-version: 0.18
 //
 // SEAM-03 §3.6.3 / §3.6.11 (0.13): the RecordDirectory `0x22` value body v1 (`schema_id` 0x0307, `schema_version` 1).
 // One entry per record a published manifest references, written in the publication transaction at SEAM-05 E9 from the

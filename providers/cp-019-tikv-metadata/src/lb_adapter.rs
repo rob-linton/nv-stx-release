@@ -30,14 +30,13 @@ use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey,
 };
 use nv_stx_metadata::records::policy_state::{
-    BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, assemble_bucket,
+    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
+    assemble_bucket,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId};
-use nv_stx_types::{
-    BucketContext, NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole,
-};
+use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -106,6 +105,9 @@ pub trait GuardStandIns: Send + Sync {
     ) -> Option<NonZeroU64>;
     /// The namespace mirror of the tenant policy generation.
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64>;
+    /// The tenant root principal of `scope`'s namespace (SEAM-03 0.18; SEAM-14 §3.3 `TenantRecord.root_principal`,
+    /// fenced by `TenantMirror(ns)`); `None` when no value is held.
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId>;
 }
 
 /// The adapter server over its ports.
@@ -287,14 +289,21 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C> LbAdapter<E, S, C> {
                     read_guard(&mut snap, &scope, k, stand_ins).await?,
                 ));
             }
-            let (bucket, bucket_policy) = match (&req.bucket, name_key) {
-                (Some(name), Some(key)) => read_bucket(&mut snap, &scope, name, key).await?,
-                _ => (None, None),
+            let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
+                (Some(name), Some(key)) => match read_bucket(&mut snap, &scope, name, key).await? {
+                    Some((a, p)) => (Some(a.context), Some(p), Some(a.owner)),
+                    None => (None, None, None),
+                },
+                _ => (None, None, None),
             };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
                 bucket_policy,
+                bucket_owner,
+                // SEAM-03 INV-MD-02 OD-MD-29: (0.18) looked up by the endpoint's own scope, never a caller-named ID;
+                // no value is an absent field, and nv-stx-lb then denies every namespace-scope action
+                namespace_owner: stand_ins.namespace_owner(&scope),
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -418,17 +427,17 @@ fn guard_key_unknown() -> NvStxError {
     error(md::MD_GUARD_KEY_UNKNOWN)
 }
 
-/// The named bucket's context and policy state, or the concealed `(None, None)` when the name is not a bucket of the
-/// endpoint's namespace (SEAM-03 §3.16, owner ruling C5).
+/// The named bucket's context and owner (0.18) with its policy state, or the concealed `None` when the name is not a
+/// bucket of the endpoint's namespace (SEAM-03 §3.16, owner ruling C5).
 async fn read_bucket<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<(Option<BucketContext>, Option<BucketPolicyState>), MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let id: [u8; 16] = catalog
         .bucket_id
@@ -440,7 +449,7 @@ async fn read_bucket<P: PolicySnapshot>(
     let record = read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket }.encode_in(scope)?)
         .await?
         .ok_or_else(malformed)?;
-    let context = assemble_bucket(name, &catalog, &record)?;
+    let assembled = assemble_bucket(name, &catalog, &record)?;
     let stripe = read_record::<PolicyStripe, _>(
         snap,
         PolicyStripeKey {
@@ -462,13 +471,13 @@ async fn read_bucket<P: PolicySnapshot>(
     )
     .await?
     .map(|d| d.document);
-    Ok((
-        Some(context),
-        Some(BucketPolicyState {
+    Ok(Some((
+        assembled,
+        BucketPolicyState {
             generation,
             document,
-        }),
-    ))
+        },
+    )))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

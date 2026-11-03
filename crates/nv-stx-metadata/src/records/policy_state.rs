@@ -18,6 +18,7 @@ use super::publication::{Body, bad, id, in_range, required_enum};
 use crate::error::MdCodecError;
 use nv_stx_types::BucketContext;
 use nv_stx_types::canon::Cbe;
+use nv_stx_types::id::PrincipalId;
 use std::fmt;
 
 /// `schema_version` of each body here (their own, not the publication bodies').
@@ -241,10 +242,20 @@ impl Body for S3CredentialById {
     }
 }
 
-/// The `BucketContext` a `ReadPolicyState` answer carries for `requested_name`, from the catalog entry and the record
-/// read at one timestamp (§3.6.1 / §3.16, owner ruling C2). It refuses, with `MD_VALUE_MALFORMED`, a pair that
-/// disagrees: a record of another bucket ID or name, another encryption profile, a `context.bucket_generation` other
-/// than the catalog `generation`, or a record that is not `Active` (a catalog entry exists only while its bucket is).
+/// What `ReadPolicyState` answers for an owned bucket (§3.16): its `BucketContext` and, since SEAM-03 0.18, its owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssembledBucket {
+    pub context: BucketContext,
+    /// The `owner_principal` the catalog entry and the record agree on (R14, 0.18).
+    pub owner: PrincipalId,
+}
+
+/// The `BucketContext` and owner a `ReadPolicyState` answer carries for `requested_name`, from the catalog entry and
+/// the record read at one timestamp (§3.6.1 / §3.16, owner ruling C2). It refuses, with `MD_VALUE_MALFORMED`, a pair
+/// that disagrees: a record of another bucket ID or name, another owner (0.18), another encryption profile, a
+/// `context.bucket_generation` other than the catalog `generation`, or a record that is not `Active` (a catalog entry
+/// exists only while its bucket is; SEAM-02 §3.15 releases the name at the `Deleting` commit, so this is corruption,
+/// never a race).
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` naming the first disagreement, or a body that breaks R13/R14.
@@ -252,7 +263,7 @@ pub fn assemble_bucket(
     requested_name: &[u8],
     catalog: &BucketNameEntry,
     record: &BucketRecord,
-) -> Result<BucketContext, MdCodecError> {
+) -> Result<AssembledBucket, MdCodecError> {
     catalog.check()?;
     record.check()?;
     // SEAM-03 INV-MD-05: the catalog entry and the record describe one bucket
@@ -261,6 +272,10 @@ pub fn assemble_bucket(
     }
     if record.name != requested_name {
         return Err(bad("record name differs from the catalog key"));
+    }
+    // SEAM-03 INV-MD-38: (0.18) the owner the LB's owner-only evaluator acts on is one both records name
+    if record.owner_principal != catalog.owner_principal {
+        return Err(bad("record owner_principal differs from the catalog entry"));
     }
     if record.encryption_profile != catalog.encryption_profile {
         return Err(bad(
@@ -277,7 +292,18 @@ pub fn assemble_bucket(
             "context bucket_generation differs from the catalog generation",
         ));
     }
-    Ok(ctx)
+    // R1 (checked above) makes it 16 non-zero bytes; the conversion cannot fail on a checked body
+    let owner: [u8; 16] = catalog
+        .owner_principal
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad("owner_principal is not a 16-byte non-zero id"))?;
+    let owner = PrincipalId::from_bytes(owner)
+        .map_err(|_| bad("owner_principal is not a 16-byte non-zero id"))?;
+    Ok(AssembledBucket {
+        context: ctx,
+        owner,
+    })
 }
 
 #[cfg(test)]
