@@ -6,12 +6,14 @@
 //! refused with its exact dotted path, and mode, development epoch, `[enrollment]` and console settings can never be
 //! set here (they are simply not keys of this schema).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use toml::{Table, Value};
+
+use crate::layering::{ConfigValue, KeyPath};
 
 /// The schema tag every bootstrap file names first.
 pub const SCHEMA: &str = "nv-stx.node-bootstrap.v1";
@@ -283,6 +285,62 @@ impl NodeBootstrap {
             development,
             time,
         })
+    }
+
+    /// The L3 layer input (SEAM-19 §3.10): every configuration key this file set or defaulted, at its
+    /// [`DECLARED_KEYS`] path (`schema` is the format tag, not a key). Absent topology tags are absent here too.
+    pub fn layer_values(&self) -> BTreeMap<KeyPath, ConfigValue> {
+        let mut out = BTreeMap::new();
+        let mut put = |path: &str, v: ConfigValue| {
+            // every path here is a DECLARED_KEYS path, which KeyPath accepts (a test pins it)
+            if let Ok(k) = KeyPath::new(path) {
+                out.insert(k, v);
+            }
+        };
+        let s = |v: &str| ConfigValue::String(v.to_owned());
+        // TOML integers are i64, so a parsed budget always fits; the default constants are small
+        let int = |n: NonZeroU64| ConfigValue::Integer(i64::try_from(n.get()).unwrap_or(i64::MAX));
+        put("instance_id", s(&self.instance_id));
+        for (k, v) in [
+            ("topology.site", &self.topology.site),
+            ("topology.rack", &self.topology.rack),
+            ("topology.server", &self.topology.server),
+            ("topology.power-domain", &self.topology.power_domain),
+        ] {
+            if let Some(v) = v {
+                put(k, s(v));
+            }
+        }
+        put(
+            "management.bind",
+            ConfigValue::StringList(
+                self.management
+                    .bind
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+        );
+        put("management.interface", s(&self.management.interface));
+        put(
+            "management.local_socket",
+            ConfigValue::Bool(self.management.local_socket),
+        );
+        put("resources.preset", s(&self.resources.preset.to_string()));
+        put(
+            "resources.state_budget_bytes",
+            int(self.resources.state_budget_bytes),
+        );
+        put(
+            "resources.staging_budget_bytes",
+            int(self.resources.staging_budget_bytes),
+        );
+        put(
+            "development.dedicated_card",
+            ConfigValue::Bool(self.development.dedicated_card),
+        );
+        put("time.servo_owner", s(&self.time.servo_owner));
+        out
     }
 }
 
