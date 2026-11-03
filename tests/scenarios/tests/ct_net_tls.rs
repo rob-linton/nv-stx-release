@@ -561,23 +561,25 @@ fn ct_net_46_bed_file_identity_is_never_a_default() {
             .to_string_lossy()
             .into_owned();
         let m: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        if let Some(ws) = m.get("workspace").and_then(|w| w.get("dependencies")) {
-            if let Some(net) = ws.get("nv-stx-net") {
-                assert!(
-                    !enables(net),
-                    "{rel}: [workspace.dependencies] nv-stx-net enables {FEATURE}"
-                );
-            }
+        if let Some(net) = m
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .and_then(|d| d.get("nv-stx-net"))
+        {
+            assert!(
+                !enables(net),
+                "{rel}: [workspace.dependencies] nv-stx-net enables {FEATURE}"
+            );
         }
         for (kind, table) in dep_tables(&m) {
-            if let Some(net) = table.get("nv-stx-net") {
-                if enables(net) {
-                    assert_eq!(
-                        kind, "dev",
-                        "{rel}: a {kind} dependency enables nv-stx-net/{FEATURE}"
-                    );
-                    dev_enablers.push(rel.clone());
-                }
+            if let Some(net) = table.get("nv-stx-net")
+                && enables(net)
+            {
+                assert_eq!(
+                    kind, "dev",
+                    "{rel}: a {kind} dependency enables nv-stx-net/{FEATURE}"
+                );
+                dev_enablers.push(rel.clone());
             }
         }
         let Some(features) = m.get("features").and_then(|f| f.as_table()) else {
