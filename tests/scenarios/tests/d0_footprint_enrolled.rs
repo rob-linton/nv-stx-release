@@ -1,7 +1,9 @@
 //! WP-D0-20 task 5 (MASTER_PLAN S1.20): the enrolled profiles, `tests/benchmarks/dev0-footprint/enrolled.py` (the
 //! enrolled half of CT-CON-12; SEAM-19 §3.23; SEAM-23's channel footprint). Lane nv-stx2, 3 November 2026; reworked
-//! after nv-stx3's SEAM-23 review of #526 (F1-F3 and the renewal count).
+//! after nv-stx3's SEAM-23 review of #526 (F1-F3 and the renewal count, then F5).
 //! - **PRESERVE:**
+//!   - F5: the envelope uses the heartbeat each window recorded from the card (10 s → 60 intervals, 120 s → 5), with
+//!     or without a matching run-definition expectation;
 //!   - a 600 s `enrolled-maintenance` window at a 30 s heartbeat has a 20 × 4 KiB envelope, and exactly 81 920 bytes is
 //!     within;
 //!   - 610 s counts 21 intervals;
@@ -9,6 +11,9 @@
 //!   - a tighter run definition is honoured;
 //!   - the figures are reported, never scored against the idle budgets.
 //! - **DENY:**
+//!   - F5: a run definition whose heartbeat disagrees with a window's recorded one is refused (exit 2), a window
+//!     without a recorded heartbeat is `unavailable`, and a recorded value outside 10-120 s or without a source is
+//!     refused;
 //!   - 81 921 bytes exceeds;
 //!   - F1: a window whose counter is in packets is `unavailable`, never within, whatever the run definition says;
 //!   - F2: a run definition that loosens 4096 or 16384 is refused;
@@ -61,7 +66,8 @@ fn window(state: &str, value: Option<u64>, unit: &str, renewals: u64, noisy: boo
         Some(b) => json!({"value": b, "method": "network.source delta", "unit": unit}),
         None => json!({"unavailable": "no network observation source", "unit": null}),
     };
-    json!({"state": state, "status": "ok", "window_s": 600.0, "renewals_in_window": renewals,
+    json!({"state": state, "label": "w", "status": "ok", "window_s": 600.0, "renewals_in_window": renewals,
+           "channel_heartbeat": {"heartbeat_s": 30, "source": "agent effective config"},
            "noise": {"noncore_busy_s_per_s": if noisy { 0.01 } else { 0.0 }, "steal_s_per_s": 0.0},
            "metrics": {"network_packets": net, "cpu_s_per_s": {"value": 0.002},
                        "wakeups_per_s": {"value": 0.05}, "rss_bytes": {"value": 9_000_000},
@@ -206,6 +212,74 @@ fn an_enrolled_window_without_a_source_or_with_background_is_not_a_pass() {
     assert_eq!(doc["profiles"][em]["windows_nodata"], 1);
     assert_eq!(doc["profiles"][em]["channel"], "unavailable");
     assert_eq!(doc["ignored_windows"], 1, "enabled-empty is footprint.py's");
+}
+
+/// F5 (nv-stx3): the envelope is computed from the heartbeat the window recorded from the card, never from the run
+/// definition, which only states what it expects.
+#[test]
+fn f5_the_heartbeat_is_the_cards_recorded_one() {
+    let em = "enrolled-maintenance";
+    let with_hb = |bytes: u64, hb: u64| {
+        let mut w = window(em, Some(bytes), "bytes", 0, false);
+        w["channel_heartbeat"]["heartbeat_s"] = json!(hb);
+        w
+    };
+    let mut no_expect = run();
+    no_expect["channel"] = json!({});
+    // PRESERVE: with no run-definition heartbeat the recorded one judges, and it drives the envelope both ways:
+    // 600 s at 10 s is 60 intervals, at 120 s only 5
+    let ws = json!([
+        with_hb(81_920, 30),
+        with_hb(245_760, 10),
+        with_hb(20_480, 120),
+        with_hb(81_920, 120)
+    ]);
+    let (rc, doc, err) = score(&no_expect, &ws);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        verdicts(&doc, em),
+        [
+            "within declared envelope",
+            "within declared envelope",
+            "within declared envelope",
+            "exceeds declared envelope"
+        ]
+    );
+    let ch = &doc["profiles"][em]["windows"][3]["channel"];
+    assert_eq!(ch["heartbeat_s"], 120);
+    assert_eq!(ch["envelope_bytes"], 20_480);
+    assert_eq!(ch["heartbeat_source"], "agent effective config");
+    // a matching expectation is accepted
+    let (rc, _, err) = score(&run(), &json!([with_hb(81_920, 30)]));
+    assert_eq!(rc, 0, "{err}");
+    // DENY: a stale run definition (10 s) cannot loosen a card at 120 s: the scoring is refused, never judged 12x wider
+    let mut stale = run();
+    stale["channel"]["heartbeat_s"] = json!(10);
+    let (rc, doc, err) = score(&stale, &json!([with_hb(81_920, 120)]));
+    assert_eq!(rc, 2, "{doc}");
+    assert!(err.contains("run definition expects 10"), "{err}");
+    // DENY: a window without the recorded heartbeat is unavailable, never a pass, even with a run definition
+    let mut w = window(em, Some(1), "bytes", 0, false);
+    w.as_object_mut().unwrap().remove("channel_heartbeat");
+    let (rc, doc, err) = score(&run(), &json!([w]));
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(verdicts(&doc, em), ["unavailable"]);
+    assert!(
+        doc["profiles"][em]["windows"][0]["channel"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("heartbeat")
+    );
+    assert_eq!(doc["profiles"][em]["channel"], "unavailable");
+    // DENY: a recorded value outside 10-120 s, or one without its source, is refused
+    let mut sourceless = with_hb(1, 30);
+    sourceless["channel_heartbeat"]
+        .as_object_mut()
+        .unwrap()
+        .remove("source");
+    for w in [with_hb(1, 5), with_hb(1, 121), sourceless] {
+        assert_eq!(score(&no_expect, &json!([w.clone()])).0, 2, "{w}");
+    }
 }
 
 #[test]
