@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-06 / locking-fencing / LK |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 1 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-locking-fencing/SKILL.md` |
@@ -566,6 +566,33 @@ sequenceDiagram
 
 Delete markers carry no retention or legal hold [PROPOSED; confirm against the reference matrix, OD-LK-12].
 
+**Encoding (0.5)** [PROPOSED]. These are the bytes that SEAM-03 ObjectVersion `protection` (field 64) stores verbatim
+(SEAM-03 R5: required, 1..=1,024 B, never decoded by MD). The full layout is in
+`schemas/records/lk/version-protection.v1.md`, and the codec is `nv_stx_locks::protection::VersionProtection`.
+
+The value is DM-CBE/1 (SEAM-02 §3.16): struct code `0x0601` (SEAM-06 block, SEAM-02 §3.16a registry), schema version 1,
+then these fields in order:
+- `retention`: an `Option` of `mode u8` (1 Governance, 2 Compliance), `retain_until` (`UnixMillis`), and
+  `source u8` (1 BucketDefault followed by `config_generation`, or 2 Explicit);
+- `legal_hold.status u8`: 1 Off, 2 On;
+- `legal_hold.last_change`: an `Option` of `changed_at` (`UnixMillis`) and the 16-byte SEAM-18 `AuditRef`;
+- `protection_generation`;
+- `published_under`: an `Option` of the `WriterFenceRef` fields embedded with no header (32-byte digest, counter,
+  `LockSessionId`, epoch);
+- `bucket_lock_config_generation`: an `Option`.
+
+Decoding and construction apply the same rules (INV-LK-52), and nothing is ever defaulted:
+- an unknown or 0 code is refused;
+- a zero generation or all-zero session is refused;
+- `On` requires `last_change`;
+- a BucketDefault source requires an equal `bucket_lock_config_generation`;
+- a wrong struct code or version is refused;
+- truncated or trailing bytes are refused.
+
+A version published without Object Lock and a delete marker both carry `{None, {Off, None}, 1, published_under,
+None}`. With no writer fence that is the 17 bytes `0601 0001 00 01 00 0000000000000001 00 00`, which are SEAM-03 R5's
+two named golden values (CT-LK-48).
+
 #### 3.14.2 Operations
 
 [ARCH] Implement `PutObjectLockConfiguration`, `GetObjectLockConfiguration`, `PutObjectRetention`, `GetObjectRetention`, `PutObjectLegalHold`, `GetObjectLegalHold`; lock-enabled bucket creation, default mode/duration, explicit per-version retain-until, legal hold `ON`/`OFF`, and the applicable upload/HEAD/GET headers, permissions and checksum rules; validate each against a pinned HyperStore reference release and ordinary S3 clients (MVP §7 L540). [ARCH] Unsupported current AWS event/variable-retention fields are rejected explicitly (MVP §7 L556). Header parsing and XML belong to SEAM-07; AWS action names below are evaluated by SEAM-14.
@@ -1042,6 +1069,7 @@ pub struct KeyRetentionClearance {
 | INV-LK-49 | Rebuild and relocation fence replaced identities and placement epochs, validate protection and commit new generations before old data is reclaimed; a returning node stays quarantined until membership and storage generations reconcile | [ARCH] (MVP §17 L1199, L1201, L1208; MVP §6 L442) | CT-LK-24, CT-LK-39 |
 | INV-LK-50 | A namespace restore never rewinds or changes another namespace and never maps data into a different namespace | [ARCH] (MVP §6 L434, L466; MVP §18 L1300; ADMIN §9.4 L318) | CT-LK-29 |
 | INV-LK-51 | A §3.15.4 trusted-time value decoded from bytes (DM-CBE, wire or record) passes the same rules as its constructor: an unknown code or a malformed value is refused with the decode error, never defaulted or clamped (records and enums met in a lock or protection decision keep INV-LK-47's held/protected reading) | [PROPOSED] (§3.15.4, 0.3) | CT-LK-47 |
+| INV-LK-52 | `version-protection.v1` bytes (§3.14.1 "Encoding") are produced and read only by `nv_stx_locks::protection::VersionProtection`, whose decoder and constructor apply the same rules. A value that decodes is one the constructor would build: an unknown or 0 code, a zero generation or session, legal hold `On` without its last change, a BucketDefault source without an equal `bucket_lock_config_generation`, a wrong struct code or version, or truncated or trailing bytes is refused, never defaulted. An unprotected version and a delete marker carry exactly `VersionProtection::no_lock` | [PROPOSED] (§3.14.1, 0.5; SEAM-03 R5) | CT-LK-48 |
 
 ## 5 Versioning and compatibility
 
@@ -1210,6 +1238,7 @@ All numbers are [PROPOSED] engineering targets to be measured in M0/M1 (MVP §1 
 | CT-LK-45 | nv-stx-lb time evaluator: on an ingress-only node with no admitted source it stays `Unqualified`, S3 reports not ready and rejects new requests with 503 (SEAM-07 §3.26); with a test clock, SigV4 skew and presigned expiry are judged against `QualifiedNow`; on a node shared with nv-stx-storage it uses the storage evaluator over the local supervisor channel; it never writes `TimeFrontier`, `RetentionExpiryBlock` or `NodeTimeStatus` records | unit + real-card |
 | CT-LK-46 | S3 responses for every §3.9 rejection row carry `x-nv-stx-error-code` only as a registered `LK_*` name (for example `LK_LOCK_REQUIRED`) and only when the compatibility manifest lists it; with the code unlisted the header is absent | real-card |
 | CT-LK-47 | §3.15.4 value types (0.2): `QualifiedNow::new` refuses `lower > upper` and accepts `lower == upper`; with `lower < t ≤ upper`, `definitely_reached(t)` is false while `possibly_reached(t)` is true, and at `lower == t` both are true while `definitely_after(t)` is false (the paired positives); `TimeQuality` decodes 1-3 and refuses 0, 4 and 255; `TimeEvidenceId` refuses 0; `checked_add_ms` returns `None` at overflow and `saturating_ms_until` 0 for an earlier instant; the DM-CBE encoding of a fixed `QualifiedNow` equals a golden vector from an independent reference (48 bytes), round-trips, and a byte string with `lower > upper`, a zero generation or evidence, a nil node, or trailing bytes is refused | unit, golden |
+| CT-LK-48 | `version-protection.v1` (§3.14.1 "Encoding", 0.5; INV-LK-52), against the golden vectors of the independent reference `tools/fixture-ref/lk_version_protection.py` (`--check` keeps `crates/nv-stx-locks/tests/vectors/version-protection-v1.txt` equal to it). **PRESERVE:** every `ok` vector (unprotected with and without a writer fence, delete marker, Governance explicit, Compliance bucket default, legal hold on, a released hold keeping its last change, every field at its extreme) decodes, re-encodes byte for byte and rebuilds through the constructor; the `unprotected-no-fence` and `delete-marker` bytes equal `no_lock(None)`. **DENY:** a wrong struct code or version (`UnsupportedSchema`); an option tag 2; mode, source and hold status 0 or 3; legal hold on without a change; a BucketDefault source without, or with an unequal, configuration generation; each zero generation, counter, epoch or session; a trailing byte; empty input; every truncation of a value using every field (`MalformedEncoding` where named). The constructor refuses the same rule violations. **Falsification:** dropping the `On` ⇒ `last_change` rule turns `hold-on-without-change` red | unit, golden |
 
 ## 11 Related seams
 
@@ -1416,3 +1445,4 @@ All numbers are [PROPOSED] engineering targets to be measured in M0/M1 (MVP §1 
 | 0.2 | 1 November 2026 | Trusted-time value types (lane nv-stx, WP-M0-18, for SEAM-22 `decide_lease`, WP-M0-16 task 3). §3.15.4 sketched `QualifiedNow` but left its parts undefined (`TimeEvidenceId` was in no registry; `UnixMillis` and `TimeQuality` were named only as i64/u8; `TimeUnavailable` had no shape). Now [PROPOSED]: `UnixMillis` (i64 ms, UTC, checked arithmetic); `TimeQuality` codes 1 `Qualified`, 2 `Unqualified`, 3 `TestClock`, others refused; `TimeEvidenceId` (`NonZeroU64`, the evaluator's round, a SEAM-06 scalar, not a SEAM-02 ID kind); `QualifiedNow` fields private, built only through `new` (refuses `lower > upper`), with the two protective comparisons `definitely_reached` (`lower ≥ t`), `definitely_after` (`lower > t`) and `possibly_reached` (`upper ≥ t`), checked `UnixMillis` arithmetic and a 48-byte DM-CBE encoding with an independent golden vector (embedded in SEAM-22 `LeaseProposal` and `LeaseRecord`) that SEAM-06, SEAM-07 and SEAM-22 rows already describe; `TimeUnavailable { state }` with `TimeState` and `BlockReason` from the §3.15.3 alarms. The §3.15.3 diagram blocks on peer disagreement while §3.15.4 step 6 raises `RetentionExpiryBlock`; both stand (`BlockReason::PeerDisagreement` for the node state, the block record for expiry), and the evaluator work settles which step 6 drives first. `TrustedTime` code waits for the evaluator. New CT-LK-47; INV-LK-35 cites it. Implemented in `crates/nv-stx-locks/src/time.rs` (`SEAM_VERSION` 0.2). No [ARCH] statement changed |
 | 0.3 | 1 November 2026 | Citation fix from the WP-M0-07 retro gate on #166 (lane nv-stx, WP-M0-18). The §3.15.4 `TimeQuality` row and the `nv-stx-locks::time` decode tags cited INV-LK-42 for strict decoding, but INV-LK-42 is the quorum-loss rule, and no invariant stated that a decoded trusted-time value passes its constructor's rules (INV-LK-37 covers missing fencing values, INV-LK-47 reads unknowns as held or protected). New INV-LK-51 [PROPOSED], proved by CT-LK-47 (unchanged); the `TimeQuality` row and the DM-CBE paragraph cite it, and the three decode sites in `crates/nv-stx-locks/src/time.rs` carry it (`SEAM_VERSION` 0.3). No behaviour, layout, CT or OD change; no [ARCH] statement changed |
 | 0.4 | 1 November 2026 | Gate A pass, WP-M0-18 task 8 (lane nv-stx5, with lane nv-stx as document owner). OD-LK-08 closed at its recommended default, as the §12 row now records: evaluator host every nv-stx-storage and nv-stx-lb instance (lb makes no expiry decision and writes no time record); records in SEAM-03 infrastructure `0x0F`, `0x16`, `0x17`, `0x18`, read by lb via `ReadTimeState`; adapter host `nv-stx-provider@nvi-NN-*`. Admitted source kinds [PROPOSED]: the §3.15.2 `kind` registry is closed, `nts` (counts only after M0 NTS-client qualification; until then production stays `Unqualified`, CT-LK-45) and `development_test_clock` (development mode only; `TimeQuality` 3 `TestClock`, never a production expiry); `ClockQualitySource`, Firefly and PTP stay advisory and never count toward `min_agreeing_sources` (INV-LK-33, INV-LK-34, §3.15.4 step 7, OD-LK-24); an unknown `kind` is never admitted (INV-LK-47). The source-kind registry was approved by the document owner (lane nv-stx). §3.15.1 heading and the §3.15.2 `kind` cell updated; `SEAM_VERSION` 0.4. No new INV, CT or OD; no [ARCH] statement changed |
+| 0.5 | 3 November 2026 | The `version-protection.v1` byte encoding (lane nv-stx, owner; D36 WP-D0-13 X5-b2, the first real PUT). **Why:** SEAM-03 R5 makes ObjectVersion `protection` required and asks SEAM-06 to publish `version-protection.v1` in DM-CBE, with golden bytes for an unprotected version and a delete marker (lane nv-stx's interim ruling of 2 November 2026). §3.14.1 listed the fields but gave no bytes, and the only writer (CP-019's `tikv-pd-fit` scenario) wrote test filler. **Change:** §3.14.1 "Encoding": DM-CBE struct code `0x0601` v1 (added to `schemas/records/dm/struct-codes.v1.json` by the owning seam, as SEAM-02 §3.16a allows). New `schemas/records/lk/version-protection.v1.md`. New INV-LK-52 and CT-LK-48. Code: `nv_stx_locks::protection` (`VersionProtection`, `no_lock`, strict `Cbe`). Independent reference `tools/fixture-ref/lk_version_protection.py` with 143 golden vectors. `SEAM_VERSION` 0.5. SEAM-03's follow-up, ObjectVersion `schema_version 2` under its §3.5 neighbour rule, is SEAM-03's own change. No OD changed and no [ARCH] statement changed |

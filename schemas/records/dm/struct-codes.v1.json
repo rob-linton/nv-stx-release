@@ -5,6 +5,7 @@
   "codes": [
     { "from": "0x0201", "to": "0x0201", "owner_seam": 2, "struct": "CapabilityBinding v1, decoded as CapabilityBindingClaim (SEAM-02 §3.13, 0.22)", "status": "assigned" },
     { "from": "0x0202", "to": "0x02FF", "owner_seam": 2, "struct": "DM structs (profile records, ContextClaim, lifecycle record, WriterFenceRef, §3.7a ResourceOwnerRef, ResourceId, ClockQualityObservation, EvidenceProvenance); individual codes assigned at the M0 freeze", "status": "reserved" },
+    { "from": "0x0601", "to": "0x0601", "owner_seam": 6, "struct": "VersionProtection v1, the version-protection.v1 bytes of SEAM-03 ObjectVersion field 64 (SEAM-06 §3.14.1, 0.5)", "status": "assigned" },
     { "from": "0x1401", "to": "0x1401", "owner_seam": 14, "struct": "CapHeader v1 of the scoped capability token (SEAM-14 §3.15, 0.12)", "status": "assigned" },
     { "from": "0x1402", "to": "0x1402", "owner_seam": 14, "struct": "CapBody v1 of the scoped capability token (SEAM-14 §3.15, 0.12)", "status": "assigned" },
     { "from": "0x1403", "to": "0x14FF", "owner_seam": 14, "struct": "further SEAM-14 structs; individual codes assigned in SEAM-14", "status": "reserved" },
